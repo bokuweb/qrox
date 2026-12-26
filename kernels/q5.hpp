@@ -172,3 +172,5 @@ template<int N,class P> inline void dot(const P *p,int nb,const block_q8_K *cons
 }
 #endif
 } // namespace qrox
+
+#include "native5.hpp"

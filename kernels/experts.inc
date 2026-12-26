@@ -1,6 +1,14 @@
 // Group routed inputs by expert. Each worker owns an even, disjoint range
 // of rows and reuses each packed pair for up to four tokens.
 class qrox_traits final : public tensor_traits_base {
+    static int native5_mode() {
+        static const int mode=[] {
+            const char *v=std::getenv("QROX_NATIVE5");
+            if(v && std::strcmp(v,"stock")==0) return 2;
+            return v && std::strcmp(v,"1")==0 ? 1 : 0;
+        }();
+        return mode;
+    }
     static bool dynamic_rows(const ggml_tensor *op) {
         static const int mode=[] {
             const char *v=std::getenv("QROX_DYNAMIC");
@@ -17,6 +25,10 @@ class qrox_traits final : public tensor_traits_base {
             qrox::pack((qrox::Pair4*)w->data,(const block_q4_K*)data,w->ne[1]*256,w->ne[0]/256);
         else if(w->type==GGML_TYPE_Q6_K)
             qrox::pack((qrox::Pair6*)w->data,(const block_q6_K*)data,w->ne[1]*256,w->ne[0]/256);
+        else if(native5_mode()) {
+            std::memmove(w->data,data,bytes);
+            fprintf(stderr,"QROX_NATIVE_Q5 %s\n",w->name);
+        }
         else qrox::pack((qrox::Pair*)w->data,(const block_q5_K*)data,w->ne[1]*256,w->ne[0]/256);
         if(w->type==GGML_TYPE_IQ4_XS) fprintf(stderr,"QROX_PACKED_IQ4 %s\n",w->name);
         else fprintf(stderr,"QROX_PACKED_Q%d %s\n", w->type==GGML_TYPE_Q4_K ? 4 : w->type==GGML_TYPE_Q6_K ? 6 : 5,w->name);
@@ -83,6 +95,23 @@ class qrox_traits final : public tensor_traits_base {
                 int s=slots[i+j];
                 ys[j]=q+((s/used)*streams+(s%used)%streams)*nb;
                 outs[j]=output(s);
+            }
+            if(w->type==GGML_TYPE_Q5_K && native5_mode()) {
+                const auto *p=(const block_q5_K*)w->data+(e*rows+lo)*nb;
+                if(n==1 && native5_mode()==2) {
+                    auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q5_K)->vec_dot;
+                    for(int r=lo;r<hi;++r,p+=nb) dot(k,outs[0]+r,0,p,0,ys[0],0,1);
+                    return;
+                }
+                for(int r=lo;r<hi;++r,p+=nb) {
+                    switch(n) {
+                        case 1:qrox::native5<1>(p,nb,ys,outs,r);break;
+                        case 2:qrox::native5<2>(p,nb,ys,outs,r);break;
+                        case 3:qrox::native5<3>(p,nb,ys,outs,r);break;
+                        case 4:qrox::native5<4>(p,nb,ys,outs,r);break;
+                    }
+                }
+                return;
             }
             auto tile=[&](const auto *weights) {
                 const auto *p=weights+(e*rows+lo)/2*nb;
