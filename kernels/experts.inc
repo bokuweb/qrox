@@ -9,6 +9,8 @@ class qrox_traits final : public tensor_traits_base {
             return v && std::strcmp(v,"1")==0 ? 1 : 0;
         };
         static const int q5=read("QROX_NATIVE5"), q6=read("QROX_NATIVE6_GATE");
+        static const int four=read("QROX_NATIVE4");
+        if(w->type==GGML_TYPE_Q4_K || w->type==GGML_TYPE_IQ4_XS) return four;
         if(w->type==GGML_TYPE_Q5_K) return q5;
         return w->type==GGML_TYPE_Q6_K && w->ne[0]==2048 ? q6 : 0;
     }
@@ -22,14 +24,15 @@ class qrox_traits final : public tensor_traits_base {
     }
     int repack(ggml_tensor *w,const void *data,size_t bytes) override {
         GGML_ASSERT(bytes==ggml_nbytes(w));
-        if(w->type==GGML_TYPE_IQ4_XS)
+        if(native_mode(w)) {
+            std::memmove(w->data,data,bytes);
+            fprintf(stderr,"QROX_NATIVE_%s %s\n",w->type==GGML_TYPE_Q6_K ? "Q6" :
+                    w->type==GGML_TYPE_Q5_K ? "Q5" : w->type==GGML_TYPE_Q4_K ? "Q4" : "IQ4",w->name);
+        }
+        else if(w->type==GGML_TYPE_IQ4_XS)
             qrox::pack((qrox::PairIQ*)w->data,(const block_iq4_xs*)data,w->ne[1]*256,w->ne[0]/256);
         else if(w->type==GGML_TYPE_Q4_K)
             qrox::pack((qrox::Pair4*)w->data,(const block_q4_K*)data,w->ne[1]*256,w->ne[0]/256);
-        else if(native_mode(w)) {
-            std::memmove(w->data,data,bytes);
-            fprintf(stderr,"QROX_NATIVE_Q%d %s\n",w->type==GGML_TYPE_Q6_K ? 6 : 5,w->name);
-        }
         else if(w->type==GGML_TYPE_Q6_K)
             qrox::pack((qrox::Pair6*)w->data,(const block_q6_K*)data,w->ne[1]*256,w->ne[0]/256);
         else qrox::pack((qrox::Pair*)w->data,(const block_q5_K*)data,w->ne[1]*256,w->ne[0]/256);
@@ -51,9 +54,9 @@ class qrox_traits final : public tensor_traits_base {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
             return v && !std::strcmp(v,"hybrid");
         }();
-        // Only native Q5 has the byte layout required by ggml's tiled kernel.
+        // Only native tensors have the byte layout required by ggml's tiled kernel.
         if(!hybrid || op->src[2]->ne[1]<=8 || dynamic_rows(op) ||
-           op->src[0]->type!=GGML_TYPE_Q5_K || !native_mode(op->src[0])) return 0;
+           op->src[0]->type==GGML_TYPE_Q6_K || !native_mode(op->src[0])) return 0;
         NativeView view(op);
         return ggml_tiled_wdata_size(nth,&view.dst);
     }
@@ -171,6 +174,8 @@ class qrox_traits final : public tensor_traits_base {
             };
             if(native_mode(w)) {
                 if(w->type==GGML_TYPE_Q6_K) native((const block_q6_K*)w->data);
+                else if(w->type==GGML_TYPE_Q4_K) native((const block_q4_K*)w->data);
+                else if(w->type==GGML_TYPE_IQ4_XS) native((const block_iq4_xs*)w->data);
                 else native((const block_q5_K*)w->data);
                 return;
             }
@@ -221,7 +226,7 @@ class qrox_traits final : public tensor_traits_base {
                 }
             }
             if(tiled && ith==0 && std::getenv("QROX_ROUTES"))
-                fprintf(stderr,"QROX_TILED K=%d tokens=%lld experts=%d\n",k,(long long)ids->ne[1],tiled_count);
+                fprintf(stderr,"QROX_TILED K=%d tokens=%lld experts=%d type=%s\n",k,(long long)ids->ne[1],tiled_count,ggml_type_name(w->type));
         }
         return true;
     }

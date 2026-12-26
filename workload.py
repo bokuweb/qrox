@@ -37,6 +37,7 @@ def drafting(mode):
 
 
 NATIVE_MODES = {
+    "tiled4": ("all4", "stock", "0"),
     "native4": ("all4", "1", "0"), "native6": ("pack6", "1", "0"),
     "singleton4": ("all4", "stock", "0"), "singleton6": ("pack6", "stock", "0"),
     "gate6": ("pack6", "stock", "1"), "gate6-singleton": ("pack6", "stock", "stock"),
@@ -44,6 +45,7 @@ NATIVE_MODES = {
 
 
 def kernel_options(args, mode):
+    four = "stock" if mode == "tiled4" else "0"
     mode, native5, gate6 = NATIVE_MODES.get(mode, (mode, "0", "0"))
     spec, _ = drafting(mode)
     only4 = mode in ("q4only", "body4", "dense4", "selective4")
@@ -53,7 +55,7 @@ def kernel_options(args, mode):
                 or (args.pack_copy and "ngram-simple" in spec))
     add_body = getattr(args, "with_body", False) and use_pack
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
-    return dict(QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
+    return dict(QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
                 QROX_EXPERT_WIDTH=str(getattr(args, "expert_width", 4) if use_pack else 4),
                 QROX_ADAPT_COPY=str(int(mode in ("adaptive", "adaptive-mtp"))),
                 QROX_Q8_PAIR=str(int(use_dense and getattr(args, "pair_q8", False))),
@@ -145,6 +147,9 @@ def measure(args, mode, jobs, log):
                 raise RuntimeError("Unexpected Q5_K layout, see " + log.name)
             packed4 = startup.count(b"QROX_PACKED_Q4 ")
             packediq = startup.count(b"QROX_PACKED_IQ4 ")
+            for label, count in ((b"Q4", packed4), (b"IQ4", packediq)):
+                if startup.count(b"QROX_NATIVE_" + label + b" ") != (count if env["QROX_NATIVE4"] != "0" else 0):
+                    raise RuntimeError("Unexpected four-bit layout, see " + log.name)
             if bool(packediq) != (env["QROX_IQ4"] == "1"):
                 raise RuntimeError("Unexpected IQ4_XS packing, see " + log.name)
             packed6 = startup.count(b"QROX_PACKED_Q6 ")
@@ -180,7 +185,7 @@ def measure(args, mode, jobs, log):
                     correct=sum(r["correct"] for r in rows) if len(rows)>1 else None,
                     accepted_ratio=accepted/draft if draft else None, timings=rows, command=cmd,
                     native6_gate=env["QROX_NATIVE6_GATE"], native6_tensors=native6,
-                    native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
+                    native4=env["QROX_NATIVE4"], native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
                     contiguous=env.get("QROX_CONTIGUOUS","0"), split=env.get("QROX_SPLIT","0"),
                     packed_tensors=packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
                     expert_width=env["QROX_EXPERT_WIDTH"] if env["QROX_PACK"] == "1" else None,

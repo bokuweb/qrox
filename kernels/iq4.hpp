@@ -82,3 +82,49 @@ template<int N> inline void dot(const PairIQ *p,int nb,const block_q8_K *const *
 #endif
 }
 }
+
+namespace qrox {
+// Keep GGUF order for tiled prefill. Each pair of 16-byte code vectors
+// expands to two adjacent groups of 32 signed codebook values.
+template<int N> inline void native_dot(const block_iq4_xs *w,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+#if QROX_VNNI
+    const auto lut=_mm512_broadcast_i32x4(_mm_setr_epi8(-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113));
+    __m256 sums[N];
+    for(auto &v:sums) v=_mm256_setzero_ps();
+    for(int i=0;i<nb;++i) {
+        const auto &b=w[i];
+        __m512i acc[N];
+        for(auto &v:acc) v=_mm512_setzero_si512();
+        for(int j=0;j<4;++j) {
+            auto raw=_mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*)(b.qs+32*j)));
+            auto codes=_mm512_permutex2var_epi64(raw,_mm512_setr_epi64(0,1,8,9,2,3,10,11),_mm512_srli_epi16(raw,4));
+            auto q=_mm512_shuffle_epi8(lut,_mm512_and_si512(codes,_mm512_set1_epi8(15)));
+            int hi=b.scales_h>>(4*j);
+            int a=((b.scales_l[j]&15)|((hi&3)<<4))-32;
+            int z=((b.scales_l[j]>>4)|((hi&12)<<2))-32;
+            auto sc=_mm512_mask_blend_epi32(0xff00,_mm512_set1_epi32(a),_mm512_set1_epi32(z));
+            for(int t=0;t<N;++t) {
+                auto x=_mm512_loadu_si512(ys[t][i].qs+64*j);
+                auto sq=_mm512_mask_sub_epi8(q,_mm512_movepi8_mask(x),_mm512_setzero_si512(),q);
+                auto d=_mm512_dpbusd_epi32(_mm512_setzero_si512(),_mm512_abs_epi8(x),sq);
+                acc[t]=_mm512_add_epi32(acc[t],_mm512_mullo_epi32(d,sc));
+            }
+        }
+        uint16_t scale;
+        std::memcpy(&scale,&b.d,2);
+        for(int t=0;t<N;++t) {
+            auto v=_mm256_add_epi32(_mm512_castsi512_si256(acc[t]),_mm512_extracti64x4_epi64(acc[t],1));
+            sums[t]=_mm256_fmadd_ps(_mm256_set1_ps(fp32(scale)*ys[t][i].d),_mm256_cvtepi32_ps(v),sums[t]);
+        }
+    }
+    for(int t=0;t<N;++t) {
+        alignas(32) float v[8];
+        _mm256_store_ps(v,sums[t]);
+        outs[t][row]=reduce8(v);
+    }
+#else
+    for(int t=0;t<N;++t)
+        ggml_get_type_traits_cpu(GGML_TYPE_IQ4_XS)->vec_dot(nb*256,outs[t]+row,0,w,0,ys[t],0,1);
+#endif
+}
+}
