@@ -23,3 +23,27 @@ class RouteTest(unittest.TestCase):
         for bad in (extract(record*38), raw+b"x", bytes(len(raw))):
             with self.assertRaises(ValueError):
                 validate(bad)
+
+
+class DecodeRouteTest(unittest.TestCase):
+    def test_cost(self):
+        from decode_routes import steps, traffic
+        first = bytes(range(8))*40
+        second = bytes(range(4, 12))*40
+        trace = steps(first+second)
+        self.assertEqual(traffic(trace, 1, 100, [2]*40), 740)
+        self.assertEqual(traffic(trace, 2, 100, [2]*40), 530)
+        for bad in (b"", first[:-1], bytes(320)):
+            with self.assertRaises(ValueError):
+                steps(bad)
+
+    def test_decode_capture(self):
+        from decode_routes import extract, steps
+        raw = Path(__file__).with_name("profiles").joinpath("m1-qwen4/single.routes").read_bytes()
+        self.assertEqual(len(steps(raw)), 127)
+        record = b"prefixQROX_STEP 0001020304050607\n"
+        log = record*41 + b"".join(b"QROX_STEP "+raw[i:i+8].hex().encode()+b"\n"
+                                    for i in range(0, len(raw), 8))
+        self.assertEqual(extract(log), raw)
+        with self.assertRaises(ValueError):
+            extract(log+record)

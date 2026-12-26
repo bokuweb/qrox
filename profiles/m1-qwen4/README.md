@@ -114,3 +114,24 @@ python3 routes.py profiles/m1-qwen4/ledger.routes
 | 13 | 512 | 431 | 90.14% | 70.82% | 46.66% |
 
 13 層は 0 起点で 1、4、7、…、37 層目。各形式の比較で同じ 13 層を使う。Q6 でもこの Q4 の選択順を使い、重みと活性値は合成する。形式と層の対応や Q6 の実際の選択分布は再現していない。
+
+## 単独生成の Expert 再利用
+
+[選択 ID](single.routes) は同じ日本語の合成質問を llama-completion に渡した別試行。チャット形式を含めて入力 63 トークン、生成の評価 127 回。各層の down 演算の直前に選択 ID を記録し、末尾 127 × 40 層分を集計した。各層で 8 個の ID を 1 バイトずつ保存している。
+
+| 同時に検証する候補数 | 論理重み MB/token | Expert 部分の削減率 | 単独の読取量 ÷ まとめた読取量 |
+|---:|---:|---:|---:|
+| 1 | 3190.0 | 0% | 1.00 |
+| 2 | 1740.9 | 26.83% | 1.83 |
+| 4 | 984.9 | 45.23% | 3.24 |
+| 6 | 718.5 | 53.66% | 4.44 |
+| 8 | 579.7 | 58.77% | 5.50 |
+
+各連続区間で同一層・同一 Expert を一度だけ読み、共通部分の 2560.4 MB も一度で済むと仮定した全区間の平均。候補を事前に用意でき、全て採用できる場合の試算。実際には候補生成・棄却、演算、キャッシュ、同期などの影響がある。DRAM 実測値や速度倍率への換算はできない。独立した 6 件の同時処理も別条件。
+
+```sh
+python3 smoke_cases.py | python3 -c "import json,sys; print(json.load(sys.stdin)['single'], end='')" >build/decode-prompt.txt
+QROX_ROUTES=decode build/qrox/bin/llama-completion -m "$model" -t 4 -tb 4 -c 512 -ngl 0 --no-repack --no-warmup -f build/decode-prompt.txt -n 128 --temp 0 >build/step.log 2>&1
+python3 decode_routes.py build/single.routes /path/to/UD-Q4_K_M/*.gguf --from-log build/step.log
+python3 decode_routes.py profiles/m1-qwen4/single.routes /path/to/UD-Q4_K_M/*.gguf
+```

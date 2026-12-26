@@ -12,11 +12,12 @@ uint32_t qrox_plan(uint32_t, uint32_t, uint32_t, uint32_t, struct qrox_span *);
 #include <string.h>
 static inline void qrox_routes(const void *ids, size_t stride, size_t pitch, int tokens) {
     const char *enabled = getenv("QROX_ROUTES");
-    if (enabled && !strcmp(enabled,"capture") && tokens==512) {
+    if (enabled && ((!strcmp(enabled,"capture") && tokens==512) ||
+                    (!strcmp(enabled,"decode") && tokens==1))) {
         // Explicit synthetic fixture recording only. One byte per selected expert.
         static const char hex[]="0123456789abcdef";
         char line[8193];
-        for(int t=0;t<512;++t) for(int s=0;s<8;++s) {
+        for(int t=0;t<tokens;++t) for(int s=0;s<8;++s) {
             int32_t id;
             memcpy(&id,(const char *)ids+t*pitch+s*stride,sizeof(id));
             if(id<0 || id>=256) return;
@@ -24,11 +25,11 @@ static inline void qrox_routes(const void *ids, size_t stride, size_t pitch, int
             line[j]=hex[id>>4];
             line[j+1]=hex[id&15];
         }
-        line[8192]=0;
-        fprintf(stderr,"QROX_CAPTURE %s\n",line);
+        line[16*tokens]=0;
+        fprintf(stderr,"%s %s\n",tokens==1 ? "QROX_STEP" : "QROX_CAPTURE",line);
         return;
     }
-    if (!enabled || strcmp(enabled,"1")) return;
+    if (tokens<=8 || !enabled || strcmp(enabled,"1")) return;
     int hits[256] = {0};
     for (int t=0;t<tokens;++t) for (int s=0;s<8;++s) {
         int32_t id;
