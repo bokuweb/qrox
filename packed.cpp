@@ -9,14 +9,17 @@
 #include <random>
 #include <vector>
 
-template<int N> void test(int k) {
+template<int N,bool Q4=false> void test(int k) {
+    constexpr auto type=Q4 ? GGML_TYPE_Q4_K : GGML_TYPE_Q5_K;
+    using Block=std::conditional_t<Q4,block_q4_K,block_q5_K>;
+    using Packed=std::conditional_t<Q4,qrox::Pair4,qrox::Pair>;
     const int nb=k/256, rows=1048576/k;
-    std::vector<block_q5_K> w(rows*nb);
-    std::vector<qrox::Pair> p(rows*nb/2);
+    std::vector<Block> w(rows*nb);
+    std::vector<Packed> p(rows*nb/2);
     std::mt19937 rng(7);
     std::vector<float> a(rows*k);
     std::generate(a.begin(),a.end(),[&] {return (int(rng()%2001)-1000)/1024.f;});
-    ggml_quantize_chunk(GGML_TYPE_Q5_K,a.data(),w.data(),0,rows,k,nullptr);
+    ggml_quantize_chunk(type,a.data(),w.data(),0,rows,k,nullptr);
     qrox::pack(p.data(),w.data(),rows,nb);
     block_q8_K x[N][8];
     const block_q8_K *ys[N];
@@ -25,7 +28,7 @@ template<int N> void test(int k) {
         ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float(a.data()+t*k,x[t],k);
         ys[t]=x[t]; outs[t]=out[t];
     }
-    auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q5_K)->vec_dot;
+    auto dot=ggml_get_type_traits_cpu(type)->vec_dot;
     auto run=[&](bool packed) {
         if(packed) {
             for(int r=0;r<rows;r+=2) qrox::dot<N>(&p[r/2*nb],nb,ys,outs,r);
@@ -44,7 +47,7 @@ template<int N> void test(int k) {
         }
         err=std::max(err,d);
     }
-    printf("packed K=%d N=%d max_abs=%g VNNI=%d",k,N,err,QROX_VNNI);
+    printf("packed %s K=%d N=%d max_abs=%g VNNI=%d",ggml_type_name(type),k,N,err,QROX_VNNI);
 #if QROX_VNNI
     std::vector<double> samples[2];
     for(int i=0;i<100;i++) {
@@ -62,5 +65,6 @@ template<int N> void test(int k) {
 }
 int main() {
     ggml_cpu_init();
+    test<1,true>(2048);test<2,true>(2048);test<3,true>(2048);test<4,true>(2048);
     for(int k:{512,2048}) {test<1>(k);test<2>(k);test<3>(k);test<4>(k);}
 }

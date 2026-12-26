@@ -101,6 +101,25 @@ template<class P> inline void reference(const P *p,int nb,const block_q8_K *y,fl
     }
 }
 #if QROX_VNNI
+// Decode both rows in parallel. Per 128-bit lane the first eight output
+// bytes are scales, the next eight are minimums, in GGUF group order.
+inline __m256i unpack_meta(const Pair::Meta *m) {
+    const auto raw=_mm256_loadu_si256((const __m256i*)m);
+    const auto first=_mm256_srli_si256(raw,4);
+    const auto last=_mm256_shuffle_epi32(raw,0xff);
+    const auto nibbles=_mm256_blend_epi32(last,_mm256_srli_epi16(last,4),0xaa);
+    const auto upper=_mm256_or_si256(_mm256_and_si256(nibbles,_mm256_set1_epi8(15)),
+        _mm256_and_si256(_mm256_srli_epi16(first,2),_mm256_set1_epi8(48)));
+    return _mm256_unpacklo_epi32(_mm256_and_si256(first,_mm256_set1_epi8(63)),upper);
+}
+inline __m128i bias_pair(__m512i mins,const block_q8_K &y) {
+    auto bsums=_mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*)y.bsums));
+    auto prod=_mm512_madd_epi16(mins,bsums);
+    auto a=_mm512_castsi512_si256(prod), b=_mm512_extracti64x4_epi64(prod,1);
+    auto pairs=_mm256_hadd_epi32(a,b);
+    auto partial=_mm256_hadd_epi32(pairs,pairs);
+    return _mm_add_epi32(_mm256_castsi256_si128(partial),_mm256_extracti128_si256(partial,1));
+}
 template<int N,class P> inline void dot(const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
     __m512 sums[N];
     float bias[N][2]={};
@@ -110,14 +129,17 @@ template<int N,class P> inline void dot(const P *p,int nb,const block_q8_K *cons
         __m512i acc[N];
         for (int t=0;t<N;++t) acc[t]=_mm512_setzero_si512();
         const auto *m=p[i].meta;
+        auto decoded=unpack_meta(m);
+        auto scales=_mm512_cvtepu8_epi32(_mm256_castsi256_si128(_mm256_permute4x64_epi64(decoded,0xd8)));
+        auto mins=_mm512_cvtepu8_epi16(_mm256_unpackhi_epi8(decoded,decoded));
         for (int j=0;j<4;++j) {
             const __m512i lo=_mm512_loadu_si512(p[i].low[j]);
             for (int half=0;half<2;++half) {
                 int g=2*j+half;
                 auto q=_mm512_and_si512(half?_mm512_srli_epi16(lo,4):lo,mask);
                 if constexpr(std::is_same_v<P,Pair>) q=_mm512_mask_add_epi8(q,p[i].high[g],q,_mm512_set1_epi8(16));
-                const auto sc=_mm512_mask_blend_epi32(0xff00,_mm512_set1_epi32(scale(m[0].scales,g)),
-                                                      _mm512_set1_epi32(scale(m[1].scales,g)));
+                auto index=_mm512_mask_blend_epi32(0xff00,_mm512_set1_epi32(g),_mm512_set1_epi32(g+8));
+                const auto sc=_mm512_permutexvar_epi32(index,scales);
                 for (int t=0;t<N;++t) {
                     auto x=_mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*)(ys[t][i].qs+32*g)));
                     auto d=_mm512_dpbusd_epi32(_mm512_setzero_si512(),q,x);
@@ -130,7 +152,9 @@ template<int N,class P> inline void dot(const P *p,int nb,const block_q8_K *cons
             const auto &y=ys[t][i];
             auto factor=_mm512_mask_blend_ps(0xff00,_mm512_set1_ps(d0*y.d),_mm512_set1_ps(d1*y.d));
             sums[t]=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[t]),sums[t]);
-            for (int l=0;l<2;++l) bias[t][l]=correction(m[l],y,bias[t][l]);
+            auto corr=bias_pair(mins,y);
+            bias[t][0]-=(fp32(m[0].min)*y.d)*float(_mm_cvtsi128_si32(corr));
+            bias[t][1]-=(fp32(m[1].min)*y.d)*float(_mm_extract_epi32(corr,1));
         }
     }
     for (int t=0;t<N;++t) {
