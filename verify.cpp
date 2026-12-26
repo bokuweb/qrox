@@ -11,7 +11,7 @@
 #include <vector>
 #include "repack-test.hpp"
 
-static void check(ggml_type type, int k, int rows, int streams) {
+static void check(ggml_type type, int k, int rows, int streams, int threads) {
     auto * ctx = ggml_init({384ULL << 20, nullptr, false});
     auto * w = ggml_new_tensor_3d(ctx, type, k, rows, 256);
     std::mt19937 rng(42);
@@ -43,7 +43,7 @@ static void check(ggml_type type, int k, int rows, int streams) {
         auto * g = ggml_new_graph(ctx);
         ggml_build_forward_expand(g,y);
         memset(y->data, 0xff, ggml_nbytes(y));
-        if (ggml_graph_compute_with_ctx(ctx,g,ref.empty() ? 1 : 7) != GGML_STATUS_SUCCESS) std::abort();
+        if (ggml_graph_compute_with_ctx(ctx,g,ref.empty() ? 1 : threads) != GGML_STATUS_SUCCESS) std::abort();
         const float * actual = (float *)y->data;
         if (ref.empty()) ref.assign(actual, actual+ggml_nelements(y));
         for (int i=0; i<ggml_nelements(y); ++i) {
@@ -111,11 +111,13 @@ static void fusion(int n) {
     ggml_free(ctx);
 }
 #endif
-int main() {
+int main(int argc, char **argv) {
+    int threads=argc==2 ? std::atoi(argv[1]) : 7;
+    if(argc>2 || threads<1 || threads>256) return 2;
     ggml_cpu_init();
 #ifdef QROX_FUSION
     fusion(1); fusion(6);
 #endif
-    for (auto t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) check(t,2048,512,1);
-    for (auto t : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) check(t,512,2048,8);
+    for (auto t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) check(t,2048,512,1,threads);
+    for (auto t : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) check(t,512,2048,8,threads);
 }

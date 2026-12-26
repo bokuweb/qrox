@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       replay:
-        description: Replay recorded Qwen4 ledger Expert selection on AMD EPYC
+        description: Replay recorded Qwen4 ledger Expert selection
         type: boolean
         default: false
 permissions:
@@ -20,11 +20,11 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
-          if [[ "${{ inputs.replay }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
-          export QROX_PACK=1 QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1 QROX_VECTOR_BIAS=1 QROX_REUSE_ROWS=1
+          export QROX_PACK=1 QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1 QROX_VECTOR_BIAS=1 QROX_REUSE_ROWS=whole QROX_REUSE_MODE=whole
           build/packed
           build/verify
+          if [[ $(nproc) -ge 32 ]]; then build/verify 32; fi
           export QROX_COMPARE_REUSE=1 PROFILE_Q6=1
           if [[ "${{ inputs.replay }}" == true ]]; then
             PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes PROFILE_PREFILL=1 ./profile.sh 2 208

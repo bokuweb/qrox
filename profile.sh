@@ -45,7 +45,7 @@ for v in base qrox qrox base; do
     if [[ $v == qrox && ${QROX_PACK:-0} == 1 ]]; then export PROFILE_PACK=1; else unset PROFILE_PACK; fi
     if [[ ${QROX_COMPARE_REUSE:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_REUSE_ROWS=0 QROX_DYNAMIC=0
-        if [[ $v == qrox ]]; then export QROX_REUSE_ROWS=1; fi
+        if [[ $v == qrox ]]; then export QROX_REUSE_ROWS=${QROX_REUSE_MODE:-1}; fi
     elif [[ ${QROX_COMPARE_BIAS:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_VECTOR_BIAS=0
         if [[ $v == qrox ]]; then export QROX_VECTOR_BIAS=1; fi
