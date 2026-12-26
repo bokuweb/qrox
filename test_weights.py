@@ -6,9 +6,24 @@ import tempfile
 import unittest
 
 from weights import estimate, summarize
+from q8_storage import ranges
 
 
 class Weights(unittest.TestCase):
+    def test_payload_alignment(self):
+        key = b"general.alignment"
+        name = b"output.weight"
+        header = struct.pack("<4sIQQ", b"GGUF", 3, 1, 1)
+        header += struct.pack("<Q", len(key)) + key + struct.pack("<II", 4, 256)
+        header += struct.pack("<Q", len(name)) + name + struct.pack("<IQQIQ", 2, 32, 2, 8, 256)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "payload.gguf"
+            path.write_bytes(header.ljust(512 + 68, b"\0"))
+            self.assertEqual(list(ranges(path)), [(512, 2)])
+            path.write_bytes(path.read_bytes()[:-1])
+            with self.assertRaises(ValueError):
+                list(ranges(path))
+
     def test_decode_scope(self):
         data = [(b"blk.0.attn_qkv_gate.weight", (2048, 12288), 8),
                 (b"blk.0.ffn_up_exps.weight", (2048, 512, 256), 12),

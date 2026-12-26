@@ -778,3 +778,15 @@ export QROX_PACK=1 QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1
 QROX_DIRECT_DECODE=1 build/verify 32
 PROFILE_Q6=1 QROX_COMPARE_DIRECT=1 ./profile.sh 2 384
 ```
+
+### Q8_0 の可逆圧縮の実測
+
+[UD-Q4_K_M 実重み](profiles/m1-qwen4/storage.txt) の通常生成で読む Q8_0 全 413 行列（2,401,189,888 バイト）を調べた。量子化された値の 19.90% は符号付き 7 ビットに収まらず、スケールが 0 のブロックは 70,623,232 個中 318 個。32,768 ブロックごとに圧縮し、短くならない場合は元データを使った。LZ4 の削減率は 0.0039%、Zstd レベル 1 は 5.49%。M1 Pro の 1 スレッドで圧縮できた部分の展開だけを 3 回ずつ測り、中央値を合計すると Zstd は 1,869 ms。展開後は元のバイト列と照合した。インデックスと未圧縮部分のコピー費用は含まない。転送量に対して展開の負担が大きく、推論経路への組み込みは見送った。
+
+調査用ツールだけが LZ4 と Zstd の開発用ライブラリを使う。両方の GGUF ファイルを渡す。
+
+```sh
+mkdir -p build
+c++ -std=c++17 -O3 q8-storage.cpp -llz4 -lzstd -o build/q8-storage
+python3 q8_storage.py /models/UD-Q4_K_M/*.gguf
+```

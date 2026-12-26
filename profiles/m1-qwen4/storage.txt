@@ -1,0 +1,4 @@
+matrices=413 blocks=70623232 bytes=2401189888 zero_scale=318 outside_int7=19.9042%
+bits_per_symbol q=7.54573 scale=8.69700 LZ4=1.11.1 Zstd=1.6.0
+LZ4 bytes=2401097115 raw=2400075776 saving=0.0039% decode_ms=0.029
+Zstd-1 bytes=2269439448 raw=0 saving=5.4869% decode_ms=1869.070

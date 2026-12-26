@@ -12,7 +12,8 @@ FORMATS = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 8: ("Q8_0", 32, 34),
            14: ("Q6_K", 256, 210), 23: ("IQ4_XS", 256, 136), 30: ("BF16", 1, 2)}
 
 
-def tensors(f):
+def tensor_index(f):
+    """Return aligned data start and descriptors including relative offsets."""
     def read(fmt):
         return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
 
@@ -29,14 +30,29 @@ def tensors(f):
     if f.read(4) != b"GGUF" or read("<I") != 3:
         raise ValueError("Expected little-endian GGUF v3")
     count, metadata = read("<Q"), read("<Q")
+    alignment = 32
     for _ in range(metadata):
-        skip(8)
-        skip(read("<I"))
+        key = f.read(read("<Q"))
+        kind = read("<I")
+        if key == b"general.alignment":
+            if kind != 4:
+                raise ValueError("Expected uint32 alignment")
+            alignment = read("<I")
+            if not alignment or alignment % 8:
+                raise ValueError("Invalid GGUF alignment")
+        else:
+            skip(kind)
+    entries = []
     for _ in range(count):
         name = f.read(read("<Q")).decode()
         shape = tuple(read("<Q") for _ in range(read("<I")))
         kind = read("<I")
-        read("<Q")  # offset
+        entries.append((name, shape, kind, read("<Q")))
+    return (f.tell() + alignment - 1) // alignment * alignment, entries
+
+
+def tensors(f):
+    for name, shape, kind, _ in tensor_index(f)[1]:
         yield name, shape, kind
 
 
