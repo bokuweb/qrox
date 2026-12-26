@@ -13,8 +13,10 @@ class qrox_traits final : public tensor_traits_base {
         GGML_ASSERT(bytes==ggml_nbytes(w));
         if(w->type==GGML_TYPE_Q4_K)
             qrox::pack((qrox::Pair4*)w->data,(const block_q4_K*)data,w->ne[1]*256,w->ne[0]/256);
+        else if(w->type==GGML_TYPE_Q6_K)
+            qrox::pack((qrox::Pair6*)w->data,(const block_q6_K*)data,w->ne[1]*256,w->ne[0]/256);
         else qrox::pack((qrox::Pair*)w->data,(const block_q5_K*)data,w->ne[1]*256,w->ne[0]/256);
-        fprintf(stderr,"QROX_PACKED_Q%d %s\n", w->type==GGML_TYPE_Q4_K ? 4 : 5,w->name);
+        fprintf(stderr,"QROX_PACKED_Q%d %s\n", w->type==GGML_TYPE_Q4_K ? 4 : w->type==GGML_TYPE_Q6_K ? 6 : 5,w->name);
         return 0;
     }
     bool work_size(int,const ggml_tensor *op,size_t &size) override {
@@ -91,6 +93,7 @@ class qrox_traits final : public tensor_traits_base {
                 }
             };
             if(w->type==GGML_TYPE_Q4_K) tile((const qrox::Pair4*)w->data);
+            else if(w->type==GGML_TYPE_Q6_K) tile((const qrox::Pair6*)w->data);
             else tile((const qrox::Pair*)w->data);
         };
         if(dynamic_rows(op)) {

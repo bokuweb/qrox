@@ -102,6 +102,7 @@ int main(int argc,char **argv) {
     auto *pool=ggml_threadpool_new(&params);
     puts("type,k,b,threads,median_us,p95_us,checksum,verified_max_abs");
     for (auto t : {GGML_TYPE_IQ4_XS,GGML_TYPE_Q4_K,GGML_TYPE_Q5_K}) run(t,2048,512,nth,reps,pool);
+    if(getenv("PROFILE_Q6")) run(GGML_TYPE_Q6_K,2048,512,nth,reps,pool);
     for (auto t : {GGML_TYPE_Q5_K,GGML_TYPE_Q6_K}) run(t,512,2048,nth,reps,pool);
     ggml_threadpool_free(pool);
 }

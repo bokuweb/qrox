@@ -112,6 +112,6 @@ int main() {
 #ifdef QROX_FUSION
     fusion(1); fusion(6);
 #endif
-    for (auto t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) check(t,2048,512,1);
+    for (auto t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) check(t,2048,512,1);
     for (auto t : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) check(t,512,2048,8);
 }
