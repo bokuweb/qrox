@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <cstdlib>
 #include <type_traits>
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
 #include <immintrin.h>
@@ -92,9 +93,10 @@ inline __m128i bias_pair(__m512i mins,const block_q8_K &y) {
     auto partial=_mm256_hadd_epi32(pairs,pairs);
     return _mm_add_epi32(_mm256_castsi256_si128(partial),_mm256_extracti128_si256(partial,1));
 }
-template<int N,class P> inline void dot(const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+template<int N,bool VectorBias,class P> inline void dot_pair(const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
     __m512 sums[N];
     float bias[N][2]={};
+    __m128 paired[N]={};
     for (int t=0;t<N;++t) sums[t]=_mm512_setzero_ps();
     const __m512i mask=_mm512_set1_epi8(15);
     for (int i=0;i<nb;++i) {
@@ -123,20 +125,45 @@ template<int N,class P> inline void dot(const P *p,int nb,const block_q8_K *cons
             }
         }
         const float d0=fp32(m[0].d), d1=fp32(m[1].d);
+        __m128 min_pair;
+        if constexpr(VectorBias) {
+            // Both GGUF row headers start with adjacent fp16 d and dmin.
+            const auto headers=_mm_unpacklo_epi32(_mm_loadu_si32(m),_mm_loadu_si32(m+1));
+            const auto f=_mm_cvtph_ps(headers);
+            min_pair=_mm_shuffle_ps(f,f,_MM_SHUFFLE(3,1,3,1));
+        }
         for (int t=0;t<N;++t) {
             const auto &y=ys[t][i];
             auto factor=_mm512_mask_blend_ps(0xff00,_mm512_set1_ps(d0*y.d),_mm512_set1_ps(d1*y.d));
             sums[t]=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[t]),sums[t]);
             auto corr=bias_pair(mins,y);
-            bias[t][0]-=(fp32(m[0].min)*y.d)*float(_mm_cvtsi128_si32(corr));
-            bias[t][1]-=(fp32(m[1].min)*y.d)*float(_mm_extract_epi32(corr,1));
+            if constexpr(VectorBias) {
+                const auto dm=_mm_mul_ps(min_pair,_mm_set1_ps(y.d));
+                paired[t]=_mm_fnmadd_ps(dm,_mm_cvtepi32_ps(corr),paired[t]);
+            } else {
+                bias[t][0]-=(fp32(m[0].min)*y.d)*float(_mm_cvtsi128_si32(corr));
+                bias[t][1]-=(fp32(m[1].min)*y.d)*float(_mm_extract_epi32(corr,1));
+            }
         }
     }
     for (int t=0;t<N;++t) {
         alignas(64) float v[16];
         _mm512_store_ps(v,sums[t]);
+        if constexpr(VectorBias) _mm_storel_epi64((__m128i*)bias[t],_mm_castps_si128(paired[t]));
         for (int l=0;l<2;++l) outs[t][row+l]=reduce8(v+8*l)+bias[t][l];
     }
+}
+
+inline bool vector_bias() {
+    static const bool enabled=[] {
+        const auto *s=std::getenv("QROX_VECTOR_BIAS");
+        return s && std::strcmp(s,"1")==0;
+    }();
+    return enabled;
+}
+template<int N,class P> inline void dot(const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+    if(vector_bias()) dot_pair<N,true>(p,nb,ys,outs,row);
+    else dot_pair<N,false>(p,nb,ys,outs,row);
 }
 #else
 template<int N,class P> inline void dot(const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {

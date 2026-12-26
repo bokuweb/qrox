@@ -1,0 +1,21 @@
+name: Compare packed Q4 and Q5 corrections
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  bias:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare vector correction
+        run: |
+          lscpu | grep '^Model name'
+          if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          ./build.sh --verify-only
+          export QROX_PACK=1 QROX_Q4=1 QROX_VECTOR_BIAS=1
+          build/packed
+          build/verify
+          QROX_COMPARE_BIAS=1 PROFILE_ALL_BATCHES=1 ./profile.sh 2 128

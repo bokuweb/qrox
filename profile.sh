@@ -6,6 +6,12 @@ reps=${2:-100}
 dir=$(mktemp -d "$PWD/build/profile.XXXXXX")
 echo "$dir"
 compare=${QROX_COMPARE_ROWS:-0}
+if [[ ${QROX_COMPARE_BIAS:-0} == 1 ]]; then
+    [[ $compare == 0 && -z ${QROX_COMPARE_WIDTH:-} ]] || exit 2
+    compare=1
+    export PROFILE_REFERENCE="$dir"
+    trap 'rm -f "$dir"/ref_*' EXIT
+fi
 if [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
     [[ $QROX_COMPARE_WIDTH == 6 || $QROX_COMPARE_WIDTH == 8 || $QROX_COMPARE_WIDTH == auto ]] || exit 2
     export PROFILE_PREFILL=1 PROFILE_Q6=1
@@ -13,7 +19,9 @@ if [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
 fi
 if [[ $compare == 1 ]]; then
     export QROX_PACK=${QROX_PACK:-1}
-    if [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
+    if [[ ${QROX_COMPARE_BIAS:-0} == 1 ]]; then
+        echo "base = packed scalar correction, qrox = packed vector correction"
+    elif [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
         echo "base = width 4, qrox = width $QROX_COMPARE_WIDTH"
     else
         echo "base = fixed packed rows, qrox = dynamic packed rows (mode ${QROX_ROW_MODE:-1})"
@@ -33,7 +41,10 @@ for v in base qrox qrox base; do
     i=$((i+1))
     if [[ $i == 1 ]]; then export PROFILE_WRITE=1; else unset PROFILE_WRITE; fi
     if [[ $v == qrox && ${QROX_PACK:-0} == 1 ]]; then export PROFILE_PACK=1; else unset PROFILE_PACK; fi
-    if [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
+    if [[ ${QROX_COMPARE_BIAS:-0} == 1 ]]; then
+        export PROFILE_PACK=1 QROX_VECTOR_BIAS=0
+        if [[ $v == qrox ]]; then export QROX_VECTOR_BIAS=1; fi
+    elif [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
         export PROFILE_PACK=1 QROX_EXPERT_WIDTH=4
         if [[ $v == qrox ]]; then export QROX_EXPERT_WIDTH=$QROX_COMPARE_WIDTH; fi
     elif [[ $compare == 1 ]]; then
