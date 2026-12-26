@@ -19,7 +19,7 @@ fi
 test "$(git -C "$fast" rev-parse HEAD)" = "$rev"
 # Upgrade the original generated worktree only if its diff is known verbatim.
 old=$(git -C "$fast" diff HEAD | git hash-object --stdin)
-if [[ $old == 0b3c0c5649528b53f621016e1d843bd0d0c2649f || $old == 9dc24f67e725dd7926fe2af7bee0beff71acadc9 || $old == fcc5cdade8fd26489bb1f095b7edeaad4fc3fa6b || $old == 04033f828496602294a8394704e36a5d8b9bbf76 || $old == ecdaf22940c0c0ec5dd52f2c1f35285789135454 || $old == 66bf327767f5bb356d7267574e6c31cd9c33decd || $old == 1ac533432cab181ebe9628385cf0be5a2adf5241 || $old == 2717924babdd2dbfe5c92849c4d417b72605adbb || $old == 8c52c5f6007dbb9262a24e910b288e5dcc0f0752 || $old == 683bc7701634bbfc55a3ce2cb1dd5124d2a7841b || $old == 417577b3a5948dcef12dbd0f79eda2e49e762bb5 || $old == e6dfd75df52c6b60f97b6809aa4ced88150698d0 || $old == e4fb78d55725c9834e8fb3e9b9e5ba68cba3754b || $old == 1a29127b36e9b7bda0b72b916ebe115c5eebc33e ]]; then
+if [[ $old == 37c98a4784bafd9b2b05d4c68f2a64dcf3881dbc || $old == 0b3c0c5649528b53f621016e1d843bd0d0c2649f || $old == 9dc24f67e725dd7926fe2af7bee0beff71acadc9 || $old == fcc5cdade8fd26489bb1f095b7edeaad4fc3fa6b || $old == 04033f828496602294a8394704e36a5d8b9bbf76 || $old == ecdaf22940c0c0ec5dd52f2c1f35285789135454 || $old == 66bf327767f5bb356d7267574e6c31cd9c33decd || $old == 1ac533432cab181ebe9628385cf0be5a2adf5241 || $old == 2717924babdd2dbfe5c92849c4d417b72605adbb || $old == 8c52c5f6007dbb9262a24e910b288e5dcc0f0752 || $old == 683bc7701634bbfc55a3ce2cb1dd5124d2a7841b || $old == 417577b3a5948dcef12dbd0f79eda2e49e762bb5 || $old == e6dfd75df52c6b60f97b6809aa4ced88150698d0 || $old == e4fb78d55725c9834e8fb3e9b9e5ba68cba3754b || $old == 1a29127b36e9b7bda0b72b916ebe115c5eebc33e ]]; then
     git -C "$fast" diff HEAD | git -C "$fast" apply --reverse
 fi
 if git -C "$fast" diff --quiet HEAD; then
@@ -58,5 +58,5 @@ fi
 for variant in qrox base; do
     cmake --build "build/$variant" -j "${JOBS:-8}" --target llama-batched-bench llama-completion llama-server
 done
-"${CXX:-c++}" -std=c++17 -I"$fast/common" -I"$fast/include" -I"$fast/ggml/include" draft-test.cpp -L"$lib" -Wl,-rpath,"$lib" -lllama-common -o build/draft-test
+"${CXX:-c++}" -std=c++17 -I"$fast/common" -I"$fast/include" -I"$fast/ggml/include" draft-test.cpp -L"$lib" -Wl,-rpath,"$lib" -lllama-common -lllama -o build/draft-test
 build/draft-test

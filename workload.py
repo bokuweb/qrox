@@ -23,12 +23,12 @@ def score(content, expected):
     return sum(k in obj and type(obj[k]) is type(v) and obj[k] == v for k, v in expected.items())
 
 
-def drafting(mode):
+def drafting(mode, key_size=3):
     spec, options = [], []
-    mode = {"adaptive":"copy16", "adaptive-mtp":"cascade"}.get(mode, mode)
+    mode = {"replay":"copy16", "adaptive":"copy16", "adaptive-mtp":"cascade"}.get(mode, mode)
     if mode.startswith("copy") or mode == "cascade":
         spec.append("ngram-simple")
-        options += ["--spec-ngram-simple-size-n", "3", "--spec-ngram-simple-size-m",
+        options += ["--spec-ngram-simple-size-n", str(key_size), "--spec-ngram-simple-size-m",
                     "8" if mode == "cascade" else mode[4:]]
     if mode.startswith("mtp") or mode == "cascade":
         spec.append("draft-mtp")
@@ -57,7 +57,8 @@ def kernel_options(args, mode):
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
     return dict(QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
                 QROX_EXPERT_WIDTH=str(getattr(args, "expert_width", 4) if use_pack else 4),
-                QROX_ADAPT_COPY=str(int(mode in ("adaptive", "adaptive-mtp"))),
+                QROX_COPY_REPLAY=str(int(mode == "replay")),
+                QROX_ADAPT_COPY=str(int(mode in ("replay", "adaptive", "adaptive-mtp"))),
                 QROX_Q8_PAIR=str(int(use_dense and getattr(args, "pair_q8", False))),
                 QROX_Q8=str(int(use_dense)), QROX_PACK=str(int(use_pack)),
                 QROX_DYNAMIC="decode" if mode == "hybrid" else str(int(mode == "dynamic")),
@@ -90,7 +91,7 @@ def measure(args, mode, jobs, log):
            "-ub", str(args.ubatch), "-b", str(max(2048, args.ubatch))]
     if args.low_memory:
         cmd += ["--no-repack", "--no-warmup"]
-    spec, options = drafting(mode)
+    spec, options = drafting(mode, args.copy_key_size)
     if spec:
         cmd += ["--spec-type", ",".join(spec), *options]
     env = dict(os.environ, **kernel_options(args, mode))
@@ -114,6 +115,7 @@ def measure(args, mode, jobs, log):
         elif stats["predicted_n"] != 128 or len(data["tokens"]) != 128:
             raise RuntimeError("Incomplete single generation")
         else:
+            stats["_ids"] = data["tokens"]
             stats["token_hash"] = hashlib.sha256(json.dumps(data["tokens"]).encode()).hexdigest()
         return stats
 
@@ -129,6 +131,8 @@ def measure(args, mode, jobs, log):
             except (URLError, TimeoutError):
                 time.sleep(.5)
         packed = packediq = packed4 = packed6 = packed8 = native6 = 0
+        if mode == "replay" and b"QROX_COPY_REPLAY 4\n" not in Path(log.name).read_bytes():
+            raise RuntimeError("Missing recurrent replay buffer, see " + log.name)
         if env["QROX_Q8"] == "1":
             startup = Path(log.name).read_bytes()
             packed8 = startup.count(b"QROX_PACKED_Q8 ")
@@ -178,7 +182,7 @@ def measure(args, mode, jobs, log):
         generated = sum(r["predicted_n"] for r in rows)
         longest = max(rows, key=lambda r:r["prompt_ms"]+r["predicted_ms"])
         return dict(critical_prompt_ms=longest["prompt_ms"], critical_decode_ms=longest["predicted_ms"],
-                    mode=mode, parallel=len(jobs), seconds=elapsed, peak_rss_kib=peak_rss_kib(server.pid),
+                    mode=mode, copy_replay=env["QROX_COPY_REPLAY"]=="1", parallel=len(jobs), seconds=elapsed, peak_rss_kib=peak_rss_kib(server.pid),
                     input_tokens=sum(r["prompt_n"] for r in rows), output_tokens=generated,
                     end_to_end_tps=generated/elapsed, draft_tokens=draft, accepted_tokens=accepted,
                     single_tps=rows[0]["predicted_per_second"] if len(rows)==1 else None,
@@ -200,6 +204,18 @@ def measure(args, mode, jobs, log):
             server.wait()
 
 
+def record_prefix(row, baseline):
+    """Keep raw IDs in memory only. Compare against the first completed base run."""
+    if row["parallel"] == 1:
+        ids = row["timings"][0].pop("_ids")
+        if baseline is None and row["mode"] == "base":
+            baseline = ids
+        if baseline is not None:
+            row["matching_prefix"] = next((i for i, (a, b) in enumerate(zip(ids, baseline))
+                                           if a != b), min(len(ids), len(baseline)))
+    return baseline
+
+
 def compare_modes(grouped, parallel):
     """Print measured medians even for slower or excluded configurations."""
     reference = grouped.get("base", [])
@@ -217,6 +233,8 @@ def compare_modes(grouped, parallel):
         for key in ("single_tps", "seconds", "critical_prompt_ms", "critical_decode_ms"):
             if all(r.get(key) is not None for r in rows):
                 fields.append(f"{key}={median(rows,key):.3f}")
+        if all("matching_prefix" in r for r in rows):
+            fields.append(f"min_prefix={min(r['matching_prefix'] for r in rows)}/128")
         if parallel == 6:
             fields.append(f"min_correct={min(r['correct'] for r in rows)}/30")
         if len(hashes)==1 and None not in hashes and all(digest(r) for r in rows):
@@ -269,7 +287,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=[*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","adaptive","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=[*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","replay","adaptive","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--single-only", action="store_true", help="Only run the 128-token generation check")
     p.add_argument("--low-memory", action="store_true", help="Disable weight repacking and startup warmup")
@@ -278,6 +296,7 @@ def main():
     p.add_argument("--pair-q8", action="store_true", help="Group scales for consecutive Q8_0 blocks in dense modes")
     p.add_argument("--with-body", action="store_true", help="Add Q8_0 except output to packed Expert modes")
     p.add_argument("--dense-spec", action="store_true")
+    p.add_argument("--copy-key-size", type=int, choices=range(1,17), default=3)
     p.add_argument("--pack-copy", action="store_true")
     p.add_argument("--pack-mtp", action="store_true")
     p.add_argument("--ctx", type=int, default=8192)
@@ -304,6 +323,11 @@ def main():
         cpu = Path("/proc/cpuinfo")
         if not cpu.exists() or "avx512_vnni" not in cpu.read_text().split():
             p.error("Pack requires Linux AVX-512 VNNI. Use --modes base qrox mtp2 mtp4 elsewhere.")
+    for mode in args.modes:
+        spec, options = drafting(mode, args.copy_key_size)
+        if "ngram-simple" in spec and args.copy_key_size > int(options[3]):
+            p.error(f"--copy-key-size exceeds draft length for {mode}")
+    baseline = None
     results = []
     args.out.mkdir(parents=True,exist_ok=False)
     with (args.out/"results.jsonl").open("x") as out:
@@ -312,6 +336,7 @@ def main():
                 for jobs in batches:
                     with (args.out/f"{mode}-{i}-{len(jobs)}.log").open("x") as log:
                         row=measure(args,mode,jobs,log)
+                    baseline = record_prefix(row, baseline)
                     results.append(row)
                     print(json.dumps(dict(row,run=i)),file=out,flush=True)
                     print({k:v for k,v in row.items() if k not in ("timings","command")}, flush=True)

@@ -36,3 +36,24 @@ awk '/^QROX_OP ADD /{n++}n>3' build/check-trace/qrox-0-1.log | python3 trace.py
 ```
 
 末尾の抽出はこの入力の先頭 3 グラフを除外する。Q8_OUTPUT_B1 が 127 回であることを確認する。
+
+## 履歴コピーと再帰層の巻き戻し
+
+同じ単独入力、4 スレッド、各 1 回。通常生成の最初の 128 ID と照合した。先頭一致 22 は 23 トークン目で初めて異なることを示す。base 測定中に別バイナリのビルドが一部重なったため、速度差は参考値。
+
+| モード | 生成 tok/s | 採用 / 提案 | 先頭一致 | ID 列の SHA-256 先頭 12 文字 |
+|---|---:|---:|---:|---|
+| llama.cpp | 9.134 | — | 128 | a81028c562b9 |
+| adaptive | 8.627 | 7 / 24 | 22 | 60103bb2e682 |
+| replay | 8.538 | 7 / 23 | 22 | e65b3fd3f4e8 |
+
+起動ログで `QROX_COPY_REPLAY 4` を確認した。巻き戻しバッファの利用で速度向上は確認できず、どちらも出力不一致で除外した。別の試行で MTP 1 段と 2 段も先頭 22 トークンが一致した。分岐の原因は未特定。
+
+固定上限 16 の copy16 では照合長 4、6、10 の順に先頭一致 43、22、22、採用数 7/16、5/16、1/16。いずれも全体一致には至らなかった。照合長 4 の測定と MTP 2 段の測定は一部同時実行のため、この試行の速度は比較しない。
+
+```sh
+python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only --low-memory --modes base adaptive replay --runs 1 --out build/check-replay
+for n in 4 6 10; do
+    python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only --low-memory --modes base copy16 --copy-key-size "$n" --runs 1 --out "build/check-key-$n"
+done
+```

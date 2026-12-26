@@ -241,7 +241,12 @@ python3 workload.py "$model" cases.json --modes base body dense combined --runs 
 
 `QROX_PACK=1 QROX_Q4=only` は Q5_K を通常配置に保つ。workload.py の `q4only` はこの設定、`body4` はさらに出力層以外の Q8_0 を、`dense4` は出力層を含む Q8_0 を再配置する。
 
-`adaptive` は履歴コピーの候補長をリクエストごとに 4 から始め、上限まで全採用なら倍増、途中で外れれば採用数 + 2 にする（最大 16）。`adaptive-mtp` は最大 8、候補がない時は MTP を最大 2 トークン使う。直接 llama-server を使う場合は ngram-simple と `QROX_ADAPT_COPY=1` を併用する。小型 stories260K の反復入力で固定長 16 と可変長の 128 トークンは base と一致し、採用数 / 候補数は 37 / 102 と 35 / 56。Qwen4 の採用率は別途測定が必要。
+`adaptive` は履歴コピーの候補長をリクエストごとに 4 から始め、上限まで全採用なら倍増、途中で外れれば採用数 + 2 にする（最大 16）。`adaptive-mtp` は最大 8、候補がない時は MTP を最大 2 トークン使う。直接 llama-server を使う場合は ngram-simple と `QROX_ADAPT_COPY=1` を併用する。小型 stories260K の反復入力で固定長 16 と可変長の 128 トークンは base と一致し、採用数 / 候補数は 37 / 102 と 35 / 56。Qwen4 の結果は [M1 Pro の実測](profiles/m1-qwen4/README.md) に記載。
+
+`replay` は `adaptive` と同じ候補を作り、候補長 4 以下では再帰層の状態全体の保存・復元を省く。直接実行する場合は ngram-simple 単独で `QROX_ADAPT_COPY=1 QROX_COPY_REPLAY=1` を指定する。5 以上は通常のチェックポイント処理を使う。workload.py は起動時に巻き戻せる長さが 4 であることを確認する。既定では無効。
+
+`--copy-key-size N` は履歴照合の最小長を変更する（既定 3、各モードの最大候補長以下）。単独生成の比較では `--modes base adaptive replay` のように base を先頭に置く。最初の base 測定以降、先頭から連続で一致した生成 ID 数を `matching_prefix` に記録する。生成 ID 自体はファイルに残さない。順位判定は従来どおり 128 トークン全体のハッシュを使う。
+
 
 ```sh
 python3 workload.py "$model" cases.json --modes base q4only body4 dense4 --out build/q4-only

@@ -1,3 +1,38 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index dd0685d..a96da03 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -2113,6 +2113,11 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
+     }
+ 
+     if (llama_n_rs_seq(ctx) > 0) {
++        if (const char * replay = std::getenv("QROX_COPY_REPLAY")) {
++            if (std::string(replay) == "1") {
++                fprintf(stderr, "QROX_COPY_REPLAY %u\n", llama_n_rs_seq(ctx));
++            }
++        }
+         COM_TRC("%s", "the context supports bounded partial sequence removal\n");
+         return COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+     }
+@@ -2266,6 +2271,18 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.n_ctx             = params.n_ctx;
+     cparams.n_seq_max         = params.n_parallel;
+     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
++    // Keep short prompt-lookup probes in the recurrent replay buffer. The
++    // server still checkpoints drafts longer than the reserved window.
++    const auto & spec = params.speculative;
++    if (std::find(spec.types.begin(), spec.types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) != spec.types.end() &&
++        std::all_of(spec.types.begin(), spec.types.end(), [](auto t) {
++            return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE;
++        })) {
++        const char * replay = std::getenv("QROX_COPY_REPLAY");
++        if (replay && std::string(replay) == "1") {
++            cparams.n_rs_seq = std::min<uint32_t>(4, spec.ngram_simple.size_m);
++        }
++    }
+     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
+     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
+     cparams.n_batch           = params.n_batch;
 diff --git a/common/ngram-map.cpp b/common/ngram-map.cpp
 index d1cb451..15a5d91 100644
 --- a/common/ngram-map.cpp

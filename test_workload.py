@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from workload import peak_rss_kib, kernel_options, drafting, score, select
+from workload import record_prefix, peak_rss_kib, kernel_options, drafting, score, select
 
 
 def single(mode, rate, digest="same"):
@@ -110,6 +110,26 @@ class Rankings(unittest.TestCase):
                         timings=[dict(text_hash=digest)]*6)
         out = report([row("base", 2**20, "a"), row("pack6", 2**21, "b")])
         self.assertIn("exact_runs=0/1 rss_gib=2.000 delta_gib=+1.000", out)
+
+    def test_matching_prefix(self):
+        baseline = None
+        for mode, ids, expected in [("qrox",[1,2],None), ("base",[1,2],2),
+                                    ("replay",[1,3],1), ("base",[2,2],0)]:
+            row = single(mode, 5)
+            row["timings"][0]["_ids"] = ids
+            baseline = record_prefix(row, baseline)
+            self.assertNotIn("_ids", row["timings"][0])
+            self.assertEqual(row.get("matching_prefix"), expected)
+        self.assertEqual(record_prefix(long("base", 5), baseline), [1,2])
+
+    def test_copy_replay(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        self.assertEqual(drafting("replay", 6), drafting("adaptive", 6))
+        self.assertEqual(drafting("replay", 6)[1][1::2], ["6", "16"])
+        for mode in ("base", "adaptive", "adaptive-mtp", "replay"):
+            opts = kernel_options(args, mode)
+            self.assertEqual(opts["QROX_COPY_REPLAY"], str(int(mode == "replay")))
+            self.assertEqual(opts["QROX_ADAPT_COPY"], str(int(mode != "base")))
 
     def test_adaptive(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)

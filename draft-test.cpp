@@ -1,7 +1,25 @@
 #include "ngram-map.h"
 #include <cassert>
+#include <cstdlib>
 
 int main() {
+    common_params params;
+    auto & spec = params.speculative;
+    auto window_size = [&]() { return common_context_params_to_llama(params).n_rs_seq; };
+    setenv("QROX_COPY_REPLAY", "1", 1);
+    assert(window_size() == 0);
+    spec.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+    spec.ngram_simple.size_m = 16;
+    assert(window_size() == 4);
+    spec.ngram_simple.size_m = 2;
+    assert(window_size() == 2);
+    spec.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+    spec.draft.n_max = 3;
+    assert(window_size() == 3);
+    spec.types.pop_back();
+    unsetenv("QROX_COPY_REPLAY");
+    assert(window_size() == 0);
+
     auto draft=[](llama_tokens history) {
         return common_ngram_simple_draft({3,8},history,3);
     };
