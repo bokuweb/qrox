@@ -1,6 +1,6 @@
 # qrox
 
-Qwen4-35B-A3B UD-Q4_K_M 用の CPU 推論実験。対象は EC2 c7a.8xlarge（第4世代 AMD EPYC、32 vCPU、64 GiB）。単独生成は 26.8 から 107.2 tok/s、長文 6 件の完了時間は 52.8 秒から 13.2 秒（抽出 30/30 維持）を目指す。両方とも同じ条件の llama.cpp 比 4 倍を確認する。**c7a.8xlarge での実モデル速度と抽出精度は未測定。** [Qwen4 グラフの動作確認](profiles/qwen4-smoke.md) には重みをゼロにしたファイルを使った。
+Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8xlarge（第4世代 AMD EPYC、32 vCPU、64 GiB）。単独生成は 26.8 から 107.2 tok/s、長文 6 件の完了時間は 52.8 秒から 13.2 秒（抽出 30/30 維持）を目指す。両方とも同じ条件の llama.cpp 比 4 倍を確認する。**c7a.8xlarge での実モデル速度と抽出精度は未測定。** [Apple M1 Pro 実重み測定](profiles/m1-qwen4/README.md)には実際の GGUF を使った。別の [Qwen4 グラフの動作確認](profiles/qwen4-smoke.md) には重みをゼロにしたファイルを使った。
 
 ## 実装
 
@@ -31,7 +31,7 @@ QROX_PACK=1 python3 bench.py "$model"
 
 上の実モデル測定は AVX-512 VNNI 向け。再配置を使わない対照実験では `QROX_PACK=1` を外す。bench.py と workload.py は再配置を指定したとき、読み込みログから対象テンソル数を数え、0 件なら測定を中止する。
 
-`--verify-only` はモデル不要。Rust の分割テストに加え、合成データで通常配置の 5 種の行列と 1、2、4、6、8 トークンの出力を、同じ入力の先頭部分を含む 9 トークンの汎用経路と全要素比較する。Q5_K の再配置後も同じ比較を行う。AVX-512 VNNI 非対応環境ではスカラー実装で配置を確認する。絶対誤差の上限は合成グラフで 1e-4。モデル全体での生成一致は別途検証が必要。
+`--verify-only` はモデル不要。Rust の分割テストに加え、合成データで通常配置の 6 種の行列と 1、2、4、6、8 トークンの出力を、同じ入力の先頭部分を含む 9 トークンの汎用経路と全要素比較する。Q5_K の再配置後も同じ比較を行う。AVX-512 VNNI 非対応環境ではスカラー実装で配置を確認する。絶対誤差の上限は合成グラフで 1e-4。モデル全体での生成一致は別途検証が必要。
 
 ## 比較方法
 
@@ -277,3 +277,57 @@ python3 workload.py "$model" cases.json --modes base qrox q6only pack6 body6 den
 `PROFILE_Q6=1` は gate/up の Q6_K 形状を追加し、同じ入力から通常の Weighted sum（UD-Q4_K_M）と UD-Q6_K weighted を出す。どちらも Expert 120 演算の加重合計。`q6only` は Q6_K のみ、`pack6` は Q5_K と Q6_K、`body6` と `dense6` は Q6_K に出力層を除く / 含む Q8_0 を追加する。
 
 UD-Q4_K_M で Q4_K・Q5_K・Q6_K を一緒に試すには `--modes base pack4 mixed` を指定する。IQ4_XS は元のカーネルを使う。Linux ではサーバーの起動からリクエスト完了までの VmHWM を `peak_rss_kib` に記録する。元のマップや KV キャッシュも含む。6 件の各回答の SHA-256 は `timings[].text_hash` に保存する。
+
+`--modes base mixed all4` の `all4` は IQ4_XS の 16 テンソルにも再配置を適用する（`QROX_IQ4=1`）。隣接する 32 要素のグループを下位・上位のニブルに格納し、AVX-512 のバイトシャッフルで 16 値の表を引く。2 行で元と同じ 272 バイト。`--with-body` は Expert 再配置モードに出力層以外の Q8_0 再配置も追加する。base は変わらない。
+
+### Xeon 6975P-C での合成測定
+
+[CI d1f1f28](https://github.com/bokuweb/qrox/actions/runs/51958756648) の [形状別時間と誤差](profiles/experts-51958756648.txt)。2 スレッド、各回 256 Expert から 8 個を選択。各行は同じ形状での llama.cpp 時間を qrox 時間で割った値。1・6 入力は生成時、128 入力は入力処理時の行列形状を想定。120 演算の加重合計には変更していない Expert も含み、測定のばらつきがある。実モデルの tok/s や 6 リクエストの完了時間には換算できない。
+
+| 対象 | 再配置 | 1 入力 | 6 入力 | 128 入力 |
+|---|---|---:|---:|---:|
+| Q6_K gate/up 単体 | Q6_K | 1.279x | 1.119x | 1.736x |
+| Q6_K down 単体 | Q6_K | 1.090x | 1.343x | 1.870x |
+| UD-Q6_K 加重 | Q6_K | 1.090x | 1.120x | 1.426x |
+| UD-Q4_K_M 加重 | Q6_K | 0.972x | 1.041x | 1.002x |
+| UD-Q4_K_M 加重 | Q4_K | 1.241x | 1.149x | 1.203x |
+| UD-Q4_K_M 加重 | Q4_K と Q5_K | 1.380x | 1.309x | 1.717x |
+
+Q6_K の合成プロファイルで、同じ入力の通常経路との差は 1・6 入力とも最大絶対誤差 0。128 入力で gate/up は 1.53e-5、down は 6.68e-6 以下。別の 9 入力グラフと先頭部分を比較する検証では最大 1.34e-5。いずれも許容値 1e-4 以内。UD-Q6_K の実モデル出力は未確認。
+
+### AMD EPYC 9V74 での合成測定
+
+[CI 44257b8](https://github.com/bokuweb/qrox/actions/runs/51959940331) の [全測定値](profiles/experts-51959940331.txt)。AVX-512 VNNI、2 スレッド。Q4 は `all4`、Q6 は `pack6` 相当。全種類を再配置して通常の ggml と比較。いずれも 32 vCPU の EC2 上での実モデル計測は未実施。
+
+| 対象 | 1 入力 | 6 入力 | 128 入力 |
+|---|---:|---:|---:|
+| IQ4_XS gate/up | 1.316x | 1.329x | 1.606x |
+| Q4_K gate/up | 1.110x | 1.141x | 1.549x |
+| Q5_K gate/up | 0.643x | 0.666x | 1.438x |
+| Q5_K down | 0.910x | 0.955x | 1.824x |
+| Q6_K gate/up | 0.945x | 1.006x | 1.602x |
+| Q6_K down | 1.596x | 1.721x | 2.268x |
+| UD-Q4_K_M 加重 | 0.984x | 1.023x | 1.675x |
+| UD-Q6_K 加重 | 1.006x | 1.068x | 1.763x |
+
+Q6_K の gate/up と down は 1・6 入力で最大絶対誤差 0、128 入力でそれぞれ 1.53e-5、6.68e-6 以下。IQ4_XS は 0、0、1.15e-5 以下。Q6_K・IQ4_XS では入力グループごとに符号付き 8 ビットの両端を含む値を与え、元の重みを ggml で復元した整数積和とも完全一致した。
+
+短い入力では Q5_K が遅くなるため、Q5_K だけを標準経路に残す構成も選べる。Q4 版は `selective4`（IQ4_XS、Q4_K、Q6_K）、Q6 版は `q6only`。いずれも起動時に決まり、入力処理と生成で共通。出力の一致、入力時間、生成速度、6 件の完了時間、メモリの増分を比較するには以下を実行する。
+
+```sh
+python3 workload.py "$model4" cases.json --modes base qrox selective4 all4 --with-body --runs 3 --out build/q4-body
+python3 workload.py "$model6" cases.json --modes base qrox q6only pack6 --with-body --runs 3 --out build/q6-body
+```
+
+### AMD EPYC 9V45 での Q5_K 切り替え比較
+
+[CI 18d26e0](https://github.com/bokuweb/qrox/actions/runs/51960286346) の [形状別時間と誤差](profiles/experts-51960286346.txt)。同じ 2 スレッドのランナーで、構成ごとに llama.cpp を測り直した。合成 Expert 120 演算の加重合計のみ。Q8_0 は含まない。
+
+| 構成 | 1 入力 | 6 入力 | 128 入力 |
+|---|---:|---:|---:|
+| UD-Q4_K_M 全形式 | 1.075x | 1.175x | 1.870x |
+| UD-Q4_K_M Q5_K を除外 | 1.163x | 1.207x | 1.402x |
+| UD-Q6_K 全形式 | 1.140x | 1.187x | 2.173x |
+| UD-Q6_K Q5_K を除外 | 1.337x | 1.319x | 1.894x |
+
+Q5_K を標準経路に残すと短い入力で改善し、128 入力では遅くなった。Q6_K の down 単体は 128 入力で 3.398 倍、gate/up は 2.276 倍（全形式再配置）。Q6_K の最大絶対誤差は 9V74 と同じ。抽出タスクでの有利な設定は、入力処理と生成の比率によって変わる。
