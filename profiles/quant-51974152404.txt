@@ -1,0 +1,48 @@
+https://github.com/bokuweb/qrox/actions/runs/51974152404
+f74e7d8
+2 threads, synthetic Q8_0, QROX_CONTIGUOUS=1
+Model name:                              AMD EPYC 9V74 80-Core Processor
+Parallel=0
+Q8 K=256 rows=8192 B=1 max_abs=3.8147e-06 base_us=49.7 packed_us=14.8 3.348x
+Q8 K=512 rows=2048 B=1 max_abs=3.8147e-06 base_us=21.9 packed_us=7.6 2.889x
+Q8 K=2048 rows=512 B=1 max_abs=1.14441e-05 base_us=19.9 packed_us=8.0 2.497x
+Q8 K=4096 rows=2048 B=1 max_abs=2.47955e-05 base_us=151.4 packed_us=75.1 2.017x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=38.0 packed_us=17.7 2.142x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.5 packed_us=19.2 2.006x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=4.1 packed_us=2.4 1.700x
+Q8 K=2048 rows=8192 B=1 max_abs=1.90735e-05 base_us=402.7 packed_us=343.4 1.173x
+Q8 K=2048 rows=12288 B=1 max_abs=1.71661e-05 base_us=706.9 packed_us=672.3 1.051x
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=84.820 packed_ms=75.805 1.119x
+Parallel=1
+Q8 K=256 rows=8192 B=1 max_abs=3.8147e-06 base_us=50.0 packed_us=14.9 3.356x
+Q8 K=512 rows=2048 B=1 max_abs=3.8147e-06 base_us=21.8 packed_us=7.3 2.992x
+Q8 K=2048 rows=512 B=1 max_abs=1.14441e-05 base_us=19.5 packed_us=7.7 2.545x
+Q8 K=4096 rows=2048 B=1 max_abs=2.47955e-05 base_us=148.5 packed_us=67.4 2.205x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=47.5 packed_us=17.5 2.716x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.6 packed_us=19.3 1.999x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=4.0 packed_us=2.1 1.874x
+Q8 K=2048 rows=8192 B=1 max_abs=1.90735e-05 base_us=381.9 packed_us=299.1 1.277x
+Q8 K=2048 rows=12288 B=1 max_abs=1.71661e-05 base_us=636.7 packed_us=619.9 1.027x
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=86.706 packed_ms=77.487 1.119x
+Parallel=1
+Q8 K=256 rows=8192 B=1 max_abs=3.8147e-06 base_us=51.0 packed_us=15.3 3.343x
+Q8 K=512 rows=2048 B=1 max_abs=3.8147e-06 base_us=21.9 packed_us=7.1 3.073x
+Q8 K=2048 rows=512 B=1 max_abs=1.14441e-05 base_us=19.2 packed_us=7.6 2.545x
+Q8 K=4096 rows=2048 B=1 max_abs=2.47955e-05 base_us=147.4 packed_us=57.3 2.570x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=38.0 packed_us=16.2 2.340x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.5 packed_us=18.9 2.042x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.2 packed_us=1.9 1.640x
+Q8 K=2048 rows=8192 B=1 max_abs=1.90735e-05 base_us=385.0 packed_us=298.1 1.291x
+Q8 K=2048 rows=12288 B=1 max_abs=1.71661e-05 base_us=604.1 packed_us=590.3 1.023x
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=85.205 packed_ms=76.871 1.108x
+Parallel=0
+Q8 K=256 rows=8192 B=1 max_abs=3.8147e-06 base_us=49.9 packed_us=15.0 3.332x
+Q8 K=512 rows=2048 B=1 max_abs=3.8147e-06 base_us=21.9 packed_us=7.5 2.944x
+Q8 K=2048 rows=512 B=1 max_abs=1.14441e-05 base_us=19.2 packed_us=8.2 2.353x
+Q8 K=4096 rows=2048 B=1 max_abs=2.47955e-05 base_us=151.0 packed_us=74.2 2.036x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=38.1 packed_us=17.9 2.133x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.9 packed_us=19.0 2.041x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.3 packed_us=2.4 1.374x
+Q8 K=2048 rows=8192 B=1 max_abs=1.90735e-05 base_us=384.9 packed_us=315.0 1.222x
+Q8 K=2048 rows=12288 B=1 max_abs=1.71661e-05 base_us=581.8 packed_us=568.1 1.024x
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=84.472 packed_ms=76.425 1.105x
