@@ -764,3 +764,17 @@ for format in q45 q6; do
     PROFILE_PREFILL=1 PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes ./profile.sh 2 208
 done
 ```
+
+### 単独生成の先読みと Expert の直接分担
+
+EPYC 9V74、2 スレッドの合成グラフで測定。各変更は別のジョブで比較した。推論全体の速度は未測定。
+
+- [Q8_0 先読み](profiles/prefetch-51986874117.txt) は 413 行列、2,401,189,888 バイトを 1 回ずつ読む。各条件 12 回の中央値を 0、4、8、8、4、0 ブロック先の順に測定して 2 回分を平均した。既存 62.696 ms、4 ブロック先 74.793 ms、8 ブロック先 68.647 ms。既存経路と先読み経路で 7 スレッドの出力ダンプが一致した。両方とも遅いため先読み実装は取り下げた。再現用の実装と手順は [bcc0096](https://github.com/bokuweb/qrox/blob/bcc0096/.github/workflows/prefetch.yml) に残している。
+- [直接分担](profiles/direct-51987032374.txt) は B=1 で 8 スロット分の出力行を連結して分担し、各スレッド内で必要な入力を量子化する。256 Expert の集計と同期が不要になり、同じ入力を複数のスレッドで量子化する場合がある。UD-Q4_K_M 加重で 27.07 → 27.75 ms、UD-Q6_K 加重で 27.43 → 28.09 ms。経路が変わらない対照群 B=6 は 0.989× と 0.996×。全要素の最大絶対差は 0。7 および 32 スレッドで参照出力との検査も通過。32 コアでの速度は未測定のため `QROX_DIRECT_DECODE=1` のみで有効。`QROX_DYNAMIC` による動的分担が有効な場合はそちらを優先する。
+
+```sh
+./build.sh --verify-only
+export QROX_PACK=1 QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1
+QROX_DIRECT_DECODE=1 build/verify 32
+PROFILE_Q6=1 QROX_COMPARE_DIRECT=1 ./profile.sh 2 384
+```

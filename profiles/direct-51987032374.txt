@@ -1,0 +1,32 @@
+https://github.com/bokuweb/qrox/actions/runs/51987032374
+48f5a76, 2 threads, random routing, grouped vs direct
+Model name:                              AMD EPYC 9V74 80-Core Processor
+iq4_xs K=2048 B=1 max_abs=0
+iq4_xs K=2048 B=6 max_abs=0
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=6 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=6 max_abs=0
+B type K baseline_us qrox_us speedup
+1 iq4_xs 2048 147.9 150.0 0.987x
+1 q4_K 2048 134.2 136.5 0.983x
+1 q5_K 512 358.2 365.1 0.981x
+1 q5_K 2048 329.5 345.6 0.953x
+1 q6_K 512 191.6 198.3 0.966x
+1 q6_K 2048 192.1 189.6 1.013x
+Weighted sum (ms) 27.07 27.75 0.976x
+UD-Q6_K weighted (ms) 27.43 28.09 0.976x
+6 iq4_xs 2048 848.9 879.7 0.965x
+6 q4_K 2048 785.1 804.8 0.976x
+6 q5_K 512 2092.9 2092.9 1.000x
+6 q5_K 2048 1936.2 1956.4 0.990x
+6 q6_K 512 1033.9 1033.9 1.000x
+6 q6_K 2048 1069.3 1070.1 0.999x
+Weighted sum (ms) 157.49 159.25 0.989x
+UD-Q6_K weighted (ms) 154.64 155.33 0.996x
