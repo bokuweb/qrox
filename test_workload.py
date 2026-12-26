@@ -25,9 +25,10 @@ class Rankings(unittest.TestCase):
     def test_kernel_combinations(self):
         args = SimpleNamespace(pack_copy=True, pack_mtp=False, dense_spec=True)
         for mode, flags in {"base":"00", "qrox":"00", "pack":"10", "dense":"01",
-                            "body":"01", "combined":"11", "mtp2":"01", "cascade":"11", "copy8":"11"}.items():
+                            "body":"01", "body4":"11", "dense4":"11","q4only":"10", "combined":"11", "mtp2":"01", "cascade":"11", "copy8":"11"}.items():
             env = kernel_options(args, mode)
-            self.assertEqual(env["QROX_SKIP_LOGITS"], str(int(mode == "body")))
+            self.assertEqual(env["QROX_SKIP_LOGITS"], str(int(mode in ("body","body4"))))
+            self.assertEqual(env["QROX_Q4"] == "only", mode in ("q4only","body4","dense4"))
             self.assertEqual(env["QROX_PACK"] + env["QROX_Q8"], flags, mode)
 
     def test_cascade(self):

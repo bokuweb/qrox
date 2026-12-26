@@ -37,13 +37,15 @@ def drafting(mode):
 
 def kernel_options(args, mode):
     spec, _ = drafting(mode)
-    use_pack = (mode in ("pack", "combined", "dynamic", "pack4", "hybrid")
+    only4 = mode in ("q4only", "body4", "dense4")
+    use_pack = (only4 or mode in ("pack", "combined", "dynamic", "pack4", "hybrid")
                 or (args.pack_mtp and "draft-mtp" in spec)
                 or (args.pack_copy and "ngram-simple" in spec))
-    use_dense = mode in ("dense", "body", "combined") or (args.dense_spec and bool(spec))
+    use_dense = mode in ("dense", "body", "combined", "body4", "dense4") or (args.dense_spec and bool(spec))
     return dict(QROX_Q8=str(int(use_dense)), QROX_PACK=str(int(use_pack)),
                 QROX_DYNAMIC="decode" if mode == "hybrid" else str(int(mode == "dynamic")),
-                QROX_SKIP_LOGITS=str(int(mode == "body")), QROX_Q4=str(int(mode == "pack4")))
+                QROX_SKIP_LOGITS=str(int(mode in ("body", "body4"))),
+                QROX_Q4="only" if only4 else str(int(mode == "pack4")))
 
 
 def measure(args, mode, jobs, log):
@@ -97,7 +99,7 @@ def measure(args, mode, jobs, log):
         if env["QROX_Q8"] == "1":
             startup = Path(log.name).read_bytes()
             packed8 = startup.count(b"QROX_PACKED_Q8 ")
-            if mode == "body" and b"QROX_PACKED_Q8 output.weight" in startup:
+            if env["QROX_SKIP_LOGITS"] == "1" and b"QROX_PACKED_Q8 output.weight" in startup:
                 raise RuntimeError("Output projection unexpectedly repacked")
             if not packed8:
                 raise RuntimeError("No Q8_0 tensors repacked, see " + log.name)
@@ -105,9 +107,11 @@ def measure(args, mode, jobs, log):
             startup = Path(log.name).read_bytes()
             packed = startup.count(b"QROX_PACKED_Q5 ")
             packed4 = startup.count(b"QROX_PACKED_Q4 ")
-            if mode=="pack4" and not packed4:
+            if env["QROX_Q4"] != "0" and not packed4:
                 raise RuntimeError("No Q4_K tensors repacked, see " + log.name)
-            if not packed:
+            if env["QROX_Q4"] == "only" and packed:
+                raise RuntimeError("Q5_K unexpectedly repacked, see " + log.name)
+            if env["QROX_Q4"] != "only" and not packed:
                 raise RuntimeError("No Q5_K tensors repacked, see " + log.name)
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
             start = time.monotonic()
@@ -173,7 +177,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=["base","qrox","dense","body","combined","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=["base","qrox","dense","body","combined","q4only","body4","dense4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--dense-spec", action="store_true")
     p.add_argument("--pack-copy", action="store_true")

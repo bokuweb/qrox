@@ -3,6 +3,7 @@
 #include <cstdlib>
 static bool pack_type(enum ggml_type type) {
     const char *q4=std::getenv("QROX_Q4");
+    if(q4 && !std::strcmp(q4,"only")) return type==GGML_TYPE_Q4_K;
     return type==GGML_TYPE_Q5_K || (type==GGML_TYPE_Q4_K && q4 && !std::strcmp(q4,"1"));
 }
 static ggml_backend_buffer_t install_pack(ggml_context *ctx,ggml_tensor *&w) {

@@ -32,6 +32,14 @@ jobs:
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then export QROX_PACK=1; fi
           ./profile.sh 2 80
+      - name: Compare Q4 only against stock ggml
+        run: |
+          if grep -qw avx512_vnni /proc/cpuinfo; then
+            QROX_Q4=only QROX_PACK=1 build/verify
+            QROX_Q4=only QROX_PACK=1 ./profile.sh 2 80
+          else
+            QROX_Q4=only QROX_PACK=test-scalar build/verify
+          fi
       - name: Compare packed row scheduling
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then
