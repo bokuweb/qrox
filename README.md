@@ -464,3 +464,34 @@ QROX_CONTIGUOUS=1 python3 workload.py "$model4" cases.json --modes base singleto
 | UD-Q6_K | 512 | 1.326 倍 | 1.415 倍 |
 
 512 トークンで Q5_K down は 0.749 倍から 0.993 倍、gate/up は 0.800 倍から 1.060 倍に改善。hybrid でも IQ4_XS が 0.646 倍、Q4_K が 0.829 倍で、UD-Q4_K_M 全体の Expert 時間は標準を上回る。標準 ggml の出力との要素ごとの最大絶対誤差は両設定を通じて 2.29 × 10⁻⁵ 以内。実モデルの抽出精度はこの比較では検証していない。
+
+### 4 ビット Expert のタイル演算
+
+UD-Q4_K_M の gate/up のうち 16 個が IQ4_XS、48 個が Q4_K。この 64 個で短い入力と長い入力の両方を扱うため、次の経路を比較した。
+
+| workload.py の設定 | IQ4_XS と Q4_K の配置 | 同じ Expert に 12 件以上集まった場合 |
+|---|---|---|
+| `--modes singleton4 --expert-width hybrid` | 2 行ずつ再配置 | 通常の qrox |
+| `--modes tiled4 --expert-width hybrid` | 元の GGUF 配置 | 標準 ggml のタイル演算 |
+| `--modes singleton4 --expert-width pairs` | 2 行ずつ再配置 | 再配置済みの重みを ggml のタイルへ直接展開 |
+
+いずれも静的な行分割でタイル演算が有効な CPU を想定する。Q5_K は hybrid と同じ扱い。Q6_K の経路は変更しない。tiled4 では 1 件の Expert に標準の内積、複数件に GGUF 配置専用の VNNI カーネルを使う。pairs は 1 件と 6 件のデコードで従来の再配置済みカーネルを使う。各経路とも重みを 2 形式で保持する必要はない。既定の幅は 4 のまま。
+
+[EPYC 9V45 の最初の比較](profiles/native4-51966620366.txt) で 512 トークンの加重時間は singleton4 の 2845.61 ms から tiled4 の 2720.61 ms に短縮した一方、1 トークンは 14.71 ms から 15.26 ms、6 トークンは 81.10 ms から 86.42 ms に増えた。このため pairs を追加した。
+
+```sh
+QROX_CONTIGUOUS=1 python3 workload.py "$model4" cases.json --modes base singleton4 tiled4 \
+  --with-body --expert-width hybrid --threads 32 --ubatch 512 --runs 3 --out build/layout4
+QROX_CONTIGUOUS=1 python3 workload.py "$model4" cases.json --modes base singleton4 \
+  --with-body --expert-width pairs --threads 32 --ubatch 512 --runs 3 --out build/pairs4
+```
+
+[初版の直接展開の測定](profiles/pairs-51967264348.txt) では EPYC 9V45 の 512 トークンで pairs が 0.932 倍、tiled4 が 1.011 倍。次に pairs で 2 行分の展開とスケール計算をベクトル化した。以下は [EPYC 9V74 の測定](profiles/pairs-51967746426.txt)。CPU が異なるため、この 2 回の差からベクトル化単独の効果は判定できない。
+
+| UD-Q4_K_M の Expert 構成 | 1 | 6 | 128 | 512 |
+|---|---:|---:|---:|---:|
+| singleton4 / hybrid | 1.284 | 1.338 | 1.857 | 0.887 |
+| singleton4 / pairs | 1.252 | 1.315 | 1.844 | 0.936 |
+| tiled4 / hybrid | 1.303 | 1.333 | 1.837 | 1.045 |
+
+2 スレッド、合成入力、標準 ggml に対する速度倍率。各列はグラフに与えたトークン数。1 と 6 は生成リクエストの完了時間を測っていない。実行ごとに標準側も再測定するため、倍率の小差で優劣を決められない。512 での加重時間は表の順に 5912、5635、5154 ms。全設定と全バッチの要素ごとの最大絶対誤差は 2.68 × 10⁻⁵ 以内。Q4_K と IQ4_XS の両方で、512 のうち同じルーティング例では 256 Expert 中 224 がタイル演算に入った。長文を重視する場合は tiled4 が比較候補。実モデルの生成と抽出精度を確認するまで既定値は維持する。

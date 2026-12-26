@@ -1,0 +1,182 @@
+https://github.com/bokuweb/qrox/actions/runs/51967746426
+aadb182
+2 threads, synthetic Expert graphs, native5=stock, native6_gate=stock
+Model name:                              AMD EPYC 9V74 80-Core Processor
+Comparing native4=0 width=hybrid to stock ggml
+1 iq4_xs 2048 241.6 171.0 1.413x
+1 q4_K 2048 171.4 155.0 1.106x
+1 q5_K 512 351.1 251.8 1.395x
+1 q5_K 2048 242.4 213.3 1.137x
+1 q6_K 512 341.2 208.4 1.637x
+1 q6_K 2048 208.8 185.6 1.125x
+Weighted sum (ms) 29.94 23.31 1.284x
+UD-Q6_K weighted (ms) 31.43 24.07 1.306x
+6 iq4_xs 2048 1398.7 1034.1 1.353x
+6 q4_K 2048 1050.5 918.3 1.144x
+6 q5_K 512 2155.1 1452.3 1.484x
+6 q5_K 2048 1386.8 1192.1 1.163x
+6 q6_K 512 2141.8 1151.8 1.859x
+6 q6_K 2048 1212.6 993.8 1.220x
+Weighted sum (ms) 181.09 135.39 1.338x
+UD-Q6_K weighted (ms) 188.26 131.92 1.427x
+128 iq4_xs 2048 26660.8 16075.2 1.659x
+128 q4_K 2048 20507.7 12970.0 1.581x
+128 q5_K 512 37663.8 17413.8 2.163x
+128 q5_K 2048 26962.4 14624.4 1.844x
+128 q6_K 512 35242.7 15216.4 2.316x
+128 q6_K 2048 22389.2 10730.2 2.087x
+Weighted sum (ms) 3329.52 1792.73 1.857x
+UD-Q6_K weighted (ms) 3347.18 1591.69 2.103x
+512 iq4_xs 2048 39070.2 64126.0 0.609x
+512 q4_K 2048 39128.9 47832.6 0.818x
+512 q5_K 512 48460.8 47578.2 1.019x
+512 q5_K 2048 43098.7 40898.5 1.054x
+512 q6_K 512 62494.6 51638.3 1.210x
+512 q6_K 2048 72828.3 38740.9 1.880x
+Weighted sum (ms) 5243.59 5911.96 0.887x
+UD-Q6_K weighted (ms) 7374.7 5233.84 1.409x
+iq4_xs K=2048 B=1 max_abs=0
+iq4_xs K=2048 B=128 max_abs=1.14441e-05
+iq4_xs K=2048 B=512 max_abs=1.14441e-05
+iq4_xs K=2048 B=6 max_abs=0
+q4_K K=2048 B=1 max_abs=5.72205e-06
+q4_K K=2048 B=128 max_abs=2.28882e-05
+q4_K K=2048 B=512 max_abs=2.28882e-05
+q4_K K=2048 B=6 max_abs=7.62939e-06
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=128 max_abs=2.67029e-05
+q5_K K=2048 B=512 max_abs=1.81198e-05
+q5_K K=2048 B=6 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=128 max_abs=8.58307e-06
+q5_K K=512 B=512 max_abs=8.58307e-06
+q5_K K=512 B=6 max_abs=0
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=128 max_abs=1.52588e-05
+q6_K K=2048 B=512 max_abs=1.52588e-05
+q6_K K=2048 B=6 max_abs=0
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=128 max_abs=6.67572e-06
+q6_K K=512 B=512 max_abs=7.98702e-06
+q6_K K=512 B=6 max_abs=0
+QROX_TILED K=2048 tokens=512 experts=224 type=q5_K
+Comparing native4=0 width=pairs to stock ggml
+1 iq4_xs 2048 228.2 168.8 1.352x
+1 q4_K 2048 173.8 161.5 1.076x
+1 q5_K 512 353.3 256.8 1.376x
+1 q5_K 2048 233.7 210.8 1.109x
+1 q6_K 512 342.8 218.8 1.567x
+1 q6_K 2048 211.5 188.4 1.123x
+Weighted sum (ms) 29.78 23.79 1.252x
+UD-Q6_K weighted (ms) 31.35 24.54 1.277x
+6 iq4_xs 2048 1395.8 1015.7 1.374x
+6 q4_K 2048 1041.4 947.8 1.099x
+6 q5_K 512 2210.4 1471.3 1.502x
+6 q5_K 2048 1369.3 1214.2 1.128x
+6 q6_K 512 2085.7 1240.1 1.682x
+6 q6_K 2048 1248.8 1027.7 1.215x
+Weighted sum (ms) 181.65 138.18 1.315x
+UD-Q6_K weighted (ms) 187.19 137.79 1.359x
+128 iq4_xs 2048 26914.3 15522.8 1.734x
+128 q4_K 2048 20561.1 13162.7 1.562x
+128 q5_K 512 38508.3 17879.4 2.154x
+128 q5_K 2048 26328.8 14952.3 1.761x
+128 q6_K 512 35113.4 15819.6 2.220x
+128 q6_K 2048 22290.3 10814.2 2.061x
+Weighted sum (ms) 3352.0 1818.11 1.844x
+UD-Q6_K weighted (ms) 3317.0 1630.34 2.035x
+512 iq4_xs 2048 38354.9 44022.6 0.871x
+512 q4_K 2048 39502.0 47526.0 0.831x
+512 q5_K 512 48445.2 48839.1 0.992x
+512 q5_K 2048 44242.4 41785.0 1.059x
+512 q6_K 512 63309.1 52198.6 1.213x
+512 q6_K 2048 73586.6 38828.8 1.895x
+Weighted sum (ms) 5274.37 5634.61 0.936x
+UD-Q6_K weighted (ms) 7480.28 5288.85 1.414x
+iq4_xs K=2048 B=1 max_abs=0
+iq4_xs K=2048 B=128 max_abs=1.14441e-05
+iq4_xs K=2048 B=512 max_abs=1.14441e-05
+iq4_xs K=2048 B=6 max_abs=0
+q4_K K=2048 B=1 max_abs=5.72205e-06
+q4_K K=2048 B=128 max_abs=2.28882e-05
+q4_K K=2048 B=512 max_abs=1.88351e-05
+q4_K K=2048 B=6 max_abs=7.62939e-06
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=128 max_abs=2.67029e-05
+q5_K K=2048 B=512 max_abs=1.81198e-05
+q5_K K=2048 B=6 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=128 max_abs=8.58307e-06
+q5_K K=512 B=512 max_abs=8.58307e-06
+q5_K K=512 B=6 max_abs=0
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=128 max_abs=1.52588e-05
+q6_K K=2048 B=512 max_abs=1.52588e-05
+q6_K K=2048 B=6 max_abs=0
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=128 max_abs=6.67572e-06
+q6_K K=512 B=512 max_abs=7.98702e-06
+q6_K K=512 B=6 max_abs=0
+QROX_TILED K=2048 tokens=512 experts=224 type=q5_K
+QROX_TILED K=2048 tokens=512 experts=224 type=iq4_xs
+QROX_TILED K=2048 tokens=512 experts=224 type=q4_K
+Comparing native4=stock width=hybrid to stock ggml
+1 iq4_xs 2048 244.3 208.2 1.174x
+1 q4_K 2048 180.9 152.5 1.187x
+1 q5_K 512 370.8 251.3 1.476x
+1 q5_K 2048 241.6 214.5 1.126x
+1 q6_K 512 342.2 214.3 1.597x
+1 q6_K 2048 216.1 190.8 1.133x
+Weighted sum (ms) 31.06 23.84 1.303x
+UD-Q6_K weighted (ms) 31.79 24.59 1.293x
+6 iq4_xs 2048 1389.5 1209.0 1.149x
+6 q4_K 2048 1030.2 880.9 1.169x
+6 q5_K 512 2223.7 1444.1 1.540x
+6 q5_K 2048 1415.4 1205.8 1.174x
+6 q6_K 512 2114.2 1208.9 1.749x
+6 q6_K 2048 1270.6 1039.0 1.223x
+Weighted sum (ms) 182.4 136.8 1.333x
+UD-Q6_K weighted (ms) 190.85 136.81 1.395x
+128 iq4_xs 2048 27801.3 16155.5 1.721x
+128 q4_K 2048 20463.1 13766.5 1.486x
+128 q5_K 512 39066.0 17525.6 2.229x
+128 q5_K 2048 26995.7 15235.3 1.772x
+128 q6_K 512 35886.0 15562.7 2.306x
+128 q6_K 2048 22681.5 10745.1 2.111x
+Weighted sum (ms) 3396.18 1848.36 1.837x
+UD-Q6_K weighted (ms) 3388.01 1625.8 2.084x
+512 iq4_xs 2048 39793.7 39017.1 1.020x
+512 q4_K 2048 40572.8 39379.4 1.030x
+512 q5_K 512 49272.9 48325.4 1.020x
+512 q5_K 2048 44770.7 42494.0 1.054x
+512 q6_K 512 63842.5 51687.7 1.235x
+512 q6_K 2048 73299.5 39563.3 1.853x
+Weighted sum (ms) 5388.0 5154.31 1.045x
+UD-Q6_K weighted (ms) 7504.74 5326.36 1.409x
+iq4_xs K=2048 B=1 max_abs=0
+iq4_xs K=2048 B=128 max_abs=1.14441e-05
+iq4_xs K=2048 B=512 max_abs=1.14441e-05
+iq4_xs K=2048 B=6 max_abs=0
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=128 max_abs=2.28882e-05
+q4_K K=2048 B=512 max_abs=1.88351e-05
+q4_K K=2048 B=6 max_abs=7.62939e-06
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=128 max_abs=2.67029e-05
+q5_K K=2048 B=512 max_abs=1.81198e-05
+q5_K K=2048 B=6 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=128 max_abs=8.58307e-06
+q5_K K=512 B=512 max_abs=8.58307e-06
+q5_K K=512 B=6 max_abs=0
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=128 max_abs=1.52588e-05
+q6_K K=2048 B=512 max_abs=1.52588e-05
+q6_K K=2048 B=6 max_abs=0
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=128 max_abs=6.67572e-06
+q6_K K=512 B=512 max_abs=7.98702e-06
+q6_K K=512 B=6 max_abs=0
+QROX_TILED K=2048 tokens=512 experts=224 type=q5_K
+QROX_TILED K=2048 tokens=512 experts=224 type=iq4_xs
+QROX_TILED K=2048 tokens=512 experts=224 type=q4_K
