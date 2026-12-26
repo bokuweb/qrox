@@ -2,7 +2,8 @@
 import contextlib
 import io
 import unittest
-from workload import drafting, score, select
+from types import SimpleNamespace
+from workload import kernel_options, drafting, score, select
 
 
 def single(mode, rate, digest="same"):
@@ -21,6 +22,13 @@ def report(rows):
 
 
 class Rankings(unittest.TestCase):
+    def test_kernel_combinations(self):
+        args = SimpleNamespace(pack_copy=True, pack_mtp=False, dense_spec=True)
+        for mode, flags in {"base":"00", "qrox":"00", "pack":"10", "dense":"01",
+                            "combined":"11", "mtp2":"01", "cascade":"11", "copy8":"11"}.items():
+            env = kernel_options(args, mode)
+            self.assertEqual(env["QROX_PACK"] + env["QROX_Q8"], flags, mode)
+
     def test_cascade(self):
         spec, opts = drafting("cascade")
         self.assertEqual(spec, ["ngram-simple", "draft-mtp"])

@@ -35,6 +35,17 @@ def drafting(mode):
     return spec, options
 
 
+def kernel_options(args, mode):
+    spec, _ = drafting(mode)
+    use_pack = (mode in ("pack", "combined", "dynamic", "pack4", "hybrid")
+                or (args.pack_mtp and "draft-mtp" in spec)
+                or (args.pack_copy and "ngram-simple" in spec))
+    use_dense = mode in ("dense", "combined") or (args.dense_spec and bool(spec))
+    return dict(QROX_Q8=str(int(use_dense)), QROX_PACK=str(int(use_pack)),
+                QROX_DYNAMIC="decode" if mode == "hybrid" else str(int(mode == "dynamic")),
+                QROX_Q4=str(int(mode == "pack4")))
+
+
 def measure(args, mode, jobs, log):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -48,11 +59,7 @@ def measure(args, mode, jobs, log):
     spec, options = drafting(mode)
     if spec:
         cmd += ["--spec-type", ",".join(spec), *options]
-    use_pack = (mode in ("pack", "dynamic", "pack4", "hybrid")
-                or (args.pack_mtp and "draft-mtp" in spec)
-                or (args.pack_copy and "ngram-simple" in spec))
-    env = dict(os.environ, QROX_PACK=str(int(use_pack)), QROX_DYNAMIC="decode" if mode=="hybrid" else str(int(mode == "dynamic")),
-               QROX_Q4=str(int(mode=="pack4")))
+    env = dict(os.environ, **kernel_options(args, mode))
     server = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
 
     def request(job):
@@ -86,7 +93,11 @@ def measure(args, mode, jobs, log):
                         break
             except (URLError, TimeoutError):
                 time.sleep(.5)
-        packed = packed4 = 0
+        packed = packed4 = packed8 = 0
+        if env["QROX_Q8"] == "1":
+            packed8 = Path(log.name).read_bytes().count(b"QROX_PACKED_Q8 ")
+            if not packed8:
+                raise RuntimeError("No Q8_0 tensors repacked, see " + log.name)
         if env["QROX_PACK"] == "1":
             startup = Path(log.name).read_bytes()
             packed = startup.count(b"QROX_PACKED_Q5 ")
@@ -112,7 +123,9 @@ def measure(args, mode, jobs, log):
                     single_tps=rows[0]["predicted_per_second"] if len(rows)==1 else None,
                     correct=sum(r["correct"] for r in rows) if len(rows)>1 else None,
                     accepted_ratio=accepted/draft if draft else None, timings=rows, command=cmd,
-                    schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"], packed_tensors=packed+packed4, packed_q4=packed4)
+                    schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
+                    packed_tensors=packed+packed4+packed8, packed_q8=packed8, packed_q4=packed4,
+                    q8_width=(4 if env.get("QROX_Q8_WIDTH") == "4" else 8) if packed8 else None)
     finally:
         server.terminate()
         try:
@@ -157,8 +170,9 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=["base","qrox","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=["base","qrox","dense","combined","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
+    p.add_argument("--dense-spec", action="store_true")
     p.add_argument("--pack-copy", action="store_true")
     p.add_argument("--pack-mtp", action="store_true")
     p.add_argument("--ctx", type=int, default=8192)
@@ -176,7 +190,7 @@ def main():
         p.error("Check model and positive options")
     if len(set(args.modes)) != len(args.modes):
         p.error("Specify unique modes")
-    if {"pack","pack4","dynamic","hybrid"}.intersection(args.modes) or args.pack_mtp or args.pack_copy:
+    if any(kernel_options(args, m)[key] == "1" for m in args.modes for key in ("QROX_PACK", "QROX_Q8")):
         cpu = Path("/proc/cpuinfo")
         if not cpu.exists() or "avx512_vnni" not in cpu.read_text().split():
             p.error("Pack requires Linux AVX-512 VNNI. Use --modes base qrox mtp2 mtp4 elsewhere.")

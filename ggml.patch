@@ -95,7 +95,7 @@ index 24f11e8..d816170 100644
      target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})
      target_compile_definitions(${GGML_CPU_NAME} PRIVATE ${ARCH_DEFINITIONS})
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index a645f2b..d8d4829 100644
+index a645f2b..89ba751 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1,6 +1,7 @@
@@ -153,13 +153,14 @@ index a645f2b..d8d4829 100644
          const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
          if (n_fused > 0) {
              node_n += n_fused;
-@@ -3358,6 +3371,13 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3358,6 +3371,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
          if (node_n + 1 < cgraph->n_nodes) {
              ggml_barrier(state->threadpool);
          }
 +        if (trace) {
 +            int key=node->op;
 +            if (key==GGML_OP_MUL_MAT_ID) key=GGML_OP_COUNT+(n_fused?0:node->src[0]->ne[0]==512?2:1);
++            if (key==GGML_OP_MUL_MAT && node->src[0]->type==GGML_TYPE_Q8_0) key=qrox_dense_key(node);
 +            stats.calls[key]++;
 +            if(node_n+1<cgraph->n_nodes) stats.us[key]+=ggml_time_us()-start_us;
 +            else pending=key;
@@ -167,7 +168,7 @@ index a645f2b..d8d4829 100644
      }
  
  #ifdef GGML_USE_OPENMP
-@@ -3367,6 +3387,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3367,6 +3388,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
  #endif
  
      ggml_barrier(state->threadpool);

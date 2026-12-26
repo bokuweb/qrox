@@ -1,14 +1,34 @@
 #pragma once
 // One summary per graph, written after the last barrier by worker zero.
+enum { QROX_DENSE_START=GGML_OP_COUNT+3, QROX_GROUPS=QROX_DENSE_START+3*6 };
 struct qrox_stats {
-    int64_t us[GGML_OP_COUNT+3];
-    int calls[GGML_OP_COUNT+3];
+    int64_t us[QROX_GROUPS];
+    int calls[QROX_GROUPS];
 };
+static int qrox_dense_key(const struct ggml_tensor *node) {
+    const int64_t k=node->src[0]->ne[0], rows=node->src[0]->ne[1];
+    const int64_t n=ggml_nrows(node->src[1]);
+    int shape=5;
+    if (k==2048 && rows==248320) shape=0;
+    else if (k==2048 && rows==12288) shape=1;
+    else if (k==4096 && rows==2048) shape=2;
+    else if (k==8192 || k==256) shape=3;
+    else if (k==512 || (k==2048 && rows==512)) shape=4;
+    return QROX_DENSE_START+shape*3+(n==1?0:n<=6?1:2);
+}
 static void qrox_report(const struct qrox_stats *stats) {
     const char *groups[]={"FUSED_SWIGLU","EXPERT_GATE_UP","EXPERT_DOWN"};
-    for(int i=0;i<GGML_OP_COUNT+3;++i) if(stats->calls[i]) {
-        fprintf(stderr,"QROX_OP %s %d %lld\n",
-                i<GGML_OP_COUNT?ggml_op_name((enum ggml_op)i):groups[i-GGML_OP_COUNT],
-                stats->calls[i], (long long)stats->us[i]);
+    const char *dense[]={"OUTPUT","QKV_GATE","OUT_PROJ","HC","SMALL","OTHER"};
+    const char *batch[]={"B1","B2_6","B7_PLUS"};
+    for(int i=0;i<QROX_GROUPS;++i) if(stats->calls[i]) {
+        if(i>=QROX_DENSE_START) {
+            const int j=i-QROX_DENSE_START;
+            fprintf(stderr,"QROX_OP Q8_%s_%s %d %lld\n",dense[j/3],batch[j%3],
+                    stats->calls[i],(long long)stats->us[i]);
+        } else {
+            fprintf(stderr,"QROX_OP %s %d %lld\n",
+                    i<GGML_OP_COUNT?ggml_op_name((enum ggml_op)i):groups[i-GGML_OP_COUNT],
+                    stats->calls[i], (long long)stats->us[i]);
+        }
     }
 }
