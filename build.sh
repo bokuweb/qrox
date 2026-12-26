@@ -43,11 +43,13 @@ build/verify
 "${CXX:-c++}" -O3 -std=c++17 -I"$fast/ggml/include" dense.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/dense
 if [[ -f /proc/cpuinfo ]] && grep -qw avx512_vnni /proc/cpuinfo; then
     QROX_PACK=1 build/verify
-    QROX_Q8=1 build/dense 3 1
+    dense_mode=1
 else
     QROX_PACK=test-scalar build/verify
-    QROX_Q8=test-scalar build/dense 3 1
+    dense_mode=test-scalar
 fi
+QROX_Q8=$dense_mode build/dense 3 1
+QROX_Q8=$dense_mode QROX_STREAM=1 QROX_STREAM_SMALL=1 QROX_Q8_PAIR=1 build/dense 3 2
 cmake -S "$base" -B build/base "${args[@]}"
 if [[ ${1:-} == --verify-only ]]; then
     cmake --build build/base -j "${JOBS:-8}" --target ggml

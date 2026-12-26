@@ -72,6 +72,14 @@ class Rankings(unittest.TestCase):
             self.assertEqual(env["QROX_Q8"], str(int(mode in ("dense6","body6"))))
             self.assertEqual(env["QROX_SKIP_LOGITS"], str(int(mode=="body6")))
 
+    def test_q8_pair(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, pair_q8=True)
+        for mode in ("base", "qrox", "singleton4", "gate6"):
+            self.assertEqual(kernel_options(args, mode)["QROX_Q8_PAIR"], "0")
+        args.with_body = True
+        for mode in ("body", "dense", "singleton4", "gate6"):
+            self.assertEqual(kernel_options(args, mode)["QROX_Q8_PAIR"], "1")
+
     def test_packed_body(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, with_body=True)
         for mode in ("base","qrox","all4","pack6"):

@@ -55,6 +55,7 @@ def kernel_options(args, mode):
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
     return dict(QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
                 QROX_ADAPT_COPY=str(int(mode in ("adaptive", "adaptive-mtp"))),
+                QROX_Q8_PAIR=str(int(use_dense and getattr(args, "pair_q8", False))),
                 QROX_Q8=str(int(use_dense)), QROX_PACK=str(int(use_pack)),
                 QROX_DYNAMIC="decode" if mode == "hybrid" else str(int(mode == "dynamic")),
                 QROX_SKIP_LOGITS=str(int(add_body or mode in ("body", "body4", "body6"))),
@@ -130,6 +131,9 @@ def measure(args, mode, jobs, log):
             packed8 = startup.count(b"QROX_PACKED_Q8 ")
             if env["QROX_SKIP_LOGITS"] == "1" and b"QROX_PACKED_Q8 output.weight" in startup:
                 raise RuntimeError("Output projection unexpectedly repacked")
+            paired8 = startup.count(b"QROX_PAIRED_Q8 ")
+            if paired8 != (packed8 if env["QROX_Q8_PAIR"] == "1" else 0):
+                raise RuntimeError("Unexpected Q8_0 layout, see " + log.name)
             if not packed8:
                 raise RuntimeError("No Q8_0 tensors repacked, see " + log.name)
         if env["QROX_PACK"] == "1":
@@ -178,6 +182,7 @@ def measure(args, mode, jobs, log):
                     native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
                     contiguous=env.get("QROX_CONTIGUOUS","0"), split=env.get("QROX_SPLIT","0"),
                     packed_tensors=packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
+                    q8_pair=env["QROX_Q8_PAIR"] == "1",
                     q8_width=(4 if env.get("QROX_Q8_WIDTH") == "4" else 8) if packed8 else None)
     finally:
         server.terminate()
@@ -261,6 +266,7 @@ def main():
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--single-only", action="store_true", help="Only run the 128-token generation check")
     p.add_argument("--low-memory", action="store_true", help="Disable weight repacking and startup warmup")
+    p.add_argument("--pair-q8", action="store_true", help="Group scales for consecutive Q8_0 blocks in dense modes")
     p.add_argument("--with-body", action="store_true", help="Add Q8_0 except output to packed Expert modes")
     p.add_argument("--dense-spec", action="store_true")
     p.add_argument("--pack-copy", action="store_true")

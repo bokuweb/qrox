@@ -378,3 +378,38 @@ gate6-singleton の Q6_K gate/up 単体は 1.059x、1.098x、1.973x、down 単�
 ```sh
 python3 workload.py "$model6" cases.json --modes base pack6 singleton6 gate6 gate6-singleton --with-body --runs 3 --out build/compare-gate6
 ```
+
+### Q8_0 全行列の連続読み出し
+
+`QROX_STREAM=1` は 1 ステップ分の Q8_0 行列を別々のメモリに確保し、各行列を 1 回ずつ計算する。元の形状別ベンチで小さい重みがキャッシュに残る影響を減らすために追加した。入力数 1 と 6 は 413 行列（2,401,189,888 バイト）、128 は最終出力を除く 412 行列。生成した重みと入力を両経路で共有し、グラフ単位で実行順を交互に入れ替え、中央値を採用する。全出力を要素ごとに照合する。行列間の依存、Attention の KV 処理、Expert、サンプリングを含まないので、時間の逆数を生成速度として使うことはできない。
+
+`QROX_Q8_PAIR=1` では、16 行ごとに 512 バイトの重みを 2 組連続で格納し、その後ろに 64 バイトのスケールを置く。64 バイト境界から始まる場合、すべての重みをキャッシュライン内で読み取れる。2 組あたり 1,088 バイトで容量は同じ。積和の順序と末尾 4 行の通常内積は維持する。実モデルの比較では `--pair-q8` を指定し、ログから対象テンソルの配置を確認する。
+
+```sh
+for pair in 0 1; do
+  QROX_Q8=1 QROX_STREAM=1 QROX_Q8_PAIR=$pair build/dense 32 12
+done
+python3 workload.py "$model4" cases.json --modes base singleton4 --with-body --pair-q8 --runs 3 --out build/paired-body
+```
+
+`QROX_SOLO=1` で単独入力のみ、`QROX_STREAM_BODY=1` で出力層は通常配置、`QROX_STREAM_SMALL=1` で 6 行列の動作確認に限定できる。全量の比較は通常配置と再配置の両方の重み、入力、出力を保持するため、実推論のメモリ使用量とは異なる。
+
+[EPYC 9V74 の全量測定](profiles/stream-51963553911.txt) は 2 スレッドの合成ベンチ。各セルは通常の ggml に対する倍率。交互割当の 2 回分は範囲で記載した。
+
+| Q8_0 の配置と行の割当 | 入力 1 | 入力 6 | 入力 128 |
+|---|---:|---:|---:|
+| 1 ブロック、交互 | 0.940–0.964 | 2.512–2.526 | 2.708–2.739 |
+| 2 ブロック、交互 | 0.887–0.909 | 2.265–2.266 | 2.672–2.684 |
+| 1 ブロック、連続 | 1.079 | 3.063 | 2.776 |
+| 2 ブロック、連続 | 1.092 | 2.644 | 2.791 |
+
+連続割当で 1 ブロックの処理時間は 73.055 / 82.716 / 748.038 ms。2 ブロックにすると入力 6 で 93.370 ms まで延び、入力 1 と 128 の短縮は 1% 未満だった。2 ブロックは実験用に留める。全設定で最大絶対誤差は 0.000110626 以下で、全要素が許容差 0.0001 + 0.000003 × |参照値| 内。[Xeon の初期測定](profiles/stream-51962749768.txt) はループ展開前の別ビルド。
+
+32 スレッドでは小さい行列の分割数や帯域の影響が変わるため、下記の両条件を同じ入力で比較する。各ディレクトリには基準の結果も残す。
+
+```sh
+for contiguous in 0 1; do
+  QROX_CONTIGUOUS=$contiguous python3 workload.py "$model4" cases.json \
+    --modes base singleton4 --with-body --threads 32 --runs 3 --out build/q4-rows-$contiguous
+done
+```

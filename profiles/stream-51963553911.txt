@@ -1,0 +1,32 @@
+https://github.com/bokuweb/qrox/actions/runs/51963553911
+a33ab95
+AMD EPYC 9V74 80-Core Processor
+2 threads, synthetic dense graph
+Stream pair 0
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=75.054 packed_ms=79.874 0.940x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=243.933 packed_ms=96.567 2.526x
+Stream B=128 matrices=412 bytes=1860845568 runs=3 max_abs=0.000110626 base_ms=2085.673 packed_ms=761.388 2.739x
+Stream pair 1
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=74.450 packed_ms=83.901 0.887x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=239.916 packed_ms=105.931 2.265x
+Stream B=128 matrices=412 bytes=1860845568 runs=3 max_abs=0.000110626 base_ms=2072.797 packed_ms=772.145 2.684x
+Stream pair 1
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=78.277 packed_ms=86.108 0.909x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=241.965 packed_ms=106.796 2.266x
+Stream B=128 matrices=412 bytes=1860845568 runs=3 max_abs=0.000110626 base_ms=2072.176 packed_ms=775.582 2.672x
+Stream pair 0
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=79.586 packed_ms=82.520 0.964x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=246.919 packed_ms=98.312 2.512x
+Stream B=128 matrices=412 bytes=1860845568 runs=3 max_abs=0.000110626 base_ms=2075.671 packed_ms=766.382 2.708x
+Stream pair 0 contiguous/split 10
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=78.804 packed_ms=73.055 1.079x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=253.354 packed_ms=82.716 3.063x
+Stream B=128 matrices=412 bytes=1860845568 runs=3 max_abs=0.000110626 base_ms=2076.600 packed_ms=748.038 2.776x
+Stream pair 1 contiguous/split 10
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=79.635 packed_ms=72.949 1.092x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=246.867 packed_ms=93.370 2.644x
+Stream B=128 matrices=412 bytes=1860845568 runs=3 max_abs=0.000110626 base_ms=2071.735 packed_ms=742.175 2.791x
+Stream pair 1 contiguous/split 11
+Stream B=1 matrices=413 bytes=2401189888 runs=20 max_abs=8.7738e-05 base_ms=77.681 packed_ms=71.267 1.090x
+Stream pair 1 contiguous/split 01
+Stream B=1 matrices=413 bytes=2401189888 runs=20 max_abs=8.7738e-05 base_ms=74.430 packed_ms=83.857 0.888x
