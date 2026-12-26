@@ -31,6 +31,13 @@ class Rankings(unittest.TestCase):
             self.assertEqual(env["QROX_Q4"] == "only", mode in ("q4only","body4","dense4"))
             self.assertEqual(env["QROX_PACK"] + env["QROX_Q8"], flags, mode)
 
+    def test_adaptive(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for mode, fixed in [("adaptive", "copy16"), ("adaptive-mtp", "cascade")]:
+            self.assertEqual(drafting(mode), drafting(fixed))
+            self.assertEqual(kernel_options(args, mode)["QROX_ADAPT_COPY"], "1")
+            self.assertEqual(kernel_options(args, fixed)["QROX_ADAPT_COPY"], "0")
+
     def test_cascade(self):
         spec, opts = drafting("cascade")
         self.assertEqual(spec, ["ngram-simple", "draft-mtp"])

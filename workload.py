@@ -25,6 +25,7 @@ def score(content, expected):
 
 def drafting(mode):
     spec, options = [], []
+    mode = {"adaptive":"copy16", "adaptive-mtp":"cascade"}.get(mode, mode)
     if mode.startswith("copy") or mode == "cascade":
         spec.append("ngram-simple")
         options += ["--spec-ngram-simple-size-n", "3", "--spec-ngram-simple-size-m",
@@ -42,7 +43,8 @@ def kernel_options(args, mode):
                 or (args.pack_mtp and "draft-mtp" in spec)
                 or (args.pack_copy and "ngram-simple" in spec))
     use_dense = mode in ("dense", "body", "combined", "body4", "dense4") or (args.dense_spec and bool(spec))
-    return dict(QROX_Q8=str(int(use_dense)), QROX_PACK=str(int(use_pack)),
+    return dict(QROX_ADAPT_COPY=str(int(mode in ("adaptive", "adaptive-mtp"))),
+                QROX_Q8=str(int(use_dense)), QROX_PACK=str(int(use_pack)),
                 QROX_DYNAMIC="decode" if mode == "hybrid" else str(int(mode == "dynamic")),
                 QROX_SKIP_LOGITS=str(int(mode in ("body", "body4"))),
                 QROX_Q4="only" if only4 else str(int(mode == "pack4")))
@@ -177,7 +179,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=["base","qrox","dense","body","combined","q4only","body4","dense4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=["base","qrox","dense","body","combined","q4only","body4","dense4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","adaptive","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--dense-spec", action="store_true")
     p.add_argument("--pack-copy", action="store_true")

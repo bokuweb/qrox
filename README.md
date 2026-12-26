@@ -234,3 +234,16 @@ python3 weights.py /path/to/UD-Q4_K_M/*.gguf --profile build/dense-32.log
 python3 weights.py /path/to/UD-Q4_K_M/*.gguf --profile profiles/epyc-9v74-dense/width8.txt
 python3 workload.py "$model" cases.json --modes base body dense combined --runs 3 --out build/epyc
 ```
+
+### EPYC での Expert 選択と可変長の投機生成
+
+[EPYC 9V74 の再測定](https://github.com/bokuweb/qrox/actions/runs/51943494507) は 2 スレッド、合成 Expert 120 演算の加重合計。入力数 1 / 6 / 128 で Q4_K と Q5_K の両方を再配置すると 0.921 / 0.958 / 1.442 倍、Q4_K だけで 1.019 / 1.029 / 1.114 倍。単独生成と長文では最適な設定が異なる可能性がある。モデル全体の速度は未検証。
+
+`QROX_PACK=1 QROX_Q4=only` は Q5_K を通常配置に保つ。workload.py の `q4only` はこの設定、`body4` はさらに出力層以外の Q8_0 を、`dense4` は出力層を含む Q8_0 を再配置する。
+
+`adaptive` は履歴コピーの候補長をリクエストごとに 4 から始め、上限まで全採用なら倍増、途中で外れれば採用数 + 2 にする（最大 16）。`adaptive-mtp` は最大 8、候補がない時は MTP を最大 2 トークン使う。直接 llama-server を使う場合は ngram-simple と `QROX_ADAPT_COPY=1` を併用する。小型 stories260K の反復入力で固定長 16 と可変長の 128 トークンは base と一致し、採用数 / 候補数は 37 / 102 と 35 / 56。Qwen4 の採用率は別途測定が必要。
+
+```sh
+python3 workload.py "$model" cases.json --modes base q4only body4 dense4 --out build/q4-only
+python3 workload.py "$model" cases.json --modes base copy16 adaptive cascade adaptive-mtp --out build/adaptive
+```
