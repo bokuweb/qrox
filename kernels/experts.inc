@@ -57,11 +57,17 @@ class qrox_traits final : public tensor_traits_base {
         // Combine more requests for the same expert during prefill only.
         static const int prefill_width=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
+            if(v && !std::strcmp(v,"auto")) return 0;
             if(v && !std::strcmp(v,"8")) return 8;
             if(v && !std::strcmp(v,"6")) return 6;
             return 4;
         }();
-        const int width=ids->ne[1]>8 ? prefill_width : 4;
+        int width=4;
+        if(ids->ne[1]>8) {
+            if(prefill_width) width=prefill_width;
+            else if(w->type==GGML_TYPE_Q6_K) width=k==2048 ? 4 : 6;
+            else width=w->type==GGML_TYPE_Q4_K ? 6 : 8;
+        }
         auto output=[&](int s) {return (float*)((char*)op->data+(s/used)*op->nb[2]+(s%used)*op->nb[1]);};
         auto expert=[&](int s) {
             int32_t id;
@@ -70,6 +76,8 @@ class qrox_traits final : public tensor_traits_base {
             return id;
         };
         if(ith==0) {
+            if(k==512 && used==8 && ids->ne[1]>8)
+                qrox_routes(ids->data,ids->nb[0],ids->nb[1],ids->ne[1]);
             memset(start,0,257*sizeof(int32_t));
             for(int s=0;s<ggml_nelements(ids);++s) {
                 int e=expert(s);

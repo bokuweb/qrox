@@ -1,0 +1,77 @@
+https://github.com/bokuweb/qrox/actions/runs/51964492682
+243e0dd
+2 threads, synthetic Expert graphs
+Model name:                              AMD EPYC 9V74 80-Core Processor
+PASS iq4_xs group extremes
+PASS q6_K group extremes
+PASS q5_K group extremes
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.23978e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=6.91414e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.23978e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=6.91414e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.52588e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.33514e-05
+PASS q5_K 512 x 2048 max_abs=6.91414e-06
+PASS q6_K 512 x 2048 max_abs=5.72205e-06
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.52588e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.33514e-05
+PASS q5_K 512 x 2048 max_abs=6.91414e-06
+PASS q6_K 512 x 2048 max_abs=5.72205e-06
+base = width 4, qrox = width 6
+128 iq4_xs 2048 14087.1 13574.2 1.038x
+128 q4_K 2048 11151.5 10782.4 1.034x
+128 q5_K 512 16202.6 15177.1 1.068x
+128 q5_K 2048 13220.6 12389.8 1.067x
+128 q6_K 512 13579.6 13188.6 1.030x
+128 q6_K 2048 9256.2 9125.7 1.014x
+Weighted sum (ms) 1599.31 1524.16 1.049x
+UD-Q6_K weighted (ms) 1410.54 1362.05 1.036x
+512 iq4_xs 2048 53920.6 51337.1 1.050x
+512 q4_K 2048 41590.5 40178.4 1.035x
+512 q5_K 512 59289.1 55268.4 1.073x
+512 q5_K 2048 48646.4 45608.6 1.067x
+512 q6_K 512 44940.0 42630.4 1.054x
+512 q6_K 2048 33320.3 34133.8 0.976x
+Weighted sum (ms) 5894.19 5589.33 1.055x
+UD-Q6_K weighted (ms) 4953.66 4803.11 1.031x
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.52588e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.33514e-05
+PASS q5_K 512 x 2048 max_abs=6.91414e-06
+PASS q6_K 512 x 2048 max_abs=5.72205e-06
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.52588e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.33514e-05
+PASS q5_K 512 x 2048 max_abs=6.91414e-06
+PASS q6_K 512 x 2048 max_abs=5.72205e-06
+base = width 4, qrox = width 8
+128 iq4_xs 2048 14094.8 13440.6 1.049x
+128 q4_K 2048 11130.0 10794.5 1.031x
+128 q5_K 512 16222.9 14894.1 1.089x
+128 q5_K 2048 13196.7 12303.0 1.073x
+128 q6_K 512 13778.2 13193.9 1.044x
+128 q6_K 2048 9241.0 9344.9 0.989x
+Weighted sum (ms) 1600.26 1512.19 1.058x
+UD-Q6_K weighted (ms) 1416.99 1370.0 1.034x
+512 iq4_xs 2048 53885.6 50286.3 1.072x
+512 q4_K 2048 41580.2 41410.0 1.004x
+512 q5_K 512 59280.1 54122.3 1.095x
+512 q5_K 2048 48783.1 45332.0 1.076x
+512 q6_K 512 44837.8 42826.8 1.047x
+512 q6_K 2048 33290.5 36905.4 0.902x
+Weighted sum (ms) 5894.21 5592.1 1.054x
+UD-Q6_K weighted (ms) 4952.51 4935.15 1.004x

@@ -7,7 +7,7 @@ dir=$(mktemp -d "$PWD/build/profile.XXXXXX")
 echo "$dir"
 compare=${QROX_COMPARE_ROWS:-0}
 if [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
-    [[ $QROX_COMPARE_WIDTH == 6 || $QROX_COMPARE_WIDTH == 8 ]] || exit 2
+    [[ $QROX_COMPARE_WIDTH == 6 || $QROX_COMPARE_WIDTH == 8 || $QROX_COMPARE_WIDTH == auto ]] || exit 2
     export PROFILE_PREFILL=1 PROFILE_Q6=1
     compare=1
 fi

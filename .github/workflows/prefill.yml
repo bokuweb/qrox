@@ -2,6 +2,10 @@ name: Expert prefill
 on:
   workflow_dispatch:
     inputs:
+      sweep:
+        description: Compare fixed widths as well
+        type: boolean
+        default: false
       epyc_only:
         description: Skip non-EPYC runners
         type: boolean
@@ -30,8 +34,12 @@ jobs:
         run: |
           ./build.sh --verify-only
           export QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1 QROX_PACK=1 QROX_NATIVE5=stock QROX_NATIVE6_GATE=stock
-          for width in 6 8; do
+          widths=auto
+          if [[ "${{ inputs.sweep }}" == true ]]; then widths="6 8 auto"; fi
+          for width in $widths; do
             QROX_EXPERT_WIDTH=$width build/verify
             QROX_DYNAMIC=1 QROX_EXPERT_WIDTH=$width build/verify
             QROX_COMPARE_WIDTH=$width ./profile.sh 2 80
           done
+          echo "Comparing auto to stock ggml"
+          QROX_EXPERT_WIDTH=auto PROFILE_PREFILL=1 PROFILE_Q6=1 ./profile.sh 2 80

@@ -4,3 +4,28 @@ struct qrox_span { uint32_t slot, start, end; };
 extern "C"
 #endif
 uint32_t qrox_plan(uint32_t, uint32_t, uint32_t, uint32_t, struct qrox_span *);
+
+// Count passes over each down matrix without logging token or expert IDs.
+// This is a logical work estimate, independent of cache and prefetch effects.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+static inline void qrox_routes(const void *ids, size_t stride, size_t pitch, int tokens) {
+    const char *enabled = getenv("QROX_ROUTES");
+    if (!enabled || strcmp(enabled,"1")) return;
+    int hits[256] = {0};
+    for (int t=0;t<tokens;++t) for (int s=0;s<8;++s) {
+        int32_t id;
+        memcpy(&id,(const char *)ids+t*pitch+s*stride,sizeof(id));
+        if (id>=0 && id<256) ++hits[id];
+    }
+    int active=0, four=0, six=0, eight=0;
+    for (int i=0;i<256;++i) {
+        active+=hits[i]>0;
+        four+=(hits[i]+3)/4;
+        six+=(hits[i]+5)/6;
+        eight+=(hits[i]+7)/8;
+    }
+    fprintf(stderr,"QROX_ROUTES tokens=%d active=%d w4=%d w6=%d w8=%d\n",
+            tokens,active,four,six,eight);
+}

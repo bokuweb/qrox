@@ -41,6 +41,16 @@ class Rankings(unittest.TestCase):
             self.assertEqual(env["QROX_Q4"] == "only", mode in ("q4only","body4","dense4"))
             self.assertEqual(env["QROX_PACK"] + env["QROX_Q8"], flags, mode)
 
+    def test_expert_width(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        self.assertEqual(kernel_options(args, "singleton4")["QROX_EXPERT_WIDTH"], "4")
+        for width in ("6","8","auto"):
+            args.expert_width = width
+            for mode in ("singleton4","gate6-singleton","dynamic"):
+                self.assertEqual(kernel_options(args, mode)["QROX_EXPERT_WIDTH"], str(width))
+            for mode in ("base","dense","qrox"):
+                self.assertEqual(kernel_options(args, mode)["QROX_EXPERT_WIDTH"], "4")
+
     def test_native_q5(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, with_body=True)
         for suffix, baseline in (("4", "all4"), ("6", "pack6")):
