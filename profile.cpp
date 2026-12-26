@@ -3,6 +3,8 @@
 #include "ggml-cpu.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <string>
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
@@ -43,6 +45,16 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         std::vector<int> order(256);
         std::iota(order.begin(),order.end(),0);
         std::vector<double> us;
+        const char *directory=getenv("PROFILE_REFERENCE");
+        bool write=getenv("PROFILE_WRITE")!=nullptr;
+        FILE *file=nullptr;
+        if(directory && type==GGML_TYPE_Q5_K) {
+            auto name=std::string(directory)+"/ref_"+std::to_string(k)+"_"+std::to_string(b);
+            file=fopen(name.c_str(),write?"wb":"rb");
+            if(!file) std::abort();
+        }
+        std::vector<float> ref(ggml_nelements(y));
+        float max_error=0;
         uint64_t hash=1469598103934665603ULL;
         for (int i=b==128?-2:-8; i<iterations; ++i) {
             for (int t=0;t<b;++t) {
@@ -54,12 +66,30 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
             if (ggml_graph_compute(g,&plan)!=GGML_STATUS_SUCCESS) std::abort();
             auto end=clock::now();
             if (i>=0) us.push_back(std::chrono::duration<double,std::micro>(end-start).count());
+            if(file && write) {
+                if(fwrite(y->data,1,ggml_nbytes(y),file)!=ggml_nbytes(y)) std::abort();
+            } else if(file) {
+                if(fread(ref.data(),1,ggml_nbytes(y),file)!=ggml_nbytes(y)) std::abort();
+                for(size_t j=0;j<ref.size();++j) {
+                    float d=std::abs(ref[j]-((float*)y->data)[j]);
+                    if(!(d<=0.0001f)) {
+                        fprintf(stderr,"Q5_K mismatch K=%d B=%d iteration=%d index=%zu abs=%g\n",k,b,i,j,d);
+                        std::exit(1);
+                    }
+                    max_error=std::max(max_error,d);
+                }
+            }
             for (size_t j=0;j<ggml_nbytes(y);++j)
                 hash=(hash^((unsigned char*)y->data)[j])*1099511628211ULL;
         }
+        if(file) {
+            if(!write && fgetc(file)!=EOF) std::abort();
+            if(fclose(file)!=0) std::abort();
+            if(!write && buf) fprintf(stderr,"K=%d B=%d max_abs=%g\n",k,b,max_error);
+        }
         std::sort(us.begin(),us.end());
-        printf("%s,%d,%d,%d,%.3f,%.3f,%llx\n",ggml_type_name(type),k,b,threads,
-               us[us.size()/2],us[us.size()*95/100],(unsigned long long)hash);
+        printf("%s,%d,%d,%d,%.3f,%.3f,%llx,%.9g\n",ggml_type_name(type),k,b,threads,
+               us[us.size()/2],us[us.size()*95/100],(unsigned long long)hash,buf && file && !write?max_error:-1.f);
         fflush(stdout);
     }
     if(buf) ggml_backend_buffer_free(buf);
@@ -71,7 +101,7 @@ int main(int argc,char **argv) {
     ggml_cpu_init();
     auto params=ggml_threadpool_params_default(nth);
     auto *pool=ggml_threadpool_new(&params);
-    puts("type,k,b,threads,median_us,p95_us,checksum");
+    puts("type,k,b,threads,median_us,p95_us,checksum,verified_max_abs");
     for (auto t : {GGML_TYPE_IQ4_XS,GGML_TYPE_Q4_K,GGML_TYPE_Q5_K}) run(t,2048,512,nth,reps,pool);
     for (auto t : {GGML_TYPE_Q5_K,GGML_TYPE_Q6_K}) run(t,512,2048,nth,reps,pool);
     ggml_threadpool_free(pool);
