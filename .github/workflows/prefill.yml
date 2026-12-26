@@ -2,6 +2,10 @@ name: Expert prefill
 on:
   workflow_dispatch:
     inputs:
+      replay:
+        description: Replay captured Qwen4 synthetic ledger routes
+        type: boolean
+        default: false
       q6_tiles:
         description: Compare Q6 tiles on uniform and concentrated routes
         type: boolean
@@ -50,6 +54,18 @@ jobs:
             QROX_COMPARE_WIDTH=$width ./profile.sh 2 80
           done
           export QROX_EXPERT_WIDTH=hybrid PROFILE_ALL_BATCHES=1 PROFILE_Q6=1
+          if [[ "${{ inputs.replay }}" == true ]]; then
+            unset PROFILE_ALL_BATCHES
+            export PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes PROFILE_PREFILL=1 QROX_NATIVE4=stock
+            for width in hybrid skew tiles6; do
+              echo "Ledger width=$width"
+              export QROX_EXPERT_WIDTH=$width
+              build/verify
+              ./profile.sh 2 208 2>profile.err || { tail -20 profile.err; exit 1; }
+              grep 'max_abs=' profile.err | sort -u
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.q6_tiles }}" == true || "${{ inputs.down_only }}" == true ]]; then
             candidate=tiles6
             if [[ "${{ inputs.down_only }}" == true ]]; then candidate=down6; fi

@@ -12,6 +12,21 @@
 #include <vector>
 #include "repack-test.hpp"
 
+// Synthetic ledger, first 512 tokens of 39 layers (last layer prunes outputs).
+static std::vector<uint8_t> routes;
+static bool load_routes(const char *path) {
+    FILE *f=fopen(path,"rb");
+    if(!f) return false;
+    routes.resize(39*512*8);
+    bool ok=fread(routes.data(),1,routes.size(),f)==routes.size() && fgetc(f)==EOF && !ferror(f);
+    fclose(f);
+    for(size_t i=0;i<routes.size();i+=8)
+        for(int j=1;j<8;++j)
+            for(int k=0;k<j;++k)
+                if(routes[i+j]==routes[i+k]) return false;
+    return ok;
+}
+
 static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_threadpool *pool) {
     auto *ctx = ggml_init({384ULL << 20, nullptr, false});
     auto *w = ggml_new_tensor_3d(ctx,type,k,rows,256);
@@ -60,7 +75,11 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         float max_error=0;
         uint64_t hash=1469598103934665603ULL;
         for (int i=b>=128?-2:-8; i<iterations; ++i) {
-            for (int t=0;t<b;++t) {
+            if(!routes.empty() && b>=128) {
+                // Stratified layers. Reuse the same routes for both backends and all formats.
+                int layer=i<0 ? 39+i : (2*i+1)*39/(2*iterations);
+                std::copy_n(routes.begin()+layer*512*8,b*8,(int32_t*)ids->data);
+            } else for (int t=0;t<b;++t) {
                 std::shuffle(order.begin(),order.end(),rng);
                 std::copy_n(order.begin(),8,(int32_t*)ids->data+8*t);
             }
@@ -101,6 +120,12 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
 int main(int argc,char **argv) {
     int nth=argc>1?atoi(argv[1]):8, reps=argc>2?atoi(argv[2]):100;
     if (nth<1 || nth>256 || reps<1) return 2;
+    if(const char *path=getenv("PROFILE_ROUTES")) {
+        if(!load_routes(path) || getenv("PROFILE_CONCENTRATED")) {
+            fprintf(stderr,"Invalid or conflicting route fixture %s\n",path);
+            return 2;
+        }
+    }
     ggml_cpu_init();
     auto params=ggml_threadpool_params_default(nth);
     auto *pool=ggml_threadpool_new(&params);

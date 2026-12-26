@@ -12,6 +12,22 @@ uint32_t qrox_plan(uint32_t, uint32_t, uint32_t, uint32_t, struct qrox_span *);
 #include <string.h>
 static inline void qrox_routes(const void *ids, size_t stride, size_t pitch, int tokens) {
     const char *enabled = getenv("QROX_ROUTES");
+    if (enabled && !strcmp(enabled,"capture") && tokens==512) {
+        // Explicit synthetic fixture recording only. One byte per selected expert.
+        static const char hex[]="0123456789abcdef";
+        char line[8193];
+        for(int t=0;t<512;++t) for(int s=0;s<8;++s) {
+            int32_t id;
+            memcpy(&id,(const char *)ids+t*pitch+s*stride,sizeof(id));
+            if(id<0 || id>=256) return;
+            int j=2*(8*t+s);
+            line[j]=hex[id>>4];
+            line[j+1]=hex[id&15];
+        }
+        line[8192]=0;
+        fprintf(stderr,"QROX_CAPTURE %s\n",line);
+        return;
+    }
     if (!enabled || strcmp(enabled,"1")) return;
     int hits[256] = {0};
     for (int t=0;t<tokens;++t) for (int s=0;s<8;++s) {

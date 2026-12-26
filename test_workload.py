@@ -44,7 +44,7 @@ class Rankings(unittest.TestCase):
     def test_expert_width(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         self.assertEqual(kernel_options(args, "singleton4")["QROX_EXPERT_WIDTH"], "4")
-        for width in ("6","8","auto","hybrid","pairs","tiles6","down6"):
+        for width in ("6","8","auto","hybrid","pairs","tiles6","down6","skew"):
             args.expert_width = width
             for mode in ("singleton4","gate6-singleton","dynamic"):
                 self.assertEqual(kernel_options(args, mode)["QROX_EXPERT_WIDTH"], str(width))

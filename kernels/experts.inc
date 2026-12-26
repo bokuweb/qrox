@@ -49,13 +49,14 @@ class qrox_traits final : public tensor_traits_base {
             dst.src[0]=&weight;
         }
     };
-    enum class Tiling { none, hybrid, pairs, tiles6, down6 };
+    enum class Tiling { none, hybrid, pairs, tiles6, down6, skew };
     static Tiling tiling() {
         static const Tiling mode=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
             if(v && !std::strcmp(v,"hybrid")) return Tiling::hybrid;
             if(v && !std::strcmp(v,"pairs")) return Tiling::pairs;
             if(v && !std::strcmp(v,"tiles6")) return Tiling::tiles6;
+            if(v && !std::strcmp(v,"skew")) return Tiling::skew;
             if(v && !std::strcmp(v,"down6")) return Tiling::down6;
             return Tiling::none;
         }();
@@ -66,6 +67,7 @@ class qrox_traits final : public tensor_traits_base {
         if(mode==Tiling::none) return 0;
         if(w->type==GGML_TYPE_Q6_K) {
             if(mode==Tiling::tiles6) return 12;
+            if(mode==Tiling::skew) return w->ne[0]==512 ? 32 : 64;
             // At 16 hits per expert both projections regressed. At 32 only down won.
             return mode==Tiling::down6 && w->ne[0]==512 ? 24 : 0;
         }
