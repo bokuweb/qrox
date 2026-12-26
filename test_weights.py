@@ -55,3 +55,32 @@ class Weights(unittest.TestCase):
         for partial in (lines[1:], lines[2:]):
             with self.assertRaises(ValueError):
                 summarize(shapes, partial)
+
+    def test_dual_decode_includes_logits(self):
+        shapes = {(2048,512):2, (2048,248320):1}
+        lines = []
+        for flag in (0,1,1,0):
+            lines.append(f"Dual={flag}")
+            lines.append("Q8 K=2048 rows=512 B=1 max_abs=0 base_us=200 packed_us=100")
+            lines.append(f"Q8 K=2048 rows=248320 B=1 max_abs=0 base_us=400 packed_us={200-100*flag}")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            summarize(shapes, lines)
+        self.assertIn("off/on=1.333x", out.getvalue())
+        with self.assertRaises(ValueError):
+            summarize(shapes, lines[:-1])
+
+    def test_decode_stream(self):
+        shapes = {(2048,512):1}
+        lines = []
+        for flag in ("0","small","small","0"):
+            lines.append(f"Dual={flag}")
+            lines.append("Q8 K=2048 rows=512 B=1 max_abs=0 base_us=200 packed_us=100")
+            lines.append("Stream B=1 matrices=413 bytes=2401189888 runs=12 base_ms=90 "
+                         f"packed_ms={60 if flag == 'small' else 80} 1.0x")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            summarize(shapes, lines)
+        self.assertIn("Stream Dual=small base=90.000 ms off=80.000 ms on=60.000 ms", out.getvalue())
+        with self.assertRaises(ValueError):
+            summarize(shapes, lines[:-1])

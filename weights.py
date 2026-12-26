@@ -80,39 +80,58 @@ def timings(lines):
     return samples
 
 
-def panel_summary(shapes, lines):
-    """Average the two per-shape medians per setting in an ABBA panel run."""
+def comparison_summary(shapes, lines, label):
+    """Average the two per-shape medians per setting in an ABBA comparison."""
     flags, runs = [], []
     for line in lines:
-        if line.startswith("Panel="):
+        if line.startswith(label+"="):
             flags.append(line.strip())
             runs.append([])
         elif runs:
             runs[-1].append(line)
-    if flags != ["Panel=0", "Panel=1", "Panel=1", "Panel=0"]:
-        raise ValueError("Expected panel runs 0,1,1,0")
+    candidate = "small" if label == "Dual" and "Dual=small" in flags else "1"
+    if flags != [f"{label}={n}" for n in (0,candidate,candidate,0)]:
+        raise ValueError(f"Expected {label} runs 0,{candidate},{candidate},0")
+    if label == "Dual" and any(line.startswith("Stream B=1 ") for run in runs for line in run):
+        samples = []
+        for run in runs:
+            rows = [line for line in run if line.startswith("Stream B=1 ")]
+            if len(rows) != 1:
+                raise ValueError("Expected one stream measurement per run")
+            fields = dict(part.split("=") for part in rows[0].split()[1:] if "=" in part)
+            if (fields["matrices"],fields["bytes"]) != ("413","2401189888"):
+                raise ValueError("Expected full Qwen4 Q8 stream")
+            samples.append((float(fields["base_ms"]),float(fields["packed_ms"])))
+        base = sum(s[0] for s in samples)/4
+        off = (samples[0][1]+samples[3][1])/2
+        on = (samples[1][1]+samples[2][1])/2
+        if min(base,off,on) <= 0:
+            raise ValueError("Nonpositive stream timing")
+        print(f"Stream {label}={candidate} base={base:.3f} ms off={off:.3f} ms on={on:.3f} ms "
+              f"off/on={off/on:.3f}x base/on={base/on:.3f}x")
     data = [timings(run) for run in runs]
-    for batch in (17, 128):
+    for batch in ((1,) if label == "Dual" else (17, 128)):
         off = on = base = 0.
         for (k, rows), n in shapes.items():
-            if rows == 248320:
+            if rows == 248320 and batch != 1:
                 continue
             key = k, rows, batch
             if any(key not in run for run in data):
-                raise ValueError(f"Missing Q8 panel measurement for {key}")
+                raise ValueError(f"Missing Q8 {label} measurement for {key}")
             base += sum(run[key][0] for run in data)*n/4
             off += (data[0][key][1]+data[3][key][1])*n/2
             on += (data[1][key][1]+data[2][key][1])*n/2
         if min(base, off, on) <= 0:
-            raise ValueError("Nonpositive panel timing")
+            raise ValueError("Nonpositive comparison timing")
         print(f"Q8 B={batch} base={base/1000:.2f} ms off={off/1000:.2f} ms on={on/1000:.2f} ms "
               f"off/on={off/on:.3f}x base/off={base/off:.3f}x base/on={base/on:.3f}x")
 
 
 def summarize(shapes, lines):
     """Per-shape medians multiplied by occurrence count. Exclude logits for prefill."""
-    if any(line.startswith("Panel=") for line in lines):
-        return panel_summary(shapes, lines)
+    for label in ("Panel", "Dual"):
+        if any(line.startswith(label+"=") for line in lines):
+            return comparison_summary(shapes, lines, label)
     samples = timings(lines)
     for batch in (1, 6, 128):
         count, total, base, packed = 0, 0, 0., 0.
@@ -133,7 +152,7 @@ def summarize(shapes, lines):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("shards", nargs="+", type=Path)
-    parser.add_argument("--profile", type=Path, help="stdout of one build/dense run or a Q8 panel comparison")
+    parser.add_argument("--profile", type=Path, help="stdout of one build/dense run or a Q8 panel or dual-tile comparison")
     args = parser.parse_args()
     totals, shapes = estimate(args.shards)
     total = sum(totals.values())
