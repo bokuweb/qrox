@@ -55,7 +55,8 @@ def kernel_options(args, mode):
                 or (args.pack_copy and "ngram-simple" in spec))
     add_body = getattr(args, "with_body", False) and use_pack
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
-    return dict(QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
+    return dict(QROX_BF16=str(int(mode != "base" and getattr(args, "bf16", False))),
+                QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
                 QROX_EXPERT_WIDTH=str(getattr(args, "expert_width", 4) if use_pack else 4),
                 QROX_COPY_REPLAY=str(int(mode == "replay")),
                 QROX_ADAPT_COPY=str(int(mode in ("replay", "adaptive", "adaptive-mtp"))),
@@ -131,10 +132,13 @@ def measure(args, mode, jobs, log):
             except (URLError, TimeoutError):
                 time.sleep(.5)
         packed = packediq = packed4 = packed6 = packed8 = native6 = 0
-        if mode == "replay" and b"QROX_COPY_REPLAY 4\n" not in Path(log.name).read_bytes():
+        startup = Path(log.name).read_bytes()
+        packed_bf16 = startup.count(b"QROX_PACKED_BF16 ")
+        if env["QROX_BF16"] == "1" and packed_bf16 < 22:
+            raise RuntimeError("Expected at least 22 Qwen4 BF16 projections, see " + log.name)
+        if mode == "replay" and b"QROX_COPY_REPLAY 4\n" not in startup:
             raise RuntimeError("Missing recurrent replay buffer, see " + log.name)
         if env["QROX_Q8"] == "1":
-            startup = Path(log.name).read_bytes()
             packed8 = startup.count(b"QROX_PACKED_Q8 ")
             if env["QROX_SKIP_LOGITS"] == "1" and b"QROX_PACKED_Q8 output.weight" in startup:
                 raise RuntimeError("Output projection unexpectedly repacked")
@@ -144,7 +148,6 @@ def measure(args, mode, jobs, log):
             if not packed8:
                 raise RuntimeError("No Q8_0 tensors repacked, see " + log.name)
         if env["QROX_PACK"] == "1":
-            startup = Path(log.name).read_bytes()
             packed = startup.count(b"QROX_PACKED_Q5 ")
             native_count = startup.count(b"QROX_NATIVE_Q5 ")
             if native_count != (packed if env["QROX_NATIVE5"] != "0" else 0):
@@ -191,7 +194,7 @@ def measure(args, mode, jobs, log):
                     native6_gate=env["QROX_NATIVE6_GATE"], native6_tensors=native6,
                     native4=env["QROX_NATIVE4"], native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
                     contiguous=env.get("QROX_CONTIGUOUS","0"), split=env.get("QROX_SPLIT","0"),
-                    packed_tensors=packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
+                    packed_bf16=packed_bf16, packed_tensors=packed_bf16+packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
                     expert_width=env["QROX_EXPERT_WIDTH"] if env["QROX_PACK"] == "1" else None,
                     q8_pair=env["QROX_Q8_PAIR"] == "1",
                     q8_width=(4 if env.get("QROX_Q8_WIDTH") == "4" else 8) if packed8 else None)
@@ -294,6 +297,7 @@ def main():
     p.add_argument("--expert-width", choices=("4","6","8","auto","hybrid","pairs","tiles6","down6"), default="4",
                    help="Maximum tokens sharing an Expert projection for batches above 8")
     p.add_argument("--pair-q8", action="store_true", help="Group scales for consecutive Q8_0 blocks in dense modes")
+    p.add_argument("--bf16", action="store_true", help="Repack BF16 projections for non-base modes on AVX-512 BF16")
     p.add_argument("--with-body", action="store_true", help="Add Q8_0 except output to packed Expert modes")
     p.add_argument("--dense-spec", action="store_true")
     p.add_argument("--copy-key-size", type=int, choices=range(1,17), default=3)
@@ -317,6 +321,10 @@ def main():
         p.error("Check model and positive options")
     if len(set(args.modes)) != len(args.modes):
         p.error("Specify unique modes")
+    if args.bf16:
+        cpu = Path("/proc/cpuinfo")
+        if args.low_memory or not cpu.exists() or "avx512_bf16" not in cpu.read_text().split():
+            p.error("--bf16 requires Linux AVX-512 BF16 and repacking enabled")
     if any(kernel_options(args, m)[key] == "1" for m in args.modes for key in ("QROX_PACK", "QROX_Q8")):
         if args.low_memory:
             p.error("--low-memory disables repacking. Select modes without packed weights.")

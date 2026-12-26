@@ -85,3 +85,9 @@ awk '/^QROX_OP ADD /{n++} /^QROX_OP /{g[n]=g[n] $0 ORS} /^QROX_OP Q8_QKV_GATE_B7
 `QROX_ROUTES=1` の各行で `tiled` が 12 件以上の Expert 数、`routed` がそれらへの割り当て数。分母は入力長 × 8 × 記録行数。
 
 同じ入力で 24 件以上の Expert も集計した。`tiled24` と `routed24` は 512 入力で 1,866 個・125,827 件（78.77%）、329 入力で 1,275 個・74,334 件（72.42%）。この台帳では 24 件に上げても 7 割以上の割り当てが残る。UD-Q6_K でも同じ比率になるかは未確認。
+
+## 行列形状ごとの追加計測
+
+6 スレッド、QROX_TRACE=1、再配置とウォームアップ無効。単一の合成文書に対する [先頭の 2 グラフ](mm-prompt.txt) では Expert の gate/up と down が計 68.83%、BF16 の 4 形状が計 4,726.76 ms（10.55%）。[末尾の 8 グラフ](mm-decode.txt) では BF16 が 47.56 ms（4.36%）。間の B=1 グラフは除外した。割合の分母は記録した演算の時間の合計。llama-completion の報告は入力 841 トークンで 44.94 秒、生成 8 回で 7.13 tok/s。
+
+別途、同じモデルで入力 Hello、温度 0、生成 3 トークンで QROX_BF16=test-scalar と --no-repack を比較。前者では ple_key、ple_value、indexer の q_proj と k_proj が計 22 個再配置され、どちらも表示は `The user`。これは重み読み込みと短い出力の確認に限る。AVX-512 の生成結果は未確認。

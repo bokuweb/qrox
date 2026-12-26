@@ -97,6 +97,13 @@ class Rankings(unittest.TestCase):
         for mode in ("body", "dense", "singleton4", "gate6"):
             self.assertEqual(kernel_options(args, mode)["QROX_Q8_PAIR"], "1")
 
+    def test_bf16(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, bf16=True)
+        for mode in ("base", "qrox", "tiled4", "gate6-singleton"):
+            self.assertEqual(kernel_options(args, mode)["QROX_BF16"], str(int(mode != "base")))
+        args.bf16 = False
+        self.assertEqual(kernel_options(args, "qrox")["QROX_BF16"], "0")
+
     def test_packed_body(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, with_body=True)
         for mode in ("base","qrox","all4","pack6"):
