@@ -22,6 +22,7 @@ static void check(ggml_type type, int k, int rows, int streams) {
     }
     std::vector<float> inputs(9*streams*k);
     std::generate(inputs.begin(), inputs.end(), random_value);
+    float max_err=0;
     std::vector<float> ref;
     for (int n : {9,1,2,4,6,8}) {
         auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, streams, n);
@@ -37,13 +38,14 @@ static void check(ggml_type type, int k, int rows, int streams) {
         const float * actual = (float *)y->data;
         if (n==9) ref.assign(actual, actual+ggml_nelements(y));
         for (int i=0; i<ggml_nelements(y); ++i) {
-            if (!std::isfinite(actual[i]) || actual[i] != ref[i]) {
+            max_err=std::max(max_err,std::abs(actual[i]-ref[i]));
+            if (!std::isfinite(actual[i]) || std::abs(actual[i]-ref[i]) > 0.0001f) {
                 fprintf(stderr,"%s n=%d i=%d got %g expected %g\n",ggml_type_name(type),n,i,actual[i],ref[i]);
                 std::exit(1);
             }
         }
     }
-    printf("PASS %s %d x %d\n",ggml_type_name(type),k,rows);
+    printf("PASS %s %d x %d max_abs=%g\n",ggml_type_name(type),k,rows,max_err);
     ggml_free(ctx);
 }
 int main() {

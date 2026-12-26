@@ -1,0 +1,66 @@
+#include "ggml.h"
+#include "ggml-cpu.h"
+#define GGML_COMMON_DECL_CPP
+#include "ggml-common.h"
+#include "kernels/q5.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+template<int N> void test(int k) {
+    const int nb=k/256, rows=1048576/k;
+    std::vector<block_q5_K> w(rows*nb);
+    std::vector<qrox::Pair> p(rows*nb/2);
+    std::mt19937 rng(7);
+    std::vector<float> a(rows*k);
+    std::generate(a.begin(),a.end(),[&] {return (int(rng()%2001)-1000)/1024.f;});
+    ggml_quantize_chunk(GGML_TYPE_Q5_K,a.data(),w.data(),0,rows,k,nullptr);
+    qrox::pack(p.data(),w.data(),rows,nb);
+    block_q8_K x[N][8];
+    const block_q8_K *ys[N];
+    float out[N][2048], ref[N][2048], *outs[N];
+    for(int t=0;t<N;t++) {
+        ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float(a.data()+t*k,x[t],k);
+        ys[t]=x[t]; outs[t]=out[t];
+    }
+    auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q5_K)->vec_dot;
+    auto run=[&](bool packed) {
+        if(packed) {
+            for(int r=0;r<rows;r+=2) qrox::dot<N>(&p[r/2*nb],nb,ys,outs,r);
+        } else {
+            for(int t=0;t<N;t++) for(int r=0;r<rows;r++)
+                dot(k,&ref[t][r],0,&w[r*nb],0,x[t],0,1);
+        }
+    };
+    run(false);run(true);
+    float err=0;
+    for(int t=0;t<N;t++) for(int r=0;r<rows;r++) {
+        float d=std::abs(out[t][r]-ref[t][r]);
+        if(!(d<=0.0001f+0.000001f*std::abs(ref[t][r]))) {
+            fprintf(stderr,"k=%d row=%d t=%d got=%g expected=%g\n",k,r,t,out[t][r],ref[t][r]);
+            std::exit(1);
+        }
+        err=std::max(err,d);
+    }
+    printf("packed K=%d N=%d max_abs=%g VNNI=%d",k,N,err,QROX_VNNI);
+#if QROX_VNNI
+    std::vector<double> samples[2];
+    for(int i=0;i<100;i++) {
+        using clock=std::chrono::steady_clock;
+        int mode=(i^(i>>1))&1;
+        auto start=clock::now();
+        run(mode);
+        asm volatile("" ::: "memory");
+        samples[mode].push_back(std::chrono::duration<double,std::micro>(clock::now()-start).count());
+    }
+    for(auto &v:samples) std::sort(v.begin(),v.end());
+    printf(" vec_dot_us=%.1f packed_us=%.1f %.3fx",samples[0][25],samples[1][25],samples[0][25]/samples[1][25]);
+#endif
+    puts("");
+}
+int main() {
+    ggml_cpu_init();
+    for(int k:{512,2048}) {test<1>(k);test<2>(k);test<3>(k);test<4>(k);}
+}

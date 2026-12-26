@@ -29,6 +29,8 @@ if [[ ${QROX_PREFETCH:-0} == 1 ]]; then prefetch="-DQROX_PREFETCH"; fi
 cmake -S "$fast" -B build/qrox -DCMAKE_C_FLAGS="${CFLAGS:-} $prefetch" "${args[@]}" -DQROX_DIR="$PWD" -DQROX_OBJ="$PWD/build/plan.o"
 cmake --build build/qrox -j "${JOBS:-8}" --target ggml
 lib="$PWD/build/qrox/bin"
+"${CXX:-c++}" -O3 -march=native -I"$fast/ggml/src" -std=c++17 -I"$fast/ggml/include" packed.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/packed
+build/packed
 "${CXX:-c++}" -O2 -std=c++17 -I"$fast/ggml/include" verify.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/verify
 build/verify
 cmake -S "$base" -B build/base "${args[@]}"
