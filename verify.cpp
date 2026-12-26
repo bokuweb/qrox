@@ -23,7 +23,7 @@ static void check(ggml_type type, int k, int rows, int streams) {
     std::vector<float> inputs(9*streams*k);
     std::generate(inputs.begin(), inputs.end(), random_value);
     std::vector<float> ref;
-    for (int n : {9,1,2,4,8}) {
+    for (int n : {9,1,2,4,6,8}) {
         auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, streams, n);
         memcpy(x->data, inputs.data(), ggml_nbytes(x));
         auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, n);

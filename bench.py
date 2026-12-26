@@ -8,21 +8,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 
 
-def measure(variant, model, threads):
+def measure(variant, config, threads):
+    model = config.model
+    context = max(4096, max(config.parallel) * (config.prompt + config.generate + 256))
     binary = ROOT / "build" / variant / "bin" / "llama-batched-bench"
     args = [str(binary), "-m", str(model), "-ngl", "0", "-t", str(threads),
-            "-tb", str(threads), "-c", "4096", "-npp", "256", "-ntg", "128",
-            "-npl", "1,2,4,8", "--output-format", "jsonl"]
+            "-tb", str(threads), "-c", str(context), "-npp", str(config.prompt), "-ntg", str(config.generate),
+            "-npl", ",".join(map(str, config.parallel)), "--output-format", "jsonl"]
     p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     rows = []
     for line in p.stdout.splitlines():
         if '{"n_kv_max"' in line:
             row, _ = json.JSONDecoder().raw_decode(line[line.index('{"n_kv_max"'):])
             rows.append(row)
-    if p.returncode or sorted(r["pl"] for r in rows) != [1, 2, 4, 8]:
+    if p.returncode or sorted(r["pl"] for r in rows) != sorted(config.parallel):
         raise RuntimeError(p.stdout[-3000:])
     for row in rows:
-        if (row["pp"], row["tg"], row["n_threads"], row["n_gpu_layers"]) != (256, 128, threads, 0):
+        if (row["pp"], row["tg"], row["n_threads"], row["n_gpu_layers"]) != (config.prompt, config.generate, threads, 0):
             raise ValueError(row)
     return rows
 
@@ -33,7 +35,13 @@ def main():
     parser.add_argument("--threads", type=int, nargs="+", default=[8, 16, 24, 32])
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--out", type=Path, default=Path("build/results.jsonl"))
+    parser.add_argument("--parallel", type=int, nargs="+", default=[1, 2, 4, 6, 8])
+    parser.add_argument("--prompt", type=int, default=256)
+    parser.add_argument("--generate", type=int, default=128)
     a = parser.parse_args()
+    if (min(a.parallel + [a.prompt, a.generate]) < 1 or len(set(a.parallel)) != len(a.parallel)
+            or len(set(a.threads)) != len(a.threads)):
+        parser.error("Use positive lengths and unique thread and parallel counts")
     if not a.model.is_file() or a.runs < 1 or min(a.threads) < 1:
         parser.error("Check model, runs and threads")
     scores = {}
@@ -42,14 +50,19 @@ def main():
             for i in range(a.runs):
                 for variant in (["base", "qrox"] if i % 2 == 0 else ["qrox", "base"]):
                     print(f"{variant} threads={t} run={i+1}", flush=True)
-                    for r in measure(variant, a.model, t):
+                    for r in measure(variant, a, t):
                         print(json.dumps(dict(r, variant=variant, run=i+1)), file=f, flush=True)
-                        scores.setdefault((variant, r["pl"], t), []).append(r["speed_tg"])
-    for pl in [1, 2, 4, 8]:
-        base, fast = [max((statistics.median(scores[v, pl, t]), t) for t in a.threads)
-                      for v in ["base", "qrox"]]
-        print(f"B={pl}: base {base[0]:.2f} t/s @{base[1]}, qrox {fast[0]:.2f} t/s @{fast[1]}, "
-              f"{fast[0]/base[0]:.3f}x")
+                        for metric in ("speed_tg", "speed_pp", "t"):
+                            scores.setdefault((variant, r["pl"], t, metric), []).append(r[metric])
+    for pl in a.parallel:
+        for metric, unit in (("speed_tg", "decode tok/s"), ("speed_pp", "prefill tok/s"),
+                             ("t", "total s")):
+            best = min if metric == "t" else max
+            base, fast = [best((statistics.median(scores[v, pl, t, metric]), t)
+                               for t in a.threads) for v in ("base", "qrox")]
+            ratio = base[0]/fast[0] if metric == "t" else fast[0]/base[0]
+            print(f"B={pl} {unit}: base {base[0]:.2f} @{base[1]}, "
+                  f"qrox {fast[0]:.2f} @{fast[1]}, {ratio:.3f}x")
 
 
 if __name__ == "__main__":

@@ -33,6 +33,21 @@ if (ne02 == 256 && ne03 == 1 && ne13 == 1 && ne10 == ne00 &&
             last = input;
         }
         const char * weights = (const char *) src0->data + id*nb02;
+#if !defined(__cplusplus) && defined(QROX_PREFETCH)
+        // Four rows ahead, within this worker's range. Only use on multi-token down projections.
+        if (type == GGML_TYPE_Q5_K && ne00 == 512 && ne12 > 1) {
+            for (uint32_t r = s.start; r < s.end; ++r) {
+                if (r + 4 < s.end) {
+                    const char * ahead = weights + (r + 4)*nb01;
+                    for (size_t offset = 0; offset < nb01; offset += 64) {
+                        __builtin_prefetch(ahead + offset, 0, 1);
+                    }
+                }
+                type_traits_cpu[type].vec_dot(512, out+r, 0, weights+r*nb01, 0, scratch, 0, 1);
+            }
+            continue;
+        }
+#endif
         QROX_DOT
     }
     return;

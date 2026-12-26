@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+threads=${1:-8}
+reps=${2:-100}
+dir=$(mktemp -d "$PWD/build/profile.XXXXXX")
+echo "$dir"
+for v in base qrox; do
+    lib="$PWD/build/$v/bin"
+    "${CXX:-c++}" -O3 -std=c++17 -Ibuild/upstream/ggml/include profile.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o "$dir/$v"
+done
+i=0
+for v in base qrox qrox base; do
+    i=$((i+1))
+    "$dir/$v" "$threads" "$reps" > "$dir/$v.$i.csv"
+done
+python3 summarize.py "$dir"

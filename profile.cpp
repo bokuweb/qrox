@@ -1,0 +1,72 @@
+// Rotating, deterministic expert sets. Time graph execution only, with a persistent pool.
+#include "ggml.h"
+#include "ggml-cpu.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <numeric>
+#include <random>
+#include <vector>
+
+static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_threadpool *pool) {
+    auto *ctx = ggml_init({384ULL << 20, nullptr, false});
+    auto *w = ggml_new_tensor_3d(ctx,type,k,rows,256);
+    std::mt19937 rng(1234);
+    auto draw = [&] { return (int(rng()%2001)-1000)/1024.f; };
+    std::vector<float> data(k*rows);
+    // Initialize all pages. Eight different sets of values, 256 distinct addresses.
+    for (int e=0; e<256; ++e) {
+        auto *p = (char*)w->data + e*w->nb[2];
+        if (e<8) {
+            std::generate(data.begin(),data.end(),draw);
+            ggml_quantize_chunk(type,data.data(),p,0,rows,k,nullptr);
+        } else {
+            std::copy_n((char*)w->data + (e%8)*w->nb[2],w->nb[2],p);
+        }
+    }
+    for (int b : {1,6}) {
+        auto *x = ggml_new_tensor_3d(ctx,GGML_TYPE_F32,k,k==512 ? 8 : 1,b);
+        std::generate_n((float*)x->data,ggml_nelements(x),draw);
+        auto *ids = ggml_new_tensor_2d(ctx,GGML_TYPE_I32,8,b);
+        auto *y = ggml_mul_mat_id(ctx,w,x,ids);
+        auto *g = ggml_new_graph(ctx);
+        ggml_build_forward_expand(g,y);
+        auto plan = ggml_graph_plan(g,threads,pool);
+        std::vector<uint8_t> work(plan.work_size);
+        plan.work_data=work.data();
+        std::vector<int> order(256);
+        std::iota(order.begin(),order.end(),0);
+        std::vector<double> us;
+        uint64_t hash=1469598103934665603ULL;
+        for (int i=-8; i<reps; ++i) {
+            for (int t=0;t<b;++t) {
+                std::shuffle(order.begin(),order.end(),rng);
+                std::copy_n(order.begin(),8,(int32_t*)ids->data+8*t);
+            }
+            using clock=std::chrono::steady_clock;
+            auto start=clock::now();
+            if (ggml_graph_compute(g,&plan)!=GGML_STATUS_SUCCESS) std::abort();
+            auto end=clock::now();
+            if (i>=0) us.push_back(std::chrono::duration<double,std::micro>(end-start).count());
+            for (size_t j=0;j<ggml_nbytes(y);++j)
+                hash=(hash^((unsigned char*)y->data)[j])*1099511628211ULL;
+        }
+        std::sort(us.begin(),us.end());
+        printf("%s,%d,%d,%d,%.3f,%.3f,%llx\n",ggml_type_name(type),k,b,threads,
+               us[us.size()/2],us[us.size()*95/100],(unsigned long long)hash);
+        fflush(stdout);
+    }
+    ggml_free(ctx);
+}
+int main(int argc,char **argv) {
+    int nth=argc>1?atoi(argv[1]):8, reps=argc>2?atoi(argv[2]):100;
+    if (nth<1 || nth>256 || reps<1) return 2;
+    ggml_cpu_init();
+    auto params=ggml_threadpool_params_default(nth);
+    auto *pool=ggml_threadpool_new(&params);
+    puts("type,k,b,threads,median_us,p95_us,checksum");
+    for (auto t : {GGML_TYPE_IQ4_XS,GGML_TYPE_Q4_K,GGML_TYPE_Q5_K}) run(t,2048,512,nth,reps,pool);
+    for (auto t : {GGML_TYPE_Q5_K,GGML_TYPE_Q6_K}) run(t,512,2048,nth,reps,pool);
+    ggml_threadpool_free(pool);
+}

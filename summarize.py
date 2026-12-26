@@ -1,0 +1,37 @@
+"""Summarize non-repacked expert kernels, excluding the separate MTP layer."""
+import csv
+import statistics
+import sys
+from pathlib import Path
+
+counts = {("iq4_xs", 2048): 16, ("q4_K", 2048): 48, ("q5_K", 2048): 16,
+          ("q5_K", 512): 32, ("q6_K", 512): 8}
+root = Path(sys.argv[1])
+samples = {}
+checks = {}
+for variant in ("base", "qrox"):
+    files = list(root.glob(variant + ".*.csv"))
+    if len(files) != 2:
+        raise SystemExit(f"Expected two runs for {variant}")
+    for path in files:
+        with path.open() as f:
+            for row in csv.DictReader(f):
+                key = row["type"], int(row["k"]), int(row["b"]), int(row["threads"])
+                if checks.setdefault(key, row["checksum"]) != row["checksum"]:
+                    raise SystemExit(f"Output mismatch {key}")
+                samples.setdefault((key, variant), []).append(float(row["median_us"]))
+if len(checks) != 10 or len(samples) != 20 or any(len(s) != 2 for s in samples.values()):
+    raise SystemExit("Incomplete results")
+print("B type K baseline_us qrox_us speedup")
+for batch in (1, 6):
+    totals = [0., 0.]
+    for key in sorted(checks):
+        typ, k, b, _ = key
+        if batch != b:
+            continue
+        a, z = [statistics.mean(samples[key, v]) for v in ("base", "qrox")]
+        totals[0] += a * counts[typ, k]
+        totals[1] += z * counts[typ, k]
+        print(b, typ, k, f"{a:.1f} {z:.1f} {a/z:.3f}x")
+    print("Weighted sum (ms)", *(round(t/1000, 2) for t in totals),
+          f"{totals[0]/totals[1]:.3f}x")
