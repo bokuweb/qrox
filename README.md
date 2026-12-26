@@ -259,3 +259,21 @@ python3 workload.py "$model" build/synthetic.json --ctx 2048 --limit 128 --modes
 ```
 
 Q8_0 再配置時の実験フラグ `QROX_CONTIGUOUS=1` は連続するタイルを同じスレッドに割り当てる。`QROX_SPLIT=1` は 1 入力の整数積和を 2 系列に分けて足し、浮動小数点への変換順は維持する。どちらも既定で無効。
+
+### UD-Q6_K の Expert
+
+[UD-Q6_K](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q6_K) の 2 分割ヘッダーを確認。MTP を除く 40 層の gate / up / down のうち、Q6_K は 24 / 24 / 40、Q5_K は 16 / 16 / 0。UD-Q4_K_M では Q6_K は down 8 個だけ。
+
+`QROX_PACK=1 QROX_Q6=only` は Q6_K だけを再配置する。`QROX_Q6=1` は Q5_K に Q6_K を追加する。既定は無効。`kernels/q6.hpp` は低位 4 ビットと高位 2 ビットを 2 行ずつ並べ、符号付きスケールを 16 要素ごとに適用する。Q8_K の部分和でゼロ点 32 を補正する。1〜4 入力で展開結果を共有する。
+
+2 行 256 要素ずつで 420 バイト、元の GGUF と同じ。Q6_K 再配置先の合計は UD-Q6_K で 18.047 GiB、UD-Q4_K_M で 1.641 GiB。これは元の重みと同時に常駐する場合の追加容量の目安。起動中の一時領域や KV キャッシュは含まない。ピーク RSS は未測定。
+
+```sh
+QROX_Q6=only ./build.sh
+PROFILE_Q6=1 QROX_Q6=only QROX_PACK=1 ./profile.sh 32 150
+python3 workload.py "$model" cases.json --modes base qrox q6only pack6 body6 dense6 --runs 3 --out build/q6
+```
+
+`PROFILE_Q6=1` は gate/up の Q6_K 形状を追加し、同じ入力から通常の Weighted sum（UD-Q4_K_M）と UD-Q6_K weighted を出す。どちらも Expert 120 演算の加重合計。`q6only` は Q6_K のみ、`pack6` は Q5_K と Q6_K、`body6` と `dense6` は Q6_K に出力層を除く / 含む Q8_0 を追加する。
+
+UD-Q4_K_M で Q4_K・Q5_K・Q6_K を一緒に試すには `--modes base pack4 mixed` を指定する。IQ4_XS は元のカーネルを使う。Linux ではサーバーの起動からリクエスト完了までの VmHWM を `peak_rss_kib` に記録する。元のマップや KV キャッシュも含む。6 件の各回答の SHA-256 は `timings[].text_hash` に保存する。

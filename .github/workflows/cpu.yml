@@ -30,6 +30,16 @@ jobs:
           else
             QROX_PACK=test-scalar build/verify
           fi
+      - name: Mixed Expert formats
+        run: |
+          export PROFILE_Q6=1 QROX_Q6=1
+          if grep -qw avx512_vnni /proc/cpuinfo; then
+            export QROX_PACK=1
+            build/verify
+            ./profile.sh 2 80
+          else
+            QROX_PACK=test-scalar build/verify
+          fi
       - name: Dense Q8 profile
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then

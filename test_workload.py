@@ -2,8 +2,10 @@
 import contextlib
 import io
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from workload import kernel_options, drafting, score, select
+from workload import peak_rss_kib, kernel_options, drafting, score, select
 
 
 def single(mode, rate, digest="same"):
@@ -22,6 +24,14 @@ def report(rows):
 
 
 class Rankings(unittest.TestCase):
+    def test_process_peak(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "1"
+            path.mkdir()
+            self.assertIsNone(peak_rss_kib(1, Path(root)))
+            (path / "status").write_text("VmRSS: 15 kB\nVmHWM:  27 kB\n")
+            self.assertEqual(peak_rss_kib(1, Path(root)), 27)
+
     def test_kernel_combinations(self):
         args = SimpleNamespace(pack_copy=True, pack_mtp=False, dense_spec=True)
         for mode, flags in {"base":"00", "qrox":"00", "pack":"10", "dense":"01",
@@ -30,6 +40,18 @@ class Rankings(unittest.TestCase):
             self.assertEqual(env["QROX_SKIP_LOGITS"], str(int(mode in ("body","body4"))))
             self.assertEqual(env["QROX_Q4"] == "only", mode in ("q4only","body4","dense4"))
             self.assertEqual(env["QROX_PACK"] + env["QROX_Q8"], flags, mode)
+
+    def test_q6(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        mixed = kernel_options(args, "mixed")
+        self.assertEqual([mixed[k] for k in ("QROX_PACK","QROX_Q4","QROX_Q6")], ["1"]*3)
+        for mode in ("q6only","pack6","dense6","body6"):
+            env = kernel_options(args, mode)
+            self.assertEqual(env["QROX_Q6"], "1" if mode=="pack6" else "only")
+            self.assertEqual(env["QROX_Q4"], "0")
+            self.assertEqual(env["QROX_PACK"], "1")
+            self.assertEqual(env["QROX_Q8"], str(int(mode in ("dense6","body6"))))
+            self.assertEqual(env["QROX_SKIP_LOGITS"], str(int(mode=="body6")))
 
     def test_adaptive(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
