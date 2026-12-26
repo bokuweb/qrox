@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <type_traits>
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
 #include <immintrin.h>
 #define QROX_VNNI 1
@@ -20,6 +21,21 @@ struct Pair {
     } meta[2];
 };
 static_assert(sizeof(Pair)==352, "same footprint as GGUF");
+struct Pair4 {
+    uint8_t low[4][64];
+    Pair::Meta meta[2];
+};
+static_assert(sizeof(Pair4)==2*sizeof(block_q4_K));
+inline void pack(Pair4 *dst,const block_q4_K *src,int rows,int nb) {
+    for(int r=0;r<rows;r+=2) for(int i=0;i<nb;++i) {
+        auto &p=dst[(r/2)*nb+i];
+        for(int lane=0;lane<2;++lane) {
+            const auto &x=src[(r+lane)*nb+i];
+            std::memcpy(&p.meta[lane],&x,16);
+            for(int j=0;j<4;++j) std::memcpy(p.low[j]+lane*32,x.qs+32*j,32);
+        }
+    }
+}
 inline void pack(Pair *dst, const block_q5_K *src, int rows, int nb) {
     for (int r=0;r<rows;r+=2) for (int i=0;i<nb;++i) {
         auto &p=dst[(r/2)*nb+i];
@@ -66,7 +82,7 @@ inline float reduce8(const float *v) {
     return ((v[4]+v[0])+(v[6]+v[2])) + ((v[5]+v[1])+(v[7]+v[3]));
 }
 // Reference path also exercises packed weights on non-x86 build hosts.
-inline void reference(const Pair *p,int nb,const block_q8_K *y,float *out) {
+template<class P> inline void reference(const P *p,int nb,const block_q8_K *y,float *out) {
     for (int lane=0;lane<2;++lane) {
         float v[8]={}, bias=0;
         for (int i=0;i<nb;++i) {
@@ -74,7 +90,8 @@ inline void reference(const Pair *p,int nb,const block_q8_K *y,float *out) {
             int acc[8]={};
             for (int g=0;g<8;++g) for (int b=0;b<32;++b) {
                 int pos=lane*32+b;
-                int q=((p[i].low[g/2][pos] >> ((g%2)*4)) & 15) | (((p[i].high[g]>>pos)&1)<<4);
+                int q=((p[i].low[g/2][pos] >> ((g%2)*4)) & 15);
+                if constexpr(std::is_same_v<P,Pair>) q|=((p[i].high[g]>>pos)&1)<<4;
                 acc[b/4]+=q*int(y[i].qs[g*32+b])*scale(m.scales,g);
             }
             for (int a=0;a<8;++a) v[a]=std::fma(fp32(m.d)*y[i].d,float(acc[a]),v[a]);
@@ -84,7 +101,7 @@ inline void reference(const Pair *p,int nb,const block_q8_K *y,float *out) {
     }
 }
 #if QROX_VNNI
-template<int N> inline void dot(const Pair *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+template<int N,class P> inline void dot(const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
     __m512 sums[N];
     float bias[N][2]={};
     for (int t=0;t<N;++t) sums[t]=_mm512_setzero_ps();
@@ -98,7 +115,7 @@ template<int N> inline void dot(const Pair *p,int nb,const block_q8_K *const *ys
             for (int half=0;half<2;++half) {
                 int g=2*j+half;
                 auto q=_mm512_and_si512(half?_mm512_srli_epi16(lo,4):lo,mask);
-                q=_mm512_mask_add_epi8(q,p[i].high[g],q,_mm512_set1_epi8(16));
+                if constexpr(std::is_same_v<P,Pair>) q=_mm512_mask_add_epi8(q,p[i].high[g],q,_mm512_set1_epi8(16));
                 const auto sc=_mm512_mask_blend_epi32(0xff00,_mm512_set1_epi32(scale(m[0].scales,g)),
                                                       _mm512_set1_epi32(scale(m[1].scales,g)));
                 for (int t=0;t<N;++t) {
@@ -123,7 +140,7 @@ template<int N> inline void dot(const Pair *p,int nb,const block_q8_K *const *ys
     }
 }
 #else
-template<int N> inline void dot(const Pair *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+template<int N,class P> inline void dot(const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
     for (int t=0;t<N;++t) reference(p,nb,ys[t],outs[t]+row);
 }
 #endif

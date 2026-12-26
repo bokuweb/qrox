@@ -1,5 +1,10 @@
 #include "ggml-backend.h"
 #include <cstring>
+#include <cstdlib>
+static bool pack_type(enum ggml_type type) {
+    const char *q4=std::getenv("QROX_Q4");
+    return type==GGML_TYPE_Q5_K || (type==GGML_TYPE_Q4_K && q4 && !std::strcmp(q4,"1"));
+}
 static ggml_backend_buffer_t install_pack(ggml_context *ctx,ggml_tensor *&w) {
     auto reg=ggml_backend_cpu_reg();
     auto dev=ggml_backend_reg_dev_get(reg,0);

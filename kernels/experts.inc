@@ -10,8 +10,10 @@ class qrox_traits final : public tensor_traits_base {
     }
     int repack(ggml_tensor *w,const void *data,size_t bytes) override {
         GGML_ASSERT(bytes==ggml_nbytes(w));
-        qrox::pack((qrox::Pair*)w->data,(const block_q5_K*)data,w->ne[1]*256,w->ne[0]/256);
-        fprintf(stderr,"QROX_PACKED_Q5 %s\n", w->name);
+        if(w->type==GGML_TYPE_Q4_K)
+            qrox::pack((qrox::Pair4*)w->data,(const block_q4_K*)data,w->ne[1]*256,w->ne[0]/256);
+        else qrox::pack((qrox::Pair*)w->data,(const block_q5_K*)data,w->ne[1]*256,w->ne[0]/256);
+        fprintf(stderr,"QROX_PACKED_Q%d %s\n", w->type==GGML_TYPE_Q4_K ? 4 : 5,w->name);
         return 0;
     }
     bool work_size(int,const ggml_tensor *op,size_t &size) override {
@@ -76,15 +78,19 @@ class qrox_traits final : public tensor_traits_base {
                 ys[j]=q+((s/used)*streams+(s%used)%streams)*nb;
                 outs[j]=output(s);
             }
-            const auto *p=(const qrox::Pair*)w->data+(e*rows+lo)/2*nb;
-            for(int r=lo;r<hi;r+=2,p+=nb) {
-                switch(n) {
-                    case 1:qrox::dot<1>(p,nb,ys,outs,r);break;
-                    case 2:qrox::dot<2>(p,nb,ys,outs,r);break;
-                    case 3:qrox::dot<3>(p,nb,ys,outs,r);break;
-                    case 4:qrox::dot<4>(p,nb,ys,outs,r);break;
+            auto tile=[&](const auto *weights) {
+                const auto *p=weights+(e*rows+lo)/2*nb;
+                for(int r=lo;r<hi;r+=2,p+=nb) {
+                    switch(n) {
+                        case 1:qrox::dot<1>(p,nb,ys,outs,r);break;
+                        case 2:qrox::dot<2>(p,nb,ys,outs,r);break;
+                        case 3:qrox::dot<3>(p,nb,ys,outs,r);break;
+                        case 4:qrox::dot<4>(p,nb,ys,outs,r);break;
+                    }
                 }
-            }
+            };
+            if(w->type==GGML_TYPE_Q4_K) tile((const qrox::Pair4*)w->data);
+            else tile((const qrox::Pair*)w->data);
         };
         if(dynamic_rows()) {
             // Disjoint row tiles across all experts. The barrier publishes the queue.

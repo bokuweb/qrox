@@ -29,7 +29,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         }
     }
     ggml_backend_buffer_t buf=nullptr;
-    if(type==GGML_TYPE_Q5_K && getenv("PROFILE_PACK")) buf=install_pack(ctx,w);
+    if(pack_type(type) && getenv("PROFILE_PACK")) buf=install_pack(ctx,w);
     for (int b : {1,6,128}) {
         int iterations=b==128?std::max(3,reps/16):reps;
         auto *x = ggml_new_tensor_3d(ctx,GGML_TYPE_F32,k,k==512 ? 8 : 1,b);
@@ -47,8 +47,8 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         const char *directory=getenv("PROFILE_REFERENCE");
         bool write=getenv("PROFILE_WRITE")!=nullptr;
         FILE *file=nullptr;
-        if(directory && type==GGML_TYPE_Q5_K) {
-            auto name=std::string(directory)+"/ref_"+std::to_string(k)+"_"+std::to_string(b);
+        if(directory && pack_type(type)) {
+            auto name=std::string(directory)+"/ref_"+ggml_type_name(type)+"_"+std::to_string(k)+"_"+std::to_string(b);
             file=fopen(name.c_str(),write?"wb":"rb");
             if(!file) std::abort();
         }
@@ -72,7 +72,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
                 for(size_t j=0;j<ref.size();++j) {
                     float d=std::abs(ref[j]-((float*)y->data)[j]);
                     if(!(d<=0.0001f)) {
-                        fprintf(stderr,"Q5_K mismatch K=%d B=%d iteration=%d index=%zu abs=%g\n",k,b,i,j,d);
+                        fprintf(stderr,"K-quant mismatch K=%d B=%d iteration=%d index=%zu abs=%g\n",k,b,i,j,d);
                         std::exit(1);
                     }
                     max_error=std::max(max_error,d);
@@ -84,7 +84,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         if(file) {
             if(!write && fgetc(file)!=EOF) std::abort();
             if(fclose(file)!=0) std::abort();
-            if(!write && buf) fprintf(stderr,"K=%d B=%d max_abs=%g\n",k,b,max_error);
+            if(!write && buf) fprintf(stderr,"%s K=%d B=%d max_abs=%g\n",ggml_type_name(type),k,b,max_error);
         }
         std::sort(us.begin(),us.end());
         printf("%s,%d,%d,%d,%.3f,%.3f,%llx,%.9g\n",ggml_type_name(type),k,b,threads,

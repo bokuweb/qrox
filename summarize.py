@@ -21,7 +21,7 @@ for variant in ("base", "qrox"):
                 if within.setdefault((variant,key),row["checksum"]) != row["checksum"]:
                     raise SystemExit(f"Non-deterministic output {variant} {key}")
                 exact = checks.setdefault(key, row["checksum"]) == row["checksum"]
-                verified = (variant=="qrox" and key[0]=="q5_K" and
+                verified = (variant=="qrox" and key[0] in ("q4_K","q5_K") and
                             0 <= float(row.get("verified_max_abs",-1)) <= 0.0001)
                 if not exact and not verified:
                     raise SystemExit(f"Output mismatch {key}")

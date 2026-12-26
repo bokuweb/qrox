@@ -29,7 +29,7 @@ static void check(ggml_type type, int k, int rows, int streams) {
     std::vector<float> ref;
     ggml_backend_buffer_t buf=nullptr;
     for (int n : {9,1,2,4,6,8,9}) {
-        if(n==1 && type==GGML_TYPE_Q5_K && getenv("QROX_PACK") && strcmp(getenv("QROX_PACK"),"0")) buf=install_pack(ctx,w);
+        if(n==1 && pack_type(type) && getenv("QROX_PACK") && strcmp(getenv("QROX_PACK"),"0")) buf=install_pack(ctx,w);
         auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, streams, n);
         memcpy(x->data, inputs.data(), ggml_nbytes(x));
         auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, n);

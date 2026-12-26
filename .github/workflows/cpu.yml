@@ -5,6 +5,8 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    env:
+      QROX_Q4: "1"
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
