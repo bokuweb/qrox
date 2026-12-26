@@ -1,0 +1,53 @@
+// Compare identical prefixes of short decode and a 9-token generic ggml graph.
+#include "ggml.h"
+#include "ggml-cpu.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+static void check(ggml_type type, int k, int rows, int streams) {
+    auto * ctx = ggml_init({384ULL << 20, nullptr, false});
+    auto * w = ggml_new_tensor_3d(ctx, type, k, rows, 256);
+    std::mt19937 rng(42);
+    std::vector<float> data(k*rows);
+    auto random_value = [&]() { return float(int(rng()%2001)-1000)/1024; };
+    const int chosen[] = {255, 13, 9, 40, 101, 78, 0, 7};
+    for (int e : chosen) {
+        std::generate(data.begin(), data.end(), random_value);
+        ggml_quantize_chunk(type, data.data(), (char *)w->data + e*w->nb[2], 0, rows, k, nullptr);
+    }
+    std::vector<float> inputs(9*streams*k);
+    std::generate(inputs.begin(), inputs.end(), random_value);
+    std::vector<float> ref;
+    for (int n : {9,1,2,4,8}) {
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, streams, n);
+        memcpy(x->data, inputs.data(), ggml_nbytes(x));
+        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, n);
+        for (int i=0; i<8*n; ++i)
+            ((int32_t *)ids->data)[i] = i%17 == 3 ? -1 : chosen[(i+i/8)%8];
+        auto * y = ggml_mul_mat_id(ctx,w,x,ids);
+        auto * g = ggml_new_graph(ctx);
+        ggml_build_forward_expand(g,y);
+        memset(y->data, 0xff, ggml_nbytes(y));
+        if (ggml_graph_compute_with_ctx(ctx,g,n==9 ? 1 : 7) != GGML_STATUS_SUCCESS) std::abort();
+        const float * actual = (float *)y->data;
+        if (n==9) ref.assign(actual, actual+ggml_nelements(y));
+        for (int i=0; i<ggml_nelements(y); ++i) {
+            if (!std::isfinite(actual[i]) || actual[i] != ref[i]) {
+                fprintf(stderr,"%s n=%d i=%d got %g expected %g\n",ggml_type_name(type),n,i,actual[i],ref[i]);
+                std::exit(1);
+            }
+        }
+    }
+    printf("PASS %s %d x %d\n",ggml_type_name(type),k,rows);
+    ggml_free(ctx);
+}
+int main() {
+    ggml_cpu_init();
+    for (auto t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) check(t,2048,512,1);
+    for (auto t : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) check(t,512,2048,8);
+}

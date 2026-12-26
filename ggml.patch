@@ -1,0 +1,58 @@
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+index 24f11e8..d816170 100644
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -718,6 +718,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+     endif()
+ 
+     message(STATUS "Adding CPU backend variant ${GGML_CPU_NAME}: ${ARCH_FLAGS} ${ARCH_DEFINITIONS}")
++    target_include_directories(${GGML_CPU_NAME} PRIVATE "${QROX_DIR}")
++    target_sources(${GGML_CPU_NAME} PRIVATE "${QROX_OBJ}")
+     target_sources(${GGML_CPU_NAME} PRIVATE ${GGML_CPU_SOURCES})
+     target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})
+     target_compile_definitions(${GGML_CPU_NAME} PRIVATE ${ARCH_DEFINITIONS})
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index a645f2b..41854f4 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1,6 +1,7 @@
+ #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
+ #define _USE_MATH_DEFINES // For M_PI on MSVC
+ 
++#include "qrox.h"
+ #include "ggml-backend-impl.h"
+ #include "ggml-backend.h"
+ #include "traits.h"
+@@ -1768,6 +1769,10 @@ static void ggml_compute_forward_mul_mat_id(
+     const int n_ids = ids->ne[0]; // n_expert_used
+     const int n_as  = ne02;       // n_expert
+ 
++#define QROX_SUPPORTED (vec_dot_type == GGML_TYPE_Q8_K && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS))
++#define QROX_DOT for (uint32_t r = s.start; r < s.end; ++r) { type_traits_cpu[type].vec_dot(ne00, out+r, 0, weights+r*nb01, 0, scratch, 0, 1); }
++#include "decode.inc"
++
+     void * wdata_cur = params->wdata;
+ 
+     if (src1->type != vec_dot_type) {
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 6624398..c3d1198 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -1,5 +1,6 @@
+ #define GGML_COMMON_IMPL_CPP
+ #define GGML_COMMON_DECL_CPP
++#include "qrox.h"
+ #include "ggml-common.h"
+ #include "ggml-backend-impl.h"
+ 
+@@ -4812,6 +4813,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+         const int n_ids = ids->ne[0]; // n_expert_used
+         const int n_as  = ne02;       // n_expert
+ 
++#define QROX_SUPPORTED (PARAM_TYPE == GGML_TYPE_Q8_K && NB_COLS <= 16 && 16 % NB_COLS == 0)
++#define QROX_DOT gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, out+s.start, ne01, weights+s.start*nb01, scratch, 1, s.end-s.start);
++#include "decode.inc"
++
+         const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
+         const size_t nbw2 = nbw1*ne11;
+         const size_t nbw3 = nbw2*ne12;
