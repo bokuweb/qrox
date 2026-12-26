@@ -10,6 +10,7 @@
 #include "repack-test.hpp"
 
 using Clock=std::chrono::steady_clock;
+#include "dense-stream.hpp"
 static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool) {
     auto *ctx=ggml_init({(size_t(k)*rows*34/32)+(64ULL<<20),nullptr,false});
     auto *w=ggml_new_tensor_2d(ctx,GGML_TYPE_Q8_0,k,rows);
@@ -74,6 +75,11 @@ int main(int argc,char **argv) {
     ggml_cpu_init();
     auto params=ggml_threadpool_params_default(nth);
     auto *pool=ggml_threadpool_new(&params);
+    if(getenv("QROX_STREAM")) {
+        stream(nth,reps,pool);
+        ggml_threadpool_free(pool);
+        return 0;
+    }
     run(256,8192,nth,reps,pool);
     run(512,2048,nth,reps,pool);
     run(2048,512,nth,reps,pool);

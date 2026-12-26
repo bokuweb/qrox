@@ -1,40 +1,56 @@
 // Interleave 16 Q8_0 rows. Offset signed weights by 128 at load time,
 // then subtract 128 * sum(input) once per block, shared across all rows.
 class qrox_dense final : public tensor_traits_base {
-    struct Tile {
-        uint8_t qs[8][16][4];
-        uint16_t d[16];
+    // Store two sets of scales together to keep successive 512-byte
+    // weight blocks on cache-line boundaries without adding padding.
+    template<int B> struct Tile {
+        uint8_t qs[B][8][16][4];
+        uint16_t d[B][16];
     };
-    static_assert(sizeof(Tile)==16*sizeof(block_q8_0));
+    static_assert(sizeof(Tile<1>)==16*sizeof(block_q8_0));
+    static_assert(sizeof(Tile<2>)==32*sizeof(block_q8_0));
+    static bool paired() {
+        static const bool enabled=[] {
+            const char *v=std::getenv("QROX_Q8_PAIR");
+            return v && !std::strcmp(v,"1");
+        }();
+        return enabled;
+    }
     struct Input {
         int32_t qs[8], correction;
         float d;
     };
     int repack(ggml_tensor *w,const void *data,size_t bytes) override {
         GGML_ASSERT(bytes==ggml_nbytes(w));
-        auto *dst=(Tile*)w->data;
+        return paired() ? pack<2>(w,data) : pack<1>(w,data);
+    }
+    template<int B> static int pack(ggml_tensor *w,const void *data) {
+        auto *dst=(Tile<B>*)w->data;
         const auto *src=(const block_q8_0*)data;
         const int nb=w->ne[0]/32;
+        GGML_ASSERT(nb%B==0);
         const int full=w->ne[1]/16*16;
         // HC inject has 260 rows. Keep its last four in ggml format without padding.
         if(full<w->ne[1]) memcpy((block_q8_0*)w->data+full*nb,src+full*nb,
                                 (w->ne[1]-full)*w->nb[1]);
-        for(int r=0;r<full;r+=16) for(int i=0;i<nb;++i,++dst) {
+        for(int r=0;r<full;r+=16) for(int i=0;i<nb;++i) {
+            auto &tile=dst[(r/16*nb+i)/B];
             for(int l=0;l<16;++l) {
                 const auto &b=src[(r+l)*nb+i];
-                memcpy(dst->d+l,&b.d,2);
+                memcpy(tile.d[i%B]+l,&b.d,2);
                 for(int j=0;j<8;++j) {
                     uint32_t u;
                     memcpy(&u,b.qs+4*j,4);
                     u^=0x80808080u;
-                    memcpy(dst->qs[j][l],&u,4);
+                    memcpy(tile.qs[i%B][j][l],&u,4);
                 }
             }
         }
+        if(B==2) fprintf(stderr,"QROX_PAIRED_Q8 %s\n",w->name);
         fprintf(stderr,"QROX_PACKED_Q8 %s\n",w->name);
         return 0;
     }
-    template<int N, bool split=false> static void project(const Tile *w,const Input *x,int nb,float *y,size_t stride) {
+    template<int N, bool split=false,int B> static void project(const Tile<B> *w,const Input *x,int nb,float *y,size_t stride) {
 #if QROX_VNNI
         __m512 sums[N];
         for(int t=0;t<N;++t) sums[t]=_mm512_setzero_ps();
@@ -46,22 +62,22 @@ class qrox_dense final : public tensor_traits_base {
                 // Independent integer chains preserve the block sum exactly.
                 __m512i other=_mm512_setzero_si512();
                 for(int j=0;j<8;j+=2) {
-                    acc[0]=_mm512_dpbusd_epi32(acc[0],_mm512_loadu_si512(w[i].qs[j]),
+                    acc[0]=_mm512_dpbusd_epi32(acc[0],_mm512_loadu_si512(w[i/B].qs[i%B][j]),
                                                _mm512_set1_epi32(x[i].qs[j]));
-                    other=_mm512_dpbusd_epi32(other,_mm512_loadu_si512(w[i].qs[j+1]),
+                    other=_mm512_dpbusd_epi32(other,_mm512_loadu_si512(w[i/B].qs[i%B][j+1]),
                                               _mm512_set1_epi32(x[i].qs[j+1]));
                 }
                 acc[0]=_mm512_add_epi32(acc[0],other);
             } else {
                 for(int j=0;j<8;++j) {
-                    const auto weights=_mm512_loadu_si512(w[i].qs[j]);
+                    const auto weights=_mm512_loadu_si512(w[i/B].qs[i%B][j]);
                     for(int t=0;t<N;++t) {
                         const auto in=_mm512_set1_epi32(x[t*nb+i].qs[j]);
                         acc[t]=_mm512_dpbusd_epi32(acc[t],weights,in);
                     }
                 }
             }
-            auto d=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w[i].d));
+            auto d=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w[i/B].d[i%B]));
             for(int t=0;t<N;++t) {
                 auto factor=_mm512_mul_ps(d,_mm512_set1_ps(x[t*nb+i].d));
                 sums[t]=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[t]),sums[t]);
@@ -75,8 +91,8 @@ class qrox_dense final : public tensor_traits_base {
                 const auto &a=x[t*nb+i];
                 int acc=a.correction;
                 for(int j=0;j<8;++j) for(int b=0;b<4;++b)
-                    acc+=int(w[i].qs[j][l][b])*((const int8_t*)a.qs)[4*j+b];
-                sum=std::fma(qrox::fp32(w[i].d[l])*a.d,float(acc),sum);
+                    acc+=int(w[i/B].qs[i%B][j][l][b])*((const int8_t*)a.qs)[4*j+b];
+                sum=std::fma(qrox::fp32(w[i/B].d[i%B][l])*a.d,float(acc),sum);
             }
             y[t*stride+l]=sum;
         }
@@ -139,22 +155,25 @@ class qrox_dense final : public tensor_traits_base {
         const int end=contiguous ? int(int64_t(total)*(ith+1)/nth) : total;
         for(int tile=begin;tile<end;tile+=contiguous ? 1 : nth) {
             int r=tile/groups, col=width*(tile%groups);
-            auto *a=(const Tile*)w->data+r*nb;
             auto *in=q+col*nb;
             auto *out=(float*)op->data+col*rows+r*16;
-            switch(std::min(width,n-col)) {
-                case 1:
-                    if(split) project<1,true>(a,in,nb,out,rows);
-                    else project<1>(a,in,nb,out,rows);
-                    break;
-                case 2:project<2>(a,in,nb,out,rows);break;
-                case 3:project<3>(a,in,nb,out,rows);break;
-                case 4:project<4>(a,in,nb,out,rows);break;
-                case 5:project<5>(a,in,nb,out,rows);break;
-                case 6:project<6>(a,in,nb,out,rows);break;
-                case 7:project<7>(a,in,nb,out,rows);break;
-                case 8:project<8>(a,in,nb,out,rows);break;
-            }
+            auto dispatch=[&](const auto *a) {
+                switch(std::min(width,n-col)) {
+                    case 1:
+                        if(split) project<1,true>(a,in,nb,out,rows);
+                        else project<1>(a,in,nb,out,rows);
+                        break;
+                    case 2:project<2>(a,in,nb,out,rows);break;
+                    case 3:project<3>(a,in,nb,out,rows);break;
+                    case 4:project<4>(a,in,nb,out,rows);break;
+                    case 5:project<5>(a,in,nb,out,rows);break;
+                    case 6:project<6>(a,in,nb,out,rows);break;
+                    case 7:project<7>(a,in,nb,out,rows);break;
+                    case 8:project<8>(a,in,nb,out,rows);break;
+                }
+            };
+            if(paired()) dispatch((const Tile<2>*)w->data+r*(nb/2));
+            else dispatch((const Tile<1>*)w->data+r*nb);
         }
         return true;
     }

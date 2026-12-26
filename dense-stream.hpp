@@ -1,0 +1,91 @@
+// Walk every Q8_0 matrix once per iteration. No activation dependencies:
+// this measures weight streaming and graph execution, not end-to-end inference.
+struct DenseShape { int k, rows, count; };
+static constexpr DenseShape qwen4_dense[]={
+    {256,8192,81},{512,2048,40},{2048,512,100},{4096,2048,40},
+    {8192,256,1},{8192,260,80},{2048,64,30},{2048,8192,10},
+    {2048,12288,30},{2048,248320,1}
+};
+static void stream(int nth,int reps,ggml_threadpool *pool) {
+    const bool small=getenv("QROX_STREAM_SMALL");
+    const bool body=getenv("QROX_STREAM_BODY");
+    const bool solo=getenv("QROX_SOLO");
+    auto *ctx=ggml_init({(small?64ULL:2400ULL)<<20,nullptr,false});
+    struct Matrix { ggml_tensor *w[2]; ggml_backend_buffer_t buf; };
+    std::vector<Matrix> matrices;
+    std::mt19937 rng(879);
+    auto draw=[&] {return (int(rng()%2001)-1000)/1024.f;};
+    size_t bytes=0;
+    for(auto [k,rows,count]:qwen4_dense) {
+        if(small && rows>=8192) continue;
+        std::vector<float> sample(k*16);
+        for(int n=0;n<(small?1:count);++n) {
+            auto *w=ggml_new_tensor_2d(ctx,GGML_TYPE_Q8_0,k,rows);
+            bytes+=ggml_nbytes(w);
+            for(int r=0;r<rows;r+=16) {
+                std::generate(sample.begin(),sample.end(),draw);
+                ggml_quantize_chunk(w->type,sample.data(),(char*)w->data+r*w->nb[1],0,std::min(16,rows-r),k,nullptr);
+            }
+            auto *packed=w;
+            auto buf=body && rows==248320 ? nullptr : install_pack(ctx,packed);
+            matrices.push_back({{w,packed},buf});
+        }
+    }
+    if(!small && (matrices.size()!=413 || bytes!=2401189888ULL)) std::abort();
+    for(int b:{1,6,128}) {
+        if(solo && b!=1) continue;
+        size_t need=64ULL<<20;
+        for(auto &m:matrices) if(b!=128 || m.w[0]->ne[1]!=248320)
+            need+=(m.w[0]->ne[0]+2*m.w[0]->ne[1])*b*sizeof(float);
+        auto *c=ggml_init({need,nullptr,false});
+        ggml_cgraph *g[]={ggml_new_graph(c),ggml_new_graph(c)};
+        std::vector<ggml_tensor*> out[2];
+        size_t streamed=0;
+        for(auto &m:matrices) {
+            if(b==128 && m.w[0]->ne[1]==248320) continue;
+            streamed+=ggml_nbytes(m.w[0]);
+            auto *x=ggml_new_tensor_2d(c,GGML_TYPE_F32,m.w[0]->ne[0],b);
+            std::generate_n((float*)x->data,ggml_nelements(x),draw);
+            for(int j=0;j<2;++j) {
+                auto *y=ggml_mul_mat(c,m.w[j],x);
+                ggml_build_forward_expand(g[j],y);
+                out[j].push_back(y);
+            }
+        }
+        ggml_cplan plan[2];
+        std::vector<uint8_t> work[2];
+        std::vector<double> ms[2];
+        for(int j=0;j<2;++j) {
+            plan[j]=ggml_graph_plan(g[j],nth,pool);
+            work[j].resize(plan[j].work_size);
+            plan[j].work_data=work[j].data();
+        }
+        int runs=b==128 ? std::max(1,reps/4) : reps;
+        for(int i=-1;i<runs;++i) for(int m=0;m<2;++m) {
+            int j=m^(i&1);
+            auto start=Clock::now();
+            if(ggml_graph_compute(g[j],plan+j)!=GGML_STATUS_SUCCESS) std::abort();
+            if(i>=0) ms[j].push_back(std::chrono::duration<double,std::milli>(Clock::now()-start).count());
+        }
+        float error=0;
+        for(size_t t=0;t<out[0].size();++t) {
+            auto *a=(float*)out[0][t]->data, *z=(float*)out[1][t]->data;
+            for(int64_t i=0;i<ggml_nelements(out[0][t]);++i) {
+                float diff=std::abs(a[i]-z[i]);
+                if(!(diff<=0.0001f+0.000003f*std::abs(a[i]))) {
+                    fprintf(stderr,"Q8 stream mismatch B=%d matrix=%zu index=%lld abs=%g\n",b,t,(long long)i,diff);
+                    std::exit(1);
+                }
+                error=std::max(error,diff);
+            }
+        }
+        for(auto &v:ms) std::sort(v.begin(),v.end());
+        auto median=[&](int j){return (ms[j][(runs-1)/2]+ms[j][runs/2])/2;};
+        printf("Stream B=%d matrices=%zu bytes=%zu runs=%d max_abs=%g base_ms=%.3f packed_ms=%.3f %.3fx\n",
+               b,out[0].size(),streamed,runs,error,median(0),median(1),median(0)/median(1));
+        fflush(stdout);
+        ggml_free(c);
+    }
+    for(auto &m:matrices) if(m.buf) ggml_backend_buffer_free(m.buf);
+    ggml_free(ctx);
+}
