@@ -500,3 +500,33 @@ QROX_CONTIGUOUS=1 python3 workload.py "$model4" cases.json --modes base singleto
 | tiled4 / hybrid | 1.303 | 1.333 | 1.837 | 1.045 |
 
 2 スレッド、合成入力、標準 ggml に対する速度倍率。各列はグラフに与えたトークン数。1 と 6 は生成リクエストの完了時間を測っていない。実行ごとに標準側も再測定するため、倍率の小差で優劣を決められない。512 での加重時間は表の順に 5912、5635、5154 ms。全設定と全バッチの要素ごとの最大絶対誤差は 2.68 × 10⁻⁵ 以内。Q4_K と IQ4_XS の両方で、512 のうち同じルーティング例では 256 Expert 中 224 がタイル演算に入った。長文を重視する場合は tiled4 が比較候補。実モデルの生成と抽出精度を確認するまで既定値は維持する。
+
+### 6 ビット Expert のタイル演算
+
+`--expert-width tiles6` で hybrid の対象に Q6_K を加える。Expert あたり 12 件以上で、gate/up は GGUF 順の重み、down は 2 行ずつ再配置した重みから直接タイルを展開する。8 件以下のデコードでは切り替えない。設定は以下のとおり。
+
+```sh
+for width in hybrid tiles6; do
+  python3 workload.py "$model6" cases.json --modes base gate6-singleton \
+    --with-body --expert-width "$width" --threads 32 --ubatch 512 --runs 3 --out "build/q6-$width"
+  python3 workload.py "$model4" cases.json --modes base tiled4 \
+    --with-body --expert-width "$width" --threads 32 --ubatch 512 --runs 3 --out "build/q4-$width"
+done
+```
+
+重みの増分は hybrid 比 0 バイト。タイル用の演算作業領域は 512 KiB × スレッド数 + 64 バイト + 8 バイト × 入力数 × 8。32 スレッド、512 入力で 16 MiB + 32 KiB + 64 バイト。各演算で再利用されるため、プロセスのピーク RSS 増分とは異なる。
+
+[実モデルでの振り分け](profiles/m1-qwen4/README.md)を参考に、合成テストでは 256 個から選ぶ条件と偶数番号の 128 個から選ぶ条件を比較する。後者も各候補は等確率で、実データの頻度分布は再現していない。両条件とも各トークンから異なる 8 個を選ぶ。再測定は `gh workflow run prefill.yml -f q6_tiles=true`。
+
+[EPYC 9V74、2 スレッドの合成比較](profiles/tiles6-51969759164.txt)。数値は標準 ggml 時間を qrox 時間で割った倍率。各形式の Expert 演算だけをモデル内のテンソル数で加重した。単独生成と 6 並列に対応するのは 1、6 入力の演算だけで、生成速度やリクエスト完了時間の倍率ではない。
+
+| Expert 候補 | 入力数 | Q4 hybrid | Q4 tiles6 | Q6 hybrid | Q6 tiles6 |
+|---:|---:|---:|---:|---:|---:|
+| 256 | 1 | 1.213 | 1.221 | 1.265 | 1.244 |
+| 256 | 6 | 1.276 | 1.278 | 1.337 | 1.350 |
+| 256 | 128 | 1.843 | 1.836 | 2.065 | 2.053 |
+| 256 | 512 | 1.030 | 1.013 | 1.420 | 1.052 |
+| 128 | 128 | 1.324 | 1.317 | 1.806 | 1.694 |
+| 128 | 512 | 0.997 | 1.013 | 1.046 | 0.999 |
+
+Q6_K の最大絶対誤差は 1.53 × 10⁻⁵ 以下。128 候補、512 入力では Q6_K down が 41.09 → 37.02 ms に短縮したが、gate/up が 32.73 → 39.90 ms に延びた。256 候補では両方とも遅くなった。このため tiles6 は既定では無効。次の `--expert-width down6` は Q6_K のうち down だけを対象にし、切り替え閾値を 24 件にした。これは 16 件と 32 件の中間を試す仮説である。

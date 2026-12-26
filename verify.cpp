@@ -23,12 +23,12 @@ static void check(ggml_type type, int k, int rows, int streams) {
         std::generate(data.begin(), data.end(), random_value);
         ggml_quantize_chunk(type, data.data(), (char *)w->data + e*w->nb[2], 0, rows, k, nullptr);
     }
-    std::vector<float> inputs(13*streams*k);
+    std::vector<float> inputs(25*streams*k);
     std::generate(inputs.begin(), inputs.end(), random_value);
     float max_err=0;
     std::vector<float> ref;
     ggml_backend_buffer_t buf=nullptr;
-    for (int n : {13,1,2,4,6,8,9,12,13}) {
+    for (int n : {25,1,2,4,6,8,9,12,13,24,25}) {
         if(n==1 && pack_type(type) && getenv("QROX_PACK") && strcmp(getenv("QROX_PACK"),"0")) buf=install_pack(ctx,w);
         auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, streams, n);
         memcpy(x->data, inputs.data(), ggml_nbytes(x));
