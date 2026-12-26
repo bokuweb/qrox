@@ -1,0 +1,113 @@
+// Interleave 16 Q8_0 rows. Offset signed weights by 128 at load time,
+// then subtract 128 * sum(input) once per block, shared across all rows.
+class qrox_dense final : public tensor_traits_base {
+    struct Tile {
+        uint8_t qs[8][16][4];
+        uint16_t d[16];
+    };
+    static_assert(sizeof(Tile)==16*sizeof(block_q8_0));
+    struct Input {
+        int32_t qs[8], correction;
+        float d;
+    };
+    int repack(ggml_tensor *w,const void *data,size_t bytes) override {
+        GGML_ASSERT(bytes==ggml_nbytes(w));
+        auto *dst=(Tile*)w->data;
+        const auto *src=(const block_q8_0*)data;
+        const int nb=w->ne[0]/32;
+        for(int r=0;r<w->ne[1];r+=16) for(int i=0;i<nb;++i,++dst) {
+            for(int l=0;l<16;++l) {
+                const auto &b=src[(r+l)*nb+i];
+                memcpy(dst->d+l,&b.d,2);
+                for(int j=0;j<8;++j) {
+                    uint32_t u;
+                    memcpy(&u,b.qs+4*j,4);
+                    u^=0x80808080u;
+                    memcpy(dst->qs[j][l],&u,4);
+                }
+            }
+        }
+        fprintf(stderr,"QROX_PACKED_Q8 %s\n",w->name);
+        return 0;
+    }
+    template<int N> static void project(const Tile *w,const Input *x,int nb,float *y,size_t stride) {
+#if QROX_VNNI
+        __m512 sums[N];
+        for(int t=0;t<N;++t) sums[t]=_mm512_setzero_ps();
+        for(int i=0;i<nb;++i) {
+            __m512i acc[N];
+            for(int t=0;t<N;++t) acc[t]=_mm512_set1_epi32(x[t*nb+i].correction);
+            for(int j=0;j<8;++j) {
+                const auto weights=_mm512_loadu_si512(w[i].qs[j]);
+                for(int t=0;t<N;++t) {
+                    const auto in=_mm512_set1_epi32(x[t*nb+i].qs[j]);
+                    acc[t]=_mm512_dpbusd_epi32(acc[t],weights,in);
+                }
+            }
+            auto d=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w[i].d));
+            for(int t=0;t<N;++t) {
+                auto factor=_mm512_mul_ps(d,_mm512_set1_ps(x[t*nb+i].d));
+                sums[t]=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[t]),sums[t]);
+            }
+        }
+        for(int t=0;t<N;++t) _mm512_storeu_ps(y+t*stride,sums[t]);
+#else
+        for(int t=0;t<N;++t) for(int l=0;l<16;++l) {
+            float sum=0;
+            for(int i=0;i<nb;++i) {
+                const auto &a=x[t*nb+i];
+                int acc=a.correction;
+                for(int j=0;j<8;++j) for(int b=0;b<4;++b)
+                    acc+=int(w[i].qs[j][l][b])*((const int8_t*)a.qs)[4*j+b];
+                sum=std::fma(qrox::fp32(w[i].d[l])*a.d,float(acc),sum);
+            }
+            y[t*stride+l]=sum;
+        }
+#endif
+    }
+    bool work_size(int,const ggml_tensor *op,size_t &size) override {
+        if(op->op!=GGML_OP_MUL_MAT) return false;
+        size=sizeof(Input)*(ggml_nelements(op->src[1])/32);
+        return true;
+    }
+    bool compute_forward(ggml_compute_params *params,ggml_tensor *op) override {
+        size_t bytes;
+        if(!work_size(params->nth,op,bytes)) return false;
+        auto *w=op->src[0], *x=op->src[1];
+        const int nb=w->ne[0]/32, rows=w->ne[1], n=ggml_nrows(x);
+        GGML_ASSERT(nb<=256 && x->nb[0]==4 && op->nb[0]==4 && bytes<=params->wsize);
+        auto *q=(Input*)params->wdata;
+        const int nth=params->nth, ith=params->ith;
+        auto quant=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+        for(int col=ith;col<n;col+=nth) {
+            auto *p=(char*)x->data+(col%x->ne[1])*x->nb[1]+
+                (col/x->ne[1]%x->ne[2])*x->nb[2]+(col/x->ne[1]/x->ne[2])*x->nb[3];
+            block_q8_0 tmp[256];
+            quant((float*)p,tmp,nb*32);
+            for(int i=0;i<nb;++i) {
+                auto &a=q[col*nb+i];
+                a.d=GGML_FP16_TO_FP32(tmp[i].d);
+                memcpy(a.qs,tmp[i].qs,32);
+                int sum=0;
+                for(int j=0;j<32;++j) sum+=tmp[i].qs[j];
+                a.correction=-128*sum;
+            }
+        }
+        ggml_barrier(params->threadpool);
+        GGML_ASSERT(ggml_is_contiguous(op));
+        const int groups=(n+3)/4, tiles=rows/16;
+        for(int tile=ith;tile<tiles*groups;tile+=nth) {
+            int r=tile/groups, col=4*(tile%groups);
+            auto *a=(const Tile*)w->data+r*nb;
+            auto *in=q+col*nb;
+            auto *out=(float*)op->data+col*rows+r*16;
+            switch(std::min(4,n-col)) {
+                case 1:project<1>(a,in,nb,out,rows);break;
+                case 2:project<2>(a,in,nb,out,rows);break;
+                case 3:project<3>(a,in,nb,out,rows);break;
+                case 4:project<4>(a,in,nb,out,rows);break;
+            }
+        }
+        return true;
+    }
+};

@@ -179,7 +179,7 @@ index a645f2b..d8d4829 100644
  #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
      ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..62feb93 100644
+index 6624398..c9364e3 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -210,14 +210,21 @@ index 6624398..62feb93 100644
          const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
          const size_t nbw2 = nbw1*ne11;
          const size_t nbw3 = nbw2*ne12;
-@@ -4924,9 +4932,18 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +4932,25 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
 +#include "kernels/experts.inc"
++#include "kernels/dense.inc"
  }  // namespace ggml::cpu::repack
  
  static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
++    static const ggml::cpu::repack::qrox_dense dense;
++    static const char *q8=std::getenv("QROX_Q8");
++    if (q8 && ((QROX_VNNI && !std::strcmp(q8,"1")) || !std::strcmp(q8,"test-scalar")) &&
++        cur->type==GGML_TYPE_Q8_0 && ggml_n_dims(cur)==2 && cur->ne[1]%16==0 &&
++        (cur->ne[0]==256 || cur->ne[0]==512 || cur->ne[0]==2048 ||
++         cur->ne[0]==4096 || cur->ne[0]==8192)) return &dense;
 +    static const ggml::cpu::repack::qrox_traits packed;
 +    static const char *mode=std::getenv("QROX_PACK");
 +    if (mode && ((QROX_VNNI && std::strcmp(mode,"1")==0) || std::strcmp(mode,"test-scalar")==0) &&

@@ -20,6 +20,11 @@ jobs:
           grep -m1 -oE 'avx512[^ ]+|avx_vnni|avx2' /proc/cpuinfo || true
       - name: Build and compare
         run: QROX_FUSION=1 ./build.sh --verify-only
+      - name: Dense Q8 profile
+        run: |
+          if grep -qw avx512_vnni /proc/cpuinfo; then
+            QROX_OUTPUT=1 QROX_Q8=1 build/dense 2 12
+          fi
       - name: Profile
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then export QROX_PACK=1; fi
