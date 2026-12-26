@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import statistics
 import subprocess
 import time
 from urllib.request import urlopen, Request
@@ -84,6 +85,27 @@ def measure(args, mode, jobs, log):
             server.wait()
 
 
+def select(results):
+    """Rank modes independently. Require every extraction run to score 30/30."""
+    for parallel in (1, 6):
+        grouped = {}
+        for r in results:
+            if r["parallel"] == parallel:
+                grouped.setdefault(r["mode"], []).append(r)
+        metric = "single_tps" if parallel == 1 else "seconds"
+        scores = {m: statistics.median(r[metric] for r in rows)
+                  for m, rows in grouped.items()
+                  if parallel == 1 or all(r["correct"] == 30 for r in rows)}
+        if not scores:
+            print("No eligible mode", parallel)
+            continue
+        best = (max if parallel == 1 else min)(scores, key=scores.get)
+        print(f"B={parallel} best={best} {metric}={scores[best]:.3f}")
+        if "base" in scores:
+            factor = scores[best] / scores["base"]
+            print(f"vs base {(factor if parallel == 1 else 1/factor):.3f}x")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
@@ -104,6 +126,13 @@ def main():
         p.error("Expected six prompts with five JSON fields each")
     if min(args.ctx,args.limit,args.threads,args.ubatch,args.runs)<1 or not args.model.is_file():
         p.error("Check model and positive options")
+    if len(set(args.modes)) != len(args.modes):
+        p.error("Specify unique modes")
+    if "pack" in args.modes or args.pack_mtp:
+        cpu = Path("/proc/cpuinfo")
+        if not cpu.exists() or "avx512_vnni" not in cpu.read_text().split():
+            p.error("Pack requires Linux AVX-512 VNNI. Use --modes base qrox mtp2 mtp4 elsewhere.")
+    results = []
     args.out.mkdir(parents=True,exist_ok=False)
     with (args.out/"results.jsonl").open("x") as out:
         for i in range(args.runs):
@@ -111,8 +140,10 @@ def main():
                 for jobs in ([{"prompt":cases["single"]}],docs):
                     with (args.out/f"{mode}-{i}-{len(jobs)}.log").open("x") as log:
                         row=measure(args,mode,jobs,log)
+                    results.append(row)
                     print(json.dumps(dict(row,run=i)),file=out,flush=True)
                     print({k:v for k,v in row.items() if k not in ("timings","command")}, flush=True)
+    select(results)
 
 
 if __name__=="__main__":

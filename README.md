@@ -4,12 +4,15 @@ Qwen4-35B-A3B UD-Q4_K_M 用の CPU 推論実験。対象は EC2 c7a.8xlarge（�
 
 ## 実装
 
-[llama.cpp の固定リビジョン](https://github.com/ggml-org/llama.cpp/tree/525dba5653262812d0a607e9ef1d81a9c74a2fee) に Rust の処理分配を組み込む。GGUF 読み込み、グラフ、量子化内積、生成処理には upstream を使う。両ビルドとも実行ホスト向けにコンパイルする。専用の AVX-512 内積はまだ実装していない。
+[llama.cpp の固定リビジョン](https://github.com/ggml-org/llama.cpp/tree/525dba5653262812d0a607e9ef1d81a9c74a2fee) に Rust の処理分配を組み込む。GGUF 読み込み、グラフ、量子化内積、生成処理には upstream を使う。両ビルドとも実行ホスト向けにコンパイルする。Q5_K では専用の AVX-512 VNNI 内積を選べる。
 
 - [対象の GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M) は gate/up が IQ4_XS、Q4_K、Q5_K、down が Q5_K、Q6_K。出力層は Q8_0。
 - `src/lib.rs` は 256 個から選ばれた 8 個の expert の出力行を 16 行単位で分割する。たとえば 1 系列、32 スレッド、512 行では各スレッドが 1 expert の 128 行を担当する。
-- `decode.inc` は各スレッドのローカル領域で入力を Q8_K に変換し、選択 ID を直接参照する。共有の対応表と演算内の同期を省く代わりに、一部の入力変換が重複する。速度低下もあり得る。
-- `ggml.patch` が通常経路と repack 経路に組み込む。対象形状の 1〜8 トークンに適用し、他は既存経路に戻す。モデル名での制限はない。
+- `QROX_DECODE=1 ./build.sh` で有効になる `decode.inc` は各スレッドのローカル領域で入力を Q8_K に変換し、選択 ID を直接参照する。共有の対応表と演算内の同期を省く代わりに、一部の入力変換が重複する。速度低下もあり得る。
+- `ggml.patch` が上記の分割処理を通常経路と repack 経路に組み込む。対象形状の 1〜8 トークンに適用し、他は既存経路に戻す。モデル名での制限はない。
+
+- `fusion.inc` は通常配置の独立した Gate と Up が同じ入力と ID を使い、結果が SwiGLU だけで消費される場合に融合する。1〜8 入力で中間結果をスレッド内に保持。結合済みの重みや repack では適用しない。
+- `QROX_PACK=1` は実行時の実験設定。VNNI 対応ビルドで CPU_REPACK が選ばれる Q5_K のみを対象に、読み込み時に 2 行を 352 バイト単位に再配置する。Expert ごとに入力をまとめ、同じ重みに対し最大 4 入力を同時計算する。入力処理でも有効。元の GGUF は変更しない。
 
 ## 実行
 
@@ -26,7 +29,7 @@ build/qrox/bin/llama-completion -m "$model" -ngl 0 -c 4096 -t 32 -n 64 -p 'The c
 python3 bench.py "$model"
 ```
 
-`--verify-only` はモデル不要。Rust の分割テストに加え、合成データで通常配置の 5 種の行列と 1、2、4、6、8 トークンの出力を、同じ入力の先頭部分を含む 9 トークンの汎用経路と全要素比較する。repack 後の数値一致、モデル全体の生成一致、性能は別途検証が必要。
+`--verify-only` はモデル不要。Rust の分割テストに加え、合成データで通常配置の 5 種の行列と 1、2、4、6、8 トークンの出力を、同じ入力の先頭部分を含む 9 トークンの汎用経路と全要素比較する。Q5_K の再配置後も同じ比較を行う。AVX-512 VNNI 非対応環境ではスカラー実装で配置を確認する。絶対誤差の上限は合成グラフで 1e-4。モデル全体での生成一致は別途検証が必要。
 
 ## 比較方法
 
@@ -43,7 +46,7 @@ python3 bench.py "$model"
 ```sh
 ./build.sh --verify-only
 ./profile.sh 32 150
-QROX_PREFETCH=1 ./build.sh --verify-only
+QROX_DECODE=1 QROX_PREFETCH=1 ./build.sh --verify-only
 ./profile.sh 32 150
 ```
 
@@ -73,3 +76,29 @@ Apple M1 Pro、通常配置の合成 MoE 演算。倍率は同じ測定セット
 | profiles/m1-2-prefetch | 2 | 150 | 1.171× | 1.199× |
 
 バックグラウンド負荷が高く、とくに 6 スレッドでは測定のばらつきが大きい。先読みは B=1 では動かず、測定セット間で base の所要時間も変わるため、先読み単体の効果は確定できない。AMD での性能は未評価。
+
+## x86 の測定
+
+[Xeon 6975P-C の結果](https://github.com/bokuweb/qrox/actions/runs/51925882071) では、単一 Expert の同じ重みを反復する Q5_K 内積で、通常の vec_dot 比 1 入力 1.165〜1.168 倍、4 入力 1.510〜1.603 倍。8 条件で最大絶対誤差 0。読み込みや振り分けは計測外。同じ実行で従来の Rust 分割は 2 スレッドの通常配置の加重合計で B=1 が 0.908 倍、B=6 が 0.983 倍だったため、分割は既定で無効。M1 の表は分割を有効にした過去の測定。
+
+```sh
+QROX_PACK=1 ./profile.sh 32 150
+QROX_TRACE=1 QROX_PACK=1 build/qrox/bin/llama-completion -m "$model" -ngl 0 -t 32 -p 'Hello' -n 128 2>build/trace.log
+python3 trace.py build/trace.log
+```
+
+B=128 の追加測定は Q5_K の 2 形状だけで、ウォームアップ 2 回、反復数は指定値の 1/16（最低 3 回）。`QROX_TRACE` は演算開始から同期までのスレッド 0 の経過時間をグラフ別に集計する。ログ処理の影響を避けるため速度比較時は変数を外す。Expert の分類は入力幅 512 を down とみなす対象モデル向けの近似。
+
+## 単独生成と 6 件の抽出
+
+[Strata の Qwen での運用](https://github.com/kossum/strata/blob/main/docs/QWEN36.md) を参考に、単独時と並列時の MTP 設定を別々に評価する。MTP には固定版 llama-server の draft-mtp を使う。`cases.json` は `single` に単独用の文字列、`docs` に下記形式の要素を 6 件入れる。各 prompt は必要なチャットテンプレートを適用済みの文字列。サーバーの /completion にそのまま渡す。
+
+```json
+{"prompt":"文書と抽出指示","expected":{"a":"東京","b":1,"c":"赤","d":"東","e":true}}
+```
+
+```sh
+python3 workload.py "$model" cases.json --modes base qrox pack mtp1 mtp2 mtp4 --runs 3
+```
+
+単独は 128 トークン固定。抽出は 6 件同時、各最大 512 トークン。温度 0、プロンプトキャッシュ無効。各条件でサーバー起動後に測定し、ロード時間を除く。出力全体を JSON として解析し、指定 5 項目を型と値で比較する。全反復で 30/30 の設定のみを 6 件の完了時間で順位付けする。元の採点方式が異なる場合は同一条件の比較にはならない。MTP は候補数と採用数を記録し、候補がなければ失敗する。MTP と再配置を併用するには `--pack-mtp` を付ける。ログはローカルの build/workload に保存し、機密文書を含み得るため共有前に確認する。

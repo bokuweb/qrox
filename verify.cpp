@@ -3,6 +3,7 @@
 #include "ggml-cpu.h"
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -69,6 +70,9 @@ static void fusion(int n) {
     std::generate_n((float*)x->data,ggml_nelements(x),draw);
     for(int i=0;i<8*n;i++) ((int*)ids->data)[i]=i==2?-1:(i+i/8)%8;
     std::vector<float> expected;
+    double median[2];
+    auto params=ggml_threadpool_params_default(2);
+    auto *pool=ggml_threadpool_new(&params);
     for(bool preserve:{true,false}) {
         auto *a=ggml_mul_mat_id(ctx,gate,x,ids);
         auto *b=ggml_mul_mat_id(ctx,up,x,ids);
@@ -77,7 +81,18 @@ static void fusion(int n) {
         auto *g=ggml_new_graph(ctx);
         ggml_build_forward_expand(g,y);
         memset(a->data,0xff,ggml_nbytes(a));
-        if(ggml_graph_compute_with_ctx(ctx,g,7)!=GGML_STATUS_SUCCESS) std::abort();
+        auto plan=ggml_graph_plan(g,2,pool);
+        std::vector<uint8_t> work(plan.work_size);
+        plan.work_data=work.data();
+        std::vector<double> samples;
+        for(int rep=-3;rep<20;rep++) {
+            auto begin=std::chrono::steady_clock::now();
+            if(ggml_graph_compute(g,&plan)!=GGML_STATUS_SUCCESS) std::abort();
+            if(rep>=0) samples.push_back(std::chrono::duration<double,std::micro>(
+                std::chrono::steady_clock::now()-begin).count());
+        }
+        std::sort(samples.begin(),samples.end());
+        median[preserve]=samples[10];
         auto *v=(float*)y->data;
         if(preserve) expected.assign(v,v+ggml_nelements(y));
         else {
@@ -85,7 +100,9 @@ static void fusion(int n) {
             for(int i=0;i<ggml_nelements(y);++i) if(!(std::abs(v[i]-expected[i])<0.0001f)) std::abort();
         }
     }
-    printf("PASS fusion n=%d\n",n);
+    ggml_threadpool_free(pool);
+    printf("PASS fusion n=%d two_threads plain_us=%.1f fused_us=%.1f %.3fx\n",
+           n,median[1],median[0],median[1]/median[0]);
     ggml_free(ctx);
 }
 int main() {
