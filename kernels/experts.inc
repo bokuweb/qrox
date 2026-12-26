@@ -1,6 +1,13 @@
 // Group routed inputs by expert. Each worker owns an even, disjoint range
 // of rows and reuses each packed pair for up to four tokens.
 class qrox_traits final : public tensor_traits_base {
+    static bool dynamic_rows() {
+        static const bool enabled=[] {
+            const char *v=std::getenv("QROX_DYNAMIC");
+            return v && std::strcmp(v,"1")==0;
+        }();
+        return enabled;
+    }
     int repack(ggml_tensor *w,const void *data,size_t bytes) override {
         GGML_ASSERT(bytes==ggml_nbytes(w));
         qrox::pack((qrox::Pair*)w->data,(const block_q5_K*)data,w->ne[1]*256,w->ne[0]/256);
@@ -10,7 +17,7 @@ class qrox_traits final : public tensor_traits_base {
     bool work_size(int,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT_ID) return false;
         size=ggml_row_size(GGML_TYPE_Q8_K,ggml_nelements(op->src[1]))+
-             (257+ggml_nelements(op->src[2]))*sizeof(int32_t);
+             (257+ggml_nelements(op->src[2])+(dynamic_rows()?1+ggml_nelements(op->src[2]):0))*sizeof(int32_t);
         return true;
     }
     bool compute_forward(ggml_compute_params *params,ggml_tensor *op) override {
@@ -24,6 +31,7 @@ class qrox_traits final : public tensor_traits_base {
         auto *q=(block_q8_K*)params->wdata;
         auto *start=(int32_t*)(q+ggml_nelements(x)/256);
         auto *slots=start+257;
+        auto *groups=slots+ggml_nelements(ids);
         auto output=[&](int s) {return (float*)((char*)op->data+(s/used)*op->nb[2]+(s%used)*op->nb[1]);};
         auto expert=[&](int s) {
             int32_t id;
@@ -47,18 +55,20 @@ class qrox_traits final : public tensor_traits_base {
                 int e=expert(s);
                 if(e>=0) slots[next[e]++]=s;
             }
+            if(dynamic_rows()) {
+                int count=0;
+                for(int e=0;e<256;++e)
+                    for(int i=start[e];i<start[e+1];i+=4) groups[++count]=i;
+                groups[0]=count;
+                ggml_threadpool_chunk_set(params->threadpool,nth);
+            }
         }
         auto quant=ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
         for(int i=ith;i<ggml_nrows(x);i+=nth)
             quant((float*)((char*)x->data+(i/streams)*x->nb[2]+(i%streams)*x->nb[1]),q+i*nb,k);
         ggml_barrier(params->threadpool);
-        // Rotate ownership by group, keeping workers on contiguous cache lines.
-        int group=0;
-        for(int e=0;e<256;++e) for(int i=start[e];i<start[e+1];i+=4,++group) {
+        auto project=[&](int e,int i,int lo,int hi) {
             int n=std::min(4,start[e+1]-i);
-            int worker=(ith+group)%nth;
-            int lo=16*((rows/16)*worker/nth), hi=16*((rows/16)*(worker+1)/nth);
-            if(lo==hi) continue;
             const block_q8_K *ys[4];
             float *outs[4];
             for(int j=0;j<n;++j) {
@@ -74,6 +84,23 @@ class qrox_traits final : public tensor_traits_base {
                     case 3:qrox::dot<3>(p,nb,ys,outs,r);break;
                     case 4:qrox::dot<4>(p,nb,ys,outs,r);break;
                 }
+            }
+        };
+        if(dynamic_rows()) {
+            // Disjoint row tiles across all experts. The barrier publishes the queue.
+            int tile=k==512 ? 256 : 64;
+            while(tile>16 && (rows/tile)*groups[0]<nth*2) tile/=2;
+            const int tiles=rows/tile;
+            for(int task=ith;task<groups[0]*tiles;task=ggml_threadpool_chunk_add(params->threadpool,1)) {
+                int i=groups[1+task/tiles], lo=task%tiles*tile;
+                project(expert(slots[i]),i,lo,lo+tile);
+            }
+        } else {
+            int group=0;
+            for(int e=0;e<256;++e) for(int i=start[e];i<start[e+1];i+=4,++group) {
+                int worker=(ith+group)%nth;
+                int lo=16*((rows/16)*worker/nth), hi=16*((rows/16)*(worker+1)/nth);
+                if(lo!=hi) project(e,i,lo,hi);
             }
         }
         return true;

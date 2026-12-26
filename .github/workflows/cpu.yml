@@ -20,3 +20,11 @@ jobs:
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then export QROX_PACK=1; fi
           ./profile.sh 2 80
+      - name: Compare packed row scheduling
+        run: |
+          if grep -qw avx512_vnni /proc/cpuinfo; then
+            QROX_DYNAMIC=1 QROX_PACK=1 build/verify
+            QROX_COMPARE_ROWS=1 ./profile.sh 2 80
+          else
+            QROX_DYNAMIC=1 QROX_PACK=test-scalar build/verify
+          fi
