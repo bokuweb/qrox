@@ -217,6 +217,8 @@ def measure(args, mode, jobs, log):
                     q8_pair=env["QROX_Q8_PAIR"] == "1",
                     q8_dual=env.get("QROX_Q8_DUAL","0") if packed8 and env.get("QROX_SPLIT")!="1" else "0",
                     q8_panel=bool(packed8) and env.get("QROX_Q8_PANEL")=="1",
+                    q8_interleave=bool(packed8) and env.get("QROX_Q8_INTERLEAVE")=="1"
+                        and env.get("QROX_Q8_PANEL")!="1" and env.get("QROX_Q8_WIDTH")!="4",
                     q8_six=env.get("QROX_Q8_SIX","default") if packed8 else None,
                     q8_width=(4 if env.get("QROX_Q8_WIDTH") == "4" else 8) if packed8 else None)
     finally:

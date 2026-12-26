@@ -50,11 +50,14 @@ class qrox_dense final : public tensor_traits_base {
         fprintf(stderr,"QROX_PACKED_Q8 %s\n",w->name);
         return 0;
     }
-    template<int N, bool split=false,bool panel=false,int B> static void project(const Tile<B> *w,const Input *x,int nb,float *y,size_t stride,int start=0,int end=0) {
+    template<int N, bool split=false,bool panel=false,bool interleave=false,int B> static void project(const Tile<B> *w,const Input *x,int nb,float *y,size_t stride,int start=0,int end=0) {
         if constexpr (!panel) {
             start=0;
             end=nb;
         }
+        auto input_at=[&](int t,int i) -> const Input & {
+            return x[interleave ? i*N+t : t*nb+i];
+        };
         w+=start/B;
 #if QROX_VNNI
         __m512 sums[N];
@@ -69,7 +72,7 @@ class qrox_dense final : public tensor_traits_base {
             for(int lane=0;lane<B;++lane) {
                 const int i=base+lane;
                 __m512i acc[N];
-                for(int t=0;t<N;++t) acc[t]=_mm512_set1_epi32(x[t*nb+i].correction);
+                for(int t=0;t<N;++t) acc[t]=_mm512_set1_epi32(input_at(t,i).correction);
                 if constexpr (split) {
                     // Two independent VNNI chains per column, one shared weight load.
                     __m512i other[N];
@@ -78,7 +81,7 @@ class qrox_dense final : public tensor_traits_base {
                         const auto even=_mm512_loadu_si512(w->qs[lane][j]);
                         const auto odd=_mm512_loadu_si512(w->qs[lane][j+1]);
                         for(int t=0;t<N;++t) {
-                            const auto &input=x[t*nb+i];
+                            const auto &input=input_at(t,i);
                             acc[t]=_mm512_dpbusd_epi32(acc[t],even,_mm512_set1_epi32(input.qs[j]));
                             other[t]=_mm512_dpbusd_epi32(other[t],odd,_mm512_set1_epi32(input.qs[j+1]));
                         }
@@ -88,14 +91,14 @@ class qrox_dense final : public tensor_traits_base {
                     for(int j=0;j<8;++j) {
                         const auto weights=_mm512_loadu_si512(w->qs[lane][j]);
                         for(int t=0;t<N;++t) {
-                            const auto in=_mm512_set1_epi32(x[t*nb+i].qs[j]);
+                            const auto in=_mm512_set1_epi32(input_at(t,i).qs[j]);
                             acc[t]=_mm512_dpbusd_epi32(acc[t],weights,in);
                         }
                     }
                 }
                 auto d=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w->d[lane]));
                 for(int t=0;t<N;++t) {
-                    auto factor=_mm512_mul_ps(d,_mm512_set1_ps(x[t*nb+i].d));
+                    auto factor=_mm512_mul_ps(d,_mm512_set1_ps(input_at(t,i).d));
                     sums[t]=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[t]),sums[t]);
                 }
             }
@@ -105,7 +108,7 @@ class qrox_dense final : public tensor_traits_base {
         for(int t=0;t<N;++t) for(int l=0;l<16;++l) {
             float sum=start ? y[t*stride+l] : 0;
             for(int i=start;i<end;++i) {
-                const auto &a=x[t*nb+i];
+                const auto &a=input_at(t,i);
                 int acc=a.correction;
                 for(int j=0;j<8;++j) for(int b=0;b<4;++b)
                     acc+=int(w[(i-start)/B].qs[i%B][j][l][b])*((const int8_t*)a.qs)[4*j+b];
@@ -186,6 +189,29 @@ class qrox_dense final : public tensor_traits_base {
         const int nth=params->nth, ith=params->ith;
         GGML_ASSERT(ggml_is_contiguous(op));
         auto quant=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+        static const bool narrow=[] {
+            const char *v=std::getenv("QROX_Q8_WIDTH");
+            return v && std::strcmp(v,"4")==0;
+        }();
+        const int tiles=rows/16;
+        // When there are more workers than row tiles, six requests normally
+        // split 4+2. Try equal work (3+3) or one weight pass on fewer cores.
+        static const int short_six=[] {
+            const char *v=std::getenv("QROX_Q8_SIX");
+            if(v && !std::strcmp(v,"once")) return 6;
+            return v && !std::strcmp(v,"even") ? 3 : 4;
+        }();
+        const int width=narrow ? 4 : tiles<nth && n<=8 ? (n==6 ? short_six : 4) : 8;
+        static const bool panels=[] {
+            const char *v=std::getenv("QROX_Q8_PANEL");
+            return v && !std::strcmp(v,"1");
+        }();
+        static const bool interleave=[] {
+            const char *v=std::getenv("QROX_Q8_INTERLEAVE");
+            return v && !std::strcmp(v,"1");
+        }();
+        // Keep partial groups in column order for the existing cleanup kernels.
+        const int packed_cols=interleave && width==8 && !panels ? n/8*8 : 0;
         const bool parallel=parallel_quant(op) && nth>1;
         const int tail=parallel ? rows%16 : 0;
         // Tail rows use the original ggml dot product, so retain their full input.
@@ -205,7 +231,7 @@ class qrox_dense final : public tensor_traits_base {
                         (const block_q8_0*)w->data+r*nb,0,tmp,0,1);
             }
             for(int i=lo;i<hi;++i) {
-                auto &a=q[col*nb+i];
+                auto &a=q[col<packed_cols ? (col/8*nb+i)*8+col%8 : col*nb+i];
                 a.d=GGML_FP16_TO_FP32(tmp[i].d);
                 memcpy(a.qs,tmp[i].qs,32);
                 int sum=0;
@@ -215,23 +241,6 @@ class qrox_dense final : public tensor_traits_base {
         }
         ggml_barrier(params->threadpool);
         // Avoid rereading each weight tile for the last two requests of a six-way batch.
-        static const bool narrow=[] {
-            const char *v=std::getenv("QROX_Q8_WIDTH");
-            return v && std::strcmp(v,"4")==0;
-        }();
-        const int tiles=rows/16;
-        // When there are more workers than row tiles, six requests normally
-        // split 4+2. Try equal work (3+3) or one weight pass on fewer cores.
-        static const int short_six=[] {
-            const char *v=std::getenv("QROX_Q8_SIX");
-            if(v && !std::strcmp(v,"once")) return 6;
-            return v && !std::strcmp(v,"even") ? 3 : 4;
-        }();
-        const int width=narrow ? 4 : tiles<nth && n<=8 ? (n==6 ? short_six : 4) : 8;
-        static const bool panels=[] {
-            const char *v=std::getenv("QROX_Q8_PANEL");
-            return v && !std::strcmp(v,"1");
-        }();
         int offset=0;
         if(panels && width==8 && n>=16 && nb>16) {
             auto *dst=(float*)op->data;
@@ -310,7 +319,10 @@ class qrox_dense final : public tensor_traits_base {
                     case 5:project<5>(a,in,nb,out,rows);break;
                     case 6:project<6>(a,in,nb,out,rows);break;
                     case 7:project<7>(a,in,nb,out,rows);break;
-                    case 8:project<8>(a,in,nb,out,rows);break;
+                    case 8:
+                        if(col<packed_cols) project<8,false,false,true>(a,in,nb,out,rows);
+                        else project<8>(a,in,nb,out,rows);
+                        break;
                 }
             };
             if(paired()) dispatch((const Tile<2>*)w->data+r*(nb/2));
