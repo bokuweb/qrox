@@ -57,3 +57,29 @@ for n in 4 6 10; do
     python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only --low-memory --modes base copy16 --copy-key-size "$n" --runs 1 --out "build/check-key-$n"
 done
 ```
+
+## 6 件同時の入力処理内訳
+
+同じ合成台帳 6 件を qrox で再実行した。入力合計 5,041 トークン、出力合計 297 トークンで 30/30 正解。計測ログを有効にした 1 回の所要時間は 186.68 秒、最も時間のかかった入力処理は 171.77 秒。比較対象を同時に再測定しておらず、以前の測定に対する改善率には使えない。
+
+[7 トークン以上のグラフ 13 回の内訳](prefill.txt) は Expert gate/up が 29.93%、down が 24.45%、その他の MUL_MAT が 16.97%。ワーカー 0 での待機時間も含む。6 並列で入力と生成が混ざるため、これは入力処理主体の区間の近似。500 トークン以上の 9 グラフで記録された down の 351 行では、256 個中有効な Expert 数が最小 95、中央値 143、最大 182。均等に全 Expert へ送る合成テストだけではこの偏りを捉えられない。
+
+再測定時は次の 6 件同時部分を使用する。今回の計測では単独生成部分を省略した。
+
+```sh
+QROX_TRACE=1 QROX_ROUTES=1 python3 workload.py "$model" build/synthetic.json \
+  --threads 6 --ctx 2048 --limit 128 --low-memory --modes qrox --runs 1 --out build/check-timing
+awk '/^QROX_OP ADD /{n++} /^QROX_OP /{g[n]=g[n] $0 ORS} /^QROX_OP Q8_QKV_GATE_B7_PLUS /{ok[n]=1} END{for(i in ok) printf "%s",g[i]}' \
+  build/check-timing/qrox-0-6.log | python3 trace.py
+```
+
+### Expert ごとの入力の偏り
+
+別途、README の `build/routes.txt` を使う単一台帳の計測で、各 Expert に 12 件以上集まった部分を数えた。対象は down で記録できた各 39 層分。全量子化形式を合わせた集計で、AVX-512 の実行率や処理時間ではない。
+
+| 入力長 | 使用 Expert 延べ数 | 12 件以上 | その Expert への割り当て / 全割り当て | 比率 |
+|---:|---:|---:|---:|---:|
+| 512 | 6,713 | 2,968 | 144,266 / 159,744 | 90.31% |
+| 329 | 5,344 | 2,153 | 89,235 / 102,648 | 86.93% |
+
+`QROX_ROUTES=1` の各行で `tiled` が 12 件以上の Expert 数、`routed` がそれらへの割り当て数。分母は入力長 × 8 × 記録行数。
