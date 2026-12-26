@@ -158,3 +158,44 @@ python3 decode_routes.py profiles/m1-qwen4/single.routes /path/to/UD-Q4_K_M/*.gg
 QROX_VERIFY_DOT=1 python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only --low-memory --modes base adaptive mtp2 --runs 1 --out build/vdot
 QROX_VERIFY_DOT=1 python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only --low-memory --modes base adaptive mtp2 --runs 1 --probe-scores --out build/vdot-scores
 ```
+
+## MTP の候補継続とキャッシュ更新
+
+上と同じ 55 トークンの入力、4 スレッド、128 トークン生成。`QROX_VERIFY_DOT=1` と `QROX_MTP_TRACE=1` を設定した。各 1 回。
+
+| 条件 | tok/s | 採用 / 提案 |
+|---|---:|---:|
+| llama.cpp（最初の試行） | 9.205 | — |
+| mtp2 | 6.229 | 56 / 140 |
+| llama.cpp（再試行） | 9.193 | — |
+| mtp2、継続しきい値 0.5 | 5.365 | 56 / 127 |
+| mtp1 | 6.248 | 48 / 79 |
+| mtp2、キャッシュ更新短縮 | 5.190 | 56 / 140 |
+| mtp1、キャッシュ更新短縮 | 6.987 | 48 / 79 |
+
+全試行の生成 ID 列の SHA-256 先頭は `a81028c562b9`。mtp2 は 70 回中、1 個目の採用が 38 回、2 個目まで採用が 18 回。しきい値 0.5 は[最初のログ](mtp2.trace)を見て選んだ。2 個目の提案が 13 件減り、2 個目の採用数は 18 件のまま。サーバーが報告したグラフ再利用回数は 69 から 51 に減った。速度低下の原因は未分離。
+
+キャッシュ更新短縮を有効にすると、mtp2 では 3 行の更新用グラフを 70 回構築した。mtp1 と mtp2 のそれぞれで、短縮前後の候補の先頭確率（小数点以下 8 桁）と採用数のログが全行一致。候補の ID 自体は記録していない。
+
+```sh
+python3 mtp_profile.py profiles/m1-qwen4/mtp2.trace
+export QROX_VERIFY_DOT=1 QROX_MTP_TRACE=1
+profile_mtp() {
+    python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only --low-memory --runs 1 "$@"
+}
+profile_mtp --modes base mtp2 --out build/conf0
+QROX_MTP_CONTINUE=0.5 profile_mtp --modes base mtp2 mtp1 --out build/conf50
+QROX_MTP_CACHE_ONLY=1 profile_mtp --modes mtp2 mtp1 --out build/cache1
+unset QROX_MTP_TRACE
+```
+
+詳細ログを切った mtp1 の追試は、短縮無効 → 有効 → 有効 → 無効の順で 5.815、6.219、7.013、6.909 tok/s。各 2 試行の算術平均は無効 6.362、有効 6.616 tok/s（+4.0%）。全て同じ生成 ID 列、採用 48 / 79。試行間の変動が平均の差より大きく、効果の再現性は未確定。通常生成の速度には届いていない。
+
+```sh
+i=0
+for flag in 0 1 1 0; do
+    i=$((i+1))
+    QROX_MTP_CACHE_ONLY=$flag profile_mtp --modes mtp1 --out "build/abmtp$i"
+done
+unset QROX_VERIFY_DOT
+```

@@ -153,10 +153,50 @@ index 97608ef..4a56845 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..402a2cd 100644
+index c91ab11..4a9857d 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -2526,6 +2526,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2028,6 +2028,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     int32_t n_batch_tgt = 0;
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+ 
++    // Keep the candidate we have paid for. Only gate the next MTP evaluation.
++    const bool qrox_trace = std::getenv("QROX_MTP_TRACE") != nullptr;
++    const float qrox_continue = [] {
++        const char * value = std::getenv("QROX_MTP_CONTINUE");
++        if (!value) return 0.0f;
++        char * end = nullptr;
++        const float threshold = std::strtof(value, &end);
++        return end != value && !*end && threshold > 0 && threshold <= 1 ? threshold : 0.0f;
++    }();
++
+     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+         , params(params.draft)
+@@ -2421,7 +2431,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                const float confidence = cur_p->data[0].p;
++                if (qrox_trace) {
++                    fprintf(stderr, "QROX_MTP_STEP %d %zu %.8f\n", (int) seq_id, result.size(), confidence);
++                }
++                if (params.n_max <= (int) result.size() || (!dp.result_q && confidence < qrox_continue)) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2479,6 +2493,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             return;
+         }
+ 
++        if (qrox_trace) {
++            fprintf(stderr, "QROX_MTP_ACCEPT %d %u\n", (int) seq_id, (unsigned) n_accepted);
++        }
+         const int32_t n_rows = verify_h_rows[seq_id];
+         if (n_rows <= 0) {
+             return;
+@@ -2526,6 +2543,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
  
      // shared across all sequences
      common_ngram_simple_config config;
@@ -164,7 +204,7 @@ index c91ab11..402a2cd 100644
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2535,15 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2552,15 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
@@ -182,7 +222,7 @@ index c91ab11..402a2cd 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2558,11 +2561,12 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2558,11 +2578,12 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
              }
  
              *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
@@ -513,3 +553,43 @@ index 1264348..e2c7c69 100644
      llm->res->set_outputs(params);
  
      return llm->res->get_gf();
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 3a653fe..3997953 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cstring>
++#include <cstdlib>
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+@@ -688,7 +689,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     }
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    const char * cache_only = std::getenv("QROX_MTP_CACHE_ONLY");
++    const bool replay = n_outputs == 0 && cparams.embeddings_nextn_masked &&
++        cache_only && std::strcmp(cache_only, "1") == 0;
++    ggml_tensor * inp_out_ids = replay ? nullptr : build_inp_out_ids();
+ 
+     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+@@ -707,6 +711,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
+     ggml_tensor * cur    = attn_mix.cur;
+     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
++    // The sole MTP block has already updated attention and indexer caches.
++    // Masked replay requests no hidden rows or logits, so no FFN result survives.
++    if (replay) {
++        ggml_build_forward_expand(gf, cur);
++        if (std::getenv("QROX_MTP_TRACE")) {
++            fprintf(stderr, "QROX_MTP_CACHE_GRAPH %lld\n", (long long) n_tokens);
++        }
++        return;
++    }
+     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+ 
+     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);

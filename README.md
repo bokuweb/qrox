@@ -609,3 +609,12 @@ python3 workload.py "$model6" cases.json --modes base gate6-singleton --expert-w
 `QROX_VERIFY_DOT=1` は Qwen4 の単一系列で、短い候補検証時に通常の CPU 行列演算を 1 行ずつの内積にそろえる実験オプション。[M1 Pro の実重み試験](profiles/m1-qwen4/README.md) では adaptive と mtp2 の先頭一致が 22 から 128 に伸びた。速度はどちらも標準を下回ったため、既定では無効。
 
 `workload.py --single-only --modes base adaptive mtp2 --probe-scores` では、最初の base 試行と同じトークン列が続く区間だけを比較する。`first_score_shift` は選択トークンの対数確率の差が 10⁻⁵ を超える最初の位置（1 始まり、該当なしは null）、`max_logprob_delta` はその区間の最大絶対差。先頭一致数は `matching_prefix` で確認する。確率取得には追加コストがあるため、このモードで速度順位は出さない。
+
+### MTP の候補数とキャッシュ更新の計測
+
+`QROX_MTP_TRACE=1` で候補ごとの系列番号、深さ、上位 10 件を使うドラフトサンプラーの先頭確率と検証ごとの採用数を記録する。変数を外すと停止する。MTP 単独、貪欲生成、最小候補数 0 または 1 のログを `python3 mtp_profile.py build/conf0/mtp2-0-1.log` で集計する。しきい値の試算は各検証の開始位置を固定している。候補の打ち切りで次の開始位置が変わるため、速度や採用数は再実行して確認する。
+
+- `QROX_MTP_CONTINUE=0.5` は貪欲 MTP で現在の候補を残し、先頭確率が 0.5 未満なら次の候補計算をやめる。範囲は 0 より大きく 1 以下。未指定で無効。
+- `QROX_MTP_CACHE_ONLY=1` は Qwen4 の MTP で出力行が 0、かつ次段の埋め込みも出力行に限定する場合、Attention のキャッシュ更新後にグラフを終了する。候補を出すときは通常どおり全層を実行する。
+
+[M1 Pro での試行](profiles/m1-qwen4/README.md) ではいずれも速度向上を確認できていない。どちらも実験用で既定では無効。
