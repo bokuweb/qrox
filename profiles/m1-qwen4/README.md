@@ -221,3 +221,20 @@ python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 2048 --limit
 python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 2048 --limit 128 \
     --low-memory --six-only --modes qrox base --runs 1 --ubatch 512 --no-checkpoints --out build/check-512nc
 ```
+
+### コピー候補を最大 7 個に制限した単独生成
+
+M1 Pro 4 スレッド、UD-Q4_K_M、合成ケースの単独生成 55 入力、128 出力。各 1 回を表の順で測定。速度はプロンプト処理を除く。
+
+| モード | tok/s | 採用 / 提示 | 一致した出力 ID 数 |
+|---|---:|---:|---:|
+| base | 9.004 | — | 128 |
+| adaptive7 | 8.762 | 7 / 20 | 128 |
+| adaptive | 8.782 | 7 / 21 | 128 |
+
+出力 ID 列の SHA-256 先頭はすべて `a81028c562b9`。この入力では検証する候補が 1 個しか減らず、速度向上を確認できなかった。AVX-512 の効果はこの環境では測れない。
+
+```sh
+QROX_VERIFY_DOT=1 python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 \
+    --single-only --low-memory --modes base adaptive7 adaptive --runs 1 --out build/limit7
+```

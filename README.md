@@ -676,3 +676,20 @@ PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes PROFILE_PREFILL=1 ./profile.sh 2 
 | [EPYC 9V45](profiles/dual-51982626392.txt) | 小さい行列のみ | 60.368 ms | 47.933 ms | 48.647 ms | 0.985x |
 
 行列を個別に繰り返し測り出現数で加重すると順に 0.965x、1.054x で、全行列を順に処理した場合と傾向が逆転した。異なる CPU 間で適用範囲の優劣は判断できない。いずれもモデル全体の生成速度には換算できない。両測定の集計は `python3 weights.py /path/to/UD-Q4_K_M/*.gguf --profile profiles/dual-51982626392.txt` で再現できる。
+
+### 投機デコードの検証幅と Q8_0 のコスト
+
+`QROX_VERIFY_WIDTHS=1` は出力層を含む 413 行列を 1〜9 列で測る。1 系列の検証幅は候補数に 1 を加えた値。入力は乱数で、各行列の出力を次の行列へは渡さない。
+
+```sh
+QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_VERIFY_WIDTHS=1 build/dense 2 9
+python3 mtp_profile.py profiles/m1-qwen4/mtp2.trace --widths profiles/widths-51983369715.txt
+```
+
+[EPYC 9V74](profiles/widths-51983369715.txt) と [Xeon 6973P-C](profiles/widths-51983257634.txt) の GitHub Actions、2 スレッド、9 回の中央値。EPYC では 1 列が 64.715 ms、3 列が 67.361 ms、8 列が 89.952 ms、9 列が 102.202 ms。比較対象の ggml はそれぞれ 73.035、130.419、222.461、302.257 ms。9 列目から 8 列タイルをもう一度読む。
+
+M1 Pro の MTP2 採用記録を固定すると 70 回で 126 個分の進捗を得る。EPYC の Q8_0 部分だけで逐次実行に対する比は 126 × 64.715 / (70 × 67.361) = 1.729 倍。しきい値 0.5 で 13 回を 2 列に短縮すると 1.739 倍。候補生成、Expert、Attention、ロールバック、採用履歴の変化は含まない。実機の生成速度はこの比から算出できない。
+
+`QROX_Q8_VERIFY_SPLIT=1` は 2〜4 列で各列の VNNI 積和を 2 系統に分割する。追加の重み領域は不要。7 スレッドの出力ダンプで通常配置とペア配置のそれぞれについて分割前後がバイト一致。[初回](profiles/widths-51983369715.txt) と [残り 3 回](profiles/verify-split-51983369715.txt) を無効・有効・有効・無効の順で測り、各設定の中央値 2 回分を平均すると差は各幅で 1% 未満。既定は無効。
+
+`workload.py --modes adaptive7` はコピー候補を最大 7 個に制限する。単独生成では検証を最大 8 列に収める。複数系列の合計幅には適用しない。

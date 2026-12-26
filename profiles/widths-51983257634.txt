@@ -1,0 +1,10 @@
+Model name:                              Intel(R) Xeon(R) 6973P-C
+Stream B=1 matrices=413 bytes=2401189888 runs=9 max_abs=8.7738e-05 base_ms=144.139 packed_ms=86.754 1.661x
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=9.15527e-05 base_ms=142.995 packed_ms=84.021 1.702x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=9.91821e-05 base_ms=168.261 packed_ms=90.211 1.865x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=9.15527e-05 base_ms=188.869 packed_ms=97.284 1.941x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=9.15527e-05 base_ms=286.142 packed_ms=101.433 2.821x
+Stream B=6 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=309.853 packed_ms=105.738 2.930x
+Stream B=7 matrices=413 bytes=2401189888 runs=9 max_abs=0.000114441 base_ms=345.227 packed_ms=109.240 3.160x
+Stream B=8 matrices=413 bytes=2401189888 runs=9 max_abs=9.15527e-05 base_ms=283.238 packed_ms=115.286 2.457x
+Stream B=9 matrices=413 bytes=2401189888 runs=9 max_abs=0.000106812 base_ms=387.612 packed_ms=129.208 3.000x

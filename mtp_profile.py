@@ -36,14 +36,57 @@ def continuation(samples, threshold):
     return saved, lost
 
 
+def width_costs(lines):
+    """Read one full-stream sweep, without mixing alternative kernel runs."""
+    costs = {}
+    for line in lines:
+        if not line.startswith("Stream B="):
+            continue
+        fields = dict(pair.split("=") for pair in line.split() if "=" in pair)
+        width = int(fields["B"])
+        cost = float(fields["packed_ms"])
+        if (fields["matrices"] != "413" or fields["bytes"] != "2401189888"
+                or width in costs or not 0 < cost < float("inf")):
+            raise ValueError("Expected one full Q8 sweep including the output head")
+        costs[width] = cost
+    if 1 not in costs:
+        raise ValueError("Missing single-token measurement")
+    return costs
+
+
+def projection_ratio(samples, costs, threshold):
+    """Serial trace only. Count one target row plus the retained draft per round."""
+    emitted = 0
+    total = 0
+    for steps, accepted in samples:
+        keep = next((i for i, p in enumerate(steps, 1) if p < threshold), len(steps))
+        emitted += 1 + min(accepted, keep)
+        total += costs[1 + keep]
+    return costs[1] * emitted / total
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
+    parser.add_argument("--widths", type=Path, help="Q8 stream sweep for single-sequence traces")
     args = parser.parse_args()
     with args.log.open() as stream:
         samples = list(rounds(stream))
     if not samples:
         parser.error("No MTP rounds found")
+    if args.widths:
+        with args.log.open() as stream:
+            if len({line.split()[1] for line in stream if line.startswith("QROX_MTP_STEP ")}) != 1:
+                parser.error("Use a single-sequence trace for projection costs")
+        costs = width_costs(args.widths.read_text().splitlines())
+        if not set(range(1, 2 + max(len(s) for s, _ in samples))) <= costs.keys():
+            parser.error("Missing measured verification widths")
+        print("width break_even_mean_accepted perfect_acceptance_ratio (Q8 only)")
+        for width, cost in sorted(costs.items()):
+            print(width, round(cost / costs[1] - 1, 3), round(width * costs[1] / cost, 3))
+        print("threshold Q8_projection_ratio (fixed rounds, excludes drafting and experts)")
+        for threshold in (0, .5, .7, .8, .9, .95, .99, 1):
+            print(threshold, round(projection_ratio(samples, costs, threshold), 3))
     print("rounds", len(samples))
     for i in range(max(len(s) for s, _ in samples)):
         print("depth", i + 1, "accepted", sum(n > i for _, n in samples),

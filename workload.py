@@ -25,7 +25,7 @@ def score(content, expected):
 
 def drafting(mode, key_size=3):
     spec, options = [], []
-    mode = {"replay":"copy16", "adaptive":"copy16", "adaptive-mtp":"cascade"}.get(mode, mode)
+    mode = {"replay":"copy16", "adaptive":"copy16", "adaptive7":"copy7", "adaptive-mtp":"cascade"}.get(mode, mode)
     if mode.startswith("copy") or mode == "cascade":
         spec.append("ngram-simple")
         options += ["--spec-ngram-simple-size-n", str(key_size), "--spec-ngram-simple-size-m",
@@ -59,7 +59,7 @@ def kernel_options(args, mode):
                 QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
                 QROX_EXPERT_WIDTH=str(getattr(args, "expert_width", 4) if use_pack else 4),
                 QROX_COPY_REPLAY=str(int(mode == "replay")),
-                QROX_ADAPT_COPY=str(int(mode in ("replay", "adaptive", "adaptive-mtp"))),
+                QROX_ADAPT_COPY=str(int(mode in ("replay", "adaptive", "adaptive7", "adaptive-mtp"))),
                 QROX_Q8_PAIR=str(int(use_dense and getattr(args, "pair_q8", False))),
                 QROX_Q8=str(int(use_dense)), QROX_PACK=str(int(use_pack)),
                 QROX_DYNAMIC="decode" if mode == "hybrid" else str(int(mode == "dynamic")),
@@ -339,7 +339,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=[*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","replay","adaptive","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=[*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--probe-scores", action="store_true",
                    help="Compare greedy log probabilities with base, without speed ranking")

@@ -1,6 +1,6 @@
 import unittest
 
-from mtp_profile import continuation, rounds
+from mtp_profile import continuation, rounds, width_costs, projection_ratio
 
 
 class MtpProfileTest(unittest.TestCase):
@@ -23,3 +23,16 @@ QROX_MTP_ACCEPT 1 2"""
     def test_inconsistent_counts(self):
         with self.assertRaises(ValueError):
             list(rounds(["QROX_MTP_STEP 0 1 0.8", "QROX_MTP_ACCEPT 0 2"]))
+
+    def test_costs_count_bonus_and_trimmed_accepts(self):
+        samples = [([.3, .2], 2), ([.5, .7], 0)]
+        costs = {1: 10, 2: 13, 3: 17}
+        self.assertAlmostEqual(projection_ratio(samples, costs, .5), 30 / 30)
+        self.assertAlmostEqual(projection_ratio(samples, costs, 0), 40 / 34)
+
+    def test_sweep_requires_one_complete_stream_per_width(self):
+        row = "Stream B=1 matrices=413 bytes=2401189888 packed_ms=10.0"
+        self.assertEqual(width_costs([row]), {1: 10})
+        for lines in ([row, row], [row.replace("413", "412")], []):
+            with self.assertRaises(ValueError):
+                width_costs(lines)

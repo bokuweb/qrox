@@ -146,7 +146,7 @@ class Rankings(unittest.TestCase):
 
     def test_adaptive(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
-        for mode, fixed in [("adaptive", "copy16"), ("adaptive-mtp", "cascade")]:
+        for mode, fixed in [("adaptive7", "copy7"), ("adaptive", "copy16"), ("adaptive-mtp", "cascade")]:
             self.assertEqual(drafting(mode), drafting(fixed))
             self.assertEqual(kernel_options(args, mode)["QROX_ADAPT_COPY"], "1")
             self.assertEqual(kernel_options(args, fixed)["QROX_ADAPT_COPY"], "0")

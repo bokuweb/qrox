@@ -1,0 +1,11 @@
+Model name:                              AMD EPYC 9V74 80-Core Processor
+VerifySplit=0
+Stream B=1 matrices=413 bytes=2401189888 runs=9 max_abs=8.7738e-05 base_ms=73.035 packed_ms=64.715 1.129x
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=9.15527e-05 base_ms=115.378 packed_ms=65.266 1.768x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=9.91821e-05 base_ms=130.419 packed_ms=67.361 1.936x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=9.15527e-05 base_ms=143.168 packed_ms=69.654 2.055x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=9.15527e-05 base_ms=221.516 packed_ms=72.270 3.065x
+Stream B=6 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=233.975 packed_ms=77.001 3.039x
+Stream B=7 matrices=413 bytes=2401189888 runs=9 max_abs=0.000114441 base_ms=252.578 packed_ms=84.899 2.975x
+Stream B=8 matrices=413 bytes=2401189888 runs=9 max_abs=9.15527e-05 base_ms=222.461 packed_ms=89.952 2.473x
+Stream B=9 matrices=413 bytes=2401189888 runs=9 max_abs=0.000106812 base_ms=302.257 packed_ms=102.202 2.957x
