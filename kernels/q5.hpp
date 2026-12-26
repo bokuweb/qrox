@@ -143,7 +143,10 @@ template<int N,class P> inline void dot(const P *p,int nb,const block_q8_K *cons
                 for (int t=0;t<N;++t) {
                     auto x=_mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*)(ys[t][i].qs+32*g)));
                     auto d=_mm512_dpbusd_epi32(_mm512_setzero_si512(),q,x);
-                    acc[t]=_mm512_add_epi32(acc[t],_mm512_mullo_epi32(d,sc));
+                    // The four products fit in signed int16 (4 * 31 * 128 = 15872).
+                    // Every scale has a zero high word, so the sign extension
+                    // of d in that word contributes zero to the second product.
+                    acc[t]=_mm512_dpwssd_epi32(acc[t],d,sc);
                 }
             }
         }

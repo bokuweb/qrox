@@ -63,8 +63,33 @@ template<int N,bool Q4=false> void test(int k) {
 #endif
     puts("");
 }
+// Exercise signed word bounds and every packed scale/minimum bit position.
+template<class P> void extremes() {
+    P pair{};
+    std::memset(pair.low,255,sizeof(pair.low));
+    if constexpr (std::is_same_v<P,qrox::Pair>)
+        std::memset(pair.high,255,sizeof(pair.high));
+    block_q8_K x{};
+    x.d=1;
+    const block_q8_K *ys[]={&x};
+    float out[2],ref[2],*outs[]={out};
+    for (auto &m:pair.meta) m.d=m.min=0x3c00; // FP16 one
+    for (int sign:{-128,127}) for (int bit=-1;bit<192;++bit) {
+        for (int i=0;i<256;++i) x.qs[i]=i<128 || bit<0 ? sign : -1-sign;
+        for (int i=0;i<16;++i) x.bsums[i]=16*x.qs[i*16];
+        for (auto &m:pair.meta) std::memset(m.scales,bit<0 ? 255 : 0,12);
+        if (bit>=0) pair.meta[bit/96].scales[bit%96/8]=1<<(bit%8);
+        qrox::reference(&pair,1,&x,ref);
+        qrox::dot<1>(&pair,1,ys,outs,0);
+        if (out[0]!=ref[0] || out[1]!=ref[1]) {
+            fprintf(stderr,"Word dot failed: block=%zu sign=%d bit=%d\n",sizeof(P),sign,bit);
+            std::exit(1);
+        }
+    }
+}
 int main() {
     ggml_cpu_init();
+    extremes<qrox::Pair4>(); extremes<qrox::Pair>();
     test<1,true>(2048);test<2,true>(2048);test<3,true>(2048);test<4,true>(2048);
     for(int k:{512,2048}) {test<1>(k);test<2>(k);test<3>(k);test<4>(k);}
 }
