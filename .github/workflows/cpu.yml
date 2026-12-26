@@ -55,6 +55,12 @@ jobs:
           else
             QROX_PACK=test-scalar build/verify
           fi
+      - name: Keep Q5 on the baseline path
+        if: ${{ steps.cpu.outputs.vnni == 'yes' }}
+        run: |
+          export PROFILE_Q6=1 QROX_Q6=1 QROX_Q4=only QROX_IQ4=1 QROX_PACK=1
+          build/verify
+          ./profile.sh 2 80
       - name: Dense Q8 profile
         if: ${{ !inputs.mixed_only }}
         run: |

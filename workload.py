@@ -38,7 +38,7 @@ def drafting(mode):
 
 def kernel_options(args, mode):
     spec, _ = drafting(mode)
-    only4 = mode in ("q4only", "body4", "dense4")
+    only4 = mode in ("q4only", "body4", "dense4", "selective4")
     only6 = mode in ("q6only","body6","dense6")
     use_pack = (only4 or only6 or mode in ("pack6", "mixed", "all4", "pack", "combined", "dynamic", "pack4", "hybrid")
                 or (args.pack_mtp and "draft-mtp" in spec)
@@ -49,8 +49,8 @@ def kernel_options(args, mode):
                 QROX_Q8=str(int(use_dense)), QROX_PACK=str(int(use_pack)),
                 QROX_DYNAMIC="decode" if mode == "hybrid" else str(int(mode == "dynamic")),
                 QROX_SKIP_LOGITS=str(int(add_body or mode in ("body", "body4", "body6"))),
-                QROX_IQ4=str(int(mode=="all4")),
-                QROX_Q6="only" if only6 else str(int(mode in ("pack6", "mixed", "all4"))),
+                QROX_IQ4=str(int(mode in ("all4", "selective4"))),
+                QROX_Q6="only" if only6 else str(int(mode in ("pack6", "mixed", "all4", "selective4"))),
                 QROX_Q4="only" if only4 else str(int(mode in ("pack4", "mixed", "all4"))))
 
 
@@ -241,7 +241,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=["base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","adaptive","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=["base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","adaptive","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--single-only", action="store_true", help="Only run the 128-token generation check")
     p.add_argument("--low-memory", action="store_true", help="Disable weight repacking and startup warmup")

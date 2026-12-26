@@ -46,6 +46,8 @@ class Rankings(unittest.TestCase):
         mixed = kernel_options(args, "mixed")
         self.assertEqual([mixed[k] for k in ("QROX_PACK","QROX_Q4","QROX_Q6")], ["1"]*3)
         self.assertEqual(dict(mixed, QROX_IQ4="1"), kernel_options(args, "all4"))
+        self.assertEqual(dict(mixed, QROX_IQ4="1", QROX_Q4="only"),
+                         kernel_options(args, "selective4"))
         for mode in ("q6only","pack6","dense6","body6"):
             env = kernel_options(args, mode)
             self.assertEqual(env["QROX_Q6"], "1" if mode=="pack6" else "only")
