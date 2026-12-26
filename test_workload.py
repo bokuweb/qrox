@@ -50,6 +50,13 @@ class Rankings(unittest.TestCase):
                 self.assertEqual(kernel_options(args, prefix + suffix),
                                  dict(packed, QROX_NATIVE5=flag))
 
+    def test_native_gate(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for mode, flag in (("gate6", "1"), ("gate6-singleton", "stock")):
+            self.assertEqual(kernel_options(args, mode),
+                             dict(kernel_options(args, "singleton6"), QROX_NATIVE6_GATE=flag))
+        self.assertEqual(kernel_options(args, "base")["QROX_NATIVE6_GATE"], "0")
+
     def test_q6(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         mixed = kernel_options(args, "mixed")

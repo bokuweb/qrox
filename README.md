@@ -357,3 +357,24 @@ python3 workload.py "$model6" cases.json --modes base pack6 q6only native6 singl
 | singleton6 | 1.159x | 1.200x | 1.842x |
 
 Q5_K の新しい両経路は 1・6 入力で基準と一致。128 入力で最大絶対誤差は gate/up が 2.68e-5 以下、down が 8.59e-6 以下。singleton6 では Q6_K gate/up が 1・6 入力で 0.928x、0.929x にとどまる。128 入力は長文の一部に相当する合成バッチで、実際の 6 文書の完了時間や生成速度への換算はできない。
+
+### UD-Q6_K の gate/up と down を別々に最適化
+
+`gate6` は Q6_K gate/up を GGUF の行順で計算し、隣接する 2 グループの 64 要素を AVX-512 VNNI で処理する。`gate6-singleton` は同じ Expert に対する入力が 1 件のときだけ Q6_K gate/up に ggml の内積を使う。どちらも Q6_K down は 2 行組、Q5_K は `singleton6` と同じ設定。Q6_K は両配置で 256 要素あたり 210 バイト。再配置用バッファの増分は従来の pack6 比で 0 バイト。
+
+[EPYC 9V74、2 スレッドの CI](https://github.com/bokuweb/qrox/actions/runs/51961720529) と [測定ログ抜粋](profiles/experts-51961720529.txt)。同じランナーで測った llama.cpp に対する合成 Expert 120 演算の加重速度。UD-Q4_K_M は Q6_K の gate/up がないため `singleton4` を比較対象にした。
+
+| 重みと構成 | 1 入力 | 6 入力 | 128 入力 |
+|---|---:|---:|---:|
+| UD-Q4_K_M all4 | 0.967x | 1.000x | 1.675x |
+| UD-Q4_K_M singleton4 | 1.273x | 1.320x | 1.771x |
+| UD-Q6_K pack6 | 0.987x | 1.016x | 1.733x |
+| UD-Q6_K singleton6 | 1.172x | 1.243x | 1.849x |
+| UD-Q6_K gate6 | 1.182x | 1.297x | 2.024x |
+| UD-Q6_K gate6-singleton | 1.237x | 1.304x | 1.999x |
+
+gate6-singleton の Q6_K gate/up 単体は 1.059x、1.098x、1.973x、down 単体は 1.539x、1.637x、2.256x。Q6_K の新しい両経路は 1・6 入力で最大絶対誤差 0、128 入力で gate/up は 1.53e-5 以下、down は 6.68e-6 以下。グループごとの整数積和テストも通った。両経路の 128 入力の加重時間は 1399.76 ms と 1394.93 ms で、倍率の差には基準側のばらつきも含まれる。
+
+```sh
+python3 workload.py "$model6" cases.json --modes base pack6 singleton6 gate6 gate6-singleton --with-body --runs 3 --out build/compare-gate6
+```
