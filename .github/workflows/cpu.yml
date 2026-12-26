@@ -13,7 +13,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Ranking tests
-        run: python3 -m unittest test_workload
+        run: python3 -m unittest test_workload test_weights
       - name: CPU features
         run: |
           lscpu | grep -E '^Model name|^CPU\(s\)'
