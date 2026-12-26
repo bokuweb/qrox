@@ -220,7 +220,14 @@ class qrox_dense final : public tensor_traits_base {
             return v && std::strcmp(v,"4")==0;
         }();
         const int tiles=rows/16;
-        const int width=narrow || (tiles<nth && n<=8) ? 4 : 8;
+        // When there are more workers than row tiles, six requests normally
+        // split 4+2. Try equal work (3+3) or one weight pass on fewer cores.
+        static const int short_six=[] {
+            const char *v=std::getenv("QROX_Q8_SIX");
+            if(v && !std::strcmp(v,"once")) return 6;
+            return v && !std::strcmp(v,"even") ? 3 : 4;
+        }();
+        const int width=narrow ? 4 : tiles<nth && n<=8 ? (n==6 ? short_six : 4) : 8;
         static const bool panels=[] {
             const char *v=std::getenv("QROX_Q8_PANEL");
             return v && !std::strcmp(v,"1");

@@ -1,0 +1,31 @@
+name: Q8 six-column scheduling
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  six:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare row tile ownership
+        run: |
+          lscpu | grep '^Model name'
+          if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          ./build.sh --verify-only
+          export QROX_Q8=1 QROX_SHORT_SIX=1
+          for pair in 0 1; do
+            for mode in default even once; do
+              QROX_Q8_PAIR=$pair QROX_CONTIGUOUS=$pair QROX_Q8_SIX=$mode \
+                QROX_DUMP_DENSE="$RUNNER_TEMP/$mode" build/dense 32 2
+            done
+            cmp "$RUNNER_TEMP/default" "$RUNNER_TEMP/even"
+            cmp "$RUNNER_TEMP/default" "$RUNNER_TEMP/once"
+          done
+          for mode in default even once once even default; do
+            echo "Six=$mode"
+            QROX_Q8_SIX=$mode build/dense 2 250
+          done
