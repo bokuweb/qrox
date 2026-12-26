@@ -73,6 +73,18 @@ jobs:
           export PROFILE_Q6=1 QROX_Q6=1 QROX_Q4=1 QROX_NATIVE5=stock QROX_IQ4=1 QROX_PACK=1
           build/verify
           ./profile.sh 2 80
+      - name: Native Q6 gate 1
+        if: ${{ steps.cpu.outputs.vnni == 'yes' }}
+        run: |
+          export PROFILE_Q6=1 QROX_Q6=1 QROX_Q4=1 QROX_NATIVE5=stock QROX_NATIVE6_GATE=1 QROX_IQ4=1 QROX_PACK=1
+          build/verify
+          ./profile.sh 2 80
+      - name: Native Q6 gate stock
+        if: ${{ steps.cpu.outputs.vnni == 'yes' }}
+        run: |
+          export PROFILE_Q6=1 QROX_Q6=1 QROX_Q4=1 QROX_NATIVE5=stock QROX_NATIVE6_GATE=stock QROX_IQ4=1 QROX_PACK=1
+          build/verify
+          ./profile.sh 2 80
       - name: Dense Q8 profile
         if: ${{ !inputs.mixed_only }}
         run: |

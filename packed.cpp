@@ -125,16 +125,16 @@ template<class Block,class Packed> void check_groups(ggml_type type) {
             }
             qrox::dot<4>(&p,1,ys,outs,0);
             float native[4][2];
-            if constexpr(std::is_same_v<Block,block_q5_K>) {
+            if constexpr(!std::is_same_v<Block,block_iq4_xs>) {
                 float *dest[]={native[0],native[1],native[2],native[3]};
-                for(int l=0;l<2;++l) qrox::native5<4>(blocks+l,1,ys,dest,l);
+                for(int l=0;l<2;++l) qrox::native_dot<4>(blocks+l,1,ys,dest,l);
             }
             for(int t=0;t<4;++t) for(int l=0;l<2;++l) {
                 int ref=0;
                 for(int i=g*32;i<g*32+32;++i) ref+=int(weights[256*l+i])*x[t].qs[i];
-                if constexpr(std::is_same_v<Block,block_q5_K>) {
+                if constexpr(!std::is_same_v<Block,block_iq4_xs>) {
                     if(native[t][l]!=float(ref)) {
-                        fprintf(stderr,"native q5 group %d input %d expected %d got %g\n",g,t,ref,native[t][l]);
+                        fprintf(stderr,"native %s group %d input %d expected %d got %g\n",ggml_type_name(type),g,t,ref,native[t][l]);
                         std::exit(1);
                     }
                 }

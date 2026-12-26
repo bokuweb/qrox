@@ -4,7 +4,7 @@
 namespace qrox {
 // Project one row in GGUF order. Two adjacent 32-value groups fill a ZMM.
 // The same unpacked weights serve up to four routed inputs.
-template<int N> inline void native5(const block_q5_K *w,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+template<int N> inline void native_dot(const block_q5_K *w,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
 #if QROX_VNNI
     __m256 sums[N];
     float bias[N]={};
