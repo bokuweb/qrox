@@ -36,7 +36,14 @@ def drafting(mode):
     return spec, options
 
 
+NATIVE_MODES = {
+    "native4": ("all4", "1"), "native6": ("pack6", "1"),
+    "singleton4": ("all4", "stock"), "singleton6": ("pack6", "stock"),
+}
+
+
 def kernel_options(args, mode):
+    mode, native5 = NATIVE_MODES.get(mode, (mode, "0"))
     spec, _ = drafting(mode)
     only4 = mode in ("q4only", "body4", "dense4", "selective4")
     only6 = mode in ("q6only","body6","dense6")
@@ -45,7 +52,7 @@ def kernel_options(args, mode):
                 or (args.pack_copy and "ngram-simple" in spec))
     add_body = getattr(args, "with_body", False) and use_pack
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
-    return dict(QROX_ADAPT_COPY=str(int(mode in ("adaptive", "adaptive-mtp"))),
+    return dict(QROX_NATIVE5=native5, QROX_ADAPT_COPY=str(int(mode in ("adaptive", "adaptive-mtp"))),
                 QROX_Q8=str(int(use_dense)), QROX_PACK=str(int(use_pack)),
                 QROX_DYNAMIC="decode" if mode == "hybrid" else str(int(mode == "dynamic")),
                 QROX_SKIP_LOGITS=str(int(add_body or mode in ("body", "body4", "body6"))),
@@ -126,6 +133,9 @@ def measure(args, mode, jobs, log):
         if env["QROX_PACK"] == "1":
             startup = Path(log.name).read_bytes()
             packed = startup.count(b"QROX_PACKED_Q5 ")
+            native_count = startup.count(b"QROX_NATIVE_Q5 ")
+            if native_count != (packed if env["QROX_NATIVE5"] != "0" else 0):
+                raise RuntimeError("Unexpected Q5_K layout, see " + log.name)
             packed4 = startup.count(b"QROX_PACKED_Q4 ")
             packediq = startup.count(b"QROX_PACKED_IQ4 ")
             if bool(packediq) != (env["QROX_IQ4"] == "1"):
@@ -159,7 +169,7 @@ def measure(args, mode, jobs, log):
                     single_tps=rows[0]["predicted_per_second"] if len(rows)==1 else None,
                     correct=sum(r["correct"] for r in rows) if len(rows)>1 else None,
                     accepted_ratio=accepted/draft if draft else None, timings=rows, command=cmd,
-                    schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
+                    native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
                     contiguous=env.get("QROX_CONTIGUOUS","0"), split=env.get("QROX_SPLIT","0"),
                     packed_tensors=packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
                     q8_width=(4 if env.get("QROX_Q8_WIDTH") == "4" else 8) if packed8 else None)
@@ -241,7 +251,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=["base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","adaptive","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=[*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","adaptive","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--single-only", action="store_true", help="Only run the 128-token generation check")
     p.add_argument("--low-memory", action="store_true", help="Disable weight repacking and startup warmup")

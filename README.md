@@ -331,3 +331,29 @@ python3 workload.py "$model6" cases.json --modes base qrox q6only pack6 --with-b
 | UD-Q6_K Q5_K を除外 | 1.337x | 1.319x | 1.894x |
 
 Q5_K を標準経路に残すと短い入力で改善し、128 入力では遅くなった。Q6_K の down 単体は 128 入力で 3.398 倍、gate/up は 2.276 倍（全形式再配置）。Q6_K の最大絶対誤差は 9V74 と同じ。抽出タスクでの有利な設定は、入力処理と生成の比率によって変わる。
+
+### Q5_K を GGUF の行順で計算する構成
+
+`native4` と `native6` はそれぞれ `all4` と `pack6` の Q5_K だけを変更する。Q5_K の 32 要素を 2 グループずつ 512 ビットに展開し、同じ Expert に来た最大 4 入力で共有する。`singleton4` と `singleton6` は、共有相手がいない場合だけ ggml の標準内積を使う。切り替えは Expert ごとなので、6 並列でも標準内積を使うことがある。
+
+どちらも Q5_K の計算用バッファは 256 要素につき 176 バイトで、2 行組と同容量。ロード時に重みをコピーするため、元ファイルの mmap と計算用バッファは共存し得る。実測のピーク RSS は Linux の `peak_rss_kib` を参照。
+
+```sh
+python3 workload.py "$model4" cases.json --modes base all4 selective4 native4 singleton4 --with-body --runs 3 --out build/compare-native4
+python3 workload.py "$model6" cases.json --modes base pack6 q6only native6 singleton6 --with-body --runs 3 --out build/compare-native6
+```
+
+[EPYC 9V74 の CI](https://github.com/bokuweb/qrox/actions/runs/51961055673) と [形状別結果](profiles/experts-51961055673.txt)。2 スレッドの合成 Expert 120 演算の加重速度。各行で測り直した llama.cpp を 1 とする。
+
+| 構成 | 1 入力 | 6 入力 | 128 入力 |
+|---|---:|---:|---:|
+| all4 | 0.961x | 1.009x | 1.676x |
+| selective4 | 1.083x | 1.101x | 1.252x |
+| native4 | 1.134x | 1.300x | 1.759x |
+| singleton4 | 1.268x | 1.309x | 1.773x |
+| pack6 | 0.974x | 0.993x | 1.717x |
+| q6only | 1.115x | 1.149x | 1.521x |
+| native6 | 1.145x | 1.204x | 1.842x |
+| singleton6 | 1.159x | 1.200x | 1.842x |
+
+Q5_K の新しい両経路は 1・6 入力で基準と一致。128 入力で最大絶対誤差は gate/up が 2.68e-5 以下、down が 8.59e-6 以下。singleton6 では Q6_K gate/up が 1・6 入力で 0.928x、0.929x にとどまる。128 入力は長文の一部に相当する合成バッチで、実際の 6 文書の完了時間や生成速度への換算はできない。

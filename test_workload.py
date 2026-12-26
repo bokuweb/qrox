@@ -41,6 +41,15 @@ class Rankings(unittest.TestCase):
             self.assertEqual(env["QROX_Q4"] == "only", mode in ("q4only","body4","dense4"))
             self.assertEqual(env["QROX_PACK"] + env["QROX_Q8"], flags, mode)
 
+    def test_native_q5(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, with_body=True)
+        for suffix, baseline in (("4", "all4"), ("6", "pack6")):
+            packed = kernel_options(args, baseline)
+            self.assertEqual(packed["QROX_NATIVE5"], "0")
+            for prefix, flag in (("native", "1"), ("singleton", "stock")):
+                self.assertEqual(kernel_options(args, prefix + suffix),
+                                 dict(packed, QROX_NATIVE5=flag))
+
     def test_q6(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         mixed = kernel_options(args, "mixed")

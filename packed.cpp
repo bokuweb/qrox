@@ -97,7 +97,11 @@ template<class Block,class Packed> void check_groups(ggml_type type) {
         for(auto &b:blocks) {
             auto *bytes=reinterpret_cast<unsigned char*>(&b);
             for(size_t i=0;i<sizeof(b);++i) bytes[i]=rng();
-            b.d=ggml_fp32_to_fp16(1);
+            if constexpr(std::is_same_v<Block,block_q5_K>) {
+                uint16_t one=ggml_fp32_to_fp16(1);
+                std::memcpy(bytes,&one,2);
+                std::memcpy(bytes+2,&one,2);
+            } else b.d=ggml_fp32_to_fp16(1);
             if constexpr(std::is_same_v<Block,block_q6_K>) {
                 for(int j=0;j<16;++j) b.scales[j]=(trial+j)%2 ? -128 : 127;
             }
@@ -120,9 +124,20 @@ template<class Block,class Packed> void check_groups(ggml_type type) {
                 }
             }
             qrox::dot<4>(&p,1,ys,outs,0);
+            float native[4][2];
+            if constexpr(std::is_same_v<Block,block_q5_K>) {
+                float *dest[]={native[0],native[1],native[2],native[3]};
+                for(int l=0;l<2;++l) qrox::native5<4>(blocks+l,1,ys,dest,l);
+            }
             for(int t=0;t<4;++t) for(int l=0;l<2;++l) {
                 int ref=0;
                 for(int i=g*32;i<g*32+32;++i) ref+=int(weights[256*l+i])*x[t].qs[i];
+                if constexpr(std::is_same_v<Block,block_q5_K>) {
+                    if(native[t][l]!=float(ref)) {
+                        fprintf(stderr,"native q5 group %d input %d expected %d got %g\n",g,t,ref,native[t][l]);
+                        std::exit(1);
+                    }
+                }
                 if(out[t][l]!=float(ref)) {
                     fprintf(stderr,"%s group %d input %d expected %d got %g\n",ggml_type_name(type),g,t,ref,out[t][l]);
                     std::exit(1);
@@ -136,6 +151,7 @@ int main() {
     check_groups<block_iq4_xs,qrox::PairIQ>(GGML_TYPE_IQ4_XS);
     check_groups<block_q6_K,qrox::Pair6>(GGML_TYPE_Q6_K);
     ggml_cpu_init();
+    check_groups<block_q5_K,qrox::Pair>(GGML_TYPE_Q5_K);
     extremes<qrox::Pair4>(); extremes<qrox::Pair>();
     test<1,true>(2048);test<2,true>(2048);test<3,true>(2048);test<4,true>(2048);
     for(int k:{512,2048}) {test<1>(k);test<2>(k);test<3>(k);test<4>(k);}
