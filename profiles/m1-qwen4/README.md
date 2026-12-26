@@ -91,3 +91,26 @@ awk '/^QROX_OP ADD /{n++} /^QROX_OP /{g[n]=g[n] $0 ORS} /^QROX_OP Q8_QKV_GATE_B7
 6 スレッド、QROX_TRACE=1、再配置とウォームアップ無効。単一の合成文書に対する [先頭の 2 グラフ](mm-prompt.txt) では Expert の gate/up と down が計 68.83%、BF16 の 4 形状が計 4,726.76 ms（10.55%）。[末尾の 8 グラフ](mm-decode.txt) では BF16 が 47.56 ms（4.36%）。間の B=1 グラフは除外した。割合の分母は記録した演算の時間の合計。llama-completion の報告は入力 841 トークンで 44.94 秒、生成 8 回で 7.13 tok/s。
 
 別途、同じモデルで入力 Hello、温度 0、生成 3 トークンで QROX_BF16=test-scalar と --no-repack を比較。前者では ple_key、ple_value、indexer の q_proj と k_proj が計 22 個再配置され、どちらも表示は `The user`。これは重み読み込みと短い出力の確認に限る。AVX-512 の生成結果は未確認。
+
+## 選択順を保存した合成台帳
+
+`ledger.routes` は合成受注台帳 1 件の先頭 512 入力について、UD-Q4_K_M の 39 層で観測した Expert 番号を層、トークン、選択順に 1 バイトずつ並べたもの。最終層は出力位置に絞られるため含まない。取得時は前述の 6 スレッド、温度 0、再配置なし。再取得にはモデルのほか次の操作が必要。capture は経路をログに残すので公開用の合成入力だけに使う。通常の QROX_ROUTES=1 は集計値だけを出す。
+
+```sh
+python3 -c "from smoke_cases import document; print(document(0)['prompt'],end='')" > build/routes.txt
+QROX_ROUTES=capture build/qrox/bin/llama-completion -m "$model4" -t 6 -tb 6 -c 2048 \
+  -b 512 -ub 512 -ngl 0 --no-repack --no-warmup -f build/routes.txt -n 1 --temp 0 >build/ledger.log 2>&1
+python3 routes.py build/ledger.routes --from-log build/ledger.log
+python3 routes.py profiles/m1-qwen4/ledger.routes
+```
+
+各層で選択された回数を数え、指定回数以上の Expert に向かった割り当ての割合を集計した。128 入力は各層の先頭 128 個だけを取った。128 入力で別途モデルを動かした結果とは異なり得る。
+
+| 層数 | 入力数 | 最大選択回数 | 12 回以上 | 32 回以上 | 64 回以上 |
+|---:|---:|---:|---:|---:|---:|
+| 39 | 128 | 115 | 60.00% | 31.17% | 15.10% |
+| 39 | 512 | 491 | 90.31% | 71.48% | 48.52% |
+| 13 | 128 | 115 | 60.40% | 30.99% | 15.37% |
+| 13 | 512 | 431 | 90.14% | 70.82% | 46.66% |
+
+13 層は 0 起点で 1、4、7、…、37 層目。各形式の比較で同じ 13 層を使う。Q6 でもこの Q4 の選択順を使い、重みと活性値は合成する。形式と層の対応や Q6 の実際の選択分布は再現していない。
