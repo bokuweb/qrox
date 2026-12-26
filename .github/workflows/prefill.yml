@@ -34,12 +34,18 @@ jobs:
         run: |
           ./build.sh --verify-only
           export QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1 QROX_PACK=1 QROX_NATIVE5=stock QROX_NATIVE6_GATE=stock
-          widths=auto
+          widths=""
           if [[ "${{ inputs.sweep }}" == true ]]; then widths="6 8 auto"; fi
           for width in $widths; do
             QROX_EXPERT_WIDTH=$width build/verify
             QROX_DYNAMIC=1 QROX_EXPERT_WIDTH=$width build/verify
             QROX_COMPARE_WIDTH=$width ./profile.sh 2 80
           done
-          echo "Comparing auto to stock ggml"
-          QROX_EXPERT_WIDTH=auto PROFILE_PREFILL=1 PROFILE_Q6=1 ./profile.sh 2 80
+          for width in auto hybrid; do
+            echo "Comparing $width to stock ggml"
+            QROX_ROUTES=1 QROX_EXPERT_WIDTH=$width PROFILE_PREFILL=1 PROFILE_Q6=1 ./profile.sh 2 80 2>profile.err || { tail -20 profile.err; exit 1; }
+            grep 'max_abs=' profile.err | sort -u
+            if [[ $width == hybrid ]]; then
+              grep -m2 -E 'QROX_TILED .*tokens=512 experts=[1-9]' profile.err
+            fi
+          done

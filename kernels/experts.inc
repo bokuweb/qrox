@@ -1,3 +1,4 @@
+#include "tiled/tiled.h"
 // Group routed inputs by expert. Each worker owns an even, disjoint range
 // of rows and reuses each packed pair for up to eight tokens.
 class qrox_traits final : public tensor_traits_base {
@@ -36,10 +37,32 @@ class qrox_traits final : public tensor_traits_base {
         else fprintf(stderr,"QROX_PACKED_Q%d %s\n", w->type==GGML_TYPE_Q4_K ? 4 : w->type==GGML_TYPE_Q6_K ? 6 : 5,w->name);
         return 0;
     }
-    bool work_size(int,const ggml_tensor *op,size_t &size) override {
+    // The native repack path copies bytes unchanged. Expose a local view
+    // without the CPU_REPACK trait, leaving shared tensor headers intact.
+    struct NativeView {
+        ggml_tensor weight, dst;
+        explicit NativeView(const ggml_tensor *op):weight(*op->src[0]),dst(*op) {
+            weight.extra=nullptr;
+            dst.src[0]=&weight;
+        }
+    };
+    static size_t tiled_size(int nth,const ggml_tensor *op) {
+        static const bool hybrid=[] {
+            const char *v=std::getenv("QROX_EXPERT_WIDTH");
+            return v && !std::strcmp(v,"hybrid");
+        }();
+        // Only native Q5 has the byte layout required by ggml's tiled kernel.
+        if(!hybrid || op->src[2]->ne[1]<=8 || dynamic_rows(op) ||
+           op->src[0]->type!=GGML_TYPE_Q5_K || !native_mode(op->src[0])) return 0;
+        NativeView view(op);
+        return ggml_tiled_wdata_size(nth,&view.dst);
+    }
+    bool work_size(int nth,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT_ID) return false;
         size=ggml_row_size(GGML_TYPE_Q8_K,ggml_nelements(op->src[1]))+
              (257+ggml_nelements(op->src[2])+(dynamic_rows(op)?1+ggml_nelements(op->src[2]):0))*sizeof(int32_t);
+        const size_t scratch=tiled_size(nth,op);
+        if(scratch) size+=scratch+2*ggml_nelements(op->src[2])*sizeof(int32_t);
         return true;
     }
     bool compute_forward(ggml_compute_params *params,ggml_tensor *op) override {
@@ -54,9 +77,15 @@ class qrox_traits final : public tensor_traits_base {
         auto *start=(int32_t*)(q+ggml_nelements(x)/256);
         auto *slots=start+257;
         auto *groups=slots+ggml_nelements(ids);
+        const bool tiled=tiled_size(nth,op)>0;
+        // When using tiled scratch, dynamic scheduling is disabled and groups
+        // instead stores ggml's (slot, token) pairs in expert order.
+        char *scratch=nullptr;
+        if(tiled) scratch=(char*)((uintptr_t(groups+2*ggml_nelements(ids))+63)&~uintptr_t(63));
         // Combine more requests for the same expert during prefill only.
         static const int prefill_width=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
+            if(v && !std::strcmp(v,"hybrid")) return -1;
             if(v && !std::strcmp(v,"auto")) return 0;
             if(v && !std::strcmp(v,"8")) return 8;
             if(v && !std::strcmp(v,"6")) return 6;
@@ -64,8 +93,8 @@ class qrox_traits final : public tensor_traits_base {
         }();
         int width=4;
         if(ids->ne[1]>8) {
-            if(prefill_width) width=prefill_width;
-            else if(w->type==GGML_TYPE_Q6_K) width=k==2048 ? 4 : 6;
+            if(prefill_width>0) width=prefill_width;
+            else if(w->type==GGML_TYPE_Q6_K) width=k==2048 || prefill_width<0 ? 4 : 6;
             else width=w->type==GGML_TYPE_Q4_K ? 6 : 8;
         }
         auto output=[&](int s) {return (float*)((char*)op->data+(s/used)*op->nb[2]+(s%used)*op->nb[1]);};
@@ -92,6 +121,12 @@ class qrox_traits final : public tensor_traits_base {
             for(int s=0;s<ggml_nelements(ids);++s) {
                 int e=expert(s);
                 if(e>=0) slots[next[e]++]=s;
+            }
+            if(tiled) {
+                for(int i=0;i<start[256];++i) {
+                    groups[2*i]=slots[i]%used;
+                    groups[2*i+1]=slots[i]/used;
+                }
             }
             if(dynamic_rows(op)) {
                 int count=0;
@@ -169,12 +204,24 @@ class qrox_traits final : public tensor_traits_base {
                 project(expert(slots[i]),i,lo,lo+tile);
             }
         } else {
-            int group=0;
-            for(int e=0;e<256;++e) for(int i=start[e];i<start[e+1];i+=width,++group) {
-                int worker=(ith+group)%nth;
-                int lo=16*((rows/16)*worker/nth), hi=16*((rows/16)*(worker+1)/nth);
-                if(lo!=hi) project(e,i,lo,hi);
+            int group=0, tiled_count=0;
+            for(int e=0;e<256;++e) {
+                const int count=start[e+1]-start[e];
+                if(tiled && count>=12) {
+                    NativeView view(op);
+                    if(ggml_compute_forward_mul_mat_id_tiled(params,&view.dst,e,count,groups+2*start[e],scratch)) {
+                        ++tiled_count;
+                        continue;
+                    }
+                }
+                for(int i=start[e];i<start[e+1];i+=width,++group) {
+                    int worker=(ith+group)%nth;
+                    int lo=16*((rows/16)*worker/nth), hi=16*((rows/16)*(worker+1)/nth);
+                    if(lo!=hi) project(e,i,lo,hi);
+                }
             }
+            if(tiled && ith==0 && std::getenv("QROX_ROUTES"))
+                fprintf(stderr,"QROX_TILED K=%d tokens=%lld experts=%d\n",k,(long long)ids->ne[1],tiled_count);
         }
         return true;
     }
