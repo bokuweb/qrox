@@ -603,3 +603,9 @@ python3 workload.py "$model6" cases.json --modes base gate6-singleton --expert-w
 | 並列 | 85.96 ms | 77.18 ms | 1.114 倍 | 8.78 × 10⁻⁵ 未満 |
 
 標準側にも同程度の変動があり、並列化による改善は確認できなかったため既定は無効。32 コアでの効果は未測定。[実重みでの Expert 選択の重複](profiles/m1-qwen4/README.md) も別途記録した。
+
+### 投機デコードの出力診断
+
+`QROX_VERIFY_DOT=1` は Qwen4 の単一系列で、短い候補検証時に通常の CPU 行列演算を 1 行ずつの内積にそろえる実験オプション。[M1 Pro の実重み試験](profiles/m1-qwen4/README.md) では adaptive と mtp2 の先頭一致が 22 から 128 に伸びた。速度はどちらも標準を下回ったため、既定では無効。
+
+`workload.py --single-only --modes base adaptive mtp2 --probe-scores` では、最初の base 試行と同じトークン列が続く区間だけを比較する。`first_score_shift` は選択トークンの対数確率の差が 10⁻⁵ を超える最初の位置（1 始まり、該当なしは null）、`max_logprob_delta` はその区間の最大絶対差。先頭一致数は `matching_prefix` で確認する。確率取得には追加コストがあるため、このモードで速度順位は出さない。

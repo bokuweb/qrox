@@ -101,6 +101,8 @@ def measure(args, mode, jobs, log):
     def request(job):
         body = dict(prompt=job["prompt"], temperature=0, seed=42, cache_prompt=False, return_tokens=len(jobs)==1,
                     n_predict=args.limit if len(jobs)>1 else 128, ignore_eos=len(jobs)==1)
+        if args.probe_scores:
+            body["n_probs"] = 3
         req = Request(root+"/completion", json.dumps(body).encode(), {"Content-Type":"application/json"})
         with urlopen(req, timeout=3600) as res:
             data = json.load(res)
@@ -117,6 +119,8 @@ def measure(args, mode, jobs, log):
             raise RuntimeError("Incomplete single generation")
         else:
             stats["_ids"] = data["tokens"]
+            if args.probe_scores:
+                stats["_scores"] = greedy_scores(data)
             stats["token_hash"] = hashlib.sha256(json.dumps(data["tokens"]).encode()).hexdigest()
         return stats
 
@@ -193,6 +197,7 @@ def measure(args, mode, jobs, log):
                     accepted_ratio=accepted/draft if draft else None, timings=rows, command=cmd,
                     native6_gate=env["QROX_NATIVE6_GATE"], native6_tensors=native6,
                     native4=env["QROX_NATIVE4"], native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
+                    verify_dot=mode!="base" and env.get("QROX_VERIFY_DOT")=="1",
                     q8_parallel=env.get("QROX_Q8_PARALLEL","0"),
                     contiguous=env.get("QROX_CONTIGUOUS","0"), split=env.get("QROX_SPLIT","0"),
                     packed_bf16=packed_bf16, packed_tensors=packed_bf16+packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
@@ -206,6 +211,28 @@ def measure(args, mode, jobs, log):
         except subprocess.TimeoutExpired:
             server.kill()
             server.wait()
+
+
+def greedy_scores(data):
+    scores = data["completion_probabilities"]
+    ids = data["tokens"]
+    if len(scores) != len(ids) or any(r["id"] != token for r, token in zip(scores, ids)):
+        raise RuntimeError("Token probabilities are not aligned")
+    return [r["logprob"] for r in scores]
+
+
+def compare_scores(row, reference, tolerance=1e-5):
+    """Compare only identical tokens with identical preceding IDs."""
+    scores = row["timings"][0].pop("_scores")
+    if reference is None:
+        if row["mode"] != "base":
+            raise ValueError("Run base first for probability diagnostics")
+        reference = scores
+    count = min(row["matching_prefix"], len(scores), len(reference))
+    diffs = [abs(scores[i]-reference[i]) for i in range(count)]
+    row["first_score_shift"] = next((i+1 for i, d in enumerate(diffs) if d>tolerance), None)
+    row["max_logprob_delta"] = max(diffs, default=0)
+    return reference
 
 
 def record_prefix(row, baseline):
@@ -293,6 +320,8 @@ def main():
     p.add_argument("cases", type=Path)
     p.add_argument("--modes", nargs="+", choices=[*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","replay","adaptive","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
+    p.add_argument("--probe-scores", action="store_true",
+                   help="Compare greedy log probabilities with base, without speed ranking")
     p.add_argument("--single-only", action="store_true", help="Only run the 128-token generation check")
     p.add_argument("--low-memory", action="store_true", help="Disable weight repacking and startup warmup")
     p.add_argument("--expert-width", choices=("4","6","8","auto","hybrid","pairs","tiles6","down6","skew"), default="4",
@@ -311,6 +340,8 @@ def main():
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--out", type=Path, default=Path("build/workload"))
     args = p.parse_args()
+    if args.probe_scores and (not args.single_only or args.modes[0] != "base"):
+        p.error("--probe-scores requires --single-only and base first")
     cases = json.loads(args.cases.read_text())
     batches = [[{"prompt":cases["single"]}]]
     if not args.single_only:
@@ -336,7 +367,7 @@ def main():
         spec, options = drafting(mode, args.copy_key_size)
         if "ngram-simple" in spec and args.copy_key_size > int(options[3]):
             p.error(f"--copy-key-size exceeds draft length for {mode}")
-    baseline = None
+    baseline = scores = None
     results = []
     args.out.mkdir(parents=True,exist_ok=False)
     with (args.out/"results.jsonl").open("x") as out:
@@ -346,10 +377,13 @@ def main():
                     with (args.out/f"{mode}-{i}-{len(jobs)}.log").open("x") as log:
                         row=measure(args,mode,jobs,log)
                     baseline = record_prefix(row, baseline)
+                    if args.probe_scores:
+                        scores = compare_scores(row, scores)
                     results.append(row)
                     print(json.dumps(dict(row,run=i)),file=out,flush=True)
                     print({k:v for k,v in row.items() if k not in ("timings","command")}, flush=True)
-    select(results)
+    if not args.probe_scores:
+        select(results)
 
 
 if __name__=="__main__":

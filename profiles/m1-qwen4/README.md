@@ -135,3 +135,26 @@ QROX_ROUTES=decode build/qrox/bin/llama-completion -m "$model" -t 4 -tb 4 -c 512
 python3 decode_routes.py build/single.routes /path/to/UD-Q4_K_M/*.gguf --from-log build/step.log
 python3 decode_routes.py profiles/m1-qwen4/single.routes /path/to/UD-Q4_K_M/*.gguf
 ```
+
+## 投機検証の演算経路と出力の一致
+
+最初の 30 トークンについて、選んだトークンの対数確率を qrox 通常生成と比較した。既存の adaptive は 9 番目、mtp2 は 2 番目から差が 10⁻⁵ を超えた。ID が一致した最初の 22 個の最大差はそれぞれ 0.19927、0.04965。23 番目で通常の「の本」と両モードの「の」に分かれた。
+
+小さい行列すべてに単独生成用の内積を適用する試行では、両モードと通常生成の最初の 30 ID は一致したが、入力末尾の 4 トークンにも影響し、元の通常生成と 19 番目から異なった。そこで、Qwen4 の単一系列で 2〜17 トークン全てのロジットを返すグラフだけを対象にした。MTP の候補生成グラフは対象外。
+
+`QROX_VERIFY_DOT=1` は対象グラフの通常の CPU MUL_MAT で llamafile SGEMM と複数行の内積を避ける。個々の変更の寄与は分離していない。専用の再配置カーネル、タイル演算、Expert の演算は変更しない。全位置でロジットを要求する短い入力も条件を満たす可能性がある。
+
+| 4 スレッド、各 1 試行 | 生成 tok/s | 採用 / 提案 | 通常と一致した先頭 ID 数 |
+|---|---:|---:|---:|
+| llama.cpp | 8.496 | — | 128 |
+| adaptive | 8.407 | 7 / 21 | 128 |
+| mtp2 | 6.254 | 56 / 140 | 128 |
+
+3 本の生成 ID 列の SHA-256 先頭は全て `a81028c562b9`。この入力では投機実行による速度向上は確認できなかった。別の入力や AMD のカーネルでの一致は再検証が必要。
+
+別試行の `--probe-scores` でも 3 本とも同じ 128 ID になった。選択された各トークンの対数確率を llama.cpp と比較すると、絶対差の最大値は adaptive が 0、mtp2 が 4.78×10⁻⁷。全語彙のロジットは比較していない。この試行の速度は表に含めていない。
+
+```sh
+QROX_VERIFY_DOT=1 python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only --low-memory --modes base adaptive mtp2 --runs 1 --out build/vdot
+QROX_VERIFY_DOT=1 python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only --low-memory --modes base adaptive mtp2 --runs 1 --probe-scores --out build/vdot-scores
+```

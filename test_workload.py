@@ -174,3 +174,23 @@ class Rankings(unittest.TestCase):
         self.assertEqual(score('{"v":true}', {"v":1}),0)
         self.assertEqual(score('{"v":1}', {"v":1}),1)
         self.assertEqual(score('{"v":1} extra', {"v":1}),0)
+
+    def test_probability_diagnostic(self):
+        from workload import compare_scores, greedy_scores
+        data = dict(tokens=[1, 2], completion_probabilities=[
+            dict(id=1, logprob=-0.1), dict(id=2, logprob=-0.2)])
+        base = single("base", 10)
+        base.update(matching_prefix=2)
+        base["timings"][0]["_scores"] = greedy_scores(data)
+        scores = compare_scores(base, None)
+        self.assertNotIn("_scores", base["timings"][0])
+        self.assertIsNone(base["first_score_shift"])
+        candidate = single("adaptive", 5)
+        candidate.update(matching_prefix=1)
+        candidate["timings"][0]["_scores"] = [-0.15, -3.0]
+        compare_scores(candidate, scores)
+        self.assertEqual(candidate["first_score_shift"], 1)
+        self.assertAlmostEqual(candidate["max_logprob_delta"], 0.05)
+        data["tokens"].reverse()
+        with self.assertRaises(RuntimeError):
+            greedy_scores(data)

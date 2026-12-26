@@ -197,6 +197,18 @@ index c91ab11..402a2cd 100644
      }
  };
  
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 9a824d4..c037241 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -284,6 +284,7 @@ extern "C" {
+     enum ggml_op_hint {
+         GGML_HINT_NONE             = 0,
+         GGML_HINT_SRC0_IS_HADAMARD = 1,
++        GGML_HINT_QROX_VERIFY_DOT  = 2,
+     };
+ 
+     // model file types
 diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
 index 24f11e8..d816170 100644
 --- a/ggml/src/ggml-cpu/CMakeLists.txt
@@ -211,7 +223,7 @@ index 24f11e8..d816170 100644
      target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})
      target_compile_definitions(${GGML_CPU_NAME} PRIVATE ${ARCH_DEFINITIONS})
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index a645f2b..bc67c37 100644
+index a645f2b..95f630e 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1,6 +1,7 @@
@@ -222,7 +234,35 @@ index a645f2b..bc67c37 100644
  #include "ggml-backend-impl.h"
  #include "ggml-backend.h"
  #include "traits.h"
-@@ -1768,6 +1769,10 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1385,7 +1386,8 @@ void ggml_compute_forward_mul_mat(
+ 
+     enum ggml_type    const vec_dot_type     = type_traits_cpu[src0->type].vec_dot_type;
+     ggml_from_float_t const from_float       = type_traits_cpu[vec_dot_type].from_float;
+-    int64_t           const vec_dot_num_rows = type_traits_cpu[src0->type].nrows;
++    const bool verify_dot = hint == GGML_HINT_QROX_VERIFY_DOT;
++    int64_t const vec_dot_num_rows = verify_dot ? 1 : type_traits_cpu[src0->type].nrows;
+ 
+     // TODO: a more efficient F16 x F16 path can be used here if ggml_prec_get_src(dst, 1) allows converting src1 to F16
+     //       the code needs to be refactored to enable this (src1 is currently converted based on vec_dot_type alone)
+@@ -1417,7 +1419,7 @@ void ggml_compute_forward_mul_mat(
+ 
+     const bool src1_cont = ggml_is_contiguous(src1);
+ 
+-    if (!params->use_ref && src1_cont) {
++    if (!verify_dot && !params->use_ref && src1_cont) {
+         for (int64_t i13 = 0; i13 < ne13; i13++)
+             for (int64_t i12 = 0; i12 < ne12; i12++)
+                 if (!llamafile_sgemm(params,
+@@ -1495,7 +1497,7 @@ UseGgmlGemm1:;
+     ggml_barrier(params->threadpool);
+ 
+ #if GGML_USE_LLAMAFILE
+-    if (!params->use_ref && src1->type != vec_dot_type) {
++    if (!verify_dot && !params->use_ref && src1->type != vec_dot_type) {
+         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+ 
+@@ -1768,6 +1770,10 @@ static void ggml_compute_forward_mul_mat_id(
      const int n_ids = ids->ne[0]; // n_expert_used
      const int n_as  = ne02;       // n_expert
  
@@ -233,7 +273,7 @@ index a645f2b..bc67c37 100644
      void * wdata_cur = params->wdata;
  
      if (src1->type != vec_dot_type) {
-@@ -3266,6 +3271,7 @@ struct ggml_cplan ggml_graph_plan(
+@@ -3266,6 +3272,7 @@ struct ggml_cplan ggml_graph_plan(
  // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
  static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
  
@@ -241,7 +281,7 @@ index a645f2b..bc67c37 100644
  static int ggml_cpu_try_fuse_ops(
          const struct ggml_cgraph * cgraph,
          const int node_n,
-@@ -3278,6 +3284,7 @@ static int ggml_cpu_try_fuse_ops(
+@@ -3278,6 +3285,7 @@ static int ggml_cpu_try_fuse_ops(
  
      struct ggml_tensor * node = cgraph->nodes[node_n];
  
@@ -249,7 +289,7 @@ index a645f2b..bc67c37 100644
      if (node->op == GGML_OP_RMS_NORM) {
          // RMS_NORM + MUL fusion
          const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
-@@ -3328,6 +3335,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3328,6 +3336,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
      GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
  #endif
  
@@ -261,7 +301,7 @@ index a645f2b..bc67c37 100644
      for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
          struct ggml_tensor * node = cgraph->nodes[node_n];
  
-@@ -3342,6 +3354,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3342,6 +3355,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
  
          // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
          // Try fused ops, fall back to normal compute
@@ -269,7 +309,7 @@ index a645f2b..bc67c37 100644
          const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
          if (n_fused > 0) {
              node_n += n_fused;
-@@ -3358,6 +3371,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3358,6 +3372,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
          if (node_n + 1 < cgraph->n_nodes) {
              ggml_barrier(state->threadpool);
          }
@@ -284,7 +324,7 @@ index a645f2b..bc67c37 100644
      }
  
  #ifdef GGML_USE_OPENMP
-@@ -3367,6 +3388,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3367,6 +3389,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
  #endif
  
      ggml_barrier(state->threadpool);
@@ -444,3 +484,32 @@ index 6f3e8dc..e65d113 100644
  // tiled K-quant matmul; returns true if the op was computed here,
  // false to fall through to the stock path
  bool ggml_compute_forward_mul_mat_tiled(const struct ggml_compute_params * params,
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 1264348..e2c7c69 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3295,6 +3295,24 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+ 
+     llm->build_h_nextn_dev();
+ 
++    ggml_cgraph * gf = llm->res->get_gf();
++    // A verification graph emits a logit row for every input. Do not change
++    // the final short prompt chunk, which normally emits just one row.
++    if (arch == LLM_ARCH_QWEN4EXP && params.gtype != LLM_GRAPH_TYPE_DECODER_MTP &&
++            params.ubatch.n_seqs_unq == 1 && params.n_outputs == params.ubatch.n_tokens &&
++            params.n_outputs > 1 && params.n_outputs <= 17) {
++        const char * enabled = getenv("QROX_VERIFY_DOT");
++        if (enabled && !strcmp(enabled, "1")) {
++            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
++                ggml_tensor * node = ggml_graph_node(gf, i);
++                if (node->op == GGML_OP_MUL_MAT && node->op_params[1] == GGML_HINT_NONE &&
++                        node->src[1]->ne[1] > 1 && node->src[1]->ne[1] <= 17) {
++                    ggml_mul_mat_set_hint(node, GGML_HINT_QROX_VERIFY_DOT);
++                }
++            }
++        }
++    }
++
+     llm->res->set_outputs(params);
+ 
+     return llm->res->get_gf();
