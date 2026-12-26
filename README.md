@@ -134,3 +134,9 @@ QROX_PACK=1 QROX_DYNAMIC=1 python3 bench.py "$model" --out build/dynamic.jsonl
 | 128 | 2590.44 ms | 2672.62 ms | 0.969 倍 |
 
 B=1 の改善は主に Q5_K down（597 → 365 µs）。B=6 と 128 で低下したため既定は固定。共有ランナーでの単一測定セットなので、EPYC の 32 スレッドでの採用判断は保留。別の実行で計測した llama.cpp 比と掛け合わせない。
+
+## 文書からの投機候補
+
+`python3 workload.py "$model" cases.json --modes base copy4 copy8 copy16 --runs 3` は固定版 llama.cpp の ngram-simple を使う。直前の 3 トークンと一致する部分を履歴から探し、続く最大 4、8、16 トークンをモデルが検証する。`--pack-copy` で再配置を併用できる。候補が見つからなければ通常生成に戻る。各リクエストの timings と、入力時間＋生成時間が最長のリクエストの内訳を記録する。6 件は重なるので各リクエストの時間を合算しない。
+
+単独比較に base があれば基準と全 128 トークンの ID が一致した設定だけを採用する。複数回の base が異なる場合も判定を保留する。4 倍の目標と残り倍率は同時測定した base から計算する。

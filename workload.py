@@ -2,6 +2,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import hashlib
 import os
 from pathlib import Path
 import socket
@@ -34,12 +35,15 @@ def measure(args, mode, jobs, log):
            "-ub", str(args.ubatch), "-b", str(max(2048, args.ubatch))]
     if mode.startswith("mtp"):
         cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", mode[3:]]
-    use_pack = mode in ("pack", "dynamic") or (args.pack_mtp and mode.startswith("mtp"))
+    if mode.startswith("copy"):
+        cmd += ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-n", "3",
+                "--spec-ngram-simple-size-m", mode[4:]]
+    use_pack = (args.pack_copy and mode.startswith("copy")) or mode in ("pack", "dynamic") or (args.pack_mtp and mode.startswith("mtp"))
     env = dict(os.environ, QROX_PACK=str(int(use_pack)), QROX_DYNAMIC=str(int(mode == "dynamic")))
     server = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
 
     def request(job):
-        body = dict(prompt=job["prompt"], temperature=0, seed=42, cache_prompt=False,
+        body = dict(prompt=job["prompt"], temperature=0, seed=42, cache_prompt=False, return_tokens=len(jobs)==1,
                     n_predict=args.limit if len(jobs)>1 else 128, ignore_eos=len(jobs)==1)
         req = Request(root+"/completion", json.dumps(body).encode(), {"Content-Type":"application/json"})
         with urlopen(req, timeout=3600) as res:
@@ -49,8 +53,10 @@ def measure(args, mode, jobs, log):
             raise RuntimeError("Truncated context or unexpected prompt cache hit")
         if len(jobs)>1:
             stats["correct"] = score(data["content"], job["expected"])
-        elif stats["predicted_n"] != 128:
+        elif stats["predicted_n"] != 128 or len(data["tokens"]) != 128:
             raise RuntimeError("Incomplete single generation")
+        else:
+            stats["token_hash"] = hashlib.sha256(json.dumps(data["tokens"]).encode()).hexdigest()
         return stats
 
     try:
@@ -78,7 +84,9 @@ def measure(args, mode, jobs, log):
         if mode.startswith("mtp") and not draft:
             raise RuntimeError("No draft tokens reported")
         generated = sum(r["predicted_n"] for r in rows)
-        return dict(mode=mode, parallel=len(jobs), seconds=elapsed,
+        longest = max(rows, key=lambda r:r["prompt_ms"]+r["predicted_ms"])
+        return dict(critical_prompt_ms=longest["prompt_ms"], critical_decode_ms=longest["predicted_ms"],
+                    mode=mode, parallel=len(jobs), seconds=elapsed,
                     input_tokens=sum(r["prompt_n"] for r in rows), output_tokens=generated,
                     end_to_end_tps=generated/elapsed, draft_tokens=draft, accepted_tokens=accepted,
                     single_tps=rows[0]["predicted_per_second"] if len(rows)==1 else None,
@@ -102,9 +110,17 @@ def select(results):
             if r["parallel"] == parallel:
                 grouped.setdefault(r["mode"], []).append(r)
         metric = "single_tps" if parallel == 1 else "seconds"
+        references = {r["timings"][0]["token_hash"] for r in grouped.get("base", [])} if parallel==1 else set()
+        def eligible(rows):
+            if parallel==6:
+                return all(r["correct"]==30 for r in rows)
+            return not references or (len(references)==1 and
+                all(r["timings"][0]["token_hash"] in references for r in rows))
         scores = {m: statistics.median(r[metric] for r in rows)
                   for m, rows in grouped.items()
-                  if parallel == 1 or all(r["correct"] == 30 for r in rows)}
+                  if eligible(rows)}
+        for m in grouped.keys()-scores.keys():
+            print(f"B={parallel} excluded={m} output check failed")
         if not scores:
             print("No eligible mode", parallel)
             continue
@@ -112,15 +128,18 @@ def select(results):
         print(f"B={parallel} best={best} {metric}={scores[best]:.3f}")
         if "base" in scores:
             factor = scores[best] / scores["base"]
-            print(f"vs base {(factor if parallel == 1 else 1/factor):.3f}x")
+            gain = factor if parallel == 1 else 1/factor
+            target = scores["base"] * (4 if parallel == 1 else 0.25)
+            print(f"vs base {gain:.3f}x target={target:.3f} remaining={max(1,4/gain):.3f}x")
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=["base","qrox","pack","dynamic","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=["base","qrox","pack","dynamic","copy4","copy8","copy16","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
+    p.add_argument("--pack-copy", action="store_true")
     p.add_argument("--pack-mtp", action="store_true")
     p.add_argument("--ctx", type=int, default=8192)
     p.add_argument("--limit", type=int, default=512)
@@ -137,7 +156,7 @@ def main():
         p.error("Check model and positive options")
     if len(set(args.modes)) != len(args.modes):
         p.error("Specify unique modes")
-    if {"pack","dynamic"}.intersection(args.modes) or args.pack_mtp:
+    if {"pack","dynamic"}.intersection(args.modes) or args.pack_mtp or args.pack_copy:
         cpu = Path("/proc/cpuinfo")
         if not cpu.exists() or "avx512_vnni" not in cpu.read_text().split():
             p.error("Pack requires Linux AVX-512 VNNI. Use --modes base qrox mtp2 mtp4 elsewhere.")
