@@ -28,10 +28,18 @@ inline void pack(Pair *dst, const block_q5_K *src, int rows, int nb) {
             const auto &x=src[(r+lane)*nb+i];
             std::memcpy(&p.meta[lane],&x,16);
             for (int j=0;j<4;++j) std::memcpy(p.low[j]+32*lane,x.qs+32*j,32);
+#if QROX_VNNI
+            auto bits=_mm256_loadu_si256((const __m256i*)x.qh);
+            for (int j=7;j>=0;--j) {
+                p.high[j]|=uint64_t(uint32_t(_mm256_movemask_epi8(bits)))<<(lane*32);
+                bits=_mm256_add_epi8(bits,bits);
+            }
+#else
             for (int b=0;b<32;++b) {
                 const uint64_t bit=uint64_t(1)<<(32*lane+b);
                 for (int j=0;j<8;++j) if ((x.qh[b]>>j)&1) p.high[j]|=bit;
             }
+#endif
         }
     }
 }

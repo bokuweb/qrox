@@ -18,7 +18,8 @@ if [[ ! -e "$fast/.git" ]]; then
 fi
 test "$(git -C "$fast" rev-parse HEAD)" = "$rev"
 # Upgrade the original generated worktree only if its diff is known verbatim.
-if [[ $(git -C "$fast" diff HEAD | git hash-object --stdin) == e6dfd75df52c6b60f97b6809aa4ced88150698d0 ]]; then
+old=$(git -C "$fast" diff HEAD | git hash-object --stdin)
+if [[ $old == e6dfd75df52c6b60f97b6809aa4ced88150698d0 || $old == e4fb78d55725c9834e8fb3e9b9e5ba68cba3754b ]]; then
     git -C "$fast" diff HEAD | git -C "$fast" apply --reverse
 fi
 if git -C "$fast" diff --quiet HEAD; then
@@ -40,6 +41,8 @@ build/packed
 build/verify
 if [[ -f /proc/cpuinfo ]] && grep -qw avx512_vnni /proc/cpuinfo; then
     QROX_PACK=1 build/verify
+else
+    QROX_PACK=test-scalar build/verify
 fi
 cmake -S "$base" -B build/base "${args[@]}"
 if [[ ${1:-} == --verify-only ]]; then
@@ -47,5 +50,5 @@ if [[ ${1:-} == --verify-only ]]; then
     exit 0
 fi
 for variant in qrox base; do
-    cmake --build "build/$variant" -j "${JOBS:-8}" --target llama-batched-bench llama-completion
+    cmake --build "build/$variant" -j "${JOBS:-8}" --target llama-batched-bench llama-completion llama-server
 done

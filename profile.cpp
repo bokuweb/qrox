@@ -28,7 +28,9 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
     }
     ggml_backend_buffer_t buf=nullptr;
     if(type==GGML_TYPE_Q5_K && getenv("PROFILE_PACK")) buf=install_pack(ctx,w);
-    for (int b : {1,6}) {
+    for (int b : {1,6,128}) {
+        if(b==128 && type!=GGML_TYPE_Q5_K) continue;
+        int iterations=b==128?std::max(3,reps/16):reps;
         auto *x = ggml_new_tensor_3d(ctx,GGML_TYPE_F32,k,k==512 ? 8 : 1,b);
         std::generate_n((float*)x->data,ggml_nelements(x),draw);
         auto *ids = ggml_new_tensor_2d(ctx,GGML_TYPE_I32,8,b);
@@ -42,7 +44,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         std::iota(order.begin(),order.end(),0);
         std::vector<double> us;
         uint64_t hash=1469598103934665603ULL;
-        for (int i=-8; i<reps; ++i) {
+        for (int i=b==128?-2:-8; i<iterations; ++i) {
             for (int t=0;t<b;++t) {
                 std::shuffle(order.begin(),order.end(),rng);
                 std::copy_n(order.begin(),8,(int32_t*)ids->data+8*t);

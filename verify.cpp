@@ -28,7 +28,7 @@ static void check(ggml_type type, int k, int rows, int streams) {
     std::vector<float> ref;
     ggml_backend_buffer_t buf=nullptr;
     for (int n : {9,1,2,4,6,8,9}) {
-        if(n==1 && type==GGML_TYPE_Q5_K && getenv("QROX_PACK")) buf=install_pack(ctx,w);
+        if(n==1 && type==GGML_TYPE_Q5_K && getenv("QROX_PACK") && strcmp(getenv("QROX_PACK"),"0")) buf=install_pack(ctx,w);
         auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, streams, n);
         memcpy(x->data, inputs.data(), ggml_nbytes(x));
         auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, n);
@@ -53,8 +53,44 @@ static void check(ggml_type type, int k, int rows, int streams) {
     if(buf) ggml_backend_buffer_free(buf);
     ggml_free(ctx);
 }
+static void fusion(int n) {
+    auto *ctx=ggml_init({384ULL<<20,nullptr,false});
+    auto *gate=ggml_new_tensor_3d(ctx,GGML_TYPE_Q4_K,2048,512,256);
+    auto *up=ggml_dup_tensor(ctx,gate);
+    auto *x=ggml_new_tensor_3d(ctx,GGML_TYPE_F32,2048,1,n);
+    auto *ids=ggml_new_tensor_2d(ctx,GGML_TYPE_I32,8,n);
+    std::mt19937 rng(18);
+    auto draw=[&]{return (int(rng()%2001)-1000)/4096.f;};
+    std::vector<float> data(2048*512);
+    for(auto *w:{gate,up}) for(int e=0;e<8;e++) {
+        std::generate(data.begin(),data.end(),draw);
+        ggml_quantize_chunk(w->type,data.data(),(char*)w->data+e*w->nb[2],0,512,2048,nullptr);
+    }
+    std::generate_n((float*)x->data,ggml_nelements(x),draw);
+    for(int i=0;i<8*n;i++) ((int*)ids->data)[i]=i==2?-1:(i+i/8)%8;
+    std::vector<float> expected;
+    for(bool preserve:{true,false}) {
+        auto *a=ggml_mul_mat_id(ctx,gate,x,ids);
+        auto *b=ggml_mul_mat_id(ctx,up,x,ids);
+        if(preserve) ggml_set_output(a);
+        auto *y=ggml_swiglu_split(ctx,a,b);
+        auto *g=ggml_new_graph(ctx);
+        ggml_build_forward_expand(g,y);
+        memset(a->data,0xff,ggml_nbytes(a));
+        if(ggml_graph_compute_with_ctx(ctx,g,7)!=GGML_STATUS_SUCCESS) std::abort();
+        auto *v=(float*)y->data;
+        if(preserve) expected.assign(v,v+ggml_nelements(y));
+        else {
+            if(!std::isnan(*(float*)a->data)) {fprintf(stderr,"Fusion skipped\n");std::abort();}
+            for(int i=0;i<ggml_nelements(y);++i) if(!(std::abs(v[i]-expected[i])<0.0001f)) std::abort();
+        }
+    }
+    printf("PASS fusion n=%d\n",n);
+    ggml_free(ctx);
+}
 int main() {
     ggml_cpu_init();
+    fusion(1); fusion(6);
     for (auto t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) check(t,2048,512,1);
     for (auto t : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) check(t,512,2048,8);
 }

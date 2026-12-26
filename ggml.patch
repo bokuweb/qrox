@@ -43,7 +43,7 @@ index a645f2b..9386c0f 100644
          // RMS_NORM + MUL fusion
          const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..17a770d 100644
+index 6624398..b67f00d 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -74,7 +74,7 @@ index 6624398..17a770d 100644
          const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
          const size_t nbw2 = nbw1*ne11;
          const size_t nbw3 = nbw2*ne12;
-@@ -4924,9 +4932,16 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +4932,17 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
@@ -84,7 +84,8 @@ index 6624398..17a770d 100644
  static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
 +    static const ggml::cpu::repack::qrox_traits packed;
 +    static const char *mode=std::getenv("QROX_PACK");
-+    if (mode && std::strcmp(mode,"1")==0 && QROX_VNNI && cur->type==GGML_TYPE_Q5_K &&
++    if (mode && ((QROX_VNNI && std::strcmp(mode,"1")==0) || std::strcmp(mode,"test-scalar")==0) &&
++        cur->type==GGML_TYPE_Q5_K &&
 +        cur->ne[2]==256 && cur->ne[3]==1 &&
 +        ((cur->ne[0]==2048 && (cur->ne[1]==512 || cur->ne[1]==1024)) ||
 +         (cur->ne[0]==512 && cur->ne[1]==2048))) return &packed;

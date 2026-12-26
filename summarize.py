@@ -20,10 +20,10 @@ for variant in ("base", "qrox"):
                 if checks.setdefault(key, row["checksum"]) != row["checksum"]:
                     raise SystemExit(f"Output mismatch {key}")
                 samples.setdefault((key, variant), []).append(float(row["median_us"]))
-if len(checks) != 10 or len(samples) != 20 or any(len(s) != 2 for s in samples.values()):
+if len(checks) not in (10,12) or len(samples) != 2*len(checks) or any(len(s) != 2 for s in samples.values()):
     raise SystemExit("Incomplete results")
 print("B type K baseline_us qrox_us speedup")
-for batch in (1, 6):
+for batch in sorted({key[2] for key in checks}):
     totals = [0., 0.]
     for key in sorted(checks):
         typ, k, b, _ = key
@@ -33,5 +33,5 @@ for batch in (1, 6):
         totals[0] += a * counts[typ, k]
         totals[1] += z * counts[typ, k]
         print(b, typ, k, f"{a:.1f} {z:.1f} {a/z:.3f}x")
-    print("Weighted sum (ms)", *(round(t/1000, 2) for t in totals),
+    print("Q5_K only (ms)" if batch==128 else "Weighted sum (ms)", *(round(t/1000, 2) for t in totals),
           f"{totals[0]/totals[1]:.3f}x")
