@@ -1,5 +1,5 @@
 // Group routed inputs by expert. Each worker owns an even, disjoint range
-// of rows and reuses each packed pair for up to four tokens.
+// of rows and reuses each packed pair for up to eight tokens.
 class qrox_traits final : public tensor_traits_base {
     static int native_mode(const ggml_tensor *w) {
         auto read=[](const char *key) {
@@ -54,6 +54,14 @@ class qrox_traits final : public tensor_traits_base {
         auto *start=(int32_t*)(q+ggml_nelements(x)/256);
         auto *slots=start+257;
         auto *groups=slots+ggml_nelements(ids);
+        // Combine more requests for the same expert during prefill only.
+        static const int prefill_width=[] {
+            const char *v=std::getenv("QROX_EXPERT_WIDTH");
+            if(v && !std::strcmp(v,"8")) return 8;
+            if(v && !std::strcmp(v,"6")) return 6;
+            return 4;
+        }();
+        const int width=ids->ne[1]>8 ? prefill_width : 4;
         auto output=[&](int s) {return (float*)((char*)op->data+(s/used)*op->nb[2]+(s%used)*op->nb[1]);};
         auto expert=[&](int s) {
             int32_t id;
@@ -80,7 +88,7 @@ class qrox_traits final : public tensor_traits_base {
             if(dynamic_rows(op)) {
                 int count=0;
                 for(int e=0;e<256;++e)
-                    for(int i=start[e];i<start[e+1];i+=4) groups[++count]=i;
+                    for(int i=start[e];i<start[e+1];i+=width) groups[++count]=i;
                 groups[0]=count;
                 ggml_threadpool_chunk_set(params->threadpool,nth);
             }
@@ -90,9 +98,9 @@ class qrox_traits final : public tensor_traits_base {
             quant((float*)((char*)x->data+(i/streams)*x->nb[2]+(i%streams)*x->nb[1]),q+i*nb,k);
         ggml_barrier(params->threadpool);
         auto project=[&](int e,int i,int lo,int hi) {
-            int n=std::min(4,start[e+1]-i);
-            const block_q8_K *ys[4];
-            float *outs[4];
+            int n=std::min(width,start[e+1]-i);
+            const block_q8_K *ys[8];
+            float *outs[8];
             for(int j=0;j<n;++j) {
                 int s=slots[i+j];
                 ys[j]=q+((s/used)*streams+(s%used)%streams)*nb;
@@ -111,6 +119,10 @@ class qrox_traits final : public tensor_traits_base {
                         case 2:qrox::native_dot<2>(p,nb,ys,outs,r);break;
                         case 3:qrox::native_dot<3>(p,nb,ys,outs,r);break;
                         case 4:qrox::native_dot<4>(p,nb,ys,outs,r);break;
+                        case 5:qrox::native_dot<5>(p,nb,ys,outs,r);break;
+                        case 6:qrox::native_dot<6>(p,nb,ys,outs,r);break;
+                        case 7:qrox::native_dot<7>(p,nb,ys,outs,r);break;
+                        case 8:qrox::native_dot<8>(p,nb,ys,outs,r);break;
                     }
                 }
             };
@@ -127,6 +139,10 @@ class qrox_traits final : public tensor_traits_base {
                         case 2:qrox::dot<2>(p,nb,ys,outs,r);break;
                         case 3:qrox::dot<3>(p,nb,ys,outs,r);break;
                         case 4:qrox::dot<4>(p,nb,ys,outs,r);break;
+                        case 5:qrox::dot<5>(p,nb,ys,outs,r);break;
+                        case 6:qrox::dot<6>(p,nb,ys,outs,r);break;
+                        case 7:qrox::dot<7>(p,nb,ys,outs,r);break;
+                        case 8:qrox::dot<8>(p,nb,ys,outs,r);break;
                     }
                 }
             };
@@ -146,7 +162,7 @@ class qrox_traits final : public tensor_traits_base {
             }
         } else {
             int group=0;
-            for(int e=0;e<256;++e) for(int i=start[e];i<start[e+1];i+=4,++group) {
+            for(int e=0;e<256;++e) for(int i=start[e];i<start[e+1];i+=width,++group) {
                 int worker=(ith+group)%nth;
                 int lo=16*((rows/16)*worker/nth), hi=16*((rows/16)*(worker+1)/nth);
                 if(lo!=hi) project(e,i,lo,hi);

@@ -34,7 +34,7 @@ q6_counts = {("q6_K",2048):48, ("q5_K",2048):32, ("q6_K",512):40}
 decode = {(t,k,b) for t,k in counts for b in (1,6)}
 prefill = {(t,k,128) for t,k in counts}
 legacy = {shape for shape in prefill if shape[0]=="q5_K"}
-if (shapes not in (decode, decode|legacy, decode|prefill)
+if (shapes not in (decode, decode|legacy, decode|prefill, prefill|{(t,k,512) for t,k in counts})
     or len({key[3] for key in checks}) != 1
     or len(samples) != 2*len(checks) or any(len(s) != 2 for s in samples.values())):
     raise SystemExit("Incomplete results")

@@ -1,0 +1,37 @@
+name: Expert prefill
+on:
+  workflow_dispatch:
+    inputs:
+      epyc_only:
+        description: Skip non-EPYC runners
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check CPU
+        id: cpu
+        run: |
+          lscpu | grep '^Model name'
+          if [[ "${{ inputs.epyc_only }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+            echo "::notice::Skipping non-EPYC runner"
+          elif grep -qw avx512_vnni /proc/cpuinfo; then
+            echo "vnni=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Compare widths
+        if: steps.cpu.outputs.vnni == 'yes'
+        run: |
+          ./build.sh --verify-only
+          export QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1 QROX_PACK=1 QROX_NATIVE5=stock QROX_NATIVE6_GATE=stock
+          for width in 6 8; do
+            QROX_EXPERT_WIDTH=$width build/verify
+            QROX_DYNAMIC=1 QROX_EXPERT_WIDTH=$width build/verify
+            QROX_COMPARE_WIDTH=$width ./profile.sh 2 80
+          done
