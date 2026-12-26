@@ -413,3 +413,54 @@ for contiguous in 0 1; do
     --modes base singleton4 --with-body --threads 32 --runs 3 --out build/q4-rows-$contiguous
 done
 ```
+
+### 長文入力時の Expert 重みの共有
+
+`--expert-width auto` は同じ Expert を選んだトークンをまとめ、重みの展開と読み出しを共有する。Q4_K は 6 件、IQ4_XS と Q5_K は 8 件、Q6_K は gate/up が 4 件、down が 6 件。再配置した Expert 経路で有効。グラフに入るトークン数が 8 以下なら従来の幅 4 を使い、単独生成と 6 件の同時デコードには適用しない。重みの格納サイズは同じ。固定の 4、6、8 も指定できる。既定は 4。
+
+[EPYC 9V74 の固定幅比較](profiles/width-51964492682.txt) では、512 トークンで幅 4 から 8 にすると Q5_K down は 1.095 倍、Q6_K gate/up は 0.902 倍。形式ごとに幅を選ぶ根拠とした。2 スレッドでランダムに選んだ Expert を使う合成測定。各試行の全出力のチェックサムが幅 4 と一致することを確認する。
+
+[実モデルで観測したルーティング](profiles/m1-qwen4/routes.txt) は M1 Pro の UD-Q4_K_M、合成台帳 1 件。最後の層は出力位置に絞られるため集計対象外。各層の down で選択回数を Expert 別に数え、幅で割って個別に切り上げてから合計した。
+
+| 入力トークン | 層数 | 幅 4 | 幅 6 | 幅 8 |
+|---|---:|---:|---:|---:|
+| 512 | 39 | 42,807 | 29,891 | 23,494 |
+| 329 | 39 | 27,958 | 19,772 | 15,684 |
+
+この回数は論理的な行列の走査数。キャッシュを考慮した DRAM 読み出し量や速度は表さない。以下で集計元のログを再生成できる。
+
+```sh
+python3 -c "from smoke_cases import document; print(document(0)['prompt'],end='')" > build/routes.txt
+QROX_ROUTES=1 build/qrox/bin/llama-completion -m "$model4" -t 6 -tb 6 -c 2048 \
+  -b 512 -ub 512 -ngl 0 --no-repack --no-warmup -f build/routes.txt -n 1 --temp 0 2>build/routes.log
+grep '^QROX_ROUTES ' build/routes.log
+```
+
+EPYC での比較例。最初の 2 コマンドは合成測定、最後は実モデルを使う。
+
+```sh
+(
+  export QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1 QROX_PACK=1 QROX_NATIVE5=stock QROX_NATIVE6_GATE=stock
+  QROX_COMPARE_WIDTH=auto ./profile.sh 2 80
+  QROX_EXPERT_WIDTH=auto PROFILE_PREFILL=1 PROFILE_Q6=1 ./profile.sh 2 80
+)
+QROX_CONTIGUOUS=1 python3 workload.py "$model4" cases.json --modes base singleton4 \
+  --with-body --expert-width auto --threads 32 --ubatch 512 --runs 3 --out build/auto-width
+```
+
+`--expert-width hybrid` は auto から 2 点変更する。Q6_K は全投影で幅 4 を使う。Q5_K は元の配置を保った重み、静的な行分割、タイル演算対応 CPU の組み合わせで、同じ Expert に 12 件以上集まった場合に ggml のタイル演算を使う。それ以外の Q5_K は幅 8 の経路に戻る。試す場合は上の例で `--expert-width auto` を `--expert-width hybrid` に変更する。`--modes hybrid` は別の設定で、デコードの行分割を切り替える。
+
+タイル用作業領域の追加要求は 512 KiB × スレッド数 + 64 バイトと、選択先の記録に 8 バイト × 8 Expert × 入力トークン数。32 スレッド、512 トークンなら約 16.03 MiB。計算グラフ内で再利用されるため実測 RSS 増分とは異なる。
+
+[EPYC 9V45 での auto](profiles/width-51965026103.txt) は 128 / 512 トークンで、幅 4 に対し UD-Q4_K_M が 1.056 / 1.059 倍、UD-Q6_K が 0.998 / 0.990 倍。標準 ggml に対してはそれぞれ 2.420 / 0.899 倍、2.366 / 1.239 倍。512 トークンでは標準 ggml が同じ Expert に集まった入力をタイル演算で処理でき、特に IQ4_XS と Q5_K で優位だった。
+
+[EPYC 9V74 での比較](profiles/width-51965850313.txt) は 2 スレッドの合成 Expert 演算。各形式の中央値をモデル内のテンソル数で加重し、同じ設定で測った標準 ggml の時間を qrox の時間で割った。ルーティングのログ出力あり。実モデルの入力時間や生成速度を示す値ではない。
+
+| Expert 構成 | 入力 | auto | hybrid |
+|---|---:|---:|---:|
+| UD-Q4_K_M | 128 | 1.854 倍 | 1.855 倍 |
+| UD-Q4_K_M | 512 | 0.795 倍 | 0.894 倍 |
+| UD-Q6_K | 128 | 2.022 倍 | 2.007 倍 |
+| UD-Q6_K | 512 | 1.326 倍 | 1.415 倍 |
+
+512 トークンで Q5_K down は 0.749 倍から 0.993 倍、gate/up は 0.800 倍から 1.060 倍に改善。hybrid でも IQ4_XS が 0.646 倍、Q4_K が 0.829 倍で、UD-Q4_K_M 全体の Expert 時間は標準を上回る。標準 ggml の出力との要素ごとの最大絶対誤差は両設定を通じて 2.29 × 10⁻⁵ 以内。実モデルの抽出精度はこの比較では検証していない。

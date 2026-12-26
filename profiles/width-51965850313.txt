@@ -1,0 +1,64 @@
+https://github.com/bokuweb/qrox/actions/runs/51965850313
+7f085a0
+2 threads, synthetic Expert graphs
+Model name:                              AMD EPYC 9V74 80-Core Processor
+Comparing auto to stock ggml
+128 iq4_xs 2048 22826.5 13474.3 1.694x
+128 q4_K 2048 17284.9 10858.6 1.592x
+128 q5_K 512 32362.9 15057.9 2.149x
+128 q5_K 2048 22703.9 12357.4 1.837x
+128 q6_K 512 29709.1 13858.8 2.144x
+128 q6_K 2048 19076.1 9374.9 2.035x
+Weighted sum (ms) 2831.45 1527.24 1.854x
+UD-Q6_K weighted (ms) 2830.54 1399.79 2.022x
+512 iq4_xs 2048 32685.7 50477.8 0.648x
+512 q4_K 2048 33543.4 40970.4 0.819x
+512 q5_K 512 40901.7 54585.1 0.749x
+512 q5_K 2048 36433.1 45529.5 0.800x
+512 q6_K 512 52893.3 43200.0 1.224x
+512 q6_K 2048 63907.3 33404.2 1.913x
+Weighted sum (ms) 4447.98 5595.02 0.795x
+UD-Q6_K weighted (ms) 6349.14 4788.34 1.326x
+iq4_xs K=2048 B=128 max_abs=1.14441e-05
+iq4_xs K=2048 B=512 max_abs=1.14441e-05
+q4_K K=2048 B=128 max_abs=1.90735e-05
+q4_K K=2048 B=512 max_abs=2.28882e-05
+q5_K K=2048 B=128 max_abs=1.71661e-05
+q5_K K=2048 B=512 max_abs=2.28882e-05
+q5_K K=512 B=128 max_abs=9.05991e-06
+q5_K K=512 B=512 max_abs=1.04904e-05
+q6_K K=2048 B=128 max_abs=1.33514e-05
+q6_K K=2048 B=512 max_abs=1.52588e-05
+q6_K K=512 B=128 max_abs=5.72205e-06
+q6_K K=512 B=512 max_abs=7.98702e-06
+Comparing hybrid to stock ggml
+128 iq4_xs 2048 22677.5 13477.5 1.683x
+128 q4_K 2048 17345.8 10835.6 1.601x
+128 q5_K 512 32342.7 15011.1 2.155x
+128 q5_K 2048 22701.1 12350.9 1.838x
+128 q6_K 512 29745.4 14133.1 2.105x
+128 q6_K 2048 19119.2 9409.2 2.032x
+Weighted sum (ms) 2831.58 1526.78 1.855x
+UD-Q6_K weighted (ms) 2833.97 1412.2 2.007x
+512 iq4_xs 2048 32608.5 50475.6 0.646x
+512 q4_K 2048 33373.3 40248.3 0.829x
+512 q5_K 512 41138.0 41433.2 0.993x
+512 q5_K 2048 36552.6 34484.7 1.060x
+512 q6_K 512 53187.0 45347.4 1.173x
+512 q6_K 2048 64558.1 33361.4 1.935x
+Weighted sum (ms) 4450.41 4979.92 0.894x
+UD-Q6_K weighted (ms) 6395.95 4518.75 1.415x
+iq4_xs K=2048 B=128 max_abs=1.14441e-05
+iq4_xs K=2048 B=512 max_abs=1.14441e-05
+q4_K K=2048 B=128 max_abs=1.90735e-05
+q4_K K=2048 B=512 max_abs=2.28882e-05
+q5_K K=2048 B=128 max_abs=1.71661e-05
+q5_K K=2048 B=512 max_abs=2.0504e-05
+q5_K K=512 B=128 max_abs=9.05991e-06
+q5_K K=512 B=512 max_abs=9.53674e-06
+q6_K K=2048 B=128 max_abs=1.33514e-05
+q6_K K=2048 B=512 max_abs=1.52588e-05
+q6_K K=512 B=128 max_abs=5.72205e-06
+q6_K K=512 B=512 max_abs=7.98702e-06
+QROX_TILED K=2048 tokens=512 experts=230
+QROX_TILED K=2048 tokens=512 experts=212
