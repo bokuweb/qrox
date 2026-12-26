@@ -12,6 +12,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Ranking tests
+        run: python3 -m unittest test_workload
       - name: CPU features
         run: |
           lscpu | grep -E '^Model name|^CPU\(s\)'
