@@ -365,7 +365,7 @@ index 6624398..35c04f9 100644
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
 diff --git a/ggml/src/ggml-cpu/tiled/tiled.cpp b/ggml/src/ggml-cpu/tiled/tiled.cpp
-index 16465ac..00e2a17 100644
+index 16465ac..f9a89e4 100644
 --- a/ggml/src/ggml-cpu/tiled/tiled.cpp
 +++ b/ggml/src/ggml-cpu/tiled/tiled.cpp
 @@ -720,6 +720,7 @@ static void tiled_store_window(const float * buf, int n_src0, int n_src1, int bu
@@ -380,7 +380,7 @@ index 16465ac..00e2a17 100644
  
      const size_t src0_bs = ggml_type_size(src0->type);
      const int64_t src0_stride = src0->nb[1] / src0_bs;
-+    const size_t slab_bytes = (std::is_same_v<B,qrox::Pair4> || std::is_same_v<B,qrox::PairIQ>) ? 2*src0_bs : src0_bs;
++    const size_t slab_bytes = (std::is_same_v<B,qrox::Pair4> || std::is_same_v<B,qrox::PairIQ> || std::is_same_v<B,qrox::Pair6>) ? 2*src0_bs : src0_bs;
  
      // the window is at most TILED_MMID_GROUP x TILED_TILE_K, so zero only that region of acc
      for (int64_t i = 0; i < n_src0; i++) {
@@ -402,7 +402,7 @@ index 16465ac..00e2a17 100644
              tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
              tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kblk, 1);
              // 16x16 microtiles sweeping the window; repack each src1 band just-in-time
-@@ -1247,3 +1249,14 @@ bool ggml_compute_forward_mul_mat_id_tiled(
+@@ -1247,3 +1249,16 @@ bool ggml_compute_forward_mul_mat_id_tiled(
      }
      return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, scratch);
  }
@@ -412,6 +412,8 @@ index 16465ac..00e2a17 100644
 +    if(params->use_ref || !ggml_tiled_supported(dst) || !ggml_tiled_min_batch(count)) return false;
 +    if(dst->src[0]->type==GGML_TYPE_Q4_K)
 +        ggml_compute_forward_mul_mat_id_tiled_one_expert<qrox::Pair4,32,true,0,false>(params,dst,e,count,ids,scratch);
++    else if(dst->src[0]->type==GGML_TYPE_Q6_K)
++        ggml_compute_forward_mul_mat_id_tiled_one_expert<qrox::Pair6,16,false,32,true>(params,dst,e,count,ids,scratch);
 +    else if(dst->src[0]->type==GGML_TYPE_IQ4_XS)
 +        ggml_compute_forward_mul_mat_id_tiled_one_expert<qrox::PairIQ,32,false,128,false>(params,dst,e,count,ids,scratch);
 +    else return false;

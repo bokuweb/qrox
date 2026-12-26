@@ -52,16 +52,20 @@ class qrox_traits final : public tensor_traits_base {
     static size_t tiled_size(int nth,const ggml_tensor *op) {
         static const bool hybrid=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
-            return v && (!std::strcmp(v,"hybrid") || !std::strcmp(v,"pairs"));
+            return v && (!std::strcmp(v,"hybrid") || !std::strcmp(v,"pairs") || !std::strcmp(v,"tiles6"));
         }();
         static const bool pairs=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
             return v && !std::strcmp(v,"pairs");
         }();
+        static const bool tiles6=[] {
+            const char *v=std::getenv("QROX_EXPERT_WIDTH");
+            return v && !std::strcmp(v,"tiles6");
+        }();
         auto type=op->src[0]->type;
         const bool paired=pairs && (type==GGML_TYPE_IQ4_XS || type==GGML_TYPE_Q4_K);
         if(!hybrid || op->src[2]->ne[1]<=8 || dynamic_rows(op) ||
-           type==GGML_TYPE_Q6_K || (!paired && !native_mode(op->src[0]))) return 0;
+           (type==GGML_TYPE_Q6_K ? !tiles6 : (!paired && !native_mode(op->src[0])))) return 0;
         TileView view(op);
         return ggml_tiled_wdata_size(nth,&view.dst);
     }
@@ -93,7 +97,7 @@ class qrox_traits final : public tensor_traits_base {
         // Combine more requests for the same expert during prefill only.
         static const int prefill_width=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
-            if(v && (!std::strcmp(v,"hybrid") || !std::strcmp(v,"pairs"))) return -1;
+            if(v && (!std::strcmp(v,"hybrid") || !std::strcmp(v,"pairs") || !std::strcmp(v,"tiles6"))) return -1;
             if(v && !std::strcmp(v,"auto")) return 0;
             if(v && !std::strcmp(v,"8")) return 8;
             if(v && !std::strcmp(v,"6")) return 6;

@@ -88,3 +88,31 @@ static void tiled_unpack_src0(const qrox::PairIQ *p,int64_t stride,int rows,tile
 static void tiled_unpack_src0(const qrox::Pair4 *p,int64_t stride,int rows,tiled_tile_src0 *tile,int slabs) {
     qrox_unpack_pairs(p,stride,rows,tile,slabs);
 }
+
+// Deinterleave only the active tile. The VNNI microkernel consumes unsigned
+// 6-bit codes and corrects their bias of 32 using the Q8_K activation sums.
+static void tiled_unpack_src0(const qrox::Pair6 *pairs, int64_t stride, int rows,
+                              tiled_tile_src0 *tile, int slabs) {
+    GGML_ASSERT(rows%2==0 && rows<=TILED_TILE_ROWS);
+    for(int r=0;r<rows;++r) for(int s=0;s<slabs;++s) {
+        const auto &p=pairs[(r/2)*stride+s];
+        const int lane=r%2, off=r*slabs+s;
+        tile->d[s*TILED_MICRO+r]=ggml_fp16_to_fp32(p.d[lane]);
+        const int8_t *scale=p.scales+16*lane;
+#if defined(__AVX512BW__)
+        _mm512_storeu_si512(tile->scales+16*off,_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)scale)));
+#else
+        for(int i=0;i<16;++i) tile->scales[16*off+i]=scale[i];
+#endif
+        for(int half=0;half<2;++half) {
+            uint8_t *out=tile->q+256*off+128*half;
+            const uint8_t *high=p.high[half]+32*lane;
+            tiled_unpk_nib4(p.low[2*half]+32*lane,out,out+64);
+            tiled_unpk_nib4(p.low[2*half+1]+32*lane,out+32,out+96);
+            tiled_unpk_or<0,4,3>(out,high);
+            tiled_unpk_or<2,4,3>(out+32,high);
+            tiled_unpk_or<4,4,3>(out+64,high);
+            tiled_unpk_or<6,4,3>(out+96,high);
+        }
+    }
+}

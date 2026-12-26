@@ -2,12 +2,6 @@
 #include "q5.hpp"
 
 namespace qrox {
-// Two rows share each activation vector. Keep both high bits compressed.
-struct Pair6 {
-    uint8_t low[4][64], high[2][64];
-    int8_t scales[32];
-    uint16_t d[2];
-};
 static_assert(sizeof(Pair6)==2*sizeof(block_q6_K));
 inline void pack(Pair6 *dst,const block_q6_K *src,int rows,int nb) {
     for(int r=0;r<rows;r+=2) for(int i=0;i<nb;++i) {

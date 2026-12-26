@@ -12,6 +12,12 @@ struct Pair {
     } meta[2];
 };
 static_assert(sizeof(Pair)==352, "same footprint as GGUF");
+// Two rows share each activation vector. Keep both high bits compressed.
+struct Pair6 {
+    uint8_t low[4][64], high[2][64];
+    int8_t scales[32];
+    uint16_t d[2];
+};
 struct Pair4 {
     uint8_t low[4][64];
     Pair::Meta meta[2];

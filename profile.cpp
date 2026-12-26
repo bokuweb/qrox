@@ -43,8 +43,10 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         auto plan = ggml_graph_plan(g,threads,pool);
         std::vector<uint8_t> work(plan.work_size);
         plan.work_data=work.data();
-        std::vector<int> order(256);
+        const bool concentrated=b>=128 && getenv("PROFILE_CONCENTRATED");
+        std::vector<int> order(concentrated ? 128 : 256);
         std::iota(order.begin(),order.end(),0);
+        if(concentrated) for(int &id : order) id*=2;
         std::vector<double> us;
         const char *directory=getenv("PROFILE_REFERENCE");
         bool write=getenv("PROFILE_WRITE")!=nullptr;
