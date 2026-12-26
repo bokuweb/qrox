@@ -50,7 +50,7 @@ class qrox_dense final : public tensor_traits_base {
         fprintf(stderr,"QROX_PACKED_Q8 %s\n",w->name);
         return 0;
     }
-    template<int N, bool split=false,bool panel=false,int B> static void project(const Tile<B> *w,const Input *x,int nb,float *y,size_t stride,int start=0,int end=0) {
+    template<int N, bool split=false,bool panel=false,int ahead=0,int B> static void project(const Tile<B> *w,const Input *x,int nb,float *y,size_t stride,int start=0,int end=0) {
         if constexpr (!panel) {
             start=0;
             end=nb;
@@ -60,6 +60,15 @@ class qrox_dense final : public tensor_traits_base {
         __m512 sums[N];
         for(int t=0;t<N;++t) sums[t]=start ? _mm512_loadu_ps(y+t*stride) : _mm512_setzero_ps();
         for(int base=start;base<end;base+=B,++w) {
+            // Hint one future weight block per current block. Never cross a
+            // row tile, even on the short HC matrices or a worker boundary.
+            if constexpr(ahead>0) {
+                static_assert(ahead%B==0 && N==1);
+                if(base+ahead<end) {
+                    const auto *p=reinterpret_cast<const char *>(w+ahead/B);
+                    for(int j=0;j<B*8;j+=2) _mm_prefetch(p+64*j,_MM_HINT_T0);
+                }
+            }
             // Keep block offsets constant in the inner dot products.
             #if defined(__clang__)
             #pragma clang loop unroll(full)
@@ -242,6 +251,11 @@ class qrox_dense final : public tensor_traits_base {
             const char *v=std::getenv("QROX_SPLIT");
             return v && std::strcmp(v,"1")==0;
         }();
+        static const int ahead=[] {
+            const char *v=std::getenv("QROX_Q8_PREFETCH");
+            if(v && !std::strcmp(v,"4")) return 4;
+            return v && !std::strcmp(v,"8") ? 8 : 0;
+        }();
         static const bool verify_split=[] {
             const char *v=std::getenv("QROX_Q8_VERIFY_SPLIT");
             return v && !std::strcmp(v,"1");
@@ -286,6 +300,8 @@ class qrox_dense final : public tensor_traits_base {
                 switch(std::min(width,n-col)) {
                     case 1:
                         if(split) project<1,true>(a,in,nb,out,rows);
+                        else if(ahead==4 && n==1) project<1,false,false,4>(a,in,nb,out,rows);
+                        else if(ahead==8 && n==1) project<1,false,false,8>(a,in,nb,out,rows);
                         else project<1>(a,in,nb,out,rows);
                         break;
                     case 2:
