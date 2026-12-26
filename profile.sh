@@ -20,7 +20,7 @@ fi
 if [[ $compare == 1 ]]; then
     export QROX_PACK=${QROX_PACK:-1}
     if [[ ${QROX_COMPARE_FACTORS:-0} == 1 ]]; then
-        echo "base = vector correction, qrox = paired factors and reduction"
+        echo "base = existing factors, qrox = paired factors and reduction (PROFILE_Q6=${PROFILE_Q6:-0})"
     elif [[ ${QROX_COMPARE_REUSE:-0} == 1 ]]; then
         echo "base = rotated rows, qrox = reused row strips"
     elif [[ ${QROX_COMPARE_BIAS:-0} == 1 ]]; then
@@ -46,8 +46,11 @@ for v in base qrox qrox base; do
     if [[ $i == 1 ]]; then export PROFILE_WRITE=1; else unset PROFILE_WRITE; fi
     if [[ $v == qrox && ${QROX_PACK:-0} == 1 ]]; then export PROFILE_PACK=1; else unset PROFILE_PACK; fi
     if [[ ${QROX_COMPARE_FACTORS:-0} == 1 ]]; then
-        export PROFILE_PACK=1 QROX_VECTOR_BIAS=1 QROX_PAIR_FACTORS=0
-        if [[ $v == qrox ]]; then export QROX_PAIR_FACTORS=1; fi
+        export PROFILE_PACK=1 QROX_VECTOR_BIAS=1 QROX_PAIR_FACTORS=0 QROX_Q6_FACTORS=0
+        if [[ $v == qrox ]]; then
+            if [[ ${PROFILE_Q6:-0} == 1 ]]; then export QROX_Q6_FACTORS=1
+            else export QROX_PAIR_FACTORS=1; fi
+        fi
     elif [[ ${QROX_COMPARE_REUSE:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_REUSE_ROWS=0 QROX_DYNAMIC=0
         if [[ $v == qrox ]]; then export QROX_REUSE_ROWS=${QROX_REUSE_MODE:-1}; fi

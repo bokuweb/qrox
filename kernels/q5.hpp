@@ -85,6 +85,14 @@ template<class P> inline void reference(const P *p,int nb,const block_q8_K *y,fl
     }
 }
 #if QROX_VNNI
+inline __m128 reduce_pair(__m512 v) {
+    // Match reduce8 exactly: add lanes four apart, then two, then one.
+    v=_mm512_add_ps(_mm512_shuffle_f32x4(v,v,0xb1),v);
+    auto a=_mm512_castps512_ps128(v), b=_mm512_extractf32x4_ps(v,2);
+    auto pair=_mm_add_ps(_mm_shuffle_ps(a,b,0x44),_mm_shuffle_ps(a,b,0xee));
+    auto even=_mm_shuffle_ps(pair,pair,0x88), odd=_mm_shuffle_ps(pair,pair,0xdd);
+    return _mm_add_ps(even,odd);
+}
 inline __m128i bias_pair(__m512i mins,const block_q8_K &y) {
     auto bsums=_mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*)y.bsums));
     auto prod=_mm512_madd_epi16(mins,bsums);
@@ -159,13 +167,7 @@ template<int N,bool VectorBias,bool Factors=false,class P> inline void dot_pair(
     }
     for (int t=0;t<N;++t) {
         if constexpr(Factors) {
-            // Match reduce8 exactly: add lanes four apart, then two, then one.
-            auto v=sums[t];
-            v=_mm512_add_ps(_mm512_shuffle_f32x4(v,v,0xb1),v);
-            auto a=_mm512_castps512_ps128(v), b=_mm512_extractf32x4_ps(v,2);
-            auto pair=_mm_add_ps(_mm_shuffle_ps(a,b,0x44),_mm_shuffle_ps(a,b,0xee));
-            auto even=_mm_shuffle_ps(pair,pair,0x88), odd=_mm_shuffle_ps(pair,pair,0xdd);
-            _mm_storel_epi64((__m128i*)(outs[t]+row),_mm_castps_si128(_mm_add_ps(_mm_add_ps(even,odd),paired[t])));
+            _mm_storel_epi64((__m128i*)(outs[t]+row),_mm_castps_si128(_mm_add_ps(reduce_pair(sums[t]),paired[t])));
             continue;
         }
         alignas(64) float v[16];

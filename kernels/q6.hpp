@@ -16,7 +16,7 @@ inline void pack(Pair6 *dst,const block_q6_K *src,int rows,int nb) {
     }
 }
 
-template<int N> inline void dot(const Pair6 *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+template<int N,bool Factors> inline void dot6(const Pair6 *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
 #if QROX_VNNI
     __m512 sums[N];
     for(int t=0;t<N;++t) sums[t]=_mm512_setzero_ps();
@@ -24,6 +24,8 @@ template<int N> inline void dot(const Pair6 *p,int nb,const block_q8_K *const *y
     const auto idx=_mm512_set_epi32(17,17,17,17,16,16,16,16,1,1,1,1,0,0,0,0);
     for(int i=0;i<nb;++i) {
         const auto &b=p[i];
+        __m128 header;
+        if constexpr(Factors) header=_mm_cvtph_ps(_mm_loadu_si32(b.d));
         const auto scales=_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)b.scales));
         __m512i acc[N];
         for(int t=0;t<N;++t) {
@@ -53,11 +55,19 @@ template<int N> inline void dot(const Pair6 *p,int nb,const block_q8_K *const *y
         }
         for(int t=0;t<N;++t) {
             float d=ys[t][i].d;
-            auto factor=_mm512_mask_blend_ps(0xff00,_mm512_set1_ps(fp32(b.d[0])*d),_mm512_set1_ps(fp32(b.d[1])*d));
+            __m512 factor;
+            if constexpr(Factors) {
+                const auto scaled=_mm_mul_ps(header,_mm_set1_ps(d));
+                factor=_mm512_permutexvar_ps(_mm512_maskz_set1_epi32(0xff00,1),_mm512_castps128_ps512(scaled));
+            } else factor=_mm512_mask_blend_ps(0xff00,_mm512_set1_ps(fp32(b.d[0])*d),_mm512_set1_ps(fp32(b.d[1])*d));
             sums[t]=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[t]),sums[t]);
         }
     }
     for(int t=0;t<N;++t) {
+        if constexpr(Factors) {
+            _mm_storel_epi64((__m128i*)(outs[t]+row),_mm_castps_si128(reduce_pair(sums[t])));
+            continue;
+        }
         alignas(64) float v[16];
         _mm512_store_ps(v,sums[t]);
         for(int l=0;l<2;++l) outs[t][row+l]=reduce8(v+8*l);
@@ -78,6 +88,17 @@ template<int N> inline void dot(const Pair6 *p,int nb,const block_q8_K *const *y
         outs[t][row+l]=sum;
     }
 #endif
+}
+
+template<int N> inline void dot(const Pair6 *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+#if QROX_VNNI
+    static const bool factors=[] {
+        const auto *v=std::getenv("QROX_Q6_FACTORS");
+        return v && !std::strcmp(v,"1");
+    }();
+    if(factors) return dot6<N,true>(p,nb,ys,outs,row);
+#endif
+    dot6<N,false>(p,nb,ys,outs,row);
 }
 }
 
