@@ -261,7 +261,7 @@ index a645f2b..89ba751 100644
  #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
      ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..9930872 100644
+index 6624398..35c04f9 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -271,17 +271,18 @@ index 6624398..9930872 100644
  #include "ggml-common.h"
  #include "ggml-backend-impl.h"
  
-@@ -17,6 +18,9 @@
+@@ -17,6 +18,10 @@
  #include <cstdio>  // for GGML_ASSERT
  
  #include "repack.h"
 +#include "kernels/q6.hpp"
++#include "kernels/iq4.hpp"
 +#include <algorithm>
 +#include <cstdlib>
  
  #if defined(__GNUC__)
  #pragma GCC diagnostic ignored "-Woverlength-strings"
-@@ -4812,6 +4816,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4812,6 +4817,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
          const int n_ids = ids->ne[0]; // n_expert_used
          const int n_as  = ne02;       // n_expert
  
@@ -292,7 +293,7 @@ index 6624398..9930872 100644
          const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
          const size_t nbw2 = nbw1*ne11;
          const size_t nbw3 = nbw2*ne12;
-@@ -4924,9 +4932,33 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +4933,35 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
@@ -312,12 +313,14 @@ index 6624398..9930872 100644
 +         cur->ne[0]==4096 || cur->ne[0]==8192)) return &dense;
 +    static const ggml::cpu::repack::qrox_traits packed;
 +    static const char *mode=std::getenv("QROX_PACK");
++    static const char *iq=std::getenv("QROX_IQ4");
 +    static const char *q6=std::getenv("QROX_Q6");
 +    static const bool only6=q6 && !std::strcmp(q6,"only");
 +    static const char *q4=std::getenv("QROX_Q4");
 +    static const bool only4=q4 && !std::strcmp(q4,"only");
 +    if (mode && ((QROX_VNNI && std::strcmp(mode,"1")==0) || std::strcmp(mode,"test-scalar")==0) &&
-+        ((cur->type==GGML_TYPE_Q6_K && (only6 || (q6 && !std::strcmp(q6,"1")))) ||
++        ((cur->type==GGML_TYPE_IQ4_XS && cur->ne[0]==2048 && iq && !std::strcmp(iq,"1")) ||
++         (cur->type==GGML_TYPE_Q6_K && (only6 || (q6 && !std::strcmp(q6,"1")))) ||
 +         (cur->type==GGML_TYPE_Q5_K && !only4 && !only6) ||
 +         (cur->type==GGML_TYPE_Q4_K && !only6 && cur->ne[0]==2048 && (only4 || (q4 && !std::strcmp(q4,"1"))))) &&
 +        cur->ne[2]==256 && cur->ne[3]==1 &&

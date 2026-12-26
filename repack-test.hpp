@@ -2,6 +2,10 @@
 #include <cstring>
 #include <cstdlib>
 static bool pack_type(enum ggml_type type) {
+    if(type==GGML_TYPE_IQ4_XS) {
+        const char *iq=std::getenv("QROX_IQ4");
+        return iq && !std::strcmp(iq,"1");
+    }
     const char *q6=std::getenv("QROX_Q6");
     if(q6 && !std::strcmp(q6,"only")) return type==GGML_TYPE_Q6_K;
     if(type==GGML_TYPE_Q6_K) return q6 && !std::strcmp(q6,"1");

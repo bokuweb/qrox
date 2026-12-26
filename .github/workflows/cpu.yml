@@ -32,7 +32,7 @@ jobs:
           fi
       - name: Mixed Expert formats
         run: |
-          export PROFILE_Q6=1 QROX_Q6=1
+          export PROFILE_Q6=1 QROX_Q6=1 QROX_IQ4=1
           if grep -qw avx512_vnni /proc/cpuinfo; then
             export QROX_PACK=1
             build/verify
