@@ -1,0 +1,56 @@
+https://github.com/bokuweb/qrox/actions/runs/51986203132
+5152e85 Q6, 2 threads, synthetic Expert graphs, random routing, previous vs paired scale factors
+Model name:                              Intel(R) Xeon(R) 6973P-C
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=6 max_abs=0
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=512 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=6 max_abs=0
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=512 max_abs=0
+B type K baseline_us qrox_us speedup
+1 iq4_xs 2048 336.7 343.2 0.981x
+1 q4_K 2048 231.4 227.6 1.017x
+1 q5_K 512 403.9 412.3 0.980x
+1 q5_K 2048 275.7 272.2 1.013x
+1 q6_K 512 483.7 446.2 1.084x
+1 q6_K 2048 310.7 314.2 0.989x
+Weighted sum (ms) 37.7 37.54 1.004x
+UD-Q6_K weighted (ms) 43.08 41.64 1.035x
+6 iq4_xs 2048 1329.0 1326.6 1.002x
+6 q4_K 2048 975.2 1000.9 0.974x
+6 q5_K 512 1463.6 1462.8 1.001x
+6 q5_K 2048 1350.9 1339.0 1.009x
+6 q6_K 512 1767.2 1728.7 1.022x
+6 q6_K 2048 1639.6 1662.8 0.986x
+Weighted sum (ms) 150.66 151.33 0.996x
+UD-Q6_K weighted (ms) 192.62 191.81 1.004x
+128 iq4_xs 2048 21060.8 21379.8 0.985x
+128 q4_K 2048 10828.4 10881.9 0.995x
+128 q5_K 512 15006.5 14841.5 1.011x
+128 q5_K 2048 13209.5 14450.3 0.914x
+128 q6_K 512 16238.0 15671.6 1.036x
+128 q6_K 2048 14753.9 14905.3 0.990x
+Weighted sum (ms) 1678.2 1695.91 0.990x
+UD-Q6_K weighted (ms) 1780.41 1804.73 0.987x
+512 iq4_xs 2048 27647.9 27256.7 1.014x
+512 q4_K 2048 34969.7 34944.4 1.001x
+512 q5_K 512 45599.0 45444.0 1.003x
+512 q5_K 2048 38747.1 41039.9 0.944x
+512 q6_K 512 45407.1 40058.9 1.134x
+512 q6_K 2048 36649.7 37670.5 0.973x
+Weighted sum (ms) 4563.29 4544.75 1.004x
+UD-Q6_K weighted (ms) 4815.38 4723.82 1.019x

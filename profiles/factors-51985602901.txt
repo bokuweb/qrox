@@ -1,0 +1,22 @@
+https://github.com/bokuweb/qrox/actions/runs/51985602901
+d9309d4 Q4/Q5, 2 threads, synthetic Expert graphs, ledger routing, previous vs paired scale factors
+Model name:                              AMD EPYC 9V45 96-Core Processor
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+B type K baseline_us qrox_us speedup
+128 iq4_xs 2048 8423.8 8277.7 1.018x
+128 q4_K 2048 6094.4 5673.7 1.074x
+128 q5_K 512 11053.5 11423.7 0.968x
+128 q5_K 2048 9529.9 10259.6 0.929x
+128 q6_K 512 13638.6 14033.0 0.972x
+Weighted sum (ms) 1042.61 1046.75 0.996x
+512 iq4_xs 2048 17547.4 17376.7 1.010x
+512 q4_K 2048 22922.2 20742.1 1.105x
+512 q5_K 512 34954.4 31794.4 1.099x
+512 q5_K 2048 29405.3 27534.9 1.068x
+512 q6_K 512 27594.2 27854.4 0.991x
+Weighted sum (ms) 3190.8 2954.46 1.080x

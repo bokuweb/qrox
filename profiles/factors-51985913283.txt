@@ -1,0 +1,40 @@
+https://github.com/bokuweb/qrox/actions/runs/51985913283
+d9309d4 Q4/Q5, 2 threads, synthetic Expert graphs, random routing, previous vs paired scale factors
+Model name:                              Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+B type K baseline_us qrox_us speedup
+1 iq4_xs 2048 308.2 309.9 0.995x
+1 q4_K 2048 249.0 242.0 1.029x
+1 q5_K 512 313.9 299.3 1.049x
+1 q5_K 2048 292.7 288.8 1.014x
+1 q6_K 512 398.2 400.9 0.993x
+Weighted sum (ms) 34.8 33.98 1.024x
+6 iq4_xs 2048 1787.4 1789.9 0.999x
+6 q4_K 2048 1546.6 1526.1 1.013x
+6 q5_K 512 1817.1 1762.2 1.031x
+6 q5_K 2048 1785.5 1831.2 0.975x
+6 q6_K 512 2389.0 2390.3 0.999x
+Weighted sum (ms) 208.66 206.7 1.009x
+128 iq4_xs 2048 31731.8 31644.5 1.003x
+128 q4_K 2048 14495.5 13587.1 1.067x
+128 q5_K 512 18769.5 17456.4 1.075x
+128 q5_K 2048 16637.1 15805.5 1.053x
+128 q6_K 512 33546.9 33618.8 0.998x
+Weighted sum (ms) 2338.68 2238.93 1.045x
+512 iq4_xs 2048 43569.7 43695.9 0.997x
+512 q4_K 2048 46787.2 43331.3 1.080x
+512 q5_K 512 61537.1 56667.8 1.086x
+512 q5_K 2048 52855.1 49456.9 1.069x
+512 q6_K 512 62546.0 62494.7 1.001x
+Weighted sum (ms) 6258.14 5883.68 1.064x
