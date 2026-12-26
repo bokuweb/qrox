@@ -12,6 +12,14 @@ QROX_MTP_ACCEPT 0 0
 QROX_MTP_ACCEPT 1 2"""
         self.assertEqual(list(rounds(lines.splitlines())), [([.8], 0), ([.3, .1], 2)])
 
+    def test_skip_still_costs_one_target_row(self):
+        samples = list(rounds(["QROX_MTP_STEP 0 1 0.9", "QROX_MTP_ACCEPT 0 1",
+                               "QROX_MTP_SKIP 0"]))
+        self.assertEqual(samples, [([.9], 1), ([], 0)])
+        self.assertAlmostEqual(projection_ratio(samples, {1: 10, 2: 13}, 0), 30 / 23)
+        with self.assertRaises(ValueError):
+            list(rounds(["QROX_MTP_STEP 0 1 0.8", "QROX_MTP_SKIP 0"]))
+
     def test_only_first_cut_counts(self):
         samples = [([.3, .2, .1], 2), ([.5, .7], 2), ([.4, .6], 0)]
         self.assertEqual(continuation(samples, .5), (3, 1))

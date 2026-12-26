@@ -238,3 +238,27 @@ M1 Pro 4 スレッド、UD-Q4_K_M、合成ケースの単独生成 55 入力、1
 QROX_VERIFY_DOT=1 python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 \
     --single-only --low-memory --modes base adaptive7 adaptive --runs 1 --out build/limit7
 ```
+
+## MTP の連続不採用時に候補生成を休む
+
+同じ 55 トークン入力と 128 トークン生成、4 スレッド、低メモリ設定で [結果](backoff.jsonl) を取得した。最初に llama.cpp を 1 回測り、次に 2 トークンの MTP を無効・有効・有効・無効の順で比較した。ここでの切り替え対象は候補生成の休止機能。各試行でサーバーを起動し直す。下記コマンドの出力先は毎回新しいディレクトリを使う。
+
+```sh
+export QROX_VERIFY_DOT=1 QROX_MTP_CACHE_ONLY=1 QROX_MTP_TRACE=1
+for run in 0a 1a 1b 0b; do
+    modes=mtp2
+    if [ "$run" = 0a ]; then modes="base mtp2"; fi
+    QROX_MTP_BACKOFF=${run%?} python3 workload.py "$model" build/synthetic.json \
+        --threads 4 --ctx 1024 --single-only --low-memory --modes $modes \
+        --runs 1 --out "build/backoff-$run"
+done
+python3 mtp_profile.py build/backoff-1a/mtp2-0-1.log
+```
+
+| 方式 | 各回の tok/s | 平均 tok/s | 採用数 / 候補数（各回） | 休止回数（各回） |
+| --- | --- | ---: | ---: | ---: |
+| llama.cpp 通常生成 | 8.933 | 8.933 | — | — |
+| MTP2 休止なし | 5.919, 5.996 | 5.957 | 56 / 140 | 0 |
+| MTP2 休止あり | 6.577, 6.334 | 6.455 | 50 / 114 | 20 |
+
+M1 Pro で UD-Q4_K_M の実重みと合成入力を使用。全 5 試行で greedy 出力 128 トークンの ID 列の SHA-256 が一致した。休止によって MTP2 の平均速度は 8.35% 改善したが、通常生成を下回ったため既定では無効。単一入力での少数試行であり、EPYC や長文 6 件での効果は未測定。

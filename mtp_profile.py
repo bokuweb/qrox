@@ -12,6 +12,12 @@ def rounds(lines):
             if int(depth) != len(steps) + 1 or not 0 <= float(confidence) <= 1:
                 raise ValueError("Invalid MTP step or missing feedback")
             steps.append(float(confidence))
+        elif line.startswith("QROX_MTP_SKIP "):
+            _, seq = line.split()
+            if seq in pending:
+                raise ValueError("Cannot skip a pending MTP round")
+            # The target still evaluates one row on a draft-free step.
+            yield [], 0
         elif line.startswith("QROX_MTP_ACCEPT "):
             _, seq, accepted = line.split()
             steps = pending.pop(seq, [])
@@ -76,7 +82,7 @@ def main():
         parser.error("No MTP rounds found")
     if args.widths:
         with args.log.open() as stream:
-            if len({line.split()[1] for line in stream if line.startswith("QROX_MTP_STEP ")}) != 1:
+            if len({line.split()[1] for line in stream if line.startswith(("QROX_MTP_STEP ", "QROX_MTP_SKIP "))}) != 1:
                 parser.error("Use a single-sequence trace for projection costs")
         costs = width_costs(args.widths.read_text().splitlines())
         if not set(range(1, 2 + max(len(s) for s, _ in samples))) <= costs.keys():
@@ -87,7 +93,7 @@ def main():
         print("threshold Q8_projection_ratio (fixed rounds, excludes drafting and experts)")
         for threshold in (0, .5, .7, .8, .9, .95, .99, 1):
             print(threshold, round(projection_ratio(samples, costs, threshold), 3))
-    print("rounds", len(samples))
+    print("rounds", len(samples), "draft_free", sum(not s for s, _ in samples))
     for i in range(max(len(s) for s, _ in samples)):
         print("depth", i + 1, "accepted", sum(n > i for _, n in samples),
               "offered", sum(len(s) > i for s, _ in samples))
