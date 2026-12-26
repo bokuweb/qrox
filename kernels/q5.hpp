@@ -93,7 +93,7 @@ inline __m128i bias_pair(__m512i mins,const block_q8_K &y) {
     auto partial=_mm256_hadd_epi32(pairs,pairs);
     return _mm_add_epi32(_mm256_castsi256_si128(partial),_mm256_extracti128_si256(partial,1));
 }
-template<int N,bool VectorBias,class P> inline void dot_pair(const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+template<int N,bool VectorBias,bool Factors=false,class P> inline void dot_pair(const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
     __m512 sums[N];
     float bias[N][2]={};
     __m128 paired[N]={};
@@ -125,20 +125,31 @@ template<int N,bool VectorBias,class P> inline void dot_pair(const P *p,int nb,c
             }
         }
         const float d0=fp32(m[0].d), d1=fp32(m[1].d);
-        __m128 min_pair;
+        __m128 min_pair, header;
         if constexpr(VectorBias) {
             // Both GGUF row headers start with adjacent fp16 d and dmin.
             const auto headers=_mm_unpacklo_epi32(_mm_loadu_si32(m),_mm_loadu_si32(m+1));
-            const auto f=_mm_cvtph_ps(headers);
+            const auto f=header=_mm_cvtph_ps(headers);
             min_pair=_mm_shuffle_ps(f,f,_MM_SHUFFLE(3,1,3,1));
         }
         for (int t=0;t<N;++t) {
             const auto &y=ys[t][i];
-            auto factor=_mm512_mask_blend_ps(0xff00,_mm512_set1_ps(d0*y.d),_mm512_set1_ps(d1*y.d));
+            __m512 factor;
+            __m128 dm;
+            if constexpr(Factors) {
+                static_assert(VectorBias);
+                // [d0, min0, d1, min1] times the shared activation scale.
+                const auto scaled=_mm_mul_ps(header,_mm_set1_ps(y.d));
+                dm=_mm_shuffle_ps(scaled,scaled,_MM_SHUFFLE(3,1,3,1));
+                const auto indices=_mm512_maskz_set1_epi32(0xff00,2);
+                factor=_mm512_permutexvar_ps(indices,_mm512_castps128_ps512(scaled));
+            } else {
+                factor=_mm512_mask_blend_ps(0xff00,_mm512_set1_ps(d0*y.d),_mm512_set1_ps(d1*y.d));
+                if constexpr(VectorBias) dm=_mm_mul_ps(min_pair,_mm_set1_ps(y.d));
+            }
             sums[t]=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[t]),sums[t]);
             auto corr=bias_pair(mins,y);
             if constexpr(VectorBias) {
-                const auto dm=_mm_mul_ps(min_pair,_mm_set1_ps(y.d));
                 paired[t]=_mm_fnmadd_ps(dm,_mm_cvtepi32_ps(corr),paired[t]);
             } else {
                 bias[t][0]-=(fp32(m[0].min)*y.d)*float(_mm_cvtsi128_si32(corr));
@@ -147,6 +158,16 @@ template<int N,bool VectorBias,class P> inline void dot_pair(const P *p,int nb,c
         }
     }
     for (int t=0;t<N;++t) {
+        if constexpr(Factors) {
+            // Match reduce8 exactly: add lanes four apart, then two, then one.
+            auto v=sums[t];
+            v=_mm512_add_ps(_mm512_shuffle_f32x4(v,v,0xb1),v);
+            auto a=_mm512_castps512_ps128(v), b=_mm512_extractf32x4_ps(v,2);
+            auto pair=_mm_add_ps(_mm_shuffle_ps(a,b,0x44),_mm_shuffle_ps(a,b,0xee));
+            auto even=_mm_shuffle_ps(pair,pair,0x88), odd=_mm_shuffle_ps(pair,pair,0xdd);
+            _mm_storel_epi64((__m128i*)(outs[t]+row),_mm_castps_si128(_mm_add_ps(_mm_add_ps(even,odd),paired[t])));
+            continue;
+        }
         alignas(64) float v[16];
         _mm512_store_ps(v,sums[t]);
         if constexpr(VectorBias) _mm_storel_epi64((__m128i*)bias[t],_mm_castps_si128(paired[t]));
@@ -162,7 +183,12 @@ inline bool vector_bias() {
     return enabled;
 }
 template<int N,class P> inline void dot(const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
-    if(vector_bias()) dot_pair<N,true>(p,nb,ys,outs,row);
+    static const bool factors=[] {
+        const auto *v=std::getenv("QROX_PAIR_FACTORS");
+        return v && !std::strcmp(v,"1");
+    }();
+    if(factors) dot_pair<N,true,true>(p,nb,ys,outs,row);
+    else if(vector_bias()) dot_pair<N,true>(p,nb,ys,outs,row);
     else dot_pair<N,false>(p,nb,ys,outs,row);
 }
 #else
