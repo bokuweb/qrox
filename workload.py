@@ -90,6 +90,8 @@ def measure(args, mode, jobs, log):
            "--host", "127.0.0.1", "--port", str(port), "-np", str(len(jobs)),
            "-c", str(args.ctx * len(jobs)), "-t", str(args.threads), "-tb", str(args.threads),
            "-ub", str(args.ubatch), "-b", str(max(2048, args.ubatch))]
+    if args.no_checkpoints:
+        cmd += ["--ctx-checkpoints", "0"]
     if args.low_memory:
         cmd += ["--no-repack", "--no-warmup"]
     spec, options = drafting(mode, args.copy_key_size)
@@ -106,10 +108,12 @@ def measure(args, mode, jobs, log):
         req = Request(root+"/completion", json.dumps(body).encode(), {"Content-Type":"application/json"})
         with urlopen(req, timeout=3600) as res:
             data = json.load(res)
+        completed_ms = (time.monotonic()-start)*1000
         enabled = data["generation_settings"]["speculative.types"].split(",")
         if set(enabled) - {"none"} != set(spec):
             raise RuntimeError(f"Unexpected speculative configuration: {enabled}")
         stats = data["timings"]
+        stats["completed_ms"] = completed_ms
         if data.get("truncated") or stats["cache_n"]:
             raise RuntimeError("Truncated context or unexpected prompt cache hit")
         if len(jobs)>1:
@@ -187,7 +191,7 @@ def measure(args, mode, jobs, log):
         if "draft-mtp" in spec and not draft:
             raise RuntimeError("No draft tokens reported")
         generated = sum(r["predicted_n"] for r in rows)
-        longest = max(rows, key=lambda r:r["prompt_ms"]+r["predicted_ms"])
+        longest = max(rows, key=lambda r:r["completed_ms"])
         return dict(critical_prompt_ms=longest["prompt_ms"], critical_decode_ms=longest["predicted_ms"],
                     mode=mode, copy_replay=env["QROX_COPY_REPLAY"]=="1", parallel=len(jobs), seconds=elapsed, peak_rss_kib=peak_rss_kib(server.pid),
                     input_tokens=sum(r["prompt_n"] for r in rows), output_tokens=generated,
@@ -251,6 +255,14 @@ def record_prefix(row, baseline):
     return baseline
 
 
+def last_prefill_ms(row):
+    """Estimate when every request has started decoding, including scheduling delays."""
+    timings = row.get("timings", [])
+    if not timings or any("completed_ms" not in t or "predicted_ms" not in t for t in timings):
+        return None
+    return max(t["completed_ms"] - t["predicted_ms"] for t in timings)
+
+
 def compare_modes(grouped, parallel):
     """Print measured medians even for slower or excluded configurations."""
     reference = grouped.get("base", [])
@@ -271,6 +283,9 @@ def compare_modes(grouped, parallel):
         if all("matching_prefix" in r for r in rows):
             fields.append(f"min_prefix={min(r['matching_prefix'] for r in rows)}/128")
         if parallel == 6:
+            prefill = [last_prefill_ms(r) for r in rows]
+            if None not in prefill:
+                fields.append(f"estimated_last_prefill_ms={statistics.median(prefill):.3f}")
             fields.append(f"min_correct={min(r['correct'] for r in rows)}/30")
         if len(hashes)==1 and None not in hashes and all(digest(r) for r in rows):
             matched = sum(digest(r) in hashes for r in rows)
@@ -326,7 +341,11 @@ def main():
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--probe-scores", action="store_true",
                    help="Compare greedy log probabilities with base, without speed ranking")
-    p.add_argument("--single-only", action="store_true", help="Only run the 128-token generation check")
+    subset = p.add_mutually_exclusive_group()
+    subset.add_argument("--six-only", action="store_true", help="Only run the six concurrent extraction requests")
+    subset.add_argument("--single-only", action="store_true", help="Only run the 128-token generation check")
+    p.add_argument("--no-checkpoints", action="store_true",
+                   help="Disable context snapshots for independent prompts on both servers")
     p.add_argument("--low-memory", action="store_true", help="Disable weight repacking and startup warmup")
     p.add_argument("--expert-width", choices=("4","6","8","auto","hybrid","pairs","tiles6","down6","skew"), default="4",
                    help="Maximum tokens sharing an Expert projection for batches above 8")
@@ -347,7 +366,7 @@ def main():
     if args.probe_scores and (not args.single_only or args.modes[0] != "base"):
         p.error("--probe-scores requires --single-only and base first")
     cases = json.loads(args.cases.read_text())
-    batches = [[{"prompt":cases["single"]}]]
+    batches = [] if args.six_only else [[{"prompt":cases["single"]}]]
     if not args.single_only:
         docs = cases.get("docs", [])
         if len(docs)!=6 or any(not isinstance(d["expected"],dict) or len(d["expected"])!=5 for d in docs):

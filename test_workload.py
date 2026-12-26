@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from workload import record_prefix, peak_rss_kib, kernel_options, drafting, score, select
+from workload import last_prefill_ms, record_prefix, peak_rss_kib, kernel_options, drafting, score, select
 
 
 def single(mode, rate, digest="same"):
@@ -24,6 +24,12 @@ def report(rows):
 
 
 class Rankings(unittest.TestCase):
+    def test_prefill_includes_queue_delay(self):
+        self.assertIsNone(last_prefill_ms({"timings": [{"predicted_ms": 20}]}))
+        row = {"timings": [{"completed_ms": 120, "predicted_ms": 40},
+                           {"completed_ms": 110, "predicted_ms": 10}]}
+        self.assertEqual(last_prefill_ms(row), 100)
+
     def test_process_peak(self):
         with TemporaryDirectory() as root:
             path = Path(root) / "1"

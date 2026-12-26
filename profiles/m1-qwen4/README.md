@@ -199,3 +199,25 @@ for flag in 0 1 1 0; do
 done
 unset QROX_VERIFY_DOT
 ```
+
+## 入力の分割と 6 件の待ち時間
+
+[リクエスト別の記録](six-prefill.jsonl)。上の合成台帳を実モデルで再測定。各設定で qrox → llama.cpp の順に各 1 回。全条件で入力 5,041、生成 297 トークン、30/30 正解。6 件の回答全文の SHA-256 は 4 試行すべて同一。
+
+| ubatch | チェックポイント | モード | 全件が生成に入るまでの推定 | 全件完了 |
+|---:|---|---|---:|---:|
+| 2048 | 既定 | qrox | 280.47 秒 | 299.05 秒 |
+| 2048 | 既定 | llama.cpp | 268.98 秒 | 287.07 秒 |
+| 512 | 無効 | qrox | 325.04 秒 | 345.16 秒 |
+| 512 | 無効 | llama.cpp | 345.72 秒 | 369.07 秒 |
+
+推定値は各回答の受信完了までの時間から predicted_ms を引いた最大値で、待ち時間を含む。今回は最後に受信した回答の prompt_ms を critical_prompt_ms として記録。例えば 512・無効の qrox ではこの回答の prompt_ms は約 74 秒で、先行リクエストを待つ時間は含まれない。
+
+2048 の qrox 開始から約 280 秒後に macOS sample で 3 秒間、5 ms 間隔で取得。スタック先頭に現れた量子化内積は Q5_K が 1,293、Q6_K が 741、Q4_K が 118 サンプル。待機スレッドを含み、全期間の CPU 時間比率には換算できない。この試行のみサンプリング負荷がある。いずれの設定も以前の 512・既定での qrox 232.51 秒を超えた。実行順、ページ読み込み、投入順による分割位置の違いがあるため、既定設定を変更する根拠にはしない。
+
+```sh
+for opts in '--ubatch 2048' '--ubatch 512 --no-checkpoints'; do
+    python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 2048 --limit 128 \
+        --low-memory --six-only --modes qrox base --runs 1 $opts --out "build/check-${opts##* }"
+done
+```

@@ -255,7 +255,9 @@ python3 workload.py "$model" cases.json --modes base copy16 adaptive cascade ada
 
 ### 合成プロンプトでの動作確認
 
-`smoke_cases.py` は GGUF の Qwen4 テンプレートで reasoning effort を off にし、日本語の説明文生成と、18 行の台帳から 5 項目を抽出する 6 件を作る。実運用の長文 6 件とは別に集計する。`--single-only` は単独生成 128 トークンだけを比較する。`--low-memory` は再配置と起動時のウォームアップを無効にするため、初回のページ読み込みも計測に影響する。再配置を要求するモードとは併用できない。
+`smoke_cases.py` は GGUF の Qwen4 テンプレートで reasoning effort を off にし、日本語の説明文生成と、18 行の台帳から 5 項目を抽出する 6 件を作る。実運用の長文 6 件とは別に集計する。`--single-only` は単独生成 128 トークンだけを比較する。`--six-only` は 6 件同時抽出だけを実行する。`--no-checkpoints` は両サーバーに `--ctx-checkpoints 0` を渡す。独立した入力で、途中状態の保存による分割の影響を調べる際に使う。`--low-memory` は再配置と起動時のウォームアップを無効にするため、初回のページ読み込みも計測に影響する。再配置を要求するモードとは併用できない。
+
+6 件の `estimated_last_prefill_ms` は各回答の受信完了時刻（全体の計測開始からの `completed_ms`）からサーバーの `predicted_ms` を引き、最大値を取ったもの。待ち時間を含めて全件が生成に入るまでの目安で、通信と JSON 読み取りの時間も含む。`critical_prompt_ms` と `critical_decode_ms` は最後に受信した回答のサーバー計測値。リクエストごとに開始時刻が違うため、合計が全体の所要時間に一致するとは限らない。
 
 ```sh
 python3 smoke_cases.py > build/synthetic.json
