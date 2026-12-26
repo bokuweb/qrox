@@ -1,0 +1,33 @@
+https://github.com/bokuweb/qrox/actions/runs/51988037693
+2 threads synthetic weights B=6, 250 repetitions per median
+Model name:                              AMD EPYC 9V45 96-Core Processor
+Six=default
+Q8 K=8192 rows=16 B=6 max_abs=2.67029e-05 base_us=8.5 packed_us=6.6 1.299x
+Q8 K=2048 rows=16 B=6 max_abs=1.14441e-05 base_us=2.6 packed_us=1.9 1.335x
+Q8 K=8192 rows=260 B=6 max_abs=4.95911e-05 base_us=85.1 packed_us=34.5 2.467x
+Q8 K=2048 rows=64 B=6 max_abs=1.09673e-05 base_us=6.5 packed_us=3.0 2.146x
+Six=even
+Q8 K=8192 rows=16 B=6 max_abs=2.67029e-05 base_us=9.0 packed_us=6.8 1.333x
+Q8 K=2048 rows=16 B=6 max_abs=1.14441e-05 base_us=2.7 packed_us=2.1 1.316x
+Q8 K=8192 rows=260 B=6 max_abs=4.95911e-05 base_us=86.3 packed_us=29.9 2.890x
+Q8 K=2048 rows=64 B=6 max_abs=1.09673e-05 base_us=6.4 packed_us=2.8 2.269x
+Six=once
+Q8 K=8192 rows=16 B=6 max_abs=2.67029e-05 base_us=8.8 packed_us=7.1 1.237x
+Q8 K=2048 rows=16 B=6 max_abs=1.14441e-05 base_us=2.7 packed_us=2.1 1.260x
+Q8 K=8192 rows=260 B=6 max_abs=4.95911e-05 base_us=85.8 packed_us=30.8 2.783x
+Q8 K=2048 rows=64 B=6 max_abs=1.09673e-05 base_us=6.4 packed_us=2.8 2.266x
+Six=once
+Q8 K=8192 rows=16 B=6 max_abs=2.67029e-05 base_us=8.8 packed_us=7.1 1.234x
+Q8 K=2048 rows=16 B=6 max_abs=1.14441e-05 base_us=2.7 packed_us=2.1 1.256x
+Q8 K=8192 rows=260 B=6 max_abs=4.95911e-05 base_us=85.5 packed_us=31.1 2.748x
+Q8 K=2048 rows=64 B=6 max_abs=1.09673e-05 base_us=6.4 packed_us=2.8 2.302x
+Six=even
+Q8 K=8192 rows=16 B=6 max_abs=2.67029e-05 base_us=8.8 packed_us=6.4 1.376x
+Q8 K=2048 rows=16 B=6 max_abs=1.14441e-05 base_us=2.7 packed_us=2.0 1.343x
+Q8 K=8192 rows=260 B=6 max_abs=4.95911e-05 base_us=86.2 packed_us=30.9 2.790x
+Q8 K=2048 rows=64 B=6 max_abs=1.09673e-05 base_us=6.4 packed_us=2.8 2.272x
+Six=default
+Q8 K=8192 rows=16 B=6 max_abs=2.67029e-05 base_us=8.8 packed_us=6.6 1.332x
+Q8 K=2048 rows=16 B=6 max_abs=1.14441e-05 base_us=2.6 packed_us=1.9 1.361x
+Q8 K=8192 rows=260 B=6 max_abs=4.95911e-05 base_us=86.3 packed_us=30.4 2.835x
+Q8 K=2048 rows=64 B=6 max_abs=1.09673e-05 base_us=6.4 packed_us=2.8 2.277x
