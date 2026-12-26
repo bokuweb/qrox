@@ -18,7 +18,7 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool) {
     std::vector<float> chunk(16*k);
     for(int r=0;r<rows;r+=16) {
         std::generate(chunk.begin(),chunk.end(),draw);
-        ggml_quantize_chunk(w->type,chunk.data(),(char*)w->data+r*w->nb[1],0,16,k,nullptr);
+        ggml_quantize_chunk(w->type,chunk.data(),(char*)w->data+r*w->nb[1],0,std::min(16,rows-r),k,nullptr);
     }
     auto *packed=w;
     auto begin=Clock::now();
@@ -78,7 +78,12 @@ int main(int argc,char **argv) {
     run(2048,512,nth,reps,pool);
     run(4096,2048,nth,reps,pool);
     run(8192,256,nth,reps,pool);
-    if(reps>1) run(2048,12288,nth,reps,pool);
+    run(8192,260,nth,reps,pool);
+    run(2048,64,nth,reps,pool);
+    if(reps>1) {
+        run(2048,8192,nth,reps,pool);
+        run(2048,12288,nth,reps,pool);
+    }
     if(getenv("QROX_OUTPUT")) run(2048,248320,nth,reps,pool);
     ggml_threadpool_free(pool);
 }

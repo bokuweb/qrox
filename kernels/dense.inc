@@ -15,7 +15,11 @@ class qrox_dense final : public tensor_traits_base {
         auto *dst=(Tile*)w->data;
         const auto *src=(const block_q8_0*)data;
         const int nb=w->ne[0]/32;
-        for(int r=0;r<w->ne[1];r+=16) for(int i=0;i<nb;++i,++dst) {
+        const int full=w->ne[1]/16*16;
+        // HC inject has 260 rows. Keep its last four in ggml format without padding.
+        if(full<w->ne[1]) memcpy((block_q8_0*)w->data+full*nb,src+full*nb,
+                                (w->ne[1]-full)*w->nb[1]);
+        for(int r=0;r<full;r+=16) for(int i=0;i<nb;++i,++dst) {
             for(int l=0;l<16;++l) {
                 const auto &b=src[(r+l)*nb+i];
                 memcpy(dst->d+l,&b.d,2);
@@ -78,12 +82,19 @@ class qrox_dense final : public tensor_traits_base {
         GGML_ASSERT(nb<=256 && x->nb[0]==4 && op->nb[0]==4 && bytes<=params->wsize);
         auto *q=(Input*)params->wdata;
         const int nth=params->nth, ith=params->ith;
+        GGML_ASSERT(ggml_is_contiguous(op));
         auto quant=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
         for(int col=ith;col<n;col+=nth) {
             auto *p=(char*)x->data+(col%x->ne[1])*x->nb[1]+
                 (col/x->ne[1]%x->ne[2])*x->nb[2]+(col/x->ne[1]/x->ne[2])*x->nb[3];
             block_q8_0 tmp[256];
             quant((float*)p,tmp,nb*32);
+            if(rows%16) {
+                auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
+                for(int r=rows/16*16;r<rows;++r)
+                    dot(nb*32,(float*)op->data+col*rows+r,0,
+                        (const block_q8_0*)w->data+r*nb,0,tmp,0,1);
+            }
             for(int i=0;i<nb;++i) {
                 auto &a=q[col*nb+i];
                 a.d=GGML_FP16_TO_FP32(tmp[i].d);
@@ -94,7 +105,6 @@ class qrox_dense final : public tensor_traits_base {
             }
         }
         ggml_barrier(params->threadpool);
-        GGML_ASSERT(ggml_is_contiguous(op));
         // Avoid rereading each weight tile for the last two requests of a six-way batch.
         static const bool narrow=[] {
             const char *v=std::getenv("QROX_Q8_WIDTH");
