@@ -291,7 +291,7 @@ def main():
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--single-only", action="store_true", help="Only run the 128-token generation check")
     p.add_argument("--low-memory", action="store_true", help="Disable weight repacking and startup warmup")
-    p.add_argument("--expert-width", choices=("4","6","8","auto","hybrid","pairs","tiles6"), default="4",
+    p.add_argument("--expert-width", choices=("4","6","8","auto","hybrid","pairs","tiles6","down6"), default="4",
                    help="Maximum tokens sharing an Expert projection for batches above 8")
     p.add_argument("--pair-q8", action="store_true", help="Group scales for consecutive Q8_0 blocks in dense modes")
     p.add_argument("--with-body", action="store_true", help="Add Q8_0 except output to packed Expert modes")

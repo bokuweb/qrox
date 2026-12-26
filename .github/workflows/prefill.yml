@@ -6,6 +6,10 @@ on:
         description: Compare Q6 tiles on uniform and concentrated routes
         type: boolean
         default: false
+      down_only:
+        description: Test down-only Q6 threshold instead of both projections
+        type: boolean
+        default: false
       sweep:
         description: Compare fixed widths as well
         type: boolean
@@ -46,17 +50,22 @@ jobs:
             QROX_COMPARE_WIDTH=$width ./profile.sh 2 80
           done
           export QROX_EXPERT_WIDTH=hybrid PROFILE_ALL_BATCHES=1 PROFILE_Q6=1
-          if [[ "${{ inputs.q6_tiles }}" == true ]]; then
+          if [[ "${{ inputs.q6_tiles }}" == true || "${{ inputs.down_only }}" == true ]]; then
+            candidate=tiles6
+            if [[ "${{ inputs.down_only }}" == true ]]; then candidate=down6; fi
             export QROX_NATIVE4=stock
             for pool in 256 128; do
               if [[ $pool == 128 ]]; then export PROFILE_CONCENTRATED=1; fi
-              for width in hybrid tiles6; do
+              for width in hybrid "$candidate"; do
                 echo "Expert pool=$pool width=$width"
                 export QROX_EXPERT_WIDTH=$width
                 build/verify
                 QROX_ROUTES=1 ./profile.sh 2 80 2>profile.err || { tail -20 profile.err; exit 1; }
                 grep 'max_abs=' profile.err | sort -u
-                if [[ $width == tiles6 ]]; then
+                if [[ $width == down6 ]]; then
+                  grep -m1 -E "QROX_TILED K=512 tokens=512 experts=[1-9].*type=q6_K" profile.err
+                  if grep -qE "QROX_TILED K=2048 .*type=q6_K" profile.err; then exit 1; fi
+                elif [[ $width == tiles6 ]]; then
                   for k in 512 2048; do
                     grep -m1 -E "QROX_TILED K=$k tokens=512 experts=[1-9].*type=q6_K" profile.err
                   done

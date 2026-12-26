@@ -49,23 +49,31 @@ class qrox_traits final : public tensor_traits_base {
             dst.src[0]=&weight;
         }
     };
+    enum class Tiling { none, hybrid, pairs, tiles6, down6 };
+    static Tiling tiling() {
+        static const Tiling mode=[] {
+            const char *v=std::getenv("QROX_EXPERT_WIDTH");
+            if(v && !std::strcmp(v,"hybrid")) return Tiling::hybrid;
+            if(v && !std::strcmp(v,"pairs")) return Tiling::pairs;
+            if(v && !std::strcmp(v,"tiles6")) return Tiling::tiles6;
+            if(v && !std::strcmp(v,"down6")) return Tiling::down6;
+            return Tiling::none;
+        }();
+        return mode;
+    }
+    static int tile_threshold(const ggml_tensor *w) {
+        const auto mode=tiling();
+        if(mode==Tiling::none) return 0;
+        if(w->type==GGML_TYPE_Q6_K) {
+            if(mode==Tiling::tiles6) return 12;
+            // At 16 hits per expert both projections regressed. At 32 only down won.
+            return mode==Tiling::down6 && w->ne[0]==512 ? 24 : 0;
+        }
+        const bool paired=mode==Tiling::pairs && (w->type==GGML_TYPE_IQ4_XS || w->type==GGML_TYPE_Q4_K);
+        return paired || native_mode(w) ? 12 : 0;
+    }
     static size_t tiled_size(int nth,const ggml_tensor *op) {
-        static const bool hybrid=[] {
-            const char *v=std::getenv("QROX_EXPERT_WIDTH");
-            return v && (!std::strcmp(v,"hybrid") || !std::strcmp(v,"pairs") || !std::strcmp(v,"tiles6"));
-        }();
-        static const bool pairs=[] {
-            const char *v=std::getenv("QROX_EXPERT_WIDTH");
-            return v && !std::strcmp(v,"pairs");
-        }();
-        static const bool tiles6=[] {
-            const char *v=std::getenv("QROX_EXPERT_WIDTH");
-            return v && !std::strcmp(v,"tiles6");
-        }();
-        auto type=op->src[0]->type;
-        const bool paired=pairs && (type==GGML_TYPE_IQ4_XS || type==GGML_TYPE_Q4_K);
-        if(!hybrid || op->src[2]->ne[1]<=8 || dynamic_rows(op) ||
-           (type==GGML_TYPE_Q6_K ? !tiles6 : (!paired && !native_mode(op->src[0])))) return 0;
+        if(!tile_threshold(op->src[0]) || op->src[2]->ne[1]<=8 || dynamic_rows(op)) return 0;
         TileView view(op);
         return ggml_tiled_wdata_size(nth,&view.dst);
     }
@@ -97,7 +105,7 @@ class qrox_traits final : public tensor_traits_base {
         // Combine more requests for the same expert during prefill only.
         static const int prefill_width=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
-            if(v && (!std::strcmp(v,"hybrid") || !std::strcmp(v,"pairs") || !std::strcmp(v,"tiles6"))) return -1;
+            if(tiling()!=Tiling::none) return -1;
             if(v && !std::strcmp(v,"auto")) return 0;
             if(v && !std::strcmp(v,"8")) return 8;
             if(v && !std::strcmp(v,"6")) return 6;
@@ -219,9 +227,10 @@ class qrox_traits final : public tensor_traits_base {
             }
         } else {
             int group=0, tiled_count=0;
+            const int threshold=tile_threshold(w);
             for(int e=0;e<256;++e) {
                 const int count=start[e+1]-start[e];
-                if(tiled && count>=12) {
+                if(tiled && count>=threshold) {
                     TileView view(op);
                     auto compute=native_mode(w) ? ggml_compute_forward_mul_mat_id_tiled : qrox_tiled_pairs;
                     if(compute(params,&view.dst,e,count,groups+2*start[e],scratch)) {
