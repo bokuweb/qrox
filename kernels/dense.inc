@@ -95,17 +95,28 @@ class qrox_dense final : public tensor_traits_base {
         }
         ggml_barrier(params->threadpool);
         GGML_ASSERT(ggml_is_contiguous(op));
-        const int groups=(n+3)/4, tiles=rows/16;
+        // Avoid rereading each weight tile for the last two requests of a six-way batch.
+        static const bool narrow=[] {
+            const char *v=std::getenv("QROX_Q8_WIDTH");
+            return v && std::strcmp(v,"4")==0;
+        }();
+        const int tiles=rows/16;
+        const int width=narrow || (tiles<nth && n<=8) ? 4 : 8;
+        const int groups=(n+width-1)/width;
         for(int tile=ith;tile<tiles*groups;tile+=nth) {
-            int r=tile/groups, col=4*(tile%groups);
+            int r=tile/groups, col=width*(tile%groups);
             auto *a=(const Tile*)w->data+r*nb;
             auto *in=q+col*nb;
             auto *out=(float*)op->data+col*rows+r*16;
-            switch(std::min(4,n-col)) {
+            switch(std::min(width,n-col)) {
                 case 1:project<1>(a,in,nb,out,rows);break;
                 case 2:project<2>(a,in,nb,out,rows);break;
                 case 3:project<3>(a,in,nb,out,rows);break;
                 case 4:project<4>(a,in,nb,out,rows);break;
+                case 5:project<5>(a,in,nb,out,rows);break;
+                case 6:project<6>(a,in,nb,out,rows);break;
+                case 7:project<7>(a,in,nb,out,rows);break;
+                case 8:project<8>(a,in,nb,out,rows);break;
             }
         }
         return true;

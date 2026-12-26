@@ -23,7 +23,10 @@ jobs:
       - name: Dense Q8 profile
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then
-            QROX_OUTPUT=1 QROX_Q8=1 build/dense 2 12
+            for width in 4 8; do
+              echo "Dense width $width"
+              QROX_Q8_WIDTH=$width QROX_OUTPUT=1 QROX_Q8=1 build/dense 2 12
+            done
           fi
       - name: Profile
         run: |
