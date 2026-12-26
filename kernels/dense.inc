@@ -71,16 +71,19 @@ class qrox_dense final : public tensor_traits_base {
                 __m512i acc[N];
                 for(int t=0;t<N;++t) acc[t]=_mm512_set1_epi32(x[t*nb+i].correction);
                 if constexpr (split) {
-                    static_assert(N==1);
-                    // Independent integer chains preserve the block sum exactly.
-                    __m512i other=_mm512_setzero_si512();
+                    // Two independent VNNI chains per column, one shared weight load.
+                    __m512i other[N];
+                    for(int t=0;t<N;++t) other[t]=_mm512_setzero_si512();
                     for(int j=0;j<8;j+=2) {
-                        acc[0]=_mm512_dpbusd_epi32(acc[0],_mm512_loadu_si512(w->qs[lane][j]),
-                                                   _mm512_set1_epi32(x[i].qs[j]));
-                        other=_mm512_dpbusd_epi32(other,_mm512_loadu_si512(w->qs[lane][j+1]),
-                                                  _mm512_set1_epi32(x[i].qs[j+1]));
+                        const auto even=_mm512_loadu_si512(w->qs[lane][j]);
+                        const auto odd=_mm512_loadu_si512(w->qs[lane][j+1]);
+                        for(int t=0;t<N;++t) {
+                            const auto &input=x[t*nb+i];
+                            acc[t]=_mm512_dpbusd_epi32(acc[t],even,_mm512_set1_epi32(input.qs[j]));
+                            other[t]=_mm512_dpbusd_epi32(other[t],odd,_mm512_set1_epi32(input.qs[j+1]));
+                        }
                     }
-                    acc[0]=_mm512_add_epi32(acc[0],other);
+                    for(int t=0;t<N;++t) acc[t]=_mm512_add_epi32(acc[t],other[t]);
                 } else {
                     for(int j=0;j<8;++j) {
                         const auto weights=_mm512_loadu_si512(w->qs[lane][j]);
@@ -239,6 +242,10 @@ class qrox_dense final : public tensor_traits_base {
             const char *v=std::getenv("QROX_SPLIT");
             return v && std::strcmp(v,"1")==0;
         }();
+        static const bool verify_split=[] {
+            const char *v=std::getenv("QROX_Q8_VERIFY_SPLIT");
+            return v && !std::strcmp(v,"1");
+        }();
         const int total=tiles*groups+tail;
         const int begin=contiguous ? int(int64_t(total)*ith/nth) : ith;
         const int end=contiguous ? int(int64_t(total)*(ith+1)/nth) : total;
@@ -281,9 +288,18 @@ class qrox_dense final : public tensor_traits_base {
                         if(split) project<1,true>(a,in,nb,out,rows);
                         else project<1>(a,in,nb,out,rows);
                         break;
-                    case 2:project<2>(a,in,nb,out,rows);break;
-                    case 3:project<3>(a,in,nb,out,rows);break;
-                    case 4:project<4>(a,in,nb,out,rows);break;
+                    case 2:
+                        if(verify_split && n<=4) project<2,true>(a,in,nb,out,rows);
+                        else project<2>(a,in,nb,out,rows);
+                        break;
+                    case 3:
+                        if(verify_split && n<=4) project<3,true>(a,in,nb,out,rows);
+                        else project<3>(a,in,nb,out,rows);
+                        break;
+                    case 4:
+                        if(verify_split && n<=4) project<4,true>(a,in,nb,out,rows);
+                        else project<4>(a,in,nb,out,rows);
+                        break;
                     case 5:project<5>(a,in,nb,out,rows);break;
                     case 6:project<6>(a,in,nb,out,rows);break;
                     case 7:project<7>(a,in,nb,out,rows);break;
