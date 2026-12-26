@@ -228,6 +228,10 @@ class qrox_traits final : public tensor_traits_base {
                 project(expert(slots[i]),i,lo,lo+tile);
             }
         } else {
+            static const bool reuse_rows=[] {
+                const char *v=std::getenv("QROX_REUSE_ROWS");
+                return v && !std::strcmp(v,"1");
+            }();
             int group=0, tiled_count=0;
             const int threshold=tile_threshold(w);
             for(int e=0;e<256;++e) {
@@ -239,6 +243,18 @@ class qrox_traits final : public tensor_traits_base {
                         ++tiled_count;
                         continue;
                     }
+                }
+                if(reuse_rows && ids->ne[1]>8 && count>width) {
+                    // Keep the same rows on one core across all groups of this expert.
+                    // Both shapes process 32K weights per strip. Rotate between experts.
+                    const int worker=(ith+group)%nth;
+                    const int lo=16*((rows/16)*worker/nth), hi=16*((rows/16)*(worker+1)/nth);
+                    const int strip=k==512 ? 64 : 16;
+                    for(int r=lo;r<hi;r+=strip)
+                        for(int i=start[e];i<start[e+1];i+=width)
+                            project(e,i,r,std::min(hi,r+strip));
+                    ++group;
+                    continue;
                 }
                 for(int i=start[e];i<start[e+1];i+=width,++group) {
                     int worker=(ith+group)%nth;
