@@ -50,11 +50,16 @@ class qrox_dense final : public tensor_traits_base {
         fprintf(stderr,"QROX_PACKED_Q8 %s\n",w->name);
         return 0;
     }
-    template<int N, bool split=false,int B> static void project(const Tile<B> *w,const Input *x,int nb,float *y,size_t stride) {
+    template<int N, bool split=false,bool panel=false,int B> static void project(const Tile<B> *w,const Input *x,int nb,float *y,size_t stride,int start=0,int end=0) {
+        if constexpr (!panel) {
+            start=0;
+            end=nb;
+        }
+        w+=start/B;
 #if QROX_VNNI
         __m512 sums[N];
-        for(int t=0;t<N;++t) sums[t]=_mm512_setzero_ps();
-        for(int base=0;base<nb;base+=B,++w) {
+        for(int t=0;t<N;++t) sums[t]=start ? _mm512_loadu_ps(y+t*stride) : _mm512_setzero_ps();
+        for(int base=start;base<end;base+=B,++w) {
             // Keep block offsets constant in the inner dot products.
             #if defined(__clang__)
             #pragma clang loop unroll(full)
@@ -95,17 +100,38 @@ class qrox_dense final : public tensor_traits_base {
         for(int t=0;t<N;++t) _mm512_storeu_ps(y+t*stride,sums[t]);
 #else
         for(int t=0;t<N;++t) for(int l=0;l<16;++l) {
-            float sum=0;
-            for(int i=0;i<nb;++i) {
+            float sum=start ? y[t*stride+l] : 0;
+            for(int i=start;i<end;++i) {
                 const auto &a=x[t*nb+i];
                 int acc=a.correction;
                 for(int j=0;j<8;++j) for(int b=0;b<4;++b)
-                    acc+=int(w[i/B].qs[i%B][j][l][b])*((const int8_t*)a.qs)[4*j+b];
-                sum=std::fma(qrox::fp32(w[i/B].d[i%B][l])*a.d,float(acc),sum);
+                    acc+=int(w[(i-start)/B].qs[i%B][j][l][b])*((const int8_t*)a.qs)[4*j+b];
+                sum=std::fma(qrox::fp32(w[(i-start)/B].d[i%B][l])*a.d,float(acc),sum);
             }
             y[t*stride+l]=sum;
         }
 #endif
+    }
+    // Keep one K panel of a 16-row weight tile hot while processing up to
+    // four groups of eight tokens. Preserve the single-pass FMA order.
+    template<int B> static void prefill(const Tile<B> *w,const Input *q,int nb,
+                                        float *out,int rows,int n,int tiles,int ith,int nth) {
+        const int groups=n/8;
+        const int span=tiles>=nth ? 4 : 2;
+        const int chunks=(groups+span-1)/span;
+        const int tasks=tiles*chunks;
+        for(int task=int(int64_t(tasks)*ith/nth);task<int(int64_t(tasks)*(ith+1)/nth);++task) {
+            const int r=task/chunks, first=(task%chunks)*span;
+            const auto *weights=w+r*(nb/B);
+            alignas(64) float tmp[32*16];
+            const int count=std::min(span,groups-first);
+            for(int k=0;k<nb;k+=16) {
+                for(int g=0;g<count;++g)
+                    project<8,false,true>(weights,q+(first+g)*8*nb,nb,tmp+g*128,16,k,std::min(k+16,nb));
+            }
+            for(int t=0;t<count*8;++t)
+                memcpy(out+size_t(first*8+t)*rows+r*16,tmp+t*16,16*sizeof(float));
+        }
     }
     static bool parallel_quant(const ggml_tensor *op) {
         static const bool enabled=[] {
@@ -166,7 +192,19 @@ class qrox_dense final : public tensor_traits_base {
         }();
         const int tiles=rows/16;
         const int width=narrow || (tiles<nth && n<=8) ? 4 : 8;
-        const int groups=(n+width-1)/width;
+        static const bool panels=[] {
+            const char *v=std::getenv("QROX_Q8_PANEL");
+            return v && !std::strcmp(v,"1");
+        }();
+        int offset=0;
+        if(panels && width==8 && n>=16 && nb>16) {
+            auto *dst=(float*)op->data;
+            if(paired()) prefill((const Tile<2>*)w->data,q,nb,dst,rows,n,tiles,ith,nth);
+            else prefill((const Tile<1>*)w->data,q,nb,dst,rows,n,tiles,ith,nth);
+            offset=n/8*8;
+            if(offset==n) return true;
+        }
+        const int groups=(n-offset+width-1)/width;
         static const bool contiguous=[] {
             const char *v=std::getenv("QROX_CONTIGUOUS");
             return v && std::strcmp(v,"1")==0;
@@ -186,7 +224,7 @@ class qrox_dense final : public tensor_traits_base {
                     (const block_q8_0*)w->data+row*nb,0,shared,0,1);
                 continue;
             }
-            int r=tile/groups, col=width*(tile%groups);
+            int r=tile/groups, col=offset+width*(tile%groups);
             auto *in=q+col*nb;
             auto *out=(float*)op->data+col*rows+r*16;
             auto dispatch=[&](const auto *a) {

@@ -206,6 +206,7 @@ def measure(args, mode, jobs, log):
                     packed_bf16=packed_bf16, packed_tensors=packed_bf16+packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
                     expert_width=env["QROX_EXPERT_WIDTH"] if env["QROX_PACK"] == "1" else None,
                     q8_pair=env["QROX_Q8_PAIR"] == "1",
+                    q8_panel=bool(packed8) and env.get("QROX_Q8_PANEL")=="1",
                     q8_width=(4 if env.get("QROX_Q8_WIDTH") == "4" else 8) if packed8 else None)
     finally:
         server.terminate()

@@ -1,0 +1,34 @@
+name: Q8 prefill panels
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  projections:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: cpu
+        run: |
+          lscpu | grep '^Model name'
+          if grep -qw avx512_vnni /proc/cpuinfo; then
+            echo "vnni=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.cpu.outputs.vnni == 'yes'
+        run: |
+          ./build.sh --verify-only
+          export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_PREFILL_ONLY=1
+          for pair in 0 1; do
+            export QROX_Q8_PAIR=$pair
+            for flag in 0 1; do
+              QROX_DUMP_DENSE="$RUNNER_TEMP/result-$flag" QROX_Q8_PANEL=$flag build/dense 7 2 > /dev/null
+            done
+            cmp "$RUNNER_TEMP/result-0" "$RUNNER_TEMP/result-1"
+          done
+          export QROX_Q8_PAIR=0
+          for flag in 0 1 1 0; do
+            echo "Panel=$flag"
+            QROX_Q8_PANEL=$flag build/dense 2 20
+          done

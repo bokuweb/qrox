@@ -27,6 +27,7 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool,bool bf=fa
     printf("repack K=%d rows=%d ms=%.2f\n",k,rows,std::chrono::duration<double,std::milli>(Clock::now()-begin).count());
     for(int b:{1,2,3,4,5,6,7,8,17,128,512}) {
         if(!bf && b==512) continue;
+        if(getenv("QROX_PREFILL_ONLY") && b<16) continue;
         if(bf && rows>128 && b!=1 && b!=6 && b!=128 && b!=512) continue;
         if(getenv("QROX_SOLO") && b!=1) continue;
         if(rows>32768 && b>6) break;
@@ -70,6 +71,11 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool,bool bf=fa
         if(bf) printf("BF16 rel_l2=%g ",sqrt(d2/a2));
         else printf("Q8 ");
         printf("K=%d rows=%d B=%d max_abs=%g base_us=%.1f packed_us=%.1f %.3fx\n",k,rows,b,error,a,z,a/z);
+        if(const char *path=getenv("QROX_DUMP_DENSE")) {
+            static FILE *dump=fopen(path,"wb");
+            if(!dump || fwrite(y[1]->data,sizeof(float),size_t(rows)*b,dump)!=size_t(rows)*b ||
+               fflush(dump)) std::abort();
+        }
         fflush(stdout);
     }
     ggml_backend_buffer_free(buf);
