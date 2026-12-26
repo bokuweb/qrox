@@ -40,3 +40,18 @@ class Weights(unittest.TestCase):
         self.assertIn("B=128 measured=2/2", out.getvalue())
         with self.assertRaises(ValueError):
             summarize(shapes, lines*2)
+
+    def test_panel_comparison(self):
+        shapes = {(2048,512):2, (2048,248320):1}
+        lines = []
+        for flag, us in [(0, 90), (1, 45), (1, 55), (0, 110)]:
+            lines.append(f"Panel={flag}")
+            for b in (17, 128):
+                lines.append(f"Q8 K=2048 rows=512 B={b} max_abs=0 base_us=200 packed_us={us}")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            summarize(shapes, lines)
+        self.assertEqual(out.getvalue().count("off/on=2.000x base/off=2.000x base/on=4.000x"), 2)
+        for partial in (lines[1:], lines[2:]):
+            with self.assertRaises(ValueError):
+                summarize(shapes, partial)

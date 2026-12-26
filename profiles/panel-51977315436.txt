@@ -1,0 +1,79 @@
+https://github.com/bokuweb/qrox/actions/runs/51977315436
+c026e7f, 2 threads, QROX_CONTIGUOUS=1, synthetic Q8_0, QROX_Q8_PAIR=0
+Model name:                              INTEL(R) XEON(R) PLATINUM 8573C
+Panel=0
+Q8 K=256 rows=8192 B=17 max_abs=3.8147e-06 base_us=579.5 packed_us=107.2 5.404x
+Q8 K=256 rows=8192 B=128 max_abs=3.8147e-06 base_us=4224.5 packed_us=922.7 4.579x
+Q8 K=512 rows=2048 B=17 max_abs=5.72205e-06 base_us=254.8 packed_us=52.9 4.815x
+Q8 K=512 rows=2048 B=128 max_abs=5.72205e-06 base_us=1890.4 packed_us=359.1 5.264x
+Q8 K=2048 rows=512 B=17 max_abs=2.28882e-05 base_us=234.2 packed_us=61.5 3.810x
+Q8 K=2048 rows=512 B=128 max_abs=1.90735e-05 base_us=1756.9 packed_us=418.2 4.201x
+Q8 K=4096 rows=2048 B=17 max_abs=4.57764e-05 base_us=1859.4 packed_us=474.2 3.921x
+Q8 K=4096 rows=2048 B=128 max_abs=5.34058e-05 base_us=13467.9 packed_us=3095.0 4.351x
+Q8 K=8192 rows=256 B=17 max_abs=6.86646e-05 base_us=463.7 packed_us=148.4 3.124x
+Q8 K=8192 rows=256 B=128 max_abs=9.15527e-05 base_us=3489.9 packed_us=936.6 3.726x
+Q8 K=8192 rows=260 B=17 max_abs=6.10352e-05 base_us=501.2 packed_us=167.0 3.001x
+Q8 K=8192 rows=260 B=128 max_abs=9.15527e-05 base_us=3506.7 packed_us=1033.7 3.392x
+Q8 K=2048 rows=64 B=17 max_abs=1.14441e-05 base_us=36.5 packed_us=20.2 1.801x
+Q8 K=2048 rows=64 B=128 max_abs=1.71661e-05 base_us=259.1 packed_us=120.7 2.147x
+Q8 K=2048 rows=8192 B=17 max_abs=2.28882e-05 base_us=3863.3 packed_us=1089.9 3.545x
+Q8 K=2048 rows=8192 B=128 max_abs=2.67029e-05 base_us=27993.0 packed_us=6251.7 4.478x
+Q8 K=2048 rows=12288 B=17 max_abs=2.28882e-05 base_us=5801.9 packed_us=1948.6 2.978x
+Q8 K=2048 rows=12288 B=128 max_abs=2.67029e-05 base_us=42379.2 packed_us=9287.1 4.563x
+Panel=1
+Q8 K=256 rows=8192 B=17 max_abs=3.8147e-06 base_us=579.5 packed_us=111.9 5.178x
+Q8 K=256 rows=8192 B=128 max_abs=3.8147e-06 base_us=4216.9 packed_us=972.4 4.337x
+Q8 K=512 rows=2048 B=17 max_abs=5.72205e-06 base_us=258.9 packed_us=51.5 5.028x
+Q8 K=512 rows=2048 B=128 max_abs=5.72205e-06 base_us=1827.9 packed_us=405.0 4.514x
+Q8 K=2048 rows=512 B=17 max_abs=2.28882e-05 base_us=242.6 packed_us=61.5 3.946x
+Q8 K=2048 rows=512 B=128 max_abs=1.90735e-05 base_us=1753.8 packed_us=418.4 4.192x
+Q8 K=4096 rows=2048 B=17 max_abs=4.57764e-05 base_us=1848.4 packed_us=548.1 3.372x
+Q8 K=4096 rows=2048 B=128 max_abs=5.34058e-05 base_us=13300.9 packed_us=3030.0 4.390x
+Q8 K=8192 rows=256 B=17 max_abs=6.86646e-05 base_us=495.3 packed_us=144.4 3.429x
+Q8 K=8192 rows=256 B=128 max_abs=9.15527e-05 base_us=3485.6 packed_us=930.0 3.748x
+Q8 K=8192 rows=260 B=17 max_abs=6.10352e-05 base_us=474.5 packed_us=160.7 2.953x
+Q8 K=8192 rows=260 B=128 max_abs=9.15527e-05 base_us=3502.1 packed_us=1030.7 3.398x
+Q8 K=2048 rows=64 B=17 max_abs=1.14441e-05 base_us=37.6 packed_us=19.9 1.891x
+Q8 K=2048 rows=64 B=128 max_abs=1.71661e-05 base_us=258.3 packed_us=118.7 2.177x
+Q8 K=2048 rows=8192 B=17 max_abs=2.28882e-05 base_us=3852.2 packed_us=1120.0 3.439x
+Q8 K=2048 rows=8192 B=128 max_abs=2.67029e-05 base_us=28233.4 packed_us=6370.3 4.432x
+Q8 K=2048 rows=12288 B=17 max_abs=2.28882e-05 base_us=5821.1 packed_us=1715.6 3.393x
+Q8 K=2048 rows=12288 B=128 max_abs=2.67029e-05 base_us=42419.0 packed_us=9604.4 4.417x
+Panel=1
+Q8 K=256 rows=8192 B=17 max_abs=3.8147e-06 base_us=580.4 packed_us=111.8 5.190x
+Q8 K=256 rows=8192 B=128 max_abs=3.8147e-06 base_us=4224.4 packed_us=786.6 5.371x
+Q8 K=512 rows=2048 B=17 max_abs=5.72205e-06 base_us=255.7 packed_us=51.6 4.957x
+Q8 K=512 rows=2048 B=128 max_abs=5.72205e-06 base_us=1889.4 packed_us=360.0 5.248x
+Q8 K=2048 rows=512 B=17 max_abs=2.28882e-05 base_us=235.6 packed_us=61.8 3.814x
+Q8 K=2048 rows=512 B=128 max_abs=1.90735e-05 base_us=1735.1 packed_us=417.4 4.157x
+Q8 K=4096 rows=2048 B=17 max_abs=4.57764e-05 base_us=1855.1 packed_us=542.1 3.422x
+Q8 K=4096 rows=2048 B=128 max_abs=5.34058e-05 base_us=13391.8 packed_us=3016.4 4.440x
+Q8 K=8192 rows=256 B=17 max_abs=6.86646e-05 base_us=491.9 packed_us=144.3 3.408x
+Q8 K=8192 rows=256 B=128 max_abs=9.15527e-05 base_us=3463.3 packed_us=924.6 3.746x
+Q8 K=8192 rows=260 B=17 max_abs=6.10352e-05 base_us=496.8 packed_us=174.5 2.847x
+Q8 K=8192 rows=260 B=128 max_abs=9.15527e-05 base_us=3527.2 packed_us=1045.3 3.374x
+Q8 K=2048 rows=64 B=17 max_abs=1.14441e-05 base_us=36.9 packed_us=20.6 1.793x
+Q8 K=2048 rows=64 B=128 max_abs=1.71661e-05 base_us=257.2 packed_us=118.9 2.164x
+Q8 K=2048 rows=8192 B=17 max_abs=2.28882e-05 base_us=3838.7 packed_us=1090.9 3.519x
+Q8 K=2048 rows=8192 B=128 max_abs=2.67029e-05 base_us=27824.1 packed_us=6419.9 4.334x
+Q8 K=2048 rows=12288 B=17 max_abs=2.28882e-05 base_us=5739.3 packed_us=1666.1 3.445x
+Q8 K=2048 rows=12288 B=128 max_abs=2.67029e-05 base_us=42043.7 packed_us=9630.2 4.366x
+Panel=0
+Q8 K=256 rows=8192 B=17 max_abs=3.8147e-06 base_us=1030.7 packed_us=188.3 5.473x
+Q8 K=256 rows=8192 B=128 max_abs=3.8147e-06 base_us=4216.7 packed_us=928.0 4.544x
+Q8 K=512 rows=2048 B=17 max_abs=5.72205e-06 base_us=257.5 packed_us=52.6 4.895x
+Q8 K=512 rows=2048 B=128 max_abs=5.72205e-06 base_us=1892.1 packed_us=364.4 5.193x
+Q8 K=2048 rows=512 B=17 max_abs=2.28882e-05 base_us=237.0 packed_us=61.5 3.852x
+Q8 K=2048 rows=512 B=128 max_abs=1.90735e-05 base_us=1751.9 packed_us=413.2 4.240x
+Q8 K=4096 rows=2048 B=17 max_abs=4.57764e-05 base_us=1856.7 packed_us=453.4 4.095x
+Q8 K=4096 rows=2048 B=128 max_abs=5.34058e-05 base_us=13515.4 packed_us=3116.5 4.337x
+Q8 K=8192 rows=256 B=17 max_abs=6.86646e-05 base_us=494.2 packed_us=147.7 3.346x
+Q8 K=8192 rows=256 B=128 max_abs=9.15527e-05 base_us=3467.9 packed_us=929.0 3.733x
+Q8 K=8192 rows=260 B=17 max_abs=6.10352e-05 base_us=493.6 packed_us=156.3 3.158x
+Q8 K=8192 rows=260 B=128 max_abs=9.15527e-05 base_us=3510.5 packed_us=1036.9 3.385x
+Q8 K=2048 rows=64 B=17 max_abs=1.14441e-05 base_us=36.6 packed_us=20.4 1.799x
+Q8 K=2048 rows=64 B=128 max_abs=1.71661e-05 base_us=261.6 packed_us=117.7 2.222x
+Q8 K=2048 rows=8192 B=17 max_abs=2.28882e-05 base_us=3833.9 packed_us=922.3 4.157x
+Q8 K=2048 rows=8192 B=128 max_abs=2.67029e-05 base_us=27856.8 packed_us=6303.2 4.419x
+Q8 K=2048 rows=12288 B=17 max_abs=2.28882e-05 base_us=5767.6 packed_us=1859.6 3.102x
+Q8 K=2048 rows=12288 B=128 max_abs=2.67029e-05 base_us=41985.9 packed_us=9338.3 4.496x

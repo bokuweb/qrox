@@ -64,8 +64,7 @@ def estimate(paths):
     return totals, shapes
 
 
-def summarize(shapes, lines):
-    """Per-shape medians multiplied by occurrence count. Exclude logits for prefill."""
+def timings(lines):
     samples = {}
     for line in lines:
         match = re.search(r"Q8 K=(\d+) rows=(\d+) B=(\d+) .*base_us=([\d.]+) packed_us=([\d.]+)", line)
@@ -78,6 +77,43 @@ def summarize(shapes, lines):
         samples[key] = float(base), float(packed)
     if not samples:
         raise ValueError("No dense timings")
+    return samples
+
+
+def panel_summary(shapes, lines):
+    """Average the two per-shape medians per setting in an ABBA panel run."""
+    flags, runs = [], []
+    for line in lines:
+        if line.startswith("Panel="):
+            flags.append(line.strip())
+            runs.append([])
+        elif runs:
+            runs[-1].append(line)
+    if flags != ["Panel=0", "Panel=1", "Panel=1", "Panel=0"]:
+        raise ValueError("Expected panel runs 0,1,1,0")
+    data = [timings(run) for run in runs]
+    for batch in (17, 128):
+        off = on = base = 0.
+        for (k, rows), n in shapes.items():
+            if rows == 248320:
+                continue
+            key = k, rows, batch
+            if any(key not in run for run in data):
+                raise ValueError(f"Missing Q8 panel measurement for {key}")
+            base += sum(run[key][0] for run in data)*n/4
+            off += (data[0][key][1]+data[3][key][1])*n/2
+            on += (data[1][key][1]+data[2][key][1])*n/2
+        if min(base, off, on) <= 0:
+            raise ValueError("Nonpositive panel timing")
+        print(f"Q8 B={batch} base={base/1000:.2f} ms off={off/1000:.2f} ms on={on/1000:.2f} ms "
+              f"off/on={off/on:.3f}x base/off={base/off:.3f}x base/on={base/on:.3f}x")
+
+
+def summarize(shapes, lines):
+    """Per-shape medians multiplied by occurrence count. Exclude logits for prefill."""
+    if any(line.startswith("Panel=") for line in lines):
+        return panel_summary(shapes, lines)
+    samples = timings(lines)
     for batch in (1, 6, 128):
         count, total, base, packed = 0, 0, 0., 0.
         for (k, rows), n in shapes.items():
@@ -97,7 +133,7 @@ def summarize(shapes, lines):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("shards", nargs="+", type=Path)
-    parser.add_argument("--profile", type=Path, help="stdout of one build/dense run")
+    parser.add_argument("--profile", type=Path, help="stdout of one build/dense run or a Q8 panel comparison")
     args = parser.parse_args()
     totals, shapes = estimate(args.shards)
     total = sum(totals.values())
