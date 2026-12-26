@@ -18,13 +18,18 @@ def measure(variant, config, threads):
             "-npl", ",".join(map(str, config.parallel)), "--output-format", "jsonl"]
     p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     packed = p.stdout.count("QROX_PACKED_Q5 ")
-    if not p.returncode and variant == "qrox" and os.getenv("QROX_PACK") == "1" and not packed:
-        raise RuntimeError("No Q5_K tensors repacked. Check model, VNNI support and build.")
+    packed4 = p.stdout.count("QROX_PACKED_Q4 ")
+    if not p.returncode and variant == "qrox" and os.getenv("QROX_PACK") == "1":
+        if not packed:
+            raise RuntimeError("No Q5_K tensors repacked. Check model, VNNI support and build.")
+        if os.getenv("QROX_Q4") == "1" and not packed4:
+            raise RuntimeError("No Q4_K tensors repacked. Check model and build.")
     rows = []
     for line in p.stdout.splitlines():
         if '{"n_kv_max"' in line:
             row, _ = json.JSONDecoder().raw_decode(line[line.index('{"n_kv_max"'):])
-            row["packed_tensors"] = packed
+            row["packed_tensors"] = packed+packed4
+            row["packed_q4"] = packed4
             rows.append(row)
     if p.returncode or sorted(r["pl"] for r in rows) != sorted(config.parallel):
         raise RuntimeError(p.stdout[-3000:])

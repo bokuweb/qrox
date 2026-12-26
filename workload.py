@@ -38,8 +38,9 @@ def measure(args, mode, jobs, log):
     if mode.startswith("copy"):
         cmd += ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-n", "3",
                 "--spec-ngram-simple-size-m", mode[4:]]
-    use_pack = (args.pack_copy and mode.startswith("copy")) or mode in ("pack", "dynamic") or (args.pack_mtp and mode.startswith("mtp"))
-    env = dict(os.environ, QROX_PACK=str(int(use_pack)), QROX_DYNAMIC=str(int(mode == "dynamic")))
+    use_pack = (args.pack_copy and mode.startswith("copy")) or mode in ("pack", "dynamic", "pack4") or (args.pack_mtp and mode.startswith("mtp"))
+    env = dict(os.environ, QROX_PACK=str(int(use_pack)), QROX_DYNAMIC=str(int(mode == "dynamic")),
+               QROX_Q4=str(int(mode=="pack4")))
     server = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
 
     def request(job):
@@ -70,9 +71,13 @@ def measure(args, mode, jobs, log):
                         break
             except (URLError, TimeoutError):
                 time.sleep(.5)
-        packed = 0
+        packed = packed4 = 0
         if env["QROX_PACK"] == "1":
-            packed = Path(log.name).read_bytes().count(b"QROX_PACKED_Q5 ")
+            startup = Path(log.name).read_bytes()
+            packed = startup.count(b"QROX_PACKED_Q5 ")
+            packed4 = startup.count(b"QROX_PACKED_Q4 ")
+            if mode=="pack4" and not packed4:
+                raise RuntimeError("No Q4_K tensors repacked, see " + log.name)
             if not packed:
                 raise RuntimeError("No Q5_K tensors repacked, see " + log.name)
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
@@ -92,7 +97,7 @@ def measure(args, mode, jobs, log):
                     single_tps=rows[0]["predicted_per_second"] if len(rows)==1 else None,
                     correct=sum(r["correct"] for r in rows) if len(rows)>1 else None,
                     accepted_ratio=accepted/draft if draft else None, timings=rows, command=cmd,
-                    pack=env["QROX_PACK"], packed_tensors=packed)
+                    pack=env["QROX_PACK"], packed_tensors=packed+packed4, packed_q4=packed4)
     finally:
         server.terminate()
         try:
@@ -137,7 +142,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=["base","qrox","pack","dynamic","copy4","copy8","copy16","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=["base","qrox","pack","pack4","dynamic","copy4","copy8","copy16","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--pack-copy", action="store_true")
     p.add_argument("--pack-mtp", action="store_true")
@@ -156,7 +161,7 @@ def main():
         p.error("Check model and positive options")
     if len(set(args.modes)) != len(args.modes):
         p.error("Specify unique modes")
-    if {"pack","dynamic"}.intersection(args.modes) or args.pack_mtp or args.pack_copy:
+    if {"pack","pack4","dynamic"}.intersection(args.modes) or args.pack_mtp or args.pack_copy:
         cpu = Path("/proc/cpuinfo")
         if not cpu.exists() or "avx512_vnni" not in cpu.read_text().split():
             p.error("Pack requires Linux AVX-512 VNNI. Use --modes base qrox mtp2 mtp4 elsewhere.")

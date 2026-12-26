@@ -1,0 +1,46 @@
+"""Ranking checks for deterministic generation and six simultaneous extractions."""
+import contextlib
+import io
+import unittest
+from workload import score, select
+
+
+def single(mode, rate, digest="same"):
+    return dict(parallel=1,mode=mode,single_tps=rate,timings=[{"token_hash":digest}])
+
+
+def long(mode, seconds, correct=30):
+    return dict(parallel=6,mode=mode,seconds=seconds,correct=correct)
+
+
+def report(rows):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        select(rows)
+    return out.getvalue()
+
+
+class Rankings(unittest.TestCase):
+    def test_separate_winners(self):
+        rows = [single("base",26.8),single("copy8",107.2),single("pack4",29),
+                long("base",52.8),long("copy8",50),long("pack4",13.2)]
+        summary = report(rows)
+        self.assertIn("B=1 best=copy8",summary)
+        self.assertIn("B=6 best=pack4",summary)
+        self.assertEqual(summary.count("vs base 4.000x"),2)
+
+    def test_reject_any_mismatch(self):
+        rows = [single("base",26.8),single("copy8",150),single("copy8",155,"drift"),
+                long("base",52.8),long("pack4",10),long("pack4",10,29)]
+        summary = report(rows)
+        self.assertEqual(summary.count("best=base"),2)
+        self.assertNotIn("vs base 4.000x",summary)
+
+    def test_unstable_baseline(self):
+        summary = report([single("base",26),single("base",27,"drift"),single("copy8",40)])
+        self.assertIn("No eligible mode 1",summary)
+
+    def test_strict_fields(self):
+        self.assertEqual(score('{"v":true}', {"v":1}),0)
+        self.assertEqual(score('{"v":1}', {"v":1}),1)
+        self.assertEqual(score('{"v":1} extra', {"v":1}),0)

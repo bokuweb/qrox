@@ -52,7 +52,7 @@ QROX_DECODE=1 QROX_PREFETCH=1 ./build.sh --verify-only
 ./profile.sh 32 150
 ```
 
-同じ乱数シードで 256 個の expert から各系列 8 個を毎回選び直す。各 expert は別アドレスで、重みの値は 8 パターンを繰り返す。常駐スレッドを使い、初めの 8 回を捨ててグラフ実行時間の中央値と p95 を CSV に出力する。順序は base → qrox → qrox → base。通常配置では出力の累積ハッシュを照合する。再配置した Q5_K は同一ビルド内でハッシュの再現性を確認し、ビルド間では一時保存した参照出力と全測定反復の全要素を比較する。最大絶対誤差の許容値は 0.0001。
+同じ乱数シードで 256 個の expert から各系列 8 個を毎回選び直す。各 expert は別アドレスで、重みの値は 8 パターンを繰り返す。常駐スレッドを使い、初めの 8 回を捨ててグラフ実行時間の中央値と p95 を CSV に出力する。順序は base → qrox → qrox → base。通常配置では出力の累積ハッシュを照合する。再配置した Q5_K と Q4_K は同一ビルド内でハッシュの再現性を確認し、ビルド間では一時保存した参照出力と全測定反復の全要素を比較する。最大絶対誤差の許容値は 0.0001。
 
 集計値は各 2 回の中央値を平均し、MTP を除く 40 層の gate/up/down の出現数で加重した合計。IQ4_XS、Q4_K、Q5_K の gate/up がそれぞれ 16、48、16 回、Q5_K、Q6_K の down が 32、8 回。グラフ呼び出しの費用も含むため、モデル全体での時間配分や tokens/s はこの値だけでは決まらない。特に x86 の repack 経路は別途モデルで測る必要がある。
 
@@ -140,3 +140,16 @@ B=1 の改善は主に Q5_K down（597 → 365 µs）。B=6 と 128 で低下し
 `python3 workload.py "$model" cases.json --modes base copy4 copy8 copy16 --runs 3` は固定版 llama.cpp の ngram-simple を使う。直前の 3 トークンと一致する部分を履歴から探し、続く最大 4、8、16 トークンをモデルが検証する。`--pack-copy` で再配置を併用できる。候補が見つからなければ通常生成に戻る。各リクエストの timings と、入力時間＋生成時間が最長のリクエストの内訳を記録する。6 件は重なるので各リクエストの時間を合算しない。
 
 単独比較に base があれば基準と全 128 トークンの ID が一致した設定だけを採用する。複数回の base が異なる場合も判定を保留する。4 倍の目標と残り倍率は同時測定した base から計算する。
+
+
+## Q4_K の追加比較
+
+`QROX_Q4=1` は `QROX_PACK=1` に加えて指定する。Q4_K の Gate と Up は 2 行分の 256 要素ブロックを 288 バイトに並べ替える。Q5_K の上位ビット処理はコンパイル時に省く。比較用の `pack` は Q5_K のみ、`pack4` は Q5_K と Q4_K の両方を対象とする。Q4_K が一つも再配置されなければ pack4 をエラーにする。
+
+```sh
+QROX_Q4=1 ./build.sh --verify-only
+QROX_Q4=1 QROX_PACK=1 ./profile.sh 32 150
+QROX_Q4=1 QROX_PACK=1 python3 bench.py "$model" --out build/pack4.jsonl
+python3 workload.py "$model" cases.json --modes base pack pack4 dynamic copy8 mtp2 --runs 3
+python3 -m unittest test_workload
+```
