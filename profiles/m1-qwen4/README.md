@@ -216,8 +216,8 @@ unset QROX_VERIFY_DOT
 2048 の qrox 開始から約 280 秒後に macOS sample で 3 秒間、5 ms 間隔で取得。スタック先頭に現れた量子化内積は Q5_K が 1,293、Q6_K が 741、Q4_K が 118 サンプル。待機スレッドを含み、全期間の CPU 時間比率には換算できない。この試行のみサンプリング負荷がある。いずれの設定も以前の 512・既定での qrox 232.51 秒を超えた。実行順、ページ読み込み、投入順による分割位置の違いがあるため、既定設定を変更する根拠にはしない。
 
 ```sh
-for opts in '--ubatch 2048' '--ubatch 512 --no-checkpoints'; do
-    python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 2048 --limit 128 \
-        --low-memory --six-only --modes qrox base --runs 1 $opts --out "build/check-${opts##* }"
-done
+python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 2048 --limit 128 \
+    --low-memory --six-only --modes qrox base --runs 1 --ubatch 2048 --out build/check-2048
+python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 2048 --limit 128 \
+    --low-memory --six-only --modes qrox base --runs 1 --ubatch 512 --no-checkpoints --out build/check-512nc
 ```
