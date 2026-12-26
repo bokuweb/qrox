@@ -31,7 +31,6 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
     ggml_backend_buffer_t buf=nullptr;
     if(type==GGML_TYPE_Q5_K && getenv("PROFILE_PACK")) buf=install_pack(ctx,w);
     for (int b : {1,6,128}) {
-        if(b==128 && type!=GGML_TYPE_Q5_K) continue;
         int iterations=b==128?std::max(3,reps/16):reps;
         auto *x = ggml_new_tensor_3d(ctx,GGML_TYPE_F32,k,k==512 ? 8 : 1,b);
         std::generate_n((float*)x->data,ggml_nelements(x),draw);

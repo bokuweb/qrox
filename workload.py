@@ -71,7 +71,10 @@ def measure(args, mode, jobs, log):
         accepted = sum(r.get("draft_n_accepted",0) for r in rows)
         if mode.startswith("mtp") and not draft:
             raise RuntimeError("No draft tokens reported")
+        generated = sum(r["predicted_n"] for r in rows)
         return dict(mode=mode, parallel=len(jobs), seconds=elapsed,
+                    input_tokens=sum(r["prompt_n"] for r in rows), output_tokens=generated,
+                    end_to_end_tps=generated/elapsed, draft_tokens=draft, accepted_tokens=accepted,
                     single_tps=rows[0]["predicted_per_second"] if len(rows)==1 else None,
                     correct=sum(r["correct"] for r in rows) if len(rows)>1 else None,
                     accepted_ratio=accepted/draft if draft else None, timings=rows, command=cmd,

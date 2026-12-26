@@ -26,7 +26,13 @@ for variant in ("base", "qrox"):
                 if not exact and not verified:
                     raise SystemExit(f"Output mismatch {key}")
                 samples.setdefault((key, variant), []).append(float(row["median_us"]))
-if len(checks) not in (10,12) or len(samples) != 2*len(checks) or any(len(s) != 2 for s in samples.values()):
+shapes = {(t,k,b) for t,k,b,_ in checks}
+decode = {(t,k,b) for t,k in counts for b in (1,6)}
+prefill = {(t,k,128) for t,k in counts}
+legacy = {shape for shape in prefill if shape[0]=="q5_K"}
+if (shapes not in (decode, decode|legacy, decode|prefill)
+    or len({key[3] for key in checks}) != 1
+    or len(samples) != 2*len(checks) or any(len(s) != 2 for s in samples.values())):
     raise SystemExit("Incomplete results")
 print("B type K baseline_us qrox_us speedup")
 for batch in sorted({key[2] for key in checks}):
@@ -39,5 +45,5 @@ for batch in sorted({key[2] for key in checks}):
         totals[0] += a * counts[typ, k]
         totals[1] += z * counts[typ, k]
         print(b, typ, k, f"{a:.1f} {z:.1f} {a/z:.3f}x")
-    print("Q5_K only (ms)" if batch==128 else "Weighted sum (ms)", *(round(t/1000, 2) for t in totals),
+    print("Q5_K only (ms)" if batch==128 and shapes==decode|legacy else "Weighted sum (ms)", *(round(t/1000, 2) for t in totals),
           f"{totals[0]/totals[1]:.3f}x")
