@@ -25,10 +25,14 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool,bool bf=fa
     auto begin=Clock::now();
     auto buf=install_pack(ctx,packed);
     printf("repack K=%d rows=%d ms=%.2f\n",k,rows,std::chrono::duration<double,std::milli>(Clock::now()-begin).count());
-    for(int b:{1,2,3,4,5,6,7,8,17,128,512}) {
+    const bool edges=getenv("QROX_Q8_EDGES");
+    const std::vector<int> batches=edges
+        ? std::vector<int>{7,8,9,10,11,12,13,14,15,16,17,23,31}
+        : std::vector<int>{1,2,3,4,5,6,7,8,17,128,512};
+    for(int b:batches) {
         if(getenv("QROX_SHORT_SIX") && b!=6) continue;
         if(!bf && b==512) continue;
-        if(getenv("QROX_PREFILL_ONLY") && b<16) continue;
+        if(!edges && getenv("QROX_PREFILL_ONLY") && b<16) continue;
         if(bf && rows>128 && b!=1 && b!=6 && b!=128 && b!=512) continue;
         if(getenv("QROX_SOLO") && b!=1) continue;
         if(rows>32768 && b>6) break;
@@ -99,6 +103,12 @@ int main(int argc,char **argv) {
         run(8192,16,nth,reps,pool);
         run(2048,16,nth,reps,pool);
         run(8192,260,nth,reps,pool);
+        run(2048,64,nth,reps,pool);
+        ggml_threadpool_free(pool);
+        return 0;
+    }
+    if(getenv("QROX_Q8_EDGES")) {
+        run(256,260,nth,reps,pool);
         run(2048,64,nth,reps,pool);
         ggml_threadpool_free(pool);
         return 0;

@@ -23,8 +23,11 @@ jobs:
           for pair in 0 1; do
             export QROX_Q8_PAIR=$pair
             for flag in 0 1 group; do
+              QROX_Q8_EDGES=1 QROX_DUMP_DENSE="$RUNNER_TEMP/edge-$flag" QROX_Q8_INTERLEAVE=$flag build/dense 7 2 > /dev/null
               QROX_DUMP_DENSE="$RUNNER_TEMP/result-$flag" QROX_Q8_INTERLEAVE=$flag build/dense 7 2 > /dev/null
             done
+            cmp "$RUNNER_TEMP/edge-0" "$RUNNER_TEMP/edge-1"
+            cmp "$RUNNER_TEMP/edge-0" "$RUNNER_TEMP/edge-group"
             cmp "$RUNNER_TEMP/result-0" "$RUNNER_TEMP/result-1"
             cmp "$RUNNER_TEMP/result-0" "$RUNNER_TEMP/result-group"
           done
