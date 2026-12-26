@@ -23,6 +23,18 @@ def score(content, expected):
     return sum(k in obj and type(obj[k]) is type(v) and obj[k] == v for k, v in expected.items())
 
 
+def drafting(mode):
+    spec, options = [], []
+    if mode.startswith("copy") or mode == "cascade":
+        spec.append("ngram-simple")
+        options += ["--spec-ngram-simple-size-n", "3", "--spec-ngram-simple-size-m",
+                    "8" if mode == "cascade" else mode[4:]]
+    if mode.startswith("mtp") or mode == "cascade":
+        spec.append("draft-mtp")
+        options += ["--spec-draft-n-max", "2" if mode == "cascade" else mode[3:]]
+    return spec, options
+
+
 def measure(args, mode, jobs, log):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -33,12 +45,12 @@ def measure(args, mode, jobs, log):
            "--host", "127.0.0.1", "--port", str(port), "-np", str(len(jobs)),
            "-c", str(args.ctx * len(jobs)), "-t", str(args.threads), "-tb", str(args.threads),
            "-ub", str(args.ubatch), "-b", str(max(2048, args.ubatch))]
-    if mode.startswith("mtp"):
-        cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", mode[3:]]
-    if mode.startswith("copy"):
-        cmd += ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-n", "3",
-                "--spec-ngram-simple-size-m", mode[4:]]
-    use_pack = (args.pack_copy and mode.startswith("copy")) or mode in ("pack", "dynamic", "pack4", "hybrid") or (args.pack_mtp and mode.startswith("mtp"))
+    spec, options = drafting(mode)
+    if spec:
+        cmd += ["--spec-type", ",".join(spec), *options]
+    use_pack = (mode in ("pack", "dynamic", "pack4", "hybrid")
+                or (args.pack_mtp and "draft-mtp" in spec)
+                or (args.pack_copy and "ngram-simple" in spec))
     env = dict(os.environ, QROX_PACK=str(int(use_pack)), QROX_DYNAMIC="decode" if mode=="hybrid" else str(int(mode == "dynamic")),
                QROX_Q4=str(int(mode=="pack4")))
     server = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -49,6 +61,9 @@ def measure(args, mode, jobs, log):
         req = Request(root+"/completion", json.dumps(body).encode(), {"Content-Type":"application/json"})
         with urlopen(req, timeout=3600) as res:
             data = json.load(res)
+        enabled = data["generation_settings"]["speculative.types"].split(",")
+        if set(enabled) - {"none"} != set(spec):
+            raise RuntimeError(f"Unexpected speculative configuration: {enabled}")
         stats = data["timings"]
         if data.get("truncated") or stats["cache_n"]:
             raise RuntimeError("Truncated context or unexpected prompt cache hit")
@@ -86,7 +101,7 @@ def measure(args, mode, jobs, log):
             elapsed = time.monotonic()-start
         draft = sum(r.get("draft_n",0) for r in rows)
         accepted = sum(r.get("draft_n_accepted",0) for r in rows)
-        if mode.startswith("mtp") and not draft:
+        if "draft-mtp" in spec and not draft:
             raise RuntimeError("No draft tokens reported")
         generated = sum(r["predicted_n"] for r in rows)
         longest = max(rows, key=lambda r:r["prompt_ms"]+r["predicted_ms"])
@@ -142,7 +157,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=["base","qrox","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=["base","qrox","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--pack-copy", action="store_true")
     p.add_argument("--pack-mtp", action="store_true")

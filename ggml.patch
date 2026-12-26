@@ -1,3 +1,86 @@
+diff --git a/common/ngram-map.cpp b/common/ngram-map.cpp
+index d1cb451..15a5d91 100644
+--- a/common/ngram-map.cpp
++++ b/common/ngram-map.cpp
+@@ -61,48 +61,47 @@ llama_tokens common_ngram_simple_draft(
+     // return empty vector if there is no match.
+     llama_tokens draft_tokens;
+ 
+-    // We need at least n_draft_min + n_draft_max + 1 tokens.
+-    if (cur_len <= static_cast<size_t>(n_draft_min + n_draft_max + 1)) {
++    // Require a complete key and at least one usable continuation.
++    // A recent match with no room must not hide earlier candidates.
++    if (n_draft_min == 0 || n_draft_max < n_draft_min || n_draft_min > cur_len / 2) {
+         return draft_tokens;
+     }
+ 
+-    // pattern search
+-    llama_tokens pattern;
+-    pattern.reserve(n_draft_min);
+-    for (size_t j = cur_len - n_draft_min + 1; j < cur_len; ++j) {
+-        pattern.push_back(tokens[j]);
+-    }
+-    pattern.push_back(sampled); // add the last token to the pattern
+-
+-    size_t match_pos = 0; // we ignore position 0, position 0 == no match
+-                          // search backwards, but skip the current match (we are currently there)
+-    for (size_t j = cur_len - n_draft_min - 1; j > 0; --j) {
+-        bool match = true;
+-        for (size_t k = 0; k < pattern.size(); ++k) {
+-            if (tokens[j + k] != pattern[k]) {
+-                match = false;
+-                break;
+-            }
++    const size_t suffix = cur_len - (n_draft_min - 1);
++    size_t match_pos = 0;
++    size_t copy_max = 0;
++    size_t best_context = 0;
++    size_t matches = 0;
++    for (size_t end = cur_len - n_draft_min; end >= n_draft_min; --end) {
++        if (tokens[end - 1] != sampled) {
++            continue;
+         }
+-        if (match) {
+-            match_pos = j;
++        const size_t pos = end - n_draft_min;
++        if (!std::equal(tokens.begin() + pos, tokens.begin() + end - 1, tokens.begin() + suffix)) {
++            continue;
++        }
++        // Prefer a longer matching suffix, then more usable draft tokens.
++        size_t extra = 0;
++        while (extra < 6 && extra < pos && extra < suffix &&
++                tokens[pos - extra - 1] == tokens[suffix - extra - 1]) {
++            ++extra;
++        }
++        const size_t count = std::min(n_draft_max, cur_len - end);
++        if (extra > best_context || (extra == best_context && count > copy_max)) {
++            best_context = extra;
++            match_pos = pos;
++            copy_max = count;
++        }
++        if (++matches >= 8 || (best_context == 6 && copy_max == n_draft_max)) {
+             break;
+         }
+     }
+-    if (match_pos == 0) {
+-        return draft_tokens;
+-    }
+-
+-    const size_t copy_max = std::min(
+-            n_draft_max,
+-            cur_len - (match_pos + n_draft_min)
+-            );
+-    if (copy_max < n_draft_min) {
++    if (copy_max == 0) {
+         return draft_tokens;
+     }
+     LOG_DBG("%s: #tokens = %zu: found matching pattern at pos %zu, length %zu, draft length %zu\n",
+             __func__, cur_len,
+-            match_pos, pattern.size(), copy_max);
++            match_pos, n_draft_min, copy_max);
+ 
+     draft_tokens.reserve(copy_max);
+     for (size_t j = 0; j < copy_max; ++j) {
 diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
 index 24f11e8..d816170 100644
 --- a/ggml/src/ggml-cpu/CMakeLists.txt

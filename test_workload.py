@@ -2,7 +2,7 @@
 import contextlib
 import io
 import unittest
-from workload import score, select
+from workload import drafting, score, select
 
 
 def single(mode, rate, digest="same"):
@@ -21,6 +21,12 @@ def report(rows):
 
 
 class Rankings(unittest.TestCase):
+    def test_cascade(self):
+        spec, opts = drafting("cascade")
+        self.assertEqual(spec, ["ngram-simple", "draft-mtp"])
+        self.assertEqual(opts, drafting("copy8")[1] + drafting("mtp2")[1])
+        self.assertEqual(drafting("base"), ([], []))
+
     def test_separate_winners(self):
         rows = [single("base",26.8),single("copy8",107.2),single("pack4",29),
                 long("base",52.8),long("copy8",50),long("pack4",13.2)]
