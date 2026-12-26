@@ -17,6 +17,10 @@ if [[ ! -e "$fast/.git" ]]; then
     git -C "$base" worktree add --detach "$fast" "$rev"
 fi
 test "$(git -C "$fast" rev-parse HEAD)" = "$rev"
+# Upgrade the original generated worktree only if its diff is known verbatim.
+if [[ $(git -C "$fast" diff HEAD | git hash-object --stdin) == e6dfd75df52c6b60f97b6809aa4ced88150698d0 ]]; then
+    git -C "$fast" diff HEAD | git -C "$fast" apply --reverse
+fi
 if git -C "$fast" diff --quiet HEAD; then
     git -C "$fast" apply "$PWD/ggml.patch"
 fi
@@ -26,13 +30,17 @@ rustc --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu=native -C pan
 args=(-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=OFF -DGGML_CUDA=OFF -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=OFF)
 prefetch=""
 if [[ ${QROX_PREFETCH:-0} == 1 ]]; then prefetch="-DQROX_PREFETCH"; fi
-cmake -S "$fast" -B build/qrox -DCMAKE_C_FLAGS="${CFLAGS:-} $prefetch" "${args[@]}" -DQROX_DIR="$PWD" -DQROX_OBJ="$PWD/build/plan.o"
+if [[ ${QROX_DECODE:-0} == 1 ]]; then prefetch="$prefetch -DQROX_DECODE"; fi
+cmake -S "$fast" -DCMAKE_CXX_FLAGS="${CXXFLAGS:-} $prefetch" -B build/qrox -DCMAKE_C_FLAGS="${CFLAGS:-} $prefetch" "${args[@]}" -DQROX_DIR="$PWD" -DQROX_OBJ="$PWD/build/plan.o"
 cmake --build build/qrox -j "${JOBS:-8}" --target ggml
 lib="$PWD/build/qrox/bin"
 "${CXX:-c++}" -O3 -march=native -I"$fast/ggml/src" -std=c++17 -I"$fast/ggml/include" packed.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/packed
 build/packed
 "${CXX:-c++}" -O2 -std=c++17 -I"$fast/ggml/include" verify.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/verify
 build/verify
+if [[ -f /proc/cpuinfo ]] && grep -qw avx512_vnni /proc/cpuinfo; then
+    QROX_PACK=1 build/verify
+fi
 cmake -S "$base" -B build/base "${args[@]}"
 if [[ ${1:-} == --verify-only ]]; then
     cmake --build build/base -j "${JOBS:-8}" --target ggml

@@ -17,4 +17,6 @@ jobs:
       - name: Build and compare
         run: ./build.sh --verify-only
       - name: Profile
-        run: ./profile.sh 2 80
+        run: |
+          if grep -qw avx512_vnni /proc/cpuinfo; then export QROX_PACK=1; fi
+          ./profile.sh 2 80

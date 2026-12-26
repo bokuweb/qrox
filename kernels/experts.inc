@@ -1,0 +1,80 @@
+// Group routed inputs by expert. Each worker owns an even, disjoint range
+// of rows and reuses each packed pair for up to four tokens.
+class qrox_traits final : public tensor_traits_base {
+    int repack(ggml_tensor *w,const void *data,size_t bytes) override {
+        GGML_ASSERT(bytes==ggml_nbytes(w));
+        qrox::pack((qrox::Pair*)w->data,(const block_q5_K*)data,w->ne[1]*256,w->ne[0]/256);
+        return 0;
+    }
+    bool work_size(int,const ggml_tensor *op,size_t &size) override {
+        if(op->op!=GGML_OP_MUL_MAT_ID) return false;
+        size=ggml_row_size(GGML_TYPE_Q8_K,ggml_nelements(op->src[1]))+
+             (257+ggml_nelements(op->src[2]))*sizeof(int32_t);
+        return true;
+    }
+    bool compute_forward(ggml_compute_params *params,ggml_tensor *op) override {
+        if(op->op!=GGML_OP_MUL_MAT_ID) return false;
+        const auto *w=op->src[0], *x=op->src[1], *ids=op->src[2];
+        int k=w->ne[0], nb=k/256, rows=w->ne[1], streams=x->ne[1], used=ids->ne[0];
+        int ith=params->ith, nth=params->nth;
+        size_t size;
+        GGML_ASSERT(work_size(nth,op,size) && size<=params->wsize);
+        GGML_ASSERT(x->type==GGML_TYPE_F32 && x->nb[0]==4 && op->type==GGML_TYPE_F32);
+        auto *q=(block_q8_K*)params->wdata;
+        auto *start=(int32_t*)(q+ggml_nelements(x)/256);
+        auto *slots=start+257;
+        auto output=[&](int s) {return (float*)((char*)op->data+(s/used)*op->nb[2]+(s%used)*op->nb[1]);};
+        auto expert=[&](int s) {
+            int32_t id;
+            memcpy(&id,(char*)ids->data+(s/used)*ids->nb[1]+(s%used)*ids->nb[0],4);
+            GGML_ASSERT(id>=-1 && id<256);
+            return id;
+        };
+        if(ith==0) {
+            memset(start,0,257*sizeof(int32_t));
+            for(int s=0;s<ggml_nelements(ids);++s) {
+                int e=expert(s);
+                if(e<0) memset(output(s),0,rows*sizeof(float));
+                else ++start[e+1];
+            }
+            int next[256];
+            for(int e=0;e<256;++e) {
+                next[e]=start[e];
+                start[e+1]+=start[e];
+            }
+            for(int s=0;s<ggml_nelements(ids);++s) {
+                int e=expert(s);
+                if(e>=0) slots[next[e]++]=s;
+            }
+        }
+        auto quant=ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
+        for(int i=ith;i<ggml_nrows(x);i+=nth)
+            quant((float*)((char*)x->data+(i/streams)*x->nb[2]+(i%streams)*x->nb[1]),q+i*nb,k);
+        ggml_barrier(params->threadpool);
+        // Rotate ownership by group, keeping workers on contiguous cache lines.
+        int group=0;
+        for(int e=0;e<256;++e) for(int i=start[e];i<start[e+1];i+=4,++group) {
+            int n=std::min(4,start[e+1]-i);
+            int worker=(ith+group)%nth;
+            int lo=16*((rows/16)*worker/nth), hi=16*((rows/16)*(worker+1)/nth);
+            if(lo==hi) continue;
+            const block_q8_K *ys[4];
+            float *outs[4];
+            for(int j=0;j<n;++j) {
+                int s=slots[i+j];
+                ys[j]=q+((s/used)*streams+(s%used)%streams)*nb;
+                outs[j]=output(s);
+            }
+            const auto *p=(const qrox::Pair*)w->data+(e*rows+lo)/2*nb;
+            for(int r=lo;r<hi;r+=2,p+=nb) {
+                switch(n) {
+                    case 1:qrox::dot<1>(p,nb,ys,outs,r);break;
+                    case 2:qrox::dot<2>(p,nb,ys,outs,r);break;
+                    case 3:qrox::dot<3>(p,nb,ys,outs,r);break;
+                    case 4:qrox::dot<4>(p,nb,ys,outs,r);break;
+                }
+            }
+        }
+        return true;
+    }
+};

@@ -8,6 +8,7 @@
 #include <numeric>
 #include <random>
 #include <vector>
+#include "repack-test.hpp"
 
 static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_threadpool *pool) {
     auto *ctx = ggml_init({384ULL << 20, nullptr, false});
@@ -25,6 +26,8 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
             std::copy_n((char*)w->data + (e%8)*w->nb[2],w->nb[2],p);
         }
     }
+    ggml_backend_buffer_t buf=nullptr;
+    if(type==GGML_TYPE_Q5_K && getenv("PROFILE_PACK")) buf=install_pack(ctx,w);
     for (int b : {1,6}) {
         auto *x = ggml_new_tensor_3d(ctx,GGML_TYPE_F32,k,k==512 ? 8 : 1,b);
         std::generate_n((float*)x->data,ggml_nelements(x),draw);
@@ -57,6 +60,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
                us[us.size()/2],us[us.size()*95/100],(unsigned long long)hash);
         fflush(stdout);
     }
+    if(buf) ggml_backend_buffer_free(buf);
     ggml_free(ctx);
 }
 int main(int argc,char **argv) {

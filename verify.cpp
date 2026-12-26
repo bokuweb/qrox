@@ -8,6 +8,7 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include "repack-test.hpp"
 
 static void check(ggml_type type, int k, int rows, int streams) {
     auto * ctx = ggml_init({384ULL << 20, nullptr, false});
@@ -16,6 +17,7 @@ static void check(ggml_type type, int k, int rows, int streams) {
     std::vector<float> data(k*rows);
     auto random_value = [&]() { return float(int(rng()%2001)-1000)/1024; };
     const int chosen[] = {255, 13, 9, 40, 101, 78, 0, 7};
+    memset(w->data,0,ggml_nbytes(w));
     for (int e : chosen) {
         std::generate(data.begin(), data.end(), random_value);
         ggml_quantize_chunk(type, data.data(), (char *)w->data + e*w->nb[2], 0, rows, k, nullptr);
@@ -24,7 +26,9 @@ static void check(ggml_type type, int k, int rows, int streams) {
     std::generate(inputs.begin(), inputs.end(), random_value);
     float max_err=0;
     std::vector<float> ref;
-    for (int n : {9,1,2,4,6,8}) {
+    ggml_backend_buffer_t buf=nullptr;
+    for (int n : {9,1,2,4,6,8,9}) {
+        if(n==1 && type==GGML_TYPE_Q5_K && getenv("QROX_PACK")) buf=install_pack(ctx,w);
         auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, streams, n);
         memcpy(x->data, inputs.data(), ggml_nbytes(x));
         auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, n);
@@ -36,7 +40,7 @@ static void check(ggml_type type, int k, int rows, int streams) {
         memset(y->data, 0xff, ggml_nbytes(y));
         if (ggml_graph_compute_with_ctx(ctx,g,n==9 ? 1 : 7) != GGML_STATUS_SUCCESS) std::abort();
         const float * actual = (float *)y->data;
-        if (n==9) ref.assign(actual, actual+ggml_nelements(y));
+        if (ref.empty()) ref.assign(actual, actual+ggml_nelements(y));
         for (int i=0; i<ggml_nelements(y); ++i) {
             max_err=std::max(max_err,std::abs(actual[i]-ref[i]));
             if (!std::isfinite(actual[i]) || std::abs(actual[i]-ref[i]) > 0.0001f) {
@@ -46,6 +50,7 @@ static void check(ggml_type type, int k, int rows, int streams) {
         }
     }
     printf("PASS %s %d x %d max_abs=%g\n",ggml_type_name(type),k,rows,max_err);
+    if(buf) ggml_backend_buffer_free(buf);
     ggml_free(ctx);
 }
 int main() {

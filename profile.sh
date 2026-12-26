@@ -12,6 +12,7 @@ done
 i=0
 for v in base qrox qrox base; do
     i=$((i+1))
+    if [[ $v == qrox && ${QROX_PACK:-0} == 1 ]]; then export PROFILE_PACK=1; else unset PROFILE_PACK; fi
     "$dir/$v" "$threads" "$reps" > "$dir/$v.$i.csv"
 done
 python3 summarize.py "$dir"

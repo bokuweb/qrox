@@ -12,7 +12,7 @@ index 24f11e8..d816170 100644
      target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})
      target_compile_definitions(${GGML_CPU_NAME} PRIVATE ${ARCH_DEFINITIONS})
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index a645f2b..41854f4 100644
+index a645f2b..9386c0f 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1,6 +1,7 @@
@@ -34,8 +34,16 @@ index a645f2b..41854f4 100644
      void * wdata_cur = params->wdata;
  
      if (src1->type != vec_dot_type) {
+@@ -3278,6 +3283,7 @@ static int ggml_cpu_try_fuse_ops(
+ 
+     struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
++#include "fusion.inc"
+     if (node->op == GGML_OP_RMS_NORM) {
+         // RMS_NORM + MUL fusion
+         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..c3d1198 100644
+index 6624398..17a770d 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -45,7 +53,17 @@ index 6624398..c3d1198 100644
  #include "ggml-common.h"
  #include "ggml-backend-impl.h"
  
-@@ -4812,6 +4813,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -17,6 +18,9 @@
+ #include <cstdio>  // for GGML_ASSERT
+ 
+ #include "repack.h"
++#include "kernels/q5.hpp"
++#include <algorithm>
++#include <cstdlib>
+ 
+ #if defined(__GNUC__)
+ #pragma GCC diagnostic ignored "-Woverlength-strings"
+@@ -4812,6 +4816,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
          const int n_ids = ids->ne[0]; // n_expert_used
          const int n_as  = ne02;       // n_expert
  
@@ -56,3 +74,20 @@ index 6624398..c3d1198 100644
          const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
          const size_t nbw2 = nbw1*ne11;
          const size_t nbw3 = nbw2*ne12;
+@@ -4924,9 +4932,16 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+     }
+ };
+ 
++#include "kernels/experts.inc"
+ }  // namespace ggml::cpu::repack
+ 
+ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
++    static const ggml::cpu::repack::qrox_traits packed;
++    static const char *mode=std::getenv("QROX_PACK");
++    if (mode && std::strcmp(mode,"1")==0 && QROX_VNNI && cur->type==GGML_TYPE_Q5_K &&
++        cur->ne[2]==256 && cur->ne[3]==1 &&
++        ((cur->ne[0]==2048 && (cur->ne[1]==512 || cur->ne[1]==1024)) ||
++         (cur->ne[0]==512 && cur->ne[1]==2048))) return &packed;
+     // instance for Q1_0
+     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
+     static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;

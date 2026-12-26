@@ -1,5 +1,6 @@
 // Included in both ordinary and interleaved ggml MUL_MAT_ID paths.
 // QROX_DOT computes [start,end) from one selected matrix and Q8_K vector.
+#ifdef QROX_DECODE
 if (ne02 == 256 && ne03 == 1 && ne13 == 1 && ne10 == ne00 &&
     ((ne00 == 2048 && (ne01 == 512 || ne01 == 1024)) ||
      (ne00 == 512 && ne01 == 2048)) &&
@@ -52,5 +53,6 @@ if (ne02 == 256 && ne03 == 1 && ne13 == 1 && ne10 == ne00 &&
     }
     return;
 }
+#endif
 #undef QROX_DOT
 #undef QROX_SUPPORTED
