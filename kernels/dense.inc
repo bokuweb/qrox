@@ -245,11 +245,13 @@ class qrox_dense final : public tensor_traits_base {
         const int step=contiguous ? 1 : nth;
         int tile=begin;
 #if QROX_VNNI
-        static const bool dual=[] {
+        static const int dual=[] {
             const char *v=std::getenv("QROX_Q8_DUAL");
-            return v && !std::strcmp(v,"1");
+            if(v && !std::strcmp(v,"small")) return 2;
+            return v && !std::strcmp(v,"1") ? 1 : 0;
         }();
-        if(dual && !split && n==1) {
+        // For larger matrices two concurrent streams can slow down decode.
+        if(dual && !split && n==1 && (dual==1 || ggml_nelements(w)<=8388608)) {
             for(;tile+step<std::min(end,tiles);tile+=2*step) {
                 auto *y=(float*)op->data+16*tile;
                 if(paired()) {
