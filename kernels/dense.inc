@@ -112,6 +112,32 @@ class qrox_dense final : public tensor_traits_base {
         }
 #endif
     }
+#if QROX_VNNI
+    // Decode one token against two worker-owned tiles. The input broadcasts
+    // feed both VNNI chains. Each row retains the original block FMA order.
+    template<int B> static void project_two(const Tile<B> *a,const Tile<B> *b,
+                                            const Input *x,int nb,float *ya,float *yb) {
+        auto sa=_mm512_setzero_ps(), sb=_mm512_setzero_ps();
+        for(int base=0;base<nb;base+=B,++a,++b) {
+            for(int lane=0;lane<B;++lane) {
+                const auto &in=x[base+lane];
+                auto da=_mm512_set1_epi32(in.correction), db=da;
+                for(int j=0;j<8;++j) {
+                    auto v=_mm512_set1_epi32(in.qs[j]);
+                    da=_mm512_dpbusd_epi32(da,_mm512_loadu_si512(a->qs[lane][j]),v);
+                    db=_mm512_dpbusd_epi32(db,_mm512_loadu_si512(b->qs[lane][j]),v);
+                }
+                auto d=_mm512_set1_ps(in.d);
+                auto fa=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)a->d[lane]));
+                auto fb=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)b->d[lane]));
+                sa=_mm512_fmadd_ps(_mm512_mul_ps(fa,d),_mm512_cvtepi32_ps(da),sa);
+                sb=_mm512_fmadd_ps(_mm512_mul_ps(fb,d),_mm512_cvtepi32_ps(db),sb);
+            }
+        }
+        _mm512_storeu_ps(ya,sa);
+        _mm512_storeu_ps(yb,sb);
+    }
+#endif
     // Keep one K panel of a 16-row weight tile hot while processing up to
     // four groups of eight tokens. Preserve the single-pass FMA order.
     template<int B> static void prefill(const Tile<B> *w,const Input *q,int nb,
@@ -216,7 +242,27 @@ class qrox_dense final : public tensor_traits_base {
         const int total=tiles*groups+tail;
         const int begin=contiguous ? int(int64_t(total)*ith/nth) : ith;
         const int end=contiguous ? int(int64_t(total)*(ith+1)/nth) : total;
-        for(int tile=begin;tile<end;tile+=contiguous ? 1 : nth) {
+        const int step=contiguous ? 1 : nth;
+        int tile=begin;
+#if QROX_VNNI
+        static const bool dual=[] {
+            const char *v=std::getenv("QROX_Q8_DUAL");
+            return v && !std::strcmp(v,"1");
+        }();
+        if(dual && !split && n==1) {
+            for(;tile+step<std::min(end,tiles);tile+=2*step) {
+                auto *y=(float*)op->data+16*tile;
+                if(paired()) {
+                    auto *a=(const Tile<2>*)w->data+tile*(nb/2);
+                    project_two(a,a+step*(nb/2),q,nb,y,y+16*step);
+                } else {
+                    auto *a=(const Tile<1>*)w->data+tile*nb;
+                    project_two(a,a+step*nb,q,nb,y,y+16*step);
+                }
+            }
+        }
+#endif
+        for(;tile<end;tile+=step) {
             if(tail && tile>=tiles) {
                 const int row=tiles*16+tile-tiles;
                 auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
