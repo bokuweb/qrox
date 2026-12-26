@@ -1,4 +1,4 @@
-// Compare ggml Q8_0 and qrox CPU_REPACK against identical activations.
+// Compare ggml Q8_0/BF16 and qrox CPU_REPACK against identical activations.
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include <algorithm>
@@ -11,9 +11,9 @@
 
 using Clock=std::chrono::steady_clock;
 #include "dense-stream.hpp"
-static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool) {
-    auto *ctx=ggml_init({(size_t(k)*rows*34/32)+(64ULL<<20),nullptr,false});
-    auto *w=ggml_new_tensor_2d(ctx,GGML_TYPE_Q8_0,k,rows);
+static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool,bool bf=false) {
+    auto *ctx=ggml_init({(size_t(k)*rows*(bf?64:34)/32)+((bf?128ULL:64ULL)<<20),nullptr,false});
+    auto *w=ggml_new_tensor_2d(ctx,bf?GGML_TYPE_BF16:GGML_TYPE_Q8_0,k,rows);
     std::mt19937 rng(42);
     auto draw=[&] {return (int(rng()%2001)-1000)/1024.f;};
     std::vector<float> chunk(16*k);
@@ -25,7 +25,9 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool) {
     auto begin=Clock::now();
     auto buf=install_pack(ctx,packed);
     printf("repack K=%d rows=%d ms=%.2f\n",k,rows,std::chrono::duration<double,std::milli>(Clock::now()-begin).count());
-    for(int b:{1,2,3,4,5,6,7,8,17,128}) {
+    for(int b:{1,2,3,4,5,6,7,8,17,128,512}) {
+        if(!bf && b==512) continue;
+        if(bf && rows>128 && b!=1 && b!=6 && b!=128 && b!=512) continue;
         if(getenv("QROX_SOLO") && b!=1) continue;
         if(rows>32768 && b>6) break;
         if(reps==1 && b==128) break;
@@ -51,11 +53,12 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool) {
             if(ggml_graph_compute(g[j],plan+j)!=GGML_STATUS_SUCCESS) std::abort();
             if(i>=0) us[j].push_back(std::chrono::duration<double,std::micro>(Clock::now()-start).count());
         }
-        float error=0;
+        float error=0; double d2=0,a2=0;
         for(int i=0;i<rows*b;++i) {
             float a=((float*)y[0]->data)[i],z=((float*)y[1]->data)[i];
             float diff=std::abs(a-z);
-            if(!(diff<=0.0001f+0.000003f*std::abs(a))) {
+            d2+=double(diff)*diff; a2+=double(a)*a;
+            if(!(diff<=(bf?0.0005f:0.0001f)+0.000003f*std::abs(a))) {
                 fprintf(stderr,"Mismatch K=%d B=%d index=%d base=%g packed=%g abs=%g\n",k,b,i,a,z,diff);
                 std::exit(1);
             }
@@ -63,7 +66,10 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool) {
         }
         for(auto &v:us) std::sort(v.begin(),v.end());
         double a=us[0][runs/2],z=us[1][runs/2];
-        printf("Q8 K=%d rows=%d B=%d max_abs=%g base_us=%.1f packed_us=%.1f %.3fx\n",k,rows,b,error,a,z,a/z);
+        if(bf && !(d2<=4e-12*a2)) std::abort();
+        if(bf) printf("BF16 rel_l2=%g ",sqrt(d2/a2));
+        else printf("Q8 ");
+        printf("K=%d rows=%d B=%d max_abs=%g base_us=%.1f packed_us=%.1f %.3fx\n",k,rows,b,error,a,z,a/z);
         fflush(stdout);
     }
     ggml_backend_buffer_free(buf);
@@ -75,6 +81,11 @@ int main(int argc,char **argv) {
     ggml_cpu_init();
     auto params=ggml_threadpool_params_default(nth);
     auto *pool=ggml_threadpool_new(&params);
+    if(getenv("QROX_BF16") && strcmp(getenv("QROX_BF16"),"0")) {
+        for(int r:{128,512,2048,8192}) run(2048,r,nth,reps,pool,true);
+        ggml_threadpool_free(pool);
+        return 0;
+    }
     if(getenv("QROX_STREAM")) {
         stream(nth,reps,pool);
         ggml_threadpool_free(pool);

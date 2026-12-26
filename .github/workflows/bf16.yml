@@ -1,0 +1,22 @@
+name: BF16 projection comparison
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  projections:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: cpu
+        run: |
+          lscpu | grep '^Model name'
+          if grep -qw avx512_bf16 /proc/cpuinfo && grep -q 'AMD EPYC' /proc/cpuinfo; then
+            echo "bf16=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.cpu.outputs.bf16 == 'yes'
+        run: |
+          ./build.sh --verify-only
+          QROX_BF16=1 build/dense 2 20
