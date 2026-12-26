@@ -10,22 +10,8 @@
 #define QROX_VNNI 0
 #endif
 
+#include "layout.hpp"
 namespace qrox {
-// q5_K pair, exactly 2 * 176 bytes. Each bit mask directly feeds an AVX512 k register.
-struct Pair {
-    uint8_t low[4][64];
-    uint64_t high[8];
-    struct Meta {
-        uint16_t d, min;
-        uint8_t scales[12];
-    } meta[2];
-};
-static_assert(sizeof(Pair)==352, "same footprint as GGUF");
-struct Pair4 {
-    uint8_t low[4][64];
-    Pair::Meta meta[2];
-};
-static_assert(sizeof(Pair4)==2*sizeof(block_q4_K));
 inline void pack(Pair4 *dst,const block_q4_K *src,int rows,int nb) {
     for(int r=0;r<rows;r+=2) for(int i=0;i<nb;++i) {
         auto &p=dst[(r/2)*nb+i];
@@ -58,12 +44,6 @@ inline void pack(Pair *dst, const block_q5_K *src, int rows, int nb) {
 #endif
         }
     }
-}
-inline int scale(const uint8_t *s,int g) {
-    return g<4 ? s[g]&63 : (s[g+4]&15) | ((s[g-4]>>6)<<4);
-}
-inline int minimum(const uint8_t *s,int g) {
-    return g<4 ? s[g+4]&63 : (s[g+4]>>4) | ((s[g]>>6)<<4);
 }
 inline float fp32(uint16_t x) {
 #if QROX_VNNI && defined(__F16C__)

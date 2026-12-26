@@ -40,11 +40,11 @@ class qrox_traits final : public tensor_traits_base {
         else fprintf(stderr,"QROX_PACKED_Q%d %s\n", w->type==GGML_TYPE_Q4_K ? 4 : w->type==GGML_TYPE_Q6_K ? 6 : 5,w->name);
         return 0;
     }
-    // The native repack path copies bytes unchanged. Expose a local view
-    // without the CPU_REPACK trait, leaving shared tensor headers intact.
-    struct NativeView {
+    // Expose a local view without mutating shared tensor headers. Paired
+    // weights require the dedicated qrox_tiled_pairs entry point.
+    struct TileView {
         ggml_tensor weight, dst;
-        explicit NativeView(const ggml_tensor *op):weight(*op->src[0]),dst(*op) {
+        explicit TileView(const ggml_tensor *op):weight(*op->src[0]),dst(*op) {
             weight.extra=nullptr;
             dst.src[0]=&weight;
         }
@@ -52,12 +52,17 @@ class qrox_traits final : public tensor_traits_base {
     static size_t tiled_size(int nth,const ggml_tensor *op) {
         static const bool hybrid=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
-            return v && !std::strcmp(v,"hybrid");
+            return v && (!std::strcmp(v,"hybrid") || !std::strcmp(v,"pairs"));
         }();
-        // Only native tensors have the byte layout required by ggml's tiled kernel.
+        static const bool pairs=[] {
+            const char *v=std::getenv("QROX_EXPERT_WIDTH");
+            return v && !std::strcmp(v,"pairs");
+        }();
+        auto type=op->src[0]->type;
+        const bool paired=pairs && (type==GGML_TYPE_IQ4_XS || type==GGML_TYPE_Q4_K);
         if(!hybrid || op->src[2]->ne[1]<=8 || dynamic_rows(op) ||
-           op->src[0]->type==GGML_TYPE_Q6_K || !native_mode(op->src[0])) return 0;
-        NativeView view(op);
+           type==GGML_TYPE_Q6_K || (!paired && !native_mode(op->src[0]))) return 0;
+        TileView view(op);
         return ggml_tiled_wdata_size(nth,&view.dst);
     }
     bool work_size(int nth,const ggml_tensor *op,size_t &size) override {
@@ -88,7 +93,7 @@ class qrox_traits final : public tensor_traits_base {
         // Combine more requests for the same expert during prefill only.
         static const int prefill_width=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
-            if(v && !std::strcmp(v,"hybrid")) return -1;
+            if(v && (!std::strcmp(v,"hybrid") || !std::strcmp(v,"pairs"))) return -1;
             if(v && !std::strcmp(v,"auto")) return 0;
             if(v && !std::strcmp(v,"8")) return 8;
             if(v && !std::strcmp(v,"6")) return 6;
@@ -213,8 +218,9 @@ class qrox_traits final : public tensor_traits_base {
             for(int e=0;e<256;++e) {
                 const int count=start[e+1]-start[e];
                 if(tiled && count>=12) {
-                    NativeView view(op);
-                    if(ggml_compute_forward_mul_mat_id_tiled(params,&view.dst,e,count,groups+2*start[e],scratch)) {
+                    TileView view(op);
+                    auto compute=native_mode(w) ? ggml_compute_forward_mul_mat_id_tiled : qrox_tiled_pairs;
+                    if(compute(params,&view.dst,e,count,groups+2*start[e],scratch)) {
                         ++tiled_count;
                         continue;
                     }

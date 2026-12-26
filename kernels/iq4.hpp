@@ -2,16 +2,6 @@
 #include "q5.hpp"
 
 namespace qrox {
-// Each 64-byte load contains two groups per row, one group per nibble.
-struct PairIQ {
-    uint8_t codes[4][64];
-    uint16_t d[2], high[2];
-    uint8_t low[2][4];
-    int scale(int l,int g) const {
-        return (((low[l][g/2]>>(4*(g%2)))&15) | (((high[l]>>(2*g))&3)<<4))-32;
-    }
-};
-static_assert(sizeof(PairIQ)==2*sizeof(block_iq4_xs));
 inline void pack(PairIQ *dst,const block_iq4_xs *src,int rows,int nb) {
     for(int r=0;r<rows;r+=2) for(int i=0;i<nb;++i) {
         auto &p=dst[r/2*nb+i];

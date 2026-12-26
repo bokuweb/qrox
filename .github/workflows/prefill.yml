@@ -42,14 +42,16 @@ jobs:
             QROX_COMPARE_WIDTH=$width ./profile.sh 2 80
           done
           export QROX_EXPERT_WIDTH=hybrid PROFILE_ALL_BATCHES=1 PROFILE_Q6=1
-          for layout in 0 stock; do
+          for layout in 0 pairs stock; do
+            export QROX_EXPERT_WIDTH=hybrid
             export QROX_NATIVE4=$layout
-            echo "Comparing native4=$layout to stock ggml"
+            if [[ $layout == pairs ]]; then export QROX_EXPERT_WIDTH=pairs QROX_NATIVE4=0; fi
+            echo "Comparing native4=$QROX_NATIVE4 width=$QROX_EXPERT_WIDTH to stock ggml"
             build/verify
             QROX_ROUTES=1 ./profile.sh 2 80 2>profile.err || { tail -20 profile.err; exit 1; }
             grep 'max_abs=' profile.err | sort -u
             for type in q5_K iq4_xs q4_K; do
-              if [[ $layout == stock || $type == q5_K ]]; then
+              if [[ $layout != 0 || $type == q5_K ]]; then
                 grep -m1 -E "QROX_TILED .*tokens=512 experts=[1-9].*type=$type" profile.err
               fi
             done
