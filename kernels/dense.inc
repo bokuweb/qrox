@@ -107,9 +107,18 @@ class qrox_dense final : public tensor_traits_base {
         }
 #endif
     }
+    static bool parallel_quant(const ggml_tensor *op) {
+        static const bool enabled=[] {
+            const char *v=std::getenv("QROX_Q8_PARALLEL");
+            return v && !std::strcmp(v,"1");
+        }();
+        return enabled && ggml_nrows(op->src[1])==1;
+    }
     bool work_size(int,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT) return false;
         size=sizeof(Input)*(ggml_nelements(op->src[1])/32);
+        if(parallel_quant(op) && op->src[0]->ne[1]%16)
+            size+=sizeof(block_q8_0)*(op->src[0]->ne[0]/32);
         return true;
     }
     bool compute_forward(ggml_compute_params *params,ggml_tensor *op) override {
@@ -122,18 +131,25 @@ class qrox_dense final : public tensor_traits_base {
         const int nth=params->nth, ith=params->ith;
         GGML_ASSERT(ggml_is_contiguous(op));
         auto quant=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
-        for(int col=ith;col<n;col+=nth) {
+        const bool parallel=parallel_quant(op) && nth>1;
+        const int tail=parallel ? rows%16 : 0;
+        // Tail rows use the original ggml dot product, so retain their full input.
+        auto *shared=tail ? (block_q8_0*)(q+nb) : nullptr;
+        const int lo=parallel ? nb*ith/nth : 0;
+        const int hi=parallel ? nb*(ith+1)/nth : nb;
+        for(int col=parallel ? 0 : ith;col<n && lo<hi;col+=nth) {
             auto *p=(char*)x->data+(col%x->ne[1])*x->nb[1]+
                 (col/x->ne[1]%x->ne[2])*x->nb[2]+(col/x->ne[1]/x->ne[2])*x->nb[3];
-            block_q8_0 tmp[256];
-            quant((float*)p,tmp,nb*32);
-            if(rows%16) {
+            block_q8_0 local[256];
+            auto *tmp=tail ? shared : local;
+            quant((float*)p+lo*32,tmp+lo,(hi-lo)*32);
+            if(!parallel && rows%16) {
                 auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
                 for(int r=rows/16*16;r<rows;++r)
                     dot(nb*32,(float*)op->data+col*rows+r,0,
                         (const block_q8_0*)w->data+r*nb,0,tmp,0,1);
             }
-            for(int i=0;i<nb;++i) {
+            for(int i=lo;i<hi;++i) {
                 auto &a=q[col*nb+i];
                 a.d=GGML_FP16_TO_FP32(tmp[i].d);
                 memcpy(a.qs,tmp[i].qs,32);
@@ -159,10 +175,17 @@ class qrox_dense final : public tensor_traits_base {
             const char *v=std::getenv("QROX_SPLIT");
             return v && std::strcmp(v,"1")==0;
         }();
-        const int total=tiles*groups;
+        const int total=tiles*groups+tail;
         const int begin=contiguous ? int(int64_t(total)*ith/nth) : ith;
         const int end=contiguous ? int(int64_t(total)*(ith+1)/nth) : total;
         for(int tile=begin;tile<end;tile+=contiguous ? 1 : nth) {
+            if(tail && tile>=tiles) {
+                const int row=tiles*16+tile-tiles;
+                auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
+                dot(nb*32,(float*)op->data+row,0,
+                    (const block_q8_0*)w->data+row*nb,0,shared,0,1);
+                continue;
+            }
             int r=tile/groups, col=width*(tile%groups);
             auto *in=q+col*nb;
             auto *out=(float*)op->data+col*rows+r*16;

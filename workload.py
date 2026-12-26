@@ -193,6 +193,7 @@ def measure(args, mode, jobs, log):
                     accepted_ratio=accepted/draft if draft else None, timings=rows, command=cmd,
                     native6_gate=env["QROX_NATIVE6_GATE"], native6_tensors=native6,
                     native4=env["QROX_NATIVE4"], native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
+                    q8_parallel=env.get("QROX_Q8_PARALLEL","0"),
                     contiguous=env.get("QROX_CONTIGUOUS","0"), split=env.get("QROX_SPLIT","0"),
                     packed_bf16=packed_bf16, packed_tensors=packed_bf16+packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
                     expert_width=env["QROX_EXPERT_WIDTH"] if env["QROX_PACK"] == "1" else None,

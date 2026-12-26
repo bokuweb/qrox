@@ -1,0 +1,29 @@
+name: Q8 single token quantization
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  projections:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: cpu
+        run: |
+          lscpu | grep '^Model name'
+          if grep -qw avx512_vnni /proc/cpuinfo && grep -q 'AMD EPYC' /proc/cpuinfo; then
+            echo "quant=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.cpu.outputs.quant == 'yes'
+        run: |
+          ./build.sh --verify-only
+          export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_SOLO=1
+          QROX_Q8_PARALLEL=1 build/dense 7 1
+          for flag in 0 1 1 0; do
+            echo "Parallel=$flag"
+            export QROX_Q8_PARALLEL=$flag
+            build/dense 2 40
+            QROX_STREAM=1 build/dense 2 12
+          done
