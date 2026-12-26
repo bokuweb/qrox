@@ -1,5 +1,11 @@
 name: CPU checks
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      mixed_only:
+        description: Only profile mixed Experts on VNNI runners
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -15,12 +21,20 @@ jobs:
       - name: Ranking tests
         run: python3 -m unittest test_workload test_weights
       - name: CPU features
+        id: cpu
         run: |
+          if grep -qw avx512_vnni /proc/cpuinfo; then
+            echo "vnni=yes" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ inputs.mixed_only }}" == true ]]; then
+            echo "::notice::Skipping mixed profile on a non-VNNI runner"
+          fi
           lscpu | grep -E '^Model name|^CPU\(s\)'
           grep -m1 -oE 'avx512[^ ]+|avx_vnni|avx2' /proc/cpuinfo || true
       - name: Build and compare
+        if: ${{ !inputs.mixed_only || steps.cpu.outputs.vnni == 'yes' }}
         run: QROX_FUSION=1 ./build.sh --verify-only
       - name: Q6_K gate, up and down
+        if: ${{ !inputs.mixed_only }}
         run: |
           export PROFILE_Q6=1 QROX_Q6=only
           if grep -qw avx512_vnni /proc/cpuinfo; then
@@ -31,6 +45,7 @@ jobs:
             QROX_PACK=test-scalar build/verify
           fi
       - name: Mixed Expert formats
+        if: ${{ !inputs.mixed_only || steps.cpu.outputs.vnni == 'yes' }}
         run: |
           export PROFILE_Q6=1 QROX_Q6=1 QROX_IQ4=1
           if grep -qw avx512_vnni /proc/cpuinfo; then
@@ -41,6 +56,7 @@ jobs:
             QROX_PACK=test-scalar build/verify
           fi
       - name: Dense Q8 profile
+        if: ${{ !inputs.mixed_only }}
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then
             for width in 4 8; do
@@ -49,6 +65,7 @@ jobs:
             done
           fi
       - name: Solo Q8 scheduling and dot-product chains
+        if: ${{ !inputs.mixed_only }}
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then
             export QROX_Q8=1 QROX_SOLO=1 QROX_OUTPUT=1
@@ -59,10 +76,12 @@ jobs:
             QROX_CONTIGUOUS=1 QROX_SPLIT=1 QROX_Q8=1 env -u QROX_SOLO -u QROX_OUTPUT build/dense 3 1
           fi
       - name: Profile
+        if: ${{ !inputs.mixed_only }}
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then export QROX_PACK=1; fi
           ./profile.sh 2 80
       - name: Compare Q4 only against stock ggml
+        if: ${{ !inputs.mixed_only }}
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then
             QROX_Q4=only QROX_PACK=1 build/verify
@@ -71,6 +90,7 @@ jobs:
             QROX_Q4=only QROX_PACK=test-scalar build/verify
           fi
       - name: Compare packed row scheduling
+        if: ${{ !inputs.mixed_only }}
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then
             QROX_DYNAMIC=1 QROX_PACK=1 build/verify

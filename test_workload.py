@@ -54,6 +54,20 @@ class Rankings(unittest.TestCase):
             self.assertEqual(env["QROX_Q8"], str(int(mode in ("dense6","body6"))))
             self.assertEqual(env["QROX_SKIP_LOGITS"], str(int(mode=="body6")))
 
+    def test_packed_body(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, with_body=True)
+        for mode in ("base","qrox","all4","pack6"):
+            env = kernel_options(args, mode)
+            self.assertEqual(env["QROX_Q8"], env["QROX_PACK"])
+            self.assertEqual(env["QROX_SKIP_LOGITS"], env["QROX_PACK"])
+
+    def test_rss_and_text(self):
+        def row(mode, rss, digest):
+            return dict(long(mode, 12), critical_prompt_ms=11000, peak_rss_kib=rss,
+                        timings=[dict(text_hash=digest)]*6)
+        out = report([row("base", 2**20, "a"), row("pack6", 2**21, "b")])
+        self.assertIn("exact_runs=0/1 rss_gib=2.000 delta_gib=+1.000", out)
+
     def test_adaptive(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         for mode, fixed in [("adaptive", "copy16"), ("adaptive-mtp", "cascade")]:

@@ -43,11 +43,12 @@ def kernel_options(args, mode):
     use_pack = (only4 or only6 or mode in ("pack6", "mixed", "all4", "pack", "combined", "dynamic", "pack4", "hybrid")
                 or (args.pack_mtp and "draft-mtp" in spec)
                 or (args.pack_copy and "ngram-simple" in spec))
-    use_dense = mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
+    add_body = getattr(args, "with_body", False) and use_pack
+    use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
     return dict(QROX_ADAPT_COPY=str(int(mode in ("adaptive", "adaptive-mtp"))),
                 QROX_Q8=str(int(use_dense)), QROX_PACK=str(int(use_pack)),
                 QROX_DYNAMIC="decode" if mode == "hybrid" else str(int(mode == "dynamic")),
-                QROX_SKIP_LOGITS=str(int(mode in ("body", "body4", "body6"))),
+                QROX_SKIP_LOGITS=str(int(add_body or mode in ("body", "body4", "body6"))),
                 QROX_IQ4=str(int(mode=="all4")),
                 QROX_Q6="only" if only6 else str(int(mode in ("pack6", "mixed", "all4"))),
                 QROX_Q4="only" if only4 else str(int(mode in ("pack4", "mixed", "all4"))))
@@ -171,6 +172,37 @@ def measure(args, mode, jobs, log):
             server.wait()
 
 
+def compare_modes(grouped, parallel):
+    """Print measured medians even for slower or excluded configurations."""
+    reference = grouped.get("base", [])
+    def median(rows, key):
+        return statistics.median(r[key] for r in rows)
+    def digest(row):
+        key = "token_hash" if parallel == 1 else "text_hash"
+        values = tuple(t.get(key) for t in row.get("timings", []))
+        return values if len(values) == parallel and all(values) else None
+    hashes = {digest(r) for r in reference}
+    for mode, rows in grouped.items():
+        if not all("critical_prompt_ms" in r for r in rows):
+            continue
+        fields = [f"B={parallel}", f"mode={mode}", f"runs={len(rows)}"]
+        for key in ("single_tps", "seconds", "critical_prompt_ms", "critical_decode_ms"):
+            if all(r.get(key) is not None for r in rows):
+                fields.append(f"{key}={median(rows,key):.3f}")
+        if parallel == 6:
+            fields.append(f"min_correct={min(r['correct'] for r in rows)}/30")
+        if len(hashes)==1 and None not in hashes and all(digest(r) for r in rows):
+            matched = sum(digest(r) in hashes for r in rows)
+            fields.append(f"exact_runs={matched}/{len(rows)}")
+        if all(r.get("peak_rss_kib") is not None for r in rows):
+            rss = median(rows, "peak_rss_kib")
+            fields.append(f"rss_gib={rss/2**20:.3f}")
+            if reference and all(r.get("peak_rss_kib") is not None for r in reference):
+                delta = (rss-median(reference, "peak_rss_kib"))/2**20
+                fields.append(f"delta_gib={delta:+.3f}")
+        print(" ".join(fields))
+
+
 def select(results):
     """Rank modes independently. Require every extraction run to score 30/30."""
     for parallel in (1, 6):
@@ -180,6 +212,7 @@ def select(results):
                 grouped.setdefault(r["mode"], []).append(r)
         if not grouped:
             continue
+        compare_modes(grouped, parallel)
         metric = "single_tps" if parallel == 1 else "seconds"
         references = {r["timings"][0]["token_hash"] for r in grouped.get("base", [])} if parallel==1 else set()
         def eligible(rows):
@@ -212,6 +245,7 @@ def main():
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--single-only", action="store_true", help="Only run the 128-token generation check")
     p.add_argument("--low-memory", action="store_true", help="Disable weight repacking and startup warmup")
+    p.add_argument("--with-body", action="store_true", help="Add Q8_0 except output to packed Expert modes")
     p.add_argument("--dense-spec", action="store_true")
     p.add_argument("--pack-copy", action="store_true")
     p.add_argument("--pack-mtp", action="store_true")

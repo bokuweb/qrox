@@ -2,7 +2,8 @@
 #include "ggml-cpu.h"
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
-#include "kernels/q5.hpp"
+#include "kernels/q6.hpp"
+#include "kernels/iq4.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -87,7 +88,53 @@ template<class P> void extremes() {
         }
     }
 }
+// Use one active group so that the integer result is exactly representable
+// in FP32. Decode the original GGUF independently of the repacker.
+template<class Block,class Packed> void check_groups(ggml_type type) {
+    std::mt19937 rng(47);
+    for(int trial=0;trial<64;++trial) {
+        Block blocks[2];
+        for(auto &b:blocks) {
+            auto *bytes=reinterpret_cast<unsigned char*>(&b);
+            for(size_t i=0;i<sizeof(b);++i) bytes[i]=rng();
+            b.d=ggml_fp32_to_fp16(1);
+            if constexpr(std::is_same_v<Block,block_q6_K>) {
+                for(int j=0;j<16;++j) b.scales[j]=(trial+j)%2 ? -128 : 127;
+            }
+        }
+        Packed p;
+        qrox::pack(&p,blocks,2,1);
+        float weights[512];
+        ggml_get_type_traits(type)->to_float(blocks,weights,512);
+        for(int g=0;g<8;++g) {
+            block_q8_K x[4]={};
+            const block_q8_K *ys[4];
+            float out[4][2], *outs[4];
+            for(int t=0;t<4;++t) {
+                ys[t]=x+t;
+                outs[t]=out[t];
+                x[t].d=1;
+                for(int i=g*32;i<g*32+32;++i) {
+                    x[t].qs[i]=t==0 ? -128 : t==1 ? 127 : int(rng()%256)-128;
+                    x[t].bsums[i/16]+=x[t].qs[i];
+                }
+            }
+            qrox::dot<4>(&p,1,ys,outs,0);
+            for(int t=0;t<4;++t) for(int l=0;l<2;++l) {
+                int ref=0;
+                for(int i=g*32;i<g*32+32;++i) ref+=int(weights[256*l+i])*x[t].qs[i];
+                if(out[t][l]!=float(ref)) {
+                    fprintf(stderr,"%s group %d input %d expected %d got %g\n",ggml_type_name(type),g,t,ref,out[t][l]);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+    printf("PASS %s group extremes\n",ggml_type_name(type));
+}
 int main() {
+    check_groups<block_iq4_xs,qrox::PairIQ>(GGML_TYPE_IQ4_XS);
+    check_groups<block_q6_K,qrox::Pair6>(GGML_TYPE_Q6_K);
     ggml_cpu_init();
     extremes<qrox::Pair4>(); extremes<qrox::Pair>();
     test<1,true>(2048);test<2,true>(2048);test<3,true>(2048);test<4,true>(2048);
