@@ -1,0 +1,20 @@
+Model name:                              AMD EPYC 9V45 96-Core Processor
+base = packed scalar correction, qrox = packed vector correction
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+128 iq4_xs 2048 8130.0 8186.9 0.993x
+128 q4_K 2048 6238.9 5976.3 1.044x
+128 q5_K 512 11628.3 10324.1 1.126x
+128 q5_K 2048 10769.2 10546.2 1.021x
+128 q6_K 512 13434.8 13266.2 1.013x
+Weighted sum (ms) 1081.44 1023.09 1.057x
+512 iq4_xs 2048 16901.8 17096.3 0.989x
+512 q4_K 2048 22993.5 22036.6 1.043x
+512 q5_K 512 35411.3 33192.2 1.067x
+512 q5_K 2048 29474.6 28955.6 1.018x
+512 q6_K 512 26879.5 26739.7 1.005x
+Weighted sum (ms) 3193.91 3070.66 1.040x

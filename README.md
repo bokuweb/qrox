@@ -639,3 +639,27 @@ python3 workload.py "$model6" cases.json --modes base gate6-singleton --expert-w
 ```sh
 python3 weights.py /path/to/UD-Q4_K_M/*.gguf --profile profiles/panel-51977693410.txt
 ```
+
+### Q4_K・Q5_K の補正値を 2 行同時に計算する
+
+`QROX_VECTOR_BIAS=1` で再配置した Q4_K・Q5_K の 2 行分の最小値をまとめて fp32 に変換し、Q8_K の部分和に対する補正を 1 命令の SIMD 負積和で累積する。重みのレイアウトと容量は同じ。既定は無効。実モデルでは `QROX_VECTOR_BIAS=1 python3 workload.py "$model" cases.json --modes base pack4` のように指定する。
+
+AMD EPYC、2 スレッド、入力幅ごとに既存 qrox → 変更版 → 変更版 → 既存 qrox の順で測定。UD-Q4_K_M の Expert 120 演算の加重合計で、変更対象外の IQ4_XS・Q6_K も含む。どちらも合成の重みと入力で測った。各行の時間は 2 試行の中央値の平均から算出した。変更対象の全出力で既存 qrox との最大絶対誤差は 0。実モデル全体の速度や llama.cpp に対する倍率は未測定。
+
+| CPU・Expert 選択 | 入力数 | 既存 qrox (ms) | 2 行同時 (ms) | 倍率 |
+|---|---:|---:|---:|---:|
+| 9V74・一様 | 1 | 28.30 | 28.19 | 1.004 |
+| 9V74・一様 | 6 | 165.56 | 164.58 | 1.006 |
+| 9V74・一様 | 128 | 2005.26 | 1964.40 | 1.021 |
+| 9V74・一様 | 512 | 5532.31 | 5401.38 | 1.024 |
+| 9V45・台帳 | 128 | 1081.44 | 1023.09 | 1.057 |
+| 9V45・台帳 | 512 | 3193.91 | 3070.66 | 1.040 |
+
+[一様選択の測定記録](profiles/bias-51981180543.txt) と [台帳の測定記録](profiles/bias-51981687860.txt)。台帳は実モデルで記録した 39 層のうち 13 層の選択順を各形式で再生した。CPU が違うため選択方法同士の直接比較はできない。各記録の形状別の列は入力数、型、K、既存と変更版の時間（µs）、倍率。再現用の [CI](.github/workflows/bias.yml) では replay をオンにすると台帳を使う。
+
+```sh
+./build.sh --verify-only
+export QROX_PACK=1 QROX_Q4=1 QROX_COMPARE_BIAS=1
+PROFILE_ALL_BATCHES=1 ./profile.sh 2 128
+PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes PROFILE_PREFILL=1 ./profile.sh 2 208
+```
