@@ -28,6 +28,16 @@ jobs:
               QROX_Q8_WIDTH=$width QROX_OUTPUT=1 QROX_Q8=1 build/dense 2 12
             done
           fi
+      - name: Solo Q8 scheduling and dot-product chains
+        run: |
+          if grep -qw avx512_vnni /proc/cpuinfo; then
+            export QROX_Q8=1 QROX_SOLO=1 QROX_OUTPUT=1
+            for pair in 00 10 01 11 11 01 10 00; do
+              echo "Solo settings $pair"
+              QROX_CONTIGUOUS=${pair:0:1} QROX_SPLIT=${pair:1:1} build/dense 2 20
+            done
+            QROX_CONTIGUOUS=1 QROX_SPLIT=1 QROX_Q8=1 env -u QROX_SOLO -u QROX_OUTPUT build/dense 3 1
+          fi
       - name: Profile
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then export QROX_PACK=1; fi

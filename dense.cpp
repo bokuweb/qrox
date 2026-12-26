@@ -25,6 +25,7 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool) {
     auto buf=install_pack(ctx,packed);
     printf("repack K=%d rows=%d ms=%.2f\n",k,rows,std::chrono::duration<double,std::milli>(Clock::now()-begin).count());
     for(int b:{1,2,3,4,5,6,7,8,17,128}) {
+        if(getenv("QROX_SOLO") && b!=1) continue;
         if(rows>32768 && b>6) break;
         if(reps==1 && b==128) break;
         auto *x=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,k,b);

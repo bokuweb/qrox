@@ -34,18 +34,31 @@ class qrox_dense final : public tensor_traits_base {
         fprintf(stderr,"QROX_PACKED_Q8 %s\n",w->name);
         return 0;
     }
-    template<int N> static void project(const Tile *w,const Input *x,int nb,float *y,size_t stride) {
+    template<int N, bool split=false> static void project(const Tile *w,const Input *x,int nb,float *y,size_t stride) {
 #if QROX_VNNI
         __m512 sums[N];
         for(int t=0;t<N;++t) sums[t]=_mm512_setzero_ps();
         for(int i=0;i<nb;++i) {
             __m512i acc[N];
             for(int t=0;t<N;++t) acc[t]=_mm512_set1_epi32(x[t*nb+i].correction);
-            for(int j=0;j<8;++j) {
-                const auto weights=_mm512_loadu_si512(w[i].qs[j]);
-                for(int t=0;t<N;++t) {
-                    const auto in=_mm512_set1_epi32(x[t*nb+i].qs[j]);
-                    acc[t]=_mm512_dpbusd_epi32(acc[t],weights,in);
+            if constexpr (split) {
+                static_assert(N==1);
+                // Independent integer chains preserve the block sum exactly.
+                __m512i other=_mm512_setzero_si512();
+                for(int j=0;j<8;j+=2) {
+                    acc[0]=_mm512_dpbusd_epi32(acc[0],_mm512_loadu_si512(w[i].qs[j]),
+                                               _mm512_set1_epi32(x[i].qs[j]));
+                    other=_mm512_dpbusd_epi32(other,_mm512_loadu_si512(w[i].qs[j+1]),
+                                              _mm512_set1_epi32(x[i].qs[j+1]));
+                }
+                acc[0]=_mm512_add_epi32(acc[0],other);
+            } else {
+                for(int j=0;j<8;++j) {
+                    const auto weights=_mm512_loadu_si512(w[i].qs[j]);
+                    for(int t=0;t<N;++t) {
+                        const auto in=_mm512_set1_epi32(x[t*nb+i].qs[j]);
+                        acc[t]=_mm512_dpbusd_epi32(acc[t],weights,in);
+                    }
                 }
             }
             auto d=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w[i].d));
@@ -113,13 +126,27 @@ class qrox_dense final : public tensor_traits_base {
         const int tiles=rows/16;
         const int width=narrow || (tiles<nth && n<=8) ? 4 : 8;
         const int groups=(n+width-1)/width;
-        for(int tile=ith;tile<tiles*groups;tile+=nth) {
+        static const bool contiguous=[] {
+            const char *v=std::getenv("QROX_CONTIGUOUS");
+            return v && std::strcmp(v,"1")==0;
+        }();
+        static const bool split=[] {
+            const char *v=std::getenv("QROX_SPLIT");
+            return v && std::strcmp(v,"1")==0;
+        }();
+        const int total=tiles*groups;
+        const int begin=contiguous ? int(int64_t(total)*ith/nth) : ith;
+        const int end=contiguous ? int(int64_t(total)*(ith+1)/nth) : total;
+        for(int tile=begin;tile<end;tile+=contiguous ? 1 : nth) {
             int r=tile/groups, col=width*(tile%groups);
             auto *a=(const Tile*)w->data+r*nb;
             auto *in=q+col*nb;
             auto *out=(float*)op->data+col*rows+r*16;
             switch(std::min(width,n-col)) {
-                case 1:project<1>(a,in,nb,out,rows);break;
+                case 1:
+                    if(split) project<1,true>(a,in,nb,out,rows);
+                    else project<1>(a,in,nb,out,rows);
+                    break;
                 case 2:project<2>(a,in,nb,out,rows);break;
                 case 3:project<3>(a,in,nb,out,rows);break;
                 case 4:project<4>(a,in,nb,out,rows);break;
