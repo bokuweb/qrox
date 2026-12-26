@@ -108,7 +108,29 @@ B=128 の追加測定は全 5 形状が対象。旧版の Q5_K だけの記録�
 ```
 
 ```sh
-python3 workload.py "$model" cases.json --modes base qrox pack mtp1 mtp2 mtp4 --runs 3
+python3 workload.py "$model" cases.json --modes base qrox pack dynamic mtp1 mtp2 mtp4 --runs 3
 ```
 
 単独は 128 トークン固定。抽出は 6 件同時、各最大 512 トークン。温度 0、プロンプトキャッシュ無効。各条件でサーバー起動後に測定し、ロード時間を除く。出力全体を JSON として解析し、指定 5 項目を型と値で比較する。全反復で 30/30 の設定のみを 6 件の完了時間で順位付けする。元の採点方式が異なる場合は同一条件の比較にはならない。`end_to_end_tps` は全出力トークン数を入力処理込みの完了秒数で割る。単独生成の `single_tps` はサーバーの生成速度。MTP は候補数と採用数を記録し、候補がなければ失敗する。MTP と再配置を併用するには `--pack-mtp` を付ける。ログはローカルの build/workload に保存し、機密文書を含み得るため共有前に確認する。
+
+
+## CPU Expert の分割方式
+
+[RustingStrata の batch_rows](https://github.com/RustingStudio/RustingStrata/blob/29d5097ca2722f511c42cdb5714675a544079539/src/cpu_moe.rs#L4616-L4646) と [KTransformers の CPU ワーカープール](https://github.com/kvcache-ai/ktransformers/blob/ae67a6b0d5b55a13d557dcd6ee5a8af20e8b7876/kt-kernel/cpu_backend/worker_pool.cpp#L167-L218) の共通点は、処理を終えたスレッドが共有カウンタから次の仕事を取ること。qrox は ggml のスレッドプールと既存の入力変換後の同期を使う。Q5_K の 1 タイルは入力幅 2048 で 64 行、512 で 256 行を基本にし、仕事が少なければ 16 行まで半減する。各タイルは同じ Expert に入った最大 4 入力を処理する。[ik_llama.cpp の AVX-512 K 量子化カーネル](https://github.com/ikawrakow/ik_llama.cpp/blob/34eb4f67b42ef7c61fdc10a561022788bc3c9191/ggml/src/iqk/iqk_gemm_kquants.cpp#L380-L419) にも、展開した重みを複数の入力で使う構造がある。
+
+```sh
+QROX_COMPARE_ROWS=1 ./profile.sh 32 150
+QROX_PACK=1 QROX_DYNAMIC=1 python3 bench.py "$model" --out build/dynamic.jsonl
+```
+
+分割だけを比較する最初のコマンドでは両側とも qrox を使い、base 列が固定、qrox 列が動的。全出力の累積ハッシュ一致を要求する。AVX-512 VNNI 非対応の開発機では `QROX_PACK=test-scalar` を併用して正しさだけ確認する。workload.py は `pack` が固定、`dynamic` が動的。MTP 併用時の再配置は固定分割。
+
+[分割方式の比較結果](https://github.com/bokuweb/qrox/actions/runs/51928258649) は Xeon 6975P-C、2 スレッド、固定 → 動的 → 動的 → 固定。15 条件の出力ハッシュが一致した。
+
+| 入力数 | 固定の加重合計 | 動的の加重合計 | 固定 / 動的 |
+|---:|---:|---:|---:|
+| 1 | 53.68 ms | 44.44 ms | 1.208 倍 |
+| 6 | 201.07 ms | 209.24 ms | 0.961 倍 |
+| 128 | 2590.44 ms | 2672.62 ms | 0.969 倍 |
+
+B=1 の改善は主に Q5_K down（597 → 365 µs）。B=6 と 128 で低下したため既定は固定。共有ランナーでの単一測定セットなので、EPYC の 32 スレッドでの採用判断は保留。別の実行で計測した llama.cpp 比と掛け合わせない。

@@ -34,7 +34,8 @@ def measure(args, mode, jobs, log):
            "-ub", str(args.ubatch), "-b", str(max(2048, args.ubatch))]
     if mode.startswith("mtp"):
         cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", mode[3:]]
-    env = dict(os.environ, QROX_PACK=str(int(mode == "pack" or args.pack_mtp and mode.startswith("mtp"))))
+    use_pack = mode in ("pack", "dynamic") or (args.pack_mtp and mode.startswith("mtp"))
+    env = dict(os.environ, QROX_PACK=str(int(use_pack)), QROX_DYNAMIC=str(int(mode == "dynamic")))
     server = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
 
     def request(job):
@@ -118,7 +119,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=["base","qrox","pack","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=["base","qrox","pack","dynamic","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--pack-mtp", action="store_true")
     p.add_argument("--ctx", type=int, default=8192)
@@ -136,7 +137,7 @@ def main():
         p.error("Check model and positive options")
     if len(set(args.modes)) != len(args.modes):
         p.error("Specify unique modes")
-    if "pack" in args.modes or args.pack_mtp:
+    if {"pack","dynamic"}.intersection(args.modes) or args.pack_mtp:
         cpu = Path("/proc/cpuinfo")
         if not cpu.exists() or "avx512_vnni" not in cpu.read_text().split():
             p.error("Pack requires Linux AVX-512 VNNI. Use --modes base qrox mtp2 mtp4 elsewhere.")
