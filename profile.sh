@@ -8,7 +8,7 @@ echo "$dir"
 compare=${QROX_COMPARE_ROWS:-0}
 if [[ $compare == 1 ]]; then
     export QROX_PACK=${QROX_PACK:-1}
-    echo "base = fixed packed rows, qrox = dynamic packed rows"
+    echo "base = fixed packed rows, qrox = dynamic packed rows (mode ${QROX_ROW_MODE:-1})"
 fi
 for v in base qrox; do
     lib="$PWD/build/$v/bin"
@@ -26,7 +26,7 @@ for v in base qrox qrox base; do
     if [[ $v == qrox && ${QROX_PACK:-0} == 1 ]]; then export PROFILE_PACK=1; else unset PROFILE_PACK; fi
     if [[ $compare == 1 ]]; then
         export PROFILE_PACK=1 QROX_DYNAMIC=0
-        if [[ $v == qrox ]]; then export QROX_DYNAMIC=1; fi
+        if [[ $v == qrox ]]; then export QROX_DYNAMIC=${QROX_ROW_MODE:-1}; fi
     fi
     "$dir/$v" "$threads" "$reps" > "$dir/$v.$i.csv"
 done

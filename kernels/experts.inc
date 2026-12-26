@@ -1,12 +1,13 @@
 // Group routed inputs by expert. Each worker owns an even, disjoint range
 // of rows and reuses each packed pair for up to four tokens.
 class qrox_traits final : public tensor_traits_base {
-    static bool dynamic_rows() {
-        static const bool enabled=[] {
+    static bool dynamic_rows(const ggml_tensor *op) {
+        static const int mode=[] {
             const char *v=std::getenv("QROX_DYNAMIC");
-            return v && std::strcmp(v,"1")==0;
+            if (v && std::strcmp(v,"decode")==0) return 2;
+            return v && std::strcmp(v,"1")==0 ? 1 : 0;
         }();
-        return enabled;
+        return mode==1 || (mode==2 && op->src[2]->ne[1]==1);
     }
     int repack(ggml_tensor *w,const void *data,size_t bytes) override {
         GGML_ASSERT(bytes==ggml_nbytes(w));
@@ -19,7 +20,7 @@ class qrox_traits final : public tensor_traits_base {
     bool work_size(int,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT_ID) return false;
         size=ggml_row_size(GGML_TYPE_Q8_K,ggml_nelements(op->src[1]))+
-             (257+ggml_nelements(op->src[2])+(dynamic_rows()?1+ggml_nelements(op->src[2]):0))*sizeof(int32_t);
+             (257+ggml_nelements(op->src[2])+(dynamic_rows(op)?1+ggml_nelements(op->src[2]):0))*sizeof(int32_t);
         return true;
     }
     bool compute_forward(ggml_compute_params *params,ggml_tensor *op) override {
@@ -57,7 +58,7 @@ class qrox_traits final : public tensor_traits_base {
                 int e=expert(s);
                 if(e>=0) slots[next[e]++]=s;
             }
-            if(dynamic_rows()) {
+            if(dynamic_rows(op)) {
                 int count=0;
                 for(int e=0;e<256;++e)
                     for(int i=start[e];i<start[e+1];i+=4) groups[++count]=i;
@@ -92,7 +93,7 @@ class qrox_traits final : public tensor_traits_base {
             if(w->type==GGML_TYPE_Q4_K) tile((const qrox::Pair4*)w->data);
             else tile((const qrox::Pair*)w->data);
         };
-        if(dynamic_rows()) {
+        if(dynamic_rows(op)) {
             // Disjoint row tiles across all experts. The barrier publishes the queue.
             int tile=k==512 ? 256 : 64;
             while(tile>16 && (rows/tile)*groups[0]<nth*2) tile/=2;

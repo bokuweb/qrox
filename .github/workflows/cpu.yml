@@ -28,7 +28,9 @@ jobs:
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then
             QROX_DYNAMIC=1 QROX_PACK=1 build/verify
+            QROX_DYNAMIC=decode QROX_PACK=1 build/verify
             QROX_COMPARE_ROWS=1 ./profile.sh 2 80
           else
             QROX_DYNAMIC=1 QROX_PACK=test-scalar build/verify
+            QROX_DYNAMIC=decode QROX_PACK=test-scalar build/verify
           fi

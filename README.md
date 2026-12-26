@@ -153,3 +153,24 @@ QROX_Q4=1 QROX_PACK=1 python3 bench.py "$model" --out build/pack4.jsonl
 python3 workload.py "$model" cases.json --modes base pack pack4 dynamic copy8 mtp2 --runs 3
 python3 -m unittest test_workload
 ```
+
+## 1 入力だけ動的に分配する設定
+
+`hybrid` は Q5_K を再配置し、各演算で Expert ID の入力列が 1 列のときだけ共有カウンタを使う。長いプロンプトや複数入力の処理は固定分割に戻る。リクエスト数が 6 件でも、最後に 1 件だけ残れば切り替えられる。Xeon の分割比較を基にした実験設定で、既定では無効。
+
+```sh
+QROX_COMPARE_ROWS=1 QROX_ROW_MODE=decode ./profile.sh 32 150
+python3 workload.py "$model" cases.json --modes base pack hybrid dynamic --runs 3 --out build/scheduling
+```
+
+## EPYC 9V74 での Q4_K と Q5_K の同時再配置
+
+[GitHub Actions のログ](https://github.com/bokuweb/qrox/actions/runs/51940711689)。2 スレッドで合成した Expert 演算 120 回分の加重合計。左の 3 列と右の 1 列は別々の測定。最終列は再配置済みの固定分割の時間を動的分割の時間で割った値。
+
+| 入力数 | llama.cpp | 両方再配置・固定 | llama.cpp 比 | 固定 / 動的 |
+|---:|---:|---:|---:|---:|
+| 1 | 25.12 ms | 21.69 ms | 1.158 倍 | 0.907 倍 |
+| 6 | 149.97 ms | 127.02 ms | 1.181 倍 | 0.925 倍 |
+| 128 | 2789.26 ms | 2179.05 ms | 1.280 倍 | 0.983 倍 |
+
+Q4_K だけでは順に 0.935、0.952、1.121 倍。128 入力の Q5_K down は 1.730 倍。単独生成では Q5_K のみの固定分割を優先して試す。長文では Q4_K も含む設定と比較する。この測定では動的分割が全条件で遅かった。上記の hybrid はこの測定後に追加したもので、手元のスカラー経路で固定分割と 15 条件の出力ハッシュが一致した。EPYC での hybrid は未測定。
