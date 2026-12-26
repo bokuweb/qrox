@@ -205,6 +205,7 @@ def measure(args, mode, jobs, log):
                     mtp_cache_only="draft-mtp" in spec and env.get("QROX_MTP_CACHE_ONLY")=="1",
                     mtp_trace="draft-mtp" in spec and "QROX_MTP_TRACE" in env,
                     verify_dot=mode!="base" and env.get("QROX_VERIFY_DOT")=="1",
+                    vector_bias=env.get("QROX_VECTOR_BIAS")=="1" and bool(packed or packed4),
                     q8_parallel=env.get("QROX_Q8_PARALLEL","0"),
                     contiguous=env.get("QROX_CONTIGUOUS","0"), split=env.get("QROX_SPLIT","0"),
                     packed_bf16=packed_bf16, packed_tensors=packed_bf16+packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
