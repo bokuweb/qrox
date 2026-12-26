@@ -25,9 +25,11 @@ hf download unsloth/Qwen4-35B-A3B-GGUF \
   --revision 3260a77d6f04ad2a5b227b1915b6a1d148140fad \
   --include 'UD-Q4_K_M/*.gguf' --local-dir build/model
 model=build/model/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
-build/qrox/bin/llama-completion -m "$model" -ngl 0 -c 4096 -t 32 -n 64 -p 'The capital of Japan is'
-python3 bench.py "$model"
+QROX_PACK=1 build/qrox/bin/llama-completion -m "$model" -ngl 0 -c 4096 -t 32 -n 64 -p 'The capital of Japan is'
+QROX_PACK=1 python3 bench.py "$model"
 ```
+
+上の実モデル測定は AVX-512 VNNI 向け。再配置を使わない対照実験では `QROX_PACK=1` を外す。bench.py と workload.py は再配置を指定したとき、読み込みログから対象テンソル数を数え、0 件なら測定を中止する。
 
 `--verify-only` はモデル不要。Rust の分割テストに加え、合成データで通常配置の 5 種の行列と 1、2、4、6、8 トークンの出力を、同じ入力の先頭部分を含む 9 トークンの汎用経路と全要素比較する。Q5_K の再配置後も同じ比較を行う。AVX-512 VNNI 非対応環境ではスカラー実装で配置を確認する。絶対誤差の上限は合成グラフで 1e-4。モデル全体での生成一致は別途検証が必要。
 
@@ -81,7 +83,11 @@ Apple M1 Pro、通常配置の合成 MoE 演算。倍率は同じ測定セット
 
 [EPYC 9V45](https://github.com/bokuweb/qrox/actions/runs/51926881533) では Q5_K 内積が 1 入力で 1.065〜1.125 倍、4 入力で 1.381〜1.478 倍。Gate と Up の融合は 2 スレッドで 0.978〜1.001 倍のため既定で無効。この実行では B=128 のハッシュ不一致で停止した。以降は上記の要素別検査を実施。
 
+[EPYC 9V74 の再配置テスト](https://github.com/bokuweb/qrox/actions/runs/51927424577) は GitHub Actions、2 スレッド。Expert 演算の加重合計は B=1 で 26.20 → 21.99 ms（1.192 倍）、B=6 で 154.91 → 128.63 ms（1.204 倍）。B=128 の Q5_K のみは 1.582 倍。最大絶対誤差は B=1 と 6 で 0、B=128 で 0.000026703。B は演算の入力数。6 件同時に送信しても全層で B=6 になる保証はない。
+
 [Xeon 6975P-C の再配置テスト](https://github.com/bokuweb/qrox/actions/runs/51927174024) では 2 スレッドで B=1 が 1.024 倍、B=6 が 1.169 倍、B=128 の Q5_K のみで 1.887 倍。Q5_K の最大絶対誤差は B=1 と 6 で 0、B=128 で 0.000026703。いずれも合成演算。出力層、Attention、サーバー処理などは含まない。
+
+[全 5 形状に拡張した Xeon 6975P-C の測定](https://github.com/bokuweb/qrox/actions/runs/51927599973) では B=1 で 1.029 倍、B=6 で 1.181 倍、B=128 で 1.285 倍。B=128 の Q5_K は 1.644〜1.766 倍、他の量子化は 0.994〜1.027 倍。2 スレッド、B=128 は各試行 5 反復。実際の入力長や Expert 選択の偏りで結果は変わる。
 
 [Xeon 6975P-C の結果](https://github.com/bokuweb/qrox/actions/runs/51925882071) では、単一 Expert の同じ重みを反復する Q5_K 内積で、通常の vec_dot 比 1 入力 1.165〜1.168 倍、4 入力 1.510〜1.603 倍。8 条件で最大絶対誤差 0。読み込みや振り分けは計測外。同じ実行で従来の Rust 分割は 2 スレッドの通常配置の加重合計で B=1 が 0.908 倍、B=6 が 0.983 倍だったため、分割は既定で無効。M1 の表は分割を有効にした過去の測定。
 

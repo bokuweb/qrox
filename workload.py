@@ -63,6 +63,11 @@ def measure(args, mode, jobs, log):
                         break
             except (URLError, TimeoutError):
                 time.sleep(.5)
+        packed = 0
+        if env["QROX_PACK"] == "1":
+            packed = Path(log.name).read_bytes().count(b"QROX_PACKED_Q5 ")
+            if not packed:
+                raise RuntimeError("No Q5_K tensors repacked, see " + log.name)
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
             start = time.monotonic()
             rows = list(pool.map(request, jobs))
@@ -78,7 +83,7 @@ def measure(args, mode, jobs, log):
                     single_tps=rows[0]["predicted_per_second"] if len(rows)==1 else None,
                     correct=sum(r["correct"] for r in rows) if len(rows)>1 else None,
                     accepted_ratio=accepted/draft if draft else None, timings=rows, command=cmd,
-                    pack=env["QROX_PACK"])
+                    pack=env["QROX_PACK"], packed_tensors=packed)
     finally:
         server.terminate()
         try:

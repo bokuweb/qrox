@@ -4,6 +4,7 @@ class qrox_traits final : public tensor_traits_base {
     int repack(ggml_tensor *w,const void *data,size_t bytes) override {
         GGML_ASSERT(bytes==ggml_nbytes(w));
         qrox::pack((qrox::Pair*)w->data,(const block_q5_K*)data,w->ne[1]*256,w->ne[0]/256);
+        fprintf(stderr,"QROX_PACKED_Q5 %s\n", w->name);
         return 0;
     }
     bool work_size(int,const ggml_tensor *op,size_t &size) override {

@@ -1,6 +1,7 @@
 """Paired, alternating runs of the same llama-batched-bench workload."""
 import argparse
 import json
+import os
 import statistics
 import subprocess
 from pathlib import Path
@@ -16,10 +17,14 @@ def measure(variant, config, threads):
             "-tb", str(threads), "-c", str(context), "-npp", str(config.prompt), "-ntg", str(config.generate),
             "-npl", ",".join(map(str, config.parallel)), "--output-format", "jsonl"]
     p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    packed = p.stdout.count("QROX_PACKED_Q5 ")
+    if not p.returncode and variant == "qrox" and os.getenv("QROX_PACK") == "1" and not packed:
+        raise RuntimeError("No Q5_K tensors repacked. Check model, VNNI support and build.")
     rows = []
     for line in p.stdout.splitlines():
         if '{"n_kv_max"' in line:
             row, _ = json.JSONDecoder().raw_decode(line[line.index('{"n_kv_max"'):])
+            row["packed_tensors"] = packed
             rows.append(row)
     if p.returncode or sorted(r["pl"] for r in rows) != sorted(config.parallel):
         raise RuntimeError(p.stdout[-3000:])
