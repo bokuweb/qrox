@@ -126,9 +126,15 @@ class qrox_traits final : public tensor_traits_base {
             GGML_ASSERT(id>=-1 && id<256);
             return id;
         };
-        if(ith==0) {
-            if(k==512 && used==8 && (ids->ne[1]>8 || ids->ne[1]==1))
-                qrox_routes(ids->data,ids->nb[0],ids->nb[1],ids->ne[1]);
+        static const bool direct_decode=[] {
+            const auto *v=std::getenv("QROX_DIRECT_DECODE");
+            return v && !std::strcmp(v,"1");
+        }();
+        const bool direct=direct_decode && ids->ne[1]==1 && used==8 &&
+                          (streams==1 || streams==8) && !dynamic_rows(op) && !tiled;
+        if(ith==0 && k==512 && used==8 && (ids->ne[1]>8 || ids->ne[1]==1))
+            qrox_routes(ids->data,ids->nb[0],ids->nb[1],ids->ne[1]);
+        if(!direct && ith==0) {
             memset(start,0,257*sizeof(int32_t));
             for(int s=0;s<ggml_nelements(ids);++s) {
                 int e=expert(s);
@@ -159,16 +165,18 @@ class qrox_traits final : public tensor_traits_base {
             }
         }
         auto quant=ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
-        for(int i=ith;i<ggml_nrows(x);i+=nth)
-            quant((float*)((char*)x->data+(i/streams)*x->nb[2]+(i%streams)*x->nb[1]),q+i*nb,k);
-        ggml_barrier(params->threadpool);
-        auto project=[&](int e,int i,int lo,int hi) {
-            int n=std::min(width,start[e+1]-i);
+        if(!direct) {
+            for(int i=ith;i<ggml_nrows(x);i+=nth)
+                quant((float*)((char*)x->data+(i/streams)*x->nb[2]+(i%streams)*x->nb[1]),q+i*nb,k);
+            ggml_barrier(params->threadpool);
+        }
+        auto project=[&](int e,int i,int lo,int hi,const block_q8_K *local=nullptr) {
+            int n=local ? 1 : std::min(width,start[e+1]-i);
             const block_q8_K *ys[8];
             float *outs[8];
             for(int j=0;j<n;++j) {
-                int s=slots[i+j];
-                ys[j]=q+((s/used)*streams+(s%used)%streams)*nb;
+                int s=local ? i : slots[i+j];
+                ys[j]=local ? local : q+((s/used)*streams+(s%used)%streams)*nb;
                 outs[j]=output(s);
             }
             auto native=[&](const auto *weights) {
@@ -218,7 +226,30 @@ class qrox_traits final : public tensor_traits_base {
             else if(w->type==GGML_TYPE_Q6_K) tile((const qrox::Pair6*)w->data);
             else tile((const qrox::Pair*)w->data);
         };
-        if(dynamic_rows(op)) {
+        if(direct) {
+            // At B=1 each slot is independent. Partition the concatenated
+            // row ranges and quantize locally to avoid a cross-core barrier.
+            const int units=rows/16;
+            int pos=used*units*ith/nth;
+            const int end=used*units*(ith+1)/nth;
+            alignas(64) block_q8_K local[8];
+            GGML_ASSERT(nb<=8 && rows%16==0);
+            int previous=-1;
+            while(pos<end) {
+                const int slot=pos/units, next=std::min(end,(slot+1)*units);
+                const int lo=16*(pos-slot*units), hi=16*(next-slot*units);
+                const int e=expert(slot), stream=slot%streams;
+                if(e<0) memset(output(slot)+lo,0,(hi-lo)*sizeof(float));
+                else {
+                    if(previous!=stream) {
+                        quant((float*)((char*)x->data+stream*x->nb[1]),local,k);
+                        previous=stream;
+                    }
+                    project(e,slot,lo,hi,local);
+                }
+                pos=next;
+            }
+        } else if(dynamic_rows(op)) {
             // Disjoint row tiles across all experts. The barrier publishes the queue.
             int tile=k==512 ? 256 : 64;
             while(tile>16 && (rows/tile)*groups[0]<nth*2) tile/=2;

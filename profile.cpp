@@ -47,6 +47,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
     if(pack_type(type) && getenv("PROFILE_PACK")) buf=install_pack(ctx,w);
     const bool wide=getenv("PROFILE_PREFILL")!=nullptr;
     for (int b : {1,6,128,512}) {
+        if(getenv("PROFILE_DECODE") && b>6) continue;
         if(!getenv("PROFILE_ALL_BATCHES") && (wide ? b<128 : b==512)) continue;
         int iterations=b>=128?std::max(3,reps/16):reps;
         auto *x = ggml_new_tensor_3d(ctx,GGML_TYPE_F32,k,k==512 ? 8 : 1,b);

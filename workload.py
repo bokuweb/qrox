@@ -206,6 +206,7 @@ def measure(args, mode, jobs, log):
                     mtp_trace="draft-mtp" in spec and "QROX_MTP_TRACE" in env,
                     verify_dot=mode!="base" and env.get("QROX_VERIFY_DOT")=="1",
                     reuse_rows=env.get("QROX_REUSE_ROWS","0"),
+                    direct_decode=env.get("QROX_DIRECT_DECODE")=="1",
                     q6_factors=env.get("QROX_Q6_FACTORS")=="1",
                     pair_factors=env.get("QROX_PAIR_FACTORS")=="1",
                     vector_bias=env.get("QROX_VECTOR_BIAS")=="1" and bool(packed or packed4),

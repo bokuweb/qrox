@@ -1,0 +1,22 @@
+name: Direct Expert decode
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  direct:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check decode and compare slot assignments
+        run: |
+          lscpu | grep '^Model name'
+          if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          ./build.sh --verify-only
+          export QROX_PACK=1 QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1
+          QROX_DIRECT_DECODE=1 build/verify 7
+          QROX_DIRECT_DECODE=1 build/verify 32
+          PROFILE_Q6=1 QROX_COMPARE_DIRECT=1 ./profile.sh 2 384
