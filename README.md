@@ -215,3 +215,22 @@ python3 weights.py /path/to/UD-Q4_K_M/*.gguf --profile build/dense-32.log
 ```
 
 各形状の測定中央値に GGUF 内の出現回数を掛け、測れた行列に限って合計する。128 入力は出力層を除外する。行列を繰り返し使う合成テストなので、モデル全体を順番に読むときとキャッシュの効き方が異なる。6 入力の合計にもリクエスト待機や文書の読み込みは含まない。
+
+## AMD EPYC 9V74 の Q8_0 全形状
+
+[ad5bbc1 の実行ログ](https://github.com/bokuweb/qrox/actions/runs/51942933594)。GitHub Actions、2 スレッド、合成重み。Q8_0 は幅 8 の中央値を全形状で加重。Expert は別の合成グラフで Q4_K と Q5_K をともに再配置し、固定分割した。入力数は演算に渡す行数であり、文書件数を表さない。
+
+| 入力数 | Q8_0 通常 → 再配置 | Q8_0 倍率 | Expert 通常 → 再配置 | Expert 倍率 |
+|---:|---:|---:|---:|---:|
+| 1 | 52.22 → 43.99 ms | 1.187 | 26.10 → 27.99 ms | 0.932 |
+| 6 | 208.18 → 72.27 ms | 2.881 | 153.99 → 162.05 ms | 0.950 |
+| 128 | 1972.37 → 701.67 ms | 2.811 | 2803.98 → 1948.95 ms | 1.439 |
+
+[幅 4](profiles/epyc-9v74-dense/width4.txt) と [幅 8](profiles/epyc-9v74-dense/width8.txt) の生データを保存した。6 入力の加重合計は幅 4 が 70.60 ms、幅 8 が 72.27 ms で、Xeon で見られた短縮が AMD でも得られるとは限らない。
+
+単独生成の出力層は両測定で通常演算の方が速い（再配置で 0.946、0.944 倍）。この結果を受けて追加した `body` は Q8_0 のうち出力層だけ通常演算を維持し、Expert も通常配置を使う。出力層の計算は省略しない。実モデルでの効果は未測定。
+
+```sh
+python3 weights.py /path/to/UD-Q4_K_M/*.gguf --profile profiles/epyc-9v74-dense/width8.txt
+python3 workload.py "$model" cases.json --modes base body dense combined --runs 3 --out build/epyc
+```

@@ -40,10 +40,10 @@ def kernel_options(args, mode):
     use_pack = (mode in ("pack", "combined", "dynamic", "pack4", "hybrid")
                 or (args.pack_mtp and "draft-mtp" in spec)
                 or (args.pack_copy and "ngram-simple" in spec))
-    use_dense = mode in ("dense", "combined") or (args.dense_spec and bool(spec))
+    use_dense = mode in ("dense", "body", "combined") or (args.dense_spec and bool(spec))
     return dict(QROX_Q8=str(int(use_dense)), QROX_PACK=str(int(use_pack)),
                 QROX_DYNAMIC="decode" if mode == "hybrid" else str(int(mode == "dynamic")),
-                QROX_Q4=str(int(mode == "pack4")))
+                QROX_SKIP_LOGITS=str(int(mode == "body")), QROX_Q4=str(int(mode == "pack4")))
 
 
 def measure(args, mode, jobs, log):
@@ -95,7 +95,10 @@ def measure(args, mode, jobs, log):
                 time.sleep(.5)
         packed = packed4 = packed8 = 0
         if env["QROX_Q8"] == "1":
-            packed8 = Path(log.name).read_bytes().count(b"QROX_PACKED_Q8 ")
+            startup = Path(log.name).read_bytes()
+            packed8 = startup.count(b"QROX_PACKED_Q8 ")
+            if mode == "body" and b"QROX_PACKED_Q8 output.weight" in startup:
+                raise RuntimeError("Output projection unexpectedly repacked")
             if not packed8:
                 raise RuntimeError("No Q8_0 tensors repacked, see " + log.name)
         if env["QROX_PACK"] == "1":
@@ -170,7 +173,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=["base","qrox","dense","combined","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=["base","qrox","dense","body","combined","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--dense-spec", action="store_true")
     p.add_argument("--pack-copy", action="store_true")
