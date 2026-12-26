@@ -15,7 +15,7 @@ jobs:
           lscpu | grep -E '^Model name|^CPU\(s\)'
           grep -m1 -oE 'avx512[^ ]+|avx_vnni|avx2' /proc/cpuinfo || true
       - name: Build and compare
-        run: ./build.sh --verify-only
+        run: QROX_FUSION=1 ./build.sh --verify-only
       - name: Profile
         run: |
           if grep -qw avx512_vnni /proc/cpuinfo; then export QROX_PACK=1; fi

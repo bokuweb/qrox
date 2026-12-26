@@ -1,3 +1,4 @@
+#ifdef QROX_FUSION
 // Fuse split expert projections only when neither intermediate escapes the graph.
 if (node->op == GGML_OP_MUL_MAT_ID && node_n+2 < cgraph->n_nodes && params->nth <= 256) {
     struct ggml_tensor *other = cgraph->nodes[node_n+1];
@@ -51,3 +52,5 @@ if (node->op == GGML_OP_MUL_MAT_ID && node_n+2 < cgraph->n_nodes && params->nth 
         }
     }
 }
+
+#endif

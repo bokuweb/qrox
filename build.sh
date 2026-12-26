@@ -29,15 +29,16 @@ git -C "$fast" diff HEAD | cmp - ggml.patch
 cargo test --locked
 rustc --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu=native -C panic=abort --emit=obj src/lib.rs -o build/plan.o
 args=(-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=OFF -DGGML_CUDA=OFF -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=OFF)
-prefetch=""
-if [[ ${QROX_PREFETCH:-0} == 1 ]]; then prefetch="-DQROX_PREFETCH"; fi
-if [[ ${QROX_DECODE:-0} == 1 ]]; then prefetch="$prefetch -DQROX_DECODE"; fi
-cmake -S "$fast" -DCMAKE_CXX_FLAGS="${CXXFLAGS:-} $prefetch" -B build/qrox -DCMAKE_C_FLAGS="${CFLAGS:-} $prefetch" "${args[@]}" -DQROX_DIR="$PWD" -DQROX_OBJ="$PWD/build/plan.o"
+features=""
+if [[ ${QROX_FUSION:-0} == 1 ]]; then features="-DQROX_FUSION"; fi
+if [[ ${QROX_PREFETCH:-0} == 1 ]]; then features="$features -DQROX_PREFETCH"; fi
+if [[ ${QROX_DECODE:-0} == 1 ]]; then features="$features -DQROX_DECODE"; fi
+cmake -S "$fast" -DCMAKE_CXX_FLAGS="${CXXFLAGS:-} $features" -B build/qrox -DCMAKE_C_FLAGS="${CFLAGS:-} $features" "${args[@]}" -DQROX_DIR="$PWD" -DQROX_OBJ="$PWD/build/plan.o"
 cmake --build build/qrox -j "${JOBS:-8}" --target ggml
 lib="$PWD/build/qrox/bin"
 "${CXX:-c++}" -O3 -march=native -I"$fast/ggml/src" -std=c++17 -I"$fast/ggml/include" packed.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/packed
 build/packed
-"${CXX:-c++}" -O2 -std=c++17 -I"$fast/ggml/include" verify.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/verify
+"${CXX:-c++}" -O2 -std=c++17 $features -I"$fast/ggml/include" verify.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/verify
 build/verify
 if [[ -f /proc/cpuinfo ]] && grep -qw avx512_vnni /proc/cpuinfo; then
     QROX_PACK=1 build/verify

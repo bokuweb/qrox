@@ -54,6 +54,7 @@ static void check(ggml_type type, int k, int rows, int streams) {
     if(buf) ggml_backend_buffer_free(buf);
     ggml_free(ctx);
 }
+#ifdef QROX_FUSION
 static void fusion(int n) {
     auto *ctx=ggml_init({384ULL<<20,nullptr,false});
     auto *gate=ggml_new_tensor_3d(ctx,GGML_TYPE_Q4_K,2048,512,256);
@@ -105,9 +106,12 @@ static void fusion(int n) {
            n,median[1],median[0],median[1]/median[0]);
     ggml_free(ctx);
 }
+#endif
 int main() {
     ggml_cpu_init();
+#ifdef QROX_FUSION
     fusion(1); fusion(6);
+#endif
     for (auto t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) check(t,2048,512,1);
     for (auto t : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) check(t,512,2048,8);
 }
