@@ -206,9 +206,10 @@ class qrox_dense final : public tensor_traits_base {
             const char *v=std::getenv("QROX_Q8_PANEL");
             return v && !std::strcmp(v,"1");
         }();
-        static const bool interleave=[] {
+        static const int interleave=[] {
             const char *v=std::getenv("QROX_Q8_INTERLEAVE");
-            return v && !std::strcmp(v,"1");
+            if(v && !std::strcmp(v,"group")) return 2;
+            return int(v && !std::strcmp(v,"1"));
         }();
         // Keep partial groups in column order for the existing cleanup kernels.
         const int packed_cols=interleave && width==8 && !panels ? n/8*8 : 0;
@@ -218,7 +219,12 @@ class qrox_dense final : public tensor_traits_base {
         auto *shared=tail ? (block_q8_0*)(q+nb) : nullptr;
         const int lo=parallel ? nb*ith/nth : 0;
         const int hi=parallel ? nb*(ith+1)/nth : nb;
-        for(int col=parallel ? 0 : ith;col<n && lo<hi;col+=nth) {
+        // Neighboring interleaved columns share cache lines. Assign adjacent
+        // columns together without dropping threads for short prompts.
+        const bool group=packed_cols && interleave==2;
+        const int first_col=group ? int(int64_t(n)*ith/nth) : (parallel ? 0 : ith);
+        const int end_col=group ? int(int64_t(n)*(ith+1)/nth) : n;
+        for(int col=first_col;col<end_col && lo<hi;col+=group ? 1 : nth) {
             auto *p=(char*)x->data+(col%x->ne[1])*x->nb[1]+
                 (col/x->ne[1]%x->ne[2])*x->nb[2]+(col/x->ne[1]/x->ne[2])*x->nb[3];
             block_q8_0 local[256];
