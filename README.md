@@ -247,3 +247,15 @@ python3 workload.py "$model" cases.json --modes base body dense combined --runs 
 python3 workload.py "$model" cases.json --modes base q4only body4 dense4 --out build/q4-only
 python3 workload.py "$model" cases.json --modes base copy16 adaptive cascade adaptive-mtp --out build/adaptive
 ```
+
+### 合成プロンプトでの動作確認
+
+`smoke_cases.py` は GGUF の Qwen4 テンプレートで reasoning effort を off にし、日本語の説明文生成と、18 行の台帳から 5 項目を抽出する 6 件を作る。実運用の長文 6 件とは別に集計する。`--single-only` は単独生成 128 トークンだけを比較する。`--low-memory` は再配置と起動時のウォームアップを無効にするため、初回のページ読み込みも計測に影響する。再配置を要求するモードとは併用できない。
+
+```sh
+python3 smoke_cases.py > build/synthetic.json
+python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only --low-memory --modes base adaptive adaptive-mtp --out build/smoke
+python3 workload.py "$model" build/synthetic.json --ctx 2048 --limit 128 --modes base body4 dense4 adaptive-mtp --out build/synthetic-all
+```
+
+Q8_0 再配置時の実験フラグ `QROX_CONTIGUOUS=1` は連続するタイルを同じスレッドに割り当てる。`QROX_SPLIT=1` は 1 入力の整数積和を 2 系列に分けて足し、浮動小数点への変換順は維持する。どちらも既定で無効。

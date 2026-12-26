@@ -60,6 +60,8 @@ def measure(args, mode, jobs, log):
            "--host", "127.0.0.1", "--port", str(port), "-np", str(len(jobs)),
            "-c", str(args.ctx * len(jobs)), "-t", str(args.threads), "-tb", str(args.threads),
            "-ub", str(args.ubatch), "-b", str(max(2048, args.ubatch))]
+    if args.low_memory:
+        cmd += ["--no-repack", "--no-warmup"]
     spec, options = drafting(mode)
     if spec:
         cmd += ["--spec-type", ",".join(spec), *options]
@@ -133,6 +135,7 @@ def measure(args, mode, jobs, log):
                     correct=sum(r["correct"] for r in rows) if len(rows)>1 else None,
                     accepted_ratio=accepted/draft if draft else None, timings=rows, command=cmd,
                     schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
+                    contiguous=env.get("QROX_CONTIGUOUS","0"), split=env.get("QROX_SPLIT","0"),
                     packed_tensors=packed+packed4+packed8, packed_q8=packed8, packed_q4=packed4,
                     q8_width=(4 if env.get("QROX_Q8_WIDTH") == "4" else 8) if packed8 else None)
     finally:
@@ -151,6 +154,8 @@ def select(results):
         for r in results:
             if r["parallel"] == parallel:
                 grouped.setdefault(r["mode"], []).append(r)
+        if not grouped:
+            continue
         metric = "single_tps" if parallel == 1 else "seconds"
         references = {r["timings"][0]["token_hash"] for r in grouped.get("base", [])} if parallel==1 else set()
         def eligible(rows):
@@ -181,6 +186,8 @@ def main():
     p.add_argument("cases", type=Path)
     p.add_argument("--modes", nargs="+", choices=["base","qrox","dense","body","combined","q4only","body4","dense4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","adaptive","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
+    p.add_argument("--single-only", action="store_true", help="Only run the 128-token generation check")
+    p.add_argument("--low-memory", action="store_true", help="Disable weight repacking and startup warmup")
     p.add_argument("--dense-spec", action="store_true")
     p.add_argument("--pack-copy", action="store_true")
     p.add_argument("--pack-mtp", action="store_true")
@@ -192,14 +199,19 @@ def main():
     p.add_argument("--out", type=Path, default=Path("build/workload"))
     args = p.parse_args()
     cases = json.loads(args.cases.read_text())
-    docs = cases["docs"]
-    if len(docs)!=6 or any(not isinstance(d["expected"],dict) or len(d["expected"])!=5 for d in docs):
-        p.error("Expected six prompts with five JSON fields each")
+    batches = [[{"prompt":cases["single"]}]]
+    if not args.single_only:
+        docs = cases.get("docs", [])
+        if len(docs)!=6 or any(not isinstance(d["expected"],dict) or len(d["expected"])!=5 for d in docs):
+            p.error("Expected six prompts with five JSON fields each")
+        batches.append(docs)
     if min(args.ctx,args.limit,args.threads,args.ubatch,args.runs)<1 or not args.model.is_file():
         p.error("Check model and positive options")
     if len(set(args.modes)) != len(args.modes):
         p.error("Specify unique modes")
     if any(kernel_options(args, m)[key] == "1" for m in args.modes for key in ("QROX_PACK", "QROX_Q8")):
+        if args.low_memory:
+            p.error("--low-memory disables repacking. Select modes without packed weights.")
         cpu = Path("/proc/cpuinfo")
         if not cpu.exists() or "avx512_vnni" not in cpu.read_text().split():
             p.error("Pack requires Linux AVX-512 VNNI. Use --modes base qrox mtp2 mtp4 elsewhere.")
@@ -208,7 +220,7 @@ def main():
     with (args.out/"results.jsonl").open("x") as out:
         for i in range(args.runs):
             for mode in (args.modes if i%2==0 else reversed(args.modes)):
-                for jobs in ([{"prompt":cases["single"]}],docs):
+                for jobs in batches:
                     with (args.out/f"{mode}-{i}-{len(jobs)}.log").open("x") as log:
                         row=measure(args,mode,jobs,log)
                     results.append(row)
