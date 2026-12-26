@@ -32,7 +32,9 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
         }
     }
     if(!small && (matrices.size()!=413 || bytes!=2401189888ULL)) std::abort();
-    for(int b:{1,6,128}) {
+    const bool verify_widths=getenv("QROX_VERIFY_WIDTHS");
+    for(int b:{1,2,3,4,5,6,7,8,9,128}) {
+        if(verify_widths ? b==128 : (b!=1 && b!=6 && b!=128)) continue;
         if(solo && b!=1) continue;
         size_t need=64ULL<<20;
         for(auto &m:matrices) if(b!=128 || m.w[0]->ne[1]!=248320)

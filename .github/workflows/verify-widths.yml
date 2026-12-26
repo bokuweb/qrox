@@ -1,0 +1,20 @@
+name: Q8 speculative verification widths
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  projections:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Measure verification widths
+        run: |
+          lscpu | grep '^Model name'
+          if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          ./build.sh --verify-only
+          export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_VERIFY_WIDTHS=1
+          build/dense 2 9
