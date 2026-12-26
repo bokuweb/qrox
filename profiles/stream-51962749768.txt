@@ -1,0 +1,26 @@
+https://github.com/bokuweb/qrox/actions/runs/51962749768
+ed91e62
+Intel(R) Xeon(R) 6975P-C
+2 threads, synthetic dense graph
+Stream pair 0
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=133.738 packed_ms=85.168 1.570x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=289.498 packed_ms=130.738 2.214x
+Stream B=128 matrices=412 bytes=1860845568 runs=3 max_abs=0.000110626 base_ms=2325.468 packed_ms=665.467 3.494x
+Stream pair 1
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=134.967 packed_ms=95.572 1.412x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=291.489 packed_ms=158.336 1.841x
+Stream B=128 matrices=412 bytes=1860845568 runs=3 max_abs=0.000110626 base_ms=2324.742 packed_ms=718.158 3.237x
+Stream pair 1
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=132.552 packed_ms=93.865 1.412x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=291.020 packed_ms=158.799 1.833x
+Stream B=128 matrices=412 bytes=1860845568 runs=3 max_abs=0.000110626 base_ms=2323.672 packed_ms=721.919 3.219x
+Stream pair 0
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=131.799 packed_ms=83.635 1.576x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=288.979 packed_ms=128.301 2.252x
+Stream B=128 matrices=412 bytes=1860845568 runs=3 max_abs=0.000110626 base_ms=2326.445 packed_ms=654.248 3.556x
+Stream pair 1 contiguous/split 10
+Stream B=1 matrices=413 bytes=2401189888 runs=20 max_abs=8.7738e-05 base_ms=130.481 packed_ms=83.969 1.554x
+Stream pair 1 contiguous/split 11
+Stream B=1 matrices=413 bytes=2401189888 runs=20 max_abs=8.7738e-05 base_ms=130.495 packed_ms=86.641 1.506x
+Stream pair 1 contiguous/split 01
+Stream B=1 matrices=413 bytes=2401189888 runs=20 max_abs=8.7738e-05 base_ms=131.094 packed_ms=92.117 1.423x

@@ -2,6 +2,10 @@ name: CPU checks
 on:
   workflow_dispatch:
     inputs:
+      epyc_only:
+        description: Skip non-EPYC runners for dense streaming
+        type: boolean
+        default: false
       dense_only:
         description: Stream Q8 matrices on VNNI runners
         type: boolean
@@ -27,7 +31,9 @@ jobs:
       - name: CPU features
         id: cpu
         run: |
-          if grep -qw avx512_vnni /proc/cpuinfo; then
+          if [[ "${{ inputs.dense_only && inputs.epyc_only }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+            echo "::notice::Skipping non-EPYC runner"
+          elif grep -qw avx512_vnni /proc/cpuinfo; then
             echo "vnni=yes" >> "$GITHUB_OUTPUT"
           elif [[ "${{ inputs.mixed_only }}" == true ]]; then
             echo "::notice::Skipping mixed profile on a non-VNNI runner"
@@ -97,7 +103,11 @@ jobs:
             echo "Stream pair $pair"
             QROX_Q8_PAIR=$pair build/dense 2 12 2>stream.err || { tail -20 stream.err; exit 1; }
           done
-          for flags in 10 11 01; do
+          for pair in 0 1; do
+            echo "Stream pair $pair contiguous/split 10"
+            QROX_Q8_PAIR=$pair QROX_CONTIGUOUS=1 build/dense 2 12 2>stream.err || { tail -20 stream.err; exit 1; }
+          done
+          for flags in 11 01; do
             echo "Stream pair 1 contiguous/split $flags"
             QROX_SOLO=1 QROX_Q8_PAIR=1 QROX_CONTIGUOUS=${flags:0:1} QROX_SPLIT=${flags:1:1} build/dense 2 20 2>stream.err || { tail -20 stream.err; exit 1; }
           done

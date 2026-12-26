@@ -54,33 +54,42 @@ class qrox_dense final : public tensor_traits_base {
 #if QROX_VNNI
         __m512 sums[N];
         for(int t=0;t<N;++t) sums[t]=_mm512_setzero_ps();
-        for(int i=0;i<nb;++i) {
-            __m512i acc[N];
-            for(int t=0;t<N;++t) acc[t]=_mm512_set1_epi32(x[t*nb+i].correction);
-            if constexpr (split) {
-                static_assert(N==1);
-                // Independent integer chains preserve the block sum exactly.
-                __m512i other=_mm512_setzero_si512();
-                for(int j=0;j<8;j+=2) {
-                    acc[0]=_mm512_dpbusd_epi32(acc[0],_mm512_loadu_si512(w[i/B].qs[i%B][j]),
-                                               _mm512_set1_epi32(x[i].qs[j]));
-                    other=_mm512_dpbusd_epi32(other,_mm512_loadu_si512(w[i/B].qs[i%B][j+1]),
-                                              _mm512_set1_epi32(x[i].qs[j+1]));
-                }
-                acc[0]=_mm512_add_epi32(acc[0],other);
-            } else {
-                for(int j=0;j<8;++j) {
-                    const auto weights=_mm512_loadu_si512(w[i/B].qs[i%B][j]);
-                    for(int t=0;t<N;++t) {
-                        const auto in=_mm512_set1_epi32(x[t*nb+i].qs[j]);
-                        acc[t]=_mm512_dpbusd_epi32(acc[t],weights,in);
+        for(int base=0;base<nb;base+=B,++w) {
+            // Keep block offsets constant in the inner dot products.
+            #if defined(__clang__)
+            #pragma clang loop unroll(full)
+            #elif defined(__GNUC__)
+            #pragma GCC unroll 2
+            #endif
+            for(int lane=0;lane<B;++lane) {
+                const int i=base+lane;
+                __m512i acc[N];
+                for(int t=0;t<N;++t) acc[t]=_mm512_set1_epi32(x[t*nb+i].correction);
+                if constexpr (split) {
+                    static_assert(N==1);
+                    // Independent integer chains preserve the block sum exactly.
+                    __m512i other=_mm512_setzero_si512();
+                    for(int j=0;j<8;j+=2) {
+                        acc[0]=_mm512_dpbusd_epi32(acc[0],_mm512_loadu_si512(w->qs[lane][j]),
+                                                   _mm512_set1_epi32(x[i].qs[j]));
+                        other=_mm512_dpbusd_epi32(other,_mm512_loadu_si512(w->qs[lane][j+1]),
+                                                  _mm512_set1_epi32(x[i].qs[j+1]));
+                    }
+                    acc[0]=_mm512_add_epi32(acc[0],other);
+                } else {
+                    for(int j=0;j<8;++j) {
+                        const auto weights=_mm512_loadu_si512(w->qs[lane][j]);
+                        for(int t=0;t<N;++t) {
+                            const auto in=_mm512_set1_epi32(x[t*nb+i].qs[j]);
+                            acc[t]=_mm512_dpbusd_epi32(acc[t],weights,in);
+                        }
                     }
                 }
-            }
-            auto d=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w[i/B].d[i%B]));
-            for(int t=0;t<N;++t) {
-                auto factor=_mm512_mul_ps(d,_mm512_set1_ps(x[t*nb+i].d));
-                sums[t]=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[t]),sums[t]);
+                auto d=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w->d[lane]));
+                for(int t=0;t<N;++t) {
+                    auto factor=_mm512_mul_ps(d,_mm512_set1_ps(x[t*nb+i].d));
+                    sums[t]=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[t]),sums[t]);
+                }
             }
         }
         for(int t=0;t<N;++t) _mm512_storeu_ps(y+t*stride,sums[t]);
