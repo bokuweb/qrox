@@ -436,6 +436,10 @@ private:
             const auto &u=a[i/B], &v=b[i/B];
             __m512i da[6],db[6];
             for(int t=0;t<6;++t) da[t]=db[t]=_mm512_set1_epi32(x[t].correction);
+            // GCC 13 spills both dot arrays if the paired asm stays in a loop.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 8
+#endif
             for(int j=0;j<8;++j) {
                 if constexpr(look) {
                     static_assert(4%B==0);
