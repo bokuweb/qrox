@@ -2,6 +2,10 @@ name: Compare packed Q4/Q5 or Q6 scale factors
 on:
   workflow_dispatch:
     inputs:
+      prompt:
+        description: Profile 8, 4 and 6 experts per prompt token
+        type: boolean
+        default: false
       six:
         description: Compare packed Expert decode on six-request routes
         type: boolean
@@ -105,6 +109,10 @@ jobs:
           if [[ "${{ inputs.align }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.layout }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
+          if [[ "${{ inputs.prompt }}" == true ]]; then
+            ./profile-combined.sh 2 208 prompt
+            exit 0
+          fi
           if [[ "${{ inputs.six }}" == true ]]; then
             ./profile-combined.sh 2 640 six
             ./profile-combined.sh 2 640 six-upstream

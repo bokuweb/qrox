@@ -15,6 +15,7 @@
 
 // Synthetic ledger, first 512 tokens of 39 layers (last layer prunes outputs).
 static std::vector<uint8_t> routes, six;
+static int prompt_k = 8;
 static bool load_routes(const char *path, std::vector<uint8_t>& routes, int stride, int count) {
     FILE *f=fopen(path,"rb");
     if(!f) return false;
@@ -57,9 +58,15 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         if(getenv("PROFILE_DECODE") && b>6) continue;
         if(!getenv("PROFILE_ALL_BATCHES") && (wide ? b<128 : b==512)) continue;
         int iterations=b>=128?std::max(3,reps/16):reps;
-        auto *x = ggml_new_tensor_3d(ctx,GGML_TYPE_F32,k,k==512 ? 8 : 1,b);
-        std::generate_n((float*)x->data,ggml_nelements(x),draw);
-        auto *ids = ggml_new_tensor_2d(ctx,GGML_TYPE_I32,8,b);
+        const int used = b >= 128 ? prompt_k : 8;
+        auto *x = ggml_new_tensor_3d(ctx,GGML_TYPE_F32,k,k==512 ? used : 1,b);
+        // Draw identical retained inputs across budgets, including the down projection.
+        for(int t=0;t<b;++t) {
+            const int n=k*(k==512 ? used : 1);
+            std::generate_n((float*)x->data+t*n,n,draw);
+            if(k==512) rng.discard((8-used)*k);
+        }
+        auto *ids = ggml_new_tensor_2d(ctx,GGML_TYPE_I32,used,b);
         auto *y = ggml_mul_mat_id(ctx,w,x,ids);
         auto *g = ggml_new_graph(ctx);
         ggml_build_forward_expand(g,y);
@@ -100,7 +107,8 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
             } else if(!routes.empty() && b>=128) {
                 // Stratified layers. Reuse the same routes for both backends and all formats.
                 int layer=i<0 ? 39+i : (2*i+1)*39/(2*iterations);
-                std::copy_n(routes.begin()+layer*512*8,b*8,(int32_t*)ids->data);
+                for(int t=0;t<b;++t)
+                    std::copy_n(routes.begin()+(layer*512+t)*8,used,(int32_t*)ids->data+t*used);
             } else for (int t=0;t<b;++t) {
                 std::shuffle(order.begin(),order.end(),rng);
                 std::copy_n(order.begin(),8,(int32_t*)ids->data+8*t);
@@ -151,6 +159,10 @@ int main(int argc,char **argv) {
             fprintf(stderr,"Invalid or conflicting route fixture %s\n",path);
             return 2;
         }
+    }
+    if(const char *value=getenv("PROFILE_PROMPT_EXPERTS")) {
+        if(routes.empty() || (strcmp(value,"4") && strcmp(value,"6") && strcmp(value,"8"))) return 2;
+        prompt_k=atoi(value);
     }
     if(const char *path=getenv("PROFILE_SIX")) {
         if(!load_routes(path,six,48,0) || getenv("PROFILE_CONCENTRATED") || !routes.empty()) {

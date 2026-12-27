@@ -1120,6 +1120,21 @@ index 1638cd8..47c5d73 100644
  target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
  target_include_directories(llama PUBLIC ../include)
  target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 21967fd..f7344af 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2829,7 +2829,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
+     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
+     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
+-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
++    const uint32_t n_expert_used_il = arch == LLM_ARCH_QWEN4EXP
++        ? std::min<uint32_t>(hparams.n_expert_used(il), n_expert_used)
++        : hparams.n_expert_used(il);
+     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+ 
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 1264348..30ad511 100644
 --- a/src/llama-model.cpp
@@ -1192,7 +1207,7 @@ index 8a27c7a..52cadfb 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe..2db15ad 100644
+index 3a653fe..9399d3a 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,4 +1,6 @@
@@ -1441,6 +1456,33 @@ index 3a653fe..2db15ad 100644
      const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
  
      if (inp == nullptr) {
+@@ -1567,6 +1762,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         return cur;
+     }
+ 
++    // Opt-in approximation for large prompt batches. Preserve decode and verification.
++    static const int prompt_k = [] {
++        const auto * v = std::getenv("QROX_PROMPT_EXPERTS");
++        return v && !std::strcmp(v, "4") ? 4 : v && !std::strcmp(v, "6") ? 6 : 8;
++    }();
++    const bool reduce = prompt_k < 8 && n_expert == 256 && n_expert_used == 8 &&
++        cur->ne[1] >= 32 && n_outputs < cur->ne[1] &&
++        !cparams.moe_random_routing && il < 40;
++    if (reduce && il == 1) {
++        fprintf(stderr, "QROX_PROMPT_GRAPH %d %lld\n", prompt_k, (long long) cur->ne[1]);
++    }
+     ggml_tensor * moe_out =
+         build_moe_ffn(cur,
+             model.layers[il].ffn_gate_inp,
+@@ -1574,7 +1780,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+             model.layers[il].ffn_gate_exps,
+             model.layers[il].ffn_down_exps,
+             nullptr,
+-            n_expert, n_expert_used,
++            n_expert, reduce ? prompt_k : n_expert_used,
+             LLM_FFN_SILU, true,
+             hparams.expert_weights_scale,
+             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 index 0be126f..c6bccfe 100644
 --- a/tools/server/server-context.cpp

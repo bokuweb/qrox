@@ -12,6 +12,15 @@ export QROX_PAIR_FACTORS=1 QROX_Q6_FACTORS=1 QROX_EXPERT_WIDTH=auto
 export QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_PAIR_LOOK=1 QROX_GROUP_BIAS=1
 export PROFILE_Q6=1 PROFILE_PREFILL=1 PROFILE_ALL_BATCHES=1
 export PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes
+if [[ ${3:-} == prompt ]]; then
+    unset PROFILE_ALL_BATCHES
+    export QROX_EXPERT_WIDTH=wide QROX_TILE_VNNI=1
+    for k in 8 4 6; do
+        echo "Ledger top-k=$k"
+        PROFILE_PROMPT_EXPERTS=$k ./profile.sh "$1" "$2"
+    done
+    exit 0
+fi
 if [[ ${3:-} == cluster || ${3:-} == six || ${3:-} == six-upstream ]]; then
     unset PROFILE_ROUTES PROFILE_PREFILL PROFILE_ALL_BATCHES
     export PROFILE_DECODE=1 PROFILE_SIX=profiles/m1-qwen4/six.routes
