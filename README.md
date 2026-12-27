@@ -1394,3 +1394,30 @@ build/verify
 QROX_COMPARE_LOOK=1 PROFILE_ALL_BATCHES=1 PROFILE_PREFILL=1 \
     PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes ./profile.sh 2 208
 ```
+
+### 長文の Q4_K・Q5_K の補正を 4 入力ずつまとめる
+
+`QROX_PACK=1 QROX_Q4=1 QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_GROUP_BIAS=1` で有効。既定は無効。AVX-512 VNNI の再配置済み Q4_K・Q5_K が対象。グラフの入力が 7 トークン以上で、同じ Expert を使う入力が 1 タイルに 4〜8 個あるときに適用する。1〜6 トークンのグラフは既存経路を使うため、短い入力向けの `QROX_PAIR_LOOK=1` と併用できる。
+
+量子化の最小値による補正を、重み 2 行 × 入力 4 個の 8 レーンで計算する。各入力の 32 要素ごとの和を 2 行分に複製して行ループの外で用意し、グループごとに整数で合計してから従来と同じブロック順で浮動小数点の積和を行う。5〜7 入力は最後の有効な入力を複製し、余ったレーンの結果は書かない。追加の作業配列は最大 2,560 バイト（8 ブロック × 2 組 × 160 バイト）。モデルの重みサイズは変わらない。
+
+合成重み、2 スレッド、台帳タスクの実モデルで記録した Expert 選択順を再生。従来 → 変更 → 変更 → 従来で測定し、UD-Q4_K_M の Expert 120 演算の加重合計を比較した。各行で既存 qrox と同じ幅を使い、Q4_K・Q5_K の出力は最大絶対差 0。CPU が異なる行の絶対時間から処理幅の優劣は判断できない。
+
+| 試行 | 128 入力 ms | 倍率 | 512 入力 ms | 倍率 |
+|---|---:|---:|---:|---:|
+| [9V45 初版、幅 4](profiles/group-52075157951.txt) | 804.13 → 787.96 | 1.021 | 2380.99 → 2239.32 | 1.063 |
+| [9V74 拡張版、自動幅](profiles/group-52075664031.txt) | 1274.97 → 1234.39 | 1.033 | 4109.21 → 3927.81 | 1.046 |
+| [9V45 拡張版、幅 4](profiles/group-52075897799.txt) | 781.01 → 753.60 | 1.036 | 2281.37 → 2163.06 | 1.055 |
+
+拡張版の `build/packed` は Q4_K gate/up、Q5_K gate/up、Q5_K down の 3 形状で幅 4〜8 の計 15 条件について、従来の補正経路とバイト単位で一致した（`grouped_exact=1`）。同じ行の `max_abs` は標準 ggml の vec_dot との比較値。実モデルの抽出精度、単独生成速度、6 件の完了時間はこのベンチマークでは測っていない。
+
+```sh
+./build.sh --verify-only
+export QROX_PACK=1 QROX_Q4=1 QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_GROUP_BIAS=1
+build/packed
+build/verify
+for width in 4 auto; do
+    QROX_EXPERT_WIDTH=$width QROX_COMPARE_GROUP=1 PROFILE_PREFILL=1 \
+        PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes ./profile.sh 2 208
+done
+```
