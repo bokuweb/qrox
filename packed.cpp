@@ -146,6 +146,11 @@ template<class Block,class Packed> void check_groups(ggml_type type) {
                 }
             }
             qrox::dot<4>(&p,1,ys,outs,0);
+            if constexpr(std::is_same_v<Block,block_iq4_xs>) {
+                float alt[4][2], *dest[]={alt[0],alt[1],alt[2],alt[3]};
+                qrox::dot<4,true>(&p,1,ys,dest,0);
+                if(std::memcmp(out,alt,sizeof(out))) std::abort();
+            }
             float native[4][2];
             if constexpr(!std::is_same_v<Block,block_iq4_xs>) {
                 float *dest[]={native[0],native[1],native[2],native[3]};

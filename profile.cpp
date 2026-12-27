@@ -76,7 +76,8 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         const char *join=getenv("QROX_COMPARE_JOIN");
         const char *look=getenv("QROX_COMPARE_LOOK");
         const char *group=getenv("QROX_COMPARE_GROUP");
-        const float tolerance=(group && std::string(group)=="1") || (join && std::string(join)=="1") || (look && std::string(look)=="1") ? 0.0f : 0.0001f;
+        const char *iq=getenv("QROX_COMPARE_IQ");
+        const float tolerance=(iq && std::string(iq)=="1") || (group && std::string(group)=="1") || (join && std::string(join)=="1") || (look && std::string(look)=="1") ? 0.0f : 0.0001f;
         float max_error=0;
         uint64_t hash=1469598103934665603ULL;
         for (int i=b>=128?-2:-8; i<iterations; ++i) {

@@ -210,6 +210,25 @@ class qrox_traits final : public tensor_traits_base {
                 const auto *p=weights+(e*rows+lo)/2*nb;
 #if QROX_VNNI
                 using P=std::remove_cv_t<std::remove_pointer_t<decltype(p)>>;
+                if constexpr(std::is_same_v<P,qrox::PairIQ>) {
+                    static const bool offset=[] {
+                        const char *v=std::getenv("QROX_IQ_OFFSET");
+                        return v && !std::strcmp(v,"1");
+                    }();
+                    if(offset && n>=3 && ids->ne[1]>6) {
+                        for(int r=lo;r<hi;r+=2,p+=nb) {
+                            switch(n) {
+                                case 3:qrox::dot<3,true>(p,nb,ys,outs,r);break;
+                                case 4:qrox::dot<4,true>(p,nb,ys,outs,r);break;
+                                case 5:qrox::dot<5,true>(p,nb,ys,outs,r);break;
+                                case 6:qrox::dot<6,true>(p,nb,ys,outs,r);break;
+                                case 7:qrox::dot<7,true>(p,nb,ys,outs,r);break;
+                                case 8:qrox::dot<8,true>(p,nb,ys,outs,r);break;
+                            }
+                        }
+                        return;
+                    }
+                }
                 if constexpr(std::is_same_v<P,qrox::Pair> || std::is_same_v<P,qrox::Pair4>) {
                     if(qrox::fold_enabled()) {
                         switch(n) {

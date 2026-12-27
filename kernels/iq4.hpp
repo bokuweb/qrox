@@ -18,7 +18,7 @@ inline void pack(PairIQ *dst,const block_iq4_xs *src,int rows,int nb) {
         }
     }
 }
-template<int N> inline void dot(const PairIQ *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+template<int N, bool Offset=false> inline void dot(const PairIQ *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
     static constexpr int8_t table[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
 #if QROX_VNNI
     const auto lut=_mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*)table));
@@ -35,11 +35,21 @@ template<int N> inline void dot(const PairIQ *p,int nb,const block_q8_K *const *
                 const auto ix=h ? _mm512_srli_epi16(codes,4) : codes;
                 auto q=_mm512_shuffle_epi8(lut,_mm512_and_si512(ix,_mm512_set1_epi8(15)));
                 auto sc=_mm512_mask_blend_epi32(0xff00,_mm512_set1_epi32(b.scale(0,g)),_mm512_set1_epi32(b.scale(1,g)));
+                // (x + 128) * q - 128 * q. Share the correction across
+                // inputs and keep all four-byte partial sums in their lanes.
+                const auto bias=_mm512_set1_epi8(-128);
+                __m512i correction;
+                if constexpr(Offset)
+                    correction=_mm512_dpbusd_epi32(_mm512_setzero_si512(),bias,_mm512_sub_epi8(_mm512_setzero_si512(),q));
                 for(int t=0;t<N;++t) {
                     auto x=_mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*)(ys[t][i].qs+32*g)));
-                    // VNNI needs unsigned magnitudes. No codebook entry is -128.
-                    auto signed_q=_mm512_mask_sub_epi8(q,_mm512_movepi8_mask(x),_mm512_setzero_si512(),q);
-                    auto d=_mm512_dpbusd_epi32(_mm512_setzero_si512(),_mm512_abs_epi8(x),signed_q);
+                    __m512i d;
+                    if constexpr(Offset) {
+                        d=_mm512_dpbusd_epi32(correction,_mm512_xor_si512(x,bias),q);
+                    } else {
+                        auto signed_q=_mm512_mask_sub_epi8(q,_mm512_movepi8_mask(x),_mm512_setzero_si512(),q);
+                        d=_mm512_dpbusd_epi32(_mm512_setzero_si512(),_mm512_abs_epi8(x),signed_q);
+                    }
                     acc[t]=_mm512_add_epi32(acc[t],_mm512_mullo_epi32(d,sc));
                 }
             }

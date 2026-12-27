@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 # Keep ablation flags and inherited kernel overrides out of both arms.
 for name in ${!QROX_@} ${!PROFILE_@}; do unset "$name"; done
-export QROX_PACK=1 QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1 QROX_VECTOR_BIAS=1
+export QROX_PACK=1 QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1 QROX_IQ_OFFSET=1 QROX_VECTOR_BIAS=1
 export QROX_PAIR_FACTORS=1 QROX_Q6_FACTORS=1 QROX_EXPERT_WIDTH=auto
 export QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_PAIR_LOOK=1 QROX_GROUP_BIAS=1
 export PROFILE_Q6=1 PROFILE_PREFILL=1 PROFILE_ALL_BATCHES=1
