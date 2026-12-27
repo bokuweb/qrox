@@ -1,0 +1,6 @@
+Model name:                              AMD EPYC 9V45 96-Core Processor
+asm 0 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=59.261 packed_ms=47.894 1.237x
+asm 1 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=58.956 packed_ms=46.754 1.261x
+asm 1 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=58.813 packed_ms=46.727 1.259x
+asm 0 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=59.218 packed_ms=46.826 1.265x
+ASM_RESULT bytes_equal=6401792 base_ms=47.360 asm_ms=46.740 speedup=1.0133x
