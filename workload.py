@@ -75,7 +75,7 @@ def prefill_dual_enabled(packed8, env):
             and env.get("QROX_Q8_INTERLEAVE") not in ("1", "group"))
 
 
-EPYC_MTP = {"draft4": "all4", "draft6": "pack6"}
+EPYC_MTP = {"draft4": "all4", "draft6": "pack6", "gather4": "all4", "gather6": "pack6"}
 EPYC_MODES = {**EPYC_MTP, "epyc4": "all4", "epyc6": "pack6",
               "hot4": "all4", "hot6": "pack6", "wide4": "all4", "wide6": "pack6"}
 
@@ -95,8 +95,9 @@ def kernel_options(args, mode):
                        QROX_CONTIGUOUS="1", QROX_Q8_DECODE_BLOCKS="1", QROX_Q8_SIX_DUAL="1",
                        QROX_Q8_PREFILL_DUAL="packed")
         if mode in EPYC_MTP:
-            # ctx16 gathers arbitrary native Q8 rows for the draft head.
-            options.update(QROX_SKIP_LOGITS="1", QROX_MTP_VOCAB="ctx16", QROX_MTP_PREFIX="0.95",
+            # gather modes reconstruct only the selected Q8 rows from packed tiles.
+            options.update(QROX_SKIP_LOGITS="0" if mode.startswith("gather") else "1",
+                           QROX_MTP_VOCAB="ctx16", QROX_MTP_PREFIX="0.95",
                            QROX_MTP_KEEP_FIRST="1", QROX_MTP_CACHE_ONLY="1",
                            QROX_MTP_TIMING="1", QROX_VERIFY_DOT="1", QROX_VERIFY_ROWS="1",
                            QROX_VERIFY_FUSED="1", QROX_Q8_VERIFY_BLOCKS="two")
@@ -245,6 +246,9 @@ def measure(args, mode, jobs, log):
             packed8 = startup.count(b"QROX_PACKED_Q8 ")
             if env["QROX_SKIP_LOGITS"] == "1" and b"QROX_PACKED_Q8 output.weight" in startup:
                 raise RuntimeError("Output projection unexpectedly repacked")
+            if mode.startswith("gather") and (b"QROX_PACKED_Q8 output.weight" not in startup or
+                                              b"QROX_MTP_GATHER 16384\n" not in startup):
+                raise RuntimeError("MTP head was not gathered from packed output weights")
             paired8 = startup.count(b"QROX_PAIRED_Q8 ")
             if paired8 != (packed8 if env["QROX_Q8_PAIR"] == "1" else 0):
                 raise RuntimeError("Unexpected Q8_0 layout, see " + log.name)

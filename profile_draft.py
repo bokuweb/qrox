@@ -18,22 +18,26 @@ def main():
         raise ValueError("Incomplete decode trace")
     args = argparse.Namespace(pack_copy=False, pack_mtp=False, dense_spec=False)
     times = {}
-    for mode in ("epyc4", "draft4"):
+    for mode in ("epyc4", "draft4", "gather4", "gather4", "draft4"):
         env = {k: v for k, v in os.environ.items() if not k.startswith("QROX_")}
         env.update(kernel_options(args, mode), QROX_STREAM="1", QROX_STREAM_TRACE="1",
                    QROX_VERIFY_WIDTHS="1")
         if mode == "draft4":
             env["QROX_STREAM_BODY"] = "1"
-        else:
+        elif mode == "epyc4":
             env["QROX_SOLO"] = "1"
         out = subprocess.check_output(["build/dense", "2", "11"], env=env, cwd=root, text=True)
         for line in out.splitlines():
             match = re.fullmatch(r"Stream B=(\d+) matrices=413 bytes=2401189888 .* packed_ms=([\d.]+) .*", line)
             if match:
                 print(mode, line, flush=True)
-                times[mode, int(match[1])] = float(match[2])
+                times.setdefault((mode, int(match[1])), []).append(float(match[2]))
+    times = {k: sum(v)/len(v) for k, v in times.items()}
     ordinary = times["epyc4", 1] * calls
     verify = sum(times["draft4", b] * count for b, count in widths.items())
+    gathered = sum(times["gather4", b] * count for b, count in widths.items())
+    print(f"GATHER_RESULT q8_only draft_ms={verify:.2f} gather_ms={gathered:.2f} "
+          f"vs_draft={verify/gathered:.3f}x vs_ordinary={ordinary/gathered:.3f}x", flush=True)
     # Compare the output projection in isolation with draft4's fused
     # verification rows on the reference side, alternating order every pass.
     output_env = dict(env, QROX_STREAM_LOGITS="1", QROX_SKIP_LOGITS="0")

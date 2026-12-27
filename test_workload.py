@@ -130,6 +130,9 @@ class Rankings(unittest.TestCase):
             env = kernel_options(args, mode)
             self.assertEqual(env["QROX_MTP_VOCAB"], "ctx16")
             self.assertEqual(env["QROX_SKIP_LOGITS"], "1")
+            gather = mode.replace("draft", "gather")
+            self.assertEqual(drafting(gather), drafting(mode))
+            self.assertEqual(kernel_options(args, gather), dict(env, QROX_SKIP_LOGITS="0"))
             self.assertEqual(env["QROX_Q8_VERIFY_BLOCKS"], "two")
             self.assertEqual(env["QROX_Q4"], str(int(mode == "draft4")))
             for flag in ("PACK", "Q8", "VERIFY_ROWS", "VERIFY_FUSED", "MTP_KEEP_FIRST", "MTP_CACHE_ONLY"):

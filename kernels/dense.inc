@@ -16,6 +16,32 @@ class qrox_dense final : public tensor_traits_base {
         }();
         return enabled;
     }
+    template<int B> static void read_row(const ggml_tensor *w,int r,block_q8_0 *dst) {
+        const int nb=w->ne[0]/32;
+        const auto *tiles=static_cast<const Tile<B> *>(w->data);
+        for(int i=0;i<nb;++i) {
+            const auto &t=tiles[(r/16*nb+i)/B];
+            memcpy(&dst[i].d,&t.d[i%B][r%16],2);
+            for(int j=0;j<8;++j) {
+                uint32_t u;
+                memcpy(&u,t.qs[i%B][j][r%16],4);
+                u^=0x80808080u;
+                memcpy(dst[i].qs+4*j,&u,4);
+            }
+        }
+    }
+public:
+    static bool gather(const ggml_tensor *w,const int32_t *ids,int n,void *out) {
+        if(!ids || !out || n<=0 || w->ne[1]%16 || w->ne[0]%64) return false;
+        for(int i=0;i<n;++i) if(ids[i]<0 || ids[i]>=w->ne[1]) return false;
+        for(int i=0;i<n;++i) {
+            auto *dst=static_cast<block_q8_0 *>(out)+i*(w->ne[0]/32);
+            if(paired()) read_row<2>(w,ids[i],dst);
+            else read_row<1>(w,ids[i],dst);
+        }
+        return true;
+    }
+private:
     struct Input {
         int32_t qs[8], correction;
         float d;

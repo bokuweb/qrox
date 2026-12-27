@@ -750,8 +750,22 @@ index a645f2b..1fa1f54 100644
  
  #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
      ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index bd05bfb..a50885b 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -758,6 +758,9 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
+ }
+ 
+ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++#ifdef GGML_USE_CPU_REPACK
++    if (strcmp(name, "qrox_gather_q8") == 0) return (void *)qrox_gather_q8;
++#endif
+     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
+         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
+         return (void *)fct;
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..a1cab86 100644
+index 6624398..0a248f7 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -783,7 +797,7 @@ index 6624398..a1cab86 100644
          const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
          const size_t nbw2 = nbw1*ne11;
          const size_t nbw3 = nbw2*ne12;
-@@ -4924,9 +4933,46 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +4933,59 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
@@ -792,6 +806,15 @@ index 6624398..a1cab86 100644
 +#include "kernels/bf16.inc"
  }  // namespace ggml::cpu::repack
  
++static const ggml::cpu::repack::qrox_dense dense;
++
++bool qrox_gather_q8(const ggml_tensor *w, const int32_t *ids, int n, void *out) {
++    if (!w || !w->data || !w->buffer || w->buffer->buft != ggml_backend_cpu_repack_buffer_type() ||
++        w->extra != static_cast<const ggml::cpu::tensor_traits *>(&dense) || w->type != GGML_TYPE_Q8_0 ||
++        !ggml_is_matrix(w) || !ggml_is_contiguous(w)) return false;
++    return dense.gather(w, ids, n, out);
++}
++
  static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
 +    static const ggml::cpu::repack::qrox_bf16 bf;
 +    static const char *b16=std::getenv("QROX_BF16");
@@ -803,8 +826,12 @@ index 6624398..a1cab86 100644
 +        cur->type==GGML_TYPE_BF16 && ggml_n_dims(cur)==2 && cur->ne[0]==2048 &&
 +        (cur->ne[1]==128 || cur->ne[1]==512 || cur->ne[1]==2048 || cur->ne[1]==8192)) return &bf;
 +    if (b16 && !std::strcmp(b16,"test-scalar")) return nullptr;
-+    static const ggml::cpu::repack::qrox_dense dense;
 +    static const char *q8=std::getenv("QROX_Q8");
++    // Exercise real MTP graph construction on low-memory non-VNNI hosts.
++    if (q8 && !std::strcmp(q8,"test-output")) {
++        return cur->type==GGML_TYPE_Q8_0 && ggml_n_dims(cur)==2 &&
++               cur->ne[0]==2048 && cur->ne[1]==248320 ? &dense : nullptr;
++    }
 +    static const char *skip_logits=std::getenv("QROX_SKIP_LOGITS");
 +    if (q8 && !(skip_logits && !std::strcmp(skip_logits,"1") && cur->ne[0]==2048 && cur->ne[1]==248320) &&
 +        ((QROX_VNNI && !std::strcmp(q8,"1")) || !std::strcmp(q8,"test-scalar")) &&
@@ -830,6 +857,19 @@ index 6624398..a1cab86 100644
      // instance for Q1_0
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
+diff --git a/ggml/src/ggml-cpu/repack.h b/ggml/src/ggml-cpu/repack.h
+index fc6715c..bbdff63 100644
+--- a/ggml/src/ggml-cpu/repack.h
++++ b/ggml/src/ggml-cpu/repack.h
+@@ -8,6 +8,8 @@
+ 
+ // GGML internal header
+ 
++bool qrox_gather_q8(const ggml_tensor *w, const int32_t *ids, int n, void *out);
++
+ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void);
+ 
+ template <int K> constexpr int QK_0() {
 diff --git a/ggml/src/ggml-cpu/tiled/tiled.cpp b/ggml/src/ggml-cpu/tiled/tiled.cpp
 index 16465ac..333a083 100644
 --- a/ggml/src/ggml-cpu/tiled/tiled.cpp
@@ -1047,7 +1087,7 @@ index 8a27c7a..52cadfb 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe..7232f1e 100644
+index 3a653fe..5b7eebc 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,4 +1,6 @@
@@ -1066,7 +1106,7 @@ index 3a653fe..7232f1e 100644
  
  // bad metadata must be catchable: GGML_ASSERT aborts the whole process
  static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -638,6 +642,99 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -638,6 +642,113 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      res->t_logits = cur;
  }
  
@@ -1096,10 +1136,20 @@ index 3a653fe..7232f1e 100644
 +    const bool q4 = mode && !std::strcmp(mode, "q4_0");
 +    const bool q5 = mode && !std::strcmp(mode, "q5_0");
 +    if ((!q4 && !q5 && !vocab.indexed) || (vocab.indexed && this->vocab.n_tokens() != 248320) || !output || !output->data || !output->buffer ||
-+            !ggml_backend_buffer_is_host(output->buffer) || output->type != GGML_TYPE_Q8_0 ||
++            output->type != GGML_TYPE_Q8_0 ||
 +            !ggml_is_contiguous(output) || !ggml_is_matrix(output) ||
 +            output->ne[0] != 2048 || output->ne[1] != 248320) {
 +        return output;
++    }
++
++    using gather_fn = bool (*)(const ggml_tensor *, const int32_t *, int, void *);
++    gather_fn gather = nullptr;
++    if (!ggml_backend_buffer_is_host(output->buffer)) {
++        if (!vocab.indexed || q4 || q5) return output;
++        auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer));
++        if (!dev) return output;
++        gather = (gather_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "qrox_gather_q8");
++        if (!gather) return output;
 +    }
 +
 +    std::call_once(qrox_head_once, [&] {
@@ -1136,7 +1186,11 @@ index 3a653fe..7232f1e 100644
 +        constexpr int64_t rows = 64;
 +        const int64_t k = output->ne[0];
 +        std::vector<float> tmp(rows*k);
-+        for (int64_t i = 0; i < head->ne[1]; i += rows) {
++        if (gather) {
++            if (!gather(output, index, (int) head->ne[1], head->data)) return;
++            fprintf(stderr, "QROX_MTP_GATHER %lld\n", (long long) head->ne[1]);
++        }
++        for (int64_t i = 0; !gather && i < head->ne[1]; i += rows) {
 +            const auto count = std::min(rows, head->ne[1]-i);
 +            if (index) {
 +                for (int64_t j = 0; j < count; ++j) {
@@ -1166,7 +1220,7 @@ index 3a653fe..7232f1e 100644
  llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      graph(params, no_build{}) {
      GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
-@@ -688,7 +785,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -688,7 +799,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      }
  
      ggml_tensor * inp_pos     = build_inp_pos();
@@ -1178,7 +1232,7 @@ index 3a653fe..7232f1e 100644
  
      ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
      h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
-@@ -707,6 +807,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -707,6 +821,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
      ggml_tensor * cur    = attn_mix.cur;
      cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
@@ -1194,7 +1248,7 @@ index 3a653fe..7232f1e 100644
      res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
  
      hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
-@@ -728,7 +837,49 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -728,7 +851,49 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
  

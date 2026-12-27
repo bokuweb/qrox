@@ -1,0 +1,9 @@
+https://github.com/bokuweb/qrox/actions/runs/52082277600
+1339f92 synthetic Q8_0 output, 2 threads, 30 alternating trials per width, recorded MTP widths 30/28/11/4/3
+Model name:                              AMD EPYC 9V45 96-Core Processor
+logits Stream B=1 matrices=1 bytes=540344320 runs=30 max_abs=2.28882e-05 base_ms=12.218 packed_ms=10.149 1.204x
+logits Stream B=2 matrices=1 bytes=540344320 runs=30 max_abs=2.67029e-05 base_ms=11.072 packed_ms=10.549 1.050x
+logits Stream B=3 matrices=1 bytes=540344320 runs=30 max_abs=2.28882e-05 base_ms=11.668 packed_ms=10.829 1.078x
+logits Stream B=4 matrices=1 bytes=540344320 runs=30 max_abs=2.67029e-05 base_ms=14.450 packed_ms=11.611 1.245x
+logits Stream B=5 matrices=1 bytes=540344320 runs=30 max_abs=3.05176e-05 base_ms=17.414 packed_ms=12.354 1.410x
+LOGITS_RESULT native_ms=914.95 packed_ms=802.47 ratio=1.140x
