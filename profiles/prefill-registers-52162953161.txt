@@ -1,0 +1,27 @@
+https://github.com/bokuweb/qrox/actions/runs/52162953161
+05f70f9, synthetic Q8_0, 7 threads edge comparison, 2 threads stream
+Model name:                              AMD EPYC 9V74 80-Core Processor
+-- The CXX compiler identification is GNU 13.3.0
+Matched pair=0 contiguous=0
+Matched pair=0 contiguous=1
+Matched pair=1 contiguous=0
+Matched pair=1 contiguous=1
+PrefillDual=packed
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=8290.804 packed_ms=2734.401 3.032x
+PrefillDual=registers
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=8240.848 packed_ms=2696.909 3.056x
+PrefillDual=registers
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=8305.215 packed_ms=2701.817 3.074x
+PrefillDual=packed
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=8240.390 packed_ms=2744.766 3.002x
+Standalone cross-compilation on macOS
+x86_64-linux-musl-g++ (GCC) 9.2.0 -std=c++17 -O3 -S -march=cascadelake
+packed pair=0 vpdpbusd=96 zmm_rsp=36
+registers pair=0 vpdpbusd=96 zmm_rsp=0
+packed pair=1 vpdpbusd=96 zmm_rsp=36
+registers pair=1 vpdpbusd=96 zmm_rsp=0
+Apple clang version 21.0.0 (clang-2100.3.34.2) -std=c++17 -O3 -S -march=znver4 -ffreestanding --target=x86_64-linux-gnu
+packed pair=0 vpdpbusd=96 zmm_rsp=0
+registers pair=0 vpdpbusd=96 zmm_rsp=0
+packed pair=1 vpdpbusd=96 zmm_rsp=0
+registers pair=1 vpdpbusd=96 zmm_rsp=0
