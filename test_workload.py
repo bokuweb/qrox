@@ -27,6 +27,8 @@ class Rankings(unittest.TestCase):
     def test_prefill_dual_settings(self):
         enabled = {"QROX_Q8_PREFILL_DUAL": "1"}
         self.assertTrue(prefill_dual_enabled(412, enabled))
+        self.assertTrue(prefill_dual_enabled(412, {"QROX_Q8_PREFILL_DUAL": "packed"}))
+        self.assertFalse(prefill_dual_enabled(412, {"QROX_Q8_PREFILL_DUAL": "other"}))
         self.assertFalse(prefill_dual_enabled(0, enabled))
         self.assertFalse(prefill_dual_enabled(412, {}))
         for key, value in (("WIDTH", "4"), ("PANEL", "1"), ("INTERLEAVE", "1"),

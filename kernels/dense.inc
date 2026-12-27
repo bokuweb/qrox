@@ -143,20 +143,21 @@ class qrox_dense final : public tensor_traits_base {
 #if QROX_VNNI
     // Share each input broadcast between two worker-owned tiles, and each
     // weight vector across all verification columns. Preserve block FMA order.
-    template<int N,int B> static void project_two(const Tile<B> *a,const Tile<B> *b,
+    template<int N,bool packed=false,int B> static void project_two(const Tile<B> *a,const Tile<B> *b,
             const Input *x,int nb,float *ya,float *yb,int stride) {
         __m512 sa[N],sb[N];
         for(int t=0;t<N;++t) sa[t]=sb[t]=_mm512_setzero_ps();
         for(int base=0;base<nb;base+=B,++a,++b) {
             for(int lane=0;lane<B;++lane) {
-                const Input *in=x+base+lane;
+                const Input *in=x+(base+lane)*(packed ? N : 1);
+                const int pitch=packed ? 1 : nb;
                 __m512i da[N],db[N];
-                for(int t=0;t<N;++t) da[t]=db[t]=_mm512_set1_epi32(in[t*nb].correction);
+                for(int t=0;t<N;++t) da[t]=db[t]=_mm512_set1_epi32(in[t*pitch].correction);
                 for(int j=0;j<8;++j) {
                     const auto wa=_mm512_loadu_si512(a->qs[lane][j]);
                     const auto wb=_mm512_loadu_si512(b->qs[lane][j]);
                     for(int t=0;t<N;++t) {
-                        const auto v=_mm512_set1_epi32(in[t*nb].qs[j]);
+                        const auto v=_mm512_set1_epi32(in[t*pitch].qs[j]);
                         da[t]=_mm512_dpbusd_epi32(da[t],wa,v);
                         db[t]=_mm512_dpbusd_epi32(db[t],wb,v);
                     }
@@ -164,7 +165,7 @@ class qrox_dense final : public tensor_traits_base {
                 const auto fa=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)a->d[lane]));
                 const auto fb=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)b->d[lane]));
                 for(int t=0;t<N;++t) {
-                    const auto d=_mm512_set1_ps(in[t*nb].d);
+                    const auto d=_mm512_set1_ps(in[t*pitch].d);
                     sa[t]=_mm512_fmadd_ps(_mm512_mul_ps(fa,d),_mm512_cvtepi32_ps(da[t]),sa[t]);
                     sb[t]=_mm512_fmadd_ps(_mm512_mul_ps(fb,d),_mm512_cvtepi32_ps(db[t]),sb[t]);
                 }
@@ -245,6 +246,17 @@ class qrox_dense final : public tensor_traits_base {
         }();
         // Keep partial groups in column order for the existing cleanup kernels.
         const int packed_cols=interleave && width==8 && !panels ? n/8*8 : 0;
+#if QROX_VNNI
+        static const int prefill_dual=[] {
+            const char *v=std::getenv("QROX_Q8_PREFILL_DUAL");
+            if(v && !std::strcmp(v,"packed")) return 2;
+            return int(v && !std::strcmp(v,"1"));
+        }();
+        const bool use_dual=prefill_dual && !panels && !packed_cols && width==8 && n>=16 && tiles%2==0;
+        const int packed6=use_dual && prefill_dual==2 ? n/6*6 : 0;
+#else
+        constexpr int packed6=0;
+#endif
         const bool parallel=parallel_quant(op) && nth>1;
         const int tail=parallel ? rows%16 : 0;
         // Tail rows use the original ggml dot product, so retain their full input.
@@ -253,7 +265,7 @@ class qrox_dense final : public tensor_traits_base {
         const int hi=parallel ? nb*(ith+1)/nth : nb;
         // Neighboring interleaved columns share cache lines. Assign adjacent
         // columns together without dropping threads for short prompts.
-        const bool group=packed_cols && interleave==2;
+        const bool group=packed6 || (packed_cols && interleave==2);
         const int first_col=group ? int(int64_t(n)*ith/nth) : (parallel ? 0 : ith);
         const int end_col=group ? int(int64_t(n)*(ith+1)/nth) : n;
         for(int col=first_col;col<end_col && lo<hi;col+=group ? 1 : nth) {
@@ -268,6 +280,8 @@ class qrox_dense final : public tensor_traits_base {
             block_q8_0 local[256];
             auto *tmp=tail ? shared : local;
             auto input=[&](int i) -> Input & {
+                // Store one 6-column block together. The remainder is column-major.
+                if(col<packed6) return q[(col/6*nb+i)*6+col%6];
                 return q[col<packed_cols ? (col/8*nb+i)*8+col%8 : col*nb+i];
             };
 #if QROX_VNNI
@@ -301,11 +315,7 @@ class qrox_dense final : public tensor_traits_base {
         // A 32 x 6 tile shares the input broadcasts across two 16-row tiles.
         // Each task owns both output ranges. Leave incomplete columns to the
         // original dispatch, including the independent row-tail work below.
-        static const bool prefill_dual=[] {
-            const char *v=std::getenv("QROX_Q8_PREFILL_DUAL");
-            return v && !std::strcmp(v,"1");
-        }();
-        if(prefill_dual && !panels && !packed_cols && width==8 && n>=16 && tiles%2==0) {
+        if(use_dual) {
             const int blocks=n/6;
             const int tasks=tiles/2*blocks;
             auto run=[&](const auto *weights,int count) {
@@ -313,7 +323,8 @@ class qrox_dense final : public tensor_traits_base {
                     const int r=2*(task/blocks), col=6*(task%blocks);
                     const auto *a=weights+r*count;
                     auto *y=(float*)op->data+size_t(col)*rows+16*r;
-                    project_two<6>(a,a+count,q+col*nb,nb,y,y+16,rows);
+                    if(packed6) project_two<6,true>(a,a+count,q+col*nb,nb,y,y+16,rows);
+                    else project_two<6>(a,a+count,q+col*nb,nb,y,y+16,rows);
                 }
             };
             if(paired()) run((const Tile<2>*)w->data,nb/2);

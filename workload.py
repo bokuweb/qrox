@@ -66,7 +66,7 @@ NATIVE_MODES = {
 
 def prefill_dual_enabled(packed8, env):
     """Configuration eligibility. Column and tile counts vary by operation."""
-    return (bool(packed8) and env.get("QROX_Q8_PREFILL_DUAL") == "1"
+    return (bool(packed8) and env.get("QROX_Q8_PREFILL_DUAL") in ("1", "packed")
             and env.get("QROX_Q8_WIDTH") != "4"
             and env.get("QROX_Q8_PANEL") != "1"
             and env.get("QROX_Q8_INTERLEAVE") not in ("1", "group"))
@@ -264,6 +264,8 @@ def measure(args, mode, jobs, log):
                     q8_pair=env["QROX_Q8_PAIR"] == "1",
                     q8_verify_split=bool(packed8) and env.get("QROX_Q8_VERIFY_SPLIT")=="1",
                     q8_prefill_dual=prefill_dual_enabled(packed8, env),
+                    q8_prefill_packed=prefill_dual_enabled(packed8, env)
+                        and env.get("QROX_Q8_PREFILL_DUAL")=="packed",
                     q8_verify_dual=bool(packed8) and env.get("QROX_Q8_VERIFY_DUAL")=="1"
                         and env.get("QROX_Q8_VERIFY_SPLIT")!="1",
                     q8_dual=env.get("QROX_Q8_DUAL","0") if packed8 and env.get("QROX_SPLIT")!="1" else "0",
