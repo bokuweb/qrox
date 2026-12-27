@@ -17,7 +17,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
     const bool logits=getenv("QROX_STREAM_LOGITS");
     if(logits && (native || small || body)) std::abort();
     const bool solo=getenv("QROX_SOLO");
-    const char *dump=solo ? getenv("QROX_SOLO_DUMP") : nullptr;
+    const char *dump=solo ? getenv("QROX_SOLO_DUMP") : getenv("QROX_STREAM_DUMP");
     FILE *fp=dump ? fopen(dump,"wb") : nullptr;
     if(dump && !fp) { perror(dump); std::exit(1); }
     auto *ctx=ggml_init({(small?64ULL:2400ULL)<<20,nullptr,false});

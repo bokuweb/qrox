@@ -26,6 +26,10 @@ on:
         description: Replay MTP verification widths on the EPYC presets
         type: boolean
         default: false
+      layout:
+        description: Compare packed Q8 layouts and VNNI scheduling on EPYC
+        type: boolean
+        default: false
       asm:
         description: Compare two and four Q8 decode chains
         type: boolean
@@ -91,7 +95,12 @@ jobs:
           if [[ "${{ inputs.replay }}" == true && "${{ inputs.any_vnni }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.mins }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.align }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.layout }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
+          if [[ "${{ inputs.layout }}" == true ]]; then
+            python3 profile_layout.py
+            exit 0
+          fi
           if [[ "${{ inputs.align }}" == true ]]; then
             ./profile-combined.sh 2 208 align
             exit 0
