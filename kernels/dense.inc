@@ -205,6 +205,41 @@ private:
         }
         for(int t=0;t<N;++t) _mm512_storeu_ps(y+t*stride,sum[t]);
     }
+    // Each input broadcast feeds T independent row tiles. Two blocks per
+    // tile cover the VNNI latency without reordering the floating point sums.
+    template<int T,int B> static void project_stripe(const Tile<B> *w,const Input *x,
+                                                     int nb,float *y,int step) {
+        const int pitch=step*(nb/B);
+        __m512 sum[T];
+        for(auto &v:sum) v=_mm512_setzero_ps();
+        for(int i=0;i<nb;i+=2,w+=2/B) {
+            __m512i acc[2][T];
+            for(int k=0;k<2;++k)
+                for(auto &v:acc[k]) v=_mm512_set1_epi32(x[i+k].correction);
+            #if defined(__clang__)
+            #pragma clang loop unroll(full)
+            #elif defined(__GNUC__)
+            #pragma GCC unroll 8
+            #endif
+            for(int j=0;j<8;++j) {
+                for(int k=0;k<2;++k) {
+                    const auto q=_mm512_set1_epi32(x[i+k].qs[j]);
+                    for(int r=0;r<T;++r) {
+                        const auto weights=_mm512_loadu_si512(w[r*pitch+k/B].qs[k%B][j]);
+                        acc[k][r]=_mm512_dpbusd_epi32(acc[k][r],weights,q);
+                    }
+                }
+            }
+            for(int k=0;k<2;++k) {
+                const auto d=_mm512_set1_ps(x[i+k].d);
+                for(int r=0;r<T;++r) {
+                    const auto scale=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w[r*pitch+k/B].d[k%B]));
+                    sum[r]=_mm512_fmadd_ps(_mm512_mul_ps(scale,d),_mm512_cvtepi32_ps(acc[k][r]),sum[r]);
+                }
+            }
+        }
+        for(int r=0;r<T;++r) _mm512_storeu_ps(y+16*r*step,sum[r]);
+    }
     // Four independent dot chains. Split only exact integer sums, keeping
     // the two FP32 scale/FMA steps in their original order.
     template<int B> static void project_asm(const Tile<B> *w,const Input *x,int nb,float *y) {
@@ -555,6 +590,24 @@ private:
             const char *v=std::getenv("QROX_Q8_DECODE_ASM");
             return v && !std::strcmp(v,"1");
         }();
+        if(decode_blocks && !four && !split && !dual && n==1 && nb%2==0) {
+            static const int stripe=[] {
+                const char *v=std::getenv("QROX_Q8_STRIPE");
+                if(v && !std::strcmp(v,"4")) return 4;
+                return v && !std::strcmp(v,"2") ? 2 : 0;
+            }();
+            if(stripe) {
+                auto run=[&](const auto *data,int blocks) {
+                    const int limit=std::min(end,tiles);
+                    if(stripe==4) for(;tile+3*step<limit;tile+=4*step)
+                        project_stripe<4>(data+tile*blocks,q,nb,(float*)op->data+16*tile,step);
+                    for(;tile+step<limit;tile+=2*step)
+                        project_stripe<2>(data+tile*blocks,q,nb,(float*)op->data+16*tile,step);
+                };
+                if(paired()) run((const Tile<2>*)w->data,nb/2);
+                else run((const Tile<1>*)w->data,nb);
+            }
+        }
         const bool decode_pair=dual && !split && n==1 && (dual==1 || ggml_nelements(w)<=8388608);
         const bool verify_pair=verify_dual && !verify_split && n>=2 && n<=5 && groups==1;
         if(decode_pair || verify_pair) {
