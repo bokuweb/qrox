@@ -2862,3 +2862,24 @@ python3 workload.py "$model" build/key-source.json --hint-schema ledger-hint.jso
   --ple-cache --trace-io --no-checkpoints --qsa-all \
   --modes base registers4 epyc4-hint48 --out build/epyc-ledger
 ```
+
+### 対象行を検索し、Expert を 8 個のまま維持した場合
+
+[実測値と出力ハッシュ](profiles/m1-qwen4/lookup-full-experts.jsonl)。M1 Pro 32 GB、UD-Q4_K_M、合成台帳 6 件、各 1 回。検索時間を含み、起動時間を除く。両方に同じ 819 トークンを入力した。入力秒と生成秒は各段階の最長時間。
+
+| 実行順 | 入力秒 | 生成秒 | 完了秒 | 抽出 | 全文を読んだ llama.cpp と出力一致 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| qrox hint48 | 25.54 | 8.26 | 33.80 | 30/30 | 6/6 |
+| llama.cpp | 29.72 | 11.05 | 40.78 | 30/30 | 6/6 |
+
+同じ入力では 1.21 倍。候補を 284/284 採用し、起動後のグラフで 8.49 GB を読み出した。全文 5,041 トークンを処理した以前の llama.cpp（132.95 秒）に対する 3.93 倍には、対象行の検索と ubatch の変更が含まれる。対象 ID が一意で、他の行を参照する必要がない用途に限る。キャッシュ状態や実行順による変動は未評価。
+
+```sh
+python3 workload.py "$model" build/key-source.json --hint-schema ledger-hint.json \
+  --threads 6 --ctx 2048 --limit 128 --six-only --low-memory --modes hint48 --runs 1 \
+  --ple-cache --trace-io --joint-six --no-checkpoints --qsa-all --key-lookup \
+  --ubatch 1024 --out build/lookup-full-experts
+python3 workload.py "$model" build/key-source.json --threads 6 --ctx 2048 --limit 128 \
+  --six-only --low-memory --modes base --runs 1 --joint-six --no-checkpoints \
+  --key-lookup --ubatch 1024 --out build/lookup-full-base
+```
