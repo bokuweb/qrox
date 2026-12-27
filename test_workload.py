@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from workload import prefill_dual_enabled, mtp_head_mode, mtp_vocab_mode, last_prefill_ms, record_prefix, peak_rss_kib, kernel_options, drafting, score, select
+from workload import prompt_bytes, prefill_dual_enabled, mtp_head_mode, mtp_vocab_mode, last_prefill_ms, record_prefix, peak_rss_kib, kernel_options, drafting, score, select
 
 
 def single(mode, rate, digest="same"):
@@ -50,7 +50,7 @@ class Rankings(unittest.TestCase):
         spec = ["draft-mtp"]
         self.assertIsNone(mtp_vocab_mode(spec, {}))
         self.assertIsNone(mtp_vocab_mode(["ngram-simple"], {"QROX_MTP_VOCAB":"65536"}))
-        for n in ("65536", "131072", "ja", "ja8", "ja16", "ja32"):
+        for n in ("65536", "131072", "ja", "ja8", "ctx8", "ja16", "ja32"):
             self.assertEqual(mtp_vocab_mode(spec, {"QROX_MTP_VOCAB":str(n)}), n)
         with self.assertRaises(ValueError):
             mtp_vocab_mode(spec, {"QROX_MTP_VOCAB":"65536oops"})
@@ -60,6 +60,13 @@ class Rankings(unittest.TestCase):
         row = {"timings": [{"completed_ms": 120, "predicted_ms": 40},
                            {"completed_ms": 110, "predicted_ms": 10}]}
         self.assertEqual(last_prefill_ms(row), 100)
+
+    def test_prompt_bytes(self):
+        jobs = [{"prompt": "日本語", "expected": {"key": "secret"}}, {"prompt": "other"}]
+        self.assertEqual(prompt_bytes(jobs), "日本語\0other".encode())
+        for text in ("", "a\0b"):
+            with self.assertRaises(ValueError):
+                prompt_bytes([{"prompt": text}])
 
     def test_process_peak(self):
         with TemporaryDirectory() as root:
@@ -213,7 +220,7 @@ class Rankings(unittest.TestCase):
         self.assertEqual(score('{"v":1} extra', {"v":1}),0)
 
     def test_probability_diagnostic(self):
-        from workload import compare_scores, greedy_scores
+        from workload import prompt_bytes, compare_scores, greedy_scores
         data = dict(tokens=[1, 2], completion_probabilities=[
             dict(id=1, logprob=-0.1), dict(id=2, logprob=-0.2)])
         base = single("base", 10)

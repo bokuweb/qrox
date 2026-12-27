@@ -7,12 +7,24 @@
 #include <vector>
 
 template<class Piece>
-static void qrox_select_tokens(int32_t * index, int64_t count, int32_t total, int32_t low, Piece piece_for) {
+static void qrox_select_tokens(int32_t * index, int64_t count, int32_t total, int32_t low, Piece piece_for,
+                               const std::vector<int32_t> & prompt = {}) {
     GGML_ASSERT(count > 0 && count <= total);
-    // Tokenizer only, independent of the input and of target outputs.
+    // Reserve low IDs, then the most recent unique prompt tokens. Never use target outputs.
+    GGML_ASSERT(low >= 0 && low <= count);
+    std::vector<bool> reserved(total, false);
+    int64_t n = 0;
+    for (int32_t id = 0; id < low; ++id) index[n++] = id;
+    for (auto it = prompt.rbegin(); it != prompt.rend() && n < count; ++it) {
+        const int32_t id = *it;
+        if (id < low || id >= total || reserved[id]) continue;
+        reserved[id] = true;
+        index[n++] = id;
+    }
     // Prioritize low IDs, kana, single Han characters, then Han compounds.
-    std::vector<int32_t> groups[5];
-    for (int32_t id = 0; id < total; ++id) {
+    std::vector<int32_t> groups[4];
+    for (int32_t id = low; id < total && n < count; ++id) {
+        if (reserved[id]) continue;
         const auto & piece = piece_for(id);
         bool kana = false, han = false;
         for (size_t j = 0; j+2 < piece.size(); ++j) {
@@ -22,10 +34,9 @@ static void qrox_select_tokens(int32_t * index, int64_t count, int32_t total, in
             kana |= cp >= 0x3000 && cp <= 0x30ff;
             han |= cp >= 0x4e00 && cp <= 0x9fff;
         }
-        int priority = id < low ? 0 : kana ? 1 : !han ? 4 : piece.size() == 3 ? 2 : 3;
+        int priority = kana ? 0 : !han ? 3 : piece.size() == 3 ? 1 : 2;
         groups[priority].push_back(id);
     }
-    int64_t n = 0;
     for (auto & group : groups) {
         for (auto id : group) {
             if (n == count) break;

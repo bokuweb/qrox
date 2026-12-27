@@ -9,6 +9,7 @@ import socket
 import statistics
 import subprocess
 import time
+import tempfile
 from urllib.request import urlopen, Request
 from urllib.error import URLError
 
@@ -29,7 +30,7 @@ def mtp_vocab_mode(spec, env):
         return None
     value = env.get("QROX_MTP_VOCAB", "0")
     if value != "0" and (value is None or value not in VOCAB_ROWS):
-        raise ValueError("QROX_MTP_VOCAB must be 0, 65536, 131072, ja, ja8, ja16 or ja32")
+        raise ValueError("QROX_MTP_VOCAB must be 0, 65536, 131072, ja, ja8, ctx8, ja16 or ja32")
     return value if value != "0" else None
 
 
@@ -108,6 +109,13 @@ def peak_rss_kib(pid, proc=Path("/proc")):
     return None
 
 
+def prompt_bytes(jobs):
+    prompts = [job["prompt"].encode("utf-8") for job in jobs]
+    if any(not prompt or b"\0" in prompt for prompt in prompts):
+        raise ValueError("ctx8 requires nonempty prompts without NUL")
+    return b"\0".join(prompts)
+
+
 def measure(args, mode, jobs, log):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -132,7 +140,18 @@ def measure(args, mode, jobs, log):
     head = mtp_head_mode(spec, env) or ("q8_0" if vocab in INDEXED_ROWS else None)
     if vocab or head or ("draft-mtp" in spec and args.mtp_min):
         env.setdefault("QROX_MTP_TRACE", "1")
-    server = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+    prompt_file = None
+    try:
+        if vocab == "ctx8":
+            prompt_file = tempfile.NamedTemporaryFile()
+            prompt_file.write(prompt_bytes(jobs))
+            prompt_file.flush()
+            env["QROX_MTP_PROMPT_FILE"] = prompt_file.name
+        server = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+    except BaseException:
+        if prompt_file:
+            prompt_file.close()
+        raise
 
     def request(job):
         body = dict(prompt=job["prompt"], temperature=0, seed=42, cache_prompt=False, return_tokens=len(jobs)==1,
@@ -175,6 +194,10 @@ def measure(args, mode, jobs, log):
                 time.sleep(.5)
         packed = packediq = packed4 = packed6 = packed8 = native6 = 0
         startup = Path(log.name).read_bytes()
+        if prompt_file:
+            prompt_file.close()
+            if startup.count(b"QROX_MTP_CONTEXT ") != 1:
+                raise RuntimeError("Missing MTP prompt shortlist")
         extra = head_bytes(head, vocab) if head else 0
         if head and startup.count(f"QROX_MTP_HEAD_READY {head} {extra}\n".encode()) != 1:
             raise RuntimeError("Expected one compact MTP output tensor, see " + log.name)
@@ -281,6 +304,8 @@ def measure(args, mode, jobs, log):
                     q8_six=env.get("QROX_Q8_SIX","default") if packed8 else None,
                     q8_width=(4 if env.get("QROX_Q8_WIDTH") == "4" else 8) if packed8 else None)
     finally:
+        if prompt_file:
+            prompt_file.close()
         server.terminate()
         try:
             server.wait(30)

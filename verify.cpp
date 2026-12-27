@@ -16,6 +16,14 @@ static void shortlist(int columns, int threads) {
     auto * ctx = ggml_init({8ULL << 20, nullptr, false});
     const std::vector<std::string> pieces = {"a", "b", "c", "言語", "漢", "で", "字", "カナ", "。", "\xe3"};
     constexpr int retained = 6;
+    int32_t selected[retained];
+    auto piece = [&](int32_t i) -> const std::string & { return pieces.at(i); };
+    qrox_select_tokens(selected, retained, pieces.size(), 2, piece, {3, 1, 3, -1, 99});
+    const int with_prompt[] = {0, 1, 3, 5, 7, 8};
+    if (!std::equal(selected, selected+retained, with_prompt)) std::abort();
+    qrox_select_tokens(selected, retained, pieces.size(), 2, piece, {2, 3, 4, 5, 6, 6});
+    const int truncated[] = {0, 1, 3, 4, 5, 6};
+    if (!std::equal(selected, selected+retained, truncated)) std::abort();
     auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, retained);
     auto * idx = static_cast<int32_t *>(ids->data);
     qrox_select_tokens(idx, retained, pieces.size(), 2,
