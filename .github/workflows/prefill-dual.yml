@@ -1,6 +1,11 @@
 name: Q8 two-tile prefill
 on:
   workflow_dispatch:
+    inputs:
+      long_prompt:
+        description: Measure 512 tokens in groups of 16 matrices
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -29,6 +34,7 @@ jobs:
             done
           done
           export QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_PREFILL_ONLY=1
+          if [[ "${{ inputs.long_prompt }}" == true ]]; then export QROX_STREAM_512=1; fi
           for flag in 0 1 1 0; do
             echo "PrefillDual=$flag"
             QROX_Q8_PREFILL_DUAL=$flag build/dense 2 12

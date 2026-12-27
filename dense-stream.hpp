@@ -33,63 +33,75 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
     }
     if(!small && (matrices.size()!=413 || bytes!=2401189888ULL)) std::abort();
     const bool verify_widths=getenv("QROX_VERIFY_WIDTHS");
-    for(int b:{1,2,3,4,5,6,7,8,9,128}) {
+    const bool long_prompt=getenv("QROX_STREAM_512");
+    for(int b:{1,2,3,4,5,6,7,8,9,128,512}) {
+        if(long_prompt!=(b==512)) continue;
         if(getenv("QROX_PREFILL_ONLY") && b<16) continue;
-        if(verify_widths ? b==128 : (b!=1 && b!=6 && b!=128)) continue;
+        if(!long_prompt && (verify_widths ? b==128 : (b!=1 && b!=6 && b!=128))) continue;
         if(getenv("QROX_SHORT_VERIFY") && (b<2 || b>4)) continue;
         if(getenv("QROX_MTP_WIDTHS") && (b<2 || b>5)) continue;
         if(solo && b!=1) continue;
-        size_t need=64ULL<<20;
-        for(auto &m:matrices) if(b!=128 || m.w[0]->ne[1]!=248320)
-            need+=(m.w[0]->ne[0]+2*m.w[0]->ne[1])*b*sizeof(float);
-        auto *c=ggml_init({need,nullptr,false});
-        ggml_cgraph *g[]={ggml_new_graph(c),ggml_new_graph(c)};
-        std::vector<ggml_tensor*> out[2];
-        size_t streamed=0;
-        for(auto &m:matrices) {
-            if(b==128 && m.w[0]->ne[1]==248320) continue;
-            streamed+=ggml_nbytes(m.w[0]);
-            auto *x=ggml_new_tensor_2d(c,GGML_TYPE_F32,m.w[0]->ne[0],b);
-            std::generate_n((float*)x->data,ggml_nelements(x),draw);
-            for(int j=0;j<2;++j) {
-                auto *y=ggml_mul_mat(c,m.w[j],x);
-                ggml_build_forward_expand(g[j],y);
-                out[j].push_back(y);
-            }
-        }
-        ggml_cplan plan[2];
-        std::vector<uint8_t> work[2];
+        const size_t count=matrices.size()-(b>=128 && matrices.back().w[0]->ne[1]==248320);
+        // Keep both weights resident. At B=512 the independent FP32 inputs
+        // and reference/packed outputs alone would otherwise need 7.48 GiB.
+        const size_t chunk=long_prompt ? 16 : count;
+        const int runs=b>=128 ? std::max(1,reps/4) : reps;
         std::vector<double> ms[2];
-        for(int j=0;j<2;++j) {
-            plan[j]=ggml_graph_plan(g[j],nth,pool);
-            work[j].resize(plan[j].work_size);
-            plan[j].work_data=work[j].data();
-        }
-        int runs=b==128 ? std::max(1,reps/4) : reps;
-        for(int i=-1;i<runs;++i) for(int m=0;m<2;++m) {
-            int j=m^(i&1);
-            auto start=Clock::now();
-            if(ggml_graph_compute(g[j],plan+j)!=GGML_STATUS_SUCCESS) std::abort();
-            if(i>=0) ms[j].push_back(std::chrono::duration<double,std::milli>(Clock::now()-start).count());
-        }
+        for(auto &v:ms) v.resize(runs);
+        size_t streamed=0;
         float error=0;
-        for(size_t t=0;t<out[0].size();++t) {
-            auto *a=(float*)out[0][t]->data, *z=(float*)out[1][t]->data;
-            for(int64_t i=0;i<ggml_nelements(out[0][t]);++i) {
-                float diff=std::abs(a[i]-z[i]);
-                if(!(diff<=0.0001f+0.000003f*std::abs(a[i]))) {
-                    fprintf(stderr,"Q8 stream mismatch B=%d matrix=%zu index=%lld abs=%g\n",b,t,(long long)i,diff);
-                    std::exit(1);
-                }
-                error=std::max(error,diff);
+        for(size_t first=0;first<count;first+=chunk) {
+            const size_t last=std::min(count,first+chunk);
+            size_t need=64ULL<<20;
+            for(size_t i=first;i<last;++i) {
+                const auto *w=matrices[i].w[0];
+                need+=(w->ne[0]+2*w->ne[1])*b*sizeof(float);
             }
+            auto *c=ggml_init({need,nullptr,false});
+            ggml_cgraph *g[]={ggml_new_graph(c),ggml_new_graph(c)};
+            std::vector<ggml_tensor*> out[2];
+            for(size_t i=first;i<last;++i) {
+                auto &m=matrices[i];
+                streamed+=ggml_nbytes(m.w[0]);
+                auto *x=ggml_new_tensor_2d(c,GGML_TYPE_F32,m.w[0]->ne[0],b);
+                std::generate_n((float*)x->data,ggml_nelements(x),draw);
+                for(int j=0;j<2;++j) {
+                    auto *y=ggml_mul_mat(c,m.w[j],x);
+                    ggml_build_forward_expand(g[j],y);
+                    out[j].push_back(y);
+                }
+            }
+            ggml_cplan plan[2];
+            std::vector<uint8_t> work[2];
+            for(int j=0;j<2;++j) {
+                plan[j]=ggml_graph_plan(g[j],nth,pool);
+                work[j].resize(plan[j].work_size);
+                plan[j].work_data=work[j].data();
+            }
+            for(int i=-1;i<runs;++i) for(int m=0;m<2;++m) {
+                int j=m^(i&1);
+                auto start=Clock::now();
+                if(ggml_graph_compute(g[j],plan+j)!=GGML_STATUS_SUCCESS) std::abort();
+                if(i>=0) ms[j][i]+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            }
+            for(size_t t=0;t<out[0].size();++t) {
+                auto *a=(float*)out[0][t]->data, *z=(float*)out[1][t]->data;
+                for(int64_t i=0;i<ggml_nelements(out[0][t]);++i) {
+                    float diff=std::abs(a[i]-z[i]);
+                    if(!(diff<=0.0001f+0.000003f*std::abs(a[i]))) {
+                        fprintf(stderr,"Q8 stream mismatch B=%d matrix=%zu index=%lld abs=%g\n",b,t,(long long)i,diff);
+                        std::exit(1);
+                    }
+                    error=std::max(error,diff);
+                }
+            }
+            ggml_free(c);
         }
         for(auto &v:ms) std::sort(v.begin(),v.end());
         auto median=[&](int j){return (ms[j][(runs-1)/2]+ms[j][runs/2])/2;};
         printf("Stream B=%d matrices=%zu bytes=%zu runs=%d max_abs=%g base_ms=%.3f packed_ms=%.3f %.3fx\n",
-               b,out[0].size(),streamed,runs,error,median(0),median(1),median(0)/median(1));
+               b,count,streamed,runs,error,median(0),median(1),median(0)/median(1));
         fflush(stdout);
-        ggml_free(c);
     }
     for(auto &m:matrices) if(m.buf) ggml_backend_buffer_free(m.buf);
     ggml_free(ctx);
