@@ -2,7 +2,7 @@ import contextlib
 import io
 import unittest
 
-from trace import ffn_changes, decode_graphs, prompt_graphs, report
+from trace import six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
 
 
 def graph(width="1", us=8):
@@ -13,6 +13,14 @@ def graph(width="1", us=8):
 
 
 class TraceTests(unittest.TestCase):
+    def test_six_launch(self):
+        lines = [f"{stamp} I slot launch_slot_: id  {i} | task 0 | processing task, is_child = 0"
+                 for i, stamp in enumerate(["0.59.999.990"] + [f"1.00.000.00{i}" for i in range(5)])]
+        self.assertEqual(six_launch_us(lines[::-1]), [0, 10, 11, 12, 13, 14])
+        for invalid in (lines[1:], lines + lines):
+            with self.assertRaises(ValueError):
+                six_launch_us(invalid)
+
     def test_ffn_energy(self):
         lines = [f"QROX_FFN_CHANGE {i} 32 {39-i} 4" for i in range(39)]
         more = [f"QROX_FFN_CHANGE {i} 64 3 12" for i in range(39)]

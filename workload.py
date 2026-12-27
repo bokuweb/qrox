@@ -185,7 +185,21 @@ def prompt_bytes(jobs):
     return b"\0".join(prompts)
 
 
+def ordered_completions(data, count):
+    if not isinstance(data, list) or len(data) != count:
+        raise RuntimeError("Unexpected number of completion results")
+    ordered = [None] * count
+    for item in data:
+        i = item.get("index") if isinstance(item, dict) else None
+        if type(i) is not int or not 0 <= i < count or ordered[i] is not None:
+            raise RuntimeError("Invalid or duplicate completion index")
+        ordered[i] = item
+    return ordered
+
+
 def measure(args, mode, jobs, log):
+    joint = len(jobs) > 1 and getattr(args, "joint_six", False)
+    batch = max(8192 if joint else 2048, args.ubatch)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -194,7 +208,7 @@ def measure(args, mode, jobs, log):
     cmd = [f"build/{variant}/bin/llama-server", "-m", str(args.model), "-ngl", "0",
            "--host", "127.0.0.1", "--port", str(port), "-np", str(len(jobs)),
            "-c", str(args.ctx * len(jobs)), "-t", str(args.threads), "-tb", str(args.threads),
-           "-ub", str(args.ubatch), "-b", str(max(2048, args.ubatch))]
+           "-ub", str(args.ubatch), "-b", str(batch)]
     if args.no_checkpoints:
         cmd += ["--ctx-checkpoints", "0"]
     if args.low_memory:
@@ -240,20 +254,26 @@ def measure(args, mode, jobs, log):
             prompt_file.close()
         raise
 
-    def request(job):
-        body = dict(prompt=job["prompt"], temperature=0, seed=42, cache_prompt=False, return_tokens=len(jobs)==1,
+    def submit(prompt):
+        body = dict(prompt=prompt, temperature=0, seed=42, cache_prompt=False, return_tokens=len(jobs)==1,
                     n_predict=args.limit if len(jobs)>1 else 128, ignore_eos=len(jobs)==1)
         if args.probe_scores:
             body["n_probs"] = 3
         req = Request(root+"/completion", json.dumps(body).encode(), {"Content-Type":"application/json"})
         with urlopen(req, timeout=3600) as res:
-            data = json.load(res)
-        completed_ms = (time.monotonic()-start)*1000
+            return json.load(res)
+
+    def request(job):
+        data = submit(job["prompt"])
+        return check(job, data, (time.monotonic()-start)*1000)
+
+    def check(job, data, completed_ms=None):
         enabled = data["generation_settings"]["speculative.types"].split(",")
         if set(enabled) - {"none"} != set(spec):
             raise RuntimeError(f"Unexpected speculative configuration: {enabled}")
         stats = data["timings"]
-        stats["completed_ms"] = completed_ms
+        if completed_ms is not None:
+            stats["completed_ms"] = completed_ms
         if data.get("truncated") or stats["cache_n"]:
             raise RuntimeError("Truncated context or unexpected prompt cache hit")
         if len(jobs)>1:
@@ -340,10 +360,16 @@ def measure(args, mode, jobs, log):
                 raise RuntimeError("Q5_K unexpectedly repacked, see " + log.name)
             if not only and not packed:
                 raise RuntimeError("No Q5_K tensors repacked, see " + log.name)
-        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        if joint:
             start = time.monotonic()
-            rows = list(pool.map(request, jobs))
+            data = submit([job["prompt"] for job in jobs])
+            rows = [check(job, result) for job, result in zip(jobs, ordered_completions(data, len(jobs)))]
             elapsed = time.monotonic()-start
+        else:
+            with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                start = time.monotonic()
+                rows = list(pool.map(request, jobs))
+                elapsed = time.monotonic()-start
         draft = sum(r.get("draft_n",0) for r in rows)
         accepted = sum(r.get("draft_n_accepted",0) for r in rows)
         if "draft-mtp" in spec and "QROX_MTP_SURVEY" in env:
@@ -352,8 +378,9 @@ def measure(args, mode, jobs, log):
         elif "draft-mtp" in spec and not draft:
             raise RuntimeError("No draft tokens reported")
         generated = sum(r["predicted_n"] for r in rows)
-        longest = max(rows, key=lambda r:r["completed_ms"])
-        return dict(critical_prompt_ms=longest["prompt_ms"], critical_decode_ms=longest["predicted_ms"],
+        longest = {} if joint else max(rows, key=lambda r:r["completed_ms"])
+        return dict(critical_prompt_ms=longest.get("prompt_ms"), critical_decode_ms=longest.get("predicted_ms"),
+                    joint_six=joint, batch=batch, ubatch=args.ubatch,
                     prompt_skip_ffn=env["QROX_PROMPT_SKIP_FFN"],
                     decode_mass=int(env["QROX_DECODE_MASS"]), prompt_experts=int(env["QROX_PROMPT_EXPERTS"]),
                     mode=mode, copy_replay=env["QROX_COPY_REPLAY"]=="1", parallel=len(jobs), seconds=elapsed, peak_rss_kib=peak_rss_kib(server.pid),
@@ -501,6 +528,8 @@ def compare_modes(grouped, parallel):
         if not all("critical_prompt_ms" in r for r in rows):
             continue
         fields = [f"B={parallel}", f"mode={mode}", f"runs={len(rows)}"]
+        if any(r.get("joint_six") for r in rows):
+            fields.append("joint_six=1")
         if any("decode_mass" in r for r in rows):
             fields.append("decode_mass=" + ",".join(map(str, sorted({r.get("decode_mass", 100) for r in rows}))))
         if any(r.get("prompt_skip_ffn") for r in rows):
@@ -543,6 +572,8 @@ def select(results):
                 grouped.setdefault(r["mode"], []).append(r)
         if not grouped:
             continue
+        if len({r.get("joint_six", False) for rows in grouped.values() for r in rows}) > 1:
+            raise ValueError("Compare joint and independent submissions separately")
         compare_modes(grouped, parallel)
         for mode, rows in list(grouped.items()):
             if any(r.get("decode_mass", 100) < 100 for r in rows):
@@ -623,6 +654,8 @@ def main():
                    help="Approximate Qwen4 prefill by skipping FFNs in comma-separated layers 0..38")
     p.add_argument("--prompt-experts", type=int, choices=(4, 6, 8), default=8,
                    help="Approximate Qwen4 prompt batches with fewer experts (base always uses 8)")
+    p.add_argument("--joint-six", action="store_true",
+                   help="Submit six independent prompts in one completion request with batch capacity >=8192")
     p.add_argument("--ubatch", type=int, default=512)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--out", type=Path, default=Path("build/workload"))

@@ -3,7 +3,25 @@ import argparse
 from collections import Counter
 import fileinput
 import math
+import re
 import statistics
+
+
+def six_launch_us(lines):
+    """Relative slot launch times from one timestamped llama-server run."""
+    times = {}
+    for line in lines:
+        m = re.match(r"^(\d+)\.(\d\d)\.(\d{3})\.(\d{3})\s+\w+ slot launch_slot_:\s+id\s+(\d+) .*processing task", line)
+        if not m:
+            continue
+        minutes, seconds, ms, us, slot = map(int, m.groups())
+        if slot in times or seconds >= 60:
+            raise ValueError("Expected one valid launch timestamp per slot")
+        times[slot] = ((minutes * 60 + seconds) * 1000 + ms) * 1000 + us
+    if set(times) != set(range(6)):
+        raise ValueError("Expected timestamped launches of slots 0 through 5")
+    first = min(times.values())
+    return [times[i] - first for i in range(6)]
 
 
 def parse_op(line):
@@ -144,13 +162,23 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*")
     phase = parser.add_mutually_exclusive_group()
+    phase.add_argument("--six-launch", action="store_true", help="time between the first and last slot launch")
     phase.add_argument("--ffn-change", action="store_true", help="rank prompt layers by relative FFN residual change")
     phase.add_argument("--prompt-batches", action="store_true",
                        help="Qwen4 batches above six tokens, including mixed prefill and decode")
     phase.add_argument("--decode-steps", type=int, help="single Qwen4 request, generated tokens minus one")
     args = parser.parse_args()
     with fileinput.input(files=args.files or ["-"]) as lines:
-        if args.ffn_change:
+        if args.six_launch:
+            if len(args.files) > 1:
+                parser.error("use one log per launch analysis")
+            try:
+                offsets = six_launch_us(lines)
+            except ValueError as e:
+                parser.error(str(e))
+            print("slot_offsets_us", *offsets)
+            print("launch_spread_us", max(offsets))
+        elif args.ffn_change:
             try:
                 changes = ffn_changes(lines)
             except ValueError as e:

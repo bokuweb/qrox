@@ -799,3 +799,23 @@ M1 Pro 32 GiB、UD-Q4_K_M 実モデル、合成台帳 6 件、入力合計 5,041
 ```sh
 QROX_TRACE=types python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 2048 --limit 128 --six-only --low-memory --modes qrox --runs 1 --ple-reuse --prompt-experts 6 --out build/six-ple-k6
 ```
+
+## 6 件を同時に投入する実験
+
+`--joint-six` は独立した 6 文書を配列にして一度に /completion に送る。論理バッチ上限の指定を 2048 から 8192 に引き上げ、物理バッチ上限は 512 のまま。サーバーが返す index で入力順に復元して採点する。全件の応答をまとめて受け取るため、個別の受信時刻と最終入力完了推定は記録しない。単独生成には影響しない。通常の 6 リクエストと一括投入は別々に集計する。
+
+[実測と回答ハッシュ](joint-six.jsonl)。上の実験と同じ M1 Pro、実モデル UD-Q4_K_M、合成台帳、PLE 再利用、入力時 Expert 6 個の近似設定。個別投入は前回の 2 試行。一括投入は各 1 試行。すべて 5,041 入力、297 出力、30/30 正解、通常 8 個の初回と全文ハッシュ 6/6 一致。
+
+| 投入 | チェックポイント | スロット開始時刻の幅 | 入力を含むグラフの演算合計 | 全件完了 |
+|---|---|---:|---:|---:|
+| 個別 1 | 有効 | 33 µs | 107.30 秒 | 120.39 秒 |
+| 個別 2 | 有効 | 15.61 秒 | 142.18 秒 | 175.44 秒 |
+| 一括 | 有効 | 29 µs | 209.31 秒 | 234.65 秒 |
+| 一括 | 無効 | 27 µs | 180.39 秒 | 192.94 秒 |
+
+開始時刻の幅はサーバー側のスロット起動ログの差。各文書の入力処理の完了差は表さない。一括で開始は揃ったが、完了時間は改善しなかった。チェックポイントなしでも先頭 2 グラフに計 89.08 秒を費やし、その後は同じ 510 列でも約 9 秒のグラフがあった。投入方法と論理バッチ上限を同時に変えており、メモリ状態も揃っていないため、個々の要因の効果は分離できない。既定は個別投入を維持。
+
+```sh
+QROX_TRACE=types python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 2048 --limit 128 --six-only --low-memory --modes qrox --runs 1 --ple-reuse --prompt-experts 6 --joint-six --no-checkpoints --out build/joint-nc
+python3 trace.py --six-launch build/joint-nc/qrox-0-6.log
+```

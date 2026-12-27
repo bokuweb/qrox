@@ -27,6 +27,24 @@ def report(rows):
 
 
 class Rankings(unittest.TestCase):
+    def test_joint_order(self):
+        items = [dict(index=i, content=str(i)) for i in range(6)]
+        self.assertEqual(workload.ordered_completions(items[::-1], 6), items)
+        malformed = ({}, None, {"index": True}, {"index": 2}, {"index": -1}, {"index": 6})
+        cases = [items[:-1], items + items, {}] + [items[:-1] + [item] for item in malformed]
+        for bad in cases:
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                workload.ordered_completions(bad, 6)
+
+    def test_joint_timing(self):
+        row = dict(mode="qrox", parallel=6, joint_six=True, seconds=100, correct=30,
+                   critical_prompt_ms=None, critical_decode_ms=None,
+                   timings=[dict(predicted_ms=2) for _ in range(6)])
+        self.assertIsNone(last_prefill_ms(row))
+        self.assertNotIn("estimated_last_prefill", report([row]))
+        with self.assertRaisesRegex(ValueError, "submissions"):
+            report([row, dict(row, mode="base", joint_six=False)])
+
     def test_invalid_mtp_prefix(self):
         with patch("sys.argv", ["workload.py", "a", "b", "--mtp-prefix", "0"]), \
                 contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
