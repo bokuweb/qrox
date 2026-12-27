@@ -183,9 +183,9 @@ template<class Block,class Packed> void check_groups(ggml_type type) {
     printf("PASS %s group extremes\n",ggml_type_name(type));
 }
 int main() {
+    ggml_cpu_init();
     check_groups<block_iq4_xs,qrox::PairIQ>(GGML_TYPE_IQ4_XS);
     check_groups<block_q6_K,qrox::Pair6>(GGML_TYPE_Q6_K);
-    ggml_cpu_init();
     check_groups<block_q5_K,qrox::Pair>(GGML_TYPE_Q5_K);
     extremes<qrox::Pair4>(); extremes<qrox::Pair>();
 #if QROX_VNNI
