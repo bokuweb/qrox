@@ -14,13 +14,20 @@ class qrox_traits final : public tensor_traits_base {
         if(w->type==GGML_TYPE_Q5_K) return q5;
         return w->type==GGML_TYPE_Q6_K && w->ne[0]==2048 ? q6 : 0;
     }
+    static bool expert_queue(const ggml_tensor *op) {
+        static const bool enabled=[] {
+            const char *v=std::getenv("QROX_REUSE_ROWS");
+            return v && !std::strcmp(v,"queue");
+        }();
+        return enabled && op->src[2]->ne[1]>8 && tiling()==Tiling::none;
+    }
     static bool dynamic_rows(const ggml_tensor *op) {
         static const int mode=[] {
             const char *v=std::getenv("QROX_DYNAMIC");
             if (v && std::strcmp(v,"decode")==0) return 2;
             return v && std::strcmp(v,"1")==0 ? 1 : 0;
         }();
-        return mode==1 || (mode==2 && op->src[2]->ne[1]==1);
+        return expert_queue(op) || mode==1 || (mode==2 && op->src[2]->ne[1]==1);
     }
     int repack(ggml_tensor *w,const void *data,size_t bytes) override {
         GGML_ASSERT(bytes==ggml_nbytes(w));
@@ -158,8 +165,17 @@ class qrox_traits final : public tensor_traits_base {
             }
             if(dynamic_rows(op)) {
                 int count=0;
-                for(int e=0;e<256;++e)
-                    for(int i=start[e];i<start[e+1];i+=width) groups[++count]=i;
+                if(expert_queue(op)) {
+                    // Issue the busiest experts first to shorten the final queue tail.
+                    for(int e=0;e<256;++e)
+                        if(start[e]!=start[e+1]) groups[++count]=e;
+                    std::sort(groups+1,groups+1+count,[&](int a,int b) {
+                        return start[a+1]-start[a]>start[b+1]-start[b];
+                    });
+                } else {
+                    for(int e=0;e<256;++e)
+                        for(int i=start[e];i<start[e+1];i+=width) groups[++count]=i;
+                }
                 groups[0]=count;
                 ggml_threadpool_chunk_set(params->threadpool,nth);
             }
@@ -265,6 +281,13 @@ class qrox_traits final : public tensor_traits_base {
                     project(e,slot,lo,hi,local);
                 }
                 pos=next;
+            }
+        } else if(expert_queue(op)) {
+            // Each worker keeps a contiguous weight strip across all inputs of an expert.
+            const int tile=k==512 ? 64 : 16, tiles=rows/tile;
+            for(int task=ith;task<groups[0]*tiles;task=ggml_threadpool_chunk_add(params->threadpool,1)) {
+                const int e=groups[1+task/tiles], lo=task%tiles*tile;
+                for(int i=start[e];i<start[e+1];i+=width) project(e,i,lo,lo+tile);
             }
         } else if(dynamic_rows(op)) {
             // Disjoint row tiles across all experts. The barrier publishes the queue.
