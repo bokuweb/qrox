@@ -3060,3 +3060,34 @@ python3 workload.py "$model" build/key-source.json --hint-schema ledger-hint.jso
 ```
 
 全文は `--key-lookup --ubatch 1024` を外す。llama.cpp は上の lookup-full-base と同じ設定。各実行で出力先を変える。
+
+### MTP の検証で出力層の候補選択を共有する実験
+
+`verify-signrows` は最大5列の検証で 64,563,200 バイトの符号索引を共有する。列ごとに32群から各128行を選び、元の Q8_0 重みで4,096行を再計算する。6列以上は全語彙を計算する。索引の容量は単列版と同じ。候補外の最大値を取り逃がす可能性があり、貪欲生成専用の任意設定とし、速度ランキングから除外する。EPYC 用は `gather4-signrows` と `gather6-signrows`。各々の比較対象は `gather4` と `gather6`。
+
+[M1 Pro 6スレッドの合成計測](profiles/m1-qwen4/verify-head-synthetic.txt) では2〜5列の出力投影が同じ行配置で全語彙を計算する場合の3.26〜3.33倍。1〜5列の最大値の位置は75/75一致した。
+
+[Q4 実モデルでの単独生成](profiles/m1-qwen4/verify-head.jsonl) は各128トークン。比較対象の `verify-rows` は同じ重み配置の全行版。両経路とも生成 ID 列は保存した [llama.cpp の結果](profiles/m1-qwen4/ctxcode.jsonl) と一致した。
+
+|入力と順序|全行 tok/s|候補選択 tok/s|検証の出力投影 ms 全行 → 候補選択|入力後の読込 GB 全行 → 候補選択|
+|---|---:|---:|---:|---:|
+|Rust、候補選択から|9.18|10.36|未計測|未計測|
+|Python、全行から|12.58|9.82|545 → 192|2.24 → 2.52|
+|Python、候補選択から|14.71|12.91|528 → 167|1.44 → 1.92|
+
+Python の複数列検証は各41回。全行版で出力投影は検証時間の7.7〜9.0%で、Expert の gate/up だけで38〜43%を占めた。入力後の読込はグラフ内のプロセス読込量の合計。実行ごとの変動が大きく、速度低下の原因までは特定できない。Rust も入力処理込みでは18.52秒から19.44秒に延びた。既定設定は変更していない。
+
+```sh
+QROX_VERIFY_DOT=1 QROX_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1 QROX_MTP_VOCAB=ctxcode \
+QROX_MTP_KEEP_FIRST=1 QROX_MTP_TIMING=1 QROX_MTP_TRACE=1 \
+python3 workload.py "$model" profiles/m1-qwen4/python-code.json --threads 6 --ctx 1024 \
+  --limit 128 --single-only --trace-io --modes verify-rows verify-signrows --mtp-kv-only --mtp-min 0.8 \
+  --mtp-later-min 0.95 --mtp-prefix 0.95 --mtp-calibrate --runs 1 --mtp-keep-verify \
+  --out build/verify-head-b
+```
+
+逆順はモードを入れ替えて出力先を変える。Rust は逆順で code.json を使い --trace-io を外す。
+
+参考値の run=low は Python で --modes mtp4 --low-memory を指定。11.71 tok/s、複数列の出力投影は304 ms。重みの再配置とウォームアップも無効になるため、行配置を揃えた比較から外した。通常の mtp4 はこの環境で候補用 Q8 テンソルの初期化チェックを通らず、測定値なし。
+
+[AVX-512 VNNI 合成計測](profiles/verify-head-52186501892.txt) は [GitHub Actions](https://github.com/bokuweb/qrox/actions/runs/52186501892) の Xeon Platinum 8573C、2スレッド、各15回の中央値。2〜5列の出力層で8.61〜9.77倍、1〜5列の最大位置は225/225一致。残した行の値は全行版と完全一致。6列は全行計算に戻り0.997倍。比較対象は行ごとに内積を取る同一配置の全行版で、llama.cpp の最適化済み行列積や EPYC での推論全体への倍率には換算できない。
