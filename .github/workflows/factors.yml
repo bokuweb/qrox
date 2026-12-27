@@ -2,6 +2,10 @@ name: Compare packed Q4/Q5 or Q6 scale factors
 on:
   workflow_dispatch:
     inputs:
+      join:
+        description: Compare adjacent Q4/Q5 scale pairs with single scales
+        type: boolean
+        default: false
       fold:
         description: Compare Q4 and Q5 with precomputed activation sums
         type: boolean
@@ -37,9 +41,14 @@ jobs:
           if [[ "${{ inputs.fold }}" == true ]]; then
             export QROX_FOLD_SUMS=1
           fi
+          if [[ "${{ inputs.join }}" == true ]]; then
+            export QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 PROFILE_ALL_BATCHES=1
+          fi
           build/packed
           build/verify
-          if [[ "${{ inputs.fold }}" == true ]]; then
+          if [[ "${{ inputs.join }}" == true ]]; then
+            export QROX_COMPARE_JOIN=1
+          elif [[ "${{ inputs.fold }}" == true ]]; then
             export QROX_COMPARE_FOLD=1
           else
             export QROX_COMPARE_FACTORS=1

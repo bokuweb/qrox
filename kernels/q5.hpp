@@ -113,7 +113,7 @@ inline __m128i folded_bias(__m256i mins,__m128i sums) {
     auto pairs=_mm_add_epi32(_mm_unpacklo_epi32(a,b),_mm_unpackhi_epi32(a,b));
     return _mm_add_epi32(pairs,_mm_srli_si128(pairs,8));
 }
-template<int N,bool VectorBias,bool Factors=false,bool Fold=false,class P> inline void dot_pair(
+template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=false,class P> inline void dot_pair(
         const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row,const __m128i *folded=nullptr) {
     __m512 sums[N];
     float bias[N][2]={};
@@ -125,7 +125,10 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,class P> inlin
         for (int t=0;t<N;++t) acc[t]=_mm512_setzero_si512();
         const auto *m=p[i].meta;
         auto decoded=unpack_meta(m);
-        auto scales=_mm512_cvtepu8_epi32(_mm256_castsi256_si128(_mm256_permute4x64_epi64(decoded,0xd8)));
+        auto bytes=_mm256_castsi256_si128(_mm256_permute4x64_epi64(decoded,0xd8));
+        __m512i scales;
+        if constexpr(Join) scales=_mm512_castsi256_si512(_mm256_cvtepu8_epi16(bytes));
+        else scales=_mm512_cvtepu8_epi32(bytes);
         __m256i compact;
         __m512i mins;
         if constexpr(Fold)
@@ -133,11 +136,13 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,class P> inlin
         else mins=_mm512_cvtepu8_epi16(_mm256_unpackhi_epi8(decoded,decoded));
         for (int j=0;j<4;++j) {
             const __m512i lo=_mm512_loadu_si512(p[i].low[j]);
+            __m512i first[N];
             for (int half=0;half<2;++half) {
                 int g=2*j+half;
                 auto q=_mm512_and_si512(half?_mm512_srli_epi16(lo,4):lo,mask);
                 if constexpr(std::is_same_v<P,Pair>) q=_mm512_mask_add_epi8(q,p[i].high[g],q,_mm512_set1_epi8(16));
                 auto index=_mm512_mask_blend_epi32(0xff00,_mm512_set1_epi32(g),_mm512_set1_epi32(g+8));
+                if constexpr(Join) index=_mm512_mask_blend_epi32(0xff00,_mm512_set1_epi32(j),_mm512_set1_epi32(j+4));
                 const auto sc=_mm512_permutexvar_epi32(index,scales);
                 for (int t=0;t<N;++t) {
                     auto x=_mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*)(ys[t][i].qs+32*g)));
@@ -145,6 +150,17 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,class P> inlin
                     // The four products fit in signed int16 (4 * 31 * 128 = 15872).
                     // Every scale has a zero high word, so the sign extension
                     // of d in that word contributes zero to the second product.
+                    if constexpr(Join) {
+                        // Zip the low signed words of adjacent groups, preserving
+                        // all eight partial sums per row and the FP reduction.
+                        if(!half) { first[t]=d; continue; }
+                        const auto zip=_mm512_set_epi32(
+                            0x003e001e,0x003c001c,0x003a001a,0x00380018,
+                            0x00360016,0x00340014,0x00320012,0x00300010,
+                            0x002e000e,0x002c000c,0x002a000a,0x00280008,
+                            0x00260006,0x00240004,0x00220002,0x00200000);
+                        d=_mm512_permutex2var_epi16(first[t],zip,d);
+                    }
                     acc[t]=_mm512_dpwssd_epi32(acc[t],d,sc);
                 }
             }
@@ -208,6 +224,14 @@ template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8
     GGML_ASSERT(nb<=8);
     __m128i folded[8*N];
     for(int i=0;i<nb;++i) for(int t=0;t<N;++t) folded[i*N+t]=fold_sums(ys[t][i]);
+    static const bool join=[] {
+        const auto *v=std::getenv("QROX_JOIN_SCALES");
+        return v && !std::strcmp(v,"1");
+    }();
+    if(join) {
+        for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true,true>(p,nb,ys,outs,r,folded);
+        return;
+    }
     for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true>(p,nb,ys,outs,r,folded);
 }
 inline bool vector_bias() {
