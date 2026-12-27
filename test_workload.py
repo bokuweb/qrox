@@ -112,6 +112,12 @@ class Rankings(unittest.TestCase):
                 self.assertEqual(kernel_options(args, prefix + suffix),
                                  dict(packed, QROX_NATIVE5=flag))
 
+    def test_align4_only_changes_word_packing(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        base = kernel_options(args, "epyc4")
+        self.assertNotIn("QROX_ALIGN_WORDS", base)
+        self.assertEqual(kernel_options(args, "align4"), dict(base, QROX_ALIGN_WORDS="1"))
+
     def test_epyc_presets(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         for mode, four in (("epyc4", "1"), ("epyc6", "0")):

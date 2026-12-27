@@ -1,0 +1,48 @@
+https://github.com/bokuweb/qrox/actions/runs/52124001999
+84a13bf, synthetic Expert weights, 2 threads, random B=1/6, ledger routes B=128/512, strict memcmp, Q5_K down only
+Model name:                              AMD EPYC 9V45 96-Core Processor
+base = VPERMT2W, qrox = masked VPALIGNR for Q5_K down
+1 iq4_xs 2048 91.5 90.0 1.017x
+1 q4_K 2048 89.9 88.6 1.015x
+1 q5_K 512 156.5 130.4 1.200x
+1 q5_K 2048 117.7 116.5 1.011x
+1 q6_K 512 156.5 156.6 1.000x
+1 q6_K 2048 136.1 135.0 1.008x
+Weighted sum (ms) 13.92 12.98 1.072x
+UD-Q6_K weighted (ms) 16.56 16.47 1.006x
+6 iq4_xs 2048 486.2 476.5 1.020x
+6 q4_K 2048 497.2 495.5 1.003x
+6 q5_K 512 812.8 758.7 1.071x
+6 q5_K 2048 717.6 700.8 1.024x
+6 q6_K 512 878.8 876.4 1.003x
+6 q6_K 2048 762.0 753.5 1.011x
+Weighted sum (ms) 76.17 73.91 1.031x
+UD-Q6_K weighted (ms) 94.7 93.65 1.011x
+128 iq4_xs 2048 4192.7 4229.0 0.991x
+128 q4_K 2048 3840.0 3823.8 1.004x
+128 q5_K 512 6618.8 6439.9 1.028x
+128 q5_K 2048 5878.0 5838.7 1.007x
+128 q6_K 512 6643.8 6660.2 0.998x
+128 q6_K 2048 4598.8 4604.1 0.999x
+Weighted sum (ms) 610.4 603.98 1.011x
+UD-Q6_K weighted (ms) 674.59 674.24 1.001x
+512 iq4_xs 2048 15052.9 15082.4 0.998x
+512 q4_K 2048 13748.9 13745.5 1.000x
+512 q5_K 512 19660.6 19318.4 1.018x
+512 q5_K 2048 17209.1 16986.4 1.013x
+512 q6_K 512 20167.1 20116.3 1.003x
+512 q6_K 2048 14623.5 14606.1 1.001x
+Weighted sum (ms) 1966.62 1952.01 1.007x
+UD-Q6_K weighted (ms) 2059.3 2049.31 1.005x
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q5_K K=512 B=6 max_abs=0
