@@ -169,6 +169,33 @@ private:
 #if QROX_VNNI
     // Each K block owns N independent integer sums. Load weights once per
     // block for all verification columns, then retire the FMAs in K order.
+#if defined(__AVX512VL__)
+    // Two workers read opposite halves of each cache line. Keep the original
+    // block order for the two floating point accumulations.
+    template<int B> static void project_half(const Tile<B> *w,const Input *x,int nb,int lane,float *y) {
+        auto sum=_mm256_setzero_ps();
+        for(int i=0;i<nb;i+=2,w+=2/B) {
+            __m256i acc[2]={_mm256_set1_epi32(x[i].correction),_mm256_set1_epi32(x[i+1].correction)};
+            #if defined(__clang__)
+            #pragma clang loop unroll(full)
+            #elif defined(__GNUC__)
+            #pragma GCC unroll 8
+            #endif
+            for(int j=0;j<8;++j) {
+                for(int k=0;k<2;++k) {
+                    auto weights=_mm256_loadu_si256((const __m256i*)w[k/B].qs[k%B][j][lane]);
+                    acc[k]=_mm256_dpbusd_epi32(acc[k],weights,_mm256_set1_epi32(x[i+k].qs[j]));
+                }
+            }
+            for(int k=0;k<2;++k) {
+                auto scale=_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(w[k/B].d[k%B]+lane)));
+                auto factor=_mm256_mul_ps(scale,_mm256_set1_ps(x[i+k].d));
+                sum=_mm256_fmadd_ps(factor,_mm256_cvtepi32_ps(acc[k]),sum);
+            }
+        }
+        _mm256_storeu_ps(y,sum);
+    }
+#endif
     template<int K,int N,int B> static void project_blocks(const Tile<B> *w,const Input *x,int nb,float *y,int stride) {
         static_assert(K%B==0);
         __m512 sum[N];
@@ -481,6 +508,27 @@ private:
             }
         }
         if(!independent) ggml_barrier(params->threadpool);
+#if QROX_VNNI && defined(__AVX512VL__)
+        static const bool half=[] {
+            const char *v=std::getenv("QROX_Q8_HALF");
+            return v && !std::strcmp(v,"1");
+        }();
+        if(half && n==1 && tiles && tiles*2<=nth && nb%2==0) {
+            auto *out=(float*)op->data;
+            if(ith<tiles*2) {
+                const int lane=(ith%2)*8, start=(ith/2)*nb;
+                if(paired()) project_half((const Tile<2>*)w->data+start/2,q,nb,lane,out+ith*8);
+                else project_half((const Tile<1>*)w->data+start,q,nb,lane,out+ith*8);
+                if(!ith && std::getenv("QROX_HALF_TRACE")) fprintf(stderr,"half rows=%d workers=%d\n",rows,nth);
+            }
+            for(int j=ith;j<tail;j+=nth) {
+                const int row=tiles*16+j;
+                auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
+                dot(nb*32,out+row,0,(const block_q8_0*)w->data+row*nb,0,shared,0,1);
+            }
+            return true;
+        }
+#endif
         // Avoid rereading each weight tile for the last two requests of a six-way batch.
         int offset=0;
 #if QROX_VNNI

@@ -1,0 +1,33 @@
+name: Q8 short projection worker balance
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  projections:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and profile
+        run: |
+          lscpu | grep '^Model name'
+          if ! grep -qw avx512_vnni /proc/cpuinfo || ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+          ./build.sh --verify-only
+          export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_Q8_DECODE_BLOCKS=1 QROX_SOLO=1 QROX_HALF_TEST=1
+          for pair in 0 1; do
+            for parallel in 0 1; do
+              for half in 0 1; do
+                QROX_Q8_PAIR=$pair QROX_Q8_PARALLEL=$parallel QROX_Q8_HALF=$half QROX_HALF_TRACE=1 QROX_QUANT_EDGES=1 QROX_DUMP_DENSE="$RUNNER_TEMP/out-$pair-$parallel-$half" build/dense 32 1 2> trace || { cat trace; exit 1; }
+                if [[ $half == 1 ]]; then grep -m1 'half rows=260 workers=32' trace; fi
+                cmp "$RUNNER_TEMP/out-0-0-0" "$RUNNER_TEMP/out-$pair-$parallel-$half"
+              done
+            done
+          done
+          for parallel in 0 1; do
+            for half in 0 1 1 0 0 1; do
+              echo "Half=$half Parallel=$parallel"
+              QROX_Q8_HALF=$half QROX_Q8_PARALLEL=$parallel build/dense 2 500
+            done
+          done

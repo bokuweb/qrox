@@ -133,11 +133,12 @@ int main(int argc,char **argv) {
         ggml_threadpool_free(pool);
         return 0;
     }
-    if(getenv("QROX_SHORT_SIX")) {
+    if(getenv("QROX_SHORT_SIX") || getenv("QROX_HALF_TEST")) {
         // One tile per two workers models the HC 256-row / 32-worker ratio.
         // Also check full shapes, including the non-tiled HC tail.
         run(8192,16,nth,reps,pool);
         run(2048,16,nth,reps,pool);
+        if(getenv("QROX_HALF_TEST")) run(8192,256,nth,reps,pool);
         run(8192,260,nth,reps,pool);
         run(2048,64,nth,reps,pool);
         ggml_threadpool_free(pool);
