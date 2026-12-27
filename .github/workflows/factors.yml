@@ -85,6 +85,7 @@ jobs:
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.replay }}" == true && "${{ inputs.any_vnni }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.ahead }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
           if [[ "${{ inputs.ahead }}" == true ]]; then
             python3 profile_decode_asm.py --ahead

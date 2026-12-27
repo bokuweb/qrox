@@ -1,0 +1,9 @@
+Model name:                              Intel(R) Xeon(R) 6975P-C
+ahead 0 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=134.584 packed_ms=78.999 1.704x
+ahead 4 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=136.534 packed_ms=77.677 1.758x
+ahead 8 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=134.834 packed_ms=78.462 1.718x
+ahead 8 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=136.985 packed_ms=78.858 1.737x
+ahead 4 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=135.259 packed_ms=77.710 1.741x
+ahead 0 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=138.378 packed_ms=81.399 1.700x
+AHEAD_RESULT blocks=4 bytes_equal=6401792 base_ms=80.199 ahead_ms=77.694 speedup=1.0322x
+AHEAD_RESULT blocks=8 bytes_equal=6401792 base_ms=80.199 ahead_ms=78.660 speedup=1.0196x
