@@ -115,10 +115,17 @@ class qrox_traits final : public tensor_traits_base {
             load[t]+=cost(e);
         }
     }
+    static bool sparse_routes(const ggml_tensor *ids) {
+        static const bool enabled=[] {
+            const char *v=std::getenv("QROX_SPARSE_DISPATCH");
+            return v && !std::strcmp(v,"1");
+        }();
+        return enabled && ggml_nelements(ids)<=48;
+    }
     bool work_size(int nth,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT_ID) return false;
         size=ggml_row_size(GGML_TYPE_Q8_K,ggml_nelements(op->src[1]))+
-             (257+ggml_nelements(op->src[2])+(dynamic_rows(op)?1+ggml_nelements(op->src[2]):0))*sizeof(int32_t);
+             (257+ggml_nelements(op->src[2])+((dynamic_rows(op)||sparse_routes(op->src[2]))?1+ggml_nelements(op->src[2]):0))*sizeof(int32_t);
         const size_t scratch=tiled_size(nth,op);
         if(scratch && team_strip(nth,op->src[0])) size+=256*sizeof(int32_t);
         if(scratch) size+=scratch+2*ggml_nelements(op->src[2])*sizeof(int32_t);
@@ -179,7 +186,29 @@ class qrox_traits final : public tensor_traits_base {
                           (streams==1 || streams==8) && !dynamic_rows(op) && !tiled;
         if(ith==0 && k==512 && used==8)
             qrox_routes(ids->data,ids->nb[0],ids->nb[1],ids->ne[1],w->name);
-        if(!direct && ith==0) {
+        static const bool cluster_six=[] {
+            const char *v=std::getenv("QROX_CLUSTER_SIX");
+            return v && !std::strcmp(v,"1");
+        }();
+        const bool sparse=sparse_routes(ids) && !direct && !cluster_six && !tiled && !dynamic_rows(op);
+        if(sparse && ith==0) {
+            // Sort by Expert then slot, preserving the dense scatter's order.
+            int count=0, active=0;
+            for(int s=0;s<ggml_nelements(ids);++s) {
+                const int e=expert(s);
+                if(e<0) memset(output(s),0,rows*sizeof(float));
+                else slots[count++]=(e<<8)|s;
+            }
+            std::sort(slots,slots+count);
+            for(int i=0;i<count;) {
+                const int e=slots[i]>>8;
+                groups[++active]=e;
+                start[e]=i;
+                do { slots[i++]&=255; } while(i<count && (slots[i]>>8)==e);
+                start[e+1]=i;
+            }
+            groups[0]=active;
+        } else if(!direct && ith==0) {
             memset(start,0,257*sizeof(int32_t));
             for(int s=0;s<ggml_nelements(ids);++s) {
                 int e=expert(s);
@@ -376,10 +405,6 @@ class qrox_traits final : public tensor_traits_base {
                 project(expert(slots[i]),i,lo,lo+tile);
             }
         } else {
-            static const bool cluster_six=[] {
-                const char *v=std::getenv("QROX_CLUSTER_SIX");
-                return v && !std::strcmp(v,"1");
-            }();
             if(cluster_six && width==6 && ids->ne[1]==6 && !tiled) {
                 // One unit of unpack cost per group plus one per dot product.
                 // Identical rounding at adjacent cuts keeps each 16-row block indivisible.
@@ -439,7 +464,9 @@ class qrox_traits final : public tensor_traits_base {
             }();
             const int strip_override=wide && nth==2 && rows==512 ? bench_strip : strip_size;
             const int threshold=tile_threshold(w);
-            for(int e=0;e<256;++e) {
+            const int visits=sparse ? groups[0] : 256;
+            for(int index=0;index<visits;++index) {
+                const int e=sparse ? groups[1+index] : index;
                 const int count=start[e+1]-start[e];
                 if(tiled && count>=threshold) {
                     TileView view(op);

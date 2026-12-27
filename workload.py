@@ -88,6 +88,7 @@ SCREENED = {"head-half", "screen4", "screen6"}
 HEAD_ONLY = {"head-full", "head-half"}
 EPYC_MODES = {**EPYC_MTP, "screen4": "all4", "screen6": "pack6", "krange4": "all4", "krange6": "pack6", "align4": "all4", "epyc4": "all4", "epyc6": "pack6",
               "hot4": "all4", "hot6": "pack6", "wide4": "all4", "wide6": "pack6",
+              "sparse4": "all4", "sparse6": "pack6",
               "cluster4": "all4", "cluster6": "pack6",
               "share4": "all4", "share6": "pack6", "teams4": "all4", "teams6": "pack6",
               "tile4": "all4", "tile6": "pack6", "mins4": "all4", "mins6": "pack6"}
@@ -117,7 +118,9 @@ def kernel_options(args, mode):
             options["QROX_Q8_BATCH_QUANT"] = "k6"
         if mode in ("cluster4", "cluster6"):
             options["QROX_CLUSTER_SIX"] = "1"
-        if mode in ("share4", "share6", "cluster4", "cluster6"):
+        if mode in ("sparse4", "sparse6"):
+            options["QROX_SPARSE_DISPATCH"] = "1"
+        if mode in ("share4", "share6", "cluster4", "cluster6", "sparse4", "sparse6"):
             options["QROX_SHARE_SIX"] = "1"
         if mode == "align4":
             options["QROX_ALIGN_WORDS"] = "1"

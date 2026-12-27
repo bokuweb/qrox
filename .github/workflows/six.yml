@@ -2,6 +2,10 @@ name: Q8 six-column scheduling
 on:
   workflow_dispatch:
     inputs:
+      sparse:
+        description: Compare sparse Expert dispatch on EPYC
+        type: boolean
+        default: false
       cluster:
         description: Compare clustered Expert routing on EPYC
         type: boolean
@@ -27,11 +31,13 @@ jobs:
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.k6 }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
-          if [[ "${{ inputs.cluster }}" == true ]]; then
+          if [[ "${{ inputs.cluster }}" == true || "${{ inputs.sparse }}" == true ]]; then
+            mode=cluster
+            if [[ "${{ inputs.sparse }}" == true ]]; then mode=sparse; fi
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
             ./build.sh --verify-only
-            ./profile-combined.sh 32 12 cluster
-            ./profile-combined.sh 2 640 cluster
+            ./profile-combined.sh 32 12 "$mode"
+            ./profile-combined.sh 2 640 "$mode"
             exit 0
           fi
           ./build.sh --verify-only

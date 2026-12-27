@@ -191,6 +191,8 @@ class Rankings(unittest.TestCase):
             self.assertNotIn("QROX_CLUSTER_SIX", base)
             self.assertEqual(kernel_options(args, "cluster"+suffix), dict(base, QROX_CLUSTER_SIX="1"))
 
+            self.assertEqual(kernel_options(args, "sparse"+suffix), dict(base, QROX_SPARSE_DISPATCH="1"))
+
     def test_epyc_presets(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         for mode, four in (("epyc4", "1"), ("epyc6", "0")):
