@@ -1,0 +1,75 @@
+https://github.com/bokuweb/qrox/actions/runs/52167352478 at 798f489
+Synthetic weights, 2 threads, 13 sampled layers from profiles/m1-qwen4/ledger.routes, ABBA. Q4 and Q6 weights in summarize.py.
+Model name:                              AMD EPYC 9V74 80-Core Processor
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.23978e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=6.91414e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.23978e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=7.62939e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.52588e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.33514e-05
+PASS q5_K 512 x 2048 max_abs=6.91414e-06
+PASS q6_K 512 x 2048 max_abs=5.72205e-06
+QROX_TILED K=2048 tokens=65 experts=8 type=iq4_xs team_strip=0 tails=6
+QROX_TILED K=2048 tokens=65 experts=8 type=q4_K team_strip=0 tails=6
+QROX_TILED K=2048 tokens=65 experts=8 type=q5_K team_strip=0 tails=6
+QROX_TILED K=2048 tokens=65 experts=8 type=q6_K team_strip=0 tails=6
+base = tiles6, qrox = tail4
+B type K baseline_us qrox_us speedup
+128 iq4_xs 2048 9543.8 9493.8 1.005x
+128 q4_K 2048 8586.9 8436.6 1.018x
+128 q5_K 512 11278.4 11173.9 1.009x
+128 q5_K 2048 9369.4 9212.4 1.017x
+128 q6_K 512 11538.8 11400.4 1.012x
+128 q6_K 2048 10692.4 10382.4 1.030x
+Weighted sum (ms) 1168.0 1153.03 1.013x
+UD-Q6_K weighted (ms) 1274.61 1249.17 1.020x
+512 iq4_xs 2048 24374.7 24101.7 1.011x
+512 q4_K 2048 23967.3 23629.9 1.014x
+512 q5_K 512 30585.1 30256.0 1.011x
+512 q5_K 2048 25114.5 24719.8 1.016x
+512 q6_K 512 34129.0 33552.4 1.017x
+512 q6_K 2048 33580.3 32945.0 1.019x
+Weighted sum (ms) 3194.01 3151.99 1.013x
+UD-Q6_K weighted (ms) 3780.68 3714.49 1.018x
+iq4_xs K=2048 B=128 max_abs=0
+iq4_xs K=2048 B=128 max_abs=1.14441e-05
+iq4_xs K=2048 B=512 max_abs=0
+iq4_xs K=2048 B=512 max_abs=1.14441e-05
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=128 max_abs=1.90735e-05
+q4_K K=2048 B=512 max_abs=0
+q4_K K=2048 B=512 max_abs=2.09808e-05
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=128 max_abs=1.62125e-05
+q5_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=512 max_abs=2.28882e-05
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=128 max_abs=7.62939e-06
+q5_K K=512 B=512 max_abs=0
+q5_K K=512 B=512 max_abs=9.53674e-06
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=128 max_abs=1.33514e-05
+q6_K K=2048 B=512 max_abs=0
+q6_K K=2048 B=512 max_abs=1.52588e-05
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=128 max_abs=5.72205e-06
+q6_K K=512 B=512 max_abs=0
+q6_K K=512 B=512 max_abs=6.19888e-06
+QROX_TILED K=2048 tokens=128 experts=18 type=iq4_xs team_strip=0 tails=7
+QROX_TILED K=2048 tokens=128 experts=18 type=q4_K team_strip=0 tails=7
+QROX_TILED K=2048 tokens=128 experts=18 type=q5_K team_strip=0 tails=7
+QROX_TILED K=2048 tokens=128 experts=18 type=q6_K team_strip=0 tails=7
+QROX_TILED K=2048 tokens=128 experts=19 type=iq4_xs team_strip=0 tails=6
+QROX_TILED K=2048 tokens=128 experts=19 type=iq4_xs team_strip=0 tails=7
+QROX_TILED K=2048 tokens=128 experts=19 type=q4_K team_strip=0 tails=6
+QROX_TILED K=2048 tokens=128 experts=19 type=q4_K team_strip=0 tails=7
