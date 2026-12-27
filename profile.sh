@@ -22,8 +22,6 @@ if [[ $compare == 1 ]]; then
     if [[ ${QROX_COMPARE_DIRECT:-0} == 1 ]]; then
         echo "base = grouped, qrox = direct decode (B=6 control)"
         export PROFILE_DECODE=1
-    elif [[ ${QROX_COMPARE_ADJACENT:-0} == 1 ]]; then
-        echo "base = joined scales, qrox = adjacent token dots"
     elif [[ ${QROX_COMPARE_JOIN:-0} == 1 ]]; then
         echo "base = folded, qrox = two scales per word dot"
     elif [[ ${QROX_COMPARE_FOLD:-0} == 1 ]]; then
@@ -57,9 +55,6 @@ for v in base qrox qrox base; do
     if [[ ${QROX_COMPARE_DIRECT:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_DIRECT_DECODE=0 QROX_DYNAMIC=0
         if [[ $v == qrox ]]; then export QROX_DIRECT_DECODE=1; fi
-    elif [[ ${QROX_COMPARE_ADJACENT:-0} == 1 ]]; then
-        export PROFILE_PACK=1 QROX_VECTOR_BIAS=1 QROX_PAIR_FACTORS=1 QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_ADJACENT_DOTS=0
-        if [[ $v == qrox ]]; then export QROX_ADJACENT_DOTS=1; fi
     elif [[ ${QROX_COMPARE_JOIN:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_VECTOR_BIAS=1 QROX_PAIR_FACTORS=1 QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=0
         if [[ $v == qrox ]]; then export QROX_JOIN_SCALES=1; fi

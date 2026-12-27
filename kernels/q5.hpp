@@ -113,15 +113,7 @@ inline __m128i folded_bias(__m256i mins,__m128i sums) {
     auto pairs=_mm_add_epi32(_mm_unpacklo_epi32(a,b),_mm_unpackhi_epi32(a,b));
     return _mm_add_epi32(pairs,_mm_srli_si128(pairs,8));
 }
-inline __m512i zip_groups(__m512i a,__m512i b) {
-    const auto zip=_mm512_set_epi32(
-        0x003e001e,0x003c001c,0x003a001a,0x00380018,
-        0x00360016,0x00340014,0x00320012,0x00300010,
-        0x002e000e,0x002c000c,0x002a000a,0x00280008,
-        0x00260006,0x00240004,0x00220002,0x00200000);
-    return _mm512_permutex2var_epi16(a,zip,b);
-}
-template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=false,bool Adjacent=false,class P> inline void dot_pair(
+template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=false,class P> inline void dot_pair(
         const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row,const __m128i *folded=nullptr) {
     __m512 sums[N];
     float bias[N][2]={};
@@ -144,25 +136,6 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=fals
         else mins=_mm512_cvtepu8_epi16(_mm256_unpackhi_epi8(decoded,decoded));
         for (int j=0;j<4;++j) {
             const __m512i lo=_mm512_loadu_si512(p[i].low[j]);
-            if constexpr(Adjacent) {
-                static_assert(Join);
-                // Consume each token's two dots before moving to the next token.
-                auto q0=_mm512_and_si512(lo,mask);
-                auto q1=_mm512_and_si512(_mm512_srli_epi16(lo,4),mask);
-                if constexpr(std::is_same_v<P,Pair>) {
-                    q0=_mm512_mask_add_epi8(q0,p[i].high[2*j],q0,_mm512_set1_epi8(16));
-                    q1=_mm512_mask_add_epi8(q1,p[i].high[2*j+1],q1,_mm512_set1_epi8(16));
-                }
-                const auto index=_mm512_mask_blend_epi32(0xff00,_mm512_set1_epi32(j),_mm512_set1_epi32(j+4));
-                const auto sc=_mm512_permutexvar_epi32(index,scales);
-                for(int t=0;t<N;++t) {
-                    const auto *x=(const __m256i*)(ys[t][i].qs+64*j);
-                    auto d0=_mm512_dpbusd_epi32(_mm512_setzero_si512(),q0,_mm512_broadcast_i64x4(_mm256_loadu_si256(x)));
-                    auto d1=_mm512_dpbusd_epi32(_mm512_setzero_si512(),q1,_mm512_broadcast_i64x4(_mm256_loadu_si256(x+1)));
-                    acc[t]=_mm512_dpwssd_epi32(acc[t],zip_groups(d0,d1),sc);
-                }
-                continue;
-            }
             __m512i first[N];
             for (int half=0;half<2;++half) {
                 int g=2*j+half;
@@ -181,7 +154,12 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=fals
                         // Zip the low signed words of adjacent groups, preserving
                         // all eight partial sums per row and the FP reduction.
                         if(!half) { first[t]=d; continue; }
-                        d=zip_groups(first[t],d);
+                        const auto zip=_mm512_set_epi32(
+                            0x003e001e,0x003c001c,0x003a001a,0x00380018,
+                            0x00360016,0x00340014,0x00320012,0x00300010,
+                            0x002e000e,0x002c000c,0x002a000a,0x00280008,
+                            0x00260006,0x00240004,0x00220002,0x00200000);
+                        d=_mm512_permutex2var_epi16(first[t],zip,d);
                     }
                     acc[t]=_mm512_dpwssd_epi32(acc[t],d,sc);
                 }
@@ -251,16 +229,6 @@ template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8
         return v && !std::strcmp(v,"1");
     }();
     if(join) {
-        if constexpr(N>=2) {
-            static const bool adjacent=[] {
-                const auto *v=std::getenv("QROX_ADJACENT_DOTS");
-                return v && !std::strcmp(v,"1");
-            }();
-            if(adjacent) {
-                for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true,true,true>(p,nb,ys,outs,r,folded);
-                return;
-            }
-        }
         for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true,true>(p,nb,ys,outs,r,folded);
         return;
     }
