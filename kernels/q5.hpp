@@ -233,7 +233,7 @@ template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8
             const auto *v=std::getenv("QROX_PAIR_LOOK");
             return v && !std::strcmp(v,"1");
         }();
-        if(ahead) {
+        if(ahead && nb==2 && std::is_same_v<P,Pair>) {
             // Touch alternate cache lines of the next pair, bounded by this strip.
             for(int r=lo;r<hi;r+=2,p+=nb) {
                 if(r+2<hi) {

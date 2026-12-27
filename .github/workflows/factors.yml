@@ -7,7 +7,7 @@ on:
         type: boolean
         default: false
       look:
-        description: Prefetch the next pair of Expert rows
+        description: Prefetch the next Q5 down pair
         type: boolean
         default: false
       join:

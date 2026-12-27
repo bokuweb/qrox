@@ -23,7 +23,7 @@ if [[ $compare == 1 ]]; then
         echo "base = grouped, qrox = direct decode (B=6 control)"
         export PROFILE_DECODE=1
     elif [[ ${QROX_COMPARE_LOOK:-0} == 1 ]]; then
-        echo "base = joined, qrox = joined with next pair prefetch"
+        echo "base = joined, qrox = joined with Q5 down prefetch"
     elif [[ ${QROX_COMPARE_JOIN:-0} == 1 ]]; then
         echo "base = folded, qrox = two scales per word dot"
     elif [[ ${QROX_COMPARE_FOLD:-0} == 1 ]]; then
