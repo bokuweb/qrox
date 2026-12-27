@@ -1,9 +1,18 @@
 import unittest
 
-from mtp_profile import continuation, rounds, width_costs, projection_ratio
+from mtp_profile import q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
 
 
 class MtpProfileTest(unittest.TestCase):
+    def test_output_passes_skip_only_draft_cost(self):
+        samples = [([.5, .5], 1), ([], 0)]
+        self.assertEqual(q8_pass_bytes(samples, []), (4802379776, 2*540344320))
+        for name, rows in [("ja", 125440), ("65536", 65536), ("131072", 131072)]:
+            trace = [f"QROX_MTP_VOCAB_GRAPH {name}"]*3
+            self.assertEqual(q8_pass_bytes(samples, trace), (4802379776, 2*rows*2176))
+        with self.assertRaises(ValueError):
+            q8_pass_bytes(samples, ["QROX_MTP_VOCAB_GRAPH ja", "QROX_MTP_VOCAB_GRAPH 65536"])
+
     def test_interleaved_sequences(self):
         lines = """QROX_MTP_STEP 1 1 0.30
 QROX_MTP_STEP 0 1 0.80

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from workload import last_prefill_ms, record_prefix, peak_rss_kib, kernel_options, drafting, score, select
+from workload import mtp_vocab_mode, last_prefill_ms, record_prefix, peak_rss_kib, kernel_options, drafting, score, select
 
 
 def single(mode, rate, digest="same"):
@@ -24,6 +24,15 @@ def report(rows):
 
 
 class Rankings(unittest.TestCase):
+    def test_vocab_limit_only_applies_to_mtp(self):
+        spec = ["draft-mtp"]
+        self.assertIsNone(mtp_vocab_mode(spec, {}))
+        self.assertIsNone(mtp_vocab_mode(["ngram-simple"], {"QROX_MTP_VOCAB":"65536"}))
+        for n in ("65536", "131072", "ja"):
+            self.assertEqual(mtp_vocab_mode(spec, {"QROX_MTP_VOCAB":str(n)}), n)
+        with self.assertRaises(ValueError):
+            mtp_vocab_mode(spec, {"QROX_MTP_VOCAB":"65536oops"})
+
     def test_prefill_includes_queue_delay(self):
         self.assertIsNone(last_prefill_ms({"timings": [{"predicted_ms": 20}]}))
         row = {"timings": [{"completed_ms": 120, "predicted_ms": 40},

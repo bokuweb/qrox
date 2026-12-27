@@ -13,6 +13,15 @@ from urllib.request import urlopen, Request
 from urllib.error import URLError
 
 
+def mtp_vocab_mode(spec, env):
+    if "draft-mtp" not in spec:
+        return None
+    value = env.get("QROX_MTP_VOCAB", "0")
+    if value not in ("0", "65536", "131072", "ja"):
+        raise ValueError("QROX_MTP_VOCAB must be 0, 65536, 131072 or ja")
+    return value if value != "0" else None
+
+
 def score(content, expected):
     try:
         obj = json.loads(content)
@@ -98,6 +107,9 @@ def measure(args, mode, jobs, log):
     if spec:
         cmd += ["--spec-type", ",".join(spec), *options]
     env = dict(os.environ, **kernel_options(args, mode))
+    vocab = mtp_vocab_mode(spec, env)
+    if vocab:
+        env.setdefault("QROX_MTP_TRACE", "1")
     server = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
 
     def request(job):
@@ -141,6 +153,8 @@ def measure(args, mode, jobs, log):
                 time.sleep(.5)
         packed = packediq = packed4 = packed6 = packed8 = native6 = 0
         startup = Path(log.name).read_bytes()
+        if vocab and f"QROX_MTP_VOCAB_GRAPH {vocab}\n".encode() not in startup:
+            raise RuntimeError("Missing restricted MTP graph. Use host output weights, see " + log.name)
         packed_bf16 = startup.count(b"QROX_PACKED_BF16 ")
         if env["QROX_BF16"] == "1" and packed_bf16 < 22:
             raise RuntimeError("Expected at least 22 Qwen4 BF16 projections, see " + log.name)
@@ -201,6 +215,7 @@ def measure(args, mode, jobs, log):
                     accepted_ratio=accepted/draft if draft else None, timings=rows, command=cmd,
                     native6_gate=env["QROX_NATIVE6_GATE"], native6_tensors=native6,
                     native4=env["QROX_NATIVE4"], native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
+                    mtp_vocab_mode=vocab,
                     mtp_backoff="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1",
                     mtp_continue=env.get("QROX_MTP_CONTINUE","0") if "draft-mtp" in spec else None,
                     mtp_cache_only="draft-mtp" in spec and env.get("QROX_MTP_CACHE_ONLY")=="1",

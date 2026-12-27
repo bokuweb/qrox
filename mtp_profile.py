@@ -71,19 +71,36 @@ def projection_ratio(samples, costs, threshold):
     return costs[1] * emitted / total
 
 
+def q8_pass_bytes(samples, lines):
+    """One Qwen4 target Q8 pass per serial round, one output projection per proposal."""
+    modes = {line.split()[1] for line in lines if line.startswith("QROX_MTP_VOCAB_GRAPH ")}
+    sizes = {"65536": 65536, "131072": 131072, "ja": 8192 + (110592-94208) + (248320-147456)}
+    if len(modes) > 1 or not modes <= sizes.keys():
+        raise ValueError("Inconsistent MTP vocab trace")
+    rows = sizes[modes.pop()] if modes else 248320
+    return len(samples)*2401189888, sum(len(s) for s, _ in samples)*rows*(2048//32)*34
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--widths", type=Path, help="Q8 stream sweep for single-sequence traces")
+    parser.add_argument("--q8-passes", action="store_true", help="Estimate logical Qwen4 Q8 bytes for serial MTP2")
     args = parser.parse_args()
     with args.log.open() as stream:
         samples = list(rounds(stream))
     if not samples:
         parser.error("No MTP rounds found")
-    if args.widths:
+    if args.widths or args.q8_passes:
         with args.log.open() as stream:
             if len({line.split()[1] for line in stream if line.startswith(("QROX_MTP_STEP ", "QROX_MTP_SKIP "))}) != 1:
                 parser.error("Use a single-sequence trace for projection costs")
+    if args.q8_passes:
+        if any(len(s) > 2 for s, _ in samples):
+            parser.error("Expected at most two proposals per round")
+        target, draft = q8_pass_bytes(samples, args.log.read_text().splitlines())
+        print("logical_bytes target_q8", target, "draft_output", draft, "combined", target + draft)
+    if args.widths:
         costs = width_costs(args.widths.read_text().splitlines())
         if not set(range(1, 2 + max(len(s) for s, _ in samples))) <= costs.keys():
             parser.error("Missing measured verification widths")

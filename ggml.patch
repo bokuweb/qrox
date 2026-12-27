@@ -606,7 +606,7 @@ index 1264348..e2c7c69 100644
  
      return llm->res->get_gf();
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe..3997953 100644
+index 3a653fe..ddff9d4 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -6,6 +6,7 @@
@@ -645,3 +645,42 @@ index 3a653fe..3997953 100644
      res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
  
      hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+@@ -728,7 +741,37 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    // Restrict proposals only. The target graph still verifies all vocabulary rows.
++    const char * limit = std::getenv("QROX_MTP_VOCAB");
++    const bool ja = limit && !std::strcmp(limit, "ja");
++    const int64_t keep = limit && !std::strcmp(limit, "65536") ? 65536 :
++                         limit && !std::strcmp(limit, "131072") ? 131072 : 0;
++    if ((ja || keep) && loras->empty() && model.output->type == GGML_TYPE_Q8_0 &&
++            model.output->ne[1] == 248320 && model.output->buffer &&
++            ggml_backend_buffer_is_host(model.output->buffer)) {
++        auto project = [&](int64_t first, int64_t end) {
++            auto * w = ggml_view_2d(ctx0, model.output, model.output->ne[0], end-first,
++                    model.output->nb[1], first*model.output->nb[1]);
++            return ggml_mul_mat(ctx0, w, cur);
++        };
++        auto gap = [&](int64_t rows) {
++            auto * t = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, rows, cur->ne[1]);
++            return ggml_fill_inplace(ctx0, t, -INFINITY);
++        };
++        if (ja) {
++            // Preserve original token IDs for punctuation, common CJK and kana-rich ranges.
++            auto * low = ggml_concat(ctx0, project(0, 8192), gap(94208-8192), 0);
++            auto * mid = ggml_concat(ctx0, project(94208, 110592), gap(147456-110592), 0);
++            cur = ggml_concat(ctx0, ggml_concat(ctx0, low, mid, 0), project(147456, 248320), 0);
++        } else {
++            cur = ggml_concat(ctx0, project(0, keep), gap(model.output->ne[1]-keep), 0);
++        }
++        if (std::getenv("QROX_MTP_TRACE")) {
++            fprintf(stderr, "QROX_MTP_VOCAB_GRAPH %s\n", limit);
++        }
++    } else {
++        cur = build_lora_mm(model.output, cur);
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
