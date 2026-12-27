@@ -539,3 +539,26 @@ unset QROX_ROUTES
 全試行で通常生成の 128 語と ID 列が一致した。休止なしで平均 7.08 tok/s、ありで 7.30 tok/s。各 2 回の速度差は小さく、実行順でも順位が変わる。既定は変更しない。
 
 検証時の 40 層で、棄却される行も含め、各層の選択 Expert 数を実際に数えた。各 Expert の gate、up、down の重みサイズは GGUF から層別に取得。共有なしは全行で 8 個ずつ、重複除外は同じ検証の同一層で選択された各 Expert を 1 回だけ読む仮定。合計は重複除外後の Expert、本体の共通重み（検証ごとに 1 回）、候補出力重み（破棄分を含む候補ごとに 1 回）。通常生成の 127 回分は 405.13 GB。休止なしで約 34.3% 減だが、休止ありとの差は約 0.9% に留まる。候補生成の出力層以外、埋め込み、KV キャッシュ、再読み込みは含まない。DRAM の計測値や EPYC の速度予測には使えない。
+
+## 入力語と漢字の複合語を残す ctx16
+
+[553c8ef](https://github.com/bokuweb/qrox/commit/553c8ef) の M1 Pro 32 GiB 実測。UD-Q4_K_M の実重み、同じ合成日本語入力 55 トークン、貪欲生成 128 トークン。単独生成は最初の 1 語を除く 127 語をデコード秒数で割った。[全 4 試行](mtp-ctx16.jsonl) で通常生成の ID 列の SHA-256 と一致した。
+
+| 候補語彙 | 順・逆 tok/s | 採用 / 提案 | 本体呼び出し | 候補出力 GB | 本体 Q8 と候補出力の合計 GB |
+|---|---:|---:|---:|---:|---:|
+| ja32 | 2.004、5.046 | 52 / 70 | 75 | 8.77 | 188.86 |
+| ctx16 | 1.955、2.490 | 51 / 74 | 76 | 4.53 | 187.02 |
+
+候補出力用の Q8_0 重みは 68 → 34 MiB、ID 配列は 128 → 64 KiB。確率不足で破棄した各 53 語も含めて計算すると、候補出力の読み出しは 48.4% 減る。本体の呼び出しが 1 回増えるため表の合計は 0.98% 減にとどまる。Expert、MTP の中間層、KV キャッシュなどを除いた論理値。両巡とも ctx16 の生成速度は低く、同じ設定の試行間でも速度差が大きい。既定は変更しない。
+
+```sh
+for entry in ja32-a ctx16-a ctx16-b ja32-b; do
+  out="build/short-$entry"
+  QROX_MTP_BACKOFF=0 QROX_MTP_BACKOFF_DROP=0 QROX_MTP_VOCAB=${entry%-*} \
+  QROX_MTP_CACHE_ONLY=1 QROX_MTP_TRACE=1 QROX_VERIFY_DOT=1 QROX_MTP_PREFIX=0.95 \
+  QROX_MTP_TIMING=1 python3 workload.py "$model" build/synthetic.json --threads 4 \
+    --ctx 1024 --single-only --low-memory --modes mtp4 --mtp-min 0.8 --runs 1 --out "$out"
+  python3 mtp_profile.py "$out/mtp4-0-1.log" --generated 128 --timing --q8-passes >"$out/stats"
+  head -3 "$out/stats"
+done
+```
