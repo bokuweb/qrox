@@ -14,6 +14,8 @@ if [[ ${QROX_COMPARE_PANEL:-0} == 1 || ${QROX_COMPARE_JOIN:-0} == 1 || ${QROX_CO
 fi
 if [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
     [[ $QROX_COMPARE_WIDTH == 6 || $QROX_COMPARE_WIDTH == 8 || $QROX_COMPARE_WIDTH == auto || $QROX_COMPARE_WIDTH == balanced ]] || exit 2
+    width_base=${QROX_BASE_WIDTH:-4}
+    [[ $width_base == 4 || $width_base == auto ]] || exit 2
     export PROFILE_PREFILL=1 PROFILE_Q6=1
     compare=1
 fi
@@ -35,7 +37,7 @@ if [[ $compare == 1 ]]; then
     elif [[ ${QROX_COMPARE_BIAS:-0} == 1 ]]; then
         echo "base = packed scalar correction, qrox = packed vector correction"
     elif [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
-        echo "base = width 4, qrox = width $QROX_COMPARE_WIDTH"
+        echo "base = width $width_base, qrox = width $QROX_COMPARE_WIDTH"
     else
         echo "base = fixed packed rows, qrox = dynamic packed rows (mode ${QROX_ROW_MODE:-1})"
     fi
@@ -79,7 +81,7 @@ for v in base qrox qrox base; do
         export PROFILE_PACK=1 QROX_VECTOR_BIAS=0
         if [[ $v == qrox ]]; then export QROX_VECTOR_BIAS=1; fi
     elif [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
-        export PROFILE_PACK=1 QROX_EXPERT_WIDTH=4
+        export PROFILE_PACK=1 QROX_EXPERT_WIDTH=$width_base
         if [[ $v == qrox ]]; then export QROX_EXPERT_WIDTH=$QROX_COMPARE_WIDTH; fi
     elif [[ $compare == 1 ]]; then
         export PROFILE_PACK=1 QROX_DYNAMIC=0

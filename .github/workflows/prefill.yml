@@ -2,6 +2,10 @@ name: Expert prefill
 on:
   workflow_dispatch:
     inputs:
+      auto_base:
+        description: Use auto as reference for balanced groups
+        type: boolean
+        default: false
       balanced:
         description: Compare balanced packed groups on ledger routes
         type: boolean
@@ -51,6 +55,7 @@ jobs:
           ./build.sh --verify-only
           export QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1 QROX_PACK=1 QROX_NATIVE5=stock QROX_NATIVE6_GATE=stock
           if [[ "${{ inputs.balanced }}" == true ]]; then
+            if [[ "${{ inputs.auto_base }}" == true ]]; then export QROX_BASE_WIDTH=auto; fi
             unset QROX_NATIVE5 QROX_NATIVE6_GATE
             export QROX_VECTOR_BIAS=1 QROX_PAIR_FACTORS=1 QROX_Q6_FACTORS=1 QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1
             QROX_EXPERT_WIDTH=balanced build/verify
