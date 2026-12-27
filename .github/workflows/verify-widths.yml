@@ -2,6 +2,10 @@ name: Q8 speculative verification widths
 on:
   workflow_dispatch:
     inputs:
+      batch:
+        description: Compare native batch decode against ordinary and packed Q8 on EPYC
+        type: boolean
+        default: false
       cache:
         description: Cache input scales or full blocks across verification rows on EPYC
         type: boolean
@@ -28,6 +32,17 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.batch }}" == true ]]; then
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+            ./build.sh --verify-only
+            export QROX_STREAM=1
+            QROX_STREAM_BATCH=1 QROX_STREAM_BATCH_DOT=1 QROX_STREAM_SMALL=1 build/dense 7 1
+            QROX_STREAM_BATCH=1 QROX_STREAM_BATCH_DOT=1 build/dense 2 1
+            QROX_STREAM_BATCH=1 build/dense 2 9
+            QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_DECODE_ONLY=1 build/dense 2 9
+            QROX_STREAM_BATCH=1 build/dense 2 9
+            exit 0
+          fi
           if [[ "${{ inputs.cache }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
             ./build.sh --verify-only
