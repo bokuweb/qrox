@@ -71,8 +71,20 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
         for(auto &v:ms) v.resize(runs);
         size_t streamed=0;
         float error=0;
-        for(size_t first=0;first<count;first+=chunk) {
-            const size_t last=std::min(count,first+chunk);
+        const bool shapes=getenv("QROX_STREAM_SHAPES");
+        size_t shape_first=0;
+        std::vector<double> shape_ms(runs);
+        for(size_t first=0;first<count;) {
+            const auto *weight=matrices[first].w[0];
+            auto same=[&](size_t index) {
+                const auto *other=matrices[index].w[0];
+                return other->ne[0]==weight->ne[0] && other->ne[1]==weight->ne[1];
+            };
+            size_t last=std::min(count,first+chunk);
+            if(shapes) {
+                last=first+1;
+                while(last<count && last-first<chunk && same(last)) ++last;
+            }
             size_t need=64ULL<<20;
             for(size_t i=first;i<last;++i) {
                 const auto *w=matrices[i].w[0];
@@ -112,7 +124,11 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
                 int j=m^(i&1);
                 auto start=Clock::now();
                 if(ggml_graph_compute(g[j],plan+j)!=GGML_STATUS_SUCCESS) std::abort();
-                if(i>=0) ms[j][i]+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+                if(i>=0) {
+                    double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+                    ms[j][i]+=elapsed;
+                    if(shapes && j) shape_ms[i]+=elapsed;
+                }
             }
             for(size_t t=0;t<out[0].size();++t) {
                 auto *a=(float*)out[0][t]->data, *z=(float*)out[1][t]->data;
@@ -131,6 +147,15 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
                 }
             }
             ggml_free(c);
+            if(shapes && (last==count || !same(last))) {
+                std::sort(shape_ms.begin(),shape_ms.end());
+                printf("Shape B=%d k=%lld rows=%lld count=%zu candidate_ms=%.3f\n",
+                       b,(long long)weight->ne[0],(long long)weight->ne[1],last-shape_first,
+                       (shape_ms[(runs-1)/2]+shape_ms[runs/2])/2);
+                std::fill(shape_ms.begin(),shape_ms.end(),0.);
+                shape_first=last;
+            }
+            first=last;
         }
         for(auto &v:ms) std::sort(v.begin(),v.end());
         auto median=[&](int j){return (ms[j][(runs-1)/2]+ms[j][runs/2])/2;};

@@ -93,7 +93,7 @@ jobs:
           if [[ "${{ inputs.packed }}" == true ]]; then flags=(1 packed packed 1); fi
           if [[ "${{ inputs.panel }}" == true ]]; then flags=(packed panel panel packed); fi
           if [[ "${{ inputs.registers }}" == true ]]; then flags=(packed registers registers packed); fi
-          if [[ "${{ inputs.quad }}" == true ]]; then flags=(registers quad quad registers); fi
+          if [[ "${{ inputs.quad }}" == true ]]; then export QROX_STREAM_SHAPES=1; flags=(registers quad quad registers); fi
           if [[ ( "${{ inputs.registers }}" == true || "${{ inputs.quad }}" == true ) && "${{ inputs.look }}" != true ]]; then
             python3 profile_prefill_asm.py --march native
             for mode in "${flags[0]}" "${flags[1]}"; do
