@@ -287,6 +287,8 @@ def measure(args, mode, jobs, log):
                     reuse_rows=env.get("QROX_REUSE_ROWS","0"),
                     direct_decode=env.get("QROX_DIRECT_DECODE")=="1",
                     q6_factors=env.get("QROX_Q6_FACTORS")=="1",
+                    group_bias_requested=bool(packed or packed4) and env.get("QROX_GROUP_BIAS")=="1"
+                        and env.get("QROX_JOIN_SCALES")=="1" and env.get("QROX_FOLD_SUMS")=="1",
                     q5_down_prefetch_requested=bool(packed) and env.get("QROX_PAIR_LOOK")=="1"
                         and env.get("QROX_JOIN_SCALES")=="1" and env.get("QROX_FOLD_SUMS")=="1",
                     join_scales=env.get("QROX_JOIN_SCALES")=="1"

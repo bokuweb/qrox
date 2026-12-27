@@ -53,6 +53,21 @@ template<int N,bool Q4=false> void test(int k) {
     }
     printf("packed %s K=%d N=%d max_abs=%g VNNI=%d",ggml_type_name(type),k,N,err,QROX_VNNI);
 #if QROX_VNNI
+    if constexpr(N>=4) {
+        const char *group=std::getenv("QROX_GROUP_BIAS");
+        if(qrox::fold_enabled() && group && !std::strcmp(group,"1")) {
+            // Force the short-batch fallback on the same inputs, including
+            // every partial group. The grouped correction must be bit exact.
+            float *baseline[N];
+            for(int t=0;t<N;++t) baseline[t]=ref[t];
+            qrox::folded_rows<N>(p.data(),nb,ys,baseline,0,rows,true);
+            for(int t=0;t<N;++t) if(std::memcmp(ref[t],out[t],rows*sizeof(float))) {
+                fprintf(stderr,"grouped correction mismatch k=%d N=%d t=%d\n",k,N,t);
+                std::exit(1);
+            }
+            printf(" grouped_exact=1");
+        }
+    }
     std::vector<double> samples[2];
     for(int i=0;i<100;i++) {
         using clock=std::chrono::steady_clock;
