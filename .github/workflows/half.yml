@@ -18,15 +18,16 @@ jobs:
           export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_Q8_DECODE_BLOCKS=1 QROX_SOLO=1 QROX_HALF_TEST=1
           for pair in 0 1; do
             for parallel in 0 1; do
-              for half in 0 1; do
+              for half in 0 1 compact; do
                 QROX_Q8_PAIR=$pair QROX_Q8_PARALLEL=$parallel QROX_Q8_HALF=$half QROX_HALF_TRACE=1 QROX_QUANT_EDGES=1 QROX_DUMP_DENSE="$RUNNER_TEMP/out-$pair-$parallel-$half" build/dense 32 1 2> trace || { cat trace; exit 1; }
-                if [[ $half == 1 ]]; then grep -m1 'half rows=260 workers=32' trace; fi
+                if [[ $half != 0 ]]; then grep -m1 'half rows=260 workers=32' trace; fi
                 cmp "$RUNNER_TEMP/out-0-0-0" "$RUNNER_TEMP/out-$pair-$parallel-$half"
               done
             done
           done
+          env -u QROX_SOLO QROX_Q8_HALF=compact QROX_Q8_BATCH_QUANT=1 QROX_Q8_INTERLEAVE=group QROX_Q8_SIX_DUAL=1 build/dense 3 2
           for parallel in 0 1; do
-            for half in 0 1 1 0 0 1; do
+            for half in 0 compact compact 0 0 compact; do
               echo "Half=$half Parallel=$parallel"
               QROX_Q8_HALF=$half QROX_Q8_PARALLEL=$parallel build/dense 2 500
             done

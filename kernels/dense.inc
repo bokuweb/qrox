@@ -3,9 +3,9 @@
 class qrox_dense final : public tensor_traits_base {
     // Store two sets of scales together to keep successive 512-byte
     // weight blocks on cache-line boundaries without adding padding.
-    template<int B> struct Tile {
-        uint8_t qs[B][8][16][4];
-        uint16_t d[B][16];
+    template<int B,int R=16> struct Tile {
+        uint8_t qs[B][8][R][4];
+        uint16_t d[B][R];
     };
     static_assert(sizeof(Tile<1>)==16*sizeof(block_q8_0));
     static_assert(sizeof(Tile<2>)==32*sizeof(block_q8_0));
@@ -16,15 +16,27 @@ class qrox_dense final : public tensor_traits_base {
         }();
         return enabled;
     }
-    template<int B> static void read_row(const ggml_tensor *w,int r,block_q8_0 *dst) {
+    static bool compact(const ggml_tensor *w) {
+#if QROX_VNNI && defined(__AVX512VL__)
+        static const bool enabled=[] {
+            const char *v=std::getenv("QROX_Q8_HALF");
+            return v && !std::strcmp(v,"compact");
+        }();
+        return enabled && w->ne[1]<=260 && w->ne[0]%64==0;
+#else
+        (void)w;
+        return false;
+#endif
+    }
+    template<int B,int R=16> static void read_row(const ggml_tensor *w,int r,block_q8_0 *dst) {
         const int nb=w->ne[0]/32;
-        const auto *tiles=static_cast<const Tile<B> *>(w->data);
+        const auto *tiles=static_cast<const Tile<B,R> *>(w->data);
         for(int i=0;i<nb;++i) {
-            const auto &t=tiles[(r/16*nb+i)/B];
-            memcpy(&dst[i].d,&t.d[i%B][r%16],2);
+            const auto &t=tiles[(r/R*nb+i)/B];
+            memcpy(&dst[i].d,&t.d[i%B][r%R],2);
             for(int j=0;j<8;++j) {
                 uint32_t u;
-                memcpy(&u,t.qs[i%B][j][r%16],4);
+                memcpy(&u,t.qs[i%B][j][r%R],4);
                 u^=0x80808080u;
                 memcpy(dst[i].qs+4*j,&u,4);
             }
@@ -36,7 +48,8 @@ public:
         for(int i=0;i<n;++i) if(ids[i]<0 || ids[i]>=w->ne[1]) return false;
         for(int i=0;i<n;++i) {
             auto *dst=static_cast<block_q8_0 *>(out)+i*(w->ne[0]/32);
-            if(paired()) read_row<2>(w,ids[i],dst);
+            if(compact(w)) read_row<2,8>(w,ids[i],dst);
+            else if(paired()) read_row<2>(w,ids[i],dst);
             else read_row<1>(w,ids[i],dst);
         }
         return true;
@@ -70,10 +83,11 @@ private:
 #endif
     int repack(ggml_tensor *w,const void *data,size_t bytes) override {
         GGML_ASSERT(bytes==ggml_nbytes(w));
+        if(compact(w)) return pack<2,8>(w,data);
         return paired() ? pack<2>(w,data) : pack<1>(w,data);
     }
-    template<int B> static int pack(ggml_tensor *w,const void *data) {
-        auto *dst=(Tile<B>*)w->data;
+    template<int B,int R=16> static int pack(ggml_tensor *w,const void *data) {
+        auto *dst=(Tile<B,R>*)w->data;
         const auto *src=(const block_q8_0*)data;
         const int nb=w->ne[0]/32;
         GGML_ASSERT(nb%B==0);
@@ -81,9 +95,9 @@ private:
         // HC inject has 260 rows. Keep its last four in ggml format without padding.
         if(full<w->ne[1]) memcpy((block_q8_0*)w->data+full*nb,src+full*nb,
                                 (w->ne[1]-full)*w->nb[1]);
-        for(int r=0;r<full;r+=16) for(int i=0;i<nb;++i) {
-            auto &tile=dst[(r/16*nb+i)/B];
-            for(int l=0;l<16;++l) {
+        for(int r=0;r<full;r+=R) for(int i=0;i<nb;++i) {
+            auto &tile=dst[(r/R*nb+i)/B];
+            for(int l=0;l<R;++l) {
                 const auto &b=src[(r+l)*nb+i];
                 memcpy(tile.d[i%B]+l,&b.d,2);
                 for(int j=0;j<8;++j) {
@@ -172,7 +186,7 @@ private:
 #if defined(__AVX512VL__)
     // Two workers read opposite halves of each cache line. Keep the original
     // block order for the two floating point accumulations.
-    template<int B> static void project_half(const Tile<B> *w,const Input *x,int nb,int lane,float *y) {
+    template<int B,int R> static void project_half(const Tile<B,R> *w,const Input *x,int nb,int lane,float *y) {
         auto sum=_mm256_setzero_ps();
         for(int i=0;i<nb;i+=2,w+=2/B) {
             __m256i acc[2]={_mm256_set1_epi32(x[i].correction),_mm256_set1_epi32(x[i+1].correction)};
@@ -423,7 +437,8 @@ private:
             return int(v && !std::strcmp(v,"1"));
         }();
         // Keep partial groups in column order for the existing cleanup kernels.
-        const int packed_cols=interleave && width==8 && !panels ? n/8*8 : 0;
+        const bool small=compact(w);
+        const int packed_cols=!small && interleave && width==8 && !panels ? n/8*8 : 0;
 #if QROX_VNNI
         static const int prefill_dual=[] {
             const char *v=std::getenv("QROX_Q8_PREFILL_DUAL");
@@ -435,7 +450,7 @@ private:
             const char *v=std::getenv("QROX_Q8_SIX_DUAL");
             return v && !strcmp(v,"1");
         }();
-        const bool use_dual=((prefill_dual && n>=16) || (six && n==6 && tiles>=2*nth))
+        const bool use_dual=!small && ((prefill_dual && n>=16) || (six && n==6 && tiles>=2*nth))
                 && !panels && !packed_cols && width==8 && tiles%2==0;
         const int packed6=use_dual && (n==6 || prefill_dual>=2) ? n/6*6 : 0;
 #else
@@ -513,18 +528,22 @@ private:
             const char *v=std::getenv("QROX_Q8_HALF");
             return v && !std::strcmp(v,"1");
         }();
-        if(half && n==1 && tiles && tiles*2<=nth && nb%2==0) {
+        if(small || (half && n==1 && tiles && tiles*2<=nth && nb%2==0)) {
             auto *out=(float*)op->data;
-            if(ith<tiles*2) {
-                const int lane=(ith%2)*8, start=(ith/2)*nb;
-                if(paired()) project_half((const Tile<2>*)w->data+start/2,q,nb,lane,out+ith*8);
-                else project_half((const Tile<1>*)w->data+start,q,nb,lane,out+ith*8);
-                if(!ith && std::getenv("QROX_HALF_TRACE")) fprintf(stderr,"half rows=%d workers=%d\n",rows,nth);
+            if(!ith && std::getenv("QROX_HALF_TRACE")) fprintf(stderr,"half rows=%d workers=%d\n",rows,nth);
+            for(int task=ith;task<tiles*2*n;task+=nth) {
+                const int h=task/n, col=task%n;
+                auto *y=out+col*rows+h*8;
+                auto *in=q+col*nb;
+                const int lane=(h%2)*8, start=(h/2)*nb;
+                if(small) project_half((const Tile<2,8>*)w->data+h*(nb/2),in,nb,0,y);
+                else if(paired()) project_half((const Tile<2>*)w->data+start/2,in,nb,lane,y);
+                else project_half((const Tile<1>*)w->data+start,in,nb,lane,y);
             }
-            for(int j=ith;j<tail;j+=nth) {
-                const int row=tiles*16+j;
+            for(int j=ith;j<tail*n;j+=nth) {
+                const int row=tiles*16+j%tail, col=j/tail;
                 auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
-                dot(nb*32,out+row,0,(const block_q8_0*)w->data+row*nb,0,shared,0,1);
+                dot(nb*32,out+col*rows+row,0,(const block_q8_0*)w->data+row*nb,0,shared+col*nb,0,1);
             }
             return true;
         }
