@@ -831,7 +831,7 @@ index 6624398..a1cab86 100644
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
 diff --git a/ggml/src/ggml-cpu/tiled/tiled.cpp b/ggml/src/ggml-cpu/tiled/tiled.cpp
-index 16465ac..013ba91 100644
+index 16465ac..333a083 100644
 --- a/ggml/src/ggml-cpu/tiled/tiled.cpp
 +++ b/ggml/src/ggml-cpu/tiled/tiled.cpp
 @@ -720,6 +720,7 @@ static void tiled_store_window(const float * buf, int n_src0, int n_src1, int bu
@@ -887,11 +887,11 @@ index 16465ac..013ba91 100644
          int64_t                            cne1,
          const int32_t *                    expert_rows,
 -        char *                             scratch) {
-+        char *                             scratch, int cursor = -1) {
++        char *                             scratch, int ordinal = -1) {
  
      const struct ggml_tensor * src0 = dst->src[0];
      const struct ggml_tensor * src1 = dst->src[1];
-@@ -866,10 +868,19 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
+@@ -866,10 +868,21 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
      tiled_ws * ws = (tiled_ws *) (scratch + (size_t) ith * ggml_tiled_ws_size());
  
      // groups of TILED_MMID_GROUP rows; rounded up, the window tail is clamped in the gemm
@@ -899,8 +899,10 @@ index 16465ac..013ba91 100644
 +    int group_rows = TILED_MMID_GROUP;
 +    // Only packed pairs use a block spanning two rows. Split their 512-row
 +    // projections down to a microtile per worker on high-core-count hosts.
-+    if (cursor >= 0) {
++    if (ordinal >= 0) {
++        // Keep at least half the team busy even for a single hot expert.
 +        group_rows = 128;
++        while (group_rows > TILED_MICRO && 2 * ne01 < int64_t(nth) * group_rows) group_rows /= 2;
 +    } else if (sizeof(B) == 2 * ggml_type_size(src0->type)) {
 +        while (group_rows > TILED_MICRO && ne01 < int64_t(nth) * group_rows) group_rows /= 2;
 +    }
@@ -909,18 +911,18 @@ index 16465ac..013ba91 100644
 -    const int64_t g0 = (ngroups * ith) / nth;
 -    const int64_t g1 = (ngroups * (ith + 1)) / nth;
 +    // Rotate strips across experts without remapping per-thread scratch.
-+    const int64_t g0 = cursor >= 0 ? (ith + nth - cursor) % nth : (ngroups * ith) / nth;
-+    const int64_t g1 = cursor >= 0 ? ngroups : (ngroups * (ith + 1)) / nth;
++    const int64_t g0 = ordinal >= 0 ? (ith + nth - (ordinal * ngroups) % nth) % nth : (ngroups * ith) / nth;
++    const int64_t g1 = ordinal >= 0 ? ngroups : (ngroups * (ith + 1)) / nth;
  
      // no rows for this thread; nothing to do
      if (g0 >= g1) {
-@@ -888,10 +899,10 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
+@@ -888,10 +901,10 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
              rows[i] = (const block_q8_K *) ((const char *) wdata + (i11 + i12 * ne11) * nbw1);
          }
  
 -        for (int64_t g = g0; g < g1; g++) {
 -            const int64_t r = g * TILED_MMID_GROUP;
-+        for (int64_t g = g0; g < g1; g += (cursor >= 0 ? nth : 1)) {
++        for (int64_t g = g0; g < g1; g += (ordinal >= 0 ? nth : 1)) {
 +            const int64_t r = g * group_rows;
  
 -            tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(dst, src0, src0_cur, r, k, nrows, expert_rows, rows, ws);
@@ -928,22 +930,22 @@ index 16465ac..013ba91 100644
          }
      }
  }
-@@ -1247,3 +1258,18 @@ bool ggml_compute_forward_mul_mat_id_tiled(
+@@ -1247,3 +1260,18 @@ bool ggml_compute_forward_mul_mat_id_tiled(
      }
      return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, scratch);
  }
 +
 +bool qrox_tiled_pairs(const ggml_compute_params *params, ggml_tensor *dst,
-+                      int64_t e, int64_t count, const int32_t *ids, char *scratch, int cursor) {
++                      int64_t e, int64_t count, const int32_t *ids, char *scratch, int ordinal) {
 +    if(params->use_ref || !ggml_tiled_supported(dst) || !ggml_tiled_min_batch(count)) return false;
 +    if(dst->src[0]->type==GGML_TYPE_Q4_K)
-+        ggml_compute_forward_mul_mat_id_tiled_one_expert<qrox::Pair4,32,true,0,false>(params,dst,e,count,ids,scratch,cursor);
++        ggml_compute_forward_mul_mat_id_tiled_one_expert<qrox::Pair4,32,true,0,false>(params,dst,e,count,ids,scratch,ordinal);
 +    else if(dst->src[0]->type==GGML_TYPE_Q5_K)
-+        ggml_compute_forward_mul_mat_id_tiled_one_expert<qrox::Pair,32,true,0,false>(params,dst,e,count,ids,scratch,cursor);
++        ggml_compute_forward_mul_mat_id_tiled_one_expert<qrox::Pair,32,true,0,false>(params,dst,e,count,ids,scratch,ordinal);
 +    else if(dst->src[0]->type==GGML_TYPE_Q6_K)
-+        ggml_compute_forward_mul_mat_id_tiled_one_expert<qrox::Pair6,16,false,32,true>(params,dst,e,count,ids,scratch,cursor);
++        ggml_compute_forward_mul_mat_id_tiled_one_expert<qrox::Pair6,16,false,32,true>(params,dst,e,count,ids,scratch,ordinal);
 +    else if(dst->src[0]->type==GGML_TYPE_IQ4_XS)
-+        ggml_compute_forward_mul_mat_id_tiled_one_expert<qrox::PairIQ,32,false,128,false>(params,dst,e,count,ids,scratch,cursor);
++        ggml_compute_forward_mul_mat_id_tiled_one_expert<qrox::PairIQ,32,false,128,false>(params,dst,e,count,ids,scratch,ordinal);
 +    else return false;
 +    return true;
 +}

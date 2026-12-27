@@ -364,7 +364,7 @@ class qrox_traits final : public tensor_traits_base {
                 return true;
             }
             int group=0, tiled_count=0;
-            int cursor=tiling()==Tiling::wide ? 0 : -1;
+            const bool wide=tiling()==Tiling::wide;
             const int threshold=tile_threshold(w);
             for(int e=0;e<256;++e) {
                 const int count=start[e+1]-start[e];
@@ -372,8 +372,7 @@ class qrox_traits final : public tensor_traits_base {
                     TileView view(op);
                     const auto *routes=groups+2*start[e];
                     if(native_mode(w) ? ggml_compute_forward_mul_mat_id_tiled(params,&view.dst,e,count,routes,scratch)
-                                      : qrox_tiled_pairs(params,&view.dst,e,count,routes,scratch,cursor)) {
-                        if(cursor>=0) cursor=(cursor+(rows+127)/128)%nth;
+                                      : qrox_tiled_pairs(params,&view.dst,e,count,routes,scratch,wide ? tiled_count : -1)) {
                         ++tiled_count;
                         continue;
                     }
