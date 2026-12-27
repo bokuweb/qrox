@@ -1909,3 +1909,32 @@ python3 cluster_routes.py profiles/m1-qwen4/six.routes
 ./profile-combined.sh 32 12 cluster
 ./profile-combined.sh 2 640 cluster
 ```
+
+### 単独 greedy 生成で出力層の後半を省略する実験
+
+`screen4` / `screen6` は `epyc4` / `epyc6` に `QROX_GREEDY_HEAD=half` を追加する。
+対象は CPU_REPACK の Q8_0 `output.weight`（2048 × 248320）、出力 1 列のみ。
+各ワーカーが 16 語単位で先頭 1024 次元を計算し、タイル内の最大値で上位 32 タイルを保持する。
+選択したタイルの積和をそのまま再開し、他の語の logit を負の無限大にする。
+重みの追加コピーは不要。32 ワーカーで残すのは 16,384 語で、重みの論理読み出しは
+540,344,320 → 287,997,952 バイト程度。全体の約 3.19 GB のうち節約できるのは約 8%。
+選択結果はスレッド数に依存し、通常の首位が落ちることもある。
+確率、制約付き生成、サンプリング、MTP 検証には使わない。速度ランキングからも外す。
+
+```bash
+python3 workload.py "$model" profiles/m1-qwen4/code.json --single-only --threads 32 \
+    --ctx 1024 --runs 3 --modes base epyc4 screen4 --out build/screen-q4
+QROX_Q8=1 QROX_GREEDY_HEAD=half build/head 2 40
+```
+
+`head-full` / `head-half` なら出力層だけを再配置して比較できる。
+`build/head` は同じ packed 重みと入力で通常計算と候補選択を交互に実行し、
+残した全 logit の数値一致と個数を検査する。引数を追加すると実モデルの入力を再生できる。
+
+```bash
+QROX_Q8=test-output QROX_GREEDY_HEAD=half build/head 4 128 "$shard" "$offset" "$inputs"
+```
+
+`offset` は GGUF 内の output.weight の絶対バイト位置。
+`inputs` は出力層の直前の float32 を 2048 要素ずつ並べたローカルファイル。
+入力に由来するため公開しない。詳細は [実験記録](profiles/m1-qwen4/greedy-head.md) を参照。
