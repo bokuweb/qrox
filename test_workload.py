@@ -84,6 +84,17 @@ class Rankings(unittest.TestCase):
             (path / "status").write_text("VmRSS: 15 kB\nVmHWM:  27 kB\n")
             self.assertEqual(peak_rss_kib(1, Path(root)), 27)
 
+    def test_screened_head(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for mode in ("head-half", "screen4", "screen6"):
+            opts = kernel_options(args, mode)
+            self.assertEqual(opts["QROX_GREEDY_HEAD"], "half")
+            self.assertEqual(opts["QROX_SKIP_LOGITS"], "0")
+            self.assertEqual(opts["QROX_Q8"], "test-output" if mode=="head-half" else "1")
+            self.assertIn("best=base", report([single("base", 1), single(mode, 10)]))
+        for mode in ("head-full", "qrox", "epyc4", "epyc6"):
+            self.assertEqual(kernel_options(args, mode)["QROX_GREEDY_HEAD"], "0")
+
     def test_kernel_combinations(self):
         args = SimpleNamespace(pack_copy=True, pack_mtp=False, dense_spec=True)
         for mode, flags in {"base":"00", "qrox":"00", "pack":"10", "dense":"01",

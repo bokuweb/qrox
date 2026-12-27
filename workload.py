@@ -76,7 +76,9 @@ def prefill_dual_enabled(packed8, env):
 
 
 EPYC_MTP = {"draft4": "all4", "draft6": "pack6", "gather4": "all4", "gather6": "pack6"}
-EPYC_MODES = {**EPYC_MTP, "krange4": "all4", "krange6": "pack6", "align4": "all4", "epyc4": "all4", "epyc6": "pack6",
+SCREENED = {"head-half", "screen4", "screen6"}
+HEAD_ONLY = {"head-full", "head-half"}
+EPYC_MODES = {**EPYC_MTP, "screen4": "all4", "screen6": "pack6", "krange4": "all4", "krange6": "pack6", "align4": "all4", "epyc4": "all4", "epyc6": "pack6",
               "hot4": "all4", "hot6": "pack6", "wide4": "all4", "wide6": "pack6",
               "cluster4": "all4", "cluster6": "pack6",
               "share4": "all4", "share6": "pack6", "teams4": "all4", "teams6": "pack6",
@@ -84,6 +86,10 @@ EPYC_MODES = {**EPYC_MTP, "krange4": "all4", "krange6": "pack6", "align4": "all4
 
 
 def kernel_options(args, mode):
+    if mode in HEAD_ONLY:
+        options = kernel_options(args, "qrox")
+        options.update(QROX_Q8="test-output", QROX_GREEDY_HEAD="half" if mode in SCREENED else "0")
+        return options
     if mode in EPYC_MODES:
         # Same Expert settings as profile-combined.sh, plus packed dense projections.
         options = kernel_options(args, EPYC_MODES[mode])
@@ -97,6 +103,8 @@ def kernel_options(args, mode):
                        QROX_Q8="1", QROX_SKIP_LOGITS="0", QROX_Q8_PAIR="0",
                        QROX_CONTIGUOUS="1", QROX_Q8_DECODE_BLOCKS="1", QROX_Q8_SIX_DUAL="1",
                        QROX_Q8_PREFILL_DUAL="packed")
+        if mode in SCREENED:
+            options["QROX_GREEDY_HEAD"] = "half"
         if mode in ("krange4", "krange6"):
             options["QROX_Q8_BATCH_QUANT"] = "k6"
         if mode in ("cluster4", "cluster6"):
@@ -130,7 +138,7 @@ def kernel_options(args, mode):
     add_body = getattr(args, "with_body", False) and use_pack
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
     bf16 = mode != "base" and getattr(args, "bf16", False)
-    return dict(QROX_BF16=str(int(bf16)),
+    return dict(QROX_GREEDY_HEAD="0", QROX_BF16=str(int(bf16)),
                 QROX_PLE_REUSE=str(int(bf16 and getattr(args, "ple_reuse", False))),
                 QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
                 QROX_EXPERT_WIDTH=str(getattr(args, "expert_width", 4) if use_pack else 4),
@@ -270,6 +278,10 @@ def measure(args, mode, jobs, log):
             raise RuntimeError("Expected at least 22 Qwen4 BF16 projections, see " + log.name)
         if mode == "replay" and b"QROX_COPY_REPLAY 4\n" not in startup:
             raise RuntimeError("Missing recurrent replay buffer, see " + log.name)
+        if mode in SCREENED or mode in HEAD_ONLY:
+            if startup.count(b"QROX_PACKED_Q8 output.weight") != 1:
+                raise RuntimeError("Missing packed Qwen4 output head")
+            packed8 = startup.count(b"QROX_PACKED_Q8 ")
         if env["QROX_Q8"] == "1":
             packed8 = startup.count(b"QROX_PACKED_Q8 ")
             if env["QROX_SKIP_LOGITS"] == "1" and b"QROX_PACKED_Q8 output.weight" in startup:
@@ -497,6 +509,11 @@ def select(results):
         if not grouped:
             continue
         compare_modes(grouped, parallel)
+        for mode in SCREENED.intersection(grouped):
+            print(f"{mode} uses approximate greedy logits. Excluded from ranking.")
+            del grouped[mode]
+        if not grouped:
+            continue
         if any(r.get("alternate_weights") for rows in grouped.values() for r in rows):
             print("Experimental weight comparison only. Excluded from same-model speed ranking.")
             continue
@@ -530,7 +547,7 @@ def main():
     p.add_argument("--candidate-model", type=Path,
                    help="Experimental weights for non-base modes only. Requires base first.")
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=[*EPYC_MODES,*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=[*sorted(HEAD_ONLY),*EPYC_MODES,*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--probe-scores", action="store_true",
                    help="Compare greedy log probabilities with base, without speed ranking")
@@ -583,6 +600,9 @@ def main():
         p.error("--candidate-model requires an existing file and base followed by candidate modes")
     if args.probe_scores and (not args.single_only or args.modes[0] != "base"):
         p.error("--probe-scores requires --single-only and base first")
+    if (HEAD_ONLY | SCREENED).intersection(args.modes):
+        if args.low_memory or args.probe_scores or not args.single_only:
+            p.error("Head experiments require --single-only with repacking and no score probe")
     cases = json.loads(args.cases.read_text())
     batches = [] if args.six_only else [[{"prompt":cases["single"]}]]
     if not args.single_only:

@@ -1,0 +1,1 @@
+{"single":"<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nWrite a Rust function that merges overlapping intervals, then provide unit tests for boundary cases. Include the complete code.<|im_end|>\n<|im_start|>assistant\n<think></think>"}
