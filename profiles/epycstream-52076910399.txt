@@ -1,0 +1,7 @@
+https://github.com/bokuweb/qrox/actions/runs/52076910399
+ce73b10, python3 profile_epyc.py, 2 threads, synthetic Q8_0 weights
+Model name:                              AMD EPYC 9V74 80-Core Processor
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=72.969 packed_ms=64.803 1.126x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=237.947 packed_ms=91.420 2.603x
+Stream B=128 matrices=412 bytes=1860845568 runs=3 max_abs=0.000110626 base_ms=2070.845 packed_ms=705.872 2.934x
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=8212.546 packed_ms=2699.568 3.042x

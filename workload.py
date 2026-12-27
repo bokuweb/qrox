@@ -81,6 +81,7 @@ def kernel_options(args, mode):
         # Same Expert settings as profile-combined.sh, plus packed dense projections.
         options = kernel_options(args, EPYC_MODES[mode])
         options.update(QROX_EXPERT_WIDTH="auto", QROX_VECTOR_BIAS="1",
+                       QROX_IQ_OFFSET=options["QROX_IQ4"],
                        QROX_PAIR_FACTORS="1", QROX_Q6_FACTORS="1", QROX_FOLD_SUMS="1",
                        QROX_JOIN_SCALES="1", QROX_PAIR_LOOK="1", QROX_GROUP_BIAS="1",
                        QROX_Q8="1", QROX_SKIP_LOGITS="0", QROX_Q8_PAIR="0",
@@ -303,6 +304,7 @@ def measure(args, mode, jobs, log):
                     reuse_rows=env.get("QROX_REUSE_ROWS","0"),
                     direct_decode=env.get("QROX_DIRECT_DECODE")=="1",
                     q6_factors=env.get("QROX_Q6_FACTORS")=="1",
+                    iq_offset_requested=bool(packediq) and env.get("QROX_IQ_OFFSET")=="1",
                     group_bias_requested=bool(packed or packed4) and env.get("QROX_GROUP_BIAS")=="1"
                         and env.get("QROX_JOIN_SCALES")=="1" and env.get("QROX_FOLD_SUMS")=="1",
                     q5_down_prefetch_requested=bool(packed) and env.get("QROX_PAIR_LOOK")=="1"

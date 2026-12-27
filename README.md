@@ -1421,3 +1421,36 @@ for width in 4 auto; do
         PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes ./profile.sh 2 208
 done
 ```
+
+### EPYC 用の一括設定と標準 ggml との比較
+
+`epyc4` は UD-Q4_K_M、`epyc6` は UD-Q6_K 用。Linux AVX-512 VNNI 環境で Expert の自動幅、Q4_K と Q5_K の補正共有、短い Q5_K down の先読み、Q6_K の係数処理を組み合わせる。Q8_0 は出力層も再配置し、単独では 2 ブロック、6 列では先読み付き 32 行、それより長い入力では条件を満たす 16 列以上で 6 列連続の配置を使う。両モードは親の QROX_ 環境変数を引き継がない。全体のピークメモリ、速度、抽出精度は EPYC 実モデルで未測定。
+
+`epyc4` で使う `QROX_IQ_OFFSET=1` は再配置済み IQ4_XS の 7 列以上のグラフで、同じ Expert に集まった 3〜8 列に適用する。符号付き入力 x の上位ビットを反転し、VNNI で (x + 128) × q に −128 × q を加える。q は −127〜113 なので符号反転で溢れない。重みだけで決まる補正を列間で共有し、追加の重み領域は不要。単独と 6 列は従来のまま。
+
+[EPYC 9V45 での直接比較](profiles/iqoffset-52077022581.txt) では IQ4_XS の 128 列が 6566.1 → 5588.2 µs、512 列が 24662.5 → 20035.9 µs。両方とも従来の qrox と最大絶対差 0。512 列では依然として標準 ggml より遅い。無変更の Q5_K でも時間の変動があり、Expert 全体の改善幅には不確かさがある。[変更前の別試行](profiles/combined-52076561894.txt) も参照。
+
+以下は合成重み、2 スレッドでの標準 ggml 時間 ÷ qrox 時間。各列は個別の測定で、推論全体の倍率には換算できない。
+
+| 入力列数 | [Q4 Expert](profiles/iqoffset-52077022581.txt) | [Q6 Expert](profiles/iqoffset-52077022581.txt) | [Q8_0 行列](profiles/epycstream-52076910399.txt) |
+|---:|---:|---:|---:|
+| 1 | 1.525× | 1.480× | 1.126× |
+| 6 | 1.543× | 1.338× | 2.603× |
+| 128 | 1.569× | 1.586× | 2.934× |
+| 512 | 1.040× | 1.135× | 3.042× |
+
+Expert は EPYC 9V45 で 40 層のテンソル数により加重。1、6 列はランダム経路、128、512 列は Q4 の合成台帳で記録した経路を両モデルに使用。Q8_0 は EPYC 9V74 で 1、6 列が 413 行列、128、512 列は出力層を除く 412 行列。標準との最大絶対差はそれぞれ 0.0000152588 と 0.00012207。
+
+```sh
+./build.sh --verify-only
+./profile-combined.sh 2 208
+QROX_COMPARE_IQ=1 QROX_EXPERT_WIDTH=auto PROFILE_PREFILL=1 \
+  PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes ./profile.sh 2 208
+python3 profile_epyc.py
+
+# 実モデル用。Q4 と Q6 の先頭分割ファイルをそれぞれ指定する
+./build.sh
+python3 smoke_cases.py >build/synthetic.json
+python3 workload.py "$Q4_MODEL" build/synthetic.json --modes base epyc4 --out build/epyc4
+python3 workload.py "$Q6_MODEL" build/synthetic.json --modes base epyc6 --out build/epyc6
+```
