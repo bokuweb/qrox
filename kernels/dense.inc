@@ -141,19 +141,24 @@ class qrox_dense final : public tensor_traits_base {
 #endif
     }
 #if QROX_VNNI
-    // Interleave independent 32-element K blocks without changing FMA order.
+    // Load four independent K blocks in address order and preserve FMA order.
     template<int B> static void project_four(const Tile<B> *w,const Input *x,int nb,float *y) {
         __m512 sum=_mm512_setzero_ps();
         for(int i=0;i<nb;i+=4,w+=4/B) {
             __m512i acc[4];
-            for(int k=0;k<4;++k) acc[k]=_mm512_set1_epi32(x[i+k].correction);
             #if defined(__clang__)
             #pragma clang loop unroll(full)
             #elif defined(__GNUC__)
-            #pragma GCC unroll 8
+            #pragma GCC unroll 4
             #endif
-            for(int j=0;j<8;++j) {
-                for(int k=0;k<4;++k) {
+            for(int k=0;k<4;++k) {
+                acc[k]=_mm512_set1_epi32(x[i+k].correction);
+                #if defined(__clang__)
+                #pragma clang loop unroll(full)
+                #elif defined(__GNUC__)
+                #pragma GCC unroll 8
+                #endif
+                for(int j=0;j<8;++j) {
                     auto weights=_mm512_loadu_si512(w[k/B].qs[k%B][j]);
                     auto in=_mm512_set1_epi32(x[i+k].qs[j]);
                     acc[k]=_mm512_dpbusd_epi32(acc[k],weights,in);
