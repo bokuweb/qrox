@@ -250,6 +250,7 @@ def measure(args, mode, jobs, log):
                     expert_width=env["QROX_EXPERT_WIDTH"] if env["QROX_PACK"] == "1" else None,
                     q8_pair=env["QROX_Q8_PAIR"] == "1",
                     q8_verify_split=bool(packed8) and env.get("QROX_Q8_VERIFY_SPLIT")=="1",
+                    q8_prefill_dual=bool(packed8) and env.get("QROX_Q8_PREFILL_DUAL")=="1",
                     q8_verify_dual=bool(packed8) and env.get("QROX_Q8_VERIFY_DUAL")=="1"
                         and env.get("QROX_Q8_VERIFY_SPLIT")!="1",
                     q8_dual=env.get("QROX_Q8_DUAL","0") if packed8 and env.get("QROX_SPLIT")!="1" else "0",

@@ -297,6 +297,31 @@ class qrox_dense final : public tensor_traits_base {
         ggml_barrier(params->threadpool);
         // Avoid rereading each weight tile for the last two requests of a six-way batch.
         int offset=0;
+#if QROX_VNNI
+        // A 32 x 6 tile shares the input broadcasts across two 16-row tiles.
+        // Each task owns both output ranges. Leave incomplete columns to the
+        // original dispatch, including the independent row-tail work below.
+        static const bool prefill_dual=[] {
+            const char *v=std::getenv("QROX_Q8_PREFILL_DUAL");
+            return v && !std::strcmp(v,"1");
+        }();
+        if(prefill_dual && !panels && !packed_cols && width==8 && n>=16 && tiles%2==0) {
+            const int blocks=n/6;
+            const int tasks=tiles/2*blocks;
+            auto run=[&](const auto *weights,int count) {
+                for(int task=int(int64_t(tasks)*ith/nth);task<int(int64_t(tasks)*(ith+1)/nth);++task) {
+                    const int r=2*(task/blocks), col=6*(task%blocks);
+                    const auto *a=weights+r*count;
+                    auto *y=(float*)op->data+size_t(col)*rows+16*r;
+                    project_two<6>(a,a+count,q+col*nb,nb,y,y+16,rows);
+                }
+            };
+            if(paired()) run((const Tile<2>*)w->data,nb/2);
+            else run((const Tile<1>*)w->data,nb);
+            offset=6*blocks;
+            if(offset==n && !tail) return true;
+        }
+#endif
         if(panels && width==8 && n>=16 && nb>16) {
             auto *dst=(float*)op->data;
             if(paired()) prefill((const Tile<2>*)w->data,q,nb,dst,rows,n,tiles,ith,nth);
