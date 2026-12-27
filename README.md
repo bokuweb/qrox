@@ -2754,3 +2754,39 @@ gh workflow run prefill-dual.yml -f quad256=true -f long_prompt=true -f epyc_onl
 Rust の余分な検証行は17から10に減った。Python はどちらも2行で、下限を上げる利点は確認できなかった。候補作成とキャッシュ処理の合計は Rust の mtp4 で約0.94秒、下限追加で約1.01秒。呼び出し回数が半減しても、本体の処理行数と候補作成の負荷が残る。各1回なので速度差の再現性は未確認。
 
 `python3 mtp_profile.py build/code-ctxcode/mtp4-0-1.log --generated 128 --confidence --timing` の deep_min 表は、同じラウンドを仮定して省ける行と失う採用数を試算する。実行時にはラウンドの開始位置も変わるため、候補の絞り込みに使い、速度は再実行で確認する。
+
+### コード生成で本体の出力語彙を絞る実験
+
+`code128` は Qwen4 の本体の出力層を 248,320 行から 131,072 行に絞る。単独の貪欲生成専用。MTP と併用せず、速度ランキングから除外する。全語彙の首位を落とす可能性があり、通常設定は変更していない。
+
+- ID 0〜8191、終了トークン、入力の末尾 2,048 トークンを優先し、残りを ctxcode と同じ順で埋める。先頭 61,440 ID を優先して計 65,536 行に絞った試作では Rust、Python とも通常生成と出力が変わった。
+- Q8_0 のまま対象行を起動時に複製し、選択外の logit は負の無限大にする。追加領域は重み 272 MiB と索引 512 KiB。出力層の重みの論理読み出しは 540,344,320 → 285,212,672 バイト。1 トークンで約 3.19 GB 読むと仮定すると、全体の削減は約 8%。実際の DRAM 転送量は未計測。
+- `workload.py` は入力から一時ファイルを作り、サーバー起動時に読み込ませる。プロンプトごとにサーバーを起動し、対象グラフが組まれたことをログで検査する。起動と重み複製の時間は生成速度に含めない。
+
+```sh
+for first in base code128; do
+  if [ "$first" = base ]; then
+    second=code128
+    set -- code python-code
+  else
+    second=base
+    set -- python-code code
+  fi
+  for task in "$@"; do
+    python3 workload.py "$MODEL" "profiles/m1-qwen4/$task.json" --threads 6 --ctx 1024 \
+      --limit 128 --single-only --low-memory --modes "$first" "$second" --runs 1 \
+      --out "build/$task-$first-first"
+  done
+done
+```
+
+[M1 Pro 32 GiB、UD-Q4_K_M、各128トークンの結果](profiles/m1-qwen4/code128.jsonl)。base は固定版の未改変 llama.cpp。表は入力処理を除いた tok/s。
+
+| 入力 | 実行順 | base | code128 |
+|---|---|---:|---:|
+| Rust | base → code128 | 9.76 | 8.72 |
+| Rust | code128 → base | 9.77 | 8.04 |
+| Python | base → code128 | 9.88 | 9.87 |
+| Python | code128 → base | 9.90 | 10.35 |
+
+各入力の4試行で出力 ID の SHA-256 は一致。Rust 初回の code128 は検証用ビルドと一部重なった。順序を逆にして単独で測っても Rust は遅く、Python は改善が片方だけだった。2入力以外の出力一致、EPYC での速度は未確認。

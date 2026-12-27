@@ -133,6 +133,12 @@ class Rankings(unittest.TestCase):
             (path / "status").write_text("VmRSS: 15 kB\nVmHWM:  27 kB\n")
             self.assertEqual(peak_rss_kib(1, Path(root)), 27)
 
+    def test_target_shortlist_is_opt_in_and_unranked(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for mode in ("base", "qrox", "mtp4", "code128"):
+            self.assertEqual(kernel_options(args, mode)["QROX_TARGET_CODE"], str(int(mode == "code128")))
+        self.assertIn("best=base", report([single("base", 1), single("code128", 10)]))
+
     def test_screened_head(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         for mode in ("head-half", "screen4", "screen6"):

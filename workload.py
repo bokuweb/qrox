@@ -176,7 +176,8 @@ def kernel_options(args, mode):
     add_body = getattr(args, "with_body", False) and use_pack
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
     bf16 = mode != "base" and getattr(args, "bf16", False)
-    return dict(QROX_DECODE_MASS=str(100 if mode == "base" else getattr(args, "decode_mass", 100)),
+    return dict(QROX_TARGET_CODE=str(int(mode == "code128")),
+                QROX_DECODE_MASS=str(100 if mode == "base" else getattr(args, "decode_mass", 100)),
                 QROX_SKIP_BLOCKS="" if mode == "base" else (getattr(args, "skip_blocks", None) or ""),
                 QROX_PROMPT_SKIP_FFN="" if mode == "base" else (getattr(args, "prompt_skip_ffn", None) or ""),
                 QROX_HISTORY_MASS=str(0 if mode == "base" else getattr(args, "history_mass", 0)),
@@ -287,7 +288,7 @@ def measure(args, mode, jobs, log):
         env.setdefault("QROX_MTP_TRACE", "1")
     prompt_file = None
     try:
-        if vocab in ("ctx8", "ctx16", "ctxja", "ctxcode"):
+        if mode == "code128" or vocab in ("ctx8", "ctx16", "ctxja", "ctxcode"):
             prompt_file = tempfile.NamedTemporaryFile()
             prompt_file.write(prompt_bytes(jobs))
             prompt_file.flush()
@@ -352,6 +353,8 @@ def measure(args, mode, jobs, log):
             prompt_file.close()
             if startup.count(b"QROX_MTP_CONTEXT ") != 1:
                 raise RuntimeError("Missing MTP prompt shortlist")
+        if mode == "code128" and b"QROX_TARGET_CODE_GRAPH 131072" not in startup:
+            raise RuntimeError("Missing target shortlist")
         extra = head_bytes(head, vocab) if head else 0
         if head and startup.count(f"QROX_MTP_HEAD_READY {head} {extra}\n".encode()) != 1:
             raise RuntimeError("Expected one compact MTP output tensor, see " + log.name)
@@ -457,6 +460,7 @@ def measure(args, mode, jobs, log):
                     accepted_ratio=accepted/draft if draft else None, timings=rows, command=cmd,
                     native6_gate=env["QROX_NATIVE6_GATE"], native6_tensors=native6,
                     native4=env["QROX_NATIVE4"], native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
+                    target_extra_bytes=131072*(2048//32*34 + 4) if mode == "code128" else 0,
                     mtp_vocab_mode=vocab, mtp_head_mode=head, mtp_head_extra_bytes=extra,
                     mtp_index_bytes=4*INDEXED_ROWS.get(vocab, 0),
                     mtp_min=mtp_min if "draft-mtp" in spec else None,
@@ -681,7 +685,7 @@ def select(results):
             elif any(r.get("prompt_history") or r.get("prompt_shared") or r.get("prompt_plan") or r.get("prompt_experts", 8) < 8 for r in rows):
                 print(f"{mode} uses approximate prompt routing. Excluded from ranking.")
                 del grouped[mode]
-        for mode in SCREENED.intersection(grouped):
+        for mode in (SCREENED | {"code128"}).intersection(grouped):
             print(f"{mode} uses approximate greedy logits. Excluded from ranking.")
             del grouped[mode]
         if not grouped:
@@ -719,7 +723,7 @@ def main():
     p.add_argument("--candidate-model", type=Path,
                    help="Experimental weights for non-base modes only. Requires base first.")
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=[*sorted(HEAD_ONLY),*EPYC_MODES,*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","hint16","hint48","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=["code128",*sorted(HEAD_ONLY),*EPYC_MODES,*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","hint16","hint48","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--probe-scores", action="store_true",
                    help="Compare greedy log probabilities with base, without speed ranking")
@@ -832,6 +836,8 @@ def main():
         p.error("--candidate-model requires an existing file and base followed by candidate modes")
     if args.probe_scores and (not args.single_only or args.modes[0] != "base"):
         p.error("--probe-scores requires --single-only and base first")
+    if "code128" in args.modes and (args.probe_scores or not args.single_only):
+        p.error("code128 requires --single-only and no score probe")
     if (HEAD_ONLY | SCREENED).intersection(args.modes):
         if args.low_memory or args.probe_scores or not args.single_only:
             p.error("Head experiments require --single-only with repacking and no score probe")

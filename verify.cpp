@@ -108,6 +108,26 @@ static void routing() {
     if (std::memcmp(out, even, sizeof(out))) std::abort();
 }
 
+static void code128_shortlist() {
+    constexpr int total = 248320;
+    std::vector<int32_t> ids(131072);
+    const std::string ascii = "Iterator", non_ascii = "言語";
+    std::vector<int32_t> reserved;
+    for (int i = total - 2050; i < total; ++i) reserved.push_back(i);
+    qrox_select_tokens(ids.data(), ids.size(), total, 8192,
+        [&](int32_t id) -> const std::string & { return id % 2 ? ascii : non_ascii; },
+        reserved, qrox_priority::code);
+    // All low IDs, ASCII pieces and reserved IDs fit, including the last vocabulary entry.
+    if (!std::is_sorted(ids.begin(), ids.end()) ||
+        std::adjacent_find(ids.begin(), ids.end()) != ids.end() ||
+        ids.front() != 0 || ids.back() != total - 1) std::abort();
+    for (int i = 0; i < total; ++i) {
+        if ((i < 8192 || i % 2 || i >= total - 2050) &&
+            !std::binary_search(ids.begin(), ids.end(), i)) std::abort();
+    }
+    puts("PASS code128 shortlist");
+}
+
 static void shortlist(int columns, int threads) {
     auto * ctx = ggml_init({8ULL << 20, nullptr, false});
     const std::vector<std::string> pieces = {"a", "b", "c", "言語", "漢", "で", "字", "カナ", "。", "\xe3"};
@@ -291,6 +311,7 @@ int main(int argc, char **argv) {
     int threads=argc==2 ? std::atoi(argv[1]) : 7;
     if(argc>2 || threads<1 || threads>256) return 2;
     ggml_cpu_init();
+    code128_shortlist();
     for (int columns : {1, 6}) shortlist(columns, threads);
 #ifdef QROX_FUSION
     fusion(1); fusion(6);
