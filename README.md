@@ -2790,3 +2790,28 @@ done
 | Python | code128 → base | 9.90 | 10.35 |
 
 各入力の4試行で出力 ID の SHA-256 は一致。Rust 初回の code128 は検証用ビルドと一部重なった。順序を逆にして単独で測っても Rust は遅く、Python は改善が片方だけだった。2入力以外の出力一致、EPYC での速度は未確認。
+
+### 未選択の Expert の入力を省く実験
+
+`--active-rows` は 16 トークン以上の入力で、未選択のスロットの出力を複数スレッドでゼロにし、down 投影用の Q8_K 量子化を省く。通常配置では入力を行ごとに分担する。Expert の選択自体は変更しない。既定は無効。
+
+[実モデルの記録](profiles/m1-qwen4/active-rows.jsonl)。M1 Pro 32 GB、UD-Q4_K_M、合成台帳 6 件、全文 5,041 トークン、生成 297 トークン。順番に各 1 回。入力の Expert と Q8 は履歴による選択を実行したグラフで集計。読込量は初期化グラフを除く。
+
+| active-rows | 入力の Expert 秒 | 入力の Q8 秒 | 読込 GB | 完了秒 | 正解 | llama.cpp と出力一致 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 無 | 30.89 | 25.25 | 9.09 | 86.46 | 30/30 | 6/6 |
+| 有 | 34.98 | 25.57 | 10.84 | 89.54 | 30/30 | 6/6 |
+
+```sh
+QROX_TRACE=types python3 workload.py "$model" build/key-source.json --hint-schema ledger-hint.json \
+  --threads 6 --ctx 2048 --limit 128 --six-only --low-memory --modes hint48 --runs 1 \
+  --ple-cache --trace-io --joint-six --no-checkpoints --qsa-all \
+  --prompt-history 1 --history-mass 50 --active-rows --out build/active-ple
+python3 trace.py --shared-routes build/active-ple/hint48-0-6.log
+```
+
+対照は `--active-rows` を外し出力先を変更する。両方とも近似的な履歴ルーティングを使っている。抽出対象の台帳から作った候補をモデルで検証する設定で、一般の生成速度には換算できない。
+
+[合成重みでの演算時間](profiles/m1-qwen4/active-rows.csv)。通常配置、同じ CPU 6 スレッドで `PROFILE_MASK_HALF=1 PROFILE_Q6=1 PROFILE_PREFILL=1 PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes QROX_ACTIVE_ROWS=0 build/profile-active 6 144` を使用。profile-active は profile.cpp を qrox のライブラリにリンクしたもの。8 枠中後半 4 枠を無効にし、無・有・有・無の順で各 2 回ウォームアップ後に 9 回測定。各形式の中央値の和で比較すると down は 128 トークンで 1.099 倍、512 で 1.070 倍。gate/up はそれぞれ 1.033 倍、0.974 倍。12 条件すべてでチェックサム一致。実モデル全体では改善を確認できなかった。
+
+別途 `verify.cpp` の hot 条件、7 スレッド、256 トークンで通常配置と再配置（test-scalar）を検証。IQ4_XS、Q4_K、Q5_K、Q6_K を含む各配置 50,331,648 バイトが有効化前後で一致。AVX-512 での測定は含まない。

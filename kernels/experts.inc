@@ -192,6 +192,12 @@ class qrox_traits final : public tensor_traits_base {
             return v && !std::strcmp(v,"1");
         }();
         const bool sparse=sparse_routes(ids) && !direct && !cluster_six && !tiled && !dynamic_rows(op);
+        static const bool active_enabled=[] {
+            const char *v=std::getenv("QROX_ACTIVE_ROWS");
+            return v && !std::strcmp(v,"1");
+        }();
+        const bool active_rows=active_enabled && !sparse && ids->ne[1]>=16 && used==8 &&
+                               (streams==1 || streams==used) && nth>1;
         if(sparse && ith==0) {
             // Sort by Expert then slot, preserving the dense scatter's order.
             int count=0, active=0;
@@ -213,8 +219,8 @@ class qrox_traits final : public tensor_traits_base {
             memset(start,0,257*sizeof(int32_t));
             for(int s=0;s<ggml_nelements(ids);++s) {
                 int e=expert(s);
-                if(e<0) memset(output(s),0,rows*sizeof(float));
-                else ++start[e+1];
+                if(e>=0) ++start[e+1];
+                else if(!active_rows) memset(output(s),0,rows*sizeof(float));
             }
             int next[256];
             for(int e=0;e<256;++e) {
@@ -250,7 +256,15 @@ class qrox_traits final : public tensor_traits_base {
 #endif
         auto quant=ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
         if(!direct) {
+            if(active_rows && streams==1) {
+                for(int s=ith;s<ggml_nelements(ids);s+=nth)
+                    if(expert(s)<0) memset(output(s),0,rows*sizeof(float));
+            }
             for(int i=ith;i<ggml_nrows(x);i+=nth) {
+                if(active_rows && streams==used && expert(i)<0) {
+                    memset(output(i),0,rows*sizeof(float));
+                    continue;
+                }
                 quant((float*)((char*)x->data+(i/streams)*x->nb[2]+(i%streams)*x->nb[1]),q+i*nb,k);
 #if QROX_VNNI
                 if(biased) for(int j=0;j<nb;++j) qrox::bias_iq_input(q[i*nb+j]);

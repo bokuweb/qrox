@@ -192,6 +192,7 @@ def kernel_options(args, mode):
                 QROX_HC_ROWS=str(int(mode != "base" and getattr(args, "hc_rows", False))),
                 QROX_QSA_ALL=str(int(mode != "base" and getattr(args, "qsa_all", False))),
                 QROX_PLE_REUSE=str(int(mode != "base" and (getattr(args, "ple_reuse", False) or getattr(args, "ple_cache", False)))),
+                QROX_ACTIVE_ROWS=str(int(mode != "base" and getattr(args, "active_rows", False))),
                 QROX_PLE_CACHE=str(int(mode != "base" and not bf16 and getattr(args, "ple_cache", False))),
                 QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
                 QROX_EXPERT_WIDTH=str(getattr(args, "expert_width", 4) if use_pack else 4),
@@ -510,6 +511,7 @@ def measure(args, mode, jobs, log):
                     reuse_q8=env["QROX_REUSE_Q8"] == "1",
                     hc_rows=env["QROX_HC_ROWS"] == "1",
                     qsa_all=env["QROX_QSA_ALL"] == "1",
+                    active_rows=env["QROX_ACTIVE_ROWS"] == "1",
                     ple_cache=env["QROX_PLE_CACHE"] == "1",
                     ple_reuse=env["QROX_PLE_REUSE"] == "1",
                     packed_bf16=packed_bf16, packed_tensors=packed_bf16+packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
@@ -741,6 +743,7 @@ def main():
     p.add_argument("--reuse-q8", action="store_true", help="Compact identical F32 input rows for native Q8_0 prefill")
     p.add_argument("--hc-rows", action="store_true", help="Balance HC RMS rows and vectorize identity residual updates")
     p.add_argument("--qsa-all", action="store_true", help="Skip QSA query scoring when all visible pools fit in top-k")
+    p.add_argument("--active-rows", action="store_true", help="Parallelize masked prompt output clearing and skip unused Expert down inputs")
     p.add_argument("--ple-cache", action="store_true", help="Cache native BF16 PLE projections across batches for one immutable model (implies --ple-reuse)")
     p.add_argument("--ple-reuse", action="store_true", help="Reuse identical BF16 PLE inputs in prefill")
     p.add_argument("--bf16", action="store_true", help="Repack BF16 projections for non-base modes on AVX-512 BF16")

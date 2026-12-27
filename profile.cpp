@@ -53,6 +53,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
     }
     ggml_backend_buffer_t buf=nullptr;
     if(pack_type(type) && getenv("PROFILE_PACK")) buf=install_pack(ctx,w);
+    const bool masked=getenv("PROFILE_MASK_HALF")!=nullptr;
     const bool wide=getenv("PROFILE_PREFILL")!=nullptr;
     for (int b : {1,6,128,512}) {
         if(getenv("PROFILE_DECODE") && b>6) continue;
@@ -112,6 +113,10 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
             } else for (int t=0;t<b;++t) {
                 std::shuffle(order.begin(),order.end(),rng);
                 std::copy_n(order.begin(),8,(int32_t*)ids->data+8*t);
+            }
+            if(masked && b>=128) {
+                for(int t=0;t<b;++t)
+                    std::fill_n((int32_t*)ids->data+t*used+used/2,used/2,-1);
             }
             using clock=std::chrono::steady_clock;
             auto start=clock::now();

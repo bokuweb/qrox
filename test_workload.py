@@ -322,6 +322,14 @@ class Rankings(unittest.TestCase):
         self.assertEqual(kernel_options(args, "qrox")["QROX_REUSE_Q8"], "1")
         self.assertEqual(kernel_options(args, "base")["QROX_REUSE_Q8"], "0")
 
+    def test_active_rows_requires_opt_in_and_excludes_base(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for mode in ("base", "hint48", "epyc4"):
+            self.assertEqual(kernel_options(args, mode)["QROX_ACTIVE_ROWS"], "0")
+        args.active_rows = True
+        for mode in ("base", "hint48", "epyc4"):
+            self.assertEqual(kernel_options(args, mode)["QROX_ACTIVE_ROWS"], str(int(mode != "base")))
+
     def test_ple_cache_needs_native_and_implies_reuse(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, ple_cache=True)
         for mode, enabled in (("base","0"), ("qrox","1"), ("epyc4","1")):
