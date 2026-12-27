@@ -25,6 +25,8 @@ if [[ $compare == 1 ]]; then
         else
             echo "base = single row, qrox = paired Q6 tiles"
         fi
+    elif [[ ${QROX_COMPARE_MINS:-0} == 1 ]]; then
+        echo "base = wide with i32 minima, qrox = paired VNNI minima"
     elif [[ ${QROX_COMPARE_MIN:-0} == 1 ]]; then
         echo "base = wide 32, qrox = wide 16"
     elif [[ ${QROX_COMPARE_WIDE:-0} == 1 ]]; then
@@ -84,6 +86,9 @@ for v in base qrox qrox base; do
             if [[ $v == qrox ]]; then export QROX_TILE_VNNI=1; fi
         elif [[ $v == qrox ]]; then export QROX_TILE_PAIR6=1
         else export QROX_TILE_PAIR6=0; fi
+    elif [[ ${QROX_COMPARE_MINS:-0} == 1 ]]; then
+        export PROFILE_PACK=1 QROX_EXPERT_WIDTH=wide QROX_TILE_MINS=0
+        if [[ $v == qrox ]]; then export QROX_TILE_MINS=1; fi
     elif [[ ${QROX_COMPARE_MIN:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_EXPERT_WIDTH=wide QROX_TILE_MIN=32
         if [[ $v == qrox ]]; then export QROX_TILE_MIN=16; fi

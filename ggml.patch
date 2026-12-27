@@ -870,8 +870,51 @@ index fc6715c..bbdff63 100644
  ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void);
  
  template <int K> constexpr int QK_0() {
+diff --git a/ggml/src/ggml-cpu/tiled/tiled-kernel.cpp b/ggml/src/ggml-cpu/tiled/tiled-kernel.cpp
+index 5bf6dc7..75fa330 100644
+--- a/ggml/src/ggml-cpu/tiled/tiled-kernel.cpp
++++ b/ggml/src/ggml-cpu/tiled/tiled-kernel.cpp
+@@ -90,7 +90,7 @@ static void tiled_run_microtile_scalar(const tiled_tile_src0 & src0, const tiled
+ // Register pressure: the band pass holds acc16 + s1_acc = 16 zmm for the
+ // 8-row band (s2_acc has no dpbusd dependency, so it is computed after the
+ // band pass and adds no register pressure);
+-template <int SUBBLK, bool HAS_MIN, int BIAS, int NK>
++template <int SUBBLK, bool HAS_MIN, int BIAS, int NK, bool PAIRED_MIN = false>
+ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
+                                           int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
+     constexpr int NB = TILED_TILE_K / SUBBLK;
+@@ -172,7 +172,16 @@ static void tiled_run_micro_vnni_8x16(const tiled_tile_src0 & src0, const tiled_
+ 
+     // s2_acc += mins*bsums; independent of the dpbusd results, so it runs here instead of in the
+     // band pass: the band pass keeps the register budget for the 8-row band
+-    if constexpr (HAS_MIN) {
++    if constexpr (PAIRED_MIN) {
++        static_assert(SUBBLK == 32 && NK == 1 && HAS_MIN && BIAS == 0);
++        for (int s = 0; s < NB / 2; ++s) {
++            const __m512i sums = _mm512_load_si512(&bsums[s * bs_stride + j0]);
++            for (int t = 0; t < NUM_ROWS; ++t) {
++                const int pair = src0.mins[(i0 + t) * nb_stride + s];
++                s2_acc[t] = _mm512_dpwssd_epi32(s2_acc[t], sums, _mm512_set1_epi32(pair));
++            }
++        }
++    } else if constexpr (HAS_MIN) {
+         for (int s = 0; s < NB; s++) {
+             __m512i bsums32 = _mm512_load_si512((const __m512i *) &bsums[(bs_off + s * NS) * bs_stride + j0]);
+             for (int u = 1; u < NS; u++) {
+@@ -208,6 +217,11 @@ static void tiled_run_microtile_vnni(const tiled_tile_src0 & src0, const tiled_t
+     tiled_run_micro_vnni_8x16<SUBBLK, HAS_MIN, BIAS, NK>(src0, src1, i0 + 8,  j0, num_k, slab, buf, buf_stride);
+ }
+ 
++void qrox_min_tile(const tiled_tile_src0 & a, const tiled_tile_src1 & b, int i, int j, float * buf) {
++    tiled_run_micro_vnni_8x16<32, true, 0, 1, true>(a, b, i,     j, 1, 0, buf, TILED_TILE_ROWS);
++    tiled_run_micro_vnni_8x16<32, true, 0, 1, true>(a, b, i + 8, j, 1, 0, buf, TILED_TILE_ROWS);
++}
++
+ #endif // __AVX512VNNI__ && __AVX512VL__
+ 
+ #if defined(__AVX2__)
 diff --git a/ggml/src/ggml-cpu/tiled/tiled.cpp b/ggml/src/ggml-cpu/tiled/tiled.cpp
-index 16465ac..1a6a5d1 100644
+index 16465ac..7c138ab 100644
 --- a/ggml/src/ggml-cpu/tiled/tiled.cpp
 +++ b/ggml/src/ggml-cpu/tiled/tiled.cpp
 @@ -720,6 +720,7 @@ static void tiled_store_window(const float * buf, int n_src0, int n_src1, int bu
@@ -929,18 +972,38 @@ index 16465ac..1a6a5d1 100644
                  float * buf = ws->acc + (ir0 - r) * TILED_TILE_ROWS;
                  for (int slab = 0; slab < num_k; slab++) {
                      tiled_run_microtile<SUBBLK, HAS_MIN, BIAS, ACTBIAS>(ws->src0, ws->src1, 0, 0, num_k, slab, buf, TILED_TILE_ROWS);
-@@ -816,8 +831,8 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
+@@ -816,8 +831,28 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
          // standard per-slab path: K is stepped in 256-element slabs
          for (int64_t ib = 0; ib < ne00; ib += TILED_TILE_K) {
              const int kblk = (int) (ib / TILED_TILE_K);
 -            tiled_unpack_src0((const B *) (src0_cur + r * src0->nb[1] + kblk * src0_bs), src0_stride, n_src0, &ws->src0, 1);
 -            tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
++#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
++            if constexpr (std::is_same_v<B, qrox::Pair4> || std::is_same_v<B, qrox::Pair>) {
++                static const bool paired = [] {
++                    const char * v = getenv("QROX_TILE_MINS");
++                    return v && !strcmp(v, "1");
++                }();
++                if (paired) {
++                    qrox_unpack_pairs<B, true>((const B *) (src0_cur + r * src0->nb[1] + kblk * slab_bytes),
++                                               src0_stride, n_src0, &ws->src0, 1);
++                    tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kblk, 1);
++                    for (int j = 0; j < nrows; j += TILED_MICRO) {
++                        tiled_repack_src1(&ws->src1, j, 1, false);
++                        qrox_pair_bsums(&ws->src1, j);
++                        for (int i = 0; i < n_src0; i += TILED_MICRO)
++                            qrox_min_tile(ws->src0, ws->src1, i, j, ws->acc);
++                    }
++                    continue;
++                }
++            }
++#endif
 +            tiled_unpack_src0((const B *) (src0_cur + r * src0->nb[1] + kblk * slab_bytes), src0_stride, n_src0, &ws->src0, 1);
 +            if (repack_weights) tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
              tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kblk, 1);
              // 16x16 microtiles sweeping the window; repack each src1 band just-in-time
              // (j0-outer) so only the bands actually used are repacked and each is L1-hot
-@@ -845,7 +860,7 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
+@@ -845,7 +880,7 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
          int64_t                            cur_a,
          int64_t                            cne1,
          const int32_t *                    expert_rows,
@@ -949,7 +1012,7 @@ index 16465ac..1a6a5d1 100644
  
      const struct ggml_tensor * src0 = dst->src[0];
      const struct ggml_tensor * src1 = dst->src[1];
-@@ -866,10 +881,21 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
+@@ -866,10 +901,21 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
      tiled_ws * ws = (tiled_ws *) (scratch + (size_t) ith * ggml_tiled_ws_size());
  
      // groups of TILED_MMID_GROUP rows; rounded up, the window tail is clamped in the gemm
@@ -974,7 +1037,7 @@ index 16465ac..1a6a5d1 100644
  
      // no rows for this thread; nothing to do
      if (g0 >= g1) {
-@@ -888,10 +914,10 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
+@@ -888,10 +934,10 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
              rows[i] = (const block_q8_K *) ((const char *) wdata + (i11 + i12 * ne11) * nbw1);
          }
  
@@ -988,7 +1051,7 @@ index 16465ac..1a6a5d1 100644
          }
      }
  }
-@@ -1247,3 +1273,18 @@ bool ggml_compute_forward_mul_mat_id_tiled(
+@@ -1247,3 +1293,18 @@ bool ggml_compute_forward_mul_mat_id_tiled(
      }
      return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, scratch);
  }

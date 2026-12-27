@@ -5,7 +5,7 @@
 
 // A pair spans two output rows. The MMID driver advances in units of
 // sizeof(PairBlock) along K, and passes the original blocks-per-row stride.
-template<class PairBlock>
+template<class PairBlock, bool paired_min=false>
 static void qrox_unpack_pairs(const PairBlock *pairs, int64_t stride, int rows,
                               tiled_tile_src0 *tile, int slabs) {
     static constexpr uint8_t lut[16]={1,24,45,63,79,93,106,118,129,141,153,166,181,197,217,241};
@@ -35,7 +35,10 @@ static void qrox_unpack_pairs(const PairBlock *pairs, int64_t stride, int rows,
                 auto m=l?_mm256_extracti128_si256(meta,1):_mm256_castsi256_si128(meta);
                 int idx=off+l*slabs*8;
                 _mm256_storeu_si256((__m256i*)(tile->scales+idx),_mm256_cvtepu8_epi32(m));
-                _mm256_storeu_si256((__m256i*)(tile->mins+idx),_mm256_cvtepu8_epi32(_mm_srli_si128(m,8)));
+                if constexpr (paired_min)
+                    _mm_storeu_si128((__m128i*)(tile->mins+idx),_mm_cvtepu8_epi16(_mm_srli_si128(m,8)));
+                else
+                    _mm256_storeu_si256((__m256i*)(tile->mins+idx),_mm256_cvtepu8_epi32(_mm_srli_si128(m,8)));
             }
         }
         for(int j=0;j<4;++j) {
@@ -164,3 +167,22 @@ static void tiled_unpack_src0(const qrox::Pair6 *pairs, int64_t stride, int rows
         }
     }
 }
+
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512DQ__)
+void qrox_min_tile(const tiled_tile_src0 & a, const tiled_tile_src1 & b, int i, int j, float * buf);
+
+// Each sum covers 32 signed bytes and fits in i16. Compact forward in place
+// once per band, before reusing these four vectors for every weight row.
+static void qrox_pair_bsums(tiled_tile_src1 *tile, int j) {
+    for (int s=0; s<4; ++s) {
+        const int32_t *b=tile->bsums+4*s*TILED_TILE_ROWS+j;
+        auto pair=[b](int z) {
+            return _mm512_add_epi32(_mm512_load_si512(b+z*TILED_TILE_ROWS),
+                                    _mm512_load_si512(b+(z+1)*TILED_TILE_ROWS));
+        };
+        const auto packed=_mm512_or_si512(_mm512_and_si512(pair(0),_mm512_set1_epi32(0xffff)),
+                                           _mm512_slli_epi32(pair(2),16));
+        _mm512_store_si512(tile->bsums+s*TILED_TILE_ROWS+j,packed);
+    }
+}
+#endif
