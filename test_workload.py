@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from workload import mtp_head_mode, mtp_vocab_mode, last_prefill_ms, record_prefix, peak_rss_kib, kernel_options, drafting, score, select
+from workload import prefill_dual_enabled, mtp_head_mode, mtp_vocab_mode, last_prefill_ms, record_prefix, peak_rss_kib, kernel_options, drafting, score, select
 
 
 def single(mode, rate, digest="same"):
@@ -24,6 +24,17 @@ def report(rows):
 
 
 class Rankings(unittest.TestCase):
+    def test_prefill_dual_settings(self):
+        enabled = {"QROX_Q8_PREFILL_DUAL": "1"}
+        self.assertTrue(prefill_dual_enabled(412, enabled))
+        self.assertFalse(prefill_dual_enabled(0, enabled))
+        self.assertFalse(prefill_dual_enabled(412, {}))
+        for key, value in (("WIDTH", "4"), ("PANEL", "1"), ("INTERLEAVE", "1"),
+                           ("INTERLEAVE", "group")):
+            with self.subTest(key=key, value=value):
+                self.assertFalse(prefill_dual_enabled(412, {**enabled, "QROX_Q8_" + key: value}))
+
+
     def test_head_mode(self):
         for head in ("q4_0", "q5_0"):
             env = {"QROX_MTP_HEAD": head}

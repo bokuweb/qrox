@@ -1,0 +1,15 @@
+https://github.com/bokuweb/qrox/actions/runs/52047573693
+2c684b2, 2 threads, QROX_CONTIGUOUS=1, synthetic Q8_0, 7 threads for edge comparisons
+Model name:                              INTEL(R) XEON(R) PLATINUM 8573C
+Matched pair=0 contiguous=0
+Matched pair=0 contiguous=1
+Matched pair=1 contiguous=0
+Matched pair=1 contiguous=1
+PrefillDual=0
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=12480.610 packed_ms=2913.177 4.284x
+PrefillDual=1
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=12277.369 packed_ms=2387.482 5.142x
+PrefillDual=1
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=12249.160 packed_ms=2374.856 5.158x
+PrefillDual=0
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=12297.745 packed_ms=2872.859 4.281x

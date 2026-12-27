@@ -1,0 +1,15 @@
+https://github.com/bokuweb/qrox/actions/runs/52048464940
+c50f79f, 2 threads, QROX_CONTIGUOUS=1, synthetic Q8_0, 7 threads for edge comparisons
+Model name:                              AMD EPYC 9V74 80-Core Processor
+Matched pair=0 contiguous=0
+Matched pair=0 contiguous=1
+Matched pair=1 contiguous=0
+Matched pair=1 contiguous=1
+PrefillDual=0
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=8194.808 packed_ms=2874.638 2.851x
+PrefillDual=1
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=8265.549 packed_ms=2717.684 3.041x
+PrefillDual=1
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=8232.831 packed_ms=2721.512 3.025x
+PrefillDual=0
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=8200.515 packed_ms=2868.811 2.859x
