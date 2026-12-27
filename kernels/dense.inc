@@ -45,7 +45,7 @@ class qrox_dense final : public tensor_traits_base {
     static bool row_mode() {
         static const bool enabled=[] {
             auto *mode=std::getenv("QROX_GREEDY_HEAD");
-            return mode && (!std::strcmp(mode,"signrows") || !std::strcmp(mode,"rows-full"));
+            return mode && (!std::strcmp(mode,"signrows") || !std::strcmp(mode,"verify-signrows") || !std::strcmp(mode,"rows-full"));
         }();
         return enabled;
     }
@@ -656,34 +656,46 @@ private:
             auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
             auto *bits=(const qrox_sign::Bits*)((const char*)w->data+ggml_nbytes(w));
             auto *scale=(const float*)(bits+rows);
-            const bool screen=n==1 && !std::strcmp(w->name,"output.weight") &&
-                              !std::strcmp(std::getenv("QROX_GREEDY_HEAD"),"signrows");
-            for(int c=0;c<n;++c) {
-                auto *src=(const float*)((const char*)x->data+(c%x->ne[1])*x->nb[1]+
+            const auto mode=std::getenv("QROX_GREEDY_HEAD");
+            const bool screen=!std::strcmp(w->name,"output.weight") &&
+                    ((n==1 && !std::strcmp(mode,"signrows")) ||
+                     (n<=5 && !std::strcmp(mode,"verify-signrows")));
+            auto source=[&](int c) {
+                return (const float*)((const char*)x->data+(c%x->ne[1])*x->nb[1]+
                     (c/x->ne[1]%x->ne[2])*x->nb[2]+(c/x->ne[1]/x->ne[2])*x->nb[3]);
+            };
+            auto project_row=[&](int c,int r,const block_q8_0 *activation) {
+                dot(2048,(float*)op->data+size_t(c)*rows+r,0,
+                    (const block_q8_0*)w->data+64*r,0,activation,0,1);
+            };
+            if(!screen) {
                 block_q8_0 activation[64];
-                quant(src,activation,2048);
-                auto *out=(float*)op->data+c*rows;
-                auto project_row=[&](int r) {
-                    dot(2048,out+r,0,(const block_q8_0*)w->data+64*r,0,activation,0,1);
-                };
-                if(!screen) {
-                    for(int r=rows*ith/nth;r<rows*(ith+1)/nth;++r) project_row(r);
-                    continue;
+                for(int c=0;c<n;++c) {
+                    quant(source(c),activation,2048);
+                    for(int r=rows*ith/nth;r<rows*(ith+1)/nth;++r) project_row(c,r,activation);
                 }
-                qrox_sign::Bits input[4]={};
-                qrox_sign::encode(src,input);
-                for(int g=ith;g<32;g+=nth) {
-                    constexpr int group=7760,keep=128;
-                    struct Candidate { float score; int row; };
-                    Candidate top[keep];
-                    auto better=[](Candidate a,Candidate b) {
-                        return a.score==b.score ? a.row<b.row : a.score>b.score;
-                    };
-                    for(int j=0;j<group;++j) {
-                        int r=g*group+j;
-                        out[r]=-INFINITY;
-                        Candidate v{scale[r]*qrox_sign::dot(bits[r],input),r};
+                return true;
+            }
+            // One pass over the sign index for all positions in a verification batch.
+            block_q8_0 activation[5][64];
+            qrox_sign::Bits input[5][4]={};
+            for(int c=0;c<n;++c) {
+                quant(source(c),activation[c],2048);
+                qrox_sign::encode(source(c),input[c]);
+            }
+            for(int g=ith;g<32;g+=nth) {
+                constexpr int group=7760,keep=128;
+                struct Candidate { float score; int row; };
+                Candidate heap[5][keep];
+                auto better=[](Candidate a,Candidate b) {
+                    return a.score==b.score ? a.row<b.row : a.score>b.score;
+                };
+                for(int j=0;j<group;++j) {
+                    int r=g*group+j;
+                    for(int c=0;c<n;++c) {
+                        auto *top=heap[c];
+                        ((float*)op->data)[c*rows+r]=-INFINITY;
+                        Candidate v{scale[r]*qrox_sign::dot(bits[r],input[c]),r};
                         if(j<keep) {
                             top[j]=v;
                             std::push_heap(top,top+j+1,better);
@@ -693,8 +705,9 @@ private:
                             std::push_heap(top,top+keep,better);
                         }
                     }
-                    for(int j=0;j<keep;++j) project_row(top[j].row);
                 }
+                for(int c=0;c<n;++c)
+                    for(auto v:heap[c]) project_row(c,v.row,activation[c]);
             }
             return true;
         }

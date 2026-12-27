@@ -73,7 +73,7 @@ def score(content, expected):
 
 def drafting(mode, key_size=3):
     spec, options = [], []
-    if mode in EPYC_MTP:
+    if mode in EPYC_MTP or mode in VERIFY_HEAD:
         mode = "mtp4"
     if mode in EPYC_HINT:
         mode = "hint48"
@@ -122,7 +122,8 @@ def prefill_dual_enabled(packed8, env):
 EPYC_MTP = {"draft4": "all4", "draft6": "pack6", "gather4": "all4", "gather6": "pack6"}
 MAP_MODES = {"map-all": "all", "map-down": "down", "map-gate": "gate"}
 HEAD_PREFIXES = ("half", "768", "832", "896", "cascade", "sign", "signrows")
-HEAD_ONLY = {"head-full", "head-rows", *(f"head-{prefix}" for prefix in HEAD_PREFIXES)}
+VERIFY_HEAD = {"verify-rows", "verify-signrows"}
+HEAD_ONLY = {*VERIFY_HEAD, "head-full", "head-rows", *(f"head-{prefix}" for prefix in HEAD_PREFIXES)}
 SCREEN_PREFIX = {f"head-{prefix}": prefix for prefix in HEAD_PREFIXES}
 SCREEN_MODES = {}
 for suffix, backend in (("4", "all4"), ("6", "pack6")):
@@ -130,6 +131,9 @@ for suffix, backend in (("4", "all4"), ("6", "pack6")):
         name = f"screen{suffix}" if prefix == "half" else f"screen{suffix}-{prefix}"
         SCREEN_MODES[name] = backend
         SCREEN_PREFIX[name] = prefix
+    EPYC_MTP[f"gather{suffix}-signrows"] = backend
+    SCREEN_PREFIX[f"gather{suffix}-signrows"] = "verify-signrows"
+SCREEN_PREFIX["verify-signrows"] = "verify-signrows"
 SCREENED = set(SCREEN_PREFIX)
 EPYC_HINT = {"epyc4-hint48": "all4", "epyc6-hint48": "pack6"}
 EPYC_REGISTERS = {"registers4": "all4", "registers6": "pack6"}
@@ -144,8 +148,8 @@ EPYC_MODES = {**EPYC_HINT, **EPYC_REGISTERS, **EPYC_MTP, **SCREEN_MODES, "krange
 
 def kernel_options(args, mode):
     if mode in HEAD_ONLY:
-        options = kernel_options(args, "qrox")
-        options.update(QROX_Q8="test-output", QROX_GREEDY_HEAD="rows-full" if mode=="head-rows" else SCREEN_PREFIX.get(mode, "0"))
+        options = kernel_options(args, "mtp4" if mode in VERIFY_HEAD else "qrox")
+        options.update(QROX_Q8="test-output", QROX_GREEDY_HEAD="rows-full" if mode in ("head-rows", "verify-rows") else SCREEN_PREFIX.get(mode, "0"))
         return options
     if mode in EPYC_MODES:
         # Same Expert settings as profile-combined.sh, plus packed dense projections.
@@ -395,8 +399,10 @@ def measure(args, mode, jobs, log):
             raise RuntimeError("Expected at least 22 Qwen4 BF16 projections, see " + log.name)
         if mode == "replay" and b"QROX_COPY_REPLAY 4\n" not in startup:
             raise RuntimeError("Missing recurrent replay buffer, see " + log.name)
+        if mode in VERIFY_HEAD and f"QROX_MTP_GATHER {INDEXED_ROWS[vocab]}\n".encode() not in startup:
+            raise RuntimeError("Missing draft rows from packed Q8 head")
         if mode in SCREENED or mode in HEAD_ONLY:
-            if (mode=="head-rows" or mode.endswith("-signrows")) and b"QROX_PACKED_Q8 output.weight signrows" not in startup:
+            if (mode in ("head-rows", "verify-rows") or mode.endswith("-signrows")) and b"QROX_PACKED_Q8 output.weight signrows" not in startup:
                 raise RuntimeError("Missing Qwen4 row screening index")
             if startup.count(b"QROX_PACKED_Q8 output.weight") != 1:
                 raise RuntimeError("Missing packed Qwen4 output head")
@@ -901,6 +907,9 @@ def main():
         p.error("code128 requires --single-only and no score probe")
     if args.low_memory and MAP_MODES.keys() & set(args.modes):
         p.error("Selective expert mapping requires repacking enabled")
+    if VERIFY_HEAD.intersection(args.modes) and (os.getenv("QROX_MTP_VOCAB") not in INDEXED_ROWS or
+                                                  os.getenv("QROX_MTP_HEAD","0") != "0"):
+        p.error("Verification heads require an indexed Q8 draft vocabulary such as QROX_MTP_VOCAB=ctxcode")
     if (HEAD_ONLY | SCREENED).intersection(args.modes):
         if args.low_memory or args.probe_scores or not args.single_only:
             p.error("Head experiments require --single-only with repacking and no score probe")

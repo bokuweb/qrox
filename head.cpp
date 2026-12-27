@@ -20,11 +20,15 @@ int main(int argc,char **argv) {
     constexpr int K=2048,V=248320;
     const auto prefix=std::getenv("QROX_GREEDY_HEAD");
     if(!prefix) return 2;
-    const int expected=!std::strcmp(prefix,"signrows") ? 128*32 : !std::strcmp(prefix,"sign") ? 48*16*32 : 512*(std::strcmp(prefix,"half")==0 ? nth : 32);
+    int columns=1;
+    if(auto *value=std::getenv("QROX_HEAD_COLUMNS")) columns=atoi(value);
+    const bool verify=!std::strcmp(prefix,"verify-signrows");
+    if(columns<1 || columns>6 || (columns>1 && !verify)) return 2;
+    const int expected=columns>5 ? V : (verify || !std::strcmp(prefix,"signrows")) ? 128*32 : !std::strcmp(prefix,"sign") ? 48*16*32 : 512*(std::strcmp(prefix,"half")==0 ? nth : 32);
     ggml_cpu_init();
     auto *ctx=ggml_init({size_t(600)<<20,nullptr,false});
     auto *w=ggml_new_tensor_2d(ctx,GGML_TYPE_Q8_0,K,V);
-    auto *x=ggml_new_tensor_1d(ctx,GGML_TYPE_F32,K);
+    auto *x=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,K,columns);
     std::mt19937 rng(42);
     auto draw=[&] {return (int(rng()%2001)-1000)/1024.f;};
     std::ifstream inputs;
@@ -54,7 +58,7 @@ int main(int argc,char **argv) {
     for(int i=-1;i<reps;i++) {
         if(argc==6 && i>=0) {
             if(!inputs.read((char*)x->data,ggml_nbytes(x))) return 4;
-        } else std::generate_n((float*)x->data,K,draw);
+        } else std::generate_n((float*)x->data,K*columns,draw);
         for(int j=0;j<2;j++) {
             int mode=j^(i&1);
             ggml_set_name(w,mode?"output.weight":"reference.weight");
@@ -62,25 +66,30 @@ int main(int argc,char **argv) {
             if(ggml_graph_compute(g,&plan)!=GGML_STATUS_SUCCESS) std::abort();
             auto elapsed=std::chrono::steady_clock::now()-start;
             if(i>=0) us[mode].push_back(std::chrono::duration<double,std::micro>(elapsed).count());
-            result[mode].assign((float*)y->data,(float*)y->data+V);
+            result[mode].assign((float*)y->data,(float*)y->data+V*columns);
         }
-        int kept=0;
-        for(int r=0;r<V;r++) {
-            if(result[1][r]==-INFINITY) continue;
-            if(!std::isfinite(result[1][r]) || result[1][r]!=result[0][r]) std::abort();
-            kept++;
-        }
-        if(kept!=expected) std::abort();
-        auto best=[&](int j){auto &v=result[j];return std::max_element(v.begin(),v.end())-v.begin();};
-        if(i>=0) {
-            hits+=best(0)==best(1);
-            if(argc==6) printf("token %td %td\n",best(0),best(1));
+        for(int c=0;c<columns;++c) {
+            int kept=0;
+            for(int r=c*V;r<(c+1)*V;r++) {
+                if(result[1][r]==-INFINITY) continue;
+                if(!std::isfinite(result[1][r]) || result[1][r]!=result[0][r]) std::abort();
+                kept++;
+            }
+            if(kept!=expected) std::abort();
+            auto best=[&](int j) {
+                auto first=result[j].begin()+c*V;
+                return std::max_element(first,first+V)-first;
+            };
+            if(i>=0) {
+                hits+=best(0)==best(1);
+                if(argc==6) printf("token %td %td\n",best(0),best(1));
+            }
         }
     }
     for(auto &v:us) std::sort(v.begin(),v.end());
     double a=us[0][reps/2],b=us[1][reps/2];
     printf("head threads=%d kept=%d hits=%d/%d full_us=%.1f screen_us=%.1f %.3fx\n",
-           nth,expected,hits,reps,a,b,a/b);
+           nth,expected,hits,reps*columns,a,b,a/b);
     ggml_threadpool_free(pool);
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);

@@ -21,3 +21,7 @@ jobs:
               QROX_Q8_PAIR=$pair QROX_GREEDY_HEAD=$prefix build/head 2 40
             done
           done
+          for columns in 1 2 3 4 5 6; do
+            echo "columns=$columns"
+            QROX_HEAD_COLUMNS=$columns QROX_GREEDY_HEAD=verify-signrows build/head 2 15
+          done

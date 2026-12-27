@@ -170,6 +170,15 @@ class Rankings(unittest.TestCase):
         self.assertEqual(kernel_options(args, "head-rows"),
                          dict(kernel_options(args, "head-signrows"), QROX_GREEDY_HEAD="rows-full"))
 
+    def test_verify_head(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for name in ("verify-rows", "verify-signrows"):
+            self.assertEqual(drafting(name), drafting("mtp4"))
+            opts = kernel_options(args, name)
+            self.assertEqual(opts["QROX_Q8"], "test-output")
+            self.assertEqual(opts["QROX_GREEDY_HEAD"], "rows-full" if name=="verify-rows" else name)
+        self.assertIn("best=base", report([single("base", 1), single("verify-signrows", 10)]))
+
     def test_screened_head(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         for mode in ("head-half", "screen4", "screen6"):
@@ -473,6 +482,9 @@ class Rankings(unittest.TestCase):
             self.assertEqual(env["QROX_SKIP_LOGITS"], "1")
             gather = mode.replace("draft", "gather")
             self.assertEqual(drafting(gather), drafting(mode))
+            self.assertEqual(drafting(gather+"-signrows"), drafting(mode))
+            self.assertEqual(kernel_options(args, gather+"-signrows"),
+                             dict(env, QROX_SKIP_LOGITS="0", QROX_GREEDY_HEAD="verify-signrows"))
             self.assertEqual(kernel_options(args, gather), dict(env, QROX_SKIP_LOGITS="0"))
             self.assertEqual(env["QROX_Q8_VERIFY_BLOCKS"], "two")
             self.assertEqual(env["QROX_Q4"], str(int(mode == "draft4")))
