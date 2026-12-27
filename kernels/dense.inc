@@ -143,10 +143,13 @@ class qrox_dense final : public tensor_traits_base {
 #if QROX_VNNI
     // Share each input broadcast between two worker-owned tiles, and each
     // weight vector across all verification columns. Preserve block FMA order.
-    template<int N,bool packed=false,int B> static void project_two(const Tile<B> *a,const Tile<B> *b,
-            const Input *x,int nb,float *ya,float *yb,int stride) {
+    template<int N,bool packed=false,bool resume=false,int B> static void project_two(const Tile<B> *a,const Tile<B> *b,
+            const Input *x,int nb,float *ya,float *yb,int stride,bool accumulate=false) {
         __m512 sa[N],sb[N];
-        for(int t=0;t<N;++t) sa[t]=sb[t]=_mm512_setzero_ps();
+        for(int t=0;t<N;++t) {
+            sa[t]=resume && accumulate ? _mm512_loadu_ps(ya+t*stride) : _mm512_setzero_ps();
+            sb[t]=resume && accumulate ? _mm512_loadu_ps(yb+t*stride) : _mm512_setzero_ps();
+        }
         for(int base=0;base<nb;base+=B,++a,++b) {
             for(int lane=0;lane<B;++lane) {
                 const Input *in=x+(base+lane)*(packed ? N : 1);
@@ -174,6 +177,29 @@ class qrox_dense final : public tensor_traits_base {
         for(int t=0;t<N;++t) {
             _mm512_storeu_ps(ya+t*stride,sa[t]);
             _mm512_storeu_ps(yb+t*stride,sb[t]);
+        }
+    }
+    // Reuse 16 K blocks (17 KiB of weights) across three groups of six.
+    // Store intermediate FP32 sums locally to preserve the full dot order.
+    template<int B> static void panel_two(const Tile<B> *w,const Input *q,int nb,
+            float *out,int rows,int blocks,int tiles,int ith,int nth) {
+        constexpr int span=3, step=16;
+        static_assert(step%B==0);
+        const int chunks=(blocks+span-1)/span, tasks=tiles/2*chunks;
+        for(int task=int(int64_t(tasks)*ith/nth);task<int(int64_t(tasks)*(ith+1)/nth);++task) {
+            const int r=2*(task/chunks), first=span*(task%chunks);
+            const int count=std::min(span,blocks-first);
+            alignas(64) float tmp[span*6*32];
+            for(int k=0;k<nb;k+=step) {
+                const auto *a=w+r*(nb/B)+k/B;
+                for(int g=0;g<count;++g) {
+                    auto *y=tmp+g*6*32;
+                    project_two<6,true,true>(a,a+nb/B,q+((first+g)*nb+k)*6,
+                            std::min(step,nb-k),y,y+16,32,k!=0);
+                }
+            }
+            for(int t=0;t<count*6;++t)
+                memcpy(out+size_t(first*6+t)*rows+16*r,tmp+t*32,32*sizeof(float));
         }
     }
 #endif
@@ -251,11 +277,12 @@ class qrox_dense final : public tensor_traits_base {
 #if QROX_VNNI
         static const int prefill_dual=[] {
             const char *v=std::getenv("QROX_Q8_PREFILL_DUAL");
+            if(v && !std::strcmp(v,"panel")) return 3;
             if(v && !std::strcmp(v,"packed")) return 2;
             return int(v && !std::strcmp(v,"1"));
         }();
         const bool use_dual=prefill_dual && !panels && !packed_cols && width==8 && n>=16 && tiles%2==0;
-        const int packed6=use_dual && prefill_dual==2 ? n/6*6 : 0;
+        const int packed6=use_dual && prefill_dual>=2 ? n/6*6 : 0;
 #else
         constexpr int packed6=0;
 #endif
@@ -327,6 +354,10 @@ class qrox_dense final : public tensor_traits_base {
             const int blocks=n/6;
             const int tasks=tiles/2*blocks;
             auto run=[&](const auto *weights,int count) {
+                if(prefill_dual==3 && nb>16 && blocks>=3) {
+                    panel_two(weights,q,nb,(float*)op->data,rows,blocks,tiles,ith,nth);
+                    return;
+                }
                 for(int task=int(int64_t(tasks)*ith/nth);task<int(int64_t(tasks)*(ith+1)/nth);++task) {
                     const int r=2*(task/blocks), col=6*(task%blocks);
                     const auto *a=weights+r*count;

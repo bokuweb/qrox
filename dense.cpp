@@ -27,7 +27,7 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool,bool bf=fa
     printf("repack K=%d rows=%d ms=%.2f\n",k,rows,std::chrono::duration<double,std::milli>(Clock::now()-begin).count());
     const bool edges=getenv("QROX_Q8_EDGES");
     const std::vector<int> batches=edges
-        ? std::vector<int>{7,8,9,10,11,12,13,14,15,16,17,18,20,21,23,24,31}
+        ? std::vector<int>{7,8,9,10,11,12,13,14,15,16,17,18,20,21,23,24,31,36,37}
         : std::vector<int>{1,2,3,4,5,6,7,8,17,128,512};
     for(int b:batches) {
         if(getenv("QROX_SHORT_SIX") && b!=6) continue;
@@ -117,6 +117,7 @@ int main(int argc,char **argv) {
         run(8192,260,nth,reps,pool);
         run(256,48,nth,reps,pool);
         run(2048,64,nth,reps,pool);
+        run(4096,96,nth,reps,pool);
         ggml_threadpool_free(pool);
         return 0;
     }
