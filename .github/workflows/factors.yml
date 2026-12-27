@@ -6,6 +6,10 @@ on:
         description: Allow replay on non-AMD AVX-512 VNNI runners
         type: boolean
         default: false
+      group:
+        description: Compare four-input Q4 and Q5 bias
+        type: boolean
+        default: false
       look:
         description: Prefetch the next Q5 down pair
         type: boolean
@@ -55,9 +59,14 @@ jobs:
           if [[ "${{ inputs.look }}" == true ]]; then
             export QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_PAIR_LOOK=1 PROFILE_ALL_BATCHES=1
           fi
+          if [[ "${{ inputs.group }}" == true ]]; then
+            export QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_GROUP_BIAS=1
+          fi
           build/packed
           build/verify
-          if [[ "${{ inputs.look }}" == true ]]; then
+          if [[ "${{ inputs.group }}" == true ]]; then
+            export QROX_COMPARE_GROUP=1
+          elif [[ "${{ inputs.look }}" == true ]]; then
             export QROX_COMPARE_LOOK=1
           elif [[ "${{ inputs.join }}" == true ]]; then
             export QROX_COMPARE_JOIN=1

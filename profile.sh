@@ -6,7 +6,7 @@ reps=${2:-100}
 dir=$(mktemp -d "$PWD/build/profile.XXXXXX")
 echo "$dir"
 compare=${QROX_COMPARE_ROWS:-0}
-if [[ ${QROX_COMPARE_LOOK:-0} == 1 || ${QROX_COMPARE_JOIN:-0} == 1 || ${QROX_COMPARE_FOLD:-0} == 1 || ${QROX_COMPARE_DIRECT:-0} == 1 || ${QROX_COMPARE_FACTORS:-0} == 1 || ${QROX_COMPARE_BIAS:-0} == 1 || ${QROX_COMPARE_REUSE:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_GROUP:-0} == 1 || ${QROX_COMPARE_LOOK:-0} == 1 || ${QROX_COMPARE_JOIN:-0} == 1 || ${QROX_COMPARE_FOLD:-0} == 1 || ${QROX_COMPARE_DIRECT:-0} == 1 || ${QROX_COMPARE_FACTORS:-0} == 1 || ${QROX_COMPARE_BIAS:-0} == 1 || ${QROX_COMPARE_REUSE:-0} == 1 ]]; then
     [[ $compare == 0 && -z ${QROX_COMPARE_WIDTH:-} ]] || exit 2
     compare=1
     export PROFILE_REFERENCE="$dir"
@@ -22,6 +22,8 @@ if [[ $compare == 1 ]]; then
     if [[ ${QROX_COMPARE_DIRECT:-0} == 1 ]]; then
         echo "base = grouped, qrox = direct decode (B=6 control)"
         export PROFILE_DECODE=1
+    elif [[ ${QROX_COMPARE_GROUP:-0} == 1 ]]; then
+        echo "base = joined, qrox = joined with grouped bias"
     elif [[ ${QROX_COMPARE_LOOK:-0} == 1 ]]; then
         echo "base = joined, qrox = joined with Q5 down prefetch"
     elif [[ ${QROX_COMPARE_JOIN:-0} == 1 ]]; then
@@ -57,6 +59,9 @@ for v in base qrox qrox base; do
     if [[ ${QROX_COMPARE_DIRECT:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_DIRECT_DECODE=0 QROX_DYNAMIC=0
         if [[ $v == qrox ]]; then export QROX_DIRECT_DECODE=1; fi
+    elif [[ ${QROX_COMPARE_GROUP:-0} == 1 ]]; then
+        export PROFILE_PACK=1 QROX_VECTOR_BIAS=1 QROX_PAIR_FACTORS=1 QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_GROUP_BIAS=0
+        if [[ $v == qrox ]]; then export QROX_GROUP_BIAS=1; fi
     elif [[ ${QROX_COMPARE_LOOK:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_VECTOR_BIAS=1 QROX_PAIR_FACTORS=1 QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_PAIR_LOOK=0
         if [[ $v == qrox ]]; then export QROX_PAIR_LOOK=1; fi

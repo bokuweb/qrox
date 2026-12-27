@@ -33,7 +33,7 @@ template<int N,bool Q4=false> void test(int k) {
     auto run=[&](bool packed) {
         if(packed) {
 #if QROX_VNNI
-            if(qrox::fold_enabled()) return qrox::folded_rows<N>(p.data(),nb,ys,outs,0,rows,N<=6);
+            if(qrox::fold_enabled()) return qrox::folded_rows<N>(p.data(),nb,ys,outs,0,rows,N<=6 && !std::getenv("QROX_GROUP_BIAS"));
 #endif
             for(int r=0;r<rows;r+=2) qrox::dot<N>(&p[r/2*nb],nb,ys,outs,r);
         } else {
