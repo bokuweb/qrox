@@ -284,6 +284,7 @@ def measure(args, mode, jobs, log):
                     fold_sums=env.get("QROX_FOLD_SUMS")=="1" and bool(packed or packed4),
                     pair_factors=env.get("QROX_PAIR_FACTORS")=="1" or env.get("QROX_FOLD_SUMS")=="1",
                     vector_bias=env.get("QROX_VECTOR_BIAS")=="1" and bool(packed or packed4),
+                    q8_batch_quant=env.get("QROX_Q8_BATCH_QUANT","0") if packed8 else "0",
                     q8_parallel=env.get("QROX_Q8_PARALLEL","0") if packed8 else "0",
                     q8_fused=bool(packed8) and env.get("QROX_Q8_FUSED")=="1",
                     contiguous=env.get("QROX_CONTIGUOUS","0"), split=env.get("QROX_SPLIT","0"),

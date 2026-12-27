@@ -1,6 +1,10 @@
 name: Q8 six-column scheduling
 on:
   workflow_dispatch:
+    inputs:
+      batch_quant:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -17,6 +21,24 @@ jobs:
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
           export QROX_Q8=1 QROX_SHORT_SIX=1
+          if [[ "${{ inputs.batch_quant }}" == true ]]; then
+            export QROX_Q8_PARALLEL=1
+            for threads in 7 32; do
+              for pair in 0 1; do
+                for mode in 0 1; do
+                  QROX_SHORT_BATCH=1 QROX_Q8_FUSED=$pair QROX_Q8_PAIR=$pair QROX_CONTIGUOUS=$pair \
+                    QROX_Q8_BATCH_QUANT=$mode QROX_DUMP_DENSE="$RUNNER_TEMP/$mode" build/dense "$threads" 1
+                done
+                cmp "$RUNNER_TEMP/0" "$RUNNER_TEMP/1"
+                echo "Matched threads=$threads pair=$pair"
+              done
+            done
+            for mode in 0 1 1 0; do
+              echo "BatchQuant=$mode"
+              QROX_Q8_BATCH_QUANT=$mode build/dense 2 250
+            done
+            exit 0
+          fi
           for pair in 0 1; do
             for mode in default even once; do
               QROX_Q8_PAIR=$pair QROX_CONTIGUOUS=$pair QROX_Q8_SIX=$mode \

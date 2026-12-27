@@ -271,11 +271,19 @@ class qrox_dense final : public tensor_traits_base {
         }();
         return mode;
     }
+    static bool batch_quant(int64_t n) {
+        static const bool enabled=[] {
+            const char *v=std::getenv("QROX_Q8_BATCH_QUANT");
+            return v && !std::strcmp(v,"1");
+        }();
+        return enabled && n>=2 && n<=6;
+    }
     bool work_size(int,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT) return false;
         size=sizeof(Input)*(ggml_nelements(op->src[1])/32);
-        if(quant_mode()==1 && ggml_nrows(op->src[1])==1 && op->src[0]->ne[1]%16)
-            size+=sizeof(block_q8_0)*(op->src[0]->ne[0]/32);
+        const auto n=ggml_nrows(op->src[1]);
+        if(((quant_mode()==1 && n==1) || batch_quant(n)) && op->src[0]->ne[1]%16)
+            size+=sizeof(block_q8_0)*(op->src[0]->ne[0]/32)*n;
         return true;
     }
     bool compute_forward(ggml_compute_params *params,ggml_tensor *op) override {
@@ -327,21 +335,27 @@ class qrox_dense final : public tensor_traits_base {
         // At B=1 each worker can encode the same input independently. Never
         // skip the barrier for shared inputs, even on workers with no row tiles.
         const int mode=n==1 && nth>1 ? quant_mode() : 0;
-        const bool parallel=mode==1;
+        const bool batch=batch_quant(n);
+        const bool parallel=mode==1 || batch;
         const bool independent=mode==2 || (mode==3 && ggml_nelements(w)<=8388608);
         alignas(64) Input private_q[256];
         if(independent) q=private_q;
         const int tail=parallel ? rows%16 : 0;
         // Tail rows use the original ggml dot product, so retain their full input.
-        auto *shared=tail ? (block_q8_0*)(q+nb) : nullptr;
-        const int lo=parallel ? nb*ith/nth : 0;
-        const int hi=parallel ? nb*(ith+1)/nth : nb;
+        auto *shared=tail ? (block_q8_0*)(q+nb*n) : nullptr;
+        // Divide the flattened column/block range, including partial columns.
+        const int count=batch ? nb*n : nb;
+        const int begin_q=parallel ? count*ith/nth : 0;
+        const int end_q=parallel ? count*(ith+1)/nth : nb;
         // Neighboring interleaved columns share cache lines. Assign adjacent
         // columns together without dropping threads for short prompts.
         const bool group=packed6 || (packed_cols && interleave==2);
-        const int first_col=group ? int(int64_t(n)*ith/nth) : ((parallel || independent) ? 0 : ith);
-        const int end_col=group ? int(int64_t(n)*(ith+1)/nth) : n;
-        for(int col=first_col;col<end_col && lo<hi;col+=group ? 1 : nth) {
+        const int first_col=batch ? begin_q/nb : group ? int(int64_t(n)*ith/nth) : ((parallel || independent) ? 0 : ith);
+        const int end_col=batch ? (end_q+nb-1)/nb : group ? int(int64_t(n)*(ith+1)/nth) : n;
+        for(int col=first_col;col<end_col;col+=(batch || group) ? 1 : nth) {
+            const int lo=batch ? std::max(0,begin_q-col*nb) : begin_q;
+            const int hi=batch ? std::min(nb,end_q-col*nb) : end_q;
+            if(lo>=hi) continue;
             auto *p=(char*)x->data+(col%x->ne[1])*x->nb[1]+
                 (col/x->ne[1]%x->ne[2])*x->nb[2]+(col/x->ne[1]/x->ne[2])*x->nb[3];
 #if QROX_VNNI
@@ -351,7 +365,7 @@ class qrox_dense final : public tensor_traits_base {
             }();
 #endif
             block_q8_0 local[256];
-            auto *tmp=tail ? shared : local;
+            auto *tmp=tail ? shared+col*nb : local;
             auto input=[&](int i) -> Input & {
                 // Store one 6-column block together. The remainder is column-major.
                 if(col<packed6) return q[(col/6*nb+i)*6+col%6];
@@ -430,7 +444,7 @@ class qrox_dense final : public tensor_traits_base {
             const char *v=std::getenv("QROX_Q8_VERIFY_SPLIT");
             return v && !std::strcmp(v,"1");
         }();
-        const int total=tiles*groups+tail;
+        const int total=tiles*groups+tail*n;
         const int begin=contiguous ? int(int64_t(total)*ith/nth) : ith;
         const int end=contiguous ? int(int64_t(total)*(ith+1)/nth) : total;
         const int step=contiguous ? 1 : nth;
@@ -478,11 +492,12 @@ class qrox_dense final : public tensor_traits_base {
         }
 #endif
         for(;tile<end;tile+=step) {
-            if(tail && tile>=tiles) {
-                const int row=tiles*16+tile-tiles;
+            if(tail && tile>=tiles*groups) {
+                const int task=tile-tiles*groups;
+                const int row=tiles*16+task%tail, col=task/tail;
                 auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
-                dot(nb*32,(float*)op->data+row,0,
-                    (const block_q8_0*)w->data+row*nb,0,shared,0,1);
+                dot(nb*32,(float*)op->data+col*rows+row,0,
+                    (const block_q8_0*)w->data+row*nb,0,shared+col*nb,0,1);
                 continue;
             }
             int r=tile/groups, col=offset+width*(tile%groups);
