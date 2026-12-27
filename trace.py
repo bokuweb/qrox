@@ -48,10 +48,38 @@ def split_graphs(lines):
     return graphs
 
 
+def dense_counts(graph):
+    """Validate Qwen4 linear projections using the remaining Q8 attention output for batch width."""
+    counts = Counter()
+    for key, n, _ in graph:
+        counts[key] += n
+    for kind in ("q4_0", "q5_0"):
+        fused = counts[f"MM_{kind}_2048x12288"]
+        out = counts[f"MM_{kind}_4096x2048"]
+        if not fused:
+            continue
+        widths = [key[len("Q8_OUT_PROJ_"):] for key in counts if key.startswith("Q8_OUT_PROJ_")]
+        if len(widths) != 1 or fused != 30 or out not in (0, 30):
+            raise ValueError("Invalid selective Qwen4 projection counts")
+        width = widths[0]
+        if counts["Q8_OUT_PROJ_" + width] + out != 40 or counts["Q8_QKV_GATE_" + width]:
+            raise ValueError("Mixed or incomplete linear projection trace")
+        # Only normalize counts used for shape validation. Timings retain the raw dtype keys.
+        counts["Q8_QKV_GATE_" + width] += fused
+        counts["Q8_OUT_PROJ_" + width] += out
+    return counts
+
+
 def prompt_graphs(lines):
     """B>6 excludes ordinary decode for runs with at most six slots and no speculation."""
-    graphs = [g for g in split_graphs(lines) if any(k == "Q8_QKV_GATE_B7_PLUS" for k, _, _ in g)]
-    if not graphs or any(sum(n for k,n,_ in g if k == "Q8_QKV_GATE_B7_PLUS") != 30 for g in graphs):
+    graphs = []
+    for graph in split_graphs(lines):
+        n = dense_counts(graph)["Q8_QKV_GATE_B7_PLUS"]
+        if n and n != 30:
+            raise ValueError("Incomplete Qwen4 prompt graph")
+        if n:
+            graphs.append(graph)
+    if not graphs:
         raise ValueError("Missing or incomplete Qwen4 prompt graph")
     return graphs
 
@@ -62,13 +90,11 @@ def decode_graphs(lines, expected):
     if expected <= 0 or len(graphs) <= expected:
         raise ValueError("Expected prompt plus decode graphs")
     if not any(k.startswith("Q8_QKV_GATE_B") and k != "Q8_QKV_GATE_B1"
-               for k, _, _ in graphs[-expected-1]):
+               for k in dense_counts(graphs[-expected-1])):
         raise ValueError("Missing multi-token prompt immediately before decode")
     required = {"Q8_QKV_GATE_B1": 30, "Q8_OUT_PROJ_B1": 40, "Q8_OUTPUT_B1": 1}
     for graph in graphs[-expected:]:
-        counts = Counter()
-        for key, n, us in graph:
-            counts[key] += n
+        counts = dense_counts(graph)
         if graph[0][0] != "ADD" or any(counts[k] != n for k, n in required.items()):
             raise ValueError("Incomplete or non-single Qwen4 decode graph")
     return graphs[-expected:]

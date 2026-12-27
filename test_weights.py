@@ -138,3 +138,27 @@ class Requant(unittest.TestCase):
                 self.assertEqual(dst.read(length), bytes([i])*length)
             with self.assertRaises(ValueError):
                 rewrite(io.BytesIO(data[:-40]), io.BytesIO(), target, lambda b: b[:size])
+
+    def test_selective_conversion(self):
+        from requant_dense import rewrite
+        from weights import tensor_index
+        names = ["blk.0.attn_qkv_gate.weight", "blk.0.ssm_out.weight", "blk.3.attn_output.weight",
+                 "output.weight", "blk.40.attn_qkv_gate.weight", "token_embd.weight"]
+        header = struct.pack("<4sIQQ", b"GGUF", 3, len(names), 0)
+        for i, name in enumerate(names):
+            header += struct.pack("<Q", len(name)) + name.encode() + struct.pack("<IQQIQ", 2, 32, 2, 8, 96*i)
+        data = header.ljust((len(header)+31)//32*32, b"\0")
+        data += b"".join((bytes([i])*68).ljust(96, b"\0") for i in range(len(names)))
+        for scope, indices in (("head", [3]), ("qkv", [0]), ("linear", [0,1]),
+                               ("body", [0,1,2]), ("all", [0,1,2,3])):
+            dst = io.BytesIO()
+            self.assertEqual(rewrite(io.BytesIO(data), dst, 2, lambda b: b[:36], scope),
+                             (len(indices), 32*len(indices)))
+            dst.seek(0)
+            base, entries = tensor_index(dst)
+            for i, (name, _, kind, off) in enumerate(entries):
+                self.assertEqual(name, names[i])
+                self.assertEqual(kind, 2 if i in indices else 8)
+                dst.seek(base+off)
+                length = 36 if kind == 2 else 68
+                self.assertEqual(dst.read(length), bytes([i])*length)

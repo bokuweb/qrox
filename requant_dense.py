@@ -29,7 +29,23 @@ def encoder(lib, target):
     return encode
 
 
-def rewrite(src, dst, target, encode):
+COUNTS = {"all": 413, "body": 412, "linear": 60, "qkv": 30, "head": 1}
+
+
+def selected(name, scope):
+    if scope == "all":
+        return True
+    if scope == "body":
+        return name != "output.weight"
+    if scope == "head":
+        return name == "output.weight"
+    if scope in ("qkv", "linear"):
+        return name.endswith(".attn_qkv_gate.weight") or (
+            scope == "linear" and name.endswith(".ssm_out.weight"))
+    raise ValueError("Unknown matrix selection")
+
+
+def rewrite(src, dst, target, encode, scope="all"):
     base, entries, positions, alignment = tensor_index(src, layout=True)
     src.seek(0)
     header = bytearray(src.read(base))
@@ -42,7 +58,7 @@ def rewrite(src, dst, target, encode):
         if not shape or shape[0] % width or old % alignment:
             raise ValueError(name)
         convert = kind == 8 and len(shape) == 2 and not name.startswith("blk.40.") and name not in (
-            "token_embd.weight", "per_layer_token_embd.weight")
+            "token_embd.weight", "per_layer_token_embd.weight") and selected(name, scope)
         struct.pack_into("<IQ", header, pos, target if convert else kind, offset)
         src.seek(base + old)
         blocks = prod(shape) // width
@@ -93,6 +109,8 @@ if __name__ == "__main__":
     p.add_argument("first", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--type", choices=["q4_0", "q5_0"], default="q4_0")
+    p.add_argument("--scope", choices=COUNTS, default="all",
+                   help="linear converts fused QKV/gate and SSM output, body excludes output.weight")
     ext = "dylib" if sys.platform == "darwin" else "so"
     p.add_argument("--lib", type=Path, default=Path("build/qrox/bin/libggml-base." + ext))
     p.add_argument("--verify-only", action="store_true", help="Check existing copy byte for byte")
@@ -111,16 +129,18 @@ if __name__ == "__main__":
             p.error("Incorrect second shard")
         with args.first.open("rb") as src, first.open("rb") as dst:
             check = Verify(dst)
-            n, saved = rewrite(src, check, target, encode)
+            n, saved = rewrite(src, check, target, encode, args.scope)
             check.finish()
+            if n != COUNTS[args.scope]:
+                raise ValueError(f"Expected {COUNTS[args.scope]} Q8_0 matrices, found {n}")
         print("Verified", args.type, n, saved, first)
         sys.exit(0)
     args.out.mkdir(parents=True, exist_ok=False)
     tmp = first.with_suffix(".partial")
     with args.first.open("rb") as src, tmp.open("xb") as dst:
-        n, saved = rewrite(src, dst, target, encode)
-    if n != 413:
-        raise ValueError(f"Expected 413 Q8_0 matrices, found {n}")
+        n, saved = rewrite(src, dst, target, encode, args.scope)
+    if n != COUNTS[args.scope]:
+        raise ValueError(f"Expected {COUNTS[args.scope]} Q8_0 matrices, found {n}")
     (args.out / second.name).symlink_to(second.resolve())
     tmp.rename(first)
     print(args.type, n, saved, first)

@@ -752,3 +752,34 @@ run_six ffn-control
 | 8 Expert、同ビルドの対照 | 86.12 | 153.73 | 174.44 | 297 | 30/30 | 6/6 |
 
 入力バッチは trace.py の 7 トークン以上の集計で、生成との混在を含む。省略実験では 15 バッチ中 13 バッチで down が 40 回から 34 回に減り、残り 2 バッチは 40 回。全体で対照より 3.2% 短縮したが、各 1 回でマシン全体のスワップ使用量は約 16 GiB。同設定の以前の記録との差は今回の短縮幅より大きい。速度改善の再現性と他の入力での正解率は未確認。両近似とも既定では無効。
+
+### 線形 Attention の 60 行列だけを再量子化
+
+`requant_dense.py --scope linear` は 30 層の attn_qkv_gate と ssm_out を変換する。出力ヘッドと通常の Attention は元のまま。その他の選択肢は qkv（attn_qkv_gate のみ）、head（output.weight のみ）、body（output.weight 以外）、all（従来の既定）。いずれも変換対象は従来の 413 行列の範囲内。実モデルで今回検証したのは linear の Q4_0 と Q5_0。両方で再構築バイト照合に成功した。
+
+```sh
+python3 smoke_cases.py >build/synthetic.json
+linear_run() {
+    QROX_TRACE=types python3 workload.py "$model" build/synthetic.json --single-only --threads 4 --ctx 2048 --low-memory --runs 1 "$@"
+}
+for bits in 4 5; do
+    dst=build/linear$bits
+    python3 requant_dense.py "$model" "$dst" --scope linear --type "q${bits}_0"
+    linear_run --modes base qrox --candidate-model "$dst"/*00001*.gguf --out "$dst-single"
+    python3 trace.py --decode-steps 127 "$dst-single/qrox-0-1.log"
+    python3 requant_dense.py "$model" "$dst" --scope linear --type "q${bits}_0" --verify-only
+    if [ "$bits" = 4 ]; then linear_run --modes qrox --out build/linear-original; fi
+done
+```
+
+M1 Pro、UD-Q4_K_M、合成の日本語説明課題、入力 55、生成 128。各 1 回。[計測値と生成トークンのハッシュ](linear-requant.jsonl)。QKV は gate 込み、出力投影は ssm_out と通常の attn_output の合計で語彙ヘッドは含めない。時間は生成の 127 ステップ合計。
+
+| 実行順 | 単独 tok/s | 先頭一致 | QKV 秒 | 出力投影 秒 | Expert 秒 |
+|---|---:|---:|---:|---:|---:|
+| llama.cpp 元の重み | 9.490 | 128 | — | — | — |
+| qrox linear Q4_0 | 9.939 | 18 | 0.849 | 0.385 | 7.172 |
+| qrox 元の重み | 10.098 | 128 | 1.069 | 0.456 | 6.733 |
+| llama.cpp 元の重み | 10.017 | 128 | — | — | — |
+| qrox linear Q5_0 | 9.618 | 24 | 1.195 | 0.499 | 6.996 |
+
+元の qrox のトークンハッシュは両方の llama.cpp と一致。Q4_0 は論理読み出しが 480 MiB/token 減り、Q5_0 は 360 MiB/token 減った。最初の 18 ステップは入力トークン列が揃い、QKV と出力投影の合計は元の 219.53 ms に対し Q4_0 が 173.50 ms、Q5_0 が 258.27 ms。内部状態や Expert の選択は既に変わり得る。全体では元の qrox を超えず、システムのスワップ使用量は約 16 GiB。先頭一致数は正解率を表さない。既定のモデルは変更しない。

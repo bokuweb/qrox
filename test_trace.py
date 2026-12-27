@@ -43,3 +43,18 @@ class TraceTests(unittest.TestCase):
                         [s for s in graph() if "OUTPUT" not in s]):
             with self.assertRaises(ValueError):
                 decode_graphs(graph("7_PLUS")+invalid, 1)
+
+    def test_selective_linear_projection_width(self):
+        for kind in ("q4_0", "q5_0"):
+            def converted(width, n=30):
+                lines = graph(width)
+                lines[2] = f"QROX_OP MM_{kind}_2048x12288 {n} 5"
+                lines[3] = f"QROX_OP Q8_OUT_PROJ_B{width} 10 2"
+                lines.insert(4, f"QROX_OP MM_{kind}_4096x2048 30 4")
+                return lines
+            lines = converted("7_PLUS") + converted("1")
+            self.assertEqual(len(prompt_graphs(lines)), 1)
+            self.assertIn((f"MM_{kind}_4096x2048", 30, 4), decode_graphs(lines, 1)[0])
+            for bad in (converted("2"), converted("1", 29), converted("1", 31)):
+                with self.assertRaises(ValueError):
+                    decode_graphs(converted("7_PLUS") + bad, 1)
