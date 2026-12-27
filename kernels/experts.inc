@@ -49,12 +49,13 @@ class qrox_traits final : public tensor_traits_base {
             dst.src[0]=&weight;
         }
     };
-    enum class Tiling { none, hybrid, pairs, tiles6, down6, skew, hot, wide };
+    enum class Tiling { none, hybrid, pairs, tiles6, tail4, down6, skew, hot, wide };
     static Tiling tiling() {
         static const Tiling mode=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
             if(v && !std::strcmp(v,"hybrid")) return Tiling::hybrid;
             if(v && !std::strcmp(v,"pairs")) return Tiling::pairs;
+            if(v && !std::strcmp(v,"tail4")) return Tiling::tail4;
             if(v && !std::strcmp(v,"tiles6")) return Tiling::tiles6;
             if(v && !std::strcmp(v,"skew")) return Tiling::skew;
             if(v && !std::strcmp(v,"down6")) return Tiling::down6;
@@ -76,7 +77,7 @@ class qrox_traits final : public tensor_traits_base {
         if(mode==Tiling::hot) return 32;
         if(mode==Tiling::none) return 0;
         if(w->type==GGML_TYPE_Q6_K) {
-            if(mode==Tiling::tiles6) return 12;
+            if(mode==Tiling::tiles6 || mode==Tiling::tail4) return 12;
             if(mode==Tiling::skew) return w->ne[0]==512 ? 32 : 64;
             // At 16 hits per expert both projections regressed. At 32 only down won.
             return mode==Tiling::down6 && w->ne[0]==512 ? 24 : 0;
@@ -455,7 +456,7 @@ class qrox_traits final : public tensor_traits_base {
                 }
                 return true;
             }
-            int group=0, tiled_count=0;
+            int group=0, tiled_count=0, tails=0;
             const bool wide=tiling()==Tiling::wide;
             // Isolate gate/up strip locality on two-worker benchmark hosts.
             static const int bench_strip=[] {
@@ -471,8 +472,19 @@ class qrox_traits final : public tensor_traits_base {
                 if(tiled && count>=threshold) {
                     TileView view(op);
                     const auto *routes=groups+2*start[e];
-                    if(native_mode(w) ? ggml_compute_forward_mul_mat_id_tiled(params,&view.dst,e,count,routes,scratch)
-                                      : qrox_tiled_pairs(params,&view.dst,e,count,routes,scratch,strip_size ? team[e] : wide ? tiled_count : -1,strip_override)) {
+                    // Don't pad 1..4 live columns to 16. Both kernels scatter to
+                    // disjoint slots, so no additional worker barrier is needed.
+                    const int rem=count%16;
+                    const int tail=tiling()==Tiling::tail4 && count>16 && rem<=4 ? rem : 0;
+                    const int full=count-tail;
+                    if(native_mode(w) ? ggml_compute_forward_mul_mat_id_tiled(params,&view.dst,e,full,routes,scratch)
+                                      : qrox_tiled_pairs(params,&view.dst,e,full,routes,scratch,strip_size ? team[e] : wide ? tiled_count : -1,strip_override)) {
+                        if(tail) {
+                            const int worker=(ith+tails)%nth;
+                            const int lo=16*((rows/16)*worker/nth), hi=16*((rows/16)*(worker+1)/nth);
+                            if(lo!=hi) project(e,start[e]+full,lo,hi);
+                            ++tails;
+                        }
                         ++tiled_count;
                         continue;
                     }
@@ -496,7 +508,7 @@ class qrox_traits final : public tensor_traits_base {
                 }
             }
             if(tiled && ith==0 && std::getenv("QROX_ROUTES"))
-                fprintf(stderr,"QROX_TILED K=%d tokens=%lld experts=%d type=%s team_strip=%d\n",k,(long long)ids->ne[1],tiled_count,ggml_type_name(w->type),strip_size);
+                fprintf(stderr,"QROX_TILED K=%d tokens=%lld experts=%d type=%s team_strip=%d tails=%d\n",k,(long long)ids->ne[1],tiled_count,ggml_type_name(w->type),strip_size,tails);
         }
         return true;
     }

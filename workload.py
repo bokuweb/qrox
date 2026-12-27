@@ -720,7 +720,7 @@ def main():
     p.add_argument("--key-lookup", action="store_true",
                    help="Retrieve one independent keyed record per document when unambiguous")
     p.add_argument("--low-memory", action="store_true", help="Disable weight repacking and startup warmup")
-    p.add_argument("--expert-width", choices=("4","6","8","auto","hybrid","pairs","tiles6","down6","skew"), default="4",
+    p.add_argument("--expert-width", choices=("4","6","8","auto","hybrid","pairs","tiles6","tail4","down6","skew"), default="4",
                    help="Maximum tokens sharing an Expert projection for batches above 8")
     p.add_argument("--pair-q8", action="store_true", help="Group scales for consecutive Q8_0 blocks in dense modes")
     p.add_argument("--reuse-q8", action="store_true", help="Compact identical F32 input rows for native Q8_0 prefill")

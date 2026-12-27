@@ -6,6 +6,11 @@ reps=${2:-100}
 dir=$(mktemp -d "$PWD/build/profile.XXXXXX")
 echo "$dir"
 compare=${QROX_COMPARE_ROWS:-0}
+if [[ ${QROX_COMPARE_TAIL:-0} == 1 ]]; then
+    compare=1
+    export PROFILE_REFERENCE="$dir"
+    trap 'rm -f "$dir"/ref_*' EXIT
+fi
 if [[ ${QROX_COMPARE_SIX:-0} == 1 || ${QROX_COMPARE_ALIGN:-0} == 1 || ${QROX_COMPARE_HOT:-0} == 1 || ${QROX_COMPARE_IQ:-0} == 1 || ${QROX_COMPARE_GROUP:-0} == 1 || ${QROX_COMPARE_LOOK:-0} == 1 || ${QROX_COMPARE_JOIN:-0} == 1 || ${QROX_COMPARE_FOLD:-0} == 1 || ${QROX_COMPARE_DIRECT:-0} == 1 || ${QROX_COMPARE_FACTORS:-0} == 1 || ${QROX_COMPARE_BIAS:-0} == 1 || ${QROX_COMPARE_REUSE:-0} == 1 ]]; then
     [[ $compare == 0 && -z ${QROX_COMPARE_WIDTH:-} ]] || exit 2
     compare=1
@@ -69,6 +74,8 @@ if [[ $compare == 1 ]]; then
         echo "base = rotated rows, qrox = reused row strips"
     elif [[ ${QROX_COMPARE_BIAS:-0} == 1 ]]; then
         echo "base = packed scalar correction, qrox = packed vector correction"
+    elif [[ ${QROX_COMPARE_TAIL:-0} == 1 ]]; then
+        echo "base = tiles6, qrox = tail4"
     elif [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
         echo "base = width 4, qrox = width $QROX_COMPARE_WIDTH"
     else
@@ -162,6 +169,9 @@ for v in base qrox qrox base; do
     elif [[ ${QROX_COMPARE_BIAS:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_VECTOR_BIAS=0
         if [[ $v == qrox ]]; then export QROX_VECTOR_BIAS=1; fi
+    elif [[ ${QROX_COMPARE_TAIL:-0} == 1 ]]; then
+        export PROFILE_PACK=1 QROX_EXPERT_WIDTH=tiles6
+        if [[ $v == qrox ]]; then export QROX_EXPERT_WIDTH=tail4; fi
     elif [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
         export PROFILE_PACK=1 QROX_EXPERT_WIDTH=4
         if [[ $v == qrox ]]; then export QROX_EXPERT_WIDTH=$QROX_COMPARE_WIDTH; fi
