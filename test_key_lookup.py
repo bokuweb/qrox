@@ -58,3 +58,28 @@ class LookupTests(unittest.TestCase):
                 for row in map(json.loads, rows):
                     self.assertEqual(row.get("retrieved_docs"), 6 if enabled else None)
                     self.assertEqual(row["seconds"], 1 + row.get("lookup_seconds", 0))
+
+    def test_draft_from_input_only(self):
+        from key_lookup import draft_record
+        schema = dict(record=r"(?P<key>\S+) (?P<count>\d+)", response='{"$key":$count}')
+        bounds = dict(start="<", stop=">")
+        for prompt in ["A<A 7>", "A<B 1\nA 7>"]:
+            self.assertEqual(draft_record(prompt, bounds, schema), '{"A":7}')
+        for prompt in ["A<A invalid>", "A<A 1\nA 2>", "B<A 1>"]:
+            self.assertEqual(draft_record(prompt, bounds, schema), "")
+
+    def test_ledger_schema(self):
+        import json
+        from pathlib import Path
+        from key_lookup import draft_record
+        from workload import drafting
+        schema = json.loads(Path(__file__).with_name("ledger-hint.json").read_text())
+        for i in range(6):
+            d = document(i)
+            for prompt in (d["prompt"], lookup(d["prompt"], **d["lookup"])):
+                candidate = draft_record(prompt, d["lookup"], schema)
+                self.assertEqual(json.loads(candidate), d["expected"])
+        for size in ("16", "48"):
+            methods, options = drafting("hint"+size)
+            self.assertEqual(methods, ["ngram-simple"])
+            self.assertEqual(options[-1], size)

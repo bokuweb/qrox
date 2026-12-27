@@ -75,7 +75,7 @@ def drafting(mode, key_size=3):
     spec, options = [], []
     if mode in EPYC_MTP:
         mode = "mtp4"
-    mode = {"replay":"copy16", "adaptive":"copy16", "adaptive7":"copy7", "adaptive-mtp":"cascade"}.get(mode, mode)
+    mode = {"hint48":"copy48", "hint16":"copy16", "replay":"copy16", "adaptive":"copy16", "adaptive7":"copy7", "adaptive-mtp":"cascade"}.get(mode, mode)
     if mode.startswith("copy") or mode == "cascade":
         spec.append("ngram-simple")
         options += ["--spec-ngram-simple-size-n", str(key_size), "--spec-ngram-simple-size-m",
@@ -298,6 +298,9 @@ def measure(args, mode, jobs, log):
     def submit(prompt):
         body = dict(prompt=prompt, temperature=0, seed=42, cache_prompt=False, return_tokens=len(jobs)==1,
                     n_predict=args.limit if len(jobs)>1 else 128, ignore_eos=len(jobs)==1)
+        if mode in ("hint16", "hint48"):
+            from key_lookup import draft_record
+            body["qrox_candidates"] = [draft_record(d["prompt"], d.get("lookup"), args.hint_schema) for d in jobs]
         if args.probe_scores:
             body["n_probs"] = 3
         req = Request(root+"/completion", json.dumps(body).encode(), {"Content-Type":"application/json"})
@@ -705,7 +708,7 @@ def main():
     p.add_argument("--candidate-model", type=Path,
                    help="Experimental weights for non-base modes only. Requires base first.")
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=[*sorted(HEAD_ONLY),*EPYC_MODES,*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=[*sorted(HEAD_ONLY),*EPYC_MODES,*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","hint16","hint48","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--probe-scores", action="store_true",
                    help="Compare greedy log probabilities with base, without speed ranking")
@@ -774,7 +777,12 @@ def main():
                    help="Only update K/V and index caches on masked Qwen4 MTP replay")
     p.add_argument("--mtp-prefix", type=float,
                    help="Stop extending a draft below this cumulative probability")
+    p.add_argument("--hint-schema", type=Path, help="JSON with record regex and response template for hint16/48")
     args = p.parse_args()
+    if set(args.modes) & {"hint16", "hint48"}:
+        if not args.hint_schema or not args.six_only or not args.joint_six:
+            p.error("hint modes require --hint-schema --six-only --joint-six")
+        args.hint_schema = json.loads(args.hint_schema.read_text())
     if args.skip_blocks and any(drafting(m)[0] for m in args.modes):
         p.error("--skip-blocks requires non-speculative modes")
     if args.decode_plan and (not args.single_only or args.decode_mass != 100 or any(drafting(m)[0] for m in args.modes)):

@@ -1,0 +1,4 @@
+{
+  "record": "(?P<code>\\S+) 配送先 (?P<city>\\S+) 数量 (?P<units>\\d+)個 単価 (?P<price>\\d+)円 納期 (?P<due>[0-9-]+)",
+  "response": "{\"code\": \"$code\", \"city\": \"$city\", \"units\": $units, \"price\": $price, \"due\": \"$due\"}"
+}

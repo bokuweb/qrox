@@ -153,7 +153,7 @@ index 97608ef..4a56845 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..6a0dde1 100644
+index c91ab11..7a1a5c3 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,42 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -429,9 +429,23 @@ index c91ab11..6a0dde1 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2558,11 +2695,12 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2694,26 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+                 continue;
              }
  
++            // Only continue an exact prefix. The target still samples every position.
++            if (dp.qrox_candidate && !dp.qrox_candidate->empty()) {
++                const auto & hint = *dp.qrox_candidate;
++                dp.result->clear();
++                if (dp.prompt->size() < dp.qrox_input_size) continue;
++                const size_t pos = dp.prompt->size() - dp.qrox_input_size;
++                if (pos < hint.size() && hint[pos] == dp.id_last &&
++                    std::equal(dp.prompt->begin() + dp.qrox_input_size, dp.prompt->end(), hint.begin())) {
++                    const size_t end = std::min(hint.size(), pos + 1 + config.size_mgram);
++                    dp.result->assign(hint.begin() + pos + 1, hint.begin() + end);
++                }
++                continue;
++            }
              *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
 +            if (!windows.empty()) windows[seq_id].trim(*dp.result, dp.n_max);
          }
@@ -445,13 +459,15 @@ index c91ab11..6a0dde1 100644
  };
  
 diff --git a/common/speculative.h b/common/speculative.h
-index 949114f..19d6762 100644
+index 949114f..8c307aa 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
-@@ -79,6 +79,7 @@ struct common_speculative_draft_params {
+@@ -79,6 +79,9 @@ struct common_speculative_draft_params {
      // the target's temp and seed, read only when the drafter samples probabilistically
      float    temp = 1.0f;
      uint32_t seed = LLAMA_DEFAULT_SEED;
++    const llama_tokens * qrox_candidate = nullptr;
++    size_t qrox_input_size = 0;
 +    bool qrox_keep_first = false; // single-slot MTP populated pos0 with the exact pending target embedding
  };
  
@@ -1949,10 +1965,19 @@ index 3a653fe..17b1701 100644
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 0be126f..36893da 100644
+index 0be126f..4d4b9d9 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -4289,7 +4289,14 @@ private:
+@@ -4259,6 +4259,8 @@ private:
+                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                             /* .temp     = */ slot.task->params.sampling.temp,
+                             /* .seed     = */ slot.task->params.sampling.seed,
++                            &slot.task->params.qrox_candidate,
++                            slot.task->tokens.size(),
+                         };
+ 
+                         drafting.push_back(&slot);
+@@ -4289,7 +4291,14 @@ private:
                      GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                  }
  
@@ -1968,3 +1993,29 @@ index 0be126f..36893da 100644
                      GGML_ABORT("failed to remove sequence %d\n", slot.id);
                  }
              }
+@@ -5851,6 +5860,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+                     meta->logit_bias_eog,
+                     data);
+ 
++            if (data.contains("qrox_candidates")) {
++                const auto & hints = data.at("qrox_candidates");
++                if (!hints.is_array() || hints.size() != inputs.size() || !hints.at(i).is_string()) {
++                    throw std::invalid_argument("qrox_candidates requires one string per input");
++                }
++                task.params.qrox_candidate = common_tokenize(ctx_server.vocab, hints.at(i).get<std::string>(), false);
++            }
+             task.apply_chat_session(chat_session);
+ 
+             task.id_slot = json_value(data, "id_slot", -1);
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index e32d2a8..d3ef239 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -80,6 +80,7 @@ struct server_control_response {
+ struct task_params {
+     bool stream          = false;
+     bool include_usage   = false;
++    llama_tokens qrox_candidate;
+     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
+     bool return_tokens   = false;
+     bool return_progress = false;
