@@ -48,7 +48,7 @@ def ownership(layer, rows, workers):
     return loads, sum(map(len, inputs))
 
 
-def tiled_load(layer, rows, workers, adaptive):
+def tiled_load(layer, rows, workers, adaptive, minimum=32):
     """Estimate hot B=512 work in 16x16 microtiles, excluding cold experts."""
     strip = 128
     while adaptive and strip > 16 and 2 * rows < workers * strip:
@@ -56,7 +56,7 @@ def tiled_load(layer, rows, workers, adaptive):
     loads = [0] * workers
     cursor = 0
     for _, hits in sorted(Counter(layer).items()):
-        if hits < 32:
+        if hits < minimum:
             continue
         for _ in range(rows // strip):
             loads[cursor] += (strip // 16) * ((hits + 15) // 16)
@@ -81,7 +81,13 @@ if __name__ == "__main__":
             hits = counts(raw, selected, b)
             print(f"layers={len(selected)} B={b} max={max(hits)}",
                   *(f"at_least_{t}={sum(v for v in hits if v >= t)/sum(hits):.2%}"
-                    for t in (12, 32, 64)))
+                    for t in (12, 16, 32, 64)))
+            if b >= 256:
+                partial = [v for v in hits if 16 <= v < 32]
+                lanes = sum(16*((v+15)//16) for v in partial)
+                if lanes:
+                    print(f"layers={len(selected)} B={b} hits=16..31 assignments={sum(partial)/sum(hits):.2%}",
+                          f"active_lanes={sum(partial)}/{lanes} ({sum(partial)/lanes:.2%})")
 
     if args.workers:
         for b in (128, 512):
@@ -94,12 +100,12 @@ if __name__ == "__main__":
                 print(f"B={b} rows={rows} peak/mean={peak:.4f}",
                       f"worker_vectors={vectors}/{baseline} ({vectors/baseline:.2%})")
         for rows in (512, 2048):
-            for adaptive in (False, True):
+            for adaptive, minimum in ((False, 32), (True, 32), (True, 16)):
                 ratios = []
                 for i in range(0, len(raw), 4096):
-                    strip, load = tiled_load(raw[i:i+4096], rows, args.workers, adaptive)
+                    strip, load = tiled_load(raw[i:i+4096], rows, args.workers, adaptive, minimum)
                     if sum(load):
                         ratios.append(max(load)*args.workers/sum(load))
                 if ratios:
-                    print(f"hot B=512 rows={rows} strip={strip} layers={len(ratios)}",
+                    print(f"hot B=512 rows={rows} strip={strip} minimum={minimum} layers={len(ratios)}",
                           f"mean_peak_ratio={sum(ratios)/len(ratios):.3f} worst={max(ratios):.3f}")

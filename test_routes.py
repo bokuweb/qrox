@@ -14,6 +14,13 @@ class RouteTest(unittest.TestCase):
                 self.assertGreaterEqual(2*rows//strip, n)
         self.assertEqual(tiled_load(layer, 512, 32, True), (32, [4]*16 + [6]*16))
 
+    def test_tile_minimum(self):
+        layer = bytes([0]*15 + [1]*16 + [2]*17 + [3]*31 + [4]*32)
+        for n in (2, 7, 32):
+            for minimum, tiles in ((16, 7), (32, 2)):
+                strip, loads = tiled_load(layer, 512, n, True, minimum)
+                self.assertEqual(sum(loads), 32*tiles)
+
     def test_fixture(self):
         raw = Path(__file__).with_name("profiles").joinpath("m1-qwen4/ledger.routes").read_bytes()
         validate(raw)

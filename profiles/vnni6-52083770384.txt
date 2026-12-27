@@ -1,0 +1,83 @@
+https://github.com/bokuweb/qrox/actions/runs/52083770384
+625b303 synthetic Expert weights, 2 threads, ledger replay (13 layers), 32 thread correctness
+Model name:                              AMD EPYC 9V74 80-Core Processor
+PASS iq4_xs group extremes
+PASS q6_K group extremes
+PASS q5_K group extremes
+PASS shortlist columns=1 threads=7
+PASS shortlist columns=6 threads=7
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.23978e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=6.91414e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+PASS shortlist columns=1 threads=7
+PASS shortlist columns=6 threads=7
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.23978e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=7.62939e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+PASS shortlist columns=1 threads=32
+PASS shortlist columns=6 threads=32
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=2.00272e-05
+PASS q5_K 2048 x 512 max_abs=1.71661e-05
+PASS q6_K 2048 x 512 max_abs=1.52588e-05
+PASS q5_K 512 x 2048 max_abs=7.62939e-06
+PASS q6_K 512 x 2048 max_abs=5.72205e-06
+base = Q6 with weight sums, qrox = VNNI correction only
+iq4_xs K=2048 B=128 max_abs=0
+iq4_xs K=2048 B=512 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=512 max_abs=0
+iq4_xs K=2048 B=128 max_abs=0
+iq4_xs K=2048 B=512 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=512 max_abs=0
+iq4_xs K=2048 B=128 max_abs=0
+iq4_xs K=2048 B=512 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=512 max_abs=0
+128 iq4_xs 2048 9268.1 9222.4 1.005x
+128 q4_K 2048 8136.0 8235.9 0.988x
+128 q5_K 512 11485.9 11752.1 0.977x
+128 q5_K 2048 10766.0 10813.2 0.996x
+128 q6_K 512 11247.3 11185.0 1.006x
+128 q6_K 2048 9531.5 9545.7 0.999x
+Weighted sum (ms) 1168.6 1181.44 0.989x
+UD-Q6_K weighted (ms) 1251.91 1251.62 1.000x
+512 iq4_xs 2048 25320.0 25332.4 1.000x
+512 q4_K 2048 24097.9 23975.1 1.005x
+512 q5_K 512 29522.3 29598.4 0.997x
+512 q5_K 2048 26461.1 26609.3 0.994x
+512 q6_K 512 32069.5 30478.4 1.052x
+512 q6_K 2048 27530.9 25809.0 1.067x
+Weighted sum (ms) 3186.47 3172.85 1.004x
+UD-Q6_K weighted (ms) 3451.02 3309.47 1.043x

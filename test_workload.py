@@ -116,6 +116,8 @@ class Rankings(unittest.TestCase):
             for width in ("hot", "wide"):
                 self.assertEqual(kernel_options(args, mode.replace("epyc", width)),
                                  dict(env, QROX_EXPERT_WIDTH=width))
+            self.assertEqual(kernel_options(args, mode.replace("epyc", "tile")),
+                             dict(env, QROX_EXPERT_WIDTH="wide", QROX_TILE_VNNI="1"))
             self.assertEqual(env["QROX_Q8_PREFILL_DUAL"], "packed")
             for flag in ("PACK", "Q6", "Q6_FACTORS", "Q8", "CONTIGUOUS", "Q8_DECODE_BLOCKS",
                          "Q8_SIX_DUAL", "FOLD_SUMS", "JOIN_SCALES", "PAIR_LOOK", "GROUP_BIAS"):
