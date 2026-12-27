@@ -42,13 +42,20 @@ class qrox_dense final : public tensor_traits_base {
             }
         }
     }
+    static bool row_mode() {
+        static const bool enabled=[] {
+            auto *mode=std::getenv("QROX_GREEDY_HEAD");
+            return mode && !std::strcmp(mode,"signrows");
+        }();
+        return enabled;
+    }
 public:
     static size_t sign_bytes(const ggml_tensor *w) {
         static const bool enabled=[] {
             auto *mode=std::getenv("QROX_GREEDY_HEAD");
             return mode && !std::strcmp(mode,"sign");
         }();
-        return enabled && w->type==GGML_TYPE_Q8_0 && w->ne[0]==2048 &&
+        return (enabled || row_mode()) && w->type==GGML_TYPE_Q8_0 && w->ne[0]==2048 &&
                w->ne[1]==248320 && ggml_is_matrix(w) ?
                w->ne[1]*(sizeof(qrox_sign::Bits)+sizeof(float)) : 0;
     }
@@ -57,7 +64,8 @@ public:
         for(int i=0;i<n;++i) if(ids[i]<0 || ids[i]>=w->ne[1]) return false;
         for(int i=0;i<n;++i) {
             auto *dst=static_cast<block_q8_0 *>(out)+i*(w->ne[0]/32);
-            if(compact(w)) read_row<2,8>(w,ids[i],dst);
+            if(row_mode() && sign_bytes(w)) memcpy(dst,(const block_q8_0*)w->data+64*ids[i],64*sizeof(*dst));
+            else if(compact(w)) read_row<2,8>(w,ids[i],dst);
             else if(paired()) read_row<2>(w,ids[i],dst);
             else read_row<1>(w,ids[i],dst);
         }
@@ -105,6 +113,11 @@ private:
                     if(x[j]>0) bits[i].b[j/64]|=uint64_t(1)<<(j%64);
                 }
                 scale[i]=sum/2048;
+            }
+            if(row_mode()) {
+                memcpy(w->data,data,bytes);
+                fprintf(stderr,"QROX_PACKED_Q8 %s signrows\n",w->name);
+                return 0;
             }
         }
         if(compact(w)) return pack<2,8>(w,data);
@@ -638,6 +651,52 @@ private:
         const int nth=params->nth, ith=params->ith;
         GGML_ASSERT(ggml_is_contiguous(op));
         auto quant=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+        if(row_mode() && sign_bytes(w)) {
+            // Preserve Q8_0 row layout so a candidate costs one row, not a tile.
+            auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
+            auto *bits=(const qrox_sign::Bits*)((const char*)w->data+ggml_nbytes(w));
+            auto *scale=(const float*)(bits+rows);
+            const bool screen=n==1 && !std::strcmp(w->name,"output.weight");
+            for(int c=0;c<n;++c) {
+                auto *src=(const float*)((const char*)x->data+(c%x->ne[1])*x->nb[1]+
+                    (c/x->ne[1]%x->ne[2])*x->nb[2]+(c/x->ne[1]/x->ne[2])*x->nb[3]);
+                block_q8_0 activation[64];
+                quant(src,activation,2048);
+                auto *out=(float*)op->data+c*rows;
+                auto project_row=[&](int r) {
+                    dot(2048,out+r,0,(const block_q8_0*)w->data+64*r,0,activation,0,1);
+                };
+                if(!screen) {
+                    for(int r=rows*ith/nth;r<rows*(ith+1)/nth;++r) project_row(r);
+                    continue;
+                }
+                qrox_sign::Bits input[4]={};
+                qrox_sign::encode(src,input);
+                for(int g=ith;g<32;g+=nth) {
+                    constexpr int group=7760,keep=128;
+                    struct Candidate { float score; int row; };
+                    Candidate top[keep];
+                    auto better=[](Candidate a,Candidate b) {
+                        return a.score==b.score ? a.row<b.row : a.score>b.score;
+                    };
+                    for(int j=0;j<group;++j) {
+                        int r=g*group+j;
+                        out[r]=-INFINITY;
+                        Candidate v{scale[r]*qrox_sign::dot(bits[r],input),r};
+                        if(j<keep) {
+                            top[j]=v;
+                            std::push_heap(top,top+j+1,better);
+                        } else if(better(v,top[0])) {
+                            std::pop_heap(top,top+keep,better);
+                            top[keep-1]=v;
+                            std::push_heap(top,top+keep,better);
+                        }
+                    }
+                    for(int j=0;j<keep;++j) project_row(top[j].row);
+                }
+            }
+            return true;
+        }
         static const bool narrow=[] {
             const char *v=std::getenv("QROX_Q8_WIDTH");
             return v && std::strcmp(v,"4")==0;

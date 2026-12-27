@@ -120,7 +120,7 @@ def prefill_dual_enabled(packed8, env):
 
 
 EPYC_MTP = {"draft4": "all4", "draft6": "pack6", "gather4": "all4", "gather6": "pack6"}
-HEAD_PREFIXES = ("half", "768", "832", "896", "cascade", "sign")
+HEAD_PREFIXES = ("half", "768", "832", "896", "cascade", "sign", "signrows")
 HEAD_ONLY = {"head-full", *(f"head-{prefix}" for prefix in HEAD_PREFIXES)}
 SCREEN_PREFIX = {f"head-{prefix}": prefix for prefix in HEAD_PREFIXES}
 SCREEN_MODES = {}
@@ -394,6 +394,8 @@ def measure(args, mode, jobs, log):
         if mode == "replay" and b"QROX_COPY_REPLAY 4\n" not in startup:
             raise RuntimeError("Missing recurrent replay buffer, see " + log.name)
         if mode in SCREENED or mode in HEAD_ONLY:
+            if mode.endswith("-signrows") and b"QROX_PACKED_Q8 output.weight signrows" not in startup:
+                raise RuntimeError("Missing Qwen4 row screening index")
             if startup.count(b"QROX_PACKED_Q8 output.weight") != 1:
                 raise RuntimeError("Missing packed Qwen4 output head")
             packed8 = startup.count(b"QROX_PACKED_Q8 ")

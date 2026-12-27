@@ -16,7 +16,7 @@ jobs:
           ./build.sh --verify-only
           export QROX_Q8=1
           for pair in 0 1; do
-            for prefix in half 768 832 896 cascade sign; do
+            for prefix in half 768 832 896 cascade sign signrows; do
               echo "pair=$pair prefix=$prefix"
               QROX_Q8_PAIR=$pair QROX_GREEDY_HEAD=$prefix build/head 2 40
             done
