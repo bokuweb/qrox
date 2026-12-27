@@ -1,0 +1,20 @@
+https://github.com/bokuweb/qrox/actions/runs/52070158442
+e34c5a7, auto vs balanced, synthetic packed Experts, 2 threads, joined factors, ledger routes, checksum match
+Model name:                              AMD EPYC 9V74 80-Core Processor
+B type K baseline_us qrox_us speedup
+128 iq4_xs 2048 13059.9 13132.6 0.994x
+128 q4_K 2048 8445.1 8418.9 1.003x
+128 q5_K 512 11768.1 11772.6 1.000x
+128 q5_K 2048 10991.5 11050.2 0.995x
+128 q6_K 512 10906.9 11073.5 0.985x
+128 q6_K 2048 9403.4 9303.8 1.011x
+Weighted sum (ms) 1254.02 1256.34 0.998x
+UD-Q6_K weighted (ms) 1239.36 1243.13 0.997x
+512 iq4_xs 2048 50370.0 50428.8 0.999x
+512 q4_K 2048 32245.4 32297.1 0.998x
+512 q5_K 512 39746.6 39756.0 1.000x
+512 q5_K 2048 36482.5 36519.4 0.999x
+512 q6_K 512 38746.9 39084.5 0.991x
+512 q6_K 2048 32715.4 32628.2 1.003x
+Weighted sum (ms) 4519.28 4526.3 0.998x
+UD-Q6_K weighted (ms) 4287.66 4298.15 0.998x

@@ -456,7 +456,7 @@ def main():
     p.add_argument("--no-checkpoints", action="store_true",
                    help="Disable context snapshots for independent prompts on both servers")
     p.add_argument("--low-memory", action="store_true", help="Disable weight repacking and startup warmup")
-    p.add_argument("--expert-width", choices=("4","6","8","auto","balanced","hybrid","pairs","tiles6","down6","skew"), default="4",
+    p.add_argument("--expert-width", choices=("4","6","8","auto","hybrid","pairs","tiles6","down6","skew"), default="4",
                    help="Maximum tokens sharing an Expert projection for batches above 8")
     p.add_argument("--pair-q8", action="store_true", help="Group scales for consecutive Q8_0 blocks in dense modes")
     p.add_argument("--bf16", action="store_true", help="Repack BF16 projections for non-base modes on AVX-512 BF16")
