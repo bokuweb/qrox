@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       decode:
-        description: Compare native Q8 row groups in single-token decode on EPYC
+        description: Compare cached activation scales in native Q8 decode on EPYC
         type: boolean
         default: false
       rows:
@@ -28,11 +28,9 @@ jobs:
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
             ./build.sh --verify-only
             export QROX_STREAM=1 QROX_STREAM_NATIVE_DECODE=1
-            for rows in 2 4 8 8 4 2; do
-              echo "Group=$rows"
-              QROX_NATIVE_ROWS=$rows QROX_STREAM_SMALL=1 build/dense 7 1
-              QROX_NATIVE_ROWS=$rows build/dense 2 12
-            done
+            QROX_STREAM_SMALL=1 build/dense 7 1
+            build/dense 2 12
+            build/dense 2 12
             exit 0
           fi
           if [[ "${{ inputs.rows }}" == true ]]; then

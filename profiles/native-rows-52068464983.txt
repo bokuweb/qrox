@@ -1,0 +1,21 @@
+https://github.com/bokuweb/qrox/actions/runs/52068464983
+433a107 native Q8_0, small 7 threads, full 2 threads
+Model name:                              AMD EPYC 9V45 96-Core Processor
+Group=2
+NativeRows B=1 matrices=6 bytes=15771648 runs=1 max_abs=0 base_ms=35.983 rows_ms=36.001 0.999x
+NativeRows B=1 matrices=413 bytes=2401189888 runs=12 max_abs=0 base_ms=64.565 rows_ms=112.778 0.572x
+Group=4
+NativeRows B=1 matrices=6 bytes=15771648 runs=1 max_abs=0 base_ms=36.001 rows_ms=35.999 1.000x
+NativeRows B=1 matrices=413 bytes=2401189888 runs=12 max_abs=0 base_ms=60.884 rows_ms=95.672 0.636x
+Group=8
+NativeRows B=1 matrices=6 bytes=15771648 runs=1 max_abs=0 base_ms=36.002 rows_ms=40.998 0.878x
+NativeRows B=1 matrices=413 bytes=2401189888 runs=12 max_abs=0 base_ms=60.935 rows_ms=86.125 0.708x
+Group=8
+NativeRows B=1 matrices=6 bytes=15771648 runs=1 max_abs=0 base_ms=35.972 rows_ms=38.004 0.947x
+NativeRows B=1 matrices=413 bytes=2401189888 runs=12 max_abs=0 base_ms=60.790 rows_ms=89.573 0.679x
+Group=4
+NativeRows B=1 matrices=6 bytes=15771648 runs=1 max_abs=0 base_ms=36.000 rows_ms=36.000 1.000x
+NativeRows B=1 matrices=413 bytes=2401189888 runs=12 max_abs=0 base_ms=59.632 rows_ms=93.891 0.635x
+Group=2
+NativeRows B=1 matrices=6 bytes=15771648 runs=1 max_abs=0 base_ms=36.001 rows_ms=35.998 1.000x
+NativeRows B=1 matrices=413 bytes=2401189888 runs=12 max_abs=0 base_ms=58.968 rows_ms=109.355 0.539x
