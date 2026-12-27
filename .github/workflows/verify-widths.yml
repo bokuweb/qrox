@@ -2,6 +2,10 @@ name: Q8 speculative verification widths
 on:
   workflow_dispatch:
     inputs:
+      offset:
+        description: Test two-block Q8 decode with precomputed VNNI correction
+        type: boolean
+        default: false
       batch:
         description: Compare native batch decode against ordinary and packed Q8 on EPYC
         type: boolean
@@ -32,6 +36,17 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.offset }}" == true ]]; then
+            ./build.sh --verify-only
+            export QROX_STREAM=1 QROX_STREAM_NATIVE_DECODE=1
+            QROX_NATIVE_OFFSET=1 QROX_STREAM_SMALL=1 build/dense 7 1
+            for mode in 0 1 1 0; do
+              echo "Offset=$mode"
+              QROX_NATIVE_OFFSET=$mode build/dense 2 12
+            done
+            objdump -d build/qrox/bin/libggml-cpu.so | awk '/^[0-9a-f]+ <.*>:/ {on=($0 ~ /<qrox_q8_(decode|offset)/)} on&&/vpdpbusd.*zmm/ {n++;if(n<=3)print} END{if(!n)exit 1}'
+            exit 0
+          fi
           if [[ "${{ inputs.batch }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
             ./build.sh --verify-only

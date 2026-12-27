@@ -500,19 +500,62 @@ index 24f11e8..d816170 100644
      target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})
      target_compile_definitions(${GGML_CPU_NAME} PRIVATE ${ARCH_DEFINITIONS})
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
-index 72a7519..0ff2d02 100644
+index 72a7519..d095f58 100644
 --- a/ggml/src/ggml-cpu/arch/x86/quants.c
 +++ b/ggml/src/ggml-cpu/arch/x86/quants.c
-@@ -1434,6 +1434,126 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
+@@ -1434,6 +1434,169 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
  #endif
  }
  
 +#if defined(__AVX512VNNI__) && defined(__AVX2__)
++#if defined(__AVX512BW__) && defined(__AVX512DQ__)
++static inline __m512i qrox_load_q8_pair(const block_q8_0 * x) {
++    return _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) x[0].qs)),
++                             _mm256_loadu_si256((const __m256i *) x[1].qs), 1);
++}
++
++static bool qrox_q8_offset(int nb, float * out, const char * weights, size_t stride,
++                           const block_q8_0 * y, int64_t count) {
++    const __m512i flip = _mm512_set1_epi8(-128);
++    const __m512i zero = _mm512_setzero_si512();
++    __m512i qy[8192/64], correction[8192/64];
++    float dy[8192/QK8_0];
++    for (int b = 0; b < nb; b += 2) {
++        const __m512i v = qrox_load_q8_pair(y+b);
++        // The original PSIGNB path wraps on negation of -128.
++        if (_mm512_cmpeq_epi8_mask(v, flip)) return false;
++        qy[b/2] = v;
++        // Each unsigned dot below adds 128 * sum(y) per four-byte lane.
++        correction[b/2] = _mm512_sub_epi32(zero, _mm512_dpbusd_epi32(zero, flip, v));
++        dy[b] = GGML_CPU_FP16_TO_FP32(y[b].d);
++        dy[b+1] = GGML_CPU_FP16_TO_FP32(y[b+1].d);
++    }
++    for (int64_t r = 0; r < count; ++r) {
++        const block_q8_0 * x = (const block_q8_0 *) (weights + r*stride);
++        __m256 acc = _mm256_setzero_ps();
++        for (int b = 0; b < nb; b += 2) {
++            const __m512i u = _mm512_xor_si512(qrox_load_q8_pair(x+b), flip);
++            const __m512 dots = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(correction[b/2], u, qy[b/2]));
++            const __m256 d0 = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[b].d) * dy[b]);
++            const __m256 d1 = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[b+1].d) * dy[b+1]);
++            acc = _mm256_fmadd_ps(d0, _mm512_castps512_ps256(dots), acc);
++            acc = _mm256_fmadd_ps(d1, _mm512_extractf32x8_ps(dots, 1), acc);
++        }
++        out[r] = hsum_float_8(acc);
++    }
++    return true;
++}
++#endif
++
 +// Keep the native Q8 block order and cache the activation scales as FP32.
 +void qrox_q8_decode(int n, float * out, const char * weights, size_t stride,
 +                    const void * inputs, int64_t count) {
 +    const block_q8_0 * y = inputs;
 +    const int nb = n/QK8_0;
++#if defined(__AVX512BW__) && defined(__AVX512DQ__)
++    const char * opt = getenv("QROX_NATIVE_OFFSET");
++    if (opt && opt[0] == '1' && !opt[1] && qrox_q8_offset(nb, out, weights, stride, y, count)) return;
++#endif
 +    __m256i qy[8192/QK8_0];
 +    float dy[8192/QK8_0];
 +    for (int b = 0; b < nb; ++b) {
