@@ -1,0 +1,39 @@
+https://github.com/bokuweb/qrox/actions/runs/52190409527
+e5660fa, synthetic Q8_0, 2 threads, ref=six-dual 1 + prefill registers
+Model name:                              Intel(R) Xeon(R) 6975P-C
+-- The CXX compiler identification is GNU 13.3.0
+-- The CXX compiler identification is GNU 13.3.0
+packed pair=0 vpdpbusd=96 zmm_rsp=24 broadcasts=60 zmm_mov_loads=16
+quad pair=0 vpdpbusd=96 zmm_rsp=0 broadcasts=30 zmm_mov_loads=32
+dotpair pair=0 vpdpbusd=96 zmm_rsp=12 broadcasts=60 zmm_mov_loads=16
+six-base pair=0 vpdpbusd=180 zmm_rsp=24 broadcasts=102 zmm_mov_loads=30
+six-dotpair pair=0 vpdpbusd=188 zmm_rsp=43 broadcasts=106 zmm_mov_loads=32
+registers pair=0 vpdpbusd=96 zmm_rsp=0 broadcasts=60 zmm_mov_loads=16
+packed pair=1 vpdpbusd=96 zmm_rsp=24 broadcasts=60 zmm_mov_loads=16
+quad pair=1 vpdpbusd=96 zmm_rsp=0 broadcasts=30 zmm_mov_loads=32
+dotpair pair=1 vpdpbusd=96 zmm_rsp=0 broadcasts=60 zmm_mov_loads=16
+six-base pair=1 vpdpbusd=192 zmm_rsp=24 broadcasts=108 zmm_mov_loads=32
+six-dotpair pair=1 vpdpbusd=192 zmm_rsp=36 broadcasts=108 zmm_mov_loads=32
+registers pair=1 vpdpbusd=96 zmm_rsp=0 broadcasts=60 zmm_mov_loads=16
+Matched pair=0
+Matched pair=1
+Dotpair=ref
+Stream B=1 matrices=413 bytes=2401189888 runs=9 max_abs=8.7738e-05 base_ms=131.062 packed_ms=76.491 1.713x
+Stream B=6 matrices=413 bytes=2401189888 runs=9 max_abs=0.000106812 base_ms=285.753 packed_ms=79.147 3.610x
+Stream B=128 matrices=412 bytes=1860845568 runs=1 max_abs=0.000106812 base_ms=2325.011 packed_ms=567.176 4.099x
+Dotpair=dotpair
+Stream B=1 matrices=413 bytes=2401189888 runs=9 max_abs=8.7738e-05 base_ms=132.594 packed_ms=76.342 1.737x
+Stream B=6 matrices=413 bytes=2401189888 runs=9 max_abs=0.000106812 base_ms=285.821 packed_ms=80.873 3.534x
+Stream B=128 matrices=412 bytes=1860845568 runs=1 max_abs=0.000106812 base_ms=2326.228 packed_ms=589.711 3.945x
+Matched six bytes=44812544
+Matched long bytes=692289536
+Dotpair=dotpair
+Stream B=1 matrices=413 bytes=2401189888 runs=9 max_abs=8.7738e-05 base_ms=130.653 packed_ms=76.007 1.719x
+Stream B=6 matrices=413 bytes=2401189888 runs=9 max_abs=0.000106812 base_ms=285.467 packed_ms=80.855 3.531x
+Stream B=128 matrices=412 bytes=1860845568 runs=1 max_abs=0.000106812 base_ms=2324.508 packed_ms=582.715 3.989x
+Matched six bytes=44812544
+Matched long bytes=692289536
+Dotpair=ref
+Stream B=1 matrices=413 bytes=2401189888 runs=9 max_abs=8.7738e-05 base_ms=131.052 packed_ms=76.463 1.714x
+Stream B=6 matrices=413 bytes=2401189888 runs=9 max_abs=0.000106812 base_ms=286.093 packed_ms=78.994 3.622x
+Stream B=128 matrices=412 bytes=1860845568 runs=1 max_abs=0.000106812 base_ms=2326.447 packed_ms=575.431 4.043x

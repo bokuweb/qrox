@@ -379,6 +379,16 @@ class Rankings(unittest.TestCase):
         result = report([long("base", 40), dict(long("qrox", 10), prompt_q4=True)])
         self.assertIn("uses Q4 prompt projections. Excluded", result)
 
+    def test_dotpair_changes_only_selected_projection(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for bits in ("4", "6"):
+            ref = kernel_options(args, "registers" + bits)
+            for mode, key in (("dotpair", "QROX_Q8_PREFILL_DUAL"), ("sixpair", "QROX_Q8_SIX_DUAL")):
+                opts = kernel_options(args, mode + bits)
+                self.assertEqual(opts, {**ref, key: "dotpair"})
+                self.assertTrue(prefill_dual_enabled(412, opts))
+                self.assertEqual(drafting(mode + bits), ([], []))
+
     def test_epyc_hint_uses_identical_kernels_to_unhinted_control(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         for bits in ("4", "6"):

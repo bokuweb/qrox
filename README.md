@@ -3220,3 +3220,31 @@ python3 decode_routes.py profiles/m1-qwen4/single.routes /path/to/UD-Q4_K_M/*.gg
 | Python | 対照 | 125 | 61 | 139 | 12.15 |
 
 全条件で通常生成と出力ハッシュが一致し、呼び出し回数と処理行数もシミュレーション通り。Rust の候補計算時間は 759 → 500 ms で、生成全体の短縮 4110 ms の一部しか説明できない。Python は遅くなり、調整に使った入力のみでの結果なので、既定値は維持した。
+
+### 32行 × 6列の VNNI 命令を2本ずつ並べる
+
+`kernels/dense.inc` の再配置済み Q8_0 で、入力4バイトを1回ブロードキャストし、16行ずつ異なる重みに対して `vpdpbusd` を2本続けて実行する。GCC / Clang の AVX-512 VNNI 用インラインアセンブリを使用する。6列では4ブロック先読みを併用し、長文では先読みを無効にする。重みの形式、作業領域、積和順は同じ。対象外の列数、行数、端数は既存経路に渡す。
+
+| 比較モード | 変更する設定 | 対象 |
+| --- | --- | --- |
+| registers4 / registers6 | 対照 | 既存の6列先読みと長文のレジスタ版 |
+| sixpair4 / sixpair6 | QROX_Q8_SIX_DUAL=dotpair | 6列のみ |
+| dotpair4 / dotpair6 | QROX_Q8_PREFILL_DUAL=dotpair | 16列以上で6列ずつ処理する部分 |
+
+```sh
+python3 profile_prefill_asm.py --cxx clang++ --target x86_64-linux-gnu
+gh workflow run prefill-dual.yml -f dotpair=true
+python3 workload.py "$model" cases.json --threads 32 --runs 3 --six-only \
+  --modes base registers4 sixpair4 dotpair4 --out build/epyc-dotpair4
+```
+
+UD-Q6_K ではモード末尾を 6 に変更する。命令数は単体関数の静的な集計で、ループの展開度に依存する。Apple Clang 21 の znver4 向け出力では、6列の ZMM と RSP を含む命令は標準配置で 2 → 0、ペア配置で 36 → 0。長文用はともに 0。
+
+Xeon 6975P-C、GCC 13.3、2スレッドの合成測定。各ジョブで対照 → 試作 → 試作 → 対照の順に実行。6列は413行列で各9回の中央値、128列は412行列で各1回を取り、条件ごとに平均した。
+
+| 実装 | 6列 対照 → 試作 (ms) | 128列 対照 → 試作 (ms) |
+| --- | ---: | ---: |
+| [初回](profiles/dotpair-52189799157.txt) | 80.13 → 88.70 | 560.74 → 1088.25 |
+| [GCC で内側を8回展開](profiles/dotpair-52190409527.txt) | 79.07 → 80.86 | 571.30 → 586.21 |
+
+GCC の長文用単体関数では標準配置の ZMM と RSP を含む命令が試作の展開前46か所から展開後12か所に減った。既存版は0か所。展開後も6列で2.27%、128列で2.61%遅いため既定値は維持。両ジョブで対照と試作は端数を含む両配置のテスト、6列を含む出力 44,812,544 バイト、128列の出力 692,289,536 バイトで一致。標準 ggml との最大絶対差は6列・128列とも 0.000106812。EPYC 実機やモデル全体の速度は未測定。

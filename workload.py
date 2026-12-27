@@ -113,7 +113,7 @@ def decode_tiles(packed8, env):
 
 def prefill_dual_enabled(packed8, env):
     """Configuration eligibility. Column and tile counts vary by operation."""
-    return (bool(packed8) and env.get("QROX_Q8_PREFILL_DUAL") in ("1", "packed", "panel", "registers", "quad", "quad256")
+    return (bool(packed8) and env.get("QROX_Q8_PREFILL_DUAL") in ("1", "packed", "panel", "registers", "quad", "quad256", "dotpair")
             and env.get("QROX_Q8_WIDTH") != "4"
             and env.get("QROX_Q8_PANEL") != "1"
             and env.get("QROX_Q8_INTERLEAVE") not in ("1", "group"))
@@ -137,7 +137,8 @@ for suffix, backend in (("4", "all4"), ("6", "pack6")):
 SCREEN_PREFIX["verify-signrows"] = "verify-signrows"
 SCREENED = set(SCREEN_PREFIX)
 EPYC_HINT = {"epyc4-hint48": "all4", "epyc6-hint48": "pack6"}
-EPYC_REGISTERS = {"registers4": "all4", "registers6": "pack6"}
+EPYC_REGISTERS = {prefix + suffix: base for prefix in ("registers", "dotpair", "sixpair")
+                  for suffix, base in (("4", "all4"), ("6", "pack6"))}
 HINT_MODES = {"hint48", "hint16", *EPYC_HINT}
 EPYC_MODES = {**EPYC_HINT, **EPYC_REGISTERS, **EPYC_MTP, **SCREEN_MODES, "krange4": "all4", "krange6": "pack6", "align4": "all4", "epyc4": "all4", "epyc6": "pack6",
               "hot4": "all4", "hot6": "pack6", "wide4": "all4", "wide6": "pack6",
@@ -177,6 +178,10 @@ def kernel_options(args, mode):
             options["QROX_SHARE_SIX"] = "1"
         if mode in EPYC_HINT or mode in EPYC_REGISTERS:
             options.update(QROX_SHARE_SIX="1", QROX_Q8_PREFILL_DUAL="registers")
+        if mode.startswith("dotpair"):
+            options["QROX_Q8_PREFILL_DUAL"] = "dotpair"
+        if mode.startswith("sixpair"):
+            options["QROX_Q8_SIX_DUAL"] = "dotpair"
         if mode == "align4":
             options["QROX_ALIGN_WORDS"] = "1"
         if mode in ("teams4", "teams6"):
@@ -567,14 +572,17 @@ def measure(args, mode, jobs, log):
                     packed_bf16=packed_bf16, packed_tensors=packed_bf16+packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
                     expert_width=env["QROX_EXPERT_WIDTH"] if env["QROX_PACK"] == "1" else None,
                     q8_half_requested=env.get("QROX_Q8_HALF","0") if packed8 else "0",
-                    q8_six_dual=bool(packed8) and env.get("QROX_Q8_SIX_DUAL")=="1",
+                    q8_six_dual=bool(packed8) and env.get("QROX_Q8_SIX_DUAL") in ("1", "dotpair"),
                     q8_pair=env["QROX_Q8_PAIR"] == "1",
                     q8_verify_split=bool(packed8) and env.get("QROX_Q8_VERIFY_SPLIT")=="1",
                     q8_prefill_dual=prefill_dual_enabled(packed8, env),
                     q8_prefill_packed=prefill_dual_enabled(packed8, env)
-                        and env.get("QROX_Q8_PREFILL_DUAL") in ("packed", "panel", "registers", "quad", "quad256"),
+                        and env.get("QROX_Q8_PREFILL_DUAL") in ("packed", "panel", "registers", "quad", "quad256", "dotpair"),
                     q8_prefill_registers=prefill_dual_enabled(packed8, env)
                         and env.get("QROX_Q8_PREFILL_DUAL")=="registers",
+                    q8_prefill_dotpair=prefill_dual_enabled(packed8, env)
+                        and env.get("QROX_Q8_PREFILL_DUAL")=="dotpair",
+                    q8_six_dotpair_requested=bool(packed8) and env.get("QROX_Q8_SIX_DUAL")=="dotpair",
                     q8_prefill_quad=prefill_dual_enabled(packed8, env)
                         and env.get("QROX_Q8_PREFILL_DUAL")=="quad",
                     q8_prefill_quad256=prefill_dual_enabled(packed8, env)
@@ -594,7 +602,7 @@ def measure(args, mode, jobs, log):
                     q8_panel=bool(packed8) and env.get("QROX_Q8_PANEL")=="1",
                     q8_interleave=(env.get("QROX_Q8_INTERLEAVE","0") if packed8
                         and env.get("QROX_Q8_PANEL")!="1" and env.get("QROX_Q8_WIDTH")!="4" else "0"),
-                    q8_six_dual_requested=bool(packed8) and env.get("QROX_Q8_SIX_DUAL")=="1",
+                    q8_six_dual_requested=bool(packed8) and env.get("QROX_Q8_SIX_DUAL") in ("1", "dotpair"),
                     q8_six=env.get("QROX_Q8_SIX","default") if packed8 else None,
                     q8_width=(4 if env.get("QROX_Q8_WIDTH") == "4" else 8) if packed8 else None)
     finally:
