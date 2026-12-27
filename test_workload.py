@@ -284,3 +284,34 @@ class Rankings(unittest.TestCase):
         data["tokens"].reverse()
         with self.assertRaises(RuntimeError):
             greedy_scores(data)
+
+
+class CandidateModel(unittest.TestCase):
+    def test_abba_uses_correct_model_and_never_ranks(self):
+        import json
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original, alternate = root / "original", root / "alternate"
+            original.touch()
+            alternate.touch()
+            cases = root / "cases"
+            cases.write_text(json.dumps({"single": "test"}))
+            argv = ["workload.py", str(original), str(cases), "--candidate-model", str(alternate),
+                    "--modes", "base", "qrox", "--runs", "2", "--single-only", "--out", str(root / "out")]
+            seen = []
+
+            def measure(args, mode, jobs, log):
+                seen.append((mode, args.model))
+                row = single(mode, 10)
+                row["timings"][0]["_ids"] = [1, 2] if mode=="base" else [1, 3]
+                return row
+
+            out = io.StringIO()
+            with patch("sys.argv", argv), patch.object(workload, "measure", measure), contextlib.redirect_stdout(out):
+                workload.main()
+            self.assertEqual(seen, [("base", original), ("qrox", alternate),
+                                    ("qrox", alternate), ("base", original)])
+            self.assertNotIn("best=", out.getvalue())
+            rows = list(map(json.loads, (root / "out/results.jsonl").read_text().splitlines()))
+            self.assertEqual([r["alternate_weights"] for r in rows], [False, True, True, False])
+            self.assertEqual([r["matching_prefix"] for r in rows], [2, 1, 1, 2])

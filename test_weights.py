@@ -112,3 +112,29 @@ class Weights(unittest.TestCase):
         self.assertIn("Stream QROX_Q8_FOUR=1 base=90.000 ms off=80.000 ms on=64.000 ms", out.getvalue())
         with self.assertRaises(ValueError):
             summarize({(2048,248320):1}, lines[:-1])
+
+
+class Requant(unittest.TestCase):
+    def test_rewrite_offsets_and_untouched_payload(self):
+        from requant_dense import rewrite
+        from weights import tensor_index
+        names = [b"blk.0.attn_q.weight", b"blk.40.attn_q.weight", b"output.weight"]
+        header = struct.pack("<4sIQQ", b"GGUF", 3, 3, 0)
+        for i, name in enumerate(names):
+            header += struct.pack("<Q", len(name)) + name + struct.pack("<IQQIQ", 2, 32, 2, 8, 96*i)
+        data = header.ljust((len(header)+31)//32*32, b"\0")
+        data += b"".join((bytes([i])*68).ljust(96, b"\0") for i in range(1,4))
+        for target, size in [(2, 36), (6, 44)]:
+            dst = io.BytesIO()
+            self.assertEqual(rewrite(io.BytesIO(data), dst, target, lambda b: b[:size]),
+                             (2, (68-size)*2))
+            dst.seek(0)
+            base, entries = tensor_index(dst)
+            self.assertEqual(entries, [(n.decode(), (32, 2), t, off)
+                for n,t,off in zip(names,[target,8,target],[0,64,160])])
+            for i, (_,_,_,off) in enumerate(entries,1):
+                dst.seek(base+off)
+                length = 68 if i==2 else size
+                self.assertEqual(dst.read(length), bytes([i])*length)
+            with self.assertRaises(ValueError):
+                rewrite(io.BytesIO(data[:-40]), io.BytesIO(), target, lambda b: b[:size])

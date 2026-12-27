@@ -613,3 +613,33 @@ done
 | 0 | 25.73 | 52.80 | 3.25 | 0.94 | 2.405 |
 
 各 2 回の平均デコード時間は 40.90 → 36.46 秒。単独生成は 3.39 → 3.48 tok/s。候補生成とキャッシュ更新はデコードの内数。メモリ 32 GiB の端末で重みが約 35 GB あり、ページングや測定順の影響を切り離せない。
+
+## Dense 行列だけを再量子化する実験
+
+元の UD-Q4_K_M を使う llama.cpp と、Q8_0 の 413 行列を Q4_0 に変換して使う qrox を比較した。両方とも CPU で入力は同一。重みと実行系の両方が異なるので、同一モデルの高速化評価から除外する。元の重みのまま使う設定が既定。
+
+```sh
+python3 requant_dense.py "$model" build/light4
+python3 requant_dense.py "$model" build/light4 --verify-only
+python3 weights.py build/light4/*.gguf
+python3 smoke_cases.py > build/key-source.json
+python3 workload.py "$model" build/key-source.json --candidate-model build/light4/*00001-of-00002.gguf \
+    --modes base qrox --threads 4 --ctx 1024 --low-memory --runs 1 --single-only --out build/light4-test
+python3 workload.py "$model" build/key-source.json --candidate-model build/light4/*00001-of-00002.gguf \
+    --modes base qrox --threads 6 --ctx 2048 --low-memory --runs 1 --six-only --out build/light4-six
+```
+
+`model` は元の第1分割ファイル。変換にはビルド済みの libggml-base を使う。新しいディレクトリに第1分割を作成するため約23 GBの空きが必要。第2分割は元ファイルへのシンボリックリンク。GGUFのモデル名などのメタデータは元と同じなので、ディレクトリ名で区別する。`--verify-only` は再変換した全バイトを照合し、第2分割の参照先も検査する。実測に使ったファイルで照合成功。`--type q5_0` も選べるが実モデルでは未測定。
+
+論理読み出し量は1トークンあたり3,190,034,944バイトから2,060,063,232バイトに減った。DRAMから実際に転送した量は未測定。各条件1回、元モデルを先に実行。システムのスワップ使用量が約11.7 GBあり、別の試行と絶対時間を比較する際は注意が必要。
+
+[結果とハッシュ](dense-requant.jsonl)
+
+| 実行系と使用重み | 単独生成 tok/s | 先頭一致 | 6件完了 | 正解 |
+|---|---:|---:|---:|---:|
+| llama.cpp、元の重み | 3.467 | 128/128 | 446.24 秒 | 30/30 |
+| qrox、Dense Q4_0 | 3.139 | 18/128 | 227.49 秒 | 30/30 |
+
+単独は0.91倍で19番目のトークンが変わった。台帳は全文のまま双方5,041トークン入力、297トークン出力。6件すべての出力テキストのハッシュが一致し、完了時間の比は1.96倍。別試行の通常重みの qrox でも232.51秒を記録しており、再量子化の効果をこの1組から特定できない。
+
+6件実行時のサーバーを macOS sample で各3秒間、5 ms間隔で計測。元の重みはプロセス開始後約340秒で Q5_K の内積が1,277、Q6_K が835サンプル。軽量版は約210秒で Q5_K が1,045、Q4_K が806サンプル。軽量版は240秒で終了し、同じ経過時間での採取はできなかった。入力処理中の異なる層での短い観測で、全期間の演算比率や EPYC での比率は推定できない。

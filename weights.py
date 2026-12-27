@@ -7,12 +7,12 @@ import struct
 import re
 
 # GGML type -> label, elements per block, bytes per block
-FORMATS = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 8: ("Q8_0", 32, 34),
+FORMATS = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 2: ("Q4_0", 32, 18), 6: ("Q5_0", 32, 22), 8: ("Q8_0", 32, 34),
            12: ("Q4_K", 256, 144), 13: ("Q5_K", 256, 176),
            14: ("Q6_K", 256, 210), 23: ("IQ4_XS", 256, 136), 30: ("BF16", 1, 2)}
 
 
-def tensor_index(f):
+def tensor_index(f, *, layout=False):
     """Return aligned data start and descriptors including relative offsets."""
     def read(fmt):
         return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
@@ -43,12 +43,16 @@ def tensor_index(f):
         else:
             skip(kind)
     entries = []
+    descriptors = []
     for _ in range(count):
         name = f.read(read("<Q")).decode()
         shape = tuple(read("<Q") for _ in range(read("<I")))
+        if layout:
+            descriptors.append(f.tell())
         kind = read("<I")
         entries.append((name, shape, kind, read("<Q")))
-    return (f.tell() + alignment - 1) // alignment * alignment, entries
+    base = (f.tell() + alignment - 1) // alignment * alignment
+    return (base, entries, descriptors, alignment) if layout else (base, entries)
 
 
 def tensors(f):

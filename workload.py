@@ -475,6 +475,9 @@ def select(results):
         if not grouped:
             continue
         compare_modes(grouped, parallel)
+        if any(r.get("alternate_weights") for rows in grouped.values() for r in rows):
+            print("Experimental weight comparison only. Excluded from same-model speed ranking.")
+            continue
         metric = "single_tps" if parallel == 1 else "seconds"
         references = {r["timings"][0]["token_hash"] for r in grouped.get("base", [])} if parallel==1 else set()
         def eligible(rows):
@@ -502,6 +505,8 @@ def select(results):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
+    p.add_argument("--candidate-model", type=Path,
+                   help="Experimental weights for non-base modes only. Requires base first.")
     p.add_argument("cases", type=Path)
     p.add_argument("--modes", nargs="+", choices=[*EPYC_MODES,*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
@@ -541,6 +546,9 @@ def main():
         p.error("--mtp-prefix must be in (0,1]")
     if args.mtp_min is not None and not 0 <= args.mtp_min <= 1:
         p.error("--mtp-min must be in [0,1]")
+    if args.candidate_model and (not args.candidate_model.is_file() or
+                                 args.modes[0] != "base" or len(args.modes) < 2):
+        p.error("--candidate-model requires an existing file and base followed by candidate modes")
     if args.probe_scores and (not args.single_only or args.modes[0] != "base"):
         p.error("--probe-scores requires --single-only and base first")
     cases = json.loads(args.cases.read_text())
@@ -584,7 +592,12 @@ def main():
                         retrieved = sum(a["prompt"] != b["prompt"] for a,b in zip(jobs, selected))
                         lookup_seconds = time.monotonic() - started
                     with (args.out/f"{mode}-{i}-{len(jobs)}.log").open("x") as log:
-                        row=measure(args,mode,selected,log)
+                        run_args = args
+                        if args.candidate_model and mode != "base":
+                            run_args = argparse.Namespace(**dict(vars(args), model=args.candidate_model))
+                        row=measure(run_args,mode,selected,log)
+                        if args.candidate_model:
+                            row["alternate_weights"] = mode != "base"
                     if args.key_lookup and len(jobs) == 6:
                         row.update(retrieved_docs=retrieved, lookup_seconds=lookup_seconds)
                         row["seconds"] += lookup_seconds
