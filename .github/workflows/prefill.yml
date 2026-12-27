@@ -61,7 +61,10 @@ jobs:
           if [[ "${{ inputs.tail }}" == true ]]; then
             unset PROFILE_ALL_BATCHES
             export PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes PROFILE_PREFILL=1 QROX_NATIVE4=stock
-            QROX_EXPERT_WIDTH=tail4 build/verify 7
+            QROX_ROUTES=1 QROX_EXPERT_WIDTH=tail4 build/verify 7 2>verify-tail.log || { tail -20 verify-tail.log; exit 1; }
+            for type in iq4_xs q4_K q5_K q6_K; do
+              grep -im1 -E "QROX_TILED .*tokens=65 .*type=$type .*tails=6$" verify-tail.log
+            done
             QROX_ROUTES=1 QROX_COMPARE_TAIL=1 ./profile.sh 2 208 2>profile.err || { tail -20 profile.err; exit 1; }
             grep 'max_abs=' profile.err | sort -u
             grep -E 'tails=[1-9]' profile.err | sort -u | sed -n '1,8p'

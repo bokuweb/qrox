@@ -131,7 +131,8 @@ static void check(ggml_type type, int k, int rows, int streams, int threads) {
     const char *width=getenv("QROX_EXPERT_WIDTH");
     bool skew=type==GGML_TYPE_Q6_K && width && !strcmp(width,"skew");
     bool hot=width && (!strcmp(width,"hot") || !strcmp(width,"wide"));
-    int longest=hot ? 256 : skew ? 65 : 25;
+    bool tail=width && !strcmp(width,"tail4");
+    int longest=hot ? 256 : (skew || tail) ? 65 : 25;
     std::vector<float> inputs(longest*streams*k);
     std::generate(inputs.begin(), inputs.end(), random_value);
     float max_err=0;
@@ -145,13 +146,14 @@ static void check(ggml_type type, int k, int rows, int streams, int threads) {
         auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, n);
         for (int i=0; i<8*n; ++i)
             ((int32_t *)ids->data)[i] = i%17 == 3 && (!skew || (i+i/8)%8!=0) ? -1 : chosen[(i+i/8)%8];
-        if(hot) {
+        if(hot || tail) {
             // Same prefixes before and after packing. Mix hits on both sides of
-            // both tile thresholds with skipped slots and a full 256 hits.
+            // the tile and remainder thresholds with skipped slots.
+            const int tail_hits[]={16,17,18,19,20,21,36,65};
             const int hits[]={15,16,17,31,32,33,127,256};
             for(int i=0;i<8*n;++i) {
                 const int e=(i+i/8)%8;
-                ((int32_t *)ids->data)[i]=i/8<hits[e] ? chosen[e] : -1;
+                ((int32_t *)ids->data)[i]=i/8<(tail ? tail_hits[e] : hits[e]) ? chosen[e] : -1;
             }
         }
         auto * y = ggml_mul_mat_id(ctx,w,x,ids);
