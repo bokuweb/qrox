@@ -1,0 +1,64 @@
+https://github.com/bokuweb/qrox/actions/runs/52069910308
+2695e94, joined vs aligned activation panel, synthetic Experts, 2 threads, ledger routes for B>=128, exact comparison
+Model name:                              AMD EPYC 9V45 96-Core Processor
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+B type K baseline_us qrox_us speedup
+1 iq4_xs 2048 191.2 191.2 1.000x
+1 q4_K 2048 108.2 110.8 0.976x
+1 q5_K 512 142.2 142.5 0.998x
+1 q5_K 2048 137.1 139.8 0.980x
+1 q6_K 512 339.1 347.9 0.975x
+Weighted sum (ms) 17.71 17.96 0.986x
+6 iq4_xs 2048 1157.0 1186.7 0.975x
+6 q4_K 2048 579.1 608.6 0.951x
+6 q5_K 512 907.8 894.1 1.015x
+6 q5_K 2048 840.6 867.5 0.969x
+6 q6_K 512 1981.7 1969.9 1.006x
+Weighted sum (ms) 104.66 106.45 0.983x
+128 iq4_xs 2048 9553.9 9347.9 1.022x
+128 q4_K 2048 5435.1 5562.9 0.977x
+128 q5_K 512 8048.7 9723.2 0.828x
+128 q5_K 2048 7002.1 8402.6 0.833x
+128 q6_K 512 15538.1 15081.4 1.030x
+Weighted sum (ms) 907.65 982.82 0.924x
+512 iq4_xs 2048 19286.9 19356.3 0.996x
+512 q4_K 2048 20297.2 20721.2 0.980x
+512 q5_K 512 26351.6 29120.9 0.905x
+512 q5_K 2048 22926.3 24668.4 0.929x
+512 q6_K 512 31083.6 30909.9 1.006x
+Weighted sum (ms) 2741.6 2878.16 0.953x
