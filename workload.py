@@ -165,6 +165,7 @@ def kernel_options(args, mode):
     bf16 = mode != "base" and getattr(args, "bf16", False)
     return dict(QROX_DECODE_MASS=str(100 if mode == "base" else getattr(args, "decode_mass", 100)),
                 QROX_PROMPT_SKIP_FFN="" if mode == "base" else (getattr(args, "prompt_skip_ffn", None) or ""),
+                QROX_PROMPT_HISTORY=str(0 if mode == "base" else getattr(args, "prompt_history", 0)),
                 QROX_PROMPT_SHARED=str(0 if mode == "base" else getattr(args, "prompt_shared", 0)),
                 QROX_PROMPT_PLAN="" if mode == "base" else (getattr(args, "prompt_plan", None) or ""),
                 QROX_PROMPT_EXPERTS=str(8 if mode == "base" else getattr(args, "prompt_experts", 8)),
@@ -401,6 +402,7 @@ def measure(args, mode, jobs, log):
                     joint_six=joint, batch=batch, ubatch=args.ubatch,
                     trace_io=mode != "base" and "QROX_TRACE" in env and env.get("QROX_TRACE_IO")=="1",
                     readahead_requested=mode != "base" and env.get("QROX_READAHEAD")=="1",
+                    prompt_history=int(env["QROX_PROMPT_HISTORY"]),
                     prompt_shared=int(env["QROX_PROMPT_SHARED"]),
                     prompt_plan=env["QROX_PROMPT_PLAN"],
                     prompt_skip_ffn=env["QROX_PROMPT_SKIP_FFN"],
@@ -556,6 +558,8 @@ def compare_modes(grouped, parallel):
             fields.append("decode_mass=" + ",".join(map(str, sorted({r.get("decode_mass", 100) for r in rows}))))
         if any(r.get("prompt_skip_ffn") for r in rows):
             fields.append("skip_ffn=" + "|".join(sorted({r.get("prompt_skip_ffn") or "none" for r in rows})))
+        if any(r.get("prompt_history") for r in rows):
+            fields.append("prompt_history=" + ",".join(map(str, sorted({r.get("prompt_history", 0) for r in rows}))))
         if any(r.get("prompt_shared") for r in rows):
             fields.append("prompt_shared=" + ",".join(map(str, sorted({r.get("prompt_shared", 0) for r in rows}))))
         elif any(r.get("prompt_plan") for r in rows):
@@ -608,7 +612,7 @@ def select(results):
             elif any(r.get("prompt_skip_ffn") for r in rows):
                 print(f"{mode} skips prompt FFN layers. Excluded from ranking.")
                 del grouped[mode]
-            elif any(r.get("prompt_shared") or r.get("prompt_plan") or r.get("prompt_experts", 8) < 8 for r in rows):
+            elif any(r.get("prompt_history") or r.get("prompt_shared") or r.get("prompt_plan") or r.get("prompt_experts", 8) < 8 for r in rows):
                 print(f"{mode} uses approximate prompt routing. Excluded from ranking.")
                 del grouped[mode]
         for mode in SCREENED.intersection(grouped):
@@ -679,6 +683,8 @@ def main():
     p.add_argument("--prompt-skip-ffn", type=ffn_layers, default=None,
                    help="Approximate Qwen4 prefill by skipping FFNs in comma-separated layers 0..38")
     routing = p.add_mutually_exclusive_group()
+    routing.add_argument("--prompt-history", type=int, choices=(1, 2, 3, 4), default=0,
+                         help="Experimental approximate prefill, reuse top N within each sequence prefix per microbatch")
     routing.add_argument("--prompt-shared", type=int, choices=(1, 2, 3, 4), default=0,
                          help="Experimental batch-dependent prefill, keep top N and reuse their union up to rank 6")
     routing.add_argument("--prompt-plan", type=prompt_plan,

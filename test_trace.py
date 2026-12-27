@@ -2,7 +2,7 @@ import contextlib
 import io
 import unittest
 
-from trace import shared_routes, ffn_plan, io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
+from trace import prompt_costs, shared_routes, ffn_plan, io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
 
 
 def graph(width="1", us=8):
@@ -13,11 +13,24 @@ def graph(width="1", us=8):
 
 
 class TraceTests(unittest.TestCase):
+    def test_prompt_costs(self):
+        prompt = graph("7_PLUS")
+        with self.assertRaises(ValueError):
+            list(prompt_costs(prompt))
+        prompt[2:2] = ["QROX_OP EXPERT_DOWN_q5_K 40 30", "QROX_OP MM_bf16_2048x512 1 8"]
+        rows = list(prompt_costs(graph()+prompt))
+        self.assertEqual(rows[0], ("EXPERT", 30, .5, 60/45, 2))
+        self.assertEqual(dict((k, us) for k, us, *_ in rows),
+                         {"Q8": 19, "MM_bf16": 8, "other": 3, "EXPERT": 30})
+
     def test_shared_routes(self):
         event = ["QROX_SHARED 32 70 25 120"]
         prompt = graph("7_PLUS")
         self.assertEqual(shared_routes(graph()+event*39+prompt), [(1, 39, 1248, 2730, 975, 4680)])
-        for bad in [event*78+prompt, event*39+graph(), prompt+event, prompt,
+        history = ["QROX_HISTORY_WIDTH 8"] + event
+        self.assertEqual(shared_routes(history*39+prompt), shared_routes(event*39+prompt))
+        for bad in [history*38+event+prompt, (["QROX_HISTORY_WIDTH 7"]+event)*39+prompt,
+                    history*39+prompt+["QROX_HISTORY_WIDTH 8"], event*78+prompt, event*39+graph(), prompt+event, prompt,
                     ["QROX_SHARED 32 5 6 192"]*39+prompt]:
             with self.assertRaises(ValueError):
                 shared_routes(bad)

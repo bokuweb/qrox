@@ -24,7 +24,7 @@ inline void qrox_mask_ids(int32_t * out, const int32_t * ids, const float * w) {
 // then reuse those weights for lower-ranked routes up to rank six.
 struct qrox_route_stats { int before=0, after=0, slots=0; };
 inline qrox_route_stats qrox_shared_routes(float * out, const float * w, const int32_t * ids,
-                                          size_t stride, int tokens, int floor) {
+                                          size_t stride, int tokens, int floor, int width=0) {
     bool seen[256]={}, hot[256]={};
     qrox_route_stats stats;
     for (int t=0;t<tokens;++t) {
@@ -38,11 +38,19 @@ inline qrox_route_stats qrox_shared_routes(float * out, const float * w, const i
             if (j<floor && !hot[id]) { hot[id]=true; ++stats.after; }
         }
     }
+    // split_equal concatenates sequences. Positive width restricts reuse
+    // to the current sequence prefix within this microbatch.
+    bool history[256]={};
+    const bool * active=width ? history : hot;
     for (int t=0;t<tokens;++t,w+=8,out+=8) {
+        if (width) {
+            if (t%width==0) std::memset(history,0,sizeof(history));
+            for (int j=0;j<floor;++j) history[ids[t*stride+j]]=true;
+        }
         float sum=0, kept=0;
         for (int j=0;j<8;++j) {
             sum+=w[j];
-            out[j]=j<6 && hot[ids[t*stride+j]] ? w[j] : 0;
+            out[j]=j<6 && active[ids[t*stride+j]] ? w[j] : 0;
             kept+=out[j];
             stats.slots+=out[j]!=0;
         }

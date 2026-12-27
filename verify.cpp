@@ -44,6 +44,20 @@ static void routing() {
         if(std::abs(total-21)>1e-5f) std::abort();
     }
     float out[8];
+    // The first token cannot see future routes. The second can reuse 255
+    // and 0 only when the two tokens belong to the same sequence.
+    for (int width : {1,2}) {
+        stats=qrox_shared_routes(result,values,batch,9,2,2,width);
+        if(stats.slots!=(width==1 ? 4 : 6)) std::abort();
+        for(int t=0;t<2;++t) {
+            float total=0;
+            for(int j=0;j<8;++j) {
+                if((result[t*8+j]>0)!=(j<2 || (width==2 && t && (j==3 || j==4)))) std::abort();
+                total+=result[t*8+j];
+            }
+            if(std::abs(total-21)>1e-5f) std::abort();
+        }
+    }
     const float even[] = {1,1,1,1,1,1,1,1};
     qrox_trim_weights(out, even, 90);
     if (std::memcmp(out, even, sizeof(out))) std::abort();

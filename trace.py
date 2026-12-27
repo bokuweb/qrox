@@ -136,13 +136,26 @@ def shared_routes(lines):
     graphs = split_graphs(lines)
     rows, pending = [], []
     index = 0
+    width = None
+    widths = set()
     for line in lines:
-        if line.startswith("QROX_SHARED "):
+        if line.startswith("QROX_HISTORY_WIDTH "):
+            if width is not None:
+                raise ValueError("Duplicate sequence width")
+            width = int(line.split()[1])
+        elif line.startswith("QROX_SHARED "):
             n, before, after, slots = map(int, line.split()[1:])
             if not (n >= 32 and 0 < after <= before <= 256 and n <= slots <= 6*n):
                 raise ValueError("Invalid shared routing record")
+            if width is not None and (width <= 0 or n % width):
+                raise ValueError("Invalid sequence width")
+            widths.add(width)
+            width = None
             pending.append((n, before, after, slots))
         elif line.rstrip() == "QROX_GRAPH_BEGIN":
+            if width is not None or len(widths) > 1:
+                raise ValueError("Inconsistent sequence widths")
+            widths.clear()
             if pending:
                 if (len(pending) not in (39, 40) or len({r[0] for r in pending}) != 1 or
                         dense_counts(graphs[index])["Q8_QKV_GATE_B7_PLUS"] != 30):
@@ -150,7 +163,7 @@ def shared_routes(lines):
                 rows.append((index, len(pending), *map(sum, zip(*pending))))
                 pending.clear()
             index += 1
-    if pending or not rows:
+    if pending or width is not None or not rows:
         raise ValueError("Missing or unterminated shared prompt routes")
     return rows
 
@@ -207,6 +220,23 @@ def report(graphs, distribution):
         print(key, calls[key], round(us/1000,2), round(us/calls[key],2), round(100*us/total,2), *extra)
 
 
+def prompt_costs(lines):
+    """Amdahl estimates on traced B>6 operations, with all other times held fixed."""
+    costs = Counter()
+    for graph in prompt_graphs(lines):
+        for key, _, us in graph:
+            if us < 0:
+                raise ValueError("Negative operation duration")
+            group = next((prefix for prefix in ("EXPERT", "Q8", "MM_bf16", "MM")
+                          if key.startswith(prefix + "_")), "other")
+            costs[group] += us
+    total = sum(costs.values())
+    if not total or not costs["EXPERT"]:
+        raise ValueError("Need QROX_TRACE=types with timed expert operations")
+    for key, us in costs.most_common():
+        yield key, us, us/total, total/(total - us/2), total/(total-us) if total > us else math.inf
+
+
 def ffn_changes(lines):
     tokens, delta, energy = Counter(), Counter(), Counter()
     for line in lines:
@@ -239,7 +269,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*")
     phase = parser.add_mutually_exclusive_group()
-    phase.add_argument("--shared-routes", action="store_true", help="summarize --prompt-shared routing per graph")
+    phase.add_argument("--prompt-costs", action="store_true", help="group B>6 timings and estimate isolated speedups")
+    phase.add_argument("--shared-routes", action="store_true", help="summarize --prompt-shared or --prompt-history routing per graph")
     phase.add_argument("--io", action="store_true", help="per-graph process I/O counters and traced operation time")
     phase.add_argument("--six-launch", action="store_true", help="time between the first and last slot launch")
     phase.add_argument("--ffn-plan", choices=("balanced", "aggressive"), help="derive an experimental 40-layer --prompt-plan from FFN profiling")
@@ -249,7 +280,14 @@ if __name__ == "__main__":
     phase.add_argument("--decode-steps", type=int, help="single Qwen4 request, generated tokens minus one")
     args = parser.parse_args()
     with fileinput.input(files=args.files or ["-"]) as lines:
-        if args.shared_routes:
+        if args.prompt_costs:
+            try:
+                print("group seconds share half_time_speedup zero_time_speedup")
+                for key, us, share, half, zero in prompt_costs(lines):
+                    print(f"{key} {us/1e6:.3f} {share:.2%} {half:.3f} {zero:.3f}")
+            except ValueError as e:
+                parser.error(str(e))
+        elif args.shared_routes:
             try:
                 rows = shared_routes(lines)
             except ValueError as e:

@@ -164,6 +164,15 @@ class Rankings(unittest.TestCase):
         self.assertIn("approximate prompt routing", result)
         self.assertIn(plan, result)
 
+    def test_prompt_history(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, prompt_history=2)
+        for mode in ("qrox", "epyc4", "epyc6"):
+            self.assertEqual(kernel_options(args, mode)["QROX_PROMPT_HISTORY"], "2")
+        self.assertEqual(kernel_options(args, "base")["QROX_PROMPT_HISTORY"], "0")
+        result = report([long("base", 15), dict(long("qrox", 9), prompt_history=2, critical_prompt_ms=None)])
+        self.assertIn("prompt_history=2", result)
+        self.assertIn("best=base", result)
+
     def test_prompt_shared(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, prompt_shared=2)
         for mode in ("qrox", "epyc4", "epyc6"):
