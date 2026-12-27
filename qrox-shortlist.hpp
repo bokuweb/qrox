@@ -8,7 +8,7 @@
 
 template<class Piece>
 static void qrox_select_tokens(int32_t * index, int64_t count, int32_t total, int32_t low, Piece piece_for,
-                               const std::vector<int32_t> & prompt = {}) {
+                               const std::vector<int32_t> & prompt = {}, bool merge_han = false) {
     GGML_ASSERT(count > 0 && count <= total);
     // Reserve low IDs, then the most recent unique prompt tokens. Never use target outputs.
     GGML_ASSERT(low >= 0 && low <= count);
@@ -21,7 +21,7 @@ static void qrox_select_tokens(int32_t * index, int64_t count, int32_t total, in
         reserved[id] = true;
         index[n++] = id;
     }
-    // Prioritize low IDs, kana, single Han characters, then Han compounds.
+    // After kana, ctx16 considers single Han and compounds together in token ID order.
     std::vector<int32_t> groups[4];
     for (int32_t id = low; id < total && n < count; ++id) {
         if (reserved[id]) continue;
@@ -34,7 +34,7 @@ static void qrox_select_tokens(int32_t * index, int64_t count, int32_t total, in
             kana |= cp >= 0x3000 && cp <= 0x30ff;
             han |= cp >= 0x4e00 && cp <= 0x9fff;
         }
-        int priority = kana ? 0 : !han ? 3 : piece.size() == 3 ? 1 : 2;
+        int priority = kana ? 0 : !han ? 3 : (merge_han || piece.size() == 3) ? 1 : 2;
         groups[priority].push_back(id);
     }
     for (auto & group : groups) {

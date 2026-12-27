@@ -30,7 +30,7 @@ def mtp_vocab_mode(spec, env):
         return None
     value = env.get("QROX_MTP_VOCAB", "0")
     if value != "0" and (value is None or value not in VOCAB_ROWS):
-        raise ValueError("QROX_MTP_VOCAB must be 0, 65536, 131072, ja, ja8, ctx8, ja16 or ja32")
+        raise ValueError("QROX_MTP_VOCAB must be 0, 65536, 131072, ja, ja8, ctx8, ctx16, ja16 or ja32")
     return value if value != "0" else None
 
 
@@ -112,7 +112,7 @@ def peak_rss_kib(pid, proc=Path("/proc")):
 def prompt_bytes(jobs):
     prompts = [job["prompt"].encode("utf-8") for job in jobs]
     if any(not prompt or b"\0" in prompt for prompt in prompts):
-        raise ValueError("ctx8 requires nonempty prompts without NUL")
+        raise ValueError("context vocabulary requires nonempty prompts without NUL")
     return b"\0".join(prompts)
 
 
@@ -142,7 +142,7 @@ def measure(args, mode, jobs, log):
         env.setdefault("QROX_MTP_TRACE", "1")
     prompt_file = None
     try:
-        if vocab == "ctx8":
+        if vocab in ("ctx8", "ctx16"):
             prompt_file = tempfile.NamedTemporaryFile()
             prompt_file.write(prompt_bytes(jobs))
             prompt_file.flush()

@@ -50,7 +50,7 @@ class Rankings(unittest.TestCase):
         spec = ["draft-mtp"]
         self.assertIsNone(mtp_vocab_mode(spec, {}))
         self.assertIsNone(mtp_vocab_mode(["ngram-simple"], {"QROX_MTP_VOCAB":"65536"}))
-        for n in ("65536", "131072", "ja", "ja8", "ctx8", "ja16", "ja32"):
+        for n in ("65536", "131072", "ja", "ja8", "ctx8", "ctx16", "ja16", "ja32"):
             self.assertEqual(mtp_vocab_mode(spec, {"QROX_MTP_VOCAB":str(n)}), n)
         with self.assertRaises(ValueError):
             mtp_vocab_mode(spec, {"QROX_MTP_VOCAB":"65536oops"})

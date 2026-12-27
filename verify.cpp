@@ -21,6 +21,9 @@ static void shortlist(int columns, int threads) {
     qrox_select_tokens(selected, retained, pieces.size(), 2, piece, {3, 1, 3, -1, 99});
     const int with_prompt[] = {0, 1, 3, 5, 7, 8};
     if (!std::equal(selected, selected+retained, with_prompt)) std::abort();
+    qrox_select_tokens(selected, retained, pieces.size(), 2, piece, {}, true);
+    const int merged[] = {0, 1, 3, 5, 7, 8};
+    if (!std::equal(selected, selected+retained, merged)) std::abort();
     qrox_select_tokens(selected, retained, pieces.size(), 2, piece, {2, 3, 4, 5, 6, 6});
     const int truncated[] = {0, 1, 3, 4, 5, 6};
     if (!std::equal(selected, selected+retained, truncated)) std::abort();

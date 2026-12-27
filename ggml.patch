@@ -718,7 +718,7 @@ index 8a27c7a..52cadfb 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe..5c18336 100644
+index 3a653fe..7232f1e 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,4 +1,6 @@
@@ -745,7 +745,7 @@ index 3a653fe..5c18336 100644
 +struct qrox_vocab {
 +    const char * limit = std::getenv("QROX_MTP_VOCAB");
 +    int indexed = !limit ? 0 : (!std::strcmp(limit, "ja8") || !std::strcmp(limit, "ctx8")) ? 8192 :
-+                  !std::strcmp(limit, "ja16") ? 16384 : !std::strcmp(limit, "ja32") ? 32768 : 0;
++                  (!std::strcmp(limit, "ja16") || !std::strcmp(limit, "ctx16")) ? 16384 : !std::strcmp(limit, "ja32") ? 32768 : 0;
 +    bool ja = limit && !std::strcmp(limit, "ja");
 +    int64_t keep = limit && !std::strcmp(limit, "65536") ? 65536 :
 +                   limit && !std::strcmp(limit, "131072") ? 131072 : 0;
@@ -788,7 +788,7 @@ index 3a653fe..5c18336 100644
 +        auto * index = ids ? static_cast<int32_t *>(ids->data) : nullptr;
 +        if (index) {
 +            std::vector<int32_t> prompt;
-+            if (!std::strcmp(vocab.limit, "ctx8")) {
++            if (!std::strcmp(vocab.limit, "ctx8") || !std::strcmp(vocab.limit, "ctx16")) {
 +                const auto * path = std::getenv("QROX_MTP_PROMPT_FILE");
 +                if (!path) return;
 +                std::ifstream input(path, std::ios::binary);
@@ -801,7 +801,7 @@ index 3a653fe..5c18336 100644
 +                fprintf(stderr, "QROX_MTP_CONTEXT %zu\n", prompt.size());
 +            }
 +            qrox_select_tokens(index, vocab.rows(), 248320, vocab.indexed/4,
-+                    [&](int32_t id) -> const std::string & { return this->vocab.token_to_piece(id); }, prompt);
++                    [&](int32_t id) -> const std::string & { return this->vocab.token_to_piece(id); }, prompt, !std::strcmp(vocab.limit, "ctx16"));
 +        }
 +        const auto unpack = ggml_get_type_traits(output->type)->to_float;
 +        constexpr int64_t rows = 64;
