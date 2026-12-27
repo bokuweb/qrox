@@ -8,7 +8,8 @@ static constexpr DenseShape qwen4_dense[]={
     {2048,12288,30},{2048,248320,1}
 };
 static void stream(int nth,int reps,ggml_threadpool *pool) {
-    const bool native=getenv("QROX_STREAM_VERIFY_ROWS");
+    const bool decode=getenv("QROX_STREAM_NATIVE_DECODE");
+    const bool native=decode || getenv("QROX_STREAM_VERIFY_ROWS");
     const bool small=getenv("QROX_STREAM_SMALL");
     const bool body=getenv("QROX_STREAM_BODY");
     const bool solo=getenv("QROX_SOLO");
@@ -37,7 +38,9 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
     const bool verify_widths=getenv("QROX_VERIFY_WIDTHS");
     const bool long_prompt=getenv("QROX_STREAM_512");
     for(int b:{1,2,3,4,5,6,7,8,9,17,128,512}) {
-        if(native) {
+        if(decode) {
+            if(b!=1) continue;
+        } else if(native) {
             if((b<2 || b>5) && !(small && b==17)) continue;
         } else if(b==17) continue;
         if(long_prompt!=(b==512)) continue;
@@ -73,7 +76,9 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
                 std::generate_n((float*)x->data,ggml_nelements(x),draw);
                 for(int j=0;j<2;++j) {
                     auto *y=ggml_mul_mat(c,m.w[j],x);
-                    if(native) ggml_mul_mat_set_hint(y,j ? GGML_HINT_QROX_VERIFY_ROWS : GGML_HINT_QROX_VERIFY_DOT);
+                    if(decode) {
+                        if(j) ggml_mul_mat_set_hint(y,GGML_HINT_QROX_DECODE_ROWS);
+                    } else if(native) ggml_mul_mat_set_hint(y,j ? GGML_HINT_QROX_VERIFY_ROWS : GGML_HINT_QROX_VERIFY_DOT);
                     ggml_build_forward_expand(g[j],y);
                     out[j].push_back(y);
                 }
@@ -110,7 +115,9 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
         }
         for(auto &v:ms) std::sort(v.begin(),v.end());
         auto median=[&](int j){return (ms[j][(runs-1)/2]+ms[j][runs/2])/2;};
-        if(native) printf("VerifyRows B=%d matrices=%zu bytes=%zu runs=%d max_abs=%g dot_ms=%.3f rows_ms=%.3f %.3fx\n",
+        if(decode) printf("NativeRows B=%d matrices=%zu bytes=%zu runs=%d max_abs=%g base_ms=%.3f rows_ms=%.3f %.3fx\n",
+               b,count,streamed,runs,error,median(0),median(1),median(0)/median(1));
+        else if(native) printf("VerifyRows B=%d matrices=%zu bytes=%zu runs=%d max_abs=%g dot_ms=%.3f rows_ms=%.3f %.3fx\n",
                b,count,streamed,runs,error,median(0),median(1),median(0)/median(1));
         else printf("Stream B=%d matrices=%zu bytes=%zu runs=%d max_abs=%g base_ms=%.3f packed_ms=%.3f %.3fx\n",
                b,count,streamed,runs,error,median(0),median(1),median(0)/median(1));
