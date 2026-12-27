@@ -3019,3 +3019,18 @@ QROX_Q8=test-output QROX_GREEDY_HEAD=signrows build/head 4 256 "$shard" "$offset
 ```
 
 [行単位の計測結果](profiles/m1-qwen4/sign-rows.md)
+
+### Expert の配置と読み込みを切り分ける
+
+`map-gate` は Gate と Up、`map-down` は Down、`map-all` は両方を通常の GGUF 配置のまま使う。Qwen4 の 256 Expert の IQ4_XS、Q4_K、Q5_K、Q6_K に限定。直接起動では `QROX_MAP_EXPERTS=gate|down|all` を指定する。対応する重みは専用の再配置カーネルも通らなくなる。既定の dense 設定は維持する。丸め方の変化で生成が変わる場合があるため、単独生成の順位には同一試行群での base との生成 ID 一致を要求する。
+
+```sh
+python3 workload.py "$MODEL" profiles/m1-qwen4/python-code.json --threads 4 --ctx 1024 \
+  --single-only --limit 128 --runs 1 --trace-io --out build/placement \
+  --modes base qrox map-gate map-down map-all head-rows head-signrows
+python3 trace.py --expert-placement 127 build/placement/map-gate-0-1.log
+```
+
+`--expert-placement` には生成数から 1 を引いた数を指定する。対象は Gate、Up、Down が別の 40 層の通常生成。各グラフで `QROX_BANKS` は Gate/Up、Down の順に CPU_Mapped、CPU_REPACK、その他の操作数を記録する。表示時間は 1 ステップ当たりの平均 μs。I/O はプロセス全体の値で、macOS では pageins と bytes、Linux では majflt と inblock。出力層の `head-rows` は `head-signrows` と同じバッファと符号表を作った上で、全語彙を計算する対照実験。
+
+[M1 Pro の配置別プロファイル](profiles/m1-qwen4/placement.md)
