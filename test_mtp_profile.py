@@ -16,6 +16,11 @@ class MtpProfileTest(unittest.TestCase):
     def test_output_passes_skip_only_draft_cost(self):
         samples = [([.5, .5], 1), ([], 0)]
         self.assertEqual(q8_pass_bytes(samples, []), (4802379776, 2*540344320))
+        for head, block in (("q4_0",18), ("q5_0",22)):
+            lines = iter(["QROX_MTP_HEAD_GRAPH "+head, "QROX_MTP_VOCAB_GRAPH ja"])
+            self.assertEqual(q8_pass_bytes(samples, lines), (4802379776, 2*125440*64*block))
+        with self.assertRaises(ValueError):
+            q8_pass_bytes(samples, ["QROX_MTP_HEAD_GRAPH q4_0", "QROX_MTP_HEAD_GRAPH q5_0"])
         for name, rows in [("ja", 125440), ("65536", 65536), ("131072", 131072)]:
             trace = [f"QROX_MTP_VOCAB_GRAPH {name}"]*3
             self.assertEqual(q8_pass_bytes(samples, trace), (4802379776, 2*rows*2176))

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from workload import mtp_vocab_mode, last_prefill_ms, record_prefix, peak_rss_kib, kernel_options, drafting, score, select
+from workload import mtp_head_mode, mtp_vocab_mode, last_prefill_ms, record_prefix, peak_rss_kib, kernel_options, drafting, score, select
 
 
 def single(mode, rate, digest="same"):
@@ -24,6 +24,14 @@ def report(rows):
 
 
 class Rankings(unittest.TestCase):
+    def test_head_mode(self):
+        for head in ("q4_0", "q5_0"):
+            env = {"QROX_MTP_HEAD": head}
+            self.assertEqual(mtp_head_mode(["draft-mtp"], env), head)
+            self.assertIsNone(mtp_head_mode([], env))
+        with self.assertRaises(ValueError):
+            mtp_head_mode(["draft-mtp"], {"QROX_MTP_HEAD": "q4"})
+
     def test_vocab_limit_only_applies_to_mtp(self):
         spec = ["draft-mtp"]
         self.assertIsNone(mtp_vocab_mode(spec, {}))

@@ -82,21 +82,36 @@ def projection_ratio(samples, costs, threshold):
     return costs[1] * emitted / total
 
 
+VOCAB_ROWS = {None: 248320, "65536": 65536, "131072": 131072,
+              "ja": 8192 + (110592-94208) + (248320-147456)}
+HEAD_BLOCK_BYTES = {None: 34, "q4_0": 18, "q5_0": 22}
+
+
+def head_bytes(head, vocab):
+    return VOCAB_ROWS[vocab] * (2048 // 32) * HEAD_BLOCK_BYTES[head]
+
+
 def q8_pass_bytes(samples, lines):
     """One Qwen4 target Q8 pass per serial round, one output projection per proposal."""
-    modes = {line.split()[1] for line in lines if line.startswith("QROX_MTP_VOCAB_GRAPH ")}
-    sizes = {"65536": 65536, "131072": 131072, "ja": 8192 + (110592-94208) + (248320-147456)}
-    if len(modes) > 1 or not modes <= sizes.keys():
+    modes, heads = set(), set()
+    for line in lines:
+        if line.startswith("QROX_MTP_VOCAB_GRAPH "):
+            modes.add(line.split()[1])
+        if line.startswith("QROX_MTP_HEAD_GRAPH "):
+            heads.add(line.split()[1])
+    if len(heads) > 1 or not heads <= HEAD_BLOCK_BYTES.keys():
+        raise ValueError("Inconsistent MTP head trace")
+    if len(modes) > 1 or not modes <= VOCAB_ROWS.keys():
         raise ValueError("Inconsistent MTP vocab trace")
-    rows = sizes[modes.pop()] if modes else 248320
-    return len(samples)*2401189888, sum(len(s) for s, _ in samples)*rows*(2048//32)*34
+    projection = head_bytes(next(iter(heads), None), next(iter(modes), None))
+    return len(samples)*2401189888, sum(len(s) for s, _ in samples)*projection
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--widths", type=Path, help="Q8 stream sweep for single-sequence traces")
-    parser.add_argument("--q8-passes", action="store_true", help="Estimate logical Qwen4 Q8 bytes for serial MTP (one target pass per round)")
+    parser.add_argument("--q8-passes", action="store_true", help="Estimate logical Qwen4 target Q8 and draft output bytes for serial MTP")
     parser.add_argument("--generated", type=int, help="Fixed output length of one greedy request including the first token")
     args = parser.parse_args()
     with args.log.open() as stream:

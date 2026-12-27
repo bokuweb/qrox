@@ -317,3 +317,38 @@ done
 | 最大 4 件、積 0.95 | 93 | 52 | 75 | 230.34 | 4.67 | 5.57 |
 
 全 8 試行の 128 個の出力 ID の SHA-256 が一致。積 0.95 では最大 4 件の対照に比べて候補計算が 54.4% 減り、検証は 4 回増えた。両閾値で候補計算・採用・本体回数は再現した。base の速度が 3.81 から 6.41 tok/s に変動し、積 0.95 と base の順位が逆転した。32 GiB の M1 Pro で低メモリ設定を使った少数試行で、安定した速度向上は未確認。閾値は既定で無効。AMD への速度換算は行わない。
+
+### 候補専用の出力層
+
+実重み UD-Q4_K_M、合成台帳の単独プロンプト 55 トークン、貪欲生成 128 トークン。M1 Pro、4 スレッド、各設定 1 回。試行順と生の計時値は [head.jsonl](head.jsonl) に記録。通常生成は同じ固定版の llama.cpp。MTP は最大 4 件、累積確信度 0.95、連続失敗時の休止あり。全語彙の Q4_0、Q5_0 とも、候補用の出力層だけを変換した。
+
+```sh
+export QROX_MTP_CACHE_ONLY=1 QROX_MTP_TRACE=1 QROX_VERIFY_DOT=1 QROX_MTP_BACKOFF=1 QROX_MTP_PREFIX=0.95
+for vocab in 0 ja; do
+  for head in q4_0 q5_0 0; do
+    if [ "$vocab" = ja ] && [ "$head" = 0 ]; then continue; fi
+    out=build/head-$vocab-$head
+    QROX_MTP_HEAD=$head QROX_MTP_VOCAB=$vocab python3 workload.py "$model" build/synthetic.json \
+      --threads 4 --ctx 1024 --single-only --low-memory --modes mtp4 --runs 1 --out "$out"
+    python3 mtp_profile.py --generated 128 --q8-passes "$out/mtp4-0-1.log"
+  done
+done
+python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only \
+  --low-memory --modes base --runs 1 --out build/head-base
+```
+
+論理 GB は本体の Q8_0 を検証ごとに 1 回、候補用の出力層を計算した候補ごとに 1 回読む仮定。Expert や MTP ブロックの他の演算を含まず、DRAM 転送量の実測とは異なる。追加 MB は候補専用に保持する重みだけを 10⁶ バイト単位で表示。
+
+| 候補用出力層 | 採用 / 計算 | 本体回数 | 論理 GB | 追加 MB | tok/s |
+|---|---:|---:|---:|---:|---:|
+| llama.cpp 通常生成 | — | 127 | 304.95 | 0 | 9.06 |
+| 全語彙 Q8_0 | 52 / 93 | 75 | 230.34 | 0 | 6.46 |
+| 全語彙 Q4_0 | 50 / 95 | 77 | 212.07 | 286.1 | 6.13 |
+| 全語彙 Q5_0 | 52 / 94 | 75 | 212.95 | 349.6 | 6.33 |
+| ja Q4_0 全行を保持した対照 | 44 / 95 | 83 | 213.03 | 286.1 | 6.41 |
+| ja Q4_0 | 44 / 95 | 83 | 213.03 | 144.5 | 6.65 |
+| ja Q5_0 | 42 / 90 | 85 | 220.00 | 176.6 | 6.74 |
+
+7 試行すべてで 128 個の出力 ID の SHA-256 が一致。ja Q4_0 の対照は行を間引く前の実装で計測した。間引き後も STEP、ACCEPT、SKIP のログの SHA-256 が一致し、追加の重みは 49.5% 減った。ja Q5_0 は間引き後だけを計測した。
+
+全語彙 Q4_0 は全語彙 Q8_0 に比べて論理量を 7.9% 減らした一方、生成速度は 5.2% 低かった。最速の ja Q5_0 も通常生成の 0.74 倍。起動時の変換時間は含まない。実行間のばらつきが大きく、候補用の型による安定した高速化は確認できなかった。長文 6 件や AMD の速度はこの試行から推定しない。

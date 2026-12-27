@@ -12,6 +12,17 @@ import time
 from urllib.request import urlopen, Request
 from urllib.error import URLError
 
+from mtp_profile import head_bytes
+
+
+def mtp_head_mode(spec, env):
+    if "draft-mtp" not in spec:
+        return None
+    value = env.get("QROX_MTP_HEAD", "0")
+    if value not in ("0", "q4_0", "q5_0"):
+        raise ValueError("QROX_MTP_HEAD must be 0, q4_0 or q5_0")
+    return value if value != "0" else None
+
 
 def mtp_vocab_mode(spec, env):
     if "draft-mtp" not in spec:
@@ -108,7 +119,8 @@ def measure(args, mode, jobs, log):
         cmd += ["--spec-type", ",".join(spec), *options]
     env = dict(os.environ, **kernel_options(args, mode))
     vocab = mtp_vocab_mode(spec, env)
-    if vocab:
+    head = mtp_head_mode(spec, env)
+    if vocab or head:
         env.setdefault("QROX_MTP_TRACE", "1")
     server = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
 
@@ -153,6 +165,11 @@ def measure(args, mode, jobs, log):
                 time.sleep(.5)
         packed = packediq = packed4 = packed6 = packed8 = native6 = 0
         startup = Path(log.name).read_bytes()
+        extra = head_bytes(head, vocab) if head else 0
+        if head and startup.count(f"QROX_MTP_HEAD_READY {head} {extra}\n".encode()) != 1:
+            raise RuntimeError("Expected one compact MTP output tensor, see " + log.name)
+        if head and f"QROX_MTP_HEAD_GRAPH {head}\n".encode() not in startup:
+            raise RuntimeError("Requested MTP head missing from draft graph")
         if vocab and f"QROX_MTP_VOCAB_GRAPH {vocab}\n".encode() not in startup:
             raise RuntimeError("Missing restricted MTP graph. Use host output weights, see " + log.name)
         packed_bf16 = startup.count(b"QROX_PACKED_BF16 ")
@@ -215,7 +232,7 @@ def measure(args, mode, jobs, log):
                     accepted_ratio=accepted/draft if draft else None, timings=rows, command=cmd,
                     native6_gate=env["QROX_NATIVE6_GATE"], native6_tensors=native6,
                     native4=env["QROX_NATIVE4"], native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
-                    mtp_vocab_mode=vocab,
+                    mtp_vocab_mode=vocab, mtp_head_mode=head, mtp_head_extra_bytes=extra,
                     mtp_backoff="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1",
                     mtp_prefix=env.get("QROX_MTP_PREFIX","0") if "draft-mtp" in spec else None,
                     mtp_continue=env.get("QROX_MTP_CONTINUE","0") if "draft-mtp" in spec else None,
