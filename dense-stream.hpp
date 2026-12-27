@@ -15,6 +15,9 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
     const bool small=getenv("QROX_STREAM_SMALL");
     const bool body=getenv("QROX_STREAM_BODY");
     const bool solo=getenv("QROX_SOLO");
+    const char *dump=solo ? getenv("QROX_SOLO_DUMP") : nullptr;
+    FILE *fp=dump ? fopen(dump,"wb") : nullptr;
+    if(dump && !fp) { perror(dump); std::exit(1); }
     auto *ctx=ggml_init({(small?64ULL:2400ULL)<<20,nullptr,false});
     struct Matrix { ggml_tensor *w[2]; ggml_backend_buffer_t buf; };
     std::vector<Matrix> matrices;
@@ -103,6 +106,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
             }
             for(size_t t=0;t<out[0].size();++t) {
                 auto *a=(float*)out[0][t]->data, *z=(float*)out[1][t]->data;
+                if(fp && fwrite(z,ggml_nbytes(out[1][t]),1,fp)!=1) std::exit(1);
                 if(native && (!batch || exact) && std::memcmp(a,z,ggml_nbytes(out[0][t]))) {
                     fprintf(stderr,"Verification rows differ B=%d matrix=%zu\n",b,t);
                     std::exit(1);
@@ -130,4 +134,5 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
     }
     for(auto &m:matrices) if(m.buf) ggml_backend_buffer_free(m.buf);
     ggml_free(ctx);
+    if(fp && fclose(fp)) std::exit(1);
 }

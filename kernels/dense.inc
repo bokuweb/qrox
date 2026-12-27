@@ -179,6 +179,43 @@ class qrox_dense final : public tensor_traits_base {
         }
         for(int t=0;t<N;++t) _mm512_storeu_ps(y+t*stride,sum[t]);
     }
+    // Four independent dot chains. Split only exact integer sums, keeping
+    // the two FP32 scale/FMA steps in their original order.
+    template<int B> static void project_asm(const Tile<B> *w,const Input *x,int nb,float *y) {
+        __m512 sum=_mm512_setzero_ps();
+        for(int i=0;i<nb;i+=2,w+=2/B) {
+            __m512i acc[2][2];
+            for(int k=0;k<2;++k) {
+                acc[k][0]=_mm512_set1_epi32(x[i+k].correction);
+                acc[k][1]=_mm512_setzero_si512();
+            }
+            #if defined(__clang__)
+            #pragma clang loop unroll(full)
+            #elif defined(__GNUC__)
+            #pragma GCC unroll 4
+            #endif
+            for(int j=0;j<4;++j) {
+                for(int k=0;k<2;++k) for(int h=0;h<2;++h) {
+                    const int p=2*j+h;
+                    const auto weights=_mm512_loadu_si512(w[k/B].qs[k%B][p]);
+                    const auto &q=x[i+k].qs[p];
+                    #if defined(__GNUC__) && !defined(_MSC_VER)
+                    __asm__("vpdpbusd {%2%{1to16%}, %1, %0|%0, %1, %2%{1to16%}}"
+                            : "+v"(acc[k][h]) : "v"(weights), "m"(q));
+                    #else
+                    acc[k][h]=_mm512_dpbusd_epi32(acc[k][h],weights,_mm512_set1_epi32(q));
+                    #endif
+                }
+            }
+            for(int k=0;k<2;++k) {
+                const auto dot=_mm512_add_epi32(acc[k][0],acc[k][1]);
+                const auto scale=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w[k/B].d[k%B]));
+                const auto factor=_mm512_mul_ps(scale,_mm512_set1_ps(x[i+k].d));
+                sum=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(dot),sum);
+            }
+        }
+        _mm512_storeu_ps(y,sum);
+    }
     // Share each input broadcast between two worker-owned tiles, and each
     // weight vector across all verification columns. Preserve block FMA order.
     template<int N,bool packed=false,bool resume=false,int ahead=0,int B> static void project_two(const Tile<B> *a,const Tile<B> *b,
@@ -488,6 +525,10 @@ class qrox_dense final : public tensor_traits_base {
             const char *v=std::getenv("QROX_Q8_DECODE_BLOCKS");
             return v && !std::strcmp(v,"1");
         }();
+        static const bool decode_asm=[] {
+            const char *v=std::getenv("QROX_Q8_DECODE_ASM");
+            return v && !std::strcmp(v,"1");
+        }();
         const bool decode_pair=dual && !split && n==1 && (dual==1 || ggml_nelements(w)<=8388608);
         const bool verify_pair=verify_dual && !verify_split && n>=2 && n<=5 && groups==1;
         if(decode_pair || verify_pair) {
@@ -537,7 +578,10 @@ class qrox_dense final : public tensor_traits_base {
 #if QROX_VNNI
                         if(!split && !dual && n==1) {
                             if(four && nb%4==0) return project_blocks<4,1>(a,in,nb,out,rows);
-                            if(decode_blocks && !four && nb%2==0) return project_blocks<2,1>(a,in,nb,out,rows);
+                            if(decode_blocks && !four && nb%2==0) {
+                                if(decode_asm) return project_asm(a,in,nb,out);
+                                return project_blocks<2,1>(a,in,nb,out,rows);
+                            }
                         }
 #endif
                         if(split) project<1,true>(a,in,nb,out,rows);

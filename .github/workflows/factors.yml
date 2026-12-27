@@ -14,6 +14,10 @@ on:
         description: Profile the EPYC Q8 preset only
         type: boolean
         default: false
+      asm:
+        description: Compare two and four Q8 decode chains
+        type: boolean
+        default: false
       hot:
         description: Compare hot Expert tiles with ggml and auto width
         type: boolean
@@ -62,6 +66,10 @@ jobs:
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.replay }}" == true && "${{ inputs.any_vnni }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
+          if [[ "${{ inputs.asm }}" == true ]]; then
+            python3 profile_decode_asm.py
+            exit 0
+          fi
           if [[ "${{ inputs.dense_preset }}" == true ]]; then
             python3 profile_epyc.py
             exit 0
