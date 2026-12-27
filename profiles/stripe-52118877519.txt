@@ -1,0 +1,11 @@
+https://github.com/bokuweb/qrox/actions/runs/52118877519
+f5ae227, python3 profile_decode_asm.py --stripe, 2 threads
+Model name:                              AMD EPYC 9V74 80-Core Processor
+QROX_Q8_STRIPE 0 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=71.346 packed_ms=64.231 1.111x
+QROX_Q8_STRIPE 2 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=71.907 packed_ms=75.326 0.955x
+QROX_Q8_STRIPE 4 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=71.393 packed_ms=69.115 1.033x
+QROX_Q8_STRIPE 4 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=72.872 packed_ms=71.217 1.023x
+QROX_Q8_STRIPE 2 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=73.020 packed_ms=75.964 0.961x
+QROX_Q8_STRIPE 0 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=73.855 packed_ms=66.523 1.110x
+STRIPE_RESULT tiles=2 bytes_equal=6401792 base_ms=65.377 stripe_ms=75.645 speedup=0.8643x
+STRIPE_RESULT tiles=4 bytes_equal=6401792 base_ms=65.377 stripe_ms=70.166 speedup=0.9317x

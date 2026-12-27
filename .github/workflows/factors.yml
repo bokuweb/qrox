@@ -2,10 +2,6 @@ name: Compare packed Q4/Q5 or Q6 scale factors
 on:
   workflow_dispatch:
     inputs:
-      stripe:
-        description: Share Q8 broadcasts between two or four tiles
-        type: boolean
-        default: false
       mins:
         description: Compare paired VNNI minima on EPYC
         type: boolean
@@ -90,12 +86,7 @@ jobs:
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.replay }}" == true && "${{ inputs.any_vnni }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.mins }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
-          if [[ "${{ inputs.stripe }}" == true && "${{ inputs.any_vnni }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
-          if [[ "${{ inputs.stripe }}" == true ]]; then
-            python3 profile_decode_asm.py --stripe
-            exit 0
-          fi
           if [[ "${{ inputs.mins }}" == true ]]; then
             ./profile-combined.sh 2 208 mins
             exit 0
