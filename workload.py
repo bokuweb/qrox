@@ -678,6 +678,10 @@ def compare_modes(grouped, parallel):
         if all("matching_prefix" in r for r in rows):
             fields.append(f"min_prefix={min(r['matching_prefix'] for r in rows)}/128")
         if parallel == 6:
+            if any("retrieved_docs" in r for r in rows):
+                fields.append(f"retrieved_docs={rows[0].get('retrieved_docs', 0)}/6")
+            if all(r.get("input_tokens") is not None for r in rows):
+                fields.append("input_tokens=" + ",".join(map(str, sorted({r["input_tokens"] for r in rows}))))
             prefill = [last_prefill_ms(r) for r in rows]
             if None not in prefill:
                 fields.append(f"estimated_last_prefill_ms={statistics.median(prefill):.3f}")
@@ -719,6 +723,8 @@ def select(results):
             continue
         if len({r.get("joint_six", False) for rows in grouped.values() for r in rows}) > 1:
             raise ValueError("Compare joint and independent submissions separately")
+        if parallel == 6 and len({r.get("retrieved_docs", 0) for rows in grouped.values() for r in rows}) > 1:
+            raise ValueError("Compare full prompts and different retrieval counts separately")
         compare_modes(grouped, parallel)
         for mode, rows in list(grouped.items()):
             if any(r.get("verify_plan") or r.get("decode_plan") or r.get("decode_mass", 100) < 100 for r in rows):

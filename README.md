@@ -3034,3 +3034,29 @@ python3 trace.py --expert-placement 127 build/placement/map-gate-0-1.log
 `--expert-placement` には生成数から 1 を引いた数を指定する。対象は Gate、Up、Down が別の 40 層の通常生成。各グラフで `QROX_BANKS` は Gate/Up、Down の順に CPU_Mapped、CPU_REPACK、その他の操作数を記録する。表示時間は 1 ステップ当たりの平均 μs。I/O はプロセス全体の値で、macOS では pageins と bytes、Linux では majflt と inblock。出力層の `head-rows` は `head-signrows` と同じバッファと符号表を作った上で、全語彙を計算する対照実験。
 
 [M1 Pro の配置別プロファイル](profiles/m1-qwen4/placement.md)
+
+### 入力で再利用する Expert の順位を絞った実験
+
+[M1 Pro の測定記録](profiles/m1-qwen4/history-rank.jsonl)。実モデル UD-Q4_K_M、合成台帳6件、6スレッド。文書内履歴の上位1件と重みの下限50%を維持し、既に使った Expert を再利用する範囲だけを上位6件から4件または5件に絞った。下限に届かない場合は順位外からも追加する。出力全文は [llama.cpp の全文処理](profiles/m1-qwen4/history-direct.jsonl) と照合した。表は実行順で、入力 Expert と Q8 は履歴ルーティングを使ったグラフの合計秒。
+
+| 入力 | 再利用順位 | 平均選択数 | 入力 Expert 秒 | 入力 Q8 秒 | 生成トークン | 完了秒 | 抽出 | 全文一致 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 5041 | 4 | 3.875 | 25.59 | 26.71 | 310 | 83.64 | 30/30 | 5/6 |
+| 5041 | 6 | 4.435 | 27.06 | 26.97 | 297 | 83.70 | 30/30 | 6/6 |
+| 5041 | 5 | 4.161 | 26.27 | 26.93 | 323 | 87.64 | 30/30 | 4/6 |
+| 819 | 6 | 4.354 | 6.23 | 4.04 | 297 | 22.23 | 30/30 | 6/6 |
+| 819 | 4 | 3.748 | 7.49 | 4.75 | 372 | 31.06 | 20/30 | 1/6 |
+| 819 | llama.cpp | — | — | — | 297 | 36.26 | 30/30 | 6/6 |
+| 819 | 6 | 4.354 | 7.62 | 4.53 | 297 | 25.26 | 30/30 | 6/6 |
+
+全文で上位4件に絞ると入力の最長時間は75.70秒から73.81秒に短縮したが、生成の最長時間は7.99秒から9.81秒に増えた。対象行だけの場合に精度も低下したため、試作を取り除いた。既存の上位6件は同じ819トークンの llama.cpp 比で1.44〜1.63倍。近似と候補検証を併用している。全文と対象行の速度は直接比較できない。集計では検索で短縮した文書数が違う結果を同じランキングに入れない。
+
+```sh
+python3 smoke_cases.py >build/key-source.json
+python3 workload.py "$model" build/key-source.json --hint-schema ledger-hint.json \
+  --threads 6 --ctx 2048 --limit 128 --six-only --low-memory --modes hint48 --runs 1 \
+  --ple-cache --trace-io --joint-six --no-checkpoints --qsa-all \
+  --prompt-history 1 --history-mass 50 --key-lookup --ubatch 1024 --out build/rank6key
+```
+
+全文は `--key-lookup --ubatch 1024` を外す。llama.cpp は上の lookup-full-base と同じ設定。各実行で出力先を変える。

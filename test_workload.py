@@ -27,6 +27,15 @@ def report(rows):
 
 
 class Rankings(unittest.TestCase):
+    def test_lookup_comparison(self):
+        key = dict(long("qrox", 22), retrieved_docs=6, input_tokens=819, critical_prompt_ms=None)
+        for base in (long("base", 133), dict(long("base", 50), retrieved_docs=5)):
+            with self.assertRaisesRegex(ValueError, "retrieval counts"):
+                report([base, key])
+        summary = report([dict(key, mode="base", seconds=40), key])
+        self.assertIn("retrieved_docs=6/6", summary)
+        self.assertIn("input_tokens=819", summary)
+
     def test_joint_order(self):
         items = [dict(index=i, content=str(i)) for i in range(6)]
         self.assertEqual(workload.ordered_completions(items[::-1], 6), items)
