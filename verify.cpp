@@ -61,7 +61,7 @@ static void routing() {
     // Token one needs expert 255 to reach 50%. Token two can reuse that
     // expert and 0 only inside the same sequence. No future-token leakage.
     for (int width : {1,2}) {
-        stats=qrox_shared_routes(result,values,batch,9,2,1,width,50);
+        stats=qrox_shared_routes(result,values,batch,9,2,1,width,50,false);
         if (stats.before!=9 || stats.after!=(width==1 ? 4 : 3) ||
             stats.slots!=(width==1 ? 4 : 5)) std::abort();
         for (int t=0;t<2;++t) {
@@ -88,11 +88,22 @@ static void routing() {
         std::sort(mass+i,mass+i+8);
         std::reverse(mass+i,mass+i+8);
     }
-    for (int pct : {40,50,60}) {
-        qrox_shared_routes(full,mass,routes,8,tokens,1,width,pct);
+    for (bool trim : {false,true}) for (int pct : {40,50,60}) {
+        auto after=qrox_shared_routes(full,mass,routes,8,tokens,1,width,pct,trim);
+        if (trim) {
+            float ref[tokens*8];
+            auto before=qrox_shared_routes(ref,mass,routes,8,tokens,1,width,pct,false);
+            if (after.slots>=before.slots || after.after!=before.after) std::abort();
+            int slots=0;
+            for (int i=0;i<tokens*8;++i) {
+                if (full[i]>0 && !(ref[i]>0)) std::abort();
+                slots+=full[i]>0;
+            }
+            if (slots!=after.slots) std::abort();
+        }
         for (int t=0;t<tokens;++t) {
             int start=8*(t-t%width), n=t%width+1;
-            qrox_shared_routes(prefix,mass+start,routes+start,8,n,1,n,pct);
+            qrox_shared_routes(prefix,mass+start,routes+start,8,n,1,n,pct,trim);
             if (std::memcmp(full+8*t,prefix+8*(n-1),8*sizeof(float))) std::abort();
             float sum=0, kept=0, scaled=0;
             for (int j=8*t;j<8*(t+1);++j) {
@@ -103,6 +114,11 @@ static void routing() {
             if (100*kept<pct*sum || std::abs(scaled-sum)>0.001f) std::abort();
         }
     }
+    // Protect the requested floor even when one expert covers the target.
+    const float dominant[]={90,4,1,1,1,1,1,1};
+    auto protected_top=qrox_shared_routes(out,dominant,ids,8,1,4,1,50,true);
+    if (protected_top.slots!=4) std::abort();
+    for (int j=0;j<8;++j) if ((out[j]>0)!=(j<4)) std::abort();
     const float even[] = {1,1,1,1,1,1,1,1};
     qrox_trim_weights(out, even, 90);
     if (std::memcmp(out, even, sizeof(out))) std::abort();
