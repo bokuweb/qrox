@@ -1,0 +1,25 @@
+https://github.com/bokuweb/qrox/actions/runs/52071390579
+989ff04, synthetic Q8, first small 7 and full runs=1 2 threads vs VERIFY_DOT byte comparison; then standard vs native, standard vs packed, standard vs native, 2 threads
+Model name:                              AMD EPYC 9V74 80-Core Processor
+NativeRows B=2 matrices=6 bytes=15771648 runs=1 max_abs=0 base_ms=35.405 rows_ms=35.998 0.984x
+NativeRows B=3 matrices=6 bytes=15771648 runs=1 max_abs=0 base_ms=36.019 rows_ms=36.987 0.974x
+NativeRows B=4 matrices=6 bytes=15771648 runs=1 max_abs=0 base_ms=66.002 rows_ms=40.993 1.610x
+NativeRows B=5 matrices=6 bytes=15771648 runs=1 max_abs=0 base_ms=36.001 rows_ms=36.001 1.000x
+NativeRows B=6 matrices=6 bytes=15771648 runs=1 max_abs=0 base_ms=38.987 rows_ms=54.005 0.722x
+NativeRows B=2 matrices=413 bytes=2401189888 runs=1 max_abs=0 base_ms=130.726 rows_ms=72.197 1.811x
+NativeRows B=3 matrices=413 bytes=2401189888 runs=1 max_abs=0 base_ms=161.644 rows_ms=99.511 1.624x
+NativeRows B=4 matrices=413 bytes=2401189888 runs=1 max_abs=0 base_ms=202.072 rows_ms=111.769 1.808x
+NativeRows B=5 matrices=413 bytes=2401189888 runs=1 max_abs=0 base_ms=243.012 rows_ms=133.424 1.821x
+NativeRows B=6 matrices=413 bytes=2401189888 runs=1 max_abs=0 base_ms=287.156 rows_ms=161.482 1.778x
+NativeRows B=2 matrices=413 bytes=2401189888 runs=9 max_abs=0 base_ms=115.894 rows_ms=74.161 1.563x
+NativeRows B=3 matrices=413 bytes=2401189888 runs=9 max_abs=0 base_ms=131.051 rows_ms=85.498 1.533x
+NativeRows B=4 matrices=413 bytes=2401189888 runs=9 max_abs=0 base_ms=144.245 rows_ms=111.748 1.291x
+NativeRows B=5 matrices=413 bytes=2401189888 runs=9 max_abs=0 base_ms=220.534 rows_ms=133.482 1.652x
+NativeRows B=6 matrices=413 bytes=2401189888 runs=9 max_abs=0 base_ms=236.240 rows_ms=161.699 1.461x
+Stream B=1 matrices=413 bytes=2401189888 runs=9 max_abs=8.7738e-05 base_ms=76.798 packed_ms=68.994 1.113x
+Stream B=6 matrices=413 bytes=2401189888 runs=9 max_abs=0.000106812 base_ms=240.227 packed_ms=78.414 3.064x
+NativeRows B=2 matrices=413 bytes=2401189888 runs=9 max_abs=0 base_ms=120.209 rows_ms=73.202 1.642x
+NativeRows B=3 matrices=413 bytes=2401189888 runs=9 max_abs=0 base_ms=131.558 rows_ms=86.348 1.524x
+NativeRows B=4 matrices=413 bytes=2401189888 runs=9 max_abs=0 base_ms=141.717 rows_ms=112.192 1.263x
+NativeRows B=5 matrices=413 bytes=2401189888 runs=9 max_abs=0 base_ms=219.632 rows_ms=133.911 1.640x
+NativeRows B=6 matrices=413 bytes=2401189888 runs=9 max_abs=0 base_ms=232.422 rows_ms=161.750 1.437x
