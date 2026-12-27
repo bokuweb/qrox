@@ -853,6 +853,77 @@ index bd05bfb..a50885b 100644
      if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
          ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
          return (void *)fct;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index f188691..b425eb4 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -10,6 +10,9 @@
+ 
+ #include <algorithm>
+ #include <cfloat>
++#include <cstdlib>
++#include <cstring>
++#include <type_traits>
+ #include <cmath>
+ 
+ // ggml_compute_forward_dup
+@@ -4280,10 +4283,20 @@ static void ggml_compute_forward_rms_norm_f32(
+     memcpy(&eps, dst_rms_norm->op_params, sizeof(float));
+     GGML_ASSERT(eps >= 0.0f);
+ 
+-    // TODO: optimize
++    // Qwen4 HC has only four streams but often hundreds of tokens.
++    // Divide whole rows across workers without splitting a reduction.
++    static const bool balance = [] {
++        const char * v = std::getenv("QROX_HC_ROWS");
++        return v && !std::strcmp(v, "1");
++    }();
++    const bool flat = balance && ne00 == 2048 && ne01 == 4 && ne02 > 1;
+     for (int64_t i03 = 0; i03 < ne03; i03++) {
+-        for (int64_t i02 = 0; i02 < ne02; i02++) {
+-            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
++        const int64_t first = flat ? ne01*ne02*ith/nth : 0;
++        const int64_t last  = flat ? ne01*ne02*(ith+1)/nth : 0;
++        for (int64_t i02 = flat ? first/4 : 0; i02 < (flat ? (last+3)/4 : ne02); ++i02) {
++            const int64_t begin = flat ? std::max<int64_t>(0, first - 4*i02) : ith;
++            const int64_t end   = flat ? std::min<int64_t>(4, last - 4*i02) : ne01;
++            for (int64_t i01 = begin; i01 < end; i01 += flat ? 1 : nth) {
+                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+ 
+                 ggml_float sum = 0.0;
+@@ -11891,6 +11904,32 @@ static void ggml_compute_forward_dsv4_hc_post_t(
+     const int64_t ir0 = dr * ith;
+     const int64_t ir1 = MIN(ir0 + dr, nr);
+ 
++    // Identity mixing. Keep the per-stream coefficient outside the SIMD loop.
++    if constexpr (std::is_same_v<T, float>) {
++        static const bool rows = [] {
++            const char * v = std::getenv("QROX_HC_ROWS");
++            return v && !std::strcmp(v, "1");
++        }();
++        if (rows && !comb && hc == 4 && n_embd == 2048 &&
++                nbx0 == sizeof(float) && nbr0 == sizeof(float) && nbd0 == sizeof(float)) {
++            for (int64_t ir = ir0; ir < ir1;) {
++                const int64_t offset = ir % 2048, stream = (ir / 2048) % 4, token = ir / 8192;
++                const int64_t count = std::min<int64_t>(2048 - offset, ir1 - ir);
++                const float * in = (const float *) ((const char *) x->data + token*nbx1) + offset;
++                const float * prev = (const float *) ((const char *) residual->data + stream*nbr1 + token*nbr2) + offset;
++                const float weight = *(const float *) ((const char *) post->data + stream*nbp0 + token*nbp1);
++                float * out = (float *) ((char *) dst->data + stream*nbd1 + token*nbd2) + offset;
++                for (int64_t j = 0; j < count; ++j) {
++                    float sum = in[j] * weight;
++                    sum += prev[j];
++                    out[j] = sum;
++                }
++                ir += count;
++            }
++            return;
++        }
++    }
++
+     for (int64_t ir = ir0; ir < ir1; ++ir) {
+         const int64_t i0     = ir % n_embd;
+         const int64_t idst   = (ir / n_embd) % hc;
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
 index 6624398..0a248f7 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
