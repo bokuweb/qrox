@@ -1,5 +1,10 @@
 name: Q8 short projection worker balance
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      compact6:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -13,7 +18,28 @@ jobs:
       - name: Verify and profile
         run: |
           lscpu | grep '^Model name'
-          if ! grep -qw avx512_vnni /proc/cpuinfo || ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+          if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.compact6 }}" == true ]]; then
+            ./build.sh --verify-only
+            export QROX_Q8=1 QROX_HALF_TEST=1 QROX_Q8_PAIR=1 QROX_Q8_SIX_DUAL=1
+            for threads in 2 7 32; do
+              for batch in 0 k6; do
+                for mode in compact compact6; do
+                  QROX_Q8_HALF=$mode QROX_HALF_TRACE=1 QROX_Q8_EDGES=1 QROX_Q8_BATCH_QUANT=$batch \
+                    QROX_DUMP_DENSE="$RUNNER_TEMP/$mode" build/dense "$threads" 1 > bench 2> trace || { tail trace; exit 1; }
+                done
+                grep -m1 'compact6 rows=260 groups=6' trace
+                cmp "$RUNNER_TEMP/compact" "$RUNNER_TEMP/compact6"
+                echo "Matched threads=$threads batch=$batch"
+              done
+            done
+            for mode in 0 compact compact6 compact6 compact 0; do
+              echo "Half=$mode"
+              QROX_Q8_HALF=$mode build/dense 2 64 | grep -E 'rows=(260|64) B=(6|128) '
+            done
+            exit 0
+          fi
+          if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
           export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_Q8_DECODE_BLOCKS=1 QROX_SOLO=1 QROX_HALF_TEST=1
           for pair in 0 1; do

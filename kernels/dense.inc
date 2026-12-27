@@ -20,7 +20,7 @@ class qrox_dense final : public tensor_traits_base {
 #if QROX_VNNI && defined(__AVX512VL__)
         static const bool enabled=[] {
             const char *v=std::getenv("QROX_Q8_HALF");
-            return v && !std::strcmp(v,"compact");
+            return v && (!std::strcmp(v,"compact") || !std::strcmp(v,"compact6"));
         }();
         return enabled && w->ne[1]<=260 && w->ne[0]%64==0;
 #else
@@ -208,6 +208,32 @@ private:
             }
         }
         _mm256_storeu_ps(y,sum);
+    }
+    // Keep one 8-row weight vector live for all six requests. Each column
+    // retains the scalar path's ascending K order and independent FP32 sum.
+    static void project_half_six(const Tile<2,8> *w,const Input *x,int nb,float *y,int stride) {
+        __m256 sum[6]={};
+        for(int i=0;i<nb;++i) {
+            const auto &tile=w[i/2];
+            __m256i acc[6];
+            for(int c=0;c<6;++c) acc[c]=_mm256_set1_epi32(x[c*nb+i].correction);
+            #if defined(__clang__)
+            #pragma clang loop unroll(full)
+            #elif defined(__GNUC__)
+            #pragma GCC unroll 8
+            #endif
+            for(int j=0;j<8;++j) {
+                auto weights=_mm256_loadu_si256((const __m256i*)tile.qs[i%2][j]);
+                for(int c=0;c<6;++c)
+                    acc[c]=_mm256_dpbusd_epi32(acc[c],weights,_mm256_set1_epi32(x[c*nb+i].qs[j]));
+            }
+            auto scale=_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)tile.d[i%2]));
+            for(int c=0;c<6;++c) {
+                auto factor=_mm256_mul_ps(scale,_mm256_set1_ps(x[c*nb+i].d));
+                sum[c]=_mm256_fmadd_ps(factor,_mm256_cvtepi32_ps(acc[c]),sum[c]);
+            }
+        }
+        for(int c=0;c<6;++c) _mm256_storeu_ps(y+c*stride,sum[c]);
     }
 #endif
     template<int K,int N,int B> static void project_blocks(const Tile<B> *w,const Input *x,int nb,float *y,int stride) {
@@ -653,8 +679,20 @@ private:
         if(small || (half && n==1 && tiles && tiles*2<=nth && nb%2==0)) {
             auto *out=(float*)op->data;
             if(!ith && std::getenv("QROX_HALF_TRACE")) fprintf(stderr,"half rows=%d workers=%d\n",rows,nth);
-            for(int task=ith;task<tiles*2*n;task+=nth) {
-                const int h=task/n, col=task%n;
+            static const bool compact6=[] {
+                const char *v=std::getenv("QROX_Q8_HALF");
+                return v && !std::strcmp(v,"compact6");
+            }();
+            const int groups=small && compact6 ? n/6 : 0;
+            if(groups && !ith && std::getenv("QROX_HALF_TRACE"))
+                fprintf(stderr,"compact6 rows=%d groups=%d workers=%d\n",rows,groups,nth);
+            for(int task=ith;task<tiles*2*groups;task+=nth) {
+                const int h=task/groups, col=6*(task%groups);
+                project_half_six((const Tile<2,8>*)w->data+h*(nb/2),q+col*nb,nb,out+col*rows+h*8,rows);
+            }
+            const int rem=n-6*groups;
+            for(int task=ith;task<tiles*2*rem;task+=nth) {
+                const int h=task/rem, col=6*groups+task%rem;
                 auto *y=out+col*rows+h*8;
                 auto *in=q+col*nb;
                 const int lane=(h%2)*8, start=(h/2)*nb;
