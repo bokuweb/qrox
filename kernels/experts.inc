@@ -164,10 +164,22 @@ class qrox_traits final : public tensor_traits_base {
                 ggml_threadpool_chunk_set(params->threadpool,nth);
             }
         }
+#if QROX_VNNI
+        static const bool prebias=[] {
+            const char *v=std::getenv("QROX_IQ_PREBIAS");
+            return v && !std::strcmp(v,"1");
+        }();
+        const bool biased=prebias && w->type==GGML_TYPE_IQ4_XS && ids->ne[1]>6 &&
+                          !tiled && !native_mode(w);
+#endif
         auto quant=ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
         if(!direct) {
-            for(int i=ith;i<ggml_nrows(x);i+=nth)
+            for(int i=ith;i<ggml_nrows(x);i+=nth) {
                 quant((float*)((char*)x->data+(i/streams)*x->nb[2]+(i%streams)*x->nb[1]),q+i*nb,k);
+#if QROX_VNNI
+                if(biased) for(int j=0;j<nb;++j) qrox::bias_iq_input(q[i*nb+j]);
+#endif
+            }
             ggml_barrier(params->threadpool);
         }
         auto project=[&](int e,int i,int lo,int hi,const block_q8_K *local=nullptr) {
@@ -215,6 +227,21 @@ class qrox_traits final : public tensor_traits_base {
                         const char *v=std::getenv("QROX_IQ_OFFSET");
                         return v && !std::strcmp(v,"1");
                     }();
+                    if(biased) {
+                        for(int r=lo;r<hi;r+=2,p+=nb) {
+                            switch(n) {
+                                case 1:qrox::dot<1,true,true>(p,nb,ys,outs,r);break;
+                                case 2:qrox::dot<2,true,true>(p,nb,ys,outs,r);break;
+                                case 3:qrox::dot<3,true,true>(p,nb,ys,outs,r);break;
+                                case 4:qrox::dot<4,true,true>(p,nb,ys,outs,r);break;
+                                case 5:qrox::dot<5,true,true>(p,nb,ys,outs,r);break;
+                                case 6:qrox::dot<6,true,true>(p,nb,ys,outs,r);break;
+                                case 7:qrox::dot<7,true,true>(p,nb,ys,outs,r);break;
+                                case 8:qrox::dot<8,true,true>(p,nb,ys,outs,r);break;
+                            }
+                        }
+                        return;
+                    }
                     if(offset && n>=3 && ids->ne[1]>6) {
                         for(int r=lo;r<hi;r+=2,p+=nb) {
                             switch(n) {

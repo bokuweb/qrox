@@ -64,7 +64,7 @@ jobs:
           fi
           if [[ "${{ inputs.combined }}" == true ]]; then
             ./profile-combined.sh 2 208
-            QROX_COMPARE_IQ=1 QROX_EXPERT_WIDTH=auto PROFILE_PREFILL=1 PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes ./profile.sh 2 208
+            QROX_COMPARE_PREBIAS=1 QROX_COMPARE_IQ=1 QROX_EXPERT_WIDTH=auto PROFILE_PREFILL=1 PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes ./profile.sh 2 208
             exit 0
           fi
           export QROX_PACK=1 QROX_Q4=1 QROX_VECTOR_BIAS=1 QROX_PAIR_FACTORS=1

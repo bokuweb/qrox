@@ -23,7 +23,11 @@ if [[ $compare == 1 ]]; then
         echo "base = grouped, qrox = direct decode (B=6 control)"
         export PROFILE_DECODE=1
     elif [[ ${QROX_COMPARE_IQ:-0} == 1 ]]; then
-        echo "base = signed IQ4, qrox = offset IQ4"
+        if [[ ${QROX_COMPARE_PREBIAS:-0} == 1 ]]; then
+            echo "base = offset IQ4, qrox = prebiased IQ4"
+        else
+            echo "base = signed IQ4, qrox = offset IQ4"
+        fi
         export QROX_IQ4=1
     elif [[ ${QROX_COMPARE_GROUP:-0} == 1 ]]; then
         echo "base = joined, qrox = joined with grouped bias"
@@ -63,8 +67,13 @@ for v in base qrox qrox base; do
         export PROFILE_PACK=1 QROX_DIRECT_DECODE=0 QROX_DYNAMIC=0
         if [[ $v == qrox ]]; then export QROX_DIRECT_DECODE=1; fi
     elif [[ ${QROX_COMPARE_IQ:-0} == 1 ]]; then
-        export PROFILE_PACK=1 QROX_IQ_OFFSET=0
-        if [[ $v == qrox ]]; then export QROX_IQ_OFFSET=1; fi
+        export PROFILE_PACK=1 QROX_IQ_OFFSET=0 QROX_IQ_PREBIAS=0
+        if [[ ${QROX_COMPARE_PREBIAS:-0} == 1 ]]; then
+            export QROX_IQ_OFFSET=1
+            if [[ $v == qrox ]]; then export QROX_IQ_PREBIAS=1; fi
+        elif [[ $v == qrox ]]; then
+            export QROX_IQ_OFFSET=1
+        fi
     elif [[ ${QROX_COMPARE_GROUP:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_VECTOR_BIAS=1 QROX_PAIR_FACTORS=1 QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_GROUP_BIAS=0
         if [[ $v == qrox ]]; then export QROX_GROUP_BIAS=1; fi

@@ -18,7 +18,17 @@ inline void pack(PairIQ *dst,const block_iq4_xs *src,int rows,int nb) {
         }
     }
 }
-template<int N, bool Offset=false> inline void dot(const PairIQ *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+#if QROX_VNNI
+// Only for private Q8_K scratch consumed by the packed IQ4_XS path.
+// bsums retain their signed convention and are unused by that path.
+inline void bias_iq_input(block_q8_K &x) {
+    for(int g=0;g<256;g+=64) {
+        const auto v=_mm512_loadu_si512(x.qs+g);
+        _mm512_storeu_si512(x.qs+g,_mm512_xor_si512(v,_mm512_set1_epi8(-128)));
+    }
+}
+#endif
+template<int N, bool Offset=false, bool Prebiased=false> inline void dot(const PairIQ *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
     static constexpr int8_t table[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
 #if QROX_VNNI
     const auto lut=_mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*)table));
@@ -45,7 +55,8 @@ template<int N, bool Offset=false> inline void dot(const PairIQ *p,int nb,const 
                     auto x=_mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*)(ys[t][i].qs+32*g)));
                     __m512i d;
                     if constexpr(Offset) {
-                        d=_mm512_dpbusd_epi32(correction,_mm512_xor_si512(x,bias),q);
+                        if constexpr(!Prebiased) x=_mm512_xor_si512(x,bias);
+                        d=_mm512_dpbusd_epi32(correction,x,q);
                     } else {
                         auto signed_q=_mm512_mask_sub_epi8(q,_mm512_movepi8_mask(x),_mm512_setzero_si512(),q);
                         d=_mm512_dpbusd_epi32(_mm512_setzero_si512(),_mm512_abs_epi8(x),signed_q);

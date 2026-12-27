@@ -150,6 +150,12 @@ template<class Block,class Packed> void check_groups(ggml_type type) {
                 float alt[4][2], *dest[]={alt[0],alt[1],alt[2],alt[3]};
                 qrox::dot<4,true>(&p,1,ys,dest,0);
                 if(std::memcmp(out,alt,sizeof(out))) std::abort();
+#if QROX_VNNI
+                for(auto &input:x) qrox::bias_iq_input(input);
+                qrox::dot<4,true,true>(&p,1,ys,dest,0);
+                if(std::memcmp(out,alt,sizeof(out))) std::abort();
+                for(auto &input:x) qrox::bias_iq_input(input);
+#endif
             }
             float native[4][2];
             if constexpr(!std::is_same_v<Block,block_iq4_xs>) {
