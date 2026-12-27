@@ -53,11 +53,37 @@ def traffic(trace, width, dense, expert):
     return dense/width + unique/(windows*width)
 
 
+def oracle_costs(trace, width, dense, expert, draft_bytes=0):
+    """Minimum logical bytes by round count, with perfect foresight and no rejects."""
+    if not trace or width < 1 or draft_bytes < 0 or any(len(row) != len(expert) for row in trace):
+        raise ValueError("Expected nonempty trace, matching layer sizes and positive width")
+    # dp[end][rounds] includes all accepted tokens before end. Extend each
+    # partition by one pass and incrementally union the chosen expert IDs.
+    dp = [{} for _ in range(len(trace) + 1)]
+    dp[0][0] = 0
+    for start, row in enumerate(trace):
+        seen = [set() for _ in row]
+        cost = dense
+        for pos in range(start, min(len(trace), start + width)):
+            if pos > start:
+                cost += draft_bytes
+            for ids, used, size in zip(trace[pos], seen, expert):
+                cost += len(ids - used) * size
+                used.update(ids)
+            target = dp[pos + 1]
+            for rounds, previous in dp[start].items():
+                total = previous + cost
+                if rounds + 1 not in target or total < target[rounds + 1]:
+                    target[rounds + 1] = total
+    return dp[-1]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("shards", type=Path, nargs="+")
     parser.add_argument("--from-log", type=Path)
+    parser.add_argument("--oracle", action="store_true", help="Ideal verification partitions for 4x less traffic")
     args = parser.parse_args()
     raw = extract(args.from_log.read_bytes()) if args.from_log else args.fixture.read_bytes()
     trace = steps(raw)
@@ -71,3 +97,15 @@ if __name__ == "__main__":
         cost = traffic(trace, width, dense, expert)
         print(f"width={width} bytes/token={cost:.0f} ratio={base/cost:.3f} "
               f"expert_saving={1-(cost-dense/width)/(base-dense):.2%}")
+
+    if args.oracle:
+        from mtp_profile import head_bytes
+        for mode in ("free", "ctx16"):
+            draft = 0 if mode == "free" else head_bytes(None, mode)
+            for width in (4, 5, 6, 8, 12, 16):
+                costs = oracle_costs(trace, width, dense, expert, draft)
+                baseline = costs[len(trace)]
+                feasible = [n for n, cost in costs.items() if 4*cost <= baseline]
+                accepted = len(trace)-max(feasible) if feasible else None
+                print(f"oracle={mode} width={width} draft_bytes={draft} "
+                      f"best_ratio={baseline/min(costs.values()):.3f} min_accepted={accepted}")

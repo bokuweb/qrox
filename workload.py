@@ -96,6 +96,21 @@ NATIVE_MODES = {
 }
 
 
+def decode_blocks_enabled(packed8, env):
+    return (bool(packed8) and env.get("QROX_Q8_DECODE_BLOCKS") == "1"
+            and env.get("QROX_Q8_FOUR") != "1" and env.get("QROX_SPLIT") != "1"
+            and env.get("QROX_Q8_DUAL") not in ("1", "small"))
+
+
+def decode_tiles(packed8, env):
+    """Configured tile group. Workers with fewer tiles use the ordinary loop."""
+    group = env.get("QROX_Q8_DECODE_TILES")
+    if (group in ("2", "4") and decode_blocks_enabled(packed8, env)
+            and env.get("QROX_Q8_DECODE_ASM") != "1"):
+        return int(group)
+    return 0
+
+
 def prefill_dual_enabled(packed8, env):
     """Configuration eligibility. Column and tile counts vary by operation."""
     return (bool(packed8) and env.get("QROX_Q8_PREFILL_DUAL") in ("1", "packed", "panel", "registers", "quad", "quad256")
@@ -551,9 +566,8 @@ def measure(args, mode, jobs, log):
                     q8_verify_blocks=(env["QROX_Q8_VERIFY_BLOCKS"] if packed8
                         and env.get("QROX_Q8_VERIFY_BLOCKS") in ("1","two")
                         and env.get("QROX_Q8_VERIFY_SPLIT")!="1" and env.get("QROX_Q8_VERIFY_DUAL")!="1" else "0"),
-                    q8_decode_blocks=bool(packed8) and env.get("QROX_Q8_DECODE_BLOCKS")=="1"
-                        and env.get("QROX_Q8_FOUR")!="1" and env.get("QROX_SPLIT")!="1"
-                        and env.get("QROX_Q8_DUAL") not in ("1","small"),
+                    q8_decode_blocks=decode_blocks_enabled(packed8, env),
+                    q8_decode_tiles=decode_tiles(packed8, env),
                     q8_four=bool(packed8) and env.get("QROX_Q8_FOUR")=="1"
                         and env.get("QROX_SPLIT")!="1" and env.get("QROX_Q8_DUAL") not in ("1","small"),
                     q8_dual=env.get("QROX_Q8_DUAL","0") if packed8 and env.get("QROX_SPLIT")!="1" else "0",
@@ -753,7 +767,7 @@ def main():
     p.add_argument("--candidate-model", type=Path,
                    help="Experimental weights for non-base modes only. Requires base first.")
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=["code128",*sorted(HEAD_ONLY),*EPYC_MODES,*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","hint16","hint48","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=["code128",*sorted(HEAD_ONLY),*EPYC_MODES,*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","hint16","hint48","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4","mtp7"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--probe-scores", action="store_true",
                    help="Compare greedy log probabilities with base, without speed ranking")

@@ -2883,3 +2883,50 @@ python3 workload.py "$model" build/key-source.json --threads 6 --ctx 2048 --limi
   --six-only --low-memory --modes base --runs 1 --joint-six --no-checkpoints \
   --key-lookup --ubatch 1024 --out build/lookup-full-base
 ```
+
+### 単独生成の Q8_0 でタイルと内積方向の両方を並列化する
+
+`QROX_Q8_DECODE_BLOCKS=1` の下で `QROX_Q8_DECODE_TILES=2` または `4` を指定すると、2 ブロックの整数積和を並行して計算しながら、入力を 32 行または 64 行で共有する。各スレッドの端数は従来の処理に戻す。重みの追加領域なし。既定は無効。split、dual、four、decode asm の既存設定が優先される。
+
+[合成測定](profiles/decode-tiles-52179033686.txt) と [CI](https://github.com/bokuweb/qrox/actions/runs/52179033686)。EPYC 9V45、2 スレッド、単独生成 1 ステップの Q8_0 全 413 行列、約 2.40 GB。各 15 回の中央値を、順序を反転して 2 回測定した。比較元は再配置済みの 2 ブロック版。
+
+| 共有タイル数 | 1 回目 ms | 2 回目 ms | 平均 ms |
+| ---: | ---: | ---: | ---: |
+| 1 | 48.101 | 47.194 | 47.648 |
+| 2 | 50.358 | 50.124 | 50.241 |
+| 4 | 50.437 | 51.453 | 50.945 |
+
+全行列の出力は比較元とバイト一致。別に 7 スレッドで 2 種類の配置と連続・巡回分担を組み合わせた 4 条件でも出力一致。入力の共有を増やしても重みの走査量は変わらず、どちらも遅くなった。
+
+### 投機生成で論理的な重み読み出しを 4 分の 1 にする条件
+
+`python3 decode_routes.py profiles/m1-qwen4/single.routes /path/to/UD-Q4_K_M/*.gguf --oracle` で [計算結果](profiles/m1-qwen4/verification-bound.txt) を再現できる。日本語の単独生成 127 ステップについて、各検証回で全共有重みと、その区間で使う Expert の和集合を 1 回ずつ読むと仮定した。区間の長さは本体 1 個と採用候補数の合計。動的計画法で検証回数ごとの読み出し最小値を求めた。候補が全て当たり区切りも事前に分かる楽観的な試算。free は候補生成の負担なし、ctx16 は候補 1 個につき出力層 35,651,584 バイトのみ加算。候補モデルの他の行列、棄却、KV、演算時間、キャッシュは含めていない。
+
+| 最大候補数 | ctx16 の最大削減倍率 | 4 分の 1 に必要な最小採用数 |
+| ---: | ---: | ---: |
+| 4 | 3.689 | 達成不可 |
+| 5 | 4.175 | 104 / 127 |
+| 7 | 5.179 | 103 / 127 |
+| 15 | 8.260 | 102 / 127 |
+
+この値は特定のルーティングと読み出しモデルでの試算。速度倍率や、他の最適化と組み合わせたときの限界を示すものではない。
+
+### MTP 候補上限を 7 個に広げた場合
+
+[実モデル測定](profiles/m1-qwen4/mtp7.jsonl)。M1 Pro 32 GB、UD-Q4_K_M、Rust コード生成、6 スレッド、上から各 1 回。上の日本語の試算とは入力が異なる。両方とも以前の [code-base](profiles/m1-qwen4/ctxcode.jsonl) と 128 トークンの SHA-256 が一致した。
+
+| モード | 採用 / 提案 | 5 個目以降の採用 / 提案 | 本体の生成ステップ数 | 生成 tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| mtp7 | 69 / 103 | 0 / 14 | 58 | 8.70 |
+| mtp4 | 69 / 89 | 該当なし | 58 | 8.94 |
+
+先頭 4 位置の採用数は順に 36、20、8、5 で両条件とも同じ。検証の回数が減らず、既定の候補上限は変更しない。AVX-512 のネイティブ Q8 融合経路は 5 列までなので、幅 6〜8 の検証には適用されない。
+
+```sh
+QROX_VERIFY_DOT=1 QROX_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1 QROX_MTP_VOCAB=ctxcode \
+QROX_MTP_KEEP_FIRST=1 QROX_MTP_TIMING=1 QROX_MTP_TRACE=1 \
+python3 workload.py "$model" profiles/m1-qwen4/code.json --threads 6 --ctx 1024 \
+  --limit 128 --single-only --low-memory --modes mtp7 mtp4 --mtp-kv-only --mtp-min 0.8 \
+  --mtp-later-min 0.95 --mtp-prefix 0.95 --mtp-calibrate --runs 1 --mtp-keep-verify \
+  --out build/mtp7-rust
+```

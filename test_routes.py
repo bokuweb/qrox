@@ -76,6 +76,17 @@ class DecodeRouteTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 steps(bad)
 
+    def test_oracle_prefers_repeated_expert(self):
+        from decode_routes import oracle_costs
+        trace = [[{1}], [{2}], [{2}]]
+        # The cheaper split is [1], [2,2]. Only the latter pays a draft fee.
+        self.assertEqual(oracle_costs(trace, 2, 100, [10], 5), {2: 225, 3: 330})
+        self.assertEqual(oracle_costs(trace, 3, 100, [10], 5)[1], 130)
+        self.assertEqual(oracle_costs(trace, 1, 100, [10]), {3: 330})
+        for rows, width in (([], 1), (trace, 0), ([[{1}, {2}]], 1)):
+            with self.assertRaises(ValueError):
+                oracle_costs(rows, width, 100, [10])
+
     def test_decode_capture(self):
         from decode_routes import extract, steps
         raw = Path(__file__).with_name("profiles").joinpath("m1-qwen4/single.routes").read_bytes()

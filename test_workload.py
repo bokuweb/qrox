@@ -78,6 +78,16 @@ class Rankings(unittest.TestCase):
                 workload.main()
             self.assertIn("--mtp-survey requires" if value == ".999" else "--mtp-deep-min must", err.getvalue())
 
+    def test_decode_tiles_require_two_blocks(self):
+        env = {"QROX_Q8_DECODE_BLOCKS": "1", "QROX_Q8_DECODE_TILES": "4"}
+        self.assertEqual(workload.decode_tiles(413, env), 4)
+        self.assertEqual(workload.decode_tiles(0, env), 0)
+        for key, value in (("DECODE_ASM", "1"), ("DECODE_BLOCKS", "0"), ("FOUR", "1"),
+                           ("DUAL", "1"), ("DUAL", "small"), ("DECODE_TILES", "3")):
+            self.assertEqual(workload.decode_tiles(413, {**env, "QROX_Q8_" + key: value}), 0)
+        self.assertEqual(workload.decode_tiles(413, dict(env, QROX_SPLIT="1")), 0)
+        self.assertEqual(workload.decode_tiles(413, dict(env, QROX_Q8_DECODE_TILES="2")), 2)
+
     def test_prefill_dual_settings(self):
         enabled = {"QROX_Q8_PREFILL_DUAL": "1"}
         self.assertTrue(prefill_dual_enabled(412, enabled))
@@ -429,6 +439,9 @@ class Rankings(unittest.TestCase):
                 self.assertEqual(env["QROX_" + flag], "1")
             self.assertEqual(env["QROX_SKIP_LOGITS"], "0")
         self.assertEqual(kernel_options(args, "base")["QROX_PACK"], "0")
+
+    def test_longer_draft_limit(self):
+        self.assertEqual(drafting("mtp7"), (["draft-mtp"], ["--spec-draft-n-max", "7"]))
 
     def test_epyc_draft(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)

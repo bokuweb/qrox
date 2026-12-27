@@ -1,0 +1,18 @@
+steps=127 shared=2560365056 experts=629669888
+width=1 bytes/token=3190034944 ratio=1.000 expert_saving=0.00%
+width=2 bytes/token=1740916992 ratio=1.832 expert_saving=26.83%
+width=4 bytes/token=984936972 ratio=3.239 expert_saving=45.23%
+width=6 bytes/token=718537427 ratio=4.440 expert_saving=53.66%
+width=8 bytes/token=579655787 ratio=5.503 expert_saving=58.77%
+oracle=free width=4 draft_bytes=0 best_ratio=3.218 min_accepted=None
+oracle=free width=5 draft_bytes=0 best_ratio=3.814 min_accepted=None
+oracle=free width=6 draft_bytes=0 best_ratio=4.342 min_accepted=103
+oracle=free width=8 draft_bytes=0 best_ratio=5.455 min_accepted=102
+oracle=free width=12 draft_bytes=0 best_ratio=7.240 min_accepted=101
+oracle=free width=16 draft_bytes=0 best_ratio=9.042 min_accepted=100
+oracle=ctx16 width=4 draft_bytes=35651584 best_ratio=3.134 min_accepted=None
+oracle=ctx16 width=5 draft_bytes=35651584 best_ratio=3.689 min_accepted=None
+oracle=ctx16 width=6 draft_bytes=35651584 best_ratio=4.175 min_accepted=104
+oracle=ctx16 width=8 draft_bytes=35651584 best_ratio=5.179 min_accepted=103
+oracle=ctx16 width=12 draft_bytes=35651584 best_ratio=6.742 min_accepted=102
+oracle=ctx16 width=16 draft_bytes=35651584 best_ratio=8.260 min_accepted=102
