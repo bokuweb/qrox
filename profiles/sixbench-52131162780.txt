@@ -1,0 +1,63 @@
+https://github.com/bokuweb/qrox/actions/runs/52131162780
+2ee81ff, synthetic weights, ABBA 2 threads 640 iterations, random B=1 and Q4 synthetic ledger replay B=6
+Model name:                              AMD EPYC 9V74 80-Core Processor
+base = four columns, qrox = six columns (decode)
+iq4_xs K=2048 B=1 max_abs=0
+iq4_xs K=2048 B=6 max_abs=0
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=6 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=6 max_abs=0
+B type K baseline_us qrox_us speedup
+1 iq4_xs 2048 146.6 145.8 1.005x
+1 q4_K 2048 117.1 114.9 1.019x
+1 q5_K 512 170.5 167.7 1.017x
+1 q5_K 2048 282.6 284.8 0.992x
+1 q6_K 512 197.4 197.8 0.998x
+1 q6_K 2048 181.9 177.3 1.026x
+Weighted sum (ms) 19.52 19.35 1.009x
+UD-Q6_K weighted (ms) 25.67 25.53 1.005x
+6 iq4_xs 2048 692.3 675.3 1.025x
+6 q4_K 2048 446.7 437.6 1.021x
+6 q5_K 512 611.1 591.3 1.034x
+6 q5_K 2048 795.3 777.1 1.023x
+6 q6_K 512 665.6 642.1 1.036x
+6 q6_K 2048 575.2 567.2 1.014x
+Weighted sum (ms) 70.12 68.3 1.027x
+UD-Q6_K weighted (ms) 79.68 77.78 1.024x
+base = upstream, qrox = packed six columns
+iq4_xs K=2048 B=1 max_abs=0
+iq4_xs K=2048 B=6 max_abs=0
+q4_K K=2048 B=1 max_abs=5.72205e-06
+q4_K K=2048 B=6 max_abs=1.33514e-05
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=6 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=6 max_abs=0
+B type K baseline_us qrox_us speedup
+1 iq4_xs 2048 194.0 146.8 1.321x
+1 q4_K 2048 145.2 125.3 1.159x
+1 q5_K 512 293.8 170.3 1.725x
+1 q5_K 2048 192.9 280.8 0.687x
+1 q6_K 512 282.6 202.1 1.398x
+1 q6_K 2048 184.2 183.7 1.003x
+Weighted sum (ms) 24.82 19.92 1.246x
+UD-Q6_K weighted (ms) 26.32 25.89 1.017x
+6 iq4_xs 2048 1117.8 678.3 1.648x
+6 q4_K 2048 842.5 441.8 1.907x
+6 q5_K 512 1627.8 591.4 2.752x
+6 q5_K 2048 1110.5 774.9 1.433x
+6 q6_K 512 1468.9 638.7 2.300x
+6 q6_K 2048 873.5 570.8 1.530x
+Weighted sum (ms) 139.93 68.49 2.043x
+UD-Q6_K weighted (ms) 136.22 77.74 1.752x

@@ -1788,3 +1788,30 @@ python3 workload.py "$model" cases.json --threads 32 --modes base tile4 teams4 -
 QROX_ROUTES=verify python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 8192 --low-memory --modes qrox --runs 1 --six-only --out build/routes-six
 python3 six_routes.py build/routes-six/qrox-0-6.log /path/to/Qwen4-35B-A3B-UD-Q4_K_M-0000?-of-00002.gguf
 ```
+
+### 5〜6 件の同時生成で重みの再展開を省く
+
+`share4` と `share6` はそれぞれ `epyc4` と `epyc6` に `QROX_SHARE_SIX=1` を追加する。入力が 5〜6 列のとき同じ Expert を使う列を最大 6 列まで 1 組にし、既存の AVX-512 VNNI の 5 列・6 列用関数に渡す。従来は 4 列を超えると重みを再度展開した。単独生成と長文の入力処理は変更しない。追加の重み領域は不要。
+
+[6 列の選択記録](profiles/m1-qwen4/six.routes) は M1 Pro 上の UD-Q4_K_M と合成台帳 6 件の別実行で採取した。再配置無効で 531.92 秒、30/30。入力と生成が混在したステップも含め、実際に 6 列だった各層の down の Expert 番号を 48 バイトずつ保存した。1,958 回のうち同じ Expert が 5 列に現れた組は 1,872、6 列の組は 3,683。投影 1 種類あたりの重みを展開する回数は計 40,272 → 34,717（13.79% 減）。これは層ごとの量子化形式やキャッシュを考慮しない回数の比較。
+
+```sh
+# 合成入力だけで採取する。実際の利用者の経路は公開しない。
+QROX_ROUTES=six python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 8192 --low-memory --modes qrox --runs 1 --six-only --out build/routes-six-full
+python3 capture_six.py build/routes-six-full/qrox-0-6.log profiles/m1-qwen4/six.routes
+# Linux AVX-512 VNNI
+./profile-combined.sh 2 640 six
+./profile-combined.sh 2 640 six-upstream
+python3 workload.py "$model" cases.json --threads 32 --modes base epyc4 share4 --six-only --runs 3
+```
+
+[EPYC 9V74 の測定](profiles/sixbench-52131162780.txt)。2 スレッド、合成重み、ABBA 順。6 列は上記記録から等間隔に抽出した 640 回（展開 13,175 → 11,337 回）を全形式で再生し、各演算の中央値を 40 層分のテンソル数で加重した。Q6 の集計にも Q4 の選択順を使った。単独の対照実験はランダムな経路を使った。
+
+| 6 列の Expert 合計 | 比較元 | 6 列に変更後 | 倍率 |
+|---|---:|---:|---:|
+| Q4 従来の qrox | 70.12 ms | 68.30 ms | 1.027 |
+| Q6 従来の qrox | 79.68 ms | 77.78 ms | 1.024 |
+| Q4 標準 ggml | 139.93 ms | 68.49 ms | 2.043 |
+| Q6 標準 ggml | 136.22 ms | 77.74 ms | 1.752 |
+
+従来の qrox と全出力がビット一致。標準 ggml との最大絶対差は 0.0000133514。単独の対照では変更のない qrox 同士でも Q4 は 1.009 倍、Q6 は 1.005 倍。実モデル全体と c7a.8xlarge では未測定。既定の処理幅は維持した。
