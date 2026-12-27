@@ -229,6 +229,24 @@ template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8
         return v && !std::strcmp(v,"1");
     }();
     if(join) {
+        static const bool ahead=[] {
+            const auto *v=std::getenv("QROX_PAIR_LOOK");
+            return v && !std::strcmp(v,"1");
+        }();
+        if(ahead) {
+            // Touch alternate cache lines of the next pair, bounded by this strip.
+            for(int r=lo;r<hi;r+=2,p+=nb) {
+                if(r+2<hi) {
+                    for(int b=0;b<nb;++b) {
+                        const char *next=reinterpret_cast<const char *>(p+nb+b);
+                        for(size_t offset=0;offset<sizeof(P);offset+=128)
+                            _mm_prefetch(next+offset,_MM_HINT_T0);
+                    }
+                }
+                dot_pair<N,true,true,true,true>(p,nb,ys,outs,r,folded);
+            }
+            return;
+        }
         for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true,true>(p,nb,ys,outs,r,folded);
         return;
     }
