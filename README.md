@@ -614,6 +614,19 @@ python3 workload.py "$model6" cases.json --modes base gate6-singleton --expert-w
 
 [EPYC 9V74 の合成測定](profiles/verify-rows-52067439629.txt) では 2 スレッド、Q8_0 全 413 行列、12 回の中央値で、VERIFY_DOT 単独に対して幅 2 / 3 / 4 / 5 が 1.490 / 1.249 / 1.156 / 1.109 倍。全出力がバイト単位で一致。これは候補検証中の行列演算だけの比較。再現には `./build.sh --verify-only` 後に `QROX_STREAM=1 QROX_STREAM_VERIFY_ROWS=1 build/dense 2 12` を使う。
 
+さらに `QROX_VERIFY_FUSED=1` を併用すると AVX-512 VNNI と AVX2 が有効なビルドで、幅 2〜5 の重みブロックとスケール変換を列間で共有する。元の内積と同じ 8 レーンの積和と水平和を使う。幅 6〜17 や非対応環境では行再利用のみ。既定では無効。
+
+[EPYC 9V74、同一ジョブで再測定](profiles/verify-fused-52067950436.txt)。上記のコマンドに `QROX_VERIFY_FUSED=0` と `1` をそれぞれ追加。単位は 413 行列の中央値 ms、全出力がバイト単位で一致。倍率は各測定で対にした VERIFY_DOT 単独との比。
+
+| 検証幅 | 呼び出し回数 | 行再利用のみ | 共有時の比較元 | 共有時 | 倍率 |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 28 | 86.734 | 131.042 | 76.737 | 1.708 |
+| 3 | 11 | 128.913 | 162.136 | 92.849 | 1.746 |
+| 4 | 4 | 173.885 | 205.652 | 120.955 | 1.700 |
+| 5 | 3 | 217.094 | 241.958 | 141.309 | 1.712 |
+
+[実モデルの単一生成履歴](profiles/m1-qwen4/verify-rows.jsonl) の `target_width_counts` を各中央値に掛けて合計すると、対象 46 回は 7001 → 4078 ms 相当（1.717 倍）。幅 1 の 30 回、Expert、注意機構、候補生成等は含まない。M1 Pro の履歴を EPYC の合成測定に当てはめた試算であり、EPYC での実モデルの時間は未測定。
+
 `workload.py --single-only --modes base adaptive mtp2 --probe-scores` では、最初の base 試行と同じトークン列が続く区間だけを比較する。`first_score_shift` は選択トークンの対数確率の差が 10⁻⁵ を超える最初の位置（1 始まり、該当なしは null）、`max_logprob_delta` はその区間の最大絶対差。先頭一致数は `matching_prefix` で確認する。確率取得には追加コストがあるため、このモードで速度順位は出さない。
 
 ### MTP の候補数とキャッシュ更新の計測

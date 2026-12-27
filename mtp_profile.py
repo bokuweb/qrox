@@ -1,5 +1,6 @@
 """Summarize MTP-only greedy traces without logging prompt text or token IDs."""
 import argparse
+from collections import Counter
 from pathlib import Path
 
 
@@ -233,6 +234,7 @@ def main():
         print("cache", cache_stats(lines))
     if args.q8_passes:
         target, draft = q8_pass_bytes(samples, args.log.read_text().splitlines())
+        print("target_width_counts", dict(sorted(Counter(1 + len(s) for s, _ in samples).items())))
         print("logical_bytes target_q8", target, "draft_output", draft, "combined", target + draft)
     if args.widths:
         costs = width_costs(args.widths.read_text().splitlines())
