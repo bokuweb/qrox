@@ -399,7 +399,7 @@ private:
     // Experimental greedy head. Keep each worker's best 32 tiles by
     // partial maximum, then resume those accumulators in original K order.
     template<int B> static void screen_head(const Tile<B> *w,const Input *q,
-                                           float *out,int begin,int end) {
+                                           float *out,int begin,int end,int prefix) {
         constexpr int limit=32;
         int keep[limit], count=0;
         auto score=[&](int i) {
@@ -409,7 +409,7 @@ private:
         auto higher=[&](int a,int b) { return score(a)>score(b); };
         auto drop=[&](int i) { std::fill_n(out+16*i,16,-INFINITY); };
         for(int i=begin;i<end;++i) {
-            project<1,false,true>(w+i*(64/B),q,64,out+16*i,16,0,32);
+            project<1,false,true>(w+i*(64/B),q,64,out+16*i,16,0,prefix);
             if(count==limit) {
                 if(!higher(i,keep[0])) {
                     drop(i);
@@ -423,7 +423,7 @@ private:
         }
         for(int j=0;j<count;++j) {
             const int i=keep[j];
-            project<1,false,true>(w+i*(64/B),q,64,out+16*i,16,32,64);
+            project<1,false,true>(w+i*(64/B),q,64,out+16*i,16,prefix,64);
         }
     }
     bool work_size(int,const ggml_tensor *op,size_t &size) override {
@@ -555,10 +555,16 @@ private:
         if(!independent) ggml_barrier(params->threadpool);
         if(n==1 && nb==64 && rows==248320 && !std::strcmp(w->name,"output.weight")) {
             const char *mode=std::getenv("QROX_GREEDY_HEAD");
-            if(mode && !std::strcmp(mode,"half")) {
+            // Prefix in 32-channel blocks, aligned to both tile formats.
+            const int prefix=!mode ? 0 :
+                !std::strcmp(mode,"half") ? 32 :
+                !std::strcmp(mode,"896") ? 28 :
+                !std::strcmp(mode,"832") ? 26 :
+                !std::strcmp(mode,"768") ? 24 : 0;
+            if(prefix) {
                 const int begin=tiles*ith/nth,end=tiles*(ith+1)/nth;
-                if(paired()) screen_head((const Tile<2>*)w->data,q,(float*)op->data,begin,end);
-                else screen_head((const Tile<1>*)w->data,q,(float*)op->data,begin,end);
+                if(paired()) screen_head((const Tile<2>*)w->data,q,(float*)op->data,begin,end,prefix);
+                else screen_head((const Tile<1>*)w->data,q,(float*)op->data,begin,end,prefix);
                 return true;
             }
         }

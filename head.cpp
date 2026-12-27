@@ -74,7 +74,7 @@ int main(int argc,char **argv) {
     }
     for(auto &v:us) std::sort(v.begin(),v.end());
     double a=us[0][reps/2],b=us[1][reps/2];
-    printf("head threads=%d kept=%d hits=%d/%d full_us=%.1f half_us=%.1f %.3fx\n",
+    printf("head threads=%d kept=%d hits=%d/%d full_us=%.1f screen_us=%.1f %.3fx\n",
            nth,nth*512,hits,reps,a,b,a/b);
     ggml_threadpool_free(pool);
     ggml_backend_buffer_free(buf);
