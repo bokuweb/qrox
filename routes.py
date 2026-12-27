@@ -48,12 +48,28 @@ def ownership(layer, rows, workers):
     return loads, sum(map(len, inputs))
 
 
+def tiled_load(layer, rows, workers, adaptive):
+    """Estimate hot B=512 work in 16x16 microtiles, excluding cold experts."""
+    strip = 128
+    while adaptive and strip > 16 and 2 * rows < workers * strip:
+        strip //= 2
+    loads = [0] * workers
+    cursor = 0
+    for _, hits in sorted(Counter(layer).items()):
+        if hits < 32:
+            continue
+        for _ in range(rows // strip):
+            loads[cursor] += (strip // 16) * ((hits + 15) // 16)
+            cursor = (cursor + 1) % workers
+    return strip, loads
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--from-log", type=Path, help="Create a fixture from QROX_ROUTES=capture")
     parser.add_argument("--workers", type=int, choices=range(1, 33), metavar="1..32",
-                        help="Model QROX_REUSE_ROWS=local on all 39 layers")
+                        help="Model local row ownership and packed Expert strips on 39 layers")
     args = parser.parse_args()
     raw = extract(args.from_log.read_bytes()) if args.from_log else args.fixture.read_bytes()
     validate(raw)
@@ -77,3 +93,13 @@ if __name__ == "__main__":
                 baseline = len(stats)*args.workers*b*(1 if rows == 512 else 8)
                 print(f"B={b} rows={rows} peak/mean={peak:.4f}",
                       f"worker_vectors={vectors}/{baseline} ({vectors/baseline:.2%})")
+        for rows in (512, 2048):
+            for adaptive in (False, True):
+                ratios = []
+                for i in range(0, len(raw), 4096):
+                    strip, load = tiled_load(raw[i:i+4096], rows, args.workers, adaptive)
+                    if sum(load):
+                        ratios.append(max(load)*args.workers/sum(load))
+                if ratios:
+                    print(f"hot B=512 rows={rows} strip={strip} layers={len(ratios)}",
+                          f"mean_peak_ratio={sum(ratios)/len(ratios):.3f} worst={max(ratios):.3f}")

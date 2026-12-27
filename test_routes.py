@@ -1,10 +1,19 @@
 import unittest
 from pathlib import Path
 
-from routes import counts, extract, validate
+from routes import counts, extract, tiled_load, validate
 
 
 class RouteTest(unittest.TestCase):
+    def test_tiled_load(self):
+        layer = bytes([9]*31 + [1]*32 + [7]*33)
+        for n in (1, 2, 7, 16, 32):
+            for rows in (512, 2048):
+                strip, loads = tiled_load(layer, rows, n, True)
+                self.assertEqual(sum(loads), 5*rows//16)
+                self.assertGreaterEqual(2*rows//strip, n)
+        self.assertEqual(tiled_load(layer, 512, 32, True), (32, [4]*16 + [6]*16))
+
     def test_fixture(self):
         raw = Path(__file__).with_name("profiles").joinpath("m1-qwen4/ledger.routes").read_bytes()
         validate(raw)

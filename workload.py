@@ -76,14 +76,16 @@ def prefill_dual_enabled(packed8, env):
 
 
 EPYC_MTP = {"draft4": "all4", "draft6": "pack6"}
-EPYC_MODES = {**EPYC_MTP, "epyc4": "all4", "epyc6": "pack6", "hot4": "all4", "hot6": "pack6"}
+EPYC_MODES = {**EPYC_MTP, "epyc4": "all4", "epyc6": "pack6",
+              "hot4": "all4", "hot6": "pack6", "wide4": "all4", "wide6": "pack6"}
 
 
 def kernel_options(args, mode):
     if mode in EPYC_MODES:
         # Same Expert settings as profile-combined.sh, plus packed dense projections.
         options = kernel_options(args, EPYC_MODES[mode])
-        options.update(QROX_EXPERT_WIDTH="hot" if mode.startswith("hot") else "auto", QROX_VECTOR_BIAS="1",
+        width = mode[:-1] if mode.startswith(("hot", "wide")) else "auto"
+        options.update(QROX_EXPERT_WIDTH=width, QROX_VECTOR_BIAS="1",
                        QROX_IQ_OFFSET=options["QROX_IQ4"],
                        QROX_IQ_PREBIAS=options["QROX_IQ4"],
                        QROX_IQ_PAIR=options["QROX_IQ4"],
