@@ -20,6 +20,28 @@ class qrox_dense final : public tensor_traits_base {
         int32_t qs[8], correction;
         float d;
     };
+#if QROX_VNNI
+    // Preserve ggml's round-to-nearest quantization and fp16 scale.
+    static void encode(const float *p,Input &a,block_q8_0 *raw) {
+        const auto lo=_mm512_loadu_ps(p), hi=_mm512_loadu_ps(p+16);
+        const float peak=_mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(lo),_mm512_abs_ps(hi)));
+        const auto mul=_mm512_set1_ps(peak==0.f ? 0.f : 127.f/peak);
+        constexpr int nearest=_MM_FROUND_TO_NEAREST_INT|_MM_FROUND_NO_EXC;
+        const auto l=_mm512_cvt_roundps_epi32(_mm512_mul_ps(lo,mul),nearest);
+        const auto h=_mm512_cvt_roundps_epi32(_mm512_mul_ps(hi,mul),nearest);
+        const auto bytes=_mm256_set_m128i(_mm512_cvtsepi32_epi8(h),_mm512_cvtsepi32_epi8(l));
+        _mm256_storeu_si256((__m256i*)a.qs,bytes);
+        // Sum the saturated bytes, including for overflowing reciprocals.
+        const auto pairs=_mm256_maddubs_epi16(_mm256_set1_epi8(1),bytes);
+        a.correction=-128*_mm512_reduce_add_epi32(_mm512_cvtepi16_epi32(pairs));
+        const auto d=_cvtss_sh(peak/127.f,_MM_FROUND_TO_NEAREST_INT);
+        if(raw) {
+            raw->d=d;
+            memcpy(raw->qs,a.qs,32);
+        }
+        a.d=GGML_FP16_TO_FP32(d);
+    }
+#endif
     int repack(ggml_tensor *w,const void *data,size_t bytes) override {
         GGML_ASSERT(bytes==ggml_nbytes(w));
         return paired() ? pack<2>(w,data) : pack<1>(w,data);
@@ -227,22 +249,39 @@ class qrox_dense final : public tensor_traits_base {
         for(int col=first_col;col<end_col && lo<hi;col+=group ? 1 : nth) {
             auto *p=(char*)x->data+(col%x->ne[1])*x->nb[1]+
                 (col/x->ne[1]%x->ne[2])*x->nb[2]+(col/x->ne[1]/x->ne[2])*x->nb[3];
+#if QROX_VNNI
+            static const bool fused=[] {
+                const char *v=std::getenv("QROX_Q8_FUSED");
+                return v && !std::strcmp(v,"1");
+            }();
+#endif
             block_q8_0 local[256];
             auto *tmp=tail ? shared : local;
-            quant((float*)p+lo*32,tmp+lo,(hi-lo)*32);
+            auto input=[&](int i) -> Input & {
+                return q[col<packed_cols ? (col/8*nb+i)*8+col%8 : col*nb+i];
+            };
+#if QROX_VNNI
+            if(fused) {
+                for(int i=lo;i<hi;++i)
+                    encode((const float*)p+32*i,input(i),rows%16 ? tmp+i : nullptr);
+            } else
+#endif
+            {
+                quant((float*)p+lo*32,tmp+lo,(hi-lo)*32);
+                for(int i=lo;i<hi;++i) {
+                    auto &a=input(i);
+                    a.d=GGML_FP16_TO_FP32(tmp[i].d);
+                    memcpy(a.qs,tmp[i].qs,32);
+                    int sum=0;
+                    for(int j=0;j<32;++j) sum+=tmp[i].qs[j];
+                    a.correction=-128*sum;
+                }
+            }
             if(!parallel && rows%16) {
                 auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
                 for(int r=rows/16*16;r<rows;++r)
                     dot(nb*32,(float*)op->data+col*rows+r,0,
                         (const block_q8_0*)w->data+r*nb,0,tmp,0,1);
-            }
-            for(int i=lo;i<hi;++i) {
-                auto &a=q[col<packed_cols ? (col/8*nb+i)*8+col%8 : col*nb+i];
-                a.d=GGML_FP16_TO_FP32(tmp[i].d);
-                memcpy(a.qs,tmp[i].qs,32);
-                int sum=0;
-                for(int j=0;j<32;++j) sum+=tmp[i].qs[j];
-                a.correction=-128*sum;
             }
         }
         ggml_barrier(params->threadpool);

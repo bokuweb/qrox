@@ -1,0 +1,32 @@
+name: Q8 fused input conversion
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  projections:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and profile
+        run: |
+          lscpu | grep '^Model name'
+          if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          ./build.sh --verify-only
+          export QROX_Q8=1 QROX_CONTIGUOUS=1
+          for parallel in 0 1; do
+            for flag in 0 1; do
+              QROX_Q8_PARALLEL=$parallel QROX_Q8_INTERLEAVE=$parallel QROX_QUANT_EDGES=1 \
+                QROX_DUMP_DENSE="$RUNNER_TEMP/out-$flag" QROX_Q8_FUSED=$flag build/dense 7 1 >/dev/null
+            done
+            cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-1"
+          done
+          for flag in 0 1 1 0; do
+            echo "Fused=$flag"
+            export QROX_Q8_FUSED=$flag
+            QROX_SOLO=1 build/dense 2 80
+            QROX_SOLO=1 QROX_STREAM=1 build/dense 2 20
+            QROX_STREAM=1 QROX_STREAM_SMALL=1 build/dense 2 8
+          done

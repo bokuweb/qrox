@@ -39,6 +39,12 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool,bool bf=fa
         if(reps==1 && b==128) break;
         auto *x=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,k,b);
         std::generate_n((float*)x->data,k*b,draw);
+        if(getenv("QROX_QUANT_EDGES")) {
+            float *v=(float*)x->data;
+            std::fill_n(v,32,0.f);
+            for(int j=0;j<32;++j) v[32+j]=(j%2 ? -1 : 1)*(j+0.5f);
+            v[32]=127.f;
+        }
         ggml_tensor *y[2];
         ggml_cgraph *g[2];
         ggml_cplan plan[2];
