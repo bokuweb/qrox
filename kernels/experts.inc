@@ -108,6 +108,7 @@ class qrox_traits final : public tensor_traits_base {
         static const int prefill_width=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
             if(tiling()!=Tiling::none) return -1;
+            if(v && !std::strcmp(v,"balanced")) return -2;
             if(v && !std::strcmp(v,"auto")) return 0;
             if(v && !std::strcmp(v,"8")) return 8;
             if(v && !std::strcmp(v,"6")) return 6;
@@ -119,6 +120,14 @@ class qrox_traits final : public tensor_traits_base {
             else if(w->type==GGML_TYPE_Q6_K) width=k==2048 || prefill_width<0 ? 4 : 6;
             else width=w->type==GGML_TYPE_Q4_K ? 6 : 8;
         }
+        // Split the final two groups evenly so a short tail does not
+        // require a separate single-input projection. Keep Q6 at width 4.
+        const bool balance=prefill_width==-2 && ids->ne[1]>8 && w->type!=GGML_TYPE_Q6_K;
+        auto span=[&](int e,int i) {
+            const int left=start[e+1]-i;
+            if(balance && left>width && left<2*width) return (left+1)/2;
+            return std::min(width,left);
+        };
         auto output=[&](int s) {return (float*)((char*)op->data+(s/used)*op->nb[2]+(s%used)*op->nb[1]);};
         auto expert=[&](int s) {
             int32_t id;
@@ -159,7 +168,7 @@ class qrox_traits final : public tensor_traits_base {
             if(dynamic_rows(op)) {
                 int count=0;
                 for(int e=0;e<256;++e)
-                    for(int i=start[e];i<start[e+1];i+=width) groups[++count]=i;
+                    for(int i=start[e];i<start[e+1];i+=span(e,i)) groups[++count]=i;
                 groups[0]=count;
                 ggml_threadpool_chunk_set(params->threadpool,nth);
             }
@@ -171,7 +180,7 @@ class qrox_traits final : public tensor_traits_base {
             ggml_barrier(params->threadpool);
         }
         auto project=[&](int e,int i,int lo,int hi,const block_q8_K *local=nullptr) {
-            int n=local ? 1 : std::min(width,start[e+1]-i);
+            int n=local ? 1 : span(e,i);
             const block_q8_K *ys[8];
             float *outs[8];
             for(int j=0;j<n;++j) {
@@ -299,7 +308,7 @@ class qrox_traits final : public tensor_traits_base {
                         return 16*int((offset+count/2)/count);
                     };
                     for(int r=cut(begin),hi=cut(end);r<hi;r+=strip)
-                        for(int i=start[e];i<start[e+1];i+=width)
+                        for(int i=start[e];i<start[e+1];i+=span(e,i))
                             project(e,i,r,std::min(hi,r+strip));
                 }
                 return true;
@@ -323,12 +332,12 @@ class qrox_traits final : public tensor_traits_base {
                     const int lo=16*((rows/16)*worker/nth), hi=16*((rows/16)*(worker+1)/nth);
                     const int strip=reuse_rows==2 ? rows : (k==512 ? 64 : 16);
                     for(int r=lo;r<hi;r+=strip)
-                        for(int i=start[e];i<start[e+1];i+=width)
+                        for(int i=start[e];i<start[e+1];i+=span(e,i))
                             project(e,i,r,std::min(hi,r+strip));
                     ++group;
                     continue;
                 }
-                for(int i=start[e];i<start[e+1];i+=width,++group) {
+                for(int i=start[e];i<start[e+1];i+=span(e,i),++group) {
                     int worker=(ith+group)%nth;
                     int lo=16*((rows/16)*worker/nth), hi=16*((rows/16)*(worker+1)/nth);
                     if(lo!=hi) project(e,i,lo,hi);

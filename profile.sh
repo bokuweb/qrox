@@ -13,7 +13,7 @@ if [[ ${QROX_COMPARE_JOIN:-0} == 1 || ${QROX_COMPARE_FOLD:-0} == 1 || ${QROX_COM
     trap 'rm -f "$dir"/ref_*' EXIT
 fi
 if [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
-    [[ $QROX_COMPARE_WIDTH == 6 || $QROX_COMPARE_WIDTH == 8 || $QROX_COMPARE_WIDTH == auto ]] || exit 2
+    [[ $QROX_COMPARE_WIDTH == 6 || $QROX_COMPARE_WIDTH == 8 || $QROX_COMPARE_WIDTH == auto || $QROX_COMPARE_WIDTH == balanced ]] || exit 2
     export PROFILE_PREFILL=1 PROFILE_Q6=1
     compare=1
 fi
