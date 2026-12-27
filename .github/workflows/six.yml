@@ -2,6 +2,9 @@ name: Q8 six-column scheduling
 on:
   workflow_dispatch:
     inputs:
+      k6:
+        type: boolean
+        default: false
       batch_quant:
         type: boolean
         default: false
@@ -19,8 +22,29 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.k6 }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
           export QROX_Q8=1 QROX_SHORT_SIX=1
+          if [[ "${{ inputs.k6 }}" == true ]]; then
+            export QROX_Q8_SIX_DUAL=1 QROX_CONTIGUOUS=1 QROX_Q8_DECODE_BLOCKS=1
+            for threads in 2 7 32; do
+              for pair in 0 1; do
+                for mode in 0 k6; do
+                  QROX_Q8_FUSED=$pair QROX_Q8_PAIR=$pair QROX_Q8_BATCH_QUANT=$mode \
+                    QROX_DUMP_DENSE="$RUNNER_TEMP/$mode" build/dense "$threads" 1
+                done
+                cmp "$RUNNER_TEMP/0" "$RUNNER_TEMP/k6"
+                echo "Matched threads=$threads pair=$pair"
+              done
+            done
+            for mode in 0 k6 k6 0; do
+              echo "Quant=$mode"
+              QROX_Q8_BATCH_QUANT=$mode QROX_STREAM=1 QROX_DECODE_ONLY=1 \
+                QROX_STREAM_DUMP="$RUNNER_TEMP/stream-$mode" build/dense 2 12
+              if [[ $mode == k6 ]]; then cmp "$RUNNER_TEMP/stream-0" "$RUNNER_TEMP/stream-k6"; fi
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.batch_quant }}" == true ]]; then
             export QROX_Q8_PARALLEL=1
             for threads in 7 32; do

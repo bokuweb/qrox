@@ -341,12 +341,19 @@ private:
         }();
         return mode;
     }
+    static bool six_k_ranges(int64_t n) {
+        static const bool enabled=[] {
+            const char *v=std::getenv("QROX_Q8_BATCH_QUANT");
+            return v && !std::strcmp(v,"k6");
+        }();
+        return n==6 && enabled;
+    }
     static bool batch_quant(int64_t n) {
         static const bool enabled=[] {
             const char *v=std::getenv("QROX_Q8_BATCH_QUANT");
             return v && !std::strcmp(v,"1");
         }();
-        return enabled && n>=2 && n<=6;
+        return (enabled && n>=2 && n<=6) || six_k_ranges(n);
     }
     bool work_size(int,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT) return false;
@@ -410,8 +417,11 @@ private:
         // At B=1 each worker can encode the same input independently. Never
         // skip the barrier for shared inputs, even on workers with no row tiles.
         const int mode=n==1 && nth>1 ? quant_mode() : 0;
-        const bool batch=batch_quant(n);
-        const bool parallel=mode==1 || batch;
+        // Give a worker the same K interval in all six columns. Adjacent
+        // packed Input records then have a single writer except at boundaries.
+        const bool k6=six_k_ranges(n);
+        const bool batch=batch_quant(n) && !k6;
+        const bool parallel=mode==1 || batch || k6;
         const bool independent=mode==2 || (mode==3 && ggml_nelements(w)<=8388608);
         alignas(64) Input private_q[256];
         if(independent) q=private_q;
@@ -424,10 +434,10 @@ private:
         const int end_q=parallel ? count*(ith+1)/nth : nb;
         // Neighboring interleaved columns share cache lines. Assign adjacent
         // columns together without dropping threads for short prompts.
-        const bool group=packed6 || (packed_cols && interleave==2);
+        const bool group=!k6 && (packed6 || (packed_cols && interleave==2));
         const int first_col=batch ? begin_q/nb : group ? int(int64_t(n)*ith/nth) : ((parallel || independent) ? 0 : ith);
         const int end_col=batch ? (end_q+nb-1)/nb : group ? int(int64_t(n)*(ith+1)/nth) : n;
-        for(int col=first_col;col<end_col;col+=(batch || group) ? 1 : nth) {
+        for(int col=first_col;col<end_col;col+=(batch || group || k6) ? 1 : nth) {
             const int lo=batch ? std::max(0,begin_q-col*nb) : begin_q;
             const int hi=batch ? std::min(nb,end_q-col*nb) : end_q;
             if(lo>=hi) continue;
