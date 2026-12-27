@@ -1,0 +1,26 @@
+Kernel=TWO
+Model name:                              Intel(R) Xeon(R) 6975P-C
+Matched pair=0 contiguous=0
+Matched pair=0 contiguous=1
+Matched pair=1 contiguous=0
+Matched pair=1 contiguous=1
+VerifyBLOCKS=0
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=8.01086e-05 base_ms=134.384 packed_ms=81.291 1.653x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=163.879 packed_ms=87.817 1.866x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=177.120 packed_ms=90.899 1.949x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=271.228 packed_ms=96.427 2.813x
+VerifyBLOCKS=two
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=8.01086e-05 base_ms=136.211 packed_ms=89.705 1.518x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=162.859 packed_ms=86.960 1.873x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=177.003 packed_ms=92.081 1.922x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=270.323 packed_ms=96.333 2.806x
+VerifyBLOCKS=two
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=8.01086e-05 base_ms=136.258 packed_ms=89.637 1.520x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=162.715 packed_ms=86.828 1.874x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=176.658 packed_ms=91.850 1.923x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=267.908 packed_ms=95.470 2.806x
+VerifyBLOCKS=0
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=8.01086e-05 base_ms=134.594 packed_ms=81.327 1.655x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=164.148 packed_ms=86.880 1.889x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=176.636 packed_ms=91.274 1.935x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=269.127 packed_ms=96.923 2.777x

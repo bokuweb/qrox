@@ -1097,3 +1097,28 @@ python3 weights.py /path/to/UD-Q4_K_M/*.gguf --profile profiles/four-52056534285
 ### MTP の検証で重複する Expert の計測
 
 `QROX_ROUTES=verify` と `QROX_MTP_TRACE=1` を併用すると、幅 1〜8 の本体の各層で層番号、行数、選択された Expert の種類数を記録する。Expert ID は記録しない。単独の貪欲 MTP リクエストをスロット 0 で 1 回実行し、`python3 verify_traffic.py LOG SHARD1 SHARD2 --generated 128` で集計する。全 40 層の記録順、検証行数と生成長を照合する。[M1 Pro の実重み比較と再現手順](profiles/m1-qwen4/README.md#休止なしの比較と検証時の-expert-重複) を参照。
+
+### 検証時に 2 個の Q8_0 ブロックの整数積和を並行する
+
+`QROX_Q8_VERIFY_BLOCKS=1` で AVX-512 VNNI 向けの再配置済み Q8_0 のうち、幅 2〜5 列が 1 グループに収まり、内積方向のブロック数が偶数の場合に使う。各重みを列間で共有し、32 要素ずつ隣り合う 2 ブロックの整数積和を独立させる。スケール適用と浮動小数点加算は元と同じ順序。追加の重み領域は不要。`QROX_Q8_VERIFY_SPLIT=1` または `QROX_Q8_VERIFY_DUAL=1` の場合はそちらを優先する。
+
+```sh
+./build.sh --verify-only
+export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_VERIFY_WIDTHS=1 QROX_MTP_WIDTHS=1
+for flag in 0 1 1 0; do
+    QROX_Q8_VERIFY_BLOCKS=$flag build/dense 2 9
+done
+```
+
+Qwen4 相当の合成重み 413 行列、2,401,189,888 バイトを 2 スレッドで走査した。各試行は 9 回の中央値で、表は各設定 2 試行の平均。別に 7 スレッドで通常配置とペア配置、連続分担の有無を組み合わせた 4 条件で出力のバイト列を比較した。
+
+`QROX_Q8_VERIFY_BLOCKS=two` は幅 2 に限定する。上記のループで `0 two two 0` を使うか、GitHub Actions で `gh workflow run verify-dual.yml -f kernel=TWO` を実行する。全幅の試験は `-f kernel=BLOCKS`。倍率は同じランナーの従来の再配置済みカーネルの時間を変更後の時間で割った値。
+
+| 合成 Q8_0 走査 | 2 列 | 3 列 | 4 列 | 5 列 |
+|---|---:|---:|---:|---:|
+| [EPYC 9V45 全幅](profiles/verify-blocks-52059052289.txt) | 1.0356x | 0.9494x | 1.0058x | 1.0064x |
+| [Xeon 6975P-C 幅 2 のみ](profiles/verify-two-52059523675.txt) | 0.9067x | 1.0052x | 0.9904x | 1.0081x |
+
+両試験で 4 条件とも従来の再配置経路と出力バイト列が一致。幅 2 の時間は EPYC で 48.13 → 46.48 ms、Xeon で 81.31 → 89.67 ms。Xeon の幅 3〜5 は同一経路のばらつき。EPYC でも幅 3 は遅く、既定では無効のままとした。
+
+[M1 Pro の実モデル](profiles/m1-qwen4/README.md) で 128 トークンを生成した際の幅 2〜5 の呼び出し数（休止なし 25/12/3/3、休止あり 24/13/2/3）で各列の時間を加重すると、EPYC 全幅は順に 1.006x、1.004x、Xeon 幅 2 のみは 0.947x、0.948x。幅 1、Expert、MTP の候補生成などを含まない合成値。実機の生成速度には換算できない。

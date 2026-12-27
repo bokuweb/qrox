@@ -17,9 +17,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Measure verification widths
+        shell: bash
         env:
           KERNEL: ${{ inputs.kernel }}
         run: |
+          variant=$KERNEL
           echo "Kernel=$KERNEL"
           case "$KERNEL" in
             DUAL) mode=1; solo=DUAL ;;
@@ -27,8 +29,12 @@ jobs:
             TWO) mode=two; KERNEL=BLOCKS; solo=FOUR ;;
             *) exit 1 ;;
           esac
-          lscpu | grep '^Model name'
-          if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          lscpu | grep '^Model name' | tee -a "$GITHUB_STEP_SUMMARY"
+          if ! grep -qw avx512_vnni /proc/cpuinfo; then
+            echo "::notice::Benchmark skipped because AVX-512 VNNI is unavailable"
+            echo "Skipped $variant benchmark (AVX-512 VNNI unavailable)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           ./build.sh --verify-only
           export QROX_Q8=1
           for pair in 0 1; do
@@ -43,7 +49,28 @@ jobs:
             done
           done
           export QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_VERIFY_WIDTHS=1 QROX_MTP_WIDTHS=1
+          log="$RUNNER_TEMP/widths.log"
           for flag in 0 "$mode" "$mode" 0; do
             echo "Verify${KERNEL}=$flag"
             env "QROX_Q8_VERIFY_${KERNEL}=$flag" build/dense 2 9
-          done
+          done | tee "$log"
+          awk -v kernel="$variant" '
+            /^Verify/ { enabled = ($0 !~ /=0$/) }
+            /^Stream B=/ {
+              split($2, width, "=")
+              for (i=3; i<=NF; i++) if ($i ~ /^packed_ms=/) {
+                split($i, time, "=")
+                sum[width[2],enabled] += time[2]
+                n[width[2],enabled]++
+              }
+            }
+            END {
+              print "\nFour output comparisons passed. Mean of two medians per setting.\n"
+              print "| Columns | Original ms | " kernel " ms | Speedup |"
+              print "|---:|---:|---:|---:|"
+              for (b=2; b<=5; b++) {
+                if (n[b,0]!=2 || n[b,1]!=2 || sum[b,1]<=0) exit 1
+                printf "| %d | %.3f | %.3f | %.4fx |\n", b, sum[b,0]/2, sum[b,1]/2, sum[b,0]/sum[b,1]
+              }
+            }
+          ' "$log" >> "$GITHUB_STEP_SUMMARY"
