@@ -66,7 +66,7 @@ static void check(ggml_type type, int k, int rows, int streams, int threads) {
     }
     const char *width=getenv("QROX_EXPERT_WIDTH");
     bool skew=type==GGML_TYPE_Q6_K && width && !strcmp(width,"skew");
-    bool hot=width && !strcmp(width,"hot");
+    bool hot=width && (!strcmp(width,"hot") || !strcmp(width,"wide"));
     int longest=hot ? 256 : skew ? 65 : 25;
     std::vector<float> inputs(longest*streams*k);
     std::generate(inputs.begin(), inputs.end(), random_value);

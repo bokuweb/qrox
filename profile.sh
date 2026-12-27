@@ -19,7 +19,9 @@ if [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
 fi
 if [[ $compare == 1 ]]; then
     export QROX_PACK=${QROX_PACK:-1}
-    if [[ ${QROX_COMPARE_HOT:-0} == 1 ]]; then
+    if [[ ${QROX_COMPARE_WIDE:-0} == 1 ]]; then
+        echo "base = hot, qrox = wide Expert tiles"
+    elif [[ ${QROX_COMPARE_HOT:-0} == 1 ]]; then
         echo "base = auto, qrox = hot Expert tiles"
     elif [[ ${QROX_COMPARE_DIRECT:-0} == 1 ]]; then
         echo "base = grouped, qrox = direct decode (B=6 control)"
@@ -67,7 +69,10 @@ for v in base qrox qrox base; do
     i=$((i+1))
     if [[ $i == 1 ]]; then export PROFILE_WRITE=1; else unset PROFILE_WRITE; fi
     if [[ $v == qrox && ${QROX_PACK:-0} == 1 ]]; then export PROFILE_PACK=1; else unset PROFILE_PACK; fi
-    if [[ ${QROX_COMPARE_HOT:-0} == 1 ]]; then
+    if [[ ${QROX_COMPARE_WIDE:-0} == 1 ]]; then
+        export PROFILE_PACK=1 QROX_EXPERT_WIDTH=hot
+        if [[ $v == qrox ]]; then export QROX_EXPERT_WIDTH=wide; fi
+    elif [[ ${QROX_COMPARE_HOT:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_EXPERT_WIDTH=auto
         if [[ $v == qrox ]]; then export QROX_EXPERT_WIDTH=hot; fi
     elif [[ ${QROX_COMPARE_DIRECT:-0} == 1 ]]; then
