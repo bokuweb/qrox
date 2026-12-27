@@ -2,6 +2,10 @@ name: Q8 two-tile decode
 on:
   workflow_dispatch:
     inputs:
+      four:
+        description: Compare four independent K blocks on AMD EPYC
+        type: boolean
+        default: false
       small:
         description: Test small matrices only on EPYC
         type: boolean
@@ -20,8 +24,12 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          flag_name=QROX_Q8_DUAL
           candidate=1
-          if [[ "${{ inputs.small }}" == true ]]; then
+          if [[ "${{ inputs.four }}" == true ]]; then
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+            flag_name=QROX_Q8_FOUR
+          elif [[ "${{ inputs.small }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
             candidate=small
           fi
@@ -30,7 +38,8 @@ jobs:
           for pair in 0 1; do
             for contiguous in 0 1; do
               for flag in 0 "$candidate"; do
-                QROX_DUMP_DENSE="$RUNNER_TEMP/out-$flag" QROX_Q8_DUAL=$flag QROX_Q8_PAIR=$pair \
+                export "$flag_name=$flag"
+                QROX_DUMP_DENSE="$RUNNER_TEMP/out-$flag" QROX_Q8_PAIR=$pair \
                   QROX_CONTIGUOUS=$contiguous QROX_Q8_PARALLEL=$pair build/dense 7 2 > /dev/null
               done
               cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-$candidate"
@@ -38,8 +47,8 @@ jobs:
           done
           export QROX_CONTIGUOUS=1
           for flag in 0 "$candidate" "$candidate" 0; do
-            echo "Dual=$flag"
-            export QROX_Q8_DUAL=$flag
+            echo "$flag_name=$flag"
+            export "$flag_name=$flag"
             QROX_OUTPUT=1 build/dense 2 20
             QROX_STREAM=1 build/dense 2 12
           done

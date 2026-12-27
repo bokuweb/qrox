@@ -141,6 +141,32 @@ class qrox_dense final : public tensor_traits_base {
 #endif
     }
 #if QROX_VNNI
+    // Interleave independent 32-element K blocks without changing FMA order.
+    template<int B> static void project_four(const Tile<B> *w,const Input *x,int nb,float *y) {
+        __m512 sum=_mm512_setzero_ps();
+        for(int i=0;i<nb;i+=4,w+=4/B) {
+            __m512i acc[4];
+            for(int k=0;k<4;++k) acc[k]=_mm512_set1_epi32(x[i+k].correction);
+            #if defined(__clang__)
+            #pragma clang loop unroll(full)
+            #elif defined(__GNUC__)
+            #pragma GCC unroll 8
+            #endif
+            for(int j=0;j<8;++j) {
+                for(int k=0;k<4;++k) {
+                    auto weights=_mm512_loadu_si512(w[k/B].qs[k%B][j]);
+                    auto in=_mm512_set1_epi32(x[i+k].qs[j]);
+                    acc[k]=_mm512_dpbusd_epi32(acc[k],weights,in);
+                }
+            }
+            for(int k=0;k<4;++k) {
+                auto scale=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w[k/B].d[k%B]));
+                auto factor=_mm512_mul_ps(scale,_mm512_set1_ps(x[i+k].d));
+                sum=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[k]),sum);
+            }
+        }
+        _mm512_storeu_ps(y,sum);
+    }
     // Share each input broadcast between two worker-owned tiles, and each
     // weight vector across all verification columns. Preserve block FMA order.
     template<int N,bool packed=false,bool resume=false,int B> static void project_two(const Tile<B> *a,const Tile<B> *b,
@@ -407,6 +433,10 @@ class qrox_dense final : public tensor_traits_base {
             const char *v=std::getenv("QROX_Q8_VERIFY_DUAL");
             return v && !std::strcmp(v,"1");
         }();
+        static const bool four=[] {
+            const char *v=std::getenv("QROX_Q8_FOUR");
+            return v && !std::strcmp(v,"1");
+        }();
         const bool decode_pair=dual && !split && n==1 && (dual==1 || ggml_nelements(w)<=8388608);
         const bool verify_pair=verify_dual && !verify_split && n>=2 && n<=5 && groups==1;
         if(decode_pair || verify_pair) {
@@ -442,6 +472,12 @@ class qrox_dense final : public tensor_traits_base {
             auto dispatch=[&](const auto *a) {
                 switch(std::min(width,n-col)) {
                     case 1:
+#if QROX_VNNI
+                        if(four && !split && !dual && n==1 && nb%4==0) {
+                            project_four(a,in,nb,out);
+                            break;
+                        }
+#endif
                         if(split) project<1,true>(a,in,nb,out,rows);
                         else project<1>(a,in,nb,out,rows);
                         break;
