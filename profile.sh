@@ -23,7 +23,9 @@ if [[ $compare == 1 ]]; then
         echo "base = grouped, qrox = direct decode (B=6 control)"
         export PROFILE_DECODE=1
     elif [[ ${QROX_COMPARE_IQ:-0} == 1 ]]; then
-        if [[ ${QROX_COMPARE_PREBIAS:-0} == 1 ]]; then
+        if [[ ${QROX_COMPARE_IQ_PAIR:-0} == 1 ]]; then
+            echo "base = prebiased IQ4, qrox = paired IQ4"
+        elif [[ ${QROX_COMPARE_PREBIAS:-0} == 1 ]]; then
             echo "base = offset IQ4, qrox = prebiased IQ4"
         else
             echo "base = signed IQ4, qrox = offset IQ4"
@@ -68,7 +70,11 @@ for v in base qrox qrox base; do
         if [[ $v == qrox ]]; then export QROX_DIRECT_DECODE=1; fi
     elif [[ ${QROX_COMPARE_IQ:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_IQ_OFFSET=0 QROX_IQ_PREBIAS=0
-        if [[ ${QROX_COMPARE_PREBIAS:-0} == 1 ]]; then
+        export QROX_IQ_PAIR=0
+        if [[ ${QROX_COMPARE_IQ_PAIR:-0} == 1 ]]; then
+            export QROX_IQ_OFFSET=1 QROX_IQ_PREBIAS=1
+            if [[ $v == qrox ]]; then export QROX_IQ_PAIR=1; fi
+        elif [[ ${QROX_COMPARE_PREBIAS:-0} == 1 ]]; then
             export QROX_IQ_OFFSET=1
             if [[ $v == qrox ]]; then export QROX_IQ_PREBIAS=1; fi
         elif [[ $v == qrox ]]; then

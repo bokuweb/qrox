@@ -28,7 +28,7 @@ inline void bias_iq_input(block_q8_K &x) {
     }
 }
 #endif
-template<int N, bool Offset=false, bool Prebiased=false> inline void dot(const PairIQ *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+template<int N, bool Offset=false, bool Prebiased=false, bool Paired=false> inline void dot(const PairIQ *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
     static constexpr int8_t table[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
 #if QROX_VNNI
     const auto lut=_mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*)table));
@@ -65,13 +65,24 @@ template<int N, bool Offset=false, bool Prebiased=false> inline void dot(const P
                 }
             }
         }
+        __m512 scales;
+        if constexpr(Paired) {
+            auto both=_mm_cvtph_ps(_mm_loadu_si32(b.d));
+            scales=_mm512_permutexvar_ps(_mm512_maskz_set1_epi32(0xff00,1),_mm512_castps128_ps512(both));
+        }
         for(int t=0;t<N;++t) {
             float d=ys[t][i].d;
-            auto f=_mm512_mask_blend_ps(0xff00,_mm512_set1_ps(fp32(b.d[0])*d),_mm512_set1_ps(fp32(b.d[1])*d));
+            __m512 f;
+            if constexpr(Paired) f=_mm512_mul_ps(scales,_mm512_set1_ps(d));
+            else f=_mm512_mask_blend_ps(0xff00,_mm512_set1_ps(fp32(b.d[0])*d),_mm512_set1_ps(fp32(b.d[1])*d));
             sums[t]=_mm512_fmadd_ps(f,_mm512_cvtepi32_ps(acc[t]),sums[t]);
         }
     }
     for(int t=0;t<N;++t) {
+        if constexpr(Paired) {
+            _mm_storel_epi64((__m128i*)(outs[t]+row),_mm_castps_si128(reduce_pair(sums[t])));
+            continue;
+        }
         alignas(64) float v[16];
         _mm512_store_ps(v,sums[t]);
         for(int l=0;l<2;++l) outs[t][row+l]=reduce8(v+8*l);

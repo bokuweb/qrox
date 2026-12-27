@@ -154,6 +154,8 @@ template<class Block,class Packed> void check_groups(ggml_type type) {
                 for(auto &input:x) qrox::bias_iq_input(input);
                 qrox::dot<4,true,true>(&p,1,ys,dest,0);
                 if(std::memcmp(out,alt,sizeof(out))) std::abort();
+                qrox::dot<4,true,true,true>(&p,1,ys,dest,0);
+                if(std::memcmp(out,alt,sizeof(out))) std::abort();
                 for(auto &input:x) qrox::bias_iq_input(input);
 #endif
             }

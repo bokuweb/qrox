@@ -228,18 +228,26 @@ class qrox_traits final : public tensor_traits_base {
                         return v && !std::strcmp(v,"1");
                     }();
                     if(biased) {
-                        for(int r=lo;r<hi;r+=2,p+=nb) {
-                            switch(n) {
-                                case 1:qrox::dot<1,true,true>(p,nb,ys,outs,r);break;
-                                case 2:qrox::dot<2,true,true>(p,nb,ys,outs,r);break;
-                                case 3:qrox::dot<3,true,true>(p,nb,ys,outs,r);break;
-                                case 4:qrox::dot<4,true,true>(p,nb,ys,outs,r);break;
-                                case 5:qrox::dot<5,true,true>(p,nb,ys,outs,r);break;
-                                case 6:qrox::dot<6,true,true>(p,nb,ys,outs,r);break;
-                                case 7:qrox::dot<7,true,true>(p,nb,ys,outs,r);break;
-                                case 8:qrox::dot<8,true,true>(p,nb,ys,outs,r);break;
+                        static const bool paired=[] {
+                            const char *v=std::getenv("QROX_IQ_PAIR");
+                            return v && !std::strcmp(v,"1");
+                        }();
+                        auto run=[&](auto flag) {
+                            for(int r=lo;r<hi;r+=2,p+=nb) {
+                                switch(n) {
+                                    case 1:qrox::dot<1,true,true,decltype(flag)::value>(p,nb,ys,outs,r);break;
+                                    case 2:qrox::dot<2,true,true,decltype(flag)::value>(p,nb,ys,outs,r);break;
+                                    case 3:qrox::dot<3,true,true,decltype(flag)::value>(p,nb,ys,outs,r);break;
+                                    case 4:qrox::dot<4,true,true,decltype(flag)::value>(p,nb,ys,outs,r);break;
+                                    case 5:qrox::dot<5,true,true,decltype(flag)::value>(p,nb,ys,outs,r);break;
+                                    case 6:qrox::dot<6,true,true,decltype(flag)::value>(p,nb,ys,outs,r);break;
+                                    case 7:qrox::dot<7,true,true,decltype(flag)::value>(p,nb,ys,outs,r);break;
+                                    case 8:qrox::dot<8,true,true,decltype(flag)::value>(p,nb,ys,outs,r);break;
+                                }
                             }
-                        }
+                        };
+                        if(paired) run(std::true_type{});
+                        else run(std::false_type{});
                         return;
                     }
                     if(offset && n>=3 && ids->ne[1]>6) {
