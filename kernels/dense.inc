@@ -328,6 +328,44 @@ private:
             _mm512_storeu_ps(yb+t*stride,sb[t]);
         }
     }
+    // Keep all twelve FP32 sums live across K. Some GCC versions spill the
+    // arrays in project_two when unrolling the eight VNNI steps.
+    template<int B> static void project_registers(const Tile<B> *a,const Tile<B> *b,
+            const Input *x,int nb,float *y,int stride) {
+        const auto zero=_mm512_setzero_ps();
+        __m512 a0=zero,a1=zero,a2=zero,a3=zero,a4=zero,a5=zero;
+        __m512 b0=zero,b1=zero,b2=zero,b3=zero,b4=zero,b5=zero;
+        for(int i=0;i<nb;++i,x+=6) {
+            const int lane=i%B;
+            const auto &u=a[i/B], &v=b[i/B];
+            __m512i da[6],db[6];
+            for(int t=0;t<6;++t) da[t]=db[t]=_mm512_set1_epi32(x[t].correction);
+            for(int j=0;j<8;++j) {
+                const auto wa=_mm512_loadu_si512(u.qs[lane][j]);
+                const auto wb=_mm512_loadu_si512(v.qs[lane][j]);
+                for(int t=0;t<6;++t) {
+                    const auto q=_mm512_set1_epi32(x[t].qs[j]);
+                    da[t]=_mm512_dpbusd_epi32(da[t],wa,q);
+                    db[t]=_mm512_dpbusd_epi32(db[t],wb,q);
+                }
+            }
+            const auto fa=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)u.d[lane]));
+            const auto fb=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)v.d[lane]));
+            auto update=[&](int t,__m512 &sa,__m512 &sb) {
+                const auto d=_mm512_set1_ps(x[t].d);
+                sa=_mm512_fmadd_ps(_mm512_mul_ps(fa,d),_mm512_cvtepi32_ps(da[t]),sa);
+                sb=_mm512_fmadd_ps(_mm512_mul_ps(fb,d),_mm512_cvtepi32_ps(db[t]),sb);
+            };
+            update(0,a0,b0); update(1,a1,b1); update(2,a2,b2);
+            update(3,a3,b3); update(4,a4,b4); update(5,a5,b5);
+        }
+        auto store=[&](int t,__m512 sa,__m512 sb) {
+            _mm512_storeu_ps(y+t*stride,sa);
+            _mm512_storeu_ps(y+t*stride+16,sb);
+        };
+        store(0,a0,b0); store(1,a1,b1); store(2,a2,b2);
+        store(3,a3,b3); store(4,a4,b4); store(5,a5,b5);
+    }
     // Reuse 16 K blocks (17 KiB of weights) across three groups of six.
     // Store intermediate FP32 sums locally to preserve the full dot order.
     template<int B> static void panel_two(const Tile<B> *w,const Input *q,int nb,
@@ -501,6 +539,7 @@ private:
 #if QROX_VNNI
         static const int prefill_dual=[] {
             const char *v=std::getenv("QROX_Q8_PREFILL_DUAL");
+            if(v && !std::strcmp(v,"registers")) return 4;
             if(v && !std::strcmp(v,"panel")) return 3;
             if(v && !std::strcmp(v,"packed")) return 2;
             return int(v && !std::strcmp(v,"1"));
@@ -651,6 +690,7 @@ private:
                     auto *y=(float*)op->data+size_t(col)*rows+16*r;
                     // Prefetch helps six concurrent columns but slows long prompts.
                     if(n==6) project_two<6,true,false,4>(a,a+count,q+col*nb,nb,y,y+16,rows);
+                    else if(prefill_dual==4) project_registers(a,a+count,q+col*nb,nb,y,rows);
                     else if(packed6) project_two<6,true>(a,a+count,q+col*nb,nb,y,y+16,rows);
                     else project_two<6>(a,a+count,q+col*nb,nb,y,y+16,rows);
                 }
