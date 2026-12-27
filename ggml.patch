@@ -153,10 +153,10 @@ index 97608ef..4a56845 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..7a1a5c3 100644
+index c91ab11..4b077f6 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -2028,6 +2028,42 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2028,6 +2028,43 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      int32_t n_batch_tgt = 0;
      std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
  
@@ -193,13 +193,14 @@ index c91ab11..7a1a5c3 100644
 +        return end != value && !*end && threshold > 0 && threshold <= 1 ? threshold : 0.0f;
 +    }
 +    const float qrox_continue = confidence_threshold("QROX_MTP_CONTINUE");
++    const float qrox_deep_min = confidence_threshold("QROX_MTP_DEEP_MIN");
 +    const float qrox_later_min = confidence_threshold("QROX_MTP_LATER_MIN");
 +    const float qrox_prefix = confidence_threshold("QROX_MTP_PREFIX");
 +
      common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
          : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
          , params(params.draft)
-@@ -2094,6 +2130,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2094,6 +2131,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
          this->n_max = this->params.n_max;
  
@@ -212,7 +213,7 @@ index c91ab11..7a1a5c3 100644
          pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
  
          i_last.assign(n_seq, -1);
-@@ -2136,6 +2178,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2136,6 +2179,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      }
  
      void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -221,7 +222,7 @@ index c91ab11..7a1a5c3 100644
          // reset here rather than per round, or two identical requests differ
          common_sampler_reset(smpls[seq_id].get());
  
-@@ -2188,7 +2232,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2188,7 +2233,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          const size_t row_bytes = (size_t) n_embd * sizeof(float);
  
          // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
@@ -248,7 +249,7 @@ index c91ab11..7a1a5c3 100644
              batch.clear();
  
              // pair each token with the tgt embedding shifted right by one position, and
-@@ -2208,7 +2270,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2208,7 +2271,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
              const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
  
@@ -258,7 +259,7 @@ index c91ab11..7a1a5c3 100644
                  const auto & t = batch_in.tokens[k];
  
                  const llama_seq_id seq_id = t.seq_id;
-@@ -2250,7 +2313,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2250,7 +2314,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      llama_set_nextn_layer_offset(ctx_dft, head);
                  }
  
@@ -271,7 +272,7 @@ index c91ab11..7a1a5c3 100644
                  if (rc != 0) {
                      SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                              head, (int) rc, (int) batch_in.tokens[0].pos[0]);
-@@ -2316,6 +2384,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2316,6 +2385,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          // keep track of which sequences are still drafting
          int n_drafting = 0;
          std::vector<bool> drafting(n_seq);
@@ -280,7 +281,7 @@ index c91ab11..7a1a5c3 100644
  
          for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
              auto & dp = dparams[seq_id];
-@@ -2324,6 +2394,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2324,6 +2395,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  continue;
              }
  
@@ -293,7 +294,7 @@ index c91ab11..7a1a5c3 100644
              n_drafting++;
              drafting[seq_id] = true;
              // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
-@@ -2370,7 +2446,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2370,7 +2447,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  llama_set_nextn_layer_offset(ctx_dft, i);
              }
  
@@ -306,7 +307,7 @@ index c91ab11..7a1a5c3 100644
              if (ret != 0) {
                  SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                  break;
-@@ -2388,6 +2469,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2388,6 +2470,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
                  auto * smpl = smpls[seq_id].get();
  
@@ -314,7 +315,7 @@ index c91ab11..7a1a5c3 100644
                  const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
                  const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
  
-@@ -2403,7 +2485,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2403,7 +2486,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
  
                  // only collect very high-confidence draft tokens
@@ -328,8 +329,11 @@ index c91ab11..7a1a5c3 100644
 +                            (int) dparams.at(seq_id).pos0, i+1, (int) id, cur_p->data[0].p,
 +                            cur_p->size > 1 ? cur_p->data[1].p : 0.f);
 +                }
-+                const float floor = i > 0 && !params.probabilistic && !dparams.at(seq_id).result_q
-+                    ? std::max(params.p_min, qrox_later_min) : params.p_min;
++                float floor = params.p_min;
++                if (i > 0 && !params.probabilistic && !dparams.at(seq_id).result_q) {
++                    floor = std::max(floor, qrox_later_min);
++                    if (i >= 2) floor = std::max(floor, qrox_deep_min);
++                }
 +                if (cur_p->data[0].p < floor) {
 +                    // Empty proposals do not trigger accept(). Later drops still have a prefix to verify.
 +                    if (backoff_drop && i == 0) history[seq_id].miss();
@@ -345,7 +349,7 @@ index c91ab11..7a1a5c3 100644
                      drafting[seq_id] = false;
                      n_drafting--;
  
-@@ -2421,7 +2525,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2421,7 +2529,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                  }
  
@@ -362,7 +366,7 @@ index c91ab11..7a1a5c3 100644
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2468,17 +2580,39 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2468,17 +2584,39 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  continue;
              }
  
@@ -403,7 +407,7 @@ index c91ab11..7a1a5c3 100644
          const int32_t n_rows = verify_h_rows[seq_id];
          if (n_rows <= 0) {
              return;
-@@ -2526,6 +2660,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2526,6 +2664,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
  
      // shared across all sequences
      common_ngram_simple_config config;
@@ -411,7 +415,7 @@ index c91ab11..7a1a5c3 100644
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2669,15 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2673,15 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
@@ -429,7 +433,7 @@ index c91ab11..7a1a5c3 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +2694,26 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2698,26 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  

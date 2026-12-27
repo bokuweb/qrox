@@ -68,6 +68,16 @@ class Rankings(unittest.TestCase):
             workload.main()
         self.assertIn("--mtp-prefix must be", err.getvalue())
 
+    def test_deep_min_validation(self):
+        for value in ("nan", "0", "-1", "1.1", ".999"):
+            flags = ["--mtp-deep-min", value]
+            if value == ".999":
+                flags += ["--single-only", "--modes", "mtp4", "--mtp-survey"]
+            with patch("sys.argv", ["workload.py", "a", "b", *flags]), \
+                    contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                workload.main()
+            self.assertIn("--mtp-survey requires" if value == ".999" else "--mtp-deep-min must", err.getvalue())
+
     def test_prefill_dual_settings(self):
         enabled = {"QROX_Q8_PREFILL_DUAL": "1"}
         self.assertTrue(prefill_dual_enabled(412, enabled))

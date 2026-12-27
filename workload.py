@@ -265,11 +265,13 @@ def measure(args, mode, jobs, log):
         env.update(QROX_TRACE="types", QROX_TRACE_IO="1")
     env.pop("QROX_MTP_SURVEY", None)
     if "draft-mtp" in spec:
+        if args.mtp_deep_min is not None:
+            env["QROX_MTP_DEEP_MIN"] = str(args.mtp_deep_min)
         if args.mtp_later_min is not None:
             env["QROX_MTP_LATER_MIN"] = str(args.mtp_later_min)
         if getattr(args, "mtp_survey", False):
             env.update(QROX_MTP_SURVEY="1", QROX_MTP_CALIBRATE="1")
-            for name in ("BACKOFF", "CONTINUE", "PREFIX", "LATER_MIN"):
+            for name in ("BACKOFF", "CONTINUE", "PREFIX", "LATER_MIN", "DEEP_MIN"):
                 env.pop("QROX_MTP_" + name, None)
         if args.mtp_calibrate:
             env.update(QROX_MTP_CALIBRATE="1", QROX_MTP_TRACE="1")
@@ -461,6 +463,7 @@ def measure(args, mode, jobs, log):
                     mtp_timing="draft-mtp" in spec and "QROX_MTP_TIMING" in env,
                     mtp_backoff="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1",
                     mtp_backoff_drop="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1" and env.get("QROX_MTP_BACKOFF_DROP")=="1",
+                    mtp_deep_min=env.get("QROX_MTP_DEEP_MIN","0") if "draft-mtp" in spec else None,
                     mtp_later_min=env.get("QROX_MTP_LATER_MIN","0") if "draft-mtp" in spec else None,
                     mtp_prefix=env.get("QROX_MTP_PREFIX","0") if "draft-mtp" in spec else None,
                     mtp_continue=env.get("QROX_MTP_CONTINUE","0") if "draft-mtp" in spec else None,
@@ -773,6 +776,8 @@ def main():
     p.add_argument("--ubatch", type=int, default=512)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--out", type=Path, default=Path("build/workload"))
+    p.add_argument("--mtp-deep-min", type=float,
+                   help="Additional probability floor for third and later greedy MTP tokens")
     p.add_argument("--mtp-later-min", type=float,
                    help="Additional probability floor for second and later greedy MTP tokens")
     p.add_argument("--mtp-survey", action="store_true",
@@ -803,9 +808,11 @@ def main():
         p.error("--decode-mass below 100 requires non-speculative modes")
     if args.mtp_survey:
         if (not args.single_only or args.modes != ["mtp4"] or args.mtp_calibrate
-                or any(x is not None for x in (args.mtp_min, args.mtp_later_min, args.mtp_prefix))):
+                or any(x is not None for x in (args.mtp_min, args.mtp_later_min, args.mtp_deep_min, args.mtp_prefix))):
             p.error("--mtp-survey requires --single-only --modes mtp4 without calibration or cutoffs")
         args.mtp_min = 0.0
+    if args.mtp_deep_min is not None and not 0 < args.mtp_deep_min <= 1:
+        p.error("--mtp-deep-min must be in (0,1]")
     if args.mtp_later_min is not None and not 0 < args.mtp_later_min <= 1:
         p.error("--mtp-later-min must be in (0,1]")
     if (args.verify_plan or args.mtp_keep_verify) and (args.mtp_survey or not args.single_only or not any(

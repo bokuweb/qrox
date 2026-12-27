@@ -2,10 +2,17 @@ import unittest
 from pathlib import Path
 
 from compare_replay import replay_trace
-from mtp_profile import expert_slots, native_projection_ms, cache_stats, confidence_bins, stage_times, account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
+from mtp_profile import deep_cut, expert_slots, native_projection_ms, cache_stats, confidence_bins, stage_times, account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
 
 
 class MtpProfileTest(unittest.TestCase):
+    def test_deep_cut(self):
+        samples = [([], 0), ([.5, .8], 2), ([.98, .99, .99, .995], 4),
+                   ([1., 1., .98, 1.], 2), ([1., 1., 1., .97], 4)]
+        self.assertEqual(deep_cut(samples, .99), (3, 1))
+        self.assertEqual(deep_cut(samples, 1.), (5, 3))
+        self.assertEqual(deep_cut(samples, .95), (0, 0))
+
     def test_expert_slots(self):
         samples = [([], 0), ([.99, .97], 0), ([.98, .98], 2)]
         graph = "QROX_VERIFY_GRAPH 3 " + "4"*40

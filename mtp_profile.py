@@ -67,6 +67,18 @@ def continuation(samples, threshold, *, cumulative=False):
     return saved, lost
 
 
+def deep_cut(samples, threshold):
+    """Count verification rows removed from existing rounds, including a failed third proposal."""
+    saved = lost = 0
+    for steps, accepted in samples:
+        for index in range(2, len(steps)):
+            if steps[index] < threshold:
+                saved += len(steps) - index
+                lost += max(0, accepted - index)
+                break
+    return saved, lost
+
+
 def confidence_bins(samples):
     """Condition on the preceding tokens matching, since verification stops on a miss."""
     bins = [[0, 0, 0] for _ in range(10)]
@@ -315,6 +327,9 @@ def main():
         print("confidence_min accepted first_miss after_miss")
         for i, counts in enumerate(confidence_bins(samples)):
             print(i/10, *counts)
+        print("deep_min skipped_rows lost_accepts (fixed rounds)")
+        for threshold in (.95, .99, .995, .999, .9999):
+            print(threshold, *deep_cut(samples, threshold))
     if args.timing:
         lines = args.log.read_text().splitlines()
         print("stage_us", stage_times(lines))
