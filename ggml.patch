@@ -1289,7 +1289,7 @@ index 8a27c7a..52cadfb 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe..9399d3a 100644
+index 3a653fe..baba0f7 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,4 +1,6 @@
@@ -1299,16 +1299,87 @@ index 3a653fe..9399d3a 100644
  #include "llama-impl.h"
  #include "llama-memory-hybrid-idx.h"
  #include "llama-memory-recurrent.h"
-@@ -6,6 +8,8 @@
+@@ -6,6 +8,28 @@
  #include <algorithm>
  #include <cinttypes>
  #include <cstring>
 +#include <cstdlib>
 +#include <fstream>
++
++// Diagnostic only. Observe the relative residual change without changing the graph output.
++static void qrox_ffn_change(ggml_tensor * dst, const ggml_tensor * after, const ggml_tensor * before,
++                            int ith, int nth, void * layer) {
++    (void) nth;
++    if (ith != 0) { return; }
++    GGML_ASSERT(dst->data == after->data);
++    GGML_ASSERT(after->type == GGML_TYPE_F32 && before->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_are_same_shape(after, before) && ggml_is_contiguous(after) && ggml_is_contiguous(before));
++    const float * a = (const float *) after->data;
++    const float * b = (const float *) before->data;
++    double energy = 0, delta = 0;
++    for (int64_t i = 0; i < ggml_nelements(after); ++i) {
++        double d = double(a[i]) - b[i];
++        delta += d*d;
++        energy += double(b[i])*b[i];
++    }
++    fprintf(stderr, "QROX_FFN_CHANGE %d %lld %.10g %.10g\n", int(intptr_t(layer)),
++            (long long) after->ne[2], delta, energy);
++}
  
  // bad metadata must be catchable: GGML_ASSERT aborts the whole process
  static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -638,6 +642,120 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -595,19 +619,37 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+ 
+         res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+ 
+-        hc_mix ffn_mix = build_hc_mix(res_hc,
+-                model.layers[il].hc_ffn_norm,
+-                model.layers[il].hc_ffn_down,
+-                model.layers[il].hc_ffn_up,
+-                model.layers[il].hc_ffn_inject,
+-                model.layers[il].hc_ffn_down_inject,
+-                il);
+-        cur = ffn_mix.cur;
+-
+-        cur = build_layer_ffn(cur, il);
+-        cb(cur, "ffn_out", il);
+-
+-        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
++        static const std::string skip_ffn = [] {
++            const char * v = std::getenv("QROX_PROMPT_SKIP_FFN");
++            return v ? "," + std::string(v) + "," : std::string();
++        }();
++        static const bool profile_ffn = [] {
++            const char * v = std::getenv("QROX_FFN_PROFILE");
++            return v && !std::strcmp(v, "1");
++        }();
++        const bool prompt = n_layer == 40 && il < 39 && n_tokens >= 32 && n_outputs < n_tokens &&
++                            !tap_layer_inp && !cparams.moe_random_routing;
++        // Keep every attention, recurrent and PLE state update, including in approximate mode.
++        if (!prompt || skip_ffn.empty() || skip_ffn.find("," + std::to_string(il) + ",") == std::string::npos) {
++            ggml_tensor * before = res_hc;
++            hc_mix ffn_mix = build_hc_mix(res_hc,
++                    model.layers[il].hc_ffn_norm,
++                    model.layers[il].hc_ffn_down,
++                    model.layers[il].hc_ffn_up,
++                    model.layers[il].hc_ffn_inject,
++                    model.layers[il].hc_ffn_down_inject,
++                    il);
++            cur = ffn_mix.cur;
++
++            cur = build_layer_ffn(cur, il);
++            cb(cur, "ffn_out", il);
++
++            res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
++
++            if (profile_ffn && prompt) {
++                res_hc = ggml_map_custom2_inplace(ctx0, res_hc, before, qrox_ffn_change, 1, (void *) intptr_t(il));
++            }
++        }
+ 
+         res_hc = build_cvec(res_hc, il);
+         cb(res_hc, "l_last", il);
+@@ -638,6 +680,120 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      res->t_logits = cur;
  }
  
@@ -1429,7 +1500,7 @@ index 3a653fe..9399d3a 100644
  llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      graph(params, no_build{}) {
      GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
-@@ -688,7 +806,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -688,7 +844,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      }
  
      ggml_tensor * inp_pos     = build_inp_pos();
@@ -1441,7 +1512,7 @@ index 3a653fe..9399d3a 100644
  
      ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
      h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
-@@ -707,6 +828,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -707,6 +866,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
      ggml_tensor * cur    = attn_mix.cur;
      cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
@@ -1457,7 +1528,7 @@ index 3a653fe..9399d3a 100644
      res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
  
      hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
-@@ -728,7 +858,49 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -728,7 +896,49 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
  
@@ -1508,7 +1579,7 @@ index 3a653fe..9399d3a 100644
      cb(cur, "result_output", -1);
      res->t_logits = cur;
  }
-@@ -1378,6 +1550,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1378,6 +1588,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      cb(Kcur, "Kcur", il);
      cb(Vcur, "Vcur", il);
  
@@ -1538,7 +1609,7 @@ index 3a653fe..9399d3a 100644
      const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
  
      if (inp == nullptr) {
-@@ -1567,6 +1762,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1567,6 +1800,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
          return cur;
      }
  
@@ -1556,7 +1627,7 @@ index 3a653fe..9399d3a 100644
      ggml_tensor * moe_out =
          build_moe_ffn(cur,
              model.layers[il].ffn_gate_inp,
-@@ -1574,7 +1780,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1574,7 +1818,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              model.layers[il].ffn_gate_exps,
              model.layers[il].ffn_down_exps,
              nullptr,

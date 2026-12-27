@@ -16,6 +16,14 @@ from urllib.error import URLError
 from mtp_profile import INDEXED_ROWS, VOCAB_ROWS, head_bytes
 
 
+def ffn_layers(value):
+    items = value.split(",")
+    allowed = {str(n) for n in range(39)}
+    if not set(items) <= allowed or len(set(items)) != len(items):
+        raise argparse.ArgumentTypeError("expected distinct layer numbers 0..38 separated by commas")
+    return ",".join(sorted(items, key=int))
+
+
 def mtp_head_mode(spec, env):
     if "draft-mtp" not in spec:
         return None
@@ -139,6 +147,7 @@ def kernel_options(args, mode):
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
     bf16 = mode != "base" and getattr(args, "bf16", False)
     return dict(QROX_DECODE_MASS=str(100 if mode == "base" else getattr(args, "decode_mass", 100)),
+                QROX_PROMPT_SKIP_FFN="" if mode == "base" else (getattr(args, "prompt_skip_ffn", None) or ""),
                 QROX_PROMPT_EXPERTS=str(8 if mode == "base" else getattr(args, "prompt_experts", 8)),
                 QROX_GREEDY_HEAD="0", QROX_BF16=str(int(bf16)),
                 QROX_PLE_REUSE=str(int(mode != "base" and getattr(args, "ple_reuse", False))),
@@ -342,6 +351,7 @@ def measure(args, mode, jobs, log):
         generated = sum(r["predicted_n"] for r in rows)
         longest = max(rows, key=lambda r:r["completed_ms"])
         return dict(critical_prompt_ms=longest["prompt_ms"], critical_decode_ms=longest["predicted_ms"],
+                    prompt_skip_ffn=env["QROX_PROMPT_SKIP_FFN"],
                     decode_mass=int(env["QROX_DECODE_MASS"]), prompt_experts=int(env["QROX_PROMPT_EXPERTS"]),
                     mode=mode, copy_replay=env["QROX_COPY_REPLAY"]=="1", parallel=len(jobs), seconds=elapsed, peak_rss_kib=peak_rss_kib(server.pid),
                     input_tokens=sum(r["prompt_n"] for r in rows), output_tokens=generated,
@@ -490,6 +500,8 @@ def compare_modes(grouped, parallel):
         fields = [f"B={parallel}", f"mode={mode}", f"runs={len(rows)}"]
         if any("decode_mass" in r for r in rows):
             fields.append("decode_mass=" + ",".join(map(str, sorted({r.get("decode_mass", 100) for r in rows}))))
+        if any(r.get("prompt_skip_ffn") for r in rows):
+            fields.append("skip_ffn=" + "|".join(sorted({r.get("prompt_skip_ffn") or "none" for r in rows})))
         if any("prompt_experts" in r for r in rows):
             budgets = sorted({r.get("prompt_experts", 8) for r in rows})
             fields.append("prompt_experts=" + ",".join(map(str, budgets)))
@@ -532,6 +544,9 @@ def select(results):
         for mode, rows in list(grouped.items()):
             if any(r.get("decode_mass", 100) < 100 for r in rows):
                 print(f"{mode} uses approximate decode routing. Excluded from ranking.")
+                del grouped[mode]
+            elif any(r.get("prompt_skip_ffn") for r in rows):
+                print(f"{mode} skips prompt FFN layers. Excluded from ranking.")
                 del grouped[mode]
             elif any(r.get("prompt_experts", 8) < 8 for r in rows):
                 print(f"{mode} uses approximate prompt routing. Excluded from ranking.")
@@ -601,6 +616,8 @@ def main():
     p.add_argument("--threads", type=int, default=32)
     p.add_argument("--decode-mass", type=int, choices=(70, 80, 90, 95, 100), default=100,
                    help="Retain this percentage of top-eight Qwen4 router mass during decode (approximate)")
+    p.add_argument("--prompt-skip-ffn", type=ffn_layers, default=None,
+                   help="Approximate Qwen4 prefill by skipping FFNs in comma-separated layers 0..38")
     p.add_argument("--prompt-experts", type=int, choices=(4, 6, 8), default=8,
                    help="Approximate Qwen4 prompt batches with fewer experts (base always uses 8)")
     p.add_argument("--ubatch", type=int, default=512)

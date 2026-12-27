@@ -96,16 +96,43 @@ def report(graphs, distribution):
         print(key, calls[key], round(us/1000,2), round(us/calls[key],2), round(100*us/total,2), *extra)
 
 
+def ffn_changes(lines):
+    tokens, delta, energy = Counter(), Counter(), Counter()
+    for line in lines:
+        if not line.startswith("QROX_FFN_CHANGE "):
+            continue
+        _, layer, nt, d, e = line.split()
+        i = int(layer)
+        tokens[i] += int(nt)
+        delta[i] += float(d)
+        energy[i] += float(e)
+    if set(tokens) != set(range(39)) or len(set(tokens.values())) != 1:
+        raise ValueError("need a complete QROX_FFN_PROFILE=1 run with no skipped layers")
+    if any(not math.isfinite(x) or x <= 0 for x in energy.values()) or any(
+            not math.isfinite(x) or x < 0 for x in delta.values()):
+        raise ValueError("invalid residual energy")
+    return sorted((math.sqrt(delta[i] / energy[i]), i, tokens[i]) for i in tokens)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*")
     phase = parser.add_mutually_exclusive_group()
+    phase.add_argument("--ffn-change", action="store_true", help="rank prompt layers by relative FFN residual change")
     phase.add_argument("--prompt-batches", action="store_true",
                        help="Qwen4 batches above six tokens, including mixed prefill and decode")
     phase.add_argument("--decode-steps", type=int, help="single Qwen4 request, generated tokens minus one")
     args = parser.parse_args()
     with fileinput.input(files=args.files or ["-"]) as lines:
-        if args.decode_steps is None and not args.prompt_batches:
+        if args.ffn_change:
+            try:
+                changes = ffn_changes(lines)
+            except ValueError as e:
+                parser.error(str(e))
+            print("layer tokens relative_l2")
+            for ratio, layer, count in changes:
+                print(layer, count, f"{ratio:.8g}")
+        elif args.decode_steps is None and not args.prompt_batches:
             report([operations(lines)], False)
         else:
             if len(args.files) > 1:

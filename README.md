@@ -1993,3 +1993,14 @@ QROX_PLE_REUSE=1 QROX_TRACE=types build/ple-native
 合成テストは 2、7 スレッドで全列異なる入力、同じハッシュで異なる入力、全列同一、2 列・3 列への縮小、128 列・510 列の投影を検査する。[実モデルの測定条件](profiles/m1-qwen4/README.md#通常の-cpu-経路での-ple-再利用)も参照。
 
 [EPYC 9V74 の合成測定](profiles/native-ple-52142714618.txt) と [M1 Pro の合成測定](profiles/m1-qwen4/ple-native-synthetic.txt) では 14 条件で全要素のビットが一致した。[AMD での検証ジョブ](https://github.com/bokuweb/qrox/actions/runs/52142714618) では 2 スレッド、出力 8192 行、510 列中 221 列が異なる場合に 84.79 → 34.72 ms。7 スレッドでは同じ形状で 94.88 → 72.08 ms、128 列では 34.82 → 39.25 ms。各条件 1 回の投影時間で、スレッド数によっては同期コストが大きい。EC2 のモデル全体の測定ではない。
+
+### 入力処理の FFN を層別に測る
+
+`QROX_FFN_PROFILE=1` で、40 層の Qwen4exp の 0〜38 層について FFN 前後の残差を比較する。層ごとに全対象バッチで差分の二乗和と入力の二乗和をそれぞれ集計し、その比の平方根が小さい順に表示する。診断は単一スレッドで全要素を読むため、速度計測時は外す。値が小さくても省略して安全とは限らない。
+
+```sh
+QROX_FFN_PROFILE=1 python3 workload.py "$model" cases.json --single-only --modes qrox --runs 1 --out build/ffn-prof
+python3 trace.py --ffn-change build/ffn-prof/qrox-0-1.log
+```
+
+`--prompt-skip-ffn 12,18` のように指定すると、その層の FFN と前後の HC 混合を省く。適用条件は 32 トークン以上で出力数がトークン数より少ないバッチ。通常の 1〜6 並列生成では全層を計算する。入力と生成が混在するバッチでは生成側にも省略が適用される。Attention と再帰状態の更新は残るが、後続層のキャッシュと回答は変わり得る。既定と base は省略なし。近似設定は速度ランキングから除外する。

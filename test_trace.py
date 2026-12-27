@@ -2,7 +2,7 @@ import contextlib
 import io
 import unittest
 
-from trace import decode_graphs, prompt_graphs, report
+from trace import ffn_changes, decode_graphs, prompt_graphs, report
 
 
 def graph(width="1", us=8):
@@ -13,6 +13,14 @@ def graph(width="1", us=8):
 
 
 class TraceTests(unittest.TestCase):
+    def test_ffn_energy(self):
+        lines = [f"QROX_FFN_CHANGE {i} 32 {39-i} 4" for i in range(39)]
+        more = [f"QROX_FFN_CHANGE {i} 64 3 12" for i in range(39)]
+        self.assertEqual(ffn_changes(lines + more)[0], (.5, 38, 96))
+        for invalid in ([], lines[:-1], lines + more[:-1], lines + [s.replace(" 12", " nan") for s in more]):
+            with self.assertRaises(ValueError):
+                ffn_changes(invalid)
+
     def test_excludes_warmup_and_prompt(self):
         lines = graph("2_6") + graph("7_PLUS") + graph() + graph(us=10)
         for data in (lines, [s for s in lines if s.startswith("QROX_OP")]):

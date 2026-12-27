@@ -725,3 +725,30 @@ done
 | 2048 | 有効 | 2394 / 5021 | 8.28 | 142.65 | 30/30 | 6/6 |
 
 ctx 2048 では標準 2 回の平均に対し PLE が約 2.20 倍、全体は約 1.19 倍。再利用は各 1 回、全体のスワップ使用量は約 16 GiB。実行時期やバッチ構成も違い、全体の差のすべてをこの変更には帰属できない。いずれも生成合計 297 トークン。全列が同じ場合の 2 列へのパディングを追加する前の測定で、対象バッチの最小計算列数は 12 だった。実ユーザーの抽出課題と EC2 での速度は未検証。
+
+### 入力処理の FFN 省略実験
+
+M1 Pro 32 GiB、実モデル UD-Q4_K_M、合成問題。単独生成用の日本語説明課題で [各層の残差の変化](ffn-change.txt) を測り、相対 L2 が小さい 6 層を選んだ。入力 55 トークンのうち対象バッチは 51 トークン。診断ありの生成 128 トークンは診断追加前の 4 スレッドと同じハッシュだった。速度評価には診断を外し、別の台帳抽出 6 件を同時投入した。合計入力 5041 トークン。[集計と回答ハッシュ](ffn-six.jsonl) の matched は以前の route-k8 との全文一致数。
+
+```sh
+python3 smoke_cases.py >build/synthetic.json
+QROX_FFN_PROFILE=1 python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 2048 --single-only --low-memory --modes qrox --runs 1 --out build/ffn-prof
+python3 trace.py --ffn-change build/ffn-prof/qrox-0-1.log
+run_six() {
+    name=$1
+    shift
+    QROX_TRACE=types python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 2048 --limit 128 --six-only --low-memory --modes qrox --runs 1 --ple-reuse --out "build/$name" "$@"
+}
+run_six ple-k4 --prompt-experts 4
+run_six ffn-six --prompt-skip-ffn 8,27,28,29,30,33
+run_six ffn-control
+```
+
+| PLE 再利用あり | 入力バッチの Expert 秒 | 入力バッチ全演算 秒 | 6 件完了 秒 | 生成数 | 抽出 | 全文一致 |
+|---|---:|---:|---:|---:|---:|---:|
+| 以前の 8 Expert | 62.25 | 126.54 | 142.65 | 297 | 30/30 | 6/6 |
+| 4 Expert | 60.64 | 170.33 | 219.55 | 310 | 30/30 | 5/6 |
+| 8 Expert、FFN 6 層省略 | 58.86 | 142.06 | 168.89 | 297 | 30/30 | 6/6 |
+| 8 Expert、同ビルドの対照 | 86.12 | 153.73 | 174.44 | 297 | 30/30 | 6/6 |
+
+入力バッチは trace.py の 7 トークン以上の集計で、生成との混在を含む。省略実験では 15 バッチ中 13 バッチで down が 40 回から 34 回に減り、残り 2 バッチは 40 回。全体で対照より 3.2% 短縮したが、各 1 回でマシン全体のスワップ使用量は約 16 GiB。同設定の以前の記録との差は今回の短縮幅より大きい。速度改善の再現性と他の入力での正解率は未確認。両近似とも既定では無効。

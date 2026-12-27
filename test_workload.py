@@ -1,4 +1,5 @@
 """Ranking checks for deterministic generation and six simultaneous extractions."""
+import argparse
 import contextlib
 import io
 import unittest
@@ -109,6 +110,19 @@ class Rankings(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
             workload.main()
         self.assertIn("non-speculative", err.getvalue())
+
+    def test_prompt_skip_ffn(self):
+        for v in ("", "0,0", "39", "-1", "1,", "01", "3 4", "1,2,1"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                workload.ffn_layers(v)
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, prompt_skip_ffn=None)
+        self.assertEqual(kernel_options(args, "qrox")["QROX_PROMPT_SKIP_FFN"], "")
+        args.prompt_skip_ffn = workload.ffn_layers("38,10,2,0")
+        self.assertEqual(kernel_options(args, "qrox")["QROX_PROMPT_SKIP_FFN"], "0,2,10,38")
+        self.assertEqual(kernel_options(args, "base")["QROX_PROMPT_SKIP_FFN"], "")
+        result = report([long("base", 15), dict(long("qrox", 9), prompt_skip_ffn="1,2")])
+        self.assertIn("best=base", result)
+        self.assertIn("skips prompt FFN", result)
 
     def test_prompt_experts(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
