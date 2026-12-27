@@ -9,23 +9,27 @@ import sys
 from weights import FORMATS, tensor_index
 
 
+TARGETS = {"q4_0": 2, "q5_0": 6, "q6_k": 14}
+
+
 def encoder(lib, target):
     ggml = c.CDLL(str(lib.resolve()))
     unpack = ggml.dequantize_row_q8_0
-    pack = getattr(ggml, "quantize_row_" + FORMATS[target][0].lower() + "_ref")
+    label, width, size = FORMATS[target]
+    pack = getattr(ggml, "quantize_row_" + label.replace("Q", "q") + "_ref")
     for func in (unpack, pack):
         func.argtypes = [c.c_void_p, c.c_void_p, c.c_int64]
         func.restype = None
     floats = c.create_string_buffer(4 * 32 * 32768)
-    dst = c.create_string_buffer(FORMATS[target][2] * 32768)
+    dst = c.create_string_buffer(size * (32 * 32768 // width))
 
     def encode(data):
         count = len(data) // 34
-        if count > 32768 or not count or count * 34 != len(data):
+        if count > 32768 or not count or count * 34 != len(data) or count * 32 % width:
             raise ValueError("Invalid Q8 chunk")
         unpack(data, floats, count * 32)
         pack(floats, dst, count * 32)
-        return dst[:count * FORMATS[target][2]]
+        return dst[:count * 32 // width * size]
     return encode
 
 
@@ -59,6 +63,8 @@ def rewrite(src, dst, target, encode, scope="all"):
             raise ValueError(name)
         convert = kind == 8 and len(shape) == 2 and not name.startswith("blk.40.") and name not in (
             "token_embd.weight", "per_layer_token_embd.weight") and selected(name, scope)
+        if convert and shape[0] % FORMATS[target][1]:
+            raise ValueError("Row incompatible with target block size: " + name)
         struct.pack_into("<IQ", header, pos, target if convert else kind, offset)
         src.seek(base + old)
         blocks = prod(shape) // width
@@ -70,7 +76,7 @@ def rewrite(src, dst, target, encode, scope="all"):
                 raise ValueError("Truncated tensor " + name)
             if convert:
                 data = encode(data)
-                if len(data) != chunk * FORMATS[target][2]:
+                if len(data) != chunk * width // FORMATS[target][1] * FORMATS[target][2]:
                     raise ValueError("Unexpected encoded size")
                 saved += chunk * size - len(data)
             dst.write(data)
@@ -108,7 +114,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("first", type=Path)
     p.add_argument("out", type=Path)
-    p.add_argument("--type", choices=["q4_0", "q5_0"], default="q4_0")
+    p.add_argument("--type", choices=TARGETS, default="q4_0")
     p.add_argument("--scope", choices=COUNTS, default="all",
                    help="linear converts fused QKV/gate and SSM output, body excludes output.weight")
     ext = "dylib" if sys.platform == "darwin" else "so"
@@ -121,7 +127,7 @@ if __name__ == "__main__":
     second = args.first.with_name(args.first.name[:-len(suffix)] + "-00002-of-00002.gguf")
     if not second.is_file():
         p.error("Missing second shard")
-    target = 2 if args.type == "q4_0" else 6
+    target = TARGETS[args.type]
     encode = encoder(args.lib, target)
     first = args.out / args.first.name
     if args.verify_only:

@@ -3131,3 +3131,33 @@ python3 workload.py "$model6" cases.json --threads 32 --single-only --modes base
 [AVX-512 の合成比較](profiles/mtp5-52187359091.txt) は [Xeon 6973P-C の GitHub Actions](https://github.com/bokuweb/qrox/actions/runs/52187359091) で実施。Q4 実モデルから記録した Python 240 件と Rust 360 件の経路を各量子化形式に同じ順で適用し、入力値と重みは合成した。旧・新・新・旧の順に測定し、各条件の中央値を平均してテンソル数で加重。全比較で出力はビット単位で一致した。32 スレッドは割り当て CPU 数を超えるので正しさの検証にのみ使用した。
 
 2スレッドの5列 Expert 処理は Q4 加重で 105.51 → 110.91 ms、Q6 加重で 126.63 → 134.41 ms。特に Q5_K の gate/up は 960.6 → 1153.8 µs。読込回数の削減に対する速度向上を確認できず、共有は任意設定に留める。Q6 実モデルと c7a.8xlarge の生成速度は未測定。
+
+### 出力層を維持して本体の Q8_0 を Q6_K にする実験
+
+`requant_dense.py --scope body --type q6_k` は UD-Q4_K_M の本体の Q8_0 行列 412 個を Q6_K に変換する。出力層、埋め込み、Expert、MTP の重みは維持する。UD-Q6_K とは別の実験用モデルで、標準設定には使わない。Q6_K の 256 要素ブロックに収まらない行幅は拒否する。M1 Pro で再変換した全バイトと照合済み。1 トークンあたりの論理読み出しは 3,190,034,944 → 2,765,871,616 バイト（13.3% 減）。
+
+```sh
+python3 requant_dense.py "$model" build/body6 --scope body --type q6_k
+python3 requant_dense.py "$model" build/body6 --scope body --type q6_k --verify-only
+python3 smoke_cases.py >build/key-source.json
+# m に元モデルと変換後の第1シャードを順に指定し、out は毎回変更する
+QROX_TRACE=types python3 workload.py "$m" build/key-source.json --single-only --threads 4 \
+  --ctx 2048 --low-memory --runs 1 --limit 128 --modes qrox --out "$out-single"
+python3 workload.py "$m" build/key-source.json --hint-schema ledger-hint.json \
+  --threads 6 --ctx 2048 --limit 128 --six-only --low-memory --modes hint48 --runs 1 \
+  --ple-cache --trace-io --joint-six --no-checkpoints --qsa-all \
+  --prompt-history 1 --history-mass 50 --key-lookup --ubatch 1024 --out "$out-key"
+```
+
+[M1 Pro 32 GB の測定記録](profiles/m1-qwen4/body6.jsonl)。単独生成は日本語 55 トークン入力、128 生成。同じ qrox のまま実行順を反転した。末尾 127 グラフの各々で本体 412 演算を確認し、各列に 127 ステップの合計秒を示す。出力層は本体の時間に含めない。
+
+| 実行順 | 本体の形式 | 本体 秒 | Expert 秒 | 出力層 秒 | tok/s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Q8_0 | 2.740 | 4.943 | 0.709 | 11.82 |
+| 2 | Q6_K | 3.172 | 3.859 | 0.730 | 12.32 |
+| 3 | Q6_K | 3.040 | 4.815 | 0.712 | 11.62 |
+| 4 | Q8_0 | 2.738 | 3.800 | 0.703 | 13.23 |
+
+形式内の生成 ID 列は再現したが、形式間で異なる。本体の平均処理時間は Q6_K で約 13.4% 増加。初回の全体速度の改善は逆順で再現せず、Expert 時間が大きく変動した。測定中にシステム全体で約 19 GB のスワップ使用を確認。EPYC での速度は未測定。
+
+合成台帳 6 件を検索後の同一入力 819 トークンで比較した。各 1 回で Q8_0 は 23.80 秒、297 トークン生成、Q6_K は 35.12 秒、288 トークン生成。抽出はいずれも 30/30、両者の出力全文一致は 5/6。全文入力の 6 件や通常の速度ランキングとは区別する。

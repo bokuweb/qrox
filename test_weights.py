@@ -139,6 +139,27 @@ class Requant(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rewrite(io.BytesIO(data[:-40]), io.BytesIO(), target, lambda b: b[:size])
 
+    def test_q6_k_superblocks(self):
+        from requant_dense import rewrite
+        from weights import tensor_index
+
+        def source(width):
+            name = b"blk.0.attn_q.weight"
+            header = struct.pack("<4sIQQQ", b"GGUF", 3, 1, 0, len(name)) + name
+            header += struct.pack("<IQQIQ", 2, width, 512 // width, 8, 0)
+            return io.BytesIO(header.ljust((len(header)+31)//32*32, b"\0") + bytes(16*34))
+
+        dst = io.BytesIO()
+        self.assertEqual(rewrite(source(256), dst, 14, lambda b: b[:420]), (1, 124))
+        dst.seek(0)
+        base, entries = tensor_index(dst)
+        self.assertEqual(entries, [("blk.0.attn_q.weight", (256, 2), 14, 0)])
+        self.assertEqual(len(dst.getvalue()) - base, 448)
+        with self.assertRaisesRegex(ValueError, "Row incompatible"):
+            rewrite(source(128), io.BytesIO(), 14, lambda b: b[:420])
+        with self.assertRaisesRegex(ValueError, "encoded size"):
+            rewrite(source(256), io.BytesIO(), 14, lambda b: b[:210])
+
     def test_selective_conversion(self):
         from requant_dense import rewrite
         from weights import tensor_index
