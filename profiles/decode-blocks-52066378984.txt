@@ -1,0 +1,19 @@
+https://github.com/bokuweb/qrox/actions/runs/52066378984
+ad18d23 2 threads, synthetic dense stream, contiguous, unpaired, QROX_Q8_DECODE_BLOCKS ABBA
+Model name:                              AMD EPYC 9V45 96-Core Processor
+Matched pair=0 contiguous=0
+Matched pair=0 contiguous=1
+Matched pair=1 contiguous=0
+Matched pair=1 contiguous=1
+VerifyDECODE=0
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=59.695 packed_ms=48.916 1.220x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=291.496 packed_ms=63.857 4.565x
+VerifyDECODE=1
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=59.800 packed_ms=46.151 1.296x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=295.646 packed_ms=94.285 3.136x
+VerifyDECODE=1
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=60.129 packed_ms=45.976 1.308x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=291.112 packed_ms=92.518 3.147x
+VerifyDECODE=0
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=58.711 packed_ms=48.723 1.205x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=282.346 packed_ms=63.272 4.462x
