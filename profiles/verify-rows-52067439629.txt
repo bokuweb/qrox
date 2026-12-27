@@ -1,0 +1,12 @@
+https://github.com/bokuweb/qrox/actions/runs/52067439629
+5146b13 synthetic native Q8_0, VERIFY_DOT vs VERIFY_ROWS, 413 matrices at 2 threads
+Model name:                              AMD EPYC 9V74 80-Core Processor
+VerifyRows B=2 matrices=6 bytes=15771648 runs=2 max_abs=0 dot_ms=35.525 rows_ms=36.500 0.973x
+VerifyRows B=3 matrices=6 bytes=15771648 runs=2 max_abs=0 dot_ms=54.003 rows_ms=63.498 0.850x
+VerifyRows B=4 matrices=6 bytes=15771648 runs=2 max_abs=0 dot_ms=56.999 rows_ms=62.502 0.912x
+VerifyRows B=5 matrices=6 bytes=15771648 runs=2 max_abs=0 dot_ms=36.500 rows_ms=50.999 0.716x
+VerifyRows B=17 matrices=6 bytes=15771648 runs=2 max_abs=0 dot_ms=42.780 rows_ms=56.005 0.764x
+VerifyRows B=2 matrices=413 bytes=2401189888 runs=12 max_abs=0 dot_ms=132.095 rows_ms=88.675 1.490x
+VerifyRows B=3 matrices=413 bytes=2401189888 runs=12 max_abs=0 dot_ms=162.237 rows_ms=129.901 1.249x
+VerifyRows B=4 matrices=413 bytes=2401189888 runs=12 max_abs=0 dot_ms=202.371 rows_ms=175.091 1.156x
+VerifyRows B=5 matrices=413 bytes=2401189888 runs=12 max_abs=0 dot_ms=242.196 rows_ms=218.490 1.109x

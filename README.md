@@ -610,6 +610,10 @@ python3 workload.py "$model6" cases.json --modes base gate6-singleton --expert-w
 
 `QROX_VERIFY_DOT=1` は Qwen4 の単一系列で、短い候補検証時に通常の CPU 行列演算を 1 行ずつの内積にそろえる実験オプション。[M1 Pro の実重み試験](profiles/m1-qwen4/README.md) では adaptive と mtp2 の先頭一致が 22 から 128 に伸びた。速度はどちらも標準を下回ったため、既定では無効。
 
+`QROX_VERIFY_DOT=1 QROX_VERIFY_ROWS=1` は未再配置の Q8_0 行列で出力行をスレッドに固定配分し、各行の重みを検証列すべてに続けて使う。積和の順序は維持。対象は単一系列の全位置で logits を出す 2〜17 列の Qwen4 本体。追加の重みコピーは不要。既定では無効。
+
+[EPYC 9V74 の合成測定](profiles/verify-rows-52067439629.txt) では 2 スレッド、Q8_0 全 413 行列、12 回の中央値で、VERIFY_DOT 単独に対して幅 2 / 3 / 4 / 5 が 1.490 / 1.249 / 1.156 / 1.109 倍。全出力がバイト単位で一致。これは候補検証中の行列演算だけの比較。再現には `./build.sh --verify-only` 後に `QROX_STREAM=1 QROX_STREAM_VERIFY_ROWS=1 build/dense 2 12` を使う。
+
 `workload.py --single-only --modes base adaptive mtp2 --probe-scores` では、最初の base 試行と同じトークン列が続く区間だけを比較する。`first_score_shift` は選択トークンの対数確率の差が 10⁻⁵ を超える最初の位置（1 始まり、該当なしは null）、`max_logprob_delta` はその区間の最大絶対差。先頭一致数は `matching_prefix` で確認する。確率取得には追加コストがあるため、このモードで速度順位は出さない。
 
 ### MTP の候補数とキャッシュ更新の計測
