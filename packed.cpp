@@ -84,7 +84,11 @@ template<class P> void extremes() {
         for (auto &m:pair.meta) std::memset(m.scales,bit<0 ? 255 : 0,12);
         if (bit>=0) pair.meta[bit/96].scales[bit%96/8]=1<<(bit%8);
         qrox::reference(&pair,1,&x,ref);
-        qrox::dot<1>(&pair,1,ys,outs,0);
+#if QROX_VNNI
+        if (qrox::fold_enabled()) qrox::folded_rows<1>(&pair,1,ys,outs,0,2);
+        else
+#endif
+            qrox::dot<1>(&pair,1,ys,outs,0);
         if (out[0]!=ref[0] || out[1]!=ref[1]) {
             fprintf(stderr,"Word dot failed: block=%zu sign=%d bit=%d\n",sizeof(P),sign,bit);
             std::exit(1);

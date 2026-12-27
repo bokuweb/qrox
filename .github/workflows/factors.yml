@@ -45,6 +45,7 @@ jobs:
             export QROX_COMPARE_FACTORS=1
           fi
           if [[ "${{ inputs.replay }}" == true ]]; then
+            if [[ "${{ inputs.fold }}" == true ]]; then export PROFILE_ALL_BATCHES=1; fi
             PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes PROFILE_PREFILL=1 ./profile.sh 2 208
           else
             PROFILE_ALL_BATCHES=1 ./profile.sh 2 128
