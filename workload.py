@@ -125,10 +125,12 @@ def measure(args, mode, jobs, log):
     spec, options = drafting(mode, args.copy_key_size)
     if spec:
         cmd += ["--spec-type", ",".join(spec), *options]
+    if "draft-mtp" in spec and args.mtp_min:
+        cmd += ["--spec-draft-p-min", str(args.mtp_min)]
     env = dict(os.environ, **kernel_options(args, mode))
     vocab = mtp_vocab_mode(spec, env)
     head = mtp_head_mode(spec, env) or ("q8_0" if vocab == "ja32" else None)
-    if vocab or head:
+    if vocab or head or ("draft-mtp" in spec and args.mtp_min):
         env.setdefault("QROX_MTP_TRACE", "1")
     server = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
 
@@ -242,6 +244,8 @@ def measure(args, mode, jobs, log):
                     native4=env["QROX_NATIVE4"], native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
                     mtp_vocab_mode=vocab, mtp_head_mode=head, mtp_head_extra_bytes=extra,
                     mtp_index_bytes=4*VOCAB_ROWS[vocab] if vocab == "ja32" else 0,
+                    mtp_min=args.mtp_min if "draft-mtp" in spec else None,
+                    mtp_timing="draft-mtp" in spec and "QROX_MTP_TIMING" in env,
                     mtp_backoff="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1",
                     mtp_prefix=env.get("QROX_MTP_PREFIX","0") if "draft-mtp" in spec else None,
                     mtp_continue=env.get("QROX_MTP_CONTINUE","0") if "draft-mtp" in spec else None,
@@ -418,7 +422,11 @@ def main():
     p.add_argument("--ubatch", type=int, default=512)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--out", type=Path, default=Path("build/workload"))
+    p.add_argument("--mtp-min", type=float, default=0.0,
+                   help="Drop MTP candidates below this probability before verification")
     args = p.parse_args()
+    if not 0 <= args.mtp_min <= 1:
+        p.error("--mtp-min must be in [0,1]")
     if args.probe_scores and (not args.single_only or args.modes[0] != "base"):
         p.error("--probe-scores requires --single-only and base first")
     cases = json.loads(args.cases.read_text())

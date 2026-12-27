@@ -1,7 +1,7 @@
 import unittest
 from pathlib import Path
 
-from mtp_profile import account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
+from mtp_profile import stage_times, account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
 
 
 class MtpProfileTest(unittest.TestCase):
@@ -63,6 +63,40 @@ QROX_MTP_ACCEPT 1 2"""
     def test_only_first_cut_counts(self):
         samples = [([.3, .2, .1], 2), ([.5, .7], 2), ([.4, .6], 0)]
         self.assertEqual(continuation(samples, .5), (3, 1))
+
+    def test_drop_keeps_projection_cost_but_removes_verification_row(self):
+        trace = """QROX_MTP_US cache 55 110
+QROX_MTP_US draft 1 10
+QROX_MTP_US sample 1 1
+QROX_MTP_DROP 0 1 0.2
+QROX_MTP_US cache 1 4
+QROX_MTP_US draft 1 15
+QROX_MTP_US sample 1 2
+QROX_MTP_STEP 0 1 0.99
+QROX_MTP_US draft 1 9
+QROX_MTP_US sample 2 3
+QROX_MTP_STEP 0 2 0.8
+QROX_MTP_US draft 1 12
+QROX_MTP_US sample 3 1
+QROX_MTP_DROP 0 3 0.45
+QROX_MTP_US cache 3 8
+QROX_MTP_ACCEPT 0 1""".splitlines()
+        samples = list(rounds(trace))
+        self.assertEqual(samples, [([], 0), ([.99, .8], 1)])
+        self.assertEqual(q8_pass_bytes(samples, trace), (2*2401189888, 4*540344320))
+        self.assertEqual(stage_times(trace), dict(cache=12, draft=46, sample=7,
+                                                   accepted=17, rejected=12, dropped=24))
+        for broken in (trace[:-1], trace[2:], ["QROX_MTP_US draft 2 1"]):
+            with self.assertRaises(ValueError):
+                stage_times(broken)
+        with self.assertRaises(ValueError):
+            list(rounds(["QROX_MTP_DROP 0 2 0.2"]))
+
+    def test_drop_ends_proposals_until_feedback(self):
+        prefix = ["QROX_MTP_STEP 0 1 0.9", "QROX_MTP_DROP 0 2 0.2"]
+        for event in ["STEP", "DROP"]:
+            with self.assertRaises(ValueError):
+                list(rounds(prefix + [f"QROX_MTP_{event} 0 2 0.3", "QROX_MTP_ACCEPT 0 1"]))
 
     def test_incomplete_log(self):
         with self.assertRaises(ValueError):

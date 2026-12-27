@@ -380,3 +380,32 @@ python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --singl
 ```
 
 語彙選択とスコア復元をテストと共有するヘッダーへ移した後、ja32 Q8_0 を再測定した（集計の final-mtp4-ja32-0）。6.03 tok/s。初回と出力 ID および STEP・ACCEPT・SKIP のハッシュが一致した。この試行間の変動幅は ja32 と ja の Q5_0 同士の速度差より大きい。
+
+### 検証前の候補除外
+
+M1 Pro、4 スレッド、UD-Q4_K_M 実モデル、合成プロンプト 55 トークン、生成 128。ja32 Q8_0 と累積しきい値 0.95 を固定し、候補単体の最低確率を 0 → 0.5 → 0.8 → 0.8 → 0.5 → 0 の順に変更。最後に通常生成を 1 回測定した。[全 7 試行の集計](mtp-min.jsonl) で出力 ID の SHA-256 は一致した。速度は先頭を除いた 127 トークンを生成時間で割った値。
+
+| 最低確率 | 候補計算 | 検証前破棄 | 採用 | 本体回数 | 本体処理行 | tok/s 順・逆 | EPYC 投影のみの試算 |
+|---|---:|---:|---:|---:|---:|---|---:|
+| 0 | 98 | 0 | 53 | 74 | 172 | 6.63、6.23 | 1.675× |
+| 0.5 | 106 | 22 | 53 | 74 | 158 | 7.16、6.33 | 1.681× |
+| 0.8 | 119 | 51 | 51 | 76 | 144 | 8.07、8.29 | 1.644× |
+| llama.cpp 通常生成 | 0 | 0 | 0 | 127 | 127 | 8.23 | 1.000× |
+
+0.8 の平均は 8.18 tok/s。0 の平均から 27% 改善したが、通常生成と同程度。0.8 の候補計算は 903、931 ms、CPU 側取得は 0.80、0.71 ms。この合計のうち検証前に破棄した分は 345、425 ms。最初の候補以降のドラフトキャッシュ更新は別に 377、440 ms。候補を破棄すると次の開始位置や休止条件も変わる。同期計測の負荷、試行間のメモリ状態の変動、入力が 1 件という制約がある。
+
+右端は [EPYC 9V74、2 スレッドの合成計測](../widths-51983369715.txt) の Q8_0 行列 413 個の時間を、各検証の行数に応じて合算し、1 行 × 127 回の時間をその合計で割ったもの。1 行 64.715 ms、2 行 65.266 ms と差が小さく、0.8 では本体回数増加が響いた。Expert、Attention のスコア計算、ドラフトなどは含まない。c7a.8xlarge の生成速度には換算できないため既定値は変更していない。
+
+```sh
+export QROX_MTP_CACHE_ONLY=1 QROX_MTP_TRACE=1 QROX_VERIFY_DOT=1 QROX_MTP_BACKOFF=1
+export QROX_MTP_PREFIX=0.95 QROX_MTP_TIMING=1 QROX_MTP_VOCAB=ja32
+for entry in 0a 0.5a 0.8a 0.8b 0.5b 0b; do
+  python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only \
+    --low-memory --modes mtp4 --mtp-min "${entry%?}" --runs 1 --out "build/min-$entry"
+  python3 mtp_profile.py "build/min-$entry/mtp4-0-1.log" --generated 128 --timing \
+    --q8-passes --widths profiles/widths-51983369715.txt
+done
+unset QROX_MTP_CACHE_ONLY QROX_MTP_TRACE QROX_VERIFY_DOT QROX_MTP_BACKOFF QROX_MTP_PREFIX QROX_MTP_TIMING QROX_MTP_VOCAB
+python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only \
+  --low-memory --modes base --runs 1 --out build/min-base
+```
