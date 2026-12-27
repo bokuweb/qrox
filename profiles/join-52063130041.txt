@@ -1,0 +1,100 @@
+https://github.com/bokuweb/qrox/actions/runs/52063130041
+67e12d9, 2 threads, width 4, folded Q4/Q5 vs joined scales, ledger routes for B>=128, random routes otherwise, synthetic Expert graphs
+Model name:                              AMD EPYC 9V74 80-Core Processor
+packed q4_K K=2048 N=1 max_abs=3.8147e-06 VNNI=1 vec_dot_us=28.0 packed_us=29.1 0.962x
+packed q4_K K=2048 N=2 max_abs=5.72205e-06 VNNI=1 vec_dot_us=55.2 packed_us=46.5 1.185x
+packed q4_K K=2048 N=3 max_abs=5.72205e-06 VNNI=1 vec_dot_us=83.2 packed_us=63.3 1.316x
+packed q4_K K=2048 N=4 max_abs=5.72205e-06 VNNI=1 vec_dot_us=110.1 packed_us=80.0 1.377x
+packed q5_K K=512 N=1 max_abs=0 VNNI=1 vec_dot_us=51.2 packed_us=39.5 1.299x
+packed q5_K K=512 N=2 max_abs=0 VNNI=1 vec_dot_us=99.9 packed_us=60.6 1.648x
+packed q5_K K=512 N=3 max_abs=0 VNNI=1 vec_dot_us=153.8 packed_us=79.7 1.930x
+packed q5_K K=512 N=4 max_abs=0 VNNI=1 vec_dot_us=207.5 packed_us=99.4 2.087x
+packed q5_K K=2048 N=1 max_abs=0 VNNI=1 vec_dot_us=40.9 packed_us=32.9 1.242x
+packed q5_K K=2048 N=2 max_abs=0 VNNI=1 vec_dot_us=81.9 packed_us=50.4 1.623x
+packed q5_K K=2048 N=3 max_abs=0 VNNI=1 vec_dot_us=122.6 packed_us=66.8 1.835x
+packed q5_K K=2048 N=4 max_abs=0 VNNI=1 vec_dot_us=164.3 packed_us=83.6 1.966x
+packed q4_K K=2048 N=5 max_abs=1.52588e-05 VNNI=1 vec_dot_us=138.2 packed_us=75.9 1.821x
+packed q4_K K=2048 N=6 max_abs=1.52588e-05 VNNI=1 vec_dot_us=166.0 packed_us=88.7 1.871x
+packed q4_K K=2048 N=7 max_abs=1.52588e-05 VNNI=1 vec_dot_us=194.6 packed_us=107.2 1.815x
+packed q4_K K=2048 N=8 max_abs=1.52588e-05 VNNI=1 vec_dot_us=221.0 packed_us=122.4 1.805x
+packed q5_K K=512 N=5 max_abs=0 VNNI=1 vec_dot_us=243.9 packed_us=85.6 2.849x
+packed q5_K K=512 N=6 max_abs=0 VNNI=1 vec_dot_us=293.2 packed_us=100.7 2.910x
+packed q5_K K=512 N=7 max_abs=0 VNNI=1 vec_dot_us=347.2 packed_us=119.2 2.914x
+packed q5_K K=512 N=8 max_abs=0 VNNI=1 vec_dot_us=415.6 packed_us=136.1 3.053x
+packed q5_K K=2048 N=5 max_abs=0 VNNI=1 vec_dot_us=200.1 packed_us=79.2 2.526x
+packed q5_K K=2048 N=6 max_abs=0 VNNI=1 vec_dot_us=240.5 packed_us=92.8 2.591x
+packed q5_K K=2048 N=7 max_abs=0 VNNI=1 vec_dot_us=281.6 packed_us=111.0 2.536x
+packed q5_K K=2048 N=8 max_abs=0 VNNI=1 vec_dot_us=324.3 packed_us=126.2 2.569x
+packed q4_K K=2048 N=1 max_abs=3.8147e-06 VNNI=1 vec_dot_us=27.7 packed_us=21.0 1.317x
+packed q4_K K=2048 N=2 max_abs=5.72205e-06 VNNI=1 vec_dot_us=55.0 packed_us=32.8 1.677x
+packed q4_K K=2048 N=3 max_abs=5.72205e-06 VNNI=1 vec_dot_us=83.5 packed_us=47.5 1.759x
+packed q4_K K=2048 N=4 max_abs=5.72205e-06 VNNI=1 vec_dot_us=110.5 packed_us=61.7 1.790x
+packed q5_K K=512 N=1 max_abs=0 VNNI=1 vec_dot_us=50.7 packed_us=29.9 1.696x
+packed q5_K K=512 N=2 max_abs=0 VNNI=1 vec_dot_us=98.6 packed_us=41.5 2.378x
+packed q5_K K=512 N=3 max_abs=0 VNNI=1 vec_dot_us=152.1 packed_us=56.6 2.688x
+packed q5_K K=512 N=4 max_abs=0 VNNI=1 vec_dot_us=205.1 packed_us=71.2 2.880x
+packed q5_K K=2048 N=1 max_abs=0 VNNI=1 vec_dot_us=40.6 packed_us=25.7 1.577x
+packed q5_K K=2048 N=2 max_abs=0 VNNI=1 vec_dot_us=80.6 packed_us=37.2 2.167x
+packed q5_K K=2048 N=3 max_abs=0 VNNI=1 vec_dot_us=121.0 packed_us=51.4 2.353x
+packed q5_K K=2048 N=4 max_abs=0 VNNI=1 vec_dot_us=161.7 packed_us=65.3 2.477x
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+B type K baseline_us qrox_us speedup
+1 iq4_xs 2048 197.8 196.5 1.007x
+1 q4_K 2048 127.3 119.3 1.067x
+1 q5_K 512 314.3 299.2 1.051x
+1 q5_K 2048 305.3 286.4 1.066x
+1 q6_K 512 301.9 301.6 1.001x
+Weighted sum (ms) 26.63 25.44 1.047x
+6 iq4_xs 2048 1173.2 1160.3 1.011x
+6 q4_K 2048 737.3 658.3 1.120x
+6 q5_K 512 1818.6 1745.1 1.042x
+6 q5_K 2048 1772.7 1682.2 1.054x
+6 q6_K 512 1861.1 1830.8 1.017x
+Weighted sum (ms) 155.61 147.56 1.055x
+128 iq4_xs 2048 11794.8 11843.6 0.996x
+128 q4_K 2048 9151.3 8647.4 1.058x
+128 q5_K 512 13498.8 12859.3 1.050x
+128 q5_K 2048 12383.3 11853.2 1.045x
+128 q6_K 512 17426.0 17367.3 1.003x
+Weighted sum (ms) 1397.48 1344.66 1.039x
+512 iq4_xs 2048 26164.2 26290.7 0.995x
+512 q4_K 2048 35222.6 33466.2 1.052x
+512 q5_K 512 45062.0 42616.3 1.057x
+512 q5_K 2048 40582.3 38696.3 1.049x
+512 q6_K 512 38910.7 38848.1 1.002x
+Weighted sum (ms) 4511.9 4320.68 1.044x

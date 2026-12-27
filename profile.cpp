@@ -73,6 +73,8 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
             if(!file) std::abort();
         }
         std::vector<float> ref(ggml_nelements(y));
+        const char *join=getenv("QROX_COMPARE_JOIN");
+        const float tolerance=join && std::string(join)=="1" ? 0.0f : 0.0001f;
         float max_error=0;
         uint64_t hash=1469598103934665603ULL;
         for (int i=b>=128?-2:-8; i<iterations; ++i) {
@@ -95,7 +97,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
                 if(fread(ref.data(),1,ggml_nbytes(y),file)!=ggml_nbytes(y)) std::abort();
                 for(size_t j=0;j<ref.size();++j) {
                     float d=std::abs(ref[j]-((float*)y->data)[j]);
-                    if(!(d<=0.0001f)) {
+                    if(!(d<=tolerance)) {
                         fprintf(stderr,"K-quant mismatch K=%d B=%d iteration=%d index=%zu abs=%g\n",k,b,i,j,d);
                         std::exit(1);
                     }
