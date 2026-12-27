@@ -17,9 +17,8 @@ def operations(lines):
             yield parse_op(line)
 
 
-def decode_graphs(lines, expected):
-    """One Qwen4 request, no speculative decoding. ADD starts each graph
-    in the pinned ggml enum order. Reject mismatched or partial shapes."""
+def split_graphs(lines):
+    """Older traces use ADD as the first op in pinned ggml enum order."""
     graphs = []
     graph = []
     marked = active = False
@@ -46,6 +45,20 @@ def decode_graphs(lines, expected):
         raise ValueError("Truncated final graph")
     if graph:
         graphs.append(graph)
+    return graphs
+
+
+def prompt_graphs(lines):
+    """B>6 excludes ordinary decode for runs with at most six slots and no speculation."""
+    graphs = [g for g in split_graphs(lines) if any(k == "Q8_QKV_GATE_B7_PLUS" for k, _, _ in g)]
+    if not graphs or any(sum(n for k,n,_ in g if k == "Q8_QKV_GATE_B7_PLUS") != 30 for g in graphs):
+        raise ValueError("Missing or incomplete Qwen4 prompt graph")
+    return graphs
+
+
+def decode_graphs(lines, expected):
+    """One Qwen4 request, no speculative decoding. Reject mismatched or partial shapes."""
+    graphs = split_graphs(lines)
     if expected <= 0 or len(graphs) <= expected:
         raise ValueError("Expected prompt plus decode graphs")
     if not any(k.startswith("Q8_QKV_GATE_B") and k != "Q8_QKV_GATE_B1"
@@ -86,15 +99,18 @@ def report(graphs, distribution):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*")
-    parser.add_argument("--decode-steps", type=int, help="single Qwen4 request, generated tokens minus one")
+    phase = parser.add_mutually_exclusive_group()
+    phase.add_argument("--prompt-batches", action="store_true",
+                       help="Qwen4 batches above six tokens, including mixed prefill and decode")
+    phase.add_argument("--decode-steps", type=int, help="single Qwen4 request, generated tokens minus one")
     args = parser.parse_args()
     with fileinput.input(files=args.files or ["-"]) as lines:
-        if args.decode_steps is None:
+        if args.decode_steps is None and not args.prompt_batches:
             report([operations(lines)], False)
         else:
             if len(args.files) > 1:
-                parser.error("use one log per decode analysis")
+                parser.error("use one log per phase analysis")
             try:
-                report(decode_graphs(lines, args.decode_steps), True)
+                report(prompt_graphs(lines) if args.prompt_batches else decode_graphs(lines, args.decode_steps), True)
             except ValueError as e:
                 parser.error(str(e))

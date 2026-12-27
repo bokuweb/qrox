@@ -138,7 +138,8 @@ def kernel_options(args, mode):
     add_body = getattr(args, "with_body", False) and use_pack
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
     bf16 = mode != "base" and getattr(args, "bf16", False)
-    return dict(QROX_GREEDY_HEAD="0", QROX_BF16=str(int(bf16)),
+    return dict(QROX_PROMPT_EXPERTS=str(8 if mode == "base" else getattr(args, "prompt_experts", 8)),
+                QROX_GREEDY_HEAD="0", QROX_BF16=str(int(bf16)),
                 QROX_PLE_REUSE=str(int(bf16 and getattr(args, "ple_reuse", False))),
                 QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
                 QROX_EXPERT_WIDTH=str(getattr(args, "expert_width", 4) if use_pack else 4),
@@ -340,6 +341,7 @@ def measure(args, mode, jobs, log):
         generated = sum(r["predicted_n"] for r in rows)
         longest = max(rows, key=lambda r:r["completed_ms"])
         return dict(critical_prompt_ms=longest["prompt_ms"], critical_decode_ms=longest["predicted_ms"],
+                    prompt_experts=int(env["QROX_PROMPT_EXPERTS"]),
                     mode=mode, copy_replay=env["QROX_COPY_REPLAY"]=="1", parallel=len(jobs), seconds=elapsed, peak_rss_kib=peak_rss_kib(server.pid),
                     input_tokens=sum(r["prompt_n"] for r in rows), output_tokens=generated,
                     end_to_end_tps=generated/elapsed, draft_tokens=draft, accepted_tokens=accepted,
@@ -517,6 +519,10 @@ def select(results):
         if not grouped:
             continue
         compare_modes(grouped, parallel)
+        for mode, rows in list(grouped.items()):
+            if any(r.get("prompt_experts", 8) < 8 for r in rows):
+                print(f"{mode} uses approximate prompt routing. Excluded from ranking.")
+                del grouped[mode]
         for mode in SCREENED.intersection(grouped):
             print(f"{mode} uses approximate greedy logits. Excluded from ranking.")
             del grouped[mode]
@@ -580,6 +586,8 @@ def main():
     p.add_argument("--ctx", type=int, default=8192)
     p.add_argument("--limit", type=int, default=512)
     p.add_argument("--threads", type=int, default=32)
+    p.add_argument("--prompt-experts", type=int, choices=(4, 6, 8), default=8,
+                   help="Approximate Qwen4 prompt batches with fewer experts (base always uses 8)")
     p.add_argument("--ubatch", type=int, default=512)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--out", type=Path, default=Path("build/workload"))

@@ -95,6 +95,17 @@ class Rankings(unittest.TestCase):
         for mode in ("head-full", "qrox", "epyc4", "epyc6"):
             self.assertEqual(kernel_options(args, mode)["QROX_GREEDY_HEAD"], "0")
 
+    def test_prompt_experts(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        self.assertEqual(kernel_options(args, "qrox")["QROX_PROMPT_EXPERTS"], "8")
+        args.prompt_experts = 4
+        self.assertEqual(kernel_options(args, "base")["QROX_PROMPT_EXPERTS"], "8")
+        for mode in ("qrox", "teams4", "screen6"):
+            self.assertEqual(kernel_options(args, mode)["QROX_PROMPT_EXPERTS"], "4")
+        result = report([long("base", 15), dict(long("qrox", 9), prompt_experts=4)])
+        self.assertIn("best=base", result)
+        self.assertIn("approximate prompt routing", result)
+
     def test_kernel_combinations(self):
         args = SimpleNamespace(pack_copy=True, pack_mtp=False, dense_spec=True)
         for mode, flags in {"base":"00", "qrox":"00", "pack":"10", "dense":"01",

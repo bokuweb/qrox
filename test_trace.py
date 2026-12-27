@@ -2,7 +2,7 @@ import contextlib
 import io
 import unittest
 
-from trace import decode_graphs, report
+from trace import decode_graphs, prompt_graphs, report
 
 
 def graph(width="1", us=8):
@@ -21,6 +21,14 @@ class TraceTests(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 report(steps, True)
             self.assertIn("Q8_OUTPUT_B1 2 0.02 9.0 39.13 9.0 10", out.getvalue())
+
+    def test_mixed_prompt_batches(self):
+        lines = graph("2") + graph("7_PLUS") + graph("6") + graph("7_PLUS") + graph()
+        self.assertEqual(len(prompt_graphs(lines)), 2)
+        with self.assertRaises(ValueError):
+            prompt_graphs(graph("6"))
+        with self.assertRaises(ValueError):
+            prompt_graphs(graph("7_PLUS")[:-1])
 
     def test_reject_partial_trace(self):
         for invalid in (graph()[:-1], graph()[1:], graph("2_6"), graph()+graph(),
