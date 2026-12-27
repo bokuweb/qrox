@@ -66,7 +66,14 @@ class qrox_traits final : public tensor_traits_base {
     }
     static int tile_threshold(const ggml_tensor *w) {
         const auto mode=tiling();
-        if(mode==Tiling::hot || mode==Tiling::wide) return 32;
+        if(mode==Tiling::wide) {
+            static const int minimum=[] {
+                const char *v=std::getenv("QROX_TILE_MIN");
+                return v && !std::strcmp(v,"16") ? 16 : 32;
+            }();
+            return minimum;
+        }
+        if(mode==Tiling::hot) return 32;
         if(mode==Tiling::none) return 0;
         if(w->type==GGML_TYPE_Q6_K) {
             if(mode==Tiling::tiles6) return 12;

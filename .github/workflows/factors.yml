@@ -22,6 +22,10 @@ on:
         description: Compare two and four Q8 decode chains
         type: boolean
         default: false
+      minimum:
+        description: Compare 32 and 16 routed inputs per Expert
+        type: boolean
+        default: false
       wide:
         description: Compare 128-row rotating strips with hot tiles
         type: boolean
@@ -84,6 +88,10 @@ jobs:
           fi
           if [[ "${{ inputs.dense_preset }}" == true ]]; then
             python3 profile_epyc.py
+            exit 0
+          fi
+          if [[ "${{ inputs.minimum }}" == true ]]; then
+            ./profile-combined.sh 2 208 minimum
             exit 0
           fi
           if [[ "${{ inputs.wide }}" == true ]]; then

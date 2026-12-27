@@ -83,8 +83,8 @@ static void check(ggml_type type, int k, int rows, int streams, int threads) {
             ((int32_t *)ids->data)[i] = i%17 == 3 && (!skew || (i+i/8)%8!=0) ? -1 : chosen[(i+i/8)%8];
         if(hot) {
             // Same prefixes before and after packing. Mix hits on both sides of
-            // the 32-input threshold with skipped slots and a full 256 hits.
-            const int hits[]={31,32,33,63,64,65,127,256};
+            // both tile thresholds with skipped slots and a full 256 hits.
+            const int hits[]={15,16,17,31,32,33,127,256};
             for(int i=0;i<8*n;++i) {
                 const int e=(i+i/8)%8;
                 ((int32_t *)ids->data)[i]=i/8<hits[e] ? chosen[e] : -1;
