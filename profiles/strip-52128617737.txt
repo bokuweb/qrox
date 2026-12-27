@@ -1,0 +1,33 @@
+https://github.com/bokuweb/qrox/actions/runs/52128617737
+edcb935, synthetic weights, ledger replay, 2 threads, ABBA
+Model name:                              AMD EPYC 9V45 96-Core Processor
+Teams bitwise match
+base = 32 rows, qrox = 64 rows (gate/up only)
+iq4_xs K=2048 B=128 max_abs=0
+iq4_xs K=2048 B=512 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=512 max_abs=0
+128 iq4_xs 2048 4718.7 4659.8 1.013x
+128 q4_K 2048 4272.7 4287.6 0.997x
+128 q5_K 512 7947.1 7552.9 1.052x
+128 q5_K 2048 7284.3 7022.2 1.037x
+128 q6_K 512 7885.7 7502.8 1.051x
+128 q6_K 2048 5124.1 5154.3 0.994x
+Weighted sum (ms) 714.53 694.43 1.029x
+UD-Q6_K weighted (ms) 794.49 772.23 1.029x
+512 iq4_xs 2048 15022.5 13801.6 1.088x
+512 q4_K 2048 14299.0 13014.6 1.099x
+512 q5_K 512 18364.3 18144.4 1.012x
+512 q5_K 2048 17847.1 16167.6 1.104x
+512 q6_K 512 19347.0 18888.5 1.024x
+512 q6_K 2048 15232.7 14184.2 1.074x
+Weighted sum (ms) 1954.7 1835.94 1.065x
+UD-Q6_K weighted (ms) 2076.16 1953.74 1.063x

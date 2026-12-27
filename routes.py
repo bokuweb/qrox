@@ -64,6 +64,18 @@ def tiled_load(layer, rows, workers, adaptive, minimum=32):
     return strip, loads
 
 
+def team_load(layer, rows, minimum=32):
+    """Mirror the 32-worker packed kernel, counting only full 16x16 products."""
+    strip = {512: 64, 2048: 128}[rows]
+    workers = rows // strip
+    loads = [0] * (32 // workers)
+    costs = sorted(((hits + 15) // 16 for hits in Counter(layer).values()
+                    if hits >= minimum), reverse=True)
+    for cost in costs:
+        loads[loads.index(min(loads))] += cost * (strip // 16)
+    return strip, [load for load in loads for _ in range(workers)]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
@@ -108,4 +120,14 @@ if __name__ == "__main__":
                         ratios.append(max(load)*args.workers/sum(load))
                 if ratios:
                     print(f"hot B=512 rows={rows} strip={strip} minimum={minimum} layers={len(ratios)}",
+                          f"mean_peak_ratio={sum(ratios)/len(ratios):.3f} worst={max(ratios):.3f}")
+
+            if args.workers == 32:
+                ratios = []
+                for i in range(0, len(raw), 4096):
+                    strip, load = team_load(raw[i:i+4096], rows)
+                    if sum(load):
+                        ratios.append(max(load)*32/sum(load))
+                if ratios:
+                    print(f"teams B=512 rows={rows} strip={strip} minimum=32 layers={len(ratios)}",
                           f"mean_peak_ratio={sum(ratios)/len(ratios):.3f} worst={max(ratios):.3f}")

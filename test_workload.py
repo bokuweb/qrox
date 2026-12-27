@@ -143,6 +143,8 @@ class Rankings(unittest.TestCase):
                                  dict(env, QROX_EXPERT_WIDTH=width))
             self.assertEqual(kernel_options(args, mode.replace("epyc", "tile")),
                              dict(env, QROX_EXPERT_WIDTH="wide", QROX_TILE_VNNI="1"))
+            self.assertEqual(kernel_options(args, mode.replace("epyc", "teams")),
+                             dict(env, QROX_EXPERT_WIDTH="wide", QROX_TILE_VNNI="1", QROX_TILE_TEAMS="1"))
             self.assertEqual(kernel_options(args, mode.replace("epyc", "mins")),
                              dict(env, QROX_EXPERT_WIDTH="wide", QROX_TILE_VNNI="1", QROX_TILE_MINS="1"))
             self.assertEqual(env["QROX_Q8_PREFILL_DUAL"], "packed")

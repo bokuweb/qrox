@@ -1,7 +1,7 @@
 import unittest
 from pathlib import Path
 
-from routes import counts, extract, tiled_load, validate
+from routes import counts, extract, team_load, tiled_load, validate
 
 
 class RouteTest(unittest.TestCase):
@@ -13,6 +13,17 @@ class RouteTest(unittest.TestCase):
                 self.assertEqual(sum(loads), 5*rows//16)
                 self.assertGreaterEqual(2*rows//strip, n)
         self.assertEqual(tiled_load(layer, 512, 32, True), (32, [4]*16 + [6]*16))
+
+    def test_teams(self):
+        layer = bytes([0]*31 + [1]*32 + [2]*33 + [3]*49 + [4]*64 + [5]*129)
+        self.assertEqual(team_load(layer, 512), (64, [36]*8+[16]*16+[20]*8))
+        raw = Path(__file__).with_name("profiles").joinpath("m1-qwen4/ledger.routes").read_bytes()
+        for rows in (512, 2048):
+            for i in range(0, len(raw), 4096):
+                layer = raw[i:i+4096]
+                strip, loads = team_load(layer, rows)
+                self.assertEqual(len(loads), 32)
+                self.assertEqual(sum(loads), sum(tiled_load(layer, rows, 32, True)[1]))
 
     def test_tile_minimum(self):
         layer = bytes([0]*15 + [1]*16 + [2]*17 + [3]*31 + [4]*32)
