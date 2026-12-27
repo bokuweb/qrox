@@ -1,0 +1,14 @@
+threads=2 rows=2048 n=16 unique=16 base_ms=31.430 reuse_ms=30.613 identical
+threads=2 rows=2048 n=31 unique=13 base_ms=60.253 reuse_ms=25.068 identical
+threads=2 rows=2048 n=32 unique=1 base_ms=61.462 reuse_ms=3.922 identical
+threads=2 rows=2048 n=32 unique=2 base_ms=61.403 reuse_ms=3.907 identical
+threads=2 rows=2048 n=32 unique=3 base_ms=61.679 reuse_ms=5.862 identical
+threads=2 rows=8192 n=128 unique=63 base_ms=992.572 reuse_ms=501.026 identical
+threads=2 rows=8192 n=510 unique=221 base_ms=3974.636 reuse_ms=1697.557 identical
+threads=7 rows=2048 n=16 unique=16 base_ms=10.087 reuse_ms=10.219 identical
+threads=7 rows=2048 n=31 unique=13 base_ms=19.221 reuse_ms=8.216 identical
+threads=7 rows=2048 n=32 unique=1 base_ms=19.895 reuse_ms=1.442 identical
+threads=7 rows=2048 n=32 unique=2 base_ms=19.934 reuse_ms=1.407 identical
+threads=7 rows=2048 n=32 unique=3 base_ms=20.085 reuse_ms=2.079 identical
+threads=7 rows=8192 n=128 unique=63 base_ms=322.326 reuse_ms=155.068 identical
+threads=7 rows=8192 n=510 unique=221 base_ms=1247.721 reuse_ms=548.917 identical
