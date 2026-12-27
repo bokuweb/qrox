@@ -200,12 +200,23 @@ def ffn_changes(lines):
     return sorted((math.sqrt(delta[i] / energy[i]), i, tokens[i]) for i in tokens)
 
 
+def ffn_plan(lines, aggressive=False):
+    """Rank on a separate calibration prompt, leaving the last layer at full width."""
+    budgets = [8] * 40
+    for rank, (_, layer, count) in enumerate(ffn_changes(lines)):
+        if count <= 0:
+            raise ValueError("Missing calibration tokens")
+        budgets[layer] = 2 if aggressive and rank < 16 else 4 if rank < 30 else 6
+    return "".join(map(str, budgets))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*")
     phase = parser.add_mutually_exclusive_group()
     phase.add_argument("--io", action="store_true", help="per-graph process I/O counters and traced operation time")
     phase.add_argument("--six-launch", action="store_true", help="time between the first and last slot launch")
+    phase.add_argument("--ffn-plan", choices=("balanced", "aggressive"), help="derive an experimental 40-layer --prompt-plan from FFN profiling")
     phase.add_argument("--ffn-change", action="store_true", help="rank prompt layers by relative FFN residual change")
     phase.add_argument("--prompt-batches", action="store_true",
                        help="Qwen4 batches above six tokens, including mixed prefill and decode")
@@ -231,6 +242,11 @@ if __name__ == "__main__":
                 parser.error(str(e))
             print("slot_offsets_us", *offsets)
             print("launch_spread_us", max(offsets))
+        elif args.ffn_plan:
+            try:
+                print(ffn_plan(lines, args.ffn_plan == "aggressive"))
+            except ValueError as e:
+                parser.error(str(e))
         elif args.ffn_change:
             try:
                 changes = ffn_changes(lines)

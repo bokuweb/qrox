@@ -8,7 +8,7 @@ from unittest.mock import patch
 import workload
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from workload import prompt_bytes, prefill_dual_enabled, mtp_head_mode, mtp_vocab_mode, last_prefill_ms, record_prefix, peak_rss_kib, kernel_options, drafting, score, select
+from workload import prompt_plan, prompt_bytes, prefill_dual_enabled, mtp_head_mode, mtp_vocab_mode, last_prefill_ms, record_prefix, peak_rss_kib, kernel_options, drafting, score, select
 
 
 def single(mode, rate, digest="same"):
@@ -141,6 +141,20 @@ class Rankings(unittest.TestCase):
         result = report([long("base", 15), dict(long("qrox", 9), prompt_skip_ffn="1,2")])
         self.assertIn("best=base", result)
         self.assertIn("skips prompt FFN", result)
+
+    def test_prompt_plan(self):
+        plan = prompt_plan("2468"*10)
+        for bad in ("", plan[:-1], plan+"8", "0"+plan[1:], " "+plan[1:]):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                prompt_plan(bad)
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, prompt_plan=plan)
+        self.assertEqual(kernel_options(args, "base")["QROX_PROMPT_PLAN"], "")
+        for mode in ("qrox", "teams4", "screen6"):
+            self.assertEqual(kernel_options(args, mode)["QROX_PROMPT_PLAN"], plan)
+        result = report([long("base", 15), dict(long("qrox", 9), prompt_plan=plan, critical_prompt_ms=None)])
+        self.assertIn("best=base", result)
+        self.assertIn("approximate prompt routing", result)
+        self.assertIn(plan, result)
 
     def test_prompt_experts(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
@@ -378,7 +392,7 @@ class Rankings(unittest.TestCase):
         self.assertEqual(score('{"v":1} extra', {"v":1}),0)
 
     def test_probability_diagnostic(self):
-        from workload import prompt_bytes, compare_scores, greedy_scores
+        from workload import prompt_plan, prompt_bytes, compare_scores, greedy_scores
         data = dict(tokens=[1, 2], completion_probabilities=[
             dict(id=1, logprob=-0.1), dict(id=2, logprob=-0.2)])
         base = single("base", 10)

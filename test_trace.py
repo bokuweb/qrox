@@ -2,7 +2,7 @@ import contextlib
 import io
 import unittest
 
-from trace import io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
+from trace import ffn_plan, io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
 
 
 def graph(width="1", us=8):
@@ -34,6 +34,14 @@ class TraceTests(unittest.TestCase):
         for invalid in (lines[1:], lines + lines):
             with self.assertRaises(ValueError):
                 six_launch_us(invalid)
+
+    def test_ffn_plan(self):
+        lines = [f"QROX_FFN_CHANGE {i} 32 {39-i} 4" for i in range(39)]
+        self.assertEqual(ffn_plan(lines), "6"*9 + "4"*30 + "8")
+        self.assertEqual(ffn_plan(reversed(lines), True), "6"*9 + "4"*14 + "2"*16 + "8")
+        for bad in (lines[:-1], [line.replace(" 32 ", " 0 ") for line in lines]):
+            with self.assertRaises(ValueError):
+                ffn_plan(bad)
 
     def test_ffn_energy(self):
         lines = [f"QROX_FFN_CHANGE {i} 32 {39-i} 4" for i in range(39)]

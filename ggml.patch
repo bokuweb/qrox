@@ -1292,7 +1292,7 @@ index 8a27c7a..52cadfb 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe..baba0f7 100644
+index 3a653fe..34bb07e 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,4 +1,6 @@
@@ -1612,25 +1612,34 @@ index 3a653fe..baba0f7 100644
      const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
  
      if (inp == nullptr) {
-@@ -1567,6 +1800,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1567,6 +1800,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
          return cur;
      }
  
 +    // Opt-in approximation for large prompt batches. Preserve decode and verification.
-+    static const int prompt_k = [] {
++    static const int uniform_k = [] {
 +        const auto * v = std::getenv("QROX_PROMPT_EXPERTS");
 +        return v && !std::strcmp(v, "4") ? 4 : v && !std::strcmp(v, "6") ? 6 : 8;
 +    }();
++    static const std::string plan = [] {
++        const char * v = std::getenv("QROX_PROMPT_PLAN");
++        return v && std::strlen(v) == 40 && std::strspn(v, "2468") == 40 ? std::string(v) : std::string();
++    }();
++    const bool planned = !plan.empty() && n_layer == 40 && il >= 0 && il < 40;
++    const int prompt_k = planned ? plan[il] - '0' : uniform_k;
 +    const bool reduce = prompt_k < 8 && n_expert == 256 && n_expert_used == 8 &&
 +        cur->ne[1] >= 32 && n_outputs < cur->ne[1] &&
 +        !cparams.moe_random_routing && il < 40;
++    if (reduce && planned && std::getenv("QROX_TRACE")) {
++        fprintf(stderr, "QROX_PLAN_LAYER %d %d %lld\n", il, prompt_k, (long long) cur->ne[1]);
++    }
 +    if (reduce && il == 1) {
 +        fprintf(stderr, "QROX_PROMPT_GRAPH %d %lld\n", prompt_k, (long long) cur->ne[1]);
 +    }
      ggml_tensor * moe_out =
          build_moe_ffn(cur,
              model.layers[il].ffn_gate_inp,
-@@ -1574,7 +1818,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1574,7 +1827,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              model.layers[il].ffn_gate_exps,
              model.layers[il].ffn_down_exps,
              nullptr,

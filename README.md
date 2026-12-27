@@ -2025,3 +2025,18 @@ Linux AVX-512 VNNI 環境で `./build.sh --verify-only` の後に `./profile-com
 `QROX_TRACE=types QROX_TRACE_IO=1` で実行し、`python3 trace.py --io server.log` でグラフ単位の差分を表示する。macOS は proc_pid_rusage の pageins と diskio_bytesread、Linux は getrusage の majflt と inblock。Linux の inblock はバイト数として扱わない。どちらもプロセス全体のカウンタで、特定の演算の待ち時間は分からない。op_us はワーカー 0 が記録した演算時間の合計。通常生成が最大 6 系列で投機なしの場合、B7+ は入力を含むグラフ。other には起動時のグラフも含まれる。
 
 実験用の `QROX_READAHEAD=1` は 128 トークン以上の Expert 演算中に次の Expert 行列の内部ページへ MADV_WILLNEED を発行する。対象は固定版の CPU_Mapped にある連続した 256 Expert、2048×512 と 512×2048 のみ。再配置済みの行列は対象外。advised は呼び出し数、failed は失敗数。成功しても実際の先読み量は OS が決める。先読みと I/O 計測は既定で無効。`workload.py` の EPYC 専用モードは環境変数を除去するため、先読み実験には `--modes qrox --low-memory` を使う。EPYC 専用モードでも `--trace-io` で計測のみ有効化できる。
+
+### 入力時の Expert 数を層別に指定する実験
+
+`workload.py --prompt-plan` は 40 桁の文字列を受け取る。左から層 0〜39 の順で、各桁は 2、4、6、8 のいずれか。`--prompt-experts` と同時には指定できない。対象は 256 Expert から通常 8 個を選ぶ Qwen4 の 40 層モデル。32 トークン以上かつ出力数が列数より少ない層だけを変更する。入力と生成が混じるバッチは影響を受け得る。通常の 1〜6 系列の生成だけのステップと base は元の選択数を保つ。近似設定は速度ランキングから除く。
+
+```sh
+QROX_FFN_PROFILE=1 python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 2048 \
+  --single-only --low-memory --modes qrox --runs 1 --out build/calibrate
+plan=$(python3 trace.py --ffn-plan balanced build/calibrate/qrox-0-1.log)
+python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 2048 --limit 128 \
+  --six-only --low-memory --modes qrox --runs 1 --ple-reuse --joint-six --no-checkpoints \
+  --trace-io --prompt-plan "$plan" --out build/layer-plan-test
+```
+
+`balanced` は最終層を 8 に固定し、校正時の FFN 前後の相対 L2 変化が大きい 9 層を 6、残りを 4 にする。`aggressive` はさらに変化の小さい 16 層を 2 に下げる。相対変化は省略時の誤差を保証しない。合成台帳の実験では aggressive の正解が 10/30 に落ちた。いずれも既定では無効。計測中の `QROX_PLAN_LAYER` はグラフ構築時の層番号、選択数、列数を示し、メモリ予約時にも出るため実行回数には使えない。
