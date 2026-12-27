@@ -376,6 +376,32 @@ class qrox_traits final : public tensor_traits_base {
                 project(expert(slots[i]),i,lo,lo+tile);
             }
         } else {
+            static const bool cluster_six=[] {
+                const char *v=std::getenv("QROX_CLUSTER_SIX");
+                return v && !std::strcmp(v,"1");
+            }();
+            if(cluster_six && width==6 && ids->ne[1]==6 && !tiled) {
+                // One unit of unpack cost per group plus one per dot product.
+                // Identical rounding at adjacent cuts keeps each 16-row block indivisible.
+                const int units=rows/16;
+                int cost=start[256];
+                for(int e=0;e<256;++e) cost+=(start[e+1]-start[e]+5)/6;
+                auto cut=[&](int worker) {return int(int64_t(cost)*units*worker/nth);};
+                int begin=cut(ith), end=cut(ith+1);
+                for(int e=0;e<256 && end>0;++e) {
+                    for(int i=start[e];i<start[e+1] && end>0;i+=6) {
+                        const int rate=1+std::min(6,start[e+1]-i);
+                        auto row=[&](int pos) {
+                            return 16*((std::clamp(pos,0,units*rate)+rate/2)/rate);
+                        };
+                        const int lo=row(begin), hi=row(end);
+                        if(lo<hi) project(e,i,lo,hi);
+                        begin-=units*rate;
+                        end-=units*rate;
+                    }
+                }
+                return true;
+            }
             static const int reuse_rows=[] {
                 const char *v=std::getenv("QROX_REUSE_ROWS");
                 if(v && !std::strcmp(v,"local-whole")) return 4;

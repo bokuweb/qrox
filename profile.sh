@@ -19,7 +19,9 @@ if [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
 fi
 if [[ $compare == 1 ]]; then
     export QROX_PACK=${QROX_PACK:-1}
-    if [[ ${QROX_COMPARE_SIX:-0} == 1 ]]; then
+    if [[ ${QROX_COMPARE_CLUSTER:-0} == 1 ]]; then
+        echo "base = six columns, qrox = clustered six columns"
+    elif [[ ${QROX_COMPARE_SIX:-0} == 1 ]]; then
         echo "base = four columns, qrox = six columns (decode)"
     elif [[ ${QROX_COMPARE_TILE6:-0} == 1 ]]; then
         if [[ ${QROX_COMPARE_VNNI:-0} == 1 ]]; then
@@ -85,7 +87,10 @@ for v in base qrox qrox base; do
     i=$((i+1))
     if [[ $i == 1 ]]; then export PROFILE_WRITE=1; else unset PROFILE_WRITE; fi
     if [[ $v == qrox && ${QROX_PACK:-0} == 1 ]]; then export PROFILE_PACK=1; else unset PROFILE_PACK; fi
-    if [[ ${QROX_COMPARE_SIX:-0} == 1 ]]; then
+    if [[ ${QROX_COMPARE_CLUSTER:-0} == 1 ]]; then
+        export PROFILE_PACK=1 QROX_SHARE_SIX=1 QROX_CLUSTER_SIX=0
+        if [[ $v == qrox ]]; then export QROX_CLUSTER_SIX=1; fi
+    elif [[ ${QROX_COMPARE_SIX:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_SHARE_SIX=0
         if [[ $v == qrox ]]; then export QROX_SHARE_SIX=1; fi
     elif [[ ${QROX_COMPARE_TILE6:-0} == 1 ]]; then

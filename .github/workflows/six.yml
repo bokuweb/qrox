@@ -2,6 +2,10 @@ name: Q8 six-column scheduling
 on:
   workflow_dispatch:
     inputs:
+      cluster:
+        description: Compare clustered Expert routing on EPYC
+        type: boolean
+        default: false
       k6:
         type: boolean
         default: false
@@ -23,6 +27,13 @@ jobs:
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.k6 }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.cluster }}" == true ]]; then
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+            ./build.sh --verify-only
+            ./profile-combined.sh 32 12 cluster
+            ./profile-combined.sh 2 640 cluster
+            exit 0
+          fi
           ./build.sh --verify-only
           export QROX_Q8=1 QROX_SHORT_SIX=1
           if [[ "${{ inputs.k6 }}" == true ]]; then
