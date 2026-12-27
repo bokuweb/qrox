@@ -121,7 +121,9 @@ def kernel_options(args, mode):
                 or (args.pack_copy and "ngram-simple" in spec))
     add_body = getattr(args, "with_body", False) and use_pack
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
-    return dict(QROX_BF16=str(int(mode != "base" and getattr(args, "bf16", False))),
+    bf16 = mode != "base" and getattr(args, "bf16", False)
+    return dict(QROX_BF16=str(int(bf16)),
+                QROX_PLE_REUSE=str(int(bf16 and getattr(args, "ple_reuse", False))),
                 QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
                 QROX_EXPERT_WIDTH=str(getattr(args, "expert_width", 4) if use_pack else 4),
                 QROX_COPY_REPLAY=str(int(mode == "replay")),
@@ -355,6 +357,7 @@ def measure(args, mode, jobs, log):
                     q8_parallel=env.get("QROX_Q8_PARALLEL","0") if packed8 else "0",
                     q8_fused=bool(packed8) and env.get("QROX_Q8_FUSED")=="1",
                     contiguous=env.get("QROX_CONTIGUOUS","0"), split=env.get("QROX_SPLIT","0"),
+                    ple_reuse=env["QROX_PLE_REUSE"] == "1",
                     packed_bf16=packed_bf16, packed_tensors=packed_bf16+packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
                     expert_width=env["QROX_EXPERT_WIDTH"] if env["QROX_PACK"] == "1" else None,
                     q8_six_dual=bool(packed8) and env.get("QROX_Q8_SIX_DUAL")=="1",
@@ -529,6 +532,7 @@ def main():
     p.add_argument("--expert-width", choices=("4","6","8","auto","hybrid","pairs","tiles6","down6","skew"), default="4",
                    help="Maximum tokens sharing an Expert projection for batches above 8")
     p.add_argument("--pair-q8", action="store_true", help="Group scales for consecutive Q8_0 blocks in dense modes")
+    p.add_argument("--ple-reuse", action="store_true", help="Reuse identical BF16 PLE inputs in prefill (requires --bf16)")
     p.add_argument("--bf16", action="store_true", help="Repack BF16 projections for non-base modes on AVX-512 BF16")
     p.add_argument("--with-body", action="store_true", help="Add Q8_0 except output to packed Expert modes")
     p.add_argument("--dense-spec", action="store_true")
@@ -568,6 +572,8 @@ def main():
         p.error("Check model and positive options")
     if len(set(args.modes)) != len(args.modes):
         p.error("Specify unique modes")
+    if args.ple_reuse and not args.bf16:
+        p.error("--ple-reuse requires --bf16")
     if args.bf16:
         cpu = Path("/proc/cpuinfo")
         if args.low_memory or not cpu.exists() or "avx512_bf16" not in cpu.read_text().split():

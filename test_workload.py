@@ -112,6 +112,15 @@ class Rankings(unittest.TestCase):
                 self.assertEqual(kernel_options(args, prefix + suffix),
                                  dict(packed, QROX_NATIVE5=flag))
 
+    def test_ple_reuse_requires_packing_and_excludes_base(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, ple_reuse=True)
+        self.assertEqual(kernel_options(args, "qrox")["QROX_PLE_REUSE"], "0")
+        args.bf16 = True
+        self.assertEqual(kernel_options(args, "base")["QROX_PLE_REUSE"], "0")
+        self.assertEqual(kernel_options(args, "epyc4")["QROX_PLE_REUSE"], "1")
+        args.ple_reuse = False
+        self.assertEqual(kernel_options(args, "epyc4")["QROX_PLE_REUSE"], "0")
+
     def test_align4_only_changes_word_packing(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         base = kernel_options(args, "epyc4")

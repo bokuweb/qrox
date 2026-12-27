@@ -1,0 +1,73 @@
+Model name:                              AMD EPYC 9V74 80-Core Processor
+PLE threads=7 reuse=0
+BF16 rel_l2=1.70028e-07 K=2048 rows=2048 B=16 max_abs=2.67029e-05 base_us=23999.1 packed_us=12149.5 1.975x
+BF16 rel_l2=1.68374e-07 K=2048 rows=2048 B=31 max_abs=3.43323e-05 base_us=24000.2 packed_us=12240.6 1.961x
+BF16 rel_l2=1.74197e-07 K=2048 rows=2048 B=127 max_abs=3.43323e-05 base_us=30000.8 packed_us=17998.7 1.667x
+BF16 rel_l2=1.71808e-07 K=2048 rows=2048 B=510 max_abs=3.8147e-05 base_us=33996.6 packed_us=18001.7 1.889x
+BF16 rel_l2=1.73333e-07 K=2048 rows=8192 B=16 max_abs=2.28882e-05 base_us=13962.7 packed_us=6586.5 2.120x
+BF16 rel_l2=1.69838e-07 K=2048 rows=8192 B=31 max_abs=3.43323e-05 base_us=15999.1 packed_us=7407.2 2.160x
+BF16 rel_l2=1.74431e-07 K=2048 rows=8192 B=127 max_abs=4.57764e-05 base_us=29999.4 packed_us=18000.3 1.667x
+BF16 rel_l2=1.73162e-07 K=2048 rows=8192 B=510 max_abs=5.34058e-05 base_us=81253.0 packed_us=52746.4 1.540x
+PLE threads=7 reuse=1
+BF16 rel_l2=1.70028e-07 K=2048 rows=2048 B=16 max_abs=2.67029e-05 base_us=12000.3 packed_us=12000.5 1.000x
+BF16 rel_l2=1.68374e-07 K=2048 rows=2048 B=31 max_abs=3.43323e-05 base_us=23998.7 packed_us=12004.1 1.999x
+BF16 rel_l2=1.74197e-07 K=2048 rows=2048 B=127 max_abs=3.43323e-05 base_us=25992.9 packed_us=24001.6 1.083x
+BF16 rel_l2=1.71808e-07 K=2048 rows=2048 B=510 max_abs=3.8147e-05 base_us=33992.1 packed_us=14047.6 2.420x
+BF16 rel_l2=1.73333e-07 K=2048 rows=8192 B=16 max_abs=2.28882e-05 base_us=15999.4 packed_us=12007.8 1.332x
+BF16 rel_l2=1.69838e-07 K=2048 rows=8192 B=31 max_abs=3.43323e-05 base_us=18000.2 packed_us=12002.3 1.500x
+BF16 rel_l2=1.74431e-07 K=2048 rows=8192 B=127 max_abs=4.57764e-05 base_us=30002.2 packed_us=23993.5 1.250x
+BF16 rel_l2=1.73162e-07 K=2048 rows=8192 B=510 max_abs=5.34058e-05 base_us=81005.0 packed_us=32228.5 2.513x
+PLE threads=7 reuse=1
+BF16 rel_l2=1.70028e-07 K=2048 rows=2048 B=16 max_abs=2.67029e-05 base_us=12001.8 packed_us=12001.1 1.000x
+BF16 rel_l2=1.68374e-07 K=2048 rows=2048 B=31 max_abs=3.43323e-05 base_us=12000.2 packed_us=11999.8 1.000x
+BF16 rel_l2=1.74197e-07 K=2048 rows=2048 B=127 max_abs=3.43323e-05 base_us=18000.2 packed_us=13003.4 1.384x
+BF16 rel_l2=1.71808e-07 K=2048 rows=2048 B=510 max_abs=3.8147e-05 base_us=48003.2 packed_us=12070.2 3.977x
+BF16 rel_l2=1.73333e-07 K=2048 rows=8192 B=16 max_abs=2.28882e-05 base_us=19997.1 packed_us=23997.1 0.833x
+BF16 rel_l2=1.69838e-07 K=2048 rows=8192 B=31 max_abs=3.43323e-05 base_us=18000.4 packed_us=14001.6 1.286x
+BF16 rel_l2=1.74431e-07 K=2048 rows=8192 B=127 max_abs=4.57764e-05 base_us=30000.2 packed_us=23998.4 1.250x
+BF16 rel_l2=1.73162e-07 K=2048 rows=8192 B=510 max_abs=5.34058e-05 base_us=78004.7 packed_us=30197.0 2.583x
+PLE threads=7 reuse=0
+BF16 rel_l2=1.70028e-07 K=2048 rows=2048 B=16 max_abs=2.67029e-05 base_us=12000.7 packed_us=6519.5 1.841x
+BF16 rel_l2=1.68374e-07 K=2048 rows=2048 B=31 max_abs=3.43323e-05 base_us=11992.5 packed_us=6368.6 1.883x
+BF16 rel_l2=1.74197e-07 K=2048 rows=2048 B=127 max_abs=3.43323e-05 base_us=17998.9 packed_us=7499.8 2.400x
+BF16 rel_l2=1.71808e-07 K=2048 rows=2048 B=510 max_abs=3.8147e-05 base_us=44995.2 packed_us=19625.1 2.293x
+BF16 rel_l2=1.73333e-07 K=2048 rows=8192 B=16 max_abs=2.28882e-05 base_us=14006.9 packed_us=7415.0 1.889x
+BF16 rel_l2=1.69838e-07 K=2048 rows=8192 B=31 max_abs=3.43323e-05 base_us=17999.9 packed_us=6969.6 2.583x
+BF16 rel_l2=1.74431e-07 K=2048 rows=8192 B=127 max_abs=4.57764e-05 base_us=29999.0 packed_us=17998.0 1.667x
+BF16 rel_l2=1.73162e-07 K=2048 rows=8192 B=510 max_abs=5.34058e-05 base_us=83998.6 packed_us=53199.1 1.579x
+PLE threads=2 reuse=0
+BF16 rel_l2=1.70028e-07 K=2048 rows=2048 B=16 max_abs=2.67029e-05 base_us=615.5 packed_us=314.2 1.959x
+BF16 rel_l2=1.68374e-07 K=2048 rows=2048 B=31 max_abs=3.43323e-05 base_us=1290.2 packed_us=690.2 1.869x
+BF16 rel_l2=1.74197e-07 K=2048 rows=2048 B=127 max_abs=3.43323e-05 base_us=5928.2 packed_us=2477.8 2.393x
+BF16 rel_l2=1.71808e-07 K=2048 rows=2048 B=510 max_abs=3.8147e-05 base_us=23296.1 packed_us=9950.0 2.341x
+BF16 rel_l2=1.73333e-07 K=2048 rows=8192 B=16 max_abs=2.28882e-05 base_us=2830.0 packed_us=1807.1 1.566x
+BF16 rel_l2=1.69838e-07 K=2048 rows=8192 B=31 max_abs=3.43323e-05 base_us=5193.1 packed_us=2962.3 1.753x
+BF16 rel_l2=1.74431e-07 K=2048 rows=8192 B=127 max_abs=4.57764e-05 base_us=21119.3 packed_us=9946.1 2.123x
+BF16 rel_l2=1.73162e-07 K=2048 rows=8192 B=510 max_abs=5.34058e-05 base_us=86073.5 packed_us=39600.2 2.174x
+PLE threads=2 reuse=1
+BF16 rel_l2=1.70028e-07 K=2048 rows=2048 B=16 max_abs=2.67029e-05 base_us=619.8 packed_us=165.4 3.746x
+BF16 rel_l2=1.68374e-07 K=2048 rows=2048 B=31 max_abs=3.43323e-05 base_us=1219.8 packed_us=605.8 2.014x
+BF16 rel_l2=1.74197e-07 K=2048 rows=2048 B=127 max_abs=3.43323e-05 base_us=5956.4 packed_us=2527.2 2.357x
+BF16 rel_l2=1.71808e-07 K=2048 rows=2048 B=510 max_abs=3.8147e-05 base_us=23267.0 packed_us=4869.5 4.778x
+BF16 rel_l2=1.73333e-07 K=2048 rows=8192 B=16 max_abs=2.28882e-05 base_us=2857.4 packed_us=1380.7 2.070x
+BF16 rel_l2=1.69838e-07 K=2048 rows=8192 B=31 max_abs=3.43323e-05 base_us=5225.5 packed_us=2975.0 1.756x
+BF16 rel_l2=1.74431e-07 K=2048 rows=8192 B=127 max_abs=4.57764e-05 base_us=19285.0 packed_us=10035.6 1.922x
+BF16 rel_l2=1.73162e-07 K=2048 rows=8192 B=510 max_abs=5.34058e-05 base_us=77857.7 packed_us=18732.5 4.156x
+PLE threads=2 reuse=1
+BF16 rel_l2=1.70028e-07 K=2048 rows=2048 B=16 max_abs=2.67029e-05 base_us=613.1 packed_us=165.7 3.701x
+BF16 rel_l2=1.68374e-07 K=2048 rows=2048 B=31 max_abs=3.43323e-05 base_us=1215.8 packed_us=608.4 1.999x
+BF16 rel_l2=1.74197e-07 K=2048 rows=2048 B=127 max_abs=3.43323e-05 base_us=5965.5 packed_us=2460.9 2.424x
+BF16 rel_l2=1.71808e-07 K=2048 rows=2048 B=510 max_abs=3.8147e-05 base_us=23360.7 packed_us=4885.0 4.782x
+BF16 rel_l2=1.73333e-07 K=2048 rows=8192 B=16 max_abs=2.28882e-05 base_us=2838.4 packed_us=1387.3 2.046x
+BF16 rel_l2=1.69838e-07 K=2048 rows=8192 B=31 max_abs=3.43323e-05 base_us=5195.4 packed_us=2981.5 1.743x
+BF16 rel_l2=1.74431e-07 K=2048 rows=8192 B=127 max_abs=4.57764e-05 base_us=19719.3 packed_us=9999.7 1.972x
+BF16 rel_l2=1.73162e-07 K=2048 rows=8192 B=510 max_abs=5.34058e-05 base_us=78623.5 packed_us=18761.0 4.191x
+PLE threads=2 reuse=0
+BF16 rel_l2=1.70028e-07 K=2048 rows=2048 B=16 max_abs=2.67029e-05 base_us=616.4 packed_us=306.8 2.009x
+BF16 rel_l2=1.68374e-07 K=2048 rows=2048 B=31 max_abs=3.43323e-05 base_us=1218.8 packed_us=602.5 2.023x
+BF16 rel_l2=1.74197e-07 K=2048 rows=2048 B=127 max_abs=3.43323e-05 base_us=5981.4 packed_us=2450.5 2.441x
+BF16 rel_l2=1.71808e-07 K=2048 rows=2048 B=510 max_abs=3.8147e-05 base_us=23397.9 packed_us=9982.2 2.344x
+BF16 rel_l2=1.73333e-07 K=2048 rows=8192 B=16 max_abs=2.28882e-05 base_us=2848.3 packed_us=1845.4 1.543x
+BF16 rel_l2=1.69838e-07 K=2048 rows=8192 B=31 max_abs=3.43323e-05 base_us=5181.0 packed_us=2990.5 1.732x
+BF16 rel_l2=1.74431e-07 K=2048 rows=8192 B=127 max_abs=4.57764e-05 base_us=21777.1 packed_us=9970.2 2.184x
+BF16 rel_l2=1.73162e-07 K=2048 rows=8192 B=510 max_abs=5.34058e-05 base_us=87988.8 packed_us=39558.3 2.224x
