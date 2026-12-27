@@ -426,7 +426,7 @@ private:
     }
     // Keep all twelve FP32 sums live across K. Some GCC versions spill the
     // arrays in project_two when unrolling the eight VNNI steps.
-    template<int B> static void project_registers(const Tile<B> *a,const Tile<B> *b,
+    template<bool fused_dot=false,bool look=false,int B> static void project_registers(const Tile<B> *a,const Tile<B> *b,
             const Input *x,int nb,float *y,int stride) {
         const auto zero=_mm512_setzero_ps();
         __m512 a0=zero,a1=zero,a2=zero,a3=zero,a4=zero,a5=zero;
@@ -437,12 +437,34 @@ private:
             __m512i da[6],db[6];
             for(int t=0;t<6;++t) da[t]=db[t]=_mm512_set1_epi32(x[t].correction);
             for(int j=0;j<8;++j) {
+                if constexpr(look) {
+                    static_assert(4%B==0);
+                    if(i+4<nb) {
+                        _mm_prefetch((const char*)a[(i+4)/B].qs[lane][j],_MM_HINT_T0);
+                        _mm_prefetch((const char*)b[(i+4)/B].qs[lane][j],_MM_HINT_T0);
+                    }
+                }
                 const auto wa=_mm512_loadu_si512(u.qs[lane][j]);
                 const auto wb=_mm512_loadu_si512(v.qs[lane][j]);
-                for(int t=0;t<6;++t) {
+                auto dot=[&](int t) {
                     const auto q=_mm512_set1_epi32(x[t].qs[j]);
+#if defined(__GNUC__) && !defined(_MSC_VER)
+                    if constexpr(fused_dot) {
+                        // Bind the broadcast to one register across both tiles.
+                        // The first destination is written before wb is read.
+                        __asm__("vpdpbusd {%4, %2, %0|%0, %2, %4}\n\t"
+                                "vpdpbusd {%4, %3, %1|%1, %3, %4}"
+                                : "+&v"(da[t]), "+v"(db[t]) : "v"(wa), "v"(wb), "v"(q));
+                        return;
+                    }
+#endif
                     da[t]=_mm512_dpbusd_epi32(da[t],wa,q);
                     db[t]=_mm512_dpbusd_epi32(db[t],wb,q);
+                };
+                if constexpr(fused_dot) {
+                    dot(0); dot(1); dot(2); dot(3); dot(4); dot(5);
+                } else {
+                    for(int t=0;t<6;++t) dot(t);
                 }
             }
             const auto fa=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)u.d[lane]));
@@ -739,6 +761,7 @@ private:
 #if QROX_VNNI
         static const int prefill_dual=[] {
             const char *v=std::getenv("QROX_Q8_PREFILL_DUAL");
+            if(v && !std::strcmp(v,"dotpair")) return 7;
             if(v && !std::strcmp(v,"quad256")) return 6;
             if(v && !std::strcmp(v,"quad")) return 5;
             if(v && !std::strcmp(v,"registers")) return 4;
@@ -746,9 +769,10 @@ private:
             if(v && !std::strcmp(v,"packed")) return 2;
             return int(v && !std::strcmp(v,"1"));
         }();
-        static const bool six=[] {
+        static const int six=[] {
             const char *v=std::getenv("QROX_Q8_SIX_DUAL");
-            return v && !strcmp(v,"1");
+            if(v && !strcmp(v,"dotpair")) return 2;
+            return int(v && !strcmp(v,"1"));
         }();
         const bool use_dual=!small && ((prefill_dual && n>=16) || (six && n==6 && tiles>=2*nth))
                 && !panels && !packed_cols && width==8 && tiles%2==0;
@@ -944,7 +968,9 @@ private:
                     const auto *a=weights+r*count;
                     auto *y=(float*)op->data+size_t(col)*rows+16*r;
                     // Prefetch helps six concurrent columns but slows long prompts.
-                    if(n==6) project_two<6,true,false,4>(a,a+count,q+col*nb,nb,y,y+16,rows);
+                    if(n==6 && six==2) project_registers<true,true>(a,a+count,q+col*nb,nb,y,rows);
+                    else if(n==6) project_two<6,true,false,4>(a,a+count,q+col*nb,nb,y,y+16,rows);
+                    else if(prefill_dual==7) project_registers<true>(a,a+count,q+col*nb,nb,y,rows);
                     else if(prefill_dual>=4) project_registers(a,a+count,q+col*nb,nb,y,rows);
                     else if(packed6) project_two<6,true>(a,a+count,q+col*nb,nb,y,y+16,rows);
                     else project_two<6>(a,a+count,q+col*nb,nb,y,y+16,rows);

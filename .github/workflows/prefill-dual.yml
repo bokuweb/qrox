@@ -2,6 +2,10 @@ name: Q8 two-tile prefill
 on:
   workflow_dispatch:
     inputs:
+      dotpair:
+        description: Compare paired VNNI instructions on six columns and prefill
+        type: boolean
+        default: false
       look:
         description: Test six-column dual tiles and weight prefetch
         type: boolean
@@ -57,6 +61,32 @@ jobs:
           fi
           ./build.sh --verify-only
           export QROX_Q8=1
+          if [[ "${{ inputs.dotpair }}" == true ]]; then
+            python3 profile_prefill_asm.py --march native
+            for pair in 0 1; do
+              for mode in ref dotpair; do
+                if [[ $mode == ref ]]; then six=1; long=registers; else six=dotpair; long=dotpair; fi
+                QROX_Q8_PAIR=$pair QROX_Q8_SIX_DUAL=$six QROX_Q8_PREFILL_DUAL=$long \
+                  QROX_DUMP_DENSE="$RUNNER_TEMP/$mode" QROX_Q8_EDGES=1 build/dense 2 1 >/dev/null
+              done
+              cmp "$RUNNER_TEMP/ref" "$RUNNER_TEMP/dotpair"
+              echo "Matched pair=$pair"
+            done
+            export QROX_CONTIGUOUS=1 QROX_STREAM=1
+            for mode in ref dotpair dotpair ref; do
+              if [[ $mode == ref ]]; then six=1; long=registers; else six=dotpair; long=dotpair; fi
+              echo "Dotpair=$mode"
+              QROX_Q8_SIX_DUAL=$six QROX_DECODE_ONLY=1 QROX_STREAM_DUMP="$RUNNER_TEMP/six-$mode" build/dense 2 9
+              QROX_Q8_PREFILL_DUAL=$long QROX_PREFILL_ONLY=1 QROX_STREAM_DUMP="$RUNNER_TEMP/long-$mode" build/dense 2 5
+              if [[ $mode == dotpair ]]; then
+                for kind in six long; do
+                  cmp "$RUNNER_TEMP/$kind-ref" "$RUNNER_TEMP/$kind-dotpair"
+                  echo "Matched $kind bytes=$(stat -c %s "$RUNNER_TEMP/$kind-ref")"
+                done
+              fi
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.look }}" == true ]]; then
             export QROX_CONTIGUOUS=1
             for pair in 0 1; do

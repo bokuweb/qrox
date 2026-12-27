@@ -34,7 +34,13 @@ def main():
                  "project_two<6,true>(a,b,x,nb,y,y+16,stride)"),
                 ("quad", "template<int B> static void project_quad",
                  f"project_quad(a,nb/{pair},x,nb,y,stride)"),
-                ("registers", "template<int B> static void project_registers",
+                ("dotpair", "template<bool fused_dot=false,bool look=false,int B> static void project_registers",
+                 "project_registers<true>(a,b,x,nb,y,stride)"),
+                ("six-base", "template<int N,bool packed=false,bool resume=false",
+                 "project_two<6,true,false,4>(a,b,x,nb,y,y+16,stride)"),
+                ("six-dotpair", "template<bool fused_dot=false,bool look=false,int B> static void project_registers",
+                 "project_registers<true,true>(a,b,x,nb,y,stride)"),
+                ("registers", "template<bool fused_dot=false,bool look=false,int B> static void project_registers",
                  "project_registers(a,b,x,nb,y,stride)"),
             ):
                 wrapper = (f'extern "C" void check(Tile<{pair}>*a,Tile<{pair}>*b,Input*x,int nb,'
