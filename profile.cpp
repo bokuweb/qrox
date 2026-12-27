@@ -98,7 +98,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
             const char *value=getenv(key);
             return value && std::string(value)=="1";
         };
-        const bool strict=enabled("QROX_COMPARE_SIX") || enabled("QROX_COMPARE_MINS") || enabled("QROX_COMPARE_ALIGN");
+        const bool strict=enabled("QROX_COMPARE_SHARED6") || enabled("QROX_COMPARE_SIX") || enabled("QROX_COMPARE_MINS") || enabled("QROX_COMPARE_ALIGN");
         float max_error=0;
         uint64_t hash=1469598103934665603ULL;
         for (int i=b>=128?-2:-8; i<iterations; ++i) {

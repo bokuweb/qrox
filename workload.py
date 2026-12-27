@@ -140,7 +140,7 @@ EPYC_HINT = {"epyc4-hint48": "all4", "epyc6-hint48": "pack6"}
 EPYC_REGISTERS = {prefix + suffix: base for prefix in ("registers", "dotpair", "sixpair")
                   for suffix, base in (("4", "all4"), ("6", "pack6"))}
 HINT_MODES = {"hint48", "hint16", *EPYC_HINT}
-EPYC_MODES = {**EPYC_HINT, **EPYC_REGISTERS, **EPYC_MTP, **SCREEN_MODES, "krange4": "all4", "krange6": "pack6", "align4": "all4", "epyc4": "all4", "epyc6": "pack6",
+EPYC_MODES = {"shared4": "all4", "shared6": "pack6", **EPYC_HINT, **EPYC_REGISTERS, **EPYC_MTP, **SCREEN_MODES, "krange4": "all4", "krange6": "pack6", "align4": "all4", "epyc4": "all4", "epyc6": "pack6",
               "hot4": "all4", "hot6": "pack6", "wide4": "all4", "wide6": "pack6",
               "sparse4": "all4", "sparse6": "pack6",
               "cluster4": "all4", "cluster6": "pack6",
@@ -178,6 +178,8 @@ def kernel_options(args, mode):
             options["QROX_SHARE_SIX"] = "1"
         if mode in EPYC_HINT or mode in EPYC_REGISTERS:
             options.update(QROX_SHARE_SIX="1", QROX_Q8_PREFILL_DUAL="registers")
+        if mode in ("shared4", "shared6"):
+            options["QROX_Q6_SHARED"] = "1"
         if mode.startswith("dotpair"):
             options["QROX_Q8_PREFILL_DUAL"] = "dotpair"
         if mode.startswith("sixpair"):
@@ -541,6 +543,7 @@ def measure(args, mode, jobs, log):
                     verify_dot=mode!="base" and env.get("QROX_VERIFY_DOT")=="1",
                     reuse_rows=env.get("QROX_REUSE_ROWS","0"),
                     direct_decode=env.get("QROX_DIRECT_DECODE")=="1",
+                    q6_shared=env.get("QROX_Q6_SHARED")=="1",
                     q6_factors=env.get("QROX_Q6_FACTORS")=="1",
                     iq_prebias_requested=bool(packediq) and env.get("QROX_IQ_PREBIAS")=="1",
                     iq_pair_requested=bool(packediq) and env.get("QROX_IQ_PREBIAS")=="1" and env.get("QROX_IQ_PAIR")=="1",

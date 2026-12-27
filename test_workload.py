@@ -379,6 +379,14 @@ class Rankings(unittest.TestCase):
         result = report([long("base", 40), dict(long("qrox", 10), prompt_q4=True)])
         self.assertIn("uses Q4 prompt projections. Excluded", result)
 
+    def test_shared_q6_changes_only_scale_reuse(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for bits in ("4", "6"):
+            ref = kernel_options(args, "epyc" + bits)
+            self.assertEqual(ref["QROX_Q6_FACTORS"], "1")
+            self.assertEqual(kernel_options(args, "shared" + bits), {**ref, "QROX_Q6_SHARED": "1"})
+            self.assertEqual(drafting("shared" + bits), ([], []))
+
     def test_dotpair_changes_only_selected_projection(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         for bits in ("4", "6"):
