@@ -1975,7 +1975,7 @@ QROX_Q8=test-output QROX_GREEDY_HEAD=half build/head 4 128 "$shard" "$offset" "$
 
 ### MTP の候補を生成位置ごとに調べる
 
-`--mtp-survey` は単独の貪欲生成で、各位置から最大4候補を計算し、本体へ渡す前に破棄する。これにより通常の投機実行で飛ばす位置も記録できる。調査時の tok/s は速度比較に使わない。ログには生のトークン ID が含まれる。
+`--mtp-survey` は単独の貪欲生成で、各位置から最大4候補（mtp4）または7候補（mtp7）を計算し、本体へ渡す前に破棄する。これにより通常の投機実行で飛ばす位置も記録できる。調査時の tok/s は速度比較に使わない。ログには生のトークン ID が含まれる。
 
 ```sh
 QROX_VERIFY_DOT=1 QROX_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1 QROX_MTP_VOCAB=ctxja \
@@ -1984,7 +1984,7 @@ python3 workload.py "$model" profiles/m1-qwen4/code.json --threads 4 --ctx 1024 
   --out build/survey-code
 ```
 
-`results.jsonl` の `survey.policies` は閾値ごとのシミュレーション。各位置で候補が先頭から連続して当たった長さに本体の1トークンを加えて進む。幅1〜5の回数が `widths`、採用されなかった分も含めた候補の計算回数が `attempts`。候補が位置だけで決まると仮定し、検証時の数値差やキャッシュ状態による変動は含めていない。`ideal_rounds` は正解を先に知っていて、次の位置でより長く一致するなら途中で打ち切ることも許した場合の最少呼び出し回数。生成末尾から動的計画法で求める。
+`results.jsonl` の `survey.policies` は閾値ごとのシミュレーション。各位置で候補が先頭から連続して当たった長さに本体の1トークンを加えて進む。幅1〜5または1〜8の回数が `widths`、採用されなかった分も含めた候補の計算回数が `attempts`。候補が位置だけで決まると仮定し、検証時の数値差やキャッシュ状態による変動は含めていない。`ideal_rounds` は正解を先に知っていて、次の位置でより長く一致するなら途中で打ち切ることも許した場合の最少呼び出し回数。生成末尾から動的計画法で求める。
 
 [UD-Q4_K_M の実測候補と再生結果](profiles/m1-qwen4/survey.jsonl) は M1 Pro、4スレッド、ctxja で各128トークン。3件とも通常生成と ID 列の SHA-256 が一致。先頭1トークンは入力処理から得る。旧設定と試行設定は順に初回下限・2回目以降の下限・累積確率で 0.8/0.95/0.95 と 0.7/0.98/0.98。
 
@@ -3186,3 +3186,37 @@ python3 mtp_profile.py build/suffix-rust/mtp7-0-1.log --generated 128 --timing
 | Python | 有 | 2 / 6 | 119 | 63 | 142 | 9.78 |
 
 Rust の候補モデル処理は 655 → 533 ms で、生成全体の差 2336 ms の一部しか説明できない。Python では本体呼び出しが増加した。メモリ負荷の変動もあるため、安定した高速化は確認できていない。
+
+### 実測した候補の順位から検証回数を見積もる
+
+[UD-Q4_K_M の調査結果](profiles/m1-qwen4/survey-seven.jsonl)。M1 Pro、6スレッドで各128トークンを生成し、全3件で通常生成と出力トークン列のハッシュが一致。初回は入力処理で生成するので、残りは逐次生成で127回。各位置で候補を何個採用できるか事前に分かると仮定し、本体の最少呼び出し回数を計算した。
+
+| 入力 | 1候補 | 2候補 | 4候補 | 7候補 | 7候補で最初の不一致だけ上位4件から選択 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rust | 73 | 57 | 46 | 42 | 36 |
+| Python | 77 | 66 | 56 | 53 | 48 |
+| 日本語 | 79 | 72 | 64 | 63 | 52 |
+
+最後の列は分岐の試算。候補を変更した位置で打ち切り、その先の一致は数えない。実際に分岐を実行する機能は含まない。日本語の[順位](profiles/m1-qwen4/cpu-ranks.json)を既存の同じ入力の Expert 選択記録に当てはめると、候補生成と棄却のコストをゼロと置いた論理読み出し量の削減倍率は先頭候補のみで1.873倍、上位4件で2.206倍。実効速度には換算できない。
+
+```sh
+python3 smoke_cases.py >build/key-source.json
+QROX_VERIFY_DOT=1 QROX_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1 QROX_MTP_VOCAB=ctxja \
+python3 workload.py "$model" build/key-source.json --threads 6 --ctx 1024 --single-only \
+  --limit 128 --low-memory --modes mtp7 --mtp-kv-only --mtp-survey --runs 1 --out build/survey7
+python3 decode_routes.py profiles/m1-qwen4/single.routes /path/to/UD-Q4_K_M/*.gguf \
+  --ranks profiles/m1-qwen4/cpu-ranks.json
+```
+
+コードでは ctxcode と code.json、python-code.json を使用。`survey.ranks` は各開始位置での確率と正解順位の組。順位0は記録範囲外。`--ranks` は順位のみの二次元配列を受け取る。出力系列が一致する記録を組み合わせること。
+
+[同じ入力で閾値を調整して投機生成を実行した結果](profiles/m1-qwen4/mtp-cut7.jsonl)。履歴補完実験のコマンドから `--mtp-suffix` を外し、初回・以降・累積の閾値を対照 0.8/0.95/0.95、試行 0.85/0.90/0.97 に設定。各1回、実行順に記載。
+
+| 入力 | 設定 | 候補呼び出し | 本体呼び出し | 本体処理行 | tok/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Rust | 対照 | 147 | 58 | 161 | 8.24 |
+| Rust | 試行 | 128 | 57 | 153 | 11.24 |
+| Python | 試行 | 122 | 62 | 136 | 11.28 |
+| Python | 対照 | 125 | 61 | 139 | 12.15 |
+
+全条件で通常生成と出力ハッシュが一致し、呼び出し回数と処理行数もシミュレーション通り。Rust の候補計算時間は 759 → 500 ms で、生成全体の短縮 4110 ms の一部しか説明できない。Python は遅くなり、調整に使った入力のみでの結果なので、既定値は維持した。

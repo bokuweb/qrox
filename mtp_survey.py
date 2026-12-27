@@ -1,7 +1,7 @@
 """Replay greedy MTP cutoffs on all positions of a single target completion."""
 
 
-def survey(lines, prompt, tokens):
+def survey(lines, prompt, tokens, depth_limit=4):
     # Reserve a final target token after the last speculative token.
     rows = [[] for _ in range(len(tokens) - 2)]
     for line in lines:
@@ -10,17 +10,17 @@ def survey(lines, prompt, tokens):
         _, seq, pos, depth, token, prob, second = line.split()
         i, d, p = int(pos) - prompt, int(depth), float(prob)
         if (seq != '0' or not 0 <= i < len(rows) or d != len(rows[i]) + 1
-                or d > min(4, len(rows) - i) or not 0 <= float(second) <= p <= 1):
+                or d > min(depth_limit, len(rows) - i) or not 0 <= float(second) <= p <= 1):
             raise ValueError("invalid survey position or probability")
         rows[i].append((p, int(token) == tokens[i + d]))
-    if not rows or any(len(row) != min(4, len(rows)-i) for i, row in enumerate(rows)):
-        raise ValueError("incomplete survey, use a fixed-length mtp4 completion")
+    if not rows or any(len(row) != min(depth_limit, len(rows)-i) for i, row in enumerate(rows)):
+        raise ValueError("incomplete survey, use a fixed-length MTP completion")
     return rows
 
 
 def replay(rows, first, later, prefix):
     i = offered = attempts = rounds = 0
-    widths = [0] * 5
+    widths = [0] * (1 + max(4, len(rows[0])))
     while i <= len(rows):
         rounds += 1
         if i == len(rows):
@@ -59,11 +59,51 @@ def ideal_rounds(rows):
     return best[0]
 
 
-def summary(lines, prompt, tokens):
-    rows = survey(lines, prompt, tokens)
-    return dict(ideal_rounds=ideal_rounds(rows), serial_rounds=len(rows)+1,
+def branch_bound(ranks, k):
+    """Allow one alternative leaf at the first miss. No descendants on that branch."""
+    if not 1 <= k <= 4:
+        raise ValueError("rank outside recorded range")
+    rows = []
+    for row in ranks:
+        path = []
+        for p, rank in row:
+            path.append((p, 1 <= rank <= k))
+            if rank != 1:
+                break
+        rows.append(path)
+    return ideal_rounds(rows)
+
+
+def summary(lines, prompt, tokens, depth_limit=4):
+    events = [line for line in lines if line.startswith(("QROX_MTP_CAND ", "QROX_MTP_ALT "))]
+    rows = survey(events, prompt, tokens, depth_limit)
+    alternatives = {}
+    for line in events:
+        if not line.startswith("QROX_MTP_ALT "):
+            continue
+        _, seq, pos, depth, *ids = line.split()
+        i, d = int(pos)-prompt, int(depth)
+        if (seq != "0" or not 0 <= i < len(rows) or not 1 <= d <= len(rows[i])
+                or (i,d) in alternatives or len(ids) != 3):
+            raise ValueError("invalid alternative")
+        alternatives[i,d] = list(map(int, ids))
+    if alternatives and len(alternatives) != sum(map(len, rows)):
+        raise ValueError("partial alternative trace")
+    ranks = []
+    for i, row in enumerate(rows):
+        ranks.append([])
+        for d, (p, hit) in enumerate(row, 1):
+            ids = alternatives.get((i,d), [])
+            rank = 1 if hit else ids.index(tokens[i+d])+2 if tokens[i+d] in ids else 0
+            ranks[-1].append((p, rank))
+    top_k = 4 if alternatives else 1
+    depths = {d: ideal_rounds([row[:d] for row in rows])
+              for d in sorted({1, 2, 4, depth_limit}) if d <= depth_limit}
+    return dict(ranks=ranks, top_k=top_k, ideal_rounds=depths[depth_limit],
+                depth_bounds=depths, serial_rounds=len(rows)+1,
+                branch_bounds=[branch_bound(ranks, k) for k in range(1, top_k + 1)],
                 policies=[dict(first=first, later=later, prefix=prefix,
                                **replay(rows, first, later, prefix))
-                          for first in (.6, .7, .8, .9, .95)
+                          for first in (.6, .7, .8, .85, .9, .95)
                           for later in (.8, .9, .95, .98, .99)
-                          for prefix in (.9, .95, .98, .99) if later >= first])
+                          for prefix in (.9, .95, .97, .98, .99) if later >= first])

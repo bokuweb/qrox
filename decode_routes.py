@@ -53,10 +53,31 @@ def traffic(trace, width, dense, expert):
     return dense/width + unique/(windows*width)
 
 
-def oracle_costs(trace, width, dense, expert, draft_bytes=0):
+def survey_widths(ranks, k):
+    """Include one target token and stop at the first non-greedy choice."""
+    if not 1 <= k <= 4 or not ranks:
+        raise ValueError("Expected candidate ranks and top k in 1..4")
+    widths = []
+    for i, row in enumerate(ranks):
+        if not 1 <= len(row) <= len(ranks)-i or any(r not in range(5) for r in row):
+            raise ValueError("Invalid survey ranks")
+        width = 1
+        for rank in row:
+            width += 1 <= rank <= k
+            if rank != 1:
+                break
+        widths.append(width)
+    return widths + [1]
+
+
+def oracle_costs(trace, width, dense, expert, draft_bytes=0, limits=None):
     """Minimum logical bytes by round count, with perfect foresight and no rejects."""
     if not trace or width < 1 or draft_bytes < 0 or any(len(row) != len(expert) for row in trace):
         raise ValueError("Expected nonempty trace, matching layer sizes and positive width")
+    if limits is None:
+        limits = [width] * len(trace)
+    if len(limits) != len(trace) or min(limits) < 1:
+        raise ValueError("Expected a positive width for every step")
     # dp[end][rounds] includes all accepted tokens before end. Extend each
     # partition by one pass and incrementally union the chosen expert IDs.
     dp = [{} for _ in range(len(trace) + 1)]
@@ -64,7 +85,7 @@ def oracle_costs(trace, width, dense, expert, draft_bytes=0):
     for start, row in enumerate(trace):
         seen = [set() for _ in row]
         cost = dense
-        for pos in range(start, min(len(trace), start + width)):
+        for pos in range(start, min(len(trace), start + min(width, limits[start]))):
             if pos > start:
                 cost += draft_bytes
             for ids, used, size in zip(trace[pos], seen, expert):
@@ -84,6 +105,7 @@ if __name__ == "__main__":
     parser.add_argument("shards", type=Path, nargs="+")
     parser.add_argument("--from-log", type=Path)
     parser.add_argument("--oracle", action="store_true", help="Ideal verification partitions for 4x less traffic")
+    parser.add_argument("--ranks", type=Path, help="JSON array of rank lists for the same completion")
     args = parser.parse_args()
     raw = extract(args.from_log.read_bytes()) if args.from_log else args.fixture.read_bytes()
     trace = steps(raw)
@@ -109,3 +131,11 @@ if __name__ == "__main__":
                 accepted = len(trace)-max(feasible) if feasible else None
                 print(f"oracle={mode} width={width} draft_bytes={draft} "
                       f"best_ratio={baseline/min(costs.values()):.3f} min_accepted={accepted}")
+
+    if args.ranks:
+        import json
+        ranks = json.loads(args.ranks.read_text())
+        for k in range(1, 5):
+            limits = survey_widths(ranks, k)
+            costs = oracle_costs(trace, max(limits), dense, expert, limits=limits)
+            print(f"top={k} min_calls={min(costs)} free_draft_ratio={costs[len(trace)]/min(costs.values()):.3f}")

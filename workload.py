@@ -859,7 +859,7 @@ def main():
     p.add_argument("--mtp-later-min", type=float,
                    help="Additional probability floor for second and later greedy MTP tokens")
     p.add_argument("--mtp-survey", action="store_true",
-                   help="Profile all mtp4 positions without submitting drafts. Logs contain token IDs")
+                   help="Profile all mtp4 or mtp7 positions without submitting drafts. Logs contain token IDs")
     p.add_argument("--mtp-calibrate", action="store_true",
                    help="Log raw candidate IDs locally and summarize greedy MTP hits by confidence")
     p.add_argument("--mtp-min", type=float, default=None,
@@ -887,9 +887,9 @@ def main():
     if args.decode_mass < 100 and any(drafting(m)[0] for m in args.modes):
         p.error("--decode-mass below 100 requires non-speculative modes")
     if args.mtp_survey:
-        if (not args.single_only or args.modes != ["mtp4"] or args.mtp_calibrate
+        if (not args.single_only or args.modes not in (["mtp4"], ["mtp7"]) or args.mtp_calibrate
                 or any(x is not None for x in (args.mtp_min, args.mtp_later_min, args.mtp_deep_min, args.mtp_prefix))):
-            p.error("--mtp-survey requires --single-only --modes mtp4 without calibration or cutoffs")
+            p.error("--mtp-survey requires --single-only --modes mtp4 or mtp7 without calibration or cutoffs")
         args.mtp_min = 0.0
     if args.mtp_deep_min is not None and not 0 < args.mtp_deep_min <= 1:
         p.error("--mtp-deep-min must be in (0,1]")
@@ -980,7 +980,7 @@ def main():
                     if args.mtp_survey:
                         from mtp_survey import summary
                         with Path(log.name).open(errors="replace") as trace:
-                            row["survey"] = summary(trace, row["input_tokens"], row["timings"][0]["_ids"])
+                            row["survey"] = summary(trace, row["input_tokens"], row["timings"][0]["_ids"], int(mode[-1]))
                     if args.mtp_calibrate and mode != "base":
                         from mtp_calibration import calibration
                         with Path(log.name).open(errors="replace") as trace:

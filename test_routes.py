@@ -83,6 +83,12 @@ class DecodeRouteTest(unittest.TestCase):
         self.assertEqual(oracle_costs(trace, 2, 100, [10], 5), {2: 225, 3: 330})
         self.assertEqual(oracle_costs(trace, 3, 100, [10], 5)[1], 130)
         self.assertEqual(oracle_costs(trace, 1, 100, [10]), {3: 330})
+        from decode_routes import survey_widths
+        self.assertEqual(survey_widths([[2, 1], [0]], 2), [2, 1, 1])
+        limits = survey_widths([[2, 1], [0]], 1)
+        self.assertEqual(oracle_costs(trace, 3, 100, [10], limits=limits), {3: 330})
+        with self.assertRaises(ValueError):
+            oracle_costs(trace, 3, 100, [10], limits=[1])
         for rows, width in (([], 1), (trace, 0), ([[{1}, {2}]], 1)):
             with self.assertRaises(ValueError):
                 oracle_costs(rows, width, 100, [10])
