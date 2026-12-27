@@ -1,11 +1,43 @@
 #pragma once
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#elif defined(__linux__)
+#include <sys/resource.h>
+#endif
+
+struct qrox_io {
+    uint64_t faults, reads;
+    bool valid;
+};
+static struct qrox_io qrox_io_snapshot(void) {
+#if defined(__APPLE__)
+    struct rusage_info_v2 r;
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *)&r)==0)
+        return (struct qrox_io){r.ri_pageins, r.ri_diskio_bytesread, true};
+#elif defined(__linux__)
+    struct rusage r;
+    if (getrusage(RUSAGE_SELF, &r)==0)
+        return (struct qrox_io){(uint64_t)r.ru_majflt, (uint64_t)r.ru_inblock, true};
+#endif
+    return (struct qrox_io){0};
+}
+
 // One summary per graph, written after the last barrier by worker zero.
 enum { QROX_WIDTHS=7, QROX_DENSE_START=GGML_OP_COUNT+3, QROX_MM_START=QROX_DENSE_START+QROX_WIDTHS*6, QROX_EXPERT_START=QROX_MM_START+16, QROX_GROUPS=QROX_EXPERT_START+3*GGML_TYPE_COUNT };
 struct qrox_stats {
+    struct qrox_io io;
+    int advised, failed;
     int64_t us[QROX_GROUPS];
     int calls[QROX_GROUPS];
     const struct ggml_tensor *weights[16];
 };
+static void qrox_trace_init(struct qrox_stats *stats) {
+    memset(stats,0,sizeof(*stats));
+    const char *io=getenv("QROX_TRACE_IO");
+    if(io && !strcmp(io,"1")) stats->io=qrox_io_snapshot();
+}
 static int qrox_expert_key(const struct ggml_tensor *node, int fused, bool types) {
     const int kind = fused ? 0 : node->src[0]->ne[0]==512 ? 2 : 1;
     return types ? QROX_EXPERT_START+3*node->src[0]->type+kind : GGML_OP_COUNT+kind;
@@ -34,7 +66,20 @@ static void qrox_report(const struct qrox_stats *stats) {
     const char *groups[]={"FUSED_SWIGLU","EXPERT_GATE_UP","EXPERT_DOWN"};
     const char *dense[]={"OUTPUT","QKV_GATE","OUT_PROJ","HC","SMALL","OTHER"};
     const char *batch[]={"B1","B2","B3","B4","B5","B6","B7_PLUS"};
+    const struct qrox_io before=stats->io;
+    const struct qrox_io after=before.valid ? qrox_io_snapshot() : before;
     fprintf(stderr,"QROX_GRAPH_BEGIN\n");
+    if(stats->advised) fprintf(stderr,"QROX_READAHEAD %d %d\n",stats->advised,stats->failed);
+    if(after.valid && after.faults>=before.faults && after.reads>=before.reads) {
+#if defined(__APPLE__)
+        const char *units="pageins bytes";
+#else
+        const char *units="majflt inblock";
+#endif
+        fprintf(stderr,"QROX_IO %s %llu %llu\n",units,
+                (unsigned long long)(after.faults-before.faults),
+                (unsigned long long)(after.reads-before.reads));
+    }
     for(int i=0;i<QROX_GROUPS;++i) if(stats->calls[i]) {
         if(i>=QROX_EXPERT_START) {
             const int j=i-QROX_EXPERT_START;
@@ -55,4 +100,41 @@ static void qrox_report(const struct qrox_stats *stats) {
         }
     }
     fprintf(stderr,"QROX_GRAPH_END\n");
+}
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+static bool qrox_readahead_enabled(void) {
+    const char *v=getenv("QROX_READAHEAD");
+    return v && !strcmp(v,"1");
+}
+
+// Large prompts route to most experts. Advise only complete interior pages.
+static void qrox_read_next(const struct ggml_cgraph *g, int index, struct qrox_stats *stats) {
+#if defined(__APPLE__) || defined(__linux__)
+    for (int i=index+1;i<g->n_nodes;i++) {
+        const struct ggml_tensor *n=g->nodes[i];
+        if (n->op!=GGML_OP_MUL_MAT_ID || n->src[2]->ne[1]<128) continue;
+        const struct ggml_tensor *w=n->src[0];
+        if (!w->data || !w->buffer || !ggml_is_contiguous(w) ||
+            strcmp(ggml_backend_buffer_name(w->buffer),"CPU_Mapped")!=0 ||
+            w->ne[2]!=256 || !((w->ne[0]==2048 && w->ne[1]==512) ||
+                              (w->ne[0]==512 && w->ne[1]==2048))) return;
+        const long page=sysconf(_SC_PAGESIZE);
+        if (page<=0) return;
+        const uintptr_t p=(uintptr_t)w->data;
+        const uintptr_t begin=(p+page-1)/page*page, end=(p+ggml_nbytes(w))/page*page;
+        if (begin>=end) return;
+        int rc=madvise((void *)begin,end-begin,MADV_WILLNEED);
+        if (stats) {
+            stats->advised++;
+            stats->failed+=rc!=0;
+        }
+        return;
+    }
+#else
+    (void)g; (void)index; (void)stats;
+#endif
 }

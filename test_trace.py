@@ -2,7 +2,7 @@ import contextlib
 import io
 import unittest
 
-from trace import six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
+from trace import io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
 
 
 def graph(width="1", us=8):
@@ -13,6 +13,20 @@ def graph(width="1", us=8):
 
 
 class TraceTests(unittest.TestCase):
+    def test_io_profile(self):
+        mac = graph("7_PLUS")
+        mac.insert(1, "QROX_IO pageins bytes 3 8192")
+        linux = graph()
+        linux.insert(1, "QROX_IO majflt inblock 1 2")
+        self.assertEqual(io_profile(iter(mac)), (("pageins", "bytes"), [(0, "B7+", 22, 3, 8192, 0, 0)]))
+        self.assertEqual(io_profile(linux * 2)[1][-1], (1, "other", 22, 1, 2, 0, 0))
+        advised = mac[:1] + ["QROX_READAHEAD 119 3"] + mac[1:]
+        self.assertEqual(io_profile(advised + mac)[1][0][-2:], (119, 3))
+        for bad in ([], graph(), mac + linux, mac[:1] + ["QROX_READAHEAD 1 2"] + mac[1:], mac[:-1], mac + [mac[1]], mac[:2] + mac[1:],
+                    mac[:1] + ["QROX_IO pageins bytes -1 0"] + mac[2:]):
+            with self.assertRaises(ValueError):
+                io_profile(bad)
+
     def test_six_launch(self):
         lines = [f"{stamp} I slot launch_slot_: id  {i} | task 0 | processing task, is_child = 0"
                  for i, stamp in enumerate(["0.59.999.990"] + [f"1.00.000.00{i}" for i in range(5)])]

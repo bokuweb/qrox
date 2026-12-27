@@ -88,6 +88,48 @@ def dense_counts(graph):
     return counts
 
 
+def io_profile(lines):
+    lines = list(lines)
+    graphs = split_graphs(lines)
+    units = None
+    rows = []
+    active = False
+    for line in lines:
+        if line.rstrip() == "QROX_GRAPH_BEGIN":
+            active = True
+            sample = advice = None
+        elif line.startswith("QROX_READAHEAD "):
+            if not active or advice is not None:
+                raise ValueError("Unexpected readahead record")
+            _, calls, errors = line.split()
+            advice = int(calls), int(errors)
+            if not 0 <= advice[1] <= advice[0]:
+                raise ValueError("Invalid readahead counters")
+        elif line.startswith("QROX_IO "):
+            if not active or sample is not None:
+                raise ValueError("Unexpected I/O record")
+            _, faults, reads, f, r = line.split()
+            pair = faults, reads
+            if pair not in (("pageins", "bytes"), ("majflt", "inblock")) or (units and units != pair):
+                raise ValueError("Invalid or inconsistent I/O units")
+            units = pair
+            sample = int(f), int(r)
+            if min(sample) < 0:
+                raise ValueError("Negative I/O counter")
+        elif line.rstrip() == "QROX_GRAPH_END":
+            if sample is None:
+                raise ValueError("Missing I/O record")
+            active = False
+            graph = graphs[len(rows)]
+            n = dense_counts(graph)["Q8_QKV_GATE_B7_PLUS"]
+            if n not in (0, 30):
+                raise ValueError("Incomplete Qwen4 prompt graph")
+            rows.append((len(rows), "B7+" if n else "other", sum(t for _, _, t in graph), *sample, *(advice or (0, 0))))
+    if not rows or len(rows) != len(graphs):
+        raise ValueError("Expected marked graphs with QROX_TRACE_IO=1")
+    return units, rows
+
+
 def prompt_graphs(lines):
     """B>6 excludes ordinary decode for runs with at most six slots and no speculation."""
     graphs = []
@@ -162,6 +204,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*")
     phase = parser.add_mutually_exclusive_group()
+    phase.add_argument("--io", action="store_true", help="per-graph process I/O counters and traced operation time")
     phase.add_argument("--six-launch", action="store_true", help="time between the first and last slot launch")
     phase.add_argument("--ffn-change", action="store_true", help="rank prompt layers by relative FFN residual change")
     phase.add_argument("--prompt-batches", action="store_true",
@@ -169,7 +212,17 @@ if __name__ == "__main__":
     phase.add_argument("--decode-steps", type=int, help="single Qwen4 request, generated tokens minus one")
     args = parser.parse_args()
     with fileinput.input(files=args.files or ["-"]) as lines:
-        if args.six_launch:
+        if args.io:
+            if len(args.files) > 1:
+                parser.error("use one log per I/O analysis")
+            try:
+                units, rows = io_profile(lines)
+            except ValueError as e:
+                parser.error(str(e))
+            print("graph batch op_us", *units, "advised failed")
+            for row in rows:
+                print(*row)
+        elif args.six_launch:
             if len(args.files) > 1:
                 parser.error("use one log per launch analysis")
             try:

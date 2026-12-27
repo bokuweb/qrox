@@ -819,3 +819,27 @@ QROX_TRACE=types python3 workload.py "$model" build/synthetic.json --threads 6 -
 QROX_TRACE=types python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 2048 --limit 128 --six-only --low-memory --modes qrox --runs 1 --ple-reuse --prompt-experts 6 --joint-six --no-checkpoints --out build/joint-nc
 python3 trace.py --six-launch build/joint-nc/qrox-0-6.log
 ```
+
+### プロセス単位の読み込みと入力バッチ上限
+
+M1 Pro 32 GiB、実モデル UD-Q4_K_M、合成台帳 6 件。上の一括投入、チェックポイント無効、PLE 再利用、入力時の近似ルーティング 6 Expert。入力 5041、出力 297 トークン。全 4 回とも 30/30 正解で、8 Expert の比較用出力と 6 件の全文ハッシュが一致した。[実行別の結果](io.jsonl) と [グラフ別のカウンタ](io-graphs.txt) を参照。入力を含むグラフは B7+ とし、サーバー起動時のグラフ 0 を除外。GB は十進。
+
+| 実行順 | 上限 | 先読み呼び出し | 入力中の読み込み GB | 入力中の Expert 秒 | 入力中の PLE 投影 秒 | 入力グラフ 秒 | 6 件完了 秒 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| io-control | 512 | 0 | 12.53 | 48.36 | 7.47 | 114.74 | 131.68 |
+| io-read | 512 | 0 | 12.06 | 45.21 | 7.27 | 106.81 | 121.25 |
+| io-mapped | 512 | 1160 | 132.30 | 143.51 | 7.41 | 216.06 | 228.69 |
+| io-1024 | 1024 | 0 | 12.82 | 45.84 | 5.97 | 107.58 | 119.52 |
+
+io-read は試作時のバッファ型判定で CPU_Mapped が対象外になり、先読みが一度も発行されなかった。修正した io-mapped では失敗 0 件でも読み込みが急増。先読みは既定で無効。バッチ上限を倍にすると PLE の投影は短くなったが、入力時間の差は対照 2 回のばらつきより小さい。OS キャッシュ状態は固定していない。AMD の速度や、利用者の実際の長文 6 件の処理時間は推定できない。
+
+```sh
+for cfg in 512:0 512:1 1024:0; do
+  out="build/io-${cfg%:*}-${cfg#*:}"
+  QROX_READAHEAD="${cfg#*:}" python3 workload.py "$model" build/synthetic.json \
+    --threads 6 --ctx 2048 --limit 128 --six-only --low-memory --modes qrox --runs 1 \
+    --ple-reuse --prompt-experts 6 --joint-six --no-checkpoints --trace-io \
+    --ubatch "${cfg%:*}" --out "$out"
+  python3 trace.py --io "$out/qrox-0-6.log"
+done
+```

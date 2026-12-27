@@ -2019,3 +2019,9 @@ python3 trace.py --ffn-change build/ffn-prof/qrox-0-1.log
 | UD-Q6_K | 6 | 57.09 | 57.00 |
 
 Linux AVX-512 VNNI 環境で `./build.sh --verify-only` の後に `./profile-combined.sh 2 640 sparse` で再現できる。全体の速度向上を示す結果は得られなかった。
+
+### 入力処理のディスク読み込みを調べる
+
+`QROX_TRACE=types QROX_TRACE_IO=1` で実行し、`python3 trace.py --io server.log` でグラフ単位の差分を表示する。macOS は proc_pid_rusage の pageins と diskio_bytesread、Linux は getrusage の majflt と inblock。Linux の inblock はバイト数として扱わない。どちらもプロセス全体のカウンタで、特定の演算の待ち時間は分からない。op_us はワーカー 0 が記録した演算時間の合計。通常生成が最大 6 系列で投機なしの場合、B7+ は入力を含むグラフ。other には起動時のグラフも含まれる。
+
+実験用の `QROX_READAHEAD=1` は 128 トークン以上の Expert 演算中に次の Expert 行列の内部ページへ MADV_WILLNEED を発行する。対象は固定版の CPU_Mapped にある連続した 256 Expert、2048×512 と 512×2048 のみ。再配置済みの行列は対象外。advised は呼び出し数、failed は失敗数。成功しても実際の先読み量は OS が決める。先読みと I/O 計測は既定で無効。`workload.py` の EPYC 専用モードは環境変数を除去するため、先読み実験には `--modes qrox --low-memory` を使う。EPYC 専用モードでも `--trace-io` で計測のみ有効化できる。

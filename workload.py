@@ -223,6 +223,8 @@ def measure(args, mode, jobs, log):
     if mode in EPYC_MODES:
         inherited = {k: v for k, v in inherited.items() if not k.startswith("QROX_")}
     env = dict(inherited, **kernel_options(args, mode))
+    if getattr(args, "trace_io", False) and mode != "base":
+        env.update(QROX_TRACE="types", QROX_TRACE_IO="1")
     env.pop("QROX_MTP_SURVEY", None)
     if "draft-mtp" in spec:
         if args.mtp_later_min is not None:
@@ -381,6 +383,8 @@ def measure(args, mode, jobs, log):
         longest = {} if joint else max(rows, key=lambda r:r["completed_ms"])
         return dict(critical_prompt_ms=longest.get("prompt_ms"), critical_decode_ms=longest.get("predicted_ms"),
                     joint_six=joint, batch=batch, ubatch=args.ubatch,
+                    trace_io=mode != "base" and "QROX_TRACE" in env and env.get("QROX_TRACE_IO")=="1",
+                    readahead_requested=mode != "base" and env.get("QROX_READAHEAD")=="1",
                     prompt_skip_ffn=env["QROX_PROMPT_SKIP_FFN"],
                     decode_mass=int(env["QROX_DECODE_MASS"]), prompt_experts=int(env["QROX_PROMPT_EXPERTS"]),
                     mode=mode, copy_replay=env["QROX_COPY_REPLAY"]=="1", parallel=len(jobs), seconds=elapsed, peak_rss_kib=peak_rss_kib(server.pid),
@@ -654,6 +658,8 @@ def main():
                    help="Approximate Qwen4 prefill by skipping FFNs in comma-separated layers 0..38")
     p.add_argument("--prompt-experts", type=int, choices=(4, 6, 8), default=8,
                    help="Approximate Qwen4 prompt batches with fewer experts (base always uses 8)")
+    p.add_argument("--trace-io", action="store_true",
+                   help="Log per-graph timings and process I/O for patched modes, including EPYC presets")
     p.add_argument("--joint-six", action="store_true",
                    help="Submit six independent prompts in one completion request with batch capacity >=8192")
     p.add_argument("--ubatch", type=int, default=512)
