@@ -2,10 +2,20 @@ import unittest
 from pathlib import Path
 
 from compare_replay import replay_trace
-from mtp_profile import native_projection_ms, cache_stats, confidence_bins, stage_times, account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
+from mtp_profile import expert_slots, native_projection_ms, cache_stats, confidence_bins, stage_times, account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
 
 
 class MtpProfileTest(unittest.TestCase):
+    def test_expert_slots(self):
+        samples = [([], 0), ([.99, .97], 0), ([.98, .98], 2)]
+        graph = "QROX_VERIFY_GRAPH 3 " + "4"*40
+        self.assertEqual(expert_slots(samples, [])["selected"], 2240)
+        self.assertEqual(expert_slots(samples, [graph]), dict(rows=7, single_rows=1, full=2240, selected=1280))
+        with self.assertRaises(ValueError):
+            expert_slots(samples, [graph, "QROX_VERIFY_GRAPH 3 " + "6"*40])
+        with self.assertRaises(ValueError):
+            expert_slots(samples + [([.9], 1)], [graph])
+
     def test_retained_verification_row(self):
         events = ["QROX_MTP_US draft 1 10", "QROX_MTP_STEP 0 1 0.9",
                   "QROX_MTP_KEPT 1", "QROX_MTP_KEPT_VERIFY 2", "QROX_MTP_US cache 1 6"]

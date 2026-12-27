@@ -53,6 +53,15 @@ class Rankings(unittest.TestCase):
                 workload.main()
             self.assertIn("--mtp-keep-verify requires", err.getvalue())
 
+    def test_verify_plan_requires_serial_mtp(self):
+        for flags in (["--modes", "mtp4"], ["--single-only", "--modes", "base"],
+                      ["--single-only", "--modes", "mtp4", "cascade"],
+                      ["--single-only", "--modes", "mtp4", "--mtp-survey"]):
+            argv = ["workload.py", "a", "b", "--verify-plan", "6"*40, *flags]
+            with patch("sys.argv", argv), contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                workload.main()
+            self.assertIn("--verify-plan requires", err.getvalue())
+
     def test_invalid_mtp_prefix(self):
         with patch("sys.argv", ["workload.py", "a", "b", "--mtp-prefix", "0"]), \
                 contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
@@ -140,6 +149,16 @@ class Rankings(unittest.TestCase):
         self.assertEqual(kernel_options(args, "base")["QROX_DECODE_PLAN"], "")
         self.assertEqual(kernel_options(args, "epyc4")["QROX_DECODE_PLAN"], plan)
         result = report([single("base", 5), dict(single("qrox", 10), decode_plan=plan)])
+        self.assertIn("best=base", result)
+        self.assertIn("approximate decode routing", result)
+
+    def test_verify_plan(self):
+        plan = "8587875567788886888788888887766676656668"
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, verify_plan=plan)
+        self.assertEqual(kernel_options(args, "base")["QROX_VERIFY_PLAN"], "")
+        self.assertEqual(kernel_options(args, "mtp4")["QROX_VERIFY_PLAN"], plan)
+        self.assertEqual(kernel_options(args, "mtp4")["QROX_DECODE_PLAN"], "")
+        result = report([single("base", 5), dict(single("mtp4", 10), verify_plan=plan)])
         self.assertIn("best=base", result)
         self.assertIn("approximate decode routing", result)
 

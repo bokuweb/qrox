@@ -1497,7 +1497,7 @@ index 8a27c7a..52cadfb 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe..ec3acb9 100644
+index 3a653fe..17b1701 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,4 +1,6 @@
@@ -1890,7 +1890,7 @@ index 3a653fe..ec3acb9 100644
      const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
  
      if (inp == nullptr) {
-@@ -1567,6 +1834,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1567,6 +1834,48 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
          return cur;
      }
  
@@ -1921,14 +1921,25 @@ index 3a653fe..ec3acb9 100644
 +    const bool decode = !decode_plan.empty() && n_layer == 40 && il >= 0 && il < 40 &&
 +        ubatch.n_tokens == 1 && n_outputs == 1 && cur->ne[1] == 1 && n_expert == 256 &&
 +        n_expert_used == 8 && !cparams.moe_random_routing;
-+    const int active_k = decode ? decode_plan[il] - '0' : (reduce ? prompt_k : n_expert_used);
++    // Opt-in approximation. MTP verification requests logits for every token.
++    static const std::string verify_plan = [] {
++        const auto * v = std::getenv("QROX_VERIFY_PLAN");
++        return v && std::strlen(v) == 40 && std::strspn(v, "2345678") == 40 ? std::string(v) : std::string();
++    }();
++    const bool verify = !verify_plan.empty() && n_layer == 40 && il >= 0 && il < 40 &&
++        ubatch.n_tokens >= 2 && ubatch.n_tokens <= 5 && n_outputs == ubatch.n_tokens &&
++        cur->ne[1] == n_outputs && n_expert == 256 && n_expert_used == 8 && !cparams.moe_random_routing;
++    const int active_k = verify ? verify_plan[il] - '0' : decode ? decode_plan[il] - '0' : (reduce ? prompt_k : n_expert_used);
++    if (verify && il == 0) {
++        fprintf(stderr, "QROX_VERIFY_GRAPH %lld %s\n", (long long) cur->ne[1], verify_plan.c_str());
++    }
 +    if (decode) {
 +        fprintf(stderr, "QROX_DECODE_LAYER %d %d\n", il, active_k);
 +    }
      ggml_tensor * moe_out =
          build_moe_ffn(cur,
              model.layers[il].ffn_gate_inp,
-@@ -1574,7 +1872,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1574,7 +1883,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              model.layers[il].ffn_gate_exps,
              model.layers[il].ffn_down_exps,
              nullptr,

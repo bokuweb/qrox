@@ -158,6 +158,26 @@ def head_bytes(head, vocab):
     return VOCAB_ROWS[vocab] * (2048 // 32) * HEAD_BLOCK_BYTES[head]
 
 
+def expert_slots(samples, lines):
+    """Logical routed expert selections, including rejected target rows."""
+    plans = {}
+    for line in lines:
+        if line.startswith("QROX_VERIFY_GRAPH "):
+            _, width, plan = line.split()
+            if int(width) not in range(2, 6) or len(plan) != 40 or not set(plan) <= set("2345678"):
+                raise ValueError("Invalid verification graph")
+            if plans and plan not in plans.values():
+                raise ValueError("Mixed verification budgets")
+            plans[int(width)] = plan
+    widths = Counter(1 + len(steps) for steps, _ in samples)
+    if plans and widths.keys() - plans.keys() - {1}:
+        raise ValueError("Missing verification graph for submitted width")
+    total = sum(w * n for w, n in widths.items())
+    budget = sum(map(int, next(iter(plans.values())))) if plans else 320
+    return dict(rows=total, single_rows=widths[1], full=total * 320,
+                selected=widths[1] * 320 + (total - widths[1]) * budget)
+
+
 def q8_pass_bytes(samples, lines):
     """One Qwen4 target Q8 pass per serial round, one output projection per proposal."""
     modes, heads = set(), set()
@@ -266,6 +286,7 @@ def main():
     parser.add_argument("--timing", action="store_true", help="Serial QROX_MTP_TIMING and QROX_MTP_TRACE stage totals")
     parser.add_argument("--native-sweep", type=Path, help="EPYC decode workflow results for a fixed single-sequence trace")
     parser.add_argument("--widths", type=Path, help="Q8 stream sweep for single-sequence traces")
+    parser.add_argument("--expert-slots", action="store_true", help="Count Qwen4 routed selections in serial MTP verification and fallback")
     parser.add_argument("--q8-passes", action="store_true", help="Estimate logical Qwen4 target Q8 and draft output bytes for serial MTP")
     parser.add_argument("--generated", type=int, help="Fixed output length of one greedy request including the first token")
     args = parser.parse_args()
@@ -273,7 +294,7 @@ def main():
         samples = list(rounds(stream))
     if not samples:
         parser.error("No MTP rounds found")
-    if args.native_sweep or args.timing or args.widths or args.q8_passes or args.generated is not None:
+    if args.native_sweep or args.timing or args.widths or args.expert_slots or args.q8_passes or args.generated is not None:
         with args.log.open() as stream:
             if len({line.split()[1] for line in stream if line.startswith(("QROX_MTP_STEP ", "QROX_MTP_SKIP ", "QROX_MTP_DROP "))}) != 1:
                 parser.error("Use a single-sequence trace for projection costs")
@@ -298,6 +319,10 @@ def main():
         lines = args.log.read_text().splitlines()
         print("stage_us", stage_times(lines))
         print("cache", cache_stats(lines))
+    if args.expert_slots:
+        if args.generated is None:
+            parser.error("--expert-slots requires --generated to count the final token")
+        print("target_expert_slots", expert_slots(samples, args.log.read_text().splitlines()))
     if args.q8_passes:
         target, draft = q8_pass_bytes(samples, args.log.read_text().splitlines())
         print("target_width_counts", dict(sorted(Counter(1 + len(s) for s, _ in samples).items())))

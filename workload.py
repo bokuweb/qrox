@@ -181,6 +181,7 @@ def kernel_options(args, mode):
                 QROX_PROMPT_SKIP_FFN="" if mode == "base" else (getattr(args, "prompt_skip_ffn", None) or ""),
                 QROX_PROMPT_HISTORY=str(0 if mode == "base" else getattr(args, "prompt_history", 0)),
                 QROX_PROMPT_SHARED=str(0 if mode == "base" else getattr(args, "prompt_shared", 0)),
+                QROX_VERIFY_PLAN="" if mode == "base" else (getattr(args, "verify_plan", None) or ""),
                 QROX_DECODE_PLAN="" if mode == "base" else (getattr(args, "decode_plan", None) or ""),
                 QROX_PROMPT_PLAN="" if mode == "base" else (getattr(args, "prompt_plan", None) or ""),
                 QROX_PROMPT_EXPERTS=str(8 if mode == "base" else getattr(args, "prompt_experts", 8)),
@@ -410,6 +411,11 @@ def measure(args, mode, jobs, log):
                 start = time.monotonic()
                 rows = list(pool.map(request, jobs))
                 elapsed = time.monotonic()-start
+        if env["QROX_VERIFY_PLAN"]:
+            markers = Path(log.name).read_bytes().splitlines()
+            if not any(f"QROX_VERIFY_GRAPH {width} {env['QROX_VERIFY_PLAN']}".encode() in markers
+                       for width in range(2, 6)):
+                raise RuntimeError(f"Missing MTP verification graph for requested plan, see {log.name}")
         if env["QROX_DECODE_PLAN"]:
             markers = Path(log.name).read_bytes()
             for layer, k in enumerate(env["QROX_DECODE_PLAN"]):
@@ -430,6 +436,7 @@ def measure(args, mode, jobs, log):
                     readahead_requested=mode != "base" and env.get("QROX_READAHEAD")=="1",
                     prompt_history=int(env["QROX_PROMPT_HISTORY"]),
                     prompt_shared=int(env["QROX_PROMPT_SHARED"]),
+                    verify_plan=env["QROX_VERIFY_PLAN"],
                     decode_plan=env["QROX_DECODE_PLAN"],
                     prompt_plan=env["QROX_PROMPT_PLAN"],
                     skip_blocks=env["QROX_SKIP_BLOCKS"],
@@ -591,6 +598,8 @@ def compare_modes(grouped, parallel):
         fields = [f"B={parallel}", f"mode={mode}", f"runs={len(rows)}"]
         if any(r.get("joint_six") for r in rows):
             fields.append("joint_six=1")
+        if any(r.get("verify_plan") for r in rows):
+            fields.append("verify_plan=" + "|".join(sorted({r.get("verify_plan") or "none" for r in rows})))
         if any(r.get("decode_plan") for r in rows):
             fields.append("decode_plan=" + "|".join(sorted({r.get("decode_plan") or "none" for r in rows})))
         if any("decode_mass" in r for r in rows):
@@ -645,7 +654,7 @@ def select(results):
             raise ValueError("Compare joint and independent submissions separately")
         compare_modes(grouped, parallel)
         for mode, rows in list(grouped.items()):
-            if any(r.get("decode_plan") or r.get("decode_mass", 100) < 100 for r in rows):
+            if any(r.get("verify_plan") or r.get("decode_plan") or r.get("decode_mass", 100) < 100 for r in rows):
                 print(f"{mode} uses approximate decode routing. Excluded from ranking.")
                 del grouped[mode]
             elif any(r.get("skip_blocks") for r in rows):
@@ -724,6 +733,8 @@ def main():
     p.add_argument("--ctx", type=int, default=8192)
     p.add_argument("--limit", type=int, default=512)
     p.add_argument("--threads", type=int, default=32)
+    p.add_argument("--verify-plan", type=decode_plan,
+                   help="Approximate 2-5 token MTP verification with a 40-digit per-layer expert budget")
     p.add_argument("--decode-plan", type=decode_plan,
                    help="Approximate one-token decode with a 40-digit per-layer expert budget")
     p.add_argument("--decode-mass", type=int, choices=(70, 80, 90, 95, 100), default=100,
@@ -776,10 +787,11 @@ def main():
         args.mtp_min = 0.0
     if args.mtp_later_min is not None and not 0 < args.mtp_later_min <= 1:
         p.error("--mtp-later-min must be in (0,1]")
-    if args.mtp_keep_verify and (args.mtp_survey or not args.single_only or not any(
+    if (args.verify_plan or args.mtp_keep_verify) and (args.mtp_survey or not args.single_only or not any(
             mode != "base" for mode in args.modes) or any(
             drafting(mode, args.copy_key_size)[0] != ["draft-mtp"] for mode in args.modes if mode != "base")):
-        p.error("--mtp-keep-verify requires --single-only and MTP-only drafting without survey")
+        option = "--verify-plan" if args.verify_plan else "--mtp-keep-verify"
+        p.error(f"{option} requires --single-only and MTP-only drafting without survey")
     if args.mtp_calibrate and (not args.single_only or any(
             drafting(mode, args.copy_key_size)[0] != ["draft-mtp"] for mode in args.modes if mode != "base")):
         p.error("--mtp-calibrate requires --single-only and MTP-only drafting")
