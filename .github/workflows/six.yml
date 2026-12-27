@@ -37,6 +37,7 @@ jobs:
                 echo "Matched threads=$threads pair=$pair"
               done
             done
+            unset QROX_SHORT_SIX
             for mode in 0 k6 k6 0; do
               echo "Quant=$mode"
               QROX_Q8_BATCH_QUANT=$mode QROX_STREAM=1 QROX_DECODE_ONLY=1 \
