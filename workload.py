@@ -138,7 +138,8 @@ def kernel_options(args, mode):
     add_body = getattr(args, "with_body", False) and use_pack
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
     bf16 = mode != "base" and getattr(args, "bf16", False)
-    return dict(QROX_PROMPT_EXPERTS=str(8 if mode == "base" else getattr(args, "prompt_experts", 8)),
+    return dict(QROX_DECODE_MASS=str(100 if mode == "base" else getattr(args, "decode_mass", 100)),
+                QROX_PROMPT_EXPERTS=str(8 if mode == "base" else getattr(args, "prompt_experts", 8)),
                 QROX_GREEDY_HEAD="0", QROX_BF16=str(int(bf16)),
                 QROX_PLE_REUSE=str(int(bf16 and getattr(args, "ple_reuse", False))),
                 QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
@@ -341,7 +342,7 @@ def measure(args, mode, jobs, log):
         generated = sum(r["predicted_n"] for r in rows)
         longest = max(rows, key=lambda r:r["completed_ms"])
         return dict(critical_prompt_ms=longest["prompt_ms"], critical_decode_ms=longest["predicted_ms"],
-                    prompt_experts=int(env["QROX_PROMPT_EXPERTS"]),
+                    decode_mass=int(env["QROX_DECODE_MASS"]), prompt_experts=int(env["QROX_PROMPT_EXPERTS"]),
                     mode=mode, copy_replay=env["QROX_COPY_REPLAY"]=="1", parallel=len(jobs), seconds=elapsed, peak_rss_kib=peak_rss_kib(server.pid),
                     input_tokens=sum(r["prompt_n"] for r in rows), output_tokens=generated,
                     end_to_end_tps=generated/elapsed, draft_tokens=draft, accepted_tokens=accepted,
@@ -487,6 +488,8 @@ def compare_modes(grouped, parallel):
         if not all("critical_prompt_ms" in r for r in rows):
             continue
         fields = [f"B={parallel}", f"mode={mode}", f"runs={len(rows)}"]
+        if any("decode_mass" in r for r in rows):
+            fields.append("decode_mass=" + ",".join(map(str, sorted({r.get("decode_mass", 100) for r in rows}))))
         if any("prompt_experts" in r for r in rows):
             budgets = sorted({r.get("prompt_experts", 8) for r in rows})
             fields.append("prompt_experts=" + ",".join(map(str, budgets)))
@@ -527,7 +530,10 @@ def select(results):
             continue
         compare_modes(grouped, parallel)
         for mode, rows in list(grouped.items()):
-            if any(r.get("prompt_experts", 8) < 8 for r in rows):
+            if any(r.get("decode_mass", 100) < 100 for r in rows):
+                print(f"{mode} uses approximate decode routing. Excluded from ranking.")
+                del grouped[mode]
+            elif any(r.get("prompt_experts", 8) < 8 for r in rows):
                 print(f"{mode} uses approximate prompt routing. Excluded from ranking.")
                 del grouped[mode]
         for mode in SCREENED.intersection(grouped):
@@ -593,6 +599,8 @@ def main():
     p.add_argument("--ctx", type=int, default=8192)
     p.add_argument("--limit", type=int, default=512)
     p.add_argument("--threads", type=int, default=32)
+    p.add_argument("--decode-mass", type=int, choices=(70, 80, 90, 95, 100), default=100,
+                   help="Retain this percentage of top-eight Qwen4 router mass during decode (approximate)")
     p.add_argument("--prompt-experts", type=int, choices=(4, 6, 8), default=8,
                    help="Approximate Qwen4 prompt batches with fewer experts (base always uses 8)")
     p.add_argument("--ubatch", type=int, default=512)
@@ -611,6 +619,8 @@ def main():
     p.add_argument("--mtp-prefix", type=float,
                    help="Stop extending a draft below this cumulative probability")
     args = p.parse_args()
+    if args.decode_mass < 100 and any(drafting(m)[0] for m in args.modes):
+        p.error("--decode-mass below 100 requires non-speculative modes")
     if args.mtp_survey:
         if (not args.single_only or args.modes != ["mtp4"] or args.mtp_calibrate
                 or any(x is not None for x in (args.mtp_min, args.mtp_later_min, args.mtp_prefix))):

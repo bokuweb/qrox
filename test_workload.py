@@ -95,6 +95,21 @@ class Rankings(unittest.TestCase):
         for mode in ("head-full", "qrox", "epyc4", "epyc6"):
             self.assertEqual(kernel_options(args, mode)["QROX_GREEDY_HEAD"], "0")
 
+    def test_decode_mass(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        self.assertEqual(kernel_options(args, "qrox")["QROX_DECODE_MASS"], "100")
+        args.decode_mass = 80
+        self.assertEqual(kernel_options(args, "base")["QROX_DECODE_MASS"], "100")
+        for mode in ("qrox", "teams4", "screen6"):
+            self.assertEqual(kernel_options(args, mode)["QROX_DECODE_MASS"], "80")
+        result = report([single("base", 5), dict(single("qrox", 10), decode_mass=80)])
+        self.assertIn("best=base", result)
+        self.assertIn("approximate decode routing", result)
+        with patch("sys.argv", ["workload.py", "a", "b", "--decode-mass", "90", "--modes", "mtp4"]), \
+                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            workload.main()
+        self.assertIn("non-speculative", err.getvalue())
+
     def test_prompt_experts(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         self.assertEqual(kernel_options(args, "qrox")["QROX_PROMPT_EXPERTS"], "8")

@@ -11,6 +11,30 @@
 #include <vector>
 #include "repack-test.hpp"
 #include "qrox-shortlist.hpp"
+#include "qrox-routing.hpp"
+
+static void routing() {
+    const float w[] = {8, 4, 3, 1, 1, 1, 1, 1};
+    const int32_t ids[] = {9, 255, 13, 0, 62, 11, 5, 1};
+    for (int pct : {70, 80, 90, 95, 100}) {
+        float out[8];
+        int32_t chosen[8];
+        qrox_trim_weights(out, w, pct);
+        qrox_mask_ids(chosen, ids, out);
+        int count = pct == 70 ? 3 : pct == 80 ? 4 : pct == 90 ? 6 : pct == 95 ? 7 : 8;
+        float sum = 0;
+        for (int j = 0; j < 8; ++j) {
+            if (chosen[j] != (j < count ? ids[j] : -1)) std::abort();
+            if (j < count && std::abs(out[j]*8 - out[0]*w[j]) > 1e-5f) std::abort();
+            sum += out[j];
+        }
+        if (std::abs(sum-20) > 1e-5f) std::abort();
+    }
+    float out[8];
+    const float even[] = {1,1,1,1,1,1,1,1};
+    qrox_trim_weights(out, even, 90);
+    if (std::memcmp(out, even, sizeof(out))) std::abort();
+}
 
 static void shortlist(int columns, int threads) {
     auto * ctx = ggml_init({8ULL << 20, nullptr, false});
@@ -180,6 +204,7 @@ static void fusion(int n) {
 }
 #endif
 int main(int argc, char **argv) {
+    routing();
     int threads=argc==2 ? std::atoi(argv[1]) : 7;
     if(argc>2 || threads<1 || threads>256) return 2;
     ggml_cpu_init();

@@ -670,3 +670,31 @@ M1 Pro 32 GiB、UD-Q4_K_M 実重み、合成台帳 6 件、入力合計 5,041 �
 | 8 | 178.76 | 62.36 | 297 | 30/30 | 6/6 |
 
 2 回平均で 8 個は 170.31 秒、6 個は 147.78 秒（1.15 倍）。Expert 部分は 60.32 秒から 45.81 秒。6 個では 2 回とも 6 件の全文が一致した。台帳以外の正解率や全文一致は保証できない。単独生成の速度は今回の比較対象外。
+
+## 生成時の Expert 選択
+
+M1 Pro 32 GiB、UD-Q4_K_M 実重み、合成の日本語説明課題 1 件で 128 トークン生成。最初のトークンは入力処理で得る。残り 127 ステップ × 40 層の [標準設定の重み分布](route-mass.txt) から、各しきい値で残す個数の平均を推定した。近似を有効にすると途中からトークンや経路が変わるため、実行中の個数とは異なり得る。
+
+| 残す重み | 推定個数 | base tok/s | qrox tok/s | qrox の Expert 中央値 ms/step | 先頭一致 |
+|---:|---:|---:|---:|---:|---:|
+| 90% | 7.06 | 6.09 | 9.76 | 46.24 | 22/128 |
+| 80% | 5.96 | 8.74 | 11.44 | 30.81 | 18/128 |
+| 100% | 8.00 | 8.51 | 9.79 | 48.37 | 128/128 |
+
+[計測順の記録](decode-mass.jsonl)。各ペアで base → qrox の順に各 1 回。Expert は各ステップの EXPERT_ 演算の待機込み合計。重みの調整と ID マスクの合計は中央値 0.05 ms 前後。スワップ使用量が約 17 GiB あり、base 自体の速度が大きく変動した。各設定の速度差にはメモリ状態や生成内容の差も含まれる。先頭一致は同じペアの base との比較で、抽出正解率や AMD での速度は未測定。
+
+対象は CPU の Qwen4exp で全入力位置に出力を要求する 1〜6 トークンのバッチ。短い入力や入力末尾がこの条件を満たす場合も対象になり得る。重みのログ出力は測定と分離する。
+
+```bash
+python3 smoke_cases.py >build/synthetic.json
+common=("$model" build/synthetic.json --threads 4 --ctx 2048 --limit 128 --single-only --low-memory --runs 1)
+QROX_ROUTE_MASS=1 QROX_TRACE=types python3 workload.py "${common[@]}" --modes qrox --out build/mass
+python3 route_mass.py build/mass/qrox-0-1.log
+for m in 90 80 100; do
+  QROX_TRACE=types python3 workload.py "${common[@]}" --modes base qrox --decode-mass "$m" --out "build/adapt$m"
+done
+```
+
+標準 qrox の 127 ステップの演算合計 12.814 秒のうち、Expert は 6.497 秒（50.7%）、Q8_ は 3.840 秒（30.0%）。他の演算時間が一定と仮定すると、Expert の時間をすべて取り除いても 12.814 / (12.814 − 6.497) ≈ 2.03 倍がこのプロファイルでの上限になる。これは M1 Pro の qrox に対する試算で、c7a の llama.cpp 比ではない。
+
+再ビルド後、同じ条件で `--modes qrox` のみを 90%、95% の順に追加測定した。どちらもマスクと再正規化は生成 127 ステップの各 40 層に限定された。90% は 9.69 tok/s で初回の 90% と出力ハッシュが一致。95% は 9.13 tok/s で 128 トークンの SHA-256 は `f84e69ec78e84c65b0a70a97abeab83ccd7115c559f2e4ddfe931ad63025a91e`。標準とは異なった。追加測定は base を同時に走らせていないため 95% の先頭一致長は未計測。
