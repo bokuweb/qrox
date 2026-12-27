@@ -14,6 +14,18 @@ class RouteTest(unittest.TestCase):
             self.assertLessEqual(max(hits), tokens)
         self.assertEqual(max(hits), 491)
 
+    def test_ownership(self):
+        from routes import ownership
+        layer = bytes(range(8))*512
+        for rows in (512, 2048):
+            vectors = 512 if rows == 512 else 4096
+            total = len(layer) * (rows // 16)
+            self.assertEqual(ownership(layer, rows, 1), ([total], vectors))
+            self.assertEqual(ownership(layer, rows, 32), ([total//32]*32, 4*4096))
+            loads, _ = ownership(layer, rows, 7)
+            self.assertEqual(sum(loads), total)
+            self.assertLessEqual(max(loads)-min(loads), 512)
+
     def test_capture(self):
         layer = bytes(range(8))*512
         record = b"promptQROX_CAPTURE " + layer.hex().encode() + b"\r\n"

@@ -22,10 +22,38 @@ def counts(data, layers, tokens):
             for hits in Counter(data[4096*layer:4096*layer+8*tokens]).values()]
 
 
+def ownership(layer, rows, workers):
+    """Count 16-row products and distinct input vectors per worker, not cache misses."""
+    slots = [[] for _ in range(256)]
+    for i, expert in enumerate(layer):
+        slots[expert].append(i // 8 if rows == 512 else i)
+    units = rows // 16
+    total = len(layer) * units
+    loads = [0] * workers
+    inputs = [set() for _ in loads]
+    base = 0
+    for group in slots:
+        count = len(group)
+        if not count:
+            continue
+        previous = 0
+        for worker in range(workers):
+            pos = total * (worker + 1) // workers
+            cut = min(units, max(0, (pos - base + count // 2) // count))
+            if cut > previous:
+                inputs[worker].update(group)
+                loads[worker] += count * (cut - previous)
+            previous = cut
+        base += count * units
+    return loads, sum(map(len, inputs))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("--from-log", type=Path, help="Create a fixture from QROX_ROUTES=capture")
+    parser.add_argument("--workers", type=int, choices=range(1, 33), metavar="1..32",
+                        help="Model QROX_REUSE_ROWS=local on all 39 layers")
     args = parser.parse_args()
     raw = extract(args.from_log.read_bytes()) if args.from_log else args.fixture.read_bytes()
     validate(raw)
@@ -38,3 +66,14 @@ if __name__ == "__main__":
             print(f"layers={len(selected)} B={b} max={max(hits)}",
                   *(f"at_least_{t}={sum(v for v in hits if v >= t)/sum(hits):.2%}"
                     for t in (12, 32, 64)))
+
+    if args.workers:
+        for b in (128, 512):
+            for rows in (512, 2048):
+                stats = [ownership(raw[i:i+8*b], rows, args.workers)
+                         for i in range(0, len(raw), 4096)]
+                peak = max(max(load)*args.workers/sum(load) for load, _ in stats)
+                vectors = sum(v for _, v in stats)
+                baseline = len(stats)*args.workers*b*(1 if rows == 512 else 8)
+                print(f"B={b} rows={rows} peak/mean={peak:.4f}",
+                      f"worker_vectors={vectors}/{baseline} ({vectors/baseline:.2%})")

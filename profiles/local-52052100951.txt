@@ -1,0 +1,32 @@
+https://github.com/bokuweb/qrox/actions/runs/52052100951
+64bb2fd, QROX_REUSE_ROWS=local-whole, 2 threads, width 4, vector bias, paired Q4/Q5/Q6 factors, ledger routes, synthetic Expert graphs
+Model name:                              AMD EPYC 9V74 80-Core Processor
+iq4_xs K=2048 B=128 max_abs=0
+iq4_xs K=2048 B=512 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=512 max_abs=0
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=512 max_abs=0
+B type K baseline_us qrox_us speedup
+128 iq4_xs 2048 13951.6 13898.0 1.004x
+128 q4_K 2048 9962.2 9882.8 1.008x
+128 q5_K 512 14051.8 14222.4 0.988x
+128 q5_K 2048 12672.0 12788.5 0.991x
+128 q6_K 512 10896.6 10950.5 0.995x
+128 q6_K 2048 9140.8 9151.0 0.999x
+Weighted sum (ms) 1440.99 1444.08 0.998x
+UD-Q6_K weighted (ms) 1280.13 1286.5 0.995x
+512 iq4_xs 2048 54486.7 54455.0 1.001x
+512 q4_K 2048 38248.7 38116.2 1.003x
+512 q5_K 512 48486.4 48636.6 0.997x
+512 q5_K 2048 42810.4 43075.5 0.994x
+512 q6_K 512 38472.2 38601.7 0.997x
+512 q6_K 2048 32308.1 32286.3 1.001x
+Weighted sum (ms) 5252.03 5255.25 0.999x
+UD-Q6_K weighted (ms) 4459.61 4472.23 0.997x
