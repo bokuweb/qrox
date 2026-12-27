@@ -2652,3 +2652,37 @@ python3 trace.py --shared-routes build/hint-history50/hint48-0-6.log
 グラフ数とストレージ読込量は起動時のグラフ 0 を除く。入力秒は 6 件中の最長。出力は全文を処理した通常の qrox と SHA-256 で比較。対象行のみの条件は入力を変えており、全文での速度比較から除外する。下限 50% の対象行で trim を使うと、入力は 0.02 秒しか変わらず、生成の最長時間が 10.44 → 28.01 秒に増えた。先頭から候補と一致したときだけ続きの一括検証が可能になる。
 
 全文で ubatch を倍にすると、絞り込み対象の各層・各グラフで使う異なる Expert 数の合計は 35,771 → 20,855。Expert 演算時間は 36.25 → 35.76 秒、Q8 演算時間は 27.66 → 28.87 秒。履歴の範囲が広がって平均選択数も増え、全体で短縮を確認できなかった。AMD の性能や別データでの正解数は未確認。
+
+### コード生成の MTP 候補語彙
+
+`QROX_MTP_VOCAB=ctxcode` はコード生成で試すオプション。先頭 8,192 ID と入力末尾から取った重複のない ID を確保する。残りは短い ASCII 記号列、`_.:([` のいずれかで始まる短い ASCII 片、その他の ASCII、残りの順に埋める。最初の2種類は ID 65,536 未満に限定する。候補用 Q8_0 重みは ctxja と同じ 16,384 行（34 MiB）で ID 配列は 64 KiB。本体は全語彙で貪欲検証する。
+
+```sh
+for input in code python-code; do
+  for vocab in ctxja ctxcode; do
+    QROX_VERIFY_DOT=1 QROX_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1 QROX_MTP_VOCAB=$vocab \
+    QROX_MTP_KEEP_FIRST=1 QROX_MTP_TIMING=1 QROX_MTP_TRACE=1 \
+    python3 workload.py "$MODEL" "profiles/m1-qwen4/$input.json" --threads 6 --ctx 1024 \
+      --limit 128 --single-only --low-memory --modes mtp4 --mtp-kv-only --mtp-min 0.8 \
+      --mtp-later-min 0.95 --mtp-prefix 0.95 --mtp-calibrate --runs 1 --mtp-keep-verify \
+      --out "build/$input-$vocab"
+  done
+  python3 workload.py "$MODEL" "profiles/m1-qwen4/$input.json" --threads 6 --ctx 1024 \
+    --limit 128 --single-only --low-memory --modes base --runs 1 --out "build/$input-base"
+done
+```
+
+[M1 Pro 32 GiB、UD-Q4_K_M の記録](profiles/m1-qwen4/ctxcode.jsonl)。code は Rust、alt は Python。最初の1トークンは入力処理で得る。各入力で全条件の出力128トークンの SHA-256 が一致した。
+
+| 入力 | 設定 | 採用 / 提出 | 本体呼び出し | 本体処理行 | 生成 tok/s |
+|---|---|---:|---:|---:|---:|
+| Rust | llama.cpp | — | 127 | 127 | 10.02 |
+| Rust | ctxja | 57 / 89 | 70 | 159 | 8.70、7.73 |
+| Rust | ctxcode | 69 / 89 | 58 | 147 | 7.97、9.79 |
+| Python | llama.cpp | — | 127 | 127 | 10.80 |
+| Python | ctxja | 55 / 81 | 72 | 153 | 10.46 |
+| Python | ctxcode | 63 / 71 | 64 | 135 | 8.18 |
+
+Rust は ctxcode → ctxja、再試行で逆順。Python は ctxja → ctxcode。システム全体で約16 GiBのスワップを使用。Rust は試行順で優劣が変わり、どちらの入力でも通常生成を超えず、既定値は変更しない。
+
+記録の synthetic_q8_ms は本体の検証幅ごとの回数に [EPYC 9V45、2スレッドの合成測定](profiles/gather-52082701376.txt) の gather4 packed_ms の2回平均を掛けた合計。ctxja → ctxcode で Rust は 3484 → 2922 ms、Python は 3571 → 3173 ms。本体 Q8_0 部分に限る試算で、候補生成や Expert は含まない。c7a.8xlarge の実測は保留中。

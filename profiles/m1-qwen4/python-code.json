@@ -1,0 +1,1 @@
+{"single": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nImplement an LRU cache in Python using only a dictionary and a doubly linked list. Include unit tests. Return the complete code.<|im_end|>\n<|im_start|>assistant\n<think></think>"}

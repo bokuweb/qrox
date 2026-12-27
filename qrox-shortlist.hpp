@@ -6,9 +6,11 @@
 #include <string>
 #include <vector>
 
+enum class qrox_priority { kana, merged_han, japanese, code };
+
 template<class Piece>
 static void qrox_select_tokens(int32_t * index, int64_t count, int32_t total, int32_t low, Piece piece_for,
-                               const std::vector<int32_t> & prompt = {}, bool merge_han = false, bool japanese = false) {
+                               const std::vector<int32_t> & prompt = {}, qrox_priority mode = qrox_priority::kana) {
     GGML_ASSERT(count > 0 && count <= total);
     // Reserve low IDs, then the most recent unique prompt tokens. Never use target outputs.
     GGML_ASSERT(low >= 0 && low <= count);
@@ -26,6 +28,16 @@ static void qrox_select_tokens(int32_t * index, int64_t count, int32_t total, in
     for (int32_t id = low; id < total && n < count; ++id) {
         if (reserved[id]) continue;
         const auto & piece = piece_for(id);
+        if (mode == qrox_priority::code) {
+            const bool ascii = !piece.empty() && std::all_of(piece.begin(), piece.end(), [](unsigned char c) {
+                return (c >= 32 && c <= 126) || c == 9 || c == 10 || c == 13;
+            });
+            const bool syntax = ascii && id < 65536 && piece.size() <= 8 &&
+                piece.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") == std::string::npos;
+            const bool identifier = ascii && id < 65536 && piece.size() <= 16 && piece.find_first_of("_.:([") == 0;
+            groups[syntax ? 0 : identifier ? 1 : ascii ? 2 : 3].push_back(id);
+            continue;
+        }
         bool kana = false, han = false, wide = false;
         for (size_t j = 0; j+2 < piece.size(); ++j) {
             const auto * u = reinterpret_cast<const unsigned char *>(piece.data()+j);
@@ -35,8 +47,8 @@ static void qrox_select_tokens(int32_t * index, int64_t count, int32_t total, in
             wide |= cp >= 0xff01 && cp <= 0xff60;
             han |= cp >= 0x4e00 && cp <= 0x9fff;
         }
-        int priority = kana ? 0 : !han ? 3 : (merge_han || piece.size() == 3) ? 1 : 2;
-        if (japanese) {
+        int priority = kana ? 0 : !han ? 3 : (mode == qrox_priority::merged_han || piece.size() == 3) ? 1 : 2;
+        if (mode == qrox_priority::japanese) {
             // Qwen4 has a separate multilingual tail after the large Chinese block.
             const auto start = piece.find_first_not_of(' ');
             const bool acronym = id < 16384 && start != std::string::npos && piece.size()-start >= 2 &&

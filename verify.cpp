@@ -113,11 +113,16 @@ static void shortlist(int columns, int threads) {
     const std::vector<std::string> pieces = {"a", "b", "c", "言語", "漢", "で", "字", "カナ", "。", "\xe3"};
     constexpr int retained = 6;
     int32_t selected[retained];
+    const std::vector<std::string> code_pieces = {"a","b","字","word","=>","_name",".iter","日"};
+    qrox_select_tokens(selected, retained, code_pieces.size(), 2,
+        [&](int32_t id) -> const std::string & { return code_pieces.at(id); }, {7,7}, qrox_priority::code);
+    const int code_ids[] = {0,1,4,5,6,7};
+    if (!std::equal(selected, selected+retained, code_ids)) std::abort();
     auto piece = [&](int32_t i) -> const std::string & { return pieces.at(i); };
     qrox_select_tokens(selected, retained, pieces.size(), 2, piece, {3, 1, 3, -1, 99});
     const int with_prompt[] = {0, 1, 3, 5, 7, 8};
     if (!std::equal(selected, selected+retained, with_prompt)) std::abort();
-    qrox_select_tokens(selected, retained, pieces.size(), 2, piece, {}, true);
+    qrox_select_tokens(selected, retained, pieces.size(), 2, piece, {}, qrox_priority::merged_han);
     const int merged[] = {0, 1, 3, 5, 7, 8};
     if (!std::equal(selected, selected+retained, merged)) std::abort();
     qrox_select_tokens(selected, retained, pieces.size(), 2, piece, {2, 3, 4, 5, 6, 6});
@@ -133,7 +138,7 @@ static void shortlist(int columns, int threads) {
             default: return "x";
         }
     };
-    qrox_select_tokens(selected, retained, 150001, 2, ja_piece, {9}, false, true);
+    qrox_select_tokens(selected, retained, 150001, 2, ja_piece, {9}, qrox_priority::japanese);
     const int japanese[] = {0, 1, 3, 4, 9, 150000};
     if (!std::equal(selected, selected+retained, japanese)) std::abort();
     auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, retained);
