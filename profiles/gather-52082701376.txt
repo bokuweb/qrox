@@ -1,0 +1,37 @@
+https://github.com/bokuweb/qrox/actions/runs/52082701376
+28d3211 synthetic Q8_0, 2 threads. MTP width counts 30/28/11/4/3. ABBA mean of medians.
+Model name:                              AMD EPYC 9V45 96-Core Processor
+epyc4 Stream B=1 matrices=413 bytes=2401189888 runs=11 max_abs=8.7738e-05 base_ms=57.709 packed_ms=45.722 1.262x
+draft4 Stream B=1 matrices=413 bytes=2401189888 runs=11 max_abs=8.7738e-05 base_ms=59.185 packed_ms=49.536 1.195x
+draft4 Stream B=2 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=110.595 packed_ms=49.314 2.243x
+draft4 Stream B=3 matrices=413 bytes=2401189888 runs=11 max_abs=9.91821e-05 base_ms=125.753 packed_ms=51.776 2.429x
+draft4 Stream B=4 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=146.549 packed_ms=55.459 2.642x
+draft4 Stream B=5 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=212.734 packed_ms=61.142 3.479x
+gather4 Stream B=1 matrices=413 bytes=2401189888 runs=11 max_abs=8.7738e-05 base_ms=58.626 packed_ms=47.268 1.240x
+gather4 Stream B=2 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=110.163 packed_ms=48.830 2.256x
+gather4 Stream B=3 matrices=413 bytes=2401189888 runs=11 max_abs=9.91821e-05 base_ms=126.552 packed_ms=49.697 2.547x
+gather4 Stream B=4 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=147.009 packed_ms=51.938 2.830x
+gather4 Stream B=5 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=217.399 packed_ms=56.432 3.852x
+gather4 Stream B=1 matrices=413 bytes=2401189888 runs=11 max_abs=8.7738e-05 base_ms=59.419 packed_ms=48.718 1.220x
+gather4 Stream B=2 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=115.268 packed_ms=48.669 2.368x
+gather4 Stream B=3 matrices=413 bytes=2401189888 runs=11 max_abs=9.91821e-05 base_ms=132.238 packed_ms=50.534 2.617x
+gather4 Stream B=4 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=154.585 packed_ms=53.504 2.889x
+gather4 Stream B=5 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=223.455 packed_ms=57.696 3.873x
+draft4 Stream B=1 matrices=413 bytes=2401189888 runs=11 max_abs=8.7738e-05 base_ms=59.677 packed_ms=49.309 1.210x
+draft4 Stream B=2 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=114.770 packed_ms=50.144 2.289x
+draft4 Stream B=3 matrices=413 bytes=2401189888 runs=11 max_abs=9.91821e-05 base_ms=133.914 packed_ms=50.724 2.640x
+draft4 Stream B=4 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=155.703 packed_ms=55.704 2.795x
+draft4 Stream B=5 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=229.766 packed_ms=61.617 3.729x
+GATHER_RESULT q8_only draft_ms=3845.30 gather_ms=3738.12 vs_draft=1.029x vs_ordinary=1.553x
+logits Stream B=1 matrices=1 bytes=540344320 runs=30 max_abs=2.28882e-05 base_ms=12.372 packed_ms=10.473 1.181x
+logits Stream B=2 matrices=1 bytes=540344320 runs=30 max_abs=2.67029e-05 base_ms=10.749 packed_ms=10.284 1.045x
+logits Stream B=3 matrices=1 bytes=540344320 runs=30 max_abs=2.28882e-05 base_ms=10.731 packed_ms=10.411 1.031x
+logits Stream B=4 matrices=1 bytes=540344320 runs=30 max_abs=2.67029e-05 base_ms=13.895 packed_ms=11.346 1.225x
+logits Stream B=5 matrices=1 bytes=540344320 runs=30 max_abs=3.05176e-05 base_ms=17.147 packed_ms=12.300 1.394x
+LOGITS_RESULT native_ms=897.19 packed_ms=798.95 ratio=1.123x
+native 0 Stream B=1 matrices=413 bytes=2401189888 runs=11 max_abs=8.7738e-05 base_ms=58.981 packed_ms=50.893 1.159x
+native 1 Stream B=1 matrices=413 bytes=2401189888 runs=11 max_abs=8.7738e-05 base_ms=57.442 packed_ms=46.266 1.242x
+native 1 Stream B=1 matrices=413 bytes=2401189888 runs=11 max_abs=8.7738e-05 base_ms=57.382 packed_ms=46.305 1.239x
+native 0 Stream B=1 matrices=413 bytes=2401189888 runs=11 max_abs=8.7738e-05 base_ms=56.974 packed_ms=47.626 1.196x
+OUTPUT_RESULT normal=49.260 native=46.285 speedup=1.064x
+DRAFT_RESULT q8_only calls=127->76 ordinary_ms=5806.69 verify_ms=3845.30 saved_ms=1961.39 ratio=1.510x

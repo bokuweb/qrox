@@ -1544,3 +1544,16 @@ B=512 の Expert 演算を量子化別のテンソル数で加重した hot 比�
 保存した比較出力は hot と一致。32スレッドの正しさの検証で参照計算との最大絶対誤差は
 2.19345e-5。32コアでの速度、実モデルでの生成と長文6件の所要時間は未測定。
 再現には VNNI 対応 Linux で `./build.sh --verify-only && ./profile-combined.sh 2 208 wide` を使う。
+
+### MTP と出力層の同時再配置
+
+`gather4` / `gather6` は `draft4` / `draft6` と同じ候補生成条件で、本体の全語彙出力層も AVX-512 用に並べ替える実験モード。最初のグラフ構築時に 16,384 行だけを元の Q8_0 に復元する。候補用の追加重みは従来と同じ 34 MiB。全語彙のコピーを保持しない。起動時間やファイルマッピングを含むピーク RSS は別途測定が必要。
+
+```sh
+python3 workload.py "$model" cases.json --threads 32 --modes base epyc4 draft4 gather4 --runs 3 --out build/compare-gather4
+python3 workload.py "$model6" cases.json --threads 32 --modes base epyc6 draft6 gather6 --runs 3 --out build/compare-gather6
+```
+
+- [出力層のみの合成比較](profiles/logits-52082277600.txt) では EPYC 9V45 の 2 スレッド、各幅 30 回、実測した検証幅の頻度で加重して 914.95 → 802.47 ms。幅 1 で 1.204 倍、幅 5 で 1.410 倍。最大絶対誤差は 3.052e-5 以下。
+- [実モデルの動作確認](profiles/m1-qwen4/gather.jsonl) では M1 Pro の Q4 で出力 12 ID が一致し、どちらも 3 候補中 2 採用。検証専用の `QROX_Q8=test-output` はスカラー計算で 17.04 秒、再配置なしは 5.50 秒。各 1 回で EPYC の速度比較には使えない。通常配置と 2 ブロック配置の復元は `build/dense` で境界行と重複 ID を含め元のバイト列と照合する。
+- [413 行列の合成比較](profiles/gather-52082701376.txt) は EPYC 9V45、2 スレッド。各幅を 11 回ずつ測定し、draft4 → gather4 → gather4 → draft4 の順で各中央値を設定ごとに平均した。上記の 76 回の検証幅で加重すると 3845.30 → 3738.12 ms（1.029 倍）。通常の epyc4 の 127 回分 5806.69 ms と比べて 1.553 倍。候補生成、Expert、Attention 等を除く Q8_0 本体だけの比較で、実モデル全体の倍率や 6 並列の結果ではない。

@@ -24,6 +24,7 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool,bool bf=fa
     auto *packed=w;
     auto begin=Clock::now();
     auto buf=install_pack(ctx,packed);
+    printf("repack K=%d rows=%d ms=%.2f\n",k,rows,std::chrono::duration<double,std::milli>(Clock::now()-begin).count());
     if(!bf && rows>=32 && rows%16==0) {
         using Gather=bool (*)(const ggml_tensor *,const int32_t *,int,void *);
         auto gather=(Gather)ggml_backend_reg_get_proc_address(ggml_backend_cpu_reg(),"qrox_gather_q8");
@@ -35,7 +36,6 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool,bool bf=fa
         for(int i=0;i<6;++i) if(memcmp(result.data()+i*w->nb[1],
             (const uint8_t *)w->data+ids[i]*w->nb[1],w->nb[1])) std::abort();
     }
-    printf("repack K=%d rows=%d ms=%.2f\n",k,rows,std::chrono::duration<double,std::milli>(Clock::now()-begin).count());
     const bool edges=getenv("QROX_Q8_EDGES");
     const std::vector<int> batches=edges
         ? std::vector<int>{6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,23,24,31,36,37}
