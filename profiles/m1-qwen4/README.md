@@ -456,3 +456,35 @@ done
 [全 8 試行](mtp-indexed.jsonl) で出力トークン ID 列の SHA-256 が一致した。入力は 1 種類で、長文抽出の正解率はこの比較では測っていない。候補生成は破棄分を含む draft の合計で、キャッシュ更新とサンプリングを除く。論理 GB は本体の検証ごとに Q8_0 行列を 1 回、候補ごとに候補用出力重みを 1 回読む仮定。ja32 から ja8 にすると候補用重みは 68 MiB から 17 MiB になるが、検証が 10 回増え、合計は約 17.66 GB 増えた。
 
 右端は [EPYC 9V74 の合成測定](../widths-51983369715.txt) で再配置した Q8_0 行列の 1 行処理 127 回分を、トレースの各検証幅に対応する処理時間の合計で割った値。候補生成などの時間を含まず、実機の生成速度比には使えない。手元では 2 巡とも通常生成が最速だったため、候補の絞り込みは明示指定時のみ有効にする。
+
+## 入力語を優先する 8,192 語の候補生成
+
+549edb5、M1 Pro 32 GiB、CPU 4 スレッド。実モデル UD-Q4_K_M と合成の日本語入力 1 件で 55 → 128 トークンを生成した。[全 6 試行](mtp-context.jsonl) で出力 ID 列の SHA-256 が一致。単独速度は最初の 1 語を除く 127 語をデコード秒数で割った。サーバー起動、候補語彙の構築、入力処理は含まない。
+
+| 設定 | 前半 tok/s | 逆順 tok/s | 採用 / 提案 | 本体呼び出し | 論理 GB |
+|---|---:|---:|---:|---:|---:|
+| ctx8 | 1.374 | 7.278 | 45 / 70 | 82 | 199.00 |
+| ja8 | 1.903 | 6.254 | 41 / 71 | 86 | 208.64 |
+| base | 6.626 | 4.249 | — | 127 | 304.95 |
+
+両候補とも重み 17 MiB と ID 32 KiB を追加する。上と同じ計算で本体 Q8_0 と候補出力の合計は ja8 比 9.64 GB（4.62%）減った。Expert やキャッシュは含まず、DRAM の実測値ではない。別試行の ja32 は 190.98 GB だった。
+
+35.18 GB のモデルは物理メモリより大きく、初回にシステム全体で約 4,856 MiB のスワップ使用を観測。順序で速度の順位が逆転しており、高速化は未確認。長文 6 件と EPYC は今回未測定。
+
+```sh
+for entry in ctx8-a ja8-a base-a base-b ja8-b ctx8-b; do
+  vocab=${entry%-*}
+  out="build/prompt-$entry"
+  if [ "$vocab" = base ]; then
+    python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 \
+      --single-only --low-memory --modes base --runs 1 --out "$out"
+  else
+    QROX_MTP_CACHE_ONLY=1 QROX_MTP_TRACE=1 QROX_VERIFY_DOT=1 QROX_MTP_BACKOFF=1 \
+    QROX_MTP_PREFIX=0.95 QROX_MTP_TIMING=1 QROX_MTP_VOCAB="$vocab" \
+      python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 \
+      --single-only --low-memory --modes mtp4 --mtp-min 0.8 --runs 1 --out "$out"
+    python3 mtp_profile.py "$out/mtp4-0-1.log" --generated 128 --timing \
+      --q8-passes
+  fi
+done
+```
