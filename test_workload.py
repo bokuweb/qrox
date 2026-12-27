@@ -133,6 +133,13 @@ class Rankings(unittest.TestCase):
             base = kernel_options(args, "epyc"+suffix)
             self.assertEqual(kernel_options(args, "share"+suffix), dict(base, QROX_SHARE_SIX="1"))
 
+    def test_cluster_six(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for suffix in ("4", "6"):
+            base = kernel_options(args, "share"+suffix)
+            self.assertNotIn("QROX_CLUSTER_SIX", base)
+            self.assertEqual(kernel_options(args, "cluster"+suffix), dict(base, QROX_CLUSTER_SIX="1"))
+
     def test_epyc_presets(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         for mode, four in (("epyc4", "1"), ("epyc6", "0")):
