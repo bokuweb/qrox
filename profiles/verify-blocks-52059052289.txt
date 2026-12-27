@@ -1,0 +1,26 @@
+Kernel=BLOCKS
+Model name:                              AMD EPYC 9V45 96-Core Processor
+Matched pair=0 contiguous=0
+Matched pair=0 contiguous=1
+Matched pair=1 contiguous=0
+Matched pair=1 contiguous=1
+VerifyBLOCKS=0
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=8.01086e-05 base_ms=104.508 packed_ms=48.080 2.174x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=122.028 packed_ms=48.152 2.534x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=145.346 packed_ms=51.250 2.836x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=203.738 packed_ms=55.061 3.700x
+VerifyBLOCKS=1
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=8.01086e-05 base_ms=105.789 packed_ms=46.469 2.277x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=122.774 packed_ms=50.888 2.413x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=143.968 packed_ms=50.786 2.835x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=203.523 packed_ms=54.579 3.729x
+VerifyBLOCKS=1
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=8.01086e-05 base_ms=105.842 packed_ms=46.487 2.277x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=122.108 packed_ms=50.761 2.406x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=144.268 packed_ms=50.704 2.845x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=208.033 packed_ms=55.414 3.754x
+VerifyBLOCKS=0
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=8.01086e-05 base_ms=107.184 packed_ms=48.181 2.225x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=124.474 packed_ms=48.350 2.574x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=149.572 packed_ms=50.832 2.942x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=209.903 packed_ms=55.638 3.773x

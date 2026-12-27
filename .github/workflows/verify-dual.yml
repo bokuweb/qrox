@@ -4,7 +4,7 @@ on:
     inputs:
       kernel:
         type: choice
-        options: [DUAL, BLOCKS]
+        options: [DUAL, BLOCKS, TWO]
         default: DUAL
 permissions:
   contents: read
@@ -21,24 +21,29 @@ jobs:
           KERNEL: ${{ inputs.kernel }}
         run: |
           echo "Kernel=$KERNEL"
-          case "$KERNEL" in DUAL|BLOCKS) ;; *) exit 1 ;; esac
+          case "$KERNEL" in
+            DUAL) mode=1; solo=DUAL ;;
+            BLOCKS) mode=1; solo=FOUR ;;
+            TWO) mode=two; KERNEL=BLOCKS; solo=FOUR ;;
+            *) exit 1 ;;
+          esac
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
           export QROX_Q8=1
           for pair in 0 1; do
             for contiguous in 0 1; do
-              for flag in 0 1; do
+              for flag in 0 "$mode"; do
                 env QROX_DUMP_DENSE="$RUNNER_TEMP/out-$flag" "QROX_Q8_VERIFY_${KERNEL}=$flag" \
-                  "QROX_Q8_${KERNEL/BLOCKS/FOUR}=$flag" QROX_Q8_PAIR=$pair QROX_CONTIGUOUS=$contiguous \
+                  "QROX_Q8_${solo}=$flag" QROX_Q8_PAIR=$pair QROX_CONTIGUOUS=$contiguous \
                   build/dense 7 1 >/dev/null
               done
-              cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-1"
+              cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-$mode"
               echo "Matched pair=$pair contiguous=$contiguous"
             done
           done
           export QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_VERIFY_WIDTHS=1 QROX_MTP_WIDTHS=1
-          for flag in 0 1 1 0; do
+          for flag in 0 "$mode" "$mode" 0; do
             echo "Verify${KERNEL}=$flag"
             env "QROX_Q8_VERIFY_${KERNEL}=$flag" build/dense 2 9
           done

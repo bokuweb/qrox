@@ -445,12 +445,13 @@ class qrox_dense final : public tensor_traits_base {
             const char *v=std::getenv("QROX_Q8_VERIFY_DUAL");
             return v && !std::strcmp(v,"1");
         }();
-        static const bool verify_blocks=[] {
+        static const int verify_blocks=[] {
             const char *v=std::getenv("QROX_Q8_VERIFY_BLOCKS");
-            return v && !std::strcmp(v,"1");
+            if(v && !std::strcmp(v,"two")) return 2;
+            return v && !std::strcmp(v,"1") ? 5 : 0;
         }();
         const bool two_blocks=verify_blocks && !verify_split && !verify_dual &&
-                              n>=2 && n<=5 && groups==1 && nb%2==0;
+                              n>=2 && n<=verify_blocks && groups==1 && nb%2==0;
         static const bool four=[] {
             const char *v=std::getenv("QROX_Q8_FOUR");
             return v && !std::strcmp(v,"1");
