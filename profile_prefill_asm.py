@@ -1,4 +1,4 @@
-"""Count stack references in standalone Q8 kernels, outside the ggml dispatcher."""
+"""Count VNNI instructions, broadcasts and stack references in standalone Q8 kernels, outside the ggml dispatcher."""
 import argparse
 from pathlib import Path
 import re
@@ -33,7 +33,7 @@ def main():
                 ("packed", "template<int N,bool packed=false,bool resume=false",
                  "project_two<6,true>(a,b,x,nb,y,y+16,stride)"),
                 ("quad", "template<int B> static void project_quad",
-                 "project_quad(a,nb/"+str(pair)+",x,nb,y,stride)"),
+                 f"project_quad(a,nb/{pair},x,nb,y,stride)"),
                 ("registers", "template<int B> static void project_registers",
                  "project_registers(a,b,x,nb,y,stride)"),
             ):
@@ -44,9 +44,14 @@ def main():
                 lines = asm.read_text().splitlines()
                 dots = sum(bool(re.match(r"\s*vpdpbusd\s", line)) for line in lines)
                 stack = sum("(%rsp" in line and "%zmm" in line for line in lines)
+                broadcasts = sum(bool(re.match(r"\s*(?:vpbroadcastd|vbroadcastss)\s", line))
+                                 or "{1to16}" in line for line in lines)
+                loads = sum(bool(re.match(r"\s*vmov\w+\s+[^%]*\(%[^)]*\),\s*%zmm", line))
+                            and "(%rsp" not in line for line in lines)
                 if not dots:
                     raise RuntimeError("no VNNI instructions found")
-                print(f"{mode} pair={pair-1} vpdpbusd={dots} zmm_rsp={stack}")
+                print(f"{mode} pair={pair-1} vpdpbusd={dots} zmm_rsp={stack} "
+                      f"broadcasts={broadcasts} zmm_mov_loads={loads}")
 
 
 if __name__ == "__main__":

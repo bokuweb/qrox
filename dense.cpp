@@ -147,6 +147,7 @@ int main(int argc,char **argv) {
     if(getenv("QROX_Q8_EDGES")) {
         run(8192,260,nth,reps,pool);
         run(256,48,nth,reps,pool);
+        run(256,8192,nth,reps,pool);
         run(2048,64,nth,reps,pool);
         run(4096,96,nth,reps,pool);
         ggml_threadpool_free(pool);

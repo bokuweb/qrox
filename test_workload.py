@@ -75,6 +75,7 @@ class Rankings(unittest.TestCase):
         self.assertTrue(prefill_dual_enabled(412, {"QROX_Q8_PREFILL_DUAL": "panel"}))
         self.assertTrue(prefill_dual_enabled(412, {"QROX_Q8_PREFILL_DUAL": "registers"}))
         self.assertTrue(prefill_dual_enabled(412, {"QROX_Q8_PREFILL_DUAL": "quad"}))
+        self.assertTrue(prefill_dual_enabled(412, {"QROX_Q8_PREFILL_DUAL": "quad256"}))
         self.assertFalse(prefill_dual_enabled(412, {"QROX_Q8_PREFILL_DUAL": "other"}))
         self.assertFalse(prefill_dual_enabled(0, enabled))
         self.assertFalse(prefill_dual_enabled(412, {}))

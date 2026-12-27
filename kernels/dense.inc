@@ -609,6 +609,7 @@ private:
 #if QROX_VNNI
         static const int prefill_dual=[] {
             const char *v=std::getenv("QROX_Q8_PREFILL_DUAL");
+            if(v && !std::strcmp(v,"quad256")) return 6;
             if(v && !std::strcmp(v,"quad")) return 5;
             if(v && !std::strcmp(v,"registers")) return 4;
             if(v && !std::strcmp(v,"panel")) return 3;
@@ -763,7 +764,8 @@ private:
             const int blocks=n/6;
             const int tasks=tiles/2*blocks;
             auto run=[&](const auto *weights,int count) {
-                if(prefill_dual==5 && n>=16 && tiles%4==0) {
+                const bool quad=prefill_dual==5 || (prefill_dual==6 && nb==8 && rows==8192);
+                if(quad && n>=16 && tiles%4==0) {
                     for(int task=int(int64_t(tasks)*ith/nth);task<int(int64_t(tasks)*(ith+1)/nth);++task) {
                         const int r=4*(task/(2*blocks)), col=6*((task/2)%blocks), half=3*(task%2);
                         auto *y=(float*)op->data+size_t(col+half)*rows+16*r;

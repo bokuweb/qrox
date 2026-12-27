@@ -26,6 +26,10 @@ on:
         description: Compare 32 x 6 and 64 x 3
         type: boolean
         default: false
+      quad256:
+        description: Use four tiles only for 256 x 8192
+        type: boolean
+        default: false
       long_prompt:
         description: Measure 512 tokens in groups of 16 matrices
         type: boolean
@@ -74,7 +78,7 @@ jobs:
           fi
           for pair in 0 1; do
             for contiguous in 0 1; do
-              for flag in 0 1 packed panel registers quad; do
+              for flag in 0 1 packed panel registers quad quad256; do
                 QROX_DUMP_DENSE="$RUNNER_TEMP/out-$flag" QROX_Q8_PREFILL_DUAL=$flag \
                   QROX_Q8_EDGES=1 QROX_Q8_PAIR=$pair QROX_CONTIGUOUS=$contiguous \
                   build/dense 7 1 >/dev/null
@@ -84,6 +88,7 @@ jobs:
               cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-panel"
               cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-registers"
               cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-quad"
+              cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-quad256"
               echo "Matched pair=$pair contiguous=$contiguous"
             done
           done
@@ -94,7 +99,8 @@ jobs:
           if [[ "${{ inputs.panel }}" == true ]]; then flags=(packed panel panel packed); fi
           if [[ "${{ inputs.registers }}" == true ]]; then flags=(packed registers registers packed); fi
           if [[ "${{ inputs.quad }}" == true ]]; then export QROX_STREAM_SHAPES=1; flags=(registers quad quad registers); fi
-          if [[ ( "${{ inputs.registers }}" == true || "${{ inputs.quad }}" == true ) && "${{ inputs.look }}" != true ]]; then
+          if [[ "${{ inputs.quad256 }}" == true ]]; then export QROX_STREAM_SHAPES=1; flags=(registers quad256 quad256 registers); fi
+          if [[ "${flags[0]}" == registers || "${flags[1]}" == registers ]]; then
             python3 profile_prefill_asm.py --march native
             for mode in "${flags[0]}" "${flags[1]}"; do
               QROX_Q8_PREFILL_DUAL=$mode QROX_STREAM_DUMP="$RUNNER_TEMP/stream-$mode" build/dense 2 4
