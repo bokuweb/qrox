@@ -25,7 +25,7 @@ fi
 if [[ $compare == 1 ]]; then
     export QROX_PACK=${QROX_PACK:-1}
     if [[ ${QROX_COMPARE_SPARSE:-0} == 1 ]]; then
-        echo "base = six columns, qrox = sparse dispatch"
+        echo "base = six columns, qrox = sparse dispatch ${QROX_SPARSE_MODE:-1}"
     elif [[ ${QROX_COMPARE_CLUSTER:-0} == 1 ]]; then
         echo "base = six columns, qrox = clustered six columns"
     elif [[ ${QROX_COMPARE_SIX:-0} == 1 ]]; then
@@ -98,7 +98,7 @@ for v in base qrox qrox base; do
     if [[ $v == qrox && ${QROX_PACK:-0} == 1 ]]; then export PROFILE_PACK=1; else unset PROFILE_PACK; fi
     if [[ ${QROX_COMPARE_SPARSE:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_SHARE_SIX=1 QROX_SPARSE_DISPATCH=0
-        if [[ $v == qrox ]]; then export QROX_SPARSE_DISPATCH=1; fi
+        if [[ $v == qrox ]]; then export QROX_SPARSE_DISPATCH=${QROX_SPARSE_MODE:-1}; fi
     elif [[ ${QROX_COMPARE_CLUSTER:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_SHARE_SIX=1 QROX_CLUSTER_SIX=0
         if [[ $v == qrox ]]; then export QROX_CLUSTER_SIX=1; fi

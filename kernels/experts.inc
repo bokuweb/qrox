@@ -116,12 +116,13 @@ class qrox_traits final : public tensor_traits_base {
             load[t]+=cost(e);
         }
     }
-    static bool sparse_routes(const ggml_tensor *ids) {
-        static const bool enabled=[] {
+    static int sparse_routes(const ggml_tensor *ids) {
+        static const int mode=[] {
             const char *v=std::getenv("QROX_SPARSE_DISPATCH");
-            return v && !std::strcmp(v,"1");
+            if(v && !std::strcmp(v,"bits")) return 2;
+            return int(v && !std::strcmp(v,"1"));
         }();
-        return enabled && ggml_nelements(ids)<=48;
+        return ggml_nelements(ids)<=48 ? mode : 0;
     }
     bool work_size(int nth,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT_ID) return false;
@@ -198,7 +199,35 @@ class qrox_traits final : public tensor_traits_base {
         }();
         const bool active_rows=active_enabled && !sparse && ids->ne[1]>=16 && used==8 &&
                                (streams==1 || streams==used) && nth>1;
-        if(sparse && ith==0) {
+        if(sparse && ith==0 && sparse_routes(ids)==2) {
+            // Two levels of masks enumerate (expert, slot) in ascending order.
+            // Only initialize a slot mask on the first visit to its expert.
+            uint64_t present[4]={}, routes[256];
+            for(int s=0;s<ggml_nelements(ids);++s) {
+                const int e=expert(s);
+                if(e<0) {
+                    memset(output(s),0,rows*sizeof(float));
+                    continue;
+                }
+                auto &word=present[e>>6];
+                const uint64_t bit=uint64_t(1)<<(e&63);
+                if(!(word&bit)) routes[e]=0;
+                word|=bit;
+                routes[e]|=uint64_t(1)<<s;
+            }
+            int count=0, active=0;
+            for(int j=0;j<4;++j) {
+                for(auto mask=present[j];mask;mask&=mask-1) {
+                    const int e=j*64+__builtin_ctzll(mask);
+                    groups[++active]=e;
+                    start[e]=count;
+                    for(auto bits=routes[e];bits;bits&=bits-1)
+                        slots[count++]=__builtin_ctzll(bits);
+                    start[e+1]=count;
+                }
+            }
+            groups[0]=active;
+        } else if(sparse && ith==0) {
             // Sort by Expert then slot, preserving the dense scatter's order.
             int count=0, active=0;
             for(int s=0;s<ggml_nelements(ids);++s) {

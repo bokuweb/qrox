@@ -21,10 +21,11 @@ if [[ ${3:-} == prompt ]]; then
     done
     exit 0
 fi
-if [[ ${3:-} == sparse || ${3:-} == cluster || ${3:-} == six || ${3:-} == six-upstream ]]; then
+if [[ ${3:-} == bits || ${3:-} == sparse || ${3:-} == cluster || ${3:-} == six || ${3:-} == six-upstream ]]; then
     unset PROFILE_ROUTES PROFILE_PREFILL PROFILE_ALL_BATCHES
     export PROFILE_DECODE=1 PROFILE_SIX=profiles/m1-qwen4/six.routes
-    if [[ $3 == sparse ]]; then
+    if [[ $3 == bits || $3 == sparse ]]; then
+        if [[ $3 == bits ]]; then export QROX_SPARSE_MODE=bits; fi
         export QROX_COMPARE_SIX=1 QROX_COMPARE_SPARSE=1
     elif [[ $3 == cluster ]]; then
         export QROX_COMPARE_SIX=1 QROX_COMPARE_CLUSTER=1
