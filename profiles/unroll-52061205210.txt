@@ -1,0 +1,88 @@
+https://github.com/bokuweb/qrox/actions/runs/52061205210
+579c564, 2 threads, width 4, folded Q4/Q5 vs unrolled groups, ledger routes for B>=128, random routes otherwise, synthetic Expert graphs
+Model name:                              AMD EPYC 9V45 96-Core Processor
+packed q4_K K=2048 N=5 max_abs=1.52588e-05 VNNI=1 vec_dot_us=98.5 packed_us=39.3 2.507x
+packed q4_K K=2048 N=6 max_abs=1.52588e-05 VNNI=1 vec_dot_us=118.5 packed_us=45.4 2.609x
+packed q4_K K=2048 N=7 max_abs=1.52588e-05 VNNI=1 vec_dot_us=138.6 packed_us=51.6 2.687x
+packed q4_K K=2048 N=8 max_abs=1.52588e-05 VNNI=1 vec_dot_us=157.8 packed_us=57.9 2.725x
+packed q5_K K=512 N=5 max_abs=0 VNNI=1 vec_dot_us=166.5 packed_us=48.3 3.447x
+packed q5_K K=512 N=6 max_abs=0 VNNI=1 vec_dot_us=199.7 packed_us=54.6 3.659x
+packed q5_K K=512 N=7 max_abs=0 VNNI=1 vec_dot_us=231.5 packed_us=60.9 3.804x
+packed q5_K K=512 N=8 max_abs=0 VNNI=1 vec_dot_us=265.0 packed_us=68.0 3.897x
+packed q5_K K=2048 N=5 max_abs=0 VNNI=1 vec_dot_us=141.3 packed_us=41.7 3.387x
+packed q5_K K=2048 N=6 max_abs=0 VNNI=1 vec_dot_us=170.4 packed_us=47.3 3.604x
+packed q5_K K=2048 N=7 max_abs=0 VNNI=1 vec_dot_us=202.1 packed_us=54.4 3.713x
+packed q5_K K=2048 N=8 max_abs=0 VNNI=1 vec_dot_us=228.2 packed_us=59.8 3.813x
+packed q4_K K=2048 N=1 max_abs=3.8147e-06 VNNI=1 vec_dot_us=20.4 packed_us=14.2 1.437x
+packed q4_K K=2048 N=2 max_abs=5.72205e-06 VNNI=1 vec_dot_us=39.8 packed_us=19.7 2.020x
+packed q4_K K=2048 N=3 max_abs=5.72205e-06 VNNI=1 vec_dot_us=63.0 packed_us=27.5 2.294x
+packed q4_K K=2048 N=4 max_abs=5.72205e-06 VNNI=1 vec_dot_us=80.5 packed_us=33.5 2.401x
+packed q5_K K=512 N=1 max_abs=0 VNNI=1 vec_dot_us=34.1 packed_us=20.6 1.654x
+packed q5_K K=512 N=2 max_abs=0 VNNI=1 vec_dot_us=67.3 packed_us=27.0 2.491x
+packed q5_K K=512 N=3 max_abs=0 VNNI=1 vec_dot_us=100.4 packed_us=33.0 3.042x
+packed q5_K K=512 N=4 max_abs=0 VNNI=1 vec_dot_us=134.3 packed_us=41.2 3.259x
+packed q5_K K=2048 N=1 max_abs=0 VNNI=1 vec_dot_us=28.9 packed_us=17.1 1.695x
+packed q5_K K=2048 N=2 max_abs=0 VNNI=1 vec_dot_us=57.5 packed_us=22.4 2.566x
+packed q5_K K=2048 N=3 max_abs=0 VNNI=1 vec_dot_us=85.5 packed_us=28.7 2.980x
+packed q5_K K=2048 N=4 max_abs=0 VNNI=1 vec_dot_us=115.7 packed_us=35.9 3.223x
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q4_K K=2048 B=1 max_abs=0
+q4_K K=2048 B=6 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+B type K baseline_us qrox_us speedup
+1 iq4_xs 2048 165.3 160.6 1.029x
+1 q4_K 2048 103.0 104.9 0.982x
+1 q5_K 512 292.9 302.2 0.969x
+1 q5_K 2048 287.6 286.6 1.004x
+1 q6_K 512 282.5 293.9 0.961x
+Weighted sum (ms) 23.82 24.21 0.984x
+6 iq4_xs 2048 990.6 960.3 1.031x
+6 q4_K 2048 574.4 590.8 0.972x
+6 q5_K 512 1635.0 1734.7 0.943x
+6 q5_K 2048 1654.5 1631.6 1.014x
+6 q6_K 512 1738.0 1802.6 0.964x
+Weighted sum (ms) 136.12 139.76 0.974x
+128 iq4_xs 2048 8183.4 8039.9 1.018x
+128 q4_K 2048 5033.8 5244.9 0.960x
+128 q5_K 512 9872.9 9686.4 1.019x
+128 q5_K 2048 9216.0 9377.4 0.983x
+128 q6_K 512 13461.2 13097.2 1.028x
+Weighted sum (ms) 943.63 945.18 0.998x
+512 iq4_xs 2048 16866.8 17156.4 0.983x
+512 q4_K 2048 18835.4 19401.4 0.971x
+512 q5_K 512 28078.8 28498.3 0.985x
+512 q5_K 2048 25059.9 25301.7 0.990x
+512 q6_K 512 26270.6 26981.5 0.974x
+Weighted sum (ms) 2683.61 2738.39 0.980x

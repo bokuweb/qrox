@@ -2,10 +2,6 @@ name: Compare packed Q4/Q5 or Q6 scale factors
 on:
   workflow_dispatch:
     inputs:
-      unroll:
-        description: Compare folded Q4 and Q5 with unrolled groups
-        type: boolean
-        default: false
       fold:
         description: Compare Q4 and Q5 with precomputed activation sums
         type: boolean
@@ -38,16 +34,12 @@ jobs:
           if [[ "${{ inputs.q6 }}" == true ]]; then
             export PROFILE_Q6=1 QROX_Q6=1 QROX_Q6_FACTORS=1 QROX_PAIR_FACTORS=0
           fi
-          if [[ "${{ inputs.unroll }}" == true ]]; then
-            export QROX_FOLD_SUMS=1 QROX_UNROLL_GROUPS=1 PROFILE_ALL_BATCHES=1
-          elif [[ "${{ inputs.fold }}" == true ]]; then
+          if [[ "${{ inputs.fold }}" == true ]]; then
             export QROX_FOLD_SUMS=1
           fi
           build/packed
           build/verify
-          if [[ "${{ inputs.unroll }}" == true ]]; then
-            export QROX_COMPARE_UNROLL=1
-          elif [[ "${{ inputs.fold }}" == true ]]; then
+          if [[ "${{ inputs.fold }}" == true ]]; then
             export QROX_COMPARE_FOLD=1
           else
             export QROX_COMPARE_FACTORS=1
