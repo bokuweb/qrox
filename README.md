@@ -1633,3 +1633,25 @@ python3 compare_replay.py build/replay-ref build/replay-kv
 後者は 2 ブロックで末尾判定を共有し、範囲外になる場合は現在の組を参照する。全条件で先読みなしの出力 6,401,792 バイトと一致。EPYC では両案とも遅くなり、単独生成への追加は取りやめた。6 列の先読みは従来どおり。c7a.8xlarge の実モデルでの測定は含まない。
 
 再現には別の作業ツリーで [初版](https://github.com/bokuweb/qrox/commit/5d4ce8d) または [修正版](https://github.com/bokuweb/qrox/commit/d2eca7d) を使い、Linux AVX-512 VNNI 環境で `./build.sh --verify-only && python3 profile_decode_asm.py --ahead` を実行する。
+
+### Q4_K / Q5_K の補正を VPDPWSSD にまとめる実験
+
+`workload.py --modes base tile4 mins4`（UD-Q6_K は `base tile6 mins6`）で比較できる。
+mins は tile の設定に `QROX_TILE_MINS=1` を追加する。K=2048 の packed Expert
+gate/up の標準タイルで、32要素ごとの活性値の和と最小値係数を16ビットずつ
+2組にまとめて積和する。既存の作業領域を再利用し、重みと確保するバッファのサイズは同じ。
+単独生成用のカーネルは変わらない。
+
+`./profile-combined.sh 2 208 mins` で同じ実行ファイルを ABBA 順に測る。
+EPYC 9V45、2スレッド、合成重みと実モデルのルーティング記録を使用。
+[初回](profiles/mins-52088269421.txt)に down まで含めると Q5_K down は B=128 で
+0.966倍、B=512 で1.000倍だったため除外した。
+[gate/up 限定](profiles/mins-52088607189.txt)では packed 経路の比較を memcmp で検証した。
+
+| B | Q4_K gate/up | Q5_K gate/up | UD-Q4_K_M Expert 加重 | UD-Q6_K Expert 加重 |
+|---|---:|---:|---:|---:|
+| 128 | 0.988x | 1.055x | 1.017x | 1.039x |
+| 512 | 1.000x | 1.061x | 1.009x | 1.019x |
+
+変更対象外の Q6_K も最大3.7%変動した。加重値の改善には測定の揺れが含まれる。
+実モデル全体の速度や6並列の完了時間への効果は未確認のため、既定にはしていない。

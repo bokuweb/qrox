@@ -78,7 +78,7 @@ def prefill_dual_enabled(packed8, env):
 EPYC_MTP = {"draft4": "all4", "draft6": "pack6", "gather4": "all4", "gather6": "pack6"}
 EPYC_MODES = {**EPYC_MTP, "epyc4": "all4", "epyc6": "pack6",
               "hot4": "all4", "hot6": "pack6", "wide4": "all4", "wide6": "pack6",
-              "tile4": "all4", "tile6": "pack6"}
+              "tile4": "all4", "tile6": "pack6", "mins4": "all4", "mins6": "pack6"}
 
 
 def kernel_options(args, mode):
@@ -95,8 +95,10 @@ def kernel_options(args, mode):
                        QROX_Q8="1", QROX_SKIP_LOGITS="0", QROX_Q8_PAIR="0",
                        QROX_CONTIGUOUS="1", QROX_Q8_DECODE_BLOCKS="1", QROX_Q8_SIX_DUAL="1",
                        QROX_Q8_PREFILL_DUAL="packed")
-        if mode in ("tile4", "tile6"):
+        if mode in ("tile4", "tile6", "mins4", "mins6"):
             options.update(QROX_EXPERT_WIDTH="wide", QROX_TILE_VNNI="1")
+        if mode in ("mins4", "mins6"):
+            options["QROX_TILE_MINS"] = "1"
         if mode in EPYC_MTP:
             # gather modes reconstruct only the selected Q8 rows from packed tiles.
             options.update(QROX_SKIP_LOGITS="0" if mode.startswith("gather") else "1",

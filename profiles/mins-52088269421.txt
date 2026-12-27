@@ -1,0 +1,26 @@
+https://github.com/bokuweb/qrox/actions/runs/52088269421
+4a2fd7b, synthetic Expert weights, 2 threads, ledger routes, tile vs paired minima (gate/up and down)
+Model name:                              AMD EPYC 9V45 96-Core Processor
+base = wide with i32 minima, qrox = paired VNNI minima
+128 iq4_xs 2048 4207.2 4197.8 1.002x
+128 q4_K 2048 3856.4 3842.6 1.004x
+128 q5_K 512 6575.0 6809.2 0.966x
+128 q5_K 2048 5801.8 5390.2 1.076x
+128 q6_K 512 6612.2 6649.1 0.994x
+128 q6_K 2048 4631.8 4611.8 1.004x
+Weighted sum (ms) 608.55 608.94 0.999x
+UD-Q6_K weighted (ms) 672.47 659.82 1.019x
+512 iq4_xs 2048 11973.3 11954.9 1.002x
+512 q4_K 2048 11119.3 10821.5 1.028x
+512 q5_K 512 16120.4 16122.1 1.000x
+512 q5_K 2048 13626.8 12769.8 1.067x
+512 q6_K 512 16834.3 16745.1 1.005x
+512 q6_K 2048 12441.2 12357.3 1.007x
+Weighted sum (ms) 1593.85 1564.9 1.019x
+UD-Q6_K weighted (ms) 1706.6 1671.58 1.021x
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
