@@ -1,3 +1,4 @@
+#include <cstring>
 // Walk every Q8_0 matrix once per iteration. No activation dependencies:
 // this measures weight streaming and graph execution, not end-to-end inference.
 struct DenseShape { int k, rows, count; };
@@ -7,6 +8,7 @@ static constexpr DenseShape qwen4_dense[]={
     {2048,12288,30},{2048,248320,1}
 };
 static void stream(int nth,int reps,ggml_threadpool *pool) {
+    const bool native=getenv("QROX_STREAM_VERIFY_ROWS");
     const bool small=getenv("QROX_STREAM_SMALL");
     const bool body=getenv("QROX_STREAM_BODY");
     const bool solo=getenv("QROX_SOLO");
@@ -27,17 +29,20 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
                 ggml_quantize_chunk(w->type,sample.data(),(char*)w->data+r*w->nb[1],0,std::min(16,rows-r),k,nullptr);
             }
             auto *packed=w;
-            auto buf=body && rows==248320 ? nullptr : install_pack(ctx,packed);
+            auto buf=native || (body && rows==248320) ? nullptr : install_pack(ctx,packed);
             matrices.push_back({{w,packed},buf});
         }
     }
     if(!small && (matrices.size()!=413 || bytes!=2401189888ULL)) std::abort();
     const bool verify_widths=getenv("QROX_VERIFY_WIDTHS");
     const bool long_prompt=getenv("QROX_STREAM_512");
-    for(int b:{1,2,3,4,5,6,7,8,9,128,512}) {
+    for(int b:{1,2,3,4,5,6,7,8,9,17,128,512}) {
+        if(native) {
+            if((b<2 || b>5) && !(small && b==17)) continue;
+        } else if(b==17) continue;
         if(long_prompt!=(b==512)) continue;
         if(getenv("QROX_PREFILL_ONLY") && b<16) continue;
-        if(!long_prompt && (verify_widths ? b==128 : (b!=1 && b!=6 && b!=128))) continue;
+        if(!native && !long_prompt && (verify_widths ? b==128 : (b!=1 && b!=6 && b!=128))) continue;
         if(getenv("QROX_SHORT_VERIFY") && (b<2 || b>4)) continue;
         if(getenv("QROX_MTP_WIDTHS") && (b<2 || b>5)) continue;
         if(getenv("QROX_DECODE_ONLY") && b!=1 && b!=6) continue;
@@ -68,6 +73,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
                 std::generate_n((float*)x->data,ggml_nelements(x),draw);
                 for(int j=0;j<2;++j) {
                     auto *y=ggml_mul_mat(c,m.w[j],x);
+                    if(native) ggml_mul_mat_set_hint(y,j ? GGML_HINT_QROX_VERIFY_ROWS : GGML_HINT_QROX_VERIFY_DOT);
                     ggml_build_forward_expand(g[j],y);
                     out[j].push_back(y);
                 }
@@ -87,6 +93,10 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
             }
             for(size_t t=0;t<out[0].size();++t) {
                 auto *a=(float*)out[0][t]->data, *z=(float*)out[1][t]->data;
+                if(native && std::memcmp(a,z,ggml_nbytes(out[0][t]))) {
+                    fprintf(stderr,"Verification rows differ B=%d matrix=%zu\n",b,t);
+                    std::exit(1);
+                }
                 for(int64_t i=0;i<ggml_nelements(out[0][t]);++i) {
                     float diff=std::abs(a[i]-z[i]);
                     if(!(diff<=0.0001f+0.000003f*std::abs(a[i]))) {
@@ -100,7 +110,9 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
         }
         for(auto &v:ms) std::sort(v.begin(),v.end());
         auto median=[&](int j){return (ms[j][(runs-1)/2]+ms[j][runs/2])/2;};
-        printf("Stream B=%d matrices=%zu bytes=%zu runs=%d max_abs=%g base_ms=%.3f packed_ms=%.3f %.3fx\n",
+        if(native) printf("VerifyRows B=%d matrices=%zu bytes=%zu runs=%d max_abs=%g dot_ms=%.3f rows_ms=%.3f %.3fx\n",
+               b,count,streamed,runs,error,median(0),median(1),median(0)/median(1));
+        else printf("Stream B=%d matrices=%zu bytes=%zu runs=%d max_abs=%g base_ms=%.3f packed_ms=%.3f %.3fx\n",
                b,count,streamed,runs,error,median(0),median(1),median(0)/median(1));
         fflush(stdout);
     }

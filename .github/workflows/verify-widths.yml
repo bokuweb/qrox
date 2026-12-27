@@ -1,6 +1,11 @@
 name: Q8 speculative verification widths
 on:
   workflow_dispatch:
+    inputs:
+      rows:
+        description: Compare native Q8 row reuse for single-sequence verification on EPYC
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -15,6 +20,12 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.rows }}" == true ]]; then
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+            ./build.sh --verify-only
+            QROX_STREAM=1 QROX_STREAM_VERIFY_ROWS=1 build/dense 2 12
+            exit 0
+          fi
           ./build.sh --verify-only
           export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_VERIFY_WIDTHS=1
           for pair in 0 1; do
