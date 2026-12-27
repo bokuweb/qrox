@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 
@@ -20,11 +21,20 @@ inline void qrox_mask_ids(int32_t * out, const int32_t * ids, const float * w) {
     for (int j = 0; j < 8; ++j) out[j] = w[j] == 0 ? -1 : ids[j];
 }
 
+inline int qrox_history_mass() {
+    static const int pct=[] {
+        const char * v=std::getenv("QROX_HISTORY_MASS");
+        return v && (!std::strcmp(v,"40") || !std::strcmp(v,"50") || !std::strcmp(v,"60")) ? std::atoi(v) : 0;
+    }();
+    return pct;
+}
+
 // Batch-local approximation. Keep the union of the first 'floor' experts,
 // then reuse those weights for lower-ranked routes up to rank six.
 struct qrox_route_stats { int before=0, after=0, slots=0; };
 inline qrox_route_stats qrox_shared_routes(float * out, const float * w, const int32_t * ids,
-                                          size_t stride, int tokens, int floor, int width=0) {
+                                          size_t stride, int tokens, int floor, int width=0,
+                                          int mass_pct=qrox_history_mass()) {
     bool seen[256]={}, hot[256]={};
     qrox_route_stats stats;
     for (int t=0;t<tokens;++t) {
@@ -53,6 +63,20 @@ inline qrox_route_stats qrox_shared_routes(float * out, const float * w, const i
             out[j]=j<6 && active[ids[t*stride+j]] ? w[j] : 0;
             kept+=out[j];
             stats.slots+=out[j]!=0;
+        }
+        // If the prefix gives poor coverage, bring in the strongest missing
+        // routes until the requested fraction of the router mass is covered.
+        // Record them only in this sequence's history. hot is for stats only.
+        if (width && mass_pct) {
+            for (int j=0;j<8 && kept<sum*(0.01f*mass_pct);++j) {
+                if (out[j]!=0 || !(w[j]>0)) continue;
+                const int id=ids[t*stride+j];
+                out[j]=w[j];
+                kept+=w[j];
+                history[id]=true;
+                if (!hot[id]) { hot[id]=true; ++stats.after; }
+                ++stats.slots;
+            }
         }
         if (kept>0) {
             for (int j=0;j<8;++j) out[j]*=sum/kept;

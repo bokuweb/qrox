@@ -2590,3 +2590,29 @@ python3 workload.py "$model" build/key-source.json --hint-schema ledger-hint.jso
 4 条件で全 6 件の出力 SHA-256 が一致。全文のグラフ実行回数は 62 → 15、生成時間比は 1.51 倍、全体は 1.03 倍。通常経路では入力だけで約 90% を占める。対象行のみの測定ではグラフ内の読み込み量が 8.97 → 13.16 GB と変動し、全採用でも遅くなった。計測値のうちグラフ数、演算時間、読み込み量は起動時のグラフ 0 を除外。AMD や llama.cpp 比の推定には使わない。
 
 誤候補の検証として、検索後の設定でテンプレートの `$units` を全件 `99999` に置換した（hint-reject）。288 提案中 121 採用、52.28 秒、抽出 30/30、全文通常経路と 6 件とも出力ハッシュ一致。
+
+### 文書内の過去の Expert と重みの下限を使う
+
+`--prompt-history 1 --history-mass 50` は各トークンの上位 1 件と、同じ文書の同じマイクロバッチ内で既に選んだ Expert を上位 6 件から残す。合計が元の 8 件の重みの 50% に届かない場合、強い順に追加してから再正規化する。追加した Expert もその文書の後続トークンで再利用できる。下限は 40、50、60% から選ぶ。推論サーバーでは `QROX_PROMPT_HISTORY=1 QROX_HISTORY_MASS=50`。文書ごとに履歴をリセットする。近似のため既定は無効。
+
+```sh
+python3 smoke_cases.py >build/key-source.json
+QROX_TRACE=types python3 workload.py "$model" build/key-source.json --hint-schema ledger-hint.json \
+  --threads 6 --ctx 2048 --limit 128 --six-only --low-memory --modes hint48 --runs 1 \
+  --ple-reuse --trace-io --joint-six --no-checkpoints --qsa-all \
+  --prompt-history 1 --history-mass 50 --out build/hint-history50
+python3 trace.py --shared-routes build/hint-history50/hint48-0-6.log
+```
+
+比較用の `--prompt-shared 1` は最後のオプション行を `--prompt-shared 1 --out build/hint-shared1` に変更する。同じバッチの他文書と後続の入力が計算に影響するため、単一の信頼領域でのオフライン実験に限る。
+
+[M1 Pro、UD-Q4_K_M の記録](profiles/m1-qwen4/history-mass.jsonl)。合成台帳 6 件の全文 5,041 トークンを入力。前節の 2 条件に続き、共有、文書内履歴の順で各 1 回。Expert 秒は生成と候補検証を含めたグラフ内の合計。平均選択数は絞り込み対象のみ。完全一致は通常の qrox と出力全文の SHA-256 が一致した件数。
+
+| モード | 平均選択数 | Expert 秒 | 読込 GB | 完了秒 | 抽出 | 完全一致 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| qrox | 8 | 57.81 | 12.54 | 119.38 | 30/30 | 6/6 |
+| hint48 | 8 | 57.95 | 13.10 | 116.07 | 30/30 | 6/6 |
+| hint48 + 共有 1 | 4.536 | 36.12 | 8.15 | 96.45 | 30/30 | 6/6 |
+| hint48 + 文書内履歴 1、下限 50% | 4.435 | 36.25 | 9.36 | 89.83 | 30/30 | 6/6 |
+
+文書内履歴では 429 層分の Expert 数の合計が 62,803 → 35,771。候補 284 トークンを全て採用し、入力は最長 81.58 秒、生成は最長 8.23 秒。通常 qrox 比で全体は 1.33 倍。共有 1 と文書内履歴の Expert 時間はほぼ同じ。ストレージ読み込み量と Q8 の実行時間も変化している。

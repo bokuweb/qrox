@@ -47,7 +47,7 @@ static void routing() {
     // The first token cannot see future routes. The second can reuse 255
     // and 0 only when the two tokens belong to the same sequence.
     for (int width : {1,2}) {
-        stats=qrox_shared_routes(result,values,batch,9,2,2,width);
+        stats=qrox_shared_routes(result,values,batch,9,2,2,width,0);
         if(stats.slots!=(width==1 ? 4 : 6)) std::abort();
         for(int t=0;t<2;++t) {
             float total=0;
@@ -56,6 +56,51 @@ static void routing() {
                 total+=result[t*8+j];
             }
             if(std::abs(total-21)>1e-5f) std::abort();
+        }
+    }
+    // Token one needs expert 255 to reach 50%. Token two can reuse that
+    // expert and 0 only inside the same sequence. No future-token leakage.
+    for (int width : {1,2}) {
+        stats=qrox_shared_routes(result,values,batch,9,2,1,width,50);
+        if (stats.before!=9 || stats.after!=(width==1 ? 4 : 3) ||
+            stats.slots!=(width==1 ? 4 : 5)) std::abort();
+        for (int t=0;t<2;++t) {
+            float total=0;
+            for (int j=0;j<8;++j) {
+                const bool keep=t==0 || width==1 ? j<2 : j==0 || j==3 || j==4;
+                if ((result[t*8+j]>0)!=keep) std::abort();
+                total+=result[t*8+j];
+            }
+            if (std::abs(total-21)>1e-5f) std::abort();
+        }
+    }
+    // Compare each output to processing its own prefix alone. Also check
+    // coverage before normalization, independently of the route count.
+    std::mt19937 gen(13);
+    constexpr int width=17, tokens=3*width;
+    float mass[tokens*8], full[tokens*8], prefix[width*8];
+    int32_t routes[tokens*8], pool[32];
+    for (int j=0;j<32;++j) pool[j]=j;
+    for (int i=0;i<tokens*8;i+=8) {
+        std::shuffle(pool,pool+32,gen);
+        std::copy_n(pool,8,routes+i);
+        for (int j=0;j<8;++j) mass[i+j]=1+gen()%100;
+        std::sort(mass+i,mass+i+8);
+        std::reverse(mass+i,mass+i+8);
+    }
+    for (int pct : {40,50,60}) {
+        qrox_shared_routes(full,mass,routes,8,tokens,1,width,pct);
+        for (int t=0;t<tokens;++t) {
+            int start=8*(t-t%width), n=t%width+1;
+            qrox_shared_routes(prefix,mass+start,routes+start,8,n,1,n,pct);
+            if (std::memcmp(full+8*t,prefix+8*(n-1),8*sizeof(float))) std::abort();
+            float sum=0, kept=0, scaled=0;
+            for (int j=8*t;j<8*(t+1);++j) {
+                sum+=mass[j];
+                if (full[j]>0) kept+=mass[j];
+                scaled+=full[j];
+            }
+            if (100*kept<pct*sum || std::abs(scaled-sum)>0.001f) std::abort();
         }
     }
     const float even[] = {1,1,1,1,1,1,1,1};
@@ -234,6 +279,10 @@ static void fusion(int n) {
 #endif
 int main(int argc, char **argv) {
     routing();
+    if (argc==2 && !std::strcmp(argv[1],"--routing")) {
+        puts("PASS routing");
+        return 0;
+    }
     int threads=argc==2 ? std::atoi(argv[1]) : 7;
     if(argc>2 || threads<1 || threads>256) return 2;
     ggml_cpu_init();
