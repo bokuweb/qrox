@@ -1,0 +1,29 @@
+import contextlib
+import io
+import unittest
+
+from trace import decode_graphs, report
+
+
+def graph(width="1", us=8):
+    return ["QROX_GRAPH_BEGIN", "QROX_OP ADD 385 3",
+            f"QROX_OP Q8_QKV_GATE_B{width} 30 5",
+            f"QROX_OP Q8_OUT_PROJ_B{width} 40 6",
+            f"QROX_OP Q8_OUTPUT_B1 1 {us}", "QROX_GRAPH_END"]
+
+
+class TraceTests(unittest.TestCase):
+    def test_excludes_warmup_and_prompt(self):
+        lines = graph("2_6") + graph("7_PLUS") + graph() + graph(us=10)
+        for data in (lines, [s for s in lines if s.startswith("QROX_OP")]):
+            steps = decode_graphs(data, 2)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                report(steps, True)
+            self.assertIn("Q8_OUTPUT_B1 2 0.02 9.0 39.13 9.0 10", out.getvalue())
+
+    def test_reject_partial_trace(self):
+        for invalid in (graph()[:-1], graph()[1:], graph("2_6"), graph()+graph(),
+                        [s for s in graph() if "OUTPUT" not in s]):
+            with self.assertRaises(ValueError):
+                decode_graphs(graph("7_PLUS")+invalid, 1)

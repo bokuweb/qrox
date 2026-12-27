@@ -1160,3 +1160,15 @@ QROX_COMPARE_UNROLL=1 PROFILE_ALL_BATCHES=1 PROFILE_PREFILL=1 \
 | 7 | 1,333.03 | 1,337.11 | 1,335.07 | 6,059.44 | 4.539× |
 
 5 列で平均時間が 0.83% 短縮した一方、同じ試行の標準 ggml も 1.31% 短縮した。7 列は両試行で遅かった。安定した改善を確認できず、`QROX_Q8_PREFILL_DUAL=packed` の 6 列を維持し、実験用の分岐を削除した。標準 ggml との最大絶対差は全試行で 0.00012207。端数処理の検証では 7 スレッド、ペア配置と連続分担の全 4 組み合わせで、各列数の出力が無効時とバイト一致した。単独生成と長文 6 件の完了時間はこの合成測定からは判断できない。
+
+### 単独生成で Expert の量子化形式別に時間を測る
+
+`QROX_TRACE=types` は通常の演算別トレースで Expert を重みの型ごとに分ける。融合時は先頭の演算の重み型で分類する。無効時は記録しない。複数トークンの入力から投機なしで 128 トークンを生成する場合、最初の出力は入力処理で得るので、残りの 127 グラフを対象にする。
+
+```sh
+QROX_TRACE=types python3 workload.py "$model" cases.json --threads 4 --ctx 1024 \
+    --single-only --low-memory --modes qrox --runs 1 --out build/types
+python3 trace.py --decode-steps 127 build/types/qrox-0-1.log
+```
+
+対象は 1 リクエストの Qwen4。直前の複数入力グラフ、各ステップの QKV 30 回、出力投影 40 回、語彙への投影 1 回を照合する。新しいログではグラフの開始・終了も確認する。旧ログは固定版の演算列の先頭 ADD で分割する。通常の `trace.py LOG` は引き続き全グラフを合算する。percent は同期を含むスレッド 0 の計測時間合計に対する割合。step_p50_us と step_p95_us は 1 ステップ内で同じ演算を合算した時間の中央値と第 95 百分位。[M1 Pro での実測](profiles/m1-qwen4/decode-steps.txt)。
