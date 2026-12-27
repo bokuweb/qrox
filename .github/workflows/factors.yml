@@ -2,10 +2,6 @@ name: Compare packed Q4/Q5 or Q6 scale factors
 on:
   workflow_dispatch:
     inputs:
-      ahead:
-        description: Profile single-token packed Q8 prefetch distances
-        type: boolean
-        default: false
       any_vnni:
         description: Allow replay on non-AMD AVX-512 VNNI runners
         type: boolean
@@ -85,12 +81,7 @@ jobs:
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.replay }}" == true && "${{ inputs.any_vnni }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
-          if [[ "${{ inputs.ahead }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
-          if [[ "${{ inputs.ahead }}" == true ]]; then
-            python3 profile_decode_asm.py --ahead
-            exit 0
-          fi
           if [[ "${{ inputs.draft }}" == true ]]; then
             python3 profile_draft.py
             exit 0
