@@ -2,6 +2,10 @@ name: Compare packed Q4/Q5 or Q6 scale factors
 on:
   workflow_dispatch:
     inputs:
+      panel:
+        description: Compare aligned activation panels with joined factors
+        type: boolean
+        default: false
       join:
         description: Compare adjacent Q4/Q5 scale pairs with single scales
         type: boolean
@@ -43,6 +47,12 @@ jobs:
           fi
           if [[ "${{ inputs.join }}" == true ]]; then
             export QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 PROFILE_ALL_BATCHES=1
+          fi
+          if [[ "${{ inputs.panel }}" == true ]]; then
+            export QROX_EXPERT_PANEL=1 QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 PROFILE_ALL_BATCHES=1
+            build/verify
+            QROX_COMPARE_PANEL=1 PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes ./profile.sh 2 208
+            exit 0
           fi
           build/packed
           build/verify

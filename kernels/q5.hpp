@@ -113,8 +113,10 @@ inline __m128i folded_bias(__m256i mins,__m128i sums) {
     auto pairs=_mm_add_epi32(_mm_unpacklo_epi32(a,b),_mm_unpackhi_epi32(a,b));
     return _mm_add_epi32(pairs,_mm_srli_si128(pairs,8));
 }
-template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=false,class P> inline void dot_pair(
-        const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row,const __m128i *folded=nullptr) {
+template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=false,bool Panel=false,class P> inline void dot_pair(
+        const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row,const __m128i *folded=nullptr,
+        const __m256i *panel=nullptr,const float *deltas=nullptr) {
+    static_assert(!Panel || (Factors && Join && Fold));
     __m512 sums[N];
     float bias[N][2]={};
     __m128 paired[N]={};
@@ -145,7 +147,8 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=fals
                 if constexpr(Join) index=_mm512_mask_blend_epi32(0xff00,_mm512_set1_epi32(j),_mm512_set1_epi32(j+4));
                 const auto sc=_mm512_permutexvar_epi32(index,scales);
                 for (int t=0;t<N;++t) {
-                    auto x=_mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*)(ys[t][i].qs+32*g)));
+                    const auto input=Panel ? panel[(8*i+g)*N+t] : _mm256_loadu_si256((const __m256i*)(ys[t][i].qs+32*g));
+                    auto x=_mm512_broadcast_i64x4(input);
                     auto d=_mm512_dpbusd_epi32(_mm512_setzero_si512(),q,x);
                     // The four products fit in signed int16 (4 * 31 * 128 = 15872).
                     // Every scale has a zero high word, so the sign extension
@@ -180,7 +183,7 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=fals
             if constexpr(Factors) {
                 static_assert(VectorBias);
                 // [d0, min0, d1, min1] times the shared activation scale.
-                const auto scaled=_mm_mul_ps(header,_mm_set1_ps(y.d));
+                const auto scaled=_mm_mul_ps(header,_mm_set1_ps(Panel ? deltas[i*N+t] : y.d));
                 dm=_mm_shuffle_ps(scaled,scaled,_MM_SHUFFLE(3,1,3,1));
                 const auto indices=_mm512_maskz_set1_epi32(0xff00,2);
                 factor=_mm512_permutexvar_ps(indices,_mm512_castps128_ps512(scaled));
@@ -219,6 +222,27 @@ inline bool fold_enabled() {
     }();
     return enabled;
 }
+// Copy once per worker strip. Keep the stack space out of the normal path.
+template<int N,class P> static void panel_rows(const P *p,int nb,const block_q8_K *const *ys,
+        float *const *outs,int lo,int hi,const __m128i *folded) {
+    alignas(64) __m256i panel[8*8*N];
+    float deltas[8*N];
+    for(int i=0;i<nb;++i) for(int t=0;t<N;++t) {
+        const auto &y=ys[t][i];
+        deltas[i*N+t]=y.d;
+        for(int g=0;g<8;++g)
+            panel[(8*i+g)*N+t]=_mm256_loadu_si256((const __m256i*)(y.qs+32*g));
+    }
+    for(int r=lo;r<hi;r+=2,p+=nb)
+        dot_pair<N,true,true,true,true,true>(p,nb,ys,outs,r,folded,panel,deltas);
+}
+inline bool expert_panel_enabled() {
+    static const bool enabled=[] {
+        const auto *v=std::getenv("QROX_EXPERT_PANEL");
+        return v && !std::strcmp(v,"1");
+    }();
+    return enabled;
+}
 template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8_K *const *ys,
                                                float *const *outs,int lo,int hi) {
     GGML_ASSERT(nb<=8);
@@ -229,6 +253,7 @@ template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8
         return v && !std::strcmp(v,"1");
     }();
     if(join) {
+        if constexpr(N>=2) if(expert_panel_enabled()) return panel_rows<N>(p,nb,ys,outs,lo,hi,folded);
         for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true,true>(p,nb,ys,outs,r,folded);
         return;
     }
