@@ -18,3 +18,14 @@ class SixCapture(unittest.TestCase):
         for lines in ([], [b"QROX_SIX a2"]):
             with self.assertRaises(ValueError):
                 extract(lines)
+
+    def test_five_position_verification(self):
+        rows = bytes(range(8))*5
+        lines = [b"QROX_SIX invalid", b"QROX_FIVE "+rows.hex().encode()]
+        self.assertEqual(extract(lines, 5), rows)
+        self.assertEqual(passes(rows, 5), ({5: 8}, [16, 8]))
+        self.assertEqual(passes(bytes(range(40)), 5), ({1: 40}, [40, 40]))
+        with self.assertRaises(ValueError):
+            extract([b"QROX_FIVE "+bytes(range(48)).hex().encode()], 5)
+        with self.assertRaises(ValueError):
+            passes(bytes(range(48)), 5)

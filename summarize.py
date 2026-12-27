@@ -1,5 +1,6 @@
 """Summarize expert kernels, excluding the separate MTP layer."""
 import csv
+import os
 import statistics
 import sys
 from pathlib import Path
@@ -31,7 +32,7 @@ both = any(t=="q6_K" and k==2048 for t,k,_ in shapes)
 if both:
     counts["q6_K",2048]=0
 q6_counts = {("q6_K",2048):48, ("q5_K",2048):32, ("q6_K",512):40}
-decode = {(t,k,b) for t,k in counts for b in (1,6)}
+decode = {(t,k,b) for t,k in counts for b in (1,5 if "PROFILE_FIVE" in os.environ else 6)}
 prefill = {(t,k,128) for t,k in counts}
 legacy = {shape for shape in prefill if shape[0]=="q5_K"}
 wide = prefill | {(t,k,512) for t,k in counts}

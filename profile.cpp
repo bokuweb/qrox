@@ -14,7 +14,8 @@
 #include "repack-test.hpp"
 
 // Synthetic ledger, first 512 tokens of 39 layers (last layer prunes outputs).
-static std::vector<uint8_t> routes, six;
+static std::vector<uint8_t> routes, replay;
+static int replay_width = 6;
 static int prompt_k = 8;
 static bool load_routes(const char *path, std::vector<uint8_t>& routes, int stride, int count) {
     FILE *f=fopen(path,"rb");
@@ -55,7 +56,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
     if(pack_type(type) && getenv("PROFILE_PACK")) buf=install_pack(ctx,w);
     const bool masked=getenv("PROFILE_MASK_HALF")!=nullptr;
     const bool wide=getenv("PROFILE_PREFILL")!=nullptr;
-    for (int b : {1,6,128,512}) {
+    for (int b : {1,replay_width,128,512}) {
         if(getenv("PROFILE_DECODE") && b>6) continue;
         if(!getenv("PROFILE_ALL_BATCHES") && (wide ? b<128 : b==512)) continue;
         int iterations=b>=128?std::max(3,reps/16):reps;
@@ -101,10 +102,11 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         float max_error=0;
         uint64_t hash=1469598103934665603ULL;
         for (int i=b>=128?-2:-8; i<iterations; ++i) {
-            if(!six.empty() && b==6) {
-                const int64_t count=six.size()/48;
+            if(!replay.empty() && b==replay_width) {
+                const int stride=8*b;
+                const int64_t count=replay.size()/stride;
                 const int64_t row=i<0 ? count+i : (2LL*i+1)*count/(2LL*iterations);
-                std::copy_n(six.begin()+row*48,48,(int32_t*)ids->data);
+                std::copy_n(replay.begin()+row*stride,stride,(int32_t*)ids->data);
             } else if(!routes.empty() && b>=128) {
                 // Stratified layers. Reuse the same routes for both backends and all formats.
                 int layer=i<0 ? 39+i : (2*i+1)*39/(2*iterations);
@@ -169,12 +171,14 @@ int main(int argc,char **argv) {
         if(routes.empty() || (strcmp(value,"4") && strcmp(value,"6") && strcmp(value,"8"))) return 2;
         prompt_k=atoi(value);
     }
-    if(const char *path=getenv("PROFILE_SIX")) {
-        if(!load_routes(path,six,48,0) || getenv("PROFILE_CONCENTRATED") || !routes.empty()) {
-            fprintf(stderr,"Invalid or conflicting six-request fixture %s\n",path);
+    if(getenv("PROFILE_FIVE") && getenv("PROFILE_SIX")) return 2;
+    if(getenv("PROFILE_FIVE")) replay_width=5;
+    if(const char *path=getenv(replay_width==5 ? "PROFILE_FIVE" : "PROFILE_SIX")) {
+        if(!load_routes(path,replay,8*replay_width,0) || getenv("PROFILE_CONCENTRATED") || !routes.empty()) {
+            fprintf(stderr,"Invalid or conflicting decode fixture %s\n",path);
             return 2;
         }
-        fprintf(stderr,"Six-request records: %zu\n",six.size()/48);
+        fprintf(stderr,"Width %d records: %zu\n",replay_width,replay.size()/(8*replay_width));
     }
     ggml_cpu_init();
     auto params=ggml_threadpool_params_default(nth);

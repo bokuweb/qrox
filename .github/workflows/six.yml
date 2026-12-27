@@ -2,6 +2,10 @@ name: Q8 six-column scheduling
 on:
   workflow_dispatch:
     inputs:
+      mtp5:
+        description: Compare four and five column Expert groups on recorded MTP routes
+        type: boolean
+        default: false
       bits:
         description: Compare bitset Expert dispatch on EPYC
         type: boolean
@@ -34,6 +38,12 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.mtp5 }}" == true ]]; then
+            ./build.sh --verify-only
+            ./profile-combined.sh 32 12 mtp5
+            ./profile-combined.sh 2 600 mtp5
+            exit 0
+          fi
           if [[ "${{ inputs.k6 }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.bits }}" == true || "${{ inputs.cluster }}" == true || "${{ inputs.sparse }}" == true ]]; then
             mode=cluster
