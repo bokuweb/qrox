@@ -1,0 +1,164 @@
+https://github.com/bokuweb/qrox/actions/runs/52078708837
+e851041, synthetic Expert weights, 2 threads, width hot, ledger replay B>=128, random routes otherwise
+Model name:                              AMD EPYC 9V74 80-Core Processor
+PASS iq4_xs group extremes
+PASS q6_K group extremes
+PASS q5_K group extremes
+PASS shortlist columns=1 threads=7
+PASS shortlist columns=6 threads=7
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.23978e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=6.91414e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+PASS shortlist columns=1 threads=7
+PASS shortlist columns=6 threads=7
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.23978e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=7.62939e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+PASS shortlist columns=1 threads=32
+PASS shortlist columns=6 threads=32
+PASS iq4_xs 2048 x 512 max_abs=9.53674e-06
+PASS q4_K 2048 x 512 max_abs=2.00272e-05
+PASS q5_K 2048 x 512 max_abs=2.19345e-05
+PASS q6_K 2048 x 512 max_abs=1.52588e-05
+PASS q5_K 512 x 2048 max_abs=7.62939e-06
+PASS q6_K 512 x 2048 max_abs=5.72205e-06
+base = upstream, qrox = hot Expert tiles
+iq4_xs K=2048 B=1 max_abs=0
+iq4_xs K=2048 B=6 max_abs=0
+iq4_xs K=2048 B=128 max_abs=1.14441e-05
+iq4_xs K=2048 B=512 max_abs=1.14441e-05
+q4_K K=2048 B=1 max_abs=5.72205e-06
+q4_K K=2048 B=6 max_abs=7.62939e-06
+q4_K K=2048 B=128 max_abs=1.90735e-05
+q4_K K=2048 B=512 max_abs=2.28882e-05
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=1.90735e-05
+q5_K K=2048 B=512 max_abs=2.09808e-05
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=6 max_abs=0
+q6_K K=2048 B=128 max_abs=1.52588e-05
+q6_K K=2048 B=512 max_abs=1.52588e-05
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=1.04904e-05
+q5_K K=512 B=512 max_abs=1.04904e-05
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=6 max_abs=0
+q6_K K=512 B=128 max_abs=7.62939e-06
+q6_K K=512 B=512 max_abs=7.62939e-06
+iq4_xs K=2048 B=1 max_abs=0
+iq4_xs K=2048 B=6 max_abs=0
+iq4_xs K=2048 B=128 max_abs=1.14441e-05
+iq4_xs K=2048 B=512 max_abs=1.14441e-05
+q4_K K=2048 B=1 max_abs=5.72205e-06
+q4_K K=2048 B=6 max_abs=7.62939e-06
+q4_K K=2048 B=128 max_abs=1.90735e-05
+q4_K K=2048 B=512 max_abs=2.28882e-05
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=1.90735e-05
+q5_K K=2048 B=512 max_abs=2.09808e-05
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=6 max_abs=0
+q6_K K=2048 B=128 max_abs=1.52588e-05
+q6_K K=2048 B=512 max_abs=1.52588e-05
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=1.04904e-05
+q5_K K=512 B=512 max_abs=1.04904e-05
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=6 max_abs=0
+q6_K K=512 B=128 max_abs=7.62939e-06
+q6_K K=512 B=512 max_abs=7.62939e-06
+1 iq4_xs 2048 221.3 164.1 1.349x
+1 q4_K 2048 172.2 130.4 1.320x
+1 q5_K 512 344.2 201.4 1.709x
+1 q5_K 2048 231.8 324.4 0.714x
+1 q6_K 512 329.2 223.8 1.471x
+1 q6_K 2048 200.7 191.7 1.047x
+Weighted sum (ms) 29.16 22.31 1.307x
+UD-Q6_K weighted (ms) 30.22 28.53 1.059x
+6 iq4_xs 2048 1312.5 958.4 1.370x
+6 q4_K 2048 1017.4 736.7 1.381x
+6 q5_K 512 2098.8 1131.6 1.855x
+6 q5_K 2048 1374.4 1898.7 0.724x
+6 q6_K 512 2006.4 1195.0 1.679x
+6 q6_K 2048 1170.7 1062.3 1.102x
+Weighted sum (ms) 175.04 126.84 1.380x
+UD-Q6_K weighted (ms) 180.43 159.55 1.131x
+128 iq4_xs 2048 13328.1 10448.2 1.276x
+128 q4_K 2048 11937.9 9184.1 1.300x
+128 q5_K 512 18453.8 12888.6 1.432x
+128 q5_K 2048 14384.8 12122.5 1.187x
+128 q6_K 512 19768.4 12818.2 1.542x
+128 q6_K 2048 16880.9 10836.1 1.558x
+Weighted sum (ms) 1765.09 1316.95 1.340x
+UD-Q6_K weighted (ms) 2061.33 1420.78 1.451x
+512 iq4_xs 2048 30414.0 29672.7 1.025x
+512 q4_K 2048 30926.5 27401.3 1.129x
+512 q5_K 512 39933.3 33878.8 1.179x
+512 q5_K 2048 32877.8 30076.8 1.093x
+512 q6_K 512 44037.7 36729.8 1.199x
+512 q6_K 2048 42262.1 32092.6 1.317x
+Weighted sum (ms) 4127.31 3649.21 1.131x
+UD-Q6_K weighted (ms) 4842.18 3972.1 1.219x
+base = auto, qrox = hot Expert tiles
+iq4_xs K=2048 B=128 max_abs=0
+iq4_xs K=2048 B=512 max_abs=1.14441e-05
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=2.28882e-05
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=2.28882e-05
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=512 max_abs=1.52588e-05
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=1.14441e-05
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=512 max_abs=7.63685e-06
+iq4_xs K=2048 B=128 max_abs=0
+iq4_xs K=2048 B=512 max_abs=1.14441e-05
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=2.28882e-05
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=2.28882e-05
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=512 max_abs=1.52588e-05
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=1.14441e-05
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=512 max_abs=7.63685e-06
+iq4_xs K=2048 B=128 max_abs=0
+iq4_xs K=2048 B=512 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=512 max_abs=0
+128 iq4_xs 2048 10633.2 10511.0 1.012x
+128 q4_K 2048 9104.5 9022.4 1.009x
+128 q5_K 512 13181.1 12997.6 1.014x
+128 q5_K 2048 12235.5 12430.0 0.984x
+128 q6_K 512 12871.2 12815.2 1.004x
+128 q6_K 2048 10782.0 10888.8 0.990x
+Weighted sum (ms) 1327.68 1318.58 1.007x
+UD-Q6_K weighted (ms) 1423.92 1433.03 0.994x
+512 iq4_xs 2048 39484.4 30584.0 1.291x
+512 q4_K 2048 34493.8 27386.8 1.260x
+512 q5_K 512 42557.4 34580.6 1.231x
+512 q5_K 2048 38854.5 31147.2 1.247x
+512 q6_K 512 45038.7 37241.5 1.209x
+512 q6_K 2048 37023.2 32851.2 1.127x
+Weighted sum (ms) 4631.27 3706.78 1.249x
+UD-Q6_K weighted (ms) 4822.0 4063.23 1.187x

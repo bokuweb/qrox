@@ -36,10 +36,50 @@ iq4_xs K=2048 B=1 max_abs=0
 iq4_xs K=2048 B=6 max_abs=0
 iq4_xs K=2048 B=128 max_abs=1.14441e-05
 iq4_xs K=2048 B=512 max_abs=1.14441e-05
+q4_K K=2048 B=1 max_abs=5.72205e-06
+q4_K K=2048 B=6 max_abs=7.62939e-06
+q4_K K=2048 B=128 max_abs=1.90735e-05
+q4_K K=2048 B=512 max_abs=2.28882e-05
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=1.90735e-05
+q5_K K=2048 B=512 max_abs=2.09808e-05
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=6 max_abs=0
+q6_K K=2048 B=128 max_abs=1.52588e-05
+q6_K K=2048 B=512 max_abs=1.52588e-05
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=1.04904e-05
+q5_K K=512 B=512 max_abs=1.14441e-05
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=6 max_abs=0
+q6_K K=512 B=128 max_abs=7.62939e-06
+q6_K K=512 B=512 max_abs=7.63685e-06
 iq4_xs K=2048 B=1 max_abs=0
 iq4_xs K=2048 B=6 max_abs=0
 iq4_xs K=2048 B=128 max_abs=1.14441e-05
 iq4_xs K=2048 B=512 max_abs=1.14441e-05
+q4_K K=2048 B=1 max_abs=5.72205e-06
+q4_K K=2048 B=6 max_abs=7.62939e-06
+q4_K K=2048 B=128 max_abs=1.90735e-05
+q4_K K=2048 B=512 max_abs=2.28882e-05
+q5_K K=2048 B=1 max_abs=0
+q5_K K=2048 B=6 max_abs=0
+q5_K K=2048 B=128 max_abs=1.90735e-05
+q5_K K=2048 B=512 max_abs=2.09808e-05
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=6 max_abs=0
+q6_K K=2048 B=128 max_abs=1.52588e-05
+q6_K K=2048 B=512 max_abs=1.52588e-05
+q5_K K=512 B=1 max_abs=0
+q5_K K=512 B=6 max_abs=0
+q5_K K=512 B=128 max_abs=1.04904e-05
+q5_K K=512 B=512 max_abs=1.14441e-05
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=6 max_abs=0
+q6_K K=512 B=128 max_abs=7.62939e-06
+q6_K K=512 B=512 max_abs=7.63685e-06
 1 iq4_xs 2048 195.8 147.1 1.332x
 1 q4_K 2048 147.7 117.1 1.262x
 1 q5_K 512 297.6 178.3 1.669x
@@ -75,10 +115,22 @@ UD-Q6_K weighted (ms) 4243.55 4247.08 0.999x
 base = offset IQ4, qrox = prebiased IQ4
 iq4_xs K=2048 B=128 max_abs=0
 iq4_xs K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
 iq4_xs K=2048 B=128 max_abs=0
 iq4_xs K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
 iq4_xs K=2048 B=128 max_abs=0
 iq4_xs K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
 128 iq4_xs 2048 10982.6 9844.5 1.116x
 128 q4_K 2048 10259.9 10251.3 1.001x
 128 q5_K 512 14773.0 14740.2 1.002x
