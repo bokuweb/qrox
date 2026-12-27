@@ -2976,3 +2976,18 @@ python3 verify_traffic.py --ordinary --generated 128 build/down-normal-down/qrox
 MTP ログを集計するときは `--ordinary` を外す。Linux の `majflt` と `inblock` は macOS の `pageins` と `bytes` と単位が異なる。
 
 [通常生成の比較](profiles/m1-qwen4/down-normal.jsonl) は同じ入力で各 1 回。無効 8.92、有効 9.10 tok/s と約 2% の差で、どちらも code-base と 128 トークンが一致。Expert 時間は 8.47 秒と 8.41 秒、ディスク読み込みは 3.86 GB と 3.89 GB。先読みありの通常生成は先読みありの MTP 2 回の平均 8.87 tok/s を上回った。メモリに重みが常駐する環境での効果は未確認。
+
+### 小バッチの Expert 振り分けをビット列で比較
+
+`QROX_SPARSE_DISPATCH=bits` は最大48スロットを対象に、256個の Expert の使用有無を4個の64ビット整数で記録する。使用した Expert ごとにスロットのビット列を作り、下位ビットから取り出す。ID 順と同一 ID 内の入力順を維持する。ワーカー0で一時的に使うマスクは合計2,080バイト。既定は無効。
+
+[EPYC 9V74 の比較記録](profiles/bits-52181154342.txt)。Linux AVX-512 VNNI で `./build.sh --verify-only` の後、`./profile-combined.sh 2 640 bits` を実行。対照は qrox の share6。合成重みと合成入力を使い、単独はランダム、6列は Q4 の合成台帳の経路を再生。旧・新・新・旧の順に実行し、演算時間の中央値をテンソル数で加重した。2スレッドと32スレッド（12回、一致確認用）の全比較で出力はビット一致した。
+
+| モデル | 列数 | share6 (ms) | bits (ms) |
+|---|---:|---:|---:|
+| UD-Q4_K_M | 1 | 19.57 | 19.88 |
+| UD-Q4_K_M | 6 | 67.92 | 67.77 |
+| UD-Q6_K | 1 | 24.54 | 25.36 |
+| UD-Q6_K | 6 | 75.94 | 76.12 |
+
+6列の差は両モデルとも約0.2%で方向が異なり、単独では両モデルとも悪化した。この測定範囲は Expert 演算のみで、長文の入力処理やモデル全体の生成速度は含まない。
