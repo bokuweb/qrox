@@ -2,7 +2,7 @@ import contextlib
 import io
 import unittest
 
-from trace import prompt_costs, shared_routes, ffn_plan, io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
+from trace import q8_reuse, prompt_costs, shared_routes, ffn_plan, io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
 
 
 def graph(width="1", us=8):
@@ -13,6 +13,13 @@ def graph(width="1", us=8):
 
 
 class TraceTests(unittest.TestCase):
+    def test_q8_reuse(self):
+        prefix = "QROX_REUSE_Q8 2048 512 32 "
+        self.assertEqual(q8_reuse([prefix+"28", "other", prefix+"32"]), [(2048,512,2,1,64,60)])
+        for rows in ([], [prefix+"1"], [prefix+"29"], [prefix+"33"]):
+            with self.assertRaises(ValueError):
+                q8_reuse(rows)
+
     def test_prompt_costs(self):
         prompt = graph("7_PLUS")
         with self.assertRaises(ValueError):

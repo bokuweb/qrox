@@ -220,6 +220,26 @@ def report(graphs, distribution):
         print(key, calls[key], round(us/1000,2), round(us/calls[key],2), round(100*us/total,2), *extra)
 
 
+def q8_reuse(lines):
+    """Count actual matrix columns including padding and the no-saving fallback."""
+    groups = {}
+    for line in lines:
+        if not line.startswith("QROX_REUSE_Q8 "):
+            continue
+        k, rows, n, used = map(int, line.split()[1:])
+        if not (0 < k <= 8192 and k % 32 == 0 and 256 <= rows <= 12288 and
+                32 <= n <= 1024 and 2 <= used <= n and (used == n or 8*used <= 7*n)):
+            raise ValueError("Invalid Q8 compaction counters")
+        totals = groups.setdefault((k, rows), [0, 0, 0, 0])
+        totals[0] += 1
+        totals[1] += used < n
+        totals[2] += n
+        totals[3] += used
+    if not groups:
+        raise ValueError("No Q8 compaction events")
+    return [(k, rows, *counts) for (k, rows), counts in sorted(groups.items())]
+
+
 def prompt_costs(lines):
     """Amdahl estimates on traced B>6 operations, with all other times held fixed."""
     costs = Counter()
@@ -269,6 +289,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*")
     phase = parser.add_mutually_exclusive_group()
+    phase.add_argument("--q8-reuse", action="store_true", help="summarize native --reuse-q8 matrix columns and MACs")
     phase.add_argument("--prompt-costs", action="store_true", help="group B>6 timings and estimate isolated speedups")
     phase.add_argument("--shared-routes", action="store_true", help="summarize --prompt-shared or --prompt-history routing per graph")
     phase.add_argument("--io", action="store_true", help="per-graph process I/O counters and traced operation time")
@@ -280,7 +301,20 @@ if __name__ == "__main__":
     phase.add_argument("--decode-steps", type=int, help="single Qwen4 request, generated tokens minus one")
     args = parser.parse_args()
     with fileinput.input(files=args.files or ["-"]) as lines:
-        if args.prompt_costs:
+        if args.q8_reuse:
+            try:
+                matrix_counts = q8_reuse(lines)
+            except ValueError as e:
+                parser.error(str(e))
+            print("k rows calls compacted input_columns computed_columns")
+            before = after = 0
+            for record in matrix_counts:
+                print(*record)
+                k, rows, _, _, n, used = record
+                before += k*rows*n
+                after += k*rows*used
+            print(f"mac_before={before} mac_after={after} saved={1-after/before:.3%}")
+        elif args.prompt_costs:
             try:
                 print("group seconds share half_time_speedup zero_time_speedup")
                 for key, us, share, half, zero in prompt_costs(lines):
