@@ -10,6 +10,10 @@ on:
         description: Select Expert width by projection on both sides
         type: boolean
         default: false
+      combined:
+        description: Compare upstream with combined Q4 and Q6 Expert optimizations using ledger routes
+        type: boolean
+        default: false
       group:
         description: Compare four-input Q4 and Q5 bias
         type: boolean
@@ -50,6 +54,10 @@ jobs:
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.replay }}" == true && "${{ inputs.any_vnni }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
+          if [[ "${{ inputs.combined }}" == true ]]; then
+            ./profile-combined.sh 2 208
+            exit 0
+          fi
           export QROX_PACK=1 QROX_Q4=1 QROX_VECTOR_BIAS=1 QROX_PAIR_FACTORS=1
           if [[ "${{ inputs.q6 }}" == true ]]; then
             export PROFILE_Q6=1 QROX_Q6=1 QROX_Q6_FACTORS=1 QROX_PAIR_FACTORS=0
