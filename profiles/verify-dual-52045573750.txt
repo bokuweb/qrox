@@ -1,0 +1,28 @@
+Model name:                              INTEL(R) XEON(R) PLATINUM 8573C
+Stream B=1 matrices=6 bytes=15771648 runs=2 max_abs=4.95911e-05 base_ms=0.641 packed_ms=0.524 1.223x
+Stream B=6 matrices=6 bytes=15771648 runs=2 max_abs=6.10352e-05 base_ms=1.611 packed_ms=0.470 3.424x
+Stream B=128 matrices=6 bytes=15771648 runs=1 max_abs=7.62939e-05 base_ms=31.919 packed_ms=7.734 4.127x
+Matched pair=0 contiguous=0
+Matched pair=0 contiguous=1
+Matched pair=1 contiguous=0
+Matched pair=1 contiguous=1
+VerifyDual=0
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=8.01086e-05 base_ms=156.094 packed_ms=93.232 1.674x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=176.754 packed_ms=104.253 1.695x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=196.719 packed_ms=111.390 1.766x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=305.244 packed_ms=117.525 2.597x
+VerifyDual=1
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=8.01086e-05 base_ms=156.416 packed_ms=82.734 1.891x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=177.830 packed_ms=90.242 1.971x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=197.446 packed_ms=93.963 2.101x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=307.389 packed_ms=97.574 3.150x
+VerifyDual=1
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=8.01086e-05 base_ms=157.081 packed_ms=82.710 1.899x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=178.260 packed_ms=89.742 1.986x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=200.649 packed_ms=94.680 2.119x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=306.995 packed_ms=97.958 3.134x
+VerifyDual=0
+Stream B=2 matrices=413 bytes=2401189888 runs=9 max_abs=8.01086e-05 base_ms=156.899 packed_ms=93.790 1.673x
+Stream B=3 matrices=413 bytes=2401189888 runs=9 max_abs=8.39233e-05 base_ms=178.154 packed_ms=104.711 1.701x
+Stream B=4 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=197.372 packed_ms=112.612 1.753x
+Stream B=5 matrices=413 bytes=2401189888 runs=9 max_abs=7.62939e-05 base_ms=307.469 packed_ms=118.266 2.600x

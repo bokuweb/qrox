@@ -860,3 +860,30 @@ ggml は全比較の中央値を平均した。EPYC 再測定の 17 列では連
 対象はホスト上の通常配置の Q8_0 出力重み、語彙数 248,320、LoRA なし。未対応時は全語彙に戻る。`workload.py` は制限指定時にグラフ構築ログを確認し、適用されない場合は測定を失敗させる。出力層まで再配置する設定は避ける。
 
 `python3 mtp_profile.py --q8-passes LOG` は単独の MTP で、本体 Q8 全 413 行列を各ラウンド 1 回、候補の出力層を候補ごとに 1 回読むと仮定してバイト数を計算する。固定長の単独生成では `--generated 128` のように先頭を含む生成数を指定すると、末尾で候補生成が呼ばれない 1 トークン分も補う。完全なログを使うこと。入力処理、候補側の出力層以外、Expert、再実行、キャッシュの効果は含まない。実際の DRAM 転送量や速度は別途計測が必要。[実重みの結果と再現手順](profiles/m1-qwen4/README.md)。
+
+### Q8_0 の複数候補検証で入力を共有
+
+`QROX_Q8_VERIFY_DUAL=1` は AVX-512 VNNI で、2〜5 列を一度に処理できる場合に同一スレッドが担当する 16 行タイルを 2 枚まとめる。重みは列間で、入力のブロードキャストは 2 タイル間で共有する。列ごとの積和順序、再配置形式と重み容量は同じ。奇数枚の最後は従来のカーネルを使う。既定は無効。`QROX_Q8_VERIFY_SPLIT=1` と併用すると DUAL を止める。1 列には別の `QROX_Q8_DUAL` がある。
+
+```sh
+# 413 行列の合成測定
+QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_VERIFY_WIDTHS=1 \
+  QROX_MTP_WIDTHS=1 QROX_Q8_VERIFY_DUAL=1 build/dense 2 9
+# 実モデルで比較する場合
+for flag in 0 1; do
+  QROX_Q8_VERIFY_DUAL=$flag QROX_CONTIGUOUS=1 QROX_MTP_PREFIX=0.95 \
+    QROX_MTP_BACKOFF=1 QROX_MTP_CACHE_ONLY=1 python3 workload.py "$model" cases.json \
+    --threads 32 --dense-spec --modes base mtp4 --runs 3 --out "build/verify-dual-$flag"
+done
+```
+
+[AMD EPYC 9V45](profiles/verify-dual-52046124820.txt) と [Xeon Platinum 8573C](profiles/verify-dual-52045573750.txt) で合成重みと入力を使用。7 スレッドでスケールを対にする設定と連続タイル割り当ての有無を組み合わせた 4 条件で従来経路と出力バイトが一致。性能測定は 2 スレッド、連続割り当て、対なし。無効・有効・有効・無効の順で各 9 回の中央値を取り、設定ごとに 2 つの中央値を平均した。数値は 413 行列を通す時間。比較元は qrox の再配置済み Q8_0。
+
+| 検証列 | EPYC 従来 ms | EPYC 2 タイル ms | EPYC 倍率 | Xeon 倍率 |
+|---|---:|---:|---:|---:|
+| 2 | 51.704 | 50.876 | 1.016 | 1.130 |
+| 3 | 52.794 | 53.934 | 0.979 | 1.161 |
+| 4 | 53.306 | 56.703 | 0.940 | 1.187 |
+| 5 | 59.630 | 62.755 | 0.950 | 1.206 |
+
+[M1 Pro の積 0.95 の記録](profiles/m1-qwen4/width.jsonl) で深さごとの提案回数 55、26、9、3 の差から、検証幅 2〜5 列は 29、17、6、3 回。各列数の時間をこの回数で重み付けした合計の比は EPYC 0.991 倍、Xeon 1.152 倍。候補のない 20 回、MTP 側の処理、Expert、入力処理は除く。EPYC で 2 列の差は試行間の変動より小さく、3〜5 列では悪化したため既定設定を維持する。実モデルの速度比には換算できない。
