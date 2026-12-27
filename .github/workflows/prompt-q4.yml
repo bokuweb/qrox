@@ -1,0 +1,22 @@
+name: Prompt projection precision
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  projection:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          lscpu | grep '^Model name'
+          if ! grep -qw avx512_vnni /proc/cpuinfo; then
+            echo "Skipped AVX-512 VNNI unavailable"
+            exit 0
+          fi
+          ./build.sh --verify-only
+          lib="$PWD/build/qrox/bin"
+          c++ -O3 -std=c++17 -Ibuild/patched/ggml/include prompt-q4.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/prompt-projection
+          QROX_Q8=1 QROX_Q8_PREFILL_DUAL=registers build/prompt-projection 2
