@@ -41,6 +41,7 @@ build/packed
 "${CXX:-c++}" -O2 -std=c++17 $features -I"$fast/ggml/include" verify.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/verify
 build/verify
 "${CXX:-c++}" -O3 -std=c++17 -I"$fast/ggml/include" dense.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/dense
+"${CXX:-c++}" -O3 -std=c++17 -I"$fast/ggml/include" head.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/head
 if [[ -f /proc/cpuinfo ]] && grep -qw avx512_vnni /proc/cpuinfo; then
     QROX_PACK=1 build/verify
     dense_mode=1

@@ -396,6 +396,36 @@ private:
         }();
         return (enabled && n>=2 && n<=6) || six_k_ranges(n);
     }
+    // Experimental greedy head. Keep each worker's best 32 tiles by
+    // partial maximum, then resume those accumulators in original K order.
+    template<int B> static void screen_head(const Tile<B> *w,const Input *q,
+                                           float *out,int begin,int end) {
+        constexpr int limit=32;
+        int keep[limit], count=0;
+        auto score=[&](int i) {
+            const float *p=out+16*i;
+            return *std::max_element(p,p+16);
+        };
+        auto higher=[&](int a,int b) { return score(a)>score(b); };
+        auto drop=[&](int i) { std::fill_n(out+16*i,16,-INFINITY); };
+        for(int i=begin;i<end;++i) {
+            project<1,false,true>(w+i*(64/B),q,64,out+16*i,16,0,32);
+            if(count==limit) {
+                if(!higher(i,keep[0])) {
+                    drop(i);
+                    continue;
+                }
+                std::pop_heap(keep,keep+count,higher);
+                drop(keep[--count]);
+            }
+            keep[count++]=i;
+            std::push_heap(keep,keep+count,higher);
+        }
+        for(int j=0;j<count;++j) {
+            const int i=keep[j];
+            project<1,false,true>(w+i*(64/B),q,64,out+16*i,16,32,64);
+        }
+    }
     bool work_size(int,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT) return false;
         size=sizeof(Input)*(ggml_nelements(op->src[1])/32);
@@ -523,6 +553,15 @@ private:
             }
         }
         if(!independent) ggml_barrier(params->threadpool);
+        if(n==1 && nb==64 && rows==248320 && !std::strcmp(w->name,"output.weight")) {
+            const char *mode=std::getenv("QROX_GREEDY_HEAD");
+            if(mode && !std::strcmp(mode,"half")) {
+                const int begin=tiles*ith/nth,end=tiles*(ith+1)/nth;
+                if(paired()) screen_head((const Tile<2>*)w->data,q,(float*)op->data,begin,end);
+                else screen_head((const Tile<1>*)w->data,q,(float*)op->data,begin,end);
+                return true;
+            }
+        }
 #if QROX_VNNI && defined(__AVX512VL__)
         static const bool half=[] {
             const char *v=std::getenv("QROX_Q8_HALF");

@@ -1,0 +1,21 @@
+name: Greedy head comparison
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  head:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          lscpu | grep '^Model name'
+          grep -qw avx512_vnni /proc/cpuinfo || exit 0
+          ./build.sh --verify-only
+          export QROX_Q8=1 QROX_GREEDY_HEAD=half
+          for pair in 0 1; do
+            echo "pair=$pair"
+            QROX_Q8_PAIR=$pair build/head 2 40
+          done
