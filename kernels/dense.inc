@@ -141,29 +141,39 @@ class qrox_dense final : public tensor_traits_base {
 #endif
     }
 #if QROX_VNNI
-    // Decode one token against two worker-owned tiles. The input broadcasts
-    // feed both VNNI chains. Each row retains the original block FMA order.
-    template<int B> static void project_two(const Tile<B> *a,const Tile<B> *b,
-                                            const Input *x,int nb,float *ya,float *yb) {
-        auto sa=_mm512_setzero_ps(), sb=_mm512_setzero_ps();
+    // Share each input broadcast between two worker-owned tiles, and each
+    // weight vector across all verification columns. Preserve block FMA order.
+    template<int N,int B> static void project_two(const Tile<B> *a,const Tile<B> *b,
+            const Input *x,int nb,float *ya,float *yb,int stride) {
+        __m512 sa[N],sb[N];
+        for(int t=0;t<N;++t) sa[t]=sb[t]=_mm512_setzero_ps();
         for(int base=0;base<nb;base+=B,++a,++b) {
             for(int lane=0;lane<B;++lane) {
-                const auto &in=x[base+lane];
-                auto da=_mm512_set1_epi32(in.correction), db=da;
+                const Input *in=x+base+lane;
+                __m512i da[N],db[N];
+                for(int t=0;t<N;++t) da[t]=db[t]=_mm512_set1_epi32(in[t*nb].correction);
                 for(int j=0;j<8;++j) {
-                    auto v=_mm512_set1_epi32(in.qs[j]);
-                    da=_mm512_dpbusd_epi32(da,_mm512_loadu_si512(a->qs[lane][j]),v);
-                    db=_mm512_dpbusd_epi32(db,_mm512_loadu_si512(b->qs[lane][j]),v);
+                    const auto wa=_mm512_loadu_si512(a->qs[lane][j]);
+                    const auto wb=_mm512_loadu_si512(b->qs[lane][j]);
+                    for(int t=0;t<N;++t) {
+                        const auto v=_mm512_set1_epi32(in[t*nb].qs[j]);
+                        da[t]=_mm512_dpbusd_epi32(da[t],wa,v);
+                        db[t]=_mm512_dpbusd_epi32(db[t],wb,v);
+                    }
                 }
-                auto d=_mm512_set1_ps(in.d);
-                auto fa=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)a->d[lane]));
-                auto fb=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)b->d[lane]));
-                sa=_mm512_fmadd_ps(_mm512_mul_ps(fa,d),_mm512_cvtepi32_ps(da),sa);
-                sb=_mm512_fmadd_ps(_mm512_mul_ps(fb,d),_mm512_cvtepi32_ps(db),sb);
+                const auto fa=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)a->d[lane]));
+                const auto fb=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)b->d[lane]));
+                for(int t=0;t<N;++t) {
+                    const auto d=_mm512_set1_ps(in[t*nb].d);
+                    sa[t]=_mm512_fmadd_ps(_mm512_mul_ps(fa,d),_mm512_cvtepi32_ps(da[t]),sa[t]);
+                    sb[t]=_mm512_fmadd_ps(_mm512_mul_ps(fb,d),_mm512_cvtepi32_ps(db[t]),sb[t]);
+                }
             }
         }
-        _mm512_storeu_ps(ya,sa);
-        _mm512_storeu_ps(yb,sb);
+        for(int t=0;t<N;++t) {
+            _mm512_storeu_ps(ya+t*stride,sa[t]);
+            _mm512_storeu_ps(yb+t*stride,sb[t]);
+        }
     }
 #endif
     // Keep one K panel of a 16-row weight tile hot while processing up to
@@ -318,17 +328,28 @@ class qrox_dense final : public tensor_traits_base {
             if(v && !std::strcmp(v,"small")) return 2;
             return v && !std::strcmp(v,"1") ? 1 : 0;
         }();
-        // For larger matrices two concurrent streams can slow down decode.
-        if(dual && !split && n==1 && (dual==1 || ggml_nelements(w)<=8388608)) {
+        static const bool verify_dual=[] {
+            const char *v=std::getenv("QROX_Q8_VERIFY_DUAL");
+            return v && !std::strcmp(v,"1");
+        }();
+        const bool decode_pair=dual && !split && n==1 && (dual==1 || ggml_nelements(w)<=8388608);
+        const bool verify_pair=verify_dual && !verify_split && n>=2 && n<=5 && groups==1;
+        if(decode_pair || verify_pair) {
             for(;tile+step<std::min(end,tiles);tile+=2*step) {
                 auto *y=(float*)op->data+16*tile;
-                if(paired()) {
-                    auto *a=(const Tile<2>*)w->data+tile*(nb/2);
-                    project_two(a,a+step*(nb/2),q,nb,y,y+16*step);
-                } else {
-                    auto *a=(const Tile<1>*)w->data+tile*nb;
-                    project_two(a,a+step*nb,q,nb,y,y+16*step);
-                }
+                auto dispatch_two=[&](const auto *a,int count) {
+                    const auto *b=a+step*count;
+                    auto *z=y+16*step;
+                    switch(n) {
+                        case 1: project_two<1>(a,b,q,nb,y,z,rows); break;
+                        case 2: project_two<2>(a,b,q,nb,y,z,rows); break;
+                        case 3: project_two<3>(a,b,q,nb,y,z,rows); break;
+                        case 4: project_two<4>(a,b,q,nb,y,z,rows); break;
+                        case 5: project_two<5>(a,b,q,nb,y,z,rows); break;
+                    }
+                };
+                if(paired()) dispatch_two((const Tile<2>*)w->data+tile*(nb/2),nb/2);
+                else dispatch_two((const Tile<1>*)w->data+tile*nb,nb);
             }
         }
 #endif
