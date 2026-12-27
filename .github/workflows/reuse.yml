@@ -2,6 +2,10 @@ name: Compare Expert row reuse
 on:
   workflow_dispatch:
     inputs:
+      shared6:
+        description: Compare shared Q6 correction and scales
+        type: boolean
+        default: false
       uncut:
         description: Use full worker ranges with locality
         type: boolean
@@ -33,6 +37,11 @@ jobs:
             exit 0
           fi
           ./build.sh --verify-only
+          if [[ "${{ inputs.shared6 }}" == true ]]; then
+            QROX_Q6_FACTORS=1 QROX_Q6_SHARED=1 build/packed
+            ./profile-combined.sh 2 208 shared6
+            exit 0
+          fi
           export QROX_PACK=1 QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1 QROX_VECTOR_BIAS=1 QROX_REUSE_ROWS=whole QROX_REUSE_MODE=whole
           if [[ "${{ inputs.locality }}" == true ]]; then
             mode=local

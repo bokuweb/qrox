@@ -174,7 +174,7 @@ int main(int argc,char **argv) {
     if(getenv("PROFILE_FIVE") && getenv("PROFILE_SIX")) return 2;
     if(getenv("PROFILE_FIVE")) replay_width=5;
     if(const char *path=getenv(replay_width==5 ? "PROFILE_FIVE" : "PROFILE_SIX")) {
-        if(!load_routes(path,replay,8*replay_width,0) || getenv("PROFILE_CONCENTRATED") || !routes.empty()) {
+        if(!load_routes(path,replay,8*replay_width,0) || getenv("PROFILE_CONCENTRATED")) {
             fprintf(stderr,"Invalid or conflicting decode fixture %s\n",path);
             return 2;
         }

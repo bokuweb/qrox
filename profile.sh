@@ -11,7 +11,7 @@ if [[ ${QROX_COMPARE_TAIL:-0} == 1 ]]; then
     export PROFILE_REFERENCE="$dir"
     trap 'rm -f "$dir"/ref_*' EXIT
 fi
-if [[ ${QROX_COMPARE_SIX:-0} == 1 || ${QROX_COMPARE_ALIGN:-0} == 1 || ${QROX_COMPARE_HOT:-0} == 1 || ${QROX_COMPARE_IQ:-0} == 1 || ${QROX_COMPARE_GROUP:-0} == 1 || ${QROX_COMPARE_LOOK:-0} == 1 || ${QROX_COMPARE_JOIN:-0} == 1 || ${QROX_COMPARE_FOLD:-0} == 1 || ${QROX_COMPARE_DIRECT:-0} == 1 || ${QROX_COMPARE_FACTORS:-0} == 1 || ${QROX_COMPARE_BIAS:-0} == 1 || ${QROX_COMPARE_REUSE:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_SHARED6:-0} == 1 || ${QROX_COMPARE_SIX:-0} == 1 || ${QROX_COMPARE_ALIGN:-0} == 1 || ${QROX_COMPARE_HOT:-0} == 1 || ${QROX_COMPARE_IQ:-0} == 1 || ${QROX_COMPARE_GROUP:-0} == 1 || ${QROX_COMPARE_LOOK:-0} == 1 || ${QROX_COMPARE_JOIN:-0} == 1 || ${QROX_COMPARE_FOLD:-0} == 1 || ${QROX_COMPARE_DIRECT:-0} == 1 || ${QROX_COMPARE_FACTORS:-0} == 1 || ${QROX_COMPARE_BIAS:-0} == 1 || ${QROX_COMPARE_REUSE:-0} == 1 ]]; then
     [[ $compare == 0 && -z ${QROX_COMPARE_WIDTH:-} ]] || exit 2
     compare=1
     export PROFILE_REFERENCE="$dir"
@@ -70,6 +70,8 @@ if [[ $compare == 1 ]]; then
         echo "base = paired Q4/Q5 factors, qrox = precomputed 32-element sums"
     elif [[ ${QROX_COMPARE_FACTORS:-0} == 1 ]]; then
         echo "base = existing factors, qrox = paired factors and reduction (PROFILE_Q6=${PROFILE_Q6:-0})"
+    elif [[ ${QROX_COMPARE_SHARED6:-0} == 1 ]]; then
+        echo "base = paired Q6 factors, qrox = shared Q6 correction and scales"
     elif [[ ${QROX_COMPARE_REUSE:-0} == 1 ]]; then
         echo "base = rotated rows, qrox = reused row strips"
     elif [[ ${QROX_COMPARE_BIAS:-0} == 1 ]]; then
@@ -163,6 +165,9 @@ for v in base qrox qrox base; do
             if [[ ${PROFILE_Q6:-0} == 1 ]]; then export QROX_Q6_FACTORS=1
             else export QROX_PAIR_FACTORS=1; fi
         fi
+    elif [[ ${QROX_COMPARE_SHARED6:-0} == 1 ]]; then
+        export PROFILE_PACK=1 QROX_Q6_FACTORS=1 QROX_Q6_SHARED=0
+        if [[ $v == qrox ]]; then export QROX_Q6_SHARED=1; fi
     elif [[ ${QROX_COMPARE_REUSE:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_REUSE_ROWS=0 QROX_DYNAMIC=0
         if [[ $v == qrox ]]; then export QROX_REUSE_ROWS=${QROX_REUSE_MODE:-1}; fi
