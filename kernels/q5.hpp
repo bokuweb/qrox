@@ -113,7 +113,7 @@ inline __m128i folded_bias(__m256i mins,__m128i sums) {
     auto pairs=_mm_add_epi32(_mm_unpacklo_epi32(a,b),_mm_unpackhi_epi32(a,b));
     return _mm_add_epi32(pairs,_mm_srli_si128(pairs,8));
 }
-template<int N,bool VectorBias,bool Factors=false,bool Fold=false,class P> inline void dot_pair(
+template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Unroll=false,class P> inline void dot_pair(
         const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row,const __m128i *folded=nullptr) {
     __m512 sums[N];
     float bias[N][2]={};
@@ -131,9 +131,9 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,class P> inlin
         if constexpr(Fold)
             compact=_mm256_cvtepu8_epi16(_mm256_castsi256_si128(_mm256_permute4x64_epi64(decoded,0xdd)));
         else mins=_mm512_cvtepu8_epi16(_mm256_unpackhi_epi8(decoded,decoded));
-        for (int j=0;j<4;++j) {
+        auto group_pair = [&](int j) __attribute__((always_inline)) {
             const __m512i lo=_mm512_loadu_si512(p[i].low[j]);
-            for (int half=0;half<2;++half) {
+            auto group = [&](int half) __attribute__((always_inline)) {
                 int g=2*j+half;
                 auto q=_mm512_and_si512(half?_mm512_srli_epi16(lo,4):lo,mask);
                 if constexpr(std::is_same_v<P,Pair>) q=_mm512_mask_add_epi8(q,p[i].high[g],q,_mm512_set1_epi8(16));
@@ -147,8 +147,13 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,class P> inlin
                     // of d in that word contributes zero to the second product.
                     acc[t]=_mm512_dpwssd_epi32(acc[t],d,sc);
                 }
-            }
-        }
+            };
+            if constexpr(Unroll) { group(0); group(1); }
+            else for(int h=0;h<2;++h) group(h);
+        };
+        if constexpr(Unroll) {
+            group_pair(0); group_pair(1); group_pair(2); group_pair(3);
+        } else for(int j=0;j<4;++j) group_pair(j);
         const float d0=fp32(m[0].d), d1=fp32(m[1].d);
         __m128 min_pair, header;
         if constexpr(VectorBias) {
@@ -208,6 +213,14 @@ template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8
     GGML_ASSERT(nb<=8);
     __m128i folded[8*N];
     for(int i=0;i<nb;++i) for(int t=0;t<N;++t) folded[i*N+t]=fold_sums(ys[t][i]);
+    static const bool unroll=[] {
+        const char *v=std::getenv("QROX_UNROLL_GROUPS");
+        return v && !std::strcmp(v,"1");
+    }();
+    if(unroll) {
+        for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true,true>(p,nb,ys,outs,r,folded);
+        return;
+    }
     for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true>(p,nb,ys,outs,r,folded);
 }
 inline bool vector_bias() {
