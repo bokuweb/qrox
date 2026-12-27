@@ -47,6 +47,10 @@ static void qrox_unpack_pairs(const PairBlock *pairs, int64_t stride, int rows,
             if constexpr(std::is_same_v<PairBlock,qrox::PairIQ>) {
                 lo=_mm512_shuffle_epi8(table,lo);
                 hi=_mm512_shuffle_epi8(table,hi);
+            } else if constexpr(std::is_same_v<PairBlock,qrox::Pair>) {
+                // Each bit plane covers the same 32 bytes of both rows.
+                lo=_mm512_mask_add_epi8(lo,p.high[2*j],lo,_mm512_set1_epi8(16));
+                hi=_mm512_mask_add_epi8(hi,p.high[2*j+1],hi,_mm512_set1_epi8(16));
             }
             uint8_t *q=tile->q+off*32+64*j;
             _mm512_storeu_si512(q,_mm512_shuffle_i64x2(lo,hi,0x44));
@@ -78,6 +82,9 @@ static void qrox_unpack_pairs(const PairBlock *pairs, int64_t stride, int rows,
                 tile->mins[off+g]=qrox::minimum(m.scales,g);
             }
             for(int j=0;j<4;++j) tiled_unpk_nib4(p.low[j]+lane*32,q+64*j,q+64*j+32);
+            if constexpr(std::is_same_v<PairBlock,qrox::Pair>)
+                for(int g=0;g<8;++g) for(int i=0;i<32;++i)
+                    q[32*g+i]|=((p.high[g]>>(lane*32+i))&1)*16;
         }
     }
 #endif
@@ -86,6 +93,10 @@ static void tiled_unpack_src0(const qrox::PairIQ *p,int64_t stride,int rows,tile
     qrox_unpack_pairs(p,stride,rows,tile,slabs);
 }
 static void tiled_unpack_src0(const qrox::Pair4 *p,int64_t stride,int rows,tiled_tile_src0 *tile,int slabs) {
+    qrox_unpack_pairs(p,stride,rows,tile,slabs);
+}
+
+static void tiled_unpack_src0(const qrox::Pair *p,int64_t stride,int rows,tiled_tile_src0 *tile,int slabs) {
     qrox_unpack_pairs(p,stride,rows,tile,slabs);
 }
 

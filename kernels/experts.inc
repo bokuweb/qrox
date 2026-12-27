@@ -49,7 +49,7 @@ class qrox_traits final : public tensor_traits_base {
             dst.src[0]=&weight;
         }
     };
-    enum class Tiling { none, hybrid, pairs, tiles6, down6, skew };
+    enum class Tiling { none, hybrid, pairs, tiles6, down6, skew, hot };
     static Tiling tiling() {
         static const Tiling mode=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
@@ -58,12 +58,14 @@ class qrox_traits final : public tensor_traits_base {
             if(v && !std::strcmp(v,"tiles6")) return Tiling::tiles6;
             if(v && !std::strcmp(v,"skew")) return Tiling::skew;
             if(v && !std::strcmp(v,"down6")) return Tiling::down6;
+            if(v && !std::strcmp(v,"hot")) return Tiling::hot;
             return Tiling::none;
         }();
         return mode;
     }
     static int tile_threshold(const ggml_tensor *w) {
         const auto mode=tiling();
+        if(mode==Tiling::hot) return 32;
         if(mode==Tiling::none) return 0;
         if(w->type==GGML_TYPE_Q6_K) {
             if(mode==Tiling::tiles6) return 12;
@@ -76,6 +78,7 @@ class qrox_traits final : public tensor_traits_base {
     }
     static size_t tiled_size(int nth,const ggml_tensor *op) {
         if(!tile_threshold(op->src[0]) || op->src[2]->ne[1]<=8 || dynamic_rows(op)) return 0;
+        if(tiling()==Tiling::hot && op->src[2]->ne[1]<256) return 0;
         TileView view(op);
         return ggml_tiled_wdata_size(nth,&view.dst);
     }
@@ -107,6 +110,7 @@ class qrox_traits final : public tensor_traits_base {
         // Combine more requests for the same expert during prefill only.
         static const int prefill_width=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
+            if(tiling()==Tiling::hot) return 0;
             if(tiling()!=Tiling::none) return -1;
             if(v && !std::strcmp(v,"auto")) return 0;
             if(v && !std::strcmp(v,"8")) return 8;
