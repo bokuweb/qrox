@@ -322,6 +322,40 @@ class Rankings(unittest.TestCase):
         self.assertEqual(kernel_options(args, "qrox")["QROX_REUSE_Q8"], "1")
         self.assertEqual(kernel_options(args, "base")["QROX_REUSE_Q8"], "0")
 
+    def test_prompt_projection_requires_execution(self):
+        ready = b"QROX_PROMPT_Q4_READY 30 424673280\n"
+        op = b"QROX_OP MM_q4_0_2048x12288 30 1000\n"
+        self.assertEqual(workload.check_prompt_q4(ready + op + op), 2)
+        for bad in (ready, op, ready + ready + op, ready + op.replace(b" 30 ", b" 29 ")):
+            with self.assertRaises(RuntimeError):
+                workload.check_prompt_q4(bad)
+
+    def test_prompt_projection_separate_from_ranking(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        self.assertEqual(kernel_options(args, "qrox")["QROX_PROMPT_Q4"], "0")
+        args.prompt_q4 = True
+        self.assertEqual(kernel_options(args, "base")["QROX_PROMPT_Q4"], "0")
+        self.assertEqual(kernel_options(args, "hint48")["QROX_PROMPT_Q4"], "1")
+        result = report([long("base", 40), dict(long("qrox", 10), prompt_q4=True)])
+        self.assertIn("uses Q4 prompt projections. Excluded", result)
+
+    def test_epyc_hint_uses_identical_kernels_to_unhinted_control(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for bits in ("4", "6"):
+            hint = f"epyc{bits}-hint48"
+            control = f"registers{bits}"
+            self.assertIn(hint, workload.HINT_MODES)
+            self.assertNotIn(control, workload.HINT_MODES)
+            self.assertEqual(drafting(hint), drafting("hint48"))
+            self.assertEqual(drafting(control), ([], []))
+            opts = kernel_options(args, hint)
+            self.assertEqual(opts, kernel_options(args, control))
+            expected = kernel_options(args, f"epyc{bits}")
+            expected.update(QROX_SHARE_SIX="1", QROX_Q8_PREFILL_DUAL="registers")
+            self.assertEqual(opts, expected)
+            for key in ("QROX_PACK", "QROX_Q8", "QROX_Q6"):
+                self.assertEqual(opts[key], "1")
+
     def test_active_rows_requires_opt_in_and_excludes_base(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         for mode in ("base", "hint48", "epyc4"):

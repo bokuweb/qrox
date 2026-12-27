@@ -2815,3 +2815,50 @@ python3 trace.py --shared-routes build/active-ple/hint48-0-6.log
 [合成重みでの演算時間](profiles/m1-qwen4/active-rows.csv)。通常配置、同じ CPU 6 スレッドで `PROFILE_MASK_HALF=1 PROFILE_Q6=1 PROFILE_PREFILL=1 PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes QROX_ACTIVE_ROWS=0 build/profile-active 6 144` を使用。profile-active は profile.cpp を qrox のライブラリにリンクしたもの。8 枠中後半 4 枠を無効にし、無・有・有・無の順で各 2 回ウォームアップ後に 9 回測定。各形式の中央値の和で比較すると down は 128 トークンで 1.099 倍、512 で 1.070 倍。gate/up はそれぞれ 1.033 倍、0.974 倍。12 条件すべてでチェックサム一致。実モデル全体では改善を確認できなかった。
 
 別途 `verify.cpp` の hot 条件、7 スレッド、256 トークンで通常配置と再配置（test-scalar）を検証。IQ4_XS、Q4_K、Q5_K、Q6_K を含む各配置 50,331,648 バイトが有効化前後で一致。AVX-512 での測定は含まない。
+
+### 入力グラフだけで QKV とゲートを Q4_0 に変える実験
+
+`--prompt-q4` はホスト上の Q8_0 行列 30 個（各 2048 × 12288）から Q4_0 を作る。追加の重みは合計 405 MiB。元の GGUF は更新しない。LoRA なし、32 トークン以上で出力数が入力数より少ないグラフに限定する。全位置の logits を要求する候補検証と単独の生成ステップは元の Q8_0 を使う。混在バッチでは条件がグラフ全体に適用される。型のトレースを有効にし、Q4_0 の実行を確認できない場合は計測を失敗とする。既定では無効で、速度ランキングから除外する。
+
+```sh
+python3 smoke_cases.py >build/key-source.json
+python3 workload.py "$model" build/key-source.json --hint-schema ledger-hint.json \
+  --threads 6 --ctx 2048 --limit 128 --six-only --low-memory --modes hint48 --runs 1 \
+  --ple-cache --trace-io --joint-six --no-checkpoints --qsa-all \
+  --prompt-history 1 --history-mass 50 --prompt-q4 --out build/prompt-q4
+QROX_TRACE=types python3 workload.py "$model" build/key-source.json --threads 6 --ctx 2048 \
+  --limit 128 --single-only --low-memory --modes base qrox --runs 1 --ple-cache \
+  --trace-io --no-checkpoints --qsa-all --prompt-q4 --out build/prompt-q4-single
+```
+
+[M1 Pro 32 GB の測定値とハッシュ](profiles/m1-qwen4/prompt-q4.jsonl)。UD-Q4_K_M、6 スレッド、各 1 回、サーバー起動を除く。入力用の Q4_0 はサーバー起動時に生成済み。合成台帳の全文 5,041 トークンを入力し、直前の active-rows 無効の対照と比較。QKV は履歴ルーティングを行った 11 グラフのみ集計。
+
+| 入力の精度 | QKV 秒 | 生成トークン | 完了秒 | 抽出 | llama.cpp と全文一致 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q8_0 | 10.37 | 297 | 86.46 | 30/30 | 6/6 |
+| Q4_0 | 13.24 | 343 | 103.83 | 25/30 | 5/6 |
+
+単独生成（入力 55、生成 128 トークン）。Q8 対照は上の単独用コマンドから `--prompt-q4` を外し、`--modes qrox --out build/prompt-q8-single` に変更した。Q4 の実行は最初のグラフのみ。残り 127 ステップを Q8 で実行しても生成内容が変わった。
+
+| 実装と入力精度 | 生成 tok/s | 完了秒 | llama.cpp と一致した先頭トークン数 |
+| --- | ---: | ---: | ---: |
+| llama.cpp Q8_0 | 10.58 | 20.08 | 128 |
+| qrox Q8_0 | 11.68 | 18.05 | 128 |
+| qrox Q4_0 | 11.38 | 18.82 | 22 |
+
+[EPYC 9V45 の合成ベンチ](https://github.com/bokuweb/qrox/actions/runs/52178011918)。2 スレッド、2048 × 12288 の行列 1 個。各経路でウォームアップ 1 回、交互に 9 回測った中央値。倍率の分母・分子とも同一ビルドの ggml を使用し、通常配置 Q8 の時間を再配置 Q8 の時間で割った。モデル全体および標準設定の llama.cpp との比較は含まない。
+
+| 入力トークン | 通常 Q8 μs | 通常 Q4 μs | 再配置 Q8 μs | 倍率 | Q4 相対 L2 誤差 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 51 | 10131.9 | 11392.1 | 2492.7 | 4.06 | 0.064994 |
+| 128 | 21397.9 | 25833.5 | 4888.9 | 4.38 | 0.065099 |
+| 510 | 85506.5 | 102972.3 | 16835.5 | 5.08 | 0.065048 |
+
+Linux AVX-512 VNNI 上で次のコマンドを使うと、再配置 Q8 のレジスタ版と Expert の重み共有を有効にしたまま、台帳からの候補検証の効果を分離できる。UD-Q6_K は `registers6 epyc6-hint48` に置き換える。既定の履歴ルーティングを維持する。両モデルともこの組み合わせの c7a 実測は未実施。
+
+```sh
+python3 workload.py "$model" build/key-source.json --hint-schema ledger-hint.json \
+  --threads 32 --ctx 2048 --limit 128 --six-only --joint-six --runs 1 \
+  --ple-cache --trace-io --no-checkpoints --qsa-all \
+  --modes base registers4 epyc4-hint48 --out build/epyc-ledger
+```

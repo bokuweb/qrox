@@ -75,6 +75,8 @@ def drafting(mode, key_size=3):
     spec, options = [], []
     if mode in EPYC_MTP:
         mode = "mtp4"
+    if mode in EPYC_HINT:
+        mode = "hint48"
     mode = {"hint48":"copy48", "hint16":"copy16", "replay":"copy16", "adaptive":"copy16", "adaptive7":"copy7", "adaptive-mtp":"cascade"}.get(mode, mode)
     if mode.startswith("copy") or mode == "cascade":
         spec.append("ngram-simple")
@@ -113,7 +115,10 @@ for suffix, backend in (("4", "all4"), ("6", "pack6")):
         SCREEN_MODES[name] = backend
         SCREEN_PREFIX[name] = prefix
 SCREENED = set(SCREEN_PREFIX)
-EPYC_MODES = {**EPYC_MTP, **SCREEN_MODES, "krange4": "all4", "krange6": "pack6", "align4": "all4", "epyc4": "all4", "epyc6": "pack6",
+EPYC_HINT = {"epyc4-hint48": "all4", "epyc6-hint48": "pack6"}
+EPYC_REGISTERS = {"registers4": "all4", "registers6": "pack6"}
+HINT_MODES = {"hint48", "hint16", *EPYC_HINT}
+EPYC_MODES = {**EPYC_HINT, **EPYC_REGISTERS, **EPYC_MTP, **SCREEN_MODES, "krange4": "all4", "krange6": "pack6", "align4": "all4", "epyc4": "all4", "epyc6": "pack6",
               "hot4": "all4", "hot6": "pack6", "wide4": "all4", "wide6": "pack6",
               "sparse4": "all4", "sparse6": "pack6",
               "cluster4": "all4", "cluster6": "pack6",
@@ -149,6 +154,8 @@ def kernel_options(args, mode):
             options["QROX_SPARSE_DISPATCH"] = "1"
         if mode in ("share4", "share6", "cluster4", "cluster6", "sparse4", "sparse6"):
             options["QROX_SHARE_SIX"] = "1"
+        if mode in EPYC_HINT or mode in EPYC_REGISTERS:
+            options.update(QROX_SHARE_SIX="1", QROX_Q8_PREFILL_DUAL="registers")
         if mode == "align4":
             options["QROX_ALIGN_WORDS"] = "1"
         if mode in ("teams4", "teams6"):
@@ -192,6 +199,7 @@ def kernel_options(args, mode):
                 QROX_HC_ROWS=str(int(mode != "base" and getattr(args, "hc_rows", False))),
                 QROX_QSA_ALL=str(int(mode != "base" and getattr(args, "qsa_all", False))),
                 QROX_PLE_REUSE=str(int(mode != "base" and (getattr(args, "ple_reuse", False) or getattr(args, "ple_cache", False)))),
+                QROX_PROMPT_Q4=str(int(mode != "base" and getattr(args, "prompt_q4", False))),
                 QROX_ACTIVE_ROWS=str(int(mode != "base" and getattr(args, "active_rows", False))),
                 QROX_PLE_CACHE=str(int(mode != "base" and not bf16 and getattr(args, "ple_cache", False))),
                 QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
@@ -263,6 +271,8 @@ def measure(args, mode, jobs, log):
     if mode in EPYC_MODES:
         inherited = {k: v for k, v in inherited.items() if not k.startswith("QROX_")}
     env = dict(inherited, **kernel_options(args, mode))
+    if env["QROX_PROMPT_Q4"] == "1":
+        env["QROX_TRACE"] = "types"
     if getattr(args, "trace_io", False) and mode != "base":
         env.update(QROX_TRACE="types", QROX_TRACE_IO="1")
     env.pop("QROX_MTP_SURVEY", None)
@@ -303,7 +313,7 @@ def measure(args, mode, jobs, log):
     def submit(prompt):
         body = dict(prompt=prompt, temperature=0, seed=42, cache_prompt=False, return_tokens=len(jobs)==1,
                     n_predict=args.limit if len(jobs)>1 else 128, ignore_eos=len(jobs)==1)
-        if mode in ("hint16", "hint48"):
+        if mode in HINT_MODES:
             from key_lookup import draft_record
             body["qrox_candidates"] = [draft_record(d["prompt"], d.get("lookup"), args.hint_schema) for d in jobs]
         if args.probe_scores:
@@ -421,6 +431,8 @@ def measure(args, mode, jobs, log):
                 start = time.monotonic()
                 rows = list(pool.map(request, jobs))
                 elapsed = time.monotonic()-start
+        prompt_q4 = env["QROX_PROMPT_Q4"] == "1"
+        q4_graphs = check_prompt_q4(Path(log.name).read_bytes()) if prompt_q4 else 0
         if env["QROX_VERIFY_PLAN"]:
             markers = Path(log.name).read_bytes().splitlines()
             if not any(f"QROX_VERIFY_GRAPH {width} {env['QROX_VERIFY_PLAN']}".encode() in markers
@@ -511,6 +523,9 @@ def measure(args, mode, jobs, log):
                     reuse_q8=env["QROX_REUSE_Q8"] == "1",
                     hc_rows=env["QROX_HC_ROWS"] == "1",
                     qsa_all=env["QROX_QSA_ALL"] == "1",
+                    prompt_q4=prompt_q4, prompt_q4_graphs=q4_graphs,
+                    prompt_q4_startup=prompt_q4 and b"QROX_PROMPT_Q4_READY " in startup,
+                    prompt_q4_bytes=424673280 if prompt_q4 else 0,
                     active_rows=env["QROX_ACTIVE_ROWS"] == "1",
                     ple_cache=env["QROX_PLE_CACHE"] == "1",
                     ple_reuse=env["QROX_PLE_REUSE"] == "1",
@@ -662,6 +677,16 @@ def compare_modes(grouped, parallel):
         print(" ".join(fields))
 
 
+def check_prompt_q4(log):
+    if log.count(b"QROX_PROMPT_Q4_READY 30 424673280\n") != 1:
+        raise RuntimeError("Expected 30 host Q8 fused QKV matrices for --prompt-q4")
+    counts = [int(line.split()[2]) for line in log.splitlines()
+              if line.startswith(b"QROX_OP MM_q4_0_2048x12288 ")]
+    if not counts or any(n != 30 for n in counts):
+        raise RuntimeError("Missing or incomplete Q4 prompt projection graph")
+    return len(counts)
+
+
 def select(results):
     """Rank modes independently. Require every extraction run to score 30/30."""
     for parallel in (1, 6):
@@ -677,6 +702,9 @@ def select(results):
         for mode, rows in list(grouped.items()):
             if any(r.get("verify_plan") or r.get("decode_plan") or r.get("decode_mass", 100) < 100 for r in rows):
                 print(f"{mode} uses approximate decode routing. Excluded from ranking.")
+                del grouped[mode]
+            elif any(r.get("prompt_q4") for r in rows):
+                print(f"{mode} uses Q4 prompt projections. Excluded from ranking.")
                 del grouped[mode]
             elif any(r.get("skip_blocks") for r in rows):
                 print(f"{mode} skips whole model blocks. Excluded from ranking.")
@@ -743,6 +771,7 @@ def main():
     p.add_argument("--reuse-q8", action="store_true", help="Compact identical F32 input rows for native Q8_0 prefill")
     p.add_argument("--hc-rows", action="store_true", help="Balance HC RMS rows and vectorize identity residual updates")
     p.add_argument("--qsa-all", action="store_true", help="Skip QSA query scoring when all visible pools fit in top-k")
+    p.add_argument("--prompt-q4", action="store_true", help="Experimental Q4_0 fused QKV for prompt graphs (host Q8 weights, adds 405 MiB, enables type tracing)")
     p.add_argument("--active-rows", action="store_true", help="Parallelize masked prompt output clearing and skip unused Expert down inputs")
     p.add_argument("--ple-cache", action="store_true", help="Cache native BF16 PLE projections across batches for one immutable model (implies --ple-reuse)")
     p.add_argument("--ple-reuse", action="store_true", help="Reuse identical BF16 PLE inputs in prefill")
@@ -803,7 +832,7 @@ def main():
     args = p.parse_args()
     if args.history_mass and not args.prompt_history:
         p.error("--history-mass requires --prompt-history")
-    if set(args.modes) & {"hint16", "hint48"}:
+    if set(args.modes) & HINT_MODES:
         if not args.hint_schema or not args.six_only or not args.joint_six:
             p.error("hint modes require --hint-schema --six-only --joint-six")
         args.hint_schema = json.loads(args.hint_schema.read_text())
@@ -859,6 +888,8 @@ def main():
         cpu = Path("/proc/cpuinfo")
         if args.low_memory or not cpu.exists() or "avx512_bf16" not in cpu.read_text().split():
             p.error("--bf16 requires Linux AVX-512 BF16 and repacking enabled")
+    if args.prompt_q4 and any(kernel_options(args, m)["QROX_Q8"] == "1" for m in args.modes):
+        p.error("--prompt-q4 needs native Q8 projections. Choose a mode without dense repacking.")
     if any(kernel_options(args, m)[key] == "1" for m in args.modes for key in ("QROX_PACK", "QROX_Q8")):
         if args.low_memory:
             p.error("--low-memory disables repacking. Select modes without packed weights.")
