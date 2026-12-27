@@ -2,6 +2,10 @@ name: Q8 speculative verification widths
 on:
   workflow_dispatch:
     inputs:
+      cache:
+        description: Cache input scales or full blocks across verification rows on EPYC
+        type: boolean
+        default: false
       decode:
         description: Compare cached activation scales in native Q8 decode on EPYC
         type: boolean
@@ -24,6 +28,17 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.cache }}" == true ]]; then
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+            ./build.sh --verify-only
+            export QROX_STREAM=1 QROX_STREAM_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1
+            for mode in scales full; do QROX_VERIFY_CACHE=$mode QROX_STREAM_SMALL=1 build/dense 7 1; done
+            for mode in off scales full full scales off; do
+              echo "VerifyCache=$mode"
+              QROX_VERIFY_CACHE=$mode build/dense 2 9
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.decode }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
             ./build.sh --verify-only
