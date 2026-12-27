@@ -163,7 +163,7 @@ def io_profile(lines, skip_blocks=""):
     return units, rows
 
 
-def shared_routes(lines):
+def shared_routes(lines, *, timings=False):
     """Each routed layer logs once before the CPU reports its graph."""
     lines = list(lines)
     graphs = split_graphs(lines)
@@ -193,7 +193,15 @@ def shared_routes(lines):
                 if (len(pending) not in (39, 40) or len({r[0] for r in pending}) != 1 or
                         dense_counts(graphs[index])["Q8_QKV_GATE_B7_PLUS"] != 30):
                     raise ValueError("Incomplete or duplicate shared prompt routes")
-                rows.append((index, len(pending), *map(sum, zip(*pending))))
+                row = (index, len(pending), *map(sum, zip(*pending)))
+                if timings:
+                    # Large hint verification graphs can look like prefill.
+                    # Attribute only graphs that actually ran prompt routing.
+                    graph = graphs[index]
+                    expert = sum(us for key, _, us in graph if key.startswith("EXPERT_"))
+                    q8 = sum(us for key, _, us in graph if key.startswith("Q8_"))
+                    row += (expert, q8, sum(us for _, _, us in graph))
+                rows.append(row)
                 pending.clear()
             index += 1
     if pending or width is not None or not rows:
@@ -372,13 +380,14 @@ if __name__ == "__main__":
                 parser.error(str(e))
         elif args.shared_routes:
             try:
-                rows = shared_routes(lines)
+                rows = shared_routes(lines, timings=True)
             except ValueError as e:
                 parser.error(str(e))
-            print("graph layers token_layers experts_before experts_after slots_after")
+            print("graph layers token_layers experts_before experts_after slots_after expert_us q8_us op_us")
             for row in rows:
                 print(*row)
-            _, tokens, before, after, slots = map(sum, zip(*(r[1:] for r in rows)))
+            _, tokens, before, after, slots, expert, q8, ops = map(sum, zip(*(r[1:] for r in rows)))
+            print(f"routed_expert_us={expert} routed_q8_us={q8} routed_op_us={ops}")
             print(f"experts_remaining={after/before:.3%} mean_slots={slots/tokens:.3f}")
         elif args.io:
             if len(args.files) > 1:

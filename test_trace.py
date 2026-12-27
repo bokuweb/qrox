@@ -45,6 +45,9 @@ class TraceTests(unittest.TestCase):
         event = ["QROX_SHARED 32 70 25 120"]
         prompt = graph("7_PLUS")
         self.assertEqual(shared_routes(graph()+event*39+prompt), [(1, 39, 1248, 2730, 975, 4680)])
+        timed = prompt[:-1] + ["QROX_OP EXPERT_DOWN_q6_K 8 110", prompt[-1]]
+        rows = shared_routes(timed + event*39 + timed + timed, timings=True)
+        self.assertEqual(rows, [(1, 39, 1248, 2730, 975, 4680, 110, 19, 132)])
         history = ["QROX_HISTORY_WIDTH 8"] + event
         self.assertEqual(shared_routes(history*39+prompt), shared_routes(event*39+prompt))
         for bad in [history*38+event+prompt, (["QROX_HISTORY_WIDTH 7"]+event)*39+prompt,
