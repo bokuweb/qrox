@@ -1,0 +1,83 @@
+https://github.com/bokuweb/qrox/actions/runs/52173227096
+af7b849, synthetic Q8_0, 7 threads edge comparison, 2 threads stream
+Model name:                              AMD EPYC 9V45 96-Core Processor
+-- The CXX compiler identification is GNU 13.3.0
+Stream B=1 matrices=6 bytes=15771648 runs=2 max_abs=4.95911e-05 base_ms=0.222 packed_ms=0.218 1.017x
+Stream B=6 matrices=6 bytes=15771648 runs=2 max_abs=6.10352e-05 base_ms=0.959 packed_ms=0.434 2.208x
+Stream B=128 matrices=6 bytes=15771648 runs=1 max_abs=7.62939e-05 base_ms=16.648 packed_ms=4.610 3.611x
+-- The CXX compiler identification is GNU 13.3.0
+Matched pair=0 contiguous=0
+Matched pair=0 contiguous=1
+Matched pair=1 contiguous=0
+Matched pair=1 contiguous=1
+packed pair=0 vpdpbusd=96 zmm_rsp=36
+quad pair=0 vpdpbusd=96 zmm_rsp=0
+registers pair=0 vpdpbusd=96 zmm_rsp=0
+packed pair=1 vpdpbusd=96 zmm_rsp=36
+quad pair=1 vpdpbusd=96 zmm_rsp=0
+registers pair=1 vpdpbusd=96 zmm_rsp=0
+Shape B=512 k=256 rows=8192 count=81 candidate_ms=129.504
+Shape B=512 k=512 rows=2048 count=40 candidate_ms=30.897
+Shape B=512 k=2048 rows=512 count=100 candidate_ms=92.497
+Shape B=512 k=4096 rows=2048 count=40 candidate_ms=246.812
+Shape B=512 k=8192 rows=256 count=1 candidate_ms=2.556
+Shape B=512 k=8192 rows=260 count=80 candidate_ms=187.111
+Shape B=512 k=2048 rows=64 count=30 candidate_ms=8.808
+Shape B=512 k=2048 rows=8192 count=10 candidate_ms=121.110
+Shape B=512 k=2048 rows=12288 count=30 candidate_ms=532.316
+Stream B=512 matrices=412 bytes=1860845568 runs=1 max_abs=0.00012207 base_ms=6467.384 packed_ms=1351.611 4.785x
+Shape B=512 k=256 rows=8192 count=81 candidate_ms=124.196
+Shape B=512 k=512 rows=2048 count=40 candidate_ms=32.881
+Shape B=512 k=2048 rows=512 count=100 candidate_ms=95.345
+Shape B=512 k=4096 rows=2048 count=40 candidate_ms=244.932
+Shape B=512 k=8192 rows=256 count=1 candidate_ms=2.336
+Shape B=512 k=8192 rows=260 count=80 candidate_ms=186.403
+Shape B=512 k=2048 rows=64 count=30 candidate_ms=8.631
+Shape B=512 k=2048 rows=8192 count=10 candidate_ms=118.168
+Shape B=512 k=2048 rows=12288 count=30 candidate_ms=525.274
+Stream B=512 matrices=412 bytes=1860845568 runs=1 max_abs=0.00012207 base_ms=6416.606 packed_ms=1338.167 4.795x
+Matched stream bytes=2769158144
+PrefillDual=registers
+Shape B=512 k=256 rows=8192 count=81 candidate_ms=129.326
+Shape B=512 k=512 rows=2048 count=40 candidate_ms=31.180
+Shape B=512 k=2048 rows=512 count=100 candidate_ms=93.553
+Shape B=512 k=4096 rows=2048 count=40 candidate_ms=241.404
+Shape B=512 k=8192 rows=256 count=1 candidate_ms=2.288
+Shape B=512 k=8192 rows=260 count=80 candidate_ms=187.446
+Shape B=512 k=2048 rows=64 count=30 candidate_ms=8.654
+Shape B=512 k=2048 rows=8192 count=10 candidate_ms=116.897
+Shape B=512 k=2048 rows=12288 count=30 candidate_ms=516.119
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=6372.391 packed_ms=1326.957 4.802x
+PrefillDual=quad
+Shape B=512 k=256 rows=8192 count=81 candidate_ms=118.649
+Shape B=512 k=512 rows=2048 count=40 candidate_ms=29.042
+Shape B=512 k=2048 rows=512 count=100 candidate_ms=92.561
+Shape B=512 k=4096 rows=2048 count=40 candidate_ms=238.392
+Shape B=512 k=8192 rows=256 count=1 candidate_ms=2.340
+Shape B=512 k=8192 rows=260 count=80 candidate_ms=186.514
+Shape B=512 k=2048 rows=64 count=30 candidate_ms=8.820
+Shape B=512 k=2048 rows=8192 count=10 candidate_ms=119.719
+Shape B=512 k=2048 rows=12288 count=30 candidate_ms=522.315
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=6361.825 packed_ms=1320.533 4.818x
+PrefillDual=quad
+Shape B=512 k=256 rows=8192 count=81 candidate_ms=121.042
+Shape B=512 k=512 rows=2048 count=40 candidate_ms=29.295
+Shape B=512 k=2048 rows=512 count=100 candidate_ms=97.259
+Shape B=512 k=4096 rows=2048 count=40 candidate_ms=241.042
+Shape B=512 k=8192 rows=256 count=1 candidate_ms=2.348
+Shape B=512 k=8192 rows=260 count=80 candidate_ms=188.764
+Shape B=512 k=2048 rows=64 count=30 candidate_ms=8.711
+Shape B=512 k=2048 rows=8192 count=10 candidate_ms=117.423
+Shape B=512 k=2048 rows=12288 count=30 candidate_ms=525.223
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=6299.714 packed_ms=1331.543 4.731x
+PrefillDual=registers
+Shape B=512 k=256 rows=8192 count=81 candidate_ms=126.994
+Shape B=512 k=512 rows=2048 count=40 candidate_ms=30.092
+Shape B=512 k=2048 rows=512 count=100 candidate_ms=89.347
+Shape B=512 k=4096 rows=2048 count=40 candidate_ms=239.276
+Shape B=512 k=8192 rows=256 count=1 candidate_ms=2.354
+Shape B=512 k=8192 rows=260 count=80 candidate_ms=183.072
+Shape B=512 k=2048 rows=64 count=30 candidate_ms=8.534
+Shape B=512 k=2048 rows=8192 count=10 candidate_ms=117.753
+Shape B=512 k=2048 rows=12288 count=30 candidate_ms=523.288
+Stream B=512 matrices=412 bytes=1860845568 runs=3 max_abs=0.00012207 base_ms=6349.042 packed_ms=1318.132 4.817x
