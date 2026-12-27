@@ -29,6 +29,8 @@ if [[ $compare == 1 ]]; then
         echo "base = wide with i32 minima, qrox = paired VNNI minima"
     elif [[ ${QROX_COMPARE_MIN:-0} == 1 ]]; then
         echo "base = wide 32, qrox = wide 16"
+    elif [[ ${QROX_COMPARE_STRIP:-0} == 1 ]]; then
+        echo "base = 32 rows, qrox = 64 rows (gate/up only)"
     elif [[ ${QROX_COMPARE_WIDE:-0} == 1 ]]; then
         echo "base = hot, qrox = wide Expert tiles"
     elif [[ ${QROX_COMPARE_HOT:-0} == 1 ]]; then
@@ -94,6 +96,9 @@ for v in base qrox qrox base; do
     elif [[ ${QROX_COMPARE_MIN:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_EXPERT_WIDTH=wide QROX_TILE_MIN=32
         if [[ $v == qrox ]]; then export QROX_TILE_MIN=16; fi
+    elif [[ ${QROX_COMPARE_STRIP:-0} == 1 ]]; then
+        export PROFILE_PACK=1 QROX_EXPERT_WIDTH=wide QROX_BENCH_STRIP=32
+        if [[ $v == qrox ]]; then export QROX_BENCH_STRIP=64; fi
     elif [[ ${QROX_COMPARE_WIDE:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_EXPERT_WIDTH=hot
         if [[ $v == qrox ]]; then export QROX_EXPERT_WIDTH=wide; fi

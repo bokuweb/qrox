@@ -43,6 +43,12 @@ if [[ ${3:-} == minimum ]]; then
     unset PROFILE_ALL_BATCHES
     exec ./profile.sh "$@"
 fi
+if [[ ${3:-} == strip ]]; then
+    [[ $1 == 2 ]] || exit 2
+    export QROX_TILE_VNNI=1 QROX_COMPARE_HOT=1 QROX_COMPARE_STRIP=1
+    unset PROFILE_ALL_BATCHES
+    exec ./profile.sh "$1" "$2"
+fi
 if [[ ${3:-} == wide ]]; then
     export QROX_EXPERT_WIDTH=wide
     set -- "$1" "$2"

@@ -110,6 +110,7 @@ jobs:
             grep -E 'experts=[1-9].*team_strip=128$' /tmp/check-1
             cmp /tmp/out-0 /tmp/out-1
             echo "Teams bitwise match"
+            ./profile-combined.sh 2 624 strip
             exit 0
           fi
           if [[ "${{ inputs.layout }}" == true ]]; then

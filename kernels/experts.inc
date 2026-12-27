@@ -401,6 +401,12 @@ class qrox_traits final : public tensor_traits_base {
             }
             int group=0, tiled_count=0;
             const bool wide=tiling()==Tiling::wide;
+            // Isolate gate/up strip locality on two-worker benchmark hosts.
+            static const int bench_strip=[] {
+                auto *v=std::getenv("QROX_BENCH_STRIP");
+                return v && !std::strcmp(v,"64") ? 64 : v && !std::strcmp(v,"32") ? 32 : 0;
+            }();
+            const int strip_override=wide && nth==2 && rows==512 ? bench_strip : strip_size;
             const int threshold=tile_threshold(w);
             for(int e=0;e<256;++e) {
                 const int count=start[e+1]-start[e];
@@ -408,7 +414,7 @@ class qrox_traits final : public tensor_traits_base {
                     TileView view(op);
                     const auto *routes=groups+2*start[e];
                     if(native_mode(w) ? ggml_compute_forward_mul_mat_id_tiled(params,&view.dst,e,count,routes,scratch)
-                                      : qrox_tiled_pairs(params,&view.dst,e,count,routes,scratch,strip_size ? team[e] : wide ? tiled_count : -1,strip_size)) {
+                                      : qrox_tiled_pairs(params,&view.dst,e,count,routes,scratch,strip_size ? team[e] : wide ? tiled_count : -1,strip_override)) {
                         ++tiled_count;
                         continue;
                     }
