@@ -3,6 +3,7 @@
 #include "ggml-cpu.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -38,6 +39,17 @@ int main(int argc, char **argv) {
             }
             std::sort(times.begin(),times.end());
             std::fprintf(stderr,"threads=%d n=%d op=%s us=%.2f\n",threads,n,ggml_op_name(y->op),times[4]);
+            if (y == post && n == 1) {
+                int split = 0, fused = 0;
+                for (int j=0; j<8192; ++j) {
+                    float a=((float*)x->data)[j%2048], b=((float*)p->data)[j/2048];
+                    float c=((float*)r->data)[j], got=((float*)y->data)[j];
+                    volatile float product = a*b;
+                    split += got != product+c;
+                    fused += got != std::fma(a,b,c);
+                }
+                std::fprintf(stderr, "post mismatches split=%d fused=%d\n",split,fused);
+            }
             if (std::fwrite(y->data,1,ggml_nbytes(y),stdout)!=ggml_nbytes(y)) return 3;
         }
         ggml_free(ctx);
