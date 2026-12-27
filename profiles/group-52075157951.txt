@@ -1,0 +1,64 @@
+https://github.com/bokuweb/qrox/actions/runs/52075157951
+e603880, synthetic Expert weights, 2 threads, width 4, ledger replay B>=128
+Model name:                              AMD EPYC 9V45 96-Core Processor
+PASS iq4_xs group extremes
+PASS q6_K group extremes
+PASS q5_K group extremes
+PASS shortlist columns=1 threads=7
+PASS shortlist columns=6 threads=7
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.23978e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=6.91414e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+PASS shortlist columns=1 threads=7
+PASS shortlist columns=6 threads=7
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.23978e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=7.62939e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+PASS iq4_xs group extremes
+PASS q6_K group extremes
+PASS q5_K group extremes
+PASS shortlist columns=1 threads=7
+PASS shortlist columns=6 threads=7
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.52588e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=7.62939e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+base = joined, qrox = joined with grouped bias
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+q4_K K=2048 B=128 max_abs=0
+q4_K K=2048 B=512 max_abs=0
+q5_K K=2048 B=128 max_abs=0
+q5_K K=2048 B=512 max_abs=0
+q5_K K=512 B=128 max_abs=0
+q5_K K=512 B=512 max_abs=0
+128 iq4_xs 2048 8256.0 8285.5 0.996x
+128 q4_K 2048 4786.3 4542.2 1.054x
+128 q5_K 512 7430.7 7420.3 1.001x
+128 q5_K 2048 6107.0 5885.2 1.038x
+128 q6_K 512 13349.1 13219.4 1.010x
+Weighted sum (ms) 804.13 787.96 1.021x
+512 iq4_xs 2048 17067.1 17171.2 0.994x
+512 q4_K 2048 17592.0 15975.4 1.101x
+512 q5_K 512 22998.5 21638.7 1.063x
+512 q5_K 2048 19409.1 18178.4 1.068x
+512 q6_K 512 27126.0 26808.4 1.012x
+Weighted sum (ms) 2380.99 2239.32 1.063x

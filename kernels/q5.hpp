@@ -121,7 +121,8 @@ struct Group4 {
 };
 template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=false,bool Group=false,class P> inline void dot_pair(
         const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row,const __m128i *folded=nullptr,const Group4 *groups=nullptr) {
-    __m256 corrections=_mm256_setzero_ps();
+    constexpr int panels=(N+3)/4;
+    __m256 corrections[panels]={};
     __m512 sums[N];
     float bias[N][2]={};
     __m128 paired[N]={};
@@ -181,16 +182,19 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=fals
             min_pair=_mm_shuffle_ps(f,f,_MM_SHUFFLE(3,1,3,1));
         }
         if constexpr(Group) {
-            static_assert(N==4 && Join && Fold && Factors);
+            static_assert(N>=4 && Join && Fold && Factors);
             // compact contains four pairs of minima per row.
             auto a=_mm256_castsi256_si128(compact), b=_mm256_extracti128_si256(compact,1);
             auto lo=_mm_unpacklo_epi32(a,b), hi=_mm_unpackhi_epi32(a,b);
-            auto corr=_mm256_madd_epi16(_mm256_broadcastq_epi64(lo),groups[i].sums[0]);
-            corr=_mm256_add_epi32(corr,_mm256_madd_epi16(_mm256_broadcastq_epi64(_mm_srli_si128(lo,8)),groups[i].sums[1]));
-            corr=_mm256_add_epi32(corr,_mm256_madd_epi16(_mm256_broadcastq_epi64(hi),groups[i].sums[2]));
-            corr=_mm256_add_epi32(corr,_mm256_madd_epi16(_mm256_broadcastq_epi64(_mm_srli_si128(hi,8)),groups[i].sums[3]));
-            const auto dm4=_mm256_mul_ps(_mm256_broadcast_ps(&min_pair),groups[i].d);
-            corrections=_mm256_fnmadd_ps(dm4,_mm256_cvtepi32_ps(corr),corrections);
+            for(int h=0;h<panels;++h) {
+                const auto &g=groups[i*panels+h];
+                auto corr=_mm256_madd_epi16(_mm256_broadcastq_epi64(lo),g.sums[0]);
+                corr=_mm256_add_epi32(corr,_mm256_madd_epi16(_mm256_broadcastq_epi64(_mm_srli_si128(lo,8)),g.sums[1]));
+                corr=_mm256_add_epi32(corr,_mm256_madd_epi16(_mm256_broadcastq_epi64(hi),g.sums[2]));
+                corr=_mm256_add_epi32(corr,_mm256_madd_epi16(_mm256_broadcastq_epi64(_mm_srli_si128(hi,8)),g.sums[3]));
+                const auto dm4=_mm256_mul_ps(_mm256_broadcast_ps(&min_pair),g.d);
+                corrections[h]=_mm256_fnmadd_ps(dm4,_mm256_cvtepi32_ps(corr),corrections[h]);
+            }
         }
         for (int t=0;t<N;++t) {
             const auto &y=ys[t][i];
@@ -221,10 +225,14 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=fals
         }
     }
     if constexpr(Group) {
-        paired[0]=_mm256_castps256_ps128(corrections);
-        paired[1]=_mm_movehl_ps(paired[0],paired[0]);
-        paired[2]=_mm256_extractf128_ps(corrections,1);
-        paired[3]=_mm_movehl_ps(paired[2],paired[2]);
+        for(int h=0;h<panels;++h) {
+            const auto lo=_mm256_castps256_ps128(corrections[h]);
+            const auto hi=_mm256_extractf128_ps(corrections[h],1);
+            paired[4*h]=lo;
+            if(4*h+1<N) paired[4*h+1]=_mm_movehl_ps(lo,lo);
+            if(4*h+2<N) paired[4*h+2]=hi;
+            if(4*h+3<N) paired[4*h+3]=_mm_movehl_ps(hi,hi);
+        }
     }
     for (int t=0;t<N;++t) {
         if constexpr(Factors) {
@@ -255,27 +263,30 @@ template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8
         return v && !std::strcmp(v,"1");
     }();
     if(join) {
-        if constexpr(N==4) {
+        if constexpr(N>=4) {
             static const bool grouped=[] {
                 const auto *v=std::getenv("QROX_GROUP_BIAS");
                 return v && !std::strcmp(v,"1");
             }();
             if(grouped && !short_batch) {
-                Group4 groups[8];
-                for(int i=0;i<nb;++i) {
-                    auto &g=groups[i];
+                constexpr int panels=(N+3)/4;
+                Group4 groups[8*panels];
+                for(int i=0;i<nb;++i) for(int h=0;h<panels;++h) {
+                    auto &g=groups[i*panels+h];
+                    // Duplicate the last valid input in unused lanes of a tail.
+                    const auto index=[&](int t){return 4*h+t<N ? 4*h+t : N-1;};
                     for(int j=0;j<4;++j) {
                         alignas(32) int32_t lane[8];
                         for(int t=0;t<4;++t) {
-                            std::memcpy(&lane[2*t],(const char*)&folded[4*i+t]+4*j,4);
+                            std::memcpy(&lane[2*t],(const char*)&folded[N*i+index(t)]+4*j,4);
                             lane[2*t+1]=lane[2*t];
                         }
                         g.sums[j]=_mm256_load_si256((const __m256i*)lane);
                     }
-                    g.d=_mm256_setr_ps(ys[0][i].d,ys[0][i].d,ys[1][i].d,ys[1][i].d,
-                                       ys[2][i].d,ys[2][i].d,ys[3][i].d,ys[3][i].d);
+                    const auto d=[&](int t){return ys[index(t)][i].d;};
+                    g.d=_mm256_setr_ps(d(0),d(0),d(1),d(1),d(2),d(2),d(3),d(3));
                 }
-                for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<4,true,true,true,true,true>(p,nb,ys,outs,r,nullptr,groups);
+                for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true,true,true>(p,nb,ys,outs,r,nullptr,groups);
                 return;
             }
         }
