@@ -46,7 +46,7 @@ if [[ $compare == 1 ]]; then
         fi
         export QROX_IQ4=1
     elif [[ ${QROX_COMPARE_ALIGN:-0} == 1 ]]; then
-        echo "base = VPERMT2W, qrox = masked VPALIGNR"
+        echo "base = VPERMT2W, qrox = masked VPALIGNR for Q5_K down"
     elif [[ ${QROX_COMPARE_GROUP:-0} == 1 ]]; then
         echo "base = joined, qrox = joined with grouped bias"
     elif [[ ${QROX_COMPARE_LOOK:-0} == 1 ]]; then

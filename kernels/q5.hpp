@@ -322,7 +322,10 @@ template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8
             const auto *v=std::getenv("QROX_ALIGN_WORDS");
             return v && !std::strcmp(v,"1");
         }();
-        if(use_align) return joined(std::true_type{});
+        // Only Q5_K down projections benefited across both prompt sizes.
+        if constexpr(std::is_same_v<P,Pair>) {
+            if(use_align && nb==2) return joined(std::true_type{});
+        }
         return joined(std::false_type{});
     }
     for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true>(p,nb,ys,outs,r,folded);
