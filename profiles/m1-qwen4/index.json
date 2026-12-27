@@ -1,0 +1,1 @@
+{"single": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nデータベースのインデックスが検索を速くする理由と、更新時のデメリットを具体例とともに日本語で800文字程度で説明してください。<|im_end|>\n<|im_start|>assistant\n<think></think>", "docs": []}

@@ -1180,7 +1180,7 @@ index 8a27c7a..52cadfb 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe..9786a65 100644
+index 3a653fe..2db15ad 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,4 +1,6 @@
@@ -1199,7 +1199,7 @@ index 3a653fe..9786a65 100644
  
  // bad metadata must be catchable: GGML_ASSERT aborts the whole process
  static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -638,6 +642,119 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -638,6 +642,120 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      res->t_logits = cur;
  }
  
@@ -1207,7 +1207,7 @@ index 3a653fe..9786a65 100644
 +struct qrox_vocab {
 +    const char * limit = std::getenv("QROX_MTP_VOCAB");
 +    int indexed = !limit ? 0 : (!std::strcmp(limit, "ja8") || !std::strcmp(limit, "ctx8")) ? 8192 :
-+                  (!std::strcmp(limit, "ja16") || !std::strcmp(limit, "ctx16")) ? 16384 : !std::strcmp(limit, "ja32") ? 32768 : 0;
++                  (!std::strcmp(limit, "ja16") || !std::strcmp(limit, "ctx16") || !std::strcmp(limit, "ctxja")) ? 16384 : !std::strcmp(limit, "ja32") ? 32768 : 0;
 +    bool ja = limit && !std::strcmp(limit, "ja");
 +    int64_t keep = limit && !std::strcmp(limit, "65536") ? 65536 :
 +                   limit && !std::strcmp(limit, "131072") ? 131072 : 0;
@@ -1260,7 +1260,8 @@ index 3a653fe..9786a65 100644
 +        auto * index = ids ? static_cast<int32_t *>(ids->data) : nullptr;
 +        if (index) {
 +            std::vector<int32_t> prompt;
-+            if (!std::strcmp(vocab.limit, "ctx8") || !std::strcmp(vocab.limit, "ctx16")) {
++            const bool japanese = !std::strcmp(vocab.limit, "ctxja");
++            if (japanese || !std::strcmp(vocab.limit, "ctx8") || !std::strcmp(vocab.limit, "ctx16")) {
 +                const auto * path = std::getenv("QROX_MTP_PROMPT_FILE");
 +                if (!path) return;
 +                std::ifstream input(path, std::ios::binary);
@@ -1272,8 +1273,8 @@ index 3a653fe..9786a65 100644
 +                if (!input.eof() || input.bad() || prompt.empty()) return;
 +                fprintf(stderr, "QROX_MTP_CONTEXT %zu\n", prompt.size());
 +            }
-+            qrox_select_tokens(index, vocab.rows(), 248320, vocab.indexed/4,
-+                    [&](int32_t id) -> const std::string & { return this->vocab.token_to_piece(id); }, prompt, !std::strcmp(vocab.limit, "ctx16"));
++            qrox_select_tokens(index, vocab.rows(), 248320, japanese ? 2048 : vocab.indexed/4,
++                    [&](int32_t id) -> const std::string & { return this->vocab.token_to_piece(id); }, prompt, !std::strcmp(vocab.limit, "ctx16"), japanese);
 +        }
 +        const auto unpack = ggml_get_type_traits(output->type)->to_float;
 +        constexpr int64_t rows = 64;
@@ -1319,7 +1320,7 @@ index 3a653fe..9786a65 100644
  llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      graph(params, no_build{}) {
      GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
-@@ -688,7 +805,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -688,7 +806,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      }
  
      ggml_tensor * inp_pos     = build_inp_pos();
@@ -1331,7 +1332,7 @@ index 3a653fe..9786a65 100644
  
      ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
      h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
-@@ -707,6 +827,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -707,6 +828,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
      ggml_tensor * cur    = attn_mix.cur;
      cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
@@ -1347,7 +1348,7 @@ index 3a653fe..9786a65 100644
      res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
  
      hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
-@@ -728,7 +857,49 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -728,7 +858,49 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
  
@@ -1398,7 +1399,7 @@ index 3a653fe..9786a65 100644
      cb(cur, "result_output", -1);
      res->t_logits = cur;
  }
-@@ -1378,6 +1549,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1378,6 +1550,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      cb(Kcur, "Kcur", il);
      cb(Vcur, "Vcur", il);
  

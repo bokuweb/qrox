@@ -27,6 +27,19 @@ static void shortlist(int columns, int threads) {
     qrox_select_tokens(selected, retained, pieces.size(), 2, piece, {2, 3, 4, 5, 6, 6});
     const int truncated[] = {0, 1, 3, 4, 5, 6};
     if (!std::equal(selected, selected+retained, truncated)) std::abort();
+    // Prefer the multilingual tail, full-width symbols and acronyms to earlier Han.
+    auto ja_piece = [](int32_t i) -> std::string {
+        switch (i) {
+            case 2: return "漢";
+            case 3: return " CPU";
+            case 4: return "（";
+            case 150000: return "処理";
+            default: return "x";
+        }
+    };
+    qrox_select_tokens(selected, retained, 150001, 2, ja_piece, {9}, false, true);
+    const int japanese[] = {0, 1, 3, 4, 9, 150000};
+    if (!std::equal(selected, selected+retained, japanese)) std::abort();
     auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, retained);
     auto * idx = static_cast<int32_t *>(ids->data);
     qrox_select_tokens(idx, retained, pieces.size(), 2,

@@ -8,7 +8,7 @@
 
 template<class Piece>
 static void qrox_select_tokens(int32_t * index, int64_t count, int32_t total, int32_t low, Piece piece_for,
-                               const std::vector<int32_t> & prompt = {}, bool merge_han = false) {
+                               const std::vector<int32_t> & prompt = {}, bool merge_han = false, bool japanese = false) {
     GGML_ASSERT(count > 0 && count <= total);
     // Reserve low IDs, then the most recent unique prompt tokens. Never use target outputs.
     GGML_ASSERT(low >= 0 && low <= count);
@@ -22,19 +22,27 @@ static void qrox_select_tokens(int32_t * index, int64_t count, int32_t total, in
         index[n++] = id;
     }
     // After kana, ctx16 considers single Han and compounds together in token ID order.
-    std::vector<int32_t> groups[4];
+    std::vector<int32_t> groups[5];
     for (int32_t id = low; id < total && n < count; ++id) {
         if (reserved[id]) continue;
         const auto & piece = piece_for(id);
-        bool kana = false, han = false;
+        bool kana = false, han = false, wide = false;
         for (size_t j = 0; j+2 < piece.size(); ++j) {
             const auto * u = reinterpret_cast<const unsigned char *>(piece.data()+j);
             if ((u[0]&0xf0) != 0xe0 || (u[1]&0xc0) != 0x80 || (u[2]&0xc0) != 0x80) continue;
             int cp = ((u[0]&15)<<12) | ((u[1]&63)<<6) | (u[2]&63);
             kana |= cp >= 0x3000 && cp <= 0x30ff;
+            wide |= cp >= 0xff01 && cp <= 0xff60;
             han |= cp >= 0x4e00 && cp <= 0x9fff;
         }
         int priority = kana ? 0 : !han ? 3 : (merge_han || piece.size() == 3) ? 1 : 2;
+        if (japanese) {
+            // Qwen4 has a separate multilingual tail after the large Chinese block.
+            const auto start = piece.find_first_not_of(' ');
+            const bool acronym = id < 16384 && start != std::string::npos && piece.size()-start >= 2 &&
+                piece.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ", start) == std::string::npos;
+            priority = kana || wide ? 0 : han && id >= 150000 ? 1 : acronym ? 2 : han ? 3 : 4;
+        }
         groups[priority].push_back(id);
     }
     for (auto & group : groups) {
