@@ -169,7 +169,7 @@ private:
 #if QROX_VNNI
     // Each K block owns N independent integer sums. Load weights once per
     // block for all verification columns, then retire the FMAs in K order.
-    template<int K,int N,int B> static void project_blocks(const Tile<B> *w,const Input *x,int nb,float *y,int stride) {
+    template<int K,int N,int ahead=0,int B> static void project_blocks(const Tile<B> *w,const Input *x,int nb,float *y,int stride) {
         static_assert(K%B==0);
         __m512 sum[N];
         for(int t=0;t<N;++t) sum[t]=_mm512_setzero_ps();
@@ -188,6 +188,13 @@ private:
                 #pragma GCC unroll 8
                 #endif
                 for(int j=0;j<8;++j) {
+                    // One hint per adjacent pair of weight lines. The last
+                    // iterations must not form pointers past the final tile.
+                    if constexpr(ahead>0) {
+                        static_assert(ahead%B==0 && N==1);
+                        if(!(j&1) && i+k+ahead<nb)
+                            _mm_prefetch((const char*)w[(k+ahead)/B].qs[k%B][j],_MM_HINT_T0);
+                    }
                     const auto weights=_mm512_loadu_si512(w[k/B].qs[k%B][j]);
                     for(int t=0;t<N;++t) {
                         const auto in=_mm512_set1_epi32(x[t*nb+i+k].qs[j]);
@@ -551,6 +558,11 @@ private:
             const char *v=std::getenv("QROX_Q8_DECODE_BLOCKS");
             return v && !std::strcmp(v,"1");
         }();
+        static const int decode_ahead=[] {
+            const char *v=std::getenv("QROX_Q8_DECODE_AHEAD");
+            if(v && !std::strcmp(v,"4")) return 4;
+            return v && !std::strcmp(v,"8") ? 8 : 0;
+        }();
         static const bool decode_asm=[] {
             const char *v=std::getenv("QROX_Q8_DECODE_ASM");
             return v && !std::strcmp(v,"1");
@@ -606,6 +618,8 @@ private:
                             if(four && nb%4==0) return project_blocks<4,1>(a,in,nb,out,rows);
                             if(decode_blocks && !four && nb%2==0) {
                                 if(decode_asm) return project_asm(a,in,nb,out);
+                                if(decode_ahead==4) return project_blocks<2,1,4>(a,in,nb,out,rows);
+                                if(decode_ahead==8) return project_blocks<2,1,8>(a,in,nb,out,rows);
                                 return project_blocks<2,1>(a,in,nb,out,rows);
                             }
                         }
