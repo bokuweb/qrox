@@ -1,0 +1,10 @@
+https://github.com/bokuweb/qrox/actions/runs/52080405726
+0a5dd4d synthetic Q8_0 weights, 2 threads, 11 runs per width, recorded MTP widths 30/28/11/4/3
+Model name:                              AMD EPYC 9V45 96-Core Processor
+epyc4 Stream B=1 matrices=413 bytes=2401189888 runs=11 max_abs=8.7738e-05 base_ms=59.686 packed_ms=47.902 1.246x
+draft4 Stream B=1 matrices=413 bytes=2401189888 runs=11 max_abs=8.7738e-05 base_ms=61.260 packed_ms=50.809 1.206x
+draft4 Stream B=2 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=127.541 packed_ms=50.092 2.546x
+draft4 Stream B=3 matrices=413 bytes=2401189888 runs=11 max_abs=9.91821e-05 base_ms=144.239 packed_ms=51.888 2.780x
+draft4 Stream B=4 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=158.299 packed_ms=57.383 2.759x
+draft4 Stream B=5 matrices=413 bytes=2401189888 runs=11 max_abs=9.15527e-05 base_ms=231.893 packed_ms=62.402 3.716x
+DRAFT_RESULT q8_only calls=127->76 ordinary_ms=6083.55 verify_ms=3914.35 saved_ms=2169.20 ratio=1.554x

@@ -1495,3 +1495,27 @@ EPYC 9V74 の 2 スレッドで合成重みと台帳の経路を使った 512 �
 `QROX_Q8=1 QROX_Q8_DECODE_BLOCKS=1 QROX_Q8_DECODE_ASM=1` で単一列、偶数ブロックの通常の 2 ブロック経路を切り替える。各ブロックの整数内積を偶数と奇数に分け、VNNI のメモリブロードキャストを使う。浮動小数点の積和順は維持する。
 
 `./build.sh --verify-only && python3 profile_decode_asm.py` で再現できる。[EPYC 9V45 の測定](profiles/asm-52079881858.txt) は 2 スレッド、合成 Q8_0 重み 413 行列、約 2.40 GB。旧・新・新・旧の順に各 12 回の中央値を取り、設定ごとに平均した。既存の packed 経路 47.360 ms、新経路 46.740 ms（1.0133 倍）。出力 6,401,792 バイトが完全一致。標準 ggml との最大絶対差は両経路とも 0.000087738。旧経路の 2 回の差が平均短縮分より大きく、既定では無効。c7a.8xlarge でのモデル全体の速度は未測定。
+
+### EPYC での MTP と本体の再配置
+
+`draft4` は UD-Q4_K_M、`draft6` は UD-Q6_K 用。いずれも最大 4 候補。入力を含む 16,384 語の候補用ヘッドを作るため、出力層を元の配置に残す。本体では全語彙を評価し、他の Q8_0 と Expert に EPYC 設定を適用する。候補生成の確率下限は既定で 0.8、累積確率が 0.95 を下回ると延長を止める。先頭で打ち切った候補のキャッシュを再利用する。下限は `--mtp-min` で変更可能。
+
+```sh
+python3 workload.py "$model" cases.json --threads 32 --modes base epyc4 draft4 --runs 3 --out build/compare-draft4
+python3 workload.py "$model6" cases.json --threads 32 --modes base epyc6 draft6 --runs 3 --out build/compare-draft6
+```
+
+[実モデルの確率下限比較](profiles/m1-qwen4/draft-threshold.jsonl) は M1 Pro、4 スレッド、Q4、合成入力 55 トークン、出力 128 トークン、各 1 回。再配置と AVX-512 は無効。両条件とも通常生成と出力 ID 一致。0.9 は 48/64 採用で本体 79 回、0.8 は 51/74 採用で 76 回。生成はそれぞれ 1.40、1.57 tok/s。モデルが RAM に収まらず、試行間で入力処理時間にも 10 秒以上の差がある。速度向上の証拠には使えない。
+
+```sh
+for prob in 0.9 0.8; do
+  QROX_MTP_KEEP_FIRST=1 QROX_MTP_VOCAB=ctx16 QROX_MTP_CACHE_ONLY=1 QROX_MTP_TIMING=1 \
+  QROX_MTP_PREFIX=0.95 QROX_VERIFY_DOT=1 QROX_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1 \
+  python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only \
+    --low-memory --modes mtp4 --mtp-min "$prob" --runs 1 --out "build/draft-solo-$prob"
+done
+```
+
+`python3 profile_draft.py` は 0.8 の本体呼び出し回数（幅 1〜5 が各 30、28、11、4、3 回）を合成 Q8_0 の各幅 11 回の中央値に掛ける。[EPYC 9V45、2 スレッド](profiles/draft-52080405726.txt) では通常の epyc4 が 6083.55 ms、draft4 が 3914.35 ms、1.554 倍。候補生成・Expert・Attention などを含まない。c7a.8xlarge 上の実モデルの単独生成、長文 6 件、抽出精度は未検証。
+
+[別の EPYC 9V45 で再測定](profiles/draft-52080743604.txt) すると 5917.06 → 3846.21 ms（1.538 倍）。幅 1 だけで出力層の行分担を通常→変更→変更→通常の順に比較したところ、413 行列合計の平均は 47.729 → 47.662 ms で差は 0.14%。行分担の変更は採用しなかった。
