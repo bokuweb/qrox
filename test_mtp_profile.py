@@ -21,7 +21,10 @@ class MtpProfileTest(unittest.TestCase):
             self.assertEqual(q8_pass_bytes(samples, lines), (4802379776, 2*125440*64*block))
         with self.assertRaises(ValueError):
             q8_pass_bytes(samples, ["QROX_MTP_HEAD_GRAPH q4_0", "QROX_MTP_HEAD_GRAPH q5_0"])
-        for name, rows in [("ja", 125440), ("65536", 65536), ("131072", 131072)]:
+        for head, block in (("q8_0", 34), ("q5_0", 22), ("q4_0", 18)):
+            trace = ["QROX_MTP_VOCAB_GRAPH ja32", "QROX_MTP_HEAD_GRAPH " + head]
+            self.assertEqual(q8_pass_bytes(samples, trace), (4802379776, 2*32768*64*block))
+        for name, rows in [("ja32", 32768), ("ja", 125440), ("65536", 65536), ("131072", 131072)]:
             trace = [f"QROX_MTP_VOCAB_GRAPH {name}"]*3
             self.assertEqual(q8_pass_bytes(samples, trace), (4802379776, 2*rows*2176))
         with self.assertRaises(ValueError):

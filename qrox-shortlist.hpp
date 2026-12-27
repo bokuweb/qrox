@@ -1,0 +1,47 @@
+#pragma once
+#include "ggml.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+template<class Piece>
+static void qrox_select_tokens(int32_t * index, int64_t count, int32_t total, int32_t low, Piece piece_for) {
+    GGML_ASSERT(count > 0 && count <= total);
+    // Tokenizer only, independent of the input and of target outputs.
+    // Prioritize low IDs, kana, single Han characters, then Han compounds.
+    std::vector<int32_t> groups[5];
+    for (int32_t id = 0; id < total; ++id) {
+        const auto & piece = piece_for(id);
+        bool kana = false, han = false;
+        for (size_t j = 0; j+2 < piece.size(); ++j) {
+            const auto * u = reinterpret_cast<const unsigned char *>(piece.data()+j);
+            if ((u[0]&0xf0) != 0xe0 || (u[1]&0xc0) != 0x80 || (u[2]&0xc0) != 0x80) continue;
+            int cp = ((u[0]&15)<<12) | ((u[1]&63)<<6) | (u[2]&63);
+            kana |= cp >= 0x3000 && cp <= 0x30ff;
+            han |= cp >= 0x4e00 && cp <= 0x9fff;
+        }
+        int priority = id < low ? 0 : kana ? 1 : !han ? 4 : piece.size() == 3 ? 2 : 3;
+        groups[priority].push_back(id);
+    }
+    int64_t n = 0;
+    for (auto & group : groups) {
+        for (auto id : group) {
+            if (n == count) break;
+            index[n++] = id;
+        }
+    }
+    GGML_ASSERT(n == count);
+    std::sort(index, index+n);
+}
+
+// ggml_set_rows takes one contiguous row per retained ID. Restore the standard
+// [vocabulary, tokens] layout for the existing full-vocabulary sampler.
+static ggml_tensor * qrox_expand_scores(ggml_context * ctx0, ggml_tensor * scores,
+                                         ggml_tensor * ids, int64_t total) {
+    auto * full = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, scores->ne[1], total);
+    full = ggml_fill_inplace(ctx0, full, -INFINITY);
+    auto * by_id = ggml_set_rows(ctx0, full, ggml_cont(ctx0, ggml_transpose(ctx0, scores)), ids);
+    return ggml_cont(ctx0, ggml_transpose(ctx0, by_id));
+}

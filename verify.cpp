@@ -10,6 +10,36 @@
 #include <random>
 #include <vector>
 #include "repack-test.hpp"
+#include "qrox-shortlist.hpp"
+
+static void shortlist(int columns, int threads) {
+    auto * ctx = ggml_init({8ULL << 20, nullptr, false});
+    const std::vector<std::string> pieces = {"a", "b", "c", "言語", "漢", "で", "字", "カナ", "。", "\xe3"};
+    constexpr int retained = 6;
+    auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, retained);
+    auto * idx = static_cast<int32_t *>(ids->data);
+    qrox_select_tokens(idx, retained, pieces.size(), 2,
+            [&](int32_t i) -> const std::string & { return pieces.at(i); });
+    const int expected[] = {0, 1, 4, 5, 7, 8};
+    if (!std::equal(idx, idx+retained, expected)) std::abort();
+    auto * scores = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, retained, columns);
+    auto * graph = ggml_new_graph(ctx);
+    auto * result = qrox_expand_scores(ctx, scores, ids, pieces.size());
+    ggml_build_forward_expand(graph, result);
+    for (int pass : {0, 1}) {
+        for (int i = 0; i < columns*retained; ++i) ggml_set_f32_1d(scores, i, i+100*pass);
+        if (ggml_graph_compute_with_ctx(ctx, graph, threads) != GGML_STATUS_SUCCESS) std::abort();
+        for (int c = 0; c < columns; ++c) {
+            for (size_t id = 0; id < pieces.size(); ++id) {
+                auto * pos = std::find(idx, idx+retained, int(id));
+                float want = pos == idx+retained ? -INFINITY : float(c*retained+(pos-idx)+100*pass);
+                if (ggml_get_f32_1d(result, c*pieces.size()+id) != want) std::abort();
+            }
+        }
+    }
+    ggml_free(ctx);
+    printf("PASS shortlist columns=%d threads=%d\n", columns, threads);
+}
 
 static void check(ggml_type type, int k, int rows, int streams, int threads) {
     auto * ctx = ggml_init({384ULL << 20, nullptr, false});
@@ -115,6 +145,7 @@ int main(int argc, char **argv) {
     int threads=argc==2 ? std::atoi(argv[1]) : 7;
     if(argc>2 || threads<1 || threads>256) return 2;
     ggml_cpu_init();
+    for (int columns : {1, 6}) shortlist(columns, threads);
 #ifdef QROX_FUSION
     fusion(1); fusion(6);
 #endif

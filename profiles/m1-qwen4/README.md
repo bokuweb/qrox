@@ -352,3 +352,31 @@ python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --singl
 7 試行すべてで 128 個の出力 ID の SHA-256 が一致。ja Q4_0 の対照は行を間引く前の実装で計測した。間引き後も STEP、ACCEPT、SKIP のログの SHA-256 が一致し、追加の重みは 49.5% 減った。ja Q5_0 は間引き後だけを計測した。
 
 全語彙 Q4_0 は全語彙 Q8_0 に比べて論理量を 7.9% 減らした一方、生成速度は 5.2% 低かった。最速の ja Q5_0 も通常生成の 0.74 倍。起動時の変換時間は含まない。実行間のばらつきが大きく、候補用の型による安定した高速化は確認できなかった。長文 6 件や AMD の速度はこの試行から推定しない。
+
+### トークナイザーから選んだ候補語彙
+
+[実モデルの集計](shortlist.jsonl)。M1 Pro 32 GB、UD-Q4_K_M、上節と同じ 55 トークンの日本語入力で 128 トークンを生成。全条件で温度 0、各 1 試行。候補側の型を変更しても本体の出力重みは Q8_0 のまま。表は実行順。論理 GB は上節の計算方法に従う。
+
+| 候補用出力層 | 採用 / 計算 | 本体回数 | 論理 GB | tok/s |
+|---|---:|---:|---:|---:|
+| ja32 Q8_0 | 53 / 98 | 74 | 184.68 | 6.41 |
+| ja32 Q5_0 | 53 / 98 | 74 | 182.21 | 6.28 |
+| ja32 Q4_0 | 52 / 100 | 75 | 183.86 | 5.48 |
+| ja Q5_0 | 42 / 90 | 85 | 220.00 | 5.98 |
+| llama.cpp 通常生成 | — | 127 | 304.95 | 7.99 |
+
+Q5_0 同士で比べると候補用の重みは 176.62 MB から 46.14 MB に減った。ja32 は ID 配列に別途 0.13 MB 使用。出力 ID の SHA-256 は 5 試行で一致した。採用数と本体回数の改善には、候補の分布が変わることで信頼度に基づく候補の打ち切りと休止の判断が変わる影響も含む。最も速かった ja32 Q8_0 も通常生成の 0.80 倍にとどまる。実行時間にはページの読み込みやメモリ不足の影響があり、他のプロンプトや EPYC の性能は判断できない。
+
+```sh
+export QROX_MTP_CACHE_ONLY=1 QROX_MTP_TRACE=1 QROX_VERIFY_DOT=1 QROX_MTP_BACKOFF=1 QROX_MTP_PREFIX=0.95
+for config in ja32-0 ja32-q5_0 ja32-q4_0 ja-q5_0; do
+  out=build/short-mtp4-$config
+  QROX_MTP_VOCAB=${config%-*} QROX_MTP_HEAD=${config#*-} python3 workload.py "$model" build/synthetic.json \
+    --threads 4 --ctx 1024 --single-only --low-memory --modes mtp4 --runs 1 --out "$out"
+  python3 mtp_profile.py --generated 128 --q8-passes "$out/mtp4-0-1.log"
+done
+python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only \
+  --low-memory --modes base --runs 1 --out build/short-base-0-0
+```
+
+語彙選択とスコア復元をテストと共有するヘッダーへ移した後、ja32 Q8_0 を再測定した（集計の final-mtp4-ja32-0）。6.03 tok/s。初回と出力 ID および STEP・ACCEPT・SKIP のハッシュが一致した。この試行間の変動幅は ja32 と ja の Q5_0 同士の速度差より大きい。

@@ -12,7 +12,7 @@ import time
 from urllib.request import urlopen, Request
 from urllib.error import URLError
 
-from mtp_profile import head_bytes
+from mtp_profile import VOCAB_ROWS, head_bytes
 
 
 def mtp_head_mode(spec, env):
@@ -28,8 +28,8 @@ def mtp_vocab_mode(spec, env):
     if "draft-mtp" not in spec:
         return None
     value = env.get("QROX_MTP_VOCAB", "0")
-    if value not in ("0", "65536", "131072", "ja"):
-        raise ValueError("QROX_MTP_VOCAB must be 0, 65536, 131072 or ja")
+    if value not in ("0", "65536", "131072", "ja", "ja32"):
+        raise ValueError("QROX_MTP_VOCAB must be 0, 65536, 131072, ja or ja32")
     return value if value != "0" else None
 
 
@@ -127,7 +127,7 @@ def measure(args, mode, jobs, log):
         cmd += ["--spec-type", ",".join(spec), *options]
     env = dict(os.environ, **kernel_options(args, mode))
     vocab = mtp_vocab_mode(spec, env)
-    head = mtp_head_mode(spec, env)
+    head = mtp_head_mode(spec, env) or ("q8_0" if vocab == "ja32" else None)
     if vocab or head:
         env.setdefault("QROX_MTP_TRACE", "1")
     server = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -241,6 +241,7 @@ def measure(args, mode, jobs, log):
                     native6_gate=env["QROX_NATIVE6_GATE"], native6_tensors=native6,
                     native4=env["QROX_NATIVE4"], native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
                     mtp_vocab_mode=vocab, mtp_head_mode=head, mtp_head_extra_bytes=extra,
+                    mtp_index_bytes=4*VOCAB_ROWS[vocab] if vocab == "ja32" else 0,
                     mtp_backoff="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1",
                     mtp_prefix=env.get("QROX_MTP_PREFIX","0") if "draft-mtp" in spec else None,
                     mtp_continue=env.get("QROX_MTP_CONTINUE","0") if "draft-mtp" in spec else None,
