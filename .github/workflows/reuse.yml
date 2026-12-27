@@ -2,6 +2,10 @@ name: Compare Expert row reuse
 on:
   workflow_dispatch:
     inputs:
+      uncut:
+        description: Use full worker ranges with locality
+        type: boolean
+        default: false
       locality:
         description: Compare Expert-local scheduling with optimized factors on EPYC
         type: boolean
@@ -31,7 +35,9 @@ jobs:
           ./build.sh --verify-only
           export QROX_PACK=1 QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1 QROX_VECTOR_BIAS=1 QROX_REUSE_ROWS=whole QROX_REUSE_MODE=whole
           if [[ "${{ inputs.locality }}" == true ]]; then
-            export QROX_REUSE_ROWS=local QROX_REUSE_MODE=local QROX_PAIR_FACTORS=1 QROX_Q6_FACTORS=1
+            mode=local
+            if [[ "${{ inputs.uncut }}" == true ]]; then mode=local-whole; fi
+            export QROX_REUSE_ROWS=$mode QROX_REUSE_MODE=$mode QROX_PAIR_FACTORS=1 QROX_Q6_FACTORS=1
           fi
           build/packed
           build/verify

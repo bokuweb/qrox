@@ -261,14 +261,15 @@ class qrox_traits final : public tensor_traits_base {
         } else {
             static const int reuse_rows=[] {
                 const char *v=std::getenv("QROX_REUSE_ROWS");
+                if(v && !std::strcmp(v,"local-whole")) return 4;
                 if(v && !std::strcmp(v,"local")) return 3;
                 if(v && !std::strcmp(v,"whole")) return 2;
                 return v && !std::strcmp(v,"1") ? 1 : 0;
             }();
-            if(reuse_rows==3 && ids->ne[1]>8 && !tiled) {
+            if(reuse_rows>=3 && ids->ne[1]>8 && !tiled) {
                 // Partition by routed inputs x 16-row blocks. Round shared cuts
                 // identically so each block belongs to one worker for every input.
-                const int units=rows/16, strip=k==512 ? 64 : 16;
+                const int units=rows/16, strip=reuse_rows==4 ? rows : (k==512 ? 64 : 16);
                 const int64_t total=int64_t(start[256])*units;
                 const int64_t begin=total*ith/nth, end=total*(ith+1)/nth;
                 for(int e=0;e<256;++e) {
