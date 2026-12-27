@@ -1,0 +1,35 @@
+name: Two-block Q8 decode tiles
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  decode:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          lscpu | grep '^Model name'
+          if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          ./build.sh --verify-only
+          export QROX_Q8=1 QROX_Q8_DECODE_BLOCKS=1 QROX_SOLO=1
+          for pair in 0 1; do
+            for contiguous in 0 1; do
+              for t in 0 2 4; do
+                QROX_Q8_DECODE_TILES=$t QROX_Q8_PAIR=$pair QROX_CONTIGUOUS=$contiguous \
+                  QROX_DUMP_DENSE="$RUNNER_TEMP/out-$t" build/dense 7 1 >/dev/null
+                test -s "$RUNNER_TEMP/out-$t"
+                cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-$t"
+              done
+              echo "Matched pair=$pair contiguous=$contiguous"
+            done
+          done
+          export QROX_CONTIGUOUS=1 QROX_STREAM=1
+          for t in 0 2 4 4 2 0; do
+            echo "Tiles=$t"
+            QROX_Q8_DECODE_TILES=$t QROX_SOLO_DUMP="$RUNNER_TEMP/stream-$t" build/dense 2 15
+            test -s "$RUNNER_TEMP/stream-$t"
+            cmp "$RUNNER_TEMP/stream-0" "$RUNNER_TEMP/stream-$t"
+          done

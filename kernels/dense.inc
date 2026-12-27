@@ -272,6 +272,39 @@ private:
         }
         for(int t=0;t<N;++t) _mm512_storeu_ps(y+t*stride,sum[t]);
     }
+    // Share each activation broadcast across T tiles and keep two independent
+    // K blocks per tile. Apply scales in the original order for bitwise parity.
+    template<int T,int B> static void decode_tiles(const Tile<B> *w,const Input *x,
+            int nb,int step,float *y) {
+        const int pitch=step*(nb/B);
+        __m512 sum[T];
+        for(int t=0;t<T;++t) sum[t]=_mm512_setzero_ps();
+        for(int i=0;i<nb;i+=2,w+=2/B) {
+            __m512i acc[2][T];
+            for(int k=0;k<2;++k) {
+                const auto bias=_mm512_set1_epi32(x[i+k].correction);
+                for(int t=0;t<T;++t) acc[k][t]=bias;
+            }
+            for(int j=0;j<8;++j) {
+                for(int k=0;k<2;++k) {
+                    const auto v=_mm512_set1_epi32(x[i+k].qs[j]);
+                    for(int t=0;t<T;++t) {
+                        const auto a=_mm512_loadu_si512(w[t*pitch+k/B].qs[k%B][j]);
+                        acc[k][t]=_mm512_dpbusd_epi32(acc[k][t],a,v);
+                    }
+                }
+            }
+            for(int k=0;k<2;++k) {
+                const auto d=_mm512_set1_ps(x[i+k].d);
+                for(int t=0;t<T;++t) {
+                    const auto *scale=(const __m256i*)w[t*pitch+k/B].d[k%B];
+                    const auto f=_mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256(scale)),d);
+                    sum[t]=_mm512_fmadd_ps(f,_mm512_cvtepi32_ps(acc[k][t]),sum[t]);
+                }
+            }
+        }
+        for(int t=0;t<T;++t) _mm512_storeu_ps(y+16*t*step,sum[t]);
+    }
     // Four independent dot chains. Split only exact integer sums, keeping
     // the two FP32 scale/FMA steps in their original order.
     template<int B> static void project_asm(const Tile<B> *w,const Input *x,int nb,float *y) {
@@ -848,6 +881,22 @@ private:
             const char *v=std::getenv("QROX_Q8_DECODE_ASM");
             return v && !std::strcmp(v,"1");
         }();
+        static const int decode_group=[] {
+            const char *v=std::getenv("QROX_Q8_DECODE_TILES");
+            return v && !std::strcmp(v,"4") ? 4 : v && !std::strcmp(v,"2") ? 2 : 0;
+        }();
+        if(decode_group && decode_blocks && !split && !dual && !four && !decode_asm &&
+                n==1 && nb%2==0) {
+            for(;tile+(decode_group-1)*step<std::min(end,tiles);tile+=decode_group*step) {
+                auto *y=(float*)op->data+16*tile;
+                auto run=[&](const auto *a) {
+                    if(decode_group==4) decode_tiles<4>(a,q,nb,step,y);
+                    else decode_tiles<2>(a,q,nb,step,y);
+                };
+                if(paired()) run((const Tile<2>*)w->data+tile*(nb/2));
+                else run((const Tile<1>*)w->data+tile*nb);
+            }
+        }
         const bool decode_pair=dual && !split && n==1 && (dual==1 || ggml_nelements(w)<=8388608);
         const bool verify_pair=verify_dual && !verify_split && n>=2 && n<=5 && groups==1;
         if(decode_pair || verify_pair) {
