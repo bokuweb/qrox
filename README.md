@@ -2947,3 +2947,32 @@ python3 workload.py "$model" profiles/m1-qwen4/code.json --threads 6 --ctx 1024 
 | 有効 | 1.846 秒 | 8.793 秒 | 2.408 秒 | 16.388 秒 |
 
 変更対象外の Expert にも約 0.49 秒の差がある。無効時の検証中 Q8 全体は生成時間の 12.3% で、この部分を仮にゼロにしても他の処理時間が一定なら約 1.14 倍。モデルが物理メモリより大きいこの環境の値を c7a の予測には使わない。
+
+### 選ばれた Expert の down を先読みする
+
+`QROX_READAHEAD=down` は 1〜8 行で各行の Expert 数が 8 のとき、gate/up の最後の行列演算を開始するワーカー 0 が、次に同じ選択 ID を使う down の内部ページに `MADV_WILLNEED` を発行する。選択 ID は層ごとに重複を除き、負の ID を除外する。連続した 512 × 2048 × 256 の CPU_Mapped のみで、重みを再配置した EPYC 経路には適用しない。MTP や入力末尾も条件を満たすと対象になる。既定は無効。
+
+[UD-Q4_K_M の MTP 計測](profiles/m1-qwen4/down-io.jsonl)。M1 Pro 32 GB、Rust コード生成、6 スレッド、入力 45、生成 128。上から実行順。演算と I/O のトレースあり。全 4 回で code-base とトークン列のハッシュが一致し、89 提案のうち 69 個を採用した。
+
+| 先読み | 生成 tok/s | 本体 Expert 秒 | 本体全演算 秒 | 本体実行中の読み込み GB |
+| --- | ---: | ---: | ---: | ---: |
+| 無効 | 7.69 | 8.88 | 15.03 | 4.23 |
+| 有効 | 9.12 | 8.34 | 12.71 | 4.25 |
+| 有効 | 8.62 | 8.34 | 13.48 | 4.21 |
+| 無効 | 7.28 | 9.39 | 16.03 | 4.13 |
+
+本体の 58 回の実行で選択された Expert の延べ数は 47,040。同じ層の同じ呼び出し内で重複を除くと 32,111。対応する重みの論理サイズは 92.56 GB と 63.23 GB。先読み有効時は本体で各回 32,111 呼び出し、エラー 0。OS が実際に先読みした量は不明。表の GB は本体グラフ実行区間のプロセスのディスク読み込みで、入力処理と候補生成の区間を除く。Expert 以外にも時間差があり、生成速度の差をすべて先読みの効果とは断定できない。
+
+再現には上記の Rust 生成コマンドを使い、`--modes mtp4 --trace-io` に変更し、環境に `QROX_ROUTES=verify` と `QROX_READAHEAD=0` または `QROX_READAHEAD=down` を追加する。通常生成では以下を使う。実行ごとに出力先を変える。
+
+```bash
+QROX_ROUTES=verify QROX_READAHEAD=down \
+python3 workload.py "$model" profiles/m1-qwen4/code.json --threads 6 --ctx 1024 \
+ --limit 128 --single-only --low-memory --modes qrox --trace-io --runs 1 --out build/down-normal-down
+python3 verify_traffic.py --ordinary --generated 128 build/down-normal-down/qrox-0-1.log \
+  "${model%/*}"/Qwen4-35B-A3B-UD-Q4_K_M-*.gguf
+```
+
+MTP ログを集計するときは `--ordinary` を外す。Linux の `majflt` と `inblock` は macOS の `pageins` と `bytes` と単位が異なる。
+
+[通常生成の比較](profiles/m1-qwen4/down-normal.jsonl) は同じ入力で各 1 回。無効 8.92、有効 9.10 tok/s と約 2% の差で、どちらも code-base と 128 トークンが一致。Expert 時間は 8.47 秒と 8.41 秒、ディスク読み込みは 3.86 GB と 3.89 GB。先読みありの通常生成は先読みありの MTP 2 回の平均 8.87 tok/s を上回った。メモリに重みが常駐する環境での効果は未確認。

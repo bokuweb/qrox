@@ -138,3 +138,43 @@ static void qrox_read_next(const struct ggml_cgraph *g, int index, struct qrox_s
     (void)g; (void)index; (void)stats;
 #endif
 }
+
+// During gate/up, request only the down matrices selected by this same router.
+// The mapping may be shared with other tensors, so stay inside each expert.
+static void qrox_read_down(const struct ggml_cgraph *g, int index, struct qrox_stats *stats) {
+#if defined(__APPLE__) || defined(__linux__)
+    const struct ggml_tensor *cur=g->nodes[index], *ids=cur->src[2];
+    if (cur->src[0]->ne[0]!=2048 || cur->src[0]->ne[1]!=512 ||
+        ids->type!=GGML_TYPE_I32 || ids->ne[0]!=8 || ids->ne[1]>8 ||
+        !ids->data || !ggml_is_matrix(ids)) return;
+    for (int i=index+1;i<g->n_nodes;i++) {
+        const struct ggml_tensor *n=g->nodes[i];
+        if (n->op!=GGML_OP_MUL_MAT_ID) continue;
+        // Only the last gate/up operation immediately preceding down issues hints.
+        const struct ggml_tensor *w=n->src[0];
+        if (n->src[2]!=ids || w->ne[0]!=512 || w->ne[1]!=2048 || w->ne[2]!=256 ||
+            !w->data || !w->buffer || !ggml_is_contiguous(w) ||
+            strcmp(ggml_backend_buffer_name(w->buffer),"CPU_Mapped")!=0) return;
+        const long page=sysconf(_SC_PAGESIZE);
+        if (page<=0) return;
+        bool seen[256]={false};
+        for (int t=0;t<ids->ne[1];++t) for (int s=0;s<8;++s) {
+            int32_t id;
+            memcpy(&id,(const char *)ids->data+t*ids->nb[1]+s*ids->nb[0],sizeof(id));
+            if (id<0 || id>=256 || seen[id]) continue;
+            seen[id]=true;
+            const uintptr_t p=(uintptr_t)w->data+id*w->nb[2];
+            const uintptr_t begin=(p+page-1)/page*page, end=(p+w->nb[2])/page*page;
+            if (begin>=end) continue;
+            int rc=madvise((void *)begin,end-begin,MADV_WILLNEED);
+            if (stats) {
+                stats->advised++;
+                stats->failed+=rc!=0;
+            }
+        }
+        return;
+    }
+#else
+    (void)g; (void)index; (void)stats;
+#endif
+}

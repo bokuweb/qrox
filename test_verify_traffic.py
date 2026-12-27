@@ -17,3 +17,42 @@ class ExpertTrafficTest(unittest.TestCase):
                     "QROX_VERIFY_ROUTE 39 2 8", "QROX_MTP_SKIP 1"):
             with self.assertRaises(ValueError):
                 expert_traffic(lines[:-1]+[bad], samples, sizes)
+
+    def test_target_io_excludes_prompt_and_draft(self):
+        from verify_traffic import target_io
+
+        def graph(width, count, calls):
+            return ["QROX_GRAPH_BEGIN", f"QROX_READAHEAD {calls} 0",
+                    "QROX_IO pageins bytes 2 32768",
+                    f"QROX_OP Q8_QKV_GATE_B{width} {count} 15",
+                    "QROX_OP EXPERT_DOWN_q5_K 32 12", "QROX_GRAPH_END"]
+
+        lines = graph(2, 30, 15) + ["QROX_MTP_STEP 0 1 0.99"] + graph(1, 1, 8)
+        lines += [f"QROX_VERIFY_ROUTE {i} 2 12" for i in range(40)] + graph(2, 30, 480)
+        lines += ["QROX_MTP_DROP 0 1 0.3"]
+        lines += [f"QROX_VERIFY_ROUTE {i} 1 8" for i in range(40)] + graph(1, 30, 320)
+        samples = [([0.99], 1), ([], 0)]
+        self.assertEqual(target_io(lines, samples), dict(
+            pageins=4, bytes=65536, advised=800, failed=0, active=800, expert_us=24, target_us=54))
+        for bad, rounds in [(lines, samples[:1]), (lines, [([], 0), ([], 0)]),
+                            (lines[:-1], samples), (lines + ["QROX_VERIFY_ROUTE 0 1 8"], samples)]:
+            with self.assertRaises(ValueError):
+                target_io(bad, rounds)
+
+    def test_ordinary_decode_tail(self):
+        from verify_traffic import decode_tail, target_io
+
+        def graph(width):
+            return ["QROX_GRAPH_BEGIN", "QROX_IO majflt inblock 1 40", "QROX_OP ADD 1 1",
+                    f"QROX_OP Q8_QKV_GATE_B{width} 30 5", f"QROX_OP Q8_OUT_PROJ_B{width} 40 6",
+                    "QROX_OP Q8_OUTPUT_B1 1 2", "QROX_GRAPH_END"]
+
+        step = [f"QROX_VERIFY_ROUTE {i} 1 8" for i in range(40)] + graph("1")
+        lines = graph("7_PLUS") + step * 2
+        tail = decode_tail(lines, 3)
+        self.assertEqual(tail, step * 2)
+        self.assertEqual(target_io(tail, [([], 0)] * 2, ordinary=True)["inblock"], 80)
+        with self.assertRaises(ValueError):
+            decode_tail(lines, 2)
+        with self.assertRaises(ValueError):
+            decode_tail(["QROX_MTP_SKIP 0"] + lines, 3)

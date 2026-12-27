@@ -470,6 +470,7 @@ def measure(args, mode, jobs, log):
         return dict(critical_prompt_ms=longest.get("prompt_ms"), critical_decode_ms=longest.get("predicted_ms"),
                     joint_six=joint, batch=batch, ubatch=args.ubatch,
                     trace_io=mode != "base" and "QROX_TRACE" in env and env.get("QROX_TRACE_IO")=="1",
+                    down_readahead_requested=mode != "base" and env.get("QROX_READAHEAD")=="down",
                     readahead_requested=mode != "base" and env.get("QROX_READAHEAD")=="1",
                     history_mass=int(env["QROX_HISTORY_MASS"]),
                     prompt_history=int(env["QROX_PROMPT_HISTORY"]),
