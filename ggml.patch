@@ -1105,7 +1105,7 @@ index 8a27c7a..52cadfb 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe..5b7eebc 100644
+index 3a653fe..9786a65 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,4 +1,6 @@
@@ -1124,7 +1124,7 @@ index 3a653fe..5b7eebc 100644
  
  // bad metadata must be catchable: GGML_ASSERT aborts the whole process
  static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -638,6 +642,113 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -638,6 +642,119 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      res->t_logits = cur;
  }
  
@@ -1235,22 +1235,28 @@ index 3a653fe..5b7eebc 100644
 +    return qrox_head && qrox_head->ne[1] == vocab.rows() ? qrox_head : output;
 +}
 +
++// Masked catch-up runs only need the MTP block's cache writes.
++static bool qrox_mtp_kv_only() {
++    const char * mode = std::getenv("QROX_MTP_CACHE_ONLY");
++    return mode && std::strcmp(mode, "kv") == 0;
++}
++
  llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      graph(params, no_build{}) {
      GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
-@@ -688,7 +799,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -688,7 +805,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      }
  
      ggml_tensor * inp_pos     = build_inp_pos();
 -    ggml_tensor * inp_out_ids = build_inp_out_ids();
 +    const char * cache_only = std::getenv("QROX_MTP_CACHE_ONLY");
 +    const bool replay = n_outputs == 0 && cparams.embeddings_nextn_masked &&
-+        cache_only && std::strcmp(cache_only, "1") == 0;
++        (qrox_mtp_kv_only() || (cache_only && std::strcmp(cache_only, "1") == 0));
 +    ggml_tensor * inp_out_ids = replay ? nullptr : build_inp_out_ids();
  
      ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
      h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
-@@ -707,6 +821,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -707,6 +827,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
      ggml_tensor * cur    = attn_mix.cur;
      cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
@@ -1266,7 +1272,7 @@ index 3a653fe..5b7eebc 100644
      res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
  
      hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
-@@ -728,7 +851,49 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -728,7 +857,49 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
  
@@ -1317,6 +1323,36 @@ index 3a653fe..5b7eebc 100644
      cb(cur, "result_output", -1);
      res->t_logits = cur;
  }
+@@ -1378,6 +1549,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+     cb(Kcur, "Kcur", il);
+     cb(Vcur, "Vcur", il);
+ 
++    // Only graph_mtp uses layer n_layer(). The indexer's raw and pooled
++    // writes have already been expanded by build_qsa_sel. Leave query,
++    // attention, gate and output disconnected from the execution graph.
++    if (il == (int) hparams.n_layer() && n_outputs == 0 && cparams.embeddings_nextn_masked &&
++            inp && !cparams.training && qrox_mtp_kv_only()) {
++        const auto * mem = inp->mctx;
++        if (inp->self_k_rot[il]) Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
++        if (inp->self_v_rot[il]) Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
++        if (!sel) {
++            // Same input scaling as dense build_attn (QSA does not scale).
++            if (auto * scale = mem->get_k_scale(il)) Kcur = ggml_div(ctx0, Kcur, scale);
++            if (auto * scale = mem->get_v_scale(il)) Vcur = ggml_div(ctx0, Vcur, scale);
++        }
++        ggml_build_forward_expand(gf, Vcur);
++        ggml_build_forward_expand(gf, Kcur);
++        ggml_build_forward_expand(gf, mem->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
++        if (std::getenv("QROX_MTP_TRACE")) {
++            fprintf(stderr, "QROX_MTP_KV_GRAPH %lld\n", (long long) n_tokens);
++        }
++        // graph_mtp expands the returned write as its terminal node.
++        return mem->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il);
++    }
++
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 
+     if (inp == nullptr) {
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 index 0be126f..c6bccfe 100644
 --- a/tools/server/server-context.cpp

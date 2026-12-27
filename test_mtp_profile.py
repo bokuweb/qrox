@@ -1,10 +1,27 @@
 import unittest
 from pathlib import Path
 
+from compare_replay import replay_trace
 from mtp_profile import native_projection_ms, cache_stats, confidence_bins, stage_times, account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
 
 
 class MtpProfileTest(unittest.TestCase):
+    def test_replay_checks_graph_and_history(self):
+        lines = ["QROX_MTP_CACHE_GRAPH 2", "QROX_MTP_US cache 2 500",
+                 "QROX_MTP_US draft 1 15", "QROX_MTP_US sample 1 1",
+                 "QROX_MTP_STEP 0 1 0.9", "QROX_MTP_US cache 2 12",
+                 "QROX_MTP_ACCEPT 0 1"]
+        ref = replay_trace(lines, 3, False)
+        self.assertEqual(ref["median_cache_us"], 12)
+        kv = ["QROX_MTP_KV_GRAPH 2"] + lines
+        self.assertEqual(ref["history_sha256"], replay_trace(kv, 3, True)["history_sha256"])
+        for trace, mode in [(kv, False), (lines, True), (["QROX_MTP_KV_GRAPH 1"]+lines, True)]:
+            with self.assertRaises(ValueError):
+                replay_trace(trace, 3, mode)
+        for change in [("0.9", "0.8"), ("cache 2 12", "cache 1 12")]:
+            edited = [line.replace(*change) for line in kv]
+            self.assertNotEqual(ref["history_sha256"], replay_trace(edited, 3, True)["history_sha256"])
+
     def test_native_projection_uses_only_target_widths(self):
         shape = "matrices=413 bytes=2401189888 max_abs=0"
         lines = [f"NativeRows B=1 {shape} base_ms=11 rows_ms=9",

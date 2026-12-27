@@ -171,6 +171,11 @@ def measure(args, mode, jobs, log):
     if mode in EPYC_MODES:
         inherited = {k: v for k, v in inherited.items() if not k.startswith("QROX_")}
     env = dict(inherited, **kernel_options(args, mode))
+    if "draft-mtp" in spec:
+        if args.mtp_kv_only:
+            env["QROX_MTP_CACHE_ONLY"] = "kv"
+        if args.mtp_prefix is not None:
+            env["QROX_MTP_PREFIX"] = str(args.mtp_prefix)
     vocab = mtp_vocab_mode(spec, env)
     head = mtp_head_mode(spec, env) or ("q8_0" if vocab in INDEXED_ROWS else None)
     if vocab or head or ("draft-mtp" in spec and mtp_min):
@@ -314,7 +319,8 @@ def measure(args, mode, jobs, log):
                     mtp_keep_first="draft-mtp" in spec and env.get("QROX_MTP_KEEP_FIRST")=="1",
                     mtp_kept_rows=Path(log.name).read_bytes().count(b"QROX_MTP_KEPT 1\n")
                         if "draft-mtp" in spec and "QROX_MTP_TRACE" in env else None,
-                    mtp_cache_only="draft-mtp" in spec and env.get("QROX_MTP_CACHE_ONLY")=="1",
+                    mtp_cache_only="draft-mtp" in spec and env.get("QROX_MTP_CACHE_ONLY") in ("1", "kv"),
+                    mtp_kv_only="draft-mtp" in spec and env.get("QROX_MTP_CACHE_ONLY")=="kv",
                     mtp_trace="draft-mtp" in spec and "QROX_MTP_TRACE" in env,
                     native_rows=env.get("QROX_NATIVE_ROWS") if mode!="base" else None,
                     native_batch=env.get("QROX_NATIVE_BATCH") if mode!="base" else None,
@@ -522,7 +528,13 @@ def main():
     p.add_argument("--out", type=Path, default=Path("build/workload"))
     p.add_argument("--mtp-min", type=float, default=None,
                    help="Drop MTP candidates below this probability before verification")
+    p.add_argument("--mtp-kv-only", action="store_true",
+                   help="Only update K/V and index caches on masked Qwen4 MTP replay")
+    p.add_argument("--mtp-prefix", type=float,
+                   help="Stop extending a draft below this cumulative probability")
     args = p.parse_args()
+    if args.mtp_prefix is not None and not 0 < args.mtp_prefix <= 1:
+        p.error("--mtp-prefix must be in (0,1]")
     if args.mtp_min is not None and not 0 <= args.mtp_min <= 1:
         p.error("--mtp-min must be in [0,1]")
     if args.probe_scores and (not args.single_only or args.modes[0] != "base"):

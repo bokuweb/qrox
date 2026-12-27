@@ -3,6 +3,8 @@ import contextlib
 import io
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+import workload
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from workload import prompt_bytes, prefill_dual_enabled, mtp_head_mode, mtp_vocab_mode, last_prefill_ms, record_prefix, peak_rss_kib, kernel_options, drafting, score, select
@@ -24,6 +26,12 @@ def report(rows):
 
 
 class Rankings(unittest.TestCase):
+    def test_invalid_mtp_prefix(self):
+        with patch("sys.argv", ["workload.py", "a", "b", "--mtp-prefix", "0"]), \
+                contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            workload.main()
+        self.assertIn("--mtp-prefix must be", err.getvalue())
+
     def test_prefill_dual_settings(self):
         enabled = {"QROX_Q8_PREFILL_DUAL": "1"}
         self.assertTrue(prefill_dual_enabled(412, enabled))

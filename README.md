@@ -1591,3 +1591,31 @@ UD-Q4_K_M では down 8個。単独生成や6列の生成ではこの処理を�
 `./profile-combined.sh 2 208 single6`（wide → tile）、
 `./profile-combined.sh 2 208 vnni6`（2行展開時の補正省略）を使う。
 同じスクリプトの第3引数 `tile6` は2行展開単体の比較を指す。
+
+### MTP キャッシュ更新時の Q と出力投影を省略する
+
+`--mtp-kv-only` は Qwen4 の MTP 層で出力が不要なキャッシュ更新時だけ、K/V と索引の書き込みを実行する。`QROX_MTP_CACHE_ONLY=1` で省略済みの FFN に加え、Q、Attention、ゲート、出力投影を省く。候補生成と本体の検証はそのまま。Q4 実モデルで Q と出力の Q5_K 重みは合計 16.5 MiB。1 回ずつ読むと仮定した場合、46 回の更新で 759 MiB 分の参照を省ける。実際の DRAM 転送量や常駐メモリの削減量ではない。既定では無効。
+
+```sh
+for mode in ref kv; do
+  opt=""
+  if [ "$mode" = kv ]; then opt=--mtp-kv-only; fi
+  QROX_MTP_KEEP_FIRST=1 QROX_MTP_VOCAB=ctx16 QROX_MTP_CACHE_ONLY=1 QROX_MTP_TIMING=1 \
+  QROX_VERIFY_DOT=1 QROX_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1 \
+  python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --single-only \
+    --low-memory --modes mtp4 --mtp-min 0.8 --mtp-prefix 0.95 $opt --runs 1 --out "build/replay-$mode"
+done
+python3 compare_replay.py build/replay-ref build/replay-kv
+```
+
+[実モデルの記録](profiles/m1-qwen4/kv-replay.jsonl) は M1 Pro 4 スレッド、合成入力 55 トークン、出力 128 トークン。各組の前後で出力 ID、ログに記録した確率、採否、更新行数の履歴が一致。キャッシュ時間は入力処理を除く。
+
+確率下限と累積確率の閾値を 0.8 / 0.95 から 0.4 / 0.8 に変更すると、採用は 51/74 → 58/124、本体呼び出しは 76 → 69 回、検証行は 150 → 193 行。[EPYC 2 スレッドでの合成計測](profiles/gather-52082701376.txt) の gather4 の幅別 packed_ms の平均にそれぞれの呼び出し回数を掛けると、Q8_0 の本体投影だけで 3738 → 3495 ms。候補生成や Expert の増加分を含まないため、閾値の既定値は維持した。
+
+| 下限 / 累積 | 実行順 | 更新 1 回の中央値（従来 → KV） | 更新合計（従来 → KV） | 生成 tok/s（従来 → KV） |
+|---|---|---:|---:|---:|
+| 0.8 / 0.95 | 従来 → KV | 32.32 → 4.62 ms | 2.026 → 0.348 秒 | 1.57 → 4.97 |
+| 0.8 / 0.95 | KV → 従来 | 11.37 → 9.85 ms | 0.556 → 0.601 秒 | 5.45 → 4.00 |
+| 0.4 / 0.8 | 従来 → KV | 20.14 → 11.46 ms | 1.629 → 0.908 秒 | 1.45 → 2.52 |
+
+表の上から各組を従来、KV の順に JSONL に格納。32 GiB RAM にモデルが収まらず、入力時間だけでも 17〜32 秒と変動した。更新の中央値は 3 組とも短縮したが、実行順を反転すると更新合計と生成速度の優劣が逆転した。全体の高速化は未確認。
