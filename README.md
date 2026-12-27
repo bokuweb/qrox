@@ -2460,3 +2460,47 @@ packed → registers → registers → packed の順に測った。
 ```bash
 gh workflow run prefill-dual.yml -f registers=true -f long_prompt=true -f epyc_only=true
 ```
+
+### MTP 検証時の Expert 数を変える実験
+
+`--verify-plan` には層ごとの Expert 数を 2〜8 で 40 桁指定する。
+単独の MTP で 2〜5 トークン全ての logits を求めるグラフが対象。
+先頭行を含めて変更するため、採用判定や生成結果が変わり得る。
+1 トークンに戻ったときは全層 8 のまま。既定では無効で、指定時は順位から除外する。
+グラフ側は形状で判定するため、環境変数を汎用サーバーへ直接設定すると同形状の別リクエストにも影響する。
+
+```bash
+python3 smoke_cases.py > build/synthetic.json
+plan=$(awk '/^plan / {print $2}' profiles/m1-qwen4/expert-budget.txt)
+QROX_VERIFY_DOT=1 QROX_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1 \
+QROX_MTP_VOCAB=ctxja QROX_MTP_KEEP_FIRST=1 QROX_MTP_TIMING=1 QROX_MTP_TRACE=1 \
+python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 1024 --limit 128 \
+  --single-only --low-memory --modes mtp4 --mtp-kv-only --mtp-min 0.8 \
+  --mtp-later-min 0.95 --mtp-prefix 0.95 --mtp-calibrate --runs 1 --mtp-keep-verify \
+  --verify-plan "$plan" --out build/vplan-cpu-280
+python3 mtp_profile.py build/vplan-cpu-280/mtp4-0-1.log --generated 128 \
+  --timing --expert-slots --q8-passes
+```
+
+320 は指定なし、280 は上記、160 は全層 4。
+コード生成には `profiles/m1-qwen4/code.json` を使用した。
+[実測ログの集計](profiles/m1-qwen4/verify-plan.jsonl) は M1 Pro 32 GB、UD-Q4_K_M、出力 128 トークン。
+選択数は最初の出力を返すプロンプト処理を除き、不採用行や単独行も含む本体の論理 Expert 数。
+実際のメモリ転送量は測っていない。比較対象は同じ qrox の通常 MTP。
+
+| 入力 | 枠 | tok/s | 採用数 / 候補数 | 本体呼び出し | 選択数 | 320 と出力一致 |
+|---|---:|---:|---:|---:|---:|---|
+| CPU 説明 | 320 | 7.59 | 53 / 63 | 74 | 43,840 | 基準 |
+| CPU 説明 | 280 | 10.52 | 51 / 68 | 76 | 41,680 | 異なる |
+| CPU 説明 | 160 | 11.54 | 40 / 59 | 87 | 29,120 | 異なる |
+| Rust | 160 | 8.50 | 60 / 81 | 67 | 26,560 | 異なる |
+| Rust | 280 | 7.88 | 55 / 78 | 72 | 42,720 | 異なる |
+| Rust | 320 | 8.64 | 57 / 89 | 70 | 50,880 | 基準 |
+| CPU 説明（再測定） | 320 | 10.57 | 53 / 63 | 74 | 43,840 | 一致 |
+
+測定順は表の上から。CPU 説明の通常設定は同じ出力と採用数でも 7.59〜10.57 tok/s と変動した。
+初回との差から速度向上を判断できない。160 枠では本体の Q8 重みを各回 1 回読む仮定で
+CPU 説明の論理読取量が 177.7 GB から 208.9 GB に増えた。
+Rust は Expert 選択数を 47.8% 削減しても速度は向上しなかった。
+両入力で近似した全条件のトークン列が変化したため既定には採用しない。
+この試験から EPYC、Q6_K、長文 6 件の速度や正答率は推定できない。
