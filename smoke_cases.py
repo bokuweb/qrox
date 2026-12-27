@@ -1,4 +1,5 @@
 """Deterministic synthetic inputs for the pinned Qwen4 chat template (thinking off)."""
+import argparse
 import json
 
 
@@ -23,6 +24,22 @@ def document(i):
                 lookup=dict(start=start, stop="<|im_end|>\n<|im_start|>assistant"))
 
 
+def qsa_boundary():
+    """Cross the 2048-token QSA boundary during prefill on the pinned tokenizer."""
+    rows = []
+    for i in range(3):
+        doc = document(i)
+        bounds = doc["lookup"]
+        rows.append(doc["prompt"].split(bounds["start"], 1)[1].split(bounds["stop"], 1)[0])
+    return prompt("\n".join(rows) + "\n注文番号 JP-1742 の内容を日本語で説明してください。")
+
+
 if __name__ == "__main__":
-    print(json.dumps(dict(single=prompt("CPUで大規模言語モデルを動かす際にメモリ帯域が重要になる理由を、具体例とともに日本語で800文字程度で説明してください。"),
-                          docs=[document(i) for i in range(6)]), ensure_ascii=False))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qsa-boundary", action="store_true", help="long single input for --qsa-all")
+    if parser.parse_args().qsa_boundary:
+        cases = dict(single=qsa_boundary())
+    else:
+        cases = dict(single=prompt("CPUで大規模言語モデルを動かす際にメモリ帯域が重要になる理由を、具体例とともに日本語で800文字程度で説明してください。"),
+                     docs=[document(i) for i in range(6)])
+    print(json.dumps(cases, ensure_ascii=False))

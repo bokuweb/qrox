@@ -66,6 +66,29 @@ def split_graphs(lines):
     return graphs
 
 
+def qsa_profile(lines):
+    """Contiguous Qwen4 QSA phases, including the initial graph if present."""
+    phases = []
+    for i, graph in enumerate(split_graphs(lines)):
+        counts, times = Counter(), Counter()
+        for key, n, us in graph:
+            counts[key] += n
+            times[key] += us
+        keys = ("MM_bf16_2048x128", "MM_bf16_2048x512", "LIGHTNING_INDEXER", "TOP_K")
+        k, q, rank, picks = (counts[key] for key in keys)
+        if k != 10 or picks != k or q != rank or rank not in (0, k):
+            raise ValueError(f"Expected ten Qwen4 BF16 keys and top-k operations with zero or ten rankings in graph {i}")
+        mode = "ranked" if rank else "all"
+        if not phases or phases[-1][2] != mode:
+            phases.append([i, i, mode, 0, 0, 0, 0])
+        phases[-1][1] = i
+        for j, key in enumerate(keys, 3):
+            phases[-1][j] += times[key]
+    if not phases:
+        raise ValueError("No QSA graphs")
+    return phases
+
+
 def dense_counts(graph):
     """Validate Qwen4 linear projections using the remaining Q8 attention output for batch width."""
     counts = Counter()
@@ -289,6 +312,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*")
     phase = parser.add_mutually_exclusive_group()
+    phase.add_argument("--qsa", action="store_true", help="profile Qwen4 BF16 QSA phases with TOP_K")
     phase.add_argument("--q8-reuse", action="store_true", help="summarize native --reuse-q8 matrix columns and MACs")
     phase.add_argument("--prompt-costs", action="store_true", help="group B>6 timings and estimate isolated speedups")
     phase.add_argument("--shared-routes", action="store_true", help="summarize --prompt-shared or --prompt-history routing per graph")
@@ -301,7 +325,15 @@ if __name__ == "__main__":
     phase.add_argument("--decode-steps", type=int, help="single Qwen4 request, generated tokens minus one")
     args = parser.parse_args()
     with fileinput.input(files=args.files or ["-"]) as lines:
-        if args.q8_reuse:
+        if args.qsa:
+            try:
+                phases = qsa_profile(lines)
+            except ValueError as e:
+                parser.error(str(e))
+            print("first last mode key_us query_us index_us top_k_us")
+            for record in phases:
+                print(*record)
+        elif args.q8_reuse:
             try:
                 matrix_counts = q8_reuse(lines)
             except ValueError as e:

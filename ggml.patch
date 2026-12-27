@@ -1383,7 +1383,7 @@ index 8a27c7a..52cadfb 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe..010ffc8 100644
+index 3a653fe..437c664 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,4 +1,6 @@
@@ -1674,7 +1674,48 @@ index 3a653fe..010ffc8 100644
      cb(cur, "result_output", -1);
      res->t_logits = cur;
  }
-@@ -1378,6 +1589,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1128,16 +1339,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+     const int64_t kpool   = inp_kpool->kpool;
+     const int64_t n_pool  = pooled->ne[2];
+ 
+-    ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
+-    q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
+-    q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
+-    q = build_rope(q, inp_pos, il);
+-    cb(q, "indexer_q", il);
+-
+-    // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+-    // which is the lightning indexer with every head weight set to that scale
+-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
++    // n_kv bounds the cells of each stream. A sequence has at most
++    // floor(n_kv/kpool) complete pools, even if other streams add more.
++    // Preserve the normal key-cache writes for later, longer contexts.
++    static const bool skip_rank = [] {
++        const char * v = std::getenv("QROX_QSA_ALL");
++        return v && !std::strcmp(v, "1");
++    }();
++    ggml_tensor * score;
++    if (skip_rank && !cparams.training && inp_kpool->mctx &&
++            std::min<int64_t>(n_pool, inp_kpool->n_kv / kpool) <= hparams.indexer_top_k / kpool) {
++        // Keep the causal and sequence masks. All finite entries fit in top_k.
++        score = ggml_cast(ctx0, inp_kpool->pool_mask, GGML_TYPE_F32);
++    } else {
++        ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
++        q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
++        q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
++        q = build_rope(q, inp_pos, il);
++        cb(q, "indexer_q", il);
++
++        // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
++        // which is the lightning indexer with every head weight set to that scale
++        ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
++        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
++    }
+     cb(score, "indexer_score", il);
+ 
+     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+@@ -1378,6 +1603,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      cb(Kcur, "Kcur", il);
      cb(Vcur, "Vcur", il);
  
@@ -1704,7 +1745,7 @@ index 3a653fe..010ffc8 100644
      const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
  
      if (inp == nullptr) {
-@@ -1567,6 +1801,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1567,6 +1815,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
          return cur;
      }
  
@@ -1742,7 +1783,7 @@ index 3a653fe..010ffc8 100644
      ggml_tensor * moe_out =
          build_moe_ffn(cur,
              model.layers[il].ffn_gate_inp,
-@@ -1574,7 +1839,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1574,7 +1853,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              model.layers[il].ffn_gate_exps,
              model.layers[il].ffn_down_exps,
              nullptr,

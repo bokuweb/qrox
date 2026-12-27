@@ -241,6 +241,14 @@ class Rankings(unittest.TestCase):
                 self.assertEqual(kernel_options(args, prefix + suffix),
                                  dict(packed, QROX_NATIVE5=flag))
 
+    def test_qsa_all(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        self.assertEqual(kernel_options(args, "qrox")["QROX_QSA_ALL"], "0")
+        args.qsa_all = True
+        for mode in ("qrox", "epyc4", "epyc6"):
+            self.assertEqual(kernel_options(args, mode)["QROX_QSA_ALL"], "1")
+        self.assertEqual(kernel_options(args, "base")["QROX_QSA_ALL"], "0")
+
     def test_reuse_q8(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         self.assertEqual(kernel_options(args, "qrox")["QROX_REUSE_Q8"], "0")

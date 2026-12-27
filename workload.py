@@ -178,6 +178,7 @@ def kernel_options(args, mode):
                 QROX_PROMPT_EXPERTS=str(8 if mode == "base" else getattr(args, "prompt_experts", 8)),
                 QROX_GREEDY_HEAD="0", QROX_BF16=str(int(bf16)),
                 QROX_REUSE_Q8=str(int(mode != "base" and getattr(args, "reuse_q8", False))),
+                QROX_QSA_ALL=str(int(mode != "base" and getattr(args, "qsa_all", False))),
                 QROX_PLE_REUSE=str(int(mode != "base" and getattr(args, "ple_reuse", False))),
                 QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
                 QROX_EXPERT_WIDTH=str(getattr(args, "expert_width", 4) if use_pack else 4),
@@ -477,6 +478,7 @@ def measure(args, mode, jobs, log):
                     q8_fused=bool(packed8) and env.get("QROX_Q8_FUSED")=="1",
                     contiguous=env.get("QROX_CONTIGUOUS","0"), split=env.get("QROX_SPLIT","0"),
                     reuse_q8=env["QROX_REUSE_Q8"] == "1",
+                    qsa_all=env["QROX_QSA_ALL"] == "1",
                     ple_reuse=env["QROX_PLE_REUSE"] == "1",
                     packed_bf16=packed_bf16, packed_tensors=packed_bf16+packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
                     expert_width=env["QROX_EXPERT_WIDTH"] if env["QROX_PACK"] == "1" else None,
@@ -691,6 +693,7 @@ def main():
                    help="Maximum tokens sharing an Expert projection for batches above 8")
     p.add_argument("--pair-q8", action="store_true", help="Group scales for consecutive Q8_0 blocks in dense modes")
     p.add_argument("--reuse-q8", action="store_true", help="Compact identical F32 input rows for native Q8_0 prefill")
+    p.add_argument("--qsa-all", action="store_true", help="Skip QSA query scoring when all visible pools fit in top-k")
     p.add_argument("--ple-reuse", action="store_true", help="Reuse identical BF16 PLE inputs in prefill")
     p.add_argument("--bf16", action="store_true", help="Repack BF16 projections for non-base modes on AVX-512 BF16")
     p.add_argument("--with-body", action="store_true", help="Add Q8_0 except output to packed Expert modes")

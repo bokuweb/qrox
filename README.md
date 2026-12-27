@@ -2243,3 +2243,50 @@ python3 mtp_profile.py build/verify-on/mtp4-0-1.log --timing
 | CPU解説 | 104 → 64 | 150 → 195 | 11.01 → 9.69 |
 
 コード生成は各137候補、CPU解説は126候補で位置・深さ・候補IDとログ上の確率（小数8桁）が一致。出力ハッシュも通常生成と一致した。更新行数は37〜38%減少したが、元の更新時間は生成全体の1.3〜1.9%しかない。全体の速度差をこの変更だけで説明できず、安定した高速化は未確認。6並列には適用しない。
+
+### QSA で全候補が収まる場合の順位計算を省く
+
+`--qsa-all`（サーバーでは `QROX_QSA_ALL=1`）は、各トークンから見える完全なブロックが
+すべて選択枠に収まるとき、10 層の indexer の Q 投影とスコア計算を省く。既定は無効。
+このモデルでは選択枠が 2,048 トークン分。系列ごとの KV セル数の上限と全ブロック数の
+小さい方から判定する。パディングによって通常経路に早めに戻ることがある。
+系列と因果関係を表すマスクをスコアとして使い、末尾の不完全なブロックは従来どおり扱う。
+長い入力で通常の順位計算に戻るため、K 投影、プールとキャッシュへの書き込みは続ける。
+
+```sh
+python3 smoke_cases.py > build/qsa-cases.json
+python3 smoke_cases.py --qsa-boundary > build/qsa-long.json
+python3 workload.py "$model" build/qsa-long.json --threads 6 --ctx 3072 --single-only \
+  --low-memory --modes base qrox --runs 1 --trace-io --qsa-all --probe-scores --out build/qsa-long
+python3 trace.py --qsa build/qsa-long/qrox-0-1.log
+python3 workload.py "$model" build/qsa-cases.json --threads 6 --ctx 2048 --limit 128 \
+  --six-only --low-memory --modes qrox --runs 1 --ple-reuse --trace-io --joint-six \
+  --no-checkpoints --prompt-shared 1 --qsa-all --out build/qsa-on
+```
+
+6 件の比較では `--qsa-all` を外し、出力先を変えて再実行する。
+`trace.py --qsa` は BF16 の 2048×128 と 2048×512、LIGHTNING_INDEXER、TOP_K の
+時間を µs で集計する。先頭と末尾のグラフ番号は両端を含み、起動時のグラフを 0 とする。
+[実測ログの集計](profiles/m1-qwen4/qsa-all.jsonl) の `request_us` はグラフ 0 を除く。
+
+M1 Pro 32 GB、UD-Q4_K_M、6 スレッド。合成台帳 6 件で入力計 5,041、出力計 297 トークン。
+有効→無効の順に各 1 回。両条件とも PLE 再利用と近似の `--prompt-shared 1` を併用した。
+
+| QSA 省略 | 6 件完了 秒 | Q 投影 秒 | スコア計算 秒 | K 投影 秒 | ストレージ読み出し GB | 正解 | 基準と全文一致 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 有効 | 88.87 | 0 | 0 | 2.28 | 6.11 | 30/30 | 6/6 |
+| 無効 | 96.18 | 9.06 | 0.26 | 2.29 | 5.86 | 30/30 | 6/6 |
+
+qrox 同士で 7.6% 短縮。ストレージ読み出し量にも差があり、EPYC での効果は未測定。
+
+単独生成は近似設定を使わず、未改変の llama.cpp → qrox の順に各 1 回測定した。
+短い入力は単独用コマンドの入力を `build/qsa-cases.json`、コンテキストを 2048 に変更する。
+
+| 入力トークン | 全体 秒 llama.cpp → qrox | 生成 tok/s llama.cpp → qrox | 生成 ID 一致 | 選択トークンの最大対数確率差 |
+|---:|---:|---:|---:|---:|
+| 55 | 17.50 → 14.79 | 12.53 → 13.24 | 128/128 | 0 |
+| 2,252 | 76.90 → 73.71 | 11.34 → 14.57 | 128/128 | 0 |
+
+短い入力は全グラフで省略。長い入力ではグラフ 1〜4 で省略し、5〜133 は通常の順位計算を実行した。
+長い入力の生成中には省略が効いていないため、生成速度の差をこの変更の効果とは解釈できない。
+qrox のみ演算と I/O の計測を有効にした。対数確率はサーバーが返した精度で比較した。
