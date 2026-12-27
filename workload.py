@@ -217,6 +217,7 @@ def measure(args, mode, jobs, log):
                     native4=env["QROX_NATIVE4"], native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
                     mtp_vocab_mode=vocab,
                     mtp_backoff="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1",
+                    mtp_prefix=env.get("QROX_MTP_PREFIX","0") if "draft-mtp" in spec else None,
                     mtp_continue=env.get("QROX_MTP_CONTINUE","0") if "draft-mtp" in spec else None,
                     mtp_cache_only="draft-mtp" in spec and env.get("QROX_MTP_CACHE_ONLY")=="1",
                     mtp_trace="draft-mtp" in spec and "QROX_MTP_TRACE" in env,

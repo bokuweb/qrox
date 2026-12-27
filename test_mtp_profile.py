@@ -1,9 +1,18 @@
 import unittest
+from pathlib import Path
 
-from mtp_profile import q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
+from mtp_profile import account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
 
 
 class MtpProfileTest(unittest.TestCase):
+    def test_last_token_may_bypass_draft(self):
+        samples = [([.9], 1)]
+        self.assertEqual(account_for_tail(samples, 3), samples)
+        self.assertEqual(account_for_tail(samples, 4), samples + [([], 0)])
+        for generated in (2, 5):
+            with self.assertRaises(ValueError):
+                account_for_tail(samples, generated)
+
     def test_output_passes_skip_only_draft_cost(self):
         samples = [([.5, .5], 1), ([], 0)]
         self.assertEqual(q8_pass_bytes(samples, []), (4802379776, 2*540344320))
@@ -28,6 +37,20 @@ QROX_MTP_ACCEPT 1 2"""
         self.assertAlmostEqual(projection_ratio(samples, {1: 10, 2: 13}, 0), 30 / 23)
         with self.assertRaises(ValueError):
             list(rounds(["QROX_MTP_STEP 0 1 0.8", "QROX_MTP_SKIP 0"]))
+
+    def test_prefix_resets_and_keeps_crossing_candidate(self):
+        samples = [([.75, .75, .9, .9], 3), ([], 0), ([.625, .9], 2)]
+        self.assertEqual(continuation(samples, .625), (0, 0))
+        self.assertEqual(continuation(samples, .625, cumulative=True), (2, 1))
+        self.assertEqual(q8_pass_bytes(samples, []), (3*2401189888, 6*540344320))
+
+    def test_greedy_mtp4_profile_includes_truncated_proposals(self):
+        trace = Path(__file__).parent / "profiles/m1-qwen4/mtp4.trace"
+        samples = list(rounds(trace.read_text().splitlines()))
+        self.assertEqual(sum(1+n for s,n in samples), 127)
+        self.assertEqual(sum(len(s) for s,n in samples), 204)
+        self.assertEqual(continuation(samples, .5, cumulative=True), (66, 0))
+        self.assertEqual(continuation(samples, .95, cumulative=True), (118, 8))
 
     def test_only_first_cut_counts(self):
         samples = [([.3, .2, .1], 2), ([.5, .7], 2), ([.4, .6], 0)]

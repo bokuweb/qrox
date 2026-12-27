@@ -29,13 +29,24 @@ def rounds(lines):
         raise ValueError("Missing final MTP feedback")
 
 
-def continuation(samples, threshold):
+def account_for_tail(samples, generated):
+    # Prompt evaluation emits the first token. With one token left the
+    # server bypasses draft() entirely, so no STEP/SKIP event is possible.
+    missing = generated - 1 - sum(1 + accepted for _, accepted in samples)
+    if missing not in (0, 1):
+        raise ValueError("Trace does not match the fixed output length")
+    return samples + [([], 0)] * missing
+
+
+def continuation(samples, threshold, *, cumulative=False):
     # A continuation after depth d pays for one more draft and verification row.
     # Only count the first cut per round, including all later rows it removes.
     saved = lost = 0
     for steps, accepted in samples:
+        score = 1.0
         for depth, confidence in enumerate(steps[:-1], 1):
-            if confidence < threshold:
+            score = score * confidence if cumulative else confidence
+            if score < threshold:
                 saved += len(steps) - depth
                 lost += max(0, accepted - depth)
                 break
@@ -85,19 +96,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--widths", type=Path, help="Q8 stream sweep for single-sequence traces")
-    parser.add_argument("--q8-passes", action="store_true", help="Estimate logical Qwen4 Q8 bytes for serial MTP2")
+    parser.add_argument("--q8-passes", action="store_true", help="Estimate logical Qwen4 Q8 bytes for serial MTP (one target pass per round)")
+    parser.add_argument("--generated", type=int, help="Fixed output length of one greedy request including the first token")
     args = parser.parse_args()
     with args.log.open() as stream:
         samples = list(rounds(stream))
     if not samples:
         parser.error("No MTP rounds found")
-    if args.widths or args.q8_passes:
+    if args.widths or args.q8_passes or args.generated is not None:
         with args.log.open() as stream:
             if len({line.split()[1] for line in stream if line.startswith(("QROX_MTP_STEP ", "QROX_MTP_SKIP "))}) != 1:
                 parser.error("Use a single-sequence trace for projection costs")
+    if args.generated is not None:
+        try:
+            samples = account_for_tail(samples, args.generated)
+        except ValueError as error:
+            parser.error(str(error))
     if args.q8_passes:
-        if any(len(s) > 2 for s, _ in samples):
-            parser.error("Expected at most two proposals per round")
         target, draft = q8_pass_bytes(samples, args.log.read_text().splitlines())
         print("logical_bytes target_q8", target, "draft_output", draft, "combined", target + draft)
     if args.widths:
@@ -117,6 +132,9 @@ def main():
     print("threshold skipped_rows lost_accepts (fixed rounds)")
     for threshold in (.25, .5, .7, .8, .9, .95, .99):
         print(threshold, *continuation(samples, threshold))
+    print("prefix_threshold skipped_rows lost_accepts (fixed rounds)")
+    for threshold in (.25, .5, .7, .8, .9, .95, .99):
+        print(threshold, *continuation(samples, threshold, cumulative=True))
 
 
 if __name__ == "__main__":

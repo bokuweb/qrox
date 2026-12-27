@@ -153,10 +153,10 @@ index 97608ef..4a56845 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..07c78b8 100644
+index c91ab11..73e8411 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -2028,6 +2028,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2028,6 +2028,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      int32_t n_batch_tgt = 0;
      std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
  
@@ -167,18 +167,20 @@ index c91ab11..07c78b8 100644
 +        int skip = 0;
 +    };
 +    std::vector<draft_history> history;
-+    const float qrox_continue = [] {
-+        const char * value = std::getenv("QROX_MTP_CONTINUE");
++    static float confidence_threshold(const char * key) {
++        const char * value = std::getenv(key);
 +        if (!value) return 0.0f;
 +        char * end = nullptr;
 +        const float threshold = std::strtof(value, &end);
 +        return end != value && !*end && threshold > 0 && threshold <= 1 ? threshold : 0.0f;
-+    }();
++    }
++    const float qrox_continue = confidence_threshold("QROX_MTP_CONTINUE");
++    const float qrox_prefix = confidence_threshold("QROX_MTP_PREFIX");
 +
      common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
          : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
          , params(params.draft)
-@@ -2094,6 +2109,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2094,6 +2111,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
          this->n_max = this->params.n_max;
  
@@ -189,7 +191,7 @@ index c91ab11..07c78b8 100644
          pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
  
          i_last.assign(n_seq, -1);
-@@ -2136,6 +2155,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2136,6 +2157,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      }
  
      void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -197,7 +199,16 @@ index c91ab11..07c78b8 100644
          // reset here rather than per round, or two identical requests differ
          common_sampler_reset(smpls[seq_id].get());
  
-@@ -2324,6 +2344,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2316,6 +2338,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         // keep track of which sequences are still drafting
+         int n_drafting = 0;
+         std::vector<bool> drafting(n_seq);
++        // Each sequence starts a new proposal prefix on every draft call.
++        std::vector<float> prefix(qrox_prefix > 0 ? n_seq : 0, 1.0f);
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+@@ -2324,6 +2348,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  continue;
              }
  
@@ -210,7 +221,7 @@ index c91ab11..07c78b8 100644
              n_drafting++;
              drafting[seq_id] = true;
              // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
-@@ -2421,7 +2447,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2421,7 +2451,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                      dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                  }
  
@@ -219,11 +230,15 @@ index c91ab11..07c78b8 100644
 +                if (qrox_trace) {
 +                    fprintf(stderr, "QROX_MTP_STEP %d %zu %.8f\n", (int) seq_id, result.size(), confidence);
 +                }
-+                if (params.n_max <= (int) result.size() || (!dp.result_q && confidence < qrox_continue)) {
++                const bool stop_prefix = !dp.result_q && qrox_prefix > 0 &&
++                    (prefix[seq_id] *= confidence) < qrox_prefix;
++                // Respect the slot limit before evaluating rows the server would truncate.
++                if (params.n_max <= (int) result.size() || (dp.n_max > 0 && dp.n_max <= (int) result.size()) ||
++                        stop_prefix || (!dp.result_q && confidence < qrox_continue)) {
                      drafting[seq_id] = false;
                      n_drafting--;
                      continue;
-@@ -2474,11 +2504,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2474,11 +2512,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
      }
  
@@ -248,7 +263,7 @@ index c91ab11..07c78b8 100644
          const int32_t n_rows = verify_h_rows[seq_id];
          if (n_rows <= 0) {
              return;
-@@ -2526,6 +2568,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2526,6 +2576,7 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
  
      // shared across all sequences
      common_ngram_simple_config config;
@@ -256,7 +271,7 @@ index c91ab11..07c78b8 100644
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2577,15 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2585,15 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
@@ -274,7 +289,7 @@ index c91ab11..07c78b8 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2558,11 +2603,12 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2558,11 +2611,12 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
              }
  
              *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
