@@ -2,6 +2,10 @@ name: Q8 single token quantization
 on:
   workflow_dispatch:
     inputs:
+      small:
+        description: Restrict private encoding to matrices with up to 8M weights
+        type: boolean
+        default: false
       independent:
         description: Compare private input encoding with shared encoding
         type: boolean
@@ -27,16 +31,17 @@ jobs:
           ./build.sh --verify-only
           export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_SOLO=1
           candidate=1
-          if [[ "${{ inputs.independent }}" == true ]]; then
+          if [[ "${{ inputs.independent }}" == true || "${{ inputs.small }}" == true ]]; then
             candidate=private
+            if [[ "${{ inputs.small }}" == true ]]; then candidate=private-small; fi
             export QROX_Q8_FUSED=1
             for pair in 0 1; do
               for contiguous in 0 1; do
-                for flag in 0 private; do
+                for flag in 0 "$candidate"; do
                   QROX_DUMP_DENSE="$RUNNER_TEMP/out-$flag" QROX_Q8_PARALLEL=$flag QROX_Q8_PAIR=$pair \
                     QROX_CONTIGUOUS=$contiguous build/dense 7 2 > /dev/null
                 done
-                cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-private"
+                cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-$candidate"
               done
             done
           fi

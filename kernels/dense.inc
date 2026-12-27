@@ -201,6 +201,7 @@ class qrox_dense final : public tensor_traits_base {
     static int quant_mode() {
         static const int mode=[] {
             const char *v=std::getenv("QROX_Q8_PARALLEL");
+            if(v && !std::strcmp(v,"private-small")) return 3;
             if(v && !std::strcmp(v,"private")) return 2;
             return int(v && !std::strcmp(v,"1"));
         }();
@@ -261,7 +262,8 @@ class qrox_dense final : public tensor_traits_base {
         // At B=1 each worker can encode the same input independently. Never
         // skip the barrier for shared inputs, even on workers with no row tiles.
         const int mode=n==1 && nth>1 ? quant_mode() : 0;
-        const bool parallel=mode==1, independent=mode==2;
+        const bool parallel=mode==1;
+        const bool independent=mode==2 || (mode==3 && ggml_nelements(w)<=8388608);
         alignas(64) Input private_q[256];
         if(independent) q=private_q;
         const int tail=parallel ? rows%16 : 0;
@@ -272,7 +274,7 @@ class qrox_dense final : public tensor_traits_base {
         // Neighboring interleaved columns share cache lines. Assign adjacent
         // columns together without dropping threads for short prompts.
         const bool group=packed6 || (packed_cols && interleave==2);
-        const int first_col=group ? int(int64_t(n)*ith/nth) : (mode ? 0 : ith);
+        const int first_col=group ? int(int64_t(n)*ith/nth) : ((parallel || independent) ? 0 : ith);
         const int end_col=group ? int(int64_t(n)*(ith+1)/nth) : n;
         for(int col=first_col;col<end_col && lo<hi;col+=group ? 1 : nth) {
             auto *p=(char*)x->data+(col%x->ne[1])*x->nb[1]+
