@@ -315,17 +315,14 @@ class qrox_dense final : public tensor_traits_base {
 #if QROX_VNNI
         static const int prefill_dual=[] {
             const char *v=std::getenv("QROX_Q8_PREFILL_DUAL");
-            if(v && !std::strcmp(v,"five")) return 4;
-            if(v && !std::strcmp(v,"seven")) return 5;
             if(v && !std::strcmp(v,"panel")) return 3;
             if(v && !std::strcmp(v,"packed")) return 2;
             return int(v && !std::strcmp(v,"1"));
         }();
         const bool use_dual=prefill_dual && !panels && !packed_cols && width==8 && n>=16 && tiles%2==0;
-        const int cols=prefill_dual==4 ? 5 : prefill_dual==5 ? 7 : 6;
-        const int dual_cols=use_dual && prefill_dual>=2 ? n/cols*cols : 0;
+        const int packed6=use_dual && prefill_dual>=2 ? n/6*6 : 0;
 #else
-        constexpr int cols=6, dual_cols=0;
+        constexpr int packed6=0;
 #endif
         // At B=1 each worker can encode the same input independently. Never
         // skip the barrier for shared inputs, even on workers with no row tiles.
@@ -341,7 +338,7 @@ class qrox_dense final : public tensor_traits_base {
         const int hi=parallel ? nb*(ith+1)/nth : nb;
         // Neighboring interleaved columns share cache lines. Assign adjacent
         // columns together without dropping threads for short prompts.
-        const bool group=dual_cols || (packed_cols && interleave==2);
+        const bool group=packed6 || (packed_cols && interleave==2);
         const int first_col=group ? int(int64_t(n)*ith/nth) : ((parallel || independent) ? 0 : ith);
         const int end_col=group ? int(int64_t(n)*(ith+1)/nth) : n;
         for(int col=first_col;col<end_col && lo<hi;col+=group ? 1 : nth) {
@@ -356,8 +353,8 @@ class qrox_dense final : public tensor_traits_base {
             block_q8_0 local[256];
             auto *tmp=tail ? shared : local;
             auto input=[&](int i) -> Input & {
-                // Store each full block together. The remainder is column-major.
-                if(col<dual_cols) return q[(col/cols*nb+i)*cols+col%cols];
+                // Store one 6-column block together. The remainder is column-major.
+                if(col<packed6) return q[(col/6*nb+i)*6+col%6];
                 return q[col<packed_cols ? (col/8*nb+i)*8+col%8 : col*nb+i];
             };
 #if QROX_VNNI
@@ -388,11 +385,11 @@ class qrox_dense final : public tensor_traits_base {
         // Avoid rereading each weight tile for the last two requests of a six-way batch.
         int offset=0;
 #if QROX_VNNI
-        // A 32-row tile shares the input broadcasts across two 16-row tiles.
+        // A 32 x 6 tile shares the input broadcasts across two 16-row tiles.
         // Each task owns both output ranges. Leave incomplete columns to the
         // original dispatch, including the independent row-tail work below.
         if(use_dual) {
-            const int blocks=n/cols;
+            const int blocks=n/6;
             const int tasks=tiles/2*blocks;
             auto run=[&](const auto *weights,int count) {
                 if(prefill_dual==3 && nb>16 && blocks>=3) {
@@ -400,18 +397,16 @@ class qrox_dense final : public tensor_traits_base {
                     return;
                 }
                 for(int task=int(int64_t(tasks)*ith/nth);task<int(int64_t(tasks)*(ith+1)/nth);++task) {
-                    const int r=2*(task/blocks), col=cols*(task%blocks);
+                    const int r=2*(task/blocks), col=6*(task%blocks);
                     const auto *a=weights+r*count;
                     auto *y=(float*)op->data+size_t(col)*rows+16*r;
-                    if(cols==5) project_two<5,true>(a,a+count,q+col*nb,nb,y,y+16,rows);
-                    else if(cols==7) project_two<7,true>(a,a+count,q+col*nb,nb,y,y+16,rows);
-                    else if(dual_cols) project_two<6,true>(a,a+count,q+col*nb,nb,y,y+16,rows);
+                    if(packed6) project_two<6,true>(a,a+count,q+col*nb,nb,y,y+16,rows);
                     else project_two<6>(a,a+count,q+col*nb,nb,y,y+16,rows);
                 }
             };
             if(paired()) run((const Tile<2>*)w->data,nb/2);
             else run((const Tile<1>*)w->data,nb);
-            offset=cols*blocks;
+            offset=6*blocks;
             if(offset==n && !tail) return true;
         }
 #endif
