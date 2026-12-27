@@ -1368,3 +1368,29 @@ done
 新規の `QROX_TRACE=1` ログでは Q8 の列数を B1、B2、B3、B4、B5、B6、B7_PLUS に分ける。`python3 trace.py <ログファイル>` の B6 で 6 列の合計を確認できる。入力や出力の選択でも列数は変わるため、同時リクエスト数とは限らない。旧ログの B2_6 はそのまま集計する。
 
 [6 列限定版の再検証](profiles/six-dual-52072992493.txt) は Xeon Platinum 8573C、2 スレッド。重みのペア配置と並列量子化の有無を組み合わせた 4 条件すべてで端数を含むテスト出力が従来版とバイト一致。合成 413 行列の 6 列は各 9 回の中央値を順方向と逆方向で平均し、従来版 129.18 ms、限定版 90.84 ms（1.42 倍）。EPYC の結果とは別の測定。
+
+### Q5_K down の短い入力で次の 2 行を先読みする
+
+`QROX_PACK=1 QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_PAIR_LOOK=1` で有効。既定は無効。AVX-512 VNNI の再配置済み Q5_K、内積幅 512、グラフの Expert 選択 ID が 6 トークン以下のときだけ適用する。選択された Expert ごとの入力数で判定すると長文処理中にも発動するため、振り分け前のトークン数を見る。ワーカーが処理する範囲内で次の 2 行を構成する各ブロックの 0、128、256 バイト先を L1 に先読みする。算術と重み配置は変わらず、重みの追加領域は不要。UD-Q4_K_M の down 40 層中 32 層が対象。UD-Q6_K の down は全層 Q6_K のため対象外。
+
+[EPYC 9V74 での初回試作](profiles/pairlook-52073859444.txt) では Q4_K と Q5_K の gate/up にも適用したところ、6 入力の Q5_K down は 1.73 倍、Q5_K gate/up は 0.78 倍だった。[EPYC 9V45 での down 限定版](profiles/pairlook-52074306342.txt) では 1・6 入力の Q5_K down は 1.79・1.80 倍になったが、128・512 入力は 0.88・0.90 倍に低下したため長文入力を除外した。各試行内で先読みの有無を比較している。
+
+[6 入力以下に限定した版の検証](profiles/pairlook-52074689069.txt)。EPYC 9V45、2 スレッド、Expert ごとの処理幅 4、合成重み。1・6 入力は疑似乱数による選択、128・512 入力は実モデルの台帳タスクで得た Expert 選択を再生。既存 qrox → 先読み → 先読み → 既存 qrox の順に測定。Q5_K down の各出力は既存版と最大絶対差 0。合計は UD-Q4_K_M の Expert 120 演算の加重合計で、モデル全体の時間は含まない。
+
+| 入力数 | Q5_K down 倍率 | 既存合計 ms | 先読み設定時の合計 ms | 倍率 |
+|---:|---:|---:|---:|---:|
+| 1 | 1.535 | 19.22 | 16.51 | 1.164 |
+| 6 | 1.557 | 112.23 | 96.21 | 1.167 |
+| 128（対象外） | 0.991 | 769.64 | 768.86 | 1.001 |
+| 512（対象外） | 1.013 | 2290.01 | 2255.24 | 1.015 |
+
+対象外の 2 行は同じ経路の測定ばらつき。実モデルでは `workload.py` の記録に `q5_down_prefetch_requested` と `q8_six_dual_requested` が残る。設定を記録する項目であり、実行回数を表さない。
+
+```sh
+./build.sh --verify-only
+export QROX_PACK=1 QROX_Q4=1 QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_PAIR_LOOK=1
+build/packed
+build/verify
+QROX_COMPARE_LOOK=1 PROFILE_ALL_BATCHES=1 PROFILE_PREFILL=1 \
+    PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes ./profile.sh 2 208
+```
