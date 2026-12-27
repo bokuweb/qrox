@@ -1,0 +1,48 @@
+https://github.com/bokuweb/qrox/actions/runs/52070706585
+e20284b, fused verification vs cached scales or full activation blocks. Small checks scales then full, 7 threads. Full sweep 2 threads.
+Model name:                              AMD EPYC 9V74 80-Core Processor
+VerifyRows B=2 matrices=6 bytes=15771648 runs=2 max_abs=0 dot_ms=36.013 rows_ms=36.498 0.987x
+VerifyRows B=3 matrices=6 bytes=15771648 runs=2 max_abs=0 dot_ms=38.500 rows_ms=36.000 1.069x
+VerifyRows B=4 matrices=6 bytes=15771648 runs=2 max_abs=0 dot_ms=36.000 rows_ms=35.502 1.014x
+VerifyRows B=5 matrices=6 bytes=15771648 runs=2 max_abs=0 dot_ms=46.505 rows_ms=40.995 1.134x
+VerifyRows B=17 matrices=6 bytes=15771648 runs=2 max_abs=0 dot_ms=38.502 rows_ms=36.499 1.055x
+VerifyRows B=2 matrices=6 bytes=15771648 runs=1 max_abs=0 dot_ms=36.003 rows_ms=38.998 0.923x
+VerifyRows B=3 matrices=6 bytes=15771648 runs=1 max_abs=0 dot_ms=36.012 rows_ms=35.996 1.000x
+VerifyRows B=4 matrices=6 bytes=15771648 runs=1 max_abs=0 dot_ms=54.001 rows_ms=56.999 0.947x
+VerifyRows B=5 matrices=6 bytes=15771648 runs=1 max_abs=0 dot_ms=42.986 rows_ms=36.004 1.194x
+VerifyRows B=17 matrices=6 bytes=15771648 runs=1 max_abs=0 dot_ms=61.978 rows_ms=41.999 1.476x
+VerifyRows B=2 matrices=6 bytes=15771648 runs=1 max_abs=0 dot_ms=71.998 rows_ms=80.999 0.889x
+VerifyRows B=3 matrices=6 bytes=15771648 runs=1 max_abs=0 dot_ms=35.995 rows_ms=60.001 0.600x
+VerifyRows B=4 matrices=6 bytes=15771648 runs=1 max_abs=0 dot_ms=39.991 rows_ms=35.006 1.142x
+VerifyRows B=5 matrices=6 bytes=15771648 runs=1 max_abs=0 dot_ms=37.992 rows_ms=37.011 1.027x
+VerifyRows B=17 matrices=6 bytes=15771648 runs=1 max_abs=0 dot_ms=37.016 rows_ms=36.000 1.028x
+VerifyCache=off
+VerifyRows B=2 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=134.558 rows_ms=85.145 1.580x
+VerifyRows B=3 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=162.794 rows_ms=95.661 1.702x
+VerifyRows B=4 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=202.412 rows_ms=120.391 1.681x
+VerifyRows B=5 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=240.218 rows_ms=142.700 1.683x
+VerifyCache=scales
+VerifyRows B=2 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=132.724 rows_ms=81.696 1.625x
+VerifyRows B=3 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=160.331 rows_ms=90.604 1.770x
+VerifyRows B=4 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=198.241 rows_ms=112.187 1.767x
+VerifyRows B=5 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=238.869 rows_ms=136.334 1.752x
+VerifyCache=full
+VerifyRows B=2 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=130.320 rows_ms=74.432 1.751x
+VerifyRows B=3 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=162.340 rows_ms=86.578 1.875x
+VerifyRows B=4 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=198.669 rows_ms=113.077 1.757x
+VerifyRows B=5 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=238.968 rows_ms=134.853 1.772x
+VerifyCache=full
+VerifyRows B=2 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=129.824 rows_ms=71.833 1.807x
+VerifyRows B=3 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=159.293 rows_ms=85.660 1.860x
+VerifyRows B=4 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=201.339 rows_ms=114.693 1.755x
+VerifyRows B=5 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=238.879 rows_ms=134.628 1.774x
+VerifyCache=scales
+VerifyRows B=2 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=131.128 rows_ms=77.649 1.689x
+VerifyRows B=3 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=162.618 rows_ms=87.948 1.849x
+VerifyRows B=4 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=198.805 rows_ms=112.404 1.769x
+VerifyRows B=5 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=237.627 rows_ms=135.943 1.748x
+VerifyCache=off
+VerifyRows B=2 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=130.179 rows_ms=75.779 1.718x
+VerifyRows B=3 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=161.189 rows_ms=93.561 1.723x
+VerifyRows B=4 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=197.603 rows_ms=116.857 1.691x
+VerifyRows B=5 matrices=413 bytes=2401189888 runs=9 max_abs=0 dot_ms=238.529 rows_ms=141.118 1.690x

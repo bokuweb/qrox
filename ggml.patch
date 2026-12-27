@@ -438,10 +438,10 @@ index 24f11e8..d816170 100644
      target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})
      target_compile_definitions(${GGML_CPU_NAME} PRIVATE ${ARCH_DEFINITIONS})
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
-index 72a7519..d660fb3 100644
+index 72a7519..8696e95 100644
 --- a/ggml/src/ggml-cpu/arch/x86/quants.c
 +++ b/ggml/src/ggml-cpu/arch/x86/quants.c
-@@ -1434,6 +1434,118 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
+@@ -1434,6 +1434,123 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
  #endif
  }
  
@@ -474,7 +474,12 @@ index 72a7519..d660fb3 100644
 +
 +// Stage activation scales in block order once per worker, optionally
 +// aligning the quantized payload as well. Preserve ggml's lane reduction.
-+static inline __attribute__((always_inline)) void qrox_cached_columns(int n, float * out, size_t stride, const char * weights,
++#ifdef _MSC_VER
++static __forceinline
++#else
++static inline __attribute__((always_inline))
++#endif
++void qrox_cached_columns(int n, float * out, size_t stride, const char * weights,
 +        size_t row_bytes, int64_t count, const char * inputs, size_t pitch, int cols, bool copy) {
 +    const int nb = n/QK8_0;
 +    float scales[5*8192/QK8_0];
