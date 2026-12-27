@@ -1,0 +1,28 @@
+https://github.com/bokuweb/qrox/actions/runs/52064158137
+d1591ec .github/workflows/six.yml batch_quant=true
+Model name:                              Intel(R) Xeon(R) 6975P-C
+Matched threads=7 pair=0
+Matched threads=7 pair=1
+Matched threads=32 pair=0
+Matched threads=32 pair=1
+Two workers, 250 iterations per median, synthetic Q8_0
+BatchQuant=0
+Q8 K=8192 rows=16 B=6 max_abs=2.67029e-05 base_us=18.4 packed_us=14.1 1.306x
+Q8 K=2048 rows=16 B=6 max_abs=1.14441e-05 base_us=5.9 packed_us=4.4 1.329x
+Q8 K=8192 rows=260 B=6 max_abs=4.95911e-05 base_us=134.9 packed_us=49.8 2.709x
+Q8 K=2048 rows=64 B=6 max_abs=1.09673e-05 base_us=11.6 packed_us=7.3 1.596x
+BatchQuant=1
+Q8 K=8192 rows=16 B=6 max_abs=2.67029e-05 base_us=18.4 packed_us=13.3 1.385x
+Q8 K=2048 rows=16 B=6 max_abs=1.14441e-05 base_us=5.7 packed_us=4.1 1.383x
+Q8 K=8192 rows=260 B=6 max_abs=4.95911e-05 base_us=135.7 packed_us=52.8 2.570x
+Q8 K=2048 rows=64 B=6 max_abs=1.09673e-05 base_us=11.4 packed_us=6.6 1.739x
+BatchQuant=1
+Q8 K=8192 rows=16 B=6 max_abs=2.67029e-05 base_us=18.5 packed_us=13.5 1.372x
+Q8 K=2048 rows=16 B=6 max_abs=1.14441e-05 base_us=6.0 packed_us=4.4 1.353x
+Q8 K=8192 rows=260 B=6 max_abs=4.95911e-05 base_us=134.7 packed_us=52.6 2.561x
+Q8 K=2048 rows=64 B=6 max_abs=1.09673e-05 base_us=11.7 packed_us=6.5 1.794x
+BatchQuant=0
+Q8 K=8192 rows=16 B=6 max_abs=2.67029e-05 base_us=18.4 packed_us=14.3 1.287x
+Q8 K=2048 rows=16 B=6 max_abs=1.14441e-05 base_us=5.8 packed_us=4.3 1.343x
+Q8 K=8192 rows=260 B=6 max_abs=4.95911e-05 base_us=134.9 packed_us=50.8 2.657x
+Q8 K=2048 rows=64 B=6 max_abs=1.09673e-05 base_us=11.5 packed_us=6.7 1.714x
