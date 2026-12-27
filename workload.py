@@ -141,7 +141,7 @@ def kernel_options(args, mode):
     return dict(QROX_DECODE_MASS=str(100 if mode == "base" else getattr(args, "decode_mass", 100)),
                 QROX_PROMPT_EXPERTS=str(8 if mode == "base" else getattr(args, "prompt_experts", 8)),
                 QROX_GREEDY_HEAD="0", QROX_BF16=str(int(bf16)),
-                QROX_PLE_REUSE=str(int(bf16 and getattr(args, "ple_reuse", False))),
+                QROX_PLE_REUSE=str(int(mode != "base" and getattr(args, "ple_reuse", False))),
                 QROX_NATIVE4=four, QROX_NATIVE5=native5, QROX_NATIVE6_GATE=gate6,
                 QROX_EXPERT_WIDTH=str(getattr(args, "expert_width", 4) if use_pack else 4),
                 QROX_COPY_REPLAY=str(int(mode == "replay")),
@@ -589,7 +589,7 @@ def main():
     p.add_argument("--expert-width", choices=("4","6","8","auto","hybrid","pairs","tiles6","down6","skew"), default="4",
                    help="Maximum tokens sharing an Expert projection for batches above 8")
     p.add_argument("--pair-q8", action="store_true", help="Group scales for consecutive Q8_0 blocks in dense modes")
-    p.add_argument("--ple-reuse", action="store_true", help="Reuse identical BF16 PLE inputs in prefill (requires --bf16)")
+    p.add_argument("--ple-reuse", action="store_true", help="Reuse identical BF16 PLE inputs in prefill")
     p.add_argument("--bf16", action="store_true", help="Repack BF16 projections for non-base modes on AVX-512 BF16")
     p.add_argument("--with-body", action="store_true", help="Add Q8_0 except output to packed Expert modes")
     p.add_argument("--dense-spec", action="store_true")
@@ -654,8 +654,6 @@ def main():
         p.error("Check model and positive options")
     if len(set(args.modes)) != len(args.modes):
         p.error("Specify unique modes")
-    if args.ple_reuse and not args.bf16:
-        p.error("--ple-reuse requires --bf16")
     if args.bf16:
         cpu = Path("/proc/cpuinfo")
         if args.low_memory or not cpu.exists() or "avx512_bf16" not in cpu.read_text().split():
