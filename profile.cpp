@@ -74,7 +74,8 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         }
         std::vector<float> ref(ggml_nelements(y));
         const char *join=getenv("QROX_COMPARE_JOIN");
-        const float tolerance=join && std::string(join)=="1" ? 0.0f : 0.0001f;
+        const char *look=getenv("QROX_COMPARE_LOOK");
+        const float tolerance=(join && std::string(join)=="1") || (look && std::string(look)=="1") ? 0.0f : 0.0001f;
         float max_error=0;
         uint64_t hash=1469598103934665603ULL;
         for (int i=b>=128?-2:-8; i<iterations; ++i) {

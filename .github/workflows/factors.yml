@@ -2,6 +2,10 @@ name: Compare packed Q4/Q5 or Q6 scale factors
 on:
   workflow_dispatch:
     inputs:
+      any_vnni:
+        description: Allow replay on non-AMD AVX-512 VNNI runners
+        type: boolean
+        default: false
       look:
         description: Prefetch the next pair of Expert rows
         type: boolean
@@ -36,7 +40,7 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
-          if [[ "${{ inputs.replay }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.replay }}" == true && "${{ inputs.any_vnni }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
           export QROX_PACK=1 QROX_Q4=1 QROX_VECTOR_BIAS=1 QROX_PAIR_FACTORS=1
           if [[ "${{ inputs.q6 }}" == true ]]; then
