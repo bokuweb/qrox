@@ -1,0 +1,137 @@
+Model name:                              AMD EPYC 9V74 80-Core Processor
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=61994.8 packed_us=54012.2 1.148x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=57419.5 packed_us=47580.3 1.207x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=54000.9 packed_us=57001.3 0.947x
+Q8 K=8192 rows=260 B=1 max_abs=5.34058e-05 base_us=54000.9 packed_us=53998.0 1.000x
+Q8 K=2048 rows=64 B=1 max_abs=7.39098e-06 base_us=53997.2 packed_us=53997.7 1.000x
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=49002.0 packed_us=47996.2 1.021x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=47998.8 packed_us=48001.6 1.000x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=49996.9 packed_us=48003.0 1.042x
+Q8 K=8192 rows=260 B=1 max_abs=5.34058e-05 base_us=48001.3 packed_us=48000.7 1.000x
+Q8 K=2048 rows=64 B=1 max_abs=7.39098e-06 base_us=63000.4 packed_us=63001.0 1.000x
+half rows=260 workers=32
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=62998.9 packed_us=50997.2 1.235x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=59996.5 packed_us=51025.7 1.176x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=53995.9 packed_us=48004.6 1.125x
+Q8 K=8192 rows=260 B=1 max_abs=5.34058e-05 base_us=60996.5 packed_us=60005.7 1.017x
+Q8 K=2048 rows=64 B=1 max_abs=7.39098e-06 base_us=74001.2 packed_us=53996.3 1.370x
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=53998.6 packed_us=60002.2 0.900x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=53999.3 packed_us=54000.5 1.000x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=50007.3 packed_us=53988.7 0.926x
+Q8 K=8192 rows=260 B=1 max_abs=5.34058e-05 base_us=54000.8 packed_us=53998.8 1.000x
+Q8 K=2048 rows=64 B=1 max_abs=7.39098e-06 base_us=54000.0 packed_us=55998.7 0.964x
+half rows=260 workers=32
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=63001.2 packed_us=64999.8 0.969x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=48001.3 packed_us=50998.6 0.941x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=48001.6 packed_us=46992.7 1.021x
+Q8 K=8192 rows=260 B=1 max_abs=5.34058e-05 base_us=48001.3 packed_us=48000.8 1.000x
+Q8 K=2048 rows=64 B=1 max_abs=7.39098e-06 base_us=48027.2 packed_us=47970.8 1.001x
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=72001.0 packed_us=71996.8 1.000x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=71997.5 packed_us=68012.8 1.059x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=56001.6 packed_us=53997.6 1.037x
+Q8 K=8192 rows=260 B=1 max_abs=5.34058e-05 base_us=50998.9 packed_us=52816.3 0.966x
+Q8 K=2048 rows=64 B=1 max_abs=7.39098e-06 base_us=53999.4 packed_us=54000.3 1.000x
+half rows=260 workers=32
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=74999.4 packed_us=72000.2 1.042x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=72001.0 packed_us=71999.0 1.000x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=48000.5 packed_us=47994.6 1.000x
+Q8 K=8192 rows=260 B=1 max_abs=5.34058e-05 base_us=47998.6 packed_us=72000.2 0.667x
+Q8 K=2048 rows=64 B=1 max_abs=7.39098e-06 base_us=57998.2 packed_us=50014.6 1.160x
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=53999.6 packed_us=50996.1 1.059x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=47999.0 packed_us=47999.5 1.000x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=58994.5 packed_us=68000.3 0.868x
+Q8 K=8192 rows=260 B=1 max_abs=5.34058e-05 base_us=53998.3 packed_us=58999.9 0.915x
+Q8 K=2048 rows=64 B=1 max_abs=7.39098e-06 base_us=54001.0 packed_us=54000.3 1.000x
+half rows=260 workers=32
+Half=0 Parallel=0
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=4.0 packed_us=5.7 0.697x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=1.6 packed_us=1.8 0.866x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=38.0 packed_us=17.6 2.158x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.4 packed_us=18.7 2.050x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.2 packed_us=2.4 1.371x
+Half=1 Parallel=0
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=4.0 packed_us=5.8 0.687x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=1.6 packed_us=1.9 0.821x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=37.7 packed_us=17.7 2.128x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.3 packed_us=18.6 2.057x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.2 packed_us=2.3 1.368x
+Half=1 Parallel=0
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=4.0 packed_us=5.8 0.684x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=1.6 packed_us=1.9 0.808x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=38.0 packed_us=17.6 2.157x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.3 packed_us=18.6 2.055x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.2 packed_us=2.4 1.371x
+Half=0 Parallel=0
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=4.0 packed_us=5.7 0.703x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=1.6 packed_us=1.8 0.872x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=37.8 packed_us=17.6 2.147x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.4 packed_us=18.6 2.059x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.2 packed_us=2.3 1.384x
+Half=0 Parallel=0
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=4.0 packed_us=5.7 0.694x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=1.6 packed_us=1.8 0.870x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=37.8 packed_us=17.6 2.143x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.3 packed_us=18.8 2.044x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=4.0 packed_us=2.5 1.612x
+Half=1 Parallel=0
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=4.0 packed_us=5.8 0.684x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=1.6 packed_us=1.9 0.828x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=37.9 packed_us=17.6 2.157x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.7 packed_us=18.7 2.075x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.2 packed_us=2.4 1.352x
+Half=0 Parallel=1
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=4.0 packed_us=3.8 1.055x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=1.6 packed_us=1.4 1.121x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=37.8 packed_us=16.0 2.362x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.2 packed_us=18.7 2.039x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.2 packed_us=1.9 1.695x
+Half=1 Parallel=1
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=4.1 packed_us=4.0 1.002x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=1.6 packed_us=1.5 1.033x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=37.8 packed_us=15.9 2.381x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.4 packed_us=18.7 2.049x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.2 packed_us=1.9 1.693x
+Half=1 Parallel=1
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=4.0 packed_us=4.0 0.993x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=1.6 packed_us=1.5 1.026x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=38.1 packed_us=15.7 2.426x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.4 packed_us=18.9 2.028x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.2 packed_us=1.9 1.685x
+Half=0 Parallel=1
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=4.0 packed_us=3.8 1.055x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=1.6 packed_us=1.4 1.132x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=37.7 packed_us=15.8 2.392x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.3 packed_us=18.8 2.034x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.2 packed_us=1.9 1.668x
+Half=0 Parallel=1
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=4.0 packed_us=3.8 1.058x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=1.6 packed_us=1.4 1.099x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=37.8 packed_us=15.7 2.414x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.5 packed_us=18.8 2.042x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.2 packed_us=1.9 1.695x
+Half=1 Parallel=1
+Q8 K=8192 rows=16 B=1 max_abs=1.71661e-05 base_us=4.0 packed_us=4.0 0.990x
+Q8 K=2048 rows=16 B=1 max_abs=5.72205e-06 base_us=1.6 packed_us=1.5 1.020x
+Q8 K=8192 rows=256 B=1 max_abs=3.62396e-05 base_us=37.8 packed_us=15.7 2.410x
+Q8 K=8192 rows=260 B=1 max_abs=4.95911e-05 base_us=38.3 packed_us=18.9 2.029x
+Q8 K=2048 rows=64 B=1 max_abs=1.04904e-05 base_us=3.2 packed_us=1.9 1.698x
+Q8 K=2048 rows=16 Half=0 Parallel=0 median_us 1.8
+Q8 K=2048 rows=16 Half=0 Parallel=1 median_us 1.4
+Q8 K=2048 rows=16 Half=1 Parallel=0 median_us 1.9
+Q8 K=2048 rows=16 Half=1 Parallel=1 median_us 1.5
+Q8 K=2048 rows=64 Half=0 Parallel=0 median_us 2.4
+Q8 K=2048 rows=64 Half=0 Parallel=1 median_us 1.9
+Q8 K=2048 rows=64 Half=1 Parallel=0 median_us 2.4
+Q8 K=2048 rows=64 Half=1 Parallel=1 median_us 1.9
+Q8 K=8192 rows=16 Half=0 Parallel=0 median_us 5.7
+Q8 K=8192 rows=16 Half=0 Parallel=1 median_us 3.8
+Q8 K=8192 rows=16 Half=1 Parallel=0 median_us 5.8
+Q8 K=8192 rows=16 Half=1 Parallel=1 median_us 4.0
+Q8 K=8192 rows=256 Half=0 Parallel=0 median_us 17.6
+Q8 K=8192 rows=256 Half=0 Parallel=1 median_us 15.8
+Q8 K=8192 rows=256 Half=1 Parallel=0 median_us 17.6
+Q8 K=8192 rows=256 Half=1 Parallel=1 median_us 15.7
+Q8 K=8192 rows=260 Half=0 Parallel=0 median_us 18.7
+Q8 K=8192 rows=260 Half=0 Parallel=1 median_us 18.8
+Q8 K=8192 rows=260 Half=1 Parallel=0 median_us 18.6
+Q8 K=8192 rows=260 Half=1 Parallel=1 median_us 18.9
