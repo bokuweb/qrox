@@ -3006,3 +3006,16 @@ QROX_Q8=test-output QROX_GREEDY_HEAD=sign build/head 4 256 "$shard" "$offset" "$
 ```
 
 [出力層の比較記録](profiles/m1-qwen4/sign-head.md)。オフラインの `sign-head.cpp` は全語彙から直接 1,024 語を選ぶ原型で、推論用のタイル選択とは条件が異なる。
+
+### Q8 の行ごとに候補を再計算する実験
+
+`head-signrows`、`screen4-signrows`、`screen6-signrows` は同じ符号表を使い、各グループで上位 128 語をヒープに残す。CPU_REPACK バッファ内で Q8_0 を元の行順に保ち、選択した 4,096 行だけ ggml の Q8 内積を実行する。出力層の論理読み込みは 73,476,096 バイト。追加領域は符号表とスケールの 64,563,200 バイト。複数列では全行を計算する。単独 greedy 生成専用の近似実験で、4 と 6 はモデルの量子化区分を示す。既定は無効。
+
+```sh
+QROX_TRACE=types python3 workload.py "$MODEL" profiles/m1-qwen4/python-code.json \
+  --threads 4 --ctx 1024 --single-only --modes base qrox head-signrows \
+  --limit 128 --runs 1 --out build/rows-a
+QROX_Q8=test-output QROX_GREEDY_HEAD=signrows build/head 4 256 "$shard" "$offset" "$inputs"
+```
+
+[行単位の計測結果](profiles/m1-qwen4/sign-rows.md)
