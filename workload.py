@@ -511,6 +511,7 @@ def measure(args, mode, jobs, log):
                     native_rows=env.get("QROX_NATIVE_ROWS") if mode!="base" else None,
                     native_batch=env.get("QROX_NATIVE_BATCH") if mode!="base" else None,
                     verify_cache=env.get("QROX_VERIFY_CACHE", "off") if mode!="base" else "off",
+                    verify_neon_requested=mode!="base" and env.get("QROX_VERIFY_NEON")=="1",
                     verify_fused=mode!="base" and env.get("QROX_VERIFY_DOT")=="1" and env.get("QROX_VERIFY_ROWS")=="1" and env.get("QROX_VERIFY_FUSED")=="1",
                     verify_rows=mode!="base" and env.get("QROX_VERIFY_DOT")=="1" and env.get("QROX_VERIFY_ROWS")=="1",
                     verify_dot=mode!="base" and env.get("QROX_VERIFY_DOT")=="1",

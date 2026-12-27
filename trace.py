@@ -223,6 +223,24 @@ def prompt_graphs(lines):
     return graphs
 
 
+def verify_graphs(lines):
+    """Full Qwen4 multi-column target passes in a single speculative request."""
+    selected = []
+    for graph in split_graphs(lines):
+        widths = [k[-1] for k, n, _ in graph if re.fullmatch(r"Q8_OUTPUT_B[2-6]", k) and n]
+        if not widths:
+            continue
+        counts = dense_counts(graph)
+        width = widths[0]
+        if len(widths) != 1 or any(counts[f"Q8_{key}_B{width}"] != n for key, n in
+                                   (("OUTPUT", 1), ("QKV_GATE", 30), ("OUT_PROJ", 40))):
+            raise ValueError("Incomplete multi-column target graph")
+        selected.append(graph)
+    if not selected:
+        raise ValueError("Missing Qwen4 verification graphs with 2 to 6 output columns")
+    return selected
+
+
 def decode_graphs(lines, expected):
     """One Qwen4 request, no speculative decoding. Reject mismatched or partial shapes."""
     graphs = split_graphs(lines)
@@ -345,6 +363,8 @@ if __name__ == "__main__":
     phase.add_argument("--ffn-change", action="store_true", help="rank prompt layers by relative FFN residual change")
     phase.add_argument("--prompt-batches", action="store_true",
                        help="Qwen4 batches above six tokens, including mixed prefill and decode")
+    phase.add_argument("--verify-batches", action="store_true",
+                       help="single speculative request, full Qwen4 target graphs with 2 to 6 output columns")
     phase.add_argument("--decode-steps", type=int, help="single Qwen4 request, generated tokens minus one")
     args = parser.parse_args()
     if args.skip_blocks and not args.io:
@@ -421,12 +441,15 @@ if __name__ == "__main__":
             print("layer tokens relative_l2")
             for ratio, layer, count in changes:
                 print(layer, count, f"{ratio:.8g}")
-        elif args.decode_steps is None and not args.prompt_batches:
+        elif args.decode_steps is None and not args.prompt_batches and not args.verify_batches:
             report([operations(lines)], False)
         else:
             if len(args.files) > 1:
                 parser.error("use one log per phase analysis")
             try:
-                report(prompt_graphs(lines) if args.prompt_batches else decode_graphs(lines, args.decode_steps), True)
+                if args.verify_batches:
+                    report(verify_graphs(lines), True)
+                else:
+                    report(prompt_graphs(lines) if args.prompt_batches else decode_graphs(lines, args.decode_steps), True)
             except ValueError as e:
                 parser.error(str(e))

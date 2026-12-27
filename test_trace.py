@@ -2,7 +2,7 @@ import contextlib
 import io
 import unittest
 
-from trace import qsa_profile, q8_reuse, prompt_costs, shared_routes, ffn_plan, io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
+from trace import verify_graphs, qsa_profile, q8_reuse, prompt_costs, shared_routes, ffn_plan, io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
 
 
 def graph(width="1", us=8):
@@ -13,6 +13,17 @@ def graph(width="1", us=8):
 
 
 class TraceTests(unittest.TestCase):
+    def test_verify_graphs(self):
+        target = graph("3")
+        target[-2] = "QROX_OP Q8_OUTPUT_B3 1 18"
+        result = verify_graphs(graph("3") + graph() + target)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0][-1], ("Q8_OUTPUT_B3", 1, 18))
+        with self.assertRaises(ValueError):
+            verify_graphs(graph("3") + graph())
+        with self.assertRaises(ValueError):
+            verify_graphs(target[:2] + target[3:])
+
     def test_qsa_profile(self):
         short = ["QROX_GRAPH_BEGIN", "QROX_OP MM_bf16_2048x128 10 70",
                  "QROX_OP TOP_K 10 8", "QROX_GRAPH_END"]
