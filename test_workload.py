@@ -122,6 +122,18 @@ class Rankings(unittest.TestCase):
             self.assertEqual(env["QROX_SKIP_LOGITS"], "0")
         self.assertEqual(kernel_options(args, "base")["QROX_PACK"], "0")
 
+    def test_epyc_draft(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for mode in ("draft4", "draft6"):
+            self.assertEqual(drafting(mode), drafting("mtp4"))
+            env = kernel_options(args, mode)
+            self.assertEqual(env["QROX_MTP_VOCAB"], "ctx16")
+            self.assertEqual(env["QROX_SKIP_LOGITS"], "1")
+            self.assertEqual(env["QROX_Q8_VERIFY_BLOCKS"], "two")
+            self.assertEqual(env["QROX_Q4"], str(int(mode == "draft4")))
+            for flag in ("PACK", "Q8", "VERIFY_ROWS", "VERIFY_FUSED", "MTP_KEEP_FIRST", "MTP_CACHE_ONLY"):
+                self.assertEqual(env["QROX_" + flag], "1")
+
     def test_tiled_four(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, expert_width="hybrid")
         self.assertEqual(kernel_options(args, "tiled4"),

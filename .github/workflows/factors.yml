@@ -14,6 +14,10 @@ on:
         description: Profile the EPYC Q8 preset only
         type: boolean
         default: false
+      draft:
+        description: Replay MTP verification widths on the EPYC presets
+        type: boolean
+        default: false
       asm:
         description: Compare two and four Q8 decode chains
         type: boolean
@@ -66,6 +70,10 @@ jobs:
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.replay }}" == true && "${{ inputs.any_vnni }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
+          if [[ "${{ inputs.draft }}" == true ]]; then
+            python3 profile_draft.py
+            exit 0
+          fi
           if [[ "${{ inputs.asm }}" == true ]]; then
             python3 profile_decode_asm.py
             exit 0

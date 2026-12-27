@@ -43,6 +43,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
     const bool verify_widths=getenv("QROX_VERIFY_WIDTHS");
     const bool long_prompt=getenv("QROX_STREAM_512");
     for(int b:{1,2,3,4,5,6,7,8,9,17,128,512}) {
+        if(getenv("QROX_STREAM_TRACE") && b>5) continue;
         if(batch) {
             if(b<2 || b>6) continue;
         } else if(decode) {
@@ -83,6 +84,8 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
                 std::generate_n((float*)x->data,ggml_nelements(x),draw);
                 for(int j=0;j<2;++j) {
                     auto *y=ggml_mul_mat(c,m.w[j],x);
+                    if(body && j && b>=2 && b<=5 && getenv("QROX_STREAM_TRACE"))
+                        ggml_mul_mat_set_hint(y,GGML_HINT_QROX_VERIFY_ROWS);
                     if(batch && exact && !j) ggml_mul_mat_set_hint(y,GGML_HINT_QROX_VERIFY_DOT);
                     if(decode || batch) {
                         if(j) ggml_mul_mat_set_hint(y,GGML_HINT_QROX_DECODE_ROWS);

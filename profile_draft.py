@@ -1,0 +1,42 @@
+"""Price target Q8 passes only, using widths from an actual MTP decode."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+
+from workload import kernel_options
+
+
+def main():
+    root = Path(__file__).resolve().parent
+    trace = json.loads((root / "profiles/m1-qwen4/verify-rows.jsonl").read_text().splitlines()[0])
+    widths = {int(k): v for k, v in trace["target_width_counts"].items()}
+    calls = trace["output_tokens"] - 1
+    if sum(widths.values()) + trace["accepted_tokens"] != calls:
+        raise ValueError("Incomplete decode trace")
+    args = argparse.Namespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+    times = {}
+    for mode in ("epyc4", "draft4"):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("QROX_")}
+        env.update(kernel_options(args, mode), QROX_STREAM="1", QROX_STREAM_TRACE="1",
+                   QROX_VERIFY_WIDTHS="1")
+        if mode == "draft4":
+            env["QROX_STREAM_BODY"] = "1"
+        else:
+            env["QROX_SOLO"] = "1"
+        out = subprocess.check_output(["build/dense", "2", "11"], env=env, cwd=root, text=True)
+        for line in out.splitlines():
+            match = re.fullmatch(r"Stream B=(\d+) matrices=413 bytes=2401189888 .* packed_ms=([\d.]+) .*", line)
+            if match:
+                print(mode, line, flush=True)
+                times[mode, int(match[1])] = float(match[2])
+    ordinary = times["epyc4", 1] * calls
+    verify = sum(times["draft4", b] * count for b, count in widths.items())
+    print(f"DRAFT_RESULT q8_only calls={calls}->{sum(widths.values())} ordinary_ms={ordinary:.2f} "
+          f"verify_ms={verify:.2f} saved_ms={ordinary-verify:.2f} ratio={ordinary/verify:.3f}x")
+
+
+if __name__ == "__main__":
+    main()

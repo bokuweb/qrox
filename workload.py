@@ -46,6 +46,8 @@ def score(content, expected):
 
 def drafting(mode, key_size=3):
     spec, options = [], []
+    if mode in EPYC_MTP:
+        mode = "mtp4"
     mode = {"replay":"copy16", "adaptive":"copy16", "adaptive7":"copy7", "adaptive-mtp":"cascade"}.get(mode, mode)
     if mode.startswith("copy") or mode == "cascade":
         spec.append("ngram-simple")
@@ -73,7 +75,8 @@ def prefill_dual_enabled(packed8, env):
             and env.get("QROX_Q8_INTERLEAVE") not in ("1", "group"))
 
 
-EPYC_MODES = {"epyc4": "all4", "epyc6": "pack6", "hot4": "all4", "hot6": "pack6"}
+EPYC_MTP = {"draft4": "all4", "draft6": "pack6"}
+EPYC_MODES = {**EPYC_MTP, "epyc4": "all4", "epyc6": "pack6", "hot4": "all4", "hot6": "pack6"}
 
 
 def kernel_options(args, mode):
@@ -89,6 +92,12 @@ def kernel_options(args, mode):
                        QROX_Q8="1", QROX_SKIP_LOGITS="0", QROX_Q8_PAIR="0",
                        QROX_CONTIGUOUS="1", QROX_Q8_DECODE_BLOCKS="1", QROX_Q8_SIX_DUAL="1",
                        QROX_Q8_PREFILL_DUAL="packed")
+        if mode in EPYC_MTP:
+            # ctx16 gathers arbitrary native Q8 rows for the draft head.
+            options.update(QROX_SKIP_LOGITS="1", QROX_MTP_VOCAB="ctx16", QROX_MTP_PREFIX="0.95",
+                           QROX_MTP_KEEP_FIRST="1", QROX_MTP_CACHE_ONLY="1",
+                           QROX_MTP_TIMING="1", QROX_VERIFY_DOT="1", QROX_VERIFY_ROWS="1",
+                           QROX_VERIFY_FUSED="1", QROX_Q8_VERIFY_BLOCKS="two")
         return options
     four = "stock" if mode == "tiled4" else "0"
     mode, native5, gate6 = NATIVE_MODES.get(mode, (mode, "0", "0"))
@@ -149,15 +158,16 @@ def measure(args, mode, jobs, log):
     spec, options = drafting(mode, args.copy_key_size)
     if spec:
         cmd += ["--spec-type", ",".join(spec), *options]
-    if "draft-mtp" in spec and args.mtp_min:
-        cmd += ["--spec-draft-p-min", str(args.mtp_min)]
+    mtp_min = args.mtp_min if args.mtp_min is not None else (0.8 if mode in EPYC_MTP else 0.0)
+    if "draft-mtp" in spec and mtp_min:
+        cmd += ["--spec-draft-p-min", str(mtp_min)]
     inherited = os.environ
     if mode in EPYC_MODES:
         inherited = {k: v for k, v in inherited.items() if not k.startswith("QROX_")}
     env = dict(inherited, **kernel_options(args, mode))
     vocab = mtp_vocab_mode(spec, env)
     head = mtp_head_mode(spec, env) or ("q8_0" if vocab in INDEXED_ROWS else None)
-    if vocab or head or ("draft-mtp" in spec and args.mtp_min):
+    if vocab or head or ("draft-mtp" in spec and mtp_min):
         env.setdefault("QROX_MTP_TRACE", "1")
     prompt_file = None
     try:
@@ -286,7 +296,7 @@ def measure(args, mode, jobs, log):
                     native4=env["QROX_NATIVE4"], native5=env["QROX_NATIVE5"], schedule=env["QROX_DYNAMIC"], pack=env["QROX_PACK"],
                     mtp_vocab_mode=vocab, mtp_head_mode=head, mtp_head_extra_bytes=extra,
                     mtp_index_bytes=4*INDEXED_ROWS.get(vocab, 0),
-                    mtp_min=args.mtp_min if "draft-mtp" in spec else None,
+                    mtp_min=mtp_min if "draft-mtp" in spec else None,
                     mtp_timing="draft-mtp" in spec and "QROX_MTP_TIMING" in env,
                     mtp_backoff="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1",
                     mtp_backoff_drop="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1" and env.get("QROX_MTP_BACKOFF_DROP")=="1",
@@ -501,10 +511,10 @@ def main():
     p.add_argument("--ubatch", type=int, default=512)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--out", type=Path, default=Path("build/workload"))
-    p.add_argument("--mtp-min", type=float, default=0.0,
+    p.add_argument("--mtp-min", type=float, default=None,
                    help="Drop MTP candidates below this probability before verification")
     args = p.parse_args()
-    if not 0 <= args.mtp_min <= 1:
+    if args.mtp_min is not None and not 0 <= args.mtp_min <= 1:
         p.error("--mtp-min must be in [0,1]")
     if args.probe_scores and (not args.single_only or args.modes[0] != "base"):
         p.error("--probe-scores requires --single-only and base first")
