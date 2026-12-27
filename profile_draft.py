@@ -34,6 +34,18 @@ def main():
                 times[mode, int(match[1])] = float(match[2])
     ordinary = times["epyc4", 1] * calls
     verify = sum(times["draft4", b] * count for b, count in widths.items())
+    rows = []
+    env["QROX_SOLO"] = "1"
+    for native in (False, True, True, False):
+        env.pop("QROX_NATIVE_ROWS", None)
+        if native:
+            env["QROX_NATIVE_ROWS"] = "1"
+        out = subprocess.check_output(["build/dense", "2", "11"], env=env, cwd=root, text=True)
+        line, = (s for s in out.splitlines() if s.startswith("Stream B=1 matrices=413 "))
+        print("native", int(native), line, flush=True)
+        rows.append(float(re.search(r"packed_ms=([0-9.]+)", line)[1]))
+    old, new = (rows[0]+rows[3])/2, (rows[1]+rows[2])/2
+    print(f"OUTPUT_RESULT normal={old:.3f} native={new:.3f} speedup={old/new:.3f}x")
     print(f"DRAFT_RESULT q8_only calls={calls}->{sum(widths.values())} ordinary_ms={ordinary:.2f} "
           f"verify_ms={verify:.2f} saved_ms={ordinary-verify:.2f} ratio={ordinary/verify:.3f}x")
 

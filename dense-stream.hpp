@@ -84,6 +84,8 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
                 std::generate_n((float*)x->data,ggml_nelements(x),draw);
                 for(int j=0;j<2;++j) {
                     auto *y=ggml_mul_mat(c,m.w[j],x);
+                    if(body && j && b==1 && getenv("QROX_STREAM_TRACE") && getenv("QROX_NATIVE_ROWS"))
+                        ggml_mul_mat_set_hint(y,GGML_HINT_QROX_DECODE_ROWS);
                     if(body && j && b>=2 && b<=5 && getenv("QROX_STREAM_TRACE"))
                         ggml_mul_mat_set_hint(y,GGML_HINT_QROX_VERIFY_ROWS);
                     if(batch && exact && !j) ggml_mul_mat_set_hint(y,GGML_HINT_QROX_VERIFY_DOT);
