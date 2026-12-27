@@ -1,0 +1,15 @@
+https://github.com/bokuweb/qrox/actions/runs/52072992493
+448439a, synthetic Q8 2 threads, 0=previous packed, 1=QROX_Q8_SIX_DUAL=1
+Model name:                              INTEL(R) XEON(R) PLATINUM 8573C
+Matched pair=0 batch=0
+Matched pair=0 batch=1
+Matched pair=1 batch=0
+Matched pair=1 batch=1
+SixDual=0
+Stream B=6 matrices=413 bytes=2401189888 runs=9 max_abs=0.000106812 base_ms=336.301 packed_ms=129.716 2.593x
+SixDual=1
+Stream B=6 matrices=413 bytes=2401189888 runs=9 max_abs=0.000106812 base_ms=335.509 packed_ms=91.341 3.673x
+SixDual=1
+Stream B=6 matrices=413 bytes=2401189888 runs=9 max_abs=0.000106812 base_ms=333.483 packed_ms=90.345 3.691x
+SixDual=0
+Stream B=6 matrices=413 bytes=2401189888 runs=9 max_abs=0.000106812 base_ms=334.698 packed_ms=128.638 2.602x
