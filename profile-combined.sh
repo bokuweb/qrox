@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+if ! grep -qw avx512_vnni /proc/cpuinfo 2>/dev/null; then
+    echo "Combined Expert profiling requires Linux with AVX-512 VNNI" >&2
+    exit 2
+fi
 # Keep ablation flags and inherited kernel overrides out of both arms.
 for name in ${!QROX_@} ${!PROFILE_@}; do unset "$name"; done
 export QROX_PACK=1 QROX_Q4=1 QROX_Q6=1 QROX_IQ4=1 QROX_IQ_OFFSET=1 QROX_IQ_PREBIAS=1 QROX_IQ_PAIR=1 QROX_VECTOR_BIAS=1
@@ -11,6 +15,7 @@ export PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes
 if [[ ${3:-} == hot ]]; then
     export QROX_EXPERT_WIDTH=hot
     set -- "$1" "$2"
+    build/verify 32
     echo "base = upstream, qrox = hot Expert tiles"
     ./profile.sh "$@"
     export QROX_COMPARE_HOT=1

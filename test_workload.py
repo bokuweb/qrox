@@ -113,6 +113,8 @@ class Rankings(unittest.TestCase):
             self.assertEqual(env["QROX_IQ_PREBIAS"], four)
             self.assertEqual(env["QROX_IQ_PAIR"], four)
             self.assertEqual(env["QROX_EXPERT_WIDTH"], "auto")
+            self.assertEqual(kernel_options(args, mode.replace("epyc", "hot")),
+                             dict(env, QROX_EXPERT_WIDTH="hot"))
             self.assertEqual(env["QROX_Q8_PREFILL_DUAL"], "packed")
             for flag in ("PACK", "Q6", "Q6_FACTORS", "Q8", "CONTIGUOUS", "Q8_DECODE_BLOCKS",
                          "Q8_SIX_DUAL", "FOLD_SUMS", "JOIN_SCALES", "PAIR_LOOK", "GROUP_BIAS"):
