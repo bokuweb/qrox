@@ -1,5 +1,11 @@
 name: Q8 single token quantization
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      independent:
+        description: Compare private input encoding with shared encoding
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -20,8 +26,22 @@ jobs:
         run: |
           ./build.sh --verify-only
           export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_SOLO=1
-          QROX_Q8_PARALLEL=1 build/dense 7 1
-          for flag in 0 1 1 0; do
+          candidate=1
+          if [[ "${{ inputs.independent }}" == true ]]; then
+            candidate=private
+            export QROX_Q8_FUSED=1
+            for pair in 0 1; do
+              for contiguous in 0 1; do
+                for flag in 0 private; do
+                  QROX_DUMP_DENSE="$RUNNER_TEMP/out-$flag" QROX_Q8_PARALLEL=$flag QROX_Q8_PAIR=$pair \
+                    QROX_CONTIGUOUS=$contiguous build/dense 7 2 > /dev/null
+                done
+                cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-private"
+              done
+            done
+          fi
+          QROX_Q8_PARALLEL=$candidate build/dense 7 1
+          for flag in 0 "$candidate" "$candidate" 0; do
             echo "Parallel=$flag"
             export QROX_Q8_PARALLEL=$flag
             build/dense 2 40

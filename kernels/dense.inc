@@ -198,17 +198,18 @@ class qrox_dense final : public tensor_traits_base {
                 memcpy(out+size_t(first*8+t)*rows+r*16,tmp+t*16,16*sizeof(float));
         }
     }
-    static bool parallel_quant(const ggml_tensor *op) {
-        static const bool enabled=[] {
+    static int quant_mode() {
+        static const int mode=[] {
             const char *v=std::getenv("QROX_Q8_PARALLEL");
-            return v && !std::strcmp(v,"1");
+            if(v && !std::strcmp(v,"private")) return 2;
+            return int(v && !std::strcmp(v,"1"));
         }();
-        return enabled && ggml_nrows(op->src[1])==1;
+        return mode;
     }
     bool work_size(int,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT) return false;
         size=sizeof(Input)*(ggml_nelements(op->src[1])/32);
-        if(parallel_quant(op) && op->src[0]->ne[1]%16)
+        if(quant_mode()==1 && ggml_nrows(op->src[1])==1 && op->src[0]->ne[1]%16)
             size+=sizeof(block_q8_0)*(op->src[0]->ne[0]/32);
         return true;
     }
@@ -257,7 +258,12 @@ class qrox_dense final : public tensor_traits_base {
 #else
         constexpr int packed6=0;
 #endif
-        const bool parallel=parallel_quant(op) && nth>1;
+        // At B=1 each worker can encode the same input independently. Never
+        // skip the barrier for shared inputs, even on workers with no row tiles.
+        const int mode=n==1 && nth>1 ? quant_mode() : 0;
+        const bool parallel=mode==1, independent=mode==2;
+        alignas(64) Input private_q[256];
+        if(independent) q=private_q;
         const int tail=parallel ? rows%16 : 0;
         // Tail rows use the original ggml dot product, so retain their full input.
         auto *shared=tail ? (block_q8_0*)(q+nb) : nullptr;
@@ -266,7 +272,7 @@ class qrox_dense final : public tensor_traits_base {
         // Neighboring interleaved columns share cache lines. Assign adjacent
         // columns together without dropping threads for short prompts.
         const bool group=packed6 || (packed_cols && interleave==2);
-        const int first_col=group ? int(int64_t(n)*ith/nth) : (parallel ? 0 : ith);
+        const int first_col=group ? int(int64_t(n)*ith/nth) : (mode ? 0 : ith);
         const int end_col=group ? int(int64_t(n)*(ith+1)/nth) : n;
         for(int col=first_col;col<end_col && lo<hi;col+=group ? 1 : nth) {
             auto *p=(char*)x->data+(col%x->ne[1])*x->nb[1]+
@@ -301,14 +307,14 @@ class qrox_dense final : public tensor_traits_base {
                     a.correction=-128*sum;
                 }
             }
-            if(!parallel && rows%16) {
+            if(!parallel && rows%16 && (!independent || ith==0)) {
                 auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
                 for(int r=rows/16*16;r<rows;++r)
                     dot(nb*32,(float*)op->data+col*rows+r,0,
                         (const block_q8_0*)w->data+r*nb,0,tmp,0,1);
             }
         }
-        ggml_barrier(params->threadpool);
+        if(!independent) ggml_barrier(params->threadpool);
         // Avoid rereading each weight tile for the last two requests of a six-way batch.
         int offset=0;
 #if QROX_VNNI
