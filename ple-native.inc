@@ -39,6 +39,12 @@ static bool qrox_ple_native(const struct ggml_compute_params * p, struct ggml_te
             }
             map[i] = table[slot]-1;
         }
+        // llamafile_sgemm rejects n=1. Keep the same accumulation order
+        // as the original multi-column projection even for all-equal input.
+        if (count == 1) {
+            memcpy(compact+2048, compact, x->nb[1]);
+            count = 2;
+        }
         map[n] = count;
         if (getenv("QROX_TRACE")) fprintf(stderr, "QROX_PLE_NATIVE %d %d %d\n", rows, n, count);
     }
