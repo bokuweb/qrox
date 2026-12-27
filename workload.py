@@ -73,7 +73,20 @@ def prefill_dual_enabled(packed8, env):
             and env.get("QROX_Q8_INTERLEAVE") not in ("1", "group"))
 
 
+EPYC_MODES = {"epyc4": "all4", "epyc6": "pack6"}
+
+
 def kernel_options(args, mode):
+    if mode in EPYC_MODES:
+        # Same Expert settings as profile-combined.sh, plus packed dense projections.
+        options = kernel_options(args, EPYC_MODES[mode])
+        options.update(QROX_EXPERT_WIDTH="auto", QROX_VECTOR_BIAS="1",
+                       QROX_PAIR_FACTORS="1", QROX_Q6_FACTORS="1", QROX_FOLD_SUMS="1",
+                       QROX_JOIN_SCALES="1", QROX_PAIR_LOOK="1", QROX_GROUP_BIAS="1",
+                       QROX_Q8="1", QROX_SKIP_LOGITS="0", QROX_Q8_PAIR="0",
+                       QROX_CONTIGUOUS="1", QROX_Q8_DECODE_BLOCKS="1", QROX_Q8_SIX_DUAL="1",
+                       QROX_Q8_PREFILL_DUAL="packed")
+        return options
     four = "stock" if mode == "tiled4" else "0"
     mode, native5, gate6 = NATIVE_MODES.get(mode, (mode, "0", "0"))
     spec, _ = drafting(mode)
@@ -135,7 +148,10 @@ def measure(args, mode, jobs, log):
         cmd += ["--spec-type", ",".join(spec), *options]
     if "draft-mtp" in spec and args.mtp_min:
         cmd += ["--spec-draft-p-min", str(args.mtp_min)]
-    env = dict(os.environ, **kernel_options(args, mode))
+    inherited = os.environ
+    if mode in EPYC_MODES:
+        inherited = {k: v for k, v in inherited.items() if not k.startswith("QROX_")}
+    env = dict(inherited, **kernel_options(args, mode))
     vocab = mtp_vocab_mode(spec, env)
     head = mtp_head_mode(spec, env) or ("q8_0" if vocab in INDEXED_ROWS else None)
     if vocab or head or ("draft-mtp" in spec and args.mtp_min):
@@ -454,7 +470,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", type=Path)
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=[*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
+    p.add_argument("--modes", nargs="+", choices=[*EPYC_MODES,*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--probe-scores", action="store_true",
                    help="Compare greedy log probabilities with base, without speed ranking")

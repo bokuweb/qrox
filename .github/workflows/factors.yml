@@ -10,6 +10,10 @@ on:
         description: Select Expert width by projection on both sides
         type: boolean
         default: false
+      dense_preset:
+        description: Profile the EPYC Q8 preset only
+        type: boolean
+        default: false
       combined:
         description: Compare upstream with combined Q4 and Q6 Expert optimizations using ledger routes
         type: boolean
@@ -54,6 +58,10 @@ jobs:
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.replay }}" == true && "${{ inputs.any_vnni }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
+          if [[ "${{ inputs.dense_preset }}" == true ]]; then
+            python3 profile_epyc.py
+            exit 0
+          fi
           if [[ "${{ inputs.combined }}" == true ]]; then
             ./profile-combined.sh 2 208
             exit 0

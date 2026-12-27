@@ -104,6 +104,19 @@ class Rankings(unittest.TestCase):
                 self.assertEqual(kernel_options(args, prefix + suffix),
                                  dict(packed, QROX_NATIVE5=flag))
 
+    def test_epyc_presets(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for mode, four in (("epyc4", "1"), ("epyc6", "0")):
+            env = kernel_options(args, mode)
+            self.assertEqual((env["QROX_Q4"], env["QROX_IQ4"]), (four, four))
+            self.assertEqual(env["QROX_EXPERT_WIDTH"], "auto")
+            self.assertEqual(env["QROX_Q8_PREFILL_DUAL"], "packed")
+            for flag in ("PACK", "Q6", "Q6_FACTORS", "Q8", "CONTIGUOUS", "Q8_DECODE_BLOCKS",
+                         "Q8_SIX_DUAL", "FOLD_SUMS", "JOIN_SCALES", "PAIR_LOOK", "GROUP_BIAS"):
+                self.assertEqual(env["QROX_" + flag], "1")
+            self.assertEqual(env["QROX_SKIP_LOGITS"], "0")
+        self.assertEqual(kernel_options(args, "base")["QROX_PACK"], "0")
+
     def test_tiled_four(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, expert_width="hybrid")
         self.assertEqual(kernel_options(args, "tiled4"),
