@@ -267,6 +267,27 @@ python3 workload.py "$model" build/synthetic.json --ctx 2048 --limit 128 --modes
 
 Q8_0 再配置時の実験フラグ `QROX_CONTIGUOUS=1` は連続するタイルを同じスレッドに割り当てる。`QROX_SPLIT=1` は 1 入力の整数積和を 2 系列に分けて足し、浮動小数点への変換順は維持する。どちらも既定で無効。
 
+### 独立した台帳行を検索してから抽出する
+
+```sh
+python3 smoke_cases.py > build/key-source.json
+python3 workload.py "$model" build/key-source.json --modes qrox --threads 6 --ctx 2048 --low-memory --runs 1 --six-only --out build/full
+python3 workload.py "$model" build/key-source.json --modes qrox --threads 6 --ctx 2048 --low-memory --runs 1 --six-only --key-lookup --out build/retrieved
+```
+
+`--key-lookup` は6件の抽出時に入力を短縮するオプション。各文書の `lookup.start` と `lookup.stop` に台帳の直前と直後の一意な文字列を指定する。各行の先頭は空白区切りのIDとし、英数字、下線、ピリオド、ハイフンなどの連続を1つのIDとして照合する。開始位置より前に対象IDが1種類だけあればその行を残す。境界指定がない場合や、ID重複、行形式不正、候補なし、複数候補の場合は全文を送る。検索は正解データを参照しない。
+
+1行だけで回答でき、指示文中のIDが検索対象を指すことを呼び出し側で保証できる場合に限る。例示のIDがある質問、複数行の比較や集計、自由文には使わない。各モードの完了時間に検索時間を含め、`retrieved_docs` と `lookup_seconds` を記録する。全文のままの推論性能とは別に評価する。
+
+[M1 Pro 32 GB、実モデル UD-Q4_K_M、合成台帳6件の測定記録](profiles/m1-qwen4/key-lookup.jsonl)。上記コマンドで全文、検索ありの順に各1回。サーバー起動時間を除く。
+
+| qrox の入力 | 入力トークン合計 | 出力トークン合計 | 6件完了 | 正解 |
+| --- | ---: | ---: | ---: | ---: |
+| 全18行 | 5,041 | 297 | 565.43秒 | 30/30 |
+| 該当1行 | 819 | 297 | 131.68秒 | 30/30 |
+
+6件とも出力テキストの SHA-256 が一致。検索は6件合計で約0.13 ms。所要時間の比は4.29倍だが、全文計測中のシステム全体のスワップ使用量は約11.7 GB、過去の全文計測は232.5秒で、メモリ状態による変動が大きい。入力削減率は83.8%。この所要時間比は AMD での予測や同一入力の llama.cpp 比には使えない。
+
 ### UD-Q6_K の Expert
 
 [UD-Q6_K](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q6_K) の 2 分割ヘッダーを確認。MTP を除く 40 層の gate / up / down のうち、Q6_K は 24 / 24 / 40、Q5_K は 16 / 16 / 0。UD-Q4_K_M では Q6_K は down 8 個だけ。

@@ -512,6 +512,8 @@ def main():
     subset.add_argument("--single-only", action="store_true", help="Only run the 128-token generation check")
     p.add_argument("--no-checkpoints", action="store_true",
                    help="Disable context snapshots for independent prompts on both servers")
+    p.add_argument("--key-lookup", action="store_true",
+                   help="Retrieve one independent keyed record per document when unambiguous")
     p.add_argument("--low-memory", action="store_true", help="Disable weight repacking and startup warmup")
     p.add_argument("--expert-width", choices=("4","6","8","auto","hybrid","pairs","tiles6","down6","skew"), default="4",
                    help="Maximum tokens sharing an Expert projection for batches above 8")
@@ -573,8 +575,20 @@ def main():
         for i in range(args.runs):
             for mode in (args.modes if i%2==0 else reversed(args.modes)):
                 for jobs in batches:
+                    selected = jobs
+                    if args.key_lookup and len(jobs) == 6:
+                        from key_lookup import lookup
+                        started = time.monotonic()
+                        selected = [dict(d, prompt=lookup(d["prompt"], **d["lookup"])) if d.get("lookup") else d
+                                    for d in jobs]
+                        retrieved = sum(a["prompt"] != b["prompt"] for a,b in zip(jobs, selected))
+                        lookup_seconds = time.monotonic() - started
                     with (args.out/f"{mode}-{i}-{len(jobs)}.log").open("x") as log:
-                        row=measure(args,mode,jobs,log)
+                        row=measure(args,mode,selected,log)
+                    if args.key_lookup and len(jobs) == 6:
+                        row.update(retrieved_docs=retrieved, lookup_seconds=lookup_seconds)
+                        row["seconds"] += lookup_seconds
+                        row["end_to_end_tps"] = row["output_tokens"] / row["seconds"]
                     baseline = record_prefix(row, baseline)
                     if args.probe_scores:
                         scores = compare_scores(row, scores)
