@@ -45,6 +45,14 @@ class Rankings(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "submissions"):
             report([row, dict(row, mode="base", joint_six=False)])
 
+    def test_keep_verify_requires_serial_mtp(self):
+        for flags in (["--modes", "mtp4"], ["--single-only", "--modes", "base"],
+                      ["--single-only", "--modes", "mtp4", "--mtp-survey"]):
+            with patch("sys.argv", ["workload.py", "a", "b", "--mtp-keep-verify", *flags]), \
+                    contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                workload.main()
+            self.assertIn("--mtp-keep-verify requires", err.getvalue())
+
     def test_invalid_mtp_prefix(self):
         with patch("sys.argv", ["workload.py", "a", "b", "--mtp-prefix", "0"]), \
                 contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):

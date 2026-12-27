@@ -2217,3 +2217,29 @@ ctx 1024、`--low-memory`、`QROX_TRACE=types`。Expert は127ステップの
 316では全演算の中央値も178.2 msまで増加した（320では101.2 ms）。
 ばらつきが大きく、差をExpert数だけに帰属できない。
 削減した3条件すべてで出力が変わり、出力一致を保つ高速化は確認できなかった。
+
+### 単独生成で MTP の検証時にも先頭 KV を再利用する
+
+`--mtp-keep-verify`（サーバーでは `QROX_MTP_KEEP_VERIFY=1`）は、候補を1個以上提出したとき、直前の確定トークンと本体の隠れ状態から計算済みの先頭1行を保持する。ドラフト側で部分削除が可能で、位置と ID が一致する単一スロットの貪欲 MTP が対象。後続行は破棄し、本体の隠れ状態を元の位置で参照して更新する。先頭候補を破棄したときの `QROX_MTP_KEEP_FIRST=1` と併用できる。既定は無効。
+
+```sh
+QROX_VERIFY_DOT=1 QROX_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1 \
+QROX_MTP_VOCAB=ctxja QROX_MTP_KEEP_FIRST=1 QROX_MTP_TIMING=1 \
+python3 workload.py "$MODEL" profiles/m1-qwen4/code.json --threads 4 --ctx 1024 \
+  --single-only --low-memory --modes mtp4 --mtp-kv-only --mtp-min 0.8 \
+  --mtp-later-min 0.95 --mtp-prefix 0.95 --mtp-calibrate --runs 1 \
+  --mtp-keep-verify --out build/verify-on
+python3 mtp_profile.py build/verify-on/mtp4-0-1.log --timing
+```
+
+比較時は `--mtp-keep-verify` を外して出力先を変更する。`--mtp-calibrate` のログには候補 ID が含まれる。
+[M1 Pro 32 GB、実モデル UD-Q4_K_M の測定](profiles/m1-qwen4/keep-verify.jsonl)。
+各128トークン。コード生成の2回目と日本語のCPU解説は有効側を先に実行した。更新行数と更新時間は入力処理を除く。
+
+| 入力 | 更新行数 無効→有効 | 更新時間 ms 無効→有効 | 生成 tok/s 無効→有効 |
+|---|---:|---:|---:|
+| コード生成 1 | 142 → 90 | 397 → 199 | 5.98 → 7.81 |
+| コード生成 2 | 142 → 90 | 260 → 158 | 7.64 → 8.11 |
+| CPU解説 | 104 → 64 | 150 → 195 | 11.01 → 9.69 |
+
+コード生成は各137候補、CPU解説は126候補で位置・深さ・候補IDとログ上の確率（小数8桁）が一致。出力ハッシュも通常生成と一致した。更新行数は37〜38%減少したが、元の更新時間は生成全体の1.3〜1.9%しかない。全体の速度差をこの変更だけで説明できず、安定した高速化は未確認。6並列には適用しない。

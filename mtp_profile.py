@@ -225,21 +225,37 @@ def cache_stats(lines):
     """Count post-prompt catch-up work in a serial timing trace."""
     calls = rows = kept = 0
     started = first_drop = False
+    offered = pending = 0
     for line in lines:
         if line.startswith("QROX_MTP_US draft "):
+            if pending:
+                raise ValueError("Missing verification cache update")
             started = True
             first_drop = False
+        elif line.startswith("QROX_MTP_STEP "):
+            offered += 1
         elif line.startswith("QROX_MTP_DROP "):
             first_drop = started and line.split()[2] == "1"
         elif line.startswith("QROX_MTP_KEPT "):
-            if not first_drop or line.strip() != "QROX_MTP_KEPT 1":
-                raise ValueError("Expected one retained row after a first-token drop")
+            if not started or pending or not (first_drop or offered) or line.strip() != "QROX_MTP_KEPT 1":
+                raise ValueError("Expected one retained row per draft round")
             kept += 1
+            pending = -1 if offered else 0
             first_drop = False
+        elif line.startswith("QROX_MTP_KEPT_VERIFY "):
+            if pending != -1 or int(line.split()[1]) != offered + 1:
+                raise ValueError("Unexpected retained verification width")
+            pending = offered
         elif started and line.startswith("QROX_MTP_US cache "):
+            width = int(line.split()[2])
+            if pending and width != pending:
+                raise ValueError("Verification must replay all rows after the first")
             first_drop = False
+            pending = offered = 0
             calls += 1
-            rows += int(line.split()[2])
+            rows += width
+    if pending:
+        raise ValueError("Incomplete verification cache update")
     return dict(calls=calls, rows=rows, kept=kept)
 
 

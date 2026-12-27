@@ -6,6 +6,15 @@ from mtp_profile import native_projection_ms, cache_stats, confidence_bins, stag
 
 
 class MtpProfileTest(unittest.TestCase):
+    def test_retained_verification_row(self):
+        events = ["QROX_MTP_US draft 1 10", "QROX_MTP_STEP 0 1 0.9",
+                  "QROX_MTP_KEPT 1", "QROX_MTP_KEPT_VERIFY 2", "QROX_MTP_US cache 1 6"]
+        self.assertEqual(cache_stats(events), dict(calls=1, rows=1, kept=1))
+        for broken in (events[:-1], events[:3]+events[4:], events[:2]+events[3:],
+                       events[:-1]+["QROX_MTP_US cache 2 6"]):
+            with self.assertRaises(ValueError):
+                cache_stats(broken)
+
     def test_replay_checks_graph_and_history(self):
         lines = ["QROX_MTP_CACHE_GRAPH 2", "QROX_MTP_US cache 2 500",
                  "QROX_MTP_US draft 1 15", "QROX_MTP_US sample 1 1",
