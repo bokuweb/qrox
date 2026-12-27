@@ -42,8 +42,8 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool,bool bf=fa
         if(getenv("QROX_QUANT_EDGES")) {
             float *v=(float*)x->data;
             std::fill_n(v,32,0.f);
-            for(int j=0;j<32;++j) v[32+j]=(j%2 ? -1 : 1)*(j+0.5f);
-            v[32]=127.f;
+            for(int j=0;j<32;++j) v[32+j]=(j%2 ? -1 : 1)*(j+0.5f)/128.f;
+            v[32]=127.f/128.f;
         }
         ggml_tensor *y[2];
         ggml_cgraph *g[2];
