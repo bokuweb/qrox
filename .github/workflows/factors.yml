@@ -23,7 +23,7 @@ on:
         type: boolean
         default: false
       minimum:
-        description: Compare 32 and 16 routed inputs per Expert
+        description: Profile Expert tile threshold and Q6 pair unpacking
         type: boolean
         default: false
       wide:
@@ -92,6 +92,7 @@ jobs:
           fi
           if [[ "${{ inputs.minimum }}" == true ]]; then
             ./profile-combined.sh 2 208 minimum
+            ./profile-combined.sh 2 208 tile6
             exit 0
           fi
           if [[ "${{ inputs.wide }}" == true ]]; then

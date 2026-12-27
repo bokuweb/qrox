@@ -105,6 +105,43 @@ static void tiled_unpack_src0(const qrox::Pair *p,int64_t stride,int rows,tiled_
 static void tiled_unpack_src0(const qrox::Pair6 *pairs, int64_t stride, int rows,
                               tiled_tile_src0 *tile, int slabs) {
     GGML_ASSERT(rows%2==0 && rows<=TILED_TILE_ROWS);
+#if defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    static const bool paired=[] {
+        const char *v=getenv("QROX_TILE_PAIR6");
+        return v && !strcmp(v,"1");
+    }();
+    if(paired) {
+        const auto nibble=_mm512_set1_epi8(15), upper=_mm512_set1_epi8(48);
+        for(int r=0;r<rows;r+=2) for(int s=0;s<slabs;++s) {
+            const auto &p=pairs[(r/2)*stride+s];
+            for(int l=0;l<2;++l) {
+                tile->d[s*TILED_MICRO+r+l]=ggml_fp16_to_fp32(p.d[l]);
+                _mm512_storeu_si512(tile->scales+16*((r+l)*slabs+s),
+                        _mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i*)(p.scales+16*l))));
+            }
+            // Both rows share the same bit positions. Decode before splitting
+            // the two 256-bit halves into their respective weight rows.
+            for(int h=0;h<2;++h) {
+                auto a=_mm512_loadu_si512(p.low[2*h]);
+                auto b=_mm512_loadu_si512(p.low[2*h+1]);
+                auto hi=_mm512_loadu_si512(p.high[h]);
+                auto combine=[&](__m512i low,__m512i high) {
+                    return _mm512_or_si512(_mm512_and_si512(low,nibble),_mm512_and_si512(high,upper));
+                };
+                auto x=combine(a,_mm512_slli_epi16(hi,4));
+                auto y=combine(b,_mm512_slli_epi16(hi,2));
+                auto z=combine(_mm512_srli_epi16(a,4),hi);
+                auto t=combine(_mm512_srli_epi16(b,4),_mm512_srli_epi16(hi,2));
+                auto *dst=tile->q+256*(r*slabs+s)+128*h;
+                _mm512_storeu_si512(dst,_mm512_shuffle_i64x2(x,y,0x44));
+                _mm512_storeu_si512(dst+64,_mm512_shuffle_i64x2(z,t,0x44));
+                _mm512_storeu_si512(dst+256*slabs,_mm512_shuffle_i64x2(x,y,0xee));
+                _mm512_storeu_si512(dst+256*slabs+64,_mm512_shuffle_i64x2(z,t,0xee));
+            }
+        }
+        return;
+    }
+#endif
     for(int r=0;r<rows;++r) for(int s=0;s<slabs;++s) {
         const auto &p=pairs[(r/2)*stride+s];
         const int lane=r%2, off=r*slabs+s;
