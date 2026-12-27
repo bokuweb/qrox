@@ -914,7 +914,7 @@ index 5bf6dc7..75fa330 100644
  
  #if defined(__AVX2__)
 diff --git a/ggml/src/ggml-cpu/tiled/tiled.cpp b/ggml/src/ggml-cpu/tiled/tiled.cpp
-index 16465ac..7c138ab 100644
+index 16465ac..da9750c 100644
 --- a/ggml/src/ggml-cpu/tiled/tiled.cpp
 +++ b/ggml/src/ggml-cpu/tiled/tiled.cpp
 @@ -720,6 +720,7 @@ static void tiled_store_window(const float * buf, int n_src0, int n_src1, int bu
@@ -984,7 +984,7 @@ index 16465ac..7c138ab 100644
 +                    const char * v = getenv("QROX_TILE_MINS");
 +                    return v && !strcmp(v, "1");
 +                }();
-+                if (paired) {
++                if (paired && ne00 == 2048) {
 +                    qrox_unpack_pairs<B, true>((const B *) (src0_cur + r * src0->nb[1] + kblk * slab_bytes),
 +                                               src0_stride, n_src0, &ws->src0, 1);
 +                    tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kblk, 1);

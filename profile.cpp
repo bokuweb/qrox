@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <cstdio>
 #include <cstdlib>
@@ -78,6 +79,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         const char *group=getenv("QROX_COMPARE_GROUP");
         const char *iq=getenv("QROX_COMPARE_IQ");
         const float tolerance=(iq && std::string(iq)=="1") || (group && std::string(group)=="1") || (join && std::string(join)=="1") || (look && std::string(look)=="1") ? 0.0f : 0.0001f;
+        const bool strict=getenv("QROX_COMPARE_MINS") && std::string(getenv("QROX_COMPARE_MINS"))=="1";
         float max_error=0;
         uint64_t hash=1469598103934665603ULL;
         for (int i=b>=128?-2:-8; i<iterations; ++i) {
@@ -98,6 +100,10 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
                 if(fwrite(y->data,1,ggml_nbytes(y),file)!=ggml_nbytes(y)) std::abort();
             } else if(file) {
                 if(fread(ref.data(),1,ggml_nbytes(y),file)!=ggml_nbytes(y)) std::abort();
+                if(strict && std::memcmp(ref.data(),y->data,ggml_nbytes(y))) {
+                    fprintf(stderr,"Bit mismatch %s K=%d B=%d iteration=%d\n",ggml_type_name(type),k,b,i);
+                    std::exit(1);
+                }
                 for(size_t j=0;j<ref.size();++j) {
                     float d=std::abs(ref[j]-((float*)y->data)[j]);
                     if(!(d<=tolerance)) {
