@@ -854,7 +854,7 @@ index bd05bfb..a50885b 100644
          ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
          return (void *)fct;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index f188691..bd9b711 100644
+index f188691..d46d3da 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -10,6 +10,9 @@
@@ -891,7 +891,29 @@ index f188691..bd9b711 100644
                  const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
  
                  ggml_float sum = 0.0;
-@@ -11891,6 +11904,36 @@ static void ggml_compute_forward_dsv4_hc_post_t(
+@@ -11837,6 +11850,21 @@ void ggml_compute_forward_dsv4_hc_pre(
+     }
+ }
+ 
++// The generic HC kernel rounds the product before adding the residual.
++// GCC can contract the vectorized loop even with a scalar association barrier.
++#if defined(__GNUC__) && !defined(__clang__)
++__attribute__((noinline, optimize("fp-contract=off")))
++#endif
++static void qrox_hc_add_row(const float * in, const float * prev, float weight, float * out, int64_t count) {
++#ifdef __clang__
++#pragma clang fp contract(off)
++#endif
++    for (int64_t j = 0; j < count; ++j) {
++        const float sum = in[j] * weight;
++        out[j] = sum + prev[j];
++    }
++}
++
+ // ggml_compute_forward_dsv4_hc_post
+ 
+ template <typename T>
+@@ -11891,6 +11919,28 @@ static void ggml_compute_forward_dsv4_hc_post_t(
      const int64_t ir0 = dr * ith;
      const int64_t ir1 = MIN(ir0 + dr, nr);
  
@@ -910,15 +932,7 @@ index f188691..bd9b711 100644
 +                const float * prev = (const float *) ((const char *) residual->data + stream*nbr1 + token*nbr2) + offset;
 +                const float weight = *(const float *) ((const char *) post->data + stream*nbp0 + token*nbp1);
 +                float * out = (float *) ((char *) dst->data + stream*nbd1 + token*nbd2) + offset;
-+                for (int64_t j = 0; j < count; ++j) {
-+                    float sum = in[j] * weight;
-+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 12
-+                    // The generic kernel rounds the product before branching on comb.
-+                    sum = __builtin_assoc_barrier(sum);
-+#endif
-+                    sum += prev[j];
-+                    out[j] = sum;
-+                }
++                qrox_hc_add_row(in, prev, weight, out, count);
 +                ir += count;
 +            }
 +            return;
