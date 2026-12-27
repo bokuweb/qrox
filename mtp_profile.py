@@ -106,7 +106,8 @@ def projection_ratio(samples, costs, threshold):
     return costs[1] * emitted / total
 
 
-VOCAB_ROWS = {None: 248320, "ja32": 32768, "65536": 65536, "131072": 131072,
+INDEXED_ROWS = {"ja8": 8192, "ja16": 16384, "ja32": 32768}
+VOCAB_ROWS = {None: 248320, **INDEXED_ROWS, "65536": 65536, "131072": 131072,
               "ja": 8192 + (110592-94208) + (248320-147456)}
 HEAD_BLOCK_BYTES = {None: 34, "q8_0": 34, "q4_0": 18, "q5_0": 22}
 

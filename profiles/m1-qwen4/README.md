@@ -423,3 +423,36 @@ python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 --singl
 | 0.9 | あり | 122 | 63 | 47 | 80 | 139 | 6.39、6.79 | 1.567× |
 
 [休止なし](mtp-norest.jsonl) と [最低確率 0.9](mtp-min9.jsonl) は全試行で通常生成と出力 ID のハッシュが一致した。休止なしの 0.5 は休止ありから本体の呼び出しが 3 回減る一方、処理行は 5 行増えた。最低確率 0.9 は 0.8 より 5 行減ったが本体回数は 4 回増え、破棄した候補の計算・取得に 576、566 ms を使った。どちらも手元で高速化を確認できなかった。比較は別の時間帯で行い、入力長と出力長は固定したが、プロンプト処理時間やメモリの状態にはばらつきがある。
+
+### 日本語の候補語彙を縮小した場合
+
+M1 Pro 32 GB で UD-Q4_K_M の実モデルを使用。合成した日本語の入力 55 トークンから greedy で 128 トークン生成した。4 スレッド、低メモリ設定で、サーバーは試行ごとに起動した。既存の 32,768 語から 16,384 語、8,192 語に減らし、本体は全 248,320 語で検証した。候補の確率は選択した語彙で正規化されるため、最低確率を固定しても検証に進む候補数が変わる。
+
+```sh
+for entry in base-a ja32-a ja16-a ja8-a ja8-b ja16-b ja32-b base-b; do
+  vocab=${entry%-*}
+  out="build/ja-small-$entry"
+  if [ "$vocab" = base ]; then
+    python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 \
+      --single-only --low-memory --modes base --runs 1 --out "$out"
+  else
+    QROX_MTP_CACHE_ONLY=1 QROX_MTP_TRACE=1 QROX_VERIFY_DOT=1 QROX_MTP_BACKOFF=1 \
+    QROX_MTP_PREFIX=0.95 QROX_MTP_TIMING=1 QROX_MTP_VOCAB="$vocab" \
+      python3 workload.py "$model" build/synthetic.json --threads 4 --ctx 1024 \
+      --single-only --low-memory --modes mtp4 --mtp-min 0.8 --runs 1 --out "$out"
+    python3 mtp_profile.py "$out/mtp4-0-1.log" --generated 128 --timing \
+      --q8-passes --widths profiles/widths-51983369715.txt
+  fi
+done
+```
+
+| 設定 | tok/s 2 試行 | 採用 / 検証に送った候補 | 本体回数 | 候補生成 ms 2 試行 | 論理 GB | EPYC 投影のみの試算 |
+|---|---|---:|---:|---|---:|---:|
+| llama.cpp | 9.257、9.515 | — | 127 | — | 304.95 | — |
+| ja32 | 8.074、7.700 | 51 / 68 | 76 | 812、899 | 190.98 | 1.644× |
+| ja16 | 7.867、7.135 | 48 / 69 | 79 | 800、847 | 194.08 | 1.583× |
+| ja8 | 7.483、7.109 | 41 / 71 | 86 | 773、790 | 208.64 | 1.456× |
+
+[全 8 試行](mtp-indexed.jsonl) で出力トークン ID 列の SHA-256 が一致した。入力は 1 種類で、長文抽出の正解率はこの比較では測っていない。候補生成は破棄分を含む draft の合計で、キャッシュ更新とサンプリングを除く。論理 GB は本体の検証ごとに Q8_0 行列を 1 回、候補ごとに候補用出力重みを 1 回読む仮定。ja32 から ja8 にすると候補用重みは 68 MiB から 17 MiB になるが、検証が 10 回増え、合計は約 17.66 GB 増えた。
+
+右端は [EPYC 9V74 の合成測定](../widths-51983369715.txt) で再配置した Q8_0 行列の 1 行処理 127 回分を、トレースの各検証幅に対応する処理時間の合計で割った値。候補生成などの時間を含まず、実機の生成速度比には使えない。手元では 2 巡とも通常生成が最速だったため、候補の絞り込みは明示指定時のみ有効にする。

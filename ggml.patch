@@ -708,7 +708,7 @@ index 8a27c7a..52cadfb 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe..52d808b 100644
+index 3a653fe..442f0c6 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,4 +1,6 @@
@@ -726,19 +726,20 @@ index 3a653fe..52d808b 100644
  
  // bad metadata must be catchable: GGML_ASSERT aborts the whole process
  static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -638,6 +641,85 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -638,6 +641,86 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      res->t_logits = cur;
  }
  
 +namespace {
 +struct qrox_vocab {
 +    const char * limit = std::getenv("QROX_MTP_VOCAB");
-+    bool ja32 = limit && !std::strcmp(limit, "ja32");
++    int indexed = !limit ? 0 : !std::strcmp(limit, "ja8") ? 8192 :
++                  !std::strcmp(limit, "ja16") ? 16384 : !std::strcmp(limit, "ja32") ? 32768 : 0;
 +    bool ja = limit && !std::strcmp(limit, "ja");
 +    int64_t keep = limit && !std::strcmp(limit, "65536") ? 65536 :
 +                   limit && !std::strcmp(limit, "131072") ? 131072 : 0;
 +    int64_t rows() const {
-+        if (ja32) return 32768;
++        if (indexed) return indexed;
 +        return ja ? 8192 + (110592-94208) + (248320-147456) : keep ? keep : 248320;
 +    }
 +    // All retained ranges begin and end on 64-row conversion boundaries.
@@ -754,7 +755,7 @@ index 3a653fe..52d808b 100644
 +    const char * mode = std::getenv("QROX_MTP_HEAD");
 +    const bool q4 = mode && !std::strcmp(mode, "q4_0");
 +    const bool q5 = mode && !std::strcmp(mode, "q5_0");
-+    if ((!q4 && !q5 && !vocab.ja32) || (vocab.ja32 && this->vocab.n_tokens() != 248320) || !output || !output->data || !output->buffer ||
++    if ((!q4 && !q5 && !vocab.indexed) || (vocab.indexed && this->vocab.n_tokens() != 248320) || !output || !output->data || !output->buffer ||
 +            !ggml_backend_buffer_is_host(output->buffer) || output->type != GGML_TYPE_Q8_0 ||
 +            !ggml_is_contiguous(output) || !ggml_is_matrix(output) ||
 +            output->ne[0] != 2048 || output->ne[1] != 248320) {
@@ -767,7 +768,7 @@ index 3a653fe..52d808b 100644
 +        if (!ctx) return;
 +        auto * head = ggml_new_tensor_2d(ctx.get(), type, output->ne[0], vocab.rows());
 +        ggml_set_name(head, "qrox.mtp_output");
-+        auto * ids = vocab.ja32 ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, vocab.rows()) : nullptr;
++        auto * ids = vocab.indexed ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, vocab.rows()) : nullptr;
 +        if (ids) ggml_set_name(ids, "qrox.mtp_ids");
 +        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(
 +                    ctx.get(), ggml_backend_cpu_buffer_type()));
@@ -775,7 +776,7 @@ index 3a653fe..52d808b 100644
 +        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 +        auto * index = ids ? static_cast<int32_t *>(ids->data) : nullptr;
 +        if (index) {
-+            qrox_select_tokens(index, vocab.rows(), 248320, 8192,
++            qrox_select_tokens(index, vocab.rows(), 248320, vocab.indexed/4,
 +                    [&](int32_t id) -> const std::string & { return this->vocab.token_to_piece(id); });
 +        }
 +        const auto unpack = ggml_get_type_traits(output->type)->to_float;
@@ -812,7 +813,7 @@ index 3a653fe..52d808b 100644
  llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      graph(params, no_build{}) {
      GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
-@@ -688,7 +770,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -688,7 +771,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      }
  
      ggml_tensor * inp_pos     = build_inp_pos();
@@ -824,7 +825,7 @@ index 3a653fe..52d808b 100644
  
      ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
      h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
-@@ -707,6 +792,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -707,6 +793,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
      ggml_tensor * cur    = attn_mix.cur;
      cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
@@ -840,7 +841,7 @@ index 3a653fe..52d808b 100644
      res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
  
      hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
-@@ -728,7 +822,49 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -728,7 +823,49 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
  
@@ -854,13 +855,13 @@ index 3a653fe..52d808b 100644
 +    const qrox_vocab vocab;
 +    const auto keep = vocab.keep;
 +    const bool compact = draft_head != model.output;
-+    if (vocab.ja32 && compact) {
++    if (vocab.indexed && compact) {
 +        const auto & qwen = static_cast<const llama_model_qwen4exp &>(model);
 +        auto * ids = ggml_get_tensor(qwen.qrox_head_ctx.get(), "qrox.mtp_ids");
 +        GGML_ASSERT(ids && ids->ne[0] == draft_head->ne[1]);
 +        auto * scores = ggml_mul_mat(ctx0, draft_head, cur);
 +        cur = qrox_expand_scores(ctx0, scores, ids, 248320);
-+        if (std::getenv("QROX_MTP_TRACE")) fprintf(stderr, "QROX_MTP_VOCAB_GRAPH ja32\n");
++        if (std::getenv("QROX_MTP_TRACE")) fprintf(stderr, "QROX_MTP_VOCAB_GRAPH %s\n", vocab.limit);
 +    } else if ((vocab.ja || keep) && loras->empty() && (draft_head != model.output || draft_head->type == GGML_TYPE_Q8_0) &&
 +            (compact || draft_head->ne[1] == 248320) && draft_head->buffer &&
 +            ggml_backend_buffer_is_host(draft_head->buffer)) {
