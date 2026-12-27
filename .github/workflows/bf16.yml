@@ -20,3 +20,13 @@ jobs:
         run: |
           ./build.sh --verify-only
           QROX_BF16=1 build/dense 2 20
+          export QROX_BF16=1 QROX_PLE_ROUTES=profiles/m1-qwen4/ple.routes
+          for threads in 7 2; do
+            reps=4
+            if [ "$threads" = 2 ]; then reps=36; fi
+            for reuse in 0 1 1 0; do
+              echo "PLE threads=$threads reuse=$reuse"
+              QROX_PLE_REUSE=$reuse QROX_DUMP_DENSE=/tmp/ple-$reuse build/dense "$threads" "$reps"
+              if [ "$reuse" = 1 ]; then cmp /tmp/ple-0 /tmp/ple-1; fi
+            done
+          done

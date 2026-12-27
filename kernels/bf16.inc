@@ -42,9 +42,42 @@ class qrox_bf16 final : public tensor_traits_base {
         }
 #endif
     }
+    static bool reuse(const ggml_tensor *op) {
+        const auto n=ggml_nrows(op->src[1]);
+        if(n<16 || n>1024 || op->src[0]->ne[1]<2048) return false;
+        static const bool enabled=[] {
+            auto *v=std::getenv("QROX_PLE_REUSE");
+            return v && !strcmp(v,"1");
+        }();
+        return enabled;
+    }
+    // Only full tiles use identical reduction trees. Keep the tail at its
+    // original offset. A hash hit always requires a full BF16 comparison.
+    static void compact(ggml_bf16_t *in,int full,int *map) {
+        int table[2048]={}, count=0;
+        for(int i=0;i<full;++i) {
+            auto *x=in+i*K;
+            uint32_t h=0;
+            for(int j=0;j<K;j+=128) {
+                uint32_t pair;
+                memcpy(&pair,x+j,4);
+                h=(h^pair)*2654435761u;
+            }
+            int slot=h>>21;
+            while(table[slot] && memcmp(x,in+(table[slot]-1)*K,K*sizeof(*x)))
+                slot=(slot+1)&2047;
+            if(!table[slot]) {
+                if(i!=count) memcpy(in+count*K,x,K*sizeof(*x));
+                table[slot]=++count;
+            }
+            map[i]=table[slot]-1;
+        }
+        map[full]=count;
+    }
     bool work_size(int,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT) return false;
         size=ggml_nelements(op->src[1])*sizeof(ggml_bf16_t);
+        if(reuse(op)) size+=(ggml_nrows(op->src[1])+1)*sizeof(int);
         return true;
     }
     bool compute_forward(ggml_compute_params *params,ggml_tensor *op) override {
@@ -61,9 +94,19 @@ class qrox_bf16 final : public tensor_traits_base {
             ggml_fp32_to_bf16_row((const float*)p,in+i*K,K);
         }
         ggml_barrier(params->threadpool);
-        const int groups=(n+7)/8, total=rows/16*groups;
+        const int full=n/8*8;
+        int *map=nullptr;
+        int tiles=full/8;
+        if(reuse(op)) {
+            map=(int*)(in+n*K);
+            if(!ith) compact(in,full,map);
+            ggml_barrier(params->threadpool);
+            tiles=(map[full]+7)/8;
+        }
+        const int groups=tiles+(n!=full), total=rows/16*groups;
         for(int t=total*ith/nth;t<total*(ith+1)/nth;++t) {
             int r=t/groups*16, col=t%groups*8;
+            if(col==tiles*8) col=full;
             auto *a=(const ggml_bf16_t*)w->data+r*K;
             auto *b=in+col*K;
             auto *y=(float*)op->data+col*rows+r;
@@ -73,6 +116,15 @@ class qrox_bf16 final : public tensor_traits_base {
                 QROX_BF_CASE(5); QROX_BF_CASE(6); QROX_BF_CASE(7); QROX_BF_CASE(8);
 #undef QROX_BF_CASE
             }
+        }
+        if(map && map[full]<full) {
+            ggml_barrier(params->threadpool);
+            // Each worker owns a row stripe. Descending order preserves
+            // sources because the compact index never exceeds the original.
+            const int lo=rows*ith/nth,hi=rows*(ith+1)/nth;
+            auto *out=(float*)op->data+lo;
+            for(int i=full-1;i>=0;--i) if(map[i]!=i)
+                memcpy(out+i*rows,out+map[i]*rows,(hi-lo)*sizeof(float));
         }
         return true;
     }

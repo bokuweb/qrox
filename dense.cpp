@@ -36,20 +36,39 @@ static void run(int k,int rows,int nth,int reps,ggml_threadpool *pool,bool bf=fa
         for(int i=0;i<6;++i) if(memcmp(result.data()+i*w->nb[1],
             (const uint8_t *)w->data+ids[i]*w->nb[1],w->nb[1])) std::abort();
     }
+    const char *ple=getenv("QROX_PLE_ROUTES");
     const bool edges=getenv("QROX_Q8_EDGES");
-    const std::vector<int> batches=edges
+    const std::vector<int> batches=ple ? std::vector<int>{16,31,127,510} : edges
         ? std::vector<int>{6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,23,24,31,36,37}
         : std::vector<int>{1,2,3,4,5,6,7,8,17,128,512};
     for(int b:batches) {
         if(getenv("QROX_SHORT_SIX") && b!=6 && !(getenv("QROX_SHORT_BATCH") && b<6)) continue;
         if(!bf && b==512) continue;
         if(!edges && getenv("QROX_PREFILL_ONLY") && b<16) continue;
-        if(bf && rows>128 && b!=1 && b!=6 && b!=128 && b!=512) continue;
+        if(!ple && bf && rows>128 && b!=1 && b!=6 && b!=128 && b!=512) continue;
         if(getenv("QROX_SOLO") && b!=1) continue;
         if(rows>32768 && b>6) break;
         if(reps==1 && b==128) break;
         auto *x=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,k,b);
         std::generate_n((float*)x->data,k*b,draw);
+        if(ple) {
+            auto *f=fopen(ple,"r");
+            if(!f) std::abort();
+            auto *v=(float*)x->data;
+            for(int i=0;i<b;++i) {
+                int j;
+                if(fscanf(f,"%d",&j)!=1 || j<0 || j>i) std::abort();
+                if(b==16) j=0;
+                if(b==31) j=i%10;
+                if(j<i) memcpy(v+i*k,v+j*k,k*sizeof(float));
+            }
+            fclose(f);
+            // Deliberate hash collisions, including one near-duplicate.
+            if(b==31) for(int i=0;i<10;++i) {
+                memcpy(v+i*k,v,(k-1)*sizeof(float));
+                v[i*k+k-1]=float(i);
+            }
+        }
         if(getenv("QROX_QUANT_EDGES")) {
             float *v=(float*)x->data;
             std::fill_n(v,32,0.f);
@@ -110,7 +129,7 @@ int main(int argc,char **argv) {
     auto params=ggml_threadpool_params_default(nth);
     auto *pool=ggml_threadpool_new(&params);
     if(getenv("QROX_BF16") && strcmp(getenv("QROX_BF16"),"0")) {
-        for(int r:{128,512,2048,8192}) run(2048,r,nth,reps,pool,true);
+        for(int r:{128,512,2048,8192}) if(!getenv("QROX_PLE_ROUTES") || r>=2048) run(2048,r,nth,reps,pool,true);
         ggml_threadpool_free(pool);
         return 0;
     }
