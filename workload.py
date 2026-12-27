@@ -185,6 +185,10 @@ def measure(args, mode, jobs, log):
         inherited = {k: v for k, v in inherited.items() if not k.startswith("QROX_")}
     env = dict(inherited, **kernel_options(args, mode))
     if "draft-mtp" in spec:
+        if args.mtp_later_min is not None:
+            env["QROX_MTP_LATER_MIN"] = str(args.mtp_later_min)
+        if args.mtp_calibrate:
+            env.update(QROX_MTP_CALIBRATE="1", QROX_MTP_TRACE="1")
         if args.mtp_kv_only:
             env["QROX_MTP_CACHE_ONLY"] = "kv"
         if args.mtp_prefix is not None:
@@ -327,6 +331,7 @@ def measure(args, mode, jobs, log):
                     mtp_timing="draft-mtp" in spec and "QROX_MTP_TIMING" in env,
                     mtp_backoff="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1",
                     mtp_backoff_drop="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1" and env.get("QROX_MTP_BACKOFF_DROP")=="1",
+                    mtp_later_min=env.get("QROX_MTP_LATER_MIN","0") if "draft-mtp" in spec else None,
                     mtp_prefix=env.get("QROX_MTP_PREFIX","0") if "draft-mtp" in spec else None,
                     mtp_continue=env.get("QROX_MTP_CONTINUE","0") if "draft-mtp" in spec else None,
                     mtp_keep_first="draft-mtp" in spec and env.get("QROX_MTP_KEEP_FIRST")=="1",
@@ -550,6 +555,10 @@ def main():
     p.add_argument("--ubatch", type=int, default=512)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--out", type=Path, default=Path("build/workload"))
+    p.add_argument("--mtp-later-min", type=float,
+                   help="Additional probability floor for second and later greedy MTP tokens")
+    p.add_argument("--mtp-calibrate", action="store_true",
+                   help="Log raw candidate IDs locally and summarize greedy MTP hits by confidence")
     p.add_argument("--mtp-min", type=float, default=None,
                    help="Drop MTP candidates below this probability before verification")
     p.add_argument("--mtp-kv-only", action="store_true",
@@ -557,6 +566,11 @@ def main():
     p.add_argument("--mtp-prefix", type=float,
                    help="Stop extending a draft below this cumulative probability")
     args = p.parse_args()
+    if args.mtp_later_min is not None and not 0 < args.mtp_later_min <= 1:
+        p.error("--mtp-later-min must be in (0,1]")
+    if args.mtp_calibrate and (not args.single_only or any(
+            drafting(mode, args.copy_key_size)[0] != ["draft-mtp"] for mode in args.modes if mode != "base")):
+        p.error("--mtp-calibrate requires --single-only and MTP-only drafting")
     if args.mtp_prefix is not None and not 0 < args.mtp_prefix <= 1:
         p.error("--mtp-prefix must be in (0,1]")
     if args.mtp_min is not None and not 0 <= args.mtp_min <= 1:
@@ -619,6 +633,10 @@ def main():
                         row.update(retrieved_docs=retrieved, lookup_seconds=lookup_seconds)
                         row["seconds"] += lookup_seconds
                         row["end_to_end_tps"] = row["output_tokens"] / row["seconds"]
+                    if args.mtp_calibrate and mode != "base":
+                        from mtp_calibration import calibration
+                        with Path(log.name).open(errors="replace") as trace:
+                            row["calibration"] = calibration(trace, row["input_tokens"], row["timings"][0]["_ids"])
                     baseline = record_prefix(row, baseline)
                     if args.probe_scores:
                         scores = compare_scores(row, scores)
