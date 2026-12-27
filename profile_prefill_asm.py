@@ -1,4 +1,4 @@
-"""Count stack references in standalone 32x6 Q8 kernels, outside the ggml dispatcher."""
+"""Count stack references in standalone Q8 kernels, outside the ggml dispatcher."""
 import argparse
 from pathlib import Path
 import re
@@ -32,6 +32,8 @@ def main():
             for mode, marker, call in (
                 ("packed", "template<int N,bool packed=false,bool resume=false",
                  "project_two<6,true>(a,b,x,nb,y,y+16,stride)"),
+                ("quad", "template<int B> static void project_quad",
+                 "project_quad(a,nb/"+str(pair)+",x,nb,y,stride)"),
                 ("registers", "template<int B> static void project_registers",
                  "project_registers(a,b,x,nb,y,stride)"),
             ):

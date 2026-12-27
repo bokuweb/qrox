@@ -392,6 +392,50 @@ private:
         store(0,a0,b0); store(1,a1,b1); store(2,a2,b2);
         store(3,a3,b3); store(4,a4,b4); store(5,a5,b5);
     }
+    // Two 64x3 products share the existing interleaved group of six inputs.
+    // Keep twelve dot products independent while halving scalar broadcasts.
+    template<int B> static void project_quad(const Tile<B> *a,int count,
+            const Input *x,int nb,float *y,int stride) {
+        const auto z=_mm512_setzero_ps();
+        __m512 a0=z,a1=z,a2=z,b0=z,b1=z,b2=z,c0=z,c1=z,c2=z,d0=z,d1=z,d2=z;
+        for(int i=0;i<nb;++i) {
+            const auto *input=x+6*i;
+            const auto *w=a+i/B;
+            const int lane=i%B;
+            __m512i dots[4][3];
+            for(int t=0;t<3;++t) {
+                const auto bias=_mm512_set1_epi32(input[t].correction);
+                for(int r=0;r<4;++r) dots[r][t]=bias;
+            }
+            for(int j=0;j<8;++j) {
+                const auto q0=_mm512_set1_epi32(input[0].qs[j]);
+                const auto q1=_mm512_set1_epi32(input[1].qs[j]);
+                const auto q2=_mm512_set1_epi32(input[2].qs[j]);
+                for(int r=0;r<4;++r) {
+                    const auto v=_mm512_loadu_si512(w[r*count].qs[lane][j]);
+                    dots[r][0]=_mm512_dpbusd_epi32(dots[r][0],v,q0);
+                    dots[r][1]=_mm512_dpbusd_epi32(dots[r][1],v,q1);
+                    dots[r][2]=_mm512_dpbusd_epi32(dots[r][2],v,q2);
+                }
+            }
+            auto update=[&](int r,__m512 &s0,__m512 &s1,__m512 &s2) {
+                const auto f=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w[r*count].d[lane]));
+                auto add=[&](int t,__m512 &sum) {
+                    const auto scale=_mm512_mul_ps(f,_mm512_set1_ps(input[t].d));
+                    sum=_mm512_fmadd_ps(scale,_mm512_cvtepi32_ps(dots[r][t]),sum);
+                };
+                add(0,s0); add(1,s1); add(2,s2);
+            };
+            update(0,a0,a1,a2); update(1,b0,b1,b2);
+            update(2,c0,c1,c2); update(3,d0,d1,d2);
+        }
+        auto store=[&](int t,__m512 u,__m512 v,__m512 w,__m512 h) {
+            float *dst=y+t*stride;
+            _mm512_storeu_ps(dst,u); _mm512_storeu_ps(dst+16,v);
+            _mm512_storeu_ps(dst+32,w); _mm512_storeu_ps(dst+48,h);
+        };
+        store(0,a0,b0,c0,d0); store(1,a1,b1,c1,d1); store(2,a2,b2,c2,d2);
+    }
     // Reuse 16 K blocks (17 KiB of weights) across three groups of six.
     // Store intermediate FP32 sums locally to preserve the full dot order.
     template<int B> static void panel_two(const Tile<B> *w,const Input *q,int nb,
@@ -565,6 +609,7 @@ private:
 #if QROX_VNNI
         static const int prefill_dual=[] {
             const char *v=std::getenv("QROX_Q8_PREFILL_DUAL");
+            if(v && !std::strcmp(v,"quad")) return 5;
             if(v && !std::strcmp(v,"registers")) return 4;
             if(v && !std::strcmp(v,"panel")) return 3;
             if(v && !std::strcmp(v,"packed")) return 2;
@@ -718,6 +763,14 @@ private:
             const int blocks=n/6;
             const int tasks=tiles/2*blocks;
             auto run=[&](const auto *weights,int count) {
+                if(prefill_dual==5 && n>=16 && tiles%4==0) {
+                    for(int task=int(int64_t(tasks)*ith/nth);task<int(int64_t(tasks)*(ith+1)/nth);++task) {
+                        const int r=4*(task/(2*blocks)), col=6*((task/2)%blocks), half=3*(task%2);
+                        auto *y=(float*)op->data+size_t(col+half)*rows+16*r;
+                        project_quad(weights+r*count,count,q+col*nb+half,nb,y,rows);
+                    }
+                    return;
+                }
                 if(prefill_dual==3 && nb>16 && blocks>=3) {
                     panel_two(weights,q,nb,(float*)op->data,rows,blocks,tiles,ith,nth);
                     return;
@@ -728,7 +781,7 @@ private:
                     auto *y=(float*)op->data+size_t(col)*rows+16*r;
                     // Prefetch helps six concurrent columns but slows long prompts.
                     if(n==6) project_two<6,true,false,4>(a,a+count,q+col*nb,nb,y,y+16,rows);
-                    else if(prefill_dual==4) project_registers(a,a+count,q+col*nb,nb,y,rows);
+                    else if(prefill_dual>=4) project_registers(a,a+count,q+col*nb,nb,y,rows);
                     else if(packed6) project_two<6,true>(a,a+count,q+col*nb,nb,y,y+16,rows);
                     else project_two<6>(a,a+count,q+col*nb,nb,y,y+16,rows);
                 }
