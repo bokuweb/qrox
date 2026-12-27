@@ -1,0 +1,106 @@
+Model name:                              Intel(R) Xeon(R) 6975P-C
+QROX_HC_ROWS=0 threads=2
+threads=2 n=1 op=DSV4_HC_POST us=72.26
+post mismatches split=0 fused=2301
+threads=2 n=1 op=RMS_NORM us=39.94
+threads=2 n=1 op=MUL us=39.19
+threads=2 n=2 op=DSV4_HC_POST us=102.81
+threads=2 n=2 op=RMS_NORM us=41.51
+threads=2 n=2 op=MUL us=41.23
+threads=2 n=6 op=DSV4_HC_POST us=238.16
+threads=2 n=6 op=RMS_NORM us=56.76
+threads=2 n=6 op=MUL us=51.54
+threads=2 n=17 op=DSV4_HC_POST us=623.13
+threads=2 n=17 op=RMS_NORM us=83.03
+threads=2 n=17 op=MUL us=80.46
+threads=2 n=510 op=DSV4_HC_POST us=17587.13
+threads=2 n=510 op=RMS_NORM us=1726.00
+threads=2 n=510 op=MUL us=1638.42
+QROX_HC_ROWS=1 threads=2
+threads=2 n=1 op=DSV4_HC_POST us=37.16
+post mismatches split=0 fused=2301
+threads=2 n=1 op=RMS_NORM us=39.38
+threads=2 n=1 op=MUL us=38.27
+threads=2 n=2 op=DSV4_HC_POST us=37.87
+threads=2 n=2 op=RMS_NORM us=41.86
+threads=2 n=2 op=MUL us=42.15
+threads=2 n=6 op=DSV4_HC_POST us=38.37
+threads=2 n=6 op=RMS_NORM us=52.18
+threads=2 n=6 op=MUL us=51.72
+threads=2 n=17 op=DSV4_HC_POST us=41.15
+threads=2 n=17 op=RMS_NORM us=82.53
+threads=2 n=17 op=MUL us=81.65
+threads=2 n=510 op=DSV4_HC_POST us=685.21
+threads=2 n=510 op=RMS_NORM us=1545.07
+threads=2 n=510 op=MUL us=1589.75
+identical threads=2
+QROX_HC_ROWS=0 threads=7
+threads=7 n=1 op=DSV4_HC_POST us=6026.38
+post mismatches split=0 fused=2301
+threads=7 n=1 op=RMS_NORM us=5999.19
+threads=7 n=1 op=MUL us=6017.17
+threads=7 n=2 op=DSV4_HC_POST us=5982.12
+threads=7 n=2 op=RMS_NORM us=5999.60
+threads=7 n=2 op=MUL us=5991.48
+threads=7 n=6 op=DSV4_HC_POST us=6041.54
+threads=7 n=6 op=RMS_NORM us=6002.78
+threads=7 n=6 op=MUL us=6005.27
+threads=7 n=17 op=DSV4_HC_POST us=5924.53
+threads=7 n=17 op=RMS_NORM us=6008.98
+threads=7 n=17 op=MUL us=6004.69
+threads=7 n=510 op=DSV4_HC_POST us=25048.91
+threads=7 n=510 op=RMS_NORM us=5993.43
+threads=7 n=510 op=MUL us=5997.21
+QROX_HC_ROWS=1 threads=7
+threads=7 n=1 op=DSV4_HC_POST us=6001.13
+post mismatches split=0 fused=2301
+threads=7 n=1 op=RMS_NORM us=5999.35
+threads=7 n=1 op=MUL us=5998.98
+threads=7 n=2 op=DSV4_HC_POST us=6006.91
+threads=7 n=2 op=RMS_NORM us=6009.12
+threads=7 n=2 op=MUL us=5967.48
+threads=7 n=6 op=DSV4_HC_POST us=6002.78
+threads=7 n=6 op=RMS_NORM us=6004.81
+threads=7 n=6 op=MUL us=6002.73
+threads=7 n=17 op=DSV4_HC_POST us=5986.89
+threads=7 n=17 op=RMS_NORM us=5986.48
+threads=7 n=17 op=MUL us=3978.95
+threads=7 n=510 op=DSV4_HC_POST us=3933.62
+threads=7 n=510 op=RMS_NORM us=3992.42
+threads=7 n=510 op=MUL us=3990.09
+identical threads=7
+QROX_HC_ROWS=0 threads=32
+threads=32 n=1 op=DSV4_HC_POST us=27995.66
+post mismatches split=0 fused=2301
+threads=32 n=1 op=RMS_NORM us=24948.38
+threads=32 n=1 op=MUL us=25037.68
+threads=32 n=2 op=DSV4_HC_POST us=28257.24
+threads=32 n=2 op=RMS_NORM us=27968.06
+threads=32 n=2 op=MUL us=32936.74
+threads=32 n=6 op=DSV4_HC_POST us=32818.81
+threads=32 n=6 op=RMS_NORM us=21985.83
+threads=32 n=6 op=MUL us=25966.68
+threads=32 n=17 op=DSV4_HC_POST us=34044.36
+threads=32 n=17 op=RMS_NORM us=26916.93
+threads=32 n=17 op=MUL us=39945.55
+threads=32 n=510 op=DSV4_HC_POST us=48257.94
+threads=32 n=510 op=RMS_NORM us=35610.28
+threads=32 n=510 op=MUL us=29275.26
+QROX_HC_ROWS=1 threads=32
+threads=32 n=1 op=DSV4_HC_POST us=28959.26
+post mismatches split=0 fused=2301
+threads=32 n=1 op=RMS_NORM us=27926.86
+threads=32 n=1 op=MUL us=30996.11
+threads=32 n=2 op=DSV4_HC_POST us=30084.95
+threads=32 n=2 op=RMS_NORM us=24993.27
+threads=32 n=2 op=MUL us=33838.01
+threads=32 n=6 op=DSV4_HC_POST us=29028.10
+threads=32 n=6 op=RMS_NORM us=33049.09
+threads=32 n=6 op=MUL us=26969.42
+threads=32 n=17 op=DSV4_HC_POST us=25971.67
+threads=32 n=17 op=RMS_NORM us=23991.49
+threads=32 n=17 op=MUL us=29893.10
+threads=32 n=510 op=DSV4_HC_POST us=30920.96
+threads=32 n=510 op=RMS_NORM us=27969.95
+threads=32 n=510 op=MUL us=23989.76
+identical threads=32
