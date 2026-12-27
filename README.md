@@ -1093,3 +1093,7 @@ B=1・6 の差は小さく、各設定 2 試行ではばらつきの影響を除
 ```sh
 python3 weights.py /path/to/UD-Q4_K_M/*.gguf --profile profiles/four-52056534285.txt
 ```
+
+### MTP の検証で重複する Expert の計測
+
+`QROX_ROUTES=verify` と `QROX_MTP_TRACE=1` を併用すると、幅 1〜8 の本体の各層で層番号、行数、選択された Expert の種類数を記録する。Expert ID は記録しない。単独の貪欲 MTP リクエストをスロット 0 で 1 回実行し、`python3 verify_traffic.py LOG SHARD1 SHARD2 --generated 128` で集計する。全 40 層の記録順、検証行数と生成長を照合する。[M1 Pro の実重み比較と再現手順](profiles/m1-qwen4/README.md#休止なしの比較と検証時の-expert-重複) を参照。

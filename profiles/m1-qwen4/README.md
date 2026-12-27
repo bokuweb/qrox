@@ -510,3 +510,32 @@ done
 | 有効 | 7.822、5.643 | 28 | 94 | 42 / 54 | 85 | 139 | 210.80 |
 
 [全 4 試行](mtp-backoff-drop.jsonl) で先の base と出力 ID 列の SHA-256 が一致した。休止回数はログの SKIP を数え、先頭破棄と検証結果から求めた休止位置とも照合した。候補計算は検証前の破棄を含む。本体処理行は呼び出し数と提案数の和。計算行は減ったが、本体 Q8_0 と候補出力の論理読み出しは 10.4% 増えた。DRAM 転送量は未測定。速度は順序により優劣が変わり、各 2 回、入力 1 件のため高速化は確認できない。EPYC と長文 6 件はこの実験の対象外。
+
+## 休止なしの比較と検証時の Expert 重複
+
+M1 Pro、実重み UD-Q4_K_M、単独の合成入力 55 トークン。上と同じ ja32、候補長 4、最低確率 0.8 で休止の有無を比較した。先頭破棄は休止に数えない。計時 4 回と Expert 集計 2 回を分けた。[6 試行の結果](mtp-verify-traffic.jsonl) には各段階の時間と生成 ID 列の SHA-256 を記録した。
+
+```sh
+for entry in 0-a 1-a 1-b 0-b 0-t 1-t; do
+  out="build/rest-$entry"
+  unset QROX_ROUTES
+  if [ "${entry#*-}" = t ]; then export QROX_ROUTES=verify; fi
+  QROX_MTP_BACKOFF=${entry%-*} QROX_MTP_BACKOFF_DROP=0 QROX_MTP_VOCAB=ja32 \
+  QROX_MTP_CACHE_ONLY=1 QROX_MTP_TRACE=1 QROX_VERIFY_DOT=1 QROX_MTP_PREFIX=0.95 \
+  QROX_MTP_TIMING=1 python3 workload.py "$model" build/synthetic.json --threads 4 \
+    --ctx 1024 --single-only --low-memory --modes mtp4 --mtp-min 0.8 --runs 1 --out "$out"
+  if [ "${entry#*-}" = t ]; then
+    python3 verify_traffic.py "$out/mtp4-0-1.log" "${model%-00001-of-00002.gguf}"-*.gguf --generated 128
+  fi
+done
+unset QROX_ROUTES
+```
+
+| 休止 | tok/s 順・逆 | 採用 / 提案 | 本体回数 | 本体行 | Expert 共有なし GB | Expert 重複除外 GB | 重複除外後の合計 GB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| なし | 6.608、7.548 | 52 / 70 | 75 | 145 | 91.30 | 65.41 | 266.20 |
+| あり | 7.114、7.478 | 51 / 68 | 76 | 144 | 90.67 | 65.52 | 268.60 |
+
+全試行で通常生成の 128 語と ID 列が一致した。休止なしで平均 7.08 tok/s、ありで 7.30 tok/s。各 2 回の速度差は小さく、実行順でも順位が変わる。既定は変更しない。
+
+検証時の 40 層で、棄却される行も含め、各層の選択 Expert 数を実際に数えた。各 Expert の gate、up、down の重みサイズは GGUF から層別に取得。共有なしは全行で 8 個ずつ、重複除外は同じ検証の同一層で選択された各 Expert を 1 回だけ読む仮定。合計は重複除外後の Expert、本体の共通重み（検証ごとに 1 回）、候補出力重み（破棄分を含む候補ごとに 1 回）。通常生成の 127 回分は 405.13 GB。休止なしで約 34.3% 減だが、休止ありとの差は約 0.9% に留まる。候補生成の出力層以外、埋め込み、KV キャッシュ、再読み込みは含まない。DRAM の計測値や EPYC の速度予測には使えない。

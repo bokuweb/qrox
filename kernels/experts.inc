@@ -132,8 +132,8 @@ class qrox_traits final : public tensor_traits_base {
         }();
         const bool direct=direct_decode && ids->ne[1]==1 && used==8 &&
                           (streams==1 || streams==8) && !dynamic_rows(op) && !tiled;
-        if(ith==0 && k==512 && used==8 && (ids->ne[1]>8 || ids->ne[1]==1))
-            qrox_routes(ids->data,ids->nb[0],ids->nb[1],ids->ne[1]);
+        if(ith==0 && k==512 && used==8)
+            qrox_routes(ids->data,ids->nb[0],ids->nb[1],ids->ne[1],w->name);
         if(!direct && ith==0) {
             memset(start,0,257*sizeof(int32_t));
             for(int s=0;s<ggml_nelements(ids);++s) {

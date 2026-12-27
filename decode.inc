@@ -1,8 +1,8 @@
 // Included in both ordinary and interleaved ggml MUL_MAT_ID paths.
 // QROX_DOT computes [start,end) from one selected matrix and Q8_K vector.
-if (ith==0 && ne00==512 && ne01==2048 && ne02==256 && (ne12>8 || ne12==1) &&
+if (ith==0 && ne00==512 && ne01==2048 && ne02==256 &&
     ids->type==GGML_TYPE_I32 && ids->ne[0]==8 && ids->ne[1]==ne12)
-    qrox_routes(ids->data,ids->nb[0],ids->nb[1],ne12);
+    qrox_routes(ids->data,ids->nb[0],ids->nb[1],ne12,src0->name);
 #ifdef QROX_DECODE
 if (ne02 == 256 && ne03 == 1 && ne13 == 1 && ne10 == ne00 &&
     ((ne00 == 2048 && (ne01 == 512 || ne01 == 1024)) ||

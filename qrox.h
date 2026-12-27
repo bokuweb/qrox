@@ -10,7 +10,7 @@ uint32_t qrox_plan(uint32_t, uint32_t, uint32_t, uint32_t, struct qrox_span *);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-static inline void qrox_routes(const void *ids, size_t stride, size_t pitch, int tokens) {
+static inline void qrox_routes(const void *ids, size_t stride, size_t pitch, int tokens, const char *weight) {
     const char *enabled = getenv("QROX_ROUTES");
     if (enabled && ((!strcmp(enabled,"capture") && tokens==512) ||
                     (!strcmp(enabled,"decode") && tokens==1))) {
@@ -29,7 +29,25 @@ static inline void qrox_routes(const void *ids, size_t stride, size_t pitch, int
         fprintf(stderr,"%s %s\n",tokens==1 ? "QROX_STEP" : "QROX_CAPTURE",line);
         return;
     }
-    if (tokens<=8 || !enabled || strcmp(enabled,"1")) return;
+    if (!enabled) return;
+    if (tokens<=8) {
+        if (strcmp(enabled,"verify")) return;
+        int layer;
+        if (sscanf(weight,"blk.%d.",&layer)!=1 || layer<0 || layer>=40) return;
+        // Record only the cardinality, including candidates the verifier will reject.
+        unsigned char seen[256] = {0};
+        int active=0;
+        for (int t=0;t<tokens;++t) for (int s=0;s<8;++s) {
+            int32_t id;
+            memcpy(&id,(const char *)ids+t*pitch+s*stride,sizeof(id));
+            if (id<0 || id>=256) return;
+            active+=!seen[id];
+            seen[id]=1;
+        }
+        fprintf(stderr,"QROX_VERIFY_ROUTE %d %d %d\n",layer,tokens,active);
+        return;
+    }
+    if (strcmp(enabled,"1")) return;
     int hits[256] = {0};
     for (int t=0;t<tokens;++t) for (int s=0;s<8;++s) {
         int32_t id;
