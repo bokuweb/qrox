@@ -1963,3 +1963,14 @@ python3 workload.py "$model" profiles/m1-qwen4/code.json --threads 4 --ctx 1024 
 `synthetic_q8_ms` は幅ごとの回数に [EPYC 9V45 の2スレッド合成計測](profiles/gather-52082701376.txt) の gather4 の packed_ms 2回分の平均を掛けた合計。本体 Q8_0 部分のみ。実際の c7a.8xlarge の生成速度は未測定。コード生成では本体呼び出しが増えるため、試行設定を標準化していない。
 
 コード生成を実際に同じ順で各1回実行し、候補計算 137 → 130、提出 89 → 85、採用 57 → 55 を確認。両方とも128トークンのハッシュが通常生成と一致。生成は 4.74 → 4.39 tok/s だった。計測直後のシステム全体のスワップ使用量は約17 GiB で、速度差の再現性は未確認。再現時は上のコマンドから `--mtp-survey` を外し、環境変数に `QROX_MTP_KEEP_FIRST=1 QROX_MTP_TIMING=1` を追加して `--mtp-min`、`--mtp-later-min`、`--mtp-prefix` を上表の設定に合わせる。試行ごとに `--out` は新しいディレクトリを使う。
+
+### 長文入力の Expert 数を減らす実験
+
+`workload.py --prompt-experts 6` または `4` で Qwen4exp の大きな入力バッチの Expert 数を減らせる。既定と base は 8。出力が変わり得るため近似設定は速度ランキングから除外する。[実モデルの条件と全文比較](profiles/m1-qwen4/README.md#入力処理で使う-expert-数の実験)を参照。
+
+[AVX-512 VNNI 合成ベンチ](profiles/prompt-52139321551.txt) は Xeon Platinum 8573C、2 スレッド。Linux で `./build.sh --verify-only` の後に `./profile-combined.sh 2 208 prompt` で再現できる。Q4 の台帳で記録した 39 層から 13 層を選び、各トークンで先頭 k 個の ID を再生した。重みと入力は合成で、Expert 選択の変化が後続層に与える影響は含まない。表は 512 トークンでの Expert 演算の中央値を対象の 120 テンソルの構成で加重合計したもの。上流 ggml と qrox の同じ k での最大絶対誤差は、128 と 512 トークンの全条件で 2.29×10⁻⁵ 以下。異なる k の出力一致を示すものではない。
+
+| 構成 | ggml 8 個 ms | qrox 8 個 ms | qrox 6 個 ms | qrox 4 個 ms |
+|---|---:|---:|---:|---:|
+| UD-Q4_K_M | 3921.19 | 3255.46 | 2621.36 | 1838.55 |
+| UD-Q6_K | 4381.98 | 3558.08 | 2887.14 | 1985.59 |
