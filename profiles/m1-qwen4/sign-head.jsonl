@@ -1,0 +1,6 @@
+{"mode": "head-full", "prompt_tokens": 49, "generated": 128, "tok_s": 8.075566958849581, "output_us": 15145, "sha256": "6dc2005f8b08ee1d066fd8bd93ad7e7b21f1d96f34e61e7503840b2256276858", "seconds": 25.449669375}
+{"mode": "head-sign", "prompt_tokens": 49, "generated": 128, "tok_s": 9.462822396310006, "output_us": 2946, "sha256": "6dc2005f8b08ee1d066fd8bd93ad7e7b21f1d96f34e61e7503840b2256276858", "seconds": 21.938094291}
+{"mode": "head-sign", "prompt_tokens": 49, "generated": 128, "tok_s": 9.085364222236308, "output_us": 3048, "sha256": "6dc2005f8b08ee1d066fd8bd93ad7e7b21f1d96f34e61e7503840b2256276858", "seconds": 22.857160083000004}
+{"mode": "head-full", "prompt_tokens": 49, "generated": 128, "tok_s": 8.433530762067122, "output_us": 15288, "sha256": "6dc2005f8b08ee1d066fd8bd93ad7e7b21f1d96f34e61e7503840b2256276858", "seconds": 23.838543458000004}
+{"mode": "qrox", "prompt_tokens": 49, "generated": 128, "tok_s": 9.954698284460598, "output_us": 5519, "sha256": "6dc2005f8b08ee1d066fd8bd93ad7e7b21f1d96f34e61e7503840b2256276858", "seconds": 18.329311457999978}
+{"mode": "base", "prompt_tokens": 49, "generated": 128, "tok_s": 10.097114363972032, "output_us": null, "sha256": "6dc2005f8b08ee1d066fd8bd93ad7e7b21f1d96f34e61e7503840b2256276858", "seconds": 18.845494375000015}

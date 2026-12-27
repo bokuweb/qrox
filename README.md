@@ -2991,3 +2991,18 @@ MTP ログを集計するときは `--ordinary` を外す。Linux の `majflt` �
 | UD-Q6_K | 6 | 75.94 | 76.12 |
 
 6列の差は両モデルとも約0.2%で方向が異なり、単独では両モデルとも悪化した。この測定範囲は Expert 演算のみで、長文の入力処理やモデル全体の生成速度は含まない。
+
+### 符号ビットで出力層の候補を選ぶ実験
+
+`head-sign`、`screen4-sign`、`screen6-sign` は greedy 単独生成向けの近似モード。CPU_REPACK の Q8_0 出力層を読み込む際に、各重みの正負と各語の重みの絶対値平均を保存する。追加領域は 248,320 × (256 + 4) = 64,563,200 バイト。元の Q8 はそのまま保持する。出力層が 1 列のときだけ、入力を RMS に応じて 4 ビット化し、4 枚のビット列と重みの符号列を XOR してビット数を数える。対応 CPU では AVX-512 VPOPCNTDQ または NEON CNT を使う。
+
+語彙を固定の 32 区間に分け、各区間で 16 語ごとの最大推定値が高い 48 組を選ぶ。残した 24,576 語は元の Q8 で全次元を再計算し、それ以外を負の無限大にする。符号表と再計算の論理読み込みは合計 118,040,576 バイト。通常の出力層 540,344,320 バイトに対し約 78% 減、UD-Q4_K_M 全体の 3,190,034,944 バイトに対し約 13% 減。首位の取りこぼしがあり得るため既定は無効。確率・スコアを使う用途や通常の速度ランキングから除外する。
+
+```sh
+QROX_TRACE=types python3 workload.py "$MODEL" profiles/m1-qwen4/python-code.json \
+  --threads 4 --ctx 1024 --single-only --modes head-full head-sign \
+  --limit 128 --runs 1 --out build/sign-python
+QROX_Q8=test-output QROX_GREEDY_HEAD=sign build/head 4 256 "$shard" "$offset" "$inputs"
+```
+
+[出力層の比較記録](profiles/m1-qwen4/sign-head.md)。オフラインの `sign-head.cpp` は全語彙から直接 1,024 語を選ぶ原型で、推論用のタイル選択とは条件が異なる。
