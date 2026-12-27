@@ -426,6 +426,35 @@ private:
             project<1,false,true>(w+i*(64/B),q,64,out+16*i,16,prefix,64);
         }
     }
+    // One fixed 1/32 vocabulary group. Cache maxima so selecting candidates
+    // never has to rescan the 16 logits in a tile.
+    template<int B> static void cascade_head(const Tile<B> *w,const Input *q,
+                                             float *out,int begin,int end) {
+        struct Candidate { float peak; int tile; };
+        Candidate candidates[485];
+        GGML_ASSERT(end-begin==485);
+        for(int j=0;j<485;++j) candidates[j].tile=begin+j;
+        auto stage=[&](int count,int keep,int first,int last) {
+            for(int j=0;j<count;++j) {
+                const int i=candidates[j].tile;
+                float *p=out+16*i;
+                project<1,false,true>(w+i*(64/B),q,64,p,16,first,last);
+                candidates[j].peak=*std::max_element(p,p+16);
+            }
+            std::nth_element(candidates,candidates+keep,candidates+count,
+                [](Candidate a,Candidate b) {
+                    return a.peak==b.peak ? a.tile<b.tile : a.peak>b.peak;
+                });
+            for(int j=keep;j<count;++j)
+                std::fill_n(out+16*candidates[j].tile,16,-INFINITY);
+        };
+        stage(485,128,0,16);
+        stage(128,32,16,26);
+        for(int j=0;j<32;++j) {
+            const int i=candidates[j].tile;
+            project<1,false,true>(w+i*(64/B),q,64,out+16*i,16,26,64);
+        }
+    }
     bool work_size(int,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT) return false;
         size=sizeof(Input)*(ggml_nelements(op->src[1])/32);
@@ -560,14 +589,18 @@ private:
                 !std::strcmp(mode,"half") ? 32 :
                 !std::strcmp(mode,"896") ? 28 :
                 !std::strcmp(mode,"832") ? 26 :
-                !std::strcmp(mode,"768") ? 24 : 0;
+                !std::strcmp(mode,"768") ? 24 :
+                !std::strcmp(mode,"cascade") ? 16 : 0;
             if(prefix) {
                 // Match c7a.8xlarge candidate groups even on smaller hosts.
                 // Keep the original half mode's per-worker policy.
                 const int groups=prefix==32 ? nth : 32;
                 for(int g=ith;g<groups;g+=nth) {
                     const int begin=tiles*g/groups,end=tiles*(g+1)/groups;
-                    if(paired()) screen_head((const Tile<2>*)w->data,q,(float*)op->data,begin,end,prefix);
+                    if(prefix==16) {
+                        if(paired()) cascade_head((const Tile<2>*)w->data,q,(float*)op->data,begin,end);
+                        else cascade_head((const Tile<1>*)w->data,q,(float*)op->data,begin,end);
+                    } else if(paired()) screen_head((const Tile<2>*)w->data,q,(float*)op->data,begin,end,prefix);
                     else screen_head((const Tile<1>*)w->data,q,(float*)op->data,begin,end,prefix);
                 }
                 return true;

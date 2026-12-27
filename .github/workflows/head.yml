@@ -12,12 +12,11 @@ jobs:
           persist-credentials: false
       - run: |
           lscpu | grep '^Model name'
-          grep -q "AMD EPYC" /proc/cpuinfo || exit 0
           grep -qw avx512_vnni /proc/cpuinfo || exit 0
           ./build.sh --verify-only
           export QROX_Q8=1
           for pair in 0 1; do
-            for prefix in half 768 832 896; do
+            for prefix in half 768 832 896 cascade; do
               echo "pair=$pair prefix=$prefix"
               QROX_Q8_PAIR=$pair QROX_GREEDY_HEAD=$prefix build/head 2 40
             done
