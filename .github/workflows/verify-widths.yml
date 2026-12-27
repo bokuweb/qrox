@@ -27,10 +27,12 @@ jobs:
           if [[ "${{ inputs.decode }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
             ./build.sh --verify-only
-            export QROX_STREAM=1 QROX_STREAM_NATIVE_DECODE=1
-            QROX_STREAM_SMALL=1 build/dense 7 1
-            build/dense 2 12
-            build/dense 2 12
+            export QROX_STREAM=1
+            QROX_STREAM_NATIVE_DECODE=1 QROX_STREAM_SMALL=1 build/dense 7 1
+            QROX_STREAM_NATIVE_DECODE=1 build/dense 2 12
+            QROX_STREAM_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1 build/dense 2 12
+            QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_Q8_DECODE_BLOCKS=1 QROX_SOLO=1 build/dense 2 12
+            QROX_STREAM_NATIVE_DECODE=1 build/dense 2 12
             exit 0
           fi
           if [[ "${{ inputs.rows }}" == true ]]; then
