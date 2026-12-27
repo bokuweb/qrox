@@ -119,7 +119,7 @@ struct Group4 {
     __m256i sums[4];
     __m256 d;
 };
-template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=false,bool Group=false,class P> inline void dot_pair(
+template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=false,bool Group=false,bool Align=false,class P> inline void dot_pair(
         const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row,const __m128i *folded=nullptr,const Group4 *groups=nullptr) {
     constexpr int panels=(N+3)/4;
     __m256 corrections[panels]={};
@@ -167,7 +167,12 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=fals
                             0x00360016,0x00340014,0x00320012,0x00300010,
                             0x002e000e,0x002c000c,0x002a000a,0x00280008,
                             0x00260006,0x00240004,0x00220002,0x00200000);
-                        d=_mm512_permutex2var_epi16(first[t],zip,d);
+                        // Each high word takes the preceding low word of d.
+                        // The low words from first stay in place, so no byte
+                        // needs to cross a 128-bit lane boundary.
+                        if constexpr(Align)
+                            d=_mm512_mask_alignr_epi8(first[t],0xccccccccu,d,d,14);
+                        else d=_mm512_permutex2var_epi16(first[t],zip,d);
                     }
                     acc[t]=_mm512_dpwssd_epi32(acc[t],d,sc);
                 }
@@ -262,7 +267,8 @@ template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8
         const auto *v=std::getenv("QROX_JOIN_SCALES");
         return v && !std::strcmp(v,"1");
     }();
-    if(join) {
+    auto joined=[&](auto flag) {
+        constexpr bool align=decltype(flag)::value;
         if constexpr(N>=4) {
             static const bool grouped=[] {
                 const auto *v=std::getenv("QROX_GROUP_BIAS");
@@ -286,7 +292,7 @@ template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8
                     const auto d=[&](int t){return ys[index(t)][i].d;};
                     g.d=_mm256_setr_ps(d(0),d(0),d(1),d(1),d(2),d(2),d(3),d(3));
                 }
-                for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true,true,true>(p,nb,ys,outs,r,nullptr,groups);
+                for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true,true,true,align>(p,nb,ys,outs,r,nullptr,groups);
                 return;
             }
         }
@@ -304,12 +310,20 @@ template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8
                             _mm_prefetch(next+offset,_MM_HINT_T0);
                     }
                 }
-                dot_pair<N,true,true,true,true>(p,nb,ys,outs,r,folded);
+                dot_pair<N,true,true,true,true,false,align>(p,nb,ys,outs,r,folded);
             }
             return;
         }
-        for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true,true>(p,nb,ys,outs,r,folded);
+        for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true,true,false,align>(p,nb,ys,outs,r,folded);
         return;
+    };
+    if(join) {
+        static const bool use_align=[] {
+            const auto *v=std::getenv("QROX_ALIGN_WORDS");
+            return v && !std::strcmp(v,"1");
+        }();
+        if(use_align) return joined(std::true_type{});
+        return joined(std::false_type{});
     }
     for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true>(p,nb,ys,outs,r,folded);
 }

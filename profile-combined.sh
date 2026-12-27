@@ -22,6 +22,11 @@ if [[ ${3:-} == tile6 || ${3:-} == single6 || ${3:-} == vnni6 ]]; then
     unset PROFILE_ALL_BATCHES
     exec ./profile.sh "$@"
 fi
+if [[ ${3:-} == align ]]; then
+    export QROX_COMPARE_ALIGN=1 QROX_ALIGN_WORDS=1
+    build/verify 32
+    exec ./profile.sh "$1" "$2"
+fi
 if [[ ${3:-} == mins ]]; then
     export QROX_EXPERT_WIDTH=wide QROX_TILE_MINS=1 QROX_TILE_VNNI=1
     set -- "$1" "$2"

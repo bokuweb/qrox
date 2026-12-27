@@ -2,6 +2,10 @@ name: Compare packed Q4/Q5 or Q6 scale factors
 on:
   workflow_dispatch:
     inputs:
+      align:
+        description: Compare masked lane-local Q4/Q5 word assembly on EPYC
+        type: boolean
+        default: false
       mins:
         description: Compare paired VNNI minima on EPYC
         type: boolean
@@ -86,7 +90,12 @@ jobs:
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.replay }}" == true && "${{ inputs.any_vnni }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.mins }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.align }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
+          if [[ "${{ inputs.align }}" == true ]]; then
+            ./profile-combined.sh 2 208 align
+            exit 0
+          fi
           if [[ "${{ inputs.mins }}" == true ]]; then
             ./profile-combined.sh 2 208 mins
             exit 0
