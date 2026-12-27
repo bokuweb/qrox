@@ -270,6 +270,7 @@ def measure(args, mode, jobs, log):
                     mtp_min=args.mtp_min if "draft-mtp" in spec else None,
                     mtp_timing="draft-mtp" in spec and "QROX_MTP_TIMING" in env,
                     mtp_backoff="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1",
+                    mtp_backoff_drop="draft-mtp" in spec and env.get("QROX_MTP_BACKOFF")=="1" and env.get("QROX_MTP_BACKOFF_DROP")=="1",
                     mtp_prefix=env.get("QROX_MTP_PREFIX","0") if "draft-mtp" in spec else None,
                     mtp_continue=env.get("QROX_MTP_CONTINUE","0") if "draft-mtp" in spec else None,
                     mtp_cache_only="draft-mtp" in spec and env.get("QROX_MTP_CACHE_ONLY")=="1",

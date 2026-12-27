@@ -488,3 +488,25 @@ for entry in ctx8-a ja8-a base-a base-b ja8-b ctx8-b; do
   fi
 done
 ```
+
+## 先頭候補の破棄も休止判定に含める実験
+
+M1 Pro 32 GiB、UD-Q4_K_M 実重み、合成の日本語入力 55 トークン、貪欲生成 128 トークン。ja32 で最低確率 0.8 とし、2 回連続して候補が外れたら 4 回休止する。追加設定が有効な場合、先頭候補の確率不足と本体による全候補棄却の組み合わせでも休止する。休止中もキャッシュを更新する。
+
+```sh
+for entry in 1-a 0-a 0-b 1-b; do
+  out="build/cool-$entry"
+  QROX_MTP_BACKOFF_DROP=${entry%-*} QROX_MTP_BACKOFF=1 QROX_MTP_VOCAB=ja32 \
+  QROX_MTP_CACHE_ONLY=1 QROX_MTP_TRACE=1 QROX_VERIFY_DOT=1 QROX_MTP_PREFIX=0.95 \
+  QROX_MTP_TIMING=1 python3 workload.py "$model" build/synthetic.json --threads 4 \
+    --ctx 1024 --single-only --low-memory --modes mtp4 --mtp-min 0.8 --runs 1 --out "$out"
+  python3 mtp_profile.py "$out/mtp4-0-1.log" --generated 128 --timing --q8-passes
+done
+```
+
+| 先頭破棄を数える | tok/s 順・逆 | 休止 | 候補計算 | 採用 / 提案 | 本体呼び出し | 本体処理行 | 論理 GB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 無効 | 7.623、7.474 | 4 | 119 | 51 / 68 | 76 | 144 | 190.98 |
+| 有効 | 7.822、5.643 | 28 | 94 | 42 / 54 | 85 | 139 | 210.80 |
+
+[全 4 試行](mtp-backoff-drop.jsonl) で先の base と出力 ID 列の SHA-256 が一致した。休止回数はログの SKIP を数え、先頭破棄と検証結果から求めた休止位置とも照合した。候補計算は検証前の破棄を含む。本体処理行は呼び出し数と提案数の和。計算行は減ったが、本体 Q8_0 と候補出力の論理読み出しは 10.4% 増えた。DRAM 転送量は未測定。速度は順序により優劣が変わり、各 2 回、入力 1 件のため高速化は確認できない。EPYC と長文 6 件はこの実験の対象外。
