@@ -16,6 +16,12 @@ from urllib.error import URLError
 from mtp_profile import INDEXED_ROWS, VOCAB_ROWS, head_bytes
 
 
+def decode_plan(value):
+    if len(value) != 40 or not set(value) <= set("2345678"):
+        raise argparse.ArgumentTypeError("expected 40 decode budgets, each 2 through 8")
+    return value
+
+
 def prompt_plan(value):
     if len(value) != 40 or not set(value) <= set("2468"):
         raise argparse.ArgumentTypeError("expected 40 layer budgets, each 2, 4, 6 or 8")
@@ -167,6 +173,7 @@ def kernel_options(args, mode):
                 QROX_PROMPT_SKIP_FFN="" if mode == "base" else (getattr(args, "prompt_skip_ffn", None) or ""),
                 QROX_PROMPT_HISTORY=str(0 if mode == "base" else getattr(args, "prompt_history", 0)),
                 QROX_PROMPT_SHARED=str(0 if mode == "base" else getattr(args, "prompt_shared", 0)),
+                QROX_DECODE_PLAN="" if mode == "base" else (getattr(args, "decode_plan", None) or ""),
                 QROX_PROMPT_PLAN="" if mode == "base" else (getattr(args, "prompt_plan", None) or ""),
                 QROX_PROMPT_EXPERTS=str(8 if mode == "base" else getattr(args, "prompt_experts", 8)),
                 QROX_GREEDY_HEAD="0", QROX_BF16=str(int(bf16)),
@@ -390,6 +397,11 @@ def measure(args, mode, jobs, log):
                 start = time.monotonic()
                 rows = list(pool.map(request, jobs))
                 elapsed = time.monotonic()-start
+        if env["QROX_DECODE_PLAN"]:
+            markers = Path(log.name).read_bytes()
+            for layer, k in enumerate(env["QROX_DECODE_PLAN"]):
+                if f"QROX_DECODE_LAYER {layer} {k}\n".encode() not in markers:
+                    raise RuntimeError(f"Missing decode plan at layer {layer}, see {log.name}")
         draft = sum(r.get("draft_n",0) for r in rows)
         accepted = sum(r.get("draft_n_accepted",0) for r in rows)
         if "draft-mtp" in spec and "QROX_MTP_SURVEY" in env:
@@ -405,6 +417,7 @@ def measure(args, mode, jobs, log):
                     readahead_requested=mode != "base" and env.get("QROX_READAHEAD")=="1",
                     prompt_history=int(env["QROX_PROMPT_HISTORY"]),
                     prompt_shared=int(env["QROX_PROMPT_SHARED"]),
+                    decode_plan=env["QROX_DECODE_PLAN"],
                     prompt_plan=env["QROX_PROMPT_PLAN"],
                     prompt_skip_ffn=env["QROX_PROMPT_SKIP_FFN"],
                     decode_mass=int(env["QROX_DECODE_MASS"]), prompt_experts=int(env["QROX_PROMPT_EXPERTS"]),
@@ -556,6 +569,8 @@ def compare_modes(grouped, parallel):
         fields = [f"B={parallel}", f"mode={mode}", f"runs={len(rows)}"]
         if any(r.get("joint_six") for r in rows):
             fields.append("joint_six=1")
+        if any(r.get("decode_plan") for r in rows):
+            fields.append("decode_plan=" + "|".join(sorted({r.get("decode_plan") or "none" for r in rows})))
         if any("decode_mass" in r for r in rows):
             fields.append("decode_mass=" + ",".join(map(str, sorted({r.get("decode_mass", 100) for r in rows}))))
         if any(r.get("prompt_skip_ffn") for r in rows):
@@ -608,7 +623,7 @@ def select(results):
             raise ValueError("Compare joint and independent submissions separately")
         compare_modes(grouped, parallel)
         for mode, rows in list(grouped.items()):
-            if any(r.get("decode_mass", 100) < 100 for r in rows):
+            if any(r.get("decode_plan") or r.get("decode_mass", 100) < 100 for r in rows):
                 print(f"{mode} uses approximate decode routing. Excluded from ranking.")
                 del grouped[mode]
             elif any(r.get("prompt_skip_ffn") for r in rows):
@@ -681,6 +696,8 @@ def main():
     p.add_argument("--ctx", type=int, default=8192)
     p.add_argument("--limit", type=int, default=512)
     p.add_argument("--threads", type=int, default=32)
+    p.add_argument("--decode-plan", type=decode_plan,
+                   help="Approximate one-token decode with a 40-digit per-layer expert budget")
     p.add_argument("--decode-mass", type=int, choices=(70, 80, 90, 95, 100), default=100,
                    help="Retain this percentage of top-eight Qwen4 router mass during decode (approximate)")
     p.add_argument("--prompt-skip-ffn", type=ffn_layers, default=None,
@@ -714,6 +731,8 @@ def main():
     p.add_argument("--mtp-prefix", type=float,
                    help="Stop extending a draft below this cumulative probability")
     args = p.parse_args()
+    if args.decode_plan and (not args.single_only or args.decode_mass != 100 or any(drafting(m)[0] for m in args.modes)):
+        p.error("--decode-plan requires non-speculative --single-only with --decode-mass 100")
     if args.decode_mass < 100 and any(drafting(m)[0] for m in args.modes):
         p.error("--decode-mass below 100 requires non-speculative modes")
     if args.mtp_survey:

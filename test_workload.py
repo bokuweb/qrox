@@ -122,6 +122,18 @@ class Rankings(unittest.TestCase):
         for mode in ("head-full", "qrox", "epyc4", "epyc6"):
             self.assertEqual(kernel_options(args, mode)["QROX_GREEDY_HEAD"], "0")
 
+    def test_decode_plan(self):
+        plan = workload.decode_plan("23456788"*5)
+        for bad in ("2"*39, "8"*41, "1"*40, "x"*40):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                workload.decode_plan(bad)
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, decode_plan=plan)
+        self.assertEqual(kernel_options(args, "base")["QROX_DECODE_PLAN"], "")
+        self.assertEqual(kernel_options(args, "epyc4")["QROX_DECODE_PLAN"], plan)
+        result = report([single("base", 5), dict(single("qrox", 10), decode_plan=plan)])
+        self.assertIn("best=base", result)
+        self.assertIn("approximate decode routing", result)
+
     def test_decode_mass(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         self.assertEqual(kernel_options(args, "qrox")["QROX_DECODE_MASS"], "100")

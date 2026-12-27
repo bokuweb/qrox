@@ -2172,3 +2172,48 @@ python3 trace.py --q8-reuse build/reuse-on/qrox-0-6.log
 187.30 → 27.15 ms、371 列で 187.27 → 137.42 ms、510 列で 187.43 → 187.46 ms。
 いずれも出力はバイト一致。重複の多い行列単体での倍率は推論全体には適用できない。
 この CPU は c7a.8xlarge と世代が異なる。
+
+### 単独生成で層ごとに Expert の数を選ぶ
+
+`QROX_PROFILE_TAIL=1` で全8個の Expert の計算を残し、先頭2〜7個に
+絞って重みを正規化し直した場合の二乗誤差を記録する。
+`QROX_TRACE=types` を併用すると、各層の gate、up、down の所要時間も記録する。
+計測は CPU の非融合経路で行い、速度比較では診断を外す。
+
+```sh
+python3 smoke_cases.py >build/synthetic.json
+QROX_PROFILE_TAIL=1 QROX_TRACE=types python3 workload.py "$model" build/synthetic.json \
+  --single-only --low-memory --threads 4 --ctx 2048 --runs 1 --modes qrox --out build/tail-prof
+python3 expert_budget.py build/tail-prof/qrox-0-1.log --slots 280 >build/tail-budget.txt
+plan=$(awk '/^plan / {print $2}' build/tail-budget.txt)
+QROX_TRACE=types python3 workload.py "$model" profiles/m1-qwen4/code.json \
+  --single-only --low-memory --threads 4 --ctx 1024 --runs 1 --modes base qrox \
+  --decode-plan "$plan" --out build/plan-code
+```
+
+`expert_budget.py` は既定で127生成ステップを検査する。各層で Expert 合計の
+相対二乗誤差に FFN 前後の残差の相対変化の二乗を掛け、ステップ平均を取る。
+この推定値の層合計が最小になるよう、指定した合計数を動的計画法で配分する。
+HC 混合や後続層での誤差伝播、各層の処理時間は最適化の式に含まない。
+[計測例](profiles/m1-qwen4/expert-budget.txt) の rms 列は各推定値の平方根。
+median_us は1ステップの3投影合計の中央値。
+
+`--decode-plan` は40桁、各桁2〜8。1トークンかつ1出力のバッチでのみ適用する。
+1トークンだけの入力も対象になる。base は常に無効。投機実行や `--decode-mass` による
+削減との併用はできない。出力が変わり得るので既定では無効とし、ランキングから除外する。
+
+M1 Pro 32 GB、実モデル UD-Q4_K_M、4スレッド。日本語のCPU説明で配分を決め、
+別の `code.json` で各1回、下記順に qrox を実行した。生成128トークン、
+ctx 1024、`--low-memory`、`QROX_TRACE=types`。Expert は127ステップの
+全層合計の中央値。出力は同条件の既存 llama.cpp 実行の全トークンハッシュと比較した。
+
+| 合計数 | Expert ms | 生成 tok/s | 出力一致 |
+|---:|---:|---:|---|
+| 280 | 41.056 | 10.264 | 不一致 |
+| 320 | 55.060 | 9.235 | 一致 |
+| 304 | 54.496 | 9.422 | 不一致 |
+| 316 | 96.454 | 5.039 | 不一致 |
+
+316では全演算の中央値も178.2 msまで増加した（320では101.2 ms）。
+ばらつきが大きく、差をExpert数だけに帰属できない。
+削減した3条件すべてで出力が変わり、出力一致を保つ高速化は確認できなかった。
