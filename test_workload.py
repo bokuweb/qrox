@@ -221,6 +221,13 @@ class Rankings(unittest.TestCase):
                 self.assertEqual(kernel_options(args, prefix + suffix),
                                  dict(packed, QROX_NATIVE5=flag))
 
+    def test_reuse_q8(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        self.assertEqual(kernel_options(args, "qrox")["QROX_REUSE_Q8"], "0")
+        args.reuse_q8 = True
+        self.assertEqual(kernel_options(args, "qrox")["QROX_REUSE_Q8"], "1")
+        self.assertEqual(kernel_options(args, "base")["QROX_REUSE_Q8"], "0")
+
     def test_ple_reuse_native_and_packed_exclude_base(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, ple_reuse=True)
         self.assertEqual(kernel_options(args, "qrox")["QROX_PLE_REUSE"], "1")
