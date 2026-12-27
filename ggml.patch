@@ -1088,7 +1088,7 @@ index f188691..d46d3da 100644
          const int64_t i0     = ir % n_embd;
          const int64_t idst   = (ir / n_embd) % hc;
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..0a248f7 100644
+index 6624398..87f5ef5 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -1098,10 +1098,11 @@ index 6624398..0a248f7 100644
  #include "ggml-common.h"
  #include "ggml-backend-impl.h"
  
-@@ -17,6 +18,10 @@
+@@ -17,6 +18,11 @@
  #include <cstdio>  // for GGML_ASSERT
  
  #include "repack.h"
++#include "sign-head.hpp"
 +#include "kernels/q6.hpp"
 +#include "kernels/iq4.hpp"
 +#include <algorithm>
@@ -1109,7 +1110,7 @@ index 6624398..0a248f7 100644
  
  #if defined(__GNUC__)
  #pragma GCC diagnostic ignored "-Woverlength-strings"
-@@ -4812,6 +4817,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4812,6 +4818,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
          const int n_ids = ids->ne[0]; // n_expert_used
          const int n_as  = ne02;       // n_expert
  
@@ -1120,7 +1121,7 @@ index 6624398..0a248f7 100644
          const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
          const size_t nbw2 = nbw1*ne11;
          const size_t nbw3 = nbw2*ne12;
-@@ -4924,9 +4933,59 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +4934,59 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
@@ -1180,6 +1181,17 @@ index 6624398..0a248f7 100644
      // instance for Q1_0
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
+@@ -5265,7 +5325,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+                            /* .alloc_buffer_n       = */ nullptr,
+                            /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
+                            /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX
+-                           /* .get_alloc_size       = */ nullptr,  // defaults to ggml_nbytes
++                           /* .get_alloc_size       = */ [](ggml_backend_buffer_type_t, const ggml_tensor *w) {
++                               return ggml_nbytes(w)+ggml::cpu::repack::qrox_dense::sign_bytes(w);
++                           },
+                            /* .get_alloc_size_n     = */ NULL,
+                            /* .is_host              = */ nullptr,
+                            },
 diff --git a/ggml/src/ggml-cpu/repack.h b/ggml/src/ggml-cpu/repack.h
 index fc6715c..bbdff63 100644
 --- a/ggml/src/ggml-cpu/repack.h

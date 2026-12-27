@@ -20,7 +20,7 @@ int main(int argc,char **argv) {
     constexpr int K=2048,V=248320;
     const auto prefix=std::getenv("QROX_GREEDY_HEAD");
     if(!prefix) return 2;
-    const int expected=512*(std::strcmp(prefix,"half")==0 ? nth : 32);
+    const int expected=!std::strcmp(prefix,"sign") ? 48*16*32 : 512*(std::strcmp(prefix,"half")==0 ? nth : 32);
     ggml_cpu_init();
     auto *ctx=ggml_init({size_t(600)<<20,nullptr,false});
     auto *w=ggml_new_tensor_2d(ctx,GGML_TYPE_Q8_0,K,V);

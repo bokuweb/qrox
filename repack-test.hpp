@@ -22,7 +22,7 @@ static ggml_backend_buffer_t install_pack(ggml_context *ctx,ggml_tensor *&w) {
         ggml_set_no_alloc(ctx,true);
         auto *p=ggml_dup_tensor(ctx,w);
         ggml_set_no_alloc(ctx,false);
-        auto buf=ggml_backend_buft_alloc_buffer(*list,ggml_nbytes(w)+128);
+        auto buf=ggml_backend_buft_alloc_buffer(*list,ggml_backend_buft_get_alloc_size(*list,p)+128);
         if(!buf || ggml_backend_tensor_alloc(buf,p,ggml_backend_buffer_get_base(buf))!=GGML_STATUS_SUCCESS || !p->extra)
             std::abort();
         ggml_backend_tensor_set(p,w->data,0,ggml_nbytes(w));

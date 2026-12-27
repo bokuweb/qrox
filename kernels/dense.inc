@@ -43,6 +43,15 @@ class qrox_dense final : public tensor_traits_base {
         }
     }
 public:
+    static size_t sign_bytes(const ggml_tensor *w) {
+        static const bool enabled=[] {
+            auto *mode=std::getenv("QROX_GREEDY_HEAD");
+            return mode && !std::strcmp(mode,"sign");
+        }();
+        return enabled && w->type==GGML_TYPE_Q8_0 && w->ne[0]==2048 &&
+               w->ne[1]==248320 && ggml_is_matrix(w) ?
+               w->ne[1]*(sizeof(qrox_sign::Bits)+sizeof(float)) : 0;
+    }
     static bool gather(const ggml_tensor *w,const int32_t *ids,int n,void *out) {
         if(!ids || !out || n<=0 || w->ne[1]%16 || w->ne[0]%64) return false;
         for(int i=0;i<n;++i) if(ids[i]<0 || ids[i]>=w->ne[1]) return false;
@@ -83,6 +92,21 @@ private:
 #endif
     int repack(ggml_tensor *w,const void *data,size_t bytes) override {
         GGML_ASSERT(bytes==ggml_nbytes(w));
+        if(sign_bytes(w)) {
+            auto *bits=(qrox_sign::Bits*)((char*)w->data+bytes);
+            auto *scale=(float*)(bits+w->ne[1]);
+            auto unpack=ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float;
+            for(int i=0;i<w->ne[1];++i) {
+                float x[2048],sum=0;
+                unpack((const block_q8_0*)data+64*i,x,2048);
+                bits[i]={};
+                for(int j=0;j<2048;++j) {
+                    sum+=std::abs(x[j]);
+                    if(x[j]>0) bits[i].b[j/64]|=uint64_t(1)<<(j%64);
+                }
+                scale[i]=sum/2048;
+            }
+        }
         if(compact(w)) return pack<2,8>(w,data);
         return paired() ? pack<2>(w,data) : pack<1>(w,data);
     }
@@ -728,6 +752,38 @@ private:
         if(!independent) ggml_barrier(params->threadpool);
         if(n==1 && nb==64 && rows==248320 && !std::strcmp(w->name,"output.weight")) {
             const char *mode=std::getenv("QROX_GREEDY_HEAD");
+            if(sign_bytes(w)) {
+                auto *bits=(const qrox_sign::Bits*)((const char*)w->data+ggml_nbytes(w));
+                auto *scale=(const float*)(bits+rows);
+                auto *out=(float*)op->data;
+                qrox_sign::Bits input[4]={};
+                qrox_sign::encode((const float*)x->data,input);
+                // 32 disjoint vocabulary groups, independent of thread count.
+                for(int g=ith;g<32;g+=nth) {
+                    constexpr int group=485,keep=48;
+                    float peaks[group];
+                    int order[group];
+                    for(int i=0;i<group;++i) {
+                        const int r=(g*group+i)*16;
+                        float peak=-INFINITY;
+                        for(int j=r;j<r+16;++j) {
+                            peak=std::max(peak,scale[j]*qrox_sign::dot(bits[j],input));
+                            out[j]=-INFINITY;
+                        }
+                        peaks[i]=peak;
+                        order[i]=i;
+                    }
+                    std::nth_element(order,order+keep,order+group,[&](int a,int b) {
+                        return peaks[a]==peaks[b] ? a<b : peaks[a]>peaks[b];
+                    });
+                    for(int j=0;j<keep;++j) {
+                        const int i=g*group+order[j];
+                        if(paired()) project<1>((const Tile<2>*)w->data+i*32,q,64,out+16*i,16);
+                        else project<1>((const Tile<1>*)w->data+i*64,q,64,out+16*i,16);
+                    }
+                }
+                return true;
+            }
             // Prefix in 32-channel blocks, aligned to both tile formats.
             const int prefix=!mode ? 0 :
                 !std::strcmp(mode,"half") ? 32 :
