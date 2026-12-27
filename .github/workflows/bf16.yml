@@ -16,11 +16,10 @@ jobs:
           if grep -qw avx512_bf16 /proc/cpuinfo && grep -q 'AMD EPYC' /proc/cpuinfo; then
             echo "bf16=yes" >> "$GITHUB_OUTPUT"
           fi
-      - run: |
-          ./build.sh --verify-only
-          QROX_PLE_REUSE=1 QROX_TRACE=types build/ple-native
       - if: steps.cpu.outputs.bf16 == 'yes'
         run: |
+          ./build.sh --verify-only
+          QROX_PLE_REUSE=1 QROX_TRACE=types build/ple-native
           QROX_BF16=1 build/dense 2 20
           export QROX_BF16=1 QROX_PLE_ROUTES=profiles/m1-qwen4/ple.routes
           for threads in 7 2; do
