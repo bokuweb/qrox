@@ -208,6 +208,23 @@ class qrox_traits final : public tensor_traits_base {
             }
             auto tile=[&](const auto *weights) {
                 const auto *p=weights+(e*rows+lo)/2*nb;
+#if QROX_VNNI
+                using P=std::remove_cv_t<std::remove_pointer_t<decltype(p)>>;
+                if constexpr(std::is_same_v<P,qrox::Pair> || std::is_same_v<P,qrox::Pair4>) {
+                    if(qrox::fold_enabled()) {
+                        switch(n) {
+                            case 1:return qrox::folded_rows<1>(p,nb,ys,outs,lo,hi);
+                            case 2:return qrox::folded_rows<2>(p,nb,ys,outs,lo,hi);
+                            case 3:return qrox::folded_rows<3>(p,nb,ys,outs,lo,hi);
+                            case 4:return qrox::folded_rows<4>(p,nb,ys,outs,lo,hi);
+                            case 5:return qrox::folded_rows<5>(p,nb,ys,outs,lo,hi);
+                            case 6:return qrox::folded_rows<6>(p,nb,ys,outs,lo,hi);
+                            case 7:return qrox::folded_rows<7>(p,nb,ys,outs,lo,hi);
+                            case 8:return qrox::folded_rows<8>(p,nb,ys,outs,lo,hi);
+                        }
+                    }
+                }
+#endif
                 for(int r=lo;r<hi;r+=2,p+=nb) {
                     switch(n) {
                         case 1:qrox::dot<1>(p,nb,ys,outs,r);break;

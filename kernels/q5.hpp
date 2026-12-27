@@ -101,7 +101,20 @@ inline __m128i bias_pair(__m512i mins,const block_q8_K &y) {
     auto partial=_mm256_hadd_epi32(pairs,pairs);
     return _mm_add_epi32(_mm256_castsi256_si128(partial),_mm256_extracti128_si256(partial,1));
 }
-template<int N,bool VectorBias,bool Factors=false,class P> inline void dot_pair(const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row) {
+// Q4_K and Q5_K share one minimum across two adjacent 16-value sums.
+// A group of 32 int8 values fits in int16, even at -128.
+inline __m128i fold_sums(const block_q8_K &y) {
+    const auto *b=(const __m128i*)y.bsums;
+    return _mm_hadd_epi16(_mm_loadu_si128(b),_mm_loadu_si128(b+1));
+}
+inline __m128i folded_bias(__m256i mins,__m128i sums) {
+    auto prod=_mm256_madd_epi16(mins,_mm256_broadcastsi128_si256(sums));
+    auto a=_mm256_castsi256_si128(prod), b=_mm256_extracti128_si256(prod,1);
+    auto pairs=_mm_add_epi32(_mm_unpacklo_epi32(a,b),_mm_unpackhi_epi32(a,b));
+    return _mm_add_epi32(pairs,_mm_srli_si128(pairs,8));
+}
+template<int N,bool VectorBias,bool Factors=false,bool Fold=false,class P> inline void dot_pair(
+        const P *p,int nb,const block_q8_K *const *ys,float *const *outs,int row,const __m128i *folded=nullptr) {
     __m512 sums[N];
     float bias[N][2]={};
     __m128 paired[N]={};
@@ -113,7 +126,11 @@ template<int N,bool VectorBias,bool Factors=false,class P> inline void dot_pair(
         const auto *m=p[i].meta;
         auto decoded=unpack_meta(m);
         auto scales=_mm512_cvtepu8_epi32(_mm256_castsi256_si128(_mm256_permute4x64_epi64(decoded,0xd8)));
-        auto mins=_mm512_cvtepu8_epi16(_mm256_unpackhi_epi8(decoded,decoded));
+        __m256i compact;
+        __m512i mins;
+        if constexpr(Fold)
+            compact=_mm256_cvtepu8_epi16(_mm256_castsi256_si128(_mm256_permute4x64_epi64(decoded,0xdd)));
+        else mins=_mm512_cvtepu8_epi16(_mm256_unpackhi_epi8(decoded,decoded));
         for (int j=0;j<4;++j) {
             const __m512i lo=_mm512_loadu_si512(p[i].low[j]);
             for (int half=0;half<2;++half) {
@@ -156,7 +173,9 @@ template<int N,bool VectorBias,bool Factors=false,class P> inline void dot_pair(
                 if constexpr(VectorBias) dm=_mm_mul_ps(min_pair,_mm_set1_ps(y.d));
             }
             sums[t]=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[t]),sums[t]);
-            auto corr=bias_pair(mins,y);
+            __m128i corr;
+            if constexpr(Fold) corr=folded_bias(compact,folded[i*N+t]);
+            else corr=bias_pair(mins,y);
             if constexpr(VectorBias) {
                 paired[t]=_mm_fnmadd_ps(dm,_mm_cvtepi32_ps(corr),paired[t]);
             } else {
@@ -177,6 +196,20 @@ template<int N,bool VectorBias,bool Factors=false,class P> inline void dot_pair(
     }
 }
 
+inline bool fold_enabled() {
+    static const bool enabled=[] {
+        const char *v=std::getenv("QROX_FOLD_SUMS");
+        return v && !std::strcmp(v,"1");
+    }();
+    return enabled;
+}
+template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8_K *const *ys,
+                                               float *const *outs,int lo,int hi) {
+    GGML_ASSERT(nb<=8);
+    __m128i folded[8*N];
+    for(int i=0;i<nb;++i) for(int t=0;t<N;++t) folded[i*N+t]=fold_sums(ys[t][i]);
+    for(int r=lo;r<hi;r+=2,p+=nb) dot_pair<N,true,true,true>(p,nb,ys,outs,r,folded);
+}
 inline bool vector_bias() {
     static const bool enabled=[] {
         const auto *s=std::getenv("QROX_VECTOR_BIAS");

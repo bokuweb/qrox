@@ -2,6 +2,10 @@ name: Compare packed Q4/Q5 or Q6 scale factors
 on:
   workflow_dispatch:
     inputs:
+      fold:
+        description: Compare Q4 and Q5 with precomputed activation sums
+        type: boolean
+        default: false
       q6:
         description: Measure packed Q6 instead of Q4 and Q5
         type: boolean
@@ -30,9 +34,16 @@ jobs:
           if [[ "${{ inputs.q6 }}" == true ]]; then
             export PROFILE_Q6=1 QROX_Q6=1 QROX_Q6_FACTORS=1 QROX_PAIR_FACTORS=0
           fi
+          if [[ "${{ inputs.fold }}" == true ]]; then
+            export QROX_FOLD_SUMS=1
+          fi
           build/packed
           build/verify
-          export QROX_COMPARE_FACTORS=1
+          if [[ "${{ inputs.fold }}" == true ]]; then
+            export QROX_COMPARE_FOLD=1
+          else
+            export QROX_COMPARE_FACTORS=1
+          fi
           if [[ "${{ inputs.replay }}" == true ]]; then
             PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes PROFILE_PREFILL=1 ./profile.sh 2 208
           else

@@ -32,6 +32,9 @@ template<int N,bool Q4=false> void test(int k) {
     auto dot=ggml_get_type_traits_cpu(type)->vec_dot;
     auto run=[&](bool packed) {
         if(packed) {
+#if QROX_VNNI
+            if(qrox::fold_enabled()) return qrox::folded_rows<N>(p.data(),nb,ys,outs,0,rows);
+#endif
             for(int r=0;r<rows;r+=2) qrox::dot<N>(&p[r/2*nb],nb,ys,outs,r);
         } else {
             for(int t=0;t<N;t++) for(int r=0;r<rows;r++)
@@ -153,6 +156,12 @@ int main() {
     ggml_cpu_init();
     check_groups<block_q5_K,qrox::Pair>(GGML_TYPE_Q5_K);
     extremes<qrox::Pair4>(); extremes<qrox::Pair>();
+#if QROX_VNNI
+    if(qrox::fold_enabled()) {
+        test<5,true>(2048);test<6,true>(2048);test<7,true>(2048);test<8,true>(2048);
+        for(int k:{512,2048}) {test<5>(k);test<6>(k);test<7>(k);test<8>(k);}
+    }
+#endif
     test<1,true>(2048);test<2,true>(2048);test<3,true>(2048);test<4,true>(2048);
     for(int k:{512,2048}) {test<1>(k);test<2>(k);test<3>(k);test<4>(k);}
 }
