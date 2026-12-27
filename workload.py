@@ -296,6 +296,8 @@ def measure(args, mode, jobs, log):
                         and env.get("QROX_Q8_PREFILL_DUAL")=="panel",
                     q8_verify_dual=bool(packed8) and env.get("QROX_Q8_VERIFY_DUAL")=="1"
                         and env.get("QROX_Q8_VERIFY_SPLIT")!="1",
+                    q8_verify_blocks=bool(packed8) and env.get("QROX_Q8_VERIFY_BLOCKS")=="1"
+                        and env.get("QROX_Q8_VERIFY_SPLIT")!="1" and env.get("QROX_Q8_VERIFY_DUAL")!="1",
                     q8_four=bool(packed8) and env.get("QROX_Q8_FOUR")=="1"
                         and env.get("QROX_SPLIT")!="1" and env.get("QROX_Q8_DUAL") not in ("1","small"),
                     q8_dual=env.get("QROX_Q8_DUAL","0") if packed8 and env.get("QROX_SPLIT")!="1" else "0",

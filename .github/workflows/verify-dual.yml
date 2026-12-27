@@ -1,6 +1,11 @@
 name: Q8 two-tile verification
 on:
   workflow_dispatch:
+    inputs:
+      kernel:
+        type: choice
+        options: [DUAL, BLOCKS]
+        default: DUAL
 permissions:
   contents: read
 jobs:
@@ -12,7 +17,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Measure verification widths
+        env:
+          KERNEL: ${{ inputs.kernel }}
         run: |
+          echo "Kernel=$KERNEL"
+          case "$KERNEL" in DUAL|BLOCKS) ;; *) exit 1 ;; esac
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
@@ -20,8 +29,8 @@ jobs:
           for pair in 0 1; do
             for contiguous in 0 1; do
               for flag in 0 1; do
-                QROX_DUMP_DENSE="$RUNNER_TEMP/out-$flag" QROX_Q8_VERIFY_DUAL=$flag \
-                  QROX_Q8_DUAL=$flag QROX_Q8_PAIR=$pair QROX_CONTIGUOUS=$contiguous \
+                env QROX_DUMP_DENSE="$RUNNER_TEMP/out-$flag" "QROX_Q8_VERIFY_${KERNEL}=$flag" \
+                  "QROX_Q8_${KERNEL/BLOCKS/FOUR}=$flag" QROX_Q8_PAIR=$pair QROX_CONTIGUOUS=$contiguous \
                   build/dense 7 1 >/dev/null
               done
               cmp "$RUNNER_TEMP/out-0" "$RUNNER_TEMP/out-1"
@@ -30,6 +39,6 @@ jobs:
           done
           export QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_VERIFY_WIDTHS=1 QROX_MTP_WIDTHS=1
           for flag in 0 1 1 0; do
-            echo "VerifyDual=$flag"
-            QROX_Q8_VERIFY_DUAL=$flag build/dense 2 9
+            echo "Verify${KERNEL}=$flag"
+            env "QROX_Q8_VERIFY_${KERNEL}=$flag" build/dense 2 9
           done

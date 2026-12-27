@@ -141,36 +141,43 @@ class qrox_dense final : public tensor_traits_base {
 #endif
     }
 #if QROX_VNNI
-    // Load four independent K blocks in address order and preserve FMA order.
-    template<int B> static void project_four(const Tile<B> *w,const Input *x,int nb,float *y) {
-        __m512 sum=_mm512_setzero_ps();
-        for(int i=0;i<nb;i+=4,w+=4/B) {
-            __m512i acc[4];
+    // Each K block owns N independent integer sums. Load weights once per
+    // block for all verification columns, then retire the FMAs in K order.
+    template<int K,int N,int B> static void project_blocks(const Tile<B> *w,const Input *x,int nb,float *y,int stride) {
+        static_assert(K%B==0);
+        __m512 sum[N];
+        for(int t=0;t<N;++t) sum[t]=_mm512_setzero_ps();
+        for(int i=0;i<nb;i+=K,w+=K/B) {
+            __m512i acc[K][N];
             #if defined(__clang__)
             #pragma clang loop unroll(full)
             #elif defined(__GNUC__)
             #pragma GCC unroll 4
             #endif
-            for(int k=0;k<4;++k) {
-                acc[k]=_mm512_set1_epi32(x[i+k].correction);
+            for(int k=0;k<K;++k) {
+                for(int t=0;t<N;++t) acc[k][t]=_mm512_set1_epi32(x[t*nb+i+k].correction);
                 #if defined(__clang__)
                 #pragma clang loop unroll(full)
                 #elif defined(__GNUC__)
                 #pragma GCC unroll 8
                 #endif
                 for(int j=0;j<8;++j) {
-                    auto weights=_mm512_loadu_si512(w[k/B].qs[k%B][j]);
-                    auto in=_mm512_set1_epi32(x[i+k].qs[j]);
-                    acc[k]=_mm512_dpbusd_epi32(acc[k],weights,in);
+                    const auto weights=_mm512_loadu_si512(w[k/B].qs[k%B][j]);
+                    for(int t=0;t<N;++t) {
+                        const auto in=_mm512_set1_epi32(x[t*nb+i+k].qs[j]);
+                        acc[k][t]=_mm512_dpbusd_epi32(acc[k][t],weights,in);
+                    }
                 }
             }
-            for(int k=0;k<4;++k) {
-                auto scale=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w[k/B].d[k%B]));
-                auto factor=_mm512_mul_ps(scale,_mm512_set1_ps(x[i+k].d));
-                sum=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[k]),sum);
+            for(int k=0;k<K;++k) {
+                const auto scale=_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)w[k/B].d[k%B]));
+                for(int t=0;t<N;++t) {
+                    const auto factor=_mm512_mul_ps(scale,_mm512_set1_ps(x[t*nb+i+k].d));
+                    sum[t]=_mm512_fmadd_ps(factor,_mm512_cvtepi32_ps(acc[k][t]),sum[t]);
+                }
             }
         }
-        _mm512_storeu_ps(y,sum);
+        for(int t=0;t<N;++t) _mm512_storeu_ps(y+t*stride,sum[t]);
     }
     // Share each input broadcast between two worker-owned tiles, and each
     // weight vector across all verification columns. Preserve block FMA order.
@@ -438,6 +445,12 @@ class qrox_dense final : public tensor_traits_base {
             const char *v=std::getenv("QROX_Q8_VERIFY_DUAL");
             return v && !std::strcmp(v,"1");
         }();
+        static const bool verify_blocks=[] {
+            const char *v=std::getenv("QROX_Q8_VERIFY_BLOCKS");
+            return v && !std::strcmp(v,"1");
+        }();
+        const bool two_blocks=verify_blocks && !verify_split && !verify_dual &&
+                              n>=2 && n<=5 && groups==1 && nb%2==0;
         static const bool four=[] {
             const char *v=std::getenv("QROX_Q8_FOUR");
             return v && !std::strcmp(v,"1");
@@ -475,11 +488,21 @@ class qrox_dense final : public tensor_traits_base {
             auto *in=q+col*nb;
             auto *out=(float*)op->data+col*rows+r*16;
             auto dispatch=[&](const auto *a) {
+#if QROX_VNNI
+                if(two_blocks) {
+                    switch(n) {
+                        case 2: return project_blocks<2,2>(a,in,nb,out,rows);
+                        case 3: return project_blocks<2,3>(a,in,nb,out,rows);
+                        case 4: return project_blocks<2,4>(a,in,nb,out,rows);
+                        case 5: return project_blocks<2,5>(a,in,nb,out,rows);
+                    }
+                }
+#endif
                 switch(std::min(width,n-col)) {
                     case 1:
 #if QROX_VNNI
                         if(four && !split && !dual && n==1 && nb%4==0) {
-                            project_four(a,in,nb,out);
+                            project_blocks<4,1>(a,in,nb,out,rows);
                             break;
                         }
 #endif
