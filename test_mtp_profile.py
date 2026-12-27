@@ -1,10 +1,25 @@
 import unittest
 from pathlib import Path
 
-from mtp_profile import cache_stats, confidence_bins, stage_times, account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
+from mtp_profile import native_projection_ms, cache_stats, confidence_bins, stage_times, account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
 
 
 class MtpProfileTest(unittest.TestCase):
+    def test_native_projection_uses_only_target_widths(self):
+        shape = "matrices=413 bytes=2401189888 max_abs=0"
+        lines = [f"NativeRows B=1 {shape} base_ms=11 rows_ms=9",
+                 f"Stream B=1 {shape} packed_ms=7",
+                 f"NativeRows B=1 {shape} base_ms=9 rows_ms=7"]
+        lines += [f"VerifyRows B={w} {shape} rows_ms={5*w}" for w in range(2, 6)]
+        samples = account_for_tail([([.8, .7], 1), ([], 0)], 5)
+        self.assertEqual(native_projection_ms(samples, lines),
+                         dict(base=40, native=32, packed=28, native_mtp=31))
+        for bad in (lines[:-1], lines*2, [lines[0].replace("max_abs=0", "max_abs=1")] + lines[1:]):
+            with self.assertRaises(ValueError):
+                native_projection_ms(samples, bad)
+        with self.assertRaises(ValueError):
+            native_projection_ms([([1]*5, 5)], lines)
+
     def test_confidence_excludes_unreachable_tokens_from_misses(self):
         bins = confidence_bins([([], 0), ([0.8, 0.8, 1], 1), ([1], 1), ([0, 0.8], 0)])
         self.assertEqual(bins[0], [0, 1, 0])

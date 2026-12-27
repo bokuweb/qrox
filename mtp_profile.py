@@ -96,6 +96,47 @@ def width_costs(lines):
     return costs
 
 
+def native_projection_ms(samples, lines):
+    """Weight one decode workflow by a serial trace. Exclude the prompt token."""
+    base, solo, packed, verify = [], [], [], {}
+    for line in lines:
+        if not line.startswith(("NativeRows ", "VerifyRows ", "Stream ")):
+            continue
+        fields = dict(pair.split("=") for pair in line.split() if "=" in pair)
+        if fields["matrices"] == "6":
+            continue  # thread-tail smoke test
+        if fields["matrices"] != "413" or fields["bytes"] != "2401189888":
+            raise ValueError("Expected the full Q8 sweep")
+        width = int(fields["B"])
+        def ms(key):
+            value = float(fields[key])
+            if not 0 < value < float("inf"):
+                raise ValueError("Invalid Q8 duration")
+            return value
+        if line.startswith("Stream "):
+            if width != 1:
+                raise ValueError("Expected packed single-token decode")
+            packed.append(ms("packed_ms"))
+        elif float(fields["max_abs"]) != 0:
+            raise ValueError("Native Q8 output changed")
+        elif line.startswith("NativeRows ") and width == 1:
+            base.append(ms("base_ms"))
+            solo.append(ms("rows_ms"))
+        elif line.startswith("VerifyRows ") and 2 <= width <= 5 and width not in verify:
+            verify[width] = ms("rows_ms")
+        else:
+            raise ValueError("Unexpected or duplicate Q8 width")
+    if len(base) != 2 or len(packed) != 1 or set(verify) != {2, 3, 4, 5}:
+        raise ValueError("Expected one decode workflow with two native controls")
+    verify[1] = sum(solo)/2
+    emitted = sum(1 + accepted for _, accepted in samples)
+    counts = Counter(1 + len(steps) for steps, _ in samples)
+    if not counts or not counts.keys() <= verify.keys():
+        raise ValueError("No matching native Q8 verification measurement")
+    return dict(base=emitted*sum(base)/2, native=emitted*verify[1], packed=emitted*packed[0],
+                native_mtp=sum(n*verify[w] for w, n in counts.items()))
+
+
 def projection_ratio(samples, costs, threshold):
     """Serial trace only. Count one target row plus the retained draft per round."""
     emitted = 0
@@ -207,6 +248,7 @@ def main():
     parser.add_argument("log", type=Path)
     parser.add_argument("--confidence", action="store_true", help="Bin offered tokens by confidence and prefix match")
     parser.add_argument("--timing", action="store_true", help="Serial QROX_MTP_TIMING and QROX_MTP_TRACE stage totals")
+    parser.add_argument("--native-sweep", type=Path, help="EPYC decode workflow results for a fixed single-sequence trace")
     parser.add_argument("--widths", type=Path, help="Q8 stream sweep for single-sequence traces")
     parser.add_argument("--q8-passes", action="store_true", help="Estimate logical Qwen4 target Q8 and draft output bytes for serial MTP")
     parser.add_argument("--generated", type=int, help="Fixed output length of one greedy request including the first token")
@@ -215,7 +257,7 @@ def main():
         samples = list(rounds(stream))
     if not samples:
         parser.error("No MTP rounds found")
-    if args.timing or args.widths or args.q8_passes or args.generated is not None:
+    if args.native_sweep or args.timing or args.widths or args.q8_passes or args.generated is not None:
         with args.log.open() as stream:
             if len({line.split()[1] for line in stream if line.startswith(("QROX_MTP_STEP ", "QROX_MTP_SKIP ", "QROX_MTP_DROP "))}) != 1:
                 parser.error("Use a single-sequence trace for projection costs")
@@ -224,6 +266,14 @@ def main():
             samples = account_for_tail(samples, args.generated)
         except ValueError as error:
             parser.error(str(error))
+    if args.native_sweep:
+        if args.generated is None:
+            parser.error("--native-sweep requires --generated to count the final token")
+        try:
+            totals = native_projection_ms(samples, args.native_sweep.read_text().splitlines())
+        except (KeyError, ValueError) as error:
+            parser.error(str(error))
+        print("target_q8_ms (fixed rounds, excludes drafting and experts)", totals)
     if args.confidence:
         print("confidence_min accepted first_miss after_miss")
         for i, counts in enumerate(confidence_bins(samples)):
