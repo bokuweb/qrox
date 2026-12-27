@@ -110,6 +110,8 @@ class Rankings(unittest.TestCase):
             env = kernel_options(args, mode)
             self.assertEqual((env["QROX_Q4"], env["QROX_IQ4"]), (four, four))
             self.assertEqual(env["QROX_IQ_OFFSET"], four)
+            self.assertEqual(env["QROX_IQ_PREBIAS"], four)
+            self.assertEqual(env["QROX_IQ_PAIR"], four)
             self.assertEqual(env["QROX_EXPERT_WIDTH"], "auto")
             self.assertEqual(env["QROX_Q8_PREFILL_DUAL"], "packed")
             for flag in ("PACK", "Q6", "Q6_FACTORS", "Q8", "CONTIGUOUS", "Q8_DECODE_BLOCKS",

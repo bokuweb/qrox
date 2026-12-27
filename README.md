@@ -1454,3 +1454,32 @@ python3 smoke_cases.py >build/synthetic.json
 python3 workload.py "$Q4_MODEL" build/synthetic.json --modes base epyc4 --out build/epyc4
 python3 workload.py "$Q6_MODEL" build/synthetic.json --modes base epyc6 --out build/epyc6
 ```
+
+### IQ4_XS の入力変換と 2 行単位の集計
+
+`epyc4` で AVX-512 VNNI の再配置済み IQ4_XS に適用。入力が 7 列以上でタイル経路を使わない場合、量子化直後の作業領域で符号ビットを一度だけ反転する（`QROX_IQ_PREBIAS=1`）。さらに 2 行分の FP16 スケール変換と出力の集計をまとめる（`QROX_IQ_PAIR=1`）。重みと作業領域のサイズは変わらない。6 列以下と `epyc6` ではどちらも適用しない。
+
+合成重み、2 スレッド、台帳の経路を再生。各行は同じマシン上の変更前後で IQ4_XS のみを比較した。CPU が違うため倍率は掛け合わせない。
+
+| 変更 | 128 列 | 512 列 | 変更前との最大絶対差 |
+|---|---:|---:|---:|
+| [符号変換を量子化直後に移動、EPYC 9V74](profiles/iqpre-52077595692.txt) | 1.116× | 1.127× | 0 |
+| [さらに 2 行ずつ集計、EPYC 9V45](profiles/iqpair-52077849482.txt) | 1.089× | 1.085× | 0 |
+
+標準 ggml と各設定の Expert 全体を比較した結果は以下。40 層分のテンソル数で加重した。1、6 列はランダム経路。両測定で最大絶対差は 0.0000152588 以下。512 列では 9V74 で低下し、9V45 でも Q4 はほぼ同速。実モデルの生成速度と長文 6 件の完了時間はこの測定に含まれない。
+
+| EPYC と設定 | 1 列 | 6 列 | 128 列 | 512 列 |
+|---|---:|---:|---:|---:|
+| 9V74 Q4 符号変換のみ追加 | 1.295× | 1.357× | 1.303× | 0.847× |
+| 9V74 Q6 対照 | 1.077× | 1.111× | 1.442× | 0.999× |
+| 9V45 Q4 両方追加 | 1.448× | 1.478× | 1.484× | 1.012× |
+| 9V45 Q6 対照 | 1.249× | 1.264× | 1.477× | 1.073× |
+
+```sh
+./build.sh --verify-only
+./profile-combined.sh 2 208
+for flag in QROX_COMPARE_PREBIAS QROX_COMPARE_IQ_PAIR; do
+  env "$flag=1" QROX_COMPARE_IQ=1 QROX_EXPERT_WIDTH=auto PROFILE_PREFILL=1 \
+    PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes ./profile.sh 2 208
+done
+```
