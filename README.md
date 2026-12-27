@@ -2380,3 +2380,56 @@ PLE と Q8 は起動時を除く 7 トークン以上のグラフで測った。
 各投影の計算列は 42.4% 減少。PLE は約 2.95 秒短縮したが、全体は 25.74 秒延びた。
 Q8 など他の演算時間の変動も大きく、全体の高速化は未確認。
 実モデル測定後に、同じプールで機能を無効化した際に表を参照しないよう修正し、上記の合成検査を行った。
+
+### 残差の変化から層を選び、入力と生成の両方で省く実験
+
+`QROX_BLOCK_PROFILE=1` は Qwen4 の第 0〜38 層で、PLE・Attention・FFN を含む
+ブロック全体の前後の残差を比較する。最後の層は出力位置を選択するため測定しない。
+`trace.py --block-change` は全トークンについて差の二乗和を入力の二乗和で割り、
+その平方根が小さい順に並べる。この値は層を省いたときの精度を保証しない。
+
+```bash
+python3 smoke_cases.py > build/synthetic.json
+common=("$model" build/synthetic.json --threads 6 --ctx 2048 --limit 128 --low-memory --modes qrox --runs 1)
+QROX_BLOCK_PROFILE=1 QROX_TRACE=types python3 workload.py "${common[@]}" --single-only --out build/blockcal
+sed '1,/^QROX_GRAPH_END/d' build/blockcal/qrox-0-1.log | python3 trace.py --block-change
+
+for layers in 27,30,32,35 none 30,32; do
+    opt=()
+    if [[ $layers != none ]]; then opt=(--skip-blocks "$layers"); fi
+    if [[ $layers != 30,32 ]]; then
+        QROX_TRACE=types python3 workload.py "${common[@]}" --single-only --trace-io --no-checkpoints \
+            "${opt[@]}" --out "build/solo-$layers"
+    fi
+    QROX_TRACE=types python3 workload.py "${common[@]}" --six-only --trace-io --no-checkpoints \
+        --ple-reuse --joint-six --prompt-shared 1 --qsa-all "${opt[@]}" --out "build/six-$layers"
+done
+python3 trace.py --io --skip-blocks 30,32 build/six-30,32/qrox-0-6.log
+```
+
+`--skip-blocks`（サーバーでは `QROX_SKIP_BLOCKS`）は近似実験専用で既定は無効。
+40 層のモデルで 1〜38 の指定層を省く。中間出力を要求された層は残す。
+実行中は同じ指定を使い、異なる設定の保存状態を読み込まない。
+workload.py は投機生成との併用を拒否し、順位付けから外す。
+
+M1 Pro、UD-Q4_K_M の単独生成で [182 トークンの計測](profiles/m1-qwen4/block-change.txt)
+から層を選んだ。速度測定は残差の診断を切り、演算と I/O の記録を有効にして各 1 回。
+[集計](profiles/m1-qwen4/block-skip.jsonl) の単独生成は入力 55、出力 128 トークン。
+4 層を省くと生成 1 ステップの Q8 演算は 413 → 371、Expert 演算は 120 → 108 に減ったが、
+速度は 12.33 → 11.04 tok/s となり、出力トークン列も変わった。
+
+6 件は別の合成台帳で計 5041 入力トークン。全条件が近似設定の `--prompt-shared 1` を使う。
+B7+ は起動グラフを除いた 7 トークン以上のグラフの演算時間で、同期の待ち時間を含む。
+
+| 省いた層 | ubatch | 完了 秒 | B7+ 秒 | 出力トークン | 抽出正解 | 全層 512 と全文一致 |
+|---|---:|---:|---:|---:|---:|---:|
+| 27,30,32,35 | 512 | 88.97 | 73.55 | 296 | 20/30 | 0/6 |
+| なし | 512 | 88.57 | 76.07 | 297 | 30/30 | 6/6 |
+| 30,32 | 512 | 85.48 | 72.12 | 311 | 20/30 | 3/6 |
+| なし | 1024 | 92.19 | 76.45 | 311 | 25/30 | 5/6 |
+
+最終行は上の全層 6 件のコマンドに `--ubatch 1024` を追加して別の出力先で実行。
+B7+ のグラフ数は 12 から 7 に減ったが、Expert の合計は 26.32 秒から 27.83 秒に増えた。
+共有する Expert の候補がバッチ内の入力に依存するので、バッチ幅変更後の出力一致は保証されない。
+各条件 1 回で、ストレージからの読み込みも発生している。今回の結果からは層の省略も
+バッチ拡大も採用しない。未改変の llama.cpp との比較や EPYC での計測はこの表に含まない。

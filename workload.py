@@ -36,6 +36,13 @@ def ffn_layers(value):
     return ",".join(sorted(items, key=int))
 
 
+def skip_blocks(value):
+    layers = ffn_layers(value)
+    if "0" in layers.split(","):
+        raise argparse.ArgumentTypeError("keep the first and last blocks")
+    return layers
+
+
 def mtp_head_mode(spec, env):
     if "draft-mtp" not in spec:
         return None
@@ -170,6 +177,7 @@ def kernel_options(args, mode):
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
     bf16 = mode != "base" and getattr(args, "bf16", False)
     return dict(QROX_DECODE_MASS=str(100 if mode == "base" else getattr(args, "decode_mass", 100)),
+                QROX_SKIP_BLOCKS="" if mode == "base" else (getattr(args, "skip_blocks", None) or ""),
                 QROX_PROMPT_SKIP_FFN="" if mode == "base" else (getattr(args, "prompt_skip_ffn", None) or ""),
                 QROX_PROMPT_HISTORY=str(0 if mode == "base" else getattr(args, "prompt_history", 0)),
                 QROX_PROMPT_SHARED=str(0 if mode == "base" else getattr(args, "prompt_shared", 0)),
@@ -424,6 +432,7 @@ def measure(args, mode, jobs, log):
                     prompt_shared=int(env["QROX_PROMPT_SHARED"]),
                     decode_plan=env["QROX_DECODE_PLAN"],
                     prompt_plan=env["QROX_PROMPT_PLAN"],
+                    skip_blocks=env["QROX_SKIP_BLOCKS"],
                     prompt_skip_ffn=env["QROX_PROMPT_SKIP_FFN"],
                     decode_mass=int(env["QROX_DECODE_MASS"]), prompt_experts=int(env["QROX_PROMPT_EXPERTS"]),
                     mode=mode, copy_replay=env["QROX_COPY_REPLAY"]=="1", parallel=len(jobs), seconds=elapsed, peak_rss_kib=peak_rss_kib(server.pid),
@@ -637,6 +646,9 @@ def select(results):
             if any(r.get("decode_plan") or r.get("decode_mass", 100) < 100 for r in rows):
                 print(f"{mode} uses approximate decode routing. Excluded from ranking.")
                 del grouped[mode]
+            elif any(r.get("skip_blocks") for r in rows):
+                print(f"{mode} skips whole model blocks. Excluded from ranking.")
+                del grouped[mode]
             elif any(r.get("prompt_skip_ffn") for r in rows):
                 print(f"{mode} skips prompt FFN layers. Excluded from ranking.")
                 del grouped[mode]
@@ -714,6 +726,8 @@ def main():
                    help="Approximate one-token decode with a 40-digit per-layer expert budget")
     p.add_argument("--decode-mass", type=int, choices=(70, 80, 90, 95, 100), default=100,
                    help="Retain this percentage of top-eight Qwen4 router mass during decode (approximate)")
+    p.add_argument("--skip-blocks", type=skip_blocks,
+                   help="Approximate Qwen4 only: omit fixed blocks 1..38 throughout prefill and generation")
     p.add_argument("--prompt-skip-ffn", type=ffn_layers, default=None,
                    help="Approximate Qwen4 prefill by skipping FFNs in comma-separated layers 0..38")
     routing = p.add_mutually_exclusive_group()
@@ -747,6 +761,8 @@ def main():
     p.add_argument("--mtp-prefix", type=float,
                    help="Stop extending a draft below this cumulative probability")
     args = p.parse_args()
+    if args.skip_blocks and any(drafting(m)[0] for m in args.modes):
+        p.error("--skip-blocks requires non-speculative modes")
     if args.decode_plan and (not args.single_only or args.decode_mass != 100 or any(drafting(m)[0] for m in args.modes)):
         p.error("--decode-plan requires non-speculative --single-only with --decode-mass 100")
     if args.decode_mass < 100 and any(drafting(m)[0] for m in args.modes):

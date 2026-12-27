@@ -89,7 +89,7 @@ def qsa_profile(lines):
     return phases
 
 
-def dense_counts(graph):
+def dense_counts(graph, linear=30, depth=40):
     """Validate Qwen4 linear projections using the remaining Q8 attention output for batch width."""
     counts = Counter()
     for key, n, _ in graph:
@@ -100,10 +100,10 @@ def dense_counts(graph):
         if not fused:
             continue
         widths = [key[len("Q8_OUT_PROJ_"):] for key in counts if key.startswith("Q8_OUT_PROJ_")]
-        if len(widths) != 1 or fused != 30 or out not in (0, 30):
+        if len(widths) != 1 or fused != linear or out not in (0, linear):
             raise ValueError("Invalid selective Qwen4 projection counts")
         width = widths[0]
-        if counts["Q8_OUT_PROJ_" + width] + out != 40 or counts["Q8_QKV_GATE_" + width]:
+        if counts["Q8_OUT_PROJ_" + width] + out != depth or counts["Q8_QKV_GATE_" + width]:
             raise ValueError("Mixed or incomplete linear projection trace")
         # Only normalize counts used for shape validation. Timings retain the raw dtype keys.
         counts["Q8_QKV_GATE_" + width] += fused
@@ -111,7 +111,11 @@ def dense_counts(graph):
     return counts
 
 
-def io_profile(lines):
+def io_profile(lines, skip_blocks=""):
+    skipped = set(skip_blocks.split(",")) if skip_blocks else set()
+    if not skipped <= {str(i) for i in range(1,39)} or (skipped and len(skipped)!=len(skip_blocks.split(","))):
+        raise ValueError("expected distinct skipped blocks 1..38")
+    linear = 30 - sum(int(i)%4 != 3 for i in skipped)
     lines = list(lines)
     graphs = split_graphs(lines)
     units = None
@@ -144,8 +148,14 @@ def io_profile(lines):
                 raise ValueError("Missing I/O record")
             active = False
             graph = graphs[len(rows)]
-            n = dense_counts(graph)["Q8_QKV_GATE_B7_PLUS"]
-            if n not in (0, 30):
+            counts = dense_counts(graph, linear, 40 - len(skipped))
+            n = counts["Q8_QKV_GATE_B7_PLUS"]
+            if skipped:
+                outputs = [key[len("Q8_OUT_PROJ_"):] for key in counts if key.startswith("Q8_OUT_PROJ_")]
+                if (len(outputs) != 1 or counts["Q8_OUT_PROJ_"+outputs[0]] != 40-len(skipped)
+                        or counts["Q8_QKV_GATE_"+outputs[0]] != linear):
+                    raise ValueError("projection counts do not match skipped blocks")
+            if n not in (0, linear):
                 raise ValueError("Incomplete Qwen4 prompt graph")
             rows.append((len(rows), "B7+" if n else "other", sum(t for _, _, t in graph), *sample, *(advice or (0, 0))))
     if not rows or len(rows) != len(graphs):
@@ -280,18 +290,21 @@ def prompt_costs(lines):
         yield key, us, us/total, total/(total - us/2), total/(total-us) if total > us else math.inf
 
 
-def ffn_changes(lines):
+def ffn_changes(lines, blocks=False):
+    marker = "QROX_BLOCK_CHANGE " if blocks else "QROX_FFN_CHANGE "
     tokens, delta, energy = Counter(), Counter(), Counter()
     for line in lines:
-        if not line.startswith("QROX_FFN_CHANGE "):
+        if not line.startswith(marker):
             continue
         _, layer, nt, d, e = line.split()
         i = int(layer)
+        if int(nt) <= 0:
+            raise ValueError("nonpositive token count")
         tokens[i] += int(nt)
         delta[i] += float(d)
         energy[i] += float(e)
     if set(tokens) != set(range(39)) or len(set(tokens.values())) != 1:
-        raise ValueError("need a complete QROX_FFN_PROFILE=1 run with no skipped layers")
+        raise ValueError("need a complete " + ("QROX_BLOCK_PROFILE" if blocks else "QROX_FFN_PROFILE") + "=1 run with no skipped layers")
     if any(not math.isfinite(x) or x <= 0 for x in energy.values()) or any(
             not math.isfinite(x) or x < 0 for x in delta.values()):
         raise ValueError("invalid residual energy")
@@ -311,6 +324,7 @@ def ffn_plan(lines, aggressive=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*")
+    parser.add_argument("--skip-blocks", default="", help="match workload.py --skip-blocks for --io")
     phase = parser.add_mutually_exclusive_group()
     phase.add_argument("--qsa", action="store_true", help="profile Qwen4 BF16 QSA phases with TOP_K")
     phase.add_argument("--q8-reuse", action="store_true", help="summarize native --reuse-q8 matrix columns and MACs")
@@ -319,11 +333,14 @@ if __name__ == "__main__":
     phase.add_argument("--io", action="store_true", help="per-graph process I/O counters and traced operation time")
     phase.add_argument("--six-launch", action="store_true", help="time between the first and last slot launch")
     phase.add_argument("--ffn-plan", choices=("balanced", "aggressive"), help="derive an experimental 40-layer --prompt-plan from FFN profiling")
+    phase.add_argument("--block-change", action="store_true", help="rank whole blocks by relative residual change")
     phase.add_argument("--ffn-change", action="store_true", help="rank prompt layers by relative FFN residual change")
     phase.add_argument("--prompt-batches", action="store_true",
                        help="Qwen4 batches above six tokens, including mixed prefill and decode")
     phase.add_argument("--decode-steps", type=int, help="single Qwen4 request, generated tokens minus one")
     args = parser.parse_args()
+    if args.skip_blocks and not args.io:
+        parser.error("--skip-blocks requires --io")
     with fileinput.input(files=args.files or ["-"]) as lines:
         if args.qsa:
             try:
@@ -367,7 +384,7 @@ if __name__ == "__main__":
             if len(args.files) > 1:
                 parser.error("use one log per I/O analysis")
             try:
-                units, rows = io_profile(lines)
+                units, rows = io_profile(lines, args.skip_blocks)
             except ValueError as e:
                 parser.error(str(e))
             print("graph batch op_us", *units, "advised failed")
@@ -387,9 +404,9 @@ if __name__ == "__main__":
                 print(ffn_plan(lines, args.ffn_plan == "aggressive"))
             except ValueError as e:
                 parser.error(str(e))
-        elif args.ffn_change:
+        elif args.ffn_change or args.block_change:
             try:
-                changes = ffn_changes(lines)
+                changes = ffn_changes(lines, args.block_change)
             except ValueError as e:
                 parser.error(str(e))
             print("layer tokens relative_l2")

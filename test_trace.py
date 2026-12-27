@@ -60,6 +60,15 @@ class TraceTests(unittest.TestCase):
         linux.insert(1, "QROX_IO majflt inblock 1 2")
         self.assertEqual(io_profile(iter(mac)), (("pageins", "bytes"), [(0, "B7+", 22, 3, 8192, 0, 0)]))
         self.assertEqual(io_profile(linux * 2)[1][-1], (1, "other", 22, 1, 2, 0, 0))
+        reduced = [s.replace(" 30 5", " 28 5").replace(" 40 6"," 36 6") for s in mac]
+        self.assertEqual(io_profile(reduced, "27,30,32,35")[1][0][1], "B7+")
+        compressed = [s.replace("Q8_QKV_GATE_B7_PLUS", "MM_q4_0_2048x12288")
+                      .replace(" 36 6", " 8 6") for s in reduced]
+        compressed.insert(-1, "QROX_OP MM_q4_0_4096x2048 28 3")
+        self.assertEqual(io_profile(compressed, "27,30,32,35")[1][0][1], "B7+")
+        for wrong in ("", "1,2", "27,28,29,30", "1,1", "0", "39"):
+            with self.assertRaises(ValueError):
+                io_profile(reduced, wrong)
         advised = mac[:1] + ["QROX_READAHEAD 119 3"] + mac[1:]
         self.assertEqual(io_profile(advised + mac)[1][0][-2:], (119, 3))
         for bad in ([], graph(), mac + linux, mac[:1] + ["QROX_READAHEAD 1 2"] + mac[1:], mac[:-1], mac + [mac[1]], mac[:2] + mac[1:],
@@ -82,6 +91,14 @@ class TraceTests(unittest.TestCase):
         for bad in (lines[:-1], [line.replace(" 32 ", " 0 ") for line in lines]):
             with self.assertRaises(ValueError):
                 ffn_plan(bad)
+
+    def test_block_energy(self):
+        lines = [f"QROX_BLOCK_CHANGE {i} 32 {39-i} 4" for i in range(39)]
+        self.assertEqual(ffn_changes(lines + ["QROX_FFN_CHANGE 38 1 3 4"], True)[0], (.5, 38, 32))
+        with self.assertRaises(ValueError):
+            ffn_changes(lines[1:], True)
+        with self.assertRaises(ValueError):
+            ffn_changes(lines)
 
     def test_ffn_energy(self):
         lines = [f"QROX_FFN_CHANGE {i} 32 {39-i} 4" for i in range(39)]

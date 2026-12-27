@@ -1497,7 +1497,7 @@ index 8a27c7a..52cadfb 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 3a653fe..437c664 100644
+index 3a653fe..ec3acb9 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1,4 +1,6 @@
@@ -1507,7 +1507,7 @@ index 3a653fe..437c664 100644
  #include "llama-impl.h"
  #include "llama-memory-hybrid-idx.h"
  #include "llama-memory-recurrent.h"
-@@ -6,6 +8,28 @@
+@@ -6,6 +8,29 @@
  #include <algorithm>
  #include <cinttypes>
  #include <cstring>
@@ -1530,13 +1530,39 @@ index 3a653fe..437c664 100644
 +        delta += d*d;
 +        energy += double(b[i])*b[i];
 +    }
-+    fprintf(stderr, "QROX_FFN_CHANGE %d %lld %.10g %.10g\n", int(intptr_t(layer)),
++    const int id = int(intptr_t(layer));
++    fprintf(stderr, "%s %d %lld %.10g %.10g\n", id < 0 ? "QROX_BLOCK_CHANGE" : "QROX_FFN_CHANGE", id < 0 ? -id-1 : id,
 +            (long long) after->ne[2], delta, energy);
 +}
  
  // bad metadata must be catchable: GGML_ASSERT aborts the whole process
  static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -595,19 +619,38 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -548,9 +573,24 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
+     ggml_build_forward_expand(gf, res_hc);
+ 
++    // Fixed across all graphs: a skipped layer must never read a partial state.
++    static const std::string skip_blocks = [] {
++        const char * v = std::getenv("QROX_SKIP_BLOCKS");
++        return v ? "," + std::string(v) + "," : std::string();
++    }();
++    static const bool profile_blocks = [] {
++        const char * v = std::getenv("QROX_BLOCK_PROFILE");
++        return v && !std::strcmp(v, "1");
++    }();
+     for (int il = 0; il < n_layer; ++il) {
+         const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+ 
++        ggml_tensor * block_input = res_hc;
++        if (n_layer == 40 && il > 0 && il < 39 && !tap_layer_inp && !skip_blocks.empty() &&
++                skip_blocks.find("," + std::to_string(il) + ",") != std::string::npos) {
++            continue;
++        }
++
+         if (tap_layer_inp && !cparams.embeddings_layer_inp_attn) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+@@ -595,21 +635,43 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
  
          res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
  
@@ -1587,8 +1613,13 @@ index 3a653fe..437c664 100644
 +        }
  
          res_hc = build_cvec(res_hc, il);
++        if (profile_blocks && n_layer == 40 && il < 39) {
++            res_hc = ggml_map_custom2_inplace(ctx0, res_hc, block_input, qrox_ffn_change, 1, (void *) intptr_t(-il-1));
++        }
          cb(res_hc, "l_last", il);
-@@ -638,6 +681,120 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     }
+ 
+@@ -638,6 +700,120 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
      res->t_logits = cur;
  }
  
@@ -1709,7 +1740,7 @@ index 3a653fe..437c664 100644
  llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      graph(params, no_build{}) {
      GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
-@@ -688,7 +845,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -688,7 +864,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      }
  
      ggml_tensor * inp_pos     = build_inp_pos();
@@ -1721,7 +1752,7 @@ index 3a653fe..437c664 100644
  
      ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
      h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
-@@ -707,6 +867,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -707,6 +886,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
      ggml_tensor * cur    = attn_mix.cur;
      cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
@@ -1737,7 +1768,7 @@ index 3a653fe..437c664 100644
      res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
  
      hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
-@@ -728,7 +897,49 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -728,7 +916,49 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
  
@@ -1788,7 +1819,7 @@ index 3a653fe..437c664 100644
      cb(cur, "result_output", -1);
      res->t_logits = cur;
  }
-@@ -1128,16 +1339,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1128,16 +1358,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
      const int64_t kpool   = inp_kpool->kpool;
      const int64_t n_pool  = pooled->ne[2];
  
@@ -1829,7 +1860,7 @@ index 3a653fe..437c664 100644
      cb(score, "indexer_score", il);
  
      const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-@@ -1378,6 +1603,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1378,6 +1622,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      cb(Kcur, "Kcur", il);
      cb(Vcur, "Vcur", il);
  
@@ -1859,7 +1890,7 @@ index 3a653fe..437c664 100644
      const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
  
      if (inp == nullptr) {
-@@ -1567,6 +1815,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1567,6 +1834,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
          return cur;
      }
  
@@ -1897,7 +1928,7 @@ index 3a653fe..437c664 100644
      ggml_tensor * moe_out =
          build_moe_ffn(cur,
              model.layers[il].ffn_gate_inp,
-@@ -1574,7 +1853,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1574,7 +1872,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
              model.layers[il].ffn_gate_exps,
              model.layers[il].ffn_down_exps,
              nullptr,

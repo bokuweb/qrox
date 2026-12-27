@@ -157,6 +157,21 @@ class Rankings(unittest.TestCase):
             workload.main()
         self.assertIn("non-speculative", err.getvalue())
 
+    def test_skip_blocks(self):
+        for v in ("", "0", "0,1", "39", "-1", "1,", "01", "1,2,1"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                workload.skip_blocks(v)
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, skip_blocks=None)
+        self.assertEqual(kernel_options(args, "qrox")["QROX_SKIP_BLOCKS"], "")
+        args.skip_blocks = workload.skip_blocks("38,10,2")
+        self.assertEqual(kernel_options(args, "qrox")["QROX_SKIP_BLOCKS"], "2,10,38")
+        self.assertEqual(kernel_options(args, "base")["QROX_SKIP_BLOCKS"], "")
+        for regular, fast in ((long("base", 15), long("qrox", 9)),
+                              (single("base",5), single("qrox",10))):
+            result = report([regular, dict(fast, skip_blocks="1,2")])
+            self.assertIn("best=base", result)
+            self.assertIn("skips whole model blocks", result)
+
     def test_prompt_skip_ffn(self):
         for v in ("", "0,0", "39", "-1", "1,", "01", "3 4", "1,2,1"):
             with self.assertRaises(argparse.ArgumentTypeError):
