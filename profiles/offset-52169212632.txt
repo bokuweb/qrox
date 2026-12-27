@@ -1,0 +1,14 @@
+https://github.com/bokuweb/qrox/actions/runs/52169212632
+2cd6870 native Q8_0, small 7 threads, full 2 threads
+Model name:                              AMD EPYC 9V45 96-Core Processor
+NativeRows B=1 matrices=6 bytes=15771648 runs=1 max_abs=0 base_ms=48.000 rows_ms=36.001 1.333x
+Offset=0
+NativeRows B=1 matrices=413 bytes=2401189888 runs=12 max_abs=0 base_ms=62.830 rows_ms=53.067 1.184x
+Offset=1
+NativeRows B=1 matrices=413 bytes=2401189888 runs=12 max_abs=0 base_ms=61.737 rows_ms=53.890 1.146x
+Offset=1
+NativeRows B=1 matrices=413 bytes=2401189888 runs=12 max_abs=0 base_ms=61.465 rows_ms=52.036 1.181x
+Offset=0
+NativeRows B=1 matrices=413 bytes=2401189888 runs=12 max_abs=0 base_ms=61.445 rows_ms=51.509 1.193x
+203692:	62 f2 65 48 50 c8    	vpdpbusd %zmm0,%zmm3,%zmm1
+20375e:	62 f2 75 48 50 80 c0 	vpdpbusd -0x4040(%rax),%zmm1,%zmm0
