@@ -1938,3 +1938,28 @@ QROX_Q8=test-output QROX_GREEDY_HEAD=half build/head 4 128 "$shard" "$offset" "$
 `offset` は GGUF 内の output.weight の絶対バイト位置。
 `inputs` は出力層の直前の float32 を 2048 要素ずつ並べたローカルファイル。
 入力に由来するため公開しない。詳細は [実験記録](profiles/m1-qwen4/greedy-head.md) を参照。
+
+### MTP の候補を生成位置ごとに調べる
+
+`--mtp-survey` は単独の貪欲生成で、各位置から最大4候補を計算し、本体へ渡す前に破棄する。これにより通常の投機実行で飛ばす位置も記録できる。調査時の tok/s は速度比較に使わない。ログには生のトークン ID が含まれる。
+
+```sh
+QROX_VERIFY_DOT=1 QROX_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1 QROX_MTP_VOCAB=ctxja \
+python3 workload.py "$model" profiles/m1-qwen4/code.json --threads 4 --ctx 1024 \
+  --single-only --low-memory --modes mtp4 --mtp-kv-only --mtp-survey --runs 1 \
+  --out build/survey-code
+```
+
+`results.jsonl` の `survey.policies` は閾値ごとのシミュレーション。各位置で候補が先頭から連続して当たった長さに本体の1トークンを加えて進む。幅1〜5の回数が `widths`、採用されなかった分も含めた候補の計算回数が `attempts`。候補が位置だけで決まると仮定し、検証時の数値差やキャッシュ状態による変動は含めていない。`ideal_rounds` は正解を先に知っていて、次の位置でより長く一致するなら途中で打ち切ることも許した場合の最少呼び出し回数。生成末尾から動的計画法で求める。
+
+[UD-Q4_K_M の実測候補と再生結果](profiles/m1-qwen4/survey.jsonl) は M1 Pro、4スレッド、ctxja で各128トークン。3件とも通常生成と ID 列の SHA-256 が一致。先頭1トークンは入力処理から得る。旧設定と試行設定は順に初回下限・2回目以降の下限・累積確率で 0.8/0.95/0.95 と 0.7/0.98/0.98。
+
+| 入力 | 通常呼び出し | 旧設定 | 試行設定 | 理想値 | 候補計算回数の変化 |
+|---|---:|---:|---:|---:|---:|
+| CPU の解説 | 127 | 74 | 72 | 64 | 126 → 116 |
+| インデックスの解説 | 127 | 74 | 73 | 61 | 126 → 113 |
+| コード | 127 | 70 | 72 | 61 | 137 → 130 |
+
+`synthetic_q8_ms` は幅ごとの回数に [EPYC 9V45 の2スレッド合成計測](profiles/gather-52082701376.txt) の gather4 の packed_ms 2回分の平均を掛けた合計。本体 Q8_0 部分のみ。実際の c7a.8xlarge の生成速度は未測定。コード生成では本体呼び出しが増えるため、試行設定を標準化していない。
+
+コード生成を実際に同じ順で各1回実行し、候補計算 137 → 130、提出 89 → 85、採用 57 → 55 を確認。両方とも128トークンのハッシュが通常生成と一致。生成は 4.74 → 4.39 tok/s だった。計測直後のシステム全体のスワップ使用量は約17 GiB で、速度差の再現性は未確認。再現時は上のコマンドから `--mtp-survey` を外し、環境変数に `QROX_MTP_KEEP_FIRST=1 QROX_MTP_TIMING=1` を追加して `--mtp-min`、`--mtp-later-min`、`--mtp-prefix` を上表の設定に合わせる。試行ごとに `--out` は新しいディレクトリを使う。

@@ -189,15 +189,20 @@ def measure(args, mode, jobs, log):
     if spec:
         cmd += ["--spec-type", ",".join(spec), *options]
     mtp_min = args.mtp_min if args.mtp_min is not None else (0.8 if mode in EPYC_MTP else 0.0)
-    if "draft-mtp" in spec and mtp_min:
+    if "draft-mtp" in spec and (mtp_min or args.mtp_min is not None):
         cmd += ["--spec-draft-p-min", str(mtp_min)]
     inherited = os.environ
     if mode in EPYC_MODES:
         inherited = {k: v for k, v in inherited.items() if not k.startswith("QROX_")}
     env = dict(inherited, **kernel_options(args, mode))
+    env.pop("QROX_MTP_SURVEY", None)
     if "draft-mtp" in spec:
         if args.mtp_later_min is not None:
             env["QROX_MTP_LATER_MIN"] = str(args.mtp_later_min)
+        if getattr(args, "mtp_survey", False):
+            env.update(QROX_MTP_SURVEY="1", QROX_MTP_CALIBRATE="1")
+            for name in ("BACKOFF", "CONTINUE", "PREFIX", "LATER_MIN"):
+                env.pop("QROX_MTP_" + name, None)
         if args.mtp_calibrate:
             env.update(QROX_MTP_CALIBRATE="1", QROX_MTP_TRACE="1")
         if args.mtp_kv_only:
@@ -327,7 +332,10 @@ def measure(args, mode, jobs, log):
             elapsed = time.monotonic()-start
         draft = sum(r.get("draft_n",0) for r in rows)
         accepted = sum(r.get("draft_n_accepted",0) for r in rows)
-        if "draft-mtp" in spec and not draft:
+        if "draft-mtp" in spec and "QROX_MTP_SURVEY" in env:
+            if draft:
+                raise RuntimeError("Survey unexpectedly submitted proposals")
+        elif "draft-mtp" in spec and not draft:
             raise RuntimeError("No draft tokens reported")
         generated = sum(r["predicted_n"] for r in rows)
         longest = max(rows, key=lambda r:r["completed_ms"])
@@ -577,6 +585,8 @@ def main():
     p.add_argument("--out", type=Path, default=Path("build/workload"))
     p.add_argument("--mtp-later-min", type=float,
                    help="Additional probability floor for second and later greedy MTP tokens")
+    p.add_argument("--mtp-survey", action="store_true",
+                   help="Profile all mtp4 positions without submitting drafts. Logs contain token IDs")
     p.add_argument("--mtp-calibrate", action="store_true",
                    help="Log raw candidate IDs locally and summarize greedy MTP hits by confidence")
     p.add_argument("--mtp-min", type=float, default=None,
@@ -586,6 +596,11 @@ def main():
     p.add_argument("--mtp-prefix", type=float,
                    help="Stop extending a draft below this cumulative probability")
     args = p.parse_args()
+    if args.mtp_survey:
+        if (not args.single_only or args.modes != ["mtp4"] or args.mtp_calibrate
+                or any(x is not None for x in (args.mtp_min, args.mtp_later_min, args.mtp_prefix))):
+            p.error("--mtp-survey requires --single-only --modes mtp4 without calibration or cutoffs")
+        args.mtp_min = 0.0
     if args.mtp_later_min is not None and not 0 < args.mtp_later_min <= 1:
         p.error("--mtp-later-min must be in (0,1]")
     if args.mtp_calibrate and (not args.single_only or any(
@@ -656,6 +671,10 @@ def main():
                         row.update(retrieved_docs=retrieved, lookup_seconds=lookup_seconds)
                         row["seconds"] += lookup_seconds
                         row["end_to_end_tps"] = row["output_tokens"] / row["seconds"]
+                    if args.mtp_survey:
+                        from mtp_survey import summary
+                        with Path(log.name).open(errors="replace") as trace:
+                            row["survey"] = summary(trace, row["input_tokens"], row["timings"][0]["_ids"])
                     if args.mtp_calibrate and mode != "base":
                         from mtp_calibration import calibration
                         with Path(log.name).open(errors="replace") as trace:
@@ -665,8 +684,8 @@ def main():
                         scores = compare_scores(row, scores)
                     results.append(row)
                     print(json.dumps(dict(row,run=i)),file=out,flush=True)
-                    print({k:v for k,v in row.items() if k not in ("timings","command")}, flush=True)
-    if not args.probe_scores:
+                    print({k:v for k,v in row.items() if k not in ("timings","command","survey")}, flush=True)
+    if not args.probe_scores and not args.mtp_survey:
         select(results)
 
 
