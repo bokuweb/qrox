@@ -12,9 +12,10 @@ export QROX_PAIR_FACTORS=1 QROX_Q6_FACTORS=1 QROX_EXPERT_WIDTH=auto
 export QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1 QROX_PAIR_LOOK=1 QROX_GROUP_BIAS=1
 export PROFILE_Q6=1 PROFILE_PREFILL=1 PROFILE_ALL_BATCHES=1
 export PROFILE_ROUTES=profiles/m1-qwen4/ledger.routes
-if [[ ${3:-} == tile6 || ${3:-} == vnni6 ]]; then
-    if [[ $3 == vnni6 ]]; then export QROX_TILE_VNNI=1 QROX_COMPARE_VNNI=1; fi
+if [[ ${3:-} == tile6 || ${3:-} == single6 || ${3:-} == vnni6 ]]; then
     export QROX_EXPERT_WIDTH=wide QROX_TILE_PAIR6=1
+    if [[ $3 != tile6 ]]; then export QROX_TILE_VNNI=1 QROX_COMPARE_VNNI=1; fi
+    if [[ $3 == single6 ]]; then export QROX_TILE_PAIR6=0; fi
     set -- "$1" "$2"
     build/verify 32
     export QROX_COMPARE_HOT=1 QROX_COMPARE_TILE6=1

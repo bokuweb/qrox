@@ -95,6 +95,7 @@ jobs:
             exit 0
           fi
           if [[ "${{ inputs.vnni6 }}" == true ]]; then
+            ./profile-combined.sh 2 208 single6
             ./profile-combined.sh 2 208 vnni6
             exit 0
           fi
