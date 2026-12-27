@@ -1,0 +1,6 @@
+pair=0 prefix=half cpu=128/128 idx=128/128 head threads=4 kept=2048 hits=256/256 full_us=18595.8 screen_us=10379.9 1.792x
+pair=0 prefix=768 cpu=127/128 idx=128/128 head threads=4 kept=16384 hits=255/256 full_us=18486.0 screen_us=9172.5 2.015x
+pair=0 prefix=832 cpu=128/128 idx=128/128 head threads=4 kept=16384 hits=256/256 full_us=18468.3 screen_us=9265.3 1.993x
+pair=0 prefix=896 cpu=128/128 idx=128/128 head threads=4 kept=16384 hits=256/256 full_us=16377.3 screen_us=9092.2 1.801x
+pair=1 prefix=832 cpu=128/128 idx=128/128 head threads=4 kept=16384 hits=256/256 full_us=18352.0 screen_us=28942.7 0.634x
+pair=0 prefix=832 head threads=2 kept=16384 hits=256/256 full_us=30371.6 screen_us=15880.6 1.912x
