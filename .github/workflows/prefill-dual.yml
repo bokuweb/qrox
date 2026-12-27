@@ -88,6 +88,14 @@ jobs:
           if [[ "${{ inputs.packed }}" == true ]]; then flags=(1 packed packed 1); fi
           if [[ "${{ inputs.panel }}" == true ]]; then flags=(packed panel panel packed); fi
           if [[ "${{ inputs.registers }}" == true ]]; then flags=(packed registers registers packed); fi
+          if [[ "${{ inputs.registers }}" == true && "${{ inputs.look }}" != true ]]; then
+            python3 profile_prefill_asm.py --march native
+            for mode in packed registers; do
+              QROX_Q8_PREFILL_DUAL=$mode QROX_STREAM_DUMP="$RUNNER_TEMP/stream-$mode" build/dense 2 4
+            done
+            cmp "$RUNNER_TEMP/stream-packed" "$RUNNER_TEMP/stream-registers"
+            echo "Matched stream bytes=$(stat -c %s "$RUNNER_TEMP/stream-packed")"
+          fi
           for flag in "${flags[@]}"; do
             echo "PrefillDual=$flag"
             QROX_Q8_PREFILL_DUAL=$flag build/dense 2 12
