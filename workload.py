@@ -298,6 +298,7 @@ def measure(args, mode, jobs, log):
                     contiguous=env.get("QROX_CONTIGUOUS","0"), split=env.get("QROX_SPLIT","0"),
                     packed_bf16=packed_bf16, packed_tensors=packed_bf16+packed+packed4+packed6+packed8+packediq, packed_iq4=packediq, packed_q6=packed6, packed_q8=packed8, packed_q4=packed4,
                     expert_width=env["QROX_EXPERT_WIDTH"] if env["QROX_PACK"] == "1" else None,
+                    q8_six_dual=bool(packed8) and env.get("QROX_Q8_SIX_DUAL")=="1",
                     q8_pair=env["QROX_Q8_PAIR"] == "1",
                     q8_verify_split=bool(packed8) and env.get("QROX_Q8_VERIFY_SPLIT")=="1",
                     q8_prefill_dual=prefill_dual_enabled(packed8, env),

@@ -46,25 +46,21 @@ jobs:
           ./build.sh --verify-only
           export QROX_Q8=1
           if [[ "${{ inputs.look }}" == true ]]; then
-            export QROX_CONTIGUOUS=1 QROX_Q8_PREFILL_DUAL=packed
+            export QROX_CONTIGUOUS=1
             for pair in 0 1; do
-              export QROX_Q8_PAIR=$pair
-              for mode in base 0 2 4; do
-                export QROX_Q8_SIX_DUAL=1
-                if [[ "$mode" == base ]]; then export QROX_Q8_SIX_DUAL=0; fi
-                QROX_DUMP_DENSE="$RUNNER_TEMP/$mode" QROX_Q8_EDGES=1 QROX_Q8_LOOK=$mode build/dense 2 1 >/dev/null
-                cmp "$RUNNER_TEMP/base" "$RUNNER_TEMP/$mode"
+              for batch in 0 1; do
+                for mode in 0 1; do
+                  QROX_Q8_PAIR=$pair QROX_Q8_BATCH_QUANT=$batch QROX_Q8_SIX_DUAL=$mode \
+                    QROX_DUMP_DENSE="$RUNNER_TEMP/$mode" QROX_Q8_EDGES=1 build/dense 2 1 >/dev/null
+                done
+                cmp "$RUNNER_TEMP/0" "$RUNNER_TEMP/1"
+                echo "Matched pair=$pair batch=$batch"
               done
-              echo "Matched pair=$pair"
             done
-            export QROX_Q8_PAIR=0 QROX_STREAM=1
-            for mode in base 0 2 4 4 2 0 base; do
-              echo "Look=$mode"
-              if [[ "$mode" == base ]]; then
-                QROX_Q8_SIX_DUAL=0 QROX_DECODE_ONLY=1 build/dense 2 8
-              else
-                QROX_Q8_LOOK=$mode build/dense 2 8
-              fi
+            export QROX_STREAM=1 QROX_DECODE_ONLY=1
+            for mode in 0 1 1 0; do
+              echo "SixDual=$mode"
+              QROX_Q8_SIX_DUAL=$mode build/dense 2 9
             done
             exit 0
           fi

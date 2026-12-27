@@ -1,0 +1,27 @@
+https://github.com/bokuweb/qrox/actions/runs/52072078668
+9b0c4aa, 2 threads, packed Q8, 6 requests and 128 input tokens, base=16x6 decode, 0/2/4=32x6, prefetch distance in K blocks
+Model name:                              AMD EPYC 9V45 96-Core Processor
+Matched pair=0
+Matched pair=1
+Look=base
+Stream B=6 matrices=413 bytes=2401189888 runs=8 max_abs=0.000106812 base_ms=307.282 packed_ms=67.242 4.570x
+Look=0
+Stream B=6 matrices=413 bytes=2401189888 runs=8 max_abs=0.000106812 base_ms=308.688 packed_ms=77.481 3.984x
+Stream B=128 matrices=412 bytes=1860845568 runs=2 max_abs=0.000110626 base_ms=1831.973 packed_ms=418.077 4.382x
+Look=2
+Stream B=6 matrices=413 bytes=2401189888 runs=8 max_abs=0.000106812 base_ms=319.272 packed_ms=62.280 5.126x
+Stream B=128 matrices=412 bytes=1860845568 runs=2 max_abs=0.000110626 base_ms=1844.490 packed_ms=471.758 3.910x
+Look=4
+Stream B=6 matrices=413 bytes=2401189888 runs=8 max_abs=0.000106812 base_ms=323.701 packed_ms=62.067 5.215x
+Stream B=128 matrices=412 bytes=1860845568 runs=2 max_abs=0.000110626 base_ms=1816.029 packed_ms=462.860 3.923x
+Look=4
+Stream B=6 matrices=413 bytes=2401189888 runs=8 max_abs=0.000106812 base_ms=315.005 packed_ms=58.918 5.346x
+Stream B=128 matrices=412 bytes=1860845568 runs=2 max_abs=0.000110626 base_ms=1821.292 packed_ms=467.657 3.895x
+Look=2
+Stream B=6 matrices=413 bytes=2401189888 runs=8 max_abs=0.000106812 base_ms=304.477 packed_ms=60.063 5.069x
+Stream B=128 matrices=412 bytes=1860845568 runs=2 max_abs=0.000110626 base_ms=1789.399 packed_ms=463.518 3.860x
+Look=0
+Stream B=6 matrices=413 bytes=2401189888 runs=8 max_abs=0.000106812 base_ms=312.001 packed_ms=75.401 4.138x
+Stream B=128 matrices=412 bytes=1860845568 runs=2 max_abs=0.000110626 base_ms=1800.466 packed_ms=411.582 4.374x
+Look=base
+Stream B=6 matrices=413 bytes=2401189888 runs=8 max_abs=0.000106812 base_ms=308.761 packed_ms=66.684 4.630x

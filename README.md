@@ -1335,3 +1335,17 @@ done
 | 6 | 234.33 | 161.72 | 1.449 倍 |
 
 同一ジョブの既存再配置版（QROX_Q8=1 QROX_CONTIGUOUS=1）は幅 6 で 240.227 → 78.414 ms、3.064 倍、最大絶対誤差 0.000106812。メモリに余裕があり幅 6 の速度を優先する場合は再配置版が有利。いずれも行列間の依存関係、Expert、長文入力処理を含まず、6 件の完了時間への効果は未測定。
+
+### 6 並列と長文入力での他実装との比較
+
+- [llamafile の tinyBLAS](https://github.com/ggml-org/llama.cpp/blob/525dba5653262812d0a607e9ef1d81a9c74a2fee/ggml/src/ggml-cpu/llamafile/sgemm.cpp#L579-L596) は行数とスレッド数に応じてタイルを選択する。[MNN](https://github.com/alibaba/MNN/blob/2343666eb449f851be5a3adac5d32b0dd00498ac/source/backend/cpu/x86_x64/avx512/GemmInt8_VNNI.cpp#L170-L216) は重みベクトルを複数の積和で使う。qrox では 6 列の通常生成に既存の長文用 32 行カーネルを試した。32 行単位で全員に仕事がある場合に限り、16 行ずつの 2 組で入力を共有する。Q8_0 のスケールと積和順序を維持した。
+- [SGLang の CPU INT8](https://github.com/sgl-project/sglang/blob/d8ee227bddec9147f3b52253c59439686012906a/python/sglang/kernels/aot/csrc/cpu/gemm_int8.cpp#L100-L145) には任意の距離で先読みできる分岐がある。参照版の距離は 0。qrox では 32 要素のブロック単位で 0、2、4 を比較した。[oneDNN の入力並べ替え](https://github.com/uxlfoundation/oneDNN/blob/d44b29830184508597a1d66ecc68659fd3d89d63/src/cpu/x64/matmul/brgemm_matmul_copy_utils.cpp#L857) も調べた。今回は既存の 6 列連続配置を固定して先読みの影響を測った。
+- [vLLM の CPU MoE](https://github.com/vllm-project/vllm/blob/145e89dc1f975bc133fafb413bda1ffcea8caf44/csrc/cpu/cpu_fused_moe_int8.cpp#L439-L456) の Expert と出力グループを単位とする分担を参考に、同一 Expert の全入力を 1 つの出力範囲ごとにまとめた。qrox では使用回数の多い Expert から処理し、空の Expert は最初から仕事に含めない。
+- [Strata Rust の Expert 常駐方針](https://github.com/rabi/strata-rust/blob/42b107ef67033312583459a99d7eb26faeb5f188/crates/strata-core/src/expert_plan.rs) と [FastLLM のキャッシュ割当テスト](https://github.com/ztxz16/fastllm/blob/78e13179c21f34b5a4fd8f0cefb5c4a0bf692ef9/test/basic/test_cpu_moe_cache_layout.cpp) も確認した。CPU メモリに重みが収まる今回の構成では GPU との入れ替えは対象外。Strata の [候補採否と乱数の対応](https://github.com/rabi/strata-rust/blob/42b107ef67033312583459a99d7eb26faeb5f188/crates/strata-core/src/coupled_draft.rs) も貪欲生成の比較には適用していない。
+
+[Expert 分担の測定記録](profiles/queue-52072173541.txt)。c95ec63 の reuse.yml で queue、locality、replay を有効にし、EPYC 9V74 の 2 スレッドで合成重みと実モデルの合成台帳から取得したルーティングを使用。入力幅 2048 で 16 行、512 で 64 行を 1 タスクにした。各形式の中央値を 2 回平均して対象テンソル数で重み付けした。数値検証には通ったが、全形状で遅くなったため取り下げた。
+
+| トークン数 | Q4 既存 → 試作 (ms) | Q6 既存 → 試作 (ms) |
+|---:|---:|---:|
+| 128 | 1265.60 → 1423.57 | 1250.97 → 1544.74 |
+| 512 | 4534.54 → 4793.23 | 4316.77 → 4741.44 |

@@ -1,0 +1,39 @@
+https://github.com/bokuweb/qrox/actions/runs/52072173541
+c95ec63, reuse.yml queue locality replay, 2 threads, synthetic weights
+Model name:                              AMD EPYC 9V74 80-Core Processor
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.23978e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=6.91414e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.23978e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.09673e-05
+PASS q5_K 512 x 2048 max_abs=7.62939e-06
+PASS q6_K 512 x 2048 max_abs=5.24521e-06
+PASS iq4_xs 2048 x 512 max_abs=7.62939e-06
+PASS q4_K 2048 x 512 max_abs=1.52588e-05
+PASS q5_K 2048 x 512 max_abs=1.52588e-05
+PASS q6_K 2048 x 512 max_abs=1.38283e-05
+PASS q5_K 512 x 2048 max_abs=7.62939e-06
+PASS q6_K 512 x 2048 max_abs=5.72205e-06
+base = rotated rows, qrox = reused row strips
+B type K baseline_us qrox_us speedup
+128 iq4_xs 2048 13050.8 14179.1 0.920x
+128 q4_K 2048 8468.4 10039.4 0.844x
+128 q5_K 512 12001.6 12834.4 0.935x
+128 q5_K 2048 11109.0 11869.0 0.936x
+128 q6_K 512 11063.7 14275.9 0.775x
+128 q6_K 2048 9436.2 12372.8 0.763x
+Weighted sum (ms) 1265.6 1423.57 0.889x
+UD-Q6_K weighted (ms) 1250.97 1544.74 0.810x
+512 iq4_xs 2048 50290.1 51743.3 0.972x
+512 q4_K 2048 32248.4 34707.9 0.929x
+512 q5_K 512 40105.1 41783.1 0.960x
+512 q5_K 2048 36660.1 38442.8 0.954x
+512 q6_K 512 39006.6 43401.4 0.899x
+512 q6_K 2048 32987.2 36983.7 0.892x
+Weighted sum (ms) 4534.54 4793.23 0.946x
+UD-Q6_K weighted (ms) 4316.77 4741.44 0.910x

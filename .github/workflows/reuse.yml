@@ -2,10 +2,6 @@ name: Compare Expert row reuse
 on:
   workflow_dispatch:
     inputs:
-      queue:
-        description: Queue output strips in descending order of routed token count
-        type: boolean
-        default: false
       uncut:
         description: Use full worker ranges with locality
         type: boolean
@@ -42,10 +38,6 @@ jobs:
             mode=local
             if [[ "${{ inputs.uncut }}" == true ]]; then mode=local-whole; fi
             export QROX_REUSE_ROWS=$mode QROX_REUSE_MODE=$mode QROX_PAIR_FACTORS=1 QROX_Q6_FACTORS=1
-          fi
-          if [[ "${{ inputs.queue }}" == true ]]; then
-            export QROX_REUSE_ROWS=queue QROX_REUSE_MODE=queue QROX_EXPERT_WIDTH=auto
-            export QROX_FOLD_SUMS=1 QROX_JOIN_SCALES=1
           fi
           build/packed
           build/verify

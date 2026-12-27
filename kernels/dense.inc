@@ -196,6 +196,7 @@ class qrox_dense final : public tensor_traits_base {
                 for(int t=0;t<N;++t) da[t]=db[t]=_mm512_set1_epi32(in[t*pitch].correction);
                 for(int j=0;j<8;++j) {
                     if constexpr(ahead>0) {
+                        static_assert(ahead%B==0);
                         if(base+lane+ahead<nb) {
                             _mm_prefetch((const char*)a[ahead/B].qs[lane][j],_MM_HINT_T0);
                             _mm_prefetch((const char*)b[ahead/B].qs[lane][j],_MM_HINT_T0);
@@ -333,17 +334,13 @@ class qrox_dense final : public tensor_traits_base {
             if(v && !std::strcmp(v,"packed")) return 2;
             return int(v && !std::strcmp(v,"1"));
         }();
-        static const int look=[] {
-            const char *v=std::getenv("QROX_Q8_LOOK");
-            return v && !strcmp(v,"2") ? 2 : v && !strcmp(v,"4") ? 4 : 0;
-        }();
         static const bool six=[] {
             const char *v=std::getenv("QROX_Q8_SIX_DUAL");
             return v && !strcmp(v,"1");
         }();
         const bool use_dual=((prefill_dual && n>=16) || (six && n==6 && tiles>=2*nth))
                 && !panels && !packed_cols && width==8 && tiles%2==0;
-        const int packed6=use_dual && prefill_dual>=2 ? n/6*6 : 0;
+        const int packed6=use_dual && (n==6 || prefill_dual>=2) ? n/6*6 : 0;
 #else
         constexpr int packed6=0;
 #endif
@@ -429,8 +426,8 @@ class qrox_dense final : public tensor_traits_base {
                     const int r=2*(task/blocks), col=6*(task%blocks);
                     const auto *a=weights+r*count;
                     auto *y=(float*)op->data+size_t(col)*rows+16*r;
-                    if(packed6 && look==2) project_two<6,true,false,2>(a,a+count,q+col*nb,nb,y,y+16,rows);
-                    else if(packed6 && look==4) project_two<6,true,false,4>(a,a+count,q+col*nb,nb,y,y+16,rows);
+                    // Prefetch helps six concurrent columns but slows long prompts.
+                    if(n==6) project_two<6,true,false,4>(a,a+count,q+col*nb,nb,y,y+16,rows);
                     else if(packed6) project_two<6,true>(a,a+count,q+col*nb,nb,y,y+16,rows);
                     else project_two<6>(a,a+count,q+col*nb,nb,y,y+16,rows);
                 }
