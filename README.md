@@ -1777,3 +1777,14 @@ python3 workload.py "$model" cases.json --threads 32 --modes base tile4 teams4 -
 [EPYC 9V74 での正しさの検査](profiles/teams-52128202697.txt) では合成重み、256 入力、32 ワーカーで再配置済みの従来経路と出力がビット一致。gate/up は IQ4_XS・Q4_K・Q5_K・Q6_K、down は Q5_K・Q6_K を確認した。[実行ログ](https://github.com/bokuweb/qrox/actions/runs/52128202697)。利用できる CPU 数よりワーカーが多いため、この実行の所要時間は比較に使っていない。
 
 [EPYC 9V45、2 スレッドの ABBA 比較](profiles/strip-52128617737.txt)。合成重みと台帳の経路で gate/up の処理幅だけを 32 行から 64 行へ変更。512 入力の gate/up は IQ4_XS で 1.088 倍、Q4_K で 1.099 倍、Q5_K で 1.104 倍、Q6_K で 1.074 倍。down を含めた Expert の加重合計は UD-Q4_K_M で 1954.70 → 1835.94 ms、UD-Q6_K で 2076.16 → 1953.74 ms。変更の効かない 128 入力でも加重値が 1.029 倍に動いた。32 コアでのチーム割り当ての時間と実モデル全体の速度は未測定。
+
+### 6 件同時生成での Expert の重複
+
+[実測した経路の集計](profiles/m1-qwen4/six-sharing.txt)。M1 Pro 32 GB、実モデル UD-Q4_K_M、合成台帳 6 件、入力計 5041 トークン、出力計 297 トークン。全 40 層で幅 6 の 47 ステップでは、各層の 48 選択のうち異なる Expert は平均 17.89 個。各 Expert の重みを 1 回だけ読めれば、個別に読む場合から Expert 部分の論理バイト数を 62.68% 減らせる。共通部分も 1 回だけ読む仮定で 1 トークンあたり約 0.662 GB。単独の約 3.190 GB との比には、既存のバッチ処理で得ている分も含む。実メモリ転送量や llama.cpp 比の速度向上を表す値ではない。出力が似た台帳での結果なので他の文章では重複の再測定が必要。
+
+最終層だけ行数が少ない入力処理との混在 3 回を除外。経路採取時は 559.58 秒、30/30。最後に完了した要求の入力処理は 502.83 秒、生成は 56.75 秒。スワップを使用しており、AVX-512 と再配置は無効。EPYC の速度比較には使わない。
+
+```sh
+QROX_ROUTES=verify python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 8192 --low-memory --modes qrox --runs 1 --six-only --out build/routes-six
+python3 six_routes.py build/routes-six/qrox-0-6.log /path/to/Qwen4-35B-A3B-UD-Q4_K_M-0000?-of-00002.gguf
+```

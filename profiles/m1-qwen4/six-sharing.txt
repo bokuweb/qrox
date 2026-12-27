@@ -1,0 +1,5 @@
+width steps mean_unique_experts expert_saving ideal_bytes_per_token
+1 3 8.00 0.00% 3190034944
+2 1 8.55 46.57% 1616595200
+6 47 17.89 62.68% 661749540
+excluded (initial width or 0 if absent, final width) [(0, 4), (6, 4), (6, 2)]
