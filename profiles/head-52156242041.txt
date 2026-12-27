@@ -1,0 +1,21 @@
+Model name:                              INTEL(R) XEON(R) PLATINUM 8573C
+pair=0 prefix=half
+head threads=2 kept=1024 hits=10/40 full_us=20481.9 screen_us=10781.8 1.900x
+pair=0 prefix=768
+head threads=2 kept=16384 hits=12/40 full_us=20385.8 screen_us=9111.8 2.237x
+pair=0 prefix=832
+head threads=2 kept=16384 hits=19/40 full_us=20297.0 screen_us=9639.2 2.106x
+pair=0 prefix=896
+head threads=2 kept=16384 hits=22/40 full_us=19640.1 screen_us=9917.1 1.980x
+pair=0 prefix=cascade
+head threads=2 kept=16384 hits=18/40 full_us=19680.2 screen_us=7279.8 2.703x
+pair=1 prefix=half
+head threads=2 kept=1024 hits=10/40 full_us=19354.3 screen_us=10206.2 1.896x
+pair=1 prefix=768
+head threads=2 kept=16384 hits=12/40 full_us=18789.4 screen_us=8429.9 2.229x
+pair=1 prefix=832
+head threads=2 kept=16384 hits=19/40 full_us=19177.1 screen_us=9099.8 2.107x
+pair=1 prefix=896
+head threads=2 kept=16384 hits=22/40 full_us=19096.6 screen_us=9683.7 1.972x
+pair=1 prefix=cascade
+head threads=2 kept=16384 hits=18/40 full_us=19092.6 screen_us=7210.9 2.648x
