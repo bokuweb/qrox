@@ -2,7 +2,7 @@ import contextlib
 import io
 import unittest
 
-from trace import ffn_plan, io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
+from trace import shared_routes, ffn_plan, io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
 
 
 def graph(width="1", us=8):
@@ -13,6 +13,15 @@ def graph(width="1", us=8):
 
 
 class TraceTests(unittest.TestCase):
+    def test_shared_routes(self):
+        event = ["QROX_SHARED 32 70 25 120"]
+        prompt = graph("7_PLUS")
+        self.assertEqual(shared_routes(graph()+event*39+prompt), [(1, 39, 1248, 2730, 975, 4680)])
+        for bad in [event*78+prompt, event*39+graph(), prompt+event, prompt,
+                    ["QROX_SHARED 32 5 6 192"]*39+prompt]:
+            with self.assertRaises(ValueError):
+                shared_routes(bad)
+
     def test_io_profile(self):
         mac = graph("7_PLUS")
         mac.insert(1, "QROX_IO pageins bytes 3 8192")

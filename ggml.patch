@@ -1159,7 +1159,7 @@ index 1638cd8..510147b 100644
  target_include_directories(llama PUBLIC ../include)
  target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 21967fd..d28c934 100644
+index 21967fd..c351e88 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -1,3 +1,6 @@
@@ -1169,7 +1169,7 @@ index 21967fd..d28c934 100644
  #include "llama-graph.h"
  
  #include "llama-impl.h"
-@@ -2601,6 +2604,39 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2601,6 +2604,59 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          cb(weights, "ffn_moe_weights_scaled", il);
      }
  
@@ -1181,14 +1181,33 @@ index 21967fd..d28c934 100644
 +                  !std::strcmp(s, "90") || !std::strcmp(s, "95"))) return std::atoi(s);
 +        return 100;
 +    }();
-+    if (mass_pct < 100 && arch == LLM_ARCH_QWEN4EXP && il >= 0 && il < 40 &&
-+            n_expert == 256 && n_expert_used == 8 && n_tokens <= 6 && n_tokens == n_outputs &&
++    static const int shared_floor = [] {
++        const char * s = std::getenv("QROX_PROMPT_SHARED");
++        return s && std::strlen(s)==1 && s[0]>='1' && s[0]<='4' ? s[0]-'0' : 0;
++    }();
++    const bool shared_prompt = shared_floor && n_tokens>=32 && n_tokens>n_outputs;
++    const bool mass_decode = mass_pct<100 && n_tokens<=6 && n_tokens==n_outputs;
++    if ((shared_prompt || mass_decode) && arch == LLM_ARCH_QWEN4EXP && il >= 0 && il < 40 &&
++            n_expert == 256 && n_expert_used == 8 &&
 +            n_tokens == ubatch.n_tokens &&
 +            norm_w && !moe_cache && !cparams.moe_random_routing && !post_exp_norm &&
 +            !up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b &&
 +            weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights) &&
 +            selected_experts->type == GGML_TYPE_I32 && selected_experts->nb[0] == sizeof(int32_t)) {
-+        weights = ggml_map_custom1(ctx0, weights, [](ggml_tensor * dst, const ggml_tensor * src, int, int, void *) {
++        if (shared_prompt) {
++            weights = ggml_map_custom2(ctx0, weights, selected_experts,
++                [](ggml_tensor * dst, const ggml_tensor * src, const ggml_tensor * ids, int ith, int, void *) {
++                    if (ith != 0) return;
++                    GGML_ASSERT(ids->ne[1]==src->ne[2] && ids->nb[1]%sizeof(int32_t)==0);
++                    const auto stats=qrox_shared_routes((float *) dst->data, (const float *) src->data,
++                        (const int32_t *) ids->data, ids->nb[1]/sizeof(int32_t), ids->ne[1], shared_floor);
++                    if (std::getenv("QROX_TRACE")) {
++                        fprintf(stderr,"QROX_SHARED %lld %d %d %d\n", (long long) ids->ne[1],
++                                stats.before, stats.after, stats.slots);
++                    }
++                }, 1, nullptr);
++        } else weights = ggml_map_custom1(ctx0, weights, [](ggml_tensor * dst, const ggml_tensor * src, int ith, int, void *) {
++            if (ith != 0) return;
 +            for (int64_t t = 0; t < src->ne[2]; ++t) {
 +                const float * w = (const float *) src->data + t*8;
 +                float * out = (float *) dst->data + t*8;
@@ -1196,7 +1215,8 @@ index 21967fd..d28c934 100644
 +            }
 +        }, 1, nullptr);
 +        selected_experts = ggml_map_custom2(ctx0, selected_experts, weights,
-+            [](ggml_tensor * dst, const ggml_tensor * ids, const ggml_tensor * w, int, int, void *) {
++            [](ggml_tensor * dst, const ggml_tensor * ids, const ggml_tensor * w, int ith, int, void *) {
++                if (ith != 0) return;
 +                for (int64_t t = 0; t < ids->ne[1]; ++t) {
 +                    auto * src = (const int32_t *) ((const char *) ids->data + t*ids->nb[1]);
 +                    auto * out = (int32_t *) ((char *) dst->data + t*dst->nb[1]);
@@ -1209,7 +1229,7 @@ index 21967fd..d28c934 100644
      //call early so that topk-moe can be used
      ggml_build_forward_expand(gf, weights);
  
-@@ -2829,7 +2865,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2829,7 +2885,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
      // Use per-layer n_expert_used to bound the graph even during warmup (avoids
      // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
      // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753

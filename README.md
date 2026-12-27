@@ -2045,3 +2045,27 @@ python3 workload.py "$model" build/synthetic.json --threads 6 --ctx 2048 --limit
 ```
 
 `balanced` は最終層を 8 に固定し、校正時の FFN 前後の相対 L2 変化が大きい 9 層を 6、残りを 4 にする。`aggressive` はさらに変化の小さい 16 層を 2 に下げる。相対変化は省略時の誤差を保証しない。合成台帳の実験では aggressive の正解が 10/30 に落ちた。いずれも既定では無効。計測中の `QROX_PLAN_LAYER` はグラフ構築時の層番号、選択数、列数を示し、メモリ予約時にも出るため実行回数には使えない。
+
+### 長文入力中に同じバッチで使う Expert に候補を絞る
+
+`--prompt-shared 2` は Qwen4 の各層で、各トークンの上位 2 件を集めて Expert の集合を作る。
+各トークンで上位 6 件のうち集合に含まれるものを残し、元の上位 8 件の重みの和を保つよう再正規化する。
+集合を作る順位は 1〜4 で変更できる。32 トークン以上、出力数が入力数より少ないバッチに限る。
+通常の 1〜6 列の生成には適用しない。`--prompt-experts`、`--prompt-plan` とは併用しない。
+
+**単一の信頼領域でのオフライン実験専用。** 同じバッチの後続トークンや別文書が候補の選択に影響する。
+バッチ境界や同時実行する文書により出力が変わり得る。独立した利用者間で共有するサーバーや、
+接頭辞キャッシュの再利用、因果的な確率の評価には使わない。既定は無効。通常の速度ランキングから除外する。
+
+```bash
+python3 smoke_cases.py >build/synthetic.json
+QROX_TRACE=types python3 workload.py "$model" build/synthetic.json \
+    --threads 6 --ctx 2048 --limit 128 --six-only --low-memory --modes qrox \
+    --runs 1 --ple-reuse --trace-io --joint-six --no-checkpoints \
+    --prompt-shared 2 --out build/shared-top2
+python3 trace.py --shared-routes build/shared-top2/qrox-0-6.log
+```
+
+`experts_before` と `experts_after` は各層で選ばれた異なる Expert 数の合計。
+同じ推論中の候補を絞る直前と直後を比較する。`slots_after` はトークンごとの選択数の合計。
+実際のメモリ転送量や通常生成との速度比はこの集計からは分からない。

@@ -30,6 +30,19 @@ static void routing() {
         }
         if (std::abs(sum-20) > 1e-5f) std::abort();
     }
+    const int32_t batch[]={0,255,3,4,5,6,7,8,-1, 4,3,9,255,0,5,6,7,-1};
+    const float values[]={8,4,3,2,1,1,1,1, 8,4,3,2,1,1,1,1};
+    float result[16];
+    auto stats=qrox_shared_routes(result,values,batch,9,2,2);
+    if(stats.before!=9 || stats.after!=4 || stats.slots!=8) std::abort();
+    for(int t=0;t<2;++t) {
+        float total=0;
+        for(int j=0;j<8;++j) {
+            if((result[t*8+j]>0)!=(j<2 || j==3 || j==2+t*2)) std::abort();
+            total+=result[t*8+j];
+        }
+        if(std::abs(total-21)>1e-5f) std::abort();
+    }
     float out[8];
     const float even[] = {1,1,1,1,1,1,1,1};
     qrox_trim_weights(out, even, 90);

@@ -19,3 +19,36 @@ inline void qrox_trim_weights(float * out, const float * w, int mass_pct) {
 inline void qrox_mask_ids(int32_t * out, const int32_t * ids, const float * w) {
     for (int j = 0; j < 8; ++j) out[j] = w[j] == 0 ? -1 : ids[j];
 }
+
+// Batch-local approximation. Keep the union of the first 'floor' experts,
+// then reuse those weights for lower-ranked routes up to rank six.
+struct qrox_route_stats { int before=0, after=0, slots=0; };
+inline qrox_route_stats qrox_shared_routes(float * out, const float * w, const int32_t * ids,
+                                          size_t stride, int tokens, int floor) {
+    bool seen[256]={}, hot[256]={};
+    qrox_route_stats stats;
+    for (int t=0;t<tokens;++t) {
+        for (int j=0;j<8;++j) {
+            const uint32_t id=ids[t*stride+j];
+            if (id>=256) {
+                std::memcpy(out,w,tokens*8*sizeof(float));
+                return {};
+            }
+            if (!seen[id]) { seen[id]=true; ++stats.before; }
+            if (j<floor && !hot[id]) { hot[id]=true; ++stats.after; }
+        }
+    }
+    for (int t=0;t<tokens;++t,w+=8,out+=8) {
+        float sum=0, kept=0;
+        for (int j=0;j<8;++j) {
+            sum+=w[j];
+            out[j]=j<6 && hot[ids[t*stride+j]] ? w[j] : 0;
+            kept+=out[j];
+            stats.slots+=out[j]!=0;
+        }
+        if (kept>0) {
+            for (int j=0;j<8;++j) out[j]*=sum/kept;
+        } else std::memcpy(out,w,8*sizeof(float));
+    }
+    return stats;
+}

@@ -130,6 +130,31 @@ def io_profile(lines):
     return units, rows
 
 
+def shared_routes(lines):
+    """Each routed layer logs once before the CPU reports its graph."""
+    lines = list(lines)
+    graphs = split_graphs(lines)
+    rows, pending = [], []
+    index = 0
+    for line in lines:
+        if line.startswith("QROX_SHARED "):
+            n, before, after, slots = map(int, line.split()[1:])
+            if not (n >= 32 and 0 < after <= before <= 256 and n <= slots <= 6*n):
+                raise ValueError("Invalid shared routing record")
+            pending.append((n, before, after, slots))
+        elif line.rstrip() == "QROX_GRAPH_BEGIN":
+            if pending:
+                if (len(pending) not in (39, 40) or len({r[0] for r in pending}) != 1 or
+                        dense_counts(graphs[index])["Q8_QKV_GATE_B7_PLUS"] != 30):
+                    raise ValueError("Incomplete or duplicate shared prompt routes")
+                rows.append((index, len(pending), *map(sum, zip(*pending))))
+                pending.clear()
+            index += 1
+    if pending or not rows:
+        raise ValueError("Missing or unterminated shared prompt routes")
+    return rows
+
+
 def prompt_graphs(lines):
     """B>6 excludes ordinary decode for runs with at most six slots and no speculation."""
     graphs = []
@@ -214,6 +239,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="*")
     phase = parser.add_mutually_exclusive_group()
+    phase.add_argument("--shared-routes", action="store_true", help="summarize --prompt-shared routing per graph")
     phase.add_argument("--io", action="store_true", help="per-graph process I/O counters and traced operation time")
     phase.add_argument("--six-launch", action="store_true", help="time between the first and last slot launch")
     phase.add_argument("--ffn-plan", choices=("balanced", "aggressive"), help="derive an experimental 40-layer --prompt-plan from FFN profiling")
@@ -223,7 +249,17 @@ if __name__ == "__main__":
     phase.add_argument("--decode-steps", type=int, help="single Qwen4 request, generated tokens minus one")
     args = parser.parse_args()
     with fileinput.input(files=args.files or ["-"]) as lines:
-        if args.io:
+        if args.shared_routes:
+            try:
+                rows = shared_routes(lines)
+            except ValueError as e:
+                parser.error(str(e))
+            print("graph layers token_layers experts_before experts_after slots_after")
+            for row in rows:
+                print(*row)
+            _, tokens, before, after, slots = map(sum, zip(*(r[1:] for r in rows)))
+            print(f"experts_remaining={after/before:.3%} mean_slots={slots/tokens:.3f}")
+        elif args.io:
             if len(args.files) > 1:
                 parser.error("use one log per I/O analysis")
             try:
