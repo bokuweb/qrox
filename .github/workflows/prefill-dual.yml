@@ -2,6 +2,10 @@ name: Q8 two-tile prefill
 on:
   workflow_dispatch:
     inputs:
+      epyc_only:
+        description: Skip runners without AMD EPYC
+        type: boolean
+        default: false
       long_prompt:
         description: Measure 512 tokens in groups of 16 matrices
         type: boolean
@@ -19,7 +23,14 @@ jobs:
       - name: Compare 16 x 8 and 32 x 6 prefill
         run: |
           lscpu | grep '^Model name'
-          if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.epyc_only }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+            echo "Skipped: requested EPYC"
+            exit 0
+          fi
+          if ! grep -qw avx512_vnni /proc/cpuinfo; then
+            echo "Skipped: AVX-512 VNNI unavailable"
+            exit 0
+          fi
           ./build.sh --verify-only
           export QROX_Q8=1
           for pair in 0 1; do
