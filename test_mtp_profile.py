@@ -6,6 +6,24 @@ from mtp_profile import deep_cut, expert_slots, native_projection_ms, cache_stat
 
 
 class MtpProfileTest(unittest.TestCase):
+    def test_suffix_extension_is_verified_but_has_no_draft_projection(self):
+        lines = ["QROX_MTP_US draft 1 15", "QROX_MTP_US sample 1 1",
+                 "QROX_MTP_STEP 0 1 0.9", "QROX_MTP_SUFFIX 1 3",
+                 "QROX_MTP_KEPT 1", "QROX_MTP_KEPT_VERIFY 5",
+                 "QROX_MTP_US cache 4 12", "QROX_MTP_ACCEPT 0 3"]
+        samples = list(rounds(lines))
+        self.assertEqual(samples, [([.9, None, None, None], 3)])
+        self.assertEqual(stage_times(lines)["accepted"], 16)
+        self.assertEqual(cache_stats(lines)["rows"], 4)
+        self.assertEqual(q8_pass_bytes(samples, lines)[1], 540344320)
+        self.assertEqual(expert_slots(samples, lines)["rows"], 5)
+        self.assertEqual(continuation(samples, .8), (0, 0))
+        self.assertEqual(continuation(samples, .95), (3, 2))
+        self.assertEqual(confidence_bins(samples)[9], [1, 0, 0])
+        for bad in ["2 1", "1 0", "1 15"]:
+            with self.assertRaises(ValueError):
+                list(rounds(lines[:3] + ["QROX_MTP_SUFFIX " + bad] + lines[4:]))
+
     def test_deep_cut(self):
         samples = [([], 0), ([.5, .8], 2), ([.98, .99, .99, .995], 4),
                    ([1., 1., .98, 1.], 2), ([1., 1., 1., .97], 4)]

@@ -16,6 +16,13 @@ def rounds(lines):
             if int(depth) != len(steps) + 1 or not 0 <= float(confidence) <= 1:
                 raise ValueError("Invalid MTP step or missing feedback")
             steps.append(float(confidence))
+        elif line.startswith("QROX_MTP_SUFFIX "):
+            _, depth, count = line.split()
+            steps = pending.get("0", [])
+            if not steps or "0" in awaiting_feedback or len(steps) != int(depth) or not 1 <= int(count) <= 14:
+                raise ValueError("Invalid suffix extension")
+            steps.extend([None] * int(count))
+            awaiting_feedback.add("0")
         elif line.startswith("QROX_MTP_DROP "):
             _, seq, depth, confidence = line.split()
             if seq in awaiting_feedback or int(depth) != len(pending.get(seq, [])) + 1 or not 0 <= float(confidence) <= 1:
@@ -59,6 +66,8 @@ def continuation(samples, threshold, *, cumulative=False):
     for steps, accepted in samples:
         score = 1.0
         for depth, confidence in enumerate(steps[:-1], 1):
+            if confidence is None:
+                break
             score = score * confidence if cumulative else confidence
             if score < threshold:
                 saved += len(steps) - depth
@@ -72,7 +81,7 @@ def deep_cut(samples, threshold):
     saved = lost = 0
     for steps, accepted in samples:
         for index in range(2, len(steps)):
-            if steps[index] < threshold:
+            if steps[index] is not None and steps[index] < threshold:
                 saved += len(steps) - index
                 lost += max(0, accepted - index)
                 break
@@ -85,6 +94,8 @@ def confidence_bins(samples):
     for steps, accepted in samples:
         for i, confidence in enumerate(steps):
             # After the first rejection, a draft cannot possibly be accepted.
+            if confidence is None:
+                continue
             bucket = min(9, int(confidence * 10))
             bins[bucket][0 if i < accepted else 1 if i == accepted else 2] += 1
     return bins
@@ -154,7 +165,7 @@ def projection_ratio(samples, costs, threshold):
     emitted = 0
     total = 0
     for steps, accepted in samples:
-        keep = next((i for i, p in enumerate(steps, 1) if p < threshold), len(steps))
+        keep = next((i for i, p in enumerate(steps, 1) if p is not None and p < threshold), len(steps))
         emitted += 1 + min(accepted, keep)
         total += costs[1 + keep]
     return costs[1] * emitted / total
@@ -206,7 +217,7 @@ def q8_pass_bytes(samples, lines):
     if len(modes) > 1 or not modes <= VOCAB_ROWS.keys():
         raise ValueError("Inconsistent MTP vocab trace")
     projection = head_bytes(next(iter(heads), None), next(iter(modes), None))
-    return len(samples)*2401189888, (dropped + sum(len(s) for s, _ in samples))*projection
+    return len(samples)*2401189888, (dropped + sum(p is not None for s, _ in samples for p in s))*projection
 
 
 def stage_times(lines):
@@ -241,6 +252,11 @@ def stage_times(lines):
             else:
                 offered.append(draft + sample)
             draft = sample = None
+        elif line.startswith("QROX_MTP_SUFFIX "):
+            _, depth, count = line.split()
+            if int(depth) != len(offered) or not 1 <= int(count) <= 14:
+                raise ValueError("Invalid timed suffix")
+            offered.extend([0] * int(count))
         elif line.startswith("QROX_MTP_ACCEPT "):
             n = int(line.split()[2])
             if not 0 <= n <= len(offered):
@@ -266,6 +282,8 @@ def cache_stats(lines):
             first_drop = False
         elif line.startswith("QROX_MTP_STEP "):
             offered += 1
+        elif line.startswith("QROX_MTP_SUFFIX "):
+            offered += int(line.split()[2])
         elif line.startswith("QROX_MTP_DROP "):
             first_drop = started and line.split()[2] == "1"
         elif line.startswith("QROX_MTP_KEPT "):
@@ -315,6 +333,9 @@ def main():
             samples = account_for_tail(samples, args.generated)
         except ValueError as error:
             parser.error(str(error))
+    copied = sum(s.count(None) for s, _ in samples)
+    if copied:
+        print("suffix_copied", copied, "suffix_accepted", sum(s[:n].count(None) for s, n in samples))
     if args.native_sweep:
         if args.generated is None:
             parser.error("--native-sweep requires --generated to count the final token")

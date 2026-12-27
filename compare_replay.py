@@ -11,7 +11,7 @@ from mtp_profile import account_for_tail, cache_stats, rounds, stage_times
 
 def replay_trace(lines, generated, kv):
     samples = account_for_tail(list(rounds(lines)), generated)
-    events = [s for s in lines if s.startswith(("QROX_MTP_STEP ", "QROX_MTP_DROP ",
+    events = [s for s in lines if s.startswith(("QROX_MTP_STEP ", "QROX_MTP_SUFFIX ", "QROX_MTP_DROP ",
               "QROX_MTP_ACCEPT ", "QROX_MTP_SKIP ", "QROX_MTP_KEPT "))]
     graph = [s.split()[-1] for s in lines if s.startswith("QROX_MTP_CACHE_GRAPH ")]
     writes = [s.split()[-1] for s in lines if s.startswith("QROX_MTP_KV_GRAPH ")]

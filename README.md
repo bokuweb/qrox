@@ -3161,3 +3161,28 @@ python3 workload.py "$m" build/key-source.json --hint-schema ledger-hint.json \
 形式内の生成 ID 列は再現したが、形式間で異なる。本体の平均処理時間は Q6_K で約 13.4% 増加。初回の全体速度の改善は逆順で再現せず、Expert 時間が大きく変動した。測定中にシステム全体で約 19 GB のスワップ使用を確認。EPYC での速度は未測定。
 
 合成台帳 6 件を検索後の同一入力 819 トークンで比較した。各 1 回で Q8_0 は 23.80 秒、297 トークン生成、Q6_K は 35.12 秒、288 トークン生成。抽出はいずれも 30/30、両者の出力全文一致は 5/6。全文入力の 6 件や通常の速度ランキングとは区別する。
+
+### MTP の候補を履歴の続きで補う実験
+
+`--mtp-suffix`（`QROX_MTP_SUFFIX=1`）は単一系列の貪欲 MTP で、信頼度の条件を通った候補まで含む末尾と過去の並びを比較する。過去 4096 位置で最長 16 トークンを調べ、3 個以上一致したら一致長から 2 を引いた個数まで過去の続きを追加する。スロットと候補数の上限を守り、追加分も本体で検証する。既定は無効。確率的な提案、共有メモリ型の補助モデル、連鎖ヘッド、校正、全位置調査は対象外。コピーした位置は候補モデルの確率がないため、信頼度集計から除く。
+
+```sh
+QROX_VERIFY_DOT=1 QROX_VERIFY_ROWS=1 QROX_VERIFY_FUSED=1 QROX_MTP_VOCAB=ctxcode \
+QROX_MTP_KEEP_FIRST=1 QROX_MTP_TIMING=1 QROX_MTP_TRACE=1 \
+python3 workload.py "$model" profiles/m1-qwen4/code.json --threads 6 --ctx 1024 \
+  --limit 128 --single-only --low-memory --modes mtp7 --mtp-kv-only --mtp-min 0.8 \
+  --mtp-later-min 0.95 --mtp-prefix 0.95 --runs 1 --mtp-keep-verify --mtp-suffix \
+  --out build/suffix-rust
+python3 mtp_profile.py build/suffix-rust/mtp7-0-1.log --generated 128 --timing
+```
+
+[M1 Pro の UD-Q4_K_M 実測](profiles/m1-qwen4/mtp-suffix.jsonl)。対照は同じ mtp7 から履歴補完を外したもの。Python は python-code.json を使用。各 1 回、実行順に記載。全条件で [llama.cpp の同一入力](profiles/m1-qwen4/mtp-depth.jsonl) と 128 トークンのハッシュが一致した。
+
+| 入力 | 履歴補完 | 補完採用 / 提案 | 候補モデル呼び出し | 本体呼び出し | 本体処理行 | tok/s |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Rust | 有 | 2 / 3 | 139 | 58 | 158 | 10.71 |
+| Rust | 無 | — | 147 | 58 | 161 | 8.94 |
+| Python | 無 | — | 125 | 61 | 139 | 13.93 |
+| Python | 有 | 2 / 6 | 119 | 63 | 142 | 9.78 |
+
+Rust の候補モデル処理は 655 → 533 ms で、生成全体の差 2336 ms の一部しか説明できない。Python では本体呼び出しが増加した。メモリ負荷の変動もあるため、安定した高速化は確認できていない。

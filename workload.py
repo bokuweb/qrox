@@ -311,6 +311,8 @@ def measure(args, mode, jobs, log):
                 env.pop("QROX_MTP_" + name, None)
         if args.mtp_calibrate:
             env.update(QROX_MTP_CALIBRATE="1", QROX_MTP_TRACE="1")
+        if getattr(args, "mtp_suffix", False):
+            env["QROX_MTP_SUFFIX"] = "1"
         if getattr(args, "mtp_keep_verify", False):
             env["QROX_MTP_KEEP_VERIFY"] = "1"
         if args.mtp_kv_only:
@@ -514,6 +516,8 @@ def measure(args, mode, jobs, log):
                     mtp_later_min=env.get("QROX_MTP_LATER_MIN","0") if "draft-mtp" in spec else None,
                     mtp_prefix=env.get("QROX_MTP_PREFIX","0") if "draft-mtp" in spec else None,
                     mtp_continue=env.get("QROX_MTP_CONTINUE","0") if "draft-mtp" in spec else None,
+                    mtp_suffix="draft-mtp" in spec and env.get("QROX_MTP_SUFFIX")=="1" and
+                        "QROX_MTP_CALIBRATE" not in env and "QROX_MTP_SURVEY" not in env,
                     mtp_keep_first="draft-mtp" in spec and env.get("QROX_MTP_KEEP_FIRST")=="1",
                     mtp_keep_verify="draft-mtp" in spec and env.get("QROX_MTP_KEEP_VERIFY")=="1",
                     mtp_kept_verify_rows=Path(log.name).read_bytes().count(b"QROX_MTP_KEPT_VERIFY ")
@@ -860,6 +864,8 @@ def main():
                    help="Log raw candidate IDs locally and summarize greedy MTP hits by confidence")
     p.add_argument("--mtp-min", type=float, default=None,
                    help="Drop MTP candidates below this probability before verification")
+    p.add_argument("--mtp-suffix", action="store_true",
+                   help="Extend confident greedy MTP drafts with a matching history suffix")
     p.add_argument("--mtp-keep-verify", action="store_true",
                    help="Reuse the first draft KV row during single-sequence MTP verification")
     p.add_argument("--mtp-kv-only", action="store_true",
@@ -889,10 +895,12 @@ def main():
         p.error("--mtp-deep-min must be in (0,1]")
     if args.mtp_later_min is not None and not 0 < args.mtp_later_min <= 1:
         p.error("--mtp-later-min must be in (0,1]")
-    if (args.verify_plan or args.mtp_keep_verify) and (args.mtp_survey or not args.single_only or not any(
+    if args.mtp_suffix and args.mtp_calibrate:
+        p.error("--mtp-suffix cannot calibrate copied tokens")
+    if (args.verify_plan or args.mtp_keep_verify or args.mtp_suffix) and (args.mtp_survey or not args.single_only or not any(
             mode != "base" for mode in args.modes) or any(
             drafting(mode, args.copy_key_size)[0] != ["draft-mtp"] for mode in args.modes if mode != "base")):
-        option = "--verify-plan" if args.verify_plan else "--mtp-keep-verify"
+        option = "--verify-plan" if args.verify_plan else "--mtp-suffix" if args.mtp_suffix else "--mtp-keep-verify"
         p.error(f"{option} requires --single-only and MTP-only drafting without survey")
     if args.mtp_calibrate and (not args.single_only or any(
             drafting(mode, args.copy_key_size)[0] != ["draft-mtp"] for mode in args.modes if mode != "base")):
