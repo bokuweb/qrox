@@ -487,6 +487,9 @@ def compare_modes(grouped, parallel):
         if not all("critical_prompt_ms" in r for r in rows):
             continue
         fields = [f"B={parallel}", f"mode={mode}", f"runs={len(rows)}"]
+        if any("prompt_experts" in r for r in rows):
+            budgets = sorted({r.get("prompt_experts", 8) for r in rows})
+            fields.append("prompt_experts=" + ",".join(map(str, budgets)))
         for key in ("single_tps", "seconds", "critical_prompt_ms", "critical_decode_ms"):
             if all(r.get(key) is not None for r in rows):
                 fields.append(f"{key}={median(rows,key):.3f}")
@@ -499,6 +502,10 @@ def compare_modes(grouped, parallel):
             fields.append(f"min_correct={min(r['correct'] for r in rows)}/30")
         if len(hashes)==1 and None not in hashes and all(digest(r) for r in rows):
             matched = sum(digest(r) in hashes for r in rows)
+            if parallel == 6:
+                expected = next(iter(hashes))
+                same = sum(a == b for r in rows for a, b in zip(digest(r), expected))
+                fields.append(f"exact_texts={same}/{parallel * len(rows)}")
             fields.append(f"exact_runs={matched}/{len(rows)}")
         if all(r.get("peak_rss_kib") is not None for r in rows):
             rss = median(rows, "peak_rss_kib")

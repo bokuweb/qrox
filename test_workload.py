@@ -262,6 +262,15 @@ class Rankings(unittest.TestCase):
         out = report([row("base", 2**20, "a"), row("pack6", 2**21, "b")])
         self.assertIn("exact_runs=0/1 rss_gib=2.000 delta_gib=+1.000", out)
 
+    def test_approximate_text_match_count(self):
+        def row(mode, last, k):
+            return dict(long(mode, 12), critical_prompt_ms=10000, prompt_experts=k,
+                        timings=[dict(text_hash=v) for v in "abcde" + last])
+        out = report([row("base", "f", 8), row("qrox", "g", 4), row("qrox", "f", 4)])
+        self.assertIn("prompt_experts=4", out)
+        self.assertIn("exact_texts=11/12 exact_runs=1/2", out)
+        self.assertIn("best=base", out)
+
     def test_matching_prefix(self):
         baseline = None
         for mode, ids, expected in [("qrox",[1,2],None), ("base",[1,2],2),
