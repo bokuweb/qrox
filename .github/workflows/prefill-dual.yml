@@ -2,6 +2,10 @@ name: Q8 two-tile prefill
 on:
   workflow_dispatch:
     inputs:
+      look:
+        description: Test six-column dual tiles and weight prefetch
+        type: boolean
+        default: false
       epyc_only:
         description: Skip runners without AMD EPYC
         type: boolean
@@ -41,6 +45,29 @@ jobs:
           fi
           ./build.sh --verify-only
           export QROX_Q8=1
+          if [[ "${{ inputs.look }}" == true ]]; then
+            export QROX_CONTIGUOUS=1 QROX_Q8_PREFILL_DUAL=packed
+            for pair in 0 1; do
+              export QROX_Q8_PAIR=$pair
+              for mode in base 0 2 4; do
+                export QROX_Q8_SIX_DUAL=1
+                if [[ "$mode" == base ]]; then export QROX_Q8_SIX_DUAL=0; fi
+                QROX_DUMP_DENSE="$RUNNER_TEMP/$mode" QROX_Q8_EDGES=1 QROX_Q8_LOOK=$mode build/dense 2 1 >/dev/null
+                cmp "$RUNNER_TEMP/base" "$RUNNER_TEMP/$mode"
+              done
+              echo "Matched pair=$pair"
+            done
+            export QROX_Q8_PAIR=0 QROX_STREAM=1
+            for mode in base 0 2 4 4 2 0 base; do
+              echo "Look=$mode"
+              if [[ "$mode" == base ]]; then
+                QROX_Q8_SIX_DUAL=0 QROX_DECODE_ONLY=1 build/dense 2 8
+              else
+                QROX_Q8_LOOK=$mode build/dense 2 8
+              fi
+            done
+            exit 0
+          fi
           for pair in 0 1; do
             for contiguous in 0 1; do
               for flag in 0 1 packed panel; do

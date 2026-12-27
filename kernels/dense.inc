@@ -181,7 +181,7 @@ class qrox_dense final : public tensor_traits_base {
     }
     // Share each input broadcast between two worker-owned tiles, and each
     // weight vector across all verification columns. Preserve block FMA order.
-    template<int N,bool packed=false,bool resume=false,int B> static void project_two(const Tile<B> *a,const Tile<B> *b,
+    template<int N,bool packed=false,bool resume=false,int ahead=0,int B> static void project_two(const Tile<B> *a,const Tile<B> *b,
             const Input *x,int nb,float *ya,float *yb,int stride,bool accumulate=false) {
         __m512 sa[N],sb[N];
         for(int t=0;t<N;++t) {
@@ -195,6 +195,12 @@ class qrox_dense final : public tensor_traits_base {
                 __m512i da[N],db[N];
                 for(int t=0;t<N;++t) da[t]=db[t]=_mm512_set1_epi32(in[t*pitch].correction);
                 for(int j=0;j<8;++j) {
+                    if constexpr(ahead>0) {
+                        if(base+lane+ahead<nb) {
+                            _mm_prefetch((const char*)a[ahead/B].qs[lane][j],_MM_HINT_T0);
+                            _mm_prefetch((const char*)b[ahead/B].qs[lane][j],_MM_HINT_T0);
+                        }
+                    }
                     const auto wa=_mm512_loadu_si512(a->qs[lane][j]);
                     const auto wb=_mm512_loadu_si512(b->qs[lane][j]);
                     for(int t=0;t<N;++t) {
@@ -327,7 +333,16 @@ class qrox_dense final : public tensor_traits_base {
             if(v && !std::strcmp(v,"packed")) return 2;
             return int(v && !std::strcmp(v,"1"));
         }();
-        const bool use_dual=prefill_dual && !panels && !packed_cols && width==8 && n>=16 && tiles%2==0;
+        static const int look=[] {
+            const char *v=std::getenv("QROX_Q8_LOOK");
+            return v && !strcmp(v,"2") ? 2 : v && !strcmp(v,"4") ? 4 : 0;
+        }();
+        static const bool six=[] {
+            const char *v=std::getenv("QROX_Q8_SIX_DUAL");
+            return v && !strcmp(v,"1");
+        }();
+        const bool use_dual=((prefill_dual && n>=16) || (six && n==6 && tiles>=2*nth))
+                && !panels && !packed_cols && width==8 && tiles%2==0;
         const int packed6=use_dual && prefill_dual>=2 ? n/6*6 : 0;
 #else
         constexpr int packed6=0;
@@ -414,7 +429,9 @@ class qrox_dense final : public tensor_traits_base {
                     const int r=2*(task/blocks), col=6*(task%blocks);
                     const auto *a=weights+r*count;
                     auto *y=(float*)op->data+size_t(col)*rows+16*r;
-                    if(packed6) project_two<6,true>(a,a+count,q+col*nb,nb,y,y+16,rows);
+                    if(packed6 && look==2) project_two<6,true,false,2>(a,a+count,q+col*nb,nb,y,y+16,rows);
+                    else if(packed6 && look==4) project_two<6,true,false,4>(a,a+count,q+col*nb,nb,y,y+16,rows);
+                    else if(packed6) project_two<6,true>(a,a+count,q+col*nb,nb,y,y+16,rows);
                     else project_two<6>(a,a+count,q+col*nb,nb,y,y+16,rows);
                 }
             };
