@@ -831,7 +831,7 @@ index 6624398..a1cab86 100644
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
 diff --git a/ggml/src/ggml-cpu/tiled/tiled.cpp b/ggml/src/ggml-cpu/tiled/tiled.cpp
-index 16465ac..099c8c3 100644
+index 16465ac..4ba78e2 100644
 --- a/ggml/src/ggml-cpu/tiled/tiled.cpp
 +++ b/ggml/src/ggml-cpu/tiled/tiled.cpp
 @@ -720,6 +720,7 @@ static void tiled_store_window(const float * buf, int n_src0, int n_src1, int bu
@@ -842,11 +842,22 @@ index 16465ac..099c8c3 100644
  #define TILED_MMID_GROUP 64
  
  // like tiled_store_window, but the dst columns are not contiguous: col_ptrs[j] points at the
-@@ -774,6 +775,7 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
+@@ -765,15 +766,16 @@ static void tiled_mmid_gemm_window(struct ggml_tensor * dst, const struct ggml_t
+                                    const char * src0_cur, int64_t r, int64_t k, int64_t nrows,
+                                    const int32_t * expert_rows,
+                                    const block_q8_K * const * rows,
+-                                   tiled_ws * ws) {
++                                   tiled_ws * ws, int group_rows) {
+     const int64_t ne00 = src0->ne[0];
+     const int64_t ne01 = src0->ne[1];
+ 
+-    const int64_t r_end = MIN(r + TILED_MMID_GROUP, ne01);
++    const int64_t r_end = MIN(r + group_rows, ne01);
+     const int n_src0 = (int) (r_end - r);
  
      const size_t src0_bs = ggml_type_size(src0->type);
      const int64_t src0_stride = src0->nb[1] / src0_bs;
-+    const size_t slab_bytes = (std::is_same_v<B,qrox::Pair4> || std::is_same_v<B,qrox::PairIQ> || std::is_same_v<B,qrox::Pair6>) ? 2*src0_bs : src0_bs;
++    constexpr size_t slab_bytes = sizeof(B);
  
      // the window is at most TILED_MMID_GROUP x TILED_TILE_K, so zero only that region of acc
      for (int64_t i = 0; i < n_src0; i++) {
@@ -868,7 +879,34 @@ index 16465ac..099c8c3 100644
              tiled_repack_src0<SUBBLK>(&ws->src0, n_src0, 1, BIAS, ACTBIAS);
              tiled_unpack_src1_q8_K(rows, nrows, &ws->src1, kblk, 1);
              // 16x16 microtiles sweeping the window; repack each src1 band just-in-time
-@@ -1247,3 +1249,18 @@ bool ggml_compute_forward_mul_mat_id_tiled(
+@@ -866,7 +868,13 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
+     tiled_ws * ws = (tiled_ws *) (scratch + (size_t) ith * ggml_tiled_ws_size());
+ 
+     // groups of TILED_MMID_GROUP rows; rounded up, the window tail is clamped in the gemm
+-    const int64_t ngroups = (ne01 + TILED_MMID_GROUP - 1) / TILED_MMID_GROUP;
++    int group_rows = TILED_MMID_GROUP;
++    // Only packed pairs use a block spanning two rows. Split their 512-row
++    // projections down to a microtile per worker on high-core-count hosts.
++    if (sizeof(B) == 2 * ggml_type_size(src0->type)) {
++        while (group_rows > TILED_MICRO && ne01 < int64_t(nth) * group_rows) group_rows /= 2;
++    }
++    const int64_t ngroups = (ne01 + group_rows - 1) / group_rows;
+ 
+     const int64_t g0 = (ngroups * ith) / nth;
+     const int64_t g1 = (ngroups * (ith + 1)) / nth;
+@@ -889,9 +897,9 @@ static void ggml_compute_forward_mul_mat_id_tiled_one_expert(
+         }
+ 
+         for (int64_t g = g0; g < g1; g++) {
+-            const int64_t r = g * TILED_MMID_GROUP;
++            const int64_t r = g * group_rows;
+ 
+-            tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(dst, src0, src0_cur, r, k, nrows, expert_rows, rows, ws);
++            tiled_mmid_gemm_window<B, SUBBLK, HAS_MIN, BIAS, ACTBIAS>(dst, src0, src0_cur, r, k, nrows, expert_rows, rows, ws, group_rows);
+         }
+     }
+ }
+@@ -1247,3 +1255,18 @@ bool ggml_compute_forward_mul_mat_id_tiled(
      }
      return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, scratch);
  }
