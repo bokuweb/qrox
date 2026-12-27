@@ -1,10 +1,17 @@
 import unittest
 from pathlib import Path
 
-from mtp_profile import stage_times, account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
+from mtp_profile import confidence_bins, stage_times, account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
 
 
 class MtpProfileTest(unittest.TestCase):
+    def test_confidence_excludes_unreachable_tokens_from_misses(self):
+        bins = confidence_bins([([], 0), ([0.8, 0.8, 1], 1), ([1], 1), ([0, 0.8], 0)])
+        self.assertEqual(bins[0], [0, 1, 0])
+        self.assertEqual(bins[8], [1, 1, 1])
+        self.assertEqual(bins[9], [1, 0, 1])
+        self.assertEqual(sum(map(sum, bins)), 6)
+
     def test_last_token_may_bypass_draft(self):
         samples = [([.9], 1)]
         self.assertEqual(account_for_tail(samples, 3), samples)

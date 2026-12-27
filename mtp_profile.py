@@ -66,6 +66,17 @@ def continuation(samples, threshold, *, cumulative=False):
     return saved, lost
 
 
+def confidence_bins(samples):
+    """Condition on the preceding tokens matching, since verification stops on a miss."""
+    bins = [[0, 0, 0] for _ in range(10)]
+    for steps, accepted in samples:
+        for i, confidence in enumerate(steps):
+            # After the first rejection, a draft cannot possibly be accepted.
+            bucket = min(9, int(confidence * 10))
+            bins[bucket][0 if i < accepted else 1 if i == accepted else 2] += 1
+    return bins
+
+
 def width_costs(lines):
     """Read one full-stream sweep, without mixing alternative kernel runs."""
     costs = {}
@@ -170,6 +181,7 @@ def stage_times(lines):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
+    parser.add_argument("--confidence", action="store_true", help="Bin offered tokens by confidence and prefix match")
     parser.add_argument("--timing", action="store_true", help="Serial QROX_MTP_TIMING and QROX_MTP_TRACE stage totals")
     parser.add_argument("--widths", type=Path, help="Q8 stream sweep for single-sequence traces")
     parser.add_argument("--q8-passes", action="store_true", help="Estimate logical Qwen4 target Q8 and draft output bytes for serial MTP")
@@ -188,6 +200,10 @@ def main():
             samples = account_for_tail(samples, args.generated)
         except ValueError as error:
             parser.error(str(error))
+    if args.confidence:
+        print("confidence_min accepted first_miss after_miss")
+        for i, counts in enumerate(confidence_bins(samples)):
+            print(i/10, *counts)
     if args.timing:
         print("stage_us", stage_times(args.log.read_text().splitlines()))
     if args.q8_passes:
