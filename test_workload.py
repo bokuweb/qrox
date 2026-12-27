@@ -149,6 +149,18 @@ class Rankings(unittest.TestCase):
             self.assertEqual(kernel_options(args, mode)["QROX_TARGET_CODE"], str(int(mode == "code128")))
         self.assertIn("best=base", report([single("base", 1), single("code128", 10)]))
 
+    def test_mapping_and_full_row_control(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
+        for value in ("gate", "down", "all"):
+            opts = kernel_options(args, "map-"+value)
+            self.assertEqual(opts, dict(kernel_options(args, "qrox"), QROX_MAP_EXPERTS=value))
+            row = single("map-"+value, 12)
+            self.assertNotIn("best=map-", report([row]))
+            self.assertIn("best=map-", report([single("base", 10), row]))
+            self.assertIn("best=base", report([single("base", 10, "other"), row]))
+        self.assertEqual(kernel_options(args, "head-rows"),
+                         dict(kernel_options(args, "head-signrows"), QROX_GREEDY_HEAD="rows-full"))
+
     def test_screened_head(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False)
         for mode in ("head-half", "screen4", "screen6"):

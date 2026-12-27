@@ -120,8 +120,9 @@ def prefill_dual_enabled(packed8, env):
 
 
 EPYC_MTP = {"draft4": "all4", "draft6": "pack6", "gather4": "all4", "gather6": "pack6"}
+MAP_MODES = {"map-all": "all", "map-down": "down", "map-gate": "gate"}
 HEAD_PREFIXES = ("half", "768", "832", "896", "cascade", "sign", "signrows")
-HEAD_ONLY = {"head-full", *(f"head-{prefix}" for prefix in HEAD_PREFIXES)}
+HEAD_ONLY = {"head-full", "head-rows", *(f"head-{prefix}" for prefix in HEAD_PREFIXES)}
 SCREEN_PREFIX = {f"head-{prefix}": prefix for prefix in HEAD_PREFIXES}
 SCREEN_MODES = {}
 for suffix, backend in (("4", "all4"), ("6", "pack6")):
@@ -144,7 +145,7 @@ EPYC_MODES = {**EPYC_HINT, **EPYC_REGISTERS, **EPYC_MTP, **SCREEN_MODES, "krange
 def kernel_options(args, mode):
     if mode in HEAD_ONLY:
         options = kernel_options(args, "qrox")
-        options.update(QROX_Q8="test-output", QROX_GREEDY_HEAD=SCREEN_PREFIX.get(mode, "0"))
+        options.update(QROX_Q8="test-output", QROX_GREEDY_HEAD="rows-full" if mode=="head-rows" else SCREEN_PREFIX.get(mode, "0"))
         return options
     if mode in EPYC_MODES:
         # Same Expert settings as profile-combined.sh, plus packed dense projections.
@@ -198,7 +199,8 @@ def kernel_options(args, mode):
     add_body = getattr(args, "with_body", False) and use_pack
     use_dense = add_body or mode in ("dense", "body", "combined", "body4", "dense4", "body6", "dense6") or (args.dense_spec and bool(spec))
     bf16 = mode != "base" and getattr(args, "bf16", False)
-    return dict(QROX_TARGET_CODE=str(int(mode == "code128")),
+    return dict(QROX_MAP_EXPERTS=MAP_MODES.get(mode, "0"),
+                QROX_TARGET_CODE=str(int(mode == "code128")),
                 QROX_DECODE_MASS=str(100 if mode == "base" else getattr(args, "decode_mass", 100)),
                 QROX_SKIP_BLOCKS="" if mode == "base" else (getattr(args, "skip_blocks", None) or ""),
                 QROX_PROMPT_SKIP_FFN="" if mode == "base" else (getattr(args, "prompt_skip_ffn", None) or ""),
@@ -394,7 +396,7 @@ def measure(args, mode, jobs, log):
         if mode == "replay" and b"QROX_COPY_REPLAY 4\n" not in startup:
             raise RuntimeError("Missing recurrent replay buffer, see " + log.name)
         if mode in SCREENED or mode in HEAD_ONLY:
-            if mode.endswith("-signrows") and b"QROX_PACKED_Q8 output.weight signrows" not in startup:
+            if (mode=="head-rows" or mode.endswith("-signrows")) and b"QROX_PACKED_Q8 output.weight signrows" not in startup:
                 raise RuntimeError("Missing Qwen4 row screening index")
             if startup.count(b"QROX_PACKED_Q8 output.weight") != 1:
                 raise RuntimeError("Missing packed Qwen4 output head")
@@ -471,6 +473,7 @@ def measure(args, mode, jobs, log):
         longest = {} if joint else max(rows, key=lambda r:r["completed_ms"])
         return dict(critical_prompt_ms=longest.get("prompt_ms"), critical_decode_ms=longest.get("predicted_ms"),
                     joint_six=joint, batch=batch, ubatch=args.ubatch,
+                    map_experts=env["QROX_MAP_EXPERTS"],
                     trace_io=mode != "base" and "QROX_TRACE" in env and env.get("QROX_TRACE_IO")=="1",
                     down_readahead_requested=mode != "base" and env.get("QROX_READAHEAD")=="down",
                     readahead_requested=mode != "base" and env.get("QROX_READAHEAD")=="1",
@@ -746,6 +749,8 @@ def select(results):
         def eligible(rows):
             if parallel==6:
                 return all(r["correct"]==30 for r in rows)
+            if rows[0]["mode"] in MAP_MODES and not references:
+                return False
             return not references or (len(references)==1 and
                 all(r["timings"][0]["token_hash"] in references for r in rows))
         scores = {m: statistics.median(r[metric] for r in rows)
@@ -771,7 +776,7 @@ def main():
     p.add_argument("--candidate-model", type=Path,
                    help="Experimental weights for non-base modes only. Requires base first.")
     p.add_argument("cases", type=Path)
-    p.add_argument("--modes", nargs="+", choices=["code128",*sorted(HEAD_ONLY),*EPYC_MODES,*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","hint16","hint48","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4","mtp7"],
+    p.add_argument("--modes", nargs="+", choices=["code128",*MAP_MODES,*sorted(HEAD_ONLY),*EPYC_MODES,*NATIVE_MODES,"base","qrox","dense","body","combined","q4only","body4","dense4","q6only","body6","dense6","pack6","mixed","all4","selective4","pack","pack4","dynamic","hybrid","copy4","copy8","copy16","hint16","hint48","replay","adaptive","adaptive7","adaptive-mtp","cascade","mtp1","mtp2","mtp3","mtp4","mtp7"],
                    default=["base","qrox","pack","mtp2","mtp4"])
     p.add_argument("--probe-scores", action="store_true",
                    help="Compare greedy log probabilities with base, without speed ranking")
@@ -888,6 +893,8 @@ def main():
         p.error("--probe-scores requires --single-only and base first")
     if "code128" in args.modes and (args.probe_scores or not args.single_only):
         p.error("code128 requires --single-only and no score probe")
+    if args.low_memory and MAP_MODES.keys() & set(args.modes):
+        p.error("Selective expert mapping requires repacking enabled")
     if (HEAD_ONLY | SCREENED).intersection(args.modes):
         if args.low_memory or args.probe_scores or not args.single_only:
             p.error("Head experiments require --single-only with repacking and no score probe")

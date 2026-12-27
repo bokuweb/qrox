@@ -163,6 +163,45 @@ def io_profile(lines, skip_blocks=""):
     return units, rows
 
 
+def expert_placement(lines, steps):
+    """Placement and cost per ordinary decode graph, including process-wide I/O."""
+    lines = list(lines)
+    graphs = decode_graphs(lines, steps)
+    units, counters = io_profile(lines)
+    banks = []
+    active = False
+    for line in lines:
+        if line.rstrip() == "QROX_GRAPH_BEGIN":
+            active = True
+            record = None
+        elif line.startswith("QROX_BANKS "):
+            if not active or record is not None:
+                raise ValueError("Unexpected expert placement")
+            record = tuple(map(int, line.split()[1:]))
+            if len(record) != 6 or min(record) < 0:
+                raise ValueError("Invalid expert placement")
+        elif line.rstrip() == "QROX_GRAPH_END":
+            if record is None:
+                raise ValueError("Missing expert placement")
+            banks.append(record)
+            active = False
+    if len(set(banks[-steps:])) != 1:
+        raise ValueError("Placement changed during generation")
+    layout = banks[-1]
+    if sum(layout[:3]) != 80 or sum(layout[3:]) != 40:
+        raise ValueError("Expected separate gate, up and down for 40 layers")
+    result = dict(zip(("gate_up_mapped", "gate_up_repacked", "gate_up_other",
+                       "down_mapped", "down_repacked", "down_other"), layout))
+    for name, prefix, calls in (("gate_up", "EXPERT_GATE_UP_", 80),
+                                ("down", "EXPERT_DOWN_", 40), ("head", "Q8_OUTPUT_", 1)):
+        if any(sum(n for key, n, _ in g if key.startswith(prefix)) != calls for g in graphs):
+            raise ValueError("Incomplete expert or output trace")
+        result[name + "_us"] = sum(us for g in graphs for key, _, us in g if key.startswith(prefix)) / steps
+    for index, unit in enumerate(units, 3):
+        result[unit] = sum(r[index] for r in counters[-steps:]) / steps
+    return result
+
+
 def shared_routes(lines, *, timings=False):
     """Each routed layer logs once before the CPU reports its graph."""
     lines = list(lines)
@@ -356,6 +395,7 @@ if __name__ == "__main__":
     phase.add_argument("--q8-reuse", action="store_true", help="summarize native --reuse-q8 matrix columns and MACs")
     phase.add_argument("--prompt-costs", action="store_true", help="group B>6 timings and estimate isolated speedups")
     phase.add_argument("--shared-routes", action="store_true", help="summarize --prompt-shared or --prompt-history routing per graph")
+    phase.add_argument("--expert-placement", type=int, metavar="STEPS", help="mean decode costs and buffer counts from --trace-io")
     phase.add_argument("--io", action="store_true", help="per-graph process I/O counters and traced operation time")
     phase.add_argument("--six-launch", action="store_true", help="time between the first and last slot launch")
     phase.add_argument("--ffn-plan", choices=("balanced", "aggressive"), help="derive an experimental 40-layer --prompt-plan from FFN profiling")
@@ -409,6 +449,14 @@ if __name__ == "__main__":
             _, tokens, before, after, slots, expert, q8, ops = map(sum, zip(*(r[1:] for r in rows)))
             print(f"routed_expert_us={expert} routed_q8_us={q8} routed_op_us={ops}")
             print(f"experts_remaining={after/before:.3%} mean_slots={slots/tokens:.3f}")
+        elif args.expert_placement is not None:
+            if len(args.files) > 1:
+                parser.error("use one log per placement analysis")
+            try:
+                for key, value in expert_placement(lines, args.expert_placement).items():
+                    print(key, value)
+            except ValueError as e:
+                parser.error(str(e))
         elif args.io:
             if len(args.files) > 1:
                 parser.error("use one log per I/O analysis")

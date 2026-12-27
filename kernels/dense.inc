@@ -45,7 +45,7 @@ class qrox_dense final : public tensor_traits_base {
     static bool row_mode() {
         static const bool enabled=[] {
             auto *mode=std::getenv("QROX_GREEDY_HEAD");
-            return mode && !std::strcmp(mode,"signrows");
+            return mode && (!std::strcmp(mode,"signrows") || !std::strcmp(mode,"rows-full"));
         }();
         return enabled;
     }
@@ -656,7 +656,8 @@ private:
             auto dot=ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->vec_dot;
             auto *bits=(const qrox_sign::Bits*)((const char*)w->data+ggml_nbytes(w));
             auto *scale=(const float*)(bits+rows);
-            const bool screen=n==1 && !std::strcmp(w->name,"output.weight");
+            const bool screen=n==1 && !std::strcmp(w->name,"output.weight") &&
+                              !std::strcmp(std::getenv("QROX_GREEDY_HEAD"),"signrows");
             for(int c=0;c<n;++c) {
                 auto *src=(const float*)((const char*)x->data+(c%x->ne[1])*x->nb[1]+
                     (c/x->ne[1]%x->ne[2])*x->nb[2]+(c/x->ne[1]/x->ne[2])*x->nb[3]);

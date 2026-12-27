@@ -2,7 +2,7 @@ import contextlib
 import io
 import unittest
 
-from trace import verify_graphs, qsa_profile, q8_reuse, prompt_costs, shared_routes, ffn_plan, io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
+from trace import expert_placement, verify_graphs, qsa_profile, q8_reuse, prompt_costs, shared_routes, ffn_plan, io_profile, six_launch_us, ffn_changes, decode_graphs, prompt_graphs, report
 
 
 def graph(width="1", us=8):
@@ -13,6 +13,23 @@ def graph(width="1", us=8):
 
 
 class TraceTests(unittest.TestCase):
+    def test_placement(self):
+        def step(width="1", layout="16 64 0 40 0 0"):
+            g = graph(width)
+            g[1:1] = ["QROX_BANKS "+layout, "QROX_IO pageins bytes 3 1024"]
+            g[-1:-1] = ["QROX_OP EXPERT_GATE_UP_q4_K 48 10",
+                        "QROX_OP EXPERT_GATE_UP_q5_K 32 8", "QROX_OP EXPERT_DOWN_q6_K 40 6"]
+            return g
+        lines = step("7_PLUS") + step()
+        out = expert_placement(lines, 1)
+        self.assertEqual((out["gate_up_repacked"], out["down_mapped"]), (64, 40))
+        self.assertEqual((out["gate_up_us"], out["down_us"], out["bytes"]), (18, 6, 1024))
+        for bad in ("80 0 0 40 0 0", "16 64 0 39 0 0", "16 64 0 40 1 -1"):
+            with self.assertRaises(ValueError):
+                expert_placement(lines + step(layout=bad), 2)
+        with self.assertRaises(ValueError):
+            expert_placement([l for l in lines if not l.startswith("QROX_BANKS")], 1)
+
     def test_verify_graphs(self):
         target = graph("3")
         target[-2] = "QROX_OP Q8_OUTPUT_B3 1 18"

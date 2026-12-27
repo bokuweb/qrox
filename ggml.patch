@@ -681,7 +681,7 @@ index 72a7519..0ff2d02 100644
      const int qk = QK8_0;
      const int nb = n / qk;
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index a645f2b..4345fa4 100644
+index a645f2b..5e112e5 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1,6 +1,7 @@
@@ -951,7 +951,7 @@ index a645f2b..4345fa4 100644
 +        }
 +        if (trace) {
 +            int key=node->op;
-+            if (key==GGML_OP_MUL_MAT_ID) key=qrox_expert_key(node,n_fused,trace_types);
++            if (key==GGML_OP_MUL_MAT_ID) key=qrox_expert_key(&stats,node,n_fused,trace_types);
 +            if (key==GGML_OP_MUL_MAT) key=node->src[0]->type==GGML_TYPE_Q8_0 ? qrox_dense_key(node) : qrox_mm_key(&stats,node->src[0]);
 +            stats.calls[key]++;
 +            if(node_n+1<cgraph->n_nodes) {
@@ -1088,7 +1088,7 @@ index f188691..d46d3da 100644
          const int64_t i0     = ir % n_embd;
          const int64_t idst   = (ir / n_embd) % hc;
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..87f5ef5 100644
+index 6624398..5ee11d1 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -1121,7 +1121,7 @@ index 6624398..87f5ef5 100644
          const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
          const size_t nbw2 = nbw1*ne11;
          const size_t nbw3 = nbw2*ne12;
-@@ -4924,9 +4934,59 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +4934,70 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
@@ -1163,6 +1163,17 @@ index 6624398..87f5ef5 100644
 +        (cur->ne[1]%16==0 || (cur->ne[0]==8192 && cur->ne[1]==260)) &&
 +        (cur->ne[0]==256 || cur->ne[0]==512 || cur->ne[0]==2048 ||
 +         cur->ne[0]==4096 || cur->ne[0]==8192)) return &dense;
++    // Leave selected Qwen4 expert banks in the GGUF mapping. Dense
++    // projections (including the vocabulary) retain their normal dispatch.
++    static const char *mapped=std::getenv("QROX_MAP_EXPERTS");
++    if (mapped && cur->ne[2]==256 && cur->ne[3]==1 &&
++        (cur->type==GGML_TYPE_IQ4_XS || cur->type==GGML_TYPE_Q4_K ||
++         cur->type==GGML_TYPE_Q5_K || cur->type==GGML_TYPE_Q6_K)) {
++        const bool gate=cur->ne[0]==2048 && (cur->ne[1]==512 || cur->ne[1]==1024);
++        const bool down=cur->ne[0]==512 && cur->ne[1]==2048;
++        if ((gate && !std::strcmp(mapped,"gate")) || (down && !std::strcmp(mapped,"down")) ||
++            ((gate || down) && !std::strcmp(mapped,"all"))) return nullptr;
++    }
 +    static const ggml::cpu::repack::qrox_traits packed;
 +    static const char *mode=std::getenv("QROX_PACK");
 +    static const char *iq=std::getenv("QROX_IQ4");
@@ -1181,7 +1192,7 @@ index 6624398..87f5ef5 100644
      // instance for Q1_0
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
-@@ -5265,7 +5325,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+@@ -5265,7 +5336,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
                             /* .alloc_buffer_n       = */ nullptr,
                             /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
                             /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX

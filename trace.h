@@ -29,6 +29,7 @@ enum { QROX_WIDTHS=7, QROX_DENSE_START=GGML_OP_COUNT+3, QROX_MM_START=QROX_DENSE
 struct qrox_stats {
     struct qrox_io io;
     int advised, failed;
+    int placement[2][3];
     int64_t us[QROX_GROUPS];
     int calls[QROX_GROUPS];
     const struct ggml_tensor *weights[16];
@@ -38,7 +39,13 @@ static void qrox_trace_init(struct qrox_stats *stats) {
     const char *io=getenv("QROX_TRACE_IO");
     if(io && !strcmp(io,"1")) stats->io=qrox_io_snapshot();
 }
-static int qrox_expert_key(const struct ggml_tensor *node, int fused, bool types) {
+static int qrox_expert_key(struct qrox_stats *stats, const struct ggml_tensor *node, int fused, bool types) {
+    if (stats->io.valid) {
+        const struct ggml_tensor *w=node->src[0];
+        const char *name=w->buffer ? ggml_backend_buffer_name(w->buffer) : "";
+        const int bank=!strcmp(name,"CPU_Mapped") ? 0 : !strcmp(name,"CPU_REPACK") ? 1 : 2;
+        stats->placement[w->ne[0]==512][bank]++;
+    }
     const int kind = fused ? 0 : node->src[0]->ne[0]==512 ? 2 : 1;
     return types ? QROX_EXPERT_START+3*node->src[0]->type+kind : GGML_OP_COUNT+kind;
 }
@@ -69,6 +76,10 @@ static void qrox_report(const struct qrox_stats *stats) {
     const struct qrox_io before=stats->io;
     const struct qrox_io after=before.valid ? qrox_io_snapshot() : before;
     fprintf(stderr,"QROX_GRAPH_BEGIN\n");
+    if(before.valid) {
+        const int *g=stats->placement[0], *d=stats->placement[1];
+        fprintf(stderr,"QROX_BANKS %d %d %d %d %d %d\n",g[0],g[1],g[2],d[0],d[1],d[2]);
+    }
     if(stats->advised) fprintf(stderr,"QROX_READAHEAD %d %d\n",stats->advised,stats->failed);
     if(after.valid && after.faults>=before.faults && after.reads>=before.reads) {
 #if defined(__APPLE__)
