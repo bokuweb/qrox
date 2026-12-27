@@ -1,7 +1,7 @@
 import unittest
 from pathlib import Path
 
-from mtp_profile import confidence_bins, stage_times, account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
+from mtp_profile import cache_stats, confidence_bins, stage_times, account_for_tail, q8_pass_bytes, continuation, rounds, width_costs, projection_ratio
 
 
 class MtpProfileTest(unittest.TestCase):
@@ -94,6 +94,14 @@ QROX_MTP_ACCEPT 0 1""".splitlines()
         self.assertEqual(q8_pass_bytes(samples, trace), (2*2401189888, 4*540344320))
         self.assertEqual(stage_times(trace), dict(cache=12, draft=46, sample=7,
                                                    accepted=17, rejected=12, dropped=24))
+        self.assertEqual(cache_stats(trace), dict(calls=2, rows=4, kept=0))
+        kept = trace.copy()
+        kept[4] = "QROX_MTP_KEPT 1"
+        self.assertEqual(cache_stats(kept), dict(calls=1, rows=3, kept=1))
+        self.assertEqual(stage_times(kept)["cache"], 8)
+        for broken in (kept[:5]+kept[4:], trace[:4]+["QROX_MTP_KEPT 2"], trace+["QROX_MTP_KEPT 1"]):
+            with self.assertRaises(ValueError):
+                cache_stats(broken)
         for broken in (trace[:-1], trace[2:], ["QROX_MTP_US draft 2 1"]):
             with self.assertRaises(ValueError):
                 stage_times(broken)

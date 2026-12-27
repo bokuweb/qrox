@@ -179,6 +179,28 @@ def stage_times(lines):
     return totals
 
 
+def cache_stats(lines):
+    """Count post-prompt catch-up work in a serial timing trace."""
+    calls = rows = kept = 0
+    started = first_drop = False
+    for line in lines:
+        if line.startswith("QROX_MTP_US draft "):
+            started = True
+            first_drop = False
+        elif line.startswith("QROX_MTP_DROP "):
+            first_drop = started and line.split()[2] == "1"
+        elif line.startswith("QROX_MTP_KEPT "):
+            if not first_drop or line.strip() != "QROX_MTP_KEPT 1":
+                raise ValueError("Expected one retained row after a first-token drop")
+            kept += 1
+            first_drop = False
+        elif started and line.startswith("QROX_MTP_US cache "):
+            first_drop = False
+            calls += 1
+            rows += int(line.split()[2])
+    return dict(calls=calls, rows=rows, kept=kept)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
@@ -206,7 +228,9 @@ def main():
         for i, counts in enumerate(confidence_bins(samples)):
             print(i/10, *counts)
     if args.timing:
-        print("stage_us", stage_times(args.log.read_text().splitlines()))
+        lines = args.log.read_text().splitlines()
+        print("stage_us", stage_times(lines))
+        print("cache", cache_stats(lines))
     if args.q8_passes:
         target, draft = q8_pass_bytes(samples, args.log.read_text().splitlines())
         print("logical_bytes target_q8", target, "draft_output", draft, "combined", target + draft)

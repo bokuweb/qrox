@@ -574,3 +574,29 @@ done
 | 4 | 型別 | 7.59 | 52.45% | 4.95% |
 
 型別では Q4_K gate/up が 17.79%、Q5_K down が 17.18%。両者で計 34.97% を占める。1 ステップあたりの中央値と第 95 百分位はそれぞれ 20.75 / 49.20 ms と 19.88 / 43.52 ms。Q6_K down は 4.00%。同期やメモリ待ちも含み、32 GiB のメモリに全重みが収まらない。スレッド数の優劣や EPYC での時間配分はこの結果から判断できない。
+
+## MTP 先頭行の再利用
+
+UD-Q4_K_M、M1 Pro 32 GiB、4 スレッド、同じ合成日本語入力 55 トークン、貪欲生成 128 トークン。計測順は無効 → 有効 → 有効 → 無効。[各試行の集計](mtp-keep.jsonl) の hash は生成 ID 列、trace_hash は STEP・DROP・ACCEPT 行を改行で連結した文字列の SHA-256。全試行で両者がそれぞれ一致し、生成 ID は通常の llama.cpp の記録とも一致した。74 候補中 51 採用。入力処理後、候補計算開始以降の MTP キャッシュ更新だけを集計した。
+
+| KEEP_FIRST | 更新回数 | 更新行数 | 再利用行数 | 更新 ms | 単独生成 tok/s |
+|---|---:|---:|---:|---:|---:|
+| 0 | 76 | 150 | 0 | 461.75 | 6.753 |
+| 1 | 46 | 120 | 30 | 378.64 | 6.549 |
+| 1 | 46 | 120 | 30 | 362.50 | 6.100 |
+| 0 | 76 | 150 | 0 | 558.96 | 6.050 |
+
+更新時間の平均は 510.35 → 370.57 ms。デコード全体は 19.90 → 20.11 秒で、速度向上は確認できなかった。通常生成との速度比較は今回の 4 試行には含まない。計測の同期とメモリ不足によるページングの影響を含む。
+
+```sh
+for entry in 0-a 1-a 1-b 0-b; do
+  out="build/keep-$entry"
+  QROX_MTP_BACKOFF=0 QROX_MTP_BACKOFF_DROP=0 QROX_MTP_VOCAB=ctx16 QROX_MTP_KEEP_FIRST=${entry%-*} \
+  QROX_MTP_CACHE_ONLY=1 QROX_MTP_TRACE=1 QROX_VERIFY_DOT=1 QROX_MTP_PREFIX=0.95 \
+  QROX_MTP_TIMING=1 python3 workload.py "$model" build/synthetic.json --threads 4 \
+    --ctx 1024 --single-only --low-memory --modes mtp4 --mtp-min 0.8 --runs 1 --out "$out"
+  python3 mtp_profile.py "$out/mtp4-0-1.log" --generated 128 --timing --q8-passes >"$out/stats"
+  head -3 "$out/stats"
+  if [[ "$entry" == 1-* ]]; then grep -c "^QROX_MTP_KEPT" "$out/mtp4-0-1.log"; fi
+done
+```
