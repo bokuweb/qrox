@@ -2,6 +2,10 @@ name: Compare packed Q4/Q5 or Q6 scale factors
 on:
   workflow_dispatch:
     inputs:
+      six:
+        description: Compare packed Expert decode on six-request routes
+        type: boolean
+        default: false
       teams:
         description: Compare 32-worker team assignment against wide tiles
         type: boolean
@@ -101,6 +105,11 @@ jobs:
           if [[ "${{ inputs.align }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.layout }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
+          if [[ "${{ inputs.six }}" == true ]]; then
+            ./profile-combined.sh 2 640 six
+            ./profile-combined.sh 2 640 six-upstream
+            exit 0
+          fi
           if [[ "${{ inputs.teams }}" == true ]]; then
             export QROX_EXPERT_WIDTH=wide QROX_TILE_VNNI=1 QROX_PACK=1 QROX_IQ4=1 QROX_Q4=1 QROX_Q6=1 QROX_ROUTES=1
             for teams in 0 1; do

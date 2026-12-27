@@ -6,7 +6,7 @@ reps=${2:-100}
 dir=$(mktemp -d "$PWD/build/profile.XXXXXX")
 echo "$dir"
 compare=${QROX_COMPARE_ROWS:-0}
-if [[ ${QROX_COMPARE_ALIGN:-0} == 1 || ${QROX_COMPARE_HOT:-0} == 1 || ${QROX_COMPARE_IQ:-0} == 1 || ${QROX_COMPARE_GROUP:-0} == 1 || ${QROX_COMPARE_LOOK:-0} == 1 || ${QROX_COMPARE_JOIN:-0} == 1 || ${QROX_COMPARE_FOLD:-0} == 1 || ${QROX_COMPARE_DIRECT:-0} == 1 || ${QROX_COMPARE_FACTORS:-0} == 1 || ${QROX_COMPARE_BIAS:-0} == 1 || ${QROX_COMPARE_REUSE:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_SIX:-0} == 1 || ${QROX_COMPARE_ALIGN:-0} == 1 || ${QROX_COMPARE_HOT:-0} == 1 || ${QROX_COMPARE_IQ:-0} == 1 || ${QROX_COMPARE_GROUP:-0} == 1 || ${QROX_COMPARE_LOOK:-0} == 1 || ${QROX_COMPARE_JOIN:-0} == 1 || ${QROX_COMPARE_FOLD:-0} == 1 || ${QROX_COMPARE_DIRECT:-0} == 1 || ${QROX_COMPARE_FACTORS:-0} == 1 || ${QROX_COMPARE_BIAS:-0} == 1 || ${QROX_COMPARE_REUSE:-0} == 1 ]]; then
     [[ $compare == 0 && -z ${QROX_COMPARE_WIDTH:-} ]] || exit 2
     compare=1
     export PROFILE_REFERENCE="$dir"
@@ -19,7 +19,9 @@ if [[ -n ${QROX_COMPARE_WIDTH:-} ]]; then
 fi
 if [[ $compare == 1 ]]; then
     export QROX_PACK=${QROX_PACK:-1}
-    if [[ ${QROX_COMPARE_TILE6:-0} == 1 ]]; then
+    if [[ ${QROX_COMPARE_SIX:-0} == 1 ]]; then
+        echo "base = four columns, qrox = six columns (decode)"
+    elif [[ ${QROX_COMPARE_TILE6:-0} == 1 ]]; then
         if [[ ${QROX_COMPARE_VNNI:-0} == 1 ]]; then
             echo "base = Q6 with weight sums, qrox = VNNI correction only, pair6=${QROX_TILE_PAIR6:-0}"
         else
@@ -83,7 +85,10 @@ for v in base qrox qrox base; do
     i=$((i+1))
     if [[ $i == 1 ]]; then export PROFILE_WRITE=1; else unset PROFILE_WRITE; fi
     if [[ $v == qrox && ${QROX_PACK:-0} == 1 ]]; then export PROFILE_PACK=1; else unset PROFILE_PACK; fi
-    if [[ ${QROX_COMPARE_TILE6:-0} == 1 ]]; then
+    if [[ ${QROX_COMPARE_SIX:-0} == 1 ]]; then
+        export PROFILE_PACK=1 QROX_SHARE_SIX=0
+        if [[ $v == qrox ]]; then export QROX_SHARE_SIX=1; fi
+    elif [[ ${QROX_COMPARE_TILE6:-0} == 1 ]]; then
         export PROFILE_PACK=1 QROX_EXPERT_WIDTH=wide
         if [[ ${QROX_COMPARE_VNNI:-0} == 1 ]]; then
             export QROX_TILE_VNNI=0

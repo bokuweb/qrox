@@ -13,6 +13,7 @@ uint32_t qrox_plan(uint32_t, uint32_t, uint32_t, uint32_t, struct qrox_span *);
 static inline void qrox_routes(const void *ids, size_t stride, size_t pitch, int tokens, const char *weight) {
     const char *enabled = getenv("QROX_ROUTES");
     if (enabled && ((!strcmp(enabled,"capture") && tokens==512) ||
+                    (!strcmp(enabled,"six") && tokens==6) ||
                     (!strcmp(enabled,"decode") && tokens==1))) {
         // Explicit synthetic fixture recording only. One byte per selected expert.
         static const char hex[]="0123456789abcdef";
@@ -26,7 +27,7 @@ static inline void qrox_routes(const void *ids, size_t stride, size_t pitch, int
             line[j+1]=hex[id&15];
         }
         line[16*tokens]=0;
-        fprintf(stderr,"%s %s\n",tokens==1 ? "QROX_STEP" : "QROX_CAPTURE",line);
+        fprintf(stderr,"%s %s\n",tokens==1 ? "QROX_STEP" : tokens==6 ? "QROX_SIX" : "QROX_CAPTURE",line);
         return;
     }
     if (!enabled) return;

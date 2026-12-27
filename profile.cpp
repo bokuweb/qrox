@@ -14,11 +14,17 @@
 #include "repack-test.hpp"
 
 // Synthetic ledger, first 512 tokens of 39 layers (last layer prunes outputs).
-static std::vector<uint8_t> routes;
-static bool load_routes(const char *path) {
+static std::vector<uint8_t> routes, six;
+static bool load_routes(const char *path, std::vector<uint8_t>& routes, int stride, int count) {
     FILE *f=fopen(path,"rb");
     if(!f) return false;
-    routes.resize(39*512*8);
+    if(fseek(f,0,SEEK_END)!=0) { fclose(f); return false; }
+    long bytes=ftell(f);
+    if(bytes<8*stride || bytes%stride || bytes>16*1024*1024 || (count && bytes!=stride*count)) {
+        fclose(f); return false;
+    }
+    rewind(f);
+    routes.resize(bytes);
     bool ok=fread(routes.data(),1,routes.size(),f)==routes.size() && fgetc(f)==EOF && !ferror(f);
     fclose(f);
     for(size_t i=0;i<routes.size();i+=8)
@@ -83,11 +89,15 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
             const char *value=getenv(key);
             return value && std::string(value)=="1";
         };
-        const bool strict=enabled("QROX_COMPARE_MINS") || enabled("QROX_COMPARE_ALIGN");
+        const bool strict=enabled("QROX_COMPARE_SIX") || enabled("QROX_COMPARE_MINS") || enabled("QROX_COMPARE_ALIGN");
         float max_error=0;
         uint64_t hash=1469598103934665603ULL;
         for (int i=b>=128?-2:-8; i<iterations; ++i) {
-            if(!routes.empty() && b>=128) {
+            if(!six.empty() && b==6) {
+                const int64_t count=six.size()/48;
+                const int64_t row=i<0 ? count+i : (2LL*i+1)*count/(2LL*iterations);
+                std::copy_n(six.begin()+row*48,48,(int32_t*)ids->data);
+            } else if(!routes.empty() && b>=128) {
                 // Stratified layers. Reuse the same routes for both backends and all formats.
                 int layer=i<0 ? 39+i : (2*i+1)*39/(2*iterations);
                 std::copy_n(routes.begin()+layer*512*8,b*8,(int32_t*)ids->data);
@@ -137,10 +147,17 @@ int main(int argc,char **argv) {
     int nth=argc>1?atoi(argv[1]):8, reps=argc>2?atoi(argv[2]):100;
     if (nth<1 || nth>256 || reps<1) return 2;
     if(const char *path=getenv("PROFILE_ROUTES")) {
-        if(!load_routes(path) || getenv("PROFILE_CONCENTRATED")) {
+        if(!load_routes(path,routes,512*8,39) || getenv("PROFILE_CONCENTRATED")) {
             fprintf(stderr,"Invalid or conflicting route fixture %s\n",path);
             return 2;
         }
+    }
+    if(const char *path=getenv("PROFILE_SIX")) {
+        if(!load_routes(path,six,48,0) || getenv("PROFILE_CONCENTRATED") || !routes.empty()) {
+            fprintf(stderr,"Invalid or conflicting six-request fixture %s\n",path);
+            return 2;
+        }
+        fprintf(stderr,"Six-request records: %zu\n",six.size()/48);
     }
     ggml_cpu_init();
     auto params=ggml_threadpool_params_default(nth);

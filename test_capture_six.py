@@ -1,0 +1,20 @@
+import unittest
+
+from capture_six import extract, passes
+
+
+class SixCapture(unittest.TestCase):
+    def test_shared_and_disjoint(self):
+        rows = bytes(range(8))*5 + bytes(range(1, 9))
+        lines = [b"ignored", b"QROX_SIX "+rows.hex().encode()+b"\n"]
+        self.assertEqual(extract(lines), rows)
+        self.assertEqual(passes(rows), ({5: 1, 6: 7, 1: 1}, [17, 9]))
+        self.assertEqual(passes(bytes(range(48))), ({1: 48}, [48, 48]))
+
+    def test_reject_invalid(self):
+        for sample in (bytes(48), bytes(range(47)), b""):
+            with self.assertRaises(ValueError):
+                passes(sample)
+        for lines in ([], [b"QROX_SIX a2"]):
+            with self.assertRaises(ValueError):
+                extract(lines)

@@ -153,7 +153,12 @@ class qrox_traits final : public tensor_traits_base {
             if(v && !std::strcmp(v,"6")) return 6;
             return 4;
         }();
-        int width=4;
+        // A fifth or sixth request can share the unpacked rows of a popular Expert.
+        static const bool share_six=[] {
+            const char *v=std::getenv("QROX_SHARE_SIX");
+            return v && !std::strcmp(v,"1");
+        }();
+        int width=share_six && ids->ne[1]>=5 && ids->ne[1]<=6 ? 6 : 4;
         if(ids->ne[1]>8) {
             if(prefill_width>0) width=prefill_width;
             else if(w->type==GGML_TYPE_Q6_K) width=k==2048 || prefill_width<0 ? 4 : 6;
