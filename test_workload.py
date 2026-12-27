@@ -225,16 +225,11 @@ class Rankings(unittest.TestCase):
             self.assertEqual(kernel_options(args, mode)["QROX_PROMPT_HISTORY"], "2")
         self.assertEqual(kernel_options(args, "base")["QROX_PROMPT_HISTORY"], "0")
         self.assertEqual(kernel_options(args, "qrox")["QROX_HISTORY_MASS"], "0")
-        self.assertEqual(kernel_options(args, "qrox")["QROX_HISTORY_TRIM"], "0")
-        args.history_trim = True
-        self.assertEqual(kernel_options(args, "base")["QROX_HISTORY_TRIM"], "0")
-        self.assertEqual(kernel_options(args, "qrox")["QROX_HISTORY_TRIM"], "1")
         args.history_mass = 50
         self.assertEqual(kernel_options(args, "qrox")["QROX_HISTORY_MASS"], "50")
         self.assertEqual(kernel_options(args, "base")["QROX_HISTORY_MASS"], "0")
-        result = report([long("base", 15), dict(long("qrox", 9), prompt_history=2, history_mass=50, history_trim=True, critical_prompt_ms=None)])
+        result = report([long("base", 15), dict(long("qrox", 9), prompt_history=2, history_mass=50, critical_prompt_ms=None)])
         self.assertIn("history_mass=50", result)
-        self.assertIn("history_trim=1", result)
         self.assertIn("prompt_history=2", result)
         self.assertIn("best=base", result)
 

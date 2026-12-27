@@ -179,7 +179,6 @@ def kernel_options(args, mode):
     return dict(QROX_DECODE_MASS=str(100 if mode == "base" else getattr(args, "decode_mass", 100)),
                 QROX_SKIP_BLOCKS="" if mode == "base" else (getattr(args, "skip_blocks", None) or ""),
                 QROX_PROMPT_SKIP_FFN="" if mode == "base" else (getattr(args, "prompt_skip_ffn", None) or ""),
-                QROX_HISTORY_TRIM=str(int(mode != "base" and getattr(args, "history_trim", False))),
                 QROX_HISTORY_MASS=str(0 if mode == "base" else getattr(args, "history_mass", 0)),
                 QROX_PROMPT_HISTORY=str(0 if mode == "base" else getattr(args, "prompt_history", 0)),
                 QROX_PROMPT_SHARED=str(0 if mode == "base" else getattr(args, "prompt_shared", 0)),
@@ -439,7 +438,6 @@ def measure(args, mode, jobs, log):
                     joint_six=joint, batch=batch, ubatch=args.ubatch,
                     trace_io=mode != "base" and "QROX_TRACE" in env and env.get("QROX_TRACE_IO")=="1",
                     readahead_requested=mode != "base" and env.get("QROX_READAHEAD")=="1",
-                    history_trim=bool(int(env["QROX_HISTORY_TRIM"])),
                     history_mass=int(env["QROX_HISTORY_MASS"]),
                     prompt_history=int(env["QROX_PROMPT_HISTORY"]),
                     prompt_shared=int(env["QROX_PROMPT_SHARED"]),
@@ -614,8 +612,6 @@ def compare_modes(grouped, parallel):
             fields.append("decode_mass=" + ",".join(map(str, sorted({r.get("decode_mass", 100) for r in rows}))))
         if any(r.get("prompt_skip_ffn") for r in rows):
             fields.append("skip_ffn=" + "|".join(sorted({r.get("prompt_skip_ffn") or "none" for r in rows})))
-        if any(r.get("history_trim") for r in rows):
-            fields.append("history_trim=1")
         if any(r.get("history_mass") for r in rows):
             fields.append("history_mass=" + ",".join(map(str, sorted({r.get("history_mass", 0) for r in rows}))))
         if any(r.get("prompt_history") for r in rows):
@@ -755,8 +751,6 @@ def main():
                    help="Approximate Qwen4 only: omit fixed blocks 1..38 throughout prefill and generation")
     p.add_argument("--prompt-skip-ffn", type=ffn_layers, default=None,
                    help="Approximate Qwen4 prefill by skipping FFNs in comma-separated layers 0..38")
-    p.add_argument("--history-trim", action="store_true",
-                   help="Drop weakest history routes while preserving --history-mass and --prompt-history")
     p.add_argument("--history-mass", type=int, choices=(40, 50, 60), default=0,
                    help="With --prompt-history, restore missing routes up to this percentage of router weight")
     routing = p.add_mutually_exclusive_group()
@@ -791,8 +785,6 @@ def main():
                    help="Stop extending a draft below this cumulative probability")
     p.add_argument("--hint-schema", type=Path, help="JSON with record regex and response template for hint16/48")
     args = p.parse_args()
-    if args.history_trim and not args.history_mass:
-        p.error("--history-trim requires --history-mass")
     if args.history_mass and not args.prompt_history:
         p.error("--history-mass requires --prompt-history")
     if set(args.modes) & {"hint16", "hint48"}:

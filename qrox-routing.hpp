@@ -29,20 +29,12 @@ inline int qrox_history_mass() {
     return pct;
 }
 
-inline bool qrox_history_trim() {
-    static const bool enabled=[] {
-        const char * v=std::getenv("QROX_HISTORY_TRIM");
-        return v && !std::strcmp(v,"1");
-    }();
-    return enabled;
-}
-
 // Batch-local approximation. Keep the union of the first 'floor' experts,
 // then reuse those weights for lower-ranked routes up to rank six.
 struct qrox_route_stats { int before=0, after=0, slots=0; };
 inline qrox_route_stats qrox_shared_routes(float * out, const float * w, const int32_t * ids,
                                           size_t stride, int tokens, int floor, int width=0,
-                                          int mass_pct=qrox_history_mass(), bool trim=qrox_history_trim()) {
+                                          int mass_pct=qrox_history_mass()) {
     bool seen[256]={}, hot[256]={};
     qrox_route_stats stats;
     for (int t=0;t<tokens;++t) {
@@ -84,17 +76,6 @@ inline qrox_route_stats qrox_shared_routes(float * out, const float * w, const i
                 history[id]=true;
                 if (!hot[id]) { hot[id]=true; ++stats.after; }
                 ++stats.slots;
-            }
-            // Keep the history intact for the next token. Drop only the
-            // weakest current contributions that fit within the mass budget.
-            if (trim) {
-                for (int j=7;j>=floor;--j) {
-                    if (!(out[j]>0)) continue;
-                    if (kept-out[j]<sum*(0.01f*mass_pct)) break;
-                    kept-=out[j];
-                    out[j]=0;
-                    --stats.slots;
-                }
             }
         }
         if (kept>0) {
