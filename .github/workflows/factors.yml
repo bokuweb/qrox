@@ -2,6 +2,10 @@ name: Compare packed Q4/Q5 or Q6 scale factors
 on:
   workflow_dispatch:
     inputs:
+      teams:
+        description: Compare 32-worker team assignment against wide tiles
+        type: boolean
+        default: false
       align:
         description: Compare masked lane-local Q4/Q5 word assembly on EPYC
         type: boolean
@@ -97,6 +101,17 @@ jobs:
           if [[ "${{ inputs.align }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.layout }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
+          if [[ "${{ inputs.teams }}" == true ]]; then
+            export QROX_EXPERT_WIDTH=wide QROX_TILE_VNNI=1 QROX_PACK=1 QROX_IQ4=1 QROX_Q4=1 QROX_Q6=1 QROX_ROUTES=1
+            for teams in 0 1; do
+              QROX_TILE_TEAMS=$teams QROX_DUMP_TEAMS=/tmp/out-$teams build/verify 32 2>&1 | tee /tmp/check-$teams
+            done
+            grep -E 'experts=[1-9].*team_strip=64$' /tmp/check-1
+            grep -E 'experts=[1-9].*team_strip=128$' /tmp/check-1
+            cmp /tmp/out-0 /tmp/out-1
+            echo "Teams bitwise match"
+            exit 0
+          fi
           if [[ "${{ inputs.layout }}" == true ]]; then
             python3 profile_layout.py
             exit 0

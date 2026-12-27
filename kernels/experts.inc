@@ -90,11 +90,37 @@ class qrox_traits final : public tensor_traits_base {
         TileView view(op);
         return ggml_tiled_wdata_size(nth,&view.dst);
     }
+    static int team_strip(int nth,const ggml_tensor *w) {
+        if(nth!=32 || tiling()!=Tiling::wide || native_mode(w)) return 0;
+        static const bool enabled=[] {
+            auto *v=std::getenv("QROX_TILE_TEAMS");
+            return v && !std::strcmp(v,"1");
+        }();
+        if(!enabled) return 0;
+        return w->ne[1]==512 ? 64 : w->ne[1]==2048 ? 128 : 0;
+    }
+    // Assign largest Experts first. One team owns a complete projection,
+    // one strip per worker. Leave the original Expert traversal order intact.
+    static void assign_teams(const int32_t *start,int32_t *team,int teams,int minimum) {
+        int load[4]={}, order[256], count=0;
+        for(int e=0;e<256;++e) if(start[e+1]-start[e]>=minimum) order[count++]=e;
+        auto cost=[&](int e) { return (start[e+1]-start[e]+15)/16; };
+        std::sort(order,order+count,[&](int a,int b) {
+            return cost(a)!=cost(b) ? cost(a)>cost(b) : a<b;
+        });
+        for(int i=0;i<count;++i) {
+            const int e=order[i];
+            const int t=int(std::min_element(load,load+teams)-load);
+            team[e]=t;
+            load[t]+=cost(e);
+        }
+    }
     bool work_size(int nth,const ggml_tensor *op,size_t &size) override {
         if(op->op!=GGML_OP_MUL_MAT_ID) return false;
         size=ggml_row_size(GGML_TYPE_Q8_K,ggml_nelements(op->src[1]))+
              (257+ggml_nelements(op->src[2])+(dynamic_rows(op)?1+ggml_nelements(op->src[2]):0))*sizeof(int32_t);
         const size_t scratch=tiled_size(nth,op);
+        if(scratch && team_strip(nth,op->src[0])) size+=256*sizeof(int32_t);
         if(scratch) size+=scratch+2*ggml_nelements(op->src[2])*sizeof(int32_t);
         return true;
     }
@@ -114,7 +140,9 @@ class qrox_traits final : public tensor_traits_base {
         // When using tiled scratch, dynamic scheduling is disabled and groups
         // instead stores ggml's (slot, token) pairs in expert order.
         char *scratch=nullptr;
-        if(tiled) scratch=(char*)((uintptr_t(groups+2*ggml_nelements(ids))+63)&~uintptr_t(63));
+        const int strip_size=tiled ? team_strip(nth,w) : 0;
+        auto *team=tiled ? groups+2*ggml_nelements(ids) : nullptr;
+        if(tiled) scratch=(char*)((uintptr_t(team+(strip_size ? 256 : 0))+63)&~uintptr_t(63));
         // Combine more requests for the same expert during prefill only.
         static const int prefill_width=[] {
             const char *v=std::getenv("QROX_EXPERT_WIDTH");
@@ -163,6 +191,7 @@ class qrox_traits final : public tensor_traits_base {
                 if(e>=0) slots[next[e]++]=s;
             }
             if(tiled) {
+                if(strip_size) assign_teams(start,team,nth*strip_size/rows,tile_threshold(w));
                 for(int i=0;i<start[256];++i) {
                     groups[2*i]=slots[i]%used;
                     groups[2*i+1]=slots[i]/used;
@@ -379,7 +408,7 @@ class qrox_traits final : public tensor_traits_base {
                     TileView view(op);
                     const auto *routes=groups+2*start[e];
                     if(native_mode(w) ? ggml_compute_forward_mul_mat_id_tiled(params,&view.dst,e,count,routes,scratch)
-                                      : qrox_tiled_pairs(params,&view.dst,e,count,routes,scratch,wide ? tiled_count : -1)) {
+                                      : qrox_tiled_pairs(params,&view.dst,e,count,routes,scratch,strip_size ? team[e] : wide ? tiled_count : -1,strip_size)) {
                         ++tiled_count;
                         continue;
                     }
@@ -403,7 +432,7 @@ class qrox_traits final : public tensor_traits_base {
                 }
             }
             if(tiled && ith==0 && std::getenv("QROX_ROUTES"))
-                fprintf(stderr,"QROX_TILED K=%d tokens=%lld experts=%d type=%s\n",k,(long long)ids->ne[1],tiled_count,ggml_type_name(w->type));
+                fprintf(stderr,"QROX_TILED K=%d tokens=%lld experts=%d type=%s team_strip=%d\n",k,(long long)ids->ne[1],tiled_count,ggml_type_name(w->type),strip_size);
         }
         return true;
     }

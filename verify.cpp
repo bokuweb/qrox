@@ -96,6 +96,10 @@ static void check(ggml_type type, int k, int rows, int streams, int threads) {
         memset(y->data, 0xff, ggml_nbytes(y));
         if (ggml_graph_compute_with_ctx(ctx,g,ref.empty() ? 1 : threads) != GGML_STATUS_SUCCESS) std::abort();
         const float * actual = (float *)y->data;
+        if(n==256 && !ref.empty() && getenv("QROX_DUMP_TEAMS")) {
+            static FILE *dump=fopen(getenv("QROX_DUMP_TEAMS"),"wb");
+            if(!dump || fwrite(actual,1,ggml_nbytes(y),dump)!=ggml_nbytes(y)) std::abort();
+        }
         if (ref.empty()) ref.assign(actual, actual+ggml_nelements(y));
         for (int i=0; i<ggml_nelements(y); ++i) {
             max_err=std::max(max_err,std::abs(actual[i]-ref[i]));
