@@ -171,7 +171,7 @@ template<int N,bool VectorBias,bool Factors=false,bool Fold=false,bool Join=fals
                         // The low words from first stay in place, so no byte
                         // needs to cross a 128-bit lane boundary.
                         if constexpr(Align)
-                            d=_mm512_mask_alignr_epi8(first[t],0xccccccccu,d,d,14);
+                            d=_mm512_mask_alignr_epi8(first[t],0xccccccccccccccccULL,d,d,14);
                         else d=_mm512_permutex2var_epi16(first[t],zip,d);
                     }
                     acc[t]=_mm512_dpwssd_epi32(acc[t],d,sc);
