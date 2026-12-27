@@ -57,8 +57,58 @@ static void run(int rows, int n, int distinct, int threads, int k=2048, bool q8=
     puts(" identical");
     ggml_free(ctx);
 }
+// Run successive graphs on the same pool, including collisions, a single
+// new row, a completely cached batch and a change of weight storage.
+static void cache_test(int rows, int threads) {
+    constexpr int n=32, k=2048;
+    auto *ctx = ggml_init({100u<<20, nullptr, false});
+    auto *w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, k, rows);
+    auto *other = ggml_dup_tensor(ctx,w);
+    auto *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+    auto *y = ggml_mul_mat(ctx,w,x);
+    auto *g = ggml_new_graph(ctx);
+    ggml_build_forward_expand(g,y);
+    auto params = ggml_threadpool_params_default(threads);
+    auto *pool = ggml_threadpool_new(&params);
+    std::mt19937 rng(123);
+    auto draw = [&] { return (int(rng()%2001)-1000)*0.00041f; };
+    for (auto *weight : {w,other})
+        for (int i=0; i<k*rows; ++i) ((ggml_bf16_t*)weight->data)[i]=ggml_fp32_to_bf16(draw());
+    std::vector<float> ref(n*rows);
+    auto *v = (float *)x->data;
+    for (int i=0; i<k*n; ++i) v[i]=draw();
+    for (int step=0; step<7; ++step) {
+        if (step==1) for (int i=1; i<n; ++i) std::memcpy(v+i*k,v,k*sizeof(float));
+        if (step==3) v[k+1]+=1; // same hash, different full input
+        if (step==4) std::swap(w->data,other->data);
+        if (step==5) for (int i=0; i<k*n; ++i) v[i]=i%128==0 ? 0 : draw();
+        for (bool reuse : {false,true}) {
+            ggml_set_name(w,!reuse ? "ref" : rows==8192 ? "blk.0.ple_key.weight" : "blk.0.ple_value.weight");
+            auto plan=ggml_graph_plan(g,threads,pool);
+            std::vector<uint8_t> scratch(plan.work_size);
+            plan.work_data=scratch.data();
+            std::memset(y->data,0xff,ggml_nbytes(y));
+            if (ggml_graph_compute(g,&plan)!=GGML_STATUS_SUCCESS) std::abort();
+            if (!reuse) std::memcpy(ref.data(),y->data,ggml_nbytes(y));
+            else if (std::memcmp(ref.data(),y->data,ggml_nbytes(y))) {
+                std::fprintf(stderr,"cache mismatch at step %d\n",step);
+                std::exit(1);
+            }
+        }
+    }
+    ggml_threadpool_free(pool);
+    ggml_free(ctx);
+    printf("cache rows=%d threads=%d identical\n",rows,threads);
+}
+
 int main(int argc, char **argv) {
     ggml_cpu_init();
+    if (argc==2 && !std::strcmp(argv[1],"--cache")) {
+        setenv("QROX_PLE_REUSE","1",1);
+        setenv("QROX_PLE_CACHE","1",1);
+        for (int t : {2,7}) for (int rows : {2048,8192}) cache_test(rows,t);
+        return 0;
+    }
     if (argc==2 && !std::strcmp(argv[1],"--q8-bench")) {
         for (int distinct : {72,371,510}) run(12288,510,distinct,2,2048,true,7);
         for (int distinct : {371,510}) run(260,510,distinct,2,8192,true,7);

@@ -264,6 +264,15 @@ class Rankings(unittest.TestCase):
         self.assertEqual(kernel_options(args, "qrox")["QROX_REUSE_Q8"], "1")
         self.assertEqual(kernel_options(args, "base")["QROX_REUSE_Q8"], "0")
 
+    def test_ple_cache_needs_native_and_implies_reuse(self):
+        args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, ple_cache=True)
+        for mode, enabled in (("base","0"), ("qrox","1"), ("epyc4","1")):
+            opts = kernel_options(args, mode)
+            self.assertEqual(opts["QROX_PLE_CACHE"], enabled)
+            self.assertEqual(opts["QROX_PLE_REUSE"], enabled)
+        args.bf16 = True
+        self.assertEqual(kernel_options(args, "epyc4")["QROX_PLE_CACHE"], "0")
+
     def test_ple_reuse_native_and_packed_exclude_base(self):
         args = SimpleNamespace(pack_copy=False, pack_mtp=False, dense_spec=False, ple_reuse=True)
         self.assertEqual(kernel_options(args, "qrox")["QROX_PLE_REUSE"], "1")

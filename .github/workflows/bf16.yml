@@ -20,6 +20,7 @@ jobs:
         run: |
           ./build.sh --verify-only
           QROX_PLE_REUSE=1 QROX_TRACE=types build/ple-native
+          QROX_TRACE=types build/ple-native --cache
           build/ple-native --q8-bench
       - if: steps.cpu.outputs.bf16 == 'yes'
         run: |
