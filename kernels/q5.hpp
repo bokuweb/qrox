@@ -220,7 +220,7 @@ inline bool fold_enabled() {
     return enabled;
 }
 template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8_K *const *ys,
-                                               float *const *outs,int lo,int hi) {
+                                               float *const *outs,int lo,int hi,bool short_batch) {
     GGML_ASSERT(nb<=8);
     __m128i folded[8*N];
     for(int i=0;i<nb;++i) for(int t=0;t<N;++t) folded[i*N+t]=fold_sums(ys[t][i]);
@@ -233,7 +233,7 @@ template<int N,class P> inline void folded_rows(const P *p,int nb,const block_q8
             const auto *v=std::getenv("QROX_PAIR_LOOK");
             return v && !std::strcmp(v,"1");
         }();
-        if(ahead && nb==2 && std::is_same_v<P,Pair>) {
+        if(ahead && short_batch && nb==2 && std::is_same_v<P,Pair>) {
             // Touch alternate cache lines of the next pair, bounded by this strip.
             for(int r=lo;r<hi;r+=2,p+=nb) {
                 if(r+2<hi) {

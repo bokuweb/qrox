@@ -33,7 +33,7 @@ template<int N,bool Q4=false> void test(int k) {
     auto run=[&](bool packed) {
         if(packed) {
 #if QROX_VNNI
-            if(qrox::fold_enabled()) return qrox::folded_rows<N>(p.data(),nb,ys,outs,0,rows);
+            if(qrox::fold_enabled()) return qrox::folded_rows<N>(p.data(),nb,ys,outs,0,rows,N<=6);
 #endif
             for(int r=0;r<rows;r+=2) qrox::dot<N>(&p[r/2*nb],nb,ys,outs,r);
         } else {
@@ -85,7 +85,7 @@ template<class P> void extremes() {
         if (bit>=0) pair.meta[bit/96].scales[bit%96/8]=1<<(bit%8);
         qrox::reference(&pair,1,&x,ref);
 #if QROX_VNNI
-        if (qrox::fold_enabled()) qrox::folded_rows<1>(&pair,1,ys,outs,0,2);
+        if (qrox::fold_enabled()) qrox::folded_rows<1>(&pair,1,ys,outs,0,2,true);
         else
 #endif
             qrox::dot<1>(&pair,1,ys,outs,0);
