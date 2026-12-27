@@ -1,0 +1,21 @@
+https://github.com/bokuweb/qrox/actions/runs/52125605198
+a75f292, synthetic Q8_0, 2 threads stream, six.yml k6
+Model name:                              AMD EPYC 9V74 80-Core Processor
+Matched threads=2 pair=0
+Matched threads=2 pair=1
+Matched threads=7 pair=0
+Matched threads=7 pair=1
+Matched threads=32 pair=0
+Matched threads=32 pair=1
+Quant=0
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=76.627 packed_ms=69.336 1.105x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=242.590 packed_ms=92.081 2.635x
+Quant=k6
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=76.835 packed_ms=67.863 1.132x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=243.340 packed_ms=92.084 2.643x
+Quant=k6
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=76.571 packed_ms=68.713 1.114x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=242.731 packed_ms=91.867 2.642x
+Quant=0
+Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=75.981 packed_ms=69.654 1.091x
+Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=241.646 packed_ms=91.341 2.646x

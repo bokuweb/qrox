@@ -76,7 +76,7 @@ def prefill_dual_enabled(packed8, env):
 
 
 EPYC_MTP = {"draft4": "all4", "draft6": "pack6", "gather4": "all4", "gather6": "pack6"}
-EPYC_MODES = {**EPYC_MTP, "align4": "all4", "epyc4": "all4", "epyc6": "pack6",
+EPYC_MODES = {**EPYC_MTP, "krange4": "all4", "krange6": "pack6", "align4": "all4", "epyc4": "all4", "epyc6": "pack6",
               "hot4": "all4", "hot6": "pack6", "wide4": "all4", "wide6": "pack6",
               "tile4": "all4", "tile6": "pack6", "mins4": "all4", "mins6": "pack6"}
 
@@ -95,6 +95,8 @@ def kernel_options(args, mode):
                        QROX_Q8="1", QROX_SKIP_LOGITS="0", QROX_Q8_PAIR="0",
                        QROX_CONTIGUOUS="1", QROX_Q8_DECODE_BLOCKS="1", QROX_Q8_SIX_DUAL="1",
                        QROX_Q8_PREFILL_DUAL="packed")
+        if mode in ("krange4", "krange6"):
+            options["QROX_Q8_BATCH_QUANT"] = "k6"
         if mode == "align4":
             options["QROX_ALIGN_WORDS"] = "1"
         if mode in ("tile4", "tile6", "mins4", "mins6"):

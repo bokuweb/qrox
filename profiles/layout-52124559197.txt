@@ -1,0 +1,28 @@
+https://github.com/bokuweb/qrox/actions/runs/52124559197
+63635f0, synthetic Q8_0, 2 threads, python3 profile_layout.py
+Model name:                              AMD EPYC 9V74 80-Core Processor
+pair=0 asm=0 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=80.836 packed_ms=69.420 1.164x
+pair=0 asm=0 Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=287.873 packed_ms=110.896 2.596x
+pair=1 asm=0 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=81.650 packed_ms=70.393 1.160x
+pair=1 asm=0 Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=291.661 packed_ms=111.523 2.615x
+pair=1 asm=1 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=85.761 packed_ms=73.011 1.175x
+pair=1 asm=1 Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=293.048 packed_ms=112.195 2.612x
+pair=0 asm=1 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=86.381 packed_ms=100.103 0.863x
+pair=0 asm=1 Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=294.264 packed_ms=112.017 2.627x
+pair=0 asm=1 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=85.606 packed_ms=99.319 0.862x
+pair=0 asm=1 Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=295.323 packed_ms=112.575 2.623x
+pair=1 asm=1 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=88.134 packed_ms=76.887 1.146x
+pair=1 asm=1 Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=306.288 packed_ms=114.810 2.668x
+pair=1 asm=0 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=91.935 packed_ms=77.674 1.184x
+pair=1 asm=0 Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=296.223 packed_ms=111.381 2.660x
+pair=0 asm=0 Stream B=1 matrices=413 bytes=2401189888 runs=12 max_abs=8.7738e-05 base_ms=80.910 packed_ms=70.253 1.152x
+pair=0 asm=0 Stream B=6 matrices=413 bytes=2401189888 runs=12 max_abs=0.000106812 base_ms=284.540 packed_ms=110.573 2.573x
+LAYOUT pair=0 asm=0 B=1 ms=69.837 speedup=1.0000x
+LAYOUT pair=0 asm=0 B=6 ms=110.734 speedup=1.0000x
+LAYOUT pair=1 asm=0 B=1 ms=74.034 speedup=0.9433x
+LAYOUT pair=1 asm=0 B=6 ms=111.452 speedup=0.9936x
+LAYOUT pair=1 asm=1 B=1 ms=74.949 speedup=0.9318x
+LAYOUT pair=1 asm=1 B=6 ms=113.502 speedup=0.9756x
+LAYOUT pair=0 asm=1 B=1 ms=99.711 speedup=0.7004x
+LAYOUT pair=0 asm=1 B=6 ms=112.296 speedup=0.9861x
+bytes_equal=44812544

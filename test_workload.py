@@ -127,6 +127,8 @@ class Rankings(unittest.TestCase):
             self.assertEqual(env["QROX_IQ_PREBIAS"], four)
             self.assertEqual(env["QROX_IQ_PAIR"], four)
             self.assertEqual(env["QROX_EXPERT_WIDTH"], "auto")
+            self.assertEqual(kernel_options(args, mode.replace("epyc", "krange")),
+                             dict(env, QROX_Q8_BATCH_QUANT="k6"))
             for width in ("hot", "wide"):
                 self.assertEqual(kernel_options(args, mode.replace("epyc", width)),
                                  dict(env, QROX_EXPERT_WIDTH=width))
