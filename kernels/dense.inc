@@ -188,12 +188,12 @@ private:
                 #pragma GCC unroll 8
                 #endif
                 for(int j=0;j<8;++j) {
-                    // One hint per adjacent pair of weight lines. The last
-                    // iterations must not form pointers past the final tile.
+                    // One hint per four lines. Select the current pair near
+                    // the end, so both unrolled blocks share one bounds check.
                     if constexpr(ahead>0) {
-                        static_assert(ahead%B==0 && N==1);
-                        if(!(j&1) && i+k+ahead<nb)
-                            _mm_prefetch((const char*)w[(k+ahead)/B].qs[k%B][j],_MM_HINT_T0);
+                        static_assert(ahead%K==0 && K==2 && N==1);
+                        const int offset=i+ahead<nb ? ahead : 0;
+                        if(!(j&3)) _mm_prefetch((const char*)w[(k+offset)/B].qs[k%B][j],_MM_HINT_T0);
                     }
                     const auto weights=_mm512_loadu_si512(w[k/B].qs[k%B][j]);
                     for(int t=0;t<N;++t) {
