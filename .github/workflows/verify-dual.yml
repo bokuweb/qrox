@@ -4,7 +4,7 @@ on:
     inputs:
       kernel:
         type: choice
-        options: [DUAL, BLOCKS, TWO]
+        options: [DUAL, BLOCKS, TWO, DECODE]
         default: DUAL
 permissions:
   contents: read
@@ -27,6 +27,7 @@ jobs:
             DUAL) mode=1; solo=DUAL ;;
             BLOCKS) mode=1; solo=FOUR ;;
             TWO) mode=two; KERNEL=BLOCKS; solo=FOUR ;;
+            DECODE) mode=1; solo=DECODE_BLOCKS ;;
             *) exit 1 ;;
           esac
           lscpu | grep '^Model name' | tee -a "$GITHUB_STEP_SUMMARY"
@@ -35,6 +36,7 @@ jobs:
             echo "Skipped $variant benchmark (AVX-512 VNNI unavailable)." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          if [[ $variant == DECODE ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           ./build.sh --verify-only
           export QROX_Q8=1
           for pair in 0 1; do
@@ -49,10 +51,18 @@ jobs:
             done
           done
           export QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_VERIFY_WIDTHS=1 QROX_MTP_WIDTHS=1
+          if [[ $variant == DECODE ]]; then
+            unset QROX_VERIFY_WIDTHS QROX_MTP_WIDTHS
+            export QROX_DECODE_ONLY=1
+          fi
           log="$RUNNER_TEMP/widths.log"
           for flag in 0 "$mode" "$mode" 0; do
             echo "Verify${KERNEL}=$flag"
-            env "QROX_Q8_VERIFY_${KERNEL}=$flag" build/dense 2 9
+            if [[ $variant == DECODE ]]; then
+              env QROX_Q8_DECODE_BLOCKS="$flag" build/dense 2 12
+            else
+              env "QROX_Q8_VERIFY_${KERNEL}=$flag" build/dense 2 9
+            fi
           done | tee "$log"
           awk -v kernel="$variant" '
             /^Verify/ { enabled = ($0 !~ /=0$/) }
@@ -68,7 +78,8 @@ jobs:
               print "\nFour output comparisons passed. Mean of two medians per setting.\n"
               print "| Columns | Original ms | " kernel " ms | Speedup |"
               print "|---:|---:|---:|---:|"
-              for (b=2; b<=5; b++) {
+              for (b=1; b<=6; b++) {
+                if ((kernel=="DECODE") != (b==1 || b==6)) continue
                 if (n[b,0]!=2 || n[b,1]!=2 || sum[b,1]<=0) exit 1
                 printf "| %d | %.3f | %.3f | %.4fx |\n", b, sum[b,0]/2, sum[b,1]/2, sum[b,0]/sum[b,1]
               }

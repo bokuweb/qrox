@@ -470,6 +470,12 @@ class qrox_dense final : public tensor_traits_base {
             const char *v=std::getenv("QROX_Q8_FOUR");
             return v && !std::strcmp(v,"1");
         }();
+        static const bool decode_blocks=[] {
+            const char *v=std::getenv("QROX_Q8_DECODE_BLOCKS");
+            return v && !std::strcmp(v,"1");
+        }();
+        const bool short_blocks=decode_blocks && nb%2==0 && groups==1 &&
+            ((n==1 && !split && !dual && !four) || n==6);
         const bool decode_pair=dual && !split && n==1 && (dual==1 || ggml_nelements(w)<=8388608);
         const bool verify_pair=verify_dual && !verify_split && n>=2 && n<=5 && groups==1;
         if(decode_pair || verify_pair) {
@@ -505,12 +511,14 @@ class qrox_dense final : public tensor_traits_base {
             auto *out=(float*)op->data+col*rows+r*16;
             auto dispatch=[&](const auto *a) {
 #if QROX_VNNI
-                if(two_blocks) {
+                if(two_blocks || short_blocks) {
                     switch(n) {
+                        case 1: return project_blocks<2,1>(a,in,nb,out,rows);
                         case 2: return project_blocks<2,2>(a,in,nb,out,rows);
                         case 3: return project_blocks<2,3>(a,in,nb,out,rows);
                         case 4: return project_blocks<2,4>(a,in,nb,out,rows);
                         case 5: return project_blocks<2,5>(a,in,nb,out,rows);
+                        case 6: return project_blocks<2,6>(a,in,nb,out,rows);
                     }
                 }
 #endif

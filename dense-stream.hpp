@@ -40,6 +40,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
         if(!long_prompt && (verify_widths ? b==128 : (b!=1 && b!=6 && b!=128))) continue;
         if(getenv("QROX_SHORT_VERIFY") && (b<2 || b>4)) continue;
         if(getenv("QROX_MTP_WIDTHS") && (b<2 || b>5)) continue;
+        if(getenv("QROX_DECODE_ONLY") && b!=1 && b!=6) continue;
         if(solo && b!=1) continue;
         const size_t count=matrices.size()-(b>=128 && matrices.back().w[0]->ne[1]==248320);
         // Keep both weights resident. At B=512 the independent FP32 inputs
