@@ -14,6 +14,8 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
     const bool native=batch || decode || getenv("QROX_STREAM_VERIFY_ROWS");
     const bool small=getenv("QROX_STREAM_SMALL");
     const bool body=getenv("QROX_STREAM_BODY");
+    const bool logits=getenv("QROX_STREAM_LOGITS");
+    if(logits && (native || small || body)) std::abort();
     const bool solo=getenv("QROX_SOLO");
     const char *dump=solo ? getenv("QROX_SOLO_DUMP") : nullptr;
     FILE *fp=dump ? fopen(dump,"wb") : nullptr;
@@ -25,6 +27,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
     auto draw=[&] {return (int(rng()%2001)-1000)/1024.f;};
     size_t bytes=0;
     for(auto [k,rows,count]:qwen4_dense) {
+        if(logits && rows!=248320) continue;
         if(small && rows>=8192) continue;
         std::vector<float> sample(k*16);
         for(int n=0;n<(small?1:count);++n) {
@@ -39,11 +42,12 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
             matrices.push_back({{w,packed},buf});
         }
     }
-    if(!small && (matrices.size()!=413 || bytes!=2401189888ULL)) std::abort();
+    if(logits && (matrices.size()!=1 || bytes!=540344320ULL)) std::abort();
+    if(!small && !logits && (matrices.size()!=413 || bytes!=2401189888ULL)) std::abort();
     const bool verify_widths=getenv("QROX_VERIFY_WIDTHS");
     const bool long_prompt=getenv("QROX_STREAM_512");
     for(int b:{1,2,3,4,5,6,7,8,9,17,128,512}) {
-        if(getenv("QROX_STREAM_TRACE") && b>5) continue;
+        if((logits || getenv("QROX_STREAM_TRACE")) && b>5) continue;
         if(batch) {
             if(b<2 || b>6) continue;
         } else if(decode) {
@@ -84,6 +88,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
                 std::generate_n((float*)x->data,ggml_nelements(x),draw);
                 for(int j=0;j<2;++j) {
                     auto *y=ggml_mul_mat(c,m.w[j],x);
+                    if(logits && !j && b>=2) ggml_mul_mat_set_hint(y,GGML_HINT_QROX_VERIFY_ROWS);
                     if(body && j && b==1 && getenv("QROX_STREAM_TRACE") && getenv("QROX_NATIVE_ROWS"))
                         ggml_mul_mat_set_hint(y,GGML_HINT_QROX_DECODE_ROWS);
                     if(body && j && b>=2 && b<=5 && getenv("QROX_STREAM_TRACE"))

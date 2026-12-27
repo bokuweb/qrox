@@ -34,6 +34,19 @@ def main():
                 times[mode, int(match[1])] = float(match[2])
     ordinary = times["epyc4", 1] * calls
     verify = sum(times["draft4", b] * count for b, count in widths.items())
+    # Compare the output projection in isolation with draft4's fused
+    # verification rows on the reference side, alternating order every pass.
+    output_env = dict(env, QROX_STREAM_LOGITS="1", QROX_SKIP_LOGITS="0")
+    del output_env["QROX_STREAM_BODY"]
+    out = subprocess.check_output(["build/dense", "2", "30"], env=output_env, cwd=root, text=True)
+    layers = {}
+    for line in out.splitlines():
+        match = re.fullmatch(r"Stream B=(\d+) matrices=1 bytes=540344320 .* base_ms=([\d.]+) packed_ms=([\d.]+) .*", line)
+        if match:
+            print("logits", line, flush=True)
+            layers[int(match[1])] = tuple(map(float, match.groups()[1:]))
+    before, after = (sum(layers[b][i]*count for b, count in widths.items()) for i in range(2))
+    print(f"LOGITS_RESULT native_ms={before:.2f} packed_ms={after:.2f} ratio={before/after:.3f}x")
     rows = []
     env["QROX_SOLO"] = "1"
     for native in (False, True, True, False):
