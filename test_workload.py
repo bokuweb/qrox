@@ -482,6 +482,9 @@ class Rankings(unittest.TestCase):
             self.assertEqual(env["QROX_SKIP_LOGITS"], "1")
             gather = mode.replace("draft", "gather")
             self.assertEqual(drafting(gather), drafting(mode))
+            self.assertEqual(drafting(gather+"-share"), drafting(mode))
+            self.assertEqual(kernel_options(args, gather+"-share"),
+                             dict(env, QROX_SKIP_LOGITS="0", QROX_SHARE_SIX="1"))
             self.assertEqual(drafting(gather+"-signrows"), drafting(mode))
             self.assertEqual(kernel_options(args, gather+"-signrows"),
                              dict(env, QROX_SKIP_LOGITS="0", QROX_GREEDY_HEAD="verify-signrows"))

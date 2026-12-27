@@ -1,6 +1,6 @@
 import unittest
 
-from capture_six import extract, passes
+from capture_six import extract, passes, verification_bytes
 
 
 class SixCapture(unittest.TestCase):
@@ -29,3 +29,12 @@ class SixCapture(unittest.TestCase):
             extract([b"QROX_FIVE "+bytes(range(48)).hex().encode()], 5)
         with self.assertRaises(ValueError):
             passes(bytes(range(48)), 5)
+
+    def test_weighted_traffic_resets_at_layer_zero(self):
+        first = bytes(range(8))*5
+        step = first + bytes(range(40))*39
+        expert = [10]+[1]*39
+        self.assertEqual(verification_bytes(step*2, expert), (3440, 3280))
+        for bad in (step[:-40], bytes(1600)):
+            with self.assertRaises(ValueError):
+                verification_bytes(bad, expert)

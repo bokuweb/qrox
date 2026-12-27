@@ -1,0 +1,38 @@
+Model name:                              Intel(R) Xeon(R) 6973P-C
+QROX_COMPARE_SIX=1, PROFILE_FIVE=profiles/m1-qwen4/mtp5.routes, 72 comparisons max_abs=0
+./profile-combined.sh 32 12 mtp5
+B type K baseline_us qrox_us speedup
+1 iq4_xs 2048 53378.5 52384.8 1.019x
+1 q4_K 2048 52857.7 52387.7 1.009x
+1 q5_K 512 58070.4 53570.5 1.084x
+1 q5_K 2048 55385.8 52386.5 1.057x
+1 q6_K 512 53589.8 47587.3 1.126x
+1 q6_K 2048 47882.0 50886.0 0.941x
+Weighted sum (ms) 6564.37 6285.9 1.044x
+UD-Q6_K weighted (ms) 6214.27 6022.39 1.032x
+5 iq4_xs 2048 57971.6 55441.0 1.046x
+5 q4_K 2048 50510.4 53471.7 0.945x
+5 q5_K 512 61016.9 49897.4 1.223x
+5 q5_K 2048 56498.2 53461.7 1.057x
+5 q6_K 512 52996.0 46515.6 1.139x
+5 q6_K 2048 51961.6 49981.1 1.040x
+Weighted sum (ms) 6632.53 6277.93 1.056x
+UD-Q6_K weighted (ms) 6421.94 5970.49 1.076x
+./profile-combined.sh 2 600 mtp5
+B type K baseline_us qrox_us speedup
+1 iq4_xs 2048 274.7 273.7 1.003x
+1 q4_K 2048 233.9 233.2 1.003x
+1 q5_K 512 382.0 398.5 0.959x
+1 q5_K 2048 339.6 325.0 1.045x
+1 q6_K 512 400.2 391.6 1.022x
+1 q6_K 2048 337.5 340.3 0.992x
+Weighted sum (ms) 36.48 36.66 0.995x
+UD-Q6_K weighted (ms) 43.07 42.4 1.016x
+5 iq4_xs 2048 941.1 937.7 1.004x
+5 q4_K 2048 747.1 776.8 0.962x
+5 q5_K 512 934.0 965.3 0.968x
+5 q5_K 2048 960.6 1153.8 0.833x
+5 q6_K 512 1166.4 1158.7 1.007x
+5 q6_K 2048 1025.6 1065.5 0.963x
+Weighted sum (ms) 105.51 110.91 0.951x
+UD-Q6_K weighted (ms) 126.63 134.41 0.942x

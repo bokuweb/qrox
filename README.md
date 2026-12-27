@@ -3091,3 +3091,43 @@ python3 workload.py "$model" profiles/m1-qwen4/python-code.json --threads 6 --ct
 参考値の run=low は Python で --modes mtp4 --low-memory を指定。11.71 tok/s、複数列の出力投影は304 ms。重みの再配置とウォームアップも無効になるため、行配置を揃えた比較から外した。通常の mtp4 はこの環境で候補用 Q8 テンソルの初期化チェックを通らず、測定値なし。
 
 [AVX-512 VNNI 合成計測](profiles/verify-head-52186501892.txt) は [GitHub Actions](https://github.com/bokuweb/qrox/actions/runs/52186501892) の Xeon Platinum 8573C、2スレッド、各15回の中央値。2〜5列の出力層で8.61〜9.77倍、1〜5列の最大位置は225/225一致。残した行の値は全行版と完全一致。6列は全行計算に戻り0.997倍。比較対象は行ごとに内積を取る同一配置の全行版で、llama.cpp の最適化済み行列積や EPYC での推論全体への倍率には換算できない。
+
+### 単独生成の MTP 検証で同一 Expert の重みを5列まで共有する
+
+`gather4-share` と `gather6-share` は `gather4` と `gather6` に `QROX_SHARE_SIX=1` を追加する。4候補と現在位置のすべてで同じ Expert が選ばれた場合、4列と1列に分けていた演算を既存の5列 AVX-512 カーネルに渡す。追加の重み領域は不要。候補の生成条件と検証時の語彙は各対照と同一。
+
+[実モデルでの経路記録](profiles/m1-qwen4/mtp5.jsonl) は M1 Pro、UD-Q4_K_M、各128トークン、6スレッド、ctxcode、mtp4。保存した llama.cpp のトークン列と SHA-256 が一致。ここでは経路を記録し、GGUF の層別サイズで論理読込量を計算した。キャッシュやパック時の追加バイトは含まない。
+
+|入力|5列検証 / 本体呼出|5列のExpert時間 / 生成時間|5列でのExpert重みの論理読込量 GB|削減率|
+|---|---:|---:|---:|---:|
+|Python|6 / 64|1.148 / 9.651 秒|11.843 → 11.461|3.22%|
+|Rust|9 / 58|1.458 / 12.152 秒|16.024 → 15.098|5.78%|
+
+5列の Expert 時間はどちらも生成の約12%。仮にこの時間が論理読込量に比例すれば、生成時間の短縮は Python で約0.38%、Rust で約0.69%。実機での改善率は未確認。
+
+前節の Python と Rust のコマンドで環境に `QROX_ROUTES=mtp5` を追加し、両方とも `--modes mtp4 --low-memory --trace-io` を指定する。この記録には Expert ID が含まれるため公開用の合成入力でのみ使用する。出力先をそれぞれ build/route-five-python と build/route-five-rust にした場合の集計例を示す。
+
+```sh
+for name in python rust; do
+  python3 capture_six.py "build/route-five-$name/mtp4-0-1.log" "build/$name.routes" \
+    --width 5 --shards "$model" "$shard2"
+done
+cat build/python.routes build/rust.routes >build/mtp5.routes
+cmp build/mtp5.routes profiles/m1-qwen4/mtp5.routes
+
+# Linux AVX-512 VNNI
+./build.sh --verify-only
+./profile-combined.sh 32 12 mtp5
+./profile-combined.sh 2 600 mtp5
+```
+
+実モデルを EPYC で比較する場合は通常のビルド後に次を実行する。gather 系の候補語彙は ctx16 なので、上記 ctxcode の経路と出現頻度が変わりうる。
+
+```sh
+python3 workload.py "$model" cases.json --threads 32 --single-only --modes base gather4 gather4-share --runs 3 --out build/mtp5-q4
+python3 workload.py "$model6" cases.json --threads 32 --single-only --modes base gather6 gather6-share --runs 3 --out build/mtp5-q6
+```
+
+[AVX-512 の合成比較](profiles/mtp5-52187359091.txt) は [Xeon 6973P-C の GitHub Actions](https://github.com/bokuweb/qrox/actions/runs/52187359091) で実施。Q4 実モデルから記録した Python 240 件と Rust 360 件の経路を各量子化形式に同じ順で適用し、入力値と重みは合成した。旧・新・新・旧の順に測定し、各条件の中央値を平均してテンソル数で加重。全比較で出力はビット単位で一致した。32 スレッドは割り当て CPU 数を超えるので正しさの検証にのみ使用した。
+
+2スレッドの5列 Expert 処理は Q4 加重で 105.51 → 110.91 ms、Q6 加重で 126.63 → 134.41 ms。特に Q5_K の gate/up は 960.6 → 1153.8 µs。読込回数の削減に対する速度向上を確認できず、共有は任意設定に留める。Q6 実モデルと c7a.8xlarge の生成速度は未測定。

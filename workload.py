@@ -131,6 +131,7 @@ for suffix, backend in (("4", "all4"), ("6", "pack6")):
         name = f"screen{suffix}" if prefix == "half" else f"screen{suffix}-{prefix}"
         SCREEN_MODES[name] = backend
         SCREEN_PREFIX[name] = prefix
+    EPYC_MTP[f"gather{suffix}-share"] = backend
     EPYC_MTP[f"gather{suffix}-signrows"] = backend
     SCREEN_PREFIX[f"gather{suffix}-signrows"] = "verify-signrows"
 SCREEN_PREFIX["verify-signrows"] = "verify-signrows"
@@ -185,6 +186,8 @@ def kernel_options(args, mode):
         if mode in ("mins4", "mins6"):
             options["QROX_TILE_MINS"] = "1"
         if mode in EPYC_MTP:
+            if mode.endswith("-share"):
+                options["QROX_SHARE_SIX"] = "1"
             # gather modes reconstruct only the selected Q8 rows from packed tiles.
             options.update(QROX_SKIP_LOGITS="0" if mode.startswith("gather") else "1",
                            QROX_MTP_VOCAB="ctx16", QROX_MTP_PREFIX="0.95",
