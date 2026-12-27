@@ -105,10 +105,11 @@ def comparison_summary(shapes, lines, label):
             runs.append([])
         elif runs:
             runs[-1].append(line)
+    decode = label != "Panel"
     candidate = "small" if label == "Dual" and "Dual=small" in flags else "1"
     if flags != [f"{label}={n}" for n in (0,candidate,candidate,0)]:
         raise ValueError(f"Expected {label} runs 0,{candidate},{candidate},0")
-    if label == "Dual" and any(line.startswith("Stream B=1 ") for run in runs for line in run):
+    if decode and any(line.startswith("Stream B=1 ") for run in runs for line in run):
         samples = []
         for run in runs:
             rows = [line for line in run if line.startswith("Stream B=1 ")]
@@ -126,7 +127,7 @@ def comparison_summary(shapes, lines, label):
         print(f"Stream {label}={candidate} base={base:.3f} ms off={off:.3f} ms on={on:.3f} ms "
               f"off/on={off/on:.3f}x base/on={base/on:.3f}x")
     data = [timings(run) for run in runs]
-    for batch in ((1,) if label == "Dual" else (17, 128)):
+    for batch in ((1,) if decode else (17, 128)):
         off = on = base = 0.
         for (k, rows), n in shapes.items():
             if rows == 248320 and batch != 1:
@@ -145,7 +146,7 @@ def comparison_summary(shapes, lines, label):
 
 def summarize(shapes, lines):
     """Per-shape medians multiplied by occurrence count. Exclude logits for prefill."""
-    for label in ("Panel", "Dual"):
+    for label in ("Panel", "Dual", "QROX_Q8_FOUR"):
         if any(line.startswith(label+"=") for line in lines):
             return comparison_summary(shapes, lines, label)
     samples = timings(lines)
@@ -168,7 +169,7 @@ def summarize(shapes, lines):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("shards", nargs="+", type=Path)
-    parser.add_argument("--profile", type=Path, help="stdout of one build/dense run or a Q8 panel or dual-tile comparison")
+    parser.add_argument("--profile", type=Path, help="stdout of one build/dense run or a Q8 panel or decode comparison")
     args = parser.parse_args()
     totals, shapes = estimate(args.shards)
     total = sum(totals.values())

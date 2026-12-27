@@ -99,3 +99,16 @@ class Weights(unittest.TestCase):
         self.assertIn("Stream Dual=small base=90.000 ms off=80.000 ms on=60.000 ms", out.getvalue())
         with self.assertRaises(ValueError):
             summarize(shapes, lines[:-1])
+
+    def test_four_blocks_stream(self):
+        lines = []
+        for flag in (0,1,1,0):
+            lines.append(f"QROX_Q8_FOUR={flag}")
+            lines.append("Q8 K=2048 rows=248320 B=1 max_abs=0 base_us=200 packed_us=100")
+            lines.append(f"Stream B=1 matrices=413 bytes=2401189888 base_ms=90 packed_ms={80-flag*16}")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            summarize({(2048,248320):1}, lines)
+        self.assertIn("Stream QROX_Q8_FOUR=1 base=90.000 ms off=80.000 ms on=64.000 ms", out.getvalue())
+        with self.assertRaises(ValueError):
+            summarize({(2048,248320):1}, lines[:-1])

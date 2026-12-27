@@ -24,11 +24,13 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          label=Dual
           flag_name=QROX_Q8_DUAL
           candidate=1
           if [[ "${{ inputs.four }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
             flag_name=QROX_Q8_FOUR
+            label=$flag_name
           elif [[ "${{ inputs.small }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
             candidate=small
@@ -47,7 +49,7 @@ jobs:
           done
           export QROX_CONTIGUOUS=1
           for flag in 0 "$candidate" "$candidate" 0; do
-            echo "$flag_name=$flag"
+            echo "$label=$flag"
             export "$flag_name=$flag"
             QROX_OUTPUT=1 build/dense 2 20
             QROX_STREAM=1 build/dense 2 12
