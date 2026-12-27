@@ -111,6 +111,14 @@ class Rankings(unittest.TestCase):
             self.assertEqual(opts["QROX_SKIP_LOGITS"], "0")
             self.assertEqual(opts["QROX_Q8"], "test-output" if mode=="head-half" else "1")
             self.assertIn("best=base", report([single("base", 1), single(mode, 10)]))
+        for prefix in ("768", "832", "896"):
+            for variant in ("head", "screen4", "screen6"):
+                mode = f"{variant}-{prefix}"
+                opts = kernel_options(args, mode)
+                self.assertEqual(opts["QROX_GREEDY_HEAD"], prefix)
+                self.assertEqual(opts["QROX_Q8"], "test-output" if variant == "head" else "1")
+                self.assertEqual(opts["QROX_SKIP_LOGITS"], "0")
+                self.assertIn("best=base", report([single("base", 1), single(mode, 10)]))
         for mode in ("head-full", "qrox", "epyc4", "epyc6"):
             self.assertEqual(kernel_options(args, mode)["QROX_GREEDY_HEAD"], "0")
 

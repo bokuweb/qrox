@@ -90,9 +90,17 @@ def prefill_dual_enabled(packed8, env):
 
 
 EPYC_MTP = {"draft4": "all4", "draft6": "pack6", "gather4": "all4", "gather6": "pack6"}
-SCREENED = {"head-half", "screen4", "screen6"}
-HEAD_ONLY = {"head-full", "head-half"}
-EPYC_MODES = {**EPYC_MTP, "screen4": "all4", "screen6": "pack6", "krange4": "all4", "krange6": "pack6", "align4": "all4", "epyc4": "all4", "epyc6": "pack6",
+HEAD_PREFIXES = ("half", "768", "832", "896")
+HEAD_ONLY = {"head-full", *(f"head-{prefix}" for prefix in HEAD_PREFIXES)}
+SCREEN_PREFIX = {f"head-{prefix}": prefix for prefix in HEAD_PREFIXES}
+SCREEN_MODES = {}
+for suffix, backend in (("4", "all4"), ("6", "pack6")):
+    for prefix in HEAD_PREFIXES:
+        name = f"screen{suffix}" if prefix == "half" else f"screen{suffix}-{prefix}"
+        SCREEN_MODES[name] = backend
+        SCREEN_PREFIX[name] = prefix
+SCREENED = set(SCREEN_PREFIX)
+EPYC_MODES = {**EPYC_MTP, **SCREEN_MODES, "krange4": "all4", "krange6": "pack6", "align4": "all4", "epyc4": "all4", "epyc6": "pack6",
               "hot4": "all4", "hot6": "pack6", "wide4": "all4", "wide6": "pack6",
               "sparse4": "all4", "sparse6": "pack6",
               "cluster4": "all4", "cluster6": "pack6",
@@ -103,7 +111,7 @@ EPYC_MODES = {**EPYC_MTP, "screen4": "all4", "screen6": "pack6", "krange4": "all
 def kernel_options(args, mode):
     if mode in HEAD_ONLY:
         options = kernel_options(args, "qrox")
-        options.update(QROX_Q8="test-output", QROX_GREEDY_HEAD="half" if mode in SCREENED else "0")
+        options.update(QROX_Q8="test-output", QROX_GREEDY_HEAD=SCREEN_PREFIX.get(mode, "0"))
         return options
     if mode in EPYC_MODES:
         # Same Expert settings as profile-combined.sh, plus packed dense projections.
@@ -119,7 +127,7 @@ def kernel_options(args, mode):
                        QROX_CONTIGUOUS="1", QROX_Q8_DECODE_BLOCKS="1", QROX_Q8_SIX_DUAL="1",
                        QROX_Q8_PREFILL_DUAL="packed")
         if mode in SCREENED:
-            options["QROX_GREEDY_HEAD"] = "half"
+            options["QROX_GREEDY_HEAD"] = SCREEN_PREFIX[mode]
         if mode in ("krange4", "krange6"):
             options["QROX_Q8_BATCH_QUANT"] = "k6"
         if mode in ("cluster4", "cluster6"):

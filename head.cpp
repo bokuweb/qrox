@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <random>
 #include <vector>
@@ -16,6 +18,9 @@ int main(int argc,char **argv) {
     const int nth=atoi(argv[1]), reps=atoi(argv[2]);
     if(nth<1 || nth>256 || reps<1) return 2;
     constexpr int K=2048,V=248320;
+    const auto prefix=std::getenv("QROX_GREEDY_HEAD");
+    if(!prefix) return 2;
+    const int expected=512*(std::strcmp(prefix,"half")==0 ? nth : 32);
     ggml_cpu_init();
     auto *ctx=ggml_init({size_t(600)<<20,nullptr,false});
     auto *w=ggml_new_tensor_2d(ctx,GGML_TYPE_Q8_0,K,V);
@@ -65,7 +70,7 @@ int main(int argc,char **argv) {
             if(!std::isfinite(result[1][r]) || result[1][r]!=result[0][r]) std::abort();
             kept++;
         }
-        if(kept!=nth*32*16) std::abort();
+        if(kept!=expected) std::abort();
         auto best=[&](int j){auto &v=result[j];return std::max_element(v.begin(),v.end())-v.begin();};
         if(i>=0) {
             hits+=best(0)==best(1);
@@ -75,7 +80,7 @@ int main(int argc,char **argv) {
     for(auto &v:us) std::sort(v.begin(),v.end());
     double a=us[0][reps/2],b=us[1][reps/2];
     printf("head threads=%d kept=%d hits=%d/%d full_us=%.1f screen_us=%.1f %.3fx\n",
-           nth,nth*512,hits,reps,a,b,a/b);
+           nth,expected,hits,reps,a,b,a/b);
     ggml_threadpool_free(pool);
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);

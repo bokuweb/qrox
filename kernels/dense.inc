@@ -562,9 +562,14 @@ private:
                 !std::strcmp(mode,"832") ? 26 :
                 !std::strcmp(mode,"768") ? 24 : 0;
             if(prefix) {
-                const int begin=tiles*ith/nth,end=tiles*(ith+1)/nth;
-                if(paired()) screen_head((const Tile<2>*)w->data,q,(float*)op->data,begin,end,prefix);
-                else screen_head((const Tile<1>*)w->data,q,(float*)op->data,begin,end,prefix);
+                // Match c7a.8xlarge candidate groups even on smaller hosts.
+                // Keep the original half mode's per-worker policy.
+                const int groups=prefix==32 ? nth : 32;
+                for(int g=ith;g<groups;g+=nth) {
+                    const int begin=tiles*g/groups,end=tiles*(g+1)/groups;
+                    if(paired()) screen_head((const Tile<2>*)w->data,q,(float*)op->data,begin,end,prefix);
+                    else screen_head((const Tile<1>*)w->data,q,(float*)op->data,begin,end,prefix);
+                }
                 return true;
             }
         }
