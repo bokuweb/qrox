@@ -40,12 +40,12 @@ fn scalar(a: &Block, b: &Block) -> i32 {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 #[inline(always)]
-fn partial(a: &Block, b: &Block) -> core::arch::aarch64::int32x4_t {
+fn partial_bytes(a: &[i8; 32], b: &[i8; 32]) -> core::arch::aarch64::int32x4_t {
     use core::arch::aarch64::*;
     // Both halves contain exactly 16 signed bytes.
     unsafe {
-        let x = a.values.as_ptr();
-        let y = b.values.as_ptr();
+        let x = a.as_ptr();
+        let y = b.as_ptr();
         let mut s = vdupq_n_s32(0);
         core::arch::asm!(
             "sdot {s:v}.4s, {a:v}.16b, {b:v}.16b",
@@ -121,7 +121,7 @@ fn rows<const N: usize>(matrix: &[Block], input: &[Block], out: &mut [f32]) {
             let dx = native_scale(x);
             for r in 0..N {
                 let w = matrix.get_unchecked(r * input.len() + k);
-                let v = vcvtq_f32_s32(partial(w, x));
+                let v = vcvtq_f32_s32(partial_bytes(&w.values, &x.values));
                 acc[lane][r] = vfmaq_n_f32(acc[lane][r], v, dx * native_scale(w));
             }
         };
@@ -195,6 +195,102 @@ pub fn matvec(matrix: &[Block], input: &[Block], out: &mut [f32]) -> bool {
 }
 
 /// Six contiguous inputs, output indexed by weight row then sequence.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "dotprod"),
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    )
+))]
+/// Transpose six activation streams once per matrix so every worker reads
+/// contiguous vectors and shares the same decoded activation scales.
+pub mod packed {
+    use super::*;
+    #[repr(C, align(32))]
+    pub struct Six {
+        values: [[i8; 32]; 6],
+        scales: [f32; 6],
+    }
+    pub fn pack(input: &[Block]) -> impl Iterator<Item = Six> + '_ {
+        assert!(input.len().is_multiple_of(6));
+        let n = input.len() / 6;
+        (0..n).map(move |k| Six {
+            values: core::array::from_fn(|i| {
+                let v = input[i * n + k].values;
+                #[cfg(target_arch = "x86_64")]
+                let v = v.map(|a| a ^ -128);
+                v
+            }),
+            scales: core::array::from_fn(|i| scale(&input[i * n + k])),
+        })
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn dot(w: &[Block], p: &[Six]) -> [f32; 6] {
+        use core::arch::aarch64::*;
+        unsafe {
+            let mut acc = [[vdupq_n_f32(0.); 6]; 2];
+            let mut add = |a: &Block, b: &Six, l: usize| {
+                let s = native_scale(a);
+                for j in 0..6 {
+                    let v = vcvtq_f32_s32(partial_bytes(&a.values, &b.values[j]));
+                    acc[l][j] = vfmaq_n_f32(acc[l][j], v, s * b.scales[j]);
+                }
+            };
+            let mut it = w.chunks_exact(2);
+            for (pair, x) in it.by_ref().zip(p.chunks_exact(2)) {
+                add(&pair[0], &x[0], 0);
+                add(&pair[1], &x[1], 1);
+            }
+            if let [a] = it.remainder() {
+                add(a, p.last().unwrap(), 0)
+            }
+            core::array::from_fn(|j| vaddvq_f32(acc[0][j]) + vaddvq_f32(acc[1][j]))
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn dot(w: &[Block], p: &[Six]) -> [f32; 6] {
+        use core::arch::x86_64::*;
+        unsafe {
+            let mut acc = [_mm256_setzero_ps(); 6];
+            for (a, b) in w.iter().zip(p) {
+                let s = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
+                    u16::from_le_bytes(a.scale) as i32
+                )));
+                let v = _mm256_loadu_si256(a.values.as_ptr().cast());
+                let correction = _mm256_sub_epi32(
+                    _mm256_setzero_si256(),
+                    _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(-128), v),
+                );
+                for j in 0..6 {
+                    // Six starts with six 32-byte vectors and is 32-byte aligned.
+                    let u = _mm256_load_si256(b.values[j].as_ptr().cast());
+                    let d = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, u, v));
+                    acc[j] = _mm256_fmadd_ps(d, _mm256_set1_ps(s * b.scales[j]), acc[j]);
+                }
+            }
+            acc.map(|v| {
+                let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)))
+            })
+        }
+    }
+    pub fn apply(w: &[Block], p: &[Six], out: &mut [[f32; 6]]) -> bool {
+        if p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
+            return false;
+        }
+        for (r, y) in w.chunks_exact(p.len()).zip(out) {
+            *y = dot(r, p)
+        }
+        true
+    }
+}
+
 /// Reverse the dot product so the existing SIMD kernel broadcasts one
 /// weight block across six independent accumulators. No repack required.
 pub fn matvec6(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]) -> bool {
@@ -277,6 +373,23 @@ mod tests {
         x[0].values = [-128; 32];
         let mut y = [[0.; 6]; 7];
         assert!(matvec6(&w, &x, &mut y));
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "dotprod"),
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            )
+        ))]
+        {
+            let mut it = packed::pack(&x);
+            let packed: [_; 5] = core::array::from_fn(|_| it.next().unwrap());
+            let mut z = [[0.; 6]; 7];
+            assert!(packed::apply(&w, &packed, &mut z));
+            assert_eq!(z, y);
+        }
         for (i, col) in x.chunks_exact(5).enumerate() {
             let mut z = [0.; 7];
             assert!(matvec(&w, col, &mut z));

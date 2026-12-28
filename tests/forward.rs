@@ -45,6 +45,7 @@ fn generation_preserves_rust_sequences_across_workers() {
         .args(["--generate6", "profiles/m1-qwen4/forward6.ids"])
         .env("QROX_PREDICT", "8")
         .env("QROX_THREADS", "1,4")
+        .env("QROX_PACK_Q8", "0,1")
         .output()
         .unwrap();
     assert!(

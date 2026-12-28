@@ -73,6 +73,22 @@ pub fn run(
             })
             .collect::<io::Result<Vec<_>>>()
     };
+    #[derive(Clone, Copy, Debug)]
+    enum Packing {
+        Off,
+        All,
+        Head,
+    }
+    let packing = std::env::var("QROX_PACK_Q8")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|s| match s {
+            "0" => Ok(Packing::Off),
+            "1" => Ok(Packing::All),
+            "head" => Ok(Packing::Head),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let options = flags("QROX_GROUPED", "1")?;
     let temporal_flags = flags("QROX_GDN_TEMPORAL", "0")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
@@ -161,6 +177,14 @@ pub fn run(
             .stack_size(8 << 20)
             .build()
             .map_err(io::Error::other)?;
+        let packed = packing[round % packing.len()];
+        let min_rows = match packed {
+            Packing::Off => usize::MAX,
+            Packing::All => 0,
+            Packing::Head => model.out.rows,
+        };
+        pool.broadcast(|_| crate::parallel::PACK_MIN_ROWS.set(min_rows));
+        println!("pack_q8={packed:?}");
         let execution = Execution {
             grouped,
             qsa_parallel: parallel,
