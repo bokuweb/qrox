@@ -116,6 +116,71 @@ fn run<const K: usize, const R: usize>(file: Option<&str>) {
         t[1],
         t[0] as f64 / t[1] as f64
     );
+    let batch: [[q6::Input; K]; 6] = std::array::from_fn(|i| {
+        std::array::from_fn(|k| {
+            q6::Input::new(
+                0.001 * (i + k + 1) as f32,
+                std::array::from_fn(|_| byte() as i8),
+            )
+        })
+    });
+    compare::<K, R, 4, 2, 2>(&w, batch.first_chunk().unwrap());
+    compare::<K, R, 5, 3, 2>(&w, batch.first_chunk().unwrap());
+    compare::<K, R, 6, 3, 3>(&w, &batch);
+}
+
+fn compare<const K: usize, const R: usize, const N: usize, const A: usize, const B: usize>(
+    w: &[u8],
+    x: &[[q6::Input; K]; N],
+) {
+    assert_eq!(A + B, N);
+    let mut reference = [[0.; R]; N];
+    for (input, row) in x.iter().zip(&mut reference) {
+        assert!(q6::matvec::<true>(w, input, row));
+    }
+    let mut times = [[0u128; 32]; 2];
+    for rep in 0..36 {
+        for j in 0..2 {
+            let id = (rep + j) % 2;
+            let mut out = [[f32::NAN; R]; N];
+            let start = Instant::now();
+            let w = black_box(w);
+            let x = black_box(x);
+            if id == 0 {
+                assert!(q6::matvec_group::<K, R, A>(
+                    w,
+                    x.first_chunk().unwrap(),
+                    out.first_chunk_mut().unwrap()
+                ));
+                assert!(q6::matvec_group::<K, R, B>(
+                    w,
+                    x.last_chunk().unwrap(),
+                    out.last_chunk_mut().unwrap()
+                ));
+            } else {
+                assert!(q6::matvec_group(w, x, &mut out));
+            }
+            let ns = start.elapsed().as_nanos();
+            assert!(out
+                .as_flattened()
+                .iter()
+                .zip(reference.as_flattened())
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            if rep >= 4 {
+                times[id][rep - 4] = ns;
+            }
+        }
+    }
+    let med = times.map(|mut t| {
+        t.sort_unstable();
+        (t[15] + t[16]) / 2
+    });
+    println!(
+        "q6 rows={R} inputs={N} split={} grouped={} speedup={:.3}",
+        med[0],
+        med[1],
+        med[0] as f64 / med[1] as f64
+    );
 }
 fn main() {
     run::<8, 512>(None);
