@@ -113,7 +113,7 @@ AMD 向けの AVX-512 VNNI・BW・AVX2 ビルドでは、Rust の生成時に [Q
 
 [Q4_K / Q5_K の補正計算](profiles/m1-qwen4/rust-fixed-k.md) は `QROX_FIXED_Q4=1`、`QROX_FIXED_Q5=1` で個別に有効化できる。AMD の AVX-512 VNNI 向けビルドでは既定で有効。各変数に 0 を指定すると従来版に戻る。
 [6系列の共通入力を1回だけ処理する](profiles/m1-qwen4/rust-prefix.md) 機能は `--generate6` で標準有効。`QROX_PREFIX=0` で無効にできる。
-[一部の系列だけが共有する入力の再利用](profiles/m1-qwen4/rust-prefix-groups.md) は `QROX_PREFIX_GROUPS=1` で追加できる。分岐点の検出は通常 Rust、`QROX_BLOOD=1` ビルドでは Blood が担当する。
+[一部の系列だけが共有する入力の再利用](profiles/m1-qwen4/rust-prefix-groups.md) は、全件共通部分を除く入力の25%以上かつ120トークン以上を省ける場合に自動で有効になる。`QROX_PREFIX_GROUPS=0` で無効、`1` で閾値を外せる。分岐点の検出は通常 Rust、`QROX_BLOOD=1` ビルドでは Blood が担当する。
 
 [トークン ID から全語彙のスコアまで](profiles/m1-qwen4/rust-forward6.md) は Rust 単体の `--forward6` で PLE と最終出力層を含めて実行する。UD-Q4_K_M の合成入力6件で次トークンの第1候補を固定版 llama.cpp と照合した。
 

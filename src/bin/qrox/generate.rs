@@ -155,7 +155,7 @@ struct Execution {
     parallel_mix: bool,
     parallel_ple: bool,
     prefix: bool,
-    branches: bool,
+    branches: Option<bool>,
     tiled_head: bool,
     verify36: Verification,
     prune: bool,
@@ -893,7 +893,8 @@ pub fn run(
             temporal,
             stripe,
             prefix: prefix_flags[round % prefix_flags.len()],
-            branches: branch_flags[round % branch_flags.len()],
+            branches: std::env::var_os("QROX_PREFIX_GROUPS")
+                .map(|_| branch_flags[round % branch_flags.len()]),
             parallel_ple: ple_flags[round % ple_flags.len()],
             parallel_mix: mix[round % mix.len()],
             direct: direct[round % direct.len()],
@@ -1963,6 +1964,110 @@ fn prefix_spans(ids: &[Vec<u64>], prefix: usize, groups: bool) -> (usize, Vec<Sp
     (min - tail, spans)
 }
 
+struct PrefixPlan {
+    next: usize,
+    roots: Vec<usize>,
+    spans: Vec<Span>,
+    saved: usize,
+}
+
+fn prefix_plan(ids: &[Vec<u64>], prefix: usize, groups: Option<bool>) -> PrefixPlan {
+    let (next, mut spans) = prefix_spans(ids, prefix, groups.unwrap_or(true));
+    let saved = spans
+        .iter()
+        .map(|s| (s.stop - s.begin) * s.copies.len())
+        .sum::<usize>();
+    // Only trade six-way batching for substantial reuse in automatic mode.
+    if groups.is_none()
+        && (saved < 120 || saved * 4 < ids.iter().map(|r| r.len() - prefix).sum::<usize>())
+    {
+        return prefix_plan(ids, prefix, Some(false));
+    }
+    // Every lane is read by the joint tail. Walking backwards, discard a
+    // write if another branch will overwrite that lane before its first read.
+    let mut needed = [true; 6];
+    for span in spans.iter_mut().rev() {
+        span.copies
+            .retain(|&j| std::mem::replace(&mut needed[j], false));
+        needed[span.slot] = true;
+    }
+    let roots = (1..ids.len())
+        .filter(|&i| prefix > 0 && needed[i])
+        .collect();
+    PrefixPlan {
+        next,
+        roots,
+        spans,
+        saved,
+    }
+}
+
+#[cfg(test)]
+fn grouped_fixture() -> Vec<Vec<u64>> {
+    include_str!("../../../profiles/m1-qwen4/groups6.ids")
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .map(|s| s.parse().unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn prefix_copy_once_per_destination() {
+    let ids = grouped_fixture();
+    let plan = prefix_plan(&ids, shared_prefix(&ids), None);
+    assert_eq!(plan.saved, 144);
+    assert_eq!(
+        plan.roots.len() + plan.spans.iter().map(|s| s.copies.len()).sum::<usize>(),
+        5
+    );
+    let short: Vec<_> = ids.iter().map(|r| r[..16].to_vec()).collect();
+    assert_eq!(prefix_plan(&short, 8, None).saved, 0);
+    assert!(prefix_plan(&short, 8, Some(true)).saved > 0);
+}
+
+#[test]
+#[ignore = "allocates 360 MiB of recurrent state"]
+fn profile_prefix_copies() {
+    let ids = grouped_fixture();
+    let prefix = shared_prefix(&ids);
+    let plan = prefix_plan(&ids, prefix, None);
+    let (_, old) = prefix_spans(&ids, prefix, true);
+    let mut layers: Vec<[gdn::State; 6]> = (0..30)
+        .map(|_| std::array::from_fn(|_| gdn::State::default()))
+        .collect();
+    for layer in &mut layers {
+        layer[0].0.fill(1.);
+    }
+    for pruned in [
+        false, true, true, false, false, true, true, false, false, true, true, false,
+    ] {
+        let (roots, spans) = if pruned {
+            (&plan.roots[..], &plan.spans)
+        } else {
+            (&[1, 2, 3, 4, 5][..], &old)
+        };
+        let start = Instant::now();
+        for layer in &mut layers {
+            fork(layer, roots);
+        }
+        for span in spans {
+            for &j in &span.copies {
+                for layer in &mut layers {
+                    layer[j] = layer[span.slot].clone();
+                }
+            }
+        }
+        std::hint::black_box(&layers);
+        println!(
+            "pruned={pruned} copy_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+    }
+}
+
 #[test]
 fn prefix_spans_preserve_history_and_scoring_position() {
     for seed in 0..64 {
@@ -1984,9 +2089,16 @@ fn prefix_spans_preserve_history_and_scoring_position() {
             })
             .collect();
         let prefix = shared_prefix(&ids);
-        for groups in [false, true] {
-            let (pos, spans) = prefix_spans(&ids, prefix, groups);
-            let mut rows = vec![ids[0][..prefix].to_vec(); 6];
+        for groups in [Some(false), Some(true), None] {
+            let PrefixPlan {
+                next: pos,
+                roots,
+                spans,
+                ..
+            } = prefix_plan(&ids, prefix, groups);
+            let mut rows = vec![Vec::new(); 6];
+            rows[0] = ids[0][..prefix].to_vec();
+            fork(&mut rows, &roots);
             for Span {
                 slot,
                 begin,
@@ -1997,7 +2109,7 @@ fn prefix_spans_preserve_history_and_scoring_position() {
                 assert_eq!(rows[slot].len(), begin);
                 rows[slot].extend_from_slice(&ids[slot][begin..stop]);
                 for j in copies {
-                    assert_eq!(rows[j], rows[slot][..begin]);
+                    assert!(rows[j].is_empty());
                     rows[j] = rows[slot].clone();
                 }
             }
@@ -2009,10 +2121,10 @@ fn prefix_spans_preserve_history_and_scoring_position() {
         }
     }
 }
-fn fork<T: Clone>(slots: &mut [T]) {
+fn fork<T: Clone>(slots: &mut [T], roots: &[usize]) {
     let (src, rest) = slots.split_first_mut().unwrap();
-    for dst in rest {
-        dst.clone_from(src);
+    for &j in roots {
+        rest[j - 1].clone_from(src);
     }
 }
 struct Pass<'a, const C: usize> {
@@ -2312,6 +2424,17 @@ impl Model {
         } else {
             0
         };
+        let groups = if execution.prefix && N == 6 {
+            execution.branches
+        } else {
+            Some(false)
+        };
+        let PrefixPlan {
+            next,
+            roots,
+            mut spans,
+            saved,
+        } = prefix_plan(ids, prefix, groups);
         let prompt_step = if execution.prefill240 && execution.grouped {
             240
         } else if execution.prefill120 && execution.grouped {
@@ -2360,17 +2483,14 @@ impl Model {
             // Advance longer rows and fork any shared branches first.
             // The remaining suffixes have equal lengths, but
             // all token lookups and attention positions stay local to each row.
-            let groups = execution.prefix && execution.branches && N == 6;
-            if pos == prefix && (groups || offsets.iter().any(|&n| n != 0)) {
+            if pos == prefix && !spans.is_empty() {
                 let now = Instant::now();
-                let (next, spans) = prefix_spans(ids, prefix, groups);
-                let mut saved = 0;
                 for Span {
                     slot,
                     begin,
                     stop,
                     copies,
-                } in spans
+                } in std::mem::take(&mut spans)
                 {
                     for begin in (begin..stop).step_by(prompt_step) {
                         let end = (begin + prompt_step).min(stop);
@@ -2403,11 +2523,10 @@ impl Model {
                             layer[j] = layer[slot].clone();
                         }
                         states[j] = states[slot].clone();
-                        saved += stop - begin;
                     }
                 }
                 pos = next;
-                if groups {
+                if saved > 0 {
                     println!("group_saved_tokens={saved} joint_tail={}", prompt - pos);
                 }
                 println!(
@@ -2600,13 +2719,13 @@ impl Model {
                 if pos == prefix {
                     let now = Instant::now();
                     for layer in &mut gdn {
-                        fork(layer);
+                        fork(layer, &roots);
                     }
                     for layer in &mut qsa {
                         layer[0].freeze_prefix();
-                        fork(layer);
+                        fork(layer, &roots);
                     }
-                    fork(&mut states);
+                    fork(&mut states, &roots);
                     println!(
                         "prefix_tokens={prefix} fork_ms={:.2} prefix_ms={:.2}",
                         now.elapsed().as_secs_f64() * 1e3,
