@@ -29,16 +29,19 @@ fn split<T: Send, U: Sync>(
 pub fn matvec(w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
     if w.len() >= 262144 && PACK_SINGLE.get() {
         let packed = x.iter().map(q8::Single::pack).collect::<Vec<_>>();
-        let kernel: fn(&[Block], &[q8::Single], &mut [f32]) -> bool = match SINGLE_ROWS.get() {
-            2 => q8::single_rows::<2>,
-            8 => q8::single_rows::<8>,
-            12 => q8::single_rows::<12>,
-            16 => q8::single_rows::<16>,
-            _ => q8::single_rows::<4>,
-        };
+        let kernel = packed_kernel(SINGLE_ROWS.get());
         return split(w, &packed, out, x.len(), kernel);
     }
     split(w, x, out, x.len(), single_kernel())
+}
+fn packed_kernel(rows: usize) -> fn(&[Block], &[q8::Single], &mut [f32]) -> bool {
+    match rows {
+        2 => q8::single_rows::<2>,
+        8 => q8::single_rows::<8>,
+        12 => q8::single_rows::<12>,
+        16 => q8::single_rows::<16>,
+        _ => q8::single_rows::<4>,
+    }
 }
 pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
     match SINGLE_ROWS.get() {
@@ -157,7 +160,7 @@ pub mod vnni {
             .collect::<Vec<_>>();
         let zmm = prefer_zmm(&w);
         let shapes = probe_shapes(&w, zmm);
-        let rows = probe_rows(&w);
+        let (rows, pack) = probe_rows(&w, true);
         assert!(matches!(rows, 4 | 8 | 12 | 16));
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(3)
@@ -168,6 +171,7 @@ pub mod vnni {
             SHAPES.set(Some(shapes));
             ZMM.set(zmm);
             SINGLE_ROWS.set(rows);
+            PACK_SINGLE.set(pack);
         });
         let mut want = vec![[0.; 6]; 1024];
         assert!(q8::matvec6(&w, &w[..384], &mut want));
@@ -183,6 +187,17 @@ pub mod vnni {
             let mut got = vec![[0.; 6]; 1024];
             assert!(matvec6(&w, &w[..384], &mut got));
             assert_eq!(got, want);
+            let large = w.repeat(4);
+            let mut expected = vec![0.; 4096];
+            let mut actual = expected.clone();
+            assert!(q8::matvec(&large, &w[..64], &mut expected));
+            PACK_SINGLE.set(true);
+            assert!(matvec(&large, &w[..64], &mut actual));
+            assert!(actual
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            PACK_SINGLE.set(pack);
             let mut y = vec![0.; 1024];
             assert!(matvec(&w, &w[..64], &mut y));
             assert!(y
@@ -193,7 +208,7 @@ pub mod vnni {
     }
 
     // Match the vocabulary reduction's 256-row tiles, including row tails.
-    pub fn probe_rows(weights: &[Block]) -> usize {
+    pub fn probe_rows(weights: &[Block], compare_pack: bool) -> (usize, bool) {
         let start = Instant::now();
         let w = &weights[..64 * 1024];
         let x = &w[..64];
@@ -203,17 +218,27 @@ pub mod vnni {
             q8::matvec_rows::<12>,
             q8::matvec_rows::<16>,
         ];
-        let mut y = [[0.; 1024]; 4];
-        let mut times = [[0u128; 7]; 4];
-        for i in 0..8 {
-            for step in 0..4 {
-                let j = (i + step) % 4;
+        let rows = [4, 8, 12, 16];
+        let count = if compare_pack { 8 } else { 4 };
+        let mut y = [[0.; 1024]; 8];
+        let mut times = [[0u128; 8]; 8];
+        for i in 0..=8 {
+            for step in 0..count {
+                let j = (i + step) % count;
                 let now = Instant::now();
-                for (tile, out) in std::hint::black_box(w)
+                let tiles = std::hint::black_box(w)
                     .chunks_exact(64 * 256)
-                    .zip(y[j].chunks_exact_mut(256))
-                {
-                    assert!(kernels[j](tile, x, out));
+                    .zip(y[j].chunks_exact_mut(256));
+                if j < 4 {
+                    for (tile, out) in tiles {
+                        assert!(kernels[j](tile, x, out));
+                    }
+                } else {
+                    let packed = x.iter().map(q8::Single::pack).collect::<Vec<_>>();
+                    let kernel = packed_kernel(rows[j - 4]);
+                    for (tile, out) in tiles {
+                        assert!(kernel(tile, &packed, out));
+                    }
                 }
                 if i > 0 {
                     times[j][i - 1] = now.elapsed().as_nanos();
@@ -224,24 +249,30 @@ pub mod vnni {
                     .all(|(a, b)| a.to_bits() == b.to_bits())
                 {
                     eprintln!("Q8 row mismatch, using four rows");
-                    return 4;
+                    return (4, false);
                 }
             }
         }
         let med = times.map(|mut t| {
             t.sort_unstable();
-            t[3]
+            (t[3] + t[4]) / 2
         });
-        let best = (1..4).min_by_key(|&j| med[j]).unwrap();
-        println!(
-            "single_probe_ms={:.3} ns_4_8_12_16={med:?}",
-            start.elapsed().as_secs_f64() * 1000.
-        );
-        if med[best] * 100 < med[0] * 97 {
-            [4, 8, 12, 16][best]
+        let best = (0..4).min_by_key(|&j| med[j]).unwrap();
+        let idx = if med[best] * 100 < med[0] * 97 {
+            best
         } else {
-            4
-        }
+            0
+        };
+        // Keep the direct kernel's tile size for the vocabulary and small matrices.
+        let pack = compare_pack && med[idx + 4] * 100 < med[best] * 97;
+        println!(
+            "single_probe_ms={:.3} ns_4_8_12_16={:?} packed_ns={:?} rows={} pack={pack}",
+            start.elapsed().as_secs_f64() * 1000.,
+            &med[..4],
+            &med[4..count],
+            rows[idx]
+        );
+        (rows[idx], pack)
     }
 
     // Use one worker and the same 2048-wide Q8 data for both paths.

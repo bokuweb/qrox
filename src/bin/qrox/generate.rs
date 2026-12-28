@@ -222,7 +222,16 @@ pub fn run(
     let key_flags = flags("QROX_QSA_KEYS", "0")?;
     let branch_flags = flags("QROX_PREFIX_GROUPS", "0")?;
     let prefix_flags = flags("QROX_PREFIX", "1")?;
-    let one_pack = flags("QROX_PACK_SINGLE", "0")?;
+    let one_pack = std::env::var("QROX_PACK_SINGLE")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|v| match v {
+            "0" => Ok(Some(false)),
+            "1" => Ok(Some(true)),
+            "auto" if NATIVE_VNNI => Ok(None),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let gates = flags("QROX_FUSE_GATE", "0")?;
     let sums = flags("QROX_TILE_SUM", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
@@ -314,7 +323,7 @@ pub fn run(
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    let (mut prefer_zmm, mut preferred_rows, mut preferred_shapes) = (None, None, None);
+    let (mut prefer_zmm, mut preferred_rows, mut preferred_shapes) = (None, [None; 2], None);
     let mut reference = None;
     for (round, t) in threads.into_iter().enumerate() {
         #[cfg(unix)]
@@ -355,7 +364,7 @@ pub fn run(
             println!("prefill6={grouped}");
         }
         let pack_single = one_pack[round % one_pack.len()];
-        println!("pack_single={pack_single}");
+
         let gate = gates[round % gates.len()];
         println!("fuse_gate={gate}");
         let sum = sums[round % sums.len()];
@@ -404,7 +413,7 @@ pub fn run(
             target_feature = "f16c",
             target_feature = "fma"
         ))]
-        let single = {
+        let (single, pack_single) = {
             use crate::parallel::vnni;
             let zmm = match packed {
                 Packing::Zmm => true,
@@ -422,11 +431,16 @@ pub fn run(
             });
             println!("q8_zmm={zmm}");
             if single == 0 {
-                *preferred_rows.get_or_insert_with(|| vnni::probe_rows(&model.out.blocks))
+                let compare = pack_single.is_none();
+                let (rows, pack) = *preferred_rows[usize::from(compare)]
+                    .get_or_insert_with(|| vnni::probe_rows(&model.out.blocks, compare));
+                (rows, pack_single.or(Some(pack)))
             } else {
-                single
+                (single, pack_single)
             }
         };
+        let pack_single = pack_single.ok_or_else(invalid)?;
+        println!("pack_single={pack_single}");
         let pair = pairs[round % pairs.len()];
         let reg = registers[round % registers.len()];
         if pair && reg {
