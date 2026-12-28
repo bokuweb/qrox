@@ -222,6 +222,75 @@ fn fused(row: &mut [f32; D], q: &[f32; D], k: &[f32; D], decay: f32, val: f32, b
     reduce(acc)
 }
 
+#[cfg(feature = "runtime")]
+thread_local! {
+    pub static PAIR_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
+// Keep both dependency chains independent and reuse the same Q/K vectors.
+// Preserve the exact per-lane FMA and reduction order of fused().
+#[cfg(feature = "runtime")]
+#[inline(always)]
+fn pair(
+    rows: &mut [[f32; D]; 2],
+    q: &[f32; D],
+    k: &[f32; D],
+    decay: f32,
+    val: [f32; 2],
+    beta: f32,
+) -> [f32; 2] {
+    let mut acc = [[0.; 16]; 2];
+    for i in (0..D).step_by(16) {
+        for r in 0..2 {
+            for j in 0..16 {
+                rows[r][i + j] *= decay;
+                acc[r][j] = rows[r][i + j].mul_add(k[i + j], acc[r][j]);
+            }
+        }
+    }
+    let delta = [0, 1].map(|r| (val[r] - reduce(acc[r])) * beta);
+    acc = [[0.; 16]; 2];
+    for i in (0..D).step_by(16) {
+        for r in 0..2 {
+            for j in 0..16 {
+                rows[r][i + j] = k[i + j].mul_add(delta[r], rows[r][i + j]);
+                acc[r][j] = rows[r][i + j].mul_add(q[i + j], acc[r][j]);
+            }
+        }
+    }
+    acc.map(reduce)
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn pair_rows_match() {
+    let mut w = sample(9).to_vec();
+    let mut other = w.clone();
+    for t in 0..16 {
+        let buf = sample(t);
+        let q = buf[..D].try_into().unwrap();
+        let k = buf[D..2 * D].try_into().unwrap();
+        let values = &buf[2 * D..];
+        let mut out = [0.; 16];
+        let mut baseline = out;
+        for enabled in [false, true] {
+            PAIR_ROWS.set(enabled);
+            let (rows, y) = if enabled {
+                (&mut other, &mut out)
+            } else {
+                (&mut w, &mut baseline)
+            };
+            State::update_rows::<true>(q, k, values, -0.04, 0.35, rows, y);
+        }
+        assert_eq!(out.map(f32::to_bits), baseline.map(f32::to_bits));
+        assert!(w
+            .iter()
+            .zip(&other)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    PAIR_ROWS.set(false);
+}
+
 impl State {
     #[inline(always)]
     fn head<const FAST: bool>(x: &Input, head: usize, rows: &mut [f32], dst: &mut [f32]) {
@@ -249,6 +318,23 @@ impl State {
         dst: &mut [f32],
     ) {
         let decay = g.exp();
+        #[cfg(feature = "runtime")]
+        if FAST && PAIR_ROWS.get() && rows.len().is_multiple_of(2 * D) {
+            for (j, rs) in rows
+                .as_chunks_mut::<D>()
+                .0
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let y = pair(rs, q, k, decay, [values[2 * j], values[2 * j + 1]], beta);
+                for r in 0..2 {
+                    dst[2 * j + r] = y[r] * (D as f32).sqrt().recip();
+                }
+            }
+            return;
+        }
         for (j, row) in rows.as_chunks_mut::<D>().0.iter_mut().enumerate() {
             let val = values[j];
             let sum = if FAST {
@@ -888,5 +974,51 @@ fn profile_fusion() {
                 );
             }
         });
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "synthetic single-worker recurrent state timings"]
+fn profile_row_pairs() {
+    let buf = sample(41);
+    let q = buf[..D].try_into().unwrap();
+    let k = buf[D..2 * D].try_into().unwrap();
+    let values = &buf[2 * D..3 * D];
+    for heads in [1, H * 30] {
+        let mut a = vec![0.001; heads * D * D];
+        let mut b = a.clone();
+        let mut ns = [Vec::new(), Vec::new()];
+        let reps = if heads == 1 { 512 } else { 1 };
+        for round in 0..12 {
+            for path in [round % 2, 1 - round % 2] {
+                PAIR_ROWS.set(path == 1);
+                let rows = if path == 0 { &mut a } else { &mut b };
+                let now = Instant::now();
+                for _ in 0..reps {
+                    for head in rows.chunks_exact_mut(D * D) {
+                        let mut out = [0.; D];
+                        State::update_rows::<true>(q, k, values, -0.3, 0.01, head, &mut out);
+                        black_box(&out);
+                    }
+                }
+                if round >= 2 {
+                    ns[path].push(now.elapsed().as_nanos() / (heads * reps) as u128);
+                }
+            }
+        }
+        PAIR_ROWS.set(false);
+        assert!(a
+            .iter()
+            .zip(&b)
+            .all(|(l, r)| l.is_finite() && l.to_bits() == r.to_bits()));
+        let med = ns.map(|mut v| {
+            v.sort_unstable();
+            (v[4] + v[5]) / 2
+        });
+        println!(
+            "gdn_heads={heads} per_head_ns={med:?} speedup={:.3}",
+            med[0] as f64 / med[1] as f64
+        );
     }
 }

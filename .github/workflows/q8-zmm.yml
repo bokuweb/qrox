@@ -24,4 +24,5 @@ jobs:
           rustc --edition 2021 -C target-cpu=native -O benches/q45_group.rs -o /tmp/q45_group
           /tmp/q45_group
           bash benches/q6_group.sh
-          RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- parallel:: grouped_projections_match_individual_experts --nocapture
+          RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- parallel:: grouped_projections_match_individual_experts pair_rows_match --nocapture
+          RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- profile_row_pairs --ignored --nocapture

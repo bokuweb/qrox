@@ -175,6 +175,7 @@ pub fn run(
     let wide = flags("QROX_FFN30", "0")?;
     let options = flags("QROX_GROUPED", "1")?;
     let temporal_flags = flags("QROX_GDN_TEMPORAL", "0")?;
+    let pairs = flags("QROX_GDN_PAIR", "0")?;
     let pipelines = flags("QROX_GDN_PIPELINE", "0")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
     let heads = flags("QROX_QSA_PARALLEL", "1")?;
@@ -332,7 +333,10 @@ pub fn run(
                 single
             }
         };
+        let pair = pairs[round % pairs.len()];
+        println!("gdn_pair={pair}");
         pool.broadcast(|_| {
+            gdn::PAIR_ROWS.set(pair);
             crate::parallel::SINGLE_ROWS.set(single);
             crate::parallel::PACK_MIN_ROWS.set(min_rows)
         });
