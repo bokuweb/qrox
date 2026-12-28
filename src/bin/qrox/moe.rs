@@ -365,6 +365,7 @@ fn tile<const R: usize, const N: usize, W: Sync + Copy>(
 #[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static BALANCE_EXPERTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static GROUP_QUARTERS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static GROUP_HALVES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static JOIN_PROJECTIONS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -681,6 +682,46 @@ thread_local! {
     })};
 }
 #[cfg(feature = "runtime")]
+fn quarter_group(
+    [gate, up, down]: &[Matrix; 3],
+    q: &[[Input; 8]],
+    out: &mut [[f32; 2048]],
+    wide: bool,
+) {
+    use rayon::prelude::*;
+    // Two independent 256-row blocks, each with its own activation scale.
+    // Never split a reduction or let two workers unpack the same weight.
+    let hidden = |half: usize| {
+        let project = |m: &Matrix| {
+            let size = m.1.len() / 2;
+            let mut y = vec![[0.; 256]; q.len()];
+            m.project_rows(&m.1[half * size..(half + 1) * size], q, &mut y, wide);
+            y
+        };
+        let (mut a, b) = rayon::join(|| project(gate), || project(up));
+        a.iter_mut()
+            .zip(b)
+            .map(|(row, u)| {
+                for (g, t) in row.iter_mut().zip(u) {
+                    *g = *g / (1. + (-*g).exp()) * t;
+                }
+                quant(row)
+            })
+            .collect::<Vec<_>>()
+    };
+    let (l, r) = rayon::join(|| hidden(0), || hidden(1));
+    let h: Vec<_> = l.into_iter().zip(r).map(|(a, b)| [a, b]).collect();
+    let mut tmp = vec![[0.; 512]; 4 * q.len()];
+    tmp.par_chunks_mut(q.len())
+        .zip(down.1.par_chunks_exact(down.1.len() / 4))
+        .for_each(|(y, w)| down.project_rows(w, &h, y, wide));
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, dst) in row.chunks_exact_mut(512).enumerate() {
+            dst.copy_from_slice(&tmp[j * q.len() + i]);
+        }
+    }
+}
+#[cfg(feature = "runtime")]
 fn group_run(
     weights: &[Matrix; 3],
     jobs: &[(usize, usize)],
@@ -874,7 +915,16 @@ fn dispatch_groups(
         }
     }
     groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
-    let apply = |(g, dst): ExpertGroup<'_>| group_run(&experts[g[0].0], g, inputs, dst, wide);
+    let threshold = GROUP_QUARTERS.get();
+    let apply = |(g, dst): ExpertGroup<'_>| {
+        let weights = &experts[g[0].0];
+        if inputs.len() == 6 && threshold != 0 && g.len() >= threshold {
+            let q: Vec<_> = g.iter().map(|&(_, slot)| inputs[slot / 8]).collect();
+            quarter_group(weights, &q, dst, wide);
+        } else {
+            group_run(weights, g, inputs, dst, wide)
+        }
+    };
     if (inputs.len() > 6 && EXPERT_QUEUE.get()) || (inputs.len() == 6 && SIX_QUEUE.get()) {
         // Pull the largest remaining job as soon as a worker is ready.
         // The iterator lock covers only dequeue, never the projections.
@@ -2341,6 +2391,16 @@ fn group_halves_match_full_rows() {
                 SHARE_IQ4.set(true);
             });
             pool.install(|| group_run(&weights, &jobs[..n], &inputs, &mut expected, false));
+            let mut quarters = vec![[f32::NAN; 2048]; n];
+            pool.install(|| quarter_group(&weights, &inputs[..n], &mut quarters, false));
+            assert!(
+                expected
+                    .as_flattened()
+                    .iter()
+                    .zip(quarters.as_flattened())
+                    .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()),
+                "kind={kind} n={n} quarters"
+            );
             for (halves, reuse) in [(true, false), (false, true), (true, true)] {
                 let mut actual = vec![[f32::NAN; 2048]; n];
                 pool.broadcast(|_| {
@@ -2400,6 +2460,17 @@ fn profile_expert8() {
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
+#[ignore = "synthetic row sharing under limited expert parallelism"]
+fn profile_group_quarters() {
+    for name in ["quarters", "quarters_vs_halves"] {
+        profile_groups([0, 0, 0, 0, 0, 1], name);
+        profile_groups([0, 1, 0, 0, 0, 1], name);
+        profile_groups([1, 1, 0, 1, 0, 1], name);
+        profile_groups([4, 5, 3, 2, 1, 2], name);
+    }
+}
+#[cfg(all(test, feature = "runtime"))]
+#[test]
 #[ignore = "synthetic expert scheduling benchmark"]
 fn profile_group_halves() {
     profile_groups([0, 0, 0, 0, 0, 1], "halves1");
@@ -2429,9 +2500,11 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
         .enumerate()
         .flat_map(|(i, n)| std::iter::repeat_n(i + 1, n))
         .collect();
+    let quarters = name.starts_with("quarters");
     let positions = if name.starts_with("balance82") {
         120
-    } else if name.starts_with("halves")
+    } else if quarters
+        || name.starts_with("halves")
         || matches!(name, "expert_spread6" | "scratch6" | "scratch17")
     {
         6
@@ -2443,7 +2516,7 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
         .enumerate()
         .flat_map(|(id, &n)| (0..n).map(move |i| (id, 8 * ((i + id) % positions))))
         .collect();
-    if !matches!(name, "halves1" | "halves1_join" | "halves2") {
+    if !quarters && !matches!(name, "halves1" | "halves1_join" | "halves2") {
         assert_eq!(jobs.len(), 8 * positions);
     }
     let pool = rayon::ThreadPoolBuilder::new()
@@ -2471,6 +2544,12 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
                 pool.broadcast(|_| {
                     JOIN_PROJECTIONS.set(name.ends_with("_join"));
                     GROUP_HALVES.set(enabled);
+                });
+            }
+            if quarters {
+                pool.broadcast(|_| {
+                    GROUP_HALVES.set(!enabled && name.ends_with("_halves"));
+                    GROUP_QUARTERS.set(if enabled { 4 } else { 0 });
                 });
             }
             if name.starts_with("scratch") {
@@ -2592,8 +2671,11 @@ fn profile_six_queue() {
         std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
     );
     let idx = Index::scan(&mut r).unwrap();
+    let quarters = std::env::var("QROX_PROFILE_QUARTERS")
+        .ok()
+        .map(|v| v.parse::<usize>().unwrap());
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
+        .num_threads(quarters.unwrap_or(4))
         .stack_size(8 << 20)
         .build()
         .unwrap();
@@ -2618,13 +2700,18 @@ fn profile_six_queue() {
             let mut expected = None;
             for step in 0..4 {
                 let mode = (round + step) % 4;
-                layer.spread_groups = mode == 1;
+                layer.spread_groups = quarters.is_none() && mode == 1;
                 pool.broadcast(|_| {
                     SHARE_Q45.set(true);
                     SHARE_IQ4.set(true);
 
-                    GROUP_HALVES.set(mode == 3);
-                    SIX_QUEUE.set(mode & 2 != 0);
+                    if quarters.is_some() {
+                        GROUP_QUARTERS.set([0, 0, 4, 2][mode]);
+                        GROUP_HALVES.set(mode == 1);
+                    } else {
+                        GROUP_HALVES.set(mode == 3);
+                        SIX_QUEUE.set(mode & 2 != 0);
+                    }
                 });
                 let now = Instant::now();
                 let out = pool.install(|| layer.expert_jobs::<48>(&top, &inputs));
@@ -2659,8 +2746,13 @@ fn profile_six_queue() {
             t.sort_unstable();
             (t[47] + t[48]) / 2
         });
+        let modes = if quarters.is_some() {
+            "base_halves_four_two"
+        } else {
+            "base_spread_queue_halves"
+        };
         println!(
-            "six layer={id} types={:?} base_spread_queue_halves_us={medians:?} ratios={ratios:?}",
+            "six layer={id} types={:?} {modes}_us={medians:?} ratios={ratios:?}",
             layer.experts[0].each_ref().map(|m| m.0)
         );
     }

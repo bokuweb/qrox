@@ -512,6 +512,16 @@ pub fn run(
     };
     let planes = flags("QROX_IQ4_PLANES", automatic_share("QROX_SHARE_IQ4"))?;
     let share_iq4 = flags("QROX_SHARE_IQ4", "0")?;
+    let quarters = std::env::var("QROX_GROUP_QUARTERS")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|v| match v {
+            "0" => Ok(0),
+            "1" => Ok(2),
+            "large" => Ok(4),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let halves = flags("QROX_GROUP_HALVES", "0")?;
     let join_flags = flags("QROX_EXPERT_JOIN", "0")?;
     let scratch_flags = flags("QROX_REUSE_GROUPS", "0")?;
@@ -913,8 +923,9 @@ pub fn run(
         let q45_columns = fold && column_flags[round % column_flags.len()];
         println!("q45_fold={fold}");
         println!("q45_columns={q45_columns}");
+        let group_quarters = quarters[round % quarters.len()];
         let group_halves = halves[round % halves.len()];
-        println!("group_halves={group_halves}");
+        println!("group_halves={group_halves} quarter_min={group_quarters}");
         let join_projections = join_flags[round % join_flags.len()];
         println!("expert_join={join_projections}");
         let reuse_groups = scratch_flags[round % scratch_flags.len()];
@@ -932,6 +943,7 @@ pub fn run(
             crate::moe::EXPERT_QUEUE.set(queue);
             crate::moe::EXPERT8.set(eight);
             crate::moe::BALANCE_EXPERTS.set(balance);
+            crate::moe::GROUP_QUARTERS.set(group_quarters);
             crate::moe::GROUP_HALVES.set(group_halves);
             crate::moe::JOIN_PROJECTIONS.set(join_projections);
             crate::moe::REUSE_GROUPS.set(reuse_groups);
