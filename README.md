@@ -22,6 +22,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [使用頻度の高い Expert の分割](profiles/rust-expert-chunks.md) は `QROX_EXPERT_CHUNKS=1` と `QROX_FFN30=1` または `QROX_FFN36=1` を併用する。 大きなグループだけを分割する場合は `QROX_EXPERT_BALANCE=1` を単独の分割設定として使う。
 
 [Expert の配分と 8 入力共有の比較](profiles/rust-expert8.md) は `QROX_EXPERT_SPREAD=1` と `QROX_EXPERT8=1` で個別に試せる。
+[Q4_K・Q5_K の2ブロック同時集計](profiles/m1-qwen4/rust-paired-q45.md) は AVX-512 VNNI 向けの実験。 `QROX_Q45_TWO=1` で複数位置が同じ Expert を使うときの gate と up に適用する。
+
 [Q8_0 の重みを GGUF から直接参照する実験](profiles/m1-qwen4/rust-mmap-q8.md) は `QROX_MMAP_Q8=1` で有効になる。Qwen4 の重みのヒープへのコピーを約 2.05 GiB 省く。実行中は GGUF を変更しないこと。
 
 [大きい Expert から順に配る実験](profiles/m1-qwen4/rust-expert-queue.md) は `QROX_EXPERT_QUEUE=1` で7位置以上の処理に適用する。6位置の処理には独立して `QROX_SIX_QUEUE=1` を指定できる。6位置で同じ Expert の出力行を4分割する実験は `QROX_GROUP_QUARTERS=1`、4位置以上で共有する Expert に限定する場合は `large` を指定する。
