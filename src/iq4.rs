@@ -58,8 +58,23 @@ fn dot(b: &[u8; 136], x: &Input) -> i32 {
     target_feature = "avx512vnni",
     target_feature = "avx512bw"
 ))]
+use vnni_dispatch as dot;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw"
+))]
 #[inline(always)]
-fn dot(b: &[u8; 136], x: &Input) -> i32 {
+fn vnni_dispatch(b: &[u8; 136], x: &Input) -> i32 {
+    vnni::<false>(b, x)
+}
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw"
+))]
+#[inline(always)]
+fn vnni<const VECTOR: bool>(b: &[u8; 136], x: &Input) -> i32 {
     use core::arch::x86_64::*;
     unsafe {
         // VNNI multiplies unsigned bytes by signed bytes. Remove the LUT offset
@@ -68,6 +83,18 @@ fn dot(b: &[u8; 136], x: &Input) -> i32 {
         let lut = _mm512_xor_si512(
             _mm512_broadcast_i32x4(_mm_loadu_si128(LUT.as_ptr().cast())),
             bias,
+        );
+        // Extract all eight signed six-bit scales from the two bit planes.
+        let low = _mm256_set1_epi32(i32::from_le_bytes(b[4..8].try_into().unwrap()));
+        let high = _mm256_set1_epi32(u16::from_le_bytes([b[2], b[3]]) as i32);
+        let lo = _mm256_srlv_epi32(low, _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28));
+        let hi = _mm256_srlv_epi32(high, _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14));
+        let scales = _mm256_sub_epi32(
+            _mm256_or_si256(
+                _mm256_and_si256(lo, _mm256_set1_epi32(15)),
+                _mm256_and_si256(_mm256_slli_epi32::<4>(hi), _mm256_set1_epi32(48)),
+            ),
+            _mm256_set1_epi32(32),
         );
         let mut sum = _mm512_setzero_si512();
         for i in [0, 4] {
@@ -83,6 +110,16 @@ fn dot(b: &[u8; 136], x: &Input) -> i32 {
                 let w = _mm512_permutex2var_epi64(lo, idx, hi);
                 let a = _mm512_loadu_si512(x.q.as_ptr().add(32 * (i + j)).cast());
                 let prod = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, a);
+                if VECTOR {
+                    let indices = _mm512_mask_blend_epi32(
+                        0xff00,
+                        _mm512_set1_epi32((i + j) as i32),
+                        _mm512_set1_epi32((i + j + 1) as i32),
+                    );
+                    let s = _mm512_permutexvar_epi32(indices, _mm512_castsi256_si512(scales));
+                    sum = _mm512_add_epi32(sum, _mm512_mullo_epi32(prod, s));
+                    continue;
+                }
                 let correction = _mm512_dpbusd_epi32(_mm512_setzero_si512(), bias, a);
                 let s = _mm512_mask_blend_epi32(
                     0xff00,
@@ -95,7 +132,23 @@ fn dot(b: &[u8; 136], x: &Input) -> i32 {
                 );
             }
         }
-        _mm512_reduce_add_epi32(sum)
+        if VECTOR {
+            // Two precomputed signed 16-byte sums per group remove the LUT bias.
+            let totals = _mm256_madd_epi16(
+                _mm256_loadu_si256(x.sums.as_ptr().cast()),
+                _mm256_set1_epi16(1),
+            );
+            let fix = _mm256_slli_epi32::<7>(_mm256_mullo_epi32(totals, scales));
+            let v = _mm256_add_epi32(
+                _mm512_castsi512_si256(sum),
+                _mm512_extracti64x4_epi64::<1>(sum),
+            );
+            core::mem::transmute::<_, [i32; 8]>(_mm256_sub_epi32(v, fix))
+                .iter()
+                .sum()
+        } else {
+            _mm512_reduce_add_epi32(sum)
+        }
     }
 }
 #[cfg(not(any(
@@ -128,6 +181,12 @@ fn signed_extremes() {
             }),
         );
         assert_eq!(dot(&b, &x), scalar(&b, &x));
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512bw"
+        ))]
+        assert_eq!(vnni::<true>(&b, &x), scalar(&b, &x));
     }
     assert!(!matvec(&[0; 135], &[Input::new(0., [0; 256])], &mut [0.]));
 }
@@ -191,4 +250,73 @@ pub fn matvec_pair<const K: usize, const R: usize>(
         y[1][j] = acc[1];
     }
     true
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw"
+))]
+#[test]
+#[ignore]
+fn profile_iq4() {
+    extern crate std;
+    use std::{hint::black_box, time::Instant, vec::Vec};
+    let mut seed = 13u32;
+    let mut byte = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    fn run<const V: bool>(w: &[[u8; 136]], x: &[Input], out: &mut [f32]) {
+        for (dst, row) in out.iter_mut().zip(w.chunks_exact(x.len())) {
+            let mut y = 0.;
+            for (b, a) in row.iter().zip(x) {
+                y += crate::q45::half([b[0], b[1]]) * a.d * vnni::<V>(b, a) as f32;
+            }
+            *dst = y;
+        }
+    }
+    for (k, rows) in [(8, 512), (2, 2048), (8, 512 * 128)] {
+        let w = (0..k * rows)
+            .map(|_| {
+                let mut b = core::array::from_fn(|_| byte());
+                b[1] = 0x20;
+                b
+            })
+            .collect::<Vec<_>>();
+        let x = (0..k)
+            .map(|_| Input::new(0.02, core::array::from_fn(|_| byte() as i8)))
+            .collect::<Vec<_>>();
+        let mut reference = std::vec![0.;rows];
+        run::<false>(&w, &x, &mut reference);
+        let mut out = std::vec![0.;rows];
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..22 {
+            for m in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                if m == 0 {
+                    run::<false>(black_box(&w), &x, &mut out)
+                } else {
+                    run::<true>(black_box(&w), &x, &mut out)
+                }
+                let ns = start.elapsed().as_nanos();
+                if round > 0 {
+                    samples[m].push(ns)
+                }
+                assert!(out
+                    .iter()
+                    .zip(&reference)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+        let med = samples.map(|mut s| {
+            s.sort_unstable();
+            s[10]
+        });
+        std::println!(
+            "iq4 k={k} rows={rows} baseline_ns={} vector_ns={}",
+            med[0],
+            med[1]
+        );
+    }
 }
