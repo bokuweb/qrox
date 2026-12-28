@@ -22,7 +22,7 @@ jobs:
           if [[ "${{ inputs.dflash_conv }}" == true ]]; then
             grep -qw avx512f /proc/cpuinfo || exit 0
             export RUSTFLAGS="-C target-cpu=native"
-            cargo test --release --locked --bin qrox in_place_conv_bits causal_grouped_conv
+            cargo test --release --locked --bin qrox -- in_place_conv_bits causal_grouped_conv
             for i in 1 2 3; do
               cargo test --release --locked --bin qrox profile_dflash_conv -- --ignored --nocapture
             done
