@@ -260,6 +260,8 @@ fn tile<const R: usize, const N: usize, W: Sync + Copy>(
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -761,8 +763,14 @@ impl Layer {
         for (j, &(_, slot)) in jobs.iter().enumerate() {
             index[slot] = j;
         }
-        let mut buf = vec![[0.; 2048]; J];
-        let mut rest = buf.as_mut_slice();
+        // Every down projection overwrites its complete row. Take ownership
+        // before entering Rayon so a nested job on this worker cannot alias it.
+        let reuse = REUSE_OUTPUTS.get();
+        let mut buf = if reuse { OUTPUTS.take() } else { Vec::new() };
+        if buf.len() < J {
+            buf = vec![[0.; 2048]; J];
+        }
+        let mut rest = &mut buf[..J];
         let mut groups = Vec::with_capacity(J);
         for group in jobs.chunk_by(|a, b| a.0 == b.0) {
             let (dst, tail) = rest.split_at_mut(group.len());
@@ -835,6 +843,9 @@ impl Layer {
                 }
             }
         });
+        if reuse {
+            OUTPUTS.set(buf);
+        }
         out
     }
 
@@ -1837,20 +1848,21 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
         .collect();
     let kinds = layer.experts[0].each_ref().map(|m| m.0);
     for n in [1, 6, 30] {
-        let mut times: [Vec<u128>; 5] = Default::default();
+        let mut times: [Vec<u128>; 6] = Default::default();
         let mut distinct = 0;
-        for round in 0..15 {
+        for round in 0..18 {
             let rows = &samples[round % 8];
             let mut expected = None;
-            for shift in 0..5 {
-                let mode = (round + shift) % 5;
+            for shift in 0..6 {
+                let mode = (round + shift) % 6;
                 layer.parallel_router = matches!(mode, 1 | 4);
                 assert_eq!(
-                    layer.compact_router(matches!(mode, 2 | 3)),
-                    matches!(mode, 2 | 3)
+                    layer.compact_router(matches!(mode, 2 | 3 | 5)),
+                    matches!(mode, 2 | 3 | 5)
                 );
                 layer.spread_groups = mode >= 3;
                 pool.broadcast(|_| {
+                    REUSE_OUTPUTS.set(mode == 5);
                     SHARE_Q45.set(mode >= 3);
                     SHARE_IQ4.set(mode >= 3)
                 });
@@ -1863,7 +1875,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
                     _ => unreachable!(),
                 });
                 let elapsed = start.elapsed().as_micros();
-                if round >= 5 {
+                if round >= 6 {
                     times[mode].push(elapsed);
                 }
                 let bits: Vec<_> = out
@@ -1884,7 +1896,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
                     expected = Some(bits);
                 }
             }
-            if round >= 5 {
+            if round >= 6 {
                 let mut used = [false; 256];
                 for v in &rows[..n] {
                     for (id, _) in pool.install(|| layer.router.one(v)) {
@@ -1896,9 +1908,9 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
         }
         let us = times.map(|mut t| {
             t.sort_unstable();
-            (t[4] + t[5]) / 2
+            (t[5] + t[6]) / 2
         });
-        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined={us:?}",distinct as f32/10.);
+        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse={us:?}",distinct as f32/12.);
     }
 }
 

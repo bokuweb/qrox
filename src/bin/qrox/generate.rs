@@ -300,6 +300,7 @@ pub fn run(
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
     let share_iq4 = flags("QROX_SHARE_IQ4", "0")?;
+    let reuse_flags = flags("QROX_REUSE_OUTPUTS", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", "0")?;
     let expert8 = flags("QROX_EXPERT8", "0")?;
     let spreads = flags("QROX_EXPERT_SPREAD", "0")?;
@@ -584,11 +585,13 @@ pub fn run(
         let eight = expert8[round % expert8.len()] && !chunk_groups;
         println!("expert8={eight}");
         let share = eight || share_q45[round % share_q45.len()];
-        println!("share_q45={share}");
+        let reuse_outputs = reuse_flags[round % reuse_flags.len()];
+        println!("share_q45={share} reuse_outputs={reuse_outputs}");
         let simd = simd_quant[round % simd_quant.len()];
         println!("simd_quant={simd} q8_even={even}");
         pool.broadcast(|_| {
             crate::moe::EXPERT8.set(eight);
+            crate::moe::REUSE_OUTPUTS.set(reuse_outputs);
             crate::moe::SHARE_Q45.set(share);
             crate::moe::SHARE_IQ4.set(iq4);
             crate::linear::MIX_STREAMS.set(mix_streams);
