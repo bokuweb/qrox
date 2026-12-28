@@ -33,7 +33,7 @@ jobs:
         run: |
           if [[ "${{ inputs.checkpoint }}" == true ]]; then
             for rep in 1 2 3; do
-              cargo test --release --locked --bin qrox profile_direct_checkpoint -- --ignored --nocapture
+              cargo test --release --locked --bin qrox -- profile_unpack6 profile_direct_checkpoint --ignored --nocapture --test-threads=1
             done
             exit 0
           fi

@@ -258,6 +258,9 @@ impl Layer {
     }
     fn unpack(&self, ba: [f32; 64], mut qkv: Vec<f32>) -> Input {
         let z = qkv.split_off(8192);
+        self.make_input(ba, qkv, z)
+    }
+    fn make_input(&self, ba: [f32; 64], qkv: Vec<f32>, z: Vec<f32>) -> Input {
         let beta = std::array::from_fn(|i| sigmoid(ba[i]));
         let g = std::array::from_fn(|i| {
             let v = ba[i + H] + self.bias[i];
@@ -286,6 +289,33 @@ impl Layer {
         }
     }
     #[cfg(feature = "runtime")]
+    fn unpack6(&self, bas: &[[f32; 6]; 64], rows: &[[f32; 6]]) -> [Input; 6] {
+        // Transpose each projection once and write the output gates separately.
+        fn columns(rows: &[[f32; 6]]) -> [Vec<f32>; 6] {
+            let mut out = std::array::from_fn(|_| vec![0.; rows.len()]);
+            let [a, b, c, d, e, f] = &mut out;
+            for (i, &[v0, v1, v2, v3, v4, v5]) in rows.iter().enumerate() {
+                a[i] = v0;
+                b[i] = v1;
+                c[i] = v2;
+                d[i] = v3;
+                e[i] = v4;
+                f[i] = v5;
+            }
+            out
+        }
+        let (qkv, z) = rows.split_at(8192);
+        let mut qkv = columns(qkv).into_iter();
+        let mut z = columns(z).into_iter();
+        std::array::from_fn(|i| {
+            self.make_input(
+                bas.map(|row| row[i]),
+                qkv.next().unwrap(),
+                z.next().unwrap(),
+            )
+        })
+    }
+    #[cfg(feature = "runtime")]
     fn temporal_inputs(
         &self,
         h: &mut History,
@@ -293,12 +323,7 @@ impl Layer {
         qkvzs: &[[f32; 6]],
     ) -> [Input; 6] {
         use rayon::prelude::*;
-        let mut inputs = std::array::from_fn(|i| {
-            self.unpack(
-                bas.map(|row| row[i]),
-                qkvzs.iter().map(|row| row[i]).collect(),
-            )
-        });
+        let mut inputs = self.unpack6(bas, qkvzs);
         h.past.resize(8192, [0.; 3]);
         let [a, b, c, d, e, f] = inputs.each_mut().map(|x| x.qkv.par_chunks_mut(D));
         (h.past.par_chunks_mut(D), a, b, c, d, e, f)
@@ -3191,4 +3216,50 @@ fn profile_blood_head() {
         });
         println!("keep={keep} rust_blood_ns={med:?}");
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore]
+fn profile_unpack6() {
+    use std::{hint::black_box, time::Instant};
+    let layer = synthetic_layer();
+    let bas = std::array::from_fn(|i| std::array::from_fn(|t| sample(t)[i]));
+    let rows: Vec<_> = (0..36).flat_map(sample).collect();
+    let projected = rows.as_chunks::<6>().0;
+    let run = |new: bool| -> [Input; 6] {
+        if new {
+            layer.unpack6(&bas, projected)
+        } else {
+            std::array::from_fn(|i| {
+                layer.unpack(bas.map(|r| r[i]), projected.iter().map(|r| r[i]).collect())
+            })
+        }
+    };
+    for (a, b) in run(false).into_iter().zip(run(true)) {
+        assert_eq!(a.qkv, b.qkv);
+        assert_eq!(a.z, b.z);
+        assert_eq!(a.g, b.g);
+        assert_eq!(a.beta, b.beta);
+    }
+    let mut times = [Vec::new(), Vec::new()];
+    for rep in 0..44 {
+        for j in 0..2 {
+            let m = (rep + j) % 2;
+            let start = Instant::now();
+            for _ in 0..30 {
+                black_box(run(m == 1));
+            }
+            if rep >= 4 {
+                times[m].push(start.elapsed().as_nanos() / 30);
+            }
+        }
+    }
+    println!(
+        "unpack6 old_new_ns={:?}",
+        times.map(|mut t| {
+            t.sort_unstable();
+            (t[19] + t[20]) / 2
+        })
+    );
 }
