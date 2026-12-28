@@ -64,41 +64,48 @@ impl Matrix {
         });
     }
 }
-fn execute<const PAR: bool>(
+type Pair = Vec<[f32; 2048]>;
+struct Worker {
+    send: std::sync::mpsc::SyncSender<([Input; 8], Pair)>,
+    recv: std::sync::mpsc::Receiver<Pair>,
+}
+fn run(q: &[Input; 8], batch: &[[Matrix; 3]], outputs: &mut [[f32; 2048]]) {
+    for ([gate, up, down], y) in batch.iter().zip(outputs) {
+        let (mut a, mut b) = ([0.; 512], [0.; 512]);
+        gate.apply(q, &mut a);
+        up.apply(q, &mut b);
+        for (g, u) in a.iter_mut().zip(b) {
+            *g = *g / (1. + (-*g).exp()) * u;
+        }
+        let h = a.as_chunks::<256>().0;
+        down.apply(&[quant(&h[0]), quant(&h[1])], y);
+    }
+}
+fn execute(
     weights: &[[Matrix; 3]],
     top: &[(usize, f32); 8],
     x: &[f32; 2048],
+    workers: &[Worker],
+    outputs: &mut [Pair; 4],
 ) -> [f32; 2048] {
     let input = x.as_chunks::<256>().0;
     let q: [Input; 8] = std::array::from_fn(|i| quant(&input[i]));
-    let run = |batch: &[[Matrix; 3]], outputs: &mut [[f32; 2048]]| {
-        for ([gate, up, down], y) in batch.iter().zip(outputs) {
-            let (mut a, mut b) = ([0.; 512], [0.; 512]);
-            gate.apply(&q, &mut a);
-            up.apply(&q, &mut b);
-            for (g, u) in a.iter_mut().zip(b) {
-                *g = *g / (1. + (-*g).exp()) * u;
-            }
-            let h = a.as_chunks::<256>().0;
-            down.apply(&[quant(&h[0]), quant(&h[1])], y);
+    if workers.is_empty() {
+        for (w, buf) in weights.as_chunks::<2>().0.iter().zip(outputs.iter_mut()) {
+            run(&q, w, buf);
         }
-    };
-    let mut outputs = [[0.; 2048]; 8];
-    if PAR {
-        std::thread::scope(|scope| {
-            let mut chunks = weights.chunks_exact(2).zip(outputs.chunks_exact_mut(2));
-            let (local, buf) = chunks.next().unwrap();
-            for (batch, ys) in chunks {
-                scope.spawn(move || run(batch, ys));
-            }
-            run(local, buf);
-        });
     } else {
-        run(weights, &mut outputs);
+        for (worker, buf) in workers.iter().zip(&mut outputs[1..]) {
+            worker.send.send((q, std::mem::take(buf))).unwrap();
+        }
+        run(&q, &weights[..2], &mut outputs[0]);
+        for (worker, buf) in workers.iter().zip(&mut outputs[1..]) {
+            *buf = worker.recv.recv().unwrap();
+        }
     }
     // Preserve summation order even when workers complete out of order.
     let mut out = [0.; 2048];
-    for (y, &(_, p)) in outputs.iter().zip(top) {
+    for (y, &(_, p)) in outputs.iter().flatten().zip(top) {
         for (v, t) in out.iter_mut().zip(y) {
             *v += t * p;
         }
@@ -145,31 +152,50 @@ pub fn profile(r: &mut (impl Read + Seek), layer: u32) -> io::Result<()> {
     }
     let load = start.elapsed();
     let mut times = [Vec::new(), Vec::new(), Vec::new()];
-    let reference = execute::<false>(&weights, &ids, &x);
+    let mut buffers = std::array::from_fn(|_| vec![[0.; 2048]; 2]);
+    let reference = execute(&weights, &ids, &x, &[], &mut buffers);
     assert!(reference.iter().all(|v| v.is_finite()));
-    for i in 0..23 {
-        let start = Instant::now();
-        let top = route(black_box(&router), black_box(&x));
-        let routed = start.elapsed();
-        assert_eq!(top, ids);
-        if i >= 2 {
-            times[0].push(routed);
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for batch in weights[2..].as_chunks::<2>().0 {
+            let (send, rx) = std::sync::mpsc::sync_channel::<([Input; 8], Pair)>(1);
+            let (tx, recv) = std::sync::mpsc::sync_channel(1);
+            workers.push(Worker { send, recv });
+            scope.spawn(move || {
+                while let Ok((q, mut buf)) = rx.recv() {
+                    run(&q, batch, &mut buf);
+                    if tx.send(buf).is_err() {
+                        break;
+                    }
+                }
+            });
         }
-        for j in [i % 2, 1 - i % 2] {
-            let w = black_box(&weights);
+        for i in 0..23 {
             let start = Instant::now();
-            let y = if j == 0 {
-                execute::<false>(w, &top, &x)
-            } else {
-                execute::<true>(w, &top, &x)
-            };
-            let elapsed = start.elapsed();
-            assert_eq!(y, reference);
+            let top = route(black_box(&router), black_box(&x));
+            let routed = start.elapsed();
+            assert_eq!(top, ids);
             if i >= 2 {
-                times[j + 1].push(elapsed);
+                times[0].push(routed);
+            }
+            for j in [i % 2, 1 - i % 2] {
+                let w = black_box(&weights);
+                let start = Instant::now();
+                let y = execute(
+                    w,
+                    &top,
+                    &x,
+                    if j == 0 { &[] } else { &workers },
+                    &mut buffers,
+                );
+                let elapsed = start.elapsed();
+                assert_eq!(y, reference);
+                if i >= 2 {
+                    times[j + 1].push(elapsed);
+                }
             }
         }
-    }
+    });
     let [route, experts, parallel] = times.map(|mut t| {
         t.sort_unstable();
         t[10].as_secs_f64() * 1e6

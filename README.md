@@ -6,7 +6,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 ## 実装
 
-[Rust 版の実測と再現手順](profiles/m1-qwen4/rust-q8.md) を参照。Rust 単体の CLI は GGUF から Q8_0 行列または指定した Q6_K Expert を読み、合成入力で行列ベクトル積を計測する。サーバーでは `QROX_RUST_Q8=1` で連続配置の Q8_0 単列演算を Rust に切り替えられる。初回実行ログは `QROX_RUST_Q8 active`。Rust の Q6_K はまだ単体試験のみ。
+[Rust 版の実測と再現手順](profiles/m1-qwen4/rust-q8.md) を参照。Rust 単体の CLI は GGUF から Q8_0 行列、指定した Q6_K Expert、または1層のルーターと選択された8 Expertを読み、合成入力で計測する。サーバーでは `QROX_RUST_Q8=1` で連続配置の Q8_0 単列演算を Rust に切り替えられる。初回実行ログは `QROX_RUST_Q8 active`。[Rust Expert のプロファイル](profiles/m1-qwen4/rust-expert.md) に単体実行とサーバーの実測を記録した。サーバーで通常配置の Q5_K と Q6_K を試すには `QROX_RUST_EXPERT=56`、Q4_K も含めるには `1` を指定する。
 
 [llama.cpp の固定リビジョン](https://github.com/ggml-org/llama.cpp/tree/525dba5653262812d0a607e9ef1d81a9c74a2fee) に Rust の処理分配を組み込む。サーバーの GGUF 読み込み、グラフ、標準の量子化内積、生成処理には upstream を使う。両ビルドとも実行ホスト向けにコンパイルする。Q5_K では専用の AVX-512 VNNI 内積を選べる。
 

@@ -18,7 +18,7 @@ Rust Q8 有効時の1トークンは約149.7ms。Expertは約57%を占める。�
 
 ## Rust 単体
 
-GGUF v3 の該当部分だけを読み込む。実重みと固定シードの合成入力を使用。1スレッド、読み込みを除き2回ウォームアップ後21回の中央値。M1 Proで blk.0 の attn_qkv_gate が584.92µs、ssm_out が271.96µs、hc_attn_down_inject が46.33µs。blk.32 の ffn_down_exps はExpert 0、127、255の順に44.62、43.79、41.75µs。各2048行がスカラー参照実装と一致。Q6_Kは単体で検証中。
+GGUF v3 の該当部分だけを読み込む。実重みと固定シードの合成入力を使用。1スレッド、読み込みを除き2回ウォームアップ後21回の中央値。M1 Proで blk.0 の attn_qkv_gate が584.92µs、ssm_out が271.96µs、hc_attn_down_inject が46.33µs。blk.32 の ffn_down_exps はExpert 0、127、255の順に44.62、43.79、41.75µs。各2048行がスカラー参照実装と一致。後続の[Expert 実験](rust-expert.md)でサーバーにも組み込んだ。
 
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo build --release
