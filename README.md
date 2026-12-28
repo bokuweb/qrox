@@ -9,6 +9,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [Rust 単体の連続生成と計測](profiles/m1-qwen4/rust-generate.md) は `--generate` と `--generate6` で実行できる。[入力長の異なる6系列](profiles/m1-qwen4/rust-ragged.md)もまとめて生成できる。重みを保持し、入力処理から各系列のキャッシュ更新、次トークンの選択までを CPU 上で行う。トークナイザーと JSON Schema 制約は未実装。
 [層ごとの計測と並列化の比較](profiles/m1-qwen4/rust-stages.md) に、単独と6系列で処理を切り替える理由をまとめた。
 [6系列での Expert の重複と2系列同時計算](profiles/m1-qwen4/rust-grouped.md) は `QROX_GROUPED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。
+[30位置にまとめた場合の計測](profiles/m1-qwen4/rust-ffn30.md) は `QROX_FFN30=1` で試せる。
 [単独入力の連続6位置をまとめる処理](profiles/m1-qwen4/rust-prefill.md) は `--generate` の入力処理に適用する。標準設定では生成中は1位置ずつ処理する。
 [長文生成時の QSA 並列化](profiles/m1-qwen4/rust-qsa-parallel.md) では、128位置以降のヘッド分割とインデクサーの並列化を比較した。[複数ヘッドでキーを共有する実験](profiles/m1-qwen4/rust-qsa-keys.md) は `QROX_QSA_KEYS=1` で試せる。
 [GDN の状態更新から量子化までの並列化](profiles/m1-qwen4/rust-gdn-fusion.md) は `QROX_GDN_FUSED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。

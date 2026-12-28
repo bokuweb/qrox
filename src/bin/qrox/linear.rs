@@ -242,6 +242,18 @@ impl<A: Attention> Linear<A> {
         stages: &mut [std::time::Duration; 3],
         schedule: Schedule,
     ) {
+        let f = self.prepare6(caches, res, stages, schedule);
+        let start = Instant::now();
+        self.apply_ffn6(res, &f, schedule);
+        stages[2] += start.elapsed();
+    }
+    fn prepare6(
+        &self,
+        caches: &mut [A::Cache],
+        res: &mut [Residual; 6],
+        stages: &mut [std::time::Duration; 3],
+        schedule: Schedule,
+    ) -> [Branch; 6] {
         let mix = |m: &Mix, res: &[Residual; 6]| {
             #[cfg(feature = "runtime")]
             if matches!(schedule, Schedule::Grouped { parallel_mix: true })
@@ -263,10 +275,10 @@ impl<A: Attention> Linear<A> {
         let after_attn = Instant::now();
         let f = mix(&self.ffn_mix, res);
         let after_mix2 = Instant::now();
-        self.apply_ffn6(res, &f, schedule);
-        stages[2] += after_mix2.elapsed();
+
         stages[0] += after_mix - start + (after_mix2 - after_attn);
         stages[1] += after_attn - after_mix;
+        f
     }
     fn apply_ffn6(&self, res: &mut [Residual; 6], f: &[Branch; 6], _schedule: Schedule) {
         #[cfg(feature = "runtime")]

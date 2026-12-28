@@ -112,7 +112,7 @@ impl Matrix {
 fn group_run(
     weights: &[Matrix; 3],
     jobs: &[(usize, usize)],
-    inputs: &[[Input; 8]; 6],
+    inputs: &[[Input; 8]],
     out: &mut [[f32; 2048]],
 ) {
     if jobs.len() == 1 {
@@ -304,6 +304,96 @@ impl Layer {
         }
     }
     #[cfg(feature = "runtime")]
+    fn expert_jobs<const J: usize>(
+        &self,
+        top: &[[(usize, f32); 8]],
+        inputs: &[[Input; 8]],
+    ) -> Vec<[f32; 2048]> {
+        use rayon::prelude::*;
+        assert_eq!(J, top.len() * 8);
+        assert_eq!(inputs.len(), top.len());
+        let mut jobs: [(usize, usize); J] = std::array::from_fn(|i| (top[i / 8][i % 8].0, i));
+        jobs.sort_unstable();
+        // Undo the job permutation before accumulating in router order.
+        let mut index = [0; J];
+        for (j, &(_, slot)) in jobs.iter().enumerate() {
+            index[slot] = j;
+        }
+        let mut buf = vec![[0.; 2048]; J];
+        let mut rest = buf.as_mut_slice();
+        let mut groups = Vec::with_capacity(J);
+        for group in jobs.chunk_by(|a, b| a.0 == b.0) {
+            let (dst, tail) = rest.split_at_mut(group.len());
+            rest = tail;
+            groups.push((group, dst));
+        }
+        // Compare pair-kernel invocations on identical router decisions.
+        static TRACE: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("QROX_TRACE_FFN30").as_deref() == Ok("1"));
+        if J == 240 && *TRACE {
+            let mut six = 0;
+            let mut wide = 0;
+            for (group, _) in &groups {
+                six += group
+                    .chunk_by(|a, b| a.1 / 48 == b.1 / 48)
+                    .map(|g| g.len().div_ceil(2))
+                    .sum::<usize>();
+                wide += group.len().div_ceil(2);
+            }
+            eprintln!("expert_passes six={six} wide={wide}");
+        }
+        groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
+        groups
+            .into_par_iter()
+            .for_each(|(g, dst)| group_run(&self.experts[g[0].0], g, inputs, dst));
+        let mut out = vec![[0.; 2048]; top.len()];
+        out.par_iter_mut().enumerate().for_each(|(i, row)| {
+            for (j, &(_, p)) in top[i].iter().enumerate() {
+                for (v, t) in row.iter_mut().zip(&buf[index[i * 8 + j]]) {
+                    *v += t * p;
+                }
+            }
+        });
+        out
+    }
+
+    #[cfg(feature = "runtime")]
+    pub fn grouped30(&self, x: [&[f32; 2048]; 30]) -> Vec<[f32; 2048]> {
+        use rayon::prelude::*;
+        let (mut out, shared) = rayon::join(
+            || {
+                let top = if self.parallel_router {
+                    route_rows(&self.router, x)
+                } else {
+                    let mut t = [[(0, 0.); 8]; 30];
+                    t.par_iter_mut()
+                        .zip(x.par_iter())
+                        .for_each(|(d, a)| *d = route(&self.router, *a));
+                    t
+                };
+                let inputs: Vec<[Input; 8]> = x
+                    .par_iter()
+                    .map(|a| std::array::from_fn(|i| quant(&a.as_chunks::<256>().0[i])))
+                    .collect();
+                self.expert_jobs::<240>(&top, &inputs)
+            },
+            || {
+                x.par_chunks_exact(6)
+                    .map(|chunk| self.shared.project6(chunk.try_into().unwrap()))
+                    .collect::<Vec<_>>()
+            },
+        );
+        for (rows, values) in out.chunks_exact_mut(6).zip(shared) {
+            for (i, dst) in rows.iter_mut().enumerate() {
+                for (v, row) in dst.iter_mut().zip(&values) {
+                    *v += row[i];
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "runtime")]
     pub fn grouped(&self, x: [&[f32; 2048]; 6]) -> Vec<[f32; 2048]> {
         use rayon::prelude::*;
         let (mut out, shared) = rayon::join(
@@ -318,35 +408,7 @@ impl Layer {
                     t
                 };
                 let inputs = x.map(|a| std::array::from_fn(|i| quant(&a.as_chunks::<256>().0[i])));
-                let mut jobs: [(usize, usize); 48] =
-                    std::array::from_fn(|i| (top[i / 8][i % 8].0, i));
-                jobs.sort_unstable();
-                // Undo the job permutation before accumulating in router order.
-                let mut index = [0; 48];
-                for (j, &(_, slot)) in jobs.iter().enumerate() {
-                    index[slot] = j;
-                }
-                let mut buf = vec![[0.; 2048]; 48];
-                let mut rest = buf.as_mut_slice();
-                let mut groups = Vec::with_capacity(48);
-                for group in jobs.chunk_by(|a, b| a.0 == b.0) {
-                    let (dst, tail) = rest.split_at_mut(group.len());
-                    rest = tail;
-                    groups.push((group, dst));
-                }
-                groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
-                groups
-                    .into_par_iter()
-                    .for_each(|(g, dst)| group_run(&self.experts[g[0].0], g, &inputs, dst));
-                let mut out = vec![[0.; 2048]; 6];
-                out.par_iter_mut().enumerate().for_each(|(i, row)| {
-                    for (j, &(_, p)) in top[i].iter().enumerate() {
-                        for (v, t) in row.iter_mut().zip(&buf[index[i * 8 + j]]) {
-                            *v += t * p;
-                        }
-                    }
-                });
-                out
+                self.expert_jobs::<48>(&top, &inputs)
             },
             || self.shared.project6(x),
         );

@@ -10,6 +10,7 @@ enum Block {
 #[derive(Clone, Copy)]
 struct Execution {
     grouped: bool,
+    wide: bool,
     qsa_parallel: bool,
     share_keys: bool,
     gdn_fused: bool,
@@ -100,6 +101,7 @@ pub fn run(
     let serial_six = flags("QROX_SERIAL_SIX", "0")?;
     let prune_flags = flags("QROX_PRUNE_LAST", "1")?;
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
+    let wide = flags("QROX_FFN30", "0")?;
     let options = flags("QROX_GROUPED", "1")?;
     let temporal_flags = flags("QROX_GDN_TEMPORAL", "0")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
@@ -201,6 +203,7 @@ pub fn run(
             prune: prune_flags[round % prune_flags.len()],
             tiled_head: tiled_heads[round % tiled_heads.len()],
             grouped,
+            wide: wide[round % wide.len()],
             qsa_parallel: parallel,
             share_keys,
             gdn_fused: fused,
@@ -211,6 +214,7 @@ pub fn run(
             reuse: grouped && reuse[round % reuse.len()],
             lookup: lookup[round % lookup.len()],
         };
+        println!("ffn30={}", execution.wide);
         println!("prune_last={}", execution.prune);
         println!("tiled_head={}", execution.tiled_head);
         println!("ple_parallel={}", execution.parallel_ple);
@@ -300,7 +304,41 @@ fn tile_block<A: Attention, const N: usize>(
     tile: &mut [Position<N>],
     stages: &mut [Duration; 3],
     schedule: Schedule,
+    wide: bool,
 ) {
+    // Attention stays causal. Once all inputs to this layer's FFN are
+    // available, experts may be shared across successive six-column calls.
+    let mut tile = tile;
+    if wide && matches!(schedule, Schedule::Grouped { .. }) && crate::parallel::active() {
+        let width = 30 / N;
+        while tile.len() >= width {
+            let (batch, rest) = tile.split_at_mut(width);
+            tile = rest;
+            let mut branches = Vec::with_capacity(30);
+            for positions in batch.chunks_exact_mut(6 / N) {
+                if N == 6 {
+                    branches.extend(m.prepare6(
+                        cache,
+                        positions[0].0.as_mut_slice().try_into().unwrap(),
+                        stages,
+                        schedule,
+                    ));
+                } else {
+                    let mut res = std::array::from_fn(|i| positions[i].0[0]);
+                    branches.extend(m.prepare6(cache, &mut res, stages, schedule));
+                    for ((x, _), r) in positions.iter_mut().zip(res) {
+                        x[0] = r;
+                    }
+                }
+            }
+            let start = Instant::now();
+            let outputs = m.ffn.grouped30(std::array::from_fn(|i| &branches[i].input));
+            for (i, res) in batch.iter_mut().flat_map(|(x, _)| x).enumerate() {
+                branches[i].combine(res, &outputs[i]);
+            }
+            stages[2] += start.elapsed();
+        }
+    }
     let tail = if N == 1 && matches!(schedule, Schedule::Grouped { .. }) {
         let (groups, tail) = tile.as_chunks_mut::<6>();
         for group in groups {
@@ -485,6 +523,7 @@ impl Model {
                         &mut tile,
                         &mut stages[0],
                         schedule,
+                        execution.wide,
                     );
                     times[1] += timer.elapsed();
                 }
@@ -498,7 +537,14 @@ impl Model {
                     if skip > 0 {
                         cache_only(b, cache, &tile[..skip], &mut stages[1], schedule);
                     }
-                    tile_block(b, cache, &mut tile[skip..], &mut stages[1], schedule);
+                    tile_block(
+                        b,
+                        cache,
+                        &mut tile[skip..],
+                        &mut stages[1],
+                        schedule,
+                        execution.wide,
+                    );
                     times[2] += timer.elapsed();
                 }
             }
@@ -824,6 +870,26 @@ fn prefill_preserves_residuals_across_cache_updates() {
                 "prefill residual mismatch at layer {layer}"
             );
         }
+        let mut tile: Vec<Position<1>> = samples()
+            .into_iter()
+            .flatten()
+            .cycle()
+            .take(35)
+            .map(|x| ([x], [[0.; 2048]]))
+            .collect();
+        let mut expected = tile.clone();
+        for (x, _) in &mut expected {
+            m.step(&mut serial, &mut x[0]);
+        }
+        tile_block(
+            &m,
+            std::array::from_mut(&mut batched),
+            &mut tile,
+            &mut Default::default(),
+            Schedule::Grouped { parallel_mix: true },
+            true,
+        );
+        assert!(tile == expected, "wide residual mismatch at layer {layer}");
         let mut a = [[0.; 2048]; 4];
         let mut b = a;
         m.step(&mut serial, &mut a);
