@@ -5,6 +5,7 @@ use q8::Block;
 use std::{hint::black_box, time::Instant};
 
 extern "C" {
+    fn ggml_cpu_init();
     fn ggml_vec_dot_q8_0_q8_0(
         n: i32,
         out: *mut f32,
@@ -18,6 +19,8 @@ extern "C" {
 }
 
 fn main() {
+    // x86 ggml can use a runtime FP16 conversion table.
+    unsafe { ggml_cpu_init() };
     for (width, rows) in [
         (2048, 12288),
         (8192, 260),
