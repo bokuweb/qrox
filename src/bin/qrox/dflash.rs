@@ -291,6 +291,10 @@ fn attention(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
 // Eight query heads share one KV head. Vectorize across heads so that
 // every dot product and weighted sum retains its scalar reduction order.
 fn attention_grouped(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
+    grouped_keys::<4>(q, history, block)
+}
+
+fn grouped_keys<const K: usize>(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
     let mut a = vec![0.; B * H];
     a.par_chunks_exact_mut(1024)
         .enumerate()
@@ -299,27 +303,43 @@ fn attention_grouped(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
             let g = (group % 2) * 128;
             let query: [[f32; 8]; 128] =
                 std::array::from_fn(|j| std::array::from_fn(|h| q[group * 1024 + h * 128 + j]));
-            let keys = history
-                .iter()
-                .chain(&block[..=t])
-                .skip((history.len() + t + 1).saturating_sub(W));
+            let skip = (history.len() + t + 1).saturating_sub(W);
+            let keys = &history[skip..];
             let mut max = [f32::NEG_INFINITY; 8];
-            let mut scores: Vec<_> = keys
-                .clone()
-                .map(|(k, _)| {
-                    let mut s = [0f32; 8];
-                    for (row, &v) in query.iter().zip(&k[g..g + 128]) {
+            let mut scores = Vec::with_capacity(keys.len() + t + 1);
+            let mut push = |mut s: [f32; 8]| {
+                for h in 0..8 {
+                    s[h] /= 128f32.sqrt();
+                    max[h] = max[h].max(s[h]);
+                }
+                scores.push(s);
+            };
+            // Independent accumulators overlap dependent adds without
+            // changing the reduction order within a single dot product.
+            let (chunks, tail) = keys.as_chunks::<K>();
+            for chunk in chunks {
+                let mut sums = [[0f32; 8]; K];
+                for (j, row) in query.iter().enumerate() {
+                    for (sum, (k, _)) in sums.iter_mut().zip(chunk) {
+                        let v = k[g + j];
                         for h in 0..8 {
-                            s[h] += row[h] * v;
+                            sum[h] += row[h] * v;
                         }
                     }
+                }
+                for s in sums {
+                    push(s);
+                }
+            }
+            for (k, _) in tail.iter().chain(&block[..=t]) {
+                let mut s = [0f32; 8];
+                for (row, &v) in query.iter().zip(&k[g..g + 128]) {
                     for h in 0..8 {
-                        s[h] /= 128f32.sqrt();
-                        max[h] = max[h].max(s[h]);
+                        s[h] += row[h] * v;
                     }
-                    s
-                })
-                .collect();
+                }
+                push(s);
+            }
             let mut sum = [0f32; 8];
             for s in &mut scores {
                 for h in 0..8 {
@@ -327,7 +347,23 @@ fn attention_grouped(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
                     sum[h] += s[h];
                 }
             }
-            for ((_, v), s) in keys.zip(scores) {
+            // Reuse each output lane across K consecutive values before
+            // storing it. The current block stays causal, even at a window edge.
+            for (chunk, weights) in chunks.iter().zip(scores.chunks_exact(K)) {
+                for (h, head) in y.chunks_exact_mut(128).enumerate() {
+                    let w: [f32; K] = std::array::from_fn(|k| weights[k][h] / sum[h]);
+                    for (j, dst) in head.iter_mut().enumerate() {
+                        for k in 0..K {
+                            *dst += chunk[k].1[g + j] * w[k];
+                        }
+                    }
+                }
+            }
+            for ((_, v), s) in tail
+                .iter()
+                .chain(&block[..=t])
+                .zip(&scores[chunks.len() * K..])
+            {
                 for (h, head) in y.chunks_exact_mut(128).enumerate() {
                     let w = s[h] / sum[h];
                     for (dst, val) in head.iter_mut().zip(&v[g..g + 128]) {
@@ -916,16 +952,29 @@ mod tests {
     #[test]
     #[ignore = "needs pinned DFlash2 weights"]
     fn profile_dflash_layers() {
-        compare_layers(false);
+        compare_layers(LayerProfile::Heads);
     }
 
     #[test]
     #[ignore = "needs pinned DFlash2 weights"]
     fn profile_dflash_paired() {
-        compare_layers(true);
+        compare_layers(LayerProfile::Paired);
     }
 
-    fn compare_layers(paired: bool) {
+    #[test]
+    #[ignore = "needs pinned DFlash2 weights"]
+    fn profile_dflash_keys() {
+        compare_layers(LayerProfile::Keys);
+    }
+    enum LayerProfile {
+        Heads,
+        Paired,
+        Keys,
+    }
+
+    fn compare_layers(profile: LayerProfile) {
+        let paired = matches!(profile, LayerProfile::Paired);
+        let keys = matches!(profile, LayerProfile::Keys);
         let w = Weights::load(std::env::var_os("QROX_DFLASH").unwrap()).unwrap();
         let val = |i: usize| ((i * 127 % 331) as f32 - 165.) / 100.;
         let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
@@ -946,7 +995,14 @@ mod tests {
                     let mut x: Vec<_> = (0..B * H).map(val).collect();
                     let start = Instant::now();
                     for l in &w.layers {
-                        if paired && mode == 1 {
+                        if keys {
+                            l.forward::<true>(
+                                &mut x,
+                                &history,
+                                pos,
+                                [grouped_keys::<1>, attention_grouped][mode],
+                            );
+                        } else if paired && mode == 1 {
                             l.forward::<true>(&mut x, &history, pos, attention)
                         } else if paired {
                             l.forward::<false>(&mut x, &history, pos, attention)
@@ -969,7 +1025,12 @@ mod tests {
                 t.sort_by(f64::total_cmp);
                 (t[5] + t[6]) / 2.
             });
-            if paired {
+            if keys {
+                println!(
+                    "threads={} pos={pos} original_ms={before:.3} keys_ms={after:.3}",
+                    pool.current_num_threads()
+                );
+            } else if paired {
                 println!(
                     "threads={} pos={pos} original_ms={before:.3} paired_ms={after:.3}",
                     pool.current_num_threads()
@@ -1022,10 +1083,11 @@ mod tests {
             })
             .collect();
         let block = &pairs[W..];
-        for n in [0, 17, 127, 128, W - 3, W] {
+        for n in [0, 17, 127, 128, 129, 130, 131, W - 3, W - 1, W] {
             let history = &pairs[..n];
             let a = attention_per_head(&q, history, block);
             assert_eq!(a, attention_grouped(&q, history, block));
+            assert_eq!(a, grouped_keys::<1>(&q, history, block));
             assert_eq!(a, attention(&q, history, block));
         }
     }
