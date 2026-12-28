@@ -2259,6 +2259,20 @@ fn wrapper_is_only_a_tentative_suffix() {
         let (_, plan) = wrapper_plan(&row, n).unwrap();
         assert_eq!(plan, output);
         let proposed = fields::next(&plan, &row[n..]).unwrap();
+        let extended = extend_six(&plan, &row[n..], proposed).unwrap();
+        let suffix = &output[row.len() - n..];
+        assert_eq!(extended, suffix[..11]);
+        for mismatch in 0..12 {
+            let mut trial = row.clone();
+            trial.extend(extended);
+            let mut verified: [u64; 12] = suffix[..12].try_into().unwrap();
+            verified[mismatch] = 77;
+            assert_eq!(
+                commit_limit(&mut trial, verified, 12),
+                (mismatch + 1, mismatch)
+            );
+            assert_eq!(&trial[row.len()..], &verified[..=mismatch]);
+        }
         for mismatch in 0..=5 {
             let mut trial = row.clone();
             trial.extend(proposed);
@@ -2729,8 +2743,8 @@ fn tail_budgets<const N: usize>(left: [usize; N], extend: bool) -> [usize; N] {
     left.map(|v| v.min(width))
 }
 
-// Extend only a committed, exact plan. A single missing suffix keeps
-// the whole batch on the normal six-position verification path.
+// Even a tentative wrapper must match all committed tokens and the
+// initial proposal. One missing suffix keeps all six lanes at width six.
 fn extend_six(plan: &[u64], generated: &[u64], first: [u64; 5]) -> Option<[u64; 11]> {
     let next = plan.strip_prefix(generated)?.first_chunk::<11>()?;
     next.starts_with(&first).then_some(*next)
@@ -4038,7 +4052,10 @@ impl Model {
                         {
                             (0..N)
                                 .map(|i| {
-                                    let plan = examples[i].as_ref().or(plans[i].as_ref())?;
+                                    let plan = examples[i]
+                                        .as_ref()
+                                        .or(plans[i].as_ref())
+                                        .or_else(|| tentative.as_ref().map(|p| &p[i]))?;
                                     extend_six(plan, &seq[i][ids[i].len()..], guesses[i])
                                 })
                                 .collect::<Option<Vec<_>>>()
