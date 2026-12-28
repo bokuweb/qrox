@@ -219,6 +219,8 @@ pub fn run(
     let key_flags = flags("QROX_QSA_KEYS", "0")?;
     let branch_flags = flags("QROX_PREFIX_GROUPS", "0")?;
     let prefix_flags = flags("QROX_PREFIX", "1")?;
+    let sums = flags("QROX_TILE_SUM", "0")?;
+    let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", "0")?;
     let wide_q45_flags = flags("QROX_WIDE_Q45", "0")?;
@@ -346,6 +348,10 @@ pub fn run(
         } else {
             println!("prefill6={grouped}");
         }
+        let sum = sums[round % sums.len()];
+        println!("tile_sum={sum}");
+        let shared_rows = shared_flags[round % shared_flags.len()];
+        println!("shared_rows={shared_rows}");
         let split = split_flags[round % split_flags.len()];
         println!("expert_split={split}");
         let wide_q45 = wide_q45_flags[round % wide_q45_flags.len()];
@@ -425,6 +431,8 @@ pub fn run(
         println!("simd_quant={simd} q8_even={even}");
         pool.broadcast(|_| {
             crate::moe::SHARE_Q45.set(share);
+            crate::moe::TILE_SUM.set(sum);
+            crate::shared::SHARED_ROWS.set(shared_rows);
             crate::shared::SIMD_QUANT.set(simd);
             crate::shared::Q8_EVEN.set(even);
             crate::moe::FIXED_K.set([fixed.0, fixed.1]);

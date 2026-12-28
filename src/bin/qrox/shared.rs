@@ -15,6 +15,8 @@ fn scale_bits(x: f32) -> u16 {
     ((bits - 0x38000000 + 0xfff + ((bits >> 13) & 1)) >> 13) as u16
 }
 thread_local! {
+    #[cfg(feature="runtime")]
+    pub(crate) static SHARED_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static Q8_EVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static SIMD_QUANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -174,10 +176,48 @@ impl Shared {
         }
         y
     }
+    #[cfg(feature = "runtime")]
+    fn add_rows(&self, input: &[Block; 64], p: f32, out: &mut [f32; 2048]) {
+        use rayon::prelude::*;
+        // Each worker produces two complete Q8_0 blocks. No synchronization
+        // between gate and up, and no change to the order of a row's sum.
+        let kernel = crate::parallel::single_kernel();
+        let mut h = [input[0]; 16];
+        h.par_chunks_exact_mut(2).enumerate().for_each(|(i, dst)| {
+            let range = i * 64 * 64..(i + 1) * 64 * 64;
+            let mut a = [0.; 64];
+            let mut b = [0.; 64];
+            assert!(kernel(&self.gate[range.clone()], input, &mut a));
+            assert!(kernel(&self.up[range], input, &mut b));
+            for (g, u) in a.iter_mut().zip(b) {
+                *g = *g / (1. + (-*g).exp()) * u;
+            }
+            for (d, v) in dst.iter_mut().zip(a.as_chunks::<32>().0) {
+                *d = quant(v);
+            }
+        });
+        out.par_chunks_exact_mut(128)
+            .enumerate()
+            .for_each(|(i, dst)| {
+                let mut y = [0.; 128];
+                assert!(kernel(
+                    &self.down[i * 128 * 16..(i + 1) * 128 * 16],
+                    &h,
+                    &mut y
+                ));
+                for (o, v) in dst.iter_mut().zip(y) {
+                    *o += p * v;
+                }
+            });
+    }
     pub fn add(&self, x: &[f32; 2048], out: &mut [f32; 2048]) {
         let p = self.router.iter().zip(x).map(|(w, x)| w * x).sum::<f32>();
         let p = 1. / (1. + (-p).exp());
         let input: [Block; 64] = std::array::from_fn(|i| quant(&x.as_chunks::<32>().0[i]));
+        #[cfg(feature = "runtime")]
+        if SHARED_ROWS.get() && crate::parallel::active() {
+            return self.add_rows(&input, p, out);
+        }
         let (mut a, mut b, mut y) = ([0.; 512], [0.; 512], [0.; 2048]);
         assert!(matvec(&self.gate, &input, &mut a));
         assert!(matvec(&self.up, &input, &mut b));
@@ -232,6 +272,13 @@ fn batched_shared_expert_matches_six_independent_projections() {
     for (i, x) in xs.iter().enumerate() {
         let mut expected = [0.; 2048];
         shared.add(x, &mut expected);
+        let mut split = [0.; 2048];
+        pool.install(|| {
+            let old = SHARED_ROWS.replace(true);
+            shared.add(x, &mut split);
+            SHARED_ROWS.set(old);
+        });
+        assert_eq!(expected, split);
         for (row, want) in got.iter().zip(expected) {
             assert_eq!(row[i], want);
         }

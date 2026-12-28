@@ -124,6 +124,7 @@ fn route_tile<const R: usize, const N: usize>(
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_Q45: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static FIXED_K: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
 }
@@ -378,6 +379,22 @@ fn load_expert(
         read("down", 512, 2048)?,
     ])
 }
+// Hold a small destination tile in registers across all eight Experts.
+// The slot order matters for FP32 even after jobs were sorted by Expert.
+#[cfg(feature = "runtime")]
+fn tile_sum(out: &mut [f32; 2048], rows: [&[f32; 2048]; 8], top: &[(usize, f32); 8]) {
+    for (i, dst) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let mut acc = [0.; 16];
+        for j in 0..8 {
+            let src = &rows[j].as_chunks::<16>().0[i];
+            for k in 0..16 {
+                acc[k] += src[k] * top[j].1;
+            }
+        }
+        *dst = acc;
+    }
+}
+
 pub struct Layer {
     #[cfg(feature = "runtime")]
     pub parallel_router: bool,
@@ -455,6 +472,9 @@ impl Layer {
                     std::slice::from_mut(dst),
                 )
             });
+        if TILE_SUM.get() {
+            return tile_sum(out, std::array::from_fn(|j| &outputs[j]), &top);
+        }
         // Reduce in router order to preserve floating-point results.
         for (y, (_, p)) in outputs.iter().zip(top) {
             for (v, t) in out.iter_mut().zip(y) {
@@ -544,6 +564,13 @@ impl Layer {
             .for_each(|(g, dst)| group_run(&self.experts[g[0].0], g, inputs, dst, self.wide_q45));
         let mut out = vec![[0.; 2048]; top.len()];
         out.par_iter_mut().enumerate().for_each(|(i, row)| {
+            if TILE_SUM.get() {
+                return tile_sum(
+                    row,
+                    std::array::from_fn(|j| &buf[index[i * 8 + j]]),
+                    &top[i],
+                );
+            }
             for (j, &(_, p)) in top[i].iter().enumerate() {
                 for (v, t) in row.iter_mut().zip(&buf[index[i * 8 + j]]) {
                     *v += t * p;
@@ -1182,4 +1209,21 @@ fn profile_simd_quant() {
             a / b
         );
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn tiled_sum_keeps_router_order() {
+    let rows: Vec<_> = (0..8).map(|i| super::gdn::sample(i * 7)).collect();
+    let indices = [7, 2, 3, 1, 6, 5, 0, 4];
+    let top = indices.map(|i| (i, 1. / (3 + i) as f32));
+    let mut expected = [0f32; 2048];
+    for (id, p) in top {
+        for (v, x) in expected.iter_mut().zip(&rows[id]) {
+            *v += x * p;
+        }
+    }
+    let mut got = [0.; 2048];
+    tile_sum(&mut got, indices.map(|i| &rows[i]), &top);
+    assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
 }
