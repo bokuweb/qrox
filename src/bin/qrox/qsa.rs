@@ -79,6 +79,8 @@ pub struct Cache {
     pub(super) serial: bool,
     #[cfg(feature = "runtime")]
     pub(super) parallel_rows: bool,
+    #[cfg(feature = "runtime")]
+    pub(super) batch_heads: bool,
     keys: Vec<[f32; 512]>,
     values: Vec<[f32; 512]>,
     pooled: Vec<[f32; 128]>,
@@ -413,13 +415,25 @@ impl Layer {
             );
         }
     }
+    #[cfg(test)]
     fn attend(
+        &self,
+        cache: &mut Cache,
+        x: &[f32; 2048],
+        q: [f32; 8192],
+        k: [f32; 512],
+        v: [f32; 512],
+    ) -> [f32; 4096] {
+        self.attend_row(cache, x, q, k, v, 1)
+    }
+    fn attend_row(
         &self,
         cache: &mut Cache,
         x: &[f32; 2048],
         mut q: [f32; 8192],
         k: [f32; 512],
         v: [f32; 512],
+        _concurrent: usize,
     ) -> [f32; 4096] {
         let shared = cache.prefix.len();
         let (pos, parallel, r) = self.append(cache, x, k, v);
@@ -539,7 +553,10 @@ impl Layer {
         if parallel {
             use rayon::prelude::*;
             // Never split a head's reduction, or span two KV groups.
-            let count = (16 / rayon::current_num_threads().next_power_of_two()).clamp(1, 8);
+            // Independent rows already provide parallel work. Budget threads
+            // per row so a task can reuse KV across neighboring query heads.
+            let workers = rayon::current_num_threads().div_ceil(_concurrent);
+            let count = (16 / workers.next_power_of_two()).clamp(1, 8);
             q.par_chunks_mut(count * 512)
                 .zip(y.par_chunks_mut(count * 256))
                 .enumerate()
@@ -562,21 +579,30 @@ impl Layer {
         let (q, kv) = projections.split_at(8192);
         let (k, v) = kv.split_at(512);
         let mut gated = vec![0.; N * 4096];
-        let attend_row = |i: usize, cache: &mut Cache, dst: &mut [f32]| {
-            dst.copy_from_slice(&self.attend(
-                cache,
-                &xs[i],
-                std::array::from_fn(|j| q[j][i]),
-                std::array::from_fn(|j| k[j][i]),
-                std::array::from_fn(|j| v[j][i]),
-            ));
-        };
         // Different sequences own independent KV tails. Keep successive
         // positions of a single prompt ordered, even when N is six.
         #[cfg(feature = "runtime")]
         let across = !sequential && caches[0].parallel_rows && crate::parallel::active();
         #[cfg(not(feature = "runtime"))]
         let across = false;
+        #[cfg(feature = "runtime")]
+        let concurrent = if across && caches[0].batch_heads {
+            N
+        } else {
+            1
+        };
+        #[cfg(not(feature = "runtime"))]
+        let concurrent = 1;
+        let attend_row = |i: usize, cache: &mut Cache, dst: &mut [f32]| {
+            dst.copy_from_slice(&self.attend_row(
+                cache,
+                &xs[i],
+                std::array::from_fn(|j| q[j][i]),
+                std::array::from_fn(|j| k[j][i]),
+                std::array::from_fn(|j| v[j][i]),
+                concurrent,
+            ));
+        };
         if across {
             #[cfg(feature = "runtime")]
             {
@@ -784,7 +810,7 @@ fn test_layer() -> Layer {
 #[test]
 fn parallel_heads_match_both_kv_groups_with_partial_tile() {
     let layer = test_layer();
-    let run = |share_keys, share_values| {
+    let run = |share_keys, share_values, concurrent| {
         let mut cache = Cache {
             share_keys,
             share_values,
@@ -797,10 +823,17 @@ fn parallel_heads_match_both_kv_groups_with_partial_tile() {
         }
         cache.pooled.resize(32, [0.; 128]);
         let q = std::array::from_fn(|j| ((j * 97) % 131) as f32 / 67. - 1.);
-        layer.attend(&mut cache, &[1.; 2048], q, [1.; 512], [0.5; 512])
+        layer.attend_row(
+            &mut cache,
+            &[1.; 2048],
+            q,
+            [1.; 512],
+            [0.5; 512],
+            concurrent,
+        )
     };
-    let reference = run(false, false);
-    assert_eq!(reference, run(true, true));
+    let reference = run(false, false, 1);
+    assert_eq!(reference, run(true, true, 1));
     assert_ne!(reference[..2048], reference[2048..]);
     for n in [2, 3, 6, 9] {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -810,7 +843,12 @@ fn parallel_heads_match_both_kv_groups_with_partial_tile() {
             .unwrap();
         for share_keys in [false, true] {
             for share_values in [false, true] {
-                assert_eq!(reference, pool.install(|| run(share_keys, share_values)));
+                for concurrent in [1, 6] {
+                    assert_eq!(
+                        reference,
+                        pool.install(|| run(share_keys, share_values, concurrent))
+                    );
+                }
             }
         }
     }
@@ -993,16 +1031,47 @@ fn partial_commit_keeps_exact_index_tail() {
 }
 
 #[cfg(all(test, feature = "runtime"))]
+fn synthetic_qsa() -> Layer {
+    let mut seed = 12345u32;
+    let mut matrix = |rows, width| Matrix {
+        rows,
+        width,
+        blocks: (0..rows * (width / 32))
+            .map(|i| qrox::q8::Block {
+                scale: (0x1800u16 + (i % 1024) as u16).to_le_bytes(),
+                values: std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as i8
+                }),
+            })
+            .collect(),
+    };
+    let mut layer = test_layer();
+    layer.qkv = matrix(9216, 2048);
+    layer.out = matrix(2048, 4096);
+    layer.fused_qkv = true;
+    layer.iq = vec![0.; 512 * 2048];
+    layer
+}
+
+#[cfg(all(test, feature = "runtime"))]
 #[test]
-#[ignore = "requires QROX_FIRST_SHARD and release build for timings"]
+#[ignore = "requires QROX_FIRST_SHARD or QROX_SYNTHETIC_QSA and release build for timings"]
 fn profile_qsa_rows() {
-    let mut r = std::io::BufReader::new(
-        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
-    );
-    let idx = Index::scan(&mut r).unwrap();
-    let m = Layer::load(&idx, &mut r, 3).unwrap();
+    let m = if std::env::var_os("QROX_SYNTHETIC_QSA").is_some() {
+        synthetic_qsa()
+    } else {
+        let mut r = std::io::BufReader::new(
+            std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+        );
+        let idx = Index::scan(&mut r).unwrap();
+        Layer::load(&idx, &mut r, 3).unwrap()
+    };
+    let batch = std::env::var("QROX_PROFILE_QSA_BATCH")
+        .ok()
+        .map(|t| t.parse::<usize>().unwrap());
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
+        .num_threads(batch.unwrap_or(4))
         .stack_size(8 << 20)
         .build()
         .unwrap();
@@ -1027,6 +1096,14 @@ fn profile_qsa_rows() {
                     } else if t >= (start + i) / 4 * 4 {
                         c.pending.push(x[1024..1152].try_into().unwrap());
                     }
+                }
+            }
+            if batch.is_some() {
+                assert!(!groups);
+                for c in &mut base {
+                    c.parallel_rows = true;
+                    c.share_keys = std::env::var_os("QROX_QSA_KEYS").is_some();
+                    c.share_values = std::env::var_os("QROX_QSA_VALUES").is_some();
                 }
             }
             let mut caches = [base.clone(), base];
@@ -1062,6 +1139,7 @@ fn profile_qsa_rows() {
             } else {
                 for c in &mut caches[1] {
                     c.parallel_rows = true;
+                    c.batch_heads = batch.is_some();
                 }
             }
             let mut times = [vec![], vec![]];
@@ -1078,7 +1156,11 @@ fn profile_qsa_rows() {
                     assert!(out.as_flattened().iter().all(|x| x.is_finite()));
                     y.push(out);
                 }
-                assert!(y[0] == y[1]);
+                assert!(y[0]
+                    .as_flattened()
+                    .iter()
+                    .zip(y[1].as_flattened())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
             }
             for (a, b) in caches[0].iter().zip(&caches[1]) {
                 assert!(
@@ -1095,7 +1177,12 @@ fn profile_qsa_rows() {
                 v.sort_by(f64::total_cmp);
                 v[15]
             });
-            if groups {
+            if let Some(threads) = batch {
+                eprintln!(
+                    "threads={threads} start={start} rows_us={a:.1} batch_us={b:.1} ratio={:.3}",
+                    a / b
+                );
+            } else if groups {
                 eprintln!("start={start} private_us={a:.1} shared_us={b:.1}");
             } else {
                 eprintln!(
@@ -1667,24 +1754,7 @@ fn profile_qsa_panels() {
         crate::parallel::vnni::ZMM.set(true);
     });
     pool.install(|| {
-        let mut seed = 12345u32;
-        let mut matrix = |rows, width| Matrix {
-            rows,
-            width,
-            blocks: (0..rows * (width / 32))
-                .map(|i| qrox::q8::Block {
-                    scale: (0x1800u16 + (i % 1024) as u16).to_le_bytes(),
-                    values: std::array::from_fn(|_| {
-                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                        (seed >> 24) as i8
-                    }),
-                })
-                .collect(),
-        };
-        let mut layer = test_layer();
-        layer.qkv = matrix(9216, 2048);
-        layer.out = matrix(2048, 4096);
-        layer.fused_qkv = true;
+        let mut layer = synthetic_qsa();
         let bytes = (9216 * 64 + 2048 * 128) * 34;
         assert_eq!(layer.configure_panels(true, false), (bytes, 0));
         run::<1>(&mut layer);
