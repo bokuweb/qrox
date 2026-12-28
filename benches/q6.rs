@@ -80,7 +80,22 @@ fn compare<const N: usize>(kind: &str, ggml: Dot, rust: fn(&[u8], &[Input], &mut
             b[offset..offset + 2].copy_from_slice(&(0x0800 + (next() % 1024) as u16).to_le_bytes());
         }
         let x: Vec<_> = (0..nb)
-            .map(|_| Input::new(0.002, std::array::from_fn(|_| next() as i8)))
+            .map(|_| {
+                Input::new(
+                    0.002,
+                    std::array::from_fn(|_| {
+                        // ggml quantize_row_q8_K_ref uses -127..=127. Its x86
+                        // IQ4_XS sign flip cannot negate -128. Keep full i8 edge
+                        // cases in iq4::signed_extremes against the scalar oracle.
+                        let v = next() as i8;
+                        if N == 136 {
+                            v.max(-127)
+                        } else {
+                            v
+                        }
+                    }),
+                )
+            })
             .collect();
         let mut a = vec![0f32; rows];
         let mut b = a.clone();
