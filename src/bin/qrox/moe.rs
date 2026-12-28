@@ -2308,7 +2308,7 @@ fn profile_full_ffn() {
                 })
                 .collect(),
         };
-        if std::env::var_os("QROX_PROFILE_WIDTH").is_none() {
+        if std::env::var_os("QROX_PROFILE_WIDTH").is_none() && (kind != 14 || q6::HAS_CENTERED) {
             profile_six_routes(&layer, kind);
         }
         if std::env::var_os("QROX_ROUTES_ONLY").is_none() {

@@ -360,12 +360,20 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let planes = flags("QROX_IQ4_PLANES", "0")?;
+    // Preserve explicit sharing and wide-kernel experiments on VNNI hosts.
+    let automatic_share = |alternative: &str| {
+        if qrox::q6::HAS_LANES16 && std::env::var_os(alternative).is_none() {
+            "1"
+        } else {
+            "0"
+        }
+    };
+    let planes = flags("QROX_IQ4_PLANES", automatic_share("QROX_SHARE_IQ4"))?;
     let share_iq4 = flags("QROX_SHARE_IQ4", "0")?;
     let halves = flags("QROX_GROUP_HALVES", "0")?;
     let join_flags = flags("QROX_EXPERT_JOIN", "0")?;
     let reuse_flags = flags("QROX_REUSE_OUTPUTS", "0")?;
-    let share_q45 = flags("QROX_SHARE_Q45", "0")?;
+    let share_q45 = flags("QROX_SHARE_Q45", automatic_share("QROX_WIDE_Q45"))?;
     let q45_lanes16 = flags("QROX_Q45_LANES16", "0")?;
     let lanes16 = flags("QROX_Q6_LANES16", "0")?;
     let expert8 = flags("QROX_EXPERT8", "0")?;

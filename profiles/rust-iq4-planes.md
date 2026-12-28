@@ -1,6 +1,6 @@
 # IQ4_XS の格納順に合わせた入力変換
 
-`QROX_IQ4_PLANES=1` で Rust の生成時に有効にする。AVX-512 BW と VNNI を有効にしてビルドした x86_64 が対象。対応時は `QROX_SHARE_IQ4=1` も有効になる。既定は無効。
+`QROX_IQ4_PLANES=1` で Rust の生成時に有効にする。AVX-512 BW と VNNI を有効にしてビルドした x86_64 が対象。対応時は `QROX_SHARE_IQ4=1` も有効になる。[6位置の再生試験](rust-six-routes.md)以降、AVX2 も有効な対象ビルドで既定。
 
 ## 処理の内訳
 
