@@ -242,7 +242,7 @@ pub mod vnni {
                     } else if mode == 2 {
                         panel_chunk::<N, 16, 2, 6>(panels, x).unwrap()
                     } else if mode == 1 {
-                        panel_chunk::<N, 32, 4, 3>(panels, x).unwrap()
+                        panel_chunk::<N, 64, 2, 6>(panels, x).unwrap()
                     } else if N == 6 {
                         greedy::<N>(w, x).unwrap()
                     } else {
@@ -259,7 +259,7 @@ pub mod vnni {
                 (s[4] + s[5]) / 2
             });
             println!(
-                "panel_head N={N} raw/8x3k32/4x6k16/8x3k16 us={med:?} ratio={:.3} samples={samples:?}",
+                "panel_head N={N} raw/4x6k64/4x6k16/8x3k16 us={med:?} ratio={:.3} samples={samples:?}",
                 med[0] as f64 / med[3] as f64
             );
         }
