@@ -10,6 +10,10 @@ on:
         description: Compare Expert scheduling on 30 and 120 prompt positions
         type: boolean
         default: false
+      two_blocks:
+        description: Compare Q6 two-block reductions on six-position routes
+        type: boolean
+        default: false
       iqfold:
         description: Compare IQ4_XS shared column reductions
         type: boolean
@@ -49,6 +53,15 @@ jobs:
             cargo test --locked --release --bin qrox expert_cuts
             for i in 1 2 3; do
               cargo test --locked --release --bin qrox profile_expert_balance -- --ignored --nocapture
+            done
+            exit 0
+          fi
+          if [[ "${{ inputs.two_blocks }}" == true ]]; then
+            if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+            export QROX_ROUTES_ONLY=1 QROX_PROFILE_TWO=1
+            cargo test --locked --release --lib q6::
+            for i in 1 2 3; do
+              cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture
             done
             exit 0
           fi

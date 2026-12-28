@@ -370,6 +370,8 @@ thread_local! {
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    #[cfg(test)]
+    static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -408,6 +410,16 @@ fn centered_q6<const K: usize, const N: usize>(
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
+    #[cfg(test)]
+    if Q6_TWO.get() & (1 << N) != 0 {
+        return match N {
+            2 => q6::matvec_two_blocks::<K, N, 4>(w, x, y),
+            3 => q6::matvec_two_blocks::<K, N, 6>(w, x, y),
+            5 => q6::matvec_two_blocks::<K, N, 10>(w, x, y),
+            6 => q6::matvec_two_blocks::<K, N, 12>(w, x, y),
+            _ => unreachable!(),
+        };
+    }
     if Q6_FUSED.get() {
         if Q6_FOLD.get() {
             return q6::matvec_fused::<K, N, true>(w, x, y);
@@ -2591,7 +2603,10 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         .collect();
     let pack = std::env::var_os("QROX_PROFILE_PACK").is_some();
     let iqfold = std::env::var_os("QROX_PROFILE_IQFOLD").is_some();
-    let modes = if iqfold && B > 1 {
+    let two = std::env::var_os("QROX_PROFILE_TWO").is_some();
+    let modes = if two {
+        3
+    } else if iqfold && B > 1 {
         3
     } else if iqfold || pack {
         2
@@ -2624,6 +2639,14 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         for step in 0..modes {
             let mode = (i + step) % modes;
             pool.broadcast(|_| {
+                if two {
+                    crate::shared::SIMD_QUANT.set(true);
+                    Q6_FUSED.set(true);
+                    Q6_FOLD.set(true);
+                    Q6_CENTERED.set(6);
+                    Q6_TWO.set([0, 4, 108][mode]);
+                    return;
+                }
                 if iqfold {
                     crate::shared::SIMD_QUANT.set(true);
                     SHARE_Q45.set(true);
@@ -2731,6 +2754,10 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
 fn profile_full_ffn() {
     for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
         let iqfold = std::env::var_os("QROX_PROFILE_IQFOLD").is_some();
+        let two = std::env::var_os("QROX_PROFILE_TWO").is_some();
+        if two && kind != 14 {
+            continue;
+        }
         if iqfold && kind != 23 {
             continue;
         }
@@ -2739,7 +2766,7 @@ fn profile_full_ffn() {
         if std::env::var_os("QROX_PROFILE_WIDTH").is_none()
             && (pack || kind != 14 || q6::HAS_CENTERED)
         {
-            if pack || iqfold || kind == 14 {
+            if !two && (pack || iqfold || kind == 14) {
                 profile_routes::<1, 8>(
                     &layer,
                     kind,

@@ -854,3 +854,111 @@ fn profile_lanes16() {
     bench::<8, 512>();
     bench::<2, 2048>();
 }
+
+// Fold two consecutive blocks at once. Keep the floating point additions in
+// GGUF order, including for down projections with just two blocks per row.
+pub fn matvec_two_blocks<const K: usize, const N: usize, const M: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
+    if !matches!(N, 2 | 3 | 5 | 6)
+        || M != 2 * N
+        || !matches!(K, 2 | 8)
+        || y.iter().any(|r| r.len() != y[0].len())
+        || y[0].len().checked_mul(K * 210) != Some(w.len())
+    {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    {
+        let seeds = x.each_ref().map(correction_seeds::<K, 4>);
+        for (r, row) in w.chunks_exact(K * 210).enumerate() {
+            let mut acc = [0f32; N];
+            for (j, pair) in row.as_chunks::<420>().0.iter().enumerate() {
+                let blocks = pair.as_chunks::<210>().0;
+                let parts = core::array::from_fn::<_, 2, _>(|b| {
+                    let k = 2 * j + b;
+                    dot_partials::<N, 4>(
+                        &blocks[b],
+                        core::array::from_fn(|i| &x[i][k]),
+                        Some(core::array::from_fn(|i| &seeds[i][k])),
+                    )
+                    .0
+                });
+                let v = crate::q45::fold_columns(core::array::from_fn::<_, M, _>(|i| {
+                    parts[i / N][i % N]
+                }));
+                for b in 0..2 {
+                    let d = crate::q45::half([blocks[b][208], blocks[b][209]]);
+                    for i in 0..N {
+                        acc[i] += d * x[i][2 * j + b].d * v[b * N + i] as f32;
+                    }
+                }
+            }
+            for i in 0..N {
+                y[i][r] = acc[i];
+            }
+        }
+        true
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    )))]
+    {
+        x.iter().zip(y).all(|(a, b)| matvec::<false>(w, a, b))
+    }
+}
+
+#[test]
+fn two_blocks_preserve_scales_and_row_order() {
+    fn check<const K: usize, const N: usize, const M: usize>() {
+        let w = &mut [0u8; 3 * 8 * 210][..3 * K * 210];
+        for (j, b) in w.chunks_exact_mut(210).enumerate() {
+            for (i, v) in b[..208].iter_mut().enumerate() {
+                *v = (i * 139 + j * 47) as u8;
+            }
+            b[208..].copy_from_slice(&(0x3137 + j as u16 * 29).to_le_bytes());
+        }
+        let x: [[Input; K]; N] = core::array::from_fn(|n| {
+            core::array::from_fn(|k| {
+                Input::new(
+                    (k + n + 1) as f32 * 0.013,
+                    core::array::from_fn(|i| (i * 71 + k * 113 + n * 27) as i8),
+                )
+            })
+        });
+        let mut out = [[f32::NAN; 3]; N];
+        assert!(matvec_two_blocks::<K, N, M>(
+            &w,
+            &x,
+            out.each_mut().map(|a| a.as_mut_slice())
+        ));
+        for i in 0..N {
+            let mut expected = [0.; 3];
+            assert!(matvec::<false>(&w, &x[i], &mut expected));
+            assert_eq!(out[i].map(f32::to_bits), expected.map(f32::to_bits));
+        }
+        assert!(!matvec_two_blocks::<K, N, M>(
+            &w[1..],
+            &x,
+            out.each_mut().map(|a| a.as_mut_slice())
+        ));
+    }
+    check::<2, 2, 4>();
+    check::<8, 2, 4>();
+    check::<2, 3, 6>();
+    check::<8, 3, 6>();
+    check::<2, 5, 10>();
+    check::<8, 5, 10>();
+    check::<2, 6, 12>();
+    check::<8, 6, 12>();
+}
