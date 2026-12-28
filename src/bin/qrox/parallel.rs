@@ -119,25 +119,25 @@ pub mod vnni {
         let zmm = prefer_zmm(w);
         ZMM.set(zmm);
         let quick = tune_large(w, zmm, false);
-        assert!(quick[0].is_some() && quick[1].is_none());
-        assert_eq!(LARGE.get(), [None; 2]);
+        assert!(quick[0].is_some() && quick[1].is_none() && quick[2].is_some());
+        assert_eq!(LARGE.get(), [None; 3]);
         assert_eq!(PACK_MIN_ROWS.get(), usize::MAX);
         let picks = tune_large(w, zmm, true);
         assert!(!picks.contains(&None));
         PACK_MIN_ROWS.set(0);
-        for (slot, rows) in [12288, 248320].into_iter().enumerate() {
+        for (slot, (width, rows)) in LARGE_SHAPES.into_iter().enumerate() {
             let mut times = [[0u128; 12]; 2];
-            let mut y = vec![[0.; 6]; 12288];
+            let mut y = vec![[0.; 6]; rows.min(12288)];
             let mut reference = y.clone();
             for rep in 0..14 {
-                let x = &w[rep * 384..][..384];
+                let x = &w[rep * width * 6..][..width * 6];
                 let mut ids = [[0; 6]; 2];
                 for j in 0..2 {
                     let i = (rep + j) % 2;
-                    LARGE.set(if i == 0 { [None; 2] } else { picks });
+                    LARGE.set(if i == 0 { [None; 3] } else { picks });
                     let now = Instant::now();
-                    if slot == 0 {
-                        assert!(matvec6(&w[..64 * rows], x, &mut y));
+                    if slot != 1 {
+                        assert!(matvec6(&w[..width * rows], x, &mut y));
                     } else {
                         ids[i] = greedy::<6>(w, x).unwrap();
                     }
@@ -145,7 +145,7 @@ pub mod vnni {
                     if rep > 1 {
                         times[i][rep - 2] = elapsed;
                     }
-                    if slot == 0 && j == 0 {
+                    if slot != 1 && j == 0 {
                         reference.copy_from_slice(&y)
                     }
                 }
@@ -161,7 +161,7 @@ pub mod vnni {
                 t[0] as f64 / t[1] as f64
             );
         }
-        LARGE.set([None; 2]);
+        LARGE.set([None; 3]);
         let start = Instant::now();
         let stripes = w
             .par_chunks_exact(16 * 64)
@@ -194,10 +194,10 @@ pub mod vnni {
     }
 
     type SixKernel = fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool;
-    // The vocabulary is streamed once per decode iteration. GDN input has
-    // the same width but a much smaller working set and no argmax.
+    // GDN input, vocabulary (with argmax), GDN output. Width in Q8 blocks.
+    pub(super) const LARGE_SHAPES: [(usize, usize); 3] = [(64, 12288), (64, 248320), (128, 2048)];
     thread_local! {
-        pub static LARGE: std::cell::Cell<[Option<usize>;2]> = const {std::cell::Cell::new([None;2])};
+        pub static LARGE: std::cell::Cell<[Option<usize>;3]> = const {std::cell::Cell::new([None;3])};
     }
     pub(super) const LARGE_KERNELS: [SixKernel; 3] = [
         q8::packed::apply,
@@ -205,40 +205,41 @@ pub mod vnni {
         q8::packed::apply512_rows::<2>,
     ];
 
-    fn measure_large(w: &[Block], zmm: bool, head: bool) -> [Option<usize>; 2] {
+    fn measure_large(w: &[Block], zmm: bool, head: bool) -> [Option<usize>; 3] {
         let start = Instant::now();
         let base = usize::from(zmm);
-        let mut choices = [None; 2];
-        let x = &w[..384];
+        let mut choices = [None; 3];
         assert_eq!(w.len(), 64 * 248320);
-        for (slot, rows) in [12288, 248320].into_iter().enumerate() {
+        for (slot, (width, rows)) in LARGE_SHAPES.into_iter().enumerate() {
             if slot == 1 && !head {
-                break;
+                continue;
             }
-            let weights = &w[..64 * rows];
-            let mut times = [[0u128; 5]; 4];
-            let mut y = vec![[0.; 6]; 12288];
+            let x = &w[..width * 6];
+            let weights = &w[..width * rows];
+            let count = if slot == 1 { 4 } else { 6 };
+            let mut times = vec![[0u128; 5]; count];
+            let mut y = vec![[0.; 6]; rows.min(12288)];
             let mut reference = y.clone();
             let mut ids = [0; 6];
             let mut got = [0; 6];
             for rep in 0..6 {
-                for j in 0..4 {
-                    let mode = (rep + j) % 4;
-                    LARGE.set([Some(mode); 2]);
+                for j in 0..count {
+                    let mode = (rep + j) % count;
+                    LARGE.set([Some(mode); 3]);
                     let now = Instant::now();
-                    if slot == 0 {
+                    if slot != 1 {
                         assert!(matvec6(weights, x, &mut y));
                     } else {
                         match greedy::<6>(weights, x) {
                             Ok(v) => got = v,
-                            Err(_) => return [None; 2],
+                            Err(_) => return [None; 3],
                         }
                     }
                     let elapsed = now.elapsed().as_nanos();
                     if rep > 0 {
                         times[mode][rep - 1] = elapsed;
                     }
-                    if slot == 0 {
+                    if slot != 1 {
                         if rep == 0 && j == 0 {
                             reference.copy_from_slice(&y)
                         } else if !y
@@ -246,22 +247,25 @@ pub mod vnni {
                             .zip(&reference)
                             .all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits))
                         {
-                            return [None; 2];
+                            return [None; 3];
                         }
                     } else {
                         if rep == 0 && j == 0 {
                             ids = got
                         } else if got != ids {
-                            return [None; 2];
+                            return [None; 3];
                         }
                     }
                 }
             }
-            let med = times.map(|mut s| {
-                s.sort_unstable();
-                s[2]
-            });
-            let best = (0..4).min_by_key(|&i| med[i]).unwrap();
+            let med = times
+                .into_iter()
+                .map(|mut s| {
+                    s.sort_unstable();
+                    s[2]
+                })
+                .collect::<Vec<_>>();
+            let best = (0..count).min_by_key(|&i| med[i]).unwrap();
             let pick = if med[best] * 100 < med[base] * 97 {
                 best
             } else {
@@ -269,7 +273,7 @@ pub mod vnni {
             };
             choices[slot] = Some(pick);
             println!(
-                "large6 rows={rows} ns_ymm_zmm_zmm2_expanded={med:?} base={base} choice={pick}"
+                "large6 rows={rows} ns_ymm_zmm_zmm2_expanded_optional_zmm4_stream6={med:?} base={base} choice={pick}"
             );
         }
         println!(
@@ -279,11 +283,13 @@ pub mod vnni {
         choices
     }
 
-    pub fn tune_large(w: &[Block], zmm: bool, head: bool) -> [Option<usize>; 2] {
+    pub fn tune_large(w: &[Block], zmm: bool, head: bool) -> [Option<usize>; 3] {
         let old = LARGE.get();
         let min = PACK_MIN_ROWS.replace(0);
         let expanded = EXPAND_Q8.replace(false);
+        let forced = GDN_ZMM4.replace(false);
         let choices = measure_large(w, zmm, head);
+        GDN_ZMM4.set(forced);
         LARGE.set(old);
         PACK_MIN_ROWS.set(min);
         EXPAND_Q8.set(expanded);
@@ -549,9 +555,14 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
     ))]
     if matches!((x.len(), out.len()), (384, 12288) | (768, 2048)) {
         use q8::packed::*;
-        if GDN_ZMM4.get() {
+        let choice = vnni::LARGE.get()[if x.len() == 384 { 0 } else { 2 }];
+        if GDN_ZMM4.get() || choice == Some(4) {
             let p: Vec<_> = pack(x).collect();
             return split(w, &p, out, p.len(), apply512_rows::<4>);
+        }
+        if choice == Some(5) {
+            let p: Vec<_> = corrected(x).collect();
+            return split(w, &p, out, p.len(), apply_stream::<6>);
         }
         #[cfg(test)]
         match BIAS6.get() {
@@ -709,12 +720,10 @@ fn large_choice(
     Option<fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool>,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if width == 64 {
-        let slot = match rows {
-            12288 => 0,
-            248320 => 1,
-            _ => return (false, None),
-        };
+    if let Some(slot) = vnni::LARGE_SHAPES
+        .iter()
+        .position(|&shape| shape == (width, rows))
+    {
         if let Some(mode) = vnni::LARGE.get()[slot] {
             return (
                 mode == vnni::LARGE_KERNELS.len(),

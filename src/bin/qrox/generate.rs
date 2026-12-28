@@ -518,7 +518,7 @@ pub fn run(
                     vnni::tune_large(&model.out.blocks, zmm, matches!(packed, Packing::Large))
                 })
             } else {
-                [None; 2]
+                [None; 3]
             };
             pool.broadcast(|_| {
                 vnni::LARGE.set(large);
