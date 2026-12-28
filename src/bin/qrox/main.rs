@@ -17,6 +17,7 @@ mod parallel;
 mod ple;
 mod qsa;
 mod shared;
+mod silu;
 use qrox::q8::{matvec, Block};
 use std::{fs::File, hint::black_box, io::BufReader, time::Instant};
 

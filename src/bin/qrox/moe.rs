@@ -805,9 +805,7 @@ fn quarter_group(
         a.iter_mut()
             .zip(b)
             .map(|(row, u)| {
-                for (g, t) in row.iter_mut().zip(u) {
-                    *g = *g / (1. + (-*g).exp()) * t;
-                }
+                crate::silu::apply(row, &u);
                 quant(row)
             })
             .collect::<Vec<_>>()
@@ -867,9 +865,7 @@ fn group_run(
     h.clear();
     h.reserve(q.len());
     for (row, u) in a.iter_mut().zip(b.iter()) {
-        for (g, t) in row.iter_mut().zip(u) {
-            *g = *g / (1. + (-*g).exp()) * t;
-        }
+        crate::silu::apply(row, u);
         let blocks = row.as_chunks::<256>().0;
         h.push([quant(&blocks[0]), quant(&blocks[1])]);
     }
@@ -1082,9 +1078,7 @@ fn run(q: &[Input; 8], batch: &[[Matrix; 3]], outputs: &mut [[f32; 2048]]) {
             gate.apply(q, &mut a);
             up.apply(q, &mut b);
         }
-        for (g, u) in a.iter_mut().zip(b) {
-            *g = *g / (1. + (-*g).exp()) * u;
-        }
+        crate::silu::apply(&mut a, &b);
         let h = a.as_chunks::<256>().0;
         down.apply(&[quant(&h[0]), quant(&h[1])], y);
     }
@@ -1101,9 +1095,7 @@ fn split_hidden(q: &[Input; 8], [gate, up, _]: &[Matrix; 3]) -> [Input; 2] {
             y
         };
         let (mut a, b) = rayon::join(|| projection(gate), || projection(up));
-        for (g, u) in a.iter_mut().zip(b) {
-            *g = *g / (1. + (-*g).exp()) * u;
-        }
+        crate::silu::apply(&mut a, &b);
         quant(&a)
     };
     let (l, r) = rayon::join(|| hidden(0), || hidden(1));
@@ -4070,4 +4062,176 @@ fn profile_shared_panels_ffn() {
             eprintln!("shared_panel_ffn n={n} rows={rows} raw_ns={raw} panel_ns={packed}");
         }
     });
+}
+
+#[test]
+fn silu_error_before_and_after_quantization() {
+    use crate::silu::{apply, SIMD};
+    let old = SIMD.replace(false);
+    let mut max_rel = 0f32;
+    let mut changed = 0;
+    let mut scales = 0;
+    for i in 0..4096 {
+        let mut a = quant_fixture(i).map(|v| v * [80., 12., 4., 1.][i as usize % 4] / 512.);
+        let u = quant_fixture(i + 7777).map(|v| v / 128.);
+        let mut b = a;
+        SIMD.set(false);
+        apply(&mut a, &u);
+        SIMD.set(true);
+        apply(&mut b, &u);
+        for (&x, y) in a.iter().zip(b) {
+            assert!(y.is_finite());
+            max_rel = max_rel.max((x - y).abs() / x.abs().max(f32::MIN_POSITIVE));
+        }
+        let (a, b) = (quant(&a), quant(&b));
+        scales += usize::from(a.d != b.d);
+        for (x, y) in a.q.into_iter().zip(b.q) {
+            assert!(x.abs_diff(y) <= 1);
+            changed += usize::from(x != y);
+        }
+    }
+    eprintln!(
+        "silu simd={} max_rel={max_rel:e} changed={changed}/1048576 scales={scales}/4096",
+        crate::silu::AVAILABLE
+    );
+    assert!(max_rel < 6e-7);
+    assert!(changed < 128);
+    let mut a = [0.25; 19];
+    a[..7].copy_from_slice(&[
+        -0.,
+        f32::NAN,
+        81.,
+        -81.,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.,
+    ]);
+    let mut b = a;
+    SIMD.set(false);
+    apply(&mut a, &[1.; 19]);
+    SIMD.set(true);
+    apply(&mut b, &[1.; 19]);
+    for (x, y) in a.into_iter().zip(b) {
+        assert!(x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()));
+    }
+    SIMD.set(old);
+}
+
+#[test]
+#[ignore]
+fn profile_silu_quant() {
+    use crate::silu::{apply, SIMD};
+    let old = SIMD.get();
+    let prev = crate::shared::SIMD_QUANT.replace(true);
+    let rows: Vec<_> = (0..128)
+        .map(|i| {
+            (
+                quant_fixture(i).map(|x| x / 64.),
+                quant_fixture(i + 7777).map(|x| x / 128.),
+            )
+        })
+        .collect();
+    for with_quant in [false, true] {
+        for simd in [false, true, true, false, false, true, true, false] {
+            SIMD.set(simd);
+            let start = Instant::now();
+            for _ in 0..256 {
+                for &(mut a, u) in black_box(&rows) {
+                    apply(&mut a, &u);
+                    if with_quant {
+                        black_box(quant(&a));
+                    } else {
+                        black_box(&a);
+                    }
+                }
+            }
+            eprintln!(
+                "silu simd={simd} quant={with_quant} ns256={:.2}",
+                start.elapsed().as_nanos() as f64 / 32768.
+            );
+        }
+    }
+    SIMD.set(old);
+    crate::shared::SIMD_QUANT.set(prev);
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore]
+fn profile_silu_layers() {
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    let data = include_bytes!("../../../profiles/m1-qwen4/six.routes");
+    for id in [0, 3, 7, 12] {
+        let mut layer = Layer::load(&mut r, &idx, id).unwrap();
+        layer.wide_q45 = true;
+        for n in [1, 6] {
+            let mut ratios = Vec::new();
+            let (mut changed, mut peak, mut diff, mut norm) = (0usize, 0f32, 0f64, 0f64);
+            for round in 0..104 {
+                let start = round * (data.len() / 48) / 104 * 48;
+                let top: Vec<[(usize, f32); 8]> = data[start..start + 8 * n]
+                    .chunks_exact(8)
+                    .map(|ids| std::array::from_fn(|j| (ids[j] as usize, (8 - j) as f32 / 36.)))
+                    .collect();
+                let inputs: Vec<[Input; 8]> = (0..n)
+                    .map(|i| {
+                        std::array::from_fn(|j| {
+                            quant(
+                                &quant_fixture((48 * round + 8 * i + j + 1) as u32)
+                                    .map(|v| v / 256.),
+                            )
+                        })
+                    })
+                    .collect();
+                let mut times = [0.; 2];
+                let mut outputs = [vec![], vec![]];
+                for step in 0..4 {
+                    let mode = usize::from(matches!((round + step) % 4, 1 | 2));
+                    pool.broadcast(|_| {
+                        SHARE_Q45.set(true);
+                        SHARE_IQ4.set(true);
+                        crate::shared::SIMD_QUANT.set(true);
+                        crate::silu::SIMD.set(mode == 1);
+                    });
+                    let now = Instant::now();
+                    let out = pool.install(|| {
+                        if n == 1 {
+                            let mut out = vec![[0.; 2048]];
+                            layer.combine_experts(&inputs[0], &top[0], &mut out[0]);
+                            out
+                        } else {
+                            layer.expert_jobs::<48>(&top, &inputs)
+                        }
+                    });
+                    times[mode] += now.elapsed().as_secs_f64();
+                    outputs[mode] = out;
+                }
+                if round < 8 {
+                    continue;
+                }
+                ratios.push(times[1] / times[0]);
+                for (&a, &b) in outputs[0]
+                    .as_flattened()
+                    .iter()
+                    .zip(outputs[1].as_flattened())
+                {
+                    assert!(a.is_finite() && b.is_finite());
+                    changed += usize::from(a.to_bits() != b.to_bits());
+                    peak = peak.max((a - b).abs());
+                    diff += f64::from(a - b).powi(2);
+                    norm += f64::from(a).powi(2);
+                }
+            }
+            ratios.sort_by(f64::total_cmp);
+            eprintln!("layer={id} n={n} ratio={:.4} wins={} changed={changed}/{} max_abs={peak:e} rel_l2={:e}",(ratios[47]+ratios[48])/2.,ratios.iter().filter(|&&x|x<1.).count(),96*n*2048,(diff/norm).sqrt());
+        }
+    }
 }
