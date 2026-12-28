@@ -23,6 +23,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [IQ4_XS の複数入力共有](profiles/rust-iq4-shared.md) は `QROX_SHARE_IQ4=1` で試せる。
 
 [単独生成の Q8_0 行数比較](profiles/rust-single-q8.md) は `QROX_SINGLE_Q8` で切り替える。AVX-512 VNNI ビルドでは `QROX_SINGLE_Q8=auto QROX_PACK_SINGLE=auto` で大きな投影に使う入力の符号補正も起動時に比較できる。符号補正の事前計算は既定で無効。
+[GDN 出力の重み再配置](profiles/rust-gdn-out16.md) は `QROX_GDN_OUT16=1` で試せる。30 層の合成測定では入力側だけの再配置が最速。出力側は追加 255 MiB、既定は無効。
+
 [単独生成の残差混合](profiles/rust-hc16.md) は AVX-512 VNNI で `QROX_HC16=1` を指定すると、4 本の正規化を並列化し、Q8_0 の重みを 16 行ずつ再配置する。追加 344.25 MiB。既定は無効。
 
 [単独生成の語彙層と GDN 入力の重み再配置](profiles/rust-head16.md) は `QROX_HEAD16=1` と `QROX_GDN16=1` で個別に試せる。両方で約 1.25 GiB 追加。既定は無効。
