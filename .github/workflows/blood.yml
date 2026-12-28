@@ -27,3 +27,14 @@ jobs:
             (cd .. && build/blood_fixture --synthetic "$seed")
             blood run --release qrox_gdn.main
           done
+          blood build --release qrox_gdn.main -o ../build/blood_q6
+          for exe in ../build/blood_q6 ../build/blood_fixture; do
+            echo "SIMD assembly $exe"
+            objdump -d -C --no-show-raw-insn "$exe" | awk '
+              /^[[:xdigit:]]+ <.*>:/ {sym=$0}
+              $2 ~ /^v?(pmadd|pdp|pmull|psadbw|punpck|pmovsx|pmovzx)/ {
+                counts[$2]++; funcs[sym " " $2]++
+              }
+              END {for (i in counts) print "opcode",i,counts[i]
+                   for (i in funcs) if (i ~ /qrox|project|matvec|group_dot|biased_dot|fixture.*main/) print "kernel",substr(i,1,170),funcs[i]}'
+          done
