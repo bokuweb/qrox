@@ -1445,3 +1445,74 @@ fn profile_gdn16() {
         );
     });
 }
+
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512f"
+))]
+#[test]
+#[ignore = "synthetic 30-layer state timings with per-layer barriers"]
+fn profile_row_workers() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let mut states: [_; 3] = std::array::from_fn(|_| vec![State::default(); 30]);
+    let mut outputs = [vec![[0.; V]; 30], vec![[0.; V]; 30], vec![[0.; V]; 30]];
+    let mut times: [Vec<_>; 3] = Default::default();
+    let orders = [
+        [0, 1, 2],
+        [2, 1, 0],
+        [1, 2, 0],
+        [0, 2, 1],
+        [2, 0, 1],
+        [1, 0, 2],
+    ];
+    for t in 0..30 {
+        let x = Input {
+            qkv: (0..4).flat_map(|j| sample(t * 4 + j)).collect(),
+            g: std::array::from_fn(|i| -(i as f32) * 0.05),
+            beta: std::array::from_fn(|i| i as f32 / 32.),
+            z: vec![],
+        };
+        for mode in orders[t % 6] {
+            pool.broadcast(|_| {
+                REG_ROWS.set(mode != 0);
+                PAIR_ROWS.set(mode == 2);
+            });
+            let elapsed = pool.install(|| {
+                let start = Instant::now();
+                for (s, y) in states[mode].iter_mut().zip(&mut outputs[mode]) {
+                    *y = s.step::<true>(&x);
+                }
+                start.elapsed().as_micros()
+            });
+            if t >= 6 {
+                times[mode].push(elapsed);
+            }
+        }
+        for mode in 1..3 {
+            assert!(outputs[0]
+                .as_flattened()
+                .iter()
+                .zip(outputs[mode].as_flattened())
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+    }
+    for mode in 1..3 {
+        for (a, b) in states[0].iter().zip(&states[mode]) {
+            assert!(a
+                .0
+                .iter()
+                .zip(b.0.iter())
+                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+        }
+    }
+    let us = times.map(|mut v| {
+        v.sort_unstable();
+        (v[11] + v[12]) / 2
+    });
+    println!("gdn_workers=4 layers=30 baseline_reg_pair_us={us:?}");
+}
