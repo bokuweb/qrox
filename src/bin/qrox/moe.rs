@@ -374,6 +374,7 @@ thread_local! {
     pub(super) static Q6_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_CENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub(super) static IQ4_FOLD: std::cell::Cell<u8> = const {std::cell::Cell::new(0)};
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -426,6 +427,13 @@ impl Matrix {
     }
     fn apply_rows(&self, w: &[u8], x: &[Input], y: &mut [f32]) {
         assert!(match self.0 {
+            #[cfg(feature = "runtime")]
+            23 if IQ4_PLANES.get() && IQ4_FOLD.get() & 1 != 0 && x.len() == 8 =>
+                qrox::iq4::matvec_planes_reduce::<8, 1, true>(
+                    w,
+                    std::array::from_ref(x.try_into().unwrap()),
+                    [y]
+                ),
             #[cfg(feature = "runtime")]
             23 if IQ4_PLANES.get() && x.len() == 8 => qrox::iq4::matvec_planes::<8, 1>(
                 w,
@@ -538,11 +546,19 @@ impl Matrix {
                     let q = x[offset..].first_chunk::<$c>().unwrap();
                     let dst = out[offset..].first_chunk_mut::<$c>().unwrap();
                     assert!(if self.0 == 23 && IQ4_PLANES.get() && matches!(K, 2 | 8) {
-                        qrox::iq4::matvec_planes(
-                            weights,
-                            q,
-                            dst.each_mut().map(|r| r.as_mut_slice()),
-                        )
+                        if IQ4_FOLD.get() & 2 != 0 {
+                            qrox::iq4::matvec_planes_reduce::<K, $c, true>(
+                                weights,
+                                q,
+                                dst.each_mut().map(|r| r.as_mut_slice()),
+                            )
+                        } else {
+                            qrox::iq4::matvec_planes(
+                                weights,
+                                q,
+                                dst.each_mut().map(|r| r.as_mut_slice()),
+                            )
+                        }
                     } else if self.0 == 23 {
                         qrox::iq4::matvec_shared::<K, R, $c>(weights, q, dst)
                     } else if Q45_COLUMNS.get() {
@@ -2390,7 +2406,14 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         .map(|i| std::array::from_fn(|j| quant(&quant_fixture((8 * i + j + 1) as u32))))
         .collect();
     let pack = std::env::var_os("QROX_PROFILE_PACK").is_some();
-    let modes = if pack {
+    let iqfold = std::env::var_os("QROX_PROFILE_IQFOLD").is_some();
+    let modes = if iqfold {
+        if B == 1 {
+            2
+        } else {
+            4
+        }
+    } else if pack {
         2
     } else if kind == 14 && q6::HAS_CENTERED {
         8
@@ -2421,6 +2444,14 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         for step in 0..modes {
             let mode = (i + step) % modes;
             pool.broadcast(|_| {
+                if iqfold {
+                    crate::shared::SIMD_QUANT.set(true);
+                    SHARE_Q45.set(true);
+                    SHARE_IQ4.set(true);
+                    IQ4_PLANES.set(true);
+                    IQ4_FOLD.set(mode as u8);
+                    return;
+                }
                 if pack {
                     crate::shared::SIMD_QUANT.set(true);
                     LEGACY_PACK.set(mode == 0);
@@ -2516,6 +2547,10 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
 #[ignore = "one full FFN with synthetic weights and inputs"]
 fn profile_full_ffn() {
     for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
+        let iqfold = std::env::var_os("QROX_PROFILE_IQFOLD").is_some();
+        if iqfold && kind != 23 {
+            continue;
+        }
         let router = (0..256)
             .flat_map(|i| {
                 crate::gdn::sample(500 + i).map(|v| expand(((v * 0.01).to_bits() >> 16) as u16))
@@ -2548,7 +2583,7 @@ fn profile_full_ffn() {
         if std::env::var_os("QROX_PROFILE_WIDTH").is_none()
             && (pack || kind != 14 || q6::HAS_CENTERED)
         {
-            if pack || kind == 14 {
+            if iqfold || pack || kind == 14 {
                 profile_routes::<1, 8>(
                     &layer,
                     kind,

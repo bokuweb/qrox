@@ -409,6 +409,14 @@ pub fn matvec_planes<const K: usize, const N: usize>(
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
+    matvec_planes_reduce::<K, N, false>(w, x, y)
+}
+
+pub fn matvec_planes_reduce<const K: usize, const N: usize, const FOLD: bool>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
     if !(1..=6).contains(&N)
         || !matches!(K, 2 | 8)
         || y.iter().any(|row| row.len() != y[0].len())
@@ -442,31 +450,62 @@ pub fn matvec_planes<const K: usize, const N: usize>(
                 })
             })
         });
+        let partials = |k: usize, b: &[u8; 136]| {
+            let scales = vnni_scales(b);
+            let mut sums = [zero; N];
+            for half in 0..2 {
+                let p = _mm512_loadu_si512(b.as_ptr().add(8 + half * 64).cast());
+                let decode =
+                    |v| _mm512_shuffle_epi8(lut, _mm512_and_si512(v, _mm512_set1_epi8(15)));
+                let lo = decode(p);
+                let hi = decode(_mm512_srli_epi16::<4>(p));
+                let indices = _mm512_add_epi32(
+                    _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
+                    _mm512_set1_epi32((4 * half) as i32),
+                );
+                let s = _mm512_permutexvar_epi32(indices, _mm512_castsi256_si512(scales));
+                for i in 0..N {
+                    let (a, c, fix) = planes[i][k][half];
+                    let v = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(fix, lo, a), hi, c);
+                    sums[i] = _mm512_add_epi32(sums[i], _mm512_mullo_epi32(v, s));
+                }
+            }
+            sums
+        };
         for (j, row) in w.chunks_exact(K * 136).enumerate() {
             let mut acc = [0f32; N];
-            for (k, b) in row.as_chunks::<136>().0.iter().enumerate() {
-                let scales = vnni_scales(b);
-                let mut sums = [zero; N];
-                for half in 0..2 {
-                    let p = _mm512_loadu_si512(b.as_ptr().add(8 + half * 64).cast());
-                    let decode =
-                        |v| _mm512_shuffle_epi8(lut, _mm512_and_si512(v, _mm512_set1_epi8(15)));
-                    let lo = decode(p);
-                    let hi = decode(_mm512_srli_epi16::<4>(p));
-                    let indices = _mm512_add_epi32(
-                        _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
-                        _mm512_set1_epi32((4 * half) as i32),
-                    );
-                    let s = _mm512_permutexvar_epi32(indices, _mm512_castsi256_si512(scales));
-                    for i in 0..N {
-                        let (a, c, fix) = planes[i][k][half];
-                        let v = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(fix, lo, a), hi, c);
-                        sums[i] = _mm512_add_epi32(sums[i], _mm512_mullo_epi32(v, s));
+            let blocks = row.as_chunks::<136>().0;
+            // For a single gate/up column, fold adjacent blocks instead.
+            // Keep floating point accumulation in the original K order.
+            #[cfg(target_feature = "avx2")]
+            if FOLD && N == 1 && K == 8 {
+                for base in [0, 4] {
+                    let v = crate::q45::fold_columns::<4>(core::array::from_fn(|i| {
+                        partials(base + i, &blocks[base + i])[0]
+                    }));
+                    for i in 0..4 {
+                        let b = &blocks[base + i];
+                        let d = crate::q45::half([b[0], b[1]]);
+                        acc[0] += d * x[0][base + i].d * v[i] as f32;
                     }
                 }
+                y[0][j] = acc[0];
+                continue;
+            }
+            for (k, b) in blocks.iter().enumerate() {
+                let sums = partials(k, b);
+                let reduce = || sums.map(|v| _mm512_reduce_add_epi32(v));
+                #[cfg(target_feature = "avx2")]
+                let v = if FOLD {
+                    crate::q45::fold_columns(sums)
+                } else {
+                    reduce()
+                };
+                #[cfg(not(target_feature = "avx2"))]
+                let v = reduce();
                 let d = crate::q45::half([b[0], b[1]]);
                 for i in 0..N {
-                    acc[i] += d * x[i][k].d * _mm512_reduce_add_epi32(sums[i]) as f32;
+                    acc[i] += d * x[i][k].d * v[i] as f32;
                 }
             }
             for i in 0..N {
@@ -483,4 +522,46 @@ pub fn matvec_planes<const K: usize, const N: usize>(
     {
         x.iter().zip(y).all(|(a, b)| matvec(w, a, b))
     }
+}
+
+#[test]
+fn folded_planes_preserve_scores() {
+    fn check<const N: usize>() {
+        let mut w = [0u8; 136 * 8 * 7];
+        for (i, b) in w.chunks_exact_mut(136).enumerate() {
+            for (j, t) in b.iter_mut().enumerate() {
+                *t = (i * 37 + j * 13 + j * i) as u8;
+            }
+            b[1] = 0x34 + (i % 8) as u8;
+        }
+        let x: [[Input; 8]; N] = core::array::from_fn(|i| {
+            core::array::from_fn(|k| {
+                Input::new(
+                    (k + 1) as f32 / 13.,
+                    core::array::from_fn(|j| match k % 4 {
+                        0 => -128,
+                        1 => 127,
+                        _ => (j * 43 + i * 17 + k * 29) as i8,
+                    }),
+                )
+            })
+        });
+        let mut got = [[0.; 7]; N];
+        assert!(matvec_planes_reduce::<8, N, true>(
+            &w,
+            &x,
+            got.each_mut().map(|r| r.as_mut_slice())
+        ));
+        for (i, row) in x.iter().enumerate() {
+            let mut reference = [0.; 7];
+            assert!(matvec(&w, row, &mut reference));
+            assert_eq!(reference.map(f32::to_bits), got[i].map(f32::to_bits));
+        }
+    }
+    check::<1>();
+    check::<2>();
+    check::<3>();
+    check::<4>();
+    check::<5>();
+    check::<6>();
 }
