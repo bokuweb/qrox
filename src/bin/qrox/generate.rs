@@ -2911,9 +2911,13 @@ impl Model {
                             .into_iter()
                             .flatten()
                         {
-                            if let Some(next) =
-                                fields::candidate(p, generated, waiting, execution.reuse)
-                            {
+                            if let Some(next) = fields::candidate(
+                                p,
+                                generated,
+                                waiting,
+                                execution.reuse,
+                                execution.span && resync,
+                            ) {
                                 return Some(next);
                             }
                         }
@@ -3993,7 +3997,7 @@ fn replay_wide_retry() {
             let n = row.len();
             stats[0] += 1;
             let limit = w.cap.min(out.len() - n);
-            let candidate = |ids: &[u64]| fields::candidate(&plan, ids, n < resume, true);
+            let candidate = |ids: &[u64]| fields::candidate(&plan, ids, n < resume, true, false);
             if let Some(first) = candidate(&row).filter(|_| limit >= 6) {
                 let guesses = chain(&row, first, limit, candidate);
                 let width = guesses.len() + 1;
@@ -4078,7 +4082,7 @@ fn replay_plan_edits() {
                         return None;
                     }
                     let planned = if mode != 0 {
-                        fields::candidate(&plan, generated, n < resume, mode == 2)
+                        fields::candidate(&plan, generated, n < resume, mode >= 2, mode == 3)
                     } else {
                         plan.strip_prefix(generated)
                             .and_then(|rest| rest.first_chunk().copied())
@@ -4113,6 +4117,37 @@ fn replay_plan_edits() {
     assert_eq!(run(&saved, 0), run(&saved, 1));
     assert_eq!(run(&saved, 1), run(&saved, 2));
     println!("unchanged {:?}", run(&saved, 1));
+    assert_eq!(run(&saved, 2), run(&saved, 3));
+    for edit in ["insert", "delete", "replace", "twice"] {
+        let mut stats = [[0usize; 3]; 2];
+        for width in 2..=5 {
+            for pos in 0..=saved.len() - width {
+                let mut y = saved.clone();
+                match edit {
+                    "insert" => {
+                        y.splice(pos..pos, vec![99999; width]);
+                    }
+                    "delete" => {
+                        y.drain(pos..pos + width);
+                    }
+                    _ => {
+                        y[pos..pos + width].fill(99999);
+                        if edit == "twice" {
+                            let second = (pos + 27) % (saved.len() - width + 1);
+                            y[second..second + width].fill(99998);
+                        }
+                    }
+                }
+                for (i, total) in stats.iter_mut().enumerate() {
+                    for (sum, x) in total.iter_mut().zip(run(&y, i + 2)) {
+                        *sum += x;
+                    }
+                }
+            }
+        }
+        println!("parcel span {edit} calls/drafted/hits {stats:?}");
+        assert!(stats[1][0] < stats[0][0]);
+    }
     for edit in ["insert", "delete", "replace"] {
         let mut totals = [[0; 3]; 3];
         for i in 0..saved.len() {
@@ -4237,7 +4272,7 @@ fn replay_six_plan_edits() {
         .iter()
         .map(|p| example_plan(p).unwrap())
         .collect::<Vec<_>>();
-    let run = |outputs: &[Vec<u64>], early: bool, tail: bool, extend: bool| {
+    let run = |outputs: &[Vec<u64>], early: bool, tail: bool, extend: bool, span: bool| {
         let mut rows = prompts.clone();
         for (row, y) in rows.iter_mut().zip(outputs) {
             row.push(y[0]);
@@ -4269,6 +4304,7 @@ fn replay_six_plan_edits() {
                                 &rows[i][prompts[i].len()..],
                                 waiting,
                                 early,
+                                span,
                             )
                             .or_else(|| {
                                 if waiting {
@@ -4305,16 +4341,48 @@ fn replay_six_plan_edits() {
         }
     };
     assert_eq!(
-        run(&saved, false, true, false),
-        run(&saved, true, true, true)
+        run(&saved, false, true, false, false),
+        run(&saved, true, true, true, false)
     );
+    for digits_only in [false, true] {
+        let mut cases = 0;
+        let mut span_stats = [[0usize; 4]; 2];
+        for lane in 0..6 {
+            for width in 2..=5 {
+                for pos in 0..=36 - width {
+                    let mut y = saved.clone();
+                    let edited = &mut y[lane][pos..pos + width];
+                    if digits_only {
+                        if !edited.iter().all(|v| (15..=24).contains(v)) {
+                            continue;
+                        }
+                        for v in edited {
+                            *v = 15 + (*v - 14) % 10;
+                        }
+                    } else {
+                        edited.fill(99999);
+                    }
+                    cases += 1;
+                    for (i, total) in span_stats.iter_mut().enumerate() {
+                        for (sum, x) in total.iter_mut().zip(run(&y, true, true, true, i == 1)) {
+                            *sum += x;
+                        }
+                    }
+                }
+            }
+        }
+        println!("parcel six span digits={digits_only} cases={cases} {span_stats:?}");
+        assert!(
+            span_stats[1][..3].iter().sum::<usize>() < span_stats[0][..3].iter().sum::<usize>()
+        );
+    }
     let mut totals = [[0usize; 4]; 4];
     for lane in 0..6 {
         for pos in 0..36 {
             let mut y = saved.clone();
             y[lane][pos] = if y[lane][pos] == 15 { 16 } else { 15 };
             for (i, sum) in totals.iter_mut().enumerate() {
-                for (dst, value) in sum.iter_mut().zip(run(&y, i >= 1, i >= 2, i == 3)) {
+                for (dst, value) in sum.iter_mut().zip(run(&y, i >= 1, i >= 2, i == 3, false)) {
                     *dst += value;
                 }
             }
@@ -4330,7 +4398,7 @@ fn replay_six_plan_edits() {
                 row[pos] = if row[pos] == 15 { 16 } else { 15 };
             }
             for (i, sum) in stats.iter_mut().enumerate() {
-                for (dst, value) in sum.iter_mut().zip(run(&y, true, true, i == 1)) {
+                for (dst, value) in sum.iter_mut().zip(run(&y, true, true, i == 1, false)) {
                     *dst += value;
                 }
             }

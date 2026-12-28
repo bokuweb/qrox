@@ -301,18 +301,19 @@ test "accept a longer second value" {
     assert example(ids) == (64+4)*32+3
 }
 
-// Return the end of a unique 8-token match in a bounded plan window.
+// Return the end of a unique 4- or 8-token match in a bounded plan window.
 @export("qrox_anchor")
 pub fn anchor(window: [u64], suffix: [u64]) -> u64 {
-    assert suffix.len() == 8
+    let width = suffix.len()
+    assert width == 8 || width == 4
     let found: u64 = 0
-    let end: u64 = 8
+    let end: u64 = width
     while end <= window.len() {
         let k: u64 = 0
-        while k < 8 && window[end-1-k] == suffix[7-k] {
+        while k < width && window[end-1-k] == suffix[width-1-k] {
             k = k + 1
         }
-        if k == 8 {
+        if k == width {
             if found > 0 { return 0 }
             found = end
         }
@@ -327,6 +328,9 @@ test "unique and ambiguous plan anchors" {
     let two: [u64; 16] = [1,2,3,4,5,6,7,8,1,2,3,4,5,6,7,8]
     assert anchor(one, key) == 9
     assert anchor(two, key) == 0
+    let short: [u64; 4] = [5,6,7,8]
+    assert anchor(one, short) == 9
+    assert anchor(two, short) == 0
 }
 
 // The caller removes the common prefix. Require three matching tokens

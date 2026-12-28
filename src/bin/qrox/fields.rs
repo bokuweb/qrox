@@ -116,10 +116,13 @@ pub(super) fn next(plan: &[u64], generated: &[u64]) -> Option<[u64; 5]> {
 }
 
 #[cfg(any(test, not(qrox_blood)))]
-fn rust_anchor(window: &[u64], key: &[u64; 8]) -> usize {
-    let mut hits = window.windows(8).enumerate().filter(|(_, w)| *w == key);
+fn rust_anchor(window: &[u64], key: &[u64]) -> usize {
+    let mut hits = window
+        .windows(key.len())
+        .enumerate()
+        .filter(|(_, w)| *w == key);
     match (hits.next(), hits.next()) {
-        (Some((i, _)), None) => i + 8,
+        (Some((i, _)), None) => i + key.len(),
         _ => 0,
     }
 }
@@ -128,7 +131,7 @@ fn rust_anchor(window: &[u64], key: &[u64; 8]) -> usize {
 use rust_anchor as anchor;
 
 #[cfg(qrox_blood)]
-fn anchor(window: &[u64], key: &[u64; 8]) -> usize {
+fn anchor(window: &[u64], key: &[u64]) -> usize {
     unsafe extern "C" {
         fn qrox_anchor(a: *const u64, na: usize, b: *const u64, nb: usize) -> u64;
         fn blood_last_trap_code() -> i32;
@@ -194,6 +197,7 @@ pub(super) fn candidate(
     generated: &[u64],
     waiting: bool,
     reuse: bool,
+    span: bool,
 ) -> Option<[u64; 5]> {
     if !waiting {
         if let Some(ids) = next(plan, generated) {
@@ -201,14 +205,27 @@ pub(super) fn candidate(
         }
     }
     if reuse {
-        resume(plan, generated)
+        resume(plan, generated).or_else(|| {
+            if !span {
+                return None;
+            }
+            // A variable-length field can invalidate the prefix permanently.
+            // Accept a short anchor only within five positions of the expected end.
+            let key = generated.last_chunk::<4>()?;
+            let start = generated.len().saturating_sub(9);
+            let window = plan.get(start..plan.len().min(generated.len() + 5))?;
+            let end = anchor(window, key);
+            if end == 0 {
+                return None;
+            }
+            plan.get(start + end..)?.first_chunk().copied()
+        })
     } else {
         None
     }
 }
 
-// During the lookup cooldown only a confirmed plan may restart speculation.
-// Do not use an unrelated suffix match or a second edit to break the cooldown.
+// Standard recovery requires a confirmed prefix and at most one edit.
 fn resume(plan: &[u64], generated: &[u64]) -> Option<[u64; 5]> {
     let common = plan
         .iter()
@@ -280,4 +297,24 @@ fn single_edit_alignment() {
             assert_eq!(realign(p, e), rust_realign(p, e));
         }
     }
+}
+
+#[test]
+fn span_plan_requires_unique_nearby_anchor() {
+    let plan: Vec<u64> = (0..32).collect();
+    let row = [90, 91, 92, 3, 4, 5, 6];
+    assert_eq!(
+        candidate(&plan, &row, true, true, true),
+        Some([7, 8, 9, 10, 11])
+    );
+    assert_eq!(candidate(&plan, &row, true, true, false), None);
+    assert_eq!(candidate(&plan, &row, true, false, true), None);
+    assert_eq!(candidate(&plan, &row[..6], true, true, true), None);
+    assert_eq!(
+        candidate(&plan, &[90, 91, 92, 9, 10, 11, 12], true, true, true),
+        None
+    );
+    let mut repeated = plan.clone();
+    repeated[7..11].copy_from_slice(&row[3..]);
+    assert_eq!(candidate(&repeated, &row, true, true, true), None);
 }
