@@ -141,6 +141,7 @@ struct Execution {
     rate_guard: bool,
     learned: bool,
     cold_guard: bool,
+    draft_tail: bool,
     lookup_first: bool,
     template: bool,
     template_only: bool,
@@ -480,6 +481,7 @@ pub fn run(
     let adaptive = flags("QROX_DRAFT_ADAPTIVE", "0")?;
     let draft36 = flags("QROX_DRAFT36", "0")?;
     let path = std::env::var_os("QROX_DFLASH");
+    let draft_tail = flags("QROX_DFLASH_TAIL", "0")?;
     let cold_guard = flags("QROX_DFLASH_BACKOFF", "1")?;
     let learned = flags("QROX_DFLASH_ENABLE", if path.is_some() { "1" } else { "0" })?;
     if learned.contains(&true) && (six || path.is_none()) {
@@ -847,6 +849,7 @@ pub fn run(
             adaptive,
             rate_guard: !six && count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
+            draft_tail: draft_tail[round % draft_tail.len()],
             cold_guard: cold_guard[round % cold_guard.len()],
             lookup_first,
             lookup: learned || draft36 || lookup_first,
@@ -1716,15 +1719,51 @@ fn chain36(
 
 // Emit the matching prefix and exactly one token from the model.
 fn commit_draft<const W: usize>(row: &mut Vec<u64>, verified: [u64; W]) -> usize {
+    commit_limit(row, verified, W).0
+}
+
+// The final verification may fill the budget with matches alone. In that
+// case no correction/bonus token is emitted and no cache will be resumed.
+fn commit_limit<const W: usize>(
+    row: &mut Vec<u64>,
+    verified: [u64; W],
+    budget: usize,
+) -> (usize, usize) {
+    assert!((1..=W).contains(&budget));
     let start = row.len() - (W - 1);
-    let n = row[start..]
+    let matched = row[start..]
         .iter()
-        .zip(&verified)
+        .zip(&verified[..budget])
         .take_while(|(a, b)| a == b)
         .count();
-    row.truncate(start + n);
-    row.push(verified[n]);
-    n + 1
+    row.truncate(start + matched);
+    if matched < budget {
+        row.push(verified[matched]);
+    }
+    (row.len() - start, matched)
+}
+
+#[test]
+fn final_verification_respects_budget_and_first_mismatch() {
+    for budget in 1..=6 {
+        for matched in 0..=5 {
+            let mut row = vec![99, 1, 2, 3, 4, 5];
+            let verified: [u64; 6] = std::array::from_fn(|j| {
+                if j < matched {
+                    j as u64 + 1
+                } else {
+                    100 + j as u64
+                }
+            });
+            let n = budget.min(matched + 1);
+            assert_eq!(
+                commit_limit(&mut row, verified, budget),
+                (n, matched.min(budget))
+            );
+            assert_eq!(row[0], 99);
+            assert_eq!(&row[1..], &verified[..n]);
+        }
+    }
 }
 
 // Keep one prompt token for ordinary scoring even if all prompts are identical.
@@ -2144,7 +2183,15 @@ impl Model {
         let mut qsa: Vec<[qsa::Cache; N]> = (0..10)
             .map(|_| std::array::from_fn(|_| Default::default()))
             .collect();
+        let mut tail_available = N == 1 && execution.learned && execution.draft_tail;
         let dense = execution.skip_index && qsa::dense_only(ids, count);
+        // Never run padded positions past the dense-only cache boundary.
+        if dense && !qsa::dense_only(ids, count.saturating_add(2)) {
+            tail_available = false;
+        }
+        if execution.learned {
+            println!("dflash_tail={tail_available}");
+        }
         println!("qsa_dense_only={dense}");
         for cache in qsa.iter_mut().flatten() {
             cache.dense = dense;
@@ -2277,6 +2324,7 @@ impl Model {
             // committed tokens. Keep using full batches until one row ends.
             let clock = (guard && pos >= prompt).then(Instant::now);
             let mut learned_batch = false;
+            let mut budget = 6;
             let mut width = 6;
             let mut snapshot = None;
             if execution.lookup && pos >= prompt {
@@ -2316,7 +2364,11 @@ impl Model {
                     }
                     break;
                 }
-                if pos >= resume && remaining >= 6 {
+                if pos >= resume && (remaining >= 6 || (tail_available && remaining >= 4)) {
+                    if remaining < 6 {
+                        budget = remaining;
+                        tail_available = false;
+                    }
                     let candidate = |row: &[u64], i: usize| {
                         let input = &ids[i];
                         if let Some(p) = &examples[i] {
@@ -2523,11 +2575,15 @@ impl Model {
                             let inputs = std::array::from_fn(|t| tile[t].0[i]);
                             self.greedy::<6>(&inputs, execution.tiled_head)?
                         };
-                        keep[i] = commit_draft::<6>(&mut seq[i], verified);
-                        accepted += keep[i] - 1;
+                        let (n, matched) = commit_limit(&mut seq[i], verified, budget);
+                        keep[i] = n;
+                        accepted += matched;
                     }
                 }
                 times[3] += timer.elapsed();
+                if N == 1 && seq[0].len() == ids[0].len() + count {
+                    break;
+                }
                 let now = Instant::now();
                 let starts: [usize; N] = std::array::from_fn(|i| pos - width + offsets[i]);
                 for (i, old) in old_ple.into_iter().take(N).enumerate() {
