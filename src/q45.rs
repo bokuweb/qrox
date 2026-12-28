@@ -461,3 +461,207 @@ fn fixed_bias_matches_raw_rows() {
     check::<176, 2>();
     check::<176, 8>();
 }
+
+/// Project sixteen inputs sharing one Expert with one VNNI lane per input.
+pub fn matvec_lanes16<const N: usize, const K: usize, const R: usize>(
+    w: &[u8],
+    x: &[[Input; K]; 16],
+    y: &mut [[f32; R]; 16],
+) -> bool {
+    if !crate::q6::HAS_LANES16
+        || !matches!(K, 2 | 8)
+        || !matches!(N, 144 | 176)
+        || R.checked_mul(K * N) != Some(w.len())
+    {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    {
+        use core::arch::x86_64::*;
+        struct Panel {
+            q: [__m512i; 64],
+            bias: [__m512i; 8],
+            d: __m512,
+        }
+        // Every load below spans a full local array or a checked Q4_K/Q5_K block.
+        unsafe {
+            let panels: [Panel; K] = core::array::from_fn(|k| Panel {
+                q: core::array::from_fn(|j| {
+                    let bytes: [[i8; 4]; 16] =
+                        core::array::from_fn(|i| x[i][k].q.as_chunks::<4>().0[j]);
+                    _mm512_loadu_si512(bytes.as_ptr().cast())
+                }),
+                bias: core::array::from_fn(|j| {
+                    let sums: [i32; 16] = core::array::from_fn(|i| {
+                        i32::from(x[i][k].sums[2 * j]) + i32::from(x[i][k].sums[2 * j + 1])
+                    });
+                    _mm512_loadu_si512(sums.as_ptr().cast())
+                }),
+                d: _mm512_loadu_ps(x.each_ref().map(|a| a[k].d).as_ptr()),
+            });
+            for (r, row) in w.chunks_exact(K * N).enumerate() {
+                let mut acc = _mm512_setzero_ps();
+                for (b, p) in row.as_chunks::<N>().0.iter().zip(&panels) {
+                    let mut sum = _mm512_setzero_si512();
+
+                    let mut bias = _mm512_setzero_si512();
+                    let (s, m) = factors(b);
+                    let hi = if N == 176 {
+                        _mm256_loadu_si256(b.as_ptr().add(16).cast())
+                    } else {
+                        _mm256_setzero_si256()
+                    };
+                    for j in 0..8 {
+                        let plane =
+                            _mm256_loadu_si256(b.as_ptr().add(N - 128 + 32 * (j / 2)).cast());
+                        let lo = if j % 2 == 0 {
+                            plane
+                        } else {
+                            _mm256_srli_epi32::<4>(plane)
+                        };
+                        let mut weights = _mm256_and_si256(lo, _mm256_set1_epi8(15));
+                        if N == 176 {
+                            let bits = _mm256_srlv_epi32(hi, _mm256_set1_epi32(j as i32));
+                            weights = _mm256_or_si256(
+                                weights,
+                                _mm256_slli_epi32::<4>(_mm256_and_si256(bits, _mm256_set1_epi8(1))),
+                            );
+                        }
+                        let words: [i32; 8] = core::mem::transmute(weights);
+                        // Independent chains for the two halves of each 32-value group.
+                        let mut dot = [_mm512_setzero_si512(); 2];
+                        for t in 0..8 {
+                            dot[t % 2] = _mm512_dpbusd_epi32(
+                                dot[t % 2],
+                                _mm512_set1_epi32(words[t]),
+                                p.q[8 * j + t],
+                            );
+                        }
+                        let total = _mm512_add_epi32(dot[0], dot[1]);
+                        sum = _mm512_add_epi32(
+                            sum,
+                            _mm512_mullo_epi32(total, _mm512_set1_epi32(s[j] as i32)),
+                        );
+                        bias = _mm512_add_epi32(
+                            bias,
+                            _mm512_mullo_epi32(p.bias[j], _mm512_set1_epi32(m[j] as i32)),
+                        );
+                    }
+                    let scaled = |d, v| {
+                        _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(d), p.d), _mm512_cvtepi32_ps(v))
+                    };
+                    let prod = _mm512_sub_ps(
+                        scaled(half([b[0], b[1]]), sum),
+                        scaled(half([b[2], b[3]]), bias),
+                    );
+                    acc = _mm512_add_ps(acc, prod);
+                }
+                let values: [f32; 16] = core::mem::transmute(acc);
+                for (dst, v) in y.iter_mut().zip(values) {
+                    dst[r] = v;
+                }
+            }
+        }
+    }
+    let _ = (x, y);
+    true
+}
+
+#[test]
+#[ignore = "Q4_K/Q5_K sixteen-token VNNI vs 6+6+4"]
+fn profile_lanes16() {
+    extern crate std;
+    use std::{vec, vec::Vec};
+    if !crate::q6::HAS_LANES16 {
+        return;
+    }
+    fn bench<const N: usize, const K: usize, const R: usize>() {
+        let mut seed = 873u32;
+        let mut byte = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let mut w = vec![0; N * K * R];
+        for (i, b) in w.chunks_exact_mut(N).enumerate() {
+            b.fill_with(&mut byte);
+            if i < 4 {
+                b[4..16].fill(255);
+                b[16..].fill(if i < 2 { 0 } else { 255 });
+            }
+            b[1] = 48;
+            b[3] = 46;
+        }
+        let x: [[Input; K]; 16] = core::array::from_fn(|i| {
+            core::array::from_fn(|_| {
+                Input::new(
+                    (i + 1) as f32 * 0.003,
+                    match i {
+                        0 => [-128; 256],
+                        1 => [127; 256],
+                        _ => core::array::from_fn(|_| byte() as i8),
+                    },
+                )
+            })
+        });
+        let mut expected = vec![[0.; R]; 16];
+        for (a, dst) in x.iter().zip(&mut expected) {
+            assert!(matvec::<N>(&w, a, dst));
+        }
+        let mut out = vec![[0.; R]; 16];
+        assert!(!matvec_lanes16::<N, K, R>(
+            &w[1..],
+            &x,
+            out.first_chunk_mut::<16>().unwrap()
+        ));
+        let mut times: [Vec<u128>; 2] = Default::default();
+        for round in 0..36 {
+            for mode in [round % 2, 1 - round % 2] {
+                out.fill([f32::NAN; R]);
+                let start = std::time::Instant::now();
+                if mode == 1 {
+                    assert!(matvec_lanes16::<N, K, R>(
+                        &w,
+                        &x,
+                        out.first_chunk_mut::<16>().unwrap()
+                    ));
+                } else {
+                    for i in [0, 6] {
+                        assert!(matvec_shared::<N, K, R, _>(
+                            &w,
+                            x[i..].first_chunk::<6>().unwrap(),
+                            out[i..].first_chunk_mut::<6>().unwrap()
+                        ));
+                    }
+                    assert!(matvec_shared::<N, K, R, _>(
+                        &w,
+                        x[12..].first_chunk::<4>().unwrap(),
+                        out[12..].first_chunk_mut::<4>().unwrap()
+                    ));
+                }
+                let ns = start.elapsed().as_nanos();
+                if round >= 4 {
+                    times[mode].push(ns);
+                }
+                assert!(out
+                    .as_flattened()
+                    .iter()
+                    .zip(expected.as_flattened())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        let med = times.map(|mut v| {
+            v.sort_unstable();
+            (v[15] + v[16]) / 2
+        });
+        std::println!("q45_lanes16 n={N} k={K} r={R} ns_group_lanes={med:?}");
+    }
+    bench::<144, 8, 512>();
+    bench::<176, 8, 512>();
+    bench::<144, 2, 2048>();
+    bench::<176, 2, 2048>();
+}

@@ -267,6 +267,7 @@ thread_local! {
     pub(super) static Q6_CENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q45_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_Q45: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -325,6 +326,22 @@ impl Matrix {
         // Preserve six-wide passes for 9 and 10 inputs so that every
         // remaining pass has at least three inputs.
         let eight = x.len() >= 7 && self.0 != 23 && EXPERT8.get();
+        if q6::HAS_LANES16
+            && x.len() >= 16
+            && matches!(self.0, 12 | 13)
+            && matches!(K, 2 | 8)
+            && Q45_LANES16.get()
+        {
+            while let Some(src) = x[offset..].first_chunk::<16>() {
+                let dst = out[offset..].first_chunk_mut::<16>().unwrap();
+                assert!(if self.0 == 12 {
+                    q45::matvec_lanes16::<144, K, R>(&self.1, src, dst)
+                } else {
+                    q45::matvec_lanes16::<176, K, R>(&self.1, src, dst)
+                });
+                offset += 16;
+            }
+        }
         if self.0 == 14 {
             if q6::HAS_LANES16 && x.len() >= 16 && LANES16.get() && matches!(K, 2 | 8) {
                 while let Some(src) = x[offset..].first_chunk::<16>() {
@@ -1225,6 +1242,7 @@ fn grouped_projections_match_individual_experts() {
                     let centered = Q6_CENTERED.replace(if enabled { 6 } else { 2 });
                     let planes = IQ4_PLANES.replace(enabled);
                     let lanes = LANES16.replace(enabled);
+                    let q45 = Q45_LANES16.replace(enabled);
                     let eight = EXPERT8.replace(enabled);
                     let old = SHARE_Q45.replace(true);
                     let iq = SHARE_IQ4.replace(true);
@@ -1232,6 +1250,7 @@ fn grouped_projections_match_individual_experts() {
                     Q6_CENTERED.set(centered);
                     IQ4_PLANES.set(planes);
                     LANES16.set(lanes);
+                    Q45_LANES16.set(q45);
                     EXPERT8.set(eight);
                     SHARE_Q45.set(old);
                     SHARE_IQ4.set(iq);
@@ -1910,9 +1929,9 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
         SHARE_Q45.set(true);
         SHARE_IQ4.set(true);
     });
-    let mut times: [Vec<u128>; 4] = Default::default();
-    let mut visits = [0usize; 4];
-    for round in 0..16 {
+    let mut times: [Vec<u128>; 5] = Default::default();
+    let mut visits = [0usize; 5];
+    for round in 0..20 {
         let base = crate::gdn::sample(300 + round);
         let rows: Vec<_> = (0..120)
             .map(|i| {
@@ -1926,10 +1945,13 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
         let x: [_; 120] = std::array::from_fn(|i| &rows[i]);
         let top = pool.install(|| layer.choose(x));
         let mut expected = None;
-        for shift in 0..4 {
-            let mode = (round + shift) % 4;
-            let width = [6, 30, 120, 120][mode];
-            pool.broadcast(|_| LANES16.set(mode == 3));
+        for shift in 0..5 {
+            let mode = (round + shift) % 5;
+            let width = [6, 30, 120, 120, 120][mode];
+            pool.broadcast(|_| {
+                LANES16.set(mode >= 3);
+                Q45_LANES16.set(mode == 4);
+            });
             let start = Instant::now();
             let out = pool.install(|| match width {
                 6 => x
@@ -1957,7 +1979,7 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
             } else {
                 expected = Some(bits);
             }
-            if round >= 4 {
+            if round >= 5 {
                 times[mode].push(us);
                 for group in top.chunks_exact(width) {
                     let mut used = [false; 256];
@@ -1971,12 +1993,12 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
     }
     let us = times.map(|mut t| {
         t.sort_unstable();
-        (t[5] + t[6]) / 2
+        t[7]
     });
     println!(
-        "prefill_width source={source} kinds={:?} mean_groups={:?} lanes16_supported={} us_6_30_120_lanes16={us:?}",
+        "prefill_width source={source} kinds={:?} mean_groups={:?} lanes16_supported={} us_6_30_120_q6_q645={us:?}",
         layer.experts[0].each_ref().map(|m| m.0),
-        visits.map(|n| n as f32 / 12.),
+        visits.map(|n| n as f32 / 15.),
         q6::HAS_LANES16
     );
 }
