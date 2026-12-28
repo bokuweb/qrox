@@ -2708,6 +2708,15 @@ fn profile_direct_checkpoint() {
         synthetic_projection_layer(513)
     };
     fn run<const N: usize>(layer: &Layer, real: bool, tuned: bool, tiles: usize) {
+        compare::<N>(layer, real, tuned, tiles, None);
+    }
+    fn compare<const N: usize>(
+        layer: &Layer,
+        real: bool,
+        tuned: bool,
+        tiles: usize,
+        transpose: Option<bool>,
+    ) {
         assert!(tiles == 1 || N == 1);
         let mut live: [Vec<[Cache; N]>; 2] = std::array::from_fn(|_| {
             vec![std::array::from_fn(|_| Cache {
@@ -2727,13 +2736,29 @@ fn profile_direct_checkpoint() {
                 let m = (rep + j) % 2;
                 let mut results = Vec::with_capacity(xs.len());
                 let start = Instant::now();
-                checkpoint(&mut live[m], &mut saved[m], m == 1);
+                let direct = transpose.unwrap_or(m == 1);
+                checkpoint(&mut live[m], &mut saved[m], direct);
                 for c in &mut live[m][0] {
                     c.recording = true;
-                    assert_eq!(c.previous.is_empty(), m == 0);
+                    c.temporal = tuned || (transpose.is_some() && m == 1);
+                    assert_eq!(c.previous.is_empty(), !direct);
                 }
-                for input in &xs {
-                    results.push(layer.batch6(&mut live[m][0], input));
+                if transpose.is_some() && m == 1 {
+                    for i in 0..6 {
+                        let input = std::array::from_fn(|t| xs[t][i]);
+                        results
+                            .push(layer.batch6(std::slice::from_mut(&mut live[m][0][i]), &input));
+                    }
+                    for i in 1..6 {
+                        let (a, b) = results.split_at_mut(i);
+                        for j in 0..i {
+                            std::mem::swap(&mut a[j][i], &mut b[0][j]);
+                        }
+                    }
+                } else {
+                    for input in &xs {
+                        results.push(layer.batch6(&mut live[m][0], input));
+                    }
                 }
                 for i in 0..N {
                     layer.commit(
@@ -2776,7 +2801,7 @@ fn profile_direct_checkpoint() {
             (t[8] + t[9]) as f64 / 2.
         });
         println!(
-            "direct_real={real} tuned={tuned} n={N} tiles={tiles} layer_us={old} direct_us={new} speedup={:.3}",
+            "direct_real={real} tuned={tuned} n={N} tiles={tiles} layer_us={old} direct_us={new} speedup={:.3} transpose={transpose:?}",
             old / new
         );
     }
@@ -2799,6 +2824,9 @@ fn profile_direct_checkpoint() {
     pool.install(|| {
         run::<1>(&layer, file.is_some(), true, 1);
         run::<6>(&layer, file.is_some(), true, 1);
+        for direct in [false, true] {
+            compare::<6>(&layer, file.is_some(), true, 1, Some(direct));
+        }
         for tiles in [2, 5, 6] {
             run::<1>(&layer, file.is_some(), true, tiles);
         }
