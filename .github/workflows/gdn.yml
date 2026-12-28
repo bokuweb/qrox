@@ -26,4 +26,4 @@ jobs:
           RUSTFLAGS: -C target-cpu=native
         run: |
           cargo test --release --locked --lib six_matches_independent_columns
-          cargo test --release --locked --bin qrox -- pair_rows_match profile_row_pairs profile_row_workers profile_gdn16 profile_temporal_locality profile_temporal_layers profile_bias6 fused_convolution_and_packing router_rows_preserve profile_router_tiles --include-ignored --test-threads=1 --nocapture
+          cargo test --release --locked --bin qrox -- pair_rows_match profile_row_pairs profile_row_workers profile_gdn16 profile_recovery profile_temporal_locality profile_temporal_layers profile_bias6 fused_convolution_and_packing router_rows_preserve profile_router_tiles --include-ignored --test-threads=1 --nocapture

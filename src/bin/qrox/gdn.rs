@@ -273,7 +273,7 @@ fn reduce(mut a: [f32; 16]) -> f32 {
 }
 
 #[inline(always)]
-fn fused(row: &mut [f32; D], q: &[f32; D], k: &[f32; D], decay: f32, val: f32, beta: f32) -> f32 {
+fn predict_delta(row: &mut [f32; D], k: &[f32; D], decay: f32, val: f32, beta: f32) -> f32 {
     let mut acc = [0.; 16];
     for i in (0..D).step_by(16) {
         for j in 0..16 {
@@ -281,8 +281,13 @@ fn fused(row: &mut [f32; D], q: &[f32; D], k: &[f32; D], decay: f32, val: f32, b
             acc[j] = row[i + j].mul_add(k[i + j], acc[j]);
         }
     }
-    let delta = (val - reduce(acc)) * beta;
-    acc.fill(0.);
+    (val - reduce(acc)) * beta
+}
+
+#[inline(always)]
+fn fused(row: &mut [f32; D], q: &[f32; D], k: &[f32; D], decay: f32, val: f32, beta: f32) -> f32 {
+    let delta = predict_delta(row, k, decay, val, beta);
+    let mut acc = [0.; 16];
     for i in (0..D).step_by(16) {
         for j in 0..16 {
             row[i + j] = k[i + j].mul_add(delta, row[i + j]);
@@ -965,6 +970,68 @@ impl Layer {
         if keep == 6 {
             return;
         }
+        self.recover(&mut before, &bas, &qkv, keep);
+        *cache = before;
+    }
+
+    // Verification already consumed the readout. Only convolution history
+    // and the recurrent matrix survive rejection. Keep each state row hot
+    // through the accepted prefix, without materializing Q, Z or readouts.
+    #[cfg(feature = "runtime")]
+    fn recover(&self, before: &mut Cache, bas: &[[f32; 6]; 64], qkv: &[[f32; 6]], keep: usize) {
+        assert!((1..=5).contains(&keep));
+        before.history.past.resize(8192, [0.; 3]);
+        let (qh, rest) = before.history.past.split_at_mut(2048);
+        for (history, projected) in qh.iter_mut().zip(qkv) {
+            if keep >= 3 {
+                history.copy_from_slice(&projected[keep - 3..keep]);
+            } else {
+                history.copy_within(keep.., 0);
+                history[3 - keep..].copy_from_slice(&projected[..keep]);
+            }
+        }
+        let (kh, vh) = rest.split_at_mut(2048);
+        for pair in 0..16 {
+            let mut keys = [[0.; D]; 5];
+            let offset = pair * D;
+            for (t, key) in keys[..keep].iter_mut().enumerate() {
+                *key = std::array::from_fn(|j| qkv[2048 + offset + j][t]);
+                self.channel(16 + pair, key, &mut kh[offset..][..D]);
+            }
+            for head in [pair, pair + 16] {
+                let offset = head * D;
+                let mut values = [[0.; D]; 5];
+                let mut decay = [0.; 5];
+                let mut beta = [0.; 5];
+                for (t, v) in values[..keep].iter_mut().enumerate() {
+                    *v = std::array::from_fn(|j| qkv[4096 + offset + j][t]);
+                    self.channel(32 + head, v, &mut vh[offset..][..D]);
+                    let a = bas[head + H][t] + self.bias[head];
+                    decay[t] = ((a.max(0.) + (-a.abs()).exp().ln_1p()) * self.a[head]).exp();
+                    beta[t] = sigmoid(bas[head][t]);
+                }
+                let rows = &mut before.state.0[offset * D..][..D * D];
+                for (j, row) in rows.as_chunks_mut::<D>().0.iter_mut().enumerate() {
+                    for t in 0..keep {
+                        let k = &keys[t];
+                        let delta = predict_delta(row, k, decay[t], values[t][j], beta[t]);
+                        for (x, &a) in row.iter_mut().zip(k) {
+                            *x = a.mul_add(delta, *x);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "runtime"))]
+    fn recover_reference(
+        &self,
+        before: &mut Cache,
+        bas: &[[f32; 6]; 64],
+        qkv: &[[f32; 6]],
+        keep: usize,
+    ) {
         let serial = before.history.serial;
         before.history.serial = true;
         for i in 0..keep {
@@ -976,7 +1043,6 @@ impl Layer {
             before.state.update::<true, false>(&input);
         }
         before.history.serial = serial;
-        *cache = before;
     }
 
     // One cache means six successive positions in the same sequence.
@@ -2061,4 +2127,63 @@ fn profile_layers(bias: bool) {
         "temporal_real={} layers=3 separate_head_keep_prefetch_us={med:?}",
         file.is_some()
     );
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "compare recovery of 30 speculative GDN layers"]
+fn profile_recovery() {
+    use rayon::prelude::*;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    let layers: Vec<_> = (0..30).map(|_| synthetic_layer()).collect();
+    let projections: Vec<_> = (0..30)
+        .map(|i| {
+            let data: Vec<_> = (0..36).flat_map(|j| sample(i * 36 + j)).collect();
+            let bas: [[f32; 6]; 64] =
+                std::array::from_fn(|j| std::array::from_fn(|t| sample(i * 6 + t)[j]));
+            (bas, data.as_chunks::<6>().0.to_vec())
+        })
+        .collect();
+    let mut caches = [vec![Cache::default(); 30], vec![Cache::default(); 30]];
+    for keep in 1..=5 {
+        let mut times = [Vec::new(), Vec::new()];
+        for rep in 0..22 {
+            for j in 0..2 {
+                let mode = (rep + j) % 2;
+                let us = pool.install(|| {
+                    let start = Instant::now();
+                    caches[mode].par_iter_mut().enumerate().for_each(|(i, c)| {
+                        let (bas, x) = &projections[i];
+                        if mode == 0 {
+                            layers[i].recover_reference(c, bas, x, keep)
+                        } else {
+                            layers[i].recover(c, bas, x, keep)
+                        }
+                    });
+                    start.elapsed().as_micros()
+                });
+                if rep >= 2 {
+                    times[mode].push(us);
+                }
+            }
+        }
+        for (a, b) in caches[0].iter().zip(&caches[1]) {
+            assert!(a
+                .state
+                .0
+                .iter()
+                .zip(&b.state.0)
+                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+            assert_eq!(a.history.past, b.history.past);
+        }
+        let med = times.map(|mut v| {
+            v.sort_unstable();
+            (v[9] + v[10]) / 2
+        });
+        println!("recover_keep={keep} layers=30 threads=4 reference_state_only_us={med:?}");
+    }
 }
