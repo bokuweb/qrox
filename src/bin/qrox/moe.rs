@@ -951,7 +951,7 @@ pub struct Layer {
     #[cfg(all(unix, feature = "runtime"))]
     pub prefetch: bool,
     router: Router,
-    shared: super::shared::Shared,
+    pub(super) shared: super::shared::Shared,
     experts: Vec<[Matrix; 3]>,
 }
 impl Layer {
@@ -2734,34 +2734,7 @@ fn profile_full_ffn() {
         if iqfold && kind != 23 {
             continue;
         }
-        let router = (0..256)
-            .flat_map(|i| {
-                crate::gdn::sample(500 + i).map(|v| expand(((v * 0.01).to_bits() >> 16) as u16))
-            })
-            .collect();
-        let layer = Layer {
-            parallel_router: false,
-            tiled_router: false,
-            split_experts: false,
-            wide_q45: false,
-            chunk_groups: false,
-            spread_groups: false,
-            #[cfg(unix)]
-            prefetch: false,
-            router: Router::Full(router),
-            shared: super::shared::synthetic_shared(),
-            experts: (0..256)
-                .map(|i| {
-                    fixture(
-                        kind,
-                        size,
-                        if kind == 23 { (13, 176) } else { (14, 210) },
-                        i + 7,
-                    )
-                    .1
-                })
-                .collect(),
-        };
+        let layer = synthetic_ffn(kind, size);
         let pack = std::env::var_os("QROX_PROFILE_PACK").is_some();
         if std::env::var_os("QROX_PROFILE_WIDTH").is_none()
             && (pack || kind != 14 || q6::HAS_CENTERED)
@@ -2958,4 +2931,104 @@ fn profile_prompt_tail() {
         });
         eprintln!("tail={n} old_us={old:.1} new_us={new:.1} visits={visits:?}");
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn synthetic_ffn(kind: u32, size: usize) -> Layer {
+    let router = (0..256)
+        .flat_map(|i| {
+            crate::gdn::sample(500 + i).map(|v| expand(((v * 0.01).to_bits() >> 16) as u16))
+        })
+        .collect();
+    Layer {
+        parallel_router: false,
+        tiled_router: false,
+        split_experts: false,
+        wide_q45: false,
+        chunk_groups: false,
+        spread_groups: false,
+        #[cfg(unix)]
+        prefetch: false,
+        router: Router::Full(router),
+        shared: super::shared::synthetic_shared(),
+        experts: (0..256)
+            .map(|i| {
+                fixture(
+                    kind,
+                    size,
+                    if kind == 23 { (13, 176) } else { (14, 210) },
+                    i + 7,
+                )
+                .1
+            })
+            .collect(),
+    }
+}
+
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+#[ignore]
+fn profile_shared_panels_ffn() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.broadcast(|_| {
+        crate::parallel::PACK_MIN_ROWS.set(0);
+        crate::parallel::vnni::ZMM.set(true);
+        crate::shared::SIMD_QUANT.set(true);
+        Q6_BLOCKS4.set(true);
+        Q6_FUSED.set(true);
+        Q6_FOLD.set(true);
+    });
+    pool.install(|| {
+        let mut layer = synthetic_ffn(14, 210);
+        layer.shared.configure_panels(true, false);
+        for n in [1, 6] {
+            let mut times = [vec![], vec![]];
+            for t in 0..36 {
+                let xs: [_; 6] = std::array::from_fn(|i| crate::gdn::sample(6 * t + i));
+                let mut reference = None;
+                for mode in [t % 2, 1 - t % 2] {
+                    layer.shared.configure_panels(mode == 1, false);
+                    let start = std::time::Instant::now();
+                    let y = if n == 1 {
+                        vec![layer.step(&xs[0])]
+                    } else {
+                        layer.grouped(xs.each_ref())
+                    };
+                    let dt = start.elapsed().as_nanos();
+                    let bits: Vec<_> = y
+                        .as_flattened()
+                        .iter()
+                        .map(|x| {
+                            assert!(x.is_finite());
+                            x.to_bits()
+                        })
+                        .collect();
+                    if let Some(other) = reference.take() {
+                        assert!(bits == other);
+                    } else {
+                        reference = Some(bits);
+                    }
+                    if t >= 4 {
+                        times[mode].push(dt);
+                    }
+                }
+            }
+            let [raw, packed] = times.map(|mut v| {
+                v.sort_unstable();
+                (v[15] + v[16]) / 2
+            });
+            eprintln!("shared_panel_ffn n={n} raw_ns={raw} panel_ns={packed}");
+        }
+    });
 }

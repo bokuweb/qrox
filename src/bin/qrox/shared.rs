@@ -113,12 +113,57 @@ fn scalar_quant(x: &[f32; 32]) -> Block {
     }
 }
 pub struct Shared {
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    panels: (super::panel::Projection<64>, super::panel::Projection<16>),
     gate: Vec<Block>,
     up: Vec<Block>,
     down: Vec<Block>,
     router: Vec<f32>,
 }
 impl Shared {
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    pub(super) fn configure_panels(&mut self, enabled: bool, release: bool) -> (usize, usize) {
+        let bytes = self.panels.0.configure_pair(enabled, &self.gate, &self.up)
+            + self.panels.1.configure(enabled, &self.down);
+        let mut released = 0;
+        if enabled && release {
+            for w in [&mut self.gate, &mut self.up, &mut self.down] {
+                released += std::mem::size_of_val(w.as_slice());
+                *w = Vec::new();
+            }
+        }
+        (bytes, released)
+    }
+    fn packed(&self) -> bool {
+        #[cfg(all(
+            feature = "runtime",
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        {
+            return self.panels.0.enabled;
+        }
+        #[allow(unreachable_code)]
+        false
+    }
+
     pub fn load(idx: &Index, r: &mut (impl Read + Seek), layer: u32) -> io::Result<Self> {
         let name = |part: &str| format!("blk.{layer}.ffn_{part}_shexp.weight");
         let (_, raw) = idx.load(r, &name("gate_inp"), None, [2048, 1, 1, 1])?;
@@ -138,6 +183,15 @@ impl Shared {
         };
         Ok(Self {
             router,
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            panels: Default::default(),
             gate: read("gate", 2048, 512)?,
             up: read("up", 2048, 512)?,
             down: read("down", 512, 2048)?,
@@ -154,11 +208,25 @@ impl Shared {
             .iter()
             .flat_map(|row| row.as_chunks::<32>().0.iter().map(quant))
             .collect::<Vec<_>>();
-        let (mut a, mut b) = ([[0.; 6]; 512], [[0.; 6]; 512]);
-        rayon::join(
-            || assert!(matvec6(&self.gate, &input, &mut a)),
-            || assert!(matvec6(&self.up, &input, &mut b)),
-        );
+        let mut ab = [[0.; 6]; 1024];
+        if self.packed() {
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            self.panels.0.project6::<2>(&input, &mut ab);
+        } else {
+            let (a, b) = ab.split_at_mut(512);
+            rayon::join(
+                || assert!(matvec6(&self.gate, &input, a)),
+                || assert!(matvec6(&self.up, &input, b)),
+            );
+        }
+        let (a, b) = ab.split_at(512);
         let mut h = Vec::with_capacity(6 * 16);
         for i in 0..6 {
             let y: [f32; 512] = std::array::from_fn(|j| {
@@ -168,7 +236,19 @@ impl Shared {
             h.extend(y.as_chunks::<32>().0.iter().map(quant));
         }
         let mut y = vec![[0.; 6]; 2048];
-        assert!(matvec6(&self.down, &h, &mut y));
+        if self.packed() {
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            self.panels.1.project6::<2>(&h, &mut y);
+        } else {
+            assert!(matvec6(&self.down, &h, &mut y));
+        }
         for row in &mut y {
             for i in 0..6 {
                 row[i] *= p[i];
@@ -189,7 +269,7 @@ impl Shared {
             let mut b = [0.; 64];
             assert!(kernel(&self.gate[range.clone()], input, &mut a));
             assert!(kernel(&self.up[range], input, &mut b));
-            for (g, u) in a.iter_mut().zip(b) {
+            for (g, u) in a.iter_mut().zip(b.iter().copied()) {
                 *g = *g / (1. + (-*g).exp()) * u;
             }
             for (d, v) in dst.iter_mut().zip(a.as_chunks::<32>().0) {
@@ -215,17 +295,44 @@ impl Shared {
         let p = 1. / (1. + (-p).exp());
         let input: [Block; 64] = std::array::from_fn(|i| quant(&x.as_chunks::<32>().0[i]));
         #[cfg(feature = "runtime")]
-        if SHARED_ROWS.get() && crate::parallel::active() {
+        if !self.packed() && SHARED_ROWS.get() && crate::parallel::active() {
             return self.add_rows(&input, p, out);
         }
-        let (mut a, mut b, mut y) = ([0.; 512], [0.; 512], [0.; 2048]);
-        assert!(matvec(&self.gate, &input, &mut a));
-        assert!(matvec(&self.up, &input, &mut b));
-        for (g, u) in a.iter_mut().zip(b) {
+        let mut ab = [0.; 1024];
+        let mut y = [0.; 2048];
+        if self.packed() {
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            self.panels.0.project(&input, &mut ab);
+        } else {
+            let (a, b) = ab.split_at_mut(512);
+            assert!(matvec(&self.gate, &input, a));
+            assert!(matvec(&self.up, &input, b));
+        }
+        let (a, b) = ab.split_at_mut(512);
+        for (g, u) in a.iter_mut().zip(b.iter().copied()) {
             *g = *g / (1. + (-*g).exp()) * u;
         }
         let h: [Block; 16] = std::array::from_fn(|i| quant(&a.as_chunks::<32>().0[i]));
-        assert!(matvec(&self.down, &h, &mut y));
+        if self.packed() {
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            self.panels.1.project(&h, &mut y);
+        } else {
+            assert!(matvec(&self.down, &h, &mut y));
+        }
         for (o, v) in out.iter_mut().zip(y) {
             *o += p * v;
         }
@@ -256,6 +363,15 @@ pub(super) fn synthetic_shared() -> Shared {
             .collect()
     };
     Shared {
+        #[cfg(all(
+            feature = "runtime",
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        panels: Default::default(),
         gate: weights(1),
         up: weights(11),
         down: weights(5),
@@ -364,4 +480,69 @@ fn profile_even_block() {
             start.elapsed().as_nanos() as f64 / 1_024_000.
         );
     }
+}
+
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+#[ignore]
+fn profile_shared_panels() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.broadcast(|_| {
+        crate::parallel::PACK_MIN_ROWS.set(0);
+        crate::parallel::vnni::ZMM.set(true);
+    });
+    pool.install(|| {
+        let mut w = synthetic_shared();
+        let xs: [_; 6] = std::array::from_fn(super::gdn::sample);
+        let run = |w: &Shared, n| {
+            let start = std::time::Instant::now();
+            let mut y = [0.; 2048];
+            if n == 1 {
+                w.add(&xs[0], &mut y);
+                (start.elapsed().as_nanos(), y.to_vec())
+            } else {
+                let rows = w.project6(xs.each_ref());
+                (start.elapsed().as_nanos(), rows.into_flattened())
+            }
+        };
+        let reference = [run(&w, 1).1, run(&w, 6).1];
+        let (bytes, _) = w.configure_panels(true, false);
+        for (i, n) in [1, 6].into_iter().enumerate() {
+            let mut times = [vec![], vec![]];
+            for t in 0..84 {
+                for mode in [t % 2, 1 - t % 2] {
+                    w.configure_panels(mode == 1, false);
+                    let (dt, y) = run(&w, n);
+                    assert_eq!(y.len(), reference[i].len());
+                    assert!(y
+                        .iter()
+                        .zip(&reference[i])
+                        .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                    if t >= 4 {
+                        times[mode].push(dt);
+                    }
+                }
+            }
+            let [raw, packed] = times.map(|mut v| {
+                v.sort_unstable();
+                (v[39] + v[40]) / 2
+            });
+            eprintln!("shared_panel n={n} bytes={bytes} raw_ns={raw} panel_ns={packed}");
+        }
+        assert_eq!(w.configure_panels(true, true), (0, 3 * 512 * 64 * 34));
+        for (i, n) in [1, 6].into_iter().enumerate() {
+            assert_eq!(run(&w, n).1, reference[i]);
+        }
+    });
 }

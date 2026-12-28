@@ -1,4 +1,4 @@
-//! Q8_0 projections shared by GDN and QSA.
+//! Q8_0 projections shared by GDN, QSA and shared experts.
 #[derive(Default)]
 pub(super) struct Projection<const B: usize> {
     pub(super) enabled: bool,
@@ -7,14 +7,24 @@ pub(super) struct Projection<const B: usize> {
 
 impl<const B: usize> Projection<B> {
     pub(super) fn configure(&mut self, enabled: bool, blocks: &[qrox::q8::Block]) -> usize {
+        self.configure_pair(enabled, blocks, &[])
+    }
+    pub(super) fn configure_pair(
+        &mut self,
+        enabled: bool,
+        blocks: &[qrox::q8::Block],
+        second: &[qrox::q8::Block],
+    ) -> usize {
         use rayon::prelude::*;
         self.enabled = enabled;
         if !enabled || !self.panels.is_empty() {
             return 0;
         }
         assert_eq!(blocks.len() % (16 * B), 0);
+        assert_eq!(second.len() % (16 * B), 0);
         self.panels = blocks
             .par_chunks_exact(16 * B)
+            .chain(second.par_chunks_exact(16 * B))
             .map(qrox::q8::Panel16::pack)
             .collect();
         std::mem::size_of_val(self.panels.as_slice())
