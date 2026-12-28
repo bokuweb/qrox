@@ -540,6 +540,7 @@ pub fn run(
     let q45_two_flags = flags("QROX_Q45_TWO", "0")?;
     let column_flags = flags("QROX_Q45_COLUMNS", "0")?;
     let q45_lanes16 = flags("QROX_Q45_LANES16", "0")?;
+    let iq4_lanes16 = flags("QROX_IQ4_LANES16", "0")?;
     let lanes16 = flags("QROX_Q6_LANES16", "0")?;
     let panel_flags = flags("QROX_EXPERT_PANELS", "0")?;
     let iq8_flags = flags("QROX_IQ4_8", "0")?;
@@ -942,7 +943,9 @@ pub fn run(
         let lanes = lanes16[round % lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
         let q45_lanes =
             q45_lanes16[round % q45_lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
-        println!("q6_lanes16={lanes} q45_lanes16={q45_lanes}");
+        let iq4_lanes =
+            iq4_lanes16[round % iq4_lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
+        println!("q6_lanes16={lanes} q45_lanes16={q45_lanes} iq4_lanes16={iq4_lanes}");
         let panels = panel_flags[round % panel_flags.len()] && !chunk_groups;
         let iq8 = iq4 && !chunk_groups && iq8_flags[round % iq8_flags.len()];
         let eight = expert8[round % expert8.len()] && !chunk_groups;
@@ -978,6 +981,7 @@ pub fn run(
             });
             crate::moe::Q45_COLUMNS.set(q45_columns);
             crate::moe::Q45_LANES16.set(q45_lanes);
+            crate::moe::IQ4_LANES16.set(iq4_lanes);
             crate::moe::ROW_CACHE.set(panels);
             crate::moe::SIX_QUEUE.set(six_queue);
             crate::moe::EXPERT_QUEUE.set(queue);

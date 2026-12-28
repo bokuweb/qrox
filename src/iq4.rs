@@ -613,3 +613,134 @@ fn folded_planes_preserve_scores() {
     check::<8, 8>();
     check::<8, 2>();
 }
+
+/// Process 16 positions per row without horizontal reductions. Each input
+/// panel is transposed once, then reused across all output rows.
+pub fn matvec_lanes16<const K: usize, const R: usize>(
+    w: &[u8],
+    x: &[[Input; K]; 16],
+    y: &mut [[f32; R]; 16],
+) -> bool {
+    if !crate::q6::HAS_LANES16 || !matches!(K, 2 | 8) || R.checked_mul(K * 136) != Some(w.len()) {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    {
+        use core::arch::x86_64::*;
+        struct Panel {
+            q: [__m512i; 64],
+            bias: [__m512i; 8],
+            d: __m512,
+        }
+        // Loads span initialized arrays or 16 bytes of a checked IQ4_XS block.
+        unsafe {
+            let zero = _mm512_setzero_si512();
+            let lut = _mm_loadu_si128(LUT.map(|v| (v as u8) ^ 128).as_ptr().cast());
+            let panels: [Panel; K] = core::array::from_fn(|k| {
+                let q = core::array::from_fn(|j| {
+                    let bytes: [[i8; 4]; 16] =
+                        core::array::from_fn(|i| x[i][k].q.as_chunks::<4>().0[j]);
+                    _mm512_loadu_si512(bytes.as_ptr().cast())
+                });
+                // Unsigned VNNI weights are shifted by 128.
+                let bias = core::array::from_fn(|g| {
+                    let mut fix = zero;
+                    for t in 0..8 {
+                        fix = _mm512_dpbusd_epi32(fix, _mm512_set1_epi8(-128), q[g * 8 + t]);
+                    }
+                    _mm512_sub_epi32(zero, fix)
+                });
+                let d = _mm512_loadu_ps(x.each_ref().map(|a| a[k].d).as_ptr());
+                Panel { q, bias, d }
+            });
+            for (r, row) in w.chunks_exact(K * 136).enumerate() {
+                let mut acc = _mm512_setzero_ps();
+                for (b, p) in row.as_chunks::<136>().0.iter().zip(&panels) {
+                    let mut sum = zero;
+                    for g in 0..8 {
+                        let indices = _mm_loadu_si128(b.as_ptr().add(8 + 16 * g).cast());
+                        let decode = |v| -> [i32; 4] {
+                            core::mem::transmute(_mm_shuffle_epi8(
+                                lut,
+                                _mm_and_si128(v, _mm_set1_epi8(15)),
+                            ))
+                        };
+                        let lo = decode(indices);
+                        let hi = decode(_mm_srli_epi16::<4>(indices));
+                        let mut a = p.bias[g];
+                        let mut c = zero;
+                        for t in 0..4 {
+                            a = _mm512_dpbusd_epi32(a, _mm512_set1_epi32(lo[t]), p.q[g * 8 + t]);
+                            c = _mm512_dpbusd_epi32(
+                                c,
+                                _mm512_set1_epi32(hi[t]),
+                                p.q[g * 8 + 4 + t],
+                            );
+                        }
+                        sum = _mm512_add_epi32(
+                            sum,
+                            _mm512_mullo_epi32(
+                                _mm512_add_epi32(a, c),
+                                _mm512_set1_epi32(scale(b, g)),
+                            ),
+                        );
+                    }
+                    let d = _mm512_set1_ps(crate::q45::half([b[0], b[1]]));
+                    acc = _mm512_add_ps(
+                        acc,
+                        _mm512_mul_ps(_mm512_mul_ps(d, p.d), _mm512_cvtepi32_ps(sum)),
+                    );
+                }
+                let values: [f32; 16] = core::mem::transmute(acc);
+                for (dst, v) in y.iter_mut().zip(values) {
+                    dst[r] = v;
+                }
+            }
+        }
+    }
+    let _ = (x, y);
+    true
+}
+
+#[test]
+fn lanes16_matches_individual_rows() {
+    fn check<const K: usize>() {
+        let mut weights = [0u8; 136 * 8 * 7];
+        let w = &mut weights[..136 * K * 7];
+        for (i, b) in w.chunks_exact_mut(136).enumerate() {
+            for (j, v) in b.iter_mut().enumerate() {
+                *v = (j * 23 + i * 109 + i * j) as u8;
+            }
+            b[1] = 0x34 + (i % 8) as u8;
+        }
+        let x: [[Input; K]; 16] = core::array::from_fn(|i| {
+            core::array::from_fn(|k| {
+                Input::new(
+                    (k + i * 9 + 1) as f32 / 13.,
+                    core::array::from_fn(|j| match i {
+                        0 => -128,
+                        1 => 127,
+                        _ => (j * 43 + i * 17 + k * 29) as i8,
+                    }),
+                )
+            })
+        });
+        let mut out = [[f32::NAN; 7]; 16];
+        assert!(!matvec_lanes16(&w[1..], &x, &mut out));
+        assert_eq!(matvec_lanes16(w, &x, &mut out), crate::q6::HAS_LANES16);
+        if crate::q6::HAS_LANES16 {
+            for (a, b) in x.iter().zip(out) {
+                let mut expected = [0.; 7];
+                assert!(matvec(w, a, &mut expected));
+                assert_eq!(expected.map(f32::to_bits), b.map(f32::to_bits));
+            }
+        }
+    }
+    check::<2>();
+    check::<8>();
+}

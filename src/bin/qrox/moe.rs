@@ -449,6 +449,7 @@ thread_local! {
     pub(super) static Q45_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q45_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static IQ4_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -598,13 +599,15 @@ impl Matrix {
             };
         if q6::HAS_LANES16
             && x.len() >= 16
-            && matches!(self.0, 12 | 13)
             && matches!(K, 2 | 8)
-            && Q45_LANES16.get()
+            && ((matches!(self.0, 12 | 13) && Q45_LANES16.get())
+                || (self.0 == 23 && IQ4_LANES16.get()))
         {
             while let Some(src) = x[offset..].first_chunk::<16>() {
                 let dst = out[offset..].first_chunk_mut::<16>().unwrap();
-                assert!(if self.0 == 12 {
+                assert!(if self.0 == 23 {
+                    qrox::iq4::matvec_lanes16(weights, src, dst)
+                } else if self.0 == 12 {
                     q45::matvec_lanes16::<144, K, R>(weights, src, dst)
                 } else {
                     q45::matvec_lanes16::<176, K, R>(weights, src, dst)
@@ -930,6 +933,7 @@ fn expert_cuts_preserve_six_way_passes() {
 fn group_alignment(kinds: [u32; 3], eight: bool, q6: bool, q45: bool) -> usize {
     let iq8 = IQ4_8.get();
     let widths = kinds.map(|k| match k {
+        23 if IQ4_LANES16.get() => 16,
         23 if iq8 => 8,
         14 if q6 => 16,
         12 | 13 if q45 => 16,
@@ -961,6 +965,9 @@ fn mixed_projection_alignment() {
     assert_eq!(group_alignment([23, 23, 13], true, false, false), 8);
     assert_eq!(group_alignment([23, 23, 14], true, true, false), 16);
     IQ4_8.set(old);
+    let prev = IQ4_LANES16.replace(true);
+    assert_eq!(group_alignment([23, 23, 13], true, false, true), 16);
+    IQ4_LANES16.set(prev);
     assert_eq!(group_alignment([12, 13, 14], true, false, false), 8);
     assert_eq!(group_alignment([12, 13, 14], false, false, false), 6);
 }
@@ -1911,6 +1918,7 @@ fn grouped_projections_match_individual_experts() {
                     let fold = Q45_FOLD.replace(enabled);
                     let columns = Q45_COLUMNS.replace(columns_enabled);
                     let q45 = Q45_LANES16.replace(enabled);
+                    let iq16 = IQ4_LANES16.replace(enabled);
                     let panels = ROW_CACHE.replace(matches!(n, 7 | 13 | 17 | 36));
                     let iq8 = IQ4_8.replace(enabled);
                     let eight = EXPERT8.replace(enabled);
@@ -1923,6 +1931,7 @@ fn grouped_projections_match_individual_experts() {
                     Q45_FOLD.set(fold);
                     Q45_COLUMNS.set(columns);
                     Q45_LANES16.set(q45);
+                    IQ4_LANES16.set(iq16);
                     ROW_CACHE.set(panels);
                     EXPERT8.set(eight);
                     IQ4_8.set(iq8);
@@ -3199,6 +3208,8 @@ fn measure_ledger(iq8: bool) {
         (r, idx)
     });
     let pack = iq8 && std::env::var("QROX_PROFILE_PACK").as_deref() == Ok("1");
+    let lanes = iq8 && std::env::var("QROX_PROFILE_IQ16").as_deref() == Ok("1");
+    assert!(!lanes || q6::HAS_LANES16);
     assert!(iq8 || real.is_some());
     let mut real = real;
     let pool = rayon::ThreadPoolBuilder::new()
@@ -3241,8 +3252,11 @@ fn measure_ledger(iq8: bool) {
                     SHARE_Q45.set(true);
                     SHARE_IQ4.set(true);
                     EXPERT8.set(true);
-                    BALANCE_EXPERTS.set(!pack && mode & 1 != 0);
-                    IQ4_PACK.set(pack && mode & 1 != 0);
+                    BALANCE_EXPERTS.set(!lanes && !pack && mode & 1 != 0);
+                    IQ4_PACK.set(lanes || (pack && mode & 1 != 0));
+                    IQ4_LANES16.set(lanes && mode & 1 != 0);
+                    Q45_LANES16.set(lanes);
+                    LANES16.set(lanes);
                     EXPERT_QUEUE.set(iq8 || mode & 2 != 0);
                     IQ4_8.set(iq8 && mode & 2 != 0);
                     IQ4_PLANES.set(iq8 && qrox::iq4::HAS_PLANES);
@@ -3272,7 +3286,9 @@ fn measure_ledger(iq8: bool) {
             t.sort_unstable();
             (t[3] + t[4]) / 2
         });
-        let modes = if pack {
+        let modes = if lanes {
+            "six_sixPlus16_eight_eightPlus16"
+        } else if pack {
             "six_sixPacked_eight_eightPacked"
         } else if iq8 {
             "six_sixBalanced_eight_eightBalanced"
