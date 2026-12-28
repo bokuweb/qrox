@@ -224,3 +224,30 @@ fn planes() {
     check::<144>();
     check::<176>();
 }
+
+/// Decode one Q5_K block for token embedding lookup.
+pub fn decode_q5(w: &[u8; 176]) -> [f32; 256] {
+    let (scales, mins) = factors(w);
+    let d = crate::q8::half([w[0], w[1]]);
+    let m = crate::q8::half([w[2], w[3]]);
+    core::array::from_fn(|i| {
+        let g = i / 32;
+        let j = i % 32;
+        let lo = (w[48 + 32 * (g / 2) + j] >> (4 * (g % 2))) & 15;
+        let hi = (w[16 + j] >> g) & 1;
+        d * scales[g] as f32 * (lo + 16 * hi) as f32 - m * mins[g] as f32
+    })
+}
+
+#[test]
+fn embedding_high_bits_and_scales() {
+    let mut w = [0; 176];
+    w[..4].copy_from_slice(&[0, 60, 0, 56]);
+    w[4..8].fill(2);
+    w[8..12].fill(4);
+    w[12..16].fill(0x42);
+    w[16] = 0b10000001;
+    w[48..].fill(0x21);
+    let y = decode_q5(&w);
+    assert_eq!((y[0], y[1], y[32], y[224], y[225]), (32., 0., 2., 34., 2.));
+}

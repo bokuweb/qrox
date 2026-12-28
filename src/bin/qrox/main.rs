@@ -3,6 +3,7 @@ mod gdn;
 mod gguf;
 mod linear;
 mod moe;
+mod ple;
 mod qsa;
 mod shared;
 use qrox::q8::{matvec, Block};
@@ -13,9 +14,20 @@ fn main() -> std::io::Result<()> {
     let (Some(file), Some(name), expert, None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
-        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn | --gdn | --gdn6 | --linear6 | --qsa6 | --block6 | --qsa-long) (LAYER | all) or qrox SHARD.gguf --stack6");
+        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn | --gdn | --gdn6 | --linear6 | --qsa6 | --block6 | --qsa-long) (LAYER | all) or qrox SHARD.gguf --stack6 or qrox SHARD.gguf --forward6 IDS_FILE");
         std::process::exit(2);
     };
+    if name == "--forward6" {
+        let ids = std::fs::read_to_string(expert.ok_or(std::io::ErrorKind::InvalidInput)?)?;
+        let second = file
+            .strip_suffix("00001-of-00002.gguf")
+            .ok_or(std::io::ErrorKind::InvalidInput)?
+            .to_owned()
+            + "00002-of-00002.gguf";
+        let mut r = BufReader::new(File::open(file)?);
+        let mut table = BufReader::new(File::open(second)?);
+        return linear::forward(&mut r, &mut table, &ids);
+    }
     if name == "--stack6" && expert.is_none() {
         let mut r = BufReader::new(File::open(file)?);
         let idx = gguf::Index::scan(&mut r)?;

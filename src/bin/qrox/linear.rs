@@ -87,7 +87,11 @@ impl Mix {
             }
             Branch {
                 input,
-                inject: std::array::from_fn(|k| 2. * sigmoid(low[256 + k][i] * 0.25)),
+                inject: if low.len() == 256 {
+                    [0.; 4]
+                } else {
+                    std::array::from_fn(|k| 2. * sigmoid(low[256 + k][i] * 0.25))
+                },
             }
         })
     }
@@ -234,7 +238,7 @@ fn profile_inputs<A: Attention>(
     }
     let [serial, shared] = times.map(|mut v| {
         v.sort();
-        v[8].as_secs_f64() * 1e6
+        v[v.len() / 2].as_secs_f64() * 1e6
     });
     println!("layer={layer} load_ms={:.2} separate_us={serial:.2} shared_us={shared:.2} speedup={:.3} last_norm={last:.6}",load.as_secs_f64()*1e3,serial/shared);
     Ok(())
@@ -270,4 +274,144 @@ fn zero_logits_average_normalized_streams_and_inject_once() {
             assert_eq!(*s, [if j < i { -1. } else { 3. }; 2048]);
         }
     }
+}
+
+pub fn forward(
+    r: &mut (impl Read + Seek),
+    table: &mut (impl Read + Seek),
+    ids: &str,
+) -> io::Result<()> {
+    use super::{gguf::Ngrams, ple};
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    let ids: Vec<Vec<u64>> = ids
+        .lines()
+        .map(|l| {
+            l.split_whitespace()
+                .map(|s| s.parse().map_err(|_| invalid()))
+                .collect()
+        })
+        .collect::<io::Result<_>>()?;
+    if ids.len() != 6
+        || !(3..=128).contains(&ids[0].len())
+        || ids
+            .iter()
+            .any(|x| x.len() != ids[0].len() || x.iter().any(|&i| i >= 248320))
+    {
+        return Err(invalid());
+    }
+    let idx = Index::scan(r)?;
+    let cfg = Ngrams::load(r)?;
+    let tab = Index::scan(table)?;
+    let mut xs = Vec::new();
+    let start = Instant::now();
+    for t in 0..ids[0].len() {
+        let mut x = Vec::new();
+        for seq in &ids {
+            x.push([idx.token(r, seq[t])?; 4]);
+        }
+        xs.push(x);
+    }
+    println!("embedding_ms={:.3}", start.elapsed().as_secs_f64() * 1e3);
+    for layer in 0..40 {
+        if layer == 1 {
+            let m = ple::Layer::load(&idx, r)?;
+            let mut states: [ple::State; 6] = Default::default();
+            let mut shared: [ple::State; 6] = Default::default();
+            let mut times = [std::time::Duration::ZERO; 2];
+            let mut lookup = std::time::Duration::ZERO;
+            for (t, x) in xs.iter_mut().enumerate() {
+                let timer = Instant::now();
+                let mut e = [[0.; 2048]; 6];
+                for i in 0..6 {
+                    e[i] = ple::gather(&cfg, &tab, table, &ids[i][..=t])?;
+                }
+                lookup += timer.elapsed();
+                let mut y = x.clone();
+                for k in [t % 2, 1 - t % 2] {
+                    let timer = Instant::now();
+                    if k == 0 {
+                        for i in 0..6 {
+                            m.step(&mut states[i], &mut x[i], &e[i]);
+                        }
+                    } else {
+                        m.step6(&mut shared, &mut y, &e);
+                    }
+                    times[k] += timer.elapsed();
+                }
+                assert!(*x == y, "PLE mismatch step={t}");
+            }
+            println!(
+                "ple_serial_ms={:.3} ple_shared_ms={:.3} lookup_ms={:.3}",
+                times[0].as_secs_f64() * 1e3,
+                times[1].as_secs_f64() * 1e3,
+                lookup.as_secs_f64() * 1e3
+            );
+        }
+        if layer % 4 == 3 {
+            profile_inputs::<super::qsa::Layer>(r, &idx, layer, &mut xs)?
+        } else {
+            profile_inputs::<gdn::Layer>(r, &idx, layer, &mut xs)?
+        }
+    }
+    let (_, raw) = idx.load(r, "output_hc_norm.weight", None, [8192, 1, 1, 1])?;
+    let head = Mix {
+        norm: raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect(),
+        down: idx.q8(r, "output_hc_down.weight")?,
+        up: idx.q8(r, "output_hc_up.weight")?,
+    };
+    let out = idx.q8(r, "output.weight")?;
+    if (
+        head.down.width,
+        head.down.rows,
+        head.up.width,
+        head.up.rows,
+        out.width,
+        out.rows,
+    ) != (8192, 256, 256, 8192, 2048, 248320)
+    {
+        return Err(invalid());
+    }
+    let x: &[Residual; 6] = xs.last().unwrap().as_slice().try_into().unwrap();
+    let start = Instant::now();
+    let batch = head.mix(x);
+    let flat: Vec<_> = batch.iter().flat_map(|b| b.input).collect();
+    let logits = multiply::<6>(&out, &flat);
+    let shared = start.elapsed();
+    let start = Instant::now();
+    let mut separate = std::time::Duration::ZERO;
+    for i in 0..6 {
+        let timer = Instant::now();
+        let single = head.mix(std::array::from_ref(&x[i]));
+        let y = multiply::<1>(&out, &single[0].input);
+        separate += timer.elapsed();
+        assert!(y
+            .iter()
+            .zip(&logits)
+            .all(|(a, b)| a[0].is_finite() && a[0] == b[i]));
+        let (id, [best]) = y
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|a, b| a.1[0].total_cmp(&b.1[0]))
+            .unwrap();
+        let logprob = -y
+            .iter()
+            .map(|[v]| (v - best).exp() as f64)
+            .sum::<f64>()
+            .ln();
+        println!("seq={i} next={id} logit={best:.5} logprob={logprob:.5}");
+    }
+    println!(
+        "head_serial_ms={:.3} head_shared_ms={:.3} verify_inclusive_ms={:.3}",
+        separate.as_secs_f64() * 1e3,
+        shared.as_secs_f64() * 1e3,
+        start.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(())
 }

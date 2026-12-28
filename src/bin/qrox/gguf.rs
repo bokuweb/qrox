@@ -151,6 +151,7 @@ impl Index {
         }
         let (group, size) = match t.kind {
             0 => (1, 4),
+            1 => (1, 2),
             30 => (1, 2),
             8 => (32, 34),
             12 => (256, 144),
@@ -321,5 +322,111 @@ mod tests {
         assert_eq!(expert(&mut r, "w", 1).unwrap(), (256, 1, vec![2; 210]));
         assert!(expert(&mut r, "w", 2).is_err());
         assert!(matrix(&mut r, "w").is_err());
+    }
+}
+
+impl Index {
+    fn row<const N: usize>(
+        &self,
+        r: &mut (impl Read + Seek),
+        key: &str,
+        kind: u32,
+        dims: [u64; 2],
+        id: u64,
+    ) -> io::Result<[u8; N]> {
+        let t = self.tensors.get(key).ok_or(io::ErrorKind::NotFound)?;
+        if t.kind != kind || t.rank != 2 || t.dims[..2] != dims || id >= dims[1] {
+            return Err(invalid());
+        }
+        let start = self
+            .base
+            .checked_add(t.offset)
+            .and_then(|x| x.checked_add(id * N as u64))
+            .ok_or_else(invalid)?;
+        r.seek(SeekFrom::Start(start))?;
+        read(r)
+    }
+    pub fn token(&self, r: &mut (impl Read + Seek), id: u64) -> io::Result<[f32; 2048]> {
+        let w = self.row::<1408>(r, "token_embd.weight", 13, [2048, 248320], id)?;
+        Ok(
+            std::array::from_fn::<_, 8, _>(|i| qrox::q45::decode_q5(&w.as_chunks::<176>().0[i]))
+                .as_flattened()
+                .try_into()
+                .unwrap(),
+        )
+    }
+    pub fn ple(&self, r: &mut (impl Read + Seek), id: u64) -> io::Result<[f32; 128]> {
+        let w = self.row::<72>(r, "per_layer_token_embd.weight", 20, [128, 160003584], id)?;
+        Ok(
+            std::array::from_fn::<_, 4, _>(|i| qrox::iq4::decode_nl(&w.as_chunks::<18>().0[i]))
+                .as_flattened()
+                .try_into()
+                .unwrap(),
+        )
+    }
+    pub fn conv(&self, r: &mut (impl Read + Seek)) -> io::Result<Vec<f32>> {
+        let (w, h, n) = self.region(r, "blk.1.ple_conv1d.weight", None, 1)?;
+        if (w, h) != (4, 8192) {
+            return Err(invalid());
+        }
+        let mut buf = vec![0; n];
+        r.read_exact(&mut buf)?;
+        Ok(buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(qrox::q8::half)
+            .collect())
+    }
+}
+
+pub struct Ngrams {
+    pub mult: [u64; 3],
+    pub size: [u64; 16],
+    pub offset: [u64; 16],
+    pub eos: u64,
+}
+impl Ngrams {
+    pub fn load(r: &mut (impl Read + Seek)) -> io::Result<Self> {
+        fn array<const N: usize>(r: &mut impl Read, k: u32) -> io::Result<[u64; N]> {
+            if k != 9 || u32le(r)? != 10 || u64le(r)? != N as u64 {
+                return Err(invalid());
+            }
+            let mut a = [0; N];
+            for x in &mut a {
+                *x = u64le(r)?
+            }
+            Ok(a)
+        }
+        // Index::scan already validated the GGUF header.
+        r.seek(SeekFrom::Start(16))?;
+        let (mut m, mut s, mut o, mut e) = (None, None, None, None);
+        for _ in 0..u64le(r)? {
+            let key = name(r)?;
+            let k = u32le(r)?;
+            match key.as_str() {
+                "qwen4exp.ple.layer_multipliers" => m = Some(array(r, k)?),
+                "qwen4exp.ple.head_vocab_sizes" => s = Some(array(r, k)?),
+                "qwen4exp.ple.head_offsets" => o = Some(array(r, k)?),
+                "qwen4exp.ple.eos_token_id" if k == 4 => e = Some(u32le(r)? as u64),
+                _ => skip(r, k, 1)?,
+            }
+            if let (Some(mult), Some(size), Some(offset), Some(eos)) = (m, s, o, e) {
+                let cfg = Self {
+                    mult,
+                    size,
+                    offset,
+                    eos,
+                };
+                for i in 0..16 {
+                    if size[i] == 0 || offset[i].saturating_add(size[i]) > 160003584 {
+                        return Err(invalid());
+                    }
+                }
+                return Ok(cfg);
+            }
+        }
+        Err(invalid())
     }
 }

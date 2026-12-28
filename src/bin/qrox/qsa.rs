@@ -29,7 +29,7 @@ pub struct Cache {
 }
 
 // Accumulate independent SIMD lanes, then reduce once.
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     assert_eq!(a.len() % 8, 0);
     let mut s = [0f32; 8];

@@ -150,3 +150,21 @@ pub fn matvec(w: &[u8], x: &[Input], y: &mut [f32]) -> bool {
     }
     true
 }
+
+/// Decode one IQ4_NL block for the n-gram embedding table.
+pub fn decode_nl(w: &[u8; 18]) -> [f32; 32] {
+    let d = crate::q8::half([w[0], w[1]]);
+    core::array::from_fn(|i| {
+        let idx = (w[2 + i % 16] >> (4 * (i / 16))) & 15;
+        d * LUT[idx as usize] as f32
+    })
+}
+
+#[test]
+fn nonlinear_embedding_planes() {
+    let mut w = [0xf0; 18];
+    w[..2].copy_from_slice(&0x3800u16.to_le_bytes());
+    let x = decode_nl(&w);
+    assert_eq!(x[..16], [-63.5; 16]);
+    assert_eq!(x[16..], [56.5; 16]);
+}

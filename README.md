@@ -1,12 +1,14 @@
 # qrox
 
-[開発目標](GOAL.md) は Rust で推論本体を自作すること。現在は llama.cpp に一部の Rust 演算を組み込んで検証する移行段階。
+[開発目標](GOAL.md) は Rust で推論本体を自作すること。Rust 単体で短いトークン列から次のトークンを計算できる。サーバーでは llama.cpp に一部の Rust 演算を組み込んで検証している。
 
 Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8xlarge（第4世代 AMD EPYC、32 vCPU、64 GiB）。単独生成は 26.8 から 107.2 tok/s、長文 6 件の完了時間は 52.8 秒から 13.2 秒（抽出 30/30 維持）を目指す。両方とも同じ条件の llama.cpp 比 4 倍を確認する。**c7a.8xlarge での実モデル速度と抽出精度は未測定。** [Apple M1 Pro 実重み測定](profiles/m1-qwen4/README.md)には実際の GGUF を使った。別の [Qwen4 グラフの動作確認](profiles/qwen4-smoke.md) には重みをゼロにしたファイルを使った。
 
 ## 実装
 
-[Rust 単体での40層の接続と長文 Attention の計測](profiles/m1-qwen4/rust-stack6.md) では、合成入力で6系列の投影共有と KV キャッシュの再利用を検証した。PLE と最終出力層は未接続。
+[トークン ID から全語彙のスコアまで](profiles/m1-qwen4/rust-forward6.md) は Rust 単体の `--forward6` で PLE と最終出力層を含めて実行する。UD-Q4_K_M の合成入力6件で次トークンの第1候補を固定版 llama.cpp と照合した。
+
+[Rust 単体での40層の接続と長文 Attention の計測](profiles/m1-qwen4/rust-stack6.md) では、合成入力で6系列の投影共有と KV キャッシュの再利用を検証した。この計測では PLE と最終出力層を除外した。
 
 [Blood での SIMD 試作と測定結果](blood/README.md) は GDN の状態更新、Q8 の6系列投影、Q6_K の Expert 演算を単独で検証できる。
 
