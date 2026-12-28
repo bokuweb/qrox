@@ -186,6 +186,34 @@ struct Model {
     ))]
     head16: Option<Vec<qrox::q8::Head16>>,
 }
+const Q6_OPTIONS: [&str; 7] = [
+    "QROX_Q6_FOLD",
+    "QROX_Q6_FUSED",
+    "QROX_Q6_PACKED",
+    "QROX_Q6_CENTERED",
+    "QROX_Q6_BLOCKS4",
+    "QROX_Q6_LANES16",
+    "QROX_EXPERT8",
+];
+
+// Keep explicit comparisons independent of the host tuning.
+fn q6_default(amd_vnni: bool, configured: impl Fn(&str) -> bool) -> &'static str {
+    if amd_vnni && !Q6_OPTIONS.into_iter().any(configured) {
+        "1"
+    } else {
+        "0"
+    }
+}
+
+#[test]
+fn automatic_q6_respects_overrides() {
+    assert_eq!(q6_default(false, |_| false), "0");
+    assert_eq!(q6_default(true, |_| false), "1");
+    for option in Q6_OPTIONS {
+        assert_eq!(q6_default(true, |name| name == option), "0");
+    }
+}
+
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidInput.into()
 }
@@ -401,9 +429,6 @@ pub fn run(
     let sums = flags("QROX_TILE_SUM", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
-    let blocks4_flags = flags("QROX_Q6_BLOCKS4", "0")?;
-    let q6_fold_flags = flags("QROX_Q6_FOLD", "0")?;
-    let fused_offsets = flags("QROX_Q6_FUSED", "0")?;
     let packed_offsets = flags("QROX_Q6_PACKED", "0")?;
     let centered = std::env::var("QROX_Q6_CENTERED")
         .unwrap_or_else(|_| "0".into())
@@ -466,6 +491,12 @@ pub fn run(
         target_feature = "avx2"
     )))]
     let fixed_default = "0";
+    let q6_default = q6_default(fixed_default == "1", |name| {
+        std::env::var_os(name).is_some()
+    });
+    let blocks4_flags = flags("QROX_Q6_BLOCKS4", if six { "0" } else { q6_default })?;
+    let q6_fold_flags = flags("QROX_Q6_FOLD", q6_default)?;
+    let fused_offsets = flags("QROX_Q6_FUSED", q6_default)?;
     let fixed4 = flags("QROX_FIXED_Q4", fixed_default)?;
     let fixed5 = flags("QROX_FIXED_Q5", fixed_default)?;
     let compact = flags("QROX_ROUTER_BF16", "0")?;
