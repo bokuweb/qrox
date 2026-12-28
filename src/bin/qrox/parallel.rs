@@ -55,6 +55,8 @@ pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
 thread_local! {
     pub static PACK_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(4)};
+    pub static GDN_ZMM4: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
     pub static BIAS6: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub static EXPAND_Q8: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub static PACK_MIN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
@@ -545,25 +547,34 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    if matches!((x.len(), out.len()), (384, 12288) | (768, 2048)) && BIAS6.get() != 0 {
+    if matches!((x.len(), out.len()), (384, 12288) | (768, 2048)) {
         use q8::packed::*;
-        #[cfg(test)]
-        if matches!(BIAS6.get(), 1 | 5) {
+        if GDN_ZMM4.get() {
             let p: Vec<_> = pack(x).collect();
-            let kernel = if BIAS6.get() == 1 {
-                apply512_rows::<2>
-            } else {
-                apply512_rows::<4>
-            };
-            return split(w, &p, out, p.len(), kernel);
+            return split(w, &p, out, p.len(), apply512_rows::<4>);
         }
-        let p: Vec<_> = corrected(x).collect();
-        let kernel = match BIAS6.get() {
-            2 => apply_corrected::<2>,
-            3 => apply_corrected::<3>,
-            _ => apply_corrected::<4>,
-        };
-        return split(w, &p, out, p.len(), kernel);
+        #[cfg(test)]
+        match BIAS6.get() {
+            1 | 6 | 7 => {
+                let p: Vec<_> = pack(x).collect();
+                let kernel = match BIAS6.get() {
+                    1 => apply512_rows::<2>,
+                    6 => apply,
+                    _ => apply512,
+                };
+                return split(w, &p, out, p.len(), kernel);
+            }
+            2..=4 => {
+                let p: Vec<_> = corrected(x).collect();
+                let kernel = match BIAS6.get() {
+                    2 => apply_corrected::<2>,
+                    3 => apply_corrected::<3>,
+                    _ => apply_corrected::<4>,
+                };
+                return split(w, &p, out, p.len(), kernel);
+            }
+            _ => {}
+        }
     }
     #[cfg(any(
         all(target_arch = "aarch64", target_feature = "dotprod"),

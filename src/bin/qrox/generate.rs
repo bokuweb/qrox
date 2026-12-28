@@ -224,8 +224,8 @@ pub fn run(
     let options = flags("QROX_GROUPED", "1")?;
     let stripe_flags = flags("QROX_GDN_STRIPE", "0")?;
     let temporal_flags = flags("QROX_GDN_TEMPORAL", "0")?;
-    let bias_flags = flags("QROX_GDN_BIAS6", "0")?;
-    if bias_flags.contains(&true) && !NATIVE_VNNI {
+    let zmm4_flags = flags("QROX_GDN_ZMM4", "0")?;
+    if zmm4_flags.contains(&true) && !NATIVE_VNNI {
         return Err(invalid());
     }
     let keep_flags = flags("QROX_GDN_KEEP6", "0")?;
@@ -390,8 +390,8 @@ pub fn run(
         let grouped = options[round % options.len()];
         let fused = fusion[round % fusion.len()];
         let prefetch6 = prefetch6_flags[round % prefetch6_flags.len()];
-        let bias = bias_flags[round % bias_flags.len()];
-        println!("gdn_bias6={bias}");
+        let zmm4 = zmm4_flags[round % zmm4_flags.len()];
+        println!("gdn_zmm4={zmm4}");
         let keep = prefetch6 || keep_flags[round % keep_flags.len()];
         println!("gdn_keep6={keep} gdn_prefetch6={prefetch6}");
         let stripe = keep || stripe_flags[round % stripe_flags.len()];
@@ -544,7 +544,7 @@ pub fn run(
             gdn::REG_ROWS.set(reg);
             crate::parallel::PACK_SINGLE.set(pack_single);
             crate::parallel::SINGLE_ROWS.set(single);
-            crate::parallel::BIAS6.set(if bias { 4 } else { 0 });
+            crate::parallel::GDN_ZMM4.set(zmm4);
             crate::parallel::EXPAND_Q8.set(expand);
             crate::parallel::PACK_MIN_ROWS.set(min_rows)
         });

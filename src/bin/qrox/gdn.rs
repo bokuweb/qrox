@@ -1801,12 +1801,15 @@ fn profile_layers(bias: bool) {
             };
             let m = matrix(0);
             let x = &m.blocks[..m.width * 6 / 32];
-            let mut ys = vec![vec![[0.; 6]; m.rows * 3]; 6];
-            let mut times = vec![vec![]; 6];
-            for t in 0..30 {
-                for i in 0..6 {
-                    let mode = (i + t) % 6;
-                    pool.broadcast(|_| BIAS6.set(mode));
+            let mut ys = vec![vec![[0.; 6]; m.rows * 3]; 8];
+            let mut times = vec![vec![]; 8];
+            for t in 0..32 {
+                for i in 0..8 {
+                    let mode = (i + t) % 8;
+                    pool.broadcast(|_| {
+                        BIAS6.set(mode);
+                        crate::parallel::GDN_ZMM4.set(mode == 5);
+                    });
                     let us = pool.install(|| {
                         let start = Instant::now();
                         for (l, y) in ys[mode].chunks_exact_mut(m.rows).enumerate() {
@@ -1814,7 +1817,7 @@ fn profile_layers(bias: bool) {
                         }
                         start.elapsed().as_micros()
                     });
-                    if t >= 6 {
+                    if t >= 8 {
                         times[mode].push(us);
                     }
                 }
@@ -1833,11 +1836,11 @@ fn profile_layers(bias: bool) {
                     (v[11] + v[12]) / 2
                 })
                 .collect::<Vec<_>>();
-            println!("bias6_input={input} unpacked_zmm2_bias234_zmm4_us={med:?}");
+            println!("bias6_input={input} unpacked_zmm2_bias234_zmm4_ymm_zmm_us={med:?}");
         }
     }
     let count = if bias {
-        6
+        8
     } else if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
         4
     } else {
@@ -1863,6 +1866,7 @@ fn profile_layers(bias: bool) {
                 ))]
                 if bias {
                     crate::parallel::BIAS6.set(mode);
+                    crate::parallel::GDN_ZMM4.set(mode == 5);
                 }
                 PREFETCH_SIX.set(bias || mode == 3);
             });
@@ -1909,7 +1913,7 @@ fn profile_layers(bias: bool) {
         .collect();
     if bias {
         println!(
-            "bias6_real={} layers=3 unpacked_zmm2_bias234_zmm4_us={med:?}",
+            "bias6_real={} layers=3 unpacked_zmm2_bias234_zmm4_ymm_zmm_us={med:?}",
             file.is_some()
         );
         return;
