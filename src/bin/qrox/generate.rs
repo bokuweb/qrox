@@ -466,6 +466,7 @@ pub fn run(
     {
         return Err(invalid());
     }
+    let window6s = flags("QROX_GDN_WINDOW6", "0")?;
     let quads = flags("QROX_GDN_QUAD", "0")?;
     let pairs = flags("QROX_GDN_PAIR", "0")?;
     let registers = flags("QROX_GDN_REG", "0")?;
@@ -933,6 +934,8 @@ pub fn run(
         println!("single_pairs={pairs8}");
         let pack_single = pack_single.ok_or_else(invalid)?;
         println!("pack_single={pack_single}");
+        let window6 = window6s[round % window6s.len()];
+        println!("gdn_window6={window6}");
         let quad = quads[round % quads.len()];
         let pair = pairs[round % pairs.len()];
         let reg = registers[round % registers.len()];
@@ -1046,6 +1049,7 @@ pub fn run(
             gdn::RECOVER_PAIR.set(recover_pair);
             gdn::KEEP_SIX.set(keep);
             gdn::PREFETCH_SIX.set(prefetch6);
+            gdn::WINDOW6.set(window6);
             gdn::QUAD_ROWS.set(quad);
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);

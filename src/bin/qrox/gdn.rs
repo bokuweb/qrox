@@ -241,16 +241,19 @@ impl Layer {
             *v = y * sigmoid(y);
         }
         if start < 4096 {
-            let scale = (values.iter().map(|x| x * x).sum::<f32>() + EPS)
-                .sqrt()
-                .recip();
-            for x in values {
-                *x *= scale
-            }
+            Self::normalize_channel(values);
+        }
+    }
+    fn normalize_channel(values: &mut [f32]) {
+        let scale = (values.iter().map(|x| x * x).sum::<f32>() + EPS)
+            .sqrt()
+            .recip();
+        for x in values {
+            *x *= scale
         }
     }
     #[cfg(feature = "runtime")]
-    fn unpack6(&self, bas: &[[f32; 6]; 64], rows: &[[f32; 6]]) -> [Input; 6] {
+    fn unpack6(&self, bas: &[[f32; 6]; 64], rows: &[[f32; 6]], defer: bool) -> [Input; 6] {
         // Transpose each projection once and write the output gates separately.
         fn columns(rows: &[[f32; 6]]) -> [Vec<f32>; 6] {
             let mut out = std::array::from_fn(|_| vec![0.; rows.len()]);
@@ -266,7 +269,12 @@ impl Layer {
             out
         }
         let (qkv, z) = rows.split_at(8192);
-        let mut qkv = columns(qkv).into_iter();
+        let mut qkv = if defer {
+            std::array::from_fn(|_| vec![0.; 8192])
+        } else {
+            columns(qkv)
+        }
+        .into_iter();
         let mut z = columns(z).into_iter();
         std::array::from_fn(|i| {
             self.make_input(
@@ -284,13 +292,43 @@ impl Layer {
         qkvzs: &[[f32; 6]],
     ) -> [Input; 6] {
         use rayon::prelude::*;
-        let mut inputs = self.unpack6(bas, qkvzs);
+        let window = WINDOW6.get();
+        let mut inputs = self.unpack6(bas, qkvzs, window);
         h.past.resize(8192, [0.; 3]);
         let [a, b, c, d, e, f] = inputs.each_mut().map(|x| x.qkv.par_chunks_mut(D));
         (h.past.par_chunks_mut(D), a, b, c, d, e, f)
             .into_par_iter()
             .enumerate()
             .for_each(|(i, (hist, a, b, c, d, e, f))| {
+                if window {
+                    let start = i * D;
+                    let mut rows = [a, b, c, d, e, f];
+                    let weights = self.conv[start * 4..][..4 * D].as_chunks::<4>().0;
+                    for (j, ((h, w), v)) in hist
+                        .iter_mut()
+                        .zip(weights)
+                        .zip(&qkvzs[start..])
+                        .enumerate()
+                    {
+                        // Each row holds six consecutive projections of one channel.
+                        // Keep the three previous samples local until all six are done.
+                        let [mut p, mut q, mut r] = *h;
+                        for (dst, &x) in rows.iter_mut().zip(v) {
+                            dst[j] = p * w[0] + q * w[1] + r * w[2] + x * w[3];
+                            (p, q, r) = (q, r, x);
+                        }
+                        *h = [p, q, r];
+                    }
+                    for row in rows {
+                        for y in row.iter_mut() {
+                            *y *= sigmoid(*y);
+                        }
+                        if start < 4096 {
+                            Self::normalize_channel(row);
+                        }
+                    }
+                    return;
+                }
                 for values in [a, b, c, d, e, f] {
                     self.channel(i, values, hist);
                 }
@@ -384,6 +422,7 @@ thread_local! {
     pub static PREFETCH_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static KEEP_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REG_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static WINDOW6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static QUAD_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PAIR_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
@@ -1899,6 +1938,7 @@ fn fused_convolution_and_packing_match_each_step() {
         let before = serial.clone();
         let projected: Vec<[f32; 6]> = rows.as_chunks::<6>().0.to_vec();
         pool.broadcast(|_| {
+            WINDOW6.set(tile % 2 == 1);
             KEEP_SIX.set(tile >= 2);
             PREFETCH_SIX.set(tile == 3);
         });
@@ -3593,7 +3633,7 @@ fn profile_unpack6() {
     let projected = rows.as_chunks::<6>().0;
     let run = |new: bool| -> [Input; 6] {
         if new {
-            layer.unpack6(&bas, projected)
+            layer.unpack6(&bas, projected, false)
         } else {
             std::array::from_fn(|i| {
                 layer.unpack(bas.map(|r| r[i]), projected.iter().map(|r| r[i]).collect())
@@ -3626,4 +3666,75 @@ fn profile_unpack6() {
             (t[19] + t[20]) / 2
         })
     );
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires UD-Q4_K_M first shard"]
+fn profile_window6() {
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    for id in [0, 9] {
+        let m = Layer::load(&idx, &mut r, id).unwrap();
+        for threads in [4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .stack_size(8 << 20)
+                .build()
+                .unwrap();
+            let mut cache = [Cache::default(), Cache::default()];
+            for c in &mut cache {
+                c.temporal = true;
+            }
+            let mut hist = [History::default(), History::default()];
+            let mut times: [Vec<f64>; 6] = Default::default();
+            for round in 0..108 {
+                let xs = std::array::from_fn(|t| sample(round * 6 + t));
+                let mut outputs = [[[0.; 2048]; 6]; 2];
+                let mut pair = [[0.; 2]; 2];
+                let raw: Vec<_> = (0..36).flat_map(|i| sample(round * 36 + i)).collect();
+                let projected = raw.as_chunks::<6>().0;
+                for mode in [round % 2, 1 - round % 2] {
+                    pool.install(|| {
+                        WINDOW6.set(mode == 1);
+                        let start = Instant::now();
+                        let input = m.temporal_inputs(&mut hist[mode], &[[0.; 6]; 64], projected);
+                        pair[mode][0] = start.elapsed().as_secs_f64() * 1e6;
+                        black_box(input);
+                        let start = Instant::now();
+                        outputs[mode] = m.batch6(std::slice::from_mut(&mut cache[mode]), &xs);
+                        pair[mode][1] = start.elapsed().as_secs_f64() * 1e6;
+                    });
+                }
+                for (a, b) in outputs[0]
+                    .as_flattened()
+                    .iter()
+                    .zip(outputs[1].as_flattened())
+                {
+                    assert!(a.is_finite());
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+                if round >= 8 {
+                    for j in 0..2 {
+                        for i in 0..2 {
+                            times[2 * i + j].push(pair[i][j]);
+                        }
+                        times[4 + j].push(pair[1][j] / pair[0][j]);
+                    }
+                }
+            }
+            for (a, b) in cache[0].state.0.iter().zip(&cache[1].state.0) {
+                assert!(a.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            assert_eq!(cache[0].history.past, cache[1].history.past);
+            let medians = times.map(|mut v| {
+                v.sort_by(f64::total_cmp);
+                (v[49] + v[50]) / 2.
+            });
+            eprintln!("layer={id} threads={threads} us_and_ratios={medians:.4?}");
+        }
+    }
 }
