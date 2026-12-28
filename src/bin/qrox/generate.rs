@@ -460,6 +460,7 @@ pub fn run(
     {
         return Err(invalid());
     }
+    let quads = flags("QROX_GDN_QUAD", "0")?;
     let pairs = flags("QROX_GDN_PAIR", "0")?;
     let registers = flags("QROX_GDN_REG", "0")?;
     if registers.contains(&true) && !cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
@@ -902,11 +903,12 @@ pub fn run(
         println!("single_pairs={pairs8}");
         let pack_single = pack_single.ok_or_else(invalid)?;
         println!("pack_single={pack_single}");
+        let quad = quads[round % quads.len()];
         let pair = pairs[round % pairs.len()];
         let reg = registers[round % registers.len()];
         let fixed = (fixed4[round % fixed4.len()], fixed5[round % fixed5.len()]);
         println!("fixed_q4={} fixed_q5={}", fixed.0, fixed.1);
-        println!("gdn_pair={pair} gdn_reg={reg}");
+        println!("gdn_pair={pair} gdn_reg={reg} gdn_quad={quad}");
         let q6_blocks4 = blocks4_flags[round % blocks4_flags.len()] && qrox::q6::HAS_CENTERED;
         let q6_two = two_flags[round % two_flags.len()] && qrox::q6::HAS_CENTERED;
         let q6_fused =
@@ -1000,6 +1002,7 @@ pub fn run(
             gdn::RECOVER_PAIR.set(recover_pair);
             gdn::KEEP_SIX.set(keep);
             gdn::PREFETCH_SIX.set(prefetch6);
+            gdn::QUAD_ROWS.set(quad);
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);
             crate::parallel::SINGLE_PAIRS.set(pairs8);

@@ -2,6 +2,10 @@ name: Rust GDN and router AVX-512
 on:
   workflow_dispatch:
     inputs:
+      rows:
+        description: Compare single, paired and four-row GDN updates
+        type: boolean
+        default: false
       recovery:
         description: Compare state-only recovery kernels
         type: boolean
@@ -35,6 +39,12 @@ jobs:
         env:
           RUSTFLAGS: -C target-cpu=native
         run: |
+          if [[ "${{ inputs.rows }}" == true ]]; then
+            for rep in 1 2 3; do
+              cargo test --release --locked --bin qrox -- pair_rows_match profile_row_pairs --include-ignored --nocapture --test-threads=1
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.recovery }}" == true ]]; then
             for rep in 1 2; do
               cargo test --release --locked --bin qrox -- recovery_pair wide_recovery_matches_serial_at_tile_boundaries --include-ignored --nocapture --test-threads=1

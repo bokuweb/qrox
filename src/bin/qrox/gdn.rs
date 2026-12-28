@@ -384,6 +384,7 @@ thread_local! {
     pub static PREFETCH_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static KEEP_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REG_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static QUAD_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PAIR_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
 
@@ -540,51 +541,101 @@ fn registers<const N: usize>(
     }
 }
 
-// Keep both dependency chains independent and reuse the same Q/K vectors.
+// Fold four independent row sums in the same 8/4/2/1 order as reduce().
+// After the first two additions each 128-bit lane belongs to one row.
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512f"
+))]
+#[inline(always)]
+fn fold_rows(acc: [[f32; 16]; 4]) -> [f32; 4] {
+    use core::arch::x86_64::*;
+    // SAFETY: AVX-512F is required at compile time. The arrays hold exactly
+    // four 512-bit inputs and one 128-bit output, with no alignment requirement.
+    unsafe {
+        let [a, b, c, d] = acc.each_ref().map(|r| _mm512_loadu_ps(r.as_ptr()));
+        let ab = _mm512_add_ps(
+            _mm512_shuffle_f32x4::<0x44>(a, b),
+            _mm512_shuffle_f32x4::<0xee>(a, b),
+        );
+        let cd = _mm512_add_ps(
+            _mm512_shuffle_f32x4::<0x44>(c, d),
+            _mm512_shuffle_f32x4::<0xee>(c, d),
+        );
+        let x = _mm512_add_ps(
+            _mm512_shuffle_f32x4::<0x88>(ab, cd),
+            _mm512_shuffle_f32x4::<0xdd>(ab, cd),
+        );
+        let y = _mm512_add_ps(x, _mm512_permute_ps::<0x4e>(x));
+        let z = _mm512_add_ps(y, _mm512_permute_ps::<0xb1>(y));
+        let mut out = [0.; 4];
+        _mm_storeu_ps(
+            out.as_mut_ptr(),
+            _mm512_castps512_ps128(_mm512_maskz_compress_ps(0x1111, z)),
+        );
+        out
+    }
+}
+
+#[cfg(feature = "runtime")]
+#[inline(always)]
+fn sum_rows<const N: usize>(acc: [[f32; 16]; N]) -> [f32; N] {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    if N == 4 {
+        let sums = fold_rows(acc[..].try_into().unwrap());
+        return std::array::from_fn(|i| sums[i]);
+    }
+    acc.map(reduce)
+}
+
+// Keep the dependency chains independent and reuse the same Q/K vectors.
 // Preserve the exact per-lane FMA and reduction order of fused().
 #[cfg(feature = "runtime")]
 #[inline(always)]
-fn pair(
-    rows: &mut [[f32; D]; 2],
+fn row_group<const N: usize>(
+    rows: &mut [[f32; D]; N],
     q: &[f32; D],
     k: &[f32; D],
     decay: f32,
-    val: [f32; 2],
+    val: [f32; N],
     beta: f32,
-) -> [f32; 2] {
-    let mut acc = [[0.; 16]; 2];
+) -> [f32; N] {
+    let mut acc = [[0.; 16]; N];
     for i in (0..D).step_by(16) {
-        for r in 0..2 {
+        for r in 0..N {
             for j in 0..16 {
                 rows[r][i + j] *= decay;
                 acc[r][j] = rows[r][i + j].mul_add(k[i + j], acc[r][j]);
             }
         }
     }
-    let delta = [0, 1].map(|r| (val[r] - reduce(acc[r])) * beta);
-    acc = [[0.; 16]; 2];
+    let sums = sum_rows(acc);
+    let delta: [f32; N] = std::array::from_fn(|r| (val[r] - sums[r]) * beta);
+    acc = [[0.; 16]; N];
     for i in (0..D).step_by(16) {
-        for r in 0..2 {
+        for r in 0..N {
             for j in 0..16 {
                 rows[r][i + j] = k[i + j].mul_add(delta[r], rows[r][i + j]);
                 acc[r][j] = rows[r][i + j].mul_add(q[i + j], acc[r][j]);
             }
         }
     }
-    acc.map(reduce)
+    sum_rows(acc)
 }
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 fn pair_rows_match() {
-    compare_rows(false, true);
+    compare_rows(false, true, false);
+    compare_rows(false, false, true);
     if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
-        compare_rows(true, false);
-        compare_rows(true, true);
+        compare_rows(true, false, false);
+        compare_rows(true, true, false);
     }
 }
 #[cfg(all(test, feature = "runtime"))]
-fn compare_rows(reg: bool, paired: bool) {
+fn compare_rows(reg: bool, paired: bool, quad: bool) {
     let mut w = sample(9).to_vec();
     let mut other = w.clone();
     for t in 0..16 {
@@ -595,6 +646,7 @@ fn compare_rows(reg: bool, paired: bool) {
         let mut out = [0.; 16];
         let mut baseline = out;
         for enabled in [false, true] {
+            QUAD_ROWS.set(enabled && quad);
             PAIR_ROWS.set(enabled && paired);
             REG_ROWS.set(enabled && reg);
             let (rows, y) = if enabled {
@@ -611,6 +663,7 @@ fn compare_rows(reg: bool, paired: bool) {
             .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
     REG_ROWS.set(false);
+    QUAD_ROWS.set(false);
     PAIR_ROWS.set(false);
 }
 
@@ -642,6 +695,24 @@ impl State {
     ) {
         let decay = g.exp();
         #[cfg(feature = "runtime")]
+        if FAST && QUAD_ROWS.get() && rows.len().is_multiple_of(4 * D) {
+            for (j, rs) in rows
+                .as_chunks_mut::<D>()
+                .0
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let val = values[4 * j..][..4].try_into().unwrap();
+                let y = row_group(rs, q, k, decay, val, beta);
+                for r in 0..4 {
+                    dst[4 * j + r] = y[r] * (D as f32).sqrt().recip();
+                }
+            }
+            return;
+        }
+        #[cfg(feature = "runtime")]
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
         if FAST && REG_ROWS.get() && !PAIR_ROWS.get() {
             for (j, row) in rows.as_chunks_mut::<D>().0.iter_mut().enumerate() {
@@ -665,10 +736,10 @@ impl State {
                 let y = if REG_ROWS.get() {
                     registers(rs, q, k, decay, val, beta)
                 } else {
-                    pair(rs, q, k, decay, val, beta)
+                    row_group(rs, q, k, decay, val, beta)
                 };
                 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
-                let y = pair(rs, q, k, decay, val, beta);
+                let y = row_group(rs, q, k, decay, val, beta);
                 for r in 0..2 {
                     dst[2 * j + r] = y[r] * (D as f32).sqrt().recip();
                 }
@@ -1971,14 +2042,15 @@ fn profile_fusion() {
 #[test]
 #[ignore = "synthetic single-worker recurrent state timings"]
 fn profile_row_pairs() {
-    profile_rows(false, true);
+    profile_rows(false, true, false);
+    profile_rows(false, false, true);
     if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
-        profile_rows(true, false);
-        profile_rows(true, true);
+        profile_rows(true, false, false);
+        profile_rows(true, true, false);
     }
 }
 #[cfg(all(test, feature = "runtime"))]
-fn profile_rows(reg: bool, paired: bool) {
+fn profile_rows(reg: bool, paired: bool, quad: bool) {
     let buf = sample(41);
     let q = buf[..D].try_into().unwrap();
     let k = buf[D..2 * D].try_into().unwrap();
@@ -1990,6 +2062,7 @@ fn profile_rows(reg: bool, paired: bool) {
         let reps = if heads == 1 { 512 } else { 1 };
         for round in 0..12 {
             for path in [round % 2, 1 - round % 2] {
+                QUAD_ROWS.set(path == 1 && quad);
                 PAIR_ROWS.set(path == 1 && paired);
                 REG_ROWS.set(path == 1 && reg);
                 let rows = if path == 0 { &mut a } else { &mut b };
@@ -2007,6 +2080,7 @@ fn profile_rows(reg: bool, paired: bool) {
             }
         }
         REG_ROWS.set(false);
+        QUAD_ROWS.set(false);
         PAIR_ROWS.set(false);
         assert!(a
             .iter()
@@ -2017,7 +2091,7 @@ fn profile_rows(reg: bool, paired: bool) {
             (v[4] + v[5]) / 2
         });
         println!(
-            "gdn_heads={heads} registers={reg} paired={paired} per_head_ns={med:?} speedup={:.3}",
+            "gdn_heads={heads} registers={reg} paired={paired} quad={quad} per_head_ns={med:?} speedup={:.3}",
             med[0] as f64 / med[1] as f64
         );
     }
