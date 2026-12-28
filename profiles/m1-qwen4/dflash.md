@@ -257,3 +257,27 @@ M1 Pro で同容量を確保した5層の合成履歴に毎回6位置を追加�
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo test --locked --release --bin qrox profile_dflash_history -- --ignored --nocapture
 ```
+
+### 956入力・13出力での実モデル確認
+
+M1 Pro 32 GiB、4スレッド、UD-Q4_K_M、合成した入力 ID。4位置の KV 処理を含む版（4289942 相当）で既定の入力処理と既存の240位置オプションを比較した。履歴は2048位置に達しない。2プロセスで各2条件を表の順に1回ずつ実行し、先読み無効時にも補助重みをロードした。速度は最初の1個を除く12個で算出。FFN は入力時の GDN と QSA の FFN 処理時間の和。
+
+| 入力単位 | DFlash | 初回応答 秒 | FFN 秒 | 生成 tok/s | 合計 秒 | major faults 入力 / 生成 |
+|---|---|---:|---:|---:|---:|---:|
+| 既定 | 無効 | 170.89 | 136.38 | 1.746 | 177.76 | 3478615 / 108021 |
+| 既定 | 有効 | 178.70 | 140.67 | 5.400 | 180.93 | 3446711 / 18452 |
+| 240 | 無効 | 101.48 | 79.53 | 2.940 | 105.56 | 2338383 / 83661 |
+| 240 | 有効 | 119.65 | 85.84 | 2.057 | 125.48 | 2375326 / 125442 |
+
+全条件で13個の生成 ID が一致。先読みはどちらも10/10採用。240位置で初回応答は33〜41%短くなった。生成時はページフォルト数の差が大きく、先読みの優劣が逆転した。既定条件の測定中は別のビルドやテストも走っていた。長い出力での採用率、抽出精度、6並列、AMD での速度や llama.cpp 比は判定できない。
+
+```sh
+mkdir -p build
+python3 -c 'print(" ".join((open("profiles/m1-qwen4/variable.ids").read().split()*10)[-956:]))' >build/df-956.ids
+RUSTFLAGS="-C target-cpu=native" cargo build --locked --release --bin qrox
+for wide in 0 1; do
+  QROX_PREFILL240="$wide" QROX_FFN_FAULTS="$wide" QROX_THREADS=4,4 \
+    QROX_DFLASH=build/dflash/model.safetensors QROX_DFLASH_ENABLE=0,1 QROX_PREDICT=13 \
+    target/release/qrox "$QROX_FIRST_SHARD" --generate build/df-956.ids
+done
+```
