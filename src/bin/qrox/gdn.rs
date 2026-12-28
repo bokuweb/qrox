@@ -2325,12 +2325,7 @@ fn measure_single_layer(layer: &mut Layer, real: bool, threads: usize, rows: usi
     );
 }
 
-#[cfg(all(
-    test,
-    feature = "runtime",
-    target_arch = "x86_64",
-    target_feature = "avx512f"
-))]
+#[cfg(all(test, feature = "runtime"))]
 #[test]
 #[ignore = "synthetic 30-layer state timings with per-layer barriers"]
 fn profile_row_workers() {
@@ -2338,27 +2333,23 @@ fn profile_row_workers() {
         .num_threads(4)
         .build()
         .unwrap();
-    let mut states: [_; 3] = std::array::from_fn(|_| vec![State::default(); 30]);
-    let mut outputs = [vec![[0.; V]; 30], vec![[0.; V]; 30], vec![[0.; V]; 30]];
-    let mut times: [Vec<_>; 3] = Default::default();
-    let orders = [
-        [0, 1, 2],
-        [2, 1, 0],
-        [1, 2, 0],
-        [0, 2, 1],
-        [2, 0, 1],
-        [1, 0, 2],
-    ];
-    for t in 0..30 {
+    let mut states: [_; 4] = std::array::from_fn(|_| vec![State::default(); 30]);
+    let mut outputs: [_; 4] = std::array::from_fn(|_| vec![[0.; V]; 30]);
+    let mut times: [Vec<_>; 4] = Default::default();
+    // Balance each mode's order and its immediate predecessor.
+    let orders = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]];
+    let avx = cfg!(all(target_arch = "x86_64", target_feature = "avx512f"));
+    for t in 0..32 {
         let x = Input {
             qkv: (0..4).flat_map(|j| sample(t * 4 + j)).collect(),
             g: std::array::from_fn(|i| -(i as f32) * 0.05),
             beta: std::array::from_fn(|i| i as f32 / 32.),
             z: vec![],
         };
-        for mode in orders[t % 6] {
+        for mode in orders[t % orders.len()] {
             pool.broadcast(|_| {
-                REG_ROWS.set(mode != 0);
+                QUAD_ROWS.set(mode == 3);
+                REG_ROWS.set(avx && matches!(mode, 1 | 2));
                 PAIR_ROWS.set(mode == 2);
             });
             let elapsed = pool.install(|| {
@@ -2368,11 +2359,11 @@ fn profile_row_workers() {
                 }
                 start.elapsed().as_micros()
             });
-            if t >= 6 {
+            if t >= 8 {
                 times[mode].push(elapsed);
             }
         }
-        for mode in 1..3 {
+        for mode in 1..4 {
             assert!(outputs[0]
                 .as_flattened()
                 .iter()
@@ -2380,7 +2371,7 @@ fn profile_row_workers() {
                 .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
         }
     }
-    for mode in 1..3 {
+    for mode in 1..4 {
         for (a, b) in states[0].iter().zip(&states[mode]) {
             assert!(a
                 .0
@@ -2393,7 +2384,7 @@ fn profile_row_workers() {
         v.sort_unstable();
         (v[11] + v[12]) / 2
     });
-    println!("gdn_workers=4 layers=30 baseline_reg_pair_us={us:?}");
+    println!("gdn_workers=4 layers=30 avx512={avx} baseline_reg_pair_quad_us={us:?}");
 }
 
 #[cfg(all(test, feature = "runtime"))]

@@ -41,7 +41,7 @@ jobs:
         run: |
           if [[ "${{ inputs.rows }}" == true ]]; then
             for rep in 1 2 3; do
-              cargo test --release --locked --bin qrox -- pair_rows_match profile_row_pairs --include-ignored --nocapture --test-threads=1
+              cargo test --release --locked --bin qrox -- pair_rows_match profile_row_pairs profile_row_workers --include-ignored --nocapture --test-threads=1
             done
             exit 0
           fi
