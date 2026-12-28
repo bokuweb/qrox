@@ -157,6 +157,7 @@ struct Execution {
     pipeline: bool,
     pipeline32: bool,
     pipeline6: bool,
+    lazy_recovery: bool,
     temporal: bool,
     temporal6: bool,
     stripe: bool,
@@ -457,6 +458,7 @@ pub fn run(
     if registers.contains(&true) && !cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
         return Err(invalid());
     }
+    let lazy_flags = flags("QROX_GDN_LAZY_RECOVERY", "0")?;
     let pipeline6_flags = flags("QROX_GDN_PIPELINE6", "0")?;
     let pipelines32 = flags("QROX_GDN_PIPELINE32", "0")?;
     let pipelines = flags("QROX_GDN_PIPELINE", "0")?;
@@ -718,7 +720,8 @@ pub fn run(
         let temporal = stripe || temporal_flags[round % temporal_flags.len()];
         println!("gdn_temporal={temporal}");
         let pipeline6 = pipeline6_flags[round % pipeline6_flags.len()];
-        println!("gdn_pipeline6={pipeline6}");
+        let lazy_recovery = six && lazy_flags[round % lazy_flags.len()];
+        println!("gdn_pipeline6={pipeline6} gdn_lazy_recovery={lazy_recovery}");
         let pipeline32 = pipelines32[round % pipelines32.len()];
         let pipeline = pipeline32 || pipelines[round % pipelines.len()];
         println!("gdn_pipeline={pipeline} gdn_pipeline32={pipeline32}");
@@ -985,6 +988,7 @@ pub fn run(
             pipeline,
             pipeline32,
             pipeline6,
+            lazy_recovery,
             temporal,
             temporal6,
             stripe,
@@ -2984,6 +2988,7 @@ impl Model {
             cache.pipeline = execution.pipeline;
             cache.pipeline32 = execution.pipeline32;
             cache.pipeline6 = execution.pipeline6;
+            cache.lazy_recovery = execution.lazy_recovery;
             cache.temporal = execution.temporal || (N == 6 && execution.temporal6);
             cache.stripe = execution.stripe;
             cache.set_fusion(execution.gdn_fused);

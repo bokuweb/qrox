@@ -913,8 +913,19 @@ fn recover_blood(
     }
 }
 
+#[cfg(feature = "runtime")]
+struct ProjectionStep {
+    ba: [[f32; 6]; 64],
+    qkv: Box<[[f32; 6]]>,
+}
 #[derive(Default, Clone)]
 pub struct Cache {
+    #[cfg(feature = "runtime")]
+    pub(super) lazy_recovery: bool,
+    #[cfg(feature = "runtime")]
+    lane: usize,
+    #[cfg(feature = "runtime")]
+    steps: Vec<std::sync::Arc<ProjectionStep>>,
     history: History,
     state: State,
     #[cfg(feature = "runtime")]
@@ -1323,12 +1334,28 @@ impl Layer {
             cache.restore(before);
             // Recurrence crosses tile boundaries. Retain only the verified
             // prefix, with no repeated model projections or expert reads.
-            let tiles = std::mem::take(&mut cache.projected);
-            for (i, (bas, qkv)) in tiles.iter().take(keep.div_ceil(6)).enumerate() {
-                self.recover(cache, bas, qkv, (keep - 6 * i).min(6));
+            if !cache.steps.is_empty() {
+                // Materialize only the prefix of the lane that needs replay.
+                let mut ba = [[0.; 6]; 64];
+                let mut qkv = vec![[0.; 6]; 8192];
+                for (t, step) in cache.steps[..keep].iter().enumerate() {
+                    for (dst, src) in ba.iter_mut().zip(&step.ba) {
+                        dst[t] = src[cache.lane];
+                    }
+                    for (dst, src) in qkv.iter_mut().zip(&step.qkv) {
+                        dst[t] = src[cache.lane];
+                    }
+                }
+                self.recover(cache, &ba, &qkv, keep);
+            } else {
+                let tiles = std::mem::take(&mut cache.projected);
+                for (i, (bas, qkv)) in tiles.iter().take(keep.div_ceil(6)).enumerate() {
+                    self.recover(cache, bas, qkv, (keep - 6 * i).min(6));
+                }
+                cache.projected = tiles;
             }
-            cache.projected = tiles;
         }
+        cache.steps.clear();
         cache.projected.clear();
     }
 
@@ -1470,6 +1497,11 @@ impl Layer {
             // per call. Save the same layout as a single temporal tile.
             if !sequential && cache.recording {
                 let t = cache.recorded;
+                if cache.lazy_recovery {
+                    cache.lane = i;
+                    cache.recorded += 1;
+                    return;
+                }
                 if t == 0 {
                     cache.projected.push(([[0.; 6]; 64], vec![[0.; 6]; 8192]));
                 }
@@ -1567,6 +1599,25 @@ impl Layer {
             // The output gate is not needed for state recovery.
             qkvzs.truncate(8192);
             caches[0].projected.push((bas, qkvzs));
+        } else if !sequential
+            && caches
+                .iter()
+                .any(|c| c.recording && c.lazy_recovery && c.recorded < 6)
+        {
+            // Six independent lanes share a time step. A rejected six-token
+            // proposal can retain at most five positions. Full acceptance
+            // uses the current state directly, so never save the sixth.
+            qkvzs.truncate(8192);
+            let step = std::sync::Arc::new(ProjectionStep {
+                ba: bas,
+                qkv: qkvzs.into_boxed_slice(),
+            });
+            for c in caches
+                .iter_mut()
+                .filter(|c| c.recording && c.lazy_recovery && c.recorded < 6)
+            {
+                c.steps.push(step.clone());
+            }
         }
 
         self.output6(packed.as_flattened())
@@ -2795,6 +2846,7 @@ fn profile_direct_checkpoint() {
         });
         let mut saved = [Vec::new(), Vec::new()];
         let mut times = [Vec::new(), Vec::new()];
+        let lazy = std::env::var("QROX_PROFILE_LAZY").ok();
         let mut reference = Vec::new();
         for rep in 0..20 {
             let xs: Vec<[[f32; 2048]; 6]> = (0..N * tiles)
@@ -2804,10 +2856,11 @@ fn profile_direct_checkpoint() {
                 let m = (rep + j) % 2;
                 let mut results = Vec::with_capacity(xs.len());
                 let start = Instant::now();
-                let direct = transpose.unwrap_or(m == 1);
+                let direct = transpose.unwrap_or(lazy.is_some() || m == 1);
                 checkpoint(&mut live[m], &mut saved[m], direct);
                 for c in &mut live[m][0] {
                     c.recording = true;
+                    c.lazy_recovery = lazy.is_some() && m == 1;
                     c.temporal = tuned || (transpose.is_some() && m == 1);
                     assert_eq!(c.previous.is_empty(), !direct);
                 }
@@ -2832,7 +2885,11 @@ fn profile_direct_checkpoint() {
                     layer.commit(
                         &mut live[m][0][i],
                         &mut saved[m][0][i],
-                        if tiles == 1 {
+                        if lazy.as_deref() == Some("full")
+                            || (lazy.as_deref() == Some("one") && i != rep % 6)
+                        {
+                            6
+                        } else if tiles == 1 {
                             (rep + i) % 6 + 1
                         } else {
                             [1, 5, 6, 7, 6 * tiles - 1, 6 * tiles][rep % 6]
@@ -2878,6 +2935,11 @@ fn profile_direct_checkpoint() {
         .stack_size(8 << 20)
         .build()
         .unwrap();
+    if let Ok(mode) = std::env::var("QROX_PROFILE_LAZY") {
+        println!("lazy={mode}");
+        pool.install(|| run::<6>(&layer, file.is_some(), false, 1));
+        return;
+    }
     pool.install(|| {
         run::<1>(&layer, file.is_some(), false, 1);
         run::<6>(&layer, file.is_some(), false, 1);
@@ -3221,23 +3283,44 @@ fn short_batched_recovery_matches_serial() {
     let bas = std::array::from_fn(|i| std::array::from_fn(|t| sample(t)[i]));
     let rows: Vec<_> = (0..36).flat_map(sample).collect();
     let qkv = rows.as_chunks::<6>().0;
-    for width in [4, 5] {
+    for width in [4, 5, 6] {
         for keep in 1..=width {
             let mut saved = Cache::default();
             layer.recover_reference(&mut saved, &bas, qkv, 2);
             let mut expected = saved.clone();
             layer.recover_reference(&mut expected, &bas, qkv, keep);
-            let mut live = saved.clone();
-            layer.recover_reference(&mut live, &bas, qkv, width);
-            live.projected.push((bas, qkv[..8192].to_vec()));
-            live.recorded = width;
-            live.recording = true;
-            live.previous = std::mem::take(&mut saved.state.0);
-            layer.commit(&mut live, &mut saved, keep);
-            assert_eq!(live.recorded, 0);
-            assert!(live.projected.is_empty() && live.previous.is_empty());
-            assert!(live.history.past == expected.history.past);
-            assert!(live.state.0 == expected.state.0);
+            for lazy in [false, true] {
+                let mut saved = saved.clone();
+                let mut live = saved.clone();
+                layer.recover_reference(&mut live, &bas, qkv, width);
+                if lazy {
+                    live.lane = keep % 6;
+                    live.steps = (0..width.min(5))
+                        .map(|t| {
+                            let scatter = |v: &[f32; 6]| {
+                                let mut out = [f32::NAN; 6];
+                                out[live.lane] = v[t];
+                                out
+                            };
+                            std::sync::Arc::new(ProjectionStep {
+                                ba: bas.each_ref().map(scatter),
+                                qkv: qkv[..8192].iter().map(scatter).collect(),
+                            })
+                        })
+                        .collect();
+                } else {
+                    live.projected.push((bas, qkv[..8192].to_vec()));
+                }
+                live.recorded = width;
+                live.recording = true;
+                live.previous = std::mem::take(&mut saved.state.0);
+                layer.commit(&mut live, &mut saved, keep);
+                assert!(live.steps.is_empty());
+                assert_eq!(live.recorded, 0);
+                assert!(live.projected.is_empty() && live.previous.is_empty());
+                assert!(live.history.past == expected.history.past);
+                assert!(live.state.0 == expected.state.0);
+            }
         }
     }
 }
