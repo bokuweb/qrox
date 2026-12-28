@@ -1827,11 +1827,10 @@ fn profile_gdn16() {
         }
         return;
     }
-    profile_single_layer(&pool, synthetic_projection_layer(), false);
+    profile_single_layer(&pool, synthetic_projection_layer(513), false);
 }
 #[cfg(all(test, feature = "runtime"))]
-fn synthetic_projection_layer() -> Layer {
-    let mut seed = 513u32;
+fn synthetic_projection_layer(mut seed: u32) -> Layer {
     let mut matrix = |width: usize, rows: usize| Matrix {
         width,
         rows,
@@ -2486,7 +2485,7 @@ fn profile_direct_checkpoint() {
         let idx = Index::scan(&mut r).unwrap();
         Layer::load(&idx, &mut r, 0).unwrap()
     } else {
-        synthetic_projection_layer()
+        synthetic_projection_layer(513)
     };
     fn run<const N: usize>(layer: &Layer, real: bool) {
         let mut live: [Vec<[Cache; N]>; 2] = std::array::from_fn(|_| {
@@ -2564,5 +2563,68 @@ fn profile_direct_checkpoint() {
     pool.install(|| {
         run::<1>(&layer, file.is_some());
         run::<6>(&layer, file.is_some());
+    });
+}
+
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+#[ignore = "stream all 30 synthetic GDN layers with separate recurrent states"]
+fn profile_projection_stream() {
+    assert!(std::env::var_os("QROX_FIRST_SHARD").is_none());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    let mut layers: Vec<_> = (513..543).map(synthetic_projection_layer).collect();
+    let rows = crate::parallel::vnni::probe_rows(&layers[0].qkvz.blocks, false).0;
+    pool.broadcast(|_| crate::parallel::SINGLE_ROWS.set(rows));
+    pool.install(||{
+        let mut caches=vec![vec![Cache::default();30];4];
+        for c in caches.iter_mut().flatten() {
+            c.pipeline=true;
+            c.pipeline32=true;
+        }
+        let start=Instant::now();
+        let bytes:usize=layers.iter_mut().map(|l|l.stripe_projections(true,true)).sum();
+        let pack_ms=start.elapsed().as_millis();
+        assert_eq!(bytes, 1020<<20);
+        let mut times=[const {Vec::new()};4];
+        for rep in 0..20 {
+            let inputs:Vec<_>=(0..30).map(|i|sample(rep*30+i)).collect();
+            let mut expected: Option<Vec<[f32;2048]>>=None;
+            for j in 0..4 {
+                let i=(rep+j)%4;
+                for l in &mut layers {
+                    assert_eq!(l.stripe_projections(i&1!=0,i&2!=0),0);
+                }
+                let mut output=Vec::with_capacity(30);
+                let start=Instant::now();
+                for ((l,c),x) in layers.iter().zip(&mut caches[i]).zip(&inputs){
+                    output.push(l.step(c,x));
+                }
+                let us=start.elapsed().as_micros();
+                if rep>=4 {times[i].push(us);}
+                if let Some(reference)=&expected {
+                    assert!(reference.iter().flatten().zip(output.iter().flatten()).all(|(a,b)|a.is_finite()&&a.to_bits()==b.to_bits()));
+                } else {expected=Some(output);}
+            }
+        }
+        for others in &caches[1..] {
+            for (a,b) in caches[0].iter().zip(others) {
+                assert_eq!(a.history.past,b.history.past);
+                assert!(a.state.0.iter().zip(&b.state.0).all(|(x,y)|x.is_finite()&&x.to_bits()==y.to_bits()));
+            }
+        }
+        let med=times.map(|mut v|{v.sort_unstable();(v[7]+v[8]) as f64/2.});
+        println!("gdn16_stream threads=4 rows={rows} pack_ms={pack_ms} original_input_output_both_us={med:?}");
     });
 }
