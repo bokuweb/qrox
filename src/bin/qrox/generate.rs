@@ -3,6 +3,36 @@ use super::*;
 use crate::{gguf::Ngrams, ple, qsa};
 use std::{fs::File, io::BufReader, time::Duration};
 
+#[cfg(unix)]
+fn usage() -> io::Result<libc::rusage> {
+    let mut r = std::mem::MaybeUninit::uninit();
+    // SAFETY: getrusage initializes the entire output on success.
+    unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, r.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(r.assume_init())
+    }
+}
+#[cfg(unix)]
+fn report_usage(phase: &str, a: &libc::rusage, b: &libc::rusage, wall: Duration) {
+    let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
+    let cpu = seconds(b.ru_utime) - seconds(a.ru_utime) + seconds(b.ru_stime) - seconds(a.ru_stime);
+    let cores = cpu / wall.as_secs_f64().max(1e-9);
+    let peak = b.ru_maxrss as f64
+        / if cfg!(target_os = "macos") {
+            1048576.
+        } else {
+            1024.
+        };
+    println!(
+        "usage={phase} minor={} major={} cpu_ms={:.2} cores={cores:.2} process_peak_mib={peak:.1}",
+        b.ru_minflt - a.ru_minflt,
+        b.ru_majflt - a.ru_majflt,
+        cpu * 1000.
+    );
+}
+
 enum Block {
     Gdn(Linear<gdn::Layer>),
     Qsa(Linear<qsa::Layer>),
@@ -97,6 +127,10 @@ pub fn run(
         target_feature = "f16c",
         target_feature = "fma"
     ));
+    #[cfg(unix)]
+    let prefetch_flags = flags("QROX_PREFETCH_EXPERTS", "0")?;
+    #[cfg(unix)]
+    let random_flags = flags("QROX_RANDOM_MAP", "0")?;
     let apple_dot = cfg!(all(
         target_os = "macos",
         target_arch = "aarch64",
@@ -202,6 +236,20 @@ pub fn run(
     let (mut prefer_zmm, mut preferred_rows) = (None, None);
     let mut reference = None;
     for (round, t) in threads.into_iter().enumerate() {
+        #[cfg(unix)]
+        if std::env::var_os("QROX_RANDOM_MAP").is_some() {
+            let random = random_flags[round % random_flags.len()];
+            model.idx.expert_map.as_ref().unwrap().advise(if random {
+                memmap2::Advice::Random
+            } else {
+                memmap2::Advice::Normal
+            })?;
+            println!("random_map={random}");
+        }
+        #[cfg(unix)]
+        let prefetch = prefetch_flags[round % prefetch_flags.len()];
+        #[cfg(unix)]
+        println!("prefetch_experts={prefetch}");
         let grouped = options[round % options.len()];
         let fused = fusion[round % fusion.len()];
         let temporal = temporal_flags[round % temporal_flags.len()];
@@ -227,6 +275,10 @@ pub fn run(
             };
             ffn.parallel_router = rows;
             ffn.split_experts = split;
+            #[cfg(unix)]
+            {
+                ffn.prefetch = prefetch;
+            }
         }
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(t)
@@ -678,6 +730,10 @@ impl Model {
         let prompt = ids.iter().map(Vec::len).min().unwrap();
         let offsets: [usize; N] = std::array::from_fn(|i| ids[i].len() - prompt);
         let start = Instant::now();
+        #[cfg(unix)]
+        let initial = usage()?;
+        #[cfg(unix)]
+        let mut boundary = None;
         let prefix = if execution.prefix && N == 6 {
             shared_prefix(ids)
         } else {
@@ -873,12 +929,24 @@ impl Model {
             times[3] += timer.elapsed();
             if pos == prompt {
                 elapsed = start.elapsed();
+                #[cfg(unix)]
+                {
+                    boundary = Some(usage()?);
+                }
                 times.fill(Duration::ZERO);
                 first_stages = stages;
                 stages.fill([Duration::ZERO; 3]);
             }
         }
         let total = start.elapsed();
+        #[cfg(unix)]
+        if let Some(mid) = boundary {
+            let end = usage()?;
+            report_usage("first", &initial, &mid, elapsed);
+            if count > 1 {
+                report_usage("decode", &mid, &end, total - elapsed);
+            }
+        }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if execution.lookup {
             println!("lookup attempts={attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} reuse={} recovered={recovered} recovery_ms={:.2}",attempts*5,ms(checkpoint_time),execution.reuse,ms(recovery_time));

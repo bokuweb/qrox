@@ -48,6 +48,8 @@ fn generation_preserves_rust_sequences_across_workers() {
         .env("QROX_PACK_Q8", "0,1")
         .env("QROX_TILED_HEAD", "0,1")
         .env("QROX_PRUNE_LAST", "0,1")
+        .env("QROX_PREFETCH_EXPERTS", "0,1")
+        .env("QROX_RANDOM_MAP", "0,1")
         .output()
         .unwrap();
     assert!(
@@ -66,6 +68,23 @@ fn generation_preserves_rust_sequences_across_workers() {
         "seq=5 ids=[20, 2, 198, 48, 25, 17, 10, 18]",
     ];
     assert_eq!(results, expected.repeat(2));
+    #[cfg(unix)]
+    for phase in ["first", "decode"] {
+        let prefix = format!("usage={phase} ");
+        let reports: Vec<_> = log.lines().filter(|s| s.starts_with(&prefix)).collect();
+        assert_eq!(reports.len(), 2);
+        for row in reports {
+            for field in ["minor=", "major=", "cpu_ms=", "cores=", "process_peak_mib="] {
+                let v = row
+                    .split_whitespace()
+                    .find_map(|s| s.strip_prefix(field))
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap();
+                assert!(v.is_finite() && v >= 0., "{row}");
+            }
+        }
+    }
 }
 
 #[cfg(feature = "runtime")]

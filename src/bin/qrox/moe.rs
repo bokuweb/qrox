@@ -267,17 +267,35 @@ pub struct Layer {
     pub parallel_router: bool,
     #[cfg(feature = "runtime")]
     pub split_experts: bool,
+    #[cfg(all(unix, feature = "runtime"))]
+    pub prefetch: bool,
     router: Vec<f32>,
     shared: super::shared::Shared,
     experts: Vec<[Matrix; 3]>,
 }
 impl Layer {
+    // Hint only the selected weight ranges, in projection order. Failed
+    // advice never affects the ordinary demand-paged computation.
+    #[cfg(all(unix, feature = "runtime"))]
+    fn prefetch_experts(&self, ids: impl Iterator<Item = usize> + Clone) {
+        for projection in 0..3 {
+            for id in ids.clone() {
+                if let super::gguf::ExpertData::Mapped(map, range) = &self.experts[id][projection].1
+                {
+                    let _ = map.advise_range(memmap2::Advice::WillNeed, range.start, range.len());
+                }
+            }
+        }
+    }
+
     pub fn load(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<Self> {
         Ok(Self {
             #[cfg(feature = "runtime")]
             parallel_router: false,
             #[cfg(feature = "runtime")]
             split_experts: false,
+            #[cfg(all(unix, feature = "runtime"))]
+            prefetch: false,
             router: load_router(r, idx, layer)?,
             shared: super::shared::Shared::load(idx, r, layer)?,
             experts: (0..256)
@@ -293,6 +311,10 @@ impl Layer {
         } else {
             route(&self.router, x)
         };
+        #[cfg(all(unix, feature = "runtime"))]
+        if self.prefetch {
+            self.prefetch_experts(top.iter().map(|v| v.0));
+        }
         let mut outputs = vec![[0.; 2048]; 8];
         outputs
             .par_iter_mut()
@@ -325,6 +347,15 @@ impl Layer {
         assert_eq!(inputs.len(), top.len());
         let mut jobs: [(usize, usize); J] = std::array::from_fn(|i| (top[i / 8][i % 8].0, i));
         jobs.sort_unstable();
+        #[cfg(unix)]
+        if self.prefetch {
+            self.prefetch_experts(
+                jobs.iter()
+                    .enumerate()
+                    .filter(|(i, j)| *i == 0 || jobs[i - 1].0 != j.0)
+                    .map(|(_, j)| j.0),
+            );
+        }
         // Undo the job permutation before accumulating in router order.
         let mut index = [0; J];
         for (j, &(_, slot)) in jobs.iter().enumerate() {

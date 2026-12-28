@@ -9,8 +9,9 @@ panic = "abort"
 
 [features]
 default = ["runtime"]
-runtime = ["dep:memmap2", "dep:rayon"]
+runtime = ["dep:libc", "dep:memmap2", "dep:rayon"]
 
 [dependencies]
+libc = { version = "0.2", optional = true }
 memmap2 = { version = "0.9", optional = true }
 rayon = { version = "1.11", optional = true }
