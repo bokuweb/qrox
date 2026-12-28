@@ -237,6 +237,10 @@ fn mm(m: &Matrix, x: &[f32]) -> Vec<f32> {
     let y = multiply::<B>(m, x);
     (0..B).flat_map(|t| y.iter().map(move |v| v[t])).collect()
 }
+#[cfg(test)]
+thread_local! {
+    static REFERENCE_CONV: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
 impl Conv {
     fn pre(&self, r: &[f32]) -> (Vec<f32>, Vec<f32>) {
         let mut x = r.to_vec();
@@ -244,8 +248,97 @@ impl Conv {
             norm(row, &self.norm)
         }
         let p = mm(&self.proj, &x);
-        (self.apply(&x, &p, 0), p)
+        #[cfg(test)]
+        if REFERENCE_CONV.get() {
+            return (self.apply(&x, &p, 0), p);
+        }
+        self.convolve::<false>(&mut x, &[], &p);
+        (x, p)
     }
+
+    // The pre-convolution overwrites x backwards so t-1 is still intact.
+    // The post-convolution reads a separate projection and adds directly to r.
+    fn convolve<const ADD: bool>(&self, dst: &mut [f32], src: &[f32], p: &[f32]) {
+        assert_eq!(dst.len(), B * H);
+        if ADD {
+            assert_eq!(src.len(), B * H);
+        }
+        let side = if ADD { 2 } else { 0 };
+        let base = &self.base[side * H..(side + 2) * H];
+        for t in (0..B).rev() {
+            let (past, rows) = dst.split_at_mut(t * H);
+            let prev = if ADD { &src[..t * H] } else { &past[..] };
+            let factors = &p[t * 512 + side * 128..t * 512 + side * 128 + 256];
+            let row = &mut rows[..H];
+            for (g, y) in row.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                let c = g * 16;
+                let input = if ADD {
+                    &src[t * H + c..t * H + c + 16]
+                } else {
+                    &y[..]
+                };
+                // LLVM otherwise vectorizes across groups using strided gathers.
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+                {
+                    use std::arch::x86_64::*;
+                    // Each input and output group has 16 channels. c+16 <= H,
+                    // and base contains two full rows. Read y before overwriting it.
+                    unsafe {
+                        let mul = |a: &[f32], offset: usize, f: f32| {
+                            _mm512_mul_ps(
+                                _mm512_loadu_ps(a.as_ptr()),
+                                _mm512_add_ps(
+                                    _mm512_loadu_ps(base.as_ptr().add(offset)),
+                                    _mm512_set1_ps(f),
+                                ),
+                            )
+                        };
+                        let mut v = _mm512_add_ps(_mm512_setzero_ps(), mul(input, c, factors[g]));
+                        if t != 0 {
+                            let last = &prev[(t - 1) * H + c..(t - 1) * H + c + 16];
+                            v = _mm512_add_ps(v, mul(last, H + c, factors[128 + g]));
+                        }
+                        if ADD {
+                            v = _mm512_add_ps(_mm512_loadu_ps(y.as_ptr()), v);
+                        }
+                        _mm512_storeu_ps(y.as_mut_ptr(), v);
+                    }
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+                {
+                    let mut v = [0f32; 16];
+                    for i in 0..16 {
+                        v[i] += input[i] * (base[c + i] + factors[g]);
+                    }
+                    if t != 0 {
+                        let last = &prev[(t - 1) * H + c..(t - 1) * H + c + 16];
+                        for i in 0..16 {
+                            v[i] += last[i] * (base[H + c + i] + factors[128 + g]);
+                        }
+                    }
+                    if ADD {
+                        for i in 0..16 {
+                            y[i] += v[i];
+                        }
+                    } else {
+                        *y = v;
+                    }
+                }
+            }
+        }
+    }
+    fn add(&self, r: &mut [f32], x: &[f32], p: &[f32]) {
+        #[cfg(test)]
+        if REFERENCE_CONV.get() {
+            for (a, b) in r.iter_mut().zip(self.apply(x, p, 1)) {
+                *a += b;
+            }
+            return;
+        }
+        self.convolve::<true>(r, x, p);
+    }
+
+    #[cfg(test)]
     fn apply(&self, x: &[f32], p: &[f32], side: usize) -> Vec<f32> {
         let mut y = vec![0.; x.len()];
         for t in 0..B {
@@ -258,11 +351,6 @@ impl Conv {
             }
         }
         y
-    }
-    fn add(&self, r: &mut [f32], x: &[f32], p: &[f32]) {
-        for (a, b) in r.iter_mut().zip(self.apply(x, p, 1)) {
-            *a += b
-        }
     }
 }
 fn attention_per_head(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
@@ -1074,13 +1162,20 @@ mod tests {
     fn profile_dflash_keys() {
         compare_layers(LayerProfile::Keys);
     }
+    #[test]
+    #[ignore = "needs pinned DFlash2 weights"]
+    fn profile_dflash_fused_layers() {
+        compare_layers(LayerProfile::Conv);
+    }
     enum LayerProfile {
+        Conv,
         Heads,
         Paired,
         Keys,
     }
 
     fn compare_layers(profile: LayerProfile) {
+        let conv = matches!(profile, LayerProfile::Conv);
         let paired = matches!(profile, LayerProfile::Paired);
         let keys = matches!(profile, LayerProfile::Keys);
         let w = Weights::load(std::env::var_os("QROX_DFLASH").unwrap()).unwrap();
@@ -1103,6 +1198,7 @@ mod tests {
                     let mut x: Vec<_> = (0..B * H).map(val).collect();
                     let start = Instant::now();
                     let rope = rotations(pos);
+                    REFERENCE_CONV.set(conv && mode == 0);
                     for l in &w.layers {
                         if keys {
                             l.forward::<true>(
@@ -1111,7 +1207,7 @@ mod tests {
                                 &rope,
                                 [grouped_keys::<1>, attention_grouped][mode],
                             );
-                        } else if paired && mode == 1 {
+                        } else if conv || (paired && mode == 1) {
                             l.forward::<true>(&mut x, &history, &rope, attention)
                         } else if paired {
                             l.forward::<false>(&mut x, &history, &rope, attention)
@@ -1124,6 +1220,7 @@ mod tests {
                             )
                         }
                     }
+                    REFERENCE_CONV.set(false);
                     times[mode].push(start.elapsed().as_secs_f64() * 1000.);
                     let bits: Vec<_> = x.iter().map(|v| v.to_bits()).collect();
                     assert_eq!(&bits, reference.get_or_insert_with(|| bits.clone()));
@@ -1134,7 +1231,12 @@ mod tests {
                 t.sort_by(f64::total_cmp);
                 (t[5] + t[6]) / 2.
             });
-            if keys {
+            if conv {
+                println!(
+                    "threads={} pos={pos} original_ms={before:.3} fused_ms={after:.3}",
+                    pool.current_num_threads()
+                );
+            } else if keys {
                 println!(
                     "threads={} pos={pos} original_ms={before:.3} keys_ms={after:.3}",
                     pool.current_num_threads()
@@ -1462,13 +1564,73 @@ mod tests {
         x[..H].fill(3.);
         let mut p = vec![0.; 512 * B];
         p[512 + 1] = 4.;
-        let y = c.apply(&x, &p, 0);
+        let mut y = x.clone();
+        c.convolve::<false>(&mut y, &[], &p);
         assert_eq!(
             (y[0], y[H + 15], y[H + 16], y[H + 31], y[H + 32]),
             (0., 6., 10., 10., 6.)
         );
-        assert_eq!(c.apply(&x, &p, 1)[0], -3.);
+        c.add(&mut y, &x, &p);
+        assert_eq!(y[0], -3.);
     }
+    fn conv_case(rounds: usize) {
+        let values = |n, seed| {
+            (0..n)
+                .map(|i: usize| ((i * seed % 503usize) as f32 - 251.) / 101.)
+                .collect::<Vec<_>>()
+        };
+        let c = Conv {
+            base: values(4 * H, 73usize),
+            proj: Matrix {
+                blocks: Default::default(),
+                rows: 0,
+                width: 0,
+            },
+            norm: vec![],
+        };
+        let mut x = values(B * H, 97usize);
+        x[0] = -0.;
+        let p = values(B * 512, 83usize);
+        let r = values(B * H, 59usize);
+        let mut times = [vec![], vec![]];
+        for step in 0..rounds {
+            let mut reference = None;
+            for mode in [step % 2, 1 - step % 2] {
+                let mut y = x.clone();
+                let mut z = r.clone();
+                let start = Instant::now();
+                if mode == 0 {
+                    y = c.apply(&y, &p, 0);
+                    for (a, b) in z.iter_mut().zip(c.apply(&y, &p, 1)) {
+                        *a += b;
+                    }
+                } else {
+                    c.convolve::<false>(&mut y, &[], &p);
+                    c.add(&mut z, &y, &p);
+                }
+                times[mode].push(start.elapsed().as_nanos());
+                let bits: Vec<_> = y.iter().chain(&z).map(|a| a.to_bits()).collect();
+                assert_eq!(&bits, reference.get_or_insert_with(|| bits.clone()));
+            }
+        }
+        if rounds > 1 {
+            let [before, after] = times.map(|mut v| {
+                v.sort_unstable();
+                v[rounds / 2]
+            });
+            println!("conv rounds={rounds} original_ns={before} fused_ns={after}");
+        }
+    }
+    #[test]
+    fn in_place_conv_bits() {
+        conv_case(2);
+    }
+    #[test]
+    #[ignore = "time DFlash2 convolution pair"]
+    fn profile_dflash_conv() {
+        conv_case(1000);
+    }
+
     #[test]
     fn shared_rotations_match_per_head_bits() {
         fn reference(x: &mut [f32], w: &[f32], pos: usize) {

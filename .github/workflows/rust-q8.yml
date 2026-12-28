@@ -1,5 +1,11 @@
 name: Rust CPU kernels
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      dflash_conv:
+        description: Compare reference and fused DFlash2 convolutions only
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -13,6 +19,15 @@ jobs:
       - name: Test native Rust kernels and compare to pinned ggml
         run: |
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.dflash_conv }}" == true ]]; then
+            grep -qw avx512f /proc/cpuinfo || exit 0
+            export RUSTFLAGS="-C target-cpu=native"
+            cargo test --release --locked --bin qrox in_place_conv_bits causal_grouped_conv
+            for i in 1 2 3; do
+              cargo test --release --locked --bin qrox profile_dflash_conv -- --ignored --nocapture
+            done
+            exit 0
+          fi
           RUSTFLAGS="-C target-cpu=native" cargo test --locked
           if ! grep -qw avx512_vnni /proc/cpuinfo; then
             echo "No native VNNI. Running correctness checks only under QEMU."
