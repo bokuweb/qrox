@@ -29,7 +29,7 @@ fn split<T: Send, U: Sync>(
 pub fn matvec(w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
     split(w, x, out, x.len(), single_kernel())
 }
-fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
+pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
     match SINGLE_ROWS.get() {
         2 => q8::matvec_rows::<2>,
         8 => q8::matvec_rows::<8>,

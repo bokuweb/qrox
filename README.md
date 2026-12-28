@@ -12,7 +12,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [30位置にまとめた場合の計測](profiles/m1-qwen4/rust-ffn30.md) は `QROX_FFN30=1` で試せる。
 [単独入力の連続6位置をまとめる処理](profiles/m1-qwen4/rust-prefill.md) は `--generate` の入力処理に適用する。標準設定では生成中は1位置ずつ処理する。
 [長文生成時の QSA 並列化](profiles/m1-qwen4/rust-qsa-parallel.md) では、128位置以降のヘッド分割とインデクサーの並列化を比較した。[複数ヘッドでキーを共有する実験](profiles/m1-qwen4/rust-qsa-keys.md) は `QROX_QSA_KEYS=1` で試せる。
-[GDN の状態更新から量子化までの並列化](profiles/m1-qwen4/rust-gdn-fusion.md) は `QROX_GDN_FUSED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。
+[GDN の状態更新から量子化までの並列化](profiles/m1-qwen4/rust-gdn-fusion.md) は `QROX_GDN_FUSED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。 [同じキーを使う2ヘッドをまとめる試作](profiles/m1-qwen4/rust-gdn-pipeline.md) は `QROX_GDN_PIPELINE=1` で有効になる。
 [語彙出力の最大値探索と最終層の入力処理](profiles/m1-qwen4/rust-tiled-head.md) は既定で有効。`QROX_TILED_HEAD=0` と `QROX_PRUNE_LAST=0` で個別に無効化できる。
 
 [IQ4_XS の VNNI 最適化と実測](profiles/rust-iq4-vnni.md) は Q4 モデルの一部の Expert に適用する。

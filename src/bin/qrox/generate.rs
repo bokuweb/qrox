@@ -44,6 +44,7 @@ struct Execution {
     qsa_parallel: bool,
     share_keys: bool,
     gdn_fused: bool,
+    pipeline: bool,
     temporal: bool,
     lookup: bool,
     reuse: bool,
@@ -172,6 +173,7 @@ pub fn run(
     let wide = flags("QROX_FFN30", "0")?;
     let options = flags("QROX_GROUPED", "1")?;
     let temporal_flags = flags("QROX_GDN_TEMPORAL", "0")?;
+    let pipelines = flags("QROX_GDN_PIPELINE", "0")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
     let heads = flags("QROX_QSA_PARALLEL", "1")?;
     let key_flags = flags("QROX_QSA_KEYS", "0")?;
@@ -255,6 +257,8 @@ pub fn run(
         let fused = fusion[round % fusion.len()];
         let temporal = temporal_flags[round % temporal_flags.len()];
         println!("gdn_temporal={temporal}");
+        let pipeline = pipelines[round % pipelines.len()];
+        println!("gdn_pipeline={pipeline}");
         println!("gdn_fused={fused}");
         let parallel = heads[round % heads.len()];
         let share_keys = key_flags[round % key_flags.len()];
@@ -334,6 +338,7 @@ pub fn run(
             qsa_parallel: parallel,
             share_keys,
             gdn_fused: fused,
+            pipeline,
             temporal,
             prefix: prefix_flags[round % prefix_flags.len()],
             parallel_ple: ple_flags[round % ple_flags.len()],
@@ -719,6 +724,7 @@ impl Model {
             .map(|_| std::array::from_fn(|_| Default::default()))
             .collect();
         for cache in gdn.iter_mut().flatten() {
+            cache.pipeline = execution.pipeline;
             cache.temporal = execution.temporal;
             cache.set_fusion(execution.gdn_fused);
         }

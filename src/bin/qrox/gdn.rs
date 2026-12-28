@@ -228,18 +228,38 @@ impl State {
         let start = (head % 16) * D;
         let q: &[f32; D] = x.qkv[start..start + D].try_into().unwrap();
         let k: &[f32; D] = x.qkv[2048 + start..2048 + start + D].try_into().unwrap();
-        let decay = x.g[head].exp();
+        Self::update_rows::<FAST>(
+            q,
+            k,
+            &x.qkv[4096 + head * D..][..D],
+            x.g[head],
+            x.beta[head],
+            rows,
+            dst,
+        );
+    }
+    #[inline(always)]
+    fn update_rows<const FAST: bool>(
+        q: &[f32; D],
+        k: &[f32; D],
+        values: &[f32],
+        g: f32,
+        beta: f32,
+        rows: &mut [f32],
+        dst: &mut [f32],
+    ) {
+        let decay = g.exp();
         for (j, row) in rows.as_chunks_mut::<D>().0.iter_mut().enumerate() {
-            let val = x.qkv[4096 + head * D + j];
+            let val = values[j];
             let sum = if FAST {
                 // Fuse scaling with prediction, then update with readout.
-                fused(row, q, k, decay, val, x.beta[head])
+                fused(row, q, k, decay, val, beta)
             } else {
                 for v in row.iter_mut() {
                     *v *= decay
                 }
                 let pred = (0..D).map(|i| row[i] * k[i]).sum::<f32>();
-                let delta = (val - pred) * x.beta[head];
+                let delta = (val - pred) * beta;
                 for i in 0..D {
                     row[i] += k[i] * delta
                 }
@@ -335,6 +355,8 @@ pub struct Cache {
     history: History,
     state: State,
     #[cfg(feature = "runtime")]
+    pub(super) pipeline: bool,
+    #[cfg(feature = "runtime")]
     pub(super) temporal: bool,
     #[cfg(feature = "runtime")]
     pub(super) recording: bool,
@@ -403,7 +425,75 @@ impl Layer {
             });
         std::array::from_fn(|t| std::array::from_fn(|i| packed[i / (D / 32)][t][i % (D / 32)]))
     }
+    // Two value heads share each Q/K pair. Each job owns their history and
+    // recurrent state through Q8 packing, with one barrier before ssm_out.
+    #[cfg(feature = "runtime")]
+    fn pipeline(&self, cache: &mut Cache, x: &[f32; 2048]) -> [f32; 2048] {
+        use rayon::prelude::*;
+        let input = x.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
+        let kernel = crate::parallel::single_kernel();
+        let mut ba = [0.; 64];
+        assert!(kernel(&self.ba.blocks, &input, &mut ba));
+        let project = |i: usize| {
+            let mut row = [0.; D];
+            let span = D * input.len();
+            assert!(kernel(
+                &self.qkvz.blocks[i * span..][..span],
+                &input,
+                &mut row
+            ));
+            row
+        };
+        cache.history.past.resize(8192, [0.; 3]);
+        let (qh, rest) = cache.history.past.split_at_mut(16 * D);
+        let (kh, rest) = rest.split_at_mut(16 * D);
+        let (va, vb) = rest.split_at_mut(16 * D);
+        let (sa, sb) = cache.state.0.split_at_mut(16 * D * D);
+        let mut blocks = [qrox::q8::Block {
+            scale: [0; 2],
+            values: [0; 32],
+        }; V / 32];
+        let (oa, ob) = blocks.split_at_mut(V / 64);
+        (
+            qh.par_chunks_mut(D),
+            kh.par_chunks_mut(D),
+            va.par_chunks_mut(D),
+            vb.par_chunks_mut(D),
+            sa.par_chunks_mut(D * D),
+            sb.par_chunks_mut(D * D),
+            oa.par_chunks_mut(D / 32),
+            ob.par_chunks_mut(D / 32),
+        )
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(i, (hq, hk, ha, hb, a, b, da, db))| {
+                let mut q = project(i);
+                let mut k = project(i + 16);
+                self.channel(i, &mut q, hq);
+                self.channel(i + 16, &mut k, hk);
+                for (head, h, rows, dst) in [(i, ha, a, da), (i + 16, hb, b, db)] {
+                    let mut v = project(32 + head);
+                    let z = project(64 + head);
+                    self.channel(32 + head, &mut v, h);
+                    let t = ba[head + H] + self.bias[head];
+                    let g = (t.max(0.) + (-t.abs()).exp().ln_1p()) * self.a[head];
+                    let mut y = [0.; D];
+                    State::update_rows::<true>(&q, &k, &v, g, sigmoid(ba[head]), rows, &mut y);
+                    self.gate_head(&mut y, &z);
+                    for (block, x) in dst.iter_mut().zip(y.as_chunks::<32>().0) {
+                        *block = quant(x);
+                    }
+                }
+            });
+        let mut out = [0.; 2048];
+        assert!(matvec(&self.out.blocks, &blocks, &mut out));
+        out
+    }
     pub fn step(&self, cache: &mut Cache, x: &[f32; 2048]) -> [f32; 2048] {
+        #[cfg(feature = "runtime")]
+        if cache.pipeline && !cache.history.serial && crate::parallel::active() {
+            return self.pipeline(cache, x);
+        }
         let inp = self.prepare(&mut cache.history, x);
         #[cfg(feature = "runtime")]
         if !cache.history.serial && crate::parallel::active() {
@@ -754,11 +844,12 @@ fn profile_fusion() {
     for layer in [0, 17, 38] {
         let m = Layer::load(&idx, &mut r, layer).unwrap();
         pool.install(|| {
-            for mode in ["single", "prompt", "six", "temporal"] {
+            for mode in ["pipeline", "single", "prompt", "six", "temporal"] {
                 let mut caches: [[Cache; 6]; 2] = Default::default();
                 for c in &mut caches[0] {
-                    c.set_fusion(mode == "temporal");
+                    c.set_fusion(matches!(mode, "temporal" | "pipeline"));
                 }
+                caches[1][0].pipeline = mode == "pipeline";
                 caches[1][0].temporal = mode == "temporal";
                 let mut times: [Vec<_>; 2] = Default::default();
                 for t in 0..69 {
@@ -767,7 +858,9 @@ fn profile_fusion() {
                     for i in [t % 2, 1 - t % 2] {
                         let now = Instant::now();
                         match mode {
-                            "single" => outputs[i][0] = m.step(&mut caches[i][0], &xs[0]),
+                            "single" | "pipeline" => {
+                                outputs[i][0] = m.step(&mut caches[i][0], &xs[0])
+                            }
                             "prompt" | "temporal" => {
                                 outputs[i] = m.batch6(&mut caches[i][..1], &xs)
                             }
