@@ -1,4 +1,4 @@
-//! One routed branch, with pre-normalized synthetic input and unit router scale.
+//! One FFN with synthetic input, unit router scale and optional shared expert.
 use super::gguf::Index;
 use qrox::{
     q45,
@@ -66,8 +66,12 @@ impl Matrix {
     }
 }
 type Pair = Vec<[f32; 2048]>;
+enum Job {
+    Routed([Input; 8], Pair),
+    Shared(Box<[f32; 2048]>),
+}
 struct Worker {
-    send: std::sync::mpsc::SyncSender<([Input; 8], Pair)>,
+    send: std::sync::mpsc::SyncSender<Job>,
     recv: std::sync::mpsc::Receiver<Pair>,
 }
 fn run(q: &[Input; 8], batch: &[[Matrix; 3]], outputs: &mut [[f32; 2048]]) {
@@ -97,7 +101,10 @@ fn execute(
         }
     } else {
         for (worker, buf) in workers.iter().zip(&mut outputs[1..]) {
-            worker.send.send((q, std::mem::take(buf))).unwrap();
+            worker
+                .send
+                .send(Job::Routed(q, std::mem::take(buf)))
+                .unwrap();
         }
         run(&q, &weights[..2], &mut outputs[0]);
         for (worker, buf) in workers.iter().zip(&mut outputs[1..]) {
@@ -161,7 +168,7 @@ pub fn profile(
         ]);
     }
     let load = start.elapsed();
-    let mut times = [Vec::new(), Vec::new(), Vec::new()];
+    let mut times: [Vec<_>; 5] = std::array::from_fn(|_| Vec::new());
     let mut buffers = std::array::from_fn(|_| vec![[0.; 2048]; 2]);
     let mut reference = execute(&weights, &ids, &x, &[], &mut buffers);
     if let Some(s) = &shared {
@@ -170,19 +177,36 @@ pub fn profile(
     assert!(reference.iter().all(|v| v.is_finite()));
     std::thread::scope(|scope| {
         let mut workers = Vec::new();
+        let (shared_tx, shared_rx) = std::sync::mpsc::sync_channel(1);
+        let mut tmp = Some(Box::new([0.; 2048]));
+        let shared = shared.as_ref();
         for batch in weights[2..].as_chunks::<2>().0 {
-            let (send, rx) = std::sync::mpsc::sync_channel::<([Input; 8], Pair)>(1);
+            let (send, rx) = std::sync::mpsc::sync_channel::<Job>(1);
             let (tx, recv) = std::sync::mpsc::sync_channel(1);
             workers.push(Worker { send, recv });
+            let shared_tx = shared_tx.clone();
             scope.spawn(move || {
-                while let Ok((q, mut buf)) = rx.recv() {
-                    run(&q, batch, &mut buf);
-                    if tx.send(buf).is_err() {
-                        break;
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        Job::Routed(q, mut buf) => {
+                            run(&q, batch, &mut buf);
+                            if tx.send(buf).is_err() {
+                                break;
+                            }
+                        }
+                        Job::Shared(mut buf) => {
+                            let input = *buf;
+                            buf.fill(0.);
+                            shared.unwrap().add(&input, &mut buf);
+                            if shared_tx.send(buf).is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             });
         }
+        drop(shared_tx);
         for i in 0..23 {
             let start = Instant::now();
             let top = route(black_box(&router), black_box(&x));
@@ -210,13 +234,59 @@ pub fn profile(
                     times[j + 1].push(elapsed);
                 }
             }
+            // The shared branch depends only on the input, so worker zero can
+            // start it during routing. Its routed pair queues behind that job.
+            if let Some(s) = shared {
+                for j in [i % 2, 1 - i % 2] {
+                    let start = Instant::now();
+                    if j == 1 {
+                        let mut input = tmp.take().unwrap();
+                        input.copy_from_slice(&x);
+                        workers[0].send.send(Job::Shared(input)).unwrap();
+                    }
+                    let ids_now = route(black_box(&router), black_box(&x));
+                    assert_eq!(ids_now, ids);
+                    let mut y = execute(&weights, &ids_now, &x, &workers, &mut buffers);
+                    if j == 1 {
+                        let output = shared_rx.recv().unwrap();
+                        for (a, b) in y.iter_mut().zip(output.iter()) {
+                            *a += b;
+                        }
+                        tmp = Some(output);
+                    } else {
+                        s.add(&x, &mut y);
+                    }
+                    let elapsed = start.elapsed();
+                    assert_eq!(y, reference);
+                    if i >= 2 {
+                        times[3 + j].push(elapsed);
+                    }
+                }
+            }
         }
     });
-    let [route, experts, parallel] = times.map(|mut t| {
+    let [route, experts, parallel, serial, overlap] = times.map(|mut t| {
         t.sort_unstable();
-        t[10].as_secs_f64() * 1e6
+        t.get(10).copied().unwrap_or_default().as_secs_f64() * 1e6
     });
-    println!("layer={layer} shared={full} kinds={:?} ids={:?} bytes={} load_ms={:.2} route_us={route:.2} experts_us={experts:.2} four_threads_us={parallel:.2} l2={:.6}",weights[0].each_ref().map(|m|m.0),ids.map(|t|t.0),data.len()+if full{3*2048*512/32*34+2048*4}else{0}+weights.iter().flatten().map(|m|m.1.len()).sum::<usize>(),load.as_secs_f64()*1e3,reference.iter().map(|v|v*v).sum::<f32>().sqrt());
+    let totals = if full {
+        format!(" total_us={serial:.2} overlap_us={overlap:.2}")
+    } else {
+        String::new()
+    };
+    let bytes = data.len()
+        + weights.iter().flatten().map(|m| m.1.len()).sum::<usize>()
+        + if full {
+            3 * 2048 * 512 / 32 * 34 + 2048 * 4
+        } else {
+            0
+        };
+    let kinds = weights[0].each_ref().map(|m| m.0);
+    let selected = ids.map(|v| v.0);
+    let l2 = reference.iter().map(|v| v * v).sum::<f32>().sqrt();
+    println!("layer={layer} shared={full} kinds={kinds:?} ids={selected:?} bytes={bytes} load_ms={:.2} \
+        route_us={route:.2} experts_us={experts:.2} four_threads_us={parallel:.2} l2={l2:.6}{totals}",
+        load.as_secs_f64()*1e3);
     Ok((ids.map(|v| v.0), reference))
 }
 #[test]

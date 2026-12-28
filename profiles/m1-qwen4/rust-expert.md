@@ -32,7 +32,7 @@ EPYC は GitHub Actions の別ホストで、各列内で標準と比較した�
 | 56 | Q5_K、Q6_KをRustで処理 |
 | 1 | Q4_K、Q5_K、Q6_KをRustで処理 |
 
-IQ4_XSはggmlを使用。追加の重みコピーは不要。初回適用は型ごとに `QROX_RUST_EXPERT active` をログ出力。Q4_K gate/up は改良後も標準が速く、UD-Q4_K_M の実測では 56 を選択した。
+測定当時は IQ4_XS に ggml を使用。[現在の Rust 版 IQ4_XS と共有 Expert の検証](rust-ffn.md)も参照。追加の重みコピーは不要。初回適用は型ごとに `QROX_RUST_EXPERT active` をログ出力。Q4_K gate/up は改良後も標準が速く、UD-Q4_K_M の実測では 56 を選択した。
 
 ```sh
 ./build.sh
@@ -64,7 +64,7 @@ target/release/qrox "$SHARD" --moe 16
 target/release/qrox "$SHARD" --moe 32
 ```
 
-SHARD は UD-Q4_K_M の第1ファイル。ヘッダーを一度解析し、F32ルーターで固定の合成入力から上位8個を選び、選択した分の重みだけ読み込む。選択後のsoftmax、単位スケール、Q8_K入力変換、gate/up、SiLU積、再量子化、down、順序固定の加重和をRustで処理する。IQ4_XS、共有Expert、Attention、状態更新、生成は含まない。
+SHARD は UD-Q4_K_M の第1ファイル。ヘッダーを一度解析し、F32ルーターで固定の合成入力から上位8個を選び、選択した分の重みだけ読み込む。選択後のsoftmax、単位スケール、Q8_K入力変換、gate/up、SiLU積、再量子化、down、順序固定の加重和をRustで処理する。この測定当時は IQ4_XS、共有Expert、Attention、状態更新、生成を含まない。
 
 M1 Pro、時間はµs。読み込みとワーカー起動を除き、2回ウォームアップ後に1スレッドと4スレッドの順を交替して21回の中央値。列内の値は試行順。ルーターは別計測。各回の出力2048要素と選択IDがRustの1スレッド版に一致した。ルーターを含む層全体とggmlの数値比較は未実施。
 
