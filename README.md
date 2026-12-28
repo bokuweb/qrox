@@ -107,7 +107,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 [DFlash2 の CPU 先読みと実測](profiles/m1-qwen4/dflash.md) は `QROX_DFLASH=/path/to/model.safetensors` で単独生成時に有効になる。指定した Qwen4 用補助モデルの重みを Rust で読み込み、5候補を本体で検証する。履歴が128位置以上なら過去4位置のキーと値をまとめて処理する。候補の採用が低迷すると休止する。`QROX_LOOKUP=1 QROX_DRAFT_ADAPTIVE=1` を併用すると、履歴から最大36位置をまとめて検証し、候補を作れないときはDFlash2に戻る。既定のモデル構成に追加ダウンロードは不要。
 
-先読み時だけ候補を絞るには `QROX_DFLASH_VOCAB=8192` を追加する。先頭8192行と履歴のトークンを含む範囲を使い、本体の検証では全語彙を使う。[候補選択の測定条件と制約](profiles/m1-qwen4/dflash.md#履歴を使った候補語彙の絞り込み) を参照。
+先読み時だけ候補を絞るには `QROX_DFLASH_VOCAB=8192` を追加する。先頭8192行と履歴のトークンを含む範囲を使い、本体の検証では全語彙を使う。[候補選択の測定条件と制約](profiles/m1-qwen4/dflash.md#履歴を使った候補語彙の絞り込み) を参照。 履歴の周辺行を省く実験は [QROX_DFLASH_SPARSE=1](profiles/m1-qwen4/dflash.md#履歴中のトークンだけを追加する実験) を参照。
 
 [LocalMaxxer の速度比較](https://github.com/LocalMaxxer/LocalMaxxer/blob/9e79fe7884d0c8d0e74fcb51e85db691d7022f88/engine/src/runtime.rs#L2043-L2062) を参考に、先読み有効時に `QROX_DRAFT_RATE=1` を追加すると、単独生成と[6並列生成](profiles/m1-qwen4/rust-lookup6.md)で、各32トークン以上を要求した場合に先読みを実測で制御する。最初の生成トークンに続く3回は通常生成し、以後も通常生成の所要時間を移動平均で更新する。検証3回ごとにキャッシュ復旧を含む確定トークンあたりの時間が通常生成を上回れば12〜96トークン休止する。休止回数は `draft_rate_pauses`。既定は無効。速度比較だけを有効にしても補助モデルは読み込まない。6並列では全系列で確定したトークン数の合計を使う。
 

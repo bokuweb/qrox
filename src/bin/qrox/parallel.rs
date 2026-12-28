@@ -962,8 +962,41 @@ fn shortlist<const N: usize>(
     w: &[Block],
     width: usize,
     pages: Option<&[usize]>,
+    sparse: Option<(usize, &[usize])>,
     project: impl Fn(&[Block], &mut [[f32; N]]) -> bool + Sync,
 ) -> std::io::Result<DraftScores> {
+    // Rank compact indices in vocabulary order so ties keep the lowest token.
+    if let Some((prefix, ids)) = sparse {
+        let mut best = shortlist_rows(prefix + ids.len(), None, |id, rows| {
+            let n = prefix.saturating_sub(id).min(rows.len());
+            let (dense, tail) = rows.split_at_mut(n);
+            if n > 0 && !project(&w[id * width..(id + n) * width], dense) {
+                return false;
+            }
+            if tail.is_empty() {
+                return true;
+            }
+            let start = id + n - prefix;
+            let mut offset = 0;
+            for run in ids[start..start + tail.len()].chunk_by(|a, b| *a + 1 == *b) {
+                let end = offset + run.len();
+                if !project(
+                    &w[run[0] * width..(run[0] + run.len()) * width],
+                    &mut tail[offset..end],
+                ) {
+                    return false;
+                }
+                offset = end;
+            }
+            true
+        })?;
+        for (_, id) in best.iter_mut().flatten() {
+            if *id >= prefix {
+                *id = ids[*id - prefix];
+            }
+        }
+        return Ok(best);
+    }
     shortlist_rows(w.len() / width, pages, |id, rows| {
         project(&w[id * width..(id + rows.len()) * width], rows)
     })
@@ -1044,6 +1077,35 @@ pub(super) fn draft_top16(
     x: &[Block],
     pages: Option<&[usize]>,
 ) -> std::io::Result<DraftScores> {
+    draft_select(w, x, pages, None)
+}
+
+pub(super) fn draft_sparse(
+    w: &[Block],
+    x: &[Block],
+    prefix: usize,
+    history: &[u64],
+) -> std::io::Result<DraftScores> {
+    let width = x.len() / 6;
+    if width == 0 || !(32..=w.len() / width).contains(&prefix) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut ids: Vec<_> = history
+        .iter()
+        .filter_map(|&id| usize::try_from(id).ok())
+        .filter(|&id| (prefix..w.len() / width).contains(&id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    draft_select(w, x, None, Some((prefix, &ids)))
+}
+
+fn draft_select(
+    w: &[Block],
+    x: &[Block],
+    pages: Option<&[usize]>,
+    sparse: Option<(usize, &[usize])>,
+) -> std::io::Result<DraftScores> {
     let width = x.len() / 6;
     if width == 0 || x.len() != 6 * width || w.is_empty() || !w.len().is_multiple_of(width) {
         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -1062,15 +1124,17 @@ pub(super) fn draft_top16(
         let (expand, chosen) = large_choice(width, w.len() / width);
         if EXPAND_Q8.get() || expand {
             let p: Vec<_> = q8::packed::expand(x).collect();
-            return shortlist(w, width, pages, |tile, y| {
+            return shortlist(w, width, pages, sparse, |tile, y| {
                 q8::packed::apply_expanded(tile, &p, y)
             });
         }
         let p: Vec<_> = q8::packed::pack(x).collect();
         let kernel = chosen.unwrap_or_else(|| six_kernel(width));
-        return shortlist(w, width, pages, |tile, y| kernel(tile, &p, y));
+        return shortlist(w, width, pages, sparse, |tile, y| kernel(tile, &p, y));
     }
-    shortlist(w, width, pages, |tile, y| q8::matvec5(tile, &x[width..], y))
+    shortlist(w, width, pages, sparse, |tile, y| {
+        q8::matvec5(tile, &x[width..], y)
+    })
 }
 
 /// Return only the winning vocabulary row per sequence. Each worker keeps

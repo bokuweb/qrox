@@ -130,6 +130,7 @@ pub(super) struct Weights {
     norm: Vec<f32>,
     selector: Matrix,
     vocab: usize,
+    sparse: bool,
     pred: Vec<u8>,
     succ: Vec<u8>,
 }
@@ -170,6 +171,7 @@ impl Weights {
             });
         }
         let w = Self {
+            sparse: std::env::var("QROX_DFLASH_SPARSE").as_deref() == Ok("1"),
             vocab: match std::env::var_os("QROX_DFLASH_VOCAB") {
                 None => V,
                 Some(v) => v
@@ -784,7 +786,6 @@ impl State {
             return Err(invalid());
         }
         let packed = packed_input(&x);
-        let pages = draft_pages(w.vocab, &history[..=pos]);
         let choices = (|| {
             #[cfg(all(
                 target_arch = "x86_64",
@@ -794,8 +795,18 @@ impl State {
                 target_feature = "fma"
             ))]
             if let Some((panels, true)) = &model.head16 {
+                let pages = draft_pages(w.vocab, &history[..=pos]);
                 return crate::parallel::vnni::panel_draft(panels, &packed, pages.as_deref());
             }
+            if w.sparse && w.vocab < V {
+                return crate::parallel::draft_sparse(
+                    &model.out.blocks,
+                    &packed,
+                    w.vocab.next_multiple_of(crate::parallel::DRAFT_PAGE),
+                    &history[..=pos],
+                );
+            }
+            let pages = draft_pages(w.vocab, &history[..=pos]);
             crate::parallel::draft_top16(&model.out.blocks, &packed, pages.as_deref())
         })()?;
         let mut prev = anchor as usize;
@@ -911,6 +922,27 @@ mod tests {
             for bad in [&[][..], &[1, 1], &[3, 1], &[65]] {
                 assert!(crate::parallel::draft_top16(&m.blocks, &packed, Some(bad)).is_err());
             }
+            let ids: Vec<_> = (0..64).chain([65, 127, 130, 2049, 2050]).collect();
+            let subset = Matrix {
+                rows: ids.len(),
+                width: 32,
+                blocks: ids.iter().map(|&i| m.blocks[i]).collect(),
+            };
+            let mut want = old_shortlist(&subset, &x);
+            for (_, id) in want.iter_mut().flatten() {
+                *id = ids[*id];
+            }
+            assert_eq!(
+                want,
+                crate::parallel::draft_sparse(
+                    &m.blocks,
+                    &packed,
+                    64,
+                    &[2050, 2050, 130, 65, 127, 2049, 1, u64::MAX]
+                )
+                .unwrap()
+            );
+            assert!(crate::parallel::draft_sparse(&m.blocks, &packed, 2052, &[]).is_err());
             assert!(draft_pages(V, &[]).is_none());
         };
         check();
@@ -924,6 +956,77 @@ mod tests {
                 crate::parallel::PACK_MIN_ROWS.set(0);
                 check();
             });
+    }
+    #[test]
+    #[ignore = "needs Qwen4 first shard"]
+    fn profile_dflash_sparse() {
+        let mut r =
+            BufReader::new(File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        let (_, out) = load_head(&idx, &mut r).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let history: Vec<u64> = include_str!("../../../profiles/m1-qwen4/variable.ids")
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        for n in [history.len(), 956, 4127, 5780] {
+            let h: Vec<u64> = if n == history.len() {
+                history.clone()
+            } else {
+                (0..n)
+                    .map(|i| {
+                        if i % 3 == 0 {
+                            ((i / 3 * 7919) % V) as u64
+                        } else {
+                            (i % 256) as u64
+                        }
+                    })
+                    .collect()
+            };
+            let mut ids = h.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            let nr = 8192 + ids.iter().filter(|&&id| id >= 8192).count();
+            let pages = draft_pages(8192, &h).unwrap().len() * crate::parallel::DRAFT_PAGE;
+            pool.install(|| {
+                let mut times = [vec![], vec![]];
+                for round in 0..7 {
+                    let x: Vec<f32> = (0..B * H)
+                        .map(|j| (((j * 17 + round * 31) % 131) as f32 - 65.) / 47.)
+                        .collect();
+                    let packed = packed_input(&x);
+                    let mut scores = [None, None];
+                    for mode in [0, 1, 1, 0] {
+                        let start = Instant::now();
+                        let got = if mode == 0 {
+                            crate::parallel::draft_top16(
+                                &out.blocks,
+                                &packed,
+                                draft_pages(8192, &h).as_deref(),
+                            )
+                        } else {
+                            crate::parallel::draft_sparse(&out.blocks, &packed, 8192, &h)
+                        }
+                        .unwrap();
+                        if round > 0 {
+                            times[mode].push(start.elapsed().as_secs_f64() * 1e3);
+                        }
+                        if let Some(prev) = scores[mode] {
+                            assert_eq!(prev, got);
+                        }
+                        scores[mode] = Some(got);
+                    }
+                }
+                let [a, b] = times.map(|mut t| {
+                    t.sort_by(f64::total_cmp);
+                    (t[5] + t[6]) / 2.
+                });
+                eprintln!("history={n} rows={pages}/{nr} pages_ms={a:.3} sparse_ms={b:.3}");
+            });
+        }
     }
     #[test]
     #[ignore = "needs Qwen4 first shard"]
