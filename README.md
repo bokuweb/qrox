@@ -3328,3 +3328,32 @@ QROX_PROMPT_HISTORY=1 QROX_HISTORY_MASS=50 python3 fused_six.py "$model" build/k
 ```
 
 [合成テストのログ](https://github.com/bokuweb/qrox/actions/runs/52193687121)では Xeon 6975P-C の6スレッドで 2048×8192 の投影が1152列（330種類）で210.94→68.60 ms、2046列（350種類）で371.40→80.04 ms。1025列がすべて異なる場合と4096列が2049種類の場合も含め、4ケースで出力がバイト単位で一致した。各1回のカーネル測定。
+
+### EPYC での全文6件の候補検証と長文 Q8
+
+`fused_six.py` の既定は省メモリ用で、重みの再配置を使わない。`--epyc registers4`（UD-Q4_K_M）と `--epyc registers6`（UD-Q6_K）は AVX-512 VNNI がある CPU で追加の重みバッファを使う。通常の workload.py と同じ再配置設定、6件内のスレッドプール共有、PLE キャッシュ、QSA 全層を指定する。このモードでは親プロセスの QROX_ 設定を引き継がない。既存ログの上書きを避けるため新しいログ名を指定する。
+
+```sh
+./build.sh
+./build-fused.sh
+python3 smoke_cases.py >build/key-source.json
+python3 fused_six.py "$model4" build/key-source.json --threads 32 --ubatch 2048 --runs 3 \
+  --epyc registers4 --epyc-log build/q4-fused.log
+python3 fused_six.py "$model6" build/key-source.json --threads 32 --ubatch 2048 --runs 3 \
+  --epyc registers6 --epyc-log build/q6-fused.log
+```
+
+初回のログから Q8、Q6、Q5 の再配置と Q4・IQ4 の有無を検査する。出力 JSON の packed は型別の再配置数、peak_rss_kib は Linux で起動時からの最大常駐メモリ。時間にはモデル読み込みと再配置を含めない。`--history50` で前節の近似を有効にできる。これらの実モデル測定は EPYC では未実施。
+
+`--l2` は QROX_Q8_L2=1 を指定し、32行×6列のレジスタ版で入力を最大384 KiBずつ処理する。入力幅に応じて端数を別処理し、出力ごとの積和順を保つ。初回に QROX_Q8_WINDOW の実行記録がなければ失敗とする。
+
+[AMD EPYC 9V74 の合成試験](https://github.com/bokuweb/qrox/actions/runs/52194884505)と[行列別の記録](profiles/q8-l2-52194884505.txt)。2スレッドで出力層を除く Q8 の9形状を各1個ずつ測定。各行列でウォームアップ後3回計測し、各回の9行列の合計の中央値を使用。通常配置の再配置版（QROX_Q8_PAIR=0）で分割なし、あり、あり、なしの順に実行し、各条件の2回を平均した。比較元の ggml は分割なしと同じ試行の未再配置 Q8。
+
+| 入力列数 | ggml ms | 再配置 ms | 再配置と分割 ms |
+|---:|---:|---:|---:|
+| 1152 | 607.36 | 196.69 | 196.56 |
+| 1194 | 632.42 | 203.82 | 203.52 |
+| 2046 | 1088.60 | 350.11 | 349.87 |
+| 2047（端数） | 1088.05 | 351.06 | 350.27 |
+
+4幅合計の出力872,098,160バイトが分割前後で両配置とも一致した。2046列で元の ggml との最大絶対差は0.000106812。分割の効果は0.23%以下で、QROX_Q8_PAIR=1 では遅くなったため既定は無効。約3.1倍は再配置済み Q8 と通常の ggml の演算比較。層ごとの出現回数、Expert、生成、入出力依存を含むモデル全体の倍率には換算できない。

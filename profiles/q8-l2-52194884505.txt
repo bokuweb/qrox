@@ -1,0 +1,333 @@
+Model name:                              AMD EPYC 9V74 80-Core Processor
+Trial pair=0 l2=0
+Shape B=1152 k=256 rows=8192 count=1 candidate_ms=7.942
+Shape B=1152 k=512 rows=2048 count=1 candidate_ms=3.520
+Shape B=1152 k=2048 rows=512 count=1 candidate_ms=3.776
+Shape B=1152 k=4096 rows=2048 count=1 candidate_ms=27.551
+Shape B=1152 k=8192 rows=256 count=1 candidate_ms=8.802
+Shape B=1152 k=8192 rows=260 count=1 candidate_ms=9.522
+Shape B=1152 k=2048 rows=64 count=1 candidate_ms=0.849
+Shape B=1152 k=2048 rows=8192 count=1 candidate_ms=53.948
+Shape B=1152 k=2048 rows=12288 count=1 candidate_ms=80.691
+Stream B=1152 matrices=9 bytes=62564352 runs=3 max_abs=9.53674e-05 base_ms=607.175 packed_ms=196.700 3.087x
+Shape B=1194 k=256 rows=8192 count=1 candidate_ms=8.247
+Shape B=1194 k=512 rows=2048 count=1 candidate_ms=3.651
+Shape B=1194 k=2048 rows=512 count=1 candidate_ms=3.869
+Shape B=1194 k=4096 rows=2048 count=1 candidate_ms=28.611
+Shape B=1194 k=8192 rows=256 count=1 candidate_ms=9.174
+Shape B=1194 k=8192 rows=260 count=1 candidate_ms=9.908
+Shape B=1194 k=2048 rows=64 count=1 candidate_ms=0.868
+Shape B=1194 k=2048 rows=8192 count=1 candidate_ms=55.870
+Shape B=1194 k=2048 rows=12288 count=1 candidate_ms=83.520
+Stream B=1194 matrices=9 bytes=62564352 runs=3 max_abs=9.91821e-05 base_ms=631.197 packed_ms=203.793 3.097x
+Shape B=2046 k=256 rows=8192 count=1 candidate_ms=14.066
+Shape B=2046 k=512 rows=2048 count=1 candidate_ms=6.413
+Shape B=2046 k=2048 rows=512 count=1 candidate_ms=6.780
+Shape B=2046 k=4096 rows=2048 count=1 candidate_ms=49.060
+Shape B=2046 k=8192 rows=256 count=1 candidate_ms=15.810
+Shape B=2046 k=8192 rows=260 count=1 candidate_ms=17.114
+Shape B=2046 k=2048 rows=64 count=1 candidate_ms=1.526
+Shape B=2046 k=2048 rows=8192 count=1 candidate_ms=95.852
+Shape B=2046 k=2048 rows=12288 count=1 candidate_ms=143.370
+Stream B=2046 matrices=9 bytes=62564352 runs=3 max_abs=0.000106812 base_ms=1088.555 packed_ms=350.056 3.110x
+Shape B=2047 k=256 rows=8192 count=1 candidate_ms=14.135
+Shape B=2047 k=512 rows=2048 count=1 candidate_ms=6.449
+Shape B=2047 k=2048 rows=512 count=1 candidate_ms=6.817
+Shape B=2047 k=4096 rows=2048 count=1 candidate_ms=49.322
+Shape B=2047 k=8192 rows=256 count=1 candidate_ms=15.792
+Shape B=2047 k=8192 rows=260 count=1 candidate_ms=17.097
+Shape B=2047 k=2048 rows=64 count=1 candidate_ms=1.508
+Shape B=2047 k=2048 rows=8192 count=1 candidate_ms=96.120
+Shape B=2047 k=2048 rows=12288 count=1 candidate_ms=143.924
+Stream B=2047 matrices=9 bytes=62564352 runs=3 max_abs=0.0001297 base_ms=1089.150 packed_ms=351.163 3.102x
+Trial pair=0 l2=1
+Shape B=1152 k=256 rows=8192 count=1 candidate_ms=7.963
+Shape B=1152 k=512 rows=2048 count=1 candidate_ms=3.510
+Shape B=1152 k=2048 rows=512 count=1 candidate_ms=3.664
+Shape B=1152 k=4096 rows=2048 count=1 candidate_ms=27.516
+Shape B=1152 k=8192 rows=256 count=1 candidate_ms=8.599
+Shape B=1152 k=8192 rows=260 count=1 candidate_ms=9.345
+Shape B=1152 k=2048 rows=64 count=1 candidate_ms=0.732
+Shape B=1152 k=2048 rows=8192 count=1 candidate_ms=54.060
+Shape B=1152 k=2048 rows=12288 count=1 candidate_ms=81.058
+Stream B=1152 matrices=9 bytes=62564352 runs=3 max_abs=9.53674e-05 base_ms=608.215 packed_ms=196.462 3.096x
+Shape B=1194 k=256 rows=8192 count=1 candidate_ms=8.270
+Shape B=1194 k=512 rows=2048 count=1 candidate_ms=3.650
+Shape B=1194 k=2048 rows=512 count=1 candidate_ms=3.838
+Shape B=1194 k=4096 rows=2048 count=1 candidate_ms=28.491
+Shape B=1194 k=8192 rows=256 count=1 candidate_ms=8.937
+Shape B=1194 k=8192 rows=260 count=1 candidate_ms=9.697
+Shape B=1194 k=2048 rows=64 count=1 candidate_ms=0.765
+Shape B=1194 k=2048 rows=8192 count=1 candidate_ms=55.866
+Shape B=1194 k=2048 rows=12288 count=1 candidate_ms=83.728
+Stream B=1194 matrices=9 bytes=62564352 runs=3 max_abs=9.91821e-05 base_ms=633.013 packed_ms=203.352 3.113x
+Shape B=2046 k=256 rows=8192 count=1 candidate_ms=14.031
+Shape B=2046 k=512 rows=2048 count=1 candidate_ms=6.388
+Shape B=2046 k=2048 rows=512 count=1 candidate_ms=6.716
+Shape B=2046 k=4096 rows=2048 count=1 candidate_ms=48.952
+Shape B=2046 k=8192 rows=256 count=1 candidate_ms=15.385
+Shape B=2046 k=8192 rows=260 count=1 candidate_ms=16.639
+Shape B=2046 k=2048 rows=64 count=1 candidate_ms=1.389
+Shape B=2046 k=2048 rows=8192 count=1 candidate_ms=95.785
+Shape B=2046 k=2048 rows=12288 count=1 candidate_ms=144.217
+Stream B=2046 matrices=9 bytes=62564352 runs=3 max_abs=0.000106812 base_ms=1087.754 packed_ms=349.580 3.112x
+Shape B=2047 k=256 rows=8192 count=1 candidate_ms=14.068
+Shape B=2047 k=512 rows=2048 count=1 candidate_ms=6.395
+Shape B=2047 k=2048 rows=512 count=1 candidate_ms=6.704
+Shape B=2047 k=4096 rows=2048 count=1 candidate_ms=48.988
+Shape B=2047 k=8192 rows=256 count=1 candidate_ms=15.371
+Shape B=2047 k=8192 rows=260 count=1 candidate_ms=16.740
+Shape B=2047 k=2048 rows=64 count=1 candidate_ms=1.426
+Shape B=2047 k=2048 rows=8192 count=1 candidate_ms=96.080
+Shape B=2047 k=2048 rows=12288 count=1 candidate_ms=144.495
+Stream B=2047 matrices=9 bytes=62564352 runs=3 max_abs=0.0001297 base_ms=1088.665 packed_ms=350.490 3.106x
+Matched bytes=872098160
+Trial pair=0 l2=1
+Shape B=1152 k=256 rows=8192 count=1 candidate_ms=8.017
+Shape B=1152 k=512 rows=2048 count=1 candidate_ms=3.486
+Shape B=1152 k=2048 rows=512 count=1 candidate_ms=3.646
+Shape B=1152 k=4096 rows=2048 count=1 candidate_ms=27.509
+Shape B=1152 k=8192 rows=256 count=1 candidate_ms=8.592
+Shape B=1152 k=8192 rows=260 count=1 candidate_ms=9.345
+Shape B=1152 k=2048 rows=64 count=1 candidate_ms=0.730
+Shape B=1152 k=2048 rows=8192 count=1 candidate_ms=53.986
+Shape B=1152 k=2048 rows=12288 count=1 candidate_ms=81.203
+Stream B=1152 matrices=9 bytes=62564352 runs=3 max_abs=9.53674e-05 base_ms=607.631 packed_ms=196.660 3.090x
+Shape B=1194 k=256 rows=8192 count=1 candidate_ms=8.354
+Shape B=1194 k=512 rows=2048 count=1 candidate_ms=3.685
+Shape B=1194 k=2048 rows=512 count=1 candidate_ms=3.790
+Shape B=1194 k=4096 rows=2048 count=1 candidate_ms=28.496
+Shape B=1194 k=8192 rows=256 count=1 candidate_ms=8.974
+Shape B=1194 k=8192 rows=260 count=1 candidate_ms=9.707
+Shape B=1194 k=2048 rows=64 count=1 candidate_ms=0.749
+Shape B=1194 k=2048 rows=8192 count=1 candidate_ms=55.862
+Shape B=1194 k=2048 rows=12288 count=1 candidate_ms=83.955
+Stream B=1194 matrices=9 bytes=62564352 runs=3 max_abs=9.91821e-05 base_ms=630.470 packed_ms=203.691 3.095x
+Shape B=2046 k=256 rows=8192 count=1 candidate_ms=14.030
+Shape B=2046 k=512 rows=2048 count=1 candidate_ms=6.369
+Shape B=2046 k=2048 rows=512 count=1 candidate_ms=6.695
+Shape B=2046 k=4096 rows=2048 count=1 candidate_ms=48.830
+Shape B=2046 k=8192 rows=256 count=1 candidate_ms=15.400
+Shape B=2046 k=8192 rows=260 count=1 candidate_ms=16.676
+Shape B=2046 k=2048 rows=64 count=1 candidate_ms=1.387
+Shape B=2046 k=2048 rows=8192 count=1 candidate_ms=96.048
+Shape B=2046 k=2048 rows=12288 count=1 candidate_ms=144.564
+Stream B=2046 matrices=9 bytes=62564352 runs=3 max_abs=0.000106812 base_ms=1086.511 packed_ms=350.163 3.103x
+Shape B=2047 k=256 rows=8192 count=1 candidate_ms=14.063
+Shape B=2047 k=512 rows=2048 count=1 candidate_ms=6.381
+Shape B=2047 k=2048 rows=512 count=1 candidate_ms=6.709
+Shape B=2047 k=4096 rows=2048 count=1 candidate_ms=48.797
+Shape B=2047 k=8192 rows=256 count=1 candidate_ms=15.360
+Shape B=2047 k=8192 rows=260 count=1 candidate_ms=16.717
+Shape B=2047 k=2048 rows=64 count=1 candidate_ms=1.394
+Shape B=2047 k=2048 rows=8192 count=1 candidate_ms=96.032
+Shape B=2047 k=2048 rows=12288 count=1 candidate_ms=144.539
+Stream B=2047 matrices=9 bytes=62564352 runs=3 max_abs=0.0001297 base_ms=1091.779 packed_ms=350.053 3.119x
+Matched bytes=872098160
+Trial pair=0 l2=0
+Shape B=1152 k=256 rows=8192 count=1 candidate_ms=7.929
+Shape B=1152 k=512 rows=2048 count=1 candidate_ms=3.498
+Shape B=1152 k=2048 rows=512 count=1 candidate_ms=3.743
+Shape B=1152 k=4096 rows=2048 count=1 candidate_ms=27.565
+Shape B=1152 k=8192 rows=256 count=1 candidate_ms=8.790
+Shape B=1152 k=8192 rows=260 count=1 candidate_ms=9.589
+Shape B=1152 k=2048 rows=64 count=1 candidate_ms=0.812
+Shape B=1152 k=2048 rows=8192 count=1 candidate_ms=53.997
+Shape B=1152 k=2048 rows=12288 count=1 candidate_ms=80.658
+Stream B=1152 matrices=9 bytes=62564352 runs=3 max_abs=9.53674e-05 base_ms=607.544 packed_ms=196.686 3.089x
+Shape B=1194 k=256 rows=8192 count=1 candidate_ms=8.182
+Shape B=1194 k=512 rows=2048 count=1 candidate_ms=3.656
+Shape B=1194 k=2048 rows=512 count=1 candidate_ms=3.860
+Shape B=1194 k=4096 rows=2048 count=1 candidate_ms=28.620
+Shape B=1194 k=8192 rows=256 count=1 candidate_ms=9.151
+Shape B=1194 k=8192 rows=260 count=1 candidate_ms=9.954
+Shape B=1194 k=2048 rows=64 count=1 candidate_ms=0.838
+Shape B=1194 k=2048 rows=8192 count=1 candidate_ms=55.847
+Shape B=1194 k=2048 rows=12288 count=1 candidate_ms=83.556
+Stream B=1194 matrices=9 bytes=62564352 runs=3 max_abs=9.91821e-05 base_ms=633.636 packed_ms=203.840 3.109x
+Shape B=2046 k=256 rows=8192 count=1 candidate_ms=13.956
+Shape B=2046 k=512 rows=2048 count=1 candidate_ms=6.422
+Shape B=2046 k=2048 rows=512 count=1 candidate_ms=6.789
+Shape B=2046 k=4096 rows=2048 count=1 candidate_ms=49.255
+Shape B=2046 k=8192 rows=256 count=1 candidate_ms=15.861
+Shape B=2046 k=8192 rows=260 count=1 candidate_ms=17.258
+Shape B=2046 k=2048 rows=64 count=1 candidate_ms=1.493
+Shape B=2046 k=2048 rows=8192 count=1 candidate_ms=95.707
+Shape B=2046 k=2048 rows=12288 count=1 candidate_ms=143.336
+Stream B=2046 matrices=9 bytes=62564352 runs=3 max_abs=0.000106812 base_ms=1088.654 packed_ms=350.165 3.109x
+Shape B=2047 k=256 rows=8192 count=1 candidate_ms=14.095
+Shape B=2047 k=512 rows=2048 count=1 candidate_ms=6.464
+Shape B=2047 k=2048 rows=512 count=1 candidate_ms=6.791
+Shape B=2047 k=4096 rows=2048 count=1 candidate_ms=49.311
+Shape B=2047 k=8192 rows=256 count=1 candidate_ms=15.782
+Shape B=2047 k=8192 rows=260 count=1 candidate_ms=17.323
+Shape B=2047 k=2048 rows=64 count=1 candidate_ms=1.491
+Shape B=2047 k=2048 rows=8192 count=1 candidate_ms=96.114
+Shape B=2047 k=2048 rows=12288 count=1 candidate_ms=143.702
+Stream B=2047 matrices=9 bytes=62564352 runs=3 max_abs=0.0001297 base_ms=1086.956 packed_ms=350.961 3.097x
+Trial pair=1 l2=0
+Shape B=1152 k=256 rows=8192 count=1 candidate_ms=8.138
+Shape B=1152 k=512 rows=2048 count=1 candidate_ms=3.630
+Shape B=1152 k=2048 rows=512 count=1 candidate_ms=3.768
+Shape B=1152 k=4096 rows=2048 count=1 candidate_ms=28.077
+Shape B=1152 k=8192 rows=256 count=1 candidate_ms=8.922
+Shape B=1152 k=8192 rows=260 count=1 candidate_ms=9.688
+Shape B=1152 k=2048 rows=64 count=1 candidate_ms=0.827
+Shape B=1152 k=2048 rows=8192 count=1 candidate_ms=54.931
+Shape B=1152 k=2048 rows=12288 count=1 candidate_ms=82.039
+Stream B=1152 matrices=9 bytes=62564352 runs=3 max_abs=9.53674e-05 base_ms=610.093 packed_ms=200.117 3.049x
+Shape B=1194 k=256 rows=8192 count=1 candidate_ms=8.431
+Shape B=1194 k=512 rows=2048 count=1 candidate_ms=3.782
+Shape B=1194 k=2048 rows=512 count=1 candidate_ms=3.910
+Shape B=1194 k=4096 rows=2048 count=1 candidate_ms=29.207
+Shape B=1194 k=8192 rows=256 count=1 candidate_ms=9.274
+Shape B=1194 k=8192 rows=260 count=1 candidate_ms=10.022
+Shape B=1194 k=2048 rows=64 count=1 candidate_ms=0.839
+Shape B=1194 k=2048 rows=8192 count=1 candidate_ms=57.010
+Shape B=1194 k=2048 rows=12288 count=1 candidate_ms=85.201
+Stream B=1194 matrices=9 bytes=62564352 runs=3 max_abs=9.91821e-05 base_ms=634.236 packed_ms=207.579 3.055x
+Shape B=2046 k=256 rows=8192 count=1 candidate_ms=14.480
+Shape B=2046 k=512 rows=2048 count=1 candidate_ms=6.678
+Shape B=2046 k=2048 rows=512 count=1 candidate_ms=6.892
+Shape B=2046 k=4096 rows=2048 count=1 candidate_ms=49.984
+Shape B=2046 k=8192 rows=256 count=1 candidate_ms=16.129
+Shape B=2046 k=8192 rows=260 count=1 candidate_ms=17.445
+Shape B=2046 k=2048 rows=64 count=1 candidate_ms=1.489
+Shape B=2046 k=2048 rows=8192 count=1 candidate_ms=97.532
+Shape B=2046 k=2048 rows=12288 count=1 candidate_ms=145.837
+Stream B=2046 matrices=9 bytes=62564352 runs=3 max_abs=0.000106812 base_ms=1089.208 packed_ms=356.386 3.056x
+Shape B=2047 k=256 rows=8192 count=1 candidate_ms=14.603
+Shape B=2047 k=512 rows=2048 count=1 candidate_ms=6.697
+Shape B=2047 k=2048 rows=512 count=1 candidate_ms=6.881
+Shape B=2047 k=4096 rows=2048 count=1 candidate_ms=50.112
+Shape B=2047 k=8192 rows=256 count=1 candidate_ms=16.077
+Shape B=2047 k=8192 rows=260 count=1 candidate_ms=17.434
+Shape B=2047 k=2048 rows=64 count=1 candidate_ms=1.494
+Shape B=2047 k=2048 rows=8192 count=1 candidate_ms=97.992
+Shape B=2047 k=2048 rows=12288 count=1 candidate_ms=146.438
+Stream B=2047 matrices=9 bytes=62564352 runs=3 max_abs=0.0001297 base_ms=1084.829 packed_ms=357.830 3.032x
+Trial pair=1 l2=1
+Shape B=1152 k=256 rows=8192 count=1 candidate_ms=8.173
+Shape B=1152 k=512 rows=2048 count=1 candidate_ms=3.561
+Shape B=1152 k=2048 rows=512 count=1 candidate_ms=3.713
+Shape B=1152 k=4096 rows=2048 count=1 candidate_ms=28.120
+Shape B=1152 k=8192 rows=256 count=1 candidate_ms=8.722
+Shape B=1152 k=8192 rows=260 count=1 candidate_ms=9.483
+Shape B=1152 k=2048 rows=64 count=1 candidate_ms=0.725
+Shape B=1152 k=2048 rows=8192 count=1 candidate_ms=55.731
+Shape B=1152 k=2048 rows=12288 count=1 candidate_ms=84.094
+Stream B=1152 matrices=9 bytes=62564352 runs=3 max_abs=9.53674e-05 base_ms=607.477 packed_ms=202.511 3.000x
+Shape B=1194 k=256 rows=8192 count=1 candidate_ms=8.452
+Shape B=1194 k=512 rows=2048 count=1 candidate_ms=3.721
+Shape B=1194 k=2048 rows=512 count=1 candidate_ms=3.835
+Shape B=1194 k=4096 rows=2048 count=1 candidate_ms=29.305
+Shape B=1194 k=8192 rows=256 count=1 candidate_ms=9.117
+Shape B=1194 k=8192 rows=260 count=1 candidate_ms=9.861
+Shape B=1194 k=2048 rows=64 count=1 candidate_ms=0.754
+Shape B=1194 k=2048 rows=8192 count=1 candidate_ms=57.295
+Shape B=1194 k=2048 rows=12288 count=1 candidate_ms=86.358
+Stream B=1194 matrices=9 bytes=62564352 runs=3 max_abs=9.91821e-05 base_ms=634.106 packed_ms=208.853 3.036x
+Shape B=2046 k=256 rows=8192 count=1 candidate_ms=14.445
+Shape B=2046 k=512 rows=2048 count=1 candidate_ms=6.543
+Shape B=2046 k=2048 rows=512 count=1 candidate_ms=6.849
+Shape B=2046 k=4096 rows=2048 count=1 candidate_ms=50.196
+Shape B=2046 k=8192 rows=256 count=1 candidate_ms=15.585
+Shape B=2046 k=8192 rows=260 count=1 candidate_ms=16.875
+Shape B=2046 k=2048 rows=64 count=1 candidate_ms=1.481
+Shape B=2046 k=2048 rows=8192 count=1 candidate_ms=98.617
+Shape B=2046 k=2048 rows=12288 count=1 candidate_ms=149.325
+Stream B=2046 matrices=9 bytes=62564352 runs=3 max_abs=0.000106812 base_ms=1085.421 packed_ms=360.190 3.013x
+Shape B=2047 k=256 rows=8192 count=1 candidate_ms=14.484
+Shape B=2047 k=512 rows=2048 count=1 candidate_ms=6.537
+Shape B=2047 k=2048 rows=512 count=1 candidate_ms=6.885
+Shape B=2047 k=4096 rows=2048 count=1 candidate_ms=50.349
+Shape B=2047 k=8192 rows=256 count=1 candidate_ms=15.488
+Shape B=2047 k=8192 rows=260 count=1 candidate_ms=16.825
+Shape B=2047 k=2048 rows=64 count=1 candidate_ms=1.385
+Shape B=2047 k=2048 rows=8192 count=1 candidate_ms=98.735
+Shape B=2047 k=2048 rows=12288 count=1 candidate_ms=149.771
+Stream B=2047 matrices=9 bytes=62564352 runs=3 max_abs=0.0001297 base_ms=1087.579 packed_ms=360.101 3.020x
+Matched bytes=872098160
+Trial pair=1 l2=1
+Shape B=1152 k=256 rows=8192 count=1 candidate_ms=8.114
+Shape B=1152 k=512 rows=2048 count=1 candidate_ms=3.578
+Shape B=1152 k=2048 rows=512 count=1 candidate_ms=3.717
+Shape B=1152 k=4096 rows=2048 count=1 candidate_ms=28.030
+Shape B=1152 k=8192 rows=256 count=1 candidate_ms=8.798
+Shape B=1152 k=8192 rows=260 count=1 candidate_ms=9.564
+Shape B=1152 k=2048 rows=64 count=1 candidate_ms=0.752
+Shape B=1152 k=2048 rows=8192 count=1 candidate_ms=55.690
+Shape B=1152 k=2048 rows=12288 count=1 candidate_ms=84.090
+Stream B=1152 matrices=9 bytes=62564352 runs=3 max_abs=9.53674e-05 base_ms=607.694 packed_ms=202.545 3.000x
+Shape B=1194 k=256 rows=8192 count=1 candidate_ms=8.397
+Shape B=1194 k=512 rows=2048 count=1 candidate_ms=3.730
+Shape B=1194 k=2048 rows=512 count=1 candidate_ms=3.877
+Shape B=1194 k=4096 rows=2048 count=1 candidate_ms=29.180
+Shape B=1194 k=8192 rows=256 count=1 candidate_ms=9.128
+Shape B=1194 k=8192 rows=260 count=1 candidate_ms=9.874
+Shape B=1194 k=2048 rows=64 count=1 candidate_ms=0.752
+Shape B=1194 k=2048 rows=8192 count=1 candidate_ms=57.264
+Shape B=1194 k=2048 rows=12288 count=1 candidate_ms=86.552
+Stream B=1194 matrices=9 bytes=62564352 runs=3 max_abs=9.91821e-05 base_ms=634.581 packed_ms=208.687 3.041x
+Shape B=2046 k=256 rows=8192 count=1 candidate_ms=14.406
+Shape B=2046 k=512 rows=2048 count=1 candidate_ms=6.559
+Shape B=2046 k=2048 rows=512 count=1 candidate_ms=6.822
+Shape B=2046 k=4096 rows=2048 count=1 candidate_ms=49.879
+Shape B=2046 k=8192 rows=256 count=1 candidate_ms=15.654
+Shape B=2046 k=8192 rows=260 count=1 candidate_ms=16.874
+Shape B=2046 k=2048 rows=64 count=1 candidate_ms=1.383
+Shape B=2046 k=2048 rows=8192 count=1 candidate_ms=98.619
+Shape B=2046 k=2048 rows=12288 count=1 candidate_ms=149.063
+Stream B=2046 matrices=9 bytes=62564352 runs=3 max_abs=0.000106812 base_ms=1085.995 packed_ms=359.353 3.022x
+Shape B=2047 k=256 rows=8192 count=1 candidate_ms=14.363
+Shape B=2047 k=512 rows=2048 count=1 candidate_ms=6.575
+Shape B=2047 k=2048 rows=512 count=1 candidate_ms=6.816
+Shape B=2047 k=4096 rows=2048 count=1 candidate_ms=50.071
+Shape B=2047 k=8192 rows=256 count=1 candidate_ms=15.594
+Shape B=2047 k=8192 rows=260 count=1 candidate_ms=16.985
+Shape B=2047 k=2048 rows=64 count=1 candidate_ms=1.439
+Shape B=2047 k=2048 rows=8192 count=1 candidate_ms=98.984
+Shape B=2047 k=2048 rows=12288 count=1 candidate_ms=149.550
+Stream B=2047 matrices=9 bytes=62564352 runs=3 max_abs=0.0001297 base_ms=1087.656 packed_ms=360.220 3.019x
+Matched bytes=872098160
+Trial pair=1 l2=0
+Shape B=1152 k=256 rows=8192 count=1 candidate_ms=8.167
+Shape B=1152 k=512 rows=2048 count=1 candidate_ms=3.594
+Shape B=1152 k=2048 rows=512 count=1 candidate_ms=3.794
+Shape B=1152 k=4096 rows=2048 count=1 candidate_ms=28.185
+Shape B=1152 k=8192 rows=256 count=1 candidate_ms=8.894
+Shape B=1152 k=8192 rows=260 count=1 candidate_ms=9.712
+Shape B=1152 k=2048 rows=64 count=1 candidate_ms=0.803
+Shape B=1152 k=2048 rows=8192 count=1 candidate_ms=54.989
+Shape B=1152 k=2048 rows=12288 count=1 candidate_ms=82.298
+Stream B=1152 matrices=9 bytes=62564352 runs=3 max_abs=9.53674e-05 base_ms=608.260 packed_ms=200.759 3.030x
+Shape B=1194 k=256 rows=8192 count=1 candidate_ms=8.399
+Shape B=1194 k=512 rows=2048 count=1 candidate_ms=3.793
+Shape B=1194 k=2048 rows=512 count=1 candidate_ms=4.046
+Shape B=1194 k=4096 rows=2048 count=1 candidate_ms=29.277
+Shape B=1194 k=8192 rows=256 count=1 candidate_ms=9.268
+Shape B=1194 k=8192 rows=260 count=1 candidate_ms=10.053
+Shape B=1194 k=2048 rows=64 count=1 candidate_ms=0.849
+Shape B=1194 k=2048 rows=8192 count=1 candidate_ms=56.971
+Shape B=1194 k=2048 rows=12288 count=1 candidate_ms=85.188
+Stream B=1194 matrices=9 bytes=62564352 runs=3 max_abs=9.91821e-05 base_ms=634.142 packed_ms=208.026 3.048x
+Shape B=2046 k=256 rows=8192 count=1 candidate_ms=14.342
+Shape B=2046 k=512 rows=2048 count=1 candidate_ms=6.587
+Shape B=2046 k=2048 rows=512 count=1 candidate_ms=6.934
+Shape B=2046 k=4096 rows=2048 count=1 candidate_ms=50.290
+Shape B=2046 k=8192 rows=256 count=1 candidate_ms=16.132
+Shape B=2046 k=8192 rows=260 count=1 candidate_ms=17.365
+Shape B=2046 k=2048 rows=64 count=1 candidate_ms=1.506
+Shape B=2046 k=2048 rows=8192 count=1 candidate_ms=97.507
+Shape B=2046 k=2048 rows=12288 count=1 candidate_ms=145.946
+Stream B=2046 matrices=9 bytes=62564352 runs=3 max_abs=0.000106812 base_ms=1088.683 packed_ms=357.022 3.049x
+Shape B=2047 k=256 rows=8192 count=1 candidate_ms=14.472
+Shape B=2047 k=512 rows=2048 count=1 candidate_ms=6.808
+Shape B=2047 k=2048 rows=512 count=1 candidate_ms=7.113
+Shape B=2047 k=4096 rows=2048 count=1 candidate_ms=51.431
+Shape B=2047 k=8192 rows=256 count=1 candidate_ms=16.277
+Shape B=2047 k=8192 rows=260 count=1 candidate_ms=17.387
+Shape B=2047 k=2048 rows=64 count=1 candidate_ms=1.592
+Shape B=2047 k=2048 rows=8192 count=1 candidate_ms=97.807
+Shape B=2047 k=2048 rows=12288 count=1 candidate_ms=146.372
+Stream B=2047 matrices=9 bytes=62564352 runs=3 max_abs=0.0001297 base_ms=1103.206 packed_ms=359.401 3.070x
