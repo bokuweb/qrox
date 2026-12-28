@@ -767,12 +767,25 @@ pub mod packed {
 /// Reverse the dot product so the existing SIMD kernel broadcasts one
 /// weight block across six independent accumulators. No repack required.
 pub fn matvec6(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]) -> bool {
-    let n = inputs.len() / 6;
-    if n == 0 || inputs.len() != 6 * n || n.checked_mul(out.len()) != Some(matrix.len()) {
+    matvec_columns(matrix, inputs, out)
+}
+
+/// Project only the five unknown positions in a DFlash verification group.
+pub fn matvec5(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 5]]) -> bool {
+    matvec_columns(matrix, inputs, out)
+}
+
+fn matvec_columns<const N: usize>(
+    matrix: &[Block],
+    inputs: &[Block],
+    out: &mut [[f32; N]],
+) -> bool {
+    let n = inputs.len() / N;
+    if n == 0 || inputs.len() != N * n || n.checked_mul(out.len()) != Some(matrix.len()) {
         return false;
     }
     for (w, dst) in matrix.chunks_exact(n).zip(out) {
-        rows::<6>(inputs, w, dst);
+        rows::<N>(inputs, w, dst);
     }
     true
 }

@@ -644,6 +644,98 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
     split(w, x, out, x.len() / 6, q8::matvec6)
 }
 
+type Shortlist = [(f32, usize); 16];
+type DraftScores = [Shortlist; 5];
+
+#[inline]
+fn insert_candidate(best: &mut Shortlist, score: f32, id: usize) {
+    // Tiles and the final merge both visit vocabulary ranges in ID order.
+    if score > best[15].0 {
+        let j = best.partition_point(|&(v, _)| v >= score);
+        best[j..].rotate_right(1);
+        best[j] = (score, id);
+    }
+}
+
+fn shortlist<const N: usize>(
+    w: &[Block],
+    width: usize,
+    project: impl Fn(&[Block], &mut [[f32; N]]) -> bool + Sync,
+) -> std::io::Result<DraftScores> {
+    const TILE: usize = 256;
+    const EMPTY: DraftScores = [[(f32::NEG_INFINITY, 0); 16]; 5];
+    let count = w.len() / width;
+    let workers = if active() {
+        rayon::current_num_threads()
+    } else {
+        1
+    };
+    let chunk = count.div_ceil(2 * workers).next_multiple_of(TILE);
+    let score = |(i, part): (usize, &[Block])| {
+        let mut best = EMPTY;
+        let mut buf = [[0.; N]; TILE];
+        let mut id = i * chunk;
+        for tile in part.chunks(TILE * width) {
+            let rows = &mut buf[..tile.len() / width];
+            if !project(tile, rows) {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            for row in rows {
+                for j in 0..5 {
+                    insert_candidate(&mut best[j], row[N - 5 + j], id);
+                }
+                id += 1;
+            }
+        }
+        Ok(best)
+    };
+    if workers == 1 {
+        return score((0, w));
+    }
+    let parts: Vec<std::io::Result<_>> =
+        w.par_chunks(chunk * width).enumerate().map(score).collect();
+    let mut best = EMPTY;
+    for part in parts {
+        for (dst, src) in best.iter_mut().zip(part?) {
+            for (v, id) in src {
+                insert_candidate(dst, v, id);
+            }
+        }
+    }
+    Ok(best)
+}
+
+// The first DFlash position is the known anchor. Only the next five
+// positions contribute to ranking. Keep the tuned six-wide kernels when
+// weights are served by the packed path.
+pub(super) fn draft_top16(w: &[Block], x: &[Block]) -> std::io::Result<DraftScores> {
+    let width = x.len() / 6;
+    if width == 0 || x.len() != 6 * width || w.is_empty() || !w.len().is_multiple_of(width) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "dotprod"),
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        )
+    ))]
+    if w.len() / width >= PACK_MIN_ROWS.get() {
+        let (expand, chosen) = large_choice(width, w.len() / width);
+        if EXPAND_Q8.get() || expand {
+            let p: Vec<_> = q8::packed::expand(x).collect();
+            return shortlist(w, width, |tile, y| q8::packed::apply_expanded(tile, &p, y));
+        }
+        let p: Vec<_> = q8::packed::pack(x).collect();
+        let kernel = chosen.unwrap_or_else(|| six_kernel(width));
+        return shortlist(w, width, |tile, y| kernel(tile, &p, y));
+    }
+    shortlist(w, width, |tile, y| q8::matvec5(tile, &x[width..], y))
+}
+
 /// Return only the winning vocabulary row per sequence. Each worker keeps
 /// a bounded tile of logits and reduces it before moving to the next tile.
 fn winners<const N: usize, const TILE: usize>(

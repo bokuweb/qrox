@@ -9,40 +9,52 @@ const V: usize = 248320;
 const B: usize = 6;
 type Pair = ([f32; KV], [f32; KV]);
 
-struct Reader<'a> {
-    data: &'a [u8],
+// Seek directly to each tensor so we never buffer the entire checkpoint.
+struct Reader<R> {
+    source: std::cell::RefCell<R>,
+    start: u64,
     header: serde_json::Value,
 }
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> io::Result<Self> {
-        let len = u64::from_le_bytes(bytes.get(..8).ok_or_else(invalid)?.try_into().unwrap());
-        if len > 1024 * 1024 || len as usize > bytes.len() - 8 {
+impl<R: io::Read + io::Seek> Reader<R> {
+    fn new(mut source: R) -> io::Result<Self> {
+        let mut prefix = [0; 8];
+        source.read_exact(&mut prefix)?;
+        let len = u64::from_le_bytes(prefix);
+        if len > 1024 * 1024 {
             return Err(invalid());
         }
-        let (h, data) = bytes[8..].split_at(len as usize);
+        let mut h = vec![0; len as usize];
+        source.read_exact(&mut h)?;
         Ok(Self {
-            data,
-            header: serde_json::from_slice(h)?,
+            source: std::cell::RefCell::new(source),
+            start: 8 + len,
+            header: serde_json::from_slice(&h)?,
         })
     }
-    fn raw(&self, name: &str, dims: &[usize]) -> io::Result<&'a [u8]> {
+    fn raw(&self, name: &str, dims: &[usize]) -> io::Result<Vec<u8>> {
         let t = &self.header[name];
         let o = &t["data_offsets"];
-        let offset = |i: usize| {
-            o[i].as_u64()
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or_else(invalid)
-        };
-        let b = self.data.get(offset(0)?..offset(1)?).ok_or_else(invalid)?;
+        let lo = o[0].as_u64().ok_or_else(invalid)?;
+        let hi = o[1].as_u64().ok_or_else(invalid)?;
+        let size = dims
+            .iter()
+            .try_fold(2usize, |n, d| n.checked_mul(*d))
+            .ok_or_else(invalid)?;
         if t["dtype"] != "BF16"
             || t["shape"] != serde_json::json!(dims)
-            || b.len() != dims.iter().product::<usize>() * 2
+            || hi.checked_sub(lo) != Some(size as u64)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("incompatible DFlash2 tensor {name}"),
             ));
         }
+        let mut source = self.source.borrow_mut();
+        source.seek(io::SeekFrom::Start(
+            self.start.checked_add(lo).ok_or_else(invalid)?,
+        ))?;
+        let mut b = vec![0; size];
+        source.read_exact(&mut b)?;
         Ok(b)
     }
     fn vec(&self, name: &str, dims: &[usize]) -> io::Result<Vec<f32>> {
@@ -109,9 +121,7 @@ impl Weights {
                 "expected the pinned Qwen4 DFlash2 checkpoint",
             ));
         }
-        let mut bytes = Vec::with_capacity(790326352);
-        file.take(790326352).read_to_end(&mut bytes)?;
-        let r = Reader::new(&bytes)?;
+        let r = Reader::new(file)?;
         let mut layers = Vec::new();
         for i in 0..5 {
             let mat = |s: &str, n, k| r.matrix(&format!("layers.{i}.{s}.weight"), n, k);
@@ -143,12 +153,8 @@ impl Weights {
             hn: r.vec("hidden_norm.weight", &[H])?,
             norm: r.vec("norm.weight", &[H])?,
             selector: r.matrix("candidate_selector.hidden_projection.weight", 256, H)?,
-            pred: r
-                .raw("candidate_selector.predecessor_codebook", &[V, 256])?
-                .to_vec(),
-            succ: r
-                .raw("candidate_selector.successor_codebook", &[V, 256])?
-                .to_vec(),
+            pred: r.raw("candidate_selector.predecessor_codebook", &[V, 256])?,
+            succ: r.raw("candidate_selector.successor_codebook", &[V, 256])?,
         };
         println!(
             "dflash_load_ms={:.2}",
@@ -454,21 +460,14 @@ impl State {
         self.layers += start.elapsed();
         let start = Instant::now();
         let hp = mm(&w.selector, &x);
-        let logits = multiply::<B>(&model.out, &x);
-        if logits.len() != V || anchor >= V as u64 {
+        if model.out.rows != V || model.out.width != H || anchor >= V as u64 {
             return Err(invalid());
         }
+        let choices = crate::parallel::draft_top16(&model.out.blocks, &packed_input(&x))?;
         let mut prev = anchor as usize;
         let mut ids = [0; 5];
         for i in 1..B {
-            let mut best = [(f32::NEG_INFINITY, 0); 16];
-            for (id, s) in logits.iter().enumerate() {
-                if s[i] > best[15].0 {
-                    let j = best.partition_point(|&(v, _)| v >= s[i]);
-                    best[j..].rotate_right(1);
-                    best[j] = (s[i], id);
-                }
-            }
+            let best = choices[i - 1];
             let code = |b: &[u8], id: usize, j: usize| {
                 let k = (id * 256 + j) * 2;
                 bf([b[k], b[k + 1]])
@@ -518,6 +517,93 @@ impl State {
 mod tests {
     use super::*;
 
+    fn old_shortlist(m: &Matrix, x: &[f32]) -> [[(f32, usize); 16]; 5] {
+        let logits = multiply::<B>(m, x);
+        std::array::from_fn(|j| {
+            let i = j + 1;
+            let mut best = [(f32::NEG_INFINITY, 0); 16];
+            for (id, s) in logits.iter().enumerate() {
+                if s[i] > best[15].0 {
+                    let p = best.partition_point(|&(v, _)| v >= s[i]);
+                    best[p..].rotate_right(1);
+                    best[p] = (s[i], id);
+                }
+            }
+            best
+        })
+    }
+    #[test]
+    fn draft_ties_and_tail() {
+        let m = Matrix {
+            rows: 2051,
+            width: 32,
+            blocks: (0..2051)
+                .map(|i| {
+                    quant(&std::array::from_fn(|j| {
+                        ((i % 29 * 17 + j * 7) % 31) as f32 - 15.
+                    }))
+                })
+                .collect(),
+        };
+        let x: Vec<_> = (0..B * 32).map(|j| ((j * 17) % 131) as f32 - 65.).collect();
+        let packed: Vec<_> = x.as_chunks::<32>().0.iter().map(quant).collect();
+        let check = || {
+            assert_eq!(
+                old_shortlist(&m, &x),
+                crate::parallel::draft_top16(&m.blocks, &packed).unwrap()
+            )
+        };
+        check();
+        assert!(crate::parallel::draft_top16(&m.blocks, &packed[..5]).is_err());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| {
+                check();
+                crate::parallel::PACK_MIN_ROWS.set(0);
+                check();
+            });
+    }
+    #[test]
+    #[ignore = "needs Qwen4 first shard"]
+    fn profile_dflash_head() {
+        let mut r =
+            BufReader::new(File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        let (_, out) = load_head(&idx, &mut r).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .stack_size(8 << 20)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut times = [vec![], vec![]];
+            let mut reference = None;
+            for i in 0..24 {
+                let mode = [0, 1, 1, 0][i % 4];
+                if i % 4 == 0 {
+                    reference = None;
+                }
+                let x: Vec<f32> = (0..B * H)
+                    .map(|j| (((j * 17 + i / 4 * 31) % 131) as f32 - 65.) / 47.)
+                    .collect();
+                let start = Instant::now();
+                let got = if mode == 0 {
+                    old_shortlist(&out, &x)
+                } else {
+                    crate::parallel::draft_top16(&out.blocks, &packed_input(&x)).unwrap()
+                };
+                times[mode].push(start.elapsed().as_secs_f64() * 1e3);
+                assert_eq!(got, *reference.get_or_insert(got));
+            }
+            let [a, b] = times.map(|mut t| {
+                t.sort_by(f64::total_cmp);
+                (t[5] + t[6]) / 2.
+            });
+            println!("old_ms={a:.3} stream_ms={b:.3}");
+        });
+    }
     #[test]
     #[ignore = "needs pinned DFlash2 weights"]
     fn profile_dflash_kv() {
@@ -724,13 +810,16 @@ mod tests {
         let mut data = (h.len() as u64).to_le_bytes().to_vec();
         data.extend(h);
         data.extend([128, 63, 0, 192]);
-        let r = Reader::new(&data).unwrap();
+        let r = Reader::new(io::Cursor::new(&data)).unwrap();
         assert_eq!(r.vec("x", &[2]).unwrap(), [1., -2.]);
         assert!(r.raw("x", &[1, 2]).is_err());
         assert!(r.raw("y", &[2]).is_err());
         data.pop();
-        assert!(Reader::new(&data).unwrap().raw("x", &[2]).is_err());
-        assert!(Reader::new(&[255; 8]).is_err());
+        assert!(Reader::new(io::Cursor::new(&data))
+            .unwrap()
+            .raw("x", &[2])
+            .is_err());
+        assert!(Reader::new(io::Cursor::new([255; 8])).is_err());
     }
     #[test]
     fn causal_grouped_conv() {
