@@ -44,6 +44,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 [GDN の状態更新から量子化までの並列化](profiles/m1-qwen4/rust-gdn-fusion.md) は `QROX_GDN_FUSED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。 [同じキーを使う2ヘッドをまとめる試作](profiles/m1-qwen4/rust-gdn-pipeline.md) は `QROX_GDN_PIPELINE=1` で有効になる。[6系列と連続6位置の比較](profiles/m1-qwen4/rust-gdn6.md) には `QROX_GDN_PIPELINE6=1` と `QROX_GDN_STRIPE=1` を使った。
 
 [GDN の再帰更新の比較](profiles/m1-qwen4/rust-gdn-pair.md) では、AVX-512F 有効ビルドで `QROX_THREADS=32,32,32,32 QROX_GDN_REG=0,1,1,0` を指定すると従来版と状態をレジスタに保持する版を交互の順序で比較できる。2行を同時処理する `QROX_GDN_PAIR=1` と併用すると2行をレジスタに保持する。両方とも既定は無効。
+[4行をまとめて更新する実験](profiles/m1-qwen4/rust-gdn-pair.md#4行の同時更新) は `QROX_GDN_QUAD=1` で有効になる。EPYC 9V74 では同一ヘッドの反復と30層相当の測定で傾向が逆転したため、既定は無効。
 [語彙出力の最大値探索と最終層の入力処理](profiles/m1-qwen4/rust-tiled-head.md) は既定で有効。`QROX_TILED_HEAD=0` と `QROX_PRUNE_LAST=0` で個別に無効化できる。
 
 [IQ4_XS の VNNI 最適化と実測](profiles/rust-iq4-vnni.md) は Q4 モデルの一部の Expert に適用する。
