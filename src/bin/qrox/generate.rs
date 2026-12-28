@@ -14,6 +14,7 @@ struct Execution {
     gdn_fused: bool,
     temporal: bool,
     lookup: bool,
+    reuse: bool,
     parallel_mix: bool,
     parallel_ple: bool,
     prefix: bool,
@@ -103,6 +104,7 @@ pub fn run(
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
+    let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
     let lookup = flags("QROX_LOOKUP", "0")?;
     if six && lookup.contains(&true) {
         return Err(io::Error::new(
@@ -200,6 +202,7 @@ pub fn run(
             prefix: prefix_flags[round % prefix_flags.len()],
             parallel_ple: ple_flags[round % ple_flags.len()],
             parallel_mix: mix[round % mix.len()],
+            reuse: grouped && reuse[round % reuse.len()],
             lookup: lookup[round % lookup.len()],
         };
         println!("prune_last={}", execution.prune);
@@ -537,6 +540,8 @@ impl Model {
         let mut accepted = 0;
         let mut resume = prompt;
         let mut replayed = 0;
+        let mut recovered = 0;
+        let mut recovery_time = Duration::ZERO;
         let mut checkpoint_time = Duration::ZERO;
         while pos < prompt + count - 1 {
             // On a miss replay only committed inputs, without scoring them twice.
@@ -547,6 +552,14 @@ impl Model {
                     let now = Instant::now();
                     let pending = qsa.iter().map(|c| c[0].checkpoint()).collect::<Vec<_>>();
                     snapshot = Some((gdn.clone(), states[0].clone(), pending));
+                    if execution.reuse {
+                        for c in &mut gdn {
+                            c[0].recording = true;
+                        }
+                        for c in &mut qsa {
+                            c[0].draft_keys = Some(Vec::with_capacity(6));
+                        }
+                    }
                     checkpoint_time += now.elapsed();
                     attempts += 1;
                     seq[0].extend(guess);
@@ -623,7 +636,32 @@ impl Model {
                 // Commit the matching prefix plus the model's first correction or bonus.
                 seq[0].truncate(pos - 5 + matched);
                 seq[0].push(verified[matched]);
-                if matched < 5 {
+                times[3] += timer.elapsed();
+                let now = Instant::now();
+                if execution.reuse {
+                    use rayon::prelude::*;
+                    let keep = matched + 1;
+                    states[0].commit(old_ple, keep);
+                    for (c, pending) in qsa.iter_mut().zip(old_qsa) {
+                        c[0].commit(pos - 6, keep, pending);
+                    }
+                    gdn.par_iter_mut()
+                        .zip(old_gdn)
+                        .enumerate()
+                        .for_each(|(i, (cache, old))| {
+                            let Block::Gdn(layer) = &self.layers[i + i / 3] else {
+                                unreachable!()
+                            };
+                            layer
+                                .attn
+                                .commit(&mut cache[0], old.into_iter().next().unwrap(), keep);
+                        });
+                    if matched < 5 {
+                        pos -= 6 - keep;
+                        recovered += keep;
+                        resume = seq[0].len() + 8;
+                    }
+                } else if matched < 5 {
                     pos -= 6;
                     gdn = old_gdn;
                     states[0] = old_ple;
@@ -632,7 +670,7 @@ impl Model {
                     }
                     resume = seq[0].len() + 8;
                 }
-                times[3] += timer.elapsed();
+                recovery_time += now.elapsed();
                 continue;
             }
             let next = self.greedy(x, execution.tiled_head)?;
@@ -650,7 +688,7 @@ impl Model {
         let total = start.elapsed();
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if execution.lookup {
-            println!("lookup attempts={attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2}",attempts*5,ms(checkpoint_time));
+            println!("lookup attempts={attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} reuse={} recovered={recovered} recovery_ms={:.2}",attempts*5,ms(checkpoint_time),execution.reuse,ms(recovery_time));
         }
         let [input, gdn, qsa, head] = times.map(ms);
         let decode = total - elapsed;

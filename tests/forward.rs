@@ -101,9 +101,9 @@ fn lookup_matches_ordinary_generation_after_a_miss() {
         .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
         .args(["--generate", "profiles/m1-qwen4/lookup-cycle.ids"])
         .env("QROX_PREDICT", "48")
-        .env("QROX_THREADS", "4,4")
-        .env("QROX_LOOKUP", "0,1")
-        .env("QROX_PRUNE_LAST", "0,1")
+        .env("QROX_THREADS", "4,4,4")
+        .env("QROX_LOOKUP", "0,1,1")
+        .env("QROX_LOOKUP_REUSE", "0,0,1")
         .output()
         .unwrap();
     assert!(
@@ -113,9 +113,14 @@ fn lookup_matches_ordinary_generation_after_a_miss() {
     );
     let log = String::from_utf8(run.stdout).unwrap();
     let results: Vec<_> = log.lines().filter(|s| s.starts_with("seq=")).collect();
-    assert_eq!(results.len(), 2);
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0], results[2]);
     assert_eq!(results[0], results[1]);
-    let stats = log.lines().find(|s| s.starts_with("lookup ")).unwrap();
+    let mut reports = log.lines().filter(|s| s.starts_with("lookup "));
+    let stats = reports.next().unwrap();
+    let reuse = reports.next().unwrap();
+    assert!(reuse.contains("replayed=0 "));
+    assert!(reuse.contains("recovered=5 "));
     for key in ["accepted=", "replayed="] {
         let value = stats
             .split_whitespace()

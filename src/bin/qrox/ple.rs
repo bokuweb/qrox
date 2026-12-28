@@ -50,6 +50,19 @@ fn norm(x: &[f32], w: &[f32]) -> [f32; 2048] {
 pub struct State {
     history: std::collections::VecDeque<Vec<f32>>,
 }
+#[cfg(feature = "runtime")]
+impl State {
+    pub(super) fn commit(&mut self, mut before: Self, keep: usize) {
+        if keep == 6 {
+            return;
+        }
+        // History is newest first and holds nine positions.
+        self.history.drain(..6 - keep);
+        self.history.truncate(keep);
+        before.history.truncate(9 - keep);
+        self.history.append(&mut before.history);
+    }
+}
 impl Layer {
     pub fn load(idx: &Index, r: &mut (impl Read + Seek)) -> io::Result<Self> {
         let mut weights = |kind: &str| -> io::Result<Vec<f32>> {
@@ -226,4 +239,19 @@ fn projected_rows_match_serial_across_convolution_history() {
                 }
             }
         });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn partial_commit_preserves_nine_most_recent_embeddings() {
+    let history = |n: usize| State {
+        history: (0..n).rev().take(9).map(|i| vec![i as f32]).collect(),
+    };
+    for n in 0..15 {
+        for keep in 1..=6 {
+            let mut state = history(n + 6);
+            state.commit(history(n), keep);
+            assert_eq!(state.history, history(n + keep).history);
+        }
+    }
 }

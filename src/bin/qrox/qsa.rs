@@ -35,6 +35,8 @@ pub struct Cache {
     values: Vec<[f32; 512]>,
     pooled: Vec<[f32; 128]>,
     pending: Vec<[f32; 128]>,
+    #[cfg(feature = "runtime")]
+    pub(super) draft_keys: Option<Vec<[f32; 128]>>,
 }
 
 // Complete pools and KV rows are append-only. A draft can consume the unfinished pool.
@@ -50,6 +52,17 @@ impl Cache {
     }
     pub(super) fn checkpoint(&self) -> Vec<[f32; 128]> {
         self.pending.clone()
+    }
+    pub(super) fn commit(&mut self, start: usize, keep: usize, mut pending: Vec<[f32; 128]>) {
+        let keys = self.draft_keys.take().unwrap();
+        assert_eq!(keys.len(), 6);
+        if keep == 6 {
+            return;
+        }
+        pending.extend_from_slice(&keys[..keep]);
+        let end = start + keep;
+        let tail = pending.len() - end % 4;
+        self.rewind(end, pending.split_off(tail));
     }
     pub(super) fn rewind(&mut self, pos: usize, pending: Vec<[f32; 128]>) {
         assert_eq!(pending.len(), pos % 4);
@@ -163,7 +176,12 @@ impl Layer {
         let parallel = !cache.serial && pos >= 128 && crate::parallel::active();
         #[cfg(not(feature = "runtime"))]
         let parallel = false;
-        cache.pending.push(project(parallel, &self.ik, x));
+        let key = project(parallel, &self.ik, x);
+        #[cfg(feature = "runtime")]
+        if let Some(keys) = &mut cache.draft_keys {
+            keys.push(key);
+        }
+        cache.pending.push(key);
         if cache.pending.len() == 4 {
             let mut pool =
                 std::array::from_fn(|j| cache.pending.iter().map(|a| a[j]).sum::<f32>() * 0.25);
@@ -660,4 +678,30 @@ fn cache_only_preserves_sparse_attention() {
                 times[1].as_millis()
             );
         });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn partial_commit_keeps_exact_index_tail() {
+    for start in 0..12 {
+        let keys: Vec<_> = (0..start + 6).map(|i| [i as f32; 128]).collect();
+        let pending = &keys[start / 4 * 4..start];
+        for keep in 1..=6 {
+            let end = start + keep;
+            let mut cache = Cache {
+                keys: vec![[0.; 512]; start + 6],
+                values: vec![[0.; 512]; start + 6],
+                pooled: vec![[0.; 128]; (start + 6) / 4],
+                pending: keys[(start + 6) / 4 * 4..].to_vec(),
+                draft_keys: Some(keys[start..].to_vec()),
+                ..Default::default()
+            };
+            cache.commit(start, keep, pending.to_vec());
+            assert_eq!(cache.keys.len(), end);
+            assert_eq!(cache.values.len(), end);
+            assert_eq!(cache.pooled.len(), end / 4);
+            assert_eq!(cache.pending, keys[end / 4 * 4..end]);
+            assert!(cache.draft_keys.is_none());
+        }
+    }
 }

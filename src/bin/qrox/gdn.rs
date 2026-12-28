@@ -336,6 +336,10 @@ pub struct Cache {
     state: State,
     #[cfg(feature = "runtime")]
     pub(super) temporal: bool,
+    #[cfg(feature = "runtime")]
+    pub(super) recording: bool,
+    #[cfg(feature = "runtime")]
+    projected: Option<Box<([[f32; 6]; 64], Vec<[f32; 6]>)>>,
 }
 
 #[cfg(feature = "runtime")]
@@ -417,6 +421,30 @@ impl Layer {
         self.batch6(caches, xs)
     }
 
+    // Keep the exact quantized projections from verification. Reconstruct
+    // only the causal recurrence on rejection, independent across layers.
+    #[cfg(feature = "runtime")]
+    pub(super) fn commit(&self, cache: &mut Cache, mut before: Cache, keep: usize) {
+        let (bas, qkv) = *cache.projected.take().unwrap();
+        assert!((1..=6).contains(&keep));
+        cache.recording = false;
+        if keep == 6 {
+            return;
+        }
+        let serial = before.history.serial;
+        before.history.serial = true;
+        for i in 0..keep {
+            let input = self.convolve(
+                &mut before.history,
+                bas.map(|a| a[i]),
+                qkv.iter().map(|a| a[i]).collect(),
+            );
+            before.state.update::<true, false>(&input);
+        }
+        before.history.serial = serial;
+        *cache = before;
+    }
+
     // One cache means six successive positions in the same sequence.
     pub fn batch6(&self, caches: &mut [Cache], xs: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
         assert!(matches!(caches.len(), 1 | 6));
@@ -447,6 +475,11 @@ impl Layer {
         {
             let inputs = self.temporal_inputs(&mut caches[0].history, &bas, &qkvzs);
             let packed = self.temporal_heads(&mut caches[0].state, &inputs);
+
+            #[cfg(feature = "runtime")]
+            if sequential && caches[0].recording {
+                caches[0].projected = Some(Box::new((bas, qkvzs)));
+            }
             return self.output6(packed.as_flattened());
         }
         let project = |(i, cache): (usize, &mut Cache)| {
@@ -479,6 +512,11 @@ impl Layer {
                 caches.iter_mut().enumerate().map(project).collect()
             }
         };
+        #[cfg(feature = "runtime")]
+        if sequential && caches[0].recording {
+            caches[0].projected = Some(Box::new((bas, qkvzs)));
+        }
+
         self.output6(packed.as_flattened())
     }
 
@@ -653,6 +691,7 @@ fn fused_convolution_and_packing_match_each_step() {
     for tile in 0..2 {
         let bas = std::array::from_fn(|i| std::array::from_fn(|t| sample(tile * 6 + t)[i]));
         let rows: Vec<_> = (0..36).flat_map(|j| sample(36 * tile + j)).collect();
+        let before = serial.clone();
         let projected: Vec<[f32; 6]> = rows.as_chunks::<6>().0.to_vec();
         let packed = pool.install(|| {
             let inputs = layer.temporal_inputs(&mut fused.history, &bas, &projected);
@@ -665,6 +704,11 @@ fn fused_convolution_and_packing_match_each_step() {
                 projected.iter().map(|r| r[t]).collect(),
             );
             let mut y = serial.state.step::<true>(&inp);
+            let mut recovered = fused.clone();
+            recovered.projected = Some(Box::new((bas, projected.clone())));
+            layer.commit(&mut recovered, before.clone(), t + 1);
+            assert_eq!(serial.history.past, recovered.history.past);
+            assert_eq!(serial.state.0, recovered.state.0);
             layer.gate(&inp, &mut y);
             for (a, b) in blocks.iter().zip(y.as_chunks::<32>().0.iter().map(quant)) {
                 assert_eq!(a.scale, b.scale);
