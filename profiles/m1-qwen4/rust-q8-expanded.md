@@ -28,7 +28,7 @@ M1 Pro、4スレッド、UD-Q4_K_M、合成180 ID、出力2 ID。[前回の入�
 |並べ替え|9474、5234、4874|5234|13451|2.57|314|
 |展開|7958、4874、7123|7123|13665|2.12|136|
 
-プロセス全体のピーク RSS は10734 MiB。全11回で生成された2 ID は一致した。コア使用数の変動が大きく、スケールの事前展開による短縮は確認できなかった。Intel [Xeon 6975P-C の合成試験](https://github.com/bokuweb/qrox/actions/runs/52230256721) では語彙出力が ZMM 104.77 ms、展開68.75 ms だったが EPYC では逆転した。実機別に検証が必要。
+プロセス全体のピーク RSS は10734 MiB。全11回で生成された2 ID は一致した。コア使用数の変動が大きく、スケールの事前展開による短縮は確認できなかった。Intel [Xeon 6975P-C の合成試験](https://github.com/bokuweb/qrox/actions/runs/52230518064) では語彙出力が ZMM 99.13 ms、展開67.32 ms だったが EPYC では逆転した。実機別に検証が必要。
 
 ```sh
 export RUSTFLAGS='-C target-cpu=native'
@@ -40,3 +40,5 @@ QROX_THREADS=4,4,4,4,4,4,4,4,4,4,4 QROX_PACK_Q8=0,1,0,1,expanded,1,expanded,0,ex
 QROX_PREDICT=2 QROX_FFN30=1 QROX_SHARE_Q45=1 \
 target/release/qrox "$QROX_FIRST_SHARD" --generate build/temporal.ids
 ```
+
+[起動時の回帰テスト](https://github.com/bokuweb/qrox/actions/runs/52230518064) は 190c650 で成功。ced47ff から 99e24cd まで、x86 の自動選択が2個の候補に対して3番目を参照していた。計測対象の関数配列からループ範囲を求めるよう修正した。
