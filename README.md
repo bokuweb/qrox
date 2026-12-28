@@ -29,7 +29,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [Q8_0 の重みを GGUF から直接参照する実験](profiles/m1-qwen4/rust-mmap-q8.md) は `QROX_MMAP_Q8=1` で有効になる。QSA の結合・パネル化を無効にした場合、Qwen4 の重みのヒープへのコピーを約 2.24 GiB 省く。実行中は GGUF を変更しないこと。
 
 [大きい Expert から順に配る実験](profiles/m1-qwen4/rust-expert-queue.md) は `QROX_EXPERT_QUEUE=1` で7位置以上の処理に適用する。6位置の処理には独立して `QROX_SIX_QUEUE=1` を指定できる。6位置で1入力の Expert を分割する実験は `QROX_SIX_SPLIT=1`、2入力以上の Expert の出力行を4分割する実験は `QROX_GROUP_QUARTERS=1`、4位置以上で共有する Expert に限定する場合は `large` を指定する。
-[6位置での負荷分散](profiles/m1-qwen4/rust-six-balance.md) は `QROX_SIX_BALANCE=1` で次の Expert をアトミック加算で割り当てる。`QROX_SIX_FINISH=half` は同じキューを使い、[最後の数個だけ行を分担する](profiles/m1-qwen4/rust-six-balance.md#キューの終盤だけ行を分担する)。どちらも既定は無効。
+[6位置での負荷分散](profiles/m1-qwen4/rust-six-balance.md) は `QROX_SIX_BALANCE=1` で次の Expert をアトミック加算で割り当てる。`QROX_SIX_FINISH=half` は同じキューを使い、[最後の数個だけ行を分担する](profiles/m1-qwen4/rust-six-balance.md#キューの終盤だけ行を分担する)。[`QROX_SIX_PIPE=tail`](profiles/m1-qwen4/rust-six-balance.md#gate-と-up-を別々に割り当てる) は gate と up を別々に割り当て、終盤だけ down を分割する。いずれも既定は無効。
 
 [同じ Expert に集中した位置の分担](profiles/m1-qwen4/rust-expert-queue.md#同じ-expert-に集中した位置の分担) は `QROX_HOT_ROWS=96` で試せる。M1 Pro での時間差は約0.2%にとどまり、既定では無効。
 [単独入力の連続6位置をまとめる処理](profiles/m1-qwen4/rust-prefill.md) は `--generate` の入力処理に適用する。標準設定では生成中は1位置ずつ処理する。
