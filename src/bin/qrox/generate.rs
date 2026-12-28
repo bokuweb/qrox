@@ -187,6 +187,37 @@ pub fn run(
     let prefix_flags = flags("QROX_PREFIX", "1")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
     let wide_q45_flags = flags("QROX_WIDE_Q45", "0")?;
+    // Both fixed widths won on two AMD VNNI hosts. Keep other CPUs opt-in.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    let fixed_default = {
+        let id = core::arch::x86_64::__cpuid(0);
+        if [
+            id.ebx.to_le_bytes(),
+            id.edx.to_le_bytes(),
+            id.ecx.to_le_bytes(),
+        ]
+        .concat()
+            == b"AuthenticAMD"
+        {
+            "1"
+        } else {
+            "0"
+        }
+    };
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    )))]
+    let fixed_default = "0";
+    let fixed4 = flags("QROX_FIXED_Q4", fixed_default)?;
+    let fixed5 = flags("QROX_FIXED_Q5", fixed_default)?;
     let router_tiles = flags("QROX_ROUTER_TILE", "0")?;
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
@@ -345,8 +376,11 @@ pub fn run(
         if pair && reg {
             return Err(invalid());
         }
+        let fixed = (fixed4[round % fixed4.len()], fixed5[round % fixed5.len()]);
+        println!("fixed_q4={} fixed_q5={}", fixed.0, fixed.1);
         println!("gdn_pair={pair} gdn_reg={reg}");
         pool.broadcast(|_| {
+            crate::moe::FIXED_K.set([fixed.0, fixed.1]);
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);
             crate::parallel::SINGLE_ROWS.set(single);

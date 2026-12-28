@@ -103,6 +103,23 @@ fn route_tile<const R: usize, const N: usize>(
     std::array::from_fn(|i| select(std::array::from_fn(|j| (j, scores[j][i]))))
 }
 
+#[cfg(feature = "runtime")]
+thread_local! {
+    pub(super) static FIXED_K: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
+}
+
+fn project_k<const N: usize>(w: &[u8], x: &[Input], y: &mut [f32]) -> bool {
+    #[cfg(feature = "runtime")]
+    if FIXED_K.get()[usize::from(N == 176)] {
+        match x.len() {
+            2 => return q45::matvec_fixed::<N, 2>(w, x.try_into().unwrap(), y),
+            8 => return q45::matvec_fixed::<N, 8>(w, x.try_into().unwrap(), y),
+            _ => {}
+        }
+    }
+    q45::matvec::<N>(w, x, y)
+}
+
 struct Matrix(u32, super::gguf::ExpertData);
 impl Matrix {
     fn apply(&self, x: &[Input], y: &mut [f32]) {
@@ -111,8 +128,8 @@ impl Matrix {
     fn apply_rows(&self, w: &[u8], x: &[Input], y: &mut [f32]) {
         assert!(match self.0 {
             23 => qrox::iq4::matvec(w, x, y),
-            12 => q45::matvec::<144>(w, x, y),
-            13 => q45::matvec::<176>(w, x, y),
+            12 => project_k::<144>(w, x, y),
+            13 => project_k::<176>(w, x, y),
             14 => q6::matvec::<false>(w, x, y),
             _ => false,
         });
@@ -994,5 +1011,27 @@ fn profile_router_tiles() {
                 println!("router_threads={workers} inputs={n} us_default_rows_tile={us:?}");
             }
         });
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn fixed_experts_match_dynamic_rows() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    for (kind, size) in [(12, 144), (13, 176)] {
+        let (q, weights) = fixture(kind, size, (kind, size), 19);
+        let mut expected = [[0.; 2048]];
+        run(&q, std::slice::from_ref(&weights), &mut expected);
+        for flags in [[true, false], [false, true], [true, true], [false, false]] {
+            pool.broadcast(|_| FIXED_K.set(flags));
+            pool.broadcast(|_| {
+                let mut output = [[0.; 2048]];
+                run(&q, std::slice::from_ref(&weights), &mut output);
+                assert_eq!(output[0].map(f32::to_bits), expected[0].map(f32::to_bits));
+            });
+        }
     }
 }
