@@ -400,7 +400,7 @@ pub fn run(
     if zmm4_flags.contains(&true) && !NATIVE_VNNI {
         return Err(invalid());
     }
-    let recover_flags = flags("QROX_GDN_RECOVER_PAIR", "0")?;
+    let recover_flags = flags("QROX_GDN_RECOVER_PAIR", if NATIVE_VNNI { "1" } else { "0" })?;
     let keep_flags = flags("QROX_GDN_KEEP6", "0")?;
     let prefetch6_flags = flags("QROX_GDN_PREFETCH6", "0")?;
     if (recover_flags.contains(&true)

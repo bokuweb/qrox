@@ -87,3 +87,30 @@ RUSTFLAGS='-C target-cpu=native' cargo test --release --locked --bin qrox \
 ```
 
 [Xeon 6975P-C の同じ試験](https://github.com/bokuweb/qrox/actions/runs/52311380322) は27.86 → 15.93、27.90 → 17.72、27.87 → 16.43 µs（1.58〜1.75倍）。EPYC の測定値ではない。
+
+## 棄却後の再帰更新の比較
+
+比較対象は既存の Rust の状態復元。30 層、4 ワーカー、1 系列、合成入力で K/V の畳み込みと再帰更新、Q の履歴更新を含めた。各方式を交互に 22 回ずつ実行し、先頭 2 回を除いた中央値を µs で示す。各確定長について 30 層の最終状態が有限かつビット一致し、畳み込み履歴が一致することを検査した。6 位置の復元は長い先読みの途中で 1 タイルを丸ごと復元する場合に相当する。6 位置だけの先読みが全て当たった場合には復元処理は走らない。
+
+| CPU と方式 | 1 位置 | 2 位置 | 3 位置 | 4 位置 | 5 位置 | 6 位置 |
+|---|---:|---:|---:|---:|---:|---:|
+| [EPYC 9V74、AVX-512 で 2 行](https://github.com/bokuweb/qrox/actions/runs/52324409499) | 2306 → 2859 | 2896 → 4485 | 3942 → 5502 | 5127 → 6434 | 6305 → 7354 | 7693 → 8213 |
+| [EPYC 9V45、16 行単位](https://github.com/bokuweb/qrox/actions/runs/52324702511) | 2169 → 2156 | 2449 → 2865 | 2970 → 3694 | 3730 → 4455 | 4625 → 5344 | 5416 → 6078 |
+| [Xeon 6975P-C、2 行＋プリフェッチ](https://github.com/bokuweb/qrox/actions/runs/52324960269) | 2284 → 1847 | 3387 → 2406 | 4773 → 3009 | 6283 → 3662 | 7872 → 4482 | 9458 → 5278 |
+| [EPYC 9V45、2 行＋プリフェッチ](https://github.com/bokuweb/qrox/actions/runs/52325220054) | 2115 → 2053 | 2268 → 2195 | 2730 → 2330 | 3505 → 2816 | 4345 → 3375 | 5078 → 3840 |
+| EPYC 9V45、同じジョブで再測定 | 2127 → 2043 | 2246 → 2198 | 2752 → 2386 | 3509 → 2817 | 4251 → 3346 | 5062 → 3934 |
+| [Xeon 8573C、2 行＋プリフェッチと短い検証・36 位置の復元テスト](https://github.com/bokuweb/qrox/actions/runs/52325401440) | 4600 → 3807 | 5291 → 4275 | 6589 → 4677 | 8530 → 5381 | 10437 → 6214 | 14520 → 8197 |
+
+AVX-512 VNNI、VL、F16C、FMA 対応ビルドで 2 行＋プリフェッチを既定にした。`QROX_GDN_RECOVER_PAIR=0` で従来版を選択できる。明示的に有効化するには AVX-512F が必要。
+
+各行の矢印の左は同じジョブの従来版。異なる CPU やジョブの絶対時間の差からプリフェッチ単独の効果は算定できない。2 行分をレジスタに保持し、2 組先が同じヘッド内に存在するときだけ 16 キャッシュラインを事前に読み込む。追加の状態バッファは不要。Blood の復元を明示した場合は Blood が優先される。通常生成や全採用時には効果がない。
+
+```sh
+export RUSTFLAGS='-C target-cpu=native'
+cargo test --release --locked --bin qrox -- recovery_pair --include-ignored --test-threads=1 --nocapture
+cargo build --release --locked
+QROX_THREADS=4,4,4,4 QROX_GROUPED=1 QROX_LOOKUP=1 QROX_LOOKUP_REUSE=1 \
+  QROX_GDN_RECOVER_PAIR=0,1,1,0 QROX_PREDICT=906 target/release/qrox "$GGUF" --generate "$IDS"
+```
+
+実モデルでの比較時は `recovered` の値を確認する。0 の場合は対象処理が走っていない。`recovery_ms` は GDN 以外も含む。上の表は生成速度、長文 6 件の完了時間、AWS 上での測定値ではない。
