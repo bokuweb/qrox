@@ -158,13 +158,17 @@ impl Mix {
             up,
         }
     }
-    fn mix<const N: usize>(&self, residual: &[Residual; N]) -> [Branch; N] {
+    fn mix<const N: usize>(
+        &self,
+        residual: &[impl std::borrow::Borrow<Residual> + Sync; N],
+    ) -> [Branch; N] {
         #[cfg(feature = "runtime")]
         if N == 1 && MIX_STREAMS.get() && crate::parallel::active() {
             return self.mix_parallel(residual);
         }
         let mut normed = Vec::with_capacity(8192 * N);
         for streams in residual {
+            let streams = streams.borrow();
             for (stream, weights) in streams.iter().zip(self.norm.chunks_exact(2048)) {
                 let ss = stream.iter().map(|v| (*v * *v) as f64).sum::<f64>();
                 let inv = ((ss / 2048.) as f32 + 1e-6).sqrt().recip();
@@ -176,11 +180,17 @@ impl Mix {
     }
     // Keep each stream's reduction order and quantization exactly as in mix().
     #[cfg(feature = "runtime")]
-    fn mix6_parallel(&self, residual: &[Residual; 6]) -> [Branch; 6] {
+    fn mix6_parallel(
+        &self,
+        residual: &[impl std::borrow::Borrow<Residual> + Sync; 6],
+    ) -> [Branch; 6] {
         self.mix_parallel(residual)
     }
     #[cfg(feature = "runtime")]
-    fn mix_parallel<const N: usize>(&self, residual: &[Residual; N]) -> [Branch; N] {
+    fn mix_parallel<const N: usize>(
+        &self,
+        residual: &[impl std::borrow::Borrow<Residual> + Sync; N],
+    ) -> [Branch; N] {
         const {
             assert!(N == 1 || N == 6);
         }
@@ -198,7 +208,7 @@ impl Mix {
             .zip(packed.par_chunks_mut(64))
             .enumerate()
             .for_each(|(i, (dst, blocks))| {
-                let stream = &residual[i / 4][i % 4];
+                let stream = &residual[i / 4].borrow()[i % 4];
                 let weights = &self.norm[i % 4 * 2048..][..2048];
                 let ss = stream.iter().map(|v| (*v * *v) as f64).sum::<f64>();
                 let inv = ((ss / 2048.) as f32 + 1e-6).sqrt().recip();
@@ -533,15 +543,15 @@ impl<A: Attention> Linear<A> {
         self.apply_ffn6(res, &f, schedule);
         stages[2] += start.elapsed();
     }
-    fn prepare6(
+    fn prepare6<R: std::borrow::BorrowMut<Residual> + Sync>(
         &self,
         caches: &mut [A::Cache],
-        res: &mut [Residual; 6],
+        res: &mut [R; 6],
         stages: &mut [std::time::Duration; 3],
         _schedule: Schedule,
         tap: &mut Tap<'_>,
     ) -> [Branch; 6] {
-        let mix = |m: &Mix, res: &[Residual; 6]| {
+        let mix = |m: &Mix, res: &[R; 6]| {
             #[cfg(feature = "runtime")]
             if matches!(_schedule, Schedule::Grouped { parallel_mix: true })
                 && crate::parallel::active()
@@ -560,7 +570,7 @@ impl<A: Attention> Linear<A> {
             .attn
             .step6(caches, &std::array::from_fn(|i| a[i].input));
         for i in 0..6 {
-            a[i].combine(&mut res[i], &y[i]);
+            a[i].combine(res[i].borrow_mut(), &y[i]);
         }
         let after_attn = Instant::now();
         let f = mix(&self.ffn_mix, res);

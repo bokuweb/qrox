@@ -136,6 +136,7 @@ struct Execution {
     pipeline32: bool,
     pipeline6: bool,
     temporal: bool,
+    temporal6: bool,
     stripe: bool,
     lookup: bool,
     draft36: bool,
@@ -386,6 +387,7 @@ pub fn run(
     let wide = flags("QROX_FFN30", "0")?;
     let options = flags("QROX_GROUPED", "1")?;
     let stripe_flags = flags("QROX_GDN_STRIPE", "0")?;
+    let temporal6_flags = flags("QROX_GDN_TEMPORAL6", "0")?;
     let temporal_flags = flags("QROX_GDN_TEMPORAL", "0")?;
     let zmm4_flags = flags("QROX_GDN_ZMM4", "0")?;
     if zmm4_flags.contains(&true) && !NATIVE_VNNI {
@@ -646,7 +648,8 @@ pub fn run(
         let pipeline32 = pipelines32[round % pipelines32.len()];
         let pipeline = pipeline32 || pipelines[round % pipelines.len()];
         println!("gdn_pipeline={pipeline} gdn_pipeline32={pipeline32}");
-        println!("gdn_fused={fused}");
+        let temporal6 = fused && !pipeline6 && temporal6_flags[round % temporal6_flags.len()];
+        println!("gdn_fused={fused} gdn_temporal6={temporal6}");
         let parallel = heads[round % heads.len()];
         let qsa_rows = row_flags[round % row_flags.len()];
         println!("qsa_rows={qsa_rows}");
@@ -898,6 +901,7 @@ pub fn run(
             pipeline32,
             pipeline6,
             temporal,
+            temporal6,
             stripe,
             prefix: prefix_flags[round % prefix_flags.len()],
             branches: std::env::var_os("QROX_PREFIX_GROUPS")
@@ -1158,6 +1162,7 @@ fn tile_block<A: Attention, const N: usize>(
     schedule: Schedule,
     columns: usize,
     prefill_tail: bool,
+    temporal6: bool,
     mut tap: Tap<'_>,
 ) {
     // Attention stays causal. Once all inputs to this layer's FFN are
@@ -1169,7 +1174,33 @@ fn tile_block<A: Attention, const N: usize>(
             let (batch, rest) = tile.split_at_mut(width);
             tile = rest;
             let mut branches = Vec::with_capacity(columns);
-            let mut groups = batch.chunks_exact_mut(6 / N);
+            let mut pending = &mut batch[..];
+            if N == 6 && temporal6 && tap.is_none() {
+                // Reuse a lane's recurrent matrix for six consecutive steps.
+                // Restore time-major order before routing experts across lanes.
+                while pending.len() >= 6 {
+                    let (six, tail) = pending.split_at_mut(6);
+                    pending = tail;
+                    let base = branches.len();
+                    for lane in 0..6 {
+                        let rows: &mut [Position<N>; 6] = (&mut *six).try_into().unwrap();
+                        let mut res = rows.each_mut().map(|row| &mut row.0[lane]);
+                        branches.extend(m.prepare6(
+                            std::slice::from_mut(&mut cache[lane]),
+                            &mut res,
+                            stages,
+                            schedule,
+                            &mut None,
+                        ));
+                    }
+                    for i in 1..6 {
+                        for j in 0..i {
+                            branches.swap(base + i * 6 + j, base + j * 6 + i);
+                        }
+                    }
+                }
+            }
+            let mut groups = pending.chunks_exact_mut(6 / N);
             for positions in &mut groups {
                 if N == 6 {
                     branches.extend(m.prepare6(
@@ -2331,6 +2362,7 @@ impl Model {
                         schedule,
                         columns,
                         execution.prefill_tail,
+                        execution.temporal6,
                         capture.as_mut().map(|f| f as &mut dyn FnMut(&[Branch])),
                     );
                     times[1] += timer.elapsed();
@@ -2353,6 +2385,7 @@ impl Model {
                         schedule,
                         columns,
                         execution.prefill_tail,
+                        false,
                         None,
                     );
                     times[2] += timer.elapsed();
@@ -2432,7 +2465,7 @@ impl Model {
             cache.pipeline = execution.pipeline;
             cache.pipeline32 = execution.pipeline32;
             cache.pipeline6 = execution.pipeline6;
-            cache.temporal = execution.temporal;
+            cache.temporal = execution.temporal || (N == 6 && execution.temporal6);
             cache.stripe = execution.stripe;
             cache.set_fusion(execution.gdn_fused);
         }
@@ -3111,6 +3144,7 @@ fn prefill_preserves_residuals_across_cache_updates() {
                 Schedule::Grouped { parallel_mix: true },
                 columns,
                 true,
+                false,
                 Some(&mut |branches| captured.extend(branches.iter().map(|b| b.input))),
             );
             assert!(captured == inputs, "post-mix inputs at layer {layer}");
@@ -3151,6 +3185,7 @@ fn prefill_preserves_residuals_across_cache_updates() {
             Schedule::Grouped { parallel_mix: true },
             240,
             true,
+            false,
             None,
         );
         assert!(
@@ -3720,4 +3755,73 @@ fn replay_plan_edits() {
         println!("{edit} {totals:?}");
         assert!(totals[1][0] < totals[0][0]);
     }
+}
+
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD"]
+fn profile_temporal6() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(16 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            let mut r =
+                BufReader::new(File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap());
+            let idx = Index::scan(&mut r).unwrap();
+            let m = Linear::<gdn::Layer>::load(&mut r, &idx, 0).unwrap();
+            let mut caches: [[gdn::Cache; 6]; 2] = Default::default();
+            for (i, group) in caches.iter_mut().enumerate() {
+                for c in group {
+                    c.set_fusion(true);
+                    c.temporal = i == 1;
+                    c.stripe = true;
+                }
+            }
+            for (columns, len) in [(36, 6), (120, 20), (240, 40)] {
+                let mut times = [vec![], vec![]];
+                for rep in 0..10 {
+                    let tile: Vec<Position<6>> = samples()
+                        .into_iter()
+                        .cycle()
+                        .skip(rep)
+                        .take(len)
+                        .map(|x| (x.try_into().unwrap(), [[0.; 2048]; 6]))
+                        .collect();
+                    let mut pair = [tile.clone(), tile];
+                    for j in 0..2 {
+                        let i = (rep + j) % 2;
+                        let mut stages = [Duration::ZERO; 3];
+                        let start = Instant::now();
+                        tile_block(
+                            &m,
+                            &mut caches[i],
+                            &mut pair[i],
+                            &mut stages,
+                            Schedule::Grouped { parallel_mix: true },
+                            columns,
+                            true,
+                            i == 1,
+                            None,
+                        );
+                        if rep >= 2 {
+                            times[i].push((start.elapsed().as_micros(), stages[1].as_micros()));
+                        }
+                    }
+                    assert!(pair[0] == pair[1], "columns={columns}");
+                }
+                let summary = times.map(|t| {
+                    [false, true].map(|gdn| {
+                        let mut v: Vec<_> =
+                            t.iter().map(|&(a, b)| if gdn { b } else { a }).collect();
+                        v.sort_unstable();
+                        (v[3] + v[4]) / 2
+                    })
+                });
+                println!(
+                    "columns={columns} [layer_us,gdn_us] baseline={:?} temporal6={:?}",
+                    summary[0], summary[1]
+                );
+            }
+        });
 }
