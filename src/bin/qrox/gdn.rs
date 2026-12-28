@@ -19,6 +19,15 @@ const V: usize = D * H;
 const EPS: f32 = 1e-6;
 
 pub struct Layer {
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    stripes: (bool, Vec<qrox::q8::Head16>),
     qkvz: Matrix,
     ba: Matrix,
     out: Matrix,
@@ -74,6 +83,15 @@ impl Layer {
                 .collect())
         };
         Ok(Self {
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            stripes: Default::default(),
             qkvz,
             ba,
             out,
@@ -83,12 +101,64 @@ impl Layer {
             norm: floats("ssm_norm.weight", 128, 1)?,
         })
     }
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    pub(super) fn stripe_input(&mut self, enabled: bool) -> usize {
+        use rayon::prelude::*;
+        self.stripes.0 = enabled;
+        if !enabled || !self.stripes.1.is_empty() {
+            return 0;
+        }
+        self.stripes.1 = self
+            .qkvz
+            .blocks
+            .par_chunks_exact(16 * 64)
+            .map(qrox::q8::Head16::pack)
+            .collect();
+        std::mem::size_of_val(self.stripes.1.as_slice())
+    }
+    fn input_projection(&self, x: &[qrox::q8::Block], y: &mut [f32]) {
+        #[cfg(all(
+            feature = "runtime",
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if self.stripes.0 {
+            use rayon::prelude::*;
+            let packed = std::array::from_fn(|i| qrox::q8::Single::pack(&x[i]));
+            let (dst, tail) = y.as_chunks_mut::<16>();
+            assert!(tail.is_empty());
+            let panels = &self.stripes.1;
+            assert_eq!(dst.len(), panels.len());
+            if crate::parallel::active() {
+                dst.par_iter_mut()
+                    .zip_eq(panels)
+                    .with_min_len(8)
+                    .for_each(|(o, w)| w.score(&packed, o));
+            } else {
+                for (o, w) in dst.iter_mut().zip(panels) {
+                    w.score(&packed, o)
+                }
+            }
+            return;
+        }
+        assert!(matvec(&self.qkvz.blocks, x, y));
+    }
     pub fn prepare(&self, h: &mut History, x: &[f32; 2048]) -> Input {
         let blocks = x.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
         let mut ba = [0.; 64];
         let mut qkv = vec![0.; 12288];
         assert!(matvec(&self.ba.blocks, &blocks, &mut ba));
-        assert!(matvec(&self.qkvz.blocks, &blocks, &mut qkv));
+        self.input_projection(&blocks, &mut qkv);
         self.convolve(h, ba, qkv)
     }
     fn unpack(&self, ba: [f32; 64], mut qkv: Vec<f32>) -> Input {
@@ -928,6 +998,15 @@ mod tests {
             ],
         };
         let mut layer = Layer {
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            stripes: Default::default(),
             qkvz: matrix(2048, 12288),
             ba: matrix(2048, 64),
             out: matrix(4096, 2048),
@@ -992,6 +1071,15 @@ fn fused_convolution_and_packing_match_each_step() {
         blocks: vec![],
     };
     let layer = Layer {
+        #[cfg(all(
+            feature = "runtime",
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        stripes: Default::default(),
         qkvz: empty(),
         ba: empty(),
         out: empty(),
@@ -1256,4 +1344,81 @@ fn measure_stages(m: &Layer, layer: u32) {
         });
         println!("pack={mode} layer={layer} ba_us={ba:.2} qkvz_us={qkvz:.2} conv_us={conv:.2} state_us={state:.2} out_us={out:.2} total_us={total:.2}");
     }
+}
+
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+#[ignore = "synthetic recurrent layer with full-size projections"]
+fn profile_gdn16() {
+    let mut seed = 513u32;
+    let mut matrix = |width: usize, rows: usize| Matrix {
+        width,
+        rows,
+        blocks: (0..width / 32 * rows)
+            .map(|_| qrox::q8::Block {
+                scale: 0x1c00u16.to_le_bytes(),
+                values: std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as i8
+                }),
+            })
+            .collect(),
+    };
+    let mut layer = Layer {
+        stripes: Default::default(),
+        qkvz: matrix(2048, 12288),
+        ba: matrix(2048, 64),
+        out: matrix(4096, 2048),
+        conv: vec![0.2; 8192 * 4],
+        bias: vec![0.; H],
+        a: vec![-1.; H],
+        norm: vec![1.; D],
+    };
+    let threads = std::thread::available_parallelism().unwrap().get().min(32);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap();
+    let (rows, _) = crate::parallel::vnni::probe_rows(&layer.qkvz.blocks, false);
+    pool.broadcast(|_| crate::parallel::SINGLE_ROWS.set(rows));
+    pool.install(|| {
+        let start = Instant::now();
+        let bytes = layer.stripe_input(true);
+        assert_eq!(bytes, 26738688);
+        let pack_ms = start.elapsed().as_secs_f64() * 1e3;
+        let mut caches = [Cache::default(), Cache::default()];
+        let mut times = [[0u128; 32]; 2];
+        for rep in 0..36 {
+            let x = sample(rep);
+            let mut ys = [[0.; 2048]; 2];
+            for j in 0..2 {
+                let i = (rep + j) % 2;
+                assert_eq!(layer.stripe_input(i == 1), 0);
+                let start = Instant::now();
+                ys[i] = layer.step(&mut caches[i], &x);
+                if rep >= 4 {
+                    times[i][rep - 4] = start.elapsed().as_nanos();
+                }
+            }
+            assert!(ys[0].iter().all(|v| v.is_finite()));
+            assert_eq!(ys[0], ys[1]);
+            assert_eq!(caches[0].history.past, caches[1].history.past);
+            assert_eq!(caches[0].state.0, caches[1].state.0);
+        }
+        let t = times.map(|mut a| {
+            a.sort_unstable();
+            (a[15] + a[16]) / 2
+        });
+        println!(
+            "gdn16_step threads={threads} rows={rows} pack_ms={pack_ms:.2} ns={t:?} speedup={:.3}",
+            t[0] as f64 / t[1] as f64
+        );
+    });
 }

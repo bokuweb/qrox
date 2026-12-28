@@ -211,7 +211,8 @@ pub fn run(
     let verify36 = flags("QROX_VERIFY36", "0")?;
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
     let stripes = flags("QROX_HEAD16", "0")?;
-    if stripes.contains(&true) && (!NATIVE_VNNI || six) {
+    let gdn_stripes = flags("QROX_GDN16", "0")?;
+    if (stripes.contains(&true) || gdn_stripes.contains(&true)) && (!NATIVE_VNNI || six) {
         return Err(invalid());
     }
     let ffn36 = flags("QROX_FFN36", "0")?;
@@ -544,7 +545,11 @@ pub fn run(
         if stripe && !execution.tiled_head {
             return Err(invalid());
         }
-        println!("head16={stripe}");
+        let gdn16 = gdn_stripes[round % gdn_stripes.len()];
+        if gdn16 && pipeline {
+            return Err(invalid());
+        }
+        println!("head16={stripe} gdn16={gdn16}");
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -553,6 +558,23 @@ pub fn run(
             target_feature = "fma"
         ))]
         {
+            let start = Instant::now();
+            let bytes: usize = pool.install(|| {
+                model
+                    .layers
+                    .iter_mut()
+                    .map(|layer| match layer {
+                        Block::Gdn(m) => m.attn.stripe_input(gdn16),
+                        Block::Qsa(_) => 0,
+                    })
+                    .sum()
+            });
+            if bytes > 0 {
+                println!(
+                    "gdn16_pack_ms={:.2} gdn16_bytes={bytes}",
+                    start.elapsed().as_secs_f64() * 1e3
+                );
+            }
             if stripe && model.head16.is_none() {
                 model.head16 = Some(cached_head.take().unwrap_or_else(|| {
                     use rayon::prelude::*;

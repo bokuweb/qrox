@@ -25,4 +25,4 @@ jobs:
           /tmp/q45_group
           bash benches/q6_group.sh
           RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- parallel:: simd_quant_matches_reference fixed_experts_match_dynamic_rows grouped_projections_match_individual_experts pair_rows_match --nocapture
-          RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- profile_simd_quant profile_row_pairs profile_head16 --ignored --nocapture --test-threads=1
+          RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- profile_simd_quant profile_row_pairs profile_head16 profile_gdn16 --ignored --nocapture --test-threads=1
