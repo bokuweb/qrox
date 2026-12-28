@@ -20,7 +20,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 [IQ4_XS の VNNI 最適化と実測](profiles/rust-iq4-vnni.md) は Q4 モデルの一部の Expert に適用する。
 
-[単独生成の Q8_0 行数比較](profiles/rust-single-q8.md) は `QROX_SINGLE_Q8` で切り替える。
+[単独生成の Q8_0 行数比較](profiles/rust-single-q8.md) は `QROX_SINGLE_Q8` で切り替える。AVX-512 VNNI ビルドでは `QROX_SINGLE_Q8=auto QROX_PACK_SINGLE=auto` で大きな投影に使う入力の符号補正も起動時に比較できる。符号補正の事前計算は既定で無効。
 
 [Q8_0 の6入力の並べ替え](profiles/m1-qwen4/rust-pack-q8.md) は `QROX_PACK_Q8=1` で全6列積、`head` で語彙出力層に適用する。対象の x86_64 ビルドでは[起動時に VNNI の幅を自動選択](profiles/rust-q8-vnni.md)する。他の環境の既定は無効。
 
