@@ -359,7 +359,7 @@ pub fn run(
         .map(|s| match s {
             "0" => Ok(Verification::Separate),
             "1" => Ok(Verification::Joint),
-            "stream" if NATIVE_VNNI && six => Ok(Verification::Stream),
+            "stream" if NATIVE_VNNI => Ok(Verification::Stream),
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -930,7 +930,10 @@ pub fn run(
             execution.example, execution.records, execution.columns
         );
         if execution.verify36 == Verification::Stream
-            && (!execution.lookup || !execution.tiled_head || serial_six[round % serial_six.len()])
+            && (!execution.lookup
+                || !execution.tiled_head
+                || (!six && !draft36)
+                || (six && serial_six[round % serial_six.len()]))
         {
             return Err(invalid());
         }

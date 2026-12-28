@@ -124,6 +124,31 @@ pub mod vnni {
         pool.install(|| run_profiles(&w, threads, rows));
     }
     #[cfg(test)]
+    fn profile_grouped<const N: usize>(w: &[Block]) {
+        let mut joint = [[0u128; 10]; 2];
+        for rep in 0..12 {
+            let x = &w[rep * N * 64..][..N * 64];
+            let mut outputs = [[0; N]; 2];
+            for j in 0..2 {
+                let i = (rep + j) % 2;
+                let now = Instant::now();
+                outputs[i] = verify_grouped::<N>(w, x, i == 1).unwrap();
+                if rep >= 2 {
+                    joint[i][rep - 2] = now.elapsed().as_micros();
+                }
+            }
+            assert_eq!(outputs[0], outputs[1]);
+            for (group, expected) in x.chunks_exact(6 * 64).zip(outputs[1].chunks_exact(6)) {
+                assert_eq!(greedy::<6>(w, group).unwrap(), expected);
+            }
+        }
+        let med = joint.map(|mut v| {
+            v.sort_unstable();
+            (v[4] + v[5]) / 2
+        });
+        println!("joint{N}_default_stream6_us={med:?}");
+    }
+    #[cfg(test)]
     fn run_profiles(w: &[Block], threads: usize, rows: usize) {
         let zmm = prefer_zmm(w);
         ZMM.set(zmm);
@@ -171,28 +196,11 @@ pub mod vnni {
             );
         }
         LARGE.set([None; 3]);
-        let mut joint = [[0u128; 10]; 2];
-        for rep in 0..12 {
-            let x = &w[rep * 36 * 64..][..36 * 64];
-            let mut outputs = [[0; 36]; 2];
-            for j in 0..2 {
-                let i = (rep + j) % 2;
-                let now = Instant::now();
-                outputs[i] = verify36(w, x, i == 1).unwrap();
-                if rep >= 2 {
-                    joint[i][rep - 2] = now.elapsed().as_micros();
-                }
-            }
-            assert_eq!(outputs[0], outputs[1]);
-            for (group, expected) in x.chunks_exact(6 * 64).zip(outputs[1].chunks_exact(6)) {
-                assert_eq!(greedy::<6>(w, group).unwrap(), expected);
-            }
-        }
-        let med = joint.map(|mut v| {
-            v.sort_unstable();
-            (v[4] + v[5]) / 2
-        });
-        println!("joint36_default_stream6_us={med:?}");
+        profile_grouped::<12>(w);
+        profile_grouped::<18>(w);
+        profile_grouped::<24>(w);
+        profile_grouped::<30>(w);
+        profile_grouped::<36>(w);
         LARGE.set([None; 3]);
         let start = Instant::now();
         let stripes = w
@@ -1218,6 +1226,19 @@ fn tiled_greedy_ties_tails_and_invalid_values() {
         {
             vnni::ZMM.set(true);
             check();
+            macro_rules! stream {
+                ($n:literal) => {
+                    assert_eq!(
+                        verify_grouped::<$n>(&w, &all[..$n], true).unwrap(),
+                        expected[..$n]
+                    );
+                };
+            }
+            stream!(12);
+            stream!(18);
+            stream!(24);
+            stream!(30);
+            stream!(36);
         }
         assert_eq!(greedy::<6>(&w[..4], &x).unwrap(), [0; 6]);
         assert!(greedy::<6>(&w, &x[..5]).is_err());
