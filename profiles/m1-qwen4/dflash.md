@@ -305,3 +305,29 @@ M1 Pro、UD-Q4_K_M と DFlash2 の実モデル、合成した反復数字12入�
 | 無 | 12 | 47/60 | 3 | 25.25 | 233882 |
 
 36位置を一度まとめることで検証回数は約42%減った。検証した候補数は5個増えた。スワップ使用量が約22 GiBに達し、従来設定の最後の測定が最速だったため、全体の高速化は未確認。EPYCでの長文抽出には換算できない。
+
+## 早期休止
+
+`QROX_DRAFT_RATE=1 QROX_DRAFT_EARLY=1` で直近の確定数と累積の検証時間を比較する。最初の検証について、修正分を含む確定数を `draft_first_tokens`、同数を通常生成した場合の推定時間を `estimated_plain_ms`、実際の先読み・検証・復旧の時間を `verify_ms` に記録する。`draft_early_pauses` は `draft_rate_pauses` の内数。
+
+M1 Pro、4スレッド、実モデル UD-Q4_K_M、合成入力、32出力。次の順序で同じプロセス内で切り替える。通常生成でも補助モデルの重みは読み込み済み。時間はプロンプト処理と最初の1個を除く31個分。
+
+```sh
+export QROX_DFLASH=build/dflash/model.safetensors QROX_PREDICT=32 QROX_DRAFT_RATE=1
+QROX_THREADS=4,4,4,4,4,4,4,4,4,4,4 QROX_DFLASH_ENABLE=0,1,1,1,1,0,1,1,1,1,0 \
+  QROX_DRAFT_EARLY=0,0,1,1,0,0,1,0,0,1,0 target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/story.ids
+QROX_THREADS=4,4,4,4,4,4 QROX_DFLASH_ENABLE=0,1,1,1,1,0 \
+  QROX_DRAFT_EARLY=0,0,1,1,0,0 target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/variable.ids
+```
+
+自由文（9入力）は全11回で出力IDが一致。初回の通常生成は major faults が196,954回で11.26秒かかったため、下表から除いた。
+
+| モード | 回数 | DFlash2呼出/回 | 生成秒の中央値 | CPU秒の中央値 |
+|---|---:|---:|---:|---:|
+| 通常生成 | 2 | 0 | 2.723 | 4.676 |
+| 従来の休止制御 | 4 | 2 | 3.189 | 5.343 |
+| 早期休止を追加 | 4 | 1 | 2.613 | 5.134 |
+
+初回の検証はいずれも2個確定し、通常生成の推定108〜206 msに対して266〜474 msかかった。早期休止で2回目の検証を省けたが、生成時間は2.09〜4.08秒とばらつき、CPU時間は通常生成より多い。
+
+数字抽出（97入力）は全6回で出力IDが一致。各2回の生成時間は通常生成10.94 / 11.55秒、従来8.75 / 15.62秒、早期休止あり15.22 / 17.51秒。両設定とも5回の検証で25候補中21個を採用し、早期休止は0回。生成時の major faults は14万〜35万回に及んだ。今回の変更で検証回数が減ったのは自由文だけで、数字抽出の高速化は確認できない。いずれもEPYCや llama.cpp との比較ではない。

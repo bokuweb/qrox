@@ -74,6 +74,9 @@ fn report_faults(phase: &str) {
 // Compare wall time per committed token, including verification and cache repair.
 #[derive(Default)]
 struct DraftRate {
+    early: bool,
+    early_pauses: usize,
+    first_sample: Option<(usize, f64, f64)>,
     plain_ns: f64,
     verify_ns: f64,
     tokens: usize,
@@ -96,10 +99,25 @@ impl DraftRate {
         // Compare useful tokens, including corrections. The shortest row
         // sets the cursor advance, but other rows can commit more tokens.
         let committed = keep.into_iter().sum::<usize>();
+        if self.early && self.first_sample.is_none() {
+            self.first_sample = Some((
+                committed,
+                self.plain_ns * committed as f64,
+                elapsed.as_nanos() as f64,
+            ));
+        }
         self.verify_ns += elapsed.as_nanos() as f64;
         self.tokens += committed;
         self.batches += 1;
-        if self.batches < 3 {
+        // Do not let a timing spike veto a successful draft. Only cut
+        // short a losing window with at most two commits per lane and
+        // at least one full plain step of excess work.
+        let early = self.early
+            && self.batches < 3
+            && self.plain_ns > 0.
+            && committed <= 2 * N
+            && self.verify_ns >= self.plain_ns * (self.tokens + N) as f64;
+        if !early && self.batches < 3 {
             return 0;
         }
         let slow = self.plain_ns > 0.0 && self.verify_ns > self.plain_ns * self.tokens as f64;
@@ -108,7 +126,8 @@ impl DraftRate {
         self.verify_ns = 0.0;
         if slow {
             self.pauses += 1;
-            self.backoff = (2 * self.backoff).clamp(12, 96);
+            self.early_pauses += usize::from(early);
+            self.backoff = (2 * self.backoff).clamp(if early { 24 } else { 12 }, 96);
             self.backoff
         } else {
             self.backoff = 0;
@@ -146,6 +165,7 @@ struct Execution {
     adaptive: bool,
     retry: bool,
     rate_guard: bool,
+    early_rate: bool,
     learned: bool,
     cold_guard: bool,
     draft_tail: bool,
@@ -550,6 +570,7 @@ pub fn run(
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
+    let early_rate = flags("QROX_DRAFT_EARLY", "0")?;
     let rate_guard = flags("QROX_DRAFT_RATE", "0")?;
     let adaptive = flags("QROX_DRAFT_ADAPTIVE", "0")?;
     let retry = flags("QROX_DRAFT_RETRY", "0")?;
@@ -958,6 +979,7 @@ pub fn run(
             draft36,
             adaptive,
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
+            early_rate: early_rate[round % early_rate.len()],
             rate_guard: count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
             span: span[round % span.len()],
@@ -2986,7 +3008,10 @@ impl Model {
         let mut attempts = 0;
         let mut accepted = 0;
         let mut draft = execution.learned.then(|| dflash::State::new(prompt));
-        let mut rate = DraftRate::default();
+        let mut rate = DraftRate {
+            early: execution.early_rate,
+            ..Default::default()
+        };
         let guard = execution.rate_guard && execution.lookup;
         let resync = (execution.resync || execution.span)
             && execution.reuse
@@ -3601,6 +3626,16 @@ impl Model {
         }
         if guard {
             println!("draft_rate_pauses={}", rate.pauses);
+            if rate.early {
+                println!("draft_early_pauses={}", rate.early_pauses);
+                if let Some((tokens, plain, verify)) = rate.first_sample {
+                    println!(
+                        "draft_first_tokens={tokens} estimated_plain_ms={:.2} verify_ms={:.2}",
+                        plain / 1e6,
+                        verify / 1e6
+                    );
+                }
+            }
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if execution.lookup {
@@ -4207,6 +4242,48 @@ fn example_variable_widths() {
             (4..=32).contains(&width).then_some(expected)
         );
     }
+}
+
+#[test]
+fn early_rate_scales_loss_in_plain_steps() {
+    let mut rate = DraftRate {
+        early: true,
+        ..Default::default()
+    };
+    rate.plain(6, Duration::from_millis(60));
+    // At 10 ms per token, two 12-token batches need 240 ms plus
+    // 60 ms excess to justify cutting short the observation window.
+    assert_eq!(rate.verify([2; 6], Duration::from_millis(179)), 0);
+    assert_eq!(
+        rate.verify([1, 3, 1, 3, 1, 3], Duration::from_millis(121)),
+        24
+    );
+    assert_eq!(rate.batches, 0);
+    assert_eq!(rate.tokens, 0);
+    assert_eq!(rate.verify_ns, 0.);
+    assert_eq!(rate.verify([1; 6], Duration::from_millis(120)), 48);
+    assert_eq!(rate.early_pauses, 2);
+    assert_eq!(rate.pauses, 2);
+}
+
+#[test]
+fn early_rate_requires_low_yield_and_an_observed_baseline() {
+    let mut rate = DraftRate {
+        early: true,
+        ..Default::default()
+    };
+    assert_eq!(rate.verify([1], Duration::from_secs(1)), 0);
+    rate.plain(1, Duration::from_millis(10));
+    assert_eq!(rate.verify([6], Duration::from_secs(1)), 0);
+    assert_eq!(rate.verify([1], Duration::from_millis(50)), 12);
+    assert_eq!(rate.early_pauses, 0);
+    for _ in 0..3 {
+        assert_eq!(rate.verify([6], Duration::from_millis(30)), 0);
+    }
+    for expected in [24, 48, 96, 96] {
+        assert_eq!(rate.verify([2], Duration::from_millis(50)), expected);
+    }
+    assert_eq!(rate.early_pauses, 4);
 }
 
 #[test]

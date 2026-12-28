@@ -461,3 +461,32 @@ fn lookup_six_rate_guard_preserves_greedy_output() {
         .unwrap();
     assert!(attempts >= 18, "{stats}");
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires both Qwen4 UD-Q4_K_M shards and QROX_DFLASH"]
+fn early_draft_pause_preserves_greedy_output() {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_qrox"))
+        .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
+        .args(["--generate", "profiles/m1-qwen4/story.ids"])
+        .env("QROX_PREDICT", "32")
+        .env("QROX_THREADS", "4,4,4")
+        .env("QROX_DFLASH_ENABLE", "0,1,1")
+        .env("QROX_DRAFT_RATE", "1")
+        .env("QROX_DRAFT_EARLY", "0,0,1")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let log = String::from_utf8(run.stdout).unwrap();
+    let rows: Vec<_> = log.lines().filter(|s| s.starts_with("seq=")).collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0], rows[1]);
+    assert_eq!(rows[0], rows[2]);
+    // Wall time is host dependent, so check that the trial was measured.
+    assert_eq!(log.matches("draft_early_pauses=").count(), 1);
+    assert_eq!(log.matches("draft_first_tokens=").count(), 1);
+}
