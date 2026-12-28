@@ -116,6 +116,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 同時に [`QROX_DRAFT_EARLY=1`](profiles/m1-qwen4/dflash.md#早期休止) を指定すると、検証1〜2回でも直近の確定数が平均2個以下かつ累積の超過時間が通常生成1ステップ分以上なら24〜96ステップ休止する。既定は無効。
 単独生成のDFlash2では [`QROX_DRAFT_MARGIN=1`](profiles/m1-qwen4/dflash.md#検証前の候補選別) で先頭2候補のスコア差を見て本体の検証前に休止できる。実験用で既定は無効。
+同じ単独生成で [`QROX_DRAFT_TRIM=1`](profiles/m1-qwen4/dflash.md#候補の後半のexpert計算を省く) を指定すると、確信度の低い候補以降のExpert計算を一部省ける。既定は無効。
 単独の [DFlash2 と転記の併用](profiles/m1-qwen4/dflash.md#転記候補との連結) は `QROX_DRAFT_ADAPTIVE=1 QROX_DRAFT_BRIDGE=1` で試せる。書式から直接候補を作れる場合は補助モデルなしの経路とも比較する。
 
 [単独生成の35トークン先読み](profiles/m1-qwen4/rust-draft36.md) は `QROX_DRAFT36=1` で試せる。注文表の検証回数は半減したが、測定順で速度の優劣が逆転したため既定は無効。

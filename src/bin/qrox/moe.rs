@@ -4134,52 +4134,60 @@ fn profile_live_experts() {
         std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
     );
     let idx = Index::scan(&mut r).unwrap();
-    let layer = Layer::load(&mut r, &idx, 0).unwrap();
+    let prefix = std::env::var("QROX_PROFILE_DRAFT_PREFIX").as_deref() == Ok("1");
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .stack_size(8 << 20)
         .build()
         .unwrap();
-    for n in [4, 5] {
-        let mut times: [Vec<u128>; 2] = Default::default();
-        for round in 0..6 {
-            for mask in (0u32..64).filter(|v| v.count_ones() == n) {
-                let live: Vec<_> = (0..6).filter(|&i| mask & (1 << i) != 0).collect();
-                let rows: [_; 6] = std::array::from_fn(|i| {
-                    crate::gdn::sample(6 * (round * 64 + mask as usize) + i)
-                });
-                let mut outputs = [Vec::new(), Vec::new()];
-                for step in 0..2 {
-                    let mode = (round + step) % 2;
-                    let now = std::time::Instant::now();
-                    outputs[mode] = pool.install(|| {
-                        if mode == 0 {
-                            layer.grouped(rows.each_ref())
-                        } else {
-                            layer.grouped_live(rows.each_ref(), &live)
-                        }
+    let layers: &[u32] = if prefix { &[0, 7] } else { &[0] };
+    for &id in layers {
+        let layer = Layer::load(&mut r, &idx, id).unwrap();
+        for n in (if prefix { 2 } else { 4 })..=5 {
+            let mut times: [Vec<u128>; 2] = Default::default();
+            for round in 0..if prefix { 36 } else { 6 } {
+                for mask in
+                    (0u32..64).filter(|v| v.count_ones() == n && (!prefix || *v == (1 << n) - 1))
+                {
+                    let live: Vec<_> = (0..6).filter(|&i| mask & (1 << i) != 0).collect();
+                    let rows: [_; 6] = std::array::from_fn(|i| {
+                        crate::gdn::sample(6 * (round * 64 + mask as usize) + i)
                     });
-                    times[mode].push(now.elapsed().as_micros());
-                }
-                assert_eq!(outputs[1].len(), live.len());
-                for (&i, row) in live.iter().zip(&outputs[1]) {
-                    assert!(
-                        outputs[0][i]
-                            .iter()
-                            .zip(row)
-                            .all(|(a, b)| a.to_bits() == b.to_bits()),
-                        "mask={mask} lane={i}"
-                    );
+                    let mut outputs = [Vec::new(), Vec::new()];
+                    for step in 0..2 {
+                        let mode = (round + step) % 2;
+                        let now = std::time::Instant::now();
+                        outputs[mode] = pool.install(|| {
+                            if mode == 0 {
+                                layer.grouped(rows.each_ref())
+                            } else {
+                                layer.grouped_live(rows.each_ref(), &live)
+                            }
+                        });
+                        if !prefix || round >= 4 {
+                            times[mode].push(now.elapsed().as_micros());
+                        }
+                    }
+                    assert_eq!(outputs[1].len(), live.len());
+                    for (&i, row) in live.iter().zip(&outputs[1]) {
+                        assert!(
+                            outputs[0][i]
+                                .iter()
+                                .zip(row)
+                                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
+                            "mask={mask} lane={i}"
+                        );
+                    }
                 }
             }
+            println!(
+                "layer={id} live={n} full/live median_us={:?}",
+                times.map(|mut t| {
+                    t.sort_unstable();
+                    t[t.len() / 2]
+                })
+            );
         }
-        println!(
-            "live={n} full/live median_us={:?}",
-            times.map(|mut t| {
-                t.sort_unstable();
-                t[t.len() / 2]
-            })
-        );
     }
 }
 

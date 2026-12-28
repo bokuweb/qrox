@@ -177,6 +177,8 @@ struct Execution {
     rate_guard: bool,
     early_rate: bool,
     margin_guard: bool,
+    trim_draft: bool,
+    verify_live: usize,
     bridge: bool,
     pack_fc: bool,
     draft_history: usize,
@@ -682,6 +684,7 @@ pub fn run(
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
+    let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let margin_guard = flags("QROX_DRAFT_MARGIN", "0")?;
     let draft_history = std::env::var("QROX_DFLASH_HISTORY")
         .unwrap_or_else(|_| "2047".into())
@@ -1196,6 +1199,8 @@ pub fn run(
             adaptive,
             draft_overlap: adaptive && overlap[round % overlap.len()],
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
+            trim_draft: trim_draft[round % trim_draft.len()],
+            verify_live: 6,
             margin_guard: margin_guard[round % margin_guard.len()],
             draft_history: draft_history[round % draft_history.len()],
             pack_fc: learned && pack_fc[round % pack_fc.len()],
@@ -1646,7 +1651,7 @@ fn tile_block<A: Attention, const N: usize>(
             stages[2] += start.elapsed();
         }
     }
-    let tail = if N == 1 && matches!(schedule, Schedule::Grouped { .. }) {
+    let tail = if N == 1 && matches!(schedule, Schedule::Grouped { .. } | Schedule::Tail { .. }) {
         let (groups, tail) = tile.as_chunks_mut::<6>();
         for group in groups {
             let mut res = std::array::from_fn(|i| group[i].0[0]);
@@ -2810,6 +2815,46 @@ impl DraftWindow {
     }
 }
 
+// Position i of the target scores guess i. Keep that position to
+// provide a correction, even when the draft has a weak suffix.
+fn draft_live(margins: [f32; 5], budget: usize) -> usize {
+    let strong = margins
+        .iter()
+        .take_while(|m| m.is_finite() && **m >= 1.)
+        .count();
+    // Saving just the bonus row can cost an extra decode on a match.
+    if strong >= 4 {
+        budget
+    } else {
+        (strong + 1).max(2).min(budget)
+    }
+}
+
+#[test]
+fn draft_trim_never_commits_uncomputed_outputs() {
+    for strong in 0..=5 {
+        let mut margins = [0.; 5];
+        margins[..strong].fill(1.);
+        for budget in 4..=6 {
+            let live = draft_live(margins, budget);
+            assert_eq!(live, [2, 2, 3, 4, 6, 6][strong].min(budget));
+            for miss in 0..=5 {
+                let mut scores = [1, 2, 3, 4, 5, 6];
+                scores[miss] = 77;
+                let mut row = vec![90, 1, 2, 3, 4, 5];
+                let mut expected = row.clone();
+                commit_slice(&mut expected, &scores, budget);
+                expected.truncate(1 + live);
+                scores[live..].fill(99);
+                let (keep, _) = commit_slice(&mut row, &scores, live);
+                assert_eq!(row, expected);
+                assert_eq!(keep, row.len() - 1);
+            }
+        }
+    }
+    assert_eq!(draft_live([9., 8., f32::NAN, 9., 9.], 6), 3);
+}
+
 fn weak_prefix(margins: [f32; 5]) -> bool {
     // At least two consecutive matches are needed to commit three positions.
     margins[..2].iter().any(|&m| !m.is_finite() || m < 1.0)
@@ -3638,7 +3683,13 @@ impl Model {
             tile.push((x, emb));
         }
         times[0] += timer.elapsed();
-        let schedule = if execution.grouped && N == 6 && execution.finished.contains(&true) {
+        let schedule = if execution.verify_live < 6 {
+            assert!(N == 1 && tile.len() == 6);
+            Schedule::Tail {
+                parallel_mix: execution.parallel_mix,
+                finished: std::array::from_fn(|i| i >= execution.verify_live),
+            }
+        } else if execution.grouped && N == 6 && execution.finished.contains(&true) {
             Schedule::Tail {
                 parallel_mix: execution.parallel_mix,
                 finished: execution.finished,
@@ -4563,6 +4614,23 @@ impl Model {
             } else {
                 pos + 1
             };
+            // Keep the normal six-wide causal attention and cache journal.
+            // Only the FFN for the unreachable suffix can be elided. Limit
+            // this mask to this pass so it cannot affect replay or prefill.
+            let mut tile_execution = execution;
+            if N == 1
+                && learned_batch
+                && width == 6
+                && execution.trim_draft
+                && execution.grouped
+                && crate::parallel::active()
+            {
+                budget = draft_live(margins, budget);
+                tile_execution.verify_live = budget;
+                if trace {
+                    println!("draft_live={budget}");
+                }
+            }
             let pass = Pass {
                 draft: draft.as_mut(),
                 r,
@@ -4578,7 +4646,7 @@ impl Model {
                 } else {
                     end - pos - 1
                 },
-                execution: &execution,
+                execution: &tile_execution,
                 gdn: &mut gdn,
                 qsa: &mut qsa,
                 ple_cache: &mut ple_cache,
