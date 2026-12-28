@@ -1251,7 +1251,14 @@ impl Layer {
     #[cfg(feature = "runtime")]
     fn combine_experts(&self, q: &[Input; 8], top: &[(usize, f32); 8], out: &mut [f32; 2048]) {
         use rayon::prelude::*;
-        let mut outputs = vec![[0.; 2048]; 8];
+        // Take ownership before starting nested Rayon jobs. Every projection
+        // overwrites all rows, even when a larger grouped buffer was cached.
+        let reuse = REUSE_OUTPUTS.get();
+        let mut buf = if reuse { OUTPUTS.take() } else { Vec::new() };
+        if buf.len() < 8 {
+            buf = vec![[0.; 2048]; 8];
+        }
+        let outputs = &mut buf[..8];
         outputs
             .par_iter_mut()
             .zip(top.par_iter())
@@ -1266,13 +1273,17 @@ impl Layer {
                 )
             });
         if TILE_SUM.get() {
-            return tile_sum(out, std::array::from_fn(|j| &outputs[j]), top);
-        }
-        // Reduce in router order to preserve floating-point results.
-        for (y, (_, p)) in outputs.iter().zip(top) {
-            for (v, t) in out.iter_mut().zip(y) {
-                *v += t * p
+            tile_sum(out, std::array::from_fn(|j| &outputs[j]), top);
+        } else {
+            // Reduce in router order to preserve floating-point results.
+            for (y, (_, p)) in outputs.iter().zip(top) {
+                for (v, t) in out.iter_mut().zip(y) {
+                    *v += t * p
+                }
             }
+        }
+        if reuse {
+            OUTPUTS.set(buf);
         }
     }
     #[cfg(feature = "runtime")]
@@ -2006,24 +2017,25 @@ fn profile_down_sum() {
         } else {
             Layer::load(file.as_mut().unwrap(), idx.as_ref().unwrap(), id).unwrap()
         };
-        let mut times: [Vec<u128>; 3] = Default::default();
-        for round in 0..102 {
-            let start = (round * (routes.len() / 8) / 102) * 8;
+        let mut times: [Vec<u128>; 4] = Default::default();
+        for round in 0..104 {
+            let start = (round * (routes.len() / 8) / 104) * 8;
             let top = std::array::from_fn(|j| (routes[start + j] as usize, (8 - j) as f32 / 36.));
             let q = std::array::from_fn(|i| quant(&quant_fixture((8 * round + i + 1) as u32)));
-            let mut results = [[0.; 2048]; 3];
-            for step in 0..3 {
-                let mode = (round + step) % 3;
+            let mut results = [[0.; 2048]; 4];
+            for step in 0..4 {
+                let mode = (round + step) % 4;
                 layer.split_experts = mode == 1;
                 let now = Instant::now();
                 pool.install(|| {
+                    REUSE_OUTPUTS.set(mode == 3);
                     if mode == 2 {
                         down_sum(&q, &layer.experts, &top, &mut results[mode])
                     } else {
                         layer.combine_experts(&q, &top, &mut results[mode])
                     }
                 });
-                if round >= 6 {
+                if round >= 8 {
                     times[mode].push(now.elapsed().as_nanos());
                 }
             }
@@ -2034,11 +2046,11 @@ fn profile_down_sum() {
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
         }
-        let [whole, split, sum] = times.map(|mut v| {
+        let [whole, split, sum, reuse] = times.map(|mut v| {
             v.sort_unstable();
             (v[47] + v[48]) as f64 / 2000.
         });
-        eprintln!("down_sum threads={threads} layer={id} whole_us={whole:.1} split_us={split:.1} sum_us={sum:.1}");
+        eprintln!("down_sum threads={threads} layer={id} whole_us={whole:.1} split_us={split:.1} sum_us={sum:.1} reuse_us={reuse:.1}");
     }
 }
 
