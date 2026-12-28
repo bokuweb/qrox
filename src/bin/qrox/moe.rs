@@ -3421,14 +3421,20 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
         })
         .collect();
     let kinds = layer.experts[0].each_ref().map(|m| m.0);
+    let pair_test = std::env::var_os("QROX_PROFILE_ROUTER_PAIR").is_some();
     for n in [1, 6, 30] {
-        let mut times: [Vec<u128>; 12] = Default::default();
+        if pair_test && n == 1 {
+            continue;
+        }
+        let mut times = vec![Vec::new(); if pair_test { 2 } else { 12 }];
         let mut distinct = 0;
         for round in 0..24 {
             let rows = &samples[round % 8];
             let mut expected = None;
             for shift in 0..times.len() {
-                let mode = (round + shift) % times.len();
+                let index = (round + shift) % times.len();
+                layer.paired_router = pair_test && index == 1;
+                let mode = if pair_test { 3 } else { index };
                 layer.parallel_router = matches!(mode, 1 | 4);
                 assert_eq!(
                     layer.compact_router(matches!(mode, 2 | 3 | 5..=11)),
@@ -3459,7 +3465,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
                 });
                 let elapsed = start.elapsed().as_micros();
                 if round >= 8 {
-                    times[mode].push(elapsed);
+                    times[index].push(elapsed);
                 }
                 let bits: Vec<_> = out
                     .as_flattened()
@@ -3489,10 +3495,17 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
                 distinct += used.iter().filter(|v| **v).count();
             }
         }
-        let us = times.map(|mut t| {
-            t.sort_unstable();
-            (t[7] + t[8]) / 2
-        });
+        let us: Vec<_> = times
+            .into_iter()
+            .map(|mut t| {
+                t.sort_unstable();
+                (t[7] + t[8]) / 2
+            })
+            .collect();
+        if pair_test {
+            println!("ffn_router_pair source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_compact_paired={us:?}",distinct as f32/16.);
+            continue;
+        }
         println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse_planesAndCentered_small_join_packed_packedSmall_scratch={us:?}",distinct as f32/16.);
     }
 }
@@ -3683,6 +3696,15 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
 #[ignore = "one full FFN with synthetic weights and inputs"]
 fn profile_full_ffn() {
     for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
+        if std::env::var_os("QROX_PROFILE_ROUTER_PAIR").is_some() {
+            let layer = if kind == 12 {
+                synthetic_with_down(kind, size, (13, 176))
+            } else {
+                synthetic_ffn(kind, size)
+            };
+            profile_full_layer(layer, "synthetic");
+            continue;
+        }
         let iqfold = std::env::var_os("QROX_PROFILE_IQFOLD").is_some();
         let two = std::env::var_os("QROX_PROFILE_TWO").is_some();
         let single45 = std::env::var_os("QROX_PROFILE_SINGLE45").is_some();

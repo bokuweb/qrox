@@ -45,6 +45,7 @@ jobs:
         run: |
           if [[ "${{ inputs.router }}" == true ]]; then
             cargo test --release --locked --bin qrox router_rows_preserve
+            QROX_PROFILE_ROUTER_PAIR=1 cargo test --release --locked --bin qrox profile_full_ffn -- --ignored --nocapture --test-threads=1
             for rep in 1 2 3; do
               cargo test --release --locked --bin qrox profile_router_tiles -- --ignored --nocapture --test-threads=1
             done
