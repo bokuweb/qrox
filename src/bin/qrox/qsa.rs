@@ -22,6 +22,8 @@ pub struct Layer {
 #[derive(Default)]
 pub struct Cache {
     untiled: bool,
+    #[cfg(feature = "runtime")]
+    pub(super) serial: bool,
     keys: Vec<[f32; 512]>,
     values: Vec<[f32; 512]>,
     pooled: Vec<[f32; 128]>,
@@ -40,8 +42,21 @@ pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
     }
     s.iter().sum()
 }
-fn project<const D: usize>(w: &[f32], x: &[f32; 2048]) -> [f32; D] {
+fn project<const D: usize>(parallel: bool, w: &[f32], x: &[f32; 2048]) -> [f32; D] {
     assert_eq!(w.len(), D * 2048);
+    #[cfg(feature = "runtime")]
+    if parallel {
+        use rayon::prelude::*;
+        let mut output = [0.; D];
+        output
+            .par_iter_mut()
+            .with_min_len(32)
+            .enumerate()
+            .for_each(|(i, y)| *y = dot(&w[i * 2048..][..2048], x));
+        return output;
+    }
+    #[cfg(not(feature = "runtime"))]
+    let _ = parallel;
     std::array::from_fn(|i| dot(&w[i * 2048..][..2048], x))
 }
 fn norm_rope(head: &mut [f32], scale: &[f32], pos: usize) {
@@ -98,7 +113,11 @@ impl Layer {
         v: [f32; 512],
     ) -> [f32; 4096] {
         let pos = cache.keys.len();
-        cache.pending.push(project(&self.ik, x));
+        #[cfg(feature = "runtime")]
+        let parallel = !cache.serial && pos >= 128 && crate::parallel::active();
+        #[cfg(not(feature = "runtime"))]
+        let parallel = false;
+        cache.pending.push(project(parallel, &self.ik, x));
         if cache.pending.len() == 4 {
             let mut pool =
                 std::array::from_fn(|j| cache.pending.iter().map(|a| a[j]).sum::<f32>() * 0.25);
@@ -108,7 +127,7 @@ impl Layer {
         }
         let mut iq = [0.; 512];
         if cache.pooled.len() > POOLS {
-            iq = project(&self.iq, x);
+            iq = project(parallel, &self.iq, x);
             for h in iq.chunks_exact_mut(128) {
                 norm_rope(h, &self.iqnorm, pos)
             }
@@ -122,14 +141,13 @@ impl Layer {
         let mut y = [0.; 4096];
         let n = rows.len();
         let tile_size = if cache.untiled { n } else { 32 };
-        let mut scores = vec![0.; n * 8];
-        for group in 0..2 {
-            let off = group * 256;
-            let heads = &mut q[group * 4096..][..4096];
+        let compute = |first: usize, heads: &mut [f32], output: &mut [f32]| {
+            let off = (first / 8) * 256;
+            let mut scores = vec![0.; n * (heads.len() / 512)];
             for head in heads.chunks_exact_mut(512) {
                 norm_rope(&mut head[..256], &self.qnorm, pos);
             }
-            // Reuse each KV tile across all eight heads before moving on.
+            // Reuse each KV tile across the assigned heads before moving on.
             for (tile, ids) in rows.chunks(tile_size).enumerate() {
                 for (head, score) in heads.chunks_exact(512).zip(scores.chunks_exact_mut(n)) {
                     for (s, &i) in score[tile * tile_size..].iter_mut().zip(ids) {
@@ -148,7 +166,7 @@ impl Layer {
                     *s /= sum;
                 }
             }
-            let output = &mut y[group * 2048..][..2048];
+
             for (tile, ids) in rows.chunks(tile_size).enumerate() {
                 for (dst, score) in output.chunks_exact_mut(256).zip(scores.chunks_exact(n)) {
                     for (&i, &weight) in ids.iter().zip(&score[tile * tile_size..]) {
@@ -164,6 +182,24 @@ impl Layer {
                     dst[j] *= (1. + (-head[256 + j]).exp()).recip();
                 }
             }
+        };
+        #[cfg(feature = "runtime")]
+        if parallel {
+            use rayon::prelude::*;
+            // Never split a head's reduction, or span two KV groups.
+            let count = (16 / rayon::current_num_threads().next_power_of_two()).clamp(1, 8);
+            q.par_chunks_mut(count * 512)
+                .zip(y.par_chunks_mut(count * 256))
+                .enumerate()
+                .for_each(|(i, (heads, output))| compute(i * count, heads, output));
+            return y;
+        }
+        for (i, (heads, output)) in q
+            .chunks_exact_mut(4096)
+            .zip(y.chunks_exact_mut(2048))
+            .enumerate()
+        {
+            compute(i * 8, heads, output);
         }
         y
     }
@@ -239,9 +275,33 @@ impl Attention for Layer {
 
 pub fn long(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<()> {
     let model = Layer::load(idx, r, layer)?;
+    #[cfg(feature = "runtime")]
+    if let Ok(raw) = std::env::var("QROX_THREADS") {
+        let threads = raw
+            .parse::<usize>()
+            .ok()
+            .filter(|t| (2..=256).contains(t))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        return rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(8 << 20)
+            .build()
+            .map_err(io::Error::other)?
+            .install(|| compare(&model, layer, true));
+    }
+    compare(&model, layer, false)
+}
+fn compare(model: &Layer, layer: u32, parallel: bool) -> io::Result<()> {
+    let (before, after) = if parallel {
+        ("serial", "parallel")
+    } else {
+        ("untiled", "tiled")
+    };
     let mut caches = [
         Cache {
-            untiled: true,
+            untiled: !parallel,
+            #[cfg(feature = "runtime")]
+            serial: true,
             ..Default::default()
         },
         Cache::default(),
@@ -269,7 +329,7 @@ pub fn long(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<(
                 batch[10].as_secs_f64() * 1e6
             });
             println!(
-                "layer={layer} tokens={} pools={} kept={} untiled_us={base:.2} tiled_us={tiled:.2} speedup={:.3}",
+                "layer={layer} tokens={} pools={} kept={} {before}_us={base:.2} {after}_us={tiled:.2} speedup={:.3}",
                 t + 1, c.pooled.len(), c.pooled.len().min(POOLS) * 4 + c.pending.len(),base/tiled
             );
         }
@@ -296,14 +356,14 @@ fn selection_boundary_and_tail() {
     assert_eq!(ids.len(), 2051);
 }
 
-#[test]
-fn zero_queries_average_values_per_group_before_gating() {
+#[cfg(test)]
+fn test_layer() -> Layer {
     let empty = || Matrix {
         width: 0,
         rows: 0,
         blocks: vec![],
     };
-    let layer = Layer {
+    Layer {
         q: empty(),
         k: empty(),
         v: empty(),
@@ -314,7 +374,39 @@ fn zero_queries_average_values_per_group_before_gating() {
         ik: vec![0.; 128 * 2048],
         iqnorm: vec![1.; 128],
         iknorm: vec![1.; 128],
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn parallel_heads_match_both_kv_groups_with_partial_tile() {
+    let layer = test_layer();
+    let run = || {
+        let mut cache = Cache::default();
+        for t in 0..128 {
+            let row = super::gdn::sample(t);
+            cache.keys.push(row[..512].try_into().unwrap());
+            cache.values.push(row[512..1024].try_into().unwrap());
+        }
+        cache.pooled.resize(32, [0.; 128]);
+        let q = std::array::from_fn(|j| ((j * 97) % 131) as f32 / 67. - 1.);
+        layer.attend(&mut cache, &[1.; 2048], q, [1.; 512], [0.5; 512])
     };
+    let reference = run();
+    assert_ne!(reference[..2048], reference[2048..]);
+    for n in [2, 3, 6, 9] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .stack_size(8 << 20)
+            .build()
+            .unwrap();
+        assert_eq!(reference, pool.install(run));
+    }
+}
+
+#[test]
+fn zero_queries_average_values_per_group_before_gating() {
+    let layer = test_layer();
     let mut cache = Cache::default();
     let mut value = [4.; 512];
     value[256..].fill(-2.);

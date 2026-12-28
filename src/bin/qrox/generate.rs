@@ -51,15 +51,19 @@ pub fn run(
     if count == 0 || count.saturating_add(ids[0].len()) > 32768 {
         return Err(invalid());
     }
-    let options = std::env::var("QROX_GROUPED")
-        .unwrap_or_else(|_| "1".into())
-        .split(',')
-        .map(|s| match s {
-            "0" => Ok(false),
-            "1" => Ok(true),
-            _ => Err(invalid()),
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    let flags = |name: &str| {
+        std::env::var(name)
+            .unwrap_or_else(|_| "1".into())
+            .split(',')
+            .map(|s| match s {
+                "0" => Ok(false),
+                "1" => Ok(true),
+                _ => Err(invalid()),
+            })
+            .collect::<io::Result<Vec<_>>>()
+    };
+    let options = flags("QROX_GROUPED")?;
+    let heads = flags("QROX_QSA_PARALLEL")?;
     let threads = std::env::var("QROX_THREADS")
         .unwrap_or_else(|_| "1".into())
         .split(',')
@@ -101,6 +105,8 @@ pub fn run(
     let mut reference = None;
     for (round, t) in threads.into_iter().enumerate() {
         let grouped = options[round % options.len()];
+        let parallel = heads[round % heads.len()];
+        println!("qsa_parallel={parallel}");
         if six {
             println!("grouped={grouped}");
         } else {
@@ -113,9 +119,9 @@ pub fn run(
             .map_err(io::Error::other)?;
         let outputs = pool.install(|| {
             if six {
-                model.decode::<6>(r, table, &ids, count, grouped)
+                model.decode::<6>(r, table, &ids, count, grouped, parallel)
             } else {
-                model.decode::<1>(r, table, &ids, count, grouped)
+                model.decode::<1>(r, table, &ids, count, grouped, parallel)
             }
         })?;
         if let Some(old) = &reference {
@@ -177,6 +183,7 @@ impl Model {
         ids: &[Vec<u64>],
         count: usize,
         grouped: bool,
+        parallel: bool,
     ) -> io::Result<Vec<Vec<u64>>> {
         let mut gdn: Vec<[gdn::Cache; N]> = (0..30)
             .map(|_| std::array::from_fn(|_| Default::default()))
@@ -184,6 +191,9 @@ impl Model {
         let mut qsa: Vec<[qsa::Cache; N]> = (0..10)
             .map(|_| std::array::from_fn(|_| Default::default()))
             .collect();
+        for cache in qsa.iter_mut().flatten() {
+            cache.serial = !parallel;
+        }
         let mut states: [ple::State; 6] = Default::default();
         let mut seq = ids.to_vec();
         let prompt = ids[0].len();
