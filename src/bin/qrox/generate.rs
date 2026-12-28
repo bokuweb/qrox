@@ -190,6 +190,7 @@ struct Execution {
     example: bool,
     online_example: bool,
     predict_wrapper: bool,
+    first_copy: bool,
     records: bool,
     fields: bool,
     columns: bool,
@@ -625,6 +626,7 @@ pub fn run(
     )?;
     let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
     let columns = flags("QROX_COLUMNS", "0")?;
+    let first_flags = flags("QROX_FIRST_COPY", "0")?;
     let wrapper_flags = flags("QROX_EXAMPLE_WRAPPER", "0")?;
     let online_examples = flags("QROX_EXAMPLE_ONLINE", "0")?;
     let examples = flags("QROX_EXAMPLE", "0")?;
@@ -1053,7 +1055,9 @@ pub fn run(
         let draft36 = adaptive || (!six && draft36[round % draft36.len()]);
         let learned = learned[round % learned.len()];
         let predict_wrapper = wrapper_flags[round % wrapper_flags.len()];
-        let online_example = predict_wrapper || online_examples[round % online_examples.len()];
+        let first_copy = first_flags[round % first_flags.len()];
+        let online_example =
+            first_copy || predict_wrapper || online_examples[round % online_examples.len()];
         let lookup_first = online_example
             || lookup[round % lookup.len()]
             || fields[round % fields.len()]
@@ -1124,6 +1128,7 @@ pub fn run(
             columns: columns[round % columns.len()],
             online_example,
             predict_wrapper,
+            first_copy,
             example: online_example || examples[round % examples.len()],
             records: records[round % records.len()],
             template: template[round % template.len()] || only[round % only.len()],
@@ -2047,6 +2052,110 @@ fn example_rows(ids: &[u64], prompt: usize, code: usize) -> Option<Vec<u64>> {
         out.extend_from_slice(&row[..row.len() - 1]);
     }
     Some(out)
+}
+
+// Search only the original input. Never cross a separator into output syntax.
+#[cfg(any(not(qrox_blood), test))]
+fn rust_first_value(row: &[u64], prompt: usize) -> usize {
+    let Some((input, prefix)) = row.split_at_checked(prompt) else {
+        return 0;
+    };
+    if !(1..=4).contains(&prefix.len()) {
+        return 0;
+    }
+    let mut found = 0;
+    for i in prompt.saturating_sub(8192).max(1)..prompt.saturating_sub(prefix.len() + 5) {
+        if !input[i..].starts_with(prefix) {
+            continue;
+        }
+        let sep = input[i - 1];
+        let mut rest = &input[i..];
+        if (0..5).all(|r| {
+            let Some(n) = rest.iter().take(33).position(|&v| v == sep) else {
+                return false;
+            };
+            rest = &rest[n + 1..];
+            n >= 4 && (r != 0 || n >= prefix.len() + 5)
+        }) {
+            if found != 0 {
+                return 0;
+            }
+            found = i + prefix.len();
+        }
+    }
+    found
+}
+
+#[cfg(qrox_blood)]
+fn first_value(row: &[u64], prompt: usize) -> usize {
+    unsafe extern "C" {
+        fn qrox_first_value(ids: *const u64, len: usize, prompt: u64) -> u64;
+        fn blood_last_trap_code() -> i32;
+    }
+    // SAFETY: Blood borrows the immutable input only for this call.
+    unsafe {
+        let offset = qrox_first_value(row.as_ptr(), row.len(), prompt as u64);
+        assert_eq!(blood_last_trap_code(), 0, "Blood first value trap");
+        offset as usize
+    }
+}
+#[cfg(not(qrox_blood))]
+use rust_first_value as first_value;
+
+fn initial_copy(row: &[u64], prompt: usize) -> Option<[u64; 5]> {
+    let offset = first_value(row, prompt);
+    if offset == 0 {
+        return None;
+    }
+    row.get(..prompt)?.get(offset..)?.first_chunk().copied()
+}
+
+#[test]
+fn first_value_ignores_digit_with_four_apparent_rows() {
+    let mut row = tokens(include_str!("../../../profiles/m1-qwen4/variable.ids"), 1)
+        .unwrap()
+        .remove(0);
+    let prompt = row.len() - 9;
+    row.truncate(prompt);
+    row.push(23);
+    assert_eq!(rust_first_value(&row, prompt), 19);
+    assert_eq!(initial_copy(&row, prompt), Some([15, 16, 20, 17, 21]));
+}
+
+#[test]
+fn first_value_requires_bounded_unique_source() {
+    let table = [
+        0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 0, 11, 12, 13, 14, 0, 15, 16, 17, 18, 0, 19, 20, 21,
+        22, 0,
+    ];
+    let mut row = table.to_vec();
+    row.push(1);
+    assert_eq!(initial_copy(&row, 28), Some([2, 3, 4, 5, 6]));
+    row.push(2);
+    assert_eq!(initial_copy(&row, 28), None);
+    row[29] = 99;
+    assert_eq!(initial_copy(&row, 28), None);
+    let mut two = table.repeat(2);
+    two.push(1);
+    assert_eq!(initial_copy(&two, 56), None);
+    for n in 0..=4 {
+        for w in 3..=34 {
+            let mut data = vec![0];
+            data.extend(1..=w);
+            data.extend([
+                0, 70, 71, 72, 73, 0, 80, 81, 82, 83, 0, 90, 91, 92, 93, 0, 94, 95, 96, 97, 0,
+            ]);
+            let prompt = data.len();
+            data.extend(1..=n);
+            let expected = if n > 0 && w >= n + 5 && w <= 32 {
+                1 + n as usize
+            } else {
+                0
+            };
+            assert_eq!(rust_first_value(&data, prompt), expected);
+            assert_eq!(first_value(&data, prompt), expected);
+        }
+    }
 }
 
 // A verification can commit several tokens at once. Check each new boundary
@@ -3570,6 +3679,7 @@ impl Model {
         });
         let mut scanned = [0; N];
         let mut discovered = 0;
+        let mut first_batches = 0;
         let mut wrapper_batches = 0;
         let mut examples: [_; N] =
             std::array::from_fn(|i| execution.example.then(|| example_plan(&ids[i])).flatten());
@@ -3798,12 +3908,30 @@ impl Model {
                         })
                     };
                     let mut predictions = None;
+                    let mut first_batch = false;
                     if !execution.learned || execution.lookup_first {
+                        let can_start = execution.first_copy
+                            && pos >= cooldown
+                            && seq
+                                .iter()
+                                .zip(ids.iter())
+                                .all(|(r, p)| r.len() <= p.len() + 4);
                         predictions = seq
                             .iter()
                             .enumerate()
-                            .map(|(i, row)| candidate(row, i))
+                            .map(|(i, row)| {
+                                candidate(row, i).or_else(|| {
+                                    if !can_start || examples[i].is_some() || plans[i].is_some() {
+                                        return None;
+                                    }
+                                    let guess = initial_copy(row, ids[i].len())?;
+                                    first_batch = true;
+                                    Some(guess)
+                                })
+                            })
                             .collect::<Option<Vec<_>>>();
+                        first_batch &= predictions.is_some();
+                        first_batches += usize::from(first_batch);
                     }
                     if predictions.is_none() && pos >= learned_resume {
                         if let (Some(state), Some(weights)) =
@@ -3871,7 +3999,9 @@ impl Model {
                             && !execution.records
                             && !execution.columns
                             && !execution.template;
-                        let long = if repeated.is_some() {
+                        let long = if first_batch {
+                            None
+                        } else if repeated.is_some() {
                             repeated
                         } else if learned_batch
                             && (awaiting_example || !execution.bridge || weak_prefix(margins))
@@ -4371,6 +4501,9 @@ impl Model {
         }
         if execution.online_example {
             println!("online_example_plans={discovered}");
+            if execution.first_copy {
+                println!("first_copy_batches={first_batches}");
+            }
             if execution.predict_wrapper {
                 println!("wrapper_batches={wrapper_batches}");
             }

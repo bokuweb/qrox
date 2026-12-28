@@ -366,3 +366,49 @@ test "align after a changed token" {
     assert realign(p,b) == 4
     assert realign(p,c) == 5
 }
+
+// Return an input offset, never a token. Require five bounded rows
+// and a unique match for the committed start of the first output.
+@export("qrox_first_value")
+pub fn first_value(ids: [u64], prompt: u64) -> u64 {
+    let n = ids.len()
+    if prompt >= n || n - prompt > 4 { return 0 }
+    let seen = n - prompt
+    let found: u64 = 0
+    let i: u64 = 1
+    if prompt > 8192 { i = prompt - 8192 }
+    while i + seen + 5 < prompt {
+        let k: u64 = 0
+        while k < seen && ids[i+k] == ids[prompt+k] {
+            k = k + 1
+        }
+        if k == seen {
+            let sep = ids[i-1]
+            let start = i
+            let rows: u64 = 0
+            while rows < 5 {
+                let end = start
+                while end < prompt && end <= start + 32 && ids[end] != sep {
+                    end = end + 1
+                }
+                if end >= prompt || end > start + 32 || end < start + 4 { break }
+                if rows == 0 && end < start + seen + 5 { break }
+                rows = rows + 1
+                start = end + 1
+            }
+            if rows == 5 {
+                if found != 0 { return 0 }
+                found = i + seen
+            }
+        }
+        i = i + 1
+    }
+    found
+}
+
+test "first copied value stops before separator" {
+    let ids: [u64; 18] = [0,1,2,3,4,5,6,0,7,8,9,10,0,11,12,13,0,1]
+    assert first_value(ids,17) == 0
+    let good: [u64; 29] = [0,1,2,3,4,5,6,0,7,8,9,10,0,11,12,13,14,0,15,16,17,18,0,19,20,21,22,0,1]
+    assert first_value(good,28) == 2
+}
