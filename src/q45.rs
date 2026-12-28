@@ -81,14 +81,23 @@ fn scalar<const N: usize>(w: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 #[inline(always)]
 fn dot<const N: usize>(w: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
+    shared_dot(w, [x], s)[0]
+}
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[inline(always)]
+fn shared_dot<const N: usize, const C: usize>(
+    w: &[u8; N],
+    x: [&Input; C],
+    s: &[u8; 8],
+) -> [i32; C] {
     use core::arch::aarch64::*;
     // Each load covers one 16-byte half of a 32-value group.
     unsafe {
-        let mut acc = vdupq_n_s32(0);
+        let mut acc = [vdupq_n_s32(0); C];
         macro_rules! group {
             ($idx:literal) => {{
                 let j = $idx;
-                let mut d = vdupq_n_s32(0);
+                let mut dots = [vdupq_n_s32(0); C];
                 for k in [0, 16] {
                     let p = vld1q_u8(w.as_ptr().add(N - 128 + j / 2 * 32 + k));
                     let mut v = if j % 2 == 0 {
@@ -103,10 +112,14 @@ fn dot<const N: usize>(w: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
                             vandq_u8(vtstq_u8(bits, vdupq_n_u8(1 << j)), vdupq_n_u8(16)),
                         );
                     }
-                    let y = vld1q_s8(x.q.as_ptr().add(j * 32 + k));
-                    core::arch::asm!("sdot {d:v}.4s, {v:v}.16b, {y:v}.16b",d=inout(vreg)d,v=in(vreg)v,y=in(vreg)y,options(pure,nomem,nostack));
+                    for c in 0..C {
+                        let y = vld1q_s8(x[c].q.as_ptr().add(j * 32 + k));
+                        dots[c] = vdotq_s32(dots[c], vreinterpretq_s8_u8(v), y);
+                    }
                 }
-                acc = vmlaq_n_s32(acc, d, s[j] as i32);
+                for c in 0..C {
+                    acc[c] = vmlaq_n_s32(acc[c], dots[c], s[j] as i32);
+                }
             }};
         }
         group!(0);
@@ -117,7 +130,7 @@ fn dot<const N: usize>(w: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
         group!(5);
         group!(6);
         group!(7);
-        vaddvq_s32(acc)
+        acc.map(|v| vaddvq_s32(v))
     }
 }
 
@@ -341,18 +354,24 @@ pub fn matvec_shared<const N: usize, const K: usize, const R: usize, const C: us
             let (s, m) = factors(b);
             let d = half([b[0], b[1]]);
             let dm = half([b[2], b[3]]);
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512vnni",
-                target_feature = "avx512bw",
-                target_feature = "avx2"
+            #[cfg(any(
+                all(target_arch = "aarch64", target_feature = "dotprod"),
+                all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512bw",
+                    target_feature = "avx2"
+                )
             ))]
             let dots = shared_dot::<N, C>(b, core::array::from_fn(|c| &x[c][k]), &s);
-            #[cfg(not(all(
-                target_arch = "x86_64",
-                target_feature = "avx512vnni",
-                target_feature = "avx512bw",
-                target_feature = "avx2"
+            #[cfg(not(any(
+                all(target_arch = "aarch64", target_feature = "dotprod"),
+                all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512bw",
+                    target_feature = "avx2"
+                )
             )))]
             let dots: [i32; C] = core::array::from_fn(|c| dot(b, &x[c][k], &s));
             for c in 0..C {

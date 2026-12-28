@@ -27,19 +27,27 @@ fn scalar(b: &[u8; 136], x: &Input) -> i32 {
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 #[inline(always)]
 fn dot(b: &[u8; 136], x: &Input) -> i32 {
+    neon_shared(b, [x])[0]
+}
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[inline(always)]
+fn neon_shared<const C: usize>(b: &[u8; 136], x: [&Input; C]) -> [i32; C] {
     use core::arch::aarch64::*;
     unsafe {
         let lut = vld1q_s8(LUT.as_ptr());
-        let mut sum = vdupq_n_s32(0);
+        let mut sum = [vdupq_n_s32(0); C];
         macro_rules! group {
             ($g:expr) => {{
                 let a = vld1q_u8(b.as_ptr().add(8 + 16 * $g));
-                let p = x.q.as_ptr().add(32 * $g);
+
                 let lo = vqtbl1q_s8(lut, vandq_u8(a, vdupq_n_u8(15)));
                 let hi = vqtbl1q_s8(lut, vshrq_n_u8::<4>(a));
-                let v = vdotq_s32(vdupq_n_s32(0), lo, vld1q_s8(p));
-                let v = vdotq_s32(v, hi, vld1q_s8(p.add(16)));
-                sum = vmlaq_n_s32(sum, v, scale(b, $g));
+                for c in 0..C {
+                    let p = x[c].q.as_ptr().add(32 * $g);
+                    let v = vdotq_s32(vdupq_n_s32(0), lo, vld1q_s8(p));
+                    let v = vdotq_s32(v, hi, vld1q_s8(p.add(16)));
+                    sum[c] = vmlaq_n_s32(sum[c], v, scale(b, $g));
+                }
             }};
         }
         group!(0);
@@ -50,7 +58,7 @@ fn dot(b: &[u8; 136], x: &Input) -> i32 {
         group!(5);
         group!(6);
         group!(7);
-        vaddvq_s32(sum)
+        sum.map(|v| vaddvq_s32(v))
     }
 }
 #[cfg(all(
@@ -250,7 +258,7 @@ fn nonlinear_embedding_planes() {
     assert_eq!(x[16..], [56.5; 16]);
 }
 
-/// Decode each IQ4_XS block once for all columns on AVX-512 VNNI.
+/// Decode each IQ4_XS block once for all columns on AVX-512 VNNI and Arm DotProd.
 pub fn matvec_shared<const K: usize, const R: usize, const N: usize>(
     w: &[u8],
     x: &[[Input; K]; N],
@@ -272,10 +280,15 @@ pub fn matvec_shared<const K: usize, const R: usize, const N: usize>(
                 target_feature = "avx512bw"
             ))]
             let dots = vnni_shared::<true, N>(b, core::array::from_fn(|i| &x[i][k]));
-            #[cfg(not(all(
-                target_arch = "x86_64",
-                target_feature = "avx512vnni",
-                target_feature = "avx512bw"
+            #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+            let dots = neon_shared::<N>(b, core::array::from_fn(|i| &x[i][k]));
+            #[cfg(not(any(
+                all(target_arch = "aarch64", target_feature = "dotprod"),
+                all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512bw"
+                )
             )))]
             let dots: [i32; N] = core::array::from_fn(|i| dot(b, &x[i][k]));
             for i in 0..N {

@@ -97,7 +97,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 [Q6_K のゼロ点補正](profiles/rust-q6-centered.md) は AVX-512 VNNI 向けの実験機能。`QROX_Q6_CENTERED=small` は1・2入力、`QROX_Q6_CENTERED=1` は最大6入力に適用する。EPYC の合成試験で30位置の処理が遅くなる場合があり、既定では無効。
 
-[Q4_K・Q5_K の最大6入力での共有](profiles/m1-qwen4/rust-share-q45.md) は `QROX_SHARE_Q45=1` で試せる。M1 Pro の956 ID 入力で `QROX_FFN30=1` と併用すると初回応答が4.9%短縮。短い6系列では再測定で逆転したため M1 では既定で無効。[Blood の Q4_K 試作](blood/q4.blood) は単体ベンチ用。
+[Q4_K・Q5_K の最大6入力での共有](profiles/m1-qwen4/rust-share-q45.md) は `QROX_SHARE_Q45=1` で試せる。旧実装では M1 Pro の956 ID 入力で `QROX_FFN30=1` と併用すると初回応答が4.9%短縮。短い6系列では再測定で逆転したため 当時の M1 では既定で無効にしていた。[Arm DotProd の共有処理](profiles/rust-six-routes.md) は `QROX_SHARE_Q45=1 QROX_SHARE_IQ4=1` で試せる。M1 では引き続き既定で無効。[Blood の Q4_K 試作](blood/q4.blood) は単体ベンチ用。
 
 [Q8_0 / Q8_K の入力の SIMD 量子化](profiles/m1-qwen4/rust-simd-quant.md) は AArch64 と AVX-512 VNNI 対応ビルドの生成時に既定で有効。`QROX_SIMD_QUANT=0` で従来版と比較できる。
 
