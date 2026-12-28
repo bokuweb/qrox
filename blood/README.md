@@ -133,3 +133,9 @@ M1 Pro、Blood 0.0.25、単一スレッド、`blood bench -k router_ --samples 4
 ### Q4_K の6入力
 
 `blood test --release` で各出力が個別 SIMD および独立したスカラー計算と一致することを検査する。M1 Pro、Blood 0.0.25、`blood bench -k q4_six --samples 41` の1ブロックの中央値は3入力を2回で250.2 ns、6入力を一度に処理すると174.6 ns（1.43倍）。p95 は254.1 ns と239.2 ns。入力の部分和は計測前に準備し、スケールは0.002固定。分割版はスライスの作成を含む。合成データでの比較で、Blood のこの関数は実モデルの生成に未接続。[対応する Rust 実装と実測](../profiles/m1-qwen4/rust-share-q45.md)。
+
+## 入力行から値を予測する
+
+`lookup.blood` の `template_draft` は、直近の2レコードで異なる値を入力の中で探し、等間隔に並ぶ次の値を使って5トークンを提案する。戻り値の先頭は推定したレコード長で、0 は候補なし。静的ライブラリの `qrox_template` は長さを返し、候補があるときだけ呼び出し側の出力領域に5要素を書き込む。
+
+リポジトリ直下で `QROX_BLOOD=1 cargo test --release --locked --bin qrox blood_matches_rust` を実行すると、同じ履歴に対する Blood と Rust の候補を192か所で比較する。ネイティブビルド専用。[実モデルでの測定手順](../profiles/m1-qwen4/rust-template.md)。
