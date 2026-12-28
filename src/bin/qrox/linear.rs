@@ -14,6 +14,14 @@ use std::{
     time::Instant,
 };
 
+#[derive(Clone, Copy)]
+enum Schedule {
+    Independent,
+    #[cfg(feature = "runtime")]
+    Shared,
+    #[cfg(feature = "runtime")]
+    Grouped,
+}
 pub type Residual = [[f32; 2048]; 4];
 struct Mix {
     norm: Vec<f32>,
@@ -169,14 +177,14 @@ impl<A: Attention> Linear<A> {
         stages[1] += after_attn - after_mix;
     }
     pub fn step6(&self, caches: &mut [A::Cache; 6], res: &mut [Residual; 6]) {
-        self.step6_timed(caches, res, &mut Default::default(), false);
+        self.step6_timed(caches, res, &mut Default::default(), Schedule::Independent);
     }
     fn step6_timed(
         &self,
         caches: &mut [A::Cache; 6],
         res: &mut [Residual; 6],
         stages: &mut [std::time::Duration; 3],
-        prefill: bool,
+        schedule: Schedule,
     ) {
         let start = Instant::now();
         let a = self.attn_mix.mix(res);
@@ -190,15 +198,22 @@ impl<A: Attention> Linear<A> {
         let after_attn = Instant::now();
         let f = self.ffn_mix.mix(res);
         let after_mix2 = Instant::now();
-        self.apply_ffn6(res, &f, prefill);
+        self.apply_ffn6(res, &f, schedule);
         stages[2] += after_mix2.elapsed();
         stages[0] += after_mix - start + (after_mix2 - after_attn);
         stages[1] += after_attn - after_mix;
     }
-    fn apply_ffn6(&self, res: &mut [Residual; 6], f: &[Branch; 6], _prefill: bool) {
+    fn apply_ffn6(&self, res: &mut [Residual; 6], f: &[Branch; 6], _schedule: Schedule) {
         #[cfg(feature = "runtime")]
         if crate::parallel::active() {
-            if !_prefill {
+            if matches!(_schedule, Schedule::Grouped) {
+                let y = self.ffn.grouped(f.each_ref().map(|b| &b.input));
+                for i in 0..6 {
+                    f[i].combine(&mut res[i], &y[i]);
+                }
+                return;
+            }
+            if matches!(_schedule, Schedule::Independent) {
                 use rayon::prelude::*;
                 let ffn = &self.ffn;
                 res.par_iter_mut()

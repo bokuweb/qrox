@@ -171,3 +171,27 @@ fn packed_planes_and_signed_extremes() {
     }
     assert!(!matvec::<false>(&[], &[], &mut []));
 }
+
+/// Two sequences sharing one Expert. Decode the same weight block for both.
+pub fn matvec_pair<const K: usize, const R: usize>(
+    w: &[u8],
+    x: &[[Input; K]; 2],
+    y: &mut [[f32; R]; 2],
+) -> bool {
+    if K == 0 || K.checked_mul(210).and_then(|v| v.checked_mul(R)) != Some(w.len()) {
+        return false;
+    }
+    for (j, row) in w.chunks_exact(K * 210).enumerate() {
+        let mut acc = [0.; 2];
+        for (k, b) in row.as_chunks::<210>().0.iter().enumerate() {
+            let d = crate::q8::half([b[208], b[209]]);
+            for i in 0..2 {
+                let a = &x[i][k];
+                acc[i] += d * a.d * dot(b, a) as f32;
+            }
+        }
+        y[0][j] = acc[0];
+        y[1][j] = acc[1];
+    }
+    true
+}

@@ -251,3 +251,32 @@ fn embedding_high_bits_and_scales() {
     let y = decode_q5(&w);
     assert_eq!((y[0], y[1], y[32], y[224], y[225]), (32., 0., 2., 34., 2.));
 }
+
+/// Two sequences sharing one Expert. Decode the same weight block for both.
+pub fn matvec_pair<const N: usize, const K: usize, const R: usize>(
+    w: &[u8],
+    x: &[[Input; K]; 2],
+    y: &mut [[f32; R]; 2],
+) -> bool {
+    if !matches!(N, 144 | 176)
+        || K == 0
+        || K.checked_mul(N).and_then(|v| v.checked_mul(R)) != Some(w.len())
+    {
+        return false;
+    }
+    for (j, row) in w.chunks_exact(K * N).enumerate() {
+        let mut acc = [0.; 2];
+        for (k, b) in row.as_chunks::<N>().0.iter().enumerate() {
+            let (s, m) = factors(b);
+            let d = half([b[0], b[1]]);
+            let dm = half([b[2], b[3]]);
+            for i in 0..2 {
+                let a = &x[i][k];
+                acc[i] += d * a.d * dot(b, a, &s) as f32 - dm * a.d * correction(a, &m) as f32;
+            }
+        }
+        y[0][j] = acc[0];
+        y[1][j] = acc[1];
+    }
+    true
+}

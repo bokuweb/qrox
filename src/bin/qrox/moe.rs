@@ -56,14 +56,66 @@ fn route(w: &[f32], x: &[f32; 2048]) -> [(usize, f32); 8] {
 struct Matrix(u32, super::gguf::ExpertData);
 impl Matrix {
     fn apply(&self, x: &[Input], y: &mut [f32]) {
+        let w = &self.1;
         assert!(match self.0 {
-            23 => qrox::iq4::matvec(&self.1, x, y),
-            12 => q45::matvec::<144>(&self.1, x, y),
-            13 => q45::matvec::<176>(&self.1, x, y),
-            14 => q6::matvec::<false>(&self.1, x, y),
+            23 => qrox::iq4::matvec(w, x, y),
+            12 => q45::matvec::<144>(w, x, y),
+            13 => q45::matvec::<176>(w, x, y),
+            14 => q6::matvec::<false>(w, x, y),
             _ => false,
         });
     }
+}
+#[cfg(feature = "runtime")]
+impl Matrix {
+    // Pair sequences within an expert and use the single kernel for an odd tail.
+    fn project_group<const K: usize, const R: usize>(
+        &self,
+        x: &[[Input; K]],
+        out: &mut [[f32; R]],
+    ) {
+        let (pairs, rem) = x.as_chunks::<2>();
+        let (rows, tail) = out.as_chunks_mut::<2>();
+        for (q, dst) in pairs.iter().zip(rows) {
+            assert!(match self.0 {
+                23 => qrox::iq4::matvec_pair(&self.1, q, dst),
+                12 => q45::matvec_pair::<144, K, R>(&self.1, q, dst),
+                13 => q45::matvec_pair::<176, K, R>(&self.1, q, dst),
+                14 => q6::matvec_pair(&self.1, q, dst),
+                _ => false,
+            });
+        }
+        if let Some(q) = rem.first() {
+            self.apply(q, &mut tail[0]);
+        }
+    }
+}
+#[cfg(feature = "runtime")]
+fn group_run(
+    weights: &[Matrix; 3],
+    jobs: &[(usize, usize)],
+    inputs: &[[Input; 8]; 6],
+    out: &mut [[f32; 2048]],
+) {
+    if jobs.len() == 1 {
+        run(&inputs[jobs[0].1 / 8], std::slice::from_ref(weights), out);
+        return;
+    }
+    let [gate, up, down] = weights;
+    let q: Vec<_> = jobs.iter().map(|&(_, slot)| inputs[slot / 8]).collect();
+    let mut a = vec![[0.; 512]; q.len()];
+    let mut b = vec![[0.; 512]; q.len()];
+    gate.project_group(&q, &mut a);
+    up.project_group(&q, &mut b);
+    let mut h = Vec::with_capacity(q.len());
+    for (row, u) in a.iter_mut().zip(&b) {
+        for (g, t) in row.iter_mut().zip(u) {
+            *g = *g / (1. + (-*g).exp()) * t;
+        }
+        let blocks = row.as_chunks::<256>().0;
+        h.push([quant(&blocks[0]), quant(&blocks[1])]);
+    }
+    down.project_group(&h, out);
 }
 type Pair = Vec<[f32; 2048]>;
 enum Job {
@@ -193,6 +245,52 @@ impl Layer {
                 *v += t * p
             }
         }
+    }
+    #[cfg(feature = "runtime")]
+    pub fn grouped(&self, x: [&[f32; 2048]; 6]) -> Vec<[f32; 2048]> {
+        use rayon::prelude::*;
+        let (mut out, shared) = rayon::join(
+            || {
+                let top: Vec<_> = x.par_iter().map(|a| route(&self.router, *a)).collect();
+                let inputs = x.map(|a| std::array::from_fn(|i| quant(&a.as_chunks::<256>().0[i])));
+                let mut jobs: [(usize, usize); 48] =
+                    std::array::from_fn(|i| (top[i / 8][i % 8].0, i));
+                jobs.sort_unstable();
+                // Undo the job permutation before accumulating in router order.
+                let mut index = [0; 48];
+                for (j, &(_, slot)) in jobs.iter().enumerate() {
+                    index[slot] = j;
+                }
+                let mut buf = vec![[0.; 2048]; 48];
+                let mut rest = buf.as_mut_slice();
+                let mut groups = Vec::with_capacity(48);
+                for group in jobs.chunk_by(|a, b| a.0 == b.0) {
+                    let (dst, tail) = rest.split_at_mut(group.len());
+                    rest = tail;
+                    groups.push((group, dst));
+                }
+                groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
+                groups
+                    .into_par_iter()
+                    .for_each(|(g, dst)| group_run(&self.experts[g[0].0], g, &inputs, dst));
+                let mut out = vec![[0.; 2048]; 6];
+                out.par_iter_mut().enumerate().for_each(|(i, row)| {
+                    for (j, &(_, p)) in top[i].iter().enumerate() {
+                        for (v, t) in row.iter_mut().zip(&buf[index[i * 8 + j]]) {
+                            *v += t * p;
+                        }
+                    }
+                });
+                out
+            },
+            || self.shared.project6(x),
+        );
+        for (i, dst) in out.iter_mut().enumerate() {
+            for (v, row) in dst.iter_mut().zip(&shared) {
+                *v += row[i];
+            }
+        }
+        out
     }
     #[cfg(feature = "runtime")]
     pub fn step6(&self, x: [&[f32; 2048]; 6]) -> Vec<[f32; 2048]> {
@@ -415,4 +513,46 @@ fn normalized_top_eight() {
     assert_eq!(top.map(|v| v.0), [255, 254, 253, 252, 251, 250, 249, 248]);
     assert!((top.iter().map(|v| v.1).sum::<f32>() - 1.).abs() < 1e-6);
     assert!((top[0].1 / top[1].1 - std::f32::consts::E).abs() < 1e-6);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn grouped_projections_match_individual_experts() {
+    use super::gguf::ExpertData;
+    fn check<const K: usize>() {
+        const ROWS: usize = 128;
+        let mut seed = 0u32;
+        let mut byte = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let inputs: Vec<[Input; K]> = (0..6)
+            .map(|_| {
+                std::array::from_fn(|_| Input::new(0.03125, std::array::from_fn(|_| byte() as i8)))
+            })
+            .collect();
+        for (kind, size) in [(12, 144), (13, 176), (14, 210), (23, 136)] {
+            let mut data = vec![0; ROWS * K * size];
+            for b in data.chunks_exact_mut(size) {
+                b.fill_with(&mut byte);
+                let start = if kind == 14 { 208 } else { 0 };
+                b[start..start + 2].copy_from_slice(&[byte(), 48]);
+                if matches!(kind, 12 | 13) {
+                    b[2..4].copy_from_slice(&[byte(), 44]);
+                }
+            }
+            let m = Matrix(kind, ExpertData::Owned(data));
+            let mut expected = vec![[0.; ROWS]; 6];
+            for (dst, q) in expected.iter_mut().zip(&inputs) {
+                m.apply(q, dst);
+            }
+            for n in 1..=6 {
+                let mut actual = vec![[0.; ROWS]; n];
+                m.project_group(&inputs[..n], &mut actual);
+                assert_eq!(actual, expected[..n], "kind={kind} K={K} sequences={n}");
+            }
+        }
+    }
+    check::<2>();
+    check::<8>();
 }

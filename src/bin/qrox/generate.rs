@@ -51,6 +51,15 @@ pub fn run(
     if count == 0 || count.saturating_add(ids[0].len()) > 32768 {
         return Err(invalid());
     }
+    let options = std::env::var("QROX_GROUPED")
+        .unwrap_or_else(|_| "1".into())
+        .split(',')
+        .map(|s| match s {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let threads = std::env::var("QROX_THREADS")
         .unwrap_or_else(|_| "1".into())
         .split(',')
@@ -90,7 +99,11 @@ pub fn run(
     };
     println!("load_ms={:.2}", start.elapsed().as_secs_f64() * 1e3);
     let mut reference = None;
-    for t in threads {
+    for (round, t) in threads.into_iter().enumerate() {
+        let grouped = options[round % options.len()];
+        if six {
+            println!("grouped={grouped}");
+        }
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(t)
             .stack_size(8 << 20)
@@ -98,13 +111,13 @@ pub fn run(
             .map_err(io::Error::other)?;
         let outputs = pool.install(|| {
             if six {
-                model.decode::<6>(r, table, &ids, count)
+                model.decode::<6>(r, table, &ids, count, grouped)
             } else {
-                model.decode::<1>(r, table, &ids, count)
+                model.decode::<1>(r, table, &ids, count, grouped)
             }
         })?;
         if let Some(old) = &reference {
-            assert_eq!(old, &outputs, "greedy outputs changed across thread counts")
+            assert_eq!(old, &outputs, "greedy outputs changed across runs")
         } else {
             reference = Some(outputs);
         }
@@ -116,7 +129,7 @@ fn block<A: Attention, const N: usize>(
     cache: &mut [A::Cache; N],
     x: &mut [Residual; N],
     stages: &mut [Duration; 3],
-    prefill: bool,
+    schedule: Schedule,
 ) {
     if N == 1 {
         m.step_timed(&mut cache[0], &mut x[0], stages)
@@ -125,7 +138,7 @@ fn block<A: Attention, const N: usize>(
             cache.as_mut_slice().try_into().unwrap(),
             x.as_mut_slice().try_into().unwrap(),
             stages,
-            prefill,
+            schedule,
         )
     }
 }
@@ -136,6 +149,7 @@ impl Model {
         table: &mut BufReader<File>,
         ids: &[Vec<u64>],
         count: usize,
+        grouped: bool,
     ) -> io::Result<Vec<Vec<u64>>> {
         let mut gdn: Vec<[gdn::Cache; N]> = (0..30)
             .map(|_| std::array::from_fn(|_| Default::default()))
@@ -171,6 +185,13 @@ impl Model {
                 tile.push((x, emb));
             }
             times[0] += timer.elapsed();
+            let schedule = if grouped {
+                Schedule::Grouped
+            } else if pos < prompt {
+                Schedule::Shared
+            } else {
+                Schedule::Independent
+            };
             for (l, m) in self.layers.iter().enumerate() {
                 if l == 1 {
                     let timer = Instant::now();
@@ -188,13 +209,13 @@ impl Model {
                 match m {
                     Block::Gdn(b) => {
                         for (x, _) in &mut tile {
-                            block(b, &mut gdn[l - l / 4], x, &mut stages[0], pos < prompt);
+                            block(b, &mut gdn[l - l / 4], x, &mut stages[0], schedule);
                         }
                         times[1] += timer.elapsed();
                     }
                     Block::Qsa(b) => {
                         for (x, _) in &mut tile {
-                            block(b, &mut qsa[l / 4], x, &mut stages[1], pos < prompt);
+                            block(b, &mut qsa[l / 4], x, &mut stages[1], schedule);
                         }
                         times[2] += timer.elapsed();
                     }
