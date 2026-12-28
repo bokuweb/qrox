@@ -287,6 +287,43 @@ fn group_run(
     }
     down.project_group(&h, out, wide);
 }
+#[cfg(feature = "runtime")]
+type ExpertGroup<'a> = (&'a [(usize, usize)], &'a mut [[f32; 2048]]);
+
+#[cfg(feature = "runtime")]
+fn dispatch_groups(
+    mut groups: Vec<ExpertGroup<'_>>,
+    experts: &[[Matrix; 3]],
+    inputs: &[[Input; 8]],
+    wide: bool,
+    chunk: bool,
+) {
+    use rayon::prelude::*;
+    if chunk {
+        // Split only at projection boundaries, including the 4+3 tail.
+        // Output slices stay in router permutation order.
+        let original = groups.len();
+        for i in 0..original {
+            if groups[i].0.len() <= 6 {
+                continue;
+            }
+            let (mut g, mut dst) = std::mem::take(&mut groups[i]);
+            while g.len() > 6 {
+                let n = if g.len() == 7 { 4 } else { 6 };
+                let (rows, rest) = dst.split_at_mut(n);
+                groups.push((&g[..n], rows));
+                g = &g[n..];
+                dst = rest;
+            }
+            groups[i] = (g, dst);
+        }
+    }
+    groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
+    groups
+        .into_par_iter()
+        .for_each(|(g, dst)| group_run(&experts[g[0].0], g, inputs, dst, wide));
+}
+
 type Pair = Vec<[f32; 2048]>;
 enum Job {
     Routed([Input; 8], Pair),
@@ -428,6 +465,8 @@ pub struct Layer {
     pub split_experts: bool,
     #[cfg(feature = "runtime")]
     pub wide_q45: bool,
+    #[cfg(feature = "runtime")]
+    pub chunk_groups: bool,
     #[cfg(all(unix, feature = "runtime"))]
     pub prefetch: bool,
     router: Vec<f32>,
@@ -459,6 +498,8 @@ impl Layer {
             split_experts: false,
             #[cfg(feature = "runtime")]
             wide_q45: false,
+            #[cfg(feature = "runtime")]
+            chunk_groups: false,
             #[cfg(all(unix, feature = "runtime"))]
             prefetch: false,
             router: load_router(r, idx, layer)?,
@@ -582,10 +623,13 @@ impl Layer {
             }
             eprintln!("expert_passes six={six} wide={wide}");
         }
-        groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
-        groups
-            .into_par_iter()
-            .for_each(|(g, dst)| group_run(&self.experts[g[0].0], g, inputs, dst, self.wide_q45));
+        dispatch_groups(
+            groups,
+            &self.experts,
+            inputs,
+            self.wide_q45,
+            self.chunk_groups && J > 48,
+        );
         let mut out = vec![[0.; 2048]; top.len()];
         out.par_iter_mut().enumerate().for_each(|(i, row)| {
             if TILE_SUM.get() {
@@ -1399,4 +1443,78 @@ fn profile_shared_iq4() {
         pair as f64 / shared as f64
     );
     SHARE_IQ4.set(false);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "synthetic full-width expert scheduling benchmark"]
+fn profile_expert_chunks() {
+    // Multiplicities from one 30-position prefill tile. Synthetic weights,
+    // activation values and slot assignments, with exactly 240 routes.
+    let bins = [13, 15, 13, 5, 4, 6, 2, 4, 1, 0, 0, 1, 0, 0, 1];
+    let lengths: Vec<_> = bins
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, n)| std::iter::repeat_n(i + 1, n))
+        .collect();
+    let jobs: Vec<_> = lengths
+        .iter()
+        .enumerate()
+        .flat_map(|(id, &n)| (0..n).map(move |i| (id, 8 * ((i + id) % 30))))
+        .collect();
+    assert_eq!(jobs.len(), 240);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .start_handler(|_| SHARE_Q45.set(true))
+        .build()
+        .unwrap();
+    for (kind, size) in [(12, 144), (14, 210)] {
+        let (inputs, experts): (Vec<_>, Vec<_>) = (0..lengths.len())
+            .map(|i| fixture(kind, size, (14, 210), i as u32 + 7))
+            .unzip();
+        let mut times = [vec![], vec![]];
+        let mut expected = None;
+        for turn in 0..22 {
+            let chunk = matches!(turn % 4, 1 | 2);
+            let mut out = vec![[0.; 2048]; jobs.len()];
+            let now = Instant::now();
+            pool.install(|| {
+                let mut groups = Vec::with_capacity(jobs.len());
+                let mut rest = out.as_mut_slice();
+                for g in jobs.chunk_by(|a, b| a.0 == b.0) {
+                    let (rows, tail) = rest.split_at_mut(g.len());
+                    groups.push((g, rows));
+                    rest = tail;
+                }
+                dispatch_groups(groups, &experts, &inputs, false, chunk);
+            });
+            let us = now.elapsed().as_micros();
+            if turn >= 2 {
+                times[chunk as usize].push(us);
+            }
+            let bits: Vec<_> = out
+                .as_flattened()
+                .iter()
+                .map(|x| {
+                    assert!(x.is_finite());
+                    x.to_bits()
+                })
+                .collect();
+            if let Some(ref reference) = expected {
+                assert!(reference == &bits);
+            } else {
+                expected = Some(bits);
+            }
+        }
+        for (i, t) in times.iter_mut().enumerate() {
+            t.sort_unstable();
+            println!(
+                "expert_chunks kind={kind} chunk={i} groups={} median_us={} range={}..{}",
+                lengths.len(),
+                (t[4] + t[5]) / 2,
+                t[0],
+                t[9]
+            );
+        }
+    }
 }

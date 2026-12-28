@@ -15,4 +15,4 @@ jobs:
           export RUSTFLAGS="-C target-cpu=native"
           rustc -C target-cpu=native --print cfg | grep -E 'avx512(vnni|bw)' || true
           cargo test --locked --release --lib iq4:: -- --include-ignored --nocapture --test-threads=1
-          cargo test --locked --release --bin qrox -- grouped_projections_match_individual_experts profile_shared_iq4 --include-ignored --nocapture --test-threads=1
+          cargo test --locked --release --bin qrox -- grouped_projections_match_individual_experts profile_shared_iq4 profile_expert_chunks --include-ignored --nocapture --test-threads=1
