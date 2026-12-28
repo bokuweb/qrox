@@ -99,3 +99,20 @@ Q4_K・Q5_K の gate/up で、最大4位置分の整数累積値を並べて水�
 ```sh
 QROX_ROUTES_ONLY=1 RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox profile_full_ffn -- --ignored --nocapture
 ```
+
+## Q4_K・Q5_K の最小値補正の並列化
+
+`QROX_Q45_COLUMNS=1` で、共有と `QROX_Q45_FOLD` が有効な場合に補正もまとめて計算する。Q8_K の32要素ごとの和を2個ずつまとめ、1位置を1レーンに割り当てて最大8位置を処理する。Zen 4向けの出力では256ビットの `vpdpwssd` 4命令で8組の補正項を集計した。重みはGGUFのまま。転置した和はgate/upで1 KiB、downで256 Bの一時データ。単独の位置には適用しない。
+
+比較は上記と同じ96件、4スレッド、合成重み。gate/upの補正だけを変え、downはQ6_Kに固定。各回の `fold kind=12`（Q4_K）、`kind=13`（Q5_K）のmode 3がmode 2（従来の共有＋整数和集計）に対する時間比を示す。すべての試行で全出力がビット一致した。初版とSIMD展開版のホストは異なり、両版の直接比較には使えない。
+
+| CPU・係数展開 | gate/up | 時間比（3回） | 勝数（各96件） |
+|---|---|---|---|
+| [Xeon 8573C・初版](https://github.com/bokuweb/qrox/actions/runs/52292275507) | Q4_K | 0.9782, 0.9801, 0.9725 | 61, 62, 67 |
+| 同上 | Q5_K | 0.9882, 0.9768, 0.9958 | 56, 67, 52 |
+| [Xeon 6975P-C・SIMD展開](https://github.com/bokuweb/qrox/actions/runs/52292581048) | Q4_K | 0.9804, 0.9786, 0.9783 | 58, 63, 66 |
+| 同上 | Q5_K | 0.9693, 0.9777, 0.9641 | 70, 65, 68 |
+| [EPYC 9V45・SIMD展開](https://github.com/bokuweb/qrox/actions/runs/52292867612) | Q4_K | 0.9999, 0.9805, 0.9894 | 48, 57, 53 |
+| 同上 | Q5_K | 0.9944, 0.9982, 1.0001 | 49, 48, 48 |
+
+EPYCではQ4_Kの時間短縮は最大1.95%、Q5_Kはほぼ同等だった。96件中48勝の回もあり、既定では無効とした。EPYCのmode 3と共有なしのmode 0との時間比はQ4_Kで0.842〜0.854、Q5_Kで0.822〜0.830だが、この差の大半は既存の重み共有と集計による。c7a.8xlargeでの実モデル生成速度、長文6件の完了時間への効果は未確認。
