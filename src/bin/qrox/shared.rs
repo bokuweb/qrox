@@ -498,7 +498,9 @@ fn profile_shared_panels() {
         .stack_size(8 << 20)
         .build()
         .unwrap();
+    let rows = std::env::var_os("QROX_PROFILE_SHARED_ROWS").is_some();
     pool.broadcast(|_| {
+        crate::shared::SHARED_ROWS.set(rows);
         crate::parallel::PACK_MIN_ROWS.set(0);
         crate::parallel::vnni::ZMM.set(true);
     });
@@ -538,7 +540,9 @@ fn profile_shared_panels() {
                 v.sort_unstable();
                 (v[39] + v[40]) / 2
             });
-            eprintln!("shared_panel n={n} bytes={bytes} raw_ns={raw} panel_ns={packed}");
+            eprintln!(
+                "shared_panel n={n} bytes={bytes} rows={rows} raw_ns={raw} panel_ns={packed}"
+            );
         }
         assert_eq!(w.configure_panels(true, true), (0, 3 * 512 * 64 * 34));
         for (i, n) in [1, 6].into_iter().enumerate() {
