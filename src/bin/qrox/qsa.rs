@@ -20,7 +20,13 @@ pub struct Layer {
 }
 
 #[derive(Default)]
+struct Prefix {
+    keys: Vec<[f32; 512]>,
+    values: Vec<[f32; 512]>,
+}
+#[derive(Default, Clone)]
 pub struct Cache {
+    prefix: std::sync::Arc<Prefix>,
     untiled: bool,
     #[cfg(feature = "runtime")]
     pub(super) serial: bool,
@@ -33,13 +39,22 @@ pub struct Cache {
 // Complete pools and KV rows are append-only. A draft can consume the unfinished pool.
 #[cfg(feature = "runtime")]
 impl Cache {
+    // Move the common KV rows once. Each branch owns its pooling state and tail.
+    pub(super) fn freeze_prefix(&mut self) {
+        assert!(self.prefix.keys.is_empty());
+        self.prefix = std::sync::Arc::new(Prefix {
+            keys: std::mem::take(&mut self.keys),
+            values: std::mem::take(&mut self.values),
+        });
+    }
     pub(super) fn checkpoint(&self) -> Vec<[f32; 128]> {
         self.pending.clone()
     }
     pub(super) fn rewind(&mut self, pos: usize, pending: Vec<[f32; 128]>) {
         assert_eq!(pending.len(), pos % 4);
-        self.keys.truncate(pos);
-        self.values.truncate(pos);
+        let tail = pos.checked_sub(self.prefix.keys.len()).unwrap();
+        self.keys.truncate(tail);
+        self.values.truncate(tail);
         self.pooled.truncate(pos / 4);
         self.pending = pending;
     }
@@ -127,7 +142,8 @@ impl Layer {
         mut k: [f32; 512],
         v: [f32; 512],
     ) -> [f32; 4096] {
-        let pos = cache.keys.len();
+        let shared = cache.prefix.keys.len();
+        let pos = shared + cache.keys.len();
         #[cfg(feature = "runtime")]
         let parallel = !cache.serial && pos >= 128 && crate::parallel::active();
         #[cfg(not(feature = "runtime"))]
@@ -166,7 +182,12 @@ impl Layer {
             for (tile, ids) in rows.chunks(tile_size).enumerate() {
                 for (head, score) in heads.chunks_exact(512).zip(scores.chunks_exact_mut(n)) {
                     for (s, &i) in score[tile * tile_size..].iter_mut().zip(ids) {
-                        *s = dot(&head[..256], &cache.keys[i][off..off + 256]) / 16.;
+                        let key = if i < shared {
+                            &cache.prefix.keys[i]
+                        } else {
+                            &cache.keys[i - shared]
+                        };
+                        *s = dot(&head[..256], &key[off..off + 256]) / 16.;
                     }
                 }
             }
@@ -185,7 +206,12 @@ impl Layer {
             for (tile, ids) in rows.chunks(tile_size).enumerate() {
                 for (dst, score) in output.chunks_exact_mut(256).zip(scores.chunks_exact(n)) {
                     for (&i, &weight) in ids.iter().zip(&score[tile * tile_size..]) {
-                        let value = &cache.values[i][off..off + 256];
+                        let row = if i < shared {
+                            &cache.prefix.values[i]
+                        } else {
+                            &cache.values[i - shared]
+                        };
+                        let value = &row[off..off + 256];
                         for j in 0..256 {
                             dst[j] += value[j] * weight;
                         }
@@ -464,4 +490,46 @@ fn rewind_restores_partial_pool_after_two_boundaries() {
     assert_eq!(cache.values, vec![[2.; 512]; 7]);
     assert_eq!(cache.pending, vec![[3.; 128]; 3]);
     assert_eq!(cache.pooled, vec![[4.; 128]]);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn frozen_rows_match_private_cache_across_pool_boundaries() {
+    let layer = test_layer();
+    let step = |cache: &mut Cache, t| {
+        let x = super::gdn::sample(t);
+        let q = std::array::from_fn(|i| x[i % 2048]);
+        layer.attend(
+            cache,
+            &x,
+            q,
+            x[..512].try_into().unwrap(),
+            x[512..1024].try_into().unwrap(),
+        )
+    };
+    let mut original = Cache::default();
+    for t in 0..7 {
+        step(&mut original, t);
+    }
+    let mut shared = original.clone();
+    shared.freeze_prefix();
+    for offset in [0, 30] {
+        let mut reference = original.clone();
+        let mut branch = shared.clone();
+        assert!(std::sync::Arc::ptr_eq(&shared.prefix, &branch.prefix));
+        let saved = branch.checkpoint();
+        for t in 7..14 {
+            assert_eq!(
+                step(&mut branch, t + offset),
+                step(&mut reference, t + offset)
+            );
+        }
+        assert_eq!(branch.keys.len(), 7);
+        assert_eq!(branch.values.len(), 7);
+        assert_eq!(branch.pooled, reference.pooled);
+        assert_eq!(branch.pending, reference.pending);
+        branch.rewind(7, saved);
+        assert!(branch.keys.is_empty() && branch.values.is_empty());
+        assert_eq!(step(&mut branch, 70), step(&mut original.clone(), 70));
+    }
 }

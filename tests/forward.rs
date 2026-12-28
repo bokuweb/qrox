@@ -117,3 +117,27 @@ fn lookup_matches_ordinary_generation_after_a_miss() {
         assert!(value.parse::<usize>().unwrap() > 0, "{stats}");
     }
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires both Qwen4 UD-Q4_K_M shards, set QROX_FIRST_SHARD"]
+fn common_prefix_matches_private_state_after_branching() {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_qrox"))
+        .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
+        .args(["--generate6", "profiles/m1-qwen4/prefix6.ids"])
+        .env("QROX_PREDICT", "8")
+        .env("QROX_THREADS", "4,4")
+        .env("QROX_PREFIX", "0,1")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let log = String::from_utf8(run.stdout).unwrap();
+    assert_eq!(log.matches("prefix_tokens=53 ").count(), 1);
+    let rows: Vec<_> = log.lines().filter(|s| s.starts_with("seq=")).collect();
+    assert_eq!(rows.len(), 12);
+    assert_eq!(&rows[..6], &rows[6..]);
+}

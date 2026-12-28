@@ -15,6 +15,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [履歴を使った投機的デコード](profiles/m1-qwen4/rust-lookup.md) は単独生成で `QROX_LOOKUP=1` を指定すると有効になる。[Blood の候補探索と照合](blood/lookup.blood) も独立してテストできる。
 [残差混合と入力埋め込みの並列化](profiles/m1-qwen4/rust-mix-ple.md) は `QROX_MIX_PARALLEL` と `QROX_PLE_PARALLEL` で個別に切り替えられる。
 [Expert の行分割とルーター並列化](profiles/m1-qwen4/rust-expert-split.md) は `QROX_EXPERT_SPLIT=1` と `QROX_ROUTER_ROWS=1` で個別に試せる。
+[6系列の共通入力を1回だけ処理する](profiles/m1-qwen4/rust-prefix.md) 機能は `--generate6` で標準有効。`QROX_PREFIX=0` で無効にできる。
 
 [トークン ID から全語彙のスコアまで](profiles/m1-qwen4/rust-forward6.md) は Rust 単体の `--forward6` で PLE と最終出力層を含めて実行する。UD-Q4_K_M の合成入力6件で次トークンの第1候補を固定版 llama.cpp と照合した。
 

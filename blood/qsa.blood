@@ -1,0 +1,78 @@
+namespace qrox_gdn
+
+// One 256-wide key, eight query heads. K and Q are already normalized and rotated.
+pub fn qsa_scores(keys: [simd<f32,4>], base: u64, q: [simd<f32,4>], shared: bool) -> [f32;8] {
+    let z = std.simd.f32x4.splat(0.0)
+    let acc = [z,z,z,z,z,z,z,z]
+    let upper = [z,z,z,z,z,z,z,z]
+    if shared {
+        for k in 0..32 {
+            let key = keys[base+2*k]
+            let next = keys[base+2*k+1]
+            for j in 0..8 {
+                acc[j] = std.simd.f32x4.add(acc[j],std.simd.f32x4.mul(key,q[j*64+2*k]))
+                upper[j] = std.simd.f32x4.add(upper[j],std.simd.f32x4.mul(next,q[j*64+2*k+1]))
+            }
+        }
+    } else {
+        for j in 0..8 {
+            for k in 0..32 {
+                acc[j] = std.simd.f32x4.add(acc[j],std.simd.f32x4.mul(keys[base+2*k],q[j*64+2*k]))
+                upper[j] = std.simd.f32x4.add(upper[j],std.simd.f32x4.mul(keys[base+2*k+1],q[j*64+2*k+1]))
+            }
+        }
+    }
+    let y: [f32;8] = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    for j in 0..8 {
+        let a = std.simd.f32x4.to_array(acc[j])
+        for i in 0..4 { y[j] = y[j] + a[i] }
+        let b = std.simd.f32x4.to_array(upper[j])
+        for i in 0..4 { y[j] = y[j] + b[i] }
+        y[j] = y[j] / 16.0
+    }
+    y
+}
+
+test "QSA shared key agrees with eight scalar heads at both KV offsets" {
+    let keys = ple_data(256,19)
+    let q = ple_data(512,29)
+    for offset in 0..2 {
+        let base = 128+offset*64
+        let a = qsa_scores(keys,base,q,true)
+        let b = qsa_scores(keys,base,q,false)
+        for j in 0..8 {
+            let s: f32 = 0.0
+            for k in 0..64 {
+                let x = std.simd.f32x4.to_array(keys[base+k])
+                let y = std.simd.f32x4.to_array(q[j*64+k])
+                for i in 0..4 { s = s + x[i]*y[i] }
+            }
+            assert a[j] == b[j]
+            assert a[j] == s/16.0
+        }
+    }
+}
+
+pub fn bench_qsa_shared(mut b: std.perf.Bencher) -> u64 {
+    let keys = ple_data(4096,19)
+    let q = ple_data(512,29)
+    while b.step() {
+        for row in 0..32 {
+            let y = qsa_scores(keys,row*128,q,true)
+            for j in 0..8 { let _ = std.f32.black_box(y[j]) }
+        }
+    }
+    256
+}
+
+pub fn bench_qsa_separate(mut b: std.perf.Bencher) -> u64 {
+    let keys = ple_data(4096,19)
+    let q = ple_data(512,29)
+    while b.step() {
+        for row in 0..32 {
+            let y = qsa_scores(keys,row*128,q,false)
+            for j in 0..8 { let _ = std.f32.black_box(y[j]) }
+        }
+    }
+    256
+}

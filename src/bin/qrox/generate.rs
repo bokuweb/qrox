@@ -14,6 +14,7 @@ struct Execution {
     lookup: bool,
     parallel_mix: bool,
     parallel_ple: bool,
+    prefix: bool,
 }
 struct Model {
     layers: Vec<Block>,
@@ -73,6 +74,7 @@ pub fn run(
     let options = flags("QROX_GROUPED", "1")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
     let heads = flags("QROX_QSA_PARALLEL", "1")?;
+    let prefix_flags = flags("QROX_PREFIX", "1")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
@@ -155,6 +157,7 @@ pub fn run(
             grouped,
             qsa_parallel: parallel,
             gdn_fused: fused,
+            prefix: prefix_flags[round % prefix_flags.len()],
             parallel_ple: ple_flags[round % ple_flags.len()],
             parallel_mix: mix[round % mix.len()],
             lookup: lookup[round % lookup.len()],
@@ -246,7 +249,136 @@ fn draft(ids: &[u64]) -> Option<[u64; 5]> {
     distance.map(|gap| std::array::from_fn(|j| ids[size - gap + j % gap]))
 }
 
+// Keep one prompt token for ordinary scoring even if all prompts are identical.
+fn shared_prefix(ids: &[Vec<u64>]) -> usize {
+    let n = ids[0].len().saturating_sub(1);
+    let len = (0..n)
+        .take_while(|&i| ids[1..].iter().all(|s| s[i] == ids[0][i]))
+        .count();
+    if len >= 6 {
+        len
+    } else {
+        0
+    }
+}
+fn fork<T: Clone>(slots: &mut [T]) {
+    let (src, rest) = slots.split_first_mut().unwrap();
+    for dst in rest {
+        dst.clone_from(src);
+    }
+}
+struct Pass<'a, const C: usize> {
+    r: &'a mut BufReader<File>,
+    table: &'a mut BufReader<File>,
+    seq: &'a [Vec<u64>],
+    seq_prompt: usize,
+    execution: &'a Execution,
+    gdn: &'a mut [[gdn::Cache; C]],
+    qsa: &'a mut [[qsa::Cache; C]],
+    states: &'a mut [ple::State; 6],
+    times: &'a mut [Duration; 4],
+    stages: &'a mut [[Duration; 3]; 2],
+}
 impl Model {
+    fn tile<const N: usize, const C: usize>(
+        &self,
+        pass: Pass<C>,
+        pos: usize,
+        end: usize,
+    ) -> io::Result<Vec<Position<N>>> {
+        let Pass {
+            r,
+            table,
+            seq,
+            seq_prompt,
+            execution,
+            gdn,
+            qsa,
+            states,
+            times,
+            stages,
+        } = pass;
+
+        let timer = Instant::now();
+        let mut tile: Vec<Position<N>> = Vec::with_capacity(end - pos);
+        for t in pos..end {
+            let mut x = [[[0.; 2048]; 4]; N];
+            let mut emb = [[0.; 2048]; N];
+            for i in 0..N {
+                x[i] = [self.idx.token(r, seq[i][t])?; 4];
+                emb[i] = ple::gather(&self.cfg, &self.tab, table, &seq[i][..=t])?;
+            }
+            tile.push((x, emb));
+        }
+        times[0] += timer.elapsed();
+        let schedule = if execution.grouped {
+            Schedule::Grouped {
+                parallel_mix: execution.parallel_mix,
+            }
+        } else if pos < seq_prompt {
+            Schedule::Shared
+        } else {
+            Schedule::Independent
+        };
+        for (l, m) in self.layers.iter().enumerate() {
+            if l == 1 {
+                let timer = Instant::now();
+                let parallel = execution.parallel_ple && crate::parallel::active();
+                let tail = if parallel && N == 1 {
+                    let (groups, tail) = tile.as_chunks_mut::<6>();
+                    for group in groups {
+                        let emb = std::array::from_fn::<_, 6, _>(|i| group[i].1[0]);
+                        self.ple.project_batch(
+                            &mut states[..1],
+                            group.each_mut().map(|(x, _)| &mut x[0]),
+                            emb.each_ref(),
+                        );
+                    }
+                    tail
+                } else {
+                    &mut tile[..]
+                };
+                for (x, emb) in tail {
+                    if parallel {
+                        self.ple
+                            .project_batch(&mut states[..N], x.each_mut(), emb.each_ref());
+                    } else if N == 1 {
+                        self.ple.step(&mut states[0], &mut x[0], &emb[0])
+                    } else {
+                        self.ple
+                            .step6(states, x, emb.as_slice().try_into().unwrap())
+                    }
+                }
+                times[0] += timer.elapsed();
+            }
+            let timer = Instant::now();
+            match m {
+                Block::Gdn(b) => {
+                    tile_block(
+                        b,
+                        (&mut gdn[l - l / 4][..N]).try_into().unwrap(),
+                        &mut tile,
+                        &mut stages[0],
+                        schedule,
+                    );
+                    times[1] += timer.elapsed();
+                }
+                Block::Qsa(b) => {
+                    tile_block(
+                        b,
+                        (&mut qsa[l / 4][..N]).try_into().unwrap(),
+                        &mut tile,
+                        &mut stages[1],
+                        schedule,
+                    );
+                    times[2] += timer.elapsed();
+                }
+            }
+        }
+
+        Ok(tile)
+    }
+
     fn greedy<const N: usize>(&self, x: &[Residual; N]) -> io::Result<[u64; N]> {
         let mixed = self.head.mix(x);
         let flat = mixed.iter().flat_map(|b| b.input).collect::<Vec<_>>();
@@ -291,6 +423,11 @@ impl Model {
         let mut seq = ids.to_vec();
         let prompt = ids[0].len();
         let start = Instant::now();
+        let prefix = if execution.prefix && N == 6 {
+            shared_prefix(ids)
+        } else {
+            0
+        };
         let mut elapsed = Duration::ZERO;
         let mut first_stages = [[Duration::ZERO; 3]; 2];
         let mut stages = [[Duration::ZERO; 3]; 2];
@@ -322,75 +459,47 @@ impl Model {
                 seq[0].len() - 1
             } else if snapshot.is_some() {
                 pos + 6
+            } else if pos < prefix {
+                (pos + 30).min(prefix)
             } else if pos < prompt {
                 (pos + if N == 1 { 30 } else { 32 }).min(prompt)
             } else {
                 pos + 1
             };
-            let timer = Instant::now();
-            let mut tile = Vec::with_capacity(end - pos);
-            for t in pos..end {
-                let mut x = [[[0.; 2048]; 4]; N];
-                let mut emb = [[0.; 2048]; N];
-                for i in 0..N {
-                    x[i] = [self.idx.token(r, seq[i][t])?; 4];
-                    emb[i] = ple::gather(&self.cfg, &self.tab, table, &seq[i][..=t])?;
-                }
-                tile.push((x, emb));
-            }
-            times[0] += timer.elapsed();
-            let schedule = if execution.grouped {
-                Schedule::Grouped {
-                    parallel_mix: execution.parallel_mix,
-                }
-            } else if pos < prompt {
-                Schedule::Shared
-            } else {
-                Schedule::Independent
+            let pass = Pass {
+                r,
+                table,
+                seq: &seq,
+                seq_prompt: prompt,
+                execution: &execution,
+                gdn: &mut gdn,
+                qsa: &mut qsa,
+                states: &mut states,
+                times: &mut times,
+                stages: &mut stages,
             };
-            for (l, m) in self.layers.iter().enumerate() {
-                if l == 1 {
-                    let timer = Instant::now();
-                    let parallel = execution.parallel_ple && crate::parallel::active();
-                    let tail = if parallel && N == 1 {
-                        let (groups, tail) = tile.as_chunks_mut::<6>();
-                        for group in groups {
-                            let emb = std::array::from_fn::<_, 6, _>(|i| group[i].1[0]);
-                            self.ple.project_batch(
-                                &mut states[..1],
-                                group.each_mut().map(|(x, _)| &mut x[0]),
-                                emb.each_ref(),
-                            );
-                        }
-                        tail
-                    } else {
-                        &mut tile[..]
-                    };
-                    for (x, emb) in tail {
-                        if parallel {
-                            self.ple
-                                .project_batch(&mut states[..N], x.each_mut(), emb.each_ref());
-                        } else if N == 1 {
-                            self.ple.step(&mut states[0], &mut x[0], &emb[0])
-                        } else {
-                            self.ple
-                                .step6(&mut states, x, emb.as_slice().try_into().unwrap())
-                        }
+            if pos < prefix {
+                self.tile::<1, N>(pass, pos, end)?;
+                pos = end;
+                if pos == prefix {
+                    let now = Instant::now();
+                    for layer in &mut gdn {
+                        fork(layer);
                     }
-                    times[0] += timer.elapsed();
+                    for layer in &mut qsa {
+                        layer[0].freeze_prefix();
+                        fork(layer);
+                    }
+                    fork(&mut states);
+                    println!(
+                        "prefix_tokens={prefix} fork_ms={:.2} prefix_ms={:.2}",
+                        now.elapsed().as_secs_f64() * 1e3,
+                        start.elapsed().as_secs_f64() * 1e3
+                    );
                 }
-                let timer = Instant::now();
-                match m {
-                    Block::Gdn(b) => {
-                        tile_block(b, &mut gdn[l - l / 4], &mut tile, &mut stages[0], schedule);
-                        times[1] += timer.elapsed();
-                    }
-                    Block::Qsa(b) => {
-                        tile_block(b, &mut qsa[l / 4], &mut tile, &mut stages[1], schedule);
-                        times[2] += timer.elapsed();
-                    }
-                }
+                continue;
             }
+            let tile = self.tile::<N, N>(pass, pos, end)?;
             pos = end;
             if pos < prompt || replay {
                 continue;
@@ -543,4 +652,17 @@ fn lookup_matches_window_search_with_ties_and_overlaps() {
         });
         assert_eq!(draft(&ids), expected);
     }
+}
+
+#[test]
+fn prefix_requires_identical_leading_ids_and_keeps_scoring_token() {
+    let mut ids = vec![vec![4; 66]; 6];
+    assert_eq!(shared_prefix(&ids), 65);
+    ids[5][53] = 9;
+    assert_eq!(shared_prefix(&ids), 53);
+    ids[2][6] = 8;
+    assert_eq!(shared_prefix(&ids), 6);
+    ids[1][5] = 7;
+    assert_eq!(shared_prefix(&ids), 0);
+    assert_eq!(shared_prefix(&vec![vec![42]; 6]), 0);
 }
