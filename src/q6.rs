@@ -74,7 +74,7 @@ fn unpack_half(
 ))]
 #[inline(always)]
 fn dots<const N: usize>(w: &[u8; 210], x: [&Input; N]) -> [i32; N] {
-    dots_impl::<N, 0>(w, x, None)
+    dots_impl::<N, 0, false>(w, x, None)
 }
 
 #[cfg(all(
@@ -84,7 +84,7 @@ fn dots<const N: usize>(w: &[u8; 210], x: [&Input; N]) -> [i32; N] {
     target_feature = "avx2"
 ))]
 #[inline(always)]
-fn dots_impl<const N: usize, const C: usize>(
+fn dots_impl<const N: usize, const C: usize, const FOLD: bool>(
     w: &[u8; 210],
     x: [&Input; N],
     corrections: Option<[&[core::arch::x86_64::__m512i; C]; N]>,
@@ -122,6 +122,9 @@ fn dots_impl<const N: usize, const C: usize>(
                 }
                 sum[i] = _mm512_dpwssd_epi32(sum[i], pair, sc);
             }
+        }
+        if FOLD && corrections.is_some() && N > 1 {
+            return crate::q45::fold_columns(sum);
         }
         core::array::from_fn(|i| {
             let sum = sum[i];
@@ -311,7 +314,7 @@ pub fn matvec_centered<const K: usize, const N: usize>(
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
-    centered_impl::<K, N, 4>(w, x, y)
+    centered_impl::<K, N, 4, false>(w, x, y)
 }
 
 /// Pack the zero-point offsets into signed words before visiting any rows.
@@ -320,10 +323,19 @@ pub fn matvec_packed<const K: usize, const N: usize>(
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
-    centered_impl::<K, N, 2>(w, x, y)
+    matvec_packed_reduce::<K, N, false>(w, x, y)
 }
 
-fn centered_impl<const K: usize, const N: usize, const C: usize>(
+/// Optionally reduce the centered accumulators in groups of four.
+pub fn matvec_packed_reduce<const K: usize, const N: usize, const FOLD: bool>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
+    centered_impl::<K, N, 2, FOLD>(w, x, y)
+}
+
+fn centered_impl<const K: usize, const N: usize, const C: usize, const FOLD: bool>(
     w: &[u8],
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
@@ -368,7 +380,7 @@ fn centered_impl<const K: usize, const N: usize, const C: usize>(
             let mut acc = [0f32; N];
             for (k, b) in row.as_chunks::<210>().0.iter().enumerate() {
                 let d = crate::q45::half([b[208], b[209]]);
-                let v = dots_impl::<N, C>(
+                let v = dots_impl::<N, C, FOLD>(
                     b,
                     core::array::from_fn(|i| &x[i][k]),
                     Some(core::array::from_fn(|i| &seeds[i][k])),
@@ -417,6 +429,16 @@ fn centered_extremes_match_scalar() {
     ));
     assert_eq!(
         packed.map(|r| r.map(f32::to_bits)),
+        out.map(|r| r.map(f32::to_bits))
+    );
+    let mut folded = [[f32::NAN; 2]; 2];
+    assert!(matvec_packed_reduce::<2, 2, true>(
+        &w,
+        &x,
+        folded.each_mut().map(|r| r.as_mut_slice())
+    ));
+    assert_eq!(
+        folded.map(|r| r.map(f32::to_bits)),
         out.map(|r| r.map(f32::to_bits))
     );
     assert!(!matvec_packed(

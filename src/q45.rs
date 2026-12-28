@@ -155,7 +155,7 @@ fn dot<const N: usize>(w: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
     target_feature = "avx2"
 ))]
 #[inline(always)]
-fn fold_columns<const C: usize>(acc: [core::arch::x86_64::__m512i; C]) -> [i32; C] {
+pub(crate) fn fold_columns<const C: usize>(acc: [core::arch::x86_64::__m512i; C]) -> [i32; C] {
     use core::arch::x86_64::*;
     unsafe {
         let pairs =

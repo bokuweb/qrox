@@ -265,6 +265,7 @@ thread_local! {
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_CENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -297,7 +298,11 @@ fn centered_q6<const K: usize, const N: usize>(
     y: [&mut [f32]; N],
 ) -> bool {
     if Q6_PACKED.get() {
-        q6::matvec_packed(w, x, y)
+        if Q6_FOLD.get() {
+            q6::matvec_packed_reduce::<K, N, true>(w, x, y)
+        } else {
+            q6::matvec_packed(w, x, y)
+        }
     } else {
         q6::matvec_centered(w, x, y)
     }
@@ -2227,14 +2232,16 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
     let inputs: Vec<[Input; 8]> = (0..6)
         .map(|i| std::array::from_fn(|j| quant(&quant_fixture((8 * i + j + 1) as u32))))
         .collect();
-    let modes =
-        if (kind == 23 && qrox::iq4::HAS_PLANES) || (matches!(kind, 12 | 13) && q6::HAS_LANES16) {
-            3
-        } else {
-            2
-        };
+    let modes = if kind == 14 && q6::HAS_CENTERED {
+        5
+    } else if (kind == 23 && qrox::iq4::HAS_PLANES) || (matches!(kind, 12 | 13) && q6::HAS_LANES16)
+    {
+        3
+    } else {
+        2
+    };
     const N: usize = 96;
-    let mut times = [[0u64; N]; 3];
+    let mut times = [[0u64; N]; 5];
     let mut distinct = [0; N];
     // Balance cache order across evenly spaced samples of the real routing trace.
     for i in 0..N + 6 {
@@ -2257,8 +2264,13 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
                 SHARE_Q45.set(mode != 0);
                 SHARE_IQ4.set(mode != 0);
                 IQ4_PLANES.set(mode == 2);
+                Q6_FOLD.set(kind == 14 && matches!(mode, 2 | 4));
                 Q6_CENTERED.set(if kind == 14 && mode != 0 && q6::HAS_CENTERED {
-                    2
+                    if mode >= 3 {
+                        6
+                    } else {
+                        2
+                    }
                 } else {
                     0
                 });
@@ -2286,12 +2298,12 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
         }
     }
     for mode in 0..modes {
-        if mode == 2 && matches!(kind, 12 | 13) {
+        if (mode == 2 && matches!(kind, 12..=14)) || (kind == 14 && mode == 4) {
             let mut ratios: [f64; N] =
-                std::array::from_fn(|i| times[2][i] as f64 / times[1][i] as f64);
+                std::array::from_fn(|i| times[mode][i] as f64 / times[mode - 1][i] as f64);
             ratios.sort_by(f64::total_cmp);
             println!(
-                "fold kind={kind} paired_ratio={:.4} wins={}",
+                "fold kind={kind} mode={mode} paired_ratio={:.4} wins={}",
                 (ratios[N / 2 - 1] + ratios[N / 2]) / 2.,
                 ratios.iter().filter(|&&r| r < 1.).count()
             );
