@@ -97,7 +97,69 @@ pub(super) fn plan(prompt: &[u64], map: &Pieces) -> Option<Vec<u64>> {
 }
 
 pub(super) fn next(plan: &[u64], generated: &[u64]) -> Option<[u64; 5]> {
-    plan.strip_prefix(generated)?.get(..5)?.try_into().ok()
+    let n = generated.len();
+    let tail = if let Some(rest) = plan.strip_prefix(generated) {
+        rest
+    } else {
+        // Allow a changed field or separator, including insertion/deletion.
+        // Search only offsets within 32 tokens of the expected position.
+        let key = generated.last_chunk::<8>()?;
+        let start = n.saturating_sub(40);
+        let window = plan.get(start..plan.len().min(n.saturating_add(32)))?;
+        let end = anchor(window, key);
+        if end == 0 {
+            return None;
+        }
+        plan.get(start + end..)?
+    };
+    tail.first_chunk().copied()
+}
+
+#[cfg(any(test, not(qrox_blood)))]
+fn rust_anchor(window: &[u64], key: &[u64; 8]) -> usize {
+    let mut hits = window.windows(8).enumerate().filter(|(_, w)| *w == key);
+    match (hits.next(), hits.next()) {
+        (Some((i, _)), None) => i + 8,
+        _ => 0,
+    }
+}
+
+#[cfg(not(qrox_blood))]
+use rust_anchor as anchor;
+
+#[cfg(qrox_blood)]
+fn anchor(window: &[u64], key: &[u64; 8]) -> usize {
+    unsafe extern "C" {
+        fn qrox_anchor(a: *const u64, na: usize, b: *const u64, nb: usize) -> u64;
+        fn blood_last_trap_code() -> i32;
+    }
+    // SAFETY: both slices are borrowed read-only for the duration of the call.
+    unsafe {
+        let end = qrox_anchor(window.as_ptr(), window.len(), key.as_ptr(), key.len());
+        assert_eq!(blood_last_trap_code(), 0, "Blood anchor trap");
+        end as usize
+    }
+}
+
+#[test]
+fn unique_anchor_only() {
+    let plan: Vec<_> = (0..96).collect();
+    for offset in 0..=64 {
+        let key = plan[offset..].first_chunk::<8>().unwrap();
+        for end in 0..=72 {
+            assert_eq!(anchor(&plan[..end], key), rust_anchor(&plan[..end], key));
+        }
+        let mut generated = vec![99; 32];
+        generated.extend(key);
+        assert_eq!(
+            next(&plan, &generated).unwrap(),
+            plan[offset + 8..offset + 13]
+        );
+    }
+    assert!(next(&plan, &[99, 1, 2, 3, 4, 5, 6, 7]).is_none());
+    assert!(next(&plan, &plan[33..41]).is_none());
+    assert!(next(&[1; 32], &[99, 1, 1, 1, 1, 1, 1, 1, 1]).is_none());
+    assert!(next(&plan, &[2; 256]).is_none());
 }
 
 #[test]

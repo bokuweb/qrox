@@ -300,3 +300,31 @@ test "accept a longer second value" {
     let ids: [u64; 21] = [0,1,2,3,4,0,5,6,7,8,9,0,9,10,1,2,3,4,11,9,10]
     assert example(ids) == (64+4)*32+3
 }
+
+// Return the end of a unique 8-token match in a bounded plan window.
+@export("qrox_anchor")
+pub fn anchor(window: [u64], suffix: [u64]) -> u64 {
+    assert suffix.len() == 8
+    let found: u64 = 0
+    let end: u64 = 8
+    while end <= window.len() {
+        let k: u64 = 0
+        while k < 8 && window[end-1-k] == suffix[7-k] {
+            k = k + 1
+        }
+        if k == 8 {
+            if found > 0 { return 0 }
+            found = end
+        }
+        end = end + 1
+    }
+    found
+}
+
+test "unique and ambiguous plan anchors" {
+    let key: [u64; 8] = [1,2,3,4,5,6,7,8]
+    let one: [u64; 9] = [0,1,2,3,4,5,6,7,8]
+    let two: [u64; 16] = [1,2,3,4,5,6,7,8,1,2,3,4,5,6,7,8]
+    assert anchor(one, key) == 9
+    assert anchor(two, key) == 0
+}

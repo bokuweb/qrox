@@ -1672,10 +1672,6 @@ fn example_plan(ids: &[u64]) -> Option<Vec<u64>> {
     Some(out)
 }
 
-fn example_next(plan: &[u64], generated: &[u64]) -> Option<[u64; 5]> {
-    plan.strip_prefix(generated)?.get(..5)?.try_into().ok()
-}
-
 #[test]
 fn replay_example() {
     for case in [
@@ -1707,9 +1703,9 @@ fn replay_example() {
             if case.starts_with("parcel") || case == "variable" {
                 let plan = example_plan(ids).unwrap();
                 assert!(plan.starts_with(&y));
-                assert_eq!(example_next(&plan, &[u64::MAX]), None);
+                assert_eq!(fields::next(&plan, &[u64::MAX]), None);
                 for j in 0..=y.len() - 5 {
-                    assert_eq!(example_next(&plan, &y[..j]).unwrap(), y[j..j + 5]);
+                    assert_eq!(fields::next(&plan, &y[..j]).unwrap(), y[j..j + 5]);
                 }
             } else {
                 assert!(example_plan(ids).is_none(), "{case}");
@@ -2432,7 +2428,7 @@ impl Model {
                     let candidate = |row: &[u64], i: usize| {
                         let input = &ids[i];
                         if let Some(p) = &examples[i] {
-                            if let Some(next) = example_next(p, &row[input.len()..]) {
+                            if let Some(next) = fields::next(p, &row[input.len()..]) {
                                 return Some(next);
                             }
                         }
@@ -3383,4 +3379,82 @@ fn draft_rate_counts_committed_tokens_and_caps_backoff() {
         }
     }
     assert_eq!(rate.pauses, 6);
+}
+
+#[test]
+fn replay_plan_edits() {
+    let read = |file: &str| {
+        tokens(
+            &std::fs::read_to_string(format!("profiles/m1-qwen4/{file}parcel.ids")).unwrap(),
+            1,
+        )
+        .unwrap()
+        .remove(0)
+    };
+    let prompt = read("");
+    let saved = read("replay/");
+    let plan = example_plan(&prompt).unwrap();
+    let index = PromptIndex::new(&prompt);
+    let run = |output: &[u64], recover: bool| {
+        let mut row = prompt.clone();
+        row.push(output[0]);
+        let mut resume = 0;
+        let mut stats = [0usize; 3];
+        let mut n = 1;
+        while n < output.len() {
+            let generated = &row[prompt.len()..];
+            let guess = (n >= resume && n + 6 <= output.len())
+                .then(|| {
+                    let planned = if recover {
+                        fields::next(&plan, generated)
+                    } else {
+                        plan.strip_prefix(generated)
+                            .and_then(|rest| rest.first_chunk().copied())
+                    };
+                    planned.or_else(|| {
+                        propose(&row, prompt.len(), false, false, false, false, Some(&index))
+                    })
+                })
+                .flatten();
+            stats[0] += 1;
+            if let Some(g) = guess {
+                row.extend(g);
+                let (keep, accepted) =
+                    commit_limit::<6>(&mut row, output[n..n + 6].try_into().unwrap(), 6);
+                stats[1] += 5;
+                stats[2] += accepted;
+                n += keep;
+                if keep < 6 {
+                    resume = n + 9;
+                }
+            } else {
+                row.push(output[n]);
+                n += 1;
+            }
+        }
+        assert_eq!(&row[prompt.len()..], output);
+        stats
+    };
+    assert_eq!(run(&saved, false), run(&saved, true));
+    println!("unchanged {:?}", run(&saved, true));
+    for edit in ["insert", "delete", "replace"] {
+        let mut totals = [[0; 3]; 2];
+        for i in 0..saved.len() {
+            let mut output = saved.clone();
+            match edit {
+                "insert" => output.insert(i, 15),
+                "delete" => {
+                    output.remove(i);
+                }
+                _ => output[i] = if output[i] == 15 { 16 } else { 15 },
+            }
+            for (k, total) in totals.iter_mut().enumerate() {
+                for (sum, value) in total.iter_mut().zip(run(&output, k == 1)) {
+                    *sum += value;
+                }
+            }
+        }
+        println!("{edit} {totals:?}");
+        assert!(totals[1][0] < totals[0][0]);
+    }
 }
