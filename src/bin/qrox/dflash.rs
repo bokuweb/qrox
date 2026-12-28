@@ -505,12 +505,16 @@ impl State {
             ..Self::default()
         }
     }
-    pub fn capture(&mut self, l: usize, tile: &[Branch], pos: usize) {
+    pub fn begin_pass(&mut self, pos: usize) {
+        // Only the pass start is committed. A later tile can be rejected,
+        // so its cursor must never be used to evict earlier context.
         // Long runs of cheap lookup hits can postpone the learned draft.
         // Drop obsolete history in chunks, without shifting it every token.
         if pos.saturating_sub(self.base) >= W + 256 {
             self.trim(pos);
         }
+    }
+    pub fn capture(&mut self, l: usize, tile: &[Branch], pos: usize) {
         let skip = self.base.saturating_sub(pos);
         if skip >= tile.len() {
             return;
@@ -1198,6 +1202,35 @@ mod tests {
                     .all(|&v| v == (100 * layer + t) as f32));
             }
         }
+    }
+    #[test]
+    fn wide_lookup_rejection_keeps_the_learned_window() {
+        let pos = W + 255;
+        let mut state = State::new(0);
+        state.pending = vec![0.; (pos + 36) * T];
+        let oldest = pos + 1 - (W - 1);
+        state.pending[oldest * T] = 7.;
+        state.begin_pass(pos);
+        let rows: Vec<_> = (0..B)
+            .map(|_| Branch {
+                input: [3.; H],
+                inject: [0.; 4],
+            })
+            .collect();
+        for l in [20, 24, 28, 32, 36] {
+            for offset in (0..36).step_by(B) {
+                state.capture(l, &rows, pos + offset);
+            }
+        }
+        assert_eq!(state.base, 0);
+        // First guess rejected. The anchor alone enters the learned context.
+        assert_eq!(state.committed(pos + 1), W - 1);
+        assert_eq!(state.base, oldest);
+        assert_eq!(state.pending[0], 7.);
+        assert!(state.pending[(W - 2) * T..(W - 1) * T]
+            .iter()
+            .all(|&v| v == 3.));
+        assert!(state.pending[(W - 1) * T..].iter().all(|&v| v == 0.));
     }
     #[test]
     fn rejected_tail_is_not_context() {

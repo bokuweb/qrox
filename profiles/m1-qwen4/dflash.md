@@ -281,3 +281,27 @@ for wide in 0 1; do
     target/release/qrox "$QROX_FIRST_SHARD" --generate build/df-956.ids
 done
 ```
+
+### 履歴からの長い先読みとDFlash2の併用
+
+単独生成で `QROX_LOOKUP=1` と `QROX_DRAFT_ADAPTIVE=1` を併用すると、履歴から5候補を作れる場合は最長36位置を一度に検証する。`QROX_EXAMPLE=1` などの書式からの候補にも対応する。履歴や書式から候補を作れない場合はDFlash2で5候補だけ作り、本体で検証する。DFlash2による候補の連鎖は行わない。長い候補が一度外れたら、その要求では以降6位置以下に戻す。
+
+DFlash2の入力に使う5層の履歴は、検証開始時に確定済みの位置を基準に古い部分を削る。検証途中の6位置ごとの境界で削ると、最初の候補が外れたときに必要な履歴が残らない場合がある。`wide_lookup_rejection_keeps_the_learned_window` で削除境界をまたぐ36位置の検証から1位置だけ確定する場合を検査する。
+
+```sh
+QROX_DFLASH=build/dflash/model.safetensors QROX_LOOKUP=1 \
+  QROX_THREADS=4,4,4,4,4 QROX_PREDICT=64 QROX_DRAFT_ADAPTIVE=0,0,1,1,0 \
+  target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/lookup-cycle.ids
+```
+
+M1 Pro、UD-Q4_K_M と DFlash2 の実モデル、合成した反復数字12入力、64出力。5回の出力IDはすべて一致し、DFlash2なしの同じ入力での履歴先読みとも一致した。初回を含む実行順で示す。
+
+| 長い候補 | 検証回数 | 採用/候補 | DFlash2呼出 | 生成秒 | 生成時の major faults |
+|---|---:|---:|---:|---:|---:|
+| 無 | 12 | 47/60 | 3 | 63.51 | 361859 |
+| 無 | 12 | 47/60 | 3 | 66.56 | 389852 |
+| 有 | 7 | 52/65 | 3 | 60.21 | 347738 |
+| 有 | 7 | 52/65 | 3 | 52.64 | 304274 |
+| 無 | 12 | 47/60 | 3 | 25.25 | 233882 |
+
+36位置を一度まとめることで検証回数は約42%減った。検証した候補数は5個増えた。スワップ使用量が約22 GiBに達し、従来設定の最後の測定が最速だったため、全体の高速化は未確認。EPYCでの長文抽出には換算できない。

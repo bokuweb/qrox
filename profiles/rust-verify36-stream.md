@@ -10,7 +10,7 @@ QROX_DRAFT_ADAPTIVE=1 QROX_PREDICT=34 \
   target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/lookup-cycle.ids
 ```
 
-`QROX_DRAFT_ADAPTIVE=1` は 24、30、36 位置、`QROX_DRAFT36=1` は 36 位置でこの経路を使う。1、6、12、18 位置の処理は変わらない。長い候補を使えた回数は `long_attempts` に出る。DFlash との併用はできない。単独生成での比較元は同じ幅の一括検証で、既定でも 64 行単位で重みを再利用する。
+`QROX_DRAFT_ADAPTIVE=1` は 24、30、36 位置、`QROX_DRAFT36=1` は 36 位置でこの経路を使う。1、6、12、18 位置の処理は変わらない。長い候補を使えた回数は `long_attempts` に出る。DFlash との併用時には `QROX_LOOKUP=1` など履歴や書式からの先読みも有効にする。DFlash 自身は6位置のまま。単独生成での比較元は同じ幅の一括検証で、既定でも 64 行単位で重みを再利用する。
 
 ## 6 系列
 

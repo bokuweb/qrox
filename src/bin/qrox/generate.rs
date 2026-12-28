@@ -932,7 +932,7 @@ pub fn run(
         if execution.verify36 == Verification::Stream
             && (!execution.lookup
                 || !execution.tiled_head
-                || (!six && (!draft36 || learned))
+                || (!six && (!draft36 || (learned && !lookup_first)))
                 || (six && serial_six[round % serial_six.len()]))
         {
             return Err(invalid());
@@ -2315,6 +2315,9 @@ impl Model {
                         .as_deref_mut()
                         .filter(|_| matches!(l, 20 | 24 | 28 | 32 | 36));
                     let mut capture = state.map(|state| {
+                        if l == 20 {
+                            state.begin_pass(pos);
+                        }
                         move |branches: &[Branch]| {
                             state.capture(l, branches, cursor);
                             cursor += branches.len();
@@ -2522,7 +2525,7 @@ impl Model {
         let guard = execution.rate_guard && execution.lookup && N == 1;
         let mut resume = prompt + if guard { 3 } else { 0 };
         // A rejected wide draft requires replay. Limit this cost to once per request.
-        let mut allow_long = N == 1 && execution.draft36 && !execution.learned;
+        let mut allow_long = N == 1 && execution.draft36;
         let mut replayed = 0;
         let mut drained = 0;
         let mut recovered = 0;
@@ -2679,7 +2682,11 @@ impl Model {
                             budget = remaining;
                             tail_available = false;
                         }
-                        let long = if allow_long && execution.adaptive && limit >= 12 {
+                        // Only chain deterministic candidates. The learned model
+                        // predicts five tokens from committed context, never guesses.
+                        let long = if learned_batch {
+                            None
+                        } else if allow_long && execution.adaptive && limit >= 12 {
                             let tokens = chain(&seq[0], guesses[0], limit, |row| candidate(row, 0));
                             (tokens.len() > 5).then_some(tokens)
                         } else if allow_long && limit >= 36 {
