@@ -162,7 +162,7 @@ pub fn matvec<const CHECK: bool>(w: &[u8], x: &[Input], y: &mut [f32]) -> bool {
     for (row, dst) in w.chunks_exact(stride).zip(y) {
         let mut acc = 0.;
         for (block, a) in row.as_chunks::<210>().0.iter().zip(x) {
-            let d = crate::q45::half([block[208], block[209]]) * a.d;
+            let d = crate::q8::half([block[208], block[209]]) * a.d;
             acc += d * if CHECK {
                 reference(block, a)
             } else {
