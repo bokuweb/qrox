@@ -426,6 +426,7 @@ fn tile<const R: usize, const N: usize, W: Sync + Copy>(
 #[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static BALANCE_EXPERTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static HOT_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static GROUP_QUARTERS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static GROUP_HALVES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static JOIN_PROJECTIONS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -854,7 +855,9 @@ fn group_run(
     let b = &mut b[..q.len()];
     let halves = GROUP_HALVES.get() && jobs.len() <= 6;
     // Expose up to a stealing worker without splitting any quantization block.
-    if halves || JOIN_PROJECTIONS.get() {
+    let threshold = HOT_ROWS.get();
+    let hot = threshold != 0 && jobs.len() >= threshold;
+    if halves || hot || JOIN_PROJECTIONS.get() {
         rayon::join(
             || gate.project_group(q, a, wide),
             || up.project_group(q, b, wide),
@@ -885,6 +888,25 @@ fn group_run(
         for ((dst, l), r) in out.iter_mut().zip(left).zip(right) {
             dst[..1024].copy_from_slice(l);
             dst[1024..].copy_from_slice(r);
+        }
+    } else if hot {
+        // Only cut between complete projection passes. Leave the final tail
+        // with the right half so it keeps the original kernel selection.
+        let pass = group_alignment(
+            [down.0; 3],
+            EXPERT8.get(),
+            q6::HAS_LANES16 && LANES16.get(),
+            q6::HAS_LANES16 && Q45_LANES16.get(),
+        );
+        let cut = h.len() / (2 * pass) * pass;
+        if cut > 0 {
+            let (left, right) = out.split_at_mut(cut);
+            rayon::join(
+                || down.project_group(&h[..cut], left, wide),
+                || down.project_group(&h[cut..], right, wide),
+            );
+        } else {
+            down.project_group(h, out, wide);
         }
     } else {
         down.project_group(h, out, wide);
@@ -2685,6 +2707,55 @@ fn six_queue_preserves_mixed_expert_slots() {
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
+fn hot_rows_preserve_panel_tails_and_slot_order() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let inputs: Vec<_> = (0..33)
+        .map(|i| std::array::from_fn(|j| quant(&quant_fixture((i * 8 + j + 1) as u32))))
+        .collect();
+    let jobs: Vec<_> = (0..33).map(|i| (0, (32 - i) * 8 + 3)).collect();
+    for (kind, size) in [(12, 144), (13, 176), (14, 210), (23, 136)] {
+        let experts = [fixture(kind, size, (kind, size), 17).1];
+        let run = |threshold| {
+            pool.broadcast(|_| {
+                HOT_ROWS.set(threshold);
+                SHARE_Q45.set(true);
+                SHARE_IQ4.set(true);
+                EXPERT_QUEUE.set(true);
+                LANES16.set(true);
+                Q45_LANES16.set(true);
+                IQ4_LANES16.set(true);
+            });
+            let mut out = vec![[f32::NAN; 2048]; 33];
+            pool.install(|| {
+                dispatch_groups(
+                    vec![(&jobs, &mut out)],
+                    &experts,
+                    &inputs,
+                    false,
+                    false,
+                    false,
+                )
+            });
+            out
+        };
+        let expected = run(34);
+        let actual = run(33);
+        assert!(
+            expected
+                .as_flattened()
+                .iter()
+                .zip(actual.as_flattened())
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
+            "kind={kind}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
 fn group_halves_match_full_rows() {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
@@ -3243,6 +3314,7 @@ fn measure_ledger(iq8: bool) {
         let idx = Index::scan(&mut r).unwrap();
         (r, idx)
     });
+    let hot = !iq8 && std::env::var_os("QROX_PROFILE_HOT").is_some();
     let pack = iq8 && std::env::var("QROX_PROFILE_PACK").as_deref() == Ok("1");
     let tails = iq8 && std::env::var("QROX_PROFILE_TAIL16").as_deref() == Ok("1");
     let lanes = tails || iq8 && std::env::var("QROX_PROFILE_IQ16").as_deref() == Ok("1");
@@ -3250,7 +3322,11 @@ fn measure_ledger(iq8: bool) {
     assert!(iq8 || real.is_some());
     let mut real = real;
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
+        .num_threads(if hot && std::env::var_os("QROX_PROFILE_EIGHT").is_some() {
+            8
+        } else {
+            4
+        })
         .stack_size(8 << 20)
         .build()
         .unwrap();
@@ -3299,7 +3375,12 @@ fn measure_ledger(iq8: bool) {
                     SHARE_Q45.set(true);
                     SHARE_IQ4.set(true);
                     EXPERT8.set(true);
-                    BALANCE_EXPERTS.set(!lanes && !pack && mode & 1 != 0);
+                    BALANCE_EXPERTS.set(if hot {
+                        mode == 1
+                    } else {
+                        !lanes && !pack && mode & 1 != 0
+                    });
+                    HOT_ROWS.set(if hot { [0, 0, 96, 32][mode] } else { 0 });
                     IQ4_PACK.set(lanes || (pack && mode & 1 != 0));
                     IQ4_LANES16.set(tails || lanes && mode & 1 != 0);
                     if tails {
@@ -3308,7 +3389,7 @@ fn measure_ledger(iq8: bool) {
                     }
                     Q45_LANES16.set(lanes);
                     LANES16.set(lanes);
-                    EXPERT_QUEUE.set(iq8 || mode & 2 != 0);
+                    EXPERT_QUEUE.set(hot || iq8 || mode & 2 != 0);
                     IQ4_8.set(tails || iq8 && mode & 2 != 0);
                     IQ4_PLANES.set(iq8 && qrox::iq4::HAS_PLANES);
                     IQ4_FOLD.set(iq8 && qrox::iq4::HAS_PLANES);
@@ -3337,7 +3418,9 @@ fn measure_ledger(iq8: bool) {
             t.sort_unstable();
             (t[3] + t[4]) / 2
         });
-        let modes = if tails {
+        let modes = if hot {
+            "queue_balance_hot96_hot32"
+        } else if tails {
             "min16_14_12_10"
         } else if lanes {
             "six_sixPlus16_eight_eightPlus16"

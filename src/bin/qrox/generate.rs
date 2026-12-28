@@ -572,6 +572,14 @@ pub fn run(
     let six_queues = flags("QROX_SIX_QUEUE", "0")?;
     let queues = flags("QROX_EXPERT_QUEUE", "0")?;
     let spreads = flags("QROX_EXPERT_SPREAD", "0")?;
+    let hot_rows = std::env::var("QROX_HOT_ROWS")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|v| match v.parse::<usize>() {
+            Ok(n @ (0 | 7..=240)) => Ok(n),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let balances = flags("QROX_EXPERT_BALANCE", "0")?;
     let chunks = flags("QROX_EXPERT_CHUNKS", "0")?;
     let wide_q45_flags = flags("QROX_WIDE_Q45", "0")?;
@@ -983,6 +991,10 @@ pub fn run(
         let panels = panel_flags[round % panel_flags.len()] && !chunk_groups;
         let iq8 = iq4 && !chunk_groups && iq8_flags[round % iq8_flags.len()];
         let eight = expert8[round % expert8.len()] && !chunk_groups;
+        let hot = hot_rows[round % hot_rows.len()];
+        if hot != 0 {
+            println!("hot_rows={hot}");
+        }
         let balance = balances[round % balances.len()] && !chunk_groups;
         println!("expert8={eight} expert_balance={balance} expert_panels={panels} iq4_8={iq8}");
         let share = eight || share_q45[round % share_q45.len()];
@@ -1027,6 +1039,7 @@ pub fn run(
             crate::moe::EXPERT8.set(eight);
             crate::moe::IQ4_8.set(iq8);
             crate::moe::BALANCE_EXPERTS.set(balance);
+            crate::moe::HOT_ROWS.set(hot);
             crate::moe::GROUP_QUARTERS.set(group_quarters);
             crate::moe::GROUP_HALVES.set(group_halves);
             crate::moe::JOIN_PROJECTIONS.set(join_projections);
