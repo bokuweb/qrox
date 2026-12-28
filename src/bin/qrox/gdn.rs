@@ -13,6 +13,9 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "runtime")]
+pub(crate) mod memo;
+
 const D: usize = 128;
 const H: usize = 32;
 const V: usize = D * H;
@@ -63,6 +66,8 @@ pub struct Layer {
 }
 #[derive(Default, Clone)]
 pub struct History {
+    #[cfg(feature = "runtime")]
+    memo: Option<memo::Shared>,
     past: Vec<[f32; 3]>,
     #[cfg(feature = "runtime")]
     serial: bool,
@@ -213,8 +218,18 @@ impl Layer {
         let blocks = x.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
         let mut ba = [0.; 64];
         let mut qkv = vec![0.; 12288];
-        assert!(matvec(&self.ba.blocks, &blocks, &mut ba));
-        self.input_projection(&blocks, &mut qkv);
+        let project = |ba: &mut [f32; 64], qkv: &mut [f32]| {
+            assert!(matvec(&self.ba.blocks, &blocks, ba));
+            self.input_projection(&blocks, qkv);
+        };
+        #[cfg(feature = "runtime")]
+        if let Some(mut memo) = h.memo.as_ref().and_then(|m| m.try_lock().ok()) {
+            memo.one(&blocks, &mut ba, &mut qkv, project);
+        } else {
+            project(&mut ba, &mut qkv);
+        }
+        #[cfg(not(feature = "runtime"))]
+        project(&mut ba, &mut qkv);
         self.convolve(h, ba, qkv)
     }
     fn unpack(&self, ba: [f32; 64], mut qkv: Vec<f32>) -> Input {
@@ -1623,8 +1638,23 @@ impl Layer {
             .collect::<Vec<_>>();
         let mut bas = [[0.; 6]; 64];
         let mut qkvzs = vec![[0.; 6]; 12288];
-        assert!(matvec6(&self.ba.blocks, &blocks, &mut bas));
-        self.projection6(true, &blocks, &mut qkvzs);
+        let project_inputs = |ba: &mut [[f32; 6]; 64], qkv: &mut [[f32; 6]]| {
+            assert!(matvec6(&self.ba.blocks, &blocks, ba));
+            self.projection6(true, &blocks, qkv);
+        };
+        #[cfg(feature = "runtime")]
+        if let Some(mut memo) = caches[0]
+            .history
+            .memo
+            .as_ref()
+            .and_then(|m| m.try_lock().ok())
+        {
+            memo.six(&blocks, &mut bas, &mut qkvzs, project_inputs);
+        } else {
+            project_inputs(&mut bas, &mut qkvzs);
+        }
+        #[cfg(not(feature = "runtime"))]
+        project_inputs(&mut bas, &mut qkvzs);
         #[cfg(feature = "runtime")]
         let record = |i: usize, cache: &mut Cache| {
             // Six independent sequences arrive column-wise, one time step

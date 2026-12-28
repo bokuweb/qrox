@@ -158,6 +158,7 @@ struct Execution {
     share_keys: bool,
     share_values: bool,
     gdn_fused: bool,
+    gdn_memo: bool,
     pipeline: bool,
     pipeline32: bool,
     pipeline6: bool,
@@ -475,6 +476,7 @@ pub fn run(
         return Err(invalid());
     }
     let lazy_flags = flags("QROX_GDN_LAZY_RECOVERY", "0")?;
+    let memo_flags = flags("QROX_GDN_MEMO", "0")?;
     let pipeline6_flags = flags("QROX_GDN_PIPELINE6", "0")?;
     let pipelines32 = flags("QROX_GDN_PIPELINE32", "0")?;
     let pipelines = flags("QROX_GDN_PIPELINE", "0")?;
@@ -1100,6 +1102,7 @@ pub fn run(
             share_keys,
             share_values,
             gdn_fused: fused,
+            gdn_memo: memo_flags[round % memo_flags.len()],
             pipeline,
             pipeline32,
             pipeline6,
@@ -3618,6 +3621,7 @@ impl Model {
         let mut gdn: Vec<[gdn::Cache; N]> = (0..30)
             .map(|_| std::array::from_fn(|_| Default::default()))
             .collect();
+        let memo = execution.gdn_memo.then(|| gdn::memo::attach(&mut gdn[0]));
         for cache in gdn.iter_mut().flatten() {
             cache.pipeline = execution.pipeline;
             cache.pipeline32 = execution.pipeline32;
@@ -4603,6 +4607,13 @@ impl Model {
             }
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        if let Some(memo) = memo {
+            let stats = memo.lock().unwrap();
+            println!(
+                "gdn_memo_single_miss={} single_hit={} six_miss={} six_hit={}",
+                stats.single[0], stats.single[1], stats.batches[0], stats.batches[1]
+            );
+        }
         if let Some(cache) = ple_cache {
             println!(
                 "ple_hits={} ple_misses={} ple_passes={}",

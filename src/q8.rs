@@ -1,6 +1,6 @@
 //! Q8_0 matrix-vector product directly on little-endian GGUF blocks.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Block {
     pub scale: [u8; 2],
     pub values: [i8; 32],
