@@ -20,6 +20,11 @@ enum Schedule {
     #[cfg(feature = "runtime")]
     Shared,
     #[cfg(feature = "runtime")]
+    Tail {
+        parallel_mix: bool,
+        finished: [bool; 6],
+    },
+    #[cfg(feature = "runtime")]
     Grouped {
         parallel_mix: bool,
     },
@@ -641,8 +646,14 @@ impl<A: Attention> Linear<A> {
     ) -> [Branch; 6] {
         let mix = |m: &Mix, res: &[R; 6]| {
             #[cfg(feature = "runtime")]
-            if matches!(_schedule, Schedule::Grouped { parallel_mix: true })
-                && crate::parallel::active()
+            if matches!(
+                _schedule,
+                Schedule::Grouped { parallel_mix: true }
+                    | Schedule::Tail {
+                        parallel_mix: true,
+                        ..
+                    }
+            ) && crate::parallel::active()
             {
                 return m.mix6_parallel(res);
             }
@@ -671,6 +682,14 @@ impl<A: Attention> Linear<A> {
     fn apply_ffn6(&self, res: &mut [Residual; 6], f: &[Branch; 6], _schedule: Schedule) {
         #[cfg(feature = "runtime")]
         if crate::parallel::active() {
+            if let Schedule::Tail { finished, .. } = _schedule {
+                let live: Vec<_> = (0..6).filter(|&i| !finished[i]).collect();
+                let y = self.ffn.grouped_live(f.each_ref().map(|b| &b.input), &live);
+                for (i, row) in live.into_iter().zip(y) {
+                    f[i].combine(&mut res[i], &row);
+                }
+                return;
+            }
             if matches!(_schedule, Schedule::Grouped { .. }) {
                 let y = self.ffn.grouped(f.each_ref().map(|b| &b.input));
                 for i in 0..6 {

@@ -1262,6 +1262,29 @@ impl Layer {
     }
 
     #[cfg(feature = "runtime")]
+    // Keep the six-wide router and shared projection, but never fetch
+    // routed expert weights for padding. Return rows in live lane order.
+    pub fn grouped_live(&self, x: [&[f32; 2048]; 6], live: &[usize]) -> Vec<[f32; 2048]> {
+        let (mut out, shared) = rayon::join(
+            || {
+                let top = self.choose(x);
+                let selected: Vec<_> = live.iter().map(|&i| top[i]).collect();
+                let inputs: Vec<_> = live
+                    .iter()
+                    .map(|&i| std::array::from_fn(|j| quant(&x[i].as_chunks::<256>().0[j])))
+                    .collect();
+                self.run_jobs::<48>(&selected, &inputs, live.len() * 8)
+            },
+            || self.shared.project6(x),
+        );
+        for (dst, &i) in out.iter_mut().zip(live) {
+            for (v, row) in dst.iter_mut().zip(&shared) {
+                *v += row[i];
+            }
+        }
+        out
+    }
+    #[cfg(feature = "runtime")]
     pub fn grouped(&self, x: [&[f32; 2048]; 6]) -> Vec<[f32; 2048]> {
         let (mut out, shared) = rayon::join(
             || {
@@ -2772,6 +2795,63 @@ fn profile_real_ffn() {
     let idx = Index::scan(&mut r).unwrap();
     let layer = Layer::load(&mut r, &idx, 0).unwrap();
     profile_full_layer(layer, "gguf0");
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD, compares all four- and five-lane tails"]
+fn profile_live_experts() {
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    let layer = Layer::load(&mut r, &idx, 0).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    for n in [4, 5] {
+        let mut times: [Vec<u128>; 2] = Default::default();
+        for round in 0..6 {
+            for mask in (0u32..64).filter(|v| v.count_ones() == n) {
+                let live: Vec<_> = (0..6).filter(|&i| mask & (1 << i) != 0).collect();
+                let rows: [_; 6] = std::array::from_fn(|i| {
+                    crate::gdn::sample(6 * (round * 64 + mask as usize) + i)
+                });
+                let mut outputs = [Vec::new(), Vec::new()];
+                for step in 0..2 {
+                    let mode = (round + step) % 2;
+                    let now = std::time::Instant::now();
+                    outputs[mode] = pool.install(|| {
+                        if mode == 0 {
+                            layer.grouped(rows.each_ref())
+                        } else {
+                            layer.grouped_live(rows.each_ref(), &live)
+                        }
+                    });
+                    times[mode].push(now.elapsed().as_micros());
+                }
+                assert_eq!(outputs[1].len(), live.len());
+                for (&i, row) in live.iter().zip(&outputs[1]) {
+                    assert!(
+                        outputs[0][i]
+                            .iter()
+                            .zip(row)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "mask={mask} lane={i}"
+                    );
+                }
+            }
+        }
+        println!(
+            "live={n} full/live median_us={:?}",
+            times.map(|mut t| {
+                t.sort_unstable();
+                t[t.len() / 2]
+            })
+        );
+    }
 }
 
 #[cfg(all(test, feature = "runtime"))]

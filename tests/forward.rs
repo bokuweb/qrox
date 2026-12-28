@@ -380,16 +380,29 @@ fn lookup_six_catchup_rejoins_after_newline() {
 #[test]
 #[ignore = "requires both Qwen4 UD-Q4_K_M shards, set QROX_FIRST_SHARD"]
 fn lookup_six_groups_five_newline_misses() {
+    check_grouped_tail("profiles/m1-qwen4/lookup6-drain.ids", "0,0,1", "0", 25);
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires both Qwen4 UD-Q4_K_M shards, set QROX_FIRST_SHARD"]
+fn lookup_six_groups_four_newline_misses() {
+    check_grouped_tail("profiles/m1-qwen4/lookup6-four.ids", "1", "0,0,1", 20);
+}
+
+#[cfg(feature = "runtime")]
+fn check_grouped_tail(path: &str, skew: &str, four: &str, drained: usize) {
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_qrox"))
         .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
-        .args(["--generate6", "profiles/m1-qwen4/lookup6-drain.ids"])
+        .args(["--generate6", path])
         .env_remove("QROX_DFLASH")
         .env("QROX_PREDICT", "13")
         .env("QROX_THREADS", "4,4,4")
         .env("QROX_LOOKUP", "0,1,1")
         .env("QROX_LOOKUP_REUSE", "1")
         .env("QROX_LOOKUP_TAIL", "1")
-        .env("QROX_LOOKUP_SKEW", "0,0,1")
+        .env("QROX_LOOKUP_SKEW", skew)
+        .env("QROX_LOOKUP_GROUP4", four)
         .output()
         .unwrap();
     assert!(
@@ -404,7 +417,11 @@ fn lookup_six_groups_five_newline_misses() {
     assert_eq!(rows[..6], rows[12..]);
     let stats: Vec<_> = log.lines().filter(|s| s.starts_with("lookup ")).collect();
     assert_eq!(stats.len(), 2);
-    assert!(stats[0].ends_with("drained=25"), "{}", stats[0]);
+    assert!(
+        stats[0].ends_with(&format!("drained={drained}")),
+        "{}",
+        stats[0]
+    );
     assert!(stats[1].contains("grouped_tail=5 "), "{}", stats[1]);
     assert!(stats[1].ends_with("drained=0"), "{}", stats[1]);
 }

@@ -150,6 +150,8 @@ struct Execution {
     cold_guard: bool,
     draft_tail: bool,
     skew: bool,
+    group_four: bool,
+    finished: [bool; 6],
     catchup: bool,
     resync: bool,
     span: bool,
@@ -556,6 +558,7 @@ pub fn run(
     let span = flags("QROX_LOOKUP_SPAN", "0")?;
     let resync = flags("QROX_LOOKUP_RESYNC", "0")?;
     let catchup = flags("QROX_LOOKUP_CATCHUP", "0")?;
+    let group_four = flags("QROX_LOOKUP_GROUP4", "0")?;
     let skew = flags("QROX_LOOKUP_SKEW", "0")?;
     let lookup_tail = flags("QROX_LOOKUP_TAIL", "0")?;
     let draft_tail = flags("QROX_DFLASH_TAIL", "0")?;
@@ -960,6 +963,8 @@ pub fn run(
             span: span[round % span.len()],
             resync: resync[round % resync.len()],
             catchup: six && catchup[round % catchup.len()],
+            finished: [false; 6],
+            group_four: six && group_four[round % group_four.len()],
             skew: six && skew[round % skew.len()],
             draft_tail: if learned {
                 draft_tail[round % draft_tail.len()]
@@ -2198,9 +2203,11 @@ fn draft_limit(remaining: usize, tail: bool) -> usize {
     }
 }
 
-// Skew reserves five extra cache positions for one finished row.
-fn group_tail<const N: usize>(done: [bool; N], skew: bool, padded: usize) -> bool {
-    skew && N == 6 && padded < 5 && done.into_iter().filter(|&d| d).count() == 1
+// Skew reserves five extra cache positions per finished row.
+fn group_tail<const N: usize>(done: [bool; N], skew: bool, padded: usize, four: bool) -> bool {
+    skew && N == 6
+        && padded < 5
+        && (1..=1 + usize::from(four)).contains(&done.into_iter().filter(|&d| d).count())
 }
 
 // Compare generated lengths, not cache positions: prompts may differ.
@@ -2648,7 +2655,12 @@ impl Model {
             tile.push((x, emb));
         }
         times[0] += timer.elapsed();
-        let schedule = if execution.grouped {
+        let schedule = if execution.grouped && N == 6 && execution.finished.contains(&true) {
+            Schedule::Tail {
+                parallel_mix: execution.parallel_mix,
+                finished: execution.finished,
+            }
+        } else if execution.grouped {
             Schedule::Grouped {
                 parallel_mix: execution.parallel_mix,
             }
@@ -2865,7 +2877,7 @@ impl Model {
         table: &mut BufReader<File>,
         ids: &[Vec<u64>],
         count: usize,
-        execution: Execution,
+        mut execution: Execution,
     ) -> io::Result<Vec<Vec<u64>>> {
         let mut gdn: Vec<[gdn::Cache; N]> = (0..30)
             .map(|_| std::array::from_fn(|_| Default::default()))
@@ -3214,9 +3226,19 @@ impl Model {
                 } else {
                     None
                 };
-                if remaining == 0 && group_tail(left.map(|n| n == 0), skew, grouped_tail) {
+                if remaining == 0
+                    && group_tail(
+                        left.map(|n| n == 0),
+                        skew,
+                        grouped_tail,
+                        execution.group_four,
+                    )
+                {
                     // Fall through to the normal six-row decode. Keep padding
                     // in the history until the last grouped step.
+                    if execution.group_four {
+                        execution.finished = std::array::from_fn(|i| left[i] == 0);
+                    }
                     grouped_tail += 1;
                 } else if remaining == 0 || catch.is_some() {
                     for slot in 0..N {
@@ -3431,8 +3453,8 @@ impl Model {
                     break;
                 }
                 let now = Instant::now();
-                // A grouped tail also consumes the finished slot's cache.
-                let pad = group_tail(done, skew, grouped_tail);
+                // A grouped tail also consumes each finished slot's cache.
+                let pad = group_tail(done, skew, grouped_tail, execution.group_four);
                 let starts: [usize; N] = std::array::from_fn(|i| pos - width + offsets[i]);
                 for (i, old) in old_ple.into_iter().take(N).enumerate() {
                     if done[i] && !pad {
@@ -4705,18 +4727,19 @@ fn catchup_needs_one_laggard_and_room_for_verification() {
 }
 
 #[test]
-fn grouped_tail_requires_five_live_rows() {
-    let done = [false, false, true, false, false, false];
-    assert!(!group_tail([true], true, 0));
-    assert!(!group_tail([false; 6], true, 0));
-    assert!(!group_tail(
-        [true, true, false, false, false, false],
-        true,
-        0
-    ));
-    assert!(!group_tail(done, false, 0));
-    assert!(group_tail(done, true, 4));
-    assert!(!group_tail(done, true, 5));
+fn grouped_tail_limits_padding() {
+    assert!(!group_tail([true], true, 0, true));
+    for mask in 0u32..64 {
+        let done: [bool; 6] = std::array::from_fn(|i| mask & (1 << i) != 0);
+        for four in [false, true] {
+            assert!(!group_tail(done, false, 0, four));
+            assert!(!group_tail(done, true, 5, four));
+            assert_eq!(
+                group_tail(done, true, 4, four),
+                mask.count_ones() == 1 || (four && mask.count_ones() == 2)
+            );
+        }
+    }
 }
 
 #[test]
