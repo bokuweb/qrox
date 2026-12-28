@@ -1078,6 +1078,19 @@ fn grouped_projections_match_individual_experts_full_q6() {
     for (row, x) in expected.iter_mut().zip(&inputs) {
         run(x, std::slice::from_ref(&weights), std::slice::from_mut(row));
     }
+    let mut split = vec![[f32::NAN; 2048]; 7];
+    dispatch_groups(
+        vec![(&jobs, &mut split)],
+        std::slice::from_ref(&weights),
+        &inputs,
+        false,
+        true,
+    );
+    assert!(split
+        .as_flattened()
+        .iter()
+        .zip(expected.as_flattened())
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
     for n in 4..=7 {
         let mut actual = vec![[f32::NAN; 2048]; n];
         group_run(&weights, &jobs[..n], &inputs, &mut actual, false);
