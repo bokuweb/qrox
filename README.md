@@ -67,6 +67,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [6 系列分の語彙をまとめて検証する AVX-512 VNNI 版](profiles/rust-verify36-stream.md) は `QROX_LOOKUP=1 QROX_VERIFY36=stream` で有効にする。
 [残差混合と入力埋め込みの並列化](profiles/m1-qwen4/rust-mix-ple.md) は `QROX_MIX_PARALLEL` と `QROX_PLE_PARALLEL` で個別に切り替えられる。
 [6列の残差混合](profiles/m1-qwen4/rust-hc6.md) は `QROX_FUSE_GATE6=1` で試せる。
+[6列で共有する Expert の並列化](profiles/m1-qwen4/rust-group-halves.md) は `QROX_GROUP_HALVES=1` で gate と up を並行実行し、down の出力行を二分する。M1 Pro の合成測定では改善が安定せず、既定は無効。
+
 [Expert 内の gate と up の並行実行](profiles/rust-expert-join.md) は `QROX_EXPERT_JOIN=1` で試せる。Unix では `QROX_FFN_FAULTS=1` で FFN 区間のページフォルトを集計できる。
 
 [Expert の行分割とルーター並列化](profiles/m1-qwen4/rust-expert-split.md) は `QROX_EXPERT_SPLIT=1` と `QROX_ROUTER_ROWS=1` で個別に試せる。

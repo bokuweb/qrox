@@ -260,6 +260,7 @@ fn tile<const R: usize, const N: usize, W: Sync + Copy>(
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static GROUP_HALVES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static JOIN_PROJECTIONS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
@@ -322,6 +323,15 @@ impl Matrix {
         out: &mut [[f32; R]],
         wide: bool,
     ) {
+        self.project_rows(&self.1, x, out, wide);
+    }
+    fn project_rows<const K: usize, const R: usize>(
+        &self,
+        weights: &[u8],
+        x: &[[Input; K]],
+        out: &mut [[f32; R]],
+        wide: bool,
+    ) {
         let mut offset = 0;
         // Preserve six-wide passes for 9 and 10 inputs so that every
         // remaining pass has at least three inputs.
@@ -335,9 +345,9 @@ impl Matrix {
             while let Some(src) = x[offset..].first_chunk::<16>() {
                 let dst = out[offset..].first_chunk_mut::<16>().unwrap();
                 assert!(if self.0 == 12 {
-                    q45::matvec_lanes16::<144, K, R>(&self.1, src, dst)
+                    q45::matvec_lanes16::<144, K, R>(weights, src, dst)
                 } else {
-                    q45::matvec_lanes16::<176, K, R>(&self.1, src, dst)
+                    q45::matvec_lanes16::<176, K, R>(weights, src, dst)
                 });
                 offset += 16;
             }
@@ -346,7 +356,7 @@ impl Matrix {
             if q6::HAS_LANES16 && x.len() >= 16 && LANES16.get() && matches!(K, 2 | 8) {
                 while let Some(src) = x[offset..].first_chunk::<16>() {
                     let dst = out[offset..].first_chunk_mut::<16>().unwrap();
-                    assert!(q6::matvec_lanes16(&self.1, src, dst));
+                    assert!(q6::matvec_lanes16(weights, src, dst));
                     offset += 16;
                 }
             }
@@ -357,12 +367,12 @@ impl Matrix {
                     assert!(
                         if $n <= 6 && Q6_CENTERED.get() >= $n && matches!(K, 2 | 8) {
                             q6::matvec_centered(
-                                &self.1,
+                                weights,
                                 src,
                                 dst.each_mut().map(|r| r.as_mut_slice()),
                             )
                         } else {
-                            q6::matvec_group(&self.1, src, dst)
+                            q6::matvec_group(weights, src, dst)
                         }
                     );
                     offset += $n;
@@ -398,16 +408,16 @@ impl Matrix {
                     let dst = out[offset..].first_chunk_mut::<$c>().unwrap();
                     assert!(if self.0 == 23 && IQ4_PLANES.get() && matches!(K, 2 | 8) {
                         qrox::iq4::matvec_planes(
-                            &self.1,
+                            weights,
                             q,
                             dst.each_mut().map(|r| r.as_mut_slice()),
                         )
                     } else if self.0 == 23 {
-                        qrox::iq4::matvec_shared::<K, R, $c>(&self.1, q, dst)
+                        qrox::iq4::matvec_shared::<K, R, $c>(weights, q, dst)
                     } else if self.0 == 12 {
-                        q45::matvec_shared::<144, K, R, $c>(&self.1, q, dst)
+                        q45::matvec_shared::<144, K, R, $c>(weights, q, dst)
                     } else {
-                        q45::matvec_shared::<176, K, R, $c>(&self.1, q, dst)
+                        q45::matvec_shared::<176, K, R, $c>(weights, q, dst)
                     });
                     offset += $c;
                 }};
@@ -430,9 +440,9 @@ impl Matrix {
                     let q = x[offset..].first_chunk::<$c>().unwrap();
                     let dst = out[offset..].first_chunk_mut::<$c>().unwrap();
                     assert!(if self.0 == 12 {
-                        q45::matvec_group::<144, K, R, $c>(&self.1, q, dst)
+                        q45::matvec_group::<144, K, R, $c>(weights, q, dst)
                     } else {
-                        q45::matvec_group::<176, K, R, $c>(&self.1, q, dst)
+                        q45::matvec_group::<176, K, R, $c>(weights, q, dst)
                     });
                     offset += $c;
                 }};
@@ -448,17 +458,17 @@ impl Matrix {
         let (rows, tail) = out[offset..].as_chunks_mut::<2>();
         for (q, dst) in pairs.iter().zip(rows) {
             assert!(match self.0 {
-                23 => qrox::iq4::matvec_pair(&self.1, q, dst),
-                12 => q45::matvec_pair::<144, K, R>(&self.1, q, dst),
-                13 => q45::matvec_pair::<176, K, R>(&self.1, q, dst),
+                23 => qrox::iq4::matvec_pair(weights, q, dst),
+                12 => q45::matvec_pair::<144, K, R>(weights, q, dst),
+                13 => q45::matvec_pair::<176, K, R>(weights, q, dst),
                 14 if Q6_CENTERED.get() >= 2 && matches!(K, 2 | 8) =>
-                    q6::matvec_centered(&self.1, q, dst.each_mut().map(|r| r.as_mut_slice())),
-                14 => q6::matvec_pair(&self.1, q, dst),
+                    q6::matvec_centered(weights, q, dst.each_mut().map(|r| r.as_mut_slice())),
+                14 => q6::matvec_pair(weights, q, dst),
                 _ => false,
             });
         }
         if let Some(q) = rem.first() {
-            self.apply(q, &mut tail[0]);
+            self.apply_rows(weights, q, &mut tail[0]);
         }
     }
 }
@@ -478,8 +488,9 @@ fn group_run(
     let q: Vec<_> = jobs.iter().map(|&(_, slot)| inputs[slot / 8]).collect();
     let mut a = vec![[0.; 512]; q.len()];
     let mut b = vec![[0.; 512]; q.len()];
+    let halves = GROUP_HALVES.get() && jobs.len() <= 6;
     // Expose up to a stealing worker without splitting any quantization block.
-    if JOIN_PROJECTIONS.get() {
+    if halves || JOIN_PROJECTIONS.get() {
         rayon::join(
             || gate.project_group(&q, &mut a, wide),
             || up.project_group(&q, &mut b, wide),
@@ -496,7 +507,23 @@ fn group_run(
         let blocks = row.as_chunks::<256>().0;
         h.push([quant(&blocks[0]), quant(&blocks[1])]);
     }
-    down.project_group(&h, out, wide);
+    if halves {
+        // Keep all activations together so splitting output rows never
+        // repeats weight unpacking. Each half owns complete dot products.
+        let (lo, hi) = down.1.split_at(down.1.len() / 2);
+        let mut tmp = vec![[0.; 1024]; 2 * h.len()];
+        let (left, right) = tmp.split_at_mut(h.len());
+        rayon::join(
+            || down.project_rows(lo, &h, left, wide),
+            || down.project_rows(hi, &h, right, wide),
+        );
+        for ((dst, l), r) in out.iter_mut().zip(left).zip(right) {
+            dst[..1024].copy_from_slice(l);
+            dst[1024..].copy_from_slice(r);
+        }
+    } else {
+        down.project_group(&h, out, wide);
+    }
 }
 #[cfg(feature = "runtime")]
 type ExpertGroup<'a> = (&'a [(usize, usize)], &'a mut [[f32; 2048]]);
@@ -1769,11 +1796,58 @@ fn profile_expert_chunks() {
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
+fn group_halves_match_full_rows() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let inputs: Vec<_> = (0..6)
+        .map(|i| std::array::from_fn(|j| quant(&quant_fixture((i * 8 + j) as u32))))
+        .collect();
+    let jobs: Vec<_> = (0..6).map(|i| (0, i * 8)).collect();
+    for (kind, size) in [(12, 144), (13, 176), (14, 210), (23, 136)] {
+        let (_, weights) = fixture(kind, size, (kind, size), 17);
+        for n in [2, 3, 6] {
+            let mut expected = vec![[0.; 2048]; n];
+            let mut actual = expected.clone();
+            for (enabled, out) in [(false, &mut expected), (true, &mut actual)] {
+                pool.broadcast(|_| {
+                    GROUP_HALVES.set(enabled);
+                    SHARE_Q45.set(true);
+                    SHARE_IQ4.set(true);
+                });
+                pool.install(|| group_run(&weights, &jobs[..n], &inputs, out, false));
+            }
+            assert!(
+                expected
+                    .iter()
+                    .flatten()
+                    .zip(actual.iter().flatten())
+                    .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()),
+                "kind={kind} n={n}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
 #[ignore = "synthetic 30-position expert width benchmark"]
 fn profile_expert8() {
     profile_groups(HEAVY_BINS, "expert8");
 }
 
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "synthetic expert scheduling benchmark"]
+fn profile_group_halves() {
+    profile_groups([0, 0, 0, 0, 0, 1], "halves1");
+    profile_groups([1, 0, 0, 0, 0, 1], "halves2");
+    // Multiplicities from six.routes record 32 (zero-based).
+    profile_groups([4, 5, 3, 2, 1, 2], "halves17");
+    profile_groups([0, 0, 0, 0, 0, 1], "halves1_join");
+    profile_groups([4, 5, 3, 2, 1, 2], "halves17_join");
+}
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 #[ignore = "synthetic expert scheduling benchmark"]
@@ -1794,13 +1868,19 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
         .enumerate()
         .flat_map(|(i, n)| std::iter::repeat_n(i + 1, n))
         .collect();
-    let positions = if name == "expert_spread6" { 6 } else { 30 };
+    let positions = if name.starts_with("halves") || name == "expert_spread6" {
+        6
+    } else {
+        30
+    };
     let jobs: Vec<_> = lengths
         .iter()
         .enumerate()
         .flat_map(|(id, &n)| (0..n).map(move |i| (id, 8 * ((i + id) % positions))))
         .collect();
-    assert_eq!(jobs.len(), 8 * positions);
+    if !matches!(name, "halves1" | "halves1_join" | "halves2") {
+        assert_eq!(jobs.len(), 8 * positions);
+    }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .start_handler(|_| SHARE_Q45.set(true))
@@ -1810,10 +1890,23 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
         let (inputs, experts): (Vec<_>, Vec<_>) = (0..lengths.len())
             .map(|i| fixture(kind, size, (14, 210), i as u32 + 7))
             .unzip();
+        let mut inputs = inputs;
+        while inputs.len() < positions {
+            let i = inputs.len();
+            inputs.push(std::array::from_fn(|j| {
+                quant(&quant_fixture((i * 8 + j) as u32))
+            }));
+        }
         let mut times = [vec![], vec![]];
         let mut expected = None;
         for turn in 0..22 {
             let enabled = matches!(turn % 4, 1 | 2);
+            if name.starts_with("halves") {
+                pool.broadcast(|_| {
+                    JOIN_PROJECTIONS.set(name.ends_with("_join"));
+                    GROUP_HALVES.set(enabled);
+                });
+            }
             let chunk = enabled && name == "expert_chunks";
             if name == "expert8" {
                 pool.broadcast(|_| EXPERT8.set(enabled));

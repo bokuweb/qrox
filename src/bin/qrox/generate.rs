@@ -359,6 +359,7 @@ pub fn run(
         .collect::<io::Result<Vec<_>>>()?;
     let planes = flags("QROX_IQ4_PLANES", "0")?;
     let share_iq4 = flags("QROX_SHARE_IQ4", "0")?;
+    let halves = flags("QROX_GROUP_HALVES", "0")?;
     let join_flags = flags("QROX_EXPERT_JOIN", "0")?;
     let reuse_flags = flags("QROX_REUSE_OUTPUTS", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", "0")?;
@@ -671,6 +672,8 @@ pub fn run(
         let eight = expert8[round % expert8.len()] && !chunk_groups;
         println!("expert8={eight}");
         let share = eight || share_q45[round % share_q45.len()];
+        let group_halves = halves[round % halves.len()];
+        println!("group_halves={group_halves}");
         let join_projections = join_flags[round % join_flags.len()];
         println!("expert_join={join_projections}");
         let reuse_outputs = reuse_flags[round % reuse_flags.len()];
@@ -681,6 +684,7 @@ pub fn run(
             crate::moe::LANES16.set(lanes);
             crate::moe::Q45_LANES16.set(q45_lanes);
             crate::moe::EXPERT8.set(eight);
+            crate::moe::GROUP_HALVES.set(group_halves);
             crate::moe::JOIN_PROJECTIONS.set(join_projections);
             crate::moe::REUSE_OUTPUTS.set(reuse_outputs);
             crate::moe::SHARE_Q45.set(share);
