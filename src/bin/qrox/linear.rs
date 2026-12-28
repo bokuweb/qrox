@@ -1205,3 +1205,80 @@ fn mix_streams_preserve_injection() {
     let (mut mix, _) = hc_fixture();
     check_mix_streams(&mut mix);
 }
+
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+#[ignore = "stream all 81 synthetic mixes with separate weight allocations"]
+fn profile_hc16_stream() {
+    assert!(
+        std::env::var_os("QROX_FIRST_SHARD").is_none(),
+        "synthetic benchmark only"
+    );
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.broadcast(|_| crate::shared::SIMD_QUANT.set(true));
+    pool.install(|| {
+        let mut mixes: Vec<_> = (0..81).map(|_| hc_fixture().0).collect();
+        mixes[80].down.rows = 256;
+        mixes[80].down.blocks.truncate(256 * 256);
+        let start = Instant::now();
+        let bytes: usize = mixes.iter_mut().map(|m| m.pack16(true)).sum();
+        let pack_ms = start.elapsed().as_millis();
+        assert_eq!(bytes, 81 * 4456448);
+        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+        for t in 0..21 {
+            let inputs: Vec<[Residual; 1]> = (0..81)
+                .map(|j| [std::array::from_fn(|i| gdn::sample(324 * t + j * 4 + i))])
+                .collect();
+            let mut reference: Option<Vec<Branch>> = None;
+            for offset in 0..3 {
+                let mode = (t + offset) % 3;
+                FUSE_GATE.set(mode > 0);
+                MIX_STREAMS.set(mode > 0);
+                for m in &mut mixes {
+                    assert_eq!(m.pack16(mode == 2), 0);
+                }
+                let mut out = Vec::with_capacity(81);
+                let start = Instant::now();
+                for (m, x) in mixes.iter().zip(&inputs) {
+                    let [y] = m.mix(x);
+                    out.push(y);
+                }
+                let us = start.elapsed().as_micros();
+                if t >= 3 {
+                    times[mode].push(us);
+                }
+                if let Some(expected) = &reference {
+                    for (a, b) in out.iter().zip(expected) {
+                        assert!(a
+                            .input
+                            .iter()
+                            .chain(&a.inject)
+                            .zip(b.input.iter().chain(&b.inject))
+                            .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+                    }
+                } else {
+                    reference = Some(out);
+                }
+            }
+        }
+        let med = times.map(|mut v| {
+            v.sort_unstable();
+            (v[8] + v[9]) as f64 / 2.
+        });
+        println!(
+            "hc16_stream_bytes={bytes} pack_ms={pack_ms} threads=4 base_streams_panel_us={med:?}"
+        );
+    });
+}
