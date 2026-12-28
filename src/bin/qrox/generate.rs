@@ -398,6 +398,7 @@ pub fn run(
     let sums = flags("QROX_TILE_SUM", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
+    let q6_fold_flags = flags("QROX_Q6_FOLD", "0")?;
     let fused_offsets = flags("QROX_Q6_FUSED", "0")?;
     let packed_offsets = flags("QROX_Q6_PACKED", "0")?;
     let centered = std::env::var("QROX_Q6_CENTERED")
@@ -736,6 +737,7 @@ pub fn run(
         println!("fixed_q4={} fixed_q5={}", fixed.0, fixed.1);
         println!("gdn_pair={pair} gdn_reg={reg}");
         let q6_fused = fused_offsets[round % fused_offsets.len()] && qrox::q6::HAS_CENTERED;
+        let q6_fold = q6_fused && q6_fold_flags[round % q6_fold_flags.len()];
         let q6_packed =
             !q6_fused && packed_offsets[round % packed_offsets.len()] && qrox::q6::HAS_CENTERED;
         let q6_centered = if qrox::q6::HAS_CENTERED {
@@ -746,7 +748,7 @@ pub fn run(
         } else {
             0
         };
-        println!("q6_centered_max={q6_centered} q6_packed={q6_packed} q6_fused={q6_fused}");
+        println!("q6_centered_max={q6_centered} q6_packed={q6_packed} q6_fused={q6_fused} q6_fold={q6_fold}");
         let iq4_planes = planes[round % planes.len()] && qrox::iq4::HAS_PLANES;
         println!("iq4_planes={iq4_planes}");
         let iq4 = iq4_planes || share_iq4[round % share_iq4.len()];
@@ -777,6 +779,7 @@ pub fn run(
             crate::moe::JOIN_PROJECTIONS.set(join_projections);
             crate::moe::REUSE_OUTPUTS.set(reuse_outputs);
             crate::moe::SHARE_Q45.set(share);
+            crate::moe::Q6_FOLD.set(q6_fold);
             crate::moe::Q6_FUSED.set(q6_fused);
             crate::moe::Q6_PACKED.set(q6_packed);
             crate::moe::Q6_CENTERED.set(q6_centered);

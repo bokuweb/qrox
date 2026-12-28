@@ -266,8 +266,7 @@ thread_local! {
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
-    #[cfg(test)]
-    static Q6_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_CENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -300,7 +299,6 @@ fn centered_q6<const K: usize, const N: usize>(
     y: [&mut [f32]; N],
 ) -> bool {
     if Q6_FUSED.get() {
-        #[cfg(test)]
         if Q6_FOLD.get() {
             return q6::matvec_fused::<K, N, true>(w, x, y);
         }
