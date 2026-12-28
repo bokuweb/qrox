@@ -147,6 +147,7 @@ struct Execution {
     cold_guard: bool,
     draft_tail: bool,
     skew: bool,
+    resync: bool,
     lookup_first: bool,
     template: bool,
     template_only: bool,
@@ -535,6 +536,7 @@ pub fn run(
     let retry = flags("QROX_DRAFT_RETRY", "0")?;
     let draft36 = flags("QROX_DRAFT36", "0")?;
     let path = std::env::var_os("QROX_DFLASH");
+    let resync = flags("QROX_LOOKUP_RESYNC", "0")?;
     let skew = flags("QROX_LOOKUP_SKEW", "0")?;
     let lookup_tail = flags("QROX_LOOKUP_TAIL", "0")?;
     let draft_tail = flags("QROX_DFLASH_TAIL", "0")?;
@@ -923,6 +925,7 @@ pub fn run(
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             rate_guard: !six && count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
+            resync: resync[round % resync.len()],
             skew: six && skew[round % skew.len()],
             draft_tail: if learned {
                 draft_tail[round % draft_tail.len()]
@@ -1813,7 +1816,7 @@ fn replay_example() {
 }
 
 // Match the longest recent suffix. Overlap allows short periodic continuations.
-fn draft(ids: &[u64]) -> Option<[u64; 5]> {
+fn draft_match(ids: &[u64]) -> Option<(usize, usize)> {
     let size = ids.len();
     let mut best = 5;
     let mut distance = None;
@@ -1836,7 +1839,67 @@ fn draft(ids: &[u64]) -> Option<[u64; 5]> {
             }
         }
     }
-    distance.map(|gap| std::array::from_fn(|j| ids[size - gap + j % gap]))
+    distance.map(|gap| (gap, best))
+}
+
+fn draft(ids: &[u64]) -> Option<[u64; 5]> {
+    let size = ids.len();
+    draft_match(ids).map(|(gap, _)| std::array::from_fn(|j| ids[size - gap + j % gap]))
+}
+
+// Freeze the source before the first rejected token. Repetition must wrap
+// within this clean interval, never through the newly inserted token.
+#[derive(Clone, Copy)]
+struct CopySource {
+    start: usize,
+    end: usize,
+}
+
+impl CopySource {
+    fn rejected(row: &[u64]) -> Option<Self> {
+        let (&actual, prefix) = row.split_last()?;
+        let (gap, matched) = draft_match(prefix)?;
+        let end = prefix.len();
+        let start = end - gap;
+        (matched >= 8 && actual != prefix[start]).then_some(Self { start, end })
+    }
+
+    fn resume(self, row: &[u64]) -> Option<[u64; 5]> {
+        let source = &row[self.start..self.end];
+        let tail = &row[self.end..];
+        let mut result = None;
+        // (observed, source) tokens skipped for deletion, insertion, replacement.
+        for (skip, offset) in [(0, 1), (1, 0), (1, 1)] {
+            if tail.len() < skip + 3 {
+                continue;
+            }
+            let aligned = &tail[skip..];
+            let at = |i: usize| source[(i + offset) % source.len()];
+            if aligned.iter().enumerate().all(|(i, &id)| id == at(i)) {
+                let guess = std::array::from_fn(|i| at(aligned.len() + i));
+                if result.is_some_and(|prior| prior != guess) {
+                    return None;
+                }
+                result = Some(guess);
+            }
+        }
+        result
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CopyRecovery {
+    Ready,
+    Rejected(Option<CopySource>),
+}
+
+impl CopyRecovery {
+    fn candidate(self, row: &[u64], normal: impl FnOnce() -> Option<[u64; 5]>) -> Option<[u64; 5]> {
+        match self {
+            Self::Ready => normal(),
+            Self::Rejected(source) => source?.resume(row),
+        }
+    }
 }
 
 // Only retry wide verification when the committed prefix can be reused.
@@ -2625,6 +2688,9 @@ impl Model {
         let mut draft = execution.learned.then(|| dflash::State::new(prompt));
         let mut rate = DraftRate::default();
         let guard = execution.rate_guard && execution.lookup && N == 1;
+        let resync =
+            execution.resync && execution.reuse && !execution.template_only && !execution.learned;
+        let mut recovery = [CopyRecovery::Ready; N];
         let mut cooldown = 0;
         let mut resume = prompt + if guard { 3 } else { 0 };
         let mut window = DraftWindow::new(N == 1 && execution.draft36, execution.retry);
@@ -2756,19 +2822,23 @@ impl Model {
                                 return Some(next);
                             }
                         }
-                        if waiting {
-                            return None;
-                        }
-                        let index = &indices[i];
-                        propose(
-                            row,
-                            input.len(),
-                            execution.records,
-                            execution.columns,
-                            execution.template,
-                            execution.template_only,
-                            index.as_ref(),
-                        )
+                        let state = match (waiting, resync) {
+                            (true, true) => recovery[i],
+                            (true, false) => return None,
+                            _ => CopyRecovery::Ready,
+                        };
+                        state.candidate(row, || {
+                            let index = &indices[i];
+                            propose(
+                                row,
+                                input.len(),
+                                execution.records,
+                                execution.columns,
+                                execution.template,
+                                execution.template_only,
+                                index.as_ref(),
+                            )
+                        })
                     };
                     let mut predictions = None;
                     if !execution.learned || execution.lookup_first {
@@ -3069,13 +3139,20 @@ impl Model {
                 }
                 let advance = *keep.iter().min().unwrap();
                 pos = pos - width + advance;
+                if resync {
+                    cooldown = 0;
+                    recovery.fill(CopyRecovery::Ready);
+                }
                 for i in 0..N {
                     offsets[i] += keep[i] - advance;
                     if done[i] || keep[i] == width {
                         continue;
                     }
                     if !execution.learned {
-                        if reuse && (execution.example || execution.fields) {
+                        if resync {
+                            recovery[i] = CopyRecovery::Rejected(CopySource::rejected(&seq[i]));
+                        }
+                        if reuse && (execution.example || execution.fields || resync) {
                             cooldown = pos + 9;
                         } else {
                             resume = pos + 9;
@@ -4301,5 +4378,240 @@ fn profile_skew() {
                 }
                 println!("late={late} drain/skew us {times:?}");
             }
+        });
+}
+
+#[test]
+fn copy_source_requires_confirmed_continuation() {
+    let mut row: Vec<u64> = (0..10).cycle().take(30).collect();
+    assert!(CopySource::rejected(&row).is_none());
+    row.push(198);
+    let source = CopySource::rejected(&row).unwrap();
+    row.extend([0, 1]);
+    assert_eq!(source.resume(&row), None);
+    row.push(2);
+    assert_eq!(source.resume(&row), Some([3, 4, 5, 6, 7]));
+    row.extend(3..9);
+    assert_eq!(source.resume(&row), Some([9, 0, 1, 2, 3]));
+    row.push(42);
+    assert_eq!(source.resume(&row), None);
+    row.truncate(30);
+    row.extend([1, 2, 3]);
+    assert_eq!(
+        CopySource::rejected(&row[..31]).unwrap().resume(&row),
+        Some([4, 5, 6, 7, 8])
+    );
+    row.truncate(30);
+    row.extend([42, 1, 2, 3]);
+    assert_eq!(
+        CopySource::rejected(&row[..31]).unwrap().resume(&row),
+        Some([4, 5, 6, 7, 8])
+    );
+    // Either insertion or replacement fits, but they predict different IDs.
+    let ambiguous = [0, 0, 0, 0, 1, 2, 3, 4, 5, 9, 0, 0, 0];
+    assert_eq!(CopySource { start: 0, end: 9 }.resume(&ambiguous), None);
+}
+
+#[test]
+fn replay_copy_resync() {
+    for name in [
+        "lookup-cycle",
+        "lookup-copy",
+        "lookup-format",
+        "story",
+        "parcel",
+        "variable",
+    ] {
+        let read = |dir: &str| {
+            tokens(
+                &std::fs::read_to_string(format!("profiles/m1-qwen4/{dir}{name}.ids")).unwrap(),
+                1,
+            )
+            .unwrap()
+            .remove(0)
+        };
+        let prompt = read("");
+        let saved = read("replay/");
+        let replay = |outputs: &[&[u64]], enabled: bool| {
+            let mut rows = vec![prompt.clone(); outputs.len()];
+            for (row, out) in rows.iter_mut().zip(outputs) {
+                row.push(out[0]);
+            }
+            let mut recovery = vec![CopyRecovery::Ready; outputs.len()];
+            let mut until = 0;
+            let mut stats = [0usize; 3];
+            loop {
+                let pos = rows.iter().map(|r| r.len() - prompt.len()).min().unwrap();
+                let left = rows
+                    .iter()
+                    .zip(outputs)
+                    .map(|(r, o)| o.len() - (r.len() - prompt.len()))
+                    .min()
+                    .unwrap();
+                if left == 0 {
+                    break;
+                }
+                let guesses = (left >= 6)
+                    .then(|| {
+                        rows.iter()
+                            .zip(&recovery)
+                            .map(|(row, &state)| {
+                                if pos >= until {
+                                    draft(row)
+                                } else if enabled {
+                                    state.candidate(row, || draft(row))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .flatten();
+                stats[0] += 1;
+                stats[1] += rows.len();
+                if let Some(guesses) = guesses {
+                    stats[1] += 5 * rows.len();
+                    recovery.fill(CopyRecovery::Ready);
+                    until = 0;
+                    let mut advance = 6;
+                    for (i, g) in guesses.into_iter().enumerate() {
+                        let row = &mut rows[i];
+                        let n = row.len() - prompt.len();
+                        row.extend(g);
+                        let (keep, hits) =
+                            commit_limit::<6>(row, outputs[i][n..n + 6].try_into().unwrap(), 6);
+                        stats[2] += hits;
+                        advance = advance.min(keep);
+                        if keep < 6 && enabled {
+                            recovery[i] = CopyRecovery::Rejected(CopySource::rejected(row));
+                        }
+                    }
+                    if advance < 6 {
+                        until = pos + advance + 9;
+                    }
+                } else {
+                    for (row, out) in rows.iter_mut().zip(outputs) {
+                        row.push(out[row.len() - prompt.len()]);
+                    }
+                }
+            }
+            for (row, out) in rows.iter_mut().zip(outputs) {
+                let tail = &out[row.len() - prompt.len()..];
+                stats[0] += tail.len();
+                stats[1] += tail.len();
+                row.extend_from_slice(tail);
+                assert_eq!(&row[prompt.len()..], *out);
+            }
+            stats
+        };
+        let run = |out: &[u64], enabled| replay(&[out], enabled);
+        if name == "lookup-copy" {
+            let mut totals = [[0usize; 3]; 2];
+            for i in 1..saved.len() {
+                let mut changed = saved.clone();
+                changed[i] = 99999;
+                let mut lanes = [saved.as_slice(); 6];
+                lanes[i % 6] = &changed;
+                for (j, total) in totals.iter_mut().enumerate() {
+                    for (sum, x) in total.iter_mut().zip(replay(&lanes, j == 1)) {
+                        *sum += x;
+                    }
+                }
+            }
+            println!("six mixed calls including drains/positions/hits {totals:?}");
+            assert!(totals[1][0] < totals[0][0]);
+        }
+        let base = run(&saved, false);
+        let new = run(&saved, true);
+        println!("{name} recorded calls/positions/hits {base:?} -> {new:?}");
+        assert!(new[0] <= base[0]);
+        if !matches!(name, "lookup-copy" | "lookup-cycle") {
+            continue;
+        }
+        let mut totals = [[0usize; 3]; 2];
+        let mut outcomes = [0usize; 3];
+        for i in 1..saved.len() {
+            for edit in 0..3 {
+                let mut out = saved.clone();
+                match edit {
+                    0 => out.insert(i, 99999),
+                    1 => {
+                        out.remove(i);
+                    }
+                    _ => out[i] = 99999,
+                }
+                let pair = [run(&out, false), run(&out, true)];
+                outcomes[if pair[1][0] < pair[0][0] {
+                    0
+                } else if pair[1][0] == pair[0][0] {
+                    1
+                } else {
+                    2
+                }] += 1;
+                for (total, sample) in totals.iter_mut().zip(pair) {
+                    for (sum, x) in total.iter_mut().zip(sample) {
+                        *sum += x;
+                    }
+                }
+            }
+        }
+        println!("{name} edited {totals:?} wins/ties/losses {outcomes:?}");
+        assert!(totals[1][0] < totals[0][0]);
+    }
+}
+
+#[test]
+#[ignore = "requires the first Qwen4 shard"]
+fn profile_copy_resync() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(16 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            let mut r =
+                BufReader::new(File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap());
+            let idx = Index::scan(&mut r).unwrap();
+            let m = Linear::<gdn::Layer>::load(&mut r, &idx, 0).unwrap();
+            let mut times = [vec![], vec![]];
+            for rep in 0..18 {
+                let tile: Vec<Position<1>> = samples()
+                    .into_iter()
+                    .flatten()
+                    .cycle()
+                    .skip(rep)
+                    .take(6)
+                    .map(|x| ([x], [[0.; 2048]]))
+                    .collect();
+                let mut pair = [tile.clone(), tile];
+                for j in 0..2 {
+                    let i = (rep + j) % 2;
+                    let mut cache = [gdn::Cache::default()];
+                    cache[0].set_fusion(true);
+                    let start = Instant::now();
+                    if i == 0 {
+                        for (x, _) in &mut pair[i] {
+                            m.step(&mut cache[0], &mut x[0]);
+                        }
+                    } else {
+                        tile_block(
+                            &m,
+                            &mut cache,
+                            &mut pair[i],
+                            &mut Default::default(),
+                            Schedule::Grouped { parallel_mix: true },
+                            0,
+                            false,
+                            false,
+                            None,
+                        );
+                    }
+                    if rep >= 2 {
+                        times[i].push(start.elapsed().as_micros());
+                    }
+                }
+                assert!(pair[0] == pair[1], "residual mismatch");
+            }
+            println!("6 positions, scalar/resumed us {times:?}");
         });
 }
