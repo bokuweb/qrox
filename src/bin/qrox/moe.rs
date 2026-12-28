@@ -4645,6 +4645,9 @@ fn profile_shared_tail() {
             crate::shared::SIMD_QUANT.set(true);
         });
         for n in [1, 2, 3, 4, 5, 6, 11, 17, 29] {
+            if synthetic && !(2..=5).contains(&n) {
+                continue;
+            }
             let mut samples = [vec![], vec![], vec![]];
             for round in 0..36 {
                 let rows: Vec<_> = (0..n).map(|i| crate::gdn::sample(32 * round + i)).collect();
