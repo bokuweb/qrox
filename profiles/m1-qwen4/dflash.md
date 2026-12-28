@@ -524,3 +524,48 @@ M1 Pro 4スレッド、UD-Q4_K_Mの実際の語彙行列と合成隠れ状態。
 | 新 | 2.51 | 79,534 | 5.193 |
 
 この短い入力では先読み出力層は生成時間の0.07%未満。ページフォールトと実行順の影響が大きく、生成全体の高速化は確認できない。長文での採用率と AMD 実機の速度は未測定。
+
+## 先読み1回ごとの時間と確定数
+
+`QROX_DRAFT_TRACE=1` では、DFlash2 の候補を検証するたびに以下の時間をミリ秒で出力する。
+
+- `proposal_ms` は履歴の反映、補助モデルの5層と候補選択。信頼度で検証を見送った場合も `draft_skip` に表示する。
+- `target_ms` は本体の入力から最終層まで、`logits_ms` は本体の出力層と確定処理。
+- `recovery_ms` はキャッシュの確定と棄却後の状態復旧。全出力が揃った最後の検証は復旧不要なので0になる。
+- `batch_ms` は候補作成開始から確定処理までの実時間に復旧時間を加えた値で、チェックポイント保存などの準備も含む。`ms_per_token` はこれを本体による修正分を含む確定数 `draft_keep` で割った値。通常生成や検証を見送った候補の時間は含まない。リクエスト全体の比較には `decode_ms` も確認する。
+
+```sh
+export QROX_DFLASH=build/dflash/model.safetensors
+QROX_MMAP_Q8=1 QROX_THREADS=4 QROX_DRAFT_TRACE=1 QROX_PREDICT=13 \
+  target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/variable.ids
+```
+
+## 初回履歴の短縮
+
+`QROX_DFLASH_HISTORY` は初めて先読みが可能になる位置より前に補助モデル用に取得する履歴数。1〜2047で既定2047。以降の確定位置は従来どおり追加し、絶対位置と本体の入力は変えない。候補の選択には影響する。
+
+M1 Pro、4スレッド、DFlash2実重みと合成中間値で初回の `context_groups` をABBA順に4周し各8回の中央値を計測した。取得と本体処理は含まない。残した位置の全層のK/Vがビット一致した。
+
+| 初回位置 | 既定の投影時間 | 末尾256位置 | 投影前の有効データ量の変化 |
+| ---: | ---: | ---: | ---: |
+| 956 | 117.96 ms | 30.39 ms | 37.34 → 10 MiB |
+| 4127 | 244.57 ms | 32.89 ms | 79.96 → 10 MiB |
+
+1位置は5層×2048要素×4バイト。既定でも上限2047位置。表はバッファの余白を除いた計算値で、プロセスのピークメモリは比較していない。
+
+同じマシンで Qwen4 UD-Q4_K_M 実モデル、variable.ids 97入力・13出力。履歴上限2047、32、32、2047の順に実行した。
+
+| 実際の初回履歴 | 各回の採用 | 初回出力後の12個の生成時間 | 生成時の major faults |
+| ---: | ---: | ---: | ---: |
+| 97 | 10/10 | 2.641、4.233秒 | 54,996、97,383 |
+| 32 | 2/10 | 5.483、3.421秒 | 98,163、69,513 |
+
+全4回とも通常生成および replay/variable.ids 先頭13個と一致。既定の2回では本体検証の `target_ms` は合計2.434、4.023秒で、うちGDNとQSAのFFNが2.163、3.229秒を占めた。ページインが多く時間の振れも大きい。履歴を短くするとこの例では採用率が下がり、全体の高速化は確認できなかった。長文の採用率とEPYC上の速度は未測定。
+
+```sh
+export QROX_DFLASH=build/dflash/model.safetensors
+RAYON_NUM_THREADS=4 cargo test --release --locked --bin qrox initial_history -- --include-ignored --nocapture
+QROX_MMAP_Q8=1 QROX_THREADS=4,4,4,4 QROX_DFLASH_HISTORY=2047,32,32,2047 \
+  QROX_DRAFT_TRACE=1 QROX_PREDICT=13 target/release/qrox "$QROX_FIRST_SHARD" \
+  --generate profiles/m1-qwen4/variable.ids
+```

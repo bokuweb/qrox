@@ -178,6 +178,7 @@ struct Execution {
     margin_guard: bool,
     bridge: bool,
     pack_fc: bool,
+    draft_history: usize,
     learned: bool,
     cold_guard: bool,
     draft_tail: bool,
@@ -656,6 +657,14 @@ pub fn run(
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
     let margin_guard = flags("QROX_DRAFT_MARGIN", "0")?;
+    let draft_history = std::env::var("QROX_DFLASH_HISTORY")
+        .unwrap_or_else(|_| "2047".into())
+        .split(',')
+        .map(|v| match v.parse::<usize>() {
+            Ok(n @ 1..=2047) => Ok(n),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let pack_fc = flags("QROX_DFLASH_FC", "0")?;
     let bridge = flags("QROX_DRAFT_BRIDGE", "0")?;
     let early_rate = flags("QROX_DRAFT_EARLY", "0")?;
@@ -1148,6 +1157,7 @@ pub fn run(
             draft_overlap: adaptive && overlap[round % overlap.len()],
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             margin_guard: margin_guard[round % margin_guard.len()],
+            draft_history: draft_history[round % draft_history.len()],
             pack_fc: learned && pack_fc[round % pack_fc.len()],
             bridge: learned && adaptive && bridge[round % bridge.len()],
             early_rate: early_rate[round % early_rate.len()],
@@ -3907,7 +3917,13 @@ impl Model {
         // No learned query can run before resume. Exclude positions
         // already outside its window instead of shifting the full buffer.
         let mut draft = execution.learned.then(|| {
-            let mut state = dflash::State::new(resume);
+            let mut state = dflash::State::with_history(resume, execution.draft_history);
+            if trace {
+                println!(
+                    "dflash_initial_history={}",
+                    resume.min(execution.draft_history)
+                );
+            }
             state.pack_fc = execution.pack_fc;
             state
         });
@@ -4021,6 +4037,7 @@ impl Model {
             // After verification each cache can have a different number of
             // committed tokens. Keep using full batches until one row ends.
             let mut clock = (guard && pos >= prompt).then(Instant::now);
+            let mut proposal_time = None;
             let mut learned_batch = false;
             let mut margins = [0.; 5];
             let mut budget = 6;
@@ -4132,7 +4149,9 @@ impl Model {
                         if let (Some(state), Some(weights)) =
                             (draft.as_mut(), self.drafter.as_ref())
                         {
+                            let proposal_start = trace.then(Instant::now);
                             let (ids, scores) = state.propose(weights, self, r, &seq[0], pos)?;
+                            proposal_time = proposal_start.map(|start| (start, start.elapsed()));
                             margins = scores;
                             if execution.margin_guard && weak_prefix(margins) {
                                 // Keep deterministic lookup available during the pause.
@@ -4144,7 +4163,10 @@ impl Model {
                                     };
                                 skipped += 1;
                                 if trace {
-                                    println!("draft_skip margins={margins:.2?}");
+                                    println!(
+                                        "draft_skip margins={margins:.2?} proposal_ms={:.3}",
+                                        proposal_time.unwrap().1.as_secs_f64() * 1000.
+                                    );
                                 }
                                 // Do not charge the failed proposal to plain decode.
                                 clock = clock.map(|_| Instant::now());
@@ -4445,6 +4467,7 @@ impl Model {
                 }
                 continue;
             }
+            let verify_start = (trace && learned_batch).then(Instant::now);
             let tile = self.tile::<N, N>(pass, pos, end)?;
             pos = end;
             if pos < prompt {
@@ -4580,12 +4603,22 @@ impl Model {
                     }
                 }
                 times[3] += timer.elapsed();
-                if learned_batch && trace {
-                    println!("draft_keep={} width={width} margins={margins:.2?}", keep[0]);
-                }
+                // The last verified batch has no rollback, but still contributes
+                // to the cost per committed token. Include setup in the total.
+                let head_end = verify_start.map(|_| Instant::now());
+                let report_batch = |recovery: Duration| {
+                    if let (Some((start, proposal)), Some(verify), Some(end)) =
+                        (proposal_time, verify_start, head_end)
+                    {
+                        let ms = |d: Duration| d.as_secs_f64() * 1000.;
+                        let total = end - start + recovery;
+                        println!("draft_keep={} width={width} margins={margins:.2?} proposal_ms={:.3} target_ms={:.3} logits_ms={:.3} recovery_ms={:.3} batch_ms={:.3} ms_per_token={:.3}",keep[0],ms(proposal),ms(timer-verify),ms(end-timer),ms(recovery),ms(total),ms(total)/keep[0] as f64);
+                    }
+                };
                 // No cache will be read again once every lane is done.
                 let done: [bool; N] = std::array::from_fn(|i| seq[i].len() == ids[i].len() + count);
                 if done.iter().all(|&v| v) {
+                    report_batch(Duration::ZERO);
                     break;
                 }
                 let now = Instant::now();
@@ -4692,7 +4725,9 @@ impl Model {
                         starts[i] + keep[i],
                     )?;
                 }
-                recovery_time += now.elapsed();
+                let recovery_elapsed = now.elapsed();
+                recovery_time += recovery_elapsed;
+                report_batch(recovery_elapsed);
                 if learned_batch && execution.cold_guard {
                     if let Some(state) = draft.as_mut() {
                         resume = resume.max(pos + state.backoff(advance));

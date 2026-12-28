@@ -610,11 +610,18 @@ pub(super) struct State {
     pauses: usize,
 }
 impl State {
-    pub fn new(first_query: usize) -> Self {
+    #[cfg(test)]
+    fn new(first_query: usize) -> Self {
+        Self::with_history(first_query, W - 1)
+    }
+    // Only restrict the initial draft history. Later committed positions
+    // refill the normal window, with absolute RoPE positions unchanged.
+    pub fn with_history(first_query: usize, limit: usize) -> Self {
+        assert!((1..W).contains(&limit));
         // The first query can only attend W-1 previous positions.
         // Allow a wide lookup and alignment padding before the first
         // projection, without doubling a nearly full context buffer.
-        let visible = first_query.min(W - 1);
+        let visible = first_query.min(limit);
         let capacity = if visible >= 256 {
             (visible + 36).next_multiple_of(B) * T
         } else {
@@ -1156,6 +1163,60 @@ mod tests {
             );
         });
     }
+    #[test]
+    fn initial_history_keeps_absolute_positions() {
+        let mut s = State::with_history(4127, 256);
+        assert_eq!(s.base, 3871);
+        s.pending.resize((256 + 6) * T, 1.);
+        assert_eq!(s.committed(4127), 256);
+        s.finish_context(4127);
+        s.pending.resize(B * T, 2.);
+        assert_eq!(s.committed(4130), 3);
+        assert_eq!(s.base, 4127);
+        assert_eq!(State::with_history(12, 256).base, 0);
+    }
+
+    #[test]
+    #[ignore = "needs pinned DFlash2 weights"]
+    fn profile_dflash_initial_history() {
+        let w = Weights::load(std::env::var_os("QROX_DFLASH").unwrap()).unwrap();
+        for pos in [956usize, 4127] {
+            let n = pos.min(W - 1);
+            let input: Vec<_> = (0..n * T)
+                .map(|i| ((i * 17 % 997) as f32 - 498.) / 300.)
+                .collect();
+            let mut times = [vec![], vec![]];
+            let mut reference = None;
+            for round in 0..16 {
+                let mode = [0, 1, 1, 0][round % 4];
+                let mut state = State::with_history(pos, [W - 1, 256][mode]);
+                let len = pos - state.base;
+                state.pending.extend_from_slice(&input[(n - len) * T..]);
+                let start = Instant::now();
+                state.context_groups(&w, pos, true, false);
+                times[mode].push(start.elapsed().as_secs_f64() * 1000.);
+                let prev = reference.get_or_insert_with(|| state.kv.clone());
+                for (layer, old) in state.kv.iter().zip(prev.iter()) {
+                    assert_eq!(layer.len(), len);
+                    for ((k, v), (pk, pv)) in layer.iter().zip(&old[n - len..]) {
+                        assert!(k
+                            .iter()
+                            .chain(v)
+                            .zip(pk.iter().chain(pv))
+                            .all(|(a, b)| a.to_bits() == b.to_bits()));
+                    }
+                }
+            }
+            println!(
+                "pos={pos} median_ms={:?}",
+                times.map(|mut t| {
+                    t.sort_by(f64::total_cmp);
+                    (t[3] + t[4]) / 2.
+                })
+            );
+        }
+    }
+
     #[test]
     #[ignore = "needs pinned DFlash2 weights"]
     fn profile_dflash_context() {
