@@ -548,6 +548,7 @@ pub fn run(
         target_feature = "avx2"
     )))]
     let fixed_default = "0";
+    let iq4_two_flags = flags("QROX_IQ4_TWO", "0")?;
     let iq4_blocks4_flags = flags("QROX_IQ4_BLOCKS4", "0")?;
     let iq4_fold_flags = flags("QROX_IQ4_FOLD", fixed_default)?;
     let q6_default = q6_default(fixed_default == "1", |name| {
@@ -881,7 +882,8 @@ pub fn run(
         let iq4_planes = planes[round % planes.len()] && qrox::iq4::HAS_PLANES;
         let iq4_blocks4 = iq4_planes && iq4_blocks4_flags[round % iq4_blocks4_flags.len()];
         let iq4_fold = iq4_planes && iq4_fold_flags[round % iq4_fold_flags.len()];
-        println!("iq4_planes={iq4_planes} iq4_fold={iq4_fold} iq4_blocks4={iq4_blocks4}");
+        let iq4_two = iq4_planes && iq4_fold && iq4_two_flags[round % iq4_two_flags.len()];
+        println!("iq4_planes={iq4_planes} iq4_fold={iq4_fold} iq4_blocks4={iq4_blocks4} iq4_two={iq4_two}");
         let iq4 = iq4_planes || share_iq4[round % share_iq4.len()];
         println!("share_iq4={iq4}");
         let lanes = lanes16[round % lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
@@ -926,6 +928,7 @@ pub fn run(
             crate::moe::Q6_CENTERED.set(q6_centered);
             crate::moe::IQ4_PLANES.set(iq4_planes);
             crate::moe::IQ4_FOLD.set(iq4_fold);
+            crate::moe::IQ4_TWO.set(iq4_two);
             crate::moe::IQ4_BLOCKS4.set(iq4_blocks4);
             crate::moe::SHARE_IQ4.set(iq4);
             crate::linear::MIX_STREAMS.set(mix_streams);

@@ -377,6 +377,7 @@ thread_local! {
     pub(super) static Q6_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_CENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static IQ4_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static IQ4_TWO: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -577,7 +578,13 @@ impl Matrix {
                     let q = x[offset..].first_chunk::<$c>().unwrap();
                     let dst = out[offset..].first_chunk_mut::<$c>().unwrap();
                     assert!(if self.0 == 23 && IQ4_PLANES.get() && matches!(K, 2 | 8) {
-                        if IQ4_FOLD.get() {
+                        if IQ4_TWO.get() {
+                            qrox::iq4::matvec_two_blocks(
+                                weights,
+                                q,
+                                dst.each_mut().map(|r| r.as_mut_slice()),
+                            )
+                        } else if IQ4_FOLD.get() {
                             qrox::iq4::matvec_planes_reduce::<K, $c, true>(
                                 weights,
                                 q,
@@ -2608,7 +2615,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let modes = if two {
         3
     } else if iqfold && B > 1 {
-        3
+        4
     } else if iqfold || pack {
         2
     } else if kind == 14 && q6::HAS_CENTERED {
@@ -2655,7 +2662,8 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     IQ4_PLANES.set(true);
                     Q45_FOLD.set(true);
                     IQ4_FOLD.set(mode != 0);
-                    IQ4_BLOCKS4.set(mode == modes - 1);
+                    IQ4_BLOCKS4.set(mode >= if B == 1 { 1 } else { 2 });
+                    IQ4_TWO.set(mode == 3);
                     return;
                 }
                 if pack {
@@ -2711,7 +2719,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         }
     }
     for mode in 0..modes {
-        if (iqfold && mode == modes - 1)
+        if (iqfold && mode >= if B == 1 { 1 } else { 2 })
             || (mode == 3 && matches!(kind, 12 | 13))
             || (mode == 2 && matches!(kind, 12..=14))
             || (kind == 14 && matches!(mode, 4 | 6 | 7))

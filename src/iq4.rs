@@ -417,6 +417,29 @@ pub fn matvec_planes_reduce<const K: usize, const N: usize, const FOLD: bool>(
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
+    planes_impl::<K, N, FOLD, 0>(w, x, y)
+}
+
+pub fn matvec_two_blocks<const K: usize, const N: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
+    match N {
+        2 => planes_impl::<K, N, true, 4>(w, x, y),
+        3 => planes_impl::<K, N, true, 6>(w, x, y),
+        5 => planes_impl::<K, N, true, 10>(w, x, y),
+        6 => planes_impl::<K, N, true, 12>(w, x, y),
+        _ => matvec_planes_reduce::<K, N, true>(w, x, y),
+    }
+}
+
+fn planes_impl<const K: usize, const N: usize, const FOLD: bool, const M: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
+    assert!(M == 0 || M == 2 * N);
     if !(1..=6).contains(&N)
         || !matches!(K, 2 | 8)
         || y.iter().any(|row| row.len() != y[0].len())
@@ -474,6 +497,28 @@ pub fn matvec_planes_reduce<const K: usize, const N: usize, const FOLD: bool>(
         };
         for (j, row) in w.chunks_exact(K * 136).enumerate() {
             let mut acc = [0f32; N];
+            // Combine integer reductions only. Each block retains its
+            // own scale and contributes to the float sum in GGUF order.
+            #[cfg(target_feature = "avx2")]
+            if M != 0 {
+                for (j, pair) in row.as_chunks::<272>().0.iter().enumerate() {
+                    let blocks = pair.as_chunks::<136>().0;
+                    let parts = [partials(2 * j, &blocks[0]), partials(2 * j + 1, &blocks[1])];
+                    let dots = crate::q45::fold_columns(core::array::from_fn::<_, M, _>(|i| {
+                        parts[i / N][i % N]
+                    }));
+                    for b in 0..2 {
+                        let d = crate::q45::half([blocks[b][0], blocks[b][1]]);
+                        for i in 0..N {
+                            acc[i] += d * x[i][2 * j + b].d * dots[b * N + i] as f32;
+                        }
+                    }
+                }
+                for i in 0..N {
+                    y[i][j] = acc[i];
+                }
+                continue;
+            }
             // Singleton experts have no other columns to fold. Reduce four
             // independent blocks together, keeping the float additions in order.
             #[cfg(target_feature = "avx2")]
@@ -528,7 +573,7 @@ pub fn matvec_planes_reduce<const K: usize, const N: usize, const FOLD: bool>(
 
 #[test]
 fn folded_planes_preserve_scores() {
-    fn check<const N: usize>() {
+    fn check<const N: usize, const K: usize>() {
         let mut w = [0u8; 136 * 8 * 7];
         for (i, b) in w.chunks_exact_mut(136).enumerate() {
             for (j, t) in b.iter_mut().enumerate() {
@@ -536,7 +581,8 @@ fn folded_planes_preserve_scores() {
             }
             b[1] = 0x34 + (i % 8) as u8;
         }
-        let x: [[Input; 8]; N] = core::array::from_fn(|i| {
+        let w = &w[..136 * K * 7];
+        let x: [[Input; K]; N] = core::array::from_fn(|i| {
             core::array::from_fn(|k| {
                 Input::new(
                     (k + 1) as f32 / 13.,
@@ -549,21 +595,39 @@ fn folded_planes_preserve_scores() {
             })
         });
         let mut got = [[0.; 7]; N];
-        assert!(matvec_planes_reduce::<8, N, true>(
-            &w,
+        assert!(matvec_planes_reduce::<K, N, true>(
+            w,
             &x,
             got.each_mut().map(|r| r.as_mut_slice())
         ));
+        let mut paired = [[0.; 7]; N];
+        assert!(matvec_two_blocks(
+            w,
+            &x,
+            paired.each_mut().map(|r| r.as_mut_slice())
+        ));
+        assert!(!matvec_two_blocks(
+            &w[1..],
+            &x,
+            paired.each_mut().map(|r| r.as_mut_slice())
+        ));
         for (i, row) in x.iter().enumerate() {
             let mut reference = [0.; 7];
-            assert!(matvec(&w, row, &mut reference));
+            assert!(matvec(w, row, &mut reference));
+            assert_eq!(reference.map(f32::to_bits), paired[i].map(f32::to_bits));
             assert_eq!(reference.map(f32::to_bits), got[i].map(f32::to_bits));
         }
     }
-    check::<1>();
-    check::<2>();
-    check::<3>();
-    check::<4>();
-    check::<5>();
-    check::<6>();
+    check::<1, 8>();
+    check::<1, 2>();
+    check::<2, 8>();
+    check::<2, 2>();
+    check::<3, 8>();
+    check::<3, 2>();
+    check::<4, 8>();
+    check::<4, 2>();
+    check::<5, 8>();
+    check::<5, 2>();
+    check::<6, 8>();
+    check::<6, 2>();
 }
