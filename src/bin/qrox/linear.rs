@@ -5,6 +5,9 @@ use super::{
     moe,
     shared::quant,
 };
+#[cfg(feature = "runtime")]
+use crate::parallel::{matvec, matvec6};
+#[cfg(not(feature = "runtime"))]
 use qrox::q8::{matvec, matvec6};
 use std::{
     io::{self, Read, Seek},
@@ -159,6 +162,15 @@ impl<A: Attention> Linear<A> {
             a[i].combine(&mut res[i], &y[i]);
         }
         let f = self.ffn_mix.mix(res);
+        #[cfg(feature = "runtime")]
+        if crate::parallel::active() {
+            use rayon::prelude::*;
+            let ffn = &self.ffn;
+            res.par_iter_mut()
+                .zip(f.par_iter())
+                .for_each(|(dst, b)| b.combine(dst, &ffn.step(&b.input)));
+            return;
+        }
         for i in 0..6 {
             f[i].combine(&mut res[i], &self.ffn.step(&f[i].input));
         }
@@ -353,30 +365,7 @@ pub fn forward(
             profile_inputs::<gdn::Layer>(r, &idx, layer, &mut xs)?
         }
     }
-    let (_, raw) = idx.load(r, "output_hc_norm.weight", None, [8192, 1, 1, 1])?;
-    let head = Mix {
-        norm: raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(f32::from_le_bytes)
-            .collect(),
-        down: idx.q8(r, "output_hc_down.weight")?,
-        up: idx.q8(r, "output_hc_up.weight")?,
-    };
-    let out = idx.q8(r, "output.weight")?;
-    if (
-        head.down.width,
-        head.down.rows,
-        head.up.width,
-        head.up.rows,
-        out.width,
-        out.rows,
-    ) != (8192, 256, 256, 8192, 2048, 248320)
-    {
-        return Err(invalid());
-    }
+    let (head, out) = load_head(&idx, r)?;
     let x: &[Residual; 6] = xs.last().unwrap().as_slice().try_into().unwrap();
     let start = Instant::now();
     let batch = head.mix(x);
@@ -415,3 +404,36 @@ pub fn forward(
     );
     Ok(())
 }
+
+fn load_head(idx: &Index, r: &mut (impl Read + Seek)) -> io::Result<(Mix, Matrix)> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    let (_, raw) = idx.load(r, "output_hc_norm.weight", None, [8192, 1, 1, 1])?;
+    let head = Mix {
+        norm: raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect(),
+        down: idx.q8(r, "output_hc_down.weight")?,
+        up: idx.q8(r, "output_hc_up.weight")?,
+    };
+    let out = idx.q8(r, "output.weight")?;
+    if (
+        head.down.width,
+        head.down.rows,
+        head.up.width,
+        head.up.rows,
+        out.width,
+        out.rows,
+    ) != (8192, 256, 256, 8192, 2048, 248320)
+    {
+        return Err(invalid());
+    }
+    Ok((head, out))
+}
+
+#[cfg(feature = "runtime")]
+#[path = "generate.rs"]
+pub mod generate;

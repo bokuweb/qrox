@@ -35,3 +35,32 @@ fn forward6_matches_greedy_ids() {
         [(0, 18), (1, 380), (2, 17), (3, 12333), (4, 17), (5, 20)]
     );
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires both Qwen4 UD-Q4_K_M shards, set QROX_FIRST_SHARD"]
+fn generation_preserves_rust_sequences_across_workers() {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_qrox"))
+        .arg(std::env::var_os("QROX_FIRST_SHARD").expect("set QROX_FIRST_SHARD"))
+        .args(["--generate6", "profiles/m1-qwen4/forward6.ids"])
+        .env("QROX_PREDICT", "8")
+        .env("QROX_THREADS", "1,4")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let log = String::from_utf8(run.stdout).unwrap();
+    let results: Vec<_> = log.lines().filter(|s| s.starts_with("seq=")).collect();
+    let expected = [
+        "seq=0 ids=[18, 19, 20, 21, 22, 23, 24, 15]",
+        "seq=1 ids=[380, 443, 496, 387, 1167, 423, 326, 345]",
+        "seq=2 ids=[17, 16, 9616, 95840, 7313, 198, 96517, 4960]",
+        "seq=3 ids=[12333, 198, 8442, 8932, 498, 16, 14, 18]",
+        "seq=4 ids=[17, 18, 19, 20, 21, 22, 23, 24]",
+        "seq=5 ids=[20, 2, 198, 48, 25, 17, 10, 18]",
+    ];
+    assert_eq!(results, expected.repeat(2));
+}

@@ -53,7 +53,7 @@ fn route(w: &[f32], x: &[f32; 2048]) -> [(usize, f32); 8] {
         (i, partial.iter().sum())
     }))
 }
-struct Matrix(u32, Vec<u8>);
+struct Matrix(u32, super::gguf::ExpertData);
 impl Matrix {
     fn apply(&self, x: &[Input], y: &mut [f32]) {
         assert!(match self.0 {
@@ -143,10 +143,10 @@ fn load_expert(
     id: usize,
 ) -> io::Result<[Matrix; 3]> {
     let mut read = |part: &str, cols, rows| {
-        idx.load(
+        idx.expert_data(
             r,
             &format!("blk.{layer}.ffn_{part}_exps.weight"),
-            Some(id as u64),
+            id as u64,
             [cols, rows, 256, 1],
         )
         .map(|(k, w)| Matrix(k, w))
@@ -176,6 +176,30 @@ impl Layer {
         let input = x.as_chunks::<256>().0;
         let q = std::array::from_fn(|i| quant(&input[i]));
         let mut out = [0.; 2048];
+        #[cfg(feature = "runtime")]
+        if crate::parallel::active() {
+            use rayon::prelude::*;
+            let top = route(&self.router, x);
+            let mut outputs = vec![[0.; 2048]; 8];
+            outputs
+                .par_iter_mut()
+                .zip(top.par_iter())
+                .for_each(|(dst, &(id, _))| {
+                    run(
+                        &q,
+                        std::slice::from_ref(&self.experts[id]),
+                        std::slice::from_mut(dst),
+                    )
+                });
+            // Reduce in router order to preserve floating-point results.
+            for (y, (_, p)) in outputs.iter().zip(top) {
+                for (v, t) in out.iter_mut().zip(y) {
+                    *v += t * p
+                }
+            }
+            self.shared.add(x, &mut out);
+            return out;
+        }
         let mut y = [[0.; 2048]; 1];
         for (id, p) in route(&self.router, x) {
             run(&q, std::slice::from_ref(&self.experts[id]), &mut y);

@@ -3,6 +3,9 @@ use super::{
     gguf::{Index, Matrix},
     shared::quant,
 };
+#[cfg(feature = "runtime")]
+use crate::parallel::{matvec, matvec6};
+#[cfg(not(feature = "runtime"))]
 use qrox::q8::{matvec, matvec6};
 use std::{
     hint::black_box,
@@ -275,8 +278,7 @@ impl Layer {
         let mut qkvzs = vec![[0.; 6]; 12288];
         assert!(matvec6(&self.ba.blocks, &blocks, &mut bas));
         assert!(matvec6(&self.qkvz.blocks, &blocks, &mut qkvzs));
-        let mut packed = Vec::with_capacity(6 * V / 32);
-        for (i, cache) in caches.iter_mut().enumerate() {
+        let project = |(i, cache): (usize, &mut Cache)| {
             let inp = self.convolve(
                 &mut cache.history,
                 bas.map(|row| row[i]),
@@ -284,10 +286,20 @@ impl Layer {
             );
             let mut y = cache.state.step::<true>(&inp);
             self.gate(&inp, &mut y);
-            packed.extend(y.as_chunks::<32>().0.iter().map(quant));
-        }
+            let chunks = y.as_chunks::<32>().0;
+            std::array::from_fn::<_, { V / 32 }, _>(|j| quant(&chunks[j]))
+        };
+        #[cfg(feature = "runtime")]
+        let packed: Vec<_> = if crate::parallel::active() {
+            use rayon::prelude::*;
+            caches.par_iter_mut().enumerate().map(project).collect()
+        } else {
+            caches.iter_mut().enumerate().map(project).collect()
+        };
+        #[cfg(not(feature = "runtime"))]
+        let packed: Vec<_> = caches.iter_mut().enumerate().map(project).collect();
         let mut out = [[0.; 6]; 2048];
-        assert!(matvec6(&self.out.blocks, &packed, &mut out));
+        assert!(matvec6(&self.out.blocks, packed.as_flattened(), &mut out));
         std::array::from_fn(|i| std::array::from_fn(|j| out[j][i]))
     }
 }

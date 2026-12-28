@@ -64,7 +64,24 @@ struct Tensor {
     dims: [u64; 4],
     offset: u64,
 }
+pub enum ExpertData {
+    Owned(Vec<u8>),
+    #[cfg(feature = "runtime")]
+    Mapped(std::sync::Arc<memmap2::Mmap>, std::ops::Range<usize>),
+}
+impl std::ops::Deref for ExpertData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(x) => x,
+            #[cfg(feature = "runtime")]
+            Self::Mapped(map, range) => &map[range.clone()],
+        }
+    }
+}
 pub struct Index {
+    #[cfg(feature = "runtime")]
+    pub expert_map: Option<std::sync::Arc<memmap2::Mmap>>,
     base: u64,
     tensors: std::collections::HashMap<String, Tensor>,
 }
@@ -126,6 +143,8 @@ impl Index {
                 .checked_next_multiple_of(alignment)
                 .ok_or_else(invalid)?,
             tensors: map,
+            #[cfg(feature = "runtime")]
+            expert_map: None,
         })
     }
     fn region(
@@ -183,6 +202,30 @@ impl Index {
         ))
     }
 
+    pub fn expert_data(
+        &self,
+        r: &mut (impl Read + Seek),
+        name: &str,
+        id: u64,
+        shape: [u64; 4],
+    ) -> io::Result<(u32, ExpertData)> {
+        #[cfg(feature = "runtime")]
+        if let Some(map) = &self.expert_map {
+            let t = self.tensors.get(name).ok_or(io::ErrorKind::NotFound)?;
+            if t.dims != shape || !matches!(t.kind, 12..=14 | 23) {
+                return Err(invalid());
+            }
+            let (_, _, len) = self.region(r, name, Some(id), t.kind)?;
+            let start = usize::try_from(r.stream_position()?).map_err(|_| invalid())?;
+            let end = start
+                .checked_add(len)
+                .filter(|&end| end <= map.len())
+                .ok_or_else(invalid)?;
+            return Ok((t.kind, ExpertData::Mapped(map.clone(), start..end)));
+        }
+        self.load(r, name, Some(id), shape)
+            .map(|(k, w)| (k, ExpertData::Owned(w)))
+    }
     pub fn bf16(
         &self,
         r: &mut (impl Read + Seek),

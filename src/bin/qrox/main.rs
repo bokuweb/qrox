@@ -3,6 +3,8 @@ mod gdn;
 mod gguf;
 mod linear;
 mod moe;
+#[cfg(feature = "runtime")]
+mod parallel;
 mod ple;
 mod qsa;
 mod shared;
@@ -14,10 +16,10 @@ fn main() -> std::io::Result<()> {
     let (Some(file), Some(name), expert, None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
-        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn | --gdn | --gdn6 | --linear6 | --qsa6 | --block6 | --qsa-long) (LAYER | all) or qrox SHARD.gguf --stack6 or qrox SHARD.gguf --forward6 IDS_FILE");
+        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn | --gdn | --gdn6 | --linear6 | --qsa6 | --block6 | --qsa-long) (LAYER | all) or qrox SHARD.gguf --stack6 or qrox SHARD.gguf (--forward6 | --generate | --generate6) IDS_FILE");
         std::process::exit(2);
     };
-    if name == "--forward6" {
+    if matches!(name.as_str(), "--forward6" | "--generate" | "--generate6") {
         let ids = std::fs::read_to_string(expert.ok_or(std::io::ErrorKind::InvalidInput)?)?;
         let second = file
             .strip_suffix("00001-of-00002.gguf")
@@ -26,6 +28,12 @@ fn main() -> std::io::Result<()> {
             + "00002-of-00002.gguf";
         let mut r = BufReader::new(File::open(file)?);
         let mut table = BufReader::new(File::open(second)?);
+        if name != "--forward6" {
+            #[cfg(feature = "runtime")]
+            return linear::generate::run(&mut r, &mut table, &ids, name == "--generate6");
+            #[cfg(not(feature = "runtime"))]
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
         return linear::forward(&mut r, &mut table, &ids);
     }
     if name == "--stack6" && expert.is_none() {

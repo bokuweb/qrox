@@ -6,3 +6,11 @@ autobenches = false
 
 [profile.release]
 panic = "abort"
+
+[features]
+default = ["runtime"]
+runtime = ["dep:memmap2", "dep:rayon"]
+
+[dependencies]
+memmap2 = { version = "0.9", optional = true }
+rayon = { version = "1.11", optional = true }

@@ -1,0 +1,253 @@
+//! CPU greedy decoder. Weights are retained while caches are private to each sequence.
+use super::*;
+use crate::{gguf::Ngrams, ple, qsa};
+use std::{fs::File, io::BufReader, time::Duration};
+
+enum Block {
+    Gdn(Linear<gdn::Layer>),
+    Qsa(Linear<qsa::Layer>),
+}
+struct Model {
+    layers: Vec<Block>,
+    ple: ple::Layer,
+    cfg: Ngrams,
+    idx: Index,
+    tab: Index,
+    head: Mix,
+    out: Matrix,
+}
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidInput.into()
+}
+fn tokens(ids: &str, n: usize) -> io::Result<Vec<Vec<u64>>> {
+    let rows = ids
+        .lines()
+        .map(|s| {
+            s.split_whitespace()
+                .map(|v| v.parse::<u64>().map_err(|_| invalid()))
+                .collect::<io::Result<Vec<_>>>()
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if rows.len() != n
+        || rows
+            .iter()
+            .any(|r| r.is_empty() || r.len() != rows[0].len() || r.iter().any(|&v| v >= 248320))
+    {
+        return Err(invalid());
+    }
+    Ok(rows)
+}
+pub fn run(
+    r: &mut BufReader<File>,
+    table: &mut BufReader<File>,
+    ids: &str,
+    six: bool,
+) -> io::Result<()> {
+    let ids = tokens(ids, if six { 6 } else { 1 })?;
+    let count = std::env::var("QROX_PREDICT")
+        .unwrap_or_else(|_| "8".into())
+        .parse::<usize>()
+        .map_err(|_| invalid())?;
+    if count == 0 || count.saturating_add(ids[0].len()) > 32768 {
+        return Err(invalid());
+    }
+    let threads = std::env::var("QROX_THREADS")
+        .unwrap_or_else(|_| "1".into())
+        .split(',')
+        .map(|s| {
+            s.parse::<usize>()
+                .ok()
+                .filter(|x| (1..=256).contains(x))
+                .ok_or_else(invalid)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let start = Instant::now();
+    let mut idx = Index::scan(r)?;
+    // SAFETY: the model file must remain immutable for the lifetime of this command.
+    idx.expert_map = Some(std::sync::Arc::new(unsafe {
+        memmap2::Mmap::map(r.get_ref())?
+    }));
+    let cfg = Ngrams::load(r)?;
+    let tab = Index::scan(table)?;
+    let mut layers = Vec::new();
+    for i in 0..40 {
+        layers.push(if i % 4 == 3 {
+            Block::Qsa(Linear::load(r, &idx, i)?)
+        } else {
+            Block::Gdn(Linear::load(r, &idx, i)?)
+        });
+    }
+    let ple = ple::Layer::load(&idx, r)?;
+    let (head, out) = load_head(&idx, r)?;
+    let model = Model {
+        layers,
+        ple,
+        cfg,
+        idx,
+        tab,
+        head,
+        out,
+    };
+    println!("load_ms={:.2}", start.elapsed().as_secs_f64() * 1e3);
+    let mut reference = None;
+    for t in threads {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(t)
+            .stack_size(8 << 20)
+            .build()
+            .map_err(io::Error::other)?;
+        let outputs = pool.install(|| {
+            if six {
+                model.decode::<6>(r, table, &ids, count)
+            } else {
+                model.decode::<1>(r, table, &ids, count)
+            }
+        })?;
+        if let Some(old) = &reference {
+            assert_eq!(old, &outputs, "greedy outputs changed across thread counts")
+        } else {
+            reference = Some(outputs);
+        }
+    }
+    Ok(())
+}
+fn block<A: Attention, const N: usize>(
+    m: &Linear<A>,
+    cache: &mut [A::Cache; N],
+    x: &mut [Residual; N],
+) {
+    if N == 1 {
+        m.step(&mut cache[0], &mut x[0])
+    } else {
+        m.step6(
+            cache.as_mut_slice().try_into().unwrap(),
+            x.as_mut_slice().try_into().unwrap(),
+        )
+    }
+}
+impl Model {
+    fn decode<const N: usize>(
+        &self,
+        r: &mut BufReader<File>,
+        table: &mut BufReader<File>,
+        ids: &[Vec<u64>],
+        count: usize,
+    ) -> io::Result<Vec<Vec<u64>>> {
+        let mut gdn: Vec<[gdn::Cache; N]> = (0..30)
+            .map(|_| std::array::from_fn(|_| Default::default()))
+            .collect();
+        let mut qsa: Vec<[qsa::Cache; N]> = (0..10)
+            .map(|_| std::array::from_fn(|_| Default::default()))
+            .collect();
+        let mut states: [ple::State; 6] = Default::default();
+        let mut seq = ids.to_vec();
+        let prompt = ids[0].len();
+        let start = Instant::now();
+        let mut elapsed = Duration::ZERO;
+        let mut times = [Duration::ZERO; 4];
+        // Keep a bounded tile of prompt states. Visit each layer in sequence
+        // order so recurrent state and KV positions match incremental decoding.
+        let mut pos = 0;
+        while pos < prompt + count - 1 {
+            let end = if pos < prompt {
+                (pos + 32).min(prompt)
+            } else {
+                pos + 1
+            };
+            let timer = Instant::now();
+            let mut tile = Vec::with_capacity(end - pos);
+            for t in pos..end {
+                let mut x = [[[0.; 2048]; 4]; N];
+                let mut emb = [[0.; 2048]; N];
+                for i in 0..N {
+                    x[i] = [self.idx.token(r, seq[i][t])?; 4];
+                    emb[i] = ple::gather(&self.cfg, &self.tab, table, &seq[i][..=t])?;
+                }
+                tile.push((x, emb));
+            }
+            times[0] += timer.elapsed();
+            for (l, m) in self.layers.iter().enumerate() {
+                if l == 1 {
+                    let timer = Instant::now();
+                    for (x, emb) in &mut tile {
+                        if N == 1 {
+                            self.ple.step(&mut states[0], &mut x[0], &emb[0])
+                        } else {
+                            self.ple
+                                .step6(&mut states, x, emb.as_slice().try_into().unwrap())
+                        }
+                    }
+                    times[0] += timer.elapsed();
+                }
+                let timer = Instant::now();
+                match m {
+                    Block::Gdn(b) => {
+                        for (x, _) in &mut tile {
+                            block(b, &mut gdn[l - l / 4], x);
+                        }
+                        times[1] += timer.elapsed();
+                    }
+                    Block::Qsa(b) => {
+                        for (x, _) in &mut tile {
+                            block(b, &mut qsa[l / 4], x);
+                        }
+                        times[2] += timer.elapsed();
+                    }
+                }
+            }
+            pos = end;
+            if pos < prompt {
+                continue;
+            }
+            let (x, _) = tile.last().unwrap();
+            let timer = Instant::now();
+            let mixed = self.head.mix(x);
+            let flat = mixed.iter().flat_map(|b| b.input).collect::<Vec<_>>();
+            let logits = multiply::<N>(&self.out, &flat);
+            let mut best = [f32::NEG_INFINITY; N];
+            let mut next = [0; N];
+            for (id, row) in logits.iter().enumerate() {
+                for i in 0..N {
+                    if !row[i].is_finite() {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    if row[i] > best[i] {
+                        best[i] = row[i];
+                        next[i] = id as u64;
+                    }
+                }
+            }
+            for i in 0..N {
+                seq[i].push(next[i]);
+            }
+            times[3] += timer.elapsed();
+            if pos == prompt {
+                elapsed = start.elapsed();
+                times.fill(Duration::ZERO);
+            }
+        }
+        let total = start.elapsed();
+        let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        let [input, gdn, qsa, head] = times.map(ms);
+        let decode = total - elapsed;
+        let rate = if count > 1 {
+            (count - 1) as f64 / decode.as_secs_f64()
+        } else {
+            0.
+        };
+        println!("threads={} batch={N} prompt={prompt} predicted={count} first_ms={:.2} decode_ms={:.2} total_ms={:.2} per_seq_tps={rate:.3} aggregate_tps={:.3} input_ms={input:.2} gdn_ms={gdn:.2} qsa_ms={qsa:.2} head_ms={head:.2}",rayon::current_num_threads(),ms(elapsed),ms(decode),ms(total),rate*N as f64);
+        for (i, s) in seq.iter_mut().enumerate() {
+            s.drain(..prompt);
+            println!("seq={i} ids={s:?}");
+        }
+        Ok(seq)
+    }
+}
+#[test]
+fn validates_ids() {
+    assert!(tokens("0 248319", 1).is_ok());
+    for s in ["", "\n", "-1", "248320", "3\n5"] {
+        assert!(tokens(s, 1).is_err())
+    }
+    assert!(tokens("1 2\n3", 2).is_err());
+}
