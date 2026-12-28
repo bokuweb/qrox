@@ -225,7 +225,9 @@ pub fn run(
     let stripe_flags = flags("QROX_GDN_STRIPE", "0")?;
     let temporal_flags = flags("QROX_GDN_TEMPORAL", "0")?;
     let keep_flags = flags("QROX_GDN_KEEP6", "0")?;
-    if keep_flags.contains(&true) && !cfg!(all(target_arch = "x86_64", target_feature = "avx512f"))
+    let prefetch6_flags = flags("QROX_GDN_PREFETCH6", "0")?;
+    if (prefetch6_flags.contains(&true) || keep_flags.contains(&true))
+        && !cfg!(all(target_arch = "x86_64", target_feature = "avx512f"))
     {
         return Err(invalid());
     }
@@ -383,8 +385,9 @@ pub fn run(
         println!("prefetch_experts={prefetch}");
         let grouped = options[round % options.len()];
         let fused = fusion[round % fusion.len()];
-        let keep = keep_flags[round % keep_flags.len()];
-        println!("gdn_keep6={keep}");
+        let prefetch6 = prefetch6_flags[round % prefetch6_flags.len()];
+        let keep = prefetch6 || keep_flags[round % keep_flags.len()];
+        println!("gdn_keep6={keep} gdn_prefetch6={prefetch6}");
         let stripe = keep || stripe_flags[round % stripe_flags.len()];
         println!("gdn_stripe={stripe}");
         let temporal = stripe || temporal_flags[round % temporal_flags.len()];
@@ -530,6 +533,7 @@ pub fn run(
             crate::shared::Q8_EVEN.set(even);
             crate::moe::FIXED_K.set([fixed.0, fixed.1]);
             gdn::KEEP_SIX.set(keep);
+            gdn::PREFETCH_SIX.set(prefetch6);
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);
             crate::parallel::PACK_SINGLE.set(pack_single);

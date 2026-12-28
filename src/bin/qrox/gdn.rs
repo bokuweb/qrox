@@ -294,6 +294,7 @@ fn fused(row: &mut [f32; D], q: &[f32; D], k: &[f32; D], decay: f32, val: f32, b
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub static PREFETCH_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static KEEP_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REG_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PAIR_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -340,14 +341,21 @@ fn keep_six(inputs: &[Input; 6], head: usize, rows: &mut [f32], y: &mut [[f32; D
     // SAFETY: AVX-512F is a compile-time requirement. Each load/store is
     // a 16-float segment of a checked 128-float row, query or key.
     unsafe {
-        for (j, pair) in rows
-            .as_chunks_mut::<D>()
-            .0
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
+        let prefetch = PREFETCH_SIX.get();
+        let pairs = rows.as_chunks_mut::<D>().0.as_chunks_mut::<2>().0;
+        for j in 0..pairs.len() {
+            // A pair takes six serial updates. Request the 16 cache lines
+            // of a later pair while the current pair is in registers.
+            if prefetch {
+                if let Some(next) = pairs.get(j + 2) {
+                    for row in next {
+                        for i in 0..8 {
+                            _mm_prefetch::<_MM_HINT_T0>(row.as_ptr().add(16 * i).cast());
+                        }
+                    }
+                }
+            }
+            let pair = &mut pairs[j];
             let mut live: [[__m512; 8]; 2] = std::array::from_fn(|r| {
                 std::array::from_fn(|i| _mm512_loadu_ps(pair[r].as_ptr().add(16 * i)))
             });
@@ -1203,13 +1211,16 @@ fn fused_convolution_and_packing_match_each_step() {
         .num_threads(3)
         .build()
         .unwrap();
-    // Three tiles exercise both the cold start and history carried over a boundary.
-    for tile in 0..3 {
+    // Four tiles exercise both the cold start and history carried over a boundary.
+    for tile in 0..4 {
         let bas = std::array::from_fn(|i| std::array::from_fn(|t| sample(tile * 6 + t)[i]));
         let rows: Vec<_> = (0..36).flat_map(|j| sample(36 * tile + j)).collect();
         let before = serial.clone();
         let projected: Vec<[f32; 6]> = rows.as_chunks::<6>().0.to_vec();
-        pool.broadcast(|_| KEEP_SIX.set(tile == 2));
+        pool.broadcast(|_| {
+            KEEP_SIX.set(tile >= 2);
+            PREFETCH_SIX.set(tile == 3);
+        });
         let packed = pool.install(|| {
             let inputs = layer.temporal_inputs(&mut fused.history, &bas, &projected);
             layer.temporal_heads(&mut fused.state, &inputs, tile != 0)
@@ -1624,7 +1635,7 @@ fn profile_temporal_locality() {
         z: vec![],
     });
     let count = if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
-        4
+        5
     } else {
         3
     };
@@ -1635,7 +1646,10 @@ fn profile_temporal_locality() {
         for round in 0..count * 5 {
             for i in 0..count {
                 let mode = (round + i) % count;
-                pool.broadcast(|_| KEEP_SIX.set(mode == 3));
+                pool.broadcast(|_| {
+                    KEEP_SIX.set(mode >= 3);
+                    PREFETCH_SIX.set(mode == 4);
+                });
                 let elapsed = pool.install(|| {
                     let now = Instant::now();
                     for (l, out) in outputs[mode].chunks_exact_mut(H).enumerate() {
@@ -1697,7 +1711,7 @@ fn profile_temporal_locality() {
             })
             .collect();
         println!(
-            "temporal_mib={} separate_head_stripe_keep_us={med:?}",
+            "temporal_mib={} separate_head_stripe_keep_prefetch_us={med:?}",
             layers * 2
         );
     }
