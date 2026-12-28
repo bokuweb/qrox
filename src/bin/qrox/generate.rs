@@ -168,6 +168,7 @@ struct Execution {
     rate_guard: bool,
     early_rate: bool,
     margin_guard: bool,
+    bridge: bool,
     learned: bool,
     cold_guard: bool,
     draft_tail: bool,
@@ -587,6 +588,7 @@ pub fn run(
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
     let margin_guard = flags("QROX_DRAFT_MARGIN", "0")?;
+    let bridge = flags("QROX_DRAFT_BRIDGE", "0")?;
     let early_rate = flags("QROX_DRAFT_EARLY", "0")?;
     let rate_guard = flags("QROX_DRAFT_RATE", "0")?;
     let adaptive = flags("QROX_DRAFT_ADAPTIVE", "0")?;
@@ -1004,6 +1006,7 @@ pub fn run(
             adaptive,
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             margin_guard: margin_guard[round % margin_guard.len()],
+            bridge: learned && adaptive && bridge[round % bridge.len()],
             early_rate: early_rate[round % early_rate.len()],
             rate_guard: count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
@@ -1049,6 +1052,7 @@ pub fn run(
             execution.ffn36, execution.template_only
         );
         println!("draft_adaptive={}", execution.adaptive);
+        println!("draft_bridge={}", execution.bridge);
         println!("draft_retry={}", execution.retry);
         println!("ffn30={}", execution.wide);
         println!("prefill240={}", execution.prefill240);
@@ -3310,7 +3314,7 @@ impl Model {
                             budget = remaining;
                             tail_available = false;
                         }
-                        // Only chain deterministic candidates. The learned model
+                        // Only deterministic lookups can extend a draft. DFlash
                         // predicts five tokens from committed context, never guesses.
                         let repeated =
                             if N == 1 && execution.adaptive && !learned_batch && window.periodic {
@@ -3333,7 +3337,7 @@ impl Model {
                         let limit = limit.min(window.limit(seq[0].len()));
                         let long = if repeated.is_some() {
                             repeated
-                        } else if learned_batch {
+                        } else if learned_batch && (!execution.bridge || weak_prefix(margins)) {
                             None
                         } else if execution.adaptive && limit >= 12 {
                             let tokens = chain(&seq[0], guesses[0], limit, |row| candidate(row, 0));
@@ -3618,7 +3622,7 @@ impl Model {
                 }
                 times[3] += timer.elapsed();
                 if learned_batch && trace {
-                    println!("draft_keep={} margins={margins:.2?}", keep[0]);
+                    println!("draft_keep={} width={width} margins={margins:.2?}", keep[0]);
                 }
                 // No cache will be read again once every lane is done.
                 let done: [bool; N] = std::array::from_fn(|i| seq[i].len() == ids[i].len() + count);
@@ -3670,7 +3674,7 @@ impl Model {
                             }
                         }
                     });
-                if N == 1 && !learned_batch {
+                if N == 1 && (!learned_batch || width > 6) {
                     window.record_plan(
                         width,
                         keep[0],
@@ -4320,6 +4324,33 @@ fn long_draft_replays_recorded_continuations() {
         let kept = commit_draft::<36>(&mut row, out[start..start + 36].try_into().unwrap());
         assert_eq!(kept, matches + 1, "{case}");
         assert_eq!(row[prompt..], out[..start + kept]);
+    }
+}
+
+#[test]
+fn learned_seed_unlocks_record_copy_and_preserves_rejection_boundaries() {
+    let mut row = tokens(include_str!("../../../profiles/m1-qwen4/parcel.ids"), 1)
+        .unwrap()
+        .remove(0);
+    let gold = tokens(
+        include_str!("../../../profiles/m1-qwen4/replay/parcel.ids"),
+        1,
+    )
+    .unwrap()
+    .remove(0);
+    let prompt = row.len();
+    row.push(gold[0]);
+    let lookup = |r: &[u64]| record_draft(r, prompt, None);
+    assert_eq!(lookup(&row), None);
+    let candidates = chain(&row, gold[1..6].try_into().unwrap(), 36, lookup);
+    assert_eq!(candidates, gold[1..36]);
+    row.extend(candidates);
+    for n in 0..36 {
+        let mut trial = row.clone();
+        let mut verified: [u64; 36] = gold[1..37].try_into().unwrap();
+        verified[n] = 99;
+        assert_eq!(commit_limit(&mut trial, verified, 36), (n + 1, n));
+        assert_eq!(&trial[prompt + 1..], &verified[..=n]);
     }
 }
 
