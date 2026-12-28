@@ -88,7 +88,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 [GGUF 語彙と入力末尾の出力例を使う先読み](profiles/m1-qwen4/rust-fields.md) は `QROX_FIELDS=1` で有効になる。等幅の表が対象で、候補はモデルで検証する。
 
-[記入例から区切りを推定する先読み](profiles/m1-qwen4/blood-example.md) は `QROX_EXAMPLE=1` で有効になる。4〜32トークンの可変長の値を出力形式に合わせて並べ、各候補をモデルで検証する。探索は標準ビルドで Rust、`QROX_BLOOD=1` ビルドで Blood が担当する。
+[記入例から区切りを推定する先読み](profiles/m1-qwen4/blood-example.md) は `QROX_EXAMPLE=1` で有効になる。4〜32トークンの可変長の値を出力形式に合わせて並べ、各候補をモデルで検証する。探索は標準ビルドで Rust、`QROX_BLOOD=1` ビルドで Blood が担当する。 記入例がない場合は `QROX_EXAMPLE_ONLINE=1` で[確定した1件目から書式を推定](profiles/m1-qwen4/online-example.md)できる。
 
 [単独生成の可変幅の先読み](profiles/m1-qwen4/rust-adaptive.md) は `QROX_DRAFT_ADAPTIVE=1` で6〜36位置をまとめて検証する。実重みと短い数字列で検証回数は5回から1回に減ったが、速度向上は安定しなかった。 長い候補を外した後に再び幅を広げるには、キャッシュ再利用と併せて `QROX_DRAFT_RETRY=1` を指定する。 [周期的な変更](profiles/m1-qwen4/rust-adaptive.md#周期的な変更の後で先読みをまとめる) では、書式と直近2回の確定列が一致した範囲をまとめて検証する。
 

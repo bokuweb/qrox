@@ -187,6 +187,7 @@ struct Execution {
     template: bool,
     template_only: bool,
     example: bool,
+    online_example: bool,
     records: bool,
     fields: bool,
     columns: bool,
@@ -608,6 +609,7 @@ pub fn run(
     )?;
     let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
     let columns = flags("QROX_COLUMNS", "0")?;
+    let online_examples = flags("QROX_EXAMPLE_ONLINE", "0")?;
     let examples = flags("QROX_EXAMPLE", "0")?;
     let records = flags("QROX_RECORDS", "0")?;
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
@@ -1024,7 +1026,9 @@ pub fn run(
         let adaptive = !six && adaptive[round % adaptive.len()];
         let draft36 = adaptive || (!six && draft36[round % draft36.len()]);
         let learned = learned[round % learned.len()];
-        let lookup_first = lookup[round % lookup.len()]
+        let online_example = online_examples[round % online_examples.len()];
+        let lookup_first = online_example
+            || lookup[round % lookup.len()]
             || fields[round % fields.len()]
             || template[round % template.len()]
             || columns[round % columns.len()]
@@ -1090,7 +1094,8 @@ pub fn run(
             lookup_first,
             lookup: learned || draft36 || lookup_first,
             columns: columns[round % columns.len()],
-            example: examples[round % examples.len()],
+            online_example,
+            example: online_example || examples[round % examples.len()],
             records: records[round % records.len()],
             template: template[round % template.len()] || only[round % only.len()],
             template_only: only[round % only.len()],
@@ -1982,14 +1987,22 @@ fn example(ids: &[u64]) -> usize {
 use rust_example as example;
 
 fn example_plan(ids: &[u64]) -> Option<Vec<u64>> {
+    example_from_prefix(ids, ids.len())
+}
+
+fn example_from_prefix(ids: &[u64], prompt: usize) -> Option<Vec<u64>> {
     let code = example(ids);
     if code == 0 {
         return None;
     }
     let (i, w, g) = (code / 2048, code / 32 % 64, code % 32);
     let sep = ids[i - 1];
+    let source_end = (ids.len() - g - w).min(prompt);
     let mut out = Vec::new();
-    for row in ids[i + w + 1..ids.len() - g - w].split_inclusive(|&v| v == sep) {
+    for row in ids
+        .get(i + w + 1..source_end)?
+        .split_inclusive(|&v| v == sep)
+    {
         if !(5..=33).contains(&row.len()) || row.last() != Some(&sep) {
             break;
         }
@@ -1999,6 +2012,47 @@ fn example_plan(ids: &[u64]) -> Option<Vec<u64>> {
         out.extend_from_slice(&row[..row.len() - 1]);
     }
     Some(out)
+}
+
+// A verification can commit several tokens at once. Check each new boundary
+// once, even if the first complete wrapper ended in the middle of a batch.
+fn online_plan(row: &[u64], prompt: usize, scanned: &mut usize) -> Option<Vec<u64>> {
+    let end = (row.len() - prompt).min(128);
+    while *scanned < end {
+        *scanned += 1;
+        let stop = prompt + *scanned;
+        if let Some(rest) = example_from_prefix(&row[..stop], prompt) {
+            if rest.len() >= 5 && rest.starts_with(&row[stop..]) {
+                let mut plan = row[prompt..stop].to_vec();
+                plan.extend(rest);
+                return Some(plan);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn online_plan_crosses_verification_boundaries() {
+    let table = [
+        90, 1, 2, 3, 4, 90, 5, 6, 7, 8, 9, 90, 10, 11, 12, 13, 90, 50, 51,
+    ];
+    let prompt = table.len();
+    let out = [
+        1, 2, 3, 4, 52, 50, 51, 5, 6, 7, 8, 9, 52, 50, 51, 10, 11, 12, 13,
+    ];
+    let mut row = table.to_vec();
+    let mut scanned = 0;
+    row.extend_from_slice(&out[..6]);
+    assert!(online_plan(&row, prompt, &mut scanned).is_none());
+    row.extend_from_slice(&out[6..11]);
+    assert_eq!(online_plan(&row, prompt, &mut scanned).unwrap(), out);
+    *row.last_mut().unwrap() = 777;
+    assert!(online_plan(&row, prompt, &mut 0).is_none());
+    assert!(online_plan(&row, 0, &mut 0).is_none());
+    let mut scanned = 0;
+    assert!(online_plan(&[0; 512], 0, &mut scanned).is_none());
+    assert_eq!(scanned, 128);
 }
 
 #[test]
@@ -2032,6 +2086,25 @@ fn replay_example() {
             if case.starts_with("parcel") || case == "variable" {
                 let plan = example_plan(ids).unwrap();
                 assert!(plan.starts_with(&y));
+                // Move the example from the prompt to the committed output,
+                // checking boundaries before and after a six-position step.
+                let prompt = ids.len() - 9;
+                let mut row = ids.clone();
+                row.extend_from_slice(&y[..4]);
+                let mut expected = ids[prompt..].to_vec();
+                expected.extend_from_slice(&plan);
+                for step in [1, 6, 12, 13] {
+                    let mut scanned = 0;
+                    let inferred = (1..=13)
+                        .step_by(step)
+                        .chain([13])
+                        .find_map(|n| online_plan(&row[..prompt + n], prompt, &mut scanned));
+                    assert_eq!(
+                        inferred.as_deref(),
+                        Some(expected.as_slice()),
+                        "{case} {step}"
+                    );
+                }
                 assert_eq!(fields::next(&plan, &[u64::MAX]), None);
                 for j in 0..=y.len() - 5 {
                     assert_eq!(fields::next(&plan, &y[..j]).unwrap(), y[j..j + 5]);
@@ -3341,7 +3414,9 @@ impl Model {
         let indices: [_; N] = std::array::from_fn(|i| {
             (execution.records || execution.columns).then(|| PromptIndex::new(&ids[i]))
         });
-        let examples: [_; N] =
+        let mut scanned = [0; N];
+        let mut discovered = 0;
+        let mut examples: [_; N] =
             std::array::from_fn(|i| execution.example.then(|| example_plan(&ids[i])).flatten());
         let plans: [_; N] = std::array::from_fn(|i| {
             execution
@@ -3505,6 +3580,14 @@ impl Model {
                     }
                 }
                 if pos >= resume && limit >= 6 {
+                    if execution.online_example {
+                        for i in 0..N {
+                            if examples[i].is_none() {
+                                examples[i] = online_plan(&seq[i], ids[i].len(), &mut scanned[i]);
+                                discovered += usize::from(examples[i].is_some());
+                            }
+                        }
+                    }
                     let candidate = |row: &[u64], i: usize| {
                         let input = &ids[i];
                         let waiting = pos < cooldown;
@@ -3606,9 +3689,20 @@ impl Model {
                                 None
                             };
                         let limit = limit.min(window.limit(seq[0].len()));
+                        // A high-confidence copied value does not establish that
+                        // the following input delimiter is also output syntax.
+                        let awaiting_example = execution.online_example
+                            && examples[0].is_none()
+                            && plans[0].is_none()
+                            && scanned[0] < 128
+                            && !execution.records
+                            && !execution.columns
+                            && !execution.template;
                         let long = if repeated.is_some() {
                             repeated
-                        } else if learned_batch && (!execution.bridge || weak_prefix(margins)) {
+                        } else if learned_batch
+                            && (awaiting_example || !execution.bridge || weak_prefix(margins))
+                        {
                             None
                         } else if execution.adaptive && limit >= 12 {
                             let tokens = chain(&seq[0], guesses[0], limit, |row| candidate(row, 0));
@@ -4044,6 +4138,9 @@ impl Model {
                 report_faults("decode");
                 report_usage("decode", &mid, &end, total - elapsed);
             }
+        }
+        if execution.online_example {
+            println!("online_example_plans={discovered}");
         }
         if let Some(d) = draft {
             d.report();
