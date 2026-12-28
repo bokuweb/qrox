@@ -22,7 +22,10 @@ int main(int argc,char **argv) try {
     llama_backend_init();
     auto mp=llama_model_default_params();
     mp.n_gpu_layers=0;
-    mp.use_extra_bufts=false;
+    const char *pack=std::getenv("QROX_FUSED_PACK");
+    mp.use_extra_bufts=pack && std::string(pack)=="1";
+    if(mp.use_extra_bufts && !ggml_cpu_has_avx512_vnni())
+        throw std::runtime_error("packed fused-six requires AVX-512 VNNI");
     auto model=llama_model_load_from_file(argv[1],mp);
     if(!model) throw std::runtime_error("model load failed");
     auto vocab=llama_model_get_vocab(model);

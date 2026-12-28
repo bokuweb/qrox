@@ -971,6 +971,8 @@ private:
                 }();
                 const int window=std::max(1,int((384u<<10)/(6*nb*sizeof(Input))));
                 if(l2 && prefill_dual==4 && blocks>window) {
+                    if(!ith && std::getenv("QROX_TRACE"))
+                        fprintf(stderr,"QROX_Q8_WINDOW %d %d %d %d\n",nb*32,rows,n,window*6);
                     const int pairs=tiles/2;
                     const int end=int(int64_t(tasks)*(ith+1)/nth);
                     for(int task=int(int64_t(tasks)*ith/nth);task<end;) {
