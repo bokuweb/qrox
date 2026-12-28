@@ -406,6 +406,63 @@ pub fn matvec_reduced<
     x: &[[Input; K]; C],
     y: &mut [[f32; R]; C],
 ) -> bool {
+    matvec_bias::<N, K, R, C, FOLD, false>(w, x, y)
+}
+
+// Pair consecutive groups in each SIMD lane, with one lane per position.
+// Each activation is reused across 512 or 2048 output rows.
+fn transpose_sums<const C: usize>(sums: &[[i16; 8]; C]) -> [[i16; 16]; 4] {
+    let mut packed = [[0; 16]; 4];
+    for (c, row) in sums.iter().enumerate() {
+        for j in 0..4 {
+            packed[j][2 * c] = row[2 * j];
+            packed[j][2 * c + 1] = row[2 * j + 1];
+        }
+    }
+    packed
+}
+
+#[inline(always)]
+fn column_bias(sums: &[[i16; 16]; 4], m: &[u8; 8]) -> [i32; 8] {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let mut acc = _mm256_setzero_si256();
+        for j in 0..4 {
+            let pair = m[2 * j] as i32 | ((m[2 * j + 1] as i32) << 16);
+            let x = _mm256_loadu_si256(sums[j].as_ptr().cast());
+            let y = _mm256_set1_epi32(pair);
+            #[cfg(all(target_feature = "avx512vl", target_feature = "avx512vnni"))]
+            {
+                acc = _mm256_dpwssd_epi32(acc, x, y);
+            }
+            #[cfg(not(all(target_feature = "avx512vl", target_feature = "avx512vnni")))]
+            {
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(x, y));
+            }
+        }
+        core::mem::transmute::<_, [i32; 8]>(acc)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    core::array::from_fn(|c| {
+        (0..8)
+            .map(|j| sums[j / 2][2 * c + j % 2] as i32 * m[j] as i32)
+            .sum()
+    })
+}
+
+pub fn matvec_bias<
+    const N: usize,
+    const K: usize,
+    const R: usize,
+    const C: usize,
+    const FOLD: bool,
+    const COLUMNS: bool,
+>(
+    w: &[u8],
+    x: &[[Input; K]; C],
+    y: &mut [[f32; R]; C],
+) -> bool {
     if !matches!(C, 2..=8)
         || !matches!(K, 2 | 8)
         || !matches!(N, 144 | 176)
@@ -418,6 +475,11 @@ pub fn matvec_reduced<
             core::array::from_fn(|j| x[c][k].sums[2 * j].wrapping_add(x[c][k].sums[2 * j + 1]))
         })
     });
+    let packed = if COLUMNS {
+        sums.map(|v| transpose_sums(&v))
+    } else {
+        [[[0; 16]; 4]; K]
+    };
     for (j, row) in w.chunks_exact(K * N).enumerate() {
         let mut acc = [0.; C];
         for (k, b) in row.as_chunks::<N>().0.iter().enumerate() {
@@ -443,10 +505,19 @@ pub fn matvec_reduced<
                 )
             )))]
             let dots: [i32; C] = core::array::from_fn(|c| dot(b, &x[c][k], &s));
+            let biases = if COLUMNS {
+                column_bias(&packed[k], &m)
+            } else {
+                [0; 8]
+            };
             for c in 0..C {
+                let bias = if COLUMNS {
+                    biases[c]
+                } else {
+                    compact_bias(&sums[k][c], &m)
+                };
                 let scale = x[c][k].d;
-                acc[c] +=
-                    d * scale * dots[c] as f32 - dm * scale * compact_bias(&sums[k][c], &m) as f32;
+                acc[c] += d * scale * dots[c] as f32 - dm * scale * bias as f32;
             }
         }
         for c in 0..C {

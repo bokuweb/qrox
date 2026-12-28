@@ -271,6 +271,7 @@ thread_local! {
     pub(super) static Q6_CENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q45_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -434,6 +435,12 @@ impl Matrix {
                         )
                     } else if self.0 == 23 {
                         qrox::iq4::matvec_shared::<K, R, $c>(weights, q, dst)
+                    } else if Q45_COLUMNS.get() {
+                        if self.0 == 12 {
+                            q45::matvec_bias::<144, K, R, $c, true, true>(weights, q, dst)
+                        } else {
+                            q45::matvec_bias::<176, K, R, $c, true, true>(weights, q, dst)
+                        }
                     } else if Q45_FOLD.get() {
                         if self.0 == 12 {
                             q45::matvec_reduced::<144, K, R, $c, true>(weights, q, dst)
@@ -1306,12 +1313,16 @@ fn grouped_projections_match_individual_experts() {
                         "fused K={K} sequences={n}"
                     );
                 }
-                for enabled in [false, true] {
+                for (enabled, columns_enabled) in [(false, false), (true, false), (true, true)] {
+                    if columns_enabled && !matches!(kind, 12 | 13) {
+                        continue;
+                    }
                     actual.fill([f32::NAN; ROWS]);
                     let centered = Q6_CENTERED.replace(if enabled { 6 } else { 2 });
                     let planes = IQ4_PLANES.replace(enabled);
                     let lanes = LANES16.replace(enabled);
                     let fold = Q45_FOLD.replace(enabled);
+                    let columns = Q45_COLUMNS.replace(columns_enabled);
                     let q45 = Q45_LANES16.replace(enabled);
                     let eight = EXPERT8.replace(enabled);
                     let old = SHARE_Q45.replace(true);
@@ -1321,6 +1332,7 @@ fn grouped_projections_match_individual_experts() {
                     IQ4_PLANES.set(planes);
                     LANES16.set(lanes);
                     Q45_FOLD.set(fold);
+                    Q45_COLUMNS.set(columns);
                     Q45_LANES16.set(q45);
                     EXPERT8.set(eight);
                     SHARE_Q45.set(old);
@@ -2256,8 +2268,9 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
         .collect();
     let modes = if kind == 14 && q6::HAS_CENTERED {
         7
-    } else if (kind == 23 && qrox::iq4::HAS_PLANES) || (matches!(kind, 12 | 13) && q6::HAS_LANES16)
-    {
+    } else if matches!(kind, 12 | 13) && q6::HAS_LANES16 {
+        4
+    } else if kind == 23 && qrox::iq4::HAS_PLANES {
         3
     } else {
         2
@@ -2282,7 +2295,8 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
         for step in 0..modes {
             let mode = (i + step) % modes;
             pool.broadcast(|_| {
-                Q45_FOLD.set(mode == 2 && matches!(kind, 12 | 13));
+                Q45_FOLD.set(mode >= 2 && matches!(kind, 12 | 13));
+                Q45_COLUMNS.set(mode == 3 && matches!(kind, 12 | 13));
                 SHARE_Q45.set(mode != 0);
                 SHARE_IQ4.set(mode != 0);
                 IQ4_PLANES.set(mode == 2);
@@ -2321,7 +2335,10 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
         }
     }
     for mode in 0..modes {
-        if (mode == 2 && matches!(kind, 12..=14)) || (kind == 14 && matches!(mode, 4 | 6)) {
+        if (mode == 3 && matches!(kind, 12 | 13))
+            || (mode == 2 && matches!(kind, 12..=14))
+            || (kind == 14 && matches!(mode, 4 | 6))
+        {
             let mut ratios: [f64; N] =
                 std::array::from_fn(|i| times[mode][i] as f64 / times[mode - 1][i] as f64);
             ratios.sort_by(f64::total_cmp);
