@@ -43,6 +43,7 @@ struct Execution {
     wide: bool,
     ffn36: bool,
     qsa_parallel: bool,
+    qsa_rows: bool,
     share_keys: bool,
     gdn_fused: bool,
     pipeline: bool,
@@ -204,6 +205,7 @@ pub fn run(
     let pipelines = flags("QROX_GDN_PIPELINE", "0")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
     let heads = flags("QROX_QSA_PARALLEL", "1")?;
+    let row_flags = flags("QROX_QSA_ROWS", "0")?;
     let key_flags = flags("QROX_QSA_KEYS", "0")?;
     let prefix_flags = flags("QROX_PREFIX", "1")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
@@ -318,6 +320,8 @@ pub fn run(
         println!("gdn_pipeline={pipeline}");
         println!("gdn_fused={fused}");
         let parallel = heads[round % heads.len()];
+        let qsa_rows = row_flags[round % row_flags.len()];
+        println!("qsa_rows={qsa_rows}");
         let share_keys = key_flags[round % key_flags.len()];
         println!("qsa_keys={share_keys}");
         println!("qsa_parallel={parallel}");
@@ -423,6 +427,7 @@ pub fn run(
             ffn36: ffn36[round % ffn36.len()],
             wide: wide[round % wide.len()],
             qsa_parallel: parallel,
+            qsa_rows,
             share_keys,
             gdn_fused: fused,
             pipeline,
@@ -949,6 +954,7 @@ impl Model {
         for cache in qsa.iter_mut().flatten() {
             cache.share_keys = execution.share_keys;
             cache.serial = !execution.qsa_parallel;
+            cache.parallel_rows = execution.qsa_rows;
         }
         let mut states: [ple::State; 6] = Default::default();
         let mut seq = ids.to_vec();

@@ -228,6 +228,7 @@ fn lookup_six_recovers_individual_rows() {
         .env("QROX_LOOKUP", "0,1,1")
         .env("QROX_LOOKUP_REUSE", "1,1,0")
         .env("QROX_VERIFY36", "0,1,0")
+        .env("QROX_QSA_ROWS", "0,1,1")
         .output()
         .unwrap();
     assert!(

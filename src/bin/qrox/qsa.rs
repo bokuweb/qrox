@@ -31,6 +31,8 @@ pub struct Cache {
     pub(super) share_keys: bool,
     #[cfg(feature = "runtime")]
     pub(super) serial: bool,
+    #[cfg(feature = "runtime")]
+    pub(super) parallel_rows: bool,
     keys: Vec<[f32; 512]>,
     values: Vec<[f32; 512]>,
     pooled: Vec<[f32; 128]>,
@@ -330,15 +332,36 @@ impl Layer {
         let q = multiply::<N>(&self.q, xs.as_flattened());
         let k = multiply::<N>(&self.k, xs.as_flattened());
         let v = multiply::<N>(&self.v, xs.as_flattened());
-        let mut gated = Vec::with_capacity(N * 4096);
-        for i in 0..N {
-            gated.extend(self.attend(
-                &mut caches[if sequential { 0 } else { i }],
+        let mut gated = vec![0.; N * 4096];
+        let attend_row = |i: usize, cache: &mut Cache, dst: &mut [f32]| {
+            dst.copy_from_slice(&self.attend(
+                cache,
                 &xs[i],
                 std::array::from_fn(|j| q[j][i]),
                 std::array::from_fn(|j| k[j][i]),
                 std::array::from_fn(|j| v[j][i]),
             ));
+        };
+        // Different sequences own independent KV tails. Keep successive
+        // positions of a single prompt ordered, even when N is six.
+        #[cfg(feature = "runtime")]
+        let across = !sequential && caches[0].parallel_rows && crate::parallel::active();
+        #[cfg(not(feature = "runtime"))]
+        let across = false;
+        if across {
+            #[cfg(feature = "runtime")]
+            {
+                use rayon::prelude::*;
+                caches
+                    .par_iter_mut()
+                    .zip(gated.par_chunks_exact_mut(4096))
+                    .enumerate()
+                    .for_each(|(i, (cache, dst))| attend_row(i, cache, dst));
+            }
+        } else {
+            for (i, dst) in gated.chunks_exact_mut(4096).enumerate() {
+                attend_row(i, &mut caches[if sequential { 0 } else { i }], dst);
+            }
         }
         let y = multiply::<N>(&self.out, &gated);
         std::array::from_fn(|i| std::array::from_fn(|j| y[j][i]))
@@ -704,4 +727,73 @@ fn partial_commit_keeps_exact_index_tail() {
             assert!(cache.draft_keys.is_none());
         }
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD and release build for timings"]
+fn profile_qsa_rows() {
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    let m = Layer::load(&idx, &mut r, 3).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        for start in [64, 956, 4096] {
+            let mut base: [Cache; 6] = Default::default();
+            for (i, c) in base.iter_mut().enumerate() {
+                for t in 0..start + i {
+                    let x = super::gdn::sample(t + 17 * i);
+                    c.keys.push(x[..512].try_into().unwrap());
+                    c.values.push(x[512..1024].try_into().unwrap());
+                    if t % 4 == 3 {
+                        c.pooled.push(x[1024..1152].try_into().unwrap());
+                    } else if t >= (start + i) / 4 * 4 {
+                        c.pending.push(x[1024..1152].try_into().unwrap());
+                    }
+                }
+            }
+            let mut caches = [base.clone(), base];
+            for c in &mut caches[1] {
+                c.parallel_rows = true;
+            }
+            let mut times = [vec![], vec![]];
+            for t in 0..36 {
+                let xs = std::array::from_fn::<_, 6, _>(|i| super::gdn::sample(6 * t + i));
+                let mut y = Vec::new();
+                for j in [t % 2, 1 - t % 2] {
+                    let now = std::time::Instant::now();
+                    let out = m.run(&mut caches[j], &xs);
+                    let us = now.elapsed().as_secs_f64() * 1e6;
+                    if t >= 5 {
+                        times[j].push(us);
+                    }
+                    assert!(out.as_flattened().iter().all(|x| x.is_finite()));
+                    y.push(out);
+                }
+                assert!(y[0] == y[1]);
+            }
+            for (a, b) in caches[0].iter().zip(&caches[1]) {
+                assert!(
+                    a.keys == b.keys
+                        && a.values == b.values
+                        && a.pooled == b.pooled
+                        && a.pending == b.pending
+                );
+            }
+            let [a, b] = times.map(|mut v| {
+                v.sort_by(f64::total_cmp);
+                v[15]
+            });
+            eprintln!(
+                "start={start} heads_us={a:.1} rows_us={b:.1} ratio={:.3}",
+                a / b
+            );
+        }
+    });
 }
