@@ -711,15 +711,15 @@ fn reduce_scores<const N: usize, const TILE: usize>(
 }
 // Keep a vocabulary tile in private cache for all six groups of six.
 // Preserve the existing kernel and its per-column accumulation order.
-fn verify_tiles<T: Sync>(
+fn verify_tiles<const N: usize, T: Sync>(
     w: &[Block],
     width: usize,
     x: &[T],
     stride: usize,
     kernel: fn(&[Block], &[T], &mut [[f32; 6]]) -> bool,
-) -> std::io::Result<[u64; 36]> {
+) -> std::io::Result<[u64; N]> {
     const ROWS: usize = 64;
-    winners::<36, ROWS>(w, width, |tile, y| {
+    winners::<N, ROWS>(w, width, |tile, y| {
         let mut scratch = [[0.; 6]; ROWS];
         let tmp = &mut scratch[..y.len()];
         for (g, group) in x.chunks_exact(stride).enumerate() {
@@ -814,10 +814,18 @@ fn head_kernel() -> fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool {
 }
 
 pub fn verify36(w: &[Block], x: &[Block], stream: bool) -> std::io::Result<[u64; 36]> {
-    if x.is_empty() || !x.len().is_multiple_of(36) {
+    verify_grouped::<36>(w, x, stream)
+}
+
+pub fn verify_grouped<const N: usize>(
+    w: &[Block],
+    x: &[Block],
+    stream: bool,
+) -> std::io::Result<[u64; N]> {
+    if !matches!(N, 12 | 18 | 24 | 30 | 36) || x.is_empty() || !x.len().is_multiple_of(N) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let width = x.len() / 36;
+    let width = x.len() / N;
     if stream {
         #[cfg(all(
             target_arch = "x86_64",
@@ -1049,6 +1057,23 @@ fn tiled_greedy_ties_tails_and_invalid_values() {
     assert!(verify36(&w, &all[..35], false).is_err());
     let check = || {
         assert_eq!(verify36(&w, &all, false).unwrap(), expected);
+        assert_eq!(
+            verify_grouped::<12>(&w, &all[..12], false).unwrap(),
+            expected[..12]
+        );
+        assert_eq!(
+            verify_grouped::<18>(&w, &all[..18], false).unwrap(),
+            expected[..18]
+        );
+        assert_eq!(
+            verify_grouped::<24>(&w, &all[..24], false).unwrap(),
+            expected[..24]
+        );
+        assert_eq!(
+            verify_grouped::<30>(&w, &all[..30], false).unwrap(),
+            expected[..30]
+        );
+
         assert_eq!(greedy::<1>(&w, &x[..1]).unwrap(), [256]);
         assert_eq!(greedy::<6>(&w, &x).unwrap(), ids.map(|i| i as u64));
     };

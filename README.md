@@ -59,6 +59,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 [GGUF 語彙と入力末尾の出力例を使う先読み](profiles/m1-qwen4/rust-fields.md) は `QROX_FIELDS=1` で有効になる。等幅の表が対象で、候補はモデルで検証する。
 
+[単独生成の可変幅の先読み](profiles/m1-qwen4/rust-adaptive.md) は `QROX_DRAFT_ADAPTIVE=1` で6〜36位置をまとめて検証する。実重みと短い数字列で検証回数は5回から1回に減ったが、速度向上は安定しなかった。
+
 [単独生成の35トークン先読み](profiles/m1-qwen4/rust-draft36.md) は `QROX_DRAFT36=1` で試せる。注文表の検証回数は半減したが、測定順で速度の優劣が逆転したため既定は無効。
 
 [先読み時の状態保存と復元](profiles/rust-gdn-recovery.md) に、保存領域の再利用と採用位置数ごとの計測結果をまとめた。

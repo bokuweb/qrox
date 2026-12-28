@@ -48,7 +48,7 @@ fn norm(x: &[f32], w: &[f32]) -> [f32; 2048] {
 }
 #[derive(Default, Clone)]
 pub struct State {
-    pub(super) recording_long: bool,
+    pub(super) draft_width: usize,
     history: std::collections::VecDeque<Vec<f32>>,
 }
 #[cfg(feature = "runtime")]
@@ -56,8 +56,8 @@ impl State {
     pub(super) fn commit(&mut self, mut before: Self, keep: usize) {
         // Newest first. A wide draft temporarily retains every position
         // so a rejection can land anywhere in the 36-token window.
-        let width = if self.recording_long { 36 } else { 6 };
-        self.recording_long = false;
+        let width = self.draft_width.max(6);
+        self.draft_width = 0;
         self.history.drain(..width - keep);
         self.history.truncate(keep.min(9));
         before.history.truncate(9usize.saturating_sub(keep));
@@ -182,7 +182,7 @@ impl Layer {
                 x[i] += gated[i] + a / (1. + (-a).exp());
             }
         }
-        if !c.recording_long && c.history.len() == 9 {
+        if c.draft_width == 0 && c.history.len() == 9 {
             c.history.pop_back();
         }
         c.history.push_front(now);
@@ -246,19 +246,21 @@ fn projected_rows_match_serial_across_convolution_history() {
 #[test]
 fn partial_commit_preserves_nine_most_recent_embeddings() {
     let history = |n: usize| State {
-        recording_long: false,
+        draft_width: 0,
         history: (0..n).rev().take(9).map(|i| vec![i as f32]).collect(),
     };
     for n in 0..15 {
-        for keep in 1..=36 {
-            let mut state = history(n);
-            state.recording_long = true;
-            for i in n..n + 36 {
-                state.history.push_front(vec![i as f32]);
+        for width in [12, 18, 24, 30, 36] {
+            for keep in 1..=width {
+                let mut state = history(n);
+                state.draft_width = width;
+                for i in n..n + width {
+                    state.history.push_front(vec![i as f32]);
+                }
+                state.commit(history(n), keep);
+                assert_eq!(state.draft_width, 0);
+                assert_eq!(state.history, history(n + keep).history);
             }
-            state.commit(history(n), keep);
-            assert!(!state.recording_long);
-            assert_eq!(state.history, history(n + keep).history);
         }
         for keep in 1..=6 {
             let mut state = history(n + 6);
