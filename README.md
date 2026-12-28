@@ -51,7 +51,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 [6位置の Expert 選択を再生した試験](profiles/rust-six-routes.md) で AMD EPYC 9V74 の合成 Expert 処理が IQ4_XS で27.2%、Q4_K で11.5%、Q5_K で12.9%短縮。AVX-512 VNNI・BW・AVX2 対応の x86_64 ビルドで Q4_K・Q5_K の共有と IQ4_XS の入力変換を既定にした。
 
 [IQ4_XS の複数入力共有](profiles/rust-iq4-shared.md) は `QROX_SHARE_IQ4=1` で試せる。
-[IQ4_XS を最大8位置で共有する実験](profiles/rust-iq4-eight.md) は `QROX_SHARE_IQ4=1 QROX_IQ4_8=1` で長文の入力処理に適用できる。既定は無効。
+[IQ4_XS を最大8位置で共有する実験](profiles/rust-iq4-eight.md) は `QROX_SHARE_IQ4=1 QROX_IQ4_8=1` で長文の入力処理に適用できる。既定は無効。 AVX-512 VNNI で入力の並べ替えも試す場合は `QROX_IQ4_PLANES=1 QROX_IQ4_FOLD=1 QROX_IQ4_PACK=1` を追加する。
 
 [IQ4_XS の入力変換](profiles/rust-iq4-planes.md) は `QROX_IQ4_PLANES=1` で試せる。EPYC 9V45 の合成試験で従来の共有版に比べ、6位置の選択分布を近似した128行列で1.32倍、FFN 1層の6位置で1.07倍。
 
