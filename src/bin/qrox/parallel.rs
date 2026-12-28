@@ -17,9 +17,12 @@ fn split<T: Send, U: Sync>(
     if width.checked_mul(out.len()) != Some(w.len()) {
         return false;
     }
+    // Bound task size for large projections. Smaller matrices keep their
+    // existing grain to avoid adding work to every small decoder operation.
+    let tasks = if w.len() >= 262144 { Q8_TASKS.get() } else { 2 };
     let chunk = out
         .len()
-        .div_ceil(rayon::current_num_threads() * 2)
+        .div_ceil(rayon::current_num_threads() * tasks)
         .next_multiple_of(8);
     out.par_chunks_mut(chunk).enumerate().all(|(i, dst)| {
         let start = i * chunk * width;
@@ -53,6 +56,7 @@ pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
     }
 }
 thread_local! {
+    pub static Q8_TASKS: std::cell::Cell<usize> = const {std::cell::Cell::new(2)};
     pub static PACK_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(4)};
     pub static GDN_ZMM4: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

@@ -173,6 +173,14 @@ pub fn run(
         target_arch = "aarch64",
         target_feature = "dotprod"
     ));
+    let q8_tasks = std::env::var("QROX_Q8_TASKS")
+        .unwrap_or_else(|_| "2".into())
+        .split(',')
+        .map(|s| match s.parse::<usize>() {
+            Ok(n @ (1 | 2 | 4 | 8 | 16)) => Ok(n),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let single_rows = std::env::var("QROX_SINGLE_Q8")
         .unwrap_or_else(|_| {
             if apple_dot {
@@ -525,6 +533,8 @@ pub fn run(
             .stack_size(8 << 20)
             .build()
             .map_err(io::Error::other)?;
+        let tasks = q8_tasks[round % q8_tasks.len()];
+        println!("q8_tasks={tasks}");
         let single = single_rows[round % single_rows.len()];
         let packed = packing[round % packing.len()];
         let expand = matches!(packed, Packing::Expanded);
@@ -629,6 +639,7 @@ pub fn run(
             gdn::REG_ROWS.set(reg);
             crate::parallel::PACK_SINGLE.set(pack_single);
             crate::parallel::SINGLE_ROWS.set(single);
+            crate::parallel::Q8_TASKS.set(tasks);
             crate::parallel::GDN_ZMM4.set(zmm4);
             crate::parallel::EXPAND_Q8.set(expand);
             crate::parallel::PACK_MIN_ROWS.set(min_rows)
