@@ -1,4 +1,5 @@
 //! CPU greedy decoder. Weights are retained while caches are private to each sequence.
+mod dflash;
 mod fields;
 use super::*;
 use crate::{gguf::Ngrams, ple, qsa};
@@ -138,6 +139,9 @@ struct Execution {
     draft36: bool,
     adaptive: bool,
     rate_guard: bool,
+    learned: bool,
+    cold_guard: bool,
+    lookup_first: bool,
     template: bool,
     template_only: bool,
     example: bool,
@@ -162,6 +166,7 @@ enum Verification {
     Stream,
 }
 struct Model {
+    drafter: Option<dflash::Weights>,
     pieces: fields::Pieces,
     layers: Vec<Block>,
     ple: ple::Layer,
@@ -471,6 +476,20 @@ pub fn run(
     let rate_guard = flags("QROX_DRAFT_RATE", "0")?;
     let adaptive = flags("QROX_DRAFT_ADAPTIVE", "0")?;
     let draft36 = flags("QROX_DRAFT36", "0")?;
+    let path = std::env::var_os("QROX_DFLASH");
+    let cold_guard = flags("QROX_DFLASH_BACKOFF", "1")?;
+    let learned = flags("QROX_DFLASH_ENABLE", if path.is_some() { "1" } else { "0" })?;
+    if learned.contains(&true) && (six || path.is_none()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "DFlash2 requires --generate and QROX_DFLASH pointing at model.safetensors",
+        ));
+    }
+    let drafter = if learned.contains(&true) {
+        Some(dflash::Weights::load(path.unwrap())?)
+    } else {
+        None
+    };
     let lookup = flags("QROX_LOOKUP", "0")?;
     let threads = std::env::var("QROX_THREADS")
         .unwrap_or_else(|_| "1".into())
@@ -506,6 +525,7 @@ pub fn run(
     let ple = ple::Layer::load(&idx, r)?;
     let (head, out) = load_head(&idx, r)?;
     let mut model = Model {
+        drafter,
         pieces,
         layers,
         ple,
@@ -778,6 +798,14 @@ pub fn run(
         println!("pack_q8={packed:?}");
         let adaptive = !six && adaptive[round % adaptive.len()];
         let draft36 = adaptive || (!six && draft36[round % draft36.len()]);
+        let learned = learned[round % learned.len()];
+        let lookup_first = lookup[round % lookup.len()]
+            || fields[round % fields.len()]
+            || template[round % template.len()]
+            || columns[round % columns.len()]
+            || examples[round % examples.len()]
+            || records[round % records.len()]
+            || only[round % only.len()];
         let execution = Execution {
             prune: prune_flags[round % prune_flags.len()],
             verify36: verify36[round % verify36.len()],
@@ -807,14 +835,10 @@ pub fn run(
             draft36,
             adaptive,
             rate_guard: !six && count >= 32 && rate_guard[round % rate_guard.len()],
-            lookup: draft36
-                || lookup[round % lookup.len()]
-                || fields[round % fields.len()]
-                || template[round % template.len()]
-                || columns[round % columns.len()]
-                || examples[round % examples.len()]
-                || records[round % records.len()]
-                || only[round % only.len()],
+            learned,
+            cold_guard: cold_guard[round % cold_guard.len()],
+            lookup_first,
+            lookup: learned || draft36 || lookup_first,
             columns: columns[round % columns.len()],
             example: examples[round % examples.len()],
             records: records[round % records.len()],
@@ -1848,6 +1872,7 @@ fn fork<T: Clone>(slots: &mut [T]) {
     }
 }
 struct Pass<'a, const C: usize> {
+    draft: Option<&'a mut dflash::State>,
     r: &'a mut BufReader<File>,
     table: &'a mut BufReader<File>,
     seq: &'a [Vec<u64>],
@@ -1870,6 +1895,7 @@ impl Model {
         end: usize,
     ) -> io::Result<Vec<Position<N>>> {
         let Pass {
+            mut draft,
             r,
             table,
             seq,
@@ -1979,6 +2005,11 @@ impl Model {
             let timer = Instant::now();
             match m {
                 Block::Gdn(b) => {
+                    if let Some(state) = draft.as_mut() {
+                        if matches!(l, 20 | 24 | 28 | 32 | 36) {
+                            state.capture(l, &b.attn_mix, &tile, pos)
+                        }
+                    }
                     tile_block(
                         b,
                         (&mut gdn[l - l / 4][slot..slot + N]).try_into().unwrap(),
@@ -2147,11 +2178,12 @@ impl Model {
         let mut extra_drafted = 0;
         let mut attempts = 0;
         let mut accepted = 0;
+        let mut draft = execution.learned.then(|| dflash::State::new(prompt));
         let mut rate = DraftRate::default();
         let guard = execution.rate_guard && execution.lookup && N == 1;
         let mut resume = prompt + if guard { 3 } else { 0 };
         // A rejected wide draft requires replay. Limit this cost to once per request.
-        let mut allow_long = N == 1 && execution.draft36;
+        let mut allow_long = N == 1 && execution.draft36 && !execution.learned;
         let mut replayed = 0;
         let mut drained = 0;
         let mut recovered = 0;
@@ -2178,6 +2210,7 @@ impl Model {
                         let end = (begin + prompt_step).min(stop);
                         self.tile::<1, N>(
                             Pass {
+                                draft: draft.as_mut(),
                                 r,
                                 table,
                                 seq: &seq,
@@ -2221,6 +2254,7 @@ impl Model {
             // After verification each cache can have a different number of
             // committed tokens. Keep using full batches until one row ends.
             let clock = (guard && pos >= prompt).then(Instant::now);
+            let mut learned_batch = false;
             let mut width = 6;
             let mut snapshot = None;
             if execution.lookup && pos >= prompt {
@@ -2234,6 +2268,7 @@ impl Model {
                             let begin = seq[slot].len() - 1;
                             let tail = self.tile::<1, N>(
                                 Pass {
+                                    draft: draft.as_mut(),
                                     r,
                                     table,
                                     seq: &seq,
@@ -2283,12 +2318,24 @@ impl Model {
                                 )
                             })
                     };
-                    if let Some(guesses) = seq
-                        .iter()
-                        .enumerate()
-                        .map(|(i, row)| candidate(row, i))
-                        .collect::<Option<Vec<_>>>()
-                    {
+                    let mut predictions = None;
+                    if !execution.learned || execution.lookup_first {
+                        predictions = seq
+                            .iter()
+                            .enumerate()
+                            .map(|(i, row)| candidate(row, i))
+                            .collect::<Option<Vec<_>>>();
+                    }
+                    if predictions.is_none() {
+                        if let (Some(state), Some(weights)) =
+                            (draft.as_mut(), self.drafter.as_ref())
+                        {
+                            learned_batch = true;
+                            predictions =
+                                Some(vec![state.propose(weights, self, r, seq[0][pos], pos)?]);
+                        }
+                    }
+                    if let Some(guesses) = predictions {
                         let long = if allow_long && execution.adaptive && remaining >= 12 {
                             let tokens =
                                 chain(&seq[0], guesses[0], remaining, |row| candidate(row, 0));
@@ -2351,6 +2398,7 @@ impl Model {
                 pos + 1
             };
             let pass = Pass {
+                draft: draft.as_mut(),
                 r,
                 table,
                 seq: &seq,
@@ -2502,7 +2550,9 @@ impl Model {
                     if width > 6 {
                         allow_long = false;
                     }
-                    resume = pos + 9;
+                    if !execution.learned {
+                        resume = pos + 9;
+                    }
                     if reuse {
                         recovered += keep[i];
                         continue;
@@ -2510,6 +2560,7 @@ impl Model {
                     replayed += keep[i];
                     self.tile::<1, N>(
                         Pass {
+                            draft: draft.as_mut(),
                             r,
                             table,
                             seq: &seq,
@@ -2529,6 +2580,11 @@ impl Model {
                     )?;
                 }
                 recovery_time += now.elapsed();
+                if learned_batch && execution.cold_guard {
+                    if let Some(state) = draft.as_mut() {
+                        resume = resume.max(pos + state.backoff(advance));
+                    }
+                }
                 if let Some(t) = clock {
                     resume = resume.max(pos + rate.verify(advance, t.elapsed()));
                 }
@@ -2563,6 +2619,9 @@ impl Model {
                 report_faults("decode");
                 report_usage("decode", &mid, &end, total - elapsed);
             }
+        }
+        if let Some(d) = draft {
+            d.report();
         }
         if guard {
             println!("draft_rate_pauses={}", rate.pauses);

@@ -1,0 +1,509 @@
+//! Qwen4 35B DFlash2 CPU draft. Only the target verifier commits tokens.
+use super::*;
+use rayon::prelude::*;
+const H: usize = 2048;
+const KV: usize = 256;
+const W: usize = 2048;
+const T: usize = 5 * H;
+const V: usize = 248320;
+const B: usize = 6;
+type Pair = ([f32; KV], [f32; KV]);
+
+struct Reader<'a> {
+    data: &'a [u8],
+    header: serde_json::Value,
+}
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> io::Result<Self> {
+        let len = u64::from_le_bytes(bytes.get(..8).ok_or_else(invalid)?.try_into().unwrap());
+        if len > 1024 * 1024 || len as usize > bytes.len() - 8 {
+            return Err(invalid());
+        }
+        let (h, data) = bytes[8..].split_at(len as usize);
+        Ok(Self {
+            data,
+            header: serde_json::from_slice(h)?,
+        })
+    }
+    fn raw(&self, name: &str, dims: &[usize]) -> io::Result<&'a [u8]> {
+        let t = &self.header[name];
+        let o = &t["data_offsets"];
+        let offset = |i: usize| {
+            o[i].as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(invalid)
+        };
+        let b = self.data.get(offset(0)?..offset(1)?).ok_or_else(invalid)?;
+        if t["dtype"] != "BF16"
+            || t["shape"] != serde_json::json!(dims)
+            || b.len() != dims.iter().product::<usize>() * 2
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("incompatible DFlash2 tensor {name}"),
+            ));
+        }
+        Ok(b)
+    }
+    fn vec(&self, name: &str, dims: &[usize]) -> io::Result<Vec<f32>> {
+        Ok(self
+            .raw(name, dims)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|x| bf(*x))
+            .collect())
+    }
+    fn matrix(&self, name: &str, rows: usize, width: usize) -> io::Result<Matrix> {
+        let blocks = self
+            .raw(name, &[rows, width])?
+            .as_chunks::<64>()
+            .0
+            .par_iter()
+            .map(|b| quant(&std::array::from_fn(|i| bf([b[2 * i], b[2 * i + 1]]))))
+            .collect();
+        Ok(Matrix {
+            blocks,
+            rows,
+            width,
+        })
+    }
+}
+fn bf(b: [u8; 2]) -> f32 {
+    f32::from_bits((u16::from_le_bytes(b) as u32) << 16)
+}
+struct Conv {
+    base: Vec<f32>,
+    proj: Matrix,
+    norm: Vec<f32>,
+}
+struct Layer {
+    a: Conv,
+    m: Conv,
+    q: Matrix,
+    k: Matrix,
+    v: Matrix,
+    o: Matrix,
+    qn: Vec<f32>,
+    kn: Vec<f32>,
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
+}
+pub(super) struct Weights {
+    layers: Vec<Layer>,
+    fc: Matrix,
+    hn: Vec<f32>,
+    norm: Vec<f32>,
+    selector: Matrix,
+    pred: Vec<u8>,
+    succ: Vec<u8>,
+}
+impl Weights {
+    pub fn load(path: std::ffi::OsString) -> io::Result<Self> {
+        let start = Instant::now();
+        let file = File::open(path)?;
+        if file.metadata()?.len() != 790326352 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected the pinned Qwen4 DFlash2 checkpoint",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(790326352);
+        file.take(790326352).read_to_end(&mut bytes)?;
+        let r = Reader::new(&bytes)?;
+        let mut layers = Vec::new();
+        for i in 0..5 {
+            let mat = |s: &str, n, k| r.matrix(&format!("layers.{i}.{s}.weight"), n, k);
+            let norm = |s: &str, n| r.vec(&format!("layers.{i}.{s}.weight"), &[n]);
+            let conv = |s: &str, l: &str| -> io::Result<Conv> {
+                Ok(Conv {
+                    base: r.vec(&format!("layers.{i}.{s}_conv.base_kernel"), &[2, 2, H])?,
+                    proj: mat(&format!("{s}_conv.kernel_projection"), 512, H)?,
+                    norm: norm(l, H)?,
+                })
+            };
+            layers.push(Layer {
+                a: conv("attention", "input_layernorm")?,
+                m: conv("mlp", "post_attention_layernorm")?,
+                q: mat("self_attn.q_proj", H, H)?,
+                k: mat("self_attn.k_proj", KV, H)?,
+                v: mat("self_attn.v_proj", KV, H)?,
+                o: mat("self_attn.o_proj", H, H)?,
+                qn: norm("self_attn.q_norm", 128)?,
+                kn: norm("self_attn.k_norm", 128)?,
+                gate: mat("mlp.gate_proj", 6144, H)?,
+                up: mat("mlp.up_proj", 6144, H)?,
+                down: mat("mlp.down_proj", H, 6144)?,
+            });
+        }
+        let w = Self {
+            layers,
+            fc: r.matrix("fc.weight", H, T)?,
+            hn: r.vec("hidden_norm.weight", &[H])?,
+            norm: r.vec("norm.weight", &[H])?,
+            selector: r.matrix("candidate_selector.hidden_projection.weight", 256, H)?,
+            pred: r
+                .raw("candidate_selector.predecessor_codebook", &[V, 256])?
+                .to_vec(),
+            succ: r
+                .raw("candidate_selector.successor_codebook", &[V, 256])?
+                .to_vec(),
+        };
+        println!(
+            "dflash_load_ms={:.2}",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+        Ok(w)
+    }
+}
+fn norm(x: &mut [f32], w: &[f32]) {
+    let scale = (x.iter().map(|x| x * x).sum::<f32>() / x.len() as f32 + 1e-6)
+        .sqrt()
+        .recip();
+    for (v, a) in x.iter_mut().zip(w) {
+        *v *= scale * a
+    }
+}
+fn rotate(x: &mut [f32], w: &[f32], pos: usize) {
+    for head in x.chunks_exact_mut(128) {
+        norm(head, w);
+        for j in 0..64 {
+            let (sn, cs) = (pos as f64 * 1e7f64.powf(-(j as f64) / 64.)).sin_cos();
+            let (a, b) = (head[j], head[j + 64]);
+            head[j] = a * cs as f32 - b * sn as f32;
+            head[j + 64] = b * cs as f32 + a * sn as f32;
+        }
+    }
+}
+fn mm(m: &Matrix, x: &[f32]) -> Vec<f32> {
+    let y = multiply::<B>(m, x);
+    (0..B).flat_map(|t| y.iter().map(move |v| v[t])).collect()
+}
+impl Conv {
+    fn pre(&self, r: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let mut x = r.to_vec();
+        for row in x.chunks_exact_mut(H) {
+            norm(row, &self.norm)
+        }
+        let p = mm(&self.proj, &x);
+        (self.apply(&x, &p, 0), p)
+    }
+    fn apply(&self, x: &[f32], p: &[f32], side: usize) -> Vec<f32> {
+        let mut y = vec![0.; x.len()];
+        for t in 0..B {
+            for j in 0..=t.min(1) {
+                let k = side * 2 + j;
+                for c in 0..H {
+                    y[t * H + c] +=
+                        x[(t - j) * H + c] * (self.base[k * H + c] + p[t * 512 + k * 128 + c / 16]);
+                }
+            }
+        }
+        y
+    }
+    fn add(&self, r: &mut [f32], x: &[f32], p: &[f32]) {
+        for (a, b) in r.iter_mut().zip(self.apply(x, p, 1)) {
+            *a += b
+        }
+    }
+}
+impl Layer {
+    fn kv(&self, x: &[f32], pos: usize) -> Vec<Pair> {
+        let k = multiply::<B>(&self.k, x);
+        let v = multiply::<B>(&self.v, x);
+        (0..B)
+            .map(|i| {
+                let mut key = std::array::from_fn(|j| k[j][i]);
+                rotate(&mut key, &self.kn, pos + i);
+                (key, std::array::from_fn(|j| v[j][i]))
+            })
+            .collect()
+    }
+    fn forward(&self, r: &mut [f32], history: &[Pair], pos: usize) {
+        let (x, p) = self.a.pre(r);
+        let mut q = mm(&self.q, &x);
+        for (i, row) in q.chunks_exact_mut(H).enumerate() {
+            rotate(row, &self.qn, pos + i)
+        }
+        let block = self.kv(&x, pos);
+        let mut a = vec![0.; B * H];
+        a.par_chunks_mut(128).enumerate().for_each(|(h, y)| {
+            let t = h / 16;
+            let g = (h % 16 / 8) * 128;
+            let query = &q[h * 128..][..128];
+            let keys = history
+                .iter()
+                .chain(&block[..=t])
+                .skip((history.len() + t + 1).saturating_sub(W));
+            let mut scores: Vec<f32> = keys
+                .clone()
+                .map(|(k, _)| {
+                    query
+                        .iter()
+                        .zip(&k[g..g + 128])
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>()
+                        / 128f32.sqrt()
+                })
+                .collect();
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            for s in &mut scores {
+                *s = (*s - max).exp()
+            }
+            let sum = scores.iter().sum::<f32>();
+            for ((_, v), s) in keys.zip(scores) {
+                let w = s / sum;
+                for (dst, val) in y.iter_mut().zip(&v[g..g + 128]) {
+                    *dst += val * w
+                }
+            }
+        });
+        self.a.add(r, &mm(&self.o, &a), &p);
+        let (x, p) = self.m.pre(r);
+        let mut up = mm(&self.up, &x);
+        for (u, g) in up.iter_mut().zip(mm(&self.gate, &x)) {
+            *u *= g / (1. + (-g).exp())
+        }
+        self.m.add(r, &mm(&self.down, &up), &p);
+    }
+}
+#[derive(Default)]
+pub(super) struct State {
+    pending: Vec<f32>,
+    base: usize,
+    kv: [Vec<Pair>; 5],
+    ctx: Duration,
+    layers: Duration,
+    head: Duration,
+    calls: usize,
+    weak: usize,
+    pauses: usize,
+}
+impl State {
+    pub fn new(prompt: usize) -> Self {
+        // The first query can only attend W-1 previous positions.
+        Self {
+            base: prompt.saturating_sub(W - 1),
+            ..Self::default()
+        }
+    }
+    pub fn capture<const N: usize>(
+        &mut self,
+        l: usize,
+        mix: &Mix,
+        tile: &[Position<N>],
+        pos: usize,
+    ) {
+        assert_eq!(N, 1);
+        // Long runs of cheap lookup hits can postpone the learned draft.
+        // Drop obsolete history in chunks, without shifting it every token.
+        if pos.saturating_sub(self.base) >= W + 256 {
+            self.trim(pos);
+        }
+        let skip = self.base.saturating_sub(pos);
+        if skip >= tile.len() {
+            return;
+        }
+        let tile = &tile[skip..];
+        let offset = (pos + skip - self.base) * T;
+        self.pending.resize(offset + tile.len() * T, 0.);
+        for (t, (x, _)) in tile.iter().enumerate() {
+            let start = offset + t * T + (l / 4 - 5) * H;
+            self.pending[start..start + H].copy_from_slice(&mix.mix(x)[0].input);
+        }
+    }
+    fn trim(&mut self, pos: usize) {
+        let start = pos.saturating_sub(W - 1);
+        if start > self.base {
+            self.pending.drain(..(start - self.base) * T);
+            self.base = start;
+            for c in &mut self.kv {
+                c.clear();
+            }
+        }
+    }
+    fn committed(&mut self, pos: usize) -> usize {
+        self.trim(pos);
+        // Only materialize KV for positions the verifier actually committed.
+        let n = pos - self.base;
+        self.pending.truncate(n * T);
+        assert_eq!(self.pending.len(), n * T);
+        self.pending.resize(n.next_multiple_of(B) * T, 0.);
+        n
+    }
+    fn context(&mut self, w: &Weights, pos: usize) {
+        let n = self.committed(pos);
+        for (i, group) in self.pending.chunks_exact(B * T).enumerate() {
+            let mut x = mm(&w.fc, group);
+            for row in x.chunks_exact_mut(H) {
+                norm(row, &w.hn)
+            }
+            for (l, cache) in w.layers.iter().zip(&mut self.kv) {
+                let pairs = l.kv(&x, self.base + i * B);
+                cache.extend_from_slice(&pairs[..B.min(n - i * B)]);
+            }
+        }
+        for c in &mut self.kv {
+            c.drain(..c.len().saturating_sub(W));
+        }
+        self.base = pos;
+        self.pending.clear();
+    }
+    pub fn propose(
+        &mut self,
+        w: &Weights,
+        model: &Model,
+        r: &mut BufReader<File>,
+        anchor: u64,
+        pos: usize,
+    ) -> io::Result<[u64; 5]> {
+        let start = Instant::now();
+        self.context(w, pos);
+        self.ctx += start.elapsed();
+        let start = Instant::now();
+        let mut x = model.idx.token(r, anchor)?.to_vec();
+        let mask = model.idx.token(r, 248077)?;
+        for _ in 1..B {
+            x.extend_from_slice(&mask)
+        }
+        for (layer, history) in w.layers.iter().zip(&self.kv) {
+            layer.forward(&mut x, history, pos)
+        }
+        for row in x.chunks_exact_mut(H) {
+            norm(row, &w.norm)
+        }
+        self.layers += start.elapsed();
+        let start = Instant::now();
+        let hp = mm(&w.selector, &x);
+        let logits = multiply::<B>(&model.out, &x);
+        if logits.len() != V || anchor >= V as u64 {
+            return Err(invalid());
+        }
+        let mut prev = anchor as usize;
+        let mut ids = [0; 5];
+        for i in 1..B {
+            let mut best = [(f32::NEG_INFINITY, 0); 16];
+            for (id, s) in logits.iter().enumerate() {
+                if s[i] > best[15].0 {
+                    let j = best.partition_point(|&(v, _)| v >= s[i]);
+                    best[j..].rotate_right(1);
+                    best[j] = (s[i], id);
+                }
+            }
+            let code = |b: &[u8], id: usize, j: usize| {
+                let k = (id * 256 + j) * 2;
+                bf([b[k], b[k + 1]])
+            };
+            let mut top = (f32::NEG_INFINITY, 0);
+            for (mut s, id) in best {
+                for j in 0..256 {
+                    s += code(&w.pred, prev, j) * hp[i * 256 + j] * code(&w.succ, id, j)
+                }
+                if s > top.0 {
+                    top = (s, id)
+                }
+            }
+            if !top.0.is_finite() {
+                return Err(invalid());
+            }
+            prev = top.1;
+            ids[i - 1] = prev as u64;
+        }
+        self.head += start.elapsed();
+        self.calls += 1;
+        Ok(ids)
+    }
+    // A six-position verification that commits only one or two tokens
+    // rarely pays for the additional forward pass on CPU.
+    pub fn backoff(&mut self, committed: usize) -> usize {
+        self.weak = if committed <= 2 { self.weak + 1 } else { 0 };
+        if self.weak < 2 {
+            return 0;
+        }
+        self.weak = 0;
+        self.pauses += 1;
+        24
+    }
+    pub fn report(&self) {
+        println!("dflash_pauses={}", self.pauses);
+        println!(
+            "dflash_calls={} ctx_ms={:.2} layers_ms={:.2} head_ms={:.2}",
+            self.calls,
+            self.ctx.as_secs_f64() * 1000.,
+            self.layers.as_secs_f64() * 1000.,
+            self.head.as_secs_f64() * 1000.
+        );
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_consecutive_weak_batches_pause() {
+        let mut state = State::default();
+        assert_eq!(
+            [1, 6, 2, 1, 2, 3].map(|n| state.backoff(n)),
+            [0, 0, 0, 24, 0, 0]
+        );
+        assert_eq!(state.pauses, 1);
+    }
+    #[test]
+    fn rejected_tail_is_not_context() {
+        for keep in 1..=B {
+            let mut state = State::new(W + 8);
+            state.pending = vec![1.; B * T];
+            state.pending[keep * T..].fill(99.);
+            assert_eq!(state.committed(state.base + keep), keep);
+            assert!(state.pending[..keep * T].iter().all(|x| *x == 1.));
+            assert!(state.pending[keep * T..].iter().all(|x| *x == 0.));
+        }
+    }
+    #[test]
+    fn safetensors_bounds_and_shape() {
+        let h = br#"{"x":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+        let mut data = (h.len() as u64).to_le_bytes().to_vec();
+        data.extend(h);
+        data.extend([128, 63, 0, 192]);
+        let r = Reader::new(&data).unwrap();
+        assert_eq!(r.vec("x", &[2]).unwrap(), [1., -2.]);
+        assert!(r.raw("x", &[1, 2]).is_err());
+        assert!(r.raw("y", &[2]).is_err());
+        data.pop();
+        assert!(Reader::new(&data).unwrap().raw("x", &[2]).is_err());
+        assert!(Reader::new(&[255; 8]).is_err());
+    }
+    #[test]
+    fn causal_grouped_conv() {
+        let mut c = Conv {
+            base: vec![0.; 4 * H],
+            proj: Matrix {
+                blocks: vec![],
+                rows: 0,
+                width: 0,
+            },
+            norm: vec![],
+        };
+        c.base[H..2 * H].fill(2.);
+        c.base[2 * H..3 * H].fill(-1.);
+        let mut x = vec![1.; B * H];
+        x[..H].fill(3.);
+        let mut p = vec![0.; 512 * B];
+        p[512 + 1] = 4.;
+        let y = c.apply(&x, &p, 0);
+        assert_eq!(
+            (y[0], y[H + 15], y[H + 16], y[H + 31], y[H + 32]),
+            (0., 6., 10., 10., 6.)
+        );
+        assert_eq!(c.apply(&x, &p, 1)[0], -3.);
+    }
+    #[test]
+    fn neox_pairs_split_at_64() {
+        let mut x = [0.; 256];
+        x[0] = 1.;
+        x[128] = 1.;
+        rotate(&mut x, &[1.; 128], 1);
+        assert!((x[64] / x[0] - 1f32.tan()).abs() < 1e-5);
+        assert_eq!(x[..128], x[128..]);
+    }
+}
