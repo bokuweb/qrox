@@ -280,6 +280,62 @@ pub mod packed {
             })
         }
     }
+    /// Each half of a ZMM register is a separate column. Preserve the
+    /// eight-lane FMA chain and the final reduction of the YMM path.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn dot512(w: &[Block], p: &[Six]) -> [f32; 6] {
+        use core::arch::x86_64::*;
+        unsafe {
+            let mut acc = [_mm512_setzero_ps(); 3];
+            let lanes = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+            for (a, b) in w.iter().zip(p) {
+                let s = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
+                    u16::from_le_bytes(a.scale) as i32
+                )));
+                let v = _mm512_broadcast_i64x4(_mm256_loadu_si256(a.values.as_ptr().cast()));
+                let corr = _mm512_sub_epi32(
+                    _mm512_setzero_si512(),
+                    _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_set1_epi8(-128), v),
+                );
+                for (j, pair) in b.values.as_chunks::<2>().0.iter().enumerate() {
+                    let u = _mm512_loadu_si512(pair.as_ptr().cast());
+                    let d = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(corr, u, v));
+                    // Only elements 0 and 1 of the low 128 bits are selected.
+                    let scales = _mm_loadl_epi64(b.scales.as_ptr().add(j * 2).cast());
+                    let dx = _mm512_permutexvar_ps(
+                        lanes,
+                        _mm512_castps128_ps512(_mm_castsi128_ps(scales)),
+                    );
+                    acc[j] = _mm512_fmadd_ps(d, _mm512_mul_ps(_mm512_set1_ps(s), dx), acc[j]);
+                }
+            }
+            let mut y = [0.; 6];
+            for (pair, v) in y.chunks_exact_mut(2).zip(acc) {
+                let halves = [
+                    _mm512_castps512_ps256(v),
+                    _mm512_castps512_ps256(_mm512_shuffle_f32x4::<0xee>(v, v)),
+                ];
+                for (dst, h) in pair.iter_mut().zip(halves) {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(h), _mm256_castps256_ps128(h));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    *dst = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                }
+            }
+            y
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn apply512(w: &[Block], p: &[Six], out: &mut [[f32; 6]]) -> bool {
+        if p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
+            return false;
+        }
+        for (r, y) in w.chunks_exact(p.len()).zip(out) {
+            *y = dot512(r, p);
+        }
+        true
+    }
     pub fn apply(w: &[Block], p: &[Six], out: &mut [[f32; 6]]) -> bool {
         if p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
             return false;
@@ -389,6 +445,13 @@ mod tests {
             let mut z = [[0.; 6]; 7];
             assert!(packed::apply(&w, &packed, &mut z));
             assert_eq!(z, y);
+            #[cfg(target_arch = "x86_64")]
+            {
+                z.fill([f32::NAN; 6]);
+                assert!(packed::apply512(&w, &packed, &mut z));
+                assert_eq!(z, y);
+                assert!(!packed::apply512(&w[..34], &packed, &mut z));
+            }
         }
         for (i, col) in x.chunks_exact(5).enumerate() {
             let mut z = [0.; 7];
