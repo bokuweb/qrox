@@ -134,6 +134,11 @@ fn expand(v: u16) -> f32 {
 fn compact_six(w: &[u16], x: [&[f32; 2048]; 6]) -> [[(usize, f32); 8]; 6] {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
+        // Four rows use 24 accumulators. Only request this tile when
+        // the build can allocate the high YMM registers via EVEX.
+        if cfg!(target_feature = "avx512vl") {
+            return compact_rows::<4>(w, x);
+        }
         return compact_rows::<2>(w, x);
     }
     tile::<1, 6, _>(w, x, expand)
@@ -1358,7 +1363,8 @@ fn profile_router_tiles() {
                                     3 => tile::<1, 6, _>(c, x, expand),
                                     #[cfg(target_arch = "x86_64")]
                                     4 => compact_rows::<1>(c, x),
-                                    5 => compact_six(c, x),
+                                    #[cfg(target_arch = "x86_64")]
+                                    5 => compact_rows::<2>(c, x),
                                     #[cfg(target_arch = "x86_64")]
                                     6 => compact_rows::<4>(c, x),
                                     _ => route_tile::<1, 6>(w, x),
@@ -1758,17 +1764,18 @@ fn check_compact(w: Vec<f32>) {
     if std::is_x86_feature_detected!("avx2") {
         // Check all 1,536 logits, including rows outside the top eight.
         let rows = c.as_chunks::<2048>().0;
-        for (j, block) in rows.as_chunks::<2>().0.iter().enumerate() {
+        for (j, block) in rows.as_chunks::<4>().0.iter().enumerate() {
             let scores = unsafe { compact_dot6(block, inputs.each_ref()) };
             for (r, row) in scores.iter().enumerate() {
                 for (i, score) in row.iter().enumerate() {
                     let reference =
-                        crate::qsa::dot(&w.as_chunks::<2048>().0[j * 2 + r], &inputs[i]);
+                        crate::qsa::dot(&w.as_chunks::<2048>().0[j * 4 + r], &inputs[i]);
                     assert_eq!(score.to_bits(), reference.to_bits());
                 }
             }
         }
         assert_eq!(compact_rows::<4>(c, inputs.each_ref()), expected);
+        assert_eq!(compact_rows::<2>(c, inputs.each_ref()), expected);
         assert_eq!(compact_rows::<1>(c, inputs.each_ref()), expected);
     }
     assert!(!r.compact(false));
