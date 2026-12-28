@@ -765,7 +765,7 @@ fn cache_only_preserves_sparse_attention() {
     let path = std::env::var_os("QROX_FIRST_SHARD").unwrap();
     let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
     let idx = Index::scan(&mut r).unwrap();
-    let model = Layer::load(&idx, &mut r, 3).unwrap();
+    let mut model = Layer::load(&idx, &mut r, 3).unwrap();
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .stack_size(8 << 20)
@@ -780,6 +780,7 @@ fn cache_only_preserves_sparse_attention() {
                     std::array::from_fn(|j| (((6 * t + i) * 79 + j * 31) % 997) as f32 / 499. - 1.)
                 });
                 for k in [t % 2, 1 - t % 2] {
+                    model.fused_qkv = k == 1;
                     let start = Instant::now();
                     if k == 0 {
                         std::hint::black_box(model.run(std::slice::from_mut(&mut full), &x));
@@ -801,9 +802,12 @@ fn cache_only_preserves_sparse_attention() {
             assert_eq!(kv.pooled, full.pooled);
             assert!(kv.pooled.len() > POOLS);
             let next = std::array::from_fn(|i| (i % 29) as f32 / 29. - 0.5);
-            assert_eq!(model.step(&mut full, &next), model.step(&mut kv, &next));
+            model.fused_qkv = false;
+            let reference = model.step(&mut full, &next);
+            model.fused_qkv = true;
+            assert_eq!(reference, model.step(&mut kv, &next));
             println!(
-                "QSA 2064 full_ms={} cache_only_ms={}",
+                "QSA 2064 split_full_ms={} fused_cache_only_ms={}",
                 times[0].as_millis(),
                 times[1].as_millis()
             );
