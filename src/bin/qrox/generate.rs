@@ -804,7 +804,7 @@ pub fn run(
             let ffn = match layer {
                 Block::Gdn(m) => &mut m.ffn,
                 Block::Qsa(m) => {
-                    m.attn.fused_qkv = fused_qkv;
+                    m.attn.set_fused_qkv(fused_qkv);
                     &mut m.ffn
                 }
             };

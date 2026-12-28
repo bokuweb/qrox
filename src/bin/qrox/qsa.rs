@@ -25,7 +25,9 @@ pub struct Layer {
     ))]
     panels: (super::panel::Projection<64>, super::panel::Projection<128>),
     qkv: Matrix,
-    pub(super) fused_qkv: bool,
+    // If present, qkv contains only Q. K and V live in separate GGUF ranges.
+    separate_kv: Option<[Matrix; 2]>,
+    fused_qkv: bool,
     out: Matrix,
     qnorm: Vec<f32>,
     knorm: Vec<f32>,
@@ -285,6 +287,24 @@ fn selected(pooled: &[[f32; 128]], query: &[f32; 512], tokens: usize) -> Vec<usi
     rows
 }
 impl Layer {
+    fn join_qkv(&mut self) {
+        if let Some([k, v]) = self.separate_kv.take() {
+            self.qkv.rows += k.rows + v.rows;
+            let blocks = self.qkv.blocks.make_mut();
+            blocks.reserve_exact(k.blocks.len() + v.blocks.len());
+            blocks.extend_from_slice(&k.blocks);
+            blocks.extend_from_slice(&v.blocks);
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(super) fn set_fused_qkv(&mut self, enabled: bool) {
+        if enabled {
+            self.join_qkv();
+        }
+        self.fused_qkv = enabled;
+    }
+
     fn append(
         &self,
         cache: &mut Cache,
@@ -332,6 +352,9 @@ impl Layer {
         target_feature = "fma"
     ))]
     pub(super) fn configure_panels(&mut self, enabled: bool, release: bool) -> (usize, usize) {
+        if enabled {
+            self.join_qkv();
+        }
         let mut packed = 0;
         let mut freed = 0;
         for (bytes, m) in [
@@ -380,6 +403,17 @@ impl Layer {
         ))]
         if self.panels.0.enabled {
             return self.panels.0.apply(xs.as_flattened(), first);
+        }
+        if let Some([k, v]) = &self.separate_kv {
+            let mut out = vec![[0.; N]; 9216 - first];
+            let (q, kv) = out.split_at_mut(8192 - first);
+            let x = xs.as_flattened();
+            if !kv_only {
+                multiply_into(&self.qkv.blocks, x, q);
+            }
+            multiply_into(&k.blocks, x, &mut kv[..512]);
+            multiply_into(&v.blocks, x, &mut kv[512..]);
+            return out;
         }
         let weights = &self.qkv.blocks[first * 64..];
         let mut out = vec![[0.; N]; self.qkv.rows - first];
@@ -637,13 +671,9 @@ impl Attention for Layer {
             }
             Ok(m)
         };
-        let mut qkv = matrix("attn_q", 2048, 8192)?;
-        qkv.blocks.make_mut().reserve_exact(1024 * 64);
+        let qkv = matrix("attn_q", 2048, 8192)?;
         let k = matrix("attn_k", 2048, 512)?;
         let v = matrix("attn_v", 2048, 512)?;
-        qkv.rows += k.rows + v.rows;
-        qkv.blocks.make_mut().extend_from_slice(&k.blocks);
-        qkv.blocks.make_mut().extend_from_slice(&v.blocks);
         let out = matrix("attn_output", 4096, 2048)?;
         let mut norm = |s, len| -> io::Result<Vec<f32>> {
             let (_, data) = idx.load(r, &name(s), None, [len, 1, 1, 1])?;
@@ -655,8 +685,9 @@ impl Attention for Layer {
                 .map(f32::from_le_bytes)
                 .collect())
         };
-        Ok(Self {
+        let mut layer = Self {
             qkv,
+            separate_kv: Some([k, v]),
             #[cfg(all(
                 feature = "runtime",
                 target_arch = "x86_64",
@@ -674,7 +705,13 @@ impl Attention for Layer {
             iknorm: norm("indexer.k_norm", 128)?,
             iq: idx.bf16(r, &name("indexer.q_proj"), 512)?,
             ik: idx.bf16(r, &name("indexer.k_proj"), 128)?,
-        })
+        };
+        #[cfg(feature = "runtime")]
+        if idx.map_q8 {
+            return Ok(layer);
+        }
+        layer.join_qkv();
+        Ok(layer)
     }
     fn step(&self, c: &mut Cache, x: &[f32; 2048]) -> [f32; 2048] {
         self.run(std::array::from_mut(c), std::array::from_ref(x))[0]
@@ -795,6 +832,7 @@ fn test_layer() -> Layer {
         ))]
         panels: Default::default(),
         qkv: empty(),
+        separate_kv: None,
         fused_qkv: false,
         out: empty(),
         qnorm: vec![1.; 256],
@@ -1852,4 +1890,68 @@ fn profile_subgroup_kv() {
             );
         }
     }
+}
+
+#[test]
+#[cfg(feature = "runtime")]
+#[ignore = "requires immutable Qwen4 GGUF, set QROX_FIRST_SHARD"]
+fn mapped_qkv() {
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let mut idx = Index::scan(&mut r).unwrap();
+    let start = std::time::Instant::now();
+    let regular = Layer::load(&idx, &mut r, 3).unwrap();
+    let copied = start.elapsed();
+    // SAFETY: the test fixture must remain immutable while the layers are live.
+    idx.expert_map = Some(std::sync::Arc::new(unsafe {
+        memmap2::Mmap::map(r.get_ref()).unwrap()
+    }));
+    idx.map_q8 = true;
+    let start = std::time::Instant::now();
+    let mut mapped = Layer::load(&idx, &mut r, 3).unwrap();
+    eprintln!("layer=3 copy={copied:?} mapped={:?}", start.elapsed());
+    assert!(mapped.separate_kv.is_some());
+    fn check<const N: usize>(regular: &Layer, mapped: &Layer) {
+        let x: [_; N] = std::array::from_fn(crate::gdn::sample);
+        for kv in [false, true] {
+            let mut times = [vec![], vec![]];
+            for i in 0..24 {
+                let mut outputs = [vec![], vec![]];
+                for j in [i % 2, 1 - i % 2] {
+                    let now = std::time::Instant::now();
+                    outputs[j] = [regular, mapped][j].projections(&x, kv);
+                    if i >= 4 {
+                        times[j].push(now.elapsed().as_nanos());
+                    }
+                }
+                assert!(outputs[0]
+                    .as_flattened()
+                    .iter()
+                    .zip(outputs[1].as_flattened())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+            let ns = times.map(|mut t| {
+                t.sort_unstable();
+                (t[9] + t[10]) / 2
+            });
+            eprintln!(
+                "n={N} kv={kv} fused={} copy_vs_mapped_ns={ns:?}",
+                mapped.fused_qkv
+            );
+        }
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            check::<1>(&regular, &mapped);
+            check::<6>(&regular, &mapped);
+            mapped.set_fused_qkv(true);
+            assert!(mapped.separate_kv.is_none());
+            check::<1>(&regular, &mapped);
+            check::<6>(&regular, &mapped);
+        });
 }

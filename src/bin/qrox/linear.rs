@@ -1238,7 +1238,7 @@ fn profile_fused_layers() {
             run(
                 Linear::<super::qsa::Layer>::load(&mut r, &idx, 3).unwrap(),
                 3,
-                |a, fused| a.fused_qkv = fused,
+                |a, fused| a.set_fused_qkv(fused),
             );
         });
 }
