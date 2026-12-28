@@ -36,6 +36,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 [IQ4_XS の入力変換](profiles/rust-iq4-planes.md) は `QROX_IQ4_PLANES=1` で試せる。EPYC 9V45 の合成試験で従来の共有版に比べ、6位置の選択分布を近似した128行列で1.32倍、FFN 1層の6位置で1.07倍。
 
+[IQ4_XS の複数入力の加算](profiles/rust-iq4-planes.md#iq4_xs-の複数入力の加算をまとめる) は AMD の AVX-512 VNNI・BW・AVX2 対応ビルドで入力変換と併用する。EPYC 9V45 の合成 Expert 処理が6位置で5.3〜6.8%短縮。`QROX_IQ4_FOLD=0` で無効にできる。
+
 [大きな Q8_0 行列の分割数](profiles/rust-q8-tasks.md) は `QROX_Q8_TASKS=1,2,4,8,16` でラウンドごとに比較できる。既定はワーカーあたり2タスク。
 
 [単独生成の Q8_0 行数比較](profiles/rust-single-q8.md) は `QROX_SINGLE_Q8` で切り替える。AVX-512 VNNI ビルドでは `QROX_SINGLE_Q8=auto QROX_PACK_SINGLE=auto` で大きな投影に使う入力の符号補正も起動時に比較できる。符号補正の事前計算は既定で無効。

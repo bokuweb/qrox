@@ -43,3 +43,27 @@ cargo test --locked --release --bin qrox -- grouped_projections_match_individual
 | 30 | 9226 | 6665 | 6170 | 1.08 |
 
 1回のジョブの結果で、他の量子化形式にも数%の変動がある。Q6_K の行列にはこの変更は適用されない。c7a.8xlarge の実モデル全体での測定は未実施。
+
+## IQ4_XS の複数入力の加算をまとめる
+
+同じ Expert に集まった2〜6入力の内積について、各入力の16個の部分和を AVX-512 でまとめて加算する。4入力ずつ処理し、残りは2入力と1入力に分ける。整数の部分和を入力ごとに分離してから、従来と同じ順番で浮動小数点のスケールを掛けて足す。追加の重みや変換済みモデルは不要。単一入力の計算は従来通り。
+
+[EPYC 9V45 での試作比較](https://github.com/bokuweb/qrox/actions/runs/52301123282) は4スレッド。実モデルの Expert 選択記録から96個を等間隔で選び、合成入力と合成重みで gate と up に IQ4_XS、down に Q5_K を使用した。計測区間は Expert の並べ替えから重み付き加算まで。ルーター、共有 Expert、Attention を含まない。方式を巡回して同じ選択記録での出力を全要素ビット照合。各回の表の数値は記録ごとの処理時間比（変更後 / 変更前）の中央値。1未満で短縮。
+
+| 試作時の方式 | 位置数 | 1回目 | 2回目 | 3回目 |
+|---|---:|---:|---:|---:|
+| 単一入力で4ブロックずつ加算 | 1 | 1.0472 | 0.9967 | 1.0452 |
+| 複数入力の加算をまとめる | 6 | 0.9547 | 0.9740 | 0.9539 |
+| 両方 | 6 | 0.9478 | 0.9671 | 0.9652 |
+
+単一入力の試作は削除した。複数入力の加算は AMD の AVX-512 VNNI・BW・AVX2 対応ビルドの生成時に IQ4_PLANES と併用する。`QROX_IQ4_FOLD=0` で解除できる。実モデルの6件の完了時間、単独生成速度への影響は未測定。
+
+```sh
+export RUSTFLAGS="-C target-cpu=native" QROX_PROFILE_IQFOLD=1 QROX_ROUTES_ONLY=1
+cargo test --locked --release --lib iq4::
+for i in 1 2 3; do
+  cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture
+done
+```
+
+[採用版の再測定](https://github.com/bokuweb/qrox/actions/runs/52301400695) でも EPYC 9V45 を使用した。down の Q5_K についても両条件で通常の Q45_FOLD を有効にし、IQ4_XS の複数入力の加算だけを交互に切り替えた。6位置での時間比は順に0.9404、0.9470、0.9316で、各96件中69件、66件、75件で短縮した。試作時と比較条件が異なるため、表の値と合算しない。
