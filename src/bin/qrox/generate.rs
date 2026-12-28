@@ -2826,6 +2826,35 @@ fn prefill_preserves_residuals_across_cache_updates() {
             a == b,
             "first incremental residual mismatch at layer {layer}"
         );
+
+        // Six independent caches, with one more position after the full tile.
+        let mut serial: [A::Cache; 6] = Default::default();
+        let mut batched: [A::Cache; 6] = Default::default();
+        let mut tile: Vec<Position<6>> = samples()
+            .into_iter()
+            .cycle()
+            .take(41)
+            .map(|x| (x.try_into().unwrap(), [[0.; 2048]; 6]))
+            .collect();
+        let mut expected = tile.clone();
+        for (rows, _) in &mut expected {
+            for (state, row) in serial.iter_mut().zip(rows) {
+                m.step(state, row);
+            }
+        }
+        tile_block(
+            &m,
+            &mut batched,
+            &mut tile,
+            &mut Default::default(),
+            Schedule::Grouped { parallel_mix: true },
+            240,
+            None,
+        );
+        assert!(
+            tile == expected,
+            "six-sequence residual mismatch at layer {layer}"
+        );
     }
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)

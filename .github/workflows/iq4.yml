@@ -30,6 +30,10 @@ jobs:
           export RUSTFLAGS="-C target-cpu=native"
           rustc -C target-cpu=native --print cfg | grep -E 'avx512(vnni|bw)' || true
           if [[ "${{ inputs.width }}" == true ]]; then
+            if ! grep -qw avx512_vnni /proc/cpuinfo; then
+              echo 'Skipping wide prefill benchmark without AVX-512 VNNI'
+              exit 0
+            fi
             QROX_PROFILE_WIDTH=1 cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture --test-threads=1
             exit 0
           fi
