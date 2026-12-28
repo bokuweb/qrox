@@ -57,6 +57,7 @@ struct Execution {
     template: bool,
     template_only: bool,
     records: bool,
+    columns: bool,
     reuse: bool,
     direct: bool,
     parallel_mix: bool,
@@ -317,6 +318,7 @@ pub fn run(
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
     let direct = flags("QROX_LOOKUP_DIRECT", "0")?;
     let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
+    let columns = flags("QROX_COLUMNS", "0")?;
     let records = flags("QROX_RECORDS", "0")?;
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
@@ -593,13 +595,18 @@ pub fn run(
             reuse: grouped && reuse[round % reuse.len()],
             lookup: lookup[round % lookup.len()]
                 || template[round % template.len()]
+                || columns[round % columns.len()]
                 || records[round % records.len()]
                 || only[round % only.len()],
+            columns: columns[round % columns.len()],
             records: records[round % records.len()],
             template: template[round % template.len()] || only[round % only.len()],
             template_only: only[round % only.len()],
         };
-        println!("records={}", execution.records);
+        println!(
+            "records={} columns={}",
+            execution.records, execution.columns
+        );
         println!("verify36={}", execution.verify36);
         println!(
             "ffn36={} template_only={}",
@@ -1035,6 +1042,120 @@ fn rust_template_draft(ids: &[u64], prompt: usize) -> Option<[u64; 5]> {
         }
     }
     None
+}
+
+fn propose(
+    row: &[u64],
+    prompt: usize,
+    records: bool,
+    columns: bool,
+    template: bool,
+    only: bool,
+) -> Option<[u64; 5]> {
+    if records {
+        if let Some(g) = record_draft(row, prompt) {
+            return Some(g);
+        }
+    }
+    if columns {
+        if let Some(g) = column_draft(row, prompt) {
+            return Some(g);
+        }
+    }
+    if only {
+        return template_draft(row, prompt);
+    }
+    if template {
+        if let Some(g) = template_draft(row, prompt) {
+            return Some(g);
+        }
+    }
+    draft(row)
+}
+
+// Match adjacent input rows to two output records. Use the observed
+// separator and trailing field, never predict the free-form middle.
+fn column_draft(ids: &[u64], prompt: usize) -> Option<[u64; 5]> {
+    ids.get(..prompt)?;
+    let n = ids.len();
+    let mut result = None;
+    for b in n.saturating_sub(64).max(prompt.saturating_sub(32))..=n.checked_sub(6)? {
+        let end = b.min(prompt);
+        let offset = end.saturating_sub(8192);
+        let source = &ids[offset..end];
+        for (j, _) in source
+            .windows(4)
+            .enumerate()
+            .skip(1)
+            .filter(|(_, w)| *w == &ids[b..b + 4])
+            .take(8)
+        {
+            let delim = source[j - 1];
+            let Some(width @ 7..=96) = source[j..].iter().take(97).position(|&x| x == delim) else {
+                continue;
+            };
+            if j < width + 2 {
+                continue;
+            }
+            let i = j - width - 1;
+            if source[i - 1] != delim || source[i..i + 4] == source[j..j + 4] {
+                continue;
+            }
+            let next = j + width + 1;
+            if source.get(next + width) != Some(&delim) {
+                continue;
+            }
+            // Both source rows and the next key must precede the example.
+            for a in b.saturating_sub(96).max(offset + next + width + 1)..=b.saturating_sub(8) {
+                if b - a < 8 || n - b > b - a + 3 || source[i..i + 4] != ids[a..a + 4] {
+                    continue;
+                }
+                for gap in 1..=16.min(b - a - 7) {
+                    let field = b - gap;
+                    let len = ids[a + 4..field]
+                        .iter()
+                        .rev()
+                        .zip(source[i + 4..i + width].iter().rev())
+                        .take(16)
+                        .take_while(|(x, y)| x == y)
+                        .count();
+                    if len < 2
+                        || source[j + width - len..j + width] == source[i + width - len..i + width]
+                    {
+                        continue;
+                    }
+                    let start = field - len;
+                    // At most 8 delimiter tokens, 16 field tokens, 16
+                    // separator tokens and the first 4 tokens of the next row.
+                    let mut buf = [0u64; 44];
+                    let mut used = 0;
+                    let before = (start - a - 4).min(8);
+                    for part in [
+                        &ids[start - before..start],
+                        &source[j + width - len..j + width],
+                        &ids[field..b],
+                        &source[next..next + 4],
+                    ] {
+                        buf[used..used + part.len()].copy_from_slice(part);
+                        used += part.len();
+                    }
+                    for k in 1..=before {
+                        let expected = &buf[before - k..used];
+                        for matched in 1..=expected.len().saturating_sub(5).min(n - b - 6) {
+                            if (matched < k && k > 3) || ids[n - matched..] != expected[..matched] {
+                                continue;
+                            }
+                            let guess = expected[matched..matched + 5].try_into().unwrap();
+                            if result.replace(guess).is_some_and(|old| old != guess) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result
 }
 
 // Match the longest recent suffix. Overlap allows short periodic continuations.
@@ -1614,18 +1735,14 @@ impl Model {
                         .iter()
                         .zip(ids.iter())
                         .map(|(row, input)| {
-                            if execution.records {
-                                if let Some(guess) = record_draft(row, input.len()) {
-                                    return Some(guess);
-                                }
-                            }
-                            if execution.template_only {
-                                template_draft(row, input.len())
-                            } else if execution.template {
-                                template_draft(row, input.len()).or_else(|| draft(row))
-                            } else {
-                                draft(row)
-                            }
+                            propose(
+                                row,
+                                input.len(),
+                                execution.records,
+                                execution.columns,
+                                execution.template,
+                                execution.template_only,
+                            )
                         })
                         .collect::<Option<Vec<_>>>()
                     {
@@ -2038,5 +2155,129 @@ fn parcel_separator_is_not_a_source_newline() {
         assert_eq!(template_draft(&ids, prompt), None);
         ids.extend_from_within(prompt - 3..prompt);
         assert_eq!(template_draft(&ids, prompt).unwrap(), ids[32..37]);
+    }
+}
+
+#[test]
+fn replay_columns() {
+    let read = |path: String| {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|s| {
+                s.split_whitespace()
+                    .map(|x| x.parse::<u64>().unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    for (case, expected) in [
+        ("lookup-format", [25, 30]),
+        ("remapped6", [150, 180]),
+        ("parcel", [50, 50]),
+        ("lookup-copy", [50, 50]),
+        ("lookup-cycle", [29, 29]),
+        ("parcel6", [150, 150]),
+    ] {
+        let (prompts, outputs) = if case == "remapped6" {
+            // Synthetic renumbering preserves equality, not language semantics.
+            let expand = |values: &[u64]| {
+                (0..6)
+                    .map(|i| values.iter().map(|x| x + 100 * i).collect::<Vec<u64>>())
+                    .collect::<Vec<_>>()
+            };
+            let mut prompts = expand(&read("profiles/m1-qwen4/lookup-format.ids".into())[0]);
+            if !cfg!(debug_assertions) {
+                for row in &mut prompts {
+                    row.splice(..0, 100000..100000 + (4127 - row.len()) as u64);
+                }
+            }
+            (
+                prompts,
+                expand(&read("profiles/m1-qwen4/replay/lookup-format.ids".into())[0]),
+            )
+        } else {
+            (
+                read(format!("profiles/m1-qwen4/{case}.ids")),
+                read(format!("profiles/m1-qwen4/replay/{case}.ids")),
+            )
+        };
+        assert_eq!(prompts.len(), outputs.len());
+        for (columns, want) in [false, true].into_iter().zip(expected) {
+            let mut rows = prompts.clone();
+            for (row, output) in rows.iter_mut().zip(&outputs) {
+                row.push(output[0]);
+            }
+            let mut attempts = 0;
+            let mut accepted = 0;
+            let mut steps = 0;
+            let mut cooldown = 0;
+            let start = Instant::now();
+            loop {
+                let n = rows[0].len() - prompts[0].len();
+                if n == outputs[0].len() {
+                    break;
+                }
+                steps += 1;
+                let guesses = if cooldown == 0 && n + 6 <= outputs[0].len() {
+                    rows.iter()
+                        .zip(&prompts)
+                        .map(|(row, p)| propose(row, p.len(), true, columns, !columns, false))
+                        .collect::<Option<Vec<_>>>()
+                } else {
+                    None
+                };
+                if let Some(guesses) = guesses {
+                    let mut advance = None;
+                    for ((row, out), g) in rows.iter_mut().zip(&outputs).zip(guesses) {
+                        attempts += 1;
+                        row.extend(g);
+                        let kept = commit_draft(row, out[n..n + 6].try_into().unwrap());
+                        if let Some(k) = advance {
+                            assert_eq!(k, kept);
+                        }
+                        advance = Some(kept);
+                        accepted += kept - 1;
+                        if kept < 6 {
+                            cooldown = 9;
+                        }
+                    }
+                } else {
+                    if cooldown > 0 {
+                        cooldown -= 1;
+                    }
+                    for (row, out) in rows.iter_mut().zip(&outputs) {
+                        row.push(out[n]);
+                    }
+                }
+            }
+            println!(
+                "replay={case} columns={columns} steps={steps} accepted={accepted}/{} us={}",
+                attempts * 5,
+                start.elapsed().as_micros()
+            );
+            assert_eq!(accepted, want);
+            for ((row, p), out) in rows.iter().zip(&prompts).zip(&outputs) {
+                assert_eq!(&row[p.len()..], out);
+            }
+        }
+    }
+}
+
+#[test]
+fn columns_require_neighboring_source_rows() {
+    let mut ids = vec![
+        99, 1, 2, 3, 4, 5, 6, 7, 99, 8, 9, 10, 11, 12, 13, 14, 99, 15, 16, 17, 18, 19, 20, 21, 99,
+    ];
+    let n = ids.len();
+    ids.extend([
+        1, 2, 3, 4, 50, 51, 52, 53, 6, 7, 54, 55, 56, 8, 9, 10, 11, 50, 60, 52, 53,
+    ]);
+    assert_eq!(column_draft(&ids, n), Some([13, 14, 54, 55, 56]));
+    assert_eq!(column_draft(&ids, ids.len() + 1), None);
+    ids[n - 1] = 98;
+    assert_eq!(column_draft(&ids, n), None);
+    for i in 0..ids.len() {
+        assert_eq!(column_draft(&ids[..i], n.min(i)), None);
     }
 }
