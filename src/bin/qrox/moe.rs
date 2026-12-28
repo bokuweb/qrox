@@ -265,7 +265,7 @@ thread_local! {
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
-    pub(super) static Q6_ROWS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -332,9 +332,9 @@ impl Matrix {
             12 => project_k::<144>(w, x, y),
             13 => project_k::<176>(w, x, y),
             #[cfg(feature = "runtime")]
-            14 if Q6_ROWS4.get() && matches!(x.len(), 2 | 8) => match x.len() {
-                2 => q6::matvec_rows4::<2>(w, x.try_into().unwrap(), y),
-                _ => q6::matvec_rows4::<8>(w, x.try_into().unwrap(), y),
+            14 if Q6_BLOCKS4.get() && matches!(x.len(), 2 | 8) => match x.len() {
+                2 => q6::matvec_blocks4::<2>(w, x.try_into().unwrap(), y),
+                _ => q6::matvec_blocks4::<8>(w, x.try_into().unwrap(), y),
             },
             #[cfg(feature = "runtime")]
             14 if Q6_CENTERED.get() >= 1 && matches!(x.len(), 2 | 8) => match x.len() {
@@ -2314,7 +2314,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                 SHARE_Q45.set(mode != 0);
                 SHARE_IQ4.set(mode != 0);
                 IQ4_PLANES.set(mode == 2);
-                Q6_ROWS4.set(kind == 14 && mode == 7);
+                Q6_BLOCKS4.set(kind == 14 && mode == 7);
                 Q6_FUSED.set(kind == 14 && mode >= 5);
                 Q6_FOLD.set(kind == 14 && matches!(mode, 2 | 4 | 6 | 7));
                 Q6_CENTERED.set(if kind == 14 && mode != 0 && q6::HAS_CENTERED {

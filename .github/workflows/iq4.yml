@@ -40,7 +40,7 @@ jobs:
           if [[ "${{ inputs.fold }}" == true ]]; then
             if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
             export QROX_ROUTES_ONLY=1
-            cargo test --locked --release --lib -- rows4_matches_single fold_columns_preserves_independent_wrapping_sums centered_extremes_match_scalar column_bias_matches_signed_extremes
+            cargo test --locked --release --lib -- blocks4_matches_single fold_columns_preserves_independent_wrapping_sums centered_extremes_match_scalar column_bias_matches_signed_extremes
             cargo test --locked --release --bin qrox grouped_projections_match_individual_experts
             for i in 1 2 3; do
               cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture

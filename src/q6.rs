@@ -409,8 +409,8 @@ fn correction_seeds<const K: usize, const C: usize>(
 }
 
 /// A single activation has no other columns to reduce with. Combine
-/// four independent output rows instead, keeping the K addition order.
-pub fn matvec_rows4<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
+/// four consecutive GGUF blocks instead, keeping the K addition order.
+pub fn matvec_blocks4<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
     if !matches!(K, 2 | 8) || y.len().checked_mul(K * 210) != Some(w.len()) {
         return false;
     }
@@ -422,23 +422,30 @@ pub fn matvec_rows4<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> 
     ))]
     {
         let seeds = correction_seeds::<K, 4>(x);
-        let (rows, tail) = y.as_chunks_mut::<4>();
-        let (body, rest) = w.split_at(rows.len() * 4 * K * 210);
-        for (tile, dst) in body.chunks_exact(4 * K * 210).zip(rows) {
-            let blocks = tile.as_chunks::<210>().0;
-            let mut acc = [0f32; 4];
-            for k in 0..K {
-                let parts = core::array::from_fn::<_, 4, _>(|r| {
-                    dot_partials(&blocks[r * K + k], [&x[k]], Some([&seeds[k]])).0[0]
+        // K=2 covers two rows per group, K=8 uses two groups per row.
+        let count = if K == 2 { 2 } else { 1 };
+        let n = y.len() / count * count;
+        let (rows, tail) = y.split_at_mut(n);
+        let (body, rest) = w.split_at(n * K * 210);
+        for (tile, dst) in body
+            .chunks_exact(count * K * 210)
+            .zip(rows.chunks_exact_mut(count))
+        {
+            let mut acc = [0f32; 2];
+            for (g, group) in tile.as_chunks::<840>().0.iter().enumerate() {
+                let blocks = group.as_chunks::<210>().0;
+                let parts = core::array::from_fn::<_, 4, _>(|i| {
+                    let k = (4 * g + i) % K;
+                    dot_partials(&blocks[i], [&x[k]], Some([&seeds[k]])).0[0]
                 });
                 let v = crate::q45::fold_columns(parts);
-                for r in 0..4 {
-                    let b = &blocks[r * K + k];
+                for i in 0..4 {
+                    let b = &blocks[i];
                     let d = crate::q45::half([b[208], b[209]]);
-                    acc[r] += d * x[k].d * v[r] as f32;
+                    acc[i / K] += d * x[(4 * g + i) % K].d * v[i] as f32;
                 }
             }
-            *dst = acc;
+            dst.copy_from_slice(&acc[..count]);
         }
         matvec::<false>(rest, x, tail)
     }
@@ -454,7 +461,7 @@ pub fn matvec_rows4<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> 
 }
 
 #[test]
-fn rows4_matches_single() {
+fn blocks4_matches_single() {
     fn check<const K: usize>() {
         let mut seed = 1781u32;
         let mut byte = || {
@@ -477,10 +484,10 @@ fn rows4_matches_single() {
             let mut actual = [0.; 11];
             let data = &w[..n * K * 210];
             assert!(matvec::<false>(data, &x, &mut expected[..n]));
-            assert!(matvec_rows4(data, &x, &mut actual[..n]));
+            assert!(matvec_blocks4(data, &x, &mut actual[..n]));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
         }
-        assert!(!matvec_rows4(&w[1..], &x, &mut [0.; 11]));
+        assert!(!matvec_blocks4(&w[1..], &x, &mut [0.; 11]));
     }
     check::<2>();
     check::<8>();
