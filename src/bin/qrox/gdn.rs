@@ -91,33 +91,67 @@ impl Layer {
         assert!(matvec(&self.qkvz.blocks, &blocks, &mut qkv));
         self.convolve(h, ba, qkv)
     }
-    fn convolve(&self, h: &mut History, ba: [f32; 64], mut qkv: Vec<f32>) -> Input {
+    fn unpack(&self, ba: [f32; 64], mut qkv: Vec<f32>) -> Input {
         let z = qkv.split_off(8192);
         let beta = std::array::from_fn(|i| sigmoid(ba[i]));
         let g = std::array::from_fn(|i| {
             let v = ba[i + H] + self.bias[i];
             (v.max(0.) + (-v.abs()).exp().ln_1p()) * self.a[i]
         });
+        Input { qkv, g, beta, z }
+    }
+    fn channel(&self, i: usize, values: &mut [f32], history: &mut [[f32; 3]]) {
+        let start = i * D;
+        for ((v, hist), w) in values
+            .iter_mut()
+            .zip(history)
+            .zip(self.conv[start * 4..].as_chunks::<4>().0)
+        {
+            let y = hist[0] * w[0] + hist[1] * w[1] + hist[2] * w[2] + *v * w[3];
+            *hist = [hist[1], hist[2], *v];
+            *v = y * sigmoid(y);
+        }
+        if start < 4096 {
+            let scale = (values.iter().map(|x| x * x).sum::<f32>() + EPS)
+                .sqrt()
+                .recip();
+            for x in values {
+                *x *= scale
+            }
+        }
+    }
+    #[cfg(feature = "runtime")]
+    fn temporal_inputs(
+        &self,
+        h: &mut History,
+        bas: &[[f32; 6]; 64],
+        qkvzs: &[[f32; 6]],
+    ) -> [Input; 6] {
+        use rayon::prelude::*;
+        let mut inputs = std::array::from_fn(|i| {
+            self.unpack(
+                bas.map(|row| row[i]),
+                qkvzs.iter().map(|row| row[i]).collect(),
+            )
+        });
+        h.past.resize(8192, [0.; 3]);
+        let [a, b, c, d, e, f] = inputs.each_mut().map(|x| x.qkv.par_chunks_mut(D));
+        (h.past.par_chunks_mut(D), a, b, c, d, e, f)
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(i, (hist, a, b, c, d, e, f))| {
+                for values in [a, b, c, d, e, f] {
+                    self.channel(i, values, hist);
+                }
+            });
+        inputs
+    }
+    fn convolve(&self, h: &mut History, ba: [f32; 64], qkv: Vec<f32>) -> Input {
+        let mut input = self.unpack(ba, qkv);
+        let qkv = &mut input.qkv;
         h.past.resize(8192, [0.; 3]);
         let channels = |(i, (values, history)): (usize, (&mut [f32], &mut [[f32; 3]]))| {
-            let start = i * D;
-            for ((v, hist), w) in values
-                .iter_mut()
-                .zip(history)
-                .zip(self.conv[start * 4..].as_chunks::<4>().0)
-            {
-                let y = hist[0] * w[0] + hist[1] * w[1] + hist[2] * w[2] + *v * w[3];
-                *hist = [hist[1], hist[2], *v];
-                *v = y * sigmoid(y);
-            }
-            if start < 4096 {
-                let scale = (values.iter().map(|x| x * x).sum::<f32>() + EPS)
-                    .sqrt()
-                    .recip();
-                for x in values {
-                    *x *= scale
-                }
-            }
+            self.channel(i, values, history)
         };
         #[cfg(feature = "runtime")]
         if !h.serial && crate::parallel::active() {
@@ -127,13 +161,13 @@ impl Layer {
                 .enumerate()
                 .with_min_len(4)
                 .for_each(channels);
-            return Input { qkv, g, beta, z };
+            return input;
         }
         qkv.chunks_mut(D)
             .zip(h.past.chunks_mut(D))
             .enumerate()
             .for_each(channels);
-        Input { qkv, g, beta, z }
+        input
     }
     fn gate(&self, input: &Input, y: &mut [f32; V]) {
         for (row, z) in y.chunks_exact_mut(D).zip(input.z.chunks_exact(D)) {
@@ -300,6 +334,8 @@ pub fn profile(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Resul
 pub struct Cache {
     history: History,
     state: State,
+    #[cfg(feature = "runtime")]
+    pub(super) temporal: bool,
 }
 
 #[cfg(feature = "runtime")]
@@ -310,6 +346,16 @@ impl Cache {
 }
 
 impl Layer {
+    #[inline(always)]
+    #[cfg(feature = "runtime")]
+    fn pack_head(&self, inp: &Input, head: usize, rows: &mut [f32], dst: &mut [qrox::q8::Block]) {
+        let mut y = [0.; D];
+        State::head::<true>(inp, head, rows, &mut y);
+        self.gate_head(&mut y, &inp.z[head * D..][..D]);
+        for (block, x) in dst.iter_mut().zip(y.as_chunks::<32>().0) {
+            *block = quant(x);
+        }
+    }
     // Each worker owns a complete head through normalization, gating and quantization.
     #[cfg(feature = "runtime")]
     fn packed_heads(&self, state: &mut State, inp: &Input) -> [qrox::q8::Block; V / 32] {
@@ -324,14 +370,34 @@ impl Layer {
             .zip(blocks.par_chunks_mut(D / 32))
             .enumerate()
             .for_each(|(head, (rows, dst))| {
-                let mut y = [0.; D];
-                State::head::<true>(inp, head, rows, &mut y);
-                self.gate_head(&mut y, &inp.z[head * D..][..D]);
-                for (block, x) in dst.iter_mut().zip(y.as_chunks::<32>().0) {
-                    *block = quant(x);
-                }
+                self.pack_head(inp, head, rows, dst);
             });
         blocks
+    }
+    // Keep one 64 KiB recurrent head on the same worker for six prompt positions.
+    #[cfg(feature = "runtime")]
+    fn temporal_heads(
+        &self,
+        state: &mut State,
+        inputs: &[Input; 6],
+    ) -> [[qrox::q8::Block; V / 32]; 6] {
+        use rayon::prelude::*;
+        let zero = qrox::q8::Block {
+            scale: [0; 2],
+            values: [0; 32],
+        };
+        let mut packed = [[[zero; D / 32]; 6]; H];
+        state
+            .0
+            .par_chunks_mut(D * D)
+            .zip(packed.par_iter_mut())
+            .enumerate()
+            .for_each(|(head, (rows, blocks))| {
+                for (inp, dst) in inputs.iter().zip(blocks) {
+                    self.pack_head(inp, head, rows, dst);
+                }
+            });
+        std::array::from_fn(|t| std::array::from_fn(|i| packed[i / (D / 32)][t][i % (D / 32)]))
     }
     pub fn step(&self, cache: &mut Cache, x: &[f32; 2048]) -> [f32; 2048] {
         let inp = self.prepare(&mut cache.history, x);
@@ -366,12 +432,25 @@ impl Layer {
         let mut qkvzs = vec![[0.; 6]; 12288];
         assert!(matvec6(&self.ba.blocks, &blocks, &mut bas));
         assert!(matvec6(&self.qkvz.blocks, &blocks, &mut qkvzs));
-        let project = |(i, cache): (usize, &mut Cache)| {
-            let inp = self.convolve(
+        let prepare = |i: usize, cache: &mut Cache| {
+            self.convolve(
                 &mut cache.history,
                 bas.map(|row| row[i]),
                 qkvzs.iter().map(|row| row[i]).collect(),
-            );
+            )
+        };
+        #[cfg(feature = "runtime")]
+        if sequential
+            && caches[0].temporal
+            && !caches[0].history.serial
+            && crate::parallel::active()
+        {
+            let inputs = self.temporal_inputs(&mut caches[0].history, &bas, &qkvzs);
+            let packed = self.temporal_heads(&mut caches[0].state, &inputs);
+            return self.output6(packed.as_flattened());
+        }
+        let project = |(i, cache): (usize, &mut Cache)| {
+            let inp = prepare(i, cache);
             #[cfg(feature = "runtime")]
             if !cache.history.serial && crate::parallel::active() {
                 return self.packed_heads(&mut cache.state, &inp);
@@ -400,8 +479,12 @@ impl Layer {
                 caches.iter_mut().enumerate().map(project).collect()
             }
         };
+        self.output6(packed.as_flattened())
+    }
+
+    fn output6(&self, packed: &[qrox::q8::Block]) -> [[f32; 2048]; 6] {
         let mut out = [[0.; 6]; 2048];
-        assert!(matvec6(&self.out.blocks, packed.as_flattened(), &mut out));
+        assert!(matvec6(&self.out.blocks, packed, &mut out));
         std::array::from_fn(|i| std::array::from_fn(|j| out[j][i]))
     }
 }
@@ -566,6 +649,31 @@ fn fused_convolution_and_packing_match_each_step() {
         .num_threads(3)
         .build()
         .unwrap();
+    // Two tiles exercise both the cold start and history carried over a boundary.
+    for tile in 0..2 {
+        let bas = std::array::from_fn(|i| std::array::from_fn(|t| sample(tile * 6 + t)[i]));
+        let rows: Vec<_> = (0..36).flat_map(|j| sample(36 * tile + j)).collect();
+        let projected: Vec<[f32; 6]> = rows.as_chunks::<6>().0.to_vec();
+        let packed = pool.install(|| {
+            let inputs = layer.temporal_inputs(&mut fused.history, &bas, &projected);
+            layer.temporal_heads(&mut fused.state, &inputs)
+        });
+        for (t, blocks) in packed.iter().enumerate() {
+            let inp = layer.convolve(
+                &mut serial.history,
+                bas.map(|r| r[t]),
+                projected.iter().map(|r| r[t]).collect(),
+            );
+            let mut y = serial.state.step::<true>(&inp);
+            layer.gate(&inp, &mut y);
+            for (a, b) in blocks.iter().zip(y.as_chunks::<32>().0.iter().map(quant)) {
+                assert_eq!(a.scale, b.scale);
+                assert_eq!(a.values, b.values);
+            }
+        }
+        assert_eq!(serial.history.past, fused.history.past);
+        assert_eq!(serial.state.0, fused.state.0);
+    }
     for t in 0..7 {
         let ba = sample(t)[..64].try_into().unwrap();
         let x: Vec<_> = (0..6).flat_map(|j| sample(6 * t + j)).collect();
@@ -602,11 +710,12 @@ fn profile_fusion() {
     for layer in [0, 17, 38] {
         let m = Layer::load(&idx, &mut r, layer).unwrap();
         pool.install(|| {
-            for mode in ["single", "prompt", "six"] {
+            for mode in ["single", "prompt", "six", "temporal"] {
                 let mut caches: [[Cache; 6]; 2] = Default::default();
                 for c in &mut caches[0] {
-                    c.set_fusion(false);
+                    c.set_fusion(mode == "temporal");
                 }
+                caches[1][0].temporal = mode == "temporal";
                 let mut times: [Vec<_>; 2] = Default::default();
                 for t in 0..69 {
                     let xs = std::array::from_fn(|i| sample(t * 6 + i));
@@ -615,7 +724,9 @@ fn profile_fusion() {
                         let now = Instant::now();
                         match mode {
                             "single" => outputs[i][0] = m.step(&mut caches[i][0], &xs[0]),
-                            "prompt" => outputs[i] = m.batch6(&mut caches[i][..1], &xs),
+                            "prompt" | "temporal" => {
+                                outputs[i] = m.batch6(&mut caches[i][..1], &xs)
+                            }
                             _ => outputs[i] = m.step6(&mut caches[i], &xs),
                         }
                         if t >= 4 {

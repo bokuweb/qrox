@@ -73,8 +73,10 @@ fn prefill_preserves_generation_after_two_tiles_and_a_tail() {
         .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
         .args(["--generate", "profiles/m1-qwen4/prefill65.ids"])
         .env("QROX_PREDICT", "8")
-        .env("QROX_THREADS", "4,4")
-        .env("QROX_GROUPED", "0,1")
+        .env("QROX_THREADS", "4,4,4")
+        .env("QROX_GROUPED", "0,1,1")
+        .env("QROX_GDN_FUSED", "1")
+        .env("QROX_GDN_TEMPORAL", "0,0,1")
         .output()
         .unwrap();
     assert!(
@@ -84,7 +86,7 @@ fn prefill_preserves_generation_after_two_tiles_and_a_tail() {
     );
     let log = String::from_utf8(run.stdout).unwrap();
     let results: Vec<_> = log.lines().filter(|s| s.starts_with("seq=")).collect();
-    assert_eq!(results, ["seq=0 ids=[10, 19, 10, 20, 10, 21, 10, 22]"; 2]);
+    assert_eq!(results, ["seq=0 ids=[10, 19, 10, 20, 10, 21, 10, 22]"; 3]);
 }
 
 #[cfg(feature = "runtime")]
