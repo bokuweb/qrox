@@ -70,3 +70,9 @@ mode=0 が圧縮版、mode=1 が展開済み版、mode=2 が符号補正版。�
 Blood 版は候補作成と照合の独立試作。40層の検証、状態復元と再計算を含めた[生成計測](../profiles/m1-qwen4/rust-lookup.md)は Rust 版で行った。
 
 M1 Pro、Blood 0.0.25 で `blood bench -k lookup --samples 21` を実行。重複のない4096個の合成 ID を最後まで探索した時間は中央値 5.57 µs、p95 5.91 µs。モデルの検証時間は含まない。
+
+## PLE の6系列射影
+
+[ple.blood](ple.blood) は2048列の FP32 重み1行と、6系列の合成入力を使う。各系列に8個の累積値を持ち、f32x4 を2本ずつ使う。スカラー版と厳密に比較できるよう、テスト値は128分の1刻みにした。
+
+M1 Pro、`blood bench -k ple_ --samples 21`。6系列分の中央値（p95）は系列別 SIMD が1455.4 ns（1595.2 ns）、重み共有 SIMD が864.7 ns（884.5 ns）で1.68倍。キャッシュに収まる1行の合成試験で、Blood は生成ループには未接続。[Rust の実モデル測定](../profiles/m1-qwen4/rust-mix-ple.md)では80 MiBの全行を処理している。

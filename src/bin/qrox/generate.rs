@@ -12,6 +12,8 @@ struct Execution {
     qsa_parallel: bool,
     gdn_fused: bool,
     lookup: bool,
+    parallel_mix: bool,
+    parallel_ple: bool,
 }
 struct Model {
     layers: Vec<Block>,
@@ -71,6 +73,8 @@ pub fn run(
     let options = flags("QROX_GROUPED", "1")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
     let heads = flags("QROX_QSA_PARALLEL", "1")?;
+    let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
+    let mix = flags("QROX_MIX_PARALLEL", "1")?;
     let lookup = flags("QROX_LOOKUP", "0")?;
     if six && lookup.contains(&true) {
         return Err(io::Error::new(
@@ -137,8 +141,12 @@ pub fn run(
             grouped,
             qsa_parallel: parallel,
             gdn_fused: fused,
+            parallel_ple: ple_flags[round % ple_flags.len()],
+            parallel_mix: mix[round % mix.len()],
             lookup: lookup[round % lookup.len()],
         };
+        println!("ple_parallel={}", execution.parallel_ple);
+        println!("mix_parallel={}", execution.parallel_mix);
         let outputs = pool.install(|| {
             if six {
                 model.decode::<6>(r, table, &ids, count, execution)
@@ -162,7 +170,7 @@ fn tile_block<A: Attention, const N: usize>(
     stages: &mut [Duration; 3],
     schedule: Schedule,
 ) {
-    let tail = if N == 1 && matches!(schedule, Schedule::Grouped) {
+    let tail = if N == 1 && matches!(schedule, Schedule::Grouped { .. }) {
         let (groups, tail) = tile.as_chunks_mut::<6>();
         for group in groups {
             let mut res = std::array::from_fn(|i| group[i].0[0]);
@@ -318,7 +326,9 @@ impl Model {
             }
             times[0] += timer.elapsed();
             let schedule = if execution.grouped {
-                Schedule::Grouped
+                Schedule::Grouped {
+                    parallel_mix: execution.parallel_mix,
+                }
             } else if pos < prompt {
                 Schedule::Shared
             } else {
@@ -327,8 +337,26 @@ impl Model {
             for (l, m) in self.layers.iter().enumerate() {
                 if l == 1 {
                     let timer = Instant::now();
-                    for (x, emb) in &mut tile {
-                        if N == 1 {
+                    let parallel = execution.parallel_ple && crate::parallel::active();
+                    let tail = if parallel && N == 1 {
+                        let (groups, tail) = tile.as_chunks_mut::<6>();
+                        for group in groups {
+                            let emb = std::array::from_fn::<_, 6, _>(|i| group[i].1[0]);
+                            self.ple.project_batch(
+                                &mut states[..1],
+                                group.each_mut().map(|(x, _)| &mut x[0]),
+                                emb.each_ref(),
+                            );
+                        }
+                        tail
+                    } else {
+                        &mut tile[..]
+                    };
+                    for (x, emb) in tail {
+                        if parallel {
+                            self.ple
+                                .project_batch(&mut states[..N], x.each_mut(), emb.each_ref());
+                        } else if N == 1 {
                             self.ple.step(&mut states[0], &mut x[0], &emb[0])
                         } else {
                             self.ple
@@ -444,7 +472,7 @@ fn prefill_preserves_residuals_across_cache_updates() {
                 std::slice::from_mut(&mut batched),
                 actual.as_mut_slice().try_into().unwrap(),
                 &mut Default::default(),
-                Schedule::Grouped,
+                Schedule::Grouped { parallel_mix: true },
             );
             assert!(
                 expected == actual,

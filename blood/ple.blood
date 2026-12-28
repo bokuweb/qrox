@@ -1,0 +1,86 @@
+namespace qrox_gdn
+
+// One FP32 projection row with 2048 columns, six consecutive input vectors.
+priv fn ple_row(w: [simd<f32, 4>], x: [simd<f32, 4>], shared: bool) -> [f32; 6] {
+    let z = std.simd.f32x4.splat(0.0)
+    let lo = [z,z,z,z,z,z]
+    let hi = [z,z,z,z,z,z]
+    if shared {
+        for k in 0..256 {
+            let a = w[2*k]
+            let b = w[2*k+1]
+            for j in 0..6 {
+                let p = 512*j + 2*k
+                lo[j] = std.simd.f32x4.add(lo[j], std.simd.f32x4.mul(a,x[p]))
+                hi[j] = std.simd.f32x4.add(hi[j], std.simd.f32x4.mul(b,x[p+1]))
+            }
+        }
+    } else {
+        for j in 0..6 {
+            for k in 0..256 {
+                let p = 512*j + 2*k
+                lo[j] = std.simd.f32x4.add(lo[j], std.simd.f32x4.mul(w[2*k],x[p]))
+                hi[j] = std.simd.f32x4.add(hi[j], std.simd.f32x4.mul(w[2*k+1],x[p+1]))
+            }
+        }
+    }
+    let y: [f32;6] = [0.0,0.0,0.0,0.0,0.0,0.0]
+    for j in 0..6 {
+        let a = std.simd.f32x4.to_array(lo[j])
+        let b = std.simd.f32x4.to_array(hi[j])
+        for i in 0..4 { y[j] = y[j] + a[i] }
+        for i in 0..4 { y[j] = y[j] + b[i] }
+    }
+    y
+}
+
+priv fn ple_data(count: u64, seed: u64) -> Vec<simd<f32,4>> {
+    let v: Vec<simd<f32,4>> = Vec.with_capacity(count)
+    let n = seed
+    for _ in 0..count {
+        let a: [f32;4] = [0.0,0.0,0.0,0.0]
+        for i in 0..4 {
+            n = (n * 48271) % 2147483647
+            a[i] = (n % 257).to_f32() / 128.0 - 1.0
+        }
+        v.push(std.simd.f32x4.from_array(a))
+    }
+    v
+}
+
+test "PLE six FP32 projections agree with scalar" {
+    let w = ple_data(512,17)
+    let x = ple_data(3072,23)
+    let y = ple_row(w,x,true)
+    let r = ple_row(w,x,false)
+    for j in 0..6 {
+        let s: f32 = 0.0
+        for k in 0..512 {
+            let a = std.simd.f32x4.to_array(w[k])
+            let b = std.simd.f32x4.to_array(x[j*512+k])
+            for i in 0..4 { s = s + a[i]*b[i] }
+        }
+        assert y[j] == r[j]
+        assert y[j] == s
+    }
+}
+
+pub fn bench_ple_shared(mut b: std.perf.Bencher) -> u64 {
+    let w = ple_data(512,17)
+    let x = ple_data(3072,23)
+    while b.step() {
+        let y = ple_row(w,x,true)
+        for j in 0..6 { let _ = std.f32.black_box(y[j]) }
+    }
+    6
+}
+
+pub fn bench_ple_separate(mut b: std.perf.Bencher) -> u64 {
+    let w = ple_data(512,17)
+    let x = ple_data(3072,23)
+    while b.step() {
+        let y = ple_row(w,x,false)
+        for j in 0..6 { let _ = std.f32.black_box(y[j]) }
+    }
+    6
+}

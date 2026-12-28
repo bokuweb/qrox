@@ -102,6 +102,43 @@ impl Layer {
             self.inject(&mut states[i], &mut x[i], &keys[i], &values[i])
         }
     }
+    // Share the 80 MiB of projection weights across positions. Only inject
+    // after projection, in sequence order, because the convolution has memory.
+    #[cfg(feature = "runtime")]
+    pub(super) fn project_batch<const N: usize>(
+        &self,
+        states: &mut [State],
+        xs: [&mut Residual; N],
+        emb: [&[f32; 2048]; N],
+    ) {
+        use rayon::prelude::*;
+        assert!(states.len() == 1 || states.len() == N);
+        let project = |w: &[f32]| {
+            let mut out = vec![[0.; N]; w.len() / 2048];
+            out.par_chunks_mut(64)
+                .zip(w.par_chunks(64 * 2048))
+                .for_each(|(dst, rows)| {
+                    for (y, row) in dst.iter_mut().zip(rows.chunks_exact(2048)) {
+                        *y = std::array::from_fn(|i| dot(row, emb[i]));
+                    }
+                });
+            out
+        };
+        let keys = project(&self.key);
+        let values = project(&self.value);
+        let mut key = vec![0.; 8192];
+        let mut value = [0.; 2048];
+        for (i, x) in xs.into_iter().enumerate() {
+            for (v, row) in key.iter_mut().zip(&keys) {
+                *v = row[i];
+            }
+            for (v, row) in value.iter_mut().zip(&values) {
+                *v = row[i];
+            }
+            let slot = i % states.len();
+            self.inject(&mut states[slot], x, &key, &value);
+        }
+    }
     fn inject(&self, c: &mut State, res: &mut Residual, key: &[f32], v: &[f32]) {
         let mut now = Vec::with_capacity(8192);
         for (h, x) in res.iter_mut().enumerate() {
@@ -150,4 +187,43 @@ fn eos_cuts_history() {
     assert_eq!(rows(&cfg, &[2, 3]), rows(&cfg, &[9, 2, 3]));
     assert_eq!(rows(&cfg, &[1, 2, 3])[0], 21 ^ 22);
     assert_eq!(rows(&cfg, &[1, 2, 3])[8], 21 ^ 22 ^ 13);
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires Qwen4 UD-Q4_K_M first shard, set QROX_FIRST_SHARD"]
+fn projected_rows_match_serial_across_convolution_history() {
+    use std::fs::File;
+    use std::io::BufReader;
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            let file = File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap();
+            let mut r = BufReader::new(file);
+            let idx = Index::scan(&mut r).unwrap();
+            let layer = Layer::load(&idx, &mut r).unwrap();
+            for count in [1, 6] {
+                let mut refs: [State; 6] = Default::default();
+                let mut states: [State; 6] = Default::default();
+                for t in 0..(2 * count) {
+                    let emb: [_; 6] = std::array::from_fn(|i| super::gdn::sample(6 * t + i));
+                    let mut expected: [Residual; 6] = emb.map(|row| [row; 4]);
+                    let mut actual = expected;
+                    for i in 0..6 {
+                        layer.step(&mut refs[i % count], &mut expected[i], &emb[i]);
+                    }
+                    layer.project_batch(&mut states[..count], actual.each_mut(), emb.each_ref());
+                    assert!(
+                        expected == actual,
+                        "residuals diverged at step {t}, {count} streams"
+                    );
+                    for i in 0..count {
+                        assert!(refs[i].history == states[i].history);
+                    }
+                }
+            }
+        });
 }

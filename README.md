@@ -13,6 +13,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [長文生成時の QSA 並列化](profiles/m1-qwen4/rust-qsa-parallel.md) では、128位置以降のヘッド分割とインデクサーの並列化を比較した。
 [GDN の状態更新から量子化までの並列化](profiles/m1-qwen4/rust-gdn-fusion.md) は `QROX_GDN_FUSED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。
 [履歴を使った投機的デコード](profiles/m1-qwen4/rust-lookup.md) は単独生成で `QROX_LOOKUP=1` を指定すると有効になる。[Blood の候補探索と照合](blood/lookup.blood) も独立してテストできる。
+[残差混合と入力埋め込みの並列化](profiles/m1-qwen4/rust-mix-ple.md) は `QROX_MIX_PARALLEL` と `QROX_PLE_PARALLEL` で個別に切り替えられる。
 
 [トークン ID から全語彙のスコアまで](profiles/m1-qwen4/rust-forward6.md) は Rust 単体の `--forward6` で PLE と最終出力層を含めて実行する。UD-Q4_K_M の合成入力6件で次トークンの第1候補を固定版 llama.cpp と照合した。
 

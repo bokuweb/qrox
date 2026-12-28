@@ -20,7 +20,9 @@ enum Schedule {
     #[cfg(feature = "runtime")]
     Shared,
     #[cfg(feature = "runtime")]
-    Grouped,
+    Grouped {
+        parallel_mix: bool,
+    },
 }
 pub type Residual = [[f32; 2048]; 4];
 struct Mix {
@@ -80,6 +82,46 @@ impl Mix {
             }
         }
         let low = multiply::<N>(&self.down, &normed);
+        self.finish(&normed, &low, false)
+    }
+    // Keep each stream's reduction order and quantization exactly as in mix().
+    #[cfg(feature = "runtime")]
+    fn mix6_parallel(&self, residual: &[Residual; 6]) -> [Branch; 6] {
+        use rayon::prelude::*;
+        let mut normed = vec![0.; 8192 * 6];
+        let mut packed = vec![
+            qrox::q8::Block {
+                scale: [0; 2],
+                values: [0; 32]
+            };
+            256 * 6
+        ];
+        normed
+            .par_chunks_mut(2048)
+            .zip(packed.par_chunks_mut(64))
+            .enumerate()
+            .for_each(|(i, (dst, blocks))| {
+                let stream = &residual[i / 4][i % 4];
+                let weights = &self.norm[i % 4 * 2048..][..2048];
+                let ss = stream.iter().map(|v| (*v * *v) as f64).sum::<f64>();
+                let inv = ((ss / 2048.) as f32 + 1e-6).sqrt().recip();
+                for ((d, x), w) in dst.iter_mut().zip(stream).zip(weights) {
+                    *d = x * inv * w;
+                }
+                for (b, row) in blocks.iter_mut().zip(dst.as_chunks::<32>().0) {
+                    *b = quant(row);
+                }
+            });
+        let mut low = vec![[0.; 6]; self.down.rows];
+        assert!(matvec6(&self.down.blocks, &packed, &mut low));
+        self.finish(&normed, &low, true)
+    }
+    fn finish<const N: usize>(
+        &self,
+        normed: &[f32],
+        low: &[[f32; N]],
+        _parallel: bool,
+    ) -> [Branch; N] {
         let mut hidden = Vec::with_capacity(N * 256);
         for i in 0..N {
             for row in &low[..256] {
@@ -88,7 +130,7 @@ impl Mix {
             }
         }
         let gate = multiply::<N>(&self.up, &hidden);
-        std::array::from_fn(|i| {
+        let branch = |i: usize| {
             let mut input = [0.; 2048];
             for (k, row) in gate.iter().enumerate() {
                 input[k % 2048] += normed[8192 * i + k] * sigmoid(row[i]);
@@ -104,7 +146,20 @@ impl Mix {
                     std::array::from_fn(|k| 2. * sigmoid(low[256 + k][i] * 0.25))
                 },
             }
-        })
+        };
+        #[cfg(feature = "runtime")]
+        if _parallel {
+            use rayon::prelude::*;
+            let mut out = std::array::from_fn(|_| Branch {
+                input: [0.; 2048],
+                inject: [0.; 4],
+            });
+            out.par_iter_mut()
+                .enumerate()
+                .for_each(|(i, b)| *b = branch(i));
+            return out;
+        }
+        std::array::from_fn(branch)
     }
 }
 impl Branch {
@@ -187,8 +242,17 @@ impl<A: Attention> Linear<A> {
         stages: &mut [std::time::Duration; 3],
         schedule: Schedule,
     ) {
+        let mix = |m: &Mix, res: &[Residual; 6]| {
+            #[cfg(feature = "runtime")]
+            if matches!(schedule, Schedule::Grouped { parallel_mix: true })
+                && crate::parallel::active()
+            {
+                return m.mix6_parallel(res);
+            }
+            m.mix(res)
+        };
         let start = Instant::now();
-        let a = self.attn_mix.mix(res);
+        let a = mix(&self.attn_mix, res);
         let after_mix = Instant::now();
         let y = self
             .attn
@@ -197,7 +261,7 @@ impl<A: Attention> Linear<A> {
             a[i].combine(&mut res[i], &y[i]);
         }
         let after_attn = Instant::now();
-        let f = self.ffn_mix.mix(res);
+        let f = mix(&self.ffn_mix, res);
         let after_mix2 = Instant::now();
         self.apply_ffn6(res, &f, schedule);
         stages[2] += after_mix2.elapsed();
@@ -207,7 +271,7 @@ impl<A: Attention> Linear<A> {
     fn apply_ffn6(&self, res: &mut [Residual; 6], f: &[Branch; 6], _schedule: Schedule) {
         #[cfg(feature = "runtime")]
         if crate::parallel::active() {
-            if matches!(_schedule, Schedule::Grouped) {
+            if matches!(_schedule, Schedule::Grouped { .. }) {
                 let y = self.ffn.grouped(f.each_ref().map(|b| &b.input));
                 for i in 0..6 {
                     f[i].combine(&mut res[i], &y[i]);
