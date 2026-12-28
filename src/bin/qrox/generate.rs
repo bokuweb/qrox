@@ -508,8 +508,8 @@ pub fn run(
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
-    // Verification of up to six positions can write the first recurrent update
-    // directly into the spare buffer. Longer drafts still take a snapshot.
+    // Verification can write the first recurrent update
+    // directly into the spare buffer, including for multi-tile drafts.
     let direct = flags(
         "QROX_LOOKUP_DIRECT",
         if NATIVE_VNNI || (apple_dot && !six) {
@@ -2713,11 +2713,7 @@ impl Model {
                             .iter()
                             .map(|c| c.each_ref().map(|row| row.checkpoint()))
                             .collect::<Vec<_>>();
-                        gdn::checkpoint(
-                            &mut gdn,
-                            &mut saved_gdn,
-                            reuse && width <= 6 && execution.direct,
-                        );
+                        gdn::checkpoint(&mut gdn, &mut saved_gdn, reuse && execution.direct);
                         snapshot = Some((states.clone(), pending));
                         if reuse {
                             for state in &mut states {

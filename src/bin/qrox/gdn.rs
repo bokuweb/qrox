@@ -1414,13 +1414,18 @@ impl Layer {
             }
         };
         #[cfg(feature = "runtime")]
+        let first_direct =
+            sequential && !caches[0].previous.is_empty() && caches[0].projected.is_empty();
+        // Only the first tile starts from the frozen checkpoint. Each later
+        // tile must consume the recurrent state produced by its predecessor.
+        #[cfg(feature = "runtime")]
         if sequential
-            && (caches[0].temporal || !caches[0].previous.is_empty())
+            && (caches[0].temporal || first_direct)
             && !caches[0].history.serial
             && crate::parallel::active()
         {
             let inputs = self.temporal_inputs(&mut caches[0].history, &bas, &qkvzs);
-            let packed = if caches[0].previous.is_empty() {
+            let packed = if !first_direct {
                 self.temporal_heads(&mut caches[0].state, &inputs, caches[0].stripe)
             } else {
                 self.direct_heads(&mut caches[0], &inputs)
@@ -2677,7 +2682,8 @@ fn profile_direct_checkpoint() {
     } else {
         synthetic_projection_layer(513)
     };
-    fn run<const N: usize>(layer: &Layer, real: bool, tuned: bool) {
+    fn run<const N: usize>(layer: &Layer, real: bool, tuned: bool, tiles: usize) {
+        assert!(tiles == 1 || N == 1);
         let mut live: [Vec<[Cache; N]>; 2] = std::array::from_fn(|_| {
             vec![std::array::from_fn(|_| Cache {
                 temporal: tuned,
@@ -2689,12 +2695,12 @@ fn profile_direct_checkpoint() {
         let mut times = [Vec::new(), Vec::new()];
         let mut reference = Vec::new();
         for rep in 0..20 {
-            let xs: Vec<[[f32; 2048]; 6]> = (0..N)
+            let xs: Vec<[[f32; 2048]; 6]> = (0..N * tiles)
                 .map(|s| std::array::from_fn(|j| sample(rep * 36 + s * 6 + j)))
                 .collect();
             for j in 0..2 {
                 let m = (rep + j) % 2;
-                let mut results = Vec::with_capacity(N);
+                let mut results = Vec::with_capacity(xs.len());
                 let start = Instant::now();
                 checkpoint(&mut live[m], &mut saved[m], m == 1);
                 for c in &mut live[m][0] {
@@ -2705,7 +2711,15 @@ fn profile_direct_checkpoint() {
                     results.push(layer.batch6(&mut live[m][0], input));
                 }
                 for i in 0..N {
-                    layer.commit(&mut live[m][0][i], &mut saved[m][0][i], (rep + i) % 6 + 1);
+                    layer.commit(
+                        &mut live[m][0][i],
+                        &mut saved[m][0][i],
+                        if tiles == 1 {
+                            (rep + i) % 6 + 1
+                        } else {
+                            [1, 5, 6, 7, 6 * tiles - 1, 6 * tiles][rep % 6]
+                        },
+                    );
                 }
                 let elapsed = start.elapsed().as_micros();
                 if rep >= 2 {
@@ -2737,7 +2751,7 @@ fn profile_direct_checkpoint() {
             (t[8] + t[9]) as f64 / 2.
         });
         println!(
-            "direct_real={real} tuned={tuned} n={N} layer_us={old} direct_us={new} speedup={:.3}",
+            "direct_real={real} tuned={tuned} n={N} tiles={tiles} layer_us={old} direct_us={new} speedup={:.3}",
             old / new
         );
     }
@@ -2747,16 +2761,22 @@ fn profile_direct_checkpoint() {
         .build()
         .unwrap();
     pool.install(|| {
-        run::<1>(&layer, file.is_some(), false);
-        run::<6>(&layer, file.is_some(), false);
+        run::<1>(&layer, file.is_some(), false, 1);
+        run::<6>(&layer, file.is_some(), false, 1);
+        for tiles in [2, 5, 6] {
+            run::<1>(&layer, file.is_some(), false, tiles);
+        }
     });
     pool.broadcast(|_| {
         KEEP_SIX.set(true);
         PREFETCH_SIX.set(true);
     });
     pool.install(|| {
-        run::<1>(&layer, file.is_some(), true);
-        run::<6>(&layer, file.is_some(), true);
+        run::<1>(&layer, file.is_some(), true, 1);
+        run::<6>(&layer, file.is_some(), true, 1);
+        for tiles in [2, 5, 6] {
+            run::<1>(&layer, file.is_some(), true, tiles);
+        }
     });
 }
 
