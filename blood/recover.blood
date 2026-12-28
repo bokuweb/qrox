@@ -1,0 +1,42 @@
+namespace qrox_gdn
+
+// Six projected positions, one head. Match Rust's 16-lane FMA tree exactly.
+@export("qrox_recover")
+pub fn recover_head(mut state: [f32], keys: [f32], values: [f32], decay: [f32], beta: [f32], keep: u64) {
+    assert state.len() == 16384 && keys.len() == 768 && values.len() == 768
+    assert decay.len() == 6 && beta.len() == 6 && keep <= 6
+    for row in 0..128 {
+        for t in 0..keep {
+            let d = std.simd.f32x4.splat(decay[t])
+            let a = std.simd.f32x4.splat(0.0)
+            let b = a
+            let c = a
+            let e = a
+            for i in 0..8 {
+                let j = row * 128 + i * 16
+                let k = t * 128 + i * 16
+                let s0 = std.simd.f32x4.mul(std.simd.f32x4.load_slice(state, j + 0), d)
+                std.simd.f32x4.store_slice(s0, mut state, j + 0)
+                a = std.simd.f32x4.fma(s0, std.simd.f32x4.load_slice(keys, k + 0), a)
+                let s1 = std.simd.f32x4.mul(std.simd.f32x4.load_slice(state, j + 4), d)
+                std.simd.f32x4.store_slice(s1, mut state, j + 4)
+                b = std.simd.f32x4.fma(s1, std.simd.f32x4.load_slice(keys, k + 4), b)
+                let s2 = std.simd.f32x4.mul(std.simd.f32x4.load_slice(state, j + 8), d)
+                std.simd.f32x4.store_slice(s2, mut state, j + 8)
+                c = std.simd.f32x4.fma(s2, std.simd.f32x4.load_slice(keys, k + 8), c)
+                let s3 = std.simd.f32x4.mul(std.simd.f32x4.load_slice(state, j + 12), d)
+                std.simd.f32x4.store_slice(s3, mut state, j + 12)
+                e = std.simd.f32x4.fma(s3, std.simd.f32x4.load_slice(keys, k + 12), e)
+            }
+            let x = std.simd.f32x4.to_array(std.simd.f32x4.add(std.simd.f32x4.add(a,c), std.simd.f32x4.add(b,e)))
+            let pred = (x[0]+x[2]) + (x[1]+x[3])
+            let delta = std.simd.f32x4.splat((values[t*128+row] - pred) * beta[t])
+            for i in 0..32 {
+                let j = row * 128 + i * 4
+                let k = std.simd.f32x4.load_slice(keys, t * 128 + i * 4)
+                let s = std.simd.f32x4.load_slice(state, j)
+                std.simd.f32x4.store_slice(std.simd.f32x4.fma(k, delta, s), mut state, j)
+            }
+        }
+    }
+}

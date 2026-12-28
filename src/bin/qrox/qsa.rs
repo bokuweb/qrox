@@ -70,8 +70,8 @@ impl Cache {
             return;
         }
         let keys = self.draft_keys.take().unwrap();
-        assert_eq!(keys.len(), 6);
-        if keep == 6 {
+        assert!(matches!(keys.len(), 6 | 36));
+        if keep == keys.len() {
             return;
         }
         pending.extend_from_slice(&keys[..keep]);
@@ -817,25 +817,27 @@ fn cache_only_preserves_sparse_attention() {
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 fn partial_commit_keeps_exact_index_tail() {
-    for start in 0..12 {
-        let keys: Vec<_> = (0..start + 6).map(|i| [i as f32; 128]).collect();
-        let pending = &keys[start / 4 * 4..start];
-        for keep in 1..=6 {
-            let end = start + keep;
-            let mut cache = Cache {
-                keys: vec![[0.; 512]; start + 6],
-                values: vec![[0.; 512]; start + 6],
-                pooled: vec![[0.; 128]; (start + 6) / 4],
-                pending: keys[(start + 6) / 4 * 4..].to_vec(),
-                draft_keys: Some(keys[start..].to_vec()),
-                ..Default::default()
-            };
-            cache.commit(start, keep, pending.to_vec());
-            assert_eq!(cache.keys.len(), end);
-            assert_eq!(cache.values.len(), end);
-            assert_eq!(cache.pooled.len(), end / 4);
-            assert_eq!(cache.pending, keys[end / 4 * 4..end]);
-            assert!(cache.draft_keys.is_none());
+    for width in [6, 36] {
+        for start in 0..12 {
+            let keys: Vec<_> = (0..start + width).map(|i| [i as f32; 128]).collect();
+            let pending = &keys[start / 4 * 4..start];
+            for keep in 1..=width {
+                let end = start + keep;
+                let mut cache = Cache {
+                    keys: vec![[0.; 512]; start + width],
+                    values: vec![[0.; 512]; start + width],
+                    pooled: vec![[0.; 128]; (start + width) / 4],
+                    pending: keys[(start + width) / 4 * 4..].to_vec(),
+                    draft_keys: Some(keys[start..].to_vec()),
+                    ..Default::default()
+                };
+                cache.commit(start, keep, pending.to_vec());
+                assert_eq!(cache.keys.len(), end);
+                assert_eq!(cache.values.len(), end);
+                assert_eq!(cache.pooled.len(), end / 4);
+                assert_eq!(cache.pending, keys[end / 4 * 4..end]);
+                assert!(cache.draft_keys.is_none());
+            }
         }
     }
 }

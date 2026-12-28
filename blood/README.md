@@ -149,3 +149,7 @@ M1 Pro、Blood 0.0.25、単一スレッド、`blood bench -k router_ --samples 4
 [qsa.blood](qsa.blood) の `qsa_values` は4ヘッド × 16要素を SIMD でまとめて更新する。合成32行、4ヘッド、各256要素について、初期値を持つ出力に2つの KV グループを順に加算し、ヘッド単位の実装と全要素が一致することを確認した。
 
 M1 Pro の `blood bench -k qsa_values --samples 21` で、ヘッド別の中央値 4.906 µs に対して共有版 1.465 µs（3.35倍）。重みは行ごとに4ヘッド分を連続配置しており、softmax や疎な行の選択は含まない。この Blood 実装は単体試作で、[実際の生成時の値集約](../profiles/m1-qwen4/rust-qsa-values.md)は Rust が担当する。
+
+## GDN の状態復元
+
+`recover.blood` は棄却後の復元で使う128行×128列の状態を1ヘッドずつ更新する。入力は Rust で計算済みのキー、値、減衰係数と更新係数。Rust と同じ16レーンの積和と加算順序を4本の SIMD ベクトルで実装した。Blood を有効にしてビルドし、さらに実行時に `QROX_BLOOD_RECOVER=1` を指定する。[検証と測定](../profiles/m1-qwen4/blood-recovery.md)

@@ -2074,21 +2074,25 @@ impl Model {
                                 row.extend(guess);
                             }
                         }
-                        // Projected-state recovery currently records six positions only.
-                        let reuse = execution.reuse && width == 6;
+                        let reuse = execution.reuse;
                         let now = Instant::now();
                         let pending = qsa
                             .iter()
                             .map(|c| c.each_ref().map(|row| row.checkpoint()))
                             .collect::<Vec<_>>();
-                        gdn::checkpoint(&mut gdn, &mut saved_gdn, reuse && execution.direct);
+                        gdn::checkpoint(
+                            &mut gdn,
+                            &mut saved_gdn,
+                            reuse && width == 6 && execution.direct,
+                        );
                         snapshot = Some((states.clone(), pending));
                         if reuse {
+                            states[0].recording_long = width == 36;
                             for c in gdn.iter_mut().flatten() {
                                 c.recording = true;
                             }
                             for c in qsa.iter_mut().flatten().filter(|c| !c.dense) {
-                                c.draft_keys = Some(Vec::with_capacity(6));
+                                c.draft_keys = Some(Vec::with_capacity(width));
                             }
                         }
                         checkpoint_time += now.elapsed();
@@ -2162,7 +2166,7 @@ impl Model {
             let (x, _) = tile.last().unwrap();
             let timer = Instant::now();
             if let Some((old_ple, old_qsa)) = snapshot {
-                let reuse = execution.reuse && width == 6;
+                let reuse = execution.reuse;
                 let mut keep = [0; N];
                 let joint = if width == 36
                     || (N == 6

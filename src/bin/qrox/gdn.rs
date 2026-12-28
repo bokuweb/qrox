@@ -789,6 +789,80 @@ pub fn profile(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Resul
     Ok(())
 }
 
+#[cfg(feature = "runtime")]
+#[inline(always)]
+fn recover_rust(
+    rows: &mut [f32],
+    keys: &[[f32; D]; 6],
+    values: &[[f32; D]; 6],
+    decay: &[f32; 6],
+    beta: &[f32; 6],
+    keep: usize,
+) {
+    for (j, row) in rows.as_chunks_mut::<D>().0.iter_mut().enumerate() {
+        for t in 0..keep {
+            let k = &keys[t];
+            let delta = predict_delta(row, k, decay[t], values[t][j], beta[t]);
+            for (x, &a) in row.iter_mut().zip(k) {
+                *x = a.mul_add(delta, *x);
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "runtime", qrox_blood))]
+fn blood_recovery() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("QROX_BLOOD_RECOVER").as_deref() == Ok("1"))
+}
+
+#[cfg(all(feature = "runtime", qrox_blood))]
+fn recover_blood(
+    rows: &mut [f32],
+    keys: &[[f32; D]; 6],
+    values: &[[f32; D]; 6],
+    decay: &[f32; 6],
+    beta: &[f32; 6],
+    keep: usize,
+) {
+    #[link(name = "qrox_template", kind = "static")]
+    unsafe extern "C" {
+        fn qrox_recover(
+            state: *mut f32,
+            n: usize,
+            keys: *const f32,
+            k: usize,
+            values: *const f32,
+            v: usize,
+            decay: *const f32,
+            d: usize,
+            beta: *const f32,
+            b: usize,
+            keep: u64,
+        );
+        fn blood_last_trap_code() -> i32;
+    }
+    assert_eq!(rows.len(), D * D);
+    // SAFETY: exclusive state and disjoint inputs are valid for this synchronous call.
+    // Blood slice lengths are in f32 elements, including the nested arrays.
+    unsafe {
+        qrox_recover(
+            rows.as_mut_ptr(),
+            rows.len(),
+            keys.as_flattened().as_ptr(),
+            6 * D,
+            values.as_flattened().as_ptr(),
+            6 * D,
+            decay.as_ptr(),
+            6,
+            beta.as_ptr(),
+            6,
+            keep as u64,
+        );
+        assert_eq!(blood_last_trap_code(), 0, "Blood GDN recovery trap");
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Cache {
     history: History,
@@ -810,7 +884,7 @@ pub struct Cache {
     #[cfg(feature = "runtime")]
     previous: Vec<f32>,
     #[cfg(feature = "runtime")]
-    projected: Option<Box<([[f32; 6]; 64], Vec<[f32; 6]>)>>,
+    projected: Vec<([[f32; 6]; 64], Vec<[f32; 6]>)>,
 }
 
 #[cfg(feature = "runtime")]
@@ -1184,18 +1258,24 @@ impl Layer {
     // only the causal recurrence on rejection, independent across layers.
     #[cfg(feature = "runtime")]
     pub(super) fn commit(&self, cache: &mut Cache, before: &mut Cache, keep: usize) {
-        let (bas, qkv) = *cache.projected.take().unwrap();
-        assert!((1..=6).contains(&keep));
+        let width = 6 * cache.projected.len();
+        assert!((1..=width).contains(&keep));
         cache.recording = false;
         cache.recorded = 0;
         if !cache.previous.is_empty() {
             before.state.0 = std::mem::take(&mut cache.previous);
         }
-        if keep == 6 {
-            return;
+        if keep < width {
+            cache.restore(before);
+            // Recurrence crosses tile boundaries. Retain only the verified
+            // prefix, with no repeated model projections or expert reads.
+            let tiles = std::mem::take(&mut cache.projected);
+            for (i, (bas, qkv)) in tiles.iter().take(keep.div_ceil(6)).enumerate() {
+                self.recover(cache, bas, qkv, (keep - 6 * i).min(6));
+            }
+            cache.projected = tiles;
         }
-        cache.restore(before);
-        self.recover(cache, &bas, &qkv, keep);
+        cache.projected.clear();
     }
 
     // Verification already consumed the readout. Only convolution history
@@ -1203,7 +1283,7 @@ impl Layer {
     // through the accepted prefix, without materializing Q, Z or readouts.
     #[cfg(feature = "runtime")]
     fn recover(&self, before: &mut Cache, bas: &[[f32; 6]; 64], qkv: &[[f32; 6]], keep: usize) {
-        assert!((1..=5).contains(&keep));
+        assert!((1..=6).contains(&keep));
         before.history.past.resize(8192, [0.; 3]);
         let (qh, rest) = before.history.past.split_at_mut(2048);
         for (history, projected) in qh.iter_mut().zip(qkv) {
@@ -1216,7 +1296,7 @@ impl Layer {
         }
         let (kh, vh) = rest.split_at_mut(2048);
         for pair in 0..16 {
-            let mut keys = [[0.; D]; 5];
+            let mut keys = [[0.; D]; 6];
             let offset = pair * D;
             for (t, key) in keys[..keep].iter_mut().enumerate() {
                 *key = std::array::from_fn(|j| qkv[2048 + offset + j][t]);
@@ -1224,9 +1304,9 @@ impl Layer {
             }
             for head in [pair, pair + 16] {
                 let offset = head * D;
-                let mut values = [[0.; D]; 5];
-                let mut decay = [0.; 5];
-                let mut beta = [0.; 5];
+                let mut values = [[0.; D]; 6];
+                let mut decay = [0.; 6];
+                let mut beta = [0.; 6];
                 for (t, v) in values[..keep].iter_mut().enumerate() {
                     *v = std::array::from_fn(|j| qkv[4096 + offset + j][t]);
                     self.channel(32 + head, v, &mut vh[offset..][..D]);
@@ -1235,15 +1315,12 @@ impl Layer {
                     beta[t] = sigmoid(bas[head][t]);
                 }
                 let rows = &mut before.state.0[offset * D..][..D * D];
-                for (j, row) in rows.as_chunks_mut::<D>().0.iter_mut().enumerate() {
-                    for t in 0..keep {
-                        let k = &keys[t];
-                        let delta = predict_delta(row, k, decay[t], values[t][j], beta[t]);
-                        for (x, &a) in row.iter_mut().zip(k) {
-                            *x = a.mul_add(delta, *x);
-                        }
-                    }
+                #[cfg(qrox_blood)]
+                if blood_recovery() {
+                    recover_blood(rows, &keys, &values, &decay, &beta, keep);
+                    continue;
                 }
+                recover_rust(rows, &keys, &values, &decay, &beta, keep);
             }
         }
     }
@@ -1319,10 +1396,10 @@ impl Layer {
             // per call. Save the same layout as a single temporal tile.
             if !sequential && cache.recording {
                 let t = cache.recorded;
-                let (b, q) = cache
-                    .projected
-                    .get_or_insert_with(|| Box::new(([[0.; 6]; 64], vec![[0.; 6]; qkvzs.len()])))
-                    .as_mut();
+                if t == 0 {
+                    cache.projected.push(([[0.; 6]; 64], vec![[0.; 6]; 8192]));
+                }
+                let (b, q) = &mut cache.projected[0];
                 for (dst, src) in b.iter_mut().zip(&bas) {
                     dst[t] = src[i];
                 }
@@ -1347,7 +1424,9 @@ impl Layer {
 
             #[cfg(feature = "runtime")]
             if sequential && caches[0].recording {
-                caches[0].projected = Some(Box::new((bas, qkvzs)));
+                // The output gate is not needed for state recovery.
+                qkvzs.truncate(8192);
+                caches[0].projected.push((bas, qkvzs));
             }
             return self.output6(packed.as_flattened());
         }
@@ -1406,7 +1485,9 @@ impl Layer {
         };
         #[cfg(feature = "runtime")]
         if sequential && caches[0].recording {
-            caches[0].projected = Some(Box::new((bas, qkvzs)));
+            // The output gate is not needed for state recovery.
+            qkvzs.truncate(8192);
+            caches[0].projected.push((bas, qkvzs));
         }
 
         self.output6(packed.as_flattened())
@@ -1636,7 +1717,7 @@ fn fused_convolution_and_packing_match_each_step() {
             );
             let mut y = serial.state.step::<true>(&inp);
             let mut recovered = fused.clone();
-            recovered.projected = Some(Box::new((bas, projected.clone())));
+            recovered.projected.push((bas, projected.clone()));
             layer.commit(&mut recovered, &mut before.clone(), t + 1);
             assert_eq!(serial.history.past, recovered.history.past);
             assert_eq!(serial.state.0, recovered.state.0);
@@ -2928,5 +3009,122 @@ fn profile_schedule(pairs: bool) {
         }
     } else {
         profile(synthetic_projection_layer(513), 0);
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn wide_recovery_matches_serial_at_tile_boundaries() {
+    let layer = synthetic_layer();
+    let mut initial = Cache::default();
+    let mut draft = Cache::default();
+    for tile in 0..6 {
+        let bas = std::array::from_fn(|i| std::array::from_fn(|t| sample(tile * 6 + t)[i]));
+        let rows: Vec<_> = (0..36).flat_map(|j| sample(36 * tile + j)).collect();
+        let qkv = rows.as_chunks::<6>().0.to_vec();
+        if tile == 0 {
+            layer.recover_reference(&mut initial, &bas, &qkv, 3);
+        }
+        draft.projected.push((bas, qkv[..8192].to_vec()));
+    }
+    let mut reference = initial.clone();
+    for (i, (bas, qkv)) in draft.projected.iter().enumerate() {
+        for n in [1, 5, 6] {
+            let keep = 6 * i + n;
+            let mut expected = reference.clone();
+            let mut full = qkv.clone();
+            full.resize(12288, [0.; 6]);
+            layer.recover_reference(&mut expected, bas, &full, n);
+            let mut live = draft.clone();
+            if keep == 36 {
+                live.state = expected.state.clone();
+                live.history = expected.history.clone();
+            }
+            layer.commit(&mut live, &mut initial.clone(), keep);
+            assert!(live.projected.is_empty());
+            assert!(
+                live.history.past == expected.history.past,
+                "history at {keep}"
+            );
+            assert!(live.state.0 == expected.state.0, "state at {keep}");
+            if n == 6 {
+                reference = expected;
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "runtime", qrox_blood))]
+#[test]
+fn blood_recovery_matches_rust() {
+    let keys = std::array::from_fn(|t| std::array::from_fn(|i| sample(t)[i]));
+    let values = std::array::from_fn(|t| std::array::from_fn(|i| sample(t + 12)[i]));
+    let decay = [0.97, 0.6, 0.5, 0.92, 0.8, 0.75];
+    let beta = [0.7, 0.31, 0.8, 0.5, 0.3, 0.4];
+    let mut a: Vec<_> = (0..8).flat_map(sample).collect();
+    let mut b = a.clone();
+    for keep in 1..=6 {
+        recover_rust(&mut a, &keys, &values, &decay, &beta, keep);
+        recover_blood(&mut b, &keys, &values, &decay, &beta, keep);
+        assert!(
+            a.iter()
+                .zip(&b)
+                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()),
+            "keep={keep}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "runtime", qrox_blood))]
+#[test]
+#[ignore = "paired SIMD head benchmark, one worker"]
+fn profile_blood_head() {
+    // GDN keys are normalized before the recurrent update.
+    let keys = std::array::from_fn(|t| {
+        let x = sample(t);
+        let norm = x[..D].iter().map(|v| v * v).sum::<f32>().sqrt();
+        std::array::from_fn(|i| x[i] / norm)
+    });
+    let values = std::array::from_fn(|t| std::array::from_fn(|i| sample(t + 12)[i]));
+    let decay = [0.97, 0.6, 0.5, 0.92, 0.8, 0.75];
+    let beta = [0.7, 0.31, 0.8, 0.5, 0.3, 0.4];
+    let initial: Vec<_> = (0..8).flat_map(sample).collect();
+    for keep in 1..=6 {
+        let mut times = [Vec::new(), Vec::new()];
+        for rep in 0..42 {
+            let mut rows = [initial.clone(), initial.clone()];
+            for j in 0..2 {
+                let mode = (rep + j) % 2;
+                let head = if mode == 0 {
+                    recover_rust
+                } else {
+                    recover_blood
+                };
+                let start = Instant::now();
+                for _ in 0..64 {
+                    head(
+                        std::hint::black_box(&mut rows[mode]),
+                        &keys,
+                        &values,
+                        &decay,
+                        &beta,
+                        keep,
+                    );
+                }
+                let ns = start.elapsed().as_nanos() / 64;
+                if rep >= 2 {
+                    times[mode].push(ns);
+                }
+            }
+            assert!(rows[0]
+                .iter()
+                .zip(&rows[1])
+                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+        }
+        let med = times.map(|mut t| {
+            t.sort_unstable();
+            (t[19] + t[20]) / 2
+        });
+        println!("keep={keep} rust_blood_ns={med:?}");
     }
 }
