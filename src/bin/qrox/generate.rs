@@ -83,8 +83,8 @@ struct DraftRate {
 }
 
 impl DraftRate {
-    fn plain(&mut self, elapsed: Duration) {
-        let ns = elapsed.as_nanos() as f64;
+    fn plain(&mut self, lanes: usize, elapsed: Duration) {
+        let ns = elapsed.as_nanos() as f64 / lanes as f64;
         self.plain_ns = if self.plain_ns == 0.0 {
             ns
         } else {
@@ -92,7 +92,10 @@ impl DraftRate {
         };
     }
 
-    fn verify(&mut self, committed: usize, elapsed: Duration) -> usize {
+    fn verify<const N: usize>(&mut self, keep: [usize; N], elapsed: Duration) -> usize {
+        // Compare useful tokens, including corrections. The shortest row
+        // sets the cursor advance, but other rows can commit more tokens.
+        let committed = keep.into_iter().sum::<usize>();
         self.verify_ns += elapsed.as_nanos() as f64;
         self.tokens += committed;
         self.batches += 1;
@@ -949,7 +952,7 @@ pub fn run(
             draft36,
             adaptive,
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
-            rate_guard: !six && count >= 32 && rate_guard[round % rate_guard.len()],
+            rate_guard: count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
             span: span[round % span.len()],
             resync: resync[round % resync.len()],
@@ -2892,7 +2895,7 @@ impl Model {
         let mut accepted = 0;
         let mut draft = execution.learned.then(|| dflash::State::new(prompt));
         let mut rate = DraftRate::default();
-        let guard = execution.rate_guard && execution.lookup && N == 1;
+        let guard = execution.rate_guard && execution.lookup;
         let resync = (execution.resync || execution.span)
             && execution.reuse
             && !execution.template_only
@@ -3429,7 +3432,7 @@ impl Model {
                     }
                 }
                 if let Some(t) = clock {
-                    resume = resume.max(pos + rate.verify(advance, t.elapsed()));
+                    resume = resume.max(pos + rate.verify(keep, t.elapsed()));
                 }
                 continue;
             }
@@ -3439,7 +3442,7 @@ impl Model {
             }
             times[3] += timer.elapsed();
             if let Some(t) = clock {
-                rate.plain(t.elapsed());
+                rate.plain(N, t.elapsed());
             }
             if pos == prompt {
                 elapsed = start.elapsed();
@@ -4077,9 +4080,27 @@ fn example_variable_widths() {
 }
 
 #[test]
+fn draft_rate_prices_each_committed_row() {
+    let mut rate = DraftRate::default();
+    rate.plain(6, Duration::from_millis(60));
+    // 31 useful tokens at 10ms each break even despite one early miss.
+    for ms in [310, 310, 310, 311, 311] {
+        assert_eq!(
+            rate.verify([6, 6, 6, 6, 6, 1], Duration::from_millis(ms)),
+            0
+        );
+    }
+    assert_eq!(
+        rate.verify([6, 6, 6, 6, 6, 1], Duration::from_millis(311)),
+        12
+    );
+    assert_eq!(rate.pauses, 1);
+}
+
+#[test]
 fn draft_rate_counts_committed_tokens_and_caps_backoff() {
     let mut rate = DraftRate::default();
-    rate.plain(Duration::from_millis(10));
+    rate.plain(1, Duration::from_millis(10));
     for (tokens, pause) in [
         (6, 0),
         (2, 12),
@@ -4091,7 +4112,7 @@ fn draft_rate_counts_committed_tokens_and_caps_backoff() {
         (2, 12),
     ] {
         for expected in [0, 0, pause] {
-            assert_eq!(rate.verify(tokens, Duration::from_millis(30)), expected);
+            assert_eq!(rate.verify([tokens], Duration::from_millis(30)), expected);
         }
     }
     assert_eq!(rate.pauses, 6);

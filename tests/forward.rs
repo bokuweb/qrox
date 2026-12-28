@@ -408,3 +408,39 @@ fn lookup_six_groups_five_newline_misses() {
     assert!(stats[1].contains("grouped_tail=5 "), "{}", stats[1]);
     assert!(stats[1].ends_with("drained=0"), "{}", stats[1]);
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires both Qwen4 UD-Q4_K_M shards, set QROX_FIRST_SHARD"]
+fn lookup_six_rate_guard_preserves_greedy_output() {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_qrox"))
+        .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
+        .args(["--generate6", "profiles/m1-qwen4/lookup6.ids"])
+        .env_remove("QROX_DFLASH")
+        .env("QROX_PREDICT", "48")
+        .env("QROX_THREADS", "4,4")
+        .env("QROX_LOOKUP", "0,1")
+        .env("QROX_DRAFT_RATE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let log = String::from_utf8(run.stdout).unwrap();
+    let rows: Vec<_> = log.lines().filter(|s| s.starts_with("seq=")).collect();
+    assert_eq!(rows.len(), 12);
+    assert_eq!(rows[..6], rows[6..]);
+    assert_eq!(log.matches("draft_rate_pauses=").count(), 1);
+    // The number of pauses depends on the host. At least one window
+    // must be measured before any slowdown can trigger a pause.
+    let stats = log.lines().find(|s| s.starts_with("lookup ")).unwrap();
+    let attempts: usize = stats
+        .split_whitespace()
+        .find_map(|s| s.strip_prefix("attempts="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(attempts >= 18, "{stats}");
+}
