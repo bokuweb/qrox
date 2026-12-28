@@ -214,13 +214,21 @@ fn selected(pooled: &[[f32; 128]], query: &[f32; 512], tokens: usize) -> Vec<usi
         })
         .collect();
     scores.select_nth_unstable_by(POOLS, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    scores.truncate(POOLS);
-    scores.sort_unstable_by_key(|x| x.1);
-    scores
-        .into_iter()
-        .flat_map(|(_, i)| 4 * i..4 * i + 4)
-        .chain(pooled.len() * 4..tokens)
-        .collect()
+    // Restore chronological order without sorting the 512 winners.
+    let mut mask = vec![0u64; pooled.len().div_ceil(64)];
+    for &(_, i) in &scores[..POOLS] {
+        mask[i / 64] |= 1 << (i % 64);
+    }
+    let mut rows = Vec::with_capacity(4 * POOLS + tokens % 4);
+    for (word, mut bits) in mask.into_iter().enumerate() {
+        while bits != 0 {
+            let i = (word * 64 + bits.trailing_zeros() as usize) * 4;
+            rows.extend_from_slice(&[i, i + 1, i + 2, i + 3]);
+            bits &= bits - 1;
+        }
+    }
+    rows.extend(pooled.len() * 4..tokens);
+    rows
 }
 impl Layer {
     fn append(
@@ -1222,10 +1230,11 @@ fn profile_shared_rotation() {
     use std::{hint::black_box, time::Instant};
     for start in [956, 4127] {
         let mut runs = [vec![], vec![]];
-        let scale = super::gdn::sample(start);
+        let input = super::gdn::sample(start);
+        let scale = [1.; 256];
         for trial in 0..41 {
             for mode in [trial % 2, 1 - trial % 2] {
-                let mut x = [scale; 3];
+                let mut x = [input; 3];
                 let now = Instant::now();
                 for pos in start..start + 256 {
                     let r = (mode == 1).then(|| rotation(black_box(pos)));
@@ -1258,6 +1267,82 @@ fn profile_shared_rotation() {
         let [a, b] = runs.map(|v| v[v.len() / 2]);
         eprintln!(
             "rotation start={start} old_ns={a} shared_ns={b} ratio={:.3}",
+            a as f64 / b as f64
+        );
+    }
+}
+#[cfg(test)]
+fn selected_reference(pooled: &[[f32; 128]], query: &[f32; 512], tokens: usize) -> Vec<usize> {
+    assert_eq!(pooled.len(), tokens / 4);
+    if pooled.len() <= POOLS {
+        return (0..tokens).collect();
+    }
+    let mut scores: Vec<_> = pooled
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let score = query
+                .chunks_exact(128)
+                .map(|q| dot(q, k).max(0.))
+                .sum::<f32>();
+            (score, i)
+        })
+        .collect();
+    scores.select_nth_unstable_by(POOLS, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    scores.truncate(POOLS);
+    scores.sort_unstable_by_key(|x| x.1);
+    scores
+        .into_iter()
+        .flat_map(|(_, i)| 4 * i..4 * i + 4)
+        .chain(pooled.len() * 4..tokens)
+        .collect()
+}
+
+#[test]
+fn index_mask_preserves_ties_and_tail() {
+    let q: [f32; 512] = super::gdn::sample(7)[..512].try_into().unwrap();
+    let mut pools = vec![[0.; 128]; 1031];
+    for (i, k) in pools.iter_mut().enumerate() {
+        *k = super::gdn::sample(i % 87)[..128].try_into().unwrap();
+    }
+    for n in [512, 513, 575, 576, 577, 1031] {
+        for tokens in n * 4..n * 4 + 4 {
+            assert_eq!(
+                selected(&pools[..n], &q, tokens),
+                selected_reference(&pools[..n], &q, tokens)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "release timing of sparse index scoring and selection"]
+fn profile_index_mask() {
+    use std::{hint::black_box, time::Instant};
+    for n in [513, 1031, 2048] {
+        let pools: Vec<[f32; 128]> = (0..n)
+            .map(|i| super::gdn::sample(i)[..128].try_into().unwrap())
+            .collect();
+        let mut times = [vec![], vec![]];
+        for t in 0..107 {
+            let q = super::gdn::sample(t + 4127)[..512].try_into().unwrap();
+            let mut rows = [vec![], vec![]];
+            for m in [t % 2, 1 - t % 2] {
+                let f = black_box([selected_reference, selected][m]);
+                let now = Instant::now();
+                rows[m] = f(&pools, &q, 4 * n + 3);
+                if t >= 6 {
+                    times[m].push(now.elapsed().as_nanos());
+                }
+            }
+            assert_eq!(rows[0], rows[1]);
+        }
+        for v in &mut times {
+            v.sort_unstable();
+        }
+        let [a, b] = times.map(|v| v[50]);
+        eprintln!(
+            "index pools={n} old_ns={a} mask_ns={b} ratio={:.3}",
             a as f64 / b as f64
         );
     }
