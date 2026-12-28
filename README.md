@@ -6,7 +6,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 ## 実装
 
-[Blood での SIMD 試作と測定結果](blood/README.md) は GDN の状態更新と Q8 の6系列投影を単独で検証できる。
+[Blood での SIMD 試作と測定結果](blood/README.md) は GDN の状態更新、Q8 の6系列投影、Q6_K の Expert 演算を単独で検証できる。
 
 [再帰型30層での6系列の比較](profiles/m1-qwen4/rust-linear6.md) は Rust 単体で `--linear6 all` を使い、残差の混合から FFN までを層ごとに計測する。
 
