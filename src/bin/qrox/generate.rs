@@ -2115,6 +2115,11 @@ fn draft_limit(remaining: usize, tail: bool) -> usize {
     }
 }
 
+// Skew reserves five extra cache positions for one finished row.
+fn group_tail<const N: usize>(done: [bool; N], skew: bool, padded: usize) -> bool {
+    skew && N == 6 && padded < 5 && done.into_iter().filter(|&d| d).count() == 1
+}
+
 // Compare generated lengths, not cache positions: prompts may differ.
 fn catchup_slot<const N: usize>(left: [usize; N], tail: bool, wait: usize) -> Option<usize> {
     let min_width = if tail { 4 } else { 6 };
@@ -2898,6 +2903,7 @@ impl Model {
         let mut window = DraftWindow::new(N == 1 && execution.draft36, execution.retry);
         let mut replayed = 0;
         let mut drained = 0;
+        let mut grouped_tail = 0;
         let mut caught = 0;
         let mut recovered = 0;
         let mut recovery_time = Duration::ZERO;
@@ -2969,7 +2975,8 @@ impl Model {
             let mut width = 6;
             let mut snapshot = None;
             if execution.lookup && pos >= prompt {
-                let left: [usize; N] = std::array::from_fn(|i| ids[i].len() + count - seq[i].len());
+                let left: [usize; N] =
+                    std::array::from_fn(|i| (ids[i].len() + count).saturating_sub(seq[i].len()));
                 let remaining = *left.iter().min().unwrap();
                 let mut limit = draft_limit(remaining, tail_available);
                 if N == 6 && (1..6).contains(&remaining) && tail_available {
@@ -3104,7 +3111,11 @@ impl Model {
                 } else {
                     None
                 };
-                if remaining == 0 || catch.is_some() {
+                if remaining == 0 && group_tail(left.map(|n| n == 0), skew, grouped_tail) {
+                    // Fall through to the normal six-row decode. Keep padding
+                    // in the history until the last grouped step.
+                    grouped_tail += 1;
+                } else if remaining == 0 || catch.is_some() {
                     for slot in 0..N {
                         let steps = if remaining == 0 {
                             left[slot]
@@ -3317,9 +3328,11 @@ impl Model {
                     break;
                 }
                 let now = Instant::now();
+                // A grouped tail also consumes the finished slot's cache.
+                let pad = group_tail(done, skew, grouped_tail);
                 let starts: [usize; N] = std::array::from_fn(|i| pos - width + offsets[i]);
                 for (i, old) in old_ple.into_iter().take(N).enumerate() {
-                    if done[i] {
+                    if done[i] && !pad {
                         continue;
                     }
                     if reuse {
@@ -3330,7 +3343,7 @@ impl Model {
                 }
                 for (c, pending) in qsa.iter_mut().zip(old_qsa) {
                     for (i, keys) in pending.into_iter().enumerate() {
-                        if done[i] {
+                        if done[i] && !pad {
                             continue;
                         }
                         if reuse {
@@ -3349,7 +3362,7 @@ impl Model {
                             unreachable!()
                         };
                         for (i, before) in old.iter_mut().enumerate() {
-                            if done[i] {
+                            if done[i] && !pad {
                                 continue;
                             }
                             if reuse {
@@ -3458,7 +3471,7 @@ impl Model {
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if execution.lookup {
-            println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} caught={caught} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5+extra_drafted,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
+            println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} grouped_tail={grouped_tail} caught={caught} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5+extra_drafted,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
         }
         let [input, gdn, qsa, head] = times.map(ms);
         let decode = total - elapsed;
@@ -3477,6 +3490,9 @@ impl Model {
             println!("prefill={kind} mix_ms={mix:.2} attention_ms={attn:.2} ffn_ms={ffn:.2}");
         }
         for (i, s) in seq.iter_mut().enumerate() {
+            if grouped_tail > 0 {
+                s.truncate(ids[i].len() + count);
+            }
             s.drain(..ids[i].len());
             println!("seq={i} ids={s:?}");
         }
@@ -4498,6 +4514,21 @@ fn catchup_needs_one_laggard_and_room_for_verification() {
         assert_eq!(catchup_slot(left, true, 2), None);
         assert_eq!(catchup_slot(left, true, 1), Some(lane));
     }
+}
+
+#[test]
+fn grouped_tail_requires_five_live_rows() {
+    let done = [false, false, true, false, false, false];
+    assert!(!group_tail([true], true, 0));
+    assert!(!group_tail([false; 6], true, 0));
+    assert!(!group_tail(
+        [true, true, false, false, false, false],
+        true,
+        0
+    ));
+    assert!(!group_tail(done, false, 0));
+    assert!(group_tail(done, true, 4));
+    assert!(!group_tail(done, true, 5));
 }
 
 #[test]

@@ -151,3 +151,25 @@ QROX_THREADS=4,4,4,4,4 QROX_PREDICT=19 QROX_LOOKUP=1 QROX_LOOKUP_REUSE=1 \
 QROX_LOOKUP_RESYNC=1 QROX_LOOKUP_TAIL=1 QROX_LOOKUP_CATCHUP=0,0,1,1,0 \
 cargo run --release --locked --bin qrox -- "$QROX_FIRST_SHARD" --generate6 profiles/m1-qwen4/lookup6-catchup.ids
 ```
+
+## 1系列が完了し、残り5系列が先読みを外した場合
+
+`QROX_LOOKUP_SKEW=1` の実験に、先に完了した1系列のキャッシュも確定し、残る5系列を通常の6並列で最大5ステップ進める処理を追加した。完了した系列の余分な出力は破棄する。2系列目が完了したら残りは個別に生成する。従来と同じく、コンテキストと密なQSAキャッシュに5位置分の余裕があるときだけ有効。ログの `grouped_tail` はまとめたステップ数、`drained` は個別に生成したトークン数。
+
+`lookup6-drain.ids` は先頭の数字列と、改行を生成する同一の数字列5件を組み合わせた合成入力。UD-Q4_K_M 実モデルで各13トークンを生成する。先読みありでは2回目の検証で5件とも改行を外し、1件だけが完了する。どちらの設定も候補60個中35個を採用。末尾の25回の個別処理を5回の一括処理に置き換える。末尾だけで計算する位置は25から30に増える。
+
+```sh
+cargo test --release --locked --test forward lookup_six_groups_five_newline_misses -- --ignored
+QROX_THREADS=4,4,4,4,4,4,4,4,4 QROX_PREDICT=13 QROX_LOOKUP=0,1,1,1,1,1,1,1,1 \
+QROX_LOOKUP_REUSE=1 QROX_LOOKUP_TAIL=1 QROX_LOOKUP_SKEW=0,0,1,1,0,1,0,0,1 \
+cargo run --release --locked --bin qrox -- "$QROX_FIRST_SHARD" --generate6 profiles/m1-qwen4/lookup6-drain.ids
+```
+
+M1 Pro、4スレッド、Rust、DFlashなし。同一プロセスで通常生成を1回、先読みありで従来→一括→一括→従来→一括→従来→従来→一括の順に測定。全9回で出力78 IDが一致した。
+
+| 末尾の処理 | 生成実時間4回（秒） | 生成中央値 | 生成CPU時間中央値 | 入力込み中央値 |
+| --- | --- | ---: | ---: | ---: |
+| 個別 | 3.610、3.534、3.513、3.470 | 3.523秒 | 10.496秒 | 8.055秒 |
+| 一括 | 3.071、2.913、3.257、2.771 | 2.992秒 | 9.057秒 | 7.434秒 |
+
+生成部分のGDN、QSA、出力層の中央値はそれぞれ2311→1946、756→649、343→283 ms。生成中の major fault は個別の最終回が1665、他は0。先読みなしの初回は生成2.003秒、入力込み8.593秒。先読みあり同士では生成が約15%短縮したが、この例の生成では先読みなしが最速だった。5件が同じ短い合成入力で、AMDでの異なる長文6件や llama.cpp との比較には使えない。
