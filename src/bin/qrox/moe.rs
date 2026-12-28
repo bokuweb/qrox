@@ -266,7 +266,8 @@ thread_local! {
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
-    pub(super) static Q6_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    #[cfg(test)]
+    static Q6_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_CENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -299,17 +300,17 @@ fn centered_q6<const K: usize, const N: usize>(
     y: [&mut [f32]; N],
 ) -> bool {
     if Q6_FUSED.get() {
+        #[cfg(test)]
         if Q6_FOLD.get() {
-            q6::matvec_fused::<K, N, true>(w, x, y)
-        } else {
-            q6::matvec_fused::<K, N, false>(w, x, y)
+            return q6::matvec_fused::<K, N, true>(w, x, y);
         }
+        q6::matvec_fused::<K, N, false>(w, x, y)
     } else if Q6_PACKED.get() {
+        #[cfg(test)]
         if Q6_FOLD.get() {
-            q6::matvec_packed_reduce::<K, N, true>(w, x, y)
-        } else {
-            q6::matvec_packed(w, x, y)
+            return q6::matvec_packed_reduce::<K, N, true>(w, x, y);
         }
+        q6::matvec_packed(w, x, y)
     } else {
         q6::matvec_centered(w, x, y)
     }
@@ -1291,6 +1292,22 @@ fn grouped_projections_match_individual_experts() {
                         .all(|(a, b)| a.to_bits() == b.to_bits()),
                     "kind={kind} K={K} sequences={n}"
                 );
+                if kind == 14 {
+                    let fused = Q6_FUSED.replace(true);
+                    let centered = Q6_CENTERED.replace(6);
+                    actual.fill([f32::NAN; ROWS]);
+                    m.project_group(&inputs[..n], &mut actual, false);
+                    Q6_CENTERED.set(centered);
+                    Q6_FUSED.set(fused);
+                    assert!(
+                        actual
+                            .as_flattened()
+                            .iter()
+                            .zip(expected[..n].as_flattened())
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "fused K={K} sequences={n}"
+                    );
+                }
                 for enabled in [false, true] {
                     actual.fill([f32::NAN; ROWS]);
                     let centered = Q6_CENTERED.replace(if enabled { 6 } else { 2 });
