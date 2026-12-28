@@ -78,6 +78,7 @@ enum Block {
 struct Execution {
     grouped: bool,
     wide: bool,
+    prefill120: bool,
     ffn36: bool,
     qsa_parallel: bool,
     qsa_rows: bool,
@@ -296,6 +297,7 @@ pub fn run(
         return Err(invalid());
     }
     let ffn36 = flags("QROX_FFN36", "0")?;
+    let prefill120 = flags("QROX_PREFILL120", "0")?;
     let wide = flags("QROX_FFN30", "0")?;
     let options = flags("QROX_GROUPED", "1")?;
     let stripe_flags = flags("QROX_GDN_STRIPE", "0")?;
@@ -693,6 +695,7 @@ pub fn run(
             grouped,
             ffn36: ffn36[round % ffn36.len()],
             wide: wide[round % wide.len()],
+            prefill120: prefill120[round % prefill120.len()],
             qsa_parallel: parallel,
             qsa_rows,
             skip_index: skip_index[round % skip_index.len()],
@@ -741,6 +744,7 @@ pub fn run(
             execution.ffn36, execution.template_only
         );
         println!("ffn30={}", execution.wide);
+        println!("prefill120={}", execution.prefill120);
         println!("prune_last={}", execution.prune);
         println!("tiled_head={}", execution.tiled_head);
         println!("ple_parallel={}", execution.parallel_ple);
@@ -913,9 +917,17 @@ fn tile_block<A: Attention, const N: usize>(
     // available, experts may be shared across successive six-column calls.
     let mut tile = tile;
     if columns > 0 && matches!(schedule, Schedule::Grouped { .. }) && crate::parallel::active() {
-        assert!(matches!(columns, 30 | 36));
-        let width = columns / N;
-        while tile.len() >= width {
+        assert!(matches!(columns, 30 | 36 | 120));
+        // Keep verification tiles intact. Prompt tails can still reuse
+        // experts in 30-position groups before falling back to six.
+        let minimum = if columns == 120 { 30 } else { columns };
+        while tile.len() * N >= minimum {
+            let columns = if tile.len() * N >= columns {
+                columns
+            } else {
+                minimum
+            };
+            let width = columns / N;
             let (batch, rest) = tile.split_at_mut(width);
             tile = rest;
             let mut branches = Vec::with_capacity(columns);
@@ -938,7 +950,10 @@ fn tile_block<A: Attention, const N: usize>(
             let start = Instant::now();
             #[cfg(unix)]
             let _sample = FaultSample::begin();
-            let outputs = if columns == 36 {
+            let outputs = if columns == 120 {
+                m.ffn
+                    .grouped_many::<120, 960>(std::array::from_fn(|i| &branches[i].input))
+            } else if columns == 36 {
                 m.ffn
                     .grouped_many::<36, 288>(std::array::from_fn(|i| &branches[i].input))
             } else {
@@ -1646,6 +1661,8 @@ impl Model {
         // retain their original grouping even with QROX_FFN36 enabled.
         let columns = if execution.ffn36 && N == 6 && pos >= seq_prompt && end - pos == 6 {
             36
+        } else if execution.prefill120 && pos < seq_prompt {
+            120
         } else if execution.wide {
             30
         } else {
@@ -1841,6 +1858,11 @@ impl Model {
         } else {
             0
         };
+        let prompt_step = if execution.prefill120 && execution.grouped {
+            120
+        } else {
+            30
+        };
         let mut elapsed = Duration::ZERO;
         let mut first_stages = [[Duration::ZERO; 3]; 2];
         let mut stages = [[Duration::ZERO; 3]; 2];
@@ -1885,8 +1907,8 @@ impl Model {
                     copies,
                 } in spans
                 {
-                    for begin in (begin..stop).step_by(30) {
-                        let end = (begin + 30).min(stop);
+                    for begin in (begin..stop).step_by(prompt_step) {
+                        let end = (begin + prompt_step).min(stop);
                         self.tile::<1, N>(
                             Pass {
                                 r,
@@ -2021,9 +2043,16 @@ impl Model {
             let end = if snapshot.is_some() {
                 pos + 6
             } else if pos < prefix {
-                (pos + 30).min(prefix)
+                (pos + prompt_step).min(prefix)
             } else if pos < prompt {
-                (pos + if N == 1 { 30 } else { 32 }).min(prompt)
+                (pos + if prompt_step == 120 {
+                    prompt_step / N
+                } else if N == 1 {
+                    30
+                } else {
+                    32
+                })
+                .min(prompt)
             } else {
                 pos + 1
             };

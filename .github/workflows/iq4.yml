@@ -16,3 +16,4 @@ jobs:
           rustc -C target-cpu=native --print cfg | grep -E 'avx512(vnni|bw)' || true
           cargo test --locked --release --lib -- iq4:: q6:: --include-ignored --nocapture --test-threads=1
           cargo test --locked --release --bin qrox -- grouped_projections_match_individual_experts profile_shared_iq4 profile_expert_chunks profile_expert8 profile_expert_spread profile_full_ffn --include-ignored --nocapture --test-threads=1
+          QROX_PROFILE_WIDTH=1 cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture --test-threads=1

@@ -831,7 +831,7 @@ impl Layer {
         if *ROUTES {
             // Each projection has the same number of weights. Count matrices
             // by GGML type and number of activations sharing the Expert.
-            let mut hist = [[0u16; 37]; 4];
+            let mut hist = [[0u16; 121]; 4];
             for (g, _) in &groups {
                 for m in &self.experts[g[0].0] {
                     let i = match m.0 {
@@ -904,7 +904,7 @@ impl Layer {
         x: [&[f32; 2048]; N],
     ) -> Vec<[f32; 2048]> {
         use rayon::prelude::*;
-        assert!(N % 6 == 0 && N <= 36 && J == N * 8);
+        assert!(N % 6 == 0 && N <= 120 && J == N * 8);
         let (mut out, shared) = rayon::join(
             || {
                 let top = self.choose(x);
@@ -1887,7 +1887,93 @@ fn check_compact(w: Vec<f32>) {
 }
 
 #[cfg(all(test, feature = "runtime"))]
+fn profile_prefill_width(layer: &mut Layer, source: &str) {
+    use std::time::Instant;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    layer.spread_groups = true;
+    layer.compact_router(true);
+    pool.broadcast(|_| {
+        SHARE_Q45.set(true);
+        SHARE_IQ4.set(true);
+    });
+    let mut times: [Vec<u128>; 3] = Default::default();
+    let mut visits = [0usize; 3];
+    for round in 0..15 {
+        let base = crate::gdn::sample(300 + round);
+        let rows: Vec<_> = (0..120)
+            .map(|i| {
+                let mut x = crate::gdn::sample(round * 120 + i);
+                for (a, b) in x.iter_mut().zip(base) {
+                    *a = 0.6 * *a + 0.8 * b;
+                }
+                x
+            })
+            .collect();
+        let x: [_; 120] = std::array::from_fn(|i| &rows[i]);
+        let top = pool.install(|| layer.choose(x));
+        let mut expected = None;
+        for shift in 0..3 {
+            let mode = (round + shift) % 3;
+            let width = [6, 30, 120][mode];
+            let start = Instant::now();
+            let out = pool.install(|| match width {
+                6 => x
+                    .chunks_exact(6)
+                    .flat_map(|a| layer.grouped(a.try_into().unwrap()))
+                    .collect::<Vec<_>>(),
+                30 => x
+                    .chunks_exact(30)
+                    .flat_map(|a| layer.grouped_many::<30, 240>(a.try_into().unwrap()))
+                    .collect(),
+                _ => layer.grouped_many::<120, 960>(x),
+            });
+            let us = start.elapsed().as_micros();
+            assert_eq!(out.len(), 120);
+            let bits: Vec<_> = out
+                .iter()
+                .flatten()
+                .map(|v| {
+                    assert!(v.is_finite());
+                    v.to_bits()
+                })
+                .collect();
+            if let Some(ref reference) = expected {
+                assert!(&bits == reference, "{source} round={round} width={width}");
+            } else {
+                expected = Some(bits);
+            }
+            if round >= 3 {
+                times[mode].push(us);
+                for group in top.chunks_exact(width) {
+                    let mut used = [false; 256];
+                    for &(id, _) in group.iter().flatten() {
+                        used[id] = true;
+                    }
+                    visits[mode] += used.into_iter().filter(|v| *v).count();
+                }
+            }
+        }
+    }
+    let us = times.map(|mut t| {
+        t.sort_unstable();
+        (t[5] + t[6]) / 2
+    });
+    println!(
+        "prefill_width source={source} kinds={:?} mean_groups={:?} us_6_30_120={us:?}",
+        layer.experts[0].each_ref().map(|m| m.0),
+        visits.map(|n| n as f32 / 12.)
+    );
+}
+
+#[cfg(all(test, feature = "runtime"))]
 fn profile_full_layer(mut layer: Layer, source: &str) {
+    if std::env::var_os("QROX_PROFILE_WIDTH").is_some() {
+        return profile_prefill_width(&mut layer, source);
+    }
     use std::time::Instant;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
