@@ -450,6 +450,7 @@ thread_local! {
     pub(super) static Q45_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q45_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q45_LANES32: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static PANEL_MIN: std::cell::Cell<usize> = const {std::cell::Cell::new(16)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -613,6 +614,19 @@ impl Matrix {
                 _ => false,
             }
         {
+            if matches!(self.0, 12 | 13) && Q45_LANES32.get() {
+                while x.len() - offset >= 32 {
+                    let end = offset + 32;
+                    let src = &x[offset..end];
+                    let dst = &mut out[offset..end];
+                    assert!(if self.0 == 12 {
+                        q45::matvec_lanes32::<144, K, R>(weights, src, dst)
+                    } else {
+                        q45::matvec_lanes32::<176, K, R>(weights, src, dst)
+                    });
+                    offset = end;
+                }
+            }
             let min = PANEL_MIN.get();
             while x.len() - offset >= min {
                 let end = (offset + 16).min(x.len());
@@ -3376,7 +3390,8 @@ fn measure_ledger(iq8: bool) {
     });
     let hot = !iq8 && std::env::var_os("QROX_PROFILE_HOT").is_some();
     let pack = iq8 && std::env::var("QROX_PROFILE_PACK").as_deref() == Ok("1");
-    let tails = iq8 && std::env::var("QROX_PROFILE_TAIL16").as_deref() == Ok("1");
+    let dual = iq8 && std::env::var("QROX_PROFILE_DUAL32").as_deref() == Ok("1");
+    let tails = dual || iq8 && std::env::var("QROX_PROFILE_TAIL16").as_deref() == Ok("1");
     let lanes = tails || iq8 && std::env::var("QROX_PROFILE_IQ16").as_deref() == Ok("1");
     assert!(!lanes || q6::HAS_LANES16);
     assert!(iq8 || real.is_some());
@@ -3408,7 +3423,11 @@ fn measure_ledger(iq8: bool) {
             } else {
                 (23, 136)
             };
-            synthetic_ffn(kind, size)
+            if dual && id == 12 {
+                synthetic_with_down(12, 144, (12, 144))
+            } else {
+                synthetic_ffn(kind, size)
+            }
         };
         if iq8 && !tails {
             assert_eq!(layer.experts[0][0].0, 23);
@@ -3444,7 +3463,12 @@ fn measure_ledger(iq8: bool) {
                     IQ4_PACK.set(lanes || (pack && mode & 1 != 0));
                     IQ4_LANES16.set(tails || lanes && mode & 1 != 0);
                     if tails {
-                        PANEL_MIN.set([16, 14, 12, 10][mode]);
+                        Q45_LANES32.set(dual && mode & 1 != 0);
+                        PANEL_MIN.set(if dual {
+                            [16, 16, 12, 12][mode]
+                        } else {
+                            [16, 14, 12, 10][mode]
+                        });
                         Q45_FOLD.set(true);
                     }
                     Q45_LANES16.set(lanes);
@@ -3478,7 +3502,9 @@ fn measure_ledger(iq8: bool) {
             t.sort_unstable();
             (t[3] + t[4]) / 2
         });
-        let modes = if hot {
+        let modes = if dual {
+            "p16_p32_tail16_tail32"
+        } else if hot {
             "queue_balance_hot96_hot32"
         } else if tails {
             "min16_14_12_10"

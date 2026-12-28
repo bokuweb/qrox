@@ -847,7 +847,29 @@ pub fn matvec_lanes16<const N: usize, const K: usize, const R: usize>(
     x: &[[Input; K]],
     y: &mut [[f32; R]],
 ) -> bool {
-    if !(1..=16).contains(&x.len())
+    matvec_panels::<N, K, R, 1>(w, x, y)
+}
+
+/// Decode each Q4_K/Q5_K weight block once for two full VNNI panels.
+pub fn matvec_lanes32<const N: usize, const K: usize, const R: usize>(
+    w: &[u8],
+    x: &[[Input; K]],
+    y: &mut [[f32; R]],
+) -> bool {
+    matvec_panels::<N, K, R, 2>(w, x, y)
+}
+
+fn matvec_panels<const N: usize, const K: usize, const R: usize, const P: usize>(
+    w: &[u8],
+    x: &[[Input; K]],
+    y: &mut [[f32; R]],
+) -> bool {
+    let valid = match P {
+        1 => (1..=16).contains(&x.len()),
+        2 => x.len() == 32,
+        _ => false,
+    };
+    if !valid
         || x.len() != y.len()
         || !crate::q6::HAS_LANES16
         || !matches!(K, 2 | 8)
@@ -872,27 +894,30 @@ pub fn matvec_lanes16<const N: usize, const K: usize, const R: usize>(
         // Every load below spans a full local array or a checked Q4_K/Q5_K block.
         unsafe {
             // Unused lanes mirror the first input and are never stored.
-            let x: [&[Input; K]; 16] = core::array::from_fn(|i| x.get(i).unwrap_or(&x[0]));
-            let panels: [Panel; K] = core::array::from_fn(|k| Panel {
-                q: core::array::from_fn(|j| {
-                    let bytes: [[i8; 4]; 16] =
-                        core::array::from_fn(|i| x[i][k].q.as_chunks::<4>().0[j]);
-                    _mm512_loadu_si512(bytes.as_ptr().cast())
-                }),
-                bias: core::array::from_fn(|j| {
-                    let sums: [i32; 16] = core::array::from_fn(|i| {
-                        i32::from(x[i][k].sums[2 * j]) + i32::from(x[i][k].sums[2 * j + 1])
-                    });
-                    _mm512_loadu_si512(sums.as_ptr().cast())
-                }),
-                d: _mm512_loadu_ps(x.map(|a| a[k].d).as_ptr()),
+            let panels: [[Panel; K]; P] = core::array::from_fn(|lane| {
+                let x = &x[16 * lane..];
+                let x: [&[Input; K]; 16] = core::array::from_fn(|i| x.get(i).unwrap_or(&x[0]));
+                core::array::from_fn(|k| Panel {
+                    q: core::array::from_fn(|j| {
+                        let bytes: [[i8; 4]; 16] =
+                            core::array::from_fn(|i| x[i][k].q.as_chunks::<4>().0[j]);
+                        _mm512_loadu_si512(bytes.as_ptr().cast())
+                    }),
+                    bias: core::array::from_fn(|j| {
+                        let sums: [i32; 16] = core::array::from_fn(|i| {
+                            i32::from(x[i][k].sums[2 * j]) + i32::from(x[i][k].sums[2 * j + 1])
+                        });
+                        _mm512_loadu_si512(sums.as_ptr().cast())
+                    }),
+                    d: _mm512_loadu_ps(x.map(|a| a[k].d).as_ptr()),
+                })
             });
             for (r, row) in w.chunks_exact(K * N).enumerate() {
-                let mut acc = _mm512_setzero_ps();
-                for (b, p) in row.as_chunks::<N>().0.iter().zip(&panels) {
-                    let mut sum = _mm512_setzero_si512();
+                let mut acc = [_mm512_setzero_ps(); P];
+                for (k, b) in row.as_chunks::<N>().0.iter().enumerate() {
+                    let mut sum = [_mm512_setzero_si512(); P];
 
-                    let mut bias = _mm512_setzero_si512();
+                    let mut bias = [_mm512_setzero_si512(); P];
                     let (s, m) = factors(b);
                     let hi = if N == 176 {
                         _mm256_loadu_si256(b.as_ptr().add(16).cast())
@@ -917,42 +942,111 @@ pub fn matvec_lanes16<const N: usize, const K: usize, const R: usize>(
                         }
                         let words: [i32; 8] = core::mem::transmute(weights);
                         // Independent chains for the two halves of each 32-value group.
-                        let mut dot = [_mm512_setzero_si512(); 2];
+                        let mut dot = [[_mm512_setzero_si512(); 2]; P];
                         for t in 0..8 {
-                            dot[t % 2] = _mm512_dpbusd_epi32(
-                                dot[t % 2],
-                                _mm512_set1_epi32(words[t]),
-                                p.q[8 * j + t],
+                            let w4 = _mm512_set1_epi32(words[t]);
+                            for lane in 0..P {
+                                dot[lane][t % 2] = _mm512_dpbusd_epi32(
+                                    dot[lane][t % 2],
+                                    w4,
+                                    panels[lane][k].q[8 * j + t],
+                                );
+                            }
+                        }
+                        let scale = _mm512_set1_epi32(s[j] as i32);
+                        let min = _mm512_set1_epi32(m[j] as i32);
+                        for lane in 0..P {
+                            let total = _mm512_add_epi32(dot[lane][0], dot[lane][1]);
+                            sum[lane] =
+                                _mm512_add_epi32(sum[lane], _mm512_mullo_epi32(total, scale));
+                            bias[lane] = _mm512_add_epi32(
+                                bias[lane],
+                                _mm512_mullo_epi32(panels[lane][k].bias[j], min),
                             );
                         }
-                        let total = _mm512_add_epi32(dot[0], dot[1]);
-                        sum = _mm512_add_epi32(
-                            sum,
-                            _mm512_mullo_epi32(total, _mm512_set1_epi32(s[j] as i32)),
-                        );
-                        bias = _mm512_add_epi32(
-                            bias,
-                            _mm512_mullo_epi32(p.bias[j], _mm512_set1_epi32(m[j] as i32)),
-                        );
                     }
-                    let scaled = |d, v| {
-                        _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(d), p.d), _mm512_cvtepi32_ps(v))
-                    };
-                    let prod = _mm512_sub_ps(
-                        scaled(half([b[0], b[1]]), sum),
-                        scaled(half([b[2], b[3]]), bias),
-                    );
-                    acc = _mm512_add_ps(acc, prod);
+                    for lane in 0..P {
+                        let p = &panels[lane][k];
+                        let scaled = |d, v| {
+                            _mm512_mul_ps(
+                                _mm512_mul_ps(_mm512_set1_ps(d), p.d),
+                                _mm512_cvtepi32_ps(v),
+                            )
+                        };
+                        let prod = _mm512_sub_ps(
+                            scaled(half([b[0], b[1]]), sum[lane]),
+                            scaled(half([b[2], b[3]]), bias[lane]),
+                        );
+                        acc[lane] = _mm512_add_ps(acc[lane], prod);
+                    }
                 }
-                let values: [f32; 16] = core::mem::transmute(acc);
-                for (dst, v) in y.iter_mut().zip(values) {
-                    dst[r] = v;
+                for (dst, acc) in y.chunks_mut(16).zip(acc) {
+                    let values: [f32; 16] = core::mem::transmute(acc);
+                    for (dst, v) in dst.iter_mut().zip(values) {
+                        dst[r] = v;
+                    }
                 }
             }
         }
     }
     let _ = (x, y);
     true
+}
+
+#[test]
+fn dual_panels_match_individual_rows() {
+    extern crate std;
+    use std::vec;
+    fn check<const N: usize, const K: usize>() {
+        const R: usize = 5;
+        let mut seed = 612u32;
+        let mut byte = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let mut w = vec![0; N * K * R];
+        for b in w.chunks_exact_mut(N) {
+            b.fill_with(&mut byte);
+            b[1] = 48;
+            b[3] = 46;
+        }
+        let x: [[Input; K]; 32] = core::array::from_fn(|i| {
+            core::array::from_fn(|k| {
+                Input::new(
+                    (i + k + 1) as f32 * 0.003,
+                    match i {
+                        0 => [-128; 256],
+                        31 => [127; 256],
+                        _ => core::array::from_fn(|_| byte() as i8),
+                    },
+                )
+            })
+        });
+        let mut out = [[f32::NAN; R]; 32];
+        assert!(!matvec_lanes32::<N, K, R>(&w[1..], &x, &mut out));
+        assert!(!matvec_lanes32::<N, K, R>(&w, &x[..31], &mut out[..31]));
+        assert_eq!(
+            matvec_lanes32::<N, K, R>(&w, &x, &mut out),
+            crate::q6::HAS_LANES16
+        );
+        if !crate::q6::HAS_LANES16 {
+            return;
+        }
+        let mut halves = [[f32::NAN; R]; 32];
+        for (src, dst) in x.chunks_exact(16).zip(halves.chunks_exact_mut(16)) {
+            assert!(matvec_lanes16::<N, K, R>(&w, src, dst));
+        }
+        for i in 0..32 {
+            let mut row = [0.; R];
+            assert!(matvec::<N>(&w, &x[i], &mut row));
+            assert_eq!(out[i].map(f32::to_bits), row.map(f32::to_bits));
+            assert_eq!(out[i].map(f32::to_bits), halves[i].map(f32::to_bits));
+        }
+    }
+    check::<144, 2>();
+    check::<144, 8>();
+    check::<176, 2>();
+    check::<176, 8>();
 }
 
 #[test]
