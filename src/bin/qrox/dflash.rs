@@ -508,6 +508,7 @@ fn append_history(cache: &mut Vec<Pair>, block: &[Pair]) {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) pack_fc: bool,
     pending: Vec<f32>,
     base: usize,
     kv: [Vec<Pair>; 5],
@@ -581,13 +582,38 @@ impl State {
         self.pending.resize(n.next_multiple_of(B) * T, 0.);
         n
     }
-    fn context(&mut self, w: &Weights, pos: usize) {
-        self.context_groups(w, pos, crate::parallel::active())
+    fn context_fc(w: &Weights, group: &[f32], packed: bool) -> Vec<f32> {
+        // The outer loop already distributes independent groups. Keep the
+        // whole projection on this worker and transpose each input only once.
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "dotprod"),
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            )
+        ))]
+        if packed {
+            assert_eq!(group.len(), B * T);
+            let blocks: Vec<_> = group.as_chunks::<32>().0.iter().map(quant).collect();
+            let x: Vec<_> = qrox::q8::packed::pack(&blocks).collect();
+            let mut out = vec![[0.; B]; H];
+            let kernel = crate::parallel::six_kernel(x.len());
+            assert!(kernel(&w.fc.blocks, &x, &mut out));
+            return (0..B).flat_map(|t| out.iter().map(move |v| v[t])).collect();
+        }
+        let _ = packed;
+        mm(&w.fc, group)
     }
-    fn context_groups(&mut self, w: &Weights, pos: usize, parallel: bool) {
+    fn context(&mut self, w: &Weights, pos: usize) {
+        self.context_groups(w, pos, crate::parallel::active(), self.pack_fc)
+    }
+    fn context_groups(&mut self, w: &Weights, pos: usize, parallel: bool, pack_fc: bool) {
         let n = self.committed(pos);
         let project = |group: &[f32]| {
-            let mut x = mm(&w.fc, group);
+            let mut x = Self::context_fc(w, group, pack_fc && parallel && n >= 96);
             for row in x.chunks_exact_mut(H) {
                 norm(row, &w.hn)
             }
@@ -949,27 +975,36 @@ mod tests {
             let input: Vec<_> = (0..n * T)
                 .map(|i| ((i * 17 % 997) as f32 - 498.) / 300.)
                 .collect();
-            let mut times = [vec![], vec![]];
+            let mut times = [vec![], vec![], vec![]];
             let mut reference = None;
             pool.install(|| {
-                for step in 0..12 {
-                    let mode = [0, 1, 1, 0][step % 4];
+                for step in 0..18 {
+                    let mode = [0, 1, 2, 2, 1, 0][step % 6];
                     let mut state = State::new(pos);
                     state.pending = input.clone();
                     let start = Instant::now();
-                    state.context_groups(&w, pos, mode == 1);
+                    state.context_groups(&w, pos, mode != 0, mode == 2);
                     times[mode].push(start.elapsed().as_secs_f64() * 1000.);
                     assert_eq!(state.base, pos);
                     assert!(state.kv.iter().all(|c| c.len() == n));
-                    assert!(&state.kv == reference.get_or_insert_with(|| state.kv.clone()));
+                    let prev = reference.get_or_insert_with(|| state.kv.clone());
+                    for (layer, old) in state.kv.iter().zip(prev.iter()) {
+                        for ((k, v), (pk, pv)) in layer.iter().zip(old) {
+                            assert!(k
+                                .iter()
+                                .chain(v)
+                                .zip(pk.iter().chain(pv))
+                                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+                        }
+                    }
                 }
             });
-            let [a, b] = times.map(|mut t| {
+            let [a, b, c] = times.map(|mut t| {
                 t.sort_by(f64::total_cmp);
                 (t[2] + t[3]) / 2.
             });
             println!(
-                "threads={} pos={pos} sequential_ms={a:.3} parallel_ms={b:.3}",
+                "threads={} pos={pos} sequential_ms={a:.3} parallel_ms={b:.3} packed_ms={c:.3}",
                 pool.current_num_threads()
             );
         }

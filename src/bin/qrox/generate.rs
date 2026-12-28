@@ -170,6 +170,7 @@ struct Execution {
     early_rate: bool,
     margin_guard: bool,
     bridge: bool,
+    pack_fc: bool,
     learned: bool,
     cold_guard: bool,
     draft_tail: bool,
@@ -591,6 +592,7 @@ pub fn run(
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
     let margin_guard = flags("QROX_DRAFT_MARGIN", "0")?;
+    let pack_fc = flags("QROX_DFLASH_FC", "0")?;
     let bridge = flags("QROX_DRAFT_BRIDGE", "0")?;
     let early_rate = flags("QROX_DRAFT_EARLY", "0")?;
     let rate_guard = flags("QROX_DRAFT_RATE", "0")?;
@@ -1011,6 +1013,7 @@ pub fn run(
             adaptive,
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             margin_guard: margin_guard[round % margin_guard.len()],
+            pack_fc: learned && pack_fc[round % pack_fc.len()],
             bridge: learned && adaptive && bridge[round % bridge.len()],
             early_rate: early_rate[round % early_rate.len()],
             rate_guard: count >= 32 && rate_guard[round % rate_guard.len()],
@@ -3311,7 +3314,11 @@ impl Model {
         let mut resume = prompt + if guard { 3 } else { 0 };
         // No learned query can run before resume. Exclude positions
         // already outside its window instead of shifting the full buffer.
-        let mut draft = execution.learned.then(|| dflash::State::new(resume));
+        let mut draft = execution.learned.then(|| {
+            let mut state = dflash::State::new(resume);
+            state.pack_fc = execution.pack_fc;
+            state
+        });
         let mut window = DraftWindow::new(N == 1 && execution.draft36, execution.retry);
         let mut replayed = 0;
         let mut drained = 0;
