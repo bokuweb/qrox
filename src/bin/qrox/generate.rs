@@ -151,6 +151,7 @@ struct Execution {
     ffn36: bool,
     qsa_parallel: bool,
     qsa_rows: bool,
+    causal_rows: bool,
     batch_heads: bool,
     skip_index: bool,
     share_keys: bool,
@@ -471,6 +472,7 @@ pub fn run(
     let fusion = flags("QROX_GDN_FUSED", "1")?;
     let heads = flags("QROX_QSA_PARALLEL", "1")?;
     let skip_index = flags("QROX_SKIP_INDEX", "1")?;
+    let causal_flags = flags("QROX_QSA_CAUSAL", "0")?;
     let batch_flags = flags("QROX_QSA_BATCH_HEADS", "0")?;
     let row_flags = flags("QROX_QSA_ROWS", "0")?;
     let value_flags = flags("QROX_QSA_VALUES", "0")?;
@@ -757,6 +759,8 @@ pub fn run(
         let temporal6 = fused && !pipeline6 && temporal6_flags[round % temporal6_flags.len()];
         println!("gdn_fused={fused} gdn_temporal6={temporal6}");
         let parallel = heads[round % heads.len()];
+        let causal_rows = causal_flags[round % causal_flags.len()];
+        println!("qsa_causal={causal_rows}");
         let batch_heads = batch_flags[round % batch_flags.len()];
         println!("qsa_batch_heads={batch_heads}");
         let qsa_rows = batch_heads || row_flags[round % row_flags.len()];
@@ -1031,6 +1035,7 @@ pub fn run(
             prefill120: prefill120[round % prefill120.len()],
             qsa_parallel: parallel,
             qsa_rows,
+            causal_rows,
             batch_heads,
             skip_index: skip_index[round % skip_index.len()],
             share_keys,
@@ -3249,6 +3254,7 @@ impl Model {
             cache.share_values = execution.share_values;
             cache.serial = !execution.qsa_parallel;
             cache.parallel_rows = execution.qsa_rows;
+            cache.causal_rows = execution.causal_rows;
             cache.batch_heads = execution.batch_heads;
         }
         let mut states: [ple::State; 6] = Default::default();

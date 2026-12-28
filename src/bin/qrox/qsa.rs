@@ -82,6 +82,8 @@ pub struct Cache {
     #[cfg(feature = "runtime")]
     pub(super) parallel_rows: bool,
     #[cfg(feature = "runtime")]
+    pub(super) causal_rows: bool,
+    #[cfg(feature = "runtime")]
     pub(super) batch_heads: bool,
     keys: Vec<[f32; 512]>,
     values: Vec<[f32; 512]>,
@@ -464,15 +466,33 @@ impl Layer {
         &self,
         cache: &mut Cache,
         x: &[f32; 2048],
-        mut q: [f32; 8192],
+        q: [f32; 8192],
         k: [f32; 512],
         v: [f32; 512],
         _concurrent: usize,
     ) -> [f32; 4096] {
+        let state = self.append(cache, x, k, v);
+        self.read_row(cache, x, q, state, _concurrent)
+    }
+
+    fn read_row(
+        &self,
+        cache: &Cache,
+        x: &[f32; 2048],
+        mut q: [f32; 8192],
+        (pos, parallel, r): (usize, bool, Rotation),
+        _concurrent: usize,
+    ) -> [f32; 4096] {
         let shared = cache.prefix.len();
-        let (pos, parallel, r) = self.append(cache, x, k, v);
+        // A later row of the same tile may already have completed a pool.
+        // Only pools complete at this query position may enter selection.
+        let pools = if cache.dense {
+            &[][..]
+        } else {
+            &cache.pooled[..(pos + 1) / 4]
+        };
         let mut iq = [0.; 512];
-        if cache.pooled.len() > POOLS {
+        if pools.len() > POOLS {
             iq = project(parallel, &self.iq, x);
             for h in iq.chunks_exact_mut(128) {
                 norm_rope(h, &self.iqnorm, &r)
@@ -481,7 +501,7 @@ impl Layer {
         let rows = if cache.dense {
             (0..=pos).collect()
         } else {
-            selected(&cache.pooled, &iq, pos + 1)
+            selected(pools, &iq, pos + 1)
         };
         let mut y = [0.; 4096];
         let n = rows.len();
@@ -613,8 +633,41 @@ impl Layer {
         let (q, kv) = projections.split_at(8192);
         let (k, v) = kv.split_at(512);
         let mut gated = vec![0.; N * 4096];
-        // Different sequences own independent KV tails. Keep successive
-        // positions of a single prompt ordered, even when N is six.
+        // Append in causal order, then read the six distinct visible prefixes
+        // concurrently. No KV copies or per-query cache snapshots are needed.
+        #[cfg(feature = "runtime")]
+        if sequential
+            && N == 6
+            && caches[0].causal_rows
+            && !caches[0].serial
+            && crate::parallel::active()
+        {
+            use rayon::prelude::*;
+            let cache = &mut caches[0];
+            let states: [_; N] = std::array::from_fn(|i| {
+                self.append(
+                    cache,
+                    &xs[i],
+                    std::array::from_fn(|j| k[j][i]),
+                    std::array::from_fn(|j| v[j][i]),
+                )
+            });
+            gated
+                .par_chunks_exact_mut(4096)
+                .zip(states.into_par_iter())
+                .enumerate()
+                .for_each(|(i, (dst, state))| {
+                    dst.copy_from_slice(&self.read_row(
+                        cache,
+                        &xs[i],
+                        std::array::from_fn(|j| q[j][i]),
+                        state,
+                        N,
+                    ));
+                });
+            let y = self.output::<N>(&gated);
+            return std::array::from_fn(|i| std::array::from_fn(|j| y[j][i]));
+        }
         #[cfg(feature = "runtime")]
         let across = !sequential && caches[0].parallel_rows && crate::parallel::active();
         #[cfg(not(feature = "runtime"))]
@@ -1954,4 +2007,127 @@ fn mapped_qkv() {
             check::<1>(&regular, &mapped);
             check::<6>(&regular, &mapped);
         });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "QROX_FIRST_SHARD or QROX_SYNTHETIC_QSA, release timing"]
+fn profile_causal_qsa() {
+    let layer = if std::env::var_os("QROX_SYNTHETIC_QSA").is_some() {
+        synthetic_qsa()
+    } else {
+        let mut r = std::io::BufReader::new(
+            std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+        );
+        let idx = Index::scan(&mut r).unwrap();
+        Layer::load(&idx, &mut r, 3).unwrap()
+    };
+    let threads = std::env::var("QROX_PROFILE_QSA_BATCH").map_or(4, |s| s.parse().unwrap());
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            for (start, dense) in [
+                (0, false),
+                (956, true),
+                (956, false),
+                (2049, false),
+                (4096, false),
+            ] {
+                let mut base = Cache {
+                    dense,
+                    ..Default::default()
+                };
+                for t in 0..start {
+                    let x = super::gdn::sample(t);
+                    base.keys.push(x[..512].try_into().unwrap());
+                    base.values.push(x[512..1024].try_into().unwrap());
+                    if !dense {
+                        if t % 4 == 3 {
+                            base.pooled.push(x[1024..1152].try_into().unwrap());
+                        } else if t >= start / 4 * 4 {
+                            base.pending.push(x[1024..1152].try_into().unwrap());
+                        }
+                    }
+                }
+                if start > 0 {
+                    base.freeze_prefix();
+                }
+                let mut rows = [base.clone(), base];
+                rows[1].causal_rows = true;
+                for c in &mut rows {
+                    c.reserve_to(start + 144);
+                }
+                let mut samples = [vec![], vec![]];
+                for t in 0..24 {
+                    let x: [_; 6] = std::array::from_fn(|i| super::gdn::sample(start + t * 6 + i));
+                    let mut reference = None::<[[f32; 2048]; 6]>;
+                    for j in [t % 2, 1 - t % 2] {
+                        let now = std::time::Instant::now();
+                        let y = layer.run(std::slice::from_mut(&mut rows[j]), &x);
+                        if t >= 4 {
+                            samples[j].push(now.elapsed().as_nanos());
+                        }
+                        if let Some(prev) = reference {
+                            assert!(y
+                                .as_flattened()
+                                .iter()
+                                .zip(prev.as_flattened())
+                                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                        }
+                        reference = Some(y);
+                    }
+                }
+                assert_eq!(rows[0].keys, rows[1].keys);
+                assert_eq!(rows[0].values, rows[1].values);
+                assert_eq!(rows[0].pending, rows[1].pending);
+                assert_eq!(rows[0].pooled, rows[1].pooled);
+                let ns = samples.map(|mut s| {
+                    s.sort_unstable();
+                    (s[9] + s[10]) / 2
+                });
+                eprintln!(
+                    "causal threads={threads} start={start} dense={dense} ns={ns:?} ratio={:.3}",
+                    ns[0] as f64 / ns[1] as f64
+                );
+            }
+        });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn future_rows_are_invisible_after_six_appends() {
+    let layer = test_layer();
+    for dense in [false, true] {
+        let mut cache = Cache {
+            dense,
+            ..Default::default()
+        };
+        for t in 0..7 {
+            let x = super::gdn::sample(t);
+            layer.append(
+                &mut cache,
+                &x,
+                x[..512].try_into().unwrap(),
+                x[512..1024].try_into().unwrap(),
+            );
+        }
+        cache.freeze_prefix();
+        let mut serial = cache.clone();
+        let mut queries = Vec::new();
+        for t in 7..13 {
+            let x = super::gdn::sample(t);
+            let q = std::array::from_fn(|i| x[i % 2048]);
+            let k = x[..512].try_into().unwrap();
+            let v = x[512..1024].try_into().unwrap();
+            let expected = layer.attend(&mut serial, &x, q, k, v);
+            let state = layer.append(&mut cache, &x, k, v);
+            queries.push((x, q, state, expected));
+        }
+        for (x, q, state, expected) in queries.into_iter().rev() {
+            assert_eq!(layer.read_row(&cache, &x, q, state, 6), expected);
+        }
+    }
 }

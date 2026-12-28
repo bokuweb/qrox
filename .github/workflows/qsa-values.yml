@@ -32,6 +32,7 @@ jobs:
           export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_QSA=1 QROX_PROFILE_QSA_BATCH=4
           cargo test --locked --release --bin qrox parallel_heads_match
           for i in 1 2 3; do
+            cargo test --locked --release --bin qrox profile_causal_qsa -- --ignored --nocapture
             cargo test --locked --release --bin qrox profile_qsa_rows -- --ignored --nocapture
             QROX_QSA_KEYS=1 QROX_QSA_VALUES=1 cargo test --locked --release --bin qrox profile_qsa_rows -- --ignored --nocapture
           done
@@ -43,4 +44,4 @@ jobs:
       - if: ${{ !inputs.epyc_panel && !inputs.batch_heads }}
         run: |
           export RUSTFLAGS="-C target-cpu=native"
-          cargo test --locked --release --bin qrox -- qsa:: profile_hc6 hc6_release gdn_release profile_six_panels --include-ignored --skip cache_only_preserves_sparse_attention --skip profile_qsa_rows --skip profile_dense_index --nocapture --test-threads=1
+          cargo test --locked --release --bin qrox -- qsa:: profile_hc6 hc6_release gdn_release profile_six_panels --include-ignored --skip cache_only_preserves_sparse_attention --skip profile_qsa_rows --skip profile_dense_index --skip mapped_qkv --skip profile_causal_qsa --nocapture --test-threads=1
