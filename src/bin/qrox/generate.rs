@@ -115,13 +115,17 @@ fn block<A: Attention, const N: usize>(
     m: &Linear<A>,
     cache: &mut [A::Cache; N],
     x: &mut [Residual; N],
+    stages: &mut [Duration; 3],
+    prefill: bool,
 ) {
     if N == 1 {
-        m.step(&mut cache[0], &mut x[0])
+        m.step_timed(&mut cache[0], &mut x[0], stages)
     } else {
-        m.step6(
+        m.step6_timed(
             cache.as_mut_slice().try_into().unwrap(),
             x.as_mut_slice().try_into().unwrap(),
+            stages,
+            prefill,
         )
     }
 }
@@ -144,6 +148,7 @@ impl Model {
         let prompt = ids[0].len();
         let start = Instant::now();
         let mut elapsed = Duration::ZERO;
+        let mut stages = [[Duration::ZERO; 3]; 2];
         let mut times = [Duration::ZERO; 4];
         // Keep a bounded tile of prompt states. Visit each layer in sequence
         // order so recurrent state and KV positions match incremental decoding.
@@ -183,13 +188,13 @@ impl Model {
                 match m {
                     Block::Gdn(b) => {
                         for (x, _) in &mut tile {
-                            block(b, &mut gdn[l - l / 4], x);
+                            block(b, &mut gdn[l - l / 4], x, &mut stages[0], pos < prompt);
                         }
                         times[1] += timer.elapsed();
                     }
                     Block::Qsa(b) => {
                         for (x, _) in &mut tile {
-                            block(b, &mut qsa[l / 4], x);
+                            block(b, &mut qsa[l / 4], x, &mut stages[1], pos < prompt);
                         }
                         times[2] += timer.elapsed();
                     }
@@ -224,6 +229,7 @@ impl Model {
             if pos == prompt {
                 elapsed = start.elapsed();
                 times.fill(Duration::ZERO);
+                stages.fill([Duration::ZERO; 3]);
             }
         }
         let total = start.elapsed();
@@ -236,6 +242,10 @@ impl Model {
             0.
         };
         println!("threads={} batch={N} prompt={prompt} predicted={count} first_ms={:.2} decode_ms={:.2} total_ms={:.2} per_seq_tps={rate:.3} aggregate_tps={:.3} input_ms={input:.2} gdn_ms={gdn:.2} qsa_ms={qsa:.2} head_ms={head:.2}",rayon::current_num_threads(),ms(elapsed),ms(decode),ms(total),rate*N as f64);
+        for (kind, values) in ["gdn", "qsa"].into_iter().zip(stages) {
+            let [mix, attn, ffn] = values.map(ms);
+            println!("blocks={kind} mix_ms={mix:.2} attention_ms={attn:.2} ffn_ms={ffn:.2}");
+        }
         for (i, s) in seq.iter_mut().enumerate() {
             s.drain(..prompt);
             println!("seq={i} ids={s:?}");

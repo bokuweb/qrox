@@ -53,6 +53,39 @@ impl Shared {
             down: read("down", 512, 2048)?,
         })
     }
+    #[cfg(feature = "runtime")]
+    pub fn project6(&self, x: [&[f32; 2048]; 6]) -> Vec<[f32; 6]> {
+        use crate::parallel::matvec6;
+        let p = x.map(|x| {
+            let z = self.router.iter().zip(x).map(|(w, x)| w * x).sum::<f32>();
+            1. / (1. + (-z).exp())
+        });
+        let input = x
+            .iter()
+            .flat_map(|row| row.as_chunks::<32>().0.iter().map(quant))
+            .collect::<Vec<_>>();
+        let (mut a, mut b) = ([[0.; 6]; 512], [[0.; 6]; 512]);
+        rayon::join(
+            || assert!(matvec6(&self.gate, &input, &mut a)),
+            || assert!(matvec6(&self.up, &input, &mut b)),
+        );
+        let mut h = Vec::with_capacity(6 * 16);
+        for i in 0..6 {
+            let y: [f32; 512] = std::array::from_fn(|j| {
+                let g = a[j][i];
+                g / (1. + (-g).exp()) * b[j][i]
+            });
+            h.extend(y.as_chunks::<32>().0.iter().map(quant));
+        }
+        let mut y = vec![[0.; 6]; 2048];
+        assert!(matvec6(&self.down, &h, &mut y));
+        for row in &mut y {
+            for i in 0..6 {
+                row[i] *= p[i];
+            }
+        }
+        y
+    }
     pub fn add(&self, x: &[f32; 2048], out: &mut [f32; 2048]) {
         let p = self.router.iter().zip(x).map(|(w, x)| w * x).sum::<f32>();
         let p = 1. / (1. + (-p).exp());
@@ -82,4 +115,37 @@ fn half_scales() {
     let mut x = [127.; 32];
     x[1] = -0.5;
     assert_eq!(quant(&x).values[1], -1);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn batched_shared_expert_matches_six_independent_projections() {
+    let weights = |seed: usize| {
+        (0..512 * 64)
+            .map(|i| Block {
+                scale: 0x2000u16.to_le_bytes(),
+                values: std::array::from_fn(|j| ((i * 13 + j * seed) % 63) as i8 - 31),
+            })
+            .collect()
+    };
+    let shared = Shared {
+        gate: weights(1),
+        up: weights(11),
+        down: weights(5),
+        router: (0..2048).map(|i| (i % 7) as f32 * 0.005).collect(),
+    };
+    let xs: [_; 6] = std::array::from_fn(super::gdn::sample);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let got = pool.install(|| shared.project6(xs.each_ref()));
+    assert_eq!(got.len(), 2048);
+    for (i, x) in xs.iter().enumerate() {
+        let mut expected = [0.; 2048];
+        shared.add(x, &mut expected);
+        for (row, want) in got.iter().zip(expected) {
+            assert_eq!(row[i], want);
+        }
+    }
 }

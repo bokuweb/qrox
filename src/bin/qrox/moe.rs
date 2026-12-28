@@ -172,32 +172,72 @@ impl Layer {
                 .collect::<io::Result<_>>()?,
         })
     }
+    #[cfg(feature = "runtime")]
+    fn routed(&self, x: &[f32; 2048], q: &[Input; 8], out: &mut [f32; 2048]) {
+        use rayon::prelude::*;
+        let top = route(&self.router, x);
+        let mut outputs = vec![[0.; 2048]; 8];
+        outputs
+            .par_iter_mut()
+            .zip(top.par_iter())
+            .for_each(|(dst, &(id, _))| {
+                run(
+                    q,
+                    std::slice::from_ref(&self.experts[id]),
+                    std::slice::from_mut(dst),
+                )
+            });
+        // Reduce in router order to preserve floating-point results.
+        for (y, (_, p)) in outputs.iter().zip(top) {
+            for (v, t) in out.iter_mut().zip(y) {
+                *v += t * p
+            }
+        }
+    }
+    #[cfg(feature = "runtime")]
+    pub fn step6(&self, x: [&[f32; 2048]; 6]) -> Vec<[f32; 2048]> {
+        use rayon::prelude::*;
+        let mut out = vec![[0.; 2048]; 6];
+        let (_, shared) = rayon::join(
+            || {
+                out.par_iter_mut().zip(x.par_iter()).for_each(|(dst, x)| {
+                    let input = x.as_chunks::<256>().0;
+                    let q = std::array::from_fn(|i| quant(&input[i]));
+                    self.routed(x, &q, dst);
+                })
+            },
+            || self.shared.project6(x),
+        );
+        for (i, dst) in out.iter_mut().enumerate() {
+            for (v, row) in dst.iter_mut().zip(&shared) {
+                *v += row[i];
+            }
+        }
+        out
+    }
+    #[cfg(feature = "runtime")]
+    pub fn step_independent(&self, x: &[f32; 2048]) -> [f32; 2048] {
+        let input = x.as_chunks::<256>().0;
+        let q = std::array::from_fn(|i| quant(&input[i]));
+        let mut out = [0.; 2048];
+        self.routed(x, &q, &mut out);
+        self.shared.add(x, &mut out);
+        out
+    }
     pub fn step(&self, x: &[f32; 2048]) -> [f32; 2048] {
         let input = x.as_chunks::<256>().0;
         let q = std::array::from_fn(|i| quant(&input[i]));
         let mut out = [0.; 2048];
         #[cfg(feature = "runtime")]
         if crate::parallel::active() {
-            use rayon::prelude::*;
-            let top = route(&self.router, x);
-            let mut outputs = vec![[0.; 2048]; 8];
-            outputs
-                .par_iter_mut()
-                .zip(top.par_iter())
-                .for_each(|(dst, &(id, _))| {
-                    run(
-                        &q,
-                        std::slice::from_ref(&self.experts[id]),
-                        std::slice::from_mut(dst),
-                    )
-                });
-            // Reduce in router order to preserve floating-point results.
-            for (y, (_, p)) in outputs.iter().zip(top) {
-                for (v, t) in out.iter_mut().zip(y) {
-                    *v += t * p
-                }
+            let mut shared = [0.; 2048];
+            rayon::join(
+                || self.routed(x, &q, &mut out),
+                || self.shared.add(x, &mut shared),
+            );
+            for (v, t) in out.iter_mut().zip(shared) {
+                *v += t;
             }
-            self.shared.add(x, &mut out);
             return out;
         }
         let mut y = [[0.; 2048]; 1];

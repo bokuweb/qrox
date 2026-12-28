@@ -148,27 +148,68 @@ impl<A: Attention> Linear<A> {
         })
     }
     pub fn step(&self, cache: &mut A::Cache, res: &mut Residual) {
+        self.step_timed(cache, res, &mut Default::default());
+    }
+    fn step_timed(
+        &self,
+        cache: &mut A::Cache,
+        res: &mut Residual,
+        stages: &mut [std::time::Duration; 3],
+    ) {
+        let start = Instant::now();
         let [a] = self.attn_mix.mix(std::array::from_ref(res));
+        let after_mix = Instant::now();
         a.combine(res, &self.attn.step(cache, &a.input));
+        let after_attn = Instant::now();
         let [f] = self.ffn_mix.mix(std::array::from_ref(res));
+        let after_mix2 = Instant::now();
         f.combine(res, &self.ffn.step(&f.input));
+        stages[2] += after_mix2.elapsed();
+        stages[0] += after_mix - start + (after_mix2 - after_attn);
+        stages[1] += after_attn - after_mix;
     }
     pub fn step6(&self, caches: &mut [A::Cache; 6], res: &mut [Residual; 6]) {
+        self.step6_timed(caches, res, &mut Default::default(), false);
+    }
+    fn step6_timed(
+        &self,
+        caches: &mut [A::Cache; 6],
+        res: &mut [Residual; 6],
+        stages: &mut [std::time::Duration; 3],
+        prefill: bool,
+    ) {
+        let start = Instant::now();
         let a = self.attn_mix.mix(res);
+        let after_mix = Instant::now();
         let y = self
             .attn
             .step6(caches, &std::array::from_fn(|i| a[i].input));
         for i in 0..6 {
             a[i].combine(&mut res[i], &y[i]);
         }
+        let after_attn = Instant::now();
         let f = self.ffn_mix.mix(res);
+        let after_mix2 = Instant::now();
+        self.apply_ffn6(res, &f, prefill);
+        stages[2] += after_mix2.elapsed();
+        stages[0] += after_mix - start + (after_mix2 - after_attn);
+        stages[1] += after_attn - after_mix;
+    }
+    fn apply_ffn6(&self, res: &mut [Residual; 6], f: &[Branch; 6], _prefill: bool) {
         #[cfg(feature = "runtime")]
         if crate::parallel::active() {
-            use rayon::prelude::*;
-            let ffn = &self.ffn;
-            res.par_iter_mut()
-                .zip(f.par_iter())
-                .for_each(|(dst, b)| b.combine(dst, &ffn.step(&b.input)));
+            if !_prefill {
+                use rayon::prelude::*;
+                let ffn = &self.ffn;
+                res.par_iter_mut()
+                    .zip(f.par_iter())
+                    .for_each(|(dst, b)| b.combine(dst, &ffn.step_independent(&b.input)));
+                return;
+            }
+            let y = self.ffn.step6(f.each_ref().map(|b| &b.input));
+            for i in 0..6 {
+                f[i].combine(&mut res[i], &y[i]);
+            }
             return;
         }
         for i in 0..6 {
