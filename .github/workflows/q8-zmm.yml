@@ -9,6 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - run: |
           lscpu | grep '^Model name'
@@ -17,7 +18,8 @@ jobs:
             exit 0
           fi
           rustc --edition 2021 -C target-cpu=native -O --test src/lib.rs -o /tmp/check
-          /tmp/check q8:: iq4:: --include-ignored --nocapture
+          /tmp/check q6:: q8:: iq4:: --include-ignored --nocapture
           rustc --edition 2021 -C target-cpu=native -O benches/q8_zmm.rs -o /tmp/profile
           /tmp/profile
+          bash benches/q6_group.sh
           RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- parallel:: grouped_projections_match_individual_experts --nocapture
