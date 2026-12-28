@@ -1,5 +1,6 @@
 #![no_std]
 
+pub mod q6;
 pub mod q8;
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]

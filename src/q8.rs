@@ -10,7 +10,12 @@ const _: () = assert!(core::mem::size_of::<Block>() == 34);
 #[inline(always)]
 #[allow(dead_code)]
 fn scale(b: &Block) -> f32 {
-    let h = u16::from_le_bytes(b.scale) as u32;
+    half(b.scale)
+}
+
+#[inline(always)]
+pub fn half(bytes: [u8; 2]) -> f32 {
+    let h = u16::from_le_bytes(bytes) as u32;
     let sign = (h & 0x8000) << 16;
     let mag = h & 0x7fff;
     let bits = if mag < 1024 {

@@ -17,3 +17,5 @@ jobs:
           ./build.sh --verify-only
           rustc --edition 2021 -O -C target-cpu=native benches/q8.rs -L native=build/base/bin -l dylib=ggml-cpu -C link-arg=-Wl,-rpath,"$PWD/build/base/bin" -o build/bench-rust
           build/bench-rust
+          rustc --edition 2021 -O -C target-cpu=native benches/q6.rs -L native=build/base/bin -l dylib=ggml-cpu -C link-arg=-Wl,-rpath,"$PWD/build/base/bin" -o build/bench-rust
+          build/bench-rust
