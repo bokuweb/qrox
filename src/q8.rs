@@ -903,4 +903,64 @@ impl Head16 {
             }
         }
     }
+    /// Each accumulator contains eight partial sums for each of two rows.
+    /// Keep four rows live across all six sequences to fit in 32 ZMM registers.
+    pub fn score6(&self, x: &[[Single; 6]; 64], out: &mut [[f32; 6]; 16]) {
+        use core::arch::x86_64::*;
+        // The 64 blocks each have eight complete 64-byte weight pairs.
+        // Input samples and corrections each supply one 256-bit half.
+        unsafe {
+            for (group, dst) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let mut acc = [[_mm512_setzero_ps(); 6]; 2];
+                let start = 2 * group;
+                for (k, inputs) in x.iter().enumerate() {
+                    let factors =
+                        _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[k].as_ptr().cast()));
+                    let pair: [_; 2] = core::array::from_fn(|r| {
+                        let idx = (start + r) as i32 * 2;
+                        let indices = _mm512_mask_mov_epi32(
+                            _mm512_set1_epi32(idx),
+                            0xff00,
+                            _mm512_set1_epi32(idx + 1),
+                        );
+                        (
+                            _mm512_loadu_si512(self.pairs[k][start + r].as_ptr().cast()),
+                            _mm512_permutexvar_ps(indices, factors),
+                        )
+                    });
+                    for (i, input) in inputs.iter().enumerate() {
+                        let bytes = _mm512_broadcast_i64x4(_mm256_loadu_si256(
+                            input.values.as_ptr().cast(),
+                        ));
+                        let bias = _mm512_broadcast_i64x4(_mm256_loadu_si256(
+                            input.correction.as_ptr().cast(),
+                        ));
+                        let scale = _mm512_set1_ps(input.scale);
+                        for r in 0..2 {
+                            let (weights, s) = pair[r];
+                            let dots =
+                                _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, weights, bytes));
+                            acc[r][i] = _mm512_fmadd_ps(dots, _mm512_mul_ps(scale, s), acc[r][i]);
+                        }
+                    }
+                }
+                for (rows, sums) in dst.chunks_exact_mut(2).zip(acc) {
+                    for (i, v) in sums.into_iter().enumerate() {
+                        let halves = [
+                            _mm512_castps512_ps256(v),
+                            _mm512_castps512_ps256(_mm512_shuffle_f32x4::<0xee>(v, v)),
+                        ];
+                        for (y, h) in rows.iter_mut().zip(halves) {
+                            let a = _mm_add_ps(
+                                _mm256_extractf128_ps::<1>(h),
+                                _mm256_castps256_ps128(h),
+                            );
+                            let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                            y[i] = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -67,6 +67,9 @@ fn main() {
             }
         }
         let med = samples.map(|mut t| {
+            if t.is_empty() {
+                return 0;
+            }
             t.sort_unstable();
             (t[4] + t[5]) / 2
         });
@@ -120,16 +123,31 @@ fn main() {
         let mut expected = vec![[0.; 6]; rows];
         assert!(q8::matvec6(&w, &x, &mut expected));
         let mut y = vec![[0.; 6]; rows];
-        let mut times = [(); 9].map(|_| Vec::new());
+        let panels = if width == 2048 {
+            w.chunks_exact(16 * 64)
+                .map(q8::Head16::pack)
+                .collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
+        let modes = if panels.is_empty() { 9 } else { 10 };
+        let mut times = [(); 10].map(|_| Vec::new());
         for round in 0..11 {
-            for step in 0..9 {
-                let m = (step + round) % 9;
+            for step in 0..modes {
+                let m = (step + round) % modes;
                 y.fill([f32::NAN; 6]);
                 let start = Instant::now();
                 let w = black_box(&w);
                 let x = black_box(&x);
                 if m == 0 {
                     assert!(q8::matvec6(w, x, &mut y));
+                } else if m == 9 {
+                    let input = std::array::from_fn(|k| {
+                        std::array::from_fn(|i| q8::Single::pack(&x[i * 64 + k]))
+                    });
+                    for (panel, dst) in black_box(&panels).iter().zip(y.as_chunks_mut::<16>().0) {
+                        panel.score6(&input, dst);
+                    }
                 } else if m == 8 {
                     assert!(packed::apply_expanded(
                         w,
@@ -159,12 +177,15 @@ fn main() {
             }
         }
         let med = times.map(|mut t| {
+            if t.is_empty() {
+                return 0;
+            }
             t.sort_unstable();
             (t[4] + t[5]) / 2
         });
         println!(
-            "width={width} rows={rows} raw_ns={} ymm_ns={} zmm_ns={} two_ns={} three_ns={} zmm234_ns={:?} expanded_ns={}",
-            med[0], med[1], med[2], med[3], med[4], &med[5..8], med[8]
+            "width={width} rows={rows} raw_ns={} ymm_ns={} zmm_ns={} two_ns={} three_ns={} zmm234_ns={:?} expanded_ns={} striped6_ns={}",
+            med[0], med[1], med[2], med[3], med[4], &med[5..8], med[8],med[9]
         );
     }
 }
