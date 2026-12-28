@@ -82,3 +82,5 @@ Q4_K_Mの先頭層の実重みと合成入力、M1 Proの4スレッドで交互�
 QROX_FIRST_SHARD=/path/to/first.gguf RUSTFLAGS="-C target-cpu=native" \
   cargo test --release --locked --bin qrox -- profile_temporal6 profile_direct_checkpoint --ignored --nocapture --test-threads=1
 ```
+
+[EPYC 7763、4スレッドの合成GDN検証](https://github.com/bokuweb/qrox/actions/runs/52314272328) は直接参照で0.998、1.003、1.002倍、コピーで1.005、1.002、1.004倍。対象の6比較を記録後、最後の単独系列テスト中に5分の制限で終了した。AVX-512のないCPUでの観測で、c7aでの実測ではない。
