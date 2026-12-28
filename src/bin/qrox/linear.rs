@@ -27,10 +27,35 @@ enum Schedule {
 pub type Residual = [[f32; 2048]; 4];
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub static MIX_STREAMS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static FUSE_GATE6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static FUSE_GATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[derive(Default)]
+struct MixPanels {
+    enabled: bool,
+    down: Vec<qrox::q8::Panel16<256>>,
+    up: Vec<qrox::q8::Panel16<8>>,
+}
+
 struct Mix {
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    panels: MixPanels,
     norm: Vec<f32>,
     down: Matrix,
     up: Matrix,
@@ -68,6 +93,35 @@ pub(super) fn multiply_into<const N: usize>(
     }
 }
 impl Mix {
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    fn pack16(&mut self, enabled: bool) -> usize {
+        use rayon::prelude::*;
+        self.panels.enabled = enabled;
+        if !enabled || !self.panels.up.is_empty() {
+            return 0;
+        }
+        // The optional four injection rows stay in their original layout.
+        self.panels.down = self.down.blocks[..256 * 256]
+            .par_chunks_exact(16 * 256)
+            .map(qrox::q8::Panel16::pack)
+            .collect();
+        self.panels.up = self
+            .up
+            .blocks
+            .par_chunks_exact(16 * 8)
+            .map(qrox::q8::Panel16::pack)
+            .collect();
+        std::mem::size_of_val(self.panels.down.as_slice())
+            + std::mem::size_of_val(self.panels.up.as_slice())
+    }
+
     fn load(r: &mut (impl Read + Seek), idx: &Index, layer: u32, kind: &str) -> io::Result<Self> {
         let name = |part: &str| format!("blk.{layer}.hc_{kind}_{part}.weight");
         let (_, raw) = idx.load(r, &name("norm"), None, [8192, 1, 1, 1])?;
@@ -83,9 +137,29 @@ impl Mix {
         if (down.width, down.rows, up.width, up.rows) != (8192, 260, 256, 8192) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(Self { norm, down, up })
+        Ok(Self::new(norm, down, up))
+    }
+    fn new(norm: Vec<f32>, down: Matrix, up: Matrix) -> Self {
+        Self {
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            panels: Default::default(),
+            norm,
+            down,
+            up,
+        }
     }
     fn mix<const N: usize>(&self, residual: &[Residual; N]) -> [Branch; N] {
+        #[cfg(feature = "runtime")]
+        if N == 1 && MIX_STREAMS.get() && crate::parallel::active() {
+            return self.mix_parallel(residual);
+        }
         let mut normed = Vec::with_capacity(8192 * N);
         for streams in residual {
             for (stream, weights) in streams.iter().zip(self.norm.chunks_exact(2048)) {
@@ -100,14 +174,21 @@ impl Mix {
     // Keep each stream's reduction order and quantization exactly as in mix().
     #[cfg(feature = "runtime")]
     fn mix6_parallel(&self, residual: &[Residual; 6]) -> [Branch; 6] {
+        self.mix_parallel(residual)
+    }
+    #[cfg(feature = "runtime")]
+    fn mix_parallel<const N: usize>(&self, residual: &[Residual; N]) -> [Branch; N] {
+        const {
+            assert!(N == 1 || N == 6);
+        }
         use rayon::prelude::*;
-        let mut normed = vec![0.; 8192 * 6];
+        let mut normed = vec![0.; 8192 * N];
         let mut packed = vec![
             qrox::q8::Block {
                 scale: [0; 2],
                 values: [0; 32]
             };
-            256 * 6
+            256 * N
         ];
         normed
             .par_chunks_mut(2048)
@@ -125,8 +206,40 @@ impl Mix {
                     *b = quant(row);
                 }
             });
-        let mut low = vec![[0.; 6]; self.down.rows];
-        assert!(matvec6(&self.down.blocks, &packed, &mut low));
+        let mut low = vec![[0.; N]; self.down.rows];
+        if N == 1 {
+            let out = low.as_flattened_mut();
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            if self.panels.enabled {
+                let x: [_; 256] = std::array::from_fn(|i| qrox::q8::Single::pack(&packed[i]));
+                out.par_chunks_mut(16).enumerate().for_each(|(i, dst)| {
+                    if i < 16 {
+                        self.panels.down[i].score(&x, dst.try_into().unwrap());
+                    } else {
+                        assert!(qrox::q8::matvec(
+                            &self.down.blocks[256 * 256..],
+                            &packed,
+                            dst
+                        ));
+                    }
+                });
+                return self.finish(&normed, &low, true);
+            }
+            assert!(matvec(&self.down.blocks, &packed, out));
+        } else {
+            assert!(matvec6(
+                &self.down.blocks,
+                &packed,
+                low.as_flattened_mut().as_chunks_mut::<6>().0
+            ));
+        }
         self.finish(&normed, &low, true)
     }
     #[cfg(feature = "runtime")]
@@ -208,13 +321,42 @@ impl Mix {
                 .collect::<Vec<_>>();
             let kernel = crate::parallel::single_kernel();
             let mut input = [0.; 2048];
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            let singles = self
+                .panels
+                .enabled
+                .then(|| std::array::from_fn::<_, 8, _>(|i| qrox::q8::Single::pack(&packed[i])));
             const TILE: usize = 128;
+            let score = |row: usize, logits: &mut [f32; TILE]| {
+                #[cfg(all(
+                    feature = "runtime",
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512vl",
+                    target_feature = "f16c",
+                    target_feature = "fma"
+                ))]
+                if let Some(x) = &singles {
+                    for (j, dst) in logits.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                        self.panels.up[row / 16 + j].score(x, dst);
+                    }
+                    return;
+                }
+                let w = &self.up.blocks[row * 8..(row + TILE) * 8];
+                assert!(kernel(w, &packed, logits));
+            };
             input.par_chunks_mut(TILE).enumerate().for_each(|(t, dst)| {
                 let mut logits = [0.; TILE];
                 for stream in 0..4 {
                     let row = stream * 2048 + t * TILE;
-                    let w = &self.up.blocks[row * 8..(row + TILE) * 8];
-                    assert!(kernel(w, &packed, &mut logits));
+                    score(row, &mut logits);
                     for j in 0..TILE {
                         dst[j] += normed[row + j] * sigmoid(logits[j]);
                     }
@@ -517,11 +659,7 @@ fn zero_logits_average_normalized_streams_and_inject_once() {
             width * rows / 32
         ],
     };
-    let mix = Mix {
-        norm: vec![1.; 8192],
-        down: matrix(8192, 260),
-        up: matrix(256, 8192),
-    };
+    let mix = Mix::new(vec![1.; 8192], matrix(8192, 260), matrix(256, 8192));
     let mut x: [Residual; 6] =
         std::array::from_fn(|i| std::array::from_fn(|j| [if j < i { -2. } else { 2. }; 2048]));
     let batch = mix.mix(&x);
@@ -549,15 +687,15 @@ fn fused_gate_preserves_four_streams() {
             ((k * 17 + j * 31) % 113) as f32 / 113. - 0.5
         })));
     }
-    let mix = Mix {
-        norm: vec![],
-        down: Matrix {
+    let mix = Mix::new(
+        vec![],
+        Matrix {
             width: 8192,
             rows: 260,
             blocks: vec![],
         },
         up,
-    };
+    );
     let normed = (0..8192).map(|i| (i % 19) as f32 - 8.).collect::<Vec<_>>();
     let low = (0..260)
         .map(|i| [(i % 29) as f32 - 13.])
@@ -765,17 +903,16 @@ pub fn forward(
 fn load_head(idx: &Index, r: &mut (impl Read + Seek)) -> io::Result<(Mix, Matrix)> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
     let (_, raw) = idx.load(r, "output_hc_norm.weight", None, [8192, 1, 1, 1])?;
-    let head = Mix {
-        norm: raw
-            .as_chunks::<4>()
+    let head = Mix::new(
+        raw.as_chunks::<4>()
             .0
             .iter()
             .copied()
             .map(f32::from_le_bytes)
             .collect(),
-        down: idx.q8(r, "output_hc_down.weight")?,
-        up: idx.q8(r, "output_hc_up.weight")?,
-    };
+        idx.q8(r, "output_hc_down.weight")?,
+        idx.q8(r, "output_hc_up.weight")?,
+    );
     let out = idx.q8(r, "output.weight")?;
     if (
         head.down.width,
@@ -799,33 +936,7 @@ pub mod generate;
 #[test]
 #[ignore = "release timings, optional QROX_FIRST_SHARD"]
 fn profile_hc6() {
-    let path = std::env::var_os("QROX_FIRST_SHARD");
-    let real = path.is_some();
-    let mix = if let Some(path) = path {
-        let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
-        let idx = Index::scan(&mut r).unwrap();
-        Mix::load(&mut r, &idx, 0, "attn").unwrap()
-    } else {
-        let mut seed = 33u32;
-        let mut matrix = |width, rows| Matrix {
-            width,
-            rows,
-            blocks: (0..width * rows / 32)
-                .map(|_| qrox::q8::Block {
-                    scale: 0x0c00u16.to_le_bytes(),
-                    values: std::array::from_fn(|_| {
-                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                        (seed >> 24) as i8
-                    }),
-                })
-                .collect(),
-        };
-        Mix {
-            norm: vec![1.; 8192],
-            down: matrix(8192, 260),
-            up: matrix(256, 8192),
-        }
-    };
+    let (mix, real) = hc_fixture();
     for packed in [false, true] {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
@@ -946,4 +1057,151 @@ fn profile_fused_layers() {
                 |a, fused| a.fused_qkv = fused,
             );
         });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn hc_fixture() -> (Mix, bool) {
+    let path = std::env::var_os("QROX_FIRST_SHARD");
+    let real = path.is_some();
+    let mix = if let Some(path) = path {
+        let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        Mix::load(&mut r, &idx, 0, "attn").unwrap()
+    } else {
+        let mut seed = 33u32;
+        let mut matrix = |width, rows| Matrix {
+            width,
+            rows,
+            blocks: (0..width * rows / 32)
+                .map(|_| qrox::q8::Block {
+                    scale: 0x0c00u16.to_le_bytes(),
+                    values: std::array::from_fn(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed >> 24) as i8
+                    }),
+                })
+                .collect(),
+        };
+        Mix::new(vec![1.; 8192], matrix(8192, 260), matrix(256, 8192))
+    };
+    (mix, real)
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "compare full single-token residual mixing, optional QROX_FIRST_SHARD"]
+fn profile_hc16() {
+    let (mut mix, real) = hc_fixture();
+    let vnni = cfg!(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ));
+    let count = if vnni { 4 } else { 3 };
+    for threads in [2, 4, 8] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(8 << 20)
+            .build()
+            .unwrap();
+        pool.broadcast(|_| crate::shared::SIMD_QUANT.set(true));
+        pool.install(|| {
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            {
+                let now = Instant::now();
+                let bytes = mix.pack16(true);
+                if bytes != 0 {
+                    println!("hc16_bytes={bytes} pack_us={}", now.elapsed().as_micros());
+                }
+            }
+            let mut times = vec![Vec::new(); count];
+            for t in 0..168 {
+                let x = [std::array::from_fn(|s| gdn::sample(t * 4 + s))];
+                let mut reference = None;
+                for j in 0..count {
+                    let mode = (j + t) % count;
+                    MIX_STREAMS.set(mode >= 2);
+                    FUSE_GATE.set(mode != 0);
+                    #[cfg(all(
+                        feature = "runtime",
+                        target_arch = "x86_64",
+                        target_feature = "avx512vnni",
+                        target_feature = "avx512vl",
+                        target_feature = "f16c",
+                        target_feature = "fma"
+                    ))]
+
+                    assert_eq!(mix.pack16(mode == 3), 0);
+                    let start = Instant::now();
+                    let [out] = mix.mix(std::hint::black_box(&x));
+                    let elapsed = start.elapsed().as_nanos();
+                    if t >= 8 {
+                        times[mode].push(elapsed);
+                    }
+                    let bits = (out.input.map(f32::to_bits), out.inject.map(f32::to_bits));
+                    assert!(out.input.iter().chain(&out.inject).all(|v| v.is_finite()));
+                    assert!(*reference.get_or_insert(bits) == bits, "mode={mode} t={t}");
+                }
+            }
+            let med: Vec<_> = times
+                .iter_mut()
+                .map(|v| {
+                    v.sort_unstable();
+                    (v[79] + v[80]) / 2
+                })
+                .collect();
+            println!("hc16_real={real} threads={threads} base_gate_streams_panel_ns={med:?}");
+        });
+    }
+    mix.down.rows = 256;
+    mix.down.blocks.truncate(256 * 256);
+    check_mix_streams(&mut mix);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn check_mix_streams(mix: &mut Mix) {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let x = [std::array::from_fn(gdn::sample)];
+        MIX_STREAMS.set(false);
+        FUSE_GATE.set(false);
+        let [reference] = mix.mix(&x);
+        MIX_STREAMS.set(true);
+        FUSE_GATE.set(true);
+        #[cfg(all(
+            feature = "runtime",
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        mix.pack16(true);
+        let [out] = mix.mix(&x);
+        assert!(out.input.map(f32::to_bits) == reference.input.map(f32::to_bits));
+        assert_eq!(
+            out.inject.map(f32::to_bits),
+            reference.inject.map(f32::to_bits)
+        );
+    });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn mix_streams_preserve_injection() {
+    let (mut mix, _) = hc_fixture();
+    check_mix_streams(&mut mix);
 }

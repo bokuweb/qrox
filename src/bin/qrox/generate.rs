@@ -217,6 +217,11 @@ pub fn run(
     let verify36 = flags("QROX_VERIFY36", "0")?;
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
     let stripes = flags("QROX_HEAD16", "0")?;
+    let streams = flags("QROX_MIX_STREAMS", "0")?;
+    let hc_stripes = flags("QROX_HC16", "0")?;
+    if hc_stripes.contains(&true) && (!NATIVE_VNNI || six) {
+        return Err(invalid());
+    }
     let gdn_stripes = flags("QROX_GDN16", "0")?;
     if (stripes.contains(&true) || gdn_stripes.contains(&true)) && (!NATIVE_VNNI || six) {
         return Err(invalid());
@@ -424,7 +429,10 @@ pub fn run(
         }
         let pack_single = one_pack[round % one_pack.len()];
 
-        let gate = gates[round % gates.len()];
+        let hc16 = hc_stripes[round % hc_stripes.len()];
+        let mix_streams = hc16 || streams[round % streams.len()];
+        println!("hc16={hc16} mix_streams={mix_streams}");
+        let gate = hc16 || gates[round % gates.len()];
         let gate6 = gates6[round % gates6.len()];
         println!("fuse_gate6={gate6}");
         println!("fuse_gate={gate}");
@@ -536,6 +544,7 @@ pub fn run(
         pool.broadcast(|_| {
             crate::moe::SHARE_Q45.set(share);
             crate::moe::SHARE_IQ4.set(iq4);
+            crate::linear::MIX_STREAMS.set(mix_streams);
             crate::linear::FUSE_GATE.set(gate);
             crate::linear::FUSE_GATE6.set(gate6);
             crate::moe::TILE_SUM.set(sum);
@@ -613,6 +622,24 @@ pub fn run(
             target_feature = "fma"
         ))]
         {
+            let start = Instant::now();
+            let hc_bytes = pool.install(|| {
+                let mut bytes = model.head.pack16(hc16);
+                for layer in &mut model.layers {
+                    let (a, f) = match layer {
+                        Block::Gdn(m) => (&mut m.attn_mix, &mut m.ffn_mix),
+                        Block::Qsa(m) => (&mut m.attn_mix, &mut m.ffn_mix),
+                    };
+                    bytes += a.pack16(hc16) + f.pack16(hc16);
+                }
+                bytes
+            });
+            if hc_bytes > 0 {
+                println!(
+                    "hc16_pack_ms={:.2} hc16_bytes={hc_bytes}",
+                    start.elapsed().as_secs_f64() * 1e3
+                );
+            }
             let start = Instant::now();
             let bytes: usize = pool.install(|| {
                 model

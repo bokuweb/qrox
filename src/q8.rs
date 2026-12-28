@@ -905,7 +905,7 @@ mod tests {
     }
 }
 
-// One 2048-wide vocabulary stripe. Each cache line holds a pair of rows
+// Sixteen rows of B quantized blocks each. Each cache line holds a pair of rows
 // with unsigned bytes ready for VPDPBUSD. Keep the original FP16 factors.
 #[cfg(all(
     target_arch = "x86_64",
@@ -915,9 +915,9 @@ mod tests {
     target_feature = "fma"
 ))]
 #[repr(C, align(64))]
-pub struct Head16 {
-    pairs: [[[u8; 64]; 8]; 64],
-    scales: [[[u8; 2]; 16]; 64],
+pub struct Panel16<const B: usize> {
+    pairs: [[[u8; 64]; 8]; B],
+    scales: [[[u8; 2]; 16]; B],
 }
 
 #[cfg(all(
@@ -927,14 +927,22 @@ pub struct Head16 {
     target_feature = "f16c",
     target_feature = "fma"
 ))]
-impl Head16 {
+pub type Head16 = Panel16<64>;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+impl<const B: usize> Panel16<B> {
     pub fn pack(rows: &[Block]) -> Self {
-        assert_eq!(rows.len(), 16 * 64);
+        assert_eq!(rows.len(), 16 * B);
         let mut result = Self {
-            pairs: [[[0; 64]; 8]; 64],
-            scales: [[[0; 2]; 16]; 64],
+            pairs: [[[0; 64]; 8]; B],
+            scales: [[[0; 2]; 16]; B],
         };
-        for (i, row) in rows.chunks_exact(64).enumerate() {
+        for (i, row) in rows.chunks_exact(B).enumerate() {
             for (k, b) in row.iter().enumerate() {
                 result.scales[k][i] = b.scale;
                 result.pairs[k][i / 2][i % 2 * 32..i % 2 * 32 + 32]
@@ -943,7 +951,7 @@ impl Head16 {
         }
         result
     }
-    pub fn score(&self, x: &[Single; 64], out: &mut [f32; 16]) {
+    pub fn score(&self, x: &[Single; B], out: &mut [f32; 16]) {
         use core::arch::x86_64::*;
         // All vector loads stay within a full pair, a factor row or an
         // activation. Preserve the eight independent FMAs of each output.
