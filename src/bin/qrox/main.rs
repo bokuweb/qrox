@@ -1,5 +1,6 @@
-//! Standalone Q8 projection and Q6 expert profiler. No ggml runtime or FFI required.
+//! Standalone Q8 projection and routed expert profiler. No ggml runtime or FFI required.
 mod gguf;
+mod moe;
 use qrox::q8::{matvec, Block};
 use std::{fs::File, hint::black_box, io::BufReader, time::Instant};
 
@@ -8,9 +9,15 @@ fn main() -> std::io::Result<()> {
     let (Some(file), Some(name), expert, None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
-        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX]");
+        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf --moe LAYER");
         std::process::exit(2);
     };
+    if name == "--moe" {
+        let layer = expert
+            .and_then(|v| v.parse().ok())
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        return moe::profile(&mut BufReader::new(File::open(file)?), layer);
+    }
     let start = Instant::now();
     if let Some(index) = expert {
         let index = index

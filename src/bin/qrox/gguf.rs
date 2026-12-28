@@ -1,4 +1,4 @@
-//! Read Q8_0 matrices and individual Q6_K experts from a GGUF v3 shard.
+//! Read Q8_0 matrices, F32 routers and individual K experts from a GGUF v3 shard.
 use qrox::q8::Block;
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -58,99 +58,151 @@ pub struct Matrix {
     pub width: usize,
     pub rows: usize,
 }
-fn region(
-    r: &mut (impl Read + Seek),
-    wanted: &str,
-    expert: Option<u64>,
-) -> io::Result<(usize, usize, usize)> {
-    let (rank_expected, kind_expected, group, size) = if expert.is_some() {
-        (3, 14, 256, 210)
-    } else {
-        (2, 8, 32, 34)
-    };
-    r.rewind()?;
-    if read::<4>(r)? != *b"GGUF" || u32le(r)? != 3 {
-        return Err(invalid());
-    }
-    let tensors = u64le(r)?;
-    let mut alignment = 32u64;
-    for _ in 0..u64le(r)? {
-        let key = name(r)?;
-        let kind = u32le(r)?;
-        if key == "general.alignment" {
-            if kind != 4 {
-                return Err(invalid());
-            }
-            alignment = u32le(r)? as u64;
-            if !alignment.is_power_of_two() || alignment < 8 {
-                return Err(invalid());
-            }
-        } else {
-            skip(r, kind, 1)?
-        }
-    }
-    let mut found = None;
-    for _ in 0..tensors {
-        let key = name(r)?;
-        let rank = u32le(r)?;
-        if !(1..=4).contains(&rank) {
+struct Tensor {
+    rank: u32,
+    kind: u32,
+    dims: [u64; 4],
+    offset: u64,
+}
+pub struct Index {
+    base: u64,
+    tensors: std::collections::HashMap<String, Tensor>,
+}
+impl Index {
+    pub fn scan(r: &mut (impl Read + Seek)) -> io::Result<Self> {
+        r.rewind()?;
+        if read::<4>(r)? != *b"GGUF" || u32le(r)? != 3 {
             return Err(invalid());
         }
-        let mut dims = [1; 4];
-        for d in &mut dims[..rank as usize] {
-            *d = u64le(r)?;
+        let tensors = u64le(r)?;
+        let mut alignment = 32u64;
+        for _ in 0..u64le(r)? {
+            let key = name(r)?;
+            let kind = u32le(r)?;
+            if key == "general.alignment" {
+                if kind != 4 {
+                    return Err(invalid());
+                }
+                alignment = u32le(r)? as u64;
+                if !alignment.is_power_of_two() || alignment < 8 {
+                    return Err(invalid());
+                }
+            } else {
+                skip(r, kind, 1)?
+            }
         }
-        let kind = u32le(r)?;
-        let offset = u64le(r)?;
-        if key == wanted {
-            if found.is_some()
-                || rank != rank_expected
-                || kind != kind_expected
-                || expert.unwrap_or(0) >= dims[2]
-                || offset % alignment != 0
+        let mut map = std::collections::HashMap::new();
+        for _ in 0..tensors {
+            let key = name(r)?;
+            let rank = u32le(r)?;
+            if !(1..=4).contains(&rank) {
+                return Err(invalid());
+            }
+            let mut dims = [1; 4];
+            for d in &mut dims[..rank as usize] {
+                *d = u64le(r)?;
+            }
+            let kind = u32le(r)?;
+            let offset = u64le(r)?;
+            if offset % alignment != 0
+                || map
+                    .insert(
+                        key,
+                        Tensor {
+                            rank,
+                            kind,
+                            dims,
+                            offset,
+                        },
+                    )
+                    .is_some()
             {
                 return Err(invalid());
             }
-            found = Some((dims[0], dims[1], offset));
         }
+        Ok(Self {
+            base: r
+                .stream_position()?
+                .checked_next_multiple_of(alignment)
+                .ok_or_else(invalid)?,
+            tensors: map,
+        })
     }
-    let (width, rows, offset) = found.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    if width == 0 || width % group != 0 || width > 8192 || !(1..=248320).contains(&rows) {
-        return Err(invalid());
-    }
-    let bytes = width / group * rows * size;
-    let relative = expert.unwrap_or(0).checked_mul(bytes).ok_or_else(invalid)?;
-    let start = r
-        .stream_position()?
-        .checked_next_multiple_of(alignment)
-        .and_then(|base| base.checked_add(offset))
-        .and_then(|p| p.checked_add(relative))
-        .ok_or_else(invalid)?;
+    fn region(
+        &self,
+        r: &mut (impl Read + Seek),
+        wanted: &str,
+        expert: Option<u64>,
+        kind_expected: u32,
+    ) -> io::Result<(usize, usize, usize)> {
+        let t = self.tensors.get(wanted).ok_or(io::ErrorKind::NotFound)?;
+        if t.rank != if expert.is_some() { 3 } else { 2 }
+            || t.kind != kind_expected
+            || expert.unwrap_or(0) >= t.dims[2]
+        {
+            return Err(invalid());
+        }
+        let (group, size) = match t.kind {
+            0 => (1, 4),
+            8 => (32, 34),
+            12 => (256, 144),
+            13 => (256, 176),
+            14 => (256, 210),
+            _ => return Err(invalid()),
+        };
+        let [width, rows, _, _] = t.dims;
+        if width == 0 || width % group != 0 || width > 8192 || !(1..=248320).contains(&rows) {
+            return Err(invalid());
+        }
+        let bytes = width / group * rows * size;
+        let relative = expert.unwrap_or(0).checked_mul(bytes).ok_or_else(invalid)?;
+        let start = self
+            .base
+            .checked_add(t.offset)
+            .and_then(|p| p.checked_add(relative))
+            .ok_or_else(invalid)?;
 
-    if start.checked_add(bytes).ok_or_else(invalid)? > r.seek(SeekFrom::End(0))? {
-        return Err(invalid());
+        if start.checked_add(bytes).ok_or_else(invalid)? > r.seek(SeekFrom::End(0))? {
+            return Err(invalid());
+        }
+        r.seek(SeekFrom::Start(start))?;
+        Ok((
+            width as usize,
+            rows as usize,
+            bytes.try_into().map_err(|_| invalid())?,
+        ))
     }
-    r.seek(SeekFrom::Start(start))?;
-    Ok((
-        width as usize,
-        rows as usize,
-        bytes.try_into().map_err(|_| invalid())?,
-    ))
+
+    pub fn load(
+        &self,
+        r: &mut (impl Read + Seek),
+        name: &str,
+        id: Option<u64>,
+        shape: [u64; 4],
+    ) -> io::Result<(u32, Vec<u8>)> {
+        let t = self.tensors.get(name).ok_or(io::ErrorKind::NotFound)?;
+        if t.dims != shape || !(matches!((id, t.kind), (None, 0) | (Some(_), 12..=14))) {
+            return Err(invalid());
+        }
+        let (_, _, len) = self.region(r, name, id, t.kind)?;
+        let mut bytes = vec![0; len];
+        r.read_exact(&mut bytes)?;
+        Ok((t.kind, bytes))
+    }
 }
-
 pub fn expert(
     r: &mut (impl Read + Seek),
     wanted: &str,
     index: u64,
 ) -> io::Result<(usize, usize, Vec<u8>)> {
-    let (width, rows, bytes) = region(r, wanted, Some(index))?;
+    let (width, rows, bytes) = Index::scan(r)?.region(r, wanted, Some(index), 14)?;
     let mut w = vec![0; bytes];
     r.read_exact(&mut w)?;
     Ok((width, rows, w))
 }
 
 pub fn matrix(r: &mut (impl Read + Seek), wanted: &str) -> io::Result<Matrix> {
-    let (width, rows, bytes) = region(r, wanted, None)?;
+    let (width, rows, bytes) = Index::scan(r)?.region(r, wanted, None, 8)?;
     let count = bytes / 34;
     let mut blocks = vec![
         Block {
@@ -221,6 +273,18 @@ mod tests {
         data.extend([2u8; 210]);
         data.extend([3u8; 210]);
         let mut r = Cursor::new(data);
+        let idx = Index::scan(&mut r).unwrap();
+        let shape = [256, 1, 2, 1];
+        assert_eq!(
+            idx.load(&mut r, "w", Some(1), shape).unwrap(),
+            (14, vec![2; 210])
+        );
+        assert_eq!(
+            idx.load(&mut r, "w", Some(0), shape).unwrap(),
+            (14, vec![1; 210])
+        );
+        assert!(idx.load(&mut r, "w", Some(2), shape).is_err());
+        assert!(idx.load(&mut r, "w", Some(1), [256, 2, 1, 1]).is_err());
         assert_eq!(expert(&mut r, "w", 1).unwrap(), (256, 1, vec![2; 210]));
         assert!(expert(&mut r, "w", 2).is_err());
         assert!(matrix(&mut r, "w").is_err());
