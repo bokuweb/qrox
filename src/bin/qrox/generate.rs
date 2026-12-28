@@ -97,8 +97,13 @@ pub fn run(
         target_feature = "f16c",
         target_feature = "fma"
     ));
+    let apple_dot = cfg!(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        target_feature = "dotprod"
+    ));
     let single_rows = std::env::var("QROX_SINGLE_Q8")
-        .unwrap_or_else(|_| "4".into())
+        .unwrap_or_else(|_| if apple_dot { "2" } else { "4" }.into())
         .split(',')
         .map(|s| match s.parse::<usize>() {
             Ok(r @ (2 | 4 | 8 | 12 | 16)) => Ok(r),

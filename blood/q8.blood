@@ -126,3 +126,56 @@ pub fn bench_separate(mut b: std.perf.Bencher) -> u64 {
     }
     1
 }
+
+// One activation and six contiguous weight rows. Preserve block reduction order.
+pub fn single_pairs(w: [simd<i8,32>], ws: [f32], x: [simd<i8,32>], xs: [f32]) -> [f32;6] {
+    let y: [f32;6] = [0.0,0.0,0.0,0.0,0.0,0.0]
+    for pair in 0..3 {
+        let a: f32 = 0.0
+        let b: f32 = 0.0
+        for k in 0..64 {
+            let p = pair * 128 + k
+            let v = x[k]
+            let s = xs[k]
+            a = a + dot(w[p],v).to_f32() * (ws[p]*s)
+            b = b + dot(w[p+64],v).to_f32() * (ws[p+64]*s)
+        }
+        y[2*pair] = a
+        y[2*pair+1] = b
+    }
+    y
+}
+
+test "single activation paired rows agree with individual rows" {
+    let w = blocks(384,37)
+    let x = blocks(64,13)
+    let ws = scales(384)
+    let xs = scales(64)
+    let y = single_pairs(w,ws,x,xs)
+    let r = separate(x,xs,w,ws)
+    for j in 0..6 { assert y[j] == r[j] }
+}
+
+pub fn bench_single_pairs(mut b: std.perf.Bencher) -> u64 {
+    let w = blocks(384,37)
+    let x = blocks(64,13)
+    let ws = scales(384)
+    let xs = scales(64)
+    while b.step() {
+        let y = single_pairs(w,ws,x,xs)
+        for j in 0..6 { let _ = std.f32.black_box(y[j]) }
+    }
+    1
+}
+
+pub fn bench_single_rows(mut b: std.perf.Bencher) -> u64 {
+    let w = blocks(384,37)
+    let x = blocks(64,13)
+    let ws = scales(384)
+    let xs = scales(64)
+    while b.step() {
+        let y = separate(x,xs,w,ws)
+        for j in 0..6 { let _ = std.f32.black_box(y[j]) }
+    }
+    1
+}

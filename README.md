@@ -15,6 +15,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [GDN の状態更新から量子化までの並列化](profiles/m1-qwen4/rust-gdn-fusion.md) は `QROX_GDN_FUSED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。
 [語彙出力の最大値探索と最終層の入力処理](profiles/m1-qwen4/rust-tiled-head.md) は既定で有効。`QROX_TILED_HEAD=0` と `QROX_PRUNE_LAST=0` で個別に無効化できる。
 
+[単独生成の Q8_0 行数比較](profiles/rust-single-q8.md) は `QROX_SINGLE_Q8` で切り替える。
+
 [Q8_0 の6入力の並べ替え](profiles/m1-qwen4/rust-pack-q8.md) は `QROX_PACK_Q8=1` で全6列積、`head` で語彙出力層に適用する。対象の x86_64 ビルドでは[起動時に VNNI の幅を自動選択](profiles/rust-q8-vnni.md)する。他の環境の既定は無効。
 
 [GDN の連続6位置の状態更新](profiles/m1-qwen4/rust-gdn-temporal.md) は `QROX_GDN_TEMPORAL=1` で有効になる。

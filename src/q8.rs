@@ -459,6 +459,20 @@ mod tests {
                 *v = (seed >> 24) as i8;
             }
         }
+        let mut reference = [0.; 31];
+        assert!(matvec(&data[..31], &data[31..], &mut reference));
+        for kernel in [
+            matvec_rows::<2>,
+            matvec_rows::<8>,
+            matvec_rows::<12>,
+            matvec_rows::<16>,
+        ] {
+            let mut got = [f32::NAN; 31];
+            assert!(!kernel(&data, &data[31..], &mut got));
+            assert!(got.iter().all(|v| v.is_nan()));
+            assert!(kernel(&data[..31], &data[31..], &mut got));
+            assert_eq!(reference.map(f32::to_bits), got.map(f32::to_bits));
+        }
         let mut out = [0.; 7];
         let x = &data[28..];
         assert!(matvec(&data[..28], x, &mut out));
