@@ -2206,6 +2206,76 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
 }
 
 #[cfg(all(test, feature = "runtime"))]
+fn profile_six_routes(layer: &Layer, kind: u32) {
+    use std::time::Instant;
+    let (routes, tail) = include_bytes!("../../../profiles/m1-qwen4/six.routes").as_chunks::<48>();
+    assert!(tail.is_empty());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    let inputs: Vec<[Input; 8]> = (0..6)
+        .map(|i| std::array::from_fn(|j| quant(&quant_fixture((8 * i + j + 1) as u32))))
+        .collect();
+    let modes = if kind == 23 && qrox::iq4::HAS_PLANES {
+        3
+    } else {
+        2
+    };
+    const N: usize = 96;
+    let mut times = [[0u64; N]; 3];
+    // Balance cache order across evenly spaced samples of the real routing trace.
+    for i in 0..N + 6 {
+        let route = routes[(i % N) * routes.len() / N];
+        let top: [[(usize, f32); 8]; 6] = std::array::from_fn(|r| {
+            std::array::from_fn(|j| (route[r * 8 + j] as usize, (8 - j) as f32 / 36.0))
+        });
+        let mut expected = None;
+        for step in 0..modes {
+            let mode = (i + step) % modes;
+            pool.broadcast(|_| {
+                SHARE_Q45.set(mode != 0);
+                SHARE_IQ4.set(mode != 0);
+                IQ4_PLANES.set(mode == 2);
+                Q6_CENTERED.set(if kind == 14 && mode != 0 && q6::HAS_CENTERED {
+                    2
+                } else {
+                    0
+                });
+                Q6_PACKED.set(kind == 14 && mode != 0);
+            });
+            let start = Instant::now();
+            let out = pool.install(|| layer.expert_jobs::<48>(&top, &inputs));
+            let ns = start.elapsed().as_nanos() as u64;
+            if i >= 6 {
+                times[mode][i - 6] = ns;
+            }
+            let bits = out
+                .as_flattened()
+                .iter()
+                .map(|v| {
+                    assert!(v.is_finite());
+                    v.to_bits()
+                })
+                .collect::<Vec<_>>();
+            if let Some(ref reference) = expected {
+                assert!(reference == &bits, "kind={kind} mode={mode} sample={i}");
+            } else {
+                expected = Some(bits);
+            }
+        }
+    }
+    for mode in 0..modes {
+        let mut ns = times[mode];
+        let mut ratios: [f64; N] = std::array::from_fn(|i| ns[i] as f64 / times[0][i] as f64);
+        ns.sort_unstable();
+        ratios.sort_by(f64::total_cmp);
+        println!("six_routes kind={kind} mode={mode} samples={N} median_us={:.1} total_ms={:.1} paired_ratio={:.4} wins={}",(ns[N/2-1]+ns[N/2]) as f64/2000.,ns.iter().sum::<u64>() as f64/1e6,(ratios[N/2-1]+ratios[N/2])/2.,ratios.iter().filter(|&&r|r<1.).count());
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
 #[test]
 #[ignore = "one full FFN with synthetic weights and inputs"]
 fn profile_full_ffn() {
@@ -2238,7 +2308,12 @@ fn profile_full_ffn() {
                 })
                 .collect(),
         };
-        profile_full_layer(layer, "synthetic");
+        if std::env::var_os("QROX_PROFILE_WIDTH").is_none() {
+            profile_six_routes(&layer, kind);
+        }
+        if std::env::var_os("QROX_ROUTES_ONLY").is_none() {
+            profile_full_layer(layer, "synthetic");
+        }
     }
 }
 
