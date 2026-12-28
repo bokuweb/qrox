@@ -1,0 +1,259 @@
+//! Q8_0 matrix-vector product directly on little-endian GGUF blocks.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Block {
+    pub scale: [u8; 2],
+    pub values: [i8; 32],
+}
+const _: () = assert!(core::mem::size_of::<Block>() == 34);
+
+#[inline(always)]
+#[allow(dead_code)]
+fn scale(b: &Block) -> f32 {
+    let h = u16::from_le_bytes(b.scale) as u32;
+    let sign = (h & 0x8000) << 16;
+    let mag = h & 0x7fff;
+    let bits = if mag < 1024 {
+        ((mag as f32) * (1.0 / 16777216.0)).to_bits()
+    } else if mag >= 0x7c00 {
+        (mag << 13) + (224 << 23)
+    } else {
+        (mag << 13) + (112 << 23)
+    };
+    f32::from_bits(sign | bits)
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+fn scalar(a: &Block, b: &Block) -> i32 {
+    a.values
+        .iter()
+        .zip(&b.values)
+        .map(|(&x, &y)| x as i32 * y as i32)
+        .sum()
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[inline(always)]
+fn partial(a: &Block, b: &Block) -> core::arch::aarch64::int32x4_t {
+    use core::arch::aarch64::*;
+    // Both halves contain exactly 16 signed bytes.
+    unsafe {
+        let x = a.values.as_ptr();
+        let y = b.values.as_ptr();
+        let mut s = vdupq_n_s32(0);
+        core::arch::asm!(
+            "sdot {s:v}.4s, {a:v}.16b, {b:v}.16b",
+            "sdot {s:v}.4s, {c:v}.16b, {d:v}.16b",
+            s=inout(vreg) s, a=in(vreg) vld1q_s8(x), b=in(vreg) vld1q_s8(y),
+            c=in(vreg) vld1q_s8(x.add(16)), d=in(vreg) vld1q_s8(y.add(16)),
+            options(pure,nomem,nostack));
+        s
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[inline(always)]
+fn rows<const N: usize>(matrix: &[Block], input: &[Block], out: &mut [f32]) {
+    use core::arch::x86_64::*;
+    // VNNI multiplies unsigned by signed. Add 128 to weights with XOR,
+    // then start every row at -128 * sum(x) in each four-byte lane.
+    unsafe {
+        let half = |b: &Block| {
+            _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
+                u16::from_le_bytes(b.scale) as i32
+            )))
+        };
+        let mut acc = [_mm256_setzero_ps(); N];
+        let bias = _mm256_set1_epi8(-128);
+        for (k, x) in input.iter().enumerate() {
+            let dx = half(x);
+            let xv = _mm256_loadu_si256(x.values.as_ptr().cast());
+            let correction = _mm256_sub_epi32(
+                _mm256_setzero_si256(),
+                _mm256_dpbusd_epi32(_mm256_setzero_si256(), bias, xv),
+            );
+            for r in 0..N {
+                let w = matrix.get_unchecked(r * input.len() + k);
+                let wv = _mm256_xor_si256(_mm256_loadu_si256(w.values.as_ptr().cast()), bias);
+                let v = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, wv, xv));
+                acc[r] = _mm256_fmadd_ps(v, _mm256_set1_ps(dx * half(w)), acc[r]);
+            }
+        }
+        for (&v, y) in acc.iter().zip(out) {
+            let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+            let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+            *y = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+        }
+    }
+}
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[inline(always)]
+fn native_scale(b: &Block) -> f32 {
+    let value: f32;
+    unsafe {
+        core::arch::asm!("fcvt {v:s}, {h:h}",v=out(vreg) value,
+            h=in(vreg) u16::from_le_bytes(b.scale),options(pure,nomem,nostack));
+    }
+    value
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[inline(always)]
+fn rows<const N: usize>(matrix: &[Block], input: &[Block], out: &mut [f32]) {
+    use core::arch::aarch64::*;
+    // Even and odd blocks have independent accumulators. Keep the four
+    // partial sums in registers until the row is finished.
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.); N]; 2];
+        let mut add = |k: usize, x: &Block, lane: usize| {
+            let dx = native_scale(x);
+            for r in 0..N {
+                let w = matrix.get_unchecked(r * input.len() + k);
+                let v = vcvtq_f32_s32(partial(w, x));
+                acc[lane][r] = vfmaq_n_f32(acc[lane][r], v, dx * native_scale(w));
+            }
+        };
+        let mut pairs = input.chunks_exact(2);
+        for (i, pair) in pairs.by_ref().enumerate() {
+            add(2 * i, &pair[0], 0);
+            add(2 * i + 1, &pair[1], 1);
+        }
+        if let [x] = pairs.remainder() {
+            add(input.len() - 1, x, 0);
+        }
+        for (r, y) in out.iter_mut().enumerate().take(N) {
+            *y = vaddvq_f32(acc[0][r]) + vaddvq_f32(acc[1][r]);
+        }
+    }
+}
+
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "dotprod"),
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    )
+)))]
+#[inline(always)]
+fn rows<const N: usize>(matrix: &[Block], input: &[Block], out: &mut [f32]) {
+    let mut sums = [0f32; N];
+    for (k, x) in input.iter().enumerate() {
+        let dx = scale(x);
+        for r in 0..N {
+            // matvec checked the full product, and this group has N rows.
+            let w = unsafe { matrix.get_unchecked(r * input.len() + k) };
+            sums[r] += scalar(w, x) as f32 * (dx * scale(w));
+        }
+    }
+    out.copy_from_slice(&sums);
+}
+
+/// Writes one result per row. Rejects inconsistent dimensions before writing.
+pub fn matvec(matrix: &[Block], input: &[Block], out: &mut [f32]) -> bool {
+    if input.is_empty() || input.len().checked_mul(out.len()) != Some(matrix.len()) {
+        return false;
+    }
+    let mut i = 0;
+    while out.len() - i >= 4 {
+        // The loop guard guarantees four complete rows in both slices.
+        unsafe {
+            rows::<4>(
+                matrix.get_unchecked(i * input.len()..),
+                input,
+                out.get_unchecked_mut(i..i + 4),
+            );
+        }
+        i += 4;
+    }
+    while i < out.len() {
+        // i is still inside the validated matrix.
+        unsafe {
+            rows::<1>(
+                matrix.get_unchecked(i * input.len()..),
+                input,
+                out.get_unchecked_mut(i..i + 1),
+            );
+        }
+        i += 1;
+    }
+    true
+}
+
+/// # Safety
+/// Caller supplies contiguous matrix (n * blocks), vector (blocks) and
+/// exclusive output (n). All sizes are nonzero and fit in isize bytes.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_rust_q8(
+    w: *const Block,
+    x: *const Block,
+    y: *mut f32,
+    n: usize,
+    blocks: usize,
+) {
+    use core::slice::*;
+    matvec(
+        from_raw_parts(w, n * blocks),
+        from_raw_parts(x, blocks),
+        from_raw_parts_mut(y, n),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dot_extremes_and_tails() {
+        let mut seed = 31337u32;
+        let mut data = [Block {
+            scale: 0x3800u16.to_le_bytes(),
+            values: [-128; 32],
+        }; 32];
+        let mut extreme = [0.; 4];
+        assert!(matvec(&data[..4], &data[4..5], &mut extreme));
+        assert_eq!(extreme, [131072.; 4]);
+        for block in &mut data {
+            for v in &mut block.values {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v = (seed >> 24) as i8;
+            }
+        }
+        let mut out = [0.; 7];
+        let x = &data[28..];
+        assert!(matvec(&data[..28], x, &mut out));
+        for (w, y) in data.chunks_exact(4).zip(out) {
+            assert_eq!(
+                y,
+                w.iter().zip(x).map(|(a, b)| scalar(a, b)).sum::<i32>() as f32 * 0.25
+            );
+        }
+        assert!(!matvec(&data, x, &mut out));
+        assert!(!matvec(&[], &[], &mut out));
+    }
+    #[test]
+    fn half_scale() {
+        for (h, v) in [
+            (1u16, 1.0 / 16777216.0),
+            (0xbc00, -1.),
+            (0x7bff, 65504.),
+            (0x7c00, f32::INFINITY),
+        ] {
+            assert_eq!(
+                scale(&Block {
+                    scale: h.to_le_bytes(),
+                    values: [0; 32]
+                }),
+                v
+            );
+        }
+    }
+}

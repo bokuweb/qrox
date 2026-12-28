@@ -1,0 +1,19 @@
+name: Rust Q8 CPU
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test native Rust kernels and compare to pinned ggml
+        run: |
+          lscpu | grep '^Model name'
+          RUSTFLAGS="-C target-cpu=native" cargo test --locked
+          ./build.sh --verify-only
+          rustc --edition 2021 -O -C target-cpu=native benches/q8.rs -L native=build/base/bin -l dylib=ggml-cpu -C link-arg=-Wl,-rpath,"$PWD/build/base/bin" -o build/bench-rust
+          build/bench-rust
