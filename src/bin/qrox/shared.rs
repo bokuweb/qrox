@@ -14,7 +14,7 @@ fn scale_bits(x: f32) -> u16 {
     }
     ((bits - 0x38000000 + 0xfff + ((bits >> 13) & 1)) >> 13) as u16
 }
-fn quant(x: &[f32; 32]) -> Block {
+pub fn quant(x: &[f32; 32]) -> Block {
     let d = x.iter().fold(0f32, |v, t| v.max(t.abs())) / 127.;
     let inv = if d == 0. { 0. } else { d.recip() };
     Block {

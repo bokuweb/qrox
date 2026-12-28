@@ -1,4 +1,5 @@
 //! Standalone Q8 projection and routed expert profiler. No ggml runtime or FFI required.
+mod gdn;
 mod gguf;
 mod moe;
 mod shared;
@@ -10,9 +11,17 @@ fn main() -> std::io::Result<()> {
     let (Some(file), Some(name), expert, None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
-        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn) (LAYER | all)");
+        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn) (LAYER | all) or qrox SHARD.gguf --gdn LAYER");
         std::process::exit(2);
     };
+    if name == "--gdn" {
+        let layer = expert
+            .and_then(|v| v.parse().ok())
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let mut r = BufReader::new(File::open(file)?);
+        let idx = gguf::Index::scan(&mut r)?;
+        return gdn::profile(&mut r, &idx, layer);
+    }
     if name == "--ffn" || name == "--moe" {
         let mut r = BufReader::new(File::open(file)?);
         let idx = gguf::Index::scan(&mut r)?;

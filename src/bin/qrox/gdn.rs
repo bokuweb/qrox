@@ -1,0 +1,275 @@
+//! Qwen4 linear attention with one persistent state per layer and sequence.
+use super::{
+    gguf::{Index, Matrix},
+    shared::quant,
+};
+use qrox::q8::matvec;
+use std::{
+    hint::black_box,
+    io::{self, Read, Seek},
+    time::Instant,
+};
+
+const D: usize = 128;
+const H: usize = 32;
+const V: usize = D * H;
+const EPS: f32 = 1e-6;
+
+pub struct Layer {
+    qkvz: Matrix,
+    ba: Matrix,
+    out: Matrix,
+    conv: Vec<f32>,
+    bias: Vec<f32>,
+    a: Vec<f32>,
+    norm: Vec<f32>,
+}
+#[derive(Default)]
+pub struct History {
+    past: Vec<[f32; 3]>,
+}
+#[derive(Clone)]
+pub struct State(pub Vec<f32>);
+impl Default for State {
+    fn default() -> Self {
+        Self(vec![0.; V * D])
+    }
+}
+pub struct Input {
+    pub qkv: Vec<f32>,
+    pub g: [f32; H],
+    pub beta: [f32; H],
+    pub z: Vec<f32>,
+}
+fn sigmoid(x: f32) -> f32 {
+    1. / (1. + (-x).exp())
+}
+
+impl Layer {
+    pub fn load(idx: &Index, r: &mut (impl Read + Seek), layer: u32) -> io::Result<Self> {
+        let name = |s: &str| format!("blk.{layer}.{s}");
+        let mut matrix = |s: &str, w, h| -> io::Result<Matrix> {
+            let m = idx.q8(r, &name(s))?;
+            if (m.width, m.rows) != (w, h) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(m)
+        };
+        let qkvz = matrix("attn_qkv_gate.weight", 2048, 12288)?;
+        let ba = matrix("ssm_beta_alpha.weight", 2048, 64)?;
+        let out = matrix("ssm_out.weight", 4096, 2048)?;
+        let mut floats = |s: &str, w, h| -> io::Result<Vec<f32>> {
+            let (_, bytes) = idx.load(r, &name(s), None, [w, h, 1, 1])?;
+            Ok(bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect())
+        };
+        Ok(Self {
+            qkvz,
+            ba,
+            out,
+            conv: floats("ssm_conv1d.weight", 4, 8192)?,
+            bias: floats("ssm_dt.bias", 32, 1)?,
+            a: floats("ssm_a", 32, 1)?,
+            norm: floats("ssm_norm.weight", 128, 1)?,
+        })
+    }
+    pub fn prepare(&self, h: &mut History, x: &[f32; 2048]) -> Input {
+        let blocks = x.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
+        let mut ba = [0.; 64];
+        let mut qkv = vec![0.; 12288];
+        assert!(matvec(&self.ba.blocks, &blocks, &mut ba));
+        assert!(matvec(&self.qkvz.blocks, &blocks, &mut qkv));
+        let z = qkv.split_off(8192);
+        let beta = std::array::from_fn(|i| sigmoid(ba[i]));
+        let g = std::array::from_fn(|i| {
+            let v = ba[i + H] + self.bias[i];
+            (v.max(0.) + (-v.abs()).exp().ln_1p()) * self.a[i]
+        });
+        h.past.resize(8192, [0.; 3]);
+        for ((v, hist), w) in qkv
+            .iter_mut()
+            .zip(&mut h.past)
+            .zip(self.conv.as_chunks::<4>().0)
+        {
+            let y = hist[0] * w[0] + hist[1] * w[1] + hist[2] * w[2] + *v * w[3];
+            *hist = [hist[1], hist[2], *v];
+            *v = y * sigmoid(y);
+        }
+        for row in qkv[..4096].chunks_exact_mut(D) {
+            let scale = (row.iter().map(|x| x * x).sum::<f32>() + EPS)
+                .sqrt()
+                .recip();
+            for x in row {
+                *x *= scale
+            }
+        }
+        Input { qkv, g, beta, z }
+    }
+    pub fn project(&self, input: &Input, y: &mut [f32; V]) -> [f32; 2048] {
+        for (row, z) in y.chunks_exact_mut(D).zip(input.z.chunks_exact(D)) {
+            let scale = (row.iter().map(|x| x * x).sum::<f32>() / D as f32 + EPS)
+                .sqrt()
+                .recip();
+            for i in 0..D {
+                row[i] = row[i] * scale * self.norm[i] * sigmoid(z[i])
+            }
+        }
+        let blocks = y.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
+        let mut out = [0.; 2048];
+        assert!(matvec(&self.out.blocks, &blocks, &mut out));
+        out
+    }
+}
+
+#[inline(always)]
+fn reduce(mut a: [f32; 16]) -> f32 {
+    for i in 0..8 {
+        a[i] += a[i + 8]
+    }
+    for i in 0..4 {
+        a[i] += a[i + 4]
+    }
+    (a[0] + a[2]) + (a[1] + a[3])
+}
+
+#[inline(always)]
+fn fused(row: &mut [f32; D], q: &[f32; D], k: &[f32; D], decay: f32, val: f32, beta: f32) -> f32 {
+    let mut acc = [0.; 16];
+    for i in (0..D).step_by(16) {
+        for j in 0..16 {
+            row[i + j] *= decay;
+            acc[j] = row[i + j].mul_add(k[i + j], acc[j]);
+        }
+    }
+    let delta = (val - reduce(acc)) * beta;
+    acc.fill(0.);
+    for i in (0..D).step_by(16) {
+        for j in 0..16 {
+            row[i + j] = k[i + j].mul_add(delta, row[i + j]);
+            acc[j] = row[i + j].mul_add(q[i + j], acc[j]);
+        }
+    }
+    reduce(acc)
+}
+
+impl State {
+    pub fn step<const FAST: bool>(&mut self, x: &Input) -> [f32; V] {
+        let mut out = [0.; V];
+        for head in 0..H {
+            let start = (head % 16) * D;
+            let q: &[f32; D] = x.qkv[start..start + D].try_into().unwrap();
+            let k: &[f32; D] = x.qkv[2048 + start..2048 + start + D].try_into().unwrap();
+            let decay = x.g[head].exp();
+            for j in head * D..(head + 1) * D {
+                let row = &mut self.0.as_chunks_mut::<D>().0[j];
+                let val = x.qkv[4096 + j];
+                let sum = if FAST {
+                    // Fuse scaling with prediction, then update with readout.
+                    fused(row, q, k, decay, val, x.beta[head])
+                } else {
+                    for v in row.iter_mut() {
+                        *v *= decay
+                    }
+                    let pred = (0..D).map(|i| row[i] * k[i]).sum::<f32>();
+                    let delta = (val - pred) * x.beta[head];
+                    for i in 0..D {
+                        row[i] += k[i] * delta
+                    }
+                    (0..D).map(|i| row[i] * q[i]).sum::<f32>()
+                };
+                out[j] = sum * (D as f32).sqrt().recip();
+            }
+        }
+        out
+    }
+}
+
+pub fn sample(t: usize) -> [f32; 2048] {
+    let mut seed = 12345u32.wrapping_add(t as u32);
+    std::array::from_fn(|_| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as i32 as f32) * (1.732 / 2147483648.)
+    })
+}
+pub fn profile(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<()> {
+    let w = Layer::load(idx, r, layer)?;
+    let mut h = History::default();
+    let mut slow = State::default();
+    let mut fast = State::default();
+    let mut times: [Vec<_>; 4] = Default::default();
+    let mut err = 0f32;
+    let mut norm = 0.;
+    for t in 0..66 {
+        let x = sample(t);
+        let start = Instant::now();
+        let inp = w.prepare(&mut h, &x);
+        let prep = start.elapsed();
+        let mut y = [[0.; V]; 2];
+        for i in [t % 2, 1 - t % 2] {
+            let start = Instant::now();
+            y[i] = if i == 0 {
+                slow.step::<false>(black_box(&inp))
+            } else {
+                fast.step::<true>(black_box(&inp))
+            };
+            if t >= 2 {
+                times[i + 1].push(start.elapsed())
+            }
+        }
+        for (a, b) in y[0].iter().zip(y[1].iter()) {
+            assert!(a.is_finite() && b.is_finite());
+            err = err.max((a - b).abs());
+        }
+        let start = Instant::now();
+        let out = w.project(&inp, &mut y[1]);
+        let proj = start.elapsed();
+        if t >= 2 {
+            times[0].push(prep);
+            times[3].push(proj)
+        }
+        norm = out.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(norm.is_finite());
+    }
+    let [prep, scalar, fused, proj] = times.map(|mut values| {
+        values.sort();
+        (values[31] + values[32]).as_secs_f64() * 5e5
+    });
+    println!("layer={layer} prepare_us={prep:.2} scalar_us={scalar:.2} fused_us={fused:.2} project_us={proj:.2} max_abs={err:.8} last_norm={norm:.6}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_keys_independent_value_heads_and_decay() {
+        let mut s = State::default();
+        let mut x = Input {
+            qkv: vec![0.; 8192],
+            g: [0.; H],
+            beta: [1.; H],
+            z: vec![],
+        };
+        x.qkv[3] = 1.;
+        x.qkv[2048 + 3] = 1.;
+        x.qkv[4096] = 2.;
+        x.qkv[4096 + 16 * D] = 4.;
+        let y = s.step::<true>(&x);
+        assert_eq!(y[0], 2. / (D as f32).sqrt());
+        assert_eq!(y[16 * D], 4. / (D as f32).sqrt());
+        assert_eq!(y.iter().filter(|v| **v != 0.).count(), 2);
+        x.beta.fill(0.);
+        x.g[16] = 0.5f32.ln();
+        let z = s.step::<true>(&x);
+        assert_eq!(z[0], y[0]);
+        assert_eq!(z[16 * D], y[0]);
+        x.beta[0] = 0.5;
+        x.qkv[4096] = 6.;
+        assert_eq!(s.step::<true>(&x)[0], y[16 * D]);
+    }
+}

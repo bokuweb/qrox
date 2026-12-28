@@ -31,3 +31,6 @@ jobs:
           build/bench-rust
           rustc --edition 2021 -O -C target-cpu=native benches/q6.rs -L native=build/base/bin -l dylib=ggml-cpu -C link-arg=-Wl,-rpath,"$PWD/build/base/bin" -o build/bench-rust
           build/bench-rust
+          RUSTFLAGS='-C target-cpu=native' cargo build --release --locked --quiet
+          rustc --edition 2021 -C panic=abort -C target-cpu=native -O benches/gdn.rs --extern qrox=target/release/libqrox.rlib -L native=build/base/bin -l dylib=ggml-cpu -l dylib=ggml-base -C link-arg=-Wl,-rpath,"$PWD/build/base/bin" -o build/check-gdn
+          build/check-gdn
