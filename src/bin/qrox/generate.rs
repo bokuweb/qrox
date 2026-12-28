@@ -73,6 +73,14 @@ struct Model {
     tab: Index,
     head: Mix,
     out: Matrix,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    head16: Option<Vec<qrox::q8::Head16>>,
 }
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidInput.into()
@@ -202,6 +210,10 @@ pub fn run(
     )?;
     let verify36 = flags("QROX_VERIFY36", "0")?;
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
+    let stripes = flags("QROX_HEAD16", "0")?;
+    if stripes.contains(&true) && (!NATIVE_VNNI || six) {
+        return Err(invalid());
+    }
     let ffn36 = flags("QROX_FFN36", "0")?;
     let wide = flags("QROX_FFN30", "0")?;
     let options = flags("QROX_GROUPED", "1")?;
@@ -314,6 +326,14 @@ pub fn run(
         tab,
         head,
         out,
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        head16: None,
     };
     println!("load_ms={:.2}", start.elapsed().as_secs_f64() * 1e3);
     #[cfg(all(
@@ -324,6 +344,14 @@ pub fn run(
         target_feature = "fma"
     ))]
     let (mut prefer_zmm, mut preferred_rows, mut preferred_shapes) = (None, [None; 2], None);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    let mut cached_head = None;
     let mut reference = None;
     for (round, t) in threads.into_iter().enumerate() {
         #[cfg(unix)]
@@ -512,6 +540,42 @@ pub fn run(
         println!("ple_parallel={}", execution.parallel_ple);
         println!("mix_parallel={}", execution.parallel_mix);
         let serial = six && serial_six[round % serial_six.len()];
+        let stripe = stripes[round % stripes.len()];
+        if stripe && !execution.tiled_head {
+            return Err(invalid());
+        }
+        println!("head16={stripe}");
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        {
+            if stripe && model.head16.is_none() {
+                model.head16 = Some(cached_head.take().unwrap_or_else(|| {
+                    use rayon::prelude::*;
+                    let start = Instant::now();
+                    let panels = pool.install(|| {
+                        model
+                            .out
+                            .blocks
+                            .par_chunks_exact(16 * 64)
+                            .map(qrox::q8::Head16::pack)
+                            .collect::<Vec<_>>()
+                    });
+                    println!(
+                        "head16_pack_ms={:.2} head16_bytes={}",
+                        start.elapsed().as_secs_f64() * 1e3,
+                        std::mem::size_of_val(panels.as_slice())
+                    );
+                    panels
+                }));
+            } else if !stripe && model.head16.is_some() {
+                cached_head = model.head16.take();
+            }
+        }
         let started = Instant::now();
         let outputs = pool.install(|| {
             if serial {
@@ -1245,6 +1309,18 @@ impl Model {
                 .iter()
                 .flat_map(|b| b.input.as_chunks::<32>().0.iter().map(crate::shared::quant))
                 .collect::<Vec<_>>();
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            if N == 1 {
+                if let Some(panels) = &self.head16 {
+                    return Ok([crate::parallel::vnni::head16(panels, &packed)?; N]);
+                }
+            }
             return crate::parallel::greedy(&self.out.blocks, &packed);
         }
         let flat = mixed.iter().flat_map(|b| b.input).collect::<Vec<_>>();

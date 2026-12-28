@@ -73,6 +73,63 @@ pub mod vnni {
         pub static ZMM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
+    pub fn head16(w: &[q8::Head16], x: &[Block]) -> std::io::Result<u64> {
+        if x.len() != 64 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let input = std::array::from_fn(|i| q8::Single::pack(&x[i]));
+        let [id] = reduce_scores::<1, 256>(w.len() * 16, |start, rows| {
+            let dst = rows.as_flattened_mut().as_chunks_mut::<16>().0;
+            for (panel, y) in w[start / 16..].iter().zip(dst) {
+                panel.score(&input, y);
+            }
+            true
+        })?;
+        Ok(id)
+    }
+
+    #[test]
+    #[ignore = "synthetic full vocabulary with the decoder's tiled reduction"]
+    fn profile_head16() {
+        let mut seed = 318u32;
+        let mut byte = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let w = (0..248320 * 64)
+            .map(|_| Block {
+                scale: [byte(), 0x21],
+                values: std::array::from_fn(|_| byte() as i8),
+            })
+            .collect::<Vec<_>>();
+        let (rows, _) = probe_rows(&w, false);
+        let threads = std::thread::available_parallelism().unwrap().get().min(32);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.broadcast(|_| SINGLE_ROWS.set(rows));
+        pool.install(||{
+            let start=Instant::now();
+            let stripes=w.par_chunks_exact(16*64).map(q8::Head16::pack).collect::<Vec<_>>();
+            let pack_ms=start.elapsed().as_secs_f64()*1e3;
+            let mut samples=[[0u128;12];2];
+            for rep in 0..14 {
+                let x=&w[rep*64..(rep+1)*64];
+                let mut ids=[0;2];
+                for j in 0..2 {
+                    let i=(j+rep)%2;
+                    let start=Instant::now();
+                    ids[i]=if i==0 {greedy::<1>(&w,x).unwrap()[0]} else {head16(&stripes,x).unwrap()};
+                    if rep>=2 {samples[i][rep-2]=start.elapsed().as_nanos();}
+                }
+                assert_eq!(ids[0],ids[1]);
+            }
+            let t=samples.map(|mut a|{a.sort_unstable();(a[5]+a[6])/2});
+            println!("head16_tiled threads={threads} rows={rows} pack_ms={pack_ms:.2} ns={t:?} speedup={:.3}",t[0] as f64/t[1] as f64);
+        });
+    }
+
     type SixKernel = fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool;
     const SIX: [SixKernel; 4] = [
         q8::packed::apply,
@@ -187,6 +244,13 @@ pub mod vnni {
             let mut got = vec![[0.; 6]; 1024];
             assert!(matvec6(&w, &w[..384], &mut got));
             assert_eq!(got, want);
+            let stripes: Vec<_> = w[..64 * 528]
+                .chunks_exact(16 * 64)
+                .map(q8::Head16::pack)
+                .collect();
+            let [id] = greedy::<1>(&w[..64 * 528], &w[..64]).unwrap();
+            assert_eq!(head16(&stripes, &w[..64]).unwrap(), id);
+            assert!(head16(&stripes, &w[..63]).is_err());
             let large = w.repeat(4);
             let mut expected = vec![0.; 4096];
             let mut actual = expected.clone();
@@ -360,12 +424,25 @@ fn winners<const N: usize, const TILE: usize>(
     if width == 0 || weights.is_empty() || !weights.len().is_multiple_of(width) {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let chunk = width * TILE;
+    reduce_scores::<N, TILE>(weights.len() / width, |start, rows| {
+        project(&weights[start * width..(start + rows.len()) * width], rows)
+    })
+}
+
+fn reduce_scores<const N: usize, const TILE: usize>(
+    count: usize,
+    project: impl Fn(usize, &mut [[f32; N]]) -> bool + Sync,
+) -> std::io::Result<[u64; N]> {
+    use std::io::ErrorKind;
+    if count == 0 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut tiles = 0..count.div_ceil(TILE);
     let empty = [(f32::NEG_INFINITY, u64::MAX); N];
-    let score = |(j, w): (usize, &[Block])| -> std::io::Result<_> {
+    let score = |j: usize| -> std::io::Result<_> {
         let mut buffer = [[0.; N]; TILE];
-        let rows = &mut buffer[..w.len() / width];
-        if !project(w, rows) {
+        let rows = &mut buffer[..(count - j * TILE).min(TILE)];
+        if !project(j * TILE, rows) {
             return Err(ErrorKind::InvalidInput.into());
         }
         let mut best = empty;
@@ -391,16 +468,12 @@ fn winners<const N: usize, const TILE: usize>(
         Ok(a)
     };
     let best = if active() {
-        weights
-            .par_chunks(chunk)
-            .enumerate()
+        tiles
+            .into_par_iter()
             .map(score)
             .try_reduce(|| empty, merge)?
     } else {
-        weights
-            .chunks(chunk)
-            .enumerate()
-            .try_fold(empty, |a, part| merge(a, score(part)?))?
+        tiles.try_fold(empty, |a, part| merge(a, score(part)?))?
     };
     Ok(best.map(|(_, id)| id))
 }
