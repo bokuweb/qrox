@@ -6,6 +6,10 @@ on:
         description: Skip non-EPYC hosts before building
         type: boolean
         default: false
+      width:
+        description: Compare 6 to 240 prompt positions on identical synthetic inputs
+        type: boolean
+        default: false
       fold:
         description: Compare grouped Q4_K, Q5_K and Q6_K reductions on recorded routes
         type: boolean
@@ -25,6 +29,10 @@ jobs:
           if [[ "${{ inputs.epyc_only }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           export RUSTFLAGS="-C target-cpu=native"
           rustc -C target-cpu=native --print cfg | grep -E 'avx512(vnni|bw)' || true
+          if [[ "${{ inputs.width }}" == true ]]; then
+            QROX_PROFILE_WIDTH=1 cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture --test-threads=1
+            exit 0
+          fi
           if [[ "${{ inputs.fold }}" == true ]]; then
             if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
             export QROX_ROUTES_ONLY=1

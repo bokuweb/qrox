@@ -916,7 +916,7 @@ impl Layer {
         if *ROUTES {
             // Each projection has the same number of weights. Count matrices
             // by GGML type and number of activations sharing the Expert.
-            let mut hist = [[0u16; 121]; 4];
+            let mut hist = [[0u16; 241]; 4];
             for (g, _) in &groups {
                 for m in &self.experts[g[0].0] {
                     let i = match m.0 {
@@ -989,7 +989,7 @@ impl Layer {
         x: [&[f32; 2048]; N],
     ) -> Vec<[f32; 2048]> {
         use rayon::prelude::*;
-        assert!(N % 6 == 0 && N <= 120 && J == N * 8);
+        assert!(N % 6 == 0 && N <= 240 && J == N * 8);
         let (mut out, shared) = rayon::join(
             || {
                 let top = self.choose(x);
@@ -2078,28 +2078,29 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
         SHARE_Q45.set(true);
         SHARE_IQ4.set(true);
     });
-    let mut times: [Vec<u128>; 5] = Default::default();
-    let mut visits = [0usize; 5];
-    for round in 0..20 {
+    let mut times: [Vec<u128>; 6] = Default::default();
+    let mut visits = [0usize; 6];
+    let mut passes = [0usize; 6];
+    for round in 0..24 {
         let base = crate::gdn::sample(300 + round);
-        let rows: Vec<_> = (0..120)
+        let rows: Vec<_> = (0..240)
             .map(|i| {
-                let mut x = crate::gdn::sample(round * 120 + i);
+                let mut x = crate::gdn::sample(round * 240 + i);
                 for (a, b) in x.iter_mut().zip(base) {
                     *a = 0.6 * *a + 0.8 * b;
                 }
                 x
             })
             .collect();
-        let x: [_; 120] = std::array::from_fn(|i| &rows[i]);
+        let x: [_; 240] = std::array::from_fn(|i| &rows[i]);
         let top = pool.install(|| layer.choose(x));
         let mut expected = None;
-        for shift in 0..5 {
-            let mode = (round + shift) % 5;
-            let width = [6, 30, 120, 120, 120][mode];
+        for shift in 0..6 {
+            let mode = (round + shift) % 6;
+            let width = [6, 30, 120, 240, 240, 240][mode];
             pool.broadcast(|_| {
-                LANES16.set(mode >= 3);
-                Q45_LANES16.set(mode == 4);
+                LANES16.set(mode >= 4);
+                Q45_LANES16.set(mode == 5);
             });
             let start = Instant::now();
             let out = pool.install(|| match width {
@@ -2111,10 +2112,14 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
                     .chunks_exact(30)
                     .flat_map(|a| layer.grouped_many::<30, 240>(a.try_into().unwrap()))
                     .collect(),
-                _ => layer.grouped_many::<120, 960>(x),
+                120 => x
+                    .chunks_exact(120)
+                    .flat_map(|a| layer.grouped_many::<120, 960>(a.try_into().unwrap()))
+                    .collect(),
+                _ => layer.grouped_many::<240, 1920>(x),
             });
             let us = start.elapsed().as_micros();
-            assert_eq!(out.len(), 120);
+            assert_eq!(out.len(), 240);
             let bits: Vec<_> = out
                 .iter()
                 .flatten()
@@ -2128,26 +2133,29 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
             } else {
                 expected = Some(bits);
             }
-            if round >= 5 {
+            if round >= 6 {
                 times[mode].push(us);
                 for group in top.chunks_exact(width) {
-                    let mut used = [false; 256];
+                    let mut counts = [0usize; 256];
                     for &(id, _) in group.iter().flatten() {
-                        used[id] = true;
+                        counts[id] += 1;
                     }
-                    visits[mode] += used.into_iter().filter(|v| *v).count();
+                    visits[mode] += counts.iter().filter(|&&n| n > 0).count();
+                    // Model the six-wide path independent of hardware counters.
+                    passes[mode] += counts.iter().map(|n| n.div_ceil(6)).sum::<usize>();
                 }
             }
         }
     }
     let us = times.map(|mut t| {
         t.sort_unstable();
-        t[7]
+        t[9]
     });
     println!(
-        "prefill_width source={source} kinds={:?} mean_groups={:?} lanes16_supported={} us_6_30_120_q6_q645={us:?}",
+        "prefill_width source={source} kinds={:?} mean_groups={:?} modeled_passes6={:?} lanes16_supported={} us_6_30_120_240_q6_q645={us:?}",
         layer.experts[0].each_ref().map(|m| m.0),
-        visits.map(|n| n as f32 / 15.),
+        visits.map(|n| n as f32 / 18.),
+        passes.map(|n| n as f32 / 18.),
         q6::HAS_LANES16
     );
 }

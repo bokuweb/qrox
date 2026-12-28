@@ -123,6 +123,7 @@ struct Execution {
     grouped: bool,
     wide: bool,
     prefill120: bool,
+    prefill240: bool,
     ffn36: bool,
     qsa_parallel: bool,
     qsa_rows: bool,
@@ -350,6 +351,7 @@ pub fn run(
         return Err(invalid());
     }
     let ffn36 = flags("QROX_FFN36", "0")?;
+    let prefill240 = flags("QROX_PREFILL240", "0")?;
     let prefill120 = flags("QROX_PREFILL120", "0")?;
     let wide = flags("QROX_FFN30", "0")?;
     let options = flags("QROX_GROUPED", "1")?;
@@ -830,6 +832,7 @@ pub fn run(
             grouped,
             ffn36: ffn36[round % ffn36.len()],
             wide: wide[round % wide.len()],
+            prefill240: prefill240[round % prefill240.len()],
             prefill120: prefill120[round % prefill120.len()],
             qsa_parallel: parallel,
             qsa_rows,
@@ -883,6 +886,7 @@ pub fn run(
         );
         println!("draft_adaptive={}", execution.adaptive);
         println!("ffn30={}", execution.wide);
+        println!("prefill240={}", execution.prefill240);
         println!("prefill120={}", execution.prefill120);
         println!("prune_last={}", execution.prune);
         println!("tiled_head={}", execution.tiled_head);
@@ -1057,13 +1061,15 @@ fn tile_block<A: Attention, const N: usize>(
     // available, experts may be shared across successive six-column calls.
     let mut tile = tile;
     if columns > 0 && matches!(schedule, Schedule::Grouped { .. }) && crate::parallel::active() {
-        assert!(matches!(columns, 12 | 18 | 24 | 30 | 36 | 120));
+        assert!(matches!(columns, 12 | 18 | 24 | 30 | 36 | 120 | 240));
         // Keep verification tiles intact. Prompt tails can still reuse
         // experts in 30-position groups before falling back to six.
-        let minimum = if columns == 120 { 30 } else { columns };
+        let minimum = if columns >= 120 { 30 } else { columns };
         while tile.len() * N >= minimum {
             let columns = if tile.len() * N >= columns {
                 columns
+            } else if tile.len() * N >= 120 {
+                120
             } else {
                 minimum
             };
@@ -1091,7 +1097,10 @@ fn tile_block<A: Attention, const N: usize>(
             let start = Instant::now();
             #[cfg(unix)]
             let _sample = FaultSample::begin();
-            let outputs = if columns == 120 {
+            let outputs = if columns == 240 {
+                m.ffn
+                    .grouped_many::<240, 1920>(std::array::from_fn(|i| &branches[i].input))
+            } else if columns == 120 {
                 m.ffn
                     .grouped_many::<120, 960>(std::array::from_fn(|i| &branches[i].input))
             } else if columns == 12 {
@@ -2004,6 +2013,8 @@ impl Model {
                 || (execution.draft36 && N == 1 && end - pos == 36))
         {
             36
+        } else if execution.prefill240 && pos < seq_prompt {
+            240
         } else if execution.prefill120 && pos < seq_prompt {
             120
         } else if execution.wide {
@@ -2221,7 +2232,9 @@ impl Model {
         } else {
             0
         };
-        let prompt_step = if execution.prefill120 && execution.grouped {
+        let prompt_step = if execution.prefill240 && execution.grouped {
+            240
+        } else if execution.prefill120 && execution.grouped {
             120
         } else {
             30
@@ -2464,7 +2477,7 @@ impl Model {
             } else if pos < prefix {
                 (pos + prompt_step).min(prefix)
             } else if pos < prompt {
-                (pos + if prompt_step == 120 {
+                (pos + if prompt_step >= 120 {
                     prompt_step / N
                 } else if N == 1 {
                     30
@@ -2771,9 +2784,9 @@ fn prefill_preserves_residuals_across_cache_updates() {
                 "prefill residual mismatch at layer {layer}"
             );
         }
-        // Cover a full 120-position tile followed by 30, six and five
+        // Cover a full prompt tile followed by smaller tiles, six and five
         // scalar positions, continuing the same GDN / attention cache.
-        for (columns, len) in [(30, 35), (120, 161)] {
+        for (columns, len) in [(30, 35), (120, 161), (240, 401)] {
             let mut tile: Vec<Position<1>> = samples()
                 .into_iter()
                 .flatten()
