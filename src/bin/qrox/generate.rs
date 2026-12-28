@@ -177,6 +177,7 @@ struct Execution {
     rate_guard: bool,
     early_rate: bool,
     margin_guard: bool,
+    adaptive_pause: bool,
     trim_draft: bool,
     verify_live: usize,
     bridge: bool,
@@ -685,6 +686,7 @@ pub fn run(
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
+    let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
     let margin_guard = flags("QROX_DRAFT_MARGIN", "0")?;
     let draft_history = std::env::var("QROX_DFLASH_HISTORY")
         .unwrap_or_else(|_| "2047".into())
@@ -1201,7 +1203,9 @@ pub fn run(
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             trim_draft: trim_draft[round % trim_draft.len()],
             verify_live: 6,
-            margin_guard: margin_guard[round % margin_guard.len()],
+            margin_guard: margin_guard[round % margin_guard.len()]
+                || adaptive_pause[round % adaptive_pause.len()],
+            adaptive_pause: adaptive_pause[round % adaptive_pause.len()],
             draft_history: draft_history[round % draft_history.len()],
             pack_fc: learned && pack_fc[round % pack_fc.len()],
             bridge: learned && adaptive && bridge[round % bridge.len()],
@@ -2855,6 +2859,60 @@ fn draft_trim_never_commits_uncomputed_outputs() {
     assert_eq!(draft_live([9., 8., f32::NAN, 9., 9.], 6), 3);
 }
 
+// Measured in committed positions. A skipped proposal has no target
+// result, so retry it sooner than an observed zero-match verification.
+#[derive(Default)]
+struct LearnedPause(usize);
+
+impl LearnedPause {
+    fn observe(&mut self, committed: Option<usize>) -> usize {
+        let floor = match committed {
+            Some(3..) => 0,
+            Some(1) => 48,
+            Some(_) => 12,
+            None => 32,
+        };
+        self.0 = if floor == 0 {
+            0
+        } else {
+            (2 * self.0).clamp(floor, 96)
+        };
+        self.0
+    }
+}
+
+#[test]
+fn learned_pauses_grow_until_a_useful_verification() {
+    let mut pause = LearnedPause::default();
+    assert_eq!(pause.observe(None), 32);
+    assert_eq!(pause.observe(None), 64);
+    assert_eq!(pause.observe(Some(2)), 96);
+    assert_eq!(pause.observe(None), 96);
+    assert_eq!(pause.observe(Some(3)), 0);
+    assert_eq!(pause.observe(Some(1)), 48);
+    assert_eq!(pause.observe(Some(6)), 0);
+    assert_eq!(pause.observe(Some(2)), 12);
+}
+
+fn capture_needed(earliest: usize, end: usize) -> bool {
+    // The token at earliest is the anchor, already generated.
+    end.saturating_sub(earliest + 1) >= 4
+}
+
+#[test]
+fn skipping_capture_excludes_even_padded_queries() {
+    for end in 1..96 {
+        for earliest in 0..end + 96 {
+            let mut possible = false;
+            for pos in earliest..end {
+                let left = end - pos - 1;
+                possible |= draft_limit(left, true) >= 6 || draft_limit(left, false) >= 6;
+            }
+            assert_eq!(capture_needed(earliest, end), possible);
+        }
+    }
+}
+
 fn weak_prefix(margins: [f32; 5]) -> bool {
     // At least two consecutive matches are needed to commit three positions.
     margins[..2].iter().any(|&m| !m.is_finite() || m < 1.0)
@@ -4106,6 +4164,7 @@ impl Model {
         let mut recovery = [CopyRecovery::Ready; N];
         let mut cooldown = 0;
         let mut learned_resume = 0;
+        let mut pause = LearnedPause::default();
         let mut skipped = 0;
         let trace = std::env::var("QROX_DRAFT_TRACE").as_deref() == Ok("1");
         let mut resume = prompt + if guard { 3 } else { 0 };
@@ -4351,7 +4410,9 @@ impl Model {
                             if execution.margin_guard && weak_prefix(margins) {
                                 // Keep deterministic lookup available during the pause.
                                 learned_resume = pos
-                                    + if guard && execution.early_rate {
+                                    + if execution.adaptive_pause {
+                                        pause.observe(None)
+                                    } else if guard && execution.early_rate {
                                         24
                                     } else {
                                         12
@@ -4631,8 +4692,12 @@ impl Model {
                     println!("draft_live={budget}");
                 }
             }
+            // A learned proposal needs at least four remaining tokens
+            // even with tail padding. No later pass can move resume back.
+            let capture = !execution.adaptive_pause
+                || capture_needed(learned_resume.max(resume).max(pos), prompt + count);
             let pass = Pass {
-                draft: draft.as_mut(),
+                draft: draft.as_mut().filter(|_| capture),
                 r,
                 table,
                 seq: &seq,
@@ -4940,7 +5005,12 @@ impl Model {
                 let recovery_elapsed = now.elapsed();
                 recovery_time += recovery_elapsed;
                 report_batch(recovery_elapsed);
-                if learned_batch && execution.cold_guard {
+                if learned_batch && execution.adaptive_pause {
+                    learned_resume = pos + pause.observe(Some(advance));
+                    if trace {
+                        println!("draft_pause={}", learned_resume - pos);
+                    }
+                } else if learned_batch && execution.cold_guard {
                     if let Some(state) = draft.as_mut() {
                         resume = resume.max(pos + state.backoff(advance));
                     }

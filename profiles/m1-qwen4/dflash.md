@@ -602,3 +602,31 @@ QROX_MMAP_Q8=1 QROX_THREADS=4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4 \
   QROX_DRAFT_TRIM=0,1,0,0,1,0,1,1,0,0,1,1,0,1,0,0,1 QROX_DRAFT_TRACE=1 QROX_PREDICT=13 \
   target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/story.ids
 ```
+
+## 先読みを再開する間隔の調整
+
+単独生成の `QROX_DRAFT_PAUSE=1` は `QROX_DRAFT_MARGIN` の候補選別を有効にする。スコア差で見送ったら32位置、本体検証で一致が0個なら48位置、1個なら12位置を最初の待ち時間とする。失敗が続いたときは前回の2倍と今回の待ち時間の大きい方を使い、最大96位置とする。2個以上の一致（修正分込みで3位置以上の確定）があれば間隔をリセットする。
+
+従来の `QROX_DFLASH_BACKOFF` による休止を置き換え、履歴からの転記は止めない。別途 `QROX_DRAFT_RATE` を有効にしていると、その休止中は転記も止まる。次の試行時点で残りが4位置に満たないときは、補助モデル用の中間出力の記録も省く。
+
+M1 Pro、4スレッド、UD-Q4_K_M の実モデル。自由文 `story.ids`（9入力、64出力）で最初の1回を除き、通常生成・候補選別・間隔調整を ABC、BCA、CAB 順に比較した。生成時間は初回出力後の63個の実時間。各条件の呼び出し数と採用数は3回とも同じ。採用数は本体検証で一致した候補だけを数える。
+
+| 条件 | 補助モデル呼び出し | 見送り | 採用数 | 生成時間3回（秒） | major faults 3回 |
+| --- | ---: | ---: | ---: | --- | --- |
+| A 通常生成 | 0 | 0 | 0 | 3.168 / 4.514 / 19.017 | 1683 / 2467 / 375037 |
+| B 候補選別 | 5 | 5 | 0 | 3.238 / 3.339 / 25.970 | 0 / 26 / 399026 |
+| C 間隔調整 | 3 | 2 | 3 | 3.240 / 3.429 / 8.414 | 1634 / 0 / 63763 |
+
+初回込み10回の出力64個はすべて同じで、保存済みの通常生成24個とも先頭が一致。再試行の位置が変わり、C は2回目の提案で3個一致した。ただし後半にページインが急増し、待ち時間の改善は判断できない。プロセス全体のピークは9982 MiBで、各条件は同一プロセスのためメモリ差は分離できない。
+
+転記例 `variable.ids`（97入力、13出力）はB、Cとも2回の提案で10/10採用。通常生成の保存済み先頭13個と一致した。生成時間は2.253秒と2.814秒、major faults は49,444件と63,522件で各1回のみ。長文抽出、EPYCでの性能は未測定。6並列には適用されない。
+
+```sh
+export QROX_DFLASH=build/dflash/model.safetensors
+export QROX_MMAP_Q8=1 QROX_DRAFT_MARGIN=1 QROX_DRAFT_TRACE=1
+QROX_THREADS=4,4,4,4,4,4,4,4,4,4 QROX_DFLASH_ENABLE=1,0,1,1,1,1,0,1,0,1 \
+  QROX_DRAFT_PAUSE=0,0,0,1,0,1,0,1,0,0 QROX_PREDICT=64 \
+  target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/story.ids
+QROX_THREADS=4,4 QROX_DRAFT_PAUSE=0,1 QROX_PREDICT=13 \
+  target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/variable.ids
+```
