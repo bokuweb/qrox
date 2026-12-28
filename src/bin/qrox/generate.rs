@@ -34,6 +34,42 @@ fn report_usage(phase: &str, a: &libc::rusage, b: &libc::rusage, wall: Duration)
     );
 }
 
+// The decoder drives layers serially on its pool thread. Process-wide
+// counters include the Rayon workers that complete each synchronous FFN.
+#[cfg(unix)]
+thread_local! {
+    static FFN_FAULTS: std::cell::Cell<Option<(i64,i64,usize)>> = const {std::cell::Cell::new(None)};
+}
+#[cfg(unix)]
+pub(super) struct FaultSample(Option<libc::rusage>);
+#[cfg(unix)]
+impl FaultSample {
+    pub(super) fn begin() -> Self {
+        Self(FFN_FAULTS.get().and_then(|_| usage().ok()))
+    }
+}
+#[cfg(unix)]
+impl Drop for FaultSample {
+    fn drop(&mut self) {
+        if let Some(a) = &self.0 {
+            if let (Some((minor, major, n)), Ok(b)) = (FFN_FAULTS.get(), usage()) {
+                FFN_FAULTS.set(Some((
+                    minor + (b.ru_minflt - a.ru_minflt) as i64,
+                    major + (b.ru_majflt - a.ru_majflt) as i64,
+                    n + 1,
+                )));
+            }
+        }
+    }
+}
+#[cfg(unix)]
+fn report_faults(phase: &str) {
+    if let Some((minor, major, n)) = FFN_FAULTS.get() {
+        println!("ffn_usage={phase} calls={n} minor={minor} major={major}");
+        FFN_FAULTS.set(Some((0, 0, 0)));
+    }
+}
+
 enum Block {
     Gdn(Linear<gdn::Layer>),
     Qsa(Linear<qsa::Layer>),
@@ -319,6 +355,7 @@ pub fn run(
         .collect::<io::Result<Vec<_>>>()?;
     let planes = flags("QROX_IQ4_PLANES", "0")?;
     let share_iq4 = flags("QROX_SHARE_IQ4", "0")?;
+    let join_flags = flags("QROX_EXPERT_JOIN", "0")?;
     let reuse_flags = flags("QROX_REUSE_OUTPUTS", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", "0")?;
     let expert8 = flags("QROX_EXPERT8", "0")?;
@@ -614,12 +651,15 @@ pub fn run(
         let eight = expert8[round % expert8.len()] && !chunk_groups;
         println!("expert8={eight}");
         let share = eight || share_q45[round % share_q45.len()];
+        let join_projections = join_flags[round % join_flags.len()];
+        println!("expert_join={join_projections}");
         let reuse_outputs = reuse_flags[round % reuse_flags.len()];
         println!("share_q45={share} reuse_outputs={reuse_outputs}");
         let simd = simd_quant[round % simd_quant.len()];
         println!("simd_quant={simd} q8_even={even}");
         pool.broadcast(|_| {
             crate::moe::EXPERT8.set(eight);
+            crate::moe::JOIN_PROJECTIONS.set(join_projections);
             crate::moe::REUSE_OUTPUTS.set(reuse_outputs);
             crate::moe::SHARE_Q45.set(share);
             crate::moe::Q6_CENTERED.set(q6_centered);
@@ -896,6 +936,8 @@ fn tile_block<A: Attention, const N: usize>(
                 }
             }
             let start = Instant::now();
+            #[cfg(unix)]
+            let _sample = FaultSample::begin();
             let outputs = if columns == 36 {
                 m.ffn
                     .grouped_many::<36, 288>(std::array::from_fn(|i| &branches[i].input))
@@ -1788,6 +1830,9 @@ impl Model {
         let mut offsets: [usize; N] = std::array::from_fn(|i| ids[i].len() - prompt);
         let start = Instant::now();
         #[cfg(unix)]
+        FFN_FAULTS
+            .set((std::env::var("QROX_FFN_FAULTS").as_deref() == Ok("1")).then_some((0, 0, 0)));
+        #[cfg(unix)]
         let initial = usage()?;
         #[cfg(unix)]
         let mut boundary = None;
@@ -2145,6 +2190,7 @@ impl Model {
                 #[cfg(unix)]
                 {
                     boundary = Some(usage()?);
+                    report_faults("first");
                 }
                 times.fill(Duration::ZERO);
                 first_stages = stages;
@@ -2157,6 +2203,7 @@ impl Model {
             let end = usage()?;
             report_usage("first", &initial, &mid, elapsed);
             if count > 1 {
+                report_faults("decode");
                 report_usage("decode", &mid, &end, total - elapsed);
             }
         }

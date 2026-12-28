@@ -484,6 +484,8 @@ impl<A: Attention> Linear<A> {
         let after_attn = Instant::now();
         let [f] = self.ffn_mix.mix(std::array::from_ref(res));
         let after_mix2 = Instant::now();
+        #[cfg(all(unix, feature = "runtime"))]
+        let _sample = generate::FaultSample::begin();
         f.combine(res, &self.ffn.step(&f.input));
         stages[2] += after_mix2.elapsed();
         stages[0] += after_mix - start + (after_mix2 - after_attn);
@@ -501,6 +503,8 @@ impl<A: Attention> Linear<A> {
     ) {
         let f = self.prepare6(caches, res, stages, schedule);
         let start = Instant::now();
+        #[cfg(all(unix, feature = "runtime"))]
+        let _sample = generate::FaultSample::begin();
         self.apply_ffn6(res, &f, schedule);
         stages[2] += start.elapsed();
     }

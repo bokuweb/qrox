@@ -260,6 +260,7 @@ fn tile<const R: usize, const N: usize, W: Sync + Copy>(
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static JOIN_PROJECTIONS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -452,8 +453,16 @@ fn group_run(
     let q: Vec<_> = jobs.iter().map(|&(_, slot)| inputs[slot / 8]).collect();
     let mut a = vec![[0.; 512]; q.len()];
     let mut b = vec![[0.; 512]; q.len()];
-    gate.project_group(&q, &mut a, wide);
-    up.project_group(&q, &mut b, wide);
+    // Expose up to a stealing worker without splitting any quantization block.
+    if JOIN_PROJECTIONS.get() {
+        rayon::join(
+            || gate.project_group(&q, &mut a, wide),
+            || up.project_group(&q, &mut b, wide),
+        );
+    } else {
+        gate.project_group(&q, &mut a, wide);
+        up.project_group(&q, &mut b, wide);
+    }
     let mut h = Vec::with_capacity(q.len());
     for (row, u) in a.iter_mut().zip(&b) {
         for (g, t) in row.iter_mut().zip(u) {
@@ -521,8 +530,17 @@ struct Worker {
 fn run(q: &[Input; 8], batch: &[[Matrix; 3]], outputs: &mut [[f32; 2048]]) {
     for ([gate, up, down], y) in batch.iter().zip(outputs) {
         let (mut a, mut b) = ([0.; 512], [0.; 512]);
-        gate.apply(q, &mut a);
-        up.apply(q, &mut b);
+        #[cfg(feature = "runtime")]
+        let join = JOIN_PROJECTIONS.get();
+        #[cfg(not(feature = "runtime"))]
+        let join = false;
+        if join {
+            #[cfg(feature = "runtime")]
+            rayon::join(|| gate.apply(q, &mut a), || up.apply(q, &mut b));
+        } else {
+            gate.apply(q, &mut a);
+            up.apply(q, &mut b);
+        }
         for (g, u) in a.iter_mut().zip(b) {
             *g = *g / (1. + (-*g).exp()) * u;
         }
@@ -1892,20 +1910,21 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
         .collect();
     let kinds = layer.experts[0].each_ref().map(|m| m.0);
     for n in [1, 6, 30] {
-        let mut times: [Vec<u128>; 8] = Default::default();
+        let mut times: [Vec<u128>; 9] = Default::default();
         let mut distinct = 0;
         for round in 0..24 {
             let rows = &samples[round % 8];
             let mut expected = None;
-            for shift in 0..8 {
-                let mode = (round + shift) % 8;
+            for shift in 0..9 {
+                let mode = (round + shift) % 9;
                 layer.parallel_router = matches!(mode, 1 | 4);
                 assert_eq!(
-                    layer.compact_router(matches!(mode, 2 | 3 | 5..=7)),
-                    matches!(mode, 2 | 3 | 5..=7)
+                    layer.compact_router(matches!(mode, 2 | 3 | 5..=8)),
+                    matches!(mode, 2 | 3 | 5..=8)
                 );
                 layer.spread_groups = mode >= 3;
                 pool.broadcast(|_| {
+                    JOIN_PROJECTIONS.set(mode == 8);
                     REUSE_OUTPUTS.set(mode == 5);
                     Q6_CENTERED.set(match mode {
                         6 if q6::HAS_CENTERED => 6,
@@ -1960,7 +1979,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
             t.sort_unstable();
             (t[7] + t[8]) / 2
         });
-        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse_planesAndCentered_small={us:?}",distinct as f32/16.);
+        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse_planesAndCentered_small_join={us:?}",distinct as f32/16.);
     }
 }
 
