@@ -7,7 +7,7 @@ on:
         type: boolean
         default: false
       iqfold:
-        description: Compare IQ4_XS block and column reductions
+        description: Compare IQ4_XS shared column reductions
         type: boolean
         default: false
       activation_pack:

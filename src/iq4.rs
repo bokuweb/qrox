@@ -450,50 +450,28 @@ pub fn matvec_planes_reduce<const K: usize, const N: usize, const FOLD: bool>(
                 })
             })
         });
-        let partials = |k: usize, b: &[u8; 136]| {
-            let scales = vnni_scales(b);
-            let mut sums = [zero; N];
-            for half in 0..2 {
-                let p = _mm512_loadu_si512(b.as_ptr().add(8 + half * 64).cast());
-                let decode =
-                    |v| _mm512_shuffle_epi8(lut, _mm512_and_si512(v, _mm512_set1_epi8(15)));
-                let lo = decode(p);
-                let hi = decode(_mm512_srli_epi16::<4>(p));
-                let indices = _mm512_add_epi32(
-                    _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
-                    _mm512_set1_epi32((4 * half) as i32),
-                );
-                let s = _mm512_permutexvar_epi32(indices, _mm512_castsi256_si512(scales));
-                for i in 0..N {
-                    let (a, c, fix) = planes[i][k][half];
-                    let v = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(fix, lo, a), hi, c);
-                    sums[i] = _mm512_add_epi32(sums[i], _mm512_mullo_epi32(v, s));
-                }
-            }
-            sums
-        };
         for (j, row) in w.chunks_exact(K * 136).enumerate() {
             let mut acc = [0f32; N];
-            let blocks = row.as_chunks::<136>().0;
-            // For a single gate/up column, fold adjacent blocks instead.
-            // Keep floating point accumulation in the original K order.
-            #[cfg(target_feature = "avx2")]
-            if FOLD && N == 1 && K == 8 {
-                for base in [0, 4] {
-                    let v = crate::q45::fold_columns::<4>(core::array::from_fn(|i| {
-                        partials(base + i, &blocks[base + i])[0]
-                    }));
-                    for i in 0..4 {
-                        let b = &blocks[base + i];
-                        let d = crate::q45::half([b[0], b[1]]);
-                        acc[0] += d * x[0][base + i].d * v[i] as f32;
+            for (k, b) in row.as_chunks::<136>().0.iter().enumerate() {
+                let scales = vnni_scales(b);
+                let mut sums = [zero; N];
+                for half in 0..2 {
+                    let p = _mm512_loadu_si512(b.as_ptr().add(8 + half * 64).cast());
+                    let decode =
+                        |v| _mm512_shuffle_epi8(lut, _mm512_and_si512(v, _mm512_set1_epi8(15)));
+                    let lo = decode(p);
+                    let hi = decode(_mm512_srli_epi16::<4>(p));
+                    let indices = _mm512_add_epi32(
+                        _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
+                        _mm512_set1_epi32((4 * half) as i32),
+                    );
+                    let s = _mm512_permutexvar_epi32(indices, _mm512_castsi256_si512(scales));
+                    for i in 0..N {
+                        let (a, c, fix) = planes[i][k][half];
+                        let v = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(fix, lo, a), hi, c);
+                        sums[i] = _mm512_add_epi32(sums[i], _mm512_mullo_epi32(v, s));
                     }
                 }
-                y[0][j] = acc[0];
-                continue;
-            }
-            for (k, b) in blocks.iter().enumerate() {
-                let sums = partials(k, b);
                 let reduce = || sums.map(|v| _mm512_reduce_add_epi32(v));
                 #[cfg(target_feature = "avx2")]
                 let v = if FOLD {

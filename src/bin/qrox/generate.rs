@@ -491,6 +491,7 @@ pub fn run(
         target_feature = "avx2"
     )))]
     let fixed_default = "0";
+    let iq4_fold_flags = flags("QROX_IQ4_FOLD", fixed_default)?;
     let q6_default = q6_default(fixed_default == "1", |name| {
         std::env::var_os(name).is_some()
     });
@@ -798,7 +799,8 @@ pub fn run(
         };
         println!("q6_centered_max={q6_centered} q6_packed={q6_packed} q6_fused={q6_fused} q6_fold={q6_fold} q6_blocks4={q6_blocks4}");
         let iq4_planes = planes[round % planes.len()] && qrox::iq4::HAS_PLANES;
-        println!("iq4_planes={iq4_planes}");
+        let iq4_fold = iq4_planes && iq4_fold_flags[round % iq4_fold_flags.len()];
+        println!("iq4_planes={iq4_planes} iq4_fold={iq4_fold}");
         let iq4 = iq4_planes || share_iq4[round % share_iq4.len()];
         println!("share_iq4={iq4}");
         let lanes = lanes16[round % lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
@@ -836,6 +838,7 @@ pub fn run(
             crate::moe::Q6_PACKED.set(q6_packed);
             crate::moe::Q6_CENTERED.set(q6_centered);
             crate::moe::IQ4_PLANES.set(iq4_planes);
+            crate::moe::IQ4_FOLD.set(iq4_fold);
             crate::moe::SHARE_IQ4.set(iq4);
             crate::linear::MIX_STREAMS.set(mix_streams);
             crate::linear::FUSE_GATE.set(gate);
