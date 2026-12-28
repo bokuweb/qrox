@@ -199,7 +199,34 @@ impl Shared {
     }
     #[cfg(feature = "runtime")]
     pub fn project6(&self, x: [&[f32; 2048]; 6]) -> Vec<[f32; 6]> {
-        use crate::parallel::matvec6;
+        self.project(x, crate::parallel::matvec6)
+    }
+
+    #[cfg(feature = "runtime")]
+    pub fn tail(&self, x: &[&[f32; 2048]]) -> Option<Vec<[f32; 2048]>> {
+        // Packed panels can own the only copy and require six columns.
+        if self.packed() {
+            return None;
+        }
+        fn batch<const N: usize>(s: &Shared, x: &[&[f32; 2048]]) -> Vec<[f32; 2048]> {
+            let y = s.project::<N>(x.try_into().unwrap(), crate::parallel::matvec_tail);
+            (0..N).map(|i| std::array::from_fn(|j| y[j][i])).collect()
+        }
+        Some(match x.len() {
+            2 => batch::<2>(self, x),
+            3 => batch::<3>(self, x),
+            4 => batch::<4>(self, x),
+            5 => batch::<5>(self, x),
+            _ => return None,
+        })
+    }
+
+    #[cfg(feature = "runtime")]
+    fn project<const N: usize>(
+        &self,
+        x: [&[f32; 2048]; N],
+        kernel: impl Fn(&[Block], &[Block], &mut [[f32; N]]) -> bool + Sync,
+    ) -> Vec<[f32; N]> {
         let p = x.map(|x| {
             let z = self.router.iter().zip(x).map(|(w, x)| w * x).sum::<f32>();
             1. / (1. + (-z).exp())
@@ -208,8 +235,9 @@ impl Shared {
             .iter()
             .flat_map(|row| row.as_chunks::<32>().0.iter().map(quant))
             .collect::<Vec<_>>();
-        let mut ab = [[0.; 6]; 1024];
+        let mut ab = [[0.; N]; 1024];
         if self.packed() {
+            assert_eq!(N, 6);
             #[cfg(all(
                 feature = "runtime",
                 target_arch = "x86_64",
@@ -218,25 +246,28 @@ impl Shared {
                 target_feature = "f16c",
                 target_feature = "fma"
             ))]
-            self.panels.0.project6::<2>(&input, &mut ab);
+            self.panels
+                .0
+                .project6::<2>(&input, ab.as_flattened_mut().as_chunks_mut::<6>().0);
         } else {
             let (a, b) = ab.split_at_mut(512);
             rayon::join(
-                || assert!(matvec6(&self.gate, &input, a)),
-                || assert!(matvec6(&self.up, &input, b)),
+                || assert!(kernel(&self.gate, &input, a)),
+                || assert!(kernel(&self.up, &input, b)),
             );
         }
         let (a, b) = ab.split_at(512);
-        let mut h = Vec::with_capacity(6 * 16);
-        for i in 0..6 {
+        let mut h = Vec::with_capacity(N * 16);
+        for i in 0..N {
             let y: [f32; 512] = std::array::from_fn(|j| {
                 let g = a[j][i];
                 g / (1. + (-g).exp()) * b[j][i]
             });
             h.extend(y.as_chunks::<32>().0.iter().map(quant));
         }
-        let mut y = vec![[0.; 6]; 2048];
+        let mut y = vec![[0.; N]; 2048];
         if self.packed() {
+            assert_eq!(N, 6);
             #[cfg(all(
                 feature = "runtime",
                 target_arch = "x86_64",
@@ -245,12 +276,14 @@ impl Shared {
                 target_feature = "f16c",
                 target_feature = "fma"
             ))]
-            self.panels.1.project6::<2>(&h, &mut y);
+            self.panels
+                .1
+                .project6::<2>(&h, y.as_flattened_mut().as_chunks_mut::<6>().0);
         } else {
-            assert!(matvec6(&self.down, &h, &mut y));
+            assert!(kernel(&self.down, &h, &mut y));
         }
         for row in &mut y {
-            for i in 0..6 {
+            for i in 0..N {
                 row[i] *= p[i];
             }
         }

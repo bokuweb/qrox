@@ -775,11 +775,15 @@ pub fn matvec5(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 5]]) -> bool
     matvec_columns(matrix, inputs, out)
 }
 
-fn matvec_columns<const N: usize>(
+/// Project N contiguous inputs in one pass over the weight rows.
+pub fn matvec_columns<const N: usize>(
     matrix: &[Block],
     inputs: &[Block],
     out: &mut [[f32; N]],
 ) -> bool {
+    if N == 0 {
+        return false;
+    }
     let n = inputs.len() / N;
     if n == 0 || inputs.len() != N * n || n.checked_mul(out.len()) != Some(matrix.len()) {
         return false;

@@ -512,6 +512,7 @@ pub fn run(
     let gates = flags("QROX_FUSE_GATE", "0")?;
     let down_sums = flags("QROX_DOWN_SUM", "0")?;
     let sums = flags("QROX_TILE_SUM", "0")?;
+    let shared_columns = flags("QROX_SHARED_COLUMNS", "0")?;
     let shared_tails = flags("QROX_SHARED_TAIL", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
@@ -867,7 +868,8 @@ pub fn run(
         let sum = sums[round % sums.len()];
         println!("tile_sum={sum}");
         let shared_tail = shared_tails[round % shared_tails.len()];
-        println!("shared_tail={shared_tail}");
+        let batch_columns = shared_columns[round % shared_columns.len()];
+        println!("shared_tail={shared_tail} shared_columns={batch_columns}");
         let shared_rows = shared_flags[round % shared_flags.len()];
         println!("shared_rows={shared_rows}");
         let down_sum = down_sums[round % down_sums.len()];
@@ -1078,6 +1080,7 @@ pub fn run(
             crate::moe::IQ4_LANES16.set(iq4_lanes);
             crate::moe::ROW_CACHE.set(panels);
             crate::moe::SHARED_TAIL.set(shared_tail);
+            crate::moe::SHARED_COLUMNS.set(batch_columns);
             crate::moe::SIX_SPLIT.set(six_split);
             crate::moe::SIX_PIPE.set(six_pipe);
             crate::moe::SIX_BALANCE.set(six_balance);

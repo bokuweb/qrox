@@ -464,6 +464,7 @@ thread_local! {
     pub(super) static PANEL_MIN: std::cell::Cell<usize> = const {std::cell::Cell::new(16)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static SHARED_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARED_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_PIPE: std::cell::Cell<SixPipe> = const {std::cell::Cell::new(SixPipe::Off)};
@@ -1682,7 +1683,8 @@ impl Layer {
         use rayon::prelude::*;
         assert!(!x.is_empty() && x.len() <= 240);
         let (chunks, tail) = x.as_chunks::<6>();
-        let overlap = SHARED_TAIL.get() && !tail.is_empty();
+        let columns = SHARED_COLUMNS.get();
+        let overlap = (columns || SHARED_TAIL.get()) && !tail.is_empty();
         let (mut out, (shared, extra)) = rayon::join(
             || {
                 let mut top = Vec::with_capacity(x.len());
@@ -1705,6 +1707,11 @@ impl Layer {
                 };
                 if overlap {
                     rayon::join(full, || {
+                        if columns {
+                            if let Some(rows) = self.shared.tail(tail) {
+                                return rows;
+                            }
+                        }
                         tail.par_iter()
                             .map(|a| {
                                 let mut row = [0.; 2048];
@@ -4319,13 +4326,21 @@ fn partial_shared_rows_keep_lane_order() {
         .unwrap();
     let rows: [_; 11] = std::array::from_fn(crate::gdn::sample);
     let x = rows.each_ref();
-    for n in [1, 5, 6, 8, 11] {
-        let [a, b] = [false, true].map(|overlap| {
-            pool.broadcast(|_| SHARED_TAIL.set(overlap));
+    for n in [1, 5, 6, 8, 9, 10, 11] {
+        let [a, b, c] = [0, 1, 2].map(|mode| {
+            pool.broadcast(|_| {
+                SHARED_TAIL.set(mode == 1);
+                SHARED_COLUMNS.set(mode == 2);
+            });
             pool.install(|| layer.grouped_tail(&x[..n]))
         });
         assert_eq!(a.len(), n);
         assert_eq!(b.len(), n);
+        assert!(b
+            .as_flattened()
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(c.as_flattened().iter().map(|x| x.to_bits())));
         for (x, y) in a.as_flattened().iter().zip(b.as_flattened()) {
             assert!(x.is_finite());
             assert_eq!(x.to_bits(), y.to_bits());
@@ -4597,13 +4612,27 @@ fn profile_silu_layers() {
 #[test]
 #[ignore = "requires UD-Q4_K_M first shard"]
 fn profile_shared_tail() {
-    let mut r = std::io::BufReader::new(
-        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
-    );
-    let idx = Index::scan(&mut r).unwrap();
+    let columns = std::env::var("QROX_PROFILE_COLUMNS").as_deref() == Ok("1");
+    let synthetic = columns && std::env::var("QROX_PROFILE_SYNTHETIC").as_deref() == Ok("1");
+    let mut real = (!synthetic).then(|| {
+        let mut r = std::io::BufReader::new(
+            std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+        );
+        let idx = Index::scan(&mut r).unwrap();
+        (r, idx)
+    });
     for (id, threads) in [(0, 4), (7, 4), (0, 8), (7, 8)] {
-        eprintln!("layer={id} threads={threads}");
-        let mut layer = Layer::load(&mut r, &idx, id).unwrap();
+        if synthetic && threads > 4 {
+            continue;
+        }
+        eprintln!("layer={id} threads={threads} columns={columns} synthetic={synthetic}");
+        let mut layer = if let Some((r, idx)) = real.as_mut() {
+            Layer::load(r, idx, id).unwrap()
+        } else if id == 0 {
+            synthetic_ffn(23, 136)
+        } else {
+            synthetic_ffn(14, 210)
+        };
         layer.wide_q45 = true;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -4624,7 +4653,10 @@ fn profile_shared_tail() {
                 let mut times = [0.; 2];
                 for step in 0..4 {
                     let mode = usize::from(matches!((round + step) % 4, 1 | 2));
-                    pool.broadcast(|_| SHARED_TAIL.set(mode == 1));
+                    pool.broadcast(|_| {
+                        SHARED_TAIL.set(columns || mode == 1);
+                        SHARED_COLUMNS.set(columns && mode == 1);
+                    });
                     let start = Instant::now();
                     let out = pool.install(|| layer.grouped_tail(&x));
                     times[mode] += start.elapsed().as_secs_f64() * 5e5;

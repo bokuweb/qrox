@@ -29,6 +29,10 @@ fn split<T: Send, U: Sync>(
         kernel(&w[start..start + dst.len() * width], x, dst)
     })
 }
+pub fn matvec_tail<const N: usize>(w: &[Block], x: &[Block], out: &mut [[f32; N]]) -> bool {
+    assert!((2..=5).contains(&N));
+    split(w, x, out, x.len() / N, q8::matvec_columns)
+}
 pub fn matvec(w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
     if w.len() >= 262144 && (PACK_SINGLE.get() || SINGLE_PAIRS.get()) {
         let packed = x.iter().map(q8::Single::pack).collect::<Vec<_>>();
