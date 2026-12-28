@@ -877,14 +877,14 @@ pub fn matvec_two_blocks<const K: usize, const N: usize, const M: usize>(
         target_feature = "avx2"
     ))]
     {
-        let seeds = x.each_ref().map(correction_seeds::<K, 4>);
+        let seeds = x.each_ref().map(correction_seeds::<K, 0>);
         for (r, row) in w.chunks_exact(K * 210).enumerate() {
             let mut acc = [0f32; N];
             for (j, pair) in row.as_chunks::<420>().0.iter().enumerate() {
                 let blocks = pair.as_chunks::<210>().0;
                 let parts = core::array::from_fn::<_, 2, _>(|b| {
                     let k = 2 * j + b;
-                    dot_partials::<N, 4>(
+                    dot_partials::<N, 0>(
                         &blocks[b],
                         core::array::from_fn(|i| &x[i][k]),
                         Some(core::array::from_fn(|i| &seeds[i][k])),
