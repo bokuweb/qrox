@@ -1,5 +1,7 @@
 // Native CPU prefill. Keep the original mul_mat kernel and its own scratch
 // separate from our compact F32 rows. The map is shared by this graph only.
+static int qrox_ple_slots(int64_t n) { return n > 1024 ? 8192 : 2048; }
+
 static size_t qrox_ple_space(const struct ggml_tensor * y) {
     const struct ggml_tensor * w = y->src[0], * x = y->src[1];
     const bool q8=w->type==GGML_TYPE_Q8_0;
@@ -9,12 +11,12 @@ static size_t qrox_ple_space(const struct ggml_tensor * y) {
     } else if (w->type != GGML_TYPE_BF16 || w->ne[0] != 2048 ||
         (w->ne[1] != 8192 && w->ne[1] != 2048) ||
         (!strstr(w->name, ".ple_key.weight") && !strstr(w->name, ".ple_value.weight"))) return 0;
-    if (x->ne[1] < 16 || x->ne[1] > 1024 || x->type != GGML_TYPE_F32 ||
+    if (x->ne[1] < 16 || x->ne[1] > (q8 ? 1024 : 4096) || x->type != GGML_TYPE_F32 ||
         y->type != GGML_TYPE_F32 || y->src[2] || !ggml_is_matrix(w) ||
         !ggml_is_matrix(x) || !ggml_is_contiguous(x) || !ggml_is_contiguous(y)) return 0;
     const char * flag = getenv(q8 ? "QROX_REUSE_Q8" : "QROX_PLE_REUSE");
     return flag && !strcmp(flag, "1") ?
-        ggml_nbytes(x) + GGML_PAD((x->ne[1]+1)*sizeof(int),64) : 0;
+        ggml_nbytes(x) + GGML_PAD((x->ne[1]+1+qrox_ple_slots(x->ne[1]))*sizeof(int),64) : 0;
 }
 
 // Opt-in for a single immutable model per threadpool. Each projection owns
@@ -61,13 +63,16 @@ static bool qrox_ple_native(const struct ggml_compute_params * p, struct ggml_te
                 cache->weights = y->src[0]->data;
             }
         }
-        int table[2048] = {0}, count = 0, hits = 0;
+        const int slots = qrox_ple_slots(n);
+        int * table = map+n+1;
+        memset(table,0,slots*sizeof(int));
+        int count = 0, hits = 0;
         for (int i=0; i<n; ++i) {
             const float * row = input + i*k;
             uint32_t h = qrox_ple_hash(row, q8 ? k/4 : 128, k);
-            int slot = h >> 21;
+            int slot = h >> (slots == 8192 ? 19 : 21);
             while (table[slot] && memcmp(row, input+(table[slot]-1)*k, x->nb[1]))
-                slot = (slot+1)&2047;
+                slot = (slot+1)&(slots-1);
             if (!table[slot]) {
                 table[slot] = i+1;
                 int id = h >> 22;

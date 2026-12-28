@@ -103,6 +103,14 @@ static void cache_test(int rows, int threads) {
 
 int main(int argc, char **argv) {
     ggml_cpu_init();
+    if (argc==2 && !std::strcmp(argv[1],"--wide")) {
+        setenv("QROX_PLE_REUSE","1",1);
+        run(2048,1025,1025,6);
+        run(2048,4096,2049,6);
+        run(8192,1152,330,6);
+        run(8192,2046,350,6);
+        return 0;
+    }
     if (argc==2 && !std::strcmp(argv[1],"--cache")) {
         setenv("QROX_PLE_REUSE","1",1);
         setenv("QROX_PLE_CACHE","1",1);

@@ -1,5 +1,7 @@
 // Greedy verification of independent, externally drafted completions.
 #include "llama.h"
+#include "ggml-cpu.h"
+#include <cstdlib>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <chrono>
@@ -59,6 +61,15 @@ int main(int argc,char **argv) try {
         auto start=Clock::now();
         auto docs=json::parse(line);
         if(docs.size()!=width) throw std::runtime_error("expected six requests");
+        // Share PLE projections across microbatches only within this request group.
+        ggml_threadpool_t pool=nullptr;
+        const char *persistent=std::getenv("QROX_FUSED_POOL");
+        if(persistent && std::string(persistent)=="1") {
+            auto params=ggml_threadpool_params_default(cp.n_threads);
+            pool=ggml_threadpool_new(&params);
+            if(!pool) throw std::runtime_error("threadpool allocation failed");
+            llama_attach_threadpool(ctx,pool,nullptr);
+        }
         llama_memory_clear(llama_get_memory(ctx),true);
         llama_batch_ext_clear(batch);
         Tokens prompts[width], drafts[width], result[width];
@@ -129,6 +140,10 @@ int main(int argc,char **argv) try {
             if(n<0) throw std::runtime_error("detokenization failed");
             text.resize(n);
             answers.push_back(text);
+        }
+        if(pool) {
+            llama_detach_threadpool(ctx);
+            ggml_threadpool_free(pool);
         }
         std::cout<<json{{"padding",padding},{"input_tokens",inputs},{"draft_tokens",candidates},{"matches",accepted},
                         {"fallback",misses},{"verify_seconds",verify},{"seconds",elapsed(start)},
