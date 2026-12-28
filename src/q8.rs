@@ -827,3 +827,80 @@ mod tests {
         }
     }
 }
+
+// One 2048-wide vocabulary stripe. Each cache line holds a pair of rows
+// with unsigned bytes ready for VPDPBUSD. Keep the original FP16 factors.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[repr(C, align(64))]
+pub struct Head16 {
+    pairs: [[[u8; 64]; 8]; 64],
+    scales: [[[u8; 2]; 16]; 64],
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+impl Head16 {
+    pub fn pack(rows: &[Block]) -> Self {
+        assert_eq!(rows.len(), 16 * 64);
+        let mut result = Self {
+            pairs: [[[0; 64]; 8]; 64],
+            scales: [[[0; 2]; 16]; 64],
+        };
+        for (i, row) in rows.chunks_exact(64).enumerate() {
+            for (k, b) in row.iter().enumerate() {
+                result.scales[k][i] = b.scale;
+                result.pairs[k][i / 2][i % 2 * 32..i % 2 * 32 + 32]
+                    .copy_from_slice(&b.values.map(|v| v as u8 ^ 128));
+            }
+        }
+        result
+    }
+    pub fn score(&self, x: &[Single; 64], out: &mut [f32; 16]) {
+        use core::arch::x86_64::*;
+        // All vector loads stay within a full pair, a factor row or an
+        // activation. Preserve the eight independent FMAs of each output.
+        unsafe {
+            let mut acc = [_mm512_setzero_ps(); 8];
+            for (k, input) in x.iter().enumerate() {
+                let bytes =
+                    _mm512_broadcast_i64x4(_mm256_loadu_si256(input.values.as_ptr().cast()));
+                let correction =
+                    _mm512_broadcast_i64x4(_mm256_loadu_si256(input.correction.as_ptr().cast()));
+                let s = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[k].as_ptr().cast()));
+                let scales = _mm512_mul_ps(s, _mm512_set1_ps(input.scale));
+                for (r, v) in acc.iter_mut().enumerate() {
+                    let indices = _mm512_mask_mov_epi32(
+                        _mm512_set1_epi32((2 * r) as i32),
+                        0xff00,
+                        _mm512_set1_epi32((2 * r + 1) as i32),
+                    );
+                    let weights = _mm512_loadu_si512(self.pairs[k][r].as_ptr().cast());
+                    let dots = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(correction, weights, bytes));
+                    *v = _mm512_fmadd_ps(dots, _mm512_permutexvar_ps(indices, scales), *v);
+                }
+            }
+            for (dst, v) in out.chunks_exact_mut(2).zip(acc) {
+                let halves = [
+                    _mm512_castps512_ps256(v),
+                    _mm512_castps512_ps256(_mm512_shuffle_f32x4::<0xee>(v, v)),
+                ];
+                for (y, h) in dst.iter_mut().zip(halves) {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(h), _mm256_castps256_ps128(h));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    *y = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                }
+            }
+        }
+    }
+}

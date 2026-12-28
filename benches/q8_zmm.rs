@@ -75,6 +75,48 @@ fn main() {
             &med[..5],
             &med[5..]
         );
+        if width == 2048 {
+            let start = Instant::now();
+            let panels: Vec<_> = w.chunks_exact(16 * 64).map(q8::Head16::pack).collect();
+            let pack_ms = start.elapsed().as_secs_f64() * 1000.;
+            let mut timings = [[0u128; 10]; 2];
+            let fastest = (0..5).min_by_key(|&i| med[i]).unwrap();
+            for rep in 0..11 {
+                for j in 0..2 {
+                    let id = (rep + j) % 2;
+                    single.fill(f32::NAN);
+                    let start = Instant::now();
+                    if id == 0 {
+                        assert!(kernels[fastest](
+                            black_box(&w),
+                            black_box(&x[..64]),
+                            &mut single
+                        ));
+                    } else {
+                        let input = std::array::from_fn(|i| q8::Single::pack(&black_box(&x)[i]));
+                        for (panel, out) in black_box(&panels)
+                            .iter()
+                            .zip(single.as_chunks_mut::<16>().0)
+                        {
+                            panel.score(&input, out);
+                        }
+                    }
+                    let elapsed = start.elapsed().as_nanos();
+                    assert!(single
+                        .iter()
+                        .zip(&reference)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
+                    if rep > 0 {
+                        timings[id][rep - 1] = elapsed;
+                    }
+                }
+            }
+            let t = timings.map(|mut v| {
+                v.sort_unstable();
+                (v[4] + v[5]) / 2
+            });
+            println!("head16 rows={rows} pack_ms={pack_ms:.2} bytes={} direct_rows={} ns={t:?} speedup={:.3}",std::mem::size_of_val(panels.as_slice()),[2,4,8,12,16][fastest],t[0] as f64/t[1] as f64);
+        }
         let mut expected = vec![[0.; 6]; rows];
         assert!(q8::matvec6(&w, &x, &mut expected));
         let mut y = vec![[0.; 6]; rows];
