@@ -2225,9 +2225,17 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
     };
     const N: usize = 96;
     let mut times = [[0u64; N]; 3];
+    let mut distinct = [0; N];
     // Balance cache order across evenly spaced samples of the real routing trace.
     for i in 0..N + 6 {
         let route = routes[(i % N) * routes.len() / N];
+        if i >= 6 {
+            let mut seen = [false; 256];
+            for &id in route {
+                seen[id as usize] = true;
+            }
+            distinct[i - 6] = seen.iter().filter(|&&v| v).count();
+        }
         let top: [[(usize, f32); 8]; 6] = std::array::from_fn(|r| {
             std::array::from_fn(|j| (route[r * 8 + j] as usize, (8 - j) as f32 / 36.0))
         });
@@ -2269,6 +2277,22 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
     for mode in 0..modes {
         let mut ns = times[mode];
         let mut ratios: [f64; N] = std::array::from_fn(|i| ns[i] as f64 / times[0][i] as f64);
+        if mode != 0 {
+            for (lo, hi) in [(1, 15), (16, 19), (20, 48)] {
+                let mut subset: Vec<_> = ratios
+                    .iter()
+                    .copied()
+                    .zip(distinct)
+                    .filter_map(|(r, n)| (lo..=hi).contains(&n).then_some(r))
+                    .collect();
+                subset.sort_by(f64::total_cmp);
+                let n = subset.len();
+                if n > 0 {
+                    let ratio = (subset[(n - 1) / 2] + subset[n / 2]) * 0.5;
+                    println!("route_overlap kind={kind} mode={mode} distinct={lo}-{hi} samples={n} paired_ratio={ratio:.4}");
+                }
+            }
+        }
         ns.sort_unstable();
         ratios.sort_by(f64::total_cmp);
         println!("six_routes kind={kind} mode={mode} samples={N} median_us={:.1} total_ms={:.1} paired_ratio={:.4} wins={}",(ns[N/2-1]+ns[N/2]) as f64/2000.,ns.iter().sum::<u64>() as f64/1e6,(ratios[N/2-1]+ratios[N/2])/2.,ratios.iter().filter(|&&r|r<1.).count());
