@@ -49,6 +49,7 @@ struct Execution {
     share_values: bool,
     gdn_fused: bool,
     pipeline: bool,
+    pipeline32: bool,
     pipeline6: bool,
     temporal: bool,
     stripe: bool,
@@ -241,6 +242,7 @@ pub fn run(
         return Err(invalid());
     }
     let pipeline6_flags = flags("QROX_GDN_PIPELINE6", "0")?;
+    let pipelines32 = flags("QROX_GDN_PIPELINE32", "0")?;
     let pipelines = flags("QROX_GDN_PIPELINE", "0")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
     let heads = flags("QROX_QSA_PARALLEL", "1")?;
@@ -400,8 +402,9 @@ pub fn run(
         println!("gdn_temporal={temporal}");
         let pipeline6 = pipeline6_flags[round % pipeline6_flags.len()];
         println!("gdn_pipeline6={pipeline6}");
-        let pipeline = pipelines[round % pipelines.len()];
-        println!("gdn_pipeline={pipeline}");
+        let pipeline32 = pipelines32[round % pipelines32.len()];
+        let pipeline = pipeline32 || pipelines[round % pipelines.len()];
+        println!("gdn_pipeline={pipeline} gdn_pipeline32={pipeline32}");
         println!("gdn_fused={fused}");
         let parallel = heads[round % heads.len()];
         let qsa_rows = row_flags[round % row_flags.len()];
@@ -564,6 +567,7 @@ pub fn run(
             share_values,
             gdn_fused: fused,
             pipeline,
+            pipeline32,
             pipeline6,
             temporal,
             stripe,
@@ -597,9 +601,6 @@ pub fn run(
             return Err(invalid());
         }
         let gdn16 = gdn_stripes[round % gdn_stripes.len()];
-        if gdn16 && pipeline {
-            return Err(invalid());
-        }
         println!("head16={stripe} gdn16={gdn16}");
         #[cfg(all(
             target_arch = "x86_64",
@@ -1427,6 +1428,7 @@ impl Model {
             .collect();
         for cache in gdn.iter_mut().flatten() {
             cache.pipeline = execution.pipeline;
+            cache.pipeline32 = execution.pipeline32;
             cache.pipeline6 = execution.pipeline6;
             cache.temporal = execution.temporal;
             cache.stripe = execution.stripe;

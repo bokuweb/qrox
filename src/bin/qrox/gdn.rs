@@ -685,6 +685,8 @@ pub struct Cache {
     #[cfg(feature = "runtime")]
     pub(super) pipeline: bool,
     #[cfg(feature = "runtime")]
+    pub(super) pipeline32: bool,
+    #[cfg(feature = "runtime")]
     pub(super) pipeline6: bool,
     #[cfg(feature = "runtime")]
     pub(super) temporal: bool,
@@ -805,8 +807,33 @@ impl Layer {
         let kernel = crate::parallel::single_kernel();
         let mut ba = [0.; 64];
         assert!(kernel(&self.ba.blocks, &input, &mut ba));
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        let packed = self
+            .stripes
+            .0
+            .then(|| std::array::from_fn(|i| qrox::q8::Single::pack(&input[i])));
         let project = |i: usize| {
             let mut row = [0.; D];
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            if let Some(x) = &packed {
+                let panels = &self.stripes.1[i * (D / 16)..][..D / 16];
+                for (w, o) in panels.iter().zip(row.as_chunks_mut::<16>().0) {
+                    w.score(x, o);
+                }
+                return row;
+            }
             let span = D * input.len();
             assert!(kernel(
                 &self.qkvz.blocks[i * span..][..span],
@@ -830,14 +857,57 @@ impl Layer {
     ) -> [qrox::q8::Block; V / 32] {
         use rayon::prelude::*;
         cache.history.past.resize(8192, [0.; 3]);
-        let (qh, rest) = cache.history.past.split_at_mut(16 * D);
-        let (kh, rest) = rest.split_at_mut(16 * D);
-        let (va, vb) = rest.split_at_mut(16 * D);
-        let (sa, sb) = cache.state.0.split_at_mut(16 * D * D);
         let mut blocks = [qrox::q8::Block {
             scale: [0; 2],
             values: [0; 32],
         }; V / 32];
+        let value = |head: usize,
+                     h: &mut [[f32; 3]],
+                     rows: &mut [f32],
+                     dst: &mut [qrox::q8::Block],
+                     q: &[f32; D],
+                     k: &[f32; D]| {
+            let mut v = project(32 + head);
+            let z = project(64 + head);
+            self.channel(32 + head, &mut v, h);
+            let t = ba[head + H] + self.bias[head];
+            let g = (t.max(0.) + (-t.abs()).exp().ln_1p()) * self.a[head];
+            let mut y = [0.; D];
+            State::update_rows::<true>(q, k, &v, g, sigmoid(ba[head]), rows, &mut y);
+            self.gate_head(&mut y, &z);
+            for (block, x) in dst.iter_mut().zip(y.as_chunks::<32>().0) {
+                *block = quant(x);
+            }
+        };
+        // A Q/K pair feeds two value heads. Complete Q/K first so 32
+        // independent tasks can each own one V/Z projection and state.
+        if cache.pipeline32 {
+            let (qkh, vh) = cache.history.past.split_at_mut(32 * D);
+            let mut qk = [[0.; D]; 32];
+            qk.par_iter_mut()
+                .zip_eq(qkh.par_chunks_mut(D))
+                .enumerate()
+                .for_each(|(i, (row, h))| {
+                    *row = project(i);
+                    self.channel(i, row, h);
+                });
+            (
+                vh.par_chunks_mut(D),
+                cache.state.0.par_chunks_mut(D * D),
+                blocks.par_chunks_mut(D / 32),
+            )
+                .into_par_iter()
+                .enumerate()
+                .for_each(|(head, (h, rows, dst))| {
+                    let i = head % 16;
+                    value(head, h, rows, dst, &qk[i], &qk[16 + i]);
+                });
+            return blocks;
+        }
+        let (qh, rest) = cache.history.past.split_at_mut(16 * D);
+        let (kh, rest) = rest.split_at_mut(16 * D);
+        let (va, vb) = rest.split_at_mut(16 * D);
+        let (sa, sb) = cache.state.0.split_at_mut(16 * D * D);
         let (oa, ob) = blocks.split_at_mut(V / 64);
         (
             qh.par_chunks_mut(D),
@@ -857,17 +927,7 @@ impl Layer {
                 self.channel(i, &mut q, hq);
                 self.channel(i + 16, &mut k, hk);
                 for (head, h, rows, dst) in [(i, ha, a, da), (i + 16, hb, b, db)] {
-                    let mut v = project(32 + head);
-                    let z = project(64 + head);
-                    self.channel(32 + head, &mut v, h);
-                    let t = ba[head + H] + self.bias[head];
-                    let g = (t.max(0.) + (-t.abs()).exp().ln_1p()) * self.a[head];
-                    let mut y = [0.; D];
-                    State::update_rows::<true>(&q, &k, &v, g, sigmoid(ba[head]), rows, &mut y);
-                    self.gate_head(&mut y, &z);
-                    for (block, x) in dst.iter_mut().zip(y.as_chunks::<32>().0) {
-                        *block = quant(x);
-                    }
+                    value(head, h, rows, dst, &q, &k);
                 }
             });
         blocks
@@ -1473,17 +1533,32 @@ fn measure_stages(m: &Layer, layer: u32) {
     }
 }
 
-#[cfg(all(
-    feature = "runtime",
-    target_arch = "x86_64",
-    target_feature = "avx512vnni",
-    target_feature = "avx512vl",
-    target_feature = "f16c",
-    target_feature = "fma"
-))]
+#[cfg(all(test, feature = "runtime"))]
 #[test]
-#[ignore = "synthetic recurrent layer with full-size projections"]
+#[ignore = "single-position GDN with real or synthetic projections"]
 fn profile_gdn16() {
+    let threads = std::env::var("QROX_THREADS")
+        .map(|x| x.parse().unwrap())
+        .unwrap_or_else(|_| std::thread::available_parallelism().unwrap().get().min(32));
+    assert!((2..=32).contains(&threads));
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    if let Some(path) = std::env::var_os("QROX_FIRST_SHARD") {
+        let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        for id in [0, 17, 38] {
+            println!("gdn16_layer={id}");
+            profile_single_layer(&pool, Layer::load(&idx, &mut r, id).unwrap(), true);
+        }
+        return;
+    }
+    profile_single_layer(&pool, synthetic_projection_layer(), false);
+}
+#[cfg(all(test, feature = "runtime"))]
+fn synthetic_projection_layer() -> Layer {
     let mut seed = 513u32;
     let mut matrix = |width: usize, rows: usize| Matrix {
         width,
@@ -1498,7 +1573,14 @@ fn profile_gdn16() {
             })
             .collect(),
     };
-    let mut layer = Layer {
+    Layer {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
         stripes: Default::default(),
         qkvz: matrix(2048, 12288),
         ba: matrix(2048, 64),
@@ -1507,47 +1589,104 @@ fn profile_gdn16() {
         bias: vec![0.; H],
         a: vec![-1.; H],
         norm: vec![1.; D],
-    };
-    let threads = std::thread::available_parallelism().unwrap().get().min(32);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .unwrap();
-    let (rows, _) = crate::parallel::vnni::probe_rows(&layer.qkvz.blocks, false);
+    }
+}
+#[cfg(all(test, feature = "runtime"))]
+fn profile_single_layer(pool: &rayon::ThreadPool, mut layer: Layer, real: bool) {
+    let threads = pool.current_num_threads();
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    )))]
+    let rows = 2;
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    let rows = crate::parallel::vnni::probe_rows(&layer.qkvz.blocks, false).0;
     pool.broadcast(|_| crate::parallel::SINGLE_ROWS.set(rows));
-    pool.install(|| {
+    pool.install(|| measure_single_layer(&mut layer, real, threads, rows));
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn measure_single_layer(layer: &mut Layer, real: bool, threads: usize, rows: usize) {
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    )))]
+    let count = 3;
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    let count = {
         let start = Instant::now();
-        let bytes = layer.stripe_input(true);
-        assert_eq!(bytes, 26738688);
-        let pack_ms = start.elapsed().as_secs_f64() * 1e3;
-        let mut caches = [Cache::default(), Cache::default()];
-        let mut times = [[0u128; 32]; 2];
-        for rep in 0..36 {
-            let x = sample(rep);
-            let mut ys = [[0.; 2048]; 2];
-            for j in 0..2 {
-                let i = (rep + j) % 2;
-                assert_eq!(layer.stripe_input(i == 1), 0);
-                let start = Instant::now();
-                ys[i] = layer.step(&mut caches[i], &x);
-                if rep >= 4 {
-                    times[i][rep - 4] = start.elapsed().as_nanos();
-                }
+        assert_eq!(layer.stripe_input(true), 26738688);
+        println!("gdn16_pack_ms={:.2}", start.elapsed().as_secs_f64() * 1e3);
+        6
+    };
+    let mut caches = vec![Cache::default(); count];
+    let mut times = vec![Vec::new(); count];
+    let mut ys = vec![[0.; 2048]; count];
+    for rep in 0..66 {
+        let x = sample(rep);
+        for j in 0..count {
+            let i = (rep + j) % count;
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            assert_eq!(layer.stripe_input(i >= 3), 0);
+            caches[i].pipeline = i % 3 != 0;
+            caches[i].pipeline32 = i % 3 == 2;
+            let start = Instant::now();
+            ys[i] = layer.step(&mut caches[i], &x);
+            if rep >= 6 {
+                times[i].push(start.elapsed().as_nanos());
             }
-            assert!(ys[0].iter().all(|v| v.is_finite()));
-            assert_eq!(ys[0], ys[1]);
-            assert_eq!(caches[0].history.past, caches[1].history.past);
-            assert_eq!(caches[0].state.0, caches[1].state.0);
         }
-        let t = times.map(|mut a| {
+        for i in 1..count {
+            assert!(ys[0]
+                .iter()
+                .zip(&ys[i])
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+    }
+    for c in &caches[1..] {
+        assert_eq!(caches[0].history.past, c.history.past);
+        assert!(caches[0]
+            .state
+            .0
+            .iter()
+            .zip(&c.state.0)
+            .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+    }
+    let t = times
+        .iter_mut()
+        .map(|a| {
             a.sort_unstable();
-            (a[15] + a[16]) / 2
-        });
-        println!(
-            "gdn16_step threads={threads} rows={rows} pack_ms={pack_ms:.2} ns={t:?} speedup={:.3}",
-            t[0] as f64 / t[1] as f64
-        );
-    });
+            (a[29] + a[30]) / 2
+        })
+        .collect::<Vec<_>>();
+    println!(
+        "gdn16_step real={} threads={threads} rows={rows} plain_pair_split_then_repacked_ns={t:?}",
+        real
+    );
 }
 
 #[cfg(all(
