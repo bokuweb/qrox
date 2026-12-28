@@ -272,4 +272,49 @@ mod tests {
         x.qkv[4096] = 6.;
         assert_eq!(s.step::<true>(&x)[0], y[16 * D]);
     }
+    #[test]
+    fn impulse_tracks_convolution_history_and_sigmoid_output_gate() {
+        use qrox::q8::Block;
+        let matrix = |width, rows| Matrix {
+            width,
+            rows,
+            blocks: vec![
+                Block {
+                    scale: 0x3c00u16.to_le_bytes(),
+                    values: [0; 32]
+                };
+                width / 32 * rows
+            ],
+        };
+        let mut layer = Layer {
+            qkvz: matrix(2048, 12288),
+            ba: matrix(2048, 64),
+            out: matrix(4096, 2048),
+            conv: vec![0.; 8192 * 4],
+            bias: vec![0.; H],
+            a: vec![-1.; H],
+            norm: vec![1.; D],
+        };
+        for channel in [0, 2048, 4096] {
+            layer.qkvz.blocks[channel * 64].values[0] = 1;
+            layer.conv[channel * 4..channel * 4 + 4].copy_from_slice(&[4., 3., 2., 1.]);
+        }
+        layer.out.blocks[0].values[0] = 1;
+        let mut hist = History::default();
+        let mut x = [0.; 2048];
+        x[0] = 127.;
+        for expected in [127., 254., 381., 508., 0.] {
+            let inp = layer.prepare(&mut hist, &x);
+            x[0] = 0.;
+            assert_eq!(inp.qkv[4096], expected);
+            assert!((inp.qkv[0] - if expected > 0. { 1. } else { 0. }).abs() < 1e-6);
+            assert_eq!(inp.qkv[2048], inp.qkv[0]);
+            assert_eq!(inp.beta[0], 0.5);
+            assert_eq!(inp.g[0], -std::f32::consts::LN_2);
+            let mut y = [1.; V];
+            let out = layer.project(&inp, &mut y);
+            assert!((out[0] - 0.5).abs() < 0.001);
+            assert!(out[1..].iter().all(|&v| v == 0.));
+        }
+    }
 }

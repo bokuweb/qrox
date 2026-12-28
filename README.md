@@ -10,6 +10,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 `target/release/qrox "$SHARD" --ffn all` で全40層の共有 Expert を含む FFN を層別に計測できる。[Rust 版 FFN の検証と IQ4_XS の実測](profiles/m1-qwen4/rust-ffn.md) を参照。
 
+`target/release/qrox "$SHARD" --gdn 0` は再帰型 Attention を1層ずつ Rust で実行する。[全30層の状態更新の照合と処理時間](profiles/m1-qwen4/rust-gdn.md) を参照。
+
 [llama.cpp の固定リビジョン](https://github.com/ggml-org/llama.cpp/tree/525dba5653262812d0a607e9ef1d81a9c74a2fee) に Rust の処理分配を組み込む。サーバーの GGUF 読み込み、グラフ、標準の量子化内積、生成処理には upstream を使う。両ビルドとも実行ホスト向けにコンパイルする。Q5_K では専用の AVX-512 VNNI 内積を選べる。
 
 - [対象の GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M) は gate/up が IQ4_XS、Q4_K、Q5_K、down が Q5_K、Q6_K。出力層は Q8_0。
