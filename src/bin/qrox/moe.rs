@@ -456,6 +456,7 @@ thread_local! {
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARED_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static SIX_BALANCE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1063,7 +1064,28 @@ fn dispatch_groups(
             group_run(weights, g, inputs, dst, wide)
         }
     };
-    if (inputs.len() > 6 && EXPERT_QUEUE.get()) || (inputs.len() == 6 && SIX_QUEUE.get()) {
+    if inputs.len() == 6 && SIX_BALANCE.get() && !SIX_QUEUE.get() {
+        // Each index has exactly one consumer. The per-job mutex transfers
+        // ownership of the output slice without a shared dequeue lock.
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        };
+        let next = AtomicUsize::new(0);
+        let slots: Vec<_> = groups
+            .into_iter()
+            .map(|job| Mutex::new(Some(job)))
+            .collect();
+        (0..slots.len().min(rayon::current_num_threads()))
+            .into_par_iter()
+            .with_max_len(1)
+            .for_each(|_| {
+                while let Some(slot) = slots.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let job = slot.lock().unwrap().take().unwrap();
+                    apply(job);
+                }
+            });
+    } else if (inputs.len() > 6 && EXPERT_QUEUE.get()) || (inputs.len() == 6 && SIX_QUEUE.get()) {
         // Pull the largest remaining job as soon as a worker is ready.
         // The iterator lock covers only dequeue, never the projections.
         groups.into_iter().par_bridge().for_each(apply);
@@ -2658,50 +2680,59 @@ fn queued_splits_keep_rows_in_slot_order() {
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 fn six_queue_preserves_mixed_expert_slots() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(3)
-        .build()
-        .unwrap();
-    let inputs: Vec<_> = (0..6)
-        .map(|i| std::array::from_fn(|j| quant(&quant_fixture((i * 8 + j) as u32))))
-        .collect();
-    let experts =
-        [(14, 210), (23, 136), (12, 144)].map(|(k, size)| fixture(k, size, (14, 210), 17).1);
-    let jobs = [(0, 40), (1, 32), (1, 0), (1, 16), (2, 8), (2, 24)];
-    let run = |queue, split| {
-        pool.broadcast(|_| {
-            SIX_QUEUE.set(queue);
-            SIX_SPLIT.set(split);
-            SHARE_Q45.set(true);
-            SHARE_IQ4.set(true);
-        });
-        let mut out = vec![[f32::NAN; 2048]; 6];
-        pool.install(|| {
-            let (first, tail) = out.split_at_mut(1);
-            let (second, third) = tail.split_at_mut(3);
-            dispatch_groups(
-                vec![
-                    (&jobs[..1], first),
-                    (&jobs[1..4], second),
-                    (&jobs[4..], third),
-                ],
-                &experts,
-                &inputs,
-                false,
-                false,
-                true,
-            );
-        });
-        out
-    };
-    let expected = run(false, false);
-    for (queue, split) in [(true, false), (false, true), (true, true)] {
-        let actual = run(queue, split);
-        assert!(expected
-            .as_flattened()
-            .iter()
-            .zip(actual.as_flattened())
-            .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+    for threads in [2, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let inputs: Vec<_> = (0..6)
+            .map(|i| std::array::from_fn(|j| quant(&quant_fixture((i * 8 + j) as u32))))
+            .collect();
+        let experts =
+            [(14, 210), (23, 136), (12, 144)].map(|(k, size)| fixture(k, size, (14, 210), 17).1);
+        let jobs = [(0, 40), (1, 32), (1, 0), (1, 16), (2, 8), (2, 24)];
+        let run = |queue, split, balance| {
+            pool.broadcast(|_| {
+                SIX_QUEUE.set(queue);
+                SIX_BALANCE.set(balance);
+                SIX_SPLIT.set(split);
+                SHARE_Q45.set(true);
+                SHARE_IQ4.set(true);
+            });
+            let mut out = vec![[f32::NAN; 2048]; 6];
+            pool.install(|| {
+                let (first, tail) = out.split_at_mut(1);
+                let (second, third) = tail.split_at_mut(3);
+                dispatch_groups(
+                    vec![
+                        (&jobs[..1], first),
+                        (&jobs[1..4], second),
+                        (&jobs[4..], third),
+                    ],
+                    &experts,
+                    &inputs,
+                    false,
+                    false,
+                    true,
+                );
+            });
+            out
+        };
+        let expected = run(false, false, false);
+        for (queue, split, balance) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+            (false, true, true),
+        ] {
+            let actual = run(queue, split, balance);
+            assert!(expected
+                .as_flattened()
+                .iter()
+                .zip(actual.as_flattened())
+                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+        }
     }
 }
 
@@ -3199,6 +3230,7 @@ fn profile_six_queue() {
         std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
     );
     let idx = Index::scan(&mut r).unwrap();
+    let balance = std::env::var("QROX_PROFILE_SIX_BALANCE").as_deref() == Ok("1");
     let split = std::env::var("QROX_PROFILE_SIX_SPLIT").as_deref() == Ok("1");
     let quarters = std::env::var("QROX_PROFILE_QUARTERS")
         .ok()
@@ -3229,12 +3261,15 @@ fn profile_six_queue() {
             let mut expected = None;
             for step in 0..4 {
                 let mode = (round + step) % 4;
-                layer.spread_groups = !split && quarters.is_none() && mode == 1;
+                layer.spread_groups = mode == 1 && (balance || (!split && quarters.is_none()));
                 pool.broadcast(|_| {
                     SHARE_Q45.set(true);
                     SHARE_IQ4.set(true);
 
-                    if split {
+                    if balance {
+                        SIX_BALANCE.set(mode == 3);
+                        SIX_QUEUE.set(mode == 2);
+                    } else if split {
                         SIX_SPLIT.set(mode % 2 != 0);
                         GROUP_QUARTERS.set(if mode >= 2 { 2 } else { 0 });
                     } else if quarters.is_some() {
@@ -3278,7 +3313,9 @@ fn profile_six_queue() {
             t.sort_unstable();
             (t[47] + t[48]) / 2
         });
-        let modes = if split {
+        let modes = if balance {
+            "base_spread_queue_balance"
+        } else if split {
             "base_split_quarters_both"
         } else if quarters.is_some() {
             "base_halves_four_two"

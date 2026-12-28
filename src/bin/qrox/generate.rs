@@ -569,6 +569,7 @@ pub fn run(
     let iq8_flags = flags("QROX_IQ4_8", "0")?;
     let expert8 = flags("QROX_EXPERT8", "0")?;
     let six_splits = flags("QROX_SIX_SPLIT", "0")?;
+    let six_balances = flags("QROX_SIX_BALANCE", "0")?;
     let six_queues = flags("QROX_SIX_QUEUE", "0")?;
     let queues = flags("QROX_EXPERT_QUEUE", "0")?;
     let spreads = flags("QROX_EXPERT_SPREAD", "0")?;
@@ -841,10 +842,11 @@ pub fn run(
         println!("expert_split={split}");
         let wide_q45 = wide_q45_flags[round % wide_q45_flags.len()];
         let six_split = six_splits[round % six_splits.len()];
+        let six_balance = six_balances[round % six_balances.len()];
         let six_queue = six_queues[round % six_queues.len()];
         let queue = queues[round % queues.len()];
         let spread_groups = spreads[round % spreads.len()];
-        println!("expert_spread={spread_groups} expert_queue={queue} six_queue={six_queue}");
+        println!("expert_spread={spread_groups} expert_queue={queue} six_queue={six_queue} six_balance={six_balance}");
         let chunk_groups = chunks[round % chunks.len()];
         println!("wide_q45={wide_q45} expert_chunks={chunk_groups}");
         let pair = router_pairs[round % router_pairs.len()];
@@ -1034,6 +1036,7 @@ pub fn run(
             crate::moe::ROW_CACHE.set(panels);
             crate::moe::SHARED_TAIL.set(shared_tail);
             crate::moe::SIX_SPLIT.set(six_split);
+            crate::moe::SIX_BALANCE.set(six_balance);
             crate::moe::SIX_QUEUE.set(six_queue);
             crate::moe::EXPERT_QUEUE.set(queue);
             crate::moe::EXPERT8.set(eight);
