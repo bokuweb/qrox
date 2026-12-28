@@ -59,4 +59,6 @@ mode=0 が圧縮版、mode=1 が展開済み版、mode=2 が符号補正版。�
 |127|14.362|188.693|111.287|132.048|
 |255|16.775|142.784|113.020|132.239|
 
-[別の Xeon 6975P-C の実行](https://github.com/bokuweb/qrox/actions/runs/52203056054) でも Rust 24.36〜24.37 µs、Blood 圧縮版 196.48〜198.16 µs。Rust は target-cpu=native、Blood は 0.0.25 の release 設定。両者で生成された命令列の同等性は未確認。現状の x86_64 向けには Rust の Q6_K を維持する。いずれも c7a.8xlarge の生成速度は測っていない。
+[別の Xeon 6975P-C の実行](https://github.com/bokuweb/qrox/actions/runs/52203056054) でも Rust 24.36〜24.37 µs、Blood 圧縮版 196.48〜198.16 µs。Rust は target-cpu=native、Blood は 0.0.25 の release 設定。現状の x86_64 向けには Rust の Q6_K を維持する。いずれも c7a.8xlarge の生成速度は測っていない。
+
+[Xeon Platinum 8370C で両方を逆アセンブルした結果](https://github.com/bokuweb/qrox/actions/runs/52203406412)、Rust の `qrox::q6::matvec::<false>` に VNNI の `vpdpbusd` が4命令、`vpdpwssd` が2命令あった。Blood 版の Q6_K 実行ファイル全体でこれらの命令は見つからなかった。これは静的な命令数で、EPYC 上の命令列と速度差への寄与は未確認。

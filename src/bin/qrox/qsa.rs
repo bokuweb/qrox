@@ -1,0 +1,340 @@
+//! Text-only Qwen4 GQA with four-token pool selection. Positions are consecutive.
+use super::{
+    gguf::{Index, Matrix},
+    linear::{multiply, Attention},
+};
+use std::io::{self, Read, Seek};
+
+const POOLS: usize = 512;
+pub struct Layer {
+    q: Matrix,
+    k: Matrix,
+    v: Matrix,
+    out: Matrix,
+    qnorm: Vec<f32>,
+    knorm: Vec<f32>,
+    iq: Vec<f32>,
+    ik: Vec<f32>,
+    iqnorm: Vec<f32>,
+    iknorm: Vec<f32>,
+}
+
+#[derive(Default)]
+pub struct Cache {
+    untiled: bool,
+    keys: Vec<[f32; 512]>,
+    values: Vec<[f32; 512]>,
+    pooled: Vec<[f32; 128]>,
+    pending: Vec<[f32; 128]>,
+}
+
+// Accumulate independent SIMD lanes, then reduce once.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len() % 8, 0);
+    let mut s = [0f32; 8];
+    for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        for j in 0..8 {
+            s[j] += x[j] * y[j]
+        }
+    }
+    s.iter().sum()
+}
+fn project<const D: usize>(w: &[f32], x: &[f32; 2048]) -> [f32; D] {
+    assert_eq!(w.len(), D * 2048);
+    std::array::from_fn(|i| dot(&w[i * 2048..][..2048], x))
+}
+fn norm_rope(head: &mut [f32], scale: &[f32], pos: usize) {
+    assert_eq!(head.len(), scale.len());
+    let mean = head.iter().map(|v| (*v * *v) as f64).sum::<f64>() / head.len() as f64;
+    let inv = (mean as f32 + 1e-6).sqrt().recip();
+    for (v, g) in head.iter_mut().zip(scale) {
+        *v = *v * inv * g
+    }
+    // Text uses the same position for all three mRoPE sections.
+    let mut theta = pos as f32;
+    let step = 10_000_000f32.powf(-2. / 64.);
+    for i in 0..32 {
+        let (s, c) = theta.sin_cos();
+        let (a, b) = (head[i], head[i + 32]);
+        head[i] = a * c - b * s;
+        head[i + 32] = a * s + b * c;
+        theta *= step;
+    }
+}
+
+fn selected(pooled: &[[f32; 128]], query: &[f32; 512], tokens: usize) -> Vec<usize> {
+    assert_eq!(pooled.len(), tokens / 4);
+    if pooled.len() <= POOLS {
+        return (0..tokens).collect();
+    }
+    let mut scores: Vec<_> = pooled
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let score = query
+                .chunks_exact(128)
+                .map(|q| dot(q, k).max(0.))
+                .sum::<f32>();
+            (score, i)
+        })
+        .collect();
+    scores.select_nth_unstable_by(POOLS, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    scores.truncate(POOLS);
+    scores.sort_unstable_by_key(|x| x.1);
+    scores
+        .into_iter()
+        .flat_map(|(_, i)| 4 * i..4 * i + 4)
+        .chain(pooled.len() * 4..tokens)
+        .collect()
+}
+impl Layer {
+    fn attend(
+        &self,
+        cache: &mut Cache,
+        x: &[f32; 2048],
+        mut q: [f32; 8192],
+        mut k: [f32; 512],
+        v: [f32; 512],
+    ) -> [f32; 4096] {
+        let pos = cache.keys.len();
+        cache.pending.push(project(&self.ik, x));
+        if cache.pending.len() == 4 {
+            let mut pool =
+                std::array::from_fn(|j| cache.pending.iter().map(|a| a[j]).sum::<f32>() * 0.25);
+            norm_rope(&mut pool, &self.iknorm, pos - 3);
+            cache.pooled.push(pool);
+            cache.pending.clear();
+        }
+        let mut iq = [0.; 512];
+        if cache.pooled.len() > POOLS {
+            iq = project(&self.iq, x);
+            for h in iq.chunks_exact_mut(128) {
+                norm_rope(h, &self.iqnorm, pos)
+            }
+        }
+        let rows = selected(&cache.pooled, &iq, pos + 1);
+        for h in k.chunks_exact_mut(256) {
+            norm_rope(h, &self.knorm, pos)
+        }
+        cache.keys.push(k);
+        cache.values.push(v);
+        let mut y = [0.; 4096];
+        let n = rows.len();
+        let tile_size = if cache.untiled { n } else { 32 };
+        let mut scores = vec![0.; n * 8];
+        for group in 0..2 {
+            let off = group * 256;
+            let heads = &mut q[group * 4096..][..4096];
+            for head in heads.chunks_exact_mut(512) {
+                norm_rope(&mut head[..256], &self.qnorm, pos);
+            }
+            // Reuse each KV tile across all eight heads before moving on.
+            for (tile, ids) in rows.chunks(tile_size).enumerate() {
+                for (head, score) in heads.chunks_exact(512).zip(scores.chunks_exact_mut(n)) {
+                    for (s, &i) in score[tile * tile_size..].iter_mut().zip(ids) {
+                        *s = dot(&head[..256], &cache.keys[i][off..off + 256]) / 16.;
+                    }
+                }
+            }
+            for score in scores.chunks_exact_mut(n) {
+                let max = score.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.;
+                for s in &mut *score {
+                    *s = (*s - max).exp();
+                    sum += *s;
+                }
+                for s in score {
+                    *s /= sum;
+                }
+            }
+            let output = &mut y[group * 2048..][..2048];
+            for (tile, ids) in rows.chunks(tile_size).enumerate() {
+                for (dst, score) in output.chunks_exact_mut(256).zip(scores.chunks_exact(n)) {
+                    for (&i, &weight) in ids.iter().zip(&score[tile * tile_size..]) {
+                        let value = &cache.values[i][off..off + 256];
+                        for j in 0..256 {
+                            dst[j] += value[j] * weight;
+                        }
+                    }
+                }
+            }
+            for (dst, head) in output.chunks_exact_mut(256).zip(heads.chunks_exact(512)) {
+                for j in 0..256 {
+                    dst[j] *= (1. + (-head[256 + j]).exp()).recip();
+                }
+            }
+        }
+        y
+    }
+    fn run<const N: usize>(
+        &self,
+        caches: &mut [Cache; N],
+        xs: &[[f32; 2048]; N],
+    ) -> [[f32; 2048]; N] {
+        let q = multiply::<N>(&self.q, xs.as_flattened());
+        let k = multiply::<N>(&self.k, xs.as_flattened());
+        let v = multiply::<N>(&self.v, xs.as_flattened());
+        let mut gated = Vec::with_capacity(N * 4096);
+        for i in 0..N {
+            gated.extend(self.attend(
+                &mut caches[i],
+                &xs[i],
+                std::array::from_fn(|j| q[j][i]),
+                std::array::from_fn(|j| k[j][i]),
+                std::array::from_fn(|j| v[j][i]),
+            ));
+        }
+        let y = multiply::<N>(&self.out, &gated);
+        std::array::from_fn(|i| std::array::from_fn(|j| y[j][i]))
+    }
+}
+
+impl Attention for Layer {
+    type Cache = Cache;
+    fn load(idx: &Index, r: &mut (impl Read + Seek), layer: u32) -> io::Result<Self> {
+        if layer >= 40 || layer % 4 != 3 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let name = |s: &str| format!("blk.{layer}.{s}.weight");
+        let mut matrix = |s, width, rows| -> io::Result<Matrix> {
+            let m = idx.q8(r, &name(s))?;
+            if (m.width, m.rows) != (width, rows) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(m)
+        };
+        let q = matrix("attn_q", 2048, 8192)?;
+        let k = matrix("attn_k", 2048, 512)?;
+        let v = matrix("attn_v", 2048, 512)?;
+        let out = matrix("attn_output", 4096, 2048)?;
+        let mut norm = |s, len| -> io::Result<Vec<f32>> {
+            let (_, data) = idx.load(r, &name(s), None, [len, 1, 1, 1])?;
+            Ok(data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect())
+        };
+        Ok(Self {
+            q,
+            k,
+            v,
+            out,
+            qnorm: norm("attn_q_norm", 256)?,
+            knorm: norm("attn_k_norm", 256)?,
+            iqnorm: norm("indexer.q_norm", 128)?,
+            iknorm: norm("indexer.k_norm", 128)?,
+            iq: idx.bf16(r, &name("indexer.q_proj"), 512)?,
+            ik: idx.bf16(r, &name("indexer.k_proj"), 128)?,
+        })
+    }
+    fn step(&self, c: &mut Cache, x: &[f32; 2048]) -> [f32; 2048] {
+        self.run(std::array::from_mut(c), std::array::from_ref(x))[0]
+    }
+    fn step6(&self, c: &mut [Cache; 6], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
+        self.run(c, x)
+    }
+}
+
+pub fn long(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<()> {
+    let model = Layer::load(idx, r, layer)?;
+    let mut caches = [
+        Cache {
+            untiled: true,
+            ..Default::default()
+        },
+        Cache::default(),
+    ];
+    let mut times: [Vec<_>; 2] = Default::default();
+    for t in 0..4127 {
+        let x = super::gdn::sample(t);
+        let mut out = [[0.; 2048]; 2];
+        for i in [t % 2, 1 - t % 2] {
+            let start = std::time::Instant::now();
+            out[i] = model.step(&mut caches[i], &x);
+            times[i].push(start.elapsed());
+        }
+        assert!(
+            out[0] == out[1] && out[0].iter().all(|v| v.is_finite()),
+            "QSA mismatch at {t}"
+        );
+        let c = &caches[1];
+        assert_eq!(c.pooled.len(), (t + 1) / 4);
+        assert_eq!(c.pending.len(), (t + 1) % 4);
+        if matches!(t + 1, 956 | 2051 | 2072 | 4127) {
+            let [base, tiled] = times.each_mut().map(|v| {
+                let batch = &mut v[t - 20..=t];
+                batch.sort_unstable();
+                batch[10].as_secs_f64() * 1e6
+            });
+            println!(
+                "layer={layer} tokens={} pools={} kept={} untiled_us={base:.2} tiled_us={tiled:.2} speedup={:.3}",
+                t + 1, c.pooled.len(), c.pooled.len().min(POOLS) * 4 + c.pending.len(),base/tiled
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn selection_boundary_and_tail() {
+    let mut pools = vec![[0.; 128]; POOLS + 1];
+    let q = [1.; 512];
+    for (i, k) in pools.iter_mut().enumerate() {
+        k[0] = i as f32
+    }
+    assert_eq!(
+        selected(&pools[..POOLS], &q, 2051),
+        (0..2051).collect::<Vec<_>>()
+    );
+    assert_eq!(selected(&pools, &q, 2052), (4..2052).collect::<Vec<_>>());
+    assert_eq!(selected(&pools, &q, 2055), (4..2055).collect::<Vec<_>>());
+    pools[0][0] = 999.;
+    let ids = selected(&pools, &q, 2055);
+    assert_eq!(&ids[..5], &[0, 1, 2, 3, 8]);
+    assert_eq!(ids.len(), 2051);
+}
+
+#[test]
+fn zero_queries_average_values_per_group_before_gating() {
+    let empty = || Matrix {
+        width: 0,
+        rows: 0,
+        blocks: vec![],
+    };
+    let layer = Layer {
+        q: empty(),
+        k: empty(),
+        v: empty(),
+        out: empty(),
+        qnorm: vec![1.; 256],
+        knorm: vec![1.; 256],
+        iq: vec![],
+        ik: vec![0.; 128 * 2048],
+        iqnorm: vec![1.; 128],
+        iknorm: vec![1.; 128],
+    };
+    let mut cache = Cache::default();
+    let mut value = [4.; 512];
+    value[256..].fill(-2.);
+    for count in 1..=2 {
+        let y = layer.attend(&mut cache, &[0.; 2048], [0.; 8192], [0.; 512], value);
+        assert!(y[..2048].iter().all(|&v| v == 2. / count as f32));
+        assert!(y[2048..].iter().all(|&v| v == -1. / count as f32));
+        value.fill(0.);
+    }
+}
+
+#[test]
+fn text_rope_rotates_only_first_64_after_rms() {
+    let mut head = [1.; 128];
+    norm_rope(&mut head, &[2.; 128], 1);
+    let a = 2. / (1f32 + 1e-6).sqrt();
+    let (s, c) = 1f32.sin_cos();
+    assert!((head[0] - a * (c - s)).abs() < 1e-6);
+    assert!((head[32] - a * (c + s)).abs() < 1e-6);
+    assert!(head[64..].iter().all(|&v| (v - a).abs() < 1e-6));
+}

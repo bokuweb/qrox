@@ -25,7 +25,7 @@ fn sigmoid(x: f32) -> f32 {
     (1. + (-x).exp()).recip()
 }
 
-fn multiply<const N: usize>(matrix: &Matrix, x: &[f32]) -> Vec<[f32; N]> {
+pub(super) fn multiply<const N: usize>(matrix: &Matrix, x: &[f32]) -> Vec<[f32; N]> {
     assert!(N == 1 || N == 6);
     assert_eq!(x.len(), N * matrix.width);
     let blocks = x.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
@@ -101,31 +101,52 @@ impl Branch {
         }
     }
 }
-pub struct Linear {
+pub trait Attention: Sized {
+    type Cache: Default;
+    fn load(idx: &Index, r: &mut (impl Read + Seek), layer: u32) -> io::Result<Self>;
+    fn step(&self, cache: &mut Self::Cache, x: &[f32; 2048]) -> [f32; 2048];
+    fn step6(&self, caches: &mut [Self::Cache; 6], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6];
+}
+impl Attention for gdn::Layer {
+    type Cache = gdn::Cache;
+    fn load(idx: &Index, r: &mut (impl Read + Seek), layer: u32) -> io::Result<Self> {
+        if layer % 4 == 3 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Self::load(idx, r, layer)
+    }
+    fn step(&self, c: &mut Self::Cache, x: &[f32; 2048]) -> [f32; 2048] {
+        self.step(c, x)
+    }
+    fn step6(&self, c: &mut [Self::Cache; 6], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
+        self.step6(c, x)
+    }
+}
+pub struct Linear<A: Attention> {
     attn_mix: Mix,
-    attn: gdn::Layer,
+    attn: A,
     ffn_mix: Mix,
     ffn: moe::Layer,
 }
-impl Linear {
+impl<A: Attention> Linear<A> {
     pub fn load(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<Self> {
-        if layer >= 40 || layer % 4 == 3 {
+        if layer >= 40 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(Self {
             attn_mix: Mix::load(r, idx, layer, "attn")?,
-            attn: gdn::Layer::load(idx, r, layer)?,
+            attn: A::load(idx, r, layer)?,
             ffn_mix: Mix::load(r, idx, layer, "ffn")?,
             ffn: moe::Layer::load(r, idx, layer)?,
         })
     }
-    pub fn step(&self, cache: &mut gdn::Cache, res: &mut Residual) {
+    pub fn step(&self, cache: &mut A::Cache, res: &mut Residual) {
         let [a] = self.attn_mix.mix(std::array::from_ref(res));
         a.combine(res, &self.attn.step(cache, &a.input));
         let [f] = self.ffn_mix.mix(std::array::from_ref(res));
         f.combine(res, &self.ffn.step(&f.input));
     }
-    pub fn step6(&self, caches: &mut [gdn::Cache; 6], res: &mut [Residual; 6]) {
+    pub fn step6(&self, caches: &mut [A::Cache; 6], res: &mut [Residual; 6]) {
         let a = self.attn_mix.mix(res);
         let y = self
             .attn
@@ -139,24 +160,59 @@ impl Linear {
         }
     }
 }
-pub fn profile(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<()> {
+pub fn profile<A: Attention>(
+    r: &mut (impl Read + Seek),
+    idx: &Index,
+    layer: u32,
+) -> io::Result<()> {
+    profile_inputs::<A>(r, idx, layer, &mut samples())
+}
+
+fn samples() -> Vec<Vec<Residual>> {
+    (0..19)
+        .map(|t| {
+            let mut x = vec![[[0.; 2048]; 4]; 6];
+            for (k, row) in x.as_flattened_mut().iter_mut().enumerate() {
+                *row = gdn::sample(24 * t + k);
+            }
+            x
+        })
+        .collect()
+}
+
+// Feed all positions through each layer in turn, keeping a single layer resident.
+// This measures the core block stack only. PLE is bypassed.
+pub fn stack(r: &mut (impl Read + Seek), idx: &Index) -> io::Result<()> {
+    let mut xs = samples();
+    for layer in 0..40 {
+        if layer % 4 == 3 {
+            profile_inputs::<super::qsa::Layer>(r, idx, layer, &mut xs)?
+        } else {
+            profile_inputs::<gdn::Layer>(r, idx, layer, &mut xs)?
+        }
+    }
+    Ok(())
+}
+
+fn profile_inputs<A: Attention>(
+    r: &mut (impl Read + Seek),
+    idx: &Index,
+    layer: u32,
+    xs: &mut [Vec<Residual>],
+) -> io::Result<()> {
     let start = Instant::now();
-    let model = Linear::load(r, idx, layer)?;
+    let model = Linear::<A>::load(r, idx, layer)?;
     let load = start.elapsed();
-    let mut seq: [gdn::Cache; 6] = Default::default();
-    let mut batch: [gdn::Cache; 6] = Default::default();
+    let mut seq: [A::Cache; 6] = Default::default();
+    let mut batch: [A::Cache; 6] = Default::default();
     let mut times: [Vec<_>; 2] = Default::default();
     let mut last = 0.;
-    for t in 0..19 {
-        let mut x = vec![[[0.; 2048]; 4]; 6];
-        for (k, row) in x.as_flattened_mut().iter_mut().enumerate() {
-            *row = gdn::sample(24 * t + k)
-        }
+    for (t, x) in xs.iter_mut().enumerate() {
         let mut y = x.clone();
         for i in [t % 2, 1 - t % 2] {
             let start = Instant::now();
             if i == 0 {
-                for (cache, res) in seq.iter_mut().zip(&mut x) {
+                for (cache, res) in seq.iter_mut().zip(x.iter_mut()) {
                     model.step(cache, res)
                 }
             } else {
@@ -166,7 +222,7 @@ pub fn profile(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Resul
                 times[i].push(start.elapsed())
             }
         }
-        assert!(x == y, "residual mismatch layer={layer} step={t}");
+        assert!(*x == y, "residual mismatch layer={layer} step={t}");
         last = x
             .as_flattened()
             .as_flattened()

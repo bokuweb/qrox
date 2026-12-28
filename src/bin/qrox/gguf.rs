@@ -151,6 +151,7 @@ impl Index {
         }
         let (group, size) = match t.kind {
             0 => (1, 4),
+            30 => (1, 2),
             8 => (32, 34),
             12 => (256, 144),
             13 => (256, 176),
@@ -181,6 +182,25 @@ impl Index {
         ))
     }
 
+    pub fn bf16(
+        &self,
+        r: &mut (impl Read + Seek),
+        name: &str,
+        rows: usize,
+    ) -> io::Result<Vec<f32>> {
+        let (width, height, len) = self.region(r, name, None, 30)?;
+        if (width, height) != (2048, rows) {
+            return Err(invalid());
+        }
+        let mut bytes = vec![0; len];
+        r.read_exact(&mut bytes)?;
+        Ok(bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|v| f32::from_bits((u16::from_le_bytes(*v) as u32) << 16))
+            .collect())
+    }
     pub fn load(
         &self,
         r: &mut (impl Read + Seek),

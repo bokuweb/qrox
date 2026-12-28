@@ -3,6 +3,7 @@ mod gdn;
 mod gguf;
 mod linear;
 mod moe;
+mod qsa;
 mod shared;
 use qrox::q8::{matvec, Block};
 use std::{fs::File, hint::black_box, io::BufReader, time::Instant};
@@ -12,24 +13,36 @@ fn main() -> std::io::Result<()> {
     let (Some(file), Some(name), expert, None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
-        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn | --gdn | --gdn6 | --linear6) (LAYER | all)");
+        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn | --gdn | --gdn6 | --linear6 | --qsa6 | --block6 | --qsa-long) (LAYER | all) or qrox SHARD.gguf --stack6");
         std::process::exit(2);
     };
+    if name == "--stack6" && expert.is_none() {
+        let mut r = BufReader::new(File::open(file)?);
+        let idx = gguf::Index::scan(&mut r)?;
+        return linear::stack(&mut r, &idx);
+    }
     if matches!(
         name.as_str(),
-        "--gdn" | "--gdn6" | "--linear6" | "--ffn" | "--moe"
+        "--gdn" | "--gdn6" | "--linear6" | "--qsa6" | "--qsa-long" | "--block6" | "--ffn" | "--moe"
     ) {
         let mut r = BufReader::new(File::open(file)?);
         let idx = gguf::Index::scan(&mut r)?;
         let mut run = |layer| match name.as_str() {
-            "--linear6" => linear::profile(&mut r, &idx, layer),
+            "--qsa-long" => qsa::long(&mut r, &idx, layer),
+            "--qsa6" => linear::profile::<qsa::Layer>(&mut r, &idx, layer),
+            "--block6" if layer % 4 == 3 => linear::profile::<qsa::Layer>(&mut r, &idx, layer),
+            "--block6" | "--linear6" => linear::profile::<gdn::Layer>(&mut r, &idx, layer),
             "--gdn6" => gdn::profile6(&mut r, &idx, layer),
             "--gdn" => gdn::profile(&mut r, &idx, layer),
             _ => moe::profile(&mut r, &idx, layer, name == "--ffn").map(|_| ()),
         };
         if expert.as_deref() == Some("all") {
             for layer in 0..40 {
-                if layer % 4 != 3 || matches!(name.as_str(), "--ffn" | "--moe") {
+                if match name.as_str() {
+                    "--ffn" | "--moe" | "--block6" => true,
+                    "--qsa6" | "--qsa-long" => layer % 4 == 3,
+                    _ => layer % 4 != 3,
+                } {
                     run(layer)?;
                 }
             }
