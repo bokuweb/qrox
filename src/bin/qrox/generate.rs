@@ -3007,7 +3007,6 @@ impl Model {
         let mut extra_drafted = 0;
         let mut attempts = 0;
         let mut accepted = 0;
-        let mut draft = execution.learned.then(|| dflash::State::new(prompt));
         let mut rate = DraftRate {
             early: execution.early_rate,
             ..Default::default()
@@ -3020,6 +3019,9 @@ impl Model {
         let mut recovery = [CopyRecovery::Ready; N];
         let mut cooldown = 0;
         let mut resume = prompt + if guard { 3 } else { 0 };
+        // No learned query can run before resume. Exclude positions
+        // already outside its window instead of shifting the full buffer.
+        let mut draft = execution.learned.then(|| dflash::State::new(resume));
         let mut window = DraftWindow::new(N == 1 && execution.draft36, execution.retry);
         let mut replayed = 0;
         let mut drained = 0;

@@ -201,14 +201,35 @@ fn norm(x: &mut [f32], w: &[f32]) {
         *v *= scale * a
     }
 }
-fn rotate(x: &mut [f32], w: &[f32], pos: usize) {
+// Q and K use the same absolute positions in every draft layer.
+struct Rotation {
+    sin: [f32; 64],
+    cos: [f32; 64],
+}
+fn rotations(pos: usize) -> [Rotation; B] {
+    static FREQ: std::sync::LazyLock<[f64; 64]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|j| 1e7f64.powf(-(j as f64) / 64.)));
+    let freq = &*FREQ;
+    std::array::from_fn(|i| {
+        let mut r = Rotation {
+            sin: [0.; 64],
+            cos: [0.; 64],
+        };
+        for (j, &f) in freq.iter().enumerate() {
+            let (sn, cs) = ((pos + i) as f64 * f).sin_cos();
+            r.sin[j] = sn as f32;
+            r.cos[j] = cs as f32;
+        }
+        r
+    })
+}
+fn rotate(x: &mut [f32], w: &[f32], r: &Rotation) {
     for head in x.chunks_exact_mut(128) {
         norm(head, w);
         for j in 0..64 {
-            let (sn, cs) = (pos as f64 * 1e7f64.powf(-(j as f64) / 64.)).sin_cos();
             let (a, b) = (head[j], head[j + 64]);
-            head[j] = a * cs as f32 - b * sn as f32;
-            head[j + 64] = b * cs as f32 + a * sn as f32;
+            head[j] = a * r.cos[j] - b * r.sin[j];
+            head[j + 64] = b * r.cos[j] + a * r.sin[j];
         }
     }
 }
@@ -379,19 +400,19 @@ fn packed_input(x: &[f32]) -> Vec<qrox::q8::Block> {
     x.as_chunks::<32>().0.iter().map(quant).collect()
 }
 impl Layer {
-    fn kv(&self, x: &[qrox::q8::Block], pos: usize) -> Vec<Pair> {
+    fn kv(&self, x: &[qrox::q8::Block], rope: &[Rotation; B]) -> Vec<Pair> {
         let mut out = vec![[0.; B]; 2 * KV];
         // Separate projections stay below the row-splitting threshold.
         assert!(matvec6(&self.k.blocks, x, &mut out[..KV]));
         assert!(matvec6(&self.v.blocks, x, &mut out[KV..]));
-        self.pairs(&out, pos)
+        self.pairs(&out, rope)
     }
-    fn pairs(&self, out: &[[f32; B]], pos: usize) -> Vec<Pair> {
+    fn pairs(&self, out: &[[f32; B]], rope: &[Rotation; B]) -> Vec<Pair> {
         let (k, v) = out.split_at(KV);
         (0..B)
             .map(|i| {
                 let mut key = std::array::from_fn(|j| k[j][i]);
-                rotate(&mut key, &self.kn, pos + i);
+                rotate(&mut key, &self.kn, &rope[i]);
                 (key, std::array::from_fn(|j| v[j][i]))
             })
             .collect()
@@ -436,7 +457,7 @@ impl Layer {
         &self,
         r: &mut [f32],
         history: &[Pair],
-        pos: usize,
+        rope: &[Rotation; B],
         attend: impl Fn(&[f32], &[Pair], &[Pair]) -> Vec<f32>,
     ) {
         let (x, p) = self.a.pre(r);
@@ -449,13 +470,13 @@ impl Layer {
                         .flat_map(|t| q.iter().map(move |v| v[t]))
                         .collect::<Vec<_>>()
                 },
-                || self.kv(&input, pos),
+                || self.kv(&input, rope),
             )
         } else {
-            (mm(&self.q, &x), self.kv(&packed_input(&x), pos))
+            (mm(&self.q, &x), self.kv(&packed_input(&x), rope))
         };
         for (i, row) in q.chunks_exact_mut(H).enumerate() {
-            rotate(row, &self.qn, pos + i)
+            rotate(row, &self.qn, &rope[i])
         }
 
         let a = attend(&q, history, &block);
@@ -498,11 +519,11 @@ pub(super) struct State {
     pauses: usize,
 }
 impl State {
-    pub fn new(prompt: usize) -> Self {
+    pub fn new(first_query: usize) -> Self {
         // The first query can only attend W-1 previous positions.
         // Allow a wide lookup and alignment padding before the first
         // projection, without doubling a nearly full context buffer.
-        let visible = prompt.min(W - 1);
+        let visible = first_query.min(W - 1);
         let capacity = if visible >= 256 {
             (visible + 36).next_multiple_of(B) * T
         } else {
@@ -510,7 +531,7 @@ impl State {
         };
         Self {
             pending: Vec::with_capacity(capacity),
-            base: prompt - visible,
+            base: first_query - visible,
             ..Self::default()
         }
     }
@@ -584,7 +605,8 @@ impl State {
                     .map(|(i, group)| {
                         let x = project(group);
                         let pos = self.base + offset + i * B;
-                        std::array::from_fn(|j| w.layers[j].kv(&x, pos))
+                        let rope = rotations(pos);
+                        std::array::from_fn(|j| w.layers[j].kv(&x, &rope))
                     })
                     .collect();
                 for (i, pairs) in groups.into_iter().enumerate() {
@@ -597,8 +619,9 @@ impl State {
         } else {
             for (i, group) in self.pending.chunks_exact(B * T).enumerate() {
                 let x = project(group);
+                let rope = rotations(self.base + i * B);
                 for (l, cache) in w.layers.iter().zip(&mut self.kv) {
-                    let pairs = l.kv(&x, self.base + i * B);
+                    let pairs = l.kv(&x, &rope);
                     append_history(cache, &pairs[..B.min(n - i * B)]);
                 }
             }
@@ -633,8 +656,9 @@ impl State {
         for _ in 1..B {
             x.extend_from_slice(&mask)
         }
+        let rope = rotations(pos);
         for (layer, history) in w.layers.iter().zip(&self.kv) {
-            layer.forward::<true>(&mut x, history, pos, attention)
+            layer.forward::<true>(&mut x, history, &rope, attention)
         }
         for row in x.chunks_exact_mut(H) {
             norm(row, &w.norm)
@@ -881,6 +905,7 @@ mod tests {
             for i in 0..100 {
                 let mode = [0, 1, 1, 0][i % 4];
                 let start = Instant::now();
+                let rope = rotations(956);
                 let out: Vec<_> = if mode == 0 {
                     w.layers
                         .iter()
@@ -888,12 +913,12 @@ mod tests {
                             let mut out = vec![[0.; B]; 2 * KV];
                             multiply_into(&l.k.blocks, &x, &mut out[..KV]);
                             multiply_into(&l.v.blocks, &x, &mut out[KV..]);
-                            l.pairs(&out, 956)
+                            l.pairs(&out, &rope)
                         })
                         .collect()
                 } else {
                     let packed = packed_input(&x);
-                    w.layers.iter().map(|l| l.kv(&packed, 956)).collect()
+                    w.layers.iter().map(|l| l.kv(&packed, &rope)).collect()
                 };
                 times[mode].push(start.elapsed().as_secs_f64() * 1e6);
                 assert!(&out == reference.get_or_insert_with(|| out.clone()));
@@ -1036,23 +1061,24 @@ mod tests {
                     let mode = [0, 1, 1, 0][step % 4];
                     let mut x: Vec<_> = (0..B * H).map(val).collect();
                     let start = Instant::now();
+                    let rope = rotations(pos);
                     for l in &w.layers {
                         if keys {
                             l.forward::<true>(
                                 &mut x,
                                 &history,
-                                pos,
+                                &rope,
                                 [grouped_keys::<1>, attention_grouped][mode],
                             );
                         } else if paired && mode == 1 {
-                            l.forward::<true>(&mut x, &history, pos, attention)
+                            l.forward::<true>(&mut x, &history, &rope, attention)
                         } else if paired {
-                            l.forward::<false>(&mut x, &history, pos, attention)
+                            l.forward::<false>(&mut x, &history, &rope, attention)
                         } else {
                             l.forward::<false>(
                                 &mut x,
                                 &history,
-                                pos,
+                                &rope,
                                 [attention_per_head, attention_grouped][mode],
                             )
                         }
@@ -1261,6 +1287,26 @@ mod tests {
         assert!(state.pending[(W - 1) * T..].iter().all(|&v| v == 0.));
     }
     #[test]
+    fn rate_warmup_excludes_only_invisible_prompt_positions() {
+        let prompt = 4127;
+        let mut state = State::new(prompt + 3);
+        let base = prompt + 3 - (W - 1);
+        let rows: Vec<_> = (0..B)
+            .map(|i| Branch {
+                input: [i as f32; H],
+                inject: [0.; 4],
+            })
+            .collect();
+        for layer in [20, 24, 28, 32, 36] {
+            state.capture(layer, &rows, base - 3);
+        }
+        assert_eq!(state.base, base);
+        assert_eq!(state.pending.len(), 3 * T);
+        for (i, row) in state.pending.chunks_exact(T).enumerate() {
+            assert!(row.iter().all(|&v| v == (i + 3) as f32));
+        }
+    }
+    #[test]
     fn long_prompt_storage_is_released_after_projection() {
         for prompt in [956, 4127] {
             let mut state = State::new(prompt);
@@ -1287,6 +1333,7 @@ mod tests {
     fn profile_capture_storage() {
         let prompt: usize = std::env::var("PROFILE_PROMPT").unwrap().parse().unwrap();
         let old = std::env::var_os("PROFILE_RETAIN").is_some();
+        let guard = std::env::var_os("PROFILE_GUARD").is_some();
         let rows: Vec<_> = (0..B)
             .map(|_| Branch {
                 input: [2.; H],
@@ -1302,7 +1349,7 @@ mod tests {
                     ..Default::default()
                 }
             } else {
-                State::new(prompt)
+                State::new(prompt + if guard { 3 } else { 0 })
             };
             for l in [20, 24, 28, 32, 36] {
                 for pos in (0..prompt + 3).step_by(B) {
@@ -1321,7 +1368,7 @@ mod tests {
             if times.len() == 7 {
                 times.sort_by(f64::total_cmp);
                 println!(
-                    "prompt={prompt} retain={old} capacity={} after={} median_ms={:.2}",
+                    "prompt={prompt} retain={old} guard={guard} capacity={} after={} median_ms={:.2}",
                     cap * 4,
                     state.pending.capacity() * 4,
                     times[3]
@@ -1382,11 +1429,36 @@ mod tests {
         assert_eq!(c.apply(&x, &p, 1)[0], -3.);
     }
     #[test]
+    fn shared_rotations_match_per_head_bits() {
+        fn reference(x: &mut [f32], w: &[f32], pos: usize) {
+            for head in x.chunks_exact_mut(128) {
+                norm(head, w);
+                for j in 0..64 {
+                    let (sn, cs) = (pos as f64 * 1e7f64.powf(-(j as f64) / 64.)).sin_cos();
+                    let (a, b) = (head[j], head[j + 64]);
+                    head[j] = a * cs as f32 - b * sn as f32;
+                    head[j + 64] = b * cs as f32 + a * sn as f32;
+                }
+            }
+        }
+
+        let weights: [f32; 128] = std::array::from_fn(|i| (i as f32 - 71.) / 63.);
+        for pos in [0, 956, 2047, 4127, 131072] {
+            for (i, r) in rotations(pos).iter().enumerate() {
+                let mut x: [f32; H] = std::array::from_fn(|j| ((j * 17 % 93) as f32 - 46.) / 30.);
+                let mut y = x;
+                reference(&mut x, &weights, pos + i);
+                rotate(&mut y, &weights, r);
+                assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits));
+            }
+        }
+    }
+    #[test]
     fn neox_pairs_split_at_64() {
         let mut x = [0.; 256];
         x[0] = 1.;
         x[128] = 1.;
-        rotate(&mut x, &[1.; 128], 1);
+        rotate(&mut x, &[1.; 128], &rotations(1)[0]);
         assert!((x[64] / x[0] - 1f32.tan()).abs() < 1e-5);
         assert_eq!(x[..128], x[128..]);
     }
