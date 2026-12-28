@@ -333,10 +333,13 @@ fn registers<const N: usize>(
                 pred[r] = _mm512_fmadd_ps(state[r][i], key, pred[r]);
             }
         }
+        // Match reduce's 8/4/2/1 tree without extracting individual lanes.
         let sum = |v| {
-            let mut lanes = [0.; 16];
-            _mm512_storeu_ps(lanes.as_mut_ptr(), v);
-            reduce(lanes)
+            let hi = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v)));
+            let a = _mm256_add_ps(_mm512_castps512_ps256(v), hi);
+            let b = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a));
+            let c = _mm_add_ps(b, _mm_movehl_ps(b, b));
+            _mm_cvtss_f32(_mm_add_ss(c, _mm_shuffle_ps::<0x55>(c, c)))
         };
         let delta: [_; N] = std::array::from_fn(|r| _mm512_set1_ps((val[r] - sum(pred[r])) * beta));
         let mut out = [_mm512_setzero_ps(); N];
