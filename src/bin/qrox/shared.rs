@@ -14,7 +14,91 @@ fn scale_bits(x: f32) -> u16 {
     }
     ((bits - 0x38000000 + 0xfff + ((bits >> 13) & 1)) >> 13) as u16
 }
+thread_local! {
+    pub(crate) static SIMD_QUANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Ignore NaNs like f32::max. Only absolute magnitudes are reduced here;
+// Q8_K resolves the sign of the first peak separately.
+#[inline(always)]
+pub(crate) fn peak<const N: usize>(x: &[f32; N]) -> f32 {
+    let (chunks, tail) = x.as_chunks::<16>();
+    assert!(tail.is_empty());
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let mut v = _mm512_setzero_ps();
+        for a in chunks {
+            v = _mm512_max_ps(_mm512_abs_ps(_mm512_loadu_ps(a.as_ptr())), v);
+        }
+        return _mm512_reduce_max_ps(v);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let mut v = [vdupq_n_f32(0.); 4];
+        for a in chunks {
+            for j in 0..4 {
+                v[j] = vmaxnmq_f32(v[j], vabsq_f32(vld1q_f32(a.as_ptr().add(j * 4))));
+            }
+        }
+        return vmaxnmvq_f32(vmaxnmq_f32(
+            vmaxnmq_f32(v[0], v[1]),
+            vmaxnmq_f32(v[2], v[3]),
+        ));
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "avx512f")
+    )))]
+    chunks.iter().flatten().fold(0f32, |a, v| a.max(v.abs()))
+}
+
 pub fn quant(x: &[f32; 32]) -> Block {
+    if SIMD_QUANT.get() {
+        fast_quant(x)
+    } else {
+        scalar_quant(x)
+    }
+}
+fn fast_quant(x: &[f32; 32]) -> Block {
+    let d = peak(x) / 127.;
+    let inv = if d == 0. { 0. } else { d.recip() };
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    let values = unsafe {
+        use core::arch::x86_64::*;
+        if !inv.is_finite() {
+            return scalar_quant(x);
+        }
+        let mut q = [0i8; 32];
+        for j in [0, 16] {
+            let v = _mm512_mul_ps(_mm512_loadu_ps(x.as_ptr().add(j)), _mm512_set1_ps(inv));
+            // Fraction relative to the truncated magnitude avoids rounding
+            // the float immediately below 0.5 up to 1.0.
+            let a = _mm512_abs_ps(v);
+            let base = _mm512_cvttps_epi32(a);
+            let rem = _mm512_sub_ps(a, _mm512_cvtepi32_ps(base));
+            let up = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(rem, _mm512_set1_ps(0.5));
+            let mag = _mm512_mask_add_epi32(base, up, base, _mm512_set1_epi32(1));
+            let neg = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(v, _mm512_setzero_ps());
+            let signed = _mm512_mask_sub_epi32(mag, neg, _mm512_setzero_si512(), mag);
+            let valid = _mm512_cmp_ps_mask::<_CMP_ORD_Q>(v, v);
+            _mm_storeu_si128(
+                q.as_mut_ptr().add(j).cast(),
+                _mm512_cvtsepi32_epi8(_mm512_maskz_mov_epi32(valid, signed)),
+            );
+        }
+        q
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    let values = x.map(|v| (v * inv).round() as i8);
+    Block {
+        scale: scale_bits(d).to_le_bytes(),
+        values,
+    }
+}
+
+fn scalar_quant(x: &[f32; 32]) -> Block {
     let d = x.iter().fold(0f32, |v, t| v.max(t.abs())) / 127.;
     let inv = if d == 0. { 0. } else { d.recip() };
     Block {

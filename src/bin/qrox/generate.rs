@@ -172,6 +172,7 @@ pub fn run(
         .collect::<io::Result<Vec<_>>>()?;
     let serial_six = flags("QROX_SERIAL_SIX", "0")?;
     let prune_flags = flags("QROX_PRUNE_LAST", "1")?;
+    let simd_quant = flags("QROX_SIMD_QUANT", "0")?;
     let verify36 = flags("QROX_VERIFY36", "0")?;
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
     let wide = flags("QROX_FFN30", "0")?;
@@ -375,7 +376,10 @@ pub fn run(
         let fixed = (fixed4[round % fixed4.len()], fixed5[round % fixed5.len()]);
         println!("fixed_q4={} fixed_q5={}", fixed.0, fixed.1);
         println!("gdn_pair={pair} gdn_reg={reg}");
+        let simd = simd_quant[round % simd_quant.len()];
+        println!("simd_quant={simd}");
         pool.broadcast(|_| {
+            crate::shared::SIMD_QUANT.set(simd);
             crate::moe::FIXED_K.set([fixed.0, fixed.1]);
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);

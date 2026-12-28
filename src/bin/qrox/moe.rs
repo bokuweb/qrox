@@ -11,10 +11,29 @@ use std::{
 };
 
 fn quant(x: &[f32; 256]) -> Input {
-    let max = x
-        .iter()
-        .copied()
-        .fold(0f32, |a, v| if v.abs() > a.abs() { v } else { a });
+    let max = if crate::shared::SIMD_QUANT.get() {
+        let peak = crate::shared::peak(x);
+        if peak == 0. {
+            return Input::new(0., [0; 256]);
+        }
+        // Preserve the first sign in case of equal absolute maxima.
+        let mut v = peak;
+        for a in x.as_chunks::<16>().0 {
+            let mut mask = 0u16;
+            for (j, b) in a.iter().enumerate() {
+                mask |= ((b.abs() == peak) as u16) << j;
+            }
+            if mask != 0 {
+                v = a[mask.trailing_zeros() as usize];
+                break;
+            }
+        }
+        v
+    } else {
+        x.iter()
+            .copied()
+            .fold(0f32, |a, v| if v.abs() > a.abs() { v } else { a })
+    };
     if max == 0. {
         return Input::new(0., [0; 256]);
     }
@@ -1033,5 +1052,101 @@ fn fixed_experts_match_dynamic_rows() {
                 assert_eq!(output[0].map(f32::to_bits), expected[0].map(f32::to_bits));
             });
         }
+    }
+}
+
+#[cfg(test)]
+fn quant_fixture(mut seed: u32) -> [f32; 256] {
+    std::array::from_fn(|_| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as i32 as f32) * 2f32.powi(-22)
+    })
+}
+
+#[test]
+fn simd_quant_matches_reference() {
+    use crate::shared::{quant as q8, SIMD_QUANT};
+    for i in 0..2048 {
+        let mut x = quant_fixture(i);
+        match i {
+            0 => x.fill(0.),
+            1 => x.fill(f32::NAN),
+            2 => x[0] = f32::INFINITY,
+            3 => x.fill(f32::from_bits(1)),
+            4 => {
+                x.fill(127.);
+                x[..6].copy_from_slice(&[
+                    0.5,
+                    -0.5,
+                    0.5f32.next_down(),
+                    -0.5f32.next_down(),
+                    1.5,
+                    -1.5,
+                ]);
+            }
+            5..=260 => {
+                let j = i as usize - 5;
+                x[j] = -1024.;
+                x[255 - j] = 1024.;
+            }
+            _ => {}
+        }
+        let run = |simd| {
+            let old = SIMD_QUANT.replace(simd);
+            let k = quant(&x);
+            let blocks = x.as_chunks::<32>().0.iter().map(q8).collect::<Vec<_>>();
+            SIMD_QUANT.set(old);
+            (k, blocks)
+        };
+        let (a, u) = run(false);
+        let (b, v) = run(true);
+        assert_eq!(a.d.to_bits(), b.d.to_bits());
+        assert_eq!(a.q, b.q);
+        assert_eq!(a.sums, b.sums);
+        for (l, r) in u.iter().zip(v) {
+            assert_eq!(l.scale, r.scale);
+            assert_eq!(l.values, r.values);
+        }
+    }
+}
+
+#[test]
+#[ignore = "synthetic activation quantization throughput"]
+fn profile_simd_quant() {
+    use crate::shared::{quant as q8, SIMD_QUANT};
+    let inputs: Vec<_> = (0..256).map(quant_fixture).collect();
+    for k in [false, true] {
+        let mut samples = [Vec::new(), Vec::new()];
+        for r in 0..22 {
+            for j in 0..2 {
+                let i = (r + j) % 2;
+                let old = SIMD_QUANT.replace(i == 1);
+                let now = Instant::now();
+                for _ in 0..16 {
+                    for x in &inputs {
+                        if k {
+                            black_box(quant(black_box(x)));
+                        } else {
+                            for b in x.as_chunks::<32>().0 {
+                                black_box(q8(black_box(b)));
+                            }
+                        }
+                    }
+                }
+                let ns = now.elapsed().as_nanos();
+                SIMD_QUANT.set(old);
+                if r > 0 {
+                    samples[i].push(ns);
+                }
+            }
+        }
+        let [a, b] = samples.map(|mut s| {
+            s.sort_unstable();
+            s[10] as f64 / 4096.
+        });
+        println!(
+            "quant_k={k} scalar_ns={a:.2} simd_ns={b:.2} ratio={:.3}",
+            a / b
+        );
     }
 }
