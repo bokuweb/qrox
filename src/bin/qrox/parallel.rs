@@ -103,7 +103,7 @@ pub mod vnni {
     // Each 34 KiB panel is read for all groups before advancing to the
     // next 16 vocabulary rows. Columns keep their original order.
     pub fn panel_head<const N: usize>(w: &[q8::Head16], x: &[Block]) -> std::io::Result<[u64; N]> {
-        panel_chunk::<N, 64>(w, x)
+        panel_chunk::<N, 16>(w, x)
     }
     fn panel_chunk<const N: usize, const K: usize>(
         w: &[q8::Head16],
@@ -134,6 +134,28 @@ pub mod vnni {
         })
     }
 
+    pub(crate) fn panel_draft(
+        w: &[q8::Head16],
+        x: &[Block],
+        pages: Option<&[usize]>,
+    ) -> std::io::Result<super::DraftScores> {
+        if x.len() != 6 * 64 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let cols =
+            std::array::from_fn(|i| std::array::from_fn(|j| q8::Single::pack(&x[j * 64 + i])));
+        super::shortlist_rows::<6>(w.len() * 16, pages, |id, rows| {
+            // Both full scans and vocabulary pages start on panel boundaries.
+            if id % 16 != 0 || rows.len() % 16 != 0 {
+                return false;
+            }
+            for (panel, dst) in w[id / 16..].iter().zip(rows.chunks_exact_mut(16)) {
+                panel.score6_chunked::<2, 16>(&cols, dst.try_into().unwrap());
+            }
+            true
+        })
+    }
+
     #[test]
     fn panel_head_matches_raw() {
         let mut seed = 93u32;
@@ -158,6 +180,13 @@ pub mod vnni {
                 .map(q8::Head16::pack)
                 .collect::<Vec<_>>();
             let x = &blocks[33..][..36 * 64];
+            for pages in [None, Some(&[0, 2][..]), Some(&[2][..])] {
+                assert_eq!(
+                    panel_draft(&panels, &x[..384], pages).unwrap(),
+                    super::draft_top16(&blocks, &x[..384], pages).unwrap()
+                );
+            }
+            assert!(panel_draft(&panels, &x[..384], Some(&[3])).is_err());
             let expected = x
                 .chunks_exact(6 * 64)
                 .flat_map(|input| greedy::<6>(&blocks, input).unwrap())
@@ -197,11 +226,11 @@ pub mod vnni {
                     let mode = (rep + j) % 4;
                     let start = Instant::now();
                     ids[mode] = if mode == 3 {
-                        panel_chunk::<N, 16>(panels, x).unwrap()
+                        panel_head::<N>(panels, x).unwrap()
                     } else if mode == 2 {
                         panel_chunk::<N, 32>(panels, x).unwrap()
                     } else if mode == 1 {
-                        panel_head::<N>(panels, x).unwrap()
+                        panel_chunk::<N, 64>(panels, x).unwrap()
                     } else if N == 6 {
                         greedy::<N>(w, x).unwrap()
                     } else {
@@ -219,7 +248,7 @@ pub mod vnni {
             });
             println!(
                 "panel_head N={N} raw/panel/k32/k16 us={med:?} ratio={:.3} samples={samples:?}",
-                med[0] as f64 / med[1] as f64
+                med[0] as f64 / med[3] as f64
             );
         }
         let mut seed = 93u32;
@@ -834,9 +863,29 @@ fn shortlist<const N: usize>(
     pages: Option<&[usize]>,
     project: impl Fn(&[Block], &mut [[f32; N]]) -> bool + Sync,
 ) -> std::io::Result<DraftScores> {
+    shortlist_rows(w.len() / width, pages, |id, rows| {
+        project(&w[id * width..(id + rows.len()) * width], rows)
+    })
+}
+
+fn shortlist_rows<const N: usize>(
+    count: usize,
+    pages: Option<&[usize]>,
+    project: impl Fn(usize, &mut [[f32; N]]) -> bool + Sync,
+) -> std::io::Result<DraftScores> {
+    if count == 0 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    if let Some(p) = pages {
+        if p.is_empty()
+            || p.windows(2).any(|a| a[0] >= a[1])
+            || p[p.len() - 1] >= count.div_ceil(DRAFT_PAGE)
+        {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+    }
     const TILE: usize = 256;
     const EMPTY: DraftScores = [[(f32::NEG_INFINITY, 0); 16]; 5];
-    let count = w.len() / width;
     let workers = if active() {
         rayon::current_num_threads()
     } else {
@@ -855,9 +904,8 @@ fn shortlist<const N: usize>(
         for index in i * chunk..tiles.min((i + 1) * chunk) {
             let mut id = pages.map_or(index, |p| p[index]) * span;
             let end = count.min(id + span);
-            let tile = &w[id * width..end * width];
             let rows = &mut buf[..end - id];
-            if !project(tile, rows) {
+            if !project(id, rows) {
                 return Err(std::io::ErrorKind::InvalidInput.into());
             }
             for row in rows {
@@ -898,14 +946,6 @@ pub(super) fn draft_top16(
     let width = x.len() / 6;
     if width == 0 || x.len() != 6 * width || w.is_empty() || !w.len().is_multiple_of(width) {
         return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    if let Some(p) = pages {
-        if p.is_empty()
-            || p.windows(2).any(|a| a[0] >= a[1])
-            || p[p.len() - 1] >= (w.len() / width).div_ceil(DRAFT_PAGE)
-        {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
     }
     #[cfg(any(
         all(target_arch = "aarch64", target_feature = "dotprod"),

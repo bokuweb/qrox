@@ -1069,10 +1069,9 @@ pub fn run(
                 *enabled = head_panel;
             }
             // Later benchmark rounds may tune on the original weights.
-            // DFlash also needs them for its shortlist.
-            if (head_panel || (stripe && !six && !execution.lookup))
+            // Only the multi-column panels can also rank DFlash candidates.
+            if (head_panel || (stripe && !six && !execution.lookup && !learned))
                 && round + 1 == rounds
-                && !learned
             {
                 let raw = std::mem::take(&mut model.out.blocks);
                 println!(

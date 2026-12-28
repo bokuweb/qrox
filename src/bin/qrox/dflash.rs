@@ -627,11 +627,21 @@ impl State {
         if model.out.rows != V || model.out.width != H || anchor >= V as u64 {
             return Err(invalid());
         }
-        let choices = crate::parallel::draft_top16(
-            &model.out.blocks,
-            &packed_input(&x),
-            draft_pages(w.vocab, &history[..=pos]).as_deref(),
-        )?;
+        let packed = packed_input(&x);
+        let pages = draft_pages(w.vocab, &history[..=pos]);
+        let choices = (|| {
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            if let Some((panels, true)) = &model.head16 {
+                return crate::parallel::vnni::panel_draft(panels, &packed, pages.as_deref());
+            }
+            crate::parallel::draft_top16(&model.out.blocks, &packed, pages.as_deref())
+        })()?;
         let mut prev = anchor as usize;
         let mut ids = [0; 5];
         for i in 1..B {
