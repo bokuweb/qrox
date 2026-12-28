@@ -150,6 +150,7 @@ struct Execution {
     pool_tails: bool,
     ffn36: bool,
     six12: bool,
+    plan_tail: bool,
     qsa_parallel: bool,
     qsa_rows: bool,
     causal_rows: bool,
@@ -443,6 +444,7 @@ pub fn run(
     {
         return Err(invalid());
     }
+    let plan_tail = flags("QROX_PLAN_TAIL", "0")?;
     let six12 = flags("QROX_SIX12", "0")?;
     let ffn36 = flags("QROX_FFN36", "0")?;
     let prefill240 = flags("QROX_PREFILL240", "0")?;
@@ -1087,6 +1089,7 @@ pub fn run(
             verify36: verify36[round % verify36.len()],
             tiled_head: tiled_heads[round % tiled_heads.len()],
             grouped,
+            plan_tail: six && plan_tail[round % plan_tail.len()],
             six12: six && six12[round % six12.len()],
             ffn36: ffn36[round % ffn36.len()],
             wide: wide[round % wide.len()],
@@ -2749,6 +2752,52 @@ fn tail_budgets<const N: usize>(left: [usize; N], extend: bool) -> [usize; N] {
     left.map(|v| v.min(width))
 }
 
+// When a copy plan ends before the next five-token proposal, verify
+// only the common available span and one target-generated continuation.
+fn plan_tail_width(rest: &[&[u64]], remaining: usize) -> Option<usize> {
+    let n = rest.iter().map(|r| r.len()).min()?;
+    (remaining >= 2 && (1..5).contains(&n)).then(|| remaining.min(n + 1))
+}
+
+#[test]
+fn plan_tail_needs_a_nonempty_common_span() {
+    let values = [1, 2, 3, 4, 5, 6];
+    for n in 0..=6 {
+        for remaining in 0..=8 {
+            let mut tails = [&values[..]; 6];
+            tails[4] = &values[..n];
+            let width = plan_tail_width(&tails, remaining);
+            if (1..=4).contains(&n) && remaining >= 2 {
+                assert_eq!(width, Some((n + 1).min(remaining)));
+            } else {
+                assert_eq!(width, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn short_copy_verifies_one_extra_target_token() {
+    let prompts = tokens(include_str!("../../../profiles/m1-qwen4/parcel6.ids"), 6).unwrap();
+    let outputs = tokens(
+        include_str!("../../../profiles/m1-qwen4/replay/parcel6.ids"),
+        6,
+    )
+    .unwrap();
+    for (mut prompt, output) in prompts.into_iter().zip(outputs) {
+        prompt.drain(39..81);
+        let plan = example_plan(&prompt).unwrap();
+        assert_eq!(plan, &output[..15]);
+        let mut row = output[..13].to_vec();
+        let tail = plan.strip_prefix(row.as_slice()).unwrap();
+        let width = plan_tail_width(&[tail; 6], 6).unwrap();
+        assert_eq!(width, 3);
+        row.extend_from_slice(tail);
+        assert_eq!(commit_slice(&mut row, &output[13..16], width), (3, 2));
+        assert_eq!(row, output[..16]);
+    }
+}
+
 // Even a tentative wrapper must match all committed tokens and the
 // initial proposal. One missing suffix keeps all six lanes at width six.
 fn extend_six(plan: &[u64], generated: &[u64], first: [u64; 5]) -> Option<[u64; 11]> {
@@ -2809,8 +2858,12 @@ fn commit_limit<const W: usize>(
     verified: [u64; W],
     budget: usize,
 ) -> (usize, usize) {
-    assert!((1..=W).contains(&budget));
-    let start = row.len() - (W - 1);
+    commit_slice(row, &verified, budget)
+}
+
+fn commit_slice(row: &mut Vec<u64>, verified: &[u64], budget: usize) -> (usize, usize) {
+    assert!((1..=verified.len()).contains(&budget));
+    let start = row.len() - (verified.len() - 1);
     let matched = row[start..]
         .iter()
         .zip(&verified[..budget])
@@ -2835,6 +2888,10 @@ fn final_verification_respects_budget_and_first_mismatch() {
             assert_eq!(padded, n);
         }
     }
+    for_width::<2>();
+    for_width::<3>();
+    for_width::<4>();
+    for_width::<5>();
     for_width::<6>();
     for_width::<12>();
     for_width::<18>();
@@ -3764,7 +3821,8 @@ impl Model {
             println!("field_plans={}", plans.iter().flatten().count());
         }
         let mut long_attempts = 0;
-        let mut extra_drafted = 0;
+        let mut drafted = 0;
+        let mut plan_batches = 0;
         let mut verified_positions = 0;
         let mut attempts = 0;
         let mut accepted = 0;
@@ -3906,6 +3964,7 @@ impl Model {
             let mut budgets = [6; N];
             let mut width = 6;
             let mut snapshot = None;
+            let mut partial = false;
             if execution.lookup && pos >= prompt {
                 let left: [usize; N] =
                     std::array::from_fn(|i| (ids[i].len() + count).saturating_sub(seq[i].len()));
@@ -4032,7 +4091,28 @@ impl Model {
                             }
                         }
                     }
+                    if predictions.is_none() && execution.plan_tail && pos >= cooldown {
+                        let tails = (0..N)
+                            .map(|i| {
+                                let plan = examples[i].as_ref().or(plans[i].as_ref())?;
+                                plan.strip_prefix(&seq[i][ids[i].len()..])
+                            })
+                            .collect::<Option<Vec<_>>>();
+                        if let Some(tails) = tails {
+                            if let Some(n) = plan_tail_width(&tails, remaining) {
+                                budgets.fill(n);
+                                for (row, rest) in seq.iter_mut().zip(tails) {
+                                    row.extend_from_slice(&rest[..n - 1]);
+                                }
+                                partial = true;
+                                plan_batches += 1;
+                                drafted += N * (n - 1);
+                            }
+                        }
+                    }
+                    let verify_batch = partial || predictions.is_some();
                     if let Some(guesses) = predictions {
+                        drafted += N * 5;
                         if !learned_batch && tentative.is_some() {
                             wrapper_batches += 1;
                         }
@@ -4111,7 +4191,7 @@ impl Model {
                         };
                         if let Some(rows) = extended {
                             budgets.fill(12);
-                            extra_drafted += 6 * N;
+                            drafted += 6 * N;
                             long_attempts += N;
                             for (row, tokens) in seq.iter_mut().zip(rows) {
                                 row.extend(tokens);
@@ -4122,7 +4202,7 @@ impl Model {
                             if budget < width {
                                 tail_available = false;
                             }
-                            extra_drafted += width - 6;
+                            drafted += width - 6;
                             long_attempts += 1;
                             seq[0].extend(tokens);
                         } else {
@@ -4130,6 +4210,8 @@ impl Model {
                                 row.extend(guess);
                             }
                         }
+                    }
+                    if verify_batch {
                         // A common width keeps six-column kernels intact. Only
                         // each lane's own budget can enter the output.
                         if N == 6 {
@@ -4415,9 +4497,13 @@ impl Model {
                             let inputs = std::array::from_fn(|t| tile[t].0[i]);
                             self.greedy::<6>(&inputs, execution.tiled_head)?
                         };
-                        let (n, matched) = commit_limit(
+                        let (n, matched) = commit_slice(
                             &mut seq[i],
-                            verified,
+                            if partial {
+                                &verified[..width]
+                            } else {
+                                &verified
+                            },
                             if N == 6 { budgets[i] } else { budget },
                         );
                         keep[i] = n;
@@ -4607,6 +4693,9 @@ impl Model {
             }
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        if execution.plan_tail {
+            println!("plan_tail_batches={plan_batches}");
+        }
         if let Some(memo) = memo {
             let stats = memo.lock().unwrap();
             println!(
@@ -4621,7 +4710,7 @@ impl Model {
             );
         }
         if execution.lookup {
-            println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} verified_positions={verified_positions} grouped_tail={grouped_tail} caught={caught} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5+extra_drafted,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
+            println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} verified_positions={verified_positions} grouped_tail={grouped_tail} caught={caught} drained={drained}",execution.template,cfg!(qrox_blood),drafted,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
         }
         let [input, gdn, qsa, head] = times.map(ms);
         let decode = total - elapsed;
