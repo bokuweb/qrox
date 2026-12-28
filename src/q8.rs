@@ -1078,22 +1078,34 @@ impl<const B: usize> Panel16<B> {
         x: &[[Single; 6]; B],
         out: &mut [[f32; 6]; 16],
     ) {
+        self.score6_tile::<PAIRS, K, 6>(x, out)
+    }
+
+    /// Four pairs by three columns keeps twelve independent accumulators
+    /// while sharing each activation broadcast across twice as many rows.
+    pub fn score6_tile<const PAIRS: usize, const K: usize, const C: usize>(
+        &self,
+        x: &[[Single; 6]; B],
+        out: &mut [[f32; 6]; 16],
+    ) {
         const {
             assert!(K > 0 && B % K == 0);
         }
         use core::arch::x86_64::*;
         const {
-            assert!(PAIRS == 2 || PAIRS == 4);
+            assert!(matches!((PAIRS, C), (2, 6) | (4, 6) | (4, 3)));
         }
         // The tile divides all eight pairs. Each load reads exactly one
         // 64-byte pair, 16 half scales or 32 bytes from a Single.
         unsafe {
-            let mut partial = [[[_mm512_setzero_ps(); PAIRS]; 6]; 4];
+            let mut partial = [[[_mm512_setzero_ps(); PAIRS]; C]; 4];
             for start in (0..B).step_by(K) {
-                for base in (0..8).step_by(PAIRS) {
-                    let mut acc = partial[base / PAIRS];
+                for tile in 0..48 / (PAIRS * C) {
+                    let base = tile / (6 / C) * PAIRS;
+                    let col0 = tile % (6 / C) * C;
+                    let mut acc = partial[tile];
                     for k in start..start + K {
-                        let cols = &x[k];
+                        let cols = &x[k][col0..col0 + C];
                         let s = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[k].as_ptr().cast()));
                         let mut scales = [_mm512_setzero_ps(); PAIRS];
                         let mut weights = [_mm512_setzero_si512(); PAIRS];
@@ -1124,7 +1136,7 @@ impl<const B: usize> Panel16<B> {
                         }
                     }
                     if start + K < B {
-                        partial[base / PAIRS] = acc;
+                        partial[tile] = acc;
                         continue;
                     }
                     for (col, values) in acc.into_iter().enumerate() {
@@ -1139,7 +1151,7 @@ impl<const B: usize> Panel16<B> {
                                     _mm256_castps256_ps128(h),
                                 );
                                 let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
-                                out[2 * (base + r) + j][col] =
+                                out[2 * (base + r) + j][col0 + col] =
                                     _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
                             }
                         }
