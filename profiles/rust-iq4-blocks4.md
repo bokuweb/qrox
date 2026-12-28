@@ -21,3 +21,18 @@ RUSTFLAGS="-C target-cpu=native" QROX_ROUTES_ONLY=1 QROX_PROFILE_IQFOLD=1 \
 | Xeon Platinum 8370C | 6 | 0.9987 | 0.9827 | 0.9973 | 153 |
 
 全出力がビット一致した。Xeon では単独で短縮と悪化が混在し、6並列も短縮は最大1.73%にとどまる。追加の2回は [EPYC 7763](https://github.com/bokuweb/qrox/actions/runs/52339203886) が VNNI 非対応、[Xeon](https://github.com/bokuweb/qrox/actions/runs/52339261597) が AMD 限定条件から外れ、いずれも測定なし。Zen 4 での効果は未確認のため既定では無効。
+
+## 2ブロックの集計を複数入力に拡張
+
+[試作版](https://github.com/bokuweb/qrox/commit/cd44d0a11403eeffadad6d416dea1670f49ba4b7) で検証した。以下のフラグと mode 3 はこの試作版に限る。同じ記録で、2、3、5、6入力をまとめられる組はそれぞれ9,382、4,182、1,872、3,683組。合計19,119組（55.1%）だが、全形式を含むためIQ4_XS限定の分布は未確認。
+
+`QROX_IQ4_PLANES=1 QROX_IQ4_FOLD=1 QROX_IQ4_TWO=1` で隣接する2ブロックの整数部分和をまとめ、4、6、10、12個の値を一度に集計する。4入力は元々4個ずつ集計できるので変更しない。ブロックごとのスケールと積算順は維持し、追加の重みは不要。1入力は従来の設定を使う。
+
+上記のコマンドで6位置の mode 2 と 3 を比較する。両方で `QROX_IQ4_BLOCKS4=1` 相当の処理を使用。gate/up は IQ4_XS、down は Q5_K の合成重みで、Expert の選択順だけを実モデルから再生した。各回96件、4スレッド。比率は mode 3 ÷ mode 2 の中央値。
+
+| CPU | 1回目 | 2回目 | 3回目 | 短縮した件数 / 288 |
+|---|---:|---:|---:|---:|
+| [Xeon Platinum 8573C](https://github.com/bokuweb/qrox/actions/runs/52352505701) | 0.9888 | 0.9880 | 0.9979 | 163 |
+| [EPYC 9V74](https://github.com/bokuweb/qrox/actions/runs/52352775284) | 0.9908 | 0.9856 | 1.0053 | 154 |
+
+両CPUとも全出力がビット一致した。EPYC では最大1.44%短縮したが、3回目は0.53%遅くなった。生成経路への導入は見送った。実モデルの生成速度、長文6件、RSSへの効果は未測定。

@@ -528,7 +528,7 @@ pub fn matvec_planes_reduce<const K: usize, const N: usize, const FOLD: bool>(
 
 #[test]
 fn folded_planes_preserve_scores() {
-    fn check<const N: usize>() {
+    fn check<const N: usize, const K: usize>() {
         let mut w = [0u8; 136 * 8 * 7];
         for (i, b) in w.chunks_exact_mut(136).enumerate() {
             for (j, t) in b.iter_mut().enumerate() {
@@ -536,7 +536,8 @@ fn folded_planes_preserve_scores() {
             }
             b[1] = 0x34 + (i % 8) as u8;
         }
-        let x: [[Input; 8]; N] = core::array::from_fn(|i| {
+        let w = &w[..136 * K * 7];
+        let x: [[Input; K]; N] = core::array::from_fn(|i| {
             core::array::from_fn(|k| {
                 Input::new(
                     (k + 1) as f32 / 13.,
@@ -549,21 +550,32 @@ fn folded_planes_preserve_scores() {
             })
         });
         let mut got = [[0.; 7]; N];
-        assert!(matvec_planes_reduce::<8, N, true>(
-            &w,
+        assert!(matvec_planes_reduce::<K, N, true>(
+            w,
+            &x,
+            got.each_mut().map(|r| r.as_mut_slice())
+        ));
+        assert!(!matvec_planes_reduce::<K, N, true>(
+            &w[1..],
             &x,
             got.each_mut().map(|r| r.as_mut_slice())
         ));
         for (i, row) in x.iter().enumerate() {
             let mut reference = [0.; 7];
-            assert!(matvec(&w, row, &mut reference));
+            assert!(matvec(w, row, &mut reference));
             assert_eq!(reference.map(f32::to_bits), got[i].map(f32::to_bits));
         }
     }
-    check::<1>();
-    check::<2>();
-    check::<3>();
-    check::<4>();
-    check::<5>();
-    check::<6>();
+    check::<1, 8>();
+    check::<1, 2>();
+    check::<2, 8>();
+    check::<2, 2>();
+    check::<3, 8>();
+    check::<3, 2>();
+    check::<4, 8>();
+    check::<4, 2>();
+    check::<5, 8>();
+    check::<5, 2>();
+    check::<6, 8>();
+    check::<6, 2>();
 }
