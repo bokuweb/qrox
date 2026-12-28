@@ -103,7 +103,7 @@ pub mod vnni {
     // Each 34 KiB panel is read for all groups before advancing to the
     // next 16 vocabulary rows. Columns keep their original order.
     pub fn panel_head<const N: usize>(w: &[q8::Head16], x: &[Block]) -> std::io::Result<[u64; N]> {
-        panel_chunk::<N, 16, 2, 6>(w, x)
+        panel_chunk::<N, 16, 4, 3>(w, x)
     }
     fn panel_chunk<const N: usize, const K: usize, const P: usize, const C: usize>(
         w: &[q8::Head16],
@@ -150,7 +150,7 @@ pub mod vnni {
                 return false;
             }
             for (panel, dst) in w[id / 16..].iter().zip(rows.chunks_exact_mut(16)) {
-                panel.score6_chunked::<2, 16>(&cols, dst.try_into().unwrap());
+                panel.score6_tile::<4, 16, 3>(&cols, dst.try_into().unwrap());
             }
             true
         })
@@ -240,7 +240,7 @@ pub mod vnni {
                     ids[mode] = if mode == 3 {
                         panel_head::<N>(panels, x).unwrap()
                     } else if mode == 2 {
-                        panel_chunk::<N, 16, 4, 3>(panels, x).unwrap()
+                        panel_chunk::<N, 16, 2, 6>(panels, x).unwrap()
                     } else if mode == 1 {
                         panel_chunk::<N, 32, 4, 3>(panels, x).unwrap()
                     } else if N == 6 {
@@ -259,7 +259,7 @@ pub mod vnni {
                 (s[4] + s[5]) / 2
             });
             println!(
-                "panel_head N={N} raw/8x3k32/8x3k16/4x6k16 us={med:?} ratio={:.3} samples={samples:?}",
+                "panel_head N={N} raw/8x3k32/4x6k16/8x3k16 us={med:?} ratio={:.3} samples={samples:?}",
                 med[0] as f64 / med[3] as f64
             );
         }
