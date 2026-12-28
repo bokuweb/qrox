@@ -6,7 +6,9 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 ## 実装
 
-[llama.cpp の固定リビジョン](https://github.com/ggml-org/llama.cpp/tree/525dba5653262812d0a607e9ef1d81a9c74a2fee) に Rust の処理分配を組み込む。GGUF 読み込み、グラフ、量子化内積、生成処理には upstream を使う。両ビルドとも実行ホスト向けにコンパイルする。Q5_K では専用の AVX-512 VNNI 内積を選べる。
+[Rust 版の実測と再現手順](profiles/m1-qwen4/rust-q8.md) を参照。Rust 単体の CLI は GGUF から Q8_0 行列または指定した Q6_K Expert を読み、合成入力で行列ベクトル積を計測する。サーバーでは `QROX_RUST_Q8=1` で連続配置の Q8_0 単列演算を Rust に切り替えられる。初回実行ログは `QROX_RUST_Q8 active`。Rust の Q6_K はまだ単体試験のみ。
+
+[llama.cpp の固定リビジョン](https://github.com/ggml-org/llama.cpp/tree/525dba5653262812d0a607e9ef1d81a9c74a2fee) に Rust の処理分配を組み込む。サーバーの GGUF 読み込み、グラフ、標準の量子化内積、生成処理には upstream を使う。両ビルドとも実行ホスト向けにコンパイルする。Q5_K では専用の AVX-512 VNNI 内積を選べる。
 
 - [対象の GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M) は gate/up が IQ4_XS、Q4_K、Q5_K、down が Q5_K、Q6_K。出力層は Q8_0。
 - `src/lib.rs` は 256 個から選ばれた 8 個の expert の出力行を 16 行単位で分割する。たとえば 1 系列、32 スレッド、512 行では各スレッドが 1 expert の 128 行を担当する。
