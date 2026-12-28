@@ -2011,6 +2011,7 @@ struct DraftWindow {
     last_miss: Option<usize>,
     interval: usize,
     periodic: bool,
+    confirmed: bool,
     cap: usize,
     retries: usize,
     streak: usize,
@@ -2023,6 +2024,7 @@ impl DraftWindow {
             last_miss: None,
             interval: 0,
             periodic: false,
+            confirmed: false,
             cap: if enabled { 36 } else { 6 },
             retries: if enabled && recover { 2 } else { 0 },
             streak: 0,
@@ -2066,17 +2068,92 @@ impl DraftWindow {
         (generated[previous..previous + 5] == plan[previous..previous + 5]).then_some(next)
     }
 
+    fn aligned_fields(&self) -> bool {
+        self.confirmed && self.interval >= 36 && self.interval.is_multiple_of(6)
+    }
+
+    // Use only committed history. Both preceding records must agree
+    // with the plan through the bonus position after the same edit.
+    fn repeat_field(
+        &self,
+        plan: &[u64],
+        generated: &[u64],
+        prompt: usize,
+        first: [u64; 5],
+        limit: usize,
+    ) -> Option<Vec<u64>> {
+        if !self.aligned_fields()
+            || limit < 12
+            || self.after_field(plan, generated, prompt)? != first
+        {
+            return None;
+        }
+        let n = generated.len();
+        let prev = n.checked_sub(self.interval)?;
+        let older = prev.checked_sub(self.interval)?;
+        if older == 0 || generated[older - 1] == plan[older - 1] {
+            return None;
+        }
+        let width = limit.min(36).min(self.interval - 1).min(plan.len() - n + 1) / 6 * 6;
+        if width < 12 {
+            return None;
+        }
+        for start in [older, prev] {
+            if generated[start..start + width] != plan[start..start + width] {
+                return None;
+            }
+        }
+        Some(plan[n..n + width - 1].to_vec())
+    }
+
+    // The bonus token is generated directly. A changed field exactly at
+    // that position leaves all draft tokens valid, but starts a new record.
+    fn record_plan<'a>(
+        &mut self,
+        width: usize,
+        keep: usize,
+        row: &[u64],
+        prompt: usize,
+        mut plans: impl Iterator<Item = &'a [u64]>,
+    ) {
+        let n = row.len() - prompt;
+        if keep == width
+            && self.aligned_fields()
+            && self.last_miss == Some(row.len() - self.interval)
+            && n >= 9
+            && plans.any(|p| {
+                p.len() >= n
+                    && p[n - 1] != row[row.len() - 1]
+                    && p[n - 9..n - 1] == row[row.len() - 9..row.len() - 1]
+            })
+        {
+            self.last_miss = Some(row.len());
+            self.cap = 6;
+            self.retries = self.retries.max(1);
+            self.streak = 0;
+            return;
+        }
+        self.record(width, keep, row.len());
+    }
+
     fn record(&mut self, width: usize, keep: usize, len: usize) {
         if self.track_misses && keep < width {
             if let Some(last) = self.last_miss.replace(len) {
                 // Three corrections at equal intervals earn one more
-                // attempt. Two short hits are still needed to spend it.
+                // attempt. Normally it takes two short hits to spend it.
+                self.confirmed = self.periodic && self.interval == len - last;
                 self.periodic = self.interval == len - last;
                 self.interval = len - last;
                 if self.periodic {
                     self.retries = self.retries.max(1);
                 }
             }
+        }
+        if self.periodic && self.cap == 6 && width >= 12 && keep == width {
+            self.cap = 36;
+            self.streak = 0;
+            self.retries = self.retries.saturating_sub(1);
+            return;
         }
         self.observe(width, keep);
     }
@@ -3057,8 +3134,28 @@ impl Model {
                         }
                         // Only chain deterministic candidates. The learned model
                         // predicts five tokens from committed context, never guesses.
+                        let repeated =
+                            if N == 1 && execution.adaptive && !learned_batch && window.periodic {
+                                let prompt = ids[0].len();
+                                [examples[0].as_ref(), plans[0].as_ref()]
+                                    .into_iter()
+                                    .flatten()
+                                    .find_map(|p| {
+                                        window.repeat_field(
+                                            p,
+                                            &seq[0][prompt..],
+                                            prompt,
+                                            guesses[0],
+                                            limit,
+                                        )
+                                    })
+                            } else {
+                                None
+                            };
                         let limit = limit.min(window.limit(seq[0].len()));
-                        let long = if learned_batch {
+                        let long = if repeated.is_some() {
+                            repeated
+                        } else if learned_batch {
                             None
                         } else if execution.adaptive && limit >= 12 {
                             let tokens = chain(&seq[0], guesses[0], limit, |row| candidate(row, 0));
@@ -3379,7 +3476,15 @@ impl Model {
                         }
                     });
                 if N == 1 && !learned_batch {
-                    window.record(width, keep[0], seq[0].len());
+                    window.record_plan(
+                        width,
+                        keep[0],
+                        &seq[0],
+                        ids[0].len(),
+                        [examples[0].as_deref(), plans[0].as_deref()]
+                            .into_iter()
+                            .flatten(),
+                    );
                 }
                 let advance = *keep.iter().min().unwrap();
                 pos = pos - width + advance;
@@ -4207,6 +4312,53 @@ fn wide_retry_requires_committed_substitutions() {
 }
 
 #[test]
+fn wide_retry_aligned_bonus_and_late_rejection() {
+    let plan: Vec<u64> = (0..300).collect();
+    let mut row = vec![888; 956];
+    row.extend_from_slice(&plan[..192]);
+    let mut w = DraftWindow::new(true, true);
+    for end in [48, 96, 144, 192] {
+        row[956 + end - 1] = 999;
+        w.record(36, 3, 956 + end);
+    }
+    let first = plan[192..197].try_into().unwrap();
+    let repeat =
+        |w: &DraftWindow, row: &[u64], limit| w.repeat_field(&plan, &row[956..], 956, first, limit);
+    assert_eq!(repeat(&w, &row, 11), None);
+    assert_eq!(repeat(&w, &row, 17).unwrap(), plan[192..203]);
+    for i in [95, 131, 179] {
+        let mut bad = row.clone();
+        bad[956 + i] = if i == 95 { plan[i] } else { 999 };
+        assert_eq!(repeat(&w, &bad, 36), None);
+    }
+    let guesses = repeat(&w, &row, 36).unwrap();
+    assert_eq!(guesses, plan[192..227]);
+    let mut bad = row.clone();
+    bad.extend_from_slice(&guesses);
+    let mut actual: [u64; 36] = plan[192..228].try_into().unwrap();
+    actual[34] = 1111;
+    assert_eq!(commit_limit(&mut bad, actual, 36), (35, 34));
+    assert_eq!(&bad[956 + 192..], &actual[..35]);
+    row.extend(guesses);
+    assert_eq!(
+        commit_limit::<36>(&mut row, plan[192..228].try_into().unwrap(), 36),
+        (36, 35)
+    );
+    w.record_plan(36, 36, &row, 956, std::iter::once(plan.as_slice()));
+    assert_eq!(w.limit(row.len()), 12);
+    row.extend_from_slice(&plan[228..239]);
+    let mut last: [u64; 12] = plan[228..240].try_into().unwrap();
+    last[11] = 1000;
+    assert_eq!(commit_limit(&mut row, last, 12), (12, 11));
+    w.record_plan(12, 12, &row, 956, std::iter::once(plan.as_slice()));
+    assert_eq!(w.last_miss, Some(956 + 240));
+    assert_eq!(
+        w.after_field(&plan, &row[956..], 956).unwrap(),
+        plan[240..245]
+    );
+}
+
+#[test]
 fn replay_wide_retry() {
     let saved = tokens(
         include_str!("../../../profiles/m1-qwen4/replay/parcel.ids"),
@@ -4215,7 +4367,7 @@ fn replay_wide_retry() {
     .unwrap()
     .remove(0);
     let plan: Vec<_> = saved.iter().copied().cycle().take(906).collect();
-    let run = |out: &[u64], recover, replenish, bridge: bool| {
+    let run = |out: &[u64], recover, replenish, bridge: usize| {
         let mut w = DraftWindow::new(true, recover);
         w.track_misses &= replenish;
         let mut row = vec![out[0]];
@@ -4226,7 +4378,7 @@ fn replay_wide_retry() {
             stats[0] += 1;
             let limit = w.limit(n).min(out.len() - n);
             let candidate = |ids: &[u64]| {
-                if bridge {
+                if bridge >= 2 {
                     if let Some(next) = w.after_field(&plan, ids, 0) {
                         return Some(next);
                     }
@@ -4234,7 +4386,10 @@ fn replay_wide_retry() {
                 fields::candidate(&plan, ids, n < resume, true, false)
             };
             if let Some(first) = candidate(&row).filter(|_| limit >= 6) {
-                let guesses = chain(&row, first, limit, candidate);
+                let guesses = (bridge == 3)
+                    .then(|| w.repeat_field(&plan, &row, 0, first, out.len() - n))
+                    .flatten()
+                    .unwrap_or_else(|| chain(&row, first, limit, candidate));
                 let width = guesses.len() + 1;
                 row.extend(guesses);
                 macro_rules! verify {
@@ -4253,7 +4408,11 @@ fn replay_wide_retry() {
                 };
                 stats[1] += width - keep;
                 stats[2] += usize::from(width > 6);
-                w.record(width, keep, row.len());
+                if bridge == 3 {
+                    w.record_plan(width, keep, &row, 0, std::iter::once(plan.as_slice()));
+                } else {
+                    w.record(width, keep, row.len());
+                }
                 if keep < width {
                     resume = row.len() + 9;
                 }
@@ -4265,31 +4424,34 @@ fn replay_wide_retry() {
         assert_eq!(row, out);
         stats
     };
-    assert_eq!(
-        run(&plan, false, false, false),
-        run(&plan, true, true, true)
-    );
+    assert_eq!(run(&plan, false, false, 0), run(&plan, true, true, 3));
     for gap in [48, 96, 144, 216, 217] {
-        let mut totals = [[0; 3]; 3];
+        let mut totals = [[0; 3]; 4];
         for offset in 0..gap {
             let mut out = plan.clone();
             for i in (offset..out.len()).step_by(gap) {
                 out[i] = 42;
             }
             for (k, total) in totals.iter_mut().enumerate() {
-                for (sum, v) in total.iter_mut().zip(run(&out, true, k >= 1, k == 2)) {
+                for (sum, v) in total.iter_mut().zip(run(&out, true, k >= 1, k)) {
                     *sum += v;
                 }
             }
         }
-        println!("gap={gap} fixed/replenish/bridge {totals:?}");
+        println!("gap={gap} fixed/replenish/bridge/repeat {totals:?}");
+        if gap % 6 == 0 {
+            assert!(totals[3][0] < totals[2][0]);
+            assert!(totals[3][1] <= totals[2][1]);
+        } else {
+            assert_eq!(totals[3], totals[2]);
+        }
         assert!(totals[2][0] < totals[1][0]);
         assert_eq!(totals[2][1..], totals[1][1..]);
         assert!(totals[1][0] < totals[0][0]);
         assert!(totals[1][1] < totals[0][1]);
     }
     for base in [12, 48, 96, 144] {
-        let mut totals = [[0; 3]; 3];
+        let mut totals = [[0; 3]; 4];
         for seed in 1..=100u32 {
             let mut out = plan.clone();
             let mut rng = seed;
@@ -4303,12 +4465,14 @@ fn replay_wide_retry() {
                 out[i] = 42;
             }
             for (k, total) in totals.iter_mut().enumerate() {
-                for (sum, v) in total.iter_mut().zip(run(&out, true, k >= 1, k == 2)) {
+                for (sum, v) in total.iter_mut().zip(run(&out, true, k >= 1, k)) {
                     *sum += v;
                 }
             }
         }
-        println!("irregular={base} fixed/replenish/bridge {totals:?}");
+        println!("irregular={base} fixed/replenish/bridge/repeat {totals:?}");
+        assert!(totals[3][0] <= totals[2][0]);
+        assert!(totals[3][1] * 100 <= totals[2][1] * 101);
         assert!(totals[2][0] <= totals[1][0]);
         assert_eq!(totals[2][1..], totals[1][1..]);
         // Limit increases in calls and total evaluated positions to 1%.
@@ -4327,7 +4491,7 @@ fn replay_wide_retry() {
                 _ => out[i] = 42,
             }
             for (k, total) in totals.iter_mut().enumerate() {
-                for (sum, v) in total.iter_mut().zip(run(&out, k == 1, true, true)) {
+                for (sum, v) in total.iter_mut().zip(run(&out, k == 1, true, 3)) {
                     *sum += v;
                 }
             }
@@ -4750,6 +4914,18 @@ fn replay_six_plan_edits() {
 #[test]
 #[ignore = "requires the first Qwen4 shard"]
 fn profile_wide_retry() {
+    measure_retry(false);
+}
+
+#[test]
+#[ignore = "requires the first Qwen4 shard"]
+fn profile_aligned_fields() {
+    measure_retry(true);
+}
+
+#[cfg(test)]
+fn measure_retry(aligned: bool) {
+    let positions = if aligned { 48 } else { 120 };
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .stack_size(16 << 20)
@@ -4761,13 +4937,13 @@ fn profile_wide_retry() {
             let idx = Index::scan(&mut r).unwrap();
             let m = Linear::<gdn::Layer>::load(&mut r, &idx, 0).unwrap();
             let mut times = [vec![], vec![]];
-            for rep in 0..10 {
+            for rep in 0..if aligned { 26 } else { 10 } {
                 let tile: Vec<Position<1>> = samples()
                     .into_iter()
                     .flatten()
                     .cycle()
                     .skip(rep)
-                    .take(120)
+                    .take(positions)
                     .map(|x| ([x], [[0.; 2048]]))
                     .collect();
                 let mut pair = [tile.clone(), tile];
@@ -4775,25 +4951,45 @@ fn profile_wide_retry() {
                     let i = (rep + j) % 2;
                     let mut cache = [gdn::Cache::default()];
                     cache[0].set_fusion(true);
+                    // Recorded schedule for positions 241..289, gap 48, offset 0.
+                    // The baseline discards the last three unverified positions.
+                    let mut widths: &[usize] = if !aligned {
+                        &[]
+                    } else if i == 0 {
+                        &[6, 1, 1, 1, 6, 6, 30]
+                    } else {
+                        &[36, 12]
+                    };
+                    if aligned && i == 0 {
+                        pair[i].extend_from_within(..3);
+                    }
                     let mut window = DraftWindow::new(true, i == 1);
                     window.observe(36, 1);
                     let mut pending = &mut pair[i][..];
                     let mut stages = [Duration::ZERO; 3];
                     let start = Instant::now();
                     while !pending.is_empty() {
-                        let width = window.cap.min(pending.len());
+                        let width = if aligned {
+                            *widths.split_off_first().unwrap()
+                        } else {
+                            window.cap.min(pending.len())
+                        };
                         let (batch, rest) = pending.split_at_mut(width);
-                        tile_block(
-                            &m,
-                            &mut cache,
-                            batch,
-                            &mut stages,
-                            Schedule::Grouped { parallel_mix: true },
-                            if width == 6 { 0 } else { width },
-                            false,
-                            false,
-                            None,
-                        );
+                        if width == 1 {
+                            m.step(&mut cache[0], &mut batch[0].0[0]);
+                        } else {
+                            tile_block(
+                                &m,
+                                &mut cache,
+                                batch,
+                                &mut stages,
+                                Schedule::Grouped { parallel_mix: true },
+                                if width == 6 { 0 } else { width },
+                                false,
+                                false,
+                                None,
+                            );
+                        }
                         pending = rest;
                         window.observe(width, width);
                     }
@@ -4801,9 +4997,12 @@ fn profile_wide_retry() {
                         times[i].push(start.elapsed().as_micros());
                     }
                 }
-                assert!(pair[0] == pair[1], "residual mismatch");
+                assert!(
+                    pair[0][..positions] == pair[1][..positions],
+                    "residual mismatch"
+                );
             }
-            println!("120 positions, short/retry us {times:?}");
+            println!("{positions} positions, baseline/retry us {times:?}");
         });
 }
 
