@@ -21,13 +21,13 @@ jobs:
           if grep -Fx 'target_feature="avx512f"' "$RUNNER_TEMP/features"; then
             echo "supported=true" >> "$GITHUB_OUTPUT"
           else
-            echo "Skipping GDN timings on this CPU"
+            echo "AVX-512 unavailable, only portable checkpoint tests supported"
           fi
       - uses: actions/checkout@v4
-        if: steps.cpu.outputs.supported == 'true'
+        if: inputs.checkpoint || steps.cpu.outputs.supported == 'true'
         with:
           persist-credentials: false
-      - if: steps.cpu.outputs.supported == 'true'
+      - if: inputs.checkpoint || steps.cpu.outputs.supported == 'true'
         env:
           RUSTFLAGS: -C target-cpu=native
         run: |
