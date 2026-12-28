@@ -336,6 +336,7 @@ pub fn run(
     let fixed_default = "0";
     let fixed4 = flags("QROX_FIXED_Q4", fixed_default)?;
     let fixed5 = flags("QROX_FIXED_Q5", fixed_default)?;
+    let compact = flags("QROX_ROUTER_BF16", "0")?;
     let router_tiles = flags("QROX_ROUTER_TILE", "0")?;
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
@@ -485,7 +486,7 @@ pub fn run(
         println!("wide_q45={wide_q45} expert_chunks={chunk_groups}");
         let rows = router_flags[round % router_flags.len()];
         let tile = router_tiles[round % router_tiles.len()];
-        println!("router_rows={rows} router_tile={tile}");
+        let mut compact_layers = 0usize;
         for layer in &mut model.layers {
             let ffn = match layer {
                 Block::Gdn(m) => &mut m.ffn,
@@ -494,6 +495,7 @@ pub fn run(
                     &mut m.ffn
                 }
             };
+            compact_layers += usize::from(ffn.compact_router(compact[round % compact.len()]));
             ffn.parallel_router = rows;
             ffn.tiled_router = tile;
             ffn.split_experts = split;
@@ -505,6 +507,7 @@ pub fn run(
                 ffn.prefetch = prefetch;
             }
         }
+        println!("router_rows={rows} router_tile={tile} router_bf16_layers={compact_layers}");
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(t)
             .stack_size(8 << 20)

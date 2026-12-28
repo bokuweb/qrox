@@ -95,6 +95,47 @@ fn route_tile<const R: usize, const N: usize>(
     w: &[f32],
     x: [&[f32; 2048]; N],
 ) -> [[(usize, f32); 8]; N] {
+    tile::<R, N, _>(w, x, |v| v)
+}
+
+enum Router {
+    Full(Vec<f32>),
+    #[cfg(feature = "runtime")]
+    Compact(Vec<u16>),
+}
+impl Router {
+    #[cfg(feature = "runtime")]
+    fn compact(&mut self, enable: bool) -> bool {
+        match self {
+            Self::Full(w) if enable && w.iter().all(|v| v.to_bits() & 65535 == 0) => {
+                *self = Self::Compact(w.iter().map(|v| (v.to_bits() >> 16) as u16).collect());
+            }
+            Self::Compact(w) if !enable => {
+                *self = Self::Full(w.iter().copied().map(expand).collect());
+            }
+            _ => {}
+        }
+        matches!(self, Self::Compact(_))
+    }
+    fn one(&self, x: &[f32; 2048]) -> [(usize, f32); 8] {
+        match self {
+            Self::Full(w) => route(w, x),
+            #[cfg(feature = "runtime")]
+            Self::Compact(w) => tile::<4, 1, _>(w, [x], expand)[0],
+        }
+    }
+}
+#[cfg(feature = "runtime")]
+fn expand(v: u16) -> f32 {
+    f32::from_bits((v as u32) << 16)
+}
+
+#[cfg(feature = "runtime")]
+fn tile<const R: usize, const N: usize, W: Sync + Copy>(
+    w: &[W],
+    x: [&[f32; 2048]; N],
+    decode: impl Fn(W) -> f32 + Sync,
+) -> [[(usize, f32); 8]; N] {
     use rayon::prelude::*;
     assert_eq!(w.len(), 256 * 2048);
     assert!(R > 0 && 256 % R == 0);
@@ -104,13 +145,17 @@ fn route_tile<const R: usize, const N: usize>(
         .with_min_len((4 / R).max(1))
         .zip(w.par_chunks_exact(2048 * R))
         .for_each(|(dst, weights)| {
-            let rows: &[[f32; 2048]; R] = weights.as_chunks::<2048>().0.try_into().unwrap();
+            let rows: &[[W; 2048]; R] = weights.as_chunks::<2048>().0.try_into().unwrap();
             let mut acc = [[[0f32; 8]; N]; R];
-            for k in (0..2048).step_by(8) {
+            let blocks = rows.each_ref().map(|row| row.as_chunks::<8>().0);
+            let inputs = x.map(|v| v.as_chunks::<8>().0);
+            for k in 0..256 {
                 for r in 0..R {
+                    let vals = blocks[r][k].map(&decode);
                     for i in 0..N {
+                        let src = &inputs[i][k];
                         for lane in 0..8 {
-                            acc[r][i][lane] += rows[r][k + lane] * x[i][k + lane];
+                            acc[r][i][lane] += vals[lane] * src[lane];
                         }
                     }
                 }
@@ -487,11 +532,46 @@ pub struct Layer {
     pub spread_groups: bool,
     #[cfg(all(unix, feature = "runtime"))]
     pub prefetch: bool,
-    router: Vec<f32>,
+    router: Router,
     shared: super::shared::Shared,
     experts: Vec<[Matrix; 3]>,
 }
 impl Layer {
+    #[cfg(feature = "runtime")]
+    pub fn compact_router(&mut self, enable: bool) -> bool {
+        self.router.compact(enable)
+    }
+    #[cfg(feature = "runtime")]
+    fn choose<const N: usize>(&self, x: [&[f32; 2048]; N]) -> [[(usize, f32); 8]; N] {
+        use rayon::prelude::*;
+        if self.tiled_router || matches!(self.router, Router::Compact(_)) {
+            let mut t = [[(0, 0.); 8]; N];
+            assert_eq!(N % 6, 0);
+            for (dst, group) in t
+                .as_chunks_mut::<6>()
+                .0
+                .iter_mut()
+                .zip(x.as_chunks::<6>().0)
+            {
+                *dst = match &self.router {
+                    Router::Compact(w) => tile::<1, 6, _>(w, *group, expand),
+                    Router::Full(w) => route_tile::<1, 6>(w, *group),
+                };
+            }
+            t
+        } else if self.parallel_router {
+            let Router::Full(w) = &self.router else {
+                unreachable!()
+            };
+            route_rows(w, x)
+        } else {
+            let mut t = [[(0, 0.); 8]; N];
+            t.par_iter_mut()
+                .zip(x.par_iter())
+                .for_each(|(d, a)| *d = self.router.one(a));
+            t
+        }
+    }
     // Hint only the selected weight ranges, in projection order. Failed
     // advice never affects the ordinary demand-paged computation.
     #[cfg(all(unix, feature = "runtime"))]
@@ -522,7 +602,7 @@ impl Layer {
             spread_groups: false,
             #[cfg(all(unix, feature = "runtime"))]
             prefetch: false,
-            router: load_router(r, idx, layer)?,
+            router: Router::Full(load_router(r, idx, layer)?),
             shared: super::shared::Shared::load(idx, r, layer)?,
             experts: (0..256)
                 .map(|id| load_expert(r, idx, layer, id))
@@ -532,12 +612,10 @@ impl Layer {
     #[cfg(feature = "runtime")]
     fn routed(&self, x: &[f32; 2048], q: &[Input; 8], out: &mut [f32; 2048]) {
         use rayon::prelude::*;
-        let top = if self.tiled_router {
-            route_tile::<4, 1>(&self.router, [x])[0]
-        } else if self.parallel_router {
-            route_rows(&self.router, [x])[0]
-        } else {
-            route(&self.router, x)
+        let top = match &self.router {
+            Router::Full(w) if self.tiled_router => route_tile::<4, 1>(w, [x])[0],
+            Router::Full(w) if self.parallel_router => route_rows(w, [x])[0],
+            _ => self.router.one(x),
         };
         #[cfg(all(unix, feature = "runtime"))]
         if self.prefetch {
@@ -678,26 +756,7 @@ impl Layer {
         assert!(N % 6 == 0 && N <= 36 && J == N * 8);
         let (mut out, shared) = rayon::join(
             || {
-                let top = if self.tiled_router {
-                    let mut t = [[(0, 0.); 8]; N];
-                    for (dst, group) in t
-                        .as_chunks_mut::<6>()
-                        .0
-                        .iter_mut()
-                        .zip(x.as_chunks::<6>().0)
-                    {
-                        *dst = route_tile::<1, 6>(&self.router, *group);
-                    }
-                    t
-                } else if self.parallel_router {
-                    route_rows(&self.router, x)
-                } else {
-                    let mut t = [[(0, 0.); 8]; N];
-                    t.par_iter_mut()
-                        .zip(x.par_iter())
-                        .for_each(|(d, a)| *d = route(&self.router, *a));
-                    t
-                };
+                let top = self.choose(x);
                 let inputs: Vec<[Input; 8]> = x
                     .par_iter()
                     .map(|a| std::array::from_fn(|i| quant(&a.as_chunks::<256>().0[i])))
@@ -722,20 +781,9 @@ impl Layer {
 
     #[cfg(feature = "runtime")]
     pub fn grouped(&self, x: [&[f32; 2048]; 6]) -> Vec<[f32; 2048]> {
-        use rayon::prelude::*;
         let (mut out, shared) = rayon::join(
             || {
-                let top = if self.tiled_router {
-                    route_tile::<1, 6>(&self.router, x)
-                } else if self.parallel_router {
-                    route_rows(&self.router, x)
-                } else {
-                    let mut t = [[(0, 0.); 8]; 6];
-                    t.par_iter_mut()
-                        .zip(x.par_iter())
-                        .for_each(|(d, a)| *d = route(&self.router, *a));
-                    t
-                };
+                let top = self.choose(x);
                 let inputs = x.map(|a| std::array::from_fn(|i| quant(&a.as_chunks::<256>().0[i])));
                 self.expert_jobs::<48>(&top, &inputs)
             },
@@ -795,7 +843,7 @@ impl Layer {
             return out;
         }
         let mut y = [[0.; 2048]; 1];
-        for (id, p) in route(&self.router, x) {
+        for (id, p) in self.router.one(x) {
             run(&q, std::slice::from_ref(&self.experts[id]), &mut y);
             for (v, t) in out.iter_mut().zip(&y[0]) {
                 *v += t * p
@@ -1046,6 +1094,12 @@ fn router_rows_preserve_top_eight_and_probabilities() {
         .collect();
     let x: [[f32; 2048]; 6] =
         std::array::from_fn(|i| std::array::from_fn(|k| ((k * (i + 2) % 73) as f32 - 36.) / 101.));
+    assert!(!Router::Full(w.clone()).compact(true));
+    check_compact(
+        w.iter()
+            .map(|v| expand((v.to_bits() >> 16) as u16))
+            .collect(),
+    );
     let expected = x.each_ref().map(|v| route(&w, v));
     assert_eq!(route_tile::<1, 6>(&w, x.each_ref()), expected);
     assert_eq!(route_tile::<4, 1>(&w, [&x[1]])[0], expected[1]);
@@ -1194,8 +1248,14 @@ fn profile_expert_split() {
 fn profile_router_tiles() {
     use rayon::prelude::*;
     let weights: Vec<_> = (0..40 * 256 * 2048)
-        .map(|i| ((i as u32).wrapping_mul(2654435761) as i32 as f32) * 1e-10)
+        .map(|i| {
+            f32::from_bits(
+                (((i as u32).wrapping_mul(2654435761) as i32 as f32) * 1e-10).to_bits()
+                    & 0xffff0000,
+            )
+        })
         .collect();
+    let small: Vec<_> = weights.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
     let inputs: [[f32; 2048]; 6] = std::array::from_fn(crate::gdn::sample);
     let x = inputs.each_ref();
     for workers in [1, 4] {
@@ -1205,16 +1265,20 @@ fn profile_router_tiles() {
             .unwrap();
         pool.install(|| {
             for n in [1, 6] {
-                let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+                let mut samples = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
                 for round in 0..12 {
-                    for shift in 0..3 {
-                        let j = (round + shift) % 3;
+                    for shift in 0..4 {
+                        let j = (round + shift) % 4;
                         let start = Instant::now();
-                        for w in weights.chunks_exact(256 * 2048) {
+                        for (w, c) in weights
+                            .chunks_exact(256 * 2048)
+                            .zip(small.chunks_exact(256 * 2048))
+                        {
                             if n == 1 {
                                 black_box(match j {
                                     0 => route(w, x[0]),
                                     1 => route_rows(w, [x[0]])[0],
+                                    3 => tile::<4, 1, _>(c, [x[0]], expand)[0],
                                     _ => route_tile::<4, 1>(w, [x[0]])[0],
                                 });
                             } else {
@@ -1227,6 +1291,7 @@ fn profile_router_tiles() {
                                         out
                                     }
                                     1 => route_rows(w, x),
+                                    3 => tile::<1, 6, _>(c, x, expand),
                                     _ => route_tile::<1, 6>(w, x),
                                 });
                             }
@@ -1240,7 +1305,7 @@ fn profile_router_tiles() {
                     v.sort_unstable();
                     v[4]
                 });
-                println!("router_threads={workers} inputs={n} us_default_rows_tile={us:?}");
+                println!("router_threads={workers} inputs={n} us_default_rows_tile_bf16={us:?}");
             }
         });
     }
@@ -1596,4 +1661,30 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
             );
         }
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD"]
+fn real_router_precision() {
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    for l in 0..40 {
+        check_compact(load_router(&mut r, &idx, l).unwrap());
+    }
+}
+#[cfg(all(test, feature = "runtime"))]
+fn check_compact(w: Vec<f32>) {
+    let mut r = Router::Full(w.clone());
+    assert!(r.compact(true));
+    let inputs: [[f32; 2048]; 6] = std::array::from_fn(crate::gdn::sample);
+    let expected = inputs.each_ref().map(|v| route(&w, v));
+    assert_eq!(r.one(&inputs[0]), expected[0]);
+    let Router::Compact(c) = &r else { panic!() };
+    assert_eq!(tile::<1, 6, _>(c, inputs.each_ref(), expand), expected);
+    assert!(!r.compact(false));
+    let Router::Full(full) = r else { panic!() };
+    assert!(full.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()));
 }
