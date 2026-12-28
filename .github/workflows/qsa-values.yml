@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       epyc_panel:
-        description: Only run six-position mixing on AMD AVX-512 VNNI
+        description: Run QSA and mixing panels only on AMD AVX-512 VNNI
         type: boolean
         default: false
 permissions:
@@ -26,7 +26,7 @@ jobs:
       - if: inputs.epyc_panel && steps.cpu.outputs.supported == 'true'
         run: |
           export RUSTFLAGS="-C target-cpu=native"
-          cargo test --locked --release --bin qrox -- linear::profile_hc6 linear::hc6_release gdn_release profile_six_panels --include-ignored --nocapture --test-threads=1
+          cargo test --locked --release --bin qrox -- qsa::profile_qsa_panels linear::profile_hc6 linear::hc6_release gdn_release profile_six_panels --include-ignored --nocapture --test-threads=1
       - if: ${{ !inputs.epyc_panel }}
         run: |
           export RUSTFLAGS="-C target-cpu=native"

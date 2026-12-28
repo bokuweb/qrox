@@ -24,6 +24,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [長文生成時の QSA 並列化](profiles/m1-qwen4/rust-qsa-parallel.md) では、128位置以降のヘッド分割とインデクサーの並列化を比較した。[複数ヘッドでキーを共有する実験](profiles/m1-qwen4/rust-qsa-keys.md) は `QROX_QSA_KEYS=1` で試せる。[6系列のQSAを同時に処理する実験](profiles/m1-qwen4/rust-qsa-rows.md) は `QROX_QSA_ROWS=1` で有効になる。
 Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-values.md#kv-キャッシュの事前確保) を系列ごとの入力長と生成数に合わせて確保する。共有部分は一度だけ確保する。
 
+[QSA の入力・出力射影を16行ずつ再配置する実験](profiles/rust-qsa-panel6.md) は AVX-512 VNNI ビルドで `QROX_QSA_PANEL6=1` を指定する。単独・6並列・KV のみの処理で配置を共有し、最終ラウンドで元の重みを解放する。既定は無効。
+
 [QSA の Q・K・V の一括計算](profiles/m1-qwen4/rust-qkv.md) は `QROX_QSA_QKV=1` で試せる。
 [QSA の値ベクトル集約](profiles/m1-qwen4/rust-qsa-values.md) は `QROX_QSA_VALUES=1` で有効になる。
 [GDN の状態更新から量子化までの並列化](profiles/m1-qwen4/rust-gdn-fusion.md) は `QROX_GDN_FUSED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。 [同じキーを使う2ヘッドをまとめる試作](profiles/m1-qwen4/rust-gdn-pipeline.md) は `QROX_GDN_PIPELINE=1` で有効になる。[6系列と連続6位置の比較](profiles/m1-qwen4/rust-gdn6.md) には `QROX_GDN_PIPELINE6=1` と `QROX_GDN_STRIPE=1` を使った。
