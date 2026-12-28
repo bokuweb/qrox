@@ -376,7 +376,49 @@ pub mod packed {
             scales: b.scales.map(|s| [s; LANES]),
         })
     }
+    // For unsigned weight × signed input VNNI, subtract 128 times
+    // each four-byte input sum once, independent of output row count.
+    #[cfg(target_arch = "x86_64")]
+    #[repr(C, align(32))]
+    pub struct Corrected {
+        raw: Six,
+        bias: [[i32; 8]; 6],
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn corrected(input: &[Block]) -> impl Iterator<Item = Corrected> + '_ {
+        assert!(input.len().is_multiple_of(6));
+        let n = input.len() / 6;
+        (0..n).map(move |k| {
+            let values = core::array::from_fn(|i| input[i * n + k].values);
+            Corrected {
+                bias: values.each_ref().map(lane_correction),
+                raw: Six {
+                    values,
+                    scales: core::array::from_fn(|i| scale(&input[i * n + k])),
+                },
+            }
+        })
+    }
+    #[cfg(target_arch = "x86_64")]
+    impl Columns for Corrected {
+        #[inline(always)]
+        fn bytes(&self) -> &[[i8; 32]; 6] {
+            &self.raw.values
+        }
+        #[inline(always)]
+        fn pair(&self, j: usize) -> core::arch::x86_64::__m512 {
+            self.raw.pair(j)
+        }
+        #[inline(always)]
+        fn bias(&self) -> Option<&[[i32; 8]; 6]> {
+            Some(&self.bias)
+        }
+    }
     trait Columns {
+        #[cfg(target_arch = "x86_64")]
+        fn bias(&self) -> Option<&[[i32; 8]; 6]> {
+            None
+        }
         fn bytes(&self) -> &[[i8; 32]; 6];
         #[cfg(target_arch = "x86_64")]
         fn pair(&self, j: usize) -> core::arch::x86_64::__m512;
@@ -513,22 +555,30 @@ pub mod packed {
                     factors[r] = _mm512_set1_ps(s);
                     weights[r] =
                         _mm512_broadcast_i64x4(_mm256_loadu_si256(a.values.as_ptr().cast()));
-                    corrections[r] = _mm512_sub_epi32(
-                        _mm512_setzero_si512(),
-                        _mm512_dpbusd_epi32(
+                    if b.bias().is_some() {
+                        weights[r] = _mm512_xor_si512(weights[r], _mm512_set1_epi8(-128));
+                    } else {
+                        corrections[r] = _mm512_sub_epi32(
                             _mm512_setzero_si512(),
-                            _mm512_set1_epi8(-128),
-                            weights[r],
-                        ),
-                    );
+                            _mm512_dpbusd_epi32(
+                                _mm512_setzero_si512(),
+                                _mm512_set1_epi8(-128),
+                                weights[r],
+                            ),
+                        );
+                    }
                 }
                 for (j, pair) in b.bytes().as_chunks::<2>().0.iter().enumerate() {
                     let u = _mm512_loadu_si512(pair.as_ptr().cast());
 
                     let dx = b.pair(j);
                     for r in 0..R {
-                        let d =
-                            _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(corrections[r], u, weights[r]));
+                        let d = _mm512_cvtepi32_ps(if let Some(bias) = b.bias() {
+                            let c = _mm512_loadu_si512(bias.as_chunks::<2>().0[j].as_ptr().cast());
+                            _mm512_dpbusd_epi32(c, weights[r], u)
+                        } else {
+                            _mm512_dpbusd_epi32(corrections[r], u, weights[r])
+                        });
                         acc[r][j] = _mm512_fmadd_ps(d, _mm512_mul_ps(factors[r], dx), acc[r][j]);
                     }
                 }
@@ -559,6 +609,18 @@ pub mod packed {
 
     #[cfg(target_arch = "x86_64")]
     pub fn apply512_rows<const R: usize>(w: &[Block], p: &[Six], out: &mut [[f32; 6]]) -> bool {
+        apply_zmm::<R>(w, p, out)
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn apply_corrected<const R: usize>(
+        w: &[Block],
+        p: &[Corrected],
+        out: &mut [[f32; 6]],
+    ) -> bool {
+        apply_zmm::<R>(w, p, out)
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn apply_zmm<const R: usize>(w: &[Block], p: &[impl Columns], out: &mut [[f32; 6]]) -> bool {
         if !(1..=4).contains(&R) || p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len())
         {
             return false;

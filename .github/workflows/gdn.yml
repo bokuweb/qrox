@@ -24,4 +24,4 @@ jobs:
       - if: steps.cpu.outputs.supported == 'true'
         env:
           RUSTFLAGS: -C target-cpu=native
-        run: cargo test --release --locked --bin qrox -- pair_rows_match profile_row_pairs profile_row_workers profile_temporal_locality profile_temporal_layers fused_convolution_and_packing router_rows_preserve profile_router_tiles --include-ignored --test-threads=1 --nocapture
+        run: cargo test --release --locked --bin qrox -- pair_rows_match profile_row_pairs profile_row_workers profile_temporal_locality profile_temporal_layers profile_bias6 fused_convolution_and_packing router_rows_preserve profile_router_tiles --include-ignored --test-threads=1 --nocapture

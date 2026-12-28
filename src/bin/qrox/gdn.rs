@@ -1726,6 +1726,24 @@ fn profile_temporal_locality() {
 #[test]
 #[ignore = "GDN with projections using real or synthetic weights"]
 fn profile_temporal_layers() {
+    profile_layers(false)
+}
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+#[ignore = "VNNI activation bias versus weight bias"]
+fn profile_bias6() {
+    profile_layers(true)
+}
+#[cfg(all(test, feature = "runtime"))]
+fn profile_layers(bias: bool) {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .stack_size(8 << 20)
@@ -1762,7 +1780,65 @@ fn profile_temporal_layers() {
             })
             .collect()
     };
-    let count = if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
+    #[cfg(all(
+        test,
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    if bias {
+        use crate::parallel::{matvec6, BIAS6};
+        for input in [true, false] {
+            let matrix = |l: usize| {
+                if input {
+                    &layers[l].qkvz
+                } else {
+                    &layers[l].out
+                }
+            };
+            let m = matrix(0);
+            let x = &m.blocks[..m.width * 6 / 32];
+            let mut ys = vec![vec![[0.; 6]; m.rows * 3]; 5];
+            let mut times = vec![vec![]; 5];
+            for t in 0..25 {
+                for i in 0..5 {
+                    let mode = (i + t) % 5;
+                    pool.broadcast(|_| BIAS6.set(mode));
+                    let us = pool.install(|| {
+                        let start = Instant::now();
+                        for (l, y) in ys[mode].chunks_exact_mut(m.rows).enumerate() {
+                            assert!(matvec6(&matrix(l).blocks, x, y));
+                        }
+                        start.elapsed().as_micros()
+                    });
+                    if t >= 5 {
+                        times[mode].push(us);
+                    }
+                }
+                for y in &ys[1..] {
+                    assert!(ys[0]
+                        .as_flattened()
+                        .iter()
+                        .zip(y.as_flattened())
+                        .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                }
+            }
+            let med = times
+                .iter_mut()
+                .map(|v| {
+                    v.sort_unstable();
+                    (v[9] + v[10]) / 2
+                })
+                .collect::<Vec<_>>();
+            println!("bias6_input={input} default_zmm2_bias234_us={med:?}");
+        }
+    }
+    let count = if bias {
+        5
+    } else if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
         4
     } else {
         2
@@ -1775,15 +1851,27 @@ fn profile_temporal_layers() {
         for i in 0..count {
             let mode = (i + t) % count;
             pool.broadcast(|_| {
-                KEEP_SIX.set(mode >= 2);
-                PREFETCH_SIX.set(mode == 3);
+                KEEP_SIX.set(bias || mode >= 2);
+                #[cfg(all(
+                    test,
+                    feature = "runtime",
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512vl",
+                    target_feature = "f16c",
+                    target_feature = "fma"
+                ))]
+                if bias {
+                    crate::parallel::BIAS6.set(mode);
+                }
+                PREFETCH_SIX.set(bias || mode == 3);
             });
             let elapsed = pool.install(|| {
                 let start = Instant::now();
                 for (l, m) in layers.iter().enumerate() {
                     let c = &mut caches[mode][l];
-                    c.temporal = mode > 0;
-                    c.stripe = mode >= 2;
+                    c.temporal = bias || mode > 0;
+                    c.stripe = bias || mode >= 2;
                     outputs[mode][l] = m.batch6(std::slice::from_mut(c), &x);
                 }
                 start.elapsed().as_micros()
@@ -1819,6 +1907,13 @@ fn profile_temporal_layers() {
             (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2
         })
         .collect();
+    if bias {
+        println!(
+            "bias6_real={} layers=3 default_zmm2_bias234_us={med:?}",
+            file.is_some()
+        );
+        return;
+    }
     println!(
         "temporal_real={} layers=3 separate_head_keep_prefetch_us={med:?}",
         file.is_some()
