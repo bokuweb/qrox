@@ -141,6 +141,7 @@ struct Execution {
     lookup: bool,
     draft36: bool,
     adaptive: bool,
+    retry: bool,
     rate_guard: bool,
     learned: bool,
     cold_guard: bool,
@@ -529,6 +530,7 @@ pub fn run(
     let fields = flags("QROX_FIELDS", "0")?;
     let rate_guard = flags("QROX_DRAFT_RATE", "0")?;
     let adaptive = flags("QROX_DRAFT_ADAPTIVE", "0")?;
+    let retry = flags("QROX_DRAFT_RETRY", "0")?;
     let draft36 = flags("QROX_DRAFT36", "0")?;
     let path = std::env::var_os("QROX_DFLASH");
     let lookup_tail = flags("QROX_LOOKUP_TAIL", "0")?;
@@ -913,6 +915,7 @@ pub fn run(
             fields: fields[round % fields.len()],
             draft36,
             adaptive,
+            retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             rate_guard: !six && count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
             draft_tail: if learned {
@@ -951,6 +954,7 @@ pub fn run(
             execution.ffn36, execution.template_only
         );
         println!("draft_adaptive={}", execution.adaptive);
+        println!("draft_retry={}", execution.retry);
         println!("ffn30={}", execution.wide);
         println!("prefill240={}", execution.prefill240);
         println!("prefill_tail={}", execution.prefill_tail);
@@ -1829,6 +1833,45 @@ fn draft(ids: &[u64]) -> Option<[u64; 5]> {
     distance.map(|gap| std::array::from_fn(|j| ids[size - gap + j % gap]))
 }
 
+// Only retry wide verification when the committed prefix can be reused.
+// Bound wasted work even if short predictions succeed but longer ones fail.
+struct DraftWindow {
+    cap: usize,
+    retries: usize,
+    streak: usize,
+}
+
+impl DraftWindow {
+    fn new(enabled: bool, recover: bool) -> Self {
+        Self {
+            cap: if enabled { 36 } else { 6 },
+            retries: if enabled && recover { 2 } else { 0 },
+            streak: 0,
+        }
+    }
+
+    fn observe(&mut self, width: usize, keep: usize) {
+        if keep < width {
+            self.streak = 0;
+            if width > 6 {
+                self.cap = 6;
+            }
+        } else if width == self.cap && width < 36 {
+            if width == 6 {
+                if self.retries == 0 {
+                    return;
+                }
+                self.streak += 1;
+                if self.streak < 2 {
+                    return;
+                }
+                self.retries -= 1;
+            }
+            self.cap = (2 * width).min(36);
+        }
+    }
+}
+
 // Build the chain off-cache. A missing chunk leaves the short draft usable.
 // Round up only when the last verification would replace four or five
 // scalar passes. At most two extra positions fit the checked cache margin.
@@ -2558,8 +2601,7 @@ impl Model {
         let guard = execution.rate_guard && execution.lookup && N == 1;
         let mut cooldown = 0;
         let mut resume = prompt + if guard { 3 } else { 0 };
-        // A rejected wide draft requires replay. Limit this cost to once per request.
-        let mut allow_long = N == 1 && execution.draft36;
+        let mut window = DraftWindow::new(N == 1 && execution.draft36, execution.retry);
         let mut replayed = 0;
         let mut drained = 0;
         let mut recovered = 0;
@@ -2723,12 +2765,13 @@ impl Model {
                         }
                         // Only chain deterministic candidates. The learned model
                         // predicts five tokens from committed context, never guesses.
+                        let limit = limit.min(window.cap);
                         let long = if learned_batch {
                             None
-                        } else if allow_long && execution.adaptive && limit >= 12 {
+                        } else if execution.adaptive && limit >= 12 {
                             let tokens = chain(&seq[0], guesses[0], limit, |row| candidate(row, 0));
                             (tokens.len() > 5).then_some(tokens)
-                        } else if allow_long && limit >= 36 {
+                        } else if limit >= 36 {
                             chain36(&seq[0], guesses[0], |row| candidate(row, 0)).map(Vec::from)
                         } else {
                             None
@@ -2776,6 +2819,9 @@ impl Model {
                         attempts += N;
                     }
                 }
+            }
+            if learned_batch || snapshot.is_none() {
+                window.streak = 0;
             }
             let end = if snapshot.is_some() {
                 pos + width
@@ -2974,15 +3020,15 @@ impl Model {
                             }
                         }
                     });
+                if N == 1 && !learned_batch {
+                    window.observe(width, keep[0]);
+                }
                 let advance = *keep.iter().min().unwrap();
                 pos = pos - width + advance;
                 for i in 0..N {
                     offsets[i] += keep[i] - advance;
                     if keep[i] == width {
                         continue;
-                    }
-                    if width > 6 {
-                        allow_long = false;
                     }
                     if !execution.learned {
                         if reuse && (execution.example || execution.fields) {
@@ -3690,6 +3736,108 @@ fn draft_rate_counts_committed_tokens_and_caps_backoff() {
 }
 
 #[test]
+fn wide_retry_budget() {
+    for (enabled, recover) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut w = DraftWindow::new(enabled, recover);
+        assert_eq!(w.cap, if enabled { 36 } else { 6 });
+        for retry in 0..4 {
+            w.observe(w.cap, 1);
+            for keep in [6, 2, 6] {
+                w.observe(6, keep);
+                assert_eq!(w.cap, 6);
+            }
+            w.observe(6, 6);
+            if enabled && recover && retry < 2 {
+                assert_eq!(w.cap, 12);
+                w.observe(6, 6);
+                assert_eq!(w.cap, 12);
+                w.observe(12, 12);
+                assert_eq!(w.cap, 24);
+                w.observe(24, 24);
+                assert_eq!(w.cap, 36);
+            } else {
+                assert_eq!(w.cap, 6);
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_wide_retry() {
+    let saved = tokens(
+        include_str!("../../../profiles/m1-qwen4/replay/parcel.ids"),
+        1,
+    )
+    .unwrap()
+    .remove(0);
+    let plan: Vec<_> = saved.iter().copied().cycle().take(906).collect();
+    let run = |out: &[u64], recover| {
+        let mut w = DraftWindow::new(true, recover);
+        let mut row = vec![out[0]];
+        let mut resume = 0;
+        let mut stats = [0usize; 3];
+        while row.len() < out.len() {
+            let n = row.len();
+            stats[0] += 1;
+            let limit = w.cap.min(out.len() - n);
+            let candidate = |ids: &[u64]| fields::candidate(&plan, ids, n < resume, true);
+            if let Some(first) = candidate(&row).filter(|_| limit >= 6) {
+                let guesses = chain(&row, first, limit, candidate);
+                let width = guesses.len() + 1;
+                row.extend(guesses);
+                macro_rules! verify {
+                    ($k:literal) => {
+                        commit_limit::<$k>(&mut row, out[n..n + $k].try_into().unwrap(), $k).0
+                    };
+                }
+                let keep = match width {
+                    6 => verify!(6),
+                    12 => verify!(12),
+                    18 => verify!(18),
+                    24 => verify!(24),
+                    30 => verify!(30),
+                    36 => verify!(36),
+                    _ => unreachable!(),
+                };
+                stats[1] += width - keep;
+                stats[2] += usize::from(width > 6);
+                w.observe(width, keep);
+                if keep < width {
+                    resume = row.len() + 9;
+                }
+            } else {
+                w.streak = 0;
+                row.push(out[n]);
+            }
+        }
+        assert_eq!(row, out);
+        stats
+    };
+    assert_eq!(run(&plan, false), run(&plan, true));
+    for edit in ["insert", "delete", "replace"] {
+        let mut totals = [[0; 3]; 2];
+        for i in (0..plan.len()).step_by(11) {
+            let mut out = plan.clone();
+            match edit {
+                "insert" => out.insert(i, 42),
+                "delete" => {
+                    out.remove(i);
+                }
+                _ => out[i] = 42,
+            }
+            for (k, total) in totals.iter_mut().enumerate() {
+                for (sum, v) in total.iter_mut().zip(run(&out, k == 1)) {
+                    *sum += v;
+                }
+            }
+        }
+        println!("{edit} {totals:?}");
+        assert!(totals[1][0] < totals[0][0]);
+        assert_eq!(totals[1][1], totals[0][1]);
+    }
+}
+
+#[test]
 fn replay_plan_edits() {
     let read = |file: &str| {
         tokens(
@@ -3934,4 +4082,64 @@ fn replay_six_plan_edits() {
     }
     println!("six_replacements={totals:?}");
     assert!(totals[1].iter().sum::<usize>() < totals[0].iter().sum::<usize>());
+}
+
+#[test]
+#[ignore = "requires the first Qwen4 shard"]
+fn profile_wide_retry() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(16 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            let mut r =
+                BufReader::new(File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap());
+            let idx = Index::scan(&mut r).unwrap();
+            let m = Linear::<gdn::Layer>::load(&mut r, &idx, 0).unwrap();
+            let mut times = [vec![], vec![]];
+            for rep in 0..10 {
+                let tile: Vec<Position<1>> = samples()
+                    .into_iter()
+                    .flatten()
+                    .cycle()
+                    .skip(rep)
+                    .take(120)
+                    .map(|x| ([x], [[0.; 2048]]))
+                    .collect();
+                let mut pair = [tile.clone(), tile];
+                for j in 0..2 {
+                    let i = (rep + j) % 2;
+                    let mut cache = [gdn::Cache::default()];
+                    cache[0].set_fusion(true);
+                    let mut window = DraftWindow::new(true, i == 1);
+                    window.observe(36, 1);
+                    let mut pending = &mut pair[i][..];
+                    let mut stages = [Duration::ZERO; 3];
+                    let start = Instant::now();
+                    while !pending.is_empty() {
+                        let width = window.cap.min(pending.len());
+                        let (batch, rest) = pending.split_at_mut(width);
+                        tile_block(
+                            &m,
+                            &mut cache,
+                            batch,
+                            &mut stages,
+                            Schedule::Grouped { parallel_mix: true },
+                            if width == 6 { 0 } else { width },
+                            false,
+                            false,
+                            None,
+                        );
+                        pending = rest;
+                        window.observe(width, width);
+                    }
+                    if rep >= 2 {
+                        times[i].push(start.elapsed().as_micros());
+                    }
+                }
+                assert!(pair[0] == pair[1], "residual mismatch");
+            }
+            println!("120 positions, short/retry us {times:?}");
+        });
 }
