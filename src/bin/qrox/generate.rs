@@ -223,7 +223,10 @@ pub fn run(
         return Err(invalid());
     }
     let gdn_stripes = flags("QROX_GDN16", "0")?;
-    if (stripes.contains(&true) || gdn_stripes.contains(&true)) && (!NATIVE_VNNI || six) {
+    let gdn_outputs = flags("QROX_GDN_OUT16", "0")?;
+    if (stripes.contains(&true) || gdn_stripes.contains(&true) || gdn_outputs.contains(&true))
+        && (!NATIVE_VNNI || six)
+    {
         return Err(invalid());
     }
     let ffn36 = flags("QROX_FFN36", "0")?;
@@ -613,7 +616,8 @@ pub fn run(
             return Err(invalid());
         }
         let gdn16 = gdn_stripes[round % gdn_stripes.len()];
-        println!("head16={stripe} gdn16={gdn16}");
+        let out16 = gdn_outputs[round % gdn_outputs.len()];
+        println!("head16={stripe} gdn16={gdn16} gdn_out16={out16}");
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -646,7 +650,7 @@ pub fn run(
                     .layers
                     .iter_mut()
                     .map(|layer| match layer {
-                        Block::Gdn(m) => m.attn.stripe_input(gdn16),
+                        Block::Gdn(m) => m.attn.stripe_projections(gdn16, out16),
                         Block::Qsa(_) => 0,
                     })
                     .sum()

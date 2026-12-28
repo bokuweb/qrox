@@ -18,6 +18,76 @@ const H: usize = 32;
 const V: usize = D * H;
 const EPS: f32 = 1e-6;
 
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[derive(Default)]
+struct Projections {
+    input: Projection<64>,
+    output: Projection<128>,
+}
+
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[derive(Default)]
+struct Projection<const B: usize> {
+    enabled: bool,
+    panels: Vec<qrox::q8::Panel16<B>>,
+}
+
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+impl<const B: usize> Projection<B> {
+    fn configure(&mut self, enabled: bool, blocks: &[qrox::q8::Block]) -> usize {
+        use rayon::prelude::*;
+        self.enabled = enabled;
+        if !enabled || !self.panels.is_empty() {
+            return 0;
+        }
+        assert_eq!(blocks.len() % (16 * B), 0);
+        self.panels = blocks
+            .par_chunks_exact(16 * B)
+            .map(qrox::q8::Panel16::pack)
+            .collect();
+        std::mem::size_of_val(self.panels.as_slice())
+    }
+    fn project(&self, x: &[qrox::q8::Block], y: &mut [f32]) {
+        use rayon::prelude::*;
+        assert_eq!(x.len(), B);
+        let packed = std::array::from_fn(|i| qrox::q8::Single::pack(&x[i]));
+        let (dst, tail) = y.as_chunks_mut::<16>();
+        assert!(tail.is_empty());
+        assert_eq!(dst.len(), self.panels.len());
+        if crate::parallel::active() {
+            dst.par_iter_mut()
+                .zip_eq(&self.panels)
+                .with_min_len(512 / B)
+                .for_each(|(o, w)| w.score(&packed, o));
+        } else {
+            for (o, w) in dst.iter_mut().zip(&self.panels) {
+                w.score(&packed, o);
+            }
+        }
+    }
+}
+
 pub struct Layer {
     #[cfg(all(
         feature = "runtime",
@@ -27,7 +97,7 @@ pub struct Layer {
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    stripes: (bool, Vec<qrox::q8::Head16>),
+    stripes: Projections,
     qkvz: Matrix,
     ba: Matrix,
     out: Matrix,
@@ -109,19 +179,9 @@ impl Layer {
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    pub(super) fn stripe_input(&mut self, enabled: bool) -> usize {
-        use rayon::prelude::*;
-        self.stripes.0 = enabled;
-        if !enabled || !self.stripes.1.is_empty() {
-            return 0;
-        }
-        self.stripes.1 = self
-            .qkvz
-            .blocks
-            .par_chunks_exact(16 * 64)
-            .map(qrox::q8::Head16::pack)
-            .collect();
-        std::mem::size_of_val(self.stripes.1.as_slice())
+    pub(super) fn stripe_projections(&mut self, input: bool, output: bool) -> usize {
+        self.stripes.input.configure(input, &self.qkvz.blocks)
+            + self.stripes.output.configure(output, &self.out.blocks)
     }
     fn input_projection(&self, x: &[qrox::q8::Block], y: &mut [f32]) {
         #[cfg(all(
@@ -132,26 +192,24 @@ impl Layer {
             target_feature = "f16c",
             target_feature = "fma"
         ))]
-        if self.stripes.0 {
-            use rayon::prelude::*;
-            let packed = std::array::from_fn(|i| qrox::q8::Single::pack(&x[i]));
-            let (dst, tail) = y.as_chunks_mut::<16>();
-            assert!(tail.is_empty());
-            let panels = &self.stripes.1;
-            assert_eq!(dst.len(), panels.len());
-            if crate::parallel::active() {
-                dst.par_iter_mut()
-                    .zip_eq(panels)
-                    .with_min_len(8)
-                    .for_each(|(o, w)| w.score(&packed, o));
-            } else {
-                for (o, w) in dst.iter_mut().zip(panels) {
-                    w.score(&packed, o)
-                }
-            }
-            return;
+        if self.stripes.input.enabled {
+            return self.stripes.input.project(x, y);
         }
         assert!(matvec(&self.qkvz.blocks, x, y));
+    }
+    fn output_projection(&self, x: &[qrox::q8::Block], y: &mut [f32]) {
+        #[cfg(all(
+            feature = "runtime",
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if self.stripes.output.enabled {
+            return self.stripes.output.project(x, y);
+        }
+        assert!(matvec(&self.out.blocks, x, y));
     }
     pub fn prepare(&self, h: &mut History, x: &[f32; 2048]) -> Input {
         let blocks = x.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
@@ -256,7 +314,7 @@ impl Layer {
         self.gate(input, y);
         let blocks = y.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
         let mut out = [0.; 2048];
-        assert!(matvec(&self.out.blocks, &blocks, &mut out));
+        self.output_projection(&blocks, &mut out);
         out
     }
 }
@@ -946,7 +1004,8 @@ impl Layer {
         ))]
         let packed = self
             .stripes
-            .0
+            .input
+            .enabled
             .then(|| std::array::from_fn(|i| qrox::q8::Single::pack(&input[i])));
         let project = |i: usize| {
             let mut row = [0.; D];
@@ -958,7 +1017,7 @@ impl Layer {
                 target_feature = "fma"
             ))]
             if let Some(x) = &packed {
-                let panels = &self.stripes.1[i * (D / 16)..][..D / 16];
+                let panels = &self.stripes.input.panels[i * (D / 16)..][..D / 16];
                 for (w, o) in panels.iter().zip(row.as_chunks_mut::<16>().0) {
                     w.score(x, o);
                 }
@@ -974,7 +1033,7 @@ impl Layer {
         };
         let blocks = self.pair_pipeline(cache, &ba, project);
         let mut out = [0.; 2048];
-        assert!(matvec(&self.out.blocks, &blocks, &mut out));
+        self.output_projection(&blocks, &mut out);
         out
     }
 
@@ -1072,7 +1131,7 @@ impl Layer {
         if !cache.history.serial && crate::parallel::active() {
             let blocks = self.packed_heads(&mut cache.state, &inp);
             let mut out = [0.; 2048];
-            assert!(matvec(&self.out.blocks, &blocks, &mut out));
+            self.output_projection(&blocks, &mut out);
             return out;
         }
         let mut y = cache.state.step::<true>(&inp);
@@ -1846,9 +1905,15 @@ fn measure_single_layer(layer: &mut Layer, real: bool, threads: usize, rows: usi
     ))]
     let count = {
         let start = Instant::now();
-        assert_eq!(layer.stripe_input(true), 26738688);
+        assert_eq!(layer.stripe_projections(true, false), 26738688);
         println!("gdn16_pack_ms={:.2}", start.elapsed().as_secs_f64() * 1e3);
-        6
+        let start = Instant::now();
+        assert_eq!(layer.stripe_projections(true, true), 8912896);
+        println!(
+            "gdn_out16_pack_ms={:.2}",
+            start.elapsed().as_secs_f64() * 1e3
+        );
+        12
     };
     let mut caches = vec![Cache::default(); count];
     let mut times = vec![Vec::new(); count];
@@ -1864,7 +1929,7 @@ fn measure_single_layer(layer: &mut Layer, real: bool, threads: usize, rows: usi
                 target_feature = "f16c",
                 target_feature = "fma"
             ))]
-            assert_eq!(layer.stripe_input(i >= 3), 0);
+            assert_eq!(layer.stripe_projections(i / 3 % 2 == 1, i >= 6), 0);
             caches[i].pipeline = i % 3 != 0;
             caches[i].pipeline32 = i % 3 == 2;
             let start = Instant::now();
@@ -1897,7 +1962,7 @@ fn measure_single_layer(layer: &mut Layer, real: bool, threads: usize, rows: usi
         })
         .collect::<Vec<_>>();
     println!(
-        "gdn16_step real={} threads={threads} rows={rows} plain_pair_split_then_repacked_ns={t:?}",
+        "gdn16_step real={} threads={threads} rows={rows} plain_pair_split_by_original_input_output_both_ns={t:?}",
         real
     );
 }
