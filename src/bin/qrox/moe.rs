@@ -1263,7 +1263,7 @@ impl Layer {
                     Router::Compact(w) if self.paired_router => {
                         #[cfg(target_arch = "x86_64")]
                         {
-                            paired_router::<4>(w, *group)
+                            paired_router::<8>(w, *group)
                         }
                         #[cfg(not(target_arch = "x86_64"))]
                         {
