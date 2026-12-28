@@ -1462,14 +1462,16 @@ fn rust_example(ids: &[u64]) -> usize {
             if ids[a - 2..a] != ids[n - 2..] {
                 continue;
             }
-            for i in n.saturating_sub(8192).max(1)..a.saturating_sub(2 * w + 1) {
+            for i in n.saturating_sub(8192).max(1)..a.saturating_sub(w + 5) {
                 let sep = ids[i - 1];
                 if sep != ids[n - glue]
                     && ids[i + w] == sep
-                    && ids[i + 2 * w + 1] == sep
                     && ids[i..i + w] == ids[a..a + w]
                     && !ids[i..i + w].contains(&sep)
-                    && !ids[i + w + 1..i + 2 * w + 1].contains(&sep)
+                    && matches!(
+                        ids[i + w + 1..a].iter().take(33).position(|&v| v == sep),
+                        Some(4..=32)
+                    )
                 {
                     if found != 0 {
                         return 0;
@@ -1506,14 +1508,14 @@ fn example_plan(ids: &[u64]) -> Option<Vec<u64>> {
     let (i, w, g) = (code / 2048, code / 32 % 64, code % 32);
     let sep = ids[i - 1];
     let mut out = Vec::new();
-    for row in ids[i + w + 1..ids.len() - g - w].chunks_exact(w + 1) {
-        if row[w] != sep || row[..w].contains(&sep) {
+    for row in ids[i + w + 1..ids.len() - g - w].split_inclusive(|&v| v == sep) {
+        if !(5..=33).contains(&row.len()) || row.last() != Some(&sep) {
             break;
         }
         if !out.is_empty() {
             out.extend_from_slice(&ids[ids.len() - g..]);
         }
-        out.extend_from_slice(&row[..w]);
+        out.extend_from_slice(&row[..row.len() - 1]);
     }
     Some(out)
 }
@@ -3043,4 +3045,20 @@ fn example_requires_unique_source_and_matching_wrapper() {
     assert_eq!(example_plan(&[table.as_slice(), &prompt].concat()), None);
     *prompt.last_mut().unwrap() = 53;
     assert_eq!(example_plan(&prompt), None);
+}
+
+#[test]
+fn example_variable_widths() {
+    for width in 0..=35 {
+        let mut ids = vec![90, 1, 2, 3, 4, 90];
+        ids.extend(std::iter::repeat_n(5, width));
+        ids.extend([90, 6, 7, 8, 9, 90, 50, 51, 1, 2, 3, 4, 52, 50, 51]);
+        assert_eq!(example(&ids), rust_example(&ids));
+        let mut expected = vec![5; width];
+        expected.extend([52, 50, 51, 6, 7, 8, 9]);
+        assert_eq!(
+            example_plan(&ids),
+            (4..=32).contains(&width).then_some(expected)
+        );
+    }
 }
