@@ -82,3 +82,24 @@ QROX_EXAMPLE=0,1,1,0,0,1 QROX_THREADS=4,4,4,4,4,4 QROX_PREDICT=24 \
 cargo test --locked --bin qrox replay_plan_edits -- --nocapture
 QROX_BLOOD=1 cargo test --locked --bin qrox replay_plan_edits -- --nocapture
 ```
+
+## 単独生成の末尾をまとめる実験
+
+`QROX_LOOKUP_TAIL=1` は単独の lookup で、残り4〜5個を6位置で検証できるようにする。`QROX_DRAFT_ADAPTIVE=1` の場合は残り10〜11、16〜17、22〜23、28〜29、34〜35個も、それぞれ次の6の倍数までまとめられる。固定36位置を使う場合は34〜35個にも対応。必要な候補が揃い、コンテキストと密な Attention のキャッシュに2位置分の余裕がある場合のみ有効。出力上限までに最初の不一致があれば本体の訂正を採用する。6系列には適用しない。DFlash は従来の `QROX_DFLASH_TAIL` で制御する。いずれも既定は無効。
+
+```sh
+cargo build --release --locked --bin qrox
+QROX_THREADS=4,4,4,4 QROX_DRAFT_ADAPTIVE=1 QROX_LOOKUP_TAIL=0,1,1,0 \
+QROX_EXAMPLE=1 QROX_PREDICT=24 target/release/qrox "$MODEL" --generate profiles/m1-qwen4/variable.ids
+```
+
+M1 Pro 32 GiB、Rust、UD-Q4_K_M、97入力。全4回で [保存済みの通常生成](replay/variable.ids) と24個のIDが一致。最初の1個を除いた23個の生成区間を比較した。無効時は18位置の検証と通常生成5回、有効時は24位置の検証1回で終了。表は実行順。
+
+|末尾一括|採用/候補|生成 ms|CPU ms|出力層 ms|major faults|tok/s|
+|---|---:|---:|---:|---:|---:|---:|
+|無|17/17|9340.38|5243.43|448.56|77599|2.462|
+|有|23/23|9750.28|5785.45|160.79|150818|2.359|
+|有|23/23|3930.77|4322.29|168.82|80654|5.851|
+|無|17/17|4940.05|4762.53|196.39|87155|4.656|
+
+出力層の時間は両回で減少。生成区間の合計は無効14.28秒、有効13.68秒で、CPU時間の合計は無効10.01秒、有効10.11秒。ページフォルトの振れが大きく、安定した高速化は未確認。長い出力でも適用できるのは最後の1回だけで、入力処理には効果がない。

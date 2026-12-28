@@ -525,6 +525,7 @@ pub fn run(
     let adaptive = flags("QROX_DRAFT_ADAPTIVE", "0")?;
     let draft36 = flags("QROX_DRAFT36", "0")?;
     let path = std::env::var_os("QROX_DFLASH");
+    let lookup_tail = flags("QROX_LOOKUP_TAIL", "0")?;
     let draft_tail = flags("QROX_DFLASH_TAIL", "0")?;
     let cold_guard = flags("QROX_DFLASH_BACKOFF", "1")?;
     let learned = flags("QROX_DFLASH_ENABLE", if path.is_some() { "1" } else { "0" })?;
@@ -899,7 +900,11 @@ pub fn run(
             adaptive,
             rate_guard: !six && count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
-            draft_tail: draft_tail[round % draft_tail.len()],
+            draft_tail: if learned {
+                draft_tail[round % draft_tail.len()]
+            } else {
+                lookup_tail[round % lookup_tail.len()]
+            },
             cold_guard: cold_guard[round % cold_guard.len()],
             lookup_first,
             lookup: learned || draft36 || lookup_first,
@@ -1742,6 +1747,16 @@ fn draft(ids: &[u64]) -> Option<[u64; 5]> {
 }
 
 // Build the chain off-cache. A missing chunk leaves the short draft usable.
+// Round up only when the last verification would replace four or five
+// scalar passes. At most two extra positions fit the checked cache margin.
+fn draft_limit(remaining: usize, tail: bool) -> usize {
+    if tail && remaining <= 35 && remaining % 6 >= 4 {
+        remaining.next_multiple_of(6)
+    } else {
+        remaining
+    }
+}
+
 fn chain(
     ids: &[u64],
     first: [u64; 5],
@@ -1770,6 +1785,7 @@ fn chain36(
 }
 
 // Emit the matching prefix and exactly one token from the model.
+#[cfg(test)]
 fn commit_draft<const W: usize>(row: &mut Vec<u64>, verified: [u64; W]) -> usize {
     commit_limit(row, verified, W).0
 }
@@ -1797,23 +1813,42 @@ fn commit_limit<const W: usize>(
 
 #[test]
 fn final_verification_respects_budget_and_first_mismatch() {
-    for budget in 1..=6 {
-        for matched in 0..=5 {
-            let mut row = vec![99, 1, 2, 3, 4, 5];
-            let verified: [u64; 6] = std::array::from_fn(|j| {
-                if j < matched {
-                    j as u64 + 1
-                } else {
-                    100 + j as u64
-                }
-            });
-            let n = budget.min(matched + 1);
-            assert_eq!(
-                commit_limit(&mut row, verified, budget),
-                (n, matched.min(budget))
-            );
-            assert_eq!(row[0], 99);
-            assert_eq!(&row[1..], &verified[..n]);
+    for n in 0..=72 {
+        assert_eq!(draft_limit(n, false), n);
+        let padded = draft_limit(n, true);
+        assert!((n..=n + 2).contains(&padded));
+        if n <= 35 && n % 6 >= 4 {
+            assert_eq!(padded, n.next_multiple_of(6));
+        } else {
+            assert_eq!(padded, n);
+        }
+    }
+    for_width::<6>();
+    for_width::<12>();
+    for_width::<18>();
+    for_width::<24>();
+    for_width::<30>();
+    for_width::<36>();
+    fn for_width<const W: usize>() {
+        for budget in 1..=W {
+            for matched in 0..W {
+                let mut row = vec![99];
+                row.extend(1..W as u64);
+                let verified: [u64; W] = std::array::from_fn(|j| {
+                    if j < matched {
+                        j as u64 + 1
+                    } else {
+                        100 + j as u64
+                    }
+                });
+                let n = budget.min(matched + 1);
+                assert_eq!(
+                    commit_limit(&mut row, verified, budget),
+                    (n, matched.min(budget))
+                );
+                assert_eq!(row[0], 99);
+                assert_eq!(&row[1..], &verified[..n]);
+            }
         }
     }
 }
@@ -2237,7 +2272,8 @@ impl Model {
         let mut qsa: Vec<[qsa::Cache; N]> = (0..10)
             .map(|_| std::array::from_fn(|_| Default::default()))
             .collect();
-        let mut tail_available = N == 1 && execution.learned && execution.draft_tail;
+        let mut tail_available =
+            N == 1 && execution.lookup && execution.draft_tail && ids[0].len() + count + 2 <= 32768;
         let dense = execution.skip_index && qsa::dense_only(ids, count);
         // Never run padded positions past the dense-only cache boundary.
         if dense && !qsa::dense_only(ids, count.saturating_add(2)) {
@@ -2245,6 +2281,8 @@ impl Model {
         }
         if execution.learned {
             println!("dflash_tail={tail_available}");
+        } else if execution.lookup {
+            println!("lookup_tail={tail_available}");
         }
         println!("qsa_dense_only={dense}");
         for cache in qsa.iter_mut().flatten() {
@@ -2420,7 +2458,8 @@ impl Model {
                     }
                     break;
                 }
-                if pos >= resume && (remaining >= 6 || (tail_available && remaining >= 4)) {
+                let limit = draft_limit(remaining, tail_available);
+                if pos >= resume && limit >= 6 {
                     if remaining < 6 {
                         budget = remaining;
                         tail_available = false;
@@ -2466,17 +2505,20 @@ impl Model {
                         }
                     }
                     if let Some(guesses) = predictions {
-                        let long = if allow_long && execution.adaptive && remaining >= 12 {
-                            let tokens =
-                                chain(&seq[0], guesses[0], remaining, |row| candidate(row, 0));
+                        let long = if allow_long && execution.adaptive && limit >= 12 {
+                            let tokens = chain(&seq[0], guesses[0], limit, |row| candidate(row, 0));
                             (tokens.len() > 5).then_some(tokens)
-                        } else if allow_long && remaining >= 36 {
+                        } else if allow_long && limit >= 36 {
                             chain36(&seq[0], guesses[0], |row| candidate(row, 0)).map(Vec::from)
                         } else {
                             None
                         };
                         if let Some(tokens) = long {
                             width = tokens.len() + 1;
+                            budget = remaining.min(width);
+                            if budget < width {
+                                tail_available = false;
+                            }
                             extra_drafted += width - 6;
                             long_attempts += 1;
                             seq[0].extend(tokens);
@@ -2605,7 +2647,9 @@ impl Model {
                     macro_rules! verify {
                         ($n:literal) => {{
                             let ids = crate::parallel::verify_grouped::<$n>(w, &packed, stream)?;
-                            keep[0] = commit_draft(&mut seq[0], ids);
+                            let (n, matched) = commit_limit(&mut seq[0], ids, budget);
+                            keep[0] = n;
+                            accepted += matched;
                             None
                         }};
                     }
@@ -2621,9 +2665,7 @@ impl Model {
                 } else {
                     None
                 };
-                if width > 6 {
-                    accepted += keep[0] - 1;
-                } else {
+                if width == 6 {
                     for i in 0..N {
                         let verified = if let Some(ref ids) = joint {
                             ids.as_chunks::<6>().0[i]
