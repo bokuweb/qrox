@@ -44,3 +44,23 @@ cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocaptu
 # QROX_FIRST_SHARD に UD-Q4_K_M の先頭 GGUF を指定
 cargo test --locked --release --bin qrox profile_real_ffn -- --ignored --nocapture
 ```
+
+## 同じ Expert が処理する入力の作業領域を再利用
+
+`QROX_REUSE_GROUPS=1` で、同一 Expert に2〜30位置が割り当てられた場合に、入力、gate、up、中間量子化、行分割用の一時領域をワーカーごとに再利用する。1位置では従来のスタック上の計算を使う。再帰的に別の仕事を実行する場合は独立した領域を使う。入力と中間値の合計は1位置7016バイトで、6位置なら42096バイト。行分割時は6位置でさらに49152バイト使う。これは使用要素のサイズで、Vec の余剰容量や再入時の追加分は含まない。解放を遅らせるため RSS の削減は保証しない。
+
+M1 Pro、4スレッド。合成 Expert のみの時間を µs で示す。各設定10回の中央値を5起動分集め、その中央値を取った。Q4_K は down に Q6_K を使う。全出力のビット一致を確認した。
+
+| 位置 | Expert 数 | Q4_K 無効 → 有効 | Q6_K 無効 → 有効 |
+|---:|---:|---:|---:|
+| 6 | 17 | 911 → 906 | 1111 → 1088 |
+| 6 | 31 | 1170 → 1142 | 1418 → 1377 |
+| 30 | 48 | 6057 → 6051 | 7384 → 7390 |
+
+```sh
+cargo test --locked --release --bin qrox profile_expert_scratch -- --ignored --nocapture
+# QROX_FIRST_SHARD に UD-Q4_K_M の先頭 GGUF を設定して実行
+cargo test --locked --release --bin qrox profile_real_ffn -- --ignored --nocapture
+```
+
+UD-Q4_K_M 第0層の実重みと合成入力で、FFN 全体の「併用」と、そこに作業領域の再利用を加えた場合を比較した。各起動で最初の8回を除く16回の中央値を取り、5起動の中央値を示す。6位置は1373 → 1321 µs、30位置は5470 → 5447 µs。どちらも5回中3回だけ短縮した。6位置の無効時だけでも1174〜4169 µsと変動が大きく、3回目は4169 → 6472 µsに悪化した。全設定で出力はビット一致。安定した短縮を確認できず既定は無効。生成全体や AMD での速度は未測定。

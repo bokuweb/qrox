@@ -663,6 +663,22 @@ impl Matrix {
     }
 }
 #[cfg(feature = "runtime")]
+#[derive(Default)]
+struct GroupScratch {
+    q: Vec<[Input; 8]>,
+    a: Vec<[f32; 512]>,
+    b: Vec<[f32; 512]>,
+    h: Vec<[Input; 2]>,
+    tmp: Vec<[f32; 1024]>,
+}
+#[cfg(feature = "runtime")]
+thread_local! {
+    pub(super) static REUSE_GROUPS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    static SCRATCH: std::cell::Cell<GroupScratch> = const {std::cell::Cell::new(GroupScratch {
+        q: Vec::new(), a: Vec::new(), b: Vec::new(), h: Vec::new(), tmp: Vec::new()
+    })};
+}
+#[cfg(feature = "runtime")]
 fn group_run(
     weights: &[Matrix; 3],
     jobs: &[(usize, usize)],
@@ -675,22 +691,36 @@ fn group_run(
         return;
     }
     let [gate, up, down] = weights;
-    let q: Vec<_> = jobs.iter().map(|&(_, slot)| inputs[slot / 8]).collect();
-    let mut a = vec![[0.; 512]; q.len()];
-    let mut b = vec![[0.; 512]; q.len()];
+    // A worker can re-enter group_run during join. Take ownership across both joins.
+    let reuse = jobs.len() <= 30 && REUSE_GROUPS.get();
+    let mut scratch = if reuse {
+        SCRATCH.take()
+    } else {
+        GroupScratch::default()
+    };
+    let GroupScratch { q, a, b, h, tmp } = &mut scratch;
+    q.clear();
+    q.extend(jobs.iter().map(|&(_, slot)| inputs[slot / 8]));
+    if a.len() < q.len() {
+        a.resize(q.len(), [0.; 512]);
+        b.resize(q.len(), [0.; 512]);
+    }
+    let a = &mut a[..q.len()];
+    let b = &mut b[..q.len()];
     let halves = GROUP_HALVES.get() && jobs.len() <= 6;
     // Expose up to a stealing worker without splitting any quantization block.
     if halves || JOIN_PROJECTIONS.get() {
         rayon::join(
-            || gate.project_group(&q, &mut a, wide),
-            || up.project_group(&q, &mut b, wide),
+            || gate.project_group(q, a, wide),
+            || up.project_group(q, b, wide),
         );
     } else {
-        gate.project_group(&q, &mut a, wide);
-        up.project_group(&q, &mut b, wide);
+        gate.project_group(q, a, wide);
+        up.project_group(q, b, wide);
     }
-    let mut h = Vec::with_capacity(q.len());
-    for (row, u) in a.iter_mut().zip(&b) {
+    h.clear();
+    h.reserve(q.len());
+    for (row, u) in a.iter_mut().zip(b.iter()) {
         for (g, t) in row.iter_mut().zip(u) {
             *g = *g / (1. + (-*g).exp()) * t;
         }
@@ -701,18 +731,23 @@ fn group_run(
         // Keep all activations together so splitting output rows never
         // repeats weight unpacking. Each half owns complete dot products.
         let (lo, hi) = down.1.split_at(down.1.len() / 2);
-        let mut tmp = vec![[0.; 1024]; 2 * h.len()];
-        let (left, right) = tmp.split_at_mut(h.len());
+        if tmp.len() < 2 * h.len() {
+            tmp.resize(2 * h.len(), [0.; 1024]);
+        }
+        let (left, right) = tmp[..2 * h.len()].split_at_mut(h.len());
         rayon::join(
-            || down.project_rows(lo, &h, left, wide),
-            || down.project_rows(hi, &h, right, wide),
+            || down.project_rows(lo, h, left, wide),
+            || down.project_rows(hi, h, right, wide),
         );
         for ((dst, l), r) in out.iter_mut().zip(left).zip(right) {
             dst[..1024].copy_from_slice(l);
             dst[1024..].copy_from_slice(r);
         }
     } else {
-        down.project_group(&h, out, wide);
+        down.project_group(h, out, wide);
+    }
+    if reuse {
+        SCRATCH.set(scratch);
     }
 }
 #[cfg(feature = "runtime")]
@@ -2152,29 +2187,43 @@ fn group_halves_match_full_rows() {
     let jobs: Vec<_> = (0..6).map(|i| (0, i * 8)).collect();
     for (kind, size) in [(12, 144), (13, 176), (14, 210), (23, 136)] {
         let (_, weights) = fixture(kind, size, (kind, size), 17);
-        for n in [2, 3, 6] {
+        for n in [2, 6, 3, 5, 4] {
             let mut expected = vec![[0.; 2048]; n];
-            let mut actual = expected.clone();
-            for (enabled, out) in [(false, &mut expected), (true, &mut actual)] {
+            pool.broadcast(|_| {
+                GROUP_HALVES.set(false);
+                REUSE_GROUPS.set(false);
+                SHARE_Q45.set(true);
+                SHARE_IQ4.set(true);
+            });
+            pool.install(|| group_run(&weights, &jobs[..n], &inputs, &mut expected, false));
+            for (halves, reuse) in [(true, false), (false, true), (true, true)] {
+                let mut actual = vec![[f32::NAN; 2048]; n];
                 pool.broadcast(|_| {
-                    GROUP_HALVES.set(enabled);
-                    SHARE_Q45.set(true);
-                    SHARE_IQ4.set(true);
+                    GROUP_HALVES.set(halves);
+                    REUSE_GROUPS.set(reuse);
                 });
-                pool.install(|| group_run(&weights, &jobs[..n], &inputs, out, false));
+                pool.install(|| group_run(&weights, &jobs[..n], &inputs, &mut actual, false));
+                assert!(
+                    expected
+                        .as_flattened()
+                        .iter()
+                        .zip(actual.as_flattened())
+                        .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()),
+                    "kind={kind} n={n} halves={halves} reuse={reuse}"
+                );
             }
-            assert!(
-                expected
-                    .iter()
-                    .flatten()
-                    .zip(actual.iter().flatten())
-                    .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()),
-                "kind={kind} n={n}"
-            );
         }
     }
 }
 
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "synthetic grouped expert scratch benchmark"]
+fn profile_expert_scratch() {
+    profile_groups([17, 12, 1, 1], "scratch6");
+    profile_groups([4, 5, 3, 2, 1, 2], "scratch17");
+    profile_groups(HEAVY_BINS, "scratch30");
+}
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 #[ignore = "synthetic 30- and 120-position expert scheduling benchmark"]
@@ -2235,7 +2284,9 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
         .collect();
     let positions = if name == "balance82" {
         120
-    } else if name.starts_with("halves") || name == "expert_spread6" {
+    } else if name.starts_with("halves")
+        || matches!(name, "expert_spread6" | "scratch6" | "scratch17")
+    {
         6
     } else {
         30
@@ -2274,6 +2325,9 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
                     JOIN_PROJECTIONS.set(name.ends_with("_join"));
                     GROUP_HALVES.set(enabled);
                 });
+            }
+            if name.starts_with("scratch") {
+                pool.broadcast(|_| REUSE_GROUPS.set(enabled));
             }
             if name.starts_with("balance") {
                 pool.broadcast(|_| BALANCE_EXPERTS.set(enabled));
@@ -2515,7 +2569,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
         .collect();
     let kinds = layer.experts[0].each_ref().map(|m| m.0);
     for n in [1, 6, 30] {
-        let mut times: [Vec<u128>; 11] = Default::default();
+        let mut times: [Vec<u128>; 12] = Default::default();
         let mut distinct = 0;
         for round in 0..24 {
             let rows = &samples[round % 8];
@@ -2524,14 +2578,15 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
                 let mode = (round + shift) % times.len();
                 layer.parallel_router = matches!(mode, 1 | 4);
                 assert_eq!(
-                    layer.compact_router(matches!(mode, 2 | 3 | 5..=10)),
-                    matches!(mode, 2 | 3 | 5..=10)
+                    layer.compact_router(matches!(mode, 2 | 3 | 5..=11)),
+                    matches!(mode, 2 | 3 | 5..=11)
                 );
                 layer.spread_groups = mode >= 3;
                 pool.broadcast(|_| {
                     JOIN_PROJECTIONS.set(mode == 8);
                     REUSE_OUTPUTS.set(mode == 5);
-                    Q6_PACKED.set(mode >= 9);
+                    REUSE_GROUPS.set(mode == 11);
+                    Q6_PACKED.set(matches!(mode, 9 | 10));
                     Q6_CENTERED.set(match mode {
                         6 | 9 if q6::HAS_CENTERED => 6,
                         7 | 10 if q6::HAS_CENTERED => 2,
@@ -2585,7 +2640,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
             t.sort_unstable();
             (t[7] + t[8]) / 2
         });
-        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse_planesAndCentered_small_join_packed_packedSmall={us:?}",distinct as f32/16.);
+        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse_planesAndCentered_small_join_packed_packedSmall_scratch={us:?}",distinct as f32/16.);
     }
 }
 
