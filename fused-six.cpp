@@ -56,6 +56,9 @@ int main(int argc,char **argv) try {
         t.resize(n);
         return t;
     };
+    // The CPU backend pauses its previous pool on the next graph even
+    // after llama_detach_threadpool. Keep it alive through that switch.
+    ggml_threadpool_t previous=nullptr;
     std::string line;
     while(std::getline(std::cin,line)) {
         auto start=Clock::now();
@@ -98,6 +101,8 @@ int main(int argc,char **argv) try {
             }
         }
         decode();
+        if(previous) ggml_threadpool_free(previous);
+        previous=pool;
         std::vector<int> pending;
         json accepted=json::array();
         for(int s=0;s<width;s++) {
@@ -141,16 +146,14 @@ int main(int argc,char **argv) try {
             text.resize(n);
             answers.push_back(text);
         }
-        if(pool) {
-            llama_detach_threadpool(ctx);
-            ggml_threadpool_free(pool);
-        }
+        if(pool) llama_detach_threadpool(ctx);
         std::cout<<json{{"padding",padding},{"input_tokens",inputs},{"draft_tokens",candidates},{"matches",accepted},
                         {"fallback",misses},{"verify_seconds",verify},{"seconds",elapsed(start)},
                         {"answers",answers}}.dump()<<std::endl;
     }
     llama_batch_ext_free(batch);
     llama_free(ctx);
+    if(previous) ggml_threadpool_free(previous);
     llama_model_free(model);
     llama_backend_free();
 } catch(const std::exception &e) {
