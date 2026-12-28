@@ -37,13 +37,25 @@ fn main() {
             q8::matvec_rows::<12>,
             q8::matvec_rows::<16>,
         ];
-        let mut samples = [(); 5].map(|_| Vec::new());
+        let packed_kernels = [
+            q8::single_rows::<2>,
+            q8::single_rows::<4>,
+            q8::single_rows::<8>,
+            q8::single_rows::<12>,
+            q8::single_rows::<16>,
+        ];
+        let mut samples = [(); 10].map(|_| Vec::new());
         for round in 0..11 {
-            for step in 0..5 {
-                let m = (step + round) % 5;
+            for step in 0..10 {
+                let m = (step + round) % 10;
                 single.fill(f32::NAN);
                 let start = Instant::now();
-                assert!(kernels[m](black_box(&w), black_box(&x[..n]), &mut single));
+                if m < 5 {
+                    assert!(kernels[m](black_box(&w), black_box(&x[..n]), &mut single));
+                } else {
+                    let input: Vec<_> = black_box(&x[..n]).iter().map(q8::Single::pack).collect();
+                    assert!(packed_kernels[m - 5](black_box(&w), &input, &mut single));
+                }
                 let ns = start.elapsed().as_nanos();
                 if round > 0 {
                     samples[m].push(ns);
@@ -58,7 +70,11 @@ fn main() {
             t.sort_unstable();
             (t[4] + t[5]) / 2
         });
-        println!("single width={width} rows={rows} ns_2_4_8_12_16={med:?}");
+        println!(
+            "single width={width} rows={rows} ns_2_4_8_12_16={:?} packed_ns={:?}",
+            &med[..5],
+            &med[5..]
+        );
         let mut expected = vec![[0.; 6]; rows];
         assert!(q8::matvec6(&w, &x, &mut expected));
         let mut y = vec![[0.; 6]; rows];
