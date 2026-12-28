@@ -65,8 +65,15 @@ struct Execution {
     prefix: bool,
     branches: bool,
     tiled_head: bool,
-    verify36: bool,
+    verify36: Verification,
     prune: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Verification {
+    #[default]
+    Separate,
+    Joint,
+    Stream,
 }
 struct Model {
     layers: Vec<Block>,
@@ -215,7 +222,16 @@ pub fn run(
             "0"
         },
     )?;
-    let verify36 = flags("QROX_VERIFY36", "0")?;
+    let verify36 = std::env::var("QROX_VERIFY36")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|s| match s {
+            "0" => Ok(Verification::Separate),
+            "1" => Ok(Verification::Joint),
+            "stream" if NATIVE_VNNI && six => Ok(Verification::Stream),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
     let stripes = flags("QROX_HEAD16", "0")?;
     let streams = flags("QROX_MIX_STREAMS", "0")?;
@@ -609,7 +625,16 @@ pub fn run(
             "records={} columns={}",
             execution.records, execution.columns
         );
-        println!("verify36={}", execution.verify36);
+        if execution.verify36 == Verification::Stream
+            && (!execution.lookup || !execution.tiled_head || serial_six[round % serial_six.len()])
+        {
+            return Err(invalid());
+        }
+        println!(
+            "verify36={} stream36={}",
+            execution.verify36 != Verification::Separate,
+            execution.verify36 == Verification::Stream
+        );
         println!(
             "ffn36={} template_only={}",
             execution.ffn36, execution.template_only
@@ -1933,7 +1958,10 @@ impl Model {
             let timer = Instant::now();
             if let Some((old_ple, old_qsa)) = snapshot {
                 let mut keep = [0; N];
-                let joint = if N == 6 && execution.verify36 && execution.tiled_head {
+                let joint = if N == 6
+                    && execution.verify36 != Verification::Separate
+                    && execution.tiled_head
+                {
                     let mut packed = Vec::with_capacity(36 * 64);
                     for i in 0..6 {
                         let inputs: [Residual; 6] = std::array::from_fn(|t| tile[t].0[i]);
@@ -1943,7 +1971,11 @@ impl Model {
                             );
                         }
                     }
-                    Some(crate::parallel::verify36(&self.out.blocks, &packed)?)
+                    Some(crate::parallel::verify36(
+                        &self.out.blocks,
+                        &packed,
+                        execution.verify36 == Verification::Stream,
+                    )?)
                 } else {
                     None
                 };

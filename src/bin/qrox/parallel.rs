@@ -161,34 +161,29 @@ pub mod vnni {
                 t[0] as f64 / t[1] as f64
             );
         }
-        // Exercise both new paths even when the CPU picks a different one.
-        let mut reference = [0; 36];
-        let mut joint = [[0u128; 6]; 3];
-        for rep in 0..8 {
+        LARGE.set([None; 3]);
+        let mut joint = [[0u128; 10]; 2];
+        for rep in 0..12 {
             let x = &w[rep * 36 * 64..][..36 * 64];
-            for j in 0..3 {
-                let i = (rep + j) % 3;
-                LARGE.set([None, [None, Some(4), Some(5)][i], None]);
+            let mut outputs = [[0; 36]; 2];
+            for j in 0..2 {
+                let i = (rep + j) % 2;
                 let now = Instant::now();
-                let ids = verify36(w, x).unwrap();
+                outputs[i] = verify36(w, x, i == 1).unwrap();
                 if rep >= 2 {
                     joint[i][rep - 2] = now.elapsed().as_micros();
                 }
-                if j == 0 {
-                    reference = ids;
-                } else {
-                    assert_eq!(ids, reference);
-                }
-                for (group, expected) in x.chunks_exact(6 * 64).zip(ids.chunks_exact(6)) {
-                    assert_eq!(greedy::<6>(w, group).unwrap(), expected);
-                }
+            }
+            assert_eq!(outputs[0], outputs[1]);
+            for (group, expected) in x.chunks_exact(6 * 64).zip(outputs[1].chunks_exact(6)) {
+                assert_eq!(greedy::<6>(w, group).unwrap(), expected);
             }
         }
         let med = joint.map(|mut v| {
             v.sort_unstable();
-            (v[2] + v[3]) / 2
+            (v[4] + v[5]) / 2
         });
-        println!("joint36_default_zmm4_stream6_us={med:?}");
+        println!("joint36_default_stream6_us={med:?}");
         LARGE.set([None; 3]);
         let start = Instant::now();
         let stripes = w
@@ -233,10 +228,6 @@ pub mod vnni {
         q8::packed::apply512_rows::<2>,
     ];
 
-    pub(super) fn stream_head(width: usize, rows: usize) -> bool {
-        (width, rows) == LARGE_SHAPES[1] && LARGE.get()[1] == Some(5)
-    }
-
     fn measure_large(w: &[Block], zmm: bool, head: bool) -> [Option<usize>; 3] {
         let start = Instant::now();
         let base = usize::from(zmm);
@@ -248,7 +239,7 @@ pub mod vnni {
             }
             let x = &w[..width * 6];
             let weights = &w[..width * rows];
-            let count = 6;
+            let count = if slot == 1 { 4 } else { 6 };
             let mut times = vec![[0u128; 5]; count];
             let mut y = vec![[0.; 6]; rows.min(12288)];
             let mut reference = y.clone();
@@ -305,7 +296,7 @@ pub mod vnni {
             };
             choices[slot] = Some(pick);
             println!(
-                "large6 rows={rows} ns_ymm_zmm_zmm2_expanded_zmm4_stream6={med:?} base={base} choice={pick}"
+                "large6 rows={rows} ns_ymm_zmm_zmm2_expanded_optional_zmm4_stream6={med:?} base={base} choice={pick}"
             );
         }
         println!(
@@ -759,11 +750,7 @@ fn large_choice(
         if let Some(mode) = vnni::LARGE.get()[slot] {
             return (
                 mode == vnni::LARGE_KERNELS.len(),
-                if mode == 4 {
-                    Some(q8::packed::apply512_rows::<4>)
-                } else {
-                    vnni::LARGE_KERNELS.get(mode).copied()
-                },
+                vnni::LARGE_KERNELS.get(mode).copied(),
             );
         }
     }
@@ -817,11 +804,35 @@ fn head_kernel() -> fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool {
     kernel
 }
 
-pub fn verify36(w: &[Block], x: &[Block]) -> std::io::Result<[u64; 36]> {
+pub fn verify36(w: &[Block], x: &[Block], stream: bool) -> std::io::Result<[u64; 36]> {
     if x.is_empty() || !x.len().is_multiple_of(36) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let width = x.len() / 36;
+    if stream {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        {
+            let p: Vec<_> = x
+                .chunks_exact(6 * width)
+                .flat_map(q8::packed::corrected)
+                .collect();
+            return verify_tiles(w, width, &p, width, q8::packed::apply_stream::<6>);
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        )))]
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
     #[cfg(any(
         all(target_arch = "aarch64", target_feature = "dotprod"),
         all(
@@ -840,14 +851,6 @@ pub fn verify36(w: &[Block], x: &[Block]) -> std::io::Result<[u64; 36]> {
                 .flat_map(q8::packed::expand)
                 .collect();
             return verify_tiles(w, width, &p, width, q8::packed::apply_expanded);
-        }
-        #[cfg(target_arch = "x86_64")]
-        if vnni::stream_head(width, w.len() / width) {
-            let p: Vec<_> = x
-                .chunks_exact(6 * width)
-                .flat_map(q8::packed::corrected)
-                .collect();
-            return verify_tiles(w, width, &p, width, q8::packed::apply_stream::<6>);
         }
         let p: Vec<_> = x
             .chunks_exact(6 * width)
@@ -886,14 +889,6 @@ pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64;
             let p: Vec<_> = q8::packed::expand(x).collect();
             return winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
                 q8::packed::apply_expanded(tile, &p, y.as_flattened_mut().as_chunks_mut::<6>().0)
-            });
-        }
-        #[cfg(target_arch = "x86_64")]
-        if vnni::stream_head(width, w.len() / width) {
-            let p: Vec<_> = q8::packed::corrected(x).collect();
-            // A multiple of six avoids the cleanup loop on full tiles.
-            return winners::<N, 240>(w, width, |tile, y| {
-                q8::packed::apply_stream::<6>(tile, &p, y.as_flattened_mut().as_chunks_mut::<6>().0)
             });
         }
         let p: Vec<_> = q8::packed::pack(x).collect();
@@ -1042,9 +1037,9 @@ fn tiled_greedy_ties_tails_and_invalid_values() {
     w[513].values[0] = 31;
     let all: Vec<_> = (0..36).map(|i| x[(i + i / 6) % 6]).collect();
     let expected = std::array::from_fn(|i| ids[(i + i / 6) % 6] as u64);
-    assert!(verify36(&w, &all[..35]).is_err());
+    assert!(verify36(&w, &all[..35], false).is_err());
     let check = || {
-        assert_eq!(verify36(&w, &all).unwrap(), expected);
+        assert_eq!(verify36(&w, &all, false).unwrap(), expected);
         assert_eq!(greedy::<1>(&w, &x[..1]).unwrap(), [256]);
         assert_eq!(greedy::<6>(&w, &x).unwrap(), ids.map(|i| i as u64));
     };
