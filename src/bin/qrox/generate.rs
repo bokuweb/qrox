@@ -502,6 +502,7 @@ pub fn run(
     let gates = flags("QROX_FUSE_GATE", "0")?;
     let down_sums = flags("QROX_DOWN_SUM", "0")?;
     let sums = flags("QROX_TILE_SUM", "0")?;
+    let shared_tails = flags("QROX_SHARED_TAIL", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
     let packed_offsets = flags("QROX_Q6_PACKED", "0")?;
@@ -813,6 +814,8 @@ pub fn run(
         println!("fuse_gate={gate}");
         let sum = sums[round % sums.len()];
         println!("tile_sum={sum}");
+        let shared_tail = shared_tails[round % shared_tails.len()];
+        println!("shared_tail={shared_tail}");
         let shared_rows = shared_flags[round % shared_flags.len()];
         println!("shared_rows={shared_rows}");
         let down_sum = down_sums[round % down_sums.len()];
@@ -1006,6 +1009,7 @@ pub fn run(
             crate::moe::Q45_LANES16.set(q45_lanes);
             crate::moe::IQ4_LANES16.set(iq4_lanes);
             crate::moe::ROW_CACHE.set(panels);
+            crate::moe::SHARED_TAIL.set(shared_tail);
             crate::moe::SIX_SPLIT.set(six_split);
             crate::moe::SIX_QUEUE.set(six_queue);
             crate::moe::EXPERT_QUEUE.set(queue);

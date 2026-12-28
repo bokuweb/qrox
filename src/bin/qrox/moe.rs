@@ -453,6 +453,7 @@ thread_local! {
     pub(super) static PANEL_MIN: std::cell::Cell<usize> = const {std::cell::Cell::new(16)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static SHARED_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1520,7 +1521,8 @@ impl Layer {
         use rayon::prelude::*;
         assert!(!x.is_empty() && x.len() <= 240);
         let (chunks, tail) = x.as_chunks::<6>();
-        let (mut out, shared) = rayon::join(
+        let overlap = SHARED_TAIL.get() && !tail.is_empty();
+        let (mut out, (shared, extra)) = rayon::join(
             || {
                 let mut top = Vec::with_capacity(x.len());
                 for group in chunks {
@@ -1534,10 +1536,25 @@ impl Layer {
                 self.run_jobs::<1920>(&top, &inputs, x.len() * 8)
             },
             || {
-                chunks
-                    .par_iter()
-                    .map(|group| self.shared.project6(*group))
-                    .collect::<Vec<_>>()
+                let full = || {
+                    chunks
+                        .par_iter()
+                        .map(|group| self.shared.project6(*group))
+                        .collect::<Vec<_>>()
+                };
+                if overlap {
+                    rayon::join(full, || {
+                        tail.par_iter()
+                            .map(|a| {
+                                let mut row = [0.; 2048];
+                                self.shared.add(a, &mut row);
+                                row
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                } else {
+                    (full(), Vec::new())
+                }
             },
         );
         for (rows, values) in out.chunks_exact_mut(6).zip(shared) {
@@ -1547,8 +1564,17 @@ impl Layer {
                 }
             }
         }
-        for (row, a) in out[chunks.len() * 6..].iter_mut().zip(tail) {
-            self.shared.add(a, row);
+        let rest = &mut out[chunks.len() * 6..];
+        if overlap {
+            for (row, values) in rest.iter_mut().zip(extra) {
+                for (v, value) in row.iter_mut().zip(values) {
+                    *v += value;
+                }
+            }
+        } else {
+            for (row, a) in rest.iter_mut().zip(tail) {
+                self.shared.add(a, row);
+            }
         }
         out
     }
@@ -3976,6 +4002,47 @@ fn synthetic_with_down(kind: u32, size: usize, down: (u32, usize)) -> Layer {
             crate::gdn::sample(500 + i).map(|v| expand(((v * 0.01).to_bits() >> 16) as u16))
         })
         .collect();
+    test_layer(
+        router,
+        (0..256)
+            .map(|i| fixture(kind, size, down, i + 7).1)
+            .collect(),
+    )
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn partial_shared_rows_keep_lane_order() {
+    // All router logits tie, so only the first eight experts need storage.
+    let layer = test_layer(
+        vec![0.; 256 * 2048],
+        (0..8)
+            .map(|i| fixture(12, 144, (14, 210), i + 7).1)
+            .collect(),
+    );
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    let rows: [_; 11] = std::array::from_fn(crate::gdn::sample);
+    let x = rows.each_ref();
+    for n in [1, 5, 6, 8, 11] {
+        let [a, b] = [false, true].map(|overlap| {
+            pool.broadcast(|_| SHARED_TAIL.set(overlap));
+            pool.install(|| layer.grouped_tail(&x[..n]))
+        });
+        assert_eq!(a.len(), n);
+        assert_eq!(b.len(), n);
+        for (x, y) in a.as_flattened().iter().zip(b.as_flattened()) {
+            assert!(x.is_finite());
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn test_layer(router: Vec<f32>, experts: Vec<[Matrix; 3]>) -> Layer {
     Layer {
         parallel_router: false,
         tiled_router: false,
@@ -3988,9 +4055,7 @@ fn synthetic_with_down(kind: u32, size: usize, down: (u32, usize)) -> Layer {
         prefetch: false,
         router: Router::Full(router),
         shared: super::shared::synthetic_shared(),
-        experts: (0..256)
-            .map(|i| fixture(kind, size, down, i + 7).1)
-            .collect(),
+        experts,
     }
 }
 
@@ -4232,6 +4297,67 @@ fn profile_silu_layers() {
             }
             ratios.sort_by(f64::total_cmp);
             eprintln!("layer={id} n={n} ratio={:.4} wins={} changed={changed}/{} max_abs={peak:e} rel_l2={:e}",(ratios[47]+ratios[48])/2.,ratios.iter().filter(|&&x|x<1.).count(),96*n*2048,(diff/norm).sqrt());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires UD-Q4_K_M first shard"]
+fn profile_shared_tail() {
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    for (id, threads) in [(0, 4), (7, 4), (0, 8), (7, 8)] {
+        eprintln!("layer={id} threads={threads}");
+        let mut layer = Layer::load(&mut r, &idx, id).unwrap();
+        layer.wide_q45 = true;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(8 << 20)
+            .build()
+            .unwrap();
+        pool.broadcast(|_| {
+            SHARE_Q45.set(true);
+            SHARE_IQ4.set(true);
+            crate::shared::SIMD_QUANT.set(true);
+        });
+        for n in [1, 2, 3, 4, 5, 6, 11, 17, 29] {
+            let mut samples = [vec![], vec![], vec![]];
+            for round in 0..36 {
+                let rows: Vec<_> = (0..n).map(|i| crate::gdn::sample(32 * round + i)).collect();
+                let x: Vec<_> = rows.iter().collect();
+                let mut expected = None;
+                let mut times = [0.; 2];
+                for step in 0..4 {
+                    let mode = usize::from(matches!((round + step) % 4, 1 | 2));
+                    pool.broadcast(|_| SHARED_TAIL.set(mode == 1));
+                    let start = Instant::now();
+                    let out = pool.install(|| layer.grouped_tail(&x));
+                    times[mode] += start.elapsed().as_secs_f64() * 5e5;
+                    let bits: Vec<_> = out
+                        .as_flattened()
+                        .iter()
+                        .map(|v| {
+                            assert!(v.is_finite());
+                            v.to_bits()
+                        })
+                        .collect();
+                    assert!(expected.get_or_insert_with(|| bits.clone()) == &bits);
+                }
+                if round >= 4 {
+                    samples[0].push(times[0]);
+                    samples[1].push(times[1]);
+                    samples[2].push(times[1] / times[0]);
+                }
+            }
+            let wins = samples[2].iter().filter(|&&x| x < 1.).count();
+            let [old, new, ratio] = samples.map(|mut x| {
+                x.sort_by(f64::total_cmp);
+                (x[15] + x[16]) / 2.
+            });
+            eprintln!("n={n} old_us={old:.1} new_us={new:.1} ratio={ratio:.4} wins={wins}/32");
         }
     }
 }
