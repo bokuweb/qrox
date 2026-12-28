@@ -382,6 +382,7 @@ thread_local! {
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q45_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q45_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -595,6 +596,12 @@ impl Matrix {
                         }
                     } else if self.0 == 23 {
                         qrox::iq4::matvec_shared::<K, R, $c>(weights, q, dst)
+                    } else if matches!($c, 2 | 3 | 5 | 6) && Q45_TWO.get() & (1 << $c) != 0 {
+                        if self.0 == 12 {
+                            q45::matvec_two_blocks::<144, K, R, $c, { 2 * $c }>(weights, q, dst)
+                        } else {
+                            q45::matvec_two_blocks::<176, K, R, $c, { 2 * $c }>(weights, q, dst)
+                        }
                     } else if Q45_COLUMNS.get() {
                         if self.0 == 12 {
                             q45::matvec_bias::<144, K, R, $c, true, true>(weights, q, dst)
@@ -3058,7 +3065,8 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let pack = std::env::var_os("QROX_PROFILE_PACK").is_some();
     let iqfold = std::env::var_os("QROX_PROFILE_IQFOLD").is_some();
     let two = std::env::var_os("QROX_PROFILE_TWO").is_some();
-    let modes = if two {
+    let pair45 = std::env::var_os("QROX_PROFILE_PAIR45").is_some();
+    let modes = if two || pair45 {
         3
     } else if iqfold && B > 1 {
         3
@@ -3093,6 +3101,14 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         for step in 0..modes {
             let mode = (i + step) % modes;
             pool.broadcast(|_| {
+                if pair45 {
+                    crate::shared::SIMD_QUANT.set(true);
+                    SHARE_Q45.set(true);
+                    Q45_FOLD.set(true);
+                    FIXED_K.set([true; 2]);
+                    Q45_TWO.set([0, 1 << 2, Q6_TWO_WIDTHS][mode]);
+                    return;
+                }
                 if two {
                     crate::shared::SIMD_QUANT.set(true);
                     Q6_FUSED.set(true);
@@ -3209,6 +3225,9 @@ fn profile_full_ffn() {
     for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
         let iqfold = std::env::var_os("QROX_PROFILE_IQFOLD").is_some();
         let two = std::env::var_os("QROX_PROFILE_TWO").is_some();
+        if std::env::var_os("QROX_PROFILE_PAIR45").is_some() && !matches!(kind, 12 | 13) {
+            continue;
+        }
         if two && kind != 14 {
             continue;
         }

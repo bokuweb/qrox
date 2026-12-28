@@ -208,6 +208,26 @@ fn shared_dot<const N: usize, const C: usize, const FOLD: bool>(
     x: [&Input; C],
     s: &[u8; 8],
 ) -> [i32; C] {
+    let acc = partials(w, x, s);
+    if FOLD {
+        fold_columns(acc)
+    } else {
+        acc.map(|v| unsafe { core::arch::x86_64::_mm512_reduce_add_epi32(v) })
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
+#[inline(always)]
+fn partials<const N: usize, const C: usize>(
+    w: &[u8; N],
+    x: [&Input; C],
+    s: &[u8; 8],
+) -> [core::arch::x86_64::__m512i; C] {
     use core::arch::x86_64::*;
     // Duplicate a low plane into two halves, then select its low and high nibbles.
     unsafe {
@@ -260,11 +280,7 @@ fn shared_dot<const N: usize, const C: usize, const FOLD: bool>(
                 acc[c] = _mm512_dpwssd_epi32(acc[c], _mm512_packs_epi32(a, b), coeff);
             }
         }
-        if FOLD {
-            fold_columns(acc)
-        } else {
-            acc.map(|v| _mm512_reduce_add_epi32(v))
-        }
+        acc
     }
 }
 
@@ -556,6 +572,115 @@ pub fn matvec_bias<
     }
     true
 }
+// Fold columns from two adjacent blocks together. Keep both GGUF scales
+// and bias terms separate until the original ordered floating-point sum.
+pub fn matvec_two_blocks<
+    const N: usize,
+    const K: usize,
+    const R: usize,
+    const C: usize,
+    const M: usize,
+>(
+    w: &[u8],
+    x: &[[Input; K]; C],
+    y: &mut [[f32; R]; C],
+) -> bool {
+    if !matches!(C, 2 | 3 | 5 | 6)
+        || M != 2 * C
+        || !matches!(K, 2 | 8)
+        || !matches!(N, 144 | 176)
+        || R.checked_mul(K * N) != Some(w.len())
+    {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    {
+        let sums: [[[i16; 8]; C]; K] = core::array::from_fn(|k| {
+            core::array::from_fn(|c| {
+                core::array::from_fn(|j| x[c][k].sums[2 * j].wrapping_add(x[c][k].sums[2 * j + 1]))
+            })
+        });
+        for (j, row) in w.chunks_exact(K * N).enumerate() {
+            let mut acc = [0.; C];
+            for (pair, blocks) in row.as_chunks::<N>().0.as_chunks::<2>().0.iter().enumerate() {
+                let factors = blocks.each_ref().map(|b| factors(b));
+                let lanes = core::array::from_fn::<_, 2, _>(|b| {
+                    partials::<N, C>(
+                        &blocks[b],
+                        core::array::from_fn(|c| &x[c][2 * pair + b]),
+                        &factors[b].0,
+                    )
+                });
+                let dots = fold_columns::<M>(core::array::from_fn(|i| lanes[i / C][i % C]));
+                for b in 0..2 {
+                    let k = 2 * pair + b;
+                    let block = &blocks[b];
+                    let d = half([block[0], block[1]]);
+                    let dm = half([block[2], block[3]]);
+                    for c in 0..C {
+                        let bias = compact_bias(&sums[k][c], &factors[b].1);
+                        let scale = x[c][k].d;
+                        acc[c] += d * scale * dots[b * C + c] as f32 - dm * scale * bias as f32;
+                    }
+                }
+            }
+            for c in 0..C {
+                y[c][j] = acc[c];
+            }
+        }
+        true
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    )))]
+    matvec_reduced::<N, K, R, C, true>(w, x, y)
+}
+
+#[test]
+fn paired_q45_preserves_order() {
+    fn check<const N: usize, const K: usize, const C: usize, const M: usize>() {
+        extern crate std;
+        let mut w: std::vec::Vec<_> = (0..7 * K * N).map(|i| (i * 197 + i / 31) as u8).collect();
+        for (i, b) in w.chunks_exact_mut(N).enumerate() {
+            b[..4].copy_from_slice(&[i as u8, 0x30, (i * 7) as u8, 0x38]);
+        }
+        let x = core::array::from_fn(|c| {
+            core::array::from_fn(|k| {
+                Input::new(
+                    (c + k + 1) as f32 / 53.,
+                    core::array::from_fn(|i| (i * 83 + k * 7 + c * 97) as i8),
+                )
+            })
+        });
+        let mut y = [[0.; 7]; C];
+        assert!(matvec_two_blocks::<N, K, 7, C, M>(&w, &x, &mut y));
+        assert!(!matvec_two_blocks::<N, K, 7, C, M>(&w[1..], &x, &mut y));
+        for c in 0..C {
+            let mut expected = [0.; 7];
+            assert!(matvec::<N>(&w, &x[c], &mut expected));
+            assert_eq!(y[c].map(f32::to_bits), expected.map(f32::to_bits));
+        }
+    }
+    fn widths<const N: usize, const K: usize>() {
+        check::<N, K, 2, 4>();
+        check::<N, K, 3, 6>();
+        check::<N, K, 5, 10>();
+        check::<N, K, 6, 12>();
+    }
+    widths::<144, 2>();
+    widths::<144, 8>();
+    widths::<176, 2>();
+    widths::<176, 8>();
+}
+
 // The same activation block is used by every row. Combine the Q8_K sums
 // once per input, preserving the original integer correction for Q4/Q5.
 pub fn matvec_fixed<const N: usize, const K: usize>(
