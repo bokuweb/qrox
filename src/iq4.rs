@@ -614,14 +614,19 @@ fn folded_planes_preserve_scores() {
     check::<8, 2>();
 }
 
-/// Process 16 positions per row without horizontal reductions. Each input
+/// Process up to 16 positions per row without horizontal reductions. Each input
 /// panel is transposed once, then reused across all output rows.
 pub fn matvec_lanes16<const K: usize, const R: usize>(
     w: &[u8],
-    x: &[[Input; K]; 16],
-    y: &mut [[f32; R]; 16],
+    x: &[[Input; K]],
+    y: &mut [[f32; R]],
 ) -> bool {
-    if !crate::q6::HAS_LANES16 || !matches!(K, 2 | 8) || R.checked_mul(K * 136) != Some(w.len()) {
+    if !(1..=16).contains(&x.len())
+        || x.len() != y.len()
+        || !crate::q6::HAS_LANES16
+        || !matches!(K, 2 | 8)
+        || R.checked_mul(K * 136) != Some(w.len())
+    {
         return false;
     }
     #[cfg(all(
@@ -641,6 +646,8 @@ pub fn matvec_lanes16<const K: usize, const R: usize>(
         unsafe {
             let zero = _mm512_setzero_si512();
             let lut = _mm_loadu_si128(LUT.map(|v| (v as u8) ^ 128).as_ptr().cast());
+            // Unused lanes mirror the first input and are never stored.
+            let x: [&[Input; K]; 16] = core::array::from_fn(|i| x.get(i).unwrap_or(&x[0]));
             let panels: [Panel; K] = core::array::from_fn(|k| {
                 let q = core::array::from_fn(|j| {
                     let bytes: [[i8; 4]; 16] =
@@ -655,7 +662,7 @@ pub fn matvec_lanes16<const K: usize, const R: usize>(
                     }
                     _mm512_sub_epi32(zero, fix)
                 });
-                let d = _mm512_loadu_ps(x.each_ref().map(|a| a[k].d).as_ptr());
+                let d = _mm512_loadu_ps(x.map(|a| a[k].d).as_ptr());
                 Panel { q, bias, d }
             });
             for (r, row) in w.chunks_exact(K * 136).enumerate() {

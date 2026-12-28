@@ -841,13 +841,15 @@ fn fixed_bias_matches_raw_rows() {
     check::<176, 8>();
 }
 
-/// Project sixteen inputs sharing one Expert with one VNNI lane per input.
+/// Project up to sixteen inputs sharing one Expert with one VNNI lane per input.
 pub fn matvec_lanes16<const N: usize, const K: usize, const R: usize>(
     w: &[u8],
-    x: &[[Input; K]; 16],
-    y: &mut [[f32; R]; 16],
+    x: &[[Input; K]],
+    y: &mut [[f32; R]],
 ) -> bool {
-    if !crate::q6::HAS_LANES16
+    if !(1..=16).contains(&x.len())
+        || x.len() != y.len()
+        || !crate::q6::HAS_LANES16
         || !matches!(K, 2 | 8)
         || !matches!(N, 144 | 176)
         || R.checked_mul(K * N) != Some(w.len())
@@ -869,6 +871,8 @@ pub fn matvec_lanes16<const N: usize, const K: usize, const R: usize>(
         }
         // Every load below spans a full local array or a checked Q4_K/Q5_K block.
         unsafe {
+            // Unused lanes mirror the first input and are never stored.
+            let x: [&[Input; K]; 16] = core::array::from_fn(|i| x.get(i).unwrap_or(&x[0]));
             let panels: [Panel; K] = core::array::from_fn(|k| Panel {
                 q: core::array::from_fn(|j| {
                     let bytes: [[i8; 4]; 16] =
@@ -881,7 +885,7 @@ pub fn matvec_lanes16<const N: usize, const K: usize, const R: usize>(
                     });
                     _mm512_loadu_si512(sums.as_ptr().cast())
                 }),
-                d: _mm512_loadu_ps(x.each_ref().map(|a| a[k].d).as_ptr()),
+                d: _mm512_loadu_ps(x.map(|a| a[k].d).as_ptr()),
             });
             for (r, row) in w.chunks_exact(K * N).enumerate() {
                 let mut acc = _mm512_setzero_ps();

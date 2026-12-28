@@ -544,6 +544,16 @@ pub fn run(
     let column_flags = flags("QROX_Q45_COLUMNS", "0")?;
     let q45_lanes16 = flags("QROX_Q45_LANES16", "0")?;
     let iq4_lanes16 = flags("QROX_IQ4_LANES16", "0")?;
+    let panel_min = std::env::var("QROX_PANEL_MIN")
+        .unwrap_or_else(|_| "16".into())
+        .split(',')
+        .map(|v| {
+            v.parse::<usize>()
+                .ok()
+                .filter(|n| (9..=16).contains(n))
+                .ok_or_else(invalid)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let lanes16 = flags("QROX_Q6_LANES16", "0")?;
     let panel_flags = flags("QROX_EXPERT_PANELS", "0")?;
     let iq8_flags = flags("QROX_IQ4_8", "0")?;
@@ -977,6 +987,7 @@ pub fn run(
         let simd = simd_quant[round % simd_quant.len()];
         println!("simd_quant={simd} q8_even={even}");
         pool.broadcast(|_| {
+            crate::moe::PANEL_MIN.set(panel_min[round % panel_min.len()]);
             crate::moe::LANES16.set(lanes);
             crate::moe::Q45_FOLD.set(fold);
             crate::moe::Q45_BLOCKS4.set(usize::from(single45));

@@ -26,6 +26,10 @@ on:
         description: Compare Q6 two-block reductions on six-position routes
         type: boolean
         default: false
+      tail16:
+        description: Compare partial VNNI panels on recorded prompt routes
+        type: boolean
+        default: false
       iq16:
         description: Compare 16-position IQ4_XS panels on recorded prompt routes
         type: boolean
@@ -110,7 +114,8 @@ jobs:
             done
             exit 0
           fi
-          if [[ "${{ inputs.iq16 }}" == true || "${{ inputs.iq8 }}" == true || "${{ inputs.iqpack }}" == true ]]; then
+          if [[ "${{ inputs.tail16 }}" == true || "${{ inputs.iq16 }}" == true || "${{ inputs.iq8 }}" == true || "${{ inputs.iqpack }}" == true ]]; then
+            if [[ "${{ inputs.tail16 }}" == true ]]; then export QROX_PROFILE_TAIL16=1; fi
             if [[ "${{ inputs.iq16 }}" == true ]]; then export QROX_PROFILE_IQ16=1; fi
             if [[ "${{ inputs.iqpack }}" == true ]]; then export QROX_PROFILE_PACK=1; fi
             if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi

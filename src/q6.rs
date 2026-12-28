@@ -696,10 +696,15 @@ pub const HAS_LANES16: bool = cfg!(all(
 
 pub fn matvec_lanes16<const K: usize, const R: usize>(
     w: &[u8],
-    x: &[[Input; K]; 16],
-    y: &mut [[f32; R]; 16],
+    x: &[[Input; K]],
+    y: &mut [[f32; R]],
 ) -> bool {
-    if !HAS_LANES16 || !matches!(K, 2 | 8) || R.checked_mul(K * 210) != Some(w.len()) {
+    if !(1..=16).contains(&x.len())
+        || x.len() != y.len()
+        || !HAS_LANES16
+        || !matches!(K, 2 | 8)
+        || R.checked_mul(K * 210) != Some(w.len())
+    {
         return false;
     }
     #[cfg(all(
@@ -717,6 +722,8 @@ pub fn matvec_lanes16<const K: usize, const R: usize>(
         }
         // Every load below spans a full local array or a checked Q6_K block.
         unsafe {
+            // Unused lanes mirror the first input and are never stored.
+            let x: [&[Input; K]; 16] = core::array::from_fn(|i| x.get(i).unwrap_or(&x[0]));
             let panels: [Panel; K] = core::array::from_fn(|k| Panel {
                 q: core::array::from_fn(|j| {
                     let bytes: [[i8; 4]; 16] =
@@ -728,7 +735,7 @@ pub fn matvec_lanes16<const K: usize, const R: usize>(
                         core::array::from_fn(|i| -32 * i32::from(x[i][k].sums[j]));
                     _mm512_loadu_si512(sums.as_ptr().cast())
                 }),
-                d: _mm512_loadu_ps(x.each_ref().map(|a| a[k].d).as_ptr()),
+                d: _mm512_loadu_ps(x.map(|a| a[k].d).as_ptr()),
             });
             for (r, row) in w.chunks_exact(K * 210).enumerate() {
                 let mut acc = _mm512_setzero_ps();
