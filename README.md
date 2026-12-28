@@ -28,6 +28,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [残差混合と入力埋め込みの並列化](profiles/m1-qwen4/rust-mix-ple.md) は `QROX_MIX_PARALLEL` と `QROX_PLE_PARALLEL` で個別に切り替えられる。
 [Expert の行分割とルーター並列化](profiles/m1-qwen4/rust-expert-split.md) は `QROX_EXPERT_SPLIT=1` と `QROX_ROUTER_ROWS=1` で個別に試せる。
 [6系列のルーター比較](profiles/m1-qwen4/rust-router.md) に Blood と Rust の合成試験、Rust の実モデル測定を記載した。
+[Q4_K・Q5_K の最大6入力での共有](profiles/m1-qwen4/rust-share-q45.md) は `QROX_SHARE_Q45=1` で試せる。M1 Pro の956 ID 入力で `QROX_FFN30=1` と併用すると初回応答が4.9%短縮。短い6系列では再測定で逆転したため既定では無効。[Blood の Q4_K 試作](blood/q4.blood) は単体ベンチ用。
+
 [Q8_0 / Q8_K の入力の SIMD 量子化](profiles/m1-qwen4/rust-simd-quant.md) は AArch64 と AVX-512 VNNI 対応ビルドの生成時に既定で有効。`QROX_SIMD_QUANT=0` で従来版と比較できる。
 
 [Q4_K / Q5_K の補正計算](profiles/m1-qwen4/rust-fixed-k.md) は `QROX_FIXED_Q4=1`、`QROX_FIXED_Q5=1` で個別に有効化できる。AMD の AVX-512 VNNI 向けビルドでは既定で有効。各変数に 0 を指定すると従来版に戻る。

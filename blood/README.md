@@ -129,3 +129,7 @@ M1 Pro、Blood 0.0.25、`blood bench -k rows6 --samples 21` の中央値は個�
 [ple.blood](ple.blood) の router_ids は FP32 256×2048 の合成重みを使い、6系列の上位8件を逐次挿入で選ぶ。同点は小さい ID を優先する。テストの期待値は重みと入力を各128倍して整数内積を全行ソートした結果。全48 ID と同点ケースを照合した。softmax と Expert 本体は含まない。
 
 M1 Pro、Blood 0.0.25、単一スレッド、`blood bench -k router_ --samples 41`。1層あたりの中央値（p95）は系列別 SIMD 369.323 µs（389.357 µs）、6系列で重みを共有する SIMD 224.785 µs（226.837 µs）。Blood 内の比較で1.64倍。[Rust の実モデル試験](../profiles/m1-qwen4/rust-router.md) では同じ方式による速度向上を確認できなかった。
+
+### Q4_K の6入力
+
+`blood test --release` で各出力が個別 SIMD および独立したスカラー計算と一致することを検査する。M1 Pro、Blood 0.0.25、`blood bench -k q4_six --samples 41` の1ブロックの中央値は3入力を2回で250.2 ns、6入力を一度に処理すると174.6 ns（1.43倍）。p95 は254.1 ns と239.2 ns。入力の部分和は計測前に準備し、スケールは0.002固定。分割版はスライスの作成を含む。合成データでの比較で、Blood のこの関数は実モデルの生成に未接続。[対応する Rust 実装と実測](../profiles/m1-qwen4/rust-share-q45.md)。
