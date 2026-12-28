@@ -963,6 +963,32 @@ private:
                     }
                     return;
                 }
+                // Traverse a bounded window of activations across output rows.
+                // Preserve the worker's task count even for short final windows.
+                static const bool l2=[] {
+                    const char *v=std::getenv("QROX_Q8_L2");
+                    return v && !std::strcmp(v,"1");
+                }();
+                const int window=std::max(1,int((384u<<10)/(6*nb*sizeof(Input))));
+                if(l2 && prefill_dual==4 && blocks>window) {
+                    const int pairs=tiles/2;
+                    const int end=int(int64_t(tasks)*(ith+1)/nth);
+                    for(int task=int(int64_t(tasks)*ith/nth);task<end;) {
+                        const int first=task/pairs/window*window;
+                        const int span=std::min(window,blocks-first);
+                        const int local=task-first*pairs;
+                        const int r=2*(local/span), j=local%span;
+                        const auto *a=weights+r*count;
+                        const int take=std::min(end-task,span-j);
+                        for(int i=0;i<take;++i) {
+                            const int col=6*(first+j+i);
+                            auto *y=(float*)op->data+size_t(col)*rows+16*r;
+                            project_registers(a,a+count,q+col*nb,nb,y,rows);
+                        }
+                        task+=take;
+                    }
+                    return;
+                }
                 if(prefill_dual==3 && nb>16 && blocks>=3) {
                     panel_two(weights,q,nb,(float*)op->data,rows,blocks,tiles,ith,nth);
                     return;

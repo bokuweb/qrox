@@ -12,9 +12,12 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
     const bool exact=batch && getenv("QROX_STREAM_BATCH_DOT");
     const bool decode=getenv("QROX_STREAM_NATIVE_DECODE");
     const bool native=batch || decode || getenv("QROX_STREAM_VERIFY_ROWS");
+    // One matrix per body shape at observed six-sequence graph widths.
+    const bool wide=getenv("QROX_STREAM_WIDE");
     const bool small=getenv("QROX_STREAM_SMALL");
     const bool body=getenv("QROX_STREAM_BODY");
     const bool logits=getenv("QROX_STREAM_LOGITS");
+    if(wide && (native || small || body || logits)) std::abort();
     if(logits && (native || small || body)) std::abort();
     const bool solo=getenv("QROX_SOLO");
     const char *dump=solo ? getenv("QROX_SOLO_DUMP") : getenv("QROX_STREAM_DUMP");
@@ -27,10 +30,11 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
     auto draw=[&] {return (int(rng()%2001)-1000)/1024.f;};
     size_t bytes=0;
     for(auto [k,rows,count]:qwen4_dense) {
+        if(wide && rows==248320) continue;
         if(logits && rows!=248320) continue;
         if(small && rows>=8192) continue;
         std::vector<float> sample(k*16);
-        for(int n=0;n<(small?1:count);++n) {
+        for(int n=0;n<(small || wide ? 1 : count);++n) {
             auto *w=ggml_new_tensor_2d(ctx,GGML_TYPE_Q8_0,k,rows);
             bytes+=ggml_nbytes(w);
             for(int r=0;r<rows;r+=16) {
@@ -43,10 +47,11 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
         }
     }
     if(logits && (matrices.size()!=1 || bytes!=540344320ULL)) std::abort();
-    if(!small && !logits && (matrices.size()!=413 || bytes!=2401189888ULL)) std::abort();
+    if(!wide && !small && !logits && (matrices.size()!=413 || bytes!=2401189888ULL)) std::abort();
     const bool verify_widths=getenv("QROX_VERIFY_WIDTHS");
     const bool long_prompt=getenv("QROX_STREAM_512");
-    for(int b:{1,2,3,4,5,6,7,8,9,17,128,512}) {
+    for(int b:{1,2,3,4,5,6,7,8,9,17,128,512,1152,1194,2046,2047}) {
+        if(wide!=(b>512)) continue;
         if((logits || getenv("QROX_STREAM_TRACE")) && b>5) continue;
         if(batch) {
             if(b<2 || b>6) continue;
@@ -57,7 +62,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
         } else if(b==17) continue;
         if(long_prompt!=(b==512)) continue;
         if(getenv("QROX_PREFILL_ONLY") && b<16) continue;
-        if(!native && !long_prompt && (verify_widths ? b==128 : (b!=1 && b!=6 && b!=128))) continue;
+        if(!wide && !native && !long_prompt && (verify_widths ? b==128 : (b!=1 && b!=6 && b!=128))) continue;
         if(getenv("QROX_SHORT_VERIFY") && (b<2 || b>4)) continue;
         if(getenv("QROX_MTP_WIDTHS") && (b<2 || b>5)) continue;
         if(getenv("QROX_DECODE_ONLY") && b!=1 && b!=6) continue;
@@ -65,7 +70,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
         const size_t count=matrices.size()-(b>=128 && matrices.back().w[0]->ne[1]==248320);
         // Keep both weights resident. At B=512 the independent FP32 inputs
         // and reference/packed outputs alone would otherwise need 7.48 GiB.
-        const size_t chunk=long_prompt ? 16 : count;
+        const size_t chunk=wide ? 1 : long_prompt ? 16 : count;
         const int runs=b>=128 ? std::max(1,reps/4) : reps;
         std::vector<double> ms[2];
         for(auto &v:ms) v.resize(runs);
