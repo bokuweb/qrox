@@ -385,6 +385,7 @@ thread_local! {
     pub(super) static Q45_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static EXPERT_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_Q45: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static FIXED_K: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
@@ -873,7 +874,11 @@ fn dispatch_groups(
     }
     groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
     let apply = |(g, dst): ExpertGroup<'_>| group_run(&experts[g[0].0], g, inputs, dst, wide);
-    if spread && groups.len() > 1 {
+    if inputs.len() > 6 && EXPERT_QUEUE.get() {
+        // Pull the largest remaining job as soon as a worker is ready.
+        // The iterator lock covers only dequeue, never the projections.
+        groups.into_iter().par_bridge().for_each(apply);
+    } else if spread && groups.len() > 1 {
         // Rayon recursively halves indexed ranges. Send the largest jobs
         // to the start of distinct subranges before workers steal tails.
         let mut order: Vec<_> = groups.into_iter().enumerate().collect();
@@ -2218,6 +2223,56 @@ fn profile_expert_chunks() {
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
+fn queued_splits_keep_rows_in_slot_order() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let inputs: Vec<_> = (0..18)
+        .map(|i| std::array::from_fn(|j| quant(&quant_fixture((i * 8 + j) as u32))))
+        .collect();
+    let experts = [
+        fixture(12, 144, (14, 210), 3).1,
+        fixture(14, 210, (14, 210), 17).1,
+    ];
+    let jobs: Vec<_> = (0..18)
+        .map(|i| (0, i * 8))
+        .chain((0..7).map(|i| (1, i * 8 + 1)))
+        .collect();
+    let run = |queue| {
+        pool.broadcast(|_| {
+            SHARE_Q45.set(true);
+            EXPERT8.set(true);
+            LANES16.set(true);
+            Q45_LANES16.set(true);
+            BALANCE_EXPERTS.set(queue);
+            EXPERT_QUEUE.set(queue);
+        });
+        let mut out = vec![[f32::NAN; 2048]; jobs.len()];
+        pool.install(|| {
+            let (first, second) = out.split_at_mut(18);
+            dispatch_groups(
+                vec![(&jobs[..18], first), (&jobs[18..], second)],
+                &experts,
+                &inputs,
+                false,
+                false,
+                true,
+            );
+        });
+        out.as_flattened()
+            .iter()
+            .map(|v| {
+                assert!(v.is_finite());
+                v.to_bits()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(run(false) == run(true));
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
 fn group_halves_match_full_rows() {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
@@ -2478,6 +2533,79 @@ fn check_compact(w: Vec<f32>) {
     assert!(!r.compact(false));
     let Router::Full(full) = r else { panic!() };
     assert!(full.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()));
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires UD-Q4_K_M first shard and recorded ledger routes"]
+fn profile_ledger_queue() {
+    use std::time::Instant;
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    let data = include_bytes!("../../../profiles/m1-qwen4/ledger.routes");
+    for id in [0, 3, 7, 12] {
+        let mut layer = Layer::load(&mut r, &idx, id as u32).unwrap();
+        layer.spread_groups = true;
+        let mut times: [Vec<u128>; 4] = Default::default();
+        for round in 0..12 {
+            let start = id * 4096 + (round % 2) * 1920;
+            let top: Vec<[(usize, f32); 8]> = data[start..start + 1920]
+                .chunks_exact(8)
+                .map(|ids| std::array::from_fn(|j| (ids[j] as usize, (8 - j) as f32 / 36.)))
+                .collect();
+            let inputs: Vec<[Input; 8]> = (0..240)
+                .map(|i| {
+                    std::array::from_fn(|j| {
+                        quant(&quant_fixture((1920 * round + 8 * i + j + 1) as u32))
+                    })
+                })
+                .collect();
+            let mut expected = None;
+            for step in 0..4 {
+                let mode = (round + step) % 4;
+                pool.broadcast(|_| {
+                    SHARE_Q45.set(true);
+                    SHARE_IQ4.set(true);
+                    EXPERT8.set(true);
+                    BALANCE_EXPERTS.set(mode & 1 != 0);
+                    EXPERT_QUEUE.set(mode & 2 != 0);
+                });
+                let now = Instant::now();
+                let out = pool.install(|| layer.expert_jobs::<1920>(&top, &inputs));
+                if round >= 4 {
+                    times[mode].push(now.elapsed().as_micros());
+                }
+                let bits: Vec<_> = out
+                    .as_flattened()
+                    .iter()
+                    .map(|v| {
+                        assert!(v.is_finite());
+                        v.to_bits()
+                    })
+                    .collect();
+                if let Some(ref prev) = expected {
+                    assert!(prev == &bits, "layer {id} mode {mode}");
+                } else {
+                    expected = Some(bits);
+                }
+            }
+        }
+        let medians = times.map(|mut t| {
+            t.sort_unstable();
+            (t[3] + t[4]) / 2
+        });
+        println!(
+            "ledger layer={id} types={:?} spread_balance_queue_both_us={medians:?}",
+            layer.experts[0].each_ref().map(|m| m.0)
+        );
+    }
 }
 
 #[cfg(all(test, feature = "runtime"))]

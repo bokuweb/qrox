@@ -22,6 +22,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [使用頻度の高い Expert の分割](profiles/rust-expert-chunks.md) は `QROX_EXPERT_CHUNKS=1` と `QROX_FFN30=1` または `QROX_FFN36=1` を併用する。 大きなグループだけを分割する場合は `QROX_EXPERT_BALANCE=1` を単独の分割設定として使う。
 
 [Expert の配分と 8 入力共有の比較](profiles/rust-expert8.md) は `QROX_EXPERT_SPREAD=1` と `QROX_EXPERT8=1` で個別に試せる。
+[大きい Expert から順に配る実験](profiles/m1-qwen4/rust-expert-queue.md) は `QROX_EXPERT_QUEUE=1` で7位置以上の処理に適用する。
 [単独入力の連続6位置をまとめる処理](profiles/m1-qwen4/rust-prefill.md) は `--generate` の入力処理に適用する。標準設定では生成中は1位置ずつ処理する。
 [長文生成時の QSA 並列化](profiles/m1-qwen4/rust-qsa-parallel.md) では、128位置以降のヘッド分割とインデクサーの並列化を比較した。[複数ヘッドでキーを共有する実験](profiles/m1-qwen4/rust-qsa-keys.md) は `QROX_QSA_KEYS=1` で試せる。[6系列のQSAを同時に処理する実験](profiles/m1-qwen4/rust-qsa-rows.md) は `QROX_QSA_ROWS=1` で有効になる。
 Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-values.md#kv-キャッシュの事前確保) を系列ごとの入力長と生成数に合わせて確保する。共有部分は一度だけ確保する。
