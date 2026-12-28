@@ -258,25 +258,36 @@ pub fn matvec_pair<const N: usize, const K: usize, const R: usize>(
     x: &[[Input; K]; 2],
     y: &mut [[f32; R]; 2],
 ) -> bool {
-    if !matches!(N, 144 | 176)
+    matvec_group::<N, K, R, 2>(w, x, y)
+}
+
+/// Apply one Q4_K or Q5_K matrix to a small fixed group sharing an expert.
+pub fn matvec_group<const N: usize, const K: usize, const R: usize, const C: usize>(
+    w: &[u8],
+    x: &[[Input; K]; C],
+    y: &mut [[f32; R]; C],
+) -> bool {
+    if C == 0
+        || !matches!(N, 144 | 176)
         || K == 0
         || K.checked_mul(N).and_then(|v| v.checked_mul(R)) != Some(w.len())
     {
         return false;
     }
     for (j, row) in w.chunks_exact(K * N).enumerate() {
-        let mut acc = [0.; 2];
+        let mut acc = [0.; C];
         for (k, b) in row.as_chunks::<N>().0.iter().enumerate() {
             let (s, m) = factors(b);
             let d = half([b[0], b[1]]);
             let dm = half([b[2], b[3]]);
-            for i in 0..2 {
+            for i in 0..C {
                 let a = &x[i][k];
                 acc[i] += d * a.d * dot(b, a, &s) as f32 - dm * a.d * correction(a, &m) as f32;
             }
         }
-        y[0][j] = acc[0];
-        y[1][j] = acc[1];
+        for i in 0..C {
+            y[i][j] = acc[i];
+        }
     }
     true
 }

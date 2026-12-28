@@ -21,5 +21,7 @@ jobs:
           /tmp/check q6:: q8:: iq4:: --include-ignored --nocapture
           rustc --edition 2021 -C target-cpu=native -O benches/q8_zmm.rs -o /tmp/profile
           /tmp/profile
+          rustc --edition 2021 -C target-cpu=native -O benches/q45_group.rs -o /tmp/q45_group
+          /tmp/q45_group
           bash benches/q6_group.sh
           RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- parallel:: grouped_projections_match_individual_experts --nocapture

@@ -369,6 +369,34 @@ impl Layer {
             rest = tail;
             groups.push((group, dst));
         }
+        static ROUTES: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("QROX_TRACE_ROUTES").as_deref() == Ok("1"));
+        if *ROUTES {
+            // Each projection has the same number of weights. Count matrices
+            // by GGML type and number of activations sharing the Expert.
+            let mut hist = [[0u16; 31]; 4];
+            for (g, _) in &groups {
+                for m in &self.experts[g[0].0] {
+                    let i = match m.0 {
+                        12 => 0,
+                        13 => 1,
+                        14 => 2,
+                        23 => 3,
+                        _ => unreachable!(),
+                    };
+                    hist[i][g.len()] += 1;
+                }
+            }
+            for (kind, bins) in [12, 13, 14, 23].into_iter().zip(hist) {
+                if bins.iter().any(|&n| n > 0) {
+                    eprintln!(
+                        "routes={} kind={kind} bins={:?}",
+                        top.len(),
+                        &bins[1..=top.len()]
+                    );
+                }
+            }
+        }
         // Compare pair-kernel invocations on identical router decisions.
         static TRACE: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var("QROX_TRACE_FFN30").as_deref() == Ok("1"));
