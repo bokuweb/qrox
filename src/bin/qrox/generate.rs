@@ -2975,6 +2975,24 @@ impl Model {
             mut spans,
             saved,
         } = prefix_plan(ids, prefix, groups);
+        // Verification can temporarily run past the last requested token.
+        let pad = if skew {
+            5
+        } else if tail_available {
+            2
+        } else {
+            0
+        };
+        let end_for = |i: usize| ids[i].len() + count - 1 + pad;
+        for layer in &mut qsa {
+            if prefix > 0 {
+                layer[0].reserve_to(prefix);
+            } else {
+                for (i, c) in layer.iter_mut().enumerate() {
+                    c.reserve_to(end_for(i));
+                }
+            }
+        }
         let prompt_step = if execution.prefill240 && execution.grouped {
             240
         } else if execution.prefill120 && execution.grouped {
@@ -3073,6 +3091,7 @@ impl Model {
                         }
                         for layer in &mut qsa {
                             layer[j] = layer[slot].clone();
+                            layer[j].reserve_to(end_for(j));
                         }
                         states[j] = states[slot].clone();
                     }
@@ -3363,6 +3382,10 @@ impl Model {
                     for layer in &mut qsa {
                         layer[0].freeze_prefix();
                         fork(layer, &roots);
+                        layer[0].reserve_to(end_for(0));
+                        for &j in &roots {
+                            layer[j].reserve_to(end_for(j));
+                        }
                     }
                     fork(&mut states, &roots);
                     println!(

@@ -53,6 +53,18 @@ pub struct Cache {
 // Complete pools and KV rows are append-only. A draft can consume the unfinished pool.
 #[cfg(feature = "runtime")]
 impl Cache {
+    // The prefix lives in its own allocation. A cloned branch may already
+    // contain private rows. reserve_exact takes an additional row count.
+    pub(super) fn reserve_to(&mut self, end: usize) {
+        let extra = end.saturating_sub(self.prefix.keys.len() + self.keys.len());
+        self.keys.reserve_exact(extra);
+        self.values.reserve_exact(extra);
+        if !self.dense {
+            self.pooled
+                .reserve_exact((end / 4).saturating_sub(self.pooled.len()));
+        }
+    }
+
     // Move the common KV rows once. Each branch owns its pooling state and tail.
     pub(super) fn freeze_prefix(&mut self) {
         assert!(self.prefix.keys.is_empty());
@@ -1344,6 +1356,72 @@ fn profile_index_mask() {
         eprintln!(
             "index pools={n} old_ns={a} mask_ns={b} ratio={:.3}",
             a as f64 / b as f64
+        );
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn reserve_accounts_for_shared_and_cloned_rows() {
+    let mut c = Cache::default();
+    c.reserve_to(17);
+    c.keys.resize(17, [1.; 512]);
+    c.values.resize(17, [2.; 512]);
+    c.freeze_prefix();
+    c.reserve_to(64);
+    c.keys.resize(8, [3.; 512]);
+    c.values.resize(8, [4.; 512]);
+    let mut branch = c.clone();
+    branch.reserve_to(70);
+    assert_eq!((branch.keys.capacity(), branch.values.capacity()), (53, 53));
+    assert_eq!(branch.pooled.capacity(), 17);
+    assert_eq!(branch.keys[7][0], 3.);
+    assert_eq!(branch.prefix.values[16][0], 2.);
+    assert_eq!(c.keys.capacity(), 47);
+    branch.dense = true;
+    branch.rewind(20, vec![]);
+    branch.reserve_to(70);
+    assert_eq!(branch.keys.capacity(), 53);
+    assert_eq!(branch.values.len(), 3);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore]
+fn profile_kv_reserve() {
+    for (input, count) in [(956, 906), (4127, 1653)] {
+        let n = input + count - 1;
+        let mut times = [vec![], vec![]];
+        for run in 0..14 {
+            let i = (run + run / 2) % 2;
+            let mut c = Cache::default();
+            let start = std::time::Instant::now();
+            if i == 1 {
+                c.reserve_to(n);
+            }
+            let mut growths = 0;
+            for j in 0..n {
+                growths += usize::from(c.keys.len() == c.keys.capacity());
+                c.keys.push([j as f32; 512]);
+                c.values.push([-(j as f32); 512]);
+            }
+            std::hint::black_box(&c);
+            let us = start.elapsed().as_secs_f64() * 1e6;
+            times[i].push(us);
+            if run < 2 {
+                println!(
+                    "rows={n} planned={i} capacity={} growths={growths}",
+                    c.keys.capacity()
+                );
+            }
+            assert_eq!(c.values[n - 1][0], -((n - 1) as f32));
+        }
+        for t in &mut times {
+            t.sort_by(f64::total_cmp);
+        }
+        println!(
+            "rows={n} dynamic_us={:.1} planned_us={:.1}",
+            times[0][3], times[1][3]
         );
     }
 }
