@@ -84,11 +84,14 @@ fn dots<const N: usize>(w: &[u8; 210], x: [&Input; N]) -> [i32; N] {
     target_feature = "avx2"
 ))]
 #[inline(always)]
-fn dots_impl<const N: usize, const C: usize, const FOLD: bool>(
+fn dot_partials<const N: usize, const C: usize>(
     w: &[u8; 210],
     x: [&Input; N],
     corrections: Option<[&[core::arch::x86_64::__m512i; C]; N]>,
-) -> [i32; N] {
+) -> (
+    [core::arch::x86_64::__m512i; N],
+    core::arch::x86_64::__m256i,
+) {
     use core::arch::x86_64::*;
     // Each 128-weight half stores two 32-byte low planes and one high plane.
     unsafe {
@@ -132,6 +135,25 @@ fn dots_impl<const N: usize, const C: usize, const FOLD: bool>(
                 sum[i] = _mm512_dpwssd_epi32(sum[i], neg, _mm512_zextsi256_si512(sums));
             }
         }
+        (sum, scales)
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
+#[inline(always)]
+fn dots_impl<const N: usize, const C: usize, const FOLD: bool>(
+    w: &[u8; 210],
+    x: [&Input; N],
+    corrections: Option<[&[core::arch::x86_64::__m512i; C]; N]>,
+) -> [i32; N] {
+    use core::arch::x86_64::*;
+    let (sum, scales) = dot_partials(w, x, corrections);
+    unsafe {
         if FOLD && corrections.is_some() && N > 1 {
             return crate::q45::fold_columns(sum);
         }
@@ -353,6 +375,117 @@ pub fn matvec_packed_reduce<const K: usize, const N: usize, const FOLD: bool>(
     centered_impl::<K, N, 2, FOLD>(w, x, y)
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
+#[inline(always)]
+fn correction_seeds<const K: usize, const C: usize>(
+    seq: &[Input; K],
+) -> [[core::arch::x86_64::__m512i; C]; K] {
+    use core::arch::x86_64::*;
+
+    seq.each_ref().map(|v| {
+        // C=2 joins adjacent 64-byte chunks, C=4 seeds each
+        // VPDPBUSD separately. Both consume exactly 256 bytes.
+        core::array::from_fn::<_, C, _>(|j| unsafe {
+            let zero = _mm512_setzero_si512();
+            let offset = |i: usize| {
+                _mm512_dpbusd_epi32(
+                    zero,
+                    _mm512_set1_epi8(32),
+                    _mm512_loadu_si512(v.q.as_chunks::<64>().0[i].as_ptr().cast()),
+                )
+            };
+            if C == 2 {
+                _mm512_packs_epi32(offset(2 * j), offset(2 * j + 1))
+            } else {
+                _mm512_sub_epi32(zero, offset(j))
+            }
+        })
+    })
+}
+
+/// A single activation has no other columns to reduce with. Combine
+/// four independent output rows instead, keeping the K addition order.
+pub fn matvec_rows4<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
+    if !matches!(K, 2 | 8) || y.len().checked_mul(K * 210) != Some(w.len()) {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    {
+        let seeds = correction_seeds::<K, 4>(x);
+        let (rows, tail) = y.as_chunks_mut::<4>();
+        let (body, rest) = w.split_at(rows.len() * 4 * K * 210);
+        for (tile, dst) in body.chunks_exact(4 * K * 210).zip(rows) {
+            let blocks = tile.as_chunks::<210>().0;
+            let mut acc = [0f32; 4];
+            for k in 0..K {
+                let parts = core::array::from_fn::<_, 4, _>(|r| {
+                    dot_partials(&blocks[r * K + k], [&x[k]], Some([&seeds[k]])).0[0]
+                });
+                let v = crate::q45::fold_columns(parts);
+                for r in 0..4 {
+                    let b = &blocks[r * K + k];
+                    let d = crate::q45::half([b[208], b[209]]);
+                    acc[r] += d * x[k].d * v[r] as f32;
+                }
+            }
+            *dst = acc;
+        }
+        matvec::<false>(rest, x, tail)
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    )))]
+    {
+        matvec::<false>(w, x, y)
+    }
+}
+
+#[test]
+fn rows4_matches_single() {
+    fn check<const K: usize>() {
+        let mut seed = 1781u32;
+        let mut byte = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let x = core::array::from_fn::<_, K, _>(|i| {
+            Input::new(
+                (i + 1) as f32 * 0.001,
+                core::array::from_fn(|_| byte() as i8),
+            )
+        });
+        let mut w = core::array::from_fn::<_, { 11 * 8 * 210 }, _>(|_| byte());
+        let w = &mut w[..11 * K * 210];
+        for b in w.chunks_exact_mut(210) {
+            b[209] &= 0x3f;
+        }
+        for n in 0..=11 {
+            let mut expected = [0.; 11];
+            let mut actual = [0.; 11];
+            let data = &w[..n * K * 210];
+            assert!(matvec::<false>(data, &x, &mut expected[..n]));
+            assert!(matvec_rows4(data, &x, &mut actual[..n]));
+            assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+        }
+        assert!(!matvec_rows4(&w[1..], &x, &mut [0.; 11]));
+    }
+    check::<2>();
+    check::<8>();
+}
+
 fn centered_impl<const K: usize, const N: usize, const C: usize, const FOLD: bool>(
     w: &[u8],
     x: &[[Input; K]; N],
@@ -372,28 +505,7 @@ fn centered_impl<const K: usize, const N: usize, const C: usize, const FOLD: boo
         target_feature = "avx2"
     ))]
     {
-        use core::arch::x86_64::*;
-        let seeds = x.each_ref().map(|seq| {
-            seq.each_ref().map(|v| {
-                // C=2 joins adjacent 64-byte chunks, C=4 seeds each
-                // VPDPBUSD separately. Both consume exactly 256 bytes.
-                core::array::from_fn::<_, C, _>(|j| unsafe {
-                    let zero = _mm512_setzero_si512();
-                    let offset = |i: usize| {
-                        _mm512_dpbusd_epi32(
-                            zero,
-                            _mm512_set1_epi8(32),
-                            _mm512_loadu_si512(v.q.as_chunks::<64>().0[i].as_ptr().cast()),
-                        )
-                    };
-                    if C == 2 {
-                        _mm512_packs_epi32(offset(2 * j), offset(2 * j + 1))
-                    } else {
-                        _mm512_sub_epi32(zero, offset(j))
-                    }
-                })
-            })
-        });
+        let seeds = x.each_ref().map(correction_seeds::<K, C>);
         for (j, row) in w.chunks_exact(K * 210).enumerate() {
             let mut acc = [0f32; N];
             for (k, b) in row.as_chunks::<210>().0.iter().enumerate() {

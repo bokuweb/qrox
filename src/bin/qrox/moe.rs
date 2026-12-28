@@ -265,6 +265,7 @@ thread_local! {
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_ROWS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -330,6 +331,11 @@ impl Matrix {
             23 => qrox::iq4::matvec(w, x, y),
             12 => project_k::<144>(w, x, y),
             13 => project_k::<176>(w, x, y),
+            #[cfg(feature = "runtime")]
+            14 if Q6_ROWS4.get() && matches!(x.len(), 2 | 8) => match x.len() {
+                2 => q6::matvec_rows4::<2>(w, x.try_into().unwrap(), y),
+                _ => q6::matvec_rows4::<8>(w, x.try_into().unwrap(), y),
+            },
             #[cfg(feature = "runtime")]
             14 if Q6_CENTERED.get() >= 1 && matches!(x.len(), 2 | 8) => match x.len() {
                 2 => centered_q6::<2, 1>(w, std::array::from_ref(x.try_into().unwrap()), [y]),
@@ -2262,20 +2268,20 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
 }
 
 #[cfg(all(test, feature = "runtime"))]
-fn profile_six_routes(layer: &Layer, kind: u32) {
+fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data: &[u8]) {
     use std::time::Instant;
-    let (routes, tail) = include_bytes!("../../../profiles/m1-qwen4/six.routes").as_chunks::<48>();
+    let (routes, tail) = data.as_chunks::<J>();
     assert!(tail.is_empty());
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .stack_size(8 << 20)
         .build()
         .unwrap();
-    let inputs: Vec<[Input; 8]> = (0..6)
+    let inputs: Vec<[Input; 8]> = (0..B)
         .map(|i| std::array::from_fn(|j| quant(&quant_fixture((8 * i + j + 1) as u32))))
         .collect();
     let modes = if kind == 14 && q6::HAS_CENTERED {
-        7
+        8
     } else if matches!(kind, 12 | 13) && q6::HAS_LANES16 {
         4
     } else if kind == 23 && qrox::iq4::HAS_PLANES {
@@ -2284,7 +2290,7 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
         2
     };
     const N: usize = 96;
-    let mut times = [[0u64; N]; 7];
+    let mut times = [[0u64; N]; 8];
     let mut distinct = [0; N];
     // Balance cache order across evenly spaced samples of the real routing trace.
     for i in 0..N + 6 {
@@ -2296,7 +2302,7 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
             }
             distinct[i - 6] = seen.iter().filter(|&&v| v).count();
         }
-        let top: [[(usize, f32); 8]; 6] = std::array::from_fn(|r| {
+        let top: [[(usize, f32); 8]; B] = std::array::from_fn(|r| {
             std::array::from_fn(|j| (route[r * 8 + j] as usize, (8 - j) as f32 / 36.0))
         });
         let mut expected = None;
@@ -2308,8 +2314,9 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
                 SHARE_Q45.set(mode != 0);
                 SHARE_IQ4.set(mode != 0);
                 IQ4_PLANES.set(mode == 2);
+                Q6_ROWS4.set(kind == 14 && mode == 7);
                 Q6_FUSED.set(kind == 14 && mode >= 5);
-                Q6_FOLD.set(kind == 14 && matches!(mode, 2 | 4 | 6));
+                Q6_FOLD.set(kind == 14 && matches!(mode, 2 | 4 | 6 | 7));
                 Q6_CENTERED.set(if kind == 14 && mode != 0 && q6::HAS_CENTERED {
                     if mode >= 3 {
                         6
@@ -2322,7 +2329,7 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
                 Q6_PACKED.set(kind == 14 && mode != 0);
             });
             let start = Instant::now();
-            let out = pool.install(|| layer.expert_jobs::<48>(&top, &inputs));
+            let out = pool.install(|| layer.expert_jobs::<J>(&top, &inputs));
             let ns = start.elapsed().as_nanos() as u64;
             if i >= 6 {
                 times[mode][i - 6] = ns;
@@ -2345,13 +2352,13 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
     for mode in 0..modes {
         if (mode == 3 && matches!(kind, 12 | 13))
             || (mode == 2 && matches!(kind, 12..=14))
-            || (kind == 14 && matches!(mode, 4 | 6))
+            || (kind == 14 && matches!(mode, 4 | 6 | 7))
         {
             let mut ratios: [f64; N] =
                 std::array::from_fn(|i| times[mode][i] as f64 / times[mode - 1][i] as f64);
             ratios.sort_by(f64::total_cmp);
             println!(
-                "fold kind={kind} mode={mode} paired_ratio={:.4} wins={}",
+                "fold batch={B} kind={kind} mode={mode} paired_ratio={:.4} wins={}",
                 (ratios[N / 2 - 1] + ratios[N / 2]) / 2.,
                 ratios.iter().filter(|&&r| r < 1.).count()
             );
@@ -2370,13 +2377,13 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
                 let n = subset.len();
                 if n > 0 {
                     let ratio = (subset[(n - 1) / 2] + subset[n / 2]) * 0.5;
-                    println!("route_overlap kind={kind} mode={mode} distinct={lo}-{hi} samples={n} paired_ratio={ratio:.4}");
+                    println!("route_overlap batch={B} kind={kind} mode={mode} distinct={lo}-{hi} samples={n} paired_ratio={ratio:.4}");
                 }
             }
         }
         ns.sort_unstable();
         ratios.sort_by(f64::total_cmp);
-        println!("six_routes kind={kind} mode={mode} samples={N} median_us={:.1} total_ms={:.1} paired_ratio={:.4} wins={}",(ns[N/2-1]+ns[N/2]) as f64/2000.,ns.iter().sum::<u64>() as f64/1e6,(ratios[N/2-1]+ratios[N/2])/2.,ratios.iter().filter(|&&r|r<1.).count());
+        println!("routes batch={B} kind={kind} mode={mode} samples={N} median_us={:.1} total_ms={:.1} paired_ratio={:.4} wins={}",(ns[N/2-1]+ns[N/2]) as f64/2000.,ns.iter().sum::<u64>() as f64/1e6,(ratios[N/2-1]+ratios[N/2])/2.,ratios.iter().filter(|&&r|r<1.).count());
     }
 }
 
@@ -2414,7 +2421,18 @@ fn profile_full_ffn() {
                 .collect(),
         };
         if std::env::var_os("QROX_PROFILE_WIDTH").is_none() && (kind != 14 || q6::HAS_CENTERED) {
-            profile_six_routes(&layer, kind);
+            if kind == 14 {
+                profile_routes::<1, 8>(
+                    &layer,
+                    kind,
+                    include_bytes!("../../../profiles/m1-qwen4/single.routes"),
+                );
+            }
+            profile_routes::<6, 48>(
+                &layer,
+                kind,
+                include_bytes!("../../../profiles/m1-qwen4/six.routes"),
+            );
         }
         if std::env::var_os("QROX_ROUTES_ONLY").is_none() {
             profile_full_layer(layer, "synthetic");
