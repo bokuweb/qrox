@@ -379,6 +379,7 @@ thread_local! {
     pub(super) static Q6_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_CENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static IQ4_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static IQ4_PACK: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -601,7 +602,13 @@ impl Matrix {
                     let q = x[offset..].first_chunk::<$c>().unwrap();
                     let dst = out[offset..].first_chunk_mut::<$c>().unwrap();
                     assert!(if self.0 == 23 && IQ4_PLANES.get() && matches!(K, 2 | 8) {
-                        if IQ4_FOLD.get() {
+                        if $c > 1 && IQ4_PACK.get() && IQ4_FOLD.get() {
+                            qrox::iq4::matvec_layout::<K, $c, true, true>(
+                                weights,
+                                q,
+                                dst.each_mut().map(|r| r.as_mut_slice()),
+                            )
+                        } else if IQ4_FOLD.get() {
                             qrox::iq4::matvec_planes_reduce::<K, $c, true>(
                                 weights,
                                 q,
@@ -3082,6 +3089,7 @@ fn measure_ledger(iq8: bool) {
         let idx = Index::scan(&mut r).unwrap();
         (r, idx)
     });
+    let pack = iq8 && std::env::var("QROX_PROFILE_PACK").as_deref() == Ok("1");
     assert!(iq8 || real.is_some());
     let mut real = real;
     let pool = rayon::ThreadPoolBuilder::new()
@@ -3124,7 +3132,8 @@ fn measure_ledger(iq8: bool) {
                     SHARE_Q45.set(true);
                     SHARE_IQ4.set(true);
                     EXPERT8.set(true);
-                    BALANCE_EXPERTS.set(mode & 1 != 0);
+                    BALANCE_EXPERTS.set(!pack && mode & 1 != 0);
+                    IQ4_PACK.set(pack && mode & 1 != 0);
                     EXPERT_QUEUE.set(iq8 || mode & 2 != 0);
                     IQ4_8.set(iq8 && mode & 2 != 0);
                     IQ4_PLANES.set(iq8 && qrox::iq4::HAS_PLANES);
@@ -3154,7 +3163,9 @@ fn measure_ledger(iq8: bool) {
             t.sort_unstable();
             (t[3] + t[4]) / 2
         });
-        let modes = if iq8 {
+        let modes = if pack {
+            "six_sixPacked_eight_eightPacked"
+        } else if iq8 {
             "six_sixBalanced_eight_eightBalanced"
         } else {
             "spread_balance_queue_both"

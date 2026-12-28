@@ -26,6 +26,10 @@ on:
         description: Compare Q6 two-block reductions on six-position routes
         type: boolean
         default: false
+      iqpack:
+        description: Compare block-major IQ4_XS inputs on recorded prompt routes
+        type: boolean
+        default: false
       iq8:
         description: Compare six and eight IQ4_XS columns on recorded prompt routes
         type: boolean
@@ -102,7 +106,8 @@ jobs:
             done
             exit 0
           fi
-          if [[ "${{ inputs.iq8 }}" == true ]]; then
+          if [[ "${{ inputs.iq8 }}" == true || "${{ inputs.iqpack }}" == true ]]; then
+            if [[ "${{ inputs.iqpack }}" == true ]]; then export QROX_PROFILE_PACK=1; fi
             if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
             cargo test --locked --release --lib iq4::
             cargo test --locked --release --bin qrox -- grouped_projections_match_individual_experts mixed_projection_alignment

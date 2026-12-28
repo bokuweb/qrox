@@ -417,6 +417,15 @@ pub fn matvec_planes_reduce<const K: usize, const N: usize, const FOLD: bool>(
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
+    matvec_layout::<K, N, FOLD, false>(w, x, y)
+}
+
+/// Pack activations and their float factors in block-major order for shared rows.
+pub fn matvec_layout<const K: usize, const N: usize, const FOLD: bool, const PACK: bool>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
     if !(1..=8).contains(&N)
         || !matches!(K, 2 | 8)
         || y.iter().any(|row| row.len() != y[0].len())
@@ -437,19 +446,25 @@ pub fn matvec_planes_reduce<const K: usize, const N: usize, const FOLD: bool>(
             _mm512_broadcast_i32x4(_mm_loadu_si128(LUT.as_ptr().cast())),
             bias,
         );
-        let planes = x.each_ref().map(|row| {
-            row.each_ref().map(|a| {
-                [0, 128].map(|off| {
-                    let p = a.q.as_ptr().add(off);
-                    let l = _mm512_loadu_si512(p.cast());
-                    let r = _mm512_loadu_si512(p.add(64).cast());
-                    let lo = _mm512_shuffle_i32x4::<0x88>(l, r);
-                    let hi = _mm512_shuffle_i32x4::<0xdd>(l, r);
-                    let fix = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, bias, lo), bias, hi);
-                    (lo, hi, _mm512_sub_epi32(zero, fix))
-                })
+        let pack = |a: &Input, off: usize| {
+            let p = a.q.as_ptr().add(off);
+            let l = _mm512_loadu_si512(p.cast());
+            let r = _mm512_loadu_si512(p.add(64).cast());
+            let lo = _mm512_shuffle_i32x4::<0x88>(l, r);
+            let hi = _mm512_shuffle_i32x4::<0xdd>(l, r);
+            let fix = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, bias, lo), bias, hi);
+            (lo, hi, _mm512_sub_epi32(zero, fix))
+        };
+        let original = (!PACK).then(|| {
+            x.each_ref()
+                .map(|row| row.each_ref().map(|a| [0, 128].map(|off| pack(a, off))))
+        });
+        let packed = PACK.then(|| {
+            core::array::from_fn::<_, K, _>(|k| {
+                [0, 128].map(|off| x.each_ref().map(|row| pack(&row[k], off)))
             })
         });
+        let factors = core::array::from_fn::<_, K, _>(|k| x.each_ref().map(|row| row[k].d));
         let partials = |k: usize, b: &[u8; 136]| {
             let scales = vnni_scales(b);
             let mut sums = [zero; N];
@@ -465,7 +480,11 @@ pub fn matvec_planes_reduce<const K: usize, const N: usize, const FOLD: bool>(
                 );
                 let s = _mm512_permutexvar_epi32(indices, _mm512_castsi256_si512(scales));
                 for i in 0..N {
-                    let (a, c, fix) = planes[i][k][half];
+                    let (a, c, fix) = if PACK {
+                        packed.as_ref().unwrap()[k][half][i]
+                    } else {
+                        original.as_ref().unwrap()[i][k][half]
+                    };
                     let v = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(fix, lo, a), hi, c);
                     sums[i] = _mm512_add_epi32(sums[i], _mm512_mullo_epi32(v, s));
                 }
@@ -507,7 +526,8 @@ pub fn matvec_planes_reduce<const K: usize, const N: usize, const FOLD: bool>(
                 let v = reduce();
                 let d = crate::q45::half([b[0], b[1]]);
                 for i in 0..N {
-                    acc[i] += d * x[i][k].d * v[i] as f32;
+                    let factor = if PACK { factors[k][i] } else { x[i][k].d };
+                    acc[i] += d * factor * v[i] as f32;
                 }
             }
             for i in 0..N {
@@ -540,7 +560,7 @@ fn folded_planes_preserve_scores() {
         let x: [[Input; K]; N] = core::array::from_fn(|i| {
             core::array::from_fn(|k| {
                 Input::new(
-                    (k + 1) as f32 / 13.,
+                    (k + 1 + i * 9) as f32 / 13.,
                     core::array::from_fn(|j| match k % 4 {
                         0 => -128,
                         1 => 127,
@@ -555,6 +575,16 @@ fn folded_planes_preserve_scores() {
             &x,
             got.each_mut().map(|r| r.as_mut_slice())
         ));
+        let mut packed = [[0.; 7]; N];
+        assert!(matvec_layout::<K, N, true, true>(
+            w,
+            &x,
+            packed.each_mut().map(|r| r.as_mut_slice())
+        ));
+        assert_eq!(
+            got.map(|r| r.map(f32::to_bits)),
+            packed.map(|r| r.map(f32::to_bits))
+        );
         assert!(!matvec_planes_reduce::<K, N, true>(
             &w[1..],
             &x,
