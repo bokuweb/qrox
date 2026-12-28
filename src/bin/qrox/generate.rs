@@ -302,6 +302,7 @@ pub fn run(
     let share_iq4 = flags("QROX_SHARE_IQ4", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", "0")?;
     let expert8 = flags("QROX_EXPERT8", "0")?;
+    let spreads = flags("QROX_EXPERT_SPREAD", "0")?;
     let chunks = flags("QROX_EXPERT_CHUNKS", "0")?;
     let wide_q45_flags = flags("QROX_WIDE_Q45", "0")?;
     // Both fixed widths won on two AMD VNNI hosts. Keep other CPUs opt-in.
@@ -478,6 +479,8 @@ pub fn run(
         let split = split_flags[round % split_flags.len()];
         println!("expert_split={split}");
         let wide_q45 = wide_q45_flags[round % wide_q45_flags.len()];
+        let spread_groups = spreads[round % spreads.len()];
+        println!("expert_spread={spread_groups}");
         let chunk_groups = chunks[round % chunks.len()];
         println!("wide_q45={wide_q45} expert_chunks={chunk_groups}");
         let rows = router_flags[round % router_flags.len()];
@@ -496,6 +499,7 @@ pub fn run(
             ffn.split_experts = split;
             ffn.wide_q45 = wide_q45;
             ffn.chunk_groups = chunk_groups;
+            ffn.spread_groups = spread_groups;
             #[cfg(unix)]
             {
                 ffn.prefetch = prefetch;

@@ -305,6 +305,7 @@ fn dispatch_groups(
     inputs: &[[Input; 8]],
     wide: bool,
     chunk: bool,
+    spread: bool,
 ) {
     use rayon::prelude::*;
     if chunk {
@@ -327,9 +328,16 @@ fn dispatch_groups(
         }
     }
     groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
-    groups
-        .into_par_iter()
-        .for_each(|(g, dst)| group_run(&experts[g[0].0], g, inputs, dst, wide));
+    let apply = |(g, dst): ExpertGroup<'_>| group_run(&experts[g[0].0], g, inputs, dst, wide);
+    if spread && groups.len() > 1 {
+        // Rayon recursively halves indexed ranges. Send the largest jobs
+        // to the start of distinct subranges before workers steal tails.
+        let mut order: Vec<_> = groups.into_iter().enumerate().collect();
+        order.sort_unstable_by_key(|(rank, _)| rank.reverse_bits());
+        order.into_par_iter().map(|(_, job)| job).for_each(apply);
+    } else {
+        groups.into_par_iter().for_each(apply);
+    }
 }
 
 type Pair = Vec<[f32; 2048]>;
@@ -475,6 +483,8 @@ pub struct Layer {
     pub wide_q45: bool,
     #[cfg(feature = "runtime")]
     pub chunk_groups: bool,
+    #[cfg(feature = "runtime")]
+    pub spread_groups: bool,
     #[cfg(all(unix, feature = "runtime"))]
     pub prefetch: bool,
     router: Vec<f32>,
@@ -508,6 +518,8 @@ impl Layer {
             wide_q45: false,
             #[cfg(feature = "runtime")]
             chunk_groups: false,
+            #[cfg(feature = "runtime")]
+            spread_groups: false,
             #[cfg(all(unix, feature = "runtime"))]
             prefetch: false,
             router: load_router(r, idx, layer)?,
@@ -637,6 +649,7 @@ impl Layer {
             inputs,
             self.wide_q45,
             self.chunk_groups && J > 48,
+            self.spread_groups,
         );
         let mut out = vec![[0.; 2048]; top.len()];
         out.par_iter_mut().enumerate().for_each(|(i, row)| {
@@ -1097,6 +1110,7 @@ fn grouped_projections_match_individual_experts_full_q6() {
         &inputs,
         false,
         true,
+        true,
     );
     assert!(split
         .as_flattened()
@@ -1476,35 +1490,46 @@ fn profile_shared_iq4() {
 fn profile_expert_chunks() {
     // Multiplicities from one 30-position prefill tile. Synthetic weights,
     // activation values and slot assignments, with exactly 240 routes.
-    profile_groups([13, 15, 13, 5, 4, 6, 2, 4, 1, 0, 0, 1, 0, 0, 1], false);
+    profile_groups(
+        [13, 15, 13, 5, 4, 6, 2, 4, 1, 0, 0, 1, 0, 0, 1],
+        "expert_chunks",
+    );
 }
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 #[ignore = "synthetic 30-position expert width benchmark"]
 fn profile_expert8() {
-    profile_groups(
-        [
-            17, 5, 5, 3, 4, 4, 2, 0, 1, 1, 0, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
-            1,
-        ],
-        true,
-    );
+    profile_groups(HEAVY_BINS, "expert8");
 }
 
 #[cfg(all(test, feature = "runtime"))]
-fn profile_groups<const B: usize>(bins: [usize; B], compare_width: bool) {
+#[test]
+#[ignore = "synthetic expert scheduling benchmark"]
+fn profile_expert_spread() {
+    profile_groups(HEAVY_BINS, "expert_spread");
+    profile_groups([17, 12, 1, 1], "expert_spread6");
+}
+
+#[cfg(all(test, feature = "runtime"))]
+const HEAVY_BINS: [usize; 30] = [
+    17, 5, 5, 3, 4, 4, 2, 0, 1, 1, 0, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1,
+];
+
+#[cfg(all(test, feature = "runtime"))]
+fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
     let lengths: Vec<_> = bins
         .into_iter()
         .enumerate()
         .flat_map(|(i, n)| std::iter::repeat_n(i + 1, n))
         .collect();
+    let positions = if name == "expert_spread6" { 6 } else { 30 };
     let jobs: Vec<_> = lengths
         .iter()
         .enumerate()
-        .flat_map(|(id, &n)| (0..n).map(move |i| (id, 8 * ((i + id) % 30))))
+        .flat_map(|(id, &n)| (0..n).map(move |i| (id, 8 * ((i + id) % positions))))
         .collect();
-    assert_eq!(jobs.len(), 240);
+    assert_eq!(jobs.len(), 8 * positions);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .start_handler(|_| SHARE_Q45.set(true))
@@ -1518,8 +1543,8 @@ fn profile_groups<const B: usize>(bins: [usize; B], compare_width: bool) {
         let mut expected = None;
         for turn in 0..22 {
             let enabled = matches!(turn % 4, 1 | 2);
-            let chunk = enabled && !compare_width;
-            if compare_width {
+            let chunk = enabled && name == "expert_chunks";
+            if name == "expert8" {
                 pool.broadcast(|_| EXPERT8.set(enabled));
             }
             let mut out = vec![[0.; 2048]; jobs.len()];
@@ -1532,7 +1557,14 @@ fn profile_groups<const B: usize>(bins: [usize; B], compare_width: bool) {
                     groups.push((g, rows));
                     rest = tail;
                 }
-                dispatch_groups(groups, &experts, &inputs, false, chunk);
+                dispatch_groups(
+                    groups,
+                    &experts,
+                    &inputs,
+                    false,
+                    chunk,
+                    enabled && name.starts_with("expert_spread"),
+                );
             });
             let us = now.elapsed().as_micros();
             if turn >= 2 {
@@ -1556,11 +1588,7 @@ fn profile_groups<const B: usize>(bins: [usize; B], compare_width: bool) {
             t.sort_unstable();
             println!(
                 "{} kind={kind} enabled={i} groups={} median_us={} range={}..{}",
-                if compare_width {
-                    "expert8"
-                } else {
-                    "expert_chunks"
-                },
+                name,
                 lengths.len(),
                 (t[4] + t[5]) / 2,
                 t[0],
