@@ -1,5 +1,11 @@
 name: Rust QSA and residual mixing
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      epyc_panel:
+        description: Only run six-position mixing on AMD AVX-512 VNNI
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -7,10 +13,21 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - id: cpu
+        run: |
+          lscpu | grep '^Model name'
+          if grep -qw AuthenticAMD /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
+            echo "supported=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        if: ${{ !inputs.epyc_panel || steps.cpu.outputs.supported == 'true' }}
         with:
           persist-credentials: false
-      - run: |
-          lscpu | grep '^Model name'
+      - if: inputs.epyc_panel && steps.cpu.outputs.supported == 'true'
+        run: |
+          export RUSTFLAGS="-C target-cpu=native"
+          cargo test --locked --release --bin qrox -- linear::profile_hc6 --exact --ignored --nocapture
+      - if: ${{ !inputs.epyc_panel }}
+        run: |
           export RUSTFLAGS="-C target-cpu=native"
           cargo test --locked --release --bin qrox -- qsa:: profile_hc6 --include-ignored --skip cache_only_preserves_sparse_attention --skip profile_qsa_rows --skip profile_dense_index --nocapture --test-threads=1
