@@ -1637,7 +1637,7 @@ impl Layer {
         &self,
         caches: &mut [Cache],
         xs: &[[f32; 2048]; 6],
-        slots: Option<[usize; 6]>,
+        slots: Option<&[usize]>,
     ) -> [[f32; 2048]; 6] {
         #[cfg(feature = "runtime")]
         if slots.is_some() {
@@ -1743,11 +1743,14 @@ impl Layer {
             std::array::from_fn::<_, { V / 32 }, _>(|j| quant(&chunks[j]))
         };
         let packed: Vec<_> = if let Some(order) = slots {
-            order
-                .into_iter()
-                .enumerate()
-                .map(|(i, slot)| project((i, &mut caches[slot])))
-                .collect()
+            assert!((1..=6).contains(&order.len()));
+            let mut packed = Vec::with_capacity(6);
+            for (i, &slot) in order.iter().enumerate() {
+                packed.push(project((i, &mut caches[slot])));
+            }
+            // Only the output projection needs all six columns.
+            packed.resize(6, packed[0]);
+            packed
         } else if sequential {
             (0..6).map(|i| project((i, &mut caches[0]))).collect()
         } else {
@@ -3800,42 +3803,54 @@ pub(super) fn check_mapped_tail<A: super::linear::Attention + Sync>(m: &A, round
     pool.install(|| {
         let mut single: [A::Cache; 6] = Default::default();
         let mut mapped: [A::Cache; 6] = Default::default();
-        let mut times = [Vec::new(), Vec::new()];
-        for round in 0..rounds {
-            let slots = [[1, 2, 2, 3, 3, 3], [4, 4, 4, 4, 5, 5], [0, 0, 0, 0, 0, 1]][round % 3];
-            let x = std::array::from_fn(|i| sample(6 * round + i));
-            let mut out = [[[0.; 2048]; 6]; 2];
-            for k in [round % 2, 1 - round % 2] {
-                let start = Instant::now();
-                out[k] = if k == 0 {
-                    std::array::from_fn(|i| m.step(&mut single[slots[i]], &x[i]))
-                } else {
-                    m.step_slots(&mut mapped, slots, &x)
-                };
-                if round >= 2 {
-                    times[k].push(start.elapsed().as_secs_f64() * 1e3);
+        for width in (2..=6).rev() {
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..rounds {
+                let slots = [[1, 2, 2, 3, 3, 3], [4, 4, 4, 4, 5, 5], [0, 0, 0, 0, 0, 1]][round % 3];
+                let x = std::array::from_fn(|i| sample(6 * round + i));
+                let mut out = [[[0.; 2048]; 6]; 2];
+                for k in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    out[k] = if k == 0 {
+                        std::array::from_fn(|i| {
+                            if i < width {
+                                m.step(&mut single[slots[i]], &x[i])
+                            } else {
+                                [0.; 2048]
+                            }
+                        })
+                    } else {
+                        m.step_slots(&mut mapped, &slots[..width], &x)
+                    };
+                    if round >= 2 {
+                        times[k].push(start.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                for (a, b) in out[0][..width]
+                    .as_flattened()
+                    .iter()
+                    .zip(out[1].as_flattened())
+                {
+                    assert_eq!(a.to_bits(), b.to_bits(), "round {round} {a} vs {b}");
                 }
             }
-            for (a, b) in out[0].as_flattened().iter().zip(out[1].as_flattened()) {
-                assert_eq!(a.to_bits(), b.to_bits(), "round {round} {a} vs {b}");
+            for i in 0..6 {
+                let x = sample(1000 + i);
+                let a = m.step(&mut single[i], &x);
+                let b = m.step(&mut mapped[i], &x);
+                for (a, b) in a.iter().zip(b) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
             }
-        }
-        for i in 0..6 {
-            let x = sample(1000 + i);
-            let a = m.step(&mut single[i], &x);
-            let b = m.step(&mut mapped[i], &x);
-            for (a, b) in a.iter().zip(b) {
-                assert_eq!(a.to_bits(), b.to_bits());
+            if rounds > 3 {
+                eprintln!(
+                    "mapped_tail width={width} median ms {:?}",
+                    times.map(|mut v| {
+                        v.sort_by(f64::total_cmp);
+                        v[v.len() / 2]
+                    })
+                );
             }
-        }
-        if rounds > 3 {
-            eprintln!(
-                "mapped_tail median ms {:?}",
-                times.map(|mut v| {
-                    v.sort_by(f64::total_cmp);
-                    v[v.len() / 2]
-                })
-            );
         }
     });
 }

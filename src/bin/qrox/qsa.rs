@@ -634,7 +634,7 @@ impl Layer {
         &self,
         caches: &mut [Cache],
         xs: &[[f32; 2048]; N],
-        slots: Option<[usize; N]>,
+        slots: Option<&[usize]>,
     ) -> [[f32; 2048]; N] {
         let sequential = caches.len() == 1 && slots.is_none();
         let projections = self.projections(xs, false);
@@ -710,7 +710,11 @@ impl Layer {
                     .for_each(|(i, (cache, dst))| attend_row(i, cache, dst));
             }
         } else {
-            for (i, dst) in gated.chunks_exact_mut(4096).enumerate() {
+            for (i, dst) in gated
+                .chunks_exact_mut(4096)
+                .take(slots.map_or(N, |s| s.len()))
+                .enumerate()
+            {
                 let slot = slots
                     .as_ref()
                     .map_or(if sequential { 0 } else { i }, |order| order[i]);
@@ -788,7 +792,7 @@ impl Attention for Layer {
     fn step_slots(
         &self,
         c: &mut [Cache],
-        slots: [usize; 6],
+        slots: &[usize],
         x: &[[f32; 2048]; 6],
     ) -> [[f32; 2048]; 6] {
         self.run_slots(c, x, Some(slots))

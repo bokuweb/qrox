@@ -149,6 +149,7 @@ struct Execution {
     prefill_tail: bool,
     pool_tails: bool,
     pool_attn: bool,
+    pool_partial: bool,
     ffn36: bool,
     six12: bool,
     plan_tail: bool,
@@ -452,6 +453,7 @@ pub fn run(
     let ffn36 = flags("QROX_FFN36", "0")?;
     let prefill240 = flags("QROX_PREFILL240", "0")?;
     let prefill_tail = flags("QROX_PREFILL_TAIL", "0")?;
+    let pool_partial = flags("QROX_POOL_PARTIAL", "0")?;
     let pool_attn = flags("QROX_POOL_ATTN", "0")?;
     let pool_tails = flags("QROX_POOL_TAILS", "0")?;
     let prefill120 = flags("QROX_PREFILL120", "0")?;
@@ -1162,6 +1164,7 @@ pub fn run(
             prefill240: prefill240[round % prefill240.len()],
             prefill_tail: prefill_tail[round % prefill_tail.len()],
             pool_attn: pool_attn[round % pool_attn.len()],
+            pool_partial: pool_partial[round % pool_partial.len()],
             pool_tails: six && grouped && pool_tails[round % pool_tails.len()],
             prefill120: prefill120[round % prefill120.len()],
             qsa_parallel: parallel,
@@ -3333,6 +3336,7 @@ fn tail_layer<A: Attention, const C: usize>(
     stages: &mut [Duration; 3],
     parallel_mix: bool,
     pool_attn: bool,
+    pool_partial: bool,
 ) {
     let mut branches = Vec::with_capacity(rows.len());
     let mut left = rows;
@@ -3353,10 +3357,10 @@ fn tail_layer<A: Attention, const C: usize>(
         let attn = mix(&m.attn_mix, group);
         let after_mix = Instant::now();
         if pool_attn {
-            let order = std::array::from_fn(|i| slots[i].0);
+            let order: [_; 6] = std::array::from_fn(|i| slots[i].0);
             let out = m
                 .attn
-                .step_slots(caches, order, &attn.each_ref().map(|a| a.input));
+                .step_slots(caches, &order, &attn.each_ref().map(|a| a.input));
             for ((a, res), y) in attn.iter().zip(group.iter_mut()).zip(&out) {
                 a.combine(res, y);
             }
@@ -3370,8 +3374,36 @@ fn tail_layer<A: Attention, const C: usize>(
         stages[0] += (after_mix - start) + after_attn.elapsed();
         stages[1] += after_attn - after_mix;
     }
-    for (res, &(i, _)) in tail.iter_mut().zip(left) {
-        branches.push(m.prepare_one(&mut caches[i], res, stages, &mut None));
+    if pool_partial && tail.len() >= 3 {
+        let start = Instant::now();
+        let attn: Vec<_> = tail
+            .iter()
+            .map(|r| {
+                let [branch] = m.attn_mix.mix(std::array::from_ref(r));
+                branch
+            })
+            .collect();
+        let mut order = [0; 6];
+        let mut inputs = [[0.; 2048]; 6];
+        for (i, (a, &(slot, _))) in attn.iter().zip(left).enumerate() {
+            order[i] = slot;
+            inputs[i] = a.input;
+        }
+        let after_mix = Instant::now();
+        let out = m.attn.step_slots(caches, &order[..tail.len()], &inputs);
+        for ((a, res), y) in attn.iter().zip(tail.iter_mut()).zip(&out) {
+            a.combine(res, y);
+        }
+        let after_attn = Instant::now();
+        for res in tail.iter() {
+            branches.extend(m.ffn_mix.mix(std::array::from_ref(res)));
+        }
+        stages[0] += (after_mix - start) + after_attn.elapsed();
+        stages[1] += after_attn - after_mix;
+    } else {
+        for (res, &(i, _)) in tail.iter_mut().zip(left) {
+            branches.push(m.prepare_one(&mut caches[i], res, stages, &mut None));
+        }
     }
     let now = Instant::now();
     #[cfg(unix)]
@@ -3405,6 +3437,11 @@ impl Model {
             ..
         } = pass;
         let now = Instant::now();
+        println!(
+            "pool_partial={} pooled_rows={}",
+            execution.pool_partial,
+            rows.len()
+        );
         let mut x = Vec::with_capacity(rows.len());
         let mut emb = Vec::with_capacity(rows.len());
         for &(i, t) in rows {
@@ -3444,6 +3481,7 @@ impl Model {
                         &mut stages[0],
                         execution.parallel_mix,
                         execution.pool_attn,
+                        execution.pool_partial,
                     );
                     times[1] += now.elapsed();
                 }
@@ -3467,6 +3505,7 @@ impl Model {
                             &mut stages[1],
                             execution.parallel_mix,
                             execution.pool_attn,
+                            execution.pool_partial,
                         );
                     }
                     times[2] += now.elapsed();

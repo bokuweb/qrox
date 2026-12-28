@@ -542,10 +542,14 @@ pub trait Attention: Sized {
     fn step_slots(
         &self,
         caches: &mut [Self::Cache],
-        slots: [usize; 6],
+        slots: &[usize],
         x: &[[f32; 2048]; 6],
     ) -> [[f32; 2048]; 6] {
-        std::array::from_fn(|i| self.step(&mut caches[slots[i]], &x[i]))
+        std::array::from_fn(|i| {
+            slots
+                .get(i)
+                .map_or([0.; 2048], |&slot| self.step(&mut caches[slot], &x[i]))
+        })
     }
     /// One cache advances six positions. Six caches advance one position each.
     fn step6(&self, caches: &mut [Self::Cache], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6];
@@ -568,7 +572,7 @@ impl Attention for gdn::Layer {
     fn step_slots(
         &self,
         caches: &mut [Self::Cache],
-        slots: [usize; 6],
+        slots: &[usize],
         x: &[[f32; 2048]; 6],
     ) -> [[f32; 2048]; 6] {
         self.mapped6(caches, x, Some(slots))
