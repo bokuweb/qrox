@@ -1,0 +1,123 @@
+namespace qrox_gdn
+
+// One GGUF Q4_K block, three contiguous Q8_K inputs. The caller supplies
+// the 32-element activation sums. Q8_K scale is fixed at 0.002.
+priv fn q4_one(w: [u8], x: [u8], sums: [i32], start: u64) -> f32 {
+    let a: i32 = 0
+    let b: i32 = 0
+    for g in 0..8 {
+        let j = g%4
+        let s = w[4+j].to_i32()
+        let m = w[8+j].to_i32()
+        let h = w[12+j].to_i32()
+        let scale = if g < 4 { s & 63 } else { (h & 15) | ((s >> 6) << 4) }
+        let minv = if g < 4 { m & 63 } else { (h >> 4) | ((m >> 6) << 4) }
+        let bytes = std.simd.i8x32.load(w, 16+(g/2)*32)
+        let q = (bytes >> std.simd.i8x32.splat(((g%2)*4).to_i8())) & std.simd.i8x32.splat(15)
+        let i = start*8+g
+        a = a + scale * dot(q, std.simd.i8x32.load(x,i*32))
+        b = b + minv * sums[i]
+    }
+    let d = std.f16.from_bits(w[0].to_u16() | (w[1].to_u16()<<8)).to_f32()
+    let dm = std.f16.from_bits(w[2].to_u16() | (w[3].to_u16()<<8)).to_f32()
+    (a.to_f32()*d - b.to_f32()*dm) * 0.002
+}
+
+priv fn q4_three(w: [u8], x: [u8], sums: [i32]) -> [f32; 3] {
+    let a: [i32; 3] = [0,0,0]
+    let b: [i32; 3] = [0,0,0]
+    for g in 0..8 {
+        let j = g%4
+        let s = w[4+j].to_i32()
+        let m = w[8+j].to_i32()
+        let h = w[12+j].to_i32()
+        let scale = if g < 4 { s & 63 } else { (h & 15) | ((s >> 6) << 4) }
+        let minv = if g < 4 { m & 63 } else { (h >> 4) | ((m >> 6) << 4) }
+        let bytes = std.simd.i8x32.load(w, 16+(g/2)*32)
+        let q = (bytes >> std.simd.i8x32.splat(((g%2)*4).to_i8())) & std.simd.i8x32.splat(15)
+        for c in 0..3 {
+            let i = c*8+g
+            a[c] = a[c] + scale * dot(q, std.simd.i8x32.load(x,i*32))
+            b[c] = b[c] + minv * sums[i]
+        }
+    }
+    let d = std.f16.from_bits(w[0].to_u16() | (w[1].to_u16()<<8)).to_f32()
+    let dm = std.f16.from_bits(w[2].to_u16() | (w[3].to_u16()<<8)).to_f32()
+    let out: [f32; 3] = [0.0,0.0,0.0]
+    for c in 0..3 {
+        out[c] = (a[c].to_f32()*d - b[c].to_f32()*dm) * 0.002
+    }
+    out
+}
+
+priv fn q4_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for j in 0..n {
+        v.push(((j*j*13+j*67+j/256*23+193)%256).to_u8())
+    }
+    v[0] = 0
+    v[1] = 56
+    v[2] = 0
+    v[3] = 52
+    v
+}
+
+priv fn q4_sums(x: [u8]) -> Vec<i32> {
+    let v: Vec<i32> = Vec.with_capacity(24)
+    for g in 0..24 {
+        let sum: i32 = 0
+        for i in 0..32 {
+            sum = sum + x[g*32+i].to_i8().to_i32()
+        }
+        v.push(sum)
+    }
+    v
+}
+
+test "Q4_K packed scales and minima across three inputs" {
+    let w = q4_bytes(144)
+    let x = q4_bytes(768)
+    let sums = q4_sums(x)
+    let y = q4_three(w,x,sums)
+    for c in 0..3 {
+        let total: i32 = 0
+        for i in 0..256 {
+            let g = i/32
+            let s = w[4+g%4].to_i32()
+            let m = w[8+g%4].to_i32()
+            let h = w[12+g%4].to_i32()
+            let scale = if g < 4 { s%64 } else { h%16 + s/64*16 }
+            let minv = if g < 4 { m%64 } else { h/16 + m/64*16 }
+            let pair = w[16+i/64*32+i%32].to_i32()
+            let q = if g%2 == 0 { pair%16 } else { pair/16 }
+            total = total + (2*scale*q-minv)*x[c*256+i].to_i8().to_i32()
+        }
+        assert y[c] == total.to_f32()*0.0005
+        assert y[c] == q4_one(w,x,sums,c)
+    }
+}
+
+pub fn bench_q4_separate(mut b: std.perf.Bencher) -> u64 {
+    let w = q4_bytes(144)
+    let x = q4_bytes(768)
+    let sums = q4_sums(x)
+    while b.step() {
+        for c in 0..3 {
+            let _ = std.f32.black_box(q4_one(w,x,sums,c))
+        }
+    }
+    1
+}
+
+pub fn bench_q4_shared(mut b: std.perf.Bencher) -> u64 {
+    let w = q4_bytes(144)
+    let x = q4_bytes(768)
+    let sums = q4_sums(x)
+    while b.step() {
+        let y = q4_three(w,x,sums)
+        for c in 0..3 {
+            let _ = std.f32.black_box(y[c])
+        }
+    }
+    1
+}
