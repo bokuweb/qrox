@@ -500,8 +500,17 @@ pub(super) struct State {
 impl State {
     pub fn new(prompt: usize) -> Self {
         // The first query can only attend W-1 previous positions.
+        // Allow a wide lookup and alignment padding before the first
+        // projection, without doubling a nearly full context buffer.
+        let visible = prompt.min(W - 1);
+        let capacity = if visible >= 256 {
+            (visible + 36).next_multiple_of(B) * T
+        } else {
+            0
+        };
         Self {
-            base: prompt.saturating_sub(W - 1),
+            pending: Vec::with_capacity(capacity),
+            base: prompt - visible,
             ..Self::default()
         }
     }
@@ -594,8 +603,17 @@ impl State {
                 }
             }
         }
+        self.finish_context(pos);
+    }
+    fn finish_context(&mut self, pos: usize) {
         self.base = pos;
-        self.pending.clear();
+        // The projected KV now owns the context. Normal decode needs
+        // only a few pending positions, even after a long prompt.
+        if self.pending.capacity() > 256 * T {
+            self.pending = Vec::new();
+        } else {
+            self.pending.clear();
+        }
     }
     pub fn propose(
         &mut self,
@@ -1241,6 +1259,75 @@ mod tests {
             .iter()
             .all(|&v| v == 3.));
         assert!(state.pending[(W - 1) * T..].iter().all(|&v| v == 0.));
+    }
+    #[test]
+    fn long_prompt_storage_is_released_after_projection() {
+        for prompt in [956, 4127] {
+            let mut state = State::new(prompt);
+            let pos = prompt + 3;
+            let cap = state.pending.capacity();
+            state.pending.resize((pos - state.base) * T, 1.);
+            assert_eq!(state.committed(pos), pos.min(W - 1));
+            assert_eq!(state.pending.capacity(), cap);
+            state.finish_context(pos);
+            assert_eq!(state.pending.capacity(), 0);
+            let row = Branch {
+                input: [2.; H],
+                inject: [0.; 4],
+            };
+            state.capture(20, &[row], pos);
+            assert_eq!(state.committed(pos + 1), 1);
+            assert_eq!(state.pending[0], 2.);
+            state.finish_context(pos + 1);
+            assert!(state.pending.capacity() >= B * T);
+        }
+    }
+    #[test]
+    #[ignore = "synthetic DFlash2 capture storage profile"]
+    fn profile_capture_storage() {
+        let prompt: usize = std::env::var("PROFILE_PROMPT").unwrap().parse().unwrap();
+        let old = std::env::var_os("PROFILE_RETAIN").is_some();
+        let rows: Vec<_> = (0..B)
+            .map(|_| Branch {
+                input: [2.; H],
+                inject: [0.; 4],
+            })
+            .collect();
+        let mut times = vec![];
+        for _ in 0..7 {
+            let now = Instant::now();
+            let mut state = if old {
+                State {
+                    base: prompt.saturating_sub(W - 1),
+                    ..Default::default()
+                }
+            } else {
+                State::new(prompt)
+            };
+            for l in [20, 24, 28, 32, 36] {
+                for pos in (0..prompt + 3).step_by(B) {
+                    state.capture(l, &rows[..B.min(prompt + 3 - pos)], pos);
+                }
+            }
+            state.committed(prompt + 3);
+            let cap = state.pending.capacity();
+            assert_eq!(std::hint::black_box(&state.pending)[0], 2.);
+            if old {
+                state.pending.clear();
+            } else {
+                state.finish_context(prompt + 3);
+            }
+            times.push(now.elapsed().as_secs_f64() * 1000.);
+            if times.len() == 7 {
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "prompt={prompt} retain={old} capacity={} after={} median_ms={:.2}",
+                    cap * 4,
+                    state.pending.capacity() * 4,
+                    times[3]
+                );
+            }
+        }
     }
     #[test]
     fn rejected_tail_is_not_context() {
