@@ -1,0 +1,66 @@
+https://github.com/bokuweb/qrox/actions/runs/52191250942
+d848c15, ./profile-combined.sh 2 208 shared6, synthetic weights, six.routes B6, ledger.routes B128/512, random B1
+ABBA, float comparison of packed outputs
+Model name:                              INTEL(R) XEON(R) PLATINUM 8573C
+base = paired Q6 factors, qrox = shared Q6 correction and scales
+Width 6 records: 1958
+Width 6 records: 1958
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=6 max_abs=0
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=512 max_abs=0
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=6 max_abs=0
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=512 max_abs=0
+Width 6 records: 1958
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=6 max_abs=0
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=512 max_abs=0
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=6 max_abs=0
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=512 max_abs=0
+Width 6 records: 1958
+q6_K K=2048 B=1 max_abs=0
+q6_K K=2048 B=6 max_abs=0
+q6_K K=2048 B=128 max_abs=0
+q6_K K=2048 B=512 max_abs=0
+q6_K K=512 B=1 max_abs=0
+q6_K K=512 B=6 max_abs=0
+q6_K K=512 B=128 max_abs=0
+q6_K K=512 B=512 max_abs=0
+B type K baseline_us qrox_us speedup
+1 iq4_xs 2048 292.2 289.8 1.008x
+1 q4_K 2048 246.6 246.3 1.001x
+1 q5_K 512 275.0 272.7 1.008x
+1 q5_K 2048 298.1 299.4 0.995x
+1 q6_K 512 367.6 371.4 0.990x
+1 q6_K 2048 351.5 345.3 1.018x
+Weighted sum (ms) 33.02 32.95 1.002x
+UD-Q6_K weighted (ms) 41.11 41.01 1.002x
+6 iq4_xs 2048 1016.8 1019.4 0.997x
+6 q4_K 2048 708.8 718.2 0.987x
+6 q5_K 512 851.0 845.3 1.007x
+6 q5_K 2048 849.8 860.4 0.988x
+6 q6_K 512 1012.5 1012.1 1.000x
+6 q6_K 2048 931.7 926.3 1.006x
+Weighted sum (ms) 99.22 99.69 0.995x
+UD-Q6_K weighted (ms) 112.42 112.48 0.999x
+128 iq4_xs 2048 11685.6 11778.3 0.992x
+128 q4_K 2048 10199.7 10154.7 1.004x
+128 q5_K 512 12217.0 12176.5 1.003x
+128 q5_K 2048 10991.4 11144.1 0.986x
+128 q6_K 512 13304.9 13165.1 1.011x
+128 q6_K 2048 12444.4 12356.5 1.007x
+Weighted sum (ms) 1349.8 1349.16 1.000x
+UD-Q6_K weighted (ms) 1481.25 1476.33 1.003x
+512 iq4_xs 2048 40220.1 40186.1 1.001x
+512 q4_K 2048 34655.9 34680.9 0.999x
+512 q5_K 512 40432.0 40339.0 1.002x
+512 q5_K 2048 35743.8 35709.1 1.001x
+512 q6_K 512 40170.9 39677.3 1.012x
+512 q6_K 2048 36431.6 35487.1 1.027x
+Weighted sum (ms) 4494.1 4487.27 1.002x
+UD-Q6_K weighted (ms) 4499.36 4433.16 1.015x
