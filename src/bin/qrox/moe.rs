@@ -131,6 +131,65 @@ fn expand(v: u16) -> f32 {
 }
 
 #[cfg(feature = "runtime")]
+fn compact_six(w: &[u16], x: [&[f32; 2048]; 6]) -> [[(usize, f32); 8]; 6] {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        return compact_rows::<2>(w, x);
+    }
+    tile::<1, 6, _>(w, x, expand)
+}
+
+#[cfg(all(feature = "runtime", target_arch = "x86_64"))]
+fn compact_rows<const R: usize>(w: &[u16], x: [&[f32; 2048]; 6]) -> [[(usize, f32); 8]; 6] {
+    use rayon::prelude::*;
+    assert!(std::is_x86_feature_detected!("avx2"));
+    assert_eq!(w.len(), 256 * 2048);
+    assert!(R > 0 && 256 % R == 0);
+    let mut scores = [[0.; 6]; 256];
+    scores
+        .par_chunks_exact_mut(R)
+        .with_min_len((4 / R).max(1))
+        .zip(w.par_chunks_exact(R * 2048))
+        .for_each(|(out, weights)| {
+            let rows: &[[u16; 2048]; R] = weights.as_chunks::<2048>().0.try_into().unwrap();
+            // AVX2 is checked before parallel dispatch. Each row has 256 full vectors.
+            out.copy_from_slice(&unsafe { compact_dot6(rows, x) });
+        });
+    std::array::from_fn(|i| select(std::array::from_fn(|j| (j, scores[j][i]))))
+}
+
+#[cfg(all(feature = "runtime", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn compact_dot6<const R: usize>(
+    rows: &[[u16; 2048]; R],
+    x: [&[f32; 2048]; 6],
+) -> [[f32; 6]; R] {
+    use std::arch::x86_64::*;
+    let mut acc = [[_mm256_setzero_ps(); 6]; R];
+    for k in (0..2048).step_by(8) {
+        // The final loads span elements 2040..2048. Keep multiply and
+        // add separate, with the same eight accumulation lanes as route().
+        let weights = rows.each_ref().map(|row| unsafe {
+            let bits = _mm_loadu_si128(row.as_ptr().add(k).cast());
+            _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(bits)))
+        });
+        for i in 0..6 {
+            let v = unsafe { _mm256_loadu_ps(x[i].as_ptr().add(k)) };
+            for r in 0..R {
+                acc[r][i] = _mm256_add_ps(acc[r][i], _mm256_mul_ps(weights[r], v));
+            }
+        }
+    }
+    acc.map(|a| {
+        a.map(|v| {
+            let mut lanes = [0f32; 8];
+            unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), v) };
+            lanes.iter().sum()
+        })
+    })
+}
+
+#[cfg(feature = "runtime")]
 fn tile<const R: usize, const N: usize, W: Sync + Copy>(
     w: &[W],
     x: [&[f32; 2048]; N],
@@ -554,7 +613,7 @@ impl Layer {
                 .zip(x.as_chunks::<6>().0)
             {
                 *dst = match &self.router {
-                    Router::Compact(w) => tile::<1, 6, _>(w, *group, expand),
+                    Router::Compact(w) => compact_six(w, *group),
                     Router::Full(w) => route_tile::<1, 6>(w, *group),
                 };
             }
@@ -1265,10 +1324,15 @@ fn profile_router_tiles() {
             .unwrap();
         pool.install(|| {
             for n in [1, 6] {
-                let mut samples = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+                let modes = if n == 6 && cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
+                    7
+                } else {
+                    4
+                };
+                let mut samples = vec![Vec::new(); modes];
                 for round in 0..12 {
-                    for shift in 0..4 {
-                        let j = (round + shift) % 4;
+                    for shift in 0..modes {
+                        let j = (round + shift) % modes;
                         let start = Instant::now();
                         for (w, c) in weights
                             .chunks_exact(256 * 2048)
@@ -1292,6 +1356,11 @@ fn profile_router_tiles() {
                                     }
                                     1 => route_rows(w, x),
                                     3 => tile::<1, 6, _>(c, x, expand),
+                                    #[cfg(target_arch = "x86_64")]
+                                    4 => compact_rows::<1>(c, x),
+                                    5 => compact_six(c, x),
+                                    #[cfg(target_arch = "x86_64")]
+                                    6 => compact_rows::<4>(c, x),
                                     _ => route_tile::<1, 6>(w, x),
                                 });
                             }
@@ -1301,11 +1370,11 @@ fn profile_router_tiles() {
                         }
                     }
                 }
-                let us = samples.map(|mut v| {
+                let us = samples.into_iter().map(|mut v| {
                     v.sort_unstable();
                     v[4]
-                });
-                println!("router_threads={workers} inputs={n} us_default_rows_tile_bf16={us:?}");
+                }).collect::<Vec<_>>();
+                println!("router_threads={workers} inputs={n} us_default_rows_tile_bf16_optional_avx2x1x2x4={us:?}");
             }
         });
     }
@@ -1684,6 +1753,24 @@ fn check_compact(w: Vec<f32>) {
     assert_eq!(r.one(&inputs[0]), expected[0]);
     let Router::Compact(c) = &r else { panic!() };
     assert_eq!(tile::<1, 6, _>(c, inputs.each_ref(), expand), expected);
+    assert_eq!(compact_six(c, inputs.each_ref()), expected);
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // Check all 1,536 logits, including rows outside the top eight.
+        let rows = c.as_chunks::<2048>().0;
+        for (j, block) in rows.as_chunks::<2>().0.iter().enumerate() {
+            let scores = unsafe { compact_dot6(block, inputs.each_ref()) };
+            for (r, row) in scores.iter().enumerate() {
+                for (i, score) in row.iter().enumerate() {
+                    let reference =
+                        crate::qsa::dot(&w.as_chunks::<2048>().0[j * 2 + r], &inputs[i]);
+                    assert_eq!(score.to_bits(), reference.to_bits());
+                }
+            }
+        }
+        assert_eq!(compact_rows::<4>(c, inputs.each_ref()), expected);
+        assert_eq!(compact_rows::<1>(c, inputs.each_ref()), expected);
+    }
     assert!(!r.compact(false));
     let Router::Full(full) = r else { panic!() };
     assert!(full.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()));
