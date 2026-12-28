@@ -153,12 +153,24 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { s
         other.push(0.0)
     }
     project(w, z, empty, mut reference)
-    for mode in 0..5 {
+    let third: Vec<u8> = Vec.with_capacity(512)
+    for i in 0..512 {
+        third.push(x[(i+137)%512])
+    }
+    let last: Vec<f32> = Vec.with_capacity(2048)
+    let check: Vec<f32> = Vec.with_capacity(2048)
+    for _ in 0..2048 {
+        last.push(0.0)
+        check.push(0.0)
+    }
+    project(w, third, empty, mut check)
+    for mode in 0..7 {
         let times: Vec<u64> = Vec.with_capacity(21)
         for i in 0..23 {
             // Prevent a skipped store from inheriting a previous correct answer.
             for r in 0..2048 {
                 y[r] = std.f32.from_bits(2143289344)
+                last[r] = std.f32.from_bits(2143289344)
                 other[r] = std.f32.from_bits(2143289344)
             }
             let t = std.sys.Clock.now()
@@ -171,14 +183,22 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { s
             } else if mode == 3 {
                 project(w, x, empty, mut y)
                 project(w, z, empty, mut other)
+            } else if mode == 6 {
+                project_triple(w, x, z, third, mut y, mut other, mut last)
             } else {
                 project_pair(w, x, z, mut y, mut other)
+                if mode == 5 {
+                    project(w, third, empty, mut last)
+                }
             }
             let ns = std.sys.Clock.now() - t
             verify(y, expected)
             if mode >= 3 {
                 for r in 0..2048 {
                     assert other[r] == reference[r]
+                    if mode >= 5 {
+                        assert last[r] == check[r]
+                    }
                 }
             }
             if i >= 2 {
