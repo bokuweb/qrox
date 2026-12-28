@@ -645,7 +645,7 @@ impl State {
         r: &mut BufReader<File>,
         history: &[u64],
         pos: usize,
-    ) -> io::Result<[u64; 5]> {
+    ) -> io::Result<([u64; 5], [f32; 5])> {
         let start = Instant::now();
         let anchor = history[pos];
         self.context(w, pos);
@@ -686,6 +686,7 @@ impl State {
         })()?;
         let mut prev = anchor as usize;
         let mut ids = [0; 5];
+        let mut margins = [0.; 5];
         for i in 1..B {
             let best = choices[i - 1];
             let code = |b: &[u8], id: usize, j: usize| {
@@ -693,23 +694,28 @@ impl State {
                 bf([b[k], b[k + 1]])
             };
             let mut top = (f32::NEG_INFINITY, 0);
+            let mut second = f32::NEG_INFINITY;
             for (mut s, id) in best {
                 for j in 0..256 {
                     s += code(&w.pred, prev, j) * hp[i * 256 + j] * code(&w.succ, id, j)
                 }
                 if s > top.0 {
+                    second = top.0;
                     top = (s, id)
+                } else {
+                    second = second.max(s);
                 }
             }
             if !top.0.is_finite() {
                 return Err(invalid());
             }
+            margins[i - 1] = top.0 - second;
             prev = top.1;
             ids[i - 1] = prev as u64;
         }
         self.head += start.elapsed();
         self.calls += 1;
-        Ok(ids)
+        Ok((ids, margins))
     }
     // A six-position verification that commits only one or two tokens
     // rarely pays for the additional forward pass on CPU.

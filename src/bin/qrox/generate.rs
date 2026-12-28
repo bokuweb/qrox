@@ -166,6 +166,7 @@ struct Execution {
     retry: bool,
     rate_guard: bool,
     early_rate: bool,
+    margin_guard: bool,
     learned: bool,
     cold_guard: bool,
     draft_tail: bool,
@@ -582,6 +583,7 @@ pub fn run(
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
+    let margin_guard = flags("QROX_DRAFT_MARGIN", "0")?;
     let early_rate = flags("QROX_DRAFT_EARLY", "0")?;
     let rate_guard = flags("QROX_DRAFT_RATE", "0")?;
     let adaptive = flags("QROX_DRAFT_ADAPTIVE", "0")?;
@@ -994,6 +996,7 @@ pub fn run(
             draft36,
             adaptive,
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
+            margin_guard: margin_guard[round % margin_guard.len()],
             early_rate: early_rate[round % early_rate.len()],
             rate_guard: count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
@@ -2271,6 +2274,19 @@ impl DraftWindow {
     }
 }
 
+fn weak_prefix(margins: [f32; 5]) -> bool {
+    // At least two consecutive matches are needed to commit three positions.
+    margins[..2].iter().any(|&m| !m.is_finite() || m < 1.0)
+}
+
+#[test]
+fn margin_guard_checks_only_the_first_two_matches() {
+    assert!(!weak_prefix([1., 1., 0., 0., 0.]));
+    assert!(weak_prefix([0.99, 8., 8., 8., 8.]));
+    assert!(weak_prefix([8., 0.99, 8., 8., 8.]));
+    assert!(weak_prefix([8., f32::NAN, 8., 8., 8.]));
+}
+
 // Build the chain off-cache. A missing chunk leaves the short draft usable.
 // Round up only when the last verification would replace four or five
 // scalar passes. At most two extra positions fit the checked cache margin.
@@ -3093,6 +3109,9 @@ impl Model {
             && !execution.learned;
         let mut recovery = [CopyRecovery::Ready; N];
         let mut cooldown = 0;
+        let mut learned_resume = 0;
+        let mut skipped = 0;
+        let trace = std::env::var("QROX_DRAFT_TRACE").as_deref() == Ok("1");
         let mut resume = prompt + if guard { 3 } else { 0 };
         // No learned query can run before resume. Exclude positions
         // already outside its window instead of shifting the full buffer.
@@ -3166,8 +3185,9 @@ impl Model {
             }
             // After verification each cache can have a different number of
             // committed tokens. Keep using full batches until one row ends.
-            let clock = (guard && pos >= prompt).then(Instant::now);
+            let mut clock = (guard && pos >= prompt).then(Instant::now);
             let mut learned_batch = false;
+            let mut margins = [0.; 5];
             let mut budget = 6;
             let mut budgets = [6; N];
             let mut width = 6;
@@ -3231,13 +3251,30 @@ impl Model {
                             .map(|(i, row)| candidate(row, i))
                             .collect::<Option<Vec<_>>>();
                     }
-                    if predictions.is_none() {
+                    if predictions.is_none() && pos >= learned_resume {
                         if let (Some(state), Some(weights)) =
                             (draft.as_mut(), self.drafter.as_ref())
                         {
-                            learned_batch = true;
-                            predictions =
-                                Some(vec![state.propose(weights, self, r, &seq[0], pos)?]);
+                            let (ids, scores) = state.propose(weights, self, r, &seq[0], pos)?;
+                            margins = scores;
+                            if execution.margin_guard && weak_prefix(margins) {
+                                // Keep deterministic lookup available during the pause.
+                                learned_resume = pos
+                                    + if guard && execution.early_rate {
+                                        24
+                                    } else {
+                                        12
+                                    };
+                                skipped += 1;
+                                if trace {
+                                    println!("draft_skip margins={margins:.2?}");
+                                }
+                                // Do not charge the failed proposal to plain decode.
+                                clock = clock.map(|_| Instant::now());
+                            } else {
+                                learned_batch = true;
+                                predictions = Some(vec![ids]);
+                            }
                         }
                     }
                     if let Some(guesses) = predictions {
@@ -3554,6 +3591,9 @@ impl Model {
                     }
                 }
                 times[3] += timer.elapsed();
+                if learned_batch && trace {
+                    println!("draft_keep={} margins={margins:.2?}", keep[0]);
+                }
                 // No cache will be read again once every lane is done.
                 let done: [bool; N] = std::array::from_fn(|i| seq[i].len() == ids[i].len() + count);
                 if done.iter().all(|&v| v) {
@@ -3705,6 +3745,9 @@ impl Model {
         }
         if let Some(d) = draft {
             d.report();
+            if execution.margin_guard {
+                println!("draft_margin_skips={skipped}");
+            }
         }
         if guard {
             println!("draft_rate_pauses={}", rate.pauses);
