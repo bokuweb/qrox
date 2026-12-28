@@ -148,6 +148,7 @@ struct Execution {
     draft_tail: bool,
     skew: bool,
     resync: bool,
+    span: bool,
     lookup_first: bool,
     template: bool,
     template_only: bool,
@@ -543,6 +544,7 @@ pub fn run(
     let retry = flags("QROX_DRAFT_RETRY", "0")?;
     let draft36 = flags("QROX_DRAFT36", "0")?;
     let path = std::env::var_os("QROX_DFLASH");
+    let span = flags("QROX_LOOKUP_SPAN", "0")?;
     let resync = flags("QROX_LOOKUP_RESYNC", "0")?;
     let skew = flags("QROX_LOOKUP_SKEW", "0")?;
     let lookup_tail = flags("QROX_LOOKUP_TAIL", "0")?;
@@ -942,6 +944,7 @@ pub fn run(
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             rate_guard: !six && count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
+            span: span[round % span.len()],
             resync: resync[round % resync.len()],
             skew: six && skew[round % skew.len()],
             draft_tail: if learned {
@@ -1920,6 +1923,30 @@ impl CopySource {
         }
         result
     }
+
+    // An edited value can consist of several tokens. Only compare a bounded
+    // suffix and require agreement on all five guesses across possible offsets.
+    fn resume_span(self, row: &[u64]) -> Option<[u64; 5]> {
+        let tail = &row[self.end..];
+        if !(4..=9).contains(&tail.len()) {
+            return None;
+        }
+        let source = &row[self.start..self.end];
+        let mut result = None;
+        let observed = tail.len() - 3;
+        let suffix = &tail[observed..];
+        for start in observed.saturating_sub(5)..=observed + 5 {
+            let at = |i: usize| source[(start + i) % source.len()];
+            if suffix.iter().enumerate().all(|(i, &id)| id == at(i)) {
+                let guess = std::array::from_fn(|i| at(i + 3));
+                if result.is_some_and(|prior| prior != guess) {
+                    return None;
+                }
+                result = Some(guess);
+            }
+        }
+        result
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1929,10 +1956,20 @@ enum CopyRecovery {
 }
 
 impl CopyRecovery {
-    fn candidate(self, row: &[u64], normal: impl FnOnce() -> Option<[u64; 5]>) -> Option<[u64; 5]> {
+    fn candidate(
+        self,
+        row: &[u64],
+        span: bool,
+        normal: impl FnOnce() -> Option<[u64; 5]>,
+    ) -> Option<[u64; 5]> {
         match self {
             Self::Ready => normal(),
-            Self::Rejected(source) => source?.resume(row),
+            Self::Rejected(source) => {
+                let source = source?;
+                source
+                    .resume(row)
+                    .or_else(|| if span { source.resume_span(row) } else { None })
+            }
         }
     }
 }
@@ -2744,8 +2781,10 @@ impl Model {
         let mut draft = execution.learned.then(|| dflash::State::new(prompt));
         let mut rate = DraftRate::default();
         let guard = execution.rate_guard && execution.lookup && N == 1;
-        let resync =
-            execution.resync && execution.reuse && !execution.template_only && !execution.learned;
+        let resync = (execution.resync || execution.span)
+            && execution.reuse
+            && !execution.template_only
+            && !execution.learned;
         let mut recovery = [CopyRecovery::Ready; N];
         let mut cooldown = 0;
         let mut resume = prompt + if guard { 3 } else { 0 };
@@ -2883,7 +2922,7 @@ impl Model {
                             (true, false) => return None,
                             _ => CopyRecovery::Ready,
                         };
-                        state.candidate(row, || {
+                        state.candidate(row, execution.span, || {
                             let index = &indices[i];
                             propose(
                                 row,
@@ -4466,6 +4505,21 @@ fn copy_source_requires_confirmed_continuation() {
 }
 
 #[test]
+fn copy_span_rejects_ambiguous_and_short_suffixes() {
+    let source = CopySource { start: 0, end: 10 };
+    let mut row: Vec<u64> = (0..10).collect();
+    row.extend([91, 92, 93, 4, 5]);
+    assert_eq!(source.resume_span(&row), None);
+    row.push(6);
+    assert_eq!(source.resume(&row), None);
+    assert_eq!(source.resume_span(&row), Some([7, 8, 9, 0, 1]));
+    row.extend([7, 8, 9, 0]);
+    assert_eq!(source.resume_span(&row), None);
+    let ambiguous = [1, 2, 3, 4, 1, 2, 3, 5, 6, 7, 91, 92, 1, 2, 3];
+    assert_eq!(source.resume_span(&ambiguous), None);
+}
+
+#[test]
 fn replay_copy_resync() {
     for name in [
         "lookup-cycle",
@@ -4485,7 +4539,7 @@ fn replay_copy_resync() {
         };
         let prompt = read("");
         let saved = read("replay/");
-        let replay = |outputs: &[&[u64]], enabled: bool| {
+        let replay = |outputs: &[&[u64]], enabled: bool, span: bool| {
             let mut rows = vec![prompt.clone(); outputs.len()];
             for (row, out) in rows.iter_mut().zip(outputs) {
                 row.push(out[0]);
@@ -4512,7 +4566,7 @@ fn replay_copy_resync() {
                                 if pos >= until {
                                     draft(row)
                                 } else if enabled {
-                                    state.candidate(row, || draft(row))
+                                    state.candidate(row, span, || draft(row))
                                 } else {
                                     None
                                 }
@@ -4557,7 +4611,7 @@ fn replay_copy_resync() {
             }
             stats
         };
-        let run = |out: &[u64], enabled| replay(&[out], enabled);
+        let run = |out: &[u64], enabled| replay(&[out], enabled, false);
         if name == "lookup-copy" {
             let mut totals = [[0usize; 3]; 2];
             for i in 1..saved.len() {
@@ -4566,13 +4620,40 @@ fn replay_copy_resync() {
                 let mut lanes = [saved.as_slice(); 6];
                 lanes[i % 6] = &changed;
                 for (j, total) in totals.iter_mut().enumerate() {
-                    for (sum, x) in total.iter_mut().zip(replay(&lanes, j == 1)) {
+                    for (sum, x) in total.iter_mut().zip(replay(&lanes, j == 1, false)) {
                         *sum += x;
                     }
                 }
             }
             println!("six mixed calls including drains/positions/hits {totals:?}");
             assert!(totals[1][0] < totals[0][0]);
+        }
+        for size in [1, 6] {
+            let mut totals = [[0usize; 3]; 2];
+            let mut outcomes = [0usize; 3];
+            for width in 2..=5 {
+                for i in 1..=saved.len() - width {
+                    let mut changed = saved.clone();
+                    changed[i..i + width].fill(99999);
+                    let mut lanes = vec![saved.as_slice(); size];
+                    lanes[i % size] = &changed;
+                    let pair = [replay(&lanes, true, false), replay(&lanes, true, true)];
+                    outcomes[match pair[1][0].cmp(&pair[0][0]) {
+                        std::cmp::Ordering::Less => 0,
+                        std::cmp::Ordering::Equal => 1,
+                        std::cmp::Ordering::Greater => 2,
+                    }] += 1;
+                    for (total, sample) in totals.iter_mut().zip(pair) {
+                        for (sum, x) in total.iter_mut().zip(sample) {
+                            *sum += x;
+                        }
+                    }
+                }
+            }
+            println!("{name} span n={size} {totals:?} wins/ties/losses {outcomes:?}");
+            if name == "lookup-copy" {
+                assert!(totals[1][0] < totals[0][0]);
+            }
         }
         let base = run(&saved, false);
         let new = run(&saved, true);
