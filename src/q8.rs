@@ -1030,6 +1030,10 @@ impl<const B: usize> Panel16<B> {
         result
     }
     pub fn score(&self, x: &[Single; B], out: &mut [f32; 16]) {
+        self.score_impl::<true>(x, out)
+    }
+    #[inline(always)]
+    fn score_impl<const WIDE: bool>(&self, x: &[Single; B], out: &mut [f32; 16]) {
         use core::arch::x86_64::*;
         // All vector loads stay within a full pair, a factor row or an
         // activation. Preserve the eight independent FMAs of each output.
@@ -1052,6 +1056,33 @@ impl<const B: usize> Panel16<B> {
                     let dots = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(correction, weights, bytes));
                     *v = _mm512_fmadd_ps(dots, _mm512_permutexvar_ps(indices, scales), *v);
                 }
+            }
+            if WIDE {
+                // Each ZMM holds two rows of eight partial sums. Merge pairs
+                // of registers at each level of the existing 4/2/1 tree.
+                let four: [_; 4] = core::array::from_fn(|i| {
+                    let (a, b) = (acc[2 * i], acc[2 * i + 1]);
+                    _mm512_add_ps(
+                        _mm512_shuffle_f32x4::<0xdd>(a, b),
+                        _mm512_shuffle_f32x4::<0x88>(a, b),
+                    )
+                });
+                let two: [_; 2] = core::array::from_fn(|i| {
+                    let (a, b) = (four[2 * i], four[2 * i + 1]);
+                    _mm512_add_ps(
+                        _mm512_shuffle_ps::<0x44>(a, b),
+                        _mm512_shuffle_ps::<0xee>(a, b),
+                    )
+                });
+                let [a, b] = two;
+                let sums = _mm512_add_ps(
+                    _mm512_shuffle_ps::<0x88>(a, b),
+                    _mm512_shuffle_ps::<0xdd>(a, b),
+                );
+                // Each 128-bit lane now holds rows i, i+4, i+8, i+12.
+                let order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+                _mm512_storeu_ps(out.as_mut_ptr(), _mm512_permutexvar_ps(order, sums));
+                return;
             }
             for (dst, v) in out.chunks_exact_mut(2).zip(acc) {
                 let halves = [
@@ -1252,5 +1283,88 @@ fn pairs_match_raw_rows() {
         assert!(got.iter().all(|v| v.is_nan()));
         assert!(single_pairs(&w[..19 * n], &x[..n], &mut got));
         assert_eq!(expected.map(f32::to_bits), got.map(f32::to_bits));
+    }
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+mod panel_reduce {
+    extern crate std;
+    use super::*;
+    use std::{hint::black_box, time::Instant, vec::Vec};
+
+    fn block(i: usize) -> Block {
+        Block {
+            scale: (0x1800 + (i * 53 % 4096) as u16).to_le_bytes(),
+            values: core::array::from_fn(|j| ((i * 71 + j * 29 + i * j) ^ (i >> 3)) as i8),
+        }
+    }
+    fn compare<const B: usize>(count: usize, rounds: usize) {
+        let weights: Vec<_> = (0..count)
+            .map(|p| {
+                Panel16::<B>::pack(
+                    &(0..16 * B)
+                        .map(|k| block(p * 16 * B + k))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let x = core::array::from_fn(|i| Single::pack(&block(i + 701)));
+        let mut times: [Vec<_>; 2] = Default::default();
+        let mut reference = std::vec![[0.;16];count];
+        let mut out = reference.clone();
+        for t in 0..rounds {
+            for mode in [0, 1, 1, 0] {
+                let start = Instant::now();
+                let dst = if mode == 0 { &mut reference } else { &mut out };
+                for (w, y) in black_box(&weights).iter().zip(dst.iter_mut()) {
+                    if mode == 0 {
+                        w.score_impl::<false>(&x, y)
+                    } else {
+                        w.score(&x, y)
+                    }
+                }
+                black_box(&dst);
+                let ns = start.elapsed().as_nanos();
+                if t > 1 {
+                    times[mode].push(ns);
+                }
+                if mode == 1 {
+                    for (a, b) in reference.iter().zip(&out) {
+                        assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+                    }
+                }
+            }
+        }
+        if rounds > 2 {
+            let ns = times.map(|mut v| {
+                v.sort_unstable();
+                (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2
+            });
+            std::println!(
+                "reduce16 width={} rows={} old_wide_ns={ns:?}",
+                32 * B,
+                16 * count
+            );
+        }
+    }
+    #[test]
+    fn bitwise() {
+        compare::<1>(5, 1);
+        compare::<64>(16, 1);
+        compare::<128>(4, 1);
+    }
+    #[test]
+    #[ignore = "single-thread Q8_0 projection timing"]
+    fn profile() {
+        compare::<64>(8, 102);
+        compare::<64>(768, 22);
+        compare::<128>(128, 42);
     }
 }
