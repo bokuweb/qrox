@@ -564,11 +564,13 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
                 };
                 return split(w, &p, out, p.len(), kernel);
             }
-            2..=4 => {
+            2..=4 | 10 | 11 => {
                 let p: Vec<_> = corrected(x).collect();
                 let kernel = match BIAS6.get() {
                     2 => apply_corrected::<2>,
                     3 => apply_corrected::<3>,
+                    10 => apply_stream::<4>,
+                    11 => apply_stream::<6>,
                     _ => apply_corrected::<4>,
                 };
                 return split(w, &p, out, p.len(), kernel);

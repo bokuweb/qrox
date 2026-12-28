@@ -2289,11 +2289,11 @@ fn profile_layers(bias: bool) {
             };
             let m = matrix(0);
             let x = &m.blocks[..m.width * 6 / 32];
-            let mut ys = vec![vec![[0.; 6]; m.rows * 3]; 10];
-            let mut times = vec![vec![]; 10];
-            for t in 0..40 {
-                for i in 0..10 {
-                    let mode = (i + t) % 10;
+            let mut ys = vec![vec![[0.; 6]; m.rows * 3]; 12];
+            let mut times = vec![vec![]; 12];
+            for t in 0..48 {
+                for i in 0..12 {
+                    let mode = (i + t) % 12;
                     pool.broadcast(|_| {
                         BIAS6.set(mode);
                         crate::parallel::GDN_ZMM4.set(mode == 5);
@@ -2311,7 +2311,7 @@ fn profile_layers(bias: bool) {
                         }
                         start.elapsed().as_micros()
                     });
-                    if t >= 10 {
+                    if t >= 12 {
                         times[mode].push(us);
                     }
                 }
@@ -2327,16 +2327,16 @@ fn profile_layers(bias: bool) {
                 .iter_mut()
                 .map(|v| {
                     v.sort_unstable();
-                    (v[14] + v[15]) / 2
+                    (v[17] + v[18]) / 2
                 })
                 .collect::<Vec<_>>();
             println!(
-                "bias6_input={input} unpacked_zmm2_bias234_zmm4_ymm_zmm_panel4_panel8_us={med:?}"
+                "bias6_input={input} unpacked_zmm2_bias234_zmm4_ymm_zmm_panel4_panel8_stream4_stream6_us={med:?}"
             );
         }
     }
     let count = if bias {
-        10
+        12
     } else if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
         4
     } else {
@@ -2426,7 +2426,7 @@ fn profile_layers(bias: bool) {
         .collect();
     if bias {
         println!(
-            "bias6_real={} layers=3 unpacked_zmm2_bias234_zmm4_ymm_zmm_panel4_panel8_us={med:?}",
+            "bias6_real={} layers=3 unpacked_zmm2_bias234_zmm4_ymm_zmm_panel4_panel8_stream4_stream6_us={med:?}",
             file.is_some()
         );
         return;
@@ -2770,18 +2770,24 @@ fn profile_six_panels() {
             .sum()
     });
     let pack_us = start.elapsed().as_micros();
-    let mut caches: Vec<Vec<[Cache; 6]>> = (0..4)
+    let mut caches: Vec<Vec<[Cache; 6]>> = (0..6)
         .map(|_| (0..3).map(|_| Default::default()).collect())
         .collect();
-    let mut outputs = vec![vec![[[0.; 2048]; 6]; 3]; 4];
-    let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for t in 0..32 {
+    let mut outputs = vec![vec![[[0.; 2048]; 6]; 3]; 6];
+    let mut times: [_; 6] = std::array::from_fn(|_| Vec::new());
+    for t in 0..36 {
         let x = std::array::from_fn(|i| sample(t * 6 + i));
-        for j in 0..4 {
-            let mode = (j + t) % 4;
-            pool.broadcast(|_| crate::parallel::GDN_ZMM4.set(mode != 0));
+        for j in 0..6 {
+            let mode = (j + t) % 6;
+            pool.broadcast(|_| {
+                crate::parallel::GDN_ZMM4.set((1..=3).contains(&mode));
+                crate::parallel::BIAS6.set(if mode >= 4 { mode + 6 } else { 0 });
+            });
             for l in &mut layers {
-                assert_eq!(l.configure_projections(false, mode == 3, mode >= 2), 0);
+                assert_eq!(
+                    l.configure_projections(false, mode == 3, matches!(mode, 2 | 3)),
+                    0
+                );
             }
             let elapsed = pool.install(|| {
                 let start = Instant::now();
@@ -2790,7 +2796,7 @@ fn profile_six_panels() {
                 }
                 start.elapsed().as_micros()
             });
-            if t >= 8 {
+            if t >= 12 {
                 times[mode].push(elapsed);
             }
         }
@@ -2818,5 +2824,5 @@ fn profile_six_panels() {
         v.sort_unstable();
         (v[11] + v[12]) / 2
     });
-    println!("gdn_six_independent layers=3 bytes={bytes} pack_us={pack_us} default_zmm4_input_both_us={med:?}");
+    println!("gdn_six_independent layers=3 bytes={bytes} pack_us={pack_us} default_zmm4_input_both_stream4_stream6_us={med:?}");
 }

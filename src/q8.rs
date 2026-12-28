@@ -583,6 +583,15 @@ pub mod packed {
                     }
                 }
             }
+            reduce6(acc)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn reduce6<const R: usize>(acc: [[core::arch::x86_64::__m512; 3]; R]) -> [[f32; 6]; R] {
+        use core::arch::x86_64::*;
+        unsafe {
             acc.map(|acc| {
                 let mut y = [0.; 6];
                 for (pair, v) in y.chunks_exact_mut(2).zip(acc) {
@@ -600,6 +609,60 @@ pub mod packed {
                 y
             })
         }
+    }
+
+    // Keep the three activation pairs live, consuming one weight
+    // row at a time. No panel copy or unsigned weight storage.
+    #[cfg(target_arch = "x86_64")]
+    pub fn apply_stream<const R: usize>(
+        w: &[Block],
+        p: &[Corrected],
+        out: &mut [[f32; 6]],
+    ) -> bool {
+        use core::arch::x86_64::*;
+        const {
+            assert!(R == 4 || R == 6);
+        }
+        if p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
+            return false;
+        }
+        let (tiles, tail) = out.as_chunks_mut::<R>();
+        if tiles.is_empty() {
+            return apply_corrected::<2>(w, p, tail);
+        }
+        let mut rows = w.chunks_exact(p.len() * R);
+        for (tile, y) in rows.by_ref().zip(tiles) {
+            // Each tile covers R full rows. The two 32-byte inputs and
+            // two 8-lane bias vectors form one complete 64-byte load.
+            unsafe {
+                let mut acc = [[_mm512_setzero_ps(); 3]; R];
+                for (k, b) in p.iter().enumerate() {
+                    let xs = b.raw.values.as_chunks::<2>().0;
+                    let offsets = b.bias.as_chunks::<2>().0;
+                    let bytes: [_; 3] =
+                        core::array::from_fn(|j| _mm512_loadu_si512(xs[j].as_ptr().cast()));
+                    let bias: [_; 3] =
+                        core::array::from_fn(|j| _mm512_loadu_si512(offsets[j].as_ptr().cast()));
+                    let dx: [_; 3] = core::array::from_fn(|j| b.raw.pair(j));
+                    for (r, v) in acc.iter_mut().enumerate() {
+                        let a = tile.get_unchecked(r * p.len() + k);
+                        let scale = _mm512_set1_ps(_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
+                            u16::from_le_bytes(a.scale) as i32,
+                        ))));
+                        let row =
+                            _mm512_broadcast_i64x4(_mm256_loadu_si256(a.values.as_ptr().cast()));
+                        let weights = _mm512_xor_si512(row, _mm512_set1_epi8(-128));
+                        for j in 0..3 {
+                            let dot =
+                                _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias[j], weights, bytes[j]));
+                            v[j] = _mm512_fmadd_ps(dot, _mm512_mul_ps(scale, dx[j]), v[j]);
+                        }
+                    }
+                }
+                *y = reduce6(acc);
+            }
+        }
+        apply_corrected::<2>(rows.remainder(), p, tail)
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -865,6 +928,8 @@ mod tests {
                     packed::apply_corrected::<2>,
                     packed::apply_corrected::<3>,
                     packed::apply_corrected::<4>,
+                    packed::apply_stream::<4>,
+                    packed::apply_stream::<6>,
                 ] {
                     z.fill([f32::NAN; 6]);
                     assert!(f(&w, &corrected, &mut z));
