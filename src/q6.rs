@@ -123,6 +123,15 @@ fn dots_impl<const N: usize, const C: usize, const FOLD: bool>(
                 sum[i] = _mm512_dpwssd_epi32(sum[i], pair, sc);
             }
         }
+        if C == 0 && corrections.is_some() {
+            // Signed scale * -32 fits i16, including -128. Apply the bias
+            // once per 16 input values, leaving the upper eight lanes intact.
+            let neg = _mm512_zextsi256_si512(_mm256_mullo_epi16(scales, _mm256_set1_epi16(-32)));
+            for i in 0..N {
+                let sums = _mm256_loadu_si256(x[i].sums.as_ptr().cast());
+                sum[i] = _mm512_dpwssd_epi32(sum[i], neg, _mm512_zextsi256_si512(sums));
+            }
+        }
         if FOLD && corrections.is_some() && N > 1 {
             return crate::q45::fold_columns(sum);
         }
@@ -326,6 +335,15 @@ pub fn matvec_packed<const K: usize, const N: usize>(
     matvec_packed_reduce::<K, N, false>(w, x, y)
 }
 
+/// Fuse the zero-point correction with VNNI using the existing input sums.
+pub fn matvec_fused<const K: usize, const N: usize, const FOLD: bool>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
+    centered_impl::<K, N, 0, FOLD>(w, x, y)
+}
+
 /// Optionally reduce the centered accumulators in groups of four.
 pub fn matvec_packed_reduce<const K: usize, const N: usize, const FOLD: bool>(
     w: &[u8],
@@ -441,6 +459,19 @@ fn centered_extremes_match_scalar() {
         folded.map(|r| r.map(f32::to_bits)),
         out.map(|r| r.map(f32::to_bits))
     );
+    for fold in [false, true] {
+        let mut fused = [[f32::NAN; 2]; 2];
+        let dst = fused.each_mut().map(|r| r.as_mut_slice());
+        assert!(if fold {
+            matvec_fused::<2, 2, true>(&w, &x, dst)
+        } else {
+            matvec_fused::<2, 2, false>(&w, &x, dst)
+        });
+        assert_eq!(
+            fused.map(|r| r.map(f32::to_bits)),
+            out.map(|r| r.map(f32::to_bits))
+        );
+    }
     assert!(!matvec_packed(
         &w[..839],
         &x,
