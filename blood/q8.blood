@@ -8,10 +8,14 @@ priv fn dot(w: simd<i8, 32>, x: simd<i8, 32>) -> i32 {
 
 // 2048 columns, activation blocks interleaved across six sequences.
 pub fn project6(w: [simd<i8, 32>], ws: [f32], x: [simd<i8, 32>], xs: [f32]) -> [f32; 6] {
+    project_at(w, ws, x, xs, 0)
+}
+
+priv fn project_at(w: [simd<i8, 32>], ws: [f32], x: [simd<i8, 32>], xs: [f32], offset: u64) -> [f32; 6] {
     let y: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     for i in 0..64 {
-        let block = w[i]
-        let scale = ws[i]
+        let block = w[offset+i]
+        let scale = ws[offset+i]
         for j in 0..6 {
             let p = i * 6 + j
             y[j] = y[j] + dot(block, x[p]).to_f32() * (scale * xs[p])
@@ -176,6 +180,62 @@ pub fn bench_single_rows(mut b: std.perf.Bencher) -> u64 {
     while b.step() {
         let y = separate(x,xs,w,ws)
         for j in 0..6 { let _ = std.f32.black_box(y[j]) }
+    }
+    1
+}
+
+pub fn paired6(w: [simd<i8,32>], ws: [f32], x: [simd<i8,32>], xs: [f32]) -> [f32;12] {
+    let y: [f32;12] = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    for i in 0..64 {
+        let a = w[i]
+        let b = w[i+64]
+        let sa = ws[i]
+        let sb = ws[i+64]
+        for j in 0..6 {
+            let p = i*6+j
+            let v = x[p]
+            let scale = xs[p]
+            y[j] = y[j] + dot(a,v).to_f32() * (sa*scale)
+            y[j+6] = y[j+6] + dot(b,v).to_f32() * (sb*scale)
+        }
+    }
+    y
+}
+
+test "paired rows agree on six inputs" {
+    let w = blocks(128,37)
+    let x = blocks(384,13)
+    let ws = scales(128)
+    let xs = scales(384)
+    let y = paired6(w,ws,x,xs)
+    for r in 0..2 {
+        let refrow = project_at(w,ws,x,xs,r*64)
+        for j in 0..6 { assert y[r*6+j] == refrow[j] }
+    }
+}
+
+pub fn bench_rows6_individual(mut b: std.perf.Bencher) -> u64 {
+    let w = blocks(128,37)
+    let x = blocks(384,13)
+    let ws = scales(128)
+    let xs = scales(384)
+    while b.step() {
+        for r in 0..2 {
+            let y = project_at(w,ws,x,xs,r*64)
+            for j in 0..6 { let _ = std.f32.black_box(y[j]) }
+        }
+    }
+    1
+}
+
+pub fn bench_rows6_paired(mut b: std.perf.Bencher) -> u64 {
+    let w = blocks(128,37)
+    let x = blocks(384,13)
+    let ws = scales(128)
+    let xs = scales(384)
+    while b.step() {
+        let y = paired6(w,ws,x,xs)
+        for j in 0..12 { let _ = std.f32.black_box(y[j]) }
     }
     1
 }

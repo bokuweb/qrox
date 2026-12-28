@@ -53,7 +53,85 @@ pub mod vnni {
     use super::*;
     use std::time::Instant;
     thread_local! {
+        pub static SHAPES: std::cell::Cell<Option<[usize;3]>> = const { std::cell::Cell::new(None) };
         pub static ZMM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    type SixKernel = fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool;
+    const SIX: [SixKernel; 4] = [
+        q8::packed::apply,
+        q8::packed::apply512,
+        q8::packed::apply_rows::<2>,
+        q8::packed::apply512_rows::<4>,
+    ];
+
+    pub fn select(width: usize) -> Option<SixKernel> {
+        let slot = match width {
+            8 => 0,
+            128 => 1,
+            256 => 2,
+            _ => return None,
+        };
+        SHAPES.get().map(|choices| SIX[choices[slot]])
+    }
+
+    // Reinterpret a bounded sample as rows of each input width.
+    pub fn probe_shapes(weights: &[Block], zmm: bool) -> [usize; 3] {
+        let start = Instant::now();
+        let base = usize::from(zmm);
+        let choices = [8, 128, 256].map(|width| {
+            let w = &weights[..65536];
+            let x = q8::packed::pack(&w[..width * 6]).collect::<Vec<_>>();
+            let mut y = vec![[0.; 6]; w.len() / width];
+            let mut reference = y.clone();
+            assert!(SIX[0](w, &x, &mut reference));
+            let mut times = [[0u128; 5]; 4];
+            for round in 0..6 {
+                for offset in 0..4 {
+                    let j = (round + offset) % 4;
+                    let now = Instant::now();
+                    assert!(SIX[j](std::hint::black_box(w), &x, &mut y));
+                    if round > 0 {
+                        times[j][round - 1] = now.elapsed().as_nanos();
+                    }
+                    if !y
+                        .iter()
+                        .zip(&reference)
+                        .all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits))
+                    {
+                        eprintln!("Q8 shape mismatch width={}, using YMM", width * 32);
+                        return 0;
+                    }
+                }
+            }
+            let med = times.map(|mut v| {
+                v.sort_unstable();
+                v[2]
+            });
+            println!("q8_width={} ns_ymm_zmm_ymm2_zmm4={med:?}", width * 32);
+            let best = (0..4).min_by_key(|&j| med[j]).unwrap();
+            if med[best] * 100 < med[base] * 97 {
+                best
+            } else {
+                base
+            }
+        });
+        println!(
+            "q8_shapes_ms={:.3} choices={choices:?}",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+        choices
+    }
+
+    #[test]
+    fn shape_dispatch() {
+        SHAPES.set(Some([2, 3, 0]));
+        for (width, idx) in [(8, 2), (128, 3), (256, 0)] {
+            assert!(std::ptr::fn_addr_eq(select(width).unwrap(), SIX[idx]));
+        }
+        assert!(select(64).is_none());
+        SHAPES.set(None);
+        assert!(select(8).is_none());
     }
 
     #[test]
@@ -65,6 +143,7 @@ pub mod vnni {
             })
             .collect::<Vec<_>>();
         let zmm = prefer_zmm(&w);
+        let shapes = probe_shapes(&w, zmm);
         let rows = probe_rows(&w);
         assert!(matches!(rows, 4 | 8 | 12 | 16));
         let pool = rayon::ThreadPoolBuilder::new()
@@ -73,12 +152,21 @@ pub mod vnni {
             .unwrap();
         pool.broadcast(|_| {
             PACK_MIN_ROWS.set(0);
+            SHAPES.set(Some(shapes));
             ZMM.set(zmm);
             SINGLE_ROWS.set(rows);
         });
         let mut want = vec![[0.; 6]; 1024];
         assert!(q8::matvec6(&w, &w[..384], &mut want));
         pool.install(|| {
+            for width in [8, 128, 256] {
+                let x = &w[..6 * width];
+                let mut reference = vec![[0.; 6]; w.len() / width];
+                let mut got = reference.clone();
+                assert!(q8::matvec6(&w, x, &mut reference));
+                assert!(matvec6(&w, x, &mut got));
+                assert_eq!(reference, got);
+            }
             let mut got = vec![[0.; 6]; 1024];
             assert!(matvec6(&w, &w[..384], &mut got));
             assert_eq!(got, want);
@@ -200,7 +288,9 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
             target_feature = "f16c",
             target_feature = "fma"
         ))]
-        if vnni::ZMM.get() {
+        if let Some(kernel) = vnni::select(p.len()) {
+            return split(w, &p, out, p.len(), kernel);
+        } else if vnni::ZMM.get() {
             return split(w, &p, out, p.len(), q8::packed::apply512);
         }
         return split(w, &p, out, p.len(), q8::packed::apply);

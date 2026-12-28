@@ -79,9 +79,9 @@ fn main() {
                         2 => packed::apply512(w, &p, &mut y),
                         3 => packed::apply_rows::<2>(w, &p, &mut y),
                         4 => packed::apply_rows::<3>(w, &p, &mut y),
-                        5 => packed::apply512_rows::<2>(w,&p,&mut y),
-                        6 => packed::apply512_rows::<3>(w,&p,&mut y),
-                        _ => packed::apply512_rows::<4>(w,&p,&mut y),
+                        5 => packed::apply512_rows::<2>(w, &p, &mut y),
+                        6 => packed::apply512_rows::<3>(w, &p, &mut y),
+                        _ => packed::apply512_rows::<4>(w, &p, &mut y),
                     });
                 }
                 let ns = start.elapsed().as_nanos();

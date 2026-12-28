@@ -120,6 +120,7 @@ pub fn run(
         Head,
         Auto,
         Zmm,
+        Shapes,
     }
     const NATIVE_VNNI: bool = cfg!(all(
         target_arch = "x86_64",
@@ -163,6 +164,7 @@ pub fn run(
             "1" => Ok(Packing::All),
             "head" => Ok(Packing::Head),
             "auto" if NATIVE_VNNI => Ok(Packing::Auto),
+            "shapes" if NATIVE_VNNI => Ok(Packing::Shapes),
             "zmm" if NATIVE_VNNI => Ok(Packing::Zmm),
             _ => Err(invalid()),
         })
@@ -236,7 +238,7 @@ pub fn run(
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    let (mut prefer_zmm, mut preferred_rows) = (None, None);
+    let (mut prefer_zmm, mut preferred_rows, mut preferred_shapes) = (None, None, None);
     let mut reference = None;
     for (round, t) in threads.into_iter().enumerate() {
         #[cfg(unix)]
@@ -297,7 +299,7 @@ pub fn run(
         let packed = packing[round % packing.len()];
         let min_rows = match packed {
             Packing::Off => usize::MAX,
-            Packing::All | Packing::Auto | Packing::Zmm => 0,
+            Packing::All | Packing::Auto | Packing::Shapes | Packing::Zmm => 0,
             Packing::Head => model.out.rows,
         };
         #[cfg(all(
@@ -311,12 +313,18 @@ pub fn run(
             use crate::parallel::vnni;
             let zmm = match packed {
                 Packing::Zmm => true,
-                Packing::Auto => {
+                Packing::Auto | Packing::Shapes => {
                     *prefer_zmm.get_or_insert_with(|| vnni::prefer_zmm(&model.out.blocks))
                 }
                 _ => false,
             };
-            pool.broadcast(|_| vnni::ZMM.set(zmm));
+            let shapes = matches!(packed, Packing::Shapes).then(|| {
+                *preferred_shapes.get_or_insert_with(|| vnni::probe_shapes(&model.out.blocks, zmm))
+            });
+            pool.broadcast(|_| {
+                vnni::SHAPES.set(shapes);
+                vnni::ZMM.set(zmm);
+            });
             println!("q8_zmm={zmm}");
             if single == 0 {
                 *preferred_rows.get_or_insert_with(|| vnni::probe_rows(&model.out.blocks))
