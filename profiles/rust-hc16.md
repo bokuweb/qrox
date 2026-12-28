@@ -100,3 +100,5 @@ QROX_THREADS=4 QROX_HC16=1 QROX_HC_PANEL6=1 QROX_PREDICT=906 target/release/qrox
 各層で Attention 前と FFN 前の計80組を別領域に用意。各組の重みの値は同じで、入力は組ごとに異なる。出力層と Attention・FFN 本体は計測に含まない。4スレッドで従来の入力パックと SIMD 量子化を有効にし、3回の準備後、実行順を循環して18回ずつ測定した。比較中は元の重みを保持し、時間測定の後で解放して再度出力を比較する。
 
 [Xeon Platinum 8370C の実行ログ](https://github.com/bokuweb/qrox/actions/runs/52334452470) での中央値は、基本経路 58.18 ms、従来の融合経路 51.53 ms、パネル経路 50.39 ms。融合経路からの短縮は 2.2%。80組の再配置に初回 83 ms かかり、再配置後に元の行列 340 MiB を解放した。単独と6位置の解放前後のビット一致テストも通過した。EPYC での単一行列の反復測定とは CPU と重みの読み方が異なる。実モデル全体の速度は未測定。
+
+[同型 Xeon での再測定](https://github.com/bokuweb/qrox/actions/runs/52335122843) は順に 59.85、52.63、50.96 ms。融合経路から 3.2% 短縮した。

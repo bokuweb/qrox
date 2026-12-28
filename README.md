@@ -42,7 +42,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 [単独生成の Q8_0 行数比較](profiles/rust-single-q8.md) は `QROX_SINGLE_Q8` で切り替える。AVX-512 VNNI ビルドでは `QROX_SINGLE_Q8=auto QROX_PACK_SINGLE=auto` で大きな投影に使う入力の符号補正も起動時に比較できる。符号補正の事前計算は既定で無効。
 [単独生成の Q8_0 を2行ずつ処理する実験](profiles/rust-single-pairs.md) は AVX-512 VNNI ビルドで `QROX_SINGLE_PAIRS=1` を指定する。重みの再配置は不要。既定は無効。
-[GDN 出力の重み再配置](profiles/rust-gdn-out16.md) は `QROX_GDN_OUT16=1` で試せる。30 層の合成測定では入力側だけの再配置が最速。出力側は追加 255 MiB、既定は無効。
+[GDN 出力の重み再配置](profiles/rust-gdn-out16.md) は `QROX_GDN_OUT16=1` で試せる。30 層の合成測定では入力側だけの再配置が最速。出力側のパネルは 255 MiB、既定は無効。
 
 [残差混合の重み再配置](profiles/rust-hc16.md) は AVX-512 VNNI ビルドで、単独生成には `QROX_HC16=1`、6 位置の一括処理には `QROX_HC_PANEL6=1` を指定する。片方だけならそれぞれ 344.25 MiB、340 MiB 増える。両方を有効にすると同じ重みを共有し、最終ラウンドで元の行列を解放するため、変換後の行列本体の増分はゼロ。いずれも既定は無効。
 
@@ -54,7 +54,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [GDN の連続6位置の状態更新](profiles/m1-qwen4/rust-gdn-temporal.md) は `QROX_GDN_TEMPORAL=1` で有効になる。
 [6位置のレジスタ保持と先読み](profiles/rust-gdn-keep6.md) は AVX-512F 有効ビルドで `QROX_GDN_PREFETCH6=1` を指定すると試せる。
 [GDN 入出力を4行ずつ処理する実験](profiles/rust-gdn-bias6.md) は AVX-512 VNNI ビルドで `QROX_GDN_ZMM4=1` を指定する。
-[6 入力の GDN 射影で重みを共有する実験](profiles/rust-gdn-panel6.md) は `QROX_GDN_PANEL6=1` で入力側に 765 MiB のパネルを用意する。EPYC と Xeon で性能差があるため既定は無効。
+[6 入力の GDN 射影で重みを共有する実験](profiles/rust-gdn-panel6.md) は `QROX_GDN_PANEL6=1` で入力側に 765 MiB のパネルを用意する。最終ラウンドではパネル化した射影の元の行列を層ごとに解放する。EPYC と Xeon で性能差があるため既定は無効。
 [単独生成の32ヘッド並列処理](profiles/rust-gdn-pipeline32.md) は `QROX_GDN_PIPELINE32=1` で試せる。AVX-512 VNNI では `QROX_GDN16=1` と併用できる。
 
 [Blood の Q8_0 量子化と長文の出力比較](profiles/m1-qwen4/blood-quant.md) では llama.cpp の重み再配置の影響を層ごとに測定した。
