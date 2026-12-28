@@ -1474,6 +1474,7 @@ impl Model {
         let mut drained = 0;
         let mut recovered = 0;
         let mut recovery_time = Duration::ZERO;
+        let mut saved_gdn = Vec::new();
         let mut checkpoint_time = Duration::ZERO;
         while pos < prompt + count - 1 {
             // Advance longer rows and fork any shared branches first.
@@ -1599,7 +1600,8 @@ impl Model {
                             .iter()
                             .map(|c| c.each_ref().map(|row| row.checkpoint()))
                             .collect::<Vec<_>>();
-                        snapshot = Some((gdn.clone(), states.clone(), pending));
+                        gdn::checkpoint(&gdn, &mut saved_gdn);
+                        snapshot = Some((states.clone(), pending));
                         if execution.reuse {
                             for c in gdn.iter_mut().flatten() {
                                 c.recording = true;
@@ -1674,7 +1676,7 @@ impl Model {
             }
             let (x, _) = tile.last().unwrap();
             let timer = Instant::now();
-            if let Some((old_gdn, old_ple, old_qsa)) = snapshot {
+            if let Some((old_ple, old_qsa)) = snapshot {
                 let mut keep = [0; N];
                 let joint = if N == 6 && execution.verify36 && execution.tiled_head {
                     let mut packed = Vec::with_capacity(36 * 64);
@@ -1721,17 +1723,17 @@ impl Model {
                 }
                 use rayon::prelude::*;
                 gdn.par_iter_mut()
-                    .zip(old_gdn)
+                    .zip_eq(&mut saved_gdn)
                     .enumerate()
                     .for_each(|(l, (cache, old))| {
                         let Block::Gdn(layer) = &self.layers[l + l / 3] else {
                             unreachable!()
                         };
-                        for (i, before) in old.into_iter().enumerate() {
+                        for (i, before) in old.iter_mut().enumerate() {
                             if execution.reuse {
                                 layer.attn.commit(&mut cache[i], before, keep[i]);
                             } else if keep[i] < 6 {
-                                cache[i] = before;
+                                cache[i].restore(before);
                             }
                         }
                     });

@@ -706,7 +706,29 @@ pub struct Cache {
 }
 
 #[cfg(feature = "runtime")]
+pub(super) fn checkpoint<const N: usize>(current: &[[Cache; N]], saved: &mut Vec<[Cache; N]>) {
+    use rayon::prelude::*;
+    if saved.len() != current.len() {
+        *saved = current.par_iter().cloned().collect();
+        return;
+    }
+    // Only the recurrent state and convolution history cross verification
+    // boundaries. Keep the backing storage across successive drafts.
+    saved.par_iter_mut().zip_eq(current).for_each(|(dst, src)| {
+        for (old, live) in dst.iter_mut().zip(src) {
+            old.state.0.clone_from(&live.state.0);
+            old.history.past.clone_from(&live.history.past);
+        }
+    });
+}
+
+#[cfg(feature = "runtime")]
 impl Cache {
+    pub(super) fn restore(&mut self, saved: &mut Self) {
+        std::mem::swap(&mut self.state, &mut saved.state);
+        std::mem::swap(&mut self.history.past, &mut saved.history.past);
+    }
+
     pub(super) fn set_fusion(&mut self, enabled: bool) {
         self.history.serial = !enabled;
     }
@@ -962,7 +984,7 @@ impl Layer {
     // Keep the exact quantized projections from verification. Reconstruct
     // only the causal recurrence on rejection, independent across layers.
     #[cfg(feature = "runtime")]
-    pub(super) fn commit(&self, cache: &mut Cache, mut before: Cache, keep: usize) {
+    pub(super) fn commit(&self, cache: &mut Cache, before: &mut Cache, keep: usize) {
         let (bas, qkv) = *cache.projected.take().unwrap();
         assert!((1..=6).contains(&keep));
         cache.recording = false;
@@ -970,8 +992,8 @@ impl Layer {
         if keep == 6 {
             return;
         }
-        self.recover(&mut before, &bas, &qkv, keep);
-        *cache = before;
+        cache.restore(before);
+        self.recover(cache, &bas, &qkv, keep);
     }
 
     // Verification already consumed the readout. Only convolution history
@@ -1365,7 +1387,7 @@ fn fused_convolution_and_packing_match_each_step() {
             let mut y = serial.state.step::<true>(&inp);
             let mut recovered = fused.clone();
             recovered.projected = Some(Box::new((bas, projected.clone())));
-            layer.commit(&mut recovered, before.clone(), t + 1);
+            layer.commit(&mut recovered, &mut before.clone(), t + 1);
             assert_eq!(serial.history.past, recovered.history.past);
             assert_eq!(serial.state.0, recovered.state.0);
             layer.gate(&inp, &mut y);
@@ -2186,4 +2208,80 @@ fn profile_recovery() {
         });
         println!("recover_keep={keep} layers=30 threads=4 reference_state_only_us={med:?}");
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn checkpoint_preserves_each_lane_across_swaps() {
+    let mut live = vec![[Cache::default(), Cache::default()]];
+    let mut saved = Vec::new();
+    for t in 0..4 {
+        for (i, c) in live[0].iter_mut().enumerate() {
+            c.state.0[0] = (t * 2 + i) as f32;
+            c.history.past = vec![[t as f32; 3]; 2];
+        }
+        let ptr = saved
+            .first()
+            .map(|row: &[Cache; 2]| row[t % 2].state.0.as_ptr());
+        checkpoint(&live, &mut saved);
+        let c = &mut live[0][t % 2];
+        c.state.0[0] = -1.;
+        c.history.past.clear();
+        c.pipeline = true;
+        c.restore(&mut saved[0][t % 2]);
+        assert_eq!(c.state.0[0], (t * 2 + t % 2) as f32);
+        assert_eq!(c.history.past, [[t as f32; 3]; 2]);
+        assert!(c.pipeline);
+        if let Some(ptr) = ptr {
+            assert_eq!(ptr, c.state.0.as_ptr());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "compare allocation and copy time across 30 layers"]
+fn profile_checkpoint() {
+    fn run<const N: usize>() {
+        let mut live: Vec<[Cache; N]> = (0..30)
+            .map(|_| std::array::from_fn(|_| Cache::default()))
+            .collect();
+        for c in live.iter_mut().flatten() {
+            c.state.0.fill(0.25);
+            c.history.past.resize(8192, [0.5; 3]);
+        }
+        let mut saved = Vec::new();
+        let mut times = [Vec::new(), Vec::new()];
+        for rep in 0..12 {
+            for j in 0..2 {
+                let mode = (rep + j) % 2;
+                let start = Instant::now();
+                if mode == 0 {
+                    drop(std::hint::black_box(live.clone()));
+                } else {
+                    checkpoint(&live, &mut saved);
+                    std::hint::black_box(&saved);
+                }
+                if rep >= 2 {
+                    times[mode].push(start.elapsed().as_micros());
+                }
+            }
+        }
+        let [old, new] = times.map(|mut a| {
+            a.sort_unstable();
+            (a[4] + a[5]) as f64 / 2.
+        });
+        println!(
+            "snapshot_n={N} clone_us={old} reuse_us={new} speedup={:.3}",
+            old / new
+        );
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            run::<1>();
+            run::<6>();
+        });
 }
