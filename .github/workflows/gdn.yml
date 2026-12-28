@@ -1,0 +1,25 @@
+name: Rust GDN EPYC
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  recurrent:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - id: cpu
+        run: |
+          lscpu | grep '^Model name'
+          if grep -qw AuthenticAMD /proc/cpuinfo && grep -qw avx512f /proc/cpuinfo; then
+            echo "supported=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping GDN timings on this CPU"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.cpu.outputs.supported == 'true'
+        with:
+          persist-credentials: false
+      - if: steps.cpu.outputs.supported == 'true'
+        env:
+          RUSTFLAGS: -C target-cpu=native
+        run: cargo test --release --locked --bin qrox -- pair_rows_match profile_row_pairs --include-ignored --test-threads=1 --nocapture
