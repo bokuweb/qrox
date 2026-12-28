@@ -41,6 +41,7 @@ enum Block {
 struct Execution {
     grouped: bool,
     wide: bool,
+    ffn36: bool,
     qsa_parallel: bool,
     share_keys: bool,
     gdn_fused: bool,
@@ -48,6 +49,7 @@ struct Execution {
     temporal: bool,
     lookup: bool,
     template: bool,
+    template_only: bool,
     reuse: bool,
     parallel_mix: bool,
     parallel_ple: bool,
@@ -190,6 +192,7 @@ pub fn run(
     )?;
     let verify36 = flags("QROX_VERIFY36", "0")?;
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
+    let ffn36 = flags("QROX_FFN36", "0")?;
     let wide = flags("QROX_FFN30", "0")?;
     let options = flags("QROX_GROUPED", "1")?;
     let temporal_flags = flags("QROX_GDN_TEMPORAL", "0")?;
@@ -242,6 +245,7 @@ pub fn run(
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
     let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
+    let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
     let lookup = flags("QROX_LOOKUP", "0")?;
     let threads = std::env::var("QROX_THREADS")
@@ -416,6 +420,7 @@ pub fn run(
             verify36: verify36[round % verify36.len()],
             tiled_head: tiled_heads[round % tiled_heads.len()],
             grouped,
+            ffn36: ffn36[round % ffn36.len()],
             wide: wide[round % wide.len()],
             qsa_parallel: parallel,
             share_keys,
@@ -426,10 +431,17 @@ pub fn run(
             parallel_ple: ple_flags[round % ple_flags.len()],
             parallel_mix: mix[round % mix.len()],
             reuse: grouped && reuse[round % reuse.len()],
-            lookup: lookup[round % lookup.len()] || template[round % template.len()],
-            template: template[round % template.len()],
+            lookup: lookup[round % lookup.len()]
+                || template[round % template.len()]
+                || only[round % only.len()],
+            template: template[round % template.len()] || only[round % only.len()],
+            template_only: only[round % only.len()],
         };
         println!("verify36={}", execution.verify36);
+        println!(
+            "ffn36={} template_only={}",
+            execution.ffn36, execution.template_only
+        );
         println!("ffn30={}", execution.wide);
         println!("prune_last={}", execution.prune);
         println!("tiled_head={}", execution.tiled_head);
@@ -520,17 +532,18 @@ fn tile_block<A: Attention, const N: usize>(
     tile: &mut [Position<N>],
     stages: &mut [Duration; 3],
     schedule: Schedule,
-    wide: bool,
+    columns: usize,
 ) {
     // Attention stays causal. Once all inputs to this layer's FFN are
     // available, experts may be shared across successive six-column calls.
     let mut tile = tile;
-    if wide && matches!(schedule, Schedule::Grouped { .. }) && crate::parallel::active() {
-        let width = 30 / N;
+    if columns > 0 && matches!(schedule, Schedule::Grouped { .. }) && crate::parallel::active() {
+        assert!(matches!(columns, 30 | 36));
+        let width = columns / N;
         while tile.len() >= width {
             let (batch, rest) = tile.split_at_mut(width);
             tile = rest;
-            let mut branches = Vec::with_capacity(30);
+            let mut branches = Vec::with_capacity(columns);
             for positions in batch.chunks_exact_mut(6 / N) {
                 if N == 6 {
                     branches.extend(m.prepare6(
@@ -548,7 +561,13 @@ fn tile_block<A: Attention, const N: usize>(
                 }
             }
             let start = Instant::now();
-            let outputs = m.ffn.grouped30(std::array::from_fn(|i| &branches[i].input));
+            let outputs = if columns == 36 {
+                m.ffn
+                    .grouped_many::<36, 288>(std::array::from_fn(|i| &branches[i].input))
+            } else {
+                m.ffn
+                    .grouped_many::<30, 240>(std::array::from_fn(|i| &branches[i].input))
+            };
             for (i, res) in batch.iter_mut().flat_map(|(x, _)| x).enumerate() {
                 branches[i].combine(res, &outputs[i]);
             }
@@ -799,6 +818,15 @@ impl Model {
         } else {
             Schedule::Independent
         };
+        // Use the whole 6x6 verification tile. Ordinary steps and prefill
+        // retain their original grouping even with QROX_FFN36 enabled.
+        let columns = if execution.ffn36 && N == 6 && pos >= seq_prompt && end - pos == 6 {
+            36
+        } else if execution.wide {
+            30
+        } else {
+            0
+        };
         for (l, m) in self.layers.iter().enumerate() {
             if l == 1 {
                 let timer = Instant::now();
@@ -842,7 +870,7 @@ impl Model {
                         &mut tile,
                         &mut stages[0],
                         schedule,
-                        execution.wide,
+                        columns,
                     );
                     times[1] += timer.elapsed();
                 }
@@ -862,7 +890,7 @@ impl Model {
                         &mut tile[skip..],
                         &mut stages[1],
                         schedule,
-                        execution.wide,
+                        columns,
                     );
                     times[2] += timer.elapsed();
                 }
@@ -1033,7 +1061,9 @@ impl Model {
                         .iter()
                         .zip(ids.iter())
                         .map(|(row, input)| {
-                            if execution.template {
+                            if execution.template_only {
+                                template_draft(row, input.len())
+                            } else if execution.template {
                                 template_draft(row, input.len()).or_else(|| draft(row))
                             } else {
                                 draft(row)
@@ -1322,7 +1352,7 @@ fn prefill_preserves_residuals_across_cache_updates() {
             &mut tile,
             &mut Default::default(),
             Schedule::Grouped { parallel_mix: true },
-            true,
+            30,
         );
         assert!(tile == expected, "wide residual mismatch at layer {layer}");
         let mut a = [[0.; 2048]; 4];
@@ -1430,5 +1460,20 @@ fn blood_matches_rust_for_every_record_boundary() {
                 rust_template_draft(&ids, source.len())
             );
         }
+    }
+}
+
+#[test]
+fn parcel_separator_is_not_a_source_newline() {
+    let rows = tokens(include_str!("../../../profiles/m1-qwen4/parcel6.ids"), 6).unwrap();
+    for mut ids in rows {
+        let prompt = ids.len();
+        // The next number is copied verbatim, but its source separator
+        // is not a valid continuation of the JSON array.
+        ids.extend_from_within(25..31);
+        assert_eq!(draft(&ids).unwrap()[0], 198);
+        assert_eq!(template_draft(&ids, prompt), None);
+        ids.extend_from_within(prompt - 3..prompt);
+        assert_eq!(template_draft(&ids, prompt).unwrap(), ids[32..37]);
     }
 }

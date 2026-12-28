@@ -26,6 +26,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [GDN の連続6位置の状態更新](profiles/m1-qwen4/rust-gdn-temporal.md) は `QROX_GDN_TEMPORAL=1` で有効になる。
 [Blood で入力行から JSON の次の値を先読みする試作](profiles/m1-qwen4/rust-template.md) はビルド時に `QROX_BLOOD=1`、生成時に `QROX_TEMPLATE=1` を指定する。モデルによる検証と状態復元は Rust が行う。
 
+[6並列での Blood の候補選択と Expert の共有](profiles/m1-qwen4/rust-template6.md) は `QROX_TEMPLATE_ONLY=1` と `QROX_FFN36=1` で個別に試せる。
+
 [履歴を使った投機的デコード](profiles/m1-qwen4/rust-lookup.md) は単独生成と[6並列生成](profiles/m1-qwen4/rust-lookup6.md)で `QROX_LOOKUP=1` を指定すると有効になる。予測が外れた場合は検証中の射影結果を再利用する。従来の再計算と比較するには `QROX_LOOKUP_REUSE=0` を指定する。[Blood の候補探索と照合](blood/lookup.blood) も独立してテストできる。
 [残差混合と入力埋め込みの並列化](profiles/m1-qwen4/rust-mix-ple.md) は `QROX_MIX_PARALLEL` と `QROX_PLE_PARALLEL` で個別に切り替えられる。
 [Expert の行分割とルーター並列化](profiles/m1-qwen4/rust-expert-split.md) は `QROX_EXPERT_SPLIT=1` と `QROX_ROUTER_ROWS=1` で個別に試せる。

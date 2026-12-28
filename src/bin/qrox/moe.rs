@@ -500,7 +500,7 @@ impl Layer {
         if *ROUTES {
             // Each projection has the same number of weights. Count matrices
             // by GGML type and number of activations sharing the Expert.
-            let mut hist = [[0u16; 31]; 4];
+            let mut hist = [[0u16; 37]; 4];
             for (g, _) in &groups {
                 for m in &self.experts[g[0].0] {
                     let i = match m.0 {
@@ -526,7 +526,7 @@ impl Layer {
         // Compare pair-kernel invocations on identical router decisions.
         static TRACE: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var("QROX_TRACE_FFN30").as_deref() == Ok("1"));
-        if J == 240 && *TRACE {
+        if J >= 240 && *TRACE {
             let mut six = 0;
             let mut wide = 0;
             for (group, _) in &groups {
@@ -554,12 +554,16 @@ impl Layer {
     }
 
     #[cfg(feature = "runtime")]
-    pub fn grouped30(&self, x: [&[f32; 2048]; 30]) -> Vec<[f32; 2048]> {
+    pub fn grouped_many<const N: usize, const J: usize>(
+        &self,
+        x: [&[f32; 2048]; N],
+    ) -> Vec<[f32; 2048]> {
         use rayon::prelude::*;
+        assert!(N % 6 == 0 && N <= 36 && J == N * 8);
         let (mut out, shared) = rayon::join(
             || {
                 let top = if self.tiled_router {
-                    let mut t = [[(0, 0.); 8]; 30];
+                    let mut t = [[(0, 0.); 8]; N];
                     for (dst, group) in t
                         .as_chunks_mut::<6>()
                         .0
@@ -572,7 +576,7 @@ impl Layer {
                 } else if self.parallel_router {
                     route_rows(&self.router, x)
                 } else {
-                    let mut t = [[(0, 0.); 8]; 30];
+                    let mut t = [[(0, 0.); 8]; N];
                     t.par_iter_mut()
                         .zip(x.par_iter())
                         .for_each(|(d, a)| *d = route(&self.router, *a));
@@ -582,7 +586,7 @@ impl Layer {
                     .par_iter()
                     .map(|a| std::array::from_fn(|i| quant(&a.as_chunks::<256>().0[i])))
                     .collect();
-                self.expert_jobs::<240>(&top, &inputs)
+                self.expert_jobs::<J>(&top, &inputs)
             },
             || {
                 x.par_chunks_exact(6)
@@ -862,7 +866,7 @@ fn grouped_projections_match_individual_experts() {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             (seed >> 24) as u8
         };
-        let inputs: Vec<[Input; K]> = (0..30)
+        let inputs: Vec<[Input; K]> = (0..36)
             .map(|_| {
                 std::array::from_fn(|_| Input::new(0.03125, std::array::from_fn(|_| byte() as i8)))
             })
@@ -878,11 +882,11 @@ fn grouped_projections_match_individual_experts() {
                 }
             }
             let m = Matrix(kind, ExpertData::Owned(data));
-            let mut expected = vec![[0.; ROWS]; 30];
+            let mut expected = vec![[0.; ROWS]; 36];
             for (dst, q) in expected.iter_mut().zip(&inputs) {
                 m.apply(q, dst);
             }
-            for n in (1..=9).chain([30]) {
+            for n in (1..=9).chain([30, 36]) {
                 let mut actual = vec![[0.; ROWS]; n];
                 m.project_group(&inputs[..n], &mut actual, true);
                 assert_eq!(actual, expected[..n], "kind={kind} K={K} sequences={n}");

@@ -246,3 +246,33 @@ fn lookup_six_recovers_individual_rows() {
     assert!(stats[1].contains("replayed=5 "));
     assert!(stats.iter().all(|s| s.ends_with(" drained=1")));
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires both Qwen4 UD-Q4_K_M shards, set QROX_FIRST_SHARD"]
+fn template_six_preserves_greedy_output_across_expert_groups() {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_qrox"))
+        .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
+        .args(["--generate6", "profiles/m1-qwen4/parcel6.ids"])
+        .env("QROX_PREDICT", "36")
+        .env("QROX_THREADS", "4,4,4")
+        .env("QROX_LOOKUP", "0")
+        .env("QROX_TEMPLATE", "0")
+        .env("QROX_TEMPLATE_ONLY", "0,1,1")
+        .env("QROX_FFN36", "0,0,1")
+        .env("QROX_TRACE_FFN30", "1")
+        .output()
+        .unwrap();
+    let trace = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{trace}");
+    assert!(
+        trace.contains("expert_passes "),
+        "missing grouped expert trace"
+    );
+    let log = String::from_utf8(run.stdout).unwrap();
+    let rows: Vec<_> = log.lines().filter(|s| s.starts_with("seq=")).collect();
+    assert_eq!(rows.len(), 18);
+    assert_eq!(rows[..6], rows[6..12]);
+    assert_eq!(rows[..6], rows[12..]);
+    assert_eq!(log.matches("accepted=90 drafted=90 ").count(), 2);
+}
