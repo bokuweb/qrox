@@ -62,16 +62,22 @@ fn main() {
         let mut expected = vec![[0.; 6]; rows];
         assert!(q8::matvec6(&w, &x, &mut expected));
         let mut y = vec![[0.; 6]; rows];
-        let mut times = [(); 8].map(|_| Vec::new());
+        let mut times = [(); 9].map(|_| Vec::new());
         for round in 0..11 {
-            for step in 0..8 {
-                let m = (step + round) % 8;
+            for step in 0..9 {
+                let m = (step + round) % 9;
                 y.fill([f32::NAN; 6]);
                 let start = Instant::now();
                 let w = black_box(&w);
                 let x = black_box(&x);
                 if m == 0 {
                     assert!(q8::matvec6(w, x, &mut y));
+                } else if m == 8 {
+                    assert!(packed::apply_expanded(
+                        w,
+                        &packed::expand(x).collect::<Vec<_>>(),
+                        &mut y
+                    ));
                 } else {
                     let p = packed::pack(x).collect::<Vec<_>>();
                     assert!(match m {
@@ -99,8 +105,8 @@ fn main() {
             (t[4] + t[5]) / 2
         });
         println!(
-            "width={width} rows={rows} raw_ns={} ymm_ns={} zmm_ns={} two_ns={} three_ns={} zmm234_ns={:?}",
-            med[0], med[1], med[2], med[3], med[4], &med[5..]
+            "width={width} rows={rows} raw_ns={} ymm_ns={} zmm_ns={} two_ns={} three_ns={} zmm234_ns={:?} expanded_ns={}",
+            med[0], med[1], med[2], med[3], med[4], &med[5..8], med[8]
         );
     }
 }

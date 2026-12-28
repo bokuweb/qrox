@@ -233,17 +233,94 @@ pub mod packed {
             scales: core::array::from_fn(|i| scale(&input[i * n + k])),
         })
     }
+    #[cfg(target_arch = "x86_64")]
+    const LANES: usize = 8;
+    #[cfg(target_arch = "aarch64")]
+    const LANES: usize = 4;
+    #[repr(C, align(64))]
+    pub struct Expanded {
+        values: [[i8; 32]; 6],
+        scales: [[f32; LANES]; 6],
+    }
+    pub fn expand(input: &[Block]) -> impl Iterator<Item = Expanded> + '_ {
+        pack(input).map(|b| Expanded {
+            values: b.values,
+            scales: b.scales.map(|s| [s; LANES]),
+        })
+    }
+    trait Columns {
+        fn bytes(&self) -> &[[i8; 32]; 6];
+        #[cfg(target_arch = "x86_64")]
+        fn pair(&self, j: usize) -> core::arch::x86_64::__m512;
+        #[cfg(target_arch = "aarch64")]
+        fn factor(&self, j: usize) -> core::arch::aarch64::float32x4_t;
+    }
+    impl Columns for Six {
+        #[inline(always)]
+        fn bytes(&self) -> &[[i8; 32]; 6] {
+            &self.values
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[inline(always)]
+        fn pair(&self, j: usize) -> core::arch::x86_64::__m512 {
+            use core::arch::x86_64::*;
+            let pair = &self.scales.as_chunks::<2>().0[j];
+            unsafe {
+                let lanes = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+                let scales = _mm_loadl_epi64(pair.as_ptr().cast());
+                _mm512_permutexvar_ps(lanes, _mm512_castps128_ps512(_mm_castsi128_ps(scales)))
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        #[inline(always)]
+        fn factor(&self, j: usize) -> core::arch::aarch64::float32x4_t {
+            unsafe { core::arch::aarch64::vdupq_n_f32(self.scales[j]) }
+        }
+    }
+    impl Columns for Expanded {
+        #[inline(always)]
+        fn bytes(&self) -> &[[i8; 32]; 6] {
+            &self.values
+        }
+        #[cfg(target_arch = "x86_64")]
+        #[inline(always)]
+        fn pair(&self, j: usize) -> core::arch::x86_64::__m512 {
+            let pair = &self.scales.as_chunks::<2>().0[j];
+            unsafe { core::arch::x86_64::_mm512_load_ps(pair.as_ptr().cast()) }
+        }
+        #[cfg(target_arch = "aarch64")]
+        #[inline(always)]
+        fn factor(&self, j: usize) -> core::arch::aarch64::float32x4_t {
+            unsafe { core::arch::aarch64::vld1q_f32(self.scales[j].as_ptr()) }
+        }
+    }
+    pub fn apply_expanded(w: &[Block], p: &[Expanded], out: &mut [[f32; 6]]) -> bool {
+        if p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
+            return false;
+        }
+        for (r, y) in w.chunks_exact(p.len()).zip(out) {
+            #[cfg(target_arch = "aarch64")]
+            {
+                *y = dot(r, p);
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                *y = dot512::<1>(r, p)[0];
+            }
+        }
+        true
+    }
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    fn dot(w: &[Block], p: &[Six]) -> [f32; 6] {
+    fn dot<T: Columns>(w: &[Block], p: &[T]) -> [f32; 6] {
         use core::arch::aarch64::*;
         unsafe {
             let mut acc = [[vdupq_n_f32(0.); 6]; 2];
-            let mut add = |a: &Block, b: &Six, l: usize| {
+            let mut add = |a: &Block, b: &T, l: usize| {
                 let s = native_scale(a);
                 for j in 0..6 {
-                    let v = vcvtq_f32_s32(partial_bytes(&a.values, &b.values[j]));
-                    acc[l][j] = vfmaq_n_f32(acc[l][j], v, s * b.scales[j]);
+                    let v = vcvtq_f32_s32(partial_bytes(&a.values, &b.bytes()[j]));
+                    acc[l][j] = vfmaq_f32(acc[l][j], v, vmulq_n_f32(b.factor(j), s));
                 }
             };
             let mut it = w.chunks_exact(2);
@@ -290,11 +367,11 @@ pub mod packed {
     /// eight-lane FMA chain and the final reduction of the YMM path.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn dot512<const R: usize>(w: &[Block], p: &[Six]) -> [[f32; 6]; R] {
+    fn dot512<const R: usize>(w: &[Block], p: &[impl Columns]) -> [[f32; 6]; R] {
         use core::arch::x86_64::*;
         unsafe {
             let mut acc = [[_mm512_setzero_ps(); 3]; R];
-            let lanes = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+
             for (k, b) in p.iter().enumerate() {
                 let mut weights = [_mm512_setzero_si512(); R];
                 let mut corrections = weights;
@@ -317,15 +394,10 @@ pub mod packed {
                         ),
                     );
                 }
-                for (j, pair) in b.values.as_chunks::<2>().0.iter().enumerate() {
+                for (j, pair) in b.bytes().as_chunks::<2>().0.iter().enumerate() {
                     let u = _mm512_loadu_si512(pair.as_ptr().cast());
 
-                    // Only elements 0 and 1 of the low 128 bits are selected.
-                    let scales = _mm_loadl_epi64(b.scales.as_ptr().add(j * 2).cast());
-                    let dx = _mm512_permutexvar_ps(
-                        lanes,
-                        _mm512_castps128_ps512(_mm_castsi128_ps(scales)),
-                    );
+                    let dx = b.pair(j);
                     for r in 0..R {
                         let d =
                             _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(corrections[r], u, weights[r]));
@@ -546,6 +618,12 @@ mod tests {
             )
         ))]
         {
+            let mut it = packed::expand(&x);
+            let expanded: [_; 5] = core::array::from_fn(|_| it.next().unwrap());
+            let mut e = [[0.; 6]; 7];
+            assert!(packed::apply_expanded(&w, &expanded, &mut e));
+            assert_eq!(e, y);
+            assert!(!packed::apply_expanded(&w[..34], &expanded, &mut e));
             let mut it = packed::pack(&x);
             let packed: [_; 5] = core::array::from_fn(|_| it.next().unwrap());
             let mut z = [[0.; 6]; 7];
