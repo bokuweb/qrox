@@ -6,7 +6,9 @@ if (ith==0 && ne00==512 && ne01==2048 && ne02==256 &&
 #if defined(QROX_DECODE) || !defined(__cplusplus)
 #ifndef __cplusplus
 const char * rust_mode = ne12 <= 8 ? getenv("QROX_RUST_EXPERT") : NULL;
-const bool rust_dots = rust_mode && !strcmp(rust_mode, "1");
+const bool rust_all = rust_mode && !strcmp(rust_mode, "1");
+const bool rust_56 = rust_mode && !strcmp(rust_mode, "56");
+const bool rust_dots = rust_all || rust_56 || (rust_mode && !strcmp(rust_mode, "6"));
 #endif
 if (
 #ifndef QROX_DECODE
@@ -26,6 +28,11 @@ if (
     alignas(64) unsigned char scratch[4096];
 #else
     _Alignas(64) unsigned char scratch[4096];
+#endif
+    // Some ggml quantizers leave block sums untouched on all-zero input.
+    // Initialize the entire Q8_K buffer before exposing it to Rust.
+#ifndef __cplusplus
+    if (rust_dots) memset(scratch, 0, ggml_row_size(GGML_TYPE_Q8_K, ne00));
 #endif
     const float * last = NULL;
     for (uint32_t j = 0; j < count; ++j) {
@@ -61,7 +68,7 @@ if (
         }
 #endif
 #ifndef __cplusplus
-        if (rust_dots && (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K) &&
+        if (rust_dots && (type == GGML_TYPE_Q6_K || ((rust_all || rust_56) && type == GGML_TYPE_Q5_K) || (rust_all && type == GGML_TYPE_Q4_K)) &&
                 nb01 == ggml_row_size(type, ne00) && nb0 == sizeof(float)) {
             extern bool qrox_rust_expert(const void *, const void *, float *, size_t, size_t, size_t);
             if (qrox_rust_expert(weights + s.start*nb01, scratch, out+s.start,
