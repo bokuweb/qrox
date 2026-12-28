@@ -30,6 +30,8 @@ pub struct Layer {
 #[derive(Default)]
 pub struct History {
     past: Vec<[f32; 3]>,
+    #[cfg(feature = "runtime")]
+    serial: bool,
 }
 #[derive(Clone)]
 pub struct State(pub Vec<f32>);
@@ -97,33 +99,53 @@ impl Layer {
             (v.max(0.) + (-v.abs()).exp().ln_1p()) * self.a[i]
         });
         h.past.resize(8192, [0.; 3]);
-        for ((v, hist), w) in qkv
-            .iter_mut()
-            .zip(&mut h.past)
-            .zip(self.conv.as_chunks::<4>().0)
-        {
-            let y = hist[0] * w[0] + hist[1] * w[1] + hist[2] * w[2] + *v * w[3];
-            *hist = [hist[1], hist[2], *v];
-            *v = y * sigmoid(y);
-        }
-        for row in qkv[..4096].chunks_exact_mut(D) {
-            let scale = (row.iter().map(|x| x * x).sum::<f32>() + EPS)
-                .sqrt()
-                .recip();
-            for x in row {
-                *x *= scale
+        let channels = |(i, (values, history)): (usize, (&mut [f32], &mut [[f32; 3]]))| {
+            let start = i * D;
+            for ((v, hist), w) in values
+                .iter_mut()
+                .zip(history)
+                .zip(self.conv[start * 4..].as_chunks::<4>().0)
+            {
+                let y = hist[0] * w[0] + hist[1] * w[1] + hist[2] * w[2] + *v * w[3];
+                *hist = [hist[1], hist[2], *v];
+                *v = y * sigmoid(y);
             }
+            if start < 4096 {
+                let scale = (values.iter().map(|x| x * x).sum::<f32>() + EPS)
+                    .sqrt()
+                    .recip();
+                for x in values {
+                    *x *= scale
+                }
+            }
+        };
+        #[cfg(feature = "runtime")]
+        if !h.serial && crate::parallel::active() {
+            use rayon::prelude::*;
+            qkv.par_chunks_mut(D)
+                .zip(h.past.par_chunks_mut(D))
+                .enumerate()
+                .with_min_len(4)
+                .for_each(channels);
+            return Input { qkv, g, beta, z };
         }
+        qkv.chunks_mut(D)
+            .zip(h.past.chunks_mut(D))
+            .enumerate()
+            .for_each(channels);
         Input { qkv, g, beta, z }
     }
     fn gate(&self, input: &Input, y: &mut [f32; V]) {
         for (row, z) in y.chunks_exact_mut(D).zip(input.z.chunks_exact(D)) {
-            let scale = (row.iter().map(|x| x * x).sum::<f32>() / D as f32 + EPS)
-                .sqrt()
-                .recip();
-            for i in 0..D {
-                row[i] = row[i] * scale * self.norm[i] * sigmoid(z[i])
-            }
+            self.gate_head(row, z);
+        }
+    }
+    fn gate_head(&self, row: &mut [f32], z: &[f32]) {
+        let scale = (row.iter().map(|x| x * x).sum::<f32>() / D as f32 + EPS)
+            .sqrt()
+            .recip();
+        for i in 0..D {
+            row[i] = row[i] * scale * self.norm[i] * sigmoid(z[i])
         }
     }
     pub fn project(&self, input: &Input, y: &mut [f32; V]) -> [f32; 2048] {
@@ -167,34 +189,39 @@ fn fused(row: &mut [f32; D], q: &[f32; D], k: &[f32; D], decay: f32, val: f32, b
 }
 
 impl State {
+    #[inline(always)]
+    fn head<const FAST: bool>(x: &Input, head: usize, rows: &mut [f32], dst: &mut [f32]) {
+        let start = (head % 16) * D;
+        let q: &[f32; D] = x.qkv[start..start + D].try_into().unwrap();
+        let k: &[f32; D] = x.qkv[2048 + start..2048 + start + D].try_into().unwrap();
+        let decay = x.g[head].exp();
+        for (j, row) in rows.as_chunks_mut::<D>().0.iter_mut().enumerate() {
+            let val = x.qkv[4096 + head * D + j];
+            let sum = if FAST {
+                // Fuse scaling with prediction, then update with readout.
+                fused(row, q, k, decay, val, x.beta[head])
+            } else {
+                for v in row.iter_mut() {
+                    *v *= decay
+                }
+                let pred = (0..D).map(|i| row[i] * k[i]).sum::<f32>();
+                let delta = (val - pred) * x.beta[head];
+                for i in 0..D {
+                    row[i] += k[i] * delta
+                }
+                (0..D).map(|i| row[i] * q[i]).sum::<f32>()
+            };
+            dst[j] = sum * (D as f32).sqrt().recip();
+        }
+    }
+
     pub fn step<const FAST: bool>(&mut self, x: &Input) -> [f32; V] {
         self.update::<FAST, true>(x)
     }
     fn update<const FAST: bool, const PARALLEL: bool>(&mut self, x: &Input) -> [f32; V] {
         let mut out = [0.; V];
         let update = |(head, (rows, dst)): (usize, (&mut [f32], &mut [f32]))| {
-            let start = (head % 16) * D;
-            let q: &[f32; D] = x.qkv[start..start + D].try_into().unwrap();
-            let k: &[f32; D] = x.qkv[2048 + start..2048 + start + D].try_into().unwrap();
-            let decay = x.g[head].exp();
-            for (j, row) in rows.as_chunks_mut::<D>().0.iter_mut().enumerate() {
-                let val = x.qkv[4096 + head * D + j];
-                let sum = if FAST {
-                    // Fuse scaling with prediction, then update with readout.
-                    fused(row, q, k, decay, val, x.beta[head])
-                } else {
-                    for v in row.iter_mut() {
-                        *v *= decay
-                    }
-                    let pred = (0..D).map(|i| row[i] * k[i]).sum::<f32>();
-                    let delta = (val - pred) * x.beta[head];
-                    for i in 0..D {
-                        row[i] += k[i] * delta
-                    }
-                    (0..D).map(|i| row[i] * q[i]).sum::<f32>()
-                };
-                dst[j] = sum * (D as f32).sqrt().recip();
-            }
+            Self::head::<FAST>(x, head, rows, dst)
         };
         #[cfg(feature = "runtime")]
         if FAST && PARALLEL && crate::parallel::active() {
@@ -275,9 +302,46 @@ pub struct Cache {
     state: State,
 }
 
+#[cfg(feature = "runtime")]
+impl Cache {
+    pub(super) fn set_fusion(&mut self, enabled: bool) {
+        self.history.serial = !enabled;
+    }
+}
+
 impl Layer {
+    // Each worker owns a complete head through normalization, gating and quantization.
+    #[cfg(feature = "runtime")]
+    fn packed_heads(&self, state: &mut State, inp: &Input) -> [qrox::q8::Block; V / 32] {
+        use rayon::prelude::*;
+        let mut blocks = [qrox::q8::Block {
+            scale: [0; 2],
+            values: [0; 32],
+        }; V / 32];
+        state
+            .0
+            .par_chunks_mut(D * D)
+            .zip(blocks.par_chunks_mut(D / 32))
+            .enumerate()
+            .for_each(|(head, (rows, dst))| {
+                let mut y = [0.; D];
+                State::head::<true>(inp, head, rows, &mut y);
+                self.gate_head(&mut y, &inp.z[head * D..][..D]);
+                for (block, x) in dst.iter_mut().zip(y.as_chunks::<32>().0) {
+                    *block = quant(x);
+                }
+            });
+        blocks
+    }
     pub fn step(&self, cache: &mut Cache, x: &[f32; 2048]) -> [f32; 2048] {
         let inp = self.prepare(&mut cache.history, x);
+        #[cfg(feature = "runtime")]
+        if !cache.history.serial && crate::parallel::active() {
+            let blocks = self.packed_heads(&mut cache.state, &inp);
+            let mut out = [0.; 2048];
+            assert!(matvec(&self.out.blocks, &blocks, &mut out));
+            return out;
+        }
         let mut y = cache.state.step::<true>(&inp);
         self.project(&inp, &mut y)
     }
@@ -308,6 +372,10 @@ impl Layer {
                 bas.map(|row| row[i]),
                 qkvzs.iter().map(|row| row[i]).collect(),
             );
+            #[cfg(feature = "runtime")]
+            if !cache.history.serial && crate::parallel::active() {
+                return self.packed_heads(&mut cache.state, &inp);
+            }
             let mut y = if sequential {
                 cache.state.step::<true>(&inp)
             } else {
@@ -472,5 +540,105 @@ fn parallel_heads_preserve_state_and_readout() {
         let got = pool.install(|| parallel.step::<true>(&x));
         assert_eq!(got, expected);
         assert_eq!(parallel.0, serial.0);
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn fused_convolution_and_packing_match_each_step() {
+    let empty = || Matrix {
+        width: 0,
+        rows: 0,
+        blocks: vec![],
+    };
+    let layer = Layer {
+        qkvz: empty(),
+        ba: empty(),
+        out: empty(),
+        conv: (0..16).flat_map(sample).collect(),
+        bias: vec![0.1; H],
+        a: vec![-0.5; H],
+        norm: sample(20)[..D].to_vec(),
+    };
+    let mut serial = Cache::default();
+    let mut fused = Cache::default();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    for t in 0..7 {
+        let ba = sample(t)[..64].try_into().unwrap();
+        let x: Vec<_> = (0..6).flat_map(|j| sample(6 * t + j)).collect();
+        let inp = layer.convolve(&mut serial.history, ba, x.clone());
+        let mut y = serial.state.step::<true>(&inp);
+        layer.gate(&inp, &mut y);
+        let got = pool.install(|| {
+            let z = layer.convolve(&mut fused.history, ba, x);
+            assert_eq!(inp.qkv, z.qkv);
+            layer.packed_heads(&mut fused.state, &z)
+        });
+        for (a, b) in got.iter().zip(y.as_chunks::<32>().0.iter().map(quant)) {
+            assert_eq!(a.scale, b.scale);
+            assert_eq!(a.values, b.values);
+        }
+        assert_eq!(serial.history.past, fused.history.past);
+        assert_eq!(serial.state.0, fused.state.0);
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD and release build for timings"]
+fn profile_fusion() {
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    for layer in [0, 17, 38] {
+        let m = Layer::load(&idx, &mut r, layer).unwrap();
+        pool.install(|| {
+            for mode in ["single", "prompt", "six"] {
+                let mut caches: [[Cache; 6]; 2] = Default::default();
+                for c in &mut caches[0] {
+                    c.set_fusion(false);
+                }
+                let mut times: [Vec<_>; 2] = Default::default();
+                for t in 0..69 {
+                    let xs = std::array::from_fn(|i| sample(t * 6 + i));
+                    let mut outputs = [[[0.; 2048]; 6]; 2];
+                    for i in [t % 2, 1 - t % 2] {
+                        let now = Instant::now();
+                        match mode {
+                            "single" => outputs[i][0] = m.step(&mut caches[i][0], &xs[0]),
+                            "prompt" => outputs[i] = m.batch6(&mut caches[i][..1], &xs),
+                            _ => outputs[i] = m.step6(&mut caches[i], &xs),
+                        }
+                        if t >= 4 {
+                            times[i].push(now.elapsed());
+                        }
+                    }
+                    assert!(
+                        outputs[0] == outputs[1]
+                            && outputs[0].as_flattened().iter().all(|x| x.is_finite())
+                    );
+                }
+                for (a, b) in caches[0].iter().zip(&caches[1]) {
+                    assert!(a.state.0 == b.state.0 && a.history.past == b.history.past);
+                }
+                let [a, b] = times.map(|mut v| {
+                    v.sort_unstable();
+                    v[32].as_secs_f64() * 1e6
+                });
+                println!(
+                    "gdn layer={layer} mode={mode} old_us={a:.2} fused_us={b:.2} speedup={:.3}",
+                    a / b
+                );
+            }
+        });
     }
 }
