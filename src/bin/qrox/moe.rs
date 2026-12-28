@@ -596,7 +596,10 @@ impl Matrix {
                         }
                     } else if self.0 == 23 {
                         qrox::iq4::matvec_shared::<K, R, $c>(weights, q, dst)
-                    } else if matches!($c, 2 | 3 | 5 | 6) && Q45_TWO.get() & (1 << $c) != 0 {
+                    } else if K == 8
+                        && matches!($c, 2 | 3 | 5 | 6)
+                        && Q45_TWO.get() & (1 << $c) != 0
+                    {
                         if self.0 == 12 {
                             q45::matvec_two_blocks::<144, K, R, $c, { 2 * $c }>(weights, q, dst)
                         } else {
@@ -3232,7 +3235,7 @@ fn profile_full_ffn() {
     for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
         let iqfold = std::env::var_os("QROX_PROFILE_IQFOLD").is_some();
         let two = std::env::var_os("QROX_PROFILE_TWO").is_some();
-        if std::env::var_os("QROX_PROFILE_PAIR45").is_some() && kind == 14 {
+        if std::env::var_os("QROX_PROFILE_PAIR45").is_some() && !matches!(kind, 12 | 13) {
             continue;
         }
         if two && kind != 14 {
