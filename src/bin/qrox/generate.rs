@@ -518,8 +518,6 @@ pub fn run(
     let q45_lanes16 = flags("QROX_Q45_LANES16", "0")?;
     let lanes16 = flags("QROX_Q6_LANES16", "0")?;
     let panel_flags = flags("QROX_EXPERT_PANELS", "0")?;
-    let iq16_flags = flags("QROX_IQ4_LANES16", "0")?;
-    let iq8_flags = flags("QROX_IQ4_8", "0")?;
     let expert8 = flags("QROX_EXPERT8", "0")?;
     let spreads = flags("QROX_EXPERT_SPREAD", "0")?;
     let balances = flags("QROX_EXPERT_BALANCE", "0")?;
@@ -890,10 +888,8 @@ pub fn run(
         let iq4_blocks4 = iq4_planes && iq4_blocks4_flags[round % iq4_blocks4_flags.len()];
         let iq4_fold = iq4_planes && iq4_fold_flags[round % iq4_fold_flags.len()];
         println!("iq4_planes={iq4_planes} iq4_fold={iq4_fold} iq4_blocks4={iq4_blocks4}");
-        let iq8 = iq8_flags[round % iq8_flags.len()] && !chunk_groups;
-        let iq16 = iq16_flags[round % iq16_flags.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
-        let iq4 = iq16 || iq8 || iq4_planes || share_iq4[round % share_iq4.len()];
-        println!("share_iq4={iq4} iq4_8={iq8} iq4_lanes16={iq16}");
+        let iq4 = iq4_planes || share_iq4[round % share_iq4.len()];
+        println!("share_iq4={iq4}");
         let lanes = lanes16[round % lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
         let q45_lanes =
             q45_lanes16[round % q45_lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
@@ -923,8 +919,6 @@ pub fn run(
             crate::moe::Q45_COLUMNS.set(q45_columns);
             crate::moe::Q45_LANES16.set(q45_lanes);
             crate::moe::ROW_CACHE.set(panels);
-            crate::moe::IQ4_LANES16.set(iq16);
-            crate::moe::IQ4_EIGHT.set(iq8);
             crate::moe::EXPERT8.set(eight);
             crate::moe::BALANCE_EXPERTS.set(balance);
             crate::moe::GROUP_HALVES.set(group_halves);

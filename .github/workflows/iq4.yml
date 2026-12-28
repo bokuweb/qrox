@@ -6,10 +6,6 @@ on:
         description: Skip non-EPYC hosts before building
         type: boolean
         default: false
-      iq8:
-        description: Compare IQ4_XS widths 6, 8 and 16 in prefill
-        type: boolean
-        default: false
       balance:
         description: Compare Expert scheduling on 30 and 120 prompt positions
         type: boolean
@@ -53,16 +49,6 @@ jobs:
           if [[ "${{ inputs.epyc_only }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           export RUSTFLAGS="-C target-cpu=native"
           rustc -C target-cpu=native --print cfg | grep -E 'avx512(vnni|bw)' || true
-          if [[ "${{ inputs.iq8 }}" == true ]]; then
-            if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
-            cargo test --locked --release --lib folded_planes_preserve_scores
-            cargo test --locked --release --bin qrox grouped_projections_match_individual_experts
-            for i in 1 2 3; do
-              QROX_PROFILE_IQ16=1 QROX_PROFILE_WIDTH=1 cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture
-              QROX_PROFILE_IQ8=1 QROX_PROFILE_WIDTH=1 cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture
-            done
-            exit 0
-          fi
           if [[ "${{ inputs.balance }}" == true ]]; then
             cargo test --locked --release --bin qrox expert_cuts
             for i in 1 2 3; do
