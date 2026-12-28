@@ -225,8 +225,10 @@ pub fn run(
     }
     let gdn_stripes = flags("QROX_GDN16", "0")?;
     let gdn_outputs = flags("QROX_GDN_OUT16", "0")?;
-    if (stripes.contains(&true) || gdn_stripes.contains(&true) || gdn_outputs.contains(&true))
-        && (!NATIVE_VNNI || six)
+    let panels6 = flags("QROX_GDN_PANEL6", "0")?;
+    if (stripes.contains(&true) && (!NATIVE_VNNI || six))
+        || ((panels6.contains(&true) || gdn_stripes.contains(&true) || gdn_outputs.contains(&true))
+            && !NATIVE_VNNI)
     {
         return Err(invalid());
     }
@@ -622,9 +624,13 @@ pub fn run(
         if stripe && !execution.tiled_head {
             return Err(invalid());
         }
-        let gdn16 = gdn_stripes[round % gdn_stripes.len()];
+        let panel6 = panels6[round % panels6.len()];
+        let gdn16 = panel6 || gdn_stripes[round % gdn_stripes.len()];
         let out16 = gdn_outputs[round % gdn_outputs.len()];
-        println!("head16={stripe} gdn16={gdn16} gdn_out16={out16}");
+        if six && !panel6 && (gdn16 || out16) {
+            return Err(invalid());
+        }
+        println!("head16={stripe} gdn16={gdn16} gdn_out16={out16} gdn_panel6={panel6}");
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -657,7 +663,7 @@ pub fn run(
                     .layers
                     .iter_mut()
                     .map(|layer| match layer {
-                        Block::Gdn(m) => m.attn.stripe_projections(gdn16, out16),
+                        Block::Gdn(m) => m.attn.configure_projections(gdn16, out16, panel6),
                         Block::Qsa(_) => 0,
                     })
                     .sum()
