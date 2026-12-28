@@ -188,3 +188,96 @@ fn word_variants_and_fallback() {
         assert!(plan(&prompt[..n], &map).is_none());
     }
 }
+
+pub(super) fn candidate(
+    plan: &[u64],
+    generated: &[u64],
+    waiting: bool,
+    reuse: bool,
+) -> Option<[u64; 5]> {
+    if !waiting {
+        if let Some(ids) = next(plan, generated) {
+            return Some(ids);
+        }
+    }
+    if reuse {
+        resume(plan, generated)
+    } else {
+        None
+    }
+}
+
+// During the lookup cooldown only a confirmed plan may restart speculation.
+// Do not use an unrelated suffix match or a second edit to break the cooldown.
+fn resume(plan: &[u64], generated: &[u64]) -> Option<[u64; 5]> {
+    let common = plan
+        .iter()
+        .zip(generated)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let rest = &generated[common..];
+    let offset = if rest.is_empty() {
+        0
+    } else {
+        if !(4..=12).contains(&rest.len()) {
+            return None;
+        }
+        let end = realign(&plan[common..], rest);
+        if end == 0 {
+            return None;
+        }
+        end
+    };
+    plan.get(common + offset..)?.first_chunk().copied()
+}
+
+#[cfg(any(test, not(qrox_blood)))]
+fn rust_realign(plan: &[u64], emitted: &[u64]) -> usize {
+    if emitted.len() < 4 {
+        return 0;
+    }
+    let mut ends = (0..=2).filter_map(|shift| {
+        let end = emitted.len() - 1 + shift;
+        (plan.get(shift..end) == Some(&emitted[1..])
+            && (shift != 2 || plan.get(1) == emitted.first()))
+        .then_some(end)
+    });
+    match (ends.next(), ends.next()) {
+        (Some(end), None) => end,
+        _ => 0,
+    }
+}
+
+#[cfg(not(qrox_blood))]
+use rust_realign as realign;
+#[cfg(qrox_blood)]
+fn realign(plan: &[u64], emitted: &[u64]) -> usize {
+    unsafe extern "C" {
+        fn qrox_realign(p: *const u64, np: usize, e: *const u64, ne: usize) -> u64;
+        fn blood_last_trap_code() -> i32;
+    }
+    // SAFETY: the exported function only reads these slices during this call.
+    unsafe {
+        let end = qrox_realign(plan.as_ptr(), plan.len(), emitted.as_ptr(), emitted.len());
+        assert_eq!(blood_last_trap_code(), 0, "Blood realign trap");
+        end as usize
+    }
+}
+
+#[test]
+fn single_edit_alignment() {
+    let p: Vec<u64> = (1..=24).collect();
+    assert_eq!(resume(&p, &[1, 2, 0, 3, 4]), None);
+    assert_eq!(resume(&p, &[1, 2, 0, 3, 4, 5]), Some([6, 7, 8, 9, 10]));
+    assert_eq!(resume(&p, &[1, 2, 0, 4, 5, 6]), Some([7, 8, 9, 10, 11]));
+    assert_eq!(resume(&p, &[1, 2, 4, 5, 6, 7]), Some([8, 9, 10, 11, 12]));
+    assert_eq!(resume(&p, &[1, 2, 0, 5, 6, 7]), None);
+    assert_eq!(resume(&[1; 20], &[9, 1, 1, 1]), None);
+    for bits in 0u64..1024 {
+        let ids: [u64; 10] = std::array::from_fn(|i| (bits >> i) & 1u64);
+        for n in 0..=10 {
+            let (p, e) = ids.split_at(n);
+            assert_eq!(realign(p, e), rust_realign(p, e));
+        }
+    }
+}

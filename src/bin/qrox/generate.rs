@@ -2556,6 +2556,7 @@ impl Model {
         let mut draft = execution.learned.then(|| dflash::State::new(prompt));
         let mut rate = DraftRate::default();
         let guard = execution.rate_guard && execution.lookup && N == 1;
+        let mut cooldown = 0;
         let mut resume = prompt + if guard { 3 } else { 0 };
         // A rejected wide draft requires replay. Limit this cost to once per request.
         let mut allow_long = N == 1 && execution.draft36;
@@ -2670,26 +2671,31 @@ impl Model {
                 if pos >= resume && limit >= 6 {
                     let candidate = |row: &[u64], i: usize| {
                         let input = &ids[i];
-                        if let Some(p) = &examples[i] {
-                            if let Some(next) = fields::next(p, &row[input.len()..]) {
+                        let waiting = pos < cooldown;
+                        let generated = &row[input.len()..];
+                        for p in [examples[i].as_ref(), plans[i].as_ref()]
+                            .into_iter()
+                            .flatten()
+                        {
+                            if let Some(next) =
+                                fields::candidate(p, generated, waiting, execution.reuse)
+                            {
                                 return Some(next);
                             }
                         }
-                        let plan = &plans[i];
+                        if waiting {
+                            return None;
+                        }
                         let index = &indices[i];
-                        plan.as_ref()
-                            .and_then(|p| fields::next(p, &row[input.len()..]))
-                            .or_else(|| {
-                                propose(
-                                    row,
-                                    input.len(),
-                                    execution.records,
-                                    execution.columns,
-                                    execution.template,
-                                    execution.template_only,
-                                    index.as_ref(),
-                                )
-                            })
+                        propose(
+                            row,
+                            input.len(),
+                            execution.records,
+                            execution.columns,
+                            execution.template,
+                            execution.template_only,
+                            index.as_ref(),
+                        )
                     };
                     let mut predictions = None;
                     if !execution.learned || execution.lookup_first {
@@ -2979,7 +2985,11 @@ impl Model {
                         allow_long = false;
                     }
                     if !execution.learned {
-                        resume = pos + 9;
+                        if reuse && (execution.example || execution.fields) {
+                            cooldown = pos + 9;
+                        } else {
+                            resume = pos + 9;
+                        }
                     }
                     if reuse {
                         recovered += keep[i];
@@ -3693,7 +3703,7 @@ fn replay_plan_edits() {
     let saved = read("replay/");
     let plan = example_plan(&prompt).unwrap();
     let index = PromptIndex::new(&prompt);
-    let run = |output: &[u64], recover: bool| {
+    let run = |output: &[u64], mode: usize| {
         let mut row = prompt.clone();
         row.push(output[0]);
         let mut resume = 0;
@@ -3701,14 +3711,20 @@ fn replay_plan_edits() {
         let mut n = 1;
         while n < output.len() {
             let generated = &row[prompt.len()..];
-            let guess = (n >= resume && n + 6 <= output.len())
+            let guess = (n + 6 <= output.len())
                 .then(|| {
-                    let planned = if recover {
-                        fields::next(&plan, generated)
+                    if n < resume && mode == 0 {
+                        return None;
+                    }
+                    let planned = if mode != 0 {
+                        fields::candidate(&plan, generated, n < resume, mode == 2)
                     } else {
                         plan.strip_prefix(generated)
                             .and_then(|rest| rest.first_chunk().copied())
                     };
+                    if n < resume {
+                        return planned;
+                    }
                     planned.or_else(|| {
                         propose(&row, prompt.len(), false, false, false, false, Some(&index))
                     })
@@ -3733,10 +3749,11 @@ fn replay_plan_edits() {
         assert_eq!(&row[prompt.len()..], output);
         stats
     };
-    assert_eq!(run(&saved, false), run(&saved, true));
-    println!("unchanged {:?}", run(&saved, true));
+    assert_eq!(run(&saved, 0), run(&saved, 1));
+    assert_eq!(run(&saved, 1), run(&saved, 2));
+    println!("unchanged {:?}", run(&saved, 1));
     for edit in ["insert", "delete", "replace"] {
-        let mut totals = [[0; 3]; 2];
+        let mut totals = [[0; 3]; 3];
         for i in 0..saved.len() {
             let mut output = saved.clone();
             match edit {
@@ -3747,13 +3764,14 @@ fn replay_plan_edits() {
                 _ => output[i] = if output[i] == 15 { 16 } else { 15 },
             }
             for (k, total) in totals.iter_mut().enumerate() {
-                for (sum, value) in total.iter_mut().zip(run(&output, k == 1)) {
+                for (sum, value) in total.iter_mut().zip(run(&output, k)) {
                     *sum += value;
                 }
             }
         }
         println!("{edit} {totals:?}");
         assert!(totals[1][0] < totals[0][0]);
+        assert!(totals[2][0] < totals[1][0]);
     }
 }
 
@@ -3824,4 +3842,96 @@ fn profile_temporal6() {
                 );
             }
         });
+}
+
+#[test]
+fn replay_six_plan_edits() {
+    let prompts = tokens(include_str!("../../../profiles/m1-qwen4/parcel6.ids"), 6).unwrap();
+    let saved = tokens(
+        include_str!("../../../profiles/m1-qwen4/replay/parcel6.ids"),
+        6,
+    )
+    .unwrap();
+    let plans = prompts
+        .iter()
+        .map(|p| example_plan(p).unwrap())
+        .collect::<Vec<_>>();
+    let run = |outputs: &[Vec<u64>], early: bool| {
+        let mut rows = prompts.clone();
+        for (row, y) in rows.iter_mut().zip(outputs) {
+            row.push(y[0]);
+        }
+        let mut until = 0;
+        // Scalar six-lane calls, joint verifications, scalar drain calls.
+        let mut calls = [0usize; 3];
+        loop {
+            let n: [usize; 6] = std::array::from_fn(|i| rows[i].len() - prompts[i].len());
+            let pos = *n.iter().min().unwrap();
+            let left = 36 - n.iter().max().unwrap();
+            if left == 0 {
+                for i in 0..6 {
+                    calls[2] += 36 - n[i];
+                    rows[i].extend_from_slice(&outputs[i][n[i]..]);
+                    assert_eq!(&rows[i][prompts[i].len()..], outputs[i]);
+                }
+                return calls;
+            }
+            let guesses = (left >= 6)
+                .then(|| {
+                    (0..6)
+                        .map(|i| {
+                            let waiting = pos < until;
+                            fields::candidate(
+                                &plans[i],
+                                &rows[i][prompts[i].len()..],
+                                waiting,
+                                early,
+                            )
+                            .or_else(|| {
+                                if waiting {
+                                    None
+                                } else {
+                                    draft(&rows[i])
+                                }
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .flatten();
+            if let Some(guesses) = guesses {
+                calls[1] += 1;
+                let mut advance = 6;
+                for (i, g) in guesses.into_iter().enumerate() {
+                    rows[i].extend(g);
+                    advance = advance.min(commit_draft::<6>(
+                        &mut rows[i],
+                        outputs[i][n[i]..n[i] + 6].try_into().unwrap(),
+                    ));
+                }
+                if advance < 6 {
+                    until = pos + advance + 9;
+                }
+            } else {
+                calls[0] += 1;
+                for i in 0..6 {
+                    rows[i].push(outputs[i][n[i]]);
+                }
+            }
+        }
+    };
+    assert_eq!(run(&saved, false), run(&saved, true));
+    let mut totals = [[0usize; 3]; 2];
+    for lane in 0..6 {
+        for pos in 0..36 {
+            let mut y = saved.clone();
+            y[lane][pos] = if y[lane][pos] == 15 { 16 } else { 15 };
+            for (i, sum) in totals.iter_mut().enumerate() {
+                for (dst, value) in sum.iter_mut().zip(run(&y, i == 1)) {
+                    *dst += value;
+                }
+            }
+        }
+    }
+    println!("six_replacements={totals:?}");
+    assert!(totals[1].iter().sum::<usize>() < totals[0].iter().sum::<usize>());
 }

@@ -328,3 +328,37 @@ test "unique and ambiguous plan anchors" {
     assert anchor(one, key) == 9
     assert anchor(two, key) == 0
 }
+
+// The caller removes the common prefix. Require three matching tokens
+// after one edit and a unique alignment before resuming a plan.
+@export("qrox_realign")
+pub fn realign(plan: [u64], emitted: [u64]) -> u64 {
+    if emitted.len() < 4 { return 0 }
+    let found: u64 = 0
+    let shift: u64 = 0
+    while shift < 3 {
+        let end = emitted.len() - 1 + shift
+        if end <= plan.len() {
+            let k: u64 = 1
+            while k < emitted.len() && emitted[k] == plan[k - 1 + shift] {
+                k = k + 1
+            }
+            if k == emitted.len() && (shift < 2 || emitted[0] == plan[1]) {
+                if found > 0 { return 0 }
+                found = end
+            }
+        }
+        shift = shift + 1
+    }
+    found
+}
+
+test "align after a changed token" {
+    let p: [u64; 6] = [1,2,3,4,5,6]
+    let a: [u64; 4] = [9,1,2,3]
+    let b: [u64; 4] = [9,2,3,4]
+    let c: [u64; 4] = [2,3,4,5]
+    assert realign(p,a) == 3
+    assert realign(p,b) == 4
+    assert realign(p,c) == 5
+}
