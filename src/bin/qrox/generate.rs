@@ -648,6 +648,10 @@ pub fn run(
     idx.expert_map = Some(std::sync::Arc::new(unsafe {
         memmap2::Mmap::map(r.get_ref())?
     }));
+    let [map_q8] = flags("QROX_MMAP_Q8", "0")?
+        .try_into()
+        .map_err(|_| invalid())?;
+    idx.map_q8 = map_q8;
     let cfg = Ngrams::load(r)?;
     let pieces = if fields.contains(&true) {
         fields::pieces(&crate::gguf::vocabulary(r)?, &ids)
@@ -1233,10 +1237,7 @@ pub fn run(
                 && round + 1 == rounds
             {
                 let raw = std::mem::take(&mut model.out.blocks);
-                println!(
-                    "head_released_bytes={}",
-                    std::mem::size_of_val(raw.as_slice())
-                );
+                println!("head_released_bytes={}", std::mem::size_of_val(&raw[..]));
             }
         }
         let started = Instant::now();

@@ -146,8 +146,8 @@ impl Layer {
             (self.stripes.output.enabled, &mut self.out),
         ] {
             if enabled {
-                released += std::mem::size_of_val(matrix.blocks.as_slice());
-                matrix.blocks = Vec::new();
+                released += std::mem::size_of_val(&matrix.blocks[..]);
+                matrix.blocks = Default::default();
             }
         }
         released
@@ -1703,13 +1703,13 @@ mod tests {
         let matrix = |width, rows| Matrix {
             width,
             rows,
-            blocks: vec![
+            blocks: crate::gguf::Blocks::Owned(vec![
                 Block {
                     scale: 0x3c00u16.to_le_bytes(),
                     values: [0; 32]
                 };
                 width / 32 * rows
-            ],
+            ]),
         };
         let mut layer = Layer {
             #[cfg(all(
@@ -1730,10 +1730,10 @@ mod tests {
             norm: vec![1.; D],
         };
         for channel in [0, 2048, 4096] {
-            layer.qkvz.blocks[channel * 64].values[0] = 1;
+            layer.qkvz.blocks.make_mut()[channel * 64].values[0] = 1;
             layer.conv[channel * 4..channel * 4 + 4].copy_from_slice(&[4., 3., 2., 1.]);
         }
-        layer.out.blocks[0].values[0] = 1;
+        layer.out.blocks.make_mut()[0].values[0] = 1;
         let mut hist = History::default();
         let mut x = [0.; 2048];
         x[0] = 127.;
@@ -1781,7 +1781,7 @@ fn synthetic_layer() -> Layer {
     let empty = || Matrix {
         width: 0,
         rows: 0,
-        blocks: vec![],
+        blocks: Default::default(),
     };
     Layer {
         #[cfg(all(

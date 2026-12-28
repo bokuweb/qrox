@@ -344,8 +344,8 @@ impl Layer {
         ] {
             packed += bytes;
             if release && enabled {
-                freed += std::mem::size_of_val(m.blocks.as_slice());
-                m.blocks = Vec::new();
+                freed += std::mem::size_of_val(&m.blocks[..]);
+                m.blocks = Default::default();
             }
         }
         (packed, freed)
@@ -612,12 +612,12 @@ impl Attention for Layer {
             Ok(m)
         };
         let mut qkv = matrix("attn_q", 2048, 8192)?;
-        qkv.blocks.reserve_exact(1024 * 64);
+        qkv.blocks.make_mut().reserve_exact(1024 * 64);
         let k = matrix("attn_k", 2048, 512)?;
         let v = matrix("attn_v", 2048, 512)?;
         qkv.rows += k.rows + v.rows;
-        qkv.blocks.extend(k.blocks);
-        qkv.blocks.extend(v.blocks);
+        qkv.blocks.make_mut().extend_from_slice(&k.blocks);
+        qkv.blocks.make_mut().extend_from_slice(&v.blocks);
         let out = matrix("attn_output", 4096, 2048)?;
         let mut norm = |s, len| -> io::Result<Vec<f32>> {
             let (_, data) = idx.load(r, &name(s), None, [len, 1, 1, 1])?;
@@ -756,7 +756,7 @@ fn test_layer() -> Layer {
     let empty = || Matrix {
         width: 0,
         rows: 0,
-        blocks: vec![],
+        blocks: Default::default(),
     };
     Layer {
         #[cfg(all(

@@ -53,8 +53,53 @@ fn skip(r: &mut (impl Read + Seek), kind: u32, count: u64) -> io::Result<()> {
     Ok(())
 }
 
+pub enum Blocks {
+    Owned(Vec<Block>),
+    #[cfg(feature = "runtime")]
+    Mapped(std::sync::Arc<memmap2::Mmap>, std::ops::Range<usize>),
+}
+impl Default for Blocks {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+impl FromIterator<Block> for Blocks {
+    fn from_iter<T: IntoIterator<Item = Block>>(iter: T) -> Self {
+        Self::Owned(iter.into_iter().collect())
+    }
+}
+impl std::ops::Deref for Blocks {
+    type Target = [Block];
+    fn deref(&self) -> &[Block] {
+        match self {
+            Self::Owned(v) => v,
+            #[cfg(feature = "runtime")]
+            Self::Mapped(map, range) => {
+                const _: () = assert!(std::mem::align_of::<Block>() == 1);
+                let data = &map[range.clone()];
+                // SAFETY: Block is a padding-free pair of byte arrays, valid
+                // for all bits. The immutable mapping lives as long as self.
+                unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), data.len() / 34) }
+            }
+        }
+    }
+}
+impl Blocks {
+    pub fn make_mut(&mut self) -> &mut Vec<Block> {
+        #[cfg(feature = "runtime")]
+        if matches!(self, Self::Mapped(..)) {
+            *self = Self::Owned(self.to_vec());
+        }
+        match self {
+            Self::Owned(v) => v,
+            #[cfg(feature = "runtime")]
+            Self::Mapped(..) => unreachable!(),
+        }
+    }
+}
+
 pub struct Matrix {
-    pub blocks: Vec<Block>,
+    pub blocks: Blocks,
     pub width: usize,
     pub rows: usize,
 }
@@ -82,6 +127,8 @@ impl std::ops::Deref for ExpertData {
 pub struct Index {
     #[cfg(feature = "runtime")]
     pub expert_map: Option<std::sync::Arc<memmap2::Mmap>>,
+    #[cfg(feature = "runtime")]
+    pub map_q8: bool,
     base: u64,
     tensors: std::collections::HashMap<String, Tensor>,
 }
@@ -145,6 +192,8 @@ impl Index {
             tensors: map,
             #[cfg(feature = "runtime")]
             expert_map: None,
+            #[cfg(feature = "runtime")]
+            map_q8: false,
         })
     }
     fn region(
@@ -279,6 +328,21 @@ pub fn matrix(r: &mut (impl Read + Seek), wanted: &str) -> io::Result<Matrix> {
 impl Index {
     pub fn q8(&self, r: &mut (impl Read + Seek), wanted: &str) -> io::Result<Matrix> {
         let (width, rows, bytes) = self.region(r, wanted, None, 8)?;
+        #[cfg(feature = "runtime")]
+        if self.map_q8 {
+            let map = self.expert_map.as_ref().ok_or_else(invalid)?;
+            let start = usize::try_from(r.stream_position()?).map_err(|_| invalid())?;
+            let end = start
+                .checked_add(bytes)
+                .filter(|&n| n <= map.len())
+                .ok_or_else(invalid)?;
+            r.seek(SeekFrom::Start(end as u64))?;
+            return Ok(Matrix {
+                blocks: Blocks::Mapped(map.clone(), start..end),
+                width,
+                rows,
+            });
+        }
         let count = bytes / 34;
         let mut blocks = vec![
             Block {
@@ -292,7 +356,7 @@ impl Index {
             unsafe { std::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast::<u8>(), bytes) };
         r.read_exact(dst)?;
         Ok(Matrix {
-            blocks,
+            blocks: Blocks::Owned(blocks),
             width,
             rows,
         })
@@ -327,6 +391,26 @@ mod tests {
         let m = matrix(&mut Cursor::new(&data), "w").unwrap();
         assert_eq!((m.width, m.rows, m.blocks[0].values[31]), (32, 1, 1));
         assert!(matrix(&mut Cursor::new(&data), "missing").is_err());
+        #[cfg(feature = "runtime")]
+        {
+            let mut r = Cursor::new(&data);
+            let mut idx = Index::scan(&mut r).unwrap();
+            idx.map_q8 = true;
+            let mapped = |bytes: &[u8]| {
+                let mut buf = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
+                buf.copy_from_slice(bytes);
+                std::sync::Arc::new(buf.make_read_only().unwrap())
+            };
+            idx.expert_map = Some(mapped(&data));
+            let mut direct = idx.q8(&mut r, "w").unwrap();
+            assert_eq!(r.position(), data.len() as u64);
+            assert!(matches!(direct.blocks, Blocks::Mapped(..)));
+            assert_eq!(direct.blocks[0].values, m.blocks[0].values);
+            direct.blocks.make_mut()[0].values[0] = 7;
+            assert_eq!(idx.q8(&mut r, "w").unwrap().blocks[0].values[0], 1);
+            idx.expert_map = Some(mapped(&data[..data.len() - 1]));
+            assert!(idx.q8(&mut r, "w").is_err());
+        }
         data.pop();
         assert!(matrix(&mut Cursor::new(data), "w").is_err());
     }

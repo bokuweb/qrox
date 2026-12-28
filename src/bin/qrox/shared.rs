@@ -122,9 +122,9 @@ pub struct Shared {
         target_feature = "fma"
     ))]
     panels: (super::panel::Projection<64>, super::panel::Projection<16>),
-    gate: Vec<Block>,
-    up: Vec<Block>,
-    down: Vec<Block>,
+    gate: crate::gguf::Blocks,
+    up: crate::gguf::Blocks,
+    down: crate::gguf::Blocks,
     router: Vec<f32>,
 }
 impl Shared {
@@ -142,8 +142,8 @@ impl Shared {
         let mut released = 0;
         if enabled && release {
             for w in [&mut self.gate, &mut self.up, &mut self.down] {
-                released += std::mem::size_of_val(w.as_slice());
-                *w = Vec::new();
+                released += std::mem::size_of_val(&w[..]);
+                *w = Default::default();
             }
         }
         (bytes, released)

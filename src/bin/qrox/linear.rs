@@ -148,8 +148,8 @@ impl Mix {
             return 0;
         }
         let up = std::mem::take(&mut self.up.blocks);
-        self.down.blocks = self.down.blocks.split_off(256 * 256);
-        std::mem::size_of_val(up.as_slice()) + 256 * 256 * std::mem::size_of::<qrox::q8::Block>()
+        self.down.blocks = crate::gguf::Blocks::Owned(self.down.blocks[256 * 256..].to_vec());
+        std::mem::size_of_val(&up[..]) + 256 * 256 * std::mem::size_of::<qrox::q8::Block>()
     }
 
     #[cfg(all(
@@ -801,13 +801,13 @@ fn zero_logits_average_normalized_streams_and_inject_once() {
     let matrix = |width, rows| Matrix {
         width,
         rows,
-        blocks: vec![
+        blocks: crate::gguf::Blocks::Owned(vec![
             qrox::q8::Block {
                 scale: [0; 2],
                 values: [0; 32]
             };
             width * rows / 32
-        ],
+        ]),
     };
     let mix = Mix::new(vec![1.; 8192], matrix(8192, 260), matrix(256, 8192));
     let mut x: [Residual; 6] =
@@ -830,10 +830,10 @@ fn fused_gate_preserves_four_streams() {
     let mut up = Matrix {
         width: 256,
         rows: 8192,
-        blocks: Vec::new(),
+        blocks: Default::default(),
     };
     for k in 0..8192 * 8 {
-        up.blocks.push(quant(&std::array::from_fn(|j| {
+        up.blocks.make_mut().push(quant(&std::array::from_fn(|j| {
             ((k * 17 + j * 31) % 113) as f32 / 113. - 0.5
         })));
     }
@@ -842,7 +842,7 @@ fn fused_gate_preserves_four_streams() {
         Matrix {
             width: 8192,
             rows: 260,
-            blocks: vec![],
+            blocks: Default::default(),
         },
         up,
     );
@@ -1347,7 +1347,7 @@ fn profile_hc16() {
         });
     }
     mix.down.rows = 256;
-    mix.down.blocks.truncate(256 * 256);
+    mix.down.blocks.make_mut().truncate(256 * 256);
     check_mix_streams(&mut mix);
 }
 
@@ -1415,7 +1415,7 @@ fn profile_hc16_stream() {
     pool.install(|| {
         let mut mixes: Vec<_> = (0..81).map(|_| hc_fixture().0).collect();
         mixes[80].down.rows = 256;
-        mixes[80].down.blocks.truncate(256 * 256);
+        mixes[80].down.blocks.make_mut().truncate(256 * 256);
         let start = Instant::now();
         let bytes: usize = mixes.iter_mut().map(|m| m.pack16(true, false)).sum();
         let pack_ms = start.elapsed().as_millis();
@@ -1509,7 +1509,7 @@ fn hc6_release_preserves_single_and_batch() {
             for rows in [256, 260] {
                 let (mut m, _) = hc_fixture();
                 m.down.rows = rows;
-                m.down.blocks.truncate(rows * 256);
+                m.down.blocks.make_mut().truncate(rows * 256);
                 let x: [Residual; 6] =
                     std::array::from_fn(|i| std::array::from_fn(|s| gdn::sample(4 * i + s)));
                 let single = std::array::from_ref(&x[2]);
@@ -1524,7 +1524,7 @@ fn hc6_release_preserves_single_and_batch() {
                 check_hc_rows(&b, &m.mix(&x));
                 assert_eq!(m.release_raw(), 4456448);
                 assert_eq!(m.release_raw(), 0);
-                assert_eq!(m.up.blocks.capacity(), 0);
+                assert_eq!(m.up.blocks.make_mut().capacity(), 0);
                 assert_eq!(m.down.blocks.len(), (rows - 256) * 256);
                 check_hc_rows(&a, &m.mix(single));
                 check_hc_rows(&b, &m.mix(&x));

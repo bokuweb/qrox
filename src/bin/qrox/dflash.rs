@@ -75,7 +75,7 @@ impl<R: io::Read + io::Seek> Reader<R> {
             .map(|b| quant(&std::array::from_fn(|i| bf([b[2 * i], b[2 * i + 1]]))))
             .collect();
         Ok(Matrix {
-            blocks,
+            blocks: crate::gguf::Blocks::Owned(blocks),
             rows,
             width,
         })
@@ -1450,7 +1450,7 @@ mod tests {
         let mut c = Conv {
             base: vec![0.; 4 * H],
             proj: Matrix {
-                blocks: vec![],
+                blocks: Default::default(),
                 rows: 0,
                 width: 0,
             },
