@@ -332,7 +332,7 @@ impl Layer {
                         if width == 4 {
                             value_group::<4, 16>(dst, &values[..ids.len()], weights, n);
                         } else if width == 2 {
-                            value_group::<2, 32>(dst, &values[..ids.len()], weights, n);
+                            value_group::<2, 16>(dst, &values[..ids.len()], weights, n);
                         } else {
                             value_group::<1, 64>(dst, &values[..ids.len()], weights, n);
                         }
@@ -913,6 +913,6 @@ fn profile_qsa_values() {
         );
     }
     measure::<1, 64>();
-    measure::<2, 32>();
+    measure::<2, 16>();
     measure::<4, 16>();
 }
