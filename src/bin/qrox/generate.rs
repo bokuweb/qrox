@@ -1535,6 +1535,7 @@ fn tile_block<A: Attention, const N: usize>(
     schedule: Schedule,
     columns: usize,
     prefill_tail: bool,
+    partial: bool,
     temporal6: bool,
     mut tap: Tap<'_>,
 ) {
@@ -1591,9 +1592,22 @@ fn tile_block<A: Attention, const N: usize>(
                     }
                 }
             }
-            for (res, _) in groups.into_remainder() {
-                debug_assert_eq!(N, 1);
-                branches.push(m.prepare_one(&mut cache[0], &mut res[0], stages, &mut tap));
+            let rem = groups.into_remainder();
+            if partial && rem.len() >= 3 {
+                prepare_partial(
+                    m,
+                    cache,
+                    &[0; 6][..rem.len()],
+                    rem.iter_mut().map(|r| &mut r.0[0]),
+                    stages,
+                    &mut tap,
+                    &mut branches,
+                );
+            } else {
+                for (res, _) in rem {
+                    debug_assert_eq!(N, 1);
+                    branches.push(m.prepare_one(&mut cache[0], &mut res[0], stages, &mut tap));
+                }
             }
             let start = Instant::now();
             #[cfg(unix)]
@@ -1645,6 +1659,34 @@ fn tile_block<A: Attention, const N: usize>(
     } else {
         tile
     };
+    if partial
+        && N == 1
+        && (3..=5).contains(&tail.len())
+        && matches!(schedule, Schedule::Grouped { .. })
+        && crate::parallel::active()
+    {
+        let mut branches = Vec::with_capacity(tail.len());
+        prepare_partial(
+            m,
+            cache,
+            &[0; 6][..tail.len()],
+            tail.iter_mut().map(|r| &mut r.0[0]),
+            stages,
+            &mut tap,
+            &mut branches,
+        );
+        let now = Instant::now();
+        #[cfg(unix)]
+        let _sample = FaultSample::begin();
+        let outputs = m
+            .ffn
+            .grouped_tail(&branches.iter().map(|b| &b.input).collect::<Vec<_>>());
+        for ((b, row), out) in branches.iter().zip(tail).zip(&outputs) {
+            b.combine(&mut row.0[0], out);
+        }
+        stages[2] += now.elapsed();
+        return;
+    }
     for (x, _) in tail {
         block(m, cache, x, stages, schedule, &mut tap);
     }
@@ -3328,6 +3370,45 @@ fn detach_tails(spans: &mut [Span]) -> Vec<(usize, usize)> {
     rows
 }
 
+fn prepare_partial<'a, A: Attention>(
+    m: &Linear<A>,
+    caches: &mut [A::Cache],
+    order: &[usize],
+    rows: impl Iterator<Item = &'a mut Residual>,
+    stages: &mut [Duration; 3],
+    tap: &mut Tap<'_>,
+    branches: &mut Vec<Branch>,
+) {
+    let mut tail: Vec<_> = rows.collect();
+    debug_assert_eq!(tail.len(), order.len());
+    let start = Instant::now();
+    let attn: Vec<_> = tail
+        .iter()
+        .map(|r| {
+            let [branch] = m.attn_mix.mix(std::array::from_ref(r));
+            branch
+        })
+        .collect();
+    if let Some(f) = tap {
+        f(&attn);
+    }
+    let mut inputs = [[0.; 2048]; 6];
+    for (i, a) in attn.iter().enumerate() {
+        inputs[i] = a.input;
+    }
+    let after_mix = Instant::now();
+    let out = m.attn.step_slots(caches, order, &inputs);
+    for ((a, res), y) in attn.iter().zip(tail.iter_mut()).zip(&out) {
+        a.combine(res, y);
+    }
+    let after_attn = Instant::now();
+    for res in tail.iter() {
+        branches.extend(m.ffn_mix.mix(std::array::from_ref(res)));
+    }
+    stages[0] += (after_mix - start) + after_attn.elapsed();
+    stages[1] += after_attn - after_mix;
+}
+
 fn tail_layer<A: Attention, const C: usize>(
     m: &Linear<A>,
     caches: &mut [A::Cache; C],
@@ -3375,31 +3456,16 @@ fn tail_layer<A: Attention, const C: usize>(
         stages[1] += after_attn - after_mix;
     }
     if pool_partial && tail.len() >= 3 {
-        let start = Instant::now();
-        let attn: Vec<_> = tail
-            .iter()
-            .map(|r| {
-                let [branch] = m.attn_mix.mix(std::array::from_ref(r));
-                branch
-            })
-            .collect();
-        let mut order = [0; 6];
-        let mut inputs = [[0.; 2048]; 6];
-        for (i, (a, &(slot, _))) in attn.iter().zip(left).enumerate() {
-            order[i] = slot;
-            inputs[i] = a.input;
-        }
-        let after_mix = Instant::now();
-        let out = m.attn.step_slots(caches, &order[..tail.len()], &inputs);
-        for ((a, res), y) in attn.iter().zip(tail.iter_mut()).zip(&out) {
-            a.combine(res, y);
-        }
-        let after_attn = Instant::now();
-        for res in tail.iter() {
-            branches.extend(m.ffn_mix.mix(std::array::from_ref(res)));
-        }
-        stages[0] += (after_mix - start) + after_attn.elapsed();
-        stages[1] += after_attn - after_mix;
+        let order: Vec<_> = left.iter().map(|r| r.0).collect();
+        prepare_partial(
+            m,
+            caches,
+            &order,
+            tail.iter_mut(),
+            stages,
+            &mut None,
+            &mut branches,
+        );
     } else {
         for (res, &(i, _)) in tail.iter_mut().zip(left) {
             branches.push(m.prepare_one(&mut caches[i], res, stages, &mut None));
@@ -3706,6 +3772,7 @@ impl Model {
                         schedule,
                         columns,
                         execution.prefill_tail,
+                        execution.pool_partial,
                         execution.temporal6,
                         capture.as_mut().map(|f| f as &mut dyn FnMut(&[Branch])),
                     );
@@ -3729,6 +3796,7 @@ impl Model {
                         schedule,
                         columns,
                         execution.prefill_tail,
+                        execution.pool_partial,
                         false,
                         None,
                     );
@@ -4959,7 +5027,7 @@ fn prefill_preserves_residuals_across_cache_updates() {
         }
         // Cover a full prompt tile followed by partial tiles and up to five
         // scalar positions, continuing the same GDN / attention cache.
-        for (columns, len) in [(30, 35), (120, 161), (240, 476), (120, 127)] {
+        for (columns, len) in [(0, 9), (0, 4), (30, 35), (120, 161), (240, 476), (120, 127)] {
             let mut tile: Vec<Position<1>> = samples()
                 .into_iter()
                 .flatten()
@@ -4983,6 +5051,7 @@ fn prefill_preserves_residuals_across_cache_updates() {
                 &mut Default::default(),
                 Schedule::Grouped { parallel_mix: true },
                 columns,
+                true,
                 true,
                 false,
                 Some(&mut |branches| captured.extend(branches.iter().map(|b| b.input))),
@@ -5025,6 +5094,7 @@ fn prefill_preserves_residuals_across_cache_updates() {
             Schedule::Grouped { parallel_mix: true },
             240,
             true,
+            false,
             false,
             None,
         );
@@ -6096,6 +6166,7 @@ fn profile_temporal6() {
                             Schedule::Grouped { parallel_mix: true },
                             columns,
                             true,
+                            false,
                             i == 1,
                             None,
                         );
@@ -6455,6 +6526,7 @@ fn measure_retry(aligned: bool) {
                                 if width == 6 { 0 } else { width },
                                 false,
                                 false,
+                                false,
                                 None,
                             );
                         }
@@ -6513,6 +6585,7 @@ fn profile_skew() {
                             &mut Default::default(),
                             Schedule::Grouped { parallel_mix: true },
                             if i == 0 { 0 } else { 36 },
+                            false,
                             false,
                             false,
                             None,
@@ -6803,6 +6876,7 @@ fn profile_copy_resync() {
                             &mut Default::default(),
                             Schedule::Grouped { parallel_mix: true },
                             0,
+                            false,
                             false,
                             false,
                             None,

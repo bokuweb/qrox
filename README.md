@@ -12,8 +12,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [30位置にまとめた場合の計測](profiles/m1-qwen4/rust-ffn30.md) は `QROX_FFN30=1` で試せる。
 [入力処理を240位置に拡大した計測](profiles/rust-prefill240.md) は `QROX_PREFILL240=1` で試せる。M1 Pro の第0層では120位置とほぼ同速で、一時メモリが増えるため既定では無効。 120・240位置設定では `QROX_PREFILL_TAIL=1` で最後の端数も層ごとにまとめられる。
 
-6件の入力長が異なる場合は [`QROX_POOL_TAILS=1`](profiles/m1-qwen4/rust-ragged.md#6位置に満たない差分の一括処理) で各系列に残る1〜5位置の Mix と Expert 計算をまとめられる。さらに `QROX_POOL_ATTN=1` を併用すると、端数から作れる6位置の組で GDN と QSA の重みも共有する。複数スレッドの `--generate6` 用で既定は無効。
-[共有 Expert の端数処理](profiles/m1-qwen4/rust-shared-tail.md) は `QROX_SHARED_TAIL=1` で最後の1〜5位置を他の Expert と並行して計算する。既定は無効。
+6件の入力長が異なる場合は [`QROX_POOL_TAILS=1`](profiles/m1-qwen4/rust-ragged.md#6位置に満たない差分の一括処理) で各系列に残る1〜5位置の Mix と Expert 計算をまとめられる。さらに `QROX_POOL_ATTN=1` を併用すると、端数から作れる6位置の組で GDN と QSA の重みも共有する。最後の3〜5位置にも適用するには `QROX_POOL_PARTIAL=1` を追加する。単独の `--generate` では `QROX_POOL_PARTIAL=1` だけで末尾3〜5位置をまとめられる。いずれも複数スレッドのグループ実行用で既定は無効。
+[共有 Expert の端数処理](profiles/m1-qwen4/rust-shared-tail.md) は `QROX_SHARED_TAIL=1` で最後の1〜5位置を他の Expert と並行して計算する。`QROX_SHARED_COLUMNS=1` はこの処理を有効にし、2〜5位置で共有 Expert の重みをまとめて読む。既定は無効。
 
 [入力処理を120位置に拡大した計測](profiles/rust-prefill120.md) は `QROX_PREFILL120=1` で試せる。EPYC 9V74 の合成 FFN で30位置比7.4〜11.5%短縮。
 
