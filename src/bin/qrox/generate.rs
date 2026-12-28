@@ -299,6 +299,7 @@ pub fn run(
     let sums = flags("QROX_TILE_SUM", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
+    let planes = flags("QROX_IQ4_PLANES", "0")?;
     let share_iq4 = flags("QROX_SHARE_IQ4", "0")?;
     let reuse_flags = flags("QROX_REUSE_OUTPUTS", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", "0")?;
@@ -580,7 +581,9 @@ pub fn run(
         let fixed = (fixed4[round % fixed4.len()], fixed5[round % fixed5.len()]);
         println!("fixed_q4={} fixed_q5={}", fixed.0, fixed.1);
         println!("gdn_pair={pair} gdn_reg={reg}");
-        let iq4 = share_iq4[round % share_iq4.len()];
+        let iq4_planes = planes[round % planes.len()] && qrox::iq4::HAS_PLANES;
+        println!("iq4_planes={iq4_planes}");
+        let iq4 = iq4_planes || share_iq4[round % share_iq4.len()];
         println!("share_iq4={iq4}");
         let eight = expert8[round % expert8.len()] && !chunk_groups;
         println!("expert8={eight}");
@@ -593,6 +596,7 @@ pub fn run(
             crate::moe::EXPERT8.set(eight);
             crate::moe::REUSE_OUTPUTS.set(reuse_outputs);
             crate::moe::SHARE_Q45.set(share);
+            crate::moe::IQ4_PLANES.set(iq4_planes);
             crate::moe::SHARE_IQ4.set(iq4);
             crate::linear::MIX_STREAMS.set(mix_streams);
             crate::linear::FUSE_GATE.set(gate);

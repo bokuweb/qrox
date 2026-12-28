@@ -263,6 +263,7 @@ thread_local! {
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_Q45: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -288,6 +289,12 @@ impl Matrix {
     }
     fn apply_rows(&self, w: &[u8], x: &[Input], y: &mut [f32]) {
         assert!(match self.0 {
+            #[cfg(feature = "runtime")]
+            23 if IQ4_PLANES.get() && x.len() == 8 => qrox::iq4::matvec_planes::<8, 1>(
+                w,
+                std::array::from_ref(x.try_into().unwrap()),
+                [y]
+            ),
             23 => qrox::iq4::matvec(w, x, y),
             12 => project_k::<144>(w, x, y),
             13 => project_k::<176>(w, x, y),
@@ -347,7 +354,13 @@ impl Matrix {
                 ($c:literal) => {{
                     let q = x[offset..].first_chunk::<$c>().unwrap();
                     let dst = out[offset..].first_chunk_mut::<$c>().unwrap();
-                    assert!(if self.0 == 23 {
+                    assert!(if self.0 == 23 && IQ4_PLANES.get() && matches!(K, 2 | 8) {
+                        qrox::iq4::matvec_planes(
+                            &self.1,
+                            q,
+                            dst.each_mut().map(|r| r.as_mut_slice()),
+                        )
+                    } else if self.0 == 23 {
                         qrox::iq4::matvec_shared::<K, R, $c>(&self.1, q, dst)
                     } else if self.0 == 12 {
                         q45::matvec_shared::<144, K, R, $c>(&self.1, q, dst)
@@ -1165,10 +1178,12 @@ fn grouped_projections_match_individual_experts() {
                 );
                 for enabled in [false, true] {
                     actual.fill([f32::NAN; ROWS]);
+                    let planes = IQ4_PLANES.replace(enabled);
                     let eight = EXPERT8.replace(enabled);
                     let old = SHARE_Q45.replace(true);
                     let iq = SHARE_IQ4.replace(true);
                     m.project_group(&inputs[..n], &mut actual, false);
+                    IQ4_PLANES.set(planes);
                     EXPERT8.set(eight);
                     SHARE_Q45.set(old);
                     SHARE_IQ4.set(iq);
@@ -1584,12 +1599,13 @@ fn profile_shared_iq4() {
     for (q, y) in x.iter().zip(&mut reference) {
         m.apply(q, y);
     }
-    for n in 2..=6 {
-        let mut times = [vec![], vec![]];
+    for n in 1..=6 {
+        let mut times = [vec![], vec![], vec![]];
         let mut y = [[0.; 512]; 6];
         for t in 0..108 {
-            for mode in [t % 2, 1 - t % 2] {
-                SHARE_IQ4.set(mode == 1);
+            for mode in [t % 3, (t + 1) % 3, (t + 2) % 3] {
+                IQ4_PLANES.set(mode == 2);
+                SHARE_IQ4.set(mode != 0);
                 y[..n].fill([f32::NAN; 512]);
                 let now = Instant::now();
                 black_box(&m).project_group(black_box(&x[..n]), &mut y[..n], false);
@@ -1604,15 +1620,16 @@ fn profile_shared_iq4() {
                 }
             }
         }
-        let [pair, shared] = times.map(|mut v| {
+        let [pair, shared, planes] = times.map(|mut v| {
             v.sort_unstable();
             (v[49] + v[50]) / 2
         });
         eprintln!(
-            "iq4 n={n} pair_ns={pair} shared_ns={shared} speedup={:.3}",
+            "iq4 n={n} pair_ns={pair} shared_ns={shared} planes_ns={planes} speedup={:.3}",
             pair as f64 / shared as f64
         );
     }
+    IQ4_PLANES.set(false);
     // Approximate the observed 30-position IQ4_XS group histogram after
     // splitting groups larger than six. Stream through 128 distinct matrices.
     let counts = [51, 23, 18, 13, 6, 17];
@@ -1626,41 +1643,48 @@ fn profile_shared_iq4() {
             Matrix(23, ExpertData::Owned(w))
         })
         .collect();
-    let mut results = [vec![[[0.; 512]; 6]; 128], vec![[[0.; 512]; 6]; 128]];
-    let mut times = [vec![], vec![]];
-    let widths: Vec<_> = counts
-        .iter()
-        .enumerate()
-        .flat_map(|(i, &count)| std::iter::repeat_n(i + 1, count))
-        .collect();
-    assert_eq!(widths.len(), matrices.len());
-    for t in 0..22 {
-        for mode in [t % 2, 1 - t % 2] {
-            SHARE_IQ4.set(mode == 1);
-            let start = Instant::now();
-            for (i, (m, y)) in matrices.iter().zip(&mut results[mode]).enumerate() {
-                let n = widths[(i * 37) % 128];
-                m.project_group(&x[..n], &mut y[..n], false);
+    // Second mix approximates the observed forward6.ids IQ4_XS groups.
+    for counts in [counts, [81, 31, 9, 4, 2, 1]] {
+        let mut results = std::array::from_fn::<_, 3, _>(|_| vec![[[0.; 512]; 6]; 128]);
+        let mut times = [vec![], vec![], vec![]];
+        let widths: Vec<_> = counts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &count)| std::iter::repeat_n(i + 1, count))
+            .collect();
+        assert_eq!(widths.len(), matrices.len());
+        for t in 0..22 {
+            for mode in [t % 3, (t + 1) % 3, (t + 2) % 3] {
+                IQ4_PLANES.set(mode == 2);
+                SHARE_IQ4.set(mode != 0);
+                let start = Instant::now();
+                for (i, (m, y)) in matrices.iter().zip(&mut results[mode]).enumerate() {
+                    let n = widths[(i * 37) % 128];
+                    m.project_group(&x[..n], &mut y[..n], false);
+                }
+                if t >= 2 {
+                    times[mode].push(start.elapsed().as_micros());
+                }
             }
-            if t >= 2 {
-                times[mode].push(start.elapsed().as_micros());
+            for other in &results[1..] {
+                assert!(results[0]
+                    .as_flattened()
+                    .as_flattened()
+                    .iter()
+                    .zip(other.as_flattened().as_flattened())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
             }
         }
-        assert!(results[0]
-            .as_flattened()
-            .as_flattened()
-            .iter()
-            .zip(results[1].as_flattened().as_flattened())
-            .all(|(a, b)| a.to_bits() == b.to_bits()));
-    }
-    let [pair, shared] = times.map(|mut v| {
-        v.sort_unstable();
-        (v[9] + v[10]) / 2
-    });
-    eprintln!(
-        "iq4 stream pair_us={pair} shared_us={shared} speedup={:.3}",
+        let [pair, shared, planes] = times.map(|mut v| {
+            v.sort_unstable();
+            (v[9] + v[10]) / 2
+        });
+        eprintln!(
+        "iq4 stream pair_us={pair} shared_us={shared} planes_us={planes} counts={counts:?} speedup={:.3}",
         pair as f64 / shared as f64
     );
+    }
+    IQ4_PLANES.set(false);
     SHARE_IQ4.set(false);
 }
 
@@ -1848,21 +1872,22 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
         .collect();
     let kinds = layer.experts[0].each_ref().map(|m| m.0);
     for n in [1, 6, 30] {
-        let mut times: [Vec<u128>; 6] = Default::default();
+        let mut times: [Vec<u128>; 7] = Default::default();
         let mut distinct = 0;
-        for round in 0..18 {
+        for round in 0..21 {
             let rows = &samples[round % 8];
             let mut expected = None;
-            for shift in 0..6 {
-                let mode = (round + shift) % 6;
+            for shift in 0..7 {
+                let mode = (round + shift) % 7;
                 layer.parallel_router = matches!(mode, 1 | 4);
                 assert_eq!(
-                    layer.compact_router(matches!(mode, 2 | 3 | 5)),
-                    matches!(mode, 2 | 3 | 5)
+                    layer.compact_router(matches!(mode, 2 | 3 | 5 | 6)),
+                    matches!(mode, 2 | 3 | 5 | 6)
                 );
                 layer.spread_groups = mode >= 3;
                 pool.broadcast(|_| {
                     REUSE_OUTPUTS.set(mode == 5);
+                    IQ4_PLANES.set(mode == 6 && qrox::iq4::HAS_PLANES);
                     SHARE_Q45.set(mode >= 3);
                     SHARE_IQ4.set(mode >= 3)
                 });
@@ -1875,7 +1900,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
                     _ => unreachable!(),
                 });
                 let elapsed = start.elapsed().as_micros();
-                if round >= 6 {
+                if round >= 7 {
                     times[mode].push(elapsed);
                 }
                 let bits: Vec<_> = out
@@ -1896,7 +1921,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
                     expected = Some(bits);
                 }
             }
-            if round >= 6 {
+            if round >= 7 {
                 let mut used = [false; 256];
                 for v in &rows[..n] {
                     for (id, _) in pool.install(|| layer.router.one(v)) {
@@ -1908,9 +1933,9 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
         }
         let us = times.map(|mut t| {
             t.sort_unstable();
-            (t[5] + t[6]) / 2
+            (t[6] + t[7]) / 2
         });
-        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse={us:?}",distinct as f32/12.);
+        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse_planes={us:?}",distinct as f32/14.);
     }
 }
 

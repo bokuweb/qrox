@@ -78,16 +78,9 @@ fn vnni<const VECTOR: bool>(b: &[u8; 136], x: &Input) -> i32 {
     target_feature = "avx512bw"
 ))]
 #[inline(always)]
-fn vnni_shared<const VECTOR: bool, const N: usize>(b: &[u8; 136], xs: [&Input; N]) -> [i32; N] {
+fn vnni_scales(b: &[u8; 136]) -> core::arch::x86_64::__m256i {
     use core::arch::x86_64::*;
     unsafe {
-        // VNNI multiplies unsigned bytes by signed bytes. Correct the LUT offset
-        // with Q8_K sums once per block or per lane in the reference path.
-        let bias = _mm512_set1_epi8(-128);
-        let lut = _mm512_xor_si512(
-            _mm512_broadcast_i32x4(_mm_loadu_si128(LUT.as_ptr().cast())),
-            bias,
-        );
         // Extract all eight signed six-bit scales from the two bit planes.
         let low = _mm256_set1_epi32(i32::from_le_bytes(b[4..8].try_into().unwrap()));
         let high = _mm256_set1_epi32(u16::from_le_bytes([b[2], b[3]]) as i32);
@@ -100,6 +93,26 @@ fn vnni_shared<const VECTOR: bool, const N: usize>(b: &[u8; 136], xs: [&Input; N
             ),
             _mm256_set1_epi32(32),
         );
+        scales
+    }
+}
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw"
+))]
+#[inline(always)]
+fn vnni_shared<const VECTOR: bool, const N: usize>(b: &[u8; 136], xs: [&Input; N]) -> [i32; N] {
+    use core::arch::x86_64::*;
+    unsafe {
+        // VNNI multiplies unsigned bytes by signed bytes. Correct the LUT offset
+        // with Q8_K sums once per block or per lane in the reference path.
+        let bias = _mm512_set1_epi8(-128);
+        let lut = _mm512_xor_si512(
+            _mm512_broadcast_i32x4(_mm_loadu_si128(LUT.as_ptr().cast())),
+            bias,
+        );
+        let scales = vnni_scales(b);
         let mut sums = [_mm512_setzero_si512(); N];
         for i in [0, 4] {
             let packed = _mm512_loadu_si512(b.as_ptr().add(8 + i * 16).cast());
@@ -366,5 +379,95 @@ fn profile_iq4() {
             med[0],
             med[1]
         );
+    }
+}
+
+pub const HAS_PLANES: bool = cfg!(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw"
+));
+
+/// Arrange Q8_K activations in IQ4_XS nibble order once per projection.
+/// The weights stay in GGUF order. Each 128-value half uses two VNNI dots
+/// with the same four scales and one precomputed unsigned-LUT correction.
+pub fn matvec_planes<const K: usize, const N: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
+    if !(1..=6).contains(&N)
+        || !matches!(K, 2 | 8)
+        || y.iter().any(|row| row.len() != y[0].len())
+        || y[0].len().checked_mul(K * 136) != Some(w.len())
+    {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw"
+    ))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let zero = _mm512_setzero_si512();
+        let bias = _mm512_set1_epi8(-128);
+        let lut = _mm512_xor_si512(
+            _mm512_broadcast_i32x4(_mm_loadu_si128(LUT.as_ptr().cast())),
+            bias,
+        );
+        let planes = x.each_ref().map(|row| {
+            row.each_ref().map(|a| {
+                [0, 128].map(|off| {
+                    let p = a.q.as_ptr().add(off);
+                    let l = _mm512_loadu_si512(p.cast());
+                    let r = _mm512_loadu_si512(p.add(64).cast());
+                    let lo = _mm512_shuffle_i32x4::<0x88>(l, r);
+                    let hi = _mm512_shuffle_i32x4::<0xdd>(l, r);
+                    let fix = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, bias, lo), bias, hi);
+                    (lo, hi, _mm512_sub_epi32(zero, fix))
+                })
+            })
+        });
+        for (j, row) in w.chunks_exact(K * 136).enumerate() {
+            let mut acc = [0f32; N];
+            for (k, b) in row.as_chunks::<136>().0.iter().enumerate() {
+                let scales = vnni_scales(b);
+                let mut sums = [zero; N];
+                for half in 0..2 {
+                    let p = _mm512_loadu_si512(b.as_ptr().add(8 + half * 64).cast());
+                    let decode =
+                        |v| _mm512_shuffle_epi8(lut, _mm512_and_si512(v, _mm512_set1_epi8(15)));
+                    let lo = decode(p);
+                    let hi = decode(_mm512_srli_epi16::<4>(p));
+                    let indices = _mm512_add_epi32(
+                        _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
+                        _mm512_set1_epi32((4 * half) as i32),
+                    );
+                    let s = _mm512_permutexvar_epi32(indices, _mm512_castsi256_si512(scales));
+                    for i in 0..N {
+                        let (a, c, fix) = planes[i][k][half];
+                        let v = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(fix, lo, a), hi, c);
+                        sums[i] = _mm512_add_epi32(sums[i], _mm512_mullo_epi32(v, s));
+                    }
+                }
+                let d = crate::q45::half([b[0], b[1]]);
+                for i in 0..N {
+                    acc[i] += d * x[i][k].d * _mm512_reduce_add_epi32(sums[i]) as f32;
+                }
+            }
+            for i in 0..N {
+                y[i][j] = acc[i];
+            }
+        }
+        true
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw"
+    )))]
+    {
+        x.iter().zip(y).all(|(a, b)| matvec(w, a, b))
     }
 }
