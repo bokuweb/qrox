@@ -2035,6 +2035,31 @@ impl DraftWindow {
         self.cap
     }
 
+    // Try just one short verification immediately after a recurring
+    // substitution. Offsets in last_miss include the prompt. Only read
+    // committed tokens, never the unverified suffix of a chained draft.
+    fn after_field(&self, plan: &[u64], generated: &[u64], prompt: usize) -> Option<[u64; 5]> {
+        let n = generated.len();
+        if !self.periodic
+            || self.cap != 6
+            || self.interval < 14
+            || self.last_miss?.checked_sub(prompt)? != n
+        {
+            return None;
+        }
+        let previous = n.checked_sub(self.interval)?;
+        let next = plan.get(n..)?.first_chunk().copied()?;
+        for end in [previous, n] {
+            let start = end.checked_sub(9)?;
+            if generated[start..end - 1] != plan[start..end - 1]
+                || generated[end - 1] == plan[end - 1]
+            {
+                return None;
+            }
+        }
+        (generated[previous..previous + 5] == plan[previous..previous + 5]).then_some(next)
+    }
+
     fn record(&mut self, width: usize, keep: usize, len: usize) {
         if self.track_misses && keep < width {
             if let Some(last) = self.last_miss.replace(len) {
@@ -2962,6 +2987,9 @@ impl Model {
                             .into_iter()
                             .flatten()
                         {
+                            if let Some(next) = window.after_field(p, generated, input.len()) {
+                                return Some(next);
+                            }
                             if let Some(next) = fields::candidate(
                                 p,
                                 generated,
@@ -4107,6 +4135,38 @@ fn periodic_retry_requires_equal_intervals_and_short_hits() {
 }
 
 #[test]
+fn wide_retry_requires_committed_substitutions() {
+    let plan: Vec<u64> = (0..100).collect();
+    let mut row = plan[..72].to_vec();
+    let mut w = DraftWindow::new(true, true);
+    for end in [24, 48, 72] {
+        row[end - 1] += 100;
+        w.record(if end == 24 { 36 } else { 6 }, 2, 956 + end);
+        if end < 72 {
+            assert_eq!(w.after_field(&plan, &row[..end], 956), None);
+        }
+    }
+    let guess = w.after_field(&plan, &row, 956).unwrap();
+    assert_eq!(guess, [72, 73, 74, 75, 76]);
+    assert_eq!(w.after_field(&plan[..76], &row, 956), None);
+    assert_eq!(w.after_field(&plan, &row, 957), None);
+    for i in 39..53 {
+        let mut bad = row.clone();
+        bad[i] = if i == 47 { plan[i] } else { 111 };
+        assert_eq!(w.after_field(&plan, &bad, 956), None);
+    }
+    // A longer-than-expected replacement must be corrected by the verifier.
+    row.extend(guess);
+    let actual = [101, 73, 74, 75, 76, 77];
+    assert_eq!(commit_limit(&mut row, actual, 6), (1, 0));
+    assert_eq!(row.len(), 73);
+    assert_eq!(row[72], 101);
+    w.record(6, 1, 956 + row.len());
+    assert!(!w.periodic);
+    assert_eq!(w.after_field(&plan, &row, 956), None);
+}
+
+#[test]
 fn replay_wide_retry() {
     let saved = tokens(
         include_str!("../../../profiles/m1-qwen4/replay/parcel.ids"),
@@ -4115,7 +4175,7 @@ fn replay_wide_retry() {
     .unwrap()
     .remove(0);
     let plan: Vec<_> = saved.iter().copied().cycle().take(906).collect();
-    let run = |out: &[u64], recover, replenish| {
+    let run = |out: &[u64], recover, replenish, bridge: bool| {
         let mut w = DraftWindow::new(true, recover);
         w.track_misses &= replenish;
         let mut row = vec![out[0]];
@@ -4125,7 +4185,14 @@ fn replay_wide_retry() {
             let n = row.len();
             stats[0] += 1;
             let limit = w.limit(n).min(out.len() - n);
-            let candidate = |ids: &[u64]| fields::candidate(&plan, ids, n < resume, true, false);
+            let candidate = |ids: &[u64]| {
+                if bridge {
+                    if let Some(next) = w.after_field(&plan, ids, 0) {
+                        return Some(next);
+                    }
+                }
+                fields::candidate(&plan, ids, n < resume, true, false)
+            };
             if let Some(first) = candidate(&row).filter(|_| limit >= 6) {
                 let guesses = chain(&row, first, limit, candidate);
                 let width = guesses.len() + 1;
@@ -4158,26 +4225,31 @@ fn replay_wide_retry() {
         assert_eq!(row, out);
         stats
     };
-    assert_eq!(run(&plan, false, false), run(&plan, true, true));
+    assert_eq!(
+        run(&plan, false, false, false),
+        run(&plan, true, true, true)
+    );
     for gap in [48, 96, 144, 216, 217] {
-        let mut totals = [[0; 3]; 2];
+        let mut totals = [[0; 3]; 3];
         for offset in 0..gap {
             let mut out = plan.clone();
             for i in (offset..out.len()).step_by(gap) {
                 out[i] = 42;
             }
             for (k, total) in totals.iter_mut().enumerate() {
-                for (sum, v) in total.iter_mut().zip(run(&out, true, k == 1)) {
+                for (sum, v) in total.iter_mut().zip(run(&out, true, k >= 1, k == 2)) {
                     *sum += v;
                 }
             }
         }
-        println!("gap={gap} fixed/replenish {totals:?}");
+        println!("gap={gap} fixed/replenish/bridge {totals:?}");
+        assert!(totals[2][0] < totals[1][0]);
+        assert_eq!(totals[2][1..], totals[1][1..]);
         assert!(totals[1][0] < totals[0][0]);
         assert!(totals[1][1] < totals[0][1]);
     }
     for base in [12, 48, 96, 144] {
-        let mut totals = [[0; 3]; 2];
+        let mut totals = [[0; 3]; 3];
         for seed in 1..=100u32 {
             let mut out = plan.clone();
             let mut rng = seed;
@@ -4191,12 +4263,14 @@ fn replay_wide_retry() {
                 out[i] = 42;
             }
             for (k, total) in totals.iter_mut().enumerate() {
-                for (sum, v) in total.iter_mut().zip(run(&out, true, k == 1)) {
+                for (sum, v) in total.iter_mut().zip(run(&out, true, k >= 1, k == 2)) {
                     *sum += v;
                 }
             }
         }
-        println!("irregular={base} fixed/replenish {totals:?}");
+        println!("irregular={base} fixed/replenish/bridge {totals:?}");
+        assert!(totals[2][0] <= totals[1][0]);
+        assert_eq!(totals[2][1..], totals[1][1..]);
         // Limit increases in calls and total evaluated positions to 1%.
         assert!(totals[1][0] * 100 <= totals[0][0] * 101);
         assert!(totals[1][1] * 100 <= totals[0][1] * 101 + 100 * (plan.len() - 1));
@@ -4213,7 +4287,7 @@ fn replay_wide_retry() {
                 _ => out[i] = 42,
             }
             for (k, total) in totals.iter_mut().enumerate() {
-                for (sum, v) in total.iter_mut().zip(run(&out, k == 1, true)) {
+                for (sum, v) in total.iter_mut().zip(run(&out, k == 1, true, true)) {
                     *sum += v;
                 }
             }
