@@ -11,6 +11,7 @@ struct Execution {
     grouped: bool,
     qsa_parallel: bool,
     gdn_fused: bool,
+    lookup: bool,
 }
 struct Model {
     layers: Vec<Block>,
@@ -56,9 +57,9 @@ pub fn run(
     if count == 0 || count.saturating_add(ids[0].len()) > 32768 {
         return Err(invalid());
     }
-    let flags = |name: &str| {
+    let flags = |name: &str, default: &str| {
         std::env::var(name)
-            .unwrap_or_else(|_| "1".into())
+            .unwrap_or_else(|_| default.into())
             .split(',')
             .map(|s| match s {
                 "0" => Ok(false),
@@ -67,9 +68,16 @@ pub fn run(
             })
             .collect::<io::Result<Vec<_>>>()
     };
-    let options = flags("QROX_GROUPED")?;
-    let fusion = flags("QROX_GDN_FUSED")?;
-    let heads = flags("QROX_QSA_PARALLEL")?;
+    let options = flags("QROX_GROUPED", "1")?;
+    let fusion = flags("QROX_GDN_FUSED", "1")?;
+    let heads = flags("QROX_QSA_PARALLEL", "1")?;
+    let lookup = flags("QROX_LOOKUP", "0")?;
+    if six && lookup.contains(&true) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "QROX_LOOKUP requires --generate",
+        ));
+    }
     let threads = std::env::var("QROX_THREADS")
         .unwrap_or_else(|_| "1".into())
         .split(',')
@@ -129,6 +137,7 @@ pub fn run(
             grouped,
             qsa_parallel: parallel,
             gdn_fused: fused,
+            lookup: lookup[round % lookup.len()],
         };
         let outputs = pool.install(|| {
             if six {
@@ -188,7 +197,54 @@ fn block<A: Attention, const N: usize>(
         )
     }
 }
+// Match the longest recent suffix. Overlap allows short periodic continuations.
+fn draft(ids: &[u64]) -> Option<[u64; 5]> {
+    let size = ids.len();
+    let mut best = 5;
+    let mut distance = None;
+    for gap in 1..size {
+        if gap + best >= size {
+            break;
+        }
+        let n = ids
+            .iter()
+            .rev()
+            .zip(ids[..size - gap].iter().rev())
+            .take(16)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if n > best {
+            best = n;
+            distance = Some(gap);
+            if n == 16 {
+                break;
+            }
+        }
+    }
+    distance.map(|gap| std::array::from_fn(|j| ids[size - gap + j % gap]))
+}
+
 impl Model {
+    fn greedy<const N: usize>(&self, x: &[Residual; N]) -> io::Result<[u64; N]> {
+        let mixed = self.head.mix(x);
+        let flat = mixed.iter().flat_map(|b| b.input).collect::<Vec<_>>();
+        let logits = multiply::<N>(&self.out, &flat);
+        let mut best = [f32::NEG_INFINITY; N];
+        let mut next = [0; N];
+        for (id, row) in logits.iter().enumerate() {
+            for i in 0..N {
+                if !row[i].is_finite() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if row[i] > best[i] {
+                    best[i] = row[i];
+                    next[i] = id as u64;
+                }
+            }
+        }
+        Ok(next)
+    }
+
     fn decode<const N: usize>(
         &self,
         r: &mut BufReader<File>,
@@ -220,8 +276,31 @@ impl Model {
         // Keep a bounded tile of prompt states. Visit each layer in sequence
         // order so recurrent state and KV positions match incremental decoding.
         let mut pos = 0;
+        let mut attempts = 0;
+        let mut accepted = 0;
+        let mut resume = prompt;
+        let mut replayed = 0;
+        let mut checkpoint_time = Duration::ZERO;
         while pos < prompt + count - 1 {
-            let end = if pos < prompt {
+            // On a miss replay only committed inputs, without scoring them twice.
+            let replay = pos >= prompt && pos + 1 < seq[0].len();
+            let mut snapshot = None;
+            if execution.lookup && !replay && pos >= resume && prompt + count - 1 - pos >= 6 {
+                if let Some(guess) = draft(&seq[0]) {
+                    let now = Instant::now();
+                    let pending = qsa.iter().map(|c| c[0].checkpoint()).collect::<Vec<_>>();
+                    snapshot = Some((gdn.clone(), states[0].clone(), pending));
+                    checkpoint_time += now.elapsed();
+                    attempts += 1;
+                    seq[0].extend(guess);
+                }
+            }
+            let end = if replay {
+                replayed += seq[0].len() - 1 - pos;
+                seq[0].len() - 1
+            } else if snapshot.is_some() {
+                pos + 6
+            } else if pos < prompt {
                 (pos + if N == 1 { 30 } else { 32 }).min(prompt)
             } else {
                 pos + 1
@@ -271,27 +350,36 @@ impl Model {
                 }
             }
             pos = end;
-            if pos < prompt {
+            if pos < prompt || replay {
                 continue;
             }
             let (x, _) = tile.last().unwrap();
             let timer = Instant::now();
-            let mixed = self.head.mix(x);
-            let flat = mixed.iter().flat_map(|b| b.input).collect::<Vec<_>>();
-            let logits = multiply::<N>(&self.out, &flat);
-            let mut best = [f32::NEG_INFINITY; N];
-            let mut next = [0; N];
-            for (id, row) in logits.iter().enumerate() {
-                for i in 0..N {
-                    if !row[i].is_finite() {
-                        return Err(io::ErrorKind::InvalidData.into());
+            if let Some((old_gdn, old_ple, old_qsa)) = snapshot {
+                let inputs = std::array::from_fn(|i| tile[i].0[0]);
+                let verified = self.greedy::<6>(&inputs)?;
+                let matched = seq[0][pos - 5..]
+                    .iter()
+                    .zip(&verified)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                accepted += matched;
+                // Commit the matching prefix plus the model's first correction or bonus.
+                seq[0].truncate(pos - 5 + matched);
+                seq[0].push(verified[matched]);
+                if matched < 5 {
+                    pos -= 6;
+                    gdn = old_gdn;
+                    states[0] = old_ple;
+                    for (c, pending) in qsa.iter_mut().zip(old_qsa) {
+                        c[0].rewind(pos, pending);
                     }
-                    if row[i] > best[i] {
-                        best[i] = row[i];
-                        next[i] = id as u64;
-                    }
+                    resume = seq[0].len() + 8;
                 }
+                times[3] += timer.elapsed();
+                continue;
             }
+            let next = self.greedy(x)?;
             for i in 0..N {
                 seq[i].push(next[i]);
             }
@@ -305,6 +393,9 @@ impl Model {
         }
         let total = start.elapsed();
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        if execution.lookup {
+            println!("lookup attempts={attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2}",attempts*5,ms(checkpoint_time));
+        }
         let [input, gdn, qsa, head] = times.map(ms);
         let decode = total - elapsed;
         let rate = if count > 1 {
@@ -381,4 +472,33 @@ fn prefill_preserves_residuals_across_cache_updates() {
             check::<gdn::Layer>(&mut r, &idx, 0);
             check::<qsa::Layer>(&mut r, &idx, 3);
         });
+}
+
+#[test]
+fn lookup_repeats_only_an_earlier_suffix() {
+    assert_eq!(draft(&[]), None);
+    assert_eq!(draft(&[1, 2, 3, 4]), None);
+    assert_eq!(draft(&[1, 2, 1, 2, 1, 2, 1]), None);
+    assert_eq!(draft(&[1, 2, 1, 2, 1, 2, 1, 2]), Some([1, 2, 1, 2, 1]));
+    assert_eq!(
+        draft(&[8, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4]),
+        Some([5, 6, 7, 8, 9])
+    );
+}
+
+#[test]
+fn lookup_matches_window_search_with_ties_and_overlaps() {
+    let mut seed = 17u64;
+    let mut ids = Vec::new();
+    for _ in 0..256 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ids.push(seed >> 63);
+        let expected = (6..=ids.len().min(16)).rev().find_map(|n| {
+            let suffix = &ids[ids.len() - n..];
+            let start = ids[..ids.len() - 1].windows(n).rposition(|w| w == suffix)? + n;
+            let mut next = ids[start..].iter().cycle();
+            Some(std::array::from_fn(|_| *next.next().unwrap()))
+        });
+        assert_eq!(draft(&ids), expected);
+    }
 }

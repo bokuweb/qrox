@@ -86,3 +86,34 @@ fn prefill_preserves_generation_after_two_tiles_and_a_tail() {
     let results: Vec<_> = log.lines().filter(|s| s.starts_with("seq=")).collect();
     assert_eq!(results, ["seq=0 ids=[10, 19, 10, 20, 10, 21, 10, 22]"; 2]);
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires both Qwen4 UD-Q4_K_M shards, set QROX_FIRST_SHARD"]
+fn lookup_matches_ordinary_generation_after_a_miss() {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_qrox"))
+        .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
+        .args(["--generate", "profiles/m1-qwen4/lookup-cycle.ids"])
+        .env("QROX_PREDICT", "48")
+        .env("QROX_THREADS", "4,4")
+        .env("QROX_LOOKUP", "0,1")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let log = String::from_utf8(run.stdout).unwrap();
+    let results: Vec<_> = log.lines().filter(|s| s.starts_with("seq=")).collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0], results[1]);
+    let stats = log.lines().find(|s| s.starts_with("lookup ")).unwrap();
+    for key in ["accepted=", "replayed="] {
+        let value = stats
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix(key))
+            .unwrap();
+        assert!(value.parse::<usize>().unwrap() > 0, "{stats}");
+    }
+}

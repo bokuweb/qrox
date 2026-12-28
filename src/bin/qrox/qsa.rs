@@ -30,6 +30,21 @@ pub struct Cache {
     pending: Vec<[f32; 128]>,
 }
 
+// Complete pools and KV rows are append-only. A draft can consume the unfinished pool.
+#[cfg(feature = "runtime")]
+impl Cache {
+    pub(super) fn checkpoint(&self) -> Vec<[f32; 128]> {
+        self.pending.clone()
+    }
+    pub(super) fn rewind(&mut self, pos: usize, pending: Vec<[f32; 128]>) {
+        assert_eq!(pending.len(), pos % 4);
+        self.keys.truncate(pos);
+        self.values.truncate(pos);
+        self.pooled.truncate(pos / 4);
+        self.pending = pending;
+    }
+}
+
 // Accumulate independent SIMD lanes, then reduce once.
 pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
@@ -427,4 +442,26 @@ fn text_rope_rotates_only_first_64_after_rms() {
     assert!((head[0] - a * (c - s)).abs() < 1e-6);
     assert!((head[32] - a * (c + s)).abs() < 1e-6);
     assert!(head[64..].iter().all(|&v| (v - a).abs() < 1e-6));
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn rewind_restores_partial_pool_after_two_boundaries() {
+    let mut cache = Cache {
+        keys: vec![[1.; 512]; 7],
+        values: vec![[2.; 512]; 7],
+        pending: vec![[3.; 128]; 3],
+        pooled: vec![[4.; 128]],
+        ..Cache::default()
+    };
+    let saved = cache.checkpoint();
+    cache.keys.resize(13, [5.; 512]);
+    cache.values.resize(13, [6.; 512]);
+    cache.pooled.resize(3, [7.; 128]);
+    cache.pending = vec![[8.; 128]];
+    cache.rewind(7, saved);
+    assert_eq!(cache.keys, vec![[1.; 512]; 7]);
+    assert_eq!(cache.values, vec![[2.; 512]; 7]);
+    assert_eq!(cache.pending, vec![[3.; 128]; 3]);
+    assert_eq!(cache.pooled, vec![[4.; 128]]);
 }

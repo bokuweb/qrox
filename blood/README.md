@@ -62,3 +62,11 @@ mode=0 が圧縮版、mode=1 が展開済み版、mode=2 が符号補正版。�
 [別の Xeon 6975P-C の実行](https://github.com/bokuweb/qrox/actions/runs/52203056054) でも Rust 24.36〜24.37 µs、Blood 圧縮版 196.48〜198.16 µs。Rust は target-cpu=native、Blood は 0.0.25 の release 設定。現状の x86_64 向けには Rust の Q6_K を維持する。いずれも c7a.8xlarge の生成速度は測っていない。
 
 [Xeon Platinum 8370C で両方を逆アセンブルした結果](https://github.com/bokuweb/qrox/actions/runs/52203406412)、Rust の `qrox::q6::matvec::<false>` に VNNI の `vpdpbusd` が4命令、`vpdpwssd` が2命令あった。Blood 版の Q6_K 実行ファイル全体でこれらの命令は見つからなかった。これは静的な命令数で、EPYC 上の命令列と速度差への寄与は未確認。
+
+### 投機的デコード
+
+[lookup.blood](lookup.blood) は履歴の末尾6〜16トークンと一致する過去の位置を探し、続く5トークンを予測する。検証結果との先頭一致数を返し、呼び出し側はその直後の検証トークンまでを確定する。周期が5未満でも重複を許す。テストは短い一致の除外、全採用、途中棄却、全棄却を検査する。
+
+Blood 版は候補作成と照合の独立試作。40層の検証、状態復元と再計算を含めた[生成計測](../profiles/m1-qwen4/rust-lookup.md)は Rust 版で行った。
+
+M1 Pro、Blood 0.0.25 で `blood bench -k lookup --samples 21` を実行。重複のない4096個の合成 ID を最後まで探索した時間は中央値 5.57 µs、p95 5.91 µs。モデルの検証時間は含まない。

@@ -1,0 +1,72 @@
+namespace qrox_gdn
+
+// Distance to the most recent occurrence of the longest 6..16 token suffix.
+// Zero indicates that ordinary greedy decoding should continue.
+pub fn lookup_distance(ids: [u64]) -> u64 {
+    let size = ids.len()
+    let best: u64 = 5
+    let distance: u64 = 0
+    let gap: u64 = 1
+    while gap + best < size {
+        let n: u64 = 0
+        while n < 16 && n + gap < size && ids[size - n - 1] == ids[size - n - gap - 1] {
+            n = n + 1
+        }
+        if n > best {
+            best = n
+            distance = gap
+            if n == 16 {
+                break
+            }
+        }
+        gap = gap + 1
+    }
+    distance
+}
+
+pub fn lookup_draft(ids: [u64], gap: u64) -> [u64; 5] {
+    assert gap > 0 && gap < ids.len()
+    let draft: [u64; 5] = [0, 0, 0, 0, 0]
+    for j in 0..5 {
+        draft[j] = ids[ids.len() - gap + j % gap]
+    }
+    draft
+}
+
+pub fn lookup_accepted(draft: [u64; 5], verified: [u64; 6]) -> u64 {
+    let n: u64 = 0
+    while n < 5 && draft[n] == verified[n] {
+        n = n + 1
+    }
+    n
+}
+
+test "skip short repetitions and stop at first rejected token" {
+    let short: [u64; 7] = [1, 2, 1, 2, 1, 2, 1]
+    assert lookup_distance(short) == 0
+    let ids: [u64; 8] = [1, 2, 1, 2, 1, 2, 1, 2]
+    let gap = lookup_distance(ids)
+    assert gap == 2
+    let draft = lookup_draft(ids, gap)
+    assert lookup_accepted(draft, [1, 2, 1, 2, 1, 9]) == 5
+    assert lookup_accepted(draft, [1, 2, 3, 2, 1, 9]) == 2
+    assert lookup_accepted(draft, [3, 2, 1, 2, 1, 9]) == 0
+}
+
+test "prefer the longest match then the nearest one" {
+    let ids: [u64; 25] = [9, 1, 2, 3, 4, 5, 6, 99, 1, 2, 3, 4, 5, 6, 8, 7, 8, 7, 9, 1, 2, 3, 4, 5, 6]
+    assert lookup_distance(ids) == 18
+    let tie: [u64; 20] = [1, 2, 3, 4, 5, 6, 8, 1, 2, 3, 4, 5, 6, 9, 1, 2, 3, 4, 5, 6]
+    assert lookup_distance(tie) == 7
+}
+
+pub fn bench_lookup_4096(mut b: std.perf.Bencher) -> u64 {
+    let ids: Vec<u64> = Vec.with_capacity(4096)
+    for i in 0..4096 {
+        ids.push(i)
+    }
+    while b.step() {
+        let _ = std.u64.black_box(lookup_distance(ids))
+    }
+    1
+}

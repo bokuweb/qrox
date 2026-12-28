@@ -46,7 +46,7 @@ fn norm(x: &[f32], w: &[f32]) -> [f32; 2048] {
     let inv = ((ss / 2048.) as f32 + 1e-6).sqrt().recip();
     std::array::from_fn(|i| x[i] * inv * w[i])
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct State {
     history: std::collections::VecDeque<Vec<f32>>,
 }

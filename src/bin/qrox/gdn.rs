@@ -27,7 +27,7 @@ pub struct Layer {
     a: Vec<f32>,
     norm: Vec<f32>,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct History {
     past: Vec<[f32; 3]>,
     #[cfg(feature = "runtime")]
@@ -296,7 +296,7 @@ pub fn profile(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Resul
     Ok(())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Cache {
     history: History,
     state: State,
