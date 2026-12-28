@@ -96,6 +96,7 @@ struct Execution {
     adaptive: bool,
     template: bool,
     template_only: bool,
+    example: bool,
     records: bool,
     fields: bool,
     columns: bool,
@@ -409,6 +410,7 @@ pub fn run(
     let direct = flags("QROX_LOOKUP_DIRECT", "0")?;
     let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
     let columns = flags("QROX_COLUMNS", "0")?;
+    let examples = flags("QROX_EXAMPLE", "0")?;
     let records = flags("QROX_RECORDS", "0")?;
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
@@ -750,16 +752,18 @@ pub fn run(
                 || fields[round % fields.len()]
                 || template[round % template.len()]
                 || columns[round % columns.len()]
+                || examples[round % examples.len()]
                 || records[round % records.len()]
                 || only[round % only.len()],
             columns: columns[round % columns.len()],
+            example: examples[round % examples.len()],
             records: records[round % records.len()],
             template: template[round % template.len()] || only[round % only.len()],
             template_only: only[round % only.len()],
         };
         println!(
-            "records={} columns={}",
-            execution.records, execution.columns
+            "example={} records={} columns={}",
+            execution.example, execution.records, execution.columns
         );
         if execution.verify36 == Verification::Stream
             && (!execution.lookup || !execution.tiled_head || serial_six[round % serial_six.len()])
@@ -1438,6 +1442,121 @@ fn column_draft(ids: &[u64], prompt: usize, index: Option<&PromptIndex>) -> Opti
     result
 }
 
+// Encode a unique (source start, row width, output separator width).
+#[cfg(any(not(qrox_blood), test))]
+fn rust_example(ids: &[u64]) -> usize {
+    let n = ids.len();
+    let mut found = 0;
+    for glue in 1..=16 {
+        for w in 4..=32 {
+            if w + glue + 2 > n {
+                break;
+            }
+            let a = n - glue - w;
+            if ids[a - 2..a] != ids[n - 2..] {
+                continue;
+            }
+            for i in n.saturating_sub(8192).max(1)..a.saturating_sub(2 * w + 1) {
+                let sep = ids[i - 1];
+                if sep != ids[n - glue]
+                    && ids[i + w] == sep
+                    && ids[i + 2 * w + 1] == sep
+                    && ids[i..i + w] == ids[a..a + w]
+                    && !ids[i..i + w].contains(&sep)
+                    && !ids[i + w + 1..i + 2 * w + 1].contains(&sep)
+                {
+                    if found != 0 {
+                        return 0;
+                    }
+                    found = (i * 64 + w) * 32 + glue;
+                }
+            }
+        }
+    }
+    found
+}
+
+#[cfg(qrox_blood)]
+fn example(ids: &[u64]) -> usize {
+    unsafe extern "C" {
+        fn qrox_example(ids: *const u64, len: usize) -> u64;
+        fn blood_last_trap_code() -> i32;
+    }
+    // SAFETY: Blood borrows the immutable slice for this call only.
+    unsafe {
+        let code = qrox_example(ids.as_ptr(), ids.len());
+        assert_eq!(blood_last_trap_code(), 0, "Blood example trap");
+        code as usize
+    }
+}
+#[cfg(not(qrox_blood))]
+use rust_example as example;
+
+fn example_plan(ids: &[u64]) -> Option<Vec<u64>> {
+    let code = example(ids);
+    if code == 0 {
+        return None;
+    }
+    let (i, w, g) = (code / 2048, code / 32 % 64, code % 32);
+    let sep = ids[i - 1];
+    let mut out = Vec::new();
+    for row in ids[i + w + 1..ids.len() - g - w].chunks_exact(w + 1) {
+        if row[w] != sep || row[..w].contains(&sep) {
+            break;
+        }
+        if !out.is_empty() {
+            out.extend_from_slice(&ids[ids.len() - g..]);
+        }
+        out.extend_from_slice(&row[..w]);
+    }
+    Some(out)
+}
+
+fn example_next(plan: &[u64], generated: &[u64]) -> Option<[u64; 5]> {
+    plan.strip_prefix(generated)?.get(..5)?.try_into().ok()
+}
+
+#[test]
+fn replay_example() {
+    for case in [
+        "parcel",
+        "parcel6",
+        "lookup-cycle",
+        "lookup-copy",
+        "lookup-format",
+    ] {
+        let read = |dir: &str| {
+            std::fs::read_to_string(format!("profiles/m1-qwen4/{dir}{case}.ids"))
+                .unwrap()
+                .lines()
+                .map(|s| {
+                    s.split_whitespace()
+                        .map(|t| t.parse::<u64>().unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let inputs = read("");
+        let outputs = read("replay/");
+        assert_eq!(inputs.len(), outputs.len());
+        for (ids, y) in inputs.iter().zip(outputs) {
+            for n in 0..=ids.len() {
+                assert_eq!(example(&ids[..n]), rust_example(&ids[..n]));
+            }
+            if case.starts_with("parcel") {
+                let plan = example_plan(ids).unwrap();
+                assert!(plan.starts_with(&y));
+                assert_eq!(example_next(&plan, &[u64::MAX]), None);
+                for j in 0..=y.len() - 5 {
+                    assert_eq!(example_next(&plan, &y[..j]).unwrap(), y[j..j + 5]);
+                }
+            } else {
+                assert!(example_plan(ids).is_none(), "{case}");
+            }
+        }
+    }
+}
+
 // Match the longest recent suffix. Overlap allows short periodic continuations.
 fn draft(ids: &[u64]) -> Option<[u64; 5]> {
     let size = ids.len();
@@ -1950,6 +2069,8 @@ impl Model {
         let indices: [_; N] = std::array::from_fn(|i| {
             (execution.records || execution.columns).then(|| PromptIndex::new(&ids[i]))
         });
+        let examples: [_; N] =
+            std::array::from_fn(|i| execution.example.then(|| example_plan(&ids[i])).flatten());
         let plans: [_; N] = std::array::from_fn(|i| {
             execution
                 .fields
@@ -2075,6 +2196,11 @@ impl Model {
                 if pos >= resume && remaining >= 6 {
                     let candidate = |row: &[u64], i: usize| {
                         let input = &ids[i];
+                        if let Some(p) = &examples[i] {
+                            if let Some(next) = example_next(p, &row[input.len()..]) {
+                                return Some(next);
+                            }
+                        }
                         let plan = &plans[i];
                         let index = &indices[i];
                         plan.as_ref()
@@ -2869,4 +2995,46 @@ fn adaptive_chain_stops_at_complete_tiles() {
             assert_eq!(tokens, (1..width as u64).collect::<Vec<_>>());
         }
     }
+}
+
+#[cfg(qrox_blood)]
+#[test]
+#[ignore = "microbenchmark for the optional Blood matcher"]
+fn profile_example() {
+    use std::hint::black_box;
+    let mut ids: Vec<u64> = include_str!("../../../profiles/m1-qwen4/parcel.ids")
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    for len in [ids.len(), 956, 4127] {
+        ids.splice(..0, 100000..100000 + (len - ids.len()) as u64);
+        let expected = rust_example(&ids);
+        assert_ne!(expected, 0);
+        assert_eq!(example(&ids), expected);
+        for blood in [false, true, true, false] {
+            let f = if blood { example } else { rust_example };
+            let now = std::time::Instant::now();
+            for _ in 0..10000 {
+                black_box(f(black_box(&ids)));
+            }
+            eprintln!(
+                "tokens={len} blood={blood} ns={}",
+                now.elapsed().as_nanos() / 10000
+            );
+        }
+    }
+}
+
+#[test]
+fn example_requires_unique_source_and_matching_wrapper() {
+    let table = [90, 1, 2, 3, 4, 90, 5, 6, 7, 8, 90, 6, 7, 8, 9, 90];
+    let mut prompt = table.to_vec();
+    prompt.extend([50, 51, 1, 2, 3, 4, 52, 50, 51]);
+    assert_eq!(
+        example_plan(&prompt).unwrap(),
+        [5, 6, 7, 8, 52, 50, 51, 6, 7, 8, 9]
+    );
+    assert_eq!(example_plan(&[table.as_slice(), &prompt].concat()), None);
+    *prompt.last_mut().unwrap() = 53;
+    assert_eq!(example_plan(&prompt), None);
 }

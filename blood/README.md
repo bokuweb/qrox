@@ -153,3 +153,5 @@ M1 Pro の `blood bench -k qsa_values --samples 21` で、ヘッド別の中央�
 ## GDN の状態復元
 
 `recover.blood` は棄却後の復元で使う128行×128列の状態を1ヘッドずつ更新する。入力は Rust で計算済みのキー、値、減衰係数と更新係数。Rust と同じ16レーンの積和と加算順序を4本の SIMD ベクトルで実装した。Blood を有効にしてビルドし、さらに実行時に `QROX_BLOOD_RECOVER=1` を指定する。[検証と測定](../profiles/m1-qwen4/blood-recovery.md)
+
+`lookup.blood` の `qrox_example` は入力末尾の記入例と入力行を照合する。候補が一意のとき、行の開始位置、行幅、出力区切りの長さを返す。[実行手順と検証結果](../profiles/m1-qwen4/blood-example.md)。

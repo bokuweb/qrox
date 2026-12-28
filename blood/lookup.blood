@@ -250,3 +250,44 @@ test "cache branches never rejoin after a mismatch" {
     assert prefix_len(a, c) == 2
     assert prefix_len(c, a) == 2
 }
+
+// A completed example ends the prompt. Its wrapper must repeat after
+// the value, while the input table uses a different separator.
+@export("qrox_example")
+pub fn example(ids: [u64]) -> u64 {
+    let n = ids.len()
+    let found: u64 = 0
+    let glue: u64 = 1
+    while glue <= 16 && glue + 6 < n {
+        let w: u64 = 4
+        while w <= 32 && w + glue + 2 <= n {
+            let a = n - glue - w
+            if ids[a-1] == ids[n-1] && ids[a-2] == ids[n-2] {
+                let i: u64 = 1
+                if n > 8192 { i = n - 8192 }
+                while i + 2*w + 1 < a {
+                    let sep = ids[i-1]
+                    if ids[i] == ids[a] && sep != ids[n-glue] && ids[i+w] == sep && ids[i+2*w+1] == sep {
+                        let k: u64 = 0
+                        while k < w && ids[i+k] == ids[a+k] && ids[i+k] != sep && ids[i+w+1+k] != sep {
+                            k = k + 1
+                        }
+                        if k == w {
+                            if found != 0 { return 0 }
+                            found = (i*64+w)*32+glue
+                        }
+                    }
+                    i = i + 1
+                }
+            }
+            w = w + 1
+        }
+        glue = glue + 1
+    }
+    found
+}
+
+test "infer a changed record separator from a wrapped example" {
+    let ids: [u64; 20] = [0,1,2,3,4,0,5,6,7,8,0,9,10,1,2,3,4,11,9,10]
+    assert example(ids) == (64+4)*32+3
+}
