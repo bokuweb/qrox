@@ -1,0 +1,128 @@
+namespace qrox_gdn
+
+// SoA, prepacked Q8_0 blocks. Scales have already been expanded from f16.
+priv fn dot(w: simd<i8, 32>, x: simd<i8, 32>) -> i32 {
+    let acc = std.simd.i32x8.splat(0)
+    std.simd.i32x8.reduce_add(std.simd.i8x32.sdot(acc, w, x))
+}
+
+// 2048 columns, activation blocks interleaved across six sequences.
+pub fn project6(w: [simd<i8, 32>], ws: [f32], x: [simd<i8, 32>], xs: [f32]) -> [f32; 6] {
+    let y: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..64 {
+        let block = w[i]
+        let scale = ws[i]
+        for j in 0..6 {
+            let p = i * 6 + j
+            y[j] = y[j] + dot(block, x[p]).to_f32() * (scale * xs[p])
+        }
+    }
+    y
+}
+
+priv fn blocks(count: u64, seed: u64) -> Vec<simd<i8, 32>> {
+    let v: Vec<simd<i8, 32>> = Vec.with_capacity(count)
+    let n = seed
+    for _ in 0..count {
+        let row = std.simd.i8x32.to_array(std.simd.i8x32.splat(0))
+        for j in 0..32 {
+            n = (n * 48271) % 2147483647
+            row[j] = ((n % 256).to_i32() - 128).to_i8()
+        }
+        v.push(std.simd.i8x32.from_array(row))
+    }
+    v
+}
+
+priv fn scales(count: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        v.push(((i % 7) + 1).to_f32() / 1024.0)
+    }
+    v
+}
+
+test "six signed projections match scalar, including -128" {
+    let w = blocks(64, 13)
+    let x = blocks(384, 37)
+    let ws = scales(64)
+    let xs = scales(384)
+    let y = project6(w, ws, x, xs)
+    let reference = separate(w, ws, transpose(x), transpose_scales(xs))
+    for j in 0..6 {
+        let sum: f32 = 0.0
+        for i in 0..64 {
+            let p = i * 6 + j
+            let a = std.simd.i8x32.to_array(w[i])
+            let b = std.simd.i8x32.to_array(x[p])
+            let d: i32 = 0
+            for lane in 0..32 {
+                d = d + a[lane].to_i32() * b[lane].to_i32()
+            }
+            assert d == dot(w[i], x[p])
+            sum = sum + d.to_f32() * (ws[i] * xs[p])
+        }
+        assert sum == y[j]
+        assert sum == reference[j]
+    }
+}
+
+pub fn bench_project6(mut b: std.perf.Bencher) -> u64 {
+    let w = blocks(64, 13)
+    let x = blocks(384, 37)
+    let ws = scales(64)
+    let xs = scales(384)
+    while b.step() {
+        let y = project6(w, ws, x, xs)
+        for j in 0..6 {
+            let _ = std.f32.black_box(y[j])
+        }
+    }
+    1
+}
+
+// Compact per-sequence layout for the individual SIMD baseline.
+priv fn transpose(x: [simd<i8, 32>]) -> Vec<simd<i8, 32>> {
+    let v: Vec<simd<i8, 32>> = Vec.with_capacity(384)
+    for j in 0..6 {
+        for i in 0..64 {
+            v.push(x[i * 6 + j])
+        }
+    }
+    v
+}
+
+priv fn transpose_scales(x: [f32]) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(384)
+    for j in 0..6 {
+        for i in 0..64 {
+            v.push(x[i * 6 + j])
+        }
+    }
+    v
+}
+
+priv fn separate(w: [simd<i8, 32>], ws: [f32], x: [simd<i8, 32>], xs: [f32]) -> [f32; 6] {
+    let y: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for j in 0..6 {
+        for i in 0..64 {
+            let p = j * 64 + i
+            y[j] = y[j] + dot(w[i], x[p]).to_f32() * (ws[i] * xs[p])
+        }
+    }
+    y
+}
+
+pub fn bench_separate(mut b: std.perf.Bencher) -> u64 {
+    let w = blocks(64, 13)
+    let x = transpose(blocks(384, 37))
+    let ws = scales(64)
+    let xs = transpose_scales(scales(384))
+    while b.step() {
+        let y = separate(w, ws, x, xs)
+        for j in 0..6 {
+            let _ = std.f32.black_box(y[j])
+        }
+    }
+    1
+}

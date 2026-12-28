@@ -6,6 +6,10 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 ## 実装
 
+[Blood での SIMD 試作と測定結果](blood/README.md) は GDN の状態更新と Q8 の6系列投影を単独で検証できる。
+
+[再帰型30層での6系列の比較](profiles/m1-qwen4/rust-linear6.md) は Rust 単体で `--linear6 all` を使い、残差の混合から FFN までを層ごとに計測する。
+
 [Rust 版の実測と再現手順](profiles/m1-qwen4/rust-q8.md) を参照。Rust 単体の CLI は GGUF から Q8_0 行列、指定した Q6_K Expert、または指定層のルーターと選択された8 Expertを読み、合成入力で計測する。サーバーでは `QROX_RUST_Q8=1` で連続配置の Q8_0 単列演算を Rust に切り替えられる。初回実行ログは `QROX_RUST_Q8 active`。[Rust Expert のプロファイル](profiles/m1-qwen4/rust-expert.md) に単体実行とサーバーの実測を記録した。サーバーで通常配置の Q5_K と Q6_K を試すには `QROX_RUST_EXPERT=56`、Q4_K と IQ4_XS も含めるには `1` を指定する。
 
 `target/release/qrox "$SHARD" --ffn all` で全40層の共有 Expert を含む FFN を層別に計測できる。[Rust 版 FFN の検証と IQ4_XS の実測](profiles/m1-qwen4/rust-ffn.md) を参照。

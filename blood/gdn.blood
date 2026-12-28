@@ -1,0 +1,97 @@
+namespace qrox_gdn
+
+// One 128-element Gated Delta Net state row. q is pre-scaled by 1/sqrt(128).
+pub fn update(mut s: [simd<f32, 4>], q: [simd<f32, 4>], k: [simd<f32, 4>], decay: f32, beta: f32, value: f32) -> f32 {
+    let pred = std.simd.f32x4.splat(0.0)
+    let d = std.simd.f32x4.splat(decay)
+    for i in 0..32 {
+        s[i] = std.simd.f32x4.mul(s[i], d)
+        pred = std.simd.f32x4.add(pred, std.simd.f32x4.mul(s[i], k[i]))
+    }
+    let delta = std.simd.f32x4.splat((value - std.simd.f32x4.reduce_add(pred)) * beta)
+    let out = std.simd.f32x4.splat(0.0)
+    for i in 0..32 {
+        s[i] = std.simd.f32x4.add(s[i], std.simd.f32x4.mul(k[i], delta))
+        out = std.simd.f32x4.add(out, std.simd.f32x4.mul(s[i], q[i]))
+    }
+    std.simd.f32x4.reduce_add(out)
+}
+
+priv fn scalar(mut s: [f32], q: [f32], k: [f32], decay: f32, beta: f32, value: f32) -> f32 {
+    let pred: f32 = 0.0
+    for i in 0..128 {
+        s[i] = s[i] * decay
+        pred = pred + s[i] * k[i]
+    }
+    let delta = (value - pred) * beta
+    let out: f32 = 0.0
+    for i in 0..128 {
+        s[i] = s[i] + k[i] * delta
+        out = out + s[i] * q[i]
+    }
+    out
+}
+
+priv fn sample(seed: f32) -> Vec<f32> {
+    let x = seed
+    let v: Vec<f32> = Vec.with_capacity(128)
+    for _ in 0..128 {
+        x = 0.09 - std.f32.abs(x) * 1.94
+        v.push(x)
+    }
+    v
+}
+
+priv fn pack(x: [f32]) -> Vec<simd<f32, 4>> {
+    let v: Vec<simd<f32, 4>> = Vec.with_capacity(32)
+    for i in 0..32 {
+        let j = i * 4
+        v.push(std.simd.f32x4.from_array([x[j], x[j+1], x[j+2], x[j+3]]))
+    }
+    v
+}
+
+test "state and readout over repeated updates" {
+    let s = sample(0.01)
+    let q = sample(-0.03)
+    let k = sample(0.08)
+    let a = pack(s)
+    let b = pack(q)
+    let c = pack(k)
+    for t in 0..128 {
+        let y = update(mut a, b, c, 0.99, 0.4, q[t])
+        let z = scalar(mut s, q, k, 0.99, 0.4, q[t])
+        assert std.f32.abs(y-z) < 0.000001
+        for i in 0..32 {
+            let lanes = std.simd.f32x4.to_array(a[i])
+            for j in 0..4 {
+                assert std.f32.abs(lanes[j]-s[i*4+j]) < 0.000001
+            }
+        }
+    }
+}
+
+pub fn bench_scalar(mut b: std.perf.Bencher) -> u64 {
+    let s = sample(0.01)
+    let q = sample(-0.03)
+    let k = sample(0.08)
+    while b.step() {
+        for i in 0..128 {
+            let _ = std.f32.black_box(scalar(mut s, q, k, 0.99, 0.4, q[i]))
+        }
+    }
+    128
+}
+
+pub fn bench_simd(mut b: std.perf.Bencher) -> u64 {
+    let s = pack(sample(0.01))
+    let values = sample(-0.03)
+    let q = pack(values)
+    let k = pack(sample(0.08))
+    while b.step() {
+        for i in 0..128 {
+            let _ = std.f32.black_box(update(mut s, q, k, 0.99, 0.4, values[i]))
+        }
+    }
+    128
+}
