@@ -2687,6 +2687,121 @@ fn check_compact(w: Vec<f32>) {
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
+#[ignore = "requires UD-Q4_K_M first shard"]
+fn profile_expert_reads() {
+    use rayon::prelude::*;
+    use std::time::Instant;
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.broadcast(|_| {
+        SHARE_Q45.set(true);
+        SHARE_IQ4.set(true);
+    });
+    for id in [0, 3, 7, 12] {
+        let mut layer = Layer::load(&mut r, &idx, id).unwrap();
+        layer.wide_q45 = true;
+        for (batch, data) in [
+            (
+                1,
+                include_bytes!("../../../profiles/m1-qwen4/single.routes").as_slice(),
+            ),
+            (
+                6,
+                include_bytes!("../../../profiles/m1-qwen4/six.routes").as_slice(),
+            ),
+        ] {
+            let width = batch * 8;
+            let mut stats: [Vec<u128>; 4] = Default::default();
+            for round in 0..52 {
+                let start = round * (data.len() / width) / 52 * width;
+                let route = &data[start..start + width];
+                let top: Vec<[(usize, f32); 8]> = route
+                    .chunks_exact(8)
+                    .map(|ids| std::array::from_fn(|j| (ids[j] as usize, (8 - j) as f32 / 36.)))
+                    .collect();
+                let inputs: Vec<[Input; 8]> = (0..batch)
+                    .map(|i| {
+                        std::array::from_fn(|j| {
+                            quant(&quant_fixture((48 * round + 8 * i + j + 1) as u32))
+                        })
+                    })
+                    .collect();
+                let mut ids = route.to_vec();
+                ids.sort_unstable();
+                ids.dedup();
+                let matrices: Vec<_> = ids
+                    .iter()
+                    .flat_map(|&i| &layer.experts[i as usize])
+                    .collect();
+                let run = || {
+                    pool.install(|| {
+                        if batch == 1 {
+                            layer.expert_jobs::<8>(&top, &inputs)
+                        } else {
+                            layer.expert_jobs::<48>(&top, &inputs)
+                        }
+                    })
+                };
+                // Separate scan for reference, not a decomposition of kernel time.
+                let scan = || {
+                    pool.install(|| {
+                        matrices
+                            .par_iter()
+                            .map(|m| m.1.chunks(64).map(|line| line[0] as u64).sum::<u64>())
+                            .sum::<u64>()
+                    })
+                };
+                let mut times = [0; 4];
+                times[0] = matrices.iter().map(|m| m.1.len() as u128).sum();
+                let mut expected = None;
+                for step in 0..3 {
+                    let mode = (round + step) % 3;
+                    let t = Instant::now();
+                    if mode == 0 {
+                        std::hint::black_box(scan());
+                        times[1] = t.elapsed().as_micros();
+                    } else {
+                        let out = run();
+                        times[2 + usize::from(expected.is_some())] = t.elapsed().as_micros();
+                        let bits: Vec<_> = out
+                            .as_flattened()
+                            .iter()
+                            .map(|x| {
+                                assert!(x.is_finite());
+                                x.to_bits()
+                            })
+                            .collect();
+                        if let Some(reference) = &expected {
+                            assert_eq!(reference, &bits);
+                        } else {
+                            expected = Some(bits);
+                        }
+                    }
+                }
+                if round >= 4 {
+                    for (v, t) in stats.iter_mut().zip(times) {
+                        v.push(t);
+                    }
+                }
+            }
+            let [bytes, scan, first, repeat] = stats.map(|mut v| {
+                v.sort_unstable();
+                v[v.len() / 2]
+            });
+            eprintln!("reads layer={id} batch={batch} bytes={bytes} scan_us={scan} first_us={first} repeat_us={repeat}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
 #[ignore = "requires UD-Q4_K_M first shard and recorded six routes"]
 fn profile_six_queue() {
     use std::time::Instant;
