@@ -58,15 +58,9 @@ fn dot(b: &[u8; 136], x: &Input) -> i32 {
     target_feature = "avx512vnni",
     target_feature = "avx512bw"
 ))]
-use vnni_dispatch as dot;
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512vnni",
-    target_feature = "avx512bw"
-))]
 #[inline(always)]
-fn vnni_dispatch(b: &[u8; 136], x: &Input) -> i32 {
-    vnni::<false>(b, x)
+fn dot(b: &[u8; 136], x: &Input) -> i32 {
+    vnni::<true>(b, x)
 }
 #[cfg(all(
     target_arch = "x86_64",
@@ -77,8 +71,8 @@ fn vnni_dispatch(b: &[u8; 136], x: &Input) -> i32 {
 fn vnni<const VECTOR: bool>(b: &[u8; 136], x: &Input) -> i32 {
     use core::arch::x86_64::*;
     unsafe {
-        // VNNI multiplies unsigned bytes by signed bytes. Remove the LUT offset
-        // in i32 lanes, before applying the signed per-group scales.
+        // VNNI multiplies unsigned bytes by signed bytes. Correct the LUT offset
+        // with Q8_K sums once per block or per lane in the reference path.
         let bias = _mm512_set1_epi8(-128);
         let lut = _mm512_xor_si512(
             _mm512_broadcast_i32x4(_mm_loadu_si128(LUT.as_ptr().cast())),
@@ -186,7 +180,7 @@ fn signed_extremes() {
             target_feature = "avx512vnni",
             target_feature = "avx512bw"
         ))]
-        assert_eq!(vnni::<true>(&b, &x), scalar(&b, &x));
+        assert_eq!(vnni::<false>(&b, &x), scalar(&b, &x));
     }
     assert!(!matvec(&[0; 135], &[Input::new(0., [0; 256])], &mut [0.]));
 }
