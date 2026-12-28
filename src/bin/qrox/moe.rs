@@ -456,6 +456,7 @@ thread_local! {
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARED_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static SIX_FINISH: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static SIX_BALANCE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -832,6 +833,7 @@ fn group_run(
     inputs: &[[Input; 8]],
     out: &mut [[f32; 2048]],
     wide: bool,
+    finish: bool,
 ) {
     if jobs.len() == 1 {
         run(&inputs[jobs[0].1 / 8], std::slice::from_ref(weights), out);
@@ -854,7 +856,7 @@ fn group_run(
     }
     let a = &mut a[..q.len()];
     let b = &mut b[..q.len()];
-    let halves = GROUP_HALVES.get() && jobs.len() <= 6;
+    let halves = finish || (GROUP_HALVES.get() && jobs.len() <= 6);
     // Expose up to a stealing worker without splitting any quantization block.
     let threshold = HOT_ROWS.get();
     let hot = threshold != 0 && jobs.len() >= threshold;
@@ -1051,20 +1053,22 @@ fn dispatch_groups(
     groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
     let threshold = GROUP_QUARTERS.get();
     let split_single = inputs.len() == 6 && SIX_SPLIT.get();
-    let apply = |(g, dst): ExpertGroup<'_>| {
+    let apply_job = |(g, dst): ExpertGroup<'_>, finish: bool| {
         let weights = &experts[g[0].0];
         // A singleton has no other activations to share weights with.
         // Let idle workers steal disjoint rows, retaining whole Q8 blocks.
-        if split_single && g.len() == 1 {
+        if (split_single || finish) && g.len() == 1 {
             split_expert(&inputs[g[0].1 / 8], weights, &mut dst[0]);
         } else if inputs.len() == 6 && threshold != 0 && g.len() >= threshold {
             let q: Vec<_> = g.iter().map(|&(_, slot)| inputs[slot / 8]).collect();
             quarter_group(weights, &q, dst, wide);
         } else {
-            group_run(weights, g, inputs, dst, wide)
+            group_run(weights, g, inputs, dst, wide, finish)
         }
     };
-    if inputs.len() == 6 && SIX_BALANCE.get() && !SIX_QUEUE.get() {
+    let apply = |job| apply_job(job, false);
+    let finish = SIX_FINISH.get();
+    if inputs.len() == 6 && (SIX_BALANCE.get() || finish != 0) && !SIX_QUEUE.get() {
         // Each index has exactly one consumer. The per-job mutex transfers
         // ownership of the output slice without a shared dequeue lock.
         use std::sync::{
@@ -1076,14 +1080,22 @@ fn dispatch_groups(
             .into_iter()
             .map(|job| Mutex::new(Some(job)))
             .collect();
-        (0..slots.len().min(rayon::current_num_threads()))
+        let workers = rayon::current_num_threads();
+        // Once the queue is nearly empty, let idle workers steal disjoint
+        // rows within the last Experts. Keep earlier jobs entirely local.
+        let tail = if finish == 0 {
+            0
+        } else {
+            workers.div_ceil(finish)
+        };
+        (0..slots.len().min(workers))
             .into_par_iter()
             .with_max_len(1)
-            .for_each(|_| {
-                while let Some(slot) = slots.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let job = slot.lock().unwrap().take().unwrap();
-                    apply(job);
-                }
+            .for_each(|_| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(slot) = slots.get(i) else { break };
+                let job = slot.lock().unwrap().take().unwrap();
+                apply_job(job, slots.len() - i <= tail);
             });
     } else if (inputs.len() > 6 && EXPERT_QUEUE.get()) || (inputs.len() == 6 && SIX_QUEUE.get()) {
         // Pull the largest remaining job as soon as a worker is ready.
@@ -2111,7 +2123,7 @@ fn grouped_projections_match_individual_experts_full_q6() {
         .all(|(a, b)| a.to_bits() == b.to_bits()));
     for n in 4..=7 {
         let mut actual = vec![[f32::NAN; 2048]; n];
-        group_run(&weights, &jobs[..n], &inputs, &mut actual, false);
+        group_run(&weights, &jobs[..n], &inputs, &mut actual, false, false);
         assert!(
             actual
                 .as_flattened()
@@ -2691,10 +2703,11 @@ fn six_queue_preserves_mixed_expert_slots() {
         let experts =
             [(14, 210), (23, 136), (12, 144)].map(|(k, size)| fixture(k, size, (14, 210), 17).1);
         let jobs = [(0, 40), (1, 32), (1, 0), (1, 16), (2, 8), (2, 24)];
-        let run = |queue, split, balance| {
+        let run = |queue, split, balance, finish| {
             pool.broadcast(|_| {
                 SIX_QUEUE.set(queue);
                 SIX_BALANCE.set(balance);
+                SIX_FINISH.set(finish);
                 SIX_SPLIT.set(split);
                 SHARE_Q45.set(true);
                 SHARE_IQ4.set(true);
@@ -2718,15 +2731,17 @@ fn six_queue_preserves_mixed_expert_slots() {
             });
             out
         };
-        let expected = run(false, false, false);
-        for (queue, split, balance) in [
-            (true, false, false),
-            (false, true, false),
-            (true, true, false),
-            (false, false, true),
-            (false, true, true),
+        let expected = run(false, false, false, 0);
+        for (queue, split, balance, finish) in [
+            (true, false, false, 0),
+            (false, true, false, 0),
+            (true, true, false, 0),
+            (false, false, true, 0),
+            (false, true, true, 0),
+            (false, false, false, 1),
+            (false, false, true, 2),
         ] {
-            let actual = run(queue, split, balance);
+            let actual = run(queue, split, balance, finish);
             assert!(expected
                 .as_flattened()
                 .iter()
@@ -2806,7 +2821,7 @@ fn group_halves_match_full_rows() {
                 SHARE_Q45.set(true);
                 SHARE_IQ4.set(true);
             });
-            pool.install(|| group_run(&weights, &jobs[..n], &inputs, &mut expected, false));
+            pool.install(|| group_run(&weights, &jobs[..n], &inputs, &mut expected, false, false));
             let mut quarters = vec![[f32::NAN; 2048]; n];
             pool.install(|| quarter_group(&weights, &inputs[..n], &mut quarters, false));
             assert!(
@@ -2823,7 +2838,9 @@ fn group_halves_match_full_rows() {
                     GROUP_HALVES.set(halves);
                     REUSE_GROUPS.set(reuse);
                 });
-                pool.install(|| group_run(&weights, &jobs[..n], &inputs, &mut actual, false));
+                pool.install(|| {
+                    group_run(&weights, &jobs[..n], &inputs, &mut actual, false, false)
+                });
                 assert!(
                     expected
                         .as_flattened()
@@ -3230,6 +3247,7 @@ fn profile_six_queue() {
         std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
     );
     let idx = Index::scan(&mut r).unwrap();
+    let finishing = std::env::var("QROX_PROFILE_FINISH").as_deref() == Ok("1");
     let balance = std::env::var("QROX_PROFILE_SIX_BALANCE").as_deref() == Ok("1");
     let split = std::env::var("QROX_PROFILE_SIX_SPLIT").as_deref() == Ok("1");
     let quarters = std::env::var("QROX_PROFILE_QUARTERS")
@@ -3266,7 +3284,10 @@ fn profile_six_queue() {
                     SHARE_Q45.set(true);
                     SHARE_IQ4.set(true);
 
-                    if balance {
+                    if finishing {
+                        SIX_BALANCE.set(mode != 0);
+                        SIX_FINISH.set([0, 0, 2, 1][mode]);
+                    } else if balance {
                         SIX_BALANCE.set(mode == 3);
                         SIX_QUEUE.set(mode == 2);
                     } else if split {
@@ -3313,7 +3334,9 @@ fn profile_six_queue() {
             t.sort_unstable();
             (t[47] + t[48]) / 2
         });
-        let modes = if balance {
+        let modes = if finishing {
+            "base_balance_half_full"
+        } else if balance {
             "base_spread_queue_balance"
         } else if split {
             "base_split_quarters_both"
