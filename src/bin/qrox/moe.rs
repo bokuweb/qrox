@@ -452,6 +452,7 @@ thread_local! {
     pub(super) static IQ4_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static SIX_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1028,9 +1029,14 @@ fn dispatch_groups(
     }
     groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
     let threshold = GROUP_QUARTERS.get();
+    let split_single = inputs.len() == 6 && SIX_SPLIT.get();
     let apply = |(g, dst): ExpertGroup<'_>| {
         let weights = &experts[g[0].0];
-        if inputs.len() == 6 && threshold != 0 && g.len() >= threshold {
+        // A singleton has no other activations to share weights with.
+        // Let idle workers steal disjoint rows, retaining whole Q8 blocks.
+        if split_single && g.len() == 1 {
+            split_expert(&inputs[g[0].1 / 8], weights, &mut dst[0]);
+        } else if inputs.len() == 6 && threshold != 0 && g.len() >= threshold {
             let q: Vec<_> = g.iter().map(|&(_, slot)| inputs[slot / 8]).collect();
             quarter_group(weights, &q, dst, wide);
         } else {
@@ -2619,9 +2625,10 @@ fn six_queue_preserves_mixed_expert_slots() {
     let experts =
         [(14, 210), (23, 136), (12, 144)].map(|(k, size)| fixture(k, size, (14, 210), 17).1);
     let jobs = [(0, 40), (1, 32), (1, 0), (1, 16), (2, 8), (2, 24)];
-    let run = |queue| {
+    let run = |queue, split| {
         pool.broadcast(|_| {
             SIX_QUEUE.set(queue);
+            SIX_SPLIT.set(split);
             SHARE_Q45.set(true);
             SHARE_IQ4.set(true);
         });
@@ -2644,13 +2651,15 @@ fn six_queue_preserves_mixed_expert_slots() {
         });
         out
     };
-    let expected = run(false);
-    let actual = run(true);
-    assert!(expected
-        .as_flattened()
-        .iter()
-        .zip(actual.as_flattened())
-        .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+    let expected = run(false, false);
+    for (queue, split) in [(true, false), (false, true), (true, true)] {
+        let actual = run(queue, split);
+        assert!(expected
+            .as_flattened()
+            .iter()
+            .zip(actual.as_flattened())
+            .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+    }
 }
 
 #[cfg(all(test, feature = "runtime"))]
@@ -3098,6 +3107,7 @@ fn profile_six_queue() {
         std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
     );
     let idx = Index::scan(&mut r).unwrap();
+    let split = std::env::var("QROX_PROFILE_SIX_SPLIT").as_deref() == Ok("1");
     let quarters = std::env::var("QROX_PROFILE_QUARTERS")
         .ok()
         .map(|v| v.parse::<usize>().unwrap());
@@ -3127,12 +3137,15 @@ fn profile_six_queue() {
             let mut expected = None;
             for step in 0..4 {
                 let mode = (round + step) % 4;
-                layer.spread_groups = quarters.is_none() && mode == 1;
+                layer.spread_groups = !split && quarters.is_none() && mode == 1;
                 pool.broadcast(|_| {
                     SHARE_Q45.set(true);
                     SHARE_IQ4.set(true);
 
-                    if quarters.is_some() {
+                    if split {
+                        SIX_SPLIT.set(mode % 2 != 0);
+                        GROUP_QUARTERS.set(if mode >= 2 { 2 } else { 0 });
+                    } else if quarters.is_some() {
                         GROUP_QUARTERS.set([0, 0, 4, 2][mode]);
                         GROUP_HALVES.set(mode == 1);
                     } else {
@@ -3173,7 +3186,9 @@ fn profile_six_queue() {
             t.sort_unstable();
             (t[47] + t[48]) / 2
         });
-        let modes = if quarters.is_some() {
+        let modes = if split {
+            "base_split_quarters_both"
+        } else if quarters.is_some() {
             "base_halves_four_two"
         } else {
             "base_spread_queue_halves"

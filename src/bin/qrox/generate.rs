@@ -546,6 +546,7 @@ pub fn run(
     let panel_flags = flags("QROX_EXPERT_PANELS", "0")?;
     let iq8_flags = flags("QROX_IQ4_8", "0")?;
     let expert8 = flags("QROX_EXPERT8", "0")?;
+    let six_splits = flags("QROX_SIX_SPLIT", "0")?;
     let six_queues = flags("QROX_SIX_QUEUE", "0")?;
     let queues = flags("QROX_EXPERT_QUEUE", "0")?;
     let spreads = flags("QROX_EXPERT_SPREAD", "0")?;
@@ -804,6 +805,7 @@ pub fn run(
         let split = split_flags[round % split_flags.len()];
         println!("expert_split={split}");
         let wide_q45 = wide_q45_flags[round % wide_q45_flags.len()];
+        let six_split = six_splits[round % six_splits.len()];
         let six_queue = six_queues[round % six_queues.len()];
         let queue = queues[round % queues.len()];
         let spread_groups = spreads[round % spreads.len()];
@@ -985,6 +987,7 @@ pub fn run(
             crate::moe::Q45_LANES16.set(q45_lanes);
             crate::moe::IQ4_LANES16.set(iq4_lanes);
             crate::moe::ROW_CACHE.set(panels);
+            crate::moe::SIX_SPLIT.set(six_split);
             crate::moe::SIX_QUEUE.set(six_queue);
             crate::moe::EXPERT_QUEUE.set(queue);
             crate::moe::EXPERT8.set(eight);
