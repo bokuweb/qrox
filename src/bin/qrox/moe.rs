@@ -376,6 +376,7 @@ thread_local! {
     pub(super) static Q6_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_CENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static IQ4_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static IQ4_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -429,6 +430,13 @@ impl Matrix {
     }
     fn apply_rows(&self, w: &[u8], x: &[Input], y: &mut [f32]) {
         assert!(match self.0 {
+            #[cfg(feature = "runtime")]
+            23 if IQ4_PLANES.get() && IQ4_BLOCKS4.get() && x.len() == 8 =>
+                qrox::iq4::matvec_planes_reduce::<8, 1, true>(
+                    w,
+                    std::array::from_ref(x.try_into().unwrap()),
+                    [y]
+                ),
             #[cfg(feature = "runtime")]
             23 if IQ4_PLANES.get() && x.len() == 8 => qrox::iq4::matvec_planes::<8, 1>(
                 w,
@@ -2560,7 +2568,9 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         .collect();
     let pack = std::env::var_os("QROX_PROFILE_PACK").is_some();
     let iqfold = std::env::var_os("QROX_PROFILE_IQFOLD").is_some();
-    let modes = if iqfold || pack {
+    let modes = if iqfold && B > 1 {
+        3
+    } else if iqfold || pack {
         2
     } else if kind == 14 && q6::HAS_CENTERED {
         8
@@ -2598,6 +2608,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     IQ4_PLANES.set(true);
                     Q45_FOLD.set(true);
                     IQ4_FOLD.set(mode != 0);
+                    IQ4_BLOCKS4.set(mode == modes - 1);
                     return;
                 }
                 if pack {
@@ -2653,7 +2664,8 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         }
     }
     for mode in 0..modes {
-        if (mode == 3 && matches!(kind, 12 | 13))
+        if (iqfold && mode == modes - 1)
+            || (mode == 3 && matches!(kind, 12 | 13))
             || (mode == 2 && matches!(kind, 12..=14))
             || (kind == 14 && matches!(mode, 4 | 6 | 7))
         {
@@ -2731,7 +2743,7 @@ fn profile_full_ffn() {
         if std::env::var_os("QROX_PROFILE_WIDTH").is_none()
             && (pack || kind != 14 || q6::HAS_CENTERED)
         {
-            if pack || kind == 14 {
+            if pack || iqfold || kind == 14 {
                 profile_routes::<1, 8>(
                     &layer,
                     kind,
