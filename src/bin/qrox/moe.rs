@@ -137,19 +137,22 @@ fn compact_six(w: &[u16], x: [&[f32; 2048]; 6]) -> [[(usize, f32); 8]; 6] {
         // Four rows use 24 accumulators. Only request this tile when
         // the build can allocate the high YMM registers via EVEX.
         if cfg!(target_feature = "avx512vl") {
-            return compact_rows::<4>(w, x);
+            return compact_rows::<4, false>(w, x);
         }
-        return compact_rows::<2>(w, x);
+        return compact_rows::<2, false>(w, x);
     }
     tile::<1, 6, _>(w, x, expand)
 }
 
 #[cfg(all(feature = "runtime", target_arch = "x86_64"))]
-fn compact_rows<const R: usize>(w: &[u16], x: [&[f32; 2048]; 6]) -> [[(usize, f32); 8]; 6] {
+fn compact_rows<const R: usize, const OLD: bool>(
+    w: &[u16],
+    x: [&[f32; 2048]; 6],
+) -> [[(usize, f32); 8]; 6] {
     use rayon::prelude::*;
     assert!(std::is_x86_feature_detected!("avx2"));
     assert_eq!(w.len(), 256 * 2048);
-    assert!(R > 0 && 256 % R == 0);
+    assert!(matches!(R, 1 | 2 | 4));
     let mut scores = [[0.; 6]; 256];
     scores
         .par_chunks_exact_mut(R)
@@ -158,14 +161,14 @@ fn compact_rows<const R: usize>(w: &[u16], x: [&[f32; 2048]; 6]) -> [[(usize, f3
         .for_each(|(out, weights)| {
             let rows: &[[u16; 2048]; R] = weights.as_chunks::<2048>().0.try_into().unwrap();
             // AVX2 is checked before parallel dispatch. Each row has 256 full vectors.
-            out.copy_from_slice(&unsafe { compact_dot6(rows, x) });
+            out.copy_from_slice(&unsafe { compact_dot6::<R, OLD>(rows, x) });
         });
     std::array::from_fn(|i| select(std::array::from_fn(|j| (j, scores[j][i]))))
 }
 
 #[cfg(all(feature = "runtime", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn compact_dot6<const R: usize>(
+unsafe fn compact_dot6<const R: usize, const OLD: bool>(
     rows: &[[u16; 2048]; R],
     x: [&[f32; 2048]; 6],
 ) -> [[f32; 6]; R] {
@@ -185,13 +188,37 @@ unsafe fn compact_dot6<const R: usize>(
             }
         }
     }
-    acc.map(|a| {
-        a.map(|v| {
-            let mut lanes = [0f32; 8];
-            unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), v) };
-            lanes.iter().sum()
-        })
-    })
+    let sum = |v| {
+        let mut lanes = [0f32; 8];
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), v) };
+        lanes.iter().sum()
+    };
+    #[cfg(test)]
+    if OLD {
+        return acc.map(|a| a.map(sum));
+    }
+    // Nested array::map made LLVM store every accumulator to the stack
+    // on every iteration of the four-row loop on znver4. Name each sum.
+    let reduce = |a: [__m256; 6]| {
+        [
+            sum(a[0]),
+            sum(a[1]),
+            sum(a[2]),
+            sum(a[3]),
+            sum(a[4]),
+            sum(a[5]),
+        ]
+    };
+    let mut out = [[0.; 6]; R];
+    out[0] = reduce(acc[0]);
+    if R >= 2 {
+        out[1] = reduce(acc[1]);
+    }
+    if R == 4 {
+        out[2] = reduce(acc[2]);
+        out[3] = reduce(acc[3]);
+    }
+    out
 }
 
 #[cfg(feature = "runtime")]
@@ -1330,7 +1357,7 @@ fn profile_router_tiles() {
         pool.install(|| {
             for n in [1, 6] {
                 let modes = if n == 6 && cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
-                    7
+                    8
                 } else {
                     4
                 };
@@ -1362,11 +1389,13 @@ fn profile_router_tiles() {
                                     1 => route_rows(w, x),
                                     3 => tile::<1, 6, _>(c, x, expand),
                                     #[cfg(target_arch = "x86_64")]
-                                    4 => compact_rows::<1>(c, x),
+                                    4 => compact_rows::<1,false>(c, x),
                                     #[cfg(target_arch = "x86_64")]
-                                    5 => compact_rows::<2>(c, x),
+                                    5 => compact_rows::<2,false>(c, x),
                                     #[cfg(target_arch = "x86_64")]
-                                    6 => compact_rows::<4>(c, x),
+                                    6 => compact_rows::<4,false>(c, x),
+                                    #[cfg(target_arch = "x86_64")]
+                                    7 => compact_rows::<4,true>(c,x),
                                     _ => route_tile::<1, 6>(w, x),
                                 });
                             }
@@ -1380,7 +1409,7 @@ fn profile_router_tiles() {
                     v.sort_unstable();
                     v[4]
                 }).collect::<Vec<_>>();
-                println!("router_threads={workers} inputs={n} us_default_rows_tile_bf16_optional_avx2x1x2x4={us:?}");
+                println!("router_threads={workers} inputs={n} us_default_rows_tile_bf16_optional_avx2x1x2x4_old4={us:?}");
             }
         });
     }
@@ -1765,7 +1794,7 @@ fn check_compact(w: Vec<f32>) {
         // Check all 1,536 logits, including rows outside the top eight.
         let rows = c.as_chunks::<2048>().0;
         for (j, block) in rows.as_chunks::<4>().0.iter().enumerate() {
-            let scores = unsafe { compact_dot6(block, inputs.each_ref()) };
+            let scores = unsafe { compact_dot6::<4, false>(block, inputs.each_ref()) };
             for (r, row) in scores.iter().enumerate() {
                 for (i, score) in row.iter().enumerate() {
                     let reference =
@@ -1774,9 +1803,10 @@ fn check_compact(w: Vec<f32>) {
                 }
             }
         }
-        assert_eq!(compact_rows::<4>(c, inputs.each_ref()), expected);
-        assert_eq!(compact_rows::<2>(c, inputs.each_ref()), expected);
-        assert_eq!(compact_rows::<1>(c, inputs.each_ref()), expected);
+        assert_eq!(compact_rows::<4, true>(c, inputs.each_ref()), expected);
+        assert_eq!(compact_rows::<4, false>(c, inputs.each_ref()), expected);
+        assert_eq!(compact_rows::<2, false>(c, inputs.each_ref()), expected);
+        assert_eq!(compact_rows::<1, false>(c, inputs.each_ref()), expected);
     }
     assert!(!r.compact(false));
     let Router::Full(full) = r else { panic!() };
