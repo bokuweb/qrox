@@ -50,3 +50,30 @@ cargo test --release --locked --bin qrox -- linear::profile_hc16 --exact --ignor
 cargo build --release --locked
 QROX_THREADS=4,4 QROX_HC16=0,1 QROX_PREDICT=906 target/release/qrox "$QROX_FIRST_SHARD" --generate prompt.ids
 ```
+
+## 6位置の残差混合
+
+`QROX_HC_PANEL6=1` は AVX-512 VNNI ビルドで6位置分を一緒に処理する実験。6並列生成のほか、単独リクエストの入力処理や一括検証でも6位置の混合処理が対象になる。既定は無効。単独生成用の `QROX_HC16` とは独立に指定できる。各層の Attention と FFN の直前に使う計80組の重みを再配置するため、追加メモリは計算上340 MiB。両設定を併用すると再配置済みの重みを共有し、出力層を含め344.25 MiB。
+
+- 下向き射影では入力8192要素を32要素単位で量子化し、16ブロックずつ処理する。出力8行と入力3位置をまとめ、4行の注入係数だけ既存の計算を使う。
+- 上向き射影では256要素を8ブロックまとめて計算し、64行ごとに sigmoid と残差の重み付き和を計算する。`QROX_FUSE_GATE6=1` が自動で有効になる。
+- `profile_hc6` は4スレッド、1回ごとに異なる入力で実行順を循環。8回の準備後に各100回計測。正規化と量子化を含む混合全体の中央値を比較し、全6位置の出力と注入係数の有限性とビット一致を確認する。事前の重み再配置は計測外。
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- linear::profile_hc6 --exact --ignored --nocapture
+QROX_THREADS=4,4,4 QROX_MIX_PARALLEL=1 QROX_FUSE_GATE6=0,1,1 QROX_HC_PANEL6=0,0,1 QROX_PREDICT=906 target/release/qrox "$QROX_FIRST_SHARD" --generate6 prompts.ids
+```
+
+### 合成重みによる部分測定
+
+単位は µs。入力パックは従来の6位置向けQ8カーネルでの設定。新方式は常に独自に入力をパックするため、同じ処理を2回測ったことになる。
+
+| CPU | 従来の入力パック | 通常 | ゲート融合 | 16行再配置＋ゲート融合 |
+|---|---|---:|---:|---:|
+| [EPYC 7763](https://github.com/bokuweb/qrox/actions/runs/52333016293) | 有 | 5985.0 | 5814.8 | AVX-512非対応 |
+| [Xeon 8573C](https://github.com/bokuweb/qrox/actions/runs/52333261626) | 無 | 783.3 | 748.1 | 562.8 |
+| Xeon 8573C | 有 | 682.1 | 621.9 | 537.0 |
+| [EPYC 9V45](https://github.com/bokuweb/qrox/actions/runs/52333553371) | 無 | 452.7 | 399.9 | 212.0 |
+| EPYC 9V45 | 有 | 335.5 | 293.5 | 205.2 |
+
+EPYC 9V45 の入力パック有では従来のゲート融合比で1.43倍、通常比で1.64倍。全方式の出力がビット一致した。単一の重みを繰り返し使った場合で、全層を通過するときのメモリ帯域や32コアでの同期コストは含まない。単独生成の1位置処理や、実モデルでの6件の完了時間への効果は未測定。
