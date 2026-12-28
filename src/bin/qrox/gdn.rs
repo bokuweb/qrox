@@ -294,10 +294,95 @@ fn fused(row: &mut [f32; D], q: &[f32; D], k: &[f32; D], decay: f32, val: f32, b
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub static KEEP_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REG_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PAIR_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
 
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512f"
+))]
+#[inline(always)]
+fn lane_sum(v: core::arch::x86_64::__m512) -> f32 {
+    use core::arch::x86_64::*;
+    // SAFETY: AVX-512F is enabled and only register operations are used.
+    unsafe {
+        // Match reduce's 8/4/2/1 tree without extracting individual lanes.
+
+        let hi = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v)));
+        let a = _mm256_add_ps(_mm512_castps512_ps256(v), hi);
+        let b = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a));
+        let c = _mm_add_ps(b, _mm_movehl_ps(b, b));
+        _mm_cvtss_f32(_mm_add_ss(c, _mm_shuffle_ps::<0x55>(c, c)))
+    }
+}
+// Carry two rows across all six causal positions before writing state back.
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512f"
+))]
+fn keep_six(inputs: &[Input; 6], head: usize, rows: &mut [f32], y: &mut [[f32; D]; 6]) {
+    use core::arch::x86_64::*;
+    const {
+        assert!(D == 128);
+    }
+    assert_eq!(rows.len(), D * D);
+    let start = (head % 16) * D;
+    let args = inputs.each_ref().map(|x| {
+        let q: &[f32; D] = x.qkv[start..][..D].try_into().unwrap();
+        let k: &[f32; D] = x.qkv[2048 + start..][..D].try_into().unwrap();
+        let v: &[f32; D] = x.qkv[4096 + head * D..][..D].try_into().unwrap();
+        (q, k, v, x.g[head].exp(), x.beta[head])
+    });
+    // SAFETY: AVX-512F is a compile-time requirement. Each load/store is
+    // a 16-float segment of a checked 128-float row, query or key.
+    unsafe {
+        for (j, pair) in rows
+            .as_chunks_mut::<D>()
+            .0
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let mut live: [[__m512; 8]; 2] = std::array::from_fn(|r| {
+                std::array::from_fn(|i| _mm512_loadu_ps(pair[r].as_ptr().add(16 * i)))
+            });
+            for (&(q, k, v, decay, beta), dst) in args.iter().zip(y.iter_mut()) {
+                let mut pred = [_mm512_setzero_ps(); 2];
+                for i in 0..8 {
+                    let key = _mm512_loadu_ps(k.as_ptr().add(16 * i));
+                    for r in 0..2 {
+                        live[r][i] = _mm512_mul_ps(live[r][i], _mm512_set1_ps(decay));
+                        pred[r] = _mm512_fmadd_ps(live[r][i], key, pred[r]);
+                    }
+                }
+                let delta =
+                    [0, 1].map(|r| _mm512_set1_ps((v[j * 2 + r] - lane_sum(pred[r])) * beta));
+                let mut out = [_mm512_setzero_ps(); 2];
+                for i in 0..8 {
+                    let key = _mm512_loadu_ps(k.as_ptr().add(16 * i));
+                    let query = _mm512_loadu_ps(q.as_ptr().add(16 * i));
+                    for r in 0..2 {
+                        live[r][i] = _mm512_fmadd_ps(key, delta[r], live[r][i]);
+                        out[r] = _mm512_fmadd_ps(live[r][i], query, out[r]);
+                    }
+                }
+                for r in 0..2 {
+                    dst[2 * j + r] = lane_sum(out[r]) * (D as f32).sqrt().recip();
+                }
+            }
+            for r in 0..2 {
+                for i in 0..8 {
+                    _mm512_storeu_ps(pair[r].as_mut_ptr().add(16 * i), live[r][i]);
+                }
+            }
+        }
+    }
+}
 // D = 8 vectors. Keep decayed values live until delta is known, then
 // store the new state only once. reduce() fixes the FP32 summation order.
 #[cfg(all(
@@ -333,15 +418,8 @@ fn registers<const N: usize>(
                 pred[r] = _mm512_fmadd_ps(state[r][i], key, pred[r]);
             }
         }
-        // Match reduce's 8/4/2/1 tree without extracting individual lanes.
-        let sum = |v| {
-            let hi = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v)));
-            let a = _mm256_add_ps(_mm512_castps512_ps256(v), hi);
-            let b = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a));
-            let c = _mm_add_ps(b, _mm_movehl_ps(b, b));
-            _mm_cvtss_f32(_mm_add_ss(c, _mm_shuffle_ps::<0x55>(c, c)))
-        };
-        let delta: [_; N] = std::array::from_fn(|r| _mm512_set1_ps((val[r] - sum(pred[r])) * beta));
+        let delta: [_; N] =
+            std::array::from_fn(|r| _mm512_set1_ps((val[r] - lane_sum(pred[r])) * beta));
         let mut out = [_mm512_setzero_ps(); N];
         for i in 0..8 {
             let key = _mm512_loadu_ps(k.as_ptr().add(i * 16));
@@ -352,7 +430,7 @@ fn registers<const N: usize>(
                 out[r] = _mm512_fmadd_ps(v, query, out[r]);
             }
         }
-        out.map(sum)
+        out.map(lane_sum)
     }
 }
 
@@ -648,6 +726,32 @@ impl Layer {
             });
         blocks
     }
+    #[cfg(feature = "runtime")]
+    fn striped_rows(inputs: &[Input; 6], head: usize, rows: &mut [f32], y: &mut [[f32; D]; 6]) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        if KEEP_SIX.get() {
+            return keep_six(inputs, head, rows, y);
+        }
+        // Six causal updates on 8 KiB before moving to the next
+        // rows. Gate only after a full head is available for RMS.
+        const STRIPE: usize = 16;
+
+        let start = (head % 16) * D;
+        for (i, chunk) in rows.chunks_exact_mut(STRIPE * D).enumerate() {
+            let j = i * STRIPE;
+            for (inp, dst) in inputs.iter().zip(y.iter_mut()) {
+                State::update_rows::<true>(
+                    inp.qkv[start..][..D].try_into().unwrap(),
+                    inp.qkv[2048 + start..][..D].try_into().unwrap(),
+                    &inp.qkv[4096 + head * D + j..][..STRIPE],
+                    inp.g[head],
+                    inp.beta[head],
+                    chunk,
+                    &mut dst[j..][..STRIPE],
+                );
+            }
+        }
+    }
     // Keep one 64 KiB recurrent head on the same worker for six prompt positions.
     #[cfg(feature = "runtime")]
     fn temporal_heads(
@@ -669,25 +773,8 @@ impl Layer {
             .enumerate()
             .for_each(|(head, (rows, blocks))| {
                 if stripe {
-                    // Six causal updates on 8 KiB before moving to the next
-                    // rows. Gate only after a full head is available for RMS.
-                    const STRIPE: usize = 16;
                     let mut y = [[0.; D]; 6];
-                    let start = (head % 16) * D;
-                    for (i, chunk) in rows.chunks_exact_mut(STRIPE * D).enumerate() {
-                        let j = i * STRIPE;
-                        for (inp, dst) in inputs.iter().zip(&mut y) {
-                            State::update_rows::<true>(
-                                inp.qkv[start..][..D].try_into().unwrap(),
-                                inp.qkv[2048 + start..][..D].try_into().unwrap(),
-                                &inp.qkv[4096 + head * D + j..][..STRIPE],
-                                inp.g[head],
-                                inp.beta[head],
-                                chunk,
-                                &mut dst[j..][..STRIPE],
-                            );
-                        }
-                    }
+                    Self::striped_rows(inputs, head, rows, &mut y);
                     for ((inp, dst), row) in inputs.iter().zip(blocks).zip(&mut y) {
                         self.gate_head(row, &inp.z[head * D..][..D]);
                         for (block, x) in dst.iter_mut().zip(row.as_chunks::<32>().0) {
@@ -1116,15 +1203,16 @@ fn fused_convolution_and_packing_match_each_step() {
         .num_threads(3)
         .build()
         .unwrap();
-    // Two tiles exercise both the cold start and history carried over a boundary.
-    for tile in 0..2 {
+    // Three tiles exercise both the cold start and history carried over a boundary.
+    for tile in 0..3 {
         let bas = std::array::from_fn(|i| std::array::from_fn(|t| sample(tile * 6 + t)[i]));
         let rows: Vec<_> = (0..36).flat_map(|j| sample(36 * tile + j)).collect();
         let before = serial.clone();
         let projected: Vec<[f32; 6]> = rows.as_chunks::<6>().0.to_vec();
+        pool.broadcast(|_| KEEP_SIX.set(tile == 2));
         let packed = pool.install(|| {
             let inputs = layer.temporal_inputs(&mut fused.history, &bas, &projected);
-            layer.temporal_heads(&mut fused.state, &inputs, tile == 1)
+            layer.temporal_heads(&mut fused.state, &inputs, tile != 0)
         });
         for (t, blocks) in packed.iter().enumerate() {
             let inp = layer.convolve(
@@ -1515,4 +1603,102 @@ fn profile_row_workers() {
         (v[11] + v[12]) / 2
     });
     println!("gdn_workers=4 layers=30 baseline_reg_pair_us={us:?}");
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "synthetic six-position recurrence, four workers"]
+fn profile_temporal_locality() {
+    use rayon::prelude::*;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let inputs: [Input; 6] = std::array::from_fn(|t| Input {
+        qkv: (0..4)
+            .flat_map(|j| sample(4 * t + j))
+            .map(|v| v * 0.075)
+            .collect(),
+        g: std::array::from_fn(|i| -(i as f32 + 1.) * 0.005),
+        beta: std::array::from_fn(|i| (i as f32 + 1.) / 33.),
+        z: vec![],
+    });
+    let count = if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
+        4
+    } else {
+        3
+    };
+    for layers in [1, 30] {
+        let mut states = vec![vec![State::default(); layers]; count];
+        let mut outputs = vec![vec![[[0.; D]; 6]; 30 * H]; count];
+        let mut times = vec![vec![]; count];
+        for round in 0..count * 5 {
+            for i in 0..count {
+                let mode = (round + i) % count;
+                pool.broadcast(|_| KEEP_SIX.set(mode == 3));
+                let elapsed = pool.install(|| {
+                    let now = Instant::now();
+                    for (l, out) in outputs[mode].chunks_exact_mut(H).enumerate() {
+                        let state = &mut states[mode][l % layers];
+                        let tasks =
+                            |s: &mut State, dst: &mut [[[f32; D]; 6]], pos: Option<usize>| {
+                                s.0.par_chunks_mut(D * D)
+                                    .zip(dst.par_iter_mut())
+                                    .enumerate()
+                                    .for_each(|(h, (rows, y))| {
+                                        if let Some(t) = pos {
+                                            State::head::<true>(&inputs[t], h, rows, &mut y[t]);
+                                        } else if mode == 1 {
+                                            for (input, block) in inputs.iter().zip(y) {
+                                                State::head::<true>(input, h, rows, block);
+                                            }
+                                        } else {
+                                            Layer::striped_rows(&inputs, h, rows, y);
+                                        }
+                                    });
+                            };
+                        if mode == 0 {
+                            for t in 0..6 {
+                                tasks(state, out, Some(t));
+                            }
+                        } else {
+                            tasks(state, out, None);
+                        }
+                    }
+                    now.elapsed().as_micros()
+                });
+                if round >= count {
+                    times[mode].push(elapsed);
+                }
+            }
+            for out in &outputs[1..] {
+                assert!(outputs[0]
+                    .as_flattened()
+                    .as_flattened()
+                    .iter()
+                    .zip(out.as_flattened().as_flattened())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        for state in &states[1..] {
+            for (a, b) in states[0].iter().zip(state) {
+                assert!(a
+                    .0
+                    .iter()
+                    .zip(&b.0)
+                    .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+            }
+        }
+        let med: Vec<_> = times
+            .into_iter()
+            .map(|mut v| {
+                v.sort_unstable();
+                (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2
+            })
+            .collect();
+        println!(
+            "temporal_mib={} separate_head_stripe_keep_us={med:?}",
+            layers * 2
+        );
+    }
 }

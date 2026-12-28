@@ -224,6 +224,11 @@ pub fn run(
     let options = flags("QROX_GROUPED", "1")?;
     let stripe_flags = flags("QROX_GDN_STRIPE", "0")?;
     let temporal_flags = flags("QROX_GDN_TEMPORAL", "0")?;
+    let keep_flags = flags("QROX_GDN_KEEP6", "0")?;
+    if keep_flags.contains(&true) && !cfg!(all(target_arch = "x86_64", target_feature = "avx512f"))
+    {
+        return Err(invalid());
+    }
     let pairs = flags("QROX_GDN_PAIR", "0")?;
     let registers = flags("QROX_GDN_REG", "0")?;
     if registers.contains(&true) && !cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
@@ -378,7 +383,9 @@ pub fn run(
         println!("prefetch_experts={prefetch}");
         let grouped = options[round % options.len()];
         let fused = fusion[round % fusion.len()];
-        let stripe = stripe_flags[round % stripe_flags.len()];
+        let keep = keep_flags[round % keep_flags.len()];
+        println!("gdn_keep6={keep}");
+        let stripe = keep || stripe_flags[round % stripe_flags.len()];
         println!("gdn_stripe={stripe}");
         let temporal = stripe || temporal_flags[round % temporal_flags.len()];
         println!("gdn_temporal={temporal}");
@@ -522,6 +529,7 @@ pub fn run(
             crate::shared::SIMD_QUANT.set(simd);
             crate::shared::Q8_EVEN.set(even);
             crate::moe::FIXED_K.set([fixed.0, fixed.1]);
+            gdn::KEEP_SIX.set(keep);
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);
             crate::parallel::PACK_SINGLE.set(pack_single);
