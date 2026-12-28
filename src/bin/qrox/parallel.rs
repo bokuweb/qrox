@@ -300,13 +300,13 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
 
 /// Return only the winning vocabulary row per sequence. Each worker keeps
 /// a bounded tile of logits and reduces it before moving to the next tile.
-fn winners<const N: usize>(
+fn winners<const N: usize, const TILE: usize>(
     weights: &[Block],
     width: usize,
     project: impl Fn(&[Block], &mut [[f32; N]]) -> bool + Sync,
 ) -> std::io::Result<[u64; N]> {
     use std::io::ErrorKind;
-    const TILE: usize = 256;
+
     if width == 0 || weights.is_empty() || !weights.len().is_multiple_of(width) {
         return Err(ErrorKind::InvalidInput.into());
     }
@@ -354,6 +354,84 @@ fn winners<const N: usize>(
     };
     Ok(best.map(|(_, id)| id))
 }
+// Keep a vocabulary tile in private cache for all six groups of six.
+// Preserve the existing kernel and its per-column accumulation order.
+fn verify_tiles<T: Sync>(
+    w: &[Block],
+    width: usize,
+    x: &[T],
+    stride: usize,
+    kernel: fn(&[Block], &[T], &mut [[f32; 6]]) -> bool,
+) -> std::io::Result<[u64; 36]> {
+    const ROWS: usize = 64;
+    winners::<36, ROWS>(w, width, |tile, y| {
+        let mut scratch = [[0.; 6]; ROWS];
+        let tmp = &mut scratch[..y.len()];
+        for (g, group) in x.chunks_exact(stride).enumerate() {
+            if !kernel(tile, group, tmp) {
+                return false;
+            }
+            for (dst, src) in y.iter_mut().zip(tmp.iter()) {
+                dst[g * 6..g * 6 + 6].copy_from_slice(src);
+            }
+        }
+        true
+    })
+}
+
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "dotprod"),
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    )
+))]
+fn head_kernel() -> fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool {
+    let kernel = q8::packed::apply;
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    let kernel = if vnni::ZMM.get() {
+        q8::packed::apply512
+    } else {
+        kernel
+    };
+    kernel
+}
+
+pub fn verify36(w: &[Block], x: &[Block]) -> std::io::Result<[u64; 36]> {
+    if x.is_empty() || !x.len().is_multiple_of(36) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let width = x.len() / 36;
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "dotprod"),
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        )
+    ))]
+    if w.len() / width >= PACK_MIN_ROWS.get() {
+        let p: Vec<_> = x
+            .chunks_exact(6 * width)
+            .flat_map(q8::packed::pack)
+            .collect();
+        let kernel = head_kernel();
+        return verify_tiles(w, width, &p, width, kernel);
+    }
+    verify_tiles(w, width, x, width * 6, q8::matvec6)
+}
+
 pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64; N]> {
     if !matches!(N, 1 | 6) || x.is_empty() || !x.len().is_multiple_of(N) {
         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -361,7 +439,7 @@ pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64;
     let width = x.len() / N;
     if N == 1 {
         let kernel = single_kernel();
-        return winners(w, width, |tile, y: &mut [[f32; N]]| {
+        return winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
             kernel(tile, x, y.as_flattened_mut())
         });
     }
@@ -377,24 +455,12 @@ pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64;
     ))]
     if w.len() / width >= PACK_MIN_ROWS.get() {
         let p: Vec<_> = q8::packed::pack(x).collect();
-        let kernel = q8::packed::apply;
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512vnni",
-            target_feature = "avx512vl",
-            target_feature = "f16c",
-            target_feature = "fma"
-        ))]
-        let kernel = if vnni::ZMM.get() {
-            q8::packed::apply512
-        } else {
-            kernel
-        };
-        return winners(w, width, |tile, y: &mut [[f32; N]]| {
+        let kernel = head_kernel();
+        return winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
             kernel(tile, &p, y.as_flattened_mut().as_chunks_mut::<6>().0)
         });
     }
-    winners(w, width, |tile, y: &mut [[f32; N]]| {
+    winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
         q8::matvec6(tile, x, y.as_flattened_mut().as_chunks_mut::<6>().0)
     })
 }
@@ -519,7 +585,11 @@ fn tiled_greedy_ties_tails_and_invalid_values() {
         w[id].values[i] = 31;
     }
     w[513].values[0] = 31;
+    let all: Vec<_> = (0..36).map(|i| x[(i + i / 6) % 6]).collect();
+    let expected = std::array::from_fn(|i| ids[(i + i / 6) % 6] as u64);
+    assert!(verify36(&w, &all[..35]).is_err());
     let check = || {
+        assert_eq!(verify36(&w, &all).unwrap(), expected);
         assert_eq!(greedy::<1>(&w, &x[..1]).unwrap(), [256]);
         assert_eq!(greedy::<6>(&w, &x).unwrap(), ids.map(|i| i as u64));
     };

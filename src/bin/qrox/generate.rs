@@ -52,6 +52,7 @@ struct Execution {
     parallel_ple: bool,
     prefix: bool,
     tiled_head: bool,
+    verify36: bool,
     prune: bool,
 }
 struct Model {
@@ -171,6 +172,7 @@ pub fn run(
         .collect::<io::Result<Vec<_>>>()?;
     let serial_six = flags("QROX_SERIAL_SIX", "0")?;
     let prune_flags = flags("QROX_PRUNE_LAST", "1")?;
+    let verify36 = flags("QROX_VERIFY36", "0")?;
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
     let wide = flags("QROX_FFN30", "0")?;
     let options = flags("QROX_GROUPED", "1")?;
@@ -384,6 +386,7 @@ pub fn run(
         println!("pack_q8={packed:?}");
         let execution = Execution {
             prune: prune_flags[round % prune_flags.len()],
+            verify36: verify36[round % verify36.len()],
             tiled_head: tiled_heads[round % tiled_heads.len()],
             grouped,
             wide: wide[round % wide.len()],
@@ -398,6 +401,7 @@ pub fn run(
             reuse: grouped && reuse[round % reuse.len()],
             lookup: lookup[round % lookup.len()],
         };
+        println!("verify36={}", execution.verify36);
         println!("ffn30={}", execution.wide);
         println!("prune_last={}", execution.prune);
         println!("tiled_head={}", execution.tiled_head);
@@ -993,9 +997,27 @@ impl Model {
             let timer = Instant::now();
             if let Some((old_gdn, old_ple, old_qsa)) = snapshot {
                 let mut keep = [0; N];
+                let joint = if N == 6 && execution.verify36 && execution.tiled_head {
+                    let mut packed = Vec::with_capacity(36 * 64);
+                    for i in 0..6 {
+                        let inputs: [Residual; 6] = std::array::from_fn(|t| tile[t].0[i]);
+                        for b in &self.head.mix(&inputs) {
+                            packed.extend(
+                                b.input.as_chunks::<32>().0.iter().map(crate::shared::quant),
+                            );
+                        }
+                    }
+                    Some(crate::parallel::verify36(&self.out.blocks, &packed)?)
+                } else {
+                    None
+                };
                 for i in 0..N {
-                    let inputs = std::array::from_fn(|t| tile[t].0[i]);
-                    let verified = self.greedy::<6>(&inputs, execution.tiled_head)?;
+                    let verified = if let Some(ref ids) = joint {
+                        ids.as_chunks::<6>().0[i]
+                    } else {
+                        let inputs = std::array::from_fn(|t| tile[t].0[i]);
+                        self.greedy::<6>(&inputs, execution.tiled_head)?
+                    };
                     keep[i] = commit_draft(&mut seq[i], verified);
                     accepted += keep[i] - 1;
                 }
