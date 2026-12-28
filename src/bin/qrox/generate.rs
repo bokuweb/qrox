@@ -146,6 +146,7 @@ struct Execution {
     learned: bool,
     cold_guard: bool,
     draft_tail: bool,
+    skew: bool,
     lookup_first: bool,
     template: bool,
     template_only: bool,
@@ -533,6 +534,7 @@ pub fn run(
     let retry = flags("QROX_DRAFT_RETRY", "0")?;
     let draft36 = flags("QROX_DRAFT36", "0")?;
     let path = std::env::var_os("QROX_DFLASH");
+    let skew = flags("QROX_LOOKUP_SKEW", "0")?;
     let lookup_tail = flags("QROX_LOOKUP_TAIL", "0")?;
     let draft_tail = flags("QROX_DFLASH_TAIL", "0")?;
     let cold_guard = flags("QROX_DFLASH_BACKOFF", "1")?;
@@ -918,6 +920,7 @@ pub fn run(
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             rate_guard: !six && count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
+            skew: six && skew[round % skew.len()],
             draft_tail: if learned {
                 draft_tail[round % draft_tail.len()]
             } else {
@@ -1883,6 +1886,15 @@ fn draft_limit(remaining: usize, tail: bool) -> usize {
     }
 }
 
+fn tail_budgets<const N: usize>(left: [usize; N], extend: bool) -> [usize; N] {
+    // Only pad one lane. Extra positions must still be useful for the
+    // other five, even when all six sequences have different lengths.
+    let mut sorted = left;
+    sorted.sort_unstable();
+    let width = sorted[usize::from(extend && N == 6)].min(6);
+    left.map(|v| v.min(width))
+}
+
 fn chain(
     ids: &[u64],
     first: [u64; 5],
@@ -2523,6 +2535,17 @@ impl Model {
         if N == 1 && dense && !qsa::dense_only(ids, count.saturating_add(2)) {
             tail_available = false;
         }
+        // The fastest lane may only need one of six positions. Its extra
+        // predictions must fit both the context and the chosen QSA cache.
+        let skew = N == 6
+            && execution.skew
+            && execution.reuse
+            && tail_available
+            && ids.iter().all(|row| row.len() + count + 5 <= 32768)
+            && (!dense || qsa::dense_only(ids, count + 5));
+        if N == 6 && execution.lookup {
+            println!("lookup_skew={skew}");
+        }
         if execution.learned {
             println!("dflash_tail={tail_available}");
         } else if execution.lookup {
@@ -2670,13 +2693,12 @@ impl Model {
             let clock = (guard && pos >= prompt).then(Instant::now);
             let mut learned_batch = false;
             let mut budget = 6;
+            let mut budgets = [6; N];
             let mut width = 6;
             let mut snapshot = None;
             if execution.lookup && pos >= prompt {
-                let remaining = (0..N)
-                    .map(|i| ids[i].len() + count - seq[i].len())
-                    .min()
-                    .unwrap();
+                let left: [usize; N] = std::array::from_fn(|i| ids[i].len() + count - seq[i].len());
+                let remaining = *left.iter().min().unwrap();
                 if remaining == 0 {
                     for slot in 0..N {
                         while seq[slot].len() < ids[slot].len() + count {
@@ -2709,7 +2731,13 @@ impl Model {
                     }
                     break;
                 }
-                let limit = draft_limit(remaining, tail_available);
+                let mut limit = draft_limit(remaining, tail_available);
+                if N == 6 && remaining < 6 && tail_available {
+                    budgets = tail_budgets(left, skew);
+                    if *budgets.iter().max().unwrap() >= 4 {
+                        limit = 6;
+                    }
+                }
                 if pos >= resume && limit >= 6 {
                     let candidate = |row: &[u64], i: usize| {
                         let input = &ids[i];
@@ -2790,11 +2818,10 @@ impl Model {
                                 row.extend(guess);
                             }
                         }
-                        // Each time step already fills a six-column SIMD tile.
-                        // Keep all five guesses for commit_limit but run only
-                        // the positions that can still produce output.
+                        // A common width keeps six-column kernels intact. Only
+                        // each lane's own budget can enter the output.
                         if N == 6 {
-                            width = budget;
+                            width = *budgets.iter().max().unwrap();
                         }
                         let reuse = execution.reuse;
                         let now = Instant::now();
@@ -2976,19 +3003,27 @@ impl Model {
                             let inputs = std::array::from_fn(|t| tile[t].0[i]);
                             self.greedy::<6>(&inputs, execution.tiled_head)?
                         };
-                        let (n, matched) = commit_limit(&mut seq[i], verified, budget);
+                        let (n, matched) = commit_limit(
+                            &mut seq[i],
+                            verified,
+                            if N == 6 { budgets[i] } else { budget },
+                        );
                         keep[i] = n;
                         accepted += matched;
                     }
                 }
                 times[3] += timer.elapsed();
                 // No cache will be read again once every lane is done.
-                if (0..N).all(|i| seq[i].len() == ids[i].len() + count) {
+                let done: [bool; N] = std::array::from_fn(|i| seq[i].len() == ids[i].len() + count);
+                if done.iter().all(|&v| v) {
                     break;
                 }
                 let now = Instant::now();
                 let starts: [usize; N] = std::array::from_fn(|i| pos - width + offsets[i]);
                 for (i, old) in old_ple.into_iter().take(N).enumerate() {
+                    if done[i] {
+                        continue;
+                    }
                     if reuse {
                         states[i].commit(old, keep[i]);
                     } else if keep[i] < width {
@@ -2997,6 +3032,9 @@ impl Model {
                 }
                 for (c, pending) in qsa.iter_mut().zip(old_qsa) {
                     for (i, keys) in pending.into_iter().enumerate() {
+                        if done[i] {
+                            continue;
+                        }
                         if reuse {
                             c[i].commit(starts[i], keep[i], keys);
                         } else if keep[i] < width {
@@ -3013,6 +3051,9 @@ impl Model {
                             unreachable!()
                         };
                         for (i, before) in old.iter_mut().enumerate() {
+                            if done[i] {
+                                continue;
+                            }
                             if reuse {
                                 layer.attn.commit(&mut cache[i], before, keep[i]);
                             } else if keep[i] < width {
@@ -3027,7 +3068,7 @@ impl Model {
                 pos = pos - width + advance;
                 for i in 0..N {
                     offsets[i] += keep[i] - advance;
-                    if keep[i] == width {
+                    if done[i] || keep[i] == width {
                         continue;
                     }
                     if !execution.learned {
@@ -3993,6 +4034,26 @@ fn profile_temporal6() {
 }
 
 #[test]
+fn skew_budgets_pad_at_most_one_lane() {
+    for i in 0..6 {
+        for j in 1..6 {
+            let mut left = [9, 8, 7, 6, 5, 4];
+            left.rotate_left(i);
+            left[i] = j;
+            let common = *left.iter().min().unwrap();
+            assert_eq!(tail_budgets(left, false), [common; 6]);
+            let take = tail_budgets(left, true);
+            let width = *take.iter().max().unwrap();
+            assert!((common..=6).contains(&width));
+            assert!(take.iter().filter(|&&n| n < width).count() <= 1);
+            assert_eq!(take, left.map(|v| v.min(width)));
+        }
+    }
+    assert_eq!(tail_budgets([2, 6, 6, 6, 6, 6], true), [2, 6, 6, 6, 6, 6]);
+    assert_eq!(tail_budgets([2, 6, 6, 6, 6, 2], true), [2; 6]);
+}
+
+#[test]
 fn replay_six_plan_edits() {
     let prompts = tokens(include_str!("../../../profiles/m1-qwen4/parcel6.ids"), 6).unwrap();
     let saved = tokens(
@@ -4004,14 +4065,14 @@ fn replay_six_plan_edits() {
         .iter()
         .map(|p| example_plan(p).unwrap())
         .collect::<Vec<_>>();
-    let run = |outputs: &[Vec<u64>], early: bool| {
+    let run = |outputs: &[Vec<u64>], early: bool, tail: bool, extend: bool| {
         let mut rows = prompts.clone();
         for (row, y) in rows.iter_mut().zip(outputs) {
             row.push(y[0]);
         }
         let mut until = 0;
-        // Scalar six-lane calls, joint verifications, scalar drain calls.
-        let mut calls = [0usize; 3];
+        // Scalar six-lane calls, joint verifications, scalar drains, verified positions.
+        let mut calls = [0usize; 4];
         loop {
             let n: [usize; 6] = std::array::from_fn(|i| rows[i].len() - prompts[i].len());
             let pos = *n.iter().min().unwrap();
@@ -4024,7 +4085,9 @@ fn replay_six_plan_edits() {
                 }
                 return calls;
             }
-            let guesses = (left >= 6)
+            let budgets = tail_budgets(n.map(|x| 36 - x), extend);
+            let width = *budgets.iter().max().unwrap();
+            let guesses = (width >= if tail { 4 } else { 6 })
                 .then(|| {
                     (0..6)
                         .map(|i| {
@@ -4048,15 +4111,17 @@ fn replay_six_plan_edits() {
                 .flatten();
             if let Some(guesses) = guesses {
                 calls[1] += 1;
-                let mut advance = 6;
+
+                calls[3] += 6 * width;
+                let mut advance = width;
                 for (i, g) in guesses.into_iter().enumerate() {
                     rows[i].extend(g);
-                    advance = advance.min(commit_draft::<6>(
-                        &mut rows[i],
-                        outputs[i][n[i]..n[i] + 6].try_into().unwrap(),
-                    ));
+                    let mut verified = [0; 6];
+                    let budget = budgets[i];
+                    verified[..budget].copy_from_slice(&outputs[i][n[i]..n[i] + budget]);
+                    advance = advance.min(commit_limit(&mut rows[i], verified, budget).0);
                 }
-                if advance < 6 {
+                if advance < width {
                     until = pos + advance + 9;
                 }
             } else {
@@ -4067,21 +4132,46 @@ fn replay_six_plan_edits() {
             }
         }
     };
-    assert_eq!(run(&saved, false), run(&saved, true));
-    let mut totals = [[0usize; 3]; 2];
+    assert_eq!(
+        run(&saved, false, true, false),
+        run(&saved, true, true, true)
+    );
+    let mut totals = [[0usize; 4]; 4];
     for lane in 0..6 {
         for pos in 0..36 {
             let mut y = saved.clone();
             y[lane][pos] = if y[lane][pos] == 15 { 16 } else { 15 };
             for (i, sum) in totals.iter_mut().enumerate() {
-                for (dst, value) in sum.iter_mut().zip(run(&y, i == 1)) {
+                for (dst, value) in sum.iter_mut().zip(run(&y, i >= 1, i >= 2, i == 3)) {
                     *dst += value;
                 }
             }
         }
     }
     println!("six_replacements={totals:?}");
-    assert!(totals[1].iter().sum::<usize>() < totals[0].iter().sum::<usize>());
+    assert_eq!(totals[2], totals[3]);
+    for late in [1, 3, 5] {
+        let mut stats = [[0usize; 4]; 2];
+        for pos in 0..36 {
+            let mut y = saved.clone();
+            for row in &mut y[..late] {
+                row[pos] = if row[pos] == 15 { 16 } else { 15 };
+            }
+            for (i, sum) in stats.iter_mut().enumerate() {
+                for (dst, value) in sum.iter_mut().zip(run(&y, true, true, i == 1)) {
+                    *dst += value;
+                }
+            }
+        }
+        println!("late={late} {stats:?}");
+        if late == 5 {
+            assert!(stats[1][2] < stats[0][2]);
+            assert!(stats[1][..3].iter().sum::<usize>() < stats[0][..3].iter().sum::<usize>());
+        } else {
+            assert_eq!(stats[1], stats[0]);
+        }
+    }
+    assert!(totals[1][..3].iter().sum::<usize>() < totals[0][..3].iter().sum::<usize>());
 }
 
 #[test]
@@ -4141,5 +4231,72 @@ fn profile_wide_retry() {
                 assert!(pair[0] == pair[1], "residual mismatch");
             }
             println!("120 positions, short/retry us {times:?}");
+        });
+}
+
+#[test]
+#[ignore = "requires the first Qwen4 shard"]
+fn profile_skew() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(16 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            let mut r =
+                BufReader::new(File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap());
+            let idx = Index::scan(&mut r).unwrap();
+            let m = Linear::<gdn::Layer>::load(&mut r, &idx, 0).unwrap();
+            for late in [1, 3, 5] {
+                let mut times = [vec![], vec![]];
+                for rep in 0..10 {
+                    let tile: Vec<Position<6>> = samples()
+                        .into_iter()
+                        .cycle()
+                        .skip(rep)
+                        .take(6)
+                        .map(|x| (x.try_into().unwrap(), [[0.; 2048]; 6]))
+                        .collect();
+                    let mut pair = [tile.clone(), tile];
+                    for j in 0..2 {
+                        let i = (rep + j) % 2;
+                        let mut cache: [gdn::Cache; 6] = Default::default();
+                        for c in &mut cache {
+                            c.set_fusion(true);
+                        }
+                        let start = Instant::now();
+                        let len = if i == 0 { 2 } else { 6 };
+                        tile_block(
+                            &m,
+                            &mut cache,
+                            &mut pair[i][..len],
+                            &mut Default::default(),
+                            Schedule::Grouped { parallel_mix: true },
+                            if i == 0 { 0 } else { 36 },
+                            false,
+                            false,
+                            None,
+                        );
+                        if i == 0 {
+                            for lane in 0..late {
+                                for (x, _) in &mut pair[i][2..] {
+                                    m.step(&mut cache[lane], &mut x[lane]);
+                                }
+                            }
+                        }
+                        if rep >= 2 {
+                            times[i].push(start.elapsed().as_micros());
+                        }
+                    }
+                    for t in 0..6 {
+                        let lanes = if t < 2 { 6 } else { late };
+                        assert!(
+                            pair[0][t].0[..lanes] == pair[1][t].0[..lanes],
+                            "late={late} t={t}"
+                        );
+                    }
+                }
+                println!("late={late} drain/skew us {times:?}");
+            }
         });
 }
