@@ -87,14 +87,25 @@ pub fn run(
         Off,
         All,
         Head,
+        Auto,
+        Zmm,
     }
+    const NATIVE_VNNI: bool = cfg!(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ));
     let packing = std::env::var("QROX_PACK_Q8")
-        .unwrap_or_else(|_| "0".into())
+        .unwrap_or_else(|_| if NATIVE_VNNI { "auto" } else { "0" }.into())
         .split(',')
         .map(|s| match s {
             "0" => Ok(Packing::Off),
             "1" => Ok(Packing::All),
             "head" => Ok(Packing::Head),
+            "auto" if NATIVE_VNNI => Ok(Packing::Auto),
+            "zmm" if NATIVE_VNNI => Ok(Packing::Zmm),
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -158,6 +169,14 @@ pub fn run(
         out,
     };
     println!("load_ms={:.2}", start.elapsed().as_secs_f64() * 1e3);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    let mut prefer_zmm = None;
     let mut reference = None;
     for (round, t) in threads.into_iter().enumerate() {
         let grouped = options[round % options.len()];
@@ -194,9 +213,28 @@ pub fn run(
         let packed = packing[round % packing.len()];
         let min_rows = match packed {
             Packing::Off => usize::MAX,
-            Packing::All => 0,
+            Packing::All | Packing::Auto | Packing::Zmm => 0,
             Packing::Head => model.out.rows,
         };
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        {
+            use crate::parallel::vnni;
+            let zmm = match packed {
+                Packing::Zmm => true,
+                Packing::Auto => {
+                    *prefer_zmm.get_or_insert_with(|| vnni::prefer_zmm(&model.out.blocks))
+                }
+                _ => false,
+            };
+            pool.broadcast(|_| vnni::ZMM.set(zmm));
+            println!("q8_zmm={zmm}");
+        }
         pool.broadcast(|_| crate::parallel::PACK_MIN_ROWS.set(min_rows));
         println!("pack_q8={packed:?}");
         let execution = Execution {

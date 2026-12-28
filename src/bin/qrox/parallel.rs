@@ -32,6 +32,83 @@ pub fn matvec(w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
 thread_local! {
     pub static PACK_MIN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub mod vnni {
+    use super::*;
+    use std::time::Instant;
+    thread_local! {
+        pub static ZMM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn calibrate_and_split() {
+        let w = (0..64 * 1024)
+            .map(|i| Block {
+                scale: (0x2800 + (i % 1024) as u16).to_le_bytes(),
+                values: std::array::from_fn(|j| ((i * 31 + j * 37) % 256) as i8),
+            })
+            .collect::<Vec<_>>();
+        let zmm = prefer_zmm(&w);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        pool.broadcast(|_| {
+            PACK_MIN_ROWS.set(0);
+            ZMM.set(zmm);
+        });
+        let mut want = vec![[0.; 6]; 1024];
+        assert!(q8::matvec6(&w, &w[..384], &mut want));
+        pool.install(|| {
+            let mut got = vec![[0.; 6]; 1024];
+            assert!(matvec6(&w, &w[..384], &mut got));
+            assert_eq!(got, want);
+        });
+    }
+
+    // Use one worker and the same 2048-wide Q8 data for both paths.
+    // Packing is common. Timings and equality checks are outside decode.
+    pub fn prefer_zmm(weights: &[Block]) -> bool {
+        let start = Instant::now();
+        let w = &weights[..64 * 1024];
+        let x = q8::packed::pack(&w[..64 * 6]).collect::<Vec<_>>();
+        let mut y = [vec![[0.; 6]; 1024], vec![[0.; 6]; 1024]];
+        let mut times = [[0u128; 5]; 2];
+        for i in 0..6 {
+            for j in [i % 2, 1 - i % 2] {
+                let now = Instant::now();
+                let f = [q8::packed::apply, q8::packed::apply512][j];
+                assert!(f(std::hint::black_box(w), &x, &mut y[j]));
+                if i > 0 {
+                    times[j][i - 1] = now.elapsed().as_nanos();
+                }
+            }
+            if !y[0]
+                .iter()
+                .zip(&y[1])
+                .all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits))
+            {
+                eprintln!("ZMM result mismatch, using YMM");
+                return false;
+            }
+        }
+        let [ymm, zmm] = times.map(|mut v| {
+            v.sort_unstable();
+            v[2]
+        });
+        println!(
+            "q8_probe_ms={:.3} ymm_ns={ymm} zmm_ns={zmm}",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+        zmm * 100 < ymm * 97
+    }
+}
 pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
     #[cfg(any(
         all(target_arch = "aarch64", target_feature = "dotprod"),
@@ -45,6 +122,16 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
     ))]
     if out.len() >= PACK_MIN_ROWS.get() && x.len().is_multiple_of(6) && !x.is_empty() {
         let p: Vec<_> = q8::packed::pack(x).collect();
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if vnni::ZMM.get() {
+            return split(w, &p, out, p.len(), q8::packed::apply512);
+        }
         return split(w, &p, out, p.len(), q8::packed::apply);
     }
     split(w, x, out, x.len() / 6, q8::matvec6)
@@ -128,8 +215,21 @@ pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64;
     ))]
     if w.len() / width >= PACK_MIN_ROWS.get() {
         let p: Vec<_> = q8::packed::pack(x).collect();
+        let kernel = q8::packed::apply;
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        let kernel = if vnni::ZMM.get() {
+            q8::packed::apply512
+        } else {
+            kernel
+        };
         return winners(w, width, |tile, y: &mut [[f32; N]]| {
-            q8::packed::apply(tile, &p, y.as_flattened_mut().as_chunks_mut::<6>().0)
+            kernel(tile, &p, y.as_flattened_mut().as_chunks_mut::<6>().0)
         });
     }
     winners(w, width, |tile, y: &mut [[f32; N]]| {
@@ -163,6 +263,19 @@ fn ragged_chunks_match_serial() {
             assert!(matvec6(&w, x, &mut b));
             assert_eq!(single, a);
             assert_eq!(six, b);
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            {
+                vnni::ZMM.set(true);
+                b.fill([f32::NAN; 6]);
+                assert!(matvec6(&w, x, &mut b));
+                assert_eq!(six, b);
+            }
             assert!(!matvec6(&w[1..], x, &mut b));
         });
 }
@@ -257,6 +370,17 @@ fn tiled_greedy_ties_tails_and_invalid_values() {
         check();
         PACK_MIN_ROWS.set(515);
         check();
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        {
+            vnni::ZMM.set(true);
+            check();
+        }
         assert_eq!(greedy::<6>(&w[..4], &x).unwrap(), [0; 6]);
         assert!(greedy::<6>(&w, &x[..5]).is_err());
         assert!(greedy::<1>(&w, &x[..2]).is_err());

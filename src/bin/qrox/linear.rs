@@ -252,11 +252,11 @@ impl<A: Attention> Linear<A> {
         caches: &mut [A::Cache],
         res: &mut [Residual; 6],
         stages: &mut [std::time::Duration; 3],
-        schedule: Schedule,
+        _schedule: Schedule,
     ) -> [Branch; 6] {
         let mix = |m: &Mix, res: &[Residual; 6]| {
             #[cfg(feature = "runtime")]
-            if matches!(schedule, Schedule::Grouped { parallel_mix: true })
+            if matches!(_schedule, Schedule::Grouped { parallel_mix: true })
                 && crate::parallel::active()
             {
                 return m.mix6_parallel(res);
