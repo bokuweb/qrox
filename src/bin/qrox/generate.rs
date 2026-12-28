@@ -932,7 +932,7 @@ pub fn run(
         if execution.verify36 == Verification::Stream
             && (!execution.lookup
                 || !execution.tiled_head
-                || (!six && !draft36)
+                || (!six && (!draft36 || learned))
                 || (six && serial_six[round % serial_six.len()]))
         {
             return Err(invalid());
@@ -2828,7 +2828,9 @@ impl Model {
                         }
                     }
                     let w = &self.out.blocks;
-                    let stream = execution.verify36 == Verification::Stream;
+                    // The corrected input costs more to prepare. On EPYC
+                    // we measured a clear gain from 24 positions.
+                    let stream = execution.verify36 == Verification::Stream && width * N >= 24;
                     macro_rules! verify {
                         ($n:literal) => {{
                             let ids = crate::parallel::verify_grouped::<$n>(w, &packed, stream)?;
