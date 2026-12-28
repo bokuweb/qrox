@@ -416,16 +416,46 @@ impl State {
         n
     }
     fn context(&mut self, w: &Weights, pos: usize) {
+        self.context_groups(w, pos, crate::parallel::active())
+    }
+    fn context_groups(&mut self, w: &Weights, pos: usize, parallel: bool) {
         let n = self.committed(pos);
-        for (i, group) in self.pending.chunks_exact(B * T).enumerate() {
+        let project = |group: &[f32]| {
             let mut x = mm(&w.fc, group);
             for row in x.chunks_exact_mut(H) {
                 norm(row, &w.hn)
             }
-            let x = packed_input(&x);
-            for (l, cache) in w.layers.iter().zip(&mut self.kv) {
-                let pairs = l.kv(&x, self.base + i * B);
-                cache.extend_from_slice(&pairs[..B.min(n - i * B)]);
+            packed_input(&x)
+        };
+        if parallel && n > B {
+            // Bound queued KV payload to 32 * 6 positions * 5 layers * 2 KiB.
+            // Indexed collection keeps position order across work stealing.
+            const GROUPS: usize = 32;
+            for (batch, chunk) in self.pending.chunks(GROUPS * B * T).enumerate() {
+                let offset = batch * GROUPS * B;
+                let groups: Vec<[Vec<Pair>; 5]> = chunk
+                    .par_chunks_exact(B * T)
+                    .enumerate()
+                    .map(|(i, group)| {
+                        let x = project(group);
+                        let pos = self.base + offset + i * B;
+                        std::array::from_fn(|j| w.layers[j].kv(&x, pos))
+                    })
+                    .collect();
+                for (i, pairs) in groups.into_iter().enumerate() {
+                    let keep = B.min(n - offset - i * B);
+                    for (cache, block) in self.kv.iter_mut().zip(pairs) {
+                        cache.extend_from_slice(&block[..keep]);
+                    }
+                }
+            }
+        } else {
+            for (i, group) in self.pending.chunks_exact(B * T).enumerate() {
+                let x = project(group);
+                for (l, cache) in w.layers.iter().zip(&mut self.kv) {
+                    let pairs = l.kv(&x, self.base + i * B);
+                    cache.extend_from_slice(&pairs[..B.min(n - i * B)]);
+                }
             }
         }
         for c in &mut self.kv {
@@ -644,6 +674,41 @@ mod tests {
                 pool.current_num_threads()
             );
         });
+    }
+    #[test]
+    #[ignore = "needs pinned DFlash2 weights"]
+    fn profile_dflash_context() {
+        let w = Weights::load(std::env::var_os("QROX_DFLASH").unwrap()).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+        for pos in [97, 956, 4127] {
+            let n = pos.min(W - 1);
+            let input: Vec<_> = (0..n * T)
+                .map(|i| ((i * 17 % 997) as f32 - 498.) / 300.)
+                .collect();
+            let mut times = [vec![], vec![]];
+            let mut reference = None;
+            pool.install(|| {
+                for step in 0..12 {
+                    let mode = [0, 1, 1, 0][step % 4];
+                    let mut state = State::new(pos);
+                    state.pending = input.clone();
+                    let start = Instant::now();
+                    state.context_groups(&w, pos, mode == 1);
+                    times[mode].push(start.elapsed().as_secs_f64() * 1000.);
+                    assert_eq!(state.base, pos);
+                    assert!(state.kv.iter().all(|c| c.len() == n));
+                    assert!(&state.kv == reference.get_or_insert_with(|| state.kv.clone()));
+                }
+            });
+            let [a, b] = times.map(|mut t| {
+                t.sort_by(f64::total_cmp);
+                (t[2] + t[3]) / 2.
+            });
+            println!(
+                "threads={} pos={pos} sequential_ms={a:.3} parallel_ms={b:.3}",
+                pool.current_num_threads()
+            );
+        }
     }
     #[test]
     #[ignore = "needs Qwen4 first shard"]
