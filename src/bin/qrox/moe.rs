@@ -263,6 +263,7 @@ thread_local! {
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_CENTERED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -298,6 +299,13 @@ impl Matrix {
             23 => qrox::iq4::matvec(w, x, y),
             12 => project_k::<144>(w, x, y),
             13 => project_k::<176>(w, x, y),
+            #[cfg(feature = "runtime")]
+            14 if Q6_CENTERED.get() && matches!(x.len(), 2 | 8) => match x.len() {
+                2 =>
+                    q6::matvec_centered::<2, 1>(w, std::array::from_ref(x.try_into().unwrap()), [y]),
+                _ =>
+                    q6::matvec_centered::<8, 1>(w, std::array::from_ref(x.try_into().unwrap()), [y]),
+            },
             14 => q6::matvec::<false>(w, x, y),
             _ => false,
         });
@@ -318,11 +326,13 @@ impl Matrix {
         if self.0 == 14 {
             macro_rules! project_q6 {
                 ($n:literal) => {{
-                    assert!(q6::matvec_group::<K, R, $n>(
-                        &self.1,
-                        x[offset..].first_chunk().unwrap(),
-                        out[offset..].first_chunk_mut().unwrap()
-                    ));
+                    let src = x[offset..].first_chunk::<$n>().unwrap();
+                    let dst = out[offset..].first_chunk_mut::<$n>().unwrap();
+                    assert!(if $n <= 6 && Q6_CENTERED.get() && matches!(K, 2 | 8) {
+                        q6::matvec_centered(&self.1, src, dst.each_mut().map(|r| r.as_mut_slice()))
+                    } else {
+                        q6::matvec_group(&self.1, src, dst)
+                    });
                     offset += $n;
                 }};
             }
@@ -409,6 +419,8 @@ impl Matrix {
                 23 => qrox::iq4::matvec_pair(&self.1, q, dst),
                 12 => q45::matvec_pair::<144, K, R>(&self.1, q, dst),
                 13 => q45::matvec_pair::<176, K, R>(&self.1, q, dst),
+                14 if Q6_CENTERED.get() && matches!(K, 2 | 8) =>
+                    q6::matvec_centered(&self.1, q, dst.each_mut().map(|r| r.as_mut_slice())),
                 14 => q6::matvec_pair(&self.1, q, dst),
                 _ => false,
             });
@@ -1178,11 +1190,13 @@ fn grouped_projections_match_individual_experts() {
                 );
                 for enabled in [false, true] {
                     actual.fill([f32::NAN; ROWS]);
+                    let centered = Q6_CENTERED.replace(enabled);
                     let planes = IQ4_PLANES.replace(enabled);
                     let eight = EXPERT8.replace(enabled);
                     let old = SHARE_Q45.replace(true);
                     let iq = SHARE_IQ4.replace(true);
                     m.project_group(&inputs[..n], &mut actual, false);
+                    Q6_CENTERED.set(centered);
                     IQ4_PLANES.set(planes);
                     EXPERT8.set(eight);
                     SHARE_Q45.set(old);
@@ -1887,6 +1901,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
                 layer.spread_groups = mode >= 3;
                 pool.broadcast(|_| {
                     REUSE_OUTPUTS.set(mode == 5);
+                    Q6_CENTERED.set(mode == 6 && q6::HAS_CENTERED);
                     IQ4_PLANES.set(mode == 6 && qrox::iq4::HAS_PLANES);
                     SHARE_Q45.set(mode >= 3);
                     SHARE_IQ4.set(mode >= 3)
@@ -1935,7 +1950,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
             t.sort_unstable();
             (t[6] + t[7]) / 2
         });
-        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse_planes={us:?}",distinct as f32/14.);
+        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse_planesAndCentered={us:?}",distinct as f32/14.);
     }
 }
 

@@ -37,6 +37,21 @@ fn reference(w: &[u8; 210], x: &Input) -> i32 {
 ))]
 #[inline(always)]
 fn dots<const N: usize>(w: &[u8; 210], x: [&Input; N]) -> [i32; N] {
+    dots_impl(w, x, None)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
+#[inline(always)]
+fn dots_impl<const N: usize>(
+    w: &[u8; 210],
+    x: [&Input; N],
+    corrections: Option<[&[core::arch::x86_64::__m512i; 4]; N]>,
+) -> [i32; N] {
     use core::arch::x86_64::*;
     // Each 128-weight half stores two 32-byte low planes and one high plane.
     unsafe {
@@ -74,20 +89,22 @@ fn dots<const N: usize>(w: &[u8; 210], x: [&Input; N]) -> [i32; N] {
             );
             for i in 0..N {
                 let y = x[i].q.as_ptr().add(h * 128);
-                let da =
-                    _mm512_dpbusd_epi32(_mm512_setzero_si512(), a, _mm512_loadu_si512(y.cast()));
-                let db = _mm512_dpbusd_epi32(
-                    _mm512_setzero_si512(),
-                    b,
-                    _mm512_loadu_si512(y.add(64).cast()),
-                );
-                // Four products fit in i16 (4*63*128). PACKSSDW interleaves
-                // the low/high groups within each 128-bit lane.
+                let (ca, cb) = match corrections {
+                    Some(c) => (c[i][2 * h], c[i][2 * h + 1]),
+                    None => (_mm512_setzero_si512(), _mm512_setzero_si512()),
+                };
+                let da = _mm512_dpbusd_epi32(ca, a, _mm512_loadu_si512(y.cast()));
+                let db = _mm512_dpbusd_epi32(cb, b, _mm512_loadu_si512(y.add(64).cast()));
+                // Both raw (4*63*128) and centered (4*32*128) dots fit i16.
+                // PACKSSDW interleaves the two planes in each 128-bit lane.
                 sum[i] = _mm512_dpwssd_epi32(sum[i], _mm512_packs_epi32(da, db), sc);
             }
         }
         core::array::from_fn(|i| {
             let sum = sum[i];
+            if corrections.is_some() {
+                return _mm512_reduce_add_epi32(sum);
+            }
             let bias = _mm256_madd_epi16(scales, _mm256_loadu_si256(x[i].sums.as_ptr().cast()));
             let reduced = _mm256_add_epi32(
                 _mm512_castsi512_si256(sum),
@@ -255,4 +272,183 @@ fn pair_uses_both_inputs_and_signed_scales() {
         assert!(matvec::<true>(&w, &x[i], &mut expected));
         assert_eq!(out[i].map(f32::to_bits), expected.map(f32::to_bits));
     }
+}
+
+pub const HAS_CENTERED: bool = cfg!(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+));
+
+/// Seed each VNNI dot with -32 times the sum of its four activations.
+/// Reuse these seeds across rows in place of a scale-dependent correction.
+pub fn matvec_centered<const K: usize, const N: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
+    if !(1..=6).contains(&N)
+        || !matches!(K, 2 | 8)
+        || y.iter().any(|r| r.len() != y[0].len())
+        || y[0].len().checked_mul(K * 210) != Some(w.len())
+    {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    {
+        use core::arch::x86_64::*;
+        let seeds = x.each_ref().map(|seq| {
+            seq.each_ref().map(|v| {
+                // Each activation block has exactly four 64-byte chunks.
+                v.q.as_chunks::<64>()
+                    .0
+                    .first_chunk::<4>()
+                    .unwrap()
+                    .each_ref()
+                    .map(|q| unsafe {
+                        let zero = _mm512_setzero_si512();
+                        _mm512_sub_epi32(
+                            zero,
+                            _mm512_dpbusd_epi32(
+                                zero,
+                                _mm512_set1_epi8(32),
+                                _mm512_loadu_si512(q.as_ptr().cast()),
+                            ),
+                        )
+                    })
+            })
+        });
+        for (j, row) in w.chunks_exact(K * 210).enumerate() {
+            let mut acc = [0f32; N];
+            for (k, b) in row.as_chunks::<210>().0.iter().enumerate() {
+                let d = crate::q45::half([b[208], b[209]]);
+                let v = dots_impl::<N>(
+                    b,
+                    core::array::from_fn(|i| &x[i][k]),
+                    Some(core::array::from_fn(|i| &seeds[i][k])),
+                );
+                for i in 0..N {
+                    acc[i] += d * x[i][k].d * v[i] as f32;
+                }
+            }
+            for i in 0..N {
+                y[i][j] = acc[i];
+            }
+        }
+        true
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    )))]
+    {
+        x.iter().zip(y).all(|(a, b)| matvec::<false>(w, a, b))
+    }
+}
+
+#[test]
+fn centered_extremes_match_scalar() {
+    let x = [-128, 127].map(|v| [Input::new(0.25, [v; 256]); 2]);
+    let mut w = [0u8; 840];
+    for (i, b) in w.chunks_exact_mut(210).enumerate() {
+        b[..192].fill(if i < 2 { 0 } else { 255 });
+        b[192..208].fill(if i % 2 == 0 { 128 } else { 127 });
+        b[208..].copy_from_slice(&0x3800u16.to_le_bytes());
+    }
+    let mut out = [[f32::NAN; 2]; 2];
+    assert!(matvec_centered(
+        &w,
+        &x,
+        out.each_mut().map(|r| r.as_mut_slice())
+    ));
+    for (row, input) in out.iter().zip(&x) {
+        let mut expected = [0.; 2];
+        assert!(matvec::<true>(&w, input, &mut expected));
+        assert_eq!(row.map(f32::to_bits), expected.map(f32::to_bits));
+    }
+    assert!(!matvec_centered(
+        &w[..839],
+        &x,
+        out.each_mut().map(|r| r.as_mut_slice())
+    ));
+}
+
+#[test]
+#[ignore = "compare Q6_K projections with and without precomputed offsets"]
+fn profile_centered() {
+    extern crate std;
+    use std::{hint::black_box, time::Instant, vec, vec::Vec};
+    fn bench<const K: usize, const R: usize, const N: usize>() {
+        let mut seed = 31u32;
+        let mut byte = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let mut w = vec![0; K * R * 210];
+        for b in w.chunks_exact_mut(210) {
+            b.fill_with(&mut byte);
+            b[209] = 0x28;
+        }
+        let x: [[Input; K]; N] = core::array::from_fn(|_| {
+            core::array::from_fn(|_| Input::new(0.012, core::array::from_fn(|_| byte() as i8)))
+        });
+        let mut reference = [[0.; R]; N];
+        for (r, a) in reference.iter_mut().zip(&x) {
+            assert!(matvec::<true>(&w, a, r));
+        }
+        let mut out = [[0.; R]; N];
+        let mut times: [Vec<u128>; 3] = Default::default();
+        for round in 0..66 {
+            for shift in 0..3 {
+                let mode = (round + shift) % 3;
+                out.fill([f32::NAN; R]);
+                let start = Instant::now();
+                let w = black_box(&w);
+                let x = black_box(&x);
+                match mode {
+                    0 => {
+                        for (r, a) in out.iter_mut().zip(x) {
+                            assert!(matvec::<false>(w, a, r));
+                        }
+                    }
+                    1 => assert!(matvec_group(w, x, &mut out)),
+                    _ => assert!(matvec_centered(
+                        w,
+                        x,
+                        out.each_mut().map(|r| r.as_mut_slice())
+                    )),
+                }
+                let ns = start.elapsed().as_nanos();
+                if round >= 6 {
+                    times[mode].push(ns);
+                }
+                assert!(out
+                    .as_flattened()
+                    .iter()
+                    .zip(reference.as_flattened())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        let med = times.map(|mut v| {
+            v.sort_unstable();
+            (v[29] + v[30]) / 2
+        });
+        std::println!(
+            "q6_centered k={K} n={N} native={HAS_CENTERED} ns_individual_group_centered={med:?}"
+        );
+    }
+    bench::<8, 512, 1>();
+    bench::<8, 512, 2>();
+    bench::<8, 512, 6>();
+    bench::<2, 2048, 1>();
+    bench::<2, 2048, 2>();
+    bench::<2, 2048, 6>();
 }
