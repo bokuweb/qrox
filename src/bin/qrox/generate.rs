@@ -376,6 +376,10 @@ pub fn run(
         return Err(invalid());
     }
     let streams = flags("QROX_MIX_STREAMS", "0")?;
+    let hc_panels = flags("QROX_HC_PANEL6", "0")?;
+    if hc_panels.contains(&true) && !NATIVE_VNNI {
+        return Err(invalid());
+    }
     let hc_stripes = flags("QROX_HC16", "0")?;
     if hc_stripes.contains(&true) && (!NATIVE_VNNI || six) {
         return Err(invalid());
@@ -697,8 +701,9 @@ pub fn run(
         let mix_streams = hc16 || streams[round % streams.len()];
         println!("hc16={hc16} mix_streams={mix_streams}");
         let gate = hc16 || gates[round % gates.len()];
-        let gate6 = gates6[round % gates6.len()];
-        println!("fuse_gate6={gate6}");
+        let hc_panel = hc_panels[round % hc_panels.len()];
+        let gate6 = hc_panel || gates6[round % gates6.len()];
+        println!("fuse_gate6={gate6} hc_panel6={hc_panel}");
         println!("fuse_gate={gate}");
         let sum = sums[round % sums.len()];
         println!("tile_sum={sum}");
@@ -1018,13 +1023,13 @@ pub fn run(
         {
             let start = Instant::now();
             let hc_bytes = pool.install(|| {
-                let mut bytes = model.head.pack16(hc16);
+                let mut bytes = model.head.pack16(hc16, false);
                 for layer in &mut model.layers {
                     let (a, f) = match layer {
                         Block::Gdn(m) => (&mut m.attn_mix, &mut m.ffn_mix),
                         Block::Qsa(m) => (&mut m.attn_mix, &mut m.ffn_mix),
                     };
-                    bytes += a.pack16(hc16) + f.pack16(hc16);
+                    bytes += a.pack16(hc16, hc_panel) + f.pack16(hc16, hc_panel);
                 }
                 bytes
             });
