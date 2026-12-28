@@ -473,3 +473,21 @@ impl Ngrams {
         Err(invalid())
     }
 }
+
+#[cfg(feature = "runtime")]
+pub fn vocabulary(r: &mut (impl Read + Seek)) -> io::Result<Vec<String>> {
+    // As with Ngrams, Index::scan validates the shard before this call.
+    r.seek(SeekFrom::Start(16))?;
+    for _ in 0..u64le(r)? {
+        let key = name(r)?;
+        let k = u32le(r)?;
+        if key == "tokenizer.ggml.tokens" {
+            if k != 9 || u32le(r)? != 8 || u64le(r)? != 248320 {
+                return Err(invalid());
+            }
+            return (0..248320).map(|_| name(r)).collect();
+        }
+        skip(r, k, 1)?;
+    }
+    Err(invalid())
+}

@@ -46,6 +46,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 [表の先頭と末尾の値を使う先読み](profiles/m1-qwen4/rust-columns.md) は Rust 版の単独・6 系列生成で `QROX_COLUMNS=1` を指定すると有効になる。既定は無効。
 
+[GGUF 語彙と入力末尾の出力例を使う先読み](profiles/m1-qwen4/rust-fields.md) は `QROX_FIELDS=1` で有効になる。等幅の表が対象で、候補はモデルで検証する。
+
 [先読み時の状態保存と復元](profiles/rust-gdn-recovery.md) に、保存領域の再利用と採用位置数ごとの計測結果をまとめた。
 
 [履歴を使った投機的デコード](profiles/m1-qwen4/rust-lookup.md) は単独生成と[6並列生成](profiles/m1-qwen4/rust-lookup6.md)で `QROX_LOOKUP=1` を指定すると有効になる。予測が外れた場合は検証中の射影結果を再利用する。従来の再計算と比較するには `QROX_LOOKUP_REUSE=0` を指定する。[Blood の候補探索と照合](blood/lookup.blood) も独立してテストできる。

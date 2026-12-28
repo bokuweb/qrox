@@ -1,4 +1,5 @@
 //! CPU greedy decoder. Weights are retained while caches are private to each sequence.
+mod fields;
 use super::*;
 use crate::{gguf::Ngrams, ple, qsa};
 use std::{fs::File, io::BufReader, time::Duration};
@@ -57,6 +58,7 @@ struct Execution {
     template: bool,
     template_only: bool,
     records: bool,
+    fields: bool,
     columns: bool,
     reuse: bool,
     direct: bool,
@@ -76,6 +78,7 @@ enum Verification {
     Stream,
 }
 struct Model {
+    pieces: fields::Pieces,
     layers: Vec<Block>,
     ple: ple::Layer,
     cfg: Ngrams,
@@ -340,6 +343,7 @@ pub fn run(
     let records = flags("QROX_RECORDS", "0")?;
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
+    let fields = flags("QROX_FIELDS", "0")?;
     let lookup = flags("QROX_LOOKUP", "0")?;
     let threads = std::env::var("QROX_THREADS")
         .unwrap_or_else(|_| "1".into())
@@ -358,6 +362,11 @@ pub fn run(
         memmap2::Mmap::map(r.get_ref())?
     }));
     let cfg = Ngrams::load(r)?;
+    let pieces = if fields.contains(&true) {
+        fields::pieces(&crate::gguf::vocabulary(r)?, &ids)
+    } else {
+        Default::default()
+    };
     let tab = Index::scan(table)?;
     let mut layers = Vec::new();
     for i in 0..40 {
@@ -370,6 +379,7 @@ pub fn run(
     let ple = ple::Layer::load(&idx, r)?;
     let (head, out) = load_head(&idx, r)?;
     let mut model = Model {
+        pieces,
         layers,
         ple,
         cfg,
@@ -611,7 +621,9 @@ pub fn run(
             parallel_mix: mix[round % mix.len()],
             direct: direct[round % direct.len()],
             reuse: grouped && reuse[round % reuse.len()],
+            fields: fields[round % fields.len()],
             lookup: lookup[round % lookup.len()]
+                || fields[round % fields.len()]
                 || template[round % template.len()]
                 || columns[round % columns.len()]
                 || records[round % records.len()]
@@ -1745,6 +1757,15 @@ impl Model {
         let indices: [_; N] = std::array::from_fn(|i| {
             (execution.records || execution.columns).then(|| PromptIndex::new(&ids[i]))
         });
+        let plans: [_; N] = std::array::from_fn(|i| {
+            execution
+                .fields
+                .then(|| fields::plan(&ids[i], &self.pieces))
+                .flatten()
+        });
+        if execution.fields {
+            println!("field_plans={}", plans.iter().flatten().count());
+        }
         let mut attempts = 0;
         let mut accepted = 0;
         let mut resume = prompt;
@@ -1858,16 +1879,21 @@ impl Model {
                         .iter()
                         .zip(ids.iter())
                         .zip(&indices)
-                        .map(|((row, input), index)| {
-                            propose(
-                                row,
-                                input.len(),
-                                execution.records,
-                                execution.columns,
-                                execution.template,
-                                execution.template_only,
-                                index.as_ref(),
-                            )
+                        .zip(&plans)
+                        .map(|(((row, input), index), plan)| {
+                            plan.as_ref()
+                                .and_then(|p| fields::next(p, &row[input.len()..]))
+                                .or_else(|| {
+                                    propose(
+                                        row,
+                                        input.len(),
+                                        execution.records,
+                                        execution.columns,
+                                        execution.template,
+                                        execution.template_only,
+                                        index.as_ref(),
+                                    )
+                                })
                         })
                         .collect::<Option<Vec<_>>>()
                     {
@@ -2427,5 +2453,95 @@ fn columns_require_neighboring_source_rows() {
     assert_eq!(column_draft(&ids, n, None), None);
     for i in 0..ids.len() {
         assert_eq!(column_draft(&ids[..i], n.min(i), None), None);
+    }
+}
+
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD for the Qwen4 vocabulary"]
+fn replay_mixed_proposals() {
+    let cases = ["lookup-format", "parcel", "lookup-copy"];
+    let read = |file: String| {
+        tokens(&std::fs::read_to_string(file).unwrap(), 1)
+            .unwrap()
+            .remove(0)
+    };
+    let prompts = cases.map(|name| read(format!("profiles/m1-qwen4/{name}.ids")));
+    let outputs = cases.map(|name| read(format!("profiles/m1-qwen4/replay/{name}.ids")));
+    let indices = prompts.each_ref().map(|p| PromptIndex::new(p));
+    let mut r = BufReader::new(File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap());
+    Index::scan(&mut r).unwrap();
+    let start = Instant::now();
+    let map = fields::pieces(&crate::gguf::vocabulary(&mut r).unwrap(), &prompts);
+    println!("vocabulary_us={}", start.elapsed().as_micros());
+    for enabled in [false, true] {
+        let mut times = vec![];
+        for _ in 0..101 {
+            let mut rows = prompts.clone();
+            let start = Instant::now();
+            let plans = prompts
+                .each_ref()
+                .map(|p| enabled.then(|| fields::plan(p, &map)).flatten());
+            let mut histogram = [0; 4];
+            let mut pos = 1;
+            let mut steps = 0;
+            for i in 0..3 {
+                rows[i].push(outputs[i][0]);
+            }
+            while pos < 64 {
+                let proposals = if pos + 6 <= 64 {
+                    let p: [_; 3] = std::array::from_fn(|i| {
+                        plans[i]
+                            .as_ref()
+                            .and_then(|plan| fields::next(plan, &rows[i][prompts[i].len()..]))
+                            .or_else(|| {
+                                propose(
+                                    &rows[i],
+                                    prompts[i].len(),
+                                    true,
+                                    true,
+                                    false,
+                                    false,
+                                    Some(&indices[i]),
+                                )
+                            })
+                    });
+                    histogram[p.iter().flatten().count()] += 1;
+                    p.into_iter().collect::<Option<Vec<_>>>()
+                } else {
+                    None
+                };
+                if let Some(guesses) = proposals {
+                    for (i, g) in guesses.into_iter().enumerate() {
+                        rows[i].extend(g);
+                        assert_eq!(
+                            commit_draft(
+                                &mut rows[i],
+                                outputs[i][pos..pos + 6].try_into().unwrap()
+                            ),
+                            6
+                        );
+                    }
+                    pos += 6;
+                } else {
+                    for i in 0..3 {
+                        rows[i].push(outputs[i][pos]);
+                    }
+                    pos += 1;
+                }
+                steps += 1;
+            }
+            times.push(start.elapsed().as_micros());
+            for i in 0..3 {
+                assert_eq!(&rows[i][prompts[i].len()..], outputs[i]);
+            }
+            if times.len() == 101 {
+                assert_eq!(steps, if enabled { 13 } else { 33 });
+                times.sort_unstable();
+                println!(
+                    "fields={enabled} steps={steps} histogram={histogram:?} median_us={}",
+                    times[50]
+                );
+            }
+        }
     }
 }
