@@ -330,7 +330,13 @@ fn lane_sum(v: core::arch::x86_64::__m512) -> f32 {
     target_arch = "x86_64",
     target_feature = "avx512f"
 ))]
-fn keep_six(inputs: &[Input; 6], head: usize, rows: &mut [f32], y: &mut [[f32; D]; 6]) {
+fn keep_six(
+    inputs: &[Input; 6],
+    head: usize,
+    source: Option<&[f32]>,
+    rows: &mut [f32],
+    y: &mut [[f32; D]; 6],
+) {
     use core::arch::x86_64::*;
     const {
         assert!(D == 128);
@@ -347,12 +353,16 @@ fn keep_six(inputs: &[Input; 6], head: usize, rows: &mut [f32], y: &mut [[f32; D
     // a 16-float segment of a checked 128-float row, query or key.
     unsafe {
         let prefetch = PREFETCH_SIX.get();
+        let source = source.map(|s| {
+            assert_eq!(s.len(), rows.len());
+            s.as_chunks::<D>().0.as_chunks::<2>().0
+        });
         let pairs = rows.as_chunks_mut::<D>().0.as_chunks_mut::<2>().0;
         for j in 0..pairs.len() {
             // A pair takes six serial updates. Request the 16 cache lines
             // of a later pair while the current pair is in registers.
             if prefetch {
-                if let Some(next) = pairs.get(j + 2) {
+                if let Some(next) = source.unwrap_or(pairs).get(j + 2) {
                     for row in next {
                         for i in 0..8 {
                             _mm_prefetch::<_MM_HINT_T0>(row.as_ptr().add(16 * i).cast());
@@ -361,8 +371,9 @@ fn keep_six(inputs: &[Input; 6], head: usize, rows: &mut [f32], y: &mut [[f32; D
                 }
             }
             let pair = &mut pairs[j];
+            let src = source.map_or(&*pair, |s| &s[j]);
             let mut live: [[__m512; 8]; 2] = std::array::from_fn(|r| {
-                std::array::from_fn(|i| _mm512_loadu_ps(pair[r].as_ptr().add(16 * i)))
+                std::array::from_fn(|i| _mm512_loadu_ps(src[r].as_ptr().add(16 * i)))
             });
             for (&(q, k, v, decay, beta), dst) in args.iter().zip(y.iter_mut()) {
                 let mut pred = [_mm512_setzero_ps(); 2];
@@ -702,21 +713,37 @@ pub struct Cache {
     #[cfg(feature = "runtime")]
     recorded: usize,
     #[cfg(feature = "runtime")]
+    previous: Vec<f32>,
+    #[cfg(feature = "runtime")]
     projected: Option<Box<([[f32; 6]; 64], Vec<[f32; 6]>)>>,
 }
 
 #[cfg(feature = "runtime")]
-pub(super) fn checkpoint<const N: usize>(current: &[[Cache; N]], saved: &mut Vec<[Cache; N]>) {
+pub(super) fn checkpoint<const N: usize>(
+    current: &mut [[Cache; N]],
+    saved: &mut Vec<[Cache; N]>,
+    direct: bool,
+) {
     use rayon::prelude::*;
+    let direct = direct && crate::parallel::active();
     if saved.len() != current.len() {
-        *saved = current.par_iter().cloned().collect();
-        return;
+        if !direct {
+            *saved = current.par_iter().cloned().collect();
+            return;
+        }
+        saved.resize_with(current.len(), || std::array::from_fn(|_| Cache::default()));
     }
-    // Only the recurrent state and convolution history cross verification
-    // boundaries. Keep the backing storage across successive drafts.
     saved.par_iter_mut().zip_eq(current).for_each(|(dst, src)| {
         for (old, live) in dst.iter_mut().zip(src) {
-            old.state.0.clone_from(&live.state.0);
+            if direct && !live.history.serial && (N == 1 || !live.pipeline6) {
+                // Keep the original matrix read-only until commit. Verification
+                // fills the other buffer as it computes the first update.
+                assert!(live.previous.is_empty());
+                live.previous =
+                    std::mem::replace(&mut live.state.0, std::mem::take(&mut old.state.0));
+            } else {
+                old.state.0.clone_from(&live.state.0);
+            }
             old.history.past.clone_from(&live.history.past);
         }
     });
@@ -767,7 +794,7 @@ impl Layer {
     fn striped_rows(inputs: &[Input; 6], head: usize, rows: &mut [f32], y: &mut [[f32; D]; 6]) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
         if KEEP_SIX.get() {
-            return keep_six(inputs, head, rows, y);
+            return keep_six(inputs, head, None, rows, y);
         }
         // Six causal updates on 8 KiB before moving to the next
         // rows. Gate only after a full head is available for RMS.
@@ -789,6 +816,82 @@ impl Layer {
             }
         }
     }
+    #[cfg(feature = "runtime")]
+    fn direct_heads<const T: usize>(
+        &self,
+        cache: &mut Cache,
+        inputs: &[Input; T],
+    ) -> [[qrox::q8::Block; V / 32]; T] {
+        use rayon::prelude::*;
+        const {
+            assert!(T == 1 || T == 6);
+        }
+        let zero = qrox::q8::Block {
+            scale: [0; 2],
+            values: [0; 32],
+        };
+        let mut packed = [[[zero; D / 32]; T]; H];
+        cache
+            .state
+            .0
+            .par_chunks_mut(D * D)
+            .zip_eq(cache.previous.par_chunks(D * D))
+            .zip_eq(packed.par_iter_mut())
+            .enumerate()
+            .for_each(|(head, ((rows, old), blocks))| {
+                let mut y = [[0.; D]; T];
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+                let paired = T == 6;
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+                let paired = false;
+                if paired {
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+                    keep_six(
+                        inputs.as_slice().try_into().unwrap(),
+                        head,
+                        Some(old),
+                        rows,
+                        y.as_mut_slice().try_into().unwrap(),
+                    );
+                } else {
+                    let start = (head % 16) * D;
+                    let args = inputs.each_ref().map(|x| {
+                        let q = &x.qkv[start..][..D];
+                        let k = &x.qkv[2048 + start..][..D];
+                        let v = &x.qkv[4096 + head * D..][..D];
+                        (
+                            q.try_into().unwrap(),
+                            k.try_into().unwrap(),
+                            v,
+                            x.g[head].exp(),
+                            x.beta[head],
+                        )
+                    });
+                    for (j, (src, dst)) in old
+                        .as_chunks::<D>()
+                        .0
+                        .iter()
+                        .zip(rows.as_chunks_mut::<D>().0)
+                        .enumerate()
+                    {
+                        let mut row = *src;
+                        for (&(q, k, v, decay, beta), out) in args.iter().zip(&mut y) {
+                            out[j] = fused(&mut row, q, k, decay, v[j], beta)
+                                * (D as f32).sqrt().recip();
+                        }
+                        *dst = row;
+                    }
+                }
+                for ((inp, dst), row) in inputs.iter().zip(blocks).zip(&mut y) {
+                    self.gate_head(row, &inp.z[head * D..][..D]);
+                    for (block, x) in dst.iter_mut().zip(row.as_chunks::<32>().0) {
+                        *block = quant(x);
+                    }
+                }
+            });
+        std::array::from_fn(|t| std::array::from_fn(|i| packed[i / (D / 32)][t][i % (D / 32)]))
+    }
+
     // Keep one 64 KiB recurrent head on the same worker for six prompt positions.
     #[cfg(feature = "runtime")]
     fn temporal_heads(
@@ -989,6 +1092,9 @@ impl Layer {
         assert!((1..=6).contains(&keep));
         cache.recording = false;
         cache.recorded = 0;
+        if !cache.previous.is_empty() {
+            before.state.0 = std::mem::take(&mut cache.previous);
+        }
         if keep == 6 {
             return;
         }
@@ -1103,12 +1209,16 @@ impl Layer {
         };
         #[cfg(feature = "runtime")]
         if sequential
-            && caches[0].temporal
+            && (caches[0].temporal || !caches[0].previous.is_empty())
             && !caches[0].history.serial
             && crate::parallel::active()
         {
             let inputs = self.temporal_inputs(&mut caches[0].history, &bas, &qkvzs);
-            let packed = self.temporal_heads(&mut caches[0].state, &inputs, caches[0].stripe);
+            let packed = if caches[0].previous.is_empty() {
+                self.temporal_heads(&mut caches[0].state, &inputs, caches[0].stripe)
+            } else {
+                self.direct_heads(&mut caches[0], &inputs)
+            };
 
             #[cfg(feature = "runtime")]
             if sequential && caches[0].recording {
@@ -1140,6 +1250,9 @@ impl Layer {
             );
             #[cfg(feature = "runtime")]
             if !cache.history.serial && crate::parallel::active() {
+                if cache.recorded == 1 && !cache.previous.is_empty() {
+                    return self.direct_heads(cache, &[inp])[0];
+                }
                 return self.packed_heads(&mut cache.state, &inp);
             }
             let mut y = if sequential {
@@ -1376,7 +1489,19 @@ fn fused_convolution_and_packing_match_each_step() {
         });
         let packed = pool.install(|| {
             let inputs = layer.temporal_inputs(&mut fused.history, &bas, &projected);
-            layer.temporal_heads(&mut fused.state, &inputs, tile != 0)
+            let packed = layer.temporal_heads(&mut fused.state, &inputs, tile != 0);
+            let mut draft = Cache {
+                previous: before.state.0.clone(),
+                ..Cache::default()
+            };
+            draft.state.0.fill(f32::NAN);
+            let direct = layer.direct_heads(&mut draft, &inputs);
+            assert!(draft.state.0 == fused.state.0);
+            for (a, b) in direct.iter().flatten().zip(packed.iter().flatten()) {
+                assert_eq!(a.scale, b.scale);
+                assert_eq!(a.values, b.values);
+            }
+            packed
         });
         for (t, blocks) in packed.iter().enumerate() {
             let inp = layer.convolve(
@@ -2223,7 +2348,7 @@ fn checkpoint_preserves_each_lane_across_swaps() {
         let ptr = saved
             .first()
             .map(|row: &[Cache; 2]| row[t % 2].state.0.as_ptr());
-        checkpoint(&live, &mut saved);
+        checkpoint(&mut live, &mut saved, false);
         let c = &mut live[0][t % 2];
         c.state.0[0] = -1.;
         c.history.past.clear();
@@ -2259,7 +2384,7 @@ fn profile_checkpoint() {
                 if mode == 0 {
                     drop(std::hint::black_box(live.clone()));
                 } else {
-                    checkpoint(&live, &mut saved);
+                    checkpoint(&mut live, &mut saved, false);
                     std::hint::black_box(&saved);
                 }
                 if rep >= 2 {
@@ -2284,4 +2409,95 @@ fn profile_checkpoint() {
             run::<1>();
             run::<6>();
         });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "verify complete speculative GDN layer with both checkpoint strategies"]
+fn profile_direct_checkpoint() {
+    let file = std::env::var_os("QROX_FIRST_SHARD");
+    let layer = if let Some(path) = &file {
+        let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        Layer::load(&idx, &mut r, 0).unwrap()
+    } else {
+        synthetic_projection_layer()
+    };
+    fn run<const N: usize>(layer: &Layer, real: bool) {
+        let mut live: [Vec<[Cache; N]>; 2] = std::array::from_fn(|_| {
+            vec![std::array::from_fn(|_| Cache {
+                temporal: true,
+                stripe: true,
+                ..Cache::default()
+            })]
+        });
+        let mut saved = [Vec::new(), Vec::new()];
+        let mut times = [Vec::new(), Vec::new()];
+        let mut reference = Vec::new();
+        for rep in 0..20 {
+            let xs: Vec<[[f32; 2048]; 6]> = (0..N)
+                .map(|s| std::array::from_fn(|j| sample(rep * 36 + s * 6 + j)))
+                .collect();
+            for j in 0..2 {
+                let m = (rep + j) % 2;
+                let mut results = Vec::with_capacity(N);
+                let start = Instant::now();
+                checkpoint(&mut live[m], &mut saved[m], m == 1);
+                for c in &mut live[m][0] {
+                    c.recording = true;
+                    assert_eq!(c.previous.is_empty(), m == 0);
+                }
+                for input in &xs {
+                    results.push(layer.batch6(&mut live[m][0], input));
+                }
+                for i in 0..N {
+                    layer.commit(&mut live[m][0][i], &mut saved[m][0][i], (rep + i) % 6 + 1);
+                }
+                let elapsed = start.elapsed().as_micros();
+                if rep >= 2 {
+                    times[m].push(elapsed);
+                }
+                if j == 0 {
+                    reference = results;
+                } else {
+                    assert!(reference
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .zip(results.iter().flatten().flatten())
+                        .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                }
+            }
+            for (a, b) in live[0][0].iter().zip(&live[1][0]) {
+                assert_eq!(a.history.past, b.history.past);
+                assert!(a
+                    .state
+                    .0
+                    .iter()
+                    .zip(&b.state.0)
+                    .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+            }
+        }
+        let [old, new] = times.map(|mut t| {
+            t.sort_unstable();
+            (t[8] + t[9]) as f64 / 2.
+        });
+        println!(
+            "direct_real={real} n={N} layer_us={old} direct_us={new} speedup={:.3}",
+            old / new
+        );
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.broadcast(|_| {
+        KEEP_SIX.set(true);
+        PREFETCH_SIX.set(true);
+    });
+    pool.install(|| {
+        run::<1>(&layer, file.is_some());
+        run::<6>(&layer, file.is_some());
+    });
 }

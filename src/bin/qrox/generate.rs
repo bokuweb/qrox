@@ -58,6 +58,7 @@ struct Execution {
     template_only: bool,
     records: bool,
     reuse: bool,
+    direct: bool,
     parallel_mix: bool,
     parallel_ple: bool,
     prefix: bool,
@@ -306,6 +307,7 @@ pub fn run(
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
+    let direct = flags("QROX_LOOKUP_DIRECT", "0")?;
     let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
     let records = flags("QROX_RECORDS", "0")?;
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
@@ -575,6 +577,7 @@ pub fn run(
             branches: branch_flags[round % branch_flags.len()],
             parallel_ple: ple_flags[round % ple_flags.len()],
             parallel_mix: mix[round % mix.len()],
+            direct: direct[round % direct.len()],
             reuse: grouped && reuse[round % reuse.len()],
             lookup: lookup[round % lookup.len()]
                 || template[round % template.len()]
@@ -1600,7 +1603,11 @@ impl Model {
                             .iter()
                             .map(|c| c.each_ref().map(|row| row.checkpoint()))
                             .collect::<Vec<_>>();
-                        gdn::checkpoint(&gdn, &mut saved_gdn);
+                        gdn::checkpoint(
+                            &mut gdn,
+                            &mut saved_gdn,
+                            execution.reuse && execution.direct,
+                        );
                         snapshot = Some((states.clone(), pending));
                         if execution.reuse {
                             for c in gdn.iter_mut().flatten() {
@@ -1800,7 +1807,7 @@ impl Model {
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if execution.lookup {
-            println!("lookup template={} blood={} attempts={attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} reuse={} recovered={recovered} recovery_ms={:.2} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5,ms(checkpoint_time),execution.reuse,ms(recovery_time));
+            println!("lookup template={} blood={} attempts={attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
         }
         let [input, gdn, qsa, head] = times.map(ms);
         let decode = total - elapsed;
