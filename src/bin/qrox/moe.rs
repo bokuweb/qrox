@@ -1350,5 +1350,53 @@ fn profile_shared_iq4() {
             pair as f64 / shared as f64
         );
     }
+    // Approximate the observed 30-position IQ4_XS group histogram after
+    // splitting groups larger than six. Stream through 128 distinct matrices.
+    let counts = [51, 23, 18, 13, 6, 17];
+    let matrices: Vec<_> = (0..128)
+        .map(|_| {
+            let mut w = vec![0; 512 * 8 * 136];
+            for block in w.chunks_exact_mut(136) {
+                block.fill_with(&mut byte);
+                block[1] = 0x21;
+            }
+            Matrix(23, ExpertData::Owned(w))
+        })
+        .collect();
+    let mut results = [vec![[[0.; 512]; 6]; 128], vec![[[0.; 512]; 6]; 128]];
+    let mut times = [vec![], vec![]];
+    let widths: Vec<_> = counts
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &count)| std::iter::repeat_n(i + 1, count))
+        .collect();
+    assert_eq!(widths.len(), matrices.len());
+    for t in 0..22 {
+        for mode in [t % 2, 1 - t % 2] {
+            SHARE_IQ4.set(mode == 1);
+            let start = Instant::now();
+            for (i, (m, y)) in matrices.iter().zip(&mut results[mode]).enumerate() {
+                let n = widths[(i * 37) % 128];
+                m.project_group(&x[..n], &mut y[..n], false);
+            }
+            if t >= 2 {
+                times[mode].push(start.elapsed().as_micros());
+            }
+        }
+        assert!(results[0]
+            .as_flattened()
+            .as_flattened()
+            .iter()
+            .zip(results[1].as_flattened().as_flattened())
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    let [pair, shared] = times.map(|mut v| {
+        v.sort_unstable();
+        (v[9] + v[10]) / 2
+    });
+    eprintln!(
+        "iq4 stream pair_us={pair} shared_us={shared} speedup={:.3}",
+        pair as f64 / shared as f64
+    );
     SHARE_IQ4.set(false);
 }
