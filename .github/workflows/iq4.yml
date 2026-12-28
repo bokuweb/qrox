@@ -6,6 +6,10 @@ on:
         description: Skip non-EPYC hosts before building
         type: boolean
         default: false
+      activation_pack:
+        description: Profile Q8_K activation packing on recorded single and six-position routes
+        type: boolean
+        default: false
       width:
         description: Compare 6 to 240 prompt positions on identical synthetic inputs
         type: boolean
@@ -29,6 +33,15 @@ jobs:
           if [[ "${{ inputs.epyc_only }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           export RUSTFLAGS="-C target-cpu=native"
           rustc -C target-cpu=native --print cfg | grep -E 'avx512(vnni|bw)' || true
+          if [[ "${{ inputs.activation_pack }}" == true ]]; then
+            if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+            export QROX_ROUTES_ONLY=1 QROX_PROFILE_PACK=1
+            cargo test --locked --release --bin qrox simd_quant_matches_reference
+            for i in 1 2 3; do
+              cargo test --locked --release --bin qrox -- profile_simd_quant profile_full_ffn --ignored --nocapture --test-threads=1
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.width }}" == true ]]; then
             if ! grep -qw avx512_vnni /proc/cpuinfo; then
               echo 'Skipping wide prefill benchmark without AVX-512 VNNI'
