@@ -240,10 +240,12 @@ pub mod vnni {
         let x = q8::packed::pack(&w[..64 * 6]).collect::<Vec<_>>();
         let mut y = [vec![[0.; 6]; 1024], vec![[0.; 6]; 1024]];
         let mut times = [[0u128; 5]; 2];
+        let kernels: [SixKernel; 2] = [q8::packed::apply, q8::packed::apply512];
         for i in 0..6 {
-            for j in [i % 3, (i + 1) % 3, (i + 2) % 3] {
+            for step in 0..kernels.len() {
+                let j = (i + step) % kernels.len();
                 let now = Instant::now();
-                let f = [q8::packed::apply, q8::packed::apply512][j];
+                let f = kernels[j];
                 assert!(f(std::hint::black_box(w), &x, &mut y[j]));
                 if i > 0 {
                     times[j][i - 1] = now.elapsed().as_nanos();
