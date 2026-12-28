@@ -99,3 +99,25 @@ export QROX_FIRST_SHARD=/path/to/first.gguf QROX_PROFILE_QSA_BATCH=8
 cargo test --release --locked --bin qrox profile_qsa_rows -- --ignored --nocapture
 QROX_QSA_KEYS=1 QROX_QSA_VALUES=1 cargo test --release --locked --bin qrox profile_qsa_rows -- --ignored --nocapture
 ```
+
+### 6系列の実モデル生成
+
+M1 Pro、UD-Q4_K_M、8スレッドで共通240トークンと系列別12トークンを入力し、各系列で12トークンを生成。入力IDは合成。最初のトークンは入力処理に含まれ、生成区間は残り11ステップ。各試行は同じプロセスで実行した。
+
+```sh
+awk '{for(i=0;i<240;i++) printf "%d ",100+(i*7919)%32000;print $0}' \
+  profiles/m1-qwen4/forward6.ids >build/bq252.ids
+QROX_THREADS=8,8,8,8,8 QROX_SHARE_Q45=1 QROX_SHARE_IQ4=1 \
+  QROX_QSA_ROWS=1 QROX_QSA_BATCH_HEADS=0,0,1,1,0 QROX_PREDICT=12 \
+  target/release/qrox "$QROX_FIRST_SHARD" --generate6 build/bq252.ids
+```
+
+|ヘッド分割の調整|共通入力 s|生成 s|全体 s|生成中のQSA Attention s|生成中の major faults|
+|---|---:|---:|---:|---:|---:|
+|無効|69.73|60.47|143.23|3.26|849123|
+|無効|83.75|17.84|114.29|0.55|495896|
+|有効|36.97|26.72|73.90|1.55|364614|
+|有効|87.80|14.48|114.73|0.62|321451|
+|無効|56.72|18.82|88.27|1.01|348029|
+
+全5回で6系列の生成ID計72個が一致した。スワップ使用量が約22 GiBで、別のビルドやテストと時間帯が重なった。生成中のページフォルトが多く、同じ設定でも生成時間が大きく変動した。長文での速度や精度は未確認。単独生成用の出力バッファ再利用はこの実験に含まない。

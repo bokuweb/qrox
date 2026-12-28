@@ -113,6 +113,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 [Expert 内の gate と up の並行実行](profiles/rust-expert-join.md) は `QROX_EXPERT_JOIN=1` で試せる。Unix では `QROX_FFN_FAULTS=1` で FFN 区間のページフォルトを集計できる。
 
 [Expert の行分割とルーター並列化](profiles/m1-qwen4/rust-expert-split.md) は `QROX_EXPERT_SPLIT=1` と `QROX_ROUTER_ROWS=1` で個別に試せる。
+単独生成で `QROX_DOWN_SUM=1` を指定すると、down の出力を64行ずつ重み付き加算し、8個の Expert の出力バッファ計64 KiB を省く。既定では無効。
 [6系列のルーター比較](profiles/m1-qwen4/rust-router.md) に Blood と Rust の合成試験、Rust の実モデル測定を記載した。
 [Rust ルーターの可逆圧縮](profiles/rust-router-bf16.md) は `QROX_ROUTER_BF16=1` で試せる。6入力用の SIMD 版を追加した。EPYC 9V74 の4スレッド合成試験で、4行版は従来の行並列版に対しルーター単体で2.22倍。
 
