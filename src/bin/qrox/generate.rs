@@ -103,10 +103,20 @@ pub fn run(
         target_feature = "dotprod"
     ));
     let single_rows = std::env::var("QROX_SINGLE_Q8")
-        .unwrap_or_else(|_| if apple_dot { "2" } else { "4" }.into())
+        .unwrap_or_else(|_| {
+            if apple_dot {
+                "2"
+            } else if NATIVE_VNNI {
+                "auto"
+            } else {
+                "4"
+            }
+            .into()
+        })
         .split(',')
         .map(|s| match s.parse::<usize>() {
             Ok(r @ (2 | 4 | 8 | 12 | 16)) => Ok(r),
+            _ if NATIVE_VNNI && s == "auto" => Ok(0),
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
@@ -189,7 +199,7 @@ pub fn run(
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    let mut prefer_zmm = None;
+    let (mut prefer_zmm, mut preferred_rows) = (None, None);
     let mut reference = None;
     for (round, t) in threads.into_iter().enumerate() {
         let grouped = options[round % options.len()];
@@ -223,6 +233,7 @@ pub fn run(
             .stack_size(8 << 20)
             .build()
             .map_err(io::Error::other)?;
+        let single = single_rows[round % single_rows.len()];
         let packed = packing[round % packing.len()];
         let min_rows = match packed {
             Packing::Off => usize::MAX,
@@ -236,7 +247,7 @@ pub fn run(
             target_feature = "f16c",
             target_feature = "fma"
         ))]
-        {
+        let single = {
             use crate::parallel::vnni;
             let zmm = match packed {
                 Packing::Zmm => true,
@@ -247,8 +258,12 @@ pub fn run(
             };
             pool.broadcast(|_| vnni::ZMM.set(zmm));
             println!("q8_zmm={zmm}");
-        }
-        let single = single_rows[round % single_rows.len()];
+            if single == 0 {
+                *preferred_rows.get_or_insert_with(|| vnni::probe_rows(&model.out.blocks))
+            } else {
+                single
+            }
+        };
         pool.broadcast(|_| {
             crate::parallel::SINGLE_ROWS.set(single);
             crate::parallel::PACK_MIN_ROWS.set(min_rows)

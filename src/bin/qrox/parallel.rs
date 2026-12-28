@@ -65,6 +65,8 @@ pub mod vnni {
             })
             .collect::<Vec<_>>();
         let zmm = prefer_zmm(&w);
+        let rows = probe_rows(&w);
+        assert!(matches!(rows, 4 | 8 | 12 | 16));
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(3)
             .build()
@@ -72,6 +74,7 @@ pub mod vnni {
         pool.broadcast(|_| {
             PACK_MIN_ROWS.set(0);
             ZMM.set(zmm);
+            SINGLE_ROWS.set(rows);
         });
         let mut want = vec![[0.; 6]; 1024];
         assert!(q8::matvec6(&w, &w[..384], &mut want));
@@ -79,7 +82,65 @@ pub mod vnni {
             let mut got = vec![[0.; 6]; 1024];
             assert!(matvec6(&w, &w[..384], &mut got));
             assert_eq!(got, want);
+            let mut y = vec![0.; 1024];
+            assert!(matvec(&w, &w[..64], &mut y));
+            assert!(y
+                .iter()
+                .zip(&want)
+                .all(|(a, b)| a.to_bits() == b[0].to_bits()));
         });
+    }
+
+    // Match the vocabulary reduction's 256-row tiles, including row tails.
+    pub fn probe_rows(weights: &[Block]) -> usize {
+        let start = Instant::now();
+        let w = &weights[..64 * 1024];
+        let x = &w[..64];
+        let kernels = [
+            q8::matvec_rows::<4>,
+            q8::matvec_rows::<8>,
+            q8::matvec_rows::<12>,
+            q8::matvec_rows::<16>,
+        ];
+        let mut y = [[0.; 1024]; 4];
+        let mut times = [[0u128; 7]; 4];
+        for i in 0..8 {
+            for step in 0..4 {
+                let j = (i + step) % 4;
+                let now = Instant::now();
+                for (tile, out) in std::hint::black_box(w)
+                    .chunks_exact(64 * 256)
+                    .zip(y[j].chunks_exact_mut(256))
+                {
+                    assert!(kernels[j](tile, x, out));
+                }
+                if i > 0 {
+                    times[j][i - 1] = now.elapsed().as_nanos();
+                }
+                if !y[j]
+                    .iter()
+                    .zip(&y[0])
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                {
+                    eprintln!("Q8 row mismatch, using four rows");
+                    return 4;
+                }
+            }
+        }
+        let med = times.map(|mut t| {
+            t.sort_unstable();
+            t[3]
+        });
+        let best = (1..4).min_by_key(|&j| med[j]).unwrap();
+        println!(
+            "single_probe_ms={:.3} ns_4_8_12_16={med:?}",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+        if med[best] * 100 < med[0] * 97 {
+            [4, 8, 12, 16][best]
+        } else {
+            4
+        }
     }
 
     // Use one worker and the same 2048-wide Q8 data for both paths.
