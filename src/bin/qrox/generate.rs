@@ -172,7 +172,14 @@ pub fn run(
         .collect::<io::Result<Vec<_>>>()?;
     let serial_six = flags("QROX_SERIAL_SIX", "0")?;
     let prune_flags = flags("QROX_PRUNE_LAST", "1")?;
-    let simd_quant = flags("QROX_SIMD_QUANT", "0")?;
+    let simd_quant = flags(
+        "QROX_SIMD_QUANT",
+        if NATIVE_VNNI || cfg!(target_arch = "aarch64") {
+            "1"
+        } else {
+            "0"
+        },
+    )?;
     let verify36 = flags("QROX_VERIFY36", "0")?;
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
     let wide = flags("QROX_FFN30", "0")?;
