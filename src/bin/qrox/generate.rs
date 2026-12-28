@@ -1070,7 +1070,10 @@ pub fn run(
             }
             // Later benchmark rounds may tune on the original weights.
             // DFlash also needs them for its shortlist.
-            if head_panel && round + 1 == rounds && !learned {
+            if (head_panel || (stripe && !six && !execution.lookup))
+                && round + 1 == rounds
+                && !learned
+            {
                 let raw = std::mem::take(&mut model.out.blocks);
                 println!(
                     "head_released_bytes={}",

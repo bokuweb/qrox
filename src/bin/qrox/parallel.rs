@@ -103,6 +103,12 @@ pub mod vnni {
     // Each 34 KiB panel is read for all groups before advancing to the
     // next 16 vocabulary rows. Columns keep their original order.
     pub fn panel_head<const N: usize>(w: &[q8::Head16], x: &[Block]) -> std::io::Result<[u64; N]> {
+        panel_chunk::<N, 64>(w, x)
+    }
+    fn panel_chunk<const N: usize, const K: usize>(
+        w: &[q8::Head16],
+        x: &[Block],
+    ) -> std::io::Result<[u64; N]> {
         if !matches!(N, 6 | 12 | 18 | 24 | 30 | 36) || x.len() != 64 * N {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -118,7 +124,7 @@ pub mod vnni {
             for (p, dst) in w[start / 16..].iter().zip(rows.chunks_exact_mut(16)) {
                 let mut scores = [[0.; 6]; 16];
                 for (g, cols) in groups.iter().enumerate() {
-                    p.score6::<2>(cols, &mut scores);
+                    p.score6_chunked::<2, K>(cols, &mut scores);
                     for (y, v) in dst.iter_mut().zip(&scores) {
                         y[6 * g..6 * g + 6].copy_from_slice(v);
                     }
@@ -183,14 +189,18 @@ pub mod vnni {
     #[ignore = "synthetic 248320-row output layer"]
     fn profile_panel_head() {
         fn measure<const N: usize>(w: &[Block], panels: &[q8::Head16]) {
-            let mut samples = [[0u128; 10]; 2];
+            let mut samples = [[0u128; 10]; 4];
             for rep in 0..12 {
                 let x = &w[rep * 27 + 11..][..N * 64];
-                let mut ids = [[0u64; N]; 2];
-                for j in 0..2 {
-                    let mode = (rep + j) % 2;
+                let mut ids = [[0u64; N]; 4];
+                for j in 0..4 {
+                    let mode = (rep + j) % 4;
                     let start = Instant::now();
-                    ids[mode] = if mode == 1 {
+                    ids[mode] = if mode == 3 {
+                        panel_chunk::<N, 16>(panels, x).unwrap()
+                    } else if mode == 2 {
+                        panel_chunk::<N, 32>(panels, x).unwrap()
+                    } else if mode == 1 {
                         panel_head::<N>(panels, x).unwrap()
                     } else if N == 6 {
                         greedy::<N>(w, x).unwrap()
@@ -201,14 +211,14 @@ pub mod vnni {
                         samples[mode][rep - 2] = start.elapsed().as_micros();
                     }
                 }
-                assert_eq!(ids[0], ids[1]);
+                assert!(ids.iter().all(|i| i == &ids[0]));
             }
             let med = samples.map(|mut s| {
                 s.sort_unstable();
                 (s[4] + s[5]) / 2
             });
             println!(
-                "panel_head N={N} raw/panel us={med:?} ratio={:.3} samples={samples:?}",
+                "panel_head N={N} raw/panel/k32/k16 us={med:?} ratio={:.3} samples={samples:?}",
                 med[0] as f64 / med[1] as f64
             );
         }

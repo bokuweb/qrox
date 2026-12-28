@@ -1069,6 +1069,18 @@ impl<const B: usize> Panel16<B> {
 
     /// Reuse pairs of weight rows across six independent activation columns.
     pub fn score6<const PAIRS: usize>(&self, x: &[[Single; 6]; B], out: &mut [[f32; 6]; 16]) {
+        self.score6_chunked::<PAIRS, B>(x, out)
+    }
+
+    /// Keep a slice of the weights and six activations in L1 between row tiles.
+    pub fn score6_chunked<const PAIRS: usize, const K: usize>(
+        &self,
+        x: &[[Single; 6]; B],
+        out: &mut [[f32; 6]; 16],
+    ) {
+        const {
+            assert!(K > 0 && B % K == 0);
+        }
         use core::arch::x86_64::*;
         const {
             assert!(PAIRS == 2 || PAIRS == 4);
@@ -1076,52 +1088,60 @@ impl<const B: usize> Panel16<B> {
         // The tile divides all eight pairs. Each load reads exactly one
         // 64-byte pair, 16 half scales or 32 bytes from a Single.
         unsafe {
-            for base in (0..8).step_by(PAIRS) {
-                let mut acc = [[_mm512_setzero_ps(); PAIRS]; 6];
-                for (k, cols) in x.iter().enumerate() {
-                    let s = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[k].as_ptr().cast()));
-                    let mut scales = [_mm512_setzero_ps(); PAIRS];
-                    let mut weights = [_mm512_setzero_si512(); PAIRS];
-                    for r in 0..PAIRS {
-                        let i = base + r;
-                        let indices = _mm512_mask_mov_epi32(
-                            _mm512_set1_epi32((2 * i) as i32),
-                            0xff00,
-                            _mm512_set1_epi32((2 * i + 1) as i32),
-                        );
-                        scales[r] = _mm512_permutexvar_ps(indices, s);
-                        weights[r] = _mm512_loadu_si512(self.pairs[k][i].as_ptr().cast());
-                    }
-                    for (v, input) in acc.iter_mut().zip(cols) {
-                        let bytes = _mm512_broadcast_i64x4(_mm256_loadu_si256(
-                            input.values.as_ptr().cast(),
-                        ));
-                        let correction = _mm512_broadcast_i64x4(_mm256_loadu_si256(
-                            input.correction.as_ptr().cast(),
-                        ));
-                        let factor = _mm512_set1_ps(input.scale);
+            let mut partial = [[[_mm512_setzero_ps(); PAIRS]; 6]; 4];
+            for start in (0..B).step_by(K) {
+                for base in (0..8).step_by(PAIRS) {
+                    let mut acc = partial[base / PAIRS];
+                    for k in start..start + K {
+                        let cols = &x[k];
+                        let s = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[k].as_ptr().cast()));
+                        let mut scales = [_mm512_setzero_ps(); PAIRS];
+                        let mut weights = [_mm512_setzero_si512(); PAIRS];
                         for r in 0..PAIRS {
-                            let d = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(
-                                correction, weights[r], bytes,
+                            let i = base + r;
+                            let indices = _mm512_mask_mov_epi32(
+                                _mm512_set1_epi32((2 * i) as i32),
+                                0xff00,
+                                _mm512_set1_epi32((2 * i + 1) as i32),
+                            );
+                            scales[r] = _mm512_permutexvar_ps(indices, s);
+                            weights[r] = _mm512_loadu_si512(self.pairs[k][i].as_ptr().cast());
+                        }
+                        for (v, input) in acc.iter_mut().zip(cols) {
+                            let bytes = _mm512_broadcast_i64x4(_mm256_loadu_si256(
+                                input.values.as_ptr().cast(),
                             ));
-                            v[r] = _mm512_fmadd_ps(d, _mm512_mul_ps(factor, scales[r]), v[r]);
+                            let correction = _mm512_broadcast_i64x4(_mm256_loadu_si256(
+                                input.correction.as_ptr().cast(),
+                            ));
+                            let factor = _mm512_set1_ps(input.scale);
+                            for r in 0..PAIRS {
+                                let d = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(
+                                    correction, weights[r], bytes,
+                                ));
+                                v[r] = _mm512_fmadd_ps(d, _mm512_mul_ps(factor, scales[r]), v[r]);
+                            }
                         }
                     }
-                }
-                for (col, values) in acc.into_iter().enumerate() {
-                    for (r, v) in values.into_iter().enumerate() {
-                        let halves = [
-                            _mm512_castps512_ps256(v),
-                            _mm512_castps512_ps256(_mm512_shuffle_f32x4::<0xee>(v, v)),
-                        ];
-                        for (j, h) in halves.into_iter().enumerate() {
-                            let a = _mm_add_ps(
-                                _mm256_extractf128_ps::<1>(h),
-                                _mm256_castps256_ps128(h),
-                            );
-                            let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
-                            out[2 * (base + r) + j][col] =
-                                _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                    if start + K < B {
+                        partial[base / PAIRS] = acc;
+                        continue;
+                    }
+                    for (col, values) in acc.into_iter().enumerate() {
+                        for (r, v) in values.into_iter().enumerate() {
+                            let halves = [
+                                _mm512_castps512_ps256(v),
+                                _mm512_castps512_ps256(_mm512_shuffle_f32x4::<0xee>(v, v)),
+                            ];
+                            for (j, h) in halves.into_iter().enumerate() {
+                                let a = _mm_add_ps(
+                                    _mm256_extractf128_ps::<1>(h),
+                                    _mm256_castps256_ps128(h),
+                                );
+                                let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                                out[2 * (base + r) + j][col] =
+                                    _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                            }
                         }
                     }
                 }
