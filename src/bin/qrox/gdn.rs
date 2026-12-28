@@ -2876,7 +2876,7 @@ fn profile_schedule(pairs: bool) {
                         });
                         if pairs {
                             crate::parallel::Q8_TASKS.set(2);
-                            crate::parallel::SINGLE_ROWS.set(if i % 2 == 0 { 4 } else { 8 });
+                            crate::parallel::SINGLE_ROWS.set(if i % 2 == 0 { 8 } else { 16 });
                             crate::parallel::PACK_SINGLE.set(i >= 2);
                             crate::parallel::SINGLE_PAIRS.set(i == 4);
                         } else {
@@ -2914,7 +2914,7 @@ fn profile_schedule(pairs: bool) {
                 v[v.len() / 2] / 1000
             });
             if pairs {
-                println!("q8_pairs layer={id} us_raw4_raw8_pack4_pack8_pairs={us:?}");
+                println!("q8_pairs layer={id} us_raw8_raw16_pack8_pack16_pairs={us:?}");
             } else {
                 println!("q8_tasks layer={id} n={n} us_1_2_4_8_16={us:?}");
             }
