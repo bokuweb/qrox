@@ -1801,11 +1801,11 @@ fn profile_layers(bias: bool) {
             };
             let m = matrix(0);
             let x = &m.blocks[..m.width * 6 / 32];
-            let mut ys = vec![vec![[0.; 6]; m.rows * 3]; 5];
-            let mut times = vec![vec![]; 5];
-            for t in 0..25 {
-                for i in 0..5 {
-                    let mode = (i + t) % 5;
+            let mut ys = vec![vec![[0.; 6]; m.rows * 3]; 6];
+            let mut times = vec![vec![]; 6];
+            for t in 0..30 {
+                for i in 0..6 {
+                    let mode = (i + t) % 6;
                     pool.broadcast(|_| BIAS6.set(mode));
                     let us = pool.install(|| {
                         let start = Instant::now();
@@ -1814,7 +1814,7 @@ fn profile_layers(bias: bool) {
                         }
                         start.elapsed().as_micros()
                     });
-                    if t >= 5 {
+                    if t >= 6 {
                         times[mode].push(us);
                     }
                 }
@@ -1830,14 +1830,14 @@ fn profile_layers(bias: bool) {
                 .iter_mut()
                 .map(|v| {
                     v.sort_unstable();
-                    (v[9] + v[10]) / 2
+                    (v[11] + v[12]) / 2
                 })
                 .collect::<Vec<_>>();
-            println!("bias6_input={input} default_zmm2_bias234_us={med:?}");
+            println!("bias6_input={input} unpacked_zmm2_bias234_zmm4_us={med:?}");
         }
     }
     let count = if bias {
-        5
+        6
     } else if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
         4
     } else {
@@ -1909,7 +1909,7 @@ fn profile_layers(bias: bool) {
         .collect();
     if bias {
         println!(
-            "bias6_real={} layers=3 default_zmm2_bias234_us={med:?}",
+            "bias6_real={} layers=3 unpacked_zmm2_bias234_zmm4_us={med:?}",
             file.is_some()
         );
         return;

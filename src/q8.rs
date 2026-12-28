@@ -859,6 +859,21 @@ mod tests {
                     assert!(f(&w, &packed, &mut z));
                     assert_eq!(z, y);
                 }
+                let mut it = packed::corrected(&x);
+                let corrected: [_; 5] = core::array::from_fn(|_| it.next().unwrap());
+                for f in [
+                    packed::apply_corrected::<2>,
+                    packed::apply_corrected::<3>,
+                    packed::apply_corrected::<4>,
+                ] {
+                    z.fill([f32::NAN; 6]);
+                    assert!(f(&w, &corrected, &mut z));
+                    assert_eq!(
+                        z.map(|r| r.map(f32::to_bits)),
+                        y.map(|r| r.map(f32::to_bits))
+                    );
+                    assert!(!f(&w[..34], &corrected, &mut z));
+                }
                 assert!(!packed::apply512(&w[..34], &packed, &mut z));
             }
         }

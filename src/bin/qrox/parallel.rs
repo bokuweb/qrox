@@ -55,8 +55,7 @@ pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
 thread_local! {
     pub static PACK_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(4)};
-#[cfg(all(test,feature="runtime",target_arch="x86_64",target_feature="avx512vnni",target_feature="avx512vl",target_feature="f16c",target_feature="fma"))]
-pub static BIAS6: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static BIAS6: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub static EXPAND_Q8: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub static PACK_MIN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
@@ -540,8 +539,6 @@ pub mod vnni {
 }
 pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
     #[cfg(all(
-        test,
-        feature = "runtime",
         target_arch = "x86_64",
         target_feature = "avx512vnni",
         target_feature = "avx512vl",
@@ -550,9 +547,15 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
     ))]
     if matches!((x.len(), out.len()), (384, 12288) | (768, 2048)) && BIAS6.get() != 0 {
         use q8::packed::*;
-        if BIAS6.get() == 1 {
+        #[cfg(test)]
+        if matches!(BIAS6.get(), 1 | 5) {
             let p: Vec<_> = pack(x).collect();
-            return split(w, &p, out, p.len(), apply512_rows::<2>);
+            let kernel = if BIAS6.get() == 1 {
+                apply512_rows::<2>
+            } else {
+                apply512_rows::<4>
+            };
+            return split(w, &p, out, p.len(), kernel);
         }
         let p: Vec<_> = corrected(x).collect();
         let kernel = match BIAS6.get() {
