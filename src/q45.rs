@@ -291,3 +291,97 @@ pub fn matvec_group<const N: usize, const K: usize, const R: usize, const C: usi
     }
     true
 }
+// The same activation block is used by every row. Combine the Q8_K sums
+// once per input, preserving the original integer correction for Q4/Q5.
+pub fn matvec_fixed<const N: usize, const K: usize>(
+    w: &[u8],
+    x: &[Input; K],
+    y: &mut [f32],
+) -> bool {
+    if !matches!(N, 144 | 176)
+        || K == 0
+        || K.checked_mul(N).and_then(|v| v.checked_mul(y.len())) != Some(w.len())
+    {
+        return false;
+    }
+    let sums: [[i16; 8]; K] = core::array::from_fn(|k| {
+        core::array::from_fn(|i| x[k].sums[2 * i].wrapping_add(x[k].sums[2 * i + 1]))
+    });
+    for (row, out) in w.chunks_exact(K * N).zip(y) {
+        let mut acc = 0.;
+        for (k, b) in row.as_chunks::<N>().0.iter().enumerate() {
+            let a = &x[k];
+            let (s, m) = factors(b);
+            let bias = compact_bias(&sums[k], &m);
+            let d = half([b[0], b[1]]) * a.d;
+            let dm = half([b[2], b[3]]) * a.d;
+            acc += d * dot(b, a, &s) as f32 - dm * bias as f32;
+        }
+        *out = acc;
+    }
+    true
+}
+
+#[inline(always)]
+fn compact_bias(sums: &[i16; 8], m: &[u8; 8]) -> i32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let mins = _mm_cvtepu8_epi16(_mm_loadl_epi64(m.as_ptr().cast()));
+        let v = _mm_madd_epi16(_mm_loadu_si128(sums.as_ptr().cast()), mins);
+        core::mem::transmute::<_, [i32; 4]>(v).iter().sum()
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let v = vld1q_s16(sums.as_ptr());
+        let mins = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(m.as_ptr())));
+        let lo = vmull_s16(vget_low_s16(v), vget_low_s16(mins));
+        vaddvq_s32(vmlal_high_s16(lo, v, mins))
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "avx2")
+    )))]
+    {
+        (0..8).map(|j| sums[j] as i32 * m[j] as i32).sum()
+    }
+}
+
+#[test]
+fn fixed_bias_matches_raw_rows() {
+    fn check<const N: usize, const K: usize>() {
+        let mut seed = 17u32;
+        let mut byte = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        extern crate std;
+        let mut weights = std::vec![0; N * K * 97];
+        weights.fill_with(&mut byte);
+        for w in weights.chunks_exact_mut(N) {
+            w[1] = 0x28;
+            w[3] = 0x18;
+        }
+        let x: [Input; K] = core::array::from_fn(|k| {
+            Input::new(
+                0.004,
+                core::array::from_fn(|_| match k {
+                    0 => -128,
+                    1 => 127,
+                    _ => byte() as i8,
+                }),
+            )
+        });
+        let mut reference = [0.; 97];
+        let mut out = [0.; 97];
+        assert!(matvec::<N>(&weights, &x, &mut reference));
+        assert!(matvec_fixed::<N, K>(&weights, &x, &mut out));
+        assert_eq!(out.map(f32::to_bits), reference.map(f32::to_bits));
+        assert!(!matvec_fixed::<N, K>(&weights[1..], &x, &mut out));
+    }
+    check::<144, 2>();
+    check::<144, 8>();
+    check::<176, 2>();
+    check::<176, 8>();
+}

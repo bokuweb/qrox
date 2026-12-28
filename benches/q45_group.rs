@@ -48,6 +48,12 @@ fn bench<const B: usize, const K: usize, const R: usize, const C: usize>() {
                         &mut out[C - 1]
                     ));
                 }
+            } else if C == 1 {
+                assert!(q45::matvec_fixed::<B, K>(
+                    black_box(&w),
+                    black_box(&x[0]),
+                    &mut out[0]
+                ));
             } else {
                 assert!(q45::matvec_group::<B, K, R, C>(
                     black_box(&w),
@@ -70,7 +76,7 @@ fn bench<const B: usize, const K: usize, const R: usize, const C: usize>() {
         (v[15] + v[16]) / 2
     });
     println!(
-        "q45 bytes={B} rows={R} inputs={C} pair_ns={} group_ns={} speedup={:.3}",
+        "q45 bytes={B} rows={R} inputs={C} baseline_ns={} candidate_ns={} speedup={:.3}",
         times[0],
         times[1],
         times[0] as f64 / times[1] as f64
@@ -81,6 +87,8 @@ fn main() {
     for_width::<176>();
 }
 fn for_width<const B: usize>() {
+    bench::<B, 8, 512, 1>();
+    bench::<B, 2, 2048, 1>();
     bench::<B, 8, 512, 3>();
     bench::<B, 8, 512, 4>();
     bench::<B, 2, 2048, 3>();

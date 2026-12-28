@@ -18,7 +18,7 @@ jobs:
             exit 0
           fi
           rustc --edition 2021 -C target-cpu=native -O --test src/lib.rs -o /tmp/check
-          /tmp/check q6:: q8:: iq4:: --include-ignored --nocapture
+          /tmp/check q45:: q6:: q8:: iq4:: --include-ignored --nocapture
           rustc --edition 2021 -C target-cpu=native -O benches/q8_zmm.rs -o /tmp/profile
           /tmp/profile
           rustc --edition 2021 -C target-cpu=native -O benches/q45_group.rs -o /tmp/q45_group
