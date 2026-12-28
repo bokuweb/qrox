@@ -10,6 +10,15 @@ priv fn unpack(w: [u8], p: u64, g: u64) -> simd<i8, 16> {
     (a | (b << std.simd.i8x16.splat(4))) - std.simd.i8x16.splat(32)
 }
 
+@inline
+priv fn unsigned_weights(w: [u8], p: u64, g: u64) -> simd<u8, 16> {
+    let lo = std.simd.u8x16.load(w, p + (g/8)*64 + (g%4)*16)
+    let hi = std.simd.u8x16.load(w, p + 128 + (g/8)*32 + (g%2)*16)
+    let a = (lo >> std.simd.u8x16.splat(((g/4)%2*4).to_u8())) & std.simd.u8x16.splat(15)
+    let b = (hi >> std.simd.u8x16.splat(((g/2)%4*2).to_u8())) & std.simd.u8x16.splat(3)
+    (a | (b << std.simd.u8x16.splat(4)))
+}
+
 priv fn expand(w: [u8]) -> Vec<simd<i8, 16>> {
     let v: Vec<simd<i8, 16>> = Vec.with_capacity(65536)
     for i in 0..4096 {
@@ -65,6 +74,42 @@ priv fn project(w: [u8], x: [u8], packed: [simd<i8, 16>], mut y: [f32]) {
     }
 }
 
+@inline
+priv fn biased_dot(w: [u8], x: [u8], sums: [i32], i: u64, k: u64, g: u64) -> i32 {
+    let p = i*210
+    let a = unsigned_weights(w, p, g)
+    let b = std.simd.i8x16.load(x, k*256 + g*16)
+    let dot4 = std.simd.u8x16.usdot(std.simd.i32x4.splat(0), a, b)
+    let corrected = std.simd.i32x4.reduce_add(dot4) - sums[k*16+g]
+    corrected * w[p+192+g].to_i8().to_i32()
+}
+
+priv fn unsigned_project(w: [u8], x: [u8], sums: [i32], mut y: [f32]) {
+    for r in 0..2048 {
+        let sum: f32 = 0.0
+        for k in 0..2 {
+            let i = r*2+k
+            let p = i*210
+            let total: i32 = 0
+            for h in 0..2 {
+                let base = h*8
+                total = total + biased_dot(w, x, sums, i, k, base + 0)
+                total = total + biased_dot(w, x, sums, i, k, base + 1)
+                total = total + biased_dot(w, x, sums, i, k, base + 2)
+                total = total + biased_dot(w, x, sums, i, k, base + 3)
+                total = total + biased_dot(w, x, sums, i, k, base + 4)
+                total = total + biased_dot(w, x, sums, i, k, base + 5)
+                total = total + biased_dot(w, x, sums, i, k, base + 6)
+                total = total + biased_dot(w, x, sums, i, k, base + 7)
+            }
+            let bits = w[p+208].to_u16() | (w[p+209].to_u16() << 8)
+            let d = std.f16.from_bits(bits).to_f32() * 0.002
+            sum = sum + total.to_f32() * d
+        }
+        y[r] = sum
+    }
+}
+
 priv fn verify(y: [f32], raw: [u8]) {
     for r in 0..2048 {
         let i = r*4
@@ -88,14 +133,25 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { s
     let elapsed = std.sys.Clock.now() - start
     std.sys.Stdio.eprintln("expand_ns=$elapsed")
     let empty: Vec<simd<i8, 16>> = Vec.with_capacity(0)
-    for mode in 0..2 {
+    // Reuse the Q8_K activation sums for all rows.
+    let sums: Vec<i32> = Vec.with_capacity(32)
+    for g in 0..32 {
+        let total: i32 = 0
+        for j in 0..16 {
+            total = total + x[g*16+j].to_i8().to_i32()
+        }
+        sums.push(total*32)
+    }
+    for mode in 0..3 {
         let times: Vec<u64> = Vec.with_capacity(21)
         for i in 0..23 {
             let t = std.sys.Clock.now()
             if mode == 0 {
                 project(w, x, empty, mut y)
-            } else {
+            } else if mode == 1 {
                 project(w, x, packed, mut y)
+            } else {
+                unsigned_project(w, x, sums, mut y)
             }
             let ns = std.sys.Clock.now() - t
             verify(y, expected)
