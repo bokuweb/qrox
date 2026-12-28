@@ -102,8 +102,61 @@ pub mod vnni {
 
     // Each 34 KiB panel is read for all groups before advancing to the
     // next 16 vocabulary rows. Columns keep their original order.
+    // Each decoder runs inside its own pool. Sample actual requests, never
+    // replay the vocabulary projection just to choose its tile size.
+    #[derive(Clone, Copy, Default)]
+    struct HeadTiming {
+        calls: usize,
+        times: [[u64; 4]; 2],
+        wide: bool,
+    }
+    impl HeadTiming {
+        fn next(&self) -> bool {
+            if self.calls >= 10 {
+                self.wide
+            } else {
+                matches!(self.calls, 1 | 3 | 4 | 7 | 8)
+            }
+        }
+
+        fn record(&mut self, ns: u64) {
+            let mode = self.next() as usize;
+            if (2..10).contains(&self.calls) {
+                self.times[mode][(self.calls - 2) / 2] = ns;
+            }
+            self.calls += 1;
+            if self.calls == 10 {
+                let [old, wide] = self.times.map(|mut t| {
+                    t.sort_unstable();
+                    t[1] as u128 + t[2] as u128
+                });
+                self.wide = wide * 100 < old * 98;
+            }
+        }
+    }
+    thread_local! {
+        static HEAD_TIMES: [std::cell::Cell<HeadTiming>; 6] = Default::default();
+    }
+
     pub fn panel_head<const N: usize>(w: &[q8::Head16], x: &[Block]) -> std::io::Result<[u64; N]> {
-        panel_chunk::<N, 16, 4, 3>(w, x)
+        if !matches!(N, 6 | 12 | 18 | 24 | 30 | 36) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        HEAD_TIMES.with(|slots| {
+            let slot = &slots[(N - 1) / 6];
+            let mut trial = slot.get();
+            let start = (trial.calls < 10).then(Instant::now);
+            let ids = if trial.next() {
+                panel_chunk::<N, 64, 2, 6>(w, x)?
+            } else {
+                panel_chunk::<N, 16, 4, 3>(w, x)?
+            };
+            if let Some(t) = start {
+                trial.record(t.elapsed().as_nanos() as u64);
+                slot.set(trial);
+            }
+            Ok(ids)
+        })
     }
     fn panel_chunk<const N: usize, const K: usize, const P: usize, const C: usize>(
         w: &[q8::Head16],
@@ -154,6 +207,25 @@ pub mod vnni {
             }
             true
         })
+    }
+
+    #[test]
+    fn panel_head_timing() {
+        for (wide, expected) in [(90, true), (99, false), (130, false)] {
+            let mut trial = HeadTiming::default();
+            for i in 0..10 {
+                let ns = if i < 2 || i == 4 {
+                    5000
+                } else if trial.next() {
+                    wide
+                } else {
+                    100
+                };
+                trial.record(ns);
+            }
+            assert_eq!(trial.times, [[100; 4], [wide, 5000, wide, wide]]);
+            assert_eq!(trial.next(), expected);
+        }
     }
 
     #[test]
@@ -238,7 +310,7 @@ pub mod vnni {
                     let mode = (rep + j) % 4;
                     let start = Instant::now();
                     ids[mode] = if mode == 3 {
-                        panel_head::<N>(panels, x).unwrap()
+                        panel_chunk::<N, 16, 4, 3>(panels, x).unwrap()
                     } else if mode == 2 {
                         panel_chunk::<N, 16, 2, 6>(panels, x).unwrap()
                     } else if mode == 1 {
@@ -258,6 +330,23 @@ pub mod vnni {
                 s.sort_unstable();
                 (s[4] + s[5]) / 2
             });
+            let mut adaptive = [0; 10];
+            for rep in 0..20 {
+                let x = &w[(rep % 12) * 27 + 11..][..N * 64];
+                let start = Instant::now();
+                let ids = panel_head::<N>(panels, x).unwrap();
+                let us = start.elapsed().as_micros();
+                assert_eq!(ids, panel_chunk::<N, 16, 4, 3>(panels, x).unwrap());
+                if rep >= 10 {
+                    adaptive[rep - 10] = us;
+                }
+            }
+            adaptive.sort_unstable();
+            let chosen = HEAD_TIMES.with(|slots| slots[(N - 1) / 6].get().next());
+            println!(
+                "panel_head tuned N={N} k64={chosen} us={}",
+                (adaptive[4] + adaptive[5]) / 2
+            );
             println!(
                 "panel_head N={N} raw/4x6k64/4x6k16/8x3k16 us={med:?} ratio={:.3} samples={samples:?}",
                 med[0] as f64 / med[3] as f64
