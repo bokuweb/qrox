@@ -490,6 +490,7 @@ pub fn run(
         .collect::<io::Result<Vec<_>>>()?;
     let gates6 = flags("QROX_FUSE_GATE6", "0")?;
     let gates = flags("QROX_FUSE_GATE", "0")?;
+    let down_sums = flags("QROX_DOWN_SUM", "0")?;
     let sums = flags("QROX_TILE_SUM", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
@@ -783,6 +784,8 @@ pub fn run(
         println!("tile_sum={sum}");
         let shared_rows = shared_flags[round % shared_flags.len()];
         println!("shared_rows={shared_rows}");
+        let down_sum = down_sums[round % down_sums.len()];
+        println!("down_sum={down_sum}");
         let split = split_flags[round % split_flags.len()];
         println!("expert_split={split}");
         let wide_q45 = wide_q45_flags[round % wide_q45_flags.len()];
@@ -982,6 +985,7 @@ pub fn run(
             crate::linear::MIX_STREAMS.set(mix_streams);
             crate::linear::FUSE_GATE.set(gate);
             crate::linear::FUSE_GATE6.set(gate6);
+            crate::moe::DOWN_SUM.set(down_sum);
             crate::moe::TILE_SUM.set(sum);
             crate::shared::SHARED_ROWS.set(shared_rows);
             crate::shared::SIMD_QUANT.set(simd);

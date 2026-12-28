@@ -370,6 +370,7 @@ thread_local! {
     pub(super) static JOIN_PROJECTIONS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
+    pub(super) static DOWN_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -996,8 +997,7 @@ fn run(q: &[Input; 8], batch: &[[Matrix; 3]], outputs: &mut [[f32; 2048]]) {
 // Each half of gate/up feeds one complete 256-element activation block.
 // Preserve its scale and reduction order even when workers steal subtrees.
 #[cfg(feature = "runtime")]
-fn split_expert(q: &[Input; 8], [gate, up, down]: &[Matrix; 3], dst: &mut [f32; 2048]) {
-    use rayon::prelude::*;
+fn split_hidden(q: &[Input; 8], [gate, up, _]: &[Matrix; 3]) -> [Input; 2] {
     let hidden = |half: usize| {
         let projection = |m: &Matrix| {
             let mut y = [0.; 256];
@@ -1012,10 +1012,46 @@ fn split_expert(q: &[Input; 8], [gate, up, down]: &[Matrix; 3], dst: &mut [f32; 
         quant(&a)
     };
     let (l, r) = rayon::join(|| hidden(0), || hidden(1));
-    let h = [l, r];
+    [l, r]
+}
+#[cfg(feature = "runtime")]
+fn split_expert(q: &[Input; 8], weights: &[Matrix; 3], dst: &mut [f32; 2048]) {
+    use rayon::prelude::*;
+    let h = split_hidden(q, weights);
+    let down = &weights[2];
     dst.par_chunks_mut(512)
         .zip(down.1.par_chunks_exact(down.1.len() / 4))
         .for_each(|(y, w)| down.apply_rows(w, &h, y));
+}
+// Each output strip has one owner and visits experts in router order.
+// Only the quantized hidden blocks cross the synchronization point.
+#[cfg(feature = "runtime")]
+fn down_sum(
+    q: &[Input; 8],
+    experts: &[[Matrix; 3]],
+    top: &[(usize, f32); 8],
+    out: &mut [f32; 2048],
+) {
+    use rayon::prelude::*;
+    const ROWS: usize = 64;
+    let mut hidden = [[q[0]; 2]; 8];
+    hidden
+        .par_iter_mut()
+        .zip(top)
+        .for_each(|(h, &(id, _))| *h = split_hidden(q, &experts[id]));
+    out.par_chunks_exact_mut(ROWS)
+        .enumerate()
+        .for_each(|(i, dst)| {
+            let mut tmp = [0.; ROWS];
+            for (&(id, p), h) in top.iter().zip(&hidden) {
+                let down = &experts[id][2];
+                let size = down.1.len() / (2048 / ROWS);
+                down.apply_rows(&down.1[i * size..(i + 1) * size], h, &mut tmp);
+                for (v, t) in dst.iter_mut().zip(&tmp) {
+                    *v += t * p;
+                }
+            }
+        });
 }
 fn execute(
     weights: &[[Matrix; 3]],
@@ -1198,7 +1234,6 @@ impl Layer {
     }
     #[cfg(feature = "runtime")]
     fn routed(&self, x: &[f32; 2048], q: &[Input; 8], out: &mut [f32; 2048]) {
-        use rayon::prelude::*;
         let top = match &self.router {
             Router::Full(w) if self.tiled_router => route_tile::<4, 1>(w, [x])[0],
             Router::Full(w) if self.parallel_router => route_rows(w, [x])[0],
@@ -1208,6 +1243,14 @@ impl Layer {
         if self.prefetch {
             self.prefetch_experts(top.iter().map(|v| v.0));
         }
+        if DOWN_SUM.get() {
+            return down_sum(q, &self.experts, &top, out);
+        }
+        self.combine_experts(q, &top, out);
+    }
+    #[cfg(feature = "runtime")]
+    fn combine_experts(&self, q: &[Input; 8], top: &[(usize, f32); 8], out: &mut [f32; 2048]) {
+        use rayon::prelude::*;
         let mut outputs = vec![[0.; 2048]; 8];
         outputs
             .par_iter_mut()
@@ -1223,7 +1266,7 @@ impl Layer {
                 )
             });
         if TILE_SUM.get() {
-            return tile_sum(out, std::array::from_fn(|j| &outputs[j]), &top);
+            return tile_sum(out, std::array::from_fn(|j| &outputs[j]), top);
         }
         // Reduce in router order to preserve floating-point results.
         for (y, (_, p)) in outputs.iter().zip(top) {
@@ -1902,6 +1945,100 @@ fn split_experts_match_full_rows() {
         let mut actual = [0.; 2048];
         split_expert(&q, &weights, &mut actual);
         assert_eq!(actual, expected[0], "kind={kind}");
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn down_sum_matches_router_order() {
+    let types = [(23, 136), (12, 144), (13, 176), (14, 210)];
+    let experts: Vec<_> = (0..8)
+        .map(|j| {
+            let (kind, size) = types[j % 4];
+            fixture(kind, size, types[1 + j % 3], j as u32).1
+        })
+        .collect();
+    let q = std::array::from_fn(|i| quant(&quant_fixture(19 + i as u32)));
+    let top = [3, 6, 1, 4, 2, 7, 0, 5].map(|id| (id, (id + 1) as f32 / 36.));
+    let mut expected = [0.25; 2048];
+    for (id, p) in top {
+        let mut tmp = [[0.; 2048]];
+        run(&q, std::slice::from_ref(&experts[id]), &mut tmp);
+        for (v, t) in expected.iter_mut().zip(tmp[0]) {
+            *v += p * t;
+        }
+    }
+    let mut out = [0.25; 2048];
+    down_sum(&q, &experts, &top, &mut out);
+    assert!(out
+        .iter()
+        .zip(expected)
+        .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires UD-Q4_K_M first shard or QROX_SYNTHETIC_DOWN"]
+fn profile_down_sum() {
+    let routes = include_bytes!("../../../profiles/m1-qwen4/single.routes");
+    let mut file = std::env::var_os("QROX_FIRST_SHARD")
+        .map(|p| std::io::BufReader::new(std::fs::File::open(p).unwrap()));
+    let idx = file.as_mut().map(|f| Index::scan(f).unwrap());
+    let threads = std::env::var("QROX_DOWN_THREADS")
+        .unwrap_or_else(|_| "4".into())
+        .parse::<usize>()
+        .unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.broadcast(|_| FIXED_K.set([true; 2]));
+    for id in [0, 3, 7, 12] {
+        let mut layer = if std::env::var_os("QROX_SYNTHETIC_DOWN").is_some() {
+            let (kind, size, down) = match id {
+                0 => (12, 144, (13, 176)),
+                3 => (13, 176, (14, 210)),
+                7 => (23, 136, (13, 176)),
+                _ => (14, 210, (14, 210)),
+            };
+            synthetic_with_down(kind, size, down)
+        } else {
+            Layer::load(file.as_mut().unwrap(), idx.as_ref().unwrap(), id).unwrap()
+        };
+        let mut times: [Vec<u128>; 3] = Default::default();
+        for round in 0..102 {
+            let start = (round * (routes.len() / 8) / 102) * 8;
+            let top = std::array::from_fn(|j| (routes[start + j] as usize, (8 - j) as f32 / 36.));
+            let q = std::array::from_fn(|i| quant(&quant_fixture((8 * round + i + 1) as u32)));
+            let mut results = [[0.; 2048]; 3];
+            for step in 0..3 {
+                let mode = (round + step) % 3;
+                layer.split_experts = mode == 1;
+                let now = Instant::now();
+                pool.install(|| {
+                    if mode == 2 {
+                        down_sum(&q, &layer.experts, &top, &mut results[mode])
+                    } else {
+                        layer.combine_experts(&q, &top, &mut results[mode])
+                    }
+                });
+                if round >= 6 {
+                    times[mode].push(now.elapsed().as_nanos());
+                }
+            }
+            for y in &results[1..] {
+                assert!(y
+                    .iter()
+                    .zip(&results[0])
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        let [whole, split, sum] = times.map(|mut v| {
+            v.sort_unstable();
+            (v[47] + v[48]) as f64 / 2000.
+        });
+        eprintln!("down_sum threads={threads} layer={id} whole_us={whole:.1} split_us={split:.1} sum_us={sum:.1}");
     }
 }
 
