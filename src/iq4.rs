@@ -69,6 +69,16 @@ fn dot(b: &[u8; 136], x: &Input) -> i32 {
 ))]
 #[inline(always)]
 fn vnni<const VECTOR: bool>(b: &[u8; 136], x: &Input) -> i32 {
+    vnni_shared::<VECTOR, 1>(b, [x])[0]
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw"
+))]
+#[inline(always)]
+fn vnni_shared<const VECTOR: bool, const N: usize>(b: &[u8; 136], xs: [&Input; N]) -> [i32; N] {
     use core::arch::x86_64::*;
     unsafe {
         // VNNI multiplies unsigned bytes by signed bytes. Correct the LUT offset
@@ -90,7 +100,7 @@ fn vnni<const VECTOR: bool>(b: &[u8; 136], x: &Input) -> i32 {
             ),
             _mm256_set1_epi32(32),
         );
-        let mut sum = _mm512_setzero_si512();
+        let mut sums = [_mm512_setzero_si512(); N];
         for i in [0, 4] {
             let packed = _mm512_loadu_si512(b.as_ptr().add(8 + i * 16).cast());
             let decode = |v| _mm512_shuffle_epi8(lut, _mm512_and_si512(v, _mm512_set1_epi8(15)));
@@ -102,47 +112,52 @@ fn vnni<const VECTOR: bool>(b: &[u8; 136], x: &Input) -> i32 {
                     _mm512_set1_epi64((2 * j) as i64),
                 );
                 let w = _mm512_permutex2var_epi64(lo, idx, hi);
-                let a = _mm512_loadu_si512(x.q.as_ptr().add(32 * (i + j)).cast());
-                let prod = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, a);
-                if VECTOR {
+                let scale_vec = if VECTOR {
                     let indices = _mm512_mask_blend_epi32(
                         0xff00,
                         _mm512_set1_epi32((i + j) as i32),
                         _mm512_set1_epi32((i + j + 1) as i32),
                     );
-                    let s = _mm512_permutexvar_epi32(indices, _mm512_castsi256_si512(scales));
-                    sum = _mm512_add_epi32(sum, _mm512_mullo_epi32(prod, s));
-                    continue;
+                    _mm512_permutexvar_epi32(indices, _mm512_castsi256_si512(scales))
+                } else {
+                    _mm512_mask_blend_epi32(
+                        0xff00,
+                        _mm512_set1_epi32(scale(b, i + j)),
+                        _mm512_set1_epi32(scale(b, i + j + 1)),
+                    )
+                };
+                for n in 0..N {
+                    let a = _mm512_loadu_si512(xs[n].q.as_ptr().add(32 * (i + j)).cast());
+                    let mut prod = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, a);
+                    if !VECTOR {
+                        let correction = _mm512_dpbusd_epi32(_mm512_setzero_si512(), bias, a);
+                        prod = _mm512_sub_epi32(prod, correction);
+                    }
+                    sums[n] = _mm512_add_epi32(sums[n], _mm512_mullo_epi32(prod, scale_vec));
                 }
-                let correction = _mm512_dpbusd_epi32(_mm512_setzero_si512(), bias, a);
-                let s = _mm512_mask_blend_epi32(
-                    0xff00,
-                    _mm512_set1_epi32(scale(b, i + j)),
-                    _mm512_set1_epi32(scale(b, i + j + 1)),
-                );
-                sum = _mm512_add_epi32(
-                    sum,
-                    _mm512_mullo_epi32(_mm512_sub_epi32(prod, correction), s),
-                );
             }
         }
-        if VECTOR {
-            // Two precomputed signed 16-byte sums per group remove the LUT bias.
-            let totals = _mm256_madd_epi16(
-                _mm256_loadu_si256(x.sums.as_ptr().cast()),
-                _mm256_set1_epi16(1),
-            );
-            let fix = _mm256_slli_epi32::<7>(_mm256_mullo_epi32(totals, scales));
-            let v = _mm256_add_epi32(
-                _mm512_castsi512_si256(sum),
-                _mm512_extracti64x4_epi64::<1>(sum),
-            );
-            core::mem::transmute::<_, [i32; 8]>(_mm256_sub_epi32(v, fix))
-                .iter()
-                .sum()
-        } else {
-            _mm512_reduce_add_epi32(sum)
-        }
+        core::array::from_fn(|n| {
+            let sum = sums[n];
+            let x = xs[n];
+            if VECTOR {
+                // Two precomputed signed 16-byte sums per group remove the LUT bias.
+                let totals = _mm256_madd_epi16(
+                    _mm256_loadu_si256(x.sums.as_ptr().cast()),
+                    _mm256_set1_epi16(1),
+                );
+                let fix = _mm256_slli_epi32::<7>(_mm256_mullo_epi32(totals, scales));
+                let v = _mm256_add_epi32(
+                    _mm512_castsi512_si256(sum),
+                    _mm512_extracti64x4_epi64::<1>(sum),
+                );
+                core::mem::transmute::<_, [i32; 8]>(_mm256_sub_epi32(v, fix))
+                    .iter()
+                    .sum()
+            } else {
+                _mm512_reduce_add_epi32(sum)
+            }
+        })
     }
 }
 #[cfg(not(any(
@@ -222,7 +237,46 @@ fn nonlinear_embedding_planes() {
     assert_eq!(x[16..], [56.5; 16]);
 }
 
-/// Two sequences sharing one Expert. Decode the same weight block for both.
+/// Decode each IQ4_XS block once for all columns on AVX-512 VNNI.
+pub fn matvec_shared<const K: usize, const R: usize, const N: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: &mut [[f32; R]; N],
+) -> bool {
+    if !(2..=6).contains(&N)
+        || K == 0
+        || K.checked_mul(136).and_then(|v| v.checked_mul(R)) != Some(w.len())
+    {
+        return false;
+    }
+    for (j, row) in w.chunks_exact(K * 136).enumerate() {
+        let mut acc = [0.; N];
+        for (k, b) in row.as_chunks::<136>().0.iter().enumerate() {
+            let d = crate::q45::half([b[0], b[1]]);
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512bw"
+            ))]
+            let dots = vnni_shared::<true, N>(b, core::array::from_fn(|i| &x[i][k]));
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512bw"
+            )))]
+            let dots: [i32; N] = core::array::from_fn(|i| dot(b, &x[i][k]));
+            for i in 0..N {
+                acc[i] += d * x[i][k].d * dots[i] as f32;
+            }
+        }
+        for i in 0..N {
+            y[i][j] = acc[i];
+        }
+    }
+    true
+}
+
+/// Two sequences sharing one Expert.
 pub fn matvec_pair<const K: usize, const R: usize>(
     w: &[u8],
     x: &[[Input; K]; 2],

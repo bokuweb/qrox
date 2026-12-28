@@ -125,6 +125,7 @@ fn route_tile<const R: usize, const N: usize>(
 #[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_Q45: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static FIXED_K: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
 }
@@ -197,12 +198,14 @@ impl Matrix {
                 }
             }
         }
-        if matches!(self.0, 12 | 13) && SHARE_Q45.get() {
+        if (matches!(self.0, 12 | 13) && SHARE_Q45.get()) || (self.0 == 23 && SHARE_IQ4.get()) {
             macro_rules! apply_shared {
                 ($c:literal) => {{
                     let q = x[offset..].first_chunk::<$c>().unwrap();
                     let dst = out[offset..].first_chunk_mut::<$c>().unwrap();
-                    assert!(if self.0 == 12 {
+                    assert!(if self.0 == 23 {
+                        qrox::iq4::matvec_shared::<K, R, $c>(&self.1, q, dst)
+                    } else if self.0 == 12 {
                         q45::matvec_shared::<144, K, R, $c>(&self.1, q, dst)
                     } else {
                         q45::matvec_shared::<176, K, R, $c>(&self.1, q, dst)
@@ -947,8 +950,10 @@ fn grouped_projections_match_individual_experts() {
                 );
                 actual.fill([f32::NAN; ROWS]);
                 let old = SHARE_Q45.replace(true);
+                let iq = SHARE_IQ4.replace(true);
                 m.project_group(&inputs[..n], &mut actual, false);
                 SHARE_Q45.set(old);
+                SHARE_IQ4.set(iq);
                 assert!(
                     actual
                         .as_flattened()
@@ -1291,4 +1296,59 @@ fn tiled_sum_keeps_router_order() {
     let mut got = [0.; 2048];
     tile_sum(&mut got, indices.map(|i| &rows[i]), &top);
     assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "synthetic IQ4_XS expert, release timing"]
+fn profile_shared_iq4() {
+    use super::gguf::ExpertData;
+    let mut seed = 257u32;
+    let mut byte = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    let mut w = vec![0; 512 * 8 * 136];
+    for block in w.chunks_exact_mut(136) {
+        block.fill_with(&mut byte);
+        block[1] = 0x21;
+    }
+    let m = Matrix(23, ExpertData::Owned(w));
+    let x: [[Input; 8]; 6] = std::array::from_fn(|_| {
+        std::array::from_fn(|_| Input::new(0.012, std::array::from_fn(|_| byte() as i8)))
+    });
+    let mut reference = [[0.; 512]; 6];
+    for (q, y) in x.iter().zip(&mut reference) {
+        m.apply(q, y);
+    }
+    for n in 2..=6 {
+        let mut times = [vec![], vec![]];
+        let mut y = [[0.; 512]; 6];
+        for t in 0..108 {
+            for mode in [t % 2, 1 - t % 2] {
+                SHARE_IQ4.set(mode == 1);
+                y[..n].fill([f32::NAN; 512]);
+                let now = Instant::now();
+                black_box(&m).project_group(black_box(&x[..n]), &mut y[..n], false);
+                let elapsed = now.elapsed();
+                assert!(reference[..n]
+                    .as_flattened()
+                    .iter()
+                    .zip(y[..n].as_flattened())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                if t >= 8 {
+                    times[mode].push(elapsed.as_nanos());
+                }
+            }
+        }
+        let [pair, shared] = times.map(|mut v| {
+            v.sort_unstable();
+            (v[49] + v[50]) / 2
+        });
+        eprintln!(
+            "iq4 n={n} pair_ns={pair} shared_ns={shared} speedup={:.3}",
+            pair as f64 / shared as f64
+        );
+    }
+    SHARE_IQ4.set(false);
 }

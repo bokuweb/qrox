@@ -255,6 +255,7 @@ pub fn run(
     let sums = flags("QROX_TILE_SUM", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
+    let share_iq4 = flags("QROX_SHARE_IQ4", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", "0")?;
     let wide_q45_flags = flags("QROX_WIDE_Q45", "0")?;
     // Both fixed widths won on two AMD VNNI hosts. Keep other CPUs opt-in.
@@ -508,12 +509,15 @@ pub fn run(
         let fixed = (fixed4[round % fixed4.len()], fixed5[round % fixed5.len()]);
         println!("fixed_q4={} fixed_q5={}", fixed.0, fixed.1);
         println!("gdn_pair={pair} gdn_reg={reg}");
+        let iq4 = share_iq4[round % share_iq4.len()];
+        println!("share_iq4={iq4}");
         let share = share_q45[round % share_q45.len()];
         println!("share_q45={share}");
         let simd = simd_quant[round % simd_quant.len()];
         println!("simd_quant={simd} q8_even={even}");
         pool.broadcast(|_| {
             crate::moe::SHARE_Q45.set(share);
+            crate::moe::SHARE_IQ4.set(iq4);
             crate::linear::FUSE_GATE.set(gate);
             crate::linear::FUSE_GATE6.set(gate6);
             crate::moe::TILE_SUM.set(sum);
