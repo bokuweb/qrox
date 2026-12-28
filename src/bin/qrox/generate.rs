@@ -141,6 +141,7 @@ pub fn run(
         Zmm,
         Shapes,
         Large,
+        Gdn,
         Expanded,
     }
     const NATIVE_VNNI: bool = cfg!(all(
@@ -191,6 +192,7 @@ pub fn run(
             {
                 Ok(Packing::Expanded)
             }
+            "gdn" if NATIVE_VNNI => Ok(Packing::Gdn),
             "large" if NATIVE_VNNI => Ok(Packing::Large),
             "shapes" if NATIVE_VNNI => Ok(Packing::Shapes),
             "zmm" if NATIVE_VNNI => Ok(Packing::Zmm),
@@ -437,6 +439,7 @@ pub fn run(
             Packing::Expanded
             | Packing::All
             | Packing::Auto
+            | Packing::Gdn
             | Packing::Large
             | Packing::Shapes
             | Packing::Zmm => 0,
@@ -453,7 +456,7 @@ pub fn run(
             use crate::parallel::vnni;
             let zmm = match packed {
                 Packing::Zmm => true,
-                Packing::Auto | Packing::Large | Packing::Shapes => {
+                Packing::Auto | Packing::Gdn | Packing::Large | Packing::Shapes => {
                     *prefer_zmm.get_or_insert_with(|| vnni::prefer_zmm(&model.out.blocks))
                 }
                 _ => false,
@@ -461,11 +464,13 @@ pub fn run(
             let shapes = matches!(packed, Packing::Shapes).then(|| {
                 *preferred_shapes.get_or_insert_with(|| vnni::probe_shapes(&model.out.blocks, zmm))
             });
-            let large = if matches!(packed, Packing::Large) {
+            let large = if matches!(packed, Packing::Gdn | Packing::Large) {
                 if model.out.blocks.len() != 248320 * 64 {
                     return Err(invalid());
                 }
-                pool.install(|| vnni::tune_large(&model.out.blocks, zmm))
+                pool.install(|| {
+                    vnni::tune_large(&model.out.blocks, zmm, matches!(packed, Packing::Large))
+                })
             } else {
                 [None; 2]
             };

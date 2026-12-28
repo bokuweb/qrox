@@ -109,54 +109,85 @@ pub mod vnni {
             .build()
             .unwrap();
         pool.broadcast(|_| SINGLE_ROWS.set(rows));
-        pool.install(|| {
-            let zmm=prefer_zmm(&w);
-            ZMM.set(zmm);
-            let picks=tune_large(&w,zmm);
-            assert!(!picks.contains(&None));
-            PACK_MIN_ROWS.set(0);
-            for (slot,rows) in [12288,248320].into_iter().enumerate(){
-                let mut times=[[0u128;12];2];
-                let mut y=vec![[0.;6];12288];
-                let mut reference=y.clone();
-                for rep in 0..14{
-                    let x=&w[rep*384..][..384];
-                    let mut ids=[[0;6];2];
-                    for j in 0..2{
-                        let i=(rep+j)%2;
-                        LARGE.set(if i==0{[None;2]}else{picks});
-                        let now=Instant::now();
-                        if slot==0{assert!(matvec6(&w[..64*rows],x,&mut y));}
-                        else{ids[i]=greedy::<6>(&w,x).unwrap();}
-                        let elapsed=now.elapsed().as_nanos();
-                        if rep>1{times[i][rep-2]=elapsed;}
-                        if slot==0 && j==0{reference.copy_from_slice(&y)}
-                    }
-                    assert_eq!(ids[0],ids[1]);
-                    assert_eq!(y,reference);
-                }
-                let t=times.map(|mut a|{a.sort_unstable();(a[5]+a[6])/2});
-                println!("large6_eval threads={threads} rows={rows} ns={t:?} speedup={:.3}",t[0] as f64/t[1] as f64);
-            }
-            LARGE.set([None;2]);
-            let start=Instant::now();
-            let stripes=w.par_chunks_exact(16*64).map(q8::Head16::pack).collect::<Vec<_>>();
-            let pack_ms=start.elapsed().as_secs_f64()*1e3;
-            let mut samples=[[0u128;12];2];
+        pool.install(|| run_profiles(&w, threads, rows));
+    }
+    #[cfg(test)]
+    fn run_profiles(w: &[Block], threads: usize, rows: usize) {
+        let zmm = prefer_zmm(w);
+        ZMM.set(zmm);
+        let quick = tune_large(w, zmm, false);
+        assert!(quick[0].is_some() && quick[1].is_none());
+        assert_eq!(LARGE.get(), [None; 2]);
+        assert_eq!(PACK_MIN_ROWS.get(), usize::MAX);
+        let picks = tune_large(w, zmm, true);
+        assert!(!picks.contains(&None));
+        PACK_MIN_ROWS.set(0);
+        for (slot, rows) in [12288, 248320].into_iter().enumerate() {
+            let mut times = [[0u128; 12]; 2];
+            let mut y = vec![[0.; 6]; 12288];
+            let mut reference = y.clone();
             for rep in 0..14 {
-                let x=&w[rep*64..(rep+1)*64];
-                let mut ids=[0;2];
+                let x = &w[rep * 384..][..384];
+                let mut ids = [[0; 6]; 2];
                 for j in 0..2 {
-                    let i=(j+rep)%2;
-                    let start=Instant::now();
-                    ids[i]=if i==0 {greedy::<1>(&w,x).unwrap()[0]} else {head16(&stripes,x).unwrap()};
-                    if rep>=2 {samples[i][rep-2]=start.elapsed().as_nanos();}
+                    let i = (rep + j) % 2;
+                    LARGE.set(if i == 0 { [None; 2] } else { picks });
+                    let now = Instant::now();
+                    if slot == 0 {
+                        assert!(matvec6(&w[..64 * rows], x, &mut y));
+                    } else {
+                        ids[i] = greedy::<6>(w, x).unwrap();
+                    }
+                    let elapsed = now.elapsed().as_nanos();
+                    if rep > 1 {
+                        times[i][rep - 2] = elapsed;
+                    }
+                    if slot == 0 && j == 0 {
+                        reference.copy_from_slice(&y)
+                    }
                 }
-                assert_eq!(ids[0],ids[1]);
+                assert_eq!(ids[0], ids[1]);
+                assert_eq!(y, reference);
             }
-            let t=samples.map(|mut a|{a.sort_unstable();(a[5]+a[6])/2});
-            println!("head16_tiled threads={threads} rows={rows} pack_ms={pack_ms:.2} ns={t:?} speedup={:.3}",t[0] as f64/t[1] as f64);
+            let t = times.map(|mut a| {
+                a.sort_unstable();
+                (a[5] + a[6]) / 2
+            });
+            println!(
+                "large6_eval threads={threads} rows={rows} ns={t:?} speedup={:.3}",
+                t[0] as f64 / t[1] as f64
+            );
+        }
+        LARGE.set([None; 2]);
+        let start = Instant::now();
+        let stripes = w
+            .par_chunks_exact(16 * 64)
+            .map(q8::Head16::pack)
+            .collect::<Vec<_>>();
+        let pack_ms = start.elapsed().as_secs_f64() * 1e3;
+        let mut samples = [[0u128; 12]; 2];
+        for rep in 0..14 {
+            let x = &w[rep * 64..(rep + 1) * 64];
+            let mut ids = [0; 2];
+            for j in 0..2 {
+                let i = (j + rep) % 2;
+                let start = Instant::now();
+                ids[i] = if i == 0 {
+                    greedy::<1>(w, x).unwrap()[0]
+                } else {
+                    head16(&stripes, x).unwrap()
+                };
+                if rep >= 2 {
+                    samples[i][rep - 2] = start.elapsed().as_nanos();
+                }
+            }
+            assert_eq!(ids[0], ids[1]);
+        }
+        let t = samples.map(|mut a| {
+            a.sort_unstable();
+            (a[5] + a[6]) / 2
         });
+        println!("head16_tiled threads={threads} rows={rows} pack_ms={pack_ms:.2} ns={t:?} speedup={:.3}",t[0] as f64/t[1] as f64);
     }
 
     type SixKernel = fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool;
@@ -171,13 +202,16 @@ pub mod vnni {
         q8::packed::apply512_rows::<2>,
     ];
 
-    fn measure_large(w: &[Block], zmm: bool) -> [Option<usize>; 2] {
+    fn measure_large(w: &[Block], zmm: bool, head: bool) -> [Option<usize>; 2] {
         let start = Instant::now();
         let base = usize::from(zmm);
         let mut choices = [None; 2];
         let x = &w[..384];
         assert_eq!(w.len(), 64 * 248320);
         for (slot, rows) in [12288, 248320].into_iter().enumerate() {
+            if slot == 1 && !head {
+                break;
+            }
             let weights = &w[..64 * rows];
             let mut times = [[0u128; 5]; 4];
             let mut y = vec![[0.; 6]; 12288];
@@ -235,19 +269,22 @@ pub mod vnni {
                 "large6 rows={rows} ns_ymm_zmm_zmm2_expanded={med:?} base={base} choice={pick}"
             );
         }
-        println!("large6_probe_ms={:.2}", start.elapsed().as_secs_f64() * 1e3);
+        println!(
+            "large6_head={head} large6_probe_ms={:.2}",
+            start.elapsed().as_secs_f64() * 1e3
+        );
         choices
     }
 
-    pub fn tune_large(w: &[Block], zmm: bool) -> [Option<usize>; 2] {
+    pub fn tune_large(w: &[Block], zmm: bool, head: bool) -> [Option<usize>; 2] {
         let old = LARGE.get();
         let min = PACK_MIN_ROWS.replace(0);
         let expanded = EXPAND_Q8.replace(false);
-        let choices = measure_large(w, zmm);
+        let choices = measure_large(w, zmm, head);
         LARGE.set(old);
         PACK_MIN_ROWS.set(min);
         EXPAND_Q8.set(expanded);
-        if choices.contains(&None) {
+        if choices[0].is_none() {
             eprintln!("large6 calibration failed, using default kernels");
         }
         choices
