@@ -323,7 +323,7 @@ pub fn matvec_shared<const N: usize, const K: usize, const R: usize, const C: us
     x: &[[Input; K]; C],
     y: &mut [[f32; R]; C],
 ) -> bool {
-    if !matches!(C, 2..=6)
+    if !matches!(C, 2..=8)
         || !matches!(K, 2 | 8)
         || !matches!(N, 144 | 176)
         || R.checked_mul(K * N) != Some(w.len())

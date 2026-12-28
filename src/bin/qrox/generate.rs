@@ -301,6 +301,7 @@ pub fn run(
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
     let share_iq4 = flags("QROX_SHARE_IQ4", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", "0")?;
+    let expert8 = flags("QROX_EXPERT8", "0")?;
     let chunks = flags("QROX_EXPERT_CHUNKS", "0")?;
     let wide_q45_flags = flags("QROX_WIDE_Q45", "0")?;
     // Both fixed widths won on two AMD VNNI hosts. Keep other CPUs opt-in.
@@ -573,11 +574,14 @@ pub fn run(
         println!("gdn_pair={pair} gdn_reg={reg}");
         let iq4 = share_iq4[round % share_iq4.len()];
         println!("share_iq4={iq4}");
-        let share = share_q45[round % share_q45.len()];
+        let eight = expert8[round % expert8.len()] && !chunk_groups;
+        println!("expert8={eight}");
+        let share = eight || share_q45[round % share_q45.len()];
         println!("share_q45={share}");
         let simd = simd_quant[round % simd_quant.len()];
         println!("simd_quant={simd} q8_even={even}");
         pool.broadcast(|_| {
+            crate::moe::EXPERT8.set(eight);
             crate::moe::SHARE_Q45.set(share);
             crate::moe::SHARE_IQ4.set(iq4);
             crate::linear::MIX_STREAMS.set(mix_streams);

@@ -126,6 +126,7 @@ fn route_tile<const R: usize, const N: usize>(
 thread_local! {
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static EXPERT8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_Q45: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static FIXED_K: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
 }
@@ -166,6 +167,9 @@ impl Matrix {
         wide: bool,
     ) {
         let mut offset = 0;
+        // Preserve six-wide passes for 9 and 10 inputs so that every
+        // remaining pass has at least three inputs.
+        let eight = x.len() >= 7 && self.0 != 23 && EXPERT8.get();
         if self.0 == 14 {
             macro_rules! project_q6 {
                 ($n:literal) => {{
@@ -190,6 +194,8 @@ impl Matrix {
             ));
             while x.len() - offset >= 3 {
                 match x.len() - offset {
+                    7 if eight => project_q6!(7),
+                    8 | 11.. if eight => project_q6!(8),
                     4 | 7 if WIDE_Q6 => project_q6!(4),
                     5 if WIDE_Q6 => project_q6!(5),
                     6.. if WIDE_Q6 => project_q6!(6),
@@ -215,6 +221,8 @@ impl Matrix {
             }
             while x.len() - offset >= 2 {
                 match x.len() - offset {
+                    7 if eight => apply_shared!(7),
+                    8 | 11.. if eight => apply_shared!(8),
                     2 => apply_shared!(2),
                     3 => apply_shared!(3),
                     4 | 7 => apply_shared!(4),
@@ -992,20 +1000,24 @@ fn grouped_projections_match_individual_experts() {
                         .all(|(a, b)| a.to_bits() == b.to_bits()),
                     "kind={kind} K={K} sequences={n}"
                 );
-                actual.fill([f32::NAN; ROWS]);
-                let old = SHARE_Q45.replace(true);
-                let iq = SHARE_IQ4.replace(true);
-                m.project_group(&inputs[..n], &mut actual, false);
-                SHARE_Q45.set(old);
-                SHARE_IQ4.set(iq);
-                assert!(
-                    actual
-                        .as_flattened()
-                        .iter()
-                        .zip(expected[..n].as_flattened())
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "kind={kind} K={K} sequences={n}"
-                );
+                for enabled in [false, true] {
+                    actual.fill([f32::NAN; ROWS]);
+                    let eight = EXPERT8.replace(enabled);
+                    let old = SHARE_Q45.replace(true);
+                    let iq = SHARE_IQ4.replace(true);
+                    m.project_group(&inputs[..n], &mut actual, false);
+                    EXPERT8.set(eight);
+                    SHARE_Q45.set(old);
+                    SHARE_IQ4.set(iq);
+                    assert!(
+                        actual
+                            .as_flattened()
+                            .iter()
+                            .zip(expected[..n].as_flattened())
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "kind={kind} K={K} sequences={n} expert8={enabled}"
+                    );
+                }
             }
         }
     }
@@ -1464,7 +1476,24 @@ fn profile_shared_iq4() {
 fn profile_expert_chunks() {
     // Multiplicities from one 30-position prefill tile. Synthetic weights,
     // activation values and slot assignments, with exactly 240 routes.
-    let bins = [13, 15, 13, 5, 4, 6, 2, 4, 1, 0, 0, 1, 0, 0, 1];
+    profile_groups([13, 15, 13, 5, 4, 6, 2, 4, 1, 0, 0, 1, 0, 0, 1], false);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "synthetic 30-position expert width benchmark"]
+fn profile_expert8() {
+    profile_groups(
+        [
+            17, 5, 5, 3, 4, 4, 2, 0, 1, 1, 0, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            1,
+        ],
+        true,
+    );
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn profile_groups<const B: usize>(bins: [usize; B], compare_width: bool) {
     let lengths: Vec<_> = bins
         .into_iter()
         .enumerate()
@@ -1488,7 +1517,11 @@ fn profile_expert_chunks() {
         let mut times = [vec![], vec![]];
         let mut expected = None;
         for turn in 0..22 {
-            let chunk = matches!(turn % 4, 1 | 2);
+            let enabled = matches!(turn % 4, 1 | 2);
+            let chunk = enabled && !compare_width;
+            if compare_width {
+                pool.broadcast(|_| EXPERT8.set(enabled));
+            }
             let mut out = vec![[0.; 2048]; jobs.len()];
             let now = Instant::now();
             pool.install(|| {
@@ -1503,7 +1536,7 @@ fn profile_expert_chunks() {
             });
             let us = now.elapsed().as_micros();
             if turn >= 2 {
-                times[chunk as usize].push(us);
+                times[enabled as usize].push(us);
             }
             let bits: Vec<_> = out
                 .as_flattened()
@@ -1522,7 +1555,12 @@ fn profile_expert_chunks() {
         for (i, t) in times.iter_mut().enumerate() {
             t.sort_unstable();
             println!(
-                "expert_chunks kind={kind} chunk={i} groups={} median_us={} range={}..{}",
+                "{} kind={kind} enabled={i} groups={} median_us={} range={}..{}",
+                if compare_width {
+                    "expert8"
+                } else {
+                    "expert_chunks"
+                },
                 lengths.len(),
                 (t[4] + t[5]) / 2,
                 t[0],
