@@ -148,6 +148,7 @@ struct Execution {
     prefill240: bool,
     prefill_tail: bool,
     pool_tails: bool,
+    pool_attn: bool,
     ffn36: bool,
     six12: bool,
     plan_tail: bool,
@@ -450,6 +451,7 @@ pub fn run(
     let ffn36 = flags("QROX_FFN36", "0")?;
     let prefill240 = flags("QROX_PREFILL240", "0")?;
     let prefill_tail = flags("QROX_PREFILL_TAIL", "0")?;
+    let pool_attn = flags("QROX_POOL_ATTN", "0")?;
     let pool_tails = flags("QROX_POOL_TAILS", "0")?;
     let prefill120 = flags("QROX_PREFILL120", "0")?;
     let wide = flags("QROX_FFN30", "0")?;
@@ -1113,6 +1115,7 @@ pub fn run(
             wide: wide[round % wide.len()],
             prefill240: prefill240[round % prefill240.len()],
             prefill_tail: prefill_tail[round % prefill_tail.len()],
+            pool_attn: pool_attn[round % pool_attn.len()],
             pool_tails: six && grouped && pool_tails[round % pool_tails.len()],
             prefill120: prefill120[round % prefill120.len()],
             qsa_parallel: parallel,
@@ -3282,6 +3285,7 @@ fn tail_layer<A: Attention, const C: usize>(
     x: &mut [Residual],
     stages: &mut [Duration; 3],
     parallel_mix: bool,
+    pool_attn: bool,
 ) {
     let mut branches = Vec::with_capacity(rows.len());
     let mut left = rows;
@@ -3301,8 +3305,18 @@ fn tail_layer<A: Attention, const C: usize>(
         let start = Instant::now();
         let attn = mix(&m.attn_mix, group);
         let after_mix = Instant::now();
-        for ((a, res), &(slot, _)) in attn.iter().zip(group.iter_mut()).zip(slots) {
-            a.combine(res, &m.attn.step(&mut caches[slot], &a.input));
+        if pool_attn {
+            let order = std::array::from_fn(|i| slots[i].0);
+            let out = m
+                .attn
+                .step_slots(caches, order, &attn.each_ref().map(|a| a.input));
+            for ((a, res), y) in attn.iter().zip(group.iter_mut()).zip(&out) {
+                a.combine(res, y);
+            }
+        } else {
+            for ((a, res), &(slot, _)) in attn.iter().zip(group.iter_mut()).zip(slots) {
+                a.combine(res, &m.attn.step(&mut caches[slot], &a.input));
+            }
         }
         let after_attn = Instant::now();
         branches.extend(mix(&m.ffn_mix, group));
@@ -3382,6 +3396,7 @@ impl Model {
                         &mut x,
                         &mut stages[0],
                         execution.parallel_mix,
+                        execution.pool_attn,
                     );
                     times[1] += now.elapsed();
                 }
@@ -3404,6 +3419,7 @@ impl Model {
                             &mut x,
                             &mut stages[1],
                             execution.parallel_mix,
+                            execution.pool_attn,
                         );
                     }
                     times[2] += now.elapsed();

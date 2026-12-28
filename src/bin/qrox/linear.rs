@@ -538,6 +538,15 @@ pub trait Attention: Sized {
     type Cache: Default;
     fn load(idx: &Index, r: &mut (impl Read + Seek), layer: u32) -> io::Result<Self>;
     fn step(&self, cache: &mut Self::Cache, x: &[f32; 2048]) -> [f32; 2048];
+    #[cfg(feature = "runtime")]
+    fn step_slots(
+        &self,
+        caches: &mut [Self::Cache],
+        slots: [usize; 6],
+        x: &[[f32; 2048]; 6],
+    ) -> [[f32; 2048]; 6] {
+        std::array::from_fn(|i| self.step(&mut caches[slots[i]], &x[i]))
+    }
     /// One cache advances six positions. Six caches advance one position each.
     fn step6(&self, caches: &mut [Self::Cache], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6];
 }
@@ -554,6 +563,15 @@ impl Attention for gdn::Layer {
     }
     fn step6(&self, c: &mut [Self::Cache], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
         self.batch6(c, x)
+    }
+    #[cfg(feature = "runtime")]
+    fn step_slots(
+        &self,
+        caches: &mut [Self::Cache],
+        slots: [usize; 6],
+        x: &[[f32; 2048]; 6],
+    ) -> [[f32; 2048]; 6] {
+        self.mapped6(caches, x, Some(slots))
     }
 }
 pub struct Linear<A: Attention> {

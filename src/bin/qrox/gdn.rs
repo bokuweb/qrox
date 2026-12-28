@@ -1628,7 +1628,22 @@ impl Layer {
     // One cache means six successive positions in the same sequence.
     pub fn batch6(&self, caches: &mut [Cache], xs: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
         assert!(matches!(caches.len(), 1 | 6));
-        let sequential = caches.len() == 1;
+        self.mapped6(caches, xs, None)
+    }
+
+    // Ragged prefill shares projections across sequences but must advance
+    // repeated slots in token order. Never use this layout for draft replay.
+    pub(super) fn mapped6(
+        &self,
+        caches: &mut [Cache],
+        xs: &[[f32; 2048]; 6],
+        slots: Option<[usize; 6]>,
+    ) -> [[f32; 2048]; 6] {
+        #[cfg(feature = "runtime")]
+        if slots.is_some() {
+            assert!(caches.iter().all(|c| !c.recording));
+        }
+        let sequential = slots.is_none() && caches.len() == 1;
         let blocks = xs
             .as_flattened()
             .as_chunks::<32>()
@@ -1727,7 +1742,13 @@ impl Layer {
             let chunks = y.as_chunks::<32>().0;
             std::array::from_fn::<_, { V / 32 }, _>(|j| quant(&chunks[j]))
         };
-        let packed: Vec<_> = if sequential {
+        let packed: Vec<_> = if let Some(order) = slots {
+            order
+                .into_iter()
+                .enumerate()
+                .map(|(i, slot)| project((i, &mut caches[slot])))
+                .collect()
+        } else if sequential {
             (0..6).map(|i| project((i, &mut caches[0]))).collect()
         } else {
             #[cfg(feature = "runtime")]
@@ -3766,5 +3787,76 @@ fn profile_window6() {
             });
             eprintln!("layer={id} threads={threads} us_and_ratios={medians:.4?}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+pub(super) fn check_mapped_tail<A: super::linear::Attention + Sync>(m: &A, rounds: usize) {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let mut single: [A::Cache; 6] = Default::default();
+        let mut mapped: [A::Cache; 6] = Default::default();
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..rounds {
+            let slots = [[1, 2, 2, 3, 3, 3], [4, 4, 4, 4, 5, 5], [0, 0, 0, 0, 0, 1]][round % 3];
+            let x = std::array::from_fn(|i| sample(6 * round + i));
+            let mut out = [[[0.; 2048]; 6]; 2];
+            for k in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                out[k] = if k == 0 {
+                    std::array::from_fn(|i| m.step(&mut single[slots[i]], &x[i]))
+                } else {
+                    m.step_slots(&mut mapped, slots, &x)
+                };
+                if round >= 2 {
+                    times[k].push(start.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            for (a, b) in out[0].as_flattened().iter().zip(out[1].as_flattened()) {
+                assert_eq!(a.to_bits(), b.to_bits(), "round {round} {a} vs {b}");
+            }
+        }
+        for i in 0..6 {
+            let x = sample(1000 + i);
+            let a = m.step(&mut single[i], &x);
+            let b = m.step(&mut mapped[i], &x);
+            for (a, b) in a.iter().zip(b) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+        if rounds > 3 {
+            eprintln!(
+                "mapped_tail median ms {:?}",
+                times.map(|mut v| {
+                    v.sort_by(f64::total_cmp);
+                    v[v.len() / 2]
+                })
+            );
+        }
+    });
+}
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn mapped_tail_repeated_slots() {
+    check_mapped_tail(&synthetic_projection_layer(217), 2);
+}
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires UD-Q4_K_M first shard"]
+fn profile_mapped_tail() {
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    use super::linear::Attention;
+    eprintln!("QSA layer 3");
+    check_mapped_tail(&super::qsa::Layer::load(&idx, &mut r, 3).unwrap(), 33);
+    for id in [0, 9] {
+        eprintln!("GDN layer {id}");
+        check_mapped_tail(&Layer::load(&idx, &mut r, id).unwrap(), 33);
     }
 }

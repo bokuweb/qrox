@@ -628,7 +628,15 @@ impl Layer {
     }
     fn run<const N: usize>(&self, caches: &mut [Cache], xs: &[[f32; 2048]; N]) -> [[f32; 2048]; N] {
         assert!(caches.len() == 1 || caches.len() == N);
-        let sequential = caches.len() == 1;
+        self.run_slots(caches, xs, None)
+    }
+    fn run_slots<const N: usize>(
+        &self,
+        caches: &mut [Cache],
+        xs: &[[f32; 2048]; N],
+        slots: Option<[usize; N]>,
+    ) -> [[f32; 2048]; N] {
+        let sequential = caches.len() == 1 && slots.is_none();
         let projections = self.projections(xs, false);
         let (q, kv) = projections.split_at(8192);
         let (k, v) = kv.split_at(512);
@@ -669,7 +677,8 @@ impl Layer {
             return std::array::from_fn(|i| std::array::from_fn(|j| y[j][i]));
         }
         #[cfg(feature = "runtime")]
-        let across = !sequential && caches[0].parallel_rows && crate::parallel::active();
+        let across =
+            slots.is_none() && !sequential && caches[0].parallel_rows && crate::parallel::active();
         #[cfg(not(feature = "runtime"))]
         let across = false;
         #[cfg(feature = "runtime")]
@@ -702,7 +711,10 @@ impl Layer {
             }
         } else {
             for (i, dst) in gated.chunks_exact_mut(4096).enumerate() {
-                attend_row(i, &mut caches[if sequential { 0 } else { i }], dst);
+                let slot = slots
+                    .as_ref()
+                    .map_or(if sequential { 0 } else { i }, |order| order[i]);
+                attend_row(i, &mut caches[slot], dst);
             }
         }
         let y = self.output::<N>(&gated);
@@ -771,6 +783,15 @@ impl Attention for Layer {
     }
     fn step6(&self, c: &mut [Cache], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
         self.run(c, x)
+    }
+    #[cfg(feature = "runtime")]
+    fn step_slots(
+        &self,
+        c: &mut [Cache],
+        slots: [usize; 6],
+        x: &[[f32; 2048]; 6],
+    ) -> [[f32; 2048]; 6] {
+        self.run_slots(c, x, Some(slots))
     }
 }
 
@@ -2130,4 +2151,10 @@ fn future_rows_are_invisible_after_six_appends() {
             assert_eq!(layer.read_row(&cache, &x, q, state, 6), expected);
         }
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn mapped_tail_qsa() {
+    super::gdn::check_mapped_tail(&synthetic_qsa(), 3);
 }
