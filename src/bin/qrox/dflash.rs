@@ -330,7 +330,43 @@ impl Layer {
             })
             .collect()
     }
-    fn forward(
+    fn project(m: &Matrix, x: &[qrox::q8::Block]) -> Vec<[f32; B]> {
+        let mut out = vec![[0.; B]; m.rows];
+        assert!(matvec6(&m.blocks, x, &mut out));
+        out
+    }
+
+    fn silu_blocks(up: &[[f32; B]], gate: &[[f32; B]]) -> Vec<qrox::q8::Block> {
+        assert_eq!(up.len(), gate.len());
+        assert!(up.len().is_multiple_of(32));
+        // Gather one down-projection block at a time. Keep the exact SiLU order.
+        let width = up.len() / 32;
+        (0..B * width)
+            .into_par_iter()
+            .with_min_len(16)
+            .map(|i| {
+                let t = i / width;
+                let base = (i % width) * 32;
+                quant(&std::array::from_fn(|j| {
+                    let g = gate[base + j][t];
+                    up[base + j][t] * (g / (1. + (-g).exp()))
+                }))
+            })
+            .collect()
+    }
+
+    fn paired_mlp(&self, x: &[f32]) -> Vec<f32> {
+        let input = packed_input(x);
+        let (up, gate) = rayon::join(
+            || Self::project(&self.up, &input),
+            || Self::project(&self.gate, &input),
+        );
+        let packed = Self::silu_blocks(&up, &gate);
+        let y = Self::project(&self.down, &packed);
+        (0..B).flat_map(|t| y.iter().map(move |v| v[t])).collect()
+    }
+
+    fn forward<const PAIRED: bool>(
         &self,
         r: &mut [f32],
         history: &[Pair],
@@ -338,14 +374,31 @@ impl Layer {
         attend: impl Fn(&[f32], &[Pair], &[Pair]) -> Vec<f32>,
     ) {
         let (x, p) = self.a.pre(r);
-        let mut q = mm(&self.q, &x);
+        let (mut q, block) = if PAIRED {
+            let input = packed_input(&x);
+            rayon::join(
+                || {
+                    let q = Self::project(&self.q, &input);
+                    (0..B)
+                        .flat_map(|t| q.iter().map(move |v| v[t]))
+                        .collect::<Vec<_>>()
+                },
+                || self.kv(&input, pos),
+            )
+        } else {
+            (mm(&self.q, &x), self.kv(&packed_input(&x), pos))
+        };
         for (i, row) in q.chunks_exact_mut(H).enumerate() {
             rotate(row, &self.qn, pos + i)
         }
-        let block = self.kv(&packed_input(&x), pos);
+
         let a = attend(&q, history, &block);
         self.a.add(r, &mm(&self.o, &a), &p);
         let (x, p) = self.m.pre(r);
+        if PAIRED {
+            self.m.add(r, &self.paired_mlp(&x), &p);
+            return;
+        }
         let mut up = mm(&self.up, &x);
         for (u, g) in up.iter_mut().zip(mm(&self.gate, &x)) {
             *u *= g / (1. + (-g).exp())
@@ -482,7 +535,7 @@ impl State {
             x.extend_from_slice(&mask)
         }
         for (layer, history) in w.layers.iter().zip(&self.kv) {
-            layer.forward(&mut x, history, pos, attention)
+            layer.forward::<true>(&mut x, history, pos, attention)
         }
         for row in x.chunks_exact_mut(H) {
             norm(row, &w.norm)
@@ -761,6 +814,16 @@ mod tests {
     #[test]
     #[ignore = "needs pinned DFlash2 weights"]
     fn profile_dflash_layers() {
+        compare_layers(false);
+    }
+
+    #[test]
+    #[ignore = "needs pinned DFlash2 weights"]
+    fn profile_dflash_paired() {
+        compare_layers(true);
+    }
+
+    fn compare_layers(paired: bool) {
         let w = Weights::load(std::env::var_os("QROX_DFLASH").unwrap()).unwrap();
         let val = |i: usize| ((i * 127 % 331) as f32 - 165.) / 100.;
         let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
@@ -781,15 +844,22 @@ mod tests {
                     let mut x: Vec<_> = (0..B * H).map(val).collect();
                     let start = Instant::now();
                     for l in &w.layers {
-                        l.forward(
-                            &mut x,
-                            &history,
-                            pos,
-                            [attention_per_head, attention_grouped][mode],
-                        )
+                        if paired && mode == 1 {
+                            l.forward::<true>(&mut x, &history, pos, attention)
+                        } else if paired {
+                            l.forward::<false>(&mut x, &history, pos, attention)
+                        } else {
+                            l.forward::<false>(
+                                &mut x,
+                                &history,
+                                pos,
+                                [attention_per_head, attention_grouped][mode],
+                            )
+                        }
                     }
                     times[mode].push(start.elapsed().as_secs_f64() * 1000.);
-                    assert_eq!(&x, reference.get_or_insert_with(|| x.clone()));
+                    let bits: Vec<_> = x.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(&bits, reference.get_or_insert_with(|| bits.clone()));
                     assert!(x.iter().all(|v| v.is_finite()));
                 }
             });
@@ -797,10 +867,43 @@ mod tests {
                 t.sort_by(f64::total_cmp);
                 (t[5] + t[6]) / 2.
             });
-            println!(
-                "threads={} pos={pos} scalar_ms={before:.3} grouped_ms={after:.3}",
-                pool.current_num_threads()
-            );
+            if paired {
+                println!(
+                    "threads={} pos={pos} original_ms={before:.3} paired_ms={after:.3}",
+                    pool.current_num_threads()
+                );
+            } else {
+                println!(
+                    "threads={} pos={pos} scalar_ms={before:.3} grouped_ms={after:.3}",
+                    pool.current_num_threads()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn silu_blocks_match_token_major_quantization() {
+        let values = |seed: usize| {
+            (0..6144)
+                .map(|row| {
+                    std::array::from_fn(|t| ((row * seed + t * 31) % 509) as f32 / 25. - 10.)
+                })
+                .collect::<Vec<[f32; B]>>()
+        };
+        let up = values(13);
+        let gate = values(83);
+        let packed = Layer::silu_blocks(&up, &gate);
+        assert_eq!(packed.len(), B * 192);
+        for t in 0..B {
+            let mut row: Vec<_> = up.iter().map(|v| v[t]).collect();
+            for (u, g) in row.iter_mut().zip(gate.iter().map(|v| v[t])) {
+                *u *= g / (1. + (-g).exp());
+            }
+            for (block, input) in packed[t * 192..].iter().zip(row.as_chunks::<32>().0) {
+                let expected = quant(input);
+                assert_eq!(block.scale, expected.scale);
+                assert_eq!(block.values, expected.values);
+            }
         }
     }
 
