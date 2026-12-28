@@ -17,6 +17,8 @@ struct Execution {
     parallel_mix: bool,
     parallel_ple: bool,
     prefix: bool,
+    tiled_head: bool,
+    prune: bool,
 }
 struct Model {
     layers: Vec<Block>,
@@ -89,6 +91,8 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let prune_flags = flags("QROX_PRUNE_LAST", "1")?;
+    let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
     let options = flags("QROX_GROUPED", "1")?;
     let temporal_flags = flags("QROX_GDN_TEMPORAL", "0")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
@@ -186,6 +190,8 @@ pub fn run(
         pool.broadcast(|_| crate::parallel::PACK_MIN_ROWS.set(min_rows));
         println!("pack_q8={packed:?}");
         let execution = Execution {
+            prune: prune_flags[round % prune_flags.len()],
+            tiled_head: tiled_heads[round % tiled_heads.len()],
             grouped,
             qsa_parallel: parallel,
             share_keys,
@@ -196,6 +202,8 @@ pub fn run(
             parallel_mix: mix[round % mix.len()],
             lookup: lookup[round % lookup.len()],
         };
+        println!("prune_last={}", execution.prune);
+        println!("tiled_head={}", execution.tiled_head);
         println!("ple_parallel={}", execution.parallel_ple);
         println!("mix_parallel={}", execution.parallel_mix);
         let outputs = pool.install(|| {
@@ -214,6 +222,48 @@ pub fn run(
     Ok(())
 }
 type Position<const N: usize> = ([Residual; N], [[f32; 2048]; N]);
+// The final QSA layer has no consumers for unscored residuals.
+// Keep its index pools, rotary keys and values for subsequent positions.
+fn cache_only<const N: usize>(
+    layer: &Linear<qsa::Layer>,
+    cache: &mut [qsa::Cache; N],
+    tile: &[Position<N>],
+    stages: &mut [Duration; 3],
+    schedule: Schedule,
+) {
+    let mut six = |x: &[Residual; 6]| {
+        let start = Instant::now();
+        let a = if matches!(schedule, Schedule::Grouped { parallel_mix: true })
+            && crate::parallel::active()
+        {
+            layer.attn_mix.mix6_parallel(x)
+        } else {
+            layer.attn_mix.mix(x)
+        };
+        stages[0] += start.elapsed();
+        let start = Instant::now();
+        layer.attn.cache_only(cache, &a.map(|b| b.input));
+        stages[1] += start.elapsed();
+    };
+    if N == 6 {
+        for (x, _) in tile {
+            six(x.as_slice().try_into().unwrap())
+        }
+        return;
+    }
+    let (groups, tail) = tile.as_chunks::<6>();
+    for group in groups {
+        six(&std::array::from_fn(|i| group[i].0[0]))
+    }
+    for (x, _) in tail {
+        let start = Instant::now();
+        let a = layer.attn_mix.mix(x);
+        stages[0] += start.elapsed();
+        let start = Instant::now();
+        layer.attn.cache_only(cache, &a.map(|b| b.input));
+        stages[1] += start.elapsed();
+    }
+}
 fn tile_block<A: Attention, const N: usize>(
     m: &Linear<A>,
     cache: &mut [A::Cache; N],
@@ -306,6 +356,7 @@ struct Pass<'a, const C: usize> {
     table: &'a mut BufReader<File>,
     seq: &'a [Vec<u64>],
     seq_prompt: usize,
+    unscored: usize,
     execution: &'a Execution,
     gdn: &'a mut [[gdn::Cache; C]],
     qsa: &'a mut [[qsa::Cache; C]],
@@ -325,6 +376,7 @@ impl Model {
             table,
             seq,
             seq_prompt,
+            unscored,
             execution,
             gdn,
             qsa,
@@ -398,13 +450,16 @@ impl Model {
                     times[1] += timer.elapsed();
                 }
                 Block::Qsa(b) => {
-                    tile_block(
-                        b,
-                        (&mut qsa[l / 4][..N]).try_into().unwrap(),
-                        &mut tile,
-                        &mut stages[1],
-                        schedule,
-                    );
+                    let cache: &mut [_; N] = (&mut qsa[l / 4][..N]).try_into().unwrap();
+                    let skip = if l + 1 == self.layers.len() {
+                        unscored
+                    } else {
+                        0
+                    };
+                    if skip > 0 {
+                        cache_only(b, cache, &tile[..skip], &mut stages[1], schedule);
+                    }
+                    tile_block(b, cache, &mut tile[skip..], &mut stages[1], schedule);
                     times[2] += timer.elapsed();
                 }
             }
@@ -413,8 +468,15 @@ impl Model {
         Ok(tile)
     }
 
-    fn greedy<const N: usize>(&self, x: &[Residual; N]) -> io::Result<[u64; N]> {
+    fn greedy<const N: usize>(&self, x: &[Residual; N], tiled: bool) -> io::Result<[u64; N]> {
         let mixed = self.head.mix(x);
+        if tiled {
+            let packed = mixed
+                .iter()
+                .flat_map(|b| b.input.as_chunks::<32>().0.iter().map(crate::shared::quant))
+                .collect::<Vec<_>>();
+            return crate::parallel::greedy(&self.out.blocks, &packed);
+        }
         let flat = mixed.iter().flat_map(|b| b.input).collect::<Vec<_>>();
         let logits = multiply::<N>(&self.out, &flat);
         let mut best = [f32::NEG_INFINITY; N];
@@ -507,6 +569,13 @@ impl Model {
                 table,
                 seq: &seq,
                 seq_prompt: prompt,
+                unscored: if !execution.prune || snapshot.is_some() {
+                    0
+                } else if replay || end < prompt {
+                    end - pos
+                } else {
+                    end - pos - 1
+                },
                 execution: &execution,
                 gdn: &mut gdn,
                 qsa: &mut qsa,
@@ -544,7 +613,7 @@ impl Model {
             let timer = Instant::now();
             if let Some((old_gdn, old_ple, old_qsa)) = snapshot {
                 let inputs = std::array::from_fn(|i| tile[i].0[0]);
-                let verified = self.greedy::<6>(&inputs)?;
+                let verified = self.greedy::<6>(&inputs, execution.tiled_head)?;
                 let matched = seq[0][pos - 5..]
                     .iter()
                     .zip(&verified)
@@ -566,7 +635,7 @@ impl Model {
                 times[3] += timer.elapsed();
                 continue;
             }
-            let next = self.greedy(x)?;
+            let next = self.greedy(x, execution.tiled_head)?;
             for i in 0..N {
                 seq[i].push(next[i]);
             }

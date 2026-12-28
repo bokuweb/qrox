@@ -150,14 +150,13 @@ fn selected(pooled: &[[f32; 128]], query: &[f32; 512], tokens: usize) -> Vec<usi
         .collect()
 }
 impl Layer {
-    fn attend(
+    fn append(
         &self,
         cache: &mut Cache,
         x: &[f32; 2048],
-        mut q: [f32; 8192],
         mut k: [f32; 512],
         v: [f32; 512],
-    ) -> [f32; 4096] {
+    ) -> (usize, bool) {
         let shared = cache.prefix.keys.len();
         let pos = shared + cache.keys.len();
         #[cfg(feature = "runtime")]
@@ -172,6 +171,38 @@ impl Layer {
             cache.pooled.push(pool);
             cache.pending.clear();
         }
+        for h in k.chunks_exact_mut(256) {
+            norm_rope(h, &self.knorm, pos)
+        }
+        cache.keys.push(k);
+        cache.values.push(v);
+        (pos, parallel)
+    }
+    #[cfg(feature = "runtime")]
+    pub(super) fn cache_only<const N: usize>(&self, caches: &mut [Cache], xs: &[[f32; 2048]; N]) {
+        assert!(caches.len() == 1 || caches.len() == N);
+        let k = multiply::<N>(&self.k, xs.as_flattened());
+        let v = multiply::<N>(&self.v, xs.as_flattened());
+        let sequential = caches.len() == 1;
+        for i in 0..N {
+            self.append(
+                &mut caches[if sequential { 0 } else { i }],
+                &xs[i],
+                std::array::from_fn(|j| k[j][i]),
+                std::array::from_fn(|j| v[j][i]),
+            );
+        }
+    }
+    fn attend(
+        &self,
+        cache: &mut Cache,
+        x: &[f32; 2048],
+        mut q: [f32; 8192],
+        k: [f32; 512],
+        v: [f32; 512],
+    ) -> [f32; 4096] {
+        let shared = cache.prefix.keys.len();
+        let (pos, parallel) = self.append(cache, x, k, v);
         let mut iq = [0.; 512];
         if cache.pooled.len() > POOLS {
             iq = project(parallel, &self.iq, x);
@@ -180,11 +211,6 @@ impl Layer {
             }
         }
         let rows = selected(&cache.pooled, &iq, pos + 1);
-        for h in k.chunks_exact_mut(256) {
-            norm_rope(h, &self.knorm, pos)
-        }
-        cache.keys.push(k);
-        cache.values.push(v);
         let mut y = [0.; 4096];
         let n = rows.len();
         let tile_size = if cache.untiled { n } else { 32 };
@@ -581,4 +607,57 @@ fn frozen_rows_match_private_cache_across_pool_boundaries() {
         assert!(branch.keys.is_empty() && branch.values.is_empty());
         assert_eq!(step(&mut branch, 70), step(&mut original.clone(), 70));
     }
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD for real QSA projections"]
+fn cache_only_preserves_sparse_attention() {
+    use std::time::{Duration, Instant};
+    let path = std::env::var_os("QROX_FIRST_SHARD").unwrap();
+    let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+    let idx = Index::scan(&mut r).unwrap();
+    let model = Layer::load(&idx, &mut r, 3).unwrap();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            let mut full = Cache::default();
+            let mut kv = Cache::default();
+            let mut times = [Duration::ZERO; 2];
+            for t in 0..344 {
+                let x: [[f32; 2048]; 6] = std::array::from_fn(|i| {
+                    std::array::from_fn(|j| (((6 * t + i) * 79 + j * 31) % 997) as f32 / 499. - 1.)
+                });
+                for k in [t % 2, 1 - t % 2] {
+                    let start = Instant::now();
+                    if k == 0 {
+                        std::hint::black_box(model.run(std::slice::from_mut(&mut full), &x));
+                    } else {
+                        model.cache_only(std::slice::from_mut(&mut kv), &x);
+                    }
+                    times[k] += start.elapsed();
+                }
+                assert_eq!(kv.pending, full.pending);
+                if t == 8 {
+                    full.freeze_prefix();
+                    kv.freeze_prefix();
+                }
+            }
+            assert_eq!(kv.prefix.keys, full.prefix.keys);
+            assert_eq!(kv.prefix.values, full.prefix.values);
+            assert_eq!(kv.keys, full.keys);
+            assert_eq!(kv.values, full.values);
+            assert_eq!(kv.pooled, full.pooled);
+            assert!(kv.pooled.len() > POOLS);
+            let next = std::array::from_fn(|i| (i % 29) as f32 / 29. - 0.5);
+            assert_eq!(model.step(&mut full, &next), model.step(&mut kv, &next));
+            println!(
+                "QSA 2064 full_ms={} cache_only_ms={}",
+                times[0].as_millis(),
+                times[1].as_millis()
+            );
+        });
 }

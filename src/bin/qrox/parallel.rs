@@ -50,6 +50,93 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
     split(w, x, out, x.len() / 6, q8::matvec6)
 }
 
+/// Return only the winning vocabulary row per sequence. Each worker keeps
+/// a bounded tile of logits and reduces it before moving to the next tile.
+fn winners<const N: usize>(
+    weights: &[Block],
+    width: usize,
+    project: impl Fn(&[Block], &mut [[f32; N]]) -> bool + Sync,
+) -> std::io::Result<[u64; N]> {
+    use std::io::ErrorKind;
+    const TILE: usize = 256;
+    if width == 0 || weights.is_empty() || !weights.len().is_multiple_of(width) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let chunk = width * TILE;
+    let empty = [(f32::NEG_INFINITY, u64::MAX); N];
+    let score = |(j, w): (usize, &[Block])| -> std::io::Result<_> {
+        let mut buffer = [[0.; N]; TILE];
+        let rows = &mut buffer[..w.len() / width];
+        if !project(w, rows) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut best = empty;
+        for (offset, row) in rows.iter().enumerate() {
+            for i in 0..N {
+                if !row[i].is_finite() {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                if row[i] > best[i].0 {
+                    best[i] = (row[i], (j * TILE + offset) as u64)
+                }
+            }
+        }
+        Ok(best)
+    };
+    // The earlier token wins a tie, independent of the reduction order.
+    let merge = |mut a: [(f32, u64); N], b: [(f32, u64); N]| -> std::io::Result<_> {
+        for i in 0..N {
+            if b[i].0 > a[i].0 || (b[i].0 == a[i].0 && b[i].1 < a[i].1) {
+                a[i] = b[i]
+            }
+        }
+        Ok(a)
+    };
+    let best = if active() {
+        weights
+            .par_chunks(chunk)
+            .enumerate()
+            .map(score)
+            .try_reduce(|| empty, merge)?
+    } else {
+        weights
+            .chunks(chunk)
+            .enumerate()
+            .try_fold(empty, |a, part| merge(a, score(part)?))?
+    };
+    Ok(best.map(|(_, id)| id))
+}
+pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64; N]> {
+    if !matches!(N, 1 | 6) || x.is_empty() || !x.len().is_multiple_of(N) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let width = x.len() / N;
+    if N == 1 {
+        return winners(w, width, |tile, y: &mut [[f32; N]]| {
+            q8::matvec(tile, x, y.as_flattened_mut())
+        });
+    }
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "dotprod"),
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        )
+    ))]
+    if w.len() / width >= PACK_MIN_ROWS.get() {
+        let p: Vec<_> = q8::packed::pack(x).collect();
+        return winners(w, width, |tile, y: &mut [[f32; N]]| {
+            q8::packed::apply(tile, &p, y.as_flattened_mut().as_chunks_mut::<6>().0)
+        });
+    }
+    winners(w, width, |tile, y: &mut [[f32; N]]| {
+        q8::matvec6(tile, x, y.as_flattened_mut().as_chunks_mut::<6>().0)
+    })
+}
+
 #[test]
 fn ragged_chunks_match_serial() {
     let rows = 515;
@@ -142,4 +229,48 @@ fn profile_pack_q8() {
             ts[0][10] as f64 / ts[1][10] as f64
         )
     }
+}
+#[test]
+fn tiled_greedy_ties_tails_and_invalid_values() {
+    let zero = Block {
+        scale: 0x3c00u16.to_le_bytes(),
+        values: [0; 32],
+    };
+    let mut x = [zero; 6];
+    let mut w = vec![zero; 515];
+    let ids = [256, 514, 4, 255, 512, 257];
+    for (i, &id) in ids.iter().enumerate() {
+        x[i].values[i] = 1;
+        w[id].values[i] = 31;
+    }
+    w[513].values[0] = 31;
+    let check = || {
+        assert_eq!(greedy::<1>(&w, &x[..1]).unwrap(), [256]);
+        assert_eq!(greedy::<6>(&w, &x).unwrap(), ids.map(|i| i as u64));
+    };
+    check();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        check();
+        PACK_MIN_ROWS.set(515);
+        check();
+        assert_eq!(greedy::<6>(&w[..4], &x).unwrap(), [0; 6]);
+        assert!(greedy::<6>(&w, &x[..5]).is_err());
+        assert!(greedy::<1>(&w, &x[..2]).is_err());
+        assert!(greedy::<1>(&[], &x[..1]).is_err());
+    });
+    w[500].scale = 0x7e00u16.to_le_bytes();
+    pool.install(|| {
+        assert_eq!(
+            greedy::<6>(&w, &x).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            greedy::<1>(&w, &x[..1]).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    });
 }

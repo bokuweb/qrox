@@ -46,6 +46,8 @@ fn generation_preserves_rust_sequences_across_workers() {
         .env("QROX_PREDICT", "8")
         .env("QROX_THREADS", "1,4")
         .env("QROX_PACK_Q8", "0,1")
+        .env("QROX_TILED_HEAD", "0,1")
+        .env("QROX_PRUNE_LAST", "0,1")
         .output()
         .unwrap();
     assert!(
@@ -78,6 +80,7 @@ fn prefill_preserves_generation_after_two_tiles_and_a_tail() {
         .env("QROX_GROUPED", "0,1,1")
         .env("QROX_GDN_FUSED", "1")
         .env("QROX_GDN_TEMPORAL", "0,0,1")
+        .env("QROX_PRUNE_LAST", "0,1,1")
         .output()
         .unwrap();
     assert!(
@@ -100,6 +103,7 @@ fn lookup_matches_ordinary_generation_after_a_miss() {
         .env("QROX_PREDICT", "48")
         .env("QROX_THREADS", "4,4")
         .env("QROX_LOOKUP", "0,1")
+        .env("QROX_PRUNE_LAST", "0,1")
         .output()
         .unwrap();
     assert!(
@@ -131,6 +135,7 @@ fn common_prefix_matches_private_state_after_branching() {
         .env("QROX_PREDICT", "8")
         .env("QROX_THREADS", "4,4")
         .env("QROX_PREFIX", "0,1")
+        .env("QROX_PRUNE_LAST", "0,1")
         .output()
         .unwrap();
     assert!(
