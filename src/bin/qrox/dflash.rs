@@ -208,6 +208,100 @@ impl Conv {
         }
     }
 }
+fn attention_per_head(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
+    let mut a = vec![0.; B * H];
+    a.par_chunks_mut(128).enumerate().for_each(|(h, y)| {
+        let t = h / 16;
+        let g = (h % 16 / 8) * 128;
+        let query = &q[h * 128..][..128];
+        let keys = history
+            .iter()
+            .chain(&block[..=t])
+            .skip((history.len() + t + 1).saturating_sub(W));
+        let mut scores: Vec<f32> = keys
+            .clone()
+            .map(|(k, _)| {
+                query
+                    .iter()
+                    .zip(&k[g..g + 128])
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>()
+                    / 128f32.sqrt()
+            })
+            .collect();
+        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for s in &mut scores {
+            *s = (*s - max).exp()
+        }
+        let sum = scores.iter().sum::<f32>();
+        for ((_, v), s) in keys.zip(scores) {
+            let w = s / sum;
+            for (dst, val) in y.iter_mut().zip(&v[g..g + 128]) {
+                *dst += val * w
+            }
+        }
+    });
+
+    a
+}
+fn attention(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
+    if history.len() < 128 {
+        attention_per_head(q, history, block)
+    } else {
+        attention_grouped(q, history, block)
+    }
+}
+
+// Eight query heads share one KV head. Vectorize across heads so that
+// every dot product and weighted sum retains its scalar reduction order.
+fn attention_grouped(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
+    let mut a = vec![0.; B * H];
+    a.par_chunks_exact_mut(1024)
+        .enumerate()
+        .for_each(|(group, y)| {
+            let t = group / 2;
+            let g = (group % 2) * 128;
+            let query: [[f32; 8]; 128] =
+                std::array::from_fn(|j| std::array::from_fn(|h| q[group * 1024 + h * 128 + j]));
+            let keys = history
+                .iter()
+                .chain(&block[..=t])
+                .skip((history.len() + t + 1).saturating_sub(W));
+            let mut max = [f32::NEG_INFINITY; 8];
+            let mut scores: Vec<_> = keys
+                .clone()
+                .map(|(k, _)| {
+                    let mut s = [0f32; 8];
+                    for (row, &v) in query.iter().zip(&k[g..g + 128]) {
+                        for h in 0..8 {
+                            s[h] += row[h] * v;
+                        }
+                    }
+                    for h in 0..8 {
+                        s[h] /= 128f32.sqrt();
+                        max[h] = max[h].max(s[h]);
+                    }
+                    s
+                })
+                .collect();
+            let mut sum = [0f32; 8];
+            for s in &mut scores {
+                for h in 0..8 {
+                    s[h] = (s[h] - max[h]).exp();
+                    sum[h] += s[h];
+                }
+            }
+            for ((_, v), s) in keys.zip(scores) {
+                for (h, head) in y.chunks_exact_mut(128).enumerate() {
+                    let w = s[h] / sum[h];
+                    for (dst, val) in head.iter_mut().zip(&v[g..g + 128]) {
+                        *dst += val * w;
+                    }
+                }
+            }
+        });
+    a
+}
 impl Layer {
     fn kv(&self, x: &[f32], pos: usize) -> Vec<Pair> {
         let k = multiply::<B>(&self.k, x);
@@ -220,45 +314,20 @@ impl Layer {
             })
             .collect()
     }
-    fn forward(&self, r: &mut [f32], history: &[Pair], pos: usize) {
+    fn forward(
+        &self,
+        r: &mut [f32],
+        history: &[Pair],
+        pos: usize,
+        attend: impl Fn(&[f32], &[Pair], &[Pair]) -> Vec<f32>,
+    ) {
         let (x, p) = self.a.pre(r);
         let mut q = mm(&self.q, &x);
         for (i, row) in q.chunks_exact_mut(H).enumerate() {
             rotate(row, &self.qn, pos + i)
         }
         let block = self.kv(&x, pos);
-        let mut a = vec![0.; B * H];
-        a.par_chunks_mut(128).enumerate().for_each(|(h, y)| {
-            let t = h / 16;
-            let g = (h % 16 / 8) * 128;
-            let query = &q[h * 128..][..128];
-            let keys = history
-                .iter()
-                .chain(&block[..=t])
-                .skip((history.len() + t + 1).saturating_sub(W));
-            let mut scores: Vec<f32> = keys
-                .clone()
-                .map(|(k, _)| {
-                    query
-                        .iter()
-                        .zip(&k[g..g + 128])
-                        .map(|(a, b)| a * b)
-                        .sum::<f32>()
-                        / 128f32.sqrt()
-                })
-                .collect();
-            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            for s in &mut scores {
-                *s = (*s - max).exp()
-            }
-            let sum = scores.iter().sum::<f32>();
-            for ((_, v), s) in keys.zip(scores) {
-                let w = s / sum;
-                for (dst, val) in y.iter_mut().zip(&v[g..g + 128]) {
-                    *dst += val * w
-                }
-            }
-        });
+        let a = attend(&q, history, &block);
         self.a.add(r, &mm(&self.o, &a), &p);
         let (x, p) = self.m.pre(r);
         let mut up = mm(&self.up, &x);
@@ -368,7 +437,7 @@ impl State {
             x.extend_from_slice(&mask)
         }
         for (layer, history) in w.layers.iter().zip(&self.kv) {
-            layer.forward(&mut x, history, pos)
+            layer.forward(&mut x, history, pos, attention)
         }
         for row in x.chunks_exact_mut(H) {
             norm(row, &w.norm)
@@ -439,6 +508,73 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs pinned DFlash2 weights"]
+    fn profile_dflash_layers() {
+        let w = Weights::load(std::env::var_os("QROX_DFLASH").unwrap()).unwrap();
+        let val = |i: usize| ((i * 127 % 331) as f32 - 165.) / 100.;
+        let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+        for pos in [96, 956, 4127] {
+            let history: Vec<Pair> = (0..pos.min(W))
+                .map(|i| {
+                    (
+                        std::array::from_fn(|j| val(i * KV + j)),
+                        std::array::from_fn(|j| val(i + j * 17)),
+                    )
+                })
+                .collect();
+            let mut times = [Vec::new(), Vec::new()];
+            let mut reference = None;
+            pool.install(|| {
+                for step in 0..24 {
+                    let mode = [0, 1, 1, 0][step % 4];
+                    let mut x: Vec<_> = (0..B * H).map(val).collect();
+                    let start = Instant::now();
+                    for l in &w.layers {
+                        l.forward(
+                            &mut x,
+                            &history,
+                            pos,
+                            [attention_per_head, attention_grouped][mode],
+                        )
+                    }
+                    times[mode].push(start.elapsed().as_secs_f64() * 1000.);
+                    assert_eq!(&x, reference.get_or_insert_with(|| x.clone()));
+                    assert!(x.iter().all(|v| v.is_finite()));
+                }
+            });
+            let [before, after] = times.map(|mut t| {
+                t.sort_by(f64::total_cmp);
+                (t[5] + t[6]) / 2.
+            });
+            println!(
+                "threads={} pos={pos} scalar_ms={before:.3} grouped_ms={after:.3}",
+                pool.current_num_threads()
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_matches_scalar_attention() {
+        let val = |i: usize| ((i * 19 % 127) as f32 - 63.) / 31.;
+        let q: Vec<_> = (0..H * B).map(val).collect();
+        let pairs: Vec<Pair> = (0..W + B)
+            .map(|i| {
+                (
+                    std::array::from_fn(|j| val(i * KV + j)),
+                    std::array::from_fn(|j| val(i + j * 13)),
+                )
+            })
+            .collect();
+        let block = &pairs[W..];
+        for n in [0, 17, 127, 128, W - 3, W] {
+            let history = &pairs[..n];
+            let a = attention_per_head(&q, history, block);
+            assert_eq!(a, attention_grouped(&q, history, block));
+            assert_eq!(a, attention(&q, history, block));
+        }
+    }
     #[test]
     fn only_consecutive_weak_batches_pause() {
         let mut state = State::default();
