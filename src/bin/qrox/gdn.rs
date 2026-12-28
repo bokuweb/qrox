@@ -2665,11 +2665,11 @@ fn profile_direct_checkpoint() {
     } else {
         synthetic_projection_layer(513)
     };
-    fn run<const N: usize>(layer: &Layer, real: bool) {
+    fn run<const N: usize>(layer: &Layer, real: bool, tuned: bool) {
         let mut live: [Vec<[Cache; N]>; 2] = std::array::from_fn(|_| {
             vec![std::array::from_fn(|_| Cache {
-                temporal: true,
-                stripe: true,
+                temporal: tuned,
+                stripe: tuned,
                 ..Cache::default()
             })]
         });
@@ -2725,7 +2725,7 @@ fn profile_direct_checkpoint() {
             (t[8] + t[9]) as f64 / 2.
         });
         println!(
-            "direct_real={real} n={N} layer_us={old} direct_us={new} speedup={:.3}",
+            "direct_real={real} tuned={tuned} n={N} layer_us={old} direct_us={new} speedup={:.3}",
             old / new
         );
     }
@@ -2734,13 +2734,17 @@ fn profile_direct_checkpoint() {
         .stack_size(8 << 20)
         .build()
         .unwrap();
+    pool.install(|| {
+        run::<1>(&layer, file.is_some(), false);
+        run::<6>(&layer, file.is_some(), false);
+    });
     pool.broadcast(|_| {
         KEEP_SIX.set(true);
         PREFETCH_SIX.set(true);
     });
     pool.install(|| {
-        run::<1>(&layer, file.is_some());
-        run::<6>(&layer, file.is_some());
+        run::<1>(&layer, file.is_some(), true);
+        run::<6>(&layer, file.is_some(), true);
     });
 }
 
