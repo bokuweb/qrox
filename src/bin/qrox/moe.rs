@@ -158,7 +158,6 @@ impl Matrix {
 }
 #[cfg(feature = "runtime")]
 impl Matrix {
-    // Leave a pair instead of a single input when a group has five entries.
     fn project_group<const K: usize, const R: usize>(
         &self,
         x: &[[Input; K]],
@@ -167,13 +166,35 @@ impl Matrix {
     ) {
         let mut offset = 0;
         if self.0 == 14 {
-            while matches!(x.len() - offset, 3 | 5..) {
-                assert!(q6::matvec_group::<K, R, 3>(
-                    &self.1,
-                    x[offset..].first_chunk().unwrap(),
-                    out[offset..].first_chunk_mut().unwrap()
-                ));
-                offset += 3;
+            macro_rules! project_q6 {
+                ($n:literal) => {{
+                    assert!(q6::matvec_group::<K, R, $n>(
+                        &self.1,
+                        x[offset..].first_chunk().unwrap(),
+                        out[offset..].first_chunk_mut().unwrap()
+                    ));
+                    offset += $n;
+                }};
+            }
+            // Share each weight block across up to six activations. Split
+            // seven as 4+3 so the last input need not reread the matrix alone.
+            const WIDE_Q6: bool = cfg!(any(
+                all(target_arch = "aarch64", target_feature = "dotprod"),
+                all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512bw",
+                    target_feature = "avx2"
+                )
+            ));
+            while x.len() - offset >= 3 {
+                match x.len() - offset {
+                    4 | 7 if WIDE_Q6 => project_q6!(4),
+                    5 if WIDE_Q6 => project_q6!(5),
+                    6.. if WIDE_Q6 => project_q6!(6),
+                    4 => break, // Two pairs on the portable fallback.
+                    _ => project_q6!(3),
+                }
             }
         }
         if matches!(self.0, 12 | 13) && SHARE_Q45.get() {
@@ -913,15 +934,29 @@ fn grouped_projections_match_individual_experts() {
             for (dst, q) in expected.iter_mut().zip(&inputs) {
                 m.apply(q, dst);
             }
-            for n in (1..=9).chain([30, 36]) {
+            for n in (1..=9).chain([12, 13, 30, 36]) {
                 let mut actual = vec![[0.; ROWS]; n];
                 m.project_group(&inputs[..n], &mut actual, true);
-                assert_eq!(actual, expected[..n], "kind={kind} K={K} sequences={n}");
+                assert!(
+                    actual
+                        .as_flattened()
+                        .iter()
+                        .zip(expected[..n].as_flattened())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "kind={kind} K={K} sequences={n}"
+                );
                 actual.fill([f32::NAN; ROWS]);
                 let old = SHARE_Q45.replace(true);
                 m.project_group(&inputs[..n], &mut actual, false);
                 SHARE_Q45.set(old);
-                assert_eq!(actual, expected[..n], "kind={kind} K={K} sequences={n}");
+                assert!(
+                    actual
+                        .as_flattened()
+                        .iter()
+                        .zip(expected[..n].as_flattened())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "kind={kind} K={K} sequences={n}"
+                );
             }
         }
     }
