@@ -1,0 +1,128 @@
+namespace qrox_gdn
+
+// 16 consecutive weights share a signed scale in GGUF Q6_K.
+@inline
+priv fn unpack(w: [u8], p: u64, g: u64) -> simd<i8, 16> {
+    let lo = std.simd.i8x16.load(w, p + (g/8)*64 + (g%4)*16)
+    let hi = std.simd.i8x16.load(w, p + 128 + (g/8)*32 + (g%2)*16)
+    let a = (lo >> std.simd.i8x16.splat(((g/4)%2*4).to_i8())) & std.simd.i8x16.splat(15)
+    let b = (hi >> std.simd.i8x16.splat(((g/2)%4*2).to_i8())) & std.simd.i8x16.splat(3)
+    (a | (b << std.simd.i8x16.splat(4))) - std.simd.i8x16.splat(32)
+}
+
+priv fn expand(w: [u8]) -> Vec<simd<i8, 16>> {
+    let v: Vec<simd<i8, 16>> = Vec.with_capacity(65536)
+    for i in 0..4096 {
+        for g in 0..16 {
+            v.push(unpack(w, i*210, g))
+        }
+    }
+    v
+}
+
+@inline
+priv fn group_dot(w: [u8], x: [u8], i: u64, k: u64, g: u64) -> i32 {
+    let p = i*210
+    let a = unpack(w, p, g)
+    let b = std.simd.i8x16.load(x, k*256 + g*16)
+    let dot4 = std.simd.i8x16.sdot(std.simd.i32x4.splat(0), a, b)
+    std.simd.i32x4.reduce_add(dot4) * w[p+192+g].to_i8().to_i32()
+}
+
+@inline
+priv fn project(w: [u8], x: [u8], packed: [simd<i8, 16>], mut y: [f32]) {
+    for r in 0..2048 {
+        let sum: f32 = 0.0
+        for k in 0..2 {
+            let i = r*2 + k
+            let p = i*210
+            let total: i32 = 0
+            if packed.len() == 0 {
+                for h in 0..2 {
+                    let base = h * 8
+                    total = total + group_dot(w, x, i, k, base + 0)
+                    total = total + group_dot(w, x, i, k, base + 1)
+                    total = total + group_dot(w, x, i, k, base + 2)
+                    total = total + group_dot(w, x, i, k, base + 3)
+                    total = total + group_dot(w, x, i, k, base + 4)
+                    total = total + group_dot(w, x, i, k, base + 5)
+                    total = total + group_dot(w, x, i, k, base + 6)
+                    total = total + group_dot(w, x, i, k, base + 7)
+                }
+            } else {
+                for g in 0..16 {
+                    let a = packed[i*16+g]
+                    let b = std.simd.i8x16.load(x, k*256 + g*16)
+                    let dot4 = std.simd.i8x16.sdot(std.simd.i32x4.splat(0), a, b)
+                    total = total + std.simd.i32x4.reduce_add(dot4) * w[p+192+g].to_i8().to_i32()
+                }
+            }
+            let bits = w[p+208].to_u16() | (w[p+209].to_u16() << 8)
+            let d = std.f16.from_bits(bits).to_f32() * 0.002
+            sum = sum + total.to_f32() * d
+        }
+        y[r] = sum
+    }
+}
+
+priv fn verify(y: [f32], raw: [u8]) {
+    for r in 0..2048 {
+        let i = r*4
+        let bits = raw[i].to_u32() | (raw[i+1].to_u32() << 8) | (raw[i+2].to_u32() << 16) | (raw[i+3].to_u32() << 24)
+        assert y[r] == std.f32.from_bits(bits)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read("../build/q6.bin")?
+    assert raw.len() == 868864
+    let w = raw[..860160]
+    let x = raw[860160..860672]
+    let expected = raw[860672..]
+    let y: Vec<f32> = Vec.with_capacity(2048)
+    for _ in 0..2048 {
+        y.push(0.0)
+    }
+    let start = std.sys.Clock.now()
+    let packed = expand(w)
+    let elapsed = std.sys.Clock.now() - start
+    std.sys.Stdio.eprintln("expand_ns=$elapsed")
+    let empty: Vec<simd<i8, 16>> = Vec.with_capacity(0)
+    for mode in 0..2 {
+        let times: Vec<u64> = Vec.with_capacity(21)
+        for i in 0..23 {
+            let t = std.sys.Clock.now()
+            if mode == 0 {
+                project(w, x, empty, mut y)
+            } else {
+                project(w, x, packed, mut y)
+            }
+            let ns = std.sys.Clock.now() - t
+            verify(y, expected)
+            if i >= 2 {
+                times.push(ns)
+            }
+        }
+        times.sort()
+        let median = times[10]
+        std.sys.Stdio.eprintln("mode=$mode median_ns=$median")
+    }
+    0
+}
+
+test "Q6 low and high planes cover all 256 signed weights" {
+    let raw: Vec<u8> = Vec.with_capacity(210)
+    for i in 0..210 {
+        raw.push(((i*73 + 19) % 256).to_u8())
+    }
+    for g in 0..16 {
+        let lanes = std.simd.i8x16.to_array(unpack(raw, 0, g))
+        for j in 0..16 {
+            let i = g*16+j
+            let lo = raw[i/128*64 + i%64].to_u64() >> ((i/64)%2*4)
+            let hi = raw[128 + i/128*32 + i%32].to_u64() >> ((i/32)%4*2)
+            let expected = ((lo & 15) | ((hi & 3) << 4)).to_i32() - 32
+            assert lanes[j].to_i32() == expected
+        }
+    }
+}

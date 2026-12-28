@@ -1,0 +1,29 @@
+name: Blood and Rust Q6 comparison
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Blood release and run synthetic CPU tests
+        run: |
+          lscpu | grep '^Model name'
+          mkdir -p build/compiler
+          curl -fsSL --retry 2 https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz -o build/compiler.tar.gz
+          echo '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  build/compiler.tar.gz' | sha256sum -c -
+          tar xzf build/compiler.tar.gz -C build/compiler
+          export PATH="$PWD/build/compiler:$PATH"
+          RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
+          rustc --edition 2021 -C panic=abort -C target-cpu=native -O benches/blood_fixture.rs --extern qrox=target/release/libqrox.rlib -o build/blood_fixture
+          cd blood
+          blood test --release
+          blood bench --samples 21
+          for seed in 0 127 255; do
+            (cd .. && build/blood_fixture --synthetic "$seed")
+            blood run --release qrox_gdn.main
+          done
