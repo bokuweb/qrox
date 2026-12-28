@@ -6,6 +6,10 @@ on:
         description: Skip non-EPYC hosts before building
         type: boolean
         default: false
+      balance:
+        description: Compare Expert scheduling on 30 and 120 prompt positions
+        type: boolean
+        default: false
       iqfold:
         description: Compare IQ4_XS shared column reductions
         type: boolean
@@ -37,6 +41,13 @@ jobs:
           if [[ "${{ inputs.epyc_only }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           export RUSTFLAGS="-C target-cpu=native"
           rustc -C target-cpu=native --print cfg | grep -E 'avx512(vnni|bw)' || true
+          if [[ "${{ inputs.balance }}" == true ]]; then
+            cargo test --locked --release --bin qrox expert_cuts
+            for i in 1 2 3; do
+              cargo test --locked --release --bin qrox profile_expert_balance -- --ignored --nocapture
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.iqfold }}" == true ]]; then
             if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
             export QROX_ROUTES_ONLY=1 QROX_PROFILE_IQFOLD=1

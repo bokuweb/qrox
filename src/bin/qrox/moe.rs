@@ -364,6 +364,7 @@ fn tile<const R: usize, const N: usize, W: Sync + Copy>(
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static BALANCE_EXPERTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static GROUP_HALVES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static JOIN_PROJECTIONS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -681,6 +682,36 @@ fn group_run(
 type ExpertGroup<'a> = (&'a [(usize, usize)], &'a mut [[f32; 2048]]);
 
 #[cfg(feature = "runtime")]
+fn expert_cut(len: usize, limit: usize) -> usize {
+    // A seven-position remainder is projected as 4+3. Keep this boundary
+    // across task splits instead of adding a one-position matrix scan.
+    if len == limit + 1 {
+        limit - 2
+    } else {
+        limit
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn expert_cuts_preserve_six_way_passes() {
+    for limit in (6..=240).step_by(6) {
+        for len in limit + 1..=240 {
+            let mut left = len;
+            let mut passes = 0;
+            while left > limit {
+                let n = expert_cut(left, limit);
+                assert!((2..=limit).contains(&n));
+                passes += n.div_ceil(6);
+                left -= n;
+            }
+            assert!(left >= 2);
+            assert_eq!(passes + left.div_ceil(6), len.div_ceil(6));
+        }
+    }
+}
+
+#[cfg(feature = "runtime")]
 fn dispatch_groups(
     mut groups: Vec<ExpertGroup<'_>>,
     experts: &[[Matrix; 3]],
@@ -690,17 +721,34 @@ fn dispatch_groups(
     spread: bool,
 ) {
     use rayon::prelude::*;
-    if chunk {
-        // Split only at projection boundaries, including the 4+3 tail.
-        // Output slices stay in router permutation order.
+    let limit = if chunk {
+        Some(6)
+    } else if BALANCE_EXPERTS.get()
+        && inputs.len() > 6
+        && !EXPERT8.get()
+        && !LANES16.get()
+        && !Q45_LANES16.get()
+    {
+        // Aim for at least six tasks per worker for a fully skewed tile.
+        // Leave short groups intact so one worker can reuse its hot weights.
+        Some(
+            (inputs.len() * 8)
+                .div_ceil(36 * rayon::current_num_threads())
+                .max(2)
+                * 6,
+        )
+    } else {
+        None
+    };
+    if let Some(limit) = limit {
         let original = groups.len();
         for i in 0..original {
-            if groups[i].0.len() <= 6 {
+            if groups[i].0.len() <= limit {
                 continue;
             }
             let (mut g, mut dst) = std::mem::take(&mut groups[i]);
-            while g.len() > 6 {
-                let n = if g.len() == 7 { 4 } else { 6 };
+            while g.len() > limit {
+                let n = expert_cut(g.len(), limit);
                 let (rows, rest) = dst.split_at_mut(n);
                 groups.push((&g[..n], rows));
                 g = &g[n..];
@@ -2012,6 +2060,26 @@ fn group_halves_match_full_rows() {
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
+#[ignore = "synthetic 30- and 120-position expert scheduling benchmark"]
+fn profile_expert_balance() {
+    profile_groups(HEAVY_BINS, "balance30");
+    profile_groups(
+        [13, 15, 13, 5, 4, 6, 2, 4, 1, 0, 0, 1, 0, 0, 1],
+        "balance15",
+    );
+    // Median peak fan-out from 78 complete 120-position route histograms.
+    profile_groups(
+        [
+            31, 16, 13, 6, 5, 4, 3, 1, 4, 4, 2, 0, 1, 2, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0,
+            2, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ],
+        "balance82",
+    );
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
 #[ignore = "synthetic 30-position expert width benchmark"]
 fn profile_expert8() {
     profile_groups(HEAVY_BINS, "expert8");
@@ -2048,7 +2116,9 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
         .enumerate()
         .flat_map(|(i, n)| std::iter::repeat_n(i + 1, n))
         .collect();
-    let positions = if name.starts_with("halves") || name == "expert_spread6" {
+    let positions = if name == "balance82" {
+        120
+    } else if name.starts_with("halves") || name == "expert_spread6" {
         6
     } else {
         30
@@ -2071,6 +2141,7 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
             .map(|i| fixture(kind, size, (14, 210), i as u32 + 7))
             .unzip();
         let mut inputs = inputs;
+        inputs.truncate(positions);
         while inputs.len() < positions {
             let i = inputs.len();
             inputs.push(std::array::from_fn(|j| {
@@ -2086,6 +2157,9 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
                     JOIN_PROJECTIONS.set(name.ends_with("_join"));
                     GROUP_HALVES.set(enabled);
                 });
+            }
+            if name.starts_with("balance") {
+                pool.broadcast(|_| BALANCE_EXPERTS.set(enabled));
             }
             let chunk = enabled && name == "expert_chunks";
             if name == "expert8" {

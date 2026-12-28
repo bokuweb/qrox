@@ -460,6 +460,7 @@ pub fn run(
     let lanes16 = flags("QROX_Q6_LANES16", "0")?;
     let expert8 = flags("QROX_EXPERT8", "0")?;
     let spreads = flags("QROX_EXPERT_SPREAD", "0")?;
+    let balances = flags("QROX_EXPERT_BALANCE", "0")?;
     let chunks = flags("QROX_EXPERT_CHUNKS", "0")?;
     let wide_q45_flags = flags("QROX_WIDE_Q45", "0")?;
     // Both fixed widths won on two AMD VNNI hosts. Keep other CPUs opt-in.
@@ -808,7 +809,9 @@ pub fn run(
             q45_lanes16[round % q45_lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
         println!("q6_lanes16={lanes} q45_lanes16={q45_lanes}");
         let eight = expert8[round % expert8.len()] && !chunk_groups;
-        println!("expert8={eight}");
+        let balance =
+            balances[round % balances.len()] && !chunk_groups && !eight && !lanes && !q45_lanes;
+        println!("expert8={eight} expert_balance={balance}");
         let share = eight || share_q45[round % share_q45.len()];
         let fold = share && qrox::q6::HAS_LANES16 && fold_flags[round % fold_flags.len()];
         let q45_columns = fold && column_flags[round % column_flags.len()];
@@ -828,6 +831,7 @@ pub fn run(
             crate::moe::Q45_COLUMNS.set(q45_columns);
             crate::moe::Q45_LANES16.set(q45_lanes);
             crate::moe::EXPERT8.set(eight);
+            crate::moe::BALANCE_EXPERTS.set(balance);
             crate::moe::GROUP_HALVES.set(group_halves);
             crate::moe::JOIN_PROJECTIONS.set(join_projections);
             crate::moe::REUSE_OUTPUTS.set(reuse_outputs);
