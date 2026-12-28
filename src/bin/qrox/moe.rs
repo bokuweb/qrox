@@ -382,6 +382,7 @@ thread_local! {
     pub(super) static Q45_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_Q45: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static FIXED_K: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
@@ -460,7 +461,22 @@ impl Matrix {
         out: &mut [[f32; R]],
         wide: bool,
     ) {
-        self.project_rows(&self.1, x, out, wide);
+        // Finish all activation passes on a small panel while it is cache-hot.
+        // Keep each dot product and its quantization blocks intact.
+        const PANEL: usize = 128;
+        if x.len() > 6 && R > PANEL && R.is_multiple_of(PANEL) && ROW_CACHE.get() {
+            let bytes = self.1.len() / (R / PANEL);
+            assert_eq!(bytes * (R / PANEL), self.1.len());
+            let mut tmp = vec![[0.; PANEL]; x.len()];
+            for (i, w) in self.1.chunks_exact(bytes).enumerate() {
+                self.project_rows(w, x, &mut tmp, wide);
+                for (dst, src) in out.iter_mut().zip(&tmp) {
+                    dst[i * PANEL..(i + 1) * PANEL].copy_from_slice(src);
+                }
+            }
+        } else {
+            self.project_rows(&self.1, x, out, wide);
+        }
     }
     fn project_rows<const K: usize, const R: usize>(
         &self,
@@ -1482,7 +1498,7 @@ fn normalized_top_eight() {
 fn grouped_projections_match_individual_experts() {
     use super::gguf::ExpertData;
     fn check<const K: usize>() {
-        const ROWS: usize = 128;
+        const ROWS: usize = 256;
         let mut seed = 0u32;
         let mut byte = || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1546,6 +1562,7 @@ fn grouped_projections_match_individual_experts() {
                     let fold = Q45_FOLD.replace(enabled);
                     let columns = Q45_COLUMNS.replace(columns_enabled);
                     let q45 = Q45_LANES16.replace(enabled);
+                    let panels = ROW_CACHE.replace(matches!(n, 7 | 13 | 17 | 36));
                     let eight = EXPERT8.replace(enabled);
                     let old = SHARE_Q45.replace(true);
                     let iq = SHARE_IQ4.replace(true);
@@ -1556,6 +1573,7 @@ fn grouped_projections_match_individual_experts() {
                     Q45_FOLD.set(fold);
                     Q45_COLUMNS.set(columns);
                     Q45_LANES16.set(q45);
+                    ROW_CACHE.set(panels);
                     EXPERT8.set(eight);
                     SHARE_Q45.set(old);
                     SHARE_IQ4.set(iq);
@@ -2331,6 +2349,7 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
         SHARE_Q45.set(true);
         SHARE_IQ4.set(true);
     });
+    let panels = std::env::var_os("QROX_PROFILE_PANELS").is_some();
     let mut times: [Vec<u128>; 6] = Default::default();
     let mut visits = [0usize; 6];
     let mut passes = [0usize; 6];
@@ -2350,10 +2369,15 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
         let mut expected = None;
         for shift in 0..6 {
             let mode = (round + shift) % 6;
-            let width = [6, 30, 120, 240, 240, 240][mode];
+            let width = if panels {
+                [30, 30, 120, 120, 240, 240][mode]
+            } else {
+                [6, 30, 120, 240, 240, 240][mode]
+            };
             pool.broadcast(|_| {
-                LANES16.set(mode >= 4);
-                Q45_LANES16.set(mode == 5);
+                ROW_CACHE.set(panels && mode % 2 == 1);
+                LANES16.set(!panels && mode >= 4);
+                Q45_LANES16.set(!panels && mode == 5);
             });
             let start = Instant::now();
             let out = pool.install(|| match width {
@@ -2404,6 +2428,13 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
         t.sort_unstable();
         t[9]
     });
+    if panels {
+        println!(
+            "panel_width source={source} kinds={:?} us_30_120_240_pairs={us:?}",
+            layer.experts[0].each_ref().map(|m| m.0)
+        );
+        return;
+    }
     println!(
         "prefill_width source={source} kinds={:?} mean_groups={:?} modeled_passes6={:?} lanes16_supported={} us_6_30_120_240_q6_q645={us:?}",
         layer.experts[0].each_ref().map(|m| m.0),

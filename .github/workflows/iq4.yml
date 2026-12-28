@@ -18,6 +18,10 @@ on:
         description: Profile Q8_K activation packing on recorded single and six-position routes
         type: boolean
         default: false
+      panels:
+        description: Compare cache-sized Expert panels on 30, 120 and 240 positions
+        type: boolean
+        default: false
       width:
         description: Compare 6 to 240 prompt positions on identical synthetic inputs
         type: boolean
@@ -64,6 +68,11 @@ jobs:
             for i in 1 2 3; do
               cargo test --locked --release --bin qrox -- profile_simd_quant profile_full_ffn --ignored --nocapture --test-threads=1
             done
+            exit 0
+          fi
+          if [[ "${{ inputs.panels }}" == true ]]; then
+            cargo test --locked --release --bin qrox grouped_projections_match_individual_experts
+            QROX_PROFILE_PANELS=1 QROX_PROFILE_WIDTH=1 cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture --test-threads=1
             exit 0
           fi
           if [[ "${{ inputs.width }}" == true ]]; then

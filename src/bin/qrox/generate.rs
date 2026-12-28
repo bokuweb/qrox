@@ -464,6 +464,7 @@ pub fn run(
     let column_flags = flags("QROX_Q45_COLUMNS", "0")?;
     let q45_lanes16 = flags("QROX_Q45_LANES16", "0")?;
     let lanes16 = flags("QROX_Q6_LANES16", "0")?;
+    let panel_flags = flags("QROX_EXPERT_PANELS", "0")?;
     let expert8 = flags("QROX_EXPERT8", "0")?;
     let spreads = flags("QROX_EXPERT_SPREAD", "0")?;
     let balances = flags("QROX_EXPERT_BALANCE", "0")?;
@@ -817,10 +818,11 @@ pub fn run(
         let q45_lanes =
             q45_lanes16[round % q45_lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
         println!("q6_lanes16={lanes} q45_lanes16={q45_lanes}");
+        let panels = panel_flags[round % panel_flags.len()] && !chunk_groups;
         let eight = expert8[round % expert8.len()] && !chunk_groups;
         let balance =
             balances[round % balances.len()] && !chunk_groups && !eight && !lanes && !q45_lanes;
-        println!("expert8={eight} expert_balance={balance}");
+        println!("expert8={eight} expert_balance={balance} expert_panels={panels}");
         let share = eight || share_q45[round % share_q45.len()];
         let fold = share && qrox::q6::HAS_LANES16 && fold_flags[round % fold_flags.len()];
         let q45_columns = fold && column_flags[round % column_flags.len()];
@@ -839,6 +841,7 @@ pub fn run(
             crate::moe::Q45_FOLD.set(fold);
             crate::moe::Q45_COLUMNS.set(q45_columns);
             crate::moe::Q45_LANES16.set(q45_lanes);
+            crate::moe::ROW_CACHE.set(panels);
             crate::moe::EXPERT8.set(eight);
             crate::moe::BALANCE_EXPERTS.set(balance);
             crate::moe::GROUP_HALVES.set(group_halves);
