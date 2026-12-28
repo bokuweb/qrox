@@ -37,7 +37,7 @@ jobs:
         run: |
           if [[ "${{ inputs.recovery }}" == true ]]; then
             for rep in 1 2; do
-              cargo test --release --locked --bin qrox -- profile_recovery_pair --ignored --nocapture --test-threads=1
+              cargo test --release --locked --bin qrox -- recovery_pair wide_recovery_matches_serial_at_tile_boundaries --include-ignored --nocapture --test-threads=1
             done
             exit 0
           fi

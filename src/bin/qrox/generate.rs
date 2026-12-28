@@ -400,9 +400,12 @@ pub fn run(
     if zmm4_flags.contains(&true) && !NATIVE_VNNI {
         return Err(invalid());
     }
+    let recover_flags = flags("QROX_GDN_RECOVER_PAIR", "0")?;
     let keep_flags = flags("QROX_GDN_KEEP6", "0")?;
     let prefetch6_flags = flags("QROX_GDN_PREFETCH6", "0")?;
-    if (prefetch6_flags.contains(&true) || keep_flags.contains(&true))
+    if (recover_flags.contains(&true)
+        || prefetch6_flags.contains(&true)
+        || keep_flags.contains(&true))
         && !cfg!(all(target_arch = "x86_64", target_feature = "avx512f"))
     {
         return Err(invalid());
@@ -657,7 +660,8 @@ pub fn run(
         let zmm4 = zmm4_flags[round % zmm4_flags.len()];
         println!("gdn_zmm4={zmm4}");
         let keep = prefetch6 || keep_flags[round % keep_flags.len()];
-        println!("gdn_keep6={keep} gdn_prefetch6={prefetch6}");
+        let recover_pair = recover_flags[round % recover_flags.len()];
+        println!("gdn_keep6={keep} gdn_prefetch6={prefetch6} gdn_recover_pair={recover_pair}");
         let stripe = keep || stripe_flags[round % stripe_flags.len()];
         println!("gdn_stripe={stripe}");
         let temporal = stripe || temporal_flags[round % temporal_flags.len()];
@@ -878,6 +882,7 @@ pub fn run(
             crate::shared::SIMD_QUANT.set(simd);
             crate::shared::Q8_EVEN.set(even);
             crate::moe::FIXED_K.set([fixed.0, fixed.1]);
+            gdn::RECOVER_PAIR.set(recover_pair);
             gdn::KEEP_SIX.set(keep);
             gdn::PREFETCH_SIX.set(prefetch6);
             gdn::PAIR_ROWS.set(pair);

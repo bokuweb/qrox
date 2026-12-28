@@ -419,6 +419,7 @@ fn fused(row: &mut [f32; D], q: &[f32; D], k: &[f32; D], decay: f32, val: f32, b
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub static RECOVER_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PREFETCH_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static KEEP_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REG_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1375,6 +1376,10 @@ impl Layer {
     // through the accepted prefix, without materializing Q, Z or readouts.
     #[cfg(feature = "runtime")]
     fn recover(&self, before: &mut Cache, bas: &[[f32; 6]; 64], qkv: &[[f32; 6]], keep: usize) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        if RECOVER_PAIR.get() {
+            return self.recover_impl::<true>(before, bas, qkv, keep);
+        }
         self.recover_impl::<false>(before, bas, qkv, keep);
     }
 
@@ -3273,9 +3278,35 @@ fn wide_recovery_matches_serial_at_tile_boundaries() {
     }
 }
 
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512f"
+))]
+#[test]
+fn recovery_pair_matches_rust() {
+    check_recovery_kernel(recover_pair);
+    let prev = RECOVER_PAIR.replace(true);
+    short_batched_recovery_matches_serial();
+    wide_recovery_matches_serial_at_tile_boundaries();
+    RECOVER_PAIR.set(prev);
+}
+
 #[cfg(all(test, feature = "runtime", qrox_blood))]
 #[test]
 fn blood_recovery_matches_rust() {
+    check_recovery_kernel(recover_blood);
+}
+
+#[cfg(all(
+    test,
+    feature = "runtime",
+    any(qrox_blood, all(target_arch = "x86_64", target_feature = "avx512f"))
+))]
+fn check_recovery_kernel(
+    candidate: impl Fn(&mut [f32], &[[f32; D]; 6], &[[f32; D]; 6], &[f32; 6], &[f32; 6], usize),
+) {
     let keys = std::array::from_fn(|t| std::array::from_fn(|i| sample(t)[i]));
     let values = std::array::from_fn(|t| std::array::from_fn(|i| sample(t + 12)[i]));
     let decay = [0.97, 0.6, 0.5, 0.92, 0.8, 0.75];
@@ -3284,7 +3315,7 @@ fn blood_recovery_matches_rust() {
     let mut b = a.clone();
     for keep in 1..=6 {
         recover_rust(&mut a, &keys, &values, &decay, &beta, keep);
-        recover_blood(&mut b, &keys, &values, &decay, &beta, keep);
+        candidate(&mut b, &keys, &values, &decay, &beta, keep);
         assert!(
             a.iter()
                 .zip(&b)
