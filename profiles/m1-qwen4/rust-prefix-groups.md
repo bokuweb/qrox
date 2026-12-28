@@ -54,3 +54,32 @@ awk 'BEGIN{for(r=0;r<6;r++){for(t=0;t<944;t++)printf "%d ",100+(7919*t+(t>=600?1
 QROX_THREADS=4,4 QROX_PREFIX_GROUPS=0,1 QROX_PREDICT=8 target/release/qrox "$QROX_FIRST_SHARD" --generate6 build/groups-long.ids >build/tree-long.log
 QROX_THREADS=4,4 QROX_PREFIX_GROUPS=1,0 QROX_PREDICT=8 target/release/qrox "$QROX_FIRST_SHARD" --generate6 build/groups-long.ids >build/tree-reverse.log
 ```
+
+## 分岐後のKV共有
+
+6件のうち一部が共有する入力についても、QSAのキーと値を分岐点で読み取り専用にし、親の区間をArcで参照する。各系列は次の分岐までの書き込み領域を確保し、最後の分岐後は生成の終端まで確保する。プールの状態と分岐後の書き込みは系列ごとに独立している。既存のグループ選択条件は変更していない。
+
+### M1 Proでの合成測定
+
+最初の600位置が共通で、その先を3件ずつ2組で共有する。分岐処理はQSA 1層、各4回の中央値。KVはキーと値の確保容量を10層に換算し、プール、GDN、モデル本体を含まない。プロセスの実メモリ使用量は未評価。
+
+| 組ごとの共有終端 | 予約終端 | 分岐時間（複製→共有） | KV容量（複製→共有） |
+|---:|---:|---:|---:|
+| 944 | 963 | 1192 → 43 µs | 108.52 → 54.77 MiB |
+| 4000 | 5779 | 3022 → 146 µs | 1237.27 → 706.02 MiB |
+
+読み取りも別に測定した。UD-Q4_K_Mの第3ブロック（0起算）の実重み、合成KV、4スレッド、6系列。先頭半分が全件共通、残り半分が組ごとに共通。その後に系列ごとに0〜5位置を追加。36ステップを交互に実行し、全出力と末尾のKV、プール状態が一致した。最初の5ステップを除いた中央値を3回計測した。
+
+| 開始位置 | 各系列に複製（µs） | 組ごとに共有（µs） |
+|---:|---:|---:|
+| 64 | 1705 / 1666 / 1657 | 1710 / 1652 / 1653 |
+| 956 | 3263 / 2905 / 2886 | 3278 / 2876 / 2824 |
+| 4096 | 6713 / 5886 / 5931 | 6347 / 5746 / 5871 |
+
+```sh
+cargo test --release --locked --bin qrox profile_subgroup_kv -- --ignored --nocapture
+PROFILE_SUBGROUP_KV=1 cargo test --release --locked --bin qrox profile_qsa_rows -- --ignored --nocapture
+QROX_THREADS=4 QROX_PREFIX_GROUPS=1 QROX_PREDICT=8 target/release/qrox "$QROX_FIRST_SHARD" --generate6 profiles/m1-qwen4/groups6.ids
+```
+
+最後の実モデル測定では変更前（b786ab8）と変更後で全48出力IDが一致した。6件の合計完了時間は32.61秒と32.06秒。どちらも初回出力までに40万件以上のメジャーページフォルトがあり、各1回のため速度改善の根拠には使えない。

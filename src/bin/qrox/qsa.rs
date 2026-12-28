@@ -37,9 +37,37 @@ pub struct Layer {
 
 #[derive(Default)]
 struct Prefix {
+    parent: Option<std::sync::Arc<Prefix>>,
+    start: usize,
     keys: Vec<[f32; 512]>,
     values: Vec<[f32; 512]>,
 }
+impl Prefix {
+    fn len(&self) -> usize {
+        self.start + self.keys.len()
+    }
+
+    // Each fork adds a nonempty span and consumes a new lane (at most five).
+    #[inline]
+    fn segment(&self, i: usize) -> &Self {
+        let mut node = self;
+        while i < node.start {
+            node = node.parent.as_deref().unwrap();
+        }
+        node
+    }
+    #[inline]
+    fn key(&self, i: usize) -> &[f32; 512] {
+        let node = self.segment(i);
+        &node.keys[i - node.start]
+    }
+    #[inline]
+    fn value(&self, i: usize) -> &[f32; 512] {
+        let node = self.segment(i);
+        &node.values[i - node.start]
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Cache {
     prefix: std::sync::Arc<Prefix>,
@@ -65,7 +93,7 @@ impl Cache {
     // The prefix lives in its own allocation. A cloned branch may already
     // contain private rows. reserve_exact takes an additional row count.
     pub(super) fn reserve_to(&mut self, end: usize) {
-        let extra = end.saturating_sub(self.prefix.keys.len() + self.keys.len());
+        let extra = end.saturating_sub(self.prefix.len() + self.keys.len());
         self.keys.reserve_exact(extra);
         self.values.reserve_exact(extra);
         if !self.dense {
@@ -76,8 +104,11 @@ impl Cache {
 
     // Move the common KV rows once. Each branch owns its pooling state and tail.
     pub(super) fn freeze_prefix(&mut self) {
-        assert!(self.prefix.keys.is_empty());
+        let start = self.prefix.len();
+        assert!(!self.keys.is_empty());
         self.prefix = std::sync::Arc::new(Prefix {
+            start,
+            parent: (start != 0).then(|| self.prefix.clone()),
             keys: std::mem::take(&mut self.keys),
             values: std::mem::take(&mut self.values),
         });
@@ -102,7 +133,7 @@ impl Cache {
     }
     pub(super) fn rewind(&mut self, pos: usize, pending: Vec<[f32; 128]>) {
         assert_eq!(pending.len(), if self.dense { 0 } else { pos % 4 });
-        let tail = pos.checked_sub(self.prefix.keys.len()).unwrap();
+        let tail = pos.checked_sub(self.prefix.len()).unwrap();
         self.keys.truncate(tail);
         self.values.truncate(tail);
         self.pooled.truncate(pos / 4);
@@ -259,7 +290,7 @@ impl Layer {
         mut k: [f32; 512],
         v: [f32; 512],
     ) -> (usize, bool, Rotation) {
-        let shared = cache.prefix.keys.len();
+        let shared = cache.prefix.len();
         let pos = shared + cache.keys.len();
         #[cfg(feature = "runtime")]
         let parallel = !cache.serial && pos >= 128 && crate::parallel::active();
@@ -390,7 +421,7 @@ impl Layer {
         k: [f32; 512],
         v: [f32; 512],
     ) -> [f32; 4096] {
-        let shared = cache.prefix.keys.len();
+        let shared = cache.prefix.len();
         let (pos, parallel, r) = self.append(cache, x, k, v);
         let mut iq = [0.; 512];
         if cache.pooled.len() > POOLS {
@@ -419,7 +450,7 @@ impl Layer {
                 for (group, queries) in heads.chunks_exact(width * 512).enumerate() {
                     for (t, &i) in rows.iter().enumerate() {
                         let key = if i < shared {
-                            &cache.prefix.keys[i]
+                            cache.prefix.key(i)
                         } else {
                             &cache.keys[i - shared]
                         };
@@ -437,7 +468,7 @@ impl Layer {
                     for (head, score) in heads.chunks_exact(512).zip(scores.chunks_exact_mut(n)) {
                         for (s, &i) in score[tile * tile_size..].iter_mut().zip(ids) {
                             let key = if i < shared {
-                                &cache.prefix.keys[i]
+                                cache.prefix.key(i)
                             } else {
                                 &cache.keys[i - shared]
                             };
@@ -464,7 +495,7 @@ impl Layer {
                     let mut values: [&[f32; 256]; 32] = [&[0.; 256]; 32];
                     for (slot, &i) in values.iter_mut().zip(ids) {
                         let row = if i < shared {
-                            &cache.prefix.values[i]
+                            cache.prefix.value(i)
                         } else {
                             &cache.values[i - shared]
                         };
@@ -486,7 +517,7 @@ impl Layer {
                     for (dst, score) in output.chunks_exact_mut(256).zip(scores.chunks_exact(n)) {
                         for (&i, &weight) in ids.iter().zip(&score[tile * tile_size..]) {
                             let row = if i < shared {
-                                &cache.prefix.values[i]
+                                cache.prefix.value(i)
                             } else {
                                 &cache.values[i - shared]
                             };
@@ -976,11 +1007,19 @@ fn profile_qsa_rows() {
         .build()
         .unwrap();
     pool.install(|| {
+        let groups = std::env::var_os("PROFILE_SUBGROUP_KV").is_some();
         for start in [64, 956, 4096] {
             let mut base: [Cache; 6] = Default::default();
             for (i, c) in base.iter_mut().enumerate() {
                 for t in 0..start + i {
-                    let x = super::gdn::sample(t + 17 * i);
+                    let lane = if groups && t < start / 2 {
+                        0
+                    } else if groups && t < start {
+                        i % 2
+                    } else {
+                        i
+                    };
+                    let x = super::gdn::sample(t + 17 * lane);
                     c.keys.push(x[..512].try_into().unwrap());
                     c.values.push(x[512..1024].try_into().unwrap());
                     if t % 4 == 3 {
@@ -991,8 +1030,39 @@ fn profile_qsa_rows() {
                 }
             }
             let mut caches = [base.clone(), base];
-            for c in &mut caches[1] {
-                c.parallel_rows = true;
+            if groups {
+                for (shared, lanes) in caches.iter_mut().enumerate() {
+                    let mut root = Cache::default();
+                    root.keys = lanes[0].keys[..start / 2].to_vec();
+                    root.values = lanes[0].values[..start / 2].to_vec();
+                    root.freeze_prefix();
+                    for (i, c) in lanes.iter_mut().enumerate() {
+                        c.keys.drain(..start / 2);
+                        c.values.drain(..start / 2);
+                        c.prefix = root.prefix.clone();
+                        if shared == 1 {
+                            let k = c.keys.split_off(start - start / 2);
+                            let v = c.values.split_off(start - start / 2);
+                            if i < 2 {
+                                c.freeze_prefix();
+                            }
+                            c.keys = k;
+                            c.values = v;
+                        }
+                    }
+                    if shared == 1 {
+                        for i in 2..6 {
+                            lanes[i].prefix = lanes[i % 2].prefix.clone();
+                        }
+                    }
+                    for c in lanes {
+                        c.reserve_to(start + 42);
+                    }
+                }
+            } else {
+                for c in &mut caches[1] {
+                    c.parallel_rows = true;
+                }
             }
             let mut times = [vec![], vec![]];
             for t in 0..36 {
@@ -1012,9 +1082,12 @@ fn profile_qsa_rows() {
             }
             for (a, b) in caches[0].iter().zip(&caches[1]) {
                 assert!(
-                    a.keys == b.keys
-                        && a.values == b.values
-                        && a.pooled == b.pooled
+                    (if groups {
+                        a.keys[start - start / 2..] == b.keys
+                            && a.values[start - start / 2..] == b.values
+                    } else {
+                        a.keys == b.keys && a.values == b.values
+                    }) && a.pooled == b.pooled
                         && a.pending == b.pending
                 );
             }
@@ -1022,10 +1095,14 @@ fn profile_qsa_rows() {
                 v.sort_by(f64::total_cmp);
                 v[15]
             });
-            eprintln!(
-                "start={start} heads_us={a:.1} rows_us={b:.1} ratio={:.3}",
-                a / b
-            );
+            if groups {
+                eprintln!("start={start} private_us={a:.1} shared_us={b:.1}");
+            } else {
+                eprintln!(
+                    "start={start} heads_us={a:.1} rows_us={b:.1} ratio={:.3}",
+                    a / b
+                );
+            }
         }
     });
 }
@@ -1622,4 +1699,87 @@ fn profile_qsa_panels() {
         assert_eq!(kv, layer.projections(&x, true));
         assert_eq!(one, layer.step(&mut Cache::default(), &x[0]));
     });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn nested_forks_preserve_rows_and_rewind() {
+    let layer = test_layer();
+    let step = |cache: &mut Cache, t| {
+        let x = super::gdn::sample(t);
+        layer.attend(
+            cache,
+            &x,
+            std::array::from_fn(|i| x[i % 2048]),
+            x[..512].try_into().unwrap(),
+            x[512..1024].try_into().unwrap(),
+        )
+    };
+    let mut reference = Cache::default();
+    let mut branch = Cache::default();
+    for t in 0..31 {
+        if [3, 10, 16, 22, 29].contains(&t) {
+            let parent = branch.prefix.clone();
+            branch.freeze_prefix();
+            if t > 3 {
+                assert!(std::sync::Arc::ptr_eq(
+                    branch.prefix.parent.as_ref().unwrap(),
+                    &parent
+                ));
+            }
+            let mut sibling = branch.clone();
+            assert!(sibling.keys.is_empty() && sibling.values.is_empty());
+            let pending = sibling.checkpoint();
+            step(&mut sibling, t + 70);
+            sibling.rewind(t, pending);
+            assert_eq!(step(&mut sibling, t), step(&mut reference.clone(), t));
+        }
+        branch.share_values = t % 2 == 0;
+        branch.share_keys = t % 3 == 0;
+        assert_eq!(step(&mut branch, t), step(&mut reference, t));
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore]
+fn profile_subgroup_kv() {
+    use std::time::Instant;
+    for (global, split, end) in [(600, 944, 963), (600, 4000, 5779)] {
+        for share in [false, true, true, false, false, true, true, false] {
+            let mut root = Cache::default();
+            root.keys.resize(global, [1.; 512]);
+            root.values.resize(global, [2.; 512]);
+            root.freeze_prefix();
+            let mut lanes: [Cache; 6] = std::array::from_fn(|_| root.clone());
+            for i in [0, 1] {
+                let c = &mut lanes[i];
+                c.reserve_to(if share { split } else { end });
+                c.keys.resize(split - global, [3.; 512]);
+                c.values.resize(split - global, [4.; 512]);
+                c.pooled.resize(split / 4, [5.; 128]);
+            }
+            let now = Instant::now();
+            for i in [0, 1] {
+                if share {
+                    lanes[i].freeze_prefix();
+                    lanes[i].reserve_to(end);
+                }
+                for j in [i + 2, i + 4] {
+                    lanes[j] = lanes[i].clone();
+                    lanes[j].reserve_to(end);
+                }
+            }
+            let elapsed = now.elapsed();
+            let rows = global
+                + if share { 2 * (split - global) } else { 0 }
+                + lanes.iter().map(|c| c.keys.capacity()).sum::<usize>();
+            std::hint::black_box(&lanes);
+            println!(
+                "split={split} share={share} fork_us={} kv_mib_10={:.2}",
+                elapsed.as_micros(),
+                rows as f64 * 10. / 256.
+            );
+        }
+    }
 }

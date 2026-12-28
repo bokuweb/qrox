@@ -3056,13 +3056,25 @@ impl Model {
         } else {
             0
         };
-        let end_for = |i: usize| ids[i].len() + count - 1 + pad;
+        // Reserve only through the next fork. Frozen spans keep their
+        // allocation, so reserving through decode here would waste the tail.
+        let forks: Vec<_> = spans
+            .iter()
+            .filter(|s| !s.copies.is_empty())
+            .map(|s| (s.slot, s.stop))
+            .collect();
+        let end_for = |i: usize, pos: usize| {
+            forks
+                .iter()
+                .find(|&&(slot, stop)| slot == i && stop > pos)
+                .map_or(ids[i].len() + count - 1 + pad, |&(_, stop)| stop)
+        };
         for layer in &mut qsa {
             if prefix > 0 {
                 layer[0].reserve_to(prefix);
             } else {
                 for (i, c) in layer.iter_mut().enumerate() {
-                    c.reserve_to(end_for(i));
+                    c.reserve_to(end_for(i, 0));
                 }
             }
         }
@@ -3161,13 +3173,19 @@ impl Model {
                             end,
                         )?;
                     }
+                    if !copies.is_empty() {
+                        for layer in &mut qsa {
+                            layer[slot].freeze_prefix();
+                            for &j in &copies {
+                                layer[j] = layer[slot].clone();
+                                layer[j].reserve_to(end_for(j, stop));
+                            }
+                            layer[slot].reserve_to(end_for(slot, stop));
+                        }
+                    }
                     for j in copies {
                         for layer in &mut gdn {
                             layer[j] = layer[slot].clone();
-                        }
-                        for layer in &mut qsa {
-                            layer[j] = layer[slot].clone();
-                            layer[j].reserve_to(end_for(j));
                         }
                         states[j] = states[slot].clone();
                     }
@@ -3476,9 +3494,9 @@ impl Model {
                     for layer in &mut qsa {
                         layer[0].freeze_prefix();
                         fork(layer, &roots);
-                        layer[0].reserve_to(end_for(0));
+                        layer[0].reserve_to(end_for(0, prefix));
                         for &j in &roots {
-                            layer[j].reserve_to(end_for(j));
+                            layer[j].reserve_to(end_for(j, prefix));
                         }
                     }
                     fork(&mut states, &roots);
