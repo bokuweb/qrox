@@ -370,8 +370,7 @@ thread_local! {
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
-    #[cfg(test)]
-    static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -404,14 +403,16 @@ fn project_k<const N: usize>(w: &[u8], x: &[Input], y: &mut [f32]) -> bool {
 }
 
 struct Matrix(u32, super::gguf::ExpertData);
+// Four columns already fill a complete reduction in a single block.
+#[cfg(feature = "runtime")]
+pub(super) const Q6_TWO_WIDTHS: usize = (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6);
 #[cfg(feature = "runtime")]
 fn centered_q6<const K: usize, const N: usize>(
     w: &[u8],
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
-    #[cfg(test)]
-    if Q6_TWO.get() & (1 << N) != 0 {
+    if matches!(N, 2 | 3 | 5 | 6) && Q6_TWO.get() & (1 << N) != 0 {
         return match N {
             2 => q6::matvec_two_blocks::<K, N, 4>(w, x, y),
             3 => q6::matvec_two_blocks::<K, N, 6>(w, x, y),
@@ -2644,7 +2645,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     Q6_FUSED.set(true);
                     Q6_FOLD.set(true);
                     Q6_CENTERED.set(6);
-                    Q6_TWO.set([0, 4, 108][mode]);
+                    Q6_TWO.set([0, 1 << 2, Q6_TWO_WIDTHS][mode]);
                     return;
                 }
                 if iqfold {

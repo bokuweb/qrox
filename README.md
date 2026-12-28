@@ -113,7 +113,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 [Q6_K の16入力 SIMD](profiles/rust-q6-lanes16.md) は `QROX_PREFILL120=1 QROX_Q6_LANES16=1` で試せる。Xeon 8573C の全 Q6_K 合成 FFN で、120位置版からさらに18.1%短縮。
 [Q4_K・Q5_K の16入力 SIMD](profiles/rust-q45-lanes16.md) は `QROX_PREFILL120=1 QROX_Q45_LANES16=1` で試せる。Xeon 6973P-C の合成 FFN で、Q6_K のみ16入力化した状態からさらに6.8〜14.2%短縮。
 
-AMD 向けの AVX-512 VNNI・BW・AVX2 ビルドでは、Rust の生成時に [Q6_K の入力和補正と水平加算](profiles/rust-q6-packed.md) を自動選択する。単独リクエストでは1入力の行列積に連続4ブロック版も使う。6並列では使わない。従来の Q6_K に戻すには `QROX_Q6_FUSED=0` を指定する。
+AMD 向けの AVX-512 VNNI・BW・AVX2 ビルドでは、Rust の生成時に [Q6_K の入力和補正と水平加算](profiles/rust-q6-packed.md) を自動選択する。単独リクエストでは1入力の行列積に連続4ブロック版も使う。6並列では2・3・5・6位置から選ばれた Expert に連続2ブロック版を使う。この変更だけを無効にするには `QROX_Q6_TWO=0`、従来の Q6_K に戻すには `QROX_Q6_FUSED=0` を指定する。
 
 [Q6_K の16ビット補正](profiles/rust-q6-packed.md) は `QROX_Q6_PACKED=1` で有効になる。補正配列の容量は半分になる。EPYC の合成 FFN では `QROX_Q6_CENTERED=small` と併用して6位置で改善したが、単独と30位置では改善が安定せず、既定は無効。
 

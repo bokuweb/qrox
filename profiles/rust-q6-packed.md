@@ -73,10 +73,27 @@ UD-Q4_K_M の単独・6並列の Expert 選択をそれぞれ96件再生した�
 
 4行同時版を連続4ブロック版に置き換えた。gate/up は同じ行の4ブロック、down は2行の計4ブロックをまとめる。重みの再配置や複製は不要。CPU が異なるため両実装の直接比較はできない。
 
-AMD の AVX-512 VNNI・BW・AVX2 ビルドでは単独リクエストに mode 7、6並列に mode 6 を選ぶ。リクエスト単位の選択なので入力処理にも適用される。長文入力への影響、実モデル全体の速度、c7a.8xlarge での効果は未確認。Q6 の各設定または QROX_EXPERT8 を明示すると自動選択は解除される。通常版は `QROX_Q6_FUSED=0`、mode 7 は mode 6 の2変数に `QROX_Q6_BLOCKS4=1` を追加する。
+AMD の AVX-512 VNNI・BW・AVX2 ビルドでは単独リクエストに mode 7、6並列に mode 6 と末尾の連続2ブロック版を選ぶ。リクエスト単位の選択なので入力処理にも適用される。長文入力への影響、実モデル全体の速度、c7a.8xlarge での効果は未確認。Q6 の各設定または QROX_EXPERT8 を明示すると自動選択は解除される。通常版は `QROX_Q6_FUSED=0`、mode 7 は mode 6 の2変数に `QROX_Q6_BLOCKS4=1` を追加する。
 
 ログの `routes batch=6 kind=14` は通常版比、`fold batch=6 kind=14` は直前のモード比。単独は `batch=1`。
 
 ```sh
 QROX_ROUTES_ONLY=1 RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox profile_full_ffn -- --ignored --nocapture
+```
+
+## 複数入力の Q6_K を2ブロックずつ集計
+
+[EPYC 9V74 の実行ログ](https://github.com/bokuweb/qrox/actions/runs/52348821762)。4スレッドで UD-Q4_K_M の6位置の選択記録から96件を再生し、合成入力と全行列 Q6_K の合成重みを使用した。選択された Expert の処理と出力の加算を含む。ルーター、共有 Expert、Attention、モデル全体の生成時間は含まない。各試行で全6×2048要素が有限かつビット一致した。
+
+| 適用する共有位置数 | 従来比の中央値 1回目 | 2回目 | 3回目 | 短縮した件数 / 96 |
+|---|---:|---:|---:|---|
+| 2 | 0.9948 | 0.9801 | 0.9919 | 50, 59, 53 |
+| 2・3・5・6 | 0.9689 | 0.9726 | 0.9733 | 60, 61, 64 |
+
+この測定の mode 0 は従来の入力和補正と水平加算（上の mode 6）。mode 1 は2位置、mode 2 は2・3・5・6位置で、隣接する2ブロックの整数積和をまとめて水平加算する。4位置は既に1ブロックで4列を処理するため従来どおり。スケールはブロックごとに適用し、浮動小数点の加算順を保つ。追加の重み配列は不要。測定した96件では延べ1699グループ中935グループが対象だった。
+
+AMD AVX-512 VNNI・BW・AVX2 ビルドの6並列で自動選択する。単独の既定値は変更しない。`QROX_Q6_TWO=0` でこの変更だけを無効化できる。`QROX_Q6_TWO=1` は入力和補正と水平加算も有効にする。既存の Q6 設定または `QROX_EXPERT8` を指定した場合、2ブロック版の自動選択も解除する。実モデルや長文入力での改善幅は未測定。
+
+```sh
+QROX_ROUTES_ONLY=1 QROX_PROFILE_TWO=1 RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox profile_full_ffn -- --ignored --nocapture
 ```
