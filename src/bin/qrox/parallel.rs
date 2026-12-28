@@ -27,6 +27,17 @@ fn split<T: Send, U: Sync>(
     })
 }
 pub fn matvec(w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
+    if w.len() >= 262144 && PACK_SINGLE.get() {
+        let packed = x.iter().map(q8::Single::pack).collect::<Vec<_>>();
+        let kernel: fn(&[Block], &[q8::Single], &mut [f32]) -> bool = match SINGLE_ROWS.get() {
+            2 => q8::single_rows::<2>,
+            8 => q8::single_rows::<8>,
+            12 => q8::single_rows::<12>,
+            16 => q8::single_rows::<16>,
+            _ => q8::single_rows::<4>,
+        };
+        return split(w, &packed, out, x.len(), kernel);
+    }
     split(w, x, out, x.len(), single_kernel())
 }
 pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
@@ -39,6 +50,7 @@ pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
     }
 }
 thread_local! {
+    pub static PACK_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(4)};
     pub static EXPAND_Q8: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub static PACK_MIN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };

@@ -219,6 +219,7 @@ pub fn run(
     let key_flags = flags("QROX_QSA_KEYS", "0")?;
     let branch_flags = flags("QROX_PREFIX_GROUPS", "0")?;
     let prefix_flags = flags("QROX_PREFIX", "1")?;
+    let one_pack = flags("QROX_PACK_SINGLE", "0")?;
     let gates = flags("QROX_FUSE_GATE", "0")?;
     let sums = flags("QROX_TILE_SUM", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
@@ -349,6 +350,8 @@ pub fn run(
         } else {
             println!("prefill6={grouped}");
         }
+        let pack_single = one_pack[round % one_pack.len()];
+        println!("pack_single={pack_single}");
         let gate = gates[round % gates.len()];
         println!("fuse_gate={gate}");
         let sum = sums[round % sums.len()];
@@ -442,6 +445,7 @@ pub fn run(
             crate::moe::FIXED_K.set([fixed.0, fixed.1]);
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);
+            crate::parallel::PACK_SINGLE.set(pack_single);
             crate::parallel::SINGLE_ROWS.set(single);
             crate::parallel::EXPAND_Q8.set(expand);
             crate::parallel::PACK_MIN_ROWS.set(min_rows)

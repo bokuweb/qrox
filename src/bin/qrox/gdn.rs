@@ -1190,3 +1190,70 @@ fn profile_rows(reg: bool) {
         );
     }
 }
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD and a release build"]
+fn profile_gdn_stages() {
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    for layer in [0, 17, 38] {
+        let m = Layer::load(&idx, &mut r, layer).unwrap();
+        pool.install(|| measure_stages(&m, layer));
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn measure_stages(m: &Layer, layer: u32) {
+    let mut cache = Cache::default();
+    let mut reference = Cache::default();
+    let mut stages: [[Vec<f64>; 6]; 2] = Default::default();
+    crate::parallel::SINGLE_ROWS.set(if cfg!(target_arch = "aarch64") { 2 } else { 4 });
+    for t in 0..208 {
+        let x = sample(t);
+        let mode = usize::from(matches!(t % 4, 1 | 2));
+        crate::parallel::PACK_SINGLE.set(mode == 1);
+        let start = Instant::now();
+        let blocks = x.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
+        let mut ba = [0.; 64];
+        let mut qkv = vec![0.; 12288];
+        assert!(matvec(&m.ba.blocks, &blocks, &mut ba));
+        let a = Instant::now();
+        assert!(matvec(&m.qkvz.blocks, &blocks, &mut qkv));
+        let b = Instant::now();
+        let inp = m.convolve(&mut cache.history, ba, qkv);
+        let c = Instant::now();
+        let packed = m.packed_heads(&mut cache.state, &inp);
+        let d = Instant::now();
+        let mut out = [0.; 2048];
+        assert!(matvec(&m.out.blocks, &packed, &mut out));
+        let end = Instant::now();
+        crate::parallel::PACK_SINGLE.set(false);
+        assert_eq!(out, m.step(&mut reference, &x));
+        if t >= 8 {
+            for (v, time) in
+                stages[mode]
+                    .iter_mut()
+                    .zip([a - start, b - a, c - b, d - c, end - d, end - start])
+            {
+                v.push(time.as_secs_f64() * 1e6);
+            }
+        }
+    }
+    assert_eq!(cache.state.0, reference.state.0);
+    assert_eq!(cache.history.past, reference.history.past);
+    for (mode, stages) in stages.into_iter().enumerate() {
+        let [ba, qkvz, conv, state, out, total] = stages.map(|mut v| {
+            v.sort_unstable_by(f64::total_cmp);
+            (v[49] + v[50]) * 0.5
+        });
+        println!("pack={mode} layer={layer} ba_us={ba:.2} qkvz_us={qkvz:.2} conv_us={conv:.2} state_us={state:.2} out_us={out:.2} total_us={total:.2}");
+    }
+}

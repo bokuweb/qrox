@@ -57,6 +57,121 @@ fn partial_bytes(a: &[i8; 32], b: &[i8; 32]) -> core::arch::aarch64::int32x4_t {
     }
 }
 
+/// One activation block shared by every row of a decode projection.
+#[repr(C)]
+pub struct Single {
+    values: [i8; 32],
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    correction: [i32; 8],
+    scale: f32,
+}
+impl Single {
+    pub fn pack(x: &Block) -> Self {
+        Self {
+            values: x.values,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            correction: lane_correction(&x.values),
+            scale: scale(x),
+        }
+    }
+}
+#[cfg(any(test, target_arch = "x86_64"))]
+#[allow(dead_code)]
+fn lane_correction(x: &[i8; 32]) -> [i32; 8] {
+    core::array::from_fn(|i| -128 * x[4 * i..4 * i + 4].iter().map(|&v| v as i32).sum::<i32>())
+}
+trait Activation {
+    fn bytes(&self) -> &[i8; 32];
+    fn factor(&self) -> f32;
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    fn bias(&self, xv: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i;
+}
+impl Activation for Single {
+    #[inline(always)]
+    fn bytes(&self) -> &[i8; 32] {
+        &self.values
+    }
+    #[inline(always)]
+    fn factor(&self) -> f32 {
+        self.scale
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    #[inline(always)]
+    fn bias(&self, _: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
+        // Eight signed correction lanes correspond to the eight VNNI groups.
+        unsafe { core::arch::x86_64::_mm256_loadu_si256(self.correction.as_ptr().cast()) }
+    }
+}
+impl Activation for Block {
+    #[inline(always)]
+    fn bytes(&self) -> &[i8; 32] {
+        &self.values
+    }
+    #[inline(always)]
+    fn factor(&self) -> f32 {
+        #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+        return native_scale(self);
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        {
+            use core::arch::x86_64::*;
+            return unsafe {
+                _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
+                    u16::from_le_bytes(self.scale) as i32,
+                )))
+            };
+        }
+        #[allow(unreachable_code)]
+        scale(self)
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    #[inline(always)]
+    fn bias(&self, xv: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
+        use core::arch::x86_64::*;
+        unsafe {
+            _mm256_sub_epi32(
+                _mm256_setzero_si256(),
+                _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(-128), xv),
+            )
+        }
+    }
+}
+
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512vnni",
@@ -65,30 +180,22 @@ fn partial_bytes(a: &[i8; 32], b: &[i8; 32]) -> core::arch::aarch64::int32x4_t {
     target_feature = "fma"
 ))]
 #[inline(always)]
-fn rows<const N: usize>(matrix: &[Block], input: &[Block], out: &mut [f32]) {
+fn rows<const N: usize>(matrix: &[Block], input: &[impl Activation], out: &mut [f32]) {
     use core::arch::x86_64::*;
     // VNNI multiplies unsigned by signed. Add 128 to weights with XOR,
     // then start every row at -128 * sum(x) in each four-byte lane.
     unsafe {
-        let half = |b: &Block| {
-            _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
-                u16::from_le_bytes(b.scale) as i32
-            )))
-        };
         let mut acc = [_mm256_setzero_ps(); N];
         let bias = _mm256_set1_epi8(-128);
         for (k, x) in input.iter().enumerate() {
-            let dx = half(x);
-            let xv = _mm256_loadu_si256(x.values.as_ptr().cast());
-            let correction = _mm256_sub_epi32(
-                _mm256_setzero_si256(),
-                _mm256_dpbusd_epi32(_mm256_setzero_si256(), bias, xv),
-            );
+            let dx = x.factor();
+            let xv = _mm256_loadu_si256(x.bytes().as_ptr().cast());
+            let correction = x.bias(xv);
             for r in 0..N {
                 let w = matrix.get_unchecked(r * input.len() + k);
                 let wv = _mm256_xor_si256(_mm256_loadu_si256(w.values.as_ptr().cast()), bias);
                 let v = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, wv, xv));
-                acc[r] = _mm256_fmadd_ps(v, _mm256_set1_ps(dx * half(w)), acc[r]);
+                acc[r] = _mm256_fmadd_ps(v, _mm256_set1_ps(dx * w.factor()), acc[r]);
             }
         }
         for (&v, y) in acc.iter().zip(out) {
@@ -111,17 +218,22 @@ fn native_scale(b: &Block) -> f32 {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 #[inline(always)]
-fn rows<const N: usize>(matrix: &[Block], input: &[Block], out: &mut [f32]) {
+fn rows<const N: usize>(matrix: &[Block], input: &[impl Activation], out: &mut [f32]) {
+    arm_rows::<N, _>(matrix, input, out)
+}
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[inline(always)]
+fn arm_rows<const N: usize, A: Activation>(matrix: &[Block], input: &[A], out: &mut [f32]) {
     use core::arch::aarch64::*;
     // Even and odd blocks have independent accumulators. Keep the four
     // partial sums in registers until the row is finished.
     unsafe {
         let mut acc = [[vdupq_n_f32(0.); N]; 2];
-        let mut add = |k: usize, x: &Block, lane: usize| {
-            let dx = native_scale(x);
+        let mut add = |k: usize, x: &A, lane: usize| {
+            let dx = x.factor();
             for r in 0..N {
                 let w = matrix.get_unchecked(r * input.len() + k);
-                let v = vcvtq_f32_s32(partial_bytes(&w.values, &x.values));
+                let v = vcvtq_f32_s32(partial_bytes(&w.values, x.bytes()));
                 acc[lane][r] = vfmaq_n_f32(acc[lane][r], v, dx * native_scale(w));
             }
         };
@@ -150,14 +262,20 @@ fn rows<const N: usize>(matrix: &[Block], input: &[Block], out: &mut [f32]) {
     )
 )))]
 #[inline(always)]
-fn rows<const N: usize>(matrix: &[Block], input: &[Block], out: &mut [f32]) {
+fn rows<const N: usize>(matrix: &[Block], input: &[impl Activation], out: &mut [f32]) {
     let mut sums = [0f32; N];
     for (k, x) in input.iter().enumerate() {
-        let dx = scale(x);
+        let dx = x.factor();
         for r in 0..N {
             // matvec checked the full product, and this group has N rows.
             let w = unsafe { matrix.get_unchecked(r * input.len() + k) };
-            sums[r] += scalar(w, x) as f32 * (dx * scale(w));
+            sums[r] += w
+                .values
+                .iter()
+                .zip(x.bytes())
+                .map(|(&a, &b)| a as i32 * b as i32)
+                .sum::<i32>() as f32
+                * (dx * scale(w));
         }
     }
     out.copy_from_slice(&sums);
@@ -170,6 +288,16 @@ pub fn matvec(matrix: &[Block], input: &[Block], out: &mut [f32]) -> bool {
 
 /// Share one activation load across R independent accumulators.
 pub fn matvec_rows<const R: usize>(matrix: &[Block], input: &[Block], out: &mut [f32]) -> bool {
+    apply_rows::<R>(matrix, input, out)
+}
+pub fn single_rows<const R: usize>(matrix: &[Block], input: &[Single], out: &mut [f32]) -> bool {
+    apply_rows::<R>(matrix, input, out)
+}
+fn apply_rows<const R: usize>(
+    matrix: &[Block],
+    input: &[impl Activation],
+    out: &mut [f32],
+) -> bool {
     assert!(R > 0);
     if input.is_empty() || input.len().checked_mul(out.len()) != Some(matrix.len()) {
         return false;
@@ -547,6 +675,25 @@ pub unsafe extern "C" fn qrox_rust_q8(
 mod tests {
     use super::*;
     #[test]
+    fn packed_vnni_bias_matches_signed_dot() {
+        for seed in 0..256 {
+            let x = core::array::from_fn(|i| (seed + i * 73) as i8);
+            for (lane, bias) in lane_correction(&x).into_iter().enumerate() {
+                for value in -128..=127 {
+                    let mut signed = 0;
+                    let mut corrected = bias;
+                    for j in 0..4 {
+                        let w = (value + j as i32 * 37) as i8;
+                        let v = x[4 * lane + j] as i32;
+                        signed += w as i32 * v;
+                        corrected += ((w as u8) ^ 128) as i32 * v;
+                    }
+                    assert_eq!(signed, corrected);
+                }
+            }
+        }
+    }
+    #[test]
     fn dot_extremes_and_tails() {
         let mut seed = 31337u32;
         let mut data = [Block {
@@ -579,6 +726,11 @@ mod tests {
         let mut out = [0.; 7];
         let x = &data[28..];
         assert!(matvec(&data[..28], x, &mut out));
+        let packed = core::array::from_fn::<_, 4, _>(|i| Single::pack(&x[i]));
+        let mut got = [0.; 7];
+        assert!(!single_rows::<2>(&data, &packed, &mut got));
+        assert!(single_rows::<2>(&data[..28], &packed, &mut got));
+        assert_eq!(out.map(f32::to_bits), got.map(f32::to_bits));
         for (w, y) in data.chunks_exact(4).zip(out) {
             assert_eq!(
                 y,
