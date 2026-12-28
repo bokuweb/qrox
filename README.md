@@ -75,6 +75,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 [Q6_K の最大6入力での共有](profiles/rust-q6-group.md) は AVX-512 VNNI と Arm dotprod のビルドで有効。同じ Expert に4件以上集まったときに適用する。
 
+[Q6_K の16入力 SIMD](profiles/rust-q6-lanes16.md) は `QROX_PREFILL120=1 QROX_Q6_LANES16=1` で試せる。Xeon 8573C の全 Q6_K 合成 FFN で、120位置版からさらに18.1%短縮。
+
 [Q6_K のゼロ点補正](profiles/rust-q6-centered.md) は AVX-512 VNNI 向けの実験機能。`QROX_Q6_CENTERED=small` は1・2入力、`QROX_Q6_CENTERED=1` は最大6入力に適用する。EPYC の合成試験で30位置の処理が遅くなる場合があり、既定では無効。
 
 [Q4_K・Q5_K の最大6入力での共有](profiles/m1-qwen4/rust-share-q45.md) は `QROX_SHARE_Q45=1` で試せる。M1 Pro の956 ID 入力で `QROX_FFN30=1` と併用すると初回応答が4.9%短縮。短い6系列では再測定で逆転したため既定では無効。[Blood の Q4_K 試作](blood/q4.blood) は単体ベンチ用。

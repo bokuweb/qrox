@@ -1974,9 +1974,10 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
         (t[5] + t[6]) / 2
     });
     println!(
-        "prefill_width source={source} kinds={:?} mean_groups={:?} us_6_30_120_lanes16={us:?}",
+        "prefill_width source={source} kinds={:?} mean_groups={:?} lanes16_supported={} us_6_30_120_lanes16={us:?}",
         layer.experts[0].each_ref().map(|m| m.0),
-        visits.map(|n| n as f32 / 12.)
+        visits.map(|n| n as f32 / 12.),
+        q6::HAS_LANES16
     );
 }
 
