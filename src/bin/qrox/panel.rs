@@ -1,0 +1,92 @@
+//! Q8_0 projections shared by GDN and QSA.
+#[derive(Default)]
+pub(super) struct Projection<const B: usize> {
+    pub(super) enabled: bool,
+    pub(super) panels: Vec<qrox::q8::Panel16<B>>,
+}
+
+impl<const B: usize> Projection<B> {
+    pub(super) fn configure(&mut self, enabled: bool, blocks: &[qrox::q8::Block]) -> usize {
+        use rayon::prelude::*;
+        self.enabled = enabled;
+        if !enabled || !self.panels.is_empty() {
+            return 0;
+        }
+        assert_eq!(blocks.len() % (16 * B), 0);
+        self.panels = blocks
+            .par_chunks_exact(16 * B)
+            .map(qrox::q8::Panel16::pack)
+            .collect();
+        std::mem::size_of_val(self.panels.as_slice())
+    }
+    pub(super) fn project6<const P: usize>(&self, x: &[qrox::q8::Block], y: &mut [[f32; 6]]) {
+        Self::project6_rows::<P>(&self.panels, x, y)
+    }
+    fn project6_rows<const P: usize>(
+        panels: &[qrox::q8::Panel16<B>],
+        x: &[qrox::q8::Block],
+        y: &mut [[f32; 6]],
+    ) {
+        use rayon::prelude::*;
+        assert_eq!(x.len(), 6 * B);
+        let packed =
+            std::array::from_fn(|i| std::array::from_fn(|j| qrox::q8::Single::pack(&x[j * B + i])));
+        let (dst, tail) = y.as_chunks_mut::<16>();
+        assert!(tail.is_empty());
+        assert_eq!(dst.len(), panels.len());
+        if crate::parallel::active() {
+            dst.par_iter_mut()
+                .zip_eq(panels)
+                .with_min_len(256 / B)
+                .for_each(|(o, w)| w.score6::<P>(&packed, o));
+        } else {
+            for (o, w) in dst.iter_mut().zip(panels) {
+                w.score6::<P>(&packed, o);
+            }
+        }
+    }
+    pub(super) fn project(&self, x: &[qrox::q8::Block], y: &mut [f32]) {
+        Self::project_rows(&self.panels, x, y)
+    }
+    fn project_rows(panels: &[qrox::q8::Panel16<B>], x: &[qrox::q8::Block], y: &mut [f32]) {
+        use rayon::prelude::*;
+        assert_eq!(x.len(), B);
+        let packed = std::array::from_fn(|i| qrox::q8::Single::pack(&x[i]));
+        let (dst, tail) = y.as_chunks_mut::<16>();
+        assert!(tail.is_empty());
+        assert_eq!(dst.len(), panels.len());
+        if crate::parallel::active() {
+            dst.par_iter_mut()
+                .zip_eq(panels)
+                .with_min_len(512 / B)
+                .for_each(|(o, w)| w.score(&packed, o));
+        } else {
+            for (o, w) in dst.iter_mut().zip(panels) {
+                w.score(&packed, o);
+            }
+        }
+    }
+
+    // QSA stores Q, K and V consecutively. The last unscored layer needs
+    // only the K,V suffix, starting on a full panel boundary.
+    pub(super) fn apply<const N: usize>(&self, x: &[f32], first: usize) -> Vec<[f32; N]> {
+        assert!(self.enabled && (N == 1 || N == 6));
+        assert_eq!(first % 16, 0);
+        assert_eq!(x.len(), B * 32 * N);
+        let panels = &self.panels[first / 16..];
+        let mut y = vec![[0.; N]; panels.len() * 16];
+        let inputs: Vec<_> = x
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(super::shared::quant)
+            .collect();
+        let dst = y.as_flattened_mut();
+        if N == 6 {
+            Self::project6_rows::<2>(panels, &inputs, dst.as_chunks_mut::<6>().0);
+        } else {
+            Self::project_rows(panels, &inputs, dst);
+        }
+        y
+    }
+}

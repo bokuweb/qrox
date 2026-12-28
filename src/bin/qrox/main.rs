@@ -3,6 +3,15 @@ mod gdn;
 mod gguf;
 mod linear;
 mod moe;
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+mod panel;
 #[cfg(feature = "runtime")]
 mod parallel;
 mod ple;

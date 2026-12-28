@@ -41,72 +41,7 @@ struct Projections {
     target_feature = "f16c",
     target_feature = "fma"
 ))]
-#[derive(Default)]
-struct Projection<const B: usize> {
-    enabled: bool,
-    panels: Vec<qrox::q8::Panel16<B>>,
-}
-
-#[cfg(all(
-    feature = "runtime",
-    target_arch = "x86_64",
-    target_feature = "avx512vnni",
-    target_feature = "avx512vl",
-    target_feature = "f16c",
-    target_feature = "fma"
-))]
-impl<const B: usize> Projection<B> {
-    fn configure(&mut self, enabled: bool, blocks: &[qrox::q8::Block]) -> usize {
-        use rayon::prelude::*;
-        self.enabled = enabled;
-        if !enabled || !self.panels.is_empty() {
-            return 0;
-        }
-        assert_eq!(blocks.len() % (16 * B), 0);
-        self.panels = blocks
-            .par_chunks_exact(16 * B)
-            .map(qrox::q8::Panel16::pack)
-            .collect();
-        std::mem::size_of_val(self.panels.as_slice())
-    }
-    fn project6<const P: usize>(&self, x: &[qrox::q8::Block], y: &mut [[f32; 6]]) {
-        use rayon::prelude::*;
-        assert_eq!(x.len(), 6 * B);
-        let packed =
-            std::array::from_fn(|i| std::array::from_fn(|j| qrox::q8::Single::pack(&x[j * B + i])));
-        let (dst, tail) = y.as_chunks_mut::<16>();
-        assert!(tail.is_empty());
-        assert_eq!(dst.len(), self.panels.len());
-        if crate::parallel::active() {
-            dst.par_iter_mut()
-                .zip_eq(&self.panels)
-                .with_min_len(256 / B)
-                .for_each(|(o, w)| w.score6::<P>(&packed, o));
-        } else {
-            for (o, w) in dst.iter_mut().zip(&self.panels) {
-                w.score6::<P>(&packed, o);
-            }
-        }
-    }
-    fn project(&self, x: &[qrox::q8::Block], y: &mut [f32]) {
-        use rayon::prelude::*;
-        assert_eq!(x.len(), B);
-        let packed = std::array::from_fn(|i| qrox::q8::Single::pack(&x[i]));
-        let (dst, tail) = y.as_chunks_mut::<16>();
-        assert!(tail.is_empty());
-        assert_eq!(dst.len(), self.panels.len());
-        if crate::parallel::active() {
-            dst.par_iter_mut()
-                .zip_eq(&self.panels)
-                .with_min_len(512 / B)
-                .for_each(|(o, w)| w.score(&packed, o));
-        } else {
-            for (o, w) in dst.iter_mut().zip(&self.panels) {
-                w.score(&packed, o);
-            }
-        }
-    }
-}
+use super::panel::Projection;
 
 pub struct Layer {
     #[cfg(all(

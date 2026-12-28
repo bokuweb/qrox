@@ -15,6 +15,15 @@ pub(super) fn dense_only(ids: &[Vec<u64>], count: usize) -> bool {
         .all(|row| row.len().saturating_add(count.saturating_sub(1)) / 4 <= POOLS)
 }
 pub struct Layer {
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    panels: (super::panel::Projection<64>, super::panel::Projection<128>),
     qkv: Matrix,
     pub(super) fused_qkv: bool,
     out: Matrix,
@@ -281,9 +290,64 @@ impl Layer {
         cache.values.push(v);
         (pos, parallel, r)
     }
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    pub(super) fn configure_panels(&mut self, enabled: bool, release: bool) -> (usize, usize) {
+        let mut packed = 0;
+        let mut freed = 0;
+        for (bytes, m) in [
+            (
+                self.panels.0.configure(enabled, &self.qkv.blocks),
+                &mut self.qkv,
+            ),
+            (
+                self.panels.1.configure(enabled, &self.out.blocks),
+                &mut self.out,
+            ),
+        ] {
+            packed += bytes;
+            if release && enabled {
+                freed += std::mem::size_of_val(m.blocks.as_slice());
+                m.blocks = Vec::new();
+            }
+        }
+        (packed, freed)
+    }
+
+    fn output<const N: usize>(&self, x: &[f32]) -> Vec<[f32; N]> {
+        #[cfg(all(
+            feature = "runtime",
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if self.panels.1.enabled {
+            return self.panels.1.apply(x, 0);
+        }
+        multiply(&self.out, x)
+    }
     // All three projections share the same normalized activation and Q8_0 layout.
     fn projections<const N: usize>(&self, xs: &[[f32; 2048]; N], kv_only: bool) -> Vec<[f32; N]> {
         let first = if kv_only { 8192 } else { 0 };
+        #[cfg(all(
+            feature = "runtime",
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if self.panels.0.enabled {
+            return self.panels.0.apply(xs.as_flattened(), first);
+        }
         let weights = &self.qkv.blocks[first * 64..];
         let mut out = vec![[0.; N]; self.qkv.rows - first];
         let x = xs.as_flattened();
@@ -497,7 +561,7 @@ impl Layer {
                 attend_row(i, &mut caches[if sequential { 0 } else { i }], dst);
             }
         }
-        let y = multiply::<N>(&self.out, &gated);
+        let y = self.output::<N>(&gated);
         std::array::from_fn(|i| std::array::from_fn(|j| y[j][i]))
     }
 }
@@ -536,6 +600,15 @@ impl Attention for Layer {
         };
         Ok(Self {
             qkv,
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            panels: Default::default(),
             fused_qkv: false,
             out,
             qnorm: norm("attn_q_norm", 256)?,
@@ -655,6 +728,15 @@ fn test_layer() -> Layer {
         blocks: vec![],
     };
     Layer {
+        #[cfg(all(
+            feature = "runtime",
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        panels: Default::default(),
         qkv: empty(),
         fused_qkv: false,
         out: empty(),
@@ -1424,4 +1506,120 @@ fn profile_kv_reserve() {
             times[0][3], times[1][3]
         );
     }
+}
+
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+#[ignore]
+fn profile_qsa_panels() {
+    fn run<const N: usize>(layer: &mut Layer) {
+        let mut times = [vec![], vec![]];
+        for kv_only in [false, true] {
+            for t in 0..44 {
+                let x = std::array::from_fn::<_, N, _>(|i| crate::gdn::sample(6 * t + i));
+                let mut outputs = [vec![], vec![]];
+                for mode in [t % 2, 1 - t % 2] {
+                    layer.configure_panels(mode == 1, false);
+                    let begin = std::time::Instant::now();
+                    outputs[mode] = layer.projections(&x, kv_only);
+                    if t >= 4 {
+                        times[mode].push(begin.elapsed().as_nanos());
+                    }
+                }
+                for (a, b) in outputs[0]
+                    .as_flattened()
+                    .iter()
+                    .zip(outputs[1].as_flattened())
+                {
+                    assert!(a.is_finite());
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+            let [raw, panel] = std::mem::take(&mut times).map(|mut v| {
+                v.sort_unstable();
+                (v[19] + v[20]) / 2
+            });
+            eprintln!("qsa_projection n={N} kv_only={kv_only} raw_ns={raw} panel_ns={panel}");
+        }
+        let x = std::array::from_fn::<_, N, _>(crate::gdn::sample);
+        let mut caches: [Vec<Cache>; 2] = std::array::from_fn(|_| vec![Cache::default(); N]);
+        for t in 0..44 {
+            let mut outputs = [[[0.; 2048]; N]; 2];
+            for mode in [t % 2, 1 - t % 2] {
+                layer.configure_panels(mode == 1, false);
+                let begin = std::time::Instant::now();
+                outputs[mode] = layer.run(&mut caches[mode], &x);
+                if t >= 4 {
+                    times[mode].push(begin.elapsed().as_nanos());
+                }
+            }
+            for (a, b) in outputs[0]
+                .as_flattened()
+                .iter()
+                .zip(outputs[1].as_flattened())
+            {
+                assert!(a.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+        let [raw, panel] = times.map(|mut v| {
+            v.sort_unstable();
+            (v[19] + v[20]) / 2
+        });
+        eprintln!("qsa_layer n={N} raw_ns={raw} panel_ns={panel}");
+        for (a, b) in caches[0].iter().zip(&caches[1]) {
+            assert_eq!(a.keys, b.keys);
+            assert_eq!(a.values, b.values);
+        }
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.broadcast(|_| {
+        crate::parallel::PACK_MIN_ROWS.set(0);
+        crate::parallel::vnni::ZMM.set(true);
+    });
+    pool.install(|| {
+        let mut seed = 12345u32;
+        let mut matrix = |rows, width| Matrix {
+            rows,
+            width,
+            blocks: (0..rows * (width / 32))
+                .map(|i| qrox::q8::Block {
+                    scale: (0x1800u16 + (i % 1024) as u16).to_le_bytes(),
+                    values: std::array::from_fn(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed >> 24) as i8
+                    }),
+                })
+                .collect(),
+        };
+        let mut layer = test_layer();
+        layer.qkv = matrix(9216, 2048);
+        layer.out = matrix(2048, 4096);
+        layer.fused_qkv = true;
+        let bytes = (9216 * 64 + 2048 * 128) * 34;
+        assert_eq!(layer.configure_panels(true, false), (bytes, 0));
+        run::<1>(&mut layer);
+        run::<6>(&mut layer);
+        let x = std::array::from_fn::<_, 6, _>(crate::gdn::sample);
+        layer.configure_panels(false, false);
+        let expected = layer.run(&mut [Cache::default()], &x);
+        let kv = layer.projections(&x, true);
+        let one = layer.step(&mut Cache::default(), &x[0]);
+        assert_eq!(layer.configure_panels(true, true), (0, bytes));
+        assert_eq!(expected, layer.run(&mut [Cache::default()], &x));
+        assert_eq!(kv, layer.projections(&x, true));
+        assert_eq!(one, layer.step(&mut Cache::default(), &x[0]));
+    });
 }

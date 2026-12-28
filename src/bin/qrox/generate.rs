@@ -409,6 +409,10 @@ pub fn run(
     if hc_stripes.contains(&true) && !NATIVE_VNNI {
         return Err(invalid());
     }
+    let qsa_panels = flags("QROX_QSA_PANEL6", "0")?;
+    if qsa_panels.contains(&true) && !NATIVE_VNNI {
+        return Err(invalid());
+    }
     let gdn_stripes = flags("QROX_GDN16", "0")?;
     let gdn_outputs = flags("QROX_GDN_OUT16", "0")?;
     let panels6 = flags("QROX_GDN_PANEL6", "0")?;
@@ -1039,6 +1043,8 @@ pub fn run(
         if stripe && !execution.tiled_head {
             return Err(invalid());
         }
+        let qsa_panel = qsa_panels[round % qsa_panels.len()];
+        println!("qsa_panel6={qsa_panel}");
         let panel6 = panels6[round % panels6.len()];
         let gdn16 = panel6 || gdn_stripes[round % gdn_stripes.len()];
         let out16 = gdn_outputs[round % gdn_outputs.len()];
@@ -1104,6 +1110,22 @@ pub fn run(
                     "gdn16_pack_ms={:.2} gdn16_bytes={bytes}",
                     start.elapsed().as_secs_f64() * 1e3
                 );
+            }
+            let start = Instant::now();
+            let (bytes, released) = pool.install(|| {
+                let mut total = (0, 0);
+                for layer in &mut model.layers {
+                    if let Block::Qsa(m) = layer {
+                        let (packed, freed) =
+                            m.attn.configure_panels(qsa_panel, round + 1 == rounds);
+                        total.0 += packed;
+                        total.1 += freed;
+                    }
+                }
+                total
+            });
+            if bytes > 0 || released > 0 {
+                println!("qsa_panel_pack_ms={:.2} qsa_panel_bytes={bytes} qsa_panel_released_bytes={released}",start.elapsed().as_secs_f64()*1e3);
             }
             if stripe && model.head16.is_none() {
                 if model.out.width != 2048 || model.out.blocks.len() != 248320 * 64 {
