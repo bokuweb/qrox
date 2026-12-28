@@ -22,6 +22,7 @@ jobs:
             qemu-x86_64 -cpu max /tmp/test-vnni
             exit 0
           fi
+          RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox profile_expert_split -- --ignored --nocapture
           ./build.sh --verify-only
           QROX_RUST_EXPERT=1 build/verify 4 2>&1 | tee build/rust-verify.log
           for kind in iq4_xs q4_K q5_K q6_K; do

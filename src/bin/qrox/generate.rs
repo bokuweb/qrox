@@ -73,6 +73,8 @@ pub fn run(
     let options = flags("QROX_GROUPED", "1")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
     let heads = flags("QROX_QSA_PARALLEL", "1")?;
+    let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
+    let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
     let lookup = flags("QROX_LOOKUP", "0")?;
@@ -110,7 +112,7 @@ pub fn run(
     }
     let ple = ple::Layer::load(&idx, r)?;
     let (head, out) = load_head(&idx, r)?;
-    let model = Model {
+    let mut model = Model {
         layers,
         ple,
         cfg,
@@ -131,6 +133,18 @@ pub fn run(
             println!("grouped={grouped}");
         } else {
             println!("prefill6={grouped}");
+        }
+        let split = split_flags[round % split_flags.len()];
+        println!("expert_split={split}");
+        let rows = router_flags[round % router_flags.len()];
+        println!("router_rows={rows}");
+        for layer in &mut model.layers {
+            let ffn = match layer {
+                Block::Gdn(m) => &mut m.ffn,
+                Block::Qsa(m) => &mut m.ffn,
+            };
+            ffn.parallel_router = rows;
+            ffn.split_experts = split;
         }
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(t)

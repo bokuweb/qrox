@@ -53,10 +53,28 @@ fn route(w: &[f32], x: &[f32; 2048]) -> [(usize, f32); 8] {
         (i, partial.iter().sum())
     }))
 }
+// Keep the same eight accumulation lanes as route(). Assign complete rows
+// to workers so the six projections read a router row while it is hot.
+#[cfg(feature = "runtime")]
+fn route_rows<const N: usize>(w: &[f32], x: [&[f32; 2048]; N]) -> [[(usize, f32); 8]; N] {
+    use rayon::prelude::*;
+    assert_eq!(w.len(), 256 * 2048);
+    let mut scores = [[0.; N]; 256];
+    scores
+        .par_iter_mut()
+        .with_min_len(4)
+        .zip(w.par_chunks_exact(2048))
+        .for_each(|(dst, row)| {
+            *dst = std::array::from_fn(|i| crate::qsa::dot(row, x[i]));
+        });
+    std::array::from_fn(|i| select(std::array::from_fn(|j| (j, scores[j][i]))))
+}
 struct Matrix(u32, super::gguf::ExpertData);
 impl Matrix {
     fn apply(&self, x: &[Input], y: &mut [f32]) {
-        let w = &self.1;
+        self.apply_rows(&self.1, x, y);
+    }
+    fn apply_rows(&self, w: &[u8], x: &[Input], y: &mut [f32]) {
         assert!(match self.0 {
             23 => qrox::iq4::matvec(w, x, y),
             12 => q45::matvec::<144>(w, x, y),
@@ -138,6 +156,30 @@ fn run(q: &[Input; 8], batch: &[[Matrix; 3]], outputs: &mut [[f32; 2048]]) {
         down.apply(&[quant(&h[0]), quant(&h[1])], y);
     }
 }
+// Each half of gate/up feeds one complete 256-element activation block.
+// Preserve its scale and reduction order even when workers steal subtrees.
+#[cfg(feature = "runtime")]
+fn split_expert(q: &[Input; 8], [gate, up, down]: &[Matrix; 3], dst: &mut [f32; 2048]) {
+    use rayon::prelude::*;
+    let hidden = |half: usize| {
+        let projection = |m: &Matrix| {
+            let mut y = [0.; 256];
+            let size = m.1.len() / 2;
+            m.apply_rows(&m.1[half * size..(half + 1) * size], q, &mut y);
+            y
+        };
+        let (mut a, b) = rayon::join(|| projection(gate), || projection(up));
+        for (g, u) in a.iter_mut().zip(b) {
+            *g = *g / (1. + (-*g).exp()) * u;
+        }
+        quant(&a)
+    };
+    let (l, r) = rayon::join(|| hidden(0), || hidden(1));
+    let h = [l, r];
+    dst.par_chunks_mut(512)
+        .zip(down.1.par_chunks_exact(down.1.len() / 4))
+        .for_each(|(y, w)| down.apply_rows(w, &h, y));
+}
 fn execute(
     weights: &[[Matrix; 3]],
     top: &[(usize, f32); 8],
@@ -210,6 +252,10 @@ fn load_expert(
     ])
 }
 pub struct Layer {
+    #[cfg(feature = "runtime")]
+    pub parallel_router: bool,
+    #[cfg(feature = "runtime")]
+    pub split_experts: bool,
     router: Vec<f32>,
     shared: super::shared::Shared,
     experts: Vec<[Matrix; 3]>,
@@ -217,6 +263,10 @@ pub struct Layer {
 impl Layer {
     pub fn load(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<Self> {
         Ok(Self {
+            #[cfg(feature = "runtime")]
+            parallel_router: false,
+            #[cfg(feature = "runtime")]
+            split_experts: false,
             router: load_router(r, idx, layer)?,
             shared: super::shared::Shared::load(idx, r, layer)?,
             experts: (0..256)
@@ -227,12 +277,19 @@ impl Layer {
     #[cfg(feature = "runtime")]
     fn routed(&self, x: &[f32; 2048], q: &[Input; 8], out: &mut [f32; 2048]) {
         use rayon::prelude::*;
-        let top = route(&self.router, x);
+        let top = if self.parallel_router {
+            route_rows(&self.router, [x])[0]
+        } else {
+            route(&self.router, x)
+        };
         let mut outputs = vec![[0.; 2048]; 8];
         outputs
             .par_iter_mut()
             .zip(top.par_iter())
             .for_each(|(dst, &(id, _))| {
+                if self.split_experts {
+                    return split_expert(q, &self.experts[id], dst);
+                }
                 run(
                     q,
                     std::slice::from_ref(&self.experts[id]),
@@ -251,7 +308,15 @@ impl Layer {
         use rayon::prelude::*;
         let (mut out, shared) = rayon::join(
             || {
-                let top: Vec<_> = x.par_iter().map(|a| route(&self.router, *a)).collect();
+                let top = if self.parallel_router {
+                    route_rows(&self.router, x)
+                } else {
+                    let mut t = [[(0, 0.); 8]; 6];
+                    t.par_iter_mut()
+                        .zip(x.par_iter())
+                        .for_each(|(d, a)| *d = route(&self.router, *a));
+                    t
+                };
                 let inputs = x.map(|a| std::array::from_fn(|i| quant(&a.as_chunks::<256>().0[i])));
                 let mut jobs: [(usize, usize); 48] =
                     std::array::from_fn(|i| (top[i / 8][i % 8].0, i));
@@ -555,4 +620,104 @@ fn grouped_projections_match_individual_experts() {
     }
     check::<2>();
     check::<8>();
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn router_rows_preserve_top_eight_and_probabilities() {
+    let w: Vec<_> = (0..256 * 2048)
+        .map(|i| ((i * 73 % 137) as f32 - 68.) / 131.)
+        .collect();
+    let x: [[f32; 2048]; 6] =
+        std::array::from_fn(|i| std::array::from_fn(|k| ((k * (i + 2) % 73) as f32 - 36.) / 101.));
+    let expected = x.each_ref().map(|v| route(&w, v));
+    assert_eq!(route_rows(&w, x.each_ref()), expected);
+    assert_eq!(route_rows(&w, [&x[1]])[0], expected[1]);
+    assert_eq!(route_rows(&w, [&[0.; 2048]])[0], route(&w, &[0.; 2048]));
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn fixture(kind: u32, size: usize, down: (u32, usize), mut seed: u32) -> ([Input; 8], [Matrix; 3]) {
+    use super::gguf::ExpertData;
+    let mut byte = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    let q = std::array::from_fn(|_| Input::new(0.002, std::array::from_fn(|_| byte() as i8)));
+    let mut matrix = |kind, size| {
+        let mut data = vec![0; 4096 * size];
+        for b in data.chunks_exact_mut(size) {
+            b.fill_with(&mut byte);
+            let start = if kind == 14 { 208 } else { 0 };
+            b[start..start + 2].copy_from_slice(&[byte(), 20]);
+            if matches!(kind, 12 | 13) {
+                b[2..4].copy_from_slice(&[byte(), 20]);
+            }
+        }
+        Matrix(kind, ExpertData::Owned(data))
+    };
+    (
+        q,
+        [
+            matrix(kind, size),
+            matrix(kind, size),
+            matrix(down.0, down.1),
+        ],
+    )
+}
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn split_experts_match_full_rows() {
+    for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
+        let (q, weights) = fixture(kind, size, (14, 210), 0);
+        let mut expected = [[0.; 2048]];
+        run(&q, std::slice::from_ref(&weights), &mut expected);
+        let mut actual = [0.; 2048];
+        split_expert(&q, &weights, &mut actual);
+        assert_eq!(actual, expected[0], "kind={kind}");
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "synthetic eight-expert benchmark; set RAYON_NUM_THREADS"]
+fn profile_expert_split() {
+    use rayon::prelude::*;
+    for (kind, size) in [(12, 144), (14, 210)] {
+        let (q, _) = fixture(kind, size, (kind, size), 42);
+        let weights: Vec<_> = (0..8)
+            .map(|i| fixture(kind, size, (kind, size), i).1)
+            .collect();
+        let mut baseline = vec![[0.; 2048]; 8];
+        let mut actual = baseline.clone();
+        let compute = |split: bool, out: &mut [[f32; 2048]]| {
+            out.par_iter_mut().zip(&weights).for_each(|(dst, m)| {
+                if split {
+                    split_expert(&q, m, dst)
+                } else {
+                    run(&q, std::slice::from_ref(m), std::slice::from_mut(dst));
+                }
+            });
+        };
+        compute(false, &mut baseline);
+        compute(true, &mut actual);
+        assert!(baseline == actual);
+        let mut times = [vec![], vec![]];
+        for i in 0..84 {
+            let split = matches!(i % 4, 1 | 2);
+            let start = Instant::now();
+            compute(split, black_box(&mut actual));
+            times[split as usize].push(start.elapsed().as_secs_f64() * 1e6);
+            assert!(baseline == actual);
+        }
+        let [whole, split] = times.map(|mut v| {
+            v.sort_unstable_by(f64::total_cmp);
+            (v[20] + v[21]) / 2.
+        });
+        println!(
+            "threads={} ggml_type={kind} whole_us={whole:.1} split_us={split:.1} speedup={:.3}",
+            rayon::current_num_threads(),
+            whole / split
+        );
+    }
 }
