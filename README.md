@@ -61,6 +61,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [Expert の行分割とルーター並列化](profiles/m1-qwen4/rust-expert-split.md) は `QROX_EXPERT_SPLIT=1` と `QROX_ROUTER_ROWS=1` で個別に試せる。
 [6系列のルーター比較](profiles/m1-qwen4/rust-router.md) に Blood と Rust の合成試験、Rust の実モデル測定を記載した。
 [Rust ルーターの可逆圧縮](profiles/rust-router-bf16.md) は `QROX_ROUTER_BF16=1` で試せる。6入力用の SIMD 版を追加した。EPYC 9V74 の4スレッド合成試験で、4行版は従来の行並列版に対しルーター単体で2.22倍。
+
+[Rust FFN 1層の比較](profiles/rust-full-ffn.md) は1・6・30位置で計測した。`QROX_REUSE_OUTPUTS=1` で Expert の出力バッファをワーカーごとに再利用できる。既定は無効。
 [Q8_0 の入力スケールを SIMD 幅に展開する実験](profiles/m1-qwen4/rust-q8-expanded.md) は `QROX_PACK_Q8=expanded` で選択できる。EPYC 9V74 で既存の256ビット版を上回らず、既定の選択は維持している。
 
 [Q6_K の最大6入力での共有](profiles/rust-q6-group.md) は AVX-512 VNNI と Arm dotprod のビルドで有効。同じ Expert に4件以上集まったときに適用する。
