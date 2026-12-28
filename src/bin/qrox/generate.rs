@@ -170,6 +170,7 @@ struct Execution {
     lookup: bool,
     draft36: bool,
     adaptive: bool,
+    draft_overlap: bool,
     retry: bool,
     rate_guard: bool,
     early_rate: bool,
@@ -648,6 +649,7 @@ pub fn run(
     let bridge = flags("QROX_DRAFT_BRIDGE", "0")?;
     let early_rate = flags("QROX_DRAFT_EARLY", "0")?;
     let rate_guard = flags("QROX_DRAFT_RATE", "0")?;
+    let overlap = flags("QROX_DRAFT_OVERLAP", "0")?;
     let adaptive = flags("QROX_DRAFT_ADAPTIVE", "0")?;
     let retry = flags("QROX_DRAFT_RETRY", "0")?;
     let draft36 = flags("QROX_DRAFT36", "0")?;
@@ -1124,6 +1126,7 @@ pub fn run(
             fields: fields[round % fields.len()],
             draft36,
             adaptive,
+            draft_overlap: adaptive && overlap[round % overlap.len()],
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             margin_guard: margin_guard[round % margin_guard.len()],
             pack_fc: learned && pack_fc[round % pack_fc.len()],
@@ -2822,7 +2825,17 @@ fn chain(
     ids: &[u64],
     first: [u64; 5],
     limit: usize,
+    next: impl FnMut(&[u64]) -> Option<[u64; 5]>,
+) -> Vec<u64> {
+    chain_with_overlap(ids, first, limit, next, None)
+}
+
+fn chain_with_overlap(
+    ids: &[u64],
+    first: [u64; 5],
+    limit: usize,
     mut next: impl FnMut(&[u64]) -> Option<[u64; 5]>,
+    fills: Option<&mut usize>,
 ) -> Vec<u64> {
     let limit = limit.min(36) / 6 * 6;
     assert!(limit >= 6);
@@ -2830,7 +2843,24 @@ fn chain(
     row.extend_from_slice(ids);
     row.extend(first);
     while row.len() - ids.len() < limit - 1 {
-        let Some(chunk) = next(&row) else { break };
+        let Some(chunk) = next(&row) else {
+            // Search in fives, verify in sixes (including one bonus token).
+            // Retry once, ending the lookup exactly at the next tile boundary.
+            if let Some(fills) = fills {
+                let positions = row.len() - ids.len() + 1;
+                let missing = positions.next_multiple_of(6) - positions;
+                if (1..5).contains(&missing) {
+                    let split = row.len() - (5 - missing);
+                    if let Some(tail) = next(&row[..split]) {
+                        if let Some(extra) = tail.strip_prefix(&row[split..]) {
+                            row.extend_from_slice(extra);
+                            *fills += 1;
+                        }
+                    }
+                }
+            }
+            break;
+        };
         row.extend(chunk);
     }
     let width = ((row.len() - ids.len() + 1) / 6) * 6;
@@ -3822,6 +3852,7 @@ impl Model {
         }
         let mut long_attempts = 0;
         let mut drafted = 0;
+        let mut overlap_fills = 0;
         let mut plan_batches = 0;
         let mut verified_positions = 0;
         let mut attempts = 0;
@@ -4161,7 +4192,13 @@ impl Model {
                         {
                             None
                         } else if execution.adaptive && limit >= 12 {
-                            let tokens = chain(&seq[0], guesses[0], limit, |row| candidate(row, 0));
+                            let tokens = chain_with_overlap(
+                                &seq[0],
+                                guesses[0],
+                                limit,
+                                |row| candidate(row, 0),
+                                execution.draft_overlap.then_some(&mut overlap_fills),
+                            );
                             (tokens.len() > 5).then_some(tokens)
                         } else if limit >= 36 {
                             chain36(&seq[0], guesses[0], |row| candidate(row, 0)).map(Vec::from)
@@ -4693,6 +4730,9 @@ impl Model {
             }
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        if execution.draft_overlap {
+            println!("draft_overlap_fills={overlap_fills}");
+        }
         if execution.plan_tail {
             println!("plan_tail_batches={plan_batches}");
         }
@@ -5267,6 +5307,59 @@ fn learned_seed_unlocks_record_copy_and_preserves_rejection_boundaries() {
         verified[n] = 99;
         assert_eq!(commit_limit(&mut trial, verified, 36), (n + 1, n));
         assert_eq!(&trial[prompt + 1..], &verified[..=n]);
+    }
+}
+
+#[test]
+fn overlap_recovers_every_available_tile_within_budget() {
+    for available in 5usize..=40 {
+        let gold: Vec<u64> = (1..=available as u64).collect();
+        for remaining in 6usize..=45 {
+            let mut fills = 0;
+            let tokens = chain_with_overlap(
+                &[99],
+                *gold.first_chunk().unwrap(),
+                remaining,
+                |row| gold.get(row.len() - 1..)?.first_chunk().copied(),
+                Some(&mut fills),
+            );
+            let width = |n: usize| (n + 1).min(remaining).min(36) / 6 * 6;
+            assert_eq!(tokens, gold[..width(available) - 1]);
+            assert_eq!(
+                fills,
+                usize::from(width(available) > width(available / 5 * 5))
+            );
+        }
+    }
+}
+
+#[test]
+fn overlap_rejects_any_conflicting_token() {
+    for n in [10usize, 15, 20, 25] {
+        let overlap = 5 - ((n + 1).next_multiple_of(6) - (n + 1));
+        for conflict in 0..overlap {
+            let mut fills = 0;
+            let mut calls = 0;
+            let tokens = chain_with_overlap(
+                &[99],
+                [1; 5],
+                36,
+                |row| {
+                    calls += 1;
+                    let mut chunk = [1; 5];
+                    if row.len() == n + 1 {
+                        return None;
+                    }
+                    if row.len() == n + 1 - overlap {
+                        chunk[conflict] = 2;
+                    }
+                    Some(chunk)
+                },
+                Some(&mut fills),
+            );
+            assert_eq!(tokens, vec![1; (n + 1) / 6 * 6 - 1]);
+            assert_eq!((fills, calls), (0, n / 5 + 1));
+        }
     }
 }
 
