@@ -265,6 +265,7 @@ thread_local! {
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_CENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -288,6 +289,19 @@ fn project_k<const N: usize>(w: &[u8], x: &[Input], y: &mut [f32]) -> bool {
 }
 
 struct Matrix(u32, super::gguf::ExpertData);
+#[cfg(feature = "runtime")]
+fn centered_q6<const K: usize, const N: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
+    if Q6_PACKED.get() {
+        q6::matvec_packed(w, x, y)
+    } else {
+        q6::matvec_centered(w, x, y)
+    }
+}
+
 impl Matrix {
     fn apply(&self, x: &[Input], y: &mut [f32]) {
         self.apply_rows(&self.1, x, y);
@@ -305,10 +319,8 @@ impl Matrix {
             13 => project_k::<176>(w, x, y),
             #[cfg(feature = "runtime")]
             14 if Q6_CENTERED.get() >= 1 && matches!(x.len(), 2 | 8) => match x.len() {
-                2 =>
-                    q6::matvec_centered::<2, 1>(w, std::array::from_ref(x.try_into().unwrap()), [y]),
-                _ =>
-                    q6::matvec_centered::<8, 1>(w, std::array::from_ref(x.try_into().unwrap()), [y]),
+                2 => centered_q6::<2, 1>(w, std::array::from_ref(x.try_into().unwrap()), [y]),
+                _ => centered_q6::<8, 1>(w, std::array::from_ref(x.try_into().unwrap()), [y]),
             },
             14 => q6::matvec::<false>(w, x, y),
             _ => false,
@@ -366,11 +378,7 @@ impl Matrix {
                     let dst = out[offset..].first_chunk_mut::<$n>().unwrap();
                     assert!(
                         if $n <= 6 && Q6_CENTERED.get() >= $n && matches!(K, 2 | 8) {
-                            q6::matvec_centered(
-                                weights,
-                                src,
-                                dst.each_mut().map(|r| r.as_mut_slice()),
-                            )
+                            centered_q6(weights, src, dst.each_mut().map(|r| r.as_mut_slice()))
                         } else {
                             q6::matvec_group(weights, src, dst)
                         }
@@ -462,7 +470,7 @@ impl Matrix {
                 12 => q45::matvec_pair::<144, K, R>(weights, q, dst),
                 13 => q45::matvec_pair::<176, K, R>(weights, q, dst),
                 14 if Q6_CENTERED.get() >= 2 && matches!(K, 2 | 8) =>
-                    q6::matvec_centered(weights, q, dst.each_mut().map(|r| r.as_mut_slice())),
+                    centered_q6(weights, q, dst.each_mut().map(|r| r.as_mut_slice())),
                 14 => q6::matvec_pair(weights, q, dst),
                 _ => false,
             });
@@ -2123,25 +2131,26 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
         .collect();
     let kinds = layer.experts[0].each_ref().map(|m| m.0);
     for n in [1, 6, 30] {
-        let mut times: [Vec<u128>; 9] = Default::default();
+        let mut times: [Vec<u128>; 11] = Default::default();
         let mut distinct = 0;
         for round in 0..24 {
             let rows = &samples[round % 8];
             let mut expected = None;
-            for shift in 0..9 {
-                let mode = (round + shift) % 9;
+            for shift in 0..times.len() {
+                let mode = (round + shift) % times.len();
                 layer.parallel_router = matches!(mode, 1 | 4);
                 assert_eq!(
-                    layer.compact_router(matches!(mode, 2 | 3 | 5..=8)),
-                    matches!(mode, 2 | 3 | 5..=8)
+                    layer.compact_router(matches!(mode, 2 | 3 | 5..=10)),
+                    matches!(mode, 2 | 3 | 5..=10)
                 );
                 layer.spread_groups = mode >= 3;
                 pool.broadcast(|_| {
                     JOIN_PROJECTIONS.set(mode == 8);
                     REUSE_OUTPUTS.set(mode == 5);
+                    Q6_PACKED.set(mode >= 9);
                     Q6_CENTERED.set(match mode {
-                        6 if q6::HAS_CENTERED => 6,
-                        7 if q6::HAS_CENTERED => 2,
+                        6 | 9 if q6::HAS_CENTERED => 6,
+                        7 | 10 if q6::HAS_CENTERED => 2,
                         _ => 0,
                     });
                     IQ4_PLANES.set(mode == 6 && qrox::iq4::HAS_PLANES);
@@ -2192,7 +2201,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
             t.sort_unstable();
             (t[7] + t[8]) / 2
         });
-        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse_planesAndCentered_small_join={us:?}",distinct as f32/16.);
+        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse_planesAndCentered_small_join_packed_packedSmall={us:?}",distinct as f32/16.);
     }
 }
 

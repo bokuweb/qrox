@@ -74,7 +74,7 @@ fn unpack_half(
 ))]
 #[inline(always)]
 fn dots<const N: usize>(w: &[u8; 210], x: [&Input; N]) -> [i32; N] {
-    dots_impl(w, x, None)
+    dots_impl::<N, 0>(w, x, None)
 }
 
 #[cfg(all(
@@ -84,10 +84,10 @@ fn dots<const N: usize>(w: &[u8; 210], x: [&Input; N]) -> [i32; N] {
     target_feature = "avx2"
 ))]
 #[inline(always)]
-fn dots_impl<const N: usize>(
+fn dots_impl<const N: usize, const C: usize>(
     w: &[u8; 210],
     x: [&Input; N],
-    corrections: Option<[&[core::arch::x86_64::__m512i; 4]; N]>,
+    corrections: Option<[&[core::arch::x86_64::__m512i; C]; N]>,
 ) -> [i32; N] {
     use core::arch::x86_64::*;
     // Each 128-weight half stores two 32-byte low planes and one high plane.
@@ -107,14 +107,20 @@ fn dots_impl<const N: usize>(
             for i in 0..N {
                 let y = x[i].q.as_ptr().add(h * 128);
                 let (ca, cb) = match corrections {
-                    Some(c) => (c[i][2 * h], c[i][2 * h + 1]),
-                    None => (_mm512_setzero_si512(), _mm512_setzero_si512()),
+                    Some(c) if C == 4 => (c[i][2 * h], c[i][2 * h + 1]),
+                    _ => (_mm512_setzero_si512(), _mm512_setzero_si512()),
                 };
                 let da = _mm512_dpbusd_epi32(ca, a, _mm512_loadu_si512(y.cast()));
                 let db = _mm512_dpbusd_epi32(cb, b, _mm512_loadu_si512(y.add(64).cast()));
                 // Both raw (4*63*128) and centered (4*32*128) dots fit i16.
                 // PACKSSDW interleaves the two planes in each 128-bit lane.
-                sum[i] = _mm512_dpwssd_epi32(sum[i], _mm512_packs_epi32(da, db), sc);
+                let mut pair = _mm512_packs_epi32(da, db);
+                if C == 2 {
+                    // Matches PACKSSDW's lane order. The raw dot, offset and
+                    // centered dot fit i16 even for a block of -128 inputs.
+                    pair = _mm512_sub_epi16(pair, corrections.unwrap()[i][h]);
+                }
+                sum[i] = _mm512_dpwssd_epi32(sum[i], pair, sc);
             }
         }
         core::array::from_fn(|i| {
@@ -305,6 +311,23 @@ pub fn matvec_centered<const K: usize, const N: usize>(
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
+    centered_impl::<K, N, 4>(w, x, y)
+}
+
+/// Pack the zero-point offsets into signed words before visiting any rows.
+pub fn matvec_packed<const K: usize, const N: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
+    centered_impl::<K, N, 2>(w, x, y)
+}
+
+fn centered_impl<const K: usize, const N: usize, const C: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
     if !(1..=6).contains(&N)
         || !matches!(K, 2 | 8)
         || y.iter().any(|r| r.len() != y[0].len())
@@ -322,30 +345,30 @@ pub fn matvec_centered<const K: usize, const N: usize>(
         use core::arch::x86_64::*;
         let seeds = x.each_ref().map(|seq| {
             seq.each_ref().map(|v| {
-                // Each activation block has exactly four 64-byte chunks.
-                v.q.as_chunks::<64>()
-                    .0
-                    .first_chunk::<4>()
-                    .unwrap()
-                    .each_ref()
-                    .map(|q| unsafe {
-                        let zero = _mm512_setzero_si512();
-                        _mm512_sub_epi32(
+                // C=2 joins adjacent 64-byte chunks, C=4 seeds each
+                // VPDPBUSD separately. Both consume exactly 256 bytes.
+                core::array::from_fn::<_, C, _>(|j| unsafe {
+                    let zero = _mm512_setzero_si512();
+                    let offset = |i: usize| {
+                        _mm512_dpbusd_epi32(
                             zero,
-                            _mm512_dpbusd_epi32(
-                                zero,
-                                _mm512_set1_epi8(32),
-                                _mm512_loadu_si512(q.as_ptr().cast()),
-                            ),
+                            _mm512_set1_epi8(32),
+                            _mm512_loadu_si512(v.q.as_chunks::<64>().0[i].as_ptr().cast()),
                         )
-                    })
+                    };
+                    if C == 2 {
+                        _mm512_packs_epi32(offset(2 * j), offset(2 * j + 1))
+                    } else {
+                        _mm512_sub_epi32(zero, offset(j))
+                    }
+                })
             })
         });
         for (j, row) in w.chunks_exact(K * 210).enumerate() {
             let mut acc = [0f32; N];
             for (k, b) in row.as_chunks::<210>().0.iter().enumerate() {
                 let d = crate::q45::half([b[208], b[209]]);
-                let v = dots_impl::<N>(
+                let v = dots_impl::<N, C>(
                     b,
                     core::array::from_fn(|i| &x[i][k]),
                     Some(core::array::from_fn(|i| &seeds[i][k])),
@@ -386,6 +409,21 @@ fn centered_extremes_match_scalar() {
         &x,
         out.each_mut().map(|r| r.as_mut_slice())
     ));
+    let mut packed = [[f32::NAN; 2]; 2];
+    assert!(matvec_packed(
+        &w,
+        &x,
+        packed.each_mut().map(|r| r.as_mut_slice())
+    ));
+    assert_eq!(
+        packed.map(|r| r.map(f32::to_bits)),
+        out.map(|r| r.map(f32::to_bits))
+    );
+    assert!(!matvec_packed(
+        &w[..839],
+        &x,
+        packed.each_mut().map(|r| r.as_mut_slice())
+    ));
     for (row, input) in out.iter().zip(&x) {
         let mut expected = [0.; 2];
         assert!(matvec::<true>(&w, input, &mut expected));
@@ -422,10 +460,10 @@ fn profile_centered() {
             assert!(matvec::<true>(&w, a, r));
         }
         let mut out = [[0.; R]; N];
-        let mut times: [Vec<u128>; 3] = Default::default();
+        let mut times: [Vec<u128>; 4] = Default::default();
         for round in 0..66 {
-            for shift in 0..3 {
-                let mode = (round + shift) % 3;
+            for shift in 0..4 {
+                let mode = (round + shift) % 4;
                 out.fill([f32::NAN; R]);
                 let start = Instant::now();
                 let w = black_box(&w);
@@ -437,6 +475,11 @@ fn profile_centered() {
                         }
                     }
                     1 => assert!(matvec_group(w, x, &mut out)),
+                    3 => assert!(matvec_packed(
+                        w,
+                        x,
+                        out.each_mut().map(|r| r.as_mut_slice())
+                    )),
                     _ => assert!(matvec_centered(
                         w,
                         x,
@@ -459,7 +502,7 @@ fn profile_centered() {
             (v[29] + v[30]) / 2
         });
         std::println!(
-            "q6_centered k={K} n={N} native={HAS_CENTERED} ns_individual_group_centered={med:?}"
+            "q6_centered k={K} n={N} native={HAS_CENTERED} ns_individual_group_centered_packed={med:?}"
         );
     }
     bench::<8, 512, 1>();
