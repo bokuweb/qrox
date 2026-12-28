@@ -424,6 +424,15 @@ fn tile<const R: usize, const N: usize, W: Sync + Copy>(
 }
 
 #[cfg(feature = "runtime")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SixPipe {
+    Off,
+    Local,
+    Halves,
+    Tail,
+}
+
+#[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static BALANCE_EXPERTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static HOT_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -457,6 +466,7 @@ thread_local! {
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARED_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static SIX_PIPE: std::cell::Cell<SixPipe> = const {std::cell::Cell::new(SixPipe::Off)};
     pub(super) static SIX_FINISH: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static SIX_BALANCE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -891,21 +901,7 @@ fn group_run(
         h.push([quant(&blocks[0]), quant(&blocks[1])]);
     }
     if halves {
-        // Keep all activations together so splitting output rows never
-        // repeats weight unpacking. Each half owns complete dot products.
-        let (lo, hi) = down.1.split_at(down.1.len() / 2);
-        if tmp.len() < 2 * h.len() {
-            tmp.resize(2 * h.len(), [0.; 1024]);
-        }
-        let (left, right) = tmp[..2 * h.len()].split_at_mut(h.len());
-        rayon::join(
-            || down.project_rows(lo, h, left, wide),
-            || down.project_rows(hi, h, right, wide),
-        );
-        for ((dst, l), r) in out.iter_mut().zip(left).zip(right) {
-            dst[..1024].copy_from_slice(l);
-            dst[1024..].copy_from_slice(r);
-        }
+        down_halves(down, h, out, wide, tmp);
     } else if hot {
         // Only cut between complete projection passes. Leave the final tail
         // with the right half so it keeps the original kernel selection.
@@ -1011,6 +1007,98 @@ fn mixed_projection_alignment() {
 }
 
 #[cfg(feature = "runtime")]
+fn down_halves(
+    down: &Matrix,
+    h: &[[Input; 2]],
+    out: &mut [[f32; 2048]],
+    wide: bool,
+    tmp: &mut Vec<[f32; 1024]>,
+) {
+    // Keep all activations together so splitting output rows never
+    // repeats weight unpacking. Each half owns complete dot products.
+    let (lo, hi) = down.1.split_at(down.1.len() / 2);
+    if tmp.len() < 2 * h.len() {
+        tmp.resize(2 * h.len(), [0.; 1024]);
+    }
+    let (left, right) = tmp[..2 * h.len()].split_at_mut(h.len());
+    rayon::join(
+        || down.project_rows(lo, h, left, wide),
+        || down.project_rows(hi, h, right, wide),
+    );
+    for ((dst, l), r) in out.iter_mut().zip(left).zip(right) {
+        dst[..1024].copy_from_slice(l);
+        dst[1024..].copy_from_slice(r);
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn project_six(
+    groups: Vec<ExpertGroup<'_>>,
+    experts: &[[Matrix; 3]],
+    inputs: &[[Input; 8]],
+    wide: bool,
+    mode: SixPipe,
+) {
+    use rayon::prelude::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+    // Two tickets per Expert. The first projection to finish leaves its
+    // result for the other worker, which owns the entire down projection.
+    let slots: Vec<_> = groups
+        .into_iter()
+        .map(|(g, dst)| {
+            let q: Vec<_> = g.iter().map(|&(_, slot)| inputs[slot / 8]).collect();
+            (&experts[g[0].0], q, Mutex::new((None, Some(dst))))
+        })
+        .collect();
+    let count = 2 * slots.len();
+    let next = AtomicUsize::new(0);
+    (0..count.min(rayon::current_num_threads()))
+        .into_par_iter()
+        .with_max_len(1)
+        .for_each(|_| loop {
+            let ticket = next.fetch_add(1, Ordering::Relaxed);
+            let Some((weights, q, slot)) = slots.get(ticket / 2) else {
+                break;
+            };
+            let kind = ticket % 2;
+            let mut rows = vec![[0.; 512]; q.len()];
+            weights[kind].project_group(q, &mut rows, wide);
+            let (other, dst) = {
+                let mut state = slot.lock().unwrap();
+                let Some(other) = state.0.take() else {
+                    state.0 = Some(rows);
+                    continue;
+                };
+                (other, state.1.take().unwrap())
+            };
+            let (mut gate, up) = if kind == 0 {
+                (rows, other)
+            } else {
+                (other, rows)
+            };
+            let h: Vec<_> = gate
+                .iter_mut()
+                .zip(&up)
+                .map(|(a, b)| {
+                    crate::silu::apply(a, b);
+                    let [lo, hi] = a.as_chunks::<256>().0.first_chunk::<2>().unwrap();
+                    [quant(lo), quant(hi)]
+                })
+                .collect();
+            if mode == SixPipe::Halves
+                || (mode == SixPipe::Tail && next.load(Ordering::Relaxed) >= count)
+            {
+                down_halves(&weights[2], &h, dst, wide, &mut Vec::new());
+            } else {
+                weights[2].project_group(&h, dst, wide);
+            }
+        });
+}
+
+#[cfg(feature = "runtime")]
 fn dispatch_groups(
     mut groups: Vec<ExpertGroup<'_>>,
     experts: &[[Matrix; 3]],
@@ -1065,6 +1153,9 @@ fn dispatch_groups(
         }
     }
     groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
+    if inputs.len() == 6 && SIX_PIPE.get() != SixPipe::Off {
+        return project_six(groups, experts, inputs, wide, SIX_PIPE.get());
+    }
     let threshold = GROUP_QUARTERS.get();
     let split_single = inputs.len() == 6 && SIX_SPLIT.get();
     let apply_job = |(g, dst): ExpertGroup<'_>, finish: bool| {
@@ -2717,7 +2808,8 @@ fn six_queue_preserves_mixed_expert_slots() {
         let experts =
             [(14, 210), (23, 136), (12, 144)].map(|(k, size)| fixture(k, size, (14, 210), 17).1);
         let jobs = [(0, 40), (1, 32), (1, 0), (1, 16), (2, 8), (2, 24)];
-        let run = |queue, split, balance, finish| {
+        let run = |queue, split, balance, finish, pipe| {
+            pool.broadcast(|_| SIX_PIPE.set(pipe));
             pool.broadcast(|_| {
                 SIX_QUEUE.set(queue);
                 SIX_BALANCE.set(balance);
@@ -2745,7 +2837,15 @@ fn six_queue_preserves_mixed_expert_slots() {
             });
             out
         };
-        let expected = run(false, false, false, 0);
+        let expected = run(false, false, false, 0, SixPipe::Off);
+        for pipe in [SixPipe::Local, SixPipe::Halves, SixPipe::Tail] {
+            let actual = run(false, false, false, 0, pipe);
+            assert!(expected
+                .as_flattened()
+                .iter()
+                .zip(actual.as_flattened())
+                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+        }
         for (queue, split, balance, finish) in [
             (true, false, false, 0),
             (false, true, false, 0),
@@ -2755,7 +2855,7 @@ fn six_queue_preserves_mixed_expert_slots() {
             (false, false, false, 1),
             (false, false, true, 2),
         ] {
-            let actual = run(queue, split, balance, finish);
+            let actual = run(queue, split, balance, finish, SixPipe::Off);
             assert!(expected
                 .as_flattened()
                 .iter()
@@ -3257,10 +3357,16 @@ fn profile_expert_reads() {
 #[ignore = "requires UD-Q4_K_M first shard and recorded six routes"]
 fn profile_six_queue() {
     use std::time::Instant;
-    let mut r = std::io::BufReader::new(
-        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
-    );
-    let idx = Index::scan(&mut r).unwrap();
+    let pipe = std::env::var("QROX_PROFILE_PIPE").as_deref() == Ok("1");
+    let synthetic = pipe && std::env::var("QROX_PROFILE_SYNTHETIC").as_deref() == Ok("1");
+    eprintln!("six pipe={pipe} synthetic={synthetic}");
+    let mut real = (!synthetic).then(|| {
+        let mut r = std::io::BufReader::new(
+            std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+        );
+        let idx = Index::scan(&mut r).unwrap();
+        (r, idx)
+    });
     let finishing = std::env::var("QROX_PROFILE_FINISH").as_deref() == Ok("1");
     let balance = std::env::var("QROX_PROFILE_SIX_BALANCE").as_deref() == Ok("1");
     let split = std::env::var("QROX_PROFILE_SIX_SPLIT").as_deref() == Ok("1");
@@ -3274,7 +3380,16 @@ fn profile_six_queue() {
         .unwrap();
     let data = include_bytes!("../../../profiles/m1-qwen4/six.routes");
     for id in [0, 3, 7, 12] {
-        let mut layer = Layer::load(&mut r, &idx, id as u32).unwrap();
+        let mut layer = if let Some((r, idx)) = real.as_mut() {
+            Layer::load(r, idx, id as u32).unwrap()
+        } else {
+            match id {
+                0 => synthetic_ffn(23, 136),
+                3 => synthetic_ffn(12, 144),
+                7 => synthetic_ffn(13, 176),
+                _ => synthetic_ffn(14, 210),
+            }
+        };
         layer.wide_q45 = true;
         let mut times: [Vec<u128>; 4] = Default::default();
         for round in 0..104 {
@@ -3293,12 +3408,18 @@ fn profile_six_queue() {
             let mut expected = None;
             for step in 0..4 {
                 let mode = (round + step) % 4;
-                layer.spread_groups = mode == 1 && (balance || (!split && quarters.is_none()));
+                layer.spread_groups =
+                    !pipe && mode == 1 && (balance || (!split && quarters.is_none()));
                 pool.broadcast(|_| {
                     SHARE_Q45.set(true);
                     SHARE_IQ4.set(true);
 
-                    if finishing {
+                    if pipe {
+                        SIX_BALANCE.set(mode == 0);
+                        SIX_PIPE.set(
+                            [SixPipe::Off, SixPipe::Local, SixPipe::Halves, SixPipe::Tail][mode],
+                        );
+                    } else if finishing {
                         SIX_BALANCE.set(mode != 0);
                         SIX_FINISH.set([0, 0, 2, 1][mode]);
                     } else if balance {
@@ -3348,7 +3469,9 @@ fn profile_six_queue() {
             t.sort_unstable();
             (t[47] + t[48]) / 2
         });
-        let modes = if finishing {
+        let modes = if pipe {
+            "balance_local_halves_tail"
+        } else if finishing {
             "base_balance_half_full"
         } else if balance {
             "base_spread_queue_balance"

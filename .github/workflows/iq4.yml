@@ -26,6 +26,10 @@ on:
         description: Compare Q6 two-block reductions on six-position routes
         type: boolean
         default: false
+      six_pipe:
+        description: Compare gate and up scheduling on recorded routes with synthetic weights
+        type: boolean
+        default: false
       dual32:
         description: Compare paired Q4_K/Q5_K panels on recorded prompt routes
         type: boolean
@@ -85,6 +89,14 @@ jobs:
             cargo test --locked --release --bin qrox down_sum_matches_router_order
             for i in 1 2 3; do
               QROX_SYNTHETIC_DOWN=1 cargo test --locked --release --bin qrox profile_down_sum -- --ignored --nocapture
+            done
+            exit 0
+          fi
+          if [[ "${{ inputs.six_pipe }}" == true ]]; then
+            export QROX_PROFILE_PIPE=1 QROX_PROFILE_QUARTERS=4 QROX_PROFILE_SYNTHETIC=1
+            cargo test --locked --release --bin qrox six_queue_preserves_mixed_expert_slots
+            for i in 1 2 3; do
+              cargo test --locked --release --bin qrox profile_six_queue -- --ignored --nocapture
             done
             exit 0
           fi

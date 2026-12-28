@@ -573,6 +573,18 @@ pub fn run(
     let iq8_flags = flags("QROX_IQ4_8", "0")?;
     let expert8 = flags("QROX_EXPERT8", "0")?;
     let six_splits = flags("QROX_SIX_SPLIT", "0")?;
+    use crate::moe::SixPipe;
+    let six_pipes = std::env::var("QROX_SIX_PIPE")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|mode| match mode {
+            "0" => Ok(SixPipe::Off),
+            "local" => Ok(SixPipe::Local),
+            "halves" => Ok(SixPipe::Halves),
+            "tail" => Ok(SixPipe::Tail),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let six_finish = std::env::var("QROX_SIX_FINISH")
         .unwrap_or_else(|_| "0".into())
         .split(',')
@@ -864,16 +876,18 @@ pub fn run(
         println!("expert_split={split}");
         let wide_q45 = wide_q45_flags[round % wide_q45_flags.len()];
         let six_split = six_splits[round % six_splits.len()];
-        let six_queue = six_queues[round % six_queues.len()];
-        let finish = if six_queue {
+        let six_pipe = six_pipes[round % six_pipes.len()];
+        let six_queue = six_pipe == SixPipe::Off && six_queues[round % six_queues.len()];
+        let finish = if six_queue || six_pipe != SixPipe::Off {
             0
         } else {
             six_finish[round % six_finish.len()]
         };
-        let six_balance = finish != 0 || six_balances[round % six_balances.len()];
+        let six_balance =
+            six_pipe == SixPipe::Off && (finish != 0 || six_balances[round % six_balances.len()]);
         let queue = queues[round % queues.len()];
         let spread_groups = spreads[round % spreads.len()];
-        println!("expert_spread={spread_groups} expert_queue={queue} six_queue={six_queue} six_balance={six_balance} finish_divisor={finish}");
+        println!("expert_spread={spread_groups} expert_queue={queue} six_queue={six_queue} six_balance={six_balance} finish_divisor={finish} six_pipe={six_pipe:?}");
         let chunk_groups = chunks[round % chunks.len()];
         println!("wide_q45={wide_q45} expert_chunks={chunk_groups}");
         let pair = router_pairs[round % router_pairs.len()];
@@ -1065,6 +1079,7 @@ pub fn run(
             crate::moe::ROW_CACHE.set(panels);
             crate::moe::SHARED_TAIL.set(shared_tail);
             crate::moe::SIX_SPLIT.set(six_split);
+            crate::moe::SIX_PIPE.set(six_pipe);
             crate::moe::SIX_BALANCE.set(six_balance);
             crate::moe::SIX_FINISH.set(finish);
             crate::moe::SIX_QUEUE.set(six_queue);
