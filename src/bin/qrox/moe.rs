@@ -20,7 +20,7 @@ fn quant(x: &[f32; 256]) -> Input {
     if LEGACY_PACK.get() {
         return quant_impl::<false>(x);
     }
-    quant_impl::<{ cfg!(any(test, target_arch = "aarch64")) }>(x)
+    quant_impl::<true>(x)
 }
 
 fn quant_impl<const PACK: bool>(x: &[f32; 256]) -> Input {

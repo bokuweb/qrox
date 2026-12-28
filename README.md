@@ -15,6 +15,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [入力処理を120位置に拡大した計測](profiles/rust-prefill120.md) は `QROX_PREFILL120=1` で試せる。EPYC 9V74 の合成 FFN で30位置比7.4〜11.5%短縮。
 
 
+[Expert の Q8_K 入力量子化](profiles/m1-qwen4/rust-activation-pack.md) を NEON と AVX-512 で高速化。Xeon では量子化単体で4.74倍、合成 Expert 全体の時間差は1%未満。
+
 [使用頻度の高い Expert の分割](profiles/rust-expert-chunks.md) は `QROX_EXPERT_CHUNKS=1` と `QROX_FFN30=1` または `QROX_FFN36=1` を併用する。
 
 [Expert の配分と 8 入力共有の比較](profiles/rust-expert8.md) は `QROX_EXPERT_SPREAD=1` と `QROX_EXPERT8=1` で個別に試せる。
