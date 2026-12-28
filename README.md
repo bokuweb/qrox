@@ -37,6 +37,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 [履歴を使った投機的デコード](profiles/m1-qwen4/rust-lookup.md) は単独生成と[6並列生成](profiles/m1-qwen4/rust-lookup6.md)で `QROX_LOOKUP=1` を指定すると有効になる。予測が外れた場合は検証中の射影結果を再利用する。従来の再計算と比較するには `QROX_LOOKUP_REUSE=0` を指定する。[Blood の候補探索と照合](blood/lookup.blood) も独立してテストできる。
 [残差混合と入力埋め込みの並列化](profiles/m1-qwen4/rust-mix-ple.md) は `QROX_MIX_PARALLEL` と `QROX_PLE_PARALLEL` で個別に切り替えられる。
+[6列の残差混合](profiles/m1-qwen4/rust-hc6.md) は `QROX_FUSE_GATE6=1` で試せる。
 [Expert の行分割とルーター並列化](profiles/m1-qwen4/rust-expert-split.md) は `QROX_EXPERT_SPLIT=1` と `QROX_ROUTER_ROWS=1` で個別に試せる。
 [6系列のルーター比較](profiles/m1-qwen4/rust-router.md) に Blood と Rust の合成試験、Rust の実モデル測定を記載した。
 [Q8_0 の入力スケールを SIMD 幅に展開する実験](profiles/m1-qwen4/rust-q8-expanded.md) は `QROX_PACK_Q8=expanded` で選択できる。EPYC 9V74 で既存の256ビット版を上回らず、既定の選択は維持している。

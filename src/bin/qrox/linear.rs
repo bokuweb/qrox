@@ -876,3 +876,74 @@ fn profile_hc6() {
         });
     }
 }
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD for complete GDN and QSA layers"]
+fn profile_fused_layers() {
+    fn run<A: Attention>(mut m: Linear<A>, layer: u32, set: impl Fn(&mut A, bool)) {
+        for n in [1, 6] {
+            let mut cache: [Vec<A::Cache>; 2] =
+                std::array::from_fn(|_| (0..n).map(|_| A::Cache::default()).collect());
+            let mut total = [vec![], vec![]];
+            let mut stages = [[std::time::Duration::ZERO; 3]; 2];
+            for (t, x) in samples().into_iter().chain(samples()).enumerate() {
+                let mut results = [x.clone(), x];
+                for i in [t % 2, 1 - t % 2] {
+                    FUSE_GATE6.set(i == 1);
+                    set(&mut m.attn, i == 1);
+                    let mut times = Default::default();
+                    let start = Instant::now();
+                    m.step6_timed(
+                        &mut cache[i],
+                        results[i].as_mut_slice().try_into().unwrap(),
+                        &mut times,
+                        Schedule::Grouped { parallel_mix: true },
+                    );
+                    let elapsed = start.elapsed();
+                    if t >= 4 {
+                        total[i].push(elapsed.as_micros());
+                        for (acc, v) in stages[i].iter_mut().zip(times) {
+                            *acc += v;
+                        }
+                    }
+                }
+                assert!(results[0]
+                    .as_flattened()
+                    .as_flattened()
+                    .iter()
+                    .zip(results[1].as_flattened().as_flattened())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+            let median = total.map(|mut v| {
+                v.sort_unstable();
+                (v[16] + v[17]) / 2
+            });
+            let avg = stages.map(|s| s.map(|d| d.as_micros() / 34));
+            eprintln!(
+                "hc6 layer={layer} sequences={n} median_us={median:?} avg_mix_attn_ffn_us={avg:?}"
+            );
+        }
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            let mut r = std::io::BufReader::new(
+                std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+            );
+            let idx = Index::scan(&mut r).unwrap();
+            run(
+                Linear::<gdn::Layer>::load(&mut r, &idx, 0).unwrap(),
+                0,
+                |_, _| {},
+            );
+            run(
+                Linear::<super::qsa::Layer>::load(&mut r, &idx, 3).unwrap(),
+                3,
+                |a, fused| a.fused_qkv = fused,
+            );
+        });
+}
