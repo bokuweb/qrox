@@ -136,7 +136,14 @@ impl Index {
         kind_expected: u32,
     ) -> io::Result<(usize, usize, usize)> {
         let t = self.tensors.get(wanted).ok_or(io::ErrorKind::NotFound)?;
-        if t.rank != if expert.is_some() { 3 } else { 2 }
+        if t.rank
+            != if expert.is_some() {
+                3
+            } else if kind_expected == 0 && t.dims[1] == 1 {
+                1
+            } else {
+                2
+            }
             || t.kind != kind_expected
             || expert.unwrap_or(0) >= t.dims[2]
         {
@@ -203,25 +210,30 @@ pub fn expert(
 }
 
 pub fn matrix(r: &mut (impl Read + Seek), wanted: &str) -> io::Result<Matrix> {
-    let (width, rows, bytes) = Index::scan(r)?.region(r, wanted, None, 8)?;
-    let count = bytes / 34;
-    let mut blocks = vec![
-        Block {
-            scale: [0; 2],
-            values: [0; 32]
-        };
-        count
-    ];
-    // Block has alignment one, no padding, and all bit patterns are valid.
-    let dst = unsafe { std::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast::<u8>(), bytes) };
-    r.read_exact(dst)?;
-    Ok(Matrix {
-        blocks,
-        width,
-        rows,
-    })
+    Index::scan(r)?.q8(r, wanted)
 }
-
+impl Index {
+    pub fn q8(&self, r: &mut (impl Read + Seek), wanted: &str) -> io::Result<Matrix> {
+        let (width, rows, bytes) = self.region(r, wanted, None, 8)?;
+        let count = bytes / 34;
+        let mut blocks = vec![
+            Block {
+                scale: [0; 2],
+                values: [0; 32]
+            };
+            count
+        ];
+        // Block has alignment one, no padding, and all bit patterns are valid.
+        let dst =
+            unsafe { std::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast::<u8>(), bytes) };
+        r.read_exact(dst)?;
+        Ok(Matrix {
+            blocks,
+            width,
+            rows,
+        })
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

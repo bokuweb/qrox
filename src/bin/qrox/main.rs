@@ -1,6 +1,7 @@
 //! Standalone Q8 projection and routed expert profiler. No ggml runtime or FFI required.
 mod gguf;
 mod moe;
+mod shared;
 use qrox::q8::{matvec, Block};
 use std::{fs::File, hint::black_box, io::BufReader, time::Instant};
 
@@ -9,14 +10,22 @@ fn main() -> std::io::Result<()> {
     let (Some(file), Some(name), expert, None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
-        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf --moe LAYER");
+        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn) (LAYER | all)");
         std::process::exit(2);
     };
-    if name == "--moe" {
+    if name == "--ffn" || name == "--moe" {
+        let mut r = BufReader::new(File::open(file)?);
+        let idx = gguf::Index::scan(&mut r)?;
+        if expert.as_deref() == Some("all") {
+            for layer in 0..40 {
+                moe::profile(&mut r, &idx, layer, name == "--ffn")?;
+            }
+            return Ok(());
+        }
         let layer = expert
             .and_then(|v| v.parse().ok())
             .ok_or(std::io::ErrorKind::InvalidInput)?;
-        return moe::profile(&mut BufReader::new(File::open(file)?), layer);
+        return moe::profile(&mut r, &idx, layer, name == "--ffn").map(|_| ());
     }
     let start = Instant::now();
     if let Some(index) = expert {

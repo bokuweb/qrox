@@ -113,12 +113,21 @@ fn execute(
     }
     out
 }
-pub fn profile(r: &mut (impl Read + Seek), layer: u32) -> io::Result<()> {
+pub fn profile(
+    r: &mut (impl Read + Seek),
+    idx: &Index,
+    layer: u32,
+    full: bool,
+) -> io::Result<([usize; 8], [f32; 2048])> {
     if layer >= 40 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let start = Instant::now();
-    let idx = Index::scan(r)?;
+    let shared = if full {
+        Some(super::shared::Shared::load(idx, r, layer)?)
+    } else {
+        None
+    };
     let (_, data) = idx.load(
         r,
         &format!("blk.{layer}.ffn_gate_inp.weight"),
@@ -154,7 +163,10 @@ pub fn profile(r: &mut (impl Read + Seek), layer: u32) -> io::Result<()> {
     let load = start.elapsed();
     let mut times = [Vec::new(), Vec::new(), Vec::new()];
     let mut buffers = std::array::from_fn(|_| vec![[0.; 2048]; 2]);
-    let reference = execute(&weights, &ids, &x, &[], &mut buffers);
+    let mut reference = execute(&weights, &ids, &x, &[], &mut buffers);
+    if let Some(s) = &shared {
+        s.add(&x, &mut reference);
+    }
     assert!(reference.iter().all(|v| v.is_finite()));
     std::thread::scope(|scope| {
         let mut workers = Vec::new();
@@ -182,13 +194,16 @@ pub fn profile(r: &mut (impl Read + Seek), layer: u32) -> io::Result<()> {
             for j in [i % 2, 1 - i % 2] {
                 let w = black_box(&weights);
                 let start = Instant::now();
-                let y = execute(
+                let mut y = execute(
                     w,
                     &top,
                     &x,
                     if j == 0 { &[] } else { &workers },
                     &mut buffers,
                 );
+                if let Some(s) = &shared {
+                    s.add(&x, &mut y);
+                }
                 let elapsed = start.elapsed();
                 assert_eq!(y, reference);
                 if i >= 2 {
@@ -201,8 +216,8 @@ pub fn profile(r: &mut (impl Read + Seek), layer: u32) -> io::Result<()> {
         t.sort_unstable();
         t[10].as_secs_f64() * 1e6
     });
-    println!("layer={layer} kinds={:?} ids={:?} bytes={} load_ms={:.2} route_us={route:.2} experts_us={experts:.2} four_threads_us={parallel:.2} l2={:.6}",weights[0].each_ref().map(|m|m.0),ids.map(|t|t.0),data.len()+weights.iter().flatten().map(|m|m.1.len()).sum::<usize>(),load.as_secs_f64()*1e3,reference.iter().map(|v|v*v).sum::<f32>().sqrt());
-    Ok(())
+    println!("layer={layer} shared={full} kinds={:?} ids={:?} bytes={} load_ms={:.2} route_us={route:.2} experts_us={experts:.2} four_threads_us={parallel:.2} l2={:.6}",weights[0].each_ref().map(|m|m.0),ids.map(|t|t.0),data.len()+if full{3*2048*512/32*34+2048*4}else{0}+weights.iter().flatten().map(|m|m.1.len()).sum::<usize>(),load.as_secs_f64()*1e3,reference.iter().map(|v|v*v).sum::<f32>().sqrt());
+    Ok((ids.map(|v| v.0), reference))
 }
 #[test]
 fn tie_and_scale() {
