@@ -1625,8 +1625,8 @@ fn profile_shared_iq4() {
             (v[49] + v[50]) / 2
         });
         eprintln!(
-            "iq4 n={n} pair_ns={pair} shared_ns={shared} planes_ns={planes} speedup={:.3}",
-            pair as f64 / shared as f64
+            "iq4 n={n} pair_ns={pair} shared_ns={shared} planes_ns={planes} pair_over_shared={:.3} shared_over_planes={:.3}",
+            pair as f64 / shared as f64, shared as f64 / planes as f64
         );
     }
     IQ4_PLANES.set(false);
@@ -1680,9 +1680,9 @@ fn profile_shared_iq4() {
             (v[9] + v[10]) / 2
         });
         eprintln!(
-        "iq4 stream pair_us={pair} shared_us={shared} planes_us={planes} counts={counts:?} speedup={:.3}",
-        pair as f64 / shared as f64
-    );
+            "iq4 stream pair_us={pair} shared_us={shared} planes_us={planes} counts={counts:?} pair_over_shared={:.3} shared_over_planes={:.3}",
+            pair as f64 / shared as f64, shared as f64 / planes as f64
+        );
     }
     IQ4_PLANES.set(false);
     SHARE_IQ4.set(false);
