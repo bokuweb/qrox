@@ -165,20 +165,26 @@ fn rows<const N: usize>(matrix: &[Block], input: &[Block], out: &mut [f32]) {
 
 /// Writes one result per row. Rejects inconsistent dimensions before writing.
 pub fn matvec(matrix: &[Block], input: &[Block], out: &mut [f32]) -> bool {
+    matvec_rows::<4>(matrix, input, out)
+}
+
+/// Share one activation load across R independent accumulators.
+pub fn matvec_rows<const R: usize>(matrix: &[Block], input: &[Block], out: &mut [f32]) -> bool {
+    assert!(R > 0);
     if input.is_empty() || input.len().checked_mul(out.len()) != Some(matrix.len()) {
         return false;
     }
     let mut i = 0;
-    while out.len() - i >= 4 {
-        // The loop guard guarantees four complete rows in both slices.
+    while out.len() - i >= R {
+        // The loop guard guarantees R complete rows in both slices.
         unsafe {
-            rows::<4>(
+            rows::<R>(
                 matrix.get_unchecked(i * input.len()..),
                 input,
-                out.get_unchecked_mut(i..i + 4),
+                out.get_unchecked_mut(i..i + R),
             );
         }
-        i += 4;
+        i += R;
     }
     while i < out.len() {
         // i is still inside the validated matrix.

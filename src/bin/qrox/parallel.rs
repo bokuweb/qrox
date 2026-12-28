@@ -27,9 +27,19 @@ fn split<T: Send, U: Sync>(
     })
 }
 pub fn matvec(w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
-    split(w, x, out, x.len(), q8::matvec)
+    split(w, x, out, x.len(), single_kernel())
+}
+fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
+    match SINGLE_ROWS.get() {
+        2 => q8::matvec_rows::<2>,
+        8 => q8::matvec_rows::<8>,
+        12 => q8::matvec_rows::<12>,
+        16 => q8::matvec_rows::<16>,
+        _ => q8::matvec,
+    }
 }
 thread_local! {
+    pub static SINGLE_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(4)};
     pub static PACK_MIN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 #[cfg(all(
@@ -199,8 +209,9 @@ pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64;
     }
     let width = x.len() / N;
     if N == 1 {
+        let kernel = single_kernel();
         return winners(w, width, |tile, y: &mut [[f32; N]]| {
-            q8::matvec(tile, x, y.as_flattened_mut())
+            kernel(tile, x, y.as_flattened_mut())
         });
     }
     #[cfg(any(

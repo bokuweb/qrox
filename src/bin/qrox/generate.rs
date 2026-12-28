@@ -97,6 +97,14 @@ pub fn run(
         target_feature = "f16c",
         target_feature = "fma"
     ));
+    let single_rows = std::env::var("QROX_SINGLE_Q8")
+        .unwrap_or_else(|_| "4".into())
+        .split(',')
+        .map(|s| match s.parse::<usize>() {
+            Ok(r @ (2 | 4 | 8 | 12 | 16)) => Ok(r),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let packing = std::env::var("QROX_PACK_Q8")
         .unwrap_or_else(|_| if NATIVE_VNNI { "auto" } else { "0" }.into())
         .split(',')
@@ -235,7 +243,12 @@ pub fn run(
             pool.broadcast(|_| vnni::ZMM.set(zmm));
             println!("q8_zmm={zmm}");
         }
-        pool.broadcast(|_| crate::parallel::PACK_MIN_ROWS.set(min_rows));
+        let single = single_rows[round % single_rows.len()];
+        pool.broadcast(|_| {
+            crate::parallel::SINGLE_ROWS.set(single);
+            crate::parallel::PACK_MIN_ROWS.set(min_rows)
+        });
+        println!("single_q8={single}");
         println!("pack_q8={packed:?}");
         let execution = Execution {
             prune: prune_flags[round % prune_flags.len()],

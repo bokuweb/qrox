@@ -1,4 +1,4 @@
-//! Synthetic Q8_0 projections with six independent activations.
+//! Synthetic Q8_0 projections with one or six independent activations.
 #[allow(dead_code)]
 #[path = "../src/q8.rs"]
 mod q8;
@@ -27,6 +27,38 @@ fn main() {
         let n = width / 32;
         let w = (0..n * rows).map(|_| block()).collect::<Vec<_>>();
         let x = (0..n * 6).map(|_| block()).collect::<Vec<_>>();
+        let mut single = vec![0.; rows];
+        let mut reference = vec![0.; rows];
+        assert!(q8::matvec(&w, &x[..n], &mut reference));
+        let kernels = [
+            q8::matvec_rows::<2>,
+            q8::matvec_rows::<4>,
+            q8::matvec_rows::<8>,
+            q8::matvec_rows::<12>,
+            q8::matvec_rows::<16>,
+        ];
+        let mut samples = [(); 5].map(|_| Vec::new());
+        for round in 0..11 {
+            for step in 0..5 {
+                let m = (step + round) % 5;
+                single.fill(f32::NAN);
+                let start = Instant::now();
+                assert!(kernels[m](black_box(&w), black_box(&x[..n]), &mut single));
+                let ns = start.elapsed().as_nanos();
+                if round > 0 {
+                    samples[m].push(ns);
+                }
+                assert!(single
+                    .iter()
+                    .zip(&reference)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+        let med = samples.map(|mut t| {
+            t.sort_unstable();
+            (t[4] + t[5]) / 2
+        });
+        println!("single width={width} rows={rows} ns_2_4_8_12_16={med:?}");
         let mut expected = vec![[0.; 6]; rows];
         assert!(q8::matvec6(&w, &x, &mut expected));
         let mut y = vec![[0.; 6]; rows];
