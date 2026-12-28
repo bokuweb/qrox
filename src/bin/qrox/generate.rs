@@ -188,6 +188,7 @@ struct Execution {
     template_only: bool,
     example: bool,
     online_example: bool,
+    predict_wrapper: bool,
     records: bool,
     fields: bool,
     columns: bool,
@@ -611,6 +612,7 @@ pub fn run(
     )?;
     let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
     let columns = flags("QROX_COLUMNS", "0")?;
+    let wrapper_flags = flags("QROX_EXAMPLE_WRAPPER", "0")?;
     let online_examples = flags("QROX_EXAMPLE_ONLINE", "0")?;
     let examples = flags("QROX_EXAMPLE", "0")?;
     let records = flags("QROX_RECORDS", "0")?;
@@ -1033,7 +1035,8 @@ pub fn run(
         let adaptive = !six && adaptive[round % adaptive.len()];
         let draft36 = adaptive || (!six && draft36[round % draft36.len()]);
         let learned = learned[round % learned.len()];
-        let online_example = online_examples[round % online_examples.len()];
+        let predict_wrapper = wrapper_flags[round % wrapper_flags.len()];
+        let online_example = predict_wrapper || online_examples[round % online_examples.len()];
         let lookup_first = online_example
             || lookup[round % lookup.len()]
             || fields[round % fields.len()]
@@ -1102,6 +1105,7 @@ pub fn run(
             lookup: learned || draft36 || lookup_first,
             columns: columns[round % columns.len()],
             online_example,
+            predict_wrapper,
             example: online_example || examples[round % examples.len()],
             records: records[round % records.len()],
             template: template[round % template.len()] || only[round % only.len()],
@@ -1998,7 +2002,10 @@ fn example_plan(ids: &[u64]) -> Option<Vec<u64>> {
 }
 
 fn example_from_prefix(ids: &[u64], prompt: usize) -> Option<Vec<u64>> {
-    let code = example(ids);
+    example_rows(ids, prompt, example(ids))
+}
+
+fn example_rows(ids: &[u64], prompt: usize, code: usize) -> Option<Vec<u64>> {
     if code == 0 {
         return None;
     }
@@ -2037,6 +2044,103 @@ fn online_plan(row: &[u64], prompt: usize, scanned: &mut usize) -> Option<Vec<u6
         }
     }
     None
+}
+
+// Propose the opening pair after a copied value and a single delimiter.
+// Never put this proposal in the persistent plan or advance the scan cursor.
+// Only the verifier can turn a predicted wrapper into a committed example.
+type WrapperPlan = ([u64; 3], Vec<u64>);
+
+fn wrapper_plan(row: &[u64], prompt: usize) -> Option<WrapperPlan> {
+    let (input, output) = row.split_at_checked(prompt)?;
+    if !(5..=34).contains(&output.len()) {
+        return None;
+    }
+    let opening = input.last_chunk::<2>()?;
+    let mut plan = None;
+    for seen in 0..=1 {
+        let w = output.len() - 1 - seen;
+        if !(4..=32).contains(&w) || !output.ends_with(&opening[..seen]) {
+            continue;
+        }
+        let mut trial = row.to_vec();
+        trial.extend_from_slice(&opening[seen..]);
+        let code = example(&trial);
+        if code % 2048 != w * 32 + 3 {
+            continue;
+        }
+        let rest = example_rows(&trial, prompt, code)?;
+        if rest.len() < 5 || plan.is_some() {
+            return None;
+        }
+        let mut full = trial.split_off(prompt);
+        full.extend(rest);
+        plan = Some(([output[w], opening[0], opening[1]], full));
+    }
+    plan
+}
+
+// One divergent sequence can force a separate drain after verification.
+// Compare the delimiter and opening tokens, never the values being copied.
+fn common_wrapper<const N: usize>(plans: [Option<WrapperPlan>; N]) -> Option<[Vec<u64>; N]> {
+    let key = plans.first()?.as_ref()?.0;
+    plans
+        .iter()
+        .all(|p| p.as_ref().is_some_and(|v| v.0 == key))
+        .then(|| plans.map(|v| v.unwrap().1))
+}
+
+#[test]
+fn wrapper_requires_agreement_across_lanes() {
+    let mut plans = std::array::from_fn::<_, 6, _>(|i| Some(([1, 2, 3], vec![i as u64])));
+    assert_eq!(common_wrapper(plans.clone()).unwrap()[4], vec![4]);
+    plans[1] = Some(([4, 2, 3], vec![1]));
+    assert!(common_wrapper(plans.clone()).is_none());
+    plans[1] = None;
+    assert!(common_wrapper(plans).is_none());
+}
+
+#[test]
+fn wrapper_is_only_a_tentative_suffix() {
+    let input = [
+        90, 1, 2, 3, 4, 90, 5, 6, 7, 8, 9, 90, 10, 11, 12, 13, 90, 50, 51,
+    ];
+    let output = [
+        1, 2, 3, 4, 52, 50, 51, 5, 6, 7, 8, 9, 52, 50, 51, 10, 11, 12, 13,
+    ];
+    let mut row = input.to_vec();
+    row.extend_from_slice(&output[..4]);
+    let n = input.len();
+    assert!(wrapper_plan(&row, n).is_none());
+    for t in [52, 50] {
+        row.push(t);
+        let (_, plan) = wrapper_plan(&row, n).unwrap();
+        assert_eq!(plan, output);
+        let proposed = fields::next(&plan, &row[n..]).unwrap();
+        for mismatch in 0..=5 {
+            let mut trial = row.clone();
+            trial.extend(proposed);
+            let mut verified: [u64; 6] = plan[row.len() - n..][..6].try_into().unwrap();
+            verified[mismatch] = 77;
+            assert_eq!(commit_draft(&mut trial, verified), mismatch + 1);
+            assert_eq!(&trial[row.len()..], &verified[..=mismatch]);
+            if trial.len() < n + 8 {
+                assert!(online_plan(&trial, n, &mut 0).is_none());
+            }
+        }
+        assert!(online_plan(&row, n, &mut 0).is_none());
+    }
+    row.push(77);
+    assert!(wrapper_plan(&row, n).is_none());
+    assert!(online_plan(&row, n, &mut 0).is_none());
+    row[n + 5] = 61;
+    row[n + 6] = 62;
+    assert!(wrapper_plan(&row, n).is_none());
+    row.truncate(n + 5);
+    row[n + 4] = 90;
+    assert!(wrapper_plan(&row, n).is_none());
+    row[n] = 77;
+    assert!(wrapper_plan(&row, n).is_none());
 }
 
 #[test]
@@ -3423,6 +3527,7 @@ impl Model {
         });
         let mut scanned = [0; N];
         let mut discovered = 0;
+        let mut wrapper_batches = 0;
         let mut examples: [_; N] =
             std::array::from_fn(|i| execution.example.then(|| example_plan(&ids[i])).flatten());
         let plans: [_; N] = std::array::from_fn(|i| {
@@ -3595,13 +3700,28 @@ impl Model {
                             }
                         }
                     }
+                    let tentative = if execution.predict_wrapper && pos >= cooldown {
+                        common_wrapper::<N>(std::array::from_fn(|i| {
+                            if examples[i].is_none() && plans[i].is_none() {
+                                wrapper_plan(&seq[i], ids[i].len())
+                            } else {
+                                None
+                            }
+                        }))
+                    } else {
+                        None
+                    };
                     let candidate = |row: &[u64], i: usize| {
                         let input = &ids[i];
                         let waiting = pos < cooldown;
                         let generated = &row[input.len()..];
-                        for p in [examples[i].as_ref(), plans[i].as_ref()]
-                            .into_iter()
-                            .flatten()
+                        for p in [
+                            examples[i].as_ref(),
+                            plans[i].as_ref(),
+                            tentative.as_ref().map(|p| &p[i]),
+                        ]
+                        .into_iter()
+                        .flatten()
                         {
                             if let Some(next) = window.after_field(p, generated, input.len()) {
                                 return Some(next);
@@ -3669,6 +3789,9 @@ impl Model {
                         }
                     }
                     if let Some(guesses) = predictions {
+                        if !learned_batch && tentative.is_some() {
+                            wrapper_batches += 1;
+                        }
                         // A missing five-position candidate can still become
                         // available one step later, when four positions remain.
                         if remaining < 6 {
@@ -4148,6 +4271,9 @@ impl Model {
         }
         if execution.online_example {
             println!("online_example_plans={discovered}");
+            if execution.predict_wrapper {
+                println!("wrapper_batches={wrapper_batches}");
+            }
         }
         if let Some(d) = draft {
             d.report();
