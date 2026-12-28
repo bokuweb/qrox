@@ -1180,14 +1180,13 @@ fn parallel_heads_preserve_state_and_readout() {
 }
 
 #[cfg(all(test, feature = "runtime"))]
-#[test]
-fn fused_convolution_and_packing_match_each_step() {
+fn synthetic_layer() -> Layer {
     let empty = || Matrix {
         width: 0,
         rows: 0,
         blocks: vec![],
     };
-    let layer = Layer {
+    Layer {
         #[cfg(all(
             feature = "runtime",
             target_arch = "x86_64",
@@ -1204,7 +1203,13 @@ fn fused_convolution_and_packing_match_each_step() {
         bias: vec![0.1; H],
         a: vec![-0.5; H],
         norm: sample(20)[..D].to_vec(),
-    };
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn fused_convolution_and_packing_match_each_step() {
+    let layer = synthetic_layer();
     let mut serial = Cache::default();
     let mut fused = Cache::default();
     let pool = rayon::ThreadPoolBuilder::new()
@@ -1715,4 +1720,107 @@ fn profile_temporal_locality() {
             layers * 2
         );
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "GDN with projections using real or synthetic weights"]
+fn profile_temporal_layers() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    let mut seed = 17u32;
+    let mut matrix = |width: usize, rows: usize| Matrix {
+        width,
+        rows,
+        blocks: (0..width * rows / 32)
+            .map(|_| qrox::q8::Block {
+                scale: 0x0a00u16.to_le_bytes(),
+                values: std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as i8
+                }),
+            })
+            .collect(),
+    };
+    let file = std::env::var_os("QROX_FIRST_SHARD");
+    let layers: Vec<_> = if let Some(path) = &file {
+        let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        [0, 17, 38]
+            .map(|i| Layer::load(&idx, &mut r, i).unwrap())
+            .into()
+    } else {
+        (0..3)
+            .map(|_| Layer {
+                qkvz: matrix(2048, 12288),
+                ba: matrix(2048, 64),
+                out: matrix(4096, 2048),
+                ..synthetic_layer()
+            })
+            .collect()
+    };
+    let count = if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
+        4
+    } else {
+        2
+    };
+    let mut caches = vec![vec![Cache::default(); 3]; count];
+    let mut outputs = vec![vec![[[0.; 2048]; 6]; 3]; count];
+    let mut times = vec![vec![]; count];
+    for t in 0..count * 10 {
+        let x = std::array::from_fn(|i| sample(t * 6 + i));
+        for i in 0..count {
+            let mode = (i + t) % count;
+            pool.broadcast(|_| {
+                KEEP_SIX.set(mode >= 2);
+                PREFETCH_SIX.set(mode == 3);
+            });
+            let elapsed = pool.install(|| {
+                let start = Instant::now();
+                for (l, m) in layers.iter().enumerate() {
+                    let c = &mut caches[mode][l];
+                    c.temporal = mode > 0;
+                    c.stripe = mode >= 2;
+                    outputs[mode][l] = m.batch6(std::slice::from_mut(c), &x);
+                }
+                start.elapsed().as_micros()
+            });
+            if t >= 2 * count {
+                times[mode].push(elapsed);
+            }
+        }
+        for out in &outputs[1..] {
+            assert!(outputs[0]
+                .as_flattened()
+                .as_flattened()
+                .iter()
+                .zip(out.as_flattened().as_flattened())
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+    }
+    for caches_i in &caches[1..] {
+        for (a, b) in caches[0].iter().zip(caches_i) {
+            assert!(a
+                .state
+                .0
+                .iter()
+                .zip(&b.state.0)
+                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+            assert_eq!(a.history.past, b.history.past);
+        }
+    }
+    let med: Vec<_> = times
+        .into_iter()
+        .map(|mut v| {
+            v.sort_unstable();
+            (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2
+        })
+        .collect();
+    println!(
+        "temporal_real={} layers=3 separate_head_keep_prefetch_us={med:?}",
+        file.is_some()
+    );
 }
