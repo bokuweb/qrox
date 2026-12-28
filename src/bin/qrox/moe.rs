@@ -385,6 +385,7 @@ thread_local! {
     pub(super) static Q45_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static SIX_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_Q45: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -874,7 +875,7 @@ fn dispatch_groups(
     }
     groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
     let apply = |(g, dst): ExpertGroup<'_>| group_run(&experts[g[0].0], g, inputs, dst, wide);
-    if inputs.len() > 6 && EXPERT_QUEUE.get() {
+    if (inputs.len() > 6 && EXPERT_QUEUE.get()) || (inputs.len() == 6 && SIX_QUEUE.get()) {
         // Pull the largest remaining job as soon as a worker is ready.
         // The iterator lock covers only dequeue, never the projections.
         groups.into_iter().par_bridge().for_each(apply);
@@ -2273,6 +2274,53 @@ fn queued_splits_keep_rows_in_slot_order() {
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
+fn six_queue_preserves_mixed_expert_slots() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let inputs: Vec<_> = (0..6)
+        .map(|i| std::array::from_fn(|j| quant(&quant_fixture((i * 8 + j) as u32))))
+        .collect();
+    let experts =
+        [(14, 210), (23, 136), (12, 144)].map(|(k, size)| fixture(k, size, (14, 210), 17).1);
+    let jobs = [(0, 40), (1, 32), (1, 0), (1, 16), (2, 8), (2, 24)];
+    let run = |queue| {
+        pool.broadcast(|_| {
+            SIX_QUEUE.set(queue);
+            SHARE_Q45.set(true);
+            SHARE_IQ4.set(true);
+        });
+        let mut out = vec![[f32::NAN; 2048]; 6];
+        pool.install(|| {
+            let (first, tail) = out.split_at_mut(1);
+            let (second, third) = tail.split_at_mut(3);
+            dispatch_groups(
+                vec![
+                    (&jobs[..1], first),
+                    (&jobs[1..4], second),
+                    (&jobs[4..], third),
+                ],
+                &experts,
+                &inputs,
+                false,
+                false,
+                true,
+            );
+        });
+        out
+    };
+    let expected = run(false);
+    let actual = run(true);
+    assert!(expected
+        .as_flattened()
+        .iter()
+        .zip(actual.as_flattened())
+        .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
 fn group_halves_match_full_rows() {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(2)
@@ -2533,6 +2581,89 @@ fn check_compact(w: Vec<f32>) {
     assert!(!r.compact(false));
     let Router::Full(full) = r else { panic!() };
     assert!(full.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()));
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires UD-Q4_K_M first shard and recorded six routes"]
+fn profile_six_queue() {
+    use std::time::Instant;
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    let data = include_bytes!("../../../profiles/m1-qwen4/six.routes");
+    for id in [0, 3, 7, 12] {
+        let mut layer = Layer::load(&mut r, &idx, id as u32).unwrap();
+        layer.wide_q45 = true;
+        let mut times: [Vec<u128>; 4] = Default::default();
+        for round in 0..104 {
+            let start = (round * (data.len() / 48) / 104) * 48;
+            let top: Vec<[(usize, f32); 8]> = data[start..start + 48]
+                .chunks_exact(8)
+                .map(|ids| std::array::from_fn(|j| (ids[j] as usize, (8 - j) as f32 / 36.)))
+                .collect();
+            let inputs: Vec<[Input; 8]> = (0..6)
+                .map(|i| {
+                    std::array::from_fn(|j| {
+                        quant(&quant_fixture((48 * round + 8 * i + j + 1) as u32))
+                    })
+                })
+                .collect();
+            let mut expected = None;
+            for step in 0..4 {
+                let mode = (round + step) % 4;
+                layer.spread_groups = mode == 1;
+                pool.broadcast(|_| {
+                    SHARE_Q45.set(true);
+                    SHARE_IQ4.set(true);
+
+                    GROUP_HALVES.set(mode == 3);
+                    SIX_QUEUE.set(mode & 2 != 0);
+                });
+                let now = Instant::now();
+                let out = pool.install(|| layer.expert_jobs::<48>(&top, &inputs));
+                if round >= 8 {
+                    times[mode].push(now.elapsed().as_micros());
+                }
+                let bits: Vec<_> = out
+                    .as_flattened()
+                    .iter()
+                    .map(|v| {
+                        assert!(v.is_finite());
+                        v.to_bits()
+                    })
+                    .collect();
+                if let Some(ref prev) = expected {
+                    assert!(prev == &bits, "layer {id} mode {mode}");
+                } else {
+                    expected = Some(bits);
+                }
+            }
+        }
+        let ratios = [1, 2, 3].map(|m| {
+            let mut r: Vec<_> = times[m]
+                .iter()
+                .zip(&times[0])
+                .map(|(&x, &y)| x as f64 / y as f64)
+                .collect();
+            r.sort_by(f64::total_cmp);
+            ((r[47] + r[48]) / 2., r.iter().filter(|&&x| x < 1.).count())
+        });
+        let medians = times.map(|mut t| {
+            t.sort_unstable();
+            (t[47] + t[48]) / 2
+        });
+        println!(
+            "six layer={id} types={:?} base_spread_queue_halves_us={medians:?} ratios={ratios:?}",
+            layer.experts[0].each_ref().map(|m| m.0)
+        );
+    }
 }
 
 #[cfg(all(test, feature = "runtime"))]
