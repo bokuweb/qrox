@@ -62,10 +62,10 @@ fn main() {
         let mut expected = vec![[0.; 6]; rows];
         assert!(q8::matvec6(&w, &x, &mut expected));
         let mut y = vec![[0.; 6]; rows];
-        let mut times = [(); 5].map(|_| Vec::new());
+        let mut times = [(); 8].map(|_| Vec::new());
         for round in 0..11 {
-            for step in 0..5 {
-                let m = (step + round) % 5;
+            for step in 0..8 {
+                let m = (step + round) % 8;
                 y.fill([f32::NAN; 6]);
                 let start = Instant::now();
                 let w = black_box(&w);
@@ -78,7 +78,10 @@ fn main() {
                         1 => packed::apply(w, &p, &mut y),
                         2 => packed::apply512(w, &p, &mut y),
                         3 => packed::apply_rows::<2>(w, &p, &mut y),
-                        _ => packed::apply_rows::<3>(w, &p, &mut y),
+                        4 => packed::apply_rows::<3>(w, &p, &mut y),
+                        5 => packed::apply512_rows::<2>(w,&p,&mut y),
+                        6 => packed::apply512_rows::<3>(w,&p,&mut y),
+                        _ => packed::apply512_rows::<4>(w,&p,&mut y),
                     });
                 }
                 let ns = start.elapsed().as_nanos();
@@ -96,8 +99,8 @@ fn main() {
             (t[4] + t[5]) / 2
         });
         println!(
-            "width={width} rows={rows} raw_ns={} ymm_ns={} zmm_ns={} two_ns={} three_ns={}",
-            med[0], med[1], med[2], med[3], med[4]
+            "width={width} rows={rows} raw_ns={} ymm_ns={} zmm_ns={} two_ns={} three_ns={} zmm234_ns={:?}",
+            med[0], med[1], med[2], med[3], med[4], &med[5..]
         );
     }
 }
