@@ -1535,6 +1535,7 @@ fn example_next(plan: &[u64], generated: &[u64]) -> Option<[u64; 5]> {
 #[test]
 fn replay_example() {
     for case in [
+        "variable",
         "parcel",
         "parcel6",
         "lookup-cycle",
@@ -1559,7 +1560,7 @@ fn replay_example() {
             for n in 0..=ids.len() {
                 assert_eq!(example(&ids[..n]), rust_example(&ids[..n]));
             }
-            if case.starts_with("parcel") {
+            if case.starts_with("parcel") || case == "variable" {
                 let plan = example_plan(ids).unwrap();
                 assert!(plan.starts_with(&y));
                 assert_eq!(example_next(&plan, &[u64::MAX]), None);

@@ -2231,7 +2231,7 @@ fn profile_six_routes(layer: &Layer, kind: u32) {
         let route = routes[(i % N) * routes.len() / N];
         if i >= 6 {
             let mut seen = [false; 256];
-            for &id in route {
+            for id in route {
                 seen[id as usize] = true;
             }
             distinct[i - 6] = seen.iter().filter(|&&v| v).count();
