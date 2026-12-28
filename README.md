@@ -20,6 +20,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [語彙出力の最大値探索と最終層の入力処理](profiles/m1-qwen4/rust-tiled-head.md) は既定で有効。`QROX_TILED_HEAD=0` と `QROX_PRUNE_LAST=0` で個別に無効化できる。
 
 [IQ4_XS の VNNI 最適化と実測](profiles/rust-iq4-vnni.md) は Q4 モデルの一部の Expert に適用する。
+[IQ4_XS の複数入力共有](profiles/rust-iq4-shared.md) は `QROX_SHARE_IQ4=1` で試せる。
 
 [単独生成の Q8_0 行数比較](profiles/rust-single-q8.md) は `QROX_SINGLE_Q8` で切り替える。AVX-512 VNNI ビルドでは `QROX_SINGLE_Q8=auto QROX_PACK_SINGLE=auto` で大きな投影に使う入力の符号補正も起動時に比較できる。符号補正の事前計算は既定で無効。
 [単独生成の語彙層と GDN 入力の重み再配置](profiles/rust-head16.md) は `QROX_HEAD16=1` と `QROX_GDN16=1` で個別に試せる。両方で約 1.25 GiB 追加。既定は無効。
