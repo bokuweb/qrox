@@ -814,6 +814,67 @@ pub fn profile(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Resul
     Ok(())
 }
 
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512f"
+))]
+fn recover_pair(
+    rows: &mut [f32],
+    keys: &[[f32; D]; 6],
+    values: &[[f32; D]; 6],
+    decay: &[f32; 6],
+    beta: &[f32; 6],
+    keep: usize,
+) {
+    use core::arch::x86_64::*;
+    const {
+        assert!(D == 128);
+    }
+    assert_eq!(rows.len(), D * D);
+    assert!((1..=6).contains(&keep));
+    // SAFETY: Each 128-float row/key is accessed through eight disjoint
+    // 16-float segments. AVX-512F is enabled at compile time.
+    unsafe {
+        for (j, pair) in rows
+            .as_chunks_mut::<D>()
+            .0
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let mut live: [[__m512; 8]; 2] = std::array::from_fn(|r| {
+                std::array::from_fn(|i| _mm512_loadu_ps(pair[r].as_ptr().add(16 * i)))
+            });
+            for t in 0..keep {
+                let mut pred = [_mm512_setzero_ps(); 2];
+                let scale = _mm512_set1_ps(decay[t]);
+                for i in 0..8 {
+                    let key = _mm512_loadu_ps(keys[t].as_ptr().add(16 * i));
+                    for r in 0..2 {
+                        live[r][i] = _mm512_mul_ps(live[r][i], scale);
+                        pred[r] = _mm512_fmadd_ps(live[r][i], key, pred[r]);
+                    }
+                }
+                let delta = [0, 1]
+                    .map(|r| _mm512_set1_ps((values[t][2 * j + r] - lane_sum(pred[r])) * beta[t]));
+                for i in 0..8 {
+                    let key = _mm512_loadu_ps(keys[t].as_ptr().add(16 * i));
+                    for r in 0..2 {
+                        live[r][i] = _mm512_fmadd_ps(key, delta[r], live[r][i]);
+                    }
+                }
+            }
+            for r in 0..2 {
+                for i in 0..8 {
+                    _mm512_storeu_ps(pair[r].as_mut_ptr().add(16 * i), live[r][i]);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "runtime")]
 #[inline(always)]
 fn recover_rust(
@@ -1312,6 +1373,17 @@ impl Layer {
     // through the accepted prefix, without materializing Q, Z or readouts.
     #[cfg(feature = "runtime")]
     fn recover(&self, before: &mut Cache, bas: &[[f32; 6]; 64], qkv: &[[f32; 6]], keep: usize) {
+        self.recover_impl::<false>(before, bas, qkv, keep);
+    }
+
+    #[cfg(feature = "runtime")]
+    fn recover_impl<const PAIR: bool>(
+        &self,
+        before: &mut Cache,
+        bas: &[[f32; 6]; 64],
+        qkv: &[[f32; 6]],
+        keep: usize,
+    ) {
         assert!((1..=6).contains(&keep));
         before.history.past.resize(8192, [0.; 3]);
         let (qh, rest) = before.history.past.split_at_mut(2048);
@@ -1347,6 +1419,11 @@ impl Layer {
                 #[cfg(qrox_blood)]
                 if blood_recovery() {
                     recover_blood(rows, &keys, &values, &decay, &beta, keep);
+                    continue;
+                }
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+                if PAIR {
+                    recover_pair(rows, &keys, &values, &decay, &beta, keep);
                     continue;
                 }
                 recover_rust(rows, &keys, &values, &decay, &beta, keep);
@@ -2564,6 +2641,23 @@ fn profile_layers(bias: bool) {
 #[test]
 #[ignore = "compare recovery of 30 speculative GDN layers"]
 fn profile_recovery() {
+    measure_recovery::<false>();
+}
+
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512f"
+))]
+#[test]
+#[ignore = "compare two-row SIMD with existing state-only recovery"]
+fn profile_recovery_pair() {
+    measure_recovery::<true>();
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn measure_recovery<const PAIR: bool>() {
     use rayon::prelude::*;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
@@ -2580,7 +2674,7 @@ fn profile_recovery() {
         })
         .collect();
     let mut caches = [vec![Cache::default(); 30], vec![Cache::default(); 30]];
-    for keep in 1..=5 {
+    for keep in 1..=6 {
         let mut times = [Vec::new(), Vec::new()];
         for rep in 0..22 {
             for j in 0..2 {
@@ -2589,7 +2683,11 @@ fn profile_recovery() {
                     let start = Instant::now();
                     caches[mode].par_iter_mut().enumerate().for_each(|(i, c)| {
                         let (bas, x) = &projections[i];
-                        if mode == 0 {
+                        if PAIR && mode == 1 {
+                            layers[i].recover_impl::<true>(c, bas, x, keep)
+                        } else if PAIR {
+                            layers[i].recover_impl::<false>(c, bas, x, keep)
+                        } else if mode == 0 {
                             layers[i].recover_reference(c, bas, x, keep)
                         } else {
                             layers[i].recover(c, bas, x, keep)
@@ -2615,7 +2713,9 @@ fn profile_recovery() {
             v.sort_unstable();
             (v[9] + v[10]) / 2
         });
-        println!("recover_keep={keep} layers=30 threads=4 reference_state_only_us={med:?}");
+        println!(
+            "recover_keep={keep} layers=30 threads=4 pair={PAIR} baseline_candidate_us={med:?}"
+        );
     }
 }
 

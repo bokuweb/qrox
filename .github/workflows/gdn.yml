@@ -2,6 +2,10 @@ name: Rust GDN and router AVX-512
 on:
   workflow_dispatch:
     inputs:
+      recovery:
+        description: Compare state-only recovery kernels
+        type: boolean
+        default: false
       checkpoint:
         description: Compare default and tuned verification checkpoint paths
         type: boolean
@@ -31,6 +35,12 @@ jobs:
         env:
           RUSTFLAGS: -C target-cpu=native
         run: |
+          if [[ "${{ inputs.recovery }}" == true ]]; then
+            for rep in 1 2; do
+              cargo test --release --locked --bin qrox -- profile_recovery_pair --ignored --nocapture --test-threads=1
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.checkpoint }}" == true ]]; then
             for rep in 1 2 3; do
               cargo test --release --locked --bin qrox -- profile_unpack6 profile_direct_checkpoint --ignored --nocapture --test-threads=1
