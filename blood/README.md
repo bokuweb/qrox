@@ -139,3 +139,7 @@ M1 Pro、Blood 0.0.25、単一スレッド、`blood bench -k router_ --samples 4
 `lookup.blood` の `template_draft` は、直近の2レコードで異なる値を入力の中で探し、等間隔に並ぶ次の値を使って5トークンを提案する。戻り値の先頭は推定したレコード長で、0 は候補なし。静的ライブラリの `qrox_template` は長さを返し、候補があるときだけ呼び出し側の出力領域に5要素を書き込む。
 
 リポジトリ直下で `QROX_BLOOD=1 cargo test --release --locked --bin qrox blood_matches_rust` を実行すると、同じ履歴に対する Blood と Rust の候補を192か所で比較する。ネイティブビルド専用。[実モデルでの測定手順](../profiles/m1-qwen4/rust-template.md)。
+
+## 6系列の分岐点
+
+`QROX_BLOOD=1` でビルドして `QROX_PREFIX_GROUPS=1` で実行すると、`lookup.blood` の `qrox_prefix_len` が各組の先頭から連続して一致する ID 数を返す。Rust が15組の結果から処理順を決め、各分岐点で推論状態を複製する。[計測手順と制約](../profiles/m1-qwen4/rust-prefix-groups.md)。

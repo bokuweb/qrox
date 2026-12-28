@@ -230,3 +230,23 @@ pub fn export_template(ids: [u64], prompt: u64, mut dst: [u64]) -> u64 {
     }
     guess[0]
 }
+
+// A KV cache can only be forked up to the first differing token.
+@export("qrox_prefix_len")
+pub fn prefix_len(a: [u64], b: [u64]) -> u64 {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] {
+        i = i + 1
+    }
+    i
+}
+
+test "cache branches never rejoin after a mismatch" {
+    let a: [u64; 5] = [9, 4, 0, 8, 7]
+    let b: [u64; 5] = [9, 3, 0, 8, 7]
+    let c: [u64; 2] = [9, 4]
+    assert prefix_len(a, b) == 1
+    assert prefix_len(a, a) == 5
+    assert prefix_len(a, c) == 2
+    assert prefix_len(c, a) == 2
+}

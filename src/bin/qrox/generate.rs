@@ -57,6 +57,7 @@ struct Execution {
     parallel_mix: bool,
     parallel_ple: bool,
     prefix: bool,
+    branches: bool,
     tiled_head: bool,
     verify36: bool,
     prune: bool,
@@ -211,6 +212,7 @@ pub fn run(
     let heads = flags("QROX_QSA_PARALLEL", "1")?;
     let row_flags = flags("QROX_QSA_ROWS", "0")?;
     let key_flags = flags("QROX_QSA_KEYS", "0")?;
+    let branch_flags = flags("QROX_PREFIX_GROUPS", "0")?;
     let prefix_flags = flags("QROX_PREFIX", "1")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", "0")?;
@@ -443,6 +445,7 @@ pub fn run(
             temporal,
             stripe,
             prefix: prefix_flags[round % prefix_flags.len()],
+            branches: branch_flags[round % branch_flags.len()],
             parallel_ple: ple_flags[round % ple_flags.len()],
             parallel_mix: mix[round % mix.len()],
             reuse: grouped && reuse[round % reuse.len()],
@@ -766,6 +769,147 @@ fn shared_prefix(ids: &[Vec<u64>]) -> usize {
         0
     }
 }
+
+#[cfg(qrox_blood)]
+fn prefix_len(a: &[u64], b: &[u64]) -> usize {
+    #[link(name = "qrox_template", kind = "static")]
+    unsafe extern "C" {
+        fn qrox_prefix_len(a: *const u64, na: usize, b: *const u64, nb: usize) -> u64;
+        fn blood_last_trap_code() -> i32;
+    }
+    // SAFETY: both slices stay live and read-only throughout the call.
+    unsafe {
+        let len = qrox_prefix_len(a.as_ptr(), a.len(), b.as_ptr(), b.len());
+        assert_eq!(blood_last_trap_code(), 0, "Blood prefix trap");
+        assert!(len <= a.len().min(b.len()) as u64);
+        len as usize
+    }
+}
+
+#[cfg(not(qrox_blood))]
+fn prefix_len(a: &[u64], b: &[u64]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+#[test]
+fn blood_matches_rust_prefix_boundaries() {
+    let a: Vec<_> = (0..4127u64).collect();
+    for end in [0, 1, 5, 6, 32, 600, 944, 956, 4126, 4127] {
+        let mut b = a.clone();
+        assert_eq!(prefix_len(&a, &b[..end]), end);
+        if end < a.len() {
+            b[end] ^= 1;
+        }
+        assert_eq!(prefix_len(&a, &b), end);
+    }
+}
+
+struct Span {
+    slot: usize,
+    begin: usize,
+    stop: usize,
+    copies: Vec<usize>,
+}
+
+// Keep a common suffix *length* for the six-column scheduler. Each branch
+// can only reuse an exact prefix and must leave its last input for scoring.
+fn prefix_spans(ids: &[Vec<u64>], prefix: usize, groups: bool) -> (usize, Vec<Span>) {
+    let min = ids.iter().map(Vec::len).min().unwrap();
+    let mut tail = min - prefix;
+    let mut common = [[0; 6]; 6];
+    if groups {
+        assert_eq!(ids.len(), 6);
+        for (i, a) in ids.iter().enumerate() {
+            for (j, b) in ids[..i].iter().enumerate() {
+                let end = prefix_len(a, b).min(a.len().min(b.len()) - 1);
+                common[j][i] = end;
+                if end >= prefix + 6 {
+                    tail = tail.min(a.len().min(b.len()) - end);
+                }
+            }
+        }
+    }
+    let stops: Vec<_> = ids.iter().map(|s| s.len() - tail).collect();
+    let mut cursors = vec![prefix; ids.len()];
+    let mut spans = Vec::new();
+    for slot in 0..ids.len() {
+        while cursors[slot] < stops[slot] {
+            let begin = cursors[slot];
+            let mut stop = stops[slot];
+            let mut copies = Vec::new();
+            if groups {
+                for j in slot + 1..ids.len() {
+                    if cursors[j] != begin || stops[j] <= begin {
+                        continue;
+                    }
+                    let end = stops[slot].min(stops[j]).min(common[slot][j]);
+                    if end >= begin + 6 {
+                        copies.push(j);
+                        stop = stop.min(end);
+                    }
+                }
+            }
+            for &j in &copies {
+                cursors[j] = stop;
+            }
+            cursors[slot] = stop;
+            spans.push(Span {
+                slot,
+                begin,
+                stop,
+                copies,
+            });
+        }
+    }
+    (min - tail, spans)
+}
+
+#[test]
+fn prefix_spans_preserve_history_and_scoring_position() {
+    for seed in 0..64 {
+        let ids: Vec<Vec<u64>> = (0..6)
+            .map(|i| {
+                (0..(12 + (seed + 7 * i) % 32))
+                    .map(|t| {
+                        if t < seed % 9 {
+                            0
+                        } else if t < 18 {
+                            (i % 2) + 1
+                        } else if t < 30 {
+                            (i % 3) + 4
+                        } else {
+                            i + 8
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let prefix = shared_prefix(&ids);
+        for groups in [false, true] {
+            let (pos, spans) = prefix_spans(&ids, prefix, groups);
+            let mut rows = vec![ids[0][..prefix].to_vec(); 6];
+            for Span {
+                slot,
+                begin,
+                stop,
+                copies,
+            } in spans
+            {
+                assert_eq!(rows[slot].len(), begin);
+                rows[slot].extend_from_slice(&ids[slot][begin..stop]);
+                for j in copies {
+                    assert_eq!(rows[j], rows[slot][..begin]);
+                    rows[j] = rows[slot].clone();
+                }
+            }
+            let min = ids.iter().map(Vec::len).min().unwrap();
+            assert!(pos < min);
+            for (a, b) in rows.iter().zip(&ids) {
+                assert_eq!(a, &b[..b.len() - (min - pos)]);
+            }
+        }
+    }
+}
 fn fork<T: Clone>(slots: &mut [T]) {
     let (src, rest) = slots.split_first_mut().unwrap();
     for dst in rest {
@@ -998,14 +1142,22 @@ impl Model {
         let mut recovery_time = Duration::ZERO;
         let mut checkpoint_time = Duration::ZERO;
         while pos < prompt + count - 1 {
-            // Once the common prefix has been forked, advance longer rows
-            // independently. The remaining suffixes have equal lengths, but
+            // Advance longer rows and fork any shared branches first.
+            // The remaining suffixes have equal lengths, but
             // all token lookups and attention positions stay local to each row.
-            if pos == prefix && offsets.iter().any(|&n| n != 0) {
+            let groups = execution.prefix && execution.branches && N == 6;
+            if pos == prefix && (groups || offsets.iter().any(|&n| n != 0)) {
                 let now = Instant::now();
-                for (slot, extra) in offsets.into_iter().enumerate() {
-                    let stop = prefix + extra;
-                    for begin in (prefix..stop).step_by(30) {
+                let (next, spans) = prefix_spans(ids, prefix, groups);
+                let mut saved = 0;
+                for Span {
+                    slot,
+                    begin,
+                    stop,
+                    copies,
+                } in spans
+                {
+                    for begin in (begin..stop).step_by(30) {
                         let end = (begin + 30).min(stop);
                         self.tile::<1, N>(
                             Pass {
@@ -1027,6 +1179,20 @@ impl Model {
                             end,
                         )?;
                     }
+                    for j in copies {
+                        for layer in &mut gdn {
+                            layer[j] = layer[slot].clone();
+                        }
+                        for layer in &mut qsa {
+                            layer[j] = layer[slot].clone();
+                        }
+                        states[j] = states[slot].clone();
+                        saved += stop - begin;
+                    }
+                }
+                pos = next;
+                if groups {
+                    println!("group_saved_tokens={saved} joint_tail={}", prompt - pos);
                 }
                 println!(
                     "prompt_lengths={:?} extra_tokens={} extra_ms={:.2}",
