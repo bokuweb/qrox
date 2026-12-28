@@ -10,7 +10,20 @@ use std::{
     time::Instant,
 };
 
+#[cfg(test)]
+thread_local! {
+    static LEGACY_PACK: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
 fn quant(x: &[f32; 256]) -> Input {
+    #[cfg(test)]
+    if LEGACY_PACK.get() {
+        return quant_impl::<false>(x);
+    }
+    quant_impl::<{ cfg!(any(test, target_arch = "aarch64")) }>(x)
+}
+
+fn quant_impl<const PACK: bool>(x: &[f32; 256]) -> Input {
     let max = if crate::shared::SIMD_QUANT.get() {
         let peak = crate::shared::peak(x);
         if peak == 0. {
@@ -19,6 +32,42 @@ fn quant(x: &[f32; 256]) -> Input {
         // Preserve the first sign in case of equal absolute maxima.
         let mut v = peak;
         for a in x.as_chunks::<16>().0 {
+            #[cfg(target_arch = "aarch64")]
+            if PACK {
+                // Skip a whole group before resolving equal peaks in input order.
+                // SAFETY: the four loads cover exactly the current 16 floats.
+                let found = unsafe {
+                    use core::arch::aarch64::*;
+                    let p = a.as_ptr();
+                    let f = |j| vabsq_f32(vld1q_f32(p.add(j)));
+                    let hi = vmaxnmq_f32(vmaxnmq_f32(f(0), f(4)), vmaxnmq_f32(f(8), f(12)));
+                    vmaxnmvq_f32(hi) == peak
+                };
+                if !found {
+                    continue;
+                }
+                if let Some(&value) = a.iter().find(|b| b.abs() == peak) {
+                    v = value;
+                    break;
+                }
+                continue;
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+            if PACK {
+                // SAFETY: the load covers the 16 floats in this chunk.
+                let mask = unsafe {
+                    use core::arch::x86_64::*;
+                    _mm512_cmp_ps_mask::<_CMP_EQ_OQ>(
+                        _mm512_abs_ps(_mm512_loadu_ps(a.as_ptr())),
+                        _mm512_set1_ps(peak),
+                    )
+                };
+                if mask != 0 {
+                    v = a[mask.trailing_zeros() as usize];
+                    break;
+                }
+                continue;
+            }
             let mut mask = 0u16;
             for (j, b) in a.iter().enumerate() {
                 mask |= ((b.abs() == peak) as u16) << j;
@@ -38,11 +87,66 @@ fn quant(x: &[f32; 256]) -> Input {
         return Input::new(0., [0; 256]);
     }
     let scale = -127. / max;
+    if PACK && crate::shared::SIMD_QUANT.get() && scale.is_finite() && scale != 0. {
+        #[cfg(any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_feature = "avx512f")
+        ))]
+        return pack_activation(x, scale);
+    }
     Input::new(
         scale.recip(),
         x.map(|v| (v * scale).round_ties_even() as i8),
     )
 }
+
+// max and scale have already been checked. Finite scaled values have
+// magnitude <= 128. Keep ties-to-even, including the sign of the first peak.
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", target_feature = "avx512f")
+))]
+fn pack_activation(x: &[f32; 256], scale: f32) -> Input {
+    let mut result = Input {
+        d: scale.recip(),
+        q: [0; 256],
+        sums: [0; 16],
+    };
+    for (i, a) in x.as_chunks::<16>().0.iter().enumerate() {
+        let dst = &mut result.q.as_chunks_mut::<16>().0[i];
+        // SAFETY: both slices contain 16 elements. All loads and stores
+        // allow unaligned pointers and the ISA is selected at compile time.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use core::arch::x86_64::*;
+            let v = _mm512_mul_ps(_mm512_loadu_ps(a.as_ptr()), _mm512_set1_ps(scale));
+            let valid = _mm512_cmp_ps_mask::<_CMP_ORD_Q>(v, v);
+            let ints =
+                _mm512_cvt_roundps_epi32::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(v);
+            let q = _mm512_maskz_cvtsepi32_epi8(valid, ints);
+            _mm_storeu_si128(dst.as_mut_ptr().cast(), q);
+            // Bias the signed bytes by 128 for PSADBW, then undo it.
+            let s = _mm_sad_epu8(_mm_xor_si128(q, _mm_set1_epi8(-128)), _mm_setzero_si128());
+            result.sums[i] =
+                _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_srli_si128::<8>(s))) as i16 - 2048;
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use core::arch::aarch64::*;
+            let half = |j| {
+                let p = a.as_ptr().add(j);
+                let lo = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(p), scale));
+                let hi = vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(p.add(4)), scale));
+                vqmovn_s16(vcombine_s16(vmovn_s32(lo), vmovn_s32(hi)))
+            };
+            let q = vcombine_s8(half(0), half(8));
+            vst1q_s8(dst.as_mut_ptr(), q);
+            result.sums[i] = vaddlvq_s8(q);
+        }
+    }
+    result
+}
+
 fn select(mut logits: [(usize, f32); 256]) -> [(usize, f32); 8] {
     logits.select_nth_unstable_by(8, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut top: [(usize, f32); 8] = logits[..8].try_into().unwrap();
@@ -1648,6 +1752,7 @@ fn simd_quant_matches_reference() {
                     -1.5,
                 ]);
             }
+            261 => x[13] = f32::NAN,
             5..=260 => {
                 let j = i as usize - 5;
                 x[j] = -1024.;
@@ -1680,16 +1785,20 @@ fn profile_simd_quant() {
     use crate::shared::{quant as q8, SIMD_QUANT};
     let inputs: Vec<_> = (0..256).map(quant_fixture).collect();
     for k in [false, true] {
-        let mut samples = [Vec::new(), Vec::new()];
+        let mut samples = [Vec::new(), Vec::new(), Vec::new()];
         for r in 0..22 {
-            for j in 0..2 {
-                let i = (r + j) % 2;
-                let old = SIMD_QUANT.replace(i == 1);
+            for j in 0..3 {
+                let i = (r + j) % 3;
+                let old = SIMD_QUANT.replace(i != 0);
                 let now = Instant::now();
                 for _ in 0..16 {
                     for x in &inputs {
                         if k {
-                            black_box(quant(black_box(x)));
+                            black_box(if i == 1 {
+                                quant_impl::<false>(black_box(x))
+                            } else {
+                                quant_impl::<true>(black_box(x))
+                            });
                         } else {
                             for b in x.as_chunks::<32>().0 {
                                 black_box(q8(black_box(b)));
@@ -1704,13 +1813,13 @@ fn profile_simd_quant() {
                 }
             }
         }
-        let [a, b] = samples.map(|mut s| {
+        let [a, b, c] = samples.map(|mut s| {
             s.sort_unstable();
             s[10] as f64 / 4096.
         });
         println!(
-            "quant_k={k} scalar_ns={a:.2} simd_ns={b:.2} ratio={:.3}",
-            a / b
+            "quant_k={k} scalar_ns={a:.2} simd_ns={b:.2} pack_ns={c:.2} pack_ratio={:.3}",
+            b / c
         );
     }
 }
@@ -2280,7 +2389,10 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let inputs: Vec<[Input; 8]> = (0..B)
         .map(|i| std::array::from_fn(|j| quant(&quant_fixture((8 * i + j + 1) as u32))))
         .collect();
-    let modes = if kind == 14 && q6::HAS_CENTERED {
+    let pack = std::env::var_os("QROX_PROFILE_PACK").is_some();
+    let modes = if pack {
+        2
+    } else if kind == 14 && q6::HAS_CENTERED {
         8
     } else if matches!(kind, 12 | 13) && q6::HAS_LANES16 {
         4
@@ -2309,6 +2421,18 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         for step in 0..modes {
             let mode = (i + step) % modes;
             pool.broadcast(|_| {
+                if pack {
+                    crate::shared::SIMD_QUANT.set(true);
+                    LEGACY_PACK.set(mode == 0);
+                    SHARE_Q45.set(true);
+                    SHARE_IQ4.set(true);
+                    Q6_BLOCKS4.set(B == 1 && q6::HAS_CENTERED);
+                    Q6_FUSED.set(q6::HAS_CENTERED);
+                    Q6_FOLD.set(q6::HAS_CENTERED);
+                    Q6_CENTERED.set(if q6::HAS_CENTERED { 6 } else { 0 });
+                    Q6_PACKED.set(q6::HAS_CENTERED);
+                    return;
+                }
                 Q45_FOLD.set(mode >= 2 && matches!(kind, 12 | 13));
                 Q45_COLUMNS.set(mode == 3 && matches!(kind, 12 | 13));
                 SHARE_Q45.set(mode != 0);
@@ -2420,8 +2544,11 @@ fn profile_full_ffn() {
                 })
                 .collect(),
         };
-        if std::env::var_os("QROX_PROFILE_WIDTH").is_none() && (kind != 14 || q6::HAS_CENTERED) {
-            if kind == 14 {
+        let pack = std::env::var_os("QROX_PROFILE_PACK").is_some();
+        if std::env::var_os("QROX_PROFILE_WIDTH").is_none()
+            && (pack || kind != 14 || q6::HAS_CENTERED)
+        {
+            if pack || kind == 14 {
                 profile_routes::<1, 8>(
                     &layer,
                     kind,
