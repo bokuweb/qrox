@@ -342,3 +342,36 @@ fn lookup_six_short_tail_matches_ordinary_generation() {
         assert!(stats.iter().all(|s| s.contains(&expected)));
     }
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires both Qwen4 UD-Q4_K_M shards, set QROX_FIRST_SHARD"]
+fn lookup_six_catchup_rejoins_after_newline() {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_qrox"))
+        .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
+        .args(["--generate6", "profiles/m1-qwen4/lookup6-catchup.ids"])
+        .env("QROX_PREDICT", "19")
+        .env("QROX_THREADS", "4,4,4")
+        .env("QROX_LOOKUP", "0,1,1")
+        .env("QROX_LOOKUP_REUSE", "1")
+        .env("QROX_LOOKUP_RESYNC", "1")
+        .env("QROX_LOOKUP_TAIL", "1")
+        .env("QROX_LOOKUP_CATCHUP", "0,0,1")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let log = String::from_utf8(run.stdout).unwrap();
+    let rows: Vec<_> = log.lines().filter(|s| s.starts_with("seq=")).collect();
+    assert_eq!(rows.len(), 18);
+    assert_eq!(rows[..6], rows[6..12]);
+    assert_eq!(rows[..6], rows[12..]);
+    let stats: Vec<_> = log.lines().filter(|s| s.starts_with("lookup ")).collect();
+    assert_eq!(stats.len(), 2);
+    assert!(stats[0].contains("caught=0 "));
+    assert!(!stats[1].contains("caught=0 "), "{}", stats[1]);
+    assert!(stats[1].contains("attempts=18 "), "{}", stats[1]);
+}

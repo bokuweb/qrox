@@ -147,6 +147,7 @@ struct Execution {
     cold_guard: bool,
     draft_tail: bool,
     skew: bool,
+    catchup: bool,
     resync: bool,
     span: bool,
     lookup_first: bool,
@@ -546,6 +547,7 @@ pub fn run(
     let path = std::env::var_os("QROX_DFLASH");
     let span = flags("QROX_LOOKUP_SPAN", "0")?;
     let resync = flags("QROX_LOOKUP_RESYNC", "0")?;
+    let catchup = flags("QROX_LOOKUP_CATCHUP", "0")?;
     let skew = flags("QROX_LOOKUP_SKEW", "0")?;
     let lookup_tail = flags("QROX_LOOKUP_TAIL", "0")?;
     let draft_tail = flags("QROX_DFLASH_TAIL", "0")?;
@@ -946,6 +948,7 @@ pub fn run(
             learned,
             span: span[round % span.len()],
             resync: resync[round % resync.len()],
+            catchup: six && catchup[round % catchup.len()],
             skew: six && skew[round % skew.len()],
             draft_tail: if learned {
                 draft_tail[round % draft_tail.len()]
@@ -2066,6 +2069,22 @@ fn draft_limit(remaining: usize, tail: bool) -> usize {
     }
 }
 
+// Compare generated lengths, not cache positions: prompts may differ.
+fn catchup_slot<const N: usize>(left: [usize; N], tail: bool, wait: usize) -> Option<usize> {
+    let min_width = if tail { 4 } else { 6 };
+    if N != 6 || left.iter().any(|&v| v < min_width) {
+        return None;
+    }
+    let most = left.iter().max()?;
+    // Catching up cannot help if verification stays disabled until the tail.
+    if most.saturating_sub(wait.max(1)) < min_width {
+        return None;
+    }
+    let mut slow = left.iter().enumerate().filter(|(_, v)| *v == most);
+    let (first, _) = slow.next()?;
+    slow.next().is_none().then_some(first)
+}
+
 fn tail_budgets<const N: usize>(left: [usize; N], extend: bool) -> [usize; N] {
     // Only pad one lane. Extra positions must still be useful for the
     // other five, even when all six sequences have different lengths.
@@ -2833,6 +2852,7 @@ impl Model {
         let mut window = DraftWindow::new(N == 1 && execution.draft36, execution.retry);
         let mut replayed = 0;
         let mut drained = 0;
+        let mut caught = 0;
         let mut recovered = 0;
         let mut recovery_time = Duration::ZERO;
         let mut saved_gdn = Vec::new();
@@ -2905,40 +2925,8 @@ impl Model {
             if execution.lookup && pos >= prompt {
                 let left: [usize; N] = std::array::from_fn(|i| ids[i].len() + count - seq[i].len());
                 let remaining = *left.iter().min().unwrap();
-                if remaining == 0 {
-                    for slot in 0..N {
-                        while seq[slot].len() < ids[slot].len() + count {
-                            let begin = seq[slot].len() - 1;
-                            let tail = self.tile::<1, N>(
-                                Pass {
-                                    draft: draft.as_mut(),
-                                    r,
-                                    table,
-                                    seq: &seq,
-                                    slot,
-                                    offsets: [0; N],
-                                    seq_prompt: prompt,
-                                    unscored: 0,
-                                    execution: &execution,
-                                    gdn: &mut gdn,
-                                    qsa: &mut qsa,
-                                    states: &mut states,
-                                    times: &mut times,
-                                    stages: &mut stages,
-                                },
-                                begin,
-                                begin + 1,
-                            )?;
-                            let now = Instant::now();
-                            seq[slot].push(self.greedy(&tail[0].0, execution.tiled_head)?[0]);
-                            times[3] += now.elapsed();
-                            drained += 1;
-                        }
-                    }
-                    break;
-                }
                 let mut limit = draft_limit(remaining, tail_available);
-                if N == 6 && remaining < 6 && tail_available {
+                if N == 6 && (1..6).contains(&remaining) && tail_available {
                     budgets = tail_budgets(left, skew);
                     if *budgets.iter().max().unwrap() >= 4 {
                         limit = 6;
@@ -3059,6 +3047,56 @@ impl Model {
                         checkpoint_time += now.elapsed();
                         attempts += N;
                     }
+                }
+                // Use the same single-lane path as the final drain. Advance
+                // only the unique laggard and retry the full batch immediately.
+                let catch = if execution.catchup && execution.reuse && snapshot.is_none() {
+                    catchup_slot(left, tail_available, resume.saturating_sub(pos))
+                } else {
+                    None
+                };
+                if remaining == 0 || catch.is_some() {
+                    for slot in 0..N {
+                        let steps = if remaining == 0 {
+                            left[slot]
+                        } else {
+                            usize::from(catch == Some(slot))
+                        };
+                        for _ in 0..steps {
+                            let begin = seq[slot].len() - 1;
+                            let tail = self.tile::<1, N>(
+                                Pass {
+                                    draft: draft.as_mut(),
+                                    r,
+                                    table,
+                                    seq: &seq,
+                                    slot,
+                                    offsets: [0; N],
+                                    seq_prompt: prompt,
+                                    unscored: 0,
+                                    execution: &execution,
+                                    gdn: &mut gdn,
+                                    qsa: &mut qsa,
+                                    states: &mut states,
+                                    times: &mut times,
+                                    stages: &mut stages,
+                                },
+                                begin,
+                                begin + 1,
+                            )?;
+                            let now = Instant::now();
+                            seq[slot].push(self.greedy(&tail[0].0, execution.tiled_head)?[0]);
+                            times[3] += now.elapsed();
+                            drained += usize::from(remaining == 0);
+                        }
+                    }
+                    if remaining == 0 {
+                        break;
+                    }
+                    caught += 1;
+                    pos += 1;
+                    offsets = std::array::from_fn(|i| seq[i].len() - 1 - pos);
+                    continue;
                 }
             }
             if learned_batch || snapshot.is_none() {
@@ -3371,7 +3409,7 @@ impl Model {
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if execution.lookup {
-            println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5+extra_drafted,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
+            println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} caught={caught} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5+extra_drafted,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
         }
         let [input, gdn, qsa, head] = times.map(ms);
         let decode = total - elapsed;
@@ -4352,6 +4390,22 @@ fn profile_temporal6() {
 }
 
 #[test]
+fn catchup_needs_one_laggard_and_room_for_verification() {
+    assert_eq!(catchup_slot([8], true, 0), None);
+    assert_eq!(catchup_slot([8; 6], true, 0), None);
+    assert_eq!(catchup_slot([9, 9, 4, 7, 6, 4], true, 0), None);
+    assert_eq!(catchup_slot([9, 8, 3, 7, 6, 4], true, 0), None);
+    for lane in 0..6 {
+        let mut left = [4; 6];
+        left[lane] += 1;
+        assert_eq!(catchup_slot(left, true, 0), Some(lane));
+        assert_eq!(catchup_slot(left, false, 0), None);
+        assert_eq!(catchup_slot(left, true, 2), None);
+        assert_eq!(catchup_slot(left, true, 1), Some(lane));
+    }
+}
+
+#[test]
 fn skew_budgets_pad_at_most_one_lane() {
     for i in 0..6 {
         for j in 1..6 {
@@ -4383,13 +4437,13 @@ fn replay_six_plan_edits() {
         .iter()
         .map(|p| example_plan(p).unwrap())
         .collect::<Vec<_>>();
-    let run = |outputs: &[Vec<u64>], early: bool, tail: bool, extend: bool, span: bool| {
+    let run = |outputs: &[Vec<u64>], early, tail, extend, span, catch| {
         let mut rows = prompts.clone();
         for (row, y) in rows.iter_mut().zip(outputs) {
             row.push(y[0]);
         }
         let mut until = 0;
-        // Scalar six-lane calls, joint verifications, scalar drains, verified positions.
+        // Scalar six-lane calls, joint verifications, single-lane steps, verified positions.
         let mut calls = [0usize; 4];
         loop {
             let n: [usize; 6] = std::array::from_fn(|i| rows[i].len() - prompts[i].len());
@@ -4443,6 +4497,9 @@ fn replay_six_plan_edits() {
                 if advance < width {
                     until = pos + advance + 9;
                 }
+            } else if let Some(i) = catchup_slot(n.map(|x| 36 - x), tail, 0).filter(|_| catch) {
+                rows[i].push(outputs[i][n[i]]);
+                calls[2] += 1;
             } else {
                 calls[0] += 1;
                 for i in 0..6 {
@@ -4452,12 +4509,12 @@ fn replay_six_plan_edits() {
         }
     };
     assert_eq!(
-        run(&saved, false, true, false, false),
-        run(&saved, true, true, true, false)
+        run(&saved, false, true, false, false, false),
+        run(&saved, true, true, true, false, true)
     );
     for digits_only in [false, true] {
         let mut cases = 0;
-        let mut span_stats = [[0usize; 4]; 2];
+        let mut span_stats = [[0usize; 4]; 3];
         for lane in 0..6 {
             for width in 2..=5 {
                 for pos in 0..=36 - width {
@@ -4475,13 +4532,22 @@ fn replay_six_plan_edits() {
                     }
                     cases += 1;
                     for (i, total) in span_stats.iter_mut().enumerate() {
-                        for (sum, x) in total.iter_mut().zip(run(&y, true, true, true, i == 1)) {
+                        for (sum, x) in
+                            total
+                                .iter_mut()
+                                .zip(run(&y, true, true, true, i > 0, i == 2))
+                        {
                             *sum += x;
                         }
                     }
                 }
             }
         }
+        let positions = |[batch, _, single, verified]: [usize; 4]| batch * 6 + single + verified;
+        assert_eq!(positions(span_stats[1]), positions(span_stats[2]));
+        assert!(
+            span_stats[2][..3].iter().sum::<usize>() < span_stats[1][..3].iter().sum::<usize>()
+        );
         println!("parcel six span digits={digits_only} cases={cases} {span_stats:?}");
         assert!(
             span_stats[1][..3].iter().sum::<usize>() < span_stats[0][..3].iter().sum::<usize>()
@@ -4493,7 +4559,10 @@ fn replay_six_plan_edits() {
             let mut y = saved.clone();
             y[lane][pos] = if y[lane][pos] == 15 { 16 } else { 15 };
             for (i, sum) in totals.iter_mut().enumerate() {
-                for (dst, value) in sum.iter_mut().zip(run(&y, i >= 1, i >= 2, i == 3, false)) {
+                for (dst, value) in
+                    sum.iter_mut()
+                        .zip(run(&y, i >= 1, i >= 2, i == 3, false, false))
+                {
                     *dst += value;
                 }
             }
@@ -4509,7 +4578,10 @@ fn replay_six_plan_edits() {
                 row[pos] = if row[pos] == 15 { 16 } else { 15 };
             }
             for (i, sum) in stats.iter_mut().enumerate() {
-                for (dst, value) in sum.iter_mut().zip(run(&y, true, true, i == 1, false)) {
+                for (dst, value) in sum
+                    .iter_mut()
+                    .zip(run(&y, true, true, i == 1, false, false))
+                {
                     *dst += value;
                 }
             }
