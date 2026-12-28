@@ -593,6 +593,7 @@ pub fn run(
     let fixed4 = flags("QROX_FIXED_Q4", fixed_default)?;
     let fixed5 = flags("QROX_FIXED_Q5", fixed_default)?;
     let compact = flags("QROX_ROUTER_BF16", "0")?;
+    let router_pairs = flags("QROX_ROUTER_PAIR", "0")?;
     let router_tiles = flags("QROX_ROUTER_TILE", "0")?;
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
@@ -806,6 +807,7 @@ pub fn run(
         println!("expert_spread={spread_groups} expert_queue={queue} six_queue={six_queue}");
         let chunk_groups = chunks[round % chunks.len()];
         println!("wide_q45={wide_q45} expert_chunks={chunk_groups}");
+        let pair = router_pairs[round % router_pairs.len()];
         let rows = router_flags[round % router_flags.len()];
         let tile = router_tiles[round % router_tiles.len()];
         let mut compact_layers = 0usize;
@@ -818,6 +820,7 @@ pub fn run(
                 }
             };
             compact_layers += usize::from(ffn.compact_router(compact[round % compact.len()]));
+            ffn.paired_router = pair;
             ffn.parallel_router = rows;
             ffn.tiled_router = tile;
             ffn.split_experts = split;
@@ -829,7 +832,7 @@ pub fn run(
                 ffn.prefetch = prefetch;
             }
         }
-        println!("router_rows={rows} router_tile={tile} router_bf16_layers={compact_layers}");
+        println!("router_rows={rows} router_tile={tile} router_bf16_layers={compact_layers} router_pair={pair}");
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(t)
             .stack_size(8 << 20)

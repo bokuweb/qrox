@@ -249,6 +249,67 @@ fn compact_six(w: &[u16], x: [&[f32; 2048]; 6]) -> [[(usize, f32); 8]; 6] {
 }
 
 #[cfg(all(feature = "runtime", target_arch = "x86_64"))]
+fn paired_router<const R: usize>(w: &[u16], x: [&[f32; 2048]; 6]) -> [[(usize, f32); 8]; 6] {
+    use rayon::prelude::*;
+    assert!(matches!(R, 4 | 8));
+    assert_eq!(w.len(), 256 * 2048);
+    if !std::is_x86_feature_detected!("avx512f") || !std::is_x86_feature_detected!("avx2") {
+        return compact_six(w, x);
+    }
+    let mut scores = [[0.; 6]; 256];
+    scores
+        .par_chunks_exact_mut(R)
+        .zip(w.par_chunks_exact(R * 2048))
+        .for_each(|(out, weights)| {
+            let rows: &[[u16; 2048]; R] = weights.as_chunks::<2048>().0.try_into().unwrap();
+            // SAFETY: both instruction sets checked before dispatch.
+            out.copy_from_slice(&unsafe { paired_logits(rows, x) });
+        });
+    std::array::from_fn(|i| select(std::array::from_fn(|j| (j, scores[j][i]))))
+}
+
+#[cfg(all(feature = "runtime", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f,avx2")]
+unsafe fn paired_logits<const R: usize>(
+    rows: &[[u16; 2048]; R],
+    x: [&[f32; 2048]; 6],
+) -> [[f32; 6]; R] {
+    use std::arch::x86_64::*;
+    assert!(matches!(R, 4 | 8));
+    let mut sums = [[_mm512_setzero_ps(); 6]; 4];
+    for k in (0..2048).step_by(8) {
+        // Duplicate each input in both halves. Separate products and sums
+        // preserve the eight-lane reduction of each independent router row.
+        // SAFETY: every read covers k..k+8, at most 2040..2048.
+        let inputs = x.map(|a| unsafe {
+            let v = _mm256_loadu_ps(a.as_ptr().add(k));
+            _mm512_castpd_ps(_mm512_broadcast_f64x4(_mm256_castps_pd(v)))
+        });
+        for p in 0..R / 2 {
+            let load = |r: usize| unsafe { _mm_loadu_si128(rows[r].as_ptr().add(k).cast()) };
+            let pair =
+                _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(load(2 * p)), load(2 * p + 1));
+            let w = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(pair)));
+            for i in 0..6 {
+                sums[p][i] = _mm512_add_ps(sums[p][i], _mm512_mul_ps(w, inputs[i]));
+            }
+        }
+    }
+    let mut out = [[0.; 6]; R];
+    for p in 0..R / 2 {
+        for i in 0..6 {
+            let mut lanes = [0.; 16];
+            unsafe {
+                _mm512_storeu_ps(lanes.as_mut_ptr(), sums[p][i]);
+            }
+            out[2 * p][i] = lanes[..8].iter().sum();
+            out[2 * p + 1][i] = lanes[8..].iter().sum();
+        }
+    }
+    out
+}
+
+#[cfg(all(feature = "runtime", target_arch = "x86_64"))]
 fn compact_rows<const R: usize, const OLD: bool>(
     w: &[u16],
     x: [&[f32; 2048]; 6],
@@ -1166,6 +1227,8 @@ pub struct Layer {
     #[cfg(feature = "runtime")]
     pub tiled_router: bool,
     #[cfg(feature = "runtime")]
+    pub paired_router: bool,
+    #[cfg(feature = "runtime")]
     pub split_experts: bool,
     #[cfg(feature = "runtime")]
     pub wide_q45: bool,
@@ -1197,6 +1260,16 @@ impl Layer {
                 .zip(x.as_chunks::<6>().0)
             {
                 *dst = match &self.router {
+                    Router::Compact(w) if self.paired_router => {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            paired_router::<4>(w, *group)
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            compact_six(w, *group)
+                        }
+                    }
                     Router::Compact(w) => compact_six(w, *group),
                     Router::Full(w) => route_tile::<1, 6>(w, *group),
                 };
@@ -1235,6 +1308,8 @@ impl Layer {
             parallel_router: false,
             #[cfg(feature = "runtime")]
             tiled_router: false,
+            #[cfg(feature = "runtime")]
+            paired_router: false,
             #[cfg(feature = "runtime")]
             split_experts: false,
             #[cfg(feature = "runtime")]
@@ -2143,7 +2218,9 @@ fn profile_router_tiles() {
             .unwrap();
         pool.install(|| {
             for n in [1, 6] {
-                let modes = if n == 6 && cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
+                let modes = if n == 6 && cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
+                    10
+                } else if n == 6 && cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
                     8
                 } else {
                     4
@@ -2183,6 +2260,10 @@ fn profile_router_tiles() {
                                     6 => compact_rows::<4,false>(c, x),
                                     #[cfg(target_arch = "x86_64")]
                                     7 => compact_rows::<4,true>(c,x),
+                                    #[cfg(target_arch = "x86_64")]
+                                    8 => paired_router::<4>(c,x),
+                                    #[cfg(target_arch = "x86_64")]
+                                    9 => paired_router::<8>(c,x),
                                     _ => route_tile::<1, 6>(w, x),
                                 });
                             }
@@ -2196,7 +2277,7 @@ fn profile_router_tiles() {
                     v.sort_unstable();
                     v[4]
                 }).collect::<Vec<_>>();
-                println!("router_threads={workers} inputs={n} us_default_rows_tile_bf16_optional_avx2x1x2x4_old4={us:?}");
+                println!("router_threads={workers} inputs={n} us_default_rows_tile_bf16_optional_avx2x1x2x4_old4_zmm4_zmm8={us:?}");
             }
         });
     }
@@ -2834,6 +2915,34 @@ fn check_compact(w: Vec<f32>) {
     assert_eq!(compact_six(c, inputs.each_ref()), expected);
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
+        if std::is_x86_feature_detected!("avx512f") {
+            for (j, block) in c
+                .as_chunks::<2048>()
+                .0
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let eight = unsafe { paired_logits(block, inputs.each_ref()) };
+                for (half, four) in block.as_chunks::<4>().0.iter().enumerate() {
+                    let scores = unsafe { paired_logits(four, inputs.each_ref()) };
+                    for (r, row) in scores.iter().enumerate() {
+                        for (i, score) in row.iter().enumerate() {
+                            let index = 4 * half + r;
+                            let reference = crate::qsa::dot(
+                                &w.as_chunks::<2048>().0[j * 8 + index],
+                                &inputs[i],
+                            );
+                            assert_eq!(score.to_bits(), reference.to_bits());
+                            assert_eq!(eight[index][i].to_bits(), reference.to_bits());
+                        }
+                    }
+                }
+            }
+            assert_eq!(paired_router::<4>(c, inputs.each_ref()), expected);
+            assert_eq!(paired_router::<8>(c, inputs.each_ref()), expected);
+        }
         // Check all 1,536 logits, including rows outside the top eight.
         let rows = c.as_chunks::<2048>().0;
         for (j, block) in rows.as_chunks::<4>().0.iter().enumerate() {
@@ -3805,6 +3914,7 @@ fn synthetic_with_down(kind: u32, size: usize, down: (u32, usize)) -> Layer {
     Layer {
         parallel_router: false,
         tiled_router: false,
+        paired_router: false,
         split_experts: false,
         wide_q45: false,
         chunk_groups: false,

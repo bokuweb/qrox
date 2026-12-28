@@ -2,6 +2,10 @@ name: Rust GDN and router AVX-512
 on:
   workflow_dispatch:
     inputs:
+      router:
+        description: Compare BF16 router tiles and check all logits
+        type: boolean
+        default: false
       rows:
         description: Compare single, paired and four-row GDN updates
         type: boolean
@@ -39,6 +43,13 @@ jobs:
         env:
           RUSTFLAGS: -C target-cpu=native
         run: |
+          if [[ "${{ inputs.router }}" == true ]]; then
+            cargo test --release --locked --bin qrox router_rows_preserve
+            for rep in 1 2 3; do
+              cargo test --release --locked --bin qrox profile_router_tiles -- --ignored --nocapture --test-threads=1
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.rows }}" == true ]]; then
             for rep in 1 2 3; do
               cargo test --release --locked --bin qrox -- pair_rows_match profile_row_pairs profile_row_workers --include-ignored --nocapture --test-threads=1
