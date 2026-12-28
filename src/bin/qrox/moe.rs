@@ -1958,7 +1958,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
 #[test]
 #[ignore = "one full FFN with synthetic weights and inputs"]
 fn profile_full_ffn() {
-    for (kind, size) in [(23, 136), (12, 144), (14, 210)] {
+    for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
         let router = (0..256)
             .flat_map(|i| {
                 crate::gdn::sample(500 + i).map(|v| expand(((v * 0.01).to_bits() >> 16) as u16))
