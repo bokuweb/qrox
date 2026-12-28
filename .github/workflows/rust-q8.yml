@@ -24,7 +24,7 @@ jobs:
           fi
           ./build.sh --verify-only
           QROX_RUST_EXPERT=1 build/verify 4 2>&1 | tee build/rust-verify.log
-          for kind in q4_K q5_K q6_K; do
+          for kind in iq4_xs q4_K q5_K q6_K; do
             grep -F "QROX_RUST_EXPERT active $kind" build/rust-verify.log
           done
           rustc --edition 2021 -O -C target-cpu=native benches/q8.rs -L native=build/base/bin -l dylib=ggml-cpu -C link-arg=-Wl,-rpath,"$PWD/build/base/bin" -o build/bench-rust

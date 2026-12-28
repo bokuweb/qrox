@@ -24,7 +24,7 @@ pub unsafe extern "C" fn qrox_rust_expert(
         )
     )) || !matches!(blocks, 2 | 8)
         || !(1..=2048).contains(&rows)
-        || !matches!(bytes, 144 | 176 | 210)
+        || !matches!(bytes, 136 | 144 | 176 | 210)
     {
         return false;
     }
@@ -32,6 +32,7 @@ pub unsafe extern "C" fn qrox_rust_expert(
     let x = core::slice::from_raw_parts(x, blocks);
     let y = core::slice::from_raw_parts_mut(y, rows);
     match bytes {
+        136 => crate::iq4::matvec(w, x, y),
         144 => crate::q45::matvec::<144>(w, x, y),
         176 => crate::q45::matvec::<176>(w, x, y),
         _ => q6::matvec::<false>(w, x, y),

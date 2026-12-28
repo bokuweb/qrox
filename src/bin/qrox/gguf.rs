@@ -148,6 +148,7 @@ impl Index {
             12 => (256, 144),
             13 => (256, 176),
             14 => (256, 210),
+            23 => (256, 136),
             _ => return Err(invalid()),
         };
         let [width, rows, _, _] = t.dims;
@@ -181,7 +182,7 @@ impl Index {
         shape: [u64; 4],
     ) -> io::Result<(u32, Vec<u8>)> {
         let t = self.tensors.get(name).ok_or(io::ErrorKind::NotFound)?;
-        if t.dims != shape || !(matches!((id, t.kind), (None, 0) | (Some(_), 12..=14))) {
+        if t.dims != shape || !(matches!((id, t.kind), (None, 0) | (Some(_), 12..=14 | 23))) {
             return Err(invalid());
         }
         let (_, _, len) = self.region(r, name, id, t.kind)?;

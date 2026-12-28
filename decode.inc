@@ -68,7 +68,7 @@ if (
         }
 #endif
 #ifndef __cplusplus
-        if (rust_dots && (type == GGML_TYPE_Q6_K || ((rust_all || rust_56) && type == GGML_TYPE_Q5_K) || (rust_all && type == GGML_TYPE_Q4_K)) &&
+        if (rust_dots && (type == GGML_TYPE_Q6_K || ((rust_all || rust_56) && type == GGML_TYPE_Q5_K) || (rust_all && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ4_XS))) &&
                 nb01 == ggml_row_size(type, ne00) && nb0 == sizeof(float)) {
             extern bool qrox_rust_expert(const void *, const void *, float *, size_t, size_t, size_t);
             if (qrox_rust_expert(weights + s.start*nb01, scratch, out+s.start,

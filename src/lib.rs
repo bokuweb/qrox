@@ -1,6 +1,7 @@
 #![no_std]
 
 pub mod expert;
+pub mod iq4;
 pub mod q45;
 pub mod q6;
 pub mod q8;

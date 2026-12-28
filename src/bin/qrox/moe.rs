@@ -57,6 +57,7 @@ struct Matrix(u32, Vec<u8>);
 impl Matrix {
     fn apply(&self, x: &[Input], y: &mut [f32]) {
         assert!(match self.0 {
+            23 => qrox::iq4::matvec(&self.1, x, y),
             12 => q45::matvec::<144>(&self.1, x, y),
             13 => q45::matvec::<176>(&self.1, x, y),
             14 => q6::matvec::<false>(&self.1, x, y),

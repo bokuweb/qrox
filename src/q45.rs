@@ -43,7 +43,7 @@ fn correction(x: &Input, m: &[u8; 8]) -> i32 {
 }
 
 #[inline(always)]
-fn half(b: [u8; 2]) -> f32 {
+pub(crate) fn half(b: [u8; 2]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         let v;
