@@ -142,7 +142,58 @@ fn shared_dot<const N: usize, const C: usize>(
 ))]
 #[inline(always)]
 fn dot<const N: usize>(w: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
-    shared_dot(w, [x], s)[0]
+    shared_dot::<N, 1, false>(w, [x], s)[0]
+}
+
+// Reduce four independent dot products together. Pair the 64-bit halves
+// within each 128-bit lane, then interleave the remaining adjacent words.
+// Every lane now contains four partial sums in activation order.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
+#[inline(always)]
+fn fold_columns<const C: usize>(acc: [core::arch::x86_64::__m512i; C]) -> [i32; C] {
+    use core::arch::x86_64::*;
+    unsafe {
+        let pairs =
+            |a, b| _mm512_add_epi32(_mm512_unpacklo_epi64(a, b), _mm512_unpackhi_epi64(a, b));
+        let quarters = |a| {
+            let half =
+                _mm256_add_epi32(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64::<1>(a));
+            _mm_add_epi32(
+                _mm256_castsi256_si128(half),
+                _mm256_extracti128_si256::<1>(half),
+            )
+        };
+        let mut out = [0; C];
+        let mut i = 0;
+        while i + 4 <= C {
+            let a = pairs(acc[i], acc[i + 1]);
+            let b = pairs(acc[i + 2], acc[i + 3]);
+            let lo = _mm512_shuffle_ps::<0x88>(_mm512_castsi512_ps(a), _mm512_castsi512_ps(b));
+            let hi = _mm512_shuffle_ps::<0xdd>(_mm512_castsi512_ps(a), _mm512_castsi512_ps(b));
+            let sums = quarters(_mm512_add_epi32(
+                _mm512_castps_si512(lo),
+                _mm512_castps_si512(hi),
+            ));
+            _mm_storeu_si128(out.as_mut_ptr().add(i).cast(), sums);
+            i += 4;
+        }
+        if i + 2 <= C {
+            let v = quarters(pairs(acc[i], acc[i + 1]));
+            let sums = _mm_add_epi32(v, _mm_shuffle_epi32::<0xb1>(v));
+            out[i] = _mm_cvtsi128_si32(sums);
+            out[i + 1] = _mm_extract_epi32::<2>(sums);
+            i += 2;
+        }
+        if i < C {
+            out[i] = _mm512_reduce_add_epi32(acc[i]);
+        }
+        out
+    }
 }
 
 #[cfg(all(
@@ -152,7 +203,7 @@ fn dot<const N: usize>(w: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
     target_feature = "avx2"
 ))]
 #[inline(always)]
-fn shared_dot<const N: usize, const C: usize>(
+fn shared_dot<const N: usize, const C: usize, const FOLD: bool>(
     w: &[u8; N],
     x: [&Input; C],
     s: &[u8; 8],
@@ -209,7 +260,11 @@ fn shared_dot<const N: usize, const C: usize>(
                 acc[c] = _mm512_dpwssd_epi32(acc[c], _mm512_packs_epi32(a, b), coeff);
             }
         }
-        acc.map(|v| _mm512_reduce_add_epi32(v))
+        if FOLD {
+            fold_columns(acc)
+        } else {
+            acc.map(|v| _mm512_reduce_add_epi32(v))
+        }
     }
 }
 
@@ -336,6 +391,21 @@ pub fn matvec_shared<const N: usize, const K: usize, const R: usize, const C: us
     x: &[[Input; K]; C],
     y: &mut [[f32; R]; C],
 ) -> bool {
+    matvec_reduced::<N, K, R, C, false>(w, x, y)
+}
+
+/// Compare grouped integer reductions on AVX-512 with the standard per-input sum.
+pub fn matvec_reduced<
+    const N: usize,
+    const K: usize,
+    const R: usize,
+    const C: usize,
+    const FOLD: bool,
+>(
+    w: &[u8],
+    x: &[[Input; K]; C],
+    y: &mut [[f32; R]; C],
+) -> bool {
     if !matches!(C, 2..=8)
         || !matches!(K, 2 | 8)
         || !matches!(N, 144 | 176)
@@ -354,15 +424,14 @@ pub fn matvec_shared<const N: usize, const K: usize, const R: usize, const C: us
             let (s, m) = factors(b);
             let d = half([b[0], b[1]]);
             let dm = half([b[2], b[3]]);
-            #[cfg(any(
-                all(target_arch = "aarch64", target_feature = "dotprod"),
-                all(
-                    target_arch = "x86_64",
-                    target_feature = "avx512vnni",
-                    target_feature = "avx512bw",
-                    target_feature = "avx2"
-                )
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512bw",
+                target_feature = "avx2"
             ))]
+            let dots = shared_dot::<N, C, FOLD>(b, core::array::from_fn(|c| &x[c][k]), &s);
+            #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
             let dots = shared_dot::<N, C>(b, core::array::from_fn(|c| &x[c][k]), &s);
             #[cfg(not(any(
                 all(target_arch = "aarch64", target_feature = "dotprod"),

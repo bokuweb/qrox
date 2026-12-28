@@ -1,5 +1,11 @@
 name: Rust IQ4_XS grouped experts
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      fold:
+        description: Compare grouped Q4_K and Q5_K reductions on recorded routes
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -14,6 +20,15 @@ jobs:
           lscpu | grep '^Model name'
           export RUSTFLAGS="-C target-cpu=native"
           rustc -C target-cpu=native --print cfg | grep -E 'avx512(vnni|bw)' || true
+          if [[ "${{ inputs.fold }}" == true ]]; then
+            if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+            export QROX_ROUTES_ONLY=1
+            cargo test --locked --release --bin qrox grouped_projections_match_individual_experts
+            for i in 1 2 3; do
+              cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture
+            done
+            exit 0
+          fi
           cargo test --locked --release --lib -- iq4:: q6:: q45:: --include-ignored --nocapture --test-threads=1
           cargo test --locked --release --bin qrox -- grouped_projections_match_individual_experts profile_shared_iq4 profile_expert_chunks profile_expert8 profile_expert_spread profile_full_ffn --include-ignored --nocapture --test-threads=1
           QROX_PROFILE_WIDTH=1 cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture --test-threads=1
