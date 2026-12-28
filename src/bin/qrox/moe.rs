@@ -783,6 +783,40 @@ fn expert_cuts_preserve_six_way_passes() {
     }
 }
 
+// Align each split with complete matrix passes for gate, up and down.
+// An IQ4_XS projection stays six-wide even when EXPERT8 is enabled.
+#[cfg(feature = "runtime")]
+fn group_alignment(kinds: [u32; 3], eight: bool, q6: bool, q45: bool) -> usize {
+    let widths = kinds.map(|k| match k {
+        14 if q6 => 16,
+        12 | 13 if q45 => 16,
+        12..=14 if eight => 8,
+        _ => 6,
+    });
+    let largest = *widths.iter().max().unwrap();
+    if largest > 6 && widths.contains(&6) {
+        largest * 3
+    } else {
+        largest
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn mixed_projection_alignment() {
+    for eight in [false, true] {
+        assert_eq!(group_alignment([14; 3], eight, true, false), 16);
+        assert_eq!(group_alignment([23, 23, 14], eight, true, true), 48);
+        assert_eq!(
+            group_alignment([12, 13, 14], eight, false, true),
+            if eight { 16 } else { 48 }
+        );
+    }
+    assert_eq!(group_alignment([23, 23, 14], true, false, false), 24);
+    assert_eq!(group_alignment([12, 13, 14], true, false, false), 8);
+    assert_eq!(group_alignment([12, 13, 14], false, false, false), 6);
+}
+
 #[cfg(feature = "runtime")]
 fn dispatch_groups(
     mut groups: Vec<ExpertGroup<'_>>,
@@ -793,34 +827,42 @@ fn dispatch_groups(
     spread: bool,
 ) {
     use rayon::prelude::*;
-    let limit = if chunk {
-        Some(6)
-    } else if BALANCE_EXPERTS.get()
-        && inputs.len() > 6
-        && !EXPERT8.get()
-        && !LANES16.get()
-        && !Q45_LANES16.get()
-    {
-        // Aim for at least six tasks per worker for a fully skewed tile.
-        // Leave short groups intact so one worker can reuse its hot weights.
-        Some(
-            (inputs.len() * 8)
-                .div_ceil(36 * rayon::current_num_threads())
-                .max(2)
-                * 6,
-        )
-    } else {
-        None
-    };
-    if let Some(limit) = limit {
+    let balance = BALANCE_EXPERTS.get() && inputs.len() > 6;
+    if chunk || balance {
+        let target = (inputs.len() * 8)
+            .div_ceil(6 * rayon::current_num_threads())
+            .max(12);
         let original = groups.len();
         for i in 0..original {
+            if !chunk && groups[i].0.len() <= target {
+                continue;
+            }
+            let width = if chunk {
+                6
+            } else {
+                let kinds = experts[groups[i].0[0].0].each_ref().map(|m| m.0);
+                group_alignment(
+                    kinds,
+                    EXPERT8.get(),
+                    q6::HAS_LANES16 && LANES16.get(),
+                    q6::HAS_LANES16 && Q45_LANES16.get(),
+                )
+            };
+            let limit = if chunk {
+                6
+            } else {
+                target.next_multiple_of(width)
+            };
             if groups[i].0.len() <= limit {
                 continue;
             }
             let (mut g, mut dst) = std::mem::take(&mut groups[i]);
             while g.len() > limit {
-                let n = expert_cut(g.len(), limit);
+                let n = match width {
+                    6 => expert_cut(g.len(), limit),
+                    8 if g.len() <= limit + 2 => limit - 2,
+                    _ => limit,
+                };
                 let (rows, rest) = dst.split_at_mut(n);
                 groups.push((&g[..n], rows));
                 g = &g[n..];
@@ -2234,14 +2276,16 @@ fn profile_expert_balance() {
         "balance15",
     );
     // Median peak fan-out from 78 complete 120-position route histograms.
-    profile_groups(
-        [
-            31, 16, 13, 6, 5, 4, 3, 1, 4, 4, 2, 0, 1, 2, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0,
-            2, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-        ],
-        "balance82",
-    );
+    for name in ["balance82", "balance82_wide"] {
+        profile_groups(
+            [
+                31, 16, 13, 6, 5, 4, 3, 1, 4, 4, 2, 0, 1, 2, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0,
+                0, 2, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ],
+            name,
+        );
+    }
 }
 
 #[cfg(all(test, feature = "runtime"))]
@@ -2282,7 +2326,7 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
         .enumerate()
         .flat_map(|(i, n)| std::iter::repeat_n(i + 1, n))
         .collect();
-    let positions = if name == "balance82" {
+    let positions = if name.starts_with("balance82") {
         120
     } else if name.starts_with("halves")
         || matches!(name, "expert_spread6" | "scratch6" | "scratch17")
@@ -2330,7 +2374,10 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
                 pool.broadcast(|_| REUSE_GROUPS.set(enabled));
             }
             if name.starts_with("balance") {
-                pool.broadcast(|_| BALANCE_EXPERTS.set(enabled));
+                pool.broadcast(|_| {
+                    BALANCE_EXPERTS.set(enabled);
+                    EXPERT8.set(name.ends_with("_wide"));
+                });
             }
             let chunk = enabled && name == "expert_chunks";
             if name == "expert8" {

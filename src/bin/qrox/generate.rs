@@ -900,8 +900,7 @@ pub fn run(
         println!("q6_lanes16={lanes} q45_lanes16={q45_lanes}");
         let panels = panel_flags[round % panel_flags.len()] && !chunk_groups;
         let eight = expert8[round % expert8.len()] && !chunk_groups;
-        let balance =
-            balances[round % balances.len()] && !chunk_groups && !eight && !lanes && !q45_lanes;
+        let balance = balances[round % balances.len()] && !chunk_groups;
         println!("expert8={eight} expert_balance={balance} expert_panels={panels}");
         let share = eight || share_q45[round % share_q45.len()];
         let fold = share && qrox::q6::HAS_LANES16 && fold_flags[round % fold_flags.len()];
