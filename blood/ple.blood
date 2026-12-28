@@ -1,14 +1,14 @@
 namespace qrox_gdn
 
 // One FP32 projection row with 2048 columns, six consecutive input vectors.
-priv fn ple_row(w: [simd<f32, 4>], x: [simd<f32, 4>], shared: bool) -> [f32; 6] {
+priv fn ple_row(w: [simd<f32, 4>], x: [simd<f32, 4>], base: u64, shared: bool) -> [f32; 6] {
     let z = std.simd.f32x4.splat(0.0)
     let lo = [z,z,z,z,z,z]
     let hi = [z,z,z,z,z,z]
     if shared {
         for k in 0..256 {
-            let a = w[2*k]
-            let b = w[2*k+1]
+            let a = w[base+2*k]
+            let b = w[base+2*k+1]
             for j in 0..6 {
                 let p = 512*j + 2*k
                 lo[j] = std.simd.f32x4.add(lo[j], std.simd.f32x4.mul(a,x[p]))
@@ -19,8 +19,8 @@ priv fn ple_row(w: [simd<f32, 4>], x: [simd<f32, 4>], shared: bool) -> [f32; 6] 
         for j in 0..6 {
             for k in 0..256 {
                 let p = 512*j + 2*k
-                lo[j] = std.simd.f32x4.add(lo[j], std.simd.f32x4.mul(w[2*k],x[p]))
-                hi[j] = std.simd.f32x4.add(hi[j], std.simd.f32x4.mul(w[2*k+1],x[p+1]))
+                lo[j] = std.simd.f32x4.add(lo[j], std.simd.f32x4.mul(w[base+2*k],x[p]))
+                hi[j] = std.simd.f32x4.add(hi[j], std.simd.f32x4.mul(w[base+2*k+1],x[p+1]))
             }
         }
     }
@@ -51,8 +51,8 @@ priv fn ple_data(count: u64, seed: u64) -> Vec<simd<f32,4>> {
 test "PLE six FP32 projections agree with scalar" {
     let w = ple_data(512,17)
     let x = ple_data(3072,23)
-    let y = ple_row(w,x,true)
-    let r = ple_row(w,x,false)
+    let y = ple_row(w,x,0,true)
+    let r = ple_row(w,x,0,false)
     for j in 0..6 {
         let s: f32 = 0.0
         for k in 0..512 {
@@ -69,7 +69,7 @@ pub fn bench_ple_shared(mut b: std.perf.Bencher) -> u64 {
     let w = ple_data(512,17)
     let x = ple_data(3072,23)
     while b.step() {
-        let y = ple_row(w,x,true)
+        let y = ple_row(w,x,0,true)
         for j in 0..6 { let _ = std.f32.black_box(y[j]) }
     }
     6
@@ -79,8 +79,75 @@ pub fn bench_ple_separate(mut b: std.perf.Bencher) -> u64 {
     let w = ple_data(512,17)
     let x = ple_data(3072,23)
     while b.step() {
-        let y = ple_row(w,x,false)
+        let y = ple_row(w,x,0,false)
         for j in 0..6 { let _ = std.f32.black_box(y[j]) }
+    }
+    6
+}
+
+// Keep ties in ascending expert order by visiting rows in order.
+priv fn router_ids(w: [simd<f32,4>], x: [simd<f32,4>], shared: bool) -> [[u64;8];6] {
+    let empty: [u64;8] = [0,0,0,0,0,0,0,0]
+    let z: [f32;8] = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    let ids = [empty,empty,empty,empty,empty,empty]
+    let scores = [z,z,z,z,z,z]
+    for row in 0..256 {
+        let y = ple_row(w,x,512*row,shared)
+        for j in 0..6 {
+            let pos = row
+            if pos > 8 { pos = 8 }
+            while pos > 0 && y[j] > scores[j][pos-1] {
+                if pos < 8 {
+                    ids[j][pos] = ids[j][pos-1]
+                    scores[j][pos] = scores[j][pos-1]
+                }
+                pos = pos - 1
+            }
+            if pos < 8 {
+                ids[j][pos] = row
+                scores[j][pos] = y[j]
+            }
+        }
+    }
+    ids
+}
+
+test "router selects eight experts per input and breaks ties by row" {
+    let w = ple_data(131072,17)
+    let x = ple_data(3072,23)
+    let a = router_ids(w,x,true)
+    let b = router_ids(w,x,false)
+    let expected: [[u64;8];6] = [[115, 161, 123, 22, 7, 209, 250, 177], [40, 8, 114, 184, 19, 157, 51, 163], [38, 0, 80, 208, 206, 167, 237, 191], [188, 181, 187, 70, 233, 40, 207, 111], [137, 71, 145, 131, 253, 228, 186, 115], [103, 126, 229, 208, 241, 228, 201, 184]]
+    let ties = router_ids(ple_data(131072,0),x,true)
+    for j in 0..6 {
+        for k in 0..8 {
+            assert ties[j][k] == k
+            assert a[j][k] == b[j][k]
+            assert a[j][k] == expected[j][k]
+        }
+    }
+}
+
+pub fn bench_router_shared(mut b: std.perf.Bencher) -> u64 {
+    let w = ple_data(131072,17)
+    let x = ple_data(3072,23)
+    while b.step() {
+        let ids = router_ids(w,x,true)
+        for j in 0..6 {
+            for k in 0..8 { let _ = std.u64.black_box(ids[j][k]) }
+        }
+    }
+    6
+}
+
+pub fn bench_router_separate(mut b: std.perf.Bencher) -> u64 {
+    let w = ple_data(131072,17)
+    let x = ple_data(3072,23)
+    while b.step() {
+        let ids = router_ids(w,x,false)
+        for j in 0..6 {
+            for k in 0..8 { let _ = std.u64.black_box(ids[j][k]) }
+        }
     }
     6
 }
