@@ -28,16 +28,16 @@ jobs:
             echo "AVX-512 unavailable, only portable checkpoint tests supported"
           fi
       - uses: actions/checkout@v4
-        if: inputs.checkpoint || steps.cpu.outputs.supported == 'true'
+        if: inputs.recovery || inputs.checkpoint || steps.cpu.outputs.supported == 'true'
         with:
           persist-credentials: false
-      - if: inputs.checkpoint || steps.cpu.outputs.supported == 'true'
+      - if: inputs.recovery || inputs.checkpoint || steps.cpu.outputs.supported == 'true'
         env:
           RUSTFLAGS: -C target-cpu=native
         run: |
           if [[ "${{ inputs.recovery }}" == true ]]; then
             for rep in 1 2; do
-              cargo test --release --locked --bin qrox -- profile_recovery_pair --ignored --nocapture --test-threads=1
+              cargo test --release --locked --bin qrox -- profile_recovery_strips --ignored --nocapture --test-threads=1
             done
             exit 0
           fi
