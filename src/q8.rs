@@ -194,6 +194,20 @@ pub fn matvec(matrix: &[Block], input: &[Block], out: &mut [f32]) -> bool {
     true
 }
 
+/// Six contiguous inputs, output indexed by weight row then sequence.
+/// Reverse the dot product so the existing SIMD kernel broadcasts one
+/// weight block across six independent accumulators. No repack required.
+pub fn matvec6(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]) -> bool {
+    let n = inputs.len() / 6;
+    if n == 0 || inputs.len() != 6 * n || n.checked_mul(out.len()) != Some(matrix.len()) {
+        return false;
+    }
+    for (w, dst) in matrix.chunks_exact(n).zip(out) {
+        rows::<6>(inputs, w, dst);
+    }
+    true
+}
+
 /// # Safety
 /// Caller supplies contiguous matrix (n * blocks), vector (blocks) and
 /// exclusive output (n). All sizes are nonzero and fit in isize bytes.
@@ -243,6 +257,34 @@ mod tests {
         }
         assert!(!matvec(&data, x, &mut out));
         assert!(!matvec(&[], &[], &mut out));
+    }
+    #[test]
+    fn six_matches_independent_columns() {
+        let mut seed = 41u32;
+        let mut block = || {
+            let mut next = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as i8
+            };
+            Block {
+                scale: (0x2800u16 + next() as u8 as u16).to_le_bytes(),
+                values: core::array::from_fn(|_| next()),
+            }
+        };
+        let mut w: [Block; 35] = core::array::from_fn(|_| block());
+        let mut x: [Block; 30] = core::array::from_fn(|_| block());
+        w[0].values = [-128; 32];
+        x[0].values = [-128; 32];
+        let mut y = [[0.; 6]; 7];
+        assert!(matvec6(&w, &x, &mut y));
+        for (i, col) in x.chunks_exact(5).enumerate() {
+            let mut z = [0.; 7];
+            assert!(matvec(&w, col, &mut z));
+            assert_eq!(z, y.map(|r| r[i]));
+        }
+        assert!(!matvec6(&w, &x[..29], &mut y));
+        assert!(!matvec6(&w[..34], &x, &mut y));
+        assert!(!matvec6(&[], &[], &mut y));
     }
     #[test]
     fn half_scale() {

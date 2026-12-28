@@ -85,5 +85,39 @@ fn main() {
             "{width}x{rows} ggml_us={base:.2} rust_us={rust:.2} speedup={:.3} max_abs={peak:.8}",
             base / rust
         );
+        let xs: Vec<_> = (0..6 * nb).map(|_| make()).collect();
+        let mut columns = vec![0.; 6 * rows];
+        let mut batched = vec![[0.; 6]; rows];
+        let mut times = [vec![], vec![]];
+        for run in 0..17 {
+            for i in [run % 2, 1 - run % 2] {
+                let start = Instant::now();
+                if i == 0 {
+                    for (col, dst) in xs.chunks_exact(nb).zip(columns.chunks_exact_mut(rows)) {
+                        assert!(q8::matvec(black_box(&w), black_box(col), dst));
+                    }
+                    black_box(&columns);
+                } else {
+                    assert!(q8::matvec6(black_box(&w), black_box(&xs), &mut batched));
+                    black_box(&batched);
+                }
+                if run >= 2 {
+                    times[i].push(start.elapsed().as_secs_f64() * 1e6)
+                }
+            }
+        }
+        for (r, values) in batched.iter().enumerate() {
+            for j in 0..6 {
+                assert_eq!(values[j], columns[j * rows + r]);
+            }
+        }
+        let [single, six] = times.map(|mut t| {
+            t.sort_by(f64::total_cmp);
+            t[7]
+        });
+        println!(
+            "batch6 {width}x{rows} separate_us={single:.2} shared_us={six:.2} speedup={:.3}",
+            single / six
+        );
     }
 }
