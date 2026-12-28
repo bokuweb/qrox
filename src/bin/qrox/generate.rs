@@ -250,6 +250,7 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let gates6 = flags("QROX_FUSE_GATE6", "0")?;
     let gates = flags("QROX_FUSE_GATE", "0")?;
     let sums = flags("QROX_TILE_SUM", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
@@ -402,6 +403,8 @@ pub fn run(
         let pack_single = one_pack[round % one_pack.len()];
 
         let gate = gates[round % gates.len()];
+        let gate6 = gates6[round % gates6.len()];
+        println!("fuse_gate6={gate6}");
         println!("fuse_gate={gate}");
         let sum = sums[round % sums.len()];
         println!("tile_sum={sum}");
@@ -512,6 +515,7 @@ pub fn run(
         pool.broadcast(|_| {
             crate::moe::SHARE_Q45.set(share);
             crate::linear::FUSE_GATE.set(gate);
+            crate::linear::FUSE_GATE6.set(gate6);
             crate::moe::TILE_SUM.set(sum);
             crate::shared::SHARED_ROWS.set(shared_rows);
             crate::shared::SIMD_QUANT.set(simd);

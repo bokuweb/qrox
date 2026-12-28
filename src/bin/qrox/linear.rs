@@ -27,6 +27,7 @@ enum Schedule {
 pub type Residual = [[f32; 2048]; 4];
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub static FUSE_GATE6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static FUSE_GATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
 struct Mix {
@@ -128,6 +129,59 @@ impl Mix {
         assert!(matvec6(&self.down.blocks, &packed, &mut low));
         self.finish(&normed, &low, true)
     }
+    #[cfg(feature = "runtime")]
+    fn gate6(&self, hidden: &[f32], normed: &[f32]) -> Vec<[f32; 6]> {
+        use qrox::q8;
+        use rayon::prelude::*;
+        let x = hidden
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(quant)
+            .collect::<Vec<_>>();
+        // Give each worker the same columns from all four streams. Reduce
+        // in stream order while the six-column tile is still in L1.
+        let compute = |kernel: &(dyn Fn(&[q8::Block], &mut [[f32; 6]]) -> bool + Sync)| {
+            const TILE: usize = 64;
+            let mut sum = vec![[0.; 6]; 2048];
+            sum.par_chunks_mut(TILE).enumerate().for_each(|(t, dst)| {
+                let mut logits = [[0.; 6]; TILE];
+                for stream in 0..4 {
+                    let row = stream * 2048 + t * TILE;
+                    assert!(kernel(
+                        &self.up.blocks[row * 8..(row + TILE) * 8],
+                        &mut logits
+                    ));
+                    for j in 0..TILE {
+                        for i in 0..6 {
+                            dst[j][i] += normed[i * 8192 + row + j] * sigmoid(logits[j][i]);
+                        }
+                    }
+                }
+            });
+            sum
+        };
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "dotprod"),
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            )
+        ))]
+        if self.up.rows >= crate::parallel::PACK_MIN_ROWS.get() {
+            if crate::parallel::EXPAND_Q8.get() {
+                let p: Vec<_> = q8::packed::expand(&x).collect();
+                return compute(&|w, y| q8::packed::apply_expanded(w, &p, y));
+            }
+            let p: Vec<_> = q8::packed::pack(&x).collect();
+            let kernel = crate::parallel::six_kernel(p.len());
+            return compute(&|w, y| kernel(w, &p, y));
+        }
+        compute(&|w, y| q8::matvec6(w, &x, y))
+    }
     fn finish<const N: usize>(
         &self,
         normed: &[f32],
@@ -175,6 +229,18 @@ impl Mix {
                     [0.; 4]
                 } else {
                     std::array::from_fn(|k| 2. * sigmoid(low[256 + k][0] * 0.25))
+                },
+            });
+        }
+        #[cfg(feature = "runtime")]
+        if N == 6 && FUSE_GATE6.get() && crate::parallel::active() {
+            let sum = self.gate6(&hidden, normed);
+            return std::array::from_fn(|i| Branch {
+                input: std::array::from_fn(|j| sum[j][i] * 0.25),
+                inject: if low.len() == 256 {
+                    [0.; 4]
+                } else {
+                    std::array::from_fn(|k| 2. * sigmoid(low[256 + k][i] * 0.25))
                 },
             });
         }
@@ -498,10 +564,28 @@ fn fused_gate_preserves_four_streams() {
         .collect::<Vec<_>>();
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)
+        .stack_size(8 << 20)
         .build()
         .unwrap()
         .install(|| {
             for len in [256, 260] {
+                let six = std::array::from_fn::<_, 6, _>(|i| gdn::sample(i));
+                let inputs = six
+                    .iter()
+                    .flat_map(|x| x.iter().cycle().take(8192).copied())
+                    .collect::<Vec<_>>();
+                let small = low[..len]
+                    .iter()
+                    .map(|r| std::array::from_fn::<_, 6, _>(|i| r[0] + i as f32))
+                    .collect::<Vec<_>>();
+                FUSE_GATE6.set(false);
+                let expected = mix.finish(&inputs, &small, true);
+                FUSE_GATE6.set(true);
+                let fused = mix.finish(&inputs, &small, true);
+                for (a, b) in expected.iter().zip(&fused) {
+                    assert_eq!(a.input.map(f32::to_bits), b.input.map(f32::to_bits));
+                    assert_eq!(a.inject, b.inject);
+                }
                 FUSE_GATE.set(false);
                 let [reference] = mix.finish(&normed, &low[..len], false);
                 FUSE_GATE.set(true);
@@ -710,3 +794,85 @@ fn load_head(idx: &Index, r: &mut (impl Read + Seek)) -> io::Result<(Mix, Matrix
 #[cfg(feature = "runtime")]
 #[path = "generate.rs"]
 pub mod generate;
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "release timings, optional QROX_FIRST_SHARD"]
+fn profile_hc6() {
+    let path = std::env::var_os("QROX_FIRST_SHARD");
+    let real = path.is_some();
+    let mix = if let Some(path) = path {
+        let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        Mix::load(&mut r, &idx, 0, "attn").unwrap()
+    } else {
+        let mut seed = 33u32;
+        let mut matrix = |width, rows| Matrix {
+            width,
+            rows,
+            blocks: (0..width * rows / 32)
+                .map(|_| qrox::q8::Block {
+                    scale: 0x0c00u16.to_le_bytes(),
+                    values: std::array::from_fn(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed >> 24) as i8
+                    }),
+                })
+                .collect(),
+        };
+        Mix {
+            norm: vec![1.; 8192],
+            down: matrix(8192, 260),
+            up: matrix(256, 8192),
+        }
+    };
+    for packed in [false, true] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .stack_size(8 << 20)
+            .build()
+            .unwrap();
+        pool.broadcast(|_| {
+            crate::parallel::PACK_MIN_ROWS.set(if packed { 0 } else { usize::MAX });
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            crate::parallel::vnni::ZMM.set(true);
+        });
+        pool.install(|| {
+            let mut times = [vec![], vec![]];
+            for t in 0..108 {
+                let x = std::array::from_fn(|i| {
+                    std::array::from_fn(|s| gdn::sample(t * 24 + i * 4 + s))
+                });
+                let run = |mode: usize, times: &mut Vec<u128>| {
+                    FUSE_GATE6.set(mode == 1);
+                    let start = Instant::now();
+                    let result = mix.mix6_parallel(&x);
+                    if t >= 8 {
+                        times.push(start.elapsed().as_nanos());
+                    }
+                    result
+                };
+                let a = run(t % 2, &mut times[t % 2]);
+                let b = run(1 - t % 2, &mut times[1 - t % 2]);
+                for (a, b) in a.iter().zip(&b) {
+                    assert_eq!(a.input.map(f32::to_bits), b.input.map(f32::to_bits));
+                    assert_eq!(a.inject.map(f32::to_bits), b.inject.map(f32::to_bits));
+                }
+            }
+            let [base, fused] = times.map(|mut v| {
+                v.sort_unstable();
+                (v[49] + v[50]) / 2
+            });
+            eprintln!(
+                "hc6 real={real} packed={packed} base_ns={base} fused_ns={fused} speedup={:.3}",
+                base as f64 / fused as f64
+            );
+        });
+    }
+}

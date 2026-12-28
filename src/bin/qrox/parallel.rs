@@ -554,19 +554,8 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
             return split(w, &p, out, p.len(), q8::packed::apply_expanded);
         }
         let p: Vec<_> = q8::packed::pack(x).collect();
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512vnni",
-            target_feature = "avx512vl",
-            target_feature = "f16c",
-            target_feature = "fma"
-        ))]
-        if let Some(kernel) = _chosen.or_else(|| vnni::select(p.len())) {
-            return split(w, &p, out, p.len(), kernel);
-        } else if vnni::ZMM.get() {
-            return split(w, &p, out, p.len(), q8::packed::apply512);
-        }
-        return split(w, &p, out, p.len(), q8::packed::apply);
+        let kernel = _chosen.unwrap_or_else(|| six_kernel(p.len()));
+        return split(w, &p, out, p.len(), kernel);
     }
     split(w, x, out, x.len() / 6, q8::matvec6)
 }
@@ -695,6 +684,25 @@ fn large_choice(
     #[cfg(target_arch = "aarch64")]
     let _ = (width, rows);
     (false, None)
+}
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "dotprod"),
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    )
+))]
+pub(super) fn six_kernel(
+    _width: usize,
+) -> fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(kernel) = vnni::select(_width) {
+        return kernel;
+    }
+    head_kernel()
 }
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "dotprod"),
