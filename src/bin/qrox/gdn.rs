@@ -224,7 +224,54 @@ fn fused(row: &mut [f32; D], q: &[f32; D], k: &[f32; D], decay: f32, val: f32, b
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub static REG_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PAIR_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
+// D = 8 vectors. Keep decayed values live until delta is known, then
+// store the new state only once. reduce() fixes the FP32 summation order.
+#[cfg(all(
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512f"
+))]
+#[inline(always)]
+fn registers(
+    row: &mut [f32; D],
+    q: &[f32; D],
+    k: &[f32; D],
+    decay: f32,
+    val: f32,
+    beta: f32,
+) -> f32 {
+    use core::arch::x86_64::*;
+    const {
+        assert!(D == 8 * 16);
+    }
+    // SAFETY: AVX-512F is enabled at compile time. Each unaligned load/store
+    // spans exactly 16 elements of one 128-element array.
+    unsafe {
+        let mut state = [_mm512_setzero_ps(); 8];
+        let mut pred = _mm512_setzero_ps();
+        for i in 0..8 {
+            state[i] = _mm512_mul_ps(
+                _mm512_loadu_ps(row.as_ptr().add(i * 16)),
+                _mm512_set1_ps(decay),
+            );
+            pred = _mm512_fmadd_ps(state[i], _mm512_loadu_ps(k.as_ptr().add(i * 16)), pred);
+        }
+        let mut lanes = [0.; 16];
+        _mm512_storeu_ps(lanes.as_mut_ptr(), pred);
+        let delta = _mm512_set1_ps((val - reduce(lanes)) * beta);
+        let mut out = _mm512_setzero_ps();
+        for i in 0..8 {
+            let v = _mm512_fmadd_ps(_mm512_loadu_ps(k.as_ptr().add(i * 16)), delta, state[i]);
+            _mm512_storeu_ps(row.as_mut_ptr().add(i * 16), v);
+            out = _mm512_fmadd_ps(v, _mm512_loadu_ps(q.as_ptr().add(i * 16)), out);
+        }
+        _mm512_storeu_ps(lanes.as_mut_ptr(), out);
+        reduce(lanes)
+    }
 }
 
 // Keep both dependency chains independent and reuse the same Q/K vectors.
@@ -264,6 +311,13 @@ fn pair(
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 fn pair_rows_match() {
+    compare_rows(false);
+    if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
+        compare_rows(true);
+    }
+}
+#[cfg(all(test, feature = "runtime"))]
+fn compare_rows(reg: bool) {
     let mut w = sample(9).to_vec();
     let mut other = w.clone();
     for t in 0..16 {
@@ -274,7 +328,8 @@ fn pair_rows_match() {
         let mut out = [0.; 16];
         let mut baseline = out;
         for enabled in [false, true] {
-            PAIR_ROWS.set(enabled);
+            PAIR_ROWS.set(enabled && !reg);
+            REG_ROWS.set(enabled && reg);
             let (rows, y) = if enabled {
                 (&mut other, &mut out)
             } else {
@@ -288,6 +343,7 @@ fn pair_rows_match() {
             .zip(&other)
             .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
+    REG_ROWS.set(false);
     PAIR_ROWS.set(false);
 }
 
@@ -318,6 +374,14 @@ impl State {
         dst: &mut [f32],
     ) {
         let decay = g.exp();
+        #[cfg(feature = "runtime")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        if FAST && REG_ROWS.get() {
+            for (j, row) in rows.as_chunks_mut::<D>().0.iter_mut().enumerate() {
+                dst[j] = registers(row, q, k, decay, values[j], beta) * (D as f32).sqrt().recip();
+            }
+            return;
+        }
         #[cfg(feature = "runtime")]
         if FAST && PAIR_ROWS.get() && rows.len().is_multiple_of(2 * D) {
             for (j, rs) in rows
@@ -981,6 +1045,13 @@ fn profile_fusion() {
 #[test]
 #[ignore = "synthetic single-worker recurrent state timings"]
 fn profile_row_pairs() {
+    profile_rows(false);
+    if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
+        profile_rows(true);
+    }
+}
+#[cfg(all(test, feature = "runtime"))]
+fn profile_rows(reg: bool) {
     let buf = sample(41);
     let q = buf[..D].try_into().unwrap();
     let k = buf[D..2 * D].try_into().unwrap();
@@ -992,7 +1063,8 @@ fn profile_row_pairs() {
         let reps = if heads == 1 { 512 } else { 1 };
         for round in 0..12 {
             for path in [round % 2, 1 - round % 2] {
-                PAIR_ROWS.set(path == 1);
+                PAIR_ROWS.set(path == 1 && !reg);
+                REG_ROWS.set(path == 1 && reg);
                 let rows = if path == 0 { &mut a } else { &mut b };
                 let now = Instant::now();
                 for _ in 0..reps {
@@ -1007,6 +1079,7 @@ fn profile_row_pairs() {
                 }
             }
         }
+        REG_ROWS.set(false);
         PAIR_ROWS.set(false);
         assert!(a
             .iter()
@@ -1017,7 +1090,7 @@ fn profile_row_pairs() {
             (v[4] + v[5]) / 2
         });
         println!(
-            "gdn_heads={heads} per_head_ns={med:?} speedup={:.3}",
+            "gdn_heads={heads} registers={reg} per_head_ns={med:?} speedup={:.3}",
             med[0] as f64 / med[1] as f64
         );
     }
