@@ -86,14 +86,25 @@ impl Matrix {
 }
 #[cfg(feature = "runtime")]
 impl Matrix {
-    // Pair sequences within an expert and use the single kernel for an odd tail.
+    // Use triples for Q6_K, leaving four inputs as two pairs.
     fn project_group<const K: usize, const R: usize>(
         &self,
         x: &[[Input; K]],
         out: &mut [[f32; R]],
     ) {
-        let (pairs, rem) = x.as_chunks::<2>();
-        let (rows, tail) = out.as_chunks_mut::<2>();
+        let mut offset = 0;
+        if self.0 == 14 {
+            while matches!(x.len() - offset, 3 | 5..) {
+                assert!(q6::matvec_group::<K, R, 3>(
+                    &self.1,
+                    x[offset..].first_chunk().unwrap(),
+                    out[offset..].first_chunk_mut().unwrap()
+                ));
+                offset += 3;
+            }
+        }
+        let (pairs, rem) = x[offset..].as_chunks::<2>();
+        let (rows, tail) = out[offset..].as_chunks_mut::<2>();
         for (q, dst) in pairs.iter().zip(rows) {
             assert!(match self.0 {
                 23 => qrox::iq4::matvec_pair(&self.1, q, dst),

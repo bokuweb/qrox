@@ -194,11 +194,19 @@ pub fn matvec_pair<const K: usize, const R: usize>(
     x: &[[Input; K]; 2],
     y: &mut [[f32; R]; 2],
 ) -> bool {
-    if K == 0 || K.checked_mul(210).and_then(|v| v.checked_mul(R)) != Some(w.len()) {
+    matvec_group(w, x, y)
+}
+/// Share one decoded block across a small, fixed number of inputs.
+pub fn matvec_group<const K: usize, const R: usize, const N: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: &mut [[f32; R]; N],
+) -> bool {
+    if N == 0 || K == 0 || K.checked_mul(210).and_then(|v| v.checked_mul(R)) != Some(w.len()) {
         return false;
     }
     for (j, row) in w.chunks_exact(K * 210).enumerate() {
-        let mut acc = [0.; 2];
+        let mut acc = [0.; N];
         for (k, b) in row.as_chunks::<210>().0.iter().enumerate() {
             let d = crate::q45::half([b[208], b[209]]);
             #[cfg(all(
@@ -207,20 +215,21 @@ pub fn matvec_pair<const K: usize, const R: usize>(
                 target_feature = "avx512bw",
                 target_feature = "avx2"
             ))]
-            let products = dots(b, [&x[0][k], &x[1][k]]);
+            let products = dots::<N>(b, core::array::from_fn(|i| &x[i][k]));
             #[cfg(not(all(
                 target_arch = "x86_64",
                 target_feature = "avx512vnni",
                 target_feature = "avx512bw",
                 target_feature = "avx2"
             )))]
-            let products = [dot(b, &x[0][k]), dot(b, &x[1][k])];
-            for i in 0..2 {
+            let products = core::array::from_fn::<_, N, _>(|i| dot(b, &x[i][k]));
+            for i in 0..N {
                 acc[i] += d * x[i][k].d * products[i] as f32;
             }
         }
-        y[0][j] = acc[0];
-        y[1][j] = acc[1];
+        for i in 0..N {
+            y[i][j] = acc[i];
+        }
     }
     true
 }

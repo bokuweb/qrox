@@ -63,6 +63,59 @@ fn run<const K: usize, const R: usize>(file: Option<&str>) {
         ns[0] as f64 / ns[1] as f64,
         ns[2] as f64 / ns[3] as f64
     );
+    let triple = [
+        x[0],
+        x[1],
+        std::array::from_fn(|_| q6::Input::new(0.002, std::array::from_fn(|_| byte() as i8))),
+    ];
+    let mut expected = [[0.; R]; 3];
+    for i in 0..3 {
+        assert!(q6::matvec::<true>(&w, &triple[i], &mut expected[i]));
+    }
+    let mut t = [const { Vec::new() }; 2];
+    for rep in 0..36 {
+        for j in 0..2 {
+            let id = (rep + j) % 2;
+            let mut out = [[0.; R]; 3];
+            let start = Instant::now();
+            if id == 0 {
+                assert!(q6::matvec_pair(
+                    black_box(&w),
+                    black_box(&x),
+                    out.first_chunk_mut().unwrap()
+                ));
+                assert!(q6::matvec::<false>(
+                    black_box(&w),
+                    black_box(&triple[2]),
+                    &mut out[2]
+                ));
+            } else {
+                assert!(q6::matvec_group(
+                    black_box(&w),
+                    black_box(&triple),
+                    &mut out
+                ));
+            }
+            black_box(&out);
+            let elapsed = start.elapsed().as_nanos();
+            for i in 0..3 {
+                assert_eq!(out[i].map(f32::to_bits), expected[i].map(f32::to_bits));
+            }
+            if rep >= 4 {
+                t[id].push(elapsed);
+            }
+        }
+    }
+    let t = t.map(|mut v| {
+        v.sort_unstable();
+        (v[15] + v[16]) / 2
+    });
+    println!(
+        "q6 rows={R} pair+single={} triple={} speedup={:.3}",
+        t[0],
+        t[1],
+        t[0] as f64 / t[1] as f64
+    );
 }
 fn main() {
     run::<8, 512>(None);
