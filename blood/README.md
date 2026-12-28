@@ -143,3 +143,9 @@ M1 Pro、Blood 0.0.25、単一スレッド、`blood bench -k router_ --samples 4
 ## 6系列の分岐点
 
 `QROX_BLOOD=1` でビルドして `QROX_PREFIX_GROUPS=1` で実行すると、`lookup.blood` の `qrox_prefix_len` が各組の先頭から連続して一致する ID 数を返す。Rust が15組の結果から処理順を決め、各分岐点で推論状態を複製する。[計測手順と制約](../profiles/m1-qwen4/rust-prefix-groups.md)。
+
+## QSA の値集約
+
+[qsa.blood](qsa.blood) の `qsa_values` は4ヘッド × 16要素を SIMD でまとめて更新する。合成32行、4ヘッド、各256要素について、初期値を持つ出力に2つの KV グループを順に加算し、ヘッド単位の実装と全要素が一致することを確認した。
+
+M1 Pro の `blood bench -k qsa_values --samples 21` で、ヘッド別の中央値 4.906 µs に対して共有版 1.465 µs（3.35倍）。重みは行ごとに4ヘッド分を連続配置しており、softmax や疎な行の選択は含まない。この Blood 実装は単体試作で、[実際の生成時の値集約](../profiles/m1-qwen4/rust-qsa-values.md)は Rust が担当する。

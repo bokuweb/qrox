@@ -76,3 +76,78 @@ pub fn bench_qsa_separate(mut b: std.perf.Bencher) -> u64 {
     }
     256
 }
+
+// Accumulate one 32-row tile of V for four heads. Each row contains two KV groups.
+priv fn qsa_values(mut y: [simd<f32,4>], v: [simd<f32,4>], w: [simd<f32,4>], offset: u64, grouped: bool) {
+    if grouped {
+        for strip in 0..16 {
+            let z = std.simd.f32x4.splat(0.0)
+            let a = [z,z,z,z,z,z,z,z,z,z,z,z,z,z,z,z]
+            for h in 0..4 {
+                for k in 0..4 { a[h*4+k] = y[h*64+strip*4+k] }
+            }
+            for r in 0..32 {
+                let weights = std.simd.f32x4.to_array(w[r])
+                for h in 0..4 {
+                    let s = std.simd.f32x4.splat(weights[h])
+                    for k in 0..4 {
+                        let x = v[r*128+offset+strip*4+k]
+                        a[h*4+k] = std.simd.f32x4.add(a[h*4+k],std.simd.f32x4.mul(x,s))
+                    }
+                }
+            }
+            for h in 0..4 {
+                for k in 0..4 { y[h*64+strip*4+k] = a[h*4+k] }
+            }
+        }
+    } else {
+        for h in 0..4 {
+            for r in 0..32 {
+                let weights = std.simd.f32x4.to_array(w[r])
+                let s = std.simd.f32x4.splat(weights[h])
+                for k in 0..64 {
+                    let x = v[r*128+offset+k]
+                    y[h*64+k] = std.simd.f32x4.add(y[h*64+k],std.simd.f32x4.mul(x,s))
+                }
+            }
+        }
+    }
+}
+
+test "QSA four value heads preserve the incoming partial sums and both KV groups" {
+    let v = ple_data(4096,19)
+    let w = ple_data(32,31)
+    let a = ple_data(256,37)
+    let b = ple_data(256,37)
+    for g in 0..2 {
+        qsa_values(mut a,v,w,g*64,true)
+        qsa_values(mut b,v,w,g*64,false)
+        for i in 0..256 {
+            let x = std.simd.f32x4.to_array(a[i])
+            let y = std.simd.f32x4.to_array(b[i])
+            for j in 0..4 { assert x[j] == y[j] }
+        }
+    }
+}
+
+pub fn bench_qsa_values_grouped(mut b: std.perf.Bencher) -> u64 {
+    let v = ple_data(4096,19)
+    let w = ple_data(32,31)
+    let y = ple_data(256,37)
+    while b.step() {
+        qsa_values(mut y,v,w,0,true)
+        let _ = std.f32.black_box(std.simd.f32x4.to_array(y[0])[0])
+    }
+    128
+}
+
+pub fn bench_qsa_values_separate(mut b: std.perf.Bencher) -> u64 {
+    let v = ple_data(4096,19)
+    let w = ple_data(32,31)
+    let y = ple_data(256,37)
+    while b.step() {
+        qsa_values(mut y,v,w,0,false)
+        let _ = std.f32.black_box(std.simd.f32x4.to_array(y[0])[0])
+    }
+    128
+}
