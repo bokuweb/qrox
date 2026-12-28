@@ -1,4 +1,4 @@
-//! Read individual uncompressed Q8_0 matrices from a GGUF v3 shard.
+//! Read Q8_0 matrices and individual Q6_K experts from a GGUF v3 shard.
 use qrox::q8::Block;
 use std::io::{self, Read, Seek, SeekFrom};
 
@@ -58,7 +58,16 @@ pub struct Matrix {
     pub width: usize,
     pub rows: usize,
 }
-pub fn matrix(r: &mut (impl Read + Seek), wanted: &str) -> io::Result<Matrix> {
+fn region(
+    r: &mut (impl Read + Seek),
+    wanted: &str,
+    expert: Option<u64>,
+) -> io::Result<(usize, usize, usize)> {
+    let (rank_expected, kind_expected, group, size) = if expert.is_some() {
+        (3, 14, 256, 210)
+    } else {
+        (2, 8, 32, 34)
+    };
     r.rewind()?;
     if read::<4>(r)? != *b"GGUF" || u32le(r)? != 3 {
         return Err(invalid());
@@ -94,42 +103,69 @@ pub fn matrix(r: &mut (impl Read + Seek), wanted: &str) -> io::Result<Matrix> {
         let kind = u32le(r)?;
         let offset = u64le(r)?;
         if key == wanted {
-            if found.is_some() || rank != 2 || kind != 8 || offset % alignment != 0 {
+            if found.is_some()
+                || rank != rank_expected
+                || kind != kind_expected
+                || expert.unwrap_or(0) >= dims[2]
+                || offset % alignment != 0
+            {
                 return Err(invalid());
             }
             found = Some((dims[0], dims[1], offset));
         }
     }
     let (width, rows, offset) = found.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-    if width == 0 || width % 32 != 0 || width > 8192 || !(1..=248320).contains(&rows) {
+    if width == 0 || width % group != 0 || width > 8192 || !(1..=248320).contains(&rows) {
         return Err(invalid());
     }
+    let bytes = width / group * rows * size;
+    let relative = expert.unwrap_or(0).checked_mul(bytes).ok_or_else(invalid)?;
     let start = r
         .stream_position()?
         .checked_next_multiple_of(alignment)
         .and_then(|base| base.checked_add(offset))
+        .and_then(|p| p.checked_add(relative))
         .ok_or_else(invalid)?;
-    let count = width / 32 * rows;
-    let bytes = count * 34;
+
     if start.checked_add(bytes).ok_or_else(invalid)? > r.seek(SeekFrom::End(0))? {
         return Err(invalid());
     }
     r.seek(SeekFrom::Start(start))?;
+    Ok((
+        width as usize,
+        rows as usize,
+        bytes.try_into().map_err(|_| invalid())?,
+    ))
+}
+
+pub fn expert(
+    r: &mut (impl Read + Seek),
+    wanted: &str,
+    index: u64,
+) -> io::Result<(usize, usize, Vec<u8>)> {
+    let (width, rows, bytes) = region(r, wanted, Some(index))?;
+    let mut w = vec![0; bytes];
+    r.read_exact(&mut w)?;
+    Ok((width, rows, w))
+}
+
+pub fn matrix(r: &mut (impl Read + Seek), wanted: &str) -> io::Result<Matrix> {
+    let (width, rows, bytes) = region(r, wanted, None)?;
+    let count = bytes / 34;
     let mut blocks = vec![
         Block {
             scale: [0; 2],
             values: [0; 32]
         };
-        count as usize
+        count
     ];
     // Block has alignment one, no padding, and all bit patterns are valid.
-    let dst =
-        unsafe { std::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast::<u8>(), bytes as usize) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast::<u8>(), bytes) };
     r.read_exact(dst)?;
     Ok(Matrix {
         blocks,
-        width: width as usize,
-        rows: rows as usize,
+        width,
+        rows,
     })
 }
 
@@ -164,5 +200,29 @@ mod tests {
         assert!(matrix(&mut Cursor::new(&data), "missing").is_err());
         data.pop();
         assert!(matrix(&mut Cursor::new(data), "w").is_err());
+    }
+
+    #[test]
+    fn selects_q6_expert_within_tensor_only() {
+        let mut data = b"GGUF".to_vec();
+        data.extend(3u32.to_le_bytes());
+        for n in [1u64, 0, 1] {
+            data.extend(n.to_le_bytes())
+        }
+        data.push(b'w');
+        data.extend(3u32.to_le_bytes());
+        for n in [256u64, 1, 2] {
+            data.extend(n.to_le_bytes())
+        }
+        data.extend(14u32.to_le_bytes());
+        data.extend(0u64.to_le_bytes());
+        data.resize(data.len().next_multiple_of(32), 0);
+        data.extend([1u8; 210]);
+        data.extend([2u8; 210]);
+        data.extend([3u8; 210]);
+        let mut r = Cursor::new(data);
+        assert_eq!(expert(&mut r, "w", 1).unwrap(), (256, 1, vec![2; 210]));
+        assert!(expert(&mut r, "w", 2).is_err());
+        assert!(matrix(&mut r, "w").is_err());
     }
 }

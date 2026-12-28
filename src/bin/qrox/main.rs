@@ -1,15 +1,55 @@
-//! Standalone Q8 projection profiler. No ggml runtime or FFI required.
+//! Standalone Q8 projection and Q6 expert profiler. No ggml runtime or FFI required.
 mod gguf;
 use qrox::q8::{matvec, Block};
 use std::{fs::File, hint::black_box, io::BufReader, time::Instant};
 
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
-    let (Some(file), Some(name), None) = (args.next(), args.next(), args.next()) else {
-        eprintln!("usage: qrox SHARD.gguf TENSOR");
+    let (Some(file), Some(name), expert, None) =
+        (args.next(), args.next(), args.next(), args.next())
+    else {
+        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX]");
         std::process::exit(2);
     };
     let start = Instant::now();
+    if let Some(index) = expert {
+        let index = index
+            .parse()
+            .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        let (width, rows, w) = gguf::expert(&mut BufReader::new(File::open(file)?), &name, index)?;
+        let load = start.elapsed();
+        let mut seed = 1u32;
+        let x: Vec<_> = (0..width / 256)
+            .map(|_| {
+                qrox::q6::Input::new(
+                    0.002,
+                    std::array::from_fn(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed >> 24) as i8
+                    }),
+                )
+            })
+            .collect();
+        let mut y = vec![0.; rows];
+        let mut reference = y.clone();
+        assert!(qrox::q6::matvec::<true>(&w, &x, &mut reference));
+        let mut times = Vec::new();
+        for i in 0..23 {
+            let start = Instant::now();
+            assert!(qrox::q6::matvec::<false>(
+                black_box(&w),
+                black_box(&x),
+                black_box(&mut y)
+            ));
+            if i >= 2 {
+                times.push(start.elapsed())
+            }
+        }
+        assert!(y == reference && y.iter().all(|v| v.is_finite()));
+        times.sort_unstable();
+        println!("{name} expert={index} {width}x{rows} bytes={} load_ms={:.3} median_us={:.2} scalar_match=true",w.len(),load.as_secs_f64()*1e3,times[10].as_secs_f64()*1e6);
+        return Ok(());
+    }
     let w = gguf::matrix(&mut BufReader::new(File::open(file)?), &name)?;
     let load = start.elapsed();
     let mut seed = 1u32;
