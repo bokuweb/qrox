@@ -5,7 +5,7 @@ on:
       reduce_only:
         type: boolean
         default: false
-        description: Compare single-column panel reductions only
+        description: Compare one- and six-column panel reductions
       head_only:
         type: boolean
         default: false

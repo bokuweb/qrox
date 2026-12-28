@@ -1119,6 +1119,49 @@ impl<const B: usize> Panel16<B> {
         x: &[[Single; 6]; B],
         out: &mut [[f32; 6]; 16],
     ) {
+        self.score6_impl::<PAIRS, K, C, true>(x, out)
+    }
+
+    // Each pair holds two rows of eight partial sums. After the first
+    // shuffle each 128-bit lane belongs to a different output row.
+    #[inline(always)]
+    fn reduce3<const P: usize>(
+        cols: &[[core::arch::x86_64::__m512; P]],
+        r: usize,
+    ) -> core::arch::x86_64::__m512 {
+        use core::arch::x86_64::*;
+        // AVX-512 is enabled for Panel16. No memory is accessed by these shuffles.
+        unsafe {
+            let four = |v: &[__m512; P]| {
+                let (a, b) = (v[r], v[r + 1]);
+                _mm512_add_ps(
+                    _mm512_shuffle_f32x4::<0xdd>(a, b),
+                    _mm512_shuffle_f32x4::<0x88>(a, b),
+                )
+            };
+            let two = |a, b| {
+                _mm512_add_ps(
+                    _mm512_shuffle_ps::<0x44>(a, b),
+                    _mm512_shuffle_ps::<0xee>(a, b),
+                )
+            };
+            let a = two(four(&cols[0]), four(&cols[1]));
+            let c = four(&cols[2]);
+            let b = two(c, c);
+            // [column 0, column 1, column 2, duplicate] per row.
+            _mm512_add_ps(
+                _mm512_shuffle_ps::<0x88>(a, b),
+                _mm512_shuffle_ps::<0xdd>(a, b),
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn score6_impl<const PAIRS: usize, const K: usize, const C: usize, const WIDE: bool>(
+        &self,
+        x: &[[Single; 6]; B],
+        out: &mut [[f32; 6]; 16],
+    ) {
         const {
             assert!(K > 0 && B % K == 0);
         }
@@ -1130,6 +1173,7 @@ impl<const B: usize> Panel16<B> {
         // 64-byte pair, 16 half scales or 32 bytes from a Single.
         unsafe {
             let mut partial = [[[_mm512_setzero_ps(); PAIRS]; C]; 4];
+            let mut left = [_mm512_setzero_ps(); 2];
             for start in (0..B).step_by(K) {
                 for tile in 0..48 / (PAIRS * C) {
                     let base = tile / (6 / C) * PAIRS;
@@ -1168,6 +1212,36 @@ impl<const B: usize> Panel16<B> {
                     }
                     if start + K < B {
                         partial[tile] = acc;
+                        continue;
+                    }
+                    if WIDE {
+                        // 8x3 tiles arrive in consecutive left/right pairs.
+                        // For 4x6 and 8x6 both halves already reside in acc.
+                        for r in 0..PAIRS / 2 {
+                            if col0 == 0 {
+                                left[r] = Self::reduce3(&acc, 2 * r);
+                            }
+                            if col0 + C == 6 {
+                                let a = left[r];
+                                let b = Self::reduce3(&acc[C - 3..], 2 * r);
+                                let lo = _mm512_setr_epi32(
+                                    0, 1, 2, 16, 17, 18, 4, 5, 6, 20, 21, 22, 8, 9, 10, 24,
+                                );
+                                let hi = _mm512_setr_epi32(
+                                    25, 26, 12, 13, 14, 28, 29, 30, 0, 0, 0, 0, 0, 0, 0, 0,
+                                );
+                                // Four complete rows, written as 16 + 8 floats.
+                                let dst = out[2 * base + 4 * r..][..4].as_flattened_mut();
+                                _mm512_storeu_ps(
+                                    dst.as_mut_ptr(),
+                                    _mm512_permutex2var_ps(a, lo, b),
+                                );
+                                _mm256_storeu_ps(
+                                    dst.as_mut_ptr().add(16),
+                                    _mm512_castps512_ps256(_mm512_permutex2var_ps(a, hi, b)),
+                                );
+                            }
+                        }
                         continue;
                     }
                     for (col, values) in acc.into_iter().enumerate() {
@@ -1353,6 +1427,79 @@ mod panel_reduce {
                 16 * count
             );
         }
+    }
+    fn six<const B: usize, const P: usize, const K: usize, const C: usize>(
+        count: usize,
+        rounds: usize,
+    ) {
+        let panels: Vec<_> = (0..count)
+            .map(|p| {
+                Panel16::<B>::pack(
+                    &(0..16 * B)
+                        .map(|k| block(p * 16 * B + k))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let x = core::array::from_fn(|i| {
+            core::array::from_fn(|c| Single::pack(&block(i + c * 71 + 193)))
+        });
+        let mut times: [Vec<_>; 2] = Default::default();
+        let mut reference = std::vec![[[0.;6];16];count];
+        let mut out = reference.clone();
+        for t in 0..rounds {
+            for mode in [0, 1, 1, 0] {
+                let start = Instant::now();
+                let dst = if mode == 0 { &mut reference } else { &mut out };
+                for (w, y) in black_box(&panels).iter().zip(dst.iter_mut()) {
+                    if mode == 0 {
+                        w.score6_impl::<P, K, C, false>(&x, y)
+                    } else {
+                        w.score6_tile::<P, K, C>(&x, y)
+                    }
+                }
+                black_box(&dst);
+                let ns = start.elapsed().as_nanos();
+                if t > 1 {
+                    times[mode].push(ns);
+                }
+                if mode == 1 {
+                    for (a, b) in reference.as_flattened().iter().zip(out.as_flattened()) {
+                        assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+                    }
+                }
+            }
+        }
+        if rounds > 2 {
+            let ns = times.map(|mut v| {
+                v.sort_unstable();
+                (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2
+            });
+            std::println!(
+                "six width={} rows={} P={P} K={K} C={C} old_wide_ns={ns:?}",
+                32 * B,
+                16 * count
+            );
+        }
+    }
+    #[test]
+    fn six_bits() {
+        six::<8, 4, 8, 3>(7, 1);
+        six::<16, 2, 16, 6>(3, 1);
+        six::<64, 4, 16, 3>(3, 1);
+        six::<64, 4, 16, 6>(3, 1);
+        six::<128, 2, 16, 6>(3, 1);
+        six::<256, 4, 16, 3>(3, 1);
+    }
+    #[test]
+    #[ignore = "single-thread six-column Q8_0 projection timing"]
+    fn profile_six() {
+        six::<8, 4, 8, 3>(512, 42);
+        six::<16, 2, 16, 6>(128, 42);
+        six::<64, 2, 64, 6>(768, 14);
+        six::<64, 4, 16, 3>(768, 14);
+        six::<128, 2, 128, 6>(128, 22);
+        six::<256, 4, 16, 3>(16, 32);
     }
     #[test]
     fn bitwise() {
