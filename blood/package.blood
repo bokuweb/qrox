@@ -1,4 +1,5 @@
 Package {
     name: "qrox_gdn"
     src: "."
+    ffi: Ffi { symbols: ["qrox_template"] }
 }

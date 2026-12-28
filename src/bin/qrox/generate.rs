@@ -47,6 +47,7 @@ struct Execution {
     pipeline: bool,
     temporal: bool,
     lookup: bool,
+    template: bool,
     reuse: bool,
     parallel_mix: bool,
     parallel_ple: bool,
@@ -241,6 +242,7 @@ pub fn run(
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
     let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
+    let template = flags("QROX_TEMPLATE", "0")?;
     let lookup = flags("QROX_LOOKUP", "0")?;
     let threads = std::env::var("QROX_THREADS")
         .unwrap_or_else(|_| "1".into())
@@ -424,7 +426,8 @@ pub fn run(
             parallel_ple: ple_flags[round % ple_flags.len()],
             parallel_mix: mix[round % mix.len()],
             reuse: grouped && reuse[round % reuse.len()],
-            lookup: lookup[round % lookup.len()],
+            lookup: lookup[round % lookup.len()] || template[round % template.len()],
+            template: template[round % template.len()],
         };
         println!("verify36={}", execution.verify36);
         println!("ffn30={}", execution.wide);
@@ -587,6 +590,95 @@ fn block<A: Attention, const N: usize>(
         )
     }
 }
+#[cfg(qrox_blood)]
+fn template_draft(ids: &[u64], prompt: usize) -> Option<[u64; 5]> {
+    #[link(name = "qrox_template", kind = "static")]
+    unsafe extern "C" {
+        fn qrox_template(
+            ids: *const u64,
+            len: usize,
+            prompt: u64,
+            dst: *mut u64,
+            count: usize,
+        ) -> u64;
+        fn blood_last_trap_code() -> i32;
+    }
+    let mut out = [0; 5];
+    // SAFETY: the generated Blood ABI takes two disjoint (pointer, length)
+    // slices, borrowed only for this call. Trap status is thread-local.
+    let period = unsafe {
+        let result = qrox_template(
+            ids.as_ptr(),
+            ids.len(),
+            prompt as u64,
+            out.as_mut_ptr(),
+            out.len(),
+        );
+        assert_eq!(blood_last_trap_code(), 0, "Blood template trap");
+        result
+    };
+    (period != 0).then_some(out)
+}
+
+#[cfg(not(qrox_blood))]
+fn template_draft(ids: &[u64], prompt: usize) -> Option<[u64; 5]> {
+    rust_template_draft(ids, prompt)
+}
+
+#[cfg(any(not(qrox_blood), test))]
+// Align two rolling output records. Copy one variable span from a third
+// equally spaced source row, keeping the surrounding output syntax.
+fn rust_template_draft(ids: &[u64], prompt: usize) -> Option<[u64; 5]> {
+    let n = ids.len();
+    for k in 8..=96.min(n / 2) {
+        let (a, b) = ids[n - 2 * k..].split_at(k);
+        let changes = a.iter().zip(b).filter(|(x, y)| x != y).count();
+        if changes < 3 || changes * 3 > 2 * k {
+            continue;
+        }
+        let Some(first) = (0..5).find(|&i| a[i] != b[i]) else {
+            continue;
+        };
+        let last = (first..5).rfind(|&i| a[i] != b[i]).unwrap() + 1;
+        let end = prompt.min(n - 2 * k);
+        let src = &ids[end.saturating_sub(8192)..end];
+        for width in (2.max(last - first)..=5).rev() {
+            for start in last.saturating_sub(width)..=first.min(5 - width) {
+                let range = start..start + width;
+                let mut result = None;
+                for (i, _) in src
+                    .windows(width)
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(_, w)| *w == &a[range.clone()])
+                    .take(8)
+                {
+                    for gap in width..=256.min((src.len() - i - width) / 2) {
+                        let j = i + gap;
+                        let t = j + gap;
+                        if src[i - 1] != src[j - 1]
+                            || src[i - 1] != src[t - 1]
+                            || src[j..j + width] != b[range.clone()]
+                        {
+                            continue;
+                        }
+                        let mut guess: [u64; 5] = b[..5].try_into().unwrap();
+                        guess[range.clone()].copy_from_slice(&src[t..t + width]);
+                        if result.is_some_and(|prev| prev != guess) {
+                            return None;
+                        }
+                        result = Some(guess);
+                    }
+                }
+                if result.is_some() {
+                    return result;
+                }
+            }
+        }
+    }
+    None
+}
+
 // Match the longest recent suffix. Overlap allows short periodic continuations.
 fn draft(ids: &[u64]) -> Option<[u64; 5]> {
     let size = ids.len();
@@ -937,8 +1029,17 @@ impl Model {
                     break;
                 }
                 if pos >= resume && remaining >= 6 {
-                    if let Some(guesses) =
-                        seq.iter().map(|row| draft(row)).collect::<Option<Vec<_>>>()
+                    if let Some(guesses) = seq
+                        .iter()
+                        .zip(ids.iter())
+                        .map(|(row, input)| {
+                            if execution.template {
+                                template_draft(row, input.len()).or_else(|| draft(row))
+                            } else {
+                                draft(row)
+                            }
+                        })
+                        .collect::<Option<Vec<_>>>()
                     {
                         let now = Instant::now();
                         let pending = qsa
@@ -1144,7 +1245,7 @@ impl Model {
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if execution.lookup {
-            println!("lookup attempts={attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} reuse={} recovered={recovered} recovery_ms={:.2} drained={drained}",attempts*5,ms(checkpoint_time),execution.reuse,ms(recovery_time));
+            println!("lookup template={} blood={} attempts={attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} reuse={} recovered={recovered} recovery_ms={:.2} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5,ms(checkpoint_time),execution.reuse,ms(recovery_time));
         }
         let [input, gdn, qsa, head] = times.map(ms);
         let decode = total - elapsed;
@@ -1298,5 +1399,36 @@ fn draft_commits_only_matching_prefix_and_one_model_token() {
         assert_eq!(commit_draft(&mut row, verified), n + 1);
         assert_eq!(row[0], 999);
         assert_eq!(&row[1..], &verified[..=n]);
+    }
+}
+
+#[test]
+fn template_predicts_only_unambiguous_source_spans() {
+    let ids = [
+        90, 1, 2, 3, 90, 4, 5, 6, 90, 7, 8, 9, 20, 1, 2, 3, 21, 22, 23, 24, 20, 4, 5, 6, 21, 22,
+        23, 24,
+    ];
+    assert_eq!(template_draft(&ids, 12), Some([20, 7, 8, 9, 21]));
+    assert_eq!(template_draft(&ids, 8), None);
+    let mut repeated = ids[..12].to_vec();
+    repeated[10] = 99;
+    repeated.extend(ids);
+    assert_eq!(template_draft(&repeated, 24), None);
+    assert_eq!(template_draft(&[], 0), None);
+}
+
+#[cfg(all(test, qrox_blood))]
+#[test]
+fn blood_matches_rust_for_every_record_boundary() {
+    let source: Vec<u64> = (1..25).flat_map(|i| [90, i, 100 + i, 200 + i]).collect();
+    let mut ids = source.clone();
+    for row in source.chunks_exact(4) {
+        for x in [20, row[1], row[2], row[3], 21, 22, 23, 24] {
+            ids.push(x);
+            assert_eq!(
+                template_draft(&ids, source.len()),
+                rust_template_draft(&ids, source.len())
+            );
+        }
     }
 }

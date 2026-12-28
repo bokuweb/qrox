@@ -93,3 +93,140 @@ test "six independent corrections including the bonus token" {
         assert keep[i] == i + 1
     }
 }
+
+// A source offset of zero means no unambiguous continuation. Compare
+// the delimiter and two observed values before proposing the third.
+fn next_span(ids: [u64], end: u64, a: u64, b: u64, width: u64) -> u64 {
+    let i: u64 = 1
+    if end > 8192 {
+        i = end - 8192 + 1
+    }
+    let found: u64 = 0
+    let hits: u64 = 0
+    while i + width <= end && hits < 8 {
+        let m: u64 = 0
+        while m < width && ids[i+m] == ids[a+m] {
+            m = m + 1
+        }
+        if m == width {
+            hits = hits + 1
+            let gap = width
+            while gap <= 256 && i + gap*2 + width <= end {
+                let j = i + gap
+                let t = j + gap
+                if ids[i-1] == ids[j-1] && ids[i-1] == ids[t-1] {
+                    let p: u64 = 0
+                    while p < width && ids[j+p] == ids[b+p] {
+                        p = p + 1
+                    }
+                    if p == width {
+                        if found > 0 {
+                            for r in 0..width {
+                                if ids[found+r] != ids[t+r] {
+                                    return end
+                                }
+                            }
+                        }
+                        found = t
+                    }
+                }
+                gap = gap + 1
+            }
+        }
+        i = i + 1
+    }
+    found
+}
+
+// Element zero is the inferred output period or zero for no draft.
+pub fn template_draft(ids: [u64], prompt: u64) -> [u64; 6] {
+    let n = ids.len()
+    let out: [u64; 6] = [0,0,0,0,0,0]
+    let k: u64 = 8
+    while k <= 96 && k*2 <= n {
+        let a = n - k*2
+        let b = n - k
+        let end = a
+        if prompt < end {
+            end = prompt
+        }
+        let changes: u64 = 0
+        let first: u64 = 5
+        let last: u64 = 0
+        for r in 0..k {
+            if ids[a+r] != ids[b+r] {
+                changes = changes + 1
+                if r < first {
+                    first = r
+                }
+                if r < 5 {
+                    last = r + 1
+                }
+            }
+        }
+        if changes >= 3 && changes*3 <= k*2 && first < 5 {
+            let width: u64 = 5
+            while width >= 2 && width + first >= last {
+                let start: u64 = 0
+                if last > width {
+                    start = last - width
+                }
+                while start <= first && start + width <= 5 {
+                    let t = next_span(ids, end, a+start, b+start, width)
+                    if t > 0 {
+                        if t == end {
+                            return out
+                        }
+                        out[0] = k
+                        for z in 0..5 {
+                            out[z+1] = ids[b+z]
+                        }
+                        for z in 0..width {
+                            out[1+start+z] = ids[t+z]
+                        }
+                        return out
+                    }
+                    start = start + 1
+                }
+                width = width - 1
+            }
+        }
+        k = k + 1
+    }
+    out
+}
+
+test "copy changing values while retaining output delimiters" {
+    let ids: [u64; 28] = [90,1,2,3,90,4,5,6,90,7,8,9,20,1,2,3,21,22,23,24,20,4,5,6,21,22,23,24]
+    let guess = template_draft(ids,12)
+    assert guess == [8,20,7,8,9,21]
+    let short = template_draft(ids,8)
+    assert short[0] == 0
+}
+
+pub fn bench_template_rows(mut b: std.perf.Bencher) -> u64 {
+    let ids: Vec<u64> = Vec.with_capacity(4124)
+    for i in 0..4096 {
+        ids.push(100+i)
+    }
+    let tail: [u64; 28] = [90,1,2,3,90,4,5,6,90,7,8,9,20,1,2,3,21,22,23,24,20,4,5,6,21,22,23,24]
+    for j in 0..28 {
+        ids.push(tail[j])
+    }
+    while b.step() {
+        let guess = template_draft(ids,4108)
+        let _ = std.u64.black_box(guess[2])
+    }
+    1
+}
+
+@export("qrox_template")
+pub fn export_template(ids: [u64], prompt: u64, mut dst: [u64]) -> u64 {
+    let guess = template_draft(ids, prompt)
+    if guess[0] > 0 {
+        for i in 0..5 {
+            dst[i] = guess[i+1]
+        }
+    }
+    guess[0]
+}

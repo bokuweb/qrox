@@ -20,6 +20,7 @@ jobs:
           export PATH="$PWD/build/compiler:$PATH"
           RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
           rustc --edition 2021 -C panic=abort -C target-cpu=native -O benches/blood_fixture.rs --extern qrox=target/release/libqrox.rlib -o build/blood_fixture
+          QROX_BLOOD=1 cargo test --release --locked --bin qrox blood_matches_rust
           cd blood
           blood test --release
           blood bench --samples 21
