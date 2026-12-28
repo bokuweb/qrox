@@ -109,7 +109,36 @@ pub mod vnni {
             .build()
             .unwrap();
         pool.broadcast(|_| SINGLE_ROWS.set(rows));
-        pool.install(||{
+        pool.install(|| {
+            let zmm=prefer_zmm(&w);
+            ZMM.set(zmm);
+            let picks=tune_large(&w,zmm);
+            assert!(!picks.contains(&None));
+            PACK_MIN_ROWS.set(0);
+            for (slot,rows) in [12288,248320].into_iter().enumerate(){
+                let mut times=[[0u128;12];2];
+                let mut y=vec![[0.;6];12288];
+                let mut reference=y.clone();
+                for rep in 0..14{
+                    let x=&w[rep*384..][..384];
+                    let mut ids=[[0;6];2];
+                    for j in 0..2{
+                        let i=(rep+j)%2;
+                        LARGE.set(if i==0{[None;2]}else{picks});
+                        let now=Instant::now();
+                        if slot==0{assert!(matvec6(&w[..64*rows],x,&mut y));}
+                        else{ids[i]=greedy::<6>(&w,x).unwrap();}
+                        let elapsed=now.elapsed().as_nanos();
+                        if rep>1{times[i][rep-2]=elapsed;}
+                        if slot==0 && j==0{reference.copy_from_slice(&y)}
+                    }
+                    assert_eq!(ids[0],ids[1]);
+                    assert_eq!(y,reference);
+                }
+                let t=times.map(|mut a|{a.sort_unstable();(a[5]+a[6])/2});
+                println!("large6_eval threads={threads} rows={rows} ns={t:?} speedup={:.3}",t[0] as f64/t[1] as f64);
+            }
+            LARGE.set([None;2]);
             let start=Instant::now();
             let stripes=w.par_chunks_exact(16*64).map(q8::Head16::pack).collect::<Vec<_>>();
             let pack_ms=start.elapsed().as_secs_f64()*1e3;
@@ -131,6 +160,98 @@ pub mod vnni {
     }
 
     type SixKernel = fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool;
+    // The vocabulary is streamed once per decode iteration. GDN input has
+    // the same width but a much smaller working set and no argmax.
+    thread_local! {
+        pub static LARGE: std::cell::Cell<[Option<usize>;2]> = const {std::cell::Cell::new([None;2])};
+    }
+    pub(super) const LARGE_KERNELS: [SixKernel; 3] = [
+        q8::packed::apply,
+        q8::packed::apply512,
+        q8::packed::apply512_rows::<2>,
+    ];
+
+    fn measure_large(w: &[Block], zmm: bool) -> [Option<usize>; 2] {
+        let start = Instant::now();
+        let base = usize::from(zmm);
+        let mut choices = [None; 2];
+        let x = &w[..384];
+        assert_eq!(w.len(), 64 * 248320);
+        for (slot, rows) in [12288, 248320].into_iter().enumerate() {
+            let weights = &w[..64 * rows];
+            let mut times = [[0u128; 5]; 4];
+            let mut y = vec![[0.; 6]; 12288];
+            let mut reference = y.clone();
+            let mut ids = [0; 6];
+            let mut got = [0; 6];
+            for rep in 0..6 {
+                for j in 0..4 {
+                    let mode = (rep + j) % 4;
+                    LARGE.set([Some(mode); 2]);
+                    let now = Instant::now();
+                    if slot == 0 {
+                        assert!(matvec6(weights, x, &mut y));
+                    } else {
+                        match greedy::<6>(weights, x) {
+                            Ok(v) => got = v,
+                            Err(_) => return [None; 2],
+                        }
+                    }
+                    let elapsed = now.elapsed().as_nanos();
+                    if rep > 0 {
+                        times[mode][rep - 1] = elapsed;
+                    }
+                    if slot == 0 {
+                        if rep == 0 && j == 0 {
+                            reference.copy_from_slice(&y)
+                        } else if !y
+                            .iter()
+                            .zip(&reference)
+                            .all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits))
+                        {
+                            return [None; 2];
+                        }
+                    } else {
+                        if rep == 0 && j == 0 {
+                            ids = got
+                        } else if got != ids {
+                            return [None; 2];
+                        }
+                    }
+                }
+            }
+            let med = times.map(|mut s| {
+                s.sort_unstable();
+                s[2]
+            });
+            let best = (0..4).min_by_key(|&i| med[i]).unwrap();
+            let pick = if med[best] * 100 < med[base] * 97 {
+                best
+            } else {
+                base
+            };
+            choices[slot] = Some(pick);
+            println!(
+                "large6 rows={rows} ns_ymm_zmm_zmm2_expanded={med:?} base={base} choice={pick}"
+            );
+        }
+        println!("large6_probe_ms={:.2}", start.elapsed().as_secs_f64() * 1e3);
+        choices
+    }
+
+    pub fn tune_large(w: &[Block], zmm: bool) -> [Option<usize>; 2] {
+        let old = LARGE.get();
+        let min = PACK_MIN_ROWS.replace(0);
+        let expanded = EXPAND_Q8.replace(false);
+        let choices = measure_large(w, zmm);
+        LARGE.set(old);
+        PACK_MIN_ROWS.set(min);
+        EXPAND_Q8.set(expanded);
+        if choices.contains(&None) {
+            eprintln!("large6 calibration failed, using default kernels");
+        }
+        choices
+    }
     const SIX: [SixKernel; 4] = [
         q8::packed::apply,
         q8::packed::apply512,
@@ -390,7 +511,8 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
         )
     ))]
     if out.len() >= PACK_MIN_ROWS.get() && x.len().is_multiple_of(6) && !x.is_empty() {
-        if EXPAND_Q8.get() {
+        let (expand, _chosen) = large_choice(x.len() / 6, out.len());
+        if EXPAND_Q8.get() || expand {
             let p: Vec<_> = q8::packed::expand(x).collect();
             return split(w, &p, out, p.len(), q8::packed::apply_expanded);
         }
@@ -402,7 +524,7 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
             target_feature = "f16c",
             target_feature = "fma"
         ))]
-        if let Some(kernel) = vnni::select(p.len()) {
+        if let Some(kernel) = _chosen.or_else(|| vnni::select(p.len())) {
             return split(w, &p, out, p.len(), kernel);
         } else if vnni::ZMM.get() {
             return split(w, &p, out, p.len(), q8::packed::apply512);
@@ -512,6 +634,41 @@ fn verify_tiles<T: Sync>(
         target_feature = "fma"
     )
 ))]
+fn large_choice(
+    width: usize,
+    rows: usize,
+) -> (
+    bool,
+    Option<fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if width == 64 {
+        let slot = match rows {
+            12288 => 0,
+            248320 => 1,
+            _ => return (false, None),
+        };
+        if let Some(mode) = vnni::LARGE.get()[slot] {
+            return (
+                mode == vnni::LARGE_KERNELS.len(),
+                vnni::LARGE_KERNELS.get(mode).copied(),
+            );
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    let _ = (width, rows);
+    (false, None)
+}
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "dotprod"),
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    )
+))]
 fn head_kernel() -> fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool {
     let kernel = q8::packed::apply;
     #[cfg(all(
@@ -545,7 +702,8 @@ pub fn verify36(w: &[Block], x: &[Block]) -> std::io::Result<[u64; 36]> {
         )
     ))]
     if w.len() / width >= PACK_MIN_ROWS.get() {
-        if EXPAND_Q8.get() {
+        let (expand, chosen) = large_choice(width, w.len() / width);
+        if EXPAND_Q8.get() || expand {
             let p: Vec<_> = x
                 .chunks_exact(6 * width)
                 .flat_map(q8::packed::expand)
@@ -556,7 +714,7 @@ pub fn verify36(w: &[Block], x: &[Block]) -> std::io::Result<[u64; 36]> {
             .chunks_exact(6 * width)
             .flat_map(q8::packed::pack)
             .collect();
-        let kernel = head_kernel();
+        let kernel = chosen.unwrap_or_else(head_kernel);
         return verify_tiles(w, width, &p, width, kernel);
     }
     verify_tiles(w, width, x, width * 6, q8::matvec6)
@@ -584,14 +742,15 @@ pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64;
         )
     ))]
     if w.len() / width >= PACK_MIN_ROWS.get() {
-        if EXPAND_Q8.get() {
+        let (expand, chosen) = large_choice(width, w.len() / width);
+        if EXPAND_Q8.get() || expand {
             let p: Vec<_> = q8::packed::expand(x).collect();
             return winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
                 q8::packed::apply_expanded(tile, &p, y.as_flattened_mut().as_chunks_mut::<6>().0)
             });
         }
         let p: Vec<_> = q8::packed::pack(x).collect();
-        let kernel = head_kernel();
+        let kernel = chosen.unwrap_or_else(head_kernel);
         return winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
             kernel(tile, &p, y.as_flattened_mut().as_chunks_mut::<6>().0)
         });

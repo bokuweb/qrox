@@ -140,6 +140,7 @@ pub fn run(
         Auto,
         Zmm,
         Shapes,
+        Large,
         Expanded,
     }
     const NATIVE_VNNI: bool = cfg!(all(
@@ -190,6 +191,7 @@ pub fn run(
             {
                 Ok(Packing::Expanded)
             }
+            "large" if NATIVE_VNNI => Ok(Packing::Large),
             "shapes" if NATIVE_VNNI => Ok(Packing::Shapes),
             "zmm" if NATIVE_VNNI => Ok(Packing::Zmm),
             _ => Err(invalid()),
@@ -432,7 +434,12 @@ pub fn run(
         println!("expand_q8={expand}");
         let min_rows = match packed {
             Packing::Off => usize::MAX,
-            Packing::Expanded | Packing::All | Packing::Auto | Packing::Shapes | Packing::Zmm => 0,
+            Packing::Expanded
+            | Packing::All
+            | Packing::Auto
+            | Packing::Large
+            | Packing::Shapes
+            | Packing::Zmm => 0,
             Packing::Head => model.out.rows,
         };
         #[cfg(all(
@@ -446,7 +453,7 @@ pub fn run(
             use crate::parallel::vnni;
             let zmm = match packed {
                 Packing::Zmm => true,
-                Packing::Auto | Packing::Shapes => {
+                Packing::Auto | Packing::Large | Packing::Shapes => {
                     *prefer_zmm.get_or_insert_with(|| vnni::prefer_zmm(&model.out.blocks))
                 }
                 _ => false,
@@ -454,7 +461,16 @@ pub fn run(
             let shapes = matches!(packed, Packing::Shapes).then(|| {
                 *preferred_shapes.get_or_insert_with(|| vnni::probe_shapes(&model.out.blocks, zmm))
             });
+            let large = if matches!(packed, Packing::Large) {
+                if model.out.blocks.len() != 248320 * 64 {
+                    return Err(invalid());
+                }
+                pool.install(|| vnni::tune_large(&model.out.blocks, zmm))
+            } else {
+                [None; 2]
+            };
             pool.broadcast(|_| {
+                vnni::LARGE.set(large);
                 vnni::SHAPES.set(shapes);
                 vnni::ZMM.set(zmm);
             });
