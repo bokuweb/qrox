@@ -70,6 +70,49 @@ fn report_faults(phase: &str) {
     }
 }
 
+// Compare wall time per committed token, including verification and cache repair.
+#[derive(Default)]
+struct DraftRate {
+    plain_ns: f64,
+    verify_ns: f64,
+    tokens: usize,
+    batches: usize,
+    backoff: usize,
+    pauses: usize,
+}
+
+impl DraftRate {
+    fn plain(&mut self, elapsed: Duration) {
+        let ns = elapsed.as_nanos() as f64;
+        self.plain_ns = if self.plain_ns == 0.0 {
+            ns
+        } else {
+            (self.plain_ns * 7.0 + ns) / 8.0
+        };
+    }
+
+    fn verify(&mut self, committed: usize, elapsed: Duration) -> usize {
+        self.verify_ns += elapsed.as_nanos() as f64;
+        self.tokens += committed;
+        self.batches += 1;
+        if self.batches < 3 {
+            return 0;
+        }
+        let slow = self.plain_ns > 0.0 && self.verify_ns > self.plain_ns * self.tokens as f64;
+        self.batches = 0;
+        self.tokens = 0;
+        self.verify_ns = 0.0;
+        if slow {
+            self.pauses += 1;
+            self.backoff = (2 * self.backoff).clamp(12, 96);
+            self.backoff
+        } else {
+            self.backoff = 0;
+            0
+        }
+    }
+}
+
 enum Block {
     Gdn(Linear<gdn::Layer>),
     Qsa(Linear<qsa::Layer>),
@@ -94,6 +137,7 @@ struct Execution {
     lookup: bool,
     draft36: bool,
     adaptive: bool,
+    rate_guard: bool,
     template: bool,
     template_only: bool,
     example: bool,
@@ -424,6 +468,7 @@ pub fn run(
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
+    let rate_guard = flags("QROX_DRAFT_RATE", "0")?;
     let adaptive = flags("QROX_DRAFT_ADAPTIVE", "0")?;
     let draft36 = flags("QROX_DRAFT36", "0")?;
     let lookup = flags("QROX_LOOKUP", "0")?;
@@ -761,6 +806,7 @@ pub fn run(
             fields: fields[round % fields.len()],
             draft36,
             adaptive,
+            rate_guard: !six && count >= 32 && rate_guard[round % rate_guard.len()],
             lookup: draft36
                 || lookup[round % lookup.len()]
                 || fields[round % fields.len()]
@@ -2101,7 +2147,9 @@ impl Model {
         let mut extra_drafted = 0;
         let mut attempts = 0;
         let mut accepted = 0;
-        let mut resume = prompt;
+        let mut rate = DraftRate::default();
+        let guard = execution.rate_guard && execution.lookup && N == 1;
+        let mut resume = prompt + if guard { 3 } else { 0 };
         // A rejected wide draft requires replay. Limit this cost to once per request.
         let mut allow_long = N == 1 && execution.draft36;
         let mut replayed = 0;
@@ -2172,6 +2220,7 @@ impl Model {
             }
             // After verification each cache can have a different number of
             // committed tokens. Keep using full batches until one row ends.
+            let clock = (guard && pos >= prompt).then(Instant::now);
             let mut width = 6;
             let mut snapshot = None;
             if execution.lookup && pos >= prompt {
@@ -2480,6 +2529,9 @@ impl Model {
                     )?;
                 }
                 recovery_time += now.elapsed();
+                if let Some(t) = clock {
+                    resume = resume.max(pos + rate.verify(advance, t.elapsed()));
+                }
                 continue;
             }
             let next = self.greedy(x, execution.tiled_head)?;
@@ -2487,6 +2539,9 @@ impl Model {
                 seq[i].push(next[i]);
             }
             times[3] += timer.elapsed();
+            if let Some(t) = clock {
+                rate.plain(t.elapsed());
+            }
             if pos == prompt {
                 elapsed = start.elapsed();
                 #[cfg(unix)]
@@ -2508,6 +2563,9 @@ impl Model {
                 report_faults("decode");
                 report_usage("decode", &mid, &end, total - elapsed);
             }
+        }
+        if guard {
+            println!("draft_rate_pauses={}", rate.pauses);
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if execution.lookup {
@@ -3070,4 +3128,25 @@ fn example_variable_widths() {
             (4..=32).contains(&width).then_some(expected)
         );
     }
+}
+
+#[test]
+fn draft_rate_counts_committed_tokens_and_caps_backoff() {
+    let mut rate = DraftRate::default();
+    rate.plain(Duration::from_millis(10));
+    for (tokens, pause) in [
+        (6, 0),
+        (2, 12),
+        (1, 24),
+        (1, 48),
+        (1, 96),
+        (1, 96),
+        (6, 0),
+        (2, 12),
+    ] {
+        for expected in [0, 0, pause] {
+            assert_eq!(rate.verify(tokens, Duration::from_millis(30)), expected);
+        }
+    }
+    assert_eq!(rate.pauses, 6);
 }
