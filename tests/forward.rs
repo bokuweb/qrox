@@ -217,6 +217,7 @@ fn unequal_prompts_match_six_independent_decodes() {
             .env("QROX_PREDICT", "8")
             .env("QROX_THREADS", "4,4,4")
             .env("QROX_SERIAL_SIX", "1,0,0")
+            .env("QROX_POOL_TAILS", "0,0,1")
             .env("QROX_FFN30", "0,1,1")
             .env("QROX_PREFIX", "0,0,1")
             .env("QROX_PREFIX_GROUPS", "0,0,1")
@@ -232,6 +233,7 @@ fn unequal_prompts_match_six_independent_decodes() {
         let log = String::from_utf8(run.stdout).unwrap();
         assert_eq!(log.matches(&format!("prompt_tokens={total} ")).count(), 3);
         assert_eq!(log.matches(&format!("extra_tokens={extra} ")).count(), 2);
+        assert_eq!(log.matches("pooled_positions=").count(), 1);
         if prefix > 0 {
             assert_eq!(log.matches(&format!("prefix_tokens={prefix} ")).count(), 1);
         }

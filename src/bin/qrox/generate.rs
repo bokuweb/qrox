@@ -147,6 +147,7 @@ struct Execution {
     prefill120: bool,
     prefill240: bool,
     prefill_tail: bool,
+    pool_tails: bool,
     ffn36: bool,
     qsa_parallel: bool,
     qsa_rows: bool,
@@ -434,6 +435,7 @@ pub fn run(
     let ffn36 = flags("QROX_FFN36", "0")?;
     let prefill240 = flags("QROX_PREFILL240", "0")?;
     let prefill_tail = flags("QROX_PREFILL_TAIL", "0")?;
+    let pool_tails = flags("QROX_POOL_TAILS", "0")?;
     let prefill120 = flags("QROX_PREFILL120", "0")?;
     let wide = flags("QROX_FFN30", "0")?;
     let options = flags("QROX_GROUPED", "1")?;
@@ -980,6 +982,7 @@ pub fn run(
             wide: wide[round % wide.len()],
             prefill240: prefill240[round % prefill240.len()],
             prefill_tail: prefill_tail[round % prefill_tail.len()],
+            pool_tails: six && grouped && pool_tails[round % pool_tails.len()],
             prefill120: prefill120[round % prefill120.len()],
             qsa_parallel: parallel,
             qsa_rows,
@@ -2669,34 +2672,46 @@ fn prefix_spans_preserve_history_and_scoring_position() {
             })
             .collect();
         let prefix = shared_prefix(&ids);
-        for groups in [Some(false), Some(true), None] {
-            let PrefixPlan {
-                next: pos,
-                roots,
-                spans,
-                ..
-            } = prefix_plan(&ids, prefix, groups);
-            let mut rows = vec![Vec::new(); 6];
-            rows[0] = ids[0][..prefix].to_vec();
-            fork(&mut rows, &roots);
-            for Span {
-                slot,
-                begin,
-                stop,
-                copies,
-            } in spans
-            {
-                assert_eq!(rows[slot].len(), begin);
-                rows[slot].extend_from_slice(&ids[slot][begin..stop]);
-                for j in copies {
-                    assert!(rows[j].is_empty());
-                    rows[j] = rows[slot].clone();
+        for pool in [false, true] {
+            for groups in [Some(false), Some(true), None] {
+                let PrefixPlan {
+                    next: pos,
+                    roots,
+                    mut spans,
+                    ..
+                } = prefix_plan(&ids, prefix, groups);
+                let tails = if pool {
+                    detach_tails(&mut spans)
+                } else {
+                    Vec::new()
+                };
+                let mut rows = vec![Vec::new(); 6];
+                rows[0] = ids[0][..prefix].to_vec();
+                fork(&mut rows, &roots);
+                for Span {
+                    slot,
+                    begin,
+                    stop,
+                    copies,
+                } in spans
+                {
+                    assert_eq!(rows[slot].len(), begin);
+                    rows[slot].extend_from_slice(&ids[slot][begin..stop]);
+                    for j in copies {
+                        assert!(rows[j].is_empty());
+                        rows[j] = rows[slot].clone();
+                    }
                 }
-            }
-            let min = ids.iter().map(Vec::len).min().unwrap();
-            assert!(pos < min);
-            for (a, b) in rows.iter().zip(&ids) {
-                assert_eq!(a, &b[..b.len() - (min - pos)]);
+                assert!(tails.len() <= 30);
+                for (slot, t) in tails {
+                    assert_eq!(rows[slot].len(), t);
+                    rows[slot].push(ids[slot][t]);
+                }
+                let min = ids.iter().map(Vec::len).min().unwrap();
+                assert!(pos < min);
+                for (a, b) in rows.iter().zip(&ids) {
+                    assert_eq!(a, &b[..b.len() - (min - pos)]);
+                }
             }
         }
     }
@@ -2707,6 +2722,161 @@ fn fork<T: Clone>(slots: &mut [T], roots: &[usize]) {
         rest[j - 1].clone_from(src);
     }
 }
+// Defer only terminal spans. An earlier span can still supply another
+// lane's prefix, and must finish before that cache is copied.
+fn detach_tails(spans: &mut [Span]) -> Vec<(usize, usize)> {
+    let mut seen = [false; 6];
+    let mut cuts = Vec::new();
+    for (i, s) in spans.iter().enumerate().rev() {
+        if !std::mem::replace(&mut seen[s.slot], true) && s.copies.is_empty() {
+            let n = (s.stop - s.begin) % 6;
+            if n > 0 {
+                cuts.push((i, n));
+            }
+        }
+    }
+    if cuts.len() < 2 {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    for (i, n) in cuts.into_iter().rev() {
+        let s = &mut spans[i];
+        s.stop -= n;
+        rows.extend((s.stop..s.stop + n).map(|t| (s.slot, t)));
+    }
+    rows
+}
+
+fn tail_layer<A: Attention, const C: usize>(
+    m: &Linear<A>,
+    caches: &mut [A::Cache; C],
+    rows: &[(usize, usize)],
+    x: &mut [Residual],
+    stages: &mut [Duration; 3],
+    parallel_mix: bool,
+) {
+    let mut branches = Vec::with_capacity(rows.len());
+    let mut left = rows;
+    let (groups, tail) = x.as_chunks_mut::<6>();
+    for group in groups {
+        let (slots, rest) = left.split_at(6);
+        left = rest;
+        // Mix is independent of position, even when a six-wide group
+        // straddles a sequence boundary. Cache updates stay in row order.
+        let mix = |m: &Mix, r: &[Residual; 6]| {
+            if parallel_mix {
+                m.mix6_parallel(r)
+            } else {
+                m.mix(r)
+            }
+        };
+        let start = Instant::now();
+        let attn = mix(&m.attn_mix, group);
+        let after_mix = Instant::now();
+        for ((a, res), &(slot, _)) in attn.iter().zip(group.iter_mut()).zip(slots) {
+            a.combine(res, &m.attn.step(&mut caches[slot], &a.input));
+        }
+        let after_attn = Instant::now();
+        branches.extend(mix(&m.ffn_mix, group));
+        stages[0] += (after_mix - start) + after_attn.elapsed();
+        stages[1] += after_attn - after_mix;
+    }
+    for (res, &(i, _)) in tail.iter_mut().zip(left) {
+        branches.push(m.prepare_one(&mut caches[i], res, stages, &mut None));
+    }
+    let now = Instant::now();
+    #[cfg(unix)]
+    let _sample = FaultSample::begin();
+    let outputs = m
+        .ffn
+        .grouped_tail(&branches.iter().map(|b| &b.input).collect::<Vec<_>>());
+    for ((b, res), out) in branches.iter().zip(x).zip(outputs.iter()) {
+        b.combine(res, out);
+    }
+    stages[2] += now.elapsed();
+}
+
+impl Model {
+    fn prompt_tails<const C: usize>(
+        &self,
+        pass: Pass<C>,
+        rows: &[(usize, usize)],
+    ) -> io::Result<()> {
+        let Pass {
+            r,
+            table,
+            seq,
+            execution,
+            gdn,
+            qsa,
+            states,
+            times,
+            stages,
+            ..
+        } = pass;
+        let now = Instant::now();
+        let mut x = Vec::with_capacity(rows.len());
+        let mut emb = Vec::with_capacity(rows.len());
+        for &(i, t) in rows {
+            x.push([self.idx.token(r, seq[i][t])?; 4]);
+            emb.push(ple::gather(&self.cfg, &self.tab, table, &seq[i][..=t])?);
+        }
+        times[0] += now.elapsed();
+        for (l, m) in self.layers.iter().enumerate() {
+            if l == 1 {
+                let now = Instant::now();
+                for ((&(i, _), res), e) in rows.iter().zip(&mut x).zip(&emb) {
+                    if execution.parallel_ple {
+                        self.ple
+                            .project_batch(std::slice::from_mut(&mut states[i]), [res], [e]);
+                    } else {
+                        self.ple.step(&mut states[i], res, e);
+                    }
+                }
+                times[0] += now.elapsed();
+            }
+            let now = Instant::now();
+            match m {
+                Block::Gdn(b) => {
+                    tail_layer(
+                        b,
+                        &mut gdn[l - l / 4],
+                        rows,
+                        &mut x,
+                        &mut stages[0],
+                        execution.parallel_mix,
+                    );
+                    times[1] += now.elapsed();
+                }
+                Block::Qsa(b) => {
+                    if execution.prune && l + 1 == self.layers.len() {
+                        for (&(i, _), res) in rows.iter().zip(&x) {
+                            let t = Instant::now();
+                            let [a] = b.attn_mix.mix(std::array::from_ref(res));
+                            stages[1][0] += t.elapsed();
+                            let t = Instant::now();
+                            b.attn
+                                .cache_only(std::slice::from_mut(&mut qsa[l / 4][i]), &[a.input]);
+                            stages[1][1] += t.elapsed();
+                        }
+                    } else {
+                        tail_layer(
+                            b,
+                            &mut qsa[l / 4],
+                            rows,
+                            &mut x,
+                            &mut stages[1],
+                            execution.parallel_mix,
+                        );
+                    }
+                    times[2] += now.elapsed();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Pass<'a, const C: usize> {
     draft: Option<&'a mut dflash::State>,
     r: &'a mut BufReader<File>,
@@ -3155,6 +3325,11 @@ impl Model {
             // all token lookups and attention positions stay local to each row.
             if pos == prefix && !spans.is_empty() {
                 let now = Instant::now();
+                let tails = if execution.pool_tails && crate::parallel::active() {
+                    detach_tails(&mut spans)
+                } else {
+                    Vec::new()
+                };
                 for Span {
                     slot,
                     begin,
@@ -3201,6 +3376,33 @@ impl Model {
                         }
                         states[j] = states[slot].clone();
                     }
+                }
+                if !tails.is_empty() {
+                    let started = Instant::now();
+                    self.prompt_tails(
+                        Pass {
+                            draft: None,
+                            r,
+                            table,
+                            seq: &seq,
+                            slot: 0,
+                            offsets: [0; N],
+                            seq_prompt: prompt,
+                            unscored: tails.len(),
+                            execution: &execution,
+                            gdn: &mut gdn,
+                            qsa: &mut qsa,
+                            states: &mut states,
+                            times: &mut times,
+                            stages: &mut stages,
+                        },
+                        &tails,
+                    )?;
+                    println!(
+                        "pooled_positions={} pooled_ms={:.2}",
+                        tails.len(),
+                        started.elapsed().as_secs_f64() * 1000.
+                    );
                 }
                 pos = next;
                 if saved > 0 {
