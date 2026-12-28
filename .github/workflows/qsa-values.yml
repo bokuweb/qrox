@@ -1,0 +1,16 @@
+name: Rust QSA value aggregation
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          lscpu | grep '^Model name'
+          export RUSTFLAGS="-C target-cpu=native"
+          cargo test --locked --release --bin qrox qsa:: -- --include-ignored --skip cache_only_preserves_sparse_attention --skip profile_qsa_rows --nocapture --test-threads=1

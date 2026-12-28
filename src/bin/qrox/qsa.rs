@@ -29,6 +29,7 @@ pub struct Cache {
     prefix: std::sync::Arc<Prefix>,
     untiled: bool,
     pub(super) share_keys: bool,
+    pub(super) share_values: bool,
     #[cfg(feature = "runtime")]
     pub(super) serial: bool,
     #[cfg(feature = "runtime")]
@@ -103,6 +104,35 @@ fn score_group<const H: usize>(heads: &[f32], key: &[f32; 256], scores: &mut [f3
         scores[h * stride] = acc[h].iter().sum::<f32>() / 16.;
     }
 }
+// Keep one strip of H output heads in registers for a tile of KV rows.
+// Iterate the rows in the original order, including across a frozen prefix.
+fn value_group<const H: usize, const D: usize>(
+    output: &mut [f32],
+    values: &[&[f32; 256]],
+    scores: &[f32],
+    stride: usize,
+) {
+    let dst: &mut [[f32; 256]; H] = output.as_chunks_mut::<256>().0.try_into().unwrap();
+    for start in (0..256).step_by(D) {
+        let mut acc = [[0f32; D]; H];
+        for h in 0..H {
+            acc[h].copy_from_slice(&dst[h][start..start + D]);
+        }
+        for (r, row) in values.iter().enumerate() {
+            let x = &row[start..start + D];
+            for h in 0..H {
+                let w = scores[h * stride + r];
+                for j in 0..D {
+                    acc[h][j] += x[j] * w;
+                }
+            }
+        }
+        for h in 0..H {
+            dst[h][start..start + D].copy_from_slice(&acc[h]);
+        }
+    }
+}
+
 fn project<const D: usize>(parallel: bool, w: &[f32], x: &[f32; 2048]) -> [f32; D] {
     assert_eq!(w.len(), D * 2048);
     #[cfg(feature = "runtime")]
@@ -285,17 +315,42 @@ impl Layer {
                 }
             }
 
-            for (tile, ids) in rows.chunks(tile_size).enumerate() {
-                for (dst, score) in output.chunks_exact_mut(256).zip(scores.chunks_exact(n)) {
-                    for (&i, &weight) in ids.iter().zip(&score[tile * tile_size..]) {
+            if cache.share_values {
+                let width = (output.len() / 256).min(4);
+                for (tile, ids) in rows.chunks(32).enumerate() {
+                    let mut values: [&[f32; 256]; 32] = [&[0.; 256]; 32];
+                    for (slot, &i) in values.iter_mut().zip(ids) {
                         let row = if i < shared {
                             &cache.prefix.values[i]
                         } else {
                             &cache.values[i - shared]
                         };
-                        let value = &row[off..off + 256];
-                        for j in 0..256 {
-                            dst[j] += value[j] * weight;
+                        *slot = row[off..off + 256].try_into().unwrap();
+                    }
+                    for (group, dst) in output.chunks_exact_mut(width * 256).enumerate() {
+                        let weights = &scores[group * width * n + tile * 32..];
+                        if width == 4 {
+                            value_group::<4, 16>(dst, &values[..ids.len()], weights, n);
+                        } else if width == 2 {
+                            value_group::<2, 32>(dst, &values[..ids.len()], weights, n);
+                        } else {
+                            value_group::<1, 64>(dst, &values[..ids.len()], weights, n);
+                        }
+                    }
+                }
+            } else {
+                for (tile, ids) in rows.chunks(tile_size).enumerate() {
+                    for (dst, score) in output.chunks_exact_mut(256).zip(scores.chunks_exact(n)) {
+                        for (&i, &weight) in ids.iter().zip(&score[tile * tile_size..]) {
+                            let row = if i < shared {
+                                &cache.prefix.values[i]
+                            } else {
+                                &cache.values[i - shared]
+                            };
+                            let value = &row[off..off + 256];
+                            for j in 0..256 {
+                                dst[j] += value[j] * weight;
+                            }
                         }
                     }
                 }
@@ -437,7 +492,10 @@ pub fn long(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<(
 }
 fn compare(model: &Layer, layer: u32, parallel: bool) -> io::Result<()> {
     let keys = std::env::var("QROX_QSA_KEYS").as_deref() == Ok("1");
-    let (before, after) = if keys {
+    let values = std::env::var("QROX_QSA_VALUES").as_deref() == Ok("1");
+    let (before, after) = if values {
+        ("ordinary", "grouped")
+    } else if keys {
         ("separate", "shared")
     } else if parallel {
         ("serial", "parallel")
@@ -446,13 +504,14 @@ fn compare(model: &Layer, layer: u32, parallel: bool) -> io::Result<()> {
     };
     let mut caches = [
         Cache {
-            untiled: !parallel && !keys,
+            untiled: !parallel && !keys && !values,
             #[cfg(feature = "runtime")]
-            serial: !keys,
+            serial: !keys && !values,
             ..Default::default()
         },
         Cache {
             share_keys: keys,
+            share_values: values,
             ..Default::default()
         },
     ];
@@ -531,9 +590,10 @@ fn test_layer() -> Layer {
 #[test]
 fn parallel_heads_match_both_kv_groups_with_partial_tile() {
     let layer = test_layer();
-    let run = |share_keys| {
+    let run = |share_keys, share_values| {
         let mut cache = Cache {
             share_keys,
+            share_values,
             ..Default::default()
         };
         for t in 0..128 {
@@ -545,8 +605,8 @@ fn parallel_heads_match_both_kv_groups_with_partial_tile() {
         let q = std::array::from_fn(|j| ((j * 97) % 131) as f32 / 67. - 1.);
         layer.attend(&mut cache, &[1.; 2048], q, [1.; 512], [0.5; 512])
     };
-    let reference = run(false);
-    assert_eq!(reference, run(true));
+    let reference = run(false, false);
+    assert_eq!(reference, run(true, true));
     assert_ne!(reference[..2048], reference[2048..]);
     for n in [2, 3, 6, 9] {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -555,7 +615,9 @@ fn parallel_heads_match_both_kv_groups_with_partial_tile() {
             .build()
             .unwrap();
         for share_keys in [false, true] {
-            assert_eq!(reference, pool.install(|| run(share_keys)));
+            for share_values in [false, true] {
+                assert_eq!(reference, pool.install(|| run(share_keys, share_values)));
+            }
         }
     }
 }
@@ -632,6 +694,7 @@ fn frozen_rows_match_private_cache_across_pool_boundaries() {
         let mut reference = original.clone();
         let mut branch = shared.clone();
         branch.share_keys = true;
+        branch.share_values = true;
         assert!(std::sync::Arc::ptr_eq(&shared.prefix, &branch.prefix));
         let saved = branch.checkpoint();
         for t in 7..14 {
@@ -796,4 +859,60 @@ fn profile_qsa_rows() {
             );
         }
     });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "synthetic per-worker timings; use release with target-cpu=native"]
+fn profile_qsa_values() {
+    fn measure<const H: usize, const D: usize>() {
+        const N: usize = 2049;
+        let data: Vec<[f32; 512]> = (0..N)
+            .map(|t| super::gdn::sample(t)[..512].try_into().unwrap())
+            .collect();
+        let scores: Vec<_> = (0..N * H).map(|i| (i % 97) as f32 / 997.).collect();
+        let mut times = [vec![], vec![]];
+        for t in 0..36 {
+            let mut ys = [vec![0.125; H * 256], vec![0.125; H * 256]];
+            for mode in [t % 2, 1 - t % 2] {
+                let now = std::time::Instant::now();
+                let off = (t % 2) * 256;
+                for (tile, rows) in data.chunks(32).enumerate() {
+                    let w = &scores[tile * 32..];
+                    if mode == 0 {
+                        for (h, dst) in ys[mode].chunks_exact_mut(256).enumerate() {
+                            for (i, row) in rows.iter().enumerate() {
+                                let weight = w[h * N + i];
+                                for k in 0..256 {
+                                    dst[k] += row[off + k] * weight;
+                                }
+                            }
+                        }
+                    } else {
+                        let mut values: [&[f32; 256]; 32] = [&[0.; 256]; 32];
+                        for (slot, row) in values.iter_mut().zip(rows) {
+                            *slot = row[off..off + 256].try_into().unwrap();
+                        }
+                        value_group::<H, D>(&mut ys[mode], &values[..rows.len()], w, N);
+                    }
+                }
+                let us = now.elapsed().as_secs_f64() * 1e6;
+                if t >= 5 {
+                    times[mode].push(us);
+                }
+            }
+            assert!(ys[0] == ys[1]);
+        }
+        let [a, b] = times.map(|mut x| {
+            x.sort_by(f64::total_cmp);
+            x[15]
+        });
+        eprintln!(
+            "qsa_values heads={H} strip={D} ordinary_us={a:.2} grouped_us={b:.2} ratio={:.3}",
+            a / b
+        );
+    }
+    measure::<1, 64>();
+    measure::<2, 32>();
+    measure::<4, 16>();
 }
