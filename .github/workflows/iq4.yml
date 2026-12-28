@@ -2,6 +2,10 @@ name: Rust IQ4_XS grouped experts
 on:
   workflow_dispatch:
     inputs:
+      epyc_only:
+        description: Skip non-EPYC hosts before building
+        type: boolean
+        default: false
       fold:
         description: Compare grouped Q4_K, Q5_K and Q6_K reductions on recorded routes
         type: boolean
@@ -18,12 +22,13 @@ jobs:
           persist-credentials: false
       - run: |
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.epyc_only }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           export RUSTFLAGS="-C target-cpu=native"
           rustc -C target-cpu=native --print cfg | grep -E 'avx512(vnni|bw)' || true
           if [[ "${{ inputs.fold }}" == true ]]; then
             if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
             export QROX_ROUTES_ONLY=1
-            cargo test --locked --release --lib -- fold_columns_preserves_independent_wrapping_sums centered_extremes_match_scalar
+            cargo test --locked --release --lib -- fold_columns_preserves_independent_wrapping_sums centered_extremes_match_scalar column_bias_matches_signed_extremes
             cargo test --locked --release --bin qrox grouped_projections_match_individual_experts
             for i in 1 2 3; do
               cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture

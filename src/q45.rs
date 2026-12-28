@@ -457,6 +457,30 @@ fn column_bias(sums: &[[i16; 16]; 4], m: &[u8; 8]) -> [i32; 8] {
     })
 }
 
+#[test]
+fn column_bias_matches_signed_extremes() {
+    fn check<const C: usize>() {
+        let sums: [[i16; 8]; C] = core::array::from_fn(|c| {
+            core::array::from_fn(|j| [-4096, 4064, -17, 0, 371, 1400, -3311, 3][(c + 3 * j) % 8])
+        });
+        let packed = transpose_sums(&sums);
+        for m in [[63; 8], [0; 8], [1, 3, 9, 27, 0, 63, 17, 44]] {
+            let out = column_bias(&packed, &m);
+            for c in 0..C {
+                assert_eq!(out[c], compact_bias(&sums[c], &m));
+            }
+            assert!(out[C..].iter().all(|&v| v == 0));
+        }
+    }
+    check::<2>();
+    check::<3>();
+    check::<4>();
+    check::<5>();
+    check::<6>();
+    check::<7>();
+    check::<8>();
+}
+
 pub fn matvec_bias<
     const N: usize,
     const K: usize,
