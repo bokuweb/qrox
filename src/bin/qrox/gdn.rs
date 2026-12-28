@@ -28,6 +28,7 @@ const EPS: f32 = 1e-6;
 ))]
 #[derive(Default)]
 struct Projections {
+    six: usize,
     input: Projection<64>,
     output: Projection<128>,
 }
@@ -67,6 +68,25 @@ impl<const B: usize> Projection<B> {
             .map(qrox::q8::Panel16::pack)
             .collect();
         std::mem::size_of_val(self.panels.as_slice())
+    }
+    fn project6<const P: usize>(&self, x: &[qrox::q8::Block], y: &mut [[f32; 6]]) {
+        use rayon::prelude::*;
+        assert_eq!(x.len(), 6 * B);
+        let packed =
+            std::array::from_fn(|i| std::array::from_fn(|j| qrox::q8::Single::pack(&x[j * B + i])));
+        let (dst, tail) = y.as_chunks_mut::<16>();
+        assert!(tail.is_empty());
+        assert_eq!(dst.len(), self.panels.len());
+        if crate::parallel::active() {
+            dst.par_iter_mut()
+                .zip_eq(&self.panels)
+                .with_min_len(256 / B)
+                .for_each(|(o, w)| w.score6::<P>(&packed, o));
+        } else {
+            for (o, w) in dst.iter_mut().zip(&self.panels) {
+                w.score6::<P>(&packed, o);
+            }
+        }
     }
     fn project(&self, x: &[qrox::q8::Block], y: &mut [f32]) {
         use rayon::prelude::*;
@@ -1232,6 +1252,35 @@ impl Layer {
         before.history.serial = serial;
     }
 
+    fn projection6(&self, input: bool, x: &[qrox::q8::Block], y: &mut [[f32; 6]]) {
+        #[cfg(all(
+            feature = "runtime",
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if self.stripes.six != 0 {
+            if input && self.stripes.input.enabled {
+                return if self.stripes.six == 2 {
+                    self.stripes.input.project6::<2>(x, y)
+                } else {
+                    self.stripes.input.project6::<4>(x, y)
+                };
+            }
+            if !input && self.stripes.output.enabled {
+                return if self.stripes.six == 2 {
+                    self.stripes.output.project6::<2>(x, y)
+                } else {
+                    self.stripes.output.project6::<4>(x, y)
+                };
+            }
+        }
+        let m = if input { &self.qkvz } else { &self.out };
+        assert!(matvec6(&m.blocks, x, y));
+    }
+
     // One cache means six successive positions in the same sequence.
     pub fn batch6(&self, caches: &mut [Cache], xs: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
         assert!(matches!(caches.len(), 1 | 6));
@@ -1246,7 +1295,7 @@ impl Layer {
         let mut bas = [[0.; 6]; 64];
         let mut qkvzs = vec![[0.; 6]; 12288];
         assert!(matvec6(&self.ba.blocks, &blocks, &mut bas));
-        assert!(matvec6(&self.qkvz.blocks, &blocks, &mut qkvzs));
+        self.projection6(true, &blocks, &mut qkvzs);
         #[cfg(feature = "runtime")]
         let record = |i: usize, cache: &mut Cache| {
             // Six independent sequences arrive column-wise, one time step
@@ -1348,7 +1397,7 @@ impl Layer {
 
     fn output6(&self, packed: &[qrox::q8::Block]) -> [[f32; 2048]; 6] {
         let mut out = [[0.; 6]; 2048];
-        assert!(matvec6(&self.out.blocks, packed, &mut out));
+        self.projection6(false, packed, &mut out);
         std::array::from_fn(|i| std::array::from_fn(|j| out[j][i]))
     }
 }
@@ -2171,7 +2220,7 @@ fn profile_layers(bias: bool) {
         rows,
         blocks: (0..width * rows / 32)
             .map(|_| qrox::q8::Block {
-                scale: 0x0a00u16.to_le_bytes(),
+                scale: (0x0a00u16 + ((seed >> 15) as u16 & 0x81ff)).to_le_bytes(),
                 values: std::array::from_fn(|_| {
                     seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                     (seed >> 24) as i8
@@ -2180,7 +2229,8 @@ fn profile_layers(bias: bool) {
             .collect(),
     };
     let file = std::env::var_os("QROX_FIRST_SHARD");
-    let layers: Vec<_> = if let Some(path) = &file {
+    #[allow(unused_mut)]
+    let mut layers: Vec<_> = if let Some(path) = &file {
         let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
         let idx = Index::scan(&mut r).unwrap();
         [0, 17, 38]
@@ -2206,7 +2256,12 @@ fn profile_layers(bias: bool) {
         target_feature = "fma"
     ))]
     if bias {
-        use crate::parallel::{matvec6, BIAS6};
+        use crate::parallel::BIAS6;
+        pool.install(|| {
+            for m in &mut layers {
+                m.stripe_projections(true, true);
+            }
+        });
         for input in [true, false] {
             let matrix = |l: usize| {
                 if input {
@@ -2217,11 +2272,11 @@ fn profile_layers(bias: bool) {
             };
             let m = matrix(0);
             let x = &m.blocks[..m.width * 6 / 32];
-            let mut ys = vec![vec![[0.; 6]; m.rows * 3]; 8];
-            let mut times = vec![vec![]; 8];
-            for t in 0..32 {
-                for i in 0..8 {
-                    let mode = (i + t) % 8;
+            let mut ys = vec![vec![[0.; 6]; m.rows * 3]; 10];
+            let mut times = vec![vec![]; 10];
+            for t in 0..40 {
+                for i in 0..10 {
+                    let mode = (i + t) % 10;
                     pool.broadcast(|_| {
                         BIAS6.set(mode);
                         crate::parallel::GDN_ZMM4.set(mode == 5);
@@ -2229,11 +2284,17 @@ fn profile_layers(bias: bool) {
                     let us = pool.install(|| {
                         let start = Instant::now();
                         for (l, y) in ys[mode].chunks_exact_mut(m.rows).enumerate() {
-                            assert!(matvec6(&matrix(l).blocks, x, y));
+                            match (mode, input) {
+                                (8, true) => layers[l].stripes.input.project6::<2>(x, y),
+                                (8, false) => layers[l].stripes.output.project6::<2>(x, y),
+                                (9, true) => layers[l].stripes.input.project6::<4>(x, y),
+                                (9, false) => layers[l].stripes.output.project6::<4>(x, y),
+                                _ => layers[l].projection6(input, x, y),
+                            }
                         }
                         start.elapsed().as_micros()
                     });
-                    if t >= 8 {
+                    if t >= 10 {
                         times[mode].push(us);
                     }
                 }
@@ -2249,14 +2310,16 @@ fn profile_layers(bias: bool) {
                 .iter_mut()
                 .map(|v| {
                     v.sort_unstable();
-                    (v[11] + v[12]) / 2
+                    (v[14] + v[15]) / 2
                 })
                 .collect::<Vec<_>>();
-            println!("bias6_input={input} unpacked_zmm2_bias234_zmm4_ymm_zmm_us={med:?}");
+            println!(
+                "bias6_input={input} unpacked_zmm2_bias234_zmm4_ymm_zmm_panel4_panel8_us={med:?}"
+            );
         }
     }
     let count = if bias {
-        8
+        10
     } else if cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
         4
     } else {
@@ -2286,6 +2349,23 @@ fn profile_layers(bias: bool) {
                 }
                 PREFETCH_SIX.set(bias || mode == 3);
             });
+            #[cfg(all(
+                feature = "runtime",
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            if bias {
+                for m in &mut layers {
+                    m.stripes.six = match mode {
+                        8 => 2,
+                        9 => 4,
+                        _ => 0,
+                    };
+                }
+            }
             let elapsed = pool.install(|| {
                 let start = Instant::now();
                 for (l, m) in layers.iter().enumerate() {
@@ -2329,7 +2409,7 @@ fn profile_layers(bias: bool) {
         .collect();
     if bias {
         println!(
-            "bias6_real={} layers=3 unpacked_zmm2_bias234_zmm4_ymm_zmm_us={med:?}",
+            "bias6_real={} layers=3 unpacked_zmm2_bias234_zmm4_ymm_zmm_panel4_panel8_us={med:?}",
             file.is_some()
         );
         return;
