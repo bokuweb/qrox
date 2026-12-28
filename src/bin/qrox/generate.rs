@@ -503,9 +503,6 @@ pub fn run(
         println!("pack_single={pack_single}");
         let pair = pairs[round % pairs.len()];
         let reg = registers[round % registers.len()];
-        if pair && reg {
-            return Err(invalid());
-        }
         let fixed = (fixed4[round % fixed4.len()], fixed5[round % fixed5.len()]);
         println!("fixed_q4={} fixed_q5={}", fixed.0, fixed.1);
         println!("gdn_pair={pair} gdn_reg={reg}");

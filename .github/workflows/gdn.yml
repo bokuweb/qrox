@@ -1,4 +1,4 @@
-name: Rust GDN and router EPYC
+name: Rust GDN and router AVX-512
 on: workflow_dispatch
 permissions:
   contents: read
@@ -12,7 +12,7 @@ jobs:
           lscpu | grep '^Model name'
           rustc -C target-cpu=native --print cfg > "$RUNNER_TEMP/features"
           grep -E 'target_feature="avx' "$RUNNER_TEMP/features" || true
-          if lscpu | grep -E '^Model name:.*AMD EPYC' && grep -Fx 'target_feature="avx512f"' "$RUNNER_TEMP/features"; then
+          if grep -Fx 'target_feature="avx512f"' "$RUNNER_TEMP/features"; then
             echo "supported=true" >> "$GITHUB_OUTPUT"
           else
             echo "Skipping GDN timings on this CPU"
