@@ -40,6 +40,7 @@ pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
 }
 thread_local! {
     pub static SINGLE_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(4)};
+    pub static EXPAND_Q8: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub static PACK_MIN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 #[cfg(all(
@@ -240,7 +241,7 @@ pub mod vnni {
         let mut y = [vec![[0.; 6]; 1024], vec![[0.; 6]; 1024]];
         let mut times = [[0u128; 5]; 2];
         for i in 0..6 {
-            for j in [i % 2, 1 - i % 2] {
+            for j in [i % 3, (i + 1) % 3, (i + 2) % 3] {
                 let now = Instant::now();
                 let f = [q8::packed::apply, q8::packed::apply512][j];
                 assert!(f(std::hint::black_box(w), &x, &mut y[j]));
@@ -280,6 +281,10 @@ pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
         )
     ))]
     if out.len() >= PACK_MIN_ROWS.get() && x.len().is_multiple_of(6) && !x.is_empty() {
+        if EXPAND_Q8.get() {
+            let p: Vec<_> = q8::packed::expand(x).collect();
+            return split(w, &p, out, p.len(), q8::packed::apply_expanded);
+        }
         let p: Vec<_> = q8::packed::pack(x).collect();
         #[cfg(all(
             target_arch = "x86_64",
@@ -422,6 +427,13 @@ pub fn verify36(w: &[Block], x: &[Block]) -> std::io::Result<[u64; 36]> {
         )
     ))]
     if w.len() / width >= PACK_MIN_ROWS.get() {
+        if EXPAND_Q8.get() {
+            let p: Vec<_> = x
+                .chunks_exact(6 * width)
+                .flat_map(q8::packed::expand)
+                .collect();
+            return verify_tiles(w, width, &p, width, q8::packed::apply_expanded);
+        }
         let p: Vec<_> = x
             .chunks_exact(6 * width)
             .flat_map(q8::packed::pack)
@@ -454,6 +466,12 @@ pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64;
         )
     ))]
     if w.len() / width >= PACK_MIN_ROWS.get() {
+        if EXPAND_Q8.get() {
+            let p: Vec<_> = q8::packed::expand(x).collect();
+            return winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
+                q8::packed::apply_expanded(tile, &p, y.as_flattened_mut().as_chunks_mut::<6>().0)
+            });
+        }
         let p: Vec<_> = q8::packed::pack(x).collect();
         let kernel = head_kernel();
         return winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
@@ -504,6 +522,10 @@ fn ragged_chunks_match_serial() {
                 assert!(matvec6(&w, x, &mut b));
                 assert_eq!(six, b);
             }
+            EXPAND_Q8.set(true);
+            b.fill([f32::NAN; 6]);
+            assert!(matvec6(&w, x, &mut b));
+            assert_eq!(six, b);
             assert!(!matvec6(&w[1..], x, &mut b));
         });
 }
@@ -539,12 +561,19 @@ fn profile_pack_q8() {
         let x = &w[..6 * n];
         let mut a = vec![[0.; 6]; m];
         let mut b = a.clone();
-        let mut ts = [vec![], vec![]];
+        let mut c = a.clone();
+        let mut ts = [vec![], vec![], vec![]];
         for i in 0..23 {
-            for j in [i % 2, 1 - i % 2] {
+            for j in [i % 3, (i + 1) % 3, (i + 2) % 3] {
                 let now = Instant::now();
                 if j == 0 {
                     assert!(q8::matvec6(black_box(&w), x, &mut a))
+                } else if j == 2 {
+                    assert!(q8::packed::apply_expanded(
+                        black_box(&w),
+                        &q8::packed::expand(x).collect::<Vec<_>>(),
+                        &mut c
+                    ))
                 } else {
                     assert!(q8::packed::apply(
                         black_box(&w),
@@ -557,17 +586,19 @@ fn profile_pack_q8() {
                 }
             }
             assert_eq!(a, b);
+            assert_eq!(a, c);
         }
         for t in &mut ts {
             t.sort()
         }
         println!(
-            "{}x{} direct_ns={} packed_ns={} speedup={:.3}",
+            "{}x{} direct_ns={} packed_ns={} expanded_ns={} speedup={:.3}",
             n * 32,
             m,
             ts[0][10],
             ts[1][10],
-            ts[0][10] as f64 / ts[1][10] as f64
+            ts[2][10],
+            ts[0][10] as f64 / ts[2][10] as f64
         )
     }
 }
@@ -602,6 +633,9 @@ fn tiled_greedy_ties_tails_and_invalid_values() {
         check();
         PACK_MIN_ROWS.set(515);
         check();
+        EXPAND_Q8.set(true);
+        check();
+        EXPAND_Q8.set(false);
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",

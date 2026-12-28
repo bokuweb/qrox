@@ -122,6 +122,7 @@ pub fn run(
         Auto,
         Zmm,
         Shapes,
+        Expanded,
     }
     const NATIVE_VNNI: bool = cfg!(all(
         target_arch = "x86_64",
@@ -165,6 +166,12 @@ pub fn run(
             "1" => Ok(Packing::All),
             "head" => Ok(Packing::Head),
             "auto" if NATIVE_VNNI => Ok(Packing::Auto),
+            "expanded"
+                if NATIVE_VNNI
+                    || cfg!(all(target_arch = "aarch64", target_feature = "dotprod")) =>
+            {
+                Ok(Packing::Expanded)
+            }
             "shapes" if NATIVE_VNNI => Ok(Packing::Shapes),
             "zmm" if NATIVE_VNNI => Ok(Packing::Zmm),
             _ => Err(invalid()),
@@ -341,9 +348,11 @@ pub fn run(
             .map_err(io::Error::other)?;
         let single = single_rows[round % single_rows.len()];
         let packed = packing[round % packing.len()];
+        let expand = matches!(packed, Packing::Expanded);
+        println!("expand_q8={expand}");
         let min_rows = match packed {
             Packing::Off => usize::MAX,
-            Packing::All | Packing::Auto | Packing::Shapes | Packing::Zmm => 0,
+            Packing::Expanded | Packing::All | Packing::Auto | Packing::Shapes | Packing::Zmm => 0,
             Packing::Head => model.out.rows,
         };
         #[cfg(all(
@@ -395,6 +404,7 @@ pub fn run(
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);
             crate::parallel::SINGLE_ROWS.set(single);
+            crate::parallel::EXPAND_Q8.set(expand);
             crate::parallel::PACK_MIN_ROWS.set(min_rows)
         });
         println!("single_q8={single}");
