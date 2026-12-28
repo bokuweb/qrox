@@ -46,3 +46,24 @@ QROX_THREADS=32,32,32,32 QROX_PACK_Q8=0,1,zmm,auto QROX_PREDICT=16 \
 ```
 
 [自動選択の回帰テスト](https://github.com/bokuweb/qrox/actions/runs/52219580981) は9V74で合成データを使用。判定に2.850 ms、256ビット 214480 ns、512ビット 228471 nsで256ビットを選択。3ワーカーでの出力一致、端数行、語彙選択の同点と無効値のテストが通った。別途同じ実行で5形状を再測定し、全形状で256ビットが512ビットより速かった。
+
+## 行数と入力幅の比較
+
+[EPYC 9V74 での1回目](https://github.com/bokuweb/qrox/actions/runs/52223994866) と [同型CPUでの再測定](https://github.com/bokuweb/qrox/actions/runs/52224337675) は1ワーカーの合成試験。後者の入力並べ替えを含む10回の中央値を示す。各実行で全出力が並べ替えなしの結果とビット一致した。
+
+| 入力幅 × 出力行 | 従来 YMM 1行 µs | YMM 2行 µs | ZMM 4行 µs |
+|---|---:|---:|---:|
+| 256 × 8192 | 242.5 | 233.6 | 243.2 |
+| 8192 × 260 | 227.3 | 217.0 | 212.7 |
+| 4096 × 2048 | 870.1 | 853.9 | 837.8 |
+| 2048 × 12288 | 2611 | 2958 | 2693 |
+| 2048 × 248320 | 53543 | 84496 | 65370 |
+
+`QROX_PACK_Q8=shapes` は実験用。従来の auto 判定後、入力幅256、4096、8192だけを追加計測する。出力層の先頭65536ブロックを各幅の行として読み、入力を並べ替えた後の5回の中央値で比べる。ログの choices は順に各幅の選択番号で、0 は YMM、1 は ZMM、2 は YMM 2行、3 は ZMM 4行。auto の時間の97%未満を採用し、ビット不一致時は YMM へ戻す。入力幅2048は既存の判定を維持する。起動時の追加時間は q8_shapes_ms で確認できる。実際の32ワーカーでの生成速度は未測定。
+
+```sh
+QROX_THREADS=32,32,32,32 QROX_PACK_Q8=auto,shapes,shapes,auto QROX_PREDICT=32 \
+  target/release/qrox "$QROX_FIRST_SHARD" --generate6 profiles/m1-qwen4/forward6.ids
+```
+
+[統合テスト](https://github.com/bokuweb/qrox/actions/runs/52224608443) は Xeon Platinum 8370C で実行。3幅とも ZMM 4行を選択し、追加計測は28.666 ms。3ワーカーでの分割後も各幅で従来の6列出力と一致した。上表の EPYC でのカーネル単体試験とは別の環境。
