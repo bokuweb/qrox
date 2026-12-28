@@ -3,7 +3,7 @@ use super::{
     gguf::{Index, Matrix},
     shared::quant,
 };
-use qrox::q8::matvec;
+use qrox::q8::{matvec, matvec6};
 use std::{
     hint::black_box,
     io::{self, Read, Seek},
@@ -84,6 +84,9 @@ impl Layer {
         let mut qkv = vec![0.; 12288];
         assert!(matvec(&self.ba.blocks, &blocks, &mut ba));
         assert!(matvec(&self.qkvz.blocks, &blocks, &mut qkv));
+        self.convolve(h, ba, qkv)
+    }
+    fn convolve(&self, h: &mut History, ba: [f32; 64], mut qkv: Vec<f32>) -> Input {
         let z = qkv.split_off(8192);
         let beta = std::array::from_fn(|i| sigmoid(ba[i]));
         let g = std::array::from_fn(|i| {
@@ -110,7 +113,7 @@ impl Layer {
         }
         Input { qkv, g, beta, z }
     }
-    pub fn project(&self, input: &Input, y: &mut [f32; V]) -> [f32; 2048] {
+    fn gate(&self, input: &Input, y: &mut [f32; V]) {
         for (row, z) in y.chunks_exact_mut(D).zip(input.z.chunks_exact(D)) {
             let scale = (row.iter().map(|x| x * x).sum::<f32>() / D as f32 + EPS)
                 .sqrt()
@@ -119,6 +122,9 @@ impl Layer {
                 row[i] = row[i] * scale * self.norm[i] * sigmoid(z[i])
             }
         }
+    }
+    pub fn project(&self, input: &Input, y: &mut [f32; V]) -> [f32; 2048] {
+        self.gate(input, y);
         let blocks = y.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
         let mut out = [0.; 2048];
         assert!(matvec(&self.out.blocks, &blocks, &mut out));
@@ -240,6 +246,87 @@ pub fn profile(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Resul
         (values[31] + values[32]).as_secs_f64() * 5e5
     });
     println!("layer={layer} prepare_us={prep:.2} scalar_us={scalar:.2} fused_us={fused:.2} project_us={proj:.2} max_abs={err:.8} last_norm={norm:.6}");
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct Cache {
+    history: History,
+    state: State,
+}
+
+impl Layer {
+    pub fn step(&self, cache: &mut Cache, x: &[f32; 2048]) -> [f32; 2048] {
+        let inp = self.prepare(&mut cache.history, x);
+        let mut y = cache.state.step::<true>(&inp);
+        self.project(&inp, &mut y)
+    }
+
+    /// One token per sequence. Only weights are shared across cache slots.
+    pub fn step6(&self, caches: &mut [Cache; 6], xs: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
+        let blocks = xs
+            .as_flattened()
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(quant)
+            .collect::<Vec<_>>();
+        let mut bas = [[0.; 6]; 64];
+        let mut qkvzs = vec![[0.; 6]; 12288];
+        assert!(matvec6(&self.ba.blocks, &blocks, &mut bas));
+        assert!(matvec6(&self.qkvz.blocks, &blocks, &mut qkvzs));
+        let mut packed = Vec::with_capacity(6 * V / 32);
+        for (i, cache) in caches.iter_mut().enumerate() {
+            let inp = self.convolve(
+                &mut cache.history,
+                bas.map(|row| row[i]),
+                qkvzs.iter().map(|row| row[i]).collect(),
+            );
+            let mut y = cache.state.step::<true>(&inp);
+            self.gate(&inp, &mut y);
+            packed.extend(y.as_chunks::<32>().0.iter().map(quant));
+        }
+        let mut out = [[0.; 6]; 2048];
+        assert!(matvec6(&self.out.blocks, &packed, &mut out));
+        std::array::from_fn(|i| std::array::from_fn(|j| out[j][i]))
+    }
+}
+pub fn profile6(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<()> {
+    let w = Layer::load(idx, r, layer)?;
+    let mut serial: [Cache; 6] = Default::default();
+    let mut batch: [Cache; 6] = Default::default();
+    let mut times: [Vec<_>; 2] = Default::default();
+    let mut y = [[[0.; 2048]; 6]; 2];
+    for t in 0..35 {
+        let xs = std::array::from_fn(|i| sample(6 * t + i));
+        for i in [t % 2, 1 - t % 2] {
+            let start = Instant::now();
+            y[i] = if i == 0 {
+                std::array::from_fn(|j| w.step(&mut serial[j], black_box(&xs[j])))
+            } else {
+                w.step6(&mut batch, black_box(&xs))
+            };
+            if t >= 2 {
+                times[i].push(start.elapsed())
+            }
+        }
+        assert!(y[0].as_flattened().iter().all(|v| v.is_finite()));
+        assert!(y[0] == y[1], "output mismatch layer={layer} step={t}");
+    }
+    for (a, b) in serial.iter().zip(&batch) {
+        assert!(
+            a.state.0 == b.state.0 && a.history.past == b.history.past,
+            "cache mismatch layer={layer}"
+        );
+    }
+    let [separate, shared] = times.map(|mut v| {
+        v.sort();
+        v[16].as_secs_f64() * 1e6
+    });
+    println!(
+        "layer={layer} separate_us={separate:.2} shared_us={shared:.2} speedup={:.3}",
+        separate / shared
+    );
     Ok(())
 }
 

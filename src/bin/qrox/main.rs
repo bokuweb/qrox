@@ -1,6 +1,7 @@
-//! Standalone Q8 projection and routed expert profiler. No ggml runtime or FFI required.
+//! Standalone recurrent block, Q8 projection and routed expert profiler. No ggml runtime or FFI required.
 mod gdn;
 mod gguf;
+mod linear;
 mod moe;
 mod shared;
 use qrox::q8::{matvec, Block};
@@ -11,30 +12,32 @@ fn main() -> std::io::Result<()> {
     let (Some(file), Some(name), expert, None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
-        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn) (LAYER | all) or qrox SHARD.gguf --gdn LAYER");
+        eprintln!("usage: qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn | --gdn | --gdn6 | --linear6) (LAYER | all)");
         std::process::exit(2);
     };
-    if name == "--gdn" {
-        let layer = expert
-            .and_then(|v| v.parse().ok())
-            .ok_or(std::io::ErrorKind::InvalidInput)?;
+    if matches!(
+        name.as_str(),
+        "--gdn" | "--gdn6" | "--linear6" | "--ffn" | "--moe"
+    ) {
         let mut r = BufReader::new(File::open(file)?);
         let idx = gguf::Index::scan(&mut r)?;
-        return gdn::profile(&mut r, &idx, layer);
-    }
-    if name == "--ffn" || name == "--moe" {
-        let mut r = BufReader::new(File::open(file)?);
-        let idx = gguf::Index::scan(&mut r)?;
+        let mut run = |layer| match name.as_str() {
+            "--linear6" => linear::profile(&mut r, &idx, layer),
+            "--gdn6" => gdn::profile6(&mut r, &idx, layer),
+            "--gdn" => gdn::profile(&mut r, &idx, layer),
+            _ => moe::profile(&mut r, &idx, layer, name == "--ffn").map(|_| ()),
+        };
         if expert.as_deref() == Some("all") {
             for layer in 0..40 {
-                moe::profile(&mut r, &idx, layer, name == "--ffn")?;
+                if layer % 4 != 3 || matches!(name.as_str(), "--ffn" | "--moe") {
+                    run(layer)?;
+                }
             }
             return Ok(());
         }
-        let layer = expert
+        return run(expert
             .and_then(|v| v.parse().ok())
-            .ok_or(std::io::ErrorKind::InvalidInput)?;
-        return moe::profile(&mut r, &idx, layer, name == "--ffn").map(|_| ());
+            .ok_or(std::io::ErrorKind::InvalidInput)?);
     }
     let start = Instant::now();
     if let Some(index) = expert {

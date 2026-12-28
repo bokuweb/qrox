@@ -120,6 +120,73 @@ fn execute(
     }
     out
 }
+fn load_router(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<Vec<f32>> {
+    let (_, data) = idx.load(
+        r,
+        &format!("blk.{layer}.ffn_gate_inp.weight"),
+        None,
+        [2048, 256, 1, 1],
+    )?;
+    let router: Vec<_> = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect();
+    Ok(router)
+}
+fn load_expert(
+    r: &mut (impl Read + Seek),
+    idx: &Index,
+    layer: u32,
+    id: usize,
+) -> io::Result<[Matrix; 3]> {
+    let mut read = |part: &str, cols, rows| {
+        idx.load(
+            r,
+            &format!("blk.{layer}.ffn_{part}_exps.weight"),
+            Some(id as u64),
+            [cols, rows, 256, 1],
+        )
+        .map(|(k, w)| Matrix(k, w))
+    };
+    Ok([
+        read("gate", 2048, 512)?,
+        read("up", 2048, 512)?,
+        read("down", 512, 2048)?,
+    ])
+}
+pub struct Layer {
+    router: Vec<f32>,
+    shared: super::shared::Shared,
+    experts: Vec<[Matrix; 3]>,
+}
+impl Layer {
+    pub fn load(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<Self> {
+        Ok(Self {
+            router: load_router(r, idx, layer)?,
+            shared: super::shared::Shared::load(idx, r, layer)?,
+            experts: (0..256)
+                .map(|id| load_expert(r, idx, layer, id))
+                .collect::<io::Result<_>>()?,
+        })
+    }
+    pub fn step(&self, x: &[f32; 2048]) -> [f32; 2048] {
+        let input = x.as_chunks::<256>().0;
+        let q = std::array::from_fn(|i| quant(&input[i]));
+        let mut out = [0.; 2048];
+        let mut y = [[0.; 2048]; 1];
+        for (id, p) in route(&self.router, x) {
+            run(&q, std::slice::from_ref(&self.experts[id]), &mut y);
+            for (v, t) in out.iter_mut().zip(&y[0]) {
+                *v += t * p
+            }
+        }
+        self.shared.add(x, &mut out);
+        out
+    }
+}
 pub fn profile(
     r: &mut (impl Read + Seek),
     idx: &Index,
@@ -135,37 +202,12 @@ pub fn profile(
     } else {
         None
     };
-    let (_, data) = idx.load(
-        r,
-        &format!("blk.{layer}.ffn_gate_inp.weight"),
-        None,
-        [2048, 256, 1, 1],
-    )?;
-    let router: Vec<_> = data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(f32::from_le_bytes)
-        .collect();
+    let router = load_router(r, idx, layer)?;
     let x = std::array::from_fn(|i| ((i * 7919 % 4093) as f32 - 2046.) / 1182.);
     let ids = route(&router, &x);
     let mut weights = Vec::new();
     for (id, _) in ids {
-        let mut read = |part: &str, cols, rows| {
-            idx.load(
-                r,
-                &format!("blk.{layer}.ffn_{part}_exps.weight"),
-                Some(id as u64),
-                [cols, rows, 256, 1],
-            )
-            .map(|(k, w)| Matrix(k, w))
-        };
-        weights.push([
-            read("gate", 2048, 512)?,
-            read("up", 2048, 512)?,
-            read("down", 512, 2048)?,
-        ]);
+        weights.push(load_expert(r, idx, layer, id)?);
     }
     let load = start.elapsed();
     let mut times: [Vec<_>; 5] = std::array::from_fn(|_| Vec::new());
@@ -274,7 +316,7 @@ pub fn profile(
     } else {
         String::new()
     };
-    let bytes = data.len()
+    let bytes = std::mem::size_of_val(router.as_slice())
         + weights.iter().flatten().map(|m| m.1.len()).sum::<usize>()
         + if full {
             3 * 2048 * 512 / 32 * 34 + 2048 * 4
