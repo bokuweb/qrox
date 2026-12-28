@@ -162,22 +162,38 @@ fn project<const D: usize>(parallel: bool, w: &[f32], x: &[f32; 2048]) -> [f32; 
     let _ = parallel;
     std::array::from_fn(|i| dot(&w[i * 2048..][..2048], x))
 }
-fn norm_rope(head: &mut [f32], scale: &[f32], pos: usize) {
+struct Rotation {
+    sin: [f32; 32],
+    cos: [f32; 32],
+}
+
+// Text uses one position across all mRoPE sections and query/key heads.
+fn rotation(pos: usize) -> Rotation {
+    let mut r = Rotation {
+        sin: [0.; 32],
+        cos: [0.; 32],
+    };
+    let mut theta = pos as f32;
+    let step = 10_000_000f32.powf(-2. / 64.);
+    for i in 0..32 {
+        (r.sin[i], r.cos[i]) = theta.sin_cos();
+        theta *= step;
+    }
+    r
+}
+
+fn norm_rope(head: &mut [f32], scale: &[f32], r: &Rotation) {
     assert_eq!(head.len(), scale.len());
     let mean = head.iter().map(|v| (*v * *v) as f64).sum::<f64>() / head.len() as f64;
     let inv = (mean as f32 + 1e-6).sqrt().recip();
     for (v, g) in head.iter_mut().zip(scale) {
         *v = *v * inv * g
     }
-    // Text uses the same position for all three mRoPE sections.
-    let mut theta = pos as f32;
-    let step = 10_000_000f32.powf(-2. / 64.);
     for i in 0..32 {
-        let (s, c) = theta.sin_cos();
+        let (s, c) = (r.sin[i], r.cos[i]);
         let (a, b) = (head[i], head[i + 32]);
         head[i] = a * c - b * s;
         head[i + 32] = a * s + b * c;
-        theta *= step;
     }
 }
 
@@ -213,7 +229,7 @@ impl Layer {
         x: &[f32; 2048],
         mut k: [f32; 512],
         v: [f32; 512],
-    ) -> (usize, bool) {
+    ) -> (usize, bool, Rotation) {
         let shared = cache.prefix.keys.len();
         let pos = shared + cache.keys.len();
         #[cfg(feature = "runtime")]
@@ -232,17 +248,18 @@ impl Layer {
             if cache.pending.len() == 4 {
                 let mut pool =
                     std::array::from_fn(|j| cache.pending.iter().map(|a| a[j]).sum::<f32>() * 0.25);
-                norm_rope(&mut pool, &self.iknorm, pos - 3);
+                norm_rope(&mut pool, &self.iknorm, &rotation(pos - 3));
                 cache.pooled.push(pool);
                 cache.pending.clear();
             }
         }
+        let r = rotation(pos);
         for h in k.chunks_exact_mut(256) {
-            norm_rope(h, &self.knorm, pos)
+            norm_rope(h, &self.knorm, &r)
         }
         cache.keys.push(k);
         cache.values.push(v);
-        (pos, parallel)
+        (pos, parallel, r)
     }
     // All three projections share the same normalized activation and Q8_0 layout.
     fn projections<const N: usize>(&self, xs: &[[f32; 2048]; N], kv_only: bool) -> Vec<[f32; N]> {
@@ -290,12 +307,12 @@ impl Layer {
         v: [f32; 512],
     ) -> [f32; 4096] {
         let shared = cache.prefix.keys.len();
-        let (pos, parallel) = self.append(cache, x, k, v);
+        let (pos, parallel, r) = self.append(cache, x, k, v);
         let mut iq = [0.; 512];
         if cache.pooled.len() > POOLS {
             iq = project(parallel, &self.iq, x);
             for h in iq.chunks_exact_mut(128) {
-                norm_rope(h, &self.iqnorm, pos)
+                norm_rope(h, &self.iqnorm, &r)
             }
         }
         let rows = if cache.dense {
@@ -310,7 +327,7 @@ impl Layer {
             let off = (first / 8) * 256;
             let mut scores = vec![0.; n * (heads.len() / 512)];
             for head in heads.chunks_exact_mut(512) {
-                norm_rope(&mut head[..256], &self.qnorm, pos);
+                norm_rope(&mut head[..256], &self.qnorm, &r);
             }
             // Reuse each KV tile across the assigned heads before moving on.
             if cache.share_keys && heads.len() >= 1024 {
@@ -683,7 +700,7 @@ fn zero_queries_average_values_per_group_before_gating() {
 #[test]
 fn text_rope_rotates_only_first_64_after_rms() {
     let mut head = [1.; 128];
-    norm_rope(&mut head, &[2.; 128], 1);
+    norm_rope(&mut head, &[2.; 128], &rotation(1));
     let a = 2. / (1f32 + 1e-6).sqrt();
     let (s, c) = 1f32.sin_cos();
     assert!((head[0] - a * (c - s)).abs() < 1e-6);
@@ -1163,4 +1180,85 @@ fn profile_qkv() {
         measure::<1>(&mut layer, real);
         measure::<6>(&mut layer, real);
     });
+}
+
+#[cfg(test)]
+fn reference_norm(head: &mut [f32], scale: &[f32], pos: usize) {
+    let mean = head.iter().map(|v| (*v * *v) as f64).sum::<f64>() / head.len() as f64;
+    let inv = (mean as f32 + 1e-6).sqrt().recip();
+    for (v, g) in head.iter_mut().zip(scale) {
+        *v = *v * inv * g
+    }
+    let mut theta = pos as f32;
+    for i in 0..32 {
+        let (s, c) = theta.sin_cos();
+        let (a, b) = (head[i], head[i + 32]);
+        head[i] = a * c - b * s;
+        head[i + 32] = a * s + b * c;
+        theta *= 10_000_000f32.powf(-2. / 64.);
+    }
+}
+
+#[test]
+fn shared_rotation_matches_per_head() {
+    for pos in [0, 1, 956, 2051, 2052, 4127, 32767] {
+        let r = rotation(pos);
+        let x = super::gdn::sample(pos);
+        for n in [128, 256] {
+            for head in x.chunks_exact(n) {
+                let mut a = head.to_vec();
+                let mut b = a.clone();
+                reference_norm(&mut a, &x[..n], pos);
+                norm_rope(&mut b, &x[..n], &r);
+                assert!(a.iter().zip(b).all(|(u, v)| u.to_bits() == v.to_bits()));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "release microbenchmark of serial QSA normalization and rotation"]
+fn profile_shared_rotation() {
+    use std::{hint::black_box, time::Instant};
+    for start in [956, 4127] {
+        let mut runs = [vec![], vec![]];
+        let scale = super::gdn::sample(start);
+        for trial in 0..41 {
+            for mode in [trial % 2, 1 - trial % 2] {
+                let mut x = [scale; 3];
+                let now = Instant::now();
+                for pos in start..start + 256 {
+                    let r = (mode == 1).then(|| rotation(black_box(pos)));
+                    for h in x.as_flattened_mut()[..4608].chunks_exact_mut(256) {
+                        if let Some(r) = &r {
+                            norm_rope(h, &scale[..256], r)
+                        } else {
+                            reference_norm(h, &scale[..256], black_box(pos))
+                        }
+                    }
+                    if start > 2051 {
+                        for h in x[2][512..1024].chunks_exact_mut(128) {
+                            if let Some(r) = &r {
+                                norm_rope(h, &scale[..128], r)
+                            } else {
+                                reference_norm(h, &scale[..128], black_box(pos))
+                            }
+                        }
+                    }
+                    black_box(&x);
+                }
+                if trial >= 4 {
+                    runs[mode].push(now.elapsed().as_nanos() / 256);
+                }
+            }
+        }
+        for run in &mut runs {
+            run.sort_unstable();
+        }
+        let [a, b] = runs.map(|v| v[v.len() / 2]);
+        eprintln!(
+            "rotation start={start} old_ns={a} shared_ns={b} ratio={:.3}",
+            a as f64 / b as f64
+        );
+    }
 }
