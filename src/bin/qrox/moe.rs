@@ -409,7 +409,7 @@ fn project_k<const N: usize>(w: &[u8], x: &[Input], y: &mut [f32]) -> bool {
 struct Matrix(u32, super::gguf::ExpertData);
 // Four columns already fill a complete reduction in a single block.
 #[cfg(feature = "runtime")]
-pub(super) const Q6_TWO_WIDTHS: usize = (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6);
+pub(super) const PAIRED_WIDTHS: usize = (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6);
 #[cfg(feature = "runtime")]
 fn centered_q6<const K: usize, const N: usize>(
     w: &[u8],
@@ -3106,7 +3106,14 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     SHARE_Q45.set(true);
                     Q45_FOLD.set(true);
                     FIXED_K.set([true; 2]);
-                    Q45_TWO.set([0, 1 << 2, Q6_TWO_WIDTHS][mode]);
+                    SHARE_IQ4.set(true);
+                    IQ4_PLANES.set(true);
+                    IQ4_FOLD.set(true);
+                    Q6_CENTERED.set(6);
+                    Q6_FUSED.set(true);
+                    Q6_FOLD.set(true);
+                    Q6_TWO.set(PAIRED_WIDTHS);
+                    Q45_TWO.set([0, 1 << 2, PAIRED_WIDTHS][mode]);
                     return;
                 }
                 if two {
@@ -3114,7 +3121,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     Q6_FUSED.set(true);
                     Q6_FOLD.set(true);
                     Q6_CENTERED.set(6);
-                    Q6_TWO.set([0, 1 << 2, Q6_TWO_WIDTHS][mode]);
+                    Q6_TWO.set([0, 1 << 2, PAIRED_WIDTHS][mode]);
                     return;
                 }
                 if iqfold {
@@ -3225,7 +3232,7 @@ fn profile_full_ffn() {
     for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
         let iqfold = std::env::var_os("QROX_PROFILE_IQFOLD").is_some();
         let two = std::env::var_os("QROX_PROFILE_TWO").is_some();
-        if std::env::var_os("QROX_PROFILE_PAIR45").is_some() && !matches!(kind, 12 | 13) {
+        if std::env::var_os("QROX_PROFILE_PAIR45").is_some() && kind == 14 {
             continue;
         }
         if two && kind != 14 {
@@ -3234,7 +3241,11 @@ fn profile_full_ffn() {
         if iqfold && kind != 23 {
             continue;
         }
-        let layer = synthetic_ffn(kind, size);
+        let layer = if kind == 12 && std::env::var_os("QROX_PROFILE_PAIR45").is_some() {
+            synthetic_with_down(kind, size, (13, 176))
+        } else {
+            synthetic_ffn(kind, size)
+        };
         let pack = std::env::var_os("QROX_PROFILE_PACK").is_some();
         if std::env::var_os("QROX_PROFILE_WIDTH").is_none()
             && (pack || kind != 14 || q6::HAS_CENTERED)
@@ -3435,6 +3446,11 @@ fn profile_prompt_tail() {
 
 #[cfg(all(test, feature = "runtime"))]
 fn synthetic_ffn(kind: u32, size: usize) -> Layer {
+    synthetic_with_down(kind, size, if kind == 23 { (13, 176) } else { (14, 210) })
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn synthetic_with_down(kind: u32, size: usize, down: (u32, usize)) -> Layer {
     let router = (0..256)
         .flat_map(|i| {
             crate::gdn::sample(500 + i).map(|v| expand(((v * 0.01).to_bits() >> 16) as u16))
@@ -3452,15 +3468,7 @@ fn synthetic_ffn(kind: u32, size: usize) -> Layer {
         router: Router::Full(router),
         shared: super::shared::synthetic_shared(),
         experts: (0..256)
-            .map(|i| {
-                fixture(
-                    kind,
-                    size,
-                    if kind == 23 { (13, 176) } else { (14, 210) },
-                    i + 7,
-                )
-                .1
-            })
+            .map(|i| fixture(kind, size, down, i + 7).1)
             .collect(),
     }
 }

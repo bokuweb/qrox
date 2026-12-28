@@ -528,6 +528,7 @@ pub fn run(
     let reuse_flags = flags("QROX_REUSE_OUTPUTS", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", automatic_share("QROX_WIDE_Q45"))?;
     let fold_flags = flags("QROX_Q45_FOLD", "1")?;
+    let q45_two_flags = flags("QROX_Q45_TWO", "0")?;
     let column_flags = flags("QROX_Q45_COLUMNS", "0")?;
     let q45_lanes16 = flags("QROX_Q45_LANES16", "0")?;
     let lanes16 = flags("QROX_Q6_LANES16", "0")?;
@@ -925,6 +926,8 @@ pub fn run(
         let share = eight || share_q45[round % share_q45.len()];
         let fold = share && qrox::q6::HAS_LANES16 && fold_flags[round % fold_flags.len()];
         let q45_columns = fold && column_flags[round % column_flags.len()];
+        let q45_two = fold && !q45_columns && q45_two_flags[round % q45_two_flags.len()];
+        println!("q45_two={q45_two}");
         println!("q45_fold={fold}");
         println!("q45_columns={q45_columns}");
         let group_quarters = quarters[round % quarters.len()];
@@ -940,6 +943,11 @@ pub fn run(
         pool.broadcast(|_| {
             crate::moe::LANES16.set(lanes);
             crate::moe::Q45_FOLD.set(fold);
+            crate::moe::Q45_TWO.set(if q45_two {
+                crate::moe::PAIRED_WIDTHS
+            } else {
+                0
+            });
             crate::moe::Q45_COLUMNS.set(q45_columns);
             crate::moe::Q45_LANES16.set(q45_lanes);
             crate::moe::ROW_CACHE.set(panels);
@@ -954,7 +962,7 @@ pub fn run(
             crate::moe::REUSE_OUTPUTS.set(reuse_outputs);
             crate::moe::SHARE_Q45.set(share);
             crate::moe::Q6_BLOCKS4.set(q6_blocks4);
-            crate::moe::Q6_TWO.set(if q6_two { crate::moe::Q6_TWO_WIDTHS } else { 0 });
+            crate::moe::Q6_TWO.set(if q6_two { crate::moe::PAIRED_WIDTHS } else { 0 });
             crate::moe::Q6_FOLD.set(q6_fold);
             crate::moe::Q6_FUSED.set(q6_fused);
             crate::moe::Q6_PACKED.set(q6_packed);
