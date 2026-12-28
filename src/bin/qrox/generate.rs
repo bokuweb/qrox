@@ -103,6 +103,8 @@ pub fn run(
         let grouped = options[round % options.len()];
         if six {
             println!("grouped={grouped}");
+        } else {
+            println!("prefill6={grouped}");
         }
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(t)
@@ -124,6 +126,31 @@ pub fn run(
     }
     Ok(())
 }
+type Position<const N: usize> = ([Residual; N], [[f32; 2048]; N]);
+fn tile_block<A: Attention, const N: usize>(
+    m: &Linear<A>,
+    cache: &mut [A::Cache; N],
+    tile: &mut [Position<N>],
+    stages: &mut [Duration; 3],
+    schedule: Schedule,
+) {
+    let tail = if N == 1 && matches!(schedule, Schedule::Grouped) {
+        let (groups, tail) = tile.as_chunks_mut::<6>();
+        for group in groups {
+            let mut res = std::array::from_fn(|i| group[i].0[0]);
+            m.step6_timed(cache, &mut res, stages, schedule);
+            for ((x, _), r) in group.iter_mut().zip(res) {
+                x[0] = r;
+            }
+        }
+        tail
+    } else {
+        tile
+    };
+    for (x, _) in tail {
+        block(m, cache, x, stages, schedule);
+    }
+}
 fn block<A: Attention, const N: usize>(
     m: &Linear<A>,
     cache: &mut [A::Cache; N],
@@ -135,7 +162,7 @@ fn block<A: Attention, const N: usize>(
         m.step_timed(&mut cache[0], &mut x[0], stages)
     } else {
         m.step6_timed(
-            cache.as_mut_slice().try_into().unwrap(),
+            cache,
             x.as_mut_slice().try_into().unwrap(),
             stages,
             schedule,
@@ -162,6 +189,7 @@ impl Model {
         let prompt = ids[0].len();
         let start = Instant::now();
         let mut elapsed = Duration::ZERO;
+        let mut first_stages = [[Duration::ZERO; 3]; 2];
         let mut stages = [[Duration::ZERO; 3]; 2];
         let mut times = [Duration::ZERO; 4];
         // Keep a bounded tile of prompt states. Visit each layer in sequence
@@ -169,7 +197,7 @@ impl Model {
         let mut pos = 0;
         while pos < prompt + count - 1 {
             let end = if pos < prompt {
-                (pos + 32).min(prompt)
+                (pos + if N == 1 { 30 } else { 32 }).min(prompt)
             } else {
                 pos + 1
             };
@@ -208,15 +236,11 @@ impl Model {
                 let timer = Instant::now();
                 match m {
                     Block::Gdn(b) => {
-                        for (x, _) in &mut tile {
-                            block(b, &mut gdn[l - l / 4], x, &mut stages[0], schedule);
-                        }
+                        tile_block(b, &mut gdn[l - l / 4], &mut tile, &mut stages[0], schedule);
                         times[1] += timer.elapsed();
                     }
                     Block::Qsa(b) => {
-                        for (x, _) in &mut tile {
-                            block(b, &mut qsa[l / 4], x, &mut stages[1], schedule);
-                        }
+                        tile_block(b, &mut qsa[l / 4], &mut tile, &mut stages[1], schedule);
                         times[2] += timer.elapsed();
                     }
                 }
@@ -250,6 +274,7 @@ impl Model {
             if pos == prompt {
                 elapsed = start.elapsed();
                 times.fill(Duration::ZERO);
+                first_stages = stages;
                 stages.fill([Duration::ZERO; 3]);
             }
         }
@@ -267,6 +292,10 @@ impl Model {
             let [mix, attn, ffn] = values.map(ms);
             println!("blocks={kind} mix_ms={mix:.2} attention_ms={attn:.2} ffn_ms={ffn:.2}");
         }
+        for (kind, values) in ["gdn", "qsa"].into_iter().zip(first_stages) {
+            let [mix, attn, ffn] = values.map(ms);
+            println!("prefill={kind} mix_ms={mix:.2} attention_ms={attn:.2} ffn_ms={ffn:.2}");
+        }
         for (i, s) in seq.iter_mut().enumerate() {
             s.drain(..prompt);
             println!("seq={i} ids={s:?}");
@@ -281,4 +310,50 @@ fn validates_ids() {
         assert!(tokens(s, 1).is_err())
     }
     assert!(tokens("1 2\n3", 2).is_err());
+}
+
+#[test]
+#[ignore = "requires Qwen4 UD-Q4_K_M first shard, set QROX_FIRST_SHARD"]
+fn prefill_preserves_residuals_across_cache_updates() {
+    fn check<A: Attention>(r: &mut BufReader<File>, idx: &Index, layer: u32) {
+        let m = Linear::<A>::load(r, idx, layer).unwrap();
+        let mut serial = A::Cache::default();
+        let mut batched = A::Cache::default();
+        for mut expected in samples().into_iter().take(3) {
+            let mut actual = expected.clone();
+            for x in &mut expected {
+                m.step(&mut serial, x);
+            }
+            m.step6_timed(
+                std::slice::from_mut(&mut batched),
+                actual.as_mut_slice().try_into().unwrap(),
+                &mut Default::default(),
+                Schedule::Grouped,
+            );
+            assert!(
+                expected == actual,
+                "prefill residual mismatch at layer {layer}"
+            );
+        }
+        let mut a = [[0.; 2048]; 4];
+        let mut b = a;
+        m.step(&mut serial, &mut a);
+        m.step(&mut batched, &mut b);
+        assert!(
+            a == b,
+            "first incremental residual mismatch at layer {layer}"
+        );
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            let path = std::env::var_os("QROX_FIRST_SHARD").unwrap();
+            let mut r = BufReader::new(File::open(path).unwrap());
+            let idx = Index::scan(&mut r).unwrap();
+            check::<gdn::Layer>(&mut r, &idx, 0);
+            check::<qsa::Layer>(&mut r, &idx, 3);
+        });
 }

@@ -284,6 +284,13 @@ impl Layer {
 
     /// One token per sequence. Only weights are shared across cache slots.
     pub fn step6(&self, caches: &mut [Cache; 6], xs: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
+        self.batch6(caches, xs)
+    }
+
+    // One cache means six successive positions in the same sequence.
+    pub fn batch6(&self, caches: &mut [Cache], xs: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
+        assert!(matches!(caches.len(), 1 | 6));
+        let sequential = caches.len() == 1;
         let blocks = xs
             .as_flattened()
             .as_chunks::<32>()
@@ -301,21 +308,30 @@ impl Layer {
                 bas.map(|row| row[i]),
                 qkvzs.iter().map(|row| row[i]).collect(),
             );
-            // Six sequences already run in parallel.
-            let mut y = cache.state.update::<true, false>(&inp);
+            let mut y = if sequential {
+                cache.state.step::<true>(&inp)
+            } else {
+                cache.state.update::<true, false>(&inp)
+            };
             self.gate(&inp, &mut y);
             let chunks = y.as_chunks::<32>().0;
             std::array::from_fn::<_, { V / 32 }, _>(|j| quant(&chunks[j]))
         };
-        #[cfg(feature = "runtime")]
-        let packed: Vec<_> = if crate::parallel::active() {
-            use rayon::prelude::*;
-            caches.par_iter_mut().enumerate().map(project).collect()
+        let packed: Vec<_> = if sequential {
+            (0..6).map(|i| project((i, &mut caches[0]))).collect()
         } else {
-            caches.iter_mut().enumerate().map(project).collect()
+            #[cfg(feature = "runtime")]
+            if crate::parallel::active() {
+                use rayon::prelude::*;
+                caches.par_iter_mut().enumerate().map(project).collect()
+            } else {
+                caches.iter_mut().enumerate().map(project).collect()
+            }
+            #[cfg(not(feature = "runtime"))]
+            {
+                caches.iter_mut().enumerate().map(project).collect()
+            }
         };
-        #[cfg(not(feature = "runtime"))]
-        let packed: Vec<_> = caches.iter_mut().enumerate().map(project).collect();
         let mut out = [[0.; 6]; 2048];
         assert!(matvec6(&self.out.blocks, packed.as_flattened(), &mut out));
         std::array::from_fn(|i| std::array::from_fn(|j| out[j][i]))

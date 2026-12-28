@@ -9,6 +9,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [Rust 単体の連続生成と計測](profiles/m1-qwen4/rust-generate.md) は `--generate` と `--generate6` で実行できる。重みを保持し、入力処理から各系列のキャッシュ更新、次トークンの選択までを CPU 上で行う。トークナイザーと JSON Schema 制約は未実装。
 [層ごとの計測と並列化の比較](profiles/m1-qwen4/rust-stages.md) に、単独と6系列で処理を切り替える理由をまとめた。
 [6系列での Expert の重複と2系列同時計算](profiles/m1-qwen4/rust-grouped.md) は `QROX_GROUPED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。
+[単独入力の連続6位置をまとめる処理](profiles/m1-qwen4/rust-prefill.md) は `--generate` の入力処理に適用する。生成中は1位置ずつ処理する。
 
 [トークン ID から全語彙のスコアまで](profiles/m1-qwen4/rust-forward6.md) は Rust 単体の `--forward6` で PLE と最終出力層を含めて実行する。UD-Q4_K_M の合成入力6件で次トークンの第1候補を固定版 llama.cpp と照合した。
 

@@ -120,7 +120,8 @@ pub trait Attention: Sized {
     type Cache: Default;
     fn load(idx: &Index, r: &mut (impl Read + Seek), layer: u32) -> io::Result<Self>;
     fn step(&self, cache: &mut Self::Cache, x: &[f32; 2048]) -> [f32; 2048];
-    fn step6(&self, caches: &mut [Self::Cache; 6], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6];
+    /// One cache advances six positions. Six caches advance one position each.
+    fn step6(&self, caches: &mut [Self::Cache], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6];
 }
 impl Attention for gdn::Layer {
     type Cache = gdn::Cache;
@@ -133,8 +134,8 @@ impl Attention for gdn::Layer {
     fn step(&self, c: &mut Self::Cache, x: &[f32; 2048]) -> [f32; 2048] {
         self.step(c, x)
     }
-    fn step6(&self, c: &mut [Self::Cache; 6], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
-        self.step6(c, x)
+    fn step6(&self, c: &mut [Self::Cache], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
+        self.batch6(c, x)
     }
 }
 pub struct Linear<A: Attention> {
@@ -181,7 +182,7 @@ impl<A: Attention> Linear<A> {
     }
     fn step6_timed(
         &self,
-        caches: &mut [A::Cache; 6],
+        caches: &mut [A::Cache],
         res: &mut [Residual; 6],
         stages: &mut [std::time::Duration; 3],
         schedule: Schedule,

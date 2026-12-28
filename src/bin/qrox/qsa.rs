@@ -167,18 +167,16 @@ impl Layer {
         }
         y
     }
-    fn run<const N: usize>(
-        &self,
-        caches: &mut [Cache; N],
-        xs: &[[f32; 2048]; N],
-    ) -> [[f32; 2048]; N] {
+    fn run<const N: usize>(&self, caches: &mut [Cache], xs: &[[f32; 2048]; N]) -> [[f32; 2048]; N] {
+        assert!(caches.len() == 1 || caches.len() == N);
+        let sequential = caches.len() == 1;
         let q = multiply::<N>(&self.q, xs.as_flattened());
         let k = multiply::<N>(&self.k, xs.as_flattened());
         let v = multiply::<N>(&self.v, xs.as_flattened());
         let mut gated = Vec::with_capacity(N * 4096);
         for i in 0..N {
             gated.extend(self.attend(
-                &mut caches[i],
+                &mut caches[if sequential { 0 } else { i }],
                 &xs[i],
                 std::array::from_fn(|j| q[j][i]),
                 std::array::from_fn(|j| k[j][i]),
@@ -234,7 +232,7 @@ impl Attention for Layer {
     fn step(&self, c: &mut Cache, x: &[f32; 2048]) -> [f32; 2048] {
         self.run(std::array::from_mut(c), std::array::from_ref(x))[0]
     }
-    fn step6(&self, c: &mut [Cache; 6], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
+    fn step6(&self, c: &mut [Cache], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
         self.run(c, x)
     }
 }
