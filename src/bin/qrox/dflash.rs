@@ -472,6 +472,19 @@ impl Layer {
         self.m.add(r, &mm(&self.down, &up), &p);
     }
 }
+// Attention already skips history outside its causal window. Leave a
+// short stale prefix so we move the live window only once per ~43 drafts.
+const KV_SLACK: usize = 256;
+fn append_history(cache: &mut Vec<Pair>, block: &[Pair]) {
+    let end = cache.len() + block.len();
+    if end > W + KV_SLACK {
+        cache.drain(..end - W);
+    } else if end > cache.capacity() && cache.capacity() * 2 > W + KV_SLACK {
+        cache.reserve_exact(W + KV_SLACK - cache.len());
+    }
+    cache.extend_from_slice(block);
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pending: Vec<f32>,
@@ -564,7 +577,7 @@ impl State {
                 for (i, pairs) in groups.into_iter().enumerate() {
                     let keep = B.min(n - offset - i * B);
                     for (cache, block) in self.kv.iter_mut().zip(pairs) {
-                        cache.extend_from_slice(&block[..keep]);
+                        append_history(cache, &block[..keep]);
                     }
                 }
             }
@@ -573,12 +586,9 @@ impl State {
                 let x = project(group);
                 for (l, cache) in w.layers.iter().zip(&mut self.kv) {
                     let pairs = l.kv(&x, self.base + i * B);
-                    cache.extend_from_slice(&pairs[..B.min(n - i * B)]);
+                    append_history(cache, &pairs[..B.min(n - i * B)]);
                 }
             }
-        }
-        for c in &mut self.kv {
-            c.drain(..c.len().saturating_sub(W));
         }
         self.base = pos;
         self.pending.clear();
@@ -1074,7 +1084,7 @@ mod tests {
     fn grouped_matches_scalar_attention() {
         let val = |i: usize| ((i * 19 % 127) as f32 - 63.) / 31.;
         let q: Vec<_> = (0..H * B).map(val).collect();
-        let pairs: Vec<Pair> = (0..W + B)
+        let pairs: Vec<Pair> = (0..W + KV_SLACK + B)
             .map(|i| {
                 (
                     std::array::from_fn(|j| val(i * KV + j)),
@@ -1082,8 +1092,20 @@ mod tests {
                 )
             })
             .collect();
-        let block = &pairs[W..];
-        for n in [0, 17, 127, 128, 129, 130, 131, W - 3, W - 1, W] {
+        let block = &pairs[W + KV_SLACK..];
+        for n in [
+            0,
+            17,
+            127,
+            128,
+            129,
+            130,
+            131,
+            W - 3,
+            W - 1,
+            W,
+            W + KV_SLACK,
+        ] {
             let history = &pairs[..n];
             let a = attention_per_head(&q, history, block);
             assert_eq!(a, attention_grouped(&q, history, block));
@@ -1100,6 +1122,58 @@ mod tests {
         );
         assert_eq!(state.pauses, 1);
     }
+    #[test]
+    fn history_compaction_preserves_visible_positions() {
+        let mut cache = Vec::new();
+        let mut end = 0;
+        for step in 0..850 {
+            let count = 1 + step % B;
+            let block: Vec<Pair> = (end..end + count)
+                .map(|i| ([i as f32; KV], [-(i as f32); KV]))
+                .collect();
+            append_history(&mut cache, &block);
+            end += count;
+            assert!(cache.len() <= W + KV_SLACK);
+            let visible = &cache[cache.len().saturating_sub(W)..];
+            assert_eq!(visible.len(), end.min(W));
+            for (i, (key, value)) in (end - visible.len()..end).zip(visible) {
+                assert_eq!((key[0], value[0]), (i as f32, -(i as f32)));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic history update benchmark"]
+    fn profile_dflash_history() {
+        let block = vec![([1.; KV], [2.; KV]); B];
+        let mut times = [Vec::new(), Vec::new()];
+        for mode in [0, 1, 1, 0].into_iter().cycle().take(24) {
+            let mut layers = [(); 5].map(|_| {
+                let mut cache = Vec::with_capacity(W + KV_SLACK);
+                cache.resize(W, ([0.; KV], [0.; KV]));
+                cache
+            });
+            let start = Instant::now();
+            for _ in 0..172 {
+                for cache in &mut layers {
+                    if mode == 0 {
+                        cache.extend_from_slice(&block);
+                        cache.drain(..B);
+                    } else {
+                        append_history(cache, &block);
+                    }
+                }
+                std::hint::black_box(&layers);
+            }
+            times[mode].push(start.elapsed().as_secs_f64() * 1e6 / 172.);
+        }
+        let [old, new] = times.map(|mut t| {
+            t.sort_by(f64::total_cmp);
+            (t[5] + t[6]) / 2.
+        });
+        eprintln!("history old_us={old:.3} new_us={new:.3}");
+    }
+
     #[test]
     fn capture_preserves_all_layers_across_chunks() {
         let mut state = State::new(W + 2);

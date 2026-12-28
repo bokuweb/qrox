@@ -247,3 +247,13 @@ for t in 4 8; do
     cargo test --locked --release --bin qrox profile_dflash_keys -- --ignored --nocapture
 done
 ```
+
+### 履歴更新のコピー削減
+
+従来は履歴が埋まると毎回、5層 × 2048位置 × 2 KiB = 20 MiB を先頭に移していた。現在は最大256位置の古い領域を残し、次の追加で上限を超えるときにまとめて移す。参照する位置は従来と同じ。6位置ずつ追加する場合、移動は43回に1回になる。古い要素を保持する領域は5層合計で最大2.5 MiB。各層の Vec の自動拡張も2304位置以内に抑える。実際の RSS の差は未測定。
+
+M1 Pro で同容量を確保した5層の合成履歴に毎回6位置を追加した。172回の平均を1標本として ABBA 順に6周、各12標本の中央値は644.566 → 14.337 µs/回。実モデル測定と同時に実行したため負荷の影響を受け得る。削減は履歴更新に限り約0.63 ms/回で、履歴が埋まる前にはこのコピーは発生しない。
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo test --locked --release --bin qrox profile_dflash_history -- --ignored --nocapture
+```
