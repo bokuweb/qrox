@@ -3,8 +3,16 @@
 if (ith==0 && ne00==512 && ne01==2048 && ne02==256 &&
     ids->type==GGML_TYPE_I32 && ids->ne[0]==8 && ids->ne[1]==ne12)
     qrox_routes(ids->data,ids->nb[0],ids->nb[1],ne12,src0->name);
-#ifdef QROX_DECODE
-if (ne02 == 256 && ne03 == 1 && ne13 == 1 && ne10 == ne00 &&
+#if defined(QROX_DECODE) || !defined(__cplusplus)
+#ifndef __cplusplus
+const char * rust_mode = ne12 <= 8 ? getenv("QROX_RUST_EXPERT") : NULL;
+const bool rust_dots = rust_mode && !strcmp(rust_mode, "1");
+#endif
+if (
+#ifndef QROX_DECODE
+    (rust_dots || (rust_mode && !strcmp(rust_mode, "plan"))) &&
+#endif
+    ne02 == 256 && ne03 == 1 && ne13 == 1 && ne10 == ne00 &&
     ((ne00 == 2048 && (ne01 == 512 || ne01 == 1024)) ||
      (ne00 == 512 && ne01 == 2048)) &&
     (ne11 == 1 || ne11 == 8) && ne12 >= 1 && ne12 <= 8 &&
@@ -50,6 +58,20 @@ if (ne02 == 256 && ne03 == 1 && ne13 == 1 && ne10 == ne00 &&
                 type_traits_cpu[type].vec_dot(512, out+r, 0, weights+r*nb01, 0, scratch, 0, 1);
             }
             continue;
+        }
+#endif
+#ifndef __cplusplus
+        if (rust_dots && (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K) &&
+                nb01 == ggml_row_size(type, ne00) && nb0 == sizeof(float)) {
+            extern bool qrox_rust_expert(const void *, const void *, float *, size_t, size_t, size_t);
+            if (qrox_rust_expert(weights + s.start*nb01, scratch, out+s.start,
+                                 s.end-s.start, ne00/256, ggml_type_size(type))) {
+                static atomic_int announced[GGML_TYPE_COUNT];
+                if (ith == 0 && !atomic_load_explicit(&announced[type], memory_order_relaxed) &&
+                        !atomic_exchange_explicit(&announced[type], 1, memory_order_relaxed))
+                    fprintf(stderr, "QROX_RUST_EXPERT active %s\n", ggml_type_name(type));
+                continue;
+            }
         }
 #endif
         QROX_DOT
