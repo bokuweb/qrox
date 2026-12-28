@@ -315,7 +315,7 @@ fn template_six_preserves_greedy_output_across_expert_groups() {
 #[test]
 #[ignore = "requires both Qwen4 UD-Q4_K_M shards, set QROX_FIRST_SHARD"]
 fn lookup_six_short_tail_matches_ordinary_generation() {
-    for count in [8, 9] {
+    for count in [6, 7, 8, 9] {
         let run = std::process::Command::new(env!("CARGO_BIN_EXE_qrox"))
             .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
             .args(["--generate6", "profiles/m1-qwen4/lookup6.ids"])
@@ -323,6 +323,7 @@ fn lookup_six_short_tail_matches_ordinary_generation() {
             .env("QROX_THREADS", "4,4,4")
             .env("QROX_LOOKUP", "0,1,1")
             .env("QROX_LOOKUP_TAIL", "0,1,1")
+            .env("QROX_LOOKUP_SHORT", if count < 8 { "0,1,1" } else { "0" })
             .env("QROX_VERIFY36", "0,0,1")
             .env("QROX_FFN36", "0,0,1")
             .env("QROX_LOOKUP_DIRECT", "0,0,1")
@@ -341,7 +342,13 @@ fn lookup_six_short_tail_matches_ordinary_generation() {
         let stats: Vec<_> = log.lines().filter(|s| s.starts_with("lookup ")).collect();
         assert_eq!(stats.len(), 2);
         let expected = format!("accepted={} ", (count - 4) * 6);
-        assert!(stats.iter().all(|s| s.contains(&expected)));
+        let positions = format!("verified_positions={} ", (count - 4) * 6);
+        assert!(
+            stats
+                .iter()
+                .all(|s| s.contains(&expected) && s.contains(&positions)),
+            "{stats:?}"
+        );
     }
 }
 

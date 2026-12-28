@@ -175,6 +175,7 @@ struct Execution {
     learned: bool,
     cold_guard: bool,
     draft_tail: bool,
+    short_tail: bool,
     skew: bool,
     group_four: bool,
     finished: [bool; 6],
@@ -621,6 +622,7 @@ pub fn run(
     let catchup = flags("QROX_LOOKUP_CATCHUP", "0")?;
     let group_four = flags("QROX_LOOKUP_GROUP4", "0")?;
     let skew = flags("QROX_LOOKUP_SKEW", "0")?;
+    let short_tail = flags("QROX_LOOKUP_SHORT", "0")?;
     let lookup_tail = flags("QROX_LOOKUP_TAIL", "0")?;
     let draft_tail = flags("QROX_DFLASH_TAIL", "0")?;
     let cold_guard = flags("QROX_DFLASH_BACKOFF", "1")?;
@@ -1064,6 +1066,7 @@ pub fn run(
             finished: [false; 6],
             group_four: six && group_four[round % group_four.len()],
             skew: six && skew[round % skew.len()],
+            short_tail: six && short_tail[round % short_tail.len()],
             draft_tail: if learned {
                 draft_tail[round % draft_tail.len()]
             } else {
@@ -2994,7 +2997,7 @@ impl Model {
             && matches!(end - pos, 12 | 18 | 24 | 30)
         {
             end - pos
-        } else if N == 6 && execution.ffn36 && pos >= seq_prompt && (4..=6).contains(&(end - pos)) {
+        } else if N == 6 && execution.ffn36 && pos >= seq_prompt && (2..=6).contains(&(end - pos)) {
             N * (end - pos)
         } else if pos >= seq_prompt && execution.draft36 && N == 1 && end - pos == 36 {
             36
@@ -3213,7 +3216,7 @@ impl Model {
             .map(|_| std::array::from_fn(|_| Default::default()))
             .collect();
         let mut tail_available = execution.lookup
-            && execution.draft_tail
+            && (execution.draft_tail || execution.short_tail)
             && (N == 6 || ids[0].len() + count + 2 <= 32768);
         let dense = execution.skip_index && qsa::dense_only(ids, count);
         // Never run padded positions past the dense-only cache boundary.
@@ -3234,7 +3237,10 @@ impl Model {
         if execution.learned {
             println!("dflash_tail={tail_available}");
         } else if execution.lookup {
-            println!("lookup_tail={tail_available}");
+            println!(
+                "lookup_tail={tail_available} lookup_short={}",
+                execution.short_tail
+            );
         }
         println!("qsa_dense_only={dense}");
         for cache in qsa.iter_mut().flatten() {
@@ -3333,6 +3339,7 @@ impl Model {
         }
         let mut long_attempts = 0;
         let mut extra_drafted = 0;
+        let mut verified_positions = 0;
         let mut attempts = 0;
         let mut accepted = 0;
         let mut rate = DraftRate {
@@ -3478,7 +3485,7 @@ impl Model {
                 let mut limit = draft_limit(remaining, tail_available);
                 if N == 6 && (1..6).contains(&remaining) && tail_available {
                     budgets = tail_budgets(left, skew);
-                    if *budgets.iter().max().unwrap() >= 4 {
+                    if *budgets.iter().max().unwrap() >= if execution.short_tail { 2 } else { 4 } {
                         limit = 6;
                     }
                 }
@@ -3635,6 +3642,7 @@ impl Model {
                             }
                         }
                         checkpoint_time += now.elapsed();
+                        verified_positions += N * width;
                         attempts += N;
                     }
                 }
@@ -3820,14 +3828,14 @@ impl Model {
                         24 => verify!(24),
                         30 => verify!(30),
                         36 => verify!(36),
-                        4 | 5 => {
+                        2..=5 => {
                             let mut out = [0; 36];
-                            if width == 4 {
-                                out[..24]
-                                    .copy_from_slice(&self.verify_head::<24>(&packed, stream)?);
-                            } else {
-                                out[..30]
-                                    .copy_from_slice(&self.verify_head::<30>(&packed, stream)?);
+                            let dst = &mut out[..width * 6];
+                            match width {
+                                2 => dst.copy_from_slice(&self.verify_head::<12>(&packed, stream)?),
+                                3 => dst.copy_from_slice(&self.verify_head::<18>(&packed, stream)?),
+                                4 => dst.copy_from_slice(&self.verify_head::<24>(&packed, stream)?),
+                                _ => dst.copy_from_slice(&self.verify_head::<30>(&packed, stream)?),
                             }
                             Some(out)
                         }
@@ -4043,7 +4051,7 @@ impl Model {
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if execution.lookup {
-            println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} grouped_tail={grouped_tail} caught={caught} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5+extra_drafted,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
+            println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} verified_positions={verified_positions} grouped_tail={grouped_tail} caught={caught} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5+extra_drafted,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
         }
         let [input, gdn, qsa, head] = times.map(ms);
         let decode = total - elapsed;
@@ -5282,7 +5290,8 @@ fn replay_six_plan_edits() {
         .iter()
         .map(|p| example_plan(p).unwrap())
         .collect::<Vec<_>>();
-    let run = |outputs: &[Vec<u64>], early, tail, extend, span, catch| {
+    let measure = |outputs: &[Vec<u64>], early, min_width, extend, span, catch| {
+        let count = outputs[0].len();
         let mut rows = prompts.clone();
         for (row, y) in rows.iter_mut().zip(outputs) {
             row.push(y[0]);
@@ -5293,18 +5302,18 @@ fn replay_six_plan_edits() {
         loop {
             let n: [usize; 6] = std::array::from_fn(|i| rows[i].len() - prompts[i].len());
             let pos = *n.iter().min().unwrap();
-            let left = 36 - n.iter().max().unwrap();
+            let left = count - n.iter().max().unwrap();
             if left == 0 {
                 for i in 0..6 {
-                    calls[2] += 36 - n[i];
+                    calls[2] += count - n[i];
                     rows[i].extend_from_slice(&outputs[i][n[i]..]);
                     assert_eq!(&rows[i][prompts[i].len()..], outputs[i]);
                 }
                 return calls;
             }
-            let budgets = tail_budgets(n.map(|x| 36 - x), extend);
+            let budgets = tail_budgets(n.map(|x| count - x), extend);
             let width = *budgets.iter().max().unwrap();
-            let guesses = (width >= if tail { 4 } else { 6 })
+            let guesses = (width >= min_width)
                 .then(|| {
                     (0..6)
                         .map(|i| {
@@ -5342,7 +5351,9 @@ fn replay_six_plan_edits() {
                 if advance < width {
                     until = pos + advance + 9;
                 }
-            } else if let Some(i) = catchup_slot(n.map(|x| 36 - x), tail, 0).filter(|_| catch) {
+            } else if let Some(i) =
+                catchup_slot(n.map(|x| count - x), min_width < 6, 0).filter(|_| catch)
+            {
                 rows[i].push(outputs[i][n[i]]);
                 calls[2] += 1;
             } else {
@@ -5352,6 +5363,37 @@ fn replay_six_plan_edits() {
                 }
             }
         }
+    };
+    for left in [2, 3] {
+        let mut totals = [[0usize; 4]; 2];
+        for cycles in 0..=5 {
+            let count = 1 + cycles * 6 + left;
+            let outputs = saved
+                .iter()
+                .map(|row| row[..count].to_vec())
+                .collect::<Vec<_>>();
+            for (total, limit) in totals.iter_mut().zip([4, 2]) {
+                let calls = measure(&outputs, true, limit, true, true, true);
+                assert_eq!(calls[0] * 6 + calls[2] + calls[3], (count - 1) * 6);
+                for (dst, n) in total.iter_mut().zip(calls) {
+                    *dst += n;
+                }
+            }
+        }
+        println!("six short left={left} {totals:?}");
+        assert_eq!(totals[0][0], left * 6);
+        assert_eq!(totals[1][0], 0);
+        assert_eq!(totals[1][1], totals[0][1] + 6);
+    }
+    let run = |outputs: &[Vec<u64>], early, tail, extend, span, catch| {
+        measure(
+            outputs,
+            early,
+            if tail { 4 } else { 6 },
+            extend,
+            span,
+            catch,
+        )
     };
     assert_eq!(
         run(&saved, false, true, false, false, false),

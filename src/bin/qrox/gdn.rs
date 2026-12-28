@@ -3283,7 +3283,7 @@ fn short_batched_recovery_matches_serial() {
     let bas = std::array::from_fn(|i| std::array::from_fn(|t| sample(t)[i]));
     let rows: Vec<_> = (0..36).flat_map(sample).collect();
     let qkv = rows.as_chunks::<6>().0;
-    for width in [4, 5, 6] {
+    for width in [2, 3, 4, 5, 6] {
         for keep in 1..=width {
             let mut saved = Cache::default();
             layer.recover_reference(&mut saved, &bas, qkv, 2);
