@@ -1015,6 +1015,36 @@ fn fixture(kind: u32, size: usize, down: (u32, usize), mut seed: u32) -> ([Input
 }
 #[cfg(all(test, feature = "runtime"))]
 #[test]
+fn grouped_projections_match_individual_experts_full_q6() {
+    let (q, weights) = fixture(14, 210, (14, 210), 17);
+    let inputs: Vec<_> = (0..7)
+        .map(|i| {
+            let mut row = q;
+            row.rotate_left(i);
+            row
+        })
+        .collect();
+    let jobs: Vec<_> = (0..7).map(|i| (0, 8 * i)).collect();
+    let mut expected = vec![[0.; 2048]; 7];
+    for (row, x) in expected.iter_mut().zip(&inputs) {
+        run(x, std::slice::from_ref(&weights), std::slice::from_mut(row));
+    }
+    for n in 4..=7 {
+        let mut actual = vec![[f32::NAN; 2048]; n];
+        group_run(&weights, &jobs[..n], &inputs, &mut actual, false);
+        assert!(
+            actual
+                .as_flattened()
+                .iter()
+                .zip(expected[..n].as_flattened())
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
+            "full Q6 expert inputs={n}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
 fn split_experts_match_full_rows() {
     for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
         let (q, weights) = fixture(kind, size, (14, 210), 0);
