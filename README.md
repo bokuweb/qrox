@@ -90,6 +90,8 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 [記入例から区切りを推定する先読み](profiles/m1-qwen4/blood-example.md) は `QROX_EXAMPLE=1` で有効になる。4〜32トークンの可変長の値を出力形式に合わせて並べ、各候補をモデルで検証する。探索は標準ビルドで Rust、`QROX_BLOOD=1` ビルドで Blood が担当する。 記入例がない場合は `QROX_EXAMPLE_ONLINE=1` で[確定した1件目から書式を推定](profiles/m1-qwen4/online-example.md)できる。 `QROX_EXAMPLE_WRAPPER=1` はこの機能を有効にし、最初の値と区切りが確定した時点で次の開始記号も予測する。
 
+6系列すべてで転記候補が11個以上揃う場合、`QROX_SIX12=1 QROX_VERIFY36=1` で[各系列12位置の一括検証](profiles/m1-qwen4/online-example.md#6系列で12位置ずつ検証)を試せる。Expert の処理を72位置でまとめる。M1 Pro では所要時間の改善が安定せず、既定では無効。
+
 [単独生成の可変幅の先読み](profiles/m1-qwen4/rust-adaptive.md) は `QROX_DRAFT_ADAPTIVE=1` で6〜36位置をまとめて検証する。実重みと短い数字列で検証回数は5回から1回に減ったが、速度向上は安定しなかった。 長い候補を外した後に再び幅を広げるには、キャッシュ再利用と併せて `QROX_DRAFT_RETRY=1` を指定する。 [周期的な変更](profiles/m1-qwen4/rust-adaptive.md#周期的な変更の後で先読みをまとめる) では、書式と直近2回の確定列が一致した範囲をまとめて検証する。
 
 [DFlash2 の CPU 先読みと実測](profiles/m1-qwen4/dflash.md) は `QROX_DFLASH=/path/to/model.safetensors` で単独生成時に有効になる。指定した Qwen4 用補助モデルの重みを Rust で読み込み、5候補を本体で検証する。履歴が128位置以上なら過去4位置のキーと値をまとめて処理する。候補の採用が低迷すると休止する。`QROX_LOOKUP=1 QROX_DRAFT_ADAPTIVE=1` を併用すると、履歴から最大36位置をまとめて検証し、候補を作れないときはDFlash2に戻る。既定のモデル構成に追加ダウンロードは不要。

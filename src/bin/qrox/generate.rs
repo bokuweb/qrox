@@ -149,6 +149,7 @@ struct Execution {
     prefill_tail: bool,
     pool_tails: bool,
     ffn36: bool,
+    six12: bool,
     qsa_parallel: bool,
     qsa_rows: bool,
     causal_rows: bool,
@@ -438,6 +439,7 @@ pub fn run(
     {
         return Err(invalid());
     }
+    let six12 = flags("QROX_SIX12", "0")?;
     let ffn36 = flags("QROX_FFN36", "0")?;
     let prefill240 = flags("QROX_PREFILL240", "0")?;
     let prefill_tail = flags("QROX_PREFILL_TAIL", "0")?;
@@ -1053,6 +1055,7 @@ pub fn run(
             verify36: verify36[round % verify36.len()],
             tiled_head: tiled_heads[round % tiled_heads.len()],
             grouped,
+            six12: six && six12[round % six12.len()],
             ffn36: ffn36[round % ffn36.len()],
             wide: wide[round % wide.len()],
             prefill240: prefill240[round % prefill240.len()],
@@ -1378,7 +1381,7 @@ fn cache_only<const N: usize>(
 // Preserve fixed verification widths. Only wide prompt tiles can merge
 // their remainder, and six or fewer positions already have a direct path.
 fn ffn_width(limit: usize, remaining: usize, merge: bool) -> Option<usize> {
-    assert!(matches!(limit, 12 | 18 | 24 | 30 | 36 | 120 | 240));
+    assert!(matches!(limit, 12 | 18 | 24 | 30 | 36 | 72 | 120 | 240));
     if remaining >= limit {
         Some(limit)
     } else if limit < 120 {
@@ -1395,7 +1398,7 @@ fn ffn_width(limit: usize, remaining: usize, merge: bool) -> Option<usize> {
 #[test]
 fn prompt_tail_widths_preserve_verification_and_sequence_boundaries() {
     for remaining in 0..=480 {
-        for limit in [12, 18, 24, 30, 36] {
+        for limit in [12, 18, 24, 30, 36, 72] {
             assert_eq!(
                 ffn_width(limit, remaining, true),
                 (remaining >= limit).then_some(limit)
@@ -1500,6 +1503,9 @@ fn tile_block<A: Attention, const N: usize>(
             } else if columns == 24 {
                 m.ffn
                     .grouped_many::<24, 192>(std::array::from_fn(|i| &branches[i].input))
+            } else if columns == 72 {
+                m.ffn
+                    .grouped_many::<72, 576>(std::array::from_fn(|i| &branches[i].input))
             } else if columns == 36 {
                 m.ffn
                     .grouped_many::<36, 288>(std::array::from_fn(|i| &branches[i].input))
@@ -2590,6 +2596,26 @@ fn tail_budgets<const N: usize>(left: [usize; N], extend: bool) -> [usize; N] {
     left.map(|v| v.min(width))
 }
 
+// Extend only a committed, exact plan. A single missing suffix keeps
+// the whole batch on the normal six-position verification path.
+fn extend_six(plan: &[u64], generated: &[u64], first: [u64; 5]) -> Option<[u64; 11]> {
+    let next = plan.strip_prefix(generated)?.first_chunk::<11>()?;
+    next.starts_with(&first).then_some(*next)
+}
+
+#[test]
+fn six_extension_requires_matching_history_and_proposal() {
+    let plan: Vec<_> = (0..14).collect();
+    let first = [3, 4, 5, 6, 7];
+    assert_eq!(
+        extend_six(&plan, &plan[..3], first),
+        Some(std::array::from_fn(|i| i as u64 + 3))
+    );
+    assert_eq!(extend_six(&plan[..13], &plan[..3], first), None);
+    assert_eq!(extend_six(&plan, &[0, 3, 2], first), None);
+    assert_eq!(extend_six(&plan, &plan[..3], [3, 4, 5, 6, 8]), None);
+}
+
 fn chain(
     ids: &[u64],
     first: [u64; 5],
@@ -3198,6 +3224,8 @@ impl Model {
             && matches!(end - pos, 12 | 18 | 24 | 30)
         {
             end - pos
+        } else if N == 6 && execution.six12 && pos >= seq_prompt && end - pos == 12 {
+            72
         } else if N == 6 && execution.ffn36 && pos >= seq_prompt && (2..=6).contains(&(end - pos)) {
             N * (end - pos)
         } else if pos >= seq_prompt && execution.draft36 && N == 1 && end - pos == 36 {
@@ -3845,7 +3873,32 @@ impl Model {
                         } else {
                             None
                         };
-                        if let Some(tokens) = long {
+                        let extended = if execution.six12
+                            && N == 6
+                            && remaining >= 12
+                            && pos >= cooldown
+                            && !learned_batch
+                            && execution.grouped
+                            && execution.tiled_head
+                            && execution.verify36 != Verification::Separate
+                        {
+                            (0..N)
+                                .map(|i| {
+                                    let plan = examples[i].as_ref().or(plans[i].as_ref())?;
+                                    extend_six(plan, &seq[i][ids[i].len()..], guesses[i])
+                                })
+                                .collect::<Option<Vec<_>>>()
+                        } else {
+                            None
+                        };
+                        if let Some(rows) = extended {
+                            budgets.fill(12);
+                            extra_drafted += 6 * N;
+                            long_attempts += N;
+                            for (row, tokens) in seq.iter_mut().zip(rows) {
+                                row.extend(tokens);
+                            }
+                        } else if let Some(tokens) = long {
                             width = tokens.len() + 1;
                             budget = remaining.min(width);
                             if budget < width {
@@ -3877,6 +3930,8 @@ impl Model {
                                 state.draft_width = if width == 6 { 0 } else { width };
                             }
                             for c in gdn.iter_mut().flatten() {
+                                // Lazy recovery retains only five steps.
+                                c.lazy_recovery = execution.lazy_recovery && width <= 6;
                                 c.recording = true;
                             }
                             for c in qsa.iter_mut().flatten().filter(|c| !c.dense) {
@@ -4029,7 +4084,37 @@ impl Model {
             if let Some((old_ple, old_qsa)) = snapshot {
                 let reuse = execution.reuse;
                 let mut keep = [0; N];
-                let joint = if width > 6
+                let joint = if N == 6 && width == 12 {
+                    // Keep the established 36-way full-vocabulary kernel.
+                    // Each panel holds three complete lanes in temporal order.
+                    for base in [0, 3] {
+                        let mut packed = Vec::with_capacity(36 * 64);
+                        for i in base..base + 3 {
+                            for six in tile.chunks_exact(6) {
+                                let x: [Residual; 6] = std::array::from_fn(|t| six[t].0[i]);
+                                for b in &self.head.mix(&x) {
+                                    packed.extend(
+                                        b.input
+                                            .as_chunks::<32>()
+                                            .0
+                                            .iter()
+                                            .map(crate::shared::quant),
+                                    );
+                                }
+                            }
+                        }
+                        let tokens = self.verify_head::<36>(
+                            &packed,
+                            execution.verify36 == Verification::Stream,
+                        )?;
+                        for (j, &row) in tokens.as_chunks::<12>().0.iter().enumerate() {
+                            let (n, matched) = commit_limit(&mut seq[base + j], row, 12);
+                            keep[base + j] = n;
+                            accepted += matched;
+                        }
+                    }
+                    None
+                } else if width > 6
                     || (N == 6
                         && execution.verify36 != Verification::Separate
                         && execution.tiled_head)

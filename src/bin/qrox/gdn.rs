@@ -1020,6 +1020,30 @@ pub struct Cache {
 }
 
 #[cfg(feature = "runtime")]
+impl Cache {
+    fn record_column(&mut self, i: usize, bas: &[[f32; 6]; 64], qkvzs: &[[f32; 6]]) {
+        let t = self.recorded;
+        if self.lazy_recovery {
+            self.lane = i;
+            self.recorded += 1;
+            return;
+        }
+        if t.is_multiple_of(6) {
+            self.projected.push(([[0.; 6]; 64], vec![[0.; 6]; 8192]));
+        }
+        let (b, q) = &mut self.projected[t / 6];
+        let t = t % 6;
+        for (dst, src) in b.iter_mut().zip(bas) {
+            dst[t] = src[i];
+        }
+        for (dst, src) in q.iter_mut().zip(qkvzs) {
+            dst[t] = src[i];
+        }
+        self.recorded += 1;
+    }
+}
+
+#[cfg(feature = "runtime")]
 pub(super) fn checkpoint<const N: usize>(
     current: &mut [[Cache; N]],
     saved: &mut Vec<[Cache; N]>,
@@ -1567,23 +1591,7 @@ impl Layer {
             // Six independent sequences arrive column-wise, one time step
             // per call. Save the same layout as a single temporal tile.
             if !sequential && cache.recording {
-                let t = cache.recorded;
-                if cache.lazy_recovery {
-                    cache.lane = i;
-                    cache.recorded += 1;
-                    return;
-                }
-                if t == 0 {
-                    cache.projected.push(([[0.; 6]; 64], vec![[0.; 6]; 8192]));
-                }
-                let (b, q) = &mut cache.projected[0];
-                for (dst, src) in b.iter_mut().zip(&bas) {
-                    dst[t] = src[i];
-                }
-                for (dst, src) in q.iter_mut().zip(&qkvzs) {
-                    dst[t] = src[i];
-                }
-                cache.recorded += 1;
+                cache.record_column(i, &bas, &qkvzs);
             }
         };
         #[cfg(feature = "runtime")]
@@ -3387,6 +3395,47 @@ fn short_batched_recovery_matches_serial() {
                 assert!(live.state.0 == expected.state.0);
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn twelve_column_recovery_matches_serial_at_every_rejection() {
+    let layer = synthetic_layer();
+    let mut draft = Cache::default();
+    let mut reference = Cache::default();
+    let mut expected = Vec::new();
+    let lane = 4;
+    for t in 0..12 {
+        let values = sample(t);
+        let scatter = |v| {
+            let mut a = [f32::NAN; 6];
+            a[lane] = v;
+            a
+        };
+        let bas = std::array::from_fn(|i| scatter(values[i]));
+        let qkv: Vec<_> = values
+            .iter()
+            .copied()
+            .cycle()
+            .take(12288)
+            .map(scatter)
+            .collect();
+        draft.record_column(lane, &bas, &qkv);
+        let serial = qkv.iter().map(|row| [row[lane]; 6]).collect::<Vec<_>>();
+        layer.recover_reference(&mut reference, &bas.map(|row| [row[lane]; 6]), &serial, 1);
+        expected.push(reference.clone());
+    }
+    assert_eq!(draft.projected.len(), 2);
+    for (i, want) in expected.iter().enumerate().take(11) {
+        let mut live = draft.clone();
+        layer.commit(&mut live, &mut Cache::default(), i + 1);
+        assert!(
+            live.state.0 == want.state.0 && live.history.past == want.history.past,
+            "keep={}",
+            i + 1
+        );
+        assert!(live.projected.is_empty() && live.recorded == 0);
     }
 }
 
