@@ -428,10 +428,16 @@ fn column_bias(sums: &[[i16; 16]; 4], m: &[u8; 8]) -> [i32; 8] {
     unsafe {
         use core::arch::x86_64::*;
         let mut acc = _mm256_setzero_si256();
+        let mins = _mm_cvtepu8_epi16(_mm_loadl_epi64(m.as_ptr().cast()));
+        let lanes = _mm256_broadcastsi128_si256(mins);
         for j in 0..4 {
-            let pair = m[2 * j] as i32 | ((m[2 * j + 1] as i32) << 16);
             let x = _mm256_loadu_si256(sums[j].as_ptr().cast());
-            let y = _mm256_set1_epi32(pair);
+            let y = match j {
+                0 => _mm256_shuffle_epi32::<0x00>(lanes),
+                1 => _mm256_shuffle_epi32::<0x55>(lanes),
+                2 => _mm256_shuffle_epi32::<0xaa>(lanes),
+                _ => _mm256_shuffle_epi32::<0xff>(lanes),
+            };
             #[cfg(all(target_feature = "avx512vl", target_feature = "avx512vnni"))]
             {
                 acc = _mm256_dpwssd_epi32(acc, x, y);
