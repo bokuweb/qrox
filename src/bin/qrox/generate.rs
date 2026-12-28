@@ -504,7 +504,16 @@ pub fn run(
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
-    let direct = flags("QROX_LOOKUP_DIRECT", "0")?;
+    // Only six-position verification can write the first recurrent update
+    // directly into the spare buffer. Longer drafts still take a snapshot.
+    let direct = flags(
+        "QROX_LOOKUP_DIRECT",
+        if NATIVE_VNNI || (apple_dot && !six) {
+            "1"
+        } else {
+            "0"
+        },
+    )?;
     let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
     let columns = flags("QROX_COLUMNS", "0")?;
     let examples = flags("QROX_EXAMPLE", "0")?;

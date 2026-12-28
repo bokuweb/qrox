@@ -1716,11 +1716,19 @@ fn fused_convolution_and_packing_match_each_step() {
                 projected.iter().map(|r| r[t]).collect(),
             );
             let mut y = serial.state.step::<true>(&inp);
-            let mut recovered = fused.clone();
-            recovered.projected.push((bas, projected.clone()));
-            layer.commit(&mut recovered, &mut before.clone(), t + 1);
-            assert_eq!(serial.history.past, recovered.history.past);
-            assert_eq!(serial.state.0, recovered.state.0);
+            for direct in [false, true] {
+                let mut recovered = fused.clone();
+                recovered.projected.push((bas, projected.clone()));
+                let mut saved = before.clone();
+                if direct {
+                    recovered.previous = std::mem::take(&mut saved.state.0);
+                }
+                layer.commit(&mut recovered, &mut saved, t + 1);
+                assert!(recovered.previous.is_empty());
+                assert_eq!(saved.state.0.len(), before.state.0.len());
+                assert_eq!(serial.history.past, recovered.history.past);
+                assert_eq!(serial.state.0, recovered.state.0);
+            }
             layer.gate(&inp, &mut y);
             for (a, b) in blocks.iter().zip(y.as_chunks::<32>().0.iter().map(quant)) {
                 assert_eq!(a.scale, b.scale);
