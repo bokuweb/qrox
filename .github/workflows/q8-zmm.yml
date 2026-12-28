@@ -1,5 +1,11 @@
 name: Rust six-column Q8 VNNI
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      head_only:
+        type: boolean
+        default: false
+        description: Compare vocabulary layouts only
 permissions:
   contents: read
 jobs:
@@ -15,6 +21,10 @@ jobs:
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then
             echo "No native VNNI, skipping timings"
+            exit 0
+          fi
+          if [ "${{ inputs.head_only }}" = "true" ]; then
+            RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- panel_head --include-ignored --nocapture --test-threads=1
             exit 0
           fi
           rustc --edition 2021 -C target-cpu=native -O --test src/lib.rs -o /tmp/check

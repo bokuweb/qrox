@@ -189,7 +189,7 @@ struct Model {
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    head16: Option<Vec<qrox::q8::Head16>>,
+    head16: Option<(Vec<qrox::q8::Head16>, bool)>,
 }
 const Q6_OPTIONS: [&str; 7] = [
     "QROX_Q6_FOLD",
@@ -369,6 +369,10 @@ pub fn run(
         .collect::<io::Result<Vec<_>>>()?;
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
     let stripes = flags("QROX_HEAD16", "0")?;
+    let head_panels = flags("QROX_HEAD_PANEL6", "0")?;
+    if !NATIVE_VNNI && head_panels.contains(&true) {
+        return Err(invalid());
+    }
     let streams = flags("QROX_MIX_STREAMS", "0")?;
     let hc_stripes = flags("QROX_HC16", "0")?;
     if hc_stripes.contains(&true) && (!NATIVE_VNNI || six) {
@@ -624,6 +628,14 @@ pub fn run(
     ))]
     let mut cached_head = None;
     let mut reference = None;
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    let rounds = threads.len();
     for (round, t) in threads.into_iter().enumerate() {
         #[cfg(unix)]
         if std::env::var_os("QROX_RANDOM_MAP").is_some() {
@@ -973,7 +985,8 @@ pub fn run(
         println!("ple_parallel={}", execution.parallel_ple);
         println!("mix_parallel={}", execution.parallel_mix);
         let serial = six && serial_six[round % serial_six.len()];
-        let stripe = stripes[round % stripes.len()];
+        let head_panel = head_panels[round % head_panels.len()];
+        let stripe = head_panel || stripes[round % stripes.len()];
         if stripe && !execution.tiled_head {
             return Err(invalid());
         }
@@ -983,7 +996,7 @@ pub fn run(
         if six && !panel6 && (gdn16 || out16) {
             return Err(invalid());
         }
-        println!("head16={stripe} gdn16={gdn16} gdn_out16={out16} gdn_panel6={panel6}");
+        println!("head16={stripe} head_panel6={head_panel} gdn16={gdn16} gdn_out16={out16} gdn_panel6={panel6}");
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -1028,7 +1041,10 @@ pub fn run(
                 );
             }
             if stripe && model.head16.is_none() {
-                model.head16 = Some(cached_head.take().unwrap_or_else(|| {
+                if model.out.width != 2048 || model.out.blocks.len() != 248320 * 64 {
+                    return Err(invalid());
+                }
+                let weights = cached_head.take().unwrap_or_else(|| {
                     use rayon::prelude::*;
                     let start = Instant::now();
                     let panels = pool.install(|| {
@@ -1045,9 +1061,21 @@ pub fn run(
                         std::mem::size_of_val(panels.as_slice())
                     );
                     panels
-                }));
-            } else if !stripe && model.head16.is_some() {
-                cached_head = model.head16.take();
+                });
+                model.head16 = Some((weights, head_panel));
+            } else if !stripe {
+                cached_head = model.head16.take().map(|(weights, _)| weights);
+            } else if let Some((_, enabled)) = &mut model.head16 {
+                *enabled = head_panel;
+            }
+            // Later benchmark rounds may tune on the original weights.
+            // DFlash also needs them for its shortlist.
+            if head_panel && round + 1 == rounds && !learned {
+                let raw = std::mem::take(&mut model.out.blocks);
+                println!(
+                    "head_released_bytes={}",
+                    std::mem::size_of_val(raw.as_slice())
+                );
             }
         }
         let started = Instant::now();
@@ -2532,6 +2560,24 @@ impl Model {
         Ok(tile)
     }
 
+    fn verify_head<const N: usize>(
+        &self,
+        x: &[qrox::q8::Block],
+        stream: bool,
+    ) -> io::Result<[u64; N]> {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if let Some((panels, true)) = &self.head16 {
+            return crate::parallel::vnni::panel_head::<N>(panels, x);
+        }
+        crate::parallel::verify_grouped::<N>(&self.out.blocks, x, stream)
+    }
+
     fn greedy<const N: usize>(&self, x: &[Residual; N], tiled: bool) -> io::Result<[u64; N]> {
         let mixed = self.head.mix(x);
         if tiled {
@@ -2546,9 +2592,12 @@ impl Model {
                 target_feature = "f16c",
                 target_feature = "fma"
             ))]
-            if N == 1 {
-                if let Some(panels) = &self.head16 {
+            if let Some((panels, multi)) = &self.head16 {
+                if N == 1 {
                     return Ok([crate::parallel::vnni::head16(panels, &packed)?; N]);
+                }
+                if *multi {
+                    return crate::parallel::vnni::panel_head::<N>(panels, &packed);
                 }
             }
             return crate::parallel::greedy(&self.out.blocks, &packed);
@@ -3015,13 +3064,12 @@ impl Model {
                             );
                         }
                     }
-                    let w = &self.out.blocks;
                     // The corrected input costs more to prepare. On EPYC
                     // we measured a clear gain from 24 positions.
                     let stream = execution.verify36 == Verification::Stream && width * N >= 24;
                     macro_rules! verify {
                         ($n:literal) => {{
-                            let ids = crate::parallel::verify_grouped::<$n>(w, &packed, stream)?;
+                            let ids = self.verify_head::<$n>(&packed, stream)?;
                             let (n, matched) = commit_limit(&mut seq[0], ids, budget);
                             keep[0] = n;
                             accepted += matched;
@@ -3037,17 +3085,15 @@ impl Model {
                         4 | 5 => {
                             let mut out = [0; 36];
                             if width == 4 {
-                                out[..24].copy_from_slice(&crate::parallel::verify_grouped::<24>(
-                                    w, &packed, stream,
-                                )?);
+                                out[..24]
+                                    .copy_from_slice(&self.verify_head::<24>(&packed, stream)?);
                             } else {
-                                out[..30].copy_from_slice(&crate::parallel::verify_grouped::<30>(
-                                    w, &packed, stream,
-                                )?);
+                                out[..30]
+                                    .copy_from_slice(&self.verify_head::<30>(&packed, stream)?);
                             }
                             Some(out)
                         }
-                        6 => Some(crate::parallel::verify36(w, &packed, stream)?),
+                        6 => Some(self.verify_head::<36>(&packed, stream)?),
                         _ => unreachable!(),
                     }
                 } else if width < 6 {

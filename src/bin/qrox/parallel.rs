@@ -100,6 +100,157 @@ pub mod vnni {
         Ok(id)
     }
 
+    // Each 34 KiB panel is read for all groups before advancing to the
+    // next 16 vocabulary rows. Columns keep their original order.
+    pub fn panel_head<const N: usize>(w: &[q8::Head16], x: &[Block]) -> std::io::Result<[u64; N]> {
+        if !matches!(N, 6 | 12 | 18 | 24 | 30 | 36) || x.len() != 64 * N {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let groups: Vec<[[q8::Single; 6]; 64]> = x
+            .chunks_exact(6 * 64)
+            .map(|chunk| {
+                std::array::from_fn(|i| {
+                    std::array::from_fn(|j| q8::Single::pack(&chunk[j * 64 + i]))
+                })
+            })
+            .collect();
+        reduce_scores::<N, 64>(w.len() * 16, |start, rows| {
+            for (p, dst) in w[start / 16..].iter().zip(rows.chunks_exact_mut(16)) {
+                let mut scores = [[0.; 6]; 16];
+                for (g, cols) in groups.iter().enumerate() {
+                    p.score6::<2>(cols, &mut scores);
+                    for (y, v) in dst.iter_mut().zip(&scores) {
+                        y[6 * g..6 * g + 6].copy_from_slice(v);
+                    }
+                }
+            }
+            true
+        })
+    }
+
+    #[test]
+    fn panel_head_matches_raw() {
+        let mut seed = 93u32;
+        let mut make = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let mut blocks = (0..80 * 64)
+            .map(|_| Block {
+                scale: [make(), 0x26],
+                values: std::array::from_fn(|_| make() as i8),
+            })
+            .collect::<Vec<_>>();
+        for ties in [false, true] {
+            if ties {
+                for b in &mut blocks {
+                    b.values.fill(0);
+                }
+            }
+            let panels = blocks
+                .chunks_exact(16 * 64)
+                .map(q8::Head16::pack)
+                .collect::<Vec<_>>();
+            let x = &blocks[33..][..36 * 64];
+            let expected = x
+                .chunks_exact(6 * 64)
+                .flat_map(|input| greedy::<6>(&blocks, input).unwrap())
+                .collect::<Vec<_>>();
+            if ties {
+                assert_eq!(expected, [0; 36]);
+            }
+            macro_rules! check {
+                ($n:literal) => {
+                    assert_eq!(
+                        panel_head::<$n>(&panels, &x[..$n * 64]).unwrap(),
+                        expected[..$n]
+                    );
+                };
+            }
+            check!(6);
+            check!(12);
+            check!(18);
+            check!(24);
+            check!(30);
+            check!(36);
+            assert!(panel_head::<6>(&panels, &x[..383]).is_err());
+            assert!(panel_head::<6>(&[], &x[..384]).is_err());
+            assert!(panel_head::<5>(&panels, &x[..320]).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic 248320-row output layer"]
+    fn profile_panel_head() {
+        fn measure<const N: usize>(w: &[Block], panels: &[q8::Head16]) {
+            let mut samples = [[0u128; 10]; 2];
+            for rep in 0..12 {
+                let x = &w[rep * 27 + 11..][..N * 64];
+                let mut ids = [[0u64; N]; 2];
+                for j in 0..2 {
+                    let mode = (rep + j) % 2;
+                    let start = Instant::now();
+                    ids[mode] = if mode == 1 {
+                        panel_head::<N>(panels, x).unwrap()
+                    } else if N == 6 {
+                        greedy::<N>(w, x).unwrap()
+                    } else {
+                        verify_grouped::<N>(w, x, N >= 24).unwrap()
+                    };
+                    if rep >= 2 {
+                        samples[mode][rep - 2] = start.elapsed().as_micros();
+                    }
+                }
+                assert_eq!(ids[0], ids[1]);
+            }
+            let med = samples.map(|mut s| {
+                s.sort_unstable();
+                (s[4] + s[5]) / 2
+            });
+            println!(
+                "panel_head N={N} raw/panel us={med:?} ratio={:.3} samples={samples:?}",
+                med[0] as f64 / med[1] as f64
+            );
+        }
+        let mut seed = 93u32;
+        let mut make = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let w = (0..248320 * 64)
+            .map(|_| Block {
+                scale: [make(), 0x26],
+                values: std::array::from_fn(|_| make() as i8),
+            })
+            .collect::<Vec<_>>();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(std::thread::available_parallelism().unwrap().get().min(32))
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let zmm = prefer_zmm(&w);
+            ZMM.set(zmm);
+            let picks = tune_large(&w, zmm, true);
+            LARGE.set(picks);
+            PACK_MIN_ROWS.set(0);
+            let start = Instant::now();
+            let panels = w
+                .par_chunks_exact(16 * 64)
+                .map(q8::Head16::pack)
+                .collect::<Vec<_>>();
+            println!(
+                "panel_head threads={} zmm={zmm} pack_ms={} bytes={}",
+                rayon::current_num_threads(),
+                start.elapsed().as_millis(),
+                std::mem::size_of_val(panels.as_slice())
+            );
+            measure::<6>(&w, &panels);
+            measure::<12>(&w, &panels);
+            measure::<24>(&w, &panels);
+            measure::<36>(&w, &panels);
+        });
+    }
+
     #[test]
     #[ignore = "synthetic full vocabulary with the decoder's tiled reduction"]
     fn profile_head16() {
@@ -940,6 +1091,7 @@ fn head_kernel() -> fn(&[Block], &[q8::packed::Six], &mut [[f32; 6]]) -> bool {
     kernel
 }
 
+#[cfg(test)]
 pub fn verify36(w: &[Block], x: &[Block], stream: bool) -> std::io::Result<[u64; 36]> {
     verify_grouped::<36>(w, x, stream)
 }
