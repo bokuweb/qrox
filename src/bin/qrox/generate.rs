@@ -2298,26 +2298,33 @@ fn prefill_preserves_residuals_across_cache_updates() {
                 "prefill residual mismatch at layer {layer}"
             );
         }
-        let mut tile: Vec<Position<1>> = samples()
-            .into_iter()
-            .flatten()
-            .cycle()
-            .take(35)
-            .map(|x| ([x], [[0.; 2048]]))
-            .collect();
-        let mut expected = tile.clone();
-        for (x, _) in &mut expected {
-            m.step(&mut serial, &mut x[0]);
+        // Cover a full 120-position tile followed by 30, six and five
+        // scalar positions, continuing the same GDN / attention cache.
+        for (columns, len) in [(30, 35), (120, 161)] {
+            let mut tile: Vec<Position<1>> = samples()
+                .into_iter()
+                .flatten()
+                .cycle()
+                .take(len)
+                .map(|x| ([x], [[0.; 2048]]))
+                .collect();
+            let mut expected = tile.clone();
+            for (x, _) in &mut expected {
+                m.step(&mut serial, &mut x[0]);
+            }
+            tile_block(
+                &m,
+                std::array::from_mut(&mut batched),
+                &mut tile,
+                &mut Default::default(),
+                Schedule::Grouped { parallel_mix: true },
+                columns,
+            );
+            assert!(
+                tile == expected,
+                "wide residual mismatch at layer {layer} width={columns}"
+            );
         }
-        tile_block(
-            &m,
-            std::array::from_mut(&mut batched),
-            &mut tile,
-            &mut Default::default(),
-            Schedule::Grouped { parallel_mix: true },
-            30,
-        );
-        assert!(tile == expected, "wide residual mismatch at layer {layer}");
         let mut a = [[0.; 2048]; 4];
         let mut b = a;
         m.step(&mut serial, &mut a);
