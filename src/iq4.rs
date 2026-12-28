@@ -739,6 +739,10 @@ fn lanes16_matches_individual_rows() {
         });
         let mut out = [[f32::NAN; 7]; 16];
         assert!(!matvec_lanes16(&w[1..], &x, &mut out));
+        assert!(!matvec_lanes16(w, &x[..0], &mut out[..0]));
+        assert!(!matvec_lanes16(w, &x[..10], &mut out[..9]));
+        assert!(!matvec_lanes16(w, &x[..9], &mut out[..10]));
+        assert!(out.as_flattened().iter().all(|v| v.is_nan()));
         assert_eq!(matvec_lanes16(w, &x, &mut out), crate::q6::HAS_LANES16);
         if crate::q6::HAS_LANES16 {
             for (a, b) in x.iter().zip(out) {

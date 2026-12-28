@@ -961,7 +961,8 @@ pub fn run(
             q45_lanes16[round % q45_lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
         let iq4_lanes =
             iq4_lanes16[round % iq4_lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
-        println!("q6_lanes16={lanes} q45_lanes16={q45_lanes} iq4_lanes16={iq4_lanes}");
+        let panel_min = panel_min[round % panel_min.len()];
+        println!("q6_lanes16={lanes} q45_lanes16={q45_lanes} iq4_lanes16={iq4_lanes} panel_min={panel_min}");
         let panels = panel_flags[round % panel_flags.len()] && !chunk_groups;
         let iq8 = iq4 && !chunk_groups && iq8_flags[round % iq8_flags.len()];
         let eight = expert8[round % expert8.len()] && !chunk_groups;
@@ -987,7 +988,7 @@ pub fn run(
         let simd = simd_quant[round % simd_quant.len()];
         println!("simd_quant={simd} q8_even={even}");
         pool.broadcast(|_| {
-            crate::moe::PANEL_MIN.set(panel_min[round % panel_min.len()]);
+            crate::moe::PANEL_MIN.set(panel_min);
             crate::moe::LANES16.set(lanes);
             crate::moe::Q45_FOLD.set(fold);
             crate::moe::Q45_BLOCKS4.set(usize::from(single45));
