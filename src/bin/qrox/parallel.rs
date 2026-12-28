@@ -657,9 +657,12 @@ fn insert_candidate(best: &mut Shortlist, score: f32, id: usize) {
     }
 }
 
+pub(super) const DRAFT_PAGE: usize = 32;
+
 fn shortlist<const N: usize>(
     w: &[Block],
     width: usize,
+    pages: Option<&[usize]>,
     project: impl Fn(&[Block], &mut [[f32; N]]) -> bool + Sync,
 ) -> std::io::Result<DraftScores> {
     const TILE: usize = 256;
@@ -670,13 +673,21 @@ fn shortlist<const N: usize>(
     } else {
         1
     };
-    let chunk = count.div_ceil(2 * workers).next_multiple_of(TILE);
-    let score = |(i, part): (usize, &[Block])| {
+    let span = if pages.is_some() { DRAFT_PAGE } else { TILE };
+    let tiles = pages.map_or(count.div_ceil(span), |p| p.len());
+    let chunk = if workers == 1 {
+        tiles
+    } else {
+        tiles.div_ceil(2 * workers)
+    };
+    let score = |i: usize| {
         let mut best = EMPTY;
         let mut buf = [[0.; N]; TILE];
-        let mut id = i * chunk;
-        for tile in part.chunks(TILE * width) {
-            let rows = &mut buf[..tile.len() / width];
+        for index in i * chunk..tiles.min((i + 1) * chunk) {
+            let mut id = pages.map_or(index, |p| p[index]) * span;
+            let end = count.min(id + span);
+            let tile = &w[id * width..end * width];
+            let rows = &mut buf[..end - id];
             if !project(tile, rows) {
                 return Err(std::io::ErrorKind::InvalidInput.into());
             }
@@ -690,10 +701,12 @@ fn shortlist<const N: usize>(
         Ok(best)
     };
     if workers == 1 {
-        return score((0, w));
+        return score(0);
     }
-    let parts: Vec<std::io::Result<_>> =
-        w.par_chunks(chunk * width).enumerate().map(score).collect();
+    let parts: Vec<std::io::Result<_>> = (0..tiles.div_ceil(chunk))
+        .into_par_iter()
+        .map(score)
+        .collect();
     let mut best = EMPTY;
     for part in parts {
         for (dst, src) in best.iter_mut().zip(part?) {
@@ -708,10 +721,22 @@ fn shortlist<const N: usize>(
 // The first DFlash position is the known anchor. Only the next five
 // positions contribute to ranking. Keep the tuned six-wide kernels when
 // weights are served by the packed path.
-pub(super) fn draft_top16(w: &[Block], x: &[Block]) -> std::io::Result<DraftScores> {
+pub(super) fn draft_top16(
+    w: &[Block],
+    x: &[Block],
+    pages: Option<&[usize]>,
+) -> std::io::Result<DraftScores> {
     let width = x.len() / 6;
     if width == 0 || x.len() != 6 * width || w.is_empty() || !w.len().is_multiple_of(width) {
         return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    if let Some(p) = pages {
+        if p.is_empty()
+            || p.windows(2).any(|a| a[0] >= a[1])
+            || p[p.len() - 1] >= (w.len() / width).div_ceil(DRAFT_PAGE)
+        {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
     }
     #[cfg(any(
         all(target_arch = "aarch64", target_feature = "dotprod"),
@@ -727,13 +752,15 @@ pub(super) fn draft_top16(w: &[Block], x: &[Block]) -> std::io::Result<DraftScor
         let (expand, chosen) = large_choice(width, w.len() / width);
         if EXPAND_Q8.get() || expand {
             let p: Vec<_> = q8::packed::expand(x).collect();
-            return shortlist(w, width, |tile, y| q8::packed::apply_expanded(tile, &p, y));
+            return shortlist(w, width, pages, |tile, y| {
+                q8::packed::apply_expanded(tile, &p, y)
+            });
         }
         let p: Vec<_> = q8::packed::pack(x).collect();
         let kernel = chosen.unwrap_or_else(|| six_kernel(width));
-        return shortlist(w, width, |tile, y| kernel(tile, &p, y));
+        return shortlist(w, width, pages, |tile, y| kernel(tile, &p, y));
     }
-    shortlist(w, width, |tile, y| q8::matvec5(tile, &x[width..], y))
+    shortlist(w, width, pages, |tile, y| q8::matvec5(tile, &x[width..], y))
 }
 
 /// Return only the winning vocabulary row per sequence. Each worker keeps

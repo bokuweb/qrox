@@ -102,12 +102,34 @@ struct Layer {
     up: Matrix,
     down: Matrix,
 }
+// Keep original vocabulary IDs for the successor codebook and the verifier.
+fn draft_pages(prefix: usize, history: &[u64]) -> Option<Vec<usize>> {
+    use crate::parallel::DRAFT_PAGE;
+    if prefix == V {
+        return None;
+    }
+    let mut seen = vec![false; V.div_ceil(DRAFT_PAGE)];
+    seen[..prefix.div_ceil(DRAFT_PAGE)].fill(true);
+    for &id in history {
+        if id < V as u64 {
+            seen[id as usize / DRAFT_PAGE] = true;
+        }
+    }
+    Some(
+        seen.iter()
+            .enumerate()
+            .filter_map(|(i, &on)| on.then_some(i))
+            .collect(),
+    )
+}
+
 pub(super) struct Weights {
     layers: Vec<Layer>,
     fc: Matrix,
     hn: Vec<f32>,
     norm: Vec<f32>,
     selector: Matrix,
+    vocab: usize,
     pred: Vec<u8>,
     succ: Vec<u8>,
 }
@@ -148,6 +170,14 @@ impl Weights {
             });
         }
         let w = Self {
+            vocab: match std::env::var_os("QROX_DFLASH_VOCAB") {
+                None => V,
+                Some(v) => v
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|n| (32..=V).contains(n))
+                    .ok_or_else(invalid)?,
+            },
             layers,
             fc: r.matrix("fc.weight", H, T)?,
             hn: r.vec("hidden_norm.weight", &[H])?,
@@ -522,10 +552,11 @@ impl State {
         w: &Weights,
         model: &Model,
         r: &mut BufReader<File>,
-        anchor: u64,
+        history: &[u64],
         pos: usize,
     ) -> io::Result<[u64; 5]> {
         let start = Instant::now();
+        let anchor = history[pos];
         self.context(w, pos);
         self.ctx += start.elapsed();
         let start = Instant::now();
@@ -546,7 +577,11 @@ impl State {
         if model.out.rows != V || model.out.width != H || anchor >= V as u64 {
             return Err(invalid());
         }
-        let choices = crate::parallel::draft_top16(&model.out.blocks, &packed_input(&x))?;
+        let choices = crate::parallel::draft_top16(
+            &model.out.blocks,
+            &packed_input(&x),
+            draft_pages(w.vocab, &history[..=pos]).as_deref(),
+        )?;
         let mut prev = anchor as usize;
         let mut ids = [0; 5];
         for i in 1..B {
@@ -633,11 +668,31 @@ mod tests {
         let check = || {
             assert_eq!(
                 old_shortlist(&m, &x),
-                crate::parallel::draft_top16(&m.blocks, &packed).unwrap()
-            )
+                crate::parallel::draft_top16(&m.blocks, &packed, None).unwrap()
+            );
+            let pages = draft_pages(33, &[2050, 65, 2050, 0]).unwrap();
+            assert_eq!(pages, [0, 1, 2, 64]);
+            let ids: Vec<_> = (0..96).chain(2048..2051).collect();
+            let subset = Matrix {
+                rows: ids.len(),
+                width: 32,
+                blocks: ids.iter().map(|&i| m.blocks[i]).collect(),
+            };
+            let mut want = old_shortlist(&subset, &x);
+            for (_, id) in want.iter_mut().flatten() {
+                *id = ids[*id];
+            }
+            assert_eq!(
+                want,
+                crate::parallel::draft_top16(&m.blocks, &packed, Some(&pages)).unwrap()
+            );
+            for bad in [&[][..], &[1, 1], &[3, 1], &[65]] {
+                assert!(crate::parallel::draft_top16(&m.blocks, &packed, Some(bad)).is_err());
+            }
+            assert!(draft_pages(V, &[]).is_none());
         };
         check();
-        assert!(crate::parallel::draft_top16(&m.blocks, &packed[..5]).is_err());
+        assert!(crate::parallel::draft_top16(&m.blocks, &packed[..5], None).is_err());
         rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .build()
@@ -647,6 +702,53 @@ mod tests {
                 crate::parallel::PACK_MIN_ROWS.set(0);
                 check();
             });
+    }
+    #[test]
+    #[ignore = "needs Qwen4 first shard"]
+    fn profile_dflash_pages() {
+        let mut r =
+            BufReader::new(File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        let (_, out) = load_head(&idx, &mut r).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let history: Vec<u64> = include_str!("../../../profiles/m1-qwen4/variable.ids")
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        pool.install(|| {
+            let mut times = [vec![], vec![]];
+            let mut rows = 0;
+            for i in 0..28 {
+                let mode = [0, 1, 1, 0][i % 4];
+                let x: Vec<f32> = (0..B * H)
+                    .map(|j| (((j * 17 + i / 4 * 31) % 131) as f32 - 65.) / 47.)
+                    .collect();
+                let start = Instant::now();
+                let pages = draft_pages([V, 8192][mode], &history);
+                let got =
+                    crate::parallel::draft_top16(&out.blocks, &packed_input(&x), pages.as_deref())
+                        .unwrap();
+                if i >= 4 {
+                    times[mode].push(start.elapsed().as_secs_f64() * 1e3);
+                }
+                if let Some(p) = pages {
+                    rows = p.len() * crate::parallel::DRAFT_PAGE;
+                    assert!(got
+                        .iter()
+                        .flatten()
+                        .all(|(_, id)| p.contains(&(id / crate::parallel::DRAFT_PAGE))));
+                }
+                std::hint::black_box(got);
+            }
+            let [a, b] = times.map(|mut t| {
+                t.sort_by(f64::total_cmp);
+                (t[5] + t[6]) / 2.
+            });
+            println!("rows={rows} full_ms={a:.3} pages_ms={b:.3}");
+        });
     }
     #[test]
     #[ignore = "needs Qwen4 first shard"]
@@ -675,7 +777,7 @@ mod tests {
                 let got = if mode == 0 {
                     old_shortlist(&out, &x)
                 } else {
-                    crate::parallel::draft_top16(&out.blocks, &packed_input(&x)).unwrap()
+                    crate::parallel::draft_top16(&out.blocks, &packed_input(&x), None).unwrap()
                 };
                 times[mode].push(start.elapsed().as_secs_f64() * 1e3);
                 assert_eq!(got, *reference.get_or_insert(got));

@@ -71,6 +71,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 [DFlash2 の CPU 先読みと実測](profiles/m1-qwen4/dflash.md) は `QROX_DFLASH=/path/to/model.safetensors` で単独生成時に有効になる。指定した Qwen4 用補助モデルの重みを Rust で読み込み、5候補を本体で検証する。候補の採用が低迷すると休止する。既定のモデル構成に追加ダウンロードは不要。
 
+先読み時だけ候補を絞るには `QROX_DFLASH_VOCAB=8192` を追加する。先頭8192行と履歴のトークンを含む範囲を使い、本体の検証では全語彙を使う。[候補選択の測定条件と制約](profiles/m1-qwen4/dflash.md#履歴を使った候補語彙の絞り込み) を参照。
+
 [LocalMaxxer の速度比較](https://github.com/LocalMaxxer/LocalMaxxer/blob/9e79fe7884d0c8d0e74fcb51e85db691d7022f88/engine/src/runtime.rs#L2043-L2062) を参考に、先読み有効時に `QROX_DRAFT_RATE=1` を追加すると、単独生成で32トークン以上を要求した場合に限り先読みを実測で制御する。最初の生成トークンに続く3回は通常生成し、以後も通常生成の所要時間を移動平均で更新する。検証3回ごとにキャッシュ復旧を含む確定トークンあたりの時間が通常生成を上回れば12〜96トークン休止する。休止回数は `draft_rate_pauses`。既定は無効。速度比較だけを有効にしても補助モデルは読み込まない。この速度比較機能の実モデルでの効果は未確認。
 
 [単独生成の35トークン先読み](profiles/m1-qwen4/rust-draft36.md) は `QROX_DRAFT36=1` で試せる。注文表の検証回数は半減したが、測定順で速度の優劣が逆転したため既定は無効。

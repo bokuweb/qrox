@@ -2501,7 +2501,7 @@ impl Model {
                         {
                             learned_batch = true;
                             predictions =
-                                Some(vec![state.propose(weights, self, r, seq[0][pos], pos)?]);
+                                Some(vec![state.propose(weights, self, r, &seq[0], pos)?]);
                         }
                     }
                     if let Some(guesses) = predictions {
