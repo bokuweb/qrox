@@ -1,0 +1,44 @@
+namespace qrox_gdn
+
+@inline
+priv fn dot_pair(w: [u8], x: [u8], z: [u8], p: u64, k: u64, g: u64) -> [i32; 2] {
+    let weights = unpack(w, p, g)
+    let scale = w[p+192+g].to_i8().to_i32()
+    let offset = k*256 + g*16
+    let dx = std.simd.i8x16.sdot(std.simd.i32x4.splat(0), weights, std.simd.i8x16.load(x, offset))
+    let dz = std.simd.i8x16.sdot(std.simd.i32x4.splat(0), weights, std.simd.i8x16.load(z, offset))
+    [std.simd.i32x4.reduce_add(dx) * scale, std.simd.i32x4.reduce_add(dz) * scale]
+}
+
+// Two inputs routed to the same Q6_K down projection, scale 0.002
+// on each activation block as in the independent Rust fixture.
+priv fn project_pair(w: [u8], x: [u8], z: [u8], mut y: [f32], mut other: [f32]) {
+    for r in 0..2048 {
+        let first: f32 = 0.0
+        let second: f32 = 0.0
+        for k in 0..2 {
+            let p = (r*2+k)*210
+            let a: i32 = 0
+            let b: i32 = 0
+            for h in 0..2 {
+                let base = h * 8
+                let d0 = dot_pair(w, x, z, p, k, base + 0)
+                let d1 = dot_pair(w, x, z, p, k, base + 1)
+                let d2 = dot_pair(w, x, z, p, k, base + 2)
+                let d3 = dot_pair(w, x, z, p, k, base + 3)
+                let d4 = dot_pair(w, x, z, p, k, base + 4)
+                let d5 = dot_pair(w, x, z, p, k, base + 5)
+                let d6 = dot_pair(w, x, z, p, k, base + 6)
+                let d7 = dot_pair(w, x, z, p, k, base + 7)
+                a = a + d0[0] + d1[0] + d2[0] + d3[0] + d4[0] + d5[0] + d6[0] + d7[0]
+                b = b + d0[1] + d1[1] + d2[1] + d3[1] + d4[1] + d5[1] + d6[1] + d7[1]
+            }
+            let bits = w[p+208].to_u16() | (w[p+209].to_u16() << 8)
+            let d = std.f16.from_bits(bits).to_f32() * 0.002
+            first = first + a.to_f32() * d
+            second = second + b.to_f32() * d
+        }
+        y[r] = first
+        other[r] = second
+    }
+}
