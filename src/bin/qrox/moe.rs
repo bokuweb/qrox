@@ -1812,3 +1812,141 @@ fn check_compact(w: Vec<f32>) {
     let Router::Full(full) = r else { panic!() };
     assert!(full.iter().zip(w).all(|(a, b)| a.to_bits() == b.to_bits()));
 }
+
+#[cfg(all(test, feature = "runtime"))]
+fn profile_full_layer(mut layer: Layer, source: &str) {
+    use std::time::Instant;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    // Correlate positions to allow some reuse, but rotate inputs between
+    // rounds. Each configuration sees identical data for a given round.
+    let samples: Vec<_> = (0..8)
+        .map(|i| {
+            let base = crate::gdn::sample(300 + i);
+            let mut rows: Vec<_> = (0..30).map(|j| crate::gdn::sample(30 * i + j)).collect();
+            for row in &mut rows {
+                for (a, b) in row.iter_mut().zip(base) {
+                    *a = 0.6 * *a + 0.8 * b;
+                }
+            }
+            rows
+        })
+        .collect();
+    let kinds = layer.experts[0].each_ref().map(|m| m.0);
+    for n in [1, 6, 30] {
+        let mut times: [Vec<u128>; 5] = Default::default();
+        let mut distinct = 0;
+        for round in 0..15 {
+            let rows = &samples[round % 8];
+            let mut expected = None;
+            for shift in 0..5 {
+                let mode = (round + shift) % 5;
+                layer.parallel_router = matches!(mode, 1 | 4);
+                assert_eq!(
+                    layer.compact_router(matches!(mode, 2 | 3)),
+                    matches!(mode, 2 | 3)
+                );
+                layer.spread_groups = mode >= 3;
+                pool.broadcast(|_| {
+                    SHARE_Q45.set(mode >= 3);
+                    SHARE_IQ4.set(mode >= 3)
+                });
+                let x: [_; 30] = std::array::from_fn(|i| &rows[i]);
+                let start = Instant::now();
+                let out = pool.install(|| match n {
+                    1 => vec![layer.step(x[0])],
+                    6 => layer.grouped(x[..6].try_into().unwrap()),
+                    30 => layer.grouped_many::<30, 240>(x),
+                    _ => unreachable!(),
+                });
+                let elapsed = start.elapsed().as_micros();
+                if round >= 5 {
+                    times[mode].push(elapsed);
+                }
+                let bits: Vec<_> = out
+                    .as_flattened()
+                    .iter()
+                    .map(|v| {
+                        assert!(v.is_finite());
+                        v.to_bits()
+                    })
+                    .collect();
+                assert_eq!(bits.len(), n * 2048);
+                if let Some(ref reference) = expected {
+                    assert!(
+                        &bits == reference,
+                        "{source} n={n} mode={mode} round={round}"
+                    );
+                } else {
+                    expected = Some(bits);
+                }
+            }
+            if round >= 5 {
+                let mut used = [false; 256];
+                for v in &rows[..n] {
+                    for (id, _) in pool.install(|| layer.router.one(v)) {
+                        used[id] = true;
+                    }
+                }
+                distinct += used.iter().filter(|v| **v).count();
+            }
+        }
+        let us = times.map(|mut t| {
+            t.sort_unstable();
+            (t[4] + t[5]) / 2
+        });
+        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined={us:?}",distinct as f32/10.);
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "one full FFN with synthetic weights and inputs"]
+fn profile_full_ffn() {
+    for (kind, size) in [(23, 136), (12, 144), (14, 210)] {
+        let router = (0..256)
+            .flat_map(|i| {
+                crate::gdn::sample(500 + i).map(|v| expand(((v * 0.01).to_bits() >> 16) as u16))
+            })
+            .collect();
+        let layer = Layer {
+            parallel_router: false,
+            tiled_router: false,
+            split_experts: false,
+            wide_q45: false,
+            chunk_groups: false,
+            spread_groups: false,
+            #[cfg(unix)]
+            prefetch: false,
+            router: Router::Full(router),
+            shared: super::shared::synthetic_shared(),
+            experts: (0..256)
+                .map(|i| {
+                    fixture(
+                        kind,
+                        size,
+                        if kind == 23 { (13, 176) } else { (14, 210) },
+                        i + 7,
+                    )
+                    .1
+                })
+                .collect(),
+        };
+        profile_full_layer(layer, "synthetic");
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "real layer weights, requires QROX_FIRST_SHARD"]
+fn profile_real_ffn() {
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    let layer = Layer::load(&mut r, &idx, 0).unwrap();
+    profile_full_layer(layer, "gguf0");
+}

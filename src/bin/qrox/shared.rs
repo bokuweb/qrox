@@ -246,8 +246,7 @@ fn half_scales() {
 }
 
 #[cfg(all(test, feature = "runtime"))]
-#[test]
-fn batched_shared_expert_matches_six_independent_projections() {
+pub(super) fn synthetic_shared() -> Shared {
     let weights = |seed: usize| {
         (0..512 * 64)
             .map(|i| Block {
@@ -256,12 +255,17 @@ fn batched_shared_expert_matches_six_independent_projections() {
             })
             .collect()
     };
-    let shared = Shared {
+    Shared {
         gate: weights(1),
         up: weights(11),
         down: weights(5),
         router: (0..2048).map(|i| (i % 7) as f32 * 0.005).collect(),
-    };
+    }
+}
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn batched_shared_expert_matches_six_independent_projections() {
+    let shared = synthetic_shared();
     let xs: [_; 6] = std::array::from_fn(super::gdn::sample);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
