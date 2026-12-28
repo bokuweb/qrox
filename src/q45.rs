@@ -659,7 +659,7 @@ pub fn matvec_lanes16<const N: usize, const K: usize, const R: usize>(
 ) -> bool {
     if !crate::q6::HAS_LANES16
         || !matches!(K, 2 | 8)
-        || !matches!(N, 144 | 176)
+        || !matches!(N, 136 | 144 | 176)
         || R.checked_mul(K * N) != Some(w.len())
     {
         return false;
@@ -696,6 +696,13 @@ pub fn matvec_lanes16<const N: usize, const K: usize, const R: usize>(
             for (r, row) in w.chunks_exact(K * N).enumerate() {
                 let mut acc = _mm512_setzero_ps();
                 for (b, p) in row.as_chunks::<N>().0.iter().zip(&panels) {
+                    if N == 136 {
+                        let dots =
+                            crate::iq4::dot16(b.first_chunk::<136>().unwrap(), &p.q, &p.bias);
+                        let d = _mm512_mul_ps(_mm512_set1_ps(half([b[0], b[1]])), p.d);
+                        acc = _mm512_add_ps(acc, _mm512_mul_ps(d, _mm512_cvtepi32_ps(dots)));
+                        continue;
+                    }
                     let mut sum = _mm512_setzero_si512();
 
                     let mut bias = _mm512_setzero_si512();

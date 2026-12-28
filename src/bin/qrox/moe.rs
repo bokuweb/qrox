@@ -385,6 +385,7 @@ thread_local! {
     pub(super) static Q45_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static IQ4_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_EIGHT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_Q45: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -518,13 +519,15 @@ impl Matrix {
             };
         if q6::HAS_LANES16
             && x.len() >= 16
-            && matches!(self.0, 12 | 13)
             && matches!(K, 2 | 8)
-            && Q45_LANES16.get()
+            && ((matches!(self.0, 12 | 13) && Q45_LANES16.get())
+                || (self.0 == 23 && IQ4_LANES16.get()))
         {
             while let Some(src) = x[offset..].first_chunk::<16>() {
                 let dst = out[offset..].first_chunk_mut::<16>().unwrap();
-                assert!(if self.0 == 12 {
+                assert!(if self.0 == 23 {
+                    q45::matvec_lanes16::<136, K, R>(weights, src, dst)
+                } else if self.0 == 12 {
                     q45::matvec_lanes16::<144, K, R>(weights, src, dst)
                 } else {
                     q45::matvec_lanes16::<176, K, R>(weights, src, dst)
@@ -1648,6 +1651,7 @@ fn grouped_projections_match_individual_experts() {
                     let columns = Q45_COLUMNS.replace(columns_enabled);
                     let q45 = Q45_LANES16.replace(enabled);
                     let panels = ROW_CACHE.replace(matches!(n, 7 | 13 | 17 | 36));
+                    let iq16 = IQ4_LANES16.replace(enabled);
                     let iq8 = IQ4_EIGHT.replace(enabled);
                     let eight = EXPERT8.replace(enabled);
                     let old = SHARE_Q45.replace(true);
@@ -1662,6 +1666,7 @@ fn grouped_projections_match_individual_experts() {
                     ROW_CACHE.set(panels);
                     EXPERT8.set(eight);
                     IQ4_EIGHT.set(iq8);
+                    IQ4_LANES16.set(iq16);
                     SHARE_Q45.set(old);
                     SHARE_IQ4.set(iq);
                     assert!(
@@ -2456,8 +2461,10 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
         SHARE_IQ4.set(true);
     });
     let iq8 = std::env::var_os("QROX_PROFILE_IQ8").is_some();
-    let panels = !iq8 && std::env::var_os("QROX_PROFILE_PANELS").is_some();
-    let paired = iq8 || panels;
+    let iq16 = std::env::var_os("QROX_PROFILE_IQ16").is_some();
+    let iq = iq8 || iq16;
+    let panels = !iq && std::env::var_os("QROX_PROFILE_PANELS").is_some();
+    let paired = iq || panels;
     let mut times: [Vec<u128>; 6] = Default::default();
     let mut visits = [0usize; 6];
     let mut passes = [0usize; 6];
@@ -2483,8 +2490,9 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
                 [6, 30, 120, 240, 240, 240][mode]
             };
             pool.broadcast(|_| {
-                IQ4_PLANES.set(iq8 && qrox::iq4::HAS_PLANES);
-                IQ4_FOLD.set(iq8 && qrox::iq4::HAS_PLANES);
+                IQ4_PLANES.set(iq && qrox::iq4::HAS_PLANES);
+                IQ4_FOLD.set(iq && qrox::iq4::HAS_PLANES);
+                IQ4_LANES16.set(iq16 && mode % 2 == 1);
                 IQ4_EIGHT.set(iq8 && mode % 2 == 1);
                 ROW_CACHE.set(panels && mode % 2 == 1);
                 LANES16.set(!paired && mode >= 4);
@@ -2540,7 +2548,13 @@ fn profile_prefill_width(layer: &mut Layer, source: &str) {
         t[9]
     });
     if paired {
-        let kernel = if iq8 { "iq8" } else { "panel" };
+        let kernel = if iq16 {
+            "iq16"
+        } else if iq8 {
+            "iq8"
+        } else {
+            "panel"
+        };
         println!(
             "{kernel}_width source={source} kinds={:?} us_30_120_240_pairs={us:?}",
             layer.experts[0].each_ref().map(|m| m.0)
@@ -2828,7 +2842,11 @@ fn profile_full_ffn() {
         if two && kind != 14 {
             continue;
         }
-        if (iqfold || std::env::var_os("QROX_PROFILE_IQ8").is_some()) && kind != 23 {
+        if (iqfold
+            || std::env::var_os("QROX_PROFILE_IQ16").is_some()
+            || std::env::var_os("QROX_PROFILE_IQ8").is_some())
+            && kind != 23
+        {
             continue;
         }
         let layer = synthetic_ffn(kind, size);

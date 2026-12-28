@@ -9,6 +9,48 @@ fn scale(b: &[u8; 136], g: usize) -> i32 {
     let lo = (b[4 + g / 2] >> (4 * (g % 2))) & 15;
     (lo as i32 | ((high >> (g * 2)) as i32 & 3) << 4) - 32
 }
+// Inputs are transposed in groups of four bytes, one position per lane.
+// XOR the table sign bit to use unsigned-by-signed VNNI, and remove
+// 128 * sum(x) before applying each signed six-bit scale.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
+#[inline(always)]
+pub(crate) fn dot16(
+    b: &[u8; 136],
+    q: &[core::arch::x86_64::__m512i; 64],
+    sums: &[core::arch::x86_64::__m512i; 8],
+) -> core::arch::x86_64::__m512i {
+    use core::arch::x86_64::*;
+    // The table and each of the eight packed groups contain exactly 16 bytes.
+    unsafe {
+        let lut = _mm_xor_si128(_mm_loadu_si128(LUT.as_ptr().cast()), _mm_set1_epi8(-128));
+        let mut total = _mm512_setzero_si512();
+        for (j, bytes) in b[8..].as_chunks::<16>().0.iter().enumerate() {
+            let packed = _mm_loadu_si128(bytes.as_ptr().cast());
+            let lookup = |v| _mm_shuffle_epi8(lut, _mm_and_si128(v, _mm_set1_epi8(15)));
+            let lo: [i32; 4] = core::mem::transmute(lookup(packed));
+            let hi: [i32; 4] = core::mem::transmute(lookup(_mm_srli_epi16::<4>(packed)));
+            let mut left =
+                _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_slli_epi32::<7>(sums[j]));
+            let mut right = _mm512_setzero_si512();
+            for t in 0..4 {
+                left = _mm512_dpbusd_epi32(left, _mm512_set1_epi32(lo[t]), q[8 * j + t]);
+                right = _mm512_dpbusd_epi32(right, _mm512_set1_epi32(hi[t]), q[8 * j + 4 + t]);
+            }
+            let dot = _mm512_add_epi32(left, right);
+            total = _mm512_add_epi32(
+                total,
+                _mm512_mullo_epi32(dot, _mm512_set1_epi32(scale(b, j))),
+            );
+        }
+        total
+    }
+}
+
 #[inline]
 #[allow(dead_code)]
 fn scalar(b: &[u8; 136], x: &Input) -> i32 {

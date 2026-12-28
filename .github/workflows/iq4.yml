@@ -7,7 +7,7 @@ on:
         type: boolean
         default: false
       iq8:
-        description: Compare IQ4_XS widths 6 and 8 in prefill
+        description: Compare IQ4_XS widths 6, 8 and 16 in prefill
         type: boolean
         default: false
       balance:
@@ -58,6 +58,7 @@ jobs:
             cargo test --locked --release --lib folded_planes_preserve_scores
             cargo test --locked --release --bin qrox grouped_projections_match_individual_experts
             for i in 1 2 3; do
+              QROX_PROFILE_IQ16=1 QROX_PROFILE_WIDTH=1 cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture
               QROX_PROFILE_IQ8=1 QROX_PROFILE_WIDTH=1 cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture
             done
             exit 0
