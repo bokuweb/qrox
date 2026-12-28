@@ -47,7 +47,9 @@ struct Execution {
     share_keys: bool,
     gdn_fused: bool,
     pipeline: bool,
+    pipeline6: bool,
     temporal: bool,
+    stripe: bool,
     lookup: bool,
     template: bool,
     template_only: bool,
@@ -196,12 +198,14 @@ pub fn run(
     let ffn36 = flags("QROX_FFN36", "0")?;
     let wide = flags("QROX_FFN30", "0")?;
     let options = flags("QROX_GROUPED", "1")?;
+    let stripe_flags = flags("QROX_GDN_STRIPE", "0")?;
     let temporal_flags = flags("QROX_GDN_TEMPORAL", "0")?;
     let pairs = flags("QROX_GDN_PAIR", "0")?;
     let registers = flags("QROX_GDN_REG", "0")?;
     if registers.contains(&true) && !cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
         return Err(invalid());
     }
+    let pipeline6_flags = flags("QROX_GDN_PIPELINE6", "0")?;
     let pipelines = flags("QROX_GDN_PIPELINE", "0")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
     let heads = flags("QROX_QSA_PARALLEL", "1")?;
@@ -314,8 +318,12 @@ pub fn run(
         println!("prefetch_experts={prefetch}");
         let grouped = options[round % options.len()];
         let fused = fusion[round % fusion.len()];
-        let temporal = temporal_flags[round % temporal_flags.len()];
+        let stripe = stripe_flags[round % stripe_flags.len()];
+        println!("gdn_stripe={stripe}");
+        let temporal = stripe || temporal_flags[round % temporal_flags.len()];
         println!("gdn_temporal={temporal}");
+        let pipeline6 = pipeline6_flags[round % pipeline6_flags.len()];
+        println!("gdn_pipeline6={pipeline6}");
         let pipeline = pipelines[round % pipelines.len()];
         println!("gdn_pipeline={pipeline}");
         println!("gdn_fused={fused}");
@@ -431,7 +439,9 @@ pub fn run(
             share_keys,
             gdn_fused: fused,
             pipeline,
+            pipeline6,
             temporal,
+            stripe,
             prefix: prefix_flags[round % prefix_flags.len()],
             parallel_ple: ple_flags[round % ple_flags.len()],
             parallel_mix: mix[round % mix.len()],
@@ -945,7 +955,9 @@ impl Model {
             .collect();
         for cache in gdn.iter_mut().flatten() {
             cache.pipeline = execution.pipeline;
+            cache.pipeline6 = execution.pipeline6;
             cache.temporal = execution.temporal;
+            cache.stripe = execution.stripe;
             cache.set_fusion(execution.gdn_fused);
         }
         let mut qsa: Vec<[qsa::Cache; N]> = (0..10)

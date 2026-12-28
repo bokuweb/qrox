@@ -507,7 +507,11 @@ pub struct Cache {
     #[cfg(feature = "runtime")]
     pub(super) pipeline: bool,
     #[cfg(feature = "runtime")]
+    pub(super) pipeline6: bool,
+    #[cfg(feature = "runtime")]
     pub(super) temporal: bool,
+    #[cfg(feature = "runtime")]
+    pub(super) stripe: bool,
     #[cfg(feature = "runtime")]
     pub(super) recording: bool,
     #[cfg(feature = "runtime")]
@@ -558,6 +562,7 @@ impl Layer {
         &self,
         state: &mut State,
         inputs: &[Input; 6],
+        stripe: bool,
     ) -> [[qrox::q8::Block; V / 32]; 6] {
         use rayon::prelude::*;
         let zero = qrox::q8::Block {
@@ -571,6 +576,34 @@ impl Layer {
             .zip(packed.par_iter_mut())
             .enumerate()
             .for_each(|(head, (rows, blocks))| {
+                if stripe {
+                    // Six causal updates on 8 KiB before moving to the next
+                    // rows. Gate only after a full head is available for RMS.
+                    const STRIPE: usize = 16;
+                    let mut y = [[0.; D]; 6];
+                    let start = (head % 16) * D;
+                    for (i, chunk) in rows.chunks_exact_mut(STRIPE * D).enumerate() {
+                        let j = i * STRIPE;
+                        for (inp, dst) in inputs.iter().zip(&mut y) {
+                            State::update_rows::<true>(
+                                inp.qkv[start..][..D].try_into().unwrap(),
+                                inp.qkv[2048 + start..][..D].try_into().unwrap(),
+                                &inp.qkv[4096 + head * D + j..][..STRIPE],
+                                inp.g[head],
+                                inp.beta[head],
+                                chunk,
+                                &mut dst[j..][..STRIPE],
+                            );
+                        }
+                    }
+                    for ((inp, dst), row) in inputs.iter().zip(blocks).zip(&mut y) {
+                        self.gate_head(row, &inp.z[head * D..][..D]);
+                        for (block, x) in dst.iter_mut().zip(row.as_chunks::<32>().0) {
+                            *block = quant(x);
+                        }
+                    }
+                    return;
+                }
                 for (inp, dst) in inputs.iter().zip(blocks) {
                     self.pack_head(inp, head, rows, dst);
                 }
@@ -581,7 +614,6 @@ impl Layer {
     // recurrent state through Q8 packing, with one barrier before ssm_out.
     #[cfg(feature = "runtime")]
     fn pipeline(&self, cache: &mut Cache, x: &[f32; 2048]) -> [f32; 2048] {
-        use rayon::prelude::*;
         let input = x.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
         let kernel = crate::parallel::single_kernel();
         let mut ba = [0.; 64];
@@ -596,6 +628,20 @@ impl Layer {
             ));
             row
         };
+        let blocks = self.pair_pipeline(cache, &ba, project);
+        let mut out = [0.; 2048];
+        assert!(matvec(&self.out.blocks, &blocks, &mut out));
+        out
+    }
+
+    #[cfg(feature = "runtime")]
+    fn pair_pipeline(
+        &self,
+        cache: &mut Cache,
+        ba: &[f32; 64],
+        project: impl Fn(usize) -> [f32; D] + Sync,
+    ) -> [qrox::q8::Block; V / 32] {
+        use rayon::prelude::*;
         cache.history.past.resize(8192, [0.; 3]);
         let (qh, rest) = cache.history.past.split_at_mut(16 * D);
         let (kh, rest) = rest.split_at_mut(16 * D);
@@ -637,9 +683,7 @@ impl Layer {
                     }
                 }
             });
-        let mut out = [0.; 2048];
-        assert!(matvec(&self.out.blocks, &blocks, &mut out));
-        out
+        blocks
     }
     pub fn step(&self, cache: &mut Cache, x: &[f32; 2048]) -> [f32; 2048] {
         #[cfg(feature = "runtime")]
@@ -703,10 +747,10 @@ impl Layer {
         let mut qkvzs = vec![[0.; 6]; 12288];
         assert!(matvec6(&self.ba.blocks, &blocks, &mut bas));
         assert!(matvec6(&self.qkvz.blocks, &blocks, &mut qkvzs));
-        let prepare = |i: usize, cache: &mut Cache| {
+        #[cfg(feature = "runtime")]
+        let record = |i: usize, cache: &mut Cache| {
             // Six independent sequences arrive column-wise, one time step
             // per call. Save the same layout as a single temporal tile.
-            #[cfg(feature = "runtime")]
             if !sequential && cache.recording {
                 let t = cache.recorded;
                 let (b, q) = cache
@@ -721,11 +765,6 @@ impl Layer {
                 }
                 cache.recorded += 1;
             }
-            self.convolve(
-                &mut cache.history,
-                bas.map(|row| row[i]),
-                qkvzs.iter().map(|row| row[i]).collect(),
-            )
         };
         #[cfg(feature = "runtime")]
         if sequential
@@ -734,7 +773,7 @@ impl Layer {
             && crate::parallel::active()
         {
             let inputs = self.temporal_inputs(&mut caches[0].history, &bas, &qkvzs);
-            let packed = self.temporal_heads(&mut caches[0].state, &inputs);
+            let packed = self.temporal_heads(&mut caches[0].state, &inputs, caches[0].stripe);
 
             #[cfg(feature = "runtime")]
             if sequential && caches[0].recording {
@@ -743,7 +782,27 @@ impl Layer {
             return self.output6(packed.as_flattened());
         }
         let project = |(i, cache): (usize, &mut Cache)| {
-            let inp = prepare(i, cache);
+            #[cfg(feature = "runtime")]
+            {
+                record(i, cache);
+                if !sequential
+                    && cache.pipeline6
+                    && !cache.history.serial
+                    && crate::parallel::active()
+                {
+                    // Gather only the current 128 channels directly into the
+                    // worker's scratch space, without a per-sequence transpose.
+                    return self.pair_pipeline(cache, &bas.map(|row| row[i]), |head| {
+                        let rows = &qkvzs[head * D..][..D];
+                        std::array::from_fn(|j| rows[j][i])
+                    });
+                }
+            }
+            let inp = self.convolve(
+                &mut cache.history,
+                bas.map(|row| row[i]),
+                qkvzs.iter().map(|row| row[i]).collect(),
+            );
             #[cfg(feature = "runtime")]
             if !cache.history.serial && crate::parallel::active() {
                 return self.packed_heads(&mut cache.state, &inp);
@@ -955,7 +1014,7 @@ fn fused_convolution_and_packing_match_each_step() {
         let projected: Vec<[f32; 6]> = rows.as_chunks::<6>().0.to_vec();
         let packed = pool.install(|| {
             let inputs = layer.temporal_inputs(&mut fused.history, &bas, &projected);
-            layer.temporal_heads(&mut fused.state, &inputs)
+            layer.temporal_heads(&mut fused.state, &inputs, tile == 1)
         });
         for (t, blocks) in packed.iter().enumerate() {
             let inp = layer.convolve(
@@ -1014,13 +1073,29 @@ fn profile_fusion() {
     for layer in [0, 17, 38] {
         let m = Layer::load(&idx, &mut r, layer).unwrap();
         pool.install(|| {
-            for mode in ["pipeline", "single", "prompt", "six", "temporal"] {
+            for mode in [
+                "pipeline",
+                "single",
+                "prompt",
+                "six",
+                "temporal",
+                "pipeline6",
+                "stripe",
+            ] {
                 let mut caches: [[Cache; 6]; 2] = Default::default();
                 for c in &mut caches[0] {
-                    c.set_fusion(matches!(mode, "temporal" | "pipeline"));
+                    c.set_fusion(matches!(
+                        mode,
+                        "temporal" | "pipeline" | "pipeline6" | "stripe"
+                    ));
+                }
+                for c in &mut caches[1] {
+                    c.pipeline6 = mode == "pipeline6";
                 }
                 caches[1][0].pipeline = mode == "pipeline";
-                caches[1][0].temporal = mode == "temporal";
+                caches[0][0].temporal = mode == "stripe";
+                caches[1][0].temporal = matches!(mode, "temporal" | "stripe");
+                caches[1][0].stripe = mode == "stripe";
                 let mut times: [Vec<_>; 2] = Default::default();
                 for t in 0..69 {
                     let xs = std::array::from_fn(|i| sample(t * 6 + i));
@@ -1031,7 +1106,7 @@ fn profile_fusion() {
                             "single" | "pipeline" => {
                                 outputs[i][0] = m.step(&mut caches[i][0], &xs[0])
                             }
-                            "prompt" | "temporal" => {
+                            "prompt" | "temporal" | "stripe" => {
                                 outputs[i] = m.batch6(&mut caches[i][..1], &xs)
                             }
                             _ => outputs[i] = m.step6(&mut caches[i], &xs),

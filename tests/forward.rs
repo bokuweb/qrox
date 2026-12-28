@@ -101,6 +101,7 @@ fn prefill_preserves_generation_after_two_tiles_and_a_tail() {
         .env("QROX_FFN30", "0,0,1")
         .env("QROX_GDN_FUSED", "1")
         .env("QROX_GDN_TEMPORAL", "0,0,1")
+        .env("QROX_GDN_STRIPE", "0,0,1")
         .env("QROX_PRUNE_LAST", "0,1,1")
         .output()
         .unwrap();
@@ -229,6 +230,7 @@ fn lookup_six_recovers_individual_rows() {
         .env("QROX_LOOKUP_REUSE", "1,1,0")
         .env("QROX_VERIFY36", "0,1,0")
         .env("QROX_QSA_ROWS", "0,1,1")
+        .env("QROX_GDN_PIPELINE6", "0,1,1")
         .output()
         .unwrap();
     assert!(
