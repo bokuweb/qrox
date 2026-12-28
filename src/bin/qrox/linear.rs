@@ -107,6 +107,7 @@ impl Mix {
     ))]
     fn pack16(&mut self, enabled: bool, six: bool) -> usize {
         use rayon::prelude::*;
+        assert!(!self.up.blocks.is_empty() || (enabled && six));
         self.panels.enabled = enabled;
         self.panels.six = six;
         if !(enabled || six) || !self.panels.up.is_empty() {
@@ -125,6 +126,38 @@ impl Mix {
             .collect();
         std::mem::size_of_val(self.panels.down.as_slice())
             + std::mem::size_of_val(self.panels.up.as_slice())
+    }
+
+    // Once both widths have panels, the only raw rows still used by
+    // either projection are the four injection coefficients.
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    fn release_raw(&mut self) -> usize {
+        if !self.panels.enabled || !self.panels.six || self.up.blocks.is_empty() {
+            return 0;
+        }
+        let up = std::mem::take(&mut self.up.blocks);
+        self.down.blocks = self.down.blocks.split_off(256 * 256);
+        std::mem::size_of_val(up.as_slice()) + 256 * 256 * std::mem::size_of::<qrox::q8::Block>()
+    }
+
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    fn injection_rows(&self) -> &[qrox::q8::Block] {
+        let n = (self.down.rows - 256) * 256;
+        &self.down.blocks[self.down.blocks.len() - n..]
     }
 
     fn load(r: &mut (impl Read + Seek), idx: &Index, layer: u32, kind: &str) -> io::Result<Self> {
@@ -160,12 +193,30 @@ impl Mix {
             up,
         }
     }
+    #[cfg(feature = "runtime")]
+    fn both_widths(&self) -> bool {
+        #[cfg(all(
+            feature = "runtime",
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if self.panels.enabled && self.panels.six {
+            return true;
+        }
+        false
+    }
+
     fn mix<const N: usize>(
         &self,
         residual: &[impl std::borrow::Borrow<Residual> + Sync; N],
     ) -> [Branch; N] {
         #[cfg(feature = "runtime")]
-        if N == 1 && MIX_STREAMS.get() && crate::parallel::active() {
+        // With both widths packed the raw matrices may already be gone.
+        // This also covers single-worker runs and serial tail generation.
+        if self.both_widths() || (N == 1 && MIX_STREAMS.get() && crate::parallel::active()) {
             return self.mix_parallel(residual);
         }
         let mut normed = Vec::with_capacity(8192 * N);
@@ -238,11 +289,7 @@ impl Mix {
                     if i < 16 {
                         self.panels.down[i].score(&x, dst.try_into().unwrap());
                     } else {
-                        assert!(qrox::q8::matvec(
-                            &self.down.blocks[256 * 256..],
-                            &packed,
-                            dst
-                        ));
+                        assert!(qrox::q8::matvec(self.injection_rows(), &packed, dst));
                     }
                 });
                 return self.finish(&normed, &low, true);
@@ -267,11 +314,7 @@ impl Mix {
                         self.panels.down[i].score6_tile::<4, 16, 3>(&x, dst.try_into().unwrap());
                     } else {
                         // Four injection coefficients, outside the 16-row panels.
-                        assert!(qrox::q8::matvec6(
-                            &self.down.blocks[256 * 256..],
-                            &packed,
-                            dst
-                        ));
+                        assert!(qrox::q8::matvec6(self.injection_rows(), &packed, dst));
                     }
                 });
                 return self.finish(&normed, &low, true);
@@ -367,7 +410,7 @@ impl Mix {
             }
         }
         #[cfg(feature = "runtime")]
-        if N == 1 && FUSE_GATE.get() && crate::parallel::active() {
+        if N == 1 && (self.both_widths() || (FUSE_GATE.get() && crate::parallel::active())) {
             use rayon::prelude::*;
             // Own the same output columns across all four streams. Keep only
             // one tile of logits per worker and preserve the stream order.
@@ -433,7 +476,7 @@ impl Mix {
             });
         }
         #[cfg(feature = "runtime")]
-        if N == 6 && FUSE_GATE6.get() && crate::parallel::active() {
+        if N == 6 && (self.both_widths() || (FUSE_GATE6.get() && crate::parallel::active())) {
             let sum = self.gate6(&hidden, normed);
             return std::array::from_fn(|i| Branch {
                 input: std::array::from_fn(|j| sum[j][i] * 0.25),
@@ -1401,6 +1444,155 @@ fn profile_hc16_stream() {
         });
         println!(
             "hc16_stream_bytes={bytes} pack_ms={pack_ms} threads=4 base_streams_panel_us={med:?}"
+        );
+    });
+}
+
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+fn check_hc_rows(a: &[Branch], b: &[Branch]) {
+    assert_eq!(a.len(), b.len());
+    for (a, b) in a.iter().zip(b) {
+        assert!(a
+            .input
+            .iter()
+            .chain(&a.inject)
+            .zip(b.input.iter().chain(&b.inject))
+            .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+fn hc6_release_preserves_single_and_batch() {
+    for threads in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .stack_size(8 << 20)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let (mut m, _) = hc_fixture();
+            let x: [Residual; 6] =
+                std::array::from_fn(|i| std::array::from_fn(|s| gdn::sample(4 * i + s)));
+            let single = std::array::from_ref(&x[2]);
+            let a = m.mix(single);
+            let b = m.mix(&x);
+            for (one, six) in [(true, false), (false, true), (false, false)] {
+                m.pack16(one, six);
+                assert_eq!(m.release_raw(), 0);
+            }
+            m.pack16(true, true);
+            check_hc_rows(&a, &m.mix(single));
+            check_hc_rows(&b, &m.mix(&x));
+            assert_eq!(m.release_raw(), 4456448);
+            assert_eq!(m.release_raw(), 0);
+            assert_eq!(m.up.blocks.capacity(), 0);
+            assert_eq!(m.down.blocks.len(), 4 * 256);
+            check_hc_rows(&a, &m.mix(single));
+            check_hc_rows(&b, &m.mix(&x));
+            check_hc_rows(&b, &m.mix6_parallel(&x));
+        });
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+#[ignore = "stream 80 synthetic attention and FFN residual mixes"]
+fn profile_hc6_stream() {
+    assert!(std::env::var_os("QROX_FIRST_SHARD").is_none());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.broadcast(|_| {
+        crate::shared::SIMD_QUANT.set(true);
+        crate::parallel::PACK_MIN_ROWS.set(0);
+        crate::parallel::vnni::ZMM.set(true);
+    });
+    pool.install(|| {
+        let mut mixes: Vec<_> = (0..80).map(|_| hc_fixture().0).collect();
+        let start = Instant::now();
+        let bytes: usize = mixes.iter_mut().map(|m| m.pack16(true, true)).sum();
+        let pack_ms = start.elapsed().as_millis();
+        assert_eq!(bytes, 80 * 4456448);
+        let mut times = [vec![], vec![], vec![]];
+        for t in 0..21 {
+            let inputs: Vec<[Residual; 6]> = (0..80)
+                .map(|j| {
+                    std::array::from_fn(|i| {
+                        std::array::from_fn(|s| gdn::sample((80 * t + j) * 24 + i * 4 + s))
+                    })
+                })
+                .collect();
+            let mut reference: Option<Vec<Branch>> = None;
+            for offset in 0..3 {
+                let mode = (t + offset) % 3;
+                FUSE_GATE6.set(mode != 0);
+                for m in &mut mixes {
+                    assert_eq!(m.pack16(mode == 2, mode == 2), 0);
+                }
+                let mut out = Vec::with_capacity(480);
+                let start = Instant::now();
+                for (m, x) in mixes.iter().zip(&inputs) {
+                    out.extend(m.mix6_parallel(x));
+                }
+                let us = start.elapsed().as_micros();
+                if t >= 3 {
+                    times[mode].push(us);
+                }
+                if let Some(expected) = &reference {
+                    check_hc_rows(expected, &out);
+                } else {
+                    reference = Some(out);
+                }
+            }
+            if t == 20 {
+                let mut released = 0;
+                for m in &mut mixes {
+                    m.pack16(true, true);
+                    released += m.release_raw();
+                }
+                assert_eq!(released, bytes);
+                for ((m, x), expected) in mixes
+                    .iter()
+                    .zip(&inputs)
+                    .zip(reference.unwrap().chunks_exact(6))
+                {
+                    check_hc_rows(expected, &m.mix6_parallel(x));
+                }
+            }
+        }
+        let med = times.map(|mut v| {
+            v.sort_unstable();
+            (v[8] + v[9]) as f64 / 2.
+        });
+        println!(
+            "hc6_stream_bytes={bytes} pack_ms={pack_ms} threads=4 base_fused_panel_us={med:?}"
         );
     });
 }

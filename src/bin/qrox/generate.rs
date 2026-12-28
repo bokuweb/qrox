@@ -381,7 +381,7 @@ pub fn run(
         return Err(invalid());
     }
     let hc_stripes = flags("QROX_HC16", "0")?;
-    if hc_stripes.contains(&true) && (!NATIVE_VNNI || six) {
+    if hc_stripes.contains(&true) && !NATIVE_VNNI {
         return Err(invalid());
     }
     let gdn_stripes = flags("QROX_GDN16", "0")?;
@@ -1022,7 +1022,8 @@ pub fn run(
         ))]
         {
             let start = Instant::now();
-            let hc_bytes = pool.install(|| {
+            let (hc_bytes, released) = pool.install(|| {
+                let mut released = 0;
                 let mut bytes = model.head.pack16(hc16, false);
                 for layer in &mut model.layers {
                     let (a, f) = match layer {
@@ -1030,9 +1031,15 @@ pub fn run(
                         Block::Qsa(m) => (&mut m.attn_mix, &mut m.ffn_mix),
                     };
                     bytes += a.pack16(hc16, hc_panel) + f.pack16(hc16, hc_panel);
+                    if round + 1 == rounds {
+                        released += a.release_raw() + f.release_raw();
+                    }
                 }
-                bytes
+                (bytes, released)
             });
+            if released > 0 {
+                println!("hc16_released_bytes={released}");
+            }
             if hc_bytes > 0 {
                 println!(
                     "hc16_pack_ms={:.2} hc16_bytes={hc_bytes}",
