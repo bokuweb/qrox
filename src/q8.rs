@@ -1116,3 +1116,96 @@ impl<const B: usize> Panel16<B> {
         }
     }
 }
+/// Eight rows, two per ZMM. Keep the original GGUF stride and eight
+/// independent FP32 accumulators per row, including the reduction order.
+pub fn single_pairs(matrix: &[Block], input: &[Single], out: &mut [f32]) -> bool {
+    let n = input.len();
+    if n == 0 || n.checked_mul(out.len()) != Some(matrix.len()) {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    {
+        use core::arch::x86_64::*;
+        let full = out.len() / 8 * 8;
+        // Each group contains eight complete rows by the shape check above.
+        unsafe {
+            for (w, dst) in matrix[..full * n]
+                .chunks_exact(8 * n)
+                .zip(out.chunks_exact_mut(8))
+            {
+                let mut acc = [_mm512_setzero_ps(); 4];
+                for (k, x) in input.iter().enumerate() {
+                    let bytes =
+                        _mm512_broadcast_i64x4(_mm256_loadu_si256(x.values.as_ptr().cast()));
+                    let corr =
+                        _mm512_broadcast_i64x4(_mm256_loadu_si256(x.correction.as_ptr().cast()));
+                    for (i, v) in acc.iter_mut().enumerate() {
+                        let a = w.get_unchecked(2 * i * n + k);
+                        let b = w.get_unchecked((2 * i + 1) * n + k);
+                        let pair = _mm512_inserti64x4::<1>(
+                            _mm512_castsi256_si512(_mm256_loadu_si256(a.values.as_ptr().cast())),
+                            _mm256_loadu_si256(b.values.as_ptr().cast()),
+                        );
+                        let weights =
+                            _mm512_xor_si512(pair, _mm512_set1_epi32(i32::from_ne_bytes([128; 4])));
+                        let dots = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(corr, weights, bytes));
+                        let scales = _mm512_mask_mov_ps(
+                            _mm512_set1_ps(a.factor()),
+                            0xff00,
+                            _mm512_set1_ps(b.factor()),
+                        );
+                        *v = _mm512_fmadd_ps(
+                            dots,
+                            _mm512_mul_ps(scales, _mm512_set1_ps(x.scale)),
+                            *v,
+                        );
+                    }
+                }
+                for (pair, v) in dst.chunks_exact_mut(2).zip(acc) {
+                    for (y, h) in pair.iter_mut().zip([
+                        _mm512_castps512_ps256(v),
+                        _mm512_castps512_ps256(_mm512_shuffle_f32x4::<0xee>(v, v)),
+                    ]) {
+                        let a =
+                            _mm_add_ps(_mm256_extractf128_ps::<1>(h), _mm256_castps256_ps128(h));
+                        let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                        *y = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                    }
+                }
+            }
+        }
+        single_rows::<4>(&matrix[full * n..], input, &mut out[full..])
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    )))]
+    single_rows::<4>(matrix, input, out)
+}
+
+#[test]
+fn pairs_match_raw_rows() {
+    for n in [1, 8, 64, 128] {
+        let w: [Block; 128 * 19] = core::array::from_fn(|i| Block {
+            scale: (0x2000 + ((i * 191) % 4096) as u16).to_le_bytes(),
+            values: core::array::from_fn(|j| (i * 17 + j * 73) as i8),
+        });
+        let x: [Single; 128] = core::array::from_fn(|i| Single::pack(&w[i]));
+        let mut expected = [0.; 19];
+        let mut got = [f32::NAN; 19];
+        assert!(matvec(&w[..19 * n], &w[..n], &mut expected));
+        assert!(!single_pairs(&w[..19 * n - 1], &x[..n], &mut got));
+        assert!(got.iter().all(|v| v.is_nan()));
+        assert!(single_pairs(&w[..19 * n], &x[..n], &mut got));
+        assert_eq!(expected.map(f32::to_bits), got.map(f32::to_bits));
+    }
+}

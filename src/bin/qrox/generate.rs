@@ -330,6 +330,7 @@ pub fn run(
     let key_flags = flags("QROX_QSA_KEYS", "0")?;
     let branch_flags = flags("QROX_PREFIX_GROUPS", "0")?;
     let prefix_flags = flags("QROX_PREFIX", "1")?;
+    let pairs8 = flags("QROX_SINGLE_PAIRS", "0")?;
     let one_pack = std::env::var("QROX_PACK_SINGLE")
         .unwrap_or_else(|_| "0".into())
         .split(',')
@@ -635,6 +636,15 @@ pub fn run(
                 (single, pack_single)
             }
         };
+        let pairs8 = pairs8[round % pairs8.len()]
+            && cfg!(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ));
+        println!("single_pairs={pairs8}");
         let pack_single = pack_single.ok_or_else(invalid)?;
         println!("pack_single={pack_single}");
         let pair = pairs[round % pairs.len()];
@@ -687,6 +697,7 @@ pub fn run(
             gdn::PREFETCH_SIX.set(prefetch6);
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);
+            crate::parallel::SINGLE_PAIRS.set(pairs8);
             crate::parallel::PACK_SINGLE.set(pack_single);
             crate::parallel::SINGLE_ROWS.set(single);
             crate::parallel::Q8_TASKS.set(tasks);

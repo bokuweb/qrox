@@ -2831,62 +2831,95 @@ fn profile_six_panels() {
 #[test]
 #[ignore = "profile Q8 scheduling on actual or synthetic GDN layers"]
 fn profile_q8_tasks() {
+    profile_schedule(false);
+}
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+#[ignore = "compare raw Q8 rows with two rows per ZMM"]
+fn profile_single_pairs() {
+    profile_schedule(true);
+}
+#[cfg(all(test, feature = "runtime"))]
+fn profile_schedule(pairs: bool) {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .stack_size(8 << 20)
         .build()
         .unwrap();
-    let profile =
-        |layer: Layer, id: usize| {
-            for n in [1, 6] {
-                let modes = [1, 2, 4, 8, 16];
-                let mut times = [const { Vec::new() }; 5];
-                let mut caches = vec![vec![Cache::default(); n]; modes.len()];
-                for t in 0..40 {
-                    let xs = std::array::from_fn(|i| sample(t * 6 + i));
-                    let mut reference = None;
-                    for j in 0..modes.len() {
-                        let i = (j + t) % modes.len();
-                        let cache = &mut caches[i];
-                        let (out, elapsed) =
-                            pool.install(|| {
-                                crate::parallel::SINGLE_ROWS
-                                    .set(if cfg!(target_arch = "aarch64") { 2 } else { 4 });
-                                crate::parallel::Q8_TASKS.set(modes[i]);
-                                let start = Instant::now();
-                                let y = if n == 1 {
-                                    let mut out = [[0.; 2048]; 6];
-                                    out[0] = layer.step(&mut cache[0], &xs[0]);
-                                    out
-                                } else {
-                                    layer.batch6(cache, &xs)
-                                };
-                                (y, start.elapsed().as_nanos())
-                            });
-                        if t >= 5 {
-                            times[i].push(elapsed);
+    let profile = |layer: Layer, id: usize| {
+        for n in [1, 6] {
+            if pairs && n == 6 {
+                continue;
+            }
+            let modes = [1, 2, 4, 8, 16];
+            let mut times = [const { Vec::new() }; 5];
+            let mut caches = vec![vec![Cache::default(); n]; modes.len()];
+            for t in 0..40 {
+                let xs = std::array::from_fn(|i| sample(t * 6 + i));
+                let mut reference = None;
+                for j in 0..modes.len() {
+                    let i = (j + t) % modes.len();
+                    let cache = &mut caches[i];
+                    let (out, elapsed) = pool.install(|| {
+                        crate::parallel::SINGLE_ROWS.set(if cfg!(target_arch = "aarch64") {
+                            2
+                        } else {
+                            4
+                        });
+                        if pairs {
+                            crate::parallel::Q8_TASKS.set(2);
+                            crate::parallel::SINGLE_ROWS.set(if i % 2 == 0 { 4 } else { 8 });
+                            crate::parallel::PACK_SINGLE.set(i >= 2);
+                            crate::parallel::SINGLE_PAIRS.set(i == 4);
+                        } else {
+                            crate::parallel::Q8_TASKS.set(modes[i]);
                         }
-                        let baseline = reference.get_or_insert(out);
-                        assert!(out
-                            .as_flattened()
-                            .iter()
-                            .zip(baseline.as_flattened())
-                            .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                        let start = Instant::now();
+                        let y = if n == 1 {
+                            let mut out = [[0.; 2048]; 6];
+                            out[0] = layer.step(&mut cache[0], &xs[0]);
+                            out
+                        } else {
+                            layer.batch6(cache, &xs)
+                        };
+                        (y, start.elapsed().as_nanos())
+                    });
+                    if t >= 5 {
+                        times[i].push(elapsed);
                     }
+                    let baseline = reference.get_or_insert(out);
+                    assert!(out
+                        .as_flattened()
+                        .iter()
+                        .zip(baseline.as_flattened())
+                        .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
                 }
-                for other in &caches[1..] {
-                    for (a, b) in caches[0].iter().zip(other) {
-                        assert_eq!(a.state.0, b.state.0);
-                        assert_eq!(a.history.past, b.history.past);
-                    }
+            }
+            for other in &caches[1..] {
+                for (a, b) in caches[0].iter().zip(other) {
+                    assert_eq!(a.state.0, b.state.0);
+                    assert_eq!(a.history.past, b.history.past);
                 }
-                let us = times.map(|mut v| {
-                    v.sort_unstable();
-                    v[v.len() / 2] / 1000
-                });
+            }
+            let us = times.map(|mut v| {
+                v.sort_unstable();
+                v[v.len() / 2] / 1000
+            });
+            if pairs {
+                println!("q8_pairs layer={id} us_raw4_raw8_pack4_pack8_pairs={us:?}");
+            } else {
                 println!("q8_tasks layer={id} n={n} us_1_2_4_8_16={us:?}");
             }
-        };
+        }
+    };
     if let Some(path) = std::env::var_os("QROX_FIRST_SHARD") {
         let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
         let idx = Index::scan(&mut r).unwrap();

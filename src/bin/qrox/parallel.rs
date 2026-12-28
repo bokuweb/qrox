@@ -30,9 +30,13 @@ fn split<T: Send, U: Sync>(
     })
 }
 pub fn matvec(w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
-    if w.len() >= 262144 && PACK_SINGLE.get() {
+    if w.len() >= 262144 && (PACK_SINGLE.get() || SINGLE_PAIRS.get()) {
         let packed = x.iter().map(q8::Single::pack).collect::<Vec<_>>();
-        let kernel = packed_kernel(SINGLE_ROWS.get());
+        let kernel = if SINGLE_PAIRS.get() {
+            q8::single_pairs
+        } else {
+            packed_kernel(SINGLE_ROWS.get())
+        };
         return split(w, &packed, out, x.len(), kernel);
     }
     split(w, x, out, x.len(), single_kernel())
@@ -57,6 +61,7 @@ pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
 }
 thread_local! {
     pub static Q8_TASKS: std::cell::Cell<usize> = const {std::cell::Cell::new(2)};
+    pub static SINGLE_PAIRS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PACK_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(4)};
     pub static GDN_ZMM4: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
