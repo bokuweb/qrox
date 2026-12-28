@@ -263,7 +263,7 @@ thread_local! {
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
-    pub(super) static Q6_CENTERED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_CENTERED: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -300,7 +300,7 @@ impl Matrix {
             12 => project_k::<144>(w, x, y),
             13 => project_k::<176>(w, x, y),
             #[cfg(feature = "runtime")]
-            14 if Q6_CENTERED.get() && matches!(x.len(), 2 | 8) => match x.len() {
+            14 if Q6_CENTERED.get() >= 1 && matches!(x.len(), 2 | 8) => match x.len() {
                 2 =>
                     q6::matvec_centered::<2, 1>(w, std::array::from_ref(x.try_into().unwrap()), [y]),
                 _ =>
@@ -328,11 +328,17 @@ impl Matrix {
                 ($n:literal) => {{
                     let src = x[offset..].first_chunk::<$n>().unwrap();
                     let dst = out[offset..].first_chunk_mut::<$n>().unwrap();
-                    assert!(if $n <= 6 && Q6_CENTERED.get() && matches!(K, 2 | 8) {
-                        q6::matvec_centered(&self.1, src, dst.each_mut().map(|r| r.as_mut_slice()))
-                    } else {
-                        q6::matvec_group(&self.1, src, dst)
-                    });
+                    assert!(
+                        if $n <= 6 && Q6_CENTERED.get() >= $n && matches!(K, 2 | 8) {
+                            q6::matvec_centered(
+                                &self.1,
+                                src,
+                                dst.each_mut().map(|r| r.as_mut_slice()),
+                            )
+                        } else {
+                            q6::matvec_group(&self.1, src, dst)
+                        }
+                    );
                     offset += $n;
                 }};
             }
@@ -419,7 +425,7 @@ impl Matrix {
                 23 => qrox::iq4::matvec_pair(&self.1, q, dst),
                 12 => q45::matvec_pair::<144, K, R>(&self.1, q, dst),
                 13 => q45::matvec_pair::<176, K, R>(&self.1, q, dst),
-                14 if Q6_CENTERED.get() && matches!(K, 2 | 8) =>
+                14 if Q6_CENTERED.get() >= 2 && matches!(K, 2 | 8) =>
                     q6::matvec_centered(&self.1, q, dst.each_mut().map(|r| r.as_mut_slice())),
                 14 => q6::matvec_pair(&self.1, q, dst),
                 _ => false,
@@ -1190,7 +1196,7 @@ fn grouped_projections_match_individual_experts() {
                 );
                 for enabled in [false, true] {
                     actual.fill([f32::NAN; ROWS]);
-                    let centered = Q6_CENTERED.replace(enabled);
+                    let centered = Q6_CENTERED.replace(if enabled { 6 } else { 2 });
                     let planes = IQ4_PLANES.replace(enabled);
                     let eight = EXPERT8.replace(enabled);
                     let old = SHARE_Q45.replace(true);
@@ -1886,22 +1892,26 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
         .collect();
     let kinds = layer.experts[0].each_ref().map(|m| m.0);
     for n in [1, 6, 30] {
-        let mut times: [Vec<u128>; 7] = Default::default();
+        let mut times: [Vec<u128>; 8] = Default::default();
         let mut distinct = 0;
-        for round in 0..21 {
+        for round in 0..24 {
             let rows = &samples[round % 8];
             let mut expected = None;
-            for shift in 0..7 {
-                let mode = (round + shift) % 7;
+            for shift in 0..8 {
+                let mode = (round + shift) % 8;
                 layer.parallel_router = matches!(mode, 1 | 4);
                 assert_eq!(
-                    layer.compact_router(matches!(mode, 2 | 3 | 5 | 6)),
-                    matches!(mode, 2 | 3 | 5 | 6)
+                    layer.compact_router(matches!(mode, 2 | 3 | 5..=7)),
+                    matches!(mode, 2 | 3 | 5..=7)
                 );
                 layer.spread_groups = mode >= 3;
                 pool.broadcast(|_| {
                     REUSE_OUTPUTS.set(mode == 5);
-                    Q6_CENTERED.set(mode == 6 && q6::HAS_CENTERED);
+                    Q6_CENTERED.set(match mode {
+                        6 if q6::HAS_CENTERED => 6,
+                        7 if q6::HAS_CENTERED => 2,
+                        _ => 0,
+                    });
                     IQ4_PLANES.set(mode == 6 && qrox::iq4::HAS_PLANES);
                     SHARE_Q45.set(mode >= 3);
                     SHARE_IQ4.set(mode >= 3)
@@ -1915,7 +1925,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
                     _ => unreachable!(),
                 });
                 let elapsed = start.elapsed().as_micros();
-                if round >= 7 {
+                if round >= 8 {
                     times[mode].push(elapsed);
                 }
                 let bits: Vec<_> = out
@@ -1936,7 +1946,7 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
                     expected = Some(bits);
                 }
             }
-            if round >= 7 {
+            if round >= 8 {
                 let mut used = [false; 256];
                 for v in &rows[..n] {
                     for (id, _) in pool.install(|| layer.router.one(v)) {
@@ -1948,9 +1958,9 @@ fn profile_full_layer(mut layer: Layer, source: &str) {
         }
         let us = times.map(|mut t| {
             t.sort_unstable();
-            (t[6] + t[7]) / 2
+            (t[7] + t[8]) / 2
         });
-        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse_planesAndCentered={us:?}",distinct as f32/14.);
+        println!("ffn_full source={source} kinds={kinds:?} n={n} mean_experts={:.1} us_default_rows_compact_combined_rowscombined_reuse_planesAndCentered_small={us:?}",distinct as f32/16.);
     }
 }
 

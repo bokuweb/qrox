@@ -299,7 +299,16 @@ pub fn run(
     let sums = flags("QROX_TILE_SUM", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
-    let centered = flags("QROX_Q6_CENTERED", "0")?;
+    let centered = std::env::var("QROX_Q6_CENTERED")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|v| match v {
+            "0" => Ok(0),
+            "1" => Ok(6),
+            "small" => Ok(2),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let planes = flags("QROX_IQ4_PLANES", "0")?;
     let share_iq4 = flags("QROX_SHARE_IQ4", "0")?;
     let reuse_flags = flags("QROX_REUSE_OUTPUTS", "0")?;
@@ -582,8 +591,12 @@ pub fn run(
         let fixed = (fixed4[round % fixed4.len()], fixed5[round % fixed5.len()]);
         println!("fixed_q4={} fixed_q5={}", fixed.0, fixed.1);
         println!("gdn_pair={pair} gdn_reg={reg}");
-        let q6_centered = centered[round % centered.len()] && qrox::q6::HAS_CENTERED;
-        println!("q6_centered={q6_centered}");
+        let q6_centered = if qrox::q6::HAS_CENTERED {
+            centered[round % centered.len()]
+        } else {
+            0
+        };
+        println!("q6_centered_max={q6_centered}");
         let iq4_planes = planes[round % planes.len()] && qrox::iq4::HAS_PLANES;
         println!("iq4_planes={iq4_planes}");
         let iq4 = iq4_planes || share_iq4[round % share_iq4.len()];
