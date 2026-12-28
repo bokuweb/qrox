@@ -753,3 +753,34 @@ fn profile_lanes16() {
     bench::<144, 2, 2048>();
     bench::<176, 2, 2048>();
 }
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
+#[test]
+fn fold_columns_preserves_independent_wrapping_sums() {
+    use core::arch::x86_64::*;
+    fn check<const C: usize>() {
+        let rows: [[i32; 16]; C] = core::array::from_fn(|c| {
+            core::array::from_fn(|i| match i {
+                0 => i32::MAX,
+                1 if c % 2 == 0 => i32::MIN,
+                _ => ((c * 16 + i) as i32).wrapping_mul(0x6b43a9ef),
+            })
+        });
+        let expected = rows.map(|row| row.into_iter().fold(0i32, i32::wrapping_add));
+        let vectors = rows.map(|row| unsafe { _mm512_loadu_si512(row.as_ptr().cast()) });
+        assert_eq!(fold_columns(vectors), expected);
+    }
+    check::<2>();
+    check::<3>();
+    check::<4>();
+    check::<5>();
+    check::<6>();
+    check::<7>();
+    check::<8>();
+}

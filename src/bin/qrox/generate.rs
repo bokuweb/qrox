@@ -423,6 +423,7 @@ pub fn run(
     let join_flags = flags("QROX_EXPERT_JOIN", "0")?;
     let reuse_flags = flags("QROX_REUSE_OUTPUTS", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", automatic_share("QROX_WIDE_Q45"))?;
+    let fold_flags = flags("QROX_Q45_FOLD", "1")?;
     let q45_lanes16 = flags("QROX_Q45_LANES16", "0")?;
     let lanes16 = flags("QROX_Q6_LANES16", "0")?;
     let expert8 = flags("QROX_EXPERT8", "0")?;
@@ -754,6 +755,8 @@ pub fn run(
         let eight = expert8[round % expert8.len()] && !chunk_groups;
         println!("expert8={eight}");
         let share = eight || share_q45[round % share_q45.len()];
+        let fold = share && qrox::q6::HAS_LANES16 && fold_flags[round % fold_flags.len()];
+        println!("q45_fold={fold}");
         let group_halves = halves[round % halves.len()];
         println!("group_halves={group_halves}");
         let join_projections = join_flags[round % join_flags.len()];
@@ -764,6 +767,7 @@ pub fn run(
         println!("simd_quant={simd} q8_even={even}");
         pool.broadcast(|_| {
             crate::moe::LANES16.set(lanes);
+            crate::moe::Q45_FOLD.set(fold);
             crate::moe::Q45_LANES16.set(q45_lanes);
             crate::moe::EXPERT8.set(eight);
             crate::moe::GROUP_HALVES.set(group_halves);
