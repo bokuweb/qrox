@@ -154,3 +154,42 @@ fn common_prefix_matches_private_state_after_branching() {
     assert_eq!(rows.len(), 12);
     assert_eq!(&rows[..6], &rows[6..]);
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires both Qwen4 UD-Q4_K_M shards, set QROX_FIRST_SHARD"]
+fn unequal_prompts_match_six_independent_decodes() {
+    for (file, total, extra, prefix) in [("ragged6", 102, 30, 0), ("ragged-prefix6", 63, 21, 6)] {
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_qrox"))
+            .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
+            .arg("--generate6")
+            .arg(format!("profiles/m1-qwen4/{file}.ids"))
+            .env("QROX_PREDICT", "8")
+            .env("QROX_THREADS", "4,4,4")
+            .env("QROX_SERIAL_SIX", "1,0,0")
+            .env("QROX_PREFIX", "0,0,1")
+            .env("QROX_PLE_PARALLEL", "1,0,1")
+            .env("QROX_PRUNE_LAST", "0,0,1")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let log = String::from_utf8(run.stdout).unwrap();
+        assert_eq!(log.matches(&format!("prompt_tokens={total} ")).count(), 3);
+        assert_eq!(log.matches(&format!("extra_tokens={extra} ")).count(), 2);
+        if prefix > 0 {
+            assert_eq!(log.matches(&format!("prefix_tokens={prefix} ")).count(), 1);
+        }
+        let rows: Vec<_> = log
+            .lines()
+            .filter_map(|s| s.strip_prefix("seq="))
+            .map(|s| s.split_once(" ids=").unwrap().1)
+            .collect();
+        assert_eq!(rows.len(), 18);
+        assert_eq!(&rows[..6], &rows[6..12]);
+        assert_eq!(&rows[..6], &rows[12..]);
+    }
+}

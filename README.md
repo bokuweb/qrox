@@ -6,7 +6,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 ## 実装
 
-[Rust 単体の連続生成と計測](profiles/m1-qwen4/rust-generate.md) は `--generate` と `--generate6` で実行できる。重みを保持し、入力処理から各系列のキャッシュ更新、次トークンの選択までを CPU 上で行う。トークナイザーと JSON Schema 制約は未実装。
+[Rust 単体の連続生成と計測](profiles/m1-qwen4/rust-generate.md) は `--generate` と `--generate6` で実行できる。[入力長の異なる6系列](profiles/m1-qwen4/rust-ragged.md)もまとめて生成できる。重みを保持し、入力処理から各系列のキャッシュ更新、次トークンの選択までを CPU 上で行う。トークナイザーと JSON Schema 制約は未実装。
 [層ごとの計測と並列化の比較](profiles/m1-qwen4/rust-stages.md) に、単独と6系列で処理を切り替える理由をまとめた。
 [6系列での Expert の重複と2系列同時計算](profiles/m1-qwen4/rust-grouped.md) は `QROX_GROUPED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。
 [単独入力の連続6位置をまとめる処理](profiles/m1-qwen4/rust-prefill.md) は `--generate` の入力処理に適用する。標準設定では生成中は1位置ずつ処理する。

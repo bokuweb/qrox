@@ -17,7 +17,7 @@ head -1 profiles/m1-qwen4/forward6.ids > build/one.ids
 cargo test --release --locked --test forward generation_preserves -- --ignored
 ```
 
-時間計測の -l は macOS 用。既定値は1スレッド、8トークン。入力は空白区切りの整数 ID を1行または同じ長さで6行。EOS による早期終了、文字列の変換、JSON Schema 制約は未対応。入力と出力の合計は最大32768に制限している。長文での動作と精度は未検証。
+時間計測の -l は macOS 用。既定値は1スレッド、8トークン。入力は空白区切りの整数 ID を1行または長さが異なってもよい6行。EOS による早期終了、文字列の変換、JSON Schema 制約は未対応。入力と出力の合計は最大32768に制限している。長文での動作と精度は未検証。
 
 ## 測定値
 

@@ -7,6 +7,7 @@ enum Block {
     Gdn(Linear<gdn::Layer>),
     Qsa(Linear<qsa::Layer>),
 }
+#[derive(Clone, Copy)]
 struct Execution {
     grouped: bool,
     qsa_parallel: bool,
@@ -45,7 +46,7 @@ fn tokens(ids: &str, n: usize) -> io::Result<Vec<Vec<u64>>> {
     if rows.len() != n
         || rows
             .iter()
-            .any(|r| r.is_empty() || r.len() != rows[0].len() || r.iter().any(|&v| v >= 248320))
+            .any(|r| r.is_empty() || r.iter().any(|&v| v >= 248320))
     {
         return Err(invalid());
     }
@@ -62,7 +63,11 @@ pub fn run(
         .unwrap_or_else(|_| "8".into())
         .parse::<usize>()
         .map_err(|_| invalid())?;
-    if count == 0 || count.saturating_add(ids[0].len()) > 32768 {
+    if count == 0
+        || ids
+            .iter()
+            .any(|row| count.saturating_add(row.len()) > 32768)
+    {
         return Err(invalid());
     }
     let flags = |name: &str, default: &str| {
@@ -92,6 +97,7 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let serial_six = flags("QROX_SERIAL_SIX", "0")?;
     let prune_flags = flags("QROX_PRUNE_LAST", "1")?;
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
     let options = flags("QROX_GROUPED", "1")?;
@@ -209,13 +215,34 @@ pub fn run(
         println!("tiled_head={}", execution.tiled_head);
         println!("ple_parallel={}", execution.parallel_ple);
         println!("mix_parallel={}", execution.parallel_mix);
+        let serial = six && serial_six[round % serial_six.len()];
+        let started = Instant::now();
         let outputs = pool.install(|| {
-            if six {
+            if serial {
+                let mut outputs = Vec::with_capacity(6);
+                for row in &ids {
+                    outputs.extend(model.decode::<1>(
+                        r,
+                        table,
+                        std::slice::from_ref(row),
+                        count,
+                        execution,
+                    )?);
+                }
+                Ok(outputs)
+            } else if six {
                 model.decode::<6>(r, table, &ids, count, execution)
             } else {
                 model.decode::<1>(r, table, &ids, count, execution)
             }
         })?;
+        if six {
+            println!(
+                "serial_six={serial} prompt_tokens={} wall_ms={:.2}",
+                ids.iter().map(Vec::len).sum::<usize>(),
+                started.elapsed().as_secs_f64() * 1000.
+            );
+        }
         if let Some(old) = &reference {
             assert_eq!(old, &outputs, "greedy outputs changed across runs")
         } else {
@@ -338,7 +365,7 @@ fn draft(ids: &[u64]) -> Option<[u64; 5]> {
 
 // Keep one prompt token for ordinary scoring even if all prompts are identical.
 fn shared_prefix(ids: &[Vec<u64>]) -> usize {
-    let n = ids[0].len().saturating_sub(1);
+    let n = ids.iter().map(Vec::len).min().unwrap().saturating_sub(1);
     let len = (0..n)
         .take_while(|&i| ids[1..].iter().all(|s| s[i] == ids[0][i]))
         .count();
@@ -358,6 +385,8 @@ struct Pass<'a, const C: usize> {
     r: &'a mut BufReader<File>,
     table: &'a mut BufReader<File>,
     seq: &'a [Vec<u64>],
+    slot: usize,
+    offsets: [usize; C],
     seq_prompt: usize,
     unscored: usize,
     execution: &'a Execution,
@@ -378,6 +407,8 @@ impl Model {
             r,
             table,
             seq,
+            slot,
+            offsets,
             seq_prompt,
             unscored,
             execution,
@@ -394,8 +425,10 @@ impl Model {
             let mut x = [[[0.; 2048]; 4]; N];
             let mut emb = [[0.; 2048]; N];
             for i in 0..N {
-                x[i] = [self.idx.token(r, seq[i][t])?; 4];
-                emb[i] = ple::gather(&self.cfg, &self.tab, table, &seq[i][..=t])?;
+                let row = &seq[slot + i];
+                let t = t + offsets[slot + i];
+                x[i] = [self.idx.token(r, row[t])?; 4];
+                emb[i] = ple::gather(&self.cfg, &self.tab, table, &row[..=t])?;
             }
             tile.push((x, emb));
         }
@@ -418,7 +451,7 @@ impl Model {
                     for group in groups {
                         let emb = std::array::from_fn::<_, 6, _>(|i| group[i].1[0]);
                         self.ple.project_batch(
-                            &mut states[..1],
+                            &mut states[slot..slot + 1],
                             group.each_mut().map(|(x, _)| &mut x[0]),
                             emb.each_ref(),
                         );
@@ -429,10 +462,13 @@ impl Model {
                 };
                 for (x, emb) in tail {
                     if parallel {
-                        self.ple
-                            .project_batch(&mut states[..N], x.each_mut(), emb.each_ref());
+                        self.ple.project_batch(
+                            &mut states[slot..slot + N],
+                            x.each_mut(),
+                            emb.each_ref(),
+                        );
                     } else if N == 1 {
-                        self.ple.step(&mut states[0], &mut x[0], &emb[0])
+                        self.ple.step(&mut states[slot], &mut x[0], &emb[0])
                     } else {
                         self.ple
                             .step6(states, x, emb.as_slice().try_into().unwrap())
@@ -445,7 +481,7 @@ impl Model {
                 Block::Gdn(b) => {
                     tile_block(
                         b,
-                        (&mut gdn[l - l / 4][..N]).try_into().unwrap(),
+                        (&mut gdn[l - l / 4][slot..slot + N]).try_into().unwrap(),
                         &mut tile,
                         &mut stages[0],
                         schedule,
@@ -453,7 +489,7 @@ impl Model {
                     times[1] += timer.elapsed();
                 }
                 Block::Qsa(b) => {
-                    let cache: &mut [_; N] = (&mut qsa[l / 4][..N]).try_into().unwrap();
+                    let cache: &mut [_; N] = (&mut qsa[l / 4][slot..slot + N]).try_into().unwrap();
                     let skip = if l + 1 == self.layers.len() {
                         unscored
                     } else {
@@ -522,7 +558,8 @@ impl Model {
         }
         let mut states: [ple::State; 6] = Default::default();
         let mut seq = ids.to_vec();
-        let prompt = ids[0].len();
+        let prompt = ids.iter().map(Vec::len).min().unwrap();
+        let offsets: [usize; N] = std::array::from_fn(|i| ids[i].len() - prompt);
         let start = Instant::now();
         let prefix = if execution.prefix && N == 6 {
             shared_prefix(ids)
@@ -544,8 +581,45 @@ impl Model {
         let mut recovery_time = Duration::ZERO;
         let mut checkpoint_time = Duration::ZERO;
         while pos < prompt + count - 1 {
+            // Once the common prefix has been forked, advance longer rows
+            // independently. The remaining suffixes have equal lengths, but
+            // all token lookups and attention positions stay local to each row.
+            if pos == prefix && offsets.iter().any(|&n| n != 0) {
+                let now = Instant::now();
+                for (slot, extra) in offsets.into_iter().enumerate() {
+                    let stop = prefix + extra;
+                    for begin in (prefix..stop).step_by(30) {
+                        let end = (begin + 30).min(stop);
+                        self.tile::<1, N>(
+                            Pass {
+                                r,
+                                table,
+                                seq: &seq,
+                                slot,
+                                offsets: [0; N],
+                                seq_prompt: stop,
+                                unscored: if execution.prune { end - begin } else { 0 },
+                                execution: &execution,
+                                gdn: &mut gdn,
+                                qsa: &mut qsa,
+                                states: &mut states,
+                                times: &mut times,
+                                stages: &mut stages,
+                            },
+                            begin,
+                            end,
+                        )?;
+                    }
+                }
+                println!(
+                    "prompt_lengths={:?} extra_tokens={} extra_ms={:.2}",
+                    ids.iter().map(Vec::len).collect::<Vec<_>>(),
+                    offsets.iter().sum::<usize>(),
+                    now.elapsed().as_secs_f64() * 1000.
+                );
+            }
             // On a miss replay only committed inputs, without scoring them twice.
-            let replay = pos >= prompt && pos + 1 < seq[0].len();
+            let replay = execution.lookup && pos >= prompt && pos + 1 < seq[0].len();
             let mut snapshot = None;
             if execution.lookup && !replay && pos >= resume && prompt + count - 1 - pos >= 6 {
                 if let Some(guess) = draft(&seq[0]) {
@@ -581,6 +655,8 @@ impl Model {
                 r,
                 table,
                 seq: &seq,
+                slot: 0,
+                offsets: if pos < prefix { [0; N] } else { offsets },
                 seq_prompt: prompt,
                 unscored: if !execution.prune || snapshot.is_some() {
                     0
@@ -707,7 +783,7 @@ impl Model {
             println!("prefill={kind} mix_ms={mix:.2} attention_ms={attn:.2} ffn_ms={ffn:.2}");
         }
         for (i, s) in seq.iter_mut().enumerate() {
-            s.drain(..prompt);
+            s.drain(..ids[i].len());
             println!("seq={i} ids={s:?}");
         }
         Ok(seq)
@@ -719,7 +795,10 @@ fn validates_ids() {
     for s in ["", "\n", "-1", "248320", "3\n5"] {
         assert!(tokens(s, 1).is_err())
     }
-    assert!(tokens("1 2\n3", 2).is_err());
+    assert!(tokens("1 2\n3", 2).is_ok());
+    assert!(tokens("1 2\n ", 2).is_err());
+    assert_eq!(shared_prefix(&[vec![1; 30], vec![1; 7]]), 6);
+    assert_eq!(shared_prefix(&[vec![1; 30], vec![1]]), 0);
 }
 
 #[test]
