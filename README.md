@@ -25,6 +25,9 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [Q8_0 の6入力の並べ替え](profiles/m1-qwen4/rust-pack-q8.md) は `QROX_PACK_Q8=1` で全6列積、`head` で語彙出力層に適用する。対象の x86_64 ビルドでは[起動時に VNNI の幅を自動選択](profiles/rust-q8-vnni.md)する。他の環境の既定は無効。
 
 [GDN の連続6位置の状態更新](profiles/m1-qwen4/rust-gdn-temporal.md) は `QROX_GDN_TEMPORAL=1` で有効になる。
+
+[Blood の Q8_0 量子化と長文の出力比較](profiles/m1-qwen4/blood-quant.md) では llama.cpp の重み再配置の影響を層ごとに測定した。
+
 [Blood で入力行から JSON の次の値を先読みする試作](profiles/m1-qwen4/rust-template.md) はビルド時に `QROX_BLOOD=1`、生成時に `QROX_TEMPLATE=1` を指定する。モデルによる検証と状態復元は Rust が行う。
 
 [6並列での Blood の候補選択と Expert の共有](profiles/m1-qwen4/rust-template6.md) は `QROX_TEMPLATE_ONLY=1` と `QROX_FFN36=1` で個別に試せる。

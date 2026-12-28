@@ -1,0 +1,35 @@
+namespace qrox_gdn
+
+// Finite scaled Q8_0 activation in [-127,127].
+priv fn nearest_even(v: f32) -> i8 {
+    // At 1.5 * 2^23 the FP32 spacing is one on both sides.
+    // The addition rounds to an integer and subtraction is exact.
+    let bias: f32 = 12582912.0
+    let rounded: f32 = (v + bias) - bias
+    rounded.to_i32().to_i8()
+}
+
+// Return the unrounded scale. The Rust caller handles f16 storage.
+@export("qrox_quant_even")
+pub fn quant_even(x: [f32], mut dst: [i8]) -> f32 {
+    assert x.len() == 32 && dst.len() == 32
+    let peak: f32 = 0.0
+    for i in 0..32 {
+        let a = std.f32.abs(x[i])
+        if peak < a { peak = a }
+    }
+    let scale = peak / 127.0
+    let inv: f32 = 0.0
+    if scale > 0.0 { inv = 1.0 / scale }
+    for i in 0..32 { dst[i] = nearest_even(x[i] * inv) }
+    scale
+}
+
+test "Q8_0 nearest even signed half steps" {
+    for i in 0..127 {
+        let v = i.to_f32() + 0.5
+        let expected = (i + i % 2).to_i32()
+        assert nearest_even(v).to_i32() == expected
+        assert nearest_even(0.0-v).to_i32() == 0-expected
+    }
+}

@@ -15,6 +15,7 @@ fn scale_bits(x: f32) -> u16 {
     ((bits - 0x38000000 + 0xfff + ((bits >> 13) & 1)) >> 13) as u16
 }
 thread_local! {
+    pub(crate) static Q8_EVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static SIMD_QUANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -55,6 +56,9 @@ pub(crate) fn peak<const N: usize>(x: &[f32; N]) -> f32 {
 }
 
 pub fn quant(x: &[f32; 32]) -> Block {
+    if Q8_EVEN.get() {
+        return even_block(x);
+    }
     if SIMD_QUANT.get() {
         fast_quant(x)
     } else {
@@ -231,5 +235,82 @@ fn batched_shared_expert_matches_six_independent_projections() {
         for (row, want) in got.iter().zip(expected) {
             assert_eq!(row[i], want);
         }
+    }
+}
+
+#[test]
+fn q8_even_native_ties() {
+    let mut x = [127.; 32];
+    x[..6].copy_from_slice(&[-2.5, -1.5, -0.5, 0.5, 1.5, 2.5]);
+    let old = Q8_EVEN.replace(true);
+    let q = quant(&x);
+    Q8_EVEN.set(old);
+    assert_eq!(q.values[..6], [-2, -2, 0, 0, 2, 2]);
+}
+
+#[cfg(qrox_blood)]
+fn even_block(x: &[f32; 32]) -> Block {
+    #[link(name = "qrox_template", kind = "static")]
+    unsafe extern "C" {
+        fn qrox_quant_even(x: *const f32, n: usize, dst: *mut i8, len: usize) -> f32;
+        fn blood_last_trap_code() -> i32;
+    }
+    let mut values = [0; 32];
+    // SAFETY: disjoint, live fixed-size arrays match the Blood slice ABI.
+    let d = unsafe {
+        let d = qrox_quant_even(x.as_ptr(), 32, values.as_mut_ptr(), 32);
+        assert_eq!(blood_last_trap_code(), 0, "Blood Q8 trap");
+        d
+    };
+    Block {
+        scale: scale_bits(d).to_le_bytes(),
+        values,
+    }
+}
+#[cfg(not(qrox_blood))]
+fn even_block(x: &[f32; 32]) -> Block {
+    let d = peak(x) / 127.;
+    let inv = if d == 0. { 0. } else { d.recip() };
+    Block {
+        scale: scale_bits(d).to_le_bytes(),
+        values: x.map(|v| (v * inv).round_ties_even() as i8),
+    }
+}
+
+#[test]
+fn even_matches_float_reference() {
+    for k in 0..1024 {
+        let x = std::array::from_fn(|i| ((i * k) as f32).sin() * k as f32);
+        let d = x.iter().fold(0f32, |m, t| m.max(t.abs())) / 127.;
+        let inv = if d == 0. { 0. } else { d.recip() };
+        let q = even_block(&x);
+        assert_eq!(q.scale, scale_bits(d).to_le_bytes());
+        assert_eq!(q.values, x.map(|v| (v * inv).round_ties_even() as i8));
+    }
+}
+
+#[test]
+#[ignore = "microbenchmark"]
+fn profile_even_block() {
+    use std::{hint::black_box, time::Instant};
+    let input: Vec<[f32; 32]> = (0..512)
+        .map(|k| std::array::from_fn(|i| ((i * 53 + k * 17) as f32).sin()))
+        .collect();
+    for even in [false, true, true, false] {
+        let start = Instant::now();
+        for _ in 0..2000 {
+            for x in &input {
+                black_box(if even {
+                    even_block(black_box(x))
+                } else {
+                    fast_quant(black_box(x))
+                });
+            }
+        }
+        eprintln!(
+            "blood={} ties_even={even} ns/block={:.2}",
+            cfg!(qrox_blood),
+            start.elapsed().as_nanos() as f64 / 1_024_000.
+        );
     }
 }

@@ -187,6 +187,9 @@ pub fn run(
         .collect::<io::Result<Vec<_>>>()?;
     let serial_six = flags("QROX_SERIAL_SIX", "0")?;
     let prune_flags = flags("QROX_PRUNE_LAST", "1")?;
+    let [even] = flags("QROX_Q8_EVEN", "0")?
+        .try_into()
+        .map_err(|_| invalid())?;
     let simd_quant = flags(
         "QROX_SIMD_QUANT",
         if NATIVE_VNNI || cfg!(target_arch = "aarch64") {
@@ -419,10 +422,11 @@ pub fn run(
         let share = share_q45[round % share_q45.len()];
         println!("share_q45={share}");
         let simd = simd_quant[round % simd_quant.len()];
-        println!("simd_quant={simd}");
+        println!("simd_quant={simd} q8_even={even}");
         pool.broadcast(|_| {
             crate::moe::SHARE_Q45.set(share);
             crate::shared::SIMD_QUANT.set(simd);
+            crate::shared::Q8_EVEN.set(even);
             crate::moe::FIXED_K.set([fixed.0, fixed.1]);
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);
@@ -990,6 +994,21 @@ impl Model {
         } else {
             0
         };
+        let reference = if N == 1 && end == seq_prompt {
+            std::env::var_os("QROX_REFERENCE")
+                .map(std::fs::read)
+                .transpose()?
+        } else {
+            None
+        };
+        if let Some(bytes) = &reference {
+            if bytes.len() != self.layers.len() * 8192 * 4 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "wrong QROX_REFERENCE size",
+                ));
+            }
+        }
         for (l, m) in self.layers.iter().enumerate() {
             if l == 1 {
                 let timer = Instant::now();
@@ -1057,6 +1076,21 @@ impl Model {
                     );
                     times[2] += timer.elapsed();
                 }
+            }
+            if let Some(bytes) = &reference {
+                let row = &bytes[l * 32768..(l + 1) * 32768];
+                let mut err = 0.;
+                let mut norm = 0.;
+                for (x, y) in tile.last().unwrap().0[0]
+                    .as_flattened()
+                    .iter()
+                    .zip(row.chunks_exact(4))
+                {
+                    let y = f32::from_le_bytes(y.try_into().unwrap()) as f64;
+                    err += (*x as f64 - y).powi(2);
+                    norm += y * y;
+                }
+                eprintln!("layer={l} rel_l2={:.8}", (err / norm).sqrt());
             }
         }
 
