@@ -1357,12 +1357,16 @@ mod panel_reduce {
     #[test]
     fn bitwise() {
         compare::<1>(5, 1);
+        compare::<8>(12, 1);
+        compare::<16>(17, 1);
         compare::<64>(16, 1);
         compare::<128>(4, 1);
     }
     #[test]
     #[ignore = "single-thread Q8_0 projection timing"]
     fn profile() {
+        compare::<8>(512, 62);
+        compare::<16>(128, 82);
         compare::<64>(8, 102);
         compare::<64>(768, 22);
         compare::<128>(128, 42);
