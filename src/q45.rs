@@ -129,10 +129,25 @@ fn dot<const N: usize>(w: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
 ))]
 #[inline(always)]
 fn dot<const N: usize>(w: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
+    shared_dot(w, [x], s)[0]
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
+#[inline(always)]
+fn shared_dot<const N: usize, const C: usize>(
+    w: &[u8; N],
+    x: [&Input; C],
+    s: &[u8; 8],
+) -> [i32; C] {
     use core::arch::x86_64::*;
     // Duplicate a low plane into two halves, then select its low and high nibbles.
     unsafe {
-        let mut acc = _mm512_setzero_si512();
+        let mut acc = [_mm512_setzero_si512(); C];
         let shift = _mm512_set_epi32(4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0);
         let scales = _mm_cvtepu8_epi16(_mm_loadl_epi64(s.as_ptr().cast()));
         // Each VNNI lane is bounded by 4 * 31 * 128, so packing into
@@ -161,17 +176,27 @@ fn dot<const N: usize>(w: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
                         _mm512_set1_epi8(16),
                     );
                 }
-                let y = _mm512_loadu_si512(x.q.as_ptr().add(64 * j).cast());
-                _mm512_dpbusd_epi32(_mm512_setzero_si512(), q, y)
+                q
             };
-            let packed = _mm512_packs_epi32(group(pair * 2), group(pair * 2 + 1));
+            let lo = group(pair * 2);
+            let hi = group(pair * 2 + 1);
             let coeff = _mm512_permutexvar_epi16(
                 _mm512_add_epi16(indices, _mm512_set1_epi16((pair * 4) as i16)),
                 _mm512_castsi128_si512(scales),
             );
-            acc = _mm512_dpwssd_epi32(acc, packed, coeff);
+            for c in 0..C {
+                let p = x[c].q.as_ptr().add(pair * 128);
+                let a =
+                    _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, _mm512_loadu_si512(p.cast()));
+                let b = _mm512_dpbusd_epi32(
+                    _mm512_setzero_si512(),
+                    hi,
+                    _mm512_loadu_si512(p.add(64).cast()),
+                );
+                acc[c] = _mm512_dpwssd_epi32(acc[c], _mm512_packs_epi32(a, b), coeff);
+            }
         }
-        _mm512_reduce_add_epi32(acc)
+        acc.map(|v| _mm512_reduce_add_epi32(v))
     }
 }
 
@@ -287,6 +312,57 @@ pub fn matvec_group<const N: usize, const K: usize, const R: usize, const C: usi
         }
         for i in 0..C {
             y[i][j] = acc[i];
+        }
+    }
+    true
+}
+/// Share the two decoded weight planes across a complete Expert group.
+/// Sum adjacent Q8_K correction terms once per activation, outside the row loop.
+pub fn matvec_shared<const N: usize, const K: usize, const R: usize, const C: usize>(
+    w: &[u8],
+    x: &[[Input; K]; C],
+    y: &mut [[f32; R]; C],
+) -> bool {
+    if !matches!(C, 2..=6)
+        || !matches!(K, 2 | 8)
+        || !matches!(N, 144 | 176)
+        || R.checked_mul(K * N) != Some(w.len())
+    {
+        return false;
+    }
+    let sums: [[[i16; 8]; C]; K] = core::array::from_fn(|k| {
+        core::array::from_fn(|c| {
+            core::array::from_fn(|j| x[c][k].sums[2 * j].wrapping_add(x[c][k].sums[2 * j + 1]))
+        })
+    });
+    for (j, row) in w.chunks_exact(K * N).enumerate() {
+        let mut acc = [0.; C];
+        for (k, b) in row.as_chunks::<N>().0.iter().enumerate() {
+            let (s, m) = factors(b);
+            let d = half([b[0], b[1]]);
+            let dm = half([b[2], b[3]]);
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512bw",
+                target_feature = "avx2"
+            ))]
+            let dots = shared_dot::<N, C>(b, core::array::from_fn(|c| &x[c][k]), &s);
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512bw",
+                target_feature = "avx2"
+            )))]
+            let dots: [i32; C] = core::array::from_fn(|c| dot(b, &x[c][k], &s));
+            for c in 0..C {
+                let scale = x[c][k].d;
+                acc[c] +=
+                    d * scale * dots[c] as f32 - dm * scale * compact_bias(&sums[k][c], &m) as f32;
+            }
+        }
+        for c in 0..C {
+            y[c][j] = acc[c];
         }
     }
     true

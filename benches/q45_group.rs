@@ -48,6 +48,8 @@ fn bench<const B: usize, const K: usize, const R: usize, const C: usize>() {
                         &mut out[C - 1]
                     ));
                 }
+            } else if C == 6 || C==2 {
+                assert!(q45::matvec_shared::<B,K,R,C>(black_box(&w),black_box(&x),&mut out));
             } else if C == 1 {
                 assert!(q45::matvec_fixed::<B, K>(
                     black_box(&w),
@@ -87,6 +89,10 @@ fn main() {
     for_width::<176>();
 }
 fn for_width<const B: usize>() {
+    bench::<B, 8, 512, 2>();
+    bench::<B, 2, 2048, 2>();
+    bench::<B, 8, 512, 6>();
+    bench::<B, 2, 2048, 6>();
     bench::<B, 8, 512, 1>();
     bench::<B, 2, 2048, 1>();
     bench::<B, 8, 512, 3>();

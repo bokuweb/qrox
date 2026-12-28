@@ -196,6 +196,7 @@ pub fn run(
     let key_flags = flags("QROX_QSA_KEYS", "0")?;
     let prefix_flags = flags("QROX_PREFIX", "1")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
+    let share_q45 = flags("QROX_SHARE_Q45", "0")?;
     let wide_q45_flags = flags("QROX_WIDE_Q45", "0")?;
     // Both fixed widths won on two AMD VNNI hosts. Keep other CPUs opt-in.
     #[cfg(all(
@@ -383,9 +384,12 @@ pub fn run(
         let fixed = (fixed4[round % fixed4.len()], fixed5[round % fixed5.len()]);
         println!("fixed_q4={} fixed_q5={}", fixed.0, fixed.1);
         println!("gdn_pair={pair} gdn_reg={reg}");
+        let share = share_q45[round % share_q45.len()];
+        println!("share_q45={share}");
         let simd = simd_quant[round % simd_quant.len()];
         println!("simd_quant={simd}");
         pool.broadcast(|_| {
+            crate::moe::SHARE_Q45.set(share);
             crate::shared::SIMD_QUANT.set(simd);
             crate::moe::FIXED_K.set([fixed.0, fixed.1]);
             gdn::PAIR_ROWS.set(pair);

@@ -124,6 +124,7 @@ fn route_tile<const R: usize, const N: usize>(
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static SHARE_Q45: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static FIXED_K: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
 }
 
@@ -172,6 +173,29 @@ impl Matrix {
                     out[offset..].first_chunk_mut().unwrap()
                 ));
                 offset += 3;
+            }
+        }
+        if matches!(self.0, 12 | 13) && SHARE_Q45.get() {
+            macro_rules! apply_shared {
+                ($c:literal) => {{
+                    let q = x[offset..].first_chunk::<$c>().unwrap();
+                    let dst = out[offset..].first_chunk_mut::<$c>().unwrap();
+                    assert!(if self.0 == 12 {
+                        q45::matvec_shared::<144, K, R, $c>(&self.1, q, dst)
+                    } else {
+                        q45::matvec_shared::<176, K, R, $c>(&self.1, q, dst)
+                    });
+                    offset += $c;
+                }};
+            }
+            while x.len() - offset >= 2 {
+                match x.len() - offset {
+                    2 => apply_shared!(2),
+                    3 => apply_shared!(3),
+                    4 | 7 => apply_shared!(4),
+                    5 => apply_shared!(5),
+                    _ => apply_shared!(6),
+                }
             }
         }
         if wide && (self.0 == 13 || (self.0 == 12 && (K == 2 || cfg!(target_arch = "x86_64")))) {
@@ -861,6 +885,11 @@ fn grouped_projections_match_individual_experts() {
             for n in (1..=9).chain([30]) {
                 let mut actual = vec![[0.; ROWS]; n];
                 m.project_group(&inputs[..n], &mut actual, true);
+                assert_eq!(actual, expected[..n], "kind={kind} K={K} sequences={n}");
+                actual.fill([f32::NAN; ROWS]);
+                let old = SHARE_Q45.replace(true);
+                m.project_group(&inputs[..n], &mut actual, false);
+                SHARE_Q45.set(old);
                 assert_eq!(actual, expected[..n], "kind={kind} K={K} sequences={n}");
             }
         }
