@@ -852,22 +852,116 @@ fn block<A: Attention, const N: usize>(
         )
     }
 }
+// Include the 48 prompt positions that can serve as worked examples.
+// Reverse insertion keeps the oldest eight exact hits, even on collisions.
+struct PromptIndex {
+    offset: usize,
+    heads: Vec<u16>,
+    next: Vec<u16>,
+}
+
+impl PromptIndex {
+    const NONE: u16 = u16::MAX;
+
+    fn new(prompt: &[u64]) -> Self {
+        let offset = prompt.len().saturating_sub(8192 + 48);
+        let source = &prompt[offset..];
+        let mut index = Self {
+            offset,
+            heads: vec![Self::NONE; source.len().next_power_of_two().clamp(16, 4096)],
+            next: vec![Self::NONE; source.len()],
+        };
+        for (i, w) in source.windows(4).enumerate().rev() {
+            let bucket = index.bucket(w);
+            index.next[i] = index.heads[bucket];
+            index.heads[bucket] = i as u16;
+        }
+        index
+    }
+
+    fn bucket(&self, w: &[u64]) -> usize {
+        let key = w[0] ^ w[1].rotate_left(13) ^ w[2].rotate_left(27) ^ w[3].rotate_left(41);
+        (key.wrapping_mul(0x9e3779b97f4a7c15) >> 48) as usize & (self.heads.len() - 1)
+    }
+}
+
+fn source_hits<'a>(
+    index: Option<&'a PromptIndex>,
+    source: &'a [u64],
+    end: usize,
+    needle: &'a [u64],
+) -> impl Iterator<Item = usize> + 'a {
+    let start = end - source.len();
+    let mut pos = index.map_or(0, |idx| idx.heads[idx.bucket(needle)]);
+    let mut scan = 1;
+    std::iter::from_fn(move || loop {
+        let i = if let Some(idx) = index {
+            if pos == PromptIndex::NONE {
+                return None;
+            }
+            let absolute = idx.offset + pos as usize;
+            if absolute + 4 > end {
+                return None;
+            }
+            pos = idx.next[pos as usize];
+            if absolute <= start {
+                continue;
+            }
+            absolute - start
+        } else {
+            let i = scan;
+            if i + 4 > source.len() {
+                return None;
+            }
+            scan += 1;
+            i
+        };
+        if &source[i..i + 4] == needle {
+            return Some(i);
+        }
+    })
+    .take(8)
+}
+
+#[test]
+fn prompt_index_preserves_hits() {
+    for len in [0usize, 3, 4, 5, 95, 8192, 8193, 8240, 9100] {
+        let mut ids: Vec<_> = (0..len as u64)
+            .map(|i| if i % 37 < 10 { i % 37 } else { i })
+            .collect();
+        if len > 100 {
+            ids[len - 10..].fill(u64::MAX);
+        }
+        let index = PromptIndex::new(&ids);
+        for end in len.saturating_sub(48)..=len {
+            let source = &ids[end.saturating_sub(8192)..end];
+            for needle in [&[1, 2, 3, 4][..], &[u64::MAX; 4], &[4; 4]]
+                .into_iter()
+                .chain(source.windows(4).rev().take(2))
+            {
+                let expected = source
+                    .windows(4)
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(_, w)| *w == needle)
+                    .map(|(i, _)| i)
+                    .take(8);
+                assert!(source_hits(Some(&index), source, end, needle).eq(expected));
+            }
+        }
+    }
+}
+
 // Match two consecutive source rows in the recent output. Learn the separator
 // from the output, including when the prompt already contains a worked row.
-fn record_draft(ids: &[u64], prompt: usize) -> Option<[u64; 5]> {
+fn record_draft(ids: &[u64], prompt: usize, index: Option<&PromptIndex>) -> Option<[u64; 5]> {
     ids.get(..prompt)?;
     let n = ids.len();
     let mut result = None;
     for a in n.saturating_sub(96).max(prompt.saturating_sub(48))..=n.checked_sub(8)? {
         let end = a.min(prompt);
         let source = &ids[end.saturating_sub(8192)..end];
-        for (i, _) in source
-            .windows(4)
-            .enumerate()
-            .skip(1)
-            .filter(|(_, window)| *window == &ids[a..a + 4])
-            .take(8)
-        {
+        for i in source_hits(index, source, end, &ids[a..a + 4]) {
             let delim = source[i - 1];
             let Some(w @ 4..=32) = source[i..].iter().take(33).position(|&x| x == delim) else {
                 continue;
@@ -929,16 +1023,16 @@ fn record_crosses_separators() {
         seq.extend(&expected);
         for k in 3..=64 {
             assert_eq!(
-                record_draft(&seq[..n + k], n)
+                record_draft(&seq[..n + k], n, None)
                     .as_ref()
                     .map(|v| v.as_slice()),
                 Some(&expected[k..k + 5]),
                 "k={k}"
             );
         }
-        assert_eq!(record_draft(&seq[..n + 65], n), None);
+        assert_eq!(record_draft(&seq[..n + 65], n, None), None);
         seq[n + 3] = 999;
-        assert_eq!(record_draft(&seq[..n + 6], n), None);
+        assert_eq!(record_draft(&seq[..n + 6], n, None), None);
     }
 }
 
@@ -948,11 +1042,11 @@ fn record_requires_evidence() {
     let n = ids.len();
     ids.extend([1, 2, 3, 4, 77, 5, 6, 7]);
     for k in 0..ids.len() {
-        assert_eq!(record_draft(&ids[..k], n), None);
+        assert_eq!(record_draft(&ids[..k], n, None), None);
     }
-    assert_eq!(record_draft(&ids, n), Some([8, 77, 9, 10, 11]));
+    assert_eq!(record_draft(&ids, n, None), Some([8, 77, 9, 10, 11]));
     ids.splice(..0, [0, 1, 2, 3, 4, 0, 5, 6, 7, 8, 0, 9, 10, 99, 12, 0]);
-    assert_eq!(record_draft(&ids, n * 2), None);
+    assert_eq!(record_draft(&ids, n * 2, None), None);
 }
 
 #[cfg(qrox_blood)]
@@ -1051,14 +1145,15 @@ fn propose(
     columns: bool,
     template: bool,
     only: bool,
+    index: Option<&PromptIndex>,
 ) -> Option<[u64; 5]> {
     if records {
-        if let Some(g) = record_draft(row, prompt) {
+        if let Some(g) = record_draft(row, prompt, index) {
             return Some(g);
         }
     }
     if columns {
-        if let Some(g) = column_draft(row, prompt) {
+        if let Some(g) = column_draft(row, prompt, index) {
             return Some(g);
         }
     }
@@ -1075,7 +1170,7 @@ fn propose(
 
 // Match adjacent input rows to two output records. Use the observed
 // separator and trailing field, never predict the free-form middle.
-fn column_draft(ids: &[u64], prompt: usize) -> Option<[u64; 5]> {
+fn column_draft(ids: &[u64], prompt: usize, index: Option<&PromptIndex>) -> Option<[u64; 5]> {
     ids.get(..prompt)?;
     let n = ids.len();
     let mut result = None;
@@ -1083,13 +1178,7 @@ fn column_draft(ids: &[u64], prompt: usize) -> Option<[u64; 5]> {
         let end = b.min(prompt);
         let offset = end.saturating_sub(8192);
         let source = &ids[offset..end];
-        for (j, _) in source
-            .windows(4)
-            .enumerate()
-            .skip(1)
-            .filter(|(_, w)| *w == &ids[b..b + 4])
-            .take(8)
-        {
+        for j in source_hits(index, source, end, &ids[b..b + 4]) {
             let delim = source[j - 1];
             let Some(width @ 7..=96) = source[j..].iter().take(97).position(|&x| x == delim) else {
                 continue;
@@ -1622,6 +1711,9 @@ impl Model {
         // Keep a bounded tile of prompt states. Visit each layer in sequence
         // order so recurrent state and KV positions match incremental decoding.
         let mut pos = 0;
+        let indices: [_; N] = std::array::from_fn(|i| {
+            (execution.records || execution.columns).then(|| PromptIndex::new(&ids[i]))
+        });
         let mut attempts = 0;
         let mut accepted = 0;
         let mut resume = prompt;
@@ -1734,7 +1826,8 @@ impl Model {
                     if let Some(guesses) = seq
                         .iter()
                         .zip(ids.iter())
-                        .map(|(row, input)| {
+                        .zip(&indices)
+                        .map(|((row, input), index)| {
                             propose(
                                 row,
                                 input.len(),
@@ -1742,6 +1835,7 @@ impl Model {
                                 execution.columns,
                                 execution.template,
                                 execution.template_only,
+                                index.as_ref(),
                             )
                         })
                         .collect::<Option<Vec<_>>>()
@@ -2203,67 +2297,83 @@ fn replay_columns() {
             )
         };
         assert_eq!(prompts.len(), outputs.len());
-        for (columns, want) in [false, true].into_iter().zip(expected) {
-            let mut rows = prompts.clone();
-            for (row, output) in rows.iter_mut().zip(&outputs) {
-                row.push(output[0]);
-            }
-            let mut attempts = 0;
-            let mut accepted = 0;
-            let mut steps = 0;
-            let mut cooldown = 0;
-            let start = Instant::now();
-            loop {
-                let n = rows[0].len() - prompts[0].len();
-                if n == outputs[0].len() {
-                    break;
+        for indexed in [false, true] {
+            for (columns, want) in [false, true].into_iter().zip(expected) {
+                let mut rows = prompts.clone();
+                for (row, output) in rows.iter_mut().zip(&outputs) {
+                    row.push(output[0]);
                 }
-                steps += 1;
-                let guesses = if cooldown == 0 && n + 6 <= outputs[0].len() {
-                    rows.iter()
-                        .zip(&prompts)
-                        .map(|(row, p)| propose(row, p.len(), true, columns, !columns, false))
-                        .collect::<Option<Vec<_>>>()
-                } else {
-                    None
-                };
-                if let Some(guesses) = guesses {
-                    let mut advance = None;
-                    for ((row, out), g) in rows.iter_mut().zip(&outputs).zip(guesses) {
-                        attempts += 1;
-                        row.extend(g);
-                        let kept = commit_draft(row, out[n..n + 6].try_into().unwrap());
-                        if let Some(k) = advance {
-                            assert_eq!(k, kept);
-                        }
-                        advance = Some(kept);
-                        accepted += kept - 1;
-                        if kept < 6 {
-                            cooldown = 9;
-                        }
+                let mut attempts = 0;
+                let mut accepted = 0;
+                let mut steps = 0;
+                let mut cooldown = 0;
+                let start = Instant::now();
+                let indices = prompts
+                    .iter()
+                    .map(|p| indexed.then(|| PromptIndex::new(p)))
+                    .collect::<Vec<_>>();
+                loop {
+                    let n = rows[0].len() - prompts[0].len();
+                    if n == outputs[0].len() {
+                        break;
                     }
-                } else {
-                    if cooldown > 0 {
-                        cooldown -= 1;
-                    }
-                    for (row, out) in rows.iter_mut().zip(&outputs) {
-                        row.push(out[n]);
+                    steps += 1;
+                    let guesses = if cooldown == 0 && n + 6 <= outputs[0].len() {
+                        rows.iter()
+                            .zip(&prompts)
+                            .zip(&indices)
+                            .map(|((row, p), index)| {
+                                propose(
+                                    row,
+                                    p.len(),
+                                    true,
+                                    columns,
+                                    !columns,
+                                    false,
+                                    index.as_ref(),
+                                )
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    } else {
+                        None
+                    };
+                    if let Some(guesses) = guesses {
+                        let mut advance = None;
+                        for ((row, out), g) in rows.iter_mut().zip(&outputs).zip(guesses) {
+                            attempts += 1;
+                            row.extend(g);
+                            let kept = commit_draft(row, out[n..n + 6].try_into().unwrap());
+                            if let Some(k) = advance {
+                                assert_eq!(k, kept);
+                            }
+                            advance = Some(kept);
+                            accepted += kept - 1;
+                            if kept < 6 {
+                                cooldown = 9;
+                            }
+                        }
+                    } else {
+                        if cooldown > 0 {
+                            cooldown -= 1;
+                        }
+                        for (row, out) in rows.iter_mut().zip(&outputs) {
+                            row.push(out[n]);
+                        }
                     }
                 }
-            }
-            println!(
-                "replay={case} columns={columns} steps={steps} accepted={accepted}/{} us={}",
+                println!(
+                "replay={case} columns={columns} indexed={indexed} steps={steps} accepted={accepted}/{} us={}",
                 attempts * 5,
                 start.elapsed().as_micros()
             );
-            assert_eq!(accepted, want);
-            for ((row, p), out) in rows.iter().zip(&prompts).zip(&outputs) {
-                assert_eq!(&row[p.len()..], out);
+                assert_eq!(accepted, want);
+                for ((row, p), out) in rows.iter().zip(&prompts).zip(&outputs) {
+                    assert_eq!(&row[p.len()..], out);
+                }
             }
         }
     }
 }
-
 #[test]
 fn columns_require_neighboring_source_rows() {
     let mut ids = vec![
@@ -2273,11 +2383,11 @@ fn columns_require_neighboring_source_rows() {
     ids.extend([
         1, 2, 3, 4, 50, 51, 52, 53, 6, 7, 54, 55, 56, 8, 9, 10, 11, 50, 60, 52, 53,
     ]);
-    assert_eq!(column_draft(&ids, n), Some([13, 14, 54, 55, 56]));
-    assert_eq!(column_draft(&ids, ids.len() + 1), None);
+    assert_eq!(column_draft(&ids, n, None), Some([13, 14, 54, 55, 56]));
+    assert_eq!(column_draft(&ids, ids.len() + 1, None), None);
     ids[n - 1] = 98;
-    assert_eq!(column_draft(&ids, n), None);
+    assert_eq!(column_draft(&ids, n, None), None);
     for i in 0..ids.len() {
-        assert_eq!(column_draft(&ids[..i], n.min(i)), None);
+        assert_eq!(column_draft(&ids[..i], n.min(i), None), None);
     }
 }
