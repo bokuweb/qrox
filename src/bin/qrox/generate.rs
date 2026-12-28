@@ -54,6 +54,7 @@ struct Execution {
     lookup: bool,
     template: bool,
     template_only: bool,
+    records: bool,
     reuse: bool,
     parallel_mix: bool,
     parallel_ple: bool,
@@ -262,6 +263,7 @@ pub fn run(
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
     let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
+    let records = flags("QROX_RECORDS", "0")?;
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
     let lookup = flags("QROX_LOOKUP", "0")?;
@@ -475,10 +477,13 @@ pub fn run(
             reuse: grouped && reuse[round % reuse.len()],
             lookup: lookup[round % lookup.len()]
                 || template[round % template.len()]
+                || records[round % records.len()]
                 || only[round % only.len()],
+            records: records[round % records.len()],
             template: template[round % template.len()] || only[round % only.len()],
             template_only: only[round % only.len()],
         };
+        println!("records={}", execution.records);
         println!("verify36={}", execution.verify36);
         println!(
             "ffn36={} template_only={}",
@@ -651,6 +656,109 @@ fn block<A: Attention, const N: usize>(
         )
     }
 }
+// Match two consecutive source rows in the recent output. Learn the separator
+// from the output, including when the prompt already contains a worked row.
+fn record_draft(ids: &[u64], prompt: usize) -> Option<[u64; 5]> {
+    ids.get(..prompt)?;
+    let n = ids.len();
+    let mut result = None;
+    for a in n.saturating_sub(96).max(prompt.saturating_sub(48))..=n.checked_sub(8)? {
+        let end = a.min(prompt);
+        let source = &ids[end.saturating_sub(8192)..end];
+        for (i, _) in source
+            .windows(4)
+            .enumerate()
+            .skip(1)
+            .filter(|(_, window)| *window == &ids[a..a + 4])
+            .take(8)
+        {
+            let delim = source[i - 1];
+            let Some(w @ 4..=32) = source[i..].iter().take(33).position(|&x| x == delim) else {
+                continue;
+            };
+            if ids.get(a..a + w) != Some(&source[i..i + w])
+                || source.get(i + 2 * w + 1) != Some(&delim)
+                || source[i..i + w] == source[i + w + 1..i + 2 * w + 1]
+            {
+                continue;
+            }
+            for b in a + w + 1..=(a + w + 16).min(n - 3) {
+                let glue = &ids[a + w..b];
+                let at = |pos: usize| {
+                    let r = i + (pos - a) / (b - a) * (w + 1);
+                    let col = (pos - a) % (b - a);
+                    if source.get(r + w) != Some(&delim) {
+                        return None;
+                    }
+                    if col < w {
+                        Some(source[r + col])
+                    } else if source.get(r + 2 * w + 1) == Some(&delim) {
+                        Some(glue[col - w])
+                    } else {
+                        None
+                    }
+                };
+                if !(b..n).all(|p| at(p) == Some(ids[p])) {
+                    continue;
+                }
+                let mut guess = [0; 5];
+                if !guess.iter_mut().enumerate().all(|(k, x)| {
+                    if let Some(v) = at(n + k) {
+                        *x = v;
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    continue;
+                }
+                if result.replace(guess).is_some_and(|prev| prev != guess) {
+                    return None;
+                }
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn record_crosses_separators() {
+    for ids in tokens(include_str!("../../../profiles/m1-qwen4/parcel6.ids"), 6).unwrap() {
+        let n = ids.len();
+        let expected: Vec<u64> = ids[25..81]
+            .chunks_exact(7)
+            .flat_map(|r| r[..6].iter().chain(&ids[n - 3..]).copied())
+            .collect();
+        let mut seq = ids;
+        seq.extend(&expected);
+        for k in 3..=64 {
+            assert_eq!(
+                record_draft(&seq[..n + k], n)
+                    .as_ref()
+                    .map(|v| v.as_slice()),
+                Some(&expected[k..k + 5]),
+                "k={k}"
+            );
+        }
+        assert_eq!(record_draft(&seq[..n + 65], n), None);
+        seq[n + 3] = 999;
+        assert_eq!(record_draft(&seq[..n + 6], n), None);
+    }
+}
+
+#[test]
+fn record_requires_evidence() {
+    let mut ids = vec![0, 1, 2, 3, 4, 0, 5, 6, 7, 8, 0, 9, 10, 11, 12, 0];
+    let n = ids.len();
+    ids.extend([1, 2, 3, 4, 77, 5, 6, 7]);
+    for k in 0..ids.len() {
+        assert_eq!(record_draft(&ids[..k], n), None);
+    }
+    assert_eq!(record_draft(&ids, n), Some([8, 77, 9, 10, 11]));
+    ids.splice(..0, [0, 1, 2, 3, 4, 0, 5, 6, 7, 8, 0, 9, 10, 99, 12, 0]);
+    assert_eq!(record_draft(&ids, n * 2), None);
+}
+
 #[cfg(qrox_blood)]
 fn template_draft(ids: &[u64], prompt: usize) -> Option<[u64; 5]> {
     #[link(name = "qrox_template", kind = "static")]
@@ -1300,6 +1408,11 @@ impl Model {
                         .iter()
                         .zip(ids.iter())
                         .map(|(row, input)| {
+                            if execution.records {
+                                if let Some(guess) = record_draft(row, input.len()) {
+                                    return Some(guess);
+                                }
+                            }
                             if execution.template_only {
                                 template_draft(row, input.len())
                             } else if execution.template {
