@@ -43,20 +43,28 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 pub(super) fn multiply<const N: usize>(matrix: &Matrix, x: &[f32]) -> Vec<[f32; N]> {
-    assert!(N == 1 || N == 6);
     assert_eq!(x.len(), N * matrix.width);
-    let blocks = x.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
     let mut out = vec![[0.; N]; matrix.rows];
+    multiply_into(&matrix.blocks, x, &mut out);
+    out
+}
+
+pub(super) fn multiply_into<const N: usize>(
+    weights: &[qrox::q8::Block],
+    x: &[f32],
+    out: &mut [[f32; N]],
+) {
+    assert!(N == 1 || N == 6);
+    let blocks = x.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
     if N == 6 {
         assert!(matvec6(
-            &matrix.blocks,
+            weights,
             &blocks,
             out.as_flattened_mut().as_chunks_mut::<6>().0
         ));
     } else {
-        assert!(matvec(&matrix.blocks, &blocks, out.as_flattened_mut()));
+        assert!(matvec(weights, &blocks, out.as_flattened_mut()));
     }
-    out
 }
 impl Mix {
     fn load(r: &mut (impl Read + Seek), idx: &Index, layer: u32, kind: &str) -> io::Result<Self> {
@@ -236,7 +244,7 @@ impl Attention for gdn::Layer {
 }
 pub struct Linear<A: Attention> {
     attn_mix: Mix,
-    attn: A,
+    pub(super) attn: A,
     ffn_mix: Mix,
     ffn: moe::Layer,
 }

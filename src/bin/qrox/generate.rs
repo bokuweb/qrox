@@ -236,6 +236,7 @@ pub fn run(
     let skip_index = flags("QROX_SKIP_INDEX", "1")?;
     let row_flags = flags("QROX_QSA_ROWS", "0")?;
     let value_flags = flags("QROX_QSA_VALUES", "0")?;
+    let qkv_flags = flags("QROX_QSA_QKV", "0")?;
     let key_flags = flags("QROX_QSA_KEYS", "0")?;
     let branch_flags = flags("QROX_PREFIX_GROUPS", "0")?;
     let prefix_flags = flags("QROX_PREFIX", "1")?;
@@ -389,6 +390,8 @@ pub fn run(
         println!("qsa_rows={qsa_rows}");
         let share_keys = key_flags[round % key_flags.len()];
         let share_values = value_flags[round % value_flags.len()];
+        let fused_qkv = qkv_flags[round % qkv_flags.len()];
+        println!("qsa_qkv={fused_qkv}");
         println!("qsa_keys={share_keys} qsa_values={share_values}");
         println!("qsa_parallel={parallel}");
         if six {
@@ -414,7 +417,10 @@ pub fn run(
         for layer in &mut model.layers {
             let ffn = match layer {
                 Block::Gdn(m) => &mut m.ffn,
-                Block::Qsa(m) => &mut m.ffn,
+                Block::Qsa(m) => {
+                    m.attn.fused_qkv = fused_qkv;
+                    &mut m.ffn
+                }
             };
             ffn.parallel_router = rows;
             ffn.tiled_router = tile;

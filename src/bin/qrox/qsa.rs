@@ -1,7 +1,7 @@
 //! Text-only Qwen4 GQA with four-token pool selection. Positions are consecutive.
 use super::{
     gguf::{Index, Matrix},
-    linear::{multiply, Attention},
+    linear::{multiply, multiply_into, Attention},
 };
 use std::io::{self, Read, Seek};
 
@@ -15,9 +15,8 @@ pub(super) fn dense_only(ids: &[Vec<u64>], count: usize) -> bool {
         .all(|row| row.len().saturating_add(count.saturating_sub(1)) / 4 <= POOLS)
 }
 pub struct Layer {
-    q: Matrix,
-    k: Matrix,
-    v: Matrix,
+    qkv: Matrix,
+    pub(super) fused_qkv: bool,
     out: Matrix,
     qnorm: Vec<f32>,
     knorm: Vec<f32>,
@@ -245,11 +244,33 @@ impl Layer {
         cache.values.push(v);
         (pos, parallel)
     }
+    // All three projections share the same normalized activation and Q8_0 layout.
+    fn projections<const N: usize>(&self, xs: &[[f32; 2048]; N], kv_only: bool) -> Vec<[f32; N]> {
+        let first = if kv_only { 8192 } else { 0 };
+        let weights = &self.qkv.blocks[first * 64..];
+        let mut out = vec![[0.; N]; self.qkv.rows - first];
+        let x = xs.as_flattened();
+        if self.fused_qkv {
+            multiply_into(weights, x, &mut out);
+        } else {
+            for rows in [0..8192, 8192..8704, 8704..9216] {
+                if rows.start >= first {
+                    let range = rows.start - first..rows.end - first;
+                    multiply_into(
+                        &weights[range.start * 64..range.end * 64],
+                        x,
+                        &mut out[range],
+                    );
+                }
+            }
+        }
+        out
+    }
     #[cfg(feature = "runtime")]
     pub(super) fn cache_only<const N: usize>(&self, caches: &mut [Cache], xs: &[[f32; 2048]; N]) {
         assert!(caches.len() == 1 || caches.len() == N);
-        let k = multiply::<N>(&self.k, xs.as_flattened());
-        let v = multiply::<N>(&self.v, xs.as_flattened());
+        let kv = self.projections(xs, true);
+        let (k, v) = kv.split_at(512);
         let sequential = caches.len() == 1;
         for i in 0..N {
             self.append(
@@ -405,9 +426,9 @@ impl Layer {
     fn run<const N: usize>(&self, caches: &mut [Cache], xs: &[[f32; 2048]; N]) -> [[f32; 2048]; N] {
         assert!(caches.len() == 1 || caches.len() == N);
         let sequential = caches.len() == 1;
-        let q = multiply::<N>(&self.q, xs.as_flattened());
-        let k = multiply::<N>(&self.k, xs.as_flattened());
-        let v = multiply::<N>(&self.v, xs.as_flattened());
+        let projections = self.projections(xs, false);
+        let (q, kv) = projections.split_at(8192);
+        let (k, v) = kv.split_at(512);
         let mut gated = vec![0.; N * 4096];
         let attend_row = |i: usize, cache: &mut Cache, dst: &mut [f32]| {
             dst.copy_from_slice(&self.attend(
@@ -458,9 +479,13 @@ impl Attention for Layer {
             }
             Ok(m)
         };
-        let q = matrix("attn_q", 2048, 8192)?;
+        let mut qkv = matrix("attn_q", 2048, 8192)?;
+        qkv.blocks.reserve_exact(1024 * 64);
         let k = matrix("attn_k", 2048, 512)?;
         let v = matrix("attn_v", 2048, 512)?;
+        qkv.rows += k.rows + v.rows;
+        qkv.blocks.extend(k.blocks);
+        qkv.blocks.extend(v.blocks);
         let out = matrix("attn_output", 4096, 2048)?;
         let mut norm = |s, len| -> io::Result<Vec<f32>> {
             let (_, data) = idx.load(r, &name(s), None, [len, 1, 1, 1])?;
@@ -473,9 +498,8 @@ impl Attention for Layer {
                 .collect())
         };
         Ok(Self {
-            q,
-            k,
-            v,
+            qkv,
+            fused_qkv: false,
             out,
             qnorm: norm("attn_q_norm", 256)?,
             knorm: norm("attn_k_norm", 256)?,
@@ -594,9 +618,8 @@ fn test_layer() -> Layer {
         blocks: vec![],
     };
     Layer {
-        q: empty(),
-        k: empty(),
-        v: empty(),
+        qkv: empty(),
+        fused_qkv: false,
         out: empty(),
         qnorm: vec![1.; 256],
         knorm: vec![1.; 256],
@@ -1044,4 +1067,94 @@ fn profile_dense_index() {
                 run::<6>(&m, start);
             }
         });
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "release timing, optional QROX_FIRST_SHARD"]
+fn profile_qkv() {
+    fn measure<const N: usize>(layer: &mut Layer, real: bool) {
+        for kv_only in [false, true] {
+            let mut times = [vec![], vec![]];
+            for t in 0..44 {
+                let x: [_; N] = std::array::from_fn(|i| crate::gdn::sample(t * N + i));
+                let mut results = [vec![], vec![]];
+                for mode in [t % 2, 1 - t % 2] {
+                    layer.fused_qkv = mode == 1;
+                    let start = std::time::Instant::now();
+                    results[mode] = layer.projections(&x, kv_only);
+                    if t >= 4 {
+                        times[mode].push(start.elapsed().as_nanos());
+                    }
+                }
+                for (a, b) in results[0]
+                    .as_flattened()
+                    .iter()
+                    .zip(results[1].as_flattened())
+                {
+                    assert!(a.is_finite());
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+            let [split, fused] = times.map(|mut v| {
+                v.sort_unstable();
+                (v[19] + v[20]) / 2
+            });
+            eprintln!("qkv real={real} n={N} kv_only={kv_only} split_ns={split} fused_ns={fused}");
+        }
+        if real {
+            let x: [_; N] = std::array::from_fn(crate::gdn::sample);
+            let mut run = |fused| {
+                layer.fused_qkv = fused;
+                layer.run(&mut [Cache::default()], &x)
+            };
+            assert_eq!(run(false), run(true));
+        }
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.broadcast(|_| {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        {
+            crate::parallel::PACK_MIN_ROWS.set(0);
+            crate::parallel::vnni::ZMM.set(true);
+        }
+    });
+    pool.install(|| {
+        let path = std::env::var_os("QROX_FIRST_SHARD");
+        let real = path.is_some();
+        let mut layer = if let Some(path) = path {
+            let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+            let idx = Index::scan(&mut r).unwrap();
+            Layer::load(&idx, &mut r, 3).unwrap()
+        } else {
+            let mut layer = test_layer();
+            let mut seed = 12345u32;
+            layer.qkv = Matrix {
+                width: 2048,
+                rows: 9216,
+                blocks: (0..9216 * 64)
+                    .map(|_| qrox::q8::Block {
+                        scale: 0x2100u16.to_le_bytes(),
+                        values: std::array::from_fn(|_| {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            (seed >> 24) as i8
+                        }),
+                    })
+                    .collect(),
+            };
+            layer
+        };
+        measure::<1>(&mut layer, real);
+        measure::<6>(&mut layer, real);
+    });
 }
