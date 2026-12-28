@@ -1050,16 +1050,22 @@ pub fn run(
                 );
             }
             let start = Instant::now();
-            let bytes: usize = pool.install(|| {
-                model
-                    .layers
-                    .iter_mut()
-                    .map(|layer| match layer {
-                        Block::Gdn(m) => m.attn.configure_projections(gdn16, out16, panel6),
-                        Block::Qsa(_) => 0,
-                    })
-                    .sum()
+            let (bytes, released) = pool.install(|| {
+                let mut bytes = 0;
+                let mut released = 0;
+                for layer in &mut model.layers {
+                    if let Block::Gdn(m) = layer {
+                        bytes += m.attn.configure_projections(gdn16, out16, panel6);
+                        if round + 1 == rounds {
+                            released += m.attn.release_raw_projections();
+                        }
+                    }
+                }
+                (bytes, released)
             });
+            if released > 0 {
+                println!("gdn16_released_bytes={released}");
+            }
             if bytes > 0 {
                 println!(
                     "gdn16_pack_ms={:.2} gdn16_bytes={bytes}",

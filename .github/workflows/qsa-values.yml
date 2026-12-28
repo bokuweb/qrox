@@ -26,8 +26,8 @@ jobs:
       - if: inputs.epyc_panel && steps.cpu.outputs.supported == 'true'
         run: |
           export RUSTFLAGS="-C target-cpu=native"
-          cargo test --locked --release --bin qrox -- linear::profile_hc6 linear::hc6_release --include-ignored --nocapture --test-threads=1
+          cargo test --locked --release --bin qrox -- linear::profile_hc6 linear::hc6_release gdn_release profile_six_panels --include-ignored --nocapture --test-threads=1
       - if: ${{ !inputs.epyc_panel }}
         run: |
           export RUSTFLAGS="-C target-cpu=native"
-          cargo test --locked --release --bin qrox -- qsa:: profile_hc6 hc6_release --include-ignored --skip cache_only_preserves_sparse_attention --skip profile_qsa_rows --skip profile_dense_index --nocapture --test-threads=1
+          cargo test --locked --release --bin qrox -- qsa:: profile_hc6 hc6_release gdn_release profile_six_panels --include-ignored --skip cache_only_preserves_sparse_attention --skip profile_qsa_rows --skip profile_dense_index --nocapture --test-threads=1

@@ -199,6 +199,32 @@ impl Layer {
         target_feature = "f16c",
         target_feature = "fma"
     ))]
+    // Only the final round can discard matrices: earlier rounds may
+    // switch back to raw projections. Prefill needs the six-wide path.
+    pub(super) fn release_raw_projections(&mut self) -> usize {
+        if self.stripes.six == 0 {
+            return 0;
+        }
+        let mut released = 0;
+        for (enabled, matrix) in [
+            (self.stripes.input.enabled, &mut self.qkvz),
+            (self.stripes.output.enabled, &mut self.out),
+        ] {
+            if enabled {
+                released += std::mem::size_of_val(matrix.blocks.as_slice());
+                matrix.blocks = Vec::new();
+            }
+        }
+        released
+    }
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
     pub(super) fn configure_projections(
         &mut self,
         input: bool,
@@ -3019,6 +3045,51 @@ fn profile_projection_stream() {
             (v[7] + v[8]) as f64 / 2.
         });
         println!("gdn16_stream threads=4 rows={rows} pack_ms={pack_ms} layouts_us={med:?}");
+    });
+}
+#[cfg(all(
+    test,
+    feature = "runtime",
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+fn gdn_release_preserves_both_widths() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let mut m = synthetic_projection_layer(17);
+        let xs = std::array::from_fn(sample);
+        let run = |l: &Layer| {
+            let mut one = Cache::default();
+            let mut six = Default::default();
+            let mut y = l.step(&mut one, &xs[0]).to_vec();
+            y.extend(
+                l.batch6(std::slice::from_mut(&mut one), &xs)
+                    .into_iter()
+                    .flatten(),
+            );
+            y.extend(l.step6(&mut six, &xs).into_iter().flatten());
+            assert!(y.iter().all(|v| v.is_finite()));
+            y.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        let expected = run(&m);
+        assert_eq!(m.configure_projections(true, true, false), 34 << 20);
+        assert_eq!(m.release_raw_projections(), 0);
+        for (output, bytes) in [(false, 51 << 19), (true, 17 << 19)] {
+            assert_eq!(m.configure_projections(false, output, true), 0);
+            assert_eq!(m.release_raw_projections(), bytes);
+            assert_eq!(m.release_raw_projections(), 0);
+            assert_eq!(m.out.blocks.is_empty(), output);
+            assert!(m.qkvz.blocks.is_empty());
+            assert!(run(&m) == expected);
+        }
     });
 }
 #[cfg(all(
