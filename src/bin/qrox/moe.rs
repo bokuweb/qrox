@@ -391,6 +391,7 @@ thread_local! {
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static IQ4_8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_Q45: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static FIXED_K: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
@@ -527,7 +528,12 @@ impl Matrix {
         let mut offset = 0;
         // Preserve six-wide passes for 9 and 10 inputs so that every
         // remaining pass has at least three inputs.
-        let eight = x.len() >= 7 && self.0 != 23 && EXPERT8.get();
+        let eight = x.len() >= 7
+            && if self.0 == 23 {
+                IQ4_8.get()
+            } else {
+                EXPERT8.get()
+            };
         if q6::HAS_LANES16
             && x.len() >= 16
             && matches!(self.0, 12 | 13)
@@ -851,10 +857,12 @@ fn expert_cuts_preserve_six_way_passes() {
 }
 
 // Align each split with complete matrix passes for gate, up and down.
-// An IQ4_XS projection stays six-wide even when EXPERT8 is enabled.
+// IQ4_XS and K-quants have independent eight-column switches.
 #[cfg(feature = "runtime")]
 fn group_alignment(kinds: [u32; 3], eight: bool, q6: bool, q45: bool) -> usize {
+    let iq8 = IQ4_8.get();
     let widths = kinds.map(|k| match k {
+        23 if iq8 => 8,
         14 if q6 => 16,
         12 | 13 if q45 => 16,
         12..=14 if eight => 8,
@@ -880,6 +888,11 @@ fn mixed_projection_alignment() {
         );
     }
     assert_eq!(group_alignment([23, 23, 14], true, false, false), 24);
+    let old = IQ4_8.replace(true);
+    assert_eq!(group_alignment([23, 23, 13], false, false, false), 24);
+    assert_eq!(group_alignment([23, 23, 13], true, false, false), 8);
+    assert_eq!(group_alignment([23, 23, 14], true, true, false), 16);
+    IQ4_8.set(old);
     assert_eq!(group_alignment([12, 13, 14], true, false, false), 8);
     assert_eq!(group_alignment([12, 13, 14], false, false, false), 6);
 }
@@ -1817,6 +1830,7 @@ fn grouped_projections_match_individual_experts() {
                     let columns = Q45_COLUMNS.replace(columns_enabled);
                     let q45 = Q45_LANES16.replace(enabled);
                     let panels = ROW_CACHE.replace(matches!(n, 7 | 13 | 17 | 36));
+                    let iq8 = IQ4_8.replace(enabled);
                     let eight = EXPERT8.replace(enabled);
                     let old = SHARE_Q45.replace(true);
                     let iq = SHARE_IQ4.replace(true);
@@ -1829,6 +1843,7 @@ fn grouped_projections_match_individual_experts() {
                     Q45_LANES16.set(q45);
                     ROW_CACHE.set(panels);
                     EXPERT8.set(eight);
+                    IQ4_8.set(iq8);
                     SHARE_Q45.set(old);
                     SHARE_IQ4.set(iq);
                     assert!(
@@ -3049,11 +3064,26 @@ fn profile_six_queue() {
 #[test]
 #[ignore = "requires UD-Q4_K_M first shard and recorded ledger routes"]
 fn profile_ledger_queue() {
+    measure_ledger(false);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "IQ4_XS pass width on recorded 240-position routes"]
+fn profile_ledger_iq8() {
+    measure_ledger(true);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn measure_ledger(iq8: bool) {
     use std::time::Instant;
-    let mut r = std::io::BufReader::new(
-        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
-    );
-    let idx = Index::scan(&mut r).unwrap();
+    let real = std::env::var_os("QROX_FIRST_SHARD").map(|path| {
+        let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        (r, idx)
+    });
+    assert!(iq8 || real.is_some());
+    let mut real = real;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .stack_size(8 << 20)
@@ -3061,7 +3091,17 @@ fn profile_ledger_queue() {
         .unwrap();
     let data = include_bytes!("../../../profiles/m1-qwen4/ledger.routes");
     for id in [0, 3, 7, 12] {
-        let mut layer = Layer::load(&mut r, &idx, id as u32).unwrap();
+        if iq8 && id == 12 {
+            continue;
+        }
+        let mut layer = if let Some((r, idx)) = real.as_mut() {
+            Layer::load(r, idx, id as u32).unwrap()
+        } else {
+            synthetic_ffn(23, 136)
+        };
+        if iq8 {
+            assert_eq!(layer.experts[0][0].0, 23);
+        }
         layer.spread_groups = true;
         let mut times: [Vec<u128>; 4] = Default::default();
         for round in 0..12 {
@@ -3085,7 +3125,10 @@ fn profile_ledger_queue() {
                     SHARE_IQ4.set(true);
                     EXPERT8.set(true);
                     BALANCE_EXPERTS.set(mode & 1 != 0);
-                    EXPERT_QUEUE.set(mode & 2 != 0);
+                    EXPERT_QUEUE.set(iq8 || mode & 2 != 0);
+                    IQ4_8.set(iq8 && mode & 2 != 0);
+                    IQ4_PLANES.set(iq8 && qrox::iq4::HAS_PLANES);
+                    IQ4_FOLD.set(iq8 && qrox::iq4::HAS_PLANES);
                 });
                 let now = Instant::now();
                 let out = pool.install(|| layer.expert_jobs::<1920>(&top, &inputs));
@@ -3111,8 +3154,13 @@ fn profile_ledger_queue() {
             t.sort_unstable();
             (t[3] + t[4]) / 2
         });
+        let modes = if iq8 {
+            "six_sixBalanced_eight_eightBalanced"
+        } else {
+            "spread_balance_queue_both"
+        };
         println!(
-            "ledger layer={id} types={:?} spread_balance_queue_both_us={medians:?}",
+            "ledger layer={id} types={:?} {modes}_us={medians:?}",
             layer.experts[0].each_ref().map(|m| m.0)
         );
     }

@@ -264,7 +264,7 @@ pub fn matvec_shared<const K: usize, const R: usize, const N: usize>(
     x: &[[Input; K]; N],
     y: &mut [[f32; R]; N],
 ) -> bool {
-    if !(2..=6).contains(&N)
+    if !(2..=8).contains(&N)
         || K == 0
         || K.checked_mul(136).and_then(|v| v.checked_mul(R)) != Some(w.len())
     {
@@ -417,7 +417,7 @@ pub fn matvec_planes_reduce<const K: usize, const N: usize, const FOLD: bool>(
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
-    if !(1..=6).contains(&N)
+    if !(1..=8).contains(&N)
         || !matches!(K, 2 | 8)
         || y.iter().any(|row| row.len() != y[0].len())
         || y[0].len().checked_mul(K * 136) != Some(w.len())
@@ -578,4 +578,8 @@ fn folded_planes_preserve_scores() {
     check::<5, 2>();
     check::<6, 8>();
     check::<6, 2>();
+    check::<7, 8>();
+    check::<7, 2>();
+    check::<8, 8>();
+    check::<8, 2>();
 }
