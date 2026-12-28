@@ -1977,6 +1977,10 @@ impl CopyRecovery {
 // Only retry wide verification when the committed prefix can be reused.
 // Bound wasted work even if short predictions succeed but longer ones fail.
 struct DraftWindow {
+    track_misses: bool,
+    last_miss: Option<usize>,
+    interval: usize,
+    periodic: bool,
     cap: usize,
     retries: usize,
     streak: usize,
@@ -1985,10 +1989,41 @@ struct DraftWindow {
 impl DraftWindow {
     fn new(enabled: bool, recover: bool) -> Self {
         Self {
+            track_misses: enabled && recover,
+            last_miss: None,
+            interval: 0,
+            periodic: false,
             cap: if enabled { 36 } else { 6 },
             retries: if enabled && recover { 2 } else { 0 },
             streak: 0,
         }
+    }
+
+    // A repeated field often changes at the same offset in each record.
+    // Only shorten the verification covering the predicted correction.
+    fn limit(&self, len: usize) -> usize {
+        if let Some(last) = self.last_miss {
+            let left = self.interval.saturating_sub(len - last);
+            if left > 0 && left < self.cap {
+                return left.next_multiple_of(6);
+            }
+        }
+        self.cap
+    }
+
+    fn record(&mut self, width: usize, keep: usize, len: usize) {
+        if self.track_misses && keep < width {
+            if let Some(last) = self.last_miss.replace(len) {
+                // Three corrections at equal intervals earn one more
+                // attempt. Two short hits are still needed to spend it.
+                self.periodic = self.interval == len - last;
+                self.interval = len - last;
+                if self.periodic {
+                    self.retries = self.retries.max(1);
+                }
+            }
+        }
+        self.observe(width, keep);
     }
 
     fn observe(&mut self, width: usize, keep: usize) {
@@ -2008,7 +2043,14 @@ impl DraftWindow {
                 }
                 self.retries -= 1;
             }
-            self.cap = (2 * width).min(36);
+            self.streak = 0;
+            self.cap = if self.periodic {
+                36
+            } else {
+                (2 * width).min(36)
+            };
+        } else {
+            self.streak = 0;
         }
     }
 }
@@ -2965,7 +3007,7 @@ impl Model {
                         }
                         // Only chain deterministic candidates. The learned model
                         // predicts five tokens from committed context, never guesses.
-                        let limit = limit.min(window.cap);
+                        let limit = limit.min(window.limit(seq[0].len()));
                         let long = if learned_batch {
                             None
                         } else if execution.adaptive && limit >= 12 {
@@ -3231,7 +3273,7 @@ impl Model {
                         }
                     });
                 if N == 1 && !learned_batch {
-                    window.observe(width, keep[0]);
+                    window.record(width, keep[0], seq[0].len());
                 }
                 let advance = *keep.iter().min().unwrap();
                 pos = pos - width + advance;
@@ -3980,6 +4022,32 @@ fn wide_retry_budget() {
 }
 
 #[test]
+fn periodic_retry_requires_equal_intervals_and_short_hits() {
+    let mut w = DraftWindow::new(true, true);
+    for len in [1, 50, 99] {
+        w.record(36, 1, len);
+        assert_eq!(w.cap, 6);
+        w.record(6, 6, len + 6);
+        assert_eq!(w.cap, 6);
+        w.record(6, 6, len + 12);
+        if len < 99 {
+            assert_eq!(w.cap, 12);
+            w.record(12, 12, len + 24);
+            w.record(24, 24, len + 48);
+        }
+        assert_eq!(w.cap, 36);
+    }
+    assert_eq!(w.limit(136), 12);
+    assert_eq!(w.limit(147), 6);
+    assert_eq!(w.limit(148), 36);
+    w.record(36, 1, 149);
+    for len in [155, 161, 167] {
+        w.record(6, 6, len);
+    }
+    assert_eq!(w.cap, 6);
+}
+
+#[test]
 fn replay_wide_retry() {
     let saved = tokens(
         include_str!("../../../profiles/m1-qwen4/replay/parcel.ids"),
@@ -3988,15 +4056,16 @@ fn replay_wide_retry() {
     .unwrap()
     .remove(0);
     let plan: Vec<_> = saved.iter().copied().cycle().take(906).collect();
-    let run = |out: &[u64], recover| {
+    let run = |out: &[u64], recover, replenish| {
         let mut w = DraftWindow::new(true, recover);
+        w.track_misses &= replenish;
         let mut row = vec![out[0]];
         let mut resume = 0;
         let mut stats = [0usize; 3];
         while row.len() < out.len() {
             let n = row.len();
             stats[0] += 1;
-            let limit = w.cap.min(out.len() - n);
+            let limit = w.limit(n).min(out.len() - n);
             let candidate = |ids: &[u64]| fields::candidate(&plan, ids, n < resume, true, false);
             if let Some(first) = candidate(&row).filter(|_| limit >= 6) {
                 let guesses = chain(&row, first, limit, candidate);
@@ -4018,7 +4087,7 @@ fn replay_wide_retry() {
                 };
                 stats[1] += width - keep;
                 stats[2] += usize::from(width > 6);
-                w.observe(width, keep);
+                w.record(width, keep, row.len());
                 if keep < width {
                     resume = row.len() + 9;
                 }
@@ -4030,7 +4099,49 @@ fn replay_wide_retry() {
         assert_eq!(row, out);
         stats
     };
-    assert_eq!(run(&plan, false), run(&plan, true));
+    assert_eq!(run(&plan, false, false), run(&plan, true, true));
+    for gap in [48, 96, 144, 216, 217] {
+        let mut totals = [[0; 3]; 2];
+        for offset in 0..gap {
+            let mut out = plan.clone();
+            for i in (offset..out.len()).step_by(gap) {
+                out[i] = 42;
+            }
+            for (k, total) in totals.iter_mut().enumerate() {
+                for (sum, v) in total.iter_mut().zip(run(&out, true, k == 1)) {
+                    *sum += v;
+                }
+            }
+        }
+        println!("gap={gap} fixed/replenish {totals:?}");
+        assert!(totals[1][0] < totals[0][0]);
+        assert!(totals[1][1] < totals[0][1]);
+    }
+    for base in [12, 48, 96, 144] {
+        let mut totals = [[0; 3]; 2];
+        for seed in 1..=100u32 {
+            let mut out = plan.clone();
+            let mut rng = seed;
+            let mut i = 0;
+            loop {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                i += base / 2 + (rng >> 12) as usize % base;
+                if i >= out.len() {
+                    break;
+                }
+                out[i] = 42;
+            }
+            for (k, total) in totals.iter_mut().enumerate() {
+                for (sum, v) in total.iter_mut().zip(run(&out, true, k == 1)) {
+                    *sum += v;
+                }
+            }
+        }
+        println!("irregular={base} fixed/replenish {totals:?}");
+        // Limit increases in calls and total evaluated positions to 1%.
+        assert!(totals[1][0] * 100 <= totals[0][0] * 101);
+        assert!(totals[1][1] * 100 <= totals[0][1] * 101 + 100 * (plan.len() - 1));
+    }
     for edit in ["insert", "delete", "replace"] {
         let mut totals = [[0; 3]; 2];
         for i in (0..plan.len()).step_by(11) {
@@ -4043,7 +4154,7 @@ fn replay_wide_retry() {
                 _ => out[i] = 42,
             }
             for (k, total) in totals.iter_mut().enumerate() {
-                for (sum, v) in total.iter_mut().zip(run(&out, k == 1)) {
+                for (sum, v) in total.iter_mut().zip(run(&out, k == 1, true)) {
                     *sum += v;
                 }
             }
