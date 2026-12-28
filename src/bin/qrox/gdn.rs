@@ -511,6 +511,8 @@ pub struct Cache {
     #[cfg(feature = "runtime")]
     pub(super) recording: bool,
     #[cfg(feature = "runtime")]
+    recorded: usize,
+    #[cfg(feature = "runtime")]
     projected: Option<Box<([[f32; 6]; 64], Vec<[f32; 6]>)>>,
 }
 
@@ -668,6 +670,7 @@ impl Layer {
         let (bas, qkv) = *cache.projected.take().unwrap();
         assert!((1..=6).contains(&keep));
         cache.recording = false;
+        cache.recorded = 0;
         if keep == 6 {
             return;
         }
@@ -701,6 +704,23 @@ impl Layer {
         assert!(matvec6(&self.ba.blocks, &blocks, &mut bas));
         assert!(matvec6(&self.qkvz.blocks, &blocks, &mut qkvzs));
         let prepare = |i: usize, cache: &mut Cache| {
+            // Six independent sequences arrive column-wise, one time step
+            // per call. Save the same layout as a single temporal tile.
+            #[cfg(feature = "runtime")]
+            if !sequential && cache.recording {
+                let t = cache.recorded;
+                let (b, q) = cache
+                    .projected
+                    .get_or_insert_with(|| Box::new(([[0.; 6]; 64], vec![[0.; 6]; qkvzs.len()])))
+                    .as_mut();
+                for (dst, src) in b.iter_mut().zip(&bas) {
+                    dst[t] = src[i];
+                }
+                for (dst, src) in q.iter_mut().zip(&qkvzs) {
+                    dst[t] = src[i];
+                }
+                cache.recorded += 1;
+            }
             self.convolve(
                 &mut cache.history,
                 bas.map(|row| row[i]),

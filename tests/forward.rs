@@ -215,3 +215,33 @@ fn unequal_prompts_match_six_independent_decodes() {
         assert_eq!(&rows[..6], &rows[12..]);
     }
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires both Qwen4 UD-Q4_K_M shards, set QROX_FIRST_SHARD"]
+fn lookup_six_recovers_individual_rows() {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_qrox"))
+        .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
+        .args(["--generate6", "profiles/m1-qwen4/lookup6-miss.ids"])
+        .env("QROX_PREDICT", "40")
+        .env("QROX_THREADS", "4,4,4")
+        .env("QROX_LOOKUP", "0,1,1")
+        .env("QROX_LOOKUP_REUSE", "1,1,0")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let log = String::from_utf8(run.stdout).unwrap();
+    let results: Vec<_> = log.lines().filter(|s| s.starts_with("seq=")).collect();
+    assert_eq!(results.len(), 18);
+    assert_eq!(results[..6], results[6..12]);
+    assert_eq!(results[..6], results[12..]);
+    let stats: Vec<_> = log.lines().filter(|s| s.starts_with("lookup ")).collect();
+    assert_eq!(stats.len(), 2);
+    assert!(stats[0].contains("recovered=5 ") && stats[0].contains("replayed=0 "));
+    assert!(stats[1].contains("replayed=5 "));
+    assert!(stats.iter().all(|s| s.ends_with(" drained=1")));
+}

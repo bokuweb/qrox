@@ -70,3 +70,26 @@ pub fn bench_lookup_4096(mut b: std.perf.Bencher) -> u64 {
     }
     1
 }
+
+// Return each row's committed length, including the first model correction
+// or the bonus token after five correct guesses.
+pub fn lookup_keep6(drafts: [[u64; 5]; 6], verified: [[u64; 6]; 6]) -> [u64; 6] {
+    let keep: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    for i in 0..6 {
+        keep[i] = lookup_accepted(drafts[i], verified[i]) + 1
+    }
+    keep
+}
+
+test "six independent corrections including the bonus token" {
+    let d: [u64; 5] = [1, 2, 3, 4, 5]
+    let v: [u64; 6] = [1, 2, 3, 4, 5, 6]
+    let verified: [[u64; 6]; 6] = [v, v, v, v, v, v]
+    for i in 0..6 {
+        verified[i][i] = 77
+    }
+    let keep = lookup_keep6([d, d, d, d, d, d], verified)
+    for i in 0..6 {
+        assert keep[i] == i + 1
+    }
+}

@@ -224,12 +224,6 @@ pub fn run(
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
     let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
     let lookup = flags("QROX_LOOKUP", "0")?;
-    if six && lookup.contains(&true) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "QROX_LOOKUP requires --generate",
-        ));
-    }
     let threads = std::env::var("QROX_THREADS")
         .unwrap_or_else(|_| "1".into())
         .split(',')
@@ -591,6 +585,20 @@ fn draft(ids: &[u64]) -> Option<[u64; 5]> {
     distance.map(|gap| std::array::from_fn(|j| ids[size - gap + j % gap]))
 }
 
+// Each row ends with five provisional tokens. The first unmatched
+// prediction (or a sixth bonus) is always emitted by the model.
+fn commit_draft(row: &mut Vec<u64>, verified: [u64; 6]) -> usize {
+    let start = row.len() - 5;
+    let n = row[start..]
+        .iter()
+        .zip(&verified)
+        .take_while(|(a, b)| a == b)
+        .count();
+    row.truncate(start + n);
+    row.push(verified[n]);
+    n + 1
+}
+
 // Keep one prompt token for ordinary scoring even if all prompts are identical.
 fn shared_prefix(ids: &[Vec<u64>]) -> usize {
     let n = ids.iter().map(Vec::len).min().unwrap().saturating_sub(1);
@@ -796,7 +804,7 @@ impl Model {
         let mut states: [ple::State; 6] = Default::default();
         let mut seq = ids.to_vec();
         let prompt = ids.iter().map(Vec::len).min().unwrap();
-        let offsets: [usize; N] = std::array::from_fn(|i| ids[i].len() - prompt);
+        let mut offsets: [usize; N] = std::array::from_fn(|i| ids[i].len() - prompt);
         let start = Instant::now();
         #[cfg(unix)]
         let initial = usage()?;
@@ -818,6 +826,7 @@ impl Model {
         let mut accepted = 0;
         let mut resume = prompt;
         let mut replayed = 0;
+        let mut drained = 0;
         let mut recovered = 0;
         let mut recovery_time = Duration::ZERO;
         let mut checkpoint_time = Duration::ZERO;
@@ -859,31 +868,72 @@ impl Model {
                     now.elapsed().as_secs_f64() * 1000.
                 );
             }
-            // On a miss replay only committed inputs, without scoring them twice.
-            let replay = execution.lookup && pos >= prompt && pos + 1 < seq[0].len();
+            // After verification each cache can have a different number of
+            // committed tokens. Keep using full batches until one row ends.
             let mut snapshot = None;
-            if execution.lookup && !replay && pos >= resume && prompt + count - 1 - pos >= 6 {
-                if let Some(guess) = draft(&seq[0]) {
-                    let now = Instant::now();
-                    let pending = qsa.iter().map(|c| c[0].checkpoint()).collect::<Vec<_>>();
-                    snapshot = Some((gdn.clone(), states[0].clone(), pending));
-                    if execution.reuse {
-                        for c in &mut gdn {
-                            c[0].recording = true;
-                        }
-                        for c in &mut qsa {
-                            c[0].draft_keys = Some(Vec::with_capacity(6));
+            if execution.lookup && pos >= prompt {
+                let remaining = (0..N)
+                    .map(|i| ids[i].len() + count - seq[i].len())
+                    .min()
+                    .unwrap();
+                if remaining == 0 {
+                    for slot in 0..N {
+                        while seq[slot].len() < ids[slot].len() + count {
+                            let begin = seq[slot].len() - 1;
+                            let tail = self.tile::<1, N>(
+                                Pass {
+                                    r,
+                                    table,
+                                    seq: &seq,
+                                    slot,
+                                    offsets: [0; N],
+                                    seq_prompt: prompt,
+                                    unscored: 0,
+                                    execution: &execution,
+                                    gdn: &mut gdn,
+                                    qsa: &mut qsa,
+                                    states: &mut states,
+                                    times: &mut times,
+                                    stages: &mut stages,
+                                },
+                                begin,
+                                begin + 1,
+                            )?;
+                            let now = Instant::now();
+                            seq[slot].push(self.greedy(&tail[0].0, execution.tiled_head)?[0]);
+                            times[3] += now.elapsed();
+                            drained += 1;
                         }
                     }
-                    checkpoint_time += now.elapsed();
-                    attempts += 1;
-                    seq[0].extend(guess);
+                    break;
+                }
+                if pos >= resume && remaining >= 6 {
+                    if let Some(guesses) =
+                        seq.iter().map(|row| draft(row)).collect::<Option<Vec<_>>>()
+                    {
+                        let now = Instant::now();
+                        let pending = qsa
+                            .iter()
+                            .map(|c| c.each_ref().map(|row| row.checkpoint()))
+                            .collect::<Vec<_>>();
+                        snapshot = Some((gdn.clone(), states.clone(), pending));
+                        if execution.reuse {
+                            for c in gdn.iter_mut().flatten() {
+                                c.recording = true;
+                            }
+                            for c in qsa.iter_mut().flatten() {
+                                c.draft_keys = Some(Vec::with_capacity(6));
+                            }
+                        }
+                        checkpoint_time += now.elapsed();
+                        attempts += N;
+                        for (row, guess) in seq.iter_mut().zip(guesses) {
+                            row.extend(guess);
+                        }
+                    }
                 }
             }
-            let end = if replay {
-                replayed += seq[0].len() - 1 - pos;
-                seq[0].len() - 1
-            } else if snapshot.is_some() {
+            let end = if snapshot.is_some() {
                 pos + 6
             } else if pos < prefix {
                 (pos + 30).min(prefix)
@@ -901,7 +951,7 @@ impl Model {
                 seq_prompt: prompt,
                 unscored: if !execution.prune || snapshot.is_some() {
                     0
-                } else if replay || end < prompt {
+                } else if end < prompt {
                     end - pos
                 } else {
                     end - pos - 1
@@ -936,56 +986,86 @@ impl Model {
             }
             let tile = self.tile::<N, N>(pass, pos, end)?;
             pos = end;
-            if pos < prompt || replay {
+            if pos < prompt {
                 continue;
             }
             let (x, _) = tile.last().unwrap();
             let timer = Instant::now();
             if let Some((old_gdn, old_ple, old_qsa)) = snapshot {
-                let inputs = std::array::from_fn(|i| tile[i].0[0]);
-                let verified = self.greedy::<6>(&inputs, execution.tiled_head)?;
-                let matched = seq[0][pos - 5..]
-                    .iter()
-                    .zip(&verified)
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                accepted += matched;
-                // Commit the matching prefix plus the model's first correction or bonus.
-                seq[0].truncate(pos - 5 + matched);
-                seq[0].push(verified[matched]);
+                let mut keep = [0; N];
+                for i in 0..N {
+                    let inputs = std::array::from_fn(|t| tile[t].0[i]);
+                    let verified = self.greedy::<6>(&inputs, execution.tiled_head)?;
+                    keep[i] = commit_draft(&mut seq[i], verified);
+                    accepted += keep[i] - 1;
+                }
                 times[3] += timer.elapsed();
                 let now = Instant::now();
-                if execution.reuse {
-                    use rayon::prelude::*;
-                    let keep = matched + 1;
-                    states[0].commit(old_ple, keep);
-                    for (c, pending) in qsa.iter_mut().zip(old_qsa) {
-                        c[0].commit(pos - 6, keep, pending);
+                let starts: [usize; N] = std::array::from_fn(|i| pos - 6 + offsets[i]);
+                for (i, old) in old_ple.into_iter().take(N).enumerate() {
+                    if execution.reuse {
+                        states[i].commit(old, keep[i]);
+                    } else if keep[i] < 6 {
+                        states[i] = old;
                     }
-                    gdn.par_iter_mut()
-                        .zip(old_gdn)
-                        .enumerate()
-                        .for_each(|(i, (cache, old))| {
-                            let Block::Gdn(layer) = &self.layers[i + i / 3] else {
-                                unreachable!()
-                            };
-                            layer
-                                .attn
-                                .commit(&mut cache[0], old.into_iter().next().unwrap(), keep);
-                        });
-                    if matched < 5 {
-                        pos -= 6 - keep;
-                        recovered += keep;
-                        resume = seq[0].len() + 8;
+                }
+                for (c, pending) in qsa.iter_mut().zip(old_qsa) {
+                    for (i, keys) in pending.into_iter().enumerate() {
+                        if execution.reuse {
+                            c[i].commit(starts[i], keep[i], keys);
+                        } else if keep[i] < 6 {
+                            c[i].rewind(starts[i], keys);
+                        }
                     }
-                } else if matched < 5 {
-                    pos -= 6;
-                    gdn = old_gdn;
-                    states[0] = old_ple;
-                    for (c, pending) in qsa.iter_mut().zip(old_qsa) {
-                        c[0].rewind(pos, pending);
+                }
+                use rayon::prelude::*;
+                gdn.par_iter_mut()
+                    .zip(old_gdn)
+                    .enumerate()
+                    .for_each(|(l, (cache, old))| {
+                        let Block::Gdn(layer) = &self.layers[l + l / 3] else {
+                            unreachable!()
+                        };
+                        for (i, before) in old.into_iter().enumerate() {
+                            if execution.reuse {
+                                layer.attn.commit(&mut cache[i], before, keep[i]);
+                            } else if keep[i] < 6 {
+                                cache[i] = before;
+                            }
+                        }
+                    });
+                let advance = *keep.iter().min().unwrap();
+                pos = pos - 6 + advance;
+                for i in 0..N {
+                    offsets[i] += keep[i] - advance;
+                    if keep[i] == 6 {
+                        continue;
                     }
-                    resume = seq[0].len() + 8;
+                    resume = pos + 9;
+                    if execution.reuse {
+                        recovered += keep[i];
+                        continue;
+                    }
+                    replayed += keep[i];
+                    self.tile::<1, N>(
+                        Pass {
+                            r,
+                            table,
+                            seq: &seq,
+                            slot: i,
+                            offsets: [0; N],
+                            seq_prompt: prompt,
+                            unscored: if execution.prune { keep[i] } else { 0 },
+                            execution: &execution,
+                            gdn: &mut gdn,
+                            qsa: &mut qsa,
+                            states: &mut states,
+                            times: &mut times,
+                            stages: &mut stages,
+                        },
+                        starts[i],
+                        starts[i] + keep[i],
+                    )?;
                 }
                 recovery_time += now.elapsed();
                 continue;
@@ -1017,7 +1097,7 @@ impl Model {
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if execution.lookup {
-            println!("lookup attempts={attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} reuse={} recovered={recovered} recovery_ms={:.2}",attempts*5,ms(checkpoint_time),execution.reuse,ms(recovery_time));
+            println!("lookup attempts={attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} reuse={} recovered={recovered} recovery_ms={:.2} drained={drained}",attempts*5,ms(checkpoint_time),execution.reuse,ms(recovery_time));
         }
         let [input, gdn, qsa, head] = times.map(ms);
         let decode = total - elapsed;
@@ -1160,4 +1240,16 @@ fn prefix_requires_identical_leading_ids_and_keeps_scoring_token() {
     ids[1][5] = 7;
     assert_eq!(shared_prefix(&ids), 0);
     assert_eq!(shared_prefix(&vec![vec![42]; 6]), 0);
+}
+
+#[test]
+fn draft_commits_only_matching_prefix_and_one_model_token() {
+    for n in 0..=5 {
+        let mut row = vec![999, 1, 2, 3, 4, 5];
+        let mut verified = [1, 2, 3, 4, 5, 6];
+        verified[n] = 77;
+        assert_eq!(commit_draft(&mut row, verified), n + 1);
+        assert_eq!(row[0], 999);
+        assert_eq!(&row[1..], &verified[..=n]);
+    }
 }
