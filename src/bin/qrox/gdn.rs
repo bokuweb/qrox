@@ -1258,7 +1258,11 @@ impl Layer {
     // only the causal recurrence on rejection, independent across layers.
     #[cfg(feature = "runtime")]
     pub(super) fn commit(&self, cache: &mut Cache, before: &mut Cache, keep: usize) {
-        let width = 6 * cache.projected.len();
+        let width = if cache.recorded == 0 {
+            6 * cache.projected.len()
+        } else {
+            cache.recorded
+        };
         assert!((1..=width).contains(&keep));
         cache.recording = false;
         cache.recorded = 0;
@@ -3021,6 +3025,34 @@ fn profile_schedule(pairs: bool) {
         }
     } else {
         profile(synthetic_projection_layer(513), 0);
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn short_batched_recovery_matches_serial() {
+    let layer = synthetic_layer();
+    let bas = std::array::from_fn(|i| std::array::from_fn(|t| sample(t)[i]));
+    let rows: Vec<_> = (0..36).flat_map(sample).collect();
+    let qkv = rows.as_chunks::<6>().0;
+    for width in [4, 5] {
+        for keep in 1..=width {
+            let mut saved = Cache::default();
+            layer.recover_reference(&mut saved, &bas, qkv, 2);
+            let mut expected = saved.clone();
+            layer.recover_reference(&mut expected, &bas, qkv, keep);
+            let mut live = saved.clone();
+            layer.recover_reference(&mut live, &bas, qkv, width);
+            live.projected.push((bas, qkv[..8192].to_vec()));
+            live.recorded = width;
+            live.recording = true;
+            live.previous = std::mem::take(&mut saved.state.0);
+            layer.commit(&mut live, &mut saved, keep);
+            assert_eq!(live.recorded, 0);
+            assert!(live.projected.is_empty() && live.previous.is_empty());
+            assert!(live.history.past == expected.history.past);
+            assert!(live.state.0 == expected.state.0);
+        }
     }
 }
 

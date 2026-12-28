@@ -506,7 +506,7 @@ pub fn run(
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
-    // Only six-position verification can write the first recurrent update
+    // Verification of up to six positions can write the first recurrent update
     // directly into the spare buffer. Longer drafts still take a snapshot.
     let direct = flags(
         "QROX_LOOKUP_DIRECT",
@@ -2201,10 +2201,9 @@ impl Model {
             && matches!(end - pos, 12 | 18 | 24 | 30)
         {
             end - pos
-        } else if pos >= seq_prompt
-            && ((execution.ffn36 && N == 6 && end - pos == 6)
-                || (execution.draft36 && N == 1 && end - pos == 36))
-        {
+        } else if N == 6 && execution.ffn36 && pos >= seq_prompt && (4..=6).contains(&(end - pos)) {
+            N * (end - pos)
+        } else if pos >= seq_prompt && execution.draft36 && N == 1 && end - pos == 36 {
             36
         } else if execution.prefill240 && pos < seq_prompt {
             240
@@ -2391,11 +2390,12 @@ impl Model {
         let mut qsa: Vec<[qsa::Cache; N]> = (0..10)
             .map(|_| std::array::from_fn(|_| Default::default()))
             .collect();
-        let mut tail_available =
-            N == 1 && execution.lookup && execution.draft_tail && ids[0].len() + count + 2 <= 32768;
+        let mut tail_available = execution.lookup
+            && execution.draft_tail
+            && (N == 6 || ids[0].len() + count + 2 <= 32768);
         let dense = execution.skip_index && qsa::dense_only(ids, count);
         // Never run padded positions past the dense-only cache boundary.
-        if dense && !qsa::dense_only(ids, count.saturating_add(2)) {
+        if N == 1 && dense && !qsa::dense_only(ids, count.saturating_add(2)) {
             tail_available = false;
         }
         if execution.learned {
@@ -2586,10 +2586,6 @@ impl Model {
                 }
                 let limit = draft_limit(remaining, tail_available);
                 if pos >= resume && limit >= 6 {
-                    if remaining < 6 {
-                        budget = remaining;
-                        tail_available = false;
-                    }
                     let candidate = |row: &[u64], i: usize| {
                         let input = &ids[i];
                         if let Some(p) = &examples[i] {
@@ -2631,6 +2627,12 @@ impl Model {
                         }
                     }
                     if let Some(guesses) = predictions {
+                        // A missing five-position candidate can still become
+                        // available one step later, when four positions remain.
+                        if remaining < 6 {
+                            budget = remaining;
+                            tail_available = false;
+                        }
                         let long = if allow_long && execution.adaptive && limit >= 12 {
                             let tokens = chain(&seq[0], guesses[0], limit, |row| candidate(row, 0));
                             (tokens.len() > 5).then_some(tokens)
@@ -2653,6 +2655,12 @@ impl Model {
                                 row.extend(guess);
                             }
                         }
+                        // Each time step already fills a six-column SIMD tile.
+                        // Keep all five guesses for commit_limit but run only
+                        // the positions that can still produce output.
+                        if N == 6 {
+                            width = budget;
+                        }
                         let reuse = execution.reuse;
                         let now = Instant::now();
                         let pending = qsa
@@ -2662,11 +2670,13 @@ impl Model {
                         gdn::checkpoint(
                             &mut gdn,
                             &mut saved_gdn,
-                            reuse && width == 6 && execution.direct,
+                            reuse && width <= 6 && execution.direct,
                         );
                         snapshot = Some((states.clone(), pending));
                         if reuse {
-                            states[0].draft_width = if width > 6 { width } else { 0 };
+                            for state in &mut states {
+                                state.draft_width = if width == 6 { 0 } else { width };
+                            }
                             for c in gdn.iter_mut().flatten() {
                                 c.recording = true;
                             }
@@ -2758,8 +2768,11 @@ impl Model {
                         let inputs: [Residual; 6] = std::array::from_fn(|t| {
                             if width > 6 {
                                 tile[i * 6 + t].0[0]
-                            } else {
+                            } else if width == 6 {
                                 tile[t].0[i]
+                            } else {
+                                let j = i * 6 + t;
+                                tile[j % width].0[j / width]
                             }
                         });
                         for b in &self.head.mix(&inputs) {
@@ -2785,16 +2798,44 @@ impl Model {
                         24 => verify!(24),
                         30 => verify!(30),
                         36 => verify!(36),
+                        4 | 5 => {
+                            let mut out = [0; 36];
+                            if width == 4 {
+                                out[..24].copy_from_slice(&crate::parallel::verify_grouped::<24>(
+                                    w, &packed, stream,
+                                )?);
+                            } else {
+                                out[..30].copy_from_slice(&crate::parallel::verify_grouped::<30>(
+                                    w, &packed, stream,
+                                )?);
+                            }
+                            Some(out)
+                        }
                         6 => Some(crate::parallel::verify36(w, &packed, stream)?),
                         _ => unreachable!(),
                     }
+                } else if width < 6 {
+                    // Score six lanes per call without evaluating padded positions.
+                    let mut out = [0; 36];
+                    for (t, (x, _)) in tile.iter().enumerate() {
+                        for (i, id) in self
+                            .greedy(x, execution.tiled_head)?
+                            .into_iter()
+                            .enumerate()
+                        {
+                            out[i * width + t] = id;
+                        }
+                    }
+                    Some(out)
                 } else {
                     None
                 };
-                if width == 6 {
+                if width <= 6 {
                     for i in 0..N {
                         let verified = if let Some(ref ids) = joint {
-                            ids.as_chunks::<6>().0[i]
+                            let mut row = [0; 6];
+                            row[..width].copy_from_slice(&ids[i * width..(i + 1) * width]);
+                            row
                         } else {
                             let inputs = std::array::from_fn(|t| tile[t].0[i]);
                             self.greedy::<6>(&inputs, execution.tiled_head)?
@@ -2805,7 +2846,8 @@ impl Model {
                     }
                 }
                 times[3] += timer.elapsed();
-                if N == 1 && seq[0].len() == ids[0].len() + count {
+                // No cache will be read again once every lane is done.
+                if (0..N).all(|i| seq[i].len() == ids[i].len() + count) {
                     break;
                 }
                 let now = Instant::now();

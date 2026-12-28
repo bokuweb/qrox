@@ -70,7 +70,7 @@ impl Cache {
             return;
         }
         let keys = self.draft_keys.take().unwrap();
-        assert!(matches!(keys.len(), 6 | 12 | 18 | 24 | 30 | 36));
+        assert!(matches!(keys.len(), 4..=6 | 12 | 18 | 24 | 30 | 36));
         if keep == keys.len() {
             return;
         }
@@ -817,7 +817,7 @@ fn cache_only_preserves_sparse_attention() {
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 fn partial_commit_keeps_exact_index_tail() {
-    for width in [6, 12, 18, 24, 30, 36] {
+    for width in [4, 5, 6, 12, 18, 24, 30, 36] {
         for start in 0..12 {
             let keys: Vec<_> = (0..start + width).map(|i| [i as f32; 128]).collect();
             let pending = &keys[start / 4 * 4..start];

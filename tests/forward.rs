@@ -308,3 +308,37 @@ fn template_six_preserves_greedy_output_across_expert_groups() {
     assert_eq!(rows[..6], rows[12..]);
     assert_eq!(log.matches("accepted=90 drafted=90 ").count(), 2);
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+#[ignore = "requires both Qwen4 UD-Q4_K_M shards, set QROX_FIRST_SHARD"]
+fn lookup_six_short_tail_matches_ordinary_generation() {
+    for count in [8, 9] {
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_qrox"))
+            .arg(std::env::var_os("QROX_FIRST_SHARD").unwrap())
+            .args(["--generate6", "profiles/m1-qwen4/lookup6.ids"])
+            .env("QROX_PREDICT", count.to_string())
+            .env("QROX_THREADS", "4,4,4")
+            .env("QROX_LOOKUP", "0,1,1")
+            .env("QROX_LOOKUP_TAIL", "0,1,1")
+            .env("QROX_VERIFY36", "0,0,1")
+            .env("QROX_FFN36", "0,0,1")
+            .env("QROX_LOOKUP_DIRECT", "0,0,1")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let log = String::from_utf8(run.stdout).unwrap();
+        let rows: Vec<_> = log.lines().filter(|s| s.starts_with("seq=")).collect();
+        assert_eq!(rows.len(), 18);
+        assert_eq!(rows[..6], rows[6..12]);
+        assert_eq!(rows[..6], rows[12..]);
+        let stats: Vec<_> = log.lines().filter(|s| s.starts_with("lookup ")).collect();
+        assert_eq!(stats.len(), 2);
+        let expected = format!("accepted={} ", (count - 4) * 6);
+        assert!(stats.iter().all(|s| s.contains(&expected)));
+    }
+}
