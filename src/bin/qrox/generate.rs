@@ -398,6 +398,7 @@ pub fn run(
     let [even] = flags("QROX_Q8_EVEN", "0")?
         .try_into()
         .map_err(|_| invalid())?;
+    let rms4 = flags("QROX_HC_RMS4", "0")?;
     let simd_silu = flags("QROX_SIMD_SILU", "0")?;
     let simd_quant = flags(
         "QROX_SIMD_QUANT",
@@ -1069,6 +1070,8 @@ pub fn run(
         println!("share_q45={share} reuse_outputs={reuse_outputs} reuse_groups={reuse_groups}");
         let simd = simd_quant[round % simd_quant.len()];
         let silu = crate::silu::AVAILABLE && simd_silu[round % simd_silu.len()];
+        let hc_rms4 = rms4[round % rms4.len()];
+        println!("hc_rms4={hc_rms4}");
         println!("simd_silu={silu}");
         println!("simd_quant={simd} q8_even={even}");
         pool.broadcast(|_| {
@@ -1121,6 +1124,7 @@ pub fn run(
             crate::moe::DOWN_SUM.set(down_sum);
             crate::moe::TILE_SUM.set(sum);
             crate::shared::SHARED_ROWS.set(shared_rows);
+            crate::linear::HC_RMS4.set(hc_rms4);
             crate::silu::SIMD.set(silu);
             crate::shared::SIMD_QUANT.set(simd);
             crate::shared::Q8_EVEN.set(even);

@@ -30,8 +30,38 @@ enum Schedule {
     },
 }
 pub type Residual = [[f32; 2048]; 4];
+
+// Four independent accumulators keep each stream's f32 product and
+// left-to-right f64 sum identical to the serial reduction.
+#[cfg(any(test, feature = "runtime"))]
+fn rms4(rows: &Residual) -> [f64; 4] {
+    let mut sums = [0.; 4];
+    for j in 0..2048 {
+        for i in 0..4 {
+            let v = rows[i][j];
+            sums[i] += (v * v) as f64;
+        }
+    }
+    sums
+}
+
+#[test]
+fn rms4_stream_order() {
+    let rows: Residual = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let v = ((i * 2039 + j * 31) % 109) as f32 - 54.;
+            v * 2f32.powi((j % 23) as i32 - 10)
+        })
+    });
+    assert_eq!(
+        rms4(&rows),
+        rows.each_ref()
+            .map(|row| row.iter().map(|v| (v * v) as f64).sum::<f64>())
+    );
+}
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub static HC_RMS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static MIX_STREAMS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static FUSE_GATE6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static FUSE_GATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -227,8 +257,17 @@ impl Mix {
         let mut normed = Vec::with_capacity(8192 * N);
         for streams in residual {
             let streams = streams.borrow();
-            for (stream, weights) in streams.iter().zip(self.norm.chunks_exact(2048)) {
-                let ss = stream.iter().map(|v| (*v * *v) as f64).sum::<f64>();
+            #[cfg(feature = "runtime")]
+            let sums = HC_RMS4.get().then(|| rms4(streams));
+            #[cfg(not(feature = "runtime"))]
+            let sums: Option<[f64; 4]> = None;
+            for (i, (stream, weights)) in
+                streams.iter().zip(self.norm.chunks_exact(2048)).enumerate()
+            {
+                let ss = sums.map_or_else(
+                    || stream.iter().map(|v| (*v * *v) as f64).sum::<f64>(),
+                    |v| v[i],
+                );
                 let inv = ((ss / 2048.) as f32 + 1e-6).sqrt().recip();
                 normed.extend(stream.iter().zip(weights).map(|(x, w)| x * inv * w));
             }
@@ -1640,4 +1679,62 @@ fn profile_hc6_stream() {
             "hc6_stream_bytes={bytes} pack_ms={pack_ms} threads=4 base_fused_panel_us={med:?}"
         );
     });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn check_hc_error(a: &Branch, b: &Branch) -> f32 {
+    assert_eq!(a.inject, b.inject);
+    let mut err = 0f32;
+    for (x, y) in a.input.iter().zip(&b.input) {
+        let diff = (x - y).abs();
+        assert!(diff == 0., "{x} vs {y}");
+        err = err.max(diff);
+    }
+    err
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "release timings, optional QROX_FIRST_SHARD"]
+fn profile_hc_rms4() {
+    fn run<const N: usize>(mix: &Mix, real: bool) {
+        let rows: [Residual; N] =
+            std::array::from_fn(|i| std::array::from_fn(|s| gdn::sample(i * 4 + s)));
+        for fused in [false, true] {
+            FUSE_GATE.set(fused);
+            FUSE_GATE6.set(fused);
+            HC_RMS4.set(false);
+            let reference = mix.mix(&rows);
+            let mut times = [vec![], vec![]];
+            let mut err = 0f32;
+            for i in 0..108 {
+                let enabled = matches!(i % 4, 1 | 2);
+                HC_RMS4.set(enabled);
+                let start = Instant::now();
+                let out = mix.mix(std::hint::black_box(&rows));
+                let elapsed = start.elapsed();
+                for (a, b) in reference.iter().zip(&out) {
+                    err = err.max(check_hc_error(a, b));
+                }
+                if i >= 8 {
+                    times[enabled as usize].push(elapsed);
+                }
+            }
+            let [scalar, four] = times.map(|mut t| {
+                t.sort_unstable();
+                (t[24] + t[25]).as_secs_f64() * 5e5
+            });
+            println!("hc_rms4 real={real} n={N} fused={fused} scalar_us={scalar:.2} four_us={four:.2} max_abs={err:e}");
+        }
+    }
+    let (mix, real) = hc_fixture();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            run::<1>(&mix, real);
+            run::<6>(&mix, real);
+        });
 }
