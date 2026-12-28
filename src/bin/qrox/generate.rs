@@ -1024,7 +1024,10 @@ pub fn run(
             let start = Instant::now();
             let (hc_bytes, released) = pool.install(|| {
                 let mut released = 0;
-                let mut bytes = model.head.pack16(hc16, false);
+                let mut bytes = model.head.pack16(hc16, hc16 && hc_panel);
+                if round + 1 == rounds {
+                    released += model.head.release_raw();
+                }
                 for layer in &mut model.layers {
                     let (a, f) = match layer {
                         Block::Gdn(m) => (&mut m.attn_mix, &mut m.ffn_mix),

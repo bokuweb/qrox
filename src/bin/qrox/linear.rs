@@ -1487,26 +1487,30 @@ fn hc6_release_preserves_single_and_batch() {
             .build()
             .unwrap();
         pool.install(|| {
-            let (mut m, _) = hc_fixture();
-            let x: [Residual; 6] =
-                std::array::from_fn(|i| std::array::from_fn(|s| gdn::sample(4 * i + s)));
-            let single = std::array::from_ref(&x[2]);
-            let a = m.mix(single);
-            let b = m.mix(&x);
-            for (one, six) in [(true, false), (false, true), (false, false)] {
-                m.pack16(one, six);
+            for rows in [256, 260] {
+                let (mut m, _) = hc_fixture();
+                m.down.rows = rows;
+                m.down.blocks.truncate(rows * 256);
+                let x: [Residual; 6] =
+                    std::array::from_fn(|i| std::array::from_fn(|s| gdn::sample(4 * i + s)));
+                let single = std::array::from_ref(&x[2]);
+                let a = m.mix(single);
+                let b = m.mix(&x);
+                for (one, six) in [(true, false), (false, true), (false, false)] {
+                    m.pack16(one, six);
+                    assert_eq!(m.release_raw(), 0);
+                }
+                m.pack16(true, true);
+                check_hc_rows(&a, &m.mix(single));
+                check_hc_rows(&b, &m.mix(&x));
+                assert_eq!(m.release_raw(), 4456448);
                 assert_eq!(m.release_raw(), 0);
+                assert_eq!(m.up.blocks.capacity(), 0);
+                assert_eq!(m.down.blocks.len(), (rows - 256) * 256);
+                check_hc_rows(&a, &m.mix(single));
+                check_hc_rows(&b, &m.mix(&x));
+                check_hc_rows(&b, &m.mix6_parallel(&x));
             }
-            m.pack16(true, true);
-            check_hc_rows(&a, &m.mix(single));
-            check_hc_rows(&b, &m.mix(&x));
-            assert_eq!(m.release_raw(), 4456448);
-            assert_eq!(m.release_raw(), 0);
-            assert_eq!(m.up.blocks.capacity(), 0);
-            assert_eq!(m.down.blocks.len(), 4 * 256);
-            check_hc_rows(&a, &m.mix(single));
-            check_hc_rows(&b, &m.mix(&x));
-            check_hc_rows(&b, &m.mix6_parallel(&x));
         });
     }
 }
