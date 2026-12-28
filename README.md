@@ -10,7 +10,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [層ごとの計測と並列化の比較](profiles/m1-qwen4/rust-stages.md) に、単独と6系列で処理を切り替える理由をまとめた。
 [6系列での Expert の重複と2系列同時計算](profiles/m1-qwen4/rust-grouped.md) は `QROX_GROUPED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。
 [30位置にまとめた場合の計測](profiles/m1-qwen4/rust-ffn30.md) は `QROX_FFN30=1` で試せる。
-[入力処理を240位置に拡大した計測](profiles/rust-prefill240.md) は `QROX_PREFILL240=1` で試せる。M1 Pro の第0層では120位置とほぼ同速で、一時メモリが増えるため既定では無効。
+[入力処理を240位置に拡大した計測](profiles/rust-prefill240.md) は `QROX_PREFILL240=1` で試せる。M1 Pro の第0層では120位置とほぼ同速で、一時メモリが増えるため既定では無効。 120・240位置設定では `QROX_PREFILL_TAIL=1` で最後の端数も層ごとにまとめられる。
 
 [入力処理を120位置に拡大した計測](profiles/rust-prefill120.md) は `QROX_PREFILL120=1` で試せる。EPYC 9V74 の合成 FFN で30位置比7.4〜11.5%短縮。
 

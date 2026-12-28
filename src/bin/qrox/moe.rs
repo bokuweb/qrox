@@ -1045,10 +1045,25 @@ impl Layer {
         top: &[[(usize, f32); 8]],
         inputs: &[[Input; 8]],
     ) -> Vec<[f32; 2048]> {
+        self.run_jobs::<J>(top, inputs, J)
+    }
+    #[cfg(feature = "runtime")]
+    #[inline]
+    fn run_jobs<const J: usize>(
+        &self,
+        top: &[[(usize, f32); 8]],
+        inputs: &[[Input; 8]],
+        count: usize,
+    ) -> Vec<[f32; 2048]> {
         use rayon::prelude::*;
-        assert_eq!(J, top.len() * 8);
+        assert_eq!(count, top.len() * 8);
+        assert!(count <= J);
         assert_eq!(inputs.len(), top.len());
-        let mut jobs: [(usize, usize); J] = std::array::from_fn(|i| (top[i / 8][i % 8].0, i));
+        let mut slots = [(0, 0); J];
+        let jobs = &mut slots[..count];
+        for (i, job) in jobs.iter_mut().enumerate() {
+            *job = (top[i / 8][i % 8].0, i);
+        }
         jobs.sort_unstable();
         #[cfg(unix)]
         if self.prefetch {
@@ -1068,11 +1083,11 @@ impl Layer {
         // before entering Rayon so a nested job on this worker cannot alias it.
         let reuse = REUSE_OUTPUTS.get();
         let mut buf = if reuse { OUTPUTS.take() } else { Vec::new() };
-        if buf.len() < J {
-            buf = vec![[0.; 2048]; J];
+        if buf.len() < count {
+            buf = vec![[0.; 2048]; count];
         }
-        let mut rest = &mut buf[..J];
-        let mut groups = Vec::with_capacity(J);
+        let mut rest = &mut buf[..count];
+        let mut groups = Vec::with_capacity(count);
         for group in jobs.chunk_by(|a, b| a.0 == b.0) {
             let (dst, tail) = rest.split_at_mut(group.len());
             rest = tail;
@@ -1109,7 +1124,7 @@ impl Layer {
         // Compare pair-kernel invocations on identical router decisions.
         static TRACE: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var("QROX_TRACE_FFN30").as_deref() == Ok("1"));
-        if J >= 240 && *TRACE {
+        if count >= 240 && *TRACE {
             let mut six = 0;
             let mut wide = 0;
             for (group, _) in &groups {
@@ -1126,7 +1141,7 @@ impl Layer {
             &self.experts,
             inputs,
             self.wide_q45,
-            self.chunk_groups && J > 48,
+            self.chunk_groups && count > 48,
             self.spread_groups,
         );
         let mut out = vec![[0.; 2048]; top.len()];
@@ -1146,6 +1161,46 @@ impl Layer {
         });
         if reuse {
             OUTPUTS.set(buf);
+        }
+        out
+    }
+
+    // Keep the final partial prompt tile together. Never pad the router
+    // or materialize dummy expert activations for missing positions.
+    #[cfg(feature = "runtime")]
+    pub fn grouped_tail(&self, x: &[&[f32; 2048]]) -> Vec<[f32; 2048]> {
+        use rayon::prelude::*;
+        assert!(!x.is_empty() && x.len() <= 240);
+        let (chunks, tail) = x.as_chunks::<6>();
+        let (mut out, shared) = rayon::join(
+            || {
+                let mut top = Vec::with_capacity(x.len());
+                for group in chunks {
+                    top.extend(self.choose(*group));
+                }
+                top.extend(tail.iter().map(|a| self.router.one(a)));
+                let inputs: Vec<[Input; 8]> = x
+                    .par_iter()
+                    .map(|a| std::array::from_fn(|i| quant(&a.as_chunks::<256>().0[i])))
+                    .collect();
+                self.run_jobs::<1920>(&top, &inputs, x.len() * 8)
+            },
+            || {
+                chunks
+                    .par_iter()
+                    .map(|group| self.shared.project6(*group))
+                    .collect::<Vec<_>>()
+            },
+        );
+        for (rows, values) in out.chunks_exact_mut(6).zip(shared) {
+            for (i, dst) in rows.iter_mut().enumerate() {
+                for (v, row) in dst.iter_mut().zip(&values) {
+                    *v += row[i];
+                }
+            }
+        }
+        for (row, a) in out[chunks.len() * 6..].iter_mut().zip(tail) {
+            self.shared.add(a, row);
         }
         out
     }
@@ -2674,4 +2729,110 @@ fn profile_real_ffn() {
     let idx = Index::scan(&mut r).unwrap();
     let layer = Layer::load(&mut r, &idx, 0).unwrap();
     profile_full_layer(layer, "gguf0");
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD, compares partial prefill tiles"]
+fn profile_prompt_tail() {
+    fn old_width(n: usize) -> usize {
+        match n {
+            120.. => 120,
+            30.. => 30,
+            6.. => 6,
+            _ => 1,
+        }
+    }
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    let mut layer = Layer::load(&mut r, &idx, 0).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    if std::env::var_os("QROX_PROFILE_WIDTH").is_some() {
+        layer.spread_groups = true;
+        layer.compact_router(true);
+        pool.broadcast(|_| {
+            SHARE_Q45.set(true);
+            SHARE_IQ4.set(true);
+        });
+    }
+    for n in [7, 41, 54, 119, 236] {
+        let mut times = [Vec::new(), Vec::new()];
+        let mut visits = [0; 2];
+        for round in 0..14 {
+            let rows: Vec<_> = (0..n)
+                .map(|i| crate::gdn::sample(round * 240 + i))
+                .collect();
+            let x: Vec<_> = rows.iter().collect();
+            let mut expected = None;
+            for mode in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                let out = pool.install(|| {
+                    if mode == 1 {
+                        return layer.grouped_tail(&x);
+                    }
+                    let mut out = Vec::with_capacity(n);
+                    let mut rest = x.as_slice();
+                    while !rest.is_empty() {
+                        let len = old_width(rest.len());
+                        let (batch, next) = rest.split_at(len);
+                        match len {
+                            120 => out
+                                .extend(layer.grouped_many::<120, 960>(batch.try_into().unwrap())),
+                            30 => {
+                                out.extend(layer.grouped_many::<30, 240>(batch.try_into().unwrap()))
+                            }
+                            6 => out.extend(layer.grouped(batch.try_into().unwrap())),
+                            _ => out.push(layer.step(batch[0])),
+                        }
+                        rest = next;
+                    }
+                    out
+                });
+                let us = start.elapsed().as_secs_f64() * 1e6;
+                if round >= 2 {
+                    times[mode].push(us);
+                }
+                assert_eq!(out.len(), n);
+                let bits: Vec<_> = out
+                    .iter()
+                    .flatten()
+                    .map(|x| {
+                        assert!(x.is_finite());
+                        x.to_bits()
+                    })
+                    .collect();
+                if let Some(ref previous) = expected {
+                    assert!(previous == &bits);
+                } else {
+                    expected = Some(bits);
+                }
+            }
+            let routes: Vec<_> = x.iter().map(|a| layer.router.one(a)).collect();
+            let distinct = |rows: &[[(usize, f32); 8]]| {
+                let mut seen = [false; 256];
+                for &(id, _) in rows.iter().flatten() {
+                    seen[id] = true;
+                }
+                seen.into_iter().filter(|v| *v).count()
+            };
+            visits[1] += distinct(&routes);
+            let mut rest = routes.as_slice();
+            while !rest.is_empty() {
+                let len = old_width(rest.len());
+                visits[0] += distinct(&rest[..len]);
+                rest = &rest[len..];
+            }
+        }
+        let [old, new] = times.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            (v[5] + v[6]) / 2.
+        });
+        eprintln!("tail={n} old_us={old:.1} new_us={new:.1} visits={visits:?}");
+    }
 }

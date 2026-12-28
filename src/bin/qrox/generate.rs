@@ -124,6 +124,7 @@ struct Execution {
     wide: bool,
     prefill120: bool,
     prefill240: bool,
+    prefill_tail: bool,
     ffn36: bool,
     qsa_parallel: bool,
     qsa_rows: bool,
@@ -380,6 +381,7 @@ pub fn run(
     }
     let ffn36 = flags("QROX_FFN36", "0")?;
     let prefill240 = flags("QROX_PREFILL240", "0")?;
+    let prefill_tail = flags("QROX_PREFILL_TAIL", "0")?;
     let prefill120 = flags("QROX_PREFILL120", "0")?;
     let wide = flags("QROX_FFN30", "0")?;
     let options = flags("QROX_GROUPED", "1")?;
@@ -884,6 +886,7 @@ pub fn run(
             ffn36: ffn36[round % ffn36.len()],
             wide: wide[round % wide.len()],
             prefill240: prefill240[round % prefill240.len()],
+            prefill_tail: prefill_tail[round % prefill_tail.len()],
             prefill120: prefill120[round % prefill120.len()],
             qsa_parallel: parallel,
             qsa_rows,
@@ -943,6 +946,7 @@ pub fn run(
         println!("draft_adaptive={}", execution.adaptive);
         println!("ffn30={}", execution.wide);
         println!("prefill240={}", execution.prefill240);
+        println!("prefill_tail={}", execution.prefill_tail);
         println!("prefill120={}", execution.prefill120);
         println!("prune_last={}", execution.prune);
         println!("tiled_head={}", execution.tiled_head);
@@ -1104,6 +1108,45 @@ fn cache_only<const N: usize>(
         stages[1] += start.elapsed();
     }
 }
+// Preserve fixed verification widths. Only wide prompt tiles can merge
+// their remainder, and six or fewer positions already have a direct path.
+fn ffn_width(limit: usize, remaining: usize, merge: bool) -> Option<usize> {
+    assert!(matches!(limit, 12 | 18 | 24 | 30 | 36 | 120 | 240));
+    if remaining >= limit {
+        Some(limit)
+    } else if limit < 120 {
+        None
+    } else if merge {
+        (remaining > 6).then_some(remaining)
+    } else if remaining >= 120 {
+        Some(120)
+    } else {
+        (remaining >= 30).then_some(30)
+    }
+}
+
+#[test]
+fn prompt_tail_widths_preserve_verification_and_sequence_boundaries() {
+    for remaining in 0..=480 {
+        for limit in [12, 18, 24, 30, 36] {
+            assert_eq!(
+                ffn_width(limit, remaining, true),
+                (remaining >= limit).then_some(limit)
+            );
+        }
+        for limit in [120, 240] {
+            let merged = ffn_width(limit, remaining, true);
+            assert_eq!(merged, (remaining > 6).then_some(remaining.min(limit)));
+            if remaining % 6 == 0 {
+                assert_eq!(merged.unwrap_or(0) % 6, 0);
+            }
+        }
+    }
+    assert_eq!(ffn_width(240, 236, false), Some(120));
+    assert_eq!(ffn_width(240, 116, false), Some(30));
+    assert_eq!(ffn_width(120, 26, false), None);
+}
+
 fn tile_block<A: Attention, const N: usize>(
     m: &Linear<A>,
     cache: &mut [A::Cache; N],
@@ -1111,29 +1154,20 @@ fn tile_block<A: Attention, const N: usize>(
     stages: &mut [Duration; 3],
     schedule: Schedule,
     columns: usize,
+    prefill_tail: bool,
     mut tap: Tap<'_>,
 ) {
     // Attention stays causal. Once all inputs to this layer's FFN are
     // available, experts may be shared across successive six-column calls.
     let mut tile = tile;
     if columns > 0 && matches!(schedule, Schedule::Grouped { .. }) && crate::parallel::active() {
-        assert!(matches!(columns, 12 | 18 | 24 | 30 | 36 | 120 | 240));
-        // Keep verification tiles intact. Prompt tails can still reuse
-        // experts in 30-position groups before falling back to six.
-        let minimum = if columns >= 120 { 30 } else { columns };
-        while tile.len() * N >= minimum {
-            let columns = if tile.len() * N >= columns {
-                columns
-            } else if tile.len() * N >= 120 {
-                120
-            } else {
-                minimum
-            };
+        while let Some(columns) = ffn_width(columns, tile.len() * N, prefill_tail) {
             let width = columns / N;
             let (batch, rest) = tile.split_at_mut(width);
             tile = rest;
             let mut branches = Vec::with_capacity(columns);
-            for positions in batch.chunks_exact_mut(6 / N) {
+            let mut groups = batch.chunks_exact_mut(6 / N);
+            for positions in &mut groups {
                 if N == 6 {
                     branches.extend(m.prepare6(
                         cache,
@@ -1149,6 +1183,10 @@ fn tile_block<A: Attention, const N: usize>(
                         x[0] = r;
                     }
                 }
+            }
+            for (res, _) in groups.into_remainder() {
+                debug_assert_eq!(N, 1);
+                branches.push(m.prepare_one(&mut cache[0], &mut res[0], stages, &mut tap));
             }
             let start = Instant::now();
             #[cfg(unix)]
@@ -1171,9 +1209,12 @@ fn tile_block<A: Attention, const N: usize>(
             } else if columns == 36 {
                 m.ffn
                     .grouped_many::<36, 288>(std::array::from_fn(|i| &branches[i].input))
-            } else {
+            } else if columns == 30 {
                 m.ffn
                     .grouped_many::<30, 240>(std::array::from_fn(|i| &branches[i].input))
+            } else {
+                m.ffn
+                    .grouped_tail(&branches.iter().map(|b| &b.input).collect::<Vec<_>>())
             };
             for (i, res) in batch.iter_mut().flat_map(|(x, _)| x).enumerate() {
                 branches[i].combine(res, &outputs[i]);
@@ -2283,6 +2324,7 @@ impl Model {
                         &mut stages[0],
                         schedule,
                         columns,
+                        execution.prefill_tail,
                         capture.as_mut().map(|f| f as &mut dyn FnMut(&[Branch])),
                     );
                     times[1] += timer.elapsed();
@@ -2304,6 +2346,7 @@ impl Model {
                         &mut stages[1],
                         schedule,
                         columns,
+                        execution.prefill_tail,
                         None,
                     );
                     times[2] += timer.elapsed();
@@ -3033,9 +3076,9 @@ fn prefill_preserves_residuals_across_cache_updates() {
                 "prefill residual mismatch at layer {layer}"
             );
         }
-        // Cover a full prompt tile followed by smaller tiles, six and five
+        // Cover a full prompt tile followed by partial tiles and up to five
         // scalar positions, continuing the same GDN / attention cache.
-        for (columns, len) in [(30, 35), (120, 161), (240, 401)] {
+        for (columns, len) in [(30, 35), (120, 161), (240, 476), (120, 127)] {
             let mut tile: Vec<Position<1>> = samples()
                 .into_iter()
                 .flatten()
@@ -3059,6 +3102,7 @@ fn prefill_preserves_residuals_across_cache_updates() {
                 &mut Default::default(),
                 Schedule::Grouped { parallel_mix: true },
                 columns,
+                true,
                 Some(&mut |branches| captured.extend(branches.iter().map(|b| b.input))),
             );
             assert!(captured == inputs, "post-mix inputs at layer {layer}");
@@ -3076,13 +3120,13 @@ fn prefill_preserves_residuals_across_cache_updates() {
             "first incremental residual mismatch at layer {layer}"
         );
 
-        // Six independent caches, with one more position after the full tile.
+        // Six independent caches with a partial tile after the full tile.
         let mut serial: [A::Cache; 6] = Default::default();
         let mut batched: [A::Cache; 6] = Default::default();
         let mut tile: Vec<Position<6>> = samples()
             .into_iter()
             .cycle()
-            .take(41)
+            .take(49)
             .map(|x| (x.try_into().unwrap(), [[0.; 2048]; 6]))
             .collect();
         let mut expected = tile.clone();
@@ -3098,6 +3142,7 @@ fn prefill_preserves_residuals_across_cache_updates() {
             &mut Default::default(),
             Schedule::Grouped { parallel_mix: true },
             240,
+            true,
             None,
         );
         assert!(

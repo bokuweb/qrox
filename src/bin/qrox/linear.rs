@@ -481,6 +481,20 @@ impl<A: Attention> Linear<A> {
         stages: &mut [std::time::Duration; 3],
         tap: &mut Tap<'_>,
     ) {
+        let f = self.prepare_one(cache, res, stages, tap);
+        let start = Instant::now();
+        #[cfg(all(unix, feature = "runtime"))]
+        let _sample = generate::FaultSample::begin();
+        f.combine(res, &self.ffn.step(&f.input));
+        stages[2] += start.elapsed();
+    }
+    fn prepare_one(
+        &self,
+        cache: &mut A::Cache,
+        res: &mut Residual,
+        stages: &mut [std::time::Duration; 3],
+        tap: &mut Tap<'_>,
+    ) -> Branch {
         let start = Instant::now();
         let [a] = self.attn_mix.mix(std::array::from_ref(res));
         if let Some(f) = tap {
@@ -491,12 +505,9 @@ impl<A: Attention> Linear<A> {
         let after_attn = Instant::now();
         let [f] = self.ffn_mix.mix(std::array::from_ref(res));
         let after_mix2 = Instant::now();
-        #[cfg(all(unix, feature = "runtime"))]
-        let _sample = generate::FaultSample::begin();
-        f.combine(res, &self.ffn.step(&f.input));
-        stages[2] += after_mix2.elapsed();
         stages[0] += after_mix - start + (after_mix2 - after_attn);
         stages[1] += after_attn - after_mix;
+        f
     }
     pub fn step6(&self, caches: &mut [A::Cache; 6], res: &mut [Residual; 6]) {
         self.step6_timed(
