@@ -30,6 +30,8 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [大きい Expert から順に配る実験](profiles/m1-qwen4/rust-expert-queue.md) は `QROX_EXPERT_QUEUE=1` で7位置以上の処理に適用する。6位置の処理には独立して `QROX_SIX_QUEUE=1` を指定できる。6位置で同じ Expert の出力行を4分割する実験は `QROX_GROUP_QUARTERS=1`、4位置以上で共有する Expert に限定する場合は `large` を指定する。
 [単独入力の連続6位置をまとめる処理](profiles/m1-qwen4/rust-prefill.md) は `--generate` の入力処理に適用する。標準設定では生成中は1位置ずつ処理する。
 [長文生成時の QSA 並列化](profiles/m1-qwen4/rust-qsa-parallel.md) では、128位置以降のヘッド分割とインデクサーの並列化を比較した。[複数ヘッドでキーを共有する実験](profiles/m1-qwen4/rust-qsa-keys.md) は `QROX_QSA_KEYS=1` で試せる。[6系列のQSAを同時に処理する実験](profiles/m1-qwen4/rust-qsa-rows.md) は `QROX_QSA_ROWS=1` で有効になる。
+[同じ入力の連続6位置で QSA を並列化](profiles/m1-qwen4/rust-qsa-causal.md) するには `QROX_QSA_CAUSAL=1` を指定する。M1 Pro 8スレッドの第3層単体で956位置付近は1.22倍、4096位置付近は1.56倍。既定は無効。
+
 [6系列でヘッド分割数を調整](profiles/m1-qwen4/rust-qsa-rows.md#6系列でヘッド分割数を調整する) は `QROX_QSA_BATCH_HEADS=1` で有効になる。4096位置の QSA で短縮が見られたが、956位置では結果が分かれた。
 Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-values.md#kv-キャッシュの事前確保) を系列ごとの入力長と生成数に合わせて確保する。共有部分は一度だけ確保する。
 
