@@ -336,6 +336,61 @@ pub mod packed {
         }
         true
     }
+    // Reuse input loads and FP32 scale broadcasts across adjacent output rows.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn tile<const R: usize>(w: &[Block], p: &[Six]) -> [[f32; 6]; R] {
+        use core::arch::x86_64::*;
+        unsafe {
+            let mut acc = [[_mm256_setzero_ps(); 6]; R];
+            for (k, b) in p.iter().enumerate() {
+                let mut wt = [_mm256_setzero_si256(); R];
+                let mut corr = wt;
+                let mut factors = [0.; R];
+                for r in 0..R {
+                    // Caller passes R rows of exactly p.len() blocks each.
+                    let a = w.get_unchecked(r * p.len() + k);
+                    factors[r] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(
+                        u16::from_le_bytes(a.scale) as i32,
+                    )));
+                    wt[r] = _mm256_loadu_si256(a.values.as_ptr().cast());
+                    corr[r] = _mm256_sub_epi32(
+                        _mm256_setzero_si256(),
+                        _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(-128), wt[r]),
+                    );
+                }
+                for j in 0..6 {
+                    let u = _mm256_load_si256(b.values[j].as_ptr().cast());
+                    let scale = _mm256_set1_ps(b.scales[j]);
+                    for r in 0..R {
+                        let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(corr[r], u, wt[r]));
+                        let s = _mm256_mul_ps(scale, _mm256_set1_ps(factors[r]));
+                        acc[r][j] = _mm256_fmadd_ps(dot, s, acc[r][j]);
+                    }
+                }
+            }
+            acc.map(|row| {
+                row.map(|v| {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)))
+                })
+            })
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn apply_rows<const R: usize>(w: &[Block], p: &[Six], out: &mut [[f32; 6]]) -> bool {
+        if !matches!(R, 2 | 3) || p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
+            return false;
+        }
+        let (rows, tail) = out.as_chunks_mut::<R>();
+        let mut weights = w.chunks_exact(R * p.len());
+        for (r, y) in weights.by_ref().zip(rows) {
+            *y = tile::<R>(r, p);
+        }
+        apply(weights.remainder(), p, tail)
+    }
     pub fn apply(w: &[Block], p: &[Six], out: &mut [[f32; 6]]) -> bool {
         if p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
             return false;
@@ -450,6 +505,11 @@ mod tests {
                 z.fill([f32::NAN; 6]);
                 assert!(packed::apply512(&w, &packed, &mut z));
                 assert_eq!(z, y);
+                for f in [packed::apply_rows::<2>, packed::apply_rows::<3>] {
+                    z.fill([f32::NAN; 6]);
+                    assert!(f(&w, &packed, &mut z));
+                    assert_eq!(z, y);
+                }
                 assert!(!packed::apply512(&w[..34], &packed, &mut z));
             }
         }

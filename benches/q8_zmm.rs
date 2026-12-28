@@ -30,10 +30,10 @@ fn main() {
         let mut expected = vec![[0.; 6]; rows];
         assert!(q8::matvec6(&w, &x, &mut expected));
         let mut y = vec![[0.; 6]; rows];
-        let mut times = [(); 3].map(|_| Vec::new());
-        for round in 0..10 {
-            for step in 0..3 {
-                let m = (step + round) % 3;
+        let mut times = [(); 5].map(|_| Vec::new());
+        for round in 0..11 {
+            for step in 0..5 {
+                let m = (step + round) % 5;
                 y.fill([f32::NAN; 6]);
                 let start = Instant::now();
                 let w = black_box(&w);
@@ -42,10 +42,11 @@ fn main() {
                     assert!(q8::matvec6(w, x, &mut y));
                 } else {
                     let p = packed::pack(x).collect::<Vec<_>>();
-                    assert!(if m == 1 {
-                        packed::apply(w, &p, &mut y)
-                    } else {
-                        packed::apply512(w, &p, &mut y)
+                    assert!(match m {
+                        1 => packed::apply(w, &p, &mut y),
+                        2 => packed::apply512(w, &p, &mut y),
+                        3 => packed::apply_rows::<2>(w, &p, &mut y),
+                        _ => packed::apply_rows::<3>(w, &p, &mut y),
                     });
                 }
                 let ns = start.elapsed().as_nanos();
@@ -60,15 +61,11 @@ fn main() {
         }
         let med = times.map(|mut t| {
             t.sort_unstable();
-            t[4]
+            (t[4] + t[5]) / 2
         });
         println!(
-            "width={width} rows={rows} raw_ns={} ymm_ns={} zmm_ns={} raw/zmm={:.3} ymm/zmm={:.3}",
-            med[0],
-            med[1],
-            med[2],
-            med[0] as f64 / med[2] as f64,
-            med[1] as f64 / med[2] as f64
+            "width={width} rows={rows} raw_ns={} ymm_ns={} zmm_ns={} two_ns={} three_ns={}",
+            med[0], med[1], med[2], med[3], med[4]
         );
     }
 }
