@@ -9,6 +9,14 @@ mod q8;
 use q6::Input;
 use std::{hint::black_box, time::Instant};
 fn bench<const B: usize, const K: usize, const R: usize, const C: usize>() {
+    let shared = C >= 2 && (C == 2 || C >= 5 || std::env::var_os("QROX_BENCH_WIDE").is_none());
+    let kernel = if shared {
+        "shared"
+    } else if C == 1 {
+        "fixed"
+    } else {
+        "wide"
+    };
     let mut seed = 7u32;
     let mut byte = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -48,8 +56,12 @@ fn bench<const B: usize, const K: usize, const R: usize, const C: usize>() {
                         &mut out[C - 1]
                     ));
                 }
-            } else if C == 6 || C==2 {
-                assert!(q45::matvec_shared::<B,K,R,C>(black_box(&w),black_box(&x),&mut out));
+            } else if shared {
+                assert!(q45::matvec_shared::<B, K, R, C>(
+                    black_box(&w),
+                    black_box(&x),
+                    &mut out
+                ));
             } else if C == 1 {
                 assert!(q45::matvec_fixed::<B, K>(
                     black_box(&w),
@@ -78,7 +90,7 @@ fn bench<const B: usize, const K: usize, const R: usize, const C: usize>() {
         (v[15] + v[16]) / 2
     });
     println!(
-        "q45 bytes={B} rows={R} inputs={C} baseline_ns={} candidate_ns={} speedup={:.3}",
+        "q45 bytes={B} rows={R} inputs={C} baseline_ns={} candidate_ns={} speedup={:.3} kernel={kernel}",
         times[0],
         times[1],
         times[0] as f64 / times[1] as f64
@@ -91,6 +103,8 @@ fn main() {
 fn for_width<const B: usize>() {
     bench::<B, 8, 512, 2>();
     bench::<B, 2, 2048, 2>();
+    bench::<B, 8, 512, 5>();
+    bench::<B, 2, 2048, 5>();
     bench::<B, 8, 512, 6>();
     bench::<B, 2, 2048, 6>();
     bench::<B, 8, 512, 1>();
