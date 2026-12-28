@@ -177,6 +177,7 @@ pub fn run(
     let key_flags = flags("QROX_QSA_KEYS", "0")?;
     let prefix_flags = flags("QROX_PREFIX", "1")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
+    let wide_q45_flags = flags("QROX_WIDE_Q45", "0")?;
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
@@ -266,6 +267,8 @@ pub fn run(
         }
         let split = split_flags[round % split_flags.len()];
         println!("expert_split={split}");
+        let wide_q45 = wide_q45_flags[round % wide_q45_flags.len()];
+        println!("wide_q45={wide_q45}");
         let rows = router_flags[round % router_flags.len()];
         println!("router_rows={rows}");
         for layer in &mut model.layers {
@@ -275,6 +278,7 @@ pub fn run(
             };
             ffn.parallel_router = rows;
             ffn.split_experts = split;
+            ffn.wide_q45 = wide_q45;
             #[cfg(unix)]
             {
                 ffn.prefetch = prefetch;

@@ -50,6 +50,7 @@ fn generation_preserves_rust_sequences_across_workers() {
         .env("QROX_PRUNE_LAST", "0,1")
         .env("QROX_PREFETCH_EXPERTS", "0,1")
         .env("QROX_RANDOM_MAP", "0,1")
+        .env("QROX_WIDE_Q45", "0,1")
         .output()
         .unwrap();
     assert!(

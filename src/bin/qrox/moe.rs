@@ -86,11 +86,12 @@ impl Matrix {
 }
 #[cfg(feature = "runtime")]
 impl Matrix {
-    // Use triples for Q6_K, leaving four inputs as two pairs.
+    // Leave a pair instead of a single input when a group has five entries.
     fn project_group<const K: usize, const R: usize>(
         &self,
         x: &[[Input; K]],
         out: &mut [[f32; R]],
+        wide: bool,
     ) {
         let mut offset = 0;
         if self.0 == 14 {
@@ -101,6 +102,26 @@ impl Matrix {
                     out[offset..].first_chunk_mut().unwrap()
                 ));
                 offset += 3;
+            }
+        }
+        if wide && (self.0 == 13 || (self.0 == 12 && (K == 2 || cfg!(target_arch = "x86_64")))) {
+            macro_rules! project {
+                ($c:literal) => {{
+                    let q = x[offset..].first_chunk::<$c>().unwrap();
+                    let dst = out[offset..].first_chunk_mut::<$c>().unwrap();
+                    assert!(if self.0 == 12 {
+                        q45::matvec_group::<144, K, R, $c>(&self.1, q, dst)
+                    } else {
+                        q45::matvec_group::<176, K, R, $c>(&self.1, q, dst)
+                    });
+                    offset += $c;
+                }};
+            }
+            while x.len() - offset >= 3 {
+                match x.len() - offset {
+                    3 | 5 | 6 => project!(3),
+                    _ => project!(4),
+                }
             }
         }
         let (pairs, rem) = x[offset..].as_chunks::<2>();
@@ -125,6 +146,7 @@ fn group_run(
     jobs: &[(usize, usize)],
     inputs: &[[Input; 8]],
     out: &mut [[f32; 2048]],
+    wide: bool,
 ) {
     if jobs.len() == 1 {
         run(&inputs[jobs[0].1 / 8], std::slice::from_ref(weights), out);
@@ -134,8 +156,8 @@ fn group_run(
     let q: Vec<_> = jobs.iter().map(|&(_, slot)| inputs[slot / 8]).collect();
     let mut a = vec![[0.; 512]; q.len()];
     let mut b = vec![[0.; 512]; q.len()];
-    gate.project_group(&q, &mut a);
-    up.project_group(&q, &mut b);
+    gate.project_group(&q, &mut a, wide);
+    up.project_group(&q, &mut b, wide);
     let mut h = Vec::with_capacity(q.len());
     for (row, u) in a.iter_mut().zip(&b) {
         for (g, t) in row.iter_mut().zip(u) {
@@ -144,7 +166,7 @@ fn group_run(
         let blocks = row.as_chunks::<256>().0;
         h.push([quant(&blocks[0]), quant(&blocks[1])]);
     }
-    down.project_group(&h, out);
+    down.project_group(&h, out, wide);
 }
 type Pair = Vec<[f32; 2048]>;
 enum Job {
@@ -267,6 +289,8 @@ pub struct Layer {
     pub parallel_router: bool,
     #[cfg(feature = "runtime")]
     pub split_experts: bool,
+    #[cfg(feature = "runtime")]
+    pub wide_q45: bool,
     #[cfg(all(unix, feature = "runtime"))]
     pub prefetch: bool,
     router: Vec<f32>,
@@ -294,6 +318,8 @@ impl Layer {
             parallel_router: false,
             #[cfg(feature = "runtime")]
             split_experts: false,
+            #[cfg(feature = "runtime")]
+            wide_q45: false,
             #[cfg(all(unix, feature = "runtime"))]
             prefetch: false,
             router: load_router(r, idx, layer)?,
@@ -415,7 +441,7 @@ impl Layer {
         groups.sort_unstable_by_key(|(g, _)| std::cmp::Reverse(g.len()));
         groups
             .into_par_iter()
-            .for_each(|(g, dst)| group_run(&self.experts[g[0].0], g, inputs, dst));
+            .for_each(|(g, dst)| group_run(&self.experts[g[0].0], g, inputs, dst, self.wide_q45));
         let mut out = vec![[0.; 2048]; top.len()];
         out.par_iter_mut().enumerate().for_each(|(i, row)| {
             for (j, &(_, p)) in top[i].iter().enumerate() {
@@ -723,7 +749,7 @@ fn grouped_projections_match_individual_experts() {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             (seed >> 24) as u8
         };
-        let inputs: Vec<[Input; K]> = (0..6)
+        let inputs: Vec<[Input; K]> = (0..30)
             .map(|_| {
                 std::array::from_fn(|_| Input::new(0.03125, std::array::from_fn(|_| byte() as i8)))
             })
@@ -739,13 +765,13 @@ fn grouped_projections_match_individual_experts() {
                 }
             }
             let m = Matrix(kind, ExpertData::Owned(data));
-            let mut expected = vec![[0.; ROWS]; 6];
+            let mut expected = vec![[0.; ROWS]; 30];
             for (dst, q) in expected.iter_mut().zip(&inputs) {
                 m.apply(q, dst);
             }
-            for n in 1..=6 {
+            for n in (1..=9).chain([30]) {
                 let mut actual = vec![[0.; ROWS]; n];
-                m.project_group(&inputs[..n], &mut actual);
+                m.project_group(&inputs[..n], &mut actual, true);
                 assert_eq!(actual, expected[..n], "kind={kind} K={K} sequences={n}");
             }
         }
