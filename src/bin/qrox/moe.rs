@@ -382,6 +382,7 @@ thread_local! {
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q45_BLOCKS4: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q45_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q45_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -395,6 +396,18 @@ thread_local! {
 }
 
 fn project_k<const N: usize>(w: &[u8], x: &[Input], y: &mut [f32]) -> bool {
+    #[cfg(feature = "runtime")]
+    if Q45_BLOCKS4.get() != 0 {
+        match x.len() {
+            8 if Q45_BLOCKS4.get() & 1 != 0 => {
+                return q45::matvec_blocks4::<N, 8>(w, x.try_into().unwrap(), y)
+            }
+            2 if Q45_BLOCKS4.get() & 2 != 0 => {
+                return q45::matvec_blocks4::<N, 2>(w, x.try_into().unwrap(), y)
+            }
+            _ => {}
+        }
+    }
     #[cfg(feature = "runtime")]
     if FIXED_K.get()[usize::from(N == 176)] {
         match x.len() {
@@ -3069,7 +3082,8 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let iqfold = std::env::var_os("QROX_PROFILE_IQFOLD").is_some();
     let two = std::env::var_os("QROX_PROFILE_TWO").is_some();
     let pair45 = std::env::var_os("QROX_PROFILE_PAIR45").is_some();
-    let modes = if two || pair45 {
+    let single45 = std::env::var_os("QROX_PROFILE_SINGLE45").is_some();
+    let modes = if two || pair45 || single45 {
         3
     } else if iqfold && B > 1 {
         3
@@ -3104,7 +3118,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         for step in 0..modes {
             let mode = (i + step) % modes;
             pool.broadcast(|_| {
-                if pair45 {
+                if pair45 || single45 {
                     crate::shared::SIMD_QUANT.set(true);
                     SHARE_Q45.set(true);
                     Q45_FOLD.set(true);
@@ -3116,7 +3130,11 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     Q6_FUSED.set(true);
                     Q6_FOLD.set(true);
                     Q6_TWO.set(PAIRED_WIDTHS);
-                    Q45_TWO.set([0, 1 << 2, PAIRED_WIDTHS][mode]);
+                    if single45 {
+                        Q45_BLOCKS4.set([0, 1, 3][mode]);
+                    } else {
+                        Q45_TWO.set([0, 1 << 2, PAIRED_WIDTHS][mode]);
+                    }
                     return;
                 }
                 if two {
@@ -3235,7 +3253,9 @@ fn profile_full_ffn() {
     for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
         let iqfold = std::env::var_os("QROX_PROFILE_IQFOLD").is_some();
         let two = std::env::var_os("QROX_PROFILE_TWO").is_some();
-        if std::env::var_os("QROX_PROFILE_PAIR45").is_some() && !matches!(kind, 12 | 13) {
+        let single45 = std::env::var_os("QROX_PROFILE_SINGLE45").is_some();
+        let mixed45 = single45 || std::env::var_os("QROX_PROFILE_PAIR45").is_some();
+        if mixed45 && !matches!(kind, 12 | 13) {
             continue;
         }
         if two && kind != 14 {
@@ -3244,7 +3264,7 @@ fn profile_full_ffn() {
         if iqfold && kind != 23 {
             continue;
         }
-        let layer = if kind == 12 && std::env::var_os("QROX_PROFILE_PAIR45").is_some() {
+        let layer = if kind == 12 && mixed45 {
             synthetic_with_down(kind, size, (13, 176))
         } else {
             synthetic_ffn(kind, size)
@@ -3253,7 +3273,7 @@ fn profile_full_ffn() {
         if std::env::var_os("QROX_PROFILE_WIDTH").is_none()
             && (pack || kind != 14 || q6::HAS_CENTERED)
         {
-            if !two && (pack || iqfold || kind == 14) {
+            if !two && (pack || iqfold || single45 || kind == 14) {
                 profile_routes::<1, 8>(
                     &layer,
                     kind,

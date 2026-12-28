@@ -683,6 +683,67 @@ fn paired_q45_preserves_order() {
 
 // The same activation block is used by every row. Combine the Q8_K sums
 // once per input, preserving the original integer correction for Q4/Q5.
+/// Reduce four Q4_K/Q5_K blocks at once for an unshared Expert.
+/// K=2 consumes two rows, K=8 consumes half a row per reduction.
+pub fn matvec_blocks4<const N: usize, const K: usize>(
+    w: &[u8],
+    x: &[Input; K],
+    y: &mut [f32],
+) -> bool {
+    if !matches!(N, 144 | 176) || !matches!(K, 2 | 8) || y.len().checked_mul(N * K) != Some(w.len())
+    {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    {
+        let sums: [[i16; 8]; K] = core::array::from_fn(|k| {
+            core::array::from_fn(|j| x[k].sums[2 * j].wrapping_add(x[k].sums[2 * j + 1]))
+        });
+        let full = if K == 2 { y.len() & !1 } else { y.len() };
+        let (bulk, tail) = w.split_at(full * K * N);
+        let mut acc = 0.;
+        for (i, blocks) in bulk
+            .as_chunks::<N>()
+            .0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let first = i * 4;
+            let f = blocks.each_ref().map(|b| factors(b));
+            let dots = fold_columns::<4>(core::array::from_fn(|j| {
+                partials::<N, 1>(&blocks[j], [&x[(first + j) % K]], &f[j].0)[0]
+            }));
+            for j in 0..4 {
+                let k = (first + j) % K;
+                let b = &blocks[j];
+                let bias = compact_bias(&sums[k], &f[j].1);
+                let d = half([b[0], b[1]]) * x[k].d;
+                let dm = half([b[2], b[3]]) * x[k].d;
+                acc += d * dots[j] as f32 - dm * bias as f32;
+                if k + 1 == K {
+                    y[(first + j) / K] = acc;
+                    acc = 0.;
+                }
+            }
+        }
+        tail.is_empty() || matvec_fixed::<N, K>(tail, x, &mut y[full..])
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    )))]
+    matvec_fixed::<N, K>(w, x, y)
+}
+
 pub fn matvec_fixed<const N: usize, const K: usize>(
     w: &[u8],
     x: &[Input; K],
@@ -769,6 +830,10 @@ fn fixed_bias_matches_raw_rows() {
         assert!(matvec_fixed::<N, K>(&weights, &x, &mut out));
         assert_eq!(out.map(f32::to_bits), reference.map(f32::to_bits));
         assert!(!matvec_fixed::<N, K>(&weights[1..], &x, &mut out));
+        out.fill(f32::NAN);
+        assert!(matvec_blocks4::<N, K>(&weights, &x, &mut out));
+        assert_eq!(out.map(f32::to_bits), reference.map(f32::to_bits));
+        assert!(!matvec_blocks4::<N, K>(&weights[1..], &x, &mut out));
     }
     check::<144, 2>();
     check::<144, 8>();

@@ -10,6 +10,10 @@ on:
         description: Compare Expert scheduling on 30 and 120 prompt positions
         type: boolean
         default: false
+      single45:
+        description: Compare four-block Q4_K and Q5_K reductions on single and six-position routes
+        type: boolean
+        default: false
       pair45:
         description: Compare Q4_K and Q5_K paired block reductions on six recorded routes
         type: boolean
@@ -60,9 +64,14 @@ jobs:
             done
             exit 0
           fi
-          if [[ "${{ inputs.pair45 }}" == true ]]; then
+          if [[ "${{ inputs.pair45 }}" == true || "${{ inputs.single45 }}" == true ]]; then
             if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
-            export QROX_ROUTES_ONLY=1 QROX_PROFILE_PAIR45=1
+            export QROX_ROUTES_ONLY=1
+            if [[ "${{ inputs.single45 }}" == true ]]; then
+              export QROX_PROFILE_SINGLE45=1
+            else
+              export QROX_PROFILE_PAIR45=1
+            fi
             cargo test --locked --release --lib q45::
             for i in 1 2 3; do
               cargo test --locked --release --bin qrox profile_full_ffn -- --ignored --nocapture
