@@ -25,6 +25,10 @@ enum Schedule {
     },
 }
 pub type Residual = [[f32; 2048]; 4];
+#[cfg(feature = "runtime")]
+thread_local! {
+    pub static FUSE_GATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
 struct Mix {
     norm: Vec<f32>,
     down: Matrix,
@@ -128,6 +132,43 @@ impl Mix {
                 let v = row[i] * 0.25;
                 hidden.push(v * sigmoid(v));
             }
+        }
+        #[cfg(feature = "runtime")]
+        if N == 1 && FUSE_GATE.get() && crate::parallel::active() {
+            use rayon::prelude::*;
+            // Own the same output columns across all four streams. Keep only
+            // one tile of logits per worker and preserve the stream order.
+            let packed = hidden
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .map(quant)
+                .collect::<Vec<_>>();
+            let kernel = crate::parallel::single_kernel();
+            let mut input = [0.; 2048];
+            const TILE: usize = 128;
+            input.par_chunks_mut(TILE).enumerate().for_each(|(t, dst)| {
+                let mut logits = [0.; TILE];
+                for stream in 0..4 {
+                    let row = stream * 2048 + t * TILE;
+                    let w = &self.up.blocks[row * 8..(row + TILE) * 8];
+                    assert!(kernel(w, &packed, &mut logits));
+                    for j in 0..TILE {
+                        dst[j] += normed[row + j] * sigmoid(logits[j]);
+                    }
+                }
+                for x in dst {
+                    *x *= 0.25;
+                }
+            });
+            return std::array::from_fn(|_| Branch {
+                input,
+                inject: if low.len() == 256 {
+                    [0.; 4]
+                } else {
+                    std::array::from_fn(|k| 2. * sigmoid(low[256 + k][0] * 0.25))
+                },
+            });
         }
         let gate = multiply::<N>(&self.up, &hidden);
         let branch = |i: usize| {
@@ -418,6 +459,97 @@ fn zero_logits_average_normalized_streams_and_inject_once() {
         for (j, s) in streams.iter().enumerate() {
             assert_eq!(*s, [if j < i { -1. } else { 3. }; 2048]);
         }
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn fused_gate_preserves_four_streams() {
+    let mut up = Matrix {
+        width: 256,
+        rows: 8192,
+        blocks: Vec::new(),
+    };
+    for k in 0..8192 * 8 {
+        up.blocks.push(quant(&std::array::from_fn(|j| {
+            ((k * 17 + j * 31) % 113) as f32 / 113. - 0.5
+        })));
+    }
+    let mix = Mix {
+        norm: vec![],
+        down: Matrix {
+            width: 8192,
+            rows: 260,
+            blocks: vec![],
+        },
+        up,
+    };
+    let normed = (0..8192).map(|i| (i % 19) as f32 - 8.).collect::<Vec<_>>();
+    let low = (0..260)
+        .map(|i| [(i % 29) as f32 - 13.])
+        .collect::<Vec<_>>();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            for len in [256, 260] {
+                FUSE_GATE.set(false);
+                let [reference] = mix.finish(&normed, &low[..len], false);
+                FUSE_GATE.set(true);
+                let [actual] = mix.finish(&normed, &low[..len], false);
+                assert_eq!(
+                    reference.input.map(f32::to_bits),
+                    actual.input.map(f32::to_bits)
+                );
+                assert_eq!(reference.inject, actual.inject);
+            }
+        });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD and release build for timings"]
+fn profile_hc_gate() {
+    let file = std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap();
+    let mut reader = std::io::BufReader::new(file);
+    let index = Index::scan(&mut reader).unwrap();
+    let mix = Mix::load(&mut reader, &index, 0, "attn").unwrap();
+    let x: [Residual; 1] = [std::array::from_fn(|s| {
+        std::array::from_fn(|i| ((s * 19 + i * 53) % 137) as f32 - 68.)
+    })];
+    for threads in [2, 4, 8] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| {
+                let [reference] = mix.mix(&x);
+                let mut times = [vec![], vec![]];
+                for i in 0..408 {
+                    let fused = matches!(i % 4, 1 | 2);
+                    FUSE_GATE.set(fused);
+                    let start = Instant::now();
+                    let [out] = mix.mix(std::hint::black_box(&x));
+                    let elapsed = start.elapsed();
+                    assert_eq!(
+                        out.input.map(f32::to_bits),
+                        reference.input.map(f32::to_bits)
+                    );
+                    assert_eq!(out.inject, reference.inject);
+                    if i >= 8 {
+                        times[fused as usize].push(elapsed.as_secs_f64() * 1e6);
+                    }
+                }
+                let [base, fused] = times.map(|mut t| {
+                    t.sort_unstable_by(f64::total_cmp);
+                    (t[99] + t[100]) * 0.5
+                });
+                println!(
+                    "threads={threads} base_us={base:.2} fused_us={fused:.2} speedup={:.3}",
+                    base / fused
+                );
+            });
     }
 }
 
