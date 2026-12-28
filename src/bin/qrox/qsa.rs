@@ -6,6 +6,14 @@ use super::{
 use std::io::{self, Read, Seek};
 
 const POOLS: usize = 512;
+
+// A partial four-token pool is always visible. Bound the entire batch because
+// caches may be cloned from a shorter sequence when sharing a prefix.
+#[cfg(feature = "runtime")]
+pub(super) fn dense_only(ids: &[Vec<u64>], count: usize) -> bool {
+    ids.iter()
+        .all(|row| row.len().saturating_add(count.saturating_sub(1)) / 4 <= POOLS)
+}
 pub struct Layer {
     q: Matrix,
     k: Matrix,
@@ -28,6 +36,7 @@ struct Prefix {
 pub struct Cache {
     prefix: std::sync::Arc<Prefix>,
     untiled: bool,
+    pub(super) dense: bool,
     pub(super) share_keys: bool,
     pub(super) share_values: bool,
     #[cfg(feature = "runtime")]
@@ -57,6 +66,10 @@ impl Cache {
         self.pending.clone()
     }
     pub(super) fn commit(&mut self, start: usize, keep: usize, mut pending: Vec<[f32; 128]>) {
+        if self.dense {
+            self.rewind(start + keep, pending);
+            return;
+        }
         let keys = self.draft_keys.take().unwrap();
         assert_eq!(keys.len(), 6);
         if keep == 6 {
@@ -68,7 +81,7 @@ impl Cache {
         self.rewind(end, pending.split_off(tail));
     }
     pub(super) fn rewind(&mut self, pos: usize, pending: Vec<[f32; 128]>) {
-        assert_eq!(pending.len(), pos % 4);
+        assert_eq!(pending.len(), if self.dense { 0 } else { pos % 4 });
         let tail = pos.checked_sub(self.prefix.keys.len()).unwrap();
         self.keys.truncate(tail);
         self.values.truncate(tail);
@@ -208,18 +221,22 @@ impl Layer {
         let parallel = !cache.serial && pos >= 128 && crate::parallel::active();
         #[cfg(not(feature = "runtime"))]
         let parallel = false;
-        let key = project(parallel, &self.ik, x);
-        #[cfg(feature = "runtime")]
-        if let Some(keys) = &mut cache.draft_keys {
-            keys.push(key);
-        }
-        cache.pending.push(key);
-        if cache.pending.len() == 4 {
-            let mut pool =
-                std::array::from_fn(|j| cache.pending.iter().map(|a| a[j]).sum::<f32>() * 0.25);
-            norm_rope(&mut pool, &self.iknorm, pos - 3);
-            cache.pooled.push(pool);
-            cache.pending.clear();
+        if cache.dense {
+            assert!((pos + 1) / 4 <= POOLS);
+        } else {
+            let key = project(parallel, &self.ik, x);
+            #[cfg(feature = "runtime")]
+            if let Some(keys) = &mut cache.draft_keys {
+                keys.push(key);
+            }
+            cache.pending.push(key);
+            if cache.pending.len() == 4 {
+                let mut pool =
+                    std::array::from_fn(|j| cache.pending.iter().map(|a| a[j]).sum::<f32>() * 0.25);
+                norm_rope(&mut pool, &self.iknorm, pos - 3);
+                cache.pooled.push(pool);
+                cache.pending.clear();
+            }
         }
         for h in k.chunks_exact_mut(256) {
             norm_rope(h, &self.knorm, pos)
@@ -260,7 +277,11 @@ impl Layer {
                 norm_rope(h, &self.iqnorm, pos)
             }
         }
-        let rows = selected(&cache.pooled, &iq, pos + 1);
+        let rows = if cache.dense {
+            (0..=pos).collect()
+        } else {
+            selected(&cache.pooled, &iq, pos + 1)
+        };
         let mut y = [0.; 4096];
         let n = rows.len();
         let tile_size = if cache.untiled { n } else { 32 };
@@ -915,4 +936,112 @@ fn profile_qsa_values() {
     measure::<1, 64>();
     measure::<2, 16>();
     measure::<4, 16>();
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn dense_index_bound_and_draft_recovery() {
+    let mut ids = [vec![1; 956], vec![1; 2046]];
+    assert!(dense_only(&ids, 6));
+    ids[1].push(1);
+    assert!(!dense_only(&ids, 6));
+    assert!(!dense_only(&ids, usize::MAX));
+    let mut base = Cache {
+        dense: true,
+        keys: vec![[0.; 512]; 7],
+        values: vec![[0.; 512]; 7],
+        ..Default::default()
+    };
+    base.freeze_prefix();
+    for keep in 1..=6 {
+        let mut cache = base.clone();
+        cache.keys.resize(6, [0.; 512]);
+        cache.values.resize(6, [0.; 512]);
+        cache.commit(7, keep, cache.checkpoint());
+        assert_eq!((cache.keys.len(), cache.values.len()), (keep, keep));
+        cache.rewind(7, Vec::new());
+        assert!(cache.keys.is_empty() && cache.values.is_empty());
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD and release build for timings"]
+fn profile_dense_index() {
+    let mut r = std::io::BufReader::new(
+        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+    );
+    let idx = Index::scan(&mut r).unwrap();
+    let m = Layer::load(&idx, &mut r, 3).unwrap();
+    fn run<const N: usize>(m: &Layer, start: usize) {
+        let mut pair: [[Cache; N]; 2] =
+            std::array::from_fn(|_| std::array::from_fn(|_| Cache::default()));
+        for c in &mut pair[1] {
+            c.dense = true;
+        }
+        let [normal, dense] = &mut pair;
+        for (i, (a, b)) in normal.iter_mut().zip(dense).enumerate() {
+            for t in 0..start {
+                let x = super::gdn::sample(t + 17 * i);
+                a.keys.push(x[..512].try_into().unwrap());
+                a.values.push(x[512..1024].try_into().unwrap());
+                if t % 4 == 3 {
+                    a.pooled.push(x[1024..1152].try_into().unwrap());
+                } else if t >= start / 4 * 4 {
+                    a.pending.push(x[1024..1152].try_into().unwrap());
+                }
+            }
+            b.keys = a.keys.clone();
+            b.values = a.values.clone();
+        }
+        let mut timings = [vec![], vec![]];
+        for t in 0..105 {
+            let x = std::array::from_fn::<_, N, _>(|i| super::gdn::sample(N * t + i));
+            let mut reference: Option<[[f32; 2048]; N]> = None;
+            for j in [t % 2, 1 - t % 2] {
+                let now = std::time::Instant::now();
+                let out = m.run(&mut pair[j], &x);
+                if t >= 5 {
+                    timings[j].push(now.elapsed().as_secs_f64() * 1e6);
+                }
+                if let Some(prev) = reference {
+                    assert!(out
+                        .as_flattened()
+                        .iter()
+                        .zip(prev.as_flattened())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+                reference = Some(out);
+            }
+            if t == 22 {
+                for c in pair.iter_mut().flatten() {
+                    c.freeze_prefix();
+                }
+            }
+        }
+        for (a, b) in pair[0].iter().zip(&pair[1]) {
+            assert_eq!(a.keys, b.keys);
+            assert_eq!(a.values, b.values);
+            assert!(b.pooled.is_empty() && b.pending.is_empty() && !a.pooled.is_empty());
+        }
+        let [a, b] = timings.map(|mut ts| {
+            ts.sort_by(f64::total_cmp);
+            (ts[49] + ts[50]) * 0.5
+        });
+        eprintln!(
+            "start={start} batch={N} indexed_us={a:.1} dense_us={b:.1} ratio={:.3}",
+            a / b
+        );
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            for start in [0, 956, 1946] {
+                run::<1>(&m, start);
+                run::<6>(&m, start);
+            }
+        });
 }

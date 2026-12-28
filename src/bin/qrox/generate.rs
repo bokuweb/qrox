@@ -44,6 +44,7 @@ struct Execution {
     ffn36: bool,
     qsa_parallel: bool,
     qsa_rows: bool,
+    skip_index: bool,
     share_keys: bool,
     share_values: bool,
     gdn_fused: bool,
@@ -215,6 +216,7 @@ pub fn run(
     let pipelines = flags("QROX_GDN_PIPELINE", "0")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
     let heads = flags("QROX_QSA_PARALLEL", "1")?;
+    let skip_index = flags("QROX_SKIP_INDEX", "1")?;
     let row_flags = flags("QROX_QSA_ROWS", "0")?;
     let value_flags = flags("QROX_QSA_VALUES", "0")?;
     let key_flags = flags("QROX_QSA_KEYS", "0")?;
@@ -463,6 +465,7 @@ pub fn run(
             wide: wide[round % wide.len()],
             qsa_parallel: parallel,
             qsa_rows,
+            skip_index: skip_index[round % skip_index.len()],
             share_keys,
             share_values,
             gdn_fused: fused,
@@ -1269,7 +1272,10 @@ impl Model {
         let mut qsa: Vec<[qsa::Cache; N]> = (0..10)
             .map(|_| std::array::from_fn(|_| Default::default()))
             .collect();
+        let dense = execution.skip_index && qsa::dense_only(ids, count);
+        println!("qsa_dense_only={dense}");
         for cache in qsa.iter_mut().flatten() {
+            cache.dense = dense;
             cache.share_keys = execution.share_keys;
             cache.share_values = execution.share_values;
             cache.serial = !execution.qsa_parallel;
@@ -1433,7 +1439,7 @@ impl Model {
                             for c in gdn.iter_mut().flatten() {
                                 c.recording = true;
                             }
-                            for c in qsa.iter_mut().flatten() {
+                            for c in qsa.iter_mut().flatten().filter(|c| !c.dense) {
                                 c.draft_keys = Some(Vec::with_capacity(6));
                             }
                         }
