@@ -92,6 +92,7 @@ struct Execution {
     temporal: bool,
     stripe: bool,
     lookup: bool,
+    draft36: bool,
     template: bool,
     template_only: bool,
     records: bool,
@@ -410,6 +411,7 @@ pub fn run(
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
+    let draft36 = flags("QROX_DRAFT36", "0")?;
     let lookup = flags("QROX_LOOKUP", "0")?;
     let threads = std::env::var("QROX_THREADS")
         .unwrap_or_else(|_| "1".into())
@@ -707,6 +709,7 @@ pub fn run(
         });
         println!("single_q8={single}");
         println!("pack_q8={packed:?}");
+        let draft36 = !six && draft36[round % draft36.len()];
         let execution = Execution {
             prune: prune_flags[round % prune_flags.len()],
             verify36: verify36[round % verify36.len()],
@@ -733,7 +736,9 @@ pub fn run(
             direct: direct[round % direct.len()],
             reuse: grouped && reuse[round % reuse.len()],
             fields: fields[round % fields.len()],
-            lookup: lookup[round % lookup.len()]
+            draft36,
+            lookup: draft36
+                || lookup[round % lookup.len()]
                 || fields[round % fields.len()]
                 || template[round % template.len()]
                 || columns[round % columns.len()]
@@ -1442,10 +1447,25 @@ fn draft(ids: &[u64]) -> Option<[u64; 5]> {
     distance.map(|gap| std::array::from_fn(|j| ids[size - gap + j % gap]))
 }
 
-// Each row ends with five provisional tokens. The first unmatched
-// prediction (or a sixth bonus) is always emitted by the model.
-fn commit_draft(row: &mut Vec<u64>, verified: [u64; 6]) -> usize {
-    let start = row.len() - 5;
+// Build the chain off-cache. A missing chunk leaves the short draft usable.
+fn chain36(
+    ids: &[u64],
+    first: [u64; 5],
+    mut next: impl FnMut(&[u64]) -> Option<[u64; 5]>,
+) -> Option<[u64; 35]> {
+    let mut row = Vec::with_capacity(ids.len() + 35);
+    row.extend_from_slice(ids);
+    row.extend(first);
+    for _ in 1..7 {
+        let chunk = next(&row)?;
+        row.extend(chunk);
+    }
+    row[ids.len()..].try_into().ok()
+}
+
+// Emit the matching prefix and exactly one token from the model.
+fn commit_draft<const W: usize>(row: &mut Vec<u64>, verified: [u64; W]) -> usize {
+    let start = row.len() - (W - 1);
     let n = row[start..]
         .iter()
         .zip(&verified)
@@ -1676,9 +1696,11 @@ impl Model {
         } else {
             Schedule::Independent
         };
-        // Use the whole 6x6 verification tile. Ordinary steps and prefill
-        // retain their original grouping even with QROX_FFN36 enabled.
-        let columns = if execution.ffn36 && N == 6 && pos >= seq_prompt && end - pos == 6 {
+        // Share experts across six sequences of six positions or one sequence of 36.
+        let columns = if pos >= seq_prompt
+            && ((execution.ffn36 && N == 6 && end - pos == 6)
+                || (execution.draft36 && N == 1 && end - pos == 36))
+        {
             36
         } else if execution.prefill120 && pos < seq_prompt {
             120
@@ -1901,9 +1923,12 @@ impl Model {
         if execution.fields {
             println!("field_plans={}", plans.iter().flatten().count());
         }
+        let mut long_attempts = 0;
         let mut attempts = 0;
         let mut accepted = 0;
         let mut resume = prompt;
+        // A rejected wide draft requires replay. Limit this cost to once per request.
+        let mut allow_long = N == 1 && execution.draft36;
         let mut replayed = 0;
         let mut drained = 0;
         let mut recovered = 0;
@@ -1972,6 +1997,7 @@ impl Model {
             }
             // After verification each cache can have a different number of
             // committed tokens. Keep using full batches until one row ends.
+            let mut width = 6;
             let mut snapshot = None;
             if execution.lookup && pos >= prompt {
                 let remaining = (0..N)
@@ -2010,40 +2036,54 @@ impl Model {
                     break;
                 }
                 if pos >= resume && remaining >= 6 {
+                    let candidate = |row: &[u64], i: usize| {
+                        let input = &ids[i];
+                        let plan = &plans[i];
+                        let index = &indices[i];
+                        plan.as_ref()
+                            .and_then(|p| fields::next(p, &row[input.len()..]))
+                            .or_else(|| {
+                                propose(
+                                    row,
+                                    input.len(),
+                                    execution.records,
+                                    execution.columns,
+                                    execution.template,
+                                    execution.template_only,
+                                    index.as_ref(),
+                                )
+                            })
+                    };
                     if let Some(guesses) = seq
                         .iter()
-                        .zip(ids.iter())
-                        .zip(&indices)
-                        .zip(&plans)
-                        .map(|(((row, input), index), plan)| {
-                            plan.as_ref()
-                                .and_then(|p| fields::next(p, &row[input.len()..]))
-                                .or_else(|| {
-                                    propose(
-                                        row,
-                                        input.len(),
-                                        execution.records,
-                                        execution.columns,
-                                        execution.template,
-                                        execution.template_only,
-                                        index.as_ref(),
-                                    )
-                                })
-                        })
+                        .enumerate()
+                        .map(|(i, row)| candidate(row, i))
                         .collect::<Option<Vec<_>>>()
                     {
+                        let long = if allow_long && remaining >= 36 {
+                            chain36(&seq[0], guesses[0], |row| candidate(row, 0))
+                        } else {
+                            None
+                        };
+                        if let Some(tokens) = long {
+                            width = 36;
+                            long_attempts += 1;
+                            seq[0].extend(tokens);
+                        } else {
+                            for (row, guess) in seq.iter_mut().zip(guesses) {
+                                row.extend(guess);
+                            }
+                        }
+                        // Projected-state recovery currently records six positions only.
+                        let reuse = execution.reuse && width == 6;
                         let now = Instant::now();
                         let pending = qsa
                             .iter()
                             .map(|c| c.each_ref().map(|row| row.checkpoint()))
                             .collect::<Vec<_>>();
-                        gdn::checkpoint(
-                            &mut gdn,
-                            &mut saved_gdn,
-                            execution.reuse && execution.direct,
-                        );
+                        gdn::checkpoint(&mut gdn, &mut saved_gdn, reuse && execution.direct);
                         snapshot = Some((states.clone(), pending));
-                        if execution.reuse {
+                        if reuse {
                             for c in gdn.iter_mut().flatten() {
                                 c.recording = true;
                             }
@@ -2053,14 +2093,11 @@ impl Model {
                         }
                         checkpoint_time += now.elapsed();
                         attempts += N;
-                        for (row, guess) in seq.iter_mut().zip(guesses) {
-                            row.extend(guess);
-                        }
                     }
                 }
             }
             let end = if snapshot.is_some() {
-                pos + 6
+                pos + width
             } else if pos < prefix {
                 (pos + prompt_step).min(prefix)
             } else if pos < prompt {
@@ -2125,14 +2162,22 @@ impl Model {
             let (x, _) = tile.last().unwrap();
             let timer = Instant::now();
             if let Some((old_ple, old_qsa)) = snapshot {
+                let reuse = execution.reuse && width == 6;
                 let mut keep = [0; N];
-                let joint = if N == 6
-                    && execution.verify36 != Verification::Separate
-                    && execution.tiled_head
+                let joint = if width == 36
+                    || (N == 6
+                        && execution.verify36 != Verification::Separate
+                        && execution.tiled_head)
                 {
                     let mut packed = Vec::with_capacity(36 * 64);
                     for i in 0..6 {
-                        let inputs: [Residual; 6] = std::array::from_fn(|t| tile[t].0[i]);
+                        let inputs: [Residual; 6] = std::array::from_fn(|t| {
+                            if width == 36 {
+                                tile[i * 6 + t].0[0]
+                            } else {
+                                tile[t].0[i]
+                            }
+                        });
                         for b in &self.head.mix(&inputs) {
                             packed.extend(
                                 b.input.as_chunks::<32>().0.iter().map(crate::shared::quant),
@@ -2147,31 +2192,36 @@ impl Model {
                 } else {
                     None
                 };
-                for i in 0..N {
-                    let verified = if let Some(ref ids) = joint {
-                        ids.as_chunks::<6>().0[i]
-                    } else {
-                        let inputs = std::array::from_fn(|t| tile[t].0[i]);
-                        self.greedy::<6>(&inputs, execution.tiled_head)?
-                    };
-                    keep[i] = commit_draft(&mut seq[i], verified);
-                    accepted += keep[i] - 1;
+                if width == 36 {
+                    keep[0] = commit_draft(&mut seq[0], joint.unwrap());
+                    accepted += keep[0] - 1;
+                } else {
+                    for i in 0..N {
+                        let verified = if let Some(ref ids) = joint {
+                            ids.as_chunks::<6>().0[i]
+                        } else {
+                            let inputs = std::array::from_fn(|t| tile[t].0[i]);
+                            self.greedy::<6>(&inputs, execution.tiled_head)?
+                        };
+                        keep[i] = commit_draft::<6>(&mut seq[i], verified);
+                        accepted += keep[i] - 1;
+                    }
                 }
                 times[3] += timer.elapsed();
                 let now = Instant::now();
-                let starts: [usize; N] = std::array::from_fn(|i| pos - 6 + offsets[i]);
+                let starts: [usize; N] = std::array::from_fn(|i| pos - width + offsets[i]);
                 for (i, old) in old_ple.into_iter().take(N).enumerate() {
-                    if execution.reuse {
+                    if reuse {
                         states[i].commit(old, keep[i]);
-                    } else if keep[i] < 6 {
+                    } else if keep[i] < width {
                         states[i] = old;
                     }
                 }
                 for (c, pending) in qsa.iter_mut().zip(old_qsa) {
                     for (i, keys) in pending.into_iter().enumerate() {
-                        if execution.reuse {
+                        if reuse {
                             c[i].commit(starts[i], keep[i], keys);
-                        } else if keep[i] < 6 {
+                        } else if keep[i] < width {
                             c[i].rewind(starts[i], keys);
                         }
                     }
@@ -2185,22 +2235,25 @@ impl Model {
                             unreachable!()
                         };
                         for (i, before) in old.iter_mut().enumerate() {
-                            if execution.reuse {
+                            if reuse {
                                 layer.attn.commit(&mut cache[i], before, keep[i]);
-                            } else if keep[i] < 6 {
+                            } else if keep[i] < width {
                                 cache[i].restore(before);
                             }
                         }
                     });
                 let advance = *keep.iter().min().unwrap();
-                pos = pos - 6 + advance;
+                pos = pos - width + advance;
                 for i in 0..N {
                     offsets[i] += keep[i] - advance;
-                    if keep[i] == 6 {
+                    if keep[i] == width {
                         continue;
                     }
+                    if width == 36 {
+                        allow_long = false;
+                    }
                     resume = pos + 9;
-                    if execution.reuse {
+                    if reuse {
                         recovered += keep[i];
                         continue;
                     }
@@ -2257,7 +2310,7 @@ impl Model {
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if execution.lookup {
-            println!("lookup template={} blood={} attempts={attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
+            println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5+long_attempts*30,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
         }
         let [input, gdn, qsa, head] = times.map(ms);
         let decode = total - elapsed;
@@ -2415,7 +2468,7 @@ fn draft_commits_only_matching_prefix_and_one_model_token() {
         let mut row = vec![999, 1, 2, 3, 4, 5];
         let mut verified = [1, 2, 3, 4, 5, 6];
         verified[n] = 77;
-        assert_eq!(commit_draft(&mut row, verified), n + 1);
+        assert_eq!(commit_draft::<6>(&mut row, verified), n + 1);
         assert_eq!(row[0], 999);
         assert_eq!(&row[1..], &verified[..=n]);
     }
@@ -2557,7 +2610,7 @@ fn replay_columns() {
                         for ((row, out), g) in rows.iter_mut().zip(&outputs).zip(guesses) {
                             attempts += 1;
                             row.extend(g);
-                            let kept = commit_draft(row, out[n..n + 6].try_into().unwrap());
+                            let kept = commit_draft::<6>(row, out[n..n + 6].try_into().unwrap());
                             if let Some(k) = advance {
                                 assert_eq!(k, kept);
                             }
@@ -2665,7 +2718,7 @@ fn replay_mixed_proposals() {
                     for (i, g) in guesses.into_iter().enumerate() {
                         rows[i].extend(g);
                         assert_eq!(
-                            commit_draft(
+                            commit_draft::<6>(
                                 &mut rows[i],
                                 outputs[i][pos..pos + 6].try_into().unwrap()
                             ),
@@ -2694,5 +2747,54 @@ fn replay_mixed_proposals() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn long_draft_fallback_and_all_rejection_boundaries() {
+    let ids = [99];
+    assert_eq!(
+        chain36(&ids, [1; 5], |row| (row.len() < 16).then_some([2; 5])),
+        None
+    );
+    let guess = chain36(&ids, [1, 2, 3, 4, 5], |row| {
+        Some(std::array::from_fn(|i| (row.len() + i) as u64))
+    })
+    .unwrap();
+    for n in 0..36 {
+        let mut row = ids.to_vec();
+        row.extend(guess);
+        let mut verified: [u64; 36] = std::array::from_fn(|i| 1 + i as u64);
+        verified[n..].fill(77);
+        assert_eq!(commit_draft(&mut row, verified), n + 1);
+        assert_eq!(row[0], 99);
+        assert_eq!(&row[1..], &verified[..=n]);
+    }
+}
+
+#[test]
+fn long_draft_replays_recorded_continuations() {
+    for (case, start, matches) in [
+        ("lookup-copy", 3, 35),
+        ("lookup-cycle", 4, 34),
+        ("parcel", 6, 0),
+    ] {
+        let read = |dir: &str| {
+            tokens(
+                &std::fs::read_to_string(format!("profiles/m1-qwen4/{dir}{case}.ids")).unwrap(),
+                1,
+            )
+            .unwrap()
+            .remove(0)
+        };
+        let mut row = read("");
+        let out = read("replay/");
+        let prompt = row.len();
+        row.extend_from_slice(&out[..start]);
+        let guess = chain36(&row, draft(&row).unwrap(), draft).unwrap();
+        row.extend(guess);
+        let kept = commit_draft::<36>(&mut row, out[start..start + 36].try_into().unwrap());
+        assert_eq!(kept, matches + 1, "{case}");
+        assert_eq!(row[prompt..], out[..start + kept]);
     }
 }
