@@ -198,6 +198,7 @@ struct Execution {
     direct: bool,
     parallel_mix: bool,
     parallel_ple: bool,
+    ple_cache: bool,
     prefix: bool,
     branches: Option<bool>,
     tiled_head: bool,
@@ -615,6 +616,7 @@ pub fn run(
     let router_pairs = flags("QROX_ROUTER_PAIR", "0")?;
     let router_tiles = flags("QROX_ROUTER_TILE", "0")?;
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
+    let cache_flags = flags("QROX_PLE_CACHE", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
     // Verification can write the first recurrent update
@@ -1108,6 +1110,7 @@ pub fn run(
             prefix: prefix_flags[round % prefix_flags.len()],
             branches: std::env::var_os("QROX_PREFIX_GROUPS")
                 .map(|_| branch_flags[round % branch_flags.len()]),
+            ple_cache: cache_flags[round % cache_flags.len()],
             parallel_ple: ple_flags[round % ple_flags.len()],
             parallel_mix: mix[round % mix.len()],
             direct: direct[round % direct.len()],
@@ -3228,6 +3231,7 @@ impl Model {
             execution,
             gdn,
             qsa,
+            ple_cache,
             states,
             times,
             stages,
@@ -3244,8 +3248,16 @@ impl Model {
         for (l, m) in self.layers.iter().enumerate() {
             if l == 1 {
                 let now = Instant::now();
-                for ((&(i, _), res), e) in rows.iter().zip(&mut x).zip(&emb) {
-                    if execution.parallel_ple {
+                for ((&(i, t), res), e) in rows.iter().zip(&mut x).zip(&emb) {
+                    if let Some(cache) = ple_cache {
+                        cache.project(
+                            &self.ple,
+                            std::slice::from_mut(&mut states[i]),
+                            [res],
+                            [e],
+                            [ple::rows(&self.cfg, &seq[i][..=t])],
+                        );
+                    } else if execution.parallel_ple {
                         self.ple
                             .project_batch(std::slice::from_mut(&mut states[i]), [res], [e]);
                     } else {
@@ -3308,6 +3320,7 @@ struct Pass<'a, const C: usize> {
     execution: &'a Execution,
     gdn: &'a mut [[gdn::Cache; C]],
     qsa: &'a mut [[qsa::Cache; C]],
+    ple_cache: &'a mut Option<ple::ProjectionCache>,
     states: &'a mut [ple::State; 6],
     times: &'a mut [Duration; 4],
     stages: &'a mut [[Duration; 3]; 2],
@@ -3331,6 +3344,7 @@ impl Model {
             execution,
             gdn,
             qsa,
+            ple_cache,
             states,
             times,
             stages,
@@ -3407,8 +3421,21 @@ impl Model {
                 let parallel = execution.parallel_ple && crate::parallel::active();
                 let tail = if parallel && N == 1 {
                     let (groups, tail) = tile.as_chunks_mut::<6>();
-                    for group in groups {
+                    for (j, group) in groups.iter_mut().enumerate() {
                         let emb = std::array::from_fn::<_, 6, _>(|i| group[i].1[0]);
+                        if let Some(cache) = ple_cache {
+                            let start = pos + offsets[slot] + 6 * j;
+                            cache.project(
+                                &self.ple,
+                                &mut states[slot..slot + 1],
+                                group.each_mut().map(|(x, _)| &mut x[0]),
+                                emb.each_ref(),
+                                std::array::from_fn(|i| {
+                                    ple::rows(&self.cfg, &seq[slot][..=start + i])
+                                }),
+                            );
+                            continue;
+                        }
                         self.ple.project_batch(
                             &mut states[slot..slot + 1],
                             group.each_mut().map(|(x, _)| &mut x[0]),
@@ -3419,8 +3446,20 @@ impl Model {
                 } else {
                     &mut tile[..]
                 };
-                for (x, emb) in tail {
-                    if parallel {
+                let start = end - tail.len();
+                for (j, (x, emb)) in tail.iter_mut().enumerate() {
+                    if let Some(cache) = ple_cache.as_mut().filter(|_| parallel) {
+                        let keys = std::array::from_fn(|i| {
+                            ple::rows(&self.cfg, &seq[slot + i][..=start + j + offsets[slot + i]])
+                        });
+                        cache.project(
+                            &self.ple,
+                            &mut states[slot..slot + N],
+                            x.each_mut(),
+                            emb.each_ref(),
+                            keys,
+                        );
+                    } else if parallel {
                         self.ple.project_batch(
                             &mut states[slot..slot + N],
                             x.each_mut(),
@@ -3628,6 +3667,8 @@ impl Model {
             cache.causal_rows = execution.causal_rows;
             cache.batch_heads = execution.batch_heads;
         }
+        let mut ple_cache =
+            (execution.ple_cache && execution.parallel_ple).then(ple::ProjectionCache::default);
         let mut states: [ple::State; 6] = Default::default();
         let mut seq = ids.to_vec();
         let prompt = ids.iter().map(Vec::len).min().unwrap();
@@ -3787,6 +3828,7 @@ impl Model {
                                 execution: &execution,
                                 gdn: &mut gdn,
                                 qsa: &mut qsa,
+                                ple_cache: &mut ple_cache,
                                 states: &mut states,
                                 times: &mut times,
                                 stages: &mut stages,
@@ -3827,6 +3869,7 @@ impl Model {
                             execution: &execution,
                             gdn: &mut gdn,
                             qsa: &mut qsa,
+                            ple_cache: &mut ple_cache,
                             states: &mut states,
                             times: &mut times,
                             stages: &mut stages,
@@ -4157,6 +4200,7 @@ impl Model {
                                     execution: &execution,
                                     gdn: &mut gdn,
                                     qsa: &mut qsa,
+                                    ple_cache: &mut ple_cache,
                                     states: &mut states,
                                     times: &mut times,
                                     stages: &mut stages,
@@ -4216,6 +4260,7 @@ impl Model {
                 execution: &execution,
                 gdn: &mut gdn,
                 qsa: &mut qsa,
+                ple_cache: &mut ple_cache,
                 states: &mut states,
                 times: &mut times,
                 stages: &mut stages,
@@ -4479,6 +4524,7 @@ impl Model {
                             execution: &execution,
                             gdn: &mut gdn,
                             qsa: &mut qsa,
+                            ple_cache: &mut ple_cache,
                             states: &mut states,
                             times: &mut times,
                             stages: &mut stages,
@@ -4557,6 +4603,12 @@ impl Model {
             }
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        if let Some(cache) = ple_cache {
+            println!(
+                "ple_hits={} ple_misses={} ple_passes={}",
+                cache.hits, cache.misses, cache.passes
+            );
+        }
         if execution.lookup {
             println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} verified_positions={verified_positions} grouped_tail={grouped_tail} caught={caught} drained={drained}",execution.template,cfg!(qrox_blood),attempts*5+extra_drafted,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
         }

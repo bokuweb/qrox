@@ -119,6 +119,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 [履歴の先読みを編集後に再開する](profiles/m1-qwen4/rust-resync.md)には `QROX_LOOKUP_RESYNC=1` を追加する。複数トークンの変更にも対応する実験には代わりに `QROX_LOOKUP_SPAN=1` を指定する。単独生成と6並列に対応。既定は無効。
 [AVX-512 VNNI による語彙層の一括検証](profiles/rust-verify36-stream.md) は、6 系列では `QROX_LOOKUP=1`、単独生成では `QROX_DRAFT_ADAPTIVE=1` または `QROX_DRAFT36=1` と一緒に `QROX_VERIFY36=stream` を指定する。
 [残差混合と入力埋め込みの並列化](profiles/m1-qwen4/rust-mix-ple.md) は `QROX_MIX_PARALLEL` と `QROX_PLE_PARALLEL` で個別に切り替えられる。
+[PLE の投影結果の再利用](profiles/m1-qwen4/rust-ple-cache.md) は `QROX_PLE_CACHE=1` で試せる。最大512件、投影結果20 MiB。M1 Pro の短い合成転記で全114 IDが一致。生成全体の改善は未確認。
 [6列の残差混合](profiles/m1-qwen4/rust-hc6.md) は `QROX_FUSE_GATE6=1` で試せる。
 [6列で共有する Expert の並列化](profiles/m1-qwen4/rust-group-halves.md) は `QROX_GROUP_HALVES=1` で gate と up を並行実行し、down の出力行を二分する。M1 Pro の合成測定では改善が安定せず、既定は無効。
 

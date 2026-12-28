@@ -6,7 +6,7 @@ use super::{
 };
 use std::io::{self, Read, Seek};
 
-fn rows(cfg: &Ngrams, ids: &[u64]) -> [u64; 16] {
+pub(super) fn rows(cfg: &Ngrams, ids: &[u64]) -> [u64; 16] {
     let mut it = ids.iter().rev().copied();
     let current = it.next().unwrap();
     let prev = it.next().unwrap_or(cfg.eos);
@@ -68,6 +68,77 @@ impl State {
         self.history.append(&mut before.history);
     }
 }
+// The table rows determine both projections. Residual gating and history
+// are sequence dependent and must run even on a hit.
+#[cfg(feature = "runtime")]
+#[derive(Default)]
+pub(super) struct ProjectionCache {
+    entries: std::collections::HashMap<[u64; 16], std::sync::Arc<[f32]>>,
+    order: std::collections::VecDeque<[u64; 16]>,
+    pub hits: usize,
+    pub misses: usize,
+    pub passes: usize,
+}
+
+#[cfg(feature = "runtime")]
+impl ProjectionCache {
+    const LIMIT: usize = 512;
+
+    pub fn project<const N: usize>(
+        &mut self,
+        layer: &Layer,
+        states: &mut [State],
+        xs: [&mut Residual; N],
+        emb: [&[f32; 2048]; N],
+        ids: [[u64; 16]; N],
+    ) {
+        use rayon::prelude::*;
+        assert!(states.len() == 1 || states.len() == N);
+        let mut pending = Vec::with_capacity(N);
+        let found = ids.each_ref().map(|id| self.entries.get(id).cloned());
+        for i in 0..N {
+            if found[i].is_none() && !ids[..i].contains(&ids[i]) {
+                pending.push(i);
+            }
+        }
+        self.hits += N - pending.len();
+        self.misses += pending.len();
+        if !pending.is_empty() {
+            self.passes += 1;
+            let width = pending.len();
+            let mut out = vec![0.; 10240 * width];
+            let (keys, values) = out.split_at_mut(8192 * width);
+            let project = |dst: &mut [f32], weights: &[f32]| {
+                dst.par_chunks_mut(64 * width)
+                    .zip(weights.par_chunks(64 * 2048))
+                    .for_each(|(dst, rows)| {
+                        for (y, row) in dst.chunks_exact_mut(width).zip(rows.chunks_exact(2048)) {
+                            for (v, &i) in y.iter_mut().zip(&pending) {
+                                *v = dot(row, emb[i]);
+                            }
+                        }
+                    });
+            };
+            project(keys, &layer.key);
+            project(values, &layer.value);
+            for (column, &i) in pending.iter().enumerate() {
+                if self.order.len() == Self::LIMIT {
+                    self.entries.remove(&self.order.pop_front().unwrap());
+                }
+                let result = out[column..].iter().step_by(width).copied().collect();
+                self.entries.insert(ids[i], result);
+                self.order.push_back(ids[i]);
+            }
+        }
+        // A previously found row may have been evicted by a miss in this batch.
+        for (i, x) in xs.into_iter().enumerate() {
+            let row = found[i].as_ref().unwrap_or_else(|| &self.entries[&ids[i]]);
+            let (key, value) = row.split_at(8192);
+            layer.inject(&mut states[i % states.len()], x, key, value);
+        }
+    }
+}
+
 impl Layer {
     pub fn load(idx: &Index, r: &mut (impl Read + Seek)) -> io::Result<Self> {
         let mut weights = |kind: &str| -> io::Result<Vec<f32>> {
@@ -272,4 +343,134 @@ fn partial_commit_preserves_nine_most_recent_embeddings() {
             assert_eq!(state.history, history(n + keep).history);
         }
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "requires QROX_FIRST_SHARD, run in release mode"]
+fn profile_projection_cache() {
+    use std::time::Instant;
+    fn run<const N: usize>(layer: &Layer, streams: usize, fresh: usize) {
+        let mut refs: [State; N] = std::array::from_fn(|_| State::default());
+        let mut states = refs.clone();
+        let mut cache = ProjectionCache::default();
+        let mut elapsed = [Vec::new(), Vec::new()];
+        for t in 0..25 {
+            let ids: [_; N] = std::array::from_fn(|i| {
+                let k = if i < fresh { N + N * t + i } else { i % 2 };
+                [k as u64; 16]
+            });
+            let emb = ids.map(|id| super::gdn::sample(id[0] as usize));
+            let mut x: [Residual; N] = std::array::from_fn(|i| [super::gdn::sample(t + i); 4]);
+            let mut y = x;
+            for mode in [t % 2, 1 - t % 2] {
+                let start = Instant::now();
+                if mode == 0 {
+                    layer.project_batch(&mut refs[..streams], x.each_mut(), emb.each_ref());
+                } else {
+                    cache.project(
+                        layer,
+                        &mut states[..streams],
+                        y.each_mut(),
+                        emb.each_ref(),
+                        ids,
+                    );
+                }
+                if t > 0 {
+                    elapsed[mode].push(start.elapsed().as_micros());
+                }
+            }
+            for i in 0..N {
+                assert!(x[i]
+                    .as_flattened()
+                    .iter()
+                    .zip(y[i].as_flattened())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                assert!(refs[i].history == states[i].history);
+            }
+        }
+        assert_eq!(cache.misses, fresh * 25 + (N - fresh).min(2));
+        assert_eq!(cache.hits + cache.misses, N * 25);
+        if N > 1 {
+            // An insertion evicts the oldest key while lane zero still needs it.
+            let oldest = cache.order[0];
+            while cache.order.len() < ProjectionCache::LIMIT {
+                let filler = [1000 + cache.order.len() as u64; 16];
+                cache.order.push_back(filler);
+                cache.entries.insert(filler, cache.entries[&oldest].clone());
+            }
+            let mut ids = [[999; 16]; N];
+            ids[0] = oldest;
+            let emb = ids.map(|id| super::gdn::sample(id[0] as usize));
+            let mut x = emb.map(|e| [e; 4]);
+            let mut y = x;
+            layer.project_batch(&mut refs[..streams], x.each_mut(), emb.each_ref());
+            cache.project(
+                layer,
+                &mut states[..streams],
+                y.each_mut(),
+                emb.each_ref(),
+                ids,
+            );
+            assert!(!cache.entries.contains_key(&oldest));
+            assert_eq!(cache.entries.len(), ProjectionCache::LIMIT);
+            assert!(x == y);
+        }
+        let [plain, cached] = elapsed.map(|mut v| {
+            v.sort_unstable();
+            (v[11] + v[12]) / 2
+        });
+        println!("ple n={N} streams={streams} fresh={fresh} plain_us={plain} cached_us={cached}");
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            let file = std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap();
+            let mut r = std::io::BufReader::new(file);
+            let idx = Index::scan(&mut r).unwrap();
+            let layer = Layer::load(&idx, &mut r).unwrap();
+            // Reject four speculative positions, then reuse their projections
+            // with a different residual and a shorter convolution history.
+            let mut cache = ProjectionCache::default();
+            let mut state = State::default();
+            let rows: [_; 6] = std::array::from_fn(|i| super::gdn::sample(i));
+            let mut draft = rows.map(|row| [row; 4]);
+            let ids = std::array::from_fn(|i| [i as u64; 16]);
+            cache.project(
+                &layer,
+                std::slice::from_mut(&mut state),
+                draft.each_mut(),
+                rows.each_ref(),
+                ids,
+            );
+            state.commit(State::default(), 2);
+            let mut reference = State::default();
+            for i in 0..2 {
+                layer.step(&mut reference, &mut [rows[i]; 4], &rows[i]);
+            }
+            for i in 2..6 {
+                let mut actual = [super::gdn::sample(100 + i); 4];
+                let mut expected = actual;
+                layer.step(&mut reference, &mut expected, &rows[i]);
+                cache.project(
+                    &layer,
+                    std::slice::from_mut(&mut state),
+                    [&mut actual],
+                    [&rows[i]],
+                    [ids[i]],
+                );
+                assert!(actual == expected && reference.history == state.history);
+            }
+            assert_eq!((cache.hits, cache.passes), (4, 1));
+            for fresh in [1, 0] {
+                run::<1>(&layer, 1, fresh);
+            }
+            for fresh in [6, 3, 0] {
+                run::<6>(&layer, 1, fresh);
+                run::<6>(&layer, 6, fresh);
+            }
+        });
 }
