@@ -10,7 +10,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [層ごとの計測と並列化の比較](profiles/m1-qwen4/rust-stages.md) に、単独と6系列で処理を切り替える理由をまとめた。
 [6系列での Expert の重複と2系列同時計算](profiles/m1-qwen4/rust-grouped.md) は `QROX_GROUPED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。
 [単独入力の連続6位置をまとめる処理](profiles/m1-qwen4/rust-prefill.md) は `--generate` の入力処理に適用する。標準設定では生成中は1位置ずつ処理する。
-[長文生成時の QSA 並列化](profiles/m1-qwen4/rust-qsa-parallel.md) では、128位置以降のヘッド分割とインデクサーの並列化を比較した。
+[長文生成時の QSA 並列化](profiles/m1-qwen4/rust-qsa-parallel.md) では、128位置以降のヘッド分割とインデクサーの並列化を比較した。[複数ヘッドでキーを共有する実験](profiles/m1-qwen4/rust-qsa-keys.md) は `QROX_QSA_KEYS=1` で試せる。
 [GDN の状態更新から量子化までの並列化](profiles/m1-qwen4/rust-gdn-fusion.md) は `QROX_GDN_FUSED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。
 [履歴を使った投機的デコード](profiles/m1-qwen4/rust-lookup.md) は単独生成で `QROX_LOOKUP=1` を指定すると有効になる。[Blood の候補探索と照合](blood/lookup.blood) も独立してテストできる。
 [残差混合と入力埋め込みの並列化](profiles/m1-qwen4/rust-mix-ple.md) は `QROX_MIX_PARALLEL` と `QROX_PLE_PARALLEL` で個別に切り替えられる。

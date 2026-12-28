@@ -10,6 +10,7 @@ enum Block {
 struct Execution {
     grouped: bool,
     qsa_parallel: bool,
+    share_keys: bool,
     gdn_fused: bool,
     lookup: bool,
     parallel_mix: bool,
@@ -74,6 +75,7 @@ pub fn run(
     let options = flags("QROX_GROUPED", "1")?;
     let fusion = flags("QROX_GDN_FUSED", "1")?;
     let heads = flags("QROX_QSA_PARALLEL", "1")?;
+    let key_flags = flags("QROX_QSA_KEYS", "0")?;
     let prefix_flags = flags("QROX_PREFIX", "1")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
@@ -130,6 +132,8 @@ pub fn run(
         let fused = fusion[round % fusion.len()];
         println!("gdn_fused={fused}");
         let parallel = heads[round % heads.len()];
+        let share_keys = key_flags[round % key_flags.len()];
+        println!("qsa_keys={share_keys}");
         println!("qsa_parallel={parallel}");
         if six {
             println!("grouped={grouped}");
@@ -156,6 +160,7 @@ pub fn run(
         let execution = Execution {
             grouped,
             qsa_parallel: parallel,
+            share_keys,
             gdn_fused: fused,
             prefix: prefix_flags[round % prefix_flags.len()],
             parallel_ple: ple_flags[round % ple_flags.len()],
@@ -417,6 +422,7 @@ impl Model {
             .map(|_| std::array::from_fn(|_| Default::default()))
             .collect();
         for cache in qsa.iter_mut().flatten() {
+            cache.share_keys = execution.share_keys;
             cache.serial = !execution.qsa_parallel;
         }
         let mut states: [ple::State; 6] = Default::default();

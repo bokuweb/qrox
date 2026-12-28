@@ -28,6 +28,7 @@ struct Prefix {
 pub struct Cache {
     prefix: std::sync::Arc<Prefix>,
     untiled: bool,
+    pub(super) share_keys: bool,
     #[cfg(feature = "runtime")]
     pub(super) serial: bool,
     keys: Vec<[f32; 512]>,
@@ -71,6 +72,21 @@ pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
         }
     }
     s.iter().sum()
+}
+// Accumulate in the same eight lanes as dot, loading each key chunk once.
+fn score_group<const H: usize>(heads: &[f32], key: &[f32; 256], scores: &mut [f32], stride: usize) {
+    let heads: &[[f32; 512]; H] = heads.as_chunks::<512>().0.try_into().unwrap();
+    let mut acc = [[0f32; 8]; H];
+    for k in 0..32 {
+        for h in 0..H {
+            for lane in 0..8 {
+                acc[h][lane] += heads[h][8 * k + lane] * key[8 * k + lane];
+            }
+        }
+    }
+    for h in 0..H {
+        scores[h * stride] = acc[h].iter().sum::<f32>() / 16.;
+    }
 }
 fn project<const D: usize>(parallel: bool, w: &[f32], x: &[f32; 2048]) -> [f32; D] {
     assert_eq!(w.len(), D * 2048);
@@ -179,15 +195,35 @@ impl Layer {
                 norm_rope(&mut head[..256], &self.qnorm, pos);
             }
             // Reuse each KV tile across the assigned heads before moving on.
-            for (tile, ids) in rows.chunks(tile_size).enumerate() {
-                for (head, score) in heads.chunks_exact(512).zip(scores.chunks_exact_mut(n)) {
-                    for (s, &i) in score[tile * tile_size..].iter_mut().zip(ids) {
+            if cache.share_keys && heads.len() >= 1024 {
+                let width = (heads.len() / 512).min(4);
+                for (group, queries) in heads.chunks_exact(width * 512).enumerate() {
+                    for (t, &i) in rows.iter().enumerate() {
                         let key = if i < shared {
                             &cache.prefix.keys[i]
                         } else {
                             &cache.keys[i - shared]
                         };
-                        *s = dot(&head[..256], &key[off..off + 256]) / 16.;
+                        let key = key[off..off + 256].try_into().unwrap();
+                        let dst = &mut scores[group * width * n + t..];
+                        if width == 4 {
+                            score_group::<4>(queries, key, dst, n);
+                        } else {
+                            score_group::<2>(queries, key, dst, n);
+                        }
+                    }
+                }
+            } else {
+                for (tile, ids) in rows.chunks(tile_size).enumerate() {
+                    for (head, score) in heads.chunks_exact(512).zip(scores.chunks_exact_mut(n)) {
+                        for (s, &i) in score[tile * tile_size..].iter_mut().zip(ids) {
+                            let key = if i < shared {
+                                &cache.prefix.keys[i]
+                            } else {
+                                &cache.keys[i - shared]
+                            };
+                            *s = dot(&head[..256], &key[off..off + 256]) / 16.;
+                        }
                     }
                 }
             }
@@ -333,19 +369,25 @@ pub fn long(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<(
     compare(&model, layer, false)
 }
 fn compare(model: &Layer, layer: u32, parallel: bool) -> io::Result<()> {
-    let (before, after) = if parallel {
+    let keys = std::env::var("QROX_QSA_KEYS").as_deref() == Ok("1");
+    let (before, after) = if keys {
+        ("separate", "shared")
+    } else if parallel {
         ("serial", "parallel")
     } else {
         ("untiled", "tiled")
     };
     let mut caches = [
         Cache {
-            untiled: !parallel,
+            untiled: !parallel && !keys,
             #[cfg(feature = "runtime")]
-            serial: true,
+            serial: !keys,
             ..Default::default()
         },
-        Cache::default(),
+        Cache {
+            share_keys: keys,
+            ..Default::default()
+        },
     ];
     let mut times: [Vec<_>; 2] = Default::default();
     for t in 0..4127 {
@@ -422,8 +464,11 @@ fn test_layer() -> Layer {
 #[test]
 fn parallel_heads_match_both_kv_groups_with_partial_tile() {
     let layer = test_layer();
-    let run = || {
-        let mut cache = Cache::default();
+    let run = |share_keys| {
+        let mut cache = Cache {
+            share_keys,
+            ..Default::default()
+        };
         for t in 0..128 {
             let row = super::gdn::sample(t);
             cache.keys.push(row[..512].try_into().unwrap());
@@ -433,7 +478,8 @@ fn parallel_heads_match_both_kv_groups_with_partial_tile() {
         let q = std::array::from_fn(|j| ((j * 97) % 131) as f32 / 67. - 1.);
         layer.attend(&mut cache, &[1.; 2048], q, [1.; 512], [0.5; 512])
     };
-    let reference = run();
+    let reference = run(false);
+    assert_eq!(reference, run(true));
     assert_ne!(reference[..2048], reference[2048..]);
     for n in [2, 3, 6, 9] {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -441,7 +487,9 @@ fn parallel_heads_match_both_kv_groups_with_partial_tile() {
             .stack_size(8 << 20)
             .build()
             .unwrap();
-        assert_eq!(reference, pool.install(run));
+        for share_keys in [false, true] {
+            assert_eq!(reference, pool.install(|| run(share_keys)));
+        }
     }
 }
 
@@ -516,6 +564,7 @@ fn frozen_rows_match_private_cache_across_pool_boundaries() {
     for offset in [0, 30] {
         let mut reference = original.clone();
         let mut branch = shared.clone();
+        branch.share_keys = true;
         assert!(std::sync::Arc::ptr_eq(&shared.prefix, &branch.prefix));
         let saved = branch.checkpoint();
         for t in 7..14 {
