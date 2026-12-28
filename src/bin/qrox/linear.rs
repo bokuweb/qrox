@@ -60,6 +60,9 @@ struct Mix {
     down: Matrix,
     up: Matrix,
 }
+// The draft model consumes the target's post-mix attention inputs in
+// causal order. Let the decoder observe those inputs before residual updates.
+type Tap<'a> = Option<&'a mut dyn FnMut(&[Branch])>;
 struct Branch {
     input: [f32; 2048],
     inject: [f32; 4],
@@ -469,16 +472,20 @@ impl<A: Attention> Linear<A> {
         })
     }
     pub fn step(&self, cache: &mut A::Cache, res: &mut Residual) {
-        self.step_timed(cache, res, &mut Default::default());
+        self.step_timed(cache, res, &mut Default::default(), &mut None);
     }
     fn step_timed(
         &self,
         cache: &mut A::Cache,
         res: &mut Residual,
         stages: &mut [std::time::Duration; 3],
+        tap: &mut Tap<'_>,
     ) {
         let start = Instant::now();
         let [a] = self.attn_mix.mix(std::array::from_ref(res));
+        if let Some(f) = tap {
+            f(std::slice::from_ref(&a));
+        }
         let after_mix = Instant::now();
         a.combine(res, &self.attn.step(cache, &a.input));
         let after_attn = Instant::now();
@@ -492,7 +499,13 @@ impl<A: Attention> Linear<A> {
         stages[1] += after_attn - after_mix;
     }
     pub fn step6(&self, caches: &mut [A::Cache; 6], res: &mut [Residual; 6]) {
-        self.step6_timed(caches, res, &mut Default::default(), Schedule::Independent);
+        self.step6_timed(
+            caches,
+            res,
+            &mut Default::default(),
+            Schedule::Independent,
+            &mut None,
+        );
     }
     fn step6_timed(
         &self,
@@ -500,8 +513,9 @@ impl<A: Attention> Linear<A> {
         res: &mut [Residual; 6],
         stages: &mut [std::time::Duration; 3],
         schedule: Schedule,
+        tap: &mut Tap<'_>,
     ) {
-        let f = self.prepare6(caches, res, stages, schedule);
+        let f = self.prepare6(caches, res, stages, schedule, tap);
         let start = Instant::now();
         #[cfg(all(unix, feature = "runtime"))]
         let _sample = generate::FaultSample::begin();
@@ -514,6 +528,7 @@ impl<A: Attention> Linear<A> {
         res: &mut [Residual; 6],
         stages: &mut [std::time::Duration; 3],
         _schedule: Schedule,
+        tap: &mut Tap<'_>,
     ) -> [Branch; 6] {
         let mix = |m: &Mix, res: &[Residual; 6]| {
             #[cfg(feature = "runtime")]
@@ -526,6 +541,9 @@ impl<A: Attention> Linear<A> {
         };
         let start = Instant::now();
         let a = mix(&self.attn_mix, res);
+        if let Some(f) = tap {
+            f(&a);
+        }
         let after_mix = Instant::now();
         let y = self
             .attn
@@ -1014,6 +1032,7 @@ fn profile_fused_layers() {
                         results[i].as_mut_slice().try_into().unwrap(),
                         &mut times,
                         Schedule::Grouped { parallel_mix: true },
+                        &mut None,
                     );
                     let elapsed = start.elapsed();
                     if t >= 4 {

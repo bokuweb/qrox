@@ -1033,6 +1033,7 @@ fn tile_block<A: Attention, const N: usize>(
     stages: &mut [Duration; 3],
     schedule: Schedule,
     columns: usize,
+    mut tap: Tap<'_>,
 ) {
     // Attention stays causal. Once all inputs to this layer's FFN are
     // available, experts may be shared across successive six-column calls.
@@ -1059,10 +1060,11 @@ fn tile_block<A: Attention, const N: usize>(
                         positions[0].0.as_mut_slice().try_into().unwrap(),
                         stages,
                         schedule,
+                        &mut tap,
                     ));
                 } else {
                     let mut res = std::array::from_fn(|i| positions[i].0[0]);
-                    branches.extend(m.prepare6(cache, &mut res, stages, schedule));
+                    branches.extend(m.prepare6(cache, &mut res, stages, schedule, &mut tap));
                     for ((x, _), r) in positions.iter_mut().zip(res) {
                         x[0] = r;
                     }
@@ -1100,7 +1102,7 @@ fn tile_block<A: Attention, const N: usize>(
         let (groups, tail) = tile.as_chunks_mut::<6>();
         for group in groups {
             let mut res = std::array::from_fn(|i| group[i].0[0]);
-            m.step6_timed(cache, &mut res, stages, schedule);
+            m.step6_timed(cache, &mut res, stages, schedule, &mut tap);
             for ((x, _), r) in group.iter_mut().zip(res) {
                 x[0] = r;
             }
@@ -1110,7 +1112,7 @@ fn tile_block<A: Attention, const N: usize>(
         tile
     };
     for (x, _) in tail {
-        block(m, cache, x, stages, schedule);
+        block(m, cache, x, stages, schedule, &mut tap);
     }
 }
 fn block<A: Attention, const N: usize>(
@@ -1119,15 +1121,17 @@ fn block<A: Attention, const N: usize>(
     x: &mut [Residual; N],
     stages: &mut [Duration; 3],
     schedule: Schedule,
+    tap: &mut Tap<'_>,
 ) {
     if N == 1 {
-        m.step_timed(&mut cache[0], &mut x[0], stages)
+        m.step_timed(&mut cache[0], &mut x[0], stages, tap)
     } else {
         m.step6_timed(
             cache,
             x.as_mut_slice().try_into().unwrap(),
             stages,
             schedule,
+            tap,
         )
     }
 }
@@ -2005,11 +2009,16 @@ impl Model {
             let timer = Instant::now();
             match m {
                 Block::Gdn(b) => {
-                    if let Some(state) = draft.as_mut() {
-                        if matches!(l, 20 | 24 | 28 | 32 | 36) {
-                            state.capture(l, &b.attn_mix, &tile, pos)
+                    let mut cursor = pos;
+                    let state = draft
+                        .as_deref_mut()
+                        .filter(|_| matches!(l, 20 | 24 | 28 | 32 | 36));
+                    let mut capture = state.map(|state| {
+                        move |branches: &[Branch]| {
+                            state.capture(l, branches, cursor);
+                            cursor += branches.len();
                         }
-                    }
+                    });
                     tile_block(
                         b,
                         (&mut gdn[l - l / 4][slot..slot + N]).try_into().unwrap(),
@@ -2017,6 +2026,7 @@ impl Model {
                         &mut stages[0],
                         schedule,
                         columns,
+                        capture.as_mut().map(|f| f as &mut dyn FnMut(&[Branch])),
                     );
                     times[1] += timer.elapsed();
                 }
@@ -2037,6 +2047,7 @@ impl Model {
                         &mut stages[1],
                         schedule,
                         columns,
+                        None,
                     );
                     times[2] += timer.elapsed();
                 }
@@ -2682,6 +2693,7 @@ fn prefill_preserves_residuals_across_cache_updates() {
                 actual.as_mut_slice().try_into().unwrap(),
                 &mut Default::default(),
                 Schedule::Grouped { parallel_mix: true },
+                &mut None,
             );
             assert!(
                 expected == actual,
@@ -2702,6 +2714,11 @@ fn prefill_preserves_residuals_across_cache_updates() {
             for (x, _) in &mut expected {
                 m.step(&mut serial, &mut x[0]);
             }
+            let mut captured = Vec::new();
+            let inputs: Vec<_> = tile
+                .iter()
+                .map(|(x, _)| m.attn_mix.mix(x)[0].input)
+                .collect();
             tile_block(
                 &m,
                 std::array::from_mut(&mut batched),
@@ -2709,7 +2726,9 @@ fn prefill_preserves_residuals_across_cache_updates() {
                 &mut Default::default(),
                 Schedule::Grouped { parallel_mix: true },
                 columns,
+                Some(&mut |branches| captured.extend(branches.iter().map(|b| b.input))),
             );
+            assert!(captured == inputs, "post-mix inputs at layer {layer}");
             assert!(
                 tile == expected,
                 "wide residual mismatch at layer {layer} width={columns}"

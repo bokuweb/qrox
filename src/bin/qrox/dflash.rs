@@ -302,10 +302,20 @@ fn attention_grouped(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
         });
     a
 }
+fn packed_input(x: &[f32]) -> Vec<qrox::q8::Block> {
+    assert_eq!(x.len(), B * H);
+    x.as_chunks::<32>().0.iter().map(quant).collect()
+}
 impl Layer {
-    fn kv(&self, x: &[f32], pos: usize) -> Vec<Pair> {
-        let k = multiply::<B>(&self.k, x);
-        let v = multiply::<B>(&self.v, x);
+    fn kv(&self, x: &[qrox::q8::Block], pos: usize) -> Vec<Pair> {
+        let mut out = vec![[0.; B]; 2 * KV];
+        // Separate projections stay below the row-splitting threshold.
+        assert!(matvec6(&self.k.blocks, x, &mut out[..KV]));
+        assert!(matvec6(&self.v.blocks, x, &mut out[KV..]));
+        self.pairs(&out, pos)
+    }
+    fn pairs(&self, out: &[[f32; B]], pos: usize) -> Vec<Pair> {
+        let (k, v) = out.split_at(KV);
         (0..B)
             .map(|i| {
                 let mut key = std::array::from_fn(|j| k[j][i]);
@@ -326,7 +336,7 @@ impl Layer {
         for (i, row) in q.chunks_exact_mut(H).enumerate() {
             rotate(row, &self.qn, pos + i)
         }
-        let block = self.kv(&x, pos);
+        let block = self.kv(&packed_input(&x), pos);
         let a = attend(&q, history, &block);
         self.a.add(r, &mm(&self.o, &a), &p);
         let (x, p) = self.m.pre(r);
@@ -357,14 +367,7 @@ impl State {
             ..Self::default()
         }
     }
-    pub fn capture<const N: usize>(
-        &mut self,
-        l: usize,
-        mix: &Mix,
-        tile: &[Position<N>],
-        pos: usize,
-    ) {
-        assert_eq!(N, 1);
+    pub fn capture(&mut self, l: usize, tile: &[Branch], pos: usize) {
         // Long runs of cheap lookup hits can postpone the learned draft.
         // Drop obsolete history in chunks, without shifting it every token.
         if pos.saturating_sub(self.base) >= W + 256 {
@@ -376,10 +379,15 @@ impl State {
         }
         let tile = &tile[skip..];
         let offset = (pos + skip - self.base) * T;
-        self.pending.resize(offset + tile.len() * T, 0.);
-        for (t, (x, _)) in tile.iter().enumerate() {
+        // Layers revisit the same tile in chunks. Preserve later chunks
+        // already written by the previous layer.
+        let end = offset + tile.len() * T;
+        if end > self.pending.len() {
+            self.pending.resize(end, 0.);
+        }
+        for (t, branch) in tile.iter().enumerate() {
             let start = offset + t * T + (l / 4 - 5) * H;
-            self.pending[start..start + H].copy_from_slice(&mix.mix(x)[0].input);
+            self.pending[start..start + H].copy_from_slice(&branch.input);
         }
     }
     fn trim(&mut self, pos: usize) {
@@ -408,6 +416,7 @@ impl State {
             for row in x.chunks_exact_mut(H) {
                 norm(row, &w.hn)
             }
+            let x = packed_input(&x);
             for (l, cache) in w.layers.iter().zip(&mut self.kv) {
                 let pairs = l.kv(&x, self.base + i * B);
                 cache.extend_from_slice(&pairs[..B.min(n - i * B)]);
@@ -511,6 +520,95 @@ mod tests {
 
     #[test]
     #[ignore = "needs pinned DFlash2 weights"]
+    fn profile_dflash_kv() {
+        let w = Weights::load(std::env::var_os("QROX_DFLASH").unwrap()).unwrap();
+        let x: Vec<_> = (0..B * H)
+            .map(|i| ((i * 17 % 93) as f32 - 46.) / 30.)
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+        pool.install(|| {
+            let mut times = [vec![], vec![]];
+            let mut reference = None;
+            for i in 0..100 {
+                let mode = [0, 1, 1, 0][i % 4];
+                let start = Instant::now();
+                let out: Vec<_> = if mode == 0 {
+                    w.layers
+                        .iter()
+                        .map(|l| {
+                            let mut out = vec![[0.; B]; 2 * KV];
+                            multiply_into(&l.k.blocks, &x, &mut out[..KV]);
+                            multiply_into(&l.v.blocks, &x, &mut out[KV..]);
+                            l.pairs(&out, 956)
+                        })
+                        .collect()
+                } else {
+                    let packed = packed_input(&x);
+                    w.layers.iter().map(|l| l.kv(&packed, 956)).collect()
+                };
+                times[mode].push(start.elapsed().as_secs_f64() * 1e6);
+                assert!(&out == reference.get_or_insert_with(|| out.clone()));
+            }
+            let [a, b] = times.map(|mut t| {
+                t.sort_by(f64::total_cmp);
+                (t[24] + t[25]) / 2.
+            });
+            println!(
+                "threads={} separate_us={a:.1} shared_us={b:.1}",
+                pool.current_num_threads()
+            );
+        });
+    }
+    #[test]
+    #[ignore = "needs Qwen4 first shard"]
+    fn profile_dflash_capture() {
+        let mut r =
+            BufReader::new(File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        let mixes = [20, 24, 28, 32, 36].map(|l| Mix::load(&mut r, &idx, l, "attn").unwrap());
+        let samples = samples();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .stack_size(8 << 20)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let mut times = [vec![], vec![]];
+            let mut reference = None;
+            for i in 0..24 {
+                let mode = [0, 1, 1, 0][i % 4];
+                let mut state = State::new(B);
+                let rows: &[Residual; B] = samples[i / 4].as_slice().try_into().unwrap();
+                if i % 4 == 0 {
+                    reference = None;
+                }
+                let start = Instant::now();
+                for (j, m) in mixes.iter().enumerate() {
+                    if mode == 0 {
+                        for (pos, row) in rows.iter().enumerate() {
+                            state.capture(20 + j * 4, &m.mix(std::array::from_ref(row)), pos);
+                        }
+                    }
+                    let branches = m.mix6_parallel(rows);
+                    if mode == 1 {
+                        state.capture(20 + j * 4, &branches, 0);
+                    }
+                    std::hint::black_box(&branches);
+                }
+                times[mode].push(start.elapsed().as_secs_f64() * 1e3);
+                assert!(&state.pending == reference.get_or_insert_with(|| state.pending.clone()));
+            }
+            let [a, b] = times.map(|mut t| {
+                t.sort_by(f64::total_cmp);
+                (t[5] + t[6]) / 2.
+            });
+            println!(
+                "threads={} duplicate_ms={a:.3} reuse_ms={b:.3}",
+                pool.current_num_threads()
+            );
+        });
+    }
+    #[test]
+    #[ignore = "needs pinned DFlash2 weights"]
     fn profile_dflash_layers() {
         let w = Weights::load(std::env::var_os("QROX_DFLASH").unwrap()).unwrap();
         let val = |i: usize| ((i * 127 % 331) as f32 - 165.) / 100.;
@@ -583,6 +681,31 @@ mod tests {
             [0, 0, 0, 24, 0, 0]
         );
         assert_eq!(state.pauses, 1);
+    }
+    #[test]
+    fn capture_preserves_all_layers_across_chunks() {
+        let mut state = State::new(W + 2);
+        for layer in 0..5 {
+            let rows: Vec<_> = (0..13)
+                .map(|t| Branch {
+                    input: [(100 * layer + t) as f32; H],
+                    inject: [0.; 4],
+                })
+                .collect();
+            for (i, chunk) in rows.chunks(B).enumerate() {
+                state.capture(20 + 4 * layer, chunk, i * B);
+            }
+        }
+        assert_eq!(state.base, 3);
+        assert_eq!(state.committed(12), 9);
+        for t in 3..12 {
+            for layer in 0..5 {
+                let offset = (t - 3) * T + layer * H;
+                assert!(state.pending[offset..offset + H]
+                    .iter()
+                    .all(|&v| v == (100 * layer + t) as f32));
+            }
+        }
     }
     #[test]
     fn rejected_tail_is_not_context() {
