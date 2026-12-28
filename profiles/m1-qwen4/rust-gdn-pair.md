@@ -47,3 +47,4 @@ M1 Pro 32 GiB、UD-Q4_K_M、4ワーカー。固定の合成入力12トークン�
 |---|---:|---:|
 | [Xeon 6973P-C](https://github.com/bokuweb/qrox/actions/runs/52225291489) | 3267 → 2047 | 7532 → 5973 |
 | [Xeon 8573C](https://github.com/bokuweb/qrox/actions/runs/52225413010) | 3396 → 2125 | 3854 → 2712 |
+| [EPYC 9V74](https://github.com/bokuweb/qrox/actions/runs/52225767625) | 2684 → 2526 | 2921 → 2832 |

@@ -69,6 +69,40 @@ fn route_rows<const N: usize>(w: &[f32], x: [&[f32; 2048]; N]) -> [[(usize, f32)
         });
     std::array::from_fn(|i| select(std::array::from_fn(|j| (j, scores[j][i]))))
 }
+// Reuse one 8-lane input across four rows for decode, or one weight
+// across six inputs. Keep the reduction and rounding of route().
+#[cfg(feature = "runtime")]
+fn route_tile<const R: usize, const N: usize>(
+    w: &[f32],
+    x: [&[f32; 2048]; N],
+) -> [[(usize, f32); 8]; N] {
+    use rayon::prelude::*;
+    assert_eq!(w.len(), 256 * 2048);
+    assert!(R > 0 && 256 % R == 0);
+    let mut scores = [[0.; N]; 256];
+    scores
+        .par_chunks_exact_mut(R)
+        .with_min_len((4 / R).max(1))
+        .zip(w.par_chunks_exact(2048 * R))
+        .for_each(|(dst, weights)| {
+            let rows: &[[f32; 2048]; R] = weights.as_chunks::<2048>().0.try_into().unwrap();
+            let mut acc = [[[0f32; 8]; N]; R];
+            for k in (0..2048).step_by(8) {
+                for r in 0..R {
+                    for i in 0..N {
+                        for lane in 0..8 {
+                            acc[r][i][lane] += rows[r][k + lane] * x[i][k + lane];
+                        }
+                    }
+                }
+            }
+            for r in 0..R {
+                dst[r] = std::array::from_fn(|i| acc[r][i].iter().sum());
+            }
+        });
+    std::array::from_fn(|i| select(std::array::from_fn(|j| (j, scores[j][i]))))
+}
+
 struct Matrix(u32, super::gguf::ExpertData);
 impl Matrix {
     fn apply(&self, x: &[Input], y: &mut [f32]) {
@@ -288,6 +322,8 @@ pub struct Layer {
     #[cfg(feature = "runtime")]
     pub parallel_router: bool,
     #[cfg(feature = "runtime")]
+    pub tiled_router: bool,
+    #[cfg(feature = "runtime")]
     pub split_experts: bool,
     #[cfg(feature = "runtime")]
     pub wide_q45: bool,
@@ -317,6 +353,8 @@ impl Layer {
             #[cfg(feature = "runtime")]
             parallel_router: false,
             #[cfg(feature = "runtime")]
+            tiled_router: false,
+            #[cfg(feature = "runtime")]
             split_experts: false,
             #[cfg(feature = "runtime")]
             wide_q45: false,
@@ -332,7 +370,9 @@ impl Layer {
     #[cfg(feature = "runtime")]
     fn routed(&self, x: &[f32; 2048], q: &[Input; 8], out: &mut [f32; 2048]) {
         use rayon::prelude::*;
-        let top = if self.parallel_router {
+        let top = if self.tiled_router {
+            route_tile::<4, 1>(&self.router, [x])[0]
+        } else if self.parallel_router {
             route_rows(&self.router, [x])[0]
         } else {
             route(&self.router, x)
@@ -458,7 +498,18 @@ impl Layer {
         use rayon::prelude::*;
         let (mut out, shared) = rayon::join(
             || {
-                let top = if self.parallel_router {
+                let top = if self.tiled_router {
+                    let mut t = [[(0, 0.); 8]; 30];
+                    for (dst, group) in t
+                        .as_chunks_mut::<6>()
+                        .0
+                        .iter_mut()
+                        .zip(x.as_chunks::<6>().0)
+                    {
+                        *dst = route_tile::<1, 6>(&self.router, *group);
+                    }
+                    t
+                } else if self.parallel_router {
                     route_rows(&self.router, x)
                 } else {
                     let mut t = [[(0, 0.); 8]; 30];
@@ -494,7 +545,9 @@ impl Layer {
         use rayon::prelude::*;
         let (mut out, shared) = rayon::join(
             || {
-                let top = if self.parallel_router {
+                let top = if self.tiled_router {
+                    route_tile::<1, 6>(&self.router, x)
+                } else if self.parallel_router {
                     route_rows(&self.router, x)
                 } else {
                     let mut t = [[(0, 0.); 8]; 6];
@@ -789,6 +842,12 @@ fn router_rows_preserve_top_eight_and_probabilities() {
     let x: [[f32; 2048]; 6] =
         std::array::from_fn(|i| std::array::from_fn(|k| ((k * (i + 2) % 73) as f32 - 36.) / 101.));
     let expected = x.each_ref().map(|v| route(&w, v));
+    assert_eq!(route_tile::<1, 6>(&w, x.each_ref()), expected);
+    assert_eq!(route_tile::<4, 1>(&w, [&x[1]])[0], expected[1]);
+    assert_eq!(
+        route_tile::<1, 6>(&w, [&[0.; 2048]; 6]),
+        [route(&w, &[0.; 2048]); 6]
+    );
     assert_eq!(route_rows(&w, x.each_ref()), expected);
     assert_eq!(route_rows(&w, [&x[1]])[0], expected[1]);
     assert_eq!(route_rows(&w, [&[0.; 2048]])[0], route(&w, &[0.; 2048]));
@@ -877,5 +936,63 @@ fn profile_expert_split() {
             rayon::current_num_threads(),
             whole / split
         );
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "40 synthetic layer routers in release mode"]
+fn profile_router_tiles() {
+    use rayon::prelude::*;
+    let weights: Vec<_> = (0..40 * 256 * 2048)
+        .map(|i| ((i as u32).wrapping_mul(2654435761) as i32 as f32) * 1e-10)
+        .collect();
+    let inputs: [[f32; 2048]; 6] = std::array::from_fn(crate::gdn::sample);
+    let x = inputs.each_ref();
+    for workers in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for n in [1, 6] {
+                let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+                for round in 0..12 {
+                    for shift in 0..3 {
+                        let j = (round + shift) % 3;
+                        let start = Instant::now();
+                        for w in weights.chunks_exact(256 * 2048) {
+                            if n == 1 {
+                                black_box(match j {
+                                    0 => route(w, x[0]),
+                                    1 => route_rows(w, [x[0]])[0],
+                                    _ => route_tile::<4, 1>(w, [x[0]])[0],
+                                });
+                            } else {
+                                black_box(match j {
+                                    0 => {
+                                        let mut out = [[(0, 0.); 8]; 6];
+                                        out.par_iter_mut()
+                                            .zip(x.par_iter())
+                                            .for_each(|(y, v)| *y = route(w, v));
+                                        out
+                                    }
+                                    1 => route_rows(w, x),
+                                    _ => route_tile::<1, 6>(w, x),
+                                });
+                            }
+                        }
+                        if round >= 3 {
+                            samples[j].push(start.elapsed().as_micros());
+                        }
+                    }
+                }
+                let us = samples.map(|mut v| {
+                    v.sort_unstable();
+                    v[4]
+                });
+                println!("router_threads={workers} inputs={n} us_default_rows_tile={us:?}");
+            }
+        });
     }
 }

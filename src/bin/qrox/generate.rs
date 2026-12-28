@@ -187,6 +187,7 @@ pub fn run(
     let prefix_flags = flags("QROX_PREFIX", "1")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
     let wide_q45_flags = flags("QROX_WIDE_Q45", "0")?;
+    let router_tiles = flags("QROX_ROUTER_TILE", "0")?;
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
@@ -281,13 +282,15 @@ pub fn run(
         let wide_q45 = wide_q45_flags[round % wide_q45_flags.len()];
         println!("wide_q45={wide_q45}");
         let rows = router_flags[round % router_flags.len()];
-        println!("router_rows={rows}");
+        let tile = router_tiles[round % router_tiles.len()];
+        println!("router_rows={rows} router_tile={tile}");
         for layer in &mut model.layers {
             let ffn = match layer {
                 Block::Gdn(m) => &mut m.ffn,
                 Block::Qsa(m) => &mut m.ffn,
             };
             ffn.parallel_router = rows;
+            ffn.tiled_router = tile;
             ffn.split_experts = split;
             ffn.wide_q45 = wide_q45;
             #[cfg(unix)]
