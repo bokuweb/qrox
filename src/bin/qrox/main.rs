@@ -28,7 +28,7 @@ fn main() -> std::io::Result<()> {
     let (Some(file), Some(name), expert, None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
-        eprintln!("usage: qrox MODEL.gguf --nano-server [1|2|4|8] or qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn | --gdn | --gdn6 | --linear6 | --qsa6 | --block6 | --qsa-long) (LAYER | all) or qrox SHARD.gguf --stack6 or qrox SHARD.gguf (--forward6 | --generate | --generate6) IDS_FILE");
+        eprintln!("usage: qrox MODEL.gguf --nano-weights or qrox MODEL.gguf --nano-server [1|2|4|8] or qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn | --gdn | --gdn6 | --linear6 | --qsa6 | --block6 | --qsa-long) (LAYER | all) or qrox SHARD.gguf --stack6 or qrox SHARD.gguf (--forward6 | --generate | --generate6) IDS_FILE");
         std::process::exit(2);
     };
     #[cfg(unix)]
@@ -51,6 +51,10 @@ fn main() -> std::io::Result<()> {
             return Err(std::io::ErrorKind::Unsupported.into());
         }
         return linear::forward(&mut r, &mut table, &ids);
+    }
+    if name == "--nano-weights" && expert.is_none() {
+        let mut r = BufReader::new(File::open(file)?);
+        return gguf::Index::scan(&mut r)?.profile_nano_weights(&mut r, std::io::stdout().lock());
     }
     if name == "--stack6" && expert.is_none() {
         let mut r = BufReader::new(File::open(file)?);

@@ -780,3 +780,129 @@ fn nano_mtp_file() {
     idx.tensors.remove("blk.40.nextn.hnorm.weight");
     assert!(idx.nano_mtp(len).is_err());
 }
+
+impl Index {
+    /// Stream the stored codes. Counts describe file contents, not DRAM reads.
+    pub fn profile_nano_weights(
+        &self,
+        r: &mut (impl Read + Seek),
+        mut out: impl io::Write,
+    ) -> io::Result<()> {
+        if !self.nano {
+            return Err(invalid());
+        }
+        let mut tensors: Vec<_> = self
+            .tensors
+            .iter()
+            .filter(|(name, t)| matches!(t.kind, 8 | 39) && name.as_str() != "token_embd.weight")
+            .collect();
+        tensors.sort_by_key(|(_, t)| t.offset);
+        let mut hist = [[0u64; 256]; 3];
+        let mut buf = vec![0; 34 * 4096];
+        for (name, t) in tensors {
+            let (bucket, bytes) = match t.kind {
+                8 => (0, 34),
+                39 if name.ends_with(".ffn_up_exps.weight") => (1, 17),
+                39 if name.ends_with(".ffn_down_exps.weight") => (2, 17),
+                _ => return Err(invalid()),
+            };
+            if t.dims[0] % 32 != 0 {
+                return Err(invalid());
+            }
+            let mut left = t
+                .dims
+                .iter()
+                .try_fold(1u64, |a, &b| a.checked_mul(b))
+                .ok_or_else(invalid)?
+                / 32;
+            r.seek(SeekFrom::Start(
+                self.base.checked_add(t.offset).ok_or_else(invalid)?,
+            ))?;
+            while left > 0 {
+                let count = left.min(4096);
+                let chunk = &mut buf[..count as usize * bytes];
+                r.read_exact(chunk)?;
+                for block in chunk.chunks_exact(bytes) {
+                    if bucket == 0 {
+                        for &code in &block[2..] {
+                            hist[0][code as usize] += 1;
+                        }
+                    } else {
+                        hist[bucket][block[0] as usize] += 1;
+                    }
+                }
+                left -= count;
+            }
+        }
+        for (label, h) in ["q8_without_embedding", "mxfp4_up", "mxfp4_down"]
+            .into_iter()
+            .zip(hist)
+        {
+            let n = h.iter().sum::<u64>();
+            let first = h.iter().position(|&v| v != 0).ok_or_else(invalid)?;
+            let last = h.iter().rposition(|&v| v != 0).ok_or_else(invalid)?;
+            let entropy: f64 = h
+                .iter()
+                .filter(|&&v| v != 0)
+                .map(|&v| {
+                    let p = v as f64 / n as f64;
+                    -p * p.log2()
+                })
+                .sum();
+            if label.starts_with("q8") {
+                writeln!(
+                    out,
+                    "{label} blocks={} code_entropy_bits={entropy:.5}",
+                    n / 32
+                )?;
+            } else {
+                writeln!(out,"{label} blocks={n} exponent={first}..{last} exponent_entropy_bits={entropy:.5}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn nano_weight_histograms() {
+    use std::io::Cursor;
+    let mut idx = Index {
+        nano: true,
+        base: 0,
+        tensors: Default::default(),
+        #[cfg(feature = "runtime")]
+        expert_map: None,
+        #[cfg(feature = "runtime")]
+        map_q8: false,
+    };
+    for (name, kind, offset) in [
+        ("output.weight", 8, 0),
+        ("blk.3.ffn_up_exps.weight", 39, 34),
+        ("blk.3.ffn_down_exps.weight", 39, 51),
+        ("token_embd.weight", 8, 68),
+    ] {
+        idx.tensors.insert(
+            name.into(),
+            Tensor {
+                rank: 2,
+                kind,
+                offset,
+                dims: [32, 1, 1, 1],
+            },
+        );
+    }
+    let mut data = [0u8; 68];
+    data[2..18].fill(255);
+    data[34] = 61;
+    data[51] = 125;
+    let mut out = vec![];
+    idx.profile_nano_weights(&mut Cursor::new(data), &mut out)
+        .unwrap();
+    let s = String::from_utf8(out).unwrap();
+    assert!(s.contains("q8_without_embedding blocks=1 code_entropy_bits=1.00000"));
+    assert!(s.contains("mxfp4_up blocks=1 exponent=61..61"));
+    assert!(s.contains("mxfp4_down blocks=1 exponent=125..125"));
+    assert!(idx
+        .profile_nano_weights(&mut Cursor::new(&data[..67]), io::sink())
+        .is_err());
+}
