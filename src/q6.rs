@@ -1183,6 +1183,20 @@ fn profile_q6_aligned() {
         for b in data.chunks_exact_mut(N) {
             b[209] = 0x28;
         }
+        if grouped {
+            // Validate the whole streaming set outside the timed region, not
+            // only the last output left in the reused destination buffer.
+            let mut baseline = std::vec![0.;rows];
+            let mut candidate = baseline.clone();
+            for w in data.chunks_exact(N * K * rows) {
+                assert!(matvec_blocks4::<K>(w, &x, &mut baseline));
+                assert!(matvec_blocks4_scales::<K>(w, &x, &mut candidate));
+                assert!(candidate
+                    .iter()
+                    .zip(&baseline)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
         for count in [1, 32] {
             let mut out = std::vec![0.;rows];
             let mut reference = out.clone();
