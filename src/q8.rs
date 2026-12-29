@@ -1489,6 +1489,19 @@ impl<const B: usize> Panel16<B> {
 /// Eight rows, two per ZMM. Keep the original GGUF stride and eight
 /// independent FP32 accumulators per row, including the reduction order.
 pub fn single_pairs(matrix: &[Block], input: &[Single], out: &mut [f32]) -> bool {
+    single_pairs_impl::<false>(matrix, input, out)
+}
+
+/// Convert all eight GGUF scales at once before broadcasting by row pair.
+pub fn single_pairs_scales(matrix: &[Block], input: &[Single], out: &mut [f32]) -> bool {
+    single_pairs_impl::<true>(matrix, input, out)
+}
+
+fn single_pairs_impl<const GROUP: bool>(
+    matrix: &[Block],
+    input: &[Single],
+    out: &mut [f32],
+) -> bool {
     let n = input.len();
     if n == 0 || n.checked_mul(out.len()) != Some(matrix.len()) {
         return false;
@@ -1515,6 +1528,15 @@ pub fn single_pairs(matrix: &[Block], input: &[Single], out: &mut [f32]) -> bool
                         _mm512_broadcast_i64x4(_mm256_loadu_si256(x.values.as_ptr().cast()));
                     let corr =
                         _mm512_broadcast_i64x4(_mm256_loadu_si256(x.correction.as_ptr().cast()));
+                    let factors = if GROUP {
+                        let h: [u16; 8] = core::array::from_fn(|r| {
+                            u16::from_le_bytes(w.get_unchecked(r * n + k).scale)
+                        });
+                        let f = _mm256_cvtph_ps(_mm_loadu_si128(h.as_ptr().cast()));
+                        _mm512_castps256_ps512(_mm256_mul_ps(f, _mm256_set1_ps(x.scale)))
+                    } else {
+                        _mm512_setzero_ps()
+                    };
                     for (i, v) in acc.iter_mut().enumerate() {
                         let a = w.get_unchecked(2 * i * n + k);
                         let b = w.get_unchecked((2 * i + 1) * n + k);
@@ -1525,16 +1547,23 @@ pub fn single_pairs(matrix: &[Block], input: &[Single], out: &mut [f32]) -> bool
                         let weights =
                             _mm512_xor_si512(pair, _mm512_set1_epi32(i32::from_ne_bytes([128; 4])));
                         let dots = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(corr, weights, bytes));
-                        let scales = _mm512_mask_mov_ps(
-                            _mm512_set1_ps(a.factor()),
-                            0xff00,
-                            _mm512_set1_ps(b.factor()),
-                        );
-                        *v = _mm512_fmadd_ps(
-                            dots,
-                            _mm512_mul_ps(scales, _mm512_set1_ps(x.scale)),
-                            *v,
-                        );
+                        let scales = if GROUP {
+                            // Only the low eight converted lanes are addressed.
+                            let indices = _mm512_mask_mov_epi32(
+                                _mm512_set1_epi32((2 * i) as i32),
+                                0xff00,
+                                _mm512_set1_epi32((2 * i + 1) as i32),
+                            );
+                            _mm512_permutexvar_ps(indices, factors)
+                        } else {
+                            let s = _mm512_mask_mov_ps(
+                                _mm512_set1_ps(a.factor()),
+                                0xff00,
+                                _mm512_set1_ps(b.factor()),
+                            );
+                            _mm512_mul_ps(s, _mm512_set1_ps(x.scale))
+                        };
+                        *v = _mm512_fmadd_ps(dots, scales, *v);
                     }
                 }
                 for (pair, v) in dst.chunks_exact_mut(2).zip(acc) {
@@ -1576,6 +1605,9 @@ fn pairs_match_raw_rows() {
         assert!(!single_pairs(&w[..19 * n - 1], &x[..n], &mut got));
         assert!(got.iter().all(|v| v.is_nan()));
         assert!(single_pairs(&w[..19 * n], &x[..n], &mut got));
+        assert_eq!(expected.map(f32::to_bits), got.map(f32::to_bits));
+        got.fill(f32::NAN);
+        assert!(single_pairs_scales(&w[..19 * n], &x[..n], &mut got));
         assert_eq!(expected.map(f32::to_bits), got.map(f32::to_bits));
     }
 }

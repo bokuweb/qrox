@@ -3615,8 +3615,12 @@ fn profile_schedule(pairs: bool) {
             if pairs && n == 6 {
                 continue;
             }
-            let modes = [1, 2, 4, 8, 16];
-            let mut times = [const { Vec::new() }; 5];
+            let modes = if pairs {
+                &[1, 2, 4, 8, 16, 16][..]
+            } else {
+                &[1, 2, 4, 8, 16][..]
+            };
+            let mut times = vec![Vec::new(); modes.len()];
             let mut caches = vec![vec![Cache::default(); n]; modes.len()];
             for t in 0..40 {
                 let xs = std::array::from_fn(|i| sample(t * 6 + i));
@@ -3634,7 +3638,8 @@ fn profile_schedule(pairs: bool) {
                             crate::parallel::Q8_TASKS.set(2);
                             crate::parallel::SINGLE_ROWS.set(if i % 2 == 0 { 8 } else { 16 });
                             crate::parallel::PACK_SINGLE.set(i >= 2);
-                            crate::parallel::SINGLE_PAIRS.set(i == 4);
+                            crate::parallel::SINGLE_PAIRS.set(i >= 4);
+                            crate::parallel::GROUP_SCALES.set(i == 5);
                         } else {
                             crate::parallel::Q8_TASKS.set(modes[i]);
                         }
@@ -3665,12 +3670,15 @@ fn profile_schedule(pairs: bool) {
                     assert_eq!(a.history.past, b.history.past);
                 }
             }
-            let us = times.map(|mut v| {
-                v.sort_unstable();
-                v[v.len() / 2] / 1000
-            });
+            let us: Vec<_> = times
+                .into_iter()
+                .map(|mut v| {
+                    v.sort_unstable();
+                    v[v.len() / 2] / 1000
+                })
+                .collect();
             if pairs {
-                println!("q8_pairs layer={id} us_raw8_raw16_pack8_pack16_pairs={us:?}");
+                println!("q8_pairs layer={id} us_raw8_raw16_pack8_pack16_pairs_group={us:?}");
             } else {
                 println!("q8_tasks layer={id} n={n} us_1_2_4_8_16={us:?}");
             }

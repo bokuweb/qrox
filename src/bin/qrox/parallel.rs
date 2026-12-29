@@ -68,7 +68,9 @@ pub fn matvec_tail<const N: usize>(w: &[Block], x: &[Block], out: &mut [[f32; N]
 pub fn matvec(w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
     if w.len() >= 262144 && (PACK_SINGLE.get() || SINGLE_PAIRS.get()) {
         let packed = x.iter().map(q8::Single::pack).collect::<Vec<_>>();
-        let kernel = if SINGLE_PAIRS.get() {
+        let kernel = if SINGLE_PAIRS.get() && GROUP_SCALES.get() {
+            q8::single_pairs_scales
+        } else if SINGLE_PAIRS.get() {
             q8::single_pairs
         } else {
             packed_kernel(SINGLE_ROWS.get())
@@ -100,6 +102,7 @@ thread_local! {
     pub static VERIFY_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(64)};
     pub static TAIL_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     pub static Q8_TASKS: std::cell::Cell<usize> = const {std::cell::Cell::new(2)};
+    pub static GROUP_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_PAIRS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PACK_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(4)};
