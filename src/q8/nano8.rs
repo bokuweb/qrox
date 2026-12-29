@@ -226,7 +226,13 @@ pub(super) unsafe fn extra<const K: usize>(
     y: *mut f32,
     stride: usize,
 ) {
-    paired::<2, 8, K>(w, &*x.cast::<[[Block; K]; 8]>(), y, stride);
+    let inputs = &*x.cast::<[[Block; K]; 8]>();
+    // Only the 96-row projection is dispatched here by qrox_nano_wide.
+    if cpu() == Cpu::Amd19 && w.len() == 96 * K {
+        paired::<4, 8, K>(w, inputs, y, stride);
+    } else {
+        paired::<2, 8, K>(w, inputs, y, stride);
+    }
 }
 
 #[test]
