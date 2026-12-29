@@ -1659,3 +1659,51 @@ rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o bu
 build/nano-panels-tests nano_panels_keep_worker_boundaries
 build/nano-panels-tests nano_profile_panels --ignored --nocapture
 ```
+
+### 2 列の MXFP4 と単独生成の Q8_0
+
+[EPYC 9V74 の合成測定](https://github.com/bokuweb/qrox/actions/runs/52599872111)
+で、PACK16 の 2 列に Q8 補正値とスケールを再利用。重みを繰り返し読む
+1 ワーカーでは UP 128 行が 2089 → 1493 ns、DOWN 32 行が 2797 → 1987 ns。
+一方、[EPYC 9V45 の 4 ワーカー測定](https://github.com/bokuweb/qrox/actions/runs/52600104933/attempts/2)
+では、1 列 × 56 Expert と 2 列 × 12 Expert を混ぜると 8 KiB 先読み付きで
+従来の 0.985〜1.005 倍（4 または 32 分割、UP と DOWN、均等分割と ranges）。
+CPU も異なるため差の原因は特定できない。2 列の変更はベンチに留めた。
+再測定は `gh workflow run nano-cpu.yml -f pack_columns=true`。
+
+単独生成では `QROX_NANO_DENSE=1 QROX_NANO_SINGLE=1` を併用する。
+`QROX_NANO_HEAD=1` も 1 列に適用するには SINGLE が必要。
+ログの `Rust Nano Q8 dense active (1 columns) width=3072` で
+対象の Rust 経路を確認できる。AMD family 1Ah、AVX-512 VNNI 対応ビルド、
+入力幅 3072、ワーカー当たり 24〜288 行で 8 の倍数なら、4 本の ZMM で
+各 2 行ずつ累積する。重みの並べ替えや追加バッファは不要。
+
+[EPYC 9V45、合成 Q8_0、1 ワーカー](https://github.com/bokuweb/qrox/actions/runs/52600741412/attempts/2)。
+5 周予熱後に 20 周の中央値を取り、各出力を従来版とビット比較した。
+時間は ns/行。8192 行は従来経路を維持。
+
+| 行数 | 従来 Rust | ZMM 8 行 | 比率 |
+|---:|---:|---:|---:|
+| 24 | 52.1 | 39.8 | 1.31 |
+| 96 | 61.7 | 40.9 | 1.51 |
+| 288 | 49.5 | 41.3 | 1.20 |
+| 8192 | 85.3 | 85.4 | 1.00 |
+
+### 生成の目標時間から必要な倍率を求める
+
+`QROX_TRACE=types QROX_NANO_QUEUE_TRACE=1` のログで、先頭から除外する
+入力列数（ウォームアップを含む）と目標の生成時間合計（ms）を指定する。
+対象外の演算時間を固定し、対象の演算を一律何倍に高速化する必要があるかを
+全幅まとめて計算する。`inf` は対象の時間をゼロにしても余裕がないことを示す。
+HTTP、グラフ間の待機など QROX_OP 外の時間を含めていないため楽観的な下限。
+
+```sh
+cargo run --locked --example nano_profile -- --budget 186 9577.5 < server.log
+```
+
+上記の M1 Pro 実モデル 8 件のログで、標準生成 38.31 秒の 1/4 を目標とした。
+先頭 2 列と入力 184 列を除外。投機なしの生成演算 14.49 秒のうち
+Expert 8.37 秒、Q8 2.51 秒。Expert のみなら 2.42 倍、両方なら 1.82 倍が必要。
+sequence と先読み 64 の組み合わせは生成演算 12.96 秒のうち Expert 8.02 秒、
+Q8 2.27 秒。Expert のみなら 1.73 倍、両方なら 1.49 倍が必要。
+どちらも Q8 だけの短縮では届かない。これは AMD の速度予測ではない。

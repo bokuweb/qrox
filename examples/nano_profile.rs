@@ -454,7 +454,74 @@ fn zero_coverage() {
     }
 }
 
+// Optimistic bound: costs outside the chosen operations stay constant.
+// No assumption about an equal amount of work in different graph widths.
+fn required_speed(total: f64, component: f64, target: f64) -> f64 {
+    if target >= total {
+        1.
+    } else if total - component >= target {
+        f64::INFINITY
+    } else {
+        component / (target - (total - component))
+    }
+}
+
+#[test]
+fn budget_requires_joint_speedup() {
+    assert_eq!(required_speed(100., 80., 40.), 4.);
+    assert_eq!(required_speed(100., 80., 20.), f64::INFINITY);
+    assert_eq!(required_speed(100., 0., 100.), 1.);
+}
+
+fn budget(reader: impl BufRead, prompt: u64, target_ms: f64) -> io::Result<()> {
+    let graphs = parse_phase(reader, Some(prompt))?;
+    let mut total = 0.;
+    let mut expert = 0.;
+    let mut q8 = 0.;
+    for g in graphs.values().flatten() {
+        total += g.us as f64;
+        expert += (g.up + g.down) as f64;
+        q8 += (g.dense + g.head) as f64;
+    }
+    let target = target_ms * 1000.;
+    if !target.is_finite() || target <= 0. || total == 0. {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected decode graphs and a positive finite target",
+        ));
+    }
+    println!("ops_ms={:.2} target_ms={target_ms:.2}", total / 1000.);
+    println!("component ms fixed_ms required_speedup");
+    for (name, cost) in [("expert", expert), ("q8", q8), ("both", expert + q8)] {
+        println!(
+            "{name} {:.2} {:.2} {:.3}",
+            cost / 1000.,
+            (total - cost) / 1000.,
+            required_speed(total, cost, target)
+        );
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--budget") {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected --budget PROMPT_COLUMNS TARGET_DECODE_MS",
+            )
+        };
+        let mut args = std::env::args().skip(2);
+        let prompt = args
+            .next()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(invalid)?;
+        let target = args
+            .next()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(invalid)?;
+        return budget(io::stdin().lock(), prompt, target);
+    }
     if std::env::args().nth(1).as_deref() == Some("--batch-pages") {
         return pages::report_batches(io::stdin().lock());
     }
