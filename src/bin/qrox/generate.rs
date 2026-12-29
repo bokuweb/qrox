@@ -610,6 +610,7 @@ pub fn run(
     let reuse_flags = flags("QROX_REUSE_OUTPUTS", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", automatic_share("QROX_WIDE_Q45"))?;
     let fold_flags = flags("QROX_Q45_FOLD", "1")?;
+    let shared_planes45_flags = flags("QROX_Q45_SHARED_PLANES", "0")?;
     let planes45_flags = flags("QROX_Q45_PLANES", "0")?;
     let single45_flags = flags("QROX_SINGLE45", "0")?;
     let q45_two_flags = flags("QROX_Q45_TWO", "0")?;
@@ -1142,6 +1143,11 @@ pub fn run(
         let q45_two = fold && !q45_columns && q45_two_flags[round % q45_two_flags.len()];
         let single45 = qrox::q6::HAS_LANES16 && single45_flags[round % single45_flags.len()];
         println!("single45={single45}");
+        let shared_planes45 = fold
+            && !q45_columns
+            && !q45_two
+            && shared_planes45_flags[round % shared_planes45_flags.len()];
+        println!("q45_shared_planes={shared_planes45}");
         let planes45 = qrox::q6::HAS_LANES16 && planes45_flags[round % planes45_flags.len()];
         println!("q45_planes={planes45}");
         println!("q45_two={q45_two}");
@@ -1168,6 +1174,7 @@ pub fn run(
             crate::moe::LANES16.set(lanes);
             crate::moe::Q45_FOLD.set(fold);
             crate::moe::Q45_PLANES.set(planes45);
+            crate::moe::Q45_SHARED_PLANES.set(shared_planes45);
             crate::moe::Q45_BLOCKS4.set(usize::from(single45));
             crate::moe::Q45_TWO.set(if q45_two {
                 crate::moe::PAIRED_WIDTHS

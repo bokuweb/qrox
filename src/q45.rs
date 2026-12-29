@@ -509,6 +509,22 @@ pub fn matvec_bias<
     x: &[[Input; K]; C],
     y: &mut [[f32; R]; C],
 ) -> bool {
+    matvec_layout::<N, K, R, C, FOLD, COLUMNS, false>(w, x, y)
+}
+
+pub fn matvec_layout<
+    const N: usize,
+    const K: usize,
+    const R: usize,
+    const C: usize,
+    const FOLD: bool,
+    const COLUMNS: bool,
+    const PLANES: bool,
+>(
+    w: &[u8],
+    x: &[[Input; K]; C],
+    y: &mut [[f32; R]; C],
+) -> bool {
     if !matches!(C, 2..=8)
         || !matches!(K, 2 | 8)
         || !matches!(N, 144 | 176)
@@ -516,6 +532,16 @@ pub fn matvec_bias<
     {
         return false;
     }
+    // Store only quantized bytes, grouped by block so a weight block
+    // consumes C contiguous, cache-line-aligned activation blocks.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    let planes: Option<[[Plane; C]; K]> =
+        PLANES.then(|| core::array::from_fn(|k| core::array::from_fn(|c| Plane::new(&x[c][k]))));
     let sums: [[[i16; 8]; C]; K] = core::array::from_fn(|k| {
         core::array::from_fn(|c| {
             core::array::from_fn(|j| x[c][k].sums[2 * j].wrapping_add(x[c][k].sums[2 * j + 1]))
@@ -538,7 +564,11 @@ pub fn matvec_bias<
                 target_feature = "avx512bw",
                 target_feature = "avx2"
             ))]
-            let dots = shared_dot::<N, C, FOLD>(b, core::array::from_fn(|c| &x[c][k]), &s);
+            let dots = if let Some(rows) = &planes {
+                plane_dot::<N, C, FOLD>(b, &rows[k], &s)
+            } else {
+                shared_dot::<N, C, FOLD>(b, core::array::from_fn(|c| &x[c][k]), &s)
+            };
             #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
             let dots = shared_dot::<N, C>(b, core::array::from_fn(|c| &x[c][k]), &s);
             #[cfg(not(any(
@@ -642,6 +672,56 @@ pub fn matvec_two_blocks<
         target_feature = "avx2"
     )))]
     matvec_reduced::<N, K, R, C, true>(w, x, y)
+}
+
+#[test]
+fn shared_planes_match_independent_rows() {
+    fn check<const N: usize, const K: usize, const C: usize>() {
+        extern crate std;
+        let mut w: std::vec::Vec<_> = (0..11 * K * N).map(|i| (i * 173 + i / 7) as u8).collect();
+        for (i, b) in w.chunks_exact_mut(N).enumerate() {
+            b[..4].copy_from_slice(&[i as u8, 0x30, (i * 7) as u8, 0x38]);
+        }
+        let x: [[Input; K]; C] = core::array::from_fn(|c| {
+            core::array::from_fn(|k| {
+                Input::new(
+                    (1 + k + c) as f32 / 53.,
+                    core::array::from_fn(|i| match (c + k) % 5 {
+                        0 => -128,
+                        1 => 127,
+                        _ => (i * 83 + k * 7 + c * 97) as i8,
+                    }),
+                )
+            })
+        });
+        let mut out = [[0.; 11]; C];
+        assert!(!matvec_layout::<N, K, 11, C, true, false, true>(
+            &w[1..],
+            &x,
+            &mut out
+        ));
+        assert!(matvec_layout::<N, K, 11, C, true, false, true>(
+            &w, &x, &mut out
+        ));
+        for c in 0..C {
+            let mut expected = [0.; 11];
+            assert!(matvec::<N>(&w, &x[c], &mut expected));
+            assert_eq!(out[c].map(f32::to_bits), expected.map(f32::to_bits));
+        }
+    }
+    fn widths<const N: usize, const K: usize>() {
+        check::<N, K, 2>();
+        check::<N, K, 3>();
+        check::<N, K, 4>();
+        check::<N, K, 5>();
+        check::<N, K, 6>();
+        check::<N, K, 7>();
+        check::<N, K, 8>();
+    }
+    widths::<144, 2>();
+    widths::<144, 8>();
+    widths::<176, 2>();
+    widths::<176, 8>();
 }
 
 #[test]
@@ -750,14 +830,45 @@ pub fn matvec_blocks4<const N: usize, const K: usize>(
     target_feature = "avx512bw",
     target_feature = "avx2"
 ))]
+#[repr(align(64))]
+struct Plane([i8; 256]);
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
+impl Plane {
+    #[inline(always)]
+    fn new(x: &Input) -> Self {
+        let mut q = x.q;
+        for group in q.as_chunks_mut::<128>().0 {
+            let (lo, hi) = group.split_at_mut(64);
+            lo[32..].swap_with_slice(&mut hi[..32]);
+        }
+        Self(q)
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
 #[inline(always)]
-fn plane_dot<const N: usize>(b: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
+fn plane_dot<const N: usize, const C: usize, const FOLD: bool>(
+    b: &[u8; N],
+    x: &[Plane; C],
+    s: &[u8; 8],
+) -> [i32; C] {
     use core::arch::x86_64::*;
     // Adjacent 32-byte groups now occupy opposite halves of each register:
     // low nibbles use groups 0 and 2, high nibbles use 1 and 3.
     assert!(matches!(N, 144 | 176));
     unsafe {
-        let mut sum = _mm512_setzero_si512();
+        let mut sum = [_mm512_setzero_si512(); C];
         let scales = _mm_cvtepu8_epi16(_mm_loadl_epi64(s.as_ptr().cast()));
         let idx = _mm512_set_epi16(
             3, 3, 3, 3, 2, 2, 2, 2, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0,
@@ -786,20 +897,27 @@ fn plane_dot<const N: usize>(b: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
                 lo = add(lo, pair * 4);
                 hi = add(hi, pair * 4 + 1);
             }
-            let p = x.q.as_ptr().add(pair * 128);
-            let a = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, _mm512_loadu_si512(p.cast()));
-            let c = _mm512_dpbusd_epi32(
-                _mm512_setzero_si512(),
-                hi,
-                _mm512_loadu_si512(p.add(64).cast()),
-            );
             let coeff = _mm512_permutexvar_epi16(
                 _mm512_add_epi16(idx, _mm512_set1_epi16((pair * 4) as i16)),
                 _mm512_castsi128_si512(scales),
             );
-            sum = _mm512_dpwssd_epi32(sum, _mm512_packs_epi32(a, c), coeff);
+            for col in 0..C {
+                let p = x[col].0.as_ptr().add(pair * 128);
+                let a =
+                    _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, _mm512_loadu_si512(p.cast()));
+                let c = _mm512_dpbusd_epi32(
+                    _mm512_setzero_si512(),
+                    hi,
+                    _mm512_loadu_si512(p.add(64).cast()),
+                );
+                sum[col] = _mm512_dpwssd_epi32(sum[col], _mm512_packs_epi32(a, c), coeff);
+            }
         }
-        _mm512_reduce_add_epi32(sum)
+        if FOLD {
+            fold_columns(sum)
+        } else {
+            sum.map(|v| _mm512_reduce_add_epi32(v))
+        }
     }
 }
 
@@ -828,25 +946,7 @@ pub fn matvec_planes<const N: usize, const K: usize, const PLANES: bool>(
         target_feature = "avx512bw",
         target_feature = "avx2"
     ))]
-    let mut planes;
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512vnni",
-        target_feature = "avx512bw",
-        target_feature = "avx2"
-    ))]
-    let x = if PLANES {
-        planes = *x;
-        for a in &mut planes {
-            for group in a.q.as_chunks_mut::<128>().0 {
-                let (lo, hi) = group.split_at_mut(64);
-                lo[32..].swap_with_slice(&mut hi[..32]);
-            }
-        }
-        &planes
-    } else {
-        x
-    };
+    let planes: Option<[Plane; K]> = PLANES.then(|| x.each_ref().map(Plane::new));
     let sums: [[i16; 8]; K] = core::array::from_fn(|k| {
         core::array::from_fn(|i| x[k].sums[2 * i].wrapping_add(x[k].sums[2 * i + 1]))
     });
@@ -862,8 +962,8 @@ pub fn matvec_planes<const N: usize, const K: usize, const PLANES: bool>(
                     target_feature = "avx512bw",
                     target_feature = "avx2"
                 ))]
-                if PLANES {
-                    return plane_dot(b, a, &s);
+                if let Some(rows) = &planes {
+                    return plane_dot::<N, 1, false>(b, core::array::from_ref(&rows[k]), &s)[0];
                 }
                 dot(b, a, &s)
             };

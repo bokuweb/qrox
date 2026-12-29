@@ -512,6 +512,7 @@ thread_local! {
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q45_SHARED_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_BLOCKS4: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q45_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -824,6 +825,12 @@ impl Matrix {
                             q45::matvec_bias::<144, K, R, $c, true, true>(weights, q, dst)
                         } else {
                             q45::matvec_bias::<176, K, R, $c, true, true>(weights, q, dst)
+                        }
+                    } else if Q45_SHARED_PLANES.get() {
+                        if self.0 == 12 {
+                            q45::matvec_layout::<144, K, R, $c, true, false, true>(weights, q, dst)
+                        } else {
+                            q45::matvec_layout::<176, K, R, $c, true, false, true>(weights, q, dst)
                         }
                     } else if Q45_FOLD.get() {
                         if self.0 == 12 {
@@ -4421,6 +4428,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let single45 = std::env::var_os("QROX_PROFILE_SINGLE45").is_some();
     let seeds = two && std::env::var_os("QROX_PROFILE_SEEDS").is_some();
     let planes = std::env::var_os("QROX_PROFILE_Q45_PLANES").is_some();
+    let shared_planes = planes && B == 6 && std::env::var_os("QROX_PROFILE_Q45_SHARED").is_some();
     let modes = if planes {
         3
     } else if seeds {
@@ -4475,7 +4483,10 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     Q6_FUSED.set(true);
                     Q6_FOLD.set(true);
                     Q6_TWO.set(PAIRED_WIDTHS);
-                    if planes {
+                    if shared_planes {
+                        Q45_SHARED_PLANES.set(mode != 0);
+                        Q45_PLANES.set(mode == 2);
+                    } else if planes {
                         Q45_PLANES.set(mode == 1);
                         Q45_BLOCKS4.set(usize::from(mode == 2));
                     } else if single45 {
