@@ -87,6 +87,7 @@ fn dots<const N: usize>(w: &[u8; 210], x: [&Input; N]) -> [i32; N] {
 fn dot_partials<const N: usize, const C: usize>(
     w: &[u8; 210],
     x: [&Input; N],
+    q: [&[i8; 256]; N],
     corrections: Option<[&[core::arch::x86_64::__m512i; C]; N]>,
 ) -> (
     [core::arch::x86_64::__m512i; N],
@@ -108,7 +109,7 @@ fn dot_partials<const N: usize, const C: usize>(
                 _mm512_castsi256_si512(scales),
             );
             for i in 0..N {
-                let y = x[i].q.as_ptr().add(h * 128);
+                let y = q[i].as_ptr().add(h * 128);
                 let (ca, cb) = match corrections {
                     Some(c) if C == 4 => (c[i][2 * h], c[i][2 * h + 1]),
                     _ => (_mm512_setzero_si512(), _mm512_setzero_si512()),
@@ -152,7 +153,7 @@ fn dots_impl<const N: usize, const C: usize, const FOLD: bool>(
     corrections: Option<[&[core::arch::x86_64::__m512i; C]; N]>,
 ) -> [i32; N] {
     use core::arch::x86_64::*;
-    let (sum, scales) = dot_partials(w, x, corrections);
+    let (sum, scales) = dot_partials(w, x, x.map(|v| &v.q), corrections);
     unsafe {
         if FOLD && corrections.is_some() && N > 1 {
             return crate::q45::fold_columns(sum);
@@ -411,6 +412,16 @@ fn correction_seeds<const K: usize, const C: usize>(
 /// A single activation has no other columns to reduce with. Combine
 /// four consecutive GGUF blocks instead, keeping the K addition order.
 pub fn matvec_blocks4<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
+    matvec_blocks4_layout::<K, false>(w, x, y)
+}
+
+/// Optionally gather just the activation bytes once per projection so each
+/// 512-bit VNNI operand occupies one cache line despite Input's 292-byte stride.
+pub fn matvec_blocks4_layout<const K: usize, const ALIGNED: bool>(
+    w: &[u8],
+    x: &[Input; K],
+    y: &mut [f32],
+) -> bool {
     if !matches!(K, 2 | 8) || y.len().checked_mul(K * 210) != Some(w.len()) {
         return false;
     }
@@ -422,6 +433,9 @@ pub fn matvec_blocks4<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -
     ))]
     {
         let seeds = correction_seeds::<K, 4>(x);
+        #[repr(align(64))]
+        struct Aligned<const L: usize>([[i8; 256]; L]);
+        let aligned = ALIGNED.then(|| Aligned(core::array::from_fn::<_, K, _>(|i| x[i].q)));
         // K=2 covers two rows per group, K=8 uses two groups per row.
         let count = if K == 2 { 2 } else { 1 };
         let n = y.len() / count * count;
@@ -436,7 +450,8 @@ pub fn matvec_blocks4<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -
                 let blocks = group.as_chunks::<210>().0;
                 let parts = core::array::from_fn::<_, 4, _>(|i| {
                     let k = (4 * g + i) % K;
-                    dot_partials(&blocks[i], [&x[k]], Some([&seeds[k]])).0[0]
+                    let q = aligned.as_ref().map_or(&x[k].q, |a| &a.0[k]);
+                    dot_partials(&blocks[i], [&x[k]], [q], Some([&seeds[k]])).0[0]
                 });
                 let v = crate::q45::fold_columns(parts);
                 for i in 0..4 {
@@ -483,8 +498,11 @@ fn blocks4_matches_single() {
             let mut expected = [0.; 11];
             let mut actual = [0.; 11];
             let data = &w[..n * K * 210];
-            assert!(matvec::<false>(data, &x, &mut expected[..n]));
+            assert!(matvec::<true>(data, &x, &mut expected[..n]));
             assert!(matvec_blocks4(data, &x, &mut actual[..n]));
+            assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            actual.fill(0.);
+            assert!(matvec_blocks4_layout::<K, true>(data, &x, &mut actual[..n]));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
         }
         assert!(!matvec_blocks4(&w[1..], &x, &mut [0.; 11]));
@@ -1003,6 +1021,7 @@ pub fn matvec_two_seeded<
                     dot_partials::<N, C>(
                         &blocks[b],
                         core::array::from_fn(|i| &x[i][k]),
+                        core::array::from_fn(|i| &x[i][k].q),
                         Some(core::array::from_fn(|i| &seeds[i][k])),
                     )
                     .0
@@ -1102,4 +1121,71 @@ fn two_blocks_preserve_scales_and_row_order() {
     check::<8, 5, 10>();
     check::<2, 6, 12>();
     check::<8, 6, 12>();
+}
+
+#[test]
+#[ignore = "paired single-token Q6_K projections"]
+fn profile_q6_aligned() {
+    extern crate std;
+    use core::hint::black_box;
+    use std::time::Instant;
+    fn run<const K: usize>() {
+        const N: usize = 210;
+        let mut state = 123u32;
+        let mut byte = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        let x: [Input; K] =
+            core::array::from_fn(|_| Input::new(0.004, core::array::from_fn(|_| byte() as i8)));
+        let rows = 4096 / K;
+        let mut data = std::vec![0;N*K*rows*32];
+        data.fill_with(&mut byte);
+        for b in data.chunks_exact_mut(N) {
+            b[209] = 0x28;
+        }
+        for count in [1, 32] {
+            let mut out = std::vec![0.;rows];
+            let mut reference = out.clone();
+            let mut times = [[0u128; 21]; 2];
+            let mut ratios = [0.; 21];
+            for t in 0..25 {
+                for offset in 0..2 {
+                    let mode = (offset + t) % 2;
+                    let start = Instant::now();
+                    for i in 0..32 {
+                        let w = black_box(data.chunks_exact(N * K * rows).nth(i % count).unwrap());
+                        if mode == 0 {
+                            assert!(matvec_blocks4::<K>(w, black_box(&x), &mut reference));
+                            black_box(&reference);
+                        } else {
+                            assert!(matvec_blocks4_layout::<K, true>(w, black_box(&x), &mut out));
+                            black_box(&out);
+                        }
+                    }
+                    if t >= 4 {
+                        times[mode][t - 4] = start.elapsed().as_nanos() / 32;
+                    }
+                }
+                assert!(out
+                    .iter()
+                    .zip(&reference)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                if t >= 4 {
+                    ratios[t - 4] = times[0][t - 4] as f64 / times[1][t - 4] as f64;
+                }
+            }
+            ratios.sort_unstable_by(f64::total_cmp);
+            let med = times.map(|mut v| {
+                v.sort_unstable();
+                v[10]
+            });
+            std::println!(
+                "q6_aligned N={N} K={K} matrices={count} ns={med:?} speedup={:.4}",
+                ratios[10]
+            );
+        }
+    }
+    run::<8>();
+    run::<2>();
 }
