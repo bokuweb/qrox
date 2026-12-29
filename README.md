@@ -167,6 +167,7 @@ Rust の単独・6列の greedy 生成では、全語彙を採点後、16行ず�
 単独生成で `QROX_DOWN_SUM=1` を指定すると、down の出力を64行ずつ重み付き加算し、8個の Expert の出力バッファ計64 KiB を省く。既定では無効。
 [6系列のルーター比較](profiles/m1-qwen4/rust-router.md) に Blood と Rust の合成試験、Rust の実モデル測定を記載した。
 [Rust ルーターの可逆圧縮](profiles/rust-router-bf16.md) は `QROX_ROUTER_BF16=1` で試せる。さらに `QROX_ROUTER_PAIR=1` で6入力に AVX-512 の8行版を使う。EPYC 9V45 の4スレッド合成試験で、40層分のルーター処理が AVX2 4行版の1.709 ms から1.396 ms に短縮した。
+`QROX_ROUTER_GROUPS=1` で12位置以上のルーター処理を6位置単位で並行実行できる。[EPYC 9V45 での比較](profiles/rust-router-bf16.md#複数の6位置タイルを同時に処理する) ではルーター単体が1.14〜1.22倍、72位置の FFN 層全体が0.99〜1.03倍。既定では無効。
 
 [Rust FFN 1層の比較](profiles/rust-full-ffn.md) は1・6・30位置で計測した。`QROX_REUSE_OUTPUTS=1` で Expert の出力バッファを再利用できる。120位置未満はワーカーごと、120位置以上は[プール内で最大1個](profiles/rust-prefill480.md)を保持する。既定は無効。
 [Q8_0 の入力スケールを SIMD 幅に展開する実験](profiles/m1-qwen4/rust-q8-expanded.md) は `QROX_PACK_Q8=expanded` で選択できる。EPYC 9V74 で既存の256ビット版を上回らず、既定の選択は維持している。

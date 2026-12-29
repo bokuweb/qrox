@@ -91,3 +91,33 @@ Rust の関数を抽出して `-C target-cpu=znver4 -O` で生成したアセン
 ```sh
 RUSTFLAGS="-C target-cpu=native" QROX_PROFILE_ROUTER_PAIR=1 cargo test --release --locked --bin qrox profile_full_ffn -- --ignored --nocapture --test-threads=1
 ```
+
+## 複数の6位置タイルを同時に処理する
+
+`QROX_ROUTER_BF16=1 QROX_ROUTER_GROUPS=1` で試せる。従来は6位置のルーター行を並列処理し、各組の完了を待って次の6位置を開始した。新経路では12位置以上をまとめて選択する場合に、ほかの組も空きスレッドで処理できるようにした。各組の出力先は固定し、内積と上位8件の選択順は維持した。1位置、6位置、6位置ずつ選択を呼ぶ端数処理に変更はない。追加の重みは不要。
+
+[GitHub Actions の測定](https://github.com/bokuweb/qrox/actions/runs/52445665828) は AMD EPYC 9V45、4スレッド、合成重み、ROUTER_PAIR 無効。各組で順番を交互に入れ替えた。時間は各経路の中央値、倍率は組ごとの従来時間÷新経路時間の中央値。
+
+| 位置数 | 従来 µs | 同時処理 µs | ルーター単体の倍率 |
+|---:|---:|---:|---:|
+| 12 | 92.6 | 85.4 | 1.136× |
+| 36 | 239.0 | 209.3 | 1.154× |
+| 72 | 477.2 | 406.8 | 1.178× |
+| 480 | 3239.0 | 2655.2 | 1.223× |
+
+最初の5組を除いた31組で集計し、すべての位置で選択された8件のID、順序、重みのビット一致を毎回確認した。
+
+| gate・up / down | 入力 | 従来 ms | 同時処理 ms | 72位置 FFN 倍率 | 別試験 36×2 → 72×1 |
+|---|---|---:|---:|---:|---:|
+| IQ4_XS / Q5_K | 個別 | 16.883 | 17.378 | 0.988× | 1.302× |
+| IQ4_XS / Q5_K | 共通成分あり | 14.952 | 14.440 | 1.026× | 1.099× |
+| Q6_K / Q6_K | 個別 | 19.347 | 19.288 | 1.019× | 1.381× |
+| Q6_K / Q6_K | 共通成分あり | 13.628 | 13.758 | 1.003× | 1.095× |
+
+FFN 1層では最初の3組を除いた13組を集計し、毎回72×2048要素の有限性とビット一致を確認した。共通成分ありは各入力を個別成分×0.6＋共通成分×0.8とした。右端は同じランナーでルーター同時処理を無効にし、検証幅だけを変えた別の測定。両倍率の積を実モデルの予測には使えない。ルーター同時処理の効果は層全体では小さく、遅くなる条件もあるため既定では無効。実モデルの生成速度、入力処理時間、最大メモリ使用量は未測定。
+
+```sh
+export RUSTFLAGS="-C target-cpu=native"
+cargo test --release --locked --bin qrox profile_verify_ffn72 -- --ignored --nocapture
+QROX_PROFILE_ROUTER_GROUPS=1 cargo test --release --locked --bin qrox profile_verify_ffn72 -- --ignored --nocapture
+```
