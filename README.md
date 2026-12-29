@@ -101,7 +101,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 `QROX_FIRST_COPY=1` はオンラインの書式推定を有効にし、出力冒頭が入力の行頭と一意に一致するとき、最初の値の続きも最大5トークン先読みする。追加のモデルは不要。
 
-6系列すべてで転記候補が11個以上揃う場合、`QROX_SIX12=1 QROX_VERIFY36=1` で[各系列12位置の一括検証](profiles/m1-qwen4/online-example.md#6系列で12位置ずつ検証)を試せる。Expert の処理を72位置でまとめる。M1 Pro では所要時間の改善が安定せず、既定では無効。
+6系列すべてで転記候補が11個以上揃う場合、`QROX_SIX12=1 QROX_VERIFY36=1` で[各系列12位置の一括検証](profiles/m1-qwen4/online-example.md#6系列で12位置ずつ検証)を試せる。Expert の処理を72位置でまとめる。`QROX_GDN_LAZY_RECOVERY=1` で[復元用の射影記録](profiles/m1-qwen4/online-example.md#12位置の遅延復元)を約5.67 MiB削減できる。M1 Pro では所要時間の改善が安定せず、既定では無効。
 6系列の転記予定のうち最短の残りが1〜4候補なら、`QROX_PLAN_TAIL=1` で[転記の末尾と次の1位置をまとめて検証](profiles/m1-qwen4/rust-plan-tail.md)できる。全系列で確定済み出力と転記予定の先頭が一致する場合に限る。既定では無効。
 
 [単独生成の可変幅の先読み](profiles/m1-qwen4/rust-adaptive.md) は `QROX_DRAFT_ADAPTIVE=1` で6〜36位置をまとめて検証する。実重みと短い数字列で検証回数は5回から1回に減ったが、速度向上は安定しなかった。 長い候補を外した後に再び幅を広げるには、キャッシュ再利用と併せて `QROX_DRAFT_RETRY=1` を指定する。 [周期的な変更](profiles/m1-qwen4/rust-adaptive.md#周期的な変更の後で先読みをまとめる) では、書式と直近2回の確定列が一致した範囲をまとめて検証する。
