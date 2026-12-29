@@ -155,6 +155,7 @@ struct Execution {
     six12: bool,
     six12_resume: bool,
     six12_prompt: bool,
+    six12_retry: bool,
     verify72: bool,
     verify_probe: Option<bool>,
     plan_tail: bool,
@@ -494,6 +495,7 @@ pub fn run(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let verify72 = flags("QROX_VERIFY72", "0")?;
+    let six12_retry = flags("QROX_SIX12_RETRY", "0")?;
     let six12_prompt = flags("QROX_SIX12_PROMPT", "0")?;
     let six12_resume = flags("QROX_SIX12_RESUME", "0")?;
     let six12 = flags("QROX_SIX12", "0")?;
@@ -1271,6 +1273,7 @@ pub fn run(
             } else {
                 verify_probe[round % verify_probe.len()]
             },
+            six12_retry: six && six12_retry[round % six12_retry.len()],
             six12_prompt: six && six12_prompt[round % six12_prompt.len()],
             six12_resume: six && six12_resume[round % six12_resume.len()],
             six12: six && six12[round % six12.len()],
@@ -3611,6 +3614,57 @@ fn extend_six(plan: &[u64], generated: &[u64], first: [u64; 5]) -> Option<[u64; 
     next.starts_with(&first).then_some(*next)
 }
 
+// A second rejection in the same batch signals correlated edits. Once
+// lanes drift apart, even simultaneous edits can look like isolated ones.
+#[derive(Default)]
+struct RetryGate {
+    correlated: bool,
+}
+
+impl RetryGate {
+    fn allow(&mut self, keep: &[usize]) -> bool {
+        let rejected = keep.iter().filter(|&&k| k < 12).count();
+        self.correlated |= rejected > 1;
+        !self.correlated && rejected == 1
+    }
+}
+
+// Wait one target step after a correction to identify a single edit.
+// Retry once at width six. All six continuations must come from their own
+// unique prompt anchors. A failed retry cannot arm another width-six retry.
+fn edit_retry(prompts: &[Vec<u64>], rows: &[Vec<u64>], keep: &[usize]) -> Option<Vec<[u64; 5]>> {
+    if keep.len() != 6 || keep.iter().filter(|&&n| n == 12).count() != 5 {
+        return None;
+    }
+    (0..6)
+        .map(|i| {
+            let generated = &rows[i][prompts[i].len()..];
+            let tail = if keep[i] == 12 {
+                fields::prompt_tail(&prompts[i], generated)?
+            } else {
+                let (&confirmed, before) = generated.split_last()?;
+                let (&correction, prefix) = before.split_last()?;
+                let source = fields::prompt_tail(&prompts[i], prefix)?;
+                if *source.first()? == correction {
+                    return None;
+                }
+                // Insert, replace, or delete one source token. Require
+                // unambiguous alignment even when the source repeats.
+                let mut offsets = (0..=2).filter(|&k| {
+                    source.get(k) == Some(&confirmed)
+                        && (k != 2 || source.get(1) == Some(&correction))
+                });
+                let offset = offsets.next()?;
+                if offsets.next().is_some() {
+                    return None;
+                }
+                &source[offset + 1..]
+            };
+            tail.first_chunk().copied()
+        })
+        .collect()
+}
+
 fn extend_lane(
     plan: Option<&[u64]>,
     input: &[u64],
@@ -3643,6 +3697,172 @@ fn six_extension_prompt() {
     assert_eq!(check(&[&input[..], h].concat(), h, g), None);
     assert_eq!(extend_lane(Some(&[]), &input, h, g, true, true), None);
     assert_eq!(extend_lane(None, &input, h, g, true, false), None);
+}
+
+#[test]
+fn six_extension_edit_replay() {
+    let replay = |inputs: &[Vec<u64>], outputs: &[Vec<u64>], enabled: bool| {
+        let mut rows = inputs.to_vec();
+        for (row, out) in rows.iter_mut().zip(outputs) {
+            row.push(out[0]);
+        }
+        let mut stats = [0; 4]; // passes, scored positions, retries, retry hits
+        let mut recovery = [CopyRecovery::Ready; 6];
+        let mut cooldown = 0usize;
+        let mut gate = RetryGate::default();
+        let mut pending: Option<[usize; 6]> = None;
+        loop {
+            let n: [usize; 6] = std::array::from_fn(|i| rows[i].len() - inputs[i].len());
+            let left: [usize; 6] = std::array::from_fn(|i| outputs[i].len() - n[i]);
+            let remaining = *left.iter().min().unwrap();
+            if remaining < 6 {
+                stats[0] += remaining;
+                for i in 0..6 {
+                    stats[0] += left[i] - remaining;
+                    stats[1] += left[i];
+                    rows[i].extend_from_slice(&outputs[i][n[i]..]);
+                    assert_eq!(&rows[i][inputs[i].len()..], outputs[i]);
+                }
+                return stats;
+            }
+            stats[0] += 1;
+            let mut guesses = rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    if cooldown == 0 {
+                        draft(row)
+                    } else {
+                        recovery[i].candidate(row, false, || draft(row))
+                    }
+                })
+                .collect::<Option<Vec<_>>>();
+            let mut retry = false;
+            if cooldown == 8 && guesses.is_none() {
+                if let Some(k) = pending.take() {
+                    guesses = edit_retry(inputs, &rows, &k);
+                    retry = guesses.is_some();
+                }
+            }
+            let Some(guesses) = guesses else {
+                stats[1] += 6;
+                cooldown = cooldown.saturating_sub(1);
+                for i in 0..6 {
+                    rows[i].push(outputs[i][n[i]]);
+                }
+                continue;
+            };
+            let wide = if remaining >= 12 && cooldown == 0 {
+                (0..6)
+                    .map(|i| {
+                        extend_lane(
+                            None,
+                            &inputs[i],
+                            &rows[i][inputs[i].len()..],
+                            guesses[i],
+                            false,
+                            true,
+                        )
+                    })
+                    .collect::<Option<Vec<_>>>()
+            } else {
+                None
+            };
+            let width = if wide.is_some() { 12 } else { 6 };
+            stats[1] += 6 * width;
+            stats[2] += usize::from(retry);
+            cooldown = 0;
+            recovery.fill(CopyRecovery::Ready);
+            let mut keep = [0; 6];
+            for i in 0..6 {
+                if let Some(extra) = &wide {
+                    rows[i].extend(extra[i]);
+                } else {
+                    rows[i].extend(guesses[i]);
+                }
+                let (k, hits) = commit_slice(&mut rows[i], &outputs[i][n[i]..n[i] + width], width);
+                keep[i] = k;
+                if retry {
+                    stats[3] += hits;
+                }
+                if k < width {
+                    cooldown = 9;
+                    recovery[i] = CopyRecovery::Rejected(CopySource::rejected(&rows[i]));
+                }
+            }
+            pending = (enabled && width == 12 && gate.allow(&keep)).then_some(keep);
+        }
+    };
+    let inputs: Vec<Vec<u64>> = (0..6)
+        .map(|i| (0..956).map(|j| i * 1000 + j).collect())
+        .collect();
+    let clean: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| p[10 + i..916 + i].to_vec())
+        .collect();
+    let mut rows = inputs.clone();
+    for (row, out) in rows.iter_mut().zip(&clean) {
+        row.extend_from_slice(&out[..14]);
+    }
+    rows[0][968] = 9999;
+    let one = [11, 12, 12, 12, 12, 12];
+    assert_eq!(
+        edit_retry(&inputs, &rows, &one).unwrap()[0],
+        [24, 25, 26, 27, 28]
+    );
+    assert!(edit_retry(&inputs, &rows, &[11, 11, 12, 12, 12, 12]).is_none());
+    let mut ambiguous = inputs.clone();
+    ambiguous[0][22] = 23;
+    assert!(edit_retry(&ambiguous, &rows, &one).is_none());
+    ambiguous[0][22] = 22;
+    ambiguous[0].copy_within(10..22, 100);
+    assert!(edit_retry(&ambiguous, &rows, &one).is_none());
+    for edit in ["clean", "sub", "insert", "delete", "two", "burst"] {
+        let mut totals = [[0usize; 4]; 2];
+        for shift in 0..if edit == "clean" { 1 } else { 12 } {
+            let mut saved = clean.clone();
+            for j in (127 + shift..900).step_by(97) {
+                let lane = j % 6;
+                let row = &mut saved[lane];
+                match edit {
+                    "sub" => row[j] = 9999,
+                    "insert" => {
+                        row.insert(j, 9999);
+                        row.pop();
+                    }
+                    "delete" => {
+                        row.remove(j);
+                        row.push(9999);
+                    }
+                    "two" => {
+                        row[j] = 9999;
+                        saved[(lane + 1) % 6][j] = 9998;
+                    }
+                    "burst" => row[j..j + 5].fill(9999),
+                    _ => {}
+                }
+            }
+            let a = replay(&inputs, &saved, false);
+            let b = replay(&inputs, &saved, true);
+            for (total, run) in totals.iter_mut().zip([a, b]) {
+                for (sum, sample) in total.iter_mut().zip(run) {
+                    *sum += sample;
+                }
+            }
+        }
+        let [a, b] = totals;
+        println!("six retry {edit}: {a:?} -> {b:?}");
+        match edit {
+            "clean" | "burst" | "two" => assert_eq!(a, b),
+            "sub" | "insert" | "delete" => {
+                assert!(b[0] < a[0]);
+                assert!(b[2] > 0);
+                assert_eq!(b[3], b[2] * 30);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[test]
@@ -5170,6 +5390,10 @@ impl Model {
             && !execution.template_only
             && !execution.learned;
         let mut recovery = [CopyRecovery::Ready; N];
+        let retry_enabled = resync && execution.six12_prompt && execution.six12_retry;
+        let mut retry_gate = RetryGate::default();
+        let mut retry: Option<(usize, [usize; N])> = None;
+        let mut retry_batches = 0;
         let mut cooldown = 0;
         let mut learned_resume = 0;
         let mut pause = LearnedPause::default();
@@ -5301,6 +5525,8 @@ impl Model {
             // committed tokens. Keep using full batches until one row ends.
             let mut clock = (guard && pos >= prompt).then(Instant::now);
             let mut proposal_time = None;
+            // Discard a pending retry if rate control defers verification.
+            let due_retry = retry.take_if(|(due, _)| *due <= pos);
             let mut suffix_batch = false;
             let mut learned_batch = false;
             let mut margins = [0.; 5];
@@ -5421,6 +5647,14 @@ impl Model {
                         suffix_batches += usize::from(suffix_batch);
                         first_batch &= predictions.is_some();
                         first_batches += usize::from(first_batch);
+                    }
+                    if predictions.is_none() && remaining >= 6 && pos < cooldown {
+                        if let Some((due, k)) = due_retry {
+                            if due == pos {
+                                predictions = edit_retry(ids, &seq, &k);
+                            }
+                        }
+                        retry_batches += usize::from(predictions.is_some());
                     }
                     if predictions.is_none() && pos >= learned_resume {
                         if let (Some(state), Some(weights)) =
@@ -5698,6 +5932,8 @@ impl Model {
                     if remaining == 0 {
                         break;
                     }
+                    // A single lane advanced, so the six confirmations are incomplete.
+                    retry = None;
                     caught += 1;
                     pos += 1;
                     offsets = std::array::from_fn(|i| seq[i].len() - 1 - pos);
@@ -6149,6 +6385,17 @@ impl Model {
                 }
                 let advance = *keep.iter().min().unwrap();
                 pos = pos - width + advance;
+                if retry_enabled
+                    && width == 12
+                    && retry_gate.allow(&keep)
+                    && examples.iter().chain(&plans).all(Option::is_none)
+                    && seq
+                        .iter()
+                        .zip(ids)
+                        .all(|(row, input)| row.len() + 7 <= input.len() + count)
+                {
+                    retry = Some((pos + 1, keep));
+                }
                 let (delay, hold) = suffix_pause(suffix_batch, advance);
                 if hold > 0 {
                     next_short = pos + hold;
@@ -6258,6 +6505,9 @@ impl Model {
             if execution.predict_wrapper {
                 println!("wrapper_batches={wrapper_batches}");
             }
+        }
+        if retry_enabled {
+            println!("six12_retry_batches={retry_batches}");
         }
         if let Some(d) = draft {
             d.report();

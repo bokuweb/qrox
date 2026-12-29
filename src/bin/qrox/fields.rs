@@ -122,13 +122,17 @@ pub(super) fn prompt_extension(
     generated: &[u64],
     first: [u64; 5],
 ) -> Option<[u64; 11]> {
+    let next = prompt_tail(input, generated)?.first_chunk::<11>()?;
+    next.starts_with(&first).then_some(*next)
+}
+
+pub(super) fn prompt_tail<'a>(input: &'a [u64], generated: &[u64]) -> Option<&'a [u64]> {
     let key = generated.last_chunk::<12>()?;
     let end = anchor(input, key);
     if end == 0 {
         return None;
     }
-    let next = input.get(end..)?.first_chunk::<11>()?;
-    next.starts_with(&first).then_some(*next)
+    input.get(end..)
 }
 
 #[cfg(any(test, not(qrox_blood)))]
