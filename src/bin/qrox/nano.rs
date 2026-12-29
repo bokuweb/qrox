@@ -58,7 +58,8 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
     if mmap {
         cmd.args(["--load-mode", "mmap", "--no-warmup", "--cache-ram", "0"]);
     }
-    if mmap || enabled("QROX_NANO_HEAD") || enabled("QROX_NANO_MXFP4") {
+    if mmap || enabled("QROX_NANO_DENSE") || enabled("QROX_NANO_HEAD") || enabled("QROX_NANO_MXFP4")
+    {
         cmd.arg("--no-repack");
     }
     if let Some(path) = std::env::var_os("QROX_NANO_MTP") {

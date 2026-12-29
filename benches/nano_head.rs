@@ -60,8 +60,10 @@ fn compare<const N: usize>(w: &[Block]) {
                 if N == 1 {
                     assert!(q8::matvec(w, &x, &mut y))
                 } else {
-                    // SAFETY: full vocabulary and N contiguous inputs and outputs.
-                    unsafe { q8::qrox_nano_head(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows, N) }
+                    // SAFETY: full matrix and N contiguous inputs and outputs.
+                    unsafe {
+                        q8::qrox_nano_project(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows, N, rows)
+                    }
                 }
                 black_box(&y);
             }
@@ -93,12 +95,18 @@ fn compare<const N: usize>(w: &[Block]) {
 }
 fn main() -> std::io::Result<()> {
     let mut file = File::open(std::env::args().nth(1).expect("pinned MXFP4 GGUF"))?;
-    file.seek(SeekFrom::Start(19266336))?;
-    let mut buf = vec![0; 262144 * K * 34];
+    // blk.1.attn_k.weight or output.weight from the pinned GGUF.
+    let (offset, rows) = if std::env::args().nth(2).as_deref() == Some("attn_k") {
+        (1881574560, 9216)
+    } else {
+        (19266336, 262144)
+    };
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0; rows * K * 34];
     file.read_exact(&mut buf)?;
     const { assert!(std::mem::align_of::<Block>() == 1 && std::mem::size_of::<Block>() == 34) };
     // SAFETY: Block is repr(C), size 34 and byte-aligned. All bit patterns are valid.
-    let w = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<Block>(), 262144 * K) };
+    let w = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<Block>(), rows * K) };
     unsafe { ggml_cpu_init() }
     compare::<1>(w);
     compare::<2>(w);
