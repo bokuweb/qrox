@@ -1686,10 +1686,49 @@ impl Layer {
         assert!(matvec6(&m.blocks, x, y));
     }
 
+    // The recovery journal always stores six columns. Complete only the
+    // live prefix and leave the unused suffix zeroed for the causal scan.
+    fn project_live(&self, input: bool, x: &[qrox::q8::Block], y: &mut [[f32; 6]], live: usize) {
+        #[cfg(feature = "runtime")]
+        if live < 6 {
+            let w = if input {
+                &self.qkvz.blocks
+            } else {
+                &self.out.blocks
+            };
+            if !w.is_empty() {
+                fn project<const N: usize>(
+                    w: &[qrox::q8::Block],
+                    x: &[qrox::q8::Block],
+                    y: &mut [[f32; 6]],
+                ) {
+                    let mut rows = vec![[0.; N]; y.len()];
+                    assert!(crate::parallel::matvec_tail(
+                        w,
+                        &x[..x.len() / 6 * N],
+                        &mut rows
+                    ));
+                    for (dst, row) in y.iter_mut().zip(rows) {
+                        dst[..N].copy_from_slice(&row);
+                    }
+                }
+                return match live {
+                    2 => project::<2>(w, x, y),
+                    3 => project::<3>(w, x, y),
+                    4 => project::<4>(w, x, y),
+                    5 => project::<5>(w, x, y),
+                    _ => unreachable!(),
+                };
+            }
+        }
+        debug_assert!((2..=6).contains(&live));
+        self.projection6(input, x, y)
+    }
+
     // One cache means six successive positions in the same sequence.
     pub fn batch6(&self, caches: &mut [Cache], xs: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
         assert!(matches!(caches.len(), 1 | 6));
-        self.mapped6(caches, xs, None)
+        self.mapped6(caches, xs, None, 6)
     }
 
     // Ragged prefill shares projections across sequences but must advance
@@ -1699,7 +1738,9 @@ impl Layer {
         caches: &mut [Cache],
         xs: &[[f32; 2048]; 6],
         slots: Option<&[usize]>,
+        live: usize,
     ) -> [[f32; 2048]; 6] {
+        assert!(live == 6 || ((2..6).contains(&live) && slots.is_none() && caches.len() == 1));
         #[cfg(feature = "runtime")]
         if slots.is_some() {
             assert!(caches.iter().all(|c| !c.recording));
@@ -1716,10 +1757,13 @@ impl Layer {
         let mut qkvzs = vec![[0.; 6]; 12288];
         let project_inputs = |ba: &mut [[f32; 6]; 64], qkv: &mut [[f32; 6]]| {
             assert!(matvec6(&self.ba.blocks, &blocks, ba));
-            self.projection6(true, &blocks, qkv);
+            self.project_live(true, &blocks, qkv, live);
         };
         #[cfg(feature = "runtime")]
-        if let Some(mut memo) = caches[0]
+        // A partial projection must never populate a whole-tile memo.
+        if live < 6 {
+            project_inputs(&mut bas, &mut qkvzs);
+        } else if let Some(mut memo) = caches[0]
             .history
             .memo
             .as_ref()
@@ -1763,7 +1807,7 @@ impl Layer {
                 qkvzs.truncate(8192);
                 caches[0].projected.push((bas, qkvzs));
             }
-            return self.output6(packed.as_flattened());
+            return self.output6(packed.as_flattened(), live);
         }
         let project = |(i, cache): (usize, &mut Cache)| {
             #[cfg(feature = "runtime")]
@@ -1852,12 +1896,12 @@ impl Layer {
             }
         }
 
-        self.output6(packed.as_flattened())
+        self.output6(packed.as_flattened(), live)
     }
 
-    fn output6(&self, packed: &[qrox::q8::Block]) -> [[f32; 2048]; 6] {
+    fn output6(&self, packed: &[qrox::q8::Block], live: usize) -> [[f32; 2048]; 6] {
         let mut out = [[0.; 6]; 2048];
-        self.projection6(false, packed, &mut out);
+        self.project_live(false, packed, &mut out, live);
         std::array::from_fn(|i| std::array::from_fn(|j| out[j][i]))
     }
 }
@@ -4043,5 +4087,78 @@ fn profile_mapped_tail() {
     for id in [0, 9] {
         eprintln!("GDN layer {id}");
         check_mapped_tail(&Layer::load(&idx, &mut r, id).unwrap(), 33);
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "paired full GDN verification and checkpoint restoration"]
+fn profile_live_gdn() {
+    let model = if let Some(path) = std::env::var_os("QROX_FIRST_SHARD") {
+        let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        Layer::load(&idx, &mut r, 0).unwrap()
+    } else {
+        synthetic_projection_layer(853)
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(16 << 20)
+        .build()
+        .unwrap();
+    pool.install(|| profile_prefixes(&model));
+}
+#[cfg(all(test, feature = "runtime"))]
+fn profile_prefixes(model: &Layer) {
+    for direct in [false, true] {
+        for live in 2..=5 {
+            let mut caches: [[[Cache; 1]; 1]; 2] = Default::default();
+            let mut saved = [Vec::new(), Vec::new()];
+            let mut times: [Vec<u128>; 2] = Default::default();
+            for round in 0..26 {
+                let x = std::array::from_fn(|i| sample(round * 6 + i));
+                let mut outputs = [[[0.; 2048]; 6]; 2];
+                for step in 0..2 {
+                    let m = (round + step) % 2;
+                    checkpoint(&mut caches[m], &mut saved[m], direct);
+                    let c = &mut caches[m][0];
+                    c[0].temporal = true;
+                    c[0].recording = true;
+                    let now = Instant::now();
+                    outputs[m] = model.mapped6(c, &x, None, if m == 0 { 6 } else { live });
+                    if round >= 5 {
+                        times[m].push(now.elapsed().as_micros());
+                    }
+                    model.commit(&mut c[0], &mut saved[m][0][0], 1 + round % live);
+                }
+                let equal = |a: &[f32], b: &[f32]| {
+                    a.len() == b.len()
+                        && a.iter()
+                            .zip(b)
+                            .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits())
+                };
+                assert!(
+                    equal(
+                        outputs[0][..live].as_flattened(),
+                        outputs[1][..live].as_flattened()
+                    ),
+                    "output {live} {round}"
+                );
+                let [a, b] = caches.each_ref().map(|c| &c[0][0]);
+                assert!(equal(&a.state.0, &b.state.0), "state {live} {round}");
+                assert!(
+                    equal(a.history.past.as_flattened(), b.history.past.as_flattened()),
+                    "history {live} {round}"
+                );
+            }
+            let [full, short] = times.map(|mut t| {
+                t.sort_unstable();
+                t[t.len() / 2]
+            });
+            eprintln!(
+                "live_gdn direct={direct} width={live} full_us={full} short_us={short} ratio={:.3}",
+                full as f64 / short as f64
+            );
+        }
     }
 }

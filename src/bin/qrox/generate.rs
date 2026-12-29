@@ -185,6 +185,7 @@ struct Execution {
     trim_draft: bool,
     trim_head: bool,
     verify_live: usize,
+    live_gdn: bool,
     bridge: bool,
     pack_fc: bool,
     draft_history: usize,
@@ -727,6 +728,7 @@ pub fn run(
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
     let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
+    let live_gdn = flags("QROX_LIVE_GDN", "0")?;
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
     let margin_guard = flags("QROX_DRAFT_MARGIN", "0")?;
@@ -1278,6 +1280,7 @@ pub fn run(
             trim_head: trim_head[round % trim_head.len()],
             trim_draft: trim_draft[round % trim_draft.len()],
             verify_live: 6,
+            live_gdn: live_gdn[round % live_gdn.len()],
             margin_guard: margin_guard[round % margin_guard.len()]
                 || adaptive_pause[round % adaptive_pause.len()],
             adaptive_pause: adaptive_pause[round % adaptive_pause.len()],
@@ -3978,11 +3981,17 @@ impl Model {
             Schedule::Tail {
                 parallel_mix: execution.parallel_mix,
                 finished: std::array::from_fn(|i| i >= execution.verify_live),
+                projection_width: if execution.live_gdn {
+                    execution.verify_live
+                } else {
+                    6
+                },
             }
         } else if execution.grouped && N == 6 && execution.finished.contains(&true) {
             Schedule::Tail {
                 parallel_mix: execution.parallel_mix,
                 finished: execution.finished,
+                projection_width: 6,
             }
         } else if execution.grouped {
             Schedule::Grouped {

@@ -23,6 +23,7 @@ enum Schedule {
     Tail {
         parallel_mix: bool,
         finished: [bool; 6],
+        projection_width: usize,
     },
     #[cfg(feature = "runtime")]
     Grouped {
@@ -590,6 +591,15 @@ pub trait Attention: Sized {
                 .map_or([0.; 2048], |&slot| self.step(&mut caches[slot], &x[i]))
         })
     }
+    #[cfg(feature = "runtime")]
+    fn verify_prefix(
+        &self,
+        c: &mut [Self::Cache],
+        x: &[[f32; 2048]; 6],
+        _live: usize,
+    ) -> [[f32; 2048]; 6] {
+        self.step6(c, x)
+    }
     /// One cache advances six positions. Six caches advance one position each.
     fn step6(&self, caches: &mut [Self::Cache], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6];
 }
@@ -608,13 +618,22 @@ impl Attention for gdn::Layer {
         self.batch6(c, x)
     }
     #[cfg(feature = "runtime")]
+    fn verify_prefix(
+        &self,
+        c: &mut [Self::Cache],
+        x: &[[f32; 2048]; 6],
+        live: usize,
+    ) -> [[f32; 2048]; 6] {
+        self.mapped6(c, x, None, live)
+    }
+    #[cfg(feature = "runtime")]
     fn step_slots(
         &self,
         caches: &mut [Self::Cache],
         slots: &[usize],
         x: &[[f32; 2048]; 6],
     ) -> [[f32; 2048]; 6] {
-        self.mapped6(caches, x, Some(slots))
+        self.mapped6(caches, x, Some(slots), 6)
     }
 }
 pub struct Linear<A: Attention> {
@@ -726,9 +745,19 @@ impl<A: Attention> Linear<A> {
             f(&a);
         }
         let after_mix = Instant::now();
-        let y = self
-            .attn
-            .step6(caches, &std::array::from_fn(|i| a[i].input));
+        let inputs = std::array::from_fn(|i| a[i].input);
+        #[cfg(feature = "runtime")]
+        let y = match _schedule {
+            Schedule::Tail {
+                projection_width: live,
+                ..
+            } if (2..6).contains(&live) && caches.len() == 1 => {
+                self.attn.verify_prefix(caches, &inputs, live)
+            }
+            _ => self.attn.step6(caches, &inputs),
+        };
+        #[cfg(not(feature = "runtime"))]
+        let y = self.attn.step6(caches, &inputs);
         for i in 0..6 {
             a[i].combine(res[i].borrow_mut(), &y[i]);
         }

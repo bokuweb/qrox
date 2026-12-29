@@ -2,6 +2,10 @@ name: Rust six-column Q8 VNNI
 on:
   workflow_dispatch:
     inputs:
+      live_gdn:
+        type: boolean
+        default: false
+        description: Profile GDN projections for trimmed speculative verification
       probe6:
         type: boolean
         default: false
@@ -43,6 +47,11 @@ jobs:
           persist-credentials: false
       - run: |
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.live_gdn }}" == true ]]; then
+            export RUSTFLAGS="-C target-cpu=native"
+            cargo test --release --locked --bin qrox profile_live_gdn -- --ignored --nocapture
+            exit 0
+          fi
           if [[ "${{ inputs.probe }}" == true || "${{ inputs.probe6 }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native" QROX_PROFILE_PROBE=1 QROX_PROFILE_COMPACT=1
             cargo test --release --locked --bin qrox -- probe_ commit72 tiled_greedy panel_head_matches_raw
