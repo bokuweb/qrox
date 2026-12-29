@@ -950,7 +950,7 @@ fn profile_routed() {
             ("shared", 0, 0, 10),
         ] {
             let sync = Barrier::new(threads + 1);
-            let mut runs = [Vec::new(), Vec::new(), Vec::new()];
+            let mut runs = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
             thread::scope(|scope| {
                 for tid in 0..threads {
                     let (sync, x, w, raw) = (&sync, &x, &weights, &raw);
@@ -959,11 +959,20 @@ fn profile_routed() {
                         let n = rows / 16 * (tid + 1) / threads * 16 - first;
                         let mut out = vec![0f32; 8 * n];
                         let xs = core::array::from_fn::<_, 8, _>(|i| x[k * i..].as_ptr());
+                        // Isolate projection time. Quantization and preparation are excluded.
+                        let mut storage = vec![0u8; 8 * k * 42];
+                        let base = storage.as_mut_ptr();
+                        let prepared = core::array::from_fn::<_, 8, _>(|i| unsafe {
+                            let p = base.add(i * k * 42).cast::<Block>();
+                            core::ptr::copy_nonoverlapping(xs[i], p, k);
+                            assert!(packed::qrox_nano_prepare(p, k));
+                            p.cast_const()
+                        });
                         let mut packed_out = vec![0f32; 8 * n];
                         let base = packed_out.as_mut_ptr();
                         let ys = core::array::from_fn::<_, 8, _>(|i| unsafe { base.add(n * i) });
-                        for round in 0..14 {
-                            for mode in [round % 3, (round + 1) % 3, (round + 2) % 3] {
+                        for round in 0..25 {
+                            for mode in (0..4).map(|i| (round + i) % 4) {
                                 sync.wait();
                                 for i in 0..singles + pairs + shared {
                                     let p = w[bytes * i + first * k * 17..].as_ptr();
@@ -1002,7 +1011,16 @@ fn profile_routed() {
                                     let step = if mode == 0 { 1 } else { cols.min(4) };
                                     for c in (0..cols).step_by(step) {
                                         unsafe {
-                                            if step == 1 {
+                                            if mode == 3 {
+                                                packed::qrox_nano_prepared(
+                                                    p,
+                                                    prepared[c..].as_ptr(),
+                                                    ys[c..].as_ptr(),
+                                                    n,
+                                                    k,
+                                                    step,
+                                                );
+                                            } else if step == 1 {
                                                 packed::qrox_nano_packed_mv(p, xs[c], ys[c], n, k);
                                             } else {
                                                 packed::qrox_nano_packed_batch(
@@ -1023,22 +1041,22 @@ fn profile_routed() {
                         }
                     });
                 }
-                for round in 0..14 {
-                    for mode in [round % 3, (round + 1) % 3, (round + 2) % 3] {
+                for round in 0..25 {
+                    for mode in (0..4).map(|i| (round + i) % 4) {
                         let start = Instant::now();
                         sync.wait();
                         sync.wait();
-                        if round >= 3 {
+                        if round >= 4 {
                             runs[mode].push(start.elapsed().as_secs_f64() * 1e3);
                         }
                     }
                 }
             });
-            let [mv, batch, raw] = runs.map(|mut v| {
+            let [mv, batch, raw, ready] = runs.map(|mut v| {
                 v.sort_by(f64::total_cmp);
-                v[5]
+                v[10]
             });
-            println!("routed K={k} workers={threads} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms vs_mv={:.3} vs_raw={:.3}",mv/batch,raw/batch);
+            println!("routed K={k} workers={threads} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms batch/ready={:.3} raw/ready={:.3}",batch/ready,raw/ready);
         }
     }
 }

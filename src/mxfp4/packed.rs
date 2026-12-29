@@ -75,7 +75,7 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
         return;
     }
     unsafe {
-        dot_many(w, [x.as_ptr()], [out.as_mut_ptr()]);
+        dot_many::<1, false>(w, [x.as_ptr()], [out.as_mut_ptr()]);
     }
 }
 
@@ -87,7 +87,11 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
     target_feature = "avx512bw"
 ))]
 #[inline(always)]
-unsafe fn dot_many<const N: usize>(w: &[u8], x: [*const super::Block; N], out: [*mut f32; N]) {
+unsafe fn dot_many<const N: usize, const READY: bool>(
+    w: &[u8],
+    x: [*const super::Block; N],
+    out: [*mut f32; N],
+) {
     use super::{Activation, LUT};
     use core::arch::x86_64::*;
     // SAFETY: each group has four complete 64-byte vectors plus 16 scales.
@@ -124,13 +128,25 @@ unsafe fn dot_many<const N: usize>(w: &[u8], x: [*const super::Block; N], out: [
                 tiny,
             );
             for col in 0..N {
-                let a = &*x[col].add(k);
-                let ax = _mm256_loadu_si256(a.values.as_ptr().cast());
-                let c = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(12), ax);
-                let corr = _mm512_reduce_add_epi32(_mm512_zextsi256_si512(c));
+                let Meta { corr, scale } = if READY {
+                    x[col]
+                        .add(w.len() / 272)
+                        .cast::<Meta>()
+                        .add(k)
+                        .read_unaligned()
+                } else {
+                    let a = &*x[col].add(k);
+                    let ax = _mm256_loadu_si256(a.values.as_ptr().cast());
+                    let c = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(12), ax);
+                    let corr = _mm512_reduce_add_epi32(_mm512_zextsi256_si512(c));
+                    Meta {
+                        corr,
+                        scale: a.factor(),
+                    }
+                };
                 let dots =
                     _mm512_sub_epi32(_mm512_add_epi32(lo[col], hi[col]), _mm512_set1_epi32(corr));
-                let scale = _mm512_mul_ps(_mm512_castsi512_ps(bits), _mm512_set1_ps(a.factor()));
+                let scale = _mm512_mul_ps(_mm512_castsi512_ps(bits), _mm512_set1_ps(scale));
                 sum[col] = _mm512_add_ps(sum[col], _mm512_mul_ps(scale, _mm512_cvtepi32_ps(dots)));
             }
         }
@@ -304,7 +320,64 @@ pub unsafe extern "C" fn qrox_nano_packed_batch(
     k: usize,
     cols: usize,
 ) -> bool {
-    if !matches!((k, n), (24, 1..=4096) | (128, 1..=768)) || n % 16 != 0 || !(2..=4).contains(&cols)
+    dispatch::<false>(w, xs, ys, n, k, cols)
+}
+
+#[repr(C)]
+struct Meta {
+    corr: i32,
+    scale: f32,
+}
+
+/// # Safety
+/// x starts a 42*k byte row with k initialized Q8_0 blocks and an
+/// exclusive 8*k byte scratch tail. Finish before sharing with workers.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_prepare(x: *mut super::Block, k: usize) -> bool {
+    use super::Activation;
+    if !matches!(k, 24 | 128) {
+        return false;
+    }
+    let tail = x.add(k).cast::<Meta>();
+    for i in 0..k {
+        let a = &*x.add(i);
+        let corr = a.values.iter().map(|&v| i32::from(v)).sum::<i32>() * 12;
+        tail.add(i).write_unaligned(Meta {
+            corr,
+            scale: a.factor(),
+        });
+    }
+    true
+}
+
+/// # Safety
+/// As for qrox_nano_packed_batch with 1..=4 columns. Every input row
+/// must include the unchanged tail initialized by qrox_nano_prepare.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_prepared(
+    w: *const u8,
+    xs: *const *const super::Block,
+    ys: *const *mut f32,
+    n: usize,
+    k: usize,
+    cols: usize,
+) -> bool {
+    dispatch::<true>(w, xs, ys, n, k, cols)
+}
+
+#[inline(always)]
+unsafe fn dispatch<const READY: bool>(
+    w: *const u8,
+    xs: *const *const super::Block,
+    ys: *const *mut f32,
+    n: usize,
+    k: usize,
+    cols: usize,
+) -> bool {
+    if !matches!((k, n), (24, 1..=4096) | (128, 1..=768))
+        || n % 16 != 0
+        || !(1..=4).contains(&cols)
+        || (!READY && cols == 1)
     {
         return false;
     }
@@ -316,7 +389,7 @@ pub unsafe extern "C" fn qrox_nano_packed_batch(
         target_feature = "avx512bw"
     ))]
     {
-        unsafe fn batch<const N: usize>(
+        unsafe fn batch<const N: usize, const READY: bool>(
             w: *const u8,
             xs: *const *const super::Block,
             ys: *const *mut f32,
@@ -329,13 +402,14 @@ pub unsafe extern "C" fn qrox_nano_packed_batch(
                 .chunks_exact(272 * k)
                 .enumerate()
             {
-                dot_many(tile, x, y.map(|p| p.add(16 * i)));
+                dot_many::<N, READY>(tile, x, y.map(|p| p.add(16 * i)));
             }
         }
         match cols {
-            2 => batch::<2>(w, xs, ys, n, k),
-            3 => batch::<3>(w, xs, ys, n, k),
-            _ => batch::<4>(w, xs, ys, n, k),
+            1 => batch::<1, READY>(w, xs, ys, n, k),
+            2 => batch::<2, READY>(w, xs, ys, n, k),
+            3 => batch::<3, READY>(w, xs, ys, n, k),
+            _ => batch::<4, READY>(w, xs, ys, n, k),
         }
     }
     #[cfg(not(all(
@@ -371,6 +445,17 @@ fn batch_columns() {
             values: core::array::from_fn(|j| (i * 17 + j * 41 + i / 128) as i8),
         });
         let xs = core::array::from_fn::<_, 4, _>(|i| x[128 * i..].as_ptr());
+        let mut rows = [[0xabu8; 42 * 128 + 1]; 4];
+        let mut inputs = xs;
+        for (i, row) in rows.iter_mut().enumerate() {
+            unsafe {
+                let p = row.as_mut_ptr().cast::<super::Block>();
+                core::ptr::copy_nonoverlapping(xs[i], p, k);
+                assert!(!qrox_nano_prepare(p, k - 1));
+                assert!(qrox_nano_prepare(p, k));
+                inputs[i] = p;
+            }
+        }
         for cols in 0..=5 {
             let mut got = [[999.; 50]; 4];
             let mut want = got;
@@ -393,10 +478,32 @@ fn batch_columns() {
                     }
                 }
             }
+            if cols == 1 {
+                unsafe {
+                    assert!(qrox_nano_packed_mv(
+                        w.as_ptr(),
+                        xs[0],
+                        want[0][1..].as_mut_ptr(),
+                        48,
+                        k
+                    ));
+                }
+            } else {
+                assert_eq!(got, want);
+            }
+            got = [[999.; 50]; 4];
+            let ys = got.each_mut().map(|v| v[1..].as_mut_ptr());
+            unsafe {
+                assert_eq!(
+                    qrox_nano_prepared(w.as_ptr(), inputs.as_ptr(), ys.as_ptr(), 48, k, cols),
+                    (1..=4).contains(&cols)
+                );
+            }
             assert_eq!(
                 got.map(|a| a.map(f32::to_bits)),
                 want.map(|a| a.map(f32::to_bits))
             );
         }
+        assert!(rows.iter().all(|r| r[42 * k] == 0xab));
     }
 }
