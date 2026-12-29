@@ -1816,7 +1816,8 @@ impl Layer {
         let mut slots = [(0, 0); J];
         let jobs = &mut slots[..count];
         let mut index = [0; J];
-        if count >= 48 {
+        // A single top-eight list is cheaper to sort than scanning 256 counts.
+        if top.len() >= 2 {
             bucket_jobs(top, jobs, &mut index[..count]);
         } else {
             sort_jobs(top, jobs, &mut index[..count]);

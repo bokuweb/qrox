@@ -57,6 +57,8 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 [IQ4_XS の VNNI 最適化と実測](profiles/rust-iq4-vnni.md) は Q4 モデルの一部の Expert に適用する。
 [6位置の Expert 選択を再生した試験](profiles/rust-six-routes.md) で AMD EPYC 9V74 の合成 Expert 処理が IQ4_XS で27.2%、Q4_K で11.5%、Q5_K で12.9%短縮。AVX-512 VNNI・BW・AVX2 対応の x86_64 ビルドで Q4_K・Q5_K の共有と IQ4_XS の入力変換を既定にした。
 
+[Expert 番号ごとの振り分け](profiles/rust-six-routes.md#expert-番号ごとの振り分け) は2位置以上で有効。比較ソートを省き、同じ Expert 内の計算順を維持する。
+
 [IQ4_XS の複数入力共有](profiles/rust-iq4-shared.md) は `QROX_SHARE_IQ4=1` で試せる。
 [AVX-512 の16入力カーネルで端数もまとめる実験](profiles/rust-tail16.md) は、対象形式の `QROX_Q45_LANES16=1`、`QROX_Q6_LANES16=1`、`QROX_IQ4_LANES16=1` と併せて `QROX_PANEL_MIN=12` を指定する。既定は16。EPYC 9V74 の合成重み・240位置の Expert 処理で0.55〜2.37%短縮した。
 
