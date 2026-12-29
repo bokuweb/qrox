@@ -956,12 +956,18 @@ pub fn matvec_two_blocks<const K: usize, const N: usize, const M: usize>(
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
-    matvec_two_seeded::<K, N, M, 0>(w, x, y)
+    matvec_two_seeded::<K, N, M, 0, false>(w, x, y)
 }
 
 // C=0 uses the 16-value input sums. C=2 and C=4 hoist the zero
 // point into signed 16-bit and 32-bit partial dots respectively.
-pub fn matvec_two_seeded<const K: usize, const N: usize, const M: usize, const C: usize>(
+pub fn matvec_two_seeded<
+    const K: usize,
+    const N: usize,
+    const M: usize,
+    const C: usize,
+    const RELOAD: bool,
+>(
     w: &[u8],
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
@@ -986,6 +992,9 @@ pub fn matvec_two_seeded<const K: usize, const N: usize, const M: usize, const C
     {
         let seeds = x.each_ref().map(correction_seeds::<K, C>);
         for (r, row) in w.chunks_exact(K * 210).enumerate() {
+            // Benchmark reloading inputs from their original layout instead of
+            // letting LLVM hoist vectors into stack slots across rows.
+            let x = if RELOAD { core::hint::black_box(x) } else { x };
             let mut acc = [0f32; N];
             for (j, pair) in row.as_chunks::<420>().0.iter().enumerate() {
                 let blocks = pair.as_chunks::<210>().0;
@@ -1055,8 +1064,9 @@ fn two_blocks_preserve_scales_and_row_order() {
             assert_eq!(out[i].map(f32::to_bits), expected.map(f32::to_bits));
         }
         for kernel in [
-            matvec_two_seeded::<K, N, M, 2>,
-            matvec_two_seeded::<K, N, M, 4>,
+            matvec_two_seeded::<K, N, M, 0, true>,
+            matvec_two_seeded::<K, N, M, 2, false>,
+            matvec_two_seeded::<K, N, M, 4, false>,
         ] {
             for value in [None, Some(-128), Some(127)] {
                 let inputs = value.map_or(x, |v| x.map(|r| r.map(|a| Input::new(a.d, [v; 256]))));
