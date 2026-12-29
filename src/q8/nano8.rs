@@ -69,14 +69,20 @@ struct Inputs<const C: usize = 8> {
     scales: [f32; C],
 }
 
-// Safety: eight disjoint columns with room for w.len()/96 rows each.
-// Keep the scratch private (27 KiB) and handle odd slices without a tail copy.
-pub(super) unsafe fn project8(w: &[Block], x: &[[Block; 96]; 8], y: *mut f32, stride: usize) {
+// Safety: C contiguous inputs of 96 blocks and C disjoint output columns
+// with room for w.len()/96 rows each. Scratch is private (at most 27 KiB).
+pub(super) unsafe fn project<const C: usize>(
+    w: &[Block],
+    x: *const Block,
+    y: *mut f32,
+    stride: usize,
+) {
     let n = w.len() / 96;
-    if n <= 288 && n % 2 == 0 {
-        paired::<2, 8>(w, x, y, stride);
+    let inputs = &*x.cast::<[[Block; 96]; C]>();
+    if (C != 8 || n <= 288) && n % 2 == 0 {
+        paired::<2, C>(w, inputs, y, stride);
     } else {
-        paired::<1, 8>(w, x, y, stride);
+        paired::<1, C>(w, inputs, y, stride);
     }
 }
 

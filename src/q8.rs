@@ -2104,10 +2104,16 @@ pub unsafe extern "C" fn qrox_nano_project(
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    if columns == 8 && n >= 96 {
-        // All eight complete inputs are contiguous. Pack only for workers
-        // with enough output rows to amortize conversion of 768 blocks.
-        return nano8::project8(weights, &*x.cast::<[[Block; 96]; 8]>(), y, stride);
+    if n >= 96 {
+        // Each arm matches the number of complete contiguous input columns.
+        match columns {
+            4 => return nano8::project::<4>(weights, x, y, stride),
+            5 => return nano8::project::<5>(weights, x, y, stride),
+            6 => return nano8::project::<6>(weights, x, y, stride),
+            7 => return nano8::project::<7>(weights, x, y, stride),
+            8 => return nano8::project::<8>(weights, x, y, stride),
+            _ => {}
+        }
     }
     nano_split(weights, inputs, y, columns, stride);
 }
