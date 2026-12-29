@@ -35,7 +35,7 @@ fn visit(
                 let w = fields
                     .next()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|w| (1..=8).contains(w))
+                    .filter(|w| (1..=64).contains(w))
                     .ok_or_else(invalid)?;
                 if single && w != 1 {
                     continue;
@@ -92,7 +92,7 @@ fn batches(
     reader: impl BufRead,
     layers: usize,
     top: usize,
-) -> io::Result<BTreeMap<usize, [u64; 3]>> {
+) -> io::Result<BTreeMap<usize, [u64; 5]>> {
     let mut result = BTreeMap::new();
     visit(reader, false, |width, rows| {
         if rows.is_empty() {
@@ -108,10 +108,15 @@ fn batches(
                 "invalid expert count",
             ));
         }
-        let [graphs, pairs, missing] = result.entry(width).or_insert([0u64; 3]);
+        let [graphs, pairs, missing, absent_up, resident] =
+            result.entry(width).or_insert([0u64; 5]);
         *graphs += 1;
         *pairs += rows.len() as u64;
-        *missing += rows.values().map(|(a, b)| a + b).sum::<u64>();
+        for &(up, down) in rows.values() {
+            *missing += up + down;
+            *absent_up += up;
+            *resident += u64::from(up == 0 && down == 0);
+        }
         Ok(())
     })?;
     if result.is_empty() {
@@ -125,15 +130,19 @@ fn batches(
 
 pub(super) fn report_batches(reader: impl BufRead) -> io::Result<()> {
     let samples = batches(reader, 28, 10)?;
-    println!("width graphs unique_pairs routes reuse_pct weights_GiB_graph absent_GiB_graph");
-    for (width, [graphs, pairs, missing]) in samples {
+    println!("width graphs unique_pairs routes reuse_pct weights_GiB_graph absent_GiB_graph absent_up_MiB_col absent_down_MiB_col resident_pair_pct");
+    for (width, [graphs, pairs, missing, absent_up, resident]) in samples {
+        let mib = 1048576.0 * width as f64 * graphs as f64;
         let routes = width as u64 * 280 * graphs;
         let gib = 1073741824.0 * graphs as f64;
         println!(
-            "{width} {graphs} {pairs} {routes} {:.2} {:.3} {:.3}",
+            "{width} {graphs} {pairs} {routes} {:.2} {:.3} {:.3} {:.2} {:.2} {:.2}",
             100.0 * (routes - pairs) as f64 / routes as f64,
             pairs as f64 * 3342336.0 / gib,
-            missing as f64 / gib
+            missing as f64 / gib,
+            absent_up as f64 / mib,
+            (missing - absent_up) as f64 / mib,
+            100.0 * resident as f64 / pairs as f64
         );
     }
     Ok(())
@@ -257,7 +266,24 @@ fn batch_reuse_and_malformed_graphs() {
     let a = "QROX_NANO_PAGES 2 blk.3 2 2 3 1 3 4096\n";
     let end = "QROX_GRAPH_END\n";
     let ok = format!("{a}{end}");
-    assert_eq!(batches(ok.as_bytes(), 1, 1).unwrap()[&2], [1, 1, 12288]);
+    assert_eq!(
+        batches(ok.as_bytes(), 1, 1).unwrap()[&2],
+        [1, 1, 12288, 4096, 0]
+    );
+    let both = format!("{a}QROX_NANO_PAGES 2 blk.3 4 3 3 3 3 4096\n{end}");
+    assert_eq!(
+        batches(both.as_bytes(), 1, 1).unwrap()[&2],
+        [1, 2, 12288, 4096, 1]
+    );
+    for width in [9, 14, 16, 32, 56, 64, 0, 65] {
+        let wide = ok.replace("2 blk.3", &format!("{width} blk.3"));
+        let result = batches(wide.as_bytes(), 1, 1);
+        if (1..=64).contains(&width) {
+            assert_eq!(result.unwrap()[&width], [1, 1, 12288, 4096, 0]);
+        } else {
+            assert!(result.is_err());
+        }
+    }
     assert!(batches(ok.as_bytes(), 2, 1).is_err());
     assert!(batches(
         format!("{a}{}", ok.replace("2 blk.3", "1 blk.4")).as_bytes(),

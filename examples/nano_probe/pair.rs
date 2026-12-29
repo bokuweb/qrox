@@ -489,14 +489,26 @@ fn nano_copy_real() -> Result<()> {
     )
 }
 
+#[cfg(test)]
+const SEQUENCE_PROMPT: &str = r#"[{"code":"A01","status":"available","price":11},{"code":"A02","status":"available","price":12},{"code":"A03","status":"available","price":13},{"code":"A04""#;
+
 #[test]
 #[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
 fn nano_sequence_real() -> Result<()> {
     compare_copy(
-        &[
-            r#"[{"code":"A01","status":"available","price":11},{"code":"A02","status":"available","price":12},{"code":"A03","status":"available","price":13},{"code":"A04""#,
-        ],
+        &[SEQUENCE_PROMPT],
         &["stock", "sequence", "hybrid", "hybrid", "sequence"],
+        "15",
+        64,
+    )
+}
+
+#[test]
+#[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
+fn nano_hint_edges_real() -> Result<()> {
+    compare_copy(
+        &[SEQUENCE_PROMPT],
+        &["stock", "edges", "interior", "interior", "edges"],
         "15",
         64,
     )
@@ -507,7 +519,7 @@ fn nano_sequence_real() -> Result<()> {
 fn nano_mixed_sequence_real() -> Result<()> {
     compare_copy(
         &[
-            "[{\"code\":\"A01\",\"status\":\"available\",\"price\":11},{\"code\":\"A02\",\"status\":\"available\",\"price\":12},{\"code\":\"A03\",\"status\":\"available\",\"price\":13},{\"code\":\"A04\"",
+            SEQUENCE_PROMPT,
             "fn read_u8(input: &[u8]) -> u8 {\n    u8::from_le_bytes(input[..1].try_into().unwrap())\n}\n\nfn read_u16(input: &[u8]) -> u16 {\n    u16::from_le_bytes(input[..2].try_into().unwrap())\n}\n\nfn read_u32(input: &[u8])",
             "Translate the following paragraph into French:\nThe old bridge across the river was rebuilt last year. Local residents are now able to walk to the market again.\nTranslation:",
         ],
@@ -548,7 +560,21 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
                 },
             )
             .stdout(Stdio::null());
-        if matches!(
+        if matches!(mode, "interior" | "edges") {
+            cmd.env("QROX_NANO_CONSENSUS", "sequence")
+                .env("QROX_NANO_COPY", depth)
+                .env("QROX_NANO_HINT_PAIR", "16")
+                .env(
+                    "QROX_NANO_HINT_EDGES",
+                    if mode == "edges" { "1" } else { "0" },
+                )
+                .env("QROX_NANO_MXFP4", "1")
+                .env("QROX_NANO_QUEUE", "1")
+                .env("QROX_NANO_HEAD", "1")
+                .env("QROX_NANO_DENSE", "1")
+                .env("QROX_NANO_PIPELINE", "1")
+                .env("QROX_NANO_PIN_Q8", "1");
+        } else if matches!(
             mode,
             "suffix" | "consensus" | "anchor" | "hybrid" | "sequence"
         ) {
