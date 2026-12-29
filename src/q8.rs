@@ -2232,9 +2232,13 @@ unsafe fn nano_split(
         7 => project::<7>(weights, inputs, y, stride),
         8 => {
             // Four accumulators per pass avoid spilling a wide activation tile.
+            // Keep the standalone ggml object independent of slice_index_fail.
+            let Some((lo, hi)) = inputs.split_at_checked(4 * K) else {
+                return;
+            };
             for (i, tile) in weights.chunks(4 * K).enumerate() {
-                project::<4>(tile, &inputs[..4 * K], y.add(4 * i), stride);
-                project::<4>(tile, &inputs[4 * K..], y.add(4 * i + 4 * stride), stride);
+                project::<4>(tile, lo, y.add(4 * i), stride);
+                project::<4>(tile, hi, y.add(4 * i + 4 * stride), stride);
             }
         }
         _ => {}
