@@ -64,6 +64,7 @@ pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
     }
 }
 thread_local! {
+    pub static VERIFY_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(64)};
     pub static Q8_TASKS: std::cell::Cell<usize> = const {std::cell::Cell::new(2)};
     pub static SINGLE_PAIRS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PACK_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1316,11 +1317,6 @@ fn reduce_with<const N: usize, const TILE: usize>(
     grouped: bool,
 ) -> std::io::Result<[u64; N]> {
     use std::io::ErrorKind;
-    if count == 0 {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    let mut tiles = 0..count.div_ceil(TILE);
-    let empty = [(f32::NEG_INFINITY, u64::MAX); N];
     let score = |best: Winners<N>, j: usize| -> std::io::Result<_> {
         let mut buffer = [[0.; N]; TILE];
         let rows = &mut buffer[..(count - j * TILE).min(TILE)];
@@ -1333,6 +1329,19 @@ fn reduce_with<const N: usize, const TILE: usize>(
             check_rows(best, j * TILE, rows)
         }
     };
+    reduce_tiles::<N, TILE>(count, grouped, score)
+}
+fn reduce_tiles<const N: usize, const TILE: usize>(
+    count: usize,
+    grouped: bool,
+    score: impl Fn(Winners<N>, usize) -> std::io::Result<Winners<N>> + Sync + Send,
+) -> std::io::Result<[u64; N]> {
+    use std::io::ErrorKind;
+    if count == 0 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut tiles = 0..count.div_ceil(TILE);
+    let empty = [(f32::NEG_INFINITY, u64::MAX); N];
     // The earlier token wins a tie, independent of the reduction order.
     let merge = |mut a: [(f32, u64); N], b: [(f32, u64); N]| -> std::io::Result<_> {
         for i in 0..N {
@@ -1361,6 +1370,154 @@ fn reduce_with<const N: usize, const TILE: usize>(
     };
     Ok(best.map(|(_, id)| id))
 }
+// Reduce each six-column projection while it is still contiguous. The
+// stream kernel consumes six rows per step, so keep full tiles aligned.
+fn verify_direct<const N: usize, const ROWS: usize, T: Sync>(
+    w: &[Block],
+    width: usize,
+    x: &[T],
+    stride: usize,
+    kernel: fn(&[Block], &[T], &mut [[f32; 6]]) -> bool,
+) -> std::io::Result<[u64; N]> {
+    use std::io::ErrorKind;
+    if width == 0
+        || stride == 0
+        || !w.len().is_multiple_of(width)
+        || !N.is_multiple_of(6)
+        || stride.checked_mul(N / 6) != Some(x.len())
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let count = w.len() / width;
+    reduce_tiles::<N, ROWS>(count, true, |mut best, j| {
+        let start = j * ROWS;
+        let len = (count - start).min(ROWS);
+        let tile = &w[start * width..(start + len) * width];
+        let mut scratch = [[0.; 6]; ROWS];
+        let tmp = &mut scratch[..len];
+        for (dst, group) in best
+            .as_chunks_mut::<6>()
+            .0
+            .iter_mut()
+            .zip(x.chunks_exact(stride))
+        {
+            if !kernel(tile, group, tmp) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            *dst = select_rows(*dst, start, tmp)?;
+        }
+        Ok(best)
+    })
+}
+
+#[test]
+fn direct_verification_tails() {
+    let mut w = vec![
+        Block {
+            scale: [0, 60],
+            values: [0; 32]
+        };
+        515
+    ];
+    let mut x = vec![w[0]; 36];
+    for (j, b) in x.iter_mut().enumerate() {
+        b.values[j % 32] = if j < 32 { 1 } else { -1 };
+        w[13 * j].values[j % 32] = b.values[j % 32];
+    }
+    for len in [1, 47, 48, 49, 95, 96, 97, 515] {
+        let reference = verify_tiles::<36, _>(&w[..len], 1, &x, 6, q8::matvec6).unwrap();
+        assert_eq!(
+            verify_direct::<36, 48, _>(&w[..len], 1, &x, 6, q8::matvec6).unwrap(),
+            reference
+        );
+        assert_eq!(
+            verify_direct::<36, 96, _>(&w[..len], 1, &x, 6, q8::matvec6).unwrap(),
+            reference
+        );
+    }
+    w[514].scale = 0x7e00u16.to_le_bytes();
+    assert_eq!(
+        verify_direct::<36, 96, _>(&w, 1, &x, 6, q8::matvec6)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+#[ignore = "synthetic 248320-row verification"]
+fn profile_direct_verification() {
+    fn measure<const N: usize, T: Sync>(
+        w: &[Block],
+        x: &[T],
+        stride: usize,
+        kernel: fn(&[Block], &[T], &mut [[f32; 6]]) -> bool,
+        label: &str,
+    ) {
+        let mut samples = [vec![], vec![], vec![]];
+        let mut expected = None;
+        for round in 0..9 {
+            for k in 0..3 {
+                let mode = (round + k) % 3;
+                let t = std::time::Instant::now();
+                let ids = match mode {
+                    0 => verify_tiles::<N, _>(w, 64, x, stride, kernel),
+                    1 => verify_direct::<N, 48, _>(w, 64, x, stride, kernel),
+                    _ => verify_direct::<N, 96, _>(w, 64, x, stride, kernel),
+                }
+                .unwrap();
+                let us = t.elapsed().as_micros();
+                assert_eq!(*expected.get_or_insert(ids), ids);
+                if round > 0 {
+                    samples[mode].push(us);
+                }
+            }
+        }
+        println!(
+            "verify_direct {label} N={N} old/48/96 us={:?}",
+            samples.map(|mut a| {
+                a.sort();
+                (a[3] + a[4]) / 2
+            })
+        );
+    }
+    fn run<const N: usize>(w: &[Block], x: &[Block]) {
+        measure::<N, _>(w, &x[..N * 64], 384, q8::matvec6, "raw");
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        {
+            let p: Vec<_> = x[..N * 64]
+                .chunks_exact(384)
+                .flat_map(q8::packed::corrected)
+                .collect();
+            measure::<N, _>(w, &p, 64, q8::packed::apply_stream::<6>, "stream");
+        }
+    }
+    let mut seed = 812u32;
+    let mut rand = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as i8
+    };
+    let mut block = || Block {
+        scale: [rand() as u8, 0x24],
+        values: std::array::from_fn(|_| rand()),
+    };
+    let x: Vec<_> = (0..36 * 64).map(|_| block()).collect();
+    let w: Vec<_> = (0..248320 * 64).map(|_| block()).collect();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            run::<12>(&w, &x);
+            run::<36>(&w, &x);
+        });
+}
 // Keep a vocabulary tile in private cache for all six groups of six.
 // Preserve the existing kernel and its per-column accumulation order.
 fn verify_tiles<const N: usize, T: Sync>(
@@ -1370,6 +1527,11 @@ fn verify_tiles<const N: usize, T: Sync>(
     stride: usize,
     kernel: fn(&[Block], &[T], &mut [[f32; 6]]) -> bool,
 ) -> std::io::Result<[u64; N]> {
+    match VERIFY_ROWS.get() {
+        48 => return verify_direct::<N, 48, _>(w, width, x, stride, kernel),
+        96 => return verify_direct::<N, 96, _>(w, width, x, stride, kernel),
+        _ => {}
+    }
     const ROWS: usize = 64;
     winners::<N, ROWS>(w, width, |tile, y| {
         let mut scratch = [[0.; 6]; ROWS];
@@ -1736,36 +1898,41 @@ fn tiled_greedy_ties_tails_and_invalid_values() {
         .build()
         .unwrap();
     pool.install(|| {
-        check();
-        PACK_MIN_ROWS.set(515);
-        check();
-        EXPAND_Q8.set(true);
-        check();
-        EXPAND_Q8.set(false);
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512vnni",
-            target_feature = "avx512vl",
-            target_feature = "f16c",
-            target_feature = "fma"
-        ))]
-        {
-            vnni::ZMM.set(true);
+        for rows in [64, 48, 96] {
+            VERIFY_ROWS.set(rows);
+            PACK_MIN_ROWS.set(usize::MAX);
             check();
-            macro_rules! stream {
-                ($n:literal) => {
-                    assert_eq!(
-                        verify_grouped::<$n>(&w, &all[..$n], true).unwrap(),
-                        expected[..$n]
-                    );
-                };
+            PACK_MIN_ROWS.set(515);
+            check();
+            EXPAND_Q8.set(true);
+            check();
+            EXPAND_Q8.set(false);
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            {
+                vnni::ZMM.set(true);
+                check();
+                macro_rules! stream {
+                    ($n:literal) => {
+                        assert_eq!(
+                            verify_grouped::<$n>(&w, &all[..$n], true).unwrap(),
+                            expected[..$n]
+                        );
+                    };
+                }
+                stream!(12);
+                stream!(18);
+                stream!(24);
+                stream!(30);
+                stream!(36);
             }
-            stream!(12);
-            stream!(18);
-            stream!(24);
-            stream!(30);
-            stream!(36);
         }
+        VERIFY_ROWS.set(64);
         assert_eq!(greedy::<6>(&w[..4], &x).unwrap(), [0; 6]);
         assert!(greedy::<6>(&w, &x[..5]).is_err());
         assert!(greedy::<1>(&w, &x[..2]).is_err());

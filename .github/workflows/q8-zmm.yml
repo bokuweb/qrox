@@ -2,6 +2,10 @@ name: Rust six-column Q8 VNNI
 on:
   workflow_dispatch:
     inputs:
+      verification_only:
+        type: boolean
+        default: false
+        description: Compare 12- and 36-position verification reductions
       scores_only:
         type: boolean
         default: false
@@ -27,6 +31,12 @@ jobs:
           persist-credentials: false
       - run: |
           lscpu | grep '^Model name'
+          if [ "${{ inputs.verification_only }}" = "true" ]; then
+            for trial in 1 2 3; do
+              RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- direct_verification tiled_greedy --include-ignored --nocapture --test-threads=1
+            done
+            exit 0
+          fi
           if [ "${{ inputs.scores_only }}" = "true" ]; then
             for trial in 1 2 3; do
               RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- score_groups tiled_greedy --include-ignored --nocapture --test-threads=1

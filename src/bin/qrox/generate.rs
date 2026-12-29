@@ -347,6 +347,14 @@ pub fn run(
         target_arch = "aarch64",
         target_feature = "dotprod"
     ));
+    let verify_rows = std::env::var("QROX_VERIFY_ROWS")
+        .unwrap_or_else(|_| "64".into())
+        .split(',')
+        .map(|s| match s.parse::<usize>() {
+            Ok(n @ (48 | 64 | 96)) => Ok(n),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let q8_tasks = std::env::var("QROX_Q8_TASKS")
         .unwrap_or_else(|_| "2".into())
         .split(',')
@@ -934,6 +942,7 @@ pub fn run(
             .stack_size(8 << 20)
             .build()
             .map_err(io::Error::other)?;
+        let score_rows = verify_rows[round % verify_rows.len()];
         let tasks = q8_tasks[round % q8_tasks.len()];
         println!("q8_tasks={tasks}");
         let single = single_rows[round % single_rows.len()];
@@ -1145,6 +1154,7 @@ pub fn run(
             crate::parallel::SINGLE_PAIRS.set(pairs8);
             crate::parallel::PACK_SINGLE.set(pack_single);
             crate::parallel::SINGLE_ROWS.set(single);
+            crate::parallel::VERIFY_ROWS.set(score_rows);
             crate::parallel::Q8_TASKS.set(tasks);
             crate::parallel::GDN_ZMM4.set(zmm4);
             crate::parallel::EXPAND_Q8.set(expand);
@@ -1263,7 +1273,7 @@ pub fn run(
             return Err(invalid());
         }
         println!(
-            "verify36={} stream36={}",
+            "verify36={} stream36={} verify_rows={score_rows}",
             execution.verify36 != Verification::Separate,
             execution.verify36 == Verification::Stream
         );
