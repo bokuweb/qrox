@@ -75,7 +75,24 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
         return;
     }
     unsafe {
-        dot_many::<1, false, false, 0>(w, [x.as_ptr()], [out.as_mut_ptr()]);
+        dot_many::<1, false, false, 0>(w, [x.as_ptr()], [out.as_mut_ptr()], 0);
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512bw"
+))]
+#[cfg(test)]
+pub(super) unsafe fn stream(w: *const u8, x: *const super::Block, y: *mut f32, n: usize, k: usize) {
+    let size = n * k * 17;
+    let limit = (w as usize) + size.saturating_sub(8192 + 255);
+    for i in 0..n / 16 {
+        let tile = core::slice::from_raw_parts(w.add(i * 272 * k), 272 * k);
+        dot_many::<1, false, false, 8192>(tile, [x], [y.add(i * 16)], limit);
     }
 }
 
@@ -91,6 +108,7 @@ unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool, const D
     w: &[u8],
     x: [*const super::Block; N],
     out: [*mut f32; N],
+    limit: usize,
 ) {
     use super::{Activation, LUT};
     use core::arch::x86_64::*;
@@ -105,9 +123,9 @@ unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool, const D
         );
         let mut sum = [_mm512_setzero_ps(); N];
         for (k, group) in w.chunks_exact(272).enumerate() {
-            // Nonzero distance is used only by profile_lookup, which provides
-            // an extra mapped tail covering every prefetch address.
-            if DISTANCE != 0 {
+            // Only issue hints inside this worker's span. The isolated
+            // lookup benchmark provides its own mapped padding.
+            if DISTANCE != 0 && (group.as_ptr() as usize) < limit {
                 let ahead = group.as_ptr().wrapping_add(DISTANCE);
                 for line in 0..4 {
                     _mm_prefetch::<_MM_HINT_T0>(ahead.wrapping_add(line * 64).cast());
@@ -443,7 +461,7 @@ unsafe fn dispatch<const READY: bool>(
                 .chunks_exact(272 * k)
                 .enumerate()
             {
-                dot_many::<N, READY, false, 0>(tile, x, y.map(|p| p.add(16 * i)));
+                dot_many::<N, READY, false, 0>(tile, x, y.map(|p| p.add(16 * i)), 0);
             }
         }
         match cols {
@@ -571,7 +589,12 @@ fn profile_lookup() {
     fn run<const LOCAL: bool, const DISTANCE: usize>(w: &[u8], x: &[Block], out: &mut [f32]) {
         for (tile, y) in w.chunks_exact(272 * x.len()).zip(out.chunks_exact_mut(16)) {
             unsafe {
-                dot_many::<1, false, LOCAL, DISTANCE>(tile, [x.as_ptr()], [y.as_mut_ptr()]);
+                dot_many::<1, false, LOCAL, DISTANCE>(
+                    tile,
+                    [x.as_ptr()],
+                    [y.as_mut_ptr()],
+                    usize::MAX,
+                );
             }
         }
     }
