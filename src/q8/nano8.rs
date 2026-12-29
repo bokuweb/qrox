@@ -559,8 +559,10 @@ fn single_zmm<const P: usize, const K: usize>(
     x: &[impl Activation; K],
     y: &mut [f32],
 ) {
-    assert_eq!(w.len(), y.len() * K);
-    assert_eq!(y.len() % (2 * P), 0);
+    // one_for selects full tiles. The zipped chunks below also bound
+    // both slices independently in the standalone release object.
+    debug_assert_eq!(w.len(), y.len() * K);
+    debug_assert_eq!(y.len() % (2 * P), 0);
     for (tile, out) in w.chunks_exact((2 * K) * P).zip(y.chunks_exact_mut(2 * P)) {
         // Each full tile contains P pairs of complete K-block rows.
         unsafe {

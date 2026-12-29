@@ -598,10 +598,12 @@ pub(super) unsafe fn dispatch<const READY: bool, const ALT: bool>(
             let x = xs.cast::<[*const super::Block; N]>().read();
             let y = ys.cast::<[*mut f32; N]>().read();
             let limit = prefetch_limit(w, n * k * 17);
-            for (i, tile) in core::slice::from_raw_parts(w, n * k * 17)
-                .chunks_exact(272 * k)
-                .enumerate()
-            {
+            // dispatch validated k and a whole number of 16-row tiles.
+            // Keep the standalone ggml object independent of panic_fmt
+            // when LLVM outlines this helper and loses the k range.
+            let bytes = 272 * k;
+            for i in 0..n / 16 {
+                let tile = core::slice::from_raw_parts(w.add(i * bytes), bytes);
                 let out = y.map(|p| p.add(16 * i));
                 if N == 2 && (!READY || ALT) {
                     dot_many::<N, READY, false, 8192>(tile, x, out, limit);
