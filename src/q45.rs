@@ -540,8 +540,18 @@ pub fn matvec_layout<
         target_feature = "avx512bw",
         target_feature = "avx2"
     ))]
-    let planes: Option<[[Plane; C]; K]> =
-        PLANES.then(|| core::array::from_fn(|k| core::array::from_fn(|c| Plane::new(&x[c][k]))));
+    let mut planes = [const { core::mem::MaybeUninit::<[Plane; C]>::uninit() }; K];
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    if PLANES {
+        for (k, block) in planes.iter_mut().enumerate() {
+            block.write(core::array::from_fn(|c| Plane::new(&x[c][k])));
+        }
+    }
     let sums: [[[i16; 8]; C]; K] = core::array::from_fn(|k| {
         core::array::from_fn(|c| {
             core::array::from_fn(|j| x[c][k].sums[2 * j].wrapping_add(x[c][k].sums[2 * j + 1]))
@@ -564,8 +574,9 @@ pub fn matvec_layout<
                 target_feature = "avx512bw",
                 target_feature = "avx2"
             ))]
-            let dots = if let Some(rows) = &planes {
-                plane_dot::<N, C, FOLD>(b, &rows[k], &s)
+            let dots = if PLANES {
+                // SAFETY: the PLANES branch above initializes all K blocks before the row loop.
+                plane_dot::<N, C, FOLD>(b, unsafe { planes[k].assume_init_ref() }, &s)
             } else {
                 shared_dot::<N, C, FOLD>(b, core::array::from_fn(|c| &x[c][k]), &s)
             };
