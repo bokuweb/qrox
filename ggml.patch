@@ -1527,7 +1527,7 @@ index f188691..d46d3da 100644
          const int64_t i0     = ir % n_embd;
          const int64_t idst   = (ir / n_embd) % hc;
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..d885d1b 100644
+index 6624398..b6cbfc4 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -1692,7 +1692,7 @@ index 6624398..d885d1b 100644
              const int64_t cne1 = matrix_row_counts[cur_a];
  
              if (cne1 == 0) {
-@@ -4882,21 +4971,64 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4882,21 +4971,72 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
              //const int64_t nr0 = ne01; // src0 rows
              const int64_t nr1 = cne1; // src1 rows
  
@@ -1733,7 +1733,15 @@ index 6624398..d885d1b 100644
 +            int ir1 = 0;
 +            if (nano && nr1 > 1) {
 +                while (ir1 + 1 < nr1) {
-+                    const int count = nr1 - ir1 >= 4 ? 4 : int(nr1 - ir1);
++                    const int width = prepare && ne00 == 4096 && nr1 - ir1 >= 8 ? 8 : 4;
++                    const int count = std::min<int64_t>(width, nr1 - ir1);
++                    if (count == 8) {
++                        static const bool logged = []() {
++                            fprintf(stderr, "qrox: Rust Nano packed16 prepared DOWN x8 active\n");
++                            return true;
++                        }();
++                        GGML_UNUSED(logged);
++                    }
 +                    const bool reuse = prepare && count >= 3;
 +                    if (reuse) {
 +                        static const bool logged = []() {
@@ -1750,8 +1758,8 @@ index 6624398..d885d1b 100644
 +                        GGML_UNUSED(logged);
 +                    }
 +                    const auto project = reuse ? qrox_nano_prepared : qrox_nano_packed_batch;
-+                    const void * xs[4];
-+                    float * ys[4];
++                    const void * xs[8];
++                    float * ys[8];
 +                    for (int c = 0; c < count; ++c) {
 +                        const auto row = MMID_MATRIX_ROW(cur_a, ir1 + c);
 +                        xs[c] = (const char *) wdata + (row.i1 % ne11) * nbw1 + row.i2 * nbw2;
@@ -1768,7 +1776,7 @@ index 6624398..d885d1b 100644
                  struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
  
                  const int id = row_mapping.i1;  // selected expert index
-@@ -4924,9 +5056,87 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +5064,87 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
@@ -1856,7 +1864,7 @@ index 6624398..d885d1b 100644
      // instance for Q1_0
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
-@@ -5265,7 +5475,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+@@ -5265,7 +5483,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
                             /* .alloc_buffer_n       = */ nullptr,
                             /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
                             /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX
