@@ -3547,16 +3547,23 @@ fn profile_lazy_lane() {
         })
         .collect();
     for keep in [1, 3, 5, 7, 11] {
-        let mut caches: [_; 2] = std::array::from_fn(|_| Cache {
+        // Run both methods at the same addresses with identical starting
+        // state. Distinct large allocations can bias even identical kernels.
+        let mut live = Cache {
             steps: steps.clone(),
             ..Cache::default()
-        });
+        };
+        live.history.past.resize(8192, [0.; 3]);
+        let mut initial = live.clone();
+        let mut result = live.clone();
         let mut times = [Vec::new(), Vec::new()];
         for rep in 0..36 {
             let lane = rep % 6;
             for j in 0..2 {
                 let m = (j + rep) % 2;
-                let c = &mut caches[m];
+                let c = &mut live;
+                c.state.0.copy_from_slice(&initial.state.0);
+                c.history.past.copy_from_slice(&initial.history.past);
                 c.lane = lane;
                 let now = Instant::now();
                 if m == 0 {
@@ -3568,9 +3575,15 @@ fn profile_lazy_lane() {
                 if rep >= 5 {
                     times[m].push(elapsed);
                 }
+                if j == 0 {
+                    result.state.0.copy_from_slice(&c.state.0);
+                    result.history.past.copy_from_slice(&c.history.past);
+                } else {
+                    assert!(result.history.past == c.history.past);
+                    assert!(result.state.0 == c.state.0);
+                }
             }
-            assert!(caches[0].history.past == caches[1].history.past);
-            assert!(caches[0].state.0 == caches[1].state.0);
+            std::mem::swap(&mut result, &mut initial);
         }
         let [old, new] = times.map(|mut t| {
             t.sort_unstable();
