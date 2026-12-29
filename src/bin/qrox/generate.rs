@@ -153,7 +153,7 @@ struct Execution {
     ffn36: bool,
     six12: bool,
     verify72: bool,
-    verify_probe: bool,
+    verify_probe: Option<bool>,
     plan_tail: bool,
     qsa_parallel: bool,
     qsa_rows: bool,
@@ -465,7 +465,16 @@ pub fn run(
         return Err(invalid());
     }
     let plan_tail = flags("QROX_PLAN_TAIL", "0")?;
-    let verify_probe = flags("QROX_VERIFY_PROBE", "0")?;
+    let verify_probe = std::env::var("QROX_VERIFY_PROBE")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|s| match s {
+            "0" => Ok(None),
+            "1" => Ok(Some(false)),
+            "compact" => Ok(Some(true)),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let verify72 = flags("QROX_VERIFY72", "0")?;
     let six12 = flags("QROX_SIX12", "0")?;
     let ffn36 = flags("QROX_FFN36", "0")?;
@@ -1202,7 +1211,11 @@ pub fn run(
             grouped,
             plan_tail: six && plan_tail[round % plan_tail.len()],
             verify72: verify72[round % verify72.len()],
-            verify_probe: !six && verify_probe[round % verify_probe.len()],
+            verify_probe: if six {
+                None
+            } else {
+                verify_probe[round % verify_probe.len()]
+            },
             six12: six && six12[round % six12.len()],
             ffn36: ffn36[round % ffn36.len()],
             wide: wide[round % wide.len()],
@@ -5073,12 +5086,13 @@ impl Model {
                         ($n:literal) => {{
                             let row = &mut seq[0];
                             let mut early = None;
-                            if execution.verify_probe {
+                            if let Some(compact) = execution.verify_probe {
                                 let stop = crate::parallel::probe_width::<$n>(
                                     &self.out.blocks,
                                     &packed,
                                     stream,
                                     &row[row.len() - ($n - 1)..],
+                                    compact,
                                 )?;
                                 if stop < $n {
                                     early = self.confirm_probe(
@@ -5411,7 +5425,7 @@ impl Model {
             );
         }
         if execution.lookup {
-            if execution.verify_probe {
+            if execution.verify_probe.is_some() {
                 println!("probe_saved_positions={probe_saved} probe_fallback={probe_fallback}");
             }
             if execution.draft72 {

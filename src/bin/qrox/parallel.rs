@@ -1550,9 +1550,11 @@ fn profile_direct_verification() {
         .collect();
     let mut w: Vec<_> = (0..248320 * 64).map(|_| block()).collect();
     let profile_probe = std::env::var_os("QROX_PROFILE_PROBE").is_some();
+    let compact = std::env::var_os("QROX_PROFILE_COMPACT").is_some();
+    let base = if compact { 100000 } else { 0 };
     if profile_probe {
-        // Force low-ID winners, including the no-mismatch case.
-        for b in &mut w[..3072 * 64] {
+        // Force winners into a known range, including the no-mismatch case.
+        for b in &mut w[base * 64..][..3072 * 64] {
             b.scale[1] = 0x34;
         }
     }
@@ -1566,16 +1568,19 @@ fn profile_direct_verification() {
                 let stream=std::env::var_os("QROX_PROFILE_STREAM").is_some();
                 let x=&x[..36*64];
                 let gold=verify_grouped::<36>(&w,x,stream).unwrap();
-                assert!(gold.iter().all(|&id|id<3072));
+                assert!(gold.iter().all(|&id|(base as u64..base as u64+3072).contains(&id)));
                 for miss in [0,13,35] {
                     let mut draft=gold[..35].to_vec();
-                    if miss<35 {draft[miss]=(gold[miss]+1)%3072;}
+                    if miss<35 {
+                        if compact {draft[34]=gold[miss];}
+                        draft[miss]=base as u64+(gold[miss]+1-base as u64)%3072;
+                    }
                     let mut times=[vec![],vec![]];
                     for rep in 0..8 {
                         for i in 0..2 {
                             let m=(i+rep)%2;
                             let start=std::time::Instant::now();
-                            let stop=if m==0 {36} else {probe_width::<36>(&w,x,stream,&draft).unwrap()};
+                            let stop=if m==0 {36} else {probe_width::<36>(&w,x,stream,&draft,compact).unwrap()};
                             let ids=match stop {
                                 6=>verify_grouped::<6>(&w,&x[..6*64],stream).unwrap().to_vec(),
                                 18=>verify_grouped::<18>(&w,&x[..18*64],stream).unwrap().to_vec(),
@@ -1588,7 +1593,7 @@ fn profile_direct_verification() {
                         }
                     }
                     let [a,b]=times.map(|mut t|{t.sort();t[3]});
-                    println!("probe36 stream={stream} miss={miss} full_us={a} probe_us={b} speedup={:.3}",a as f64/b as f64);
+                    println!("probe36 compact={compact} stream={stream} miss={miss} full_us={a} probe_us={b} speedup={:.3}",a as f64/b as f64);
                 }
                 return;
             }
@@ -1721,6 +1726,7 @@ pub fn probe_width<const N: usize>(
     x: &[Block],
     stream: bool,
     draft: &[u64],
+    compact: bool,
 ) -> std::io::Result<usize> {
     const ROWS: usize = 3072;
     if !matches!(N, 12 | 18 | 24 | 30 | 36 | 72)
@@ -1731,6 +1737,35 @@ pub fn probe_width<const N: usize>(
         return Ok(N);
     }
     let limit = (N - 6).min(36);
+    if compact {
+        // Preserve vocabulary tie order. Grouped kernels can read partial tiles.
+        const COMMON: usize = 128;
+        let mut ids: Vec<_> = draft
+            .iter()
+            .copied()
+            .filter(|&id| id >= COMMON as u64)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut rows = Vec::with_capacity((COMMON + ids.len()) * 64);
+        rows.extend_from_slice(&w[..COMMON * 64]);
+        for &id in &ids {
+            if id >= (w.len() / 64) as u64 {
+                return Ok(N);
+            }
+            rows.extend_from_slice(&w[id as usize * 64..][..64]);
+        }
+        let hints = verify_grouped::<N>(&rows, x, stream)?;
+        let mismatch = draft[..limit].iter().zip(hints).position(|(&id, hint)| {
+            let actual = if hint < COMMON as u64 {
+                hint
+            } else {
+                ids[hint as usize - COMMON]
+            };
+            id != actual
+        });
+        return Ok(mismatch.map_or(N, |i| (i / 6 + 1) * 6));
+    }
     if !draft[..limit].iter().any(|&id| id < ROWS as u64) {
         return Ok(N);
     }

@@ -40,7 +40,7 @@ jobs:
       - run: |
           lscpu | grep '^Model name'
           if [ "${{ inputs.probe }}" = "true" ]; then
-            export RUSTFLAGS="-C target-cpu=native" QROX_PROFILE_PROBE=1
+            export RUSTFLAGS="-C target-cpu=native" QROX_PROFILE_PROBE=1 QROX_PROFILE_COMPACT=1
             cargo test --release --locked --bin qrox -- probe_ commit72 tiled_greedy panel_head_matches_raw
             if ! grep -qw avx512_vnni /proc/cpuinfo; then echo 'VNNI unavailable'; exit 0; fi
             cargo test --release --locked --bin qrox profile_direct_verification -- --ignored --nocapture
