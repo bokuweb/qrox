@@ -153,6 +153,8 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 [Q6_K の16入力 SIMD](profiles/rust-q6-lanes16.md) は `QROX_PREFILL120=1 QROX_Q6_LANES16=1` で試せる。Xeon 8573C の全 Q6_K 合成 FFN で、120位置版からさらに18.1%短縮。
 [Q4_K・Q5_K の16入力 SIMD](profiles/rust-q45-lanes16.md) は `QROX_PREFILL120=1 QROX_Q45_LANES16=1` で試せる。Xeon 6973P-C の合成 FFN で、Q6_K のみ16入力化した状態からさらに6.8〜14.2%短縮。
 
+[Q6_Kの32位置処理](profiles/rust-q6-lanes16.md#32位置で展開を共有する) は `QROX_PREFILL240=1 QROX_Q6_LANES32=1 QROX_PANEL_MIN=12` で試せる。Xeon 6973P-C で記録済みの Expert 選択と合成重みを使うと、同じ下限12の16位置版に対して対象3構成で1.51〜2.38%短縮した。通常生成の1位置や6位置では発動しない。
+
 [32位置で重みの展開を共有する実験](profiles/rust-q45-lanes16.md) は `QROX_PREFILL240=1 QROX_Q45_LANES32=1` で試せる。Xeon 8370C の合成 Expert 処理で、`QROX_PANEL_MIN=12` の16位置版に対し、Q4_K・Q5_K の gate・up を含む3構成は1.12〜3.20%短縮、Q5_K の down のみの構成は0.38%増加。単独・6並列の逐次生成には適用されない。
 
 AMD 向けの AVX-512 VNNI・BW・AVX2 ビルドでは、Rust の生成時に [Q6_K の入力和補正と水平加算](profiles/rust-q6-packed.md) を自動選択する。単独リクエストでは1入力の行列積に連続4ブロック版も使う。6並列では2・3・5・6位置から選ばれた Expert に連続2ブロック版を使う。この変更だけを無効にするには `QROX_Q6_TWO=0`、従来の Q6_K に戻すには `QROX_Q6_FUSED=0` を指定する。
