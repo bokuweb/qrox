@@ -397,7 +397,7 @@ fn extra_dispatch_boundaries() {
 
 // Pair two columns in one ZMM register. Each half retains exactly the
 // eight integer partial sums and FMA order of the 256-bit path.
-#[inline(never)]
+#[inline(always)]
 unsafe fn paired<const R: usize, const C: usize, const K: usize>(
     w: &[Block],
     x: &[[Block; K]; C],
@@ -419,8 +419,8 @@ unsafe fn paired_impl<const R: usize, const C: usize, const K: usize, const MODE
     }
     debug_assert_eq!(w.len() % (R * K), 0);
     // Moving the unsigned offset to the weights lets all rows share
-    // the same eight input correction lanes. Precompute only for mode 4.
-    let corrections = if MODE == 4 {
+    // the same eight input correction lanes. Enable this with bit 2.
+    let corrections = if MODE & 4 != 0 {
         Some(core::array::from_fn::<_, K, _>(|k| {
             core::array::from_fn::<_, C, _>(|c| {
                 let b = &x[c][k];
@@ -432,7 +432,7 @@ unsafe fn paired_impl<const R: usize, const C: usize, const K: usize, const MODE
     };
     let inputs: [Inputs<C>; K] = core::array::from_fn(|k| Inputs {
         values: core::array::from_fn(|c| {
-            if MODE == 4 {
+            if MODE & 4 != 0 {
                 x[c][k].values
             } else {
                 x[c][k].values.map(|v| v ^ i8::MIN)
@@ -448,7 +448,7 @@ unsafe fn paired_impl<const R: usize, const C: usize, const K: usize, const MODE
                 let v = _mm256_loadu_si256(b.values.as_ptr().cast());
                 let wide = _mm512_broadcast_i64x4(v);
                 let offset = _mm512_set1_epi8(i8::MIN);
-                let (values, bias) = if MODE == 4 {
+                let (values, bias) = if MODE & 4 != 0 {
                     (_mm512_xor_si512(wide, offset), _mm512_setzero_si512())
                 } else if MODE & 1 != 0 {
                     let zero = _mm512_setzero_si512();
@@ -620,12 +620,12 @@ fn profile_offsets() {
             1
         };
         let w: Vec<_> = (0..n * 96).map(block).collect();
-        let mut outputs = core::array::from_fn::<_, 5, _>(|_| vec![f32::NAN; n * 8]);
-        let mut times = core::array::from_fn::<_, 5, _>(|_| Vec::new());
+        let mut outputs = core::array::from_fn::<_, 6, _>(|_| vec![f32::NAN; n * 8]);
+        let mut times = core::array::from_fn::<_, 6, _>(|_| Vec::new());
         let reps = (4096 / n).max(1);
-        for round in 0..20 {
-            for step in 0..5 {
-                let j = (round + step) % 5;
+        for round in 0..24 {
+            for step in 0..6 {
+                let j = (round + step) % 6;
                 let out = outputs[j].as_mut_ptr();
                 let start = Instant::now();
                 for _ in 0..reps {
@@ -645,12 +645,13 @@ fn profile_offsets() {
                             1 => call!(1),
                             2 => call!(2),
                             3 => call!(3),
-                            _ => call!(4),
+                            4 => call!(4),
+                            _ => call!(6),
                         }
                     }
                     black_box(&outputs[j]);
                 }
-                if round >= 5 {
+                if round >= 6 {
                     times[j].push(start.elapsed().as_nanos() as f64 / (reps * n) as f64);
                 }
             }
@@ -661,11 +662,11 @@ fn profile_offsets() {
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
         }
-        let [old, one, two, three, four] = times.map(|mut v| {
+        let [old, one, two, three, four, combined] = times.map(|mut v| {
             v.sort_by(f64::total_cmp);
-            v[7]
+            (v[8] + v[9]) * 0.5
         });
-        println!("offsets n={n} r={rows} ns/row base={old:.1} wide={one:.1} perm={two:.1} both={three:.1} shared={four:.1}");
+        println!("offsets n={n} r={rows} ns/row base={old:.1} wide={one:.1} perm={two:.1} both={three:.1} shared={four:.1} combined={combined:.1}");
     }
 }
 
