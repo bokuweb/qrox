@@ -560,6 +560,17 @@ fn nano_mixed_sequence_real() -> Result<()> {
     )
 }
 
+#[test]
+#[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
+fn nano_recurrent_replay_real() -> Result<()> {
+    compare_copy(
+        &[SEQUENCE_PROMPT, REPEATED_FIELD_PROMPT],
+        &["stock", "sequence", "replay"],
+        "31",
+        64,
+    )
+}
+
 #[cfg(test)]
 fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> Result<()> {
     let model = std::env::var_os("QROX_NANO_MODEL").ok_or("set QROX_NANO_MODEL")?;
@@ -580,12 +591,15 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
             .env("QROX_PORT", port.to_string())
             .env("QROX_NANO_MMAP", "1")
             .env_remove("QROX_NANO_COPY")
+            .env_remove("QROX_COPY_REPLAY")
+            .env("QROX_NANO_REPLAY", if mode == "replay" { "1" } else { "0" })
             .env_remove("QROX_NANO_MTP")
             .env_remove("QROX_ADAPT_COPY")
             .env(
                 "QROX_NANO_CONSENSUS",
                 match mode {
                     "consensus" => "1",
+                    "replay" => "sequence",
                     "anchor" | "hybrid" | "sequence" => mode,
                     _ => "0",
                 },
@@ -610,12 +624,23 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
                 .env("QROX_NANO_PIN_Q8", "1");
         } else if matches!(
             mode,
-            "suffix" | "consensus" | "anchor" | "hybrid" | "sequence"
+            "suffix" | "consensus" | "anchor" | "hybrid" | "sequence" | "replay"
         ) {
             cmd.env("QROX_NANO_COPY", depth);
         }
+        if mode == "replay" {
+            cmd.stderr(Stdio::piped());
+        }
         let mut server = Server(cmd.spawn()?);
+        let replay_log = server.0.stderr.take().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let mut log = String::new();
+                stderr.read_to_string(&mut log).unwrap();
+                log
+            })
+        });
         server.ready(port, Instant::now())?;
+        let mut partial = false;
         for (i, text) in prompts.iter().enumerate() {
             let prompt = post_json(port, "tokenize", json!({"content":text,"add_special":true}))?;
             let reply = post_json(
@@ -628,6 +653,11 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
             if mode == "stock" {
                 reference.push(tokens.clone());
             } else {
+                if mode == "replay" {
+                    let proposed = reply["timings"]["draft_n"].as_u64().unwrap_or(0);
+                    let accepted = reply["timings"]["draft_n_accepted"].as_u64().unwrap_or(0);
+                    partial |= accepted > 0 && accepted < proposed;
+                }
                 if mode == "multi" {
                     let accepted = reply["timings"]["draft_n_accepted"].as_u64().unwrap_or(0);
                     assert!(accepted >= 60, "expected at most three verification calls");
@@ -636,7 +666,17 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
             }
             eprintln!("mode={mode} prompt={i} timings={}", reply["timings"]);
         }
+        if mode == "replay" {
+            assert!(partial, "expected both accepted and rejected candidates");
+        }
         eprintln!("mode={mode} peak_rss={}", server.finish()?);
+        if let Some(reader) = replay_log {
+            let marker = format!("QROX_NANO_REPLAY active={depth}");
+            assert!(
+                reader.join().unwrap().lines().any(|line| line == marker),
+                "missing {marker}"
+            );
+        }
     }
     Ok(())
 }
