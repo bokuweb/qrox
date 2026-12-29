@@ -2126,7 +2126,7 @@ fn fused_convolution_and_packing_match_each_step() {
             KEEP_SIX.set(tile >= 2);
             PREFETCH_SIX.set(tile == 3);
         });
-        let packed = pool.install(|| {
+        let (packed, prefix) = pool.install(|| {
             let inputs = layer.temporal_inputs(&mut fused.history, &bas, &projected);
             let packed = layer.temporal_heads(&mut fused.state, &inputs, tile != 0, 6);
             let mut draft = Cache {
@@ -2140,7 +2140,29 @@ fn fused_convolution_and_packing_match_each_step() {
                 assert_eq!(a.scale, b.scale);
                 assert_eq!(a.values, b.values);
             }
-            packed
+            // Each tile exercises a different live width, with the same
+            // checkpoint as the full scan and no writes to the suffix.
+            let steps = tile + 2;
+            let mut prefix = before.clone();
+            let short = layer.temporal_heads(&mut prefix.state, &inputs, tile != 0, steps);
+            draft.state.0.fill(f32::NAN);
+            let short_direct = layer.direct_heads(&mut draft, &inputs, steps);
+            assert!(draft.state.0 == prefix.state.0);
+            for result in [&short, &short_direct] {
+                for (a, b) in result[..steps]
+                    .iter()
+                    .flatten()
+                    .zip(packed.iter().flatten())
+                {
+                    assert_eq!(a.scale, b.scale);
+                    assert_eq!(a.values, b.values);
+                }
+                assert!(result[steps..]
+                    .iter()
+                    .flatten()
+                    .all(|b| b.scale == [0; 2] && b.values == [0; 32]));
+            }
+            (packed, prefix.state)
         });
         for (t, blocks) in packed.iter().enumerate() {
             let inp = layer.convolve(
@@ -2149,6 +2171,9 @@ fn fused_convolution_and_packing_match_each_step() {
                 projected.iter().map(|r| r[t]).collect(),
             );
             let mut y = serial.state.step::<true>(&inp);
+            if t + 1 == tile + 2 {
+                assert!(serial.state.0 == prefix.0);
+            }
             for direct in [false, true] {
                 let mut recovered = fused.clone();
                 recovered.projected.push((bas, projected.clone()));
