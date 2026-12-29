@@ -947,3 +947,34 @@ DYLD_LIBRARY_PATH="$PWD/build/qrox/bin" LD_LIBRARY_PATH="$PWD/build/qrox/bin" bu
 ```sh
 QROX_NANO_PACK16=test-scalar QROX_NANO_PREPARE=1 cargo test --locked --example nano_probe nano_suffix_replay -- --ignored --nocapture
 ```
+
+### PACK16 のワーカー分割をまとめる実験
+
+`QROX_NANO_PACK16=1 QROX_NANO_RANGES=1` で有効。後者の既定値は無効。
+入力が 8 トークン以下なら、担当する入力数が同じ Expert ごとに出力の 16 行タイルを連結したとみなし、
+ワーカー数で均等に区切る。各 Expert の重み自体は移動しない。80 Expert を超えた場合などは通常の分割へ戻る。
+サーバーでの目印は `packed16 ranges active`。縮小モデルのツール呼び出しを PREPARE 併用で確認した。
+
+32 分割、単独 10 Expert なら 1 射影あたりの処理区間は全ワーカー合計 320 → 40。
+8 入力で 56 Expert が 1 列、12 Expert が 2 列なら 2176 → 120。
+読む重みの総量は同じ。1〜96 スレッドの 10 通りで欠落・重複と列数別の負荷の差をテストする。
+
+[4 ワーカー、Xeon 6975P-C](https://github.com/bokuweb/qrox/actions/runs/52568695106)
+で PACK16 の通常分割と比較した。単独の UP / DOWN は 0.355 / 0.332 → 0.361 / 0.332 ms、
+8 入力分散時は 2.589 / 2.782 → 2.802 / 3.033 ms。呼び出し回数の削減だけでは改善しなかった。
+
+`mxfp4::profile_routed` の batch と ranges を比較する。後者では分割計画の時間を含む。
+`QROX_PROFILE_SPLIT32=1` では 32 分割を最大 4 ワーカーで順に処理する。
+32 コアの帯域競合や同期待ちは再現できない。いずれも合成重みの単一層で、生成速度ではない。
+
+[EPYC 9V74、4 ワーカー](https://github.com/bokuweb/qrox/actions/runs/52568809860)
+での 32 分割再生。各射影の中央値を合計した比較。単位は ms。
+
+| 入力 | 通常 UP + DOWN | RANGES UP + DOWN | 通常 / RANGES |
+|---|---:|---:|---:|
+| 単独 | 0.269 + 0.286 | 0.273 + 0.263 | 1.035 |
+| 8 入力分散 | 2.432 + 2.492 | 2.439 + 2.423 | 1.013 |
+| 8 入力全共有 | 1.152 + 1.154 | 1.157 + 1.161 | 0.995 |
+
+同じ実行の 4 分割では単独 0.529 → 0.530 ms、分散 4.727 → 4.835 ms。
+32 分割での単独 DOWN の差は 0.023 ms。UP の改善は見られず、設定の既定値は変更しない。
