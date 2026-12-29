@@ -892,3 +892,31 @@ UP は 2.994 → 2.879 ms、DOWN は 3.075 → 2.959 ms。ともに約 1.04 倍�
 出力領域は再利用し、従来版はタイル順で保存する。全層の重みをストリーミングする負荷、
 実際の出力先への散布、ルーティング、Attention、サンプリングは再現していない。
 標準 llama.cpp との生成速度比較には実モデルの測定が別途必要。
+
+### PACK16 の起動時メモリと入力の量子化
+
+`QROX_NANO_PACK16=1` と mmap を併用した Nano では、元 GGUF 全体の先読みを止める。
+CPU_REPACK への同期変換後、各 MXFP4 Expert テンソルに完全に含まれる元ファイルのページだけに
+`MADV_DONTNEED` を指定する。両端の共有ページは対象外。マッピングは有効なまま残り、OS のページキャッシュは別に存在する。
+mlock、テンソル検証中、または `QROX_NANO_STREAM_PACK=0` の場合は従来の読み込みに戻る。
+この変更でも変換先の常駐メモリは必要。実モデルのピーク RSS は未測定。
+
+[Linux EPYC 9V45 の合成測定](https://github.com/bokuweb/qrox/actions/runs/52566800286)。
+`cargo run --locked --release --example nano_pack_rss` は 25.5 MiB × 16 テンソルで同じ解放手順を再現する。
+別プロセスで 408 MiB を変換し、ピーク RSS は 819.2 → 436.8 MiB、読み込みは 200.6 → 182.1 ms。
+出力チェックサムは一致。ファイル作成は時間外で、ストレージからのコールド起動ではない。
+M1 Pro では両方とも 818.8 MiB。OS によって解放要求の効果が異なる。
+縮小 GGUF のサーバーでも `--verbose` で `packed16 source advised` が UP と DOWN の各 26,722,304 バイトで出ることを確認した。
+同じ EPYC で 51 MiB の再配置を 8 回ずつ交互に測定した中央値は、4 行ずつ SSE2 で転置すると
+UP 8.161 → 4.989 ms、DOWN 8.104 → 5.640 ms。これは出力を確保した後の変換時間。
+
+入力が 8 トークンを超える PACK16 では、Q8_0 変換をトークンと選択 Expert の積で分割する。
+M1 Pro の 4 ワーカーで ggml の量子化関数を呼び、2 通りの分割で全出力バイトを比較。
+512 トークンで UP は 151.08 → 73.04 µs、DOWN は 1993.17 → 1080.25 µs。
+8 トークンでは 30.08 → 31.96 µs、74.29 → 76.29 µs だったため、8 以下は従来の分割を維持した。
+この計測はスレッド同期込みで、行列積とルーティングは含まない。どの数値も生成 tok/s の倍率ではない。
+
+```sh
+rustc --edition 2021 -O profiles/nano_quant.rs -L build/qrox/bin -l dylib=ggml-cpu -o build/quant
+DYLD_LIBRARY_PATH="$PWD/build/qrox/bin" LD_LIBRARY_PATH="$PWD/build/qrox/bin" build/quant
+```
