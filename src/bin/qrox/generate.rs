@@ -4008,7 +4008,10 @@ impl Model {
             }
         };
         let schedule = schedule_for(execution.live_gdn);
-        let qsa_schedule = schedule_for(execution.live_qsa);
+        // Four/five-column Q8 regressed on EPYC 9V74. On M1 Pro the
+        // five-column result varied with context length and system load.
+        let qsa_limit = if cfg!(target_arch = "aarch64") { 4 } else { 3 };
+        let qsa_schedule = schedule_for(execution.live_qsa && execution.verify_live <= qsa_limit);
         // Share experts across six sequences of six positions or one sequence of 36.
         let columns = if execution.adaptive
             && N == 1

@@ -676,3 +676,30 @@ env -u QROX_FIRST_SHARD RUSTFLAGS="-C target-cpu=native" cargo test --locked --r
 ```
 
 [同型 Xeon での再測定](https://github.com/bokuweb/qrox/actions/runs/52435459763) でも、2位置で1.89〜1.91倍、3位置で1.50〜1.56倍、4位置で1.20〜1.32倍、5位置で1.09〜1.11倍となった。
+
+## QSAの検証幅を絞る
+
+`QROX_DRAFT_TRIM=1 QROX_LIVE_QSA=1` は単独生成で候補の検証が先頭の数位置に絞られた場合に、QSA の QKV 射影、KV への書き込み、Attention、出力射影をその位置だけ実行する。専用の重みは追加しない。6列専用のパネルを使う場合は従来の6位置計算に戻す。GDN の短縮とは独立に切り替えられる。既定は無効。グループ計算と複数スレッドが必要。独立した6件の並列生成には適用されない。
+
+4スレッドで QSA 1層の6位置計算と短縮版の実行順を交互に入れ替え、準備5回を除いた21回の中央値を µs で示す。入力と初期 KV は合成。開始位置956は密な Attention、4097は4位置単位のプールを選択する疎な Attention。各回で1〜検証幅の位置を順に確定して、別の入力をさらに1位置与えた。確定処理とその次の1位置は計測に含めない。最初の2回は位置を順番に処理し、残りは `QROX_QSA_CAUSAL=1` 相当。全26回で先頭の有効な出力と次の出力が有限かつビット単位で一致し、KV とプールの内容も一致した。
+
+| CPU | 開始位置 | 2位置 | 3位置 | 4位置 | 5位置 |
+|---|---:|---:|---:|---:|---:|
+| M1 Pro | 956 | 3107→1428 | 3126→1673 | 3524→2359 | 4584→3385 |
+| M1 Pro | 4097 | 8216→3449 | 7833→3473 | 5879→4268 | 6529→6820 |
+| EPYC 9V74 | 956 | 41535→14705 | 41571→21612 | 41624→44550 | 41559→56100 |
+| EPYC 9V74 | 4097 | 44661→15806 | 44626→23599 | 44681→46725 | 44679→59093 |
+
+M1 Pro は UD-Q4_K_M の第3層の実重み。高負荷下で再測定すると、2位置は2.18〜2.29倍、3位置は1.83〜2.22倍、4位置は1.05〜1.70倍、5位置は1.09〜1.10倍だった。[EPYC 9V74](https://github.com/bokuweb/qrox/actions/runs/52436090429) は GitHub Actions の合成重み。c7a.8xlarge での全モデルの測定は保留中。
+
+ベンチは2〜5位置を強制して比較する。実際の生成では、EPYC で4〜5位置が遅く、M1 Pro の5位置も結果が安定しなかったため、AArch64 は2〜4位置、それ以外は2〜3位置だけを短縮する。長い候補を切り捨てず、上限を超えた場合は QSA を6位置計算する。
+
+```sh
+QROX_FIRST_SHARD="${QROX_FIRST_SHARD:?}" cargo test --locked --release --bin qrox profile_live_qsa -- --ignored --nocapture
+env -u QROX_FIRST_SHARD RUSTFLAGS="-C target-cpu=native" cargo test --locked --release --bin qrox profile_live_qsa -- --ignored --nocapture
+
+# 生成時に同じ重みで切り替える例
+QROX_MMAP_Q8=1 QROX_THREADS=4,4,4,4 QROX_DRAFT_TRIM=1 QROX_LIVE_QSA=0,1,1,0 \
+  QROX_QSA_CAUSAL=1 QROX_DFLASH=build/dflash/model.safetensors QROX_DRAFT_TRACE=1 \
+  QROX_PREDICT=13 target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/story.ids
+```
