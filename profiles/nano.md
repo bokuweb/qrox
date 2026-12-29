@@ -1563,3 +1563,44 @@ qrox 設定間の差。常駐時の効果は未確認で既定値は維持。
 幅 14 の 4 グラフでは延べ 15,680 選択が 7,369 個、幅 6 は 1,680 が
 1,131 個、幅 1 は 280 個。全体で 8,780 / 17,640。
 shared_pct は重複選択の比率で、実際のメモリ転送削減率は測っていない。
+
+### PACK16 の作業分割を幅 16 まで延長
+
+`QROX_NANO_PACK16=1 QROX_NANO_RANGES=16` で幅 9〜16 にも同じ分割を適用。
+`RANGES=1` は従来の幅 8 以下を維持する。追加経路のログは
+`packed16 ranges active (9-16)`。幅 16 または 160 Expert を超える場合は
+従来の Expert 単位の分割に戻る。mmap の先読みとは別の設定。
+
+`cargo test --locked --lib mxfp4::route` の合成ケースは 14 列、
+各 10 選択、1〜5 列を担当する Expert を順に 26、20、10、6、4 個とした。
+32 ワーカーで UP、DOWN とも各 2,112 区間から 212 区間に減り、各ワーカーの
+担当行数を入力列数で重み付けした合計は等しい。区間数は処理時間を表さない。
+
+縮小モデルで `QROX_NANO_PACK16=test-scalar QROX_NANO_PREPARE=1 QROX_NANO_RANGES=16`
+を設定して `nano_suffix_replay` を実行し、幅 9〜16 のログとツール名・引数・EOS
+の ID 一致を確認した。AVX-512 実機でのこの設定の速度は未測定。
+
+### 3 種の継続生成での実モデル比較（トレースなし）
+
+M1 Pro 32 GiB、Nano 95B MXFP4、単独、4 スレッド、temperature 0、各 64 出力。
+標準版、qrox の順に各 1 回、サーバー起動を除いた timings を合計した。
+双方 mmap、no-repack、no-warmup。qrox は sequence 15、HINT_PAIR=16。
+この比較は PACK16 と RANGES を使用していない。
+
+| 継続生成 | 入力列数 | 標準 入力/生成 秒 | qrox 入力/生成 秒 | 採用/提案 |
+| --- | ---: | ---: | ---: | ---: |
+| JSON | 47 | 29.93 / 26.40 | 14.12 / 7.41 | 57/57 |
+| Rust | 75 | 35.80 / 39.72 | 19.51 / 12.99 | 51/52 |
+| 仏訳 | 33 | 30.13 / 50.78 | 15.25 / 15.08 | 26/26 |
+
+生成 116.90 → 35.48 秒（3.30 倍）、入力込み 212.77 → 84.36 秒（2.52 倍）。
+生成トークン ID 192/192 一致。仏訳では途中から入力が繰り返された。
+反復に有利な短い例で、翻訳品質やチャットでの速度を評価したものではない。
+OS キャッシュの順序効果や標準版実行中の短いビルドの影響は分離していない。
+
+```sh
+QROX_NANO_MODEL=/path/to/Nano-MXFP4.gguf QROX_THREADS=4 QROX_NANO_BATCH_THREADS=4 \
+QROX_NANO_MXFP4=1 QROX_NANO_QUEUE=1 QROX_NANO_HEAD=1 QROX_NANO_DENSE=1 \
+QROX_NANO_PIPELINE=1 QROX_NANO_HINT_PAIR=16 QROX_NANO_PIN_Q8=1 \
+cargo test --locked --example nano_probe nano_mixed_sequence_real -- --ignored --nocapture
+```

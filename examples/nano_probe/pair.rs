@@ -502,6 +502,21 @@ fn nano_sequence_real() -> Result<()> {
     )
 }
 
+#[test]
+#[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
+fn nano_mixed_sequence_real() -> Result<()> {
+    compare_copy(
+        &[
+            "[{\"code\":\"A01\",\"status\":\"available\",\"price\":11},{\"code\":\"A02\",\"status\":\"available\",\"price\":12},{\"code\":\"A03\",\"status\":\"available\",\"price\":13},{\"code\":\"A04\"",
+            "fn read_u8(input: &[u8]) -> u8 {\n    u8::from_le_bytes(input[..1].try_into().unwrap())\n}\n\nfn read_u16(input: &[u8]) -> u16 {\n    u16::from_le_bytes(input[..2].try_into().unwrap())\n}\n\nfn read_u32(input: &[u8])",
+            "Translate the following paragraph into French:\nThe old bridge across the river was rebuilt last year. Local residents are now able to walk to the market again.\nTranslation:",
+        ],
+        &["stock", "sequence"],
+        "15",
+        64,
+    )
+}
+
 #[cfg(test)]
 fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> Result<()> {
     let model = std::env::var_os("QROX_NANO_MODEL").ok_or("set QROX_NANO_MODEL")?;

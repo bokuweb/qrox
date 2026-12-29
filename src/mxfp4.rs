@@ -856,7 +856,7 @@ fn nano_task_coverage() {
                 });
                 let mut tasks = [u32::MAX; 512];
                 let n = expert_tasks(&counts, tiles, workers, &mut tasks);
-                assert_eq!(n, tasks.iter().sum());
+                assert_eq!(n, tasks.iter().sum::<u32>());
                 assert!(n <= 8 * workers + active as u32);
                 for (&count, &parts) in counts.iter().zip(&tasks) {
                     assert_eq!(parts == 0, count == 0);
