@@ -615,10 +615,66 @@ pub mod packed {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn finish_pairs<const R: usize>(
+        acc: [[core::arch::x86_64::__m512; 3]; R],
+        out: &mut [[f32; 6]; R],
+    ) {
+        use core::arch::x86_64::*;
+        const {
+            assert!(R % 2 == 0);
+        }
+        for (ab, dst) in acc
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<2>().0)
+        {
+            // Each 128-bit lane carries one of A-even, A-odd, B-even,
+            // B-odd. Reduce 8 -> 4 -> 2 -> 1 in the original order.
+            unsafe {
+                let four = |i: usize| {
+                    let (a, b) = (ab[0][i], ab[1][i]);
+                    _mm512_add_ps(
+                        _mm512_shuffle_f32x4::<0xdd>(a, b),
+                        _mm512_shuffle_f32x4::<0x88>(a, b),
+                    )
+                };
+                let (u, v, w) = (four(0), four(1), four(2));
+                let a = _mm512_add_ps(
+                    _mm512_shuffle_ps::<0x44>(u, v),
+                    _mm512_shuffle_ps::<0xee>(u, v),
+                );
+                let b = _mm512_add_ps(w, _mm512_permute_ps::<0x4e>(w));
+                let r = _mm512_add_ps(
+                    _mm512_shuffle_ps::<0x88>(a, b),
+                    _mm512_shuffle_ps::<0xdd>(a, b),
+                );
+                let order = _mm512_setr_epi32(0, 4, 1, 5, 2, 6, 8, 12, 9, 13, 10, 14, 0, 0, 0, 0);
+                // Only the twelve floats in the two complete output rows are written.
+                _mm512_mask_storeu_ps(
+                    dst.as_flattened_mut().as_mut_ptr(),
+                    0xfff,
+                    _mm512_permutexvar_ps(order, r),
+                );
+            }
+        }
+    }
+
     // Keep the three activation pairs live, consuming one weight
     // row at a time. No panel copy or unsigned weight storage.
     #[cfg(target_arch = "x86_64")]
     pub fn apply_stream<const R: usize>(
+        w: &[Block],
+        p: &[Corrected],
+        out: &mut [[f32; 6]],
+    ) -> bool {
+        stream_kernel::<R, false>(w, p, out)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn stream_kernel<const R: usize, const PAIRED: bool>(
         w: &[Block],
         p: &[Corrected],
         out: &mut [[f32; 6]],
@@ -663,7 +719,11 @@ pub mod packed {
                         }
                     }
                 }
-                *y = reduce6(acc);
+                if PAIRED {
+                    finish_pairs(acc, y);
+                } else {
+                    *y = reduce6(acc);
+                }
             }
         }
         apply_corrected::<2>(rows.remainder(), p, tail)
@@ -1518,6 +1578,59 @@ mod panel_reduce {
             values: core::array::from_fn(|j| ((i * 71 + j * 29 + i * j) ^ (i >> 3)) as i8),
         }
     }
+    #[test]
+    #[ignore]
+    fn profile_stream_finish() {
+        for (n, rows) in [
+            (8, 8192),
+            (16, 2048),
+            (64, 12288),
+            (128, 2048),
+            (64, 248320),
+        ] {
+            let w: Vec<_> = (0..n * rows).map(block).collect();
+            let x: Vec<_> = (0..6 * n).map(|i| block(701 + i)).collect();
+            let p: Vec<_> = packed::corrected(&x).collect();
+            let mut gold = std::vec![[0.;6]; rows];
+            let mut out = gold.clone();
+            let mut times: [Vec<_>; 2] = Default::default();
+            let mut ratios = Vec::new();
+            for round in 0..15 {
+                let mut ns = [0; 2];
+                for mode in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    let ok = if mode == 0 {
+                        packed::stream_kernel::<6, false>(black_box(&w), &p, &mut gold)
+                    } else {
+                        packed::stream_kernel::<6, true>(black_box(&w), &p, &mut out)
+                    };
+                    ns[mode] = start.elapsed().as_nanos();
+                    assert!(ok);
+                }
+                assert!(gold
+                    .iter()
+                    .zip(&out)
+                    .all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+                if round >= 2 {
+                    for i in 0..2 {
+                        times[i].push(ns[i]);
+                    }
+                    ratios.push(ns[0] as f64 / ns[1] as f64);
+                }
+            }
+            ratios.sort_by(f64::total_cmp);
+            std::println!(
+                "stream_finish width={} rows={rows} ns={:?} speedup={:.4}",
+                n * 32,
+                times.map(|mut a| {
+                    a.sort();
+                    a[6]
+                }),
+                ratios[6]
+            );
+        }
+    }
+
     fn compare<const B: usize>(count: usize, rounds: usize) {
         let weights: Vec<_> = (0..count)
             .map(|p| {
