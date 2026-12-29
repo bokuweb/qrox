@@ -722,3 +722,71 @@ fn for_columns<const C: usize>() {
         );
     }
 }
+
+#[test]
+#[ignore = "stream eight distinct output-head slices on one worker"]
+fn profile_streaming() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    const N: usize = 8192;
+    const SLICES: usize = 8;
+    let block = |i: usize| Block {
+        scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
+    };
+    let x: [[Block; 96]; 8] = core::array::from_fn(|c| core::array::from_fn(|k| block(91 * c + k)));
+    let w: Vec<_> = (0..N * 96 * SLICES).map(block).collect();
+    for cols in [1, 8] {
+        let mut results = core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; N * SLICES * cols]);
+        let mut times: [Vec<f64>; 4] = core::array::from_fn(|_| Vec::new());
+        for round in 0..15 {
+            for step in 0..4 {
+                let j = (round + step) % 4;
+                let start = Instant::now();
+                for (tile, y) in w
+                    .chunks_exact(N * 96)
+                    .zip(results[j].chunks_exact_mut(N * cols))
+                {
+                    let dst = y.as_mut_ptr();
+                    match (cols, j) {
+                        (1, 0) => {
+                            matvec(tile, &x[0], y);
+                        }
+                        (1, 1) => {
+                            matvec_rows::<8>(tile, &x[0], y);
+                        }
+                        (1, 2) => single_zmm::<2, 96>(tile, &x[0], y),
+                        (1, _) => single_zmm::<4, 96>(tile, &x[0], y),
+                        // Each output slice holds exactly eight columns at stride N.
+                        (_, 0) => unsafe {
+                            nano_split(tile, x.as_flattened(), dst, black_box(8), N)
+                        },
+                        (_, 1) => unsafe { paired::<1, 8, 96>(tile, &x, dst, N) },
+                        (_, 2) => unsafe { paired::<2, 8, 96>(tile, &x, dst, N) },
+                        _ => unsafe { paired::<4, 8, 96>(tile, &x, dst, N) },
+                    }
+                    black_box(y);
+                }
+                if round >= 3 {
+                    times[j].push(start.elapsed().as_nanos() as f64 / (N * SLICES) as f64);
+                }
+            }
+            for result in &results[1..] {
+                assert!(result
+                    .iter()
+                    .zip(&results[0])
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        let medians = times.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            (v[5] + v[6]) / 2.
+        });
+        let names = if cols == 1 {
+            "old/ymm8/z4/z8"
+        } else {
+            "split/r1/r2/r4"
+        };
+        println!("streaming 204 MiB cols={cols} ns/row {names} {medians:.1?}");
+    }
+}
