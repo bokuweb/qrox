@@ -2107,7 +2107,7 @@ pub unsafe extern "C" fn qrox_nano_project(
     if columns == 8 && n >= 96 {
         // All eight complete inputs are contiguous. Pack only for workers
         // with enough output rows to amortize conversion of 768 blocks.
-        return nano8::eight::<1>(weights, &*x.cast::<[[Block; 96]; 8]>(), y, stride);
+        return nano8::project8(weights, &*x.cast::<[[Block; 96]; 8]>(), y, stride);
     }
     nano_split(weights, inputs, y, columns, stride);
 }

@@ -69,15 +69,74 @@ struct Inputs {
     scales: [f32; 8],
 }
 
+// Safety: eight disjoint columns with room for w.len()/96 rows each.
+// Keep the scratch private (27 KiB) and handle odd slices without a tail copy.
+pub(super) unsafe fn project8(w: &[Block], x: &[[Block; 96]; 8], y: *mut f32, stride: usize) {
+    let n = w.len() / 96;
+    if n <= 288 && n % 2 == 0 {
+        paired::<2>(w, x, y, stride);
+    } else {
+        paired::<1>(w, x, y, stride);
+    }
+}
+
+// Pair two columns in one ZMM register. Each half retains exactly the
+// eight integer partial sums and FMA order of the 256-bit path.
+#[inline(never)]
+unsafe fn paired<const R: usize>(w: &[Block], x: &[[Block; 96]; 8], y: *mut f32, stride: usize) {
+    debug_assert_eq!(w.len() % (R * 96), 0);
+    let inputs: [Inputs; 96] = core::array::from_fn(|k| Inputs {
+        values: core::array::from_fn(|c| x[c][k].values.map(|v| v ^ i8::MIN)),
+        scales: core::array::from_fn(|c| x[c][k].factor()),
+    });
+    for (i, tile) in w.chunks_exact(R * 96).enumerate() {
+        let mut sums = [[_mm512_setzero_ps(); 4]; R];
+        for (k, a) in inputs.iter().enumerate() {
+            let weights: [_; R] = core::array::from_fn(|r| {
+                let b = tile.get_unchecked(r * 96 + k);
+                let v = _mm256_loadu_si256(b.values.as_ptr().cast());
+                (
+                    _mm512_broadcast_i64x4(v),
+                    _mm512_broadcast_i64x4(b.bias(v)),
+                    _mm512_set1_ps(b.factor()),
+                )
+            });
+            for c in 0..4 {
+                let xv = _mm512_loadu_si512(a.values.as_ptr().add(2 * c).cast());
+                let scale = _mm512_mask_blend_ps(
+                    0xff00,
+                    _mm512_set1_ps(a.scales[c * 2]),
+                    _mm512_set1_ps(a.scales[c * 2 + 1]),
+                );
+                for r in 0..R {
+                    let (v, bias, d) = weights[r];
+                    let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, xv, v));
+                    sums[r][c] = _mm512_fmadd_ps(dot, _mm512_mul_ps(d, scale), sums[r][c]);
+                }
+            }
+        }
+        for (r, row) in sums.into_iter().enumerate() {
+            for (c, pair) in row.into_iter().enumerate() {
+                let parts = [
+                    _mm512_castps512_ps256(pair),
+                    _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(pair))),
+                ];
+                for (j, v) in parts.into_iter().enumerate() {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    y.add((2 * c + j) * stride + i * R + r)
+                        .write(_mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b))));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 // Caller supplies full R-row tiles, with stride >= row count and eight
 // disjoint output columns. The 27 KiB scratch is private to this worker.
 #[inline(never)]
-pub(super) unsafe fn eight<const R: usize>(
-    w: &[Block],
-    x: &[[Block; 96]; 8],
-    y: *mut f32,
-    stride: usize,
-) {
+unsafe fn eight<const R: usize>(w: &[Block], x: &[[Block; 96]; 8], y: *mut f32, stride: usize) {
     let inputs: [Inputs; 96] = core::array::from_fn(|k| Inputs {
         values: core::array::from_fn(|c| x[c][k].values.map(|v| v ^ i8::MIN)),
         scales: core::array::from_fn(|c| x[c][k].factor()),
@@ -133,9 +192,9 @@ fn profile_eight() {
                 for _ in 0..reps {
                     unsafe {
                         match j {
-                            0 => nano_split(&w, x.as_flattened(), out, 8, n),
-                            1 => eight::<1>(&w, &x, out, n),
-                            _ => eight::<2>(&w, &x, out, n),
+                            0 => eight::<1>(&w, &x, out, n),
+                            1 => paired::<1>(&w, &x, out, n),
+                            _ => paired::<2>(&w, &x, out, n),
                         }
                     }
                     black_box(&outputs[j]);
@@ -155,7 +214,7 @@ fn profile_eight() {
             v.sort_by(f64::total_cmp);
             v[7]
         });
-        println!("rows={n} ns/row split={old:.1} packed1={one:.1} packed2={two:.1} speedup1={:.3} speedup2={:.3}",old/one,old/two);
+        println!("rows={n} ns/row packed={old:.1} pair1={one:.1} pair2={two:.1} speedup1={:.3} speedup2={:.3}",old/one,old/two);
     }
 }
 
@@ -166,10 +225,10 @@ fn dispatch_boundaries() {
         scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
         values: core::array::from_fn(|j| (i * 79 + j * 53) as i8),
     };
-    let w: std::vec::Vec<_> = (0..97 * 96).map(block).collect();
+    let w: std::vec::Vec<_> = (0..289 * 96).map(block).collect();
     let x: [Block; 768] = core::array::from_fn(|i| block(i + 5));
-    for n in [95, 96, 97] {
-        let mut out = [f32::NAN; 8 * 100];
+    for n in [95, 96, 97, 288, 289] {
+        let mut out = [f32::NAN; 8 * 292];
         unsafe {
             qrox_nano_wide(
                 w.as_ptr(),
@@ -177,12 +236,12 @@ fn dispatch_boundaries() {
                 out.as_mut_ptr().add(1),
                 n,
                 8,
-                100,
+                292,
                 96,
             );
         }
-        for (col, input) in out.chunks_exact(100).zip(x.chunks_exact(96)) {
-            let mut expected = [0.; 97];
+        for (col, input) in out.chunks_exact(292).zip(x.chunks_exact(96)) {
+            let mut expected = [0.; 289];
             assert!(matvec(&w[..n * 96], input, &mut expected[..n]));
             assert!(col[0].is_nan() && col[n + 1..].iter().all(|v| v.is_nan()));
             assert!(col[1..=n]
