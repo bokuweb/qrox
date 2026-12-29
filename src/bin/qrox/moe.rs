@@ -512,6 +512,7 @@ thread_local! {
     pub(super) static IQ4_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARE_IQ4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q45_PLANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_BLOCKS4: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q45_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q45_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -551,6 +552,14 @@ fn project_k<const N: usize>(w: &[u8], x: &[Input], y: &mut [f32]) -> bool {
             2 if Q45_BLOCKS4.get() & 2 != 0 => {
                 return q45::matvec_blocks4::<N, 2>(w, x.try_into().unwrap(), y)
             }
+            _ => {}
+        }
+    }
+    #[cfg(feature = "runtime")]
+    if Q45_PLANES.get() {
+        match x.len() {
+            2 => return q45::matvec_planes::<N, 2, true>(w, x.try_into().unwrap(), y),
+            8 => return q45::matvec_planes::<N, 8, true>(w, x.try_into().unwrap(), y),
             _ => {}
         }
     }
@@ -4411,7 +4420,10 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let pair45 = std::env::var_os("QROX_PROFILE_PAIR45").is_some();
     let single45 = std::env::var_os("QROX_PROFILE_SINGLE45").is_some();
     let seeds = two && std::env::var_os("QROX_PROFILE_SEEDS").is_some();
-    let modes = if seeds {
+    let planes = std::env::var_os("QROX_PROFILE_Q45_PLANES").is_some();
+    let modes = if planes {
+        2
+    } else if seeds {
         7
     } else if two || pair45 || single45 {
         3
@@ -4448,7 +4460,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         for step in 0..modes {
             let mode = (i + step) % modes;
             pool.broadcast(|_| {
-                if pair45 || single45 {
+                if planes || pair45 || single45 {
                     crate::shared::SIMD_QUANT.set(true);
                     SHARE_Q45.set(true);
                     Q45_FOLD.set(true);
@@ -4460,7 +4472,9 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     Q6_FUSED.set(true);
                     Q6_FOLD.set(true);
                     Q6_TWO.set(PAIRED_WIDTHS);
-                    if single45 {
+                    if planes {
+                        Q45_PLANES.set(mode == 1);
+                    } else if single45 {
                         Q45_BLOCKS4.set([0, 1, 3][mode]);
                     } else {
                         Q45_TWO.set([0, 1 << 2, PAIRED_WIDTHS][mode]);
@@ -4587,6 +4601,26 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
 #[ignore = "one full FFN with synthetic weights and inputs"]
 fn profile_full_ffn() {
     for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
+        if std::env::var_os("QROX_PROFILE_Q45_PLANES").is_some() {
+            if kind != 14 {
+                let layer = if kind == 12 {
+                    synthetic_with_down(kind, size, (13, 176))
+                } else {
+                    synthetic_ffn(kind, size)
+                };
+                profile_routes::<1, 8>(
+                    &layer,
+                    kind,
+                    include_bytes!("../../../profiles/m1-qwen4/single.routes"),
+                );
+                profile_routes::<6, 48>(
+                    &layer,
+                    kind,
+                    include_bytes!("../../../profiles/m1-qwen4/six.routes"),
+                );
+            }
+            continue;
+        }
         if std::env::var_os("QROX_PROFILE_ROUTER_PAIR").is_some() {
             let layer = if kind == 12 {
                 synthetic_with_down(kind, size, (13, 176))
