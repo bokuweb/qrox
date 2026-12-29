@@ -333,6 +333,31 @@ fn packed_ffi_matches_raw_rows() {
                 k
             ));
         }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vl",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vbmi",
+            target_feature = "avx512bw"
+        ))]
+        {
+            let mut streamed = [f32::NAN; 34];
+            for rows in [16, 32] {
+                unsafe {
+                    stream(
+                        buf.as_ptr(),
+                        x.as_ptr(),
+                        streamed[1..].as_mut_ptr(),
+                        rows,
+                        k,
+                    );
+                }
+                assert!(streamed[0].is_nan() && streamed[rows + 1].is_nan());
+                for (a, b) in result[..rows].iter().zip(&streamed[1..]) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
         for (row, y) in w[..n].chunks_exact(17 * k).zip(result) {
             assert_eq!(y.to_bits(), super::reference(row, &x[..k]).to_bits());
         }

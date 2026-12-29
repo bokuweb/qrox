@@ -984,7 +984,7 @@ fn profile_routed() {
             }
             let prep_us = start.elapsed().as_secs_f64() * 1e6 / 500.;
             let sync = Barrier::new(threads + 1);
-            let mut runs = core::array::from_fn::<_, 7, _>(|_| Vec::new());
+            let mut runs = core::array::from_fn::<_, 8, _>(|_| Vec::new());
             let mut counts = [0i64; 256];
             counts[..singles].fill(1);
             counts[singles..singles + pairs].fill(2);
@@ -1007,12 +1007,12 @@ fn profile_routed() {
                         let mut packed_out = vec![0f32; 8 * rows];
                         let base = packed_out.as_mut_ptr();
                         let ys = core::array::from_fn::<_, 8, _>(|i| unsafe { base.add(rows * i) });
-                        for round in 0..35 {
-                            for mode in (0..7).map(|i| (round + i) % 7) {
+                        for round in 0..40 {
+                            for mode in (0..8).map(|i| (round + i) % 8) {
                                 sync.wait();
                                 for worker in (tid..parts).step_by(threads) {
                                     let mut spans = [route::Span::default(); 80];
-                                    let jobs = if mode == 4 {
+                                    let jobs = if mode == 4 || mode == 7 {
                                         unsafe {
                                             route::qrox_nano_route(
                                                 black_box(counts.as_ptr()),
@@ -1027,7 +1027,7 @@ fn profile_routed() {
                                         singles + pairs + shared
                                     };
                                     for job in 0..jobs {
-                                        let (i, first, n) = if mode == 4 {
+                                        let (i, first, n) = if mode == 4 || mode == 7 {
                                             let s = spans[job];
                                             (
                                                 s.expert as usize,
@@ -1097,7 +1097,7 @@ fn profile_routed() {
                                                         k,
                                                         step,
                                                     ));
-                                                } else if mode == 6 && step == 1 {
+                                                } else if mode >= 6 && step == 1 {
                                                     packed::stream(p, xs[c], ys[c], n, k);
                                                 } else if step == 1 {
                                                     packed::qrox_nano_packed_mv(
@@ -1123,22 +1123,22 @@ fn profile_routed() {
                         }
                     });
                 }
-                for round in 0..35 {
-                    for mode in (0..7).map(|i| (round + i) % 7) {
+                for round in 0..40 {
+                    for mode in (0..8).map(|i| (round + i) % 8) {
                         let start = Instant::now();
                         sync.wait();
                         sync.wait();
-                        if round >= 7 {
+                        if round >= 8 {
                             runs[mode].push(start.elapsed().as_secs_f64() * 1e3);
                         }
                     }
                 }
             });
-            let [mv, batch, raw, ready, ranges, wide, stream] = runs.map(|mut v| {
+            let [mv, batch, raw, ready, ranges, wide, stream, combined] = runs.map(|mut v| {
                 v.sort_by(f64::total_cmp);
-                (v[13] + v[14]) / 2.
+                (v[15] + v[16]) / 2.
             });
-            println!("routed K={k} workers={threads} parts={parts} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms ranges={ranges:.3}ms wide={wide:.3}ms stream={stream:.3}ms batch/stream={:.3} ready/wide={:.3} batch/ranges={:.3} prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",batch/stream,ready/wide,batch/ranges,batch/ready,raw/ready);
+            println!("routed K={k} workers={threads} parts={parts} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms ranges={ranges:.3}ms wide={wide:.3}ms stream={stream:.3}ms combined={combined:.3}ms ranges/combined={:.3} batch/stream={:.3} ready/wide={:.3} batch/ranges={:.3} prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",ranges/combined,batch/stream,ready/wide,batch/ranges,batch/ready,raw/ready);
         }
     }
 }
