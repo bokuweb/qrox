@@ -561,6 +561,7 @@ pub fn run(
     let branch_flags = flags("QROX_PREFIX_GROUPS", "0")?;
     let prefix_flags = flags("QROX_PREFIX", "1")?;
     let pairs8 = flags("QROX_SINGLE_PAIRS", "0")?;
+    let grouped_scales = flags("QROX_SINGLE_GROUP_SCALES", "0")?;
     let one_pack = std::env::var("QROX_PACK_SINGLE")
         .unwrap_or_else(|_| "0".into())
         .split(',')
@@ -1094,7 +1095,9 @@ pub fn run(
                 target_feature = "f16c",
                 target_feature = "fma"
             ));
+        let group_scales = pairs8 && grouped_scales[round % grouped_scales.len()];
         println!("single_pairs={pairs8}");
+        println!("single_group_scales={group_scales}");
         let pack_single = pack_single.ok_or_else(invalid)?;
         println!("pack_single={pack_single}");
         let window6 = window6s[round % window6s.len()];
@@ -1256,6 +1259,7 @@ pub fn run(
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);
             crate::parallel::SINGLE_PAIRS.set(pairs8);
+            crate::parallel::GROUP_SCALES.set(group_scales);
             crate::parallel::PACK_SINGLE.set(pack_single);
             crate::parallel::SINGLE_ROWS.set(single);
             crate::parallel::VERIFY_ROWS.set(score_rows);
