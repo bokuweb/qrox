@@ -64,6 +64,7 @@ pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
     }
 }
 thread_local! {
+    pub static GDN_ALIGN6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static VERIFY_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(64)};
     pub static Q8_TASKS: std::cell::Cell<usize> = const {std::cell::Cell::new(2)};
     pub static SINGLE_PAIRS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};

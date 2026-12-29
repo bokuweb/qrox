@@ -987,6 +987,56 @@ mod tests {
     }
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[repr(C, align(64))]
+struct SignedInput {
+    values: [i8; 32],
+    correction: [i32; 8],
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub struct AlignedSix<const B: usize> {
+    data: [[SignedInput; 6]; B],
+    scales: [[f32; 6]; B],
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+impl<const B: usize> AlignedSix<B> {
+    pub fn pack(x: &[Block]) -> Self {
+        assert_eq!(x.len(), 6 * B);
+        Self {
+            data: core::array::from_fn(|k| {
+                core::array::from_fn(|c| {
+                    let values = x[c * B + k].values;
+                    SignedInput {
+                        values,
+                        correction: lane_correction(&values),
+                    }
+                })
+            }),
+            scales: core::array::from_fn(|k| core::array::from_fn(|c| scale(&x[c * B + k]))),
+        }
+    }
+}
+
 // Sixteen rows of B quantized blocks each. Each cache line holds a pair of rows
 // with unsigned bytes ready for VPDPBUSD. Keep the original FP16 factors.
 #[cfg(all(
@@ -1161,9 +1211,34 @@ impl<const B: usize> Panel16<B> {
     }
 
     #[inline(always)]
+    pub fn score6_aligned<const P: usize>(&self, x: &AlignedSix<B>, out: &mut [[f32; 6]; 16]) {
+        self.score6_kernel::<P, B, 6, true>(
+            |k, c| {
+                let a = &x.data[k][c];
+                (&a.values, &a.correction, x.scales[k][c])
+            },
+            out,
+        )
+    }
+
     fn score6_impl<const PAIRS: usize, const K: usize, const C: usize, const WIDE: bool>(
         &self,
         x: &[[Single; 6]; B],
+        out: &mut [[f32; 6]; 16],
+    ) {
+        self.score6_kernel::<PAIRS, K, C, WIDE>(
+            |k, c| {
+                let a = &x[k][c];
+                (&a.values, &a.correction, a.scale)
+            },
+            out,
+        )
+    }
+
+    #[inline(always)]
+    fn score6_kernel<'a, const PAIRS: usize, const K: usize, const C: usize, const WIDE: bool>(
+        &self,
+        input: impl Fn(usize, usize) -> (&'a [i8; 32], &'a [i32; 8], f32),
         out: &mut [[f32; 6]; 16],
     ) {
         const {
@@ -1184,7 +1259,6 @@ impl<const B: usize> Panel16<B> {
                     let col0 = tile % (6 / C) * C;
                     let mut acc = partial[tile];
                     for k in start..start + K {
-                        let cols = &x[k][col0..col0 + C];
                         let s = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[k].as_ptr().cast()));
                         let mut scales = [_mm512_setzero_ps(); PAIRS];
                         let mut weights = [_mm512_setzero_si512(); PAIRS];
@@ -1198,14 +1272,13 @@ impl<const B: usize> Panel16<B> {
                             scales[r] = _mm512_permutexvar_ps(indices, s);
                             weights[r] = _mm512_loadu_si512(self.pairs[k][i].as_ptr().cast());
                         }
-                        for (v, input) in acc.iter_mut().zip(cols) {
-                            let bytes = _mm512_broadcast_i64x4(_mm256_loadu_si256(
-                                input.values.as_ptr().cast(),
-                            ));
-                            let correction = _mm512_broadcast_i64x4(_mm256_loadu_si256(
-                                input.correction.as_ptr().cast(),
-                            ));
-                            let factor = _mm512_set1_ps(input.scale);
+                        for (c, v) in acc.iter_mut().enumerate() {
+                            let (values, bias, scale) = input(k, col0 + c);
+                            let bytes =
+                                _mm512_broadcast_i64x4(_mm256_loadu_si256(values.as_ptr().cast()));
+                            let correction =
+                                _mm512_broadcast_i64x4(_mm256_loadu_si256(bias.as_ptr().cast()));
+                            let factor = _mm512_set1_ps(scale);
                             for r in 0..PAIRS {
                                 let d = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(
                                     correction, weights[r], bytes,
@@ -1486,6 +1559,29 @@ mod panel_reduce {
             );
         }
     }
+    #[test]
+    fn aligned_bits() {
+        fn check<const B: usize, const P: usize>() {
+            let rows: Vec<_> = (0..16 * B).map(block).collect();
+            let panel = Panel16::<B>::pack(&rows);
+            let raw: Vec<_> = (0..6 * B).map(|i| block(i + 391)).collect();
+            let packed =
+                core::array::from_fn(|k| core::array::from_fn(|c| Single::pack(&raw[c * B + k])));
+            let mut a = [[0.; 6]; 16];
+            let mut b = [[0.; 6]; 16];
+            panel.score6::<P>(&packed, &mut a);
+            panel.score6_aligned::<P>(&AlignedSix::pack(&raw), &mut b);
+            for (v, w) in a.as_flattened().iter().zip(b.as_flattened()) {
+                assert!(v.is_finite());
+                assert_eq!(v.to_bits(), w.to_bits());
+            }
+        }
+        check::<64, 2>();
+        check::<128, 2>();
+        check::<64, 4>();
+        check::<128, 4>();
+    }
+
     #[test]
     fn six_bits() {
         six::<8, 4, 8, 3>(7, 1);

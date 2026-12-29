@@ -1612,14 +1612,22 @@ impl Layer {
         if self.stripes.six != 0 {
             if input && self.stripes.input.enabled {
                 return if self.stripes.six == 2 {
-                    self.stripes.input.project6::<2>(x, y)
+                    if crate::parallel::GDN_ALIGN6.get() {
+                        self.stripes.input.project6_aligned::<2>(x, y)
+                    } else {
+                        self.stripes.input.project6::<2>(x, y)
+                    }
                 } else {
                     self.stripes.input.project6::<4>(x, y)
                 };
             }
             if !input && self.stripes.output.enabled {
                 return if self.stripes.six == 2 {
-                    self.stripes.output.project6::<2>(x, y)
+                    if crate::parallel::GDN_ALIGN6.get() {
+                        self.stripes.output.project6_aligned::<2>(x, y)
+                    } else {
+                        self.stripes.output.project6::<2>(x, y)
+                    }
                 } else {
                     self.stripes.output.project6::<4>(x, y)
                 };
@@ -3300,22 +3308,27 @@ fn profile_six_panels() {
             .sum()
     });
     let pack_us = start.elapsed().as_micros();
-    let mut caches: Vec<Vec<[Cache; 6]>> = (0..6)
+    let mut caches: Vec<Vec<[Cache; 6]>> = (0..8)
         .map(|_| (0..3).map(|_| Default::default()).collect())
         .collect();
-    let mut outputs = vec![vec![[[0.; 2048]; 6]; 3]; 6];
-    let mut times: [_; 6] = std::array::from_fn(|_| Vec::new());
-    for t in 0..36 {
+    let mut outputs = vec![vec![[[0.; 2048]; 6]; 3]; 8];
+    let mut times: [_; 8] = std::array::from_fn(|_| Vec::new());
+    for t in 0..40 {
         let x = std::array::from_fn(|i| sample(t * 6 + i));
-        for j in 0..6 {
-            let mode = (j + t) % 6;
+        for j in 0..8 {
+            let mode = (j + t) % 8;
             pool.broadcast(|_| {
-                crate::parallel::GDN_ZMM4.set((1..=3).contains(&mode));
-                crate::parallel::BIAS6.set(if mode >= 4 { mode + 6 } else { 0 });
+                crate::parallel::GDN_ALIGN6.set(mode >= 6);
+                crate::parallel::GDN_ZMM4.set(matches!(mode, 1..=3 | 6 | 7));
+                crate::parallel::BIAS6.set(if matches!(mode, 4 | 5) { mode + 6 } else { 0 });
             });
             for l in &mut layers {
                 assert_eq!(
-                    l.configure_projections(false, mode == 3, matches!(mode, 2 | 3)),
+                    l.configure_projections(
+                        false,
+                        matches!(mode, 3 | 7),
+                        matches!(mode, 2 | 3 | 6 | 7)
+                    ),
                     0
                 );
             }
@@ -3326,7 +3339,7 @@ fn profile_six_panels() {
                 }
                 start.elapsed().as_micros()
             });
-            if t >= 12 {
+            if t >= 16 {
                 times[mode].push(elapsed);
             }
         }
@@ -3354,7 +3367,7 @@ fn profile_six_panels() {
         v.sort_unstable();
         (v[11] + v[12]) / 2
     });
-    println!("gdn_six_independent layers=3 bytes={bytes} pack_us={pack_us} default_zmm4_input_both_stream4_stream6_us={med:?}");
+    println!("gdn_six_independent layers=3 bytes={bytes} pack_us={pack_us} default_zmm4_input_both_stream4_stream6_alignedinput_alignedboth_us={med:?}");
 }
 
 #[cfg(all(test, feature = "runtime"))]

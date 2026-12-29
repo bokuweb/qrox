@@ -492,7 +492,8 @@ pub fn run(
     let temporal6_flags = flags("QROX_GDN_TEMPORAL6", "0")?;
     let temporal_flags = flags("QROX_GDN_TEMPORAL", "0")?;
     let zmm4_flags = flags("QROX_GDN_ZMM4", "0")?;
-    if zmm4_flags.contains(&true) && !NATIVE_VNNI {
+    let align6_flags = flags("QROX_GDN_ALIGN6", "0")?;
+    if (align6_flags.contains(&true) || zmm4_flags.contains(&true)) && !NATIVE_VNNI {
         return Err(invalid());
     }
     let recover_flags = flags("QROX_GDN_RECOVER_PAIR", if NATIVE_VNNI { "1" } else { "0" })?;
@@ -868,7 +869,8 @@ pub fn run(
         let fused = fusion[round % fusion.len()];
         let prefetch6 = prefetch6_flags[round % prefetch6_flags.len()];
         let zmm4 = zmm4_flags[round % zmm4_flags.len()];
-        println!("gdn_zmm4={zmm4}");
+        let align6 = align6_flags[round % align6_flags.len()];
+        println!("gdn_zmm4={zmm4} gdn_align6={align6}");
         let keep = prefetch6 || keep_flags[round % keep_flags.len()];
         let recover_pair = recover_flags[round % recover_flags.len()];
         println!("gdn_keep6={keep} gdn_prefetch6={prefetch6} gdn_recover_pair={recover_pair}");
@@ -1191,6 +1193,7 @@ pub fn run(
             crate::parallel::VERIFY_ROWS.set(score_rows);
             crate::parallel::Q8_TASKS.set(tasks);
             crate::parallel::GDN_ZMM4.set(zmm4);
+            crate::parallel::GDN_ALIGN6.set(align6);
             crate::parallel::EXPAND_Q8.set(expand);
             crate::parallel::PACK_MIN_ROWS.set(min_rows)
         });

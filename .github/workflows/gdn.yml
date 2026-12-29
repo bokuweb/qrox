@@ -2,6 +2,10 @@ name: Rust GDN and router AVX-512
 on:
   workflow_dispatch:
     inputs:
+      aligned:
+        description: Compare aligned and interleaved GDN activations
+        type: boolean
+        default: false
       lazy12:
         description: Compare six-lane twelve-position GDN recovery
         type: boolean
@@ -47,6 +51,14 @@ jobs:
         env:
           RUSTFLAGS: -C target-cpu=native
         run: |
+          if [[ "${{ inputs.aligned }}" == true ]]; then
+            if ! grep -q avx512vnni "$RUNNER_TEMP/features"; then echo "VNNI unavailable"; exit 0; fi
+            cargo test --release --locked --lib aligned_bits
+            for rep in 1 2; do
+              cargo test --release --locked --bin qrox profile_six_panels -- --ignored --nocapture
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.lazy12 }}" == true ]]; then
             cargo test --release --locked --bin qrox short_batched_recovery_matches_serial
             export QROX_PROFILE_LAZY12=1

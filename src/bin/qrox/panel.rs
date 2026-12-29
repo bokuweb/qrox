@@ -32,6 +32,27 @@ impl<const B: usize> Projection<B> {
     pub(super) fn project6<const P: usize>(&self, x: &[qrox::q8::Block], y: &mut [[f32; 6]]) {
         Self::project6_rows::<P>(&self.panels, x, y)
     }
+    pub(super) fn project6_aligned<const P: usize>(
+        &self,
+        x: &[qrox::q8::Block],
+        y: &mut [[f32; 6]],
+    ) {
+        use rayon::prelude::*;
+        let packed = qrox::q8::AlignedSix::<B>::pack(x);
+        let (dst, tail) = y.as_chunks_mut::<16>();
+        assert!(tail.is_empty());
+        assert_eq!(dst.len(), self.panels.len());
+        if crate::parallel::active() {
+            dst.par_iter_mut()
+                .zip_eq(&self.panels)
+                .with_min_len(256 / B)
+                .for_each(|(o, w)| w.score6_aligned::<P>(&packed, o));
+        } else {
+            for (o, w) in dst.iter_mut().zip(&self.panels) {
+                w.score6_aligned::<P>(&packed, o);
+            }
+        }
+    }
     fn project6_rows<const P: usize>(
         panels: &[qrox::q8::Panel16<B>],
         x: &[qrox::q8::Block],
