@@ -894,15 +894,22 @@ fn profile_routed() {
     let threads = thread::available_parallelism().unwrap().get().min(4);
     for (k, rows) in [(24usize, 4096usize), (128, 768)] {
         let bytes = rows * k * 17;
-        let mut weights = vec![0u8; 68 * bytes];
-        for (i, g) in weights.chunks_exact_mut(272).enumerate() {
+        let mut raw = vec![0u8; 68 * bytes];
+        for (i, g) in raw.chunks_exact_mut(17).enumerate() {
             for (j, q) in g.iter_mut().enumerate() {
-                *q = if j < 256 {
+                *q = if j != 0 {
                     (i * 71 + j * 113) as u8
                 } else {
                     115 + ((i + j) % 16) as u8
                 };
             }
+        }
+        let mut weights = vec![0u8; raw.len()];
+        for (src, dst) in raw
+            .chunks_exact(272 * k)
+            .zip(weights.chunks_exact_mut(272 * k))
+        {
+            assert!(packed::pack16(src, dst));
         }
         let x: Vec<_> = (0..8 * k)
             .map(|i| Block {
@@ -910,21 +917,26 @@ fn profile_routed() {
                 values: core::array::from_fn(|j| (i * 17 + j * 41) as i8),
             })
             .collect();
-        for (label, singles, pairs, shared) in [("mixed", 56, 12, 0), ("shared", 0, 0, 10)] {
+        for (label, singles, pairs, shared) in [
+            ("single", 10, 0, 0),
+            ("mixed", 56, 12, 0),
+            ("shared", 0, 0, 10),
+        ] {
             let sync = Barrier::new(threads + 1);
-            let mut runs = [Vec::new(), Vec::new()];
+            let mut runs = [Vec::new(), Vec::new(), Vec::new()];
             thread::scope(|scope| {
                 for tid in 0..threads {
-                    let (sync, x, w) = (&sync, &x, &weights);
+                    let (sync, x, w, raw) = (&sync, &x, &weights, &raw);
                     scope.spawn(move || {
                         let first = rows / 16 * tid / threads * 16;
                         let n = rows / 16 * (tid + 1) / threads * 16 - first;
                         let mut out = vec![0f32; 8 * n];
                         let xs = core::array::from_fn::<_, 8, _>(|i| x[k * i..].as_ptr());
-                        let base = out.as_mut_ptr();
+                        let mut packed_out = vec![0f32; 8 * n];
+                        let base = packed_out.as_mut_ptr();
                         let ys = core::array::from_fn::<_, 8, _>(|i| unsafe { base.add(n * i) });
                         for round in 0..14 {
-                            for mode in [round % 2, 1 - round % 2] {
+                            for mode in [round % 3, (round + 1) % 3, (round + 2) % 3] {
                                 sync.wait();
                                 for i in 0..singles + pairs + shared {
                                     let p = w[bytes * i + first * k * 17..].as_ptr();
@@ -935,6 +947,31 @@ fn profile_routed() {
                                     } else {
                                         8
                                     };
+                                    if mode == 2 {
+                                        // Raw qrox uses 16-row output tiles, including for 8 columns.
+                                        let offset = bytes * i + first * k * 17;
+                                        for (tile, dst) in raw[offset..offset + n * k * 17]
+                                            .chunks_exact(272 * k)
+                                            .zip(out.chunks_exact_mut(cols * 16))
+                                        {
+                                            if cols == 1 {
+                                                matvec(tile, &x[..k], dst);
+                                            } else {
+                                                unsafe {
+                                                    qrox_mxfp4_batch(
+                                                        tile.as_ptr(),
+                                                        xs.as_ptr(),
+                                                        dst.as_mut_ptr(),
+                                                        16,
+                                                        k,
+                                                        cols,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        black_box(&out);
+                                        continue;
+                                    }
                                     let step = if mode == 0 { 1 } else { cols.min(4) };
                                     for c in (0..cols).step_by(step) {
                                         unsafe {
@@ -951,7 +988,7 @@ fn profile_routed() {
                                                 );
                                             }
                                         }
-                                        black_box(&out);
+                                        black_box(&packed_out);
                                     }
                                 }
                                 sync.wait();
@@ -960,7 +997,7 @@ fn profile_routed() {
                     });
                 }
                 for round in 0..14 {
-                    for mode in [round % 2, 1 - round % 2] {
+                    for mode in [round % 3, (round + 1) % 3, (round + 2) % 3] {
                         let start = Instant::now();
                         sync.wait();
                         sync.wait();
@@ -970,11 +1007,11 @@ fn profile_routed() {
                     }
                 }
             });
-            let [mv, batch] = runs.map(|mut v| {
+            let [mv, batch, raw] = runs.map(|mut v| {
                 v.sort_by(f64::total_cmp);
                 v[5]
             });
-            println!("routed K={k} workers={threads} {label} mv={mv:.3}ms batch={batch:.3}ms ratio={:.3}",mv/batch);
+            println!("routed K={k} workers={threads} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms vs_mv={:.3} vs_raw={:.3}",mv/batch,raw/batch);
         }
     }
 }
