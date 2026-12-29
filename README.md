@@ -10,7 +10,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 [層ごとの計測と並列化の比較](profiles/m1-qwen4/rust-stages.md) に、単独と6系列で処理を切り替える理由をまとめた。
 [6系列での Expert の重複と2系列同時計算](profiles/m1-qwen4/rust-grouped.md) は `QROX_GROUPED=0,1` と `QROX_THREADS=4,4` で従来経路と比較できる。
 [30位置にまとめた場合の計測](profiles/m1-qwen4/rust-ffn30.md) は `QROX_FFN30=1` で試せる。
-[最大480位置をまとめる入力処理](profiles/rust-prefill480.md) は `QROX_GROUPED=1 QROX_PREFILL480=1` で試せる。6系列では各80位置。`QROX_PREFILL_TAIL=1` を併用すれば956位置を480+476に分けられる。合成Q6_K FFNでは240位置ずつ処理する場合に比べ、EPYC 9V45 で1.08〜1.11倍、Xeon 6975P-C で1.20〜1.22倍。EPYCのIQ4_XSとQ5_KのExpertでは約2%遅くなった。一時メモリが増えるため既定では無効。
+[最大480位置をまとめる入力処理](profiles/rust-prefill480.md) は `QROX_GROUPED=1 QROX_PREFILL480=1` で試せる。6系列では各80位置。`QROX_PREFILL_TAIL=1` を併用すれば956位置を480+476に分けられる。合成Q6_K FFNでは240位置ずつ処理する場合に比べ、EPYC 9V45 で1.08〜1.11倍、Xeon 6975P-C で1.20〜1.22倍。EPYCのIQ4_XSとQ5_KのExpertでは約2%遅くなった。一時メモリが増えるため既定では無効。 120位置以上で共有Expertの加算と端数のルーティングを並列化するには `QROX_PROMPT_PAR=1` を追加する。
 
 [入力処理を240位置に拡大した計測](profiles/rust-prefill240.md) は `QROX_PREFILL240=1` で試せる。M1 Pro の第0層では120位置とほぼ同速で、一時メモリが増えるため既定では無効。 120・240位置設定では `QROX_PREFILL_TAIL=1` で最後の端数も層ごとにまとめられる。
 
@@ -157,7 +157,7 @@ Rust の単独・6列の greedy 生成では、全語彙を採点後、16行ず�
 [6系列のルーター比較](profiles/m1-qwen4/rust-router.md) に Blood と Rust の合成試験、Rust の実モデル測定を記載した。
 [Rust ルーターの可逆圧縮](profiles/rust-router-bf16.md) は `QROX_ROUTER_BF16=1` で試せる。さらに `QROX_ROUTER_PAIR=1` で6入力に AVX-512 の8行版を使う。EPYC 9V45 の4スレッド合成試験で、40層分のルーター処理が AVX2 4行版の1.709 ms から1.396 ms に短縮した。
 
-[Rust FFN 1層の比較](profiles/rust-full-ffn.md) は1・6・30位置で計測した。`QROX_REUSE_OUTPUTS=1` で Expert の出力バッファをワーカーごとに再利用できる。既定は無効。
+[Rust FFN 1層の比較](profiles/rust-full-ffn.md) は1・6・30位置で計測した。`QROX_REUSE_OUTPUTS=1` で Expert の出力バッファを再利用できる。120位置未満はワーカーごと、120位置以上は[プール内で最大1個](profiles/rust-prefill480.md)を保持する。既定は無効。
 [Q8_0 の入力スケールを SIMD 幅に展開する実験](profiles/m1-qwen4/rust-q8-expanded.md) は `QROX_PACK_Q8=expanded` で選択できる。EPYC 9V74 で既存の256ビット版を上回らず、既定の選択は維持している。
 
 [Q6_K の最大6入力での共有](profiles/rust-q6-group.md) は AVX-512 VNNI と Arm dotprod のビルドで有効。同じ Expert に4件以上集まったときに適用する。
