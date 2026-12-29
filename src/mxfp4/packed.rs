@@ -191,6 +191,29 @@ unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool, const D
     out: [*mut f32; N],
     limit: usize,
 ) {
+    unsafe { dot_many_scales::<N, READY, LOCAL, DISTANCE, 0>(w, x, out, limit) }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512bw"
+))]
+#[inline(always)]
+unsafe fn dot_many_scales<
+    const N: usize,
+    const READY: bool,
+    const LOCAL: bool,
+    const DISTANCE: usize,
+    const MODE: usize,
+>(
+    w: &[u8],
+    x: [*const super::Block; N],
+    out: [*mut f32; N],
+    limit: usize,
+) {
     use super::{Activation, LUT};
     use core::arch::x86_64::*;
     // SAFETY: each group has four complete 64-byte vectors plus 16 scales.
@@ -235,12 +258,21 @@ unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool, const D
             }
             let e = _mm512_cvtepu8_epi32(_mm_loadu_si128(group.as_ptr().add(256).cast()));
             let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
-            let tiny = _mm512_sllv_epi32(_mm512_set1_epi32(0x00200000), e);
-            let bits = _mm512_mask_mov_epi32(
-                normal,
-                _mm512_cmplt_epi32_mask(e, _mm512_set1_epi32(2)),
-                tiny,
-            );
+            let bits = if MODE == 1 {
+                // For e=0,1 normal is negative or zero. All larger e have
+                // normal >= 0x00800000, above every entry even after wrapping.
+                let table =
+                    _mm512_setr_epi32(0x200000, 0x400000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+                _mm512_max_epi32(normal, _mm512_permutexvar_epi32(e, table))
+            } else {
+                let mask = _mm512_cmplt_epi32_mask(e, _mm512_set1_epi32(2));
+                if MODE == 2 && mask == 0 {
+                    normal
+                } else {
+                    let tiny = _mm512_sllv_epi32(_mm512_set1_epi32(0x00200000), e);
+                    _mm512_mask_mov_epi32(normal, mask, tiny)
+                }
+            };
             for col in 0..N {
                 let Meta { corr, scale } = if READY {
                     x[col]
@@ -751,6 +783,111 @@ fn profile_lookup() {
             println!(
                 "lookup K={k} experts={experts} ns/row old={old:.2} shuffle={new:.2} p1={p1:.2} p2={p2:.2} p4={p4:.2} p8={p8:.2} ratios={:.3}/{:.3}/{:.3}/{:.3}",
                 old / p1, old/p2, old/p4, old/p8
+            );
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512bw"
+))]
+#[ignore = "compare exact exponent expansion"]
+#[test]
+fn profile_scales() {
+    extern crate std;
+    use super::Block;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    #[inline(never)]
+    fn run<const MODE: usize>(w: &[u8], x: &[Block], out: &mut [f32]) {
+        for (tile, y) in w.chunks_exact(272 * x.len()).zip(out.chunks_exact_mut(16)) {
+            unsafe {
+                dot_many_scales::<1, false, false, 8192, MODE>(
+                    tile,
+                    [x.as_ptr()],
+                    [y.as_mut_ptr()],
+                    prefetch_limit(w.as_ptr(), w.len()),
+                );
+            }
+        }
+    }
+    // One nonzero dot per lane, so even the smallest scales are observable.
+    let x = [Block {
+        scale: 0x3800u16.to_le_bytes(),
+        values: [1; 32],
+    }];
+    let mut w = [0u8; 272];
+    w[..4 * 16].chunks_exact_mut(4).for_each(|q| q[0] = 2);
+    for base in (0..256).step_by(16) {
+        for (j, e) in w[256..].iter_mut().enumerate() {
+            *e = (base + j) as u8;
+        }
+        let mut y = [[0f32; 16]; 3];
+        run::<0>(&w, &x, &mut y[0]);
+        run::<1>(&w, &x, &mut y[1]);
+        run::<2>(&w, &x, &mut y[2]);
+        for v in y {
+            assert_eq!(
+                v.map(f32::to_bits),
+                core::array::from_fn(|j| super::SCALES[base + j].to_bits())
+            );
+        }
+    }
+    for k in [24, 128] {
+        let x: Vec<_> = (0..k)
+            .map(|i| Block {
+                scale: 0x3000u16.to_le_bytes(),
+                values: core::array::from_fn(|j| (i * 17 + j * 41) as i8),
+            })
+            .collect();
+        for experts in [1, 32] {
+            let n = experts * 98304 / k;
+            let size = n * k * 17;
+            let mut a = vec![0u8; size + 63 + 8192];
+            let off = a.as_ptr().align_offset(64);
+            let a = &mut a[off..off + size];
+            for (i, g) in a.chunks_exact_mut(272).enumerate() {
+                for (j, v) in g.iter_mut().enumerate() {
+                    *v = if j < 256 {
+                        (71 * i + 113 * j) as u8
+                    } else {
+                        119 + ((i + j) % 4) as u8
+                    };
+                }
+            }
+            let mut out = core::array::from_fn::<_, 3, _>(|_| vec![f32::NAN; n]);
+            let mut times = core::array::from_fn::<_, 3, _>(|_| Vec::new());
+            for r in 0..36 {
+                for mode in (0..3).map(|i| (r + i) % 3) {
+                    let start = Instant::now();
+                    match mode {
+                        0 => run::<0>(black_box(a), &x, &mut out[mode]),
+                        1 => run::<1>(black_box(a), &x, &mut out[mode]),
+                        _ => run::<2>(black_box(a), &x, &mut out[mode]),
+                    }
+                    black_box(&out[mode]);
+                    if r >= 6 {
+                        times[mode].push(start.elapsed().as_nanos());
+                    }
+                }
+            }
+            for candidate in &out[1..] {
+                assert!(out[0]
+                    .iter()
+                    .zip(candidate)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+            let [old, lut, guard] = times.map(|mut t| {
+                t.sort_unstable();
+                (t[14] + t[15]) as f64 / (2 * n) as f64
+            });
+            println!(
+                "scale K={k} experts={experts} ns/row old={old:.2} lut={lut:.2} guard={guard:.2} ratios={:.3}/{:.3}",
+                old/lut, old/guard
             );
         }
     }
