@@ -1020,3 +1020,34 @@ prompt 処理を含む合計は 133.79 秒と 100.59 秒。各 1 試行で、投
 生成中の 3 秒間（5 ms 間隔）に、複数スレッドのスタック先頭で madvise が 638 回、
 qrox_rust_mxfp4 が 290 回観測された。待ちを含むサンプル数であり CPU 時間の比率ではない。
 合計時間の比を投機の効果や AMD での改善率として扱わない。
+
+### PACK16 の境界と 4 ビット値の復元
+
+合成 MXFP4 単一列を 1 スレッドで処理した。64 バイト境界から始めた 16 行タイルで、
+配置を変えても全出力のビット一致を確認した。4 回のウォームアップ後に実行順を交替し、
+各 32 回の中央値を比較。以下の比は従来の PACK16 所要時間を試作版の時間で割った値。
+
+| 配置変更 | CPU | UP 1 Expert | DOWN 1 Expert | UP 32 Expert | DOWN 32 Expert |
+|---|---|---:|---:|---:|---:|
+| 指数をタイル末尾に分離 | [Xeon 8370C](https://github.com/bokuweb/qrox/actions/runs/52571230135) | 1.032 | 0.982 | 1.015 | 1.056 |
+| 同上 | [EPYC 9V74](https://github.com/bokuweb/qrox/actions/runs/52571635144) | 1.008 | 0.969 | 0.731 | 0.563 |
+| 4 組ごとに指数 64 バイトを配置 | [EPYC 9V45](https://github.com/bokuweb/qrox/actions/runs/52571862394) | 0.988 | 0.992 | 0.992 | 0.979 |
+
+4 組版で領域の割り当て順を逆にした 32 Expert は UP 1.018、DOWN 0.964。
+いずれも採用を見送った。再現には各実行のコミットで `mxfp4::packed::profile_layout` を使う。
+この比較は境界を揃えた場合の実験であり、CPU_REPACK の通常のアラインメント保証は 32 バイト。
+
+同じ配置の同じ重みを使い、各 4 ビット値の復元に使う VPERMB をマスクと VPSHUFB に変えた。
+`mxfp4::packed::profile_lookup` の計測条件と比の定義は上と同じ。
+`-C target-cpu=znver5` の内側ループは 8 個の VPERMB が 8 個の VPSHUFB に置き換わり、
+命令数が 63 → 71 に増えた。llvm-mca 21 の znver5 モデルで Block RThroughput は
+11.0 → 12.5 サイクル。これは命令列の解析値で実時間を表さない。
+
+| CPU | UP 1 Expert | DOWN 1 Expert | UP 32 Expert | DOWN 32 Expert |
+|---|---:|---:|---:|---:|
+| [Xeon 6975P-C](https://github.com/bokuweb/qrox/actions/runs/52572231508) | 0.893 | 0.896 | 0.966 | 0.965 |
+| [Xeon 8573C](https://github.com/bokuweb/qrox/actions/runs/52572478799) | 0.885 | 0.883 | 0.957 | 0.951 |
+| [Xeon 6975P-C 再試行](https://github.com/bokuweb/qrox/actions/runs/52572682443) | 0.907 | 0.888 | 0.999 | 0.990 |
+
+復元命令の比較は 3 回とも Xeon に割り当てられ、EPYC 実測はない。サーバーでは VPERMB を維持。
+上の比はいずれも MXFP4 カーネル単体の値。単独生成・8 並列の tok/s には換算しない。
