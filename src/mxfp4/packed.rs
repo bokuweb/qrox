@@ -105,6 +105,27 @@ fn prefetch_span() {
     assert_eq!(prefetch_limit(w.as_ptr(), w.len()), start + 1);
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512bw"
+))]
+#[inline(never)]
+pub(super) unsafe fn local_up(w: *const u8, x: *const super::Block, y: *mut f32, n: usize) {
+    const K: usize = 24;
+    let mut row = core::mem::MaybeUninit::<[u8; K * 42]>::uninit();
+    let a = row.as_mut_ptr().cast::<super::Block>();
+    core::ptr::copy_nonoverlapping(x, a, K);
+    qrox_nano_prepare(a, K);
+    let limit = prefetch_limit(w, n * K * 17);
+    for i in 0..n / 16 {
+        let tile = core::slice::from_raw_parts(w.add(i * 272 * K), 272 * K);
+        dot_many::<1, true, false, 8192>(tile, [a], [y.add(i * 16)], limit);
+    }
+}
+
 /// Single-column projection for contiguous expert ranges, with bounded prefetch.
 ///
 /// # Safety

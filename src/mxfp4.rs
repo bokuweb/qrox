@@ -1139,7 +1139,7 @@ fn profile_routed() {
                                 sync.wait();
                                 for worker in (tid..parts).step_by(threads) {
                                     let mut spans = [route::Span::default(); 80];
-                                    let jobs = if mode == 4 || mode == 7 {
+                                    let jobs = if mode == 4 || mode >= 6 {
                                         unsafe {
                                             route::qrox_nano_route(
                                                 black_box(counts.as_ptr()),
@@ -1154,7 +1154,7 @@ fn profile_routed() {
                                         singles + pairs + shared
                                     };
                                     for job in 0..jobs {
-                                        let (i, first, n) = if mode == 4 || mode == 7 {
+                                        let (i, first, n) = if mode == 4 || mode >= 6 {
                                             let s = spans[job];
                                             (
                                                 s.expert as usize,
@@ -1224,6 +1224,11 @@ fn profile_routed() {
                                                         k,
                                                         step,
                                                     ));
+                                                } else if step == 1
+                                                    && k == 24
+                                                    && (mode == 4 || (mode == 6 && n >= 1024))
+                                                {
+                                                    packed::local_up(p, xs[c], ys[c], n);
                                                 } else if mode >= 6 && step == 1 {
                                                     assert!(packed::qrox_nano_stream(
                                                         p, xs[c], ys[c], n, k
@@ -1267,7 +1272,7 @@ fn profile_routed() {
                 v.sort_by(f64::total_cmp);
                 (v[15] + v[16]) / 2.
             });
-            println!("routed K={k} workers={threads} parts={parts} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms ranges={ranges:.3}ms wide={wide:.3}ms stream={stream:.3}ms combined={combined:.3}ms ranges/combined={:.3} batch/stream={:.3} ready/wide={:.3} batch/ranges={:.3} prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",ranges/combined,batch/stream,ready/wide,batch/ranges,batch/ready,raw/ready);
+            println!("routed K={k} workers={threads} parts={parts} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms local={ranges:.3}ms wide={wide:.3}ms large={stream:.3}ms combined={combined:.3}ms combined/local={:.3} combined/large={:.3} ready/wide={:.3} batch/ranges={:.3} prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",combined/ranges,combined/stream,ready/wide,batch/ranges,batch/ready,raw/ready);
         }
     }
 }
