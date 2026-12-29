@@ -511,7 +511,7 @@ pub unsafe extern "C" fn qrox_nano_prepare(x: *mut super::Block, k: usize) -> bo
 }
 
 /// # Safety
-/// As for qrox_nano_packed_batch with 1..=4 or 8 columns. Every input row
+/// As for qrox_nano_packed_batch with 1..=8 columns. Every input row
 /// must include the unchanged tail initialized by qrox_nano_prepare.
 #[no_mangle]
 pub unsafe extern "C" fn qrox_nano_prepared(
@@ -536,8 +536,7 @@ unsafe fn dispatch<const READY: bool>(
 ) -> bool {
     if !matches!((k, n), (24, 1..=4096) | (128, 1..=768))
         || n % 16 != 0
-        || !((1..=4).contains(&cols) || (READY && cols == 8))
-        || (!READY && cols == 1)
+        || !(if READY { 1..=8 } else { 2..=4 }).contains(&cols)
     {
         return false;
     }
@@ -575,6 +574,9 @@ unsafe fn dispatch<const READY: bool>(
             1 => batch::<1, READY>(w, xs, ys, n, k),
             2 => batch::<2, READY>(w, xs, ys, n, k),
             3 => batch::<3, READY>(w, xs, ys, n, k),
+            5 if READY => batch::<5, READY>(w, xs, ys, n, k),
+            6 if READY => batch::<6, READY>(w, xs, ys, n, k),
+            7 if READY => batch::<7, READY>(w, xs, ys, n, k),
             8 if READY => batch::<8, READY>(w, xs, ys, n, k),
             _ => batch::<4, READY>(w, xs, ys, n, k),
         }
@@ -627,16 +629,16 @@ fn batch_columns() {
             let mut got = [[999.; 50]; 8];
             let mut want = got;
             let ys = got.each_mut().map(|v| v[1..].as_mut_ptr());
+            let valid = (2..=4).contains(&cols);
             unsafe {
-                let valid = (2..=4).contains(&cols);
                 assert_eq!(
                     qrox_nano_packed_batch(w.as_ptr(), xs.as_ptr(), ys.as_ptr(), 48, k, cols),
                     valid
                 );
-                if cols == 8 {
+                if !valid {
                     assert_eq!(got, want);
                 }
-                if valid || cols == 8 {
+                if (1..=8).contains(&cols) {
                     for c in 0..cols {
                         assert!(qrox_nano_packed_mv(
                             w.as_ptr(),
@@ -648,17 +650,7 @@ fn batch_columns() {
                     }
                 }
             }
-            if cols == 1 {
-                unsafe {
-                    assert!(qrox_nano_packed_mv(
-                        w.as_ptr(),
-                        xs[0],
-                        want[0][1..].as_mut_ptr(),
-                        48,
-                        k
-                    ));
-                }
-            } else if cols != 8 {
+            if valid {
                 assert_eq!(got, want);
             }
             got = [[999.; 50]; 8];
@@ -666,7 +658,7 @@ fn batch_columns() {
             unsafe {
                 assert_eq!(
                     qrox_nano_prepared(w.as_ptr(), inputs.as_ptr(), ys.as_ptr(), 48, k, cols),
-                    (1..=4).contains(&cols) || cols == 8
+                    (1..=8).contains(&cols)
                 );
             }
             assert_eq!(
@@ -814,6 +806,97 @@ fn stream_up_spans() {
                 assert!(b.is_finite());
                 assert_eq!(a.to_bits(), b.to_bits());
             }
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512bw"
+))]
+#[ignore = "packed projection tail widths"]
+#[test]
+fn profile_tails() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec};
+    for (k, n) in [(24, 128), (24, 1024), (128, 32), (128, 192)] {
+        let mut weights = vec![0u8; n * k * 17];
+        for (i, t) in weights.chunks_exact_mut(272).enumerate() {
+            for (j, b) in t.iter_mut().enumerate() {
+                *b = if j < 256 {
+                    (i * 83 + j * 31) as u8
+                } else {
+                    120 + ((i + j) % 12) as u8
+                };
+            }
+        }
+        let mut rows = [[0u8; 42 * 128]; 7];
+        let xs = rows.each_mut().map(|row| {
+            for (i, b) in row[..34 * k].chunks_exact_mut(34).enumerate() {
+                b[..2].copy_from_slice(&0x3800u16.to_le_bytes());
+                for (j, v) in b[2..].iter_mut().enumerate() {
+                    *v = (i * 43 + j * 17) as u8;
+                }
+            }
+            let x = row.as_mut_ptr().cast();
+            assert!(unsafe { qrox_nano_prepare(x, k) });
+            x.cast_const()
+        });
+        for cols in 5..=7 {
+            let mut out = [[0f32; 1024]; 7];
+            let ys = out.each_mut().map(|r| r.as_mut_ptr());
+            let mut times = [[0u128; 24]; 2];
+            for round in 0..30 {
+                for mode in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    for _ in 0..16 {
+                        let mut c = 0;
+                        while c < cols {
+                            let count = if mode == 0 { 4.min(cols - c) } else { cols };
+                            let w = black_box(weights.as_ptr());
+                            unsafe {
+                                let ok = match count {
+                                    1 => qrox_nano_packed_mv(w, xs[c], ys[c], n, k),
+                                    2 => qrox_nano_packed_batch(
+                                        w,
+                                        xs[c..].as_ptr(),
+                                        ys[c..].as_ptr(),
+                                        n,
+                                        k,
+                                        count,
+                                    ),
+                                    _ => qrox_nano_prepared(
+                                        w,
+                                        xs[c..].as_ptr(),
+                                        ys[c..].as_ptr(),
+                                        n,
+                                        k,
+                                        count,
+                                    ),
+                                };
+                                assert!(ok);
+                            }
+                            c += count;
+                        }
+                        black_box(&ys);
+                    }
+                    if round >= 6 {
+                        times[mode][round - 6] = start.elapsed().as_nanos();
+                    }
+                }
+            }
+            let [split, wide] = times.map(|mut t| {
+                t.sort_unstable();
+                t[12] as f64 / 16.
+            });
+            println!(
+                "tail k={k} rows={n} cols={cols} split_ns={split:.0} wide_ns={wide:.0} gain={:.3}",
+                split / wide
+            );
         }
     }
 }
