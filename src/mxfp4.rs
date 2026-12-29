@@ -478,3 +478,80 @@ pub unsafe extern "C" fn qrox_mxfp4_batch(
         _ => {}
     }
 }
+
+/// Partition one routed projection into contiguous groups of 16 output rows.
+/// A popular expert gets proportionally more tasks. Each task processes all
+/// tokens routed to its rows, so weights never migrate between workers.
+fn expert_tasks(counts: &[i64], tiles: u32, workers: u32, tasks: &mut [u32]) -> u32 {
+    let total = counts.iter().map(|&v| v as u64).sum::<u64>().max(1);
+    let mut end = 0;
+    for (&count, task) in counts.iter().zip(tasks) {
+        let parts = if count == 0 {
+            0
+        } else {
+            (count as u64 * 8 * workers as u64)
+                .div_ceil(total)
+                .min(tiles as u64) as u32
+        };
+        *task = parts;
+        end += parts;
+    }
+    end
+}
+
+/// # Safety
+/// counts and tasks are disjoint arrays of experts entries. Counts are
+/// nonnegative routed token counts (at most i32::MAX). tasks is worker-local.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_tasks(
+    counts: *const i64,
+    tasks: *mut u32,
+    experts: usize,
+    rows: u32,
+    workers: u32,
+) -> u32 {
+    if !(1..=512).contains(&experts) || !matches!(rows, 768 | 4096) || !(1..=256).contains(&workers)
+    {
+        return 0;
+    }
+    expert_tasks(
+        core::slice::from_raw_parts(counts, experts),
+        rows / 16,
+        workers,
+        core::slice::from_raw_parts_mut(tasks, experts),
+    )
+}
+
+#[test]
+fn nano_task_coverage() {
+    for workers in [1, 2, 4, 32, 256] {
+        for tiles in [48, 256] {
+            for active in [0, 1, 8, 127, 512] {
+                let counts: [i64; 512] = core::array::from_fn(|i| {
+                    if i >= active {
+                        0
+                    } else if i == 0 {
+                        4096
+                    } else {
+                        1 + (i % 13) as i64
+                    }
+                });
+                let mut tasks = [u32::MAX; 512];
+                let n = expert_tasks(&counts, tiles, workers, &mut tasks);
+                assert_eq!(n, tasks.iter().sum());
+                assert!(n <= 8 * workers + active as u32);
+                for (&count, &parts) in counts.iter().zip(&tasks) {
+                    assert_eq!(parts == 0, count == 0);
+                    let mut cursor = 0;
+                    for p in 0..parts {
+                        assert_eq!(p * tiles / parts, cursor);
+                        let next = (p + 1) * tiles / parts;
+                        assert!(next > cursor);
+                        cursor = next;
+                    }
+                    assert_eq!(cursor, if count == 0 { 0 } else { tiles });
+                }
+            }
+        }
+    }
+}
