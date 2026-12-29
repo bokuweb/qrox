@@ -6,7 +6,7 @@ pub fn pack16(src: &[u8], dst: &mut [u8]) -> bool {
         return false;
     }
     let stride = src.len() / 16;
-    for (r, row) in src.chunks_exact(stride).enumerate() {
+    for (r, row) in src.chunks_exact(stride).take(16).enumerate() {
         for (b, group) in row.chunks_exact(17).zip(dst.chunks_exact_mut(272)) {
             group[256 + r] = b[0];
             for j in 0..4 {
@@ -96,5 +96,129 @@ fn byte_layout() {
             assert_eq!(src[i], dst[272 * block + off]);
         }
         assert!(!pack16(&src[..n - 1], &mut dst[..n - 1]));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn qrox_nano_pack_available() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512bw"
+    ))
+}
+
+/// # Safety
+/// src and dst must be disjoint, valid buffers of size bytes, dst writable.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_pack(
+    src: *const u8,
+    dst: *mut u8,
+    size: usize,
+    k: usize,
+) -> bool {
+    if !matches!(k, 24 | 128) || size == 0 || size % (272 * k) != 0 {
+        return false;
+    }
+    let input = core::slice::from_raw_parts(src, size);
+    let output = core::slice::from_raw_parts_mut(dst, size);
+    input
+        .chunks_exact(272 * k)
+        .zip(output.chunks_exact_mut(272 * k))
+        .all(|(s, d)| pack16(s, d))
+}
+
+// Portable reference for server integration tests on non-VNNI hosts.
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512bw"
+)))]
+fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
+    use super::{Activation, LUT, SCALES};
+    out.fill(0.);
+    for (group, a) in w.chunks_exact(272).zip(x) {
+        for (r, y) in out.iter_mut().take(16).enumerate() {
+            let mut sum = 0i32;
+            for j in 0..16 {
+                let b = group[64 * (j / 4) + 4 * r + j % 4];
+                sum += LUT[usize::from(b & 15)] as i32 * a.values[j] as i32
+                    + LUT[usize::from(b >> 4)] as i32 * a.values[j + 16] as i32;
+            }
+            *y += SCALES[group[256 + r] as usize] * a.factor() * sum as f32;
+        }
+    }
+}
+
+/// # Safety
+/// w points to n packed rows of k blocks. x has k Q8_0 blocks and y
+/// has exclusive space for n f32 values. All pointers must be aligned.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_packed_mv(
+    w: *const u8,
+    x: *const super::Block,
+    y: *mut f32,
+    n: usize,
+    k: usize,
+) -> bool {
+    if !matches!((k, n), (24, 1..=4096) | (128, 1..=768)) || n % 16 != 0 {
+        return false;
+    }
+    let x = core::slice::from_raw_parts(x, k);
+    let weights = core::slice::from_raw_parts(w, n * k * 17);
+    let out = core::slice::from_raw_parts_mut(y, n);
+    for (src, dst) in weights.chunks_exact(k * 272).zip(out.chunks_exact_mut(16)) {
+        dot16(src, x, dst);
+    }
+    true
+}
+
+#[test]
+fn packed_ffi_matches_raw_rows() {
+    use super::Block;
+    for k in [24, 128] {
+        let mut w = [0u8; 32 * 128 * 17];
+        let mut buf = [0u8; 32 * 128 * 17];
+        let x = core::array::from_fn::<_, 128, _>(|b| Block {
+            scale: 0x2600u16.to_le_bytes(),
+            values: core::array::from_fn(|j| (b * 37 + j * 83) as i8),
+        });
+        let n = 32 * 17 * k;
+        for (i, b) in w[..n].chunks_exact_mut(17).enumerate() {
+            b[0] = match i / (k * 2) {
+                0 => 0,
+                1 => 1,
+                _ => 105 + (i % 32) as u8,
+            };
+            for (j, v) in b[1..].iter_mut().enumerate() {
+                *v = (i * 37 + j * 13) as u8;
+            }
+        }
+        let mut result = [f32::NAN; 32];
+        unsafe {
+            assert!(!qrox_nano_pack(w.as_ptr(), buf.as_mut_ptr(), n - 1, k));
+            assert!(qrox_nano_pack(w.as_ptr(), buf.as_mut_ptr(), n, k));
+            assert!(!qrox_nano_packed_mv(
+                buf.as_ptr(),
+                x.as_ptr(),
+                result.as_mut_ptr(),
+                31,
+                k
+            ));
+            assert!(qrox_nano_packed_mv(
+                buf.as_ptr(),
+                x.as_ptr(),
+                result.as_mut_ptr(),
+                32,
+                k
+            ));
+        }
+        for (row, y) in w[..n].chunks_exact(17 * k).zip(result) {
+            assert_eq!(y.to_bits(), super::reference(row, &x[..k]).to_bits());
+        }
     }
 }

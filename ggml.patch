@@ -1523,7 +1523,7 @@ index f188691..d46d3da 100644
          const int64_t i0     = ir % n_embd;
          const int64_t idst   = (ir / n_embd) % hc;
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..5ee11d1 100644
+index 6624398..02e56b0 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -1545,7 +1545,38 @@ index 6624398..5ee11d1 100644
  
  #if defined(__GNUC__)
  #pragma GCC diagnostic ignored "-Woverlength-strings"
-@@ -4812,6 +4818,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4298,6 +4304,14 @@ template <> int repack<block_iq4_nl, 8, 8>(struct ggml_tensor * t, const void *
+     return repack_iq4_nl_to_iq4_nl_8_bl(t, 8, data, data_size);
+ }
+ 
++extern "C" bool qrox_nano_pack_available();
++extern "C" bool qrox_nano_pack(const void *, void *, size_t, size_t);
++extern "C" bool qrox_nano_packed_mv(const void *, const void *, float *, size_t, size_t);
++
++template <> int repack<block_mxfp4, 4, 16>(ggml_tensor * t, const void * data, size_t size) {
++    return qrox_nano_pack(data, t->data, size, t->ne[0]/32) ? 0 : -1;
++}
++
+ template <> int repack<block_mxfp4, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
+     return repack_mxfp4_to_mxfp4_4_bl(t, 4, data, data_size);
+ }
+@@ -4403,6 +4417,15 @@ template <> void gemv<block_iq4_nl, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size
+     ggml_gemv_iq4_nl_8x8_q8_0(n, s, bs, vx, vy, nr, nc);
+ }
+ 
++template <> void gemv<block_mxfp4, 4, 16, GGML_TYPE_Q8_0>(int n, float * s, size_t, const void * vx, const void * vy, int nr, int nc) {
++    GGML_ASSERT(nr == 1 && qrox_nano_packed_mv(vx, vy, s, nc, n/32));
++    static const bool logged = []() {
++        fprintf(stderr, "qrox: Rust Nano packed16 active (%s)\n", qrox_nano_pack_available() ? "AVX512" : "test-scalar");
++        return true;
++    }();
++    GGML_UNUSED(logged);
++}
++
+ template <> void gemv<block_mxfp4, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+     ggml_gemv_mxfp4_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
+ }
+@@ -4812,6 +4835,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
          const int n_ids = ids->ne[0]; // n_expert_used
          const int n_as  = ne02;       // n_expert
  
@@ -1556,10 +1587,16 @@ index 6624398..5ee11d1 100644
          const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10);
          const size_t nbw2 = nbw1*ne11;
          const size_t nbw3 = nbw2*ne12;
-@@ -4924,9 +4934,70 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +4951,87 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
++// Only 3D expert banks are eligible. supports_op requires MUL_MAT_ID
++// for these tensors and supplies un-interleaved Q8_0 input rows.
++template <> void tensor_traits<block_mxfp4, 4, 16, GGML_TYPE_Q8_0>::forward_mul_mat(ggml_compute_params *, ggml_tensor *) {
++    GGML_ABORT("Nano packed16 requires MUL_MAT_ID");
++}
++
 +#include "kernels/experts.inc"
 +#include "kernels/dense.inc"
 +#include "kernels/bf16.inc"
@@ -1575,6 +1612,17 @@ index 6624398..5ee11d1 100644
 +}
 +
  static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
++    static const char * pack = std::getenv("QROX_NANO_PACK16");
++    if (pack && (!std::strcmp(pack, "1") || !std::strcmp(pack, "test-scalar"))) {
++        static const ggml::cpu::repack::tensor_traits<block_mxfp4, 4, 16, GGML_TYPE_Q8_0> nano;
++        if ((ggml::cpu::repack::qrox_nano_pack_available() || !std::strcmp(pack, "test-scalar")) &&
++            cur->type == GGML_TYPE_MXFP4 && ggml_n_dims(cur) == 3 && ggml_is_contiguous(cur) &&
++            ((cur->ne[0] == 768 && cur->ne[1] == 4096) || (cur->ne[0] == 4096 && cur->ne[1] == 768))) {
++            return &nano;
++        }
++        // Keep the other weights on the regular CPU path, as with --no-repack.
++        return nullptr;
++    }
 +    static const ggml::cpu::repack::qrox_bf16 bf;
 +    static const char *b16=std::getenv("QROX_BF16");
 +    if (b16 && (
@@ -1627,7 +1675,7 @@ index 6624398..5ee11d1 100644
      // instance for Q1_0
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
-@@ -5265,7 +5336,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+@@ -5265,7 +5370,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
                             /* .alloc_buffer_n       = */ nullptr,
                             /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
                             /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX

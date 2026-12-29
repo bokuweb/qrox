@@ -1,5 +1,4 @@
 //! Direct GGUF MXFP4 x Q8_0. Low nibbles precede high nibbles.
-#[cfg(test)]
 mod packed;
 use crate::q8::{half, Activation, Block};
 const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
@@ -830,11 +829,22 @@ fn profile_experts() {
                     1 => run::<K, 1>(&w, &x, &mut outputs[i]),
                     2 => run::<K, 2>(&w, &x, &mut outputs[i]),
                     _ => {
+                        // Same ABI as the CPU repack backend, 32 workers
+                        // sharing rows (round worker boundaries to 16).
+                        let chunk = (rows / 32).next_multiple_of(16);
                         for (src, dst) in data
-                            .chunks_exact(K * 272)
-                            .zip(outputs[i].chunks_exact_mut(16))
+                            .chunks(chunk * K * 17)
+                            .zip(outputs[i].chunks_mut(chunk))
                         {
-                            packed::dot16(src, &x, dst);
+                            assert!(unsafe {
+                                black_box(packed::qrox_nano_packed_mv)(
+                                    src.as_ptr(),
+                                    x.as_ptr(),
+                                    dst.as_mut_ptr(),
+                                    dst.len(),
+                                    K,
+                                )
+                            });
                         }
                     }
                 }

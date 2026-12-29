@@ -61,7 +61,15 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
     if mmap {
         cmd.args(["--load-mode", "mmap", "--no-warmup", "--cache-ram", "0"]);
     }
-    if mmap || enabled("QROX_NANO_DENSE") || enabled("QROX_NANO_HEAD") || enabled("QROX_NANO_MXFP4")
+    let pack16 = matches!(
+        std::env::var("QROX_NANO_PACK16").as_deref(),
+        Ok("1" | "test-scalar")
+    );
+    if !pack16
+        && (mmap
+            || enabled("QROX_NANO_DENSE")
+            || enabled("QROX_NANO_HEAD")
+            || enabled("QROX_NANO_MXFP4"))
     {
         cmd.arg("--no-repack");
     }
