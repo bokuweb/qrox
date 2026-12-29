@@ -65,3 +65,41 @@ M1 Pro、2 スレッド、8 枠、双方で再配置なし、qrox で Rust 経�
 | 8 | 4.15 / 3.93 | 14.99 / 15.21 | 3777.5 / 3967.5 | 4157.5 / 4096 |
 
 サーバーのピーク RSS は macOS の wait4 で 2.53 / 2.44 GiB。起動から終了までを含む。ホストの他負荷が高く、各条件 1 回の短い固定出力なので速度差の結論は出せない。再配置ありの事前試験でも両者 30/30。95B 全体での生成、AMD での性能・メモリとタスク精度は未検証。
+
+## 標準版と qrox の連続計測
+
+Linux と macOS ではモデルを引数にすると、標準版、qrox の順にループバックの空きポートで起動し、各サーバー終了時に wait4 でピーク RSS を取得する。両者を同時に常駐させない。サーバーログは標準エラー、計測結果は標準出力の JSON Lines に分ける。
+
+```sh
+cargo build --locked --release --bin qrox --example nano_probe
+QROX_NANO_MMAP=1 QROX_NANO_MXFP4=1 QROX_NANO_HEAD=1 QROX_THREADS=4 \
+  target/release/examples/nano_probe "$MODEL" > build/nano.jsonl 2> build/nano.log
+```
+
+- `QROX_PROBE_MAX_N` は 1、2、4、8 のいずれか。既定は 8。連続計測ではこの数の枠で起動し、この並列度までを順に測る。起動待ちは最大 600 秒。
+- `ttft_ms` は固定版の llama-server が最初のトークン生成時に送る assistant ロールの受信時刻。進捗イベントは要求しない。時刻は全てリクエスト開始からの経過時間。本文やツール名を待つときは `visible_ms` を使う。
+- `QROX_NANO_MMAP=1` では両者とも mmap を指定し、再配置、ウォームアップ、RAM プロンプトキャッシュを無効にする。初回リクエストにはページ読み込みも入る。後のサーバーは OS キャッシュの影響を受ける。ピーク RSS はプロセス起動から終了までの値。
+- `QROX_TRACE=types QROX_TRACE_IO=1` で qrox 側の出力行列、MXFP4 の up/down、重み配置を区別する。`QROX_READAHEAD=down` は up と同じルーター出力から選んだ最大 10 Experts/トークンの down の内側ページに読み込みを予告する。常駐時の改善は未確認。既定は無効。
+
+## Q8_0 出力行列
+
+`QROX_NANO_HEAD=1` は両サーバーの再配置を無効にし、qrox で 3072 × 262144 の 2〜8 列のみ Rust のカーネルを使う。1 列は従来経路。語彙の行をスレッドで分割し、同じ重みを複数の入力に使い、出力を列ごとに直接書く。追加の重みコピーは不要。起動後の初回適用時に `Rust Nano Q8 head active` を記録する。
+
+```sh
+rustc --edition 2021 --crate-type rlib --crate-name qrox -C opt-level=3 -C target-cpu=native src/lib.rs -o build/libqrox_nano.rlib
+rustc --edition 2021 -C opt-level=3 -C target-cpu=native benches/nano_head.rs \
+  --extern qrox=build/libqrox_nano.rlib -L native=build/base/bin \
+  -C link-arg=-Wl,-rpath,"$PWD/build/base/bin" -o build/nano-head
+build/nano-head "$MODEL"
+```
+
+上記の固定版 GGUF 専用。ファイルの先頭から 19,266,336 bytes の位置にある 816 MiB の実重みと合成入力を使った単一スレッド試験。M1 Pro で標準の ggml_vec_dot_q8_0_q8_0 と順序を交互に変えて 9 組実行し、最初を除いた 8 組の時間比の中央値を求めた。下表は 4 回分の範囲。全行で最大絶対誤差 0。
+
+| 入力列数 | 標準時間 / Rust 時間 |
+|---:|---:|
+| 1 | 0.73〜1.00 |
+| 2 | 1.25〜1.40 |
+| 4 | 1.41〜1.52 |
+| 8 | 0.89〜1.48 |
+
+縮小モデルで Rust 出力行列の有効・無効とも 30/30。ホスト負荷の変動が大きく、従来経路のままの 1 列でもトレースの中央値に 3 倍以上の差が出た。行列単体の結果からサーバー全体の倍率は推定できない。既定は無効。

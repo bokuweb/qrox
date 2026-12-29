@@ -1891,3 +1891,72 @@ mod panel_reduce {
         compare::<128>(128, 42);
     }
 }
+
+/// Project a worker's Nano vocabulary rows directly into column-major logits.
+/// Keep the input columns hot and read each 3072-wide Q8_0 row once.
+///
+/// # Safety
+/// w and x contain n*96 and columns*96 contiguous blocks, respectively.
+/// y points to this worker's first row. For each column, the n outputs at
+/// y + column*262144 must be disjoint, aligned, and exclusively writable.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_head(
+    w: *const Block,
+    x: *const Block,
+    y: *mut f32,
+    n: usize,
+    columns: usize,
+) {
+    const VOCAB: usize = 262144;
+    const K: usize = 96;
+    if n == 0 || n > VOCAB || !(2..=8).contains(&columns) {
+        return;
+    }
+    let weights = core::slice::from_raw_parts(w, n * K);
+    let inputs = core::slice::from_raw_parts(x, columns * K);
+    #[inline(always)]
+    unsafe fn project<const N: usize>(w: &[Block], x: &[Block], y: *mut f32) {
+        for (i, row) in w.chunks_exact(K).enumerate() {
+            let mut values = [0.; N];
+            rows::<N>(x, row, &mut values);
+            for (c, value) in values.into_iter().enumerate() {
+                y.add(c * VOCAB + i).write(value);
+            }
+        }
+    }
+    match columns {
+        2 => project::<2>(weights, inputs, y),
+        3 => project::<3>(weights, inputs, y),
+        4 => project::<4>(weights, inputs, y),
+        5 => project::<5>(weights, inputs, y),
+        6 => project::<6>(weights, inputs, y),
+        7 => project::<7>(weights, inputs, y),
+        8 => project::<8>(weights, inputs, y),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nano_head_worker_columns() {
+    extern crate std;
+    let blocks: [Block; 96 * 8] = core::array::from_fn(|i| Block {
+        scale: (0x2000u16 + (i % 127) as u16).to_le_bytes(),
+        values: core::array::from_fn(|k| (i * 57 + k * 31) as i8),
+    });
+    let mut dst = std::vec![f32::NAN;262144*8];
+    for n in 2..=8 {
+        let w = &blocks[..96 * 3];
+        unsafe { qrox_nano_head(w.as_ptr(), blocks.as_ptr(), dst.as_mut_ptr().add(7), 3, n) }
+        for (c, col) in dst.chunks_exact(262144).enumerate() {
+            assert!(col[6].is_nan() && col[10].is_nan());
+            if c >= n {
+                assert!(col[7..10].iter().all(|v| v.is_nan()));
+                continue;
+            }
+            let mut expected = [0.; 3];
+            assert!(matvec(w, &blocks[c * 96..(c + 1) * 96], &mut expected));
+            assert_eq!(&col[7..10], &expected);
+        }
+    }
+}

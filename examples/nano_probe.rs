@@ -12,6 +12,7 @@ struct Stream {
     name: String,
     args: String,
     finish: String,
+    ttft: Option<u128>,
     first: Option<u128>,
     visible: Option<u128>,
     tokens: u64,
@@ -38,6 +39,10 @@ impl Stream {
         let d = &c["delta"];
         if let Some(f) = c["finish_reason"].as_str() {
             self.finish = f.to_owned()
+        }
+        // Pinned llama-server sends this on n_decoded == 1. No progress events requested.
+        if d["role"] == "assistant" && v.get("prompt_progress").is_none() {
+            self.ttft.get_or_insert(ms);
         }
         let text = d["content"].as_str().unwrap_or("");
         self.text.push_str(text);
@@ -136,13 +141,32 @@ fn request(port: u16, tool: bool, fixture: bool) -> Result<Stream> {
     }
     Ok(stream)
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "nano_probe/pair.rs"]
+mod pair;
 fn main() -> Result<()> {
     let port = std::env::var("QROX_PORT")
         .unwrap_or_else(|_| "8080".into())
         .parse()?;
     let fixture = std::env::var("QROX_NANO_FIXTURE").as_deref() == Ok("1");
+    let limit: usize = std::env::var("QROX_PROBE_MAX_N")
+        .unwrap_or_else(|_| "8".into())
+        .parse()?;
+    if !matches!(limit, 1 | 2 | 4 | 8) {
+        return Err("QROX_PROBE_MAX_N must be 1, 2, 4 or 8".into());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(model) = std::env::args_os().nth(1) {
+        return pair::run(model, limit, fixture);
+    }
+    if !probe(port, fixture, limit, "external")? {
+        return Err("response mismatch".into());
+    }
+    Ok(())
+}
+fn probe(port: u16, fixture: bool, limit: usize, variant: &str) -> Result<bool> {
     let mut passed = true;
-    for n in [1, 2, 4, 8] {
+    for n in [1, 2, 4, 8].into_iter().take_while(|n| *n <= limit) {
         for tool in [false, true] {
             let start = Instant::now();
             let jobs: Vec<_> = (0..n)
@@ -160,7 +184,9 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 json!({
-                    "fixture":fixture,"n":n,"tool":tool,"correct":correct,
+                    "server":variant,"fixture":fixture,"n":n,"tool":tool,"correct":correct,
+                    "ttft_ms":rows.iter().map(|s|s.ttft).collect::<Vec<_>>(),
+                    "completion_tokens":rows.iter().map(|s|s.tokens).collect::<Vec<_>>(),
                     "first_delta_ms":rows.iter().map(|s|s.first).collect::<Vec<_>>(),
                     "visible_ms":rows.iter().map(|s|s.visible).collect::<Vec<_>>(),
                     "seconds":elapsed,
@@ -169,10 +195,7 @@ fn main() -> Result<()> {
             );
         }
     }
-    if !passed {
-        return Err("response mismatch".into());
-    }
-    Ok(())
+    Ok(passed)
 }
 #[test]
 fn split_arguments_and_reasoning() -> Result<()> {
@@ -191,6 +214,7 @@ fn split_arguments_and_reasoning() -> Result<()> {
             i as u128,
         )?;
     }
+    assert_eq!(s.ttft, Some(0));
     assert_eq!((s.first, s.visible), (Some(1), Some(2)));
     s.finish = "tool_calls".into();
     assert!(s.correct(true));

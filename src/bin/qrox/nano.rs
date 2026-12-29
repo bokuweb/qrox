@@ -53,7 +53,12 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
             .map_err(|_| io::ErrorKind::InvalidInput)?;
         cmd.arg("-t").arg(threads.to_string());
     }
-    if std::env::var("QROX_NANO_MXFP4").as_deref() == Ok("1") {
+    let enabled = |key| std::env::var(key).as_deref() == Ok("1");
+    let mmap = enabled("QROX_NANO_MMAP");
+    if mmap {
+        cmd.args(["--load-mode", "mmap", "--no-warmup", "--cache-ram", "0"]);
+    }
+    if mmap || enabled("QROX_NANO_HEAD") || enabled("QROX_NANO_MXFP4") {
         cmd.arg("--no-repack");
     }
     Err(cmd.exec())
