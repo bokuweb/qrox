@@ -7,7 +7,15 @@ use core::arch::x86_64::*;
 // all rows. Avoid the scratch copy on short worker slices.
 #[inline(never)]
 pub(super) fn one(w: &[Block], x: &[Block; 96], out: &mut [f32]) {
-    if cpu() == Cpu::Amd1a && (24..=288).contains(&out.len()) && out.len() % 8 == 0 {
+    one_for(cpu(), w, x, out);
+}
+
+fn one_for(model: Cpu, w: &[Block], x: &[Block; 96], out: &mut [f32]) {
+    // 262144 vocabulary rows split across 32 workers. This YMM tile
+    // regressed on family 1Ah, so restrict it to the measured 19h slice.
+    if model == Cpu::Amd19 && out.len() == 8192 {
+        matvec_rows::<8>(w, x, out);
+    } else if model == Cpu::Amd1a && (24..=288).contains(&out.len()) && out.len() % 8 == 0 {
         single_zmm::<4>(w, x, out);
     } else {
         single_ymm(w, x, out);
@@ -41,6 +49,26 @@ fn single_ymm(w: &[Block], x: &[Block; 96], out: &mut [f32]) {
         let packed = prepare(x);
         single_rows::<8>(w, &packed, out);
     }
+}
+
+#[test]
+fn single_head_dispatch() {
+    extern crate std;
+    let block = |i: usize| Block {
+        scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 13 + j * 41 + i * j) as i8),
+    };
+    let w: std::vec::Vec<_> = (0..8192 * 96).map(block).collect();
+    let x = core::array::from_fn(|i| block(i * 11));
+    let mut expected = std::vec![0.; 8192];
+    assert!(matvec(&w, &x, &mut expected));
+    let mut out = std::vec![f32::NAN; 8194];
+    one_for(Cpu::Amd19, &w, &x, &mut out[1..8193]);
+    assert!(out[0].is_nan() && out[8193].is_nan());
+    assert!(out[1..8193]
+        .iter()
+        .zip(expected)
+        .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
 }
 
 #[test]
