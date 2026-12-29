@@ -305,6 +305,7 @@ impl Layer {
         h: &mut History,
         bas: &[[f32; 6]; 64],
         qkvzs: &[[f32; 6]],
+        steps: usize,
     ) -> [Input; 6] {
         use rayon::prelude::*;
         let window = WINDOW6.get();
@@ -328,13 +329,13 @@ impl Layer {
                         // Each row holds six consecutive projections of one channel.
                         // Keep the three previous samples local until all six are done.
                         let [mut p, mut q, mut r] = *h;
-                        for (dst, &x) in rows.iter_mut().zip(v) {
+                        for (dst, &x) in rows[..steps].iter_mut().zip(v) {
                             dst[j] = p * w[0] + q * w[1] + r * w[2] + x * w[3];
                             (p, q, r) = (q, r, x);
                         }
                         *h = [p, q, r];
                     }
-                    for row in rows {
+                    for row in rows.into_iter().take(steps) {
                         for y in row.iter_mut() {
                             *y *= sigmoid(*y);
                         }
@@ -344,7 +345,7 @@ impl Layer {
                     }
                     return;
                 }
-                for values in [a, b, c, d, e, f] {
+                for values in [a, b, c, d, e, f].into_iter().take(steps) {
                     self.channel(i, values, hist);
                 }
             });
@@ -1753,8 +1754,8 @@ impl Layer {
         self.mapped_steps(caches, xs, slots, live, live)
     }
 
-    // The journal retains its six-column layout. On any partial tile
-    // commit restores the history and replays only the accepted prefix.
+    // Keep the journal layout independent from the recurrent scan width.
+    // The comparison benchmark can still run six steps with live projections.
     fn mapped_steps(
         &self,
         caches: &mut [Cache],
@@ -1770,6 +1771,14 @@ impl Layer {
             assert!(caches.iter().all(|c| !c.recording));
         }
         let sequential = slots.is_none() && caches.len() == 1;
+        #[cfg(feature = "runtime")]
+        if steps < 6 && caches[0].recording {
+            // A shortened single-sequence draft occupies exactly one tile.
+            // Both history and state stop at steps, so commit can retain
+            // them if every live position is accepted.
+            assert!(caches[0].projected.is_empty() && caches[0].recorded == 0);
+            caches[0].recorded = steps;
+        }
         let blocks = xs
             .as_flattened()
             .as_chunks::<32>()
@@ -1818,7 +1827,7 @@ impl Layer {
             && !caches[0].history.serial
             && crate::parallel::active()
         {
-            let inputs = self.temporal_inputs(&mut caches[0].history, &bas, &qkvzs);
+            let inputs = self.temporal_inputs(&mut caches[0].history, &bas, &qkvzs, steps);
             let packed = if !first_direct {
                 self.temporal_heads(&mut caches[0].state, &inputs, caches[0].stripe, steps)
             } else {
@@ -2127,7 +2136,7 @@ fn fused_convolution_and_packing_match_each_step() {
             PREFETCH_SIX.set(tile == 3);
         });
         let (packed, prefix) = pool.install(|| {
-            let inputs = layer.temporal_inputs(&mut fused.history, &bas, &projected);
+            let inputs = layer.temporal_inputs(&mut fused.history, &bas, &projected, 6);
             let packed = layer.temporal_heads(&mut fused.state, &inputs, tile != 0, 6);
             let mut draft = Cache {
                 previous: before.state.0.clone(),
@@ -2144,6 +2153,7 @@ fn fused_convolution_and_packing_match_each_step() {
             // checkpoint as the full scan and no writes to the suffix.
             let steps = tile + 2;
             let mut prefix = before.clone();
+            let inputs = layer.temporal_inputs(&mut prefix.history, &bas, &projected, steps);
             let short = layer.temporal_heads(&mut prefix.state, &inputs, tile != 0, steps);
             draft.state.0.fill(f32::NAN);
             let short_direct = layer.direct_heads(&mut draft, &inputs, steps);
@@ -2162,7 +2172,7 @@ fn fused_convolution_and_packing_match_each_step() {
                     .flatten()
                     .all(|b| b.scale == [0; 2] && b.values == [0; 32]));
             }
-            (packed, prefix.state)
+            (packed, prefix)
         });
         for (t, blocks) in packed.iter().enumerate() {
             let inp = layer.convolve(
@@ -2172,7 +2182,8 @@ fn fused_convolution_and_packing_match_each_step() {
             );
             let mut y = serial.state.step::<true>(&inp);
             if t + 1 == tile + 2 {
-                assert!(serial.state.0 == prefix.0);
+                assert!(serial.state.0 == prefix.state.0);
+                assert!(serial.history.past == prefix.history.past);
             }
             for direct in [false, true] {
                 let mut recovered = fused.clone();
@@ -4019,7 +4030,8 @@ fn profile_window6() {
                     pool.install(|| {
                         WINDOW6.set(mode == 1);
                         let start = Instant::now();
-                        let input = m.temporal_inputs(&mut hist[mode], &[[0.; 6]; 64], projected);
+                        let input =
+                            m.temporal_inputs(&mut hist[mode], &[[0.; 6]; 64], projected, 6);
                         pair[mode][0] = start.elapsed().as_secs_f64() * 1e6;
                         black_box(input);
                         let start = Instant::now();
@@ -4162,6 +4174,8 @@ fn profile_live_gdn() {
 #[cfg(all(test, feature = "runtime"))]
 fn profile_prefixes(model: &Layer) {
     let scan = std::env::var_os("QROX_COMPARE_SCAN").is_some();
+    let include_commit = std::env::var_os("QROX_SCAN_COMMIT").is_some();
+    eprintln!("include_commit={include_commit}");
     let compare_rows = std::env::var("QROX_COMPARE_TAIL_ROWS")
         .ok()
         .map(|s| s.parse::<usize>().unwrap());
@@ -4188,10 +4202,18 @@ fn profile_prefixes(model: &Layer) {
                     } else {
                         model.mapped6(c, &x, None, if full_width { 6 } else { live })
                     };
-                    if round >= 5 {
-                        times[m].push(now.elapsed().as_micros());
-                    }
+                    let elapsed = now.elapsed();
                     model.commit(&mut c[0], &mut saved[m][0][0], 1 + round % live);
+                    if round >= 5 {
+                        times[m].push(
+                            if include_commit {
+                                now.elapsed()
+                            } else {
+                                elapsed
+                            }
+                            .as_micros(),
+                        );
+                    }
                 }
                 let equal = |a: &[f32], b: &[f32]| {
                     a.len() == b.len()
