@@ -64,6 +64,8 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 [IQ4_XS を最大8位置で共有する実験](profiles/rust-iq4-eight.md) は `QROX_SHARE_IQ4=1 QROX_IQ4_8=1` で長文の入力処理に適用できる。既定は無効。 AVX-512 VNNI で入力の並べ替えも試す場合は `QROX_IQ4_PLANES=1 QROX_IQ4_FOLD=1 QROX_IQ4_PACK=1` を追加する。 さらに `QROX_PREFILL240=1 QROX_IQ4_LANES16=1` で同じ Expert に集まった16位置を AVX-512 VNNI でまとめて処理できる。通常の1系列・6系列の生成ステップには適用されない。
 
+[IQ4_XS の32位置共有](profiles/rust-iq4-eight.md#iq4_xs-の32位置共有) は `QROX_PREFILL240=1 QROX_SHARE_IQ4=1 QROX_IQ4_LANES32=1` で試せる。16位置の処理も有効になる。重みを複製せず、同じ Expert に集まった32位置で重みの展開を共有する。既定は無効。
+
 [IQ4_XS の入力変換](profiles/rust-iq4-planes.md) は `QROX_IQ4_PLANES=1` で試せる。EPYC 9V45 の合成試験で従来の共有版に比べ、6位置の選択分布を近似した128行列で1.32倍、FFN 1層の6位置で1.07倍。
 
 [IQ4_XS の複数入力の加算](profiles/rust-iq4-planes.md#iq4_xs-の複数入力の加算をまとめる) は AMD の AVX-512 VNNI・BW・AVX2 対応ビルドで入力変換と併用する。EPYC 9V45 の合成 Expert 処理が6位置で5.3〜6.8%短縮。`QROX_IQ4_FOLD=0` で無効にできる。
