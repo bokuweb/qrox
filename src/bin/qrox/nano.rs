@@ -47,11 +47,14 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
         "-c",
         &(8192 * n).to_string(),
     ]);
-    if let Ok(t) = std::env::var("QROX_THREADS") {
-        let threads = t
-            .parse::<std::num::NonZeroUsize>()
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
-        cmd.arg("-t").arg(threads.to_string());
+    // llama.cpp selects -tb for any multi-token graph, including parallel decode.
+    for (key, flag) in [("QROX_THREADS", "-t"), ("QROX_NANO_BATCH_THREADS", "-tb")] {
+        if let Ok(t) = std::env::var(key) {
+            let threads = t
+                .parse::<std::num::NonZeroUsize>()
+                .map_err(|_| io::ErrorKind::InvalidInput)?;
+            cmd.arg(flag).arg(threads.to_string());
+        }
     }
     let enabled = |key| std::env::var(key).as_deref() == Ok("1");
     let mmap = enabled("QROX_NANO_MMAP");

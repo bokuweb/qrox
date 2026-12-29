@@ -735,7 +735,7 @@ index 72a7519..0ff2d02 100644
      const int qk = QK8_0;
      const int nb = n / qk;
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index a645f2b..bc11749 100644
+index a645f2b..62181d2 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1,6 +1,10 @@
@@ -1191,12 +1191,17 @@ index a645f2b..bc11749 100644
      if (node->op == GGML_OP_RMS_NORM) {
          // RMS_NORM + MUL fusion
          const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
-@@ -3328,6 +3611,23 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3328,6 +3611,28 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
      GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
  #endif
  
 +    const bool trace = state->ith==0 && getenv("QROX_TRACE")!=NULL;
 +    const bool trace_types = trace && strcmp(getenv("QROX_TRACE"),"types")==0;
++    const bool trace_wait = getenv("QROX_TRACE_WAIT") != NULL;
++    const int64_t worker_start = trace_wait ? ggml_time_us() : 0;
++    int64_t wait_up = 0, wait_down = 0, wait_other = 0;
++    int64_t width = 0;
++    int routed = 0;
 +    const bool profile_tail = trace && getenv("QROX_PROFILE_TAIL") != NULL;
 +    const bool route_mass = state->ith == 0 && getenv("QROX_ROUTE_MASS") != NULL;
 +    const bool readahead = state->ith==0 && qrox_readahead_enabled();
@@ -1215,7 +1220,7 @@ index a645f2b..bc11749 100644
      for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
          struct ggml_tensor * node = cgraph->nodes[node_n];
  
-@@ -3342,11 +3642,20 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3342,11 +3647,20 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
  
          // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
          // Try fused ops, fall back to normal compute
@@ -1237,10 +1242,24 @@ index a645f2b..bc11749 100644
          }
  
          if (state->ith == 0 && cplan->abort_callback &&
-@@ -3358,6 +3667,26 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
-         if (node_n + 1 < cgraph->n_nodes) {
-             ggml_barrier(state->threadpool);
+@@ -3356,7 +3670,39 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
          }
+ 
+         if (node_n + 1 < cgraph->n_nodes) {
++            const int64_t arrive = trace_wait ? ggml_time_us() : 0;
+             ggml_barrier(state->threadpool);
++            if (trace_wait) {
++                const int64_t elapsed = ggml_time_us() - arrive;
++                if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->type == GGML_TYPE_MXFP4) {
++                    width = node->src[2]->ne[1];
++                    ++routed;
++                    if (node->src[0]->ne[0] == 768) wait_up += elapsed;
++                    else wait_down += elapsed;
++                } else {
++                    wait_other += elapsed;
++                }
++            }
++        }
 +        if (route_mass && node->op == GGML_OP_DIV && node->type == GGML_TYPE_F32 &&
 +                node->ne[0] == 8 && ggml_nelements(node) == 8 && ggml_is_contiguous(node) &&
 +                strncmp(node->name, "ffn_moe_weights_norm-", 21) == 0) {
@@ -1260,11 +1279,10 @@ index a645f2b..bc11749 100644
 +                    fprintf(stderr, "QROX_LAYER_US %s %lld\n", node->src[0]->name, (long long) elapsed);
 +            }
 +            else pending=key;
-+        }
+         }
      }
  
- #ifdef GGML_USE_OPENMP
-@@ -3367,6 +3696,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3367,6 +3713,15 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
  #endif
  
      ggml_barrier(state->threadpool);
@@ -1272,10 +1290,15 @@ index a645f2b..bc11749 100644
 +        if(pending>=0) stats.us[pending]+=ggml_time_us()-start_us;
 +        qrox_report(&stats);
 +    }
++    if (trace_wait && routed) {
++        fprintf(stderr, "QROX_WAIT %d %lld %d %lld %lld %lld %lld\n",
++                state->ith, (long long) width, routed, (long long) wait_up, (long long) wait_down,
++                (long long) wait_other, (long long) (ggml_time_us() - worker_start));
++    }
  
  #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
      ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
-@@ -3521,6 +3854,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
+@@ -3521,6 +3876,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
      struct ggml_threadpool * threadpool =
          ggml_aligned_malloc(sizeof(struct ggml_threadpool));
      {

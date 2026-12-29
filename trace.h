@@ -214,10 +214,9 @@ static const struct ggml_tensor * qrox_pipeline_down(const struct ggml_cgraph *g
     if (up->type!=GGML_TYPE_MXFP4 || up->ne[0]!=768 || up->ne[1]!=4096 ||
         up->ne[2]<10 || up->ne[2]>512 || ids->type!=GGML_TYPE_I32 ||
         ids->ne[0]!=10 || !ggml_is_matrix(ids)) return NULL;
-    if (ids->ne[1]<=8) {
-        if (!pair || !up->data || !up->buffer || !ggml_is_contiguous(up) ||
-            strcmp(ggml_backend_buffer_name(up->buffer),"CPU_Mapped")!=0) return NULL;
-    } else if (!prefill) return NULL;
+    if (!(ids->ne[1]<=8 ? pair : prefill) || !up->data || !up->buffer ||
+        up->ne[3]!=1 || !ggml_is_contiguous(up) ||
+        strcmp(ggml_backend_buffer_name(up->buffer),"CPU_Mapped")!=0) return NULL;
     for (int i=index+1;i<g->n_nodes;i++) {
         const struct ggml_tensor *n=g->nodes[i];
         if (n->op!=GGML_OP_MUL_MAT_ID) continue;

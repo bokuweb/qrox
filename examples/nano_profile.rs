@@ -102,7 +102,101 @@ fn parse(reader: impl BufRead) -> io::Result<BTreeMap<String, Vec<Graph>>> {
     }
     Ok(groups)
 }
+// Workers can report either side of QROX_GRAPH_END. Aggregate independently
+// of thread zero's graph records and weight each sample by worker wall time.
+#[derive(Default, Debug, PartialEq)]
+struct Wait {
+    samples: u64,
+    up: u128,
+    down: u128,
+    other: u128,
+    elapsed: u128,
+}
+fn waits(reader: impl BufRead) -> io::Result<BTreeMap<(u64, u64), Wait>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid QROX_WAIT");
+    let mut groups = BTreeMap::<_, Wait>::new();
+    for line in reader.lines() {
+        let line = line?;
+        let mut fields = line.split_ascii_whitespace();
+        if fields.next() != Some("QROX_WAIT") {
+            continue;
+        }
+        let mut next = || {
+            fields
+                .next()
+                .and_then(|x| x.parse::<u64>().ok())
+                .ok_or_else(invalid)
+        };
+        let (_worker, width, routed) = (next()?, next()?, next()?);
+        let (up, down, other, elapsed) = (
+            next()? as u128,
+            next()? as u128,
+            next()? as u128,
+            next()? as u128,
+        );
+        if fields.next().is_some()
+            || width == 0
+            || routed == 0
+            || elapsed == 0
+            || up + down + other > elapsed
+        {
+            return Err(invalid());
+        }
+        let row = groups.entry((routed, width)).or_default();
+        row.samples += 1;
+        row.up += up;
+        row.down += down;
+        row.other += other;
+        row.elapsed += elapsed;
+    }
+    if groups.is_empty() {
+        return Err(invalid());
+    }
+    Ok(groups)
+}
+
+#[test]
+fn combines_worker_times_outside_graph_markers() {
+    let log=b"QROX_WAIT 0 1 56 15 3 2 50\nQROX_GRAPH_END\nQROX_WAIT 1 1 56 3 0 7 100\nQROX_WAIT 0 8 56 2 1 1 8\n";
+    let rows = waits(&log[..]).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[&(56, 1)],
+        Wait {
+            samples: 2,
+            up: 18,
+            down: 3,
+            other: 9,
+            elapsed: 150
+        }
+    );
+    for bad in [
+        "",
+        "QROX_WAIT 0 1 56 8 0 1 8",
+        "QROX_WAIT 0 1 56 0 0 0",
+        "QROX_WAIT 0 1 56 0 0 0 1 extra",
+    ] {
+        assert!(waits(bad.as_bytes()).is_err());
+    }
+}
+
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--wait") {
+        let rows = waits(io::stdin().lock())?;
+        println!("routed_ops width worker_samples up_wait_pct down_wait_pct other_wait_pct total_wait_pct");
+        for ((ops, width), w) in rows {
+            let pct = |x: u128| 100.0 * x as f64 / w.elapsed as f64;
+            println!(
+                "{ops} {width} {} {:.1} {:.1} {:.1} {:.1}",
+                w.samples,
+                pct(w.up),
+                pct(w.down),
+                pct(w.other),
+                pct(w.up + w.down + w.other)
+            );
+        }
+        return Ok(());
+    }
     println!("up_calls width graphs mean_ms up_pct down_pct dense_pct head_pct read_MiB_per_graph expert_only_ceiling cpu_cores");
     for (width, rows) in parse(io::stdin().lock())? {
         let sum = |f: fn(&Graph) -> u64| rows.iter().map(f).sum::<u64>() as f64;
