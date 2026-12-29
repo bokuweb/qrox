@@ -60,9 +60,10 @@ jobs:
             rustc --print cfg -C target-cpu=native | grep -E 'avx512vnni|avx512vl|f16c|fma'
             grep -qw avx512_vnni /proc/cpuinfo || exit 1
             cargo test --release --locked --bin qrox profile_q8_widths -- --ignored --nocapture
-            for rows in 0 2 3; do
-              echo "qsa_rows=$rows"
-              QROX_Q8_TAIL_ROWS=$rows cargo test --release --locked --bin qrox profile_live_qsa -- --ignored --nocapture
+            for rows in 2 3; do
+              for layer in qsa gdn; do
+                QROX_COMPARE_TAIL_ROWS=$rows cargo test --release --locked --bin qrox "profile_live_$layer" -- --ignored --nocapture
+              done
             done
             exit 0
           fi

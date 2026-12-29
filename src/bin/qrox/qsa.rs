@@ -2226,9 +2226,10 @@ fn profile_live_qsa() {
 
 #[cfg(all(test, feature = "runtime"))]
 fn profile_prefixes(layer: &Layer) {
-    if let Ok(rows) = std::env::var("QROX_Q8_TAIL_ROWS") {
-        crate::parallel::TAIL_ROWS.set(rows.parse().unwrap());
-    }
+    let compare_rows = std::env::var("QROX_COMPARE_TAIL_ROWS")
+        .ok()
+        .map(|s| s.parse::<usize>().unwrap());
+
     for (start, dense) in [(956, true), (4097, false)] {
         let base = profile_cache(start, dense);
         for live in 2..=5 {
@@ -2248,8 +2249,14 @@ fn profile_prefixes(layer: &Layer) {
                         cache.draft_keys = Some(Vec::with_capacity(6));
                     }
                     let c = std::slice::from_mut(cache);
+                    let full_width = mode == 0 && compare_rows.is_none();
+                    crate::parallel::TAIL_ROWS.set(if mode == 0 {
+                        0
+                    } else {
+                        compare_rows.unwrap_or(0)
+                    });
                     let now = std::time::Instant::now();
-                    outputs[mode] = if mode == 0 {
+                    outputs[mode] = if full_width {
                         layer.step6(c, &x)
                     } else {
                         layer.verify_prefix(c, &x, live)
@@ -2259,7 +2266,7 @@ fn profile_prefixes(layer: &Layer) {
                     }
                     assert_eq!(
                         cache.keys.len() + cache.prefix.len(),
-                        pos + if mode == 0 { 6 } else { live }
+                        pos + if full_width { 6 } else { live }
                     );
                     cache.commit(pos, keep, pending);
                     next[mode] = layer.step(cache, &super::gdn::sample(pos + keep + 97));
@@ -2289,6 +2296,10 @@ fn profile_prefixes(layer: &Layer) {
                 v.sort_unstable();
                 v[v.len() / 2]
             });
+            if let Some(rows) = compare_rows {
+                eprintln!("tail_qsa rows={rows} start={start} width={live} raw_us={full} packed_us={short}");
+                continue;
+            }
             eprintln!(
                 "live_qsa start={start} width={live} full_us={full} short_us={short} ratio={:.3}",
                 full as f64 / short as f64

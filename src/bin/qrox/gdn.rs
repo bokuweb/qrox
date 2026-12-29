@@ -4110,6 +4110,9 @@ fn profile_live_gdn() {
 }
 #[cfg(all(test, feature = "runtime"))]
 fn profile_prefixes(model: &Layer) {
+    let compare_rows = std::env::var("QROX_COMPARE_TAIL_ROWS")
+        .ok()
+        .map(|s| s.parse::<usize>().unwrap());
     for direct in [false, true] {
         for live in 2..=5 {
             let mut caches: [[[Cache; 1]; 1]; 2] = Default::default();
@@ -4124,8 +4127,14 @@ fn profile_prefixes(model: &Layer) {
                     let c = &mut caches[m][0];
                     c[0].temporal = true;
                     c[0].recording = true;
+                    let full_width = m == 0 && compare_rows.is_none();
+                    crate::parallel::TAIL_ROWS.set(if m == 0 {
+                        0
+                    } else {
+                        compare_rows.unwrap_or(0)
+                    });
                     let now = Instant::now();
-                    outputs[m] = model.mapped6(c, &x, None, if m == 0 { 6 } else { live });
+                    outputs[m] = model.mapped6(c, &x, None, if full_width { 6 } else { live });
                     if round >= 5 {
                         times[m].push(now.elapsed().as_micros());
                     }
@@ -4155,6 +4164,10 @@ fn profile_prefixes(model: &Layer) {
                 t.sort_unstable();
                 t[t.len() / 2]
             });
+            if let Some(rows) = compare_rows {
+                eprintln!("tail_gdn rows={rows} direct={direct} width={live} raw_us={full} packed_us={short}");
+                continue;
+            }
             eprintln!(
                 "live_gdn direct={direct} width={live} full_us={full} short_us={short} ratio={:.3}",
                 full as f64 / short as f64
