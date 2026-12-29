@@ -1,6 +1,6 @@
 # 6系列 × 12位置の語彙層を1回で走査する
 
-`QROX_VERIFY72=1` は `--generate6` で `QROX_SIX12=1` により全系列が12位置まで延長されたときだけ効く。単独生成の `QROX_DRAFT72` は前半で候補が外れれば後半を省けるため、その経路は変更しない。
+`QROX_VERIFY72=1` は `--generate6` で `QROX_SIX12=1` により全系列が12位置まで延長されたときだけ効く。単独生成で `QROX_DRAFT72=1` を使う場合も `QROX_VERIFY72=1` で一括走査に切り替わる。既定の2分割は前半で候補が外れれば後半を省ける。
 
 従来は3系列分の36位置を採点した後、残り3系列のために同じ語彙重みをもう一度走査した。新経路は語彙を行単位で分割し、各タイルを12組の6列積で共有する。全語彙の採点と各位置の積和順序を維持する。通常の Q8_0 では 248320 行 × 64 ブロック × 34 バイトの範囲を1回分まとめられる。これはキャッシュ再利用の機会で、実際のDRAM転送量は未測定。入力バッファは36位置分の76.5 KiB増える。
 
@@ -38,3 +38,28 @@ QROX_MMAP_Q8=1 QROX_TEMPLATE_ONLY=1 QROX_EXAMPLE_ONLINE=1 \
 QROX_VERIFY36=1 QROX_FFN36=1 QROX_SIX12=1 QROX_VERIFY72=0,1,1,0 \
 target/release/qrox "$QROX_FIRST_SHARD" --generate6 build/variable-six.ids
 ```
+
+## 単独生成での早期終了
+
+`QROX_VERIFY_PROBE=1` は、単独生成で12〜36位置（6の倍数）、または一括走査の72位置を検証する際に使える。対象は先頭から最大36位置までで、最後の6位置は除く。対象にIDが3072未満の候補があれば先頭3072語だけを採点する。候補がその範囲で負けた最初の位置を含む6位置単位の区間まで、全248320語を採点し直す。全語彙で不一致を確認できた場合のみ、そこで確定して後続位置の語彙計算を省く。確認できなければ従来の全位置検証に戻る。Transformer本体の計算は既に終わっている。
+
+`probe_saved_positions` は省いた全語彙計算の位置数。`probe_fallback` は短縮した全語彙走査で不一致が確認できず再実行した回数。候補がすべて当たる場合は事前採点の分だけ仕事が増えるため既定では無効。
+
+```sh
+export RUSTFLAGS="-C target-cpu=native" QROX_PROFILE_PROBE=1
+cargo test --release --locked --bin qrox profile_direct_verification -- --ignored --nocapture
+QROX_PROFILE_STREAM=1 cargo test --release --locked --bin qrox profile_direct_verification -- --ignored --nocapture
+```
+
+[AMD EPYC 9V45、4スレッドの合成測定](https://github.com/bokuweb/qrox/actions/runs/52422865562)。36位置のうち35個が候補。乱数重みの先頭3072語のスケールを大きくし、全位置の勝者がその中に入るようにした。1件だけ候補を変更する場合と全候補一致を比較した。交互に8組走らせて初回を除いた7組の中央値。採点した全位置の勝者IDは通常の36位置検証と一致した。
+
+|方式|最初の不一致|通常 ms|事前採点あり ms|倍率|
+|---|---|---:|---:|---:|
+|raw|1番目|127.535|27.843|4.581|
+|raw|14番目|128.392|69.204|1.855|
+|raw|なし|129.179|131.397|0.983|
+|stream|1番目|79.732|27.611|2.888|
+|stream|14番目|79.750|47.973|1.662|
+|stream|なし|79.728|80.838|0.986|
+
+語彙層のみの比較で、実際の日本語入力でどれだけ候補の不一致を検知できるかは未測定。6並列や実モデル生成全体、llama.cpp比の倍率には換算できない。
