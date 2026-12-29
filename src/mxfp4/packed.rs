@@ -75,7 +75,7 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
         return;
     }
     unsafe {
-        dot_many::<1, false, false, 0>(w, [x.as_ptr()], [out.as_mut_ptr()], 0);
+        dot_many::<1, false, false, 0, false>(w, [x.as_ptr()], [out.as_mut_ptr()], 0);
     }
 }
 
@@ -106,7 +106,7 @@ pub unsafe extern "C" fn qrox_nano_stream(
         let limit = (w as usize) + size.saturating_sub(8192 + 255);
         for i in 0..n / 16 {
             let tile = core::slice::from_raw_parts(w.add(i * 272 * k), 272 * k);
-            dot_many::<1, false, false, 8192>(tile, [x], [y.add(i * 16)], limit);
+            dot_many::<1, false, false, 8192, false>(tile, [x], [y.add(i * 16)], limit);
         }
         true
     }
@@ -130,7 +130,13 @@ pub unsafe extern "C" fn qrox_nano_stream(
     target_feature = "avx512bw"
 ))]
 #[inline(always)]
-unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool, const DISTANCE: usize>(
+unsafe fn dot_many<
+    const N: usize,
+    const READY: bool,
+    const LOCAL: bool,
+    const DISTANCE: usize,
+    const SERIAL: bool,
+>(
     w: &[u8],
     x: [*const super::Block; N],
     out: [*mut f32; N],
@@ -175,7 +181,11 @@ unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool, const D
                     let u = _mm512_set1_epi32(xp.add(j * 4).cast::<i32>().read_unaligned());
                     let v = _mm512_set1_epi32(xp.add(j * 4 + 16).cast::<i32>().read_unaligned());
                     lo[c] = _mm512_dpbusd_epi32(lo[c], l, u);
-                    hi[c] = _mm512_dpbusd_epi32(hi[c], h, v);
+                    if SERIAL {
+                        lo[c] = _mm512_dpbusd_epi32(lo[c], h, v);
+                    } else {
+                        hi[c] = _mm512_dpbusd_epi32(hi[c], h, v);
+                    }
                 }
             }
             let e = _mm512_cvtepu8_epi32(_mm_loadu_si128(group.as_ptr().add(256).cast()));
@@ -396,7 +406,7 @@ pub unsafe extern "C" fn qrox_nano_packed_batch(
     k: usize,
     cols: usize,
 ) -> bool {
-    dispatch::<false>(w, xs, ys, n, k, cols)
+    dispatch::<false, false>(w, xs, ys, n, k, cols)
 }
 
 #[repr(C)]
@@ -466,11 +476,11 @@ pub unsafe extern "C" fn qrox_nano_prepared(
     k: usize,
     cols: usize,
 ) -> bool {
-    dispatch::<true>(w, xs, ys, n, k, cols)
+    dispatch::<true, false>(w, xs, ys, n, k, cols)
 }
 
 #[inline(always)]
-unsafe fn dispatch<const READY: bool>(
+pub(super) unsafe fn dispatch<const READY: bool, const ALT: bool>(
     w: *const u8,
     xs: *const *const super::Block,
     ys: *const *mut f32,
@@ -493,7 +503,7 @@ unsafe fn dispatch<const READY: bool>(
         target_feature = "avx512bw"
     ))]
     {
-        unsafe fn batch<const N: usize, const READY: bool>(
+        unsafe fn batch<const N: usize, const READY: bool, const ALT: bool>(
             w: *const u8,
             xs: *const *const super::Block,
             ys: *const *mut f32,
@@ -506,15 +516,21 @@ unsafe fn dispatch<const READY: bool>(
                 .chunks_exact(272 * k)
                 .enumerate()
             {
-                dot_many::<N, READY, false, 0>(tile, x, y.map(|p| p.add(16 * i)), 0);
+                let out = y.map(|p| p.add(16 * i));
+                if ALT && N == 2 {
+                    let limit = (w as usize) + (n * k * 17).saturating_sub(8192 + 255);
+                    dot_many::<N, READY, false, 8192, false>(tile, x, out, limit);
+                } else {
+                    dot_many::<N, READY, false, 0, ALT>(tile, x, out, 0);
+                }
             }
         }
         match cols {
-            1 => batch::<1, READY>(w, xs, ys, n, k),
-            2 => batch::<2, READY>(w, xs, ys, n, k),
-            3 => batch::<3, READY>(w, xs, ys, n, k),
-            8 if READY => batch::<8, READY>(w, xs, ys, n, k),
-            _ => batch::<4, READY>(w, xs, ys, n, k),
+            1 => batch::<1, READY, ALT>(w, xs, ys, n, k),
+            2 => batch::<2, READY, ALT>(w, xs, ys, n, k),
+            3 => batch::<3, READY, ALT>(w, xs, ys, n, k),
+            8 if READY => batch::<8, READY, ALT>(w, xs, ys, n, k),
+            _ => batch::<4, READY, ALT>(w, xs, ys, n, k),
         }
     }
     #[cfg(not(all(
@@ -607,6 +623,35 @@ fn batch_columns() {
                     (1..=4).contains(&cols) || cols == 8
                 );
             }
+            if cols == 8 || cols == 2 {
+                let mut other = [[999.; 50]; 8];
+                let dst = other.each_mut().map(|v| v[1..].as_mut_ptr());
+                unsafe {
+                    if cols == 8 {
+                        assert!(dispatch::<true, true>(
+                            w.as_ptr(),
+                            inputs.as_ptr(),
+                            dst.as_ptr(),
+                            48,
+                            k,
+                            cols
+                        ));
+                    } else {
+                        assert!(dispatch::<false, true>(
+                            w.as_ptr(),
+                            xs.as_ptr(),
+                            dst.as_ptr(),
+                            48,
+                            k,
+                            cols
+                        ));
+                    }
+                }
+                assert_eq!(
+                    other.map(|a| a.map(f32::to_bits)),
+                    want.map(|a| a.map(f32::to_bits))
+                );
+            }
             assert_eq!(
                 got.map(|a| a.map(f32::to_bits)),
                 want.map(|a| a.map(f32::to_bits))
@@ -634,7 +679,7 @@ fn profile_lookup() {
     fn run<const LOCAL: bool, const DISTANCE: usize>(w: &[u8], x: &[Block], out: &mut [f32]) {
         for (tile, y) in w.chunks_exact(272 * x.len()).zip(out.chunks_exact_mut(16)) {
             unsafe {
-                dot_many::<1, false, LOCAL, DISTANCE>(
+                dot_many::<1, false, LOCAL, DISTANCE, false>(
                     tile,
                     [x.as_ptr()],
                     [y.as_mut_ptr()],
