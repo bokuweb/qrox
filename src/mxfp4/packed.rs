@@ -87,7 +87,7 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
     target_feature = "avx512bw"
 ))]
 #[inline(always)]
-unsafe fn dot_many<const N: usize, const READY: bool, const SPLIT: bool>(
+unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool>(
     w: &[u8],
     x: [*const super::Block; N],
     out: [*mut f32; N],
@@ -104,26 +104,20 @@ unsafe fn dot_many<const N: usize, const READY: bool, const SPLIT: bool>(
             _mm512_broadcast_i32x4(_mm_loadu_si128(LUT.as_ptr().cast())),
         );
         let mut sum = [_mm512_setzero_ps(); N];
-        let blocks = w.len() / 272;
-        for k in 0..blocks {
-            // Four groups share one cache line of exponents. Both supported
-            // tile sizes have a whole number of four-group panels.
-            let group = w.as_ptr().add(if SPLIT {
-                (k / 4) * 1088 + (k % 4) * 256
-            } else {
-                k * 272
-            });
-            let scales = if SPLIT {
-                w.as_ptr().add((k / 4) * 1088 + 1024 + (k % 4) * 16)
-            } else {
-                group.add(256)
-            };
+        for (k, group) in w.chunks_exact(272).enumerate() {
             let mut lo = [zero; N];
             let mut hi = [zero; N];
             for j in 0..4 {
-                let q = _mm512_loadu_si512(group.add(j * 64).cast());
-                let l = _mm512_permutexvar_epi8(q, lut);
-                let h = _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut);
+                let q = _mm512_loadu_si512(group.as_ptr().add(j * 64).cast());
+                let decode = |v| {
+                    if LOCAL {
+                        _mm512_shuffle_epi8(lut, _mm512_and_si512(v, _mm512_set1_epi8(15)))
+                    } else {
+                        _mm512_permutexvar_epi8(v, lut)
+                    }
+                };
+                let l = decode(q);
+                let h = decode(_mm512_srli_epi16::<4>(q));
                 for c in 0..N {
                     let xp = (*x[c].add(k)).values.as_ptr();
                     let u = _mm512_set1_epi32(xp.add(j * 4).cast::<i32>().read_unaligned());
@@ -132,7 +126,7 @@ unsafe fn dot_many<const N: usize, const READY: bool, const SPLIT: bool>(
                     hi[c] = _mm512_dpbusd_epi32(hi[c], h, v);
                 }
             }
-            let e = _mm512_cvtepu8_epi32(_mm_loadu_si128(scales.cast()));
+            let e = _mm512_cvtepu8_epi32(_mm_loadu_si128(group.as_ptr().add(256).cast()));
             let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
             let tiny = _mm512_sllv_epi32(_mm512_set1_epi32(0x00200000), e);
             let bits = _mm512_mask_mov_epi32(
@@ -555,17 +549,17 @@ fn batch_columns() {
     target_feature = "avx512vbmi",
     target_feature = "avx512bw"
 ))]
-#[ignore = "compare interleaved and separate exponents for Nano tiles"]
+#[ignore = "compare lane-local and full-width nibble lookup"]
 #[test]
-fn profile_layout() {
+fn profile_lookup() {
     extern crate std;
     use super::Block;
     use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
     #[inline(never)]
-    fn run<const SPLIT: bool>(w: &[u8], x: &[Block], out: &mut [f32]) {
+    fn run<const LOCAL: bool>(w: &[u8], x: &[Block], out: &mut [f32]) {
         for (tile, y) in w.chunks_exact(272 * x.len()).zip(out.chunks_exact_mut(16)) {
             unsafe {
-                dot_many::<1, false, SPLIT>(tile, [x.as_ptr()], [y.as_mut_ptr()]);
+                dot_many::<1, false, LOCAL>(tile, [x.as_ptr()], [y.as_mut_ptr()]);
             }
         }
     }
@@ -576,32 +570,19 @@ fn profile_layout() {
                 values: core::array::from_fn(|j| (i * 17 + j * 41) as i8),
             })
             .collect();
-        for (experts, reverse) in [(1, false), (32, false), (32, true)] {
+        for experts in [1, 32] {
             let n = experts * 98304 / k;
             let size = n * k * 17;
             let mut a = vec![0u8; size + 63];
-            let mut b = vec![0u8; size + 63];
-            let align = |v: &Vec<u8>| v.as_ptr().align_offset(64);
-            if reverse {
-                core::mem::swap(&mut a, &mut b);
-            }
-            let (i, j) = (align(&a), align(&b));
-            let a = &mut a[i..i + size];
-            let b = &mut b[j..j + size];
-            for (tile, split) in a.chunks_exact_mut(k * 272).zip(b.chunks_exact_mut(k * 272)) {
-                for (i, g) in tile.chunks_exact_mut(272).enumerate() {
-                    for (j, v) in g.iter_mut().enumerate() {
-                        *v = if j < 256 {
-                            (71 * i + 113 * j) as u8
-                        } else {
-                            115 + ((i + j) % 16) as u8
-                        };
-                    }
-                    let panel = 1088 * (i / 4);
-                    let values = panel + 256 * (i % 4);
-                    let scales = panel + 1024 + 16 * (i % 4);
-                    split[values..values + 256].copy_from_slice(&g[..256]);
-                    split[scales..scales + 16].copy_from_slice(&g[256..]);
+            let off = a.as_ptr().align_offset(64);
+            let a = &mut a[off..off + size];
+            for (i, g) in a.chunks_exact_mut(272).enumerate() {
+                for (j, v) in g.iter_mut().enumerate() {
+                    *v = if j < 256 {
+                        (71 * i + 113 * j) as u8
+                    } else {
+                        115 + ((i + j) % 16) as u8
+                    };
                 }
             }
             let mut out = [vec![f32::NAN; n], vec![f32::NAN; n]];
@@ -612,7 +593,7 @@ fn profile_layout() {
                     if mode == 0 {
                         run::<false>(black_box(a), &x, &mut out[mode]);
                     } else {
-                        run::<true>(black_box(b), &x, &mut out[mode]);
+                        run::<true>(black_box(a), &x, &mut out[mode]);
                     }
                     black_box(&out[mode]);
                     if r >= 4 {
@@ -629,7 +610,7 @@ fn profile_layout() {
                 (t[15] + t[16]) as f64 / (2 * n) as f64
             });
             println!(
-                "layout K={k} experts={experts} reverse={reverse} ns/row old={old:.2} panel4={new:.2} ratio={:.3}",
+                "lookup K={k} experts={experts} ns/row old={old:.2} shuffle={new:.2} ratio={:.3}",
                 old / new
             );
         }
