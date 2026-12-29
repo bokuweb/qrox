@@ -158,13 +158,18 @@ pub(super) fn cpu() -> Cpu {
 
 impl Cpu {
     // Exact worker sizes from Nano's 3072-wide projections at 32 threads.
-    fn four_rows(self, rows: usize) -> bool {
-        self == Self::Amd19 && matches!(rows, 48 | 96 | 128 | 144 | 288 | 384 | 8192)
+    fn four_rows(self, columns: usize, rows: usize) -> bool {
+        self == Self::Amd19
+            && match columns {
+                6 | 8 => matches!(rows, 48 | 96 | 128 | 144 | 288 | 384 | 8192),
+                7 => matches!(rows, 96 | 128 | 144 | 288 | 384 | 8192),
+                _ => false,
+            }
     }
 
     pub(super) fn use_pairs(self, columns: usize, rows: usize) -> bool {
         match (self, columns) {
-            (Self::Amd19, 8) if rows == 48 => true,
+            _ if self.four_rows(columns, rows) => true,
             (_, 8) => rows >= 96,
             (Self::Amd19, 2..=4) => rows >= 8192,
             (Self::Amd19, 6) => rows >= 96 && (rows >= 8192 || (rows <= 288 && rows % 2 == 0)),
@@ -181,8 +186,8 @@ fn tuning_boundaries() {
     use Cpu::*;
     for c in 2..=7 {
         assert!(!Amd19.use_pairs(c, 24));
-        assert_eq!(Amd19.use_pairs(c, 96), c == 6);
-        assert_eq!(Amd19.use_pairs(c, 8192), matches!(c, 2..=4 | 6));
+        assert_eq!(Amd19.use_pairs(c, 96), c >= 6);
+        assert_eq!(Amd19.use_pairs(c, 8192), matches!(c, 2..=4 | 6 | 7));
         assert_eq!(Amd1a.use_pairs(c, 24), c >= 4);
         assert!(Amd1a.use_pairs(c, 96));
         assert_eq!(Other.use_pairs(c, 96), c >= 4);
@@ -190,10 +195,16 @@ fn tuning_boundaries() {
     for n in [24, 47, 48, 49, 95, 96, 97, 128, 144, 288, 384, 8192] {
         assert_eq!(Amd19.use_pairs(8, n), n == 48 || n >= 96);
         assert_eq!(
-            Amd19.four_rows(n),
+            Amd19.four_rows(8, n),
             matches!(n, 48 | 96 | 128 | 144 | 288 | 384 | 8192)
         );
-        assert!(!Other.four_rows(n));
+        assert_eq!(Amd19.four_rows(6, n), Amd19.four_rows(8, n));
+        assert_eq!(Amd19.four_rows(7, n), n != 48 && Amd19.four_rows(8, n));
+        assert!(!Amd19.four_rows(4, n));
+        for c in 2..=8 {
+            assert!(!Other.four_rows(c, n));
+            assert!(!Amd1a.four_rows(c, n));
+        }
     }
     assert!(!Amd19.use_pairs(6, 97));
     assert!(!Amd19.use_pairs(6, 290));
@@ -209,7 +220,7 @@ pub(super) unsafe fn project<const C: usize>(
 ) {
     let n = w.len() / 96;
     let inputs = &*x.cast::<[[Block; 96]; C]>();
-    if C == 8 && cpu().four_rows(n) {
+    if cpu().four_rows(C, n) {
         paired::<4, C, 96>(w, inputs, y, stride);
     } else if n % 2 == 0 && (n <= 288 || (C != 8 && cpu() == Cpu::Other)) {
         paired::<2, C, 96>(w, inputs, y, stride);
@@ -514,16 +525,23 @@ fn profile_eight() {
 
 #[test]
 fn four_rows_matches_split_at_worker_boundaries() {
+    check_rows::<6>();
+    check_rows::<7>();
+    check_rows::<8>();
+}
+
+#[cfg(test)]
+fn check_rows<const C: usize>() {
     extern crate std;
     let block = |i: usize| Block {
         scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
         values: core::array::from_fn(|j| (i * 79 + j * 53 + i * j) as i8),
     };
     let w: std::vec::Vec<_> = (0..8192 * 96).map(block).collect();
-    let x: [[Block; 96]; 8] = core::array::from_fn(|c| core::array::from_fn(|i| block(i + c * 73)));
+    let x: [[Block; 96]; C] = core::array::from_fn(|c| core::array::from_fn(|i| block(i + c * 73)));
     for n in [48, 96, 128, 144, 288, 384, 8192] {
         let stride = n + 3;
-        let mut reference = std::vec![f32::NAN; stride * 8];
+        let mut reference = std::vec![f32::NAN; stride * C];
         let mut actual = reference.clone();
         let weights = &w[..n * 96];
         unsafe {
@@ -531,10 +549,10 @@ fn four_rows_matches_split_at_worker_boundaries() {
                 weights,
                 x.as_flattened(),
                 reference.as_mut_ptr().add(1),
-                8,
+                C,
                 stride,
             );
-            paired::<4, 8, 96>(weights, &x, actual.as_mut_ptr().add(1), stride);
+            paired::<4, C, 96>(weights, &x, actual.as_mut_ptr().add(1), stride);
         }
         for (a, b) in actual
             .chunks_exact(stride)
@@ -837,5 +855,6 @@ fn profile_streaming() {
     run::<2>(&w, x[..2].try_into().unwrap(), 2);
     run::<4>(&w, x[..4].try_into().unwrap(), 4);
     run::<6>(&w, x[..6].try_into().unwrap(), 6);
+    run::<7>(&w, x[..7].try_into().unwrap(), 7);
     run::<8>(&w, &x, 8);
 }
