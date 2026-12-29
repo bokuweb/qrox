@@ -135,7 +135,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Mode::Hybrid => "hybrid".into(),
             Mode::Consensus => "consensus".into(),
         };
-        for depth in [7, 3, 1, 15, 23, 31] {
+        // A single additional rejection can replay an entire wide graph.
+        for depth in [7, 3, 1, 15].into_iter().chain(17..=31) {
             if depth > 16 && !matches!(mode, Mode::Sequence(_)) {
                 continue;
             }

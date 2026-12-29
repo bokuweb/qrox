@@ -541,6 +541,12 @@ fn nano_repeated_field_real() -> Result<()> {
 
 #[test]
 #[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
+fn nano_scaled_field_real() -> Result<()> {
+    compare_copy(&[REPEATED_FIELD_PROMPT], &["stock", "sequence"], "30", 64)
+}
+
+#[test]
+#[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
 fn nano_mixed_sequence_real() -> Result<()> {
     compare_copy(
         &[

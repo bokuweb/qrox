@@ -446,10 +446,46 @@ fn advance(ids: &[i32; DECIMALS], x: i32, y: i32, z: i32) -> Option<i32> {
     (i + 3 < end && ids[i + 1] == y && ids[i + 2] == z && ids[i + 3] >= 0).then(|| ids[i + 3])
 }
 
+// Only unpadded positive decimal tokens. A dependent field must track
+// the same integer scale in two past records and divide the new value.
+fn scaled_field(ids: &[i32; DECIMALS], keys: [i32; 3], x: i32, y: i32) -> Option<i32> {
+    let value = |token: i32| {
+        if token < 0 {
+            return None;
+        }
+        match ids.iter().position(|&id| id == token)? {
+            i @ 1..=9 => Some(i),
+            i @ 20..=109 => Some(i - 10),
+            i @ 210..=1109 => Some(i - 110),
+            _ => None,
+        }
+    };
+    let [a, b, c] = keys.map(value);
+    let (a, b, c, x, y) = (a?, b?, c?, value(x)?, value(y)?);
+    if a <= x || a % x != 0 || b * x != a * y || c % (a / x) != 0 {
+        return None;
+    }
+    let z = c / (a / x);
+    let offset = if z < 10 {
+        0
+    } else if z < 100 {
+        10
+    } else {
+        110
+    };
+    ids.get(offset + z).copied().filter(|&id| id >= 0)
+}
+
 // In two equally spaced examples, a varying identifier may be repeated
 // later in each example. Reuse the current identifier only if both older
 // examples agree on its positions and all intervening tokens.
-fn repeated_field(h: &[i32], last: i32, out: &mut [i32], minimum: usize) -> usize {
+fn repeated_field(
+    h: &[i32],
+    last: i32,
+    ids: &[i32; DECIMALS],
+    out: &mut [i32],
+    minimum: usize,
+) -> usize {
     let n = h.len();
     if out.len() <= minimum {
         return 0;
@@ -467,6 +503,7 @@ fn repeated_field(h: &[i32], last: i32, out: &mut [i32], minimum: usize) -> usiz
         }
         let mut len = 0;
         let mut reused = false;
+        let out_wide = out.len() > 16;
         for (j, slot) in out.iter_mut().take(s - gap - 1).enumerate() {
             let x = read(n + 1 + j - 2 * s);
             let y = read(n + 1 + j - s);
@@ -475,6 +512,11 @@ fn repeated_field(h: &[i32], last: i32, out: &mut [i32], minimum: usize) -> usiz
             } else if x == a && y == b {
                 reused = true;
                 c
+            } else if reused && out_wide {
+                let Some(next) = scaled_field(ids, [a, b, c], x, y) else {
+                    break;
+                };
+                next
             } else {
                 break;
             };
@@ -607,7 +649,7 @@ pub fn sequence(
         }
     }
     let draft = hybrid(h, last, out.len().min(16), prompt);
-    let extended = repeated_field(h, last, out, draft.len());
+    let extended = repeated_field(h, last, ids, out, draft.len());
     if extended != 0 {
         return extended;
     }
@@ -737,14 +779,14 @@ fn repeats_current_field_only_at_confirmed_positions() {
     assert_eq!((dst[0], dst[9]), (-1, -1));
     // Another field varies independently. Stop before it, even when the
     // output has spare capacity. Do not replace an equally long draft.
-    assert_eq!(repeated_field(&history, 103, &mut dst, 6), 0);
-    assert_eq!(repeated_field(&history, 103, &mut dst[..2], 0), 0);
+    assert_eq!(repeated_field(&history, 103, &ids, &mut dst, 6), 0);
+    assert_eq!(repeated_field(&history, 103, &ids, &mut dst[..2], 0), 0);
     let mut broken = history;
     broken[8] = 104;
-    assert_eq!(repeated_field(&broken, 103, &mut dst, 0), 0);
+    assert_eq!(repeated_field(&broken, 103, &ids, &mut dst, 0), 0);
     broken = history;
     broken[30] = 106;
-    assert_eq!(repeated_field(&broken, 103, &mut dst, 0), 0);
+    assert_eq!(repeated_field(&broken, 103, &ids, &mut dst, 0), 0);
 }
 
 #[test]
@@ -754,11 +796,51 @@ fn repeated_field_can_resume_after_a_partial_record() {
         103, 6, 7,
     ];
     let mut out = [-1; 4];
-    let n = repeated_field(&h, 8, &mut out, 0);
+    let n = repeated_field(&h, 8, &[-1; DECIMALS], &mut out, 0);
     assert_eq!(&out[..n], &[103, 9, 1, 2]);
     for n in 0..h.len() {
         for capacity in 0..=out.len() {
-            assert!(repeated_field(&h[..n], h[n], &mut out[..capacity], 0) <= capacity);
+            assert!(
+                repeated_field(&h[..n], h[n], &[-1; DECIMALS], &mut out[..capacity], 0) <= capacity
+            );
         }
     }
+}
+
+#[test]
+fn scaled_fields_require_exact_unpadded_values() {
+    let mut ids = [-1; DECIMALS];
+    for i in [0, 1, 2, 4, 8, 11, 26, 42, 74, 238, 366, 622] {
+        ids[i] = i as i32 + 2000;
+    }
+    let keys = [2008, 2026, 2042];
+    assert_eq!(scaled_field(&ids, keys, 2001, 2002), Some(2004));
+    assert_eq!(
+        scaled_field(&ids, [2238, 2366, 2622], 2026, 2042),
+        Some(2074)
+    );
+    assert_eq!(scaled_field(&ids, keys, 2001, 2004), None);
+    assert_eq!(scaled_field(&ids, keys, 2011, 2002), None);
+    assert_eq!(scaled_field(&ids, keys, 2000, 2002), None);
+    assert_eq!(scaled_field(&ids, [2008, 2026, 2002], 2001, 2002), None);
+    ids[4] = -1;
+    assert_eq!(scaled_field(&ids, keys, 2001, 2002), None);
+    assert_eq!(scaled_field(&ids, keys, -1, 2002), None);
+}
+
+#[test]
+fn wide_drafts_extend_past_a_dependent_numeric_field() {
+    let mut ids = [-1; DECIMALS];
+    for (i, token) in [(1, 71), (2, 72), (4, 74), (8, 101), (26, 102), (42, 103)] {
+        ids[i] = token;
+    }
+    let history = [
+        1, 2, 3, 4, 5, 101, 6, 7, 101, 8, 9, 71, 10, 11, 1, 2, 3, 4, 5, 102, 6, 7, 102, 8, 9, 72,
+        10, 11, 1, 2, 3, 4, 5,
+    ];
+    let mut out = [-1; 31];
+    let n = sequence(&history, 103, history.len(), &ids, &mut out);
+    assert_eq!(&out[..n], &[6, 7, 103, 8, 9, 74, 10, 11, 1, 2, 3, 4, 5]);
+    let n = repeated_field(&history, 103, &ids, &mut out[..16], 0);
+    assert_eq!(&out[..n], &[6, 7, 103, 8, 9]);
 }
