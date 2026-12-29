@@ -97,22 +97,23 @@ pub(super) fn plan(prompt: &[u64], map: &Pieces) -> Option<Vec<u64>> {
 }
 
 pub(super) fn next(plan: &[u64], generated: &[u64]) -> Option<[u64; 5]> {
-    let n = generated.len();
-    let tail = if let Some(rest) = plan.strip_prefix(generated) {
-        rest
-    } else {
-        // Allow a changed field or separator, including insertion/deletion.
-        // Search only offsets within 32 tokens of the expected position.
-        let key = generated.last_chunk::<8>()?;
-        let start = n.saturating_sub(40);
-        let window = plan.get(start..plan.len().min(n.saturating_add(32)))?;
-        let end = anchor(window, key);
-        if end == 0 {
-            return None;
-        }
-        plan.get(start + end..)?
-    };
+    let tail = plan
+        .strip_prefix(generated)
+        .or_else(|| anchored_tail(plan, generated))?;
     tail.first_chunk().copied()
+}
+
+// Require the same unique match as the five-token proposal.
+pub(super) fn anchored_tail<'a>(plan: &'a [u64], generated: &[u64]) -> Option<&'a [u64]> {
+    let n = generated.len();
+    let key = generated.last_chunk::<8>()?;
+    let start = n.saturating_sub(40);
+    let window = plan.get(start..plan.len().min(n.saturating_add(32)))?;
+    let end = anchor(window, key);
+    if end == 0 {
+        return None;
+    }
+    plan.get(start + end..)
 }
 
 #[cfg(any(test, not(qrox_blood)))]

@@ -153,6 +153,7 @@ struct Execution {
     pool_partial: bool,
     ffn36: bool,
     six12: bool,
+    six12_resume: bool,
     verify72: bool,
     verify_probe: Option<bool>,
     plan_tail: bool,
@@ -489,6 +490,7 @@ pub fn run(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let verify72 = flags("QROX_VERIFY72", "0")?;
+    let six12_resume = flags("QROX_SIX12_RESUME", "0")?;
     let six12 = flags("QROX_SIX12", "0")?;
     let ffn36 = flags("QROX_FFN36", "0")?;
     let prefill480 = flags("QROX_PREFILL480", "0")?;
@@ -1255,6 +1257,7 @@ pub fn run(
             } else {
                 verify_probe[round % verify_probe.len()]
             },
+            six12_resume: six && six12_resume[round % six12_resume.len()],
             six12: six && six12[round % six12.len()],
             ffn36: ffn36[round % ffn36.len()],
             wide: wide[round % wide.len()],
@@ -2814,6 +2817,28 @@ fn profile_short_suffix() {
                 })
                 .unzip();
             measure_suffix(&format!("synthetic-{lanes}-{width}"), &inputs, &outputs);
+            if lanes == 6 {
+                for edit in ["replace", "insert", "delete", "periodic"] {
+                    let mut changed = outputs.clone();
+                    match edit {
+                        "replace" => changed[2][131] = 77,
+                        "insert" => {
+                            changed[2].insert(131, 77);
+                            changed[2].pop();
+                        }
+                        "delete" => {
+                            changed[2].remove(131);
+                            changed[2].push(77);
+                        }
+                        _ => {
+                            for (j, i) in (131..906).step_by(97).enumerate() {
+                                changed[j % 6][i] = 77;
+                            }
+                        }
+                    }
+                    measure_suffix(&format!("edited-{width}-{edit}"), &inputs, &changed);
+                }
+            }
         }
     }
 }
@@ -2825,7 +2850,7 @@ fn measure_suffix(
     saved: &[Vec<u64>],
 ) -> ([usize; 4], [usize; 4]) {
     let lanes = prompts.len();
-    let replay = |enabled: bool, online: Option<bool>| {
+    let replay = |enabled: bool, online: Option<bool>, wide: Option<bool>| {
         let mut scanned = vec![0; lanes];
         let mut plans = vec![None; lanes];
         let mut rows = prompts.to_vec();
@@ -2881,22 +2906,43 @@ fn measure_suffix(
                     })
                 })
                 .collect::<Option<Vec<_>>>();
+            let extended = wide.and_then(|resume| {
+                if lanes != 6 || left < 12 || short || pause > 0 {
+                    return None;
+                }
+                let guesses = guesses.as_ref()?;
+                (0..lanes)
+                    .map(|i| {
+                        extend_verified(
+                            plans[i].as_ref()?,
+                            &rows[i][prompts[i].len()..],
+                            guesses[i],
+                            resume,
+                        )
+                    })
+                    .collect::<Option<Vec<_>>>()
+            });
             search += start.elapsed();
             stats[0] += 1;
             stats[1] += lanes;
             if let Some(guesses) = guesses {
-                stats[1] += 5 * lanes;
+                let width = if extended.is_some() { 12 } else { 6 };
+                stats[1] += (width - 1) * lanes;
                 stats[2] += usize::from(short);
-                let mut advance = 6;
+                let mut advance = width;
                 for (i, g) in guesses.into_iter().enumerate() {
                     let n = rows[i].len() - prompts[i].len();
-                    rows[i].extend(g);
-                    let (kept, hits) = commit_slice(&mut rows[i], &saved[i][n..n + 6], 6);
+                    if let Some(extra) = &extended {
+                        rows[i].extend(extra[i]);
+                    } else {
+                        rows[i].extend(g);
+                    }
+                    let (kept, hits) = commit_slice(&mut rows[i], &saved[i][n..n + width], width);
                     stats[3] += hits;
                     advance = advance.min(kept);
                 }
                 pause = pause.saturating_sub(advance);
-                if advance < 6 {
+                if advance < width {
                     let (delay, hold) = suffix_pause(short, advance);
                     pause = delay;
                     if hold > 0 {
@@ -2925,10 +2971,19 @@ fn measure_suffix(
         }
         (stats, search)
     };
-    let base = replay(false, None);
-    let test = replay(true, None);
-    let old = replay(true, Some(false));
-    let new = replay(true, Some(true));
+    if lanes == 6 {
+        let exact = replay(true, Some(true), Some(false)).0;
+        let resumed = replay(true, Some(true), Some(true)).0;
+        println!("wide {name} {exact:?} -> {resumed:?}");
+        if name.starts_with("edited-") {
+            assert!(resumed[0] < exact[0]);
+            return (exact, resumed);
+        }
+    }
+    let base = replay(false, None, None);
+    let test = replay(true, None, None);
+    let old = replay(true, Some(false), None);
+    let new = replay(true, Some(true), None);
     println!("adjacent {name} {old:?} -> {new:?}");
     if matches!(name, "parcel" | "parcel-long" | "parcel6") {
         assert!(new.0[0] < old.0[0]);
@@ -3442,6 +3497,49 @@ fn short_copy_verifies_one_extra_target_token() {
 fn extend_six(plan: &[u64], generated: &[u64], first: [u64; 5]) -> Option<[u64; 11]> {
     let next = plan.strip_prefix(generated)?.first_chunk::<11>()?;
     next.starts_with(&first).then_some(*next)
+}
+
+// A single edit must not permanently exclude all six lanes from wide
+// verification. Require a full tile of matching history after that edit.
+fn extend_verified(
+    plan: &[u64],
+    generated: &[u64],
+    first: [u64; 5],
+    resume: bool,
+) -> Option<[u64; 11]> {
+    if !resume || plan.starts_with(generated) {
+        return extend_six(plan, generated, first);
+    }
+    let tail = fields::anchored_tail(plan, generated)?;
+    if !plan[..plan.len() - tail.len()].ends_with(generated.last_chunk::<12>()?) {
+        return None;
+    }
+    let next = tail.first_chunk::<11>()?;
+    next.starts_with(&first).then_some(*next)
+}
+
+#[test]
+fn six_extension_recovers_only_after_unique_tile() {
+    let plan: Vec<_> = (0..64).collect();
+    let first = [24, 25, 26, 27, 28];
+    for prefix in [vec![99; 11], vec![99; 12], vec![99; 13]] {
+        let mut row = prefix;
+        row.extend(&plan[12..24]);
+        assert_eq!(extend_verified(&plan, &row, first, false), None);
+        assert_eq!(
+            extend_verified(&plan, &row, first, true).unwrap(),
+            plan[24..35]
+        );
+        assert_eq!(extend_verified(&plan[..34], &row, first, true), None);
+        assert_eq!(extend_verified(&plan, &row, [0; 5], true), None);
+        let n = row.len();
+        row[n - 12] = 99;
+        assert_eq!(extend_verified(&plan, &row, first, true), None);
+    }
+    assert_eq!(
+        extend_verified(&[1; 64], &[&[99][..], &[1; 12]].concat(), [1; 5], true),
+        None
+    );
 }
 
 #[test]
@@ -5217,7 +5315,12 @@ impl Model {
                                         .as_ref()
                                         .or(plans[i].as_ref())
                                         .or_else(|| tentative.as_ref().map(|p| &p[i]))?;
-                                    extend_six(plan, &seq[i][ids[i].len()..], guesses[i])
+                                    extend_verified(
+                                        plan,
+                                        &seq[i][ids[i].len()..],
+                                        guesses[i],
+                                        execution.six12_resume && tentative.is_none(),
+                                    )
                                 })
                                 .collect::<Option<Vec<_>>>()
                         } else {

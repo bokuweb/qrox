@@ -5234,3 +5234,86 @@ fn profile_shared_tail() {
         }
     }
 }
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "compare two 6-wide verifications against one 12-wide FFN"]
+fn profile_verify_ffn72() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.broadcast(|_| {
+        SHARE_Q45.set(true);
+        SHARE_IQ4.set(true);
+    });
+    for (kind, size) in [(23, 136), (14, 210)] {
+        let mut layer = synthetic_ffn(kind, size);
+        layer.spread_groups = true;
+        layer.compact_router(true);
+        for correlated in [false, true] {
+            let mut us = [vec![], vec![]];
+            let mut ratios = vec![];
+            for round in 0..16 {
+                let base = crate::gdn::sample(3000 + round);
+                let rows: Vec<_> = (0..72)
+                    .map(|i| {
+                        let mut row = crate::gdn::sample(72 * round + i);
+                        if correlated {
+                            for (a, b) in row.iter_mut().zip(base) {
+                                *a = 0.6 * *a + 0.8 * b;
+                            }
+                        }
+                        row
+                    })
+                    .collect();
+                let x: [_; 72] = std::array::from_fn(|i| &rows[i]);
+                let mut gold = None;
+                let mut elapsed = [0u128; 2];
+                for j in 0..2 {
+                    let mode = (round + j) % 2;
+                    let start = std::time::Instant::now();
+                    let result = pool.install(|| {
+                        if mode == 0 {
+                            x.chunks_exact(36)
+                                .flat_map(|a| layer.grouped_many::<36, 288>(a.try_into().unwrap()))
+                                .collect::<Vec<_>>()
+                        } else {
+                            layer.grouped_many::<72, 576>(x)
+                        }
+                    });
+                    elapsed[mode] = start.elapsed().as_micros();
+                    assert_eq!(result.len(), 72);
+                    let bits: Vec<_> = result
+                        .iter()
+                        .flatten()
+                        .map(|a| {
+                            assert!(a.is_finite());
+                            a.to_bits()
+                        })
+                        .collect();
+                    if let Some(expected) = &gold {
+                        assert!(expected == &bits);
+                    } else {
+                        gold = Some(bits);
+                    }
+                }
+                if round >= 3 {
+                    for i in 0..2 {
+                        us[i].push(elapsed[i]);
+                    }
+                    ratios.push(elapsed[0] as f64 / elapsed[1] as f64);
+                }
+            }
+            ratios.sort_unstable_by(f64::total_cmp);
+            for t in &mut us {
+                t.sort_unstable();
+            }
+            println!(
+                "ffn72 kind={kind} correlated={correlated} split_us={} joint_us={} ratio={:.4}",
+                us[0][6], us[1][6], ratios[6]
+            );
+        }
+    }
+}

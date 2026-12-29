@@ -2,6 +2,10 @@ name: Rust IQ4_XS grouped experts
 on:
   workflow_dispatch:
     inputs:
+      verify_ffn72:
+        description: Compare two 36-position FFNs against one 72-position FFN
+        type: boolean
+        default: false
       job_order:
         description: Compare stable bucket dispatch and comparison sort on recorded routes
         type: boolean
@@ -116,6 +120,11 @@ jobs:
           lscpu | grep '^Model name'
           if [[ "${{ inputs.epyc_only }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           export RUSTFLAGS="-C target-cpu=native"
+          if [[ "${{ inputs.verify_ffn72 }}" == true ]]; then
+            cargo test --locked --release --bin qrox six_extension
+            cargo test --locked --release --bin qrox profile_verify_ffn72 -- --ignored --nocapture
+            exit 0
+          fi
           if [[ "${{ inputs.job_order }}" == true ]]; then
             cargo test --locked --release --bin qrox bucket_dispatch_preserves_experts_and_slots
             for i in 1 2 3; do
