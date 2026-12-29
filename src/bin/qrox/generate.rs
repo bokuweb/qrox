@@ -176,6 +176,7 @@ struct Execution {
     lookup: bool,
     draft36: bool,
     draft72: bool,
+    resume72: bool,
     adaptive: bool,
     draft_overlap: bool,
     retry: bool,
@@ -763,6 +764,7 @@ pub fn run(
     let overlap = flags("QROX_DRAFT_OVERLAP", "0")?;
     let adaptive = flags("QROX_DRAFT_ADAPTIVE", "0")?;
     let retry = flags("QROX_DRAFT_RETRY", "0")?;
+    let resume72 = flags("QROX_DRAFT72_RESUME", "0")?;
     let draft72 = flags("QROX_DRAFT72", "0")?;
     let draft36 = flags("QROX_DRAFT36", "0")?;
     let path = std::env::var_os("QROX_DFLASH");
@@ -1294,6 +1296,7 @@ pub fn run(
             reuse: grouped && reuse[round % reuse.len()],
             fields: fields[round % fields.len()],
             draft36,
+            resume72: resume72[round % resume72.len()],
             draft72: adaptive
                 && grouped
                 && reuse[round % reuse.len()]
@@ -2779,6 +2782,18 @@ fn replay_short_suffix() {
         };
         let prompts = read("");
         let saved = read("replay/");
+        if lanes == 1 {
+            let mut scanned = 0;
+            for n in 1..=128.min(saved[0].len()) {
+                let row = [prompts[0].as_slice(), &saved[0][..n]].concat();
+                if let Some(plan) = scan_plan(&row, prompts[0].len(), &mut scanned, true) {
+                    let a = replay_panel(&plan, &saved[0], false);
+                    let b = replay_panel(&plan, &saved[0], true);
+                    eprintln!("panel {name} fixed-plan {a:?} -> {b:?}");
+                    break;
+                }
+            }
+        }
         let (base, test) = measure_suffix(name, &prompts, &saved);
         if matches!(name, "parcel" | "lookup-cycle" | "parcel6" | "variable") {
             assert!(test[0] < base[0]);
@@ -2817,6 +2832,26 @@ fn profile_short_suffix() {
                 })
                 .unzip();
             measure_suffix(&format!("synthetic-{lanes}-{width}"), &inputs, &outputs);
+            if lanes == 1 {
+                for period in [0, 97, 181, 241, 311, 401, 907] {
+                    let mut changed = outputs[0].clone();
+                    if period > 0 {
+                        for i in (131..906).step_by(period) {
+                            changed[i] = 77;
+                        }
+                    }
+                    let a = replay_panel(&outputs[0], &changed, false);
+                    let b = replay_panel(&outputs[0], &changed, true);
+                    eprintln!("panel width={width} period={period} {a:?} -> {b:?}");
+                    if period == 907 {
+                        assert!(b[0] < a[0]);
+                        assert_eq!(a[1], b[1]);
+                    }
+                    if period <= 241 {
+                        assert_eq!(a, b);
+                    }
+                }
+            }
             if lanes == 6 {
                 for edit in ["replace", "insert", "delete", "periodic"] {
                     let mut changed = outputs.clone();
@@ -3137,6 +3172,41 @@ impl DraftWindow {
             cap: if enabled { 36 } else { 6 },
             retries: if enabled && recover { 2 } else { 0 },
             streak: 0,
+        }
+    }
+
+    // After one isolated miss, wait for 256 tokens before spending another
+    // 72 positions. A second miss gives an interval and disables this path.
+    fn resume_panel<'a>(
+        &self,
+        row: &[u64],
+        prompt: usize,
+        tokens: &mut Vec<u64>,
+        plans: impl Iterator<Item = &'a [u64]>,
+    ) {
+        if tokens.len() != 35
+            || self.interval != 0
+            || !self
+                .last_miss
+                .is_some_and(|last| row.len().saturating_sub(last) >= 256)
+        {
+            return;
+        }
+        let generated = &row[prompt..];
+        let Some(history) = generated.last_chunk::<36>() else {
+            return;
+        };
+        for plan in plans {
+            let Some(tail) = fields::anchored_tail(plan, generated) else {
+                continue;
+            };
+            if tail.len() >= 71
+                && tail.starts_with(tokens)
+                && plan[..plan.len() - tail.len()].ends_with(history)
+            {
+                tokens.extend_from_slice(&tail[35..71]);
+                return;
+            }
         }
     }
 
@@ -3632,6 +3702,74 @@ fn extend72(ids: &[u64], tokens: &mut Vec<u64>, mut next: impl FnMut(&[u64]) -> 
     };
     tokens.extend_from_slice(&row[ids.len() + 35..]);
     tokens.push(last);
+}
+
+#[test]
+fn short_suffix_resume_panel() {
+    let plan: Vec<u64> = (0..906).collect();
+    let mut w = DraftWindow::new(true, true);
+    let mut row = vec![88; 956];
+    row.extend_from_slice(&plan[..312]);
+    row[956 + 55] = 999;
+    w.record(72, 56, 956 + 56);
+    let run = |w: &DraftWindow, row: &[u64], plan: &[u64]| {
+        let mut guesses: Vec<_> = (312..347).collect();
+        w.resume_panel(row, 956, &mut guesses, std::iter::once(plan));
+        guesses
+    };
+    assert_eq!(run(&w, &row, &plan), (312..383).collect::<Vec<_>>());
+    assert_eq!(run(&w, &row, &plan[..382]).len(), 35);
+    let mut bad = plan.clone();
+    for i in [276, 346] {
+        bad[i] = 999;
+        assert_eq!(run(&w, &row, &bad).len(), 35);
+        bad[i] = plan[i];
+    }
+    bad.copy_within(304..312, 292);
+    assert_eq!(run(&w, &row, &bad).len(), 35);
+    w.last_miss = Some(956 + 57);
+    assert_eq!(run(&w, &row, &plan).len(), 35);
+    w.record(36, 1, 956 + 58);
+    assert_eq!(run(&w, &row, &plan).len(), 35);
+}
+
+#[cfg(test)]
+fn replay_panel(plan: &[u64], out: &[u64], resume: bool) -> [usize; 3] {
+    let mut w = DraftWindow::new(true, true);
+    let mut row = vec![out[0]];
+    let mut stats = [0; 3];
+    let mut cooldown = 0;
+    while row.len() < out.len() {
+        let n = row.len();
+        let left = out.len() - n;
+        stats[0] += 1;
+        let candidate = |ids: &[u64]| fields::candidate(plan, ids, n < cooldown, true, false);
+        let Some(first) = candidate(&row).filter(|_| left >= 6) else {
+            row.push(out[n]);
+            w.streak = 0;
+            stats[1] += 1;
+            continue;
+        };
+        let mut g = chain(&row, first, w.limit(n).min(left), candidate);
+        if left >= 72 && !w.periodic {
+            if w.last_miss.is_none() {
+                extend72(&row, &mut g, candidate)
+            } else if resume {
+                w.resume_panel(&row, 0, &mut g, std::iter::once(plan))
+            }
+        }
+        let width = g.len() + 1;
+        stats[1] += width;
+        stats[2] += usize::from(width == 72);
+        row.extend(g);
+        let keep = commit_slice(&mut row, &out[n..n + width], width).0;
+        w.record_plan(width, keep, &row, 0, std::iter::once(plan));
+        if keep < width {
+            cooldown = row.len() + 9;
+        }
+    }
+    assert_eq!(row, out);
+    stats
 }
 
 #[test]
@@ -5286,12 +5424,19 @@ impl Model {
                                 |row| candidate(row, 0),
                                 execution.draft_overlap.then_some(&mut overlap_fills),
                             );
-                            if execution.draft72
-                                && remaining >= 72
-                                && !window.periodic
-                                && window.last_miss.is_none()
-                            {
-                                extend72(&seq[0], &mut tokens, |row| candidate(row, 0));
+                            if execution.draft72 && remaining >= 72 && !window.periodic {
+                                if window.last_miss.is_none() {
+                                    extend72(&seq[0], &mut tokens, |row| candidate(row, 0));
+                                } else if execution.resume72 {
+                                    window.resume_panel(
+                                        &seq[0],
+                                        ids[0].len(),
+                                        &mut tokens,
+                                        [examples[0].as_deref(), plans[0].as_deref()]
+                                            .into_iter()
+                                            .flatten(),
+                                    );
+                                }
                             }
                             (tokens.len() > 5).then_some(tokens)
                         } else if limit >= 36 {
