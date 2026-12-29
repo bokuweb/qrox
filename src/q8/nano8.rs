@@ -347,6 +347,54 @@ fn dispatch_boundaries() {
     }
 }
 
+// Two independent output rows per ZMM. Keep the original GGUF layout
+// and reduce each half in the same order as the YMM single-column path.
+#[cfg(test)]
+#[inline(never)]
+fn single_zmm<const P: usize>(w: &[Block], x: &[Block; 96], y: &mut [f32]) {
+    assert_eq!(w.len(), y.len() * 96);
+    assert_eq!(y.len() % (2 * P), 0);
+    for (tile, out) in w.chunks_exact(192 * P).zip(y.chunks_exact_mut(2 * P)) {
+        // Each full tile contains P pairs of complete 96-block rows.
+        unsafe {
+            let mut acc = [_mm512_setzero_ps(); P];
+            for (k, b) in x.iter().enumerate() {
+                let v = _mm256_loadu_si256(b.values.as_ptr().cast());
+                let input = _mm512_broadcast_i64x4(v);
+                let bias = _mm512_broadcast_i64x4(b.bias(v));
+                let dx = _mm512_set1_ps(b.factor());
+                for (r, sum) in acc.iter_mut().enumerate() {
+                    let lo = tile.get_unchecked(r * 192 + k);
+                    let hi = tile.get_unchecked(r * 192 + k + 96);
+                    let pair = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_loadu_si256(lo.values.as_ptr().cast())),
+                        _mm256_loadu_si256(hi.values.as_ptr().cast()),
+                    );
+                    let weights = _mm512_xor_si512(pair, _mm512_set1_epi32(0x80808080u32 as i32));
+                    let scales = _mm512_mask_blend_ps(
+                        0xff00,
+                        _mm512_set1_ps(lo.factor()),
+                        _mm512_set1_ps(hi.factor()),
+                    );
+                    let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, weights, input));
+                    *sum = _mm512_fmadd_ps(dot, _mm512_mul_ps(dx, scales), *sum);
+                }
+            }
+            for (pair, dst) in acc.into_iter().zip(out.chunks_exact_mut(2)) {
+                let halves = [
+                    _mm512_castps512_ps256(pair),
+                    _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(pair))),
+                ];
+                for (v, result) in halves.into_iter().zip(dst) {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    *result = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "synthetic Nano single-column profile"]
 fn profile_single() {
@@ -359,12 +407,12 @@ fn profile_single() {
     let x: [Block; 96] = core::array::from_fn(block);
     for n in [24, 96, 288, 8192] {
         let w: Vec<_> = (0..n * 96).map(block).collect();
-        let mut outputs = core::array::from_fn::<_, 5, _>(|_| vec![f32::NAN; n]);
-        let mut times: [Vec<f64>; 5] = core::array::from_fn(|_| Vec::new());
+        let mut outputs = core::array::from_fn::<_, 7, _>(|_| vec![f32::NAN; n]);
+        let mut times: [Vec<f64>; 7] = core::array::from_fn(|_| Vec::new());
         let reps = (8192 / n).max(1);
         for round in 0..25 {
-            for step in 0..5 {
-                let j = (round + step) % 5;
+            for step in 0..7 {
+                let j = (round + step) % 7;
                 let start = Instant::now();
                 for _ in 0..reps {
                     let y = &mut outputs[j];
@@ -374,7 +422,11 @@ fn profile_single() {
                         2 => single_rows::<4>(&w, &x.each_ref().map(Single::pack), y),
                         3 => single_rows::<8>(&w, &x.each_ref().map(Single::pack), y),
                         _ => {
-                            one(&w, &x, y);
+                            match j {
+                                4 => one(&w, &x, y),
+                                5 => single_zmm::<2>(&w, &x, y),
+                                _ => single_zmm::<4>(&w, &x, y),
+                            }
                             true
                         }
                     };
@@ -391,11 +443,11 @@ fn profile_single() {
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
         }
-        let [old, wide, p4, p8, selected] = times.map(|mut v| {
+        let [old, wide, p4, p8, selected, z4, z8] = times.map(|mut v| {
             v.sort_by(f64::total_cmp);
             (v[9] + v[10]) / 2.
         });
-        println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1} selected={selected:.1}");
+        println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1} selected={selected:.1} z4={z4:.1} z8={z8:.1}");
     }
 }
 
