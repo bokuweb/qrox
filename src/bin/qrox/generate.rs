@@ -159,6 +159,7 @@ struct Execution {
     six12_retry_wide: bool,
     six12_retry_sync: bool,
     six12_retry_span: bool,
+    six12_retry_period: bool,
     verify72: bool,
     verify_probe: Option<bool>,
     plan_tail: bool,
@@ -501,6 +502,7 @@ pub fn run(
     let verify72 = flags("QROX_VERIFY72", "0")?;
     let six12_retry_sync = flags("QROX_SIX12_RETRY_SYNC", "0")?;
     let six12_retry_span = flags("QROX_SIX12_RETRY_SPAN", "0")?;
+    let six12_retry_period = flags("QROX_SIX12_RETRY_PERIOD", "0")?;
     let six12_retry_wide = flags("QROX_SIX12_RETRY_WIDE", "0")?;
     let six12_retry = flags("QROX_SIX12_RETRY", "0")?;
     let six12_prompt = flags("QROX_SIX12_PROMPT", "0")?;
@@ -1297,6 +1299,7 @@ pub fn run(
             },
             six12_retry_sync: six && six12_retry_sync[round % six12_retry_sync.len()],
             six12_retry_span: six && six12_retry_span[round % six12_retry_span.len()],
+            six12_retry_period: six && six12_retry_period[round % six12_retry_period.len()],
             six12_retry_wide: six && six12_retry_wide[round % six12_retry_wide.len()],
             six12_retry: six && six12_retry[round % six12_retry.len()],
             six12_prompt: six && six12_prompt[round % six12_prompt.len()],
@@ -3660,6 +3663,72 @@ impl RetryGate {
     }
 }
 
+// Only count synchronous corrections with an identified continuation.
+// The predicted boundary affects work scheduling, never token IDs.
+#[derive(Default)]
+struct EditPeriod {
+    last: Option<usize>,
+    gap: usize,
+    next: Option<usize>,
+}
+
+impl EditPeriod {
+    fn observe(&mut self, pos: usize, age: usize, keep: &[usize]) {
+        if !uniform_advance(keep) {
+            *self = Self::default();
+            return;
+        }
+        let edit = pos - age;
+        let gap = self
+            .last
+            .replace(edit)
+            .map_or(0, |prev| edit.saturating_sub(prev));
+        self.next = (gap >= 24 && gap == self.gap).then(|| edit + gap);
+        self.gap = gap;
+    }
+
+    fn width(&self, pos: usize, remaining: usize) -> usize {
+        match self.next.and_then(|next| next.checked_sub(pos)) {
+            // Reserve up to seven ordinary steps plus one full retry.
+            // Leave room for a one-token delay when the small kernel permits.
+            Some(d @ 1..=6) if remaining >= d + 7 + 12 => (d + 1).min(6),
+            _ => 12,
+        }
+    }
+}
+
+// A full short panel can also end with a changed bonus token.
+fn retry_marker<const N: usize>(keep: [usize; N], width: usize, trimmed: bool) -> [usize; N] {
+    if trimmed && keep == [width; N] {
+        [12; N]
+    } else {
+        keep
+    }
+}
+
+#[test]
+fn synchronous_edit_period_needs_two_equal_gaps() {
+    let mut period = EditPeriod::default();
+    for pos in [103, 194] {
+        period.observe(pos, 3, &[4; 6]);
+    }
+    assert_eq!(period.width(280, 100), 12);
+    period.observe(287, 5, &[12; 6]);
+    assert_eq!(period.width(366, 100), 12);
+    assert_eq!(period.width(367, 25), 6);
+    assert_eq!(period.width(367, 24), 12);
+    assert_eq!(period.width(369, 100), 5);
+    assert_eq!(period.width(372, 100), 2);
+    assert_eq!(period.width(373, 100), 12);
+    period.observe(375, 1, &[6; 6]);
+    assert_eq!(period.width(465, 100), 12);
+    period.observe(467, 1, &[6, 12, 12, 12, 12, 12]);
+    assert_eq!(period.width(557, 100), 12);
+    assert_eq!(retry_marker([4; 6], 4, true), [12; 6]);
+    assert_eq!(retry_marker([3; 6], 4, true), [3; 6]);
+    assert_eq!(retry_marker([4; 6], 4, false), [4; 6]);
+}
+
 // Consume the opportunity only after one target step. A normal multi-token
 // verification or rate-control delay can skip the deadline entirely.
 fn take_retry<const N: usize>(
@@ -3892,6 +3961,7 @@ fn six_extension_edit_replay() {
         let mut gate = RetryGate::default();
         let mut pending: Option<(usize, [usize; 6])> = None;
         let allow_wide = mode >= 2;
+        let mut period = EditPeriod::default();
         let mut age = 1;
         loop {
             let n: [usize; 6] = std::array::from_fn(|i| rows[i].len() - inputs[i].len());
@@ -3929,6 +3999,9 @@ fn six_extension_edit_replay() {
                         RetryProposal::Wide(v) => {
                             guesses =
                                 Some(v.iter().map(|t| *t.first_chunk::<5>().unwrap()).collect());
+                            if mode >= 5 {
+                                period.observe(pos, age, &k);
+                            }
                             retry_wide = Some(v);
                         }
                         RetryProposal::Short(v) => guesses = Some(v),
@@ -3967,7 +4040,16 @@ fn six_extension_edit_replay() {
             } else {
                 None
             };
-            let width = if wide.is_some() { 12 } else { 6 };
+            let width = if wide.is_some() {
+                if retry || gate.disabled {
+                    12
+                } else {
+                    period.width(pos, remaining)
+                }
+            } else {
+                6
+            };
+            let trimmed = wide.is_some() && width < 12;
             stats[1] += 6 * width;
             stats[2] += usize::from(retry);
             cooldown = 0;
@@ -3975,7 +4057,7 @@ fn six_extension_edit_replay() {
             let mut keep = [0; 6];
             for i in 0..6 {
                 if let Some(extra) = &wide {
-                    rows[i].extend(extra[i]);
+                    rows[i].extend_from_slice(&extra[i][..width - 1]);
                 } else {
                     rows[i].extend(guesses[i]);
                 }
@@ -3993,8 +4075,11 @@ fn six_extension_edit_replay() {
                 gate.disabled = true;
             }
             age = 1;
-            pending = (mode != 0 && !retry && width == 12 && gate.allow(&keep, mode >= 3))
-                .then_some(((0..6).map(|i| n[i] + keep[i]).min().unwrap() + 1, keep));
+            // Schedule from actual advances, not the full-accept marker.
+            let marker = retry_marker(keep, width, trimmed);
+            pending =
+                (mode != 0 && !retry && (width == 12 || trimmed) && gate.allow(&marker, mode >= 3))
+                    .then_some(((0..6).map(|i| n[i] + keep[i]).min().unwrap() + 1, marker));
         }
     };
     let inputs: Vec<Vec<u64>> = (0..6)
@@ -4143,6 +4228,44 @@ fn six_extension_edit_replay() {
         }
     }
     // Vary both the length of an edit and the interval before the next.
+    if std::env::var_os("QROX_TEST_PERIOD").is_some() {
+        for (gap, drift) in [41, 72, 91, 96, 97, 98, 101, 103, 108, 121, 157, 0]
+            .map(|gap| (gap, 0))
+            .into_iter()
+            .chain([(91, 1), (91, 4), (96, 1), (96, 4)])
+        {
+            let mut sums = [[0usize; 2]; 2];
+            for shift in 0..12 {
+                let mut saved = clean.clone();
+                let mut j = 127 + shift;
+                while j < 890 {
+                    for row in &mut saved {
+                        for k in 0..5 {
+                            row[j + k] = 10000 + (j + k) as u64;
+                        }
+                    }
+                    j += if gap == 0 {
+                        23 + (j * 73 + shift * 13) % 157
+                    } else if j > 410 {
+                        gap + drift
+                    } else {
+                        gap
+                    };
+                }
+                for (i, total) in sums.iter_mut().enumerate() {
+                    let run = replay(&inputs, &saved, 4 + i as u8);
+                    for j in 0..2 {
+                        total[j] += run[j];
+                    }
+                }
+            }
+            println!("period={gap} drift={drift} {:?} -> {:?}", sums[0], sums[1]);
+            if gap == 96 && drift == 0 {
+                assert_eq!(sums[0][0], sums[1][0]);
+                assert!(sums[1][1] < sums[0][1]);
+            }
+        }
+    }
     if std::env::var_os("QROX_TEST_SPANS").is_some() {
         for len in 2..=7 {
             for sync in [false, true] {
@@ -5734,6 +5857,8 @@ impl Model {
         let mut retry_gate = RetryGate::default();
         let mut retry: Option<(usize, [usize; N])> = None;
         let mut retry_age = 1;
+        let mut period = EditPeriod::default();
+        let mut period_trims = 0;
         let mut span_batches = 0;
         let mut retry_batches = 0;
         let mut wide_retries = 0;
@@ -5872,6 +5997,7 @@ impl Model {
             // Discard a pending retry if rate control defers verification.
             let due_retry = take_retry(&mut retry, pos, pos < cooldown);
             let mut retry_extended = false;
+            let mut trimmed = false;
             let mut suffix_batch = false;
             let mut learned_batch = false;
             let mut margins = [0.; 5];
@@ -6021,6 +6147,9 @@ impl Model {
                                 execution.six12_retry_span,
                             ) {
                                 RetryProposal::Wide(rows) => {
+                                    if execution.six12_retry_period && execution.six12_retry_sync {
+                                        period.observe(pos, retry_age, &k);
+                                    }
                                     span_batches += usize::from(retry_age > 1);
                                     for (row, tokens) in seq.iter_mut().zip(rows) {
                                         row.extend(tokens);
@@ -6205,11 +6334,23 @@ impl Model {
                             None
                         };
                         if let Some(rows) = extended {
-                            budgets.fill(12);
-                            drafted += 6 * N;
-                            long_attempts += N;
+                            let w = if execution.six12_retry_period
+                                && !retry_gate.disabled
+                                && tentative.is_none()
+                                && examples.iter().chain(&plans).all(Option::is_none)
+                            {
+                                period.width(pos, remaining)
+                            } else {
+                                12
+                            };
+                            trimmed = w < 12;
+                            partial = w < 6;
+                            period_trims += usize::from(trimmed);
+                            budgets.fill(w);
+                            drafted = drafted - N * 5 + N * (w - 1);
+                            long_attempts += if trimmed { 0 } else { N };
                             for (row, tokens) in seq.iter_mut().zip(rows) {
-                                row.extend(tokens);
+                                row.extend_from_slice(&tokens[..w - 1]);
                             }
                         } else if let Some(tokens) = long {
                             width = tokens.len() + 1;
@@ -6782,10 +6923,11 @@ impl Model {
                 if retry_extended && advance < 12 {
                     retry_gate.disabled = true;
                 }
+                let marker = retry_marker(keep, width, trimmed);
                 if retry_enabled
                     && !retry_extended
-                    && width == 12
-                    && retry_gate.allow(&keep, execution.six12_retry_sync && allow_wide_retry)
+                    && (width == 12 || trimmed)
+                    && retry_gate.allow(&marker, execution.six12_retry_sync && allow_wide_retry)
                     && examples.iter().chain(&plans).all(Option::is_none)
                     && seq
                         .iter()
@@ -6793,7 +6935,7 @@ impl Model {
                         .all(|(row, input)| row.len() + 7 <= input.len() + count)
                 {
                     retry_age = 1;
-                    retry = Some((pos + 1, keep));
+                    retry = Some((pos + 1, marker));
                 }
                 let (delay, hold) = suffix_pause(suffix_batch, advance);
                 if hold > 0 {
@@ -6907,6 +7049,9 @@ impl Model {
         }
         if retry_enabled {
             println!("six12_retry_batches={retry_batches}");
+            if execution.six12_retry_period {
+                println!("six12_period_trims={period_trims}");
+            }
             if execution.six12_retry_span {
                 println!("six12_span_batches={span_batches}");
             }

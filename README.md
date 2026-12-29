@@ -124,7 +124,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 `QROX_SIX12_PROMPT=1` を追加すると、[書式がない系列の入力転記](profiles/m1-qwen4/online-example.md#書式がない系列の入力転記)でも12位置まで検証できる。入力中に直近12トークンが一度だけ現れることを Rust または Blood で確認する。
 
-1系列だけ転記がずれた後に `QROX_LOOKUP_RESYNC=1 QROX_SIX12_RETRY=1` で再試行する。さらに `QROX_SIX12_RETRY_WIDE=1` を指定すると、全系列で続きが一意に見つかった場合に[各11候補をまとめて検証](profiles/m1-qwen4/online-example.md#転記再開時の11候補検証)できる。`QROX_SIX12_RETRY_SYNC=1` を併用すると[6系列が同時に外れた場合](profiles/m1-qwen4/online-example.md#6系列が同時に外れた場合)も再試行できる。WIDE と `QROX_SIX12_RETRY_SPAN=1` を併用すると、[複数トークンの変更後に転記を再開する](profiles/m1-qwen4/online-example.md#複数トークンの変更後に転記を再開する)ための候補を探す。いずれも既定は無効。
+1系列だけ転記がずれた後に `QROX_LOOKUP_RESYNC=1 QROX_SIX12_RETRY=1` で再試行する。さらに `QROX_SIX12_RETRY_WIDE=1` を指定すると、全系列で続きが一意に見つかった場合に[各11候補をまとめて検証](profiles/m1-qwen4/online-example.md#転記再開時の11候補検証)できる。`QROX_SIX12_RETRY_SYNC=1` を併用すると[6系列が同時に外れた場合](profiles/m1-qwen4/online-example.md#6系列が同時に外れた場合)も再試行できる。WIDE と `QROX_SIX12_RETRY_SPAN=1` を併用すると、[複数トークンの変更後に転記を再開する](profiles/m1-qwen4/online-example.md#複数トークンの変更後に転記を再開する)ための候補を探す。さらに `QROX_SIX12_RETRY_PERIOD=1` で[同じ間隔で転記がずれる場合の検証幅](profiles/m1-qwen4/online-example.md#同じ間隔で転記がずれる場合の検証幅)を短縮できる。いずれも既定は無効。
 6系列の転記予定のうち最短の残りが1〜4候補なら、`QROX_PLAN_TAIL=1` で[転記の末尾と次の1位置をまとめて検証](profiles/m1-qwen4/rust-plan-tail.md)できる。全系列で確定済み出力と転記予定の先頭が一致する場合に限る。既定では無効。
 
 [単独生成の可変幅の先読み](profiles/m1-qwen4/rust-adaptive.md) は `QROX_DRAFT_ADAPTIVE=1` で6〜36位置をまとめて検証する。実重みと短い数字列で検証回数は5回から1回に減ったが、速度向上は安定しなかった。 長い候補を外した後に再び幅を広げるには、キャッシュ再利用と併せて `QROX_DRAFT_RETRY=1` を指定する。 [周期的な変更](profiles/m1-qwen4/rust-adaptive.md#周期的な変更の後で先読みをまとめる) では、書式と直近2回の確定列が一致した範囲をまとめて検証する。
