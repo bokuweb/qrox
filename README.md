@@ -1,5 +1,7 @@
 # qrox
 
+現在の最優先は [NemoChonk Nano 95B A7B MXFP4 の CPU 対応](profiles/nano.md)。通常応答とツール選択・引数を検証し、同一条件の llama.cpp と初回応答、1・2・4・8 並列の速度、ピーク RSS、精度を比較する。Nano のサーバーは llama.cpp ベースで、Rust 製の Expert 演算は実験オプション。以下の Qwen4 の目標も維持する。
+
 [開発目標](GOAL.md) は Rust で推論本体を自作すること。Rust 単体でトークン ID から単独・6系列の連続生成ができる。サーバーでは llama.cpp に一部の Rust 演算を組み込んで検証している。
 
 Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8xlarge（第4世代 AMD EPYC、32 vCPU、64 GiB）。単独生成は 26.8 から 107.2 tok/s、長文 6 件の完了時間は 52.8 秒から 13.2 秒（抽出 30/30 維持）を目指す。両方とも同じ条件の llama.cpp 比 4 倍を確認する。**c7a.8xlarge での実モデル速度と抽出精度は未測定。** [Apple M1 Pro 実重み測定](profiles/m1-qwen4/README.md)には実際の GGUF を使った。別の [Qwen4 グラフの動作確認](profiles/qwen4-smoke.md) には重みをゼロにしたファイルを使った。

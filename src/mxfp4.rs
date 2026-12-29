@@ -1,0 +1,207 @@
+//! Direct GGUF MXFP4 x Q8_0. Low nibbles precede high nibbles.
+use crate::q8::{half, Block};
+const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+#[inline(always)]
+fn scalar(w: &[u8], a: &[i8; 32]) -> i32 {
+    let mut sum = 0;
+    for i in 0..16 {
+        sum += a[i] as i32 * LUT[(w[i] & 15) as usize] as i32
+            + a[16 + i] as i32 * LUT[(w[i] >> 4) as usize] as i32;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[inline(always)]
+fn simd(w: &[u8], a: &[i8; 32]) -> i32 {
+    use core::arch::aarch64::*;
+    // SAFETY: caller passes exactly 16 packed bytes and 32 activation bytes.
+    unsafe {
+        let q = vld1q_u8(w.as_ptr());
+        let table = vld1q_s8(LUT.as_ptr());
+        let lo = vqtbl1q_s8(table, vandq_u8(q, vdupq_n_u8(15)));
+        let hi = vqtbl1q_s8(table, vshrq_n_u8::<4>(q));
+        let mut acc = vdupq_n_s32(0);
+        core::arch::asm!(
+            "sdot {acc:v}.4s, {lo:v}.16b, {x:v}.16b",
+            "sdot {acc:v}.4s, {hi:v}.16b, {y:v}.16b",
+            acc = inout(vreg) acc,
+            lo = in(vreg) lo, hi = in(vreg) hi,
+            x = in(vreg) vld1q_s8(a.as_ptr()),
+            y = in(vreg) vld1q_s8(a.as_ptr().add(16)),
+            options(pure,nomem,nostack)
+        );
+        vaddvq_s32(acc)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+fn simd(w: &[u8], a: &[i8; 32]) -> i32 {
+    use core::arch::x86_64::*;
+    // SAFETY: unaligned 16-byte weight and 32-byte activation loads.
+    unsafe {
+        let q = _mm_loadu_si128(w.as_ptr().cast());
+        let idx = _mm256_set_m128i(_mm_srli_epi16::<4>(q), q);
+        let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(LUT.as_ptr().cast()));
+        let vals = _mm256_shuffle_epi8(lut, _mm256_and_si256(idx, _mm256_set1_epi8(15)));
+        let x = _mm256_loadu_si256(a.as_ptr().cast());
+        // Keep -128 representable by taking the unsigned magnitude of x.
+        let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(vals, x));
+        let v = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+        let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let t = _mm_hadd_epi32(s, s);
+        _mm_cvtsi128_si32(_mm_hadd_epi32(t, t))
+    }
+}
+
+const SCALES: [f32; 256] = {
+    let mut table = [0.; 256];
+    let mut e = 0;
+    while e < 256 {
+        table[e] = f32::from_bits(if e < 2 {
+            0x00200000 << e
+        } else {
+            ((e as u32) - 1) << 23
+        });
+        e += 1;
+    }
+    table
+};
+
+#[inline(always)]
+fn product<const FAST: bool>(b: &[u8], a: &Block, scale: f32) -> f32 {
+    let dot = if FAST {
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "dotprod"),
+            all(target_arch = "x86_64", target_feature = "avx2")
+        ))]
+        {
+            simd(&b[1..], &a.values)
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "dotprod"),
+            all(target_arch = "x86_64", target_feature = "avx2")
+        )))]
+        {
+            scalar(&b[1..], &a.values)
+        }
+    } else {
+        scalar(&b[1..], &a.values)
+    };
+
+    SCALES[b[0] as usize] * scale * dot as f32
+}
+#[inline]
+pub fn reference(row: &[u8], x: &[Block]) -> f32 {
+    assert_eq!(row.len(), x.len() * 17);
+    row.chunks_exact(17)
+        .zip(x)
+        .map(|(b, a)| product::<false>(b, a, half(a.scale)))
+        .sum()
+}
+#[inline]
+pub fn dot(row: &[u8], x: &[Block]) -> f32 {
+    assert_eq!(row.len(), x.len() * 17);
+    row.chunks_exact(17)
+        .zip(x)
+        .map(|(b, a)| product::<true>(b, a, half(a.scale)))
+        .sum()
+}
+
+/// Reuse activation scales for every row without converting or copying weights.
+#[inline]
+pub fn matvec(weights: &[u8], x: &[Block], out: &mut [f32]) {
+    assert!(matches!(x.len(), 24 | 128));
+    let stride = x.len() * 17;
+    assert_eq!(weights.len(), out.len() * stride);
+    apply(weights, x, out, stride);
+}
+
+#[inline(always)]
+fn apply(weights: &[u8], x: &[Block], out: &mut [f32], stride: usize) {
+    let mut scales = [0.; 128];
+    for (s, a) in scales.iter_mut().zip(x) {
+        *s = half(a.scale)
+    }
+    for (row, y) in weights.chunks_exact(stride).zip(out) {
+        let mut sum = 0.;
+        for ((b, a), s) in row
+            .chunks_exact(68)
+            .zip(x.chunks_exact(4))
+            .zip(scales.chunks_exact(4))
+        {
+            for i in 0..4 {
+                sum += product::<true>(&b[17 * i..17 * i + 17], &a[i], s[i]);
+            }
+        }
+        *y = sum;
+    }
+}
+#[test]
+fn split_nibbles_signed_extremes() {
+    let mut b = [0x97; 17];
+    b[0] = 128;
+    let mut a = Block {
+        scale: 0x3c00u16.to_le_bytes(),
+        values: [-128; 32],
+    };
+    a.values[16..].fill(127);
+    assert_eq!(dot(&b, &[a]), 16. * (-128. * 12. - 127.));
+    for i in 0..256 {
+        b[1..].fill(i as u8);
+        assert_eq!(dot(&b, &[a]), reference(&b, &[a]));
+    }
+    b[0] = 0;
+    b[1..].fill(0);
+    b[1] = 1;
+    a.values[0] = 1;
+    assert_eq!(dot(&b, &[a]).to_bits(), 0x00200000);
+}
+
+/// # Safety
+/// The caller supplies a contiguous tile of n rows (17 bytes per block),
+/// blocks Q8_0 inputs and n exclusive, aligned f32 outputs.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_rust_mxfp4(
+    w: *const u8,
+    x: *const Block,
+    y: *mut f32,
+    n: usize,
+    blocks: usize,
+) {
+    if !matches!(blocks, 24 | 128) || !(1..=16).contains(&n) {
+        return;
+    }
+    let stride = blocks * 17;
+    apply(
+        core::slice::from_raw_parts(w, n * stride),
+        core::slice::from_raw_parts(x, blocks),
+        core::slice::from_raw_parts_mut(y, n),
+        stride,
+    );
+}
+
+#[test]
+fn tiles_and_tail() {
+    for blocks in [24, 128] {
+        let x = [Block {
+            scale: 0x2d00u16.to_le_bytes(),
+            values: core::array::from_fn(|i| (i * 79) as i8),
+        }; 128];
+        let mut w = [0u8; 17 * 128 * 16];
+        for (i, b) in w.chunks_exact_mut(17).enumerate() {
+            b.fill((i * 71) as u8);
+            b[0] = 115 + (i % 13) as u8;
+        }
+        for n in [1, 7, 16] {
+            let mut y = [-1.; 17];
+            unsafe { qrox_rust_mxfp4(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), n, blocks) }
+            for (r, v) in w.chunks_exact(17 * blocks).zip(&y[..n]) {
+                assert_eq!(*v, reference(r, &x[..blocks]));
+            }
+            assert_eq!(y[n], -1.);
+        }
+    }
+}

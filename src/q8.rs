@@ -349,6 +349,7 @@ pub mod packed {
         scales: [f32; N],
     }
     pub type Six = Tile<6>;
+    #[inline]
     pub fn pack(input: &[Block]) -> impl Iterator<Item = Six> + '_ {
         pack_columns::<6>(input)
     }
@@ -374,6 +375,7 @@ pub mod packed {
         values: [[i8; 32]; 6],
         scales: [[f32; LANES]; 6],
     }
+    #[inline]
     pub fn expand(input: &[Block]) -> impl Iterator<Item = Expanded> + '_ {
         pack(input).map(|b| Expanded {
             values: b.values,
@@ -389,6 +391,7 @@ pub mod packed {
         bias: [[i32; 8]; 6],
     }
     #[cfg(target_arch = "x86_64")]
+    #[inline]
     pub fn corrected(input: &[Block]) -> impl Iterator<Item = Corrected> + '_ {
         assert!(input.len().is_multiple_of(6));
         let n = input.len() / 6;

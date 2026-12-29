@@ -1,5 +1,7 @@
 # 開発目標
 
+現在の最優先は [NemoChonk Nano 95B A7B MXFP4 の CPU 対応](profiles/nano.md)。通常応答とツール選択・引数を検証し、同一条件の llama.cpp と初回応答、1・2・4・8 並列の速度、ピーク RSS、精度を比較する。Nano のサーバーは llama.cpp ベースで、Rust 製の Expert 演算は実験オプション。以下の Qwen4 の目標も維持する。
+
 Rust で Qwen4-35B-A3B の CPU 推論機を自作する。GGUF の読み出し、量子化行列の積、Expert の選択と実行、Attention と再帰状態、生成ループまでを Rust 単体で動かす。llama.cpp は比較と移行中の数値検証に利用する。既存の C++ カーネルや Python 計測ツールを利用した実験と、Rust 単体で動く範囲を区別して記録する。
 
 各変更の前後でプロファイルを採り、演算時間、全体時間、メモリ、出力の差を残す。合成データと実モデル、Apple Silicon と EPYC、同一重みと再量子化実験を区別する。

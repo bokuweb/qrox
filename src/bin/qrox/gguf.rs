@@ -34,7 +34,7 @@ fn skip(r: &mut (impl Read + Seek), kind: u32, count: u64) -> io::Result<()> {
         8 => {
             for _ in 0..count {
                 let n = u64le(r)?;
-                r.seek(SeekFrom::Current(n.try_into().map_err(|_| invalid())?))?;
+                r.seek_relative(n.try_into().map_err(|_| invalid())?)?;
             }
             return Ok(());
         }
@@ -49,7 +49,7 @@ fn skip(r: &mut (impl Read + Seek), kind: u32, count: u64) -> io::Result<()> {
         _ => return Err(invalid()),
     };
     let n = count.checked_mul(size).ok_or_else(invalid)?;
-    r.seek(SeekFrom::Current(n.try_into().map_err(|_| invalid())?))?;
+    r.seek_relative(n.try_into().map_err(|_| invalid())?)?;
     Ok(())
 }
 
@@ -125,6 +125,7 @@ impl std::ops::Deref for ExpertData {
     }
 }
 pub struct Index {
+    nano: bool,
     #[cfg(feature = "runtime")]
     pub expert_map: Option<std::sync::Arc<memmap2::Mmap>>,
     #[cfg(feature = "runtime")]
@@ -140,10 +141,13 @@ impl Index {
         }
         let tensors = u64le(r)?;
         let mut alignment = 32u64;
+        let mut nano = false;
         for _ in 0..u64le(r)? {
             let key = name(r)?;
             let kind = u32le(r)?;
-            if key == "general.alignment" {
+            if key == "general.architecture" && kind == 8 {
+                nano = name(r)? == "nemochonk";
+            } else if key == "general.alignment" {
                 if kind != 4 {
                     return Err(invalid());
                 }
@@ -185,6 +189,7 @@ impl Index {
             }
         }
         Ok(Self {
+            nano,
             base: r
                 .stream_position()?
                 .checked_next_multiple_of(alignment)
@@ -626,3 +631,104 @@ pub fn vocabulary<'a>(r: &mut (impl Read + Seek), mapped: &'a [u8]) -> io::Resul
         })
         .collect()
 }
+
+#[cfg(unix)]
+impl Index {
+    pub fn nano_layers(&self, size: u64) -> io::Result<usize> {
+        let fail = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a NemoChonk Nano GGUF with complete MXFP4 up/down expert pairs",
+            )
+        };
+        if !self.nano {
+            return Err(fail());
+        }
+        let mut layers = 0;
+        for (key, up) in &self.tensors {
+            let Some(prefix) = key.strip_suffix(".ffn_up_exps.weight") else {
+                continue;
+            };
+            let down = self
+                .tensors
+                .get(&format!("{prefix}.ffn_down_exps.weight"))
+                .ok_or_else(fail)?;
+            let experts = up.dims[2];
+            if !(10..=512).contains(&experts)
+                || up.dims != [768, 4096, experts, 1]
+                || down.dims != [4096, 768, experts, 1]
+            {
+                return Err(fail());
+            }
+            for t in [up, down] {
+                let bytes = 768 * 4096 / 32 * 17 * experts;
+                if t.kind != 39
+                    || self
+                        .base
+                        .checked_add(t.offset)
+                        .and_then(|v| v.checked_add(bytes))
+                        .is_none_or(|end| end > size)
+                {
+                    return Err(fail());
+                }
+            }
+            layers += 1;
+        }
+        if layers == 0
+            || layers
+                != self
+                    .tensors
+                    .keys()
+                    .filter(|k| k.ends_with(".ffn_down_exps.weight"))
+                    .count()
+        {
+            return Err(fail());
+        }
+        Ok(layers)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn nano_preflight_checks_arch_shapes_types_and_size() {
+    use std::io::Cursor;
+    fn string(v: &mut Vec<u8>, s: &str) {
+        v.extend((s.len() as u64).to_le_bytes());
+        v.extend(s.as_bytes());
+    }
+    let bytes = 768u64 * 4096 / 32 * 17 * 512;
+    let mut buf = b"GGUF".to_vec();
+    buf.extend(3u32.to_le_bytes());
+    buf.extend(2u64.to_le_bytes());
+    buf.extend(1u64.to_le_bytes());
+    string(&mut buf, "general.architecture");
+    buf.extend(8u32.to_le_bytes());
+    string(&mut buf, "nemochonk");
+    for (k, w, h, offset) in [("up", 768u64, 4096u64, 0), ("down", 4096, 768, bytes)] {
+        string(&mut buf, &format!("blk.3.ffn_{k}_exps.weight"));
+        buf.extend(4u32.to_le_bytes());
+        for dim in [w, h, 512, 1] {
+            buf.extend(dim.to_le_bytes());
+        }
+        buf.extend(39u32.to_le_bytes());
+        buf.extend(offset.to_le_bytes());
+    }
+    let mut idx = Index::scan(&mut Cursor::new(buf)).unwrap();
+    let size = idx.base + 2 * bytes;
+    assert_eq!(idx.nano_layers(size).unwrap(), 1);
+    assert!(idx.nano_layers(size - 1).is_err());
+    idx.nano = false;
+    assert!(idx.nano_layers(size).is_err());
+    idx.nano = true;
+    let down = "blk.3.ffn_down_exps.weight";
+    idx.tensors.get_mut(down).unwrap().kind = 8;
+    assert!(idx.nano_layers(size).is_err());
+    idx.tensors.get_mut(down).unwrap().kind = 39;
+    idx.tensors.get_mut(down).unwrap().dims.swap(0, 1);
+    assert!(idx.nano_layers(size).is_err());
+    idx.tensors.remove(down);
+    assert!(idx.nano_layers(size).is_err());
+}
+
+#[cfg(all(test, unix))]
+mod nano_fixture;

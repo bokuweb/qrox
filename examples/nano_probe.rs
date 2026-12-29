@@ -1,0 +1,201 @@
+//! Loopback SSE smoke test. No model or prompt content is logged.
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Command, Stdio},
+    time::Instant,
+};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+#[derive(Default)]
+struct Stream {
+    text: String,
+    name: String,
+    args: String,
+    finish: String,
+    first: Option<u128>,
+    visible: Option<u128>,
+    tokens: u64,
+    done: bool,
+    called: bool,
+}
+impl Stream {
+    fn event(&mut self, line: &str, ms: u128) -> Result<()> {
+        let Some(data) = line.strip_prefix("data: ") else {
+            return Ok(());
+        };
+        if data == "[DONE]" {
+            self.done = true;
+            return Ok(());
+        }
+        let v: Value = serde_json::from_str(data)?;
+        if v.get("error").is_some() {
+            return Err("server returned an error".into());
+        }
+        if let Some(n) = v["usage"]["completion_tokens"].as_u64() {
+            self.tokens = n
+        }
+        let c = &v["choices"][0];
+        let d = &c["delta"];
+        if let Some(f) = c["finish_reason"].as_str() {
+            self.finish = f.to_owned()
+        }
+        let text = d["content"].as_str().unwrap_or("");
+        self.text.push_str(text);
+        if let Some(calls) = d["tool_calls"].as_array() {
+            for call in calls {
+                if call["index"] != 0 {
+                    return Err("unexpected additional tool call".into());
+                }
+                self.called = true;
+                let fun = &call["function"];
+                self.name.push_str(fun["name"].as_str().unwrap_or(""));
+                self.args.push_str(fun["arguments"].as_str().unwrap_or(""));
+            }
+        }
+        if !self.text.is_empty() || !self.name.is_empty() || !self.args.is_empty() {
+            self.visible.get_or_insert(ms);
+        }
+        if self.visible.is_some()
+            || d["reasoning_content"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        {
+            self.first.get_or_insert(ms);
+        }
+        Ok(())
+    }
+    fn correct(&self, tool: bool) -> bool {
+        if tool {
+            self.called
+                && self.finish == "tool_calls"
+                && self.name == "lookup"
+                && serde_json::from_str::<Value>(&self.args).ok() == Some(json!({"id":7}))
+        } else {
+            !self.called && self.finish == "stop" && self.text.trim() == "Hello"
+        }
+    }
+}
+fn request(port: u16, tool: bool, fixture: bool) -> Result<Stream> {
+    let prompt = if tool {
+        "Call lookup with integer id 7. Do not answer in prose."
+    } else {
+        "Reply with exactly Hello and do not call a tool."
+    };
+    let mut body = json!({
+        "messages":[{"role":"user","content":prompt}],
+        "tools":[{"type":"function","function":{
+            "name":"lookup","description":"Lookup item",
+            "parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}
+        }}],
+        "temperature":0,"seed":42,"max_tokens":512,"cache_prompt":false,
+        "stream":true,"stream_options":{"include_usage":true}
+    });
+    if fixture && !tool {
+        body["logit_bias"] = json!({"9":-100});
+    }
+    let start = Instant::now();
+    let mut child = Command::new("curl")
+        .args([
+            "-q",
+            "-fsSN",
+            "--noproxy",
+            "*",
+            "--max-time",
+            "600",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+            &format!("http://127.0.0.1:{port}/v1/chat/completions"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = (|| -> Result<Stream> {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.to_string().as_bytes())?;
+        let mut stream = Stream::default();
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            stream.event(&line?, start.elapsed().as_millis())?;
+        }
+        if !stream.done || stream.tokens == 0 {
+            return Err("incomplete stream".into());
+        }
+        Ok(stream)
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let stream = result?;
+    if !status.success() {
+        return Err("curl failed".into());
+    }
+    Ok(stream)
+}
+fn main() -> Result<()> {
+    let port = std::env::var("QROX_PORT")
+        .unwrap_or_else(|_| "8080".into())
+        .parse()?;
+    let fixture = std::env::var("QROX_NANO_FIXTURE").as_deref() == Ok("1");
+    let mut passed = true;
+    for n in [1, 2, 4, 8] {
+        for tool in [false, true] {
+            let start = Instant::now();
+            let jobs: Vec<_> = (0..n)
+                .map(|_| std::thread::spawn(move || request(port, tool, fixture)))
+                .collect();
+            let rows = jobs
+                .into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            let elapsed = start.elapsed().as_secs_f64();
+            let correct = rows.iter().filter(|s| s.correct(tool)).count();
+            passed &= correct == n;
+            println!(
+                "{}",
+                json!({
+                    "fixture":fixture,"n":n,"tool":tool,"correct":correct,
+                    "first_delta_ms":rows.iter().map(|s|s.first).collect::<Vec<_>>(),
+                    "visible_ms":rows.iter().map(|s|s.visible).collect::<Vec<_>>(),
+                    "seconds":elapsed,
+                    "aggregate_tok_s":rows.iter().map(|s|s.tokens).sum::<u64>() as f64/elapsed
+                })
+            );
+        }
+    }
+    if !passed {
+        return Err("response mismatch".into());
+    }
+    Ok(())
+}
+#[test]
+fn split_arguments_and_reasoning() -> Result<()> {
+    let mut s = Stream::default();
+    for (i, d) in [
+        json!({"role":"assistant"}),
+        json!({"reasoning_content":"think"}),
+        json!({"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":"{"}}]}),
+        json!({"tool_calls":[{"index":0,"function":{"arguments":"\"id\":7}"}}]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.event(
+            &format!("data: {}", json!({"choices":[{"delta":d}]})),
+            i as u128,
+        )?;
+    }
+    assert_eq!((s.first, s.visible), (Some(1), Some(2)));
+    s.finish = "tool_calls".into();
+    assert!(s.correct(true));
+    s.args = "{}".into();
+    assert!(!s.correct(true));
+    assert!(!s.correct(false));
+    Ok(())
+}

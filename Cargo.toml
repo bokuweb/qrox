@@ -16,3 +16,7 @@ libc = { version = "0.2", optional = true }
 memmap2 = { version = "0.9", optional = true }
 rayon = { version = "1.11", optional = true }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"], optional = true }
+
+[[example]]
+name = "nano_probe"
+required-features = ["runtime"]
