@@ -1848,10 +1848,63 @@ index 21967fd..0a65ea9 100644
          cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 1264348..30ad511 100644
+index 1264348..ceadf70 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -3295,6 +3295,40 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
+@@ -22,6 +22,11 @@
+ #include "ggml-cpp.h"
+ 
+ #include <algorithm>
++#if defined(__APPLE__) || defined(__linux__)
++#include <sys/mman.h>
++#include <unistd.h>
++#include <cerrno>
++#endif
+ #include <cassert>
+ #include <cfloat>
+ #include <cstdint>
+@@ -2222,6 +2227,40 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
++#if defined(__APPLE__) || defined(__linux__)
++    // These mapped matrices are read for every token. Leave routed experts
++    // and token embeddings pageable. Unmapping the model drops the locks.
++    const char * pin_q8 = std::getenv("QROX_NANO_PIN_Q8");
++    if (pin_q8 && !std::strcmp(pin_q8, "1") && arch == LLM_ARCH_NEMOCHONK &&
++            ml.use_mmap && !use_mlock && n_gpu_layers == 0) {
++        const long page = sysconf(_SC_PAGESIZE);
++        const uint64_t cap = 6ULL << 30;
++        uint64_t pinned = 0;
++        int count = 0;
++        int error = 0;
++        for (auto & entry : ctx_bufs) {
++            if (page <= 0 || error) break;
++            auto * ctx = entry.first;
++            for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
++                if (t->type != GGML_TYPE_Q8_0 || !ggml_is_matrix(t) || !ggml_is_contiguous(t) ||
++                        !t->data || !t->buffer || std::strcmp(ggml_backend_buffer_name(t->buffer), "CPU_Mapped") ||
++                        (std::strncmp(t->name, "blk.", 4) && std::strcmp(t->name, "output.weight"))) continue;
++                const uintptr_t p = reinterpret_cast<uintptr_t>(t->data);
++                const uintptr_t first = (p + page - 1) / page * page;
++                const uintptr_t end = (p + ggml_nbytes(t)) / page * page;
++                if (first >= end || end - first > cap - pinned) continue;
++                if (mlock(reinterpret_cast<void *>(first), end - first)) {
++                    error = errno;
++                    break;
++                }
++                pinned += end - first;
++                ++count;
++            }
++        }
++        fprintf(stderr, "QROX_PIN_Q8 %d %llu %d\n", count, (unsigned long long) pinned, error);
++    }
++#endif
++
+     if (use_mmap_buffer) {
+         for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
+             pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
+@@ -3295,6 +3334,40 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
  
      llm->build_h_nextn_dev();
  

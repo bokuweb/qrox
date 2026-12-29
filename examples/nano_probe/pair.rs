@@ -225,3 +225,89 @@ fn nano_mtp_cache() -> Result<()> {
     assert_eq!(run("1")?, run("0")?);
     Ok(())
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires build/nano-fixture.gguf and patched server"]
+fn nano_pin_q8() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    for (mode, limited) in [("0", false), ("1", false), ("1", true)] {
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let mut command = Command::new("build/qrox/bin/llama-server");
+        command
+            .args([
+                "-m",
+                "build/nano-fixture.gguf",
+                "-ngl",
+                "0",
+                "--jinja",
+                "--no-ui",
+                "-np",
+                "1",
+                "-c",
+                "8192",
+                "--load-mode",
+                "mmap",
+                "--no-warmup",
+                "--no-repack",
+                "-t",
+                "2",
+                "--port",
+            ])
+            .arg(port.to_string())
+            .env("QROX_NANO_PIN_Q8", mode)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if limited {
+            // Only the forked child changes its lock budget.
+            unsafe {
+                command.pre_exec(|| {
+                    let lim = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_MEMLOCK, &lim) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut server = Server(command.spawn()?);
+        let mut stderr = server.0.stderr.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut log = String::new();
+            stderr.read_to_string(&mut log).unwrap();
+            log
+        });
+        server.ready(port, Instant::now())?;
+        let passed = super::probe(port, true, 1, 1, "external")?;
+        server.finish()?;
+        assert!(passed);
+        let log = reader.join().unwrap();
+        let stats = log
+            .lines()
+            .find_map(|line| line.strip_prefix("QROX_PIN_Q8 "));
+        if mode == "0" {
+            assert!(stats.is_none());
+            continue;
+        }
+        let values = stats
+            .expect("missing pin statistics")
+            .split_whitespace()
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        eprintln!("limited={limited} pin={values:?}");
+        let [count, bytes, error] = values[..] else {
+            panic!("invalid pin statistics")
+        };
+        assert_eq!(count == 0, bytes == 0);
+        assert!(bytes <= 6 << 30);
+        assert!(bytes > 0 || error != 0);
+        if limited {
+            assert_eq!(bytes, 0);
+            assert_ne!(error, 0);
+        }
+    }
+    Ok(())
+}
