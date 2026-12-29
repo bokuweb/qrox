@@ -949,6 +949,32 @@ fn profile_routed() {
             ("mixed", 56, 12, 0),
             ("shared", 0, 0, 10),
         ] {
+            // Time all input rows on one worker separately, including every
+            // DOWN expert even when several tokens select the same weights.
+            let inputs = if pairs + shared == 0 { 1 } else { 8 } * if k == 128 { 10 } else { 1 };
+            let mut scratch = vec![0u8; 42 * k * inputs];
+            for (i, row) in scratch.chunks_exact_mut(42 * k).enumerate() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        x.as_ptr().add(i % 8 * k),
+                        row.as_mut_ptr().cast::<Block>(),
+                        k,
+                    );
+                }
+            }
+            let start = Instant::now();
+            for _ in 0..500 {
+                for row in scratch.chunks_exact_mut(42 * k) {
+                    unsafe {
+                        assert!(packed::qrox_nano_prepare(
+                            black_box(row.as_mut_ptr().cast()),
+                            k
+                        ));
+                    }
+                }
+                black_box(&scratch);
+            }
+            let prep_us = start.elapsed().as_secs_f64() * 1e6 / 500.;
             let sync = Barrier::new(threads + 1);
             let mut runs = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
             thread::scope(|scope| {
@@ -1056,7 +1082,7 @@ fn profile_routed() {
                 v.sort_by(f64::total_cmp);
                 v[10]
             });
-            println!("routed K={k} workers={threads} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms batch/ready={:.3} raw/ready={:.3}",batch/ready,raw/ready);
+            println!("routed K={k} workers={threads} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",batch/ready,raw/ready);
         }
     }
 }

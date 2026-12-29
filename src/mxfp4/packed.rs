@@ -136,9 +136,7 @@ unsafe fn dot_many<const N: usize, const READY: bool>(
                         .read_unaligned()
                 } else {
                     let a = &*x[col].add(k);
-                    let ax = _mm256_loadu_si256(a.values.as_ptr().cast());
-                    let c = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(12), ax);
-                    let corr = _mm512_reduce_add_epi32(_mm512_zextsi256_si512(c));
+                    let corr = correction(a);
                     Meta {
                         corr,
                         scale: a.factor(),
@@ -329,6 +327,34 @@ struct Meta {
     scale: f32,
 }
 
+#[inline(always)]
+fn correction(a: &super::Block) -> i32 {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl"
+    ))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: the unaligned load covers exactly 32 signed Q8 values.
+        unsafe {
+            let ax = _mm256_loadu_si256(a.values.as_ptr().cast());
+            let c = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(12), ax);
+            let corr = _mm512_reduce_add_epi32(_mm512_zextsi256_si512(c));
+            corr
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl"
+    )))]
+    {
+        let corr = a.values.iter().map(|&v| i32::from(v)).sum::<i32>() * 12;
+        corr
+    }
+}
+
 /// # Safety
 /// x starts a 42*k byte row with k initialized Q8_0 blocks and an
 /// exclusive 8*k byte scratch tail. Finish before sharing with workers.
@@ -341,7 +367,7 @@ pub unsafe extern "C" fn qrox_nano_prepare(x: *mut super::Block, k: usize) -> bo
     let tail = x.add(k).cast::<Meta>();
     for i in 0..k {
         let a = &*x.add(i);
-        let corr = a.values.iter().map(|&v| i32::from(v)).sum::<i32>() * 12;
+        let corr = correction(a);
         tail.add(i).write_unaligned(Meta {
             corr,
             scale: a.factor(),
