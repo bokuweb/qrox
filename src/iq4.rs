@@ -621,8 +621,28 @@ pub fn matvec_lanes16<const K: usize, const R: usize>(
     x: &[[Input; K]],
     y: &mut [[f32; R]],
 ) -> bool {
-    if !(1..=16).contains(&x.len())
-        || x.len() != y.len()
+    matvec_panels::<K, R, 1>(w, x, y)
+}
+
+/// Decode each IQ4_XS group once for two full panels.
+pub fn matvec_lanes32<const K: usize, const R: usize>(
+    w: &[u8],
+    x: &[[Input; K]],
+    y: &mut [[f32; R]],
+) -> bool {
+    matvec_panels::<K, R, 2>(w, x, y)
+}
+
+fn matvec_panels<const K: usize, const R: usize, const P: usize>(
+    w: &[u8],
+    x: &[[Input; K]],
+    y: &mut [[f32; R]],
+) -> bool {
+    if !(match P {
+        1 => (1..=16).contains(&x.len()),
+        2 => x.len() == 32,
+        _ => false,
+    }) || x.len() != y.len()
         || !crate::q6::HAS_LANES16
         || !matches!(K, 2 | 8)
         || R.checked_mul(K * 136) != Some(w.len())
@@ -647,28 +667,31 @@ pub fn matvec_lanes16<const K: usize, const R: usize>(
             let zero = _mm512_setzero_si512();
             let lut = _mm_loadu_si128(LUT.map(|v| (v as u8) ^ 128).as_ptr().cast());
             // Unused lanes mirror the first input and are never stored.
-            let x: [&[Input; K]; 16] = core::array::from_fn(|i| x.get(i).unwrap_or(&x[0]));
-            let panels: [Panel; K] = core::array::from_fn(|k| {
-                let q = core::array::from_fn(|j| {
-                    let bytes: [[i8; 4]; 16] =
-                        core::array::from_fn(|i| x[i][k].q.as_chunks::<4>().0[j]);
-                    _mm512_loadu_si512(bytes.as_ptr().cast())
-                });
-                // Unsigned VNNI weights are shifted by 128.
-                let bias = core::array::from_fn(|g| {
-                    let mut fix = zero;
-                    for t in 0..8 {
-                        fix = _mm512_dpbusd_epi32(fix, _mm512_set1_epi8(-128), q[g * 8 + t]);
-                    }
-                    _mm512_sub_epi32(zero, fix)
-                });
-                let d = _mm512_loadu_ps(x.map(|a| a[k].d).as_ptr());
-                Panel { q, bias, d }
+            let panels: [[Panel; P]; K] = core::array::from_fn(|k| {
+                core::array::from_fn(|lane| {
+                    let x: [&[Input; K]; 16] =
+                        core::array::from_fn(|i| x.get(16 * lane + i).unwrap_or(&x[0]));
+                    let q = core::array::from_fn(|j| {
+                        let bytes: [[i8; 4]; 16] =
+                            core::array::from_fn(|i| x[i][k].q.as_chunks::<4>().0[j]);
+                        _mm512_loadu_si512(bytes.as_ptr().cast())
+                    });
+                    // Unsigned VNNI weights are shifted by 128.
+                    let bias = core::array::from_fn(|g| {
+                        let mut fix = zero;
+                        for t in 0..8 {
+                            fix = _mm512_dpbusd_epi32(fix, _mm512_set1_epi8(-128), q[g * 8 + t]);
+                        }
+                        _mm512_sub_epi32(zero, fix)
+                    });
+                    let d = _mm512_loadu_ps(x.map(|a| a[k].d).as_ptr());
+                    Panel { q, bias, d }
+                })
             });
             for (r, row) in w.chunks_exact(K * 136).enumerate() {
-                let mut acc = _mm512_setzero_ps();
-                for (b, p) in row.as_chunks::<136>().0.iter().zip(&panels) {
-                    let mut sum = zero;
+                let mut acc = [_mm512_setzero_ps(); P];
+                for (b, ps) in row.as_chunks::<136>().0.iter().zip(&panels) {
+                    let mut sum = [zero; P];
                     for g in 0..8 {
                         let indices = _mm_loadu_si128(b.as_ptr().add(8 + 16 * g).cast());
                         let decode = |v| -> [i32; 4] {
@@ -679,33 +702,37 @@ pub fn matvec_lanes16<const K: usize, const R: usize>(
                         };
                         let lo = decode(indices);
                         let hi = decode(_mm_srli_epi16::<4>(indices));
-                        let mut a = p.bias[g];
-                        let mut c = zero;
+                        let mut a = ps.each_ref().map(|p| p.bias[g]);
+                        let mut c = [zero; P];
                         for t in 0..4 {
-                            a = _mm512_dpbusd_epi32(a, _mm512_set1_epi32(lo[t]), p.q[g * 8 + t]);
-                            c = _mm512_dpbusd_epi32(
-                                c,
-                                _mm512_set1_epi32(hi[t]),
-                                p.q[g * 8 + 4 + t],
+                            let l = _mm512_set1_epi32(lo[t]);
+                            let h = _mm512_set1_epi32(hi[t]);
+                            for i in 0..P {
+                                a[i] = _mm512_dpbusd_epi32(a[i], l, ps[i].q[g * 8 + t]);
+                                c[i] = _mm512_dpbusd_epi32(c[i], h, ps[i].q[g * 8 + 4 + t]);
+                            }
+                        }
+                        let scale = _mm512_set1_epi32(scale(b, g));
+                        for i in 0..P {
+                            sum[i] = _mm512_add_epi32(
+                                sum[i],
+                                _mm512_mullo_epi32(_mm512_add_epi32(a[i], c[i]), scale),
                             );
                         }
-                        sum = _mm512_add_epi32(
-                            sum,
-                            _mm512_mullo_epi32(
-                                _mm512_add_epi32(a, c),
-                                _mm512_set1_epi32(scale(b, g)),
-                            ),
-                        );
                     }
                     let d = _mm512_set1_ps(crate::q45::half([b[0], b[1]]));
-                    acc = _mm512_add_ps(
-                        acc,
-                        _mm512_mul_ps(_mm512_mul_ps(d, p.d), _mm512_cvtepi32_ps(sum)),
-                    );
+                    for i in 0..P {
+                        acc[i] = _mm512_add_ps(
+                            acc[i],
+                            _mm512_mul_ps(_mm512_mul_ps(d, ps[i].d), _mm512_cvtepi32_ps(sum[i])),
+                        );
+                    }
                 }
-                let values: [f32; 16] = core::mem::transmute(acc);
-                for (dst, v) in y.iter_mut().zip(values) {
-                    dst[r] = v;
+                for (chunk, v) in y.chunks_mut(16).zip(acc) {
+                    let values: [f32; 16] = core::mem::transmute(v);
+                    for (dst, v) in chunk.iter_mut().zip(values) {
+                        dst[r] = v;
+                    }
                 }
             }
         }
@@ -725,7 +752,7 @@ fn lanes16_matches_individual_rows() {
             }
             b[1] = 0x34 + (i % 8) as u8;
         }
-        let x: [[Input; K]; 16] = core::array::from_fn(|i| {
+        let x: [[Input; K]; 32] = core::array::from_fn(|i| {
             core::array::from_fn(|k| {
                 Input::new(
                     (k + i * 9 + 1) as f32 / 13.,
@@ -737,6 +764,20 @@ fn lanes16_matches_individual_rows() {
                 )
             })
         });
+        let mut pair = [[f32::NAN; 7]; 32];
+        assert!(!matvec_lanes32(w, &x[..31], &mut pair[..31]));
+        assert!(!matvec_lanes32(w, &x, &mut pair[..31]));
+        assert!(!matvec_lanes32(&w[1..], &x, &mut pair));
+        assert!(pair.as_flattened().iter().all(|v| v.is_nan()));
+        assert_eq!(matvec_lanes32(w, &x, &mut pair), crate::q6::HAS_LANES16);
+        if crate::q6::HAS_LANES16 {
+            for (a, b) in x.iter().zip(pair) {
+                let mut expected = [0.; 7];
+                assert!(matvec(w, a, &mut expected));
+                assert_eq!(expected.map(f32::to_bits), b.map(f32::to_bits));
+            }
+        }
+        let x = *x.first_chunk::<16>().unwrap();
         let mut out = [[f32::NAN; 7]; 16];
         assert!(!matvec_lanes16(&w[1..], &x, &mut out));
         assert!(!matvec_lanes16(w, &x[..0], &mut out[..0]));

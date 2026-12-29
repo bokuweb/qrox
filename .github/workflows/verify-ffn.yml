@@ -18,3 +18,7 @@ jobs:
           cargo test --locked --release --bin qrox short_suffix -- --include-ignored --nocapture
           cargo test --locked --release --bin qrox profile_verify_ffn72 -- --ignored --nocapture
           QROX_PROFILE_ROUTER_GROUPS=1 cargo test --locked --release --bin qrox profile_verify_ffn72 -- --ignored --nocapture
+          cargo test --locked --release --lib iq4::lanes16_matches_individual_rows
+          if grep -qw avx512_vnni /proc/cpuinfo; then
+            cargo test --locked --release --bin qrox profile_iq4_dual -- --ignored --nocapture
+          fi

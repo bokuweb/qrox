@@ -518,6 +518,7 @@ thread_local! {
     pub(super) static Q45_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_LANES32: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_LANES32: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static IQ4_LANES32: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static PANEL_MIN: std::cell::Cell<usize> = const {std::cell::Cell::new(16)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -700,12 +701,17 @@ impl Matrix {
                 _ => false,
             }
         {
-            if matches!(self.0, 12 | 13) && Q45_LANES32.get() || self.0 == 14 && Q6_LANES32.get() {
+            if matches!(self.0, 12 | 13) && Q45_LANES32.get()
+                || self.0 == 14 && Q6_LANES32.get()
+                || self.0 == 23 && IQ4_LANES32.get()
+            {
                 while x.len() - offset >= 32 {
                     let end = offset + 32;
                     let src = &x[offset..end];
                     let dst = &mut out[offset..end];
-                    assert!(if self.0 == 14 {
+                    assert!(if self.0 == 23 {
+                        qrox::iq4::matvec_lanes32(weights, src, dst)
+                    } else if self.0 == 14 {
                         q6::matvec_lanes32(weights, src, dst)
                     } else if self.0 == 12 {
                         q45::matvec_lanes32::<144, K, R>(weights, src, dst)
@@ -5378,5 +5384,124 @@ fn measure_router_groups<const N: usize>(pool: &rayon::ThreadPool, layer: &Layer
     println!(
         "router_tiles n={N} serial_ns={} joint_ns={} ratio={:.4}",
         samples[0][15], samples[1][15], ratios[15]
+    );
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "IQ4_XS paired panels on recorded and synthetic routes"]
+fn profile_iq4_dual() {
+    assert!(q6::HAS_LANES16);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    let mut layer = synthetic_ffn(23, 136);
+    assert!(layer.compact_router(true));
+    layer.spread_groups = true;
+    pool.broadcast(|_| {
+        SHARE_IQ4.set(true);
+        IQ4_LANES16.set(true);
+        IQ4_8.set(true);
+        SHARE_Q45.set(true);
+        EXPERT8.set(true);
+        Q45_FOLD.set(true);
+        Q45_LANES16.set(true);
+        PANEL_MIN.set(12);
+    });
+    for recorded in [true, false] {
+        measure_iq4_dual::<72, 576>(&layer, &pool, recorded);
+        measure_iq4_dual::<240, 1920>(&layer, &pool, recorded);
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn measure_iq4_dual<const N: usize, const J: usize>(
+    layer: &Layer,
+    pool: &rayon::ThreadPool,
+    recorded: bool,
+) {
+    let data = include_bytes!("../../../profiles/m1-qwen4/ledger.routes");
+    let mut pairs = 0;
+    let mut samples = [vec![], vec![]];
+    let mut ratios = vec![];
+    for round in 0..24 {
+        let shared = crate::gdn::sample(3201 + round);
+        let rows: Vec<_> = (0..N)
+            .map(|i| {
+                let mut a = crate::gdn::sample(i + round * N);
+                for (v, s) in a.iter_mut().zip(shared) {
+                    *v = 0.6 * *v + 0.8 * s;
+                }
+                a
+            })
+            .collect();
+        let x: [_; N] = std::array::from_fn(|i| &rows[i]);
+        let start = 4096 * ((round * 7) % 39) + J * (round % (512 / N));
+        let top: [[(usize, f32); 8]; N] = if recorded {
+            std::array::from_fn(|i| {
+                std::array::from_fn(|j| (data[start + i * 8 + j] as usize, (8 - j) as f32 / 36.))
+            })
+        } else {
+            pool.install(|| layer.choose(x))
+        };
+        let inputs: Vec<[Input; 8]> = rows
+            .iter()
+            .map(|a| std::array::from_fn(|i| quant(&a.as_chunks::<256>().0[i])))
+            .collect();
+        if round >= 3 {
+            let mut counts = [0usize; 256];
+            for &(id, _) in top.as_flattened() {
+                counts[id] += 1;
+            }
+            pairs += counts.iter().map(|n| n / 32).sum::<usize>();
+        }
+        let mut reference = None;
+        let mut elapsed = [0; 2];
+        for j in 0..2 {
+            let mode = (round + j) % 2;
+            pool.broadcast(|_| IQ4_LANES32.set(mode == 1));
+            let start = std::time::Instant::now();
+            let out = pool.install(|| {
+                if recorded {
+                    layer.expert_jobs::<J>(&top, &inputs)
+                } else {
+                    layer.grouped_many::<N, J>(x)
+                }
+            });
+            elapsed[mode] = start.elapsed().as_micros();
+            assert_eq!(out.len(), N);
+            let bits: Vec<_> = out
+                .as_flattened()
+                .iter()
+                .map(|v| {
+                    assert!(v.is_finite());
+                    v.to_bits()
+                })
+                .collect();
+            if let Some(ref old) = reference {
+                assert!(&bits == old);
+            } else {
+                reference = Some(bits);
+            }
+        }
+        if round >= 3 {
+            for i in 0..2 {
+                samples[i].push(elapsed[i]);
+            }
+            ratios.push(elapsed[0] as f64 / elapsed[1] as f64);
+        }
+    }
+    ratios.sort_unstable_by(f64::total_cmp);
+    for s in &mut samples {
+        s.sort_unstable();
+    }
+    println!(
+        "iq4dual n={N} recorded={recorded} pairs={pairs} p16_us={} p32_us={} ratio={:.4} wins={}",
+        samples[0][10],
+        samples[1][10],
+        ratios[10],
+        ratios.iter().filter(|&&r| r > 1.).count()
     );
 }
