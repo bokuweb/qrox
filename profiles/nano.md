@@ -29,13 +29,14 @@ cargo run --locked --example nano_probe
 既存の MXFP4 設定とモデルは両方で固定する。
 
 ```sh
-export QROX_THREADS=32 QROX_NANO_DENSE=1 QROX_NANO_HEAD=1
+export QROX_THREADS=32 QROX_NANO_BATCH_THREADS=32 QROX_NANO_DENSE=1 QROX_NANO_HEAD=1
 QROX_NANO_SINGLE=0 QROX_NANO_WIDE=0 target/release/qrox "$MODEL" --nano-server 8
 QROX_NANO_SINGLE=1 QROX_NANO_WIDE=1 target/release/qrox "$MODEL" --nano-server 8
 ```
 
 `Rust Nano Q8 extra active (8 columns)` は 8 列の追加射影に入った目印。
-8 枠あっても終了時刻がずれると列数は減る。上記は SINGLE と WIDE の合算効果を
+このログは最初の列数だけを表示する。8 枠あっても終了時刻がずれると列数は減る。
+上記は SINGLE と WIDE の合算効果を
 測る比較で、標準 llama.cpp 比は別途ベース版で測定する。
 
 ## 部分データでの再現
