@@ -186,6 +186,7 @@ struct Execution {
     trim_head: bool,
     verify_live: usize,
     live_gdn: bool,
+    live_qsa: bool,
     bridge: bool,
     pack_fc: bool,
     draft_history: usize,
@@ -729,6 +730,7 @@ pub fn run(
     let fields = flags("QROX_FIELDS", "0")?;
     let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
     let live_gdn = flags("QROX_LIVE_GDN", "0")?;
+    let live_qsa = flags("QROX_LIVE_QSA", "0")?;
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
     let margin_guard = flags("QROX_DRAFT_MARGIN", "0")?;
@@ -1281,6 +1283,7 @@ pub fn run(
             trim_draft: trim_draft[round % trim_draft.len()],
             verify_live: 6,
             live_gdn: live_gdn[round % live_gdn.len()],
+            live_qsa: live_qsa[round % live_qsa.len()],
             margin_guard: margin_guard[round % margin_guard.len()]
                 || adaptive_pause[round % adaptive_pause.len()],
             adaptive_pause: adaptive_pause[round % adaptive_pause.len()],
@@ -3976,32 +3979,36 @@ impl Model {
             tile.push((x, emb));
         }
         times[0] += timer.elapsed();
-        let schedule = if execution.verify_live < 6 {
-            assert!(N == 1 && tile.len() == 6);
-            Schedule::Tail {
-                parallel_mix: execution.parallel_mix,
-                finished: std::array::from_fn(|i| i >= execution.verify_live),
-                projection_width: if execution.live_gdn {
-                    execution.verify_live
-                } else {
-                    6
-                },
+        let schedule_for = |trim_projection: bool| {
+            if execution.verify_live < 6 {
+                assert!(N == 1 && tile.len() == 6);
+                Schedule::Tail {
+                    parallel_mix: execution.parallel_mix,
+                    finished: std::array::from_fn(|i| i >= execution.verify_live),
+                    projection_width: if trim_projection {
+                        execution.verify_live
+                    } else {
+                        6
+                    },
+                }
+            } else if execution.grouped && N == 6 && execution.finished.contains(&true) {
+                Schedule::Tail {
+                    parallel_mix: execution.parallel_mix,
+                    finished: execution.finished,
+                    projection_width: 6,
+                }
+            } else if execution.grouped {
+                Schedule::Grouped {
+                    parallel_mix: execution.parallel_mix,
+                }
+            } else if pos < seq_prompt {
+                Schedule::Shared
+            } else {
+                Schedule::Independent
             }
-        } else if execution.grouped && N == 6 && execution.finished.contains(&true) {
-            Schedule::Tail {
-                parallel_mix: execution.parallel_mix,
-                finished: execution.finished,
-                projection_width: 6,
-            }
-        } else if execution.grouped {
-            Schedule::Grouped {
-                parallel_mix: execution.parallel_mix,
-            }
-        } else if pos < seq_prompt {
-            Schedule::Shared
-        } else {
-            Schedule::Independent
         };
+        let schedule = schedule_for(execution.live_gdn);
+        let qsa_schedule = schedule_for(execution.live_qsa);
         // Share experts across six sequences of six positions or one sequence of 36.
         let columns = if execution.adaptive
             && N == 1
@@ -4131,6 +4138,7 @@ impl Model {
                     times[1] += timer.elapsed();
                 }
                 Block::Qsa(b) => {
+                    let schedule = qsa_schedule;
                     let cache: &mut [_; N] = (&mut qsa[l / 4][slot..slot + N]).try_into().unwrap();
                     let skip = if l + 1 == self.layers.len() {
                         unscored

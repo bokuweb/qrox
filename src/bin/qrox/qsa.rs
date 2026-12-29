@@ -641,11 +641,11 @@ impl Layer {
         let (q, kv) = projections.split_at(8192);
         let (k, v) = kv.split_at(512);
         let mut gated = vec![0.; N * 4096];
-        // Append in causal order, then read the six distinct visible prefixes
+        // Append in causal order, then read the distinct visible prefixes
         // concurrently. No KV copies or per-query cache snapshots are needed.
         #[cfg(feature = "runtime")]
         if sequential
-            && N == 6
+            && N >= 2
             && caches[0].causal_rows
             && !caches[0].serial
             && crate::parallel::active()
@@ -784,6 +784,42 @@ impl Attention for Layer {
     }
     fn step(&self, c: &mut Cache, x: &[f32; 2048]) -> [f32; 2048] {
         self.run(std::array::from_mut(c), std::array::from_ref(x))[0]
+    }
+    #[cfg(feature = "runtime")]
+    fn verify_prefix(
+        &self,
+        c: &mut [Cache],
+        x: &[[f32; 2048]; 6],
+        live: usize,
+    ) -> [[f32; 2048]; 6] {
+        assert_eq!(c.len(), 1);
+        // Packed panels support only one or six columns and may own the only copy.
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if self.panels.0.enabled || self.panels.1.enabled {
+            return self.step6(c, x);
+        }
+        fn prefix<const N: usize>(
+            layer: &Layer,
+            c: &mut [Cache],
+            x: &[[f32; 2048]; 6],
+        ) -> [[f32; 2048]; 6] {
+            let mut out = [[0.; 2048]; 6];
+            out[..N].copy_from_slice(&layer.run::<N>(c, x.first_chunk().unwrap()));
+            out
+        }
+        match live {
+            2 => prefix::<2>(self, c, x),
+            3 => prefix::<3>(self, c, x),
+            4 => prefix::<4>(self, c, x),
+            5 => prefix::<5>(self, c, x),
+            _ => self.step6(c, x),
+        }
     }
     fn step6(&self, c: &mut [Cache], x: &[[f32; 2048]; 6]) -> [[f32; 2048]; 6] {
         self.run(c, x)
@@ -2061,25 +2097,7 @@ fn profile_causal_qsa() {
                 (2049, false),
                 (4096, false),
             ] {
-                let mut base = Cache {
-                    dense,
-                    ..Default::default()
-                };
-                for t in 0..start {
-                    let x = super::gdn::sample(t);
-                    base.keys.push(x[..512].try_into().unwrap());
-                    base.values.push(x[512..1024].try_into().unwrap());
-                    if !dense {
-                        if t % 4 == 3 {
-                            base.pooled.push(x[1024..1152].try_into().unwrap());
-                        } else if t >= start / 4 * 4 {
-                            base.pending.push(x[1024..1152].try_into().unwrap());
-                        }
-                    }
-                }
-                if start > 0 {
-                    base.freeze_prefix();
-                }
+                let base = profile_cache(start, dense);
                 let mut rows = [base.clone(), base];
                 rows[1].causal_rows = true;
                 for c in &mut rows {
@@ -2161,4 +2179,81 @@ fn future_rows_are_invisible_after_six_appends() {
 #[test]
 fn mapped_tail_qsa() {
     super::gdn::check_mapped_tail(&synthetic_qsa(), 3);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn profile_cache(start: usize, dense: bool) -> Cache {
+    let mut base = Cache {
+        dense,
+        ..Default::default()
+    };
+    for t in 0..start {
+        let x = super::gdn::sample(t);
+        base.keys.push(x[..512].try_into().unwrap());
+        base.values.push(x[512..1024].try_into().unwrap());
+        if !dense {
+            if t % 4 == 3 {
+                base.pooled.push(x[1024..1152].try_into().unwrap());
+            } else if t >= start / 4 * 4 {
+                base.pending.push(x[1024..1152].try_into().unwrap());
+            }
+        }
+    }
+    if start > 0 {
+        base.freeze_prefix();
+    }
+    base
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "release QSA prefix comparison on synthetic or QROX_FIRST_SHARD weights"]
+fn profile_live_qsa() {
+    let layer = if let Some(path) = std::env::var_os("QROX_FIRST_SHARD") {
+        let mut r = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        Layer::load(&idx, &mut r, 3).unwrap()
+    } else {
+        synthetic_qsa()
+    };
+    rayon::ThreadPoolBuilder::new().num_threads(4).stack_size(16<<20).build().unwrap().install(|| {
+        for (start,dense) in [(956,true),(4097,false)]{
+            let base=profile_cache(start,dense);
+            for live in 2..=5 {
+                let mut caches=[base.clone(),base.clone()];
+                let mut pos=start;
+                let mut times:[Vec<u128>;2]=Default::default();
+                for round in 0..26 {
+                    let x=std::array::from_fn(|i|super::gdn::sample(pos+i));
+                    let keep=1+round%live;
+                    let mut outputs=[[[0.;2048];6];2];
+                    let mut next=[[0.;2048];2];
+                    for mode in [round%2,1-round%2] {
+                        let cache=&mut caches[mode];
+                        cache.causal_rows=round>=2;
+                        let pending=cache.checkpoint();
+                        if !dense { cache.draft_keys=Some(Vec::with_capacity(6)); }
+                        let c=std::slice::from_mut(cache);
+                        let now=std::time::Instant::now();
+                        outputs[mode]=if mode==0 {layer.step6(c,&x)} else {layer.verify_prefix(c,&x,live)};
+                        if round>=5 {times[mode].push(now.elapsed().as_micros());}
+                        assert_eq!(cache.keys.len()+cache.prefix.len(),pos+if mode==0 {6} else {live});
+                        cache.commit(pos,keep,pending);
+                        next[mode]=layer.step(cache,&super::gdn::sample(pos+keep+97));
+                    }
+                    let equal=|a:&[f32],b:&[f32]|a.len()==b.len()&&a.iter().zip(b).all(|(x,y)|x.is_finite()&&x.to_bits()==y.to_bits());
+                    assert!(equal(outputs[0][..live].as_flattened(),outputs[1][..live].as_flattened()),"prefix {start} {live} {round}");
+                    assert!(equal(&next[0],&next[1]),"next {start} {live} {round}");
+                    let [a,b]=&caches;
+                    assert_eq!(a.keys,b.keys);
+                    assert_eq!(a.values,b.values);
+                    assert_eq!(a.pending,b.pending);
+                    assert_eq!(a.pooled,b.pooled);
+                    pos+=keep+1;
+                }
+                let [full,short]=times.map(|mut v|{v.sort_unstable(); v[v.len()/2]});
+                eprintln!("live_qsa start={start} width={live} full_us={full} short_us={short} ratio={:.3}",full as f64/short as f64);
+            }
+        }
+    });
 }

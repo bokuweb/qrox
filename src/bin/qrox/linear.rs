@@ -120,8 +120,13 @@ pub(super) fn multiply_into<const N: usize>(
     x: &[f32],
     out: &mut [[f32; N]],
 ) {
-    assert!(N == 1 || N == 6);
     let blocks = x.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
+    #[cfg(feature = "runtime")]
+    if (2..=5).contains(&N) {
+        assert!(crate::parallel::matvec_tail(weights, &blocks, out));
+        return;
+    }
+    assert!(N == 1 || N == 6);
     if N == 6 {
         assert!(matvec6(
             weights,
