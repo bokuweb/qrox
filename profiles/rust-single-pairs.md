@@ -35,3 +35,5 @@ cargo test --release --locked --bin qrox profile_single_pairs -- --ignored --noc
 | 3 | 780 | 754 | 765 | 750 | 769 | 741 |
 
 3回の中央値で従来のペア版から4.57%、従来最速の入力変換16行から2.53%短縮した。各ステップの出力はビット一致、最終状態と畳み込み履歴も一致した。別途、端数を含む19行の行列で幅32、256、2048、4096を検査した。モデル全体の速度とピーク RSS は未測定。
+
+Rust 1.100.1 で `rustc --edition 2021 -O --target x86_64-unknown-linux-gnu -C target-cpu=znver4 --crate-type lib --emit asm src/q8.rs -o build/group-scales.s` を実行し、両関数のアセンブリを比較した。8行×32要素ごとに VCVTPH2PS が8命令から1命令、VMULPS が4命令から1命令に減った。新方式は VPERMPS が4命令増える。VPDPBUSD と VFMADD231PS は両方式とも各4命令。これはコンパイル結果の静的な命令数であり、ハードウェアカウンタの値ではない。
