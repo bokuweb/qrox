@@ -191,7 +191,7 @@ unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool, const D
     out: [*mut f32; N],
     limit: usize,
 ) {
-    unsafe { dot_many_scales::<N, READY, LOCAL, DISTANCE, 0>(w, x, out, limit) }
+    unsafe { dot_many_scales::<N, READY, LOCAL, DISTANCE, 0, false>(w, x, out, limit) }
 }
 
 #[cfg(all(
@@ -208,6 +208,7 @@ unsafe fn dot_many_scales<
     const LOCAL: bool,
     const DISTANCE: usize,
     const MODE: usize,
+    const MERGE: bool,
 >(
     w: &[u8],
     x: [*const super::Block; N],
@@ -253,7 +254,14 @@ unsafe fn dot_many_scales<
                     let u = _mm512_set1_epi32(xp.add(j * 4).cast::<i32>().read_unaligned());
                     let v = _mm512_set1_epi32(xp.add(j * 4 + 16).cast::<i32>().read_unaligned());
                     lo[c] = _mm512_dpbusd_epi32(lo[c], l, u);
-                    hi[c] = _mm512_dpbusd_epi32(hi[c], h, v);
+                    // A full block is bounded by 32 * 24 * 128. With enough
+                    // independent columns one integer chain per column can
+                    // hide VNNI latency and save N vector registers.
+                    if MERGE {
+                        lo[c] = _mm512_dpbusd_epi32(lo[c], h, v);
+                    } else {
+                        hi[c] = _mm512_dpbusd_epi32(hi[c], h, v);
+                    }
                 }
             }
             let e = _mm512_cvtepu8_epi32(_mm_loadu_si128(group.as_ptr().add(256).cast()));
@@ -484,7 +492,7 @@ pub unsafe extern "C" fn qrox_nano_packed_batch(
     k: usize,
     cols: usize,
 ) -> bool {
-    dispatch::<false>(w, xs, ys, n, k, cols)
+    dispatch::<false, false>(w, xs, ys, n, k, cols)
 }
 
 #[repr(C)]
@@ -554,11 +562,11 @@ pub unsafe extern "C" fn qrox_nano_prepared(
     k: usize,
     cols: usize,
 ) -> bool {
-    dispatch::<true>(w, xs, ys, n, k, cols)
+    dispatch::<true, false>(w, xs, ys, n, k, cols)
 }
 
 #[inline(always)]
-unsafe fn dispatch<const READY: bool>(
+unsafe fn dispatch<const READY: bool, const MERGE: bool>(
     w: *const u8,
     xs: *const *const super::Block,
     ys: *const *mut f32,
@@ -580,7 +588,7 @@ unsafe fn dispatch<const READY: bool>(
         target_feature = "avx512bw"
     ))]
     {
-        unsafe fn batch<const N: usize, const READY: bool>(
+        unsafe fn batch<const N: usize, const READY: bool, const MERGE: bool>(
             w: *const u8,
             xs: *const *const super::Block,
             ys: *const *mut f32,
@@ -598,19 +606,19 @@ unsafe fn dispatch<const READY: bool>(
                 if N == 2 && !READY {
                     dot_many::<N, READY, false, 8192>(tile, x, out, limit);
                 } else {
-                    dot_many::<N, READY, false, 0>(tile, x, out, 0);
+                    dot_many_scales::<N, READY, false, 0, 0, MERGE>(tile, x, out, 0);
                 }
             }
         }
         match cols {
-            1 => batch::<1, READY>(w, xs, ys, n, k),
-            2 => batch::<2, READY>(w, xs, ys, n, k),
-            3 => batch::<3, READY>(w, xs, ys, n, k),
-            5 if READY => batch::<5, READY>(w, xs, ys, n, k),
-            6 if READY => batch::<6, READY>(w, xs, ys, n, k),
-            7 if READY => batch::<7, READY>(w, xs, ys, n, k),
-            8 if READY => batch::<8, READY>(w, xs, ys, n, k),
-            _ => batch::<4, READY>(w, xs, ys, n, k),
+            1 => batch::<1, READY, MERGE>(w, xs, ys, n, k),
+            2 => batch::<2, READY, MERGE>(w, xs, ys, n, k),
+            3 => batch::<3, READY, MERGE>(w, xs, ys, n, k),
+            5 if READY => batch::<5, READY, MERGE>(w, xs, ys, n, k),
+            6 if READY => batch::<6, READY, MERGE>(w, xs, ys, n, k),
+            7 if READY => batch::<7, READY, MERGE>(w, xs, ys, n, k),
+            8 if READY => batch::<8, READY, MERGE>(w, xs, ys, n, k),
+            _ => batch::<4, READY, MERGE>(w, xs, ys, n, k),
         }
     }
     #[cfg(not(all(
@@ -697,6 +705,17 @@ fn batch_columns() {
                 got.map(|a| a.map(f32::to_bits)),
                 want.map(|a| a.map(f32::to_bits))
             );
+            if (4..=8).contains(&cols) {
+                let mut merged = [[999.; 50]; 8];
+                let ys = merged.each_mut().map(|v| v[1..].as_mut_ptr());
+                assert!(unsafe {
+                    dispatch::<true, true>(w.as_ptr(), inputs.as_ptr(), ys.as_ptr(), 48, k, cols)
+                });
+                assert_eq!(
+                    merged.map(|a| a.map(f32::to_bits)),
+                    want.map(|a| a.map(f32::to_bits))
+                );
+            }
         }
         assert!(rows.iter().all(|r| r[42 * k] == 0xab));
     }
@@ -806,7 +825,7 @@ fn profile_scales() {
     fn run<const MODE: usize>(w: &[u8], x: &[Block], out: &mut [f32]) {
         for (tile, y) in w.chunks_exact(272 * x.len()).zip(out.chunks_exact_mut(16)) {
             unsafe {
-                dot_many_scales::<1, false, false, 8192, MODE>(
+                dot_many_scales::<1, false, false, 8192, MODE, false>(
                     tile,
                     [x.as_ptr()],
                     [y.as_mut_ptr()],
@@ -971,7 +990,7 @@ fn profile_tails() {
                 };
             }
         }
-        let mut rows = [[0u8; 42 * 128]; 7];
+        let mut rows = [[0u8; 42 * 128]; 8];
         let xs = rows.each_mut().map(|row| {
             for (i, b) in row[..34 * k].chunks_exact_mut(34).enumerate() {
                 b[..2].copy_from_slice(&0x3800u16.to_le_bytes());
@@ -983,12 +1002,12 @@ fn profile_tails() {
             assert!(unsafe { qrox_nano_prepare(x, k) });
             x.cast_const()
         });
-        for cols in 5..=7 {
-            let mut out = [[0f32; 1024]; 7];
+        for cols in 4..=8 {
+            let mut out = [[0f32; 1024]; 8];
             let ys = out.each_mut().map(|r| r.as_mut_ptr());
-            let mut times = [[0u128; 24]; 2];
+            let mut times = [[0u128; 24]; 3];
             for round in 0..30 {
-                for mode in [round % 2, 1 - round % 2] {
+                for mode in [round % 3, (round + 1) % 3, (round + 2) % 3] {
                     let start = Instant::now();
                     for _ in 0..16 {
                         let mut c = 0;
@@ -999,6 +1018,14 @@ fn profile_tails() {
                                 let ok = match count {
                                     1 => qrox_nano_packed_mv(w, xs[c], ys[c], n, k),
                                     2 => qrox_nano_packed_batch(
+                                        w,
+                                        xs[c..].as_ptr(),
+                                        ys[c..].as_ptr(),
+                                        n,
+                                        k,
+                                        count,
+                                    ),
+                                    _ if mode == 2 => dispatch::<true, true>(
                                         w,
                                         xs[c..].as_ptr(),
                                         ys[c..].as_ptr(),
@@ -1026,12 +1053,12 @@ fn profile_tails() {
                     }
                 }
             }
-            let [split, wide] = times.map(|mut t| {
+            let [split, wide, merged] = times.map(|mut t| {
                 t.sort_unstable();
                 t[12] as f64 / 16.
             });
             println!(
-                "tail k={k} rows={n} cols={cols} split_ns={split:.0} wide_ns={wide:.0} gain={:.3}",
+                "tail k={k} rows={n} cols={cols} split_ns={split:.0} wide_ns={wide:.0} merged_ns={merged:.0} gain={:.3}",
                 split / wide
             );
         }
