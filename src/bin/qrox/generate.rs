@@ -193,6 +193,7 @@ struct Execution {
     live_qsa: bool,
     bridge: bool,
     pack_fc: bool,
+    live_context: bool,
     draft_history: usize,
     learned: bool,
     cold_guard: bool,
@@ -763,6 +764,7 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let live_context = flags("QROX_DFLASH_LIVE_CONTEXT", "0")?;
     let pack_fc = flags("QROX_DFLASH_FC", "0")?;
     let bridge = flags("QROX_DRAFT_BRIDGE", "0")?;
     let early_rate = flags("QROX_DRAFT_EARLY", "0")?;
@@ -1326,6 +1328,7 @@ pub fn run(
                 || adaptive_pause[round % adaptive_pause.len()],
             adaptive_pause: adaptive_pause[round % adaptive_pause.len()],
             draft_history: draft_history[round % draft_history.len()],
+            live_context: learned && live_context[round % live_context.len()],
             pack_fc: learned && pack_fc[round % pack_fc.len()],
             bridge: learned && adaptive && bridge[round % bridge.len()],
             early_rate: early_rate[round % early_rate.len()],
@@ -5184,6 +5187,7 @@ impl Model {
                 );
             }
             state.pack_fc = execution.pack_fc;
+            state.live_context = execution.live_context;
             state
         });
         let mut window = DraftWindow::new(N == 1 && execution.draft36, execution.retry);

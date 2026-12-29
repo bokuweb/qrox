@@ -599,6 +599,7 @@ fn append_history(cache: &mut Vec<Pair>, block: &[Pair]) {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) pack_fc: bool,
+    pub(super) live_context: bool,
     pending: Vec<f32>,
     base: usize,
     kv: [Vec<Pair>; 5],
@@ -676,7 +677,9 @@ impl State {
         let n = pos - self.base;
         self.pending.truncate(n * T);
         assert_eq!(self.pending.len(), n * T);
-        self.pending.resize(n.next_multiple_of(B) * T, 0.);
+        if !self.live_context || n > 3 {
+            self.pending.resize(n.next_multiple_of(B) * T, 0.);
+        }
         n
     }
     fn context_fc(w: &Weights, group: &[f32], packed: bool) -> Vec<f32> {
@@ -707,8 +710,47 @@ impl State {
     fn context(&mut self, w: &Weights, pos: usize) {
         self.context_groups(w, pos, crate::parallel::active(), self.pack_fc)
     }
+    // Only committed positions enter the draft cache. A short rejection
+    // often leaves just the known anchor to project on the next call.
+    fn short_context<const N: usize>(&mut self, w: &Weights) {
+        let fc = multiply::<N>(&w.fc, &self.pending);
+        let mut blocks = Vec::with_capacity(N * H / 32);
+        let mut row = [0.; H];
+        for t in 0..N {
+            for (dst, src) in row.iter_mut().zip(&fc) {
+                *dst = src[t];
+            }
+            norm(&mut row, &w.hn);
+            blocks.extend(row.as_chunks::<32>().0.iter().map(quant));
+        }
+        let rope = rotations(self.base);
+        let mut out = vec![[0.; N]; 2 * KV];
+        for (layer, cache) in w.layers.iter().zip(&mut self.kv) {
+            for (matrix, dst) in [&layer.k, &layer.v]
+                .into_iter()
+                .zip(out.chunks_exact_mut(KV))
+            {
+                assert!(qrox::q8::matvec_columns(&matrix.blocks, &blocks, dst));
+            }
+            let pairs: [Pair; N] = std::array::from_fn(|i| {
+                let mut key = std::array::from_fn(|j| out[j][i]);
+                rotate(&mut key, &layer.kn, &rope[i]);
+                (key, std::array::from_fn(|j| out[KV + j][i]))
+            });
+            append_history(cache, &pairs);
+        }
+    }
     fn context_groups(&mut self, w: &Weights, pos: usize, parallel: bool, pack_fc: bool) {
         let n = self.committed(pos);
+        if self.live_context && (1..=3).contains(&n) {
+            match n {
+                1 => self.short_context::<1>(w),
+                2 => self.short_context::<2>(w),
+                _ => self.short_context::<3>(w),
+            }
+            self.finish_context(pos);
+            return;
+        }
         let project = |group: &[f32]| {
             let mut x = Self::context_fc(w, group, pack_fc && parallel && n >= 96);
             for row in x.chunks_exact_mut(H) {
@@ -1215,6 +1257,57 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    #[ignore = "needs pinned DFlash2 weights"]
+    fn profile_dflash_short_context() {
+        let w = Weights::load(std::env::var_os("QROX_DFLASH").unwrap()).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+        pool.install(|| {
+            for n in 1..=3 {
+                let mut states = [State::new(0), State::new(0)];
+                states[1].live_context = true;
+                let mut times = [vec![], vec![]];
+                for step in 0..36 {
+                    let input: Vec<_> = (0..B * T)
+                        .map(|i| (((i * 17 + step * 97) % 997) as f32 - 498.) / 300.)
+                        .collect();
+                    for mode in [step % 2, 1 - step % 2] {
+                        let state = &mut states[mode];
+                        state.pending.extend_from_slice(&input);
+                        let start = Instant::now();
+                        state.context(&w, (step + 1) * n);
+                        if step >= 5 {
+                            times[mode].push(start.elapsed().as_secs_f64() * 1e6);
+                        }
+                        assert_eq!(state.base, (step + 1) * n);
+                        assert!(state.pending.is_empty());
+                    }
+                    for (a, b) in states[0].kv.iter().zip(&states[1].kv) {
+                        assert_eq!(a.len(), (step + 1) * n);
+                        assert_eq!(b.len(), a.len());
+                        for ((k, v), (pk, pv)) in a.iter().zip(b).rev().take(n) {
+                            assert!(
+                                k.iter()
+                                    .chain(v)
+                                    .zip(pk.iter().chain(pv))
+                                    .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()),
+                                "n={n} step={step}"
+                            );
+                        }
+                    }
+                }
+                let [a, b] = times.map(|mut t| {
+                    t.sort_by(f64::total_cmp);
+                    t[t.len() / 2]
+                });
+                println!(
+                    "context_n={n} padded_us={a:.2} live_us={b:.2} gain={:.3}",
+                    a / b
+                );
+            }
+        });
     }
 
     #[test]
