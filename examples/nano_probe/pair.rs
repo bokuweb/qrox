@@ -137,9 +137,14 @@ pub(super) fn run(
                 .env_remove("QROX_ADAPT_COPY")
                 .env_remove("QROX_COPY_REPLAY");
             if variant == "qrox" {
+                let alignment = match std::env::var("QROX_NANO_ALIGN").as_deref() {
+                    Ok("tools") => "tools",
+                    Ok("1") | Err(std::env::VarError::NotPresent) => "1",
+                    _ => return Err("sequence probe expects QROX_NANO_ALIGN=1 or tools".into()),
+                };
                 cmd.env("QROX_NANO_COPY", "15")
                     .env("QROX_NANO_REPLAY", "1")
-                    .env("QROX_NANO_ALIGN", "1")
+                    .env("QROX_NANO_ALIGN", alignment)
                     .env("QROX_NANO_CONSENSUS", "sequence");
             }
         }

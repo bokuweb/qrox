@@ -171,7 +171,7 @@ index 97608ef..4a56845 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..85c664c 100644
+index c91ab11..b35d308 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -479,12 +479,13 @@ index c91ab11..85c664c 100644
          const int32_t n_rows = verify_h_rows[seq_id];
          if (n_rows <= 0) {
              return;
-@@ -2520,12 +2707,40 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2520,12 +2707,42 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      }
  };
  
 +extern "C" size_t qrox_nano_consensus(const llama_token *, size_t, llama_token, llama_token *, size_t);
 +extern "C" size_t qrox_nano_anchored(const llama_token *, size_t, llama_token, llama_token *, size_t);
++extern "C" size_t qrox_nano_tool_depth(llama_token, const llama_token *, size_t, size_t, size_t);
 +extern "C" size_t qrox_nano_sequence(const llama_token *, size_t, llama_token, llama_token *, size_t, size_t, const llama_token *);
 +extern "C" size_t qrox_nano_hybrid(const llama_token *, size_t, llama_token, llama_token *, size_t, size_t);
 +extern "C" size_t qrox_nano_continuation(const llama_token *, size_t, llama_token, size_t);
@@ -497,6 +498,7 @@ index c91ab11..85c664c 100644
      common_ngram_simple_config config;
 +    std::vector<qrox_copy_window> windows;
 +    bool align_copy = false;
++    bool split_tools = false;
 +    bool nano_copy = false;
 +    bool consensus = false;
 +    bool anchored = false;
@@ -520,13 +522,14 @@ index c91ab11..85c664c 100644
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2749,24 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2751,25 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
 +        nano_copy = std::getenv("QROX_NANO_COPY") != nullptr;
 +        const char * align = std::getenv("QROX_NANO_ALIGN");
-+        align_copy = nano_copy && align && std::string(align) == "1";
++        split_tools = nano_copy && align && std::string(align) == "tools";
++        align_copy = split_tools || (nano_copy && align && std::string(align) == "1");
 +        const char * mode = std::getenv("QROX_NANO_CONSENSUS");
 +        anchored = nano_copy && mode && std::string(mode) == "anchor";
 +        sequence = nano_copy && mode && std::string(mode) == "sequence";
@@ -547,7 +550,7 @@ index c91ab11..85c664c 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +2783,64 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2786,74 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  
@@ -602,7 +605,17 @@ index c91ab11..85c664c 100644
 +            }
 +            if (active > 1) {
 +                for (auto & dp : dparams) {
-+                    if (dp.drafting) dp.result->resize(depth);
++                    if (!dp.drafting) continue;
++                    // A slot without a proposal would erase a whole tool call.
++                    // Keep the server's per-slot verification limit in force.
++                    const size_t limit = dp.n_max > 0 ? size_t(dp.n_max) : dp.result->size();
++                    const size_t keep = split_tools && sequence
++                        ? qrox_nano_tool_depth(dp.id_last, dp.result->data(), dp.result->size(), depth, limit)
++                        : depth;
++                    if (keep > depth && std::getenv("QROX_NANO_QUEUE_TRACE")) {
++                        LOG_INF("qrox: preserving %zu tool tokens at depth %zu\n", keep, depth);
++                    }
++                    dp.result->resize(keep);
 +                }
 +            }
          }

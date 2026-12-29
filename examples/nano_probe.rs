@@ -189,7 +189,16 @@ fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> R
         .into_iter()
         .filter(|n| (min..=limit).contains(n))
     {
+        let mixed = std::env::var("QROX_PROBE_MIXED").as_deref() == Ok("1");
+        if mixed && (n < 2 || fixture || std::env::var("QROX_PROBE_SEQUENCE").as_deref() != Ok("1"))
+        {
+            return Err("mixed mode requires a real sequence probe and at least two slots".into());
+        }
         for tool in [false, true] {
+            if mixed && !tool {
+                continue;
+            }
+            let calls = |slot: usize| tool && (!mixed || slot % 2 == 0);
             let start = Instant::now();
             let sequence = tool && std::env::var("QROX_PROBE_SEQUENCE").as_deref() == Ok("1");
             // Keep the serial case identical. Catch arguments leaking between slots.
@@ -197,7 +206,8 @@ fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> R
             let jobs: Vec<_> = (0..n)
                 .map(|slot| {
                     let expected = id(slot);
-                    std::thread::spawn(move || request(port, tool, fixture, expected))
+                    let call = calls(slot);
+                    std::thread::spawn(move || request(port, call, fixture, expected))
                 })
                 .collect();
             let rows = jobs
@@ -210,17 +220,23 @@ fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> R
             let correct = rows
                 .iter()
                 .enumerate()
-                .filter(|(slot, s)| s.correct(tool, id(*slot)))
+                .filter(|(slot, s)| s.correct(calls(*slot), id(*slot)))
                 .count();
             passed &= correct == n;
-            if sequence && variant == "qrox" && rows.iter().any(|s| s.accepted.unwrap_or(0) < 5) {
+            if sequence
+                && variant == "qrox"
+                && rows
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| calls(i) && s.accepted.unwrap_or(0) < 5)
+            {
                 eprintln!("expected at least five accepted lookup tokens per request at n={n}");
                 passed = false;
             }
             println!(
                 "{}",
                 json!({
-                    "server":variant,"fixture":fixture,"n":n,"tool":tool,"correct":correct,
+                    "server":variant,"fixture":fixture,"n":n,"tool":tool,"mixed":mixed,"correct":correct,
                     "ttft_ms":rows.iter().map(|s|s.ttft).collect::<Vec<_>>(),
                     "prompt_ms":rows.iter().map(|s|s.prompt_ms).collect::<Vec<_>>(),
                     "decode_tok_s":rows.iter().map(|s|s.decode_tps).collect::<Vec<_>>(),

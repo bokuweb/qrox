@@ -20,6 +20,31 @@ const INTEGER: &[i32] = &[
 ];
 const END: &[i32] = &[6230, 3500, 11686]; // "]}}}]
 
+/// A tool prefix can be verified separately when other slots are still
+/// reasoning. Never treat a normal suffix match as a complete tool prefix.
+///
+/// # Safety
+/// For nonzero n, tokens must reference n initialized token IDs.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_tool_depth(
+    last: i32,
+    tokens: *const i32,
+    n: usize,
+    depth: usize,
+    limit: usize,
+) -> usize {
+    let cap = n.min(limit);
+    if depth != 0 || last != CALL || !(4..=31).contains(&n) {
+        return depth.min(cap);
+    }
+    let draft = core::slice::from_raw_parts(tokens, n);
+    if draft[1..].windows(2).any(|w| w == [ARGS, OPEN]) {
+        cap
+    } else {
+        0
+    }
+}
+
 fn split<'a>(s: &'a [i32], delim: &[i32]) -> Option<(&'a [i32], &'a [i32])> {
     let pos = s.windows(delim.len()).position(|w| w == delim)?;
     Some((s.get(..pos)?, s.get(pos + delim.len()..)?))
@@ -102,6 +127,24 @@ pub(super) fn draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_only_tool_prefixes() {
+        let draft = [8800, ARGS, OPEN, 7700, COLON];
+        let aligned = |last, tokens: &[i32], depth, limit| unsafe {
+            qrox_nano_tool_depth(last, tokens.as_ptr(), tokens.len(), depth, limit)
+        };
+        let slots = [(CALL, &draft[..]), (34, &[][..]), (34, &draft[..])];
+        let depth = slots.iter().map(|(_, d)| d.len()).min().unwrap();
+        assert_eq!(
+            slots.map(|(last, d)| aligned(last, d, depth, 15)),
+            [5, 0, 0]
+        );
+        assert_eq!(aligned(CALL, &draft, 0, 2), 2);
+        assert_eq!(aligned(CALL, &draft, 3, 15), 3);
+        assert_eq!(aligned(CALL, &draft[..3], 0, 15), 0);
+        assert_eq!(aligned(CALL, &draft[1..], 0, 15), 0);
+    }
 
     #[test]
     fn sorted_schema_and_multiple_tools() {
