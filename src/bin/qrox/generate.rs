@@ -3392,7 +3392,7 @@ impl DraftWindow {
 }
 
 // On EPYC 7763 the generic four- and five-column kernels were
-// slower than scoring all six. Only widen the VNNI path.
+// slower than scoring all six. On 9V74 only four beat packed six.
 const HEAD_TRIM_LIMIT: usize = if cfg!(all(
     target_arch = "x86_64",
     target_feature = "avx512vnni",
@@ -3400,7 +3400,7 @@ const HEAD_TRIM_LIMIT: usize = if cfg!(all(
     target_feature = "f16c",
     target_feature = "fma"
 )) {
-    5
+    4
 } else {
     3
 };
@@ -6001,12 +6001,6 @@ impl Model {
                                     ),
                                     4 => ids[..4].copy_from_slice(
                                         &crate::parallel::trimmed_greedy::<4>(
-                                            &self.out.blocks,
-                                            &packed,
-                                        )?,
-                                    ),
-                                    5 => ids[..5].copy_from_slice(
-                                        &crate::parallel::trimmed_greedy::<5>(
                                             &self.out.blocks,
                                             &packed,
                                         )?,

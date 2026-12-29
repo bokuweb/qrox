@@ -703,3 +703,23 @@ QROX_MMAP_Q8=1 QROX_THREADS=4,4,4,4 QROX_DRAFT_TRIM=1 QROX_LIVE_QSA=0,1,1,0 \
   QROX_QSA_CAUSAL=1 QROX_DFLASH=build/dflash/model.safetensors QROX_DRAFT_TRACE=1 \
   QROX_PREDICT=13 target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/story.ids
 ```
+
+## 語彙の採点を検証幅に合わせる
+
+`QROX_DRAFT_TRIM=1 QROX_DRAFT_HEAD_COLUMNS=1` で単独生成の DFlash2 検証に必要な先頭2〜4位置を採点する。グループ計算、複数スレッド、タイル化された出力層が必要。6位置の混合と確定時の位置番号は維持し、各位置で全語彙を比較する。元の Q8 行列を共有し、入力の並べ替えも不要。`QROX_HEAD_PANEL6=1` の場合はこの指定を無効にする。独立した6件の生成や入力処理には影響しない。既定は無効。
+
+M1 Pro の既存の短文ログで検証幅を記録した34回のうち、2位置が28回、5位置が2回、6位置が4回。2位置の区間は候補作成899.51 ms、本体検証4013.80 ms、語彙採点等494.95 ms、復旧等を含む合計5472.96 ms。ここで採点時間が半減しても、この区間の短縮は約4.5%にとどまる。3〜4位置の出現頻度は長文で別途確認が必要。
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo test --locked --release --bin qrox profile_trimmed_head -- --ignored --nocapture
+```
+
+合成 Q8_0 行列（131072行 × 2048、4スレッド）で各方式の順番をずらしながら16回入力を変え、先頭4回を除いた中央値を3セット測定した。表は3セットの中央値、単位は ms。短縮経路で採点した全位置の1位のトークン ID は6位置版と一致した。計測対象は出力層のみ。
+
+| CPU | 6位置（パック指定） | 従来2位置 | 試作2位置 | 3位置 | 4位置 | 5位置 |
+|---|---:|---:|---:|---:|---:|---:|
+| [EPYC 7763](https://github.com/bokuweb/qrox/actions/runs/52449262637) | 336.750 | 117.879 | 117.821 | 171.668 | 368.725 | 467.907 |
+| [EPYC 9V45、入力を並べ替える試作](https://github.com/bokuweb/qrox/actions/runs/52449749599) | 12.457 | 5.589 | 11.046 | 13.283 | 14.182 | 16.472 |
+| [EPYC 9V74、直接計算](https://github.com/bokuweb/qrox/actions/runs/52449978885) | 14.740 | 8.046 | 7.937 | 10.400 | 12.923 | 15.983 |
+
+9V45 の試作は不採用。9V74 の試作2位置は既存と同じ計算を再測定したもの。機種間で絶対時間を比較せず、各行の6位置を基準に判断した。7763ではパック指定でも通常の実装を使う。採用版は2位置を従来の専用処理に渡し、3位置を直接計算する。4位置は AVX-512 VNNI + VL、F16C、FMA を有効にした x86_64 ビルドでのみ短縮する。5位置は両機種とも6位置に戻す。短縮しない場合も確定上限は変えない。実モデルでの生成速度や抽出精度は未測定。

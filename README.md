@@ -154,6 +154,8 @@ Rust の単独・6列の greedy 生成では、全語彙を採点後、16行ず�
 [履歴の先読みを編集後に再開する](profiles/m1-qwen4/rust-resync.md)には `QROX_LOOKUP_RESYNC=1` を追加する。複数トークンの変更にも対応する実験には代わりに `QROX_LOOKUP_SPAN=1` を指定する。単独生成と6並列に対応。既定は無効。
 [DFlash2 の2位置検証](profiles/m1-qwen4/dflash.md#検証に必要な先頭2位置だけを採点する) では `QROX_DRAFT_TRIM=1 QROX_DRAFT_HEAD2=1` で語彙スコアの計算も絞れる。EPYC 9V74 の合成出力層（131072行）で14.663 msから7.345 msに短縮。`QROX_HEAD_PANEL6=1` で元の語彙行列を解放した場合にも、[2位置専用のVNNIカーネル](profiles/rust-head16.md#再配置済みの語彙層で2位置を検証する)を使える。生成全体への効果は未測定。
 
+[検証幅に合わせた語彙採点](profiles/m1-qwen4/dflash.md#語彙の採点を検証幅に合わせる) は `QROX_DRAFT_TRIM=1 QROX_DRAFT_HEAD_COLUMNS=1` で有効。EPYC 9V74 の4スレッド合成テストで、6位置14.74 msに対し、従来の2位置8.05 ms、今回追加した3位置10.40 ms、4位置12.92 ms。5位置は遅いため6位置版を使う。`QROX_HEAD_PANEL6=1` では無効。
+
 [Expert の仕事量と読み出し順の比較](profiles/rust-expert-lpt.md) では、240位置の処理で動的キューを安定して上回る効果は確認できなかった。`QROX_EXPERT_LPT=1` と `local` は比較用で既定は無効。
 
 先読みの12〜36位置の一括検証では `QROX_VERIFY_ROWS=48` または `96` で6列のまま首位を選択できる。[出力層と実モデルの測定](profiles/rust-verify-rows.md) では生成全体の短縮を確認できず、既定は64行。
