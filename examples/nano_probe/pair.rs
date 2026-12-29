@@ -80,7 +80,12 @@ pub(super) fn run(model: std::ffi::OsString, slots: usize, fixture: bool) -> Res
         .ok_or("missing target directory")?
         .join("qrox");
     let mut passed = true;
-    for variant in ["base", "qrox"] {
+    let variants = match std::env::var("QROX_PROBE_ORDER").as_deref() {
+        Ok("qrox-first") => ["qrox", "base"],
+        Ok("base-first") | Err(std::env::VarError::NotPresent) => ["base", "qrox"],
+        _ => return Err("expected QROX_PROBE_ORDER=base-first or qrox-first".into()),
+    };
+    for variant in variants {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let start = Instant::now();
         let mut server = Server(

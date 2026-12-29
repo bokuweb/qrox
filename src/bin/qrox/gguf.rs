@@ -634,6 +634,41 @@ pub fn vocabulary<'a>(r: &mut (impl Read + Seek), mapped: &'a [u8]) -> io::Resul
 
 #[cfg(unix)]
 impl Index {
+    pub fn nano_mtp(&self, size: u64) -> io::Result<()> {
+        if self.nano_layers(size)? != 1 {
+            return Err(invalid());
+        }
+        for (key, dims, kind) in [
+            ("blk.40.ffn_up_exps.weight", [768, 4096, 512, 1], 39),
+            ("blk.40.nextn.eh_proj.weight", [6144, 3072, 1, 1], 8),
+            ("blk.40.nextn.enorm.weight", [3072, 1, 1, 1], 0),
+            ("blk.40.nextn.hnorm.weight", [3072, 1, 1, 1], 0),
+            ("blk.40.nextn.shared_head_norm.weight", [3072, 1, 1, 1], 0),
+            ("output.weight", [3072, 262144, 1, 1], 8),
+            ("token_embd.weight", [3072, 262144, 1, 1], 8),
+        ] {
+            let t = self.tensors.get(key).ok_or_else(invalid)?;
+            if t.kind != kind || t.dims != dims {
+                return Err(invalid());
+            }
+            let n = dims.iter().product::<u64>();
+            let bytes = match kind {
+                0 => n * 4,
+                8 => n / 32 * 34,
+                _ => n / 32 * 17,
+            };
+            if self
+                .base
+                .checked_add(t.offset)
+                .and_then(|v| v.checked_add(bytes))
+                .is_none_or(|end| end > size)
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     pub fn nano_layers(&self, size: u64) -> io::Result<usize> {
         let fail = || {
             io::Error::new(
@@ -716,6 +751,7 @@ fn nano_preflight_checks_arch_shapes_types_and_size() {
     let mut idx = Index::scan(&mut Cursor::new(buf)).unwrap();
     let size = idx.base + 2 * bytes;
     assert_eq!(idx.nano_layers(size).unwrap(), 1);
+    assert!(idx.nano_mtp(size).is_err());
     assert!(idx.nano_layers(size - 1).is_err());
     idx.nano = false;
     assert!(idx.nano_layers(size).is_err());
@@ -732,3 +768,15 @@ fn nano_preflight_checks_arch_shapes_types_and_size() {
 
 #[cfg(all(test, unix))]
 mod nano_fixture;
+
+#[test]
+#[ignore = "requires the pinned Nano MTP GGUF"]
+fn nano_mtp_file() {
+    let file = std::fs::File::open(std::env::var_os("QROX_NANO_MTP").unwrap()).unwrap();
+    let len = file.metadata().unwrap().len();
+    let mut idx = Index::scan(&mut std::io::BufReader::new(file)).unwrap();
+    idx.nano_mtp(len).unwrap();
+    assert!(idx.nano_mtp(len - 1).is_err());
+    idx.tensors.remove("blk.40.nextn.hnorm.weight");
+    assert!(idx.nano_mtp(len).is_err());
+}

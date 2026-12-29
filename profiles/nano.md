@@ -103,3 +103,41 @@ build/nano-head "$MODEL"
 | 8 | 0.89〜1.48 |
 
 縮小モデルで Rust 出力行列の有効・無効とも 30/30。ホスト負荷の変動が大きく、従来経路のままの 1 列でもトレースの中央値に 3 倍以上の差が出た。行列単体の結果からサーバー全体の倍率は推定できない。既定は無効。
+
+## Nano の MTP
+
+[同じリビジョンの MTP 補助モデル](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf) は 3,530,462,432 bytes。Rust 側で主要テンソルとサイズを検査し、両サーバーで llama.cpp の draft-mtp を CPU 上で実行する。既定では使わない。ファイルの SHA256 は本体が `ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347`、補助モデルが `36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19`。
+
+```sh
+cargo build --release --locked --bin qrox --example nano_probe
+export QROX_NANO_MXFP4=1 QROX_NANO_HEAD=1 QROX_PROBE_MAX_N=8
+unset QROX_NANO_MTP QROX_NANO_FIXTURE
+target/release/examples/nano_probe "$MODEL" > no-mtp.jsonl
+export QROX_NANO_MTP="$DRAFT_MODEL"
+cargo test --locked --bin qrox nano_mtp_file -- --ignored
+for depth in 1 2 3 4; do
+  QROX_NANO_DRAFT=$depth target/release/examples/nano_probe "$MODEL" > "mtp-$depth.jsonl"
+done
+```
+
+`QROX_NANO_DRAFT` は候補数の上限（既定 1）。起動順を逆にするには `QROX_PROBE_ORDER=qrox-first` を指定する。各入力の `prompt_ms` と `decode_tok_s` はサーバー報告値。候補の採用率は `draft_n_accepted` の合計を `draft_n` の合計で割る。未報告は null。採用率が高くても、候補生成・検証と追加のメモリ使用で遅くなる場合がある。正答数、合計スループット、最初の本文・ツールまでの時間、RSS も比較する。
+
+## MXFP4 の入力共有
+
+[RustingStrata の MXFP4 実装](https://github.com/RustingStudio/RustingStrata/blob/29d5097ca2722f511c42cdb5714675a544079539/src/cpu_moe/mxfp4.rs#L73-L113) を参考に、1 入力では 4 行を同時に処理する。幅を 24 または 128 ブロックに固定し、AVX512VL と AVX512VNNI が有効なビルドでは 256 bit の vpdpbusd を使う。同じ Expert に 2〜4 入力が集まると重みを共有し、元の出力位置に書き戻す。入力を集めるための待機は行わない。
+
+上の build/nano.up と build/nano.down を用意してから、出力行列の手順で作った rlib を使う。
+
+```sh
+rustc --edition 2021 -C opt-level=3 -C target-cpu=native benches/nano_batch.rs \
+  --extern qrox=build/libqrox_nano.rlib -o build/nano-batch
+build/nano-batch
+```
+
+M1 Pro 単一スレッド、層 3 の Expert 0 の実重みと合成入力。16 行単位で 1 入力の標準 ggml 内積に対し up 1.36 倍、down 1.29 倍（3 回の中央値）。複数入力では、1 入力ずつ新しい Rust カーネルを呼ぶ場合と比較して以下の結果を得た。全出力がビット単位で一致。モデル全体の生成速度はこの測定から求められない。
+
+| 同一 Expert の入力数 | up | down |
+|---:|---:|---:|
+| 2 | 1.05 倍 | 1.05 倍 |
+| 3 | 1.13 倍 | 1.14 倍 |
+| 4 | 1.55 倍 | 1.57 倍 |

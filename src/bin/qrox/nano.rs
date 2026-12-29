@@ -61,5 +61,30 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
     if mmap || enabled("QROX_NANO_HEAD") || enabled("QROX_NANO_MXFP4") {
         cmd.arg("--no-repack");
     }
+    if let Some(path) = std::env::var_os("QROX_NANO_MTP") {
+        let depth = std::env::var("QROX_NANO_DRAFT").unwrap_or_else(|_| "1".into());
+        if !matches!(depth.as_str(), "1" | "2" | "3" | "4") || layers != 28 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected Nano 95B and draft depth 1..4",
+            ));
+        }
+        let mut draft = BufReader::with_capacity(256 * 1024, File::open(&path)?);
+        let size = draft.get_ref().metadata()?.len();
+        super::gguf::Index::scan(&mut draft)?.nano_mtp(size)?;
+        cmd.args(["--spec-type", "draft-mtp", "--spec-draft-model"])
+            .arg(path)
+            .args([
+                "--spec-draft-ngl",
+                "0",
+                "--spec-draft-n-max",
+                &depth,
+                "--spec-draft-n-min",
+                "1",
+            ]);
+        if let Ok(t) = std::env::var("QROX_THREADS") {
+            cmd.arg("--spec-draft-threads").arg(t);
+        }
+    }
     Err(cmd.exec())
 }

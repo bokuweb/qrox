@@ -16,6 +16,10 @@ struct Stream {
     first: Option<u128>,
     visible: Option<u128>,
     tokens: u64,
+    prompt_ms: Option<f64>,
+    decode_tps: Option<f64>,
+    draft: Option<u64>,
+    accepted: Option<u64>,
     done: bool,
     called: bool,
 }
@@ -34,6 +38,15 @@ impl Stream {
         }
         if let Some(n) = v["usage"]["completion_tokens"].as_u64() {
             self.tokens = n
+        }
+        let timings = &v["timings"];
+        if let Some(ms) = timings["prompt_ms"].as_f64() {
+            self.prompt_ms = Some(ms);
+            self.decode_tps = timings["predicted_per_second"].as_f64();
+        }
+        if let Some(total) = v["timings"]["draft_n"].as_u64() {
+            self.draft = Some(total);
+            self.accepted = v["timings"]["draft_n_accepted"].as_u64();
         }
         let c = &v["choices"][0];
         let d = &c["delta"];
@@ -186,6 +199,10 @@ fn probe(port: u16, fixture: bool, limit: usize, variant: &str) -> Result<bool> 
                 json!({
                     "server":variant,"fixture":fixture,"n":n,"tool":tool,"correct":correct,
                     "ttft_ms":rows.iter().map(|s|s.ttft).collect::<Vec<_>>(),
+                    "prompt_ms":rows.iter().map(|s|s.prompt_ms).collect::<Vec<_>>(),
+                    "decode_tok_s":rows.iter().map(|s|s.decode_tps).collect::<Vec<_>>(),
+                    "draft_n":rows.iter().map(|s|s.draft).collect::<Vec<_>>(),
+                    "draft_n_accepted":rows.iter().map(|s|s.accepted).collect::<Vec<_>>(),
                     "completion_tokens":rows.iter().map(|s|s.tokens).collect::<Vec<_>>(),
                     "first_delta_ms":rows.iter().map(|s|s.first).collect::<Vec<_>>(),
                     "visible_ms":rows.iter().map(|s|s.visible).collect::<Vec<_>>(),
@@ -214,6 +231,12 @@ fn split_arguments_and_reasoning() -> Result<()> {
             i as u128,
         )?;
     }
+    s.event(
+        r#"data: {"choices":[],"timings":{"prompt_ms":25,"predicted_per_second":14.5,"draft_n":8,"draft_n_accepted":5}}"#,
+        4,
+    )?;
+    assert_eq!((s.prompt_ms, s.decode_tps), (Some(25.), Some(14.5)));
+    assert_eq!((s.draft, s.accepted), (Some(8), Some(5)));
     assert_eq!(s.ttft, Some(0));
     assert_eq!((s.first, s.visible), (Some(1), Some(2)));
     s.finish = "tool_calls".into();
