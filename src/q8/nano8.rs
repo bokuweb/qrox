@@ -157,8 +157,14 @@ pub(super) fn cpu() -> Cpu {
 }
 
 impl Cpu {
+    // Exact worker sizes from Nano's 3072-wide projections at 32 threads.
+    fn four_rows(self, rows: usize) -> bool {
+        self == Self::Amd19 && matches!(rows, 48 | 96 | 128 | 144 | 288 | 384 | 8192)
+    }
+
     pub(super) fn use_pairs(self, columns: usize, rows: usize) -> bool {
         match (self, columns) {
+            (Self::Amd19, 8) if rows == 48 => true,
             (_, 8) => rows >= 96,
             (Self::Amd19, 2..=4) => rows >= 8192,
             (Self::Amd19, 6) => rows >= 96 && (rows >= 8192 || (rows <= 288 && rows % 2 == 0)),
@@ -181,6 +187,14 @@ fn tuning_boundaries() {
         assert!(Amd1a.use_pairs(c, 96));
         assert_eq!(Other.use_pairs(c, 96), c >= 4);
     }
+    for n in [24, 47, 48, 49, 95, 96, 97, 128, 144, 288, 384, 8192] {
+        assert_eq!(Amd19.use_pairs(8, n), n == 48 || n >= 96);
+        assert_eq!(
+            Amd19.four_rows(n),
+            matches!(n, 48 | 96 | 128 | 144 | 288 | 384 | 8192)
+        );
+        assert!(!Other.four_rows(n));
+    }
     assert!(!Amd19.use_pairs(6, 97));
     assert!(!Amd19.use_pairs(6, 290));
 }
@@ -195,7 +209,9 @@ pub(super) unsafe fn project<const C: usize>(
 ) {
     let n = w.len() / 96;
     let inputs = &*x.cast::<[[Block; 96]; C]>();
-    if n % 2 == 0 && (n <= 288 || (C != 8 && cpu() == Cpu::Other)) {
+    if C == 8 && cpu().four_rows(n) {
+        paired::<4, C, 96>(w, inputs, y, stride);
+    } else if n % 2 == 0 && (n <= 288 || (C != 8 && cpu() == Cpu::Other)) {
         paired::<2, C, 96>(w, inputs, y, stride);
     } else {
         paired::<1, C, 96>(w, inputs, y, stride);
@@ -455,6 +471,43 @@ fn profile_eight() {
             v[7]
         });
         println!("rows={n} ns/row split={old:.1} pair1={one:.1} pair2={two:.1} pair3={three:.1} pair4={four:.1}");
+    }
+}
+
+#[test]
+fn four_rows_matches_split_at_worker_boundaries() {
+    extern crate std;
+    let block = |i: usize| Block {
+        scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 79 + j * 53 + i * j) as i8),
+    };
+    let w: std::vec::Vec<_> = (0..8192 * 96).map(block).collect();
+    let x: [[Block; 96]; 8] = core::array::from_fn(|c| core::array::from_fn(|i| block(i + c * 73)));
+    for n in [48, 96, 128, 144, 288, 384, 8192] {
+        let stride = n + 3;
+        let mut reference = std::vec![f32::NAN; stride * 8];
+        let mut actual = reference.clone();
+        let weights = &w[..n * 96];
+        unsafe {
+            nano_split(
+                weights,
+                x.as_flattened(),
+                reference.as_mut_ptr().add(1),
+                8,
+                stride,
+            );
+            paired::<4, 8, 96>(weights, &x, actual.as_mut_ptr().add(1), stride);
+        }
+        for (a, b) in actual
+            .chunks_exact(stride)
+            .zip(reference.chunks_exact(stride))
+        {
+            assert!(a[0].is_nan() && a[n + 1..].iter().all(|v| v.is_nan()));
+            assert!(a[1..=n]
+                .iter()
+                .zip(&b[1..=n])
+                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+        }
     }
 }
 
