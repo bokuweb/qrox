@@ -187,6 +187,7 @@ struct Execution {
     adaptive_pause: bool,
     trim_draft: bool,
     trim_head: bool,
+    trim_columns: bool,
     verify_live: usize,
     live_gdn: bool,
     live_qsa: bool,
@@ -747,6 +748,7 @@ pub fn run(
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
+    let trim_columns = flags("QROX_DRAFT_HEAD_COLUMNS", "0")?;
     let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
     let live_gdn = flags("QROX_LIVE_GDN", "0")?;
     let live_qsa = flags("QROX_LIVE_QSA", "0")?;
@@ -1313,6 +1315,8 @@ pub fn run(
             adaptive,
             draft_overlap: adaptive && overlap[round % overlap.len()],
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
+            trim_columns: trim_columns[round % trim_columns.len()]
+                && !head_panels[round % head_panels.len()],
             trim_head: trim_head[round % trim_head.len()],
             trim_draft: trim_draft[round % trim_draft.len()],
             verify_live: 6,
@@ -5956,22 +5960,52 @@ impl Model {
                             row
                         } else {
                             let inputs = std::array::from_fn(|t| tile[t].0[i]);
+                            let live = tile_execution.verify_live;
                             if N == 1
-                                && execution.trim_head
-                                && tile_execution.verify_live == 2
                                 && execution.tiled_head
+                                && ((execution.trim_head && live == 2)
+                                    || (execution.trim_columns && (2..=5).contains(&live)))
                             {
-                                // Keep six-way mixing identical. commit_slice uses the
-                                // original width for indexing but reads only two IDs.
+                                // Preserve six-way mixing and candidate offsets. Only
+                                // the prefix up to the commit budget can be read.
                                 let mixed = self.head.mix(&inputs);
-                                let packed: Vec<_> = mixed[..2]
+                                let packed: Vec<_> = mixed[..live]
                                     .iter()
                                     .flat_map(|b| {
                                         b.input.as_chunks::<32>().0.iter().map(crate::shared::quant)
                                     })
                                     .collect();
                                 let mut ids = [0; 6];
-                                ids[..2].copy_from_slice(&self.verify_two(&packed)?);
+                                match live {
+                                    2 if !execution.trim_columns => {
+                                        ids[..2].copy_from_slice(&self.verify_two(&packed)?)
+                                    }
+                                    2 => ids[..2].copy_from_slice(
+                                        &crate::parallel::trimmed_greedy::<2>(
+                                            &self.out.blocks,
+                                            &packed,
+                                        )?,
+                                    ),
+                                    5 => ids[..5].copy_from_slice(
+                                        &crate::parallel::trimmed_greedy::<5>(
+                                            &self.out.blocks,
+                                            &packed,
+                                        )?,
+                                    ),
+                                    3 => ids[..3].copy_from_slice(
+                                        &crate::parallel::trimmed_greedy::<3>(
+                                            &self.out.blocks,
+                                            &packed,
+                                        )?,
+                                    ),
+                                    4 => ids[..4].copy_from_slice(
+                                        &crate::parallel::trimmed_greedy::<4>(
+                                            &self.out.blocks,
+                                            &packed,
+                                        )?,
+                                    ),
+                                    _ => unreachable!(),
+                                }
                                 ids
                             } else if let (1, true, Some(compact)) =
                                 (N, execution.tiled_head, execution.verify_probe)

@@ -19,7 +19,7 @@ on:
         type: boolean
         default: false
       head2:
-        description: Compare two live DFlash scores against six
+        description: Compare two to five live DFlash scores against six
         type: boolean
         default: false
       lpt:

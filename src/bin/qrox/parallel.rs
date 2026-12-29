@@ -2227,6 +2227,35 @@ pub fn verify_grouped<const N: usize>(
     verify_tiles(w, width, x, width * 6, q8::matvec6)
 }
 
+// A trimmed DFlash proposal still needs the first rejected token's score.
+pub fn trimmed_greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64; N]> {
+    if !(2..=5).contains(&N) || x.is_empty() || !x.len().is_multiple_of(N) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let width = x.len() / N;
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    {
+        let p: Vec<_> = q8::packed::pack_columns::<N>(x).collect();
+        winners::<N, 256>(w, width, |tile, y| {
+            q8::packed::apply_columns::<3, N>(tile, &p, y)
+        })
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    )))]
+    winners::<N, 256>(w, width, |tile, y| q8::matvec_columns(tile, x, y))
+}
+
 pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64; N]> {
     if !matches!(N, 1 | 2 | 6) || x.is_empty() || !x.len().is_multiple_of(N) {
         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -2499,7 +2528,7 @@ fn trimmed_head_matches_six() {
     compare_trimmed_head(515, 1);
 }
 #[test]
-#[ignore = "synthetic Q8 output layer for two live DFlash positions"]
+#[ignore = "synthetic Q8 output layer for two to five live DFlash positions"]
 fn profile_trimmed_head() {
     compare_trimmed_head(131072, 16);
 }
@@ -2521,21 +2550,28 @@ fn compare_trimmed_head(rows: usize, rounds: usize) {
         .num_threads(4)
         .build()
         .unwrap();
-    let mut samples = [vec![], vec![], vec![]];
+    let mut samples: [Vec<u128>; 7] = Default::default();
     for round in 0..rounds {
         let x: Vec<_> = (0..384).map(|_| block()).collect();
-        let mut results = [[0; 2]; 3];
+        let mut results = [[0; 6]; 7];
         pool.install(|| {
             let prior = PACK_MIN_ROWS.get();
-            for offset in 0..3 {
-                let mode = (round + offset) % 3;
+            for offset in 0..7 {
+                let mode = (round + offset) % 7;
                 PACK_MIN_ROWS.set(if mode == 1 { 0 } else { usize::MAX });
                 let start = std::time::Instant::now();
-                results[mode] = if mode == 2 {
-                    greedy::<2>(&w, &x[..128]).unwrap()
-                } else {
-                    greedy::<6>(&w, &x).unwrap()[..2].try_into().unwrap()
-                };
+                match mode {
+                    2 => results[mode][..2].copy_from_slice(&greedy::<2>(&w, &x[..128]).unwrap()),
+                    3 => results[mode][..3]
+                        .copy_from_slice(&trimmed_greedy::<3>(&w, &x[..192]).unwrap()),
+                    4 => results[mode][..4]
+                        .copy_from_slice(&trimmed_greedy::<4>(&w, &x[..256]).unwrap()),
+                    5 => results[mode][..5]
+                        .copy_from_slice(&trimmed_greedy::<5>(&w, &x[..320]).unwrap()),
+                    6 => results[mode][..2]
+                        .copy_from_slice(&trimmed_greedy::<2>(&w, &x[..128]).unwrap()),
+                    _ => results[mode] = greedy::<6>(&w, &x).unwrap(),
+                }
                 if round >= 4 {
                     samples[mode].push(start.elapsed().as_micros());
                 }
@@ -2543,14 +2579,17 @@ fn compare_trimmed_head(rows: usize, rounds: usize) {
             PACK_MIN_ROWS.set(prior);
         });
         assert_eq!(results[0], results[1]);
-        assert_eq!(results[0], results[2]);
+        assert_eq!(results[2], results[6]);
+        for n in 2..=5 {
+            assert_eq!(results[0][..n], results[n][..n]);
+        }
     }
     if rounds > 4 {
         let medians = samples.map(|mut v| {
             v.sort_unstable();
             (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2
         });
-        println!("head_rows={rows} six_packed_pair_us={medians:?}");
+        println!("head_rows={rows} six_packed_pair_three_four_five_packedpair_us={medians:?}");
     }
 }
 
