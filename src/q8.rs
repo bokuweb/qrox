@@ -2104,9 +2104,11 @@ pub unsafe extern "C" fn qrox_nano_project(
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    if n >= 96 {
+    if n >= 96 || (n >= 24 && (4..=7).contains(&columns) && nano8::amd()) {
         // Each arm matches the number of complete contiguous input columns.
         match columns {
+            2 if nano8::amd() => return nano8::project::<2>(weights, x, y, stride),
+            3 if nano8::amd() => return nano8::project::<3>(weights, x, y, stride),
             4 => return nano8::project::<4>(weights, x, y, stride),
             5 => return nano8::project::<5>(weights, x, y, stride),
             6 => return nano8::project::<6>(weights, x, y, stride),

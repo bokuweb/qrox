@@ -69,6 +69,25 @@ struct Inputs<const C: usize = 8> {
     scales: [f32; C],
 }
 
+// Cache only the vendor decision. ISA requirements are enforced by
+// the module cfg. Repeating CPUID in every projection serializes the CPU.
+pub(super) fn amd() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static VENDOR: AtomicU8 = AtomicU8::new(0);
+    match VENDOR.load(Ordering::Relaxed) {
+        0 => {
+            let id = __cpuid(0);
+            let yes = [id.ebx, id.edx, id.ecx]
+                .map(u32::to_le_bytes)
+                .as_flattened()
+                == b"AuthenticAMD";
+            VENDOR.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+            yes
+        }
+        v => v == 2,
+    }
+}
+
 // Safety: C contiguous inputs of 96 blocks and C disjoint output columns
 // with room for w.len()/96 rows each. Scratch is private (at most 27 KiB).
 pub(super) unsafe fn project<const C: usize>(
@@ -79,7 +98,7 @@ pub(super) unsafe fn project<const C: usize>(
 ) {
     let n = w.len() / 96;
     let inputs = &*x.cast::<[[Block; 96]; C]>();
-    if (C != 8 || n <= 288) && n % 2 == 0 {
+    if n % 2 == 0 && (n <= 288 || (C != 8 && !amd())) {
         paired::<2, C>(w, inputs, y, stride);
     } else {
         paired::<1, C>(w, inputs, y, stride);
@@ -246,10 +265,10 @@ fn dispatch_boundaries() {
         scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
         values: core::array::from_fn(|j| (i * 79 + j * 53) as i8),
     };
-    let w: std::vec::Vec<_> = (0..289 * 96).map(block).collect();
+    let w: std::vec::Vec<_> = (0..290 * 96).map(block).collect();
     let x: [Block; 768] = core::array::from_fn(|i| block(i + 5));
     for columns in 2..=8 {
-        for n in [95, 96, 97, 288, 289] {
+        for n in [23, 24, 25, 48, 95, 96, 97, 288, 289, 290] {
             let mut out = [f32::NAN; 8 * 292];
             unsafe {
                 qrox_nano_wide(
@@ -267,7 +286,7 @@ fn dispatch_boundaries() {
                 .chunks_exact(292)
                 .zip(x.chunks_exact(96))
             {
-                let mut expected = [0.; 289];
+                let mut expected = [0.; 290];
                 assert!(matvec(&w[..n * 96], input, &mut expected[..n]));
                 assert!(col[0].is_nan() && col[n + 1..].iter().all(|v| v.is_nan()));
                 assert!(col[1..=n]
