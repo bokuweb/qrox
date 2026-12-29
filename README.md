@@ -130,6 +130,7 @@ Rust の単独・6列の greedy 生成では、全語彙を採点後、16行ず�
 同時に [`QROX_DRAFT_EARLY=1`](profiles/m1-qwen4/dflash.md#早期休止) を指定すると、検証1〜2回でも直近の確定数が平均2個以下かつ累積の超過時間が通常生成1ステップ分以上なら24〜96ステップ休止する。既定は無効。
 単独生成のDFlash2では [`QROX_DRAFT_MARGIN=1`](profiles/m1-qwen4/dflash.md#検証前の候補選別) で先頭2候補のスコア差を見て本体の検証前に休止できる。実験用で既定は無効。
 同じ単独生成で [`QROX_DRAFT_TRIM=1`](profiles/m1-qwen4/dflash.md#候補の後半のexpert計算を省く) を指定すると、確信度の低い候補以降のExpert計算を一部省ける。既定は無効。 `QROX_LIVE_COLUMNS=1` を併用すると[共有Expertも残った位置だけ計算](profiles/m1-qwen4/rust-shared-tail.md#検証と生成末尾の共有expert)する。EPYC 9V45 の合成 FFN 1層で2位置を残す場合、従来の削減処理と比べ IQ4_XS で1.24倍、Q6_K で1.12倍。
+`QROX_DRAFT_TRIM=1 QROX_LIVE_GDN=1` で[GDNの検証幅を絞る](profiles/m1-qwen4/dflash.md#gdnの検証幅を絞る)。単独生成で検証が2〜5位置に縮んだときだけ有効。既定は無効。
 [`QROX_DRAFT_PAUSE=1`](profiles/m1-qwen4/dflash.md#先読みを再開する間隔の調整) で候補選別を有効にし、見送りや不採用が続くと補助モデルの再試行を遅らせる。既定は無効。
 単独の [DFlash2 と転記の併用](profiles/m1-qwen4/dflash.md#転記候補との連結) は `QROX_DRAFT_ADAPTIVE=1 QROX_DRAFT_BRIDGE=1` で試せる。書式から直接候補を作れる場合は補助モデルなしの経路とも比較する。
 

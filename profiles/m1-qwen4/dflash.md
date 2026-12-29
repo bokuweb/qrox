@@ -652,3 +652,27 @@ QROX_MMAP_Q8=1 QROX_THREADS=4,4,4,4 QROX_DRAFT_TRIM=1 QROX_DRAFT_HEAD2=0,1,1,0 \
   QROX_DFLASH=build/dflash/model.safetensors QROX_DRAFT_TRACE=1 QROX_PREDICT=13 \
   target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/story.ids
 ```
+
+## GDNの検証幅を絞る
+
+`QROX_DRAFT_TRIM=1 QROX_LIVE_GDN=1` を指定すると、単独生成の DFlash2 検証で先頭2〜5位置だけが必要なとき、GDN の QKVZ と出力射影もその位置だけ計算する。6位置をすべて検証するときと、独立した6件を並列生成するときは従来通り。元の行列が解放済みなら、その行列については従来の6位置計算に戻す。短縮時は射影結果の再利用を抑止する。重みの追加はなく、QKVZ の一時配列は最大240 KiB。
+
+4スレッドで同じ入力を使い、従来の6位置計算と短縮版の実行順を交互に入れ替えた。最初の5回を除く21回の中央値を µs で示す。計測範囲は GDN 1層の `mapped6` のみで、状態の保存と確定を除く。M1 Pro は UD-Q4_K_M 第0層の実重みと合成入力、[Xeon 6975P-C](https://github.com/bokuweb/qrox/actions/runs/52435087575) は重みも入力も合成。
+
+| CPU | 状態保存 | 2位置 | 3位置 | 4位置 | 5位置 |
+|---|---|---:|---:|---:|---:|
+| M1 Pro | コピー | 1927→1221 | 1797→1262 | 2045→1654 | 1760→1627 |
+| M1 Pro | 直接参照 | 1743→1095 | 1775→1195 | 2351→1797 | 2343→2385 |
+| Xeon | コピー | 2910→1566 | 2863→1937 | 2906→2323 | 2975→2734 |
+| Xeon | 直接参照 | 2862→1470 | 2779→1858 | 2779→2186 | 2872→2626 |
+
+確定位置数を1から検証幅まで順に変え、全26回で有効位置の出力、確定後の再帰状態、畳み込み履歴が有限かつビット単位で一致することを確認した。M1 Pro の5位置で遅くなる場合があり、既定は無効。生成全体の tok/s、6件の完了時間、抽出精度は未測定。
+
+```sh
+# 実重みを使う場合は QROX_FIRST_SHARD に先頭 GGUF のパスを指定
+QROX_FIRST_SHARD="${QROX_FIRST_SHARD:?}" cargo test --locked --release --bin qrox profile_live_gdn -- --ignored --nocapture
+# 合成重み
+env -u QROX_FIRST_SHARD RUSTFLAGS="-C target-cpu=native" cargo test --locked --release --bin qrox profile_live_gdn -- --ignored --nocapture
+```
+
+[同型 Xeon での再測定](https://github.com/bokuweb/qrox/actions/runs/52435459763) でも、2位置で1.89〜1.91倍、3位置で1.50〜1.56倍、4位置で1.20〜1.32倍、5位置で1.09〜1.11倍となった。
