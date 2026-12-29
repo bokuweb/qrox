@@ -75,7 +75,7 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
         return;
     }
     unsafe {
-        dot_many::<1, false, false>(w, [x.as_ptr()], [out.as_mut_ptr()]);
+        dot_many::<1, false, false, 1>(w, [x.as_ptr()], [out.as_mut_ptr()]);
     }
 }
 
@@ -87,7 +87,7 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
     target_feature = "avx512bw"
 ))]
 #[inline(always)]
-unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool>(
+unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool, const T: usize>(
     w: &[u8],
     x: [*const super::Block; N],
     out: [*mut f32; N],
@@ -103,60 +103,66 @@ unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool>(
             bias,
             _mm512_broadcast_i32x4(_mm_loadu_si128(LUT.as_ptr().cast())),
         );
-        let mut sum = [_mm512_setzero_ps(); N];
-        for (k, group) in w.chunks_exact(272).enumerate() {
-            let mut lo = [zero; N];
-            let mut hi = [zero; N];
-            for j in 0..4 {
-                let q = _mm512_loadu_si512(group.as_ptr().add(j * 64).cast());
-                let decode = |v| {
-                    if LOCAL {
-                        _mm512_shuffle_epi8(lut, _mm512_and_si512(v, _mm512_set1_epi8(15)))
-                    } else {
-                        _mm512_permutexvar_epi8(v, lut)
+        let mut sums = [[_mm512_setzero_ps(); N]; T];
+        let blocks = w.len() / (272 * T);
+        for k in 0..blocks {
+            for (tile, sum) in sums.iter_mut().enumerate() {
+                let group = w.as_ptr().add((tile * blocks + k) * 272);
+                let mut lo = [zero; N];
+                let mut hi = [zero; N];
+                for j in 0..4 {
+                    let q = _mm512_loadu_si512(group.add(j * 64).cast());
+                    let decode = |v| {
+                        if LOCAL {
+                            _mm512_shuffle_epi8(lut, _mm512_and_si512(v, _mm512_set1_epi8(15)))
+                        } else {
+                            _mm512_permutexvar_epi8(v, lut)
+                        }
+                    };
+                    let l = decode(q);
+                    let h = decode(_mm512_srli_epi16::<4>(q));
+                    for c in 0..N {
+                        let xp = (*x[c].add(k)).values.as_ptr();
+                        let u = _mm512_set1_epi32(xp.add(j * 4).cast::<i32>().read_unaligned());
+                        let v =
+                            _mm512_set1_epi32(xp.add(j * 4 + 16).cast::<i32>().read_unaligned());
+                        lo[c] = _mm512_dpbusd_epi32(lo[c], l, u);
+                        hi[c] = _mm512_dpbusd_epi32(hi[c], h, v);
                     }
-                };
-                let l = decode(q);
-                let h = decode(_mm512_srli_epi16::<4>(q));
-                for c in 0..N {
-                    let xp = (*x[c].add(k)).values.as_ptr();
-                    let u = _mm512_set1_epi32(xp.add(j * 4).cast::<i32>().read_unaligned());
-                    let v = _mm512_set1_epi32(xp.add(j * 4 + 16).cast::<i32>().read_unaligned());
-                    lo[c] = _mm512_dpbusd_epi32(lo[c], l, u);
-                    hi[c] = _mm512_dpbusd_epi32(hi[c], h, v);
+                }
+                let e = _mm512_cvtepu8_epi32(_mm_loadu_si128(group.add(256).cast()));
+                let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
+                let tiny = _mm512_sllv_epi32(_mm512_set1_epi32(0x00200000), e);
+                let bits = _mm512_mask_mov_epi32(
+                    normal,
+                    _mm512_cmplt_epi32_mask(e, _mm512_set1_epi32(2)),
+                    tiny,
+                );
+                for col in 0..N {
+                    let Meta { corr, scale } = if READY {
+                        x[col].add(blocks).cast::<Meta>().add(k).read_unaligned()
+                    } else {
+                        let a = &*x[col].add(k);
+                        let corr = correction(a);
+                        Meta {
+                            corr,
+                            scale: a.factor(),
+                        }
+                    };
+                    let dots = _mm512_sub_epi32(
+                        _mm512_add_epi32(lo[col], hi[col]),
+                        _mm512_set1_epi32(corr),
+                    );
+                    let scale = _mm512_mul_ps(_mm512_castsi512_ps(bits), _mm512_set1_ps(scale));
+                    sum[col] =
+                        _mm512_add_ps(sum[col], _mm512_mul_ps(scale, _mm512_cvtepi32_ps(dots)));
                 }
             }
-            let e = _mm512_cvtepu8_epi32(_mm_loadu_si128(group.as_ptr().add(256).cast()));
-            let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
-            let tiny = _mm512_sllv_epi32(_mm512_set1_epi32(0x00200000), e);
-            let bits = _mm512_mask_mov_epi32(
-                normal,
-                _mm512_cmplt_epi32_mask(e, _mm512_set1_epi32(2)),
-                tiny,
-            );
-            for col in 0..N {
-                let Meta { corr, scale } = if READY {
-                    x[col]
-                        .add(w.len() / 272)
-                        .cast::<Meta>()
-                        .add(k)
-                        .read_unaligned()
-                } else {
-                    let a = &*x[col].add(k);
-                    let corr = correction(a);
-                    Meta {
-                        corr,
-                        scale: a.factor(),
-                    }
-                };
-                let dots =
-                    _mm512_sub_epi32(_mm512_add_epi32(lo[col], hi[col]), _mm512_set1_epi32(corr));
-                let scale = _mm512_mul_ps(_mm512_castsi512_ps(bits), _mm512_set1_ps(scale));
-                sum[col] = _mm512_add_ps(sum[col], _mm512_mul_ps(scale, _mm512_cvtepi32_ps(dots)));
-            }
         }
-        for c in 0..N {
-            _mm512_storeu_ps(out[c], sum[c]);
+        for (tile, sum) in sums.iter().enumerate() {
+            for c in 0..N {
+                _mm512_storeu_ps(out[c].add(16 * tile), sum[c]);
+            }
         }
     }
 }
@@ -435,7 +441,7 @@ unsafe fn dispatch<const READY: bool>(
                 .chunks_exact(272 * k)
                 .enumerate()
             {
-                dot_many::<N, READY, false>(tile, x, y.map(|p| p.add(16 * i)));
+                dot_many::<N, READY, false, 1>(tile, x, y.map(|p| p.add(16 * i)));
             }
         }
         match cols {
@@ -560,10 +566,13 @@ fn profile_lookup() {
     use super::Block;
     use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
     #[inline(never)]
-    fn run<const LOCAL: bool>(w: &[u8], x: &[Block], out: &mut [f32]) {
-        for (tile, y) in w.chunks_exact(272 * x.len()).zip(out.chunks_exact_mut(16)) {
+    fn run<const LOCAL: bool, const T: usize>(w: &[u8], x: &[Block], out: &mut [f32]) {
+        for (tile, y) in w
+            .chunks_exact(272 * T * x.len())
+            .zip(out.chunks_exact_mut(16 * T))
+        {
             unsafe {
-                dot_many::<1, false, LOCAL>(tile, [x.as_ptr()], [y.as_mut_ptr()]);
+                dot_many::<1, false, LOCAL, T>(tile, [x.as_ptr()], [y.as_mut_ptr()]);
             }
         }
     }
@@ -589,15 +598,16 @@ fn profile_lookup() {
                     };
                 }
             }
-            let mut out = [vec![f32::NAN; n], vec![f32::NAN; n]];
-            let mut times = [Vec::new(), Vec::new()];
+            let mut out = core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; n]);
+            let mut times = core::array::from_fn::<_, 4, _>(|_| Vec::new());
             for r in 0..36 {
-                for mode in [r % 2, 1 - r % 2] {
+                for mode in (0..4).map(|i| (r + i) % 4) {
                     let start = Instant::now();
-                    if mode == 0 {
-                        run::<false>(black_box(a), &x, &mut out[mode]);
-                    } else {
-                        run::<true>(black_box(a), &x, &mut out[mode]);
+                    match mode {
+                        0 => run::<false, 1>(black_box(a), &x, &mut out[mode]),
+                        1 => run::<true, 1>(black_box(a), &x, &mut out[mode]),
+                        2 => run::<false, 2>(black_box(a), &x, &mut out[mode]),
+                        _ => run::<false, 4>(black_box(a), &x, &mut out[mode]),
                     }
                     black_box(&out[mode]);
                     if r >= 4 {
@@ -605,17 +615,19 @@ fn profile_lookup() {
                     }
                 }
             }
-            assert!(out[0]
-                .iter()
-                .zip(&out[1])
-                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
-            let [old, new] = times.map(|mut t| {
+            for candidate in &out[1..] {
+                assert!(out[0]
+                    .iter()
+                    .zip(candidate)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+            let [old, new, pair, quad] = times.map(|mut t| {
                 t.sort_unstable();
                 (t[15] + t[16]) as f64 / (2 * n) as f64
             });
             println!(
-                "lookup K={k} experts={experts} ns/row old={old:.2} shuffle={new:.2} ratio={:.3}",
-                old / new
+                "lookup K={k} experts={experts} ns/row old={old:.2} shuffle={new:.2} pair={pair:.2} quad={quad:.2} ratios={:.3}/{:.3}/{:.3}",
+                old / new, old/pair, old/quad
             );
         }
     }
