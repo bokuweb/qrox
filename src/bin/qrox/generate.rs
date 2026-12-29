@@ -614,6 +614,16 @@ pub fn run(
         .collect::<io::Result<Vec<_>>>()?;
     let six_balances = flags("QROX_SIX_BALANCE", "0")?;
     let six_queues = flags("QROX_SIX_QUEUE", "0")?;
+    let lpt_modes = std::env::var("QROX_EXPERT_LPT")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|s| match s {
+            "0" => Ok(0usize),
+            "1" => Ok(1),
+            "local" => Ok(2),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let queues = flags("QROX_EXPERT_QUEUE", "0")?;
     let spreads = flags("QROX_EXPERT_SPREAD", "0")?;
     let hot_rows = std::env::var("QROX_HOT_ROWS")
@@ -906,9 +916,10 @@ pub fn run(
         };
         let six_balance =
             six_pipe == SixPipe::Off && (finish != 0 || six_balances[round % six_balances.len()]);
+        let lpt = lpt_modes[round % lpt_modes.len()];
         let queue = queues[round % queues.len()];
         let spread_groups = spreads[round % spreads.len()];
-        println!("expert_spread={spread_groups} expert_queue={queue} six_queue={six_queue} six_balance={six_balance} finish_divisor={finish} six_pipe={six_pipe:?}");
+        println!("expert_spread={spread_groups} expert_queue={queue} expert_lpt={lpt} six_queue={six_queue} six_balance={six_balance} finish_divisor={finish} six_pipe={six_pipe:?}");
         let chunk_groups = chunks[round % chunks.len()];
         println!("wide_q45={wide_q45} expert_chunks={chunk_groups}");
         let pair = router_pairs[round % router_pairs.len()];
@@ -1111,6 +1122,7 @@ pub fn run(
             crate::moe::SIX_BALANCE.set(six_balance);
             crate::moe::SIX_FINISH.set(finish);
             crate::moe::SIX_QUEUE.set(six_queue);
+            crate::moe::EXPERT_LPT.set(lpt);
             crate::moe::EXPERT_QUEUE.set(queue);
             crate::moe::EXPERT8.set(eight);
             crate::moe::IQ4_8.set(iq8);

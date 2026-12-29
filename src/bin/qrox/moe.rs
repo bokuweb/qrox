@@ -472,6 +472,7 @@ thread_local! {
     pub(super) static SIX_FINISH: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static SIX_BALANCE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static EXPERT_LPT: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static EXPERT_QUEUE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static EXPERT8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1205,6 +1206,25 @@ fn dispatch_groups(
                 let Some(slot) = slots.get(i) else { break };
                 let job = slot.lock().unwrap().take().unwrap();
                 apply_job(job, slots.len() - i <= tail);
+            });
+    } else if inputs.len() > 6 && EXPERT_LPT.get() != 0 {
+        let local = EXPERT_LPT.get() == 2;
+        let n = groups.len().min(rayon::current_num_threads());
+        let mut bins: Vec<_> = (0..n).map(|_| (0usize, Vec::new())).collect();
+        // Largest groups first. Charge a fixed weight-read cost per eight rows.
+        for job in groups {
+            let (load, bin) = bins.iter_mut().min_by_key(|(load, _)| *load).unwrap();
+            let rows = job.0.len();
+            *load += rows + 3 * rows.div_ceil(8);
+            bin.push(job);
+        }
+        bins.into_par_iter()
+            .with_max_len(1)
+            .for_each(|(_, mut bin)| {
+                if local {
+                    bin.sort_unstable_by_key(|(g, _)| g[0].0);
+                }
+                bin.into_iter().for_each(apply);
             });
     } else if (inputs.len() > 6 && EXPERT_QUEUE.get()) || (inputs.len() == 6 && SIX_QUEUE.get()) {
         // Pull the largest remaining job as soon as a worker is ready.
@@ -2772,7 +2792,7 @@ fn queued_splits_keep_rows_in_slot_order() {
         .map(|i| (0, i * 8))
         .chain((0..7).map(|i| (1, i * 8 + 1)))
         .collect();
-    let run = |queue| {
+    let run = |queue, lpt| {
         pool.broadcast(|_| {
             SHARE_Q45.set(true);
             EXPERT8.set(true);
@@ -2780,6 +2800,7 @@ fn queued_splits_keep_rows_in_slot_order() {
             Q45_LANES16.set(true);
             BALANCE_EXPERTS.set(queue);
             EXPERT_QUEUE.set(queue);
+            EXPERT_LPT.set(lpt);
         });
         let mut out = vec![[f32::NAN; 2048]; jobs.len()];
         pool.install(|| {
@@ -2801,7 +2822,10 @@ fn queued_splits_keep_rows_in_slot_order() {
             })
             .collect::<Vec<_>>()
     };
-    assert!(run(false) == run(true));
+    let expected = run(false, 0);
+    for lpt in 0..=2 {
+        assert!(expected == run(true, lpt));
+    }
 }
 
 #[cfg(all(test, feature = "runtime"))]
@@ -3521,6 +3545,7 @@ fn measure_ledger(iq8: bool) {
         let idx = Index::scan(&mut r).unwrap();
         (r, idx)
     });
+    let lpt = !iq8 && std::env::var("QROX_PROFILE_LPT").as_deref() == Ok("1");
     let hot = !iq8 && std::env::var_os("QROX_PROFILE_HOT").is_some();
     let pack = iq8 && std::env::var("QROX_PROFILE_PACK").as_deref() == Ok("1");
     let dual = iq8 && std::env::var("QROX_PROFILE_DUAL32").as_deref() == Ok("1");
@@ -3528,14 +3553,16 @@ fn measure_ledger(iq8: bool) {
     let tails = dual || q6dual || iq8 && std::env::var("QROX_PROFILE_TAIL16").as_deref() == Ok("1");
     let lanes = tails || iq8 && std::env::var("QROX_PROFILE_IQ16").as_deref() == Ok("1");
     assert!(!lanes || q6::HAS_LANES16);
-    assert!(iq8 || real.is_some());
+    assert!(iq8 || lpt || real.is_some());
     let mut real = real;
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(if hot && std::env::var_os("QROX_PROFILE_EIGHT").is_some() {
-            8
-        } else {
-            4
-        })
+        .num_threads(
+            if (hot || lpt) && std::env::var_os("QROX_PROFILE_EIGHT").is_some() {
+                8
+            } else {
+                4
+            },
+        )
         .stack_size(8 << 20)
         .build()
         .unwrap();
@@ -3547,7 +3574,7 @@ fn measure_ledger(iq8: bool) {
         let mut layer = if let Some((r, idx)) = real.as_mut() {
             Layer::load(r, idx, id as u32).unwrap()
         } else {
-            let (kind, size) = if tails {
+            let (kind, size) = if tails || lpt {
                 match id {
                     3 => (12, 144),
                     7 => (13, 176),
@@ -3557,7 +3584,7 @@ fn measure_ledger(iq8: bool) {
             } else {
                 (23, 136)
             };
-            if dual && id == 12 {
+            if (dual && id == 12) || (lpt && id == 0) {
                 synthetic_with_down(12, 144, (12, 144))
             } else {
                 synthetic_ffn(kind, size)
@@ -3588,7 +3615,9 @@ fn measure_ledger(iq8: bool) {
                     SHARE_Q45.set(true);
                     SHARE_IQ4.set(true);
                     EXPERT8.set(true);
-                    BALANCE_EXPERTS.set(if hot {
+                    BALANCE_EXPERTS.set(if lpt {
+                        false
+                    } else if hot {
                         mode == 1
                     } else {
                         !lanes && !pack && mode & 1 != 0
@@ -3608,7 +3637,12 @@ fn measure_ledger(iq8: bool) {
                     }
                     Q45_LANES16.set(lanes);
                     LANES16.set(lanes);
-                    EXPERT_QUEUE.set(hot || iq8 || mode & 2 != 0);
+                    EXPERT_QUEUE.set(if lpt {
+                        mode == 1
+                    } else {
+                        hot || iq8 || mode & 2 != 0
+                    });
+                    EXPERT_LPT.set(if lpt { [0, 0, 1, 2][mode] } else { 0 });
                     IQ4_8.set(tails || iq8 && mode & 2 != 0);
                     IQ4_PLANES.set(iq8 && qrox::iq4::HAS_PLANES);
                     IQ4_FOLD.set(iq8 && qrox::iq4::HAS_PLANES);
@@ -3637,7 +3671,9 @@ fn measure_ledger(iq8: bool) {
             t.sort_unstable();
             (t[3] + t[4]) / 2
         });
-        let modes = if dual || q6dual {
+        let modes = if lpt {
+            "spread_queue_lpt_local"
+        } else if dual || q6dual {
             "p16_p32_tail16_tail32"
         } else if hot {
             "queue_balance_hot96_hot32"
