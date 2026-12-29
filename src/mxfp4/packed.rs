@@ -79,20 +79,46 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
     }
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512vl",
-    target_feature = "avx512vnni",
-    target_feature = "avx512vbmi",
-    target_feature = "avx512bw"
-))]
-#[cfg(test)]
-pub(super) unsafe fn stream(w: *const u8, x: *const super::Block, y: *mut f32, n: usize, k: usize) {
-    let size = n * k * 17;
-    let limit = (w as usize) + size.saturating_sub(8192 + 255);
-    for i in 0..n / 16 {
-        let tile = core::slice::from_raw_parts(w.add(i * 272 * k), 272 * k);
-        dot_many::<1, false, false, 8192>(tile, [x], [y.add(i * 16)], limit);
+/// Single-column projection for contiguous expert ranges, with bounded prefetch.
+///
+/// # Safety
+/// Same buffer lengths, alignment and exclusivity as qrox_nano_packed_mv.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_stream(
+    w: *const u8,
+    x: *const super::Block,
+    y: *mut f32,
+    n: usize,
+    k: usize,
+) -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512bw"
+    ))]
+    {
+        if !matches!((k, n), (24, 1..=4096) | (128, 1..=768)) || n % 16 != 0 {
+            return false;
+        }
+        let size = n * k * 17;
+        let limit = (w as usize) + size.saturating_sub(8192 + 255);
+        for i in 0..n / 16 {
+            let tile = core::slice::from_raw_parts(w.add(i * 272 * k), 272 * k);
+            dot_many::<1, false, false, 8192>(tile, [x], [y.add(i * 16)], limit);
+        }
+        true
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512bw"
+    )))]
+    {
+        qrox_nano_packed_mv(w, x, y, n, k)
     }
 }
 
@@ -333,24 +359,17 @@ fn packed_ffi_matches_raw_rows() {
                 k
             ));
         }
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512vl",
-            target_feature = "avx512vnni",
-            target_feature = "avx512vbmi",
-            target_feature = "avx512bw"
-        ))]
         {
             let mut streamed = [f32::NAN; 34];
             for rows in [16, 32] {
                 unsafe {
-                    stream(
+                    assert!(qrox_nano_stream(
                         buf.as_ptr(),
                         x.as_ptr(),
                         streamed[1..].as_mut_ptr(),
                         rows,
                         k,
-                    );
+                    ));
                 }
                 assert!(streamed[0].is_nan() && streamed[rows + 1].is_nan());
                 for (a, b) in result[..rows].iter().zip(&streamed[1..]) {

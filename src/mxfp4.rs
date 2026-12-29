@@ -1098,7 +1098,9 @@ fn profile_routed() {
                                                         step,
                                                     ));
                                                 } else if mode >= 6 && step == 1 {
-                                                    packed::stream(p, xs[c], ys[c], n, k);
+                                                    assert!(packed::qrox_nano_stream(
+                                                        p, xs[c], ys[c], n, k
+                                                    ));
                                                 } else if step == 1 {
                                                     packed::qrox_nano_packed_mv(
                                                         p, xs[c], ys[c], n, k,
