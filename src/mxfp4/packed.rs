@@ -105,17 +105,41 @@ fn prefetch_span() {
     assert_eq!(prefetch_limit(w.as_ptr(), w.len()), start + 1);
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512bw"
+))]
+#[inline(never)]
+unsafe fn local_up(w: *const u8, x: *const super::Block, y: *mut f32, n: usize) {
+    const K: usize = 24;
+    // Private 1008-byte row: 24 Q8 blocks followed by 24 unaligned Meta entries.
+    // Reuse the input correction and scale across every 16-row tile.
+    let mut row = core::mem::MaybeUninit::<[u8; K * 42]>::uninit();
+    let a = row.as_mut_ptr().cast::<super::Block>();
+    core::ptr::copy_nonoverlapping(x, a, K);
+    qrox_nano_prepare(a, K);
+    let limit = prefetch_limit(w, n * K * 17);
+    for i in 0..n / 16 {
+        let tile = core::slice::from_raw_parts(w.add(i * 272 * K), 272 * K);
+        dot_many::<1, true, false, 8192>(tile, [a], [y.add(i * 16)], limit);
+    }
+}
+
 /// Single-column projection for contiguous expert ranges, with bounded prefetch.
 ///
 /// # Safety
 /// Same buffer lengths, alignment and exclusivity as qrox_nano_packed_mv.
 #[no_mangle]
-pub unsafe extern "C" fn qrox_nano_stream(
+pub unsafe extern "C" fn qrox_nano_stream_span(
     w: *const u8,
     x: *const super::Block,
     y: *mut f32,
     n: usize,
     k: usize,
+    width: usize,
 ) -> bool {
     #[cfg(all(
         target_arch = "x86_64",
@@ -127,6 +151,10 @@ pub unsafe extern "C" fn qrox_nano_stream(
     {
         if !matches!((k, n), (24, 1..=4096) | (128, 1..=768)) || n % 16 != 0 {
             return false;
+        }
+        if width == 1 && k == 24 && n >= 1024 {
+            local_up(w, x, y, n);
+            return true;
         }
         let size = n * k * 17;
         let limit = prefetch_limit(w, size);
@@ -144,6 +172,7 @@ pub unsafe extern "C" fn qrox_nano_stream(
         target_feature = "avx512bw"
     )))]
     {
+        let _ = width;
         qrox_nano_packed_mv(w, x, y, n, k)
     }
 }
@@ -390,12 +419,13 @@ fn packed_ffi_matches_raw_rows() {
             let mut streamed = [f32::NAN; 34];
             for rows in [16, 32] {
                 unsafe {
-                    assert!(qrox_nano_stream(
+                    assert!(qrox_nano_stream_span(
                         buf.as_ptr(),
                         x.as_ptr(),
                         streamed[1..].as_mut_ptr(),
                         rows,
                         k,
+                        1,
                     ));
                 }
                 assert!(streamed[0].is_nan() && streamed[rows + 1].is_nan());
@@ -730,6 +760,60 @@ fn profile_lookup() {
                 "lookup K={k} experts={experts} ns/row old={old:.2} shuffle={new:.2} p1={p1:.2} p2={p2:.2} p4={p4:.2} p8={p8:.2} ratios={:.3}/{:.3}/{:.3}/{:.3}",
                 old / p1, old/p2, old/p4, old/p8
             );
+        }
+    }
+}
+
+#[test]
+fn stream_up_spans() {
+    extern crate std;
+    use std::vec;
+    const K: usize = 24;
+    let x = core::array::from_fn::<_, K, _>(|i| super::Block {
+        scale: (0x2100 + (71 * i) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 47 + j * 19) as i8),
+    });
+    // Offset the packed data to exercise unaligned weights and the last
+    // prefetchable group for both partial and full expert ranges.
+    let mut storage = vec![0u8; 4096 * K * 17 + 1];
+    let weights = &mut storage[1..];
+    for (i, group) in weights.chunks_exact_mut(272).enumerate() {
+        for (j, v) in group.iter_mut().enumerate() {
+            *v = if j < 256 {
+                (i * 31 + j * 113) as u8
+            } else {
+                101 + ((i + j) % 37) as u8
+            };
+        }
+    }
+    let mut expected = vec![f32::NAN; 4096];
+    unsafe {
+        assert!(qrox_nano_packed_mv(
+            weights.as_ptr(),
+            x.as_ptr(),
+            expected.as_mut_ptr(),
+            4096,
+            K
+        ));
+    }
+    for width in [1, 8] {
+        for n in [16, 1008, 1024, 1040, 1280, 4096] {
+            let mut y = vec![f32::NAN; n + 2];
+            unsafe {
+                assert!(qrox_nano_stream_span(
+                    weights.as_ptr(),
+                    x.as_ptr(),
+                    y.as_mut_ptr().add(1),
+                    n,
+                    K,
+                    width
+                ));
+            }
+            assert!(y[0].is_nan() && y[n + 1].is_nan());
+            for (a, b) in expected[..n].iter().zip(&y[1..]) {
+                assert!(b.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
         }
     }
 }

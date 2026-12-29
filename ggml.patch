@@ -1567,7 +1567,7 @@ index 6624398..262e983 100644
 +extern "C" bool qrox_nano_pack_available();
 +extern "C" bool qrox_nano_pack(const void *, void *, size_t, size_t);
 +extern "C" bool qrox_nano_packed_mv(const void *, const void *, float *, size_t, size_t);
-+extern "C" bool qrox_nano_stream(const void *, const void *, float *, size_t, size_t);
++extern "C" bool qrox_nano_stream_span(const void *, const void *, float *, size_t, size_t, size_t);
 +extern "C" bool qrox_nano_packed_batch(const void *, const void * const *, float * const *, size_t, size_t, size_t);
 +extern "C" bool qrox_nano_prepared(const void *, const void * const *, float * const *, size_t, size_t, size_t);
 +extern "C" bool qrox_nano_prepare(void *, size_t);
@@ -1788,8 +1788,8 @@ index 6624398..262e983 100644
  
 +                if (nano && jobs >= 0) {
 +                    auto * out = (float *) ((char *) dst->data + i1 * nb1 + i2 * nb2) + src0_cur_start;
-+                    GGML_ASSERT(qrox_nano_stream(src0_cur + src0_cur_start * nb01, src1_col, out,
-+                                                 src0_cur_end - src0_cur_start, ne00/32));
++                    GGML_ASSERT(qrox_nano_stream_span(src0_cur + src0_cur_start * nb01, src1_col, out,
++                                                 src0_cur_end - src0_cur_start, ne00/32, ne12));
 +                    continue;
 +                }
                  gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(

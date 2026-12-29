@@ -1225,8 +1225,13 @@ fn profile_routed() {
                                                         step,
                                                     ));
                                                 } else if mode >= 6 && step == 1 {
-                                                    assert!(packed::qrox_nano_stream(
-                                                        p, xs[c], ys[c], n, k
+                                                    assert!(packed::qrox_nano_stream_span(
+                                                        p,
+                                                        xs[c],
+                                                        ys[c],
+                                                        n,
+                                                        k,
+                                                        if pairs + shared == 0 { 1 } else { 8 }
                                                     ));
                                                 } else if step == 1 {
                                                     packed::qrox_nano_packed_mv(
