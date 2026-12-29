@@ -75,7 +75,7 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
         return;
     }
     unsafe {
-        dot_many::<1, false, false, 1>(w, [x.as_ptr()], [out.as_mut_ptr()]);
+        dot_many::<1, false, false, 1, false>(w, [x.as_ptr()], [out.as_mut_ptr()]);
     }
 }
 
@@ -87,7 +87,13 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
     target_feature = "avx512bw"
 ))]
 #[inline(always)]
-unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool, const T: usize>(
+unsafe fn dot_many<
+    const N: usize,
+    const READY: bool,
+    const LOCAL: bool,
+    const T: usize,
+    const INTERLEAVED: bool,
+>(
     w: &[u8],
     x: [*const super::Block; N],
     out: [*mut f32; N],
@@ -107,7 +113,12 @@ unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool, const T
         let blocks = w.len() / (272 * T);
         for k in 0..blocks {
             for (tile, sum) in sums.iter_mut().enumerate() {
-                let group = w.as_ptr().add((tile * blocks + k) * 272);
+                let group_index = if INTERLEAVED {
+                    k * T + tile
+                } else {
+                    tile * blocks + k
+                };
+                let group = w.as_ptr().add(group_index * 272);
                 let mut lo = [zero; N];
                 let mut hi = [zero; N];
                 for j in 0..4 {
@@ -441,7 +452,7 @@ unsafe fn dispatch<const READY: bool>(
                 .chunks_exact(272 * k)
                 .enumerate()
             {
-                dot_many::<N, READY, false, 1>(tile, x, y.map(|p| p.add(16 * i)));
+                dot_many::<N, READY, false, 1, false>(tile, x, y.map(|p| p.add(16 * i)));
             }
         }
         match cols {
@@ -566,13 +577,17 @@ fn profile_lookup() {
     use super::Block;
     use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
     #[inline(never)]
-    fn run<const LOCAL: bool, const T: usize>(w: &[u8], x: &[Block], out: &mut [f32]) {
+    fn run<const LOCAL: bool, const T: usize, const INTERLEAVED: bool>(
+        w: &[u8],
+        x: &[Block],
+        out: &mut [f32],
+    ) {
         for (tile, y) in w
             .chunks_exact(272 * T * x.len())
             .zip(out.chunks_exact_mut(16 * T))
         {
             unsafe {
-                dot_many::<1, false, LOCAL, T>(tile, [x.as_ptr()], [y.as_mut_ptr()]);
+                dot_many::<1, false, LOCAL, T, INTERLEAVED>(tile, [x.as_ptr()], [y.as_mut_ptr()]);
             }
         }
     }
@@ -598,19 +613,33 @@ fn profile_lookup() {
                     };
                 }
             }
-            let mut out = core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; n]);
-            let mut times = core::array::from_fn::<_, 4, _>(|_| Vec::new());
-            for r in 0..36 {
-                for mode in (0..4).map(|i| (r + i) % 4) {
+            // Reorder outside the timed region, matching the source alignment.
+            let mut interleaved = vec![0u8; size + 63];
+            let offset = interleaved.as_ptr().align_offset(64);
+            let interleaved = &mut interleaved[offset..offset + size];
+            for (src, dst) in a
+                .chunks_exact(k * 272 * 4)
+                .zip(interleaved.chunks_exact_mut(k * 272 * 4))
+            {
+                for (i, group) in dst.chunks_exact_mut(272).enumerate() {
+                    let start = (i % 4 * k + i / 4) * 272;
+                    group.copy_from_slice(&src[start..start + 272]);
+                }
+            }
+            let mut out = core::array::from_fn::<_, 5, _>(|_| vec![f32::NAN; n]);
+            let mut times = core::array::from_fn::<_, 5, _>(|_| Vec::new());
+            for r in 0..35 {
+                for mode in (0..5).map(|i| (r + i) % 5) {
                     let start = Instant::now();
                     match mode {
-                        0 => run::<false, 1>(black_box(a), &x, &mut out[mode]),
-                        1 => run::<true, 1>(black_box(a), &x, &mut out[mode]),
-                        2 => run::<false, 2>(black_box(a), &x, &mut out[mode]),
-                        _ => run::<false, 4>(black_box(a), &x, &mut out[mode]),
+                        0 => run::<false, 1, false>(black_box(a), &x, &mut out[mode]),
+                        1 => run::<true, 1, false>(black_box(a), &x, &mut out[mode]),
+                        2 => run::<false, 2, false>(black_box(a), &x, &mut out[mode]),
+                        4 => run::<false, 4, true>(black_box(interleaved), &x, &mut out[mode]),
+                        _ => run::<false, 4, false>(black_box(a), &x, &mut out[mode]),
                     }
                     black_box(&out[mode]);
-                    if r >= 4 {
+                    if r >= 5 {
                         times[mode].push(start.elapsed().as_nanos());
                     }
                 }
@@ -621,13 +650,13 @@ fn profile_lookup() {
                     .zip(candidate)
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
-            let [old, new, pair, quad] = times.map(|mut t| {
+            let [old, new, pair, quad, linear] = times.map(|mut t| {
                 t.sort_unstable();
-                (t[15] + t[16]) as f64 / (2 * n) as f64
+                (t[14] + t[15]) as f64 / (2 * n) as f64
             });
             println!(
-                "lookup K={k} experts={experts} ns/row old={old:.2} shuffle={new:.2} pair={pair:.2} quad={quad:.2} ratios={:.3}/{:.3}/{:.3}",
-                old / new, old/pair, old/quad
+                "lookup K={k} experts={experts} ns/row old={old:.2} shuffle={new:.2} pair={pair:.2} quad={quad:.2} linear={linear:.2} ratios={:.3}/{:.3}/{:.3}/{:.3}",
+                old / new, old/pair, old/quad, old/linear
             );
         }
     }
