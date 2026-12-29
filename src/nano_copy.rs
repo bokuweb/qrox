@@ -461,20 +461,22 @@ pub fn sequence(
     // Try the unmodified history first. For the split hypothesis require
     // two earlier records to agree on the piece covering the seam.
     for split in [false, true] {
-        if split && (prompt == 0 || prompt >= n) {
+        if split && (prompt == 0 || prompt > n || (prompt == n && out.len() <= 16)) {
             continue;
         }
         let end = n - usize::from(split);
-        for s in 6..=128.min(end / 3) {
+        let wide = out.len() > 16;
+        let max_stride = if wide { end / 2 } else { end / 3 };
+        for s in 6..=128.min(max_stride) {
             if split
                 && (prompt <= 2 * s
-                    || end - prompt >= 3 * s
+                    || end.saturating_sub(prompt) >= 3 * s
                     || read(prompt - 1 - s) != read(prompt - 1 - 2 * s))
             {
                 continue;
             }
             let at = |i: usize| {
-                if i == end {
+                if i == end && !(split && prompt == n) {
                     last
                 } else if !split || i + 1 < prompt {
                     read(i)
@@ -484,17 +486,38 @@ pub fn sequence(
                     read(i + 1)
                 }
             };
-            if (end - 5..=end)
-                .filter(|&i| at(i) == at(i - s) && at(i) == at(i - 2 * s))
-                .count()
-                < 5
-            {
-                continue;
-            }
-            if last != at(end - s)
-                && advance(ids, at(end - 3 * s), at(end - 2 * s), at(end - s)) != Some(last)
-            {
-                continue;
+            let early = wide && end <= 3 * s + 1 && {
+                // During record three, require two complete matching cycles
+                // except for one counter observed at all three positions.
+                let mut counter = false;
+                let matches = (end + 1 - s..=end).all(|i| {
+                    if at(i) == at(i - s) {
+                        return !counter || at(i) == at(i - 2 * s);
+                    }
+                    if counter || i < 2 * s {
+                        return false;
+                    }
+                    counter = advance(ids, at(i - 2 * s), at(i - s), at(i)).is_some();
+                    counter
+                });
+                matches && counter
+            };
+            if !early {
+                if end < 3 * s {
+                    continue;
+                }
+                if (end - 5..=end)
+                    .filter(|&i| at(i) == at(i - s) && at(i) == at(i - 2 * s))
+                    .count()
+                    < 5
+                {
+                    continue;
+                }
+                if last != at(end - s)
+                    && advance(ids, at(end - 3 * s), at(end - 2 * s), at(end - s)) != Some(last)
+                {
+                    continue;
+                }
             }
             let mut changed = false;
             let mut len = 0;
@@ -507,7 +530,7 @@ pub fn sequence(
             };
             for j in 0..limit {
                 let i = end + 1 + j - s;
-                if !split && i + 1 == prompt && prompt <= n {
+                if !early && !split && i + 1 == prompt && prompt <= n {
                     break;
                 }
                 // Beyond the first period, use only positions already
@@ -519,7 +542,13 @@ pub fn sequence(
                         out.get(pos - end - 1).copied().unwrap_or(-1)
                     }
                 };
-                let (x, y, z) = (prev(i - 2 * s), prev(i - s), prev(i));
+                let (y, z) = (prev(i - s), prev(i));
+                // The partial cycle above validated every available pair.
+                let x = if early && y == z {
+                    y
+                } else {
+                    prev(i.saturating_sub(2 * s))
+                };
                 let Some(slot) = out.get_mut(j) else { break };
                 *slot = if x == y && y == z {
                     z
@@ -618,4 +647,34 @@ fn sequence_crosses_records_only_after_matching_a_whole_period() {
     ];
     assert_eq!(sequence(&broken, 1, 0, &ids, &mut out), 1);
     assert_eq!(out[0], 91);
+}
+
+#[test]
+fn wide_sequence_requires_three_observed_counters_and_two_matching_cycles() {
+    let mut ids = [-1; DECIMALS];
+    ids[..5].copy_from_slice(&[60, 80, 11, 91, 92]);
+    let mut h = [1, 2, 3, 60, 5, 6, 1, 2, 3, 80, 5, 6, 1, 2, 3];
+    let mut out = [-1; 31];
+    assert_eq!(sequence(&h, 11, 15, &ids, &mut out), 17);
+    assert_eq!(&out[..12], &[5, 6, 1, 2, 3, 91, 5, 6, 1, 2, 3, 92]);
+    assert!(sequence(&h, 91, 15, &ids, &mut out) <= 16);
+    h[4] = 77;
+    assert!(sequence(&h, 11, 15, &ids, &mut out) <= 16);
+}
+
+#[test]
+fn wide_sequence_handles_array_opener_and_split_separator() {
+    let mut ids = [-1; DECIMALS];
+    ids[..5].copy_from_slice(&[60, 80, 11, 91, 92]);
+    // The opening bracket changes the first prefix. The final separator
+    // is split across the prompt and the first token of the completion.
+    let h = [99, 2, 3, 60, 5, 6, 1, 2, 3, 80, 5, 6, 1, 2, 3, 11, 7];
+    let mut out = [-1; 31];
+    assert_eq!(sequence(&h, 8, h.len(), &ids, &mut out), 16);
+    assert_eq!(&out[..12], &[6, 1, 2, 3, 91, 5, 6, 1, 2, 3, 92, 5]);
+    for n in 0..=h.len() {
+        for prompt in 0..=h.len() + 1 {
+            assert!(sequence(&h[..n], 8, prompt, &ids, &mut out) <= out.len());
+        }
+    }
 }
