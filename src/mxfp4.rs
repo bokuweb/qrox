@@ -48,8 +48,15 @@ fn simd(w: &[u8], a: &[i8; 32]) -> i32 {
         let vals = _mm256_shuffle_epi8(lut, _mm256_and_si256(idx, _mm256_set1_epi8(15)));
         let x = _mm256_loadu_si256(a.as_ptr().cast());
         // Keep -128 representable by taking the unsigned magnitude of x.
-        let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(x), _mm256_sign_epi8(vals, x));
-        let v = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+        let magnitude = _mm256_abs_epi8(x);
+        let signed = _mm256_sign_epi8(vals, x);
+        #[cfg(all(target_feature = "avx512vnni", target_feature = "avx512vl"))]
+        let v = _mm256_dpbusd_epi32(_mm256_setzero_si256(), magnitude, signed);
+        #[cfg(not(all(target_feature = "avx512vnni", target_feature = "avx512vl")))]
+        let v = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(magnitude, signed),
+            _mm256_set1_epi16(1),
+        );
         let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
         let t = _mm_hadd_epi32(s, s);
         _mm_cvtsi128_si32(_mm_hadd_epi32(t, t))
@@ -121,11 +128,36 @@ pub fn matvec(weights: &[u8], x: &[Block], out: &mut [f32]) {
 
 #[inline(always)]
 fn apply(weights: &[u8], x: &[Block], out: &mut [f32], stride: usize) {
-    let mut scales = [0.; 128];
+    if stride == 24 * 17 {
+        tile::<24>(weights, x, out)
+    } else {
+        tile::<128>(weights, x, out)
+    }
+}
+#[inline(always)]
+fn tile<const K: usize>(weights: &[u8], x: &[Block], out: &mut [f32]) {
+    let stride = K * 17;
+    let mut scales = [0.; K];
     for (s, a) in scales.iter_mut().zip(x) {
         *s = half(a.scale)
     }
-    for (row, y) in weights.chunks_exact(stride).zip(out) {
+    let mut tiles = weights.chunks_exact(4 * stride);
+    let mut dst = out.chunks_exact_mut(4);
+    for (tile, values) in tiles.by_ref().zip(dst.by_ref()) {
+        let mut sums = [0f32; 4];
+        for (k, a) in x.iter().take(K).enumerate() {
+            for (r, sum) in sums.iter_mut().enumerate() {
+                let offset = r * stride + k * 17;
+                *sum += product::<true>(&tile[offset..offset + 17], a, scales[k]);
+            }
+        }
+        values.copy_from_slice(&sums);
+    }
+    for (row, y) in tiles
+        .remainder()
+        .chunks_exact(stride)
+        .zip(dst.into_remainder())
+    {
         let mut sum = 0.;
         for ((b, a), s) in row
             .chunks_exact(68)
@@ -195,13 +227,101 @@ fn tiles_and_tail() {
             b.fill((i * 71) as u8);
             b[0] = 115 + (i % 13) as u8;
         }
-        for n in [1, 7, 16] {
+        for n in 1..=16 {
             let mut y = [-1.; 17];
             unsafe { qrox_rust_mxfp4(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), n, blocks) }
             for (r, v) in w.chunks_exact(17 * blocks).zip(&y[..n]) {
                 assert_eq!(*v, reference(r, &x[..blocks]));
             }
             assert_eq!(y[n], -1.);
+            let mut xs = [x; 4];
+            for (i, col) in xs.iter_mut().enumerate() {
+                col[0].values[0] = i8::MIN + i as i8;
+                col[blocks - 1].values[17] = 85 - i as i8;
+            }
+            let inputs = xs.each_ref().map(|v| v.as_ptr());
+            for columns in 2..=4 {
+                let mut out = [-1.; 65];
+                unsafe {
+                    qrox_mxfp4_batch(
+                        w.as_ptr(),
+                        inputs.as_ptr(),
+                        out.as_mut_ptr(),
+                        n,
+                        blocks,
+                        columns,
+                    )
+                }
+                let mut expected = [-1.; 65];
+                for c in 0..columns {
+                    unsafe {
+                        qrox_rust_mxfp4(
+                            w.as_ptr(),
+                            inputs[c],
+                            expected.as_mut_ptr().add(c * 16),
+                            n,
+                            blocks,
+                        )
+                    }
+                }
+                assert_eq!(out, expected);
+            }
         }
+    }
+}
+
+/// Process multiple tokens routed to the same expert. The weight block
+/// and its exponent are independent of the selected input column.
+#[inline(always)]
+unsafe fn batch<const N: usize, const K: usize>(
+    w: *const u8,
+    inputs: *const *const Block,
+    dst: *mut f32,
+    n: usize,
+) {
+    let xs: [&[Block; K]; N] = core::array::from_fn(|i| &*(*inputs.add(i)).cast::<[Block; K]>());
+    let mut dx = [[0f32; N]; K];
+    for (k, d) in dx.iter_mut().enumerate() {
+        for c in 0..N {
+            d[c] = half(xs[c][k].scale);
+        }
+    }
+    for r in 0..n {
+        let mut sums = [0f32; N];
+        for k in 0..K {
+            let b = &*w.add((r * K + k) * 17).cast::<[u8; 17]>();
+            for c in 0..N {
+                sums[c] += product::<true>(b, &xs[c][k], dx[k][c]);
+            }
+        }
+        for c in 0..N {
+            dst.add(c * 16 + r).write(sums[c]);
+        }
+    }
+}
+
+/// # Safety
+/// w holds n rows of blocks*17 bytes. inputs has columns valid pointers
+/// to blocks Q8_0 blocks each. dst is exclusive and holds columns*16 f32.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_mxfp4_batch(
+    w: *const u8,
+    inputs: *const *const Block,
+    dst: *mut f32,
+    n: usize,
+    blocks: usize,
+    columns: usize,
+) {
+    if !(1..=16).contains(&n) {
+        return;
+    }
+    match (columns, blocks) {
+        (2, 24) => batch::<2, 24>(w, inputs, dst, n),
+        (2, 128) => batch::<2, 128>(w, inputs, dst, n),
+        (3, 24) => batch::<3, 24>(w, inputs, dst, n),
+        (3, 128) => batch::<3, 128>(w, inputs, dst, n),
+        (4, 24) => batch::<4, 24>(w, inputs, dst, n),
+        (4, 128) => batch::<4, 128>(w, inputs, dst, n),
+        _ => {}
     }
 }
