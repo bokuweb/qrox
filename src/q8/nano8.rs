@@ -292,7 +292,10 @@ pub(super) unsafe fn project<const C: usize>(
 ) {
     let n = w.len() / 96;
     let inputs = &*x.cast::<[[Block; 96]; C]>();
-    if model.three_rows(C, n) {
+    if model == Cpu::Amd19 && C == 8 && matches!(n, 48 | 96 | 128 | 144 | 288 | 384) {
+        // These worker slices fit the extra 24 KiB of input corrections.
+        paired_impl::<4, C, 96, 4>(w, inputs, y, stride);
+    } else if model.three_rows(C, n) {
         paired::<3, C, 96>(w, inputs, y, stride);
     } else if model.four_rows(C, n) {
         paired::<4, C, 96>(w, inputs, y, stride);
@@ -724,6 +727,34 @@ fn profile_eight() {
             v[7]
         });
         println!("rows={n} ns/row split={old:.1} pair1={one:.1} pair2={two:.1} pair3={three:.1} pair4={four:.1}");
+    }
+}
+
+#[test]
+fn shared_offset_signed_extremes() {
+    extern crate std;
+    const N: usize = 48;
+    let block = |i: usize| Block {
+        scale: [0x3800u16, 0xb400, 0x0001, 0x8000, 0][i % 5].to_le_bytes(),
+        values: core::array::from_fn(|j| [-128, 127, -1, 0, 1, 63, -64][(i + j / 4) % 7]),
+    };
+    let w: std::vec::Vec<_> = (0..N * 96).map(block).collect();
+    let x: [[Block; 96]; 8] = core::array::from_fn(|c| core::array::from_fn(|k| block(c * 19 + k)));
+    let mut expected = [f32::NAN; 8 * N];
+    let mut actual = [[f32::NAN; 8 * N]; 4];
+    // Every call owns N*8 elements. 48 is divisible by both row tiles.
+    unsafe {
+        nano_split(&w, x.as_flattened(), expected.as_mut_ptr(), 8, N);
+        paired_impl::<3, 8, 96, 4>(&w, &x, actual[0].as_mut_ptr(), N);
+        paired_impl::<4, 8, 96, 4>(&w, &x, actual[1].as_mut_ptr(), N);
+        paired_impl::<3, 8, 96, 6>(&w, &x, actual[2].as_mut_ptr(), N);
+        paired_impl::<4, 8, 96, 6>(&w, &x, actual[3].as_mut_ptr(), N);
+    }
+    for a in actual {
+        assert!(a
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
     }
 }
 
