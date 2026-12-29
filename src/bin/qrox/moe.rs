@@ -4748,6 +4748,21 @@ fn partial_shared_rows_keep_lane_order() {
             assert_eq!(x.to_bits(), y.to_bits());
         }
     }
+    let six = x[..6].try_into().unwrap();
+    let full = pool.install(|| layer.grouped(six));
+    for live in [&[1, 5][..], &[0, 2, 4], &[0, 1, 3, 5], &[0, 1, 2, 4, 5]] {
+        let columns = pool.install(|| {
+            LIVE_COLUMNS.set(true);
+            layer.grouped_live(six, live)
+        });
+        assert_eq!(columns.len(), live.len());
+        for (row, &lane) in columns.iter().zip(live) {
+            for (a, b) in row.iter().zip(&full[lane]) {
+                assert!(a.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "runtime"))]
