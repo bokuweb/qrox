@@ -305,7 +305,7 @@ test "accept a longer second value" {
 @export("qrox_anchor")
 pub fn anchor(window: [u64], suffix: [u64]) -> u64 {
     let width = suffix.len()
-    assert width == 8 || width == 4
+    assert width == 12 || width == 8 || width == 4
     let found: u64 = 0
     let end: u64 = width
     while end <= window.len() {
@@ -331,6 +331,9 @@ test "unique and ambiguous plan anchors" {
     let short: [u64; 4] = [5,6,7,8]
     assert anchor(one, short) == 9
     assert anchor(two, short) == 0
+    let long: [u64; 12] = [5,6,7,8,1,2,3,4,5,6,7,8]
+    assert anchor(two, long) == 16
+    assert anchor(one, long) == 0
 }
 
 // The caller removes the common prefix. Require three matching tokens

@@ -154,6 +154,7 @@ struct Execution {
     ffn36: bool,
     six12: bool,
     six12_resume: bool,
+    six12_prompt: bool,
     verify72: bool,
     verify_probe: Option<bool>,
     plan_tail: bool,
@@ -491,6 +492,7 @@ pub fn run(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let verify72 = flags("QROX_VERIFY72", "0")?;
+    let six12_prompt = flags("QROX_SIX12_PROMPT", "0")?;
     let six12_resume = flags("QROX_SIX12_RESUME", "0")?;
     let six12 = flags("QROX_SIX12", "0")?;
     let ffn36 = flags("QROX_FFN36", "0")?;
@@ -1265,6 +1267,7 @@ pub fn run(
             } else {
                 verify_probe[round % verify_probe.len()]
             },
+            six12_prompt: six && six12_prompt[round % six12_prompt.len()],
             six12_resume: six && six12_resume[round % six12_resume.len()],
             six12: six && six12[round % six12.len()],
             ffn36: ffn36[round % ffn36.len()],
@@ -2891,7 +2894,7 @@ fn measure_suffix(
     saved: &[Vec<u64>],
 ) -> ([usize; 4], [usize; 4]) {
     let lanes = prompts.len();
-    let replay = |enabled: bool, online: Option<bool>, wide: Option<bool>| {
+    let replay = |enabled: bool, online: Option<bool>, wide: Option<bool>, direct: bool| {
         let mut scanned = vec![0; lanes];
         let mut plans = vec![None; lanes];
         let mut rows = prompts.to_vec();
@@ -2954,11 +2957,13 @@ fn measure_suffix(
                 let guesses = guesses.as_ref()?;
                 (0..lanes)
                     .map(|i| {
-                        extend_verified(
-                            plans[i].as_ref()?,
+                        extend_lane(
+                            plans[i].as_deref(),
+                            &prompts[i],
                             &rows[i][prompts[i].len()..],
                             guesses[i],
                             resume,
+                            direct,
                         )
                     })
                     .collect::<Option<Vec<_>>>()
@@ -3013,18 +3018,28 @@ fn measure_suffix(
         (stats, search)
     };
     if lanes == 6 {
-        let exact = replay(true, Some(true), Some(false)).0;
-        let resumed = replay(true, Some(true), Some(true)).0;
+        let exact = replay(true, Some(true), Some(false), false).0;
+        let resumed = replay(true, Some(true), Some(true), false).0;
+        let copied = replay(true, Some(true), Some(true), true);
+        println!("prompt12 {name} {resumed:?} -> {copied:?}");
+        if name.starts_with("copy12-") {
+            if name == "copy12-lookup-format" {
+                assert_eq!(copied.0, resumed);
+            } else {
+                assert!(copied.0[0] < resumed[0]);
+            }
+            return (resumed, copied.0);
+        }
         println!("wide {name} {exact:?} -> {resumed:?}");
         if name.starts_with("edited-") {
             assert!(resumed[0] < exact[0]);
             return (exact, resumed);
         }
     }
-    let base = replay(false, None, None);
-    let test = replay(true, None, None);
-    let old = replay(true, Some(false), None);
-    let new = replay(true, Some(true), None);
+    let base = replay(false, None, None, false);
+    let test = replay(true, None, None, false);
+    let old = replay(true, Some(false), None, false);
+    let new = replay(true, Some(true), None, false);
     println!("adjacent {name} {old:?} -> {new:?}");
     if matches!(name, "parcel" | "parcel-long" | "parcel6") {
         assert!(new.0[0] < old.0[0]);
@@ -3573,6 +3588,71 @@ fn short_copy_verifies_one_extra_target_token() {
 fn extend_six(plan: &[u64], generated: &[u64], first: [u64; 5]) -> Option<[u64; 11]> {
     let next = plan.strip_prefix(generated)?.first_chunk::<11>()?;
     next.starts_with(&first).then_some(*next)
+}
+
+fn extend_lane(
+    plan: Option<&[u64]>,
+    input: &[u64],
+    generated: &[u64],
+    first: [u64; 5],
+    resume: bool,
+    direct: bool,
+) -> Option<[u64; 11]> {
+    match plan {
+        Some(p) => extend_verified(p, generated, first, resume),
+        None if direct => fields::prompt_extension(input, generated, first),
+        None => None,
+    }
+}
+
+#[test]
+fn six_extension_prompt() {
+    let input: Vec<_> = (0..60).collect();
+    let h = &input[8..20];
+    let g = [20, 21, 22, 23, 24];
+    let check =
+        |p: &[u64], history: &[u64], proposal| extend_lane(None, p, history, proposal, true, true);
+    assert_eq!(
+        check(&input, h, g),
+        Some(std::array::from_fn(|i| 20 + i as u64))
+    );
+    assert_eq!(check(&input, h, [20, 21, 22, 23, 0]), None);
+    assert_eq!(check(&input[..30], h, g), None);
+    assert_eq!(check(&input, &h[1..], g), None);
+    assert_eq!(check(&[&input[..], h].concat(), h, g), None);
+    assert_eq!(extend_lane(Some(&[]), &input, h, g, true, true), None);
+    assert_eq!(extend_lane(None, &input, h, g, true, false), None);
+}
+
+#[test]
+fn six_extension_prompt_replay() {
+    for name in ["lookup-copy", "lookup-format"] {
+        let read = |dir: &str| {
+            tokens(
+                &std::fs::read_to_string(format!("profiles/m1-qwen4/{dir}{name}.ids")).unwrap(),
+                1,
+            )
+            .unwrap()
+            .remove(0)
+        };
+        let prompts = vec![read(""); 6];
+        let saved = vec![read("replay/"); 6];
+        measure_suffix(&format!("copy12-{name}"), &prompts, &saved);
+    }
+    let prompts: Vec<Vec<u64>> = (0..6)
+        .map(|i| (0..956).map(|j| i * 1000 + j).collect())
+        .collect();
+    let mut saved: Vec<_> = prompts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| p[10 + i..916 + i].to_vec())
+        .collect();
+    let (a, b) = measure_suffix("copy12-long", &prompts, &saved);
+    assert_eq!(a[1], b[1]);
+    for j in (127..906).step_by(97) {
+        saved[j % 6][j] = 9999;
+    }
+    measure_suffix("copy12-edits", &prompts, &saved);
 }
 
 // A single edit must not permanently exclude all six lanes from wide
@@ -5465,12 +5545,14 @@ impl Model {
                                     let plan = examples[i]
                                         .as_ref()
                                         .or(plans[i].as_ref())
-                                        .or_else(|| tentative.as_ref().map(|p| &p[i]))?;
-                                    extend_verified(
-                                        plan,
+                                        .or_else(|| tentative.as_ref().map(|p| &p[i]));
+                                    extend_lane(
+                                        plan.map(Vec::as_slice),
+                                        &ids[i],
                                         &seq[i][ids[i].len()..],
                                         guesses[i],
                                         execution.six12_resume && tentative.is_none(),
+                                        execution.six12_prompt,
                                     )
                                 })
                                 .collect::<Option<Vec<_>>>()

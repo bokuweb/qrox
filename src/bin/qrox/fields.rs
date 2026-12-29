@@ -116,6 +116,21 @@ pub(super) fn anchored_tail<'a>(plan: &'a [u64], generated: &[u64]) -> Option<&'
     plan.get(start + end..)
 }
 
+// Only search the original prompt, never another lane or speculative tokens.
+pub(super) fn prompt_extension(
+    input: &[u64],
+    generated: &[u64],
+    first: [u64; 5],
+) -> Option<[u64; 11]> {
+    let key = generated.last_chunk::<12>()?;
+    let end = anchor(input, key);
+    if end == 0 {
+        return None;
+    }
+    let next = input.get(end..)?.first_chunk::<11>()?;
+    next.starts_with(&first).then_some(*next)
+}
+
 #[cfg(any(test, not(qrox_blood)))]
 fn rust_anchor(window: &[u64], key: &[u64]) -> usize {
     let mut hits = window
