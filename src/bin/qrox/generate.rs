@@ -4440,6 +4440,10 @@ impl Model {
         }
         let mut long_attempts = 0;
         let mut wide72 = 0;
+        let mut probe_time = Duration::ZERO;
+        let mut extended_head_time = Duration::ZERO;
+        let mut extended_calls = 0usize;
+        let mut extended_positions = 0usize;
         let mut probe_saved = 0;
         let mut probe_fallback = 0;
         let mut drafted = 0;
@@ -5146,6 +5150,7 @@ impl Model {
                     macro_rules! verify {
                         ($n:literal) => {{
                             let row = &mut seq[0];
+                            let head_start = trace.then(Instant::now);
                             let mut early = None;
                             if let Some(compact) = execution.verify_probe {
                                 let stop = self.probe_width::<$n>(
@@ -5154,6 +5159,9 @@ impl Model {
                                     &row[row.len() - ($n - 1)..],
                                     compact,
                                 )?;
+                                if let Some(start) = head_start {
+                                    probe_time += start.elapsed();
+                                }
                                 if stop < $n {
                                     early = self.confirm_probe(
                                         row,
@@ -5177,6 +5185,11 @@ impl Model {
                                     budget,
                                 ),
                             };
+                            if let Some(start) = head_start {
+                                extended_head_time += start.elapsed();
+                                extended_calls += 1;
+                                extended_positions += $n;
+                            }
                             keep[0] = n;
                             accepted += matched;
                             None
@@ -5479,6 +5492,9 @@ impl Model {
                 "ple_hits={} ple_misses={} ple_passes={}",
                 cache.hits, cache.misses, cache.passes
             );
+        }
+        if trace && extended_calls > 0 {
+            println!("extended_calls={extended_calls} extended_positions={extended_positions} extended_head_ms={:.3} probe_ms={:.3}", ms(extended_head_time), ms(probe_time));
         }
         if execution.lookup {
             if execution.verify_probe.is_some() {
