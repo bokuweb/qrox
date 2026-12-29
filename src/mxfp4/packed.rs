@@ -79,6 +79,32 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
     }
 }
 
+#[cfg(any(
+    test,
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512bw"
+    )
+))]
+#[inline]
+fn prefetch_limit(w: *const u8, bytes: usize) -> usize {
+    // Exclusive bound for issuing four cache-line hints within this worker's span.
+    (w as usize) + bytes.saturating_sub(8192 + 255)
+}
+
+#[test]
+fn prefetch_span() {
+    let w = [0u8; 8448];
+    let start = w.as_ptr() as usize;
+    for bytes in [0, 24 * 272, 8447] {
+        assert_eq!(prefetch_limit(w.as_ptr(), bytes), start);
+    }
+    assert_eq!(prefetch_limit(w.as_ptr(), w.len()), start + 1);
+}
+
 /// Single-column projection for contiguous expert ranges, with bounded prefetch.
 ///
 /// # Safety
@@ -103,7 +129,7 @@ pub unsafe extern "C" fn qrox_nano_stream(
             return false;
         }
         let size = n * k * 17;
-        let limit = (w as usize) + size.saturating_sub(8192 + 255);
+        let limit = prefetch_limit(w, size);
         for i in 0..n / 16 {
             let tile = core::slice::from_raw_parts(w.add(i * 272 * k), 272 * k);
             dot_many::<1, false, false, 8192>(tile, [x], [y.add(i * 16)], limit);
@@ -502,11 +528,17 @@ unsafe fn dispatch<const READY: bool>(
         ) {
             let x = xs.cast::<[*const super::Block; N]>().read();
             let y = ys.cast::<[*mut f32; N]>().read();
+            let limit = prefetch_limit(w, n * k * 17);
             for (i, tile) in core::slice::from_raw_parts(w, n * k * 17)
                 .chunks_exact(272 * k)
                 .enumerate()
             {
-                dot_many::<N, READY, false, 0>(tile, x, y.map(|p| p.add(16 * i)), 0);
+                let out = y.map(|p| p.add(16 * i));
+                if N == 2 && !READY {
+                    dot_many::<N, READY, false, 8192>(tile, x, out, limit);
+                } else {
+                    dot_many::<N, READY, false, 0>(tile, x, out, 0);
+                }
             }
         }
         match cols {
