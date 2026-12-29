@@ -1,6 +1,7 @@
 //! Direct GGUF MXFP4 x Q8_0. Low nibbles precede high nibbles.
 mod packed;
 use crate::q8::{half, Activation, Block};
+pub use packed::qrox_nano_pack;
 const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 /// Report the path compiled into the server object, independently of the launcher.

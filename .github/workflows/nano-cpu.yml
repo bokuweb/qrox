@@ -25,3 +25,5 @@ jobs:
             echo "::notice::Skipping Q8 timings (AVX-512 VNNI, VL, F16C and FMA required)"
           fi
           ./nano-tests q8::nano8::profile_ mxfp4::profile_ --ignored --nocapture --test-threads=1
+      - name: Measure synthetic PACK16 loading in isolated processes
+        run: cargo run --locked --release --example nano_pack_rss

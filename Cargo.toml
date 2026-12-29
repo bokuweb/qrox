@@ -20,3 +20,7 @@ serde_json = { version = "1.0.157", default-features = false, features = ["std"]
 [[example]]
 name = "nano_probe"
 required-features = ["runtime"]
+
+[[example]]
+name = "nano_pack_rss"
+required-features = ["runtime"]

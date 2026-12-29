@@ -2108,6 +2108,77 @@ index 21967fd..0a65ea9 100644
      for (uint32_t i = 0; i < n_expert_used_il; ++i) {
          cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
  
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 43d001b..767a5f9 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -10,6 +10,11 @@
+ #include <array>
+ #include <cinttypes>
+ #include <cstdint>
++#include <cstdlib>
++#if defined(__linux__) || defined(__APPLE__)
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
+ #include <cstring>
+ #include <future>
+ #include <regex>
+@@ -1595,9 +1600,40 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+     }
+ }
+ 
++#if defined(__linux__) || defined(__APPLE__)
++static bool qrox_stream_pack16(const llama_model_loader & loader) {
++    const char * pack = std::getenv("QROX_NANO_PACK16");
++    const char * stream = std::getenv("QROX_NANO_STREAM_PACK");
++    return pack && (!std::strcmp(pack, "1") || !std::strcmp(pack, "test-scalar")) &&
++           (!stream || std::strcmp(stream, "0")) && loader.get_arch() == LLM_ARCH_NEMOCHONK;
++}
++
++// The shared read-only mapping remains valid. Keep both partial boundary
++// pages resident as they may contain unrelated, directly mapped tensors.
++static void qrox_drop_source(uint8_t * data, size_t bytes) {
++    const long page = sysconf(_SC_PAGESIZE);
++    if (page <= 0) { return; }
++    const size_t skip = (page - (uintptr_t(data) % page)) % page;
++    if (bytes <= skip) { return; }
++    const size_t len = (bytes - skip) / page * page;
++    if (!len) { return; }
++    if (madvise(data + skip, len, MADV_DONTNEED) != 0) {
++        LLAMA_LOG_WARN("qrox: could not release packed source pages\n");
++    } else {
++        LLAMA_LOG_DEBUG("qrox: packed16 source advised %zu bytes\n", len);
++    }
++}
++#endif
++
+ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
+     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
+     if (use_mmap || lazy.any()) {
++#if defined(__linux__) || defined(__APPLE__)
++        if (use_mmap && !mlock_mmaps && !check_tensors && qrox_stream_pack16(*this)) {
++            prefetch = false;
++            LLAMA_LOG_INFO("qrox: streaming Nano packed16 source pages\n");
++        }
++#endif
+         mappings.reserve(files.size());
+         mmaps_used.reserve(files.size());
+         for (uint32_t idx = 0; idx < files.size(); idx++) {
+@@ -1923,6 +1959,13 @@ bool llama_model_loader::load_all_data(
+                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+             } else {
+                 ggml_backend_tensor_set(cur, data, 0, n_size);
++#if defined(__linux__) || defined(__APPLE__)
++                if (use_mmap && !lmlocks && !check_tensors && cur->type == GGML_TYPE_MXFP4 &&
++                    ggml_n_dims(cur) == 3 && qrox_stream_pack16(*this) &&
++                    !std::strcmp(ggml_backend_buffer_name(cur->buffer), "CPU_REPACK")) {
++                    qrox_drop_source(data, n_size);
++                }
++#endif
+             }
+         } else {
+             const auto & file = files.at(weight->idx);
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 1264348..ceadf70 100644
 --- a/src/llama-model.cpp
