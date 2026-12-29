@@ -4189,6 +4189,20 @@ impl Model {
         })
     }
 
+    fn verify_two(&self, x: &[qrox::q8::Block]) -> io::Result<[u64; 2]> {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if let Some((panels, true)) = &self.head16 {
+            return crate::parallel::vnni::panel_two(panels, x);
+        }
+        crate::parallel::greedy::<2>(&self.out.blocks, x)
+    }
+
     fn verify_head<const N: usize>(
         &self,
         x: &[qrox::q8::Block],
@@ -5197,7 +5211,6 @@ impl Model {
                                 && execution.trim_head
                                 && tile_execution.verify_live == 2
                                 && execution.tiled_head
-                                && !self.out.blocks.is_empty()
                             {
                                 // Keep six-way mixing identical. commit_slice uses the
                                 // original width for indexing but reads only two IDs.
@@ -5209,10 +5222,7 @@ impl Model {
                                     })
                                     .collect();
                                 let mut ids = [0; 6];
-                                ids[..2].copy_from_slice(&crate::parallel::greedy::<2>(
-                                    &self.out.blocks,
-                                    &packed,
-                                )?);
+                                ids[..2].copy_from_slice(&self.verify_two(&packed)?);
                                 ids
                             } else {
                                 self.greedy::<6>(&inputs, execution.tiled_head)?

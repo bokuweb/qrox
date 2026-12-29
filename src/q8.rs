@@ -1212,7 +1212,7 @@ impl<const B: usize> Panel16<B> {
 
     #[inline(always)]
     pub fn score6_aligned<const P: usize>(&self, x: &AlignedSix<B>, out: &mut [[f32; 6]; 16]) {
-        self.score6_kernel::<P, B, 6, true>(
+        self.score_kernel::<6, P, B, 6, true>(
             |k, c| {
                 let a = &x.data[k][c];
                 (&a.values, &a.correction, x.scales[k][c])
@@ -1226,7 +1226,18 @@ impl<const B: usize> Panel16<B> {
         x: &[[Single; 6]; B],
         out: &mut [[f32; 6]; 16],
     ) {
-        self.score6_kernel::<PAIRS, K, C, WIDE>(
+        self.score_kernel::<6, PAIRS, K, C, WIDE>(
+            |k, c| {
+                let a = &x[k][c];
+                (&a.values, &a.correction, a.scale)
+            },
+            out,
+        )
+    }
+
+    /// Score only the live positions of a two-token verification.
+    pub fn score2(&self, x: &[[Single; 2]; B], out: &mut [[f32; 2]; 16]) {
+        self.score_kernel::<2, 4, B, 2, false>(
             |k, c| {
                 let a = &x[k][c];
                 (&a.values, &a.correction, a.scale)
@@ -1236,17 +1247,27 @@ impl<const B: usize> Panel16<B> {
     }
 
     #[inline(always)]
-    fn score6_kernel<'a, const PAIRS: usize, const K: usize, const C: usize, const WIDE: bool>(
+    fn score_kernel<
+        'a,
+        const N: usize,
+        const PAIRS: usize,
+        const K: usize,
+        const C: usize,
+        const WIDE: bool,
+    >(
         &self,
         input: impl Fn(usize, usize) -> (&'a [i8; 32], &'a [i32; 8], f32),
-        out: &mut [[f32; 6]; 16],
+        out: &mut [[f32; N]; 16],
     ) {
         const {
             assert!(K > 0 && B % K == 0);
         }
         use core::arch::x86_64::*;
         const {
-            assert!(matches!((PAIRS, C), (2, 6) | (4, 6) | (4, 3)));
+            assert!(
+                matches!((N, PAIRS, C), (6, 2, 6) | (6, 4, 6) | (6, 4, 3))
+                    || (N == 2 && PAIRS == 4 && C == 2 && !WIDE)
+            );
         }
         // The tile divides all eight pairs. Each load reads exactly one
         // 64-byte pair, 16 half scales or 32 bytes from a Single.
@@ -1254,11 +1275,11 @@ impl<const B: usize> Panel16<B> {
             let mut partial = [[[_mm512_setzero_ps(); PAIRS]; C]; 4];
             let mut left = [_mm512_setzero_ps(); 2];
             for start in (0..B).step_by(K) {
-                for tile in 0..48 / (PAIRS * C) {
-                    let base = tile / (6 / C) * PAIRS;
-                    let col0 = tile % (6 / C) * C;
+                for tile in 0..8 * N / (PAIRS * C) {
+                    let base = tile / (N / C) * PAIRS;
+                    let col0 = tile % (N / C) * C;
                     // Full-width panels have no intermediate K boundary.
-                    // Avoid zeroing and reloading all 48 vectors on the stack.
+                    // Avoid zeroing and reloading partial vectors on the stack.
                     let mut acc = if K == B {
                         [[_mm512_setzero_ps(); PAIRS]; C]
                     } else {

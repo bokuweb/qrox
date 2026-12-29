@@ -106,6 +106,20 @@ pub mod vnni {
         Ok(id)
     }
 
+    pub fn panel_two(w: &[q8::Head16], x: &[Block]) -> std::io::Result<[u64; 2]> {
+        if x.len() != 128 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let input =
+            std::array::from_fn(|i| std::array::from_fn(|c| q8::Single::pack(&x[c * 64 + i])));
+        reduce_scores::<2, 256>(w.len() * 16, |start, rows| {
+            for (panel, y) in w[start / 16..].iter().zip(rows.as_chunks_mut::<16>().0) {
+                panel.score2(&input, y);
+            }
+            true
+        })
+    }
+
     // Each 34 KiB panel is read for all groups before advancing to the
     // next 16 vocabulary rows. Columns keep their original order.
     // Each decoder runs inside its own pool. Sample actual requests, never
@@ -260,10 +274,24 @@ pub mod vnni {
             let x = &blocks[33..][..72 * 64];
             let input =
                 std::array::from_fn(|k| std::array::from_fn(|c| q8::Single::pack(&x[c * 64 + k])));
+            assert!(panel_two(&panels, &x[..127]).is_err());
+            assert!(panel_two(&[], &x[..128]).is_err());
+            assert_eq!(
+                panel_two(&panels, &x[..128]).unwrap(),
+                greedy::<2>(&blocks, &x[..128]).unwrap()
+            );
+            let pair =
+                std::array::from_fn(|i| std::array::from_fn(|c| q8::Single::pack(&x[c * 64 + i])));
             for panel in &panels {
                 let mut baseline = [[0.; 6]; 16];
                 let mut trial = [[0.; 6]; 16];
                 panel.score6_chunked::<2, 16>(&input, &mut baseline);
+                let mut two = [[0.; 2]; 16];
+                panel.score2(&pair, &mut two);
+                assert_eq!(
+                    two.map(|r| r.map(f32::to_bits)),
+                    baseline.map(|r| [r[0].to_bits(), r[1].to_bits()])
+                );
                 panel.score6_tile::<4, 16, 3>(&input, &mut trial);
                 assert_eq!(
                     baseline.map(|r| r.map(f32::to_bits)),
@@ -402,6 +430,34 @@ pub mod vnni {
                 start.elapsed().as_millis(),
                 std::mem::size_of_val(panels.as_slice())
             );
+            let mut times = [[0u128; 12]; 4];
+            for rep in 0..16 {
+                let x = &w[rep * 27 + 11..][..384];
+                let mut ids = [[0; 2]; 4];
+                for j in 0..4 {
+                    let mode = (rep + j) % 4;
+                    let start = Instant::now();
+                    ids[mode] = match mode {
+                        0 => panel_chunk::<6, 16, 4, 3>(&panels, x).unwrap()[..2]
+                            .try_into()
+                            .unwrap(),
+                        1 => panel_chunk::<6, 64, 2, 6>(&panels, x).unwrap()[..2]
+                            .try_into()
+                            .unwrap(),
+                        2 => greedy::<2>(&w, &x[..128]).unwrap(),
+                        _ => panel_two(&panels, &x[..128]).unwrap(),
+                    };
+                    if rep >= 4 {
+                        times[mode][rep - 4] = start.elapsed().as_micros();
+                    }
+                }
+                assert!(ids.iter().all(|pair| pair == &ids[0]));
+            }
+            let med = times.map(|mut v| {
+                v.sort_unstable();
+                (v[5] + v[6]) / 2
+            });
+            println!("panel_head trimmed 8x3k16/4x6k64/raw2/panel2 us={med:?}");
             measure::<6>(&w, &panels);
             measure::<12>(&w, &panels);
             measure::<24>(&w, &panels);
