@@ -1523,7 +1523,7 @@ index f188691..d46d3da 100644
          const int64_t i0     = ir % n_embd;
          const int64_t idst   = (ir / n_embd) % hc;
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..3243a9b 100644
+index 6624398..d885d1b 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -1546,10 +1546,15 @@ index 6624398..3243a9b 100644
  
  #if defined(__GNUC__)
  #pragma GCC diagnostic ignored "-Woverlength-strings"
-@@ -4298,6 +4305,25 @@ template <> int repack<block_iq4_nl, 8, 8>(struct ggml_tensor * t, const void *
+@@ -4298,6 +4305,30 @@ template <> int repack<block_iq4_nl, 8, 8>(struct ggml_tensor * t, const void *
      return repack_iq4_nl_to_iq4_nl_8_bl(t, 8, data, data_size);
  }
  
++struct qrox_nano_span {
++    uint32_t expert;
++    uint16_t start, end;
++};
++extern "C" int32_t qrox_nano_route(const int64_t *, size_t, size_t, size_t, size_t, qrox_nano_span *);
 +extern "C" bool qrox_nano_pack_available();
 +extern "C" bool qrox_nano_pack(const void *, void *, size_t, size_t);
 +extern "C" bool qrox_nano_packed_mv(const void *, const void *, float *, size_t, size_t);
@@ -1572,7 +1577,7 @@ index 6624398..3243a9b 100644
  template <> int repack<block_mxfp4, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
      return repack_mxfp4_to_mxfp4_4_bl(t, 4, data, data_size);
  }
-@@ -4403,6 +4429,15 @@ template <> void gemv<block_iq4_nl, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size
+@@ -4403,6 +4434,15 @@ template <> void gemv<block_iq4_nl, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size
      ggml_gemv_iq4_nl_8x8_q8_0(n, s, bs, vx, vy, nr, nc);
  }
  
@@ -1588,7 +1593,7 @@ index 6624398..3243a9b 100644
  template <> void gemv<block_mxfp4, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
      ggml_gemv_mxfp4_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
  }
-@@ -4564,6 +4599,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4564,6 +4604,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
              case GGML_OP_MUL_MAT_ID:
                  {
                      size = ggml_row_size(PARAM_TYPE, ggml_nelements(op->src[1]));
@@ -1599,7 +1604,7 @@ index 6624398..3243a9b 100644
                      size = GGML_PAD(size, sizeof(int64_t)); // + padding for next block.
  
                      const int64_t ne02 = op->src[0]->ne[2]; // n_as, n_expert
-@@ -4812,7 +4851,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4812,7 +4856,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
          const int n_ids = ids->ne[0]; // n_expert_used
          const int n_as  = ne02;       // n_expert
  
@@ -1614,7 +1619,7 @@ index 6624398..3243a9b 100644
          const size_t nbw2 = nbw1*ne11;
          const size_t nbw3 = nbw2*ne12;
  
-@@ -4833,12 +4878,32 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4833,12 +4883,32 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
          auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
          struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
  
@@ -1653,35 +1658,74 @@ index 6624398..3243a9b 100644
              }
          }
  
-@@ -4869,6 +4934,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4869,8 +4939,27 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
  
          ggml_barrier(params->threadpool);
  
+-        // compute each matrix multiplication in sequence
+-        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
++        qrox_nano_span ranges[80];
++        int jobs = -1;
++        if (nano && ne12 <= 8) {
++            static const bool enabled = []() {
++                const char * flag = getenv("QROX_NANO_RANGES");
++                return flag && strcmp(flag, "1") == 0;
++            }();
++            if (enabled) {
++                jobs = qrox_nano_route(matrix_row_counts, n_as, ne01, ith, nth, ranges);
++                if (jobs >= 0) {
++                    static const bool logged = []() {
++                        fprintf(stderr, "qrox: Rust Nano packed16 ranges active\n");
++                        return true;
++                    }();
++                    GGML_UNUSED(logged);
++                }
++            }
++        }
 +        int worker = ith;
-         // compute each matrix multiplication in sequence
-         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
++        for (int job = 0; job < (jobs >= 0 ? jobs : n_as); ++job) {
++            const int cur_a = jobs >= 0 ? int(ranges[job].expert) : job;
              const int64_t cne1 = matrix_row_counts[cur_a];
-@@ -4882,8 +4948,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+ 
+             if (cne1 == 0) {
+@@ -4882,21 +4971,64 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
              //const int64_t nr0 = ne01; // src0 rows
              const int64_t nr1 = cne1; // src1 rows
  
 -            int64_t src0_cur_start = (ith * ne01) / nth;
 -            int64_t src0_cur_end   = ((ith + 1) * ne01) / nth;
-+            // 48 DOWN tiles on 32 threads alternate 2/1. Rotate after each
-+            // active expert so consecutive experts give each worker 3 tiles.
-+            if (nano && ne01 == 768 && nth == 32) {
-+                worker = (worker + 1) % nth;
-+            }
-+            int64_t src0_cur_start = (worker * ne01) / nth;
-+            int64_t src0_cur_end   = ((worker + 1) * ne01) / nth;
++            int64_t src0_cur_start, src0_cur_end;
++            if (jobs >= 0) {
++                src0_cur_start = ranges[job].start;
++                src0_cur_end = ranges[job].end;
++            } else {
++                // 48 DOWN tiles on 32 threads alternate 2/1. Rotate after each
++                // active expert so consecutive experts give each worker 3 tiles.
++                if (nano && ne01 == 768 && nth == 32) {
++                    worker = (worker + 1) % nth;
++                }
++                src0_cur_start = (worker * ne01) / nth;
++                src0_cur_end   = ((worker + 1) * ne01) / nth;
++
++                // Align boundaries to NB_COLS - round up to ensure all data is included
++                src0_cur_start = (src0_cur_start % NB_COLS) ? src0_cur_start + NB_COLS - (src0_cur_start % NB_COLS) : src0_cur_start;
++                src0_cur_end   = (src0_cur_end   % NB_COLS) ? src0_cur_end   + NB_COLS - (src0_cur_end   % NB_COLS) : src0_cur_end;
++                if (src0_cur_end > ne01) {
++                    src0_cur_end = ne01;
++                }
  
-             // Align boundaries to NB_COLS - round up to ensure all data is included
-             src0_cur_start = (src0_cur_start % NB_COLS) ? src0_cur_start + NB_COLS - (src0_cur_start % NB_COLS) : src0_cur_start;
-@@ -4896,7 +4967,39 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
-                 return;
+-            // Align boundaries to NB_COLS - round up to ensure all data is included
+-            src0_cur_start = (src0_cur_start % NB_COLS) ? src0_cur_start + NB_COLS - (src0_cur_start % NB_COLS) : src0_cur_start;
+-            src0_cur_end   = (src0_cur_end   % NB_COLS) ? src0_cur_end   + NB_COLS - (src0_cur_end   % NB_COLS) : src0_cur_end;
+-            if (src0_cur_end > ne01) {
+-                src0_cur_end = ne01;
++                if (src0_cur_start >= src0_cur_end) {
++                    return;
++                }
              }
  
--            for (int ir1 = 0; ir1 < nr1; ir1++) {
+-            if (src0_cur_start >= src0_cur_end) {
+-                return;
 +            int ir1 = 0;
 +            if (nano && nr1 > 1) {
 +                while (ir1 + 1 < nr1) {
@@ -1713,12 +1757,14 @@ index 6624398..3243a9b 100644
 +                                         src0_cur_end - src0_cur_start, ne00/32, count));
 +                    ir1 += count;
 +                }
-+            }
+             }
+-
+-            for (int ir1 = 0; ir1 < nr1; ir1++) {
 +            for (; ir1 < nr1; ir1++) {
                  struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
  
                  const int id = row_mapping.i1;  // selected expert index
-@@ -4924,9 +5027,87 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +5056,87 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
@@ -1806,7 +1852,7 @@ index 6624398..3243a9b 100644
      // instance for Q1_0
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
-@@ -5265,7 +5446,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+@@ -5265,7 +5475,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
                             /* .alloc_buffer_n       = */ nullptr,
                             /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
                             /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX

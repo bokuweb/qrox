@@ -920,6 +920,13 @@ fn profile_routed() {
     extern crate std;
     use std::{hint::black_box, println, sync::Barrier, thread, time::Instant, vec, vec::Vec};
     let threads = thread::available_parallelism().unwrap().get().min(4);
+    // Replay one partition per worker, or serialize multiple logical
+    // partitions per worker to measure the cost of small calls on CI.
+    let parts = if std::env::var_os("QROX_PROFILE_SPLIT32").is_some() {
+        32
+    } else {
+        threads
+    };
     for (k, rows) in [(24usize, 4096usize), (128, 768)] {
         let bytes = rows * k * 17;
         let mut raw = vec![0u8; 68 * bytes];
@@ -986,9 +993,7 @@ fn profile_routed() {
                 for tid in 0..threads {
                     let (sync, x, w, raw) = (&sync, &x, &weights, &raw);
                     scope.spawn(move || {
-                        let first = rows / 16 * tid / threads * 16;
-                        let n = rows / 16 * (tid + 1) / threads * 16 - first;
-                        let mut out = vec![0f32; 8 * n];
+                        let mut out = vec![0f32; 8 * rows];
                         let xs = core::array::from_fn::<_, 8, _>(|i| x[k * i..].as_ptr());
                         // Isolate projection time. Quantization and preparation are excluded.
                         let mut storage = vec![0u8; 8 * k * 42];
@@ -1005,91 +1010,104 @@ fn profile_routed() {
                         for round in 0..26 {
                             for mode in (0..5).map(|i| (round + i) % 5) {
                                 sync.wait();
-                                let mut spans = [route::Span::default(); 80];
-                                let jobs = if mode == 4 {
-                                    unsafe {
-                                        route::qrox_nano_route(
-                                            black_box(counts.as_ptr()),
-                                            counts.len(),
-                                            rows,
-                                            tid,
-                                            threads,
-                                            spans.as_mut_ptr(),
-                                        ) as usize
-                                    }
-                                } else {
-                                    singles + pairs + shared
-                                };
-                                for job in 0..jobs {
-                                    let (i, first, n) = if mode == 4 {
-                                        let s = spans[job];
-                                        (
-                                            s.expert as usize,
-                                            s.start as usize,
-                                            (s.end - s.start) as usize,
-                                        )
+                                for worker in (tid..parts).step_by(threads) {
+                                    let mut spans = [route::Span::default(); 80];
+                                    let jobs = if mode == 4 {
+                                        unsafe {
+                                            route::qrox_nano_route(
+                                                black_box(counts.as_ptr()),
+                                                counts.len(),
+                                                rows,
+                                                worker,
+                                                parts,
+                                                spans.as_mut_ptr(),
+                                            ) as usize
+                                        }
                                     } else {
-                                        (job, first, n)
+                                        singles + pairs + shared
                                     };
-                                    let p = w[bytes * i + first * k * 17..].as_ptr();
-                                    let cols = if i < singles {
-                                        1
-                                    } else if i < singles + pairs {
-                                        2
-                                    } else {
-                                        8
-                                    };
-                                    if mode == 2 {
-                                        // Raw qrox uses 16-row output tiles, including for 8 columns.
-                                        let offset = bytes * i + first * k * 17;
-                                        for (tile, dst) in raw[offset..offset + n * k * 17]
-                                            .chunks_exact(272 * k)
-                                            .zip(out.chunks_exact_mut(cols * 16))
-                                        {
-                                            if cols == 1 {
-                                                matvec(tile, &x[..k], dst);
+                                    for job in 0..jobs {
+                                        let (i, first, n) = if mode == 4 {
+                                            let s = spans[job];
+                                            (
+                                                s.expert as usize,
+                                                s.start as usize,
+                                                (s.end - s.start) as usize,
+                                            )
+                                        } else {
+                                            let id = if rows == 768 && parts == 32 {
+                                                (worker + job + 1) % parts
                                             } else {
-                                                unsafe {
-                                                    qrox_mxfp4_batch(
-                                                        tile.as_ptr(),
-                                                        xs.as_ptr(),
-                                                        dst.as_mut_ptr(),
-                                                        16,
+                                                worker
+                                            };
+                                            let edge = |j: usize| {
+                                                ((j * rows / parts).div_ceil(16) * 16).min(rows)
+                                            };
+                                            let first = edge(id);
+                                            (job, first, edge(id + 1) - first)
+                                        };
+                                        let p = w[bytes * i + first * k * 17..].as_ptr();
+                                        let cols = if i < singles {
+                                            1
+                                        } else if i < singles + pairs {
+                                            2
+                                        } else {
+                                            8
+                                        };
+                                        if mode == 2 {
+                                            // Raw qrox uses 16-row output tiles, including for 8 columns.
+                                            let offset = bytes * i + first * k * 17;
+                                            for (tile, dst) in raw[offset..offset + n * k * 17]
+                                                .chunks_exact(272 * k)
+                                                .zip(out.chunks_exact_mut(cols * 16))
+                                            {
+                                                if cols == 1 {
+                                                    matvec(tile, &x[..k], dst);
+                                                } else {
+                                                    unsafe {
+                                                        qrox_mxfp4_batch(
+                                                            tile.as_ptr(),
+                                                            xs.as_ptr(),
+                                                            dst.as_mut_ptr(),
+                                                            16,
+                                                            k,
+                                                            cols,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            black_box(&out);
+                                            continue;
+                                        }
+                                        let step = if mode == 0 { 1 } else { cols.min(4) };
+                                        for c in (0..cols).step_by(step) {
+                                            unsafe {
+                                                if mode == 3 {
+                                                    packed::qrox_nano_prepared(
+                                                        p,
+                                                        prepared[c..].as_ptr(),
+                                                        ys[c..].as_ptr(),
+                                                        n,
                                                         k,
-                                                        cols,
+                                                        step,
+                                                    );
+                                                } else if step == 1 {
+                                                    packed::qrox_nano_packed_mv(
+                                                        p, xs[c], ys[c], n, k,
+                                                    );
+                                                } else {
+                                                    packed::qrox_nano_packed_batch(
+                                                        p,
+                                                        xs[c..].as_ptr(),
+                                                        ys[c..].as_ptr(),
+                                                        n,
+                                                        k,
+                                                        step,
                                                     );
                                                 }
                                             }
+                                            black_box(&packed_out);
                                         }
-                                        black_box(&out);
-                                        continue;
-                                    }
-                                    let step = if mode == 0 { 1 } else { cols.min(4) };
-                                    for c in (0..cols).step_by(step) {
-                                        unsafe {
-                                            if mode == 3 {
-                                                packed::qrox_nano_prepared(
-                                                    p,
-                                                    prepared[c..].as_ptr(),
-                                                    ys[c..].as_ptr(),
-                                                    n,
-                                                    k,
-                                                    step,
-                                                );
-                                            } else if step == 1 {
-                                                packed::qrox_nano_packed_mv(p, xs[c], ys[c], n, k);
-                                            } else {
-                                                packed::qrox_nano_packed_batch(
-                                                    p,
-                                                    xs[c..].as_ptr(),
-                                                    ys[c..].as_ptr(),
-                                                    n,
-                                                    k,
-                                                    step,
-                                                );
-                                            }
-                                        }
-                                        black_box(&packed_out);
                                     }
                                 }
                                 sync.wait();
@@ -1112,7 +1130,7 @@ fn profile_routed() {
                 v.sort_by(f64::total_cmp);
                 v[10]
             });
-            println!("routed K={k} workers={threads} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms ranges={ranges:.3}ms batch/ranges={:.3} prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",batch/ranges,batch/ready,raw/ready);
+            println!("routed K={k} workers={threads} parts={parts} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms ranges={ranges:.3}ms batch/ranges={:.3} prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",batch/ranges,batch/ready,raw/ready);
         }
     }
 }
