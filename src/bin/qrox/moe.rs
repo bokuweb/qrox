@@ -3543,6 +3543,74 @@ fn profile_ledger_iq8() {
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
+#[ignore = "Full FFN and prompt tails with synthetic Q6_K weights"]
+fn profile_prefill480_full() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    pool.broadcast(|_| {
+        EXPERT8.set(true);
+        EXPERT_QUEUE.set(true);
+        LANES16.set(q6::HAS_LANES16);
+        PANEL_MIN.set(12);
+    });
+    let mut layer = synthetic_ffn(14, 210);
+    layer.parallel_router = true;
+    for n in [480, 476] {
+        let mut us = [vec![], vec![]];
+        for round in 0..10 {
+            let rows: Vec<_> = (0..n)
+                .map(|i| crate::gdn::sample(i + round * 480))
+                .collect();
+            let x: Vec<_> = rows.iter().collect();
+            let mut gold = None;
+            for k in 0..2 {
+                let mode = (k + round) % 2;
+                let now = std::time::Instant::now();
+                let result = pool.install(|| {
+                    x.chunks([240, 480][mode])
+                        .map(|a| match a.len() {
+                            480 => layer.grouped_many::<480, 3840>(a.try_into().unwrap()),
+                            240 => layer.grouped_many::<240, 1920>(a.try_into().unwrap()),
+                            _ => layer.grouped_tail(a),
+                        })
+                        .collect::<Vec<_>>()
+                });
+                if round >= 2 {
+                    us[mode].push(now.elapsed().as_micros());
+                }
+                let bits: Vec<_> = result
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .map(|v| {
+                        assert!(v.is_finite());
+                        v.to_bits()
+                    })
+                    .collect();
+                assert_eq!(bits.len(), n * 2048);
+                if let Some(ref prev) = gold {
+                    assert!(prev == &bits, "n={n} round={round}");
+                } else {
+                    gold = Some(bits);
+                }
+            }
+        }
+        let [a, b] = us.map(|mut t| {
+            t.sort_unstable();
+            (t[3] + t[4]) / 2
+        });
+        println!(
+            "prefill480_full n={n} split_us={a} joint_us={b} speedup={:.3}",
+            a as f64 / b as f64
+        );
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
 #[ignore = "480 positions from recorded ledger routes"]
 fn profile_prefill480() {
     let pool = rayon::ThreadPoolBuilder::new()
