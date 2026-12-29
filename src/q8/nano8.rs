@@ -158,7 +158,18 @@ pub(super) fn cpu() -> Cpu {
 
 impl Cpu {
     // Exact worker sizes from Nano's 3072-wide projections at 32 threads.
+    fn three_rows(self, columns: usize, rows: usize) -> bool {
+        self == Self::Amd1a && columns == 8 && matches!(rows, 24 | 48 | 96 | 144 | 288 | 384)
+    }
+
     fn four_rows(self, columns: usize, rows: usize) -> bool {
+        if self == Self::Amd1a {
+            return match columns {
+                5 | 6 => matches!(rows, 24 | 48 | 96 | 128 | 144 | 288 | 384),
+                8 => rows == 128,
+                _ => false,
+            };
+        }
         self == Self::Amd19
             && match columns {
                 6 | 8 => matches!(rows, 48 | 96 | 128 | 144 | 288 | 384 | 8192),
@@ -169,7 +180,7 @@ impl Cpu {
 
     pub(super) fn use_pairs(self, columns: usize, rows: usize) -> bool {
         match (self, columns) {
-            _ if self.four_rows(columns, rows) => true,
+            _ if self.three_rows(columns, rows) || self.four_rows(columns, rows) => true,
             (_, 8) => rows >= 96,
             (Self::Amd19, 2..=4) => rows >= 8192,
             (Self::Amd19, 6) => rows >= 96 && (rows >= 8192 || (rows <= 288 && rows % 2 == 0)),
@@ -203,7 +214,15 @@ fn tuning_boundaries() {
         assert!(!Amd19.four_rows(4, n));
         for c in 2..=8 {
             assert!(!Other.four_rows(c, n));
-            assert!(!Amd1a.four_rows(c, n));
+            assert_eq!(
+                Amd1a.four_rows(c, n),
+                (matches!(c, 5 | 6) && matches!(n, 24 | 48 | 96 | 128 | 144 | 288 | 384))
+                    || (c == 8 && n == 128)
+            );
+            assert_eq!(
+                Amd1a.three_rows(c, n),
+                c == 8 && matches!(n, 24 | 48 | 96 | 144 | 288 | 384)
+            );
         }
     }
     assert!(!Amd19.use_pairs(6, 97));
@@ -221,7 +240,9 @@ pub(super) unsafe fn project<const C: usize>(
 ) {
     let n = w.len() / 96;
     let inputs = &*x.cast::<[[Block; 96]; C]>();
-    if model.four_rows(C, n) {
+    if model.three_rows(C, n) {
+        paired::<3, C, 96>(w, inputs, y, stride);
+    } else if model.four_rows(C, n) {
         paired::<4, C, 96>(w, inputs, y, stride);
     } else if n % 2 == 0 && (n <= 288 || (C != 8 && model == Cpu::Other)) {
         paired::<2, C, 96>(w, inputs, y, stride);
@@ -251,7 +272,9 @@ unsafe fn extra_for<const K: usize>(
 ) {
     let inputs = &*x.cast::<[[Block; K]; 8]>();
     // Only the 96-row projection is dispatched here by qrox_nano_wide.
-    if model == Cpu::Amd19 && w.len() == 96 * K {
+    if w.len() == 96 * K
+        && (model == Cpu::Amd19 || (model == Cpu::Amd1a && matches!(K, 24 | 48 | 384)))
+    {
         paired::<4, 8, K>(w, inputs, y, stride);
     } else {
         paired::<2, 8, K>(w, inputs, y, stride);
@@ -291,19 +314,21 @@ fn extra_dispatch_boundaries() {
                     );
                 }
                 if columns == 8 && n == 96 {
-                    let mut amd = vec![f32::NAN; columns * stride];
-                    unsafe {
-                        let dst = amd.as_mut_ptr().add(1);
-                        match k {
-                            24 => extra_for::<24>(Cpu::Amd19, &w, x.as_ptr(), dst, stride),
-                            48 => extra_for::<48>(Cpu::Amd19, &w, x.as_ptr(), dst, stride),
-                            128 => extra_for::<128>(Cpu::Amd19, &w, x.as_ptr(), dst, stride),
-                            384 => extra_for::<384>(Cpu::Amd19, &w, x.as_ptr(), dst, stride),
-                            _ => unreachable!(),
+                    for model in [Cpu::Amd19, Cpu::Amd1a] {
+                        let mut amd = vec![f32::NAN; columns * stride];
+                        unsafe {
+                            let dst = amd.as_mut_ptr().add(1);
+                            match k {
+                                24 => extra_for::<24>(model, &w, x.as_ptr(), dst, stride),
+                                48 => extra_for::<48>(model, &w, x.as_ptr(), dst, stride),
+                                128 => extra_for::<128>(model, &w, x.as_ptr(), dst, stride),
+                                384 => extra_for::<384>(model, &w, x.as_ptr(), dst, stride),
+                                _ => unreachable!(),
+                            }
                         }
-                    }
-                    for (i, (a, b)) in expected.iter().zip(amd).enumerate() {
-                        assert_eq!(a.to_bits(), b.to_bits(), "AMD 19h k={k} i={i}");
+                        for (i, (a, b)) in expected.iter().zip(amd).enumerate() {
+                            assert_eq!(a.to_bits(), b.to_bits(), "AMD k={k} i={i}");
+                        }
                     }
                 }
                 for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
@@ -525,7 +550,8 @@ fn profile_eight() {
 }
 
 #[test]
-fn four_rows_matches_split_at_worker_boundaries() {
+fn amd_tiles_match_split_at_worker_boundaries() {
+    check_rows::<5>();
     check_rows::<6>();
     check_rows::<7>();
     check_rows::<8>();
@@ -540,41 +566,42 @@ fn check_rows<const C: usize>() {
     };
     let w: std::vec::Vec<_> = (0..8192 * 96).map(block).collect();
     let x: [[Block; 96]; C] = core::array::from_fn(|c| core::array::from_fn(|i| block(i + c * 73)));
-    for n in [48, 96, 128, 144, 288, 384, 8192] {
-        let stride = n + 3;
-        let mut reference = std::vec![f32::NAN; stride * C];
-        let mut actual = reference.clone();
-        let weights = &w[..n * 96];
-        unsafe {
-            nano_split(
-                weights,
-                x.as_flattened(),
-                reference.as_mut_ptr().add(1),
-                C,
-                stride,
-            );
-            if !Cpu::Amd19.four_rows(C, n) {
-                assert!(C == 7 && n == 48);
-                continue;
+    for model in [Cpu::Amd19, Cpu::Amd1a] {
+        for n in [24, 48, 96, 128, 144, 288, 384, 8192] {
+            let stride = n + 3;
+            let mut reference = std::vec![f32::NAN; stride * C];
+            let mut actual = reference.clone();
+            let weights = &w[..n * 96];
+            unsafe {
+                nano_split(
+                    weights,
+                    x.as_flattened(),
+                    reference.as_mut_ptr().add(1),
+                    C,
+                    stride,
+                );
+                if !model.four_rows(C, n) && !model.three_rows(C, n) {
+                    continue;
+                }
+                assert!(model.use_pairs(C, n));
+                project::<C>(
+                    model,
+                    weights,
+                    x.as_ptr().cast(),
+                    actual.as_mut_ptr().add(1),
+                    stride,
+                );
             }
-            assert!(Cpu::Amd19.use_pairs(C, n));
-            project::<C>(
-                Cpu::Amd19,
-                weights,
-                x.as_ptr().cast(),
-                actual.as_mut_ptr().add(1),
-                stride,
-            );
-        }
-        for (a, b) in actual
-            .chunks_exact(stride)
-            .zip(reference.chunks_exact(stride))
-        {
-            assert!(a[0].is_nan() && a[n + 1..].iter().all(|v| v.is_nan()));
-            assert!(a[1..=n]
-                .iter()
-                .zip(&b[1..=n])
-                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+            for (a, b) in actual
+                .chunks_exact(stride)
+                .zip(reference.chunks_exact(stride))
+            {
+                assert!(a[0].is_nan() && a[n + 1..].iter().all(|v| v.is_nan()));
+                assert!(a[1..=n]
+                    .iter()
+                    .zip(&b[1..=n])
+                    .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+            }
         }
     }
 }
