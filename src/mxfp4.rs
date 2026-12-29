@@ -176,6 +176,45 @@ fn reduce4([a0, a1, a2, a3]: [Partial; 4]) -> [i32; 4] {
     target_feature = "avx512vbmi"
 ))]
 #[inline(always)]
+fn quad_dots(blocks: [&[u8; 17]; 4], a: &[i8; 32]) -> [i32; 4] {
+    use core::arch::x86_64::*;
+    // SAFETY: each 128-bit lane holds exactly one packed block, minus
+    // the scale byte. Both halves of a have 16 readable bytes.
+    unsafe {
+        let [a0, a1, a2, a3] = blocks.map(|b| _mm_loadu_si128(b.as_ptr().add(1).cast()));
+        let q = _mm512_inserti32x4::<3>(
+            _mm512_inserti32x4::<2>(_mm512_inserti32x4::<1>(_mm512_castsi128_si512(a0), a1), a2),
+            a3,
+        );
+        let lo = _mm512_broadcast_i32x4(_mm_loadu_si128(a.as_ptr().cast()));
+        let hi = _mm512_broadcast_i32x4(_mm_loadu_si128(a.as_ptr().add(16).cast()));
+        let bias = _mm512_set1_epi8(12);
+        // Four identical tables let VPERMB ignore the adjacent nibble.
+        let lut = _mm512_add_epi8(
+            bias,
+            _mm512_broadcast_i32x4(_mm_loadu_si128(LUT.as_ptr().cast())),
+        );
+        let zero = _mm512_setzero_si512();
+        let corr = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, bias, lo), bias, hi);
+        let low = _mm512_permutexvar_epi8(q, lut);
+        let high = _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut);
+        let d = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, low, lo), high, hi);
+        let v = _mm512_sub_epi32(d, corr);
+        let h = _mm256_hadd_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v));
+        let sums = _mm_hadd_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h));
+        core::mem::transmute(_mm_shuffle_epi32::<0xd8>(sums))
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "avx512bw",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi"
+))]
+#[inline(always)]
 fn biased_dots(blocks: [&[u8; 17]; 4], a: &[i8; 32]) -> [i32; 4] {
     use core::arch::x86_64::*;
     // SAFETY: four() passes four complete 17-byte blocks.
@@ -207,7 +246,7 @@ fn biased_dots(blocks: [&[u8; 17]; 4], a: &[i8; 32]) -> [i32; 4] {
     all(target_arch = "x86_64", target_feature = "avx2")
 ))]
 #[inline(always)]
-fn four<const K: usize, const BIAS: bool>(tile: &[u8], x: &[Block], scales: &[f32; K]) -> [f32; 4] {
+fn four<const K: usize, const MODE: u8>(tile: &[u8], x: &[Block], scales: &[f32; K]) -> [f32; 4] {
     let mut sums = [0f32; 4];
     for (k, a) in x.iter().take(K).enumerate() {
         let blocks: [&[u8; 17]; 4] = core::array::from_fn(|r| {
@@ -222,7 +261,9 @@ fn four<const K: usize, const BIAS: bool>(tile: &[u8], x: &[Block], scales: &[f3
             target_feature = "avx512vnni",
             target_feature = "avx512vbmi"
         ))]
-        let dots = if BIAS {
+        let dots = if MODE == 2 {
+            quad_dots(blocks, &a.values)
+        } else if MODE == 1 {
             biased_dots(blocks, &a.values)
         } else {
             reduce4(blocks.map(|b| partial(&b[1..], &a.values)))
@@ -309,13 +350,13 @@ pub fn matvec(weights: &[u8], x: &[Block], out: &mut [f32]) {
 #[inline(always)]
 fn apply(weights: &[u8], x: &[Block], out: &mut [f32], stride: usize) {
     if stride == 24 * 17 {
-        tile::<24, true>(weights, x, out)
+        tile::<24, 1>(weights, x, out)
     } else {
-        tile::<128, true>(weights, x, out)
+        tile::<128, 1>(weights, x, out)
     }
 }
 #[inline(always)]
-fn tile<const K: usize, const BIAS: bool>(weights: &[u8], x: &[Block], out: &mut [f32]) {
+fn tile<const K: usize, const MODE: u8>(weights: &[u8], x: &[Block], out: &mut [f32]) {
     let stride = K * 17;
     let mut scales = [0.; K];
     for (s, a) in scales.iter_mut().zip(x) {
@@ -328,7 +369,7 @@ fn tile<const K: usize, const BIAS: bool>(weights: &[u8], x: &[Block], out: &mut
             all(target_arch = "aarch64", target_feature = "dotprod"),
             all(target_arch = "x86_64", target_feature = "avx2")
         ))]
-        let sums = four::<K, BIAS>(tile, x, &scales);
+        let sums = four::<K, MODE>(tile, x, &scales);
         #[cfg(not(any(
             all(target_arch = "aarch64", target_feature = "dotprod"),
             all(target_arch = "x86_64", target_feature = "avx2")
@@ -427,7 +468,10 @@ fn four_rows_all_packed_bytes() {
             }
         }
         let mut y = [0.; 4];
-        tile::<24, true>(&weights, &x, &mut y);
+        tile::<24, 1>(&weights, &x, &mut y);
+        let mut quad = [0.; 4];
+        tile::<24, 2>(&weights, &x, &mut quad);
+        assert_eq!(quad, y);
         for (row, value) in weights.chunks_exact(24 * 17).zip(y) {
             assert_eq!(value, reference(row, &x));
         }
@@ -750,9 +794,9 @@ fn profile_experts() {
     extern crate std;
     use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
     #[inline(never)]
-    fn run<const K: usize, const BIAS: bool>(w: &[u8], x: &[Block], out: &mut [f32]) {
+    fn run<const K: usize, const MODE: u8>(w: &[u8], x: &[Block], out: &mut [f32]) {
         for (weights, y) in w.chunks_exact(16 * K * 17).zip(out.chunks_exact_mut(16)) {
-            tile::<K, BIAS>(weights, x, y);
+            tile::<K, MODE>(weights, x, y);
         }
     }
     fn compare<const K: usize>(rows: usize, experts: usize) {
@@ -768,18 +812,20 @@ fn profile_experts() {
             scale: 0x2600u16.to_le_bytes(),
             values: core::array::from_fn(|i| (i * 31 + k * 83) as i8),
         });
-        let mut outputs = [vec![f32::NAN; n], vec![f32::NAN; n]];
-        let mut times = [Vec::new(), Vec::new()];
-        for r in 0..18 {
-            for i in [r % 2, 1 - r % 2] {
+        let mut outputs = [vec![f32::NAN; n], vec![f32::NAN; n], vec![f32::NAN; n]];
+        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+        for r in 0..21 {
+            for i in [r % 3, (r + 1) % 3, (r + 2) % 3] {
                 let start = Instant::now();
                 if i == 0 {
-                    run::<K, false>(&w, &x, &mut outputs[i]);
+                    run::<K, 0>(&w, &x, &mut outputs[i]);
+                } else if i == 1 {
+                    run::<K, 1>(&w, &x, &mut outputs[i]);
                 } else {
-                    run::<K, true>(&w, &x, &mut outputs[i]);
+                    run::<K, 2>(&w, &x, &mut outputs[i]);
                 }
                 black_box(&outputs[i]);
-                if r >= 2 {
+                if r >= 3 {
                     times[i].push(start.elapsed().as_nanos());
                 }
             }
@@ -788,13 +834,14 @@ fn profile_experts() {
             .iter()
             .zip(&outputs[1])
             .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
-        let [old, bias] = times.map(|mut t| {
+        assert_eq!(outputs[1], outputs[2]);
+        let [old, bias, quad] = times.map(|mut t| {
             t.sort_unstable();
-            (t[7] + t[8]) as f64 / (2 * n) as f64
+            (t[8] + t[9]) as f64 / (2 * n) as f64
         });
         println!(
-            "MXFP4 K={K} experts={experts} ns/row old={old:.1} bias={bias:.1} speedup={:.3}",
-            old / bias
+            "MXFP4 K={K} experts={experts} ns/row old={old:.1} bias={bias:.1} quad={quad:.1} speedup_vs_bias={:.3}",
+            bias / quad
         );
     }
     for experts in [1, 32] {
