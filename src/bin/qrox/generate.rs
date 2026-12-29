@@ -145,6 +145,7 @@ struct Execution {
     grouped: bool,
     wide: bool,
     prefill120: bool,
+    prefill480: bool,
     prefill240: bool,
     prefill_tail: bool,
     pool_tails: bool,
@@ -478,6 +479,7 @@ pub fn run(
     let verify72 = flags("QROX_VERIFY72", "0")?;
     let six12 = flags("QROX_SIX12", "0")?;
     let ffn36 = flags("QROX_FFN36", "0")?;
+    let prefill480 = flags("QROX_PREFILL480", "0")?;
     let prefill240 = flags("QROX_PREFILL240", "0")?;
     let prefill_tail = flags("QROX_PREFILL_TAIL", "0")?;
     let pool_partial = flags("QROX_POOL_PARTIAL", "0")?;
@@ -1219,6 +1221,7 @@ pub fn run(
             six12: six && six12[round % six12.len()],
             ffn36: ffn36[round % ffn36.len()],
             wide: wide[round % wide.len()],
+            prefill480: prefill480[round % prefill480.len()],
             prefill240: prefill240[round % prefill240.len()],
             prefill_tail: prefill_tail[round % prefill_tail.len()],
             pool_attn: pool_attn[round % pool_attn.len()],
@@ -1320,6 +1323,7 @@ pub fn run(
         println!("draft_bridge={}", execution.bridge);
         println!("draft_retry={}", execution.retry);
         println!("ffn30={}", execution.wide);
+        println!("prefill480={}", execution.prefill480);
         println!("prefill240={}", execution.prefill240);
         println!("prefill_tail={}", execution.prefill_tail);
         println!("prefill120={}", execution.prefill120);
@@ -1559,13 +1563,18 @@ fn cache_only<const N: usize>(
 // Preserve fixed verification widths. Only wide prompt tiles can merge
 // their remainder, and six or fewer positions already have a direct path.
 fn ffn_width(limit: usize, remaining: usize, merge: bool) -> Option<usize> {
-    assert!(matches!(limit, 12 | 18 | 24 | 30 | 36 | 72 | 120 | 240));
+    assert!(matches!(
+        limit,
+        12 | 18 | 24 | 30 | 36 | 72 | 120 | 240 | 480
+    ));
     if remaining >= limit {
         Some(limit)
     } else if limit < 120 {
         None
     } else if merge {
         (remaining > 6).then_some(remaining)
+    } else if remaining >= 240 {
+        Some(240)
     } else if remaining >= 120 {
         Some(120)
     } else {
@@ -1582,7 +1591,7 @@ fn prompt_tail_widths_preserve_verification_and_sequence_boundaries() {
                 (remaining >= limit).then_some(limit)
             );
         }
-        for limit in [120, 240] {
+        for limit in [120, 240, 480] {
             let merged = ffn_width(limit, remaining, true);
             assert_eq!(merged, (remaining > 6).then_some(remaining.min(limit)));
             if remaining % 6 == 0 {
@@ -1590,6 +1599,8 @@ fn prompt_tail_widths_preserve_verification_and_sequence_boundaries() {
             }
         }
     }
+    assert_eq!(ffn_width(480, 476, false), Some(240));
+    assert_eq!(ffn_width(480, 476, true), Some(476));
     assert_eq!(ffn_width(240, 236, false), Some(120));
     assert_eq!(ffn_width(240, 116, false), Some(30));
     assert_eq!(ffn_width(120, 26, false), None);
@@ -1680,7 +1691,10 @@ fn tile_block<A: Attention, const N: usize>(
             let start = Instant::now();
             #[cfg(unix)]
             let _sample = FaultSample::begin();
-            let outputs = if columns == 240 {
+            let outputs = if columns == 480 {
+                m.ffn
+                    .grouped_many::<480, 3840>(std::array::from_fn(|i| &branches[i].input))
+            } else if columns == 240 {
                 m.ffn
                     .grouped_many::<240, 1920>(std::array::from_fn(|i| &branches[i].input))
             } else if columns == 120 {
@@ -3978,6 +3992,8 @@ impl Model {
             N * (end - pos)
         } else if pos >= seq_prompt && execution.draft36 && N == 1 && end - pos == 36 {
             36
+        } else if execution.prefill480 && pos < seq_prompt {
+            480
         } else if execution.prefill240 && pos < seq_prompt {
             240
         } else if execution.prefill120 && pos < seq_prompt {
@@ -4345,7 +4361,9 @@ impl Model {
                 }
             }
         }
-        let prompt_step = if execution.prefill240 && execution.grouped {
+        let prompt_step = if execution.prefill480 && execution.grouped {
+            480
+        } else if execution.prefill240 && execution.grouped {
             240
         } else if execution.prefill120 && execution.grouped {
             120
@@ -5497,7 +5515,15 @@ fn prefill_preserves_residuals_across_cache_updates() {
         }
         // Cover a full prompt tile followed by partial tiles and up to five
         // scalar positions, continuing the same GDN / attention cache.
-        for (columns, len) in [(0, 9), (0, 4), (30, 35), (120, 161), (240, 476), (120, 127)] {
+        for (columns, len) in [
+            (0, 9),
+            (0, 4),
+            (30, 35),
+            (120, 161),
+            (240, 476),
+            (480, 487),
+            (120, 127),
+        ] {
             let mut tile: Vec<Position<1>> = samples()
                 .into_iter()
                 .flatten()

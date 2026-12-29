@@ -1704,7 +1704,7 @@ impl Layer {
     #[cfg(feature = "runtime")]
     pub fn grouped_tail(&self, x: &[&[f32; 2048]]) -> Vec<[f32; 2048]> {
         use rayon::prelude::*;
-        assert!(!x.is_empty() && x.len() <= 240);
+        assert!(!x.is_empty() && x.len() <= 480);
         let (chunks, tail) = x.as_chunks::<6>();
         let columns = SHARED_COLUMNS.get();
         let overlap = (columns || SHARED_TAIL.get()) && !tail.is_empty();
@@ -1719,7 +1719,11 @@ impl Layer {
                     .par_iter()
                     .map(|a| std::array::from_fn(|i| quant(&a.as_chunks::<256>().0[i])))
                     .collect();
-                self.run_jobs::<1920>(&top, &inputs, x.len() * 8)
+                if x.len() > 240 {
+                    self.run_jobs::<3840>(&top, &inputs, x.len() * 8)
+                } else {
+                    self.run_jobs::<1920>(&top, &inputs, x.len() * 8)
+                }
             },
             || {
                 let full = || {
@@ -1776,7 +1780,7 @@ impl Layer {
         x: [&[f32; 2048]; N],
     ) -> Vec<[f32; 2048]> {
         use rayon::prelude::*;
-        assert!(N % 6 == 0 && N <= 240 && J == N * 8);
+        assert!(N % 6 == 0 && N <= 480 && J == N * 8);
         let (mut out, shared) = rayon::join(
             || {
                 let top = self.choose(x);
@@ -3535,6 +3539,97 @@ fn profile_ledger_queue() {
 #[ignore = "IQ4_XS pass width on recorded 240-position routes"]
 fn profile_ledger_iq8() {
     measure_ledger(true);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "480 positions from recorded ledger routes"]
+fn profile_prefill480() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    let data = include_bytes!("../../../profiles/m1-qwen4/ledger.routes");
+    pool.broadcast(|_| {
+        SHARE_Q45.set(true);
+        SHARE_IQ4.set(true);
+        EXPERT8.set(true);
+        EXPERT_QUEUE.set(true);
+        IQ4_8.set(true);
+        IQ4_PACK.set(q6::HAS_LANES16);
+        IQ4_LANES16.set(q6::HAS_LANES16);
+        Q45_LANES16.set(q6::HAS_LANES16);
+        LANES16.set(q6::HAS_LANES16);
+        PANEL_MIN.set(12);
+    });
+    for (id, kind, size) in [(0, 23, 136), (3, 12, 144), (7, 13, 176), (12, 14, 210)] {
+        let layer = synthetic_ffn(kind, size);
+        let mut us = [vec![], vec![]];
+        let mut groups = [0; 2];
+        for round in 0..10 {
+            let start = id * 4096 + (round % 2) * 256;
+            let top: Vec<[(usize, f32); 8]> = data[start..start + 3840]
+                .chunks_exact(8)
+                .map(|ids| std::array::from_fn(|j| (ids[j] as usize, (8 - j) as f32 / 36.)))
+                .collect();
+            let inputs: Vec<[Input; 8]> = (0..480)
+                .map(|i| {
+                    std::array::from_fn(|j| {
+                        quant(&quant_fixture((3840 * round + 8 * i + j + 1) as u32))
+                    })
+                })
+                .collect();
+            let mut expected = None;
+            for step in 0..2 {
+                let mode = (round + step) % 2;
+                let n = [240, 480][mode];
+                if round >= 2 {
+                    for batch in top.chunks(n) {
+                        let mut seen = [false; 256];
+                        for &(e, _) in batch.as_flattened() {
+                            seen[e] = true;
+                        }
+                        groups[mode] += seen.into_iter().filter(|v| *v).count();
+                    }
+                }
+                let now = std::time::Instant::now();
+                let results = pool.install(|| {
+                    if mode == 0 {
+                        vec![
+                            layer.expert_jobs::<1920>(&top[..240], &inputs[..240]),
+                            layer.expert_jobs::<1920>(&top[240..], &inputs[240..]),
+                        ]
+                    } else {
+                        vec![layer.expert_jobs::<3840>(&top, &inputs)]
+                    }
+                });
+                if round >= 2 {
+                    us[mode].push(now.elapsed().as_micros());
+                }
+                let bits: Vec<_> = results
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .map(|v| {
+                        assert!(v.is_finite());
+                        v.to_bits()
+                    })
+                    .collect();
+                assert_eq!(bits.len(), 480 * 2048);
+                if let Some(ref prev) = expected {
+                    assert!(prev == &bits, "layer {id} round {round}");
+                } else {
+                    expected = Some(bits);
+                }
+            }
+        }
+        let [a, b] = us.map(|mut t| {
+            t.sort_unstable();
+            (t[3] + t[4]) / 2
+        });
+        println!("prefill480 id={id} kind={kind} groups={groups:?} split_us={a} joint_us={b} speedup={:.3}",a as f64/b as f64);
+    }
 }
 
 #[cfg(all(test, feature = "runtime"))]

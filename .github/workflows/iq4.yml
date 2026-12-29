@@ -2,6 +2,10 @@ name: Rust IQ4_XS grouped experts
 on:
   workflow_dispatch:
     inputs:
+      prefill480:
+        description: Replay 480 positions of ledger routes against two 240 batches
+        type: boolean
+        default: false
       epyc_only:
         description: Skip non-EPYC hosts before building
         type: boolean
@@ -101,6 +105,11 @@ jobs:
           if [[ "${{ inputs.epyc_only }}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
           export RUSTFLAGS="-C target-cpu=native"
           rustc -C target-cpu=native --print cfg | grep -E 'avx512(vnni|bw)' || true
+          if [[ "${{ inputs.prefill480 }}" == true ]]; then
+            cargo test --locked --release --bin qrox prompt_tail_widths
+            cargo test --locked --release --bin qrox profile_prefill480 -- --ignored --nocapture
+            exit 0
+          fi
           if [[ "${{ inputs.down_sum }}" == true ]]; then
             cargo test --locked --release --bin qrox down_sum_matches_router_order
             for i in 1 2 3; do
