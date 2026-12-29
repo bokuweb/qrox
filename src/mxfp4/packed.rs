@@ -256,7 +256,7 @@ unsafe fn dot_many_scales<
                     let u = _mm512_set1_epi32(xp.add(j * 4).cast::<i32>().read_unaligned());
                     let v = _mm512_set1_epi32(xp.add(j * 4 + 16).cast::<i32>().read_unaligned());
                     // Test a second independent pair for the latter 16 products.
-                    if MODE >= 4 && j >= 2 {
+                    if matches!(MODE, 4 | 5) && j >= 2 {
                         lo2[c] = _mm512_dpbusd_epi32(lo2[c], l, u);
                         hi2[c] = _mm512_dpbusd_epi32(hi2[c], h, v);
                         continue;
@@ -309,10 +309,22 @@ unsafe fn dot_many_scales<
                     }
                 };
                 let mut total = _mm512_add_epi32(lo[col], hi[col]);
-                if MODE >= 4 {
+                if matches!(MODE, 4 | 5) {
                     total = _mm512_add_epi32(total, _mm512_add_epi32(lo2[col], hi2[col]));
                 }
-                let dots = _mm512_sub_epi32(total, _mm512_set1_epi32(corr));
+                let corr = if MODE == 6 && !READY {
+                    // Sum the eight signed VNNI partials without a round trip via GPRs.
+                    let a = &*x[col].add(k);
+                    let ax = _mm256_loadu_si256(a.values.as_ptr().cast());
+                    let c = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(12), ax);
+                    let halves =
+                        _mm_add_epi32(_mm256_castsi256_si128(c), _mm256_extracti128_si256::<1>(c));
+                    let pairs = _mm_add_epi32(halves, _mm_shuffle_epi32::<0x4e>(halves));
+                    _mm512_broadcast_i32x4(_mm_add_epi32(pairs, _mm_shuffle_epi32::<0xb1>(pairs)))
+                } else {
+                    _mm512_set1_epi32(corr)
+                };
+                let dots = _mm512_sub_epi32(total, corr);
                 let scale = _mm512_mul_ps(_mm512_castsi512_ps(bits), _mm512_set1_ps(scale));
                 sum[col] = _mm512_add_ps(sum[col], _mm512_mul_ps(scale, _mm512_cvtepi32_ps(dots)));
             }
@@ -862,13 +874,14 @@ fn profile_scales() {
         for (j, e) in w[256..].iter_mut().enumerate() {
             *e = (base + j) as u8;
         }
-        let mut y = [[0f32; 16]; 6];
+        let mut y = [[0f32; 16]; 7];
         run::<0>(&w, &x, &mut y[0]);
         run::<1>(&w, &x, &mut y[1]);
         run::<2>(&w, &x, &mut y[2]);
         run::<3>(&w, &x, &mut y[3]);
         run::<4>(&w, &x, &mut y[4]);
         run::<5>(&w, &x, &mut y[5]);
+        run::<6>(&w, &x, &mut y[6]);
         for v in y {
             assert_eq!(
                 v.map(f32::to_bits),
@@ -898,10 +911,10 @@ fn profile_scales() {
                     };
                 }
             }
-            let mut out = core::array::from_fn::<_, 6, _>(|_| vec![f32::NAN; n]);
-            let mut times = core::array::from_fn::<_, 6, _>(|_| Vec::new());
-            for r in 0..36 {
-                for mode in (0..6).map(|i| (r + i) % 6) {
+            let mut out = core::array::from_fn::<_, 7, _>(|_| vec![f32::NAN; n]);
+            let mut times = core::array::from_fn::<_, 7, _>(|_| Vec::new());
+            for r in 0..42 {
+                for mode in (0..7).map(|i| (r + i) % 7) {
                     let start = Instant::now();
                     match mode {
                         0 => run::<0>(black_box(a), &x, &mut out[mode]),
@@ -909,10 +922,11 @@ fn profile_scales() {
                         2 => run::<2>(black_box(a), &x, &mut out[mode]),
                         3 => run::<3>(black_box(a), &x, &mut out[mode]),
                         4 => run::<4>(black_box(a), &x, &mut out[mode]),
-                        _ => run::<5>(black_box(a), &x, &mut out[mode]),
+                        5 => run::<5>(black_box(a), &x, &mut out[mode]),
+                        _ => run::<6>(black_box(a), &x, &mut out[mode]),
                     }
                     black_box(&out[mode]);
-                    if r >= 6 {
+                    if r >= 7 {
                         times[mode].push(start.elapsed().as_nanos());
                     }
                 }
@@ -923,13 +937,13 @@ fn profile_scales() {
                     .zip(candidate)
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
-            let [old, lut, guard, linear, four, both] = times.map(|mut t| {
+            let [old, lut, guard, linear, four, both, vector] = times.map(|mut t| {
                 t.sort_unstable();
-                (t[14] + t[15]) as f64 / (2 * n) as f64
+                t[17] as f64 / n as f64
             });
             println!(
-                "scale K={k} experts={experts} ns/row old={old:.2} lut={lut:.2} guard={guard:.2} linear={linear:.2} four={four:.2} both={both:.2} ratios={:.3}/{:.3}/{:.3}/{:.3}/{:.3}",
-                old/lut, old/guard, old/linear, old/four, old/both
+                "scale K={k} experts={experts} ns/row old={old:.2} lut={lut:.2} guard={guard:.2} linear={linear:.2} four={four:.2} both={both:.2} vector={vector:.2} ratios={:.3}/{:.3}/{:.3}/{:.3}/{:.3}/{:.3}",
+                old/lut, old/guard, old/linear, old/four, old/both, old/vector
             );
         }
     }
