@@ -460,6 +460,7 @@ thread_local! {
     pub(super) static Q45_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q45_LANES32: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_LANES32: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static IQ4_LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static PANEL_MIN: std::cell::Cell<usize> = const {std::cell::Cell::new(16)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -625,12 +626,14 @@ impl Matrix {
                 _ => false,
             }
         {
-            if matches!(self.0, 12 | 13) && Q45_LANES32.get() {
+            if matches!(self.0, 12 | 13) && Q45_LANES32.get() || self.0 == 14 && Q6_LANES32.get() {
                 while x.len() - offset >= 32 {
                     let end = offset + 32;
                     let src = &x[offset..end];
                     let dst = &mut out[offset..end];
-                    assert!(if self.0 == 12 {
+                    assert!(if self.0 == 14 {
+                        q6::matvec_lanes32(weights, src, dst)
+                    } else if self.0 == 12 {
                         q45::matvec_lanes32::<144, K, R>(weights, src, dst)
                     } else {
                         q45::matvec_lanes32::<176, K, R>(weights, src, dst)
@@ -3521,7 +3524,8 @@ fn measure_ledger(iq8: bool) {
     let hot = !iq8 && std::env::var_os("QROX_PROFILE_HOT").is_some();
     let pack = iq8 && std::env::var("QROX_PROFILE_PACK").as_deref() == Ok("1");
     let dual = iq8 && std::env::var("QROX_PROFILE_DUAL32").as_deref() == Ok("1");
-    let tails = dual || iq8 && std::env::var("QROX_PROFILE_TAIL16").as_deref() == Ok("1");
+    let q6dual = iq8 && std::env::var("QROX_PROFILE_Q6_DUAL32").as_deref() == Ok("1");
+    let tails = dual || q6dual || iq8 && std::env::var("QROX_PROFILE_TAIL16").as_deref() == Ok("1");
     let lanes = tails || iq8 && std::env::var("QROX_PROFILE_IQ16").as_deref() == Ok("1");
     assert!(!lanes || q6::HAS_LANES16);
     assert!(iq8 || real.is_some());
@@ -3594,7 +3598,8 @@ fn measure_ledger(iq8: bool) {
                     IQ4_LANES16.set(tails || lanes && mode & 1 != 0);
                     if tails {
                         Q45_LANES32.set(dual && mode & 1 != 0);
-                        PANEL_MIN.set(if dual {
+                        Q6_LANES32.set(q6dual && mode & 1 != 0);
+                        PANEL_MIN.set(if dual || q6dual {
                             [16, 16, 12, 12][mode]
                         } else {
                             [16, 14, 12, 10][mode]
@@ -3632,7 +3637,7 @@ fn measure_ledger(iq8: bool) {
             t.sort_unstable();
             (t[3] + t[4]) / 2
         });
-        let modes = if dual {
+        let modes = if dual || q6dual {
             "p16_p32_tail16_tail32"
         } else if hot {
             "queue_balance_hot96_hot32"

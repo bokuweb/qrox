@@ -34,6 +34,10 @@ on:
         description: Compare gate and up scheduling on recorded routes with synthetic weights
         type: boolean
         default: false
+      q6dual32:
+        description: Compare paired Q6_K panels on recorded prompt routes
+        type: boolean
+        default: false
       dual32:
         description: Compare paired Q4_K/Q5_K panels on recorded prompt routes
         type: boolean
@@ -142,12 +146,15 @@ jobs:
             done
             exit 0
           fi
-          if [[ "${{ inputs.dual32 }}" == true || "${{ inputs.tail16 }}" == true || "${{ inputs.iq16 }}" == true || "${{ inputs.iq8 }}" == true || "${{ inputs.iqpack }}" == true ]]; then
+          if [[ "${{ inputs.q6dual32 }}" == true || "${{ inputs.dual32 }}" == true || "${{ inputs.tail16 }}" == true || "${{ inputs.iq16 }}" == true || "${{ inputs.iq8 }}" == true || "${{ inputs.iqpack }}" == true ]]; then
             if [[ "${{ inputs.tail16 }}" == true ]]; then export QROX_PROFILE_TAIL16=1; fi
             if [[ "${{ inputs.iq16 }}" == true ]]; then export QROX_PROFILE_IQ16=1; fi
             if [[ "${{ inputs.iqpack }}" == true ]]; then export QROX_PROFILE_PACK=1; fi
             if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
-            if [[ "${{ inputs.dual32 }}" == true ]]; then
+            if [[ "${{ inputs.q6dual32 }}" == true ]]; then
+              export QROX_PROFILE_Q6_DUAL32=1
+              cargo test --locked --release --lib dual_panels_match_individual_rows
+            elif [[ "${{ inputs.dual32 }}" == true ]]; then
               export QROX_PROFILE_DUAL32=1
               cargo test --locked --release --lib dual_panels_match_individual_rows
             fi

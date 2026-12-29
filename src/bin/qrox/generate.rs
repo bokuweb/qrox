@@ -563,6 +563,7 @@ pub fn run(
     let single45_flags = flags("QROX_SINGLE45", "0")?;
     let q45_two_flags = flags("QROX_Q45_TWO", "0")?;
     let column_flags = flags("QROX_Q45_COLUMNS", "0")?;
+    let q6_lanes32 = flags("QROX_Q6_LANES32", "0")?;
     let q45_lanes32 = flags("QROX_Q45_LANES32", "0")?;
     let q45_lanes16 = flags("QROX_Q45_LANES16", "0")?;
     let iq4_lanes16 = flags("QROX_IQ4_LANES16", "0")?;
@@ -1036,14 +1037,16 @@ pub fn run(
         println!("iq4_pack={iq4_pack} iq4_planes={iq4_planes} iq4_fold={iq4_fold} iq4_blocks4={iq4_blocks4}");
         let iq4 = iq4_planes || share_iq4[round % share_iq4.len()];
         println!("share_iq4={iq4}");
-        let lanes = lanes16[round % lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
+        let dual6 = q6_lanes32[round % q6_lanes32.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
+        let lanes =
+            dual6 || lanes16[round % lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
         let dual = q45_lanes32[round % q45_lanes32.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
         let q45_lanes = dual
             || q45_lanes16[round % q45_lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
         let iq4_lanes =
             iq4_lanes16[round % iq4_lanes16.len()] && qrox::q6::HAS_LANES16 && !chunk_groups;
         let panel_min = panel_min[round % panel_min.len()];
-        println!("q6_lanes16={lanes} q45_lanes16={q45_lanes} q45_lanes32={dual} iq4_lanes16={iq4_lanes} panel_min={panel_min}");
+        println!("q6_lanes16={lanes} q45_lanes16={q45_lanes} q45_lanes32={dual} iq4_lanes16={iq4_lanes} panel_min={panel_min} q6_lanes32={dual6}");
         let panels = panel_flags[round % panel_flags.len()] && !chunk_groups;
         let iq8 = iq4 && !chunk_groups && iq8_flags[round % iq8_flags.len()];
         let eight = expert8[round % expert8.len()] && !chunk_groups;
@@ -1088,6 +1091,7 @@ pub fn run(
             });
             crate::moe::Q45_COLUMNS.set(q45_columns);
             crate::moe::Q45_LANES32.set(dual);
+            crate::moe::Q6_LANES32.set(dual6);
             crate::moe::Q45_LANES16.set(q45_lanes);
             crate::moe::IQ4_LANES16.set(iq4_lanes);
             crate::moe::ROW_CACHE.set(panels);
