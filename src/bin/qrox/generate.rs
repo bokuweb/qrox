@@ -5568,36 +5568,38 @@ fn prefill_preserves_residuals_across_cache_updates() {
         );
 
         // Six independent caches with a partial tile after the full tile.
-        let mut serial: [A::Cache; 6] = Default::default();
-        let mut batched: [A::Cache; 6] = Default::default();
-        let mut tile: Vec<Position<6>> = samples()
-            .into_iter()
-            .cycle()
-            .take(49)
-            .map(|x| (x.try_into().unwrap(), [[0.; 2048]; 6]))
-            .collect();
-        let mut expected = tile.clone();
-        for (rows, _) in &mut expected {
-            for (state, row) in serial.iter_mut().zip(rows) {
-                m.step(state, row);
+        for columns in [240, 480] {
+            let mut serial: [A::Cache; 6] = Default::default();
+            let mut batched: [A::Cache; 6] = Default::default();
+            let mut tile: Vec<Position<6>> = samples()
+                .into_iter()
+                .cycle()
+                .take(columns / 6 + 9)
+                .map(|x| (x.try_into().unwrap(), [[0.; 2048]; 6]))
+                .collect();
+            let mut expected = tile.clone();
+            for (rows, _) in &mut expected {
+                for (state, row) in serial.iter_mut().zip(rows) {
+                    m.step(state, row);
+                }
             }
+            tile_block(
+                &m,
+                &mut batched,
+                &mut tile,
+                &mut Default::default(),
+                Schedule::Grouped { parallel_mix: true },
+                columns,
+                true,
+                false,
+                false,
+                None,
+            );
+            assert!(
+                tile == expected,
+                "six-sequence residual mismatch at layer {layer} width={columns}"
+            );
         }
-        tile_block(
-            &m,
-            &mut batched,
-            &mut tile,
-            &mut Default::default(),
-            Schedule::Grouped { parallel_mix: true },
-            240,
-            true,
-            false,
-            false,
-            None,
-        );
-        assert!(
-            tile == expected,
-            "six-sequence residual mismatch at layer {layer}"
-        );
     }
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)
