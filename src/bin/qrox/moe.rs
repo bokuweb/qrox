@@ -520,6 +520,7 @@ thread_local! {
     pub(super) static PANEL_MIN: std::cell::Cell<usize> = const {std::cell::Cell::new(16)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static LIVE_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARED_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static PROMPT_PAR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARED_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1945,21 +1946,34 @@ impl Layer {
     }
 
     #[cfg(feature = "runtime")]
-    // Keep the six-wide router and shared projection, but never fetch
+    // Keep the six-wide router, but never fetch
     // routed expert weights for padding. Return rows in live lane order.
     pub fn grouped_live(&self, x: [&[f32; 2048]; 6], live: &[usize]) -> Vec<[f32; 2048]> {
-        let (mut out, shared) = rayon::join(
-            || {
-                let top = self.choose(x);
-                let selected: Vec<_> = live.iter().map(|&i| top[i]).collect();
-                let inputs: Vec<_> = live
-                    .iter()
-                    .map(|&i| std::array::from_fn(|j| quant(&x[i].as_chunks::<256>().0[j])))
-                    .collect();
-                self.run_jobs::<48>(&selected, &inputs, live.len() * 8)
-            },
-            || self.shared.project6(x),
-        );
+        let routed = || {
+            let top = self.choose(x);
+            let selected: Vec<_> = live.iter().map(|&i| top[i]).collect();
+            let inputs: Vec<_> = live
+                .iter()
+                .map(|&i| std::array::from_fn(|j| quant(&x[i].as_chunks::<256>().0[j])))
+                .collect();
+            self.run_jobs::<48>(&selected, &inputs, live.len() * 8)
+        };
+        if LIVE_COLUMNS.get() && (2..=5).contains(&live.len()) && !self.shared.packed() {
+            let (mut out, shared) = rayon::join(routed, || {
+                let mut rows = [x[0]; 6];
+                for (row, &i) in rows.iter_mut().zip(live) {
+                    *row = x[i];
+                }
+                self.shared.tail(&rows[..live.len()]).unwrap()
+            });
+            for (dst, row) in out.iter_mut().zip(&shared) {
+                for (v, y) in dst.iter_mut().zip(row) {
+                    *v += y;
+                }
+            }
+            return out;
+        }
+        let (mut out, shared) = rayon::join(routed, || self.shared.project6(x));
         for (dst, &i) in out.iter_mut().zip(live) {
             for (v, row) in dst.iter_mut().zip(&shared) {
                 *v += row[i];
@@ -4497,10 +4511,14 @@ fn profile_real_ffn() {
 #[test]
 #[ignore = "requires QROX_FIRST_SHARD, compares all four- and five-lane tails"]
 fn profile_live_experts() {
-    let mut r = std::io::BufReader::new(
-        std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
-    );
-    let idx = Index::scan(&mut r).unwrap();
+    let synthetic = std::env::var("QROX_PROFILE_SYNTHETIC").as_deref() == Ok("1");
+    let mut real = (!synthetic).then(|| {
+        let mut r = std::io::BufReader::new(
+            std::fs::File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap(),
+        );
+        let idx = Index::scan(&mut r).unwrap();
+        (r, idx)
+    });
     let prefix = std::env::var("QROX_PROFILE_DRAFT_PREFIX").as_deref() == Ok("1");
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
@@ -4509,9 +4527,15 @@ fn profile_live_experts() {
         .unwrap();
     let layers: &[u32] = if prefix { &[0, 7] } else { &[0] };
     for &id in layers {
-        let layer = Layer::load(&mut r, &idx, id).unwrap();
+        let layer = if let Some((r, idx)) = real.as_mut() {
+            Layer::load(r, idx, id).unwrap()
+        } else if id == 0 {
+            synthetic_ffn(23, 136)
+        } else {
+            synthetic_ffn(14, 210)
+        };
         for n in (if prefix { 2 } else { 4 })..=5 {
-            let mut times: [Vec<u128>; 2] = Default::default();
+            let mut times: [Vec<u128>; 3] = Default::default();
             for round in 0..if prefix { 36 } else { 6 } {
                 for mask in
                     (0u32..64).filter(|v| v.count_ones() == n && (!prefix || *v == (1 << n) - 1))
@@ -4520,11 +4544,12 @@ fn profile_live_experts() {
                     let rows: [_; 6] = std::array::from_fn(|i| {
                         crate::gdn::sample(6 * (round * 64 + mask as usize) + i)
                     });
-                    let mut outputs = [Vec::new(), Vec::new()];
-                    for step in 0..2 {
-                        let mode = (round + step) % 2;
+                    let mut outputs = [Vec::new(), Vec::new(), Vec::new()];
+                    for step in 0..3 {
+                        let mode = (round + step) % 3;
                         let now = std::time::Instant::now();
                         outputs[mode] = pool.install(|| {
+                            LIVE_COLUMNS.set(mode == 2);
                             if mode == 0 {
                                 layer.grouped(rows.each_ref())
                             } else {
@@ -4535,20 +4560,22 @@ fn profile_live_experts() {
                             times[mode].push(now.elapsed().as_micros());
                         }
                     }
-                    assert_eq!(outputs[1].len(), live.len());
-                    for (&i, row) in live.iter().zip(&outputs[1]) {
-                        assert!(
-                            outputs[0][i]
-                                .iter()
-                                .zip(row)
-                                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
-                            "mask={mask} lane={i}"
-                        );
+                    for output in &outputs[1..] {
+                        assert_eq!(output.len(), live.len());
+                        for (&i, row) in live.iter().zip(output) {
+                            assert!(
+                                outputs[0][i]
+                                    .iter()
+                                    .zip(row)
+                                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
+                                "mask={mask} lane={i}"
+                            );
+                        }
                     }
                 }
             }
             println!(
-                "layer={id} live={n} full/live median_us={:?}",
+                "layer={id} live={n} full/live/columns median_us={:?}",
                 times.map(|mut t| {
                     t.sort_unstable();
                     t[t.len() / 2]

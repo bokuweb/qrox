@@ -148,7 +148,7 @@ impl Shared {
         }
         (bytes, released)
     }
-    fn packed(&self) -> bool {
+    pub(super) fn packed(&self) -> bool {
         #[cfg(all(
             feature = "runtime",
             target_arch = "x86_64",

@@ -544,6 +544,7 @@ pub fn run(
     let gates = flags("QROX_FUSE_GATE", "0")?;
     let down_sums = flags("QROX_DOWN_SUM", "0")?;
     let sums = flags("QROX_TILE_SUM", "0")?;
+    let live_columns = flags("QROX_LIVE_COLUMNS", "0")?;
     let shared_columns = flags("QROX_SHARED_COLUMNS", "0")?;
     let prompt_par = flags("QROX_PROMPT_PAR", "0")?;
     let shared_tails = flags("QROX_SHARED_TAIL", "0")?;
@@ -919,8 +920,9 @@ pub fn run(
         println!("tile_sum={sum}");
         let prompt_parallel = prompt_par[round % prompt_par.len()];
         let shared_tail = shared_tails[round % shared_tails.len()];
+        let live_cols = live_columns[round % live_columns.len()];
         let batch_columns = shared_columns[round % shared_columns.len()];
-        println!("prompt_parallel={prompt_parallel} shared_tail={shared_tail} shared_columns={batch_columns}");
+        println!("prompt_parallel={prompt_parallel} shared_tail={shared_tail} shared_columns={batch_columns} live_columns={live_cols}");
         let shared_rows = shared_flags[round % shared_flags.len()];
         println!("shared_rows={shared_rows}");
         let down_sum = down_sums[round % down_sums.len()];
@@ -1141,6 +1143,7 @@ pub fn run(
             crate::moe::ROW_CACHE.set(panels);
             crate::moe::PROMPT_PAR.set(prompt_parallel);
             crate::moe::SHARED_TAIL.set(shared_tail);
+            crate::moe::LIVE_COLUMNS.set(live_cols);
             crate::moe::SHARED_COLUMNS.set(batch_columns);
             crate::moe::SIX_SPLIT.set(six_split);
             crate::moe::SIX_PIPE.set(six_pipe);
