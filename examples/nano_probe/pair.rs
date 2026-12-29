@@ -586,3 +586,76 @@ fn nano_launcher() -> Result<std::path::PathBuf> {
         .find(|p| p.is_file())
         .ok_or_else(|| "build qrox before running the replay test".into())
 }
+
+#[test]
+#[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
+fn nano_sequence_eight_real() -> Result<()> {
+    let model = std::env::var_os("QROX_NANO_MODEL").ok_or("set QROX_NANO_MODEL")?;
+    let prompts: Vec<_> = ["id", "nr", "no", "key", "item", "k", "idx", "x"]
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let suffix = ["", ",", ",\"", ",\"ok"][i % 4];
+            format!(r#"[{{"{key}":1,"ok":true}},{{"{key}":2,"ok":true}},{{"{key}":3{suffix}"#)
+        })
+        .collect();
+    let body = json!({"prompt":prompts,"temperature":0,"n_predict":16,
+        "cache_prompt":false,"return_tokens":true});
+    let mut reference = Vec::new();
+    for (mode, limit, panels) in [
+        ("stock", "16", "0"),
+        ("sequence", "16", "0"),
+        ("pair64", "64", "0"),
+        ("panels", "64", "1"),
+        ("plain", "16", "0"),
+    ] {
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let mut cmd = Command::new(nano_launcher()?);
+        let build = if mode == "stock" { "base" } else { "qrox" };
+        cmd.arg(&model)
+            .args(["--nano-server", "8"])
+            .env(
+                "QROX_LLAMA_SERVER",
+                format!("build/{build}/bin/llama-server"),
+            )
+            .env("QROX_PORT", port.to_string())
+            .env("QROX_NANO_HINT_PAIR", limit)
+            .env("QROX_NANO_PANELS", panels)
+            .env_remove("QROX_NANO_COPY")
+            .env_remove("QROX_NANO_MTP")
+            .env_remove("QROX_ADAPT_COPY")
+            .stdout(Stdio::null());
+        for flag in [
+            "MMAP", "MXFP4", "HEAD", "DENSE", "QUEUE", "PIN_Q8", "PIPELINE",
+        ] {
+            cmd.env(format!("QROX_NANO_{flag}"), "1");
+        }
+        if mode != "stock" && mode != "plain" {
+            cmd.env("QROX_NANO_COPY", "7")
+                .env("QROX_NANO_ALIGN", "1")
+                .env("QROX_NANO_CONSENSUS", "sequence");
+        }
+        let mut server = Server(cmd.spawn()?);
+        server.ready(port, Instant::now())?;
+        let start = Instant::now();
+        let result = post_json(port, "completion", body.clone())?;
+        let elapsed = start.elapsed();
+        let replies = result.as_array().ok_or("expected array of completions")?;
+        assert_eq!(replies.len(), prompts.len());
+        for (i, reply) in replies.iter().enumerate() {
+            let ids = reply["tokens"].as_array().ok_or("missing token IDs")?;
+            assert_eq!(ids.len(), 16);
+            if mode == "stock" {
+                reference.push(ids.clone());
+            } else {
+                assert_eq!(ids, &reference[i], "{mode} prompt {i}");
+            }
+            eprintln!("mode={mode} prompt={i} timings={}", reply["timings"]);
+        }
+        eprintln!(
+            "mode={mode} elapsed={elapsed:?} peak_rss={}",
+            server.finish()?
+        );
+    }
+    Ok(())
+}

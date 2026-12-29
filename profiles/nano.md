@@ -1604,3 +1604,58 @@ QROX_NANO_MXFP4=1 QROX_NANO_QUEUE=1 QROX_NANO_HEAD=1 QROX_NANO_DENSE=1 \
 QROX_NANO_PIPELINE=1 QROX_NANO_HINT_PAIR=16 QROX_NANO_PIN_Q8=1 \
 cargo test --locked --example nano_probe nano_mixed_sequence_real -- --ignored --nocapture
 ```
+
+### 8 枠の連番 JSON での先読みと Q8_0 の再利用
+
+`QROX_NANO_HINT_PAIR=64` では、幅 64 までのグラフで選択された Expert の
+UP と DOWN を一緒に先読みする。幅だけで判定するため、短い入力処理にも適用される。
+`QROX_NANO_PANELS=1` は HEAD または DENSE で有効にした K=3072 の
+Q8_0 投影を 9〜64 列でも Rust で処理する。ワーカーの担当範囲を 128 行
+（重み 408 KiB）ずつに区切り、同じ重みで最大 8 列ずつ計算する。
+どちらも明示指定が必要。PACK16 の再配置は不要。
+
+M1 Pro 32 GiB、4 スレッド、Nano MXFP4 実モデル、上記と同じ合成 JSON 8 件。
+入力 184 列、各 16 トークン、temperature 0。CPU のみ、mmap、no-repack、
+no-warmup。サーバーを毎回再起動し、起動を除く 1 回の一括リクエストを測定した。
+qrox では演算トレースとキュー集計を有効にした。投機は sequence、深さ 7、
+ALIGN 有効。生成秒は 8 件の predicted_ms の最大値、演算秒は生成時の
+QROX_OP の合計。標準版は演算トレースなし。
+
+| 実行順 | 入力込み 秒 | 生成 秒 | 生成演算 秒 | うち Expert UP 秒 |
+|---|---:|---:|---:|---:|
+| sequence、先読み 16 | 58.58 | 27.03 | 25.78 | 14.71 |
+| 標準 llama.cpp | 106.80 | 38.31 | — | — |
+| sequence、先読み 64 | 39.97 | 13.73 | 12.96 | 6.67 |
+| 同上 + PANELS | 37.52 | 14.62 | 13.87 | 7.31 |
+| qrox 投機なし、先読み 16 | 40.88 | 14.62 | 14.49 | 6.88 |
+
+全設定で標準版と 128/128 トークン ID が一致。投機なしは幅 8 が 15 回で、
+投機ありと同じ 120 列を評価した。先読み 64 と投機を合わせた場合の
+入力込みの差は投機なしの qrox に対して 0.91 秒。各 1 回のため再現性は未確認。
+
+sequence は 3 設定とも 80/80 採用、生成グラフは順に幅 8、32、16、8、56。
+先読み 16 → 64 で幅 8 の UP も 671.55 → 408.13 µs/Expert に短縮した。
+この幅では先読み条件が同じなので、実行順やページ常駐の影響を除けない。
+PANELS では幅 16、32、56 の Q8_OTHER と Q8_OUTPUT の合計が約 1.93 → 2.06 秒。
+幅 56 で選択された層ごとのユニーク Expert 数の合計も 2739 → 2759 と異なる。
+最終 ID が同じでも中間結果は同一とみなせない。PANELS の既定有効化は見送る。
+
+測定にはローカルの HTTP クライアントを使用した。同じプロンプトを使い、
+標準版を最初に実行して各設定の出力を比較する Rust テストを追加した。
+
+```sh
+cargo build --locked --bin qrox
+QROX_NANO_MODEL=/path/to/Nano-MXFP4.gguf QROX_THREADS=4 QROX_NANO_BATCH_THREADS=4 QROX_TRACE=types QROX_NANO_QUEUE_TRACE=1 cargo test --locked --example nano_probe nano_sequence_eight_real -- --ignored --nocapture
+```
+
+実モデルと切り分けるため、同じ M1 Pro で合成 Q8_0 行列を 1 ワーカー、
+8192 行、K=3072 で測定。8 列ずつ全行を順に処理する Rust 版と、128 行ごとに
+8 列ずつ処理する Rust 版を交互に実行した。予熱後 5 回の中央値は
+16 列 6236 → 6473、32 列 11935 → 11858、56 列 20889 → 20667、
+64 列 23802 → 23618 µs。これは標準 llama.cpp との比較ではない。
+
+```sh
+rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o build/nano-panels-tests
+build/nano-panels-tests nano_panels_keep_worker_boundaries
+build/nano-panels-tests nano_profile_panels --ignored --nocapture
+```

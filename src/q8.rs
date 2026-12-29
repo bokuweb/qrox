@@ -1997,9 +1997,29 @@ pub unsafe extern "C" fn qrox_nano_wide(
     if n == 0
         || n > stride
         || stride > 262144
-        || !(1..=8).contains(&columns)
+        || !(1..=64).contains(&columns)
+        || (columns > 8 && blocks != 96)
         || !matches!(blocks, 24 | 48 | 96 | 128 | 384)
     {
+        return;
+    }
+    if columns > 8 {
+        // 128 rows of Q8_0 occupy 408 KiB. Finish all activation panels
+        // before moving on so a large head does not stream once per panel.
+        for row in (0..n).step_by(128) {
+            let rows = (n - row).min(128);
+            for col in (0..columns).step_by(8) {
+                qrox_nano_wide(
+                    w.add(row * blocks),
+                    x.add(col * blocks),
+                    y.add(col * stride + row),
+                    rows,
+                    (columns - col).min(8),
+                    stride,
+                    blocks,
+                );
+            }
+        }
         return;
     }
     if columns > 1 && blocks == 96 {
@@ -2220,6 +2240,47 @@ fn nano_head_worker_columns() {
 
 #[cfg(test)]
 #[test]
+fn nano_panels_keep_worker_boundaries() {
+    extern crate std;
+    let data: std::vec::Vec<Block> = (0..96 * 133)
+        .map(|i| Block {
+            scale: (0x2000u16 + (i % 127) as u16).to_le_bytes(),
+            values: core::array::from_fn(|j| (i * 57 + j * 31) as i8),
+        })
+        .collect();
+    let mut expected = std::vec![-1.; 64 * 139];
+    for columns in [9, 14, 16, 31, 32, 40, 63, 64] {
+        let mut actual = std::vec![-1.; 64 * 139];
+        unsafe {
+            qrox_nano_wide(
+                data.as_ptr(),
+                data.as_ptr(),
+                actual.as_mut_ptr().add(2),
+                133,
+                columns,
+                139,
+                96,
+            );
+            for c in (0..columns).step_by(8) {
+                qrox_nano_wide(
+                    data.as_ptr(),
+                    data.as_ptr().add(c * 96),
+                    expected.as_mut_ptr().add(2 + c * 139),
+                    133,
+                    (columns - c).min(8),
+                    139,
+                    96,
+                );
+            }
+        }
+        assert!(actual
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
+#[test]
 fn nano_wide_matches_independent_columns() {
     extern crate std;
     let data: std::vec::Vec<Block> = (0..384 * 8)
@@ -2263,3 +2324,54 @@ fn nano_wide_matches_independent_columns() {
     target_feature = "fma"
 ))]
 mod nano8;
+
+#[cfg(test)]
+#[test]
+#[ignore = "synthetic Nano Q8 head, one worker"]
+fn nano_profile_panels() {
+    extern crate std;
+    use std::{hint::black_box, time::Instant, vec};
+    const ROWS: usize = 8192;
+    let data: std::vec::Vec<Block> = (0..96 * ROWS)
+        .map(|i| Block {
+            scale: (0x2000u16 + (i % 127) as u16).to_le_bytes(),
+            values: core::array::from_fn(|j| (i * 57 + j * 31) as i8),
+        })
+        .collect();
+    let mut y = vec![0.; ROWS * 64];
+    for columns in [16, 32, 56, 64] {
+        let mut samples = [[0; 5]; 2];
+        for trial in 0..6 {
+            for mode in [trial % 2, 1 - trial % 2] {
+                let step = if mode == 0 { 8 } else { columns };
+                let start = Instant::now();
+                for c in (0..columns).step_by(step) {
+                    // Both panels are complete. The final write is at ROWS * columns - 1.
+                    unsafe {
+                        qrox_nano_wide(
+                            data.as_ptr(),
+                            data.as_ptr().add(c * 96),
+                            y.as_mut_ptr().add(c * ROWS),
+                            ROWS,
+                            step,
+                            ROWS,
+                            96,
+                        );
+                    }
+                }
+                black_box(&y);
+                if trial > 0 {
+                    samples[mode][trial - 1] = start.elapsed().as_micros();
+                }
+            }
+        }
+        for series in &mut samples {
+            series.sort_unstable();
+        }
+        std::println!(
+            "cols={columns} separate_us={} panel_us={}",
+            samples[0][2],
+            samples[1][2]
+        );
+    }
+}
