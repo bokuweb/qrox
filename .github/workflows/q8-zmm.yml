@@ -132,7 +132,11 @@ jobs:
           fi
           if [ "${{ inputs.reduce_only }}" = "true" ]; then
             rustc --edition 2021 -C target-cpu=native -O --test src/lib.rs -o /tmp/check
-            /tmp/check panel_reduce --include-ignored --nocapture --test-threads=1
+            /tmp/check panel_reduce six_matches_independent_columns --include-ignored --nocapture --test-threads=1
+            export RUSTFLAGS="-C target-cpu=native"
+            for i in 1 2 3; do
+              cargo test --release --locked --bin qrox -- shape_dispatch calibrate_and_split --nocapture --test-threads=1
+            done
             exit 0
           fi
           if [ "${{ inputs.head_only }}" = "true" ]; then

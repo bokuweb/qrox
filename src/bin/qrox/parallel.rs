@@ -922,11 +922,12 @@ pub mod vnni {
         }
         choices
     }
-    const SIX: [SixKernel; 4] = [
+    const SIX: [SixKernel; 5] = [
         q8::packed::apply,
         q8::packed::apply512,
         q8::packed::apply_rows::<2>,
         q8::packed::apply512_rows::<4>,
+        q8::packed::apply512_pairs,
     ];
 
     pub fn select(width: usize) -> Option<SixKernel> {
@@ -949,10 +950,11 @@ pub mod vnni {
             let mut y = vec![[0.; 6]; w.len() / width];
             let mut reference = y.clone();
             assert!(SIX[0](w, &x, &mut reference));
-            let mut times = [[0u128; 5]; 4];
+            let mut times = [[0u128; 5]; SIX.len()];
+            let count = if width == 8 { SIX.len() } else { 4 };
             for round in 0..6 {
-                for offset in 0..4 {
-                    let j = (round + offset) % 4;
+                for offset in 0..count {
+                    let j = (round + offset) % count;
                     let now = Instant::now();
                     assert!(SIX[j](std::hint::black_box(w), &x, &mut y));
                     if round > 0 {
@@ -972,8 +974,12 @@ pub mod vnni {
                 v.sort_unstable();
                 v[2]
             });
-            println!("q8_width={} ns_ymm_zmm_ymm2_zmm4={med:?}", width * 32);
-            let best = (0..4).min_by_key(|&j| med[j]).unwrap();
+            println!(
+                "q8_width={} ns_ymm_zmm_ymm2_zmm4_pairs={:?}",
+                width * 32,
+                &med[..count]
+            );
+            let best = (0..count).min_by_key(|&j| med[j]).unwrap();
             if med[best] * 100 < med[base] * 97 {
                 best
             } else {
@@ -989,8 +995,8 @@ pub mod vnni {
 
     #[test]
     fn shape_dispatch() {
-        SHAPES.set(Some([2, 3, 0]));
-        for (width, idx) in [(8, 2), (128, 3), (256, 0)] {
+        SHAPES.set(Some([4, 3, 0]));
+        for (width, idx) in [(8, 4), (128, 3), (256, 0)] {
             assert!(std::ptr::fn_addr_eq(select(width).unwrap(), SIX[idx]));
         }
         assert!(select(64).is_none());

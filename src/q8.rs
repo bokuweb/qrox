@@ -479,7 +479,7 @@ pub mod packed {
             }
             #[cfg(target_arch = "x86_64")]
             {
-                *y = dot512::<1>(r, p)[0];
+                *y = reduce6(accumulate512::<1>(r, p))[0];
             }
         }
         true
@@ -541,7 +541,10 @@ pub mod packed {
     /// eight-lane FMA chain and the final reduction of the YMM path.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn dot512<const R: usize>(w: &[Block], p: &[impl Columns]) -> [[f32; 6]; R] {
+    fn accumulate512<const R: usize>(
+        w: &[Block],
+        p: &[impl Columns],
+    ) -> [[core::arch::x86_64::__m512; 3]; R] {
         use core::arch::x86_64::*;
         unsafe {
             let mut acc = [[_mm512_setzero_ps(); 3]; R];
@@ -587,7 +590,7 @@ pub mod packed {
                     }
                 }
             }
-            reduce6(acc)
+            acc
         }
     }
 
@@ -738,6 +741,23 @@ pub mod packed {
     pub fn apply512_rows<const R: usize>(w: &[Block], p: &[Six], out: &mut [[f32; 6]]) -> bool {
         apply_zmm::<R>(w, p, out)
     }
+    /// Four packed weight rows with two-row reductions. For the short-width
+    /// calibration path only. The remaining rows use the ordinary kernel.
+    #[cfg(target_arch = "x86_64")]
+    pub fn apply512_pairs(w: &[Block], p: &[Six], out: &mut [[f32; 6]]) -> bool {
+        if p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
+            return false;
+        }
+        let (tiles, tail) = out.as_chunks_mut::<4>();
+        if tiles.is_empty() {
+            return apply512(w, p, tail);
+        }
+        let mut rows = w.chunks_exact(p.len() * 4);
+        for (r, y) in rows.by_ref().zip(tiles) {
+            finish_pairs(accumulate512::<4>(r, p), y);
+        }
+        apply512(rows.remainder(), p, tail)
+    }
     #[cfg(target_arch = "x86_64")]
     pub fn apply_corrected<const R: usize>(
         w: &[Block],
@@ -755,10 +775,10 @@ pub mod packed {
         let (tiles, tail) = out.as_chunks_mut::<R>();
         let mut rows = w.chunks_exact(p.len() * R);
         for (r, y) in rows.by_ref().zip(tiles) {
-            *y = dot512::<R>(r, p);
+            *y = reduce6(accumulate512::<R>(r, p));
         }
         for (r, y) in rows.remainder().chunks_exact(p.len()).zip(tail) {
-            *y = dot512::<1>(r, p)[0];
+            *y = reduce6(accumulate512::<1>(r, p))[0];
         }
         true
     }
@@ -1013,6 +1033,7 @@ mod tests {
                     packed::apply512_rows::<2>,
                     packed::apply512_rows::<3>,
                     packed::apply512_rows::<4>,
+                    packed::apply512_pairs,
                 ] {
                     z.fill([f32::NAN; 6]);
                     assert!(f(&w, &packed, &mut z));
