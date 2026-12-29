@@ -269,6 +269,11 @@ pub mod vnni {
                     baseline.map(|r| r.map(f32::to_bits)),
                     trial.map(|r| r.map(f32::to_bits))
                 );
+                panel.score6_tile::<4, 64, 3>(&input, &mut trial);
+                assert_eq!(
+                    baseline.map(|r| r.map(f32::to_bits)),
+                    trial.map(|r| r.map(f32::to_bits))
+                );
             }
             for pages in [None, Some(&[0, 2][..]), Some(&[2][..])] {
                 assert_eq!(
@@ -286,6 +291,10 @@ pub mod vnni {
             }
             macro_rules! check {
                 ($n:literal) => {
+                    assert_eq!(
+                        panel_chunk::<$n, 64, 4, 3>(&panels, &x[..$n * 64]).unwrap(),
+                        expected[..$n]
+                    );
                     assert_eq!(
                         panel_head::<$n>(&panels, &x[..$n * 64]).unwrap(),
                         expected[..$n]
@@ -309,14 +318,16 @@ pub mod vnni {
     #[ignore = "synthetic 248320-row output layer"]
     fn profile_panel_head() {
         fn measure<const N: usize>(w: &[Block], panels: &[q8::Head16]) {
-            let mut samples = [[0u128; 10]; 4];
+            let mut samples = [[0u128; 10]; 5];
             for rep in 0..12 {
                 let x = &w[rep * 27 + 11..][..N * 64];
-                let mut ids = [[0u64; N]; 4];
-                for j in 0..4 {
-                    let mode = (rep + j) % 4;
+                let mut ids = [[0u64; N]; 5];
+                for j in 0..5 {
+                    let mode = (rep + j) % 5;
                     let start = Instant::now();
-                    ids[mode] = if mode == 3 {
+                    ids[mode] = if mode == 4 {
+                        panel_chunk::<N, 64, 4, 3>(panels, x).unwrap()
+                    } else if mode == 3 {
                         panel_chunk::<N, 16, 4, 3>(panels, x).unwrap()
                     } else if mode == 2 {
                         panel_chunk::<N, 16, 2, 6>(panels, x).unwrap()
@@ -355,7 +366,7 @@ pub mod vnni {
                 (adaptive[4] + adaptive[5]) / 2
             );
             println!(
-                "panel_head N={N} raw/4x6k64/4x6k16/8x3k16 us={med:?} ratio={:.3} samples={samples:?}",
+                "panel_head N={N} raw/4x6k64/4x6k16/8x3k16/8x3k64 us={med:?} ratio={:.3} samples={samples:?}",
                 med[0] as f64 / med[3] as f64
             );
         }
