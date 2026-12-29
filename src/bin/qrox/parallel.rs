@@ -207,6 +207,171 @@ pub mod vnni {
         })
     }
 
+    // Probe existing panels in vocabulary order. A compact probe includes
+    // the neighbors of draft IDs to avoid copying or unpacking any weights.
+    pub fn panel_probe<const N: usize>(
+        w: &[q8::Head16],
+        x: &[Block],
+        draft: &[u64],
+        compact: bool,
+    ) -> std::io::Result<usize> {
+        if !matches!(N, 12 | 18 | 24 | 30 | 36 | 72)
+            || w.len() <= 192
+            || x.len() != N * 64
+            || draft.len() != N - 1
+        {
+            return Ok(N);
+        }
+        let limit = (N - 6).min(36);
+        let mut panels: Vec<_> = (0..if compact { 8 } else { 192 }).collect();
+        if compact {
+            for &id in draft {
+                if id / 16 >= w.len() as u64 {
+                    return Ok(N);
+                }
+                panels.push(id as usize / 16);
+            }
+            panels.sort_unstable();
+            panels.dedup();
+        }
+        for base in (0..limit).step_by(6) {
+            let candidates = &draft[base..base + 6];
+            if !compact && candidates.iter().all(|&id| id >= 3072) {
+                continue;
+            }
+            let input = std::array::from_fn(|k| {
+                std::array::from_fn(|c| q8::Single::pack(&x[(base + c) * 64 + k]))
+            });
+            let hints = reduce_scores::<6, 64>(panels.len() * 16, |start, rows| {
+                for (&p, y) in panels[start / 16..]
+                    .iter()
+                    .zip(rows.as_chunks_mut::<16>().0)
+                {
+                    w[p].score6::<2>(&input, y);
+                }
+                true
+            })?;
+            for (i, (&id, hint)) in candidates.iter().zip(hints).enumerate() {
+                let actual = panels[hint as usize / 16] * 16 + hint as usize % 16;
+                if (compact || id < 3072) && id != actual as u64 {
+                    return Ok(probe_end(base + i));
+                }
+            }
+        }
+        Ok(N)
+    }
+
+    #[test]
+    fn probe_panel_boundaries() {
+        let zero = Block {
+            scale: [0, 0x3c],
+            values: [0; 32],
+        };
+        let blocks = vec![zero; 16 * 64];
+        let panels = (0..194)
+            .map(|_| q8::Head16::pack(&blocks))
+            .collect::<Vec<_>>();
+        let x = vec![zero; 72 * 64];
+        for compact in [true, false] {
+            for (miss, stop) in [
+                (0, 2),
+                (1, 2),
+                (2, 6),
+                (5, 6),
+                (6, 12),
+                (13, 18),
+                (35, 36),
+                (36, 72),
+            ] {
+                let mut draft = [0; 71];
+                draft[miss] = 1;
+                assert_eq!(
+                    panel_probe::<72>(&panels, &x, &draft, compact).unwrap(),
+                    stop
+                );
+            }
+            let mut draft = [0; 11];
+            draft[1] = 3080;
+            assert_eq!(
+                panel_probe::<12>(&panels, &x[..12 * 64], &draft, compact).unwrap(),
+                if compact { 2 } else { 12 }
+            );
+            draft[1] = u64::MAX;
+            assert_eq!(
+                panel_probe::<12>(&panels, &x[..12 * 64], &draft, compact).unwrap(),
+                12
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn profile_probe_panels(
+        w: &[Block],
+        x: &[Block],
+        gold: &[u64; 36],
+        base: usize,
+        compact: bool,
+    ) {
+        let panels = w
+            .par_chunks_exact(16 * 64)
+            .map(q8::Head16::pack)
+            .collect::<Vec<_>>();
+        for _ in 0..10 {
+            assert_eq!(panel_head::<36>(&panels, x).unwrap(), *gold);
+            assert_eq!(
+                panel_head::<18>(&panels, &x[..18 * 64]).unwrap(),
+                gold[..18]
+            );
+        }
+        for miss in [0, 13, 35] {
+            let mut draft = gold[..35].to_vec();
+            if miss < 35 {
+                if compact {
+                    draft[34] = gold[miss];
+                }
+                draft[miss] = base as u64 + (gold[miss] + 1 - base as u64) % 3072;
+            }
+            let mut times = [vec![], vec![]];
+            for rep in 0..8 {
+                for i in 0..2 {
+                    let m = (i + rep) % 2;
+                    let start = std::time::Instant::now();
+                    let stop = if m == 0 {
+                        36
+                    } else {
+                        panel_probe::<36>(&panels, x, &draft, compact).unwrap()
+                    };
+                    let ids = match stop {
+                        2 => panel_two(&panels, &x[..128]).unwrap().to_vec(),
+                        6 => panel_head::<6>(&panels, &x[..6 * 64]).unwrap().to_vec(),
+                        18 => panel_head::<18>(&panels, &x[..18 * 64]).unwrap().to_vec(),
+                        36 => panel_head::<36>(&panels, x).unwrap().to_vec(),
+                        _ => panic!("unexpected stop {stop}"),
+                    };
+                    if rep > 0 {
+                        times[m].push(start.elapsed().as_micros());
+                    }
+                    assert_eq!(ids, gold[..stop]);
+                    assert_eq!(
+                        stop,
+                        if m == 0 {
+                            36
+                        } else if miss < 2 {
+                            2
+                        } else {
+                            (miss / 6 + 1) * 6
+                        }
+                    );
+                }
+            }
+            let [a, b] = times.map(|mut t| {
+                t.sort();
+                t[3]
+            });
+            println!("panel_probe36 compact={compact} miss={miss} full_us={a} probe_us={b} speedup={:.3}",a as f64/b as f64);
+        }
+    }
+
     pub(crate) fn panel_draft(
         w: &[q8::Head16],
         x: &[Block],
@@ -1637,6 +1802,8 @@ fn profile_direct_verification() {
                 let x=&x[..36*64];
                 let gold=verify_grouped::<36>(&w,x,stream).unwrap();
                 assert!(gold.iter().all(|&id|(base as u64..base as u64+3072).contains(&id)));
+                #[cfg(all(target_arch="x86_64",target_feature="avx512vnni",target_feature="avx512vl",target_feature="f16c",target_feature="fma"))]
+                if !stream {vnni::profile_probe_panels(&w,x,&gold,base,compact);}
                 for miss in [0,13,35] {
                     let mut draft=gold[..35].to_vec();
                     if miss<35 {
@@ -1650,6 +1817,7 @@ fn profile_direct_verification() {
                             let start=std::time::Instant::now();
                             let stop=if m==0 {36} else {probe_width::<36>(&w,x,stream,&draft,compact).unwrap()};
                             let ids=match stop {
+                                2=>greedy::<2>(&w,&x[..128]).unwrap().to_vec(),
                                 6=>verify_grouped::<6>(&w,&x[..6*64],stream).unwrap().to_vec(),
                                 18=>verify_grouped::<18>(&w,&x[..18*64],stream).unwrap().to_vec(),
                                 36=>verify_grouped::<36>(&w,x,stream).unwrap().to_vec(),
@@ -1657,7 +1825,7 @@ fn profile_direct_verification() {
                             };
                             if rep>0 {times[m].push(start.elapsed().as_micros());}
                             assert_eq!(ids,gold[..stop]);
-                            assert_eq!(stop,if m==0 {36}else{(miss/6+1)*6});
+                            assert_eq!(stop,if m==0 {36}else if miss<2 {2}else{(miss/6+1)*6});
                         }
                     }
                     let [a,b]=times.map(|mut t|{t.sort();t[3]});
@@ -1787,6 +1955,14 @@ pub fn verify36(w: &[Block], x: &[Block], stream: bool) -> std::io::Result<[u64;
     verify_grouped::<36>(w, x, stream)
 }
 
+fn probe_end(miss: usize) -> usize {
+    if miss < 2 {
+        2
+    } else {
+        (miss / 6 + 1) * 6
+    }
+}
+
 // A candidate that loses inside the low vocabulary often fails globally.
 // Only a full-vocabulary result may authorize discarding later columns.
 pub fn probe_width<const N: usize>(
@@ -1832,7 +2008,7 @@ pub fn probe_width<const N: usize>(
             };
             id != actual
         });
-        return Ok(mismatch.map_or(N, |i| (i / 6 + 1) * 6));
+        return Ok(mismatch.map_or(N, probe_end));
     }
     if !draft[..limit].iter().any(|&id| id < ROWS as u64) {
         return Ok(N);
@@ -1842,7 +2018,7 @@ pub fn probe_width<const N: usize>(
         .iter()
         .zip(hints)
         .position(|(&id, hint)| id < ROWS as u64 && id != hint);
-    Ok(mismatch.map_or(N, |i| (i / 6 + 1) * 6))
+    Ok(mismatch.map_or(N, probe_end))
 }
 
 pub fn verify_grouped<const N: usize>(

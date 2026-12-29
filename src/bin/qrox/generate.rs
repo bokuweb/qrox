@@ -3268,7 +3268,7 @@ fn probe_cannot_commit_an_unverified_suffix() {
                 ids[miss] = 777;
                 let mut gold = draft.clone();
                 let expected = commit_slice(&mut gold, &ids, budget);
-                for stop in (6..width).step_by(6) {
+                for stop in std::iter::once(2).chain((6..width).step_by(6)) {
                     let mut row = draft.clone();
                     match commit_probe(&mut row, width, budget, &ids[..stop]) {
                         Some(pair) => {
@@ -4160,6 +4160,26 @@ impl Model {
         Ok(tile)
     }
 
+    fn probe_width<const N: usize>(
+        &self,
+        x: &[qrox::q8::Block],
+        stream: bool,
+        draft: &[u64],
+        compact: bool,
+    ) -> io::Result<usize> {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if let Some((panels, true)) = &self.head16 {
+            return crate::parallel::vnni::panel_probe::<N>(panels, x, draft, compact);
+        }
+        crate::parallel::probe_width::<N>(&self.out.blocks, x, stream, draft, compact)
+    }
+
     fn confirm_probe(
         &self,
         row: &mut Vec<u64>,
@@ -4179,6 +4199,7 @@ impl Model {
             };
         }
         Ok(match prefix.len() / 64 {
+            2 => commit_probe(row, width, budget, &self.verify_two(prefix)?),
             6 => confirm!(6),
             12 => confirm!(12),
             18 => confirm!(18),
@@ -5127,8 +5148,7 @@ impl Model {
                             let row = &mut seq[0];
                             let mut early = None;
                             if let Some(compact) = execution.verify_probe {
-                                let stop = crate::parallel::probe_width::<$n>(
-                                    &self.out.blocks,
+                                let stop = self.probe_width::<$n>(
                                     &packed,
                                     stream,
                                     &row[row.len() - ($n - 1)..],
