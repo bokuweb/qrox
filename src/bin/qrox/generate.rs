@@ -561,6 +561,7 @@ pub fn run(
     let sums = flags("QROX_TILE_SUM", "0")?;
     let live_columns = flags("QROX_LIVE_COLUMNS", "0")?;
     let shared_columns = flags("QROX_SHARED_COLUMNS", "0")?;
+    let router_groups = flags("QROX_ROUTER_GROUPS", "0")?;
     let prompt_par = flags("QROX_PROMPT_PAR", "0")?;
     let shared_tails = flags("QROX_SHARED_TAIL", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
@@ -1164,6 +1165,7 @@ pub fn run(
             crate::moe::Q45_LANES16.set(q45_lanes);
             crate::moe::IQ4_LANES16.set(iq4_lanes);
             crate::moe::ROW_CACHE.set(panels);
+            crate::moe::ROUTER_GROUPS.set(router_groups[round % router_groups.len()]);
             crate::moe::PROMPT_PAR.set(prompt_parallel);
             crate::moe::SHARED_TAIL.set(shared_tail);
             crate::moe::LIVE_COLUMNS.set(live_cols);

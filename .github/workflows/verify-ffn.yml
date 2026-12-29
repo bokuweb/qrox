@@ -17,3 +17,4 @@ jobs:
           cargo test --locked --release --bin qrox six_extension
           cargo test --locked --release --bin qrox short_suffix -- --include-ignored --nocapture
           cargo test --locked --release --bin qrox profile_verify_ffn72 -- --ignored --nocapture
+          QROX_PROFILE_ROUTER_GROUPS=1 cargo test --locked --release --bin qrox profile_verify_ffn72 -- --ignored --nocapture

@@ -524,6 +524,7 @@ thread_local! {
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARED_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static ROUTER_GROUPS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static PROMPT_PAR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARED_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1680,26 +1681,32 @@ impl Layer {
         if self.tiled_router || matches!(self.router, Router::Compact(_)) {
             let mut t = [[(0, 0.); 8]; N];
             assert_eq!(N % 6, 0);
-            for (dst, group) in t
-                .as_chunks_mut::<6>()
-                .0
-                .iter_mut()
-                .zip(x.as_chunks::<6>().0)
-            {
-                *dst = match &self.router {
-                    Router::Compact(w) if self.paired_router => {
-                        #[cfg(target_arch = "x86_64")]
-                        {
-                            paired_router::<8>(w, *group)
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        {
-                            compact_six(w, *group)
-                        }
+            let route_group = |group: &[&[f32; 2048]; 6]| match &self.router {
+                Router::Compact(w) if self.paired_router => {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        paired_router::<8>(w, *group)
                     }
-                    Router::Compact(w) => compact_six(w, *group),
-                    Router::Full(w) => route_tile::<1, 6>(w, *group),
-                };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        compact_six(w, *group)
+                    }
+                }
+                Router::Compact(w) => compact_six(w, *group),
+                Router::Full(w) => route_tile::<1, 6>(w, *group),
+            };
+            // Make all six-position tiles stealable before waiting on their
+            // router rows. The indexed zip preserves each token's output slot.
+            let dst = t.as_chunks_mut::<6>().0;
+            let groups = x.as_chunks::<6>().0;
+            if N >= 12 && ROUTER_GROUPS.get() {
+                dst.par_iter_mut()
+                    .zip(groups.par_iter())
+                    .for_each(|(d, g)| *d = route_group(g));
+            } else {
+                for (d, g) in dst.iter_mut().zip(groups) {
+                    *d = route_group(g);
+                }
             }
             t
         } else if self.parallel_router {
@@ -5239,6 +5246,7 @@ fn profile_shared_tail() {
 #[test]
 #[ignore = "compare two 6-wide verifications against one 12-wide FFN"]
 fn profile_verify_ffn72() {
+    let compare_router = std::env::var_os("QROX_PROFILE_ROUTER_GROUPS").is_some();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .stack_size(8 << 20)
@@ -5251,7 +5259,13 @@ fn profile_verify_ffn72() {
     for (kind, size) in [(23, 136), (14, 210)] {
         let mut layer = synthetic_ffn(kind, size);
         layer.spread_groups = true;
-        layer.compact_router(true);
+        assert!(layer.compact_router(true));
+        if compare_router && kind == 23 {
+            measure_router_groups::<12>(&pool, &layer);
+            measure_router_groups::<36>(&pool, &layer);
+            measure_router_groups::<72>(&pool, &layer);
+            measure_router_groups::<480>(&pool, &layer);
+        }
         for correlated in [false, true] {
             let mut us = [vec![], vec![]];
             let mut ratios = vec![];
@@ -5273,9 +5287,12 @@ fn profile_verify_ffn72() {
                 let mut elapsed = [0u128; 2];
                 for j in 0..2 {
                     let mode = (round + j) % 2;
+                    if compare_router {
+                        pool.broadcast(|_| ROUTER_GROUPS.set(mode == 1));
+                    }
                     let start = std::time::Instant::now();
                     let result = pool.install(|| {
-                        if mode == 0 {
+                        if !compare_router && mode == 0 {
                             x.chunks_exact(36)
                                 .flat_map(|a| layer.grouped_many::<36, 288>(a.try_into().unwrap()))
                                 .collect::<Vec<_>>()
@@ -5310,10 +5327,56 @@ fn profile_verify_ffn72() {
             for t in &mut us {
                 t.sort_unstable();
             }
+            let label = if compare_router { "router72" } else { "ffn72" };
+            let first = if compare_router { "serial" } else { "split" };
             println!(
-                "ffn72 kind={kind} correlated={correlated} split_us={} joint_us={} ratio={:.4}",
+                "{label} kind={kind} correlated={correlated} {first}_us={} joint_us={} ratio={:.4}",
                 us[0][6], us[1][6], ratios[6]
             );
         }
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn measure_router_groups<const N: usize>(pool: &rayon::ThreadPool, layer: &Layer) {
+    let rows: Vec<_> = (0..N).map(crate::gdn::sample).collect();
+    let x: [_; N] = std::array::from_fn(|i| &rows[i]);
+    let mut samples = [vec![], vec![]];
+    let mut ratios = vec![];
+    for round in 0..36 {
+        let mut baseline = None;
+        let mut elapsed = [0; 2];
+        for j in 0..2 {
+            let mode = (round + j) % 2;
+            pool.broadcast(|_| ROUTER_GROUPS.set(mode == 1));
+            let start = std::time::Instant::now();
+            let top = pool.install(|| layer.choose(x));
+            elapsed[mode] = start.elapsed().as_nanos();
+            let bits = top.map(|row| {
+                row.map(|(id, v)| {
+                    assert!(v.is_finite());
+                    (id, v.to_bits())
+                })
+            });
+            if let Some(ref previous) = baseline {
+                assert!(&bits == previous);
+            } else {
+                baseline = Some(bits);
+            }
+        }
+        if round >= 5 {
+            for i in 0..2 {
+                samples[i].push(elapsed[i]);
+            }
+            ratios.push(elapsed[0] as f64 / elapsed[1] as f64);
+        }
+    }
+    for s in &mut samples {
+        s.sort_unstable();
+    }
+    ratios.sort_unstable_by(f64::total_cmp);
+    println!(
+        "router_tiles n={N} serial_ns={} joint_ns={} ratio={:.4}",
+        samples[0][15], samples[1][15], ratios[15]
+    );
 }
