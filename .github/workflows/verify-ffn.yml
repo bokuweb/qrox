@@ -2,6 +2,10 @@ name: Rust FFN verification widths
 on:
   workflow_dispatch:
     inputs:
+      headers_amd:
+        description: Profile Q4_K and Q5_K SIMD header decode on AMD VNNI
+        type: boolean
+        default: false
       iq4_amd:
         description: Only profile paired panels on AMD AVX-512 VNNI
         type: boolean
@@ -19,6 +23,15 @@ jobs:
       - run: |
           lscpu | grep '^Model name'
           export RUSTFLAGS="-C target-cpu=native"
+          if [[ "${{ inputs.headers_amd }}" == true ]]; then
+            if grep -qw AuthenticAMD /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
+              rustc --edition 2021 -C target-cpu=native -O --test src/lib.rs -o /tmp/check
+              /tmp/check q45::fixed_bias q45::profile_q45_headers --include-ignored --nocapture --test-threads=1
+            else
+              echo 'Skipping non-AMD or missing VNNI'
+            fi
+            exit 0
+          fi
           if [[ "${{ inputs.iq4_amd }}" == true ]]; then
             if grep -qw AuthenticAMD /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
               cargo test --locked --release --lib iq4::lanes16_matches_individual_rows

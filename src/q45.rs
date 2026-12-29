@@ -744,7 +744,39 @@ pub fn matvec_blocks4<const N: usize, const K: usize>(
     matvec_fixed::<N, K>(w, x, y)
 }
 
+#[inline(always)]
+fn vector_factors<const N: usize>(b: &[u8; N]) -> ([u8; 8], [u8; 8]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        assert!(N >= 16);
+        // The first 16 bytes are [d/dmin, a, b, c]. Build [a, c, b, c>>4]
+        // then fill the high two bits of the latter four scales and minima.
+        unsafe {
+            let h = _mm_loadu_si128(b.as_ptr().cast());
+            let low = _mm_srlv_epi32(_mm_shuffle_epi32::<0xed>(h), _mm_set_epi32(4, 0, 0, 0));
+            let upper = _mm_srli_epi32::<2>(_mm_shuffle_epi32::<0xa5>(h));
+            let parts = _mm_or_si128(
+                _mm_and_si128(low, _mm_set1_epi64x(0x0f0f0f0f3f3f3f3f)),
+                _mm_and_si128(upper, _mm_set1_epi64x(0x3030303000000000)),
+            );
+            let [s, m] = core::mem::transmute::<_, [[u8; 8]; 2]>(parts);
+            (s, m)
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    factors(b)
+}
+
 pub fn matvec_fixed<const N: usize, const K: usize>(
+    w: &[u8],
+    x: &[Input; K],
+    y: &mut [f32],
+) -> bool {
+    matvec_headers::<N, K, false>(w, x, y)
+}
+
+pub fn matvec_headers<const N: usize, const K: usize, const VECTOR: bool>(
     w: &[u8],
     x: &[Input; K],
     y: &mut [f32],
@@ -762,7 +794,11 @@ pub fn matvec_fixed<const N: usize, const K: usize>(
         let mut acc = 0.;
         for (k, b) in row.as_chunks::<N>().0.iter().enumerate() {
             let a = &x[k];
-            let (s, m) = factors(b);
+            let (s, m) = if VECTOR {
+                vector_factors(b)
+            } else {
+                factors(b)
+            };
             let bias = compact_bias(&sums[k], &m);
             let d = half([b[0], b[1]]) * a.d;
             let dm = half([b[2], b[3]]) * a.d;
@@ -829,6 +865,12 @@ fn fixed_bias_matches_raw_rows() {
         assert!(matvec::<N>(&weights, &x, &mut reference));
         assert!(matvec_fixed::<N, K>(&weights, &x, &mut out));
         assert_eq!(out.map(f32::to_bits), reference.map(f32::to_bits));
+        out.fill(f32::NAN);
+        assert!(matvec_headers::<N, K, true>(&weights, &x, &mut out));
+        assert_eq!(out.map(f32::to_bits), reference.map(f32::to_bits));
+        for b in weights.as_chunks::<N>().0 {
+            assert_eq!(factors(b), vector_factors(b));
+        }
         assert!(!matvec_fixed::<N, K>(&weights[1..], &x, &mut out));
         out.fill(f32::NAN);
         assert!(matvec_blocks4::<N, K>(&weights, &x, &mut out));
@@ -1172,4 +1214,73 @@ fn fold_columns_preserves_independent_wrapping_sums() {
     check::<6>();
     check::<7>();
     check::<8>();
+}
+
+#[test]
+#[ignore = "paired single-token Q4_K and Q5_K projections"]
+fn profile_q45_headers() {
+    extern crate std;
+    use core::hint::black_box;
+    use std::time::Instant;
+    fn run<const N: usize, const K: usize>() {
+        let mut state = 123u32;
+        let mut byte = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        let x: [Input; K] =
+            core::array::from_fn(|_| Input::new(0.004, core::array::from_fn(|_| byte() as i8)));
+        let rows = 4096 / K;
+        let mut data = std::vec![0;N*K*rows*32];
+        data.fill_with(&mut byte);
+        for b in data.chunks_exact_mut(N) {
+            b[1] = 0x28;
+            b[3] = 0x18;
+        }
+        for count in [1, 32] {
+            let mut out = std::vec![0.;rows];
+            let mut reference = out.clone();
+            let mut times = [[0u128; 21]; 2];
+            let mut ratios = [0.; 21];
+            for t in 0..25 {
+                for offset in 0..2 {
+                    let mode = (offset + t) % 2;
+                    let start = Instant::now();
+                    for i in 0..32 {
+                        let w = black_box(data.chunks_exact(N * K * rows).nth(i % count).unwrap());
+                        if mode == 0 {
+                            assert!(matvec_fixed::<N, K>(w, black_box(&x), &mut reference));
+                            black_box(&reference);
+                        } else {
+                            assert!(matvec_headers::<N, K, true>(w, black_box(&x), &mut out));
+                            black_box(&out);
+                        }
+                    }
+                    if t >= 4 {
+                        times[mode][t - 4] = start.elapsed().as_nanos() / 32;
+                    }
+                }
+                assert!(out
+                    .iter()
+                    .zip(&reference)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                if t >= 4 {
+                    ratios[t - 4] = times[0][t - 4] as f64 / times[1][t - 4] as f64;
+                }
+            }
+            ratios.sort_unstable_by(f64::total_cmp);
+            let med = times.map(|mut v| {
+                v.sort_unstable();
+                v[10]
+            });
+            std::println!(
+                "q45_headers N={N} K={K} matrices={count} ns={med:?} speedup={:.4}",
+                ratios[10]
+            );
+        }
+    }
+    run::<144, 8>();
+    run::<144, 2>();
+    run::<176, 8>();
+    run::<176, 2>();
 }
