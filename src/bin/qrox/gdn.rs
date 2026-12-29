@@ -1485,21 +1485,9 @@ impl Layer {
             // Recurrence crosses tile boundaries. Retain only the verified
             // prefix, with no repeated model projections or expert reads.
             if !cache.steps.is_empty() {
-                // Materialize only the prefix of the lane that needs replay.
-                let mut ba = [[0.; 6]; 64];
-                let mut qkv = vec![[0.; 6]; 8192];
-                for start in (0..keep).step_by(6) {
-                    let n = (keep - start).min(6);
-                    for (t, step) in cache.steps[start..start + n].iter().enumerate() {
-                        for (dst, src) in ba.iter_mut().zip(&step.ba) {
-                            dst[t] = src[cache.lane];
-                        }
-                        for (dst, src) in qkv.iter_mut().zip(&step.qkv) {
-                            dst[t] = src[cache.lane];
-                        }
-                    }
-                    self.recover(cache, &ba, &qkv, n);
-                }
+                let steps = std::mem::take(&mut cache.steps);
+                self.recover_lane(cache, &steps[..keep], cache.lane);
+                cache.steps = steps;
             } else {
                 let tiles = std::mem::take(&mut cache.projected);
                 for (i, (bas, qkv)) in tiles.iter().take(keep.div_ceil(6)).enumerate() {
@@ -1510,6 +1498,61 @@ impl Layer {
         }
         cache.steps.clear();
         cache.projected.clear();
+    }
+
+    // Each saved step is shared across six sequences. Read the lane directly
+    // while preparing the recurrence, without transposing an 8192 x 6 tile.
+    #[cfg(feature = "runtime")]
+    fn recover_lane(
+        &self,
+        cache: &mut Cache,
+        steps: &[std::sync::Arc<ProjectionStep>],
+        lane: usize,
+    ) {
+        cache.history.past.resize(8192, [0.; 3]);
+        for group in steps.chunks(6) {
+            let keep = group.len();
+            let mut ba = [[0.; 6]; 64];
+            for (t, step) in group.iter().enumerate() {
+                for (dst, src) in ba.iter_mut().zip(&step.ba) {
+                    dst[t] = src[lane];
+                }
+            }
+            let read = |row: usize, t: usize| group[t].qkv[row][lane];
+            let qh = &mut cache.history.past[..2048];
+            let count = keep.min(3);
+            for (row, history) in qh.iter_mut().enumerate() {
+                history.copy_within(count.., 0);
+                for (t, dst) in history[3 - count..].iter_mut().enumerate() {
+                    *dst = read(row, keep - count + t);
+                }
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+            if RECOVER_PAIR.get() {
+                self.recover_columns::<true>(cache, &ba, keep, read);
+                continue;
+            }
+            self.recover_columns::<false>(cache, &ba, keep, read);
+        }
+    }
+
+    #[cfg(all(test, feature = "runtime"))]
+    fn recover_copied_lane(&self, cache: &mut Cache, keep: usize) {
+        // Materialize only the prefix of the lane that needs replay.
+        let mut ba = [[0.; 6]; 64];
+        let mut qkv = vec![[0.; 6]; 8192];
+        for start in (0..keep).step_by(6) {
+            let n = (keep - start).min(6);
+            for (t, step) in cache.steps[start..start + n].iter().enumerate() {
+                for (dst, src) in ba.iter_mut().zip(&step.ba) {
+                    dst[t] = src[cache.lane];
+                }
+                for (dst, src) in qkv.iter_mut().zip(&step.qkv) {
+                    dst[t] = src[cache.lane];
+                }
+            }
+            self.recover(cache, &ba, &qkv, n);
+        }
     }
 
     // Verification already consumed the readout. Only convolution history
@@ -1534,7 +1577,7 @@ impl Layer {
     ) {
         assert!((1..=6).contains(&keep));
         before.history.past.resize(8192, [0.; 3]);
-        let (qh, rest) = before.history.past.split_at_mut(2048);
+        let (qh, _) = before.history.past.split_at_mut(2048);
         for (history, projected) in qh.iter_mut().zip(qkv) {
             if keep >= 3 {
                 history.copy_from_slice(&projected[keep - 3..keep]);
@@ -1543,12 +1586,24 @@ impl Layer {
                 history[3 - keep..].copy_from_slice(&projected[..keep]);
             }
         }
+        self.recover_columns::<PAIR>(before, bas, keep, |row, t| qkv[row][t]);
+    }
+
+    #[cfg(feature = "runtime")]
+    fn recover_columns<const PAIR: bool>(
+        &self,
+        before: &mut Cache,
+        bas: &[[f32; 6]; 64],
+        keep: usize,
+        read: impl Fn(usize, usize) -> f32,
+    ) {
+        let rest = &mut before.history.past[2048..];
         let (kh, vh) = rest.split_at_mut(2048);
         for pair in 0..16 {
             let mut keys = [[0.; D]; 6];
             let offset = pair * D;
             for (t, key) in keys[..keep].iter_mut().enumerate() {
-                *key = std::array::from_fn(|j| qkv[2048 + offset + j][t]);
+                *key = std::array::from_fn(|j| read(2048 + offset + j, t));
                 self.channel(16 + pair, key, &mut kh[offset..][..D]);
             }
             for head in [pair, pair + 16] {
@@ -1557,7 +1612,7 @@ impl Layer {
                 let mut decay = [0.; 6];
                 let mut beta = [0.; 6];
                 for (t, v) in values[..keep].iter_mut().enumerate() {
-                    *v = std::array::from_fn(|j| qkv[4096 + offset + j][t]);
+                    *v = std::array::from_fn(|j| read(4096 + offset + j, t));
                     self.channel(32 + head, v, &mut vh[offset..][..D]);
                     let a = bas[head + H][t] + self.bias[head];
                     decay[t] = ((a.max(0.) + (-a.abs()).exp().ln_1p()) * self.a[head]).exp();
@@ -3480,6 +3535,57 @@ fn profile_schedule(pairs: bool) {
         }
     } else {
         profile(synthetic_projection_layer(513), 0);
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore]
+fn profile_lazy_lane() {
+    let layer = synthetic_layer();
+    let steps: Vec<_> = (0..11)
+        .map(|t| {
+            let rows: Vec<_> = (0..24).flat_map(|i| sample(t * 24 + i)).collect();
+            std::sync::Arc::new(ProjectionStep {
+                ba: std::array::from_fn(|i| rows.as_chunks::<6>().0[i]),
+                qkv: rows.as_chunks::<6>().0.into(),
+            })
+        })
+        .collect();
+    for keep in [1, 3, 5, 7, 11] {
+        let mut caches: [_; 2] = std::array::from_fn(|_| Cache {
+            steps: steps.clone(),
+            ..Cache::default()
+        });
+        let mut times = [Vec::new(), Vec::new()];
+        for rep in 0..36 {
+            let lane = rep % 6;
+            for j in 0..2 {
+                let m = (j + rep) % 2;
+                let c = &mut caches[m];
+                c.lane = lane;
+                let now = Instant::now();
+                if m == 0 {
+                    layer.recover_copied_lane(c, keep);
+                } else {
+                    layer.recover_lane(c, &steps[..keep], lane);
+                }
+                let elapsed = now.elapsed().as_nanos();
+                if rep >= 5 {
+                    times[m].push(elapsed);
+                }
+            }
+            assert!(caches[0].history.past == caches[1].history.past);
+            assert!(caches[0].state.0 == caches[1].state.0);
+        }
+        let [old, new] = times.map(|mut t| {
+            t.sort_unstable();
+            t[15]
+        });
+        println!(
+            "lazy_lane keep={keep} copied_ns={old} direct_ns={new} speedup={:.3}",
+            old as f64 / new as f64
+        );
     }
 }
 

@@ -61,6 +61,7 @@ jobs:
           fi
           if [[ "${{ inputs.lazy12 }}" == true ]]; then
             cargo test --release --locked --bin qrox short_batched_recovery_matches_serial
+            cargo test --release --locked --bin qrox profile_lazy_lane -- --ignored --nocapture
             export QROX_PROFILE_LAZY12=1
             for rep in 1 2 3; do
               for mode in full one mixed; do
