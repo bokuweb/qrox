@@ -868,6 +868,7 @@ struct GroupScratch {
 }
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static BORROW_INPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static REUSE_GROUPS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static SCRATCH: std::cell::Cell<GroupScratch> = const {std::cell::Cell::new(GroupScratch {
         q: Vec::new(), a: Vec::new(), b: Vec::new(), h: Vec::new(), tmp: Vec::new()
@@ -912,6 +913,45 @@ fn quarter_group(
     }
 }
 #[cfg(feature = "runtime")]
+fn consecutive_inputs<'a>(
+    jobs: &[(usize, usize)],
+    inputs: &'a [[Input; 8]],
+) -> Option<&'a [[Input; 8]]> {
+    // The low three bits select a router rank. Check every position:
+    // callers may supply repeated or out-of-order slots.
+    let start = jobs.first()?.1 / 8;
+    let rows = inputs.get(start..)?.get(..jobs.len())?;
+    jobs.iter()
+        .enumerate()
+        .all(|(i, &(_, slot))| slot / 8 == start + i)
+        .then_some(rows)
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn consecutive_expert_rows_respect_router_order() {
+    let inputs: Vec<_> = (0..6).map(|i| [quant(&quant_fixture(i)); 8]).collect();
+    for mask in 1..64 {
+        let jobs: Vec<_> = (0..6)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| (3, 8 * i + (7 - i)))
+            .collect();
+        let borrowed = consecutive_inputs(&jobs, &inputs);
+        let start = jobs[0].1 / 8;
+        assert_eq!(
+            borrowed.is_some(),
+            jobs.last().unwrap().1 / 8 + 1 == start + jobs.len()
+        );
+        if let Some(rows) = borrowed {
+            assert!(std::ptr::eq(rows, &inputs[start..start + jobs.len()]));
+        }
+    }
+    for slots in [[0, 7, 16], [16, 8, 0], [32, 40, 48]] {
+        assert!(consecutive_inputs(&slots.map(|slot| (0, slot)), &inputs).is_none());
+    }
+}
+
+#[cfg(feature = "runtime")]
 fn group_run(
     weights: &[Matrix; 3],
     jobs: &[(usize, usize)],
@@ -933,8 +973,16 @@ fn group_run(
         GroupScratch::default()
     };
     let GroupScratch { q, a, b, h, tmp } = &mut scratch;
-    q.clear();
-    q.extend(jobs.iter().map(|&(_, slot)| inputs[slot / 8]));
+    let q = if BORROW_INPUTS.get() {
+        consecutive_inputs(jobs, inputs)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        q.clear();
+        q.extend(jobs.iter().map(|&(_, slot)| inputs[slot / 8]));
+        q.as_slice()
+    });
     if a.len() < q.len() {
         a.resize(q.len(), [0.; 512]);
         b.resize(q.len(), [0.; 512]);
@@ -1110,7 +1158,15 @@ fn project_six(
     let slots: Vec<_> = groups
         .into_iter()
         .map(|(g, dst)| {
-            let q: Vec<_> = g.iter().map(|&(_, slot)| inputs[slot / 8]).collect();
+            let q: std::borrow::Cow<'_, [[Input; 8]]> = if BORROW_INPUTS.get() {
+                consecutive_inputs(g, inputs)
+            } else {
+                None
+            }
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| {
+                std::borrow::Cow::Owned(g.iter().map(|&(_, slot)| inputs[slot / 8]).collect())
+            });
             (&experts[g[0].0], q, Mutex::new((None, Some(dst))))
         })
         .collect();
@@ -3478,6 +3534,7 @@ fn profile_expert_reads() {
 fn profile_six_queue() {
     use std::time::Instant;
     let pipe = std::env::var("QROX_PROFILE_PIPE").as_deref() == Ok("1");
+    let borrow = pipe && std::env::var("QROX_PROFILE_BORROW").as_deref() == Ok("1");
     let synthetic = pipe && std::env::var("QROX_PROFILE_SYNTHETIC").as_deref() == Ok("1");
     eprintln!("six pipe={pipe} synthetic={synthetic}");
     let mut real = (!synthetic).then(|| {
@@ -3534,7 +3591,15 @@ fn profile_six_queue() {
                     SHARE_Q45.set(true);
                     SHARE_IQ4.set(true);
 
-                    if pipe {
+                    if borrow {
+                        BORROW_INPUTS.set(mode % 2 == 1);
+                        SIX_BALANCE.set(mode < 2);
+                        SIX_PIPE.set(if mode < 2 {
+                            SixPipe::Off
+                        } else {
+                            SixPipe::Local
+                        });
+                    } else if pipe {
                         SIX_BALANCE.set(mode == 0);
                         SIX_PIPE.set(
                             [SixPipe::Off, SixPipe::Local, SixPipe::Halves, SixPipe::Tail][mode],
@@ -3579,7 +3644,7 @@ fn profile_six_queue() {
         let ratios = [1, 2, 3].map(|m| {
             let mut r: Vec<_> = times[m]
                 .iter()
-                .zip(&times[0])
+                .zip(&times[if borrow && m == 3 { 2 } else { 0 }])
                 .map(|(&x, &y)| x as f64 / y as f64)
                 .collect();
             r.sort_by(f64::total_cmp);
@@ -3589,7 +3654,9 @@ fn profile_six_queue() {
             t.sort_unstable();
             (t[47] + t[48]) / 2
         });
-        let modes = if pipe {
+        let modes = if borrow {
+            "balance_borrow_local_localborrow"
+        } else if pipe {
             "balance_local_halves_tail"
         } else if finishing {
             "base_balance_half_full"

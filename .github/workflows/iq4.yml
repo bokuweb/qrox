@@ -42,6 +42,10 @@ on:
         description: Compare batched shared Expert projections on partial tiles
         type: boolean
         default: false
+      borrow_inputs:
+        description: Compare gathering Expert activations with borrowing consecutive rows
+        type: boolean
+        default: false
       six_pipe:
         description: Compare gate and up scheduling on recorded routes with synthetic weights
         type: boolean
@@ -127,7 +131,11 @@ jobs:
             done
             exit 0
           fi
-          if [[ "${{ inputs.six_pipe }}" == true ]]; then
+          if [[ "${{ inputs.six_pipe }}" == true || "${{ inputs.borrow_inputs }}" == true ]]; then
+            if [[ "${{ inputs.borrow_inputs }}" == true ]]; then
+              export QROX_PROFILE_BORROW=1
+              cargo test --locked --release --bin qrox consecutive_expert_rows
+            fi
             export QROX_PROFILE_PIPE=1 QROX_PROFILE_QUARTERS=4 QROX_PROFILE_SYNTHETIC=1
             cargo test --locked --release --bin qrox six_queue_preserves_mixed_expert_slots
             for i in 1 2 3; do

@@ -582,6 +582,7 @@ pub fn run(
         .collect::<io::Result<Vec<_>>>()?;
     let halves = flags("QROX_GROUP_HALVES", "0")?;
     let join_flags = flags("QROX_EXPERT_JOIN", "0")?;
+    let borrow_flags = flags("QROX_BORROW_INPUTS", "0")?;
     let scratch_flags = flags("QROX_REUSE_GROUPS", "0")?;
     let reuse_flags = flags("QROX_REUSE_OUTPUTS", "0")?;
     let share_q45 = flags("QROX_SHARE_Q45", automatic_share("QROX_WIDE_Q45"))?;
@@ -1111,10 +1112,11 @@ pub fn run(
         println!("group_halves={group_halves} quarter_min={group_quarters}");
         let join_projections = join_flags[round % join_flags.len()];
         println!("expert_join={join_projections}");
+        let borrow_inputs = borrow_flags[round % borrow_flags.len()];
         let reuse_groups = scratch_flags[round % scratch_flags.len()];
         let reuse_outputs = reuse_flags[round % reuse_flags.len()];
         let prompt_buffer = reuse_outputs.then(crate::moe::PromptBuffer::default);
-        println!("share_q45={share} reuse_outputs={reuse_outputs} reuse_groups={reuse_groups}");
+        println!("share_q45={share} reuse_outputs={reuse_outputs} reuse_groups={reuse_groups} borrow_inputs={borrow_inputs}");
         let simd = simd_quant[round % simd_quant.len()];
         let silu = crate::silu::AVAILABLE && simd_silu[round % simd_silu.len()];
         let hc_rms4 = rms4[round % rms4.len()];
@@ -1154,6 +1156,7 @@ pub fn run(
             crate::moe::GROUP_QUARTERS.set(group_quarters);
             crate::moe::GROUP_HALVES.set(group_halves);
             crate::moe::JOIN_PROJECTIONS.set(join_projections);
+            crate::moe::BORROW_INPUTS.set(borrow_inputs);
             crate::moe::REUSE_GROUPS.set(reuse_groups);
             crate::moe::REUSE_OUTPUTS.set(reuse_outputs);
             crate::moe::PROMPT_BUFFER.set(prompt_buffer.clone());
