@@ -1,6 +1,11 @@
 name: Rust FFN verification widths
 on:
   workflow_dispatch:
+    inputs:
+      iq4_amd:
+        description: Only profile paired panels on AMD AVX-512 VNNI
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -14,6 +19,15 @@ jobs:
       - run: |
           lscpu | grep '^Model name'
           export RUSTFLAGS="-C target-cpu=native"
+          if [[ "${{ inputs.iq4_amd }}" == true ]]; then
+            if grep -qw AuthenticAMD /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
+              cargo test --locked --release --lib iq4::lanes16_matches_individual_rows
+              cargo test --locked --release --bin qrox profile_iq4_dual -- --ignored --nocapture
+            else
+              echo "Skipped paired panels on this CPU" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
           cargo test --locked --release --bin qrox six_extension
           cargo test --locked --release --bin qrox short_suffix -- --include-ignored --nocapture
           cargo test --locked --release --bin qrox profile_verify_ffn72 -- --ignored --nocapture
