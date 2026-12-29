@@ -1158,9 +1158,162 @@ fn winners<const N: usize, const TILE: usize>(
     })
 }
 
+type Winners<const N: usize> = [(f32, u64); N];
+
+#[inline]
+fn select_rows<const N: usize>(
+    mut best: Winners<N>,
+    start: usize,
+    rows: &[[f32; N]],
+) -> std::io::Result<Winners<N>> {
+    // A finite score that cannot improve its column needs no token ID.
+    // Ordered comparisons send NaN and both infinities to the checked path.
+    let mut pos = 0;
+    if N == 1 || N == 6 {
+        while pos + 16 <= rows.len() {
+            let group = &rows[pos..pos + 16];
+            let mut skip = true;
+            for row in group {
+                for i in 0..N {
+                    skip &= (row[i] <= best[i].0) & (row[i] >= f32::MIN);
+                }
+            }
+            if !skip {
+                best = check_rows(best, start + pos, group)?;
+            }
+            pos += 16;
+        }
+    }
+    check_rows(best, start + pos, &rows[pos..])
+}
+
+#[inline]
+fn check_rows<const N: usize>(
+    mut best: Winners<N>,
+    start: usize,
+    rows: &[[f32; N]],
+) -> std::io::Result<Winners<N>> {
+    for (offset, row) in rows.iter().enumerate() {
+        for i in 0..N {
+            if !row[i].is_finite() {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            if row[i] > best[i].0 {
+                best[i] = (row[i], (start + offset) as u64);
+            }
+        }
+    }
+    Ok(best)
+}
+
+#[test]
+fn score_groups_match_scalar() {
+    fn run<const N: usize>() {
+        let mut data: Vec<[f32; N]> = (0..515)
+            .map(|j| std::array::from_fn(|i| -(((j * 97 + i * 13) % 71) as f32)))
+            .collect();
+        let empty = [(f32::NEG_INFINITY, u64::MAX); N];
+        data[0][0] = -0.;
+        data[16][0] = 0.;
+        for len in 0..=data.len() {
+            assert_eq!(
+                select_rows(empty, 9, &data[..len]).unwrap(),
+                check_rows(empty, 9, &data[..len]).unwrap()
+            );
+        }
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for pos in [0, 15, 16, 127, 255, 256, 514] {
+                let old = std::mem::replace(&mut data[pos][N - 1], v);
+                assert_eq!(
+                    select_rows(empty, 9, &data).unwrap_err().kind(),
+                    std::io::ErrorKind::InvalidData
+                );
+                data[pos][N - 1] = old;
+            }
+        }
+    }
+    run::<1>();
+    run::<6>();
+}
+
+#[test]
+#[ignore = "synthetic vocabulary reduction and Q8 projection"]
+fn profile_score_groups() {
+    fn run<const N: usize>() {
+        let mut seed = 4321u32;
+        let mut rand = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as i8
+        };
+        let data: Vec<[f32; N]> = (0..248320)
+            .map(|_| std::array::from_fn(|_| rand() as f32 + rand() as f32 / 256.))
+            .collect();
+        let w: Vec<_> = (0..248320 * 64)
+            .map(|_| Block {
+                scale: [0, 60],
+                values: [rand(); 32],
+            })
+            .collect();
+        let x = &w[..64 * N];
+        let kernel = single_kernel();
+        for full in [false, true] {
+            let mut samples = [vec![], vec![]];
+            let mut expected = None;
+            for k in 0..34 {
+                let grouped = matches!(k % 4, 1 | 2);
+                let now = std::time::Instant::now();
+                let id = reduce_with::<N, 256>(
+                    data.len(),
+                    |start, y| {
+                        if !full {
+                            y.copy_from_slice(&data[start..start + y.len()]);
+                            return true;
+                        }
+                        let tile = &w[start * 64..(start + y.len()) * 64];
+                        if N == 1 {
+                            kernel(tile, x, y.as_flattened_mut())
+                        } else {
+                            q8::matvec6(tile, x, y.as_flattened_mut().as_chunks_mut::<6>().0)
+                        }
+                    },
+                    grouped,
+                )
+                .unwrap();
+                let ns = now.elapsed().as_nanos();
+                assert_eq!(*expected.get_or_insert(id), id);
+                if k >= 2 {
+                    samples[grouped as usize].push(ns);
+                }
+            }
+            println!(
+                "score_groups N={N} projection={full} median_ns={:?}",
+                samples.map(|mut a| {
+                    a.sort();
+                    (a[7] + a[8]) / 2
+                })
+            );
+        }
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            run::<1>();
+            run::<6>();
+        });
+}
+
 fn reduce_scores<const N: usize, const TILE: usize>(
     count: usize,
     project: impl Fn(usize, &mut [[f32; N]]) -> bool + Sync,
+) -> std::io::Result<[u64; N]> {
+    reduce_with::<N, TILE>(count, project, matches!(N, 1 | 6))
+}
+fn reduce_with<const N: usize, const TILE: usize>(
+    count: usize,
+    project: impl Fn(usize, &mut [[f32; N]]) -> bool + Sync,
+    grouped: bool,
 ) -> std::io::Result<[u64; N]> {
     use std::io::ErrorKind;
     if count == 0 {
@@ -1168,24 +1321,17 @@ fn reduce_scores<const N: usize, const TILE: usize>(
     }
     let mut tiles = 0..count.div_ceil(TILE);
     let empty = [(f32::NEG_INFINITY, u64::MAX); N];
-    let score = |j: usize| -> std::io::Result<_> {
+    let score = |best: Winners<N>, j: usize| -> std::io::Result<_> {
         let mut buffer = [[0.; N]; TILE];
         let rows = &mut buffer[..(count - j * TILE).min(TILE)];
         if !project(j * TILE, rows) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let mut best = empty;
-        for (offset, row) in rows.iter().enumerate() {
-            for i in 0..N {
-                if !row[i].is_finite() {
-                    return Err(ErrorKind::InvalidData.into());
-                }
-                if row[i] > best[i].0 {
-                    best[i] = (row[i], (j * TILE + offset) as u64)
-                }
-            }
+        if grouped {
+            select_rows(best, j * TILE, rows)
+        } else {
+            check_rows(best, j * TILE, rows)
         }
-        Ok(best)
     };
     // The earlier token wins a tie, independent of the reduction order.
     let merge = |mut a: [(f32, u64); N], b: [(f32, u64); N]| -> std::io::Result<_> {
@@ -1196,13 +1342,22 @@ fn reduce_scores<const N: usize, const TILE: usize>(
         }
         Ok(a)
     };
-    let best = if active() {
+    let best = if !grouped {
+        if active() {
+            tiles
+                .into_par_iter()
+                .map(|j| score(empty, j))
+                .try_reduce(|| empty, merge)?
+        } else {
+            tiles.try_fold(empty, |a, j| merge(a, score(empty, j)?))?
+        }
+    } else if active() {
         tiles
             .into_par_iter()
-            .map(score)
+            .try_fold(|| empty, score)
             .try_reduce(|| empty, merge)?
     } else {
-        tiles.try_fold(empty, |a, part| merge(a, score(part)?))?
+        tiles.try_fold(empty, score)?
     };
     Ok(best.map(|(_, id)| id))
 }
