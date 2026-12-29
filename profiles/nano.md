@@ -2249,3 +2249,58 @@ RSS は mmap 使用時の常駐量で、モデル全体の必要容量を示さ�
 HINT_EDGES、演算・キュー計測あり）で部分復元を有効にして 1 回実行。
 入力込み 47.90 秒、保存済み標準版と 128/128 ID 一致。112/112 採用で
 復元の機会がなく、以前の部分復元なしの平均 36.37 秒を上回る時間を要した。
+
+### 投機なしで PACK16 と Q8 の組み合わせを比較する
+
+`QROX_PROBE_PACK16=1` は両 CPU サーバーを順に起動する nano_probe 用。
+両方を mmap、ウォームアップなし、RAM キャッシュなしで実行する。
+標準版は --no-repack、qrox は PACK16、RANGES=1、PREPARE=0、
+DENSE、HEAD、SINGLE、WIDE。COPY と MTP を設定していると実行を拒否する。
+同一の起動設定で 1/2/4/8 件の通常応答とツール呼び出しを計測する。
+標準版にも repack を許す条件や、投機を使う条件は別に評価する。
+
+```sh
+cargo build --locked --release --bin qrox --example nano_probe
+for order in base-first qrox-first; do
+  QROX_PROBE_ORDER="$order" QROX_PROBE_PACK16=1 QROX_THREADS=32 \
+    QROX_NANO_BATCH_THREADS=32 QROX_PROBE_MAX_N=8 \
+    target/release/examples/nano_probe "$MODEL" >"pack16-$order.jsonl" || exit 1
+done
+```
+
+qrox の標準エラーを転送し、PACK16 の範囲分割と Q8 の作動を確認する。
+いずれかを確認できなければ失敗終了するので、途中出力は集計から除く。
+`pack16_ranges`、`q8_single`、`q8_multi` はサーバーの全実行中に各経路を
+少なくとも一度通ったかを示す。複数列には入力処理も含み、8 列専用の
+命令列を使った証明にはならない。複数リクエストの集計には入力込みの
+`aggregate_tok_s` を使う。起動と RSS は別の JSON 行に出力される。
+
+Mac で縮小モデルに限って `QROX_NANO_FIXTURE=1 QROX_PROBE_PACK16=test-scalar`
+を使用し、両サーバーで全 30 件の固定応答と 3 種の作動ログを確認した
+（ログは qrox のみ）。同じ Mac で AVX-512 を要求すると範囲分割が無効で
+終了コード 1 になった。これは計測経路の確認で、実モデルの速度・精度を示さない。
+
+### PACK16 の単一列の積和と補正
+
+生成時の Expert 共有が少ない場合を想定し、`profile_scales` に比較を追加した。
+指数 e を展開する際、符号付き最大値で (e−1)×2²³ と (e+1)×2²¹ を比較する。
+e=0,1 のみ後者を採用し、256 種の指数を検証。4 本の累積先を使う案では、
+前半と後半の内積を別々に計算する。どちらも従来の出力とビット一致を確認。
+
+[EPYC 9V45](https://github.com/bokuweb/qrox/actions/runs/52624623210) の
+合成重み、1 スレッド、36 周の先頭 6 周を除く中央値。従来時間 / 試作時間。
+
+| 方式 | UP 1 Expert | DOWN 1 Expert | UP 32 Expert | DOWN 32 Expert |
+|---|---:|---:|---:|---:|
+| 指数展開 | 0.986 | 0.980 | 1.006 | 0.990 |
+| 4 本の累積先 | 0.984 | 0.984 | 0.997 | 1.000 |
+| 両方 | 0.971 | 0.962 | 0.993 | 1.006 |
+
+さらに Q8 の補正値を SIMD レジスタ内で集計・配信する案を追加。
+Zen 5 向けの逆アセンブルで整数レジスタへの転送と符号反転が消えた。
+実測は Xeon 6975P-C に割り当てられ、42 周から先頭 7 周を除く中央値。
+上表と同じ順で [1 回目](https://github.com/bokuweb/qrox/actions/runs/52624898550)
+は 0.989、1.031、1.070、1.000 倍、
+[2 回目](https://github.com/bokuweb/qrox/actions/runs/52625254865)
+は 1.045、1.058、0.999、0.998 倍。AMD での実測はない。
+今回の 3 案は計測用にとどめ、サーバーのカーネル選択は変更していない。

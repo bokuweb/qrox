@@ -90,26 +90,86 @@ pub(super) fn run(
         Ok("base-first") | Err(std::env::VarError::NotPresent) => ["base", "qrox"],
         _ => return Err("expected QROX_PROBE_ORDER=base-first or qrox-first".into()),
     };
+    let packed = match std::env::var("QROX_PROBE_PACK16").as_deref() {
+        Ok("1") => Some("1"),
+        Ok("test-scalar") if fixture => Some("test-scalar"),
+        Ok("0") | Err(std::env::VarError::NotPresent) => None,
+        _ => {
+            return Err("expected QROX_PROBE_PACK16=0 or 1 (test-scalar for fixtures only)".into())
+        }
+    };
+    if packed.is_some()
+        && ["QROX_NANO_COPY", "QROX_NANO_MTP"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some())
+    {
+        return Err(
+            "PACK16 comparison requires ordinary decoding, unset QROX_NANO_COPY and QROX_NANO_MTP"
+                .into(),
+        );
+    }
     for variant in variants {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let start = Instant::now();
-        let mut server = Server(
-            Command::new(&launcher)
-                .arg(&model)
-                .arg("--nano-server")
-                .arg(slots.to_string())
-                .env("QROX_PORT", port.to_string())
-                .env(
-                    "QROX_LLAMA_SERVER",
-                    format!("build/{variant}/bin/llama-server"),
-                )
-                .stdout(Stdio::from(std::io::stderr()))
-                .spawn()?,
-        );
+        let mut cmd = Command::new(&launcher);
+        cmd.arg(&model)
+            .arg("--nano-server")
+            .arg(slots.to_string())
+            .env("QROX_PORT", port.to_string())
+            .env(
+                "QROX_LLAMA_SERVER",
+                format!("build/{variant}/bin/llama-server"),
+            )
+            .stdout(Stdio::from(std::io::stderr()));
+        let check_packed = packed.is_some() && variant == "qrox";
+        if let Some(pack) = packed {
+            // Both servers use mmap. Keep stock on the original no-repack baseline.
+            cmd.env("QROX_NANO_MMAP", "1")
+                .env_remove("QROX_NANO_PACK16");
+            if check_packed {
+                cmd.env("QROX_NANO_PACK16", pack)
+                    .env("QROX_NANO_RANGES", "1")
+                    .env("QROX_NANO_PREPARE", "0")
+                    .stderr(Stdio::piped());
+                for name in ["DENSE", "HEAD", "SINGLE", "WIDE"] {
+                    cmd.env(format!("QROX_NANO_{name}"), "1");
+                }
+            }
+        }
+        let mut server = Server(cmd.spawn()?);
+        let markers = server.0.stderr.take().map(|stderr| {
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let mut active = [false; 3];
+                for line in BufReader::new(stderr).split(b'\n') {
+                    let line = line?;
+                    let line = String::from_utf8_lossy(&line);
+                    eprintln!("{line}");
+                    // The range path bypasses the generic packed GEMV logger.
+                    active[0] |= line.contains("Rust Nano packed16 ranges active");
+                    if line.contains("Rust Nano Q8 ") {
+                        active[1] |= line.contains("active (1 columns)");
+                        active[2] |= !line.contains("active (1 columns)");
+                    }
+                }
+                Ok::<_, std::io::Error>(active)
+            })
+        });
         server.ready(port, start)?;
         let startup = start.elapsed().as_millis();
         let outcome = super::probe(port, fixture, min, slots, variant);
         let rss = server.finish()?;
+        if let Some(reader) = markers {
+            let [ranges, single, multi] =
+                reader.join().map_err(|_| "kernel log reader failed")??;
+            println!(
+                "{}",
+                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi})
+            );
+            if !ranges || !(single || multi) {
+                return Err("missing PACK16 range partition or Q8 activation marker".into());
+            }
+        }
         println!(
             "{}",
             json!({"server":variant,"startup_ms":startup,"peak_rss_bytes":rss,"slots":slots,"fixture":fixture})
