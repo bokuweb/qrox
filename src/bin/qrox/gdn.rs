@@ -1485,9 +1485,7 @@ impl Layer {
             // Recurrence crosses tile boundaries. Retain only the verified
             // prefix, with no repeated model projections or expert reads.
             if !cache.steps.is_empty() {
-                let steps = std::mem::take(&mut cache.steps);
-                self.recover_lane(cache, &steps[..keep], cache.lane);
-                cache.steps = steps;
+                self.recover_lane(cache, keep);
             } else {
                 let tiles = std::mem::take(&mut cache.projected);
                 for (i, (bas, qkv)) in tiles.iter().take(keep.div_ceil(6)).enumerate() {
@@ -1500,43 +1498,38 @@ impl Layer {
         cache.projected.clear();
     }
 
-    // Each saved step is shared across six sequences. Read the lane directly
-    // while preparing the recurrence, without transposing an 8192 x 6 tile.
+    // Reading one lane directly saves a 192 KiB transpose on first-token
+    // rejection. Multiple steps favor contiguous rows on EPYC.
     #[cfg(feature = "runtime")]
-    fn recover_lane(
-        &self,
-        cache: &mut Cache,
-        steps: &[std::sync::Arc<ProjectionStep>],
-        lane: usize,
-    ) {
-        cache.history.past.resize(8192, [0.; 3]);
-        for group in steps.chunks(6) {
-            let keep = group.len();
-            let mut ba = [[0.; 6]; 64];
-            for (t, step) in group.iter().enumerate() {
-                for (dst, src) in ba.iter_mut().zip(&step.ba) {
-                    dst[t] = src[lane];
-                }
-            }
-            let read = |row: usize, t: usize| group[t].qkv[row][lane];
-            let qh = &mut cache.history.past[..2048];
-            let count = keep.min(3);
-            for (row, history) in qh.iter_mut().enumerate() {
-                history.copy_within(count.., 0);
-                for (t, dst) in history[3 - count..].iter_mut().enumerate() {
-                    *dst = read(row, keep - count + t);
-                }
-            }
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-            if RECOVER_PAIR.get() {
-                self.recover_columns::<true>(cache, &ba, keep, read);
-                continue;
-            }
-            self.recover_columns::<false>(cache, &ba, keep, read);
+    fn recover_lane(&self, cache: &mut Cache, keep: usize) {
+        if keep != 1 {
+            return self.recover_copied_lane(cache, keep);
         }
+        let steps = std::mem::take(&mut cache.steps);
+        let step = &steps[0];
+        let lane = cache.lane;
+        let mut ba = [[0.; 6]; 64];
+        for (dst, src) in ba.iter_mut().zip(&step.ba) {
+            dst[0] = src[lane];
+        }
+        cache.history.past.resize(8192, [0.; 3]);
+        for (history, row) in cache.history.past[..2048].iter_mut().zip(&step.qkv) {
+            *history = [history[1], history[2], row[lane]];
+        }
+        let read = |row: usize, _: usize| step.qkv[row][lane];
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        let pair = RECOVER_PAIR.get();
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+        let pair = false;
+        if pair {
+            self.recover_columns::<true>(cache, &ba, 1, read);
+        } else {
+            self.recover_columns::<false>(cache, &ba, 1, read);
+        }
+        cache.steps = steps;
     }
 
-    #[cfg(all(test, feature = "runtime"))]
+    #[cfg(feature = "runtime")]
     fn recover_copied_lane(&self, cache: &mut Cache, keep: usize) {
         // Materialize only the prefix of the lane that needs replay.
         let mut ba = [[0.; 6]; 64];
@@ -1590,6 +1583,7 @@ impl Layer {
     }
 
     #[cfg(feature = "runtime")]
+    #[inline(always)]
     fn recover_columns<const PAIR: bool>(
         &self,
         before: &mut Cache,
@@ -3568,7 +3562,7 @@ fn profile_lazy_lane() {
                 if m == 0 {
                     layer.recover_copied_lane(c, keep);
                 } else {
-                    layer.recover_lane(c, &steps[..keep], lane);
+                    layer.recover_lane(c, keep);
                 }
                 let elapsed = now.elapsed().as_nanos();
                 if rep >= 5 {
@@ -3583,7 +3577,7 @@ fn profile_lazy_lane() {
             t[15]
         });
         println!(
-            "lazy_lane keep={keep} copied_ns={old} direct_ns={new} speedup={:.3}",
+            "lazy_lane keep={keep} copied_ns={old} adaptive_ns={new} speedup={:.3}",
             old as f64 / new as f64
         );
     }
