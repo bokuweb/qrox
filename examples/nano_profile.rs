@@ -308,6 +308,9 @@ fn zero_coverage() {
 }
 
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--batch-pages") {
+        return pages::report_batches(io::stdin().lock());
+    }
     if std::env::args().nth(1).as_deref() == Some("--pages") {
         return pages::report(io::stdin().lock());
     }

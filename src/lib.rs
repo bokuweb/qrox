@@ -3,6 +3,7 @@
 pub mod expert;
 pub mod iq4;
 pub mod mxfp4;
+pub mod nano_copy;
 pub mod q45;
 pub mod q6;
 pub mod q8;

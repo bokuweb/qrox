@@ -1,0 +1,102 @@
+//! Draft only from the current slot's already observed tokens.
+const MAX_MATCH: usize = 32;
+
+/// Return the index following the longest prior suffix match, or history.len().
+/// On ties prefer the most recent continuation. The newest sampled token is
+/// not yet in history. Never propose a continuation from outside history.
+pub fn continuation(history: &[i32], last: i32, minimum: usize) -> usize {
+    let mut start = history.len();
+    if !(1..=MAX_MATCH).contains(&minimum) || history.len() <= minimum {
+        return start;
+    }
+    let mut best = minimum - 1;
+    for (end, &token) in history.iter().enumerate().rev().skip(1) {
+        if end < best {
+            break;
+        }
+        if token != last {
+            continue;
+        }
+        let matched = 1 + history
+            .iter()
+            .take(end)
+            .rev()
+            .zip(history.iter().rev())
+            .take(MAX_MATCH - 1)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if matched > best {
+            start = end + 1;
+            best = matched;
+            if best == MAX_MATCH {
+                break;
+            }
+        }
+    }
+    start
+}
+
+/// # Safety
+/// For n > 0, tokens points to n initialized, immutable llama_token values.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_continuation(
+    tokens: *const i32,
+    n: usize,
+    last: i32,
+    minimum: usize,
+) -> usize {
+    if n == 0 {
+        return 0;
+    }
+    continuation(core::slice::from_raw_parts(tokens, n), last, minimum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn longest_beats_recent_and_ties_favor_recent() {
+        let h = [1, 2, 3, 4, 5, 6, 9, 2, 3, 4, 8, 1, 2, 3];
+        assert_eq!(continuation(&h, 4, 3), 4);
+        assert_eq!(continuation(&h[1..], 4, 3), 9);
+        assert_eq!(continuation(&h, 4, 5), h.len());
+    }
+    #[test]
+    fn repeated_keys_preserve_long_context() {
+        let mut h = [0; 110];
+        let key = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        h[0] = 42;
+        for row in h.chunks_exact_mut(11) {
+            row[1..10].copy_from_slice(&key);
+        }
+        h[99] = 42;
+        // Eight nearer matches share only nine tokens with this suffix.
+        assert_eq!(continuation(&h[..108], 9, 3), 10);
+        // The cap deterministically chooses the nearest of equal matches.
+        assert_eq!(continuation(&[3; 128], 3, 3), 127);
+    }
+    #[test]
+    fn exhaustive_short_histories() {
+        for len in 0..=10 {
+            for bits in 0..1usize << len {
+                let values: [i32; 10] = core::array::from_fn(|i| ((bits >> i) & 1) as i32);
+                let h = &values[..len];
+                for last in [0, 1] {
+                    for min in 1..=4 {
+                        let expected = (min..len)
+                            .rev()
+                            .find_map(|width| {
+                                (width..len).rev().find(|&pos| {
+                                    h[pos - 1] == last
+                                        && h[..pos - 1].ends_with(&h[len + 1 - width..])
+                                })
+                            })
+                            .unwrap_or(len);
+                        assert_eq!(continuation(h, last, min), expected);
+                    }
+                }
+            }
+        }
+        assert_eq!(continuation(&[7; 256], 7, 3), 255);
+    }
+}

@@ -14,25 +14,36 @@ struct Stats {
     down: u64,
 }
 
-fn parse(reader: impl BufRead, expected: usize) -> io::Result<[Stats; 4]> {
+fn visit(
+    reader: impl BufRead,
+    single: bool,
+    mut graph: impl FnMut(usize, &mut BTreeMap<Key, (u64, u64)>) -> io::Result<()>,
+) -> io::Result<()> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid or incomplete Nano page trace",
         )
     };
-    let mut stats: [Stats; 4] = Default::default();
-    let mut recent = BTreeMap::<Key, u64>::new();
-    let mut step = 0;
-    let mut rows = BTreeMap::<Key, (u64, u64)>::new();
+    let mut rows = BTreeMap::new();
+    let mut width = 0;
     for line in reader.lines() {
         let line = line?;
         let mut fields = line.split_ascii_whitespace();
         match fields.next() {
             Some("QROX_NANO_PAGES") => {
-                if fields.next() != Some("1") {
+                let w = fields
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|w| (1..=8).contains(w))
+                    .ok_or_else(invalid)?;
+                if single && w != 1 {
                     continue;
                 }
+                if width != 0 && w != width {
+                    return Err(invalid());
+                }
+                width = w;
                 let name = fields.next().ok_or_else(invalid)?.to_owned();
                 let mut next = || {
                     fields
@@ -64,44 +75,117 @@ fn parse(reader: impl BufRead, expected: usize) -> io::Result<[Stats; 4]> {
                 }
             }
             Some("QROX_GRAPH_END") => {
-                if rows.is_empty() {
-                    recent.clear();
-                    step = 0;
-                    continue;
-                }
-                if rows.len() != expected {
-                    return Err(invalid());
-                }
-                for (s, depth) in stats.iter_mut().zip([1, 2, 4, 8]) {
-                    if step < depth {
-                        continue;
-                    }
-                    s.steps += 1;
-                    s.pairs += rows.len() as u64;
-                    s.peak = s.peak.max(
-                        recent
-                            .values()
-                            .filter(|&&last| step - last <= depth)
-                            .count(),
-                    );
-                    for (key, &(u, d)) in &rows {
-                        s.up += u;
-                        s.down += d;
-                        if recent.get(key).is_some_and(|&last| step - last <= depth) {
-                            s.reused += 1;
-                            s.reuse_missing += u + d;
-                        }
-                    }
-                }
-                for key in std::mem::take(&mut rows).into_keys() {
-                    recent.insert(key, step);
-                }
-                step += 1;
+                graph(width, &mut rows)?;
+                rows.clear();
+                width = 0;
             }
             _ => {}
         }
     }
-    if !rows.is_empty() || stats[0].steps == 0 {
+    if !rows.is_empty() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn batches(
+    reader: impl BufRead,
+    layers: usize,
+    top: usize,
+) -> io::Result<BTreeMap<usize, [u64; 3]>> {
+    let mut result = BTreeMap::new();
+    visit(reader, false, |width, rows| {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut counts = BTreeMap::new();
+        for (name, _) in rows.keys() {
+            *counts.entry(name).or_insert(0usize) += 1;
+        }
+        if counts.len() != layers || counts.values().any(|&v| v < top || v > top * width) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid expert count",
+            ));
+        }
+        let [graphs, pairs, missing] = result.entry(width).or_insert([0u64; 3]);
+        *graphs += 1;
+        *pairs += rows.len() as u64;
+        *missing += rows.values().map(|(a, b)| a + b).sum::<u64>();
+        Ok(())
+    })?;
+    if result.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no batch page samples",
+        ));
+    }
+    Ok(result)
+}
+
+pub(super) fn report_batches(reader: impl BufRead) -> io::Result<()> {
+    let samples = batches(reader, 28, 10)?;
+    println!("width graphs unique_pairs routes reuse_pct weights_GiB_graph absent_GiB_graph");
+    for (width, [graphs, pairs, missing]) in samples {
+        let routes = width as u64 * 280 * graphs;
+        let gib = 1073741824.0 * graphs as f64;
+        println!(
+            "{width} {graphs} {pairs} {routes} {:.2} {:.3} {:.3}",
+            100.0 * (routes - pairs) as f64 / routes as f64,
+            pairs as f64 * 3342336.0 / gib,
+            missing as f64 / gib
+        );
+    }
+    Ok(())
+}
+
+fn parse(reader: impl BufRead, expected: usize) -> io::Result<[Stats; 4]> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid or incomplete Nano page trace",
+        )
+    };
+    let mut stats: [Stats; 4] = Default::default();
+    let mut recent = BTreeMap::<Key, u64>::new();
+    let mut step = 0;
+    visit(reader, true, |_, rows| {
+        if rows.is_empty() {
+            recent.clear();
+            step = 0;
+            return Ok(());
+        }
+        if rows.len() != expected {
+            return Err(invalid());
+        }
+        for (s, depth) in stats.iter_mut().zip([1, 2, 4, 8]) {
+            if step < depth {
+                continue;
+            }
+            s.steps += 1;
+            s.pairs += rows.len() as u64;
+            s.peak = s.peak.max(
+                recent
+                    .values()
+                    .filter(|&&last| step - last <= depth)
+                    .count(),
+            );
+            for (key, &(u, d)) in rows.iter() {
+                s.up += u;
+                s.down += d;
+                if recent.get(key).is_some_and(|&last| step - last <= depth) {
+                    s.reused += 1;
+                    s.reuse_missing += u + d;
+                }
+            }
+        }
+        for key in std::mem::take(rows).into_keys() {
+            recent.insert(key, step);
+        }
+        step += 1;
+        Ok(())
+    })?;
+    if stats[0].steps == 0 {
         return Err(invalid());
     }
     Ok(stats)
@@ -166,4 +250,20 @@ mod tests {
         }
         assert!(parse(prefix.as_bytes(), 2).is_err());
     }
+}
+
+#[test]
+fn batch_reuse_and_malformed_graphs() {
+    let a = "QROX_NANO_PAGES 2 blk.3 2 2 3 1 3 4096\n";
+    let end = "QROX_GRAPH_END\n";
+    let ok = format!("{a}{end}");
+    assert_eq!(batches(ok.as_bytes(), 1, 1).unwrap()[&2], [1, 1, 12288]);
+    assert!(batches(ok.as_bytes(), 2, 1).is_err());
+    assert!(batches(
+        format!("{a}{}", ok.replace("2 blk.3", "1 blk.4")).as_bytes(),
+        2,
+        1
+    )
+    .is_err());
+    assert!(batches(a.as_bytes(), 1, 1).is_err());
 }

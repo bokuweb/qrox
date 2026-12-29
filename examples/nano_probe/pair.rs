@@ -311,3 +311,82 @@ fn nano_pin_q8() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires qrox launcher, both servers and build/nano-fixture.gguf"]
+fn nano_suffix_replay() -> Result<()> {
+    let launcher = std::env::current_exe()?
+        .ancestors()
+        .filter(|p| p.ends_with("debug") || p.ends_with("release"))
+        .map(|p| p.join("qrox"))
+        .find(|p| p.is_file())
+        .ok_or("build qrox before running the replay test")?;
+    let seq = [100, 101, 4, 9, 64925, 32, 3745, 1328, 1557, 1055, 1125, 2];
+    // A closer, shorter match predicts the wrong function name.
+    let decoy = [&seq[..], &[200, 101, 4, 9, 400, 401, 402, 403]].concat();
+    let partial = [&seq[..5], &[400, 401, 402, 403]].concat();
+    for (variant, copy) in [("base", false), ("base", true), ("qrox", true)] {
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let mut cmd = Command::new(&launcher);
+        cmd.args(["build/nano-fixture.gguf", "--nano-server", "1"])
+            .env(
+                "QROX_LLAMA_SERVER",
+                format!("build/{variant}/bin/llama-server"),
+            )
+            .env("QROX_PORT", port.to_string())
+            .env("QROX_THREADS", "2")
+            .env("QROX_NANO_MMAP", "1")
+            .env_remove("QROX_NANO_COPY")
+            .env_remove("QROX_NANO_MTP")
+            .env_remove("QROX_ADAPT_COPY")
+            .stdout(Stdio::null());
+        if copy {
+            cmd.env("QROX_NANO_COPY", "7");
+        }
+        let mut server = Server(cmd.spawn()?);
+        server.ready(port, Instant::now())?;
+        for (prefix, accepted) in [
+            (&seq[..], 7),
+            (&decoy[..], 7),
+            (&partial[..], 1),
+            (&[][..], 0),
+        ] {
+            let prompt = [&[1][..], prefix, &seq[..3]].concat();
+            let body = json!({"prompt":prompt,"temperature":0,"n_predict":12,"cache_prompt":false,"return_tokens":true});
+            let response = Command::new("curl")
+                .args([
+                    "-qfsS",
+                    "--noproxy",
+                    "*",
+                    "--max-time",
+                    "120",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                ])
+                .arg(body.to_string())
+                .arg(format!("http://127.0.0.1:{port}/completion"))
+                .output()?;
+            assert!(response.status.success());
+            let reply: serde_json::Value = serde_json::from_slice(&response.stdout)?;
+            assert_eq!(reply["tokens"], json!(&seq[3..]));
+            let t = &reply["timings"];
+            let count = |key: &str| t[key].as_u64().unwrap_or_default();
+            let stats = (count("draft_n"), count("draft_n_accepted"));
+            eprintln!(
+                "{variant} copy={copy} prefix={} drafts={stats:?} ms={}",
+                prefix.len(),
+                t["predicted_ms"]
+            );
+            if !copy || prefix.is_empty() {
+                assert_eq!(stats, (0, 0));
+            } else if variant == "qrox" {
+                assert_eq!(stats, (7, accepted));
+            } else {
+                assert!(stats.0 > 0);
+            }
+        }
+        server.finish()?;
+    }
+    Ok(())
+}

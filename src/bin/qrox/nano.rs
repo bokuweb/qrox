@@ -65,6 +65,29 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
     {
         cmd.arg("--no-repack");
     }
+    if let Some(value) = std::env::var_os("QROX_NANO_COPY") {
+        let depth = value
+            .to_str()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| (1..=16).contains(n))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "expected QROX_NANO_COPY=1..16")
+            })?;
+        if std::env::var_os("QROX_NANO_MTP").is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "select either Nano copy or MTP",
+            ));
+        }
+        cmd.args([
+            "--spec-type",
+            "ngram-simple",
+            "--spec-ngram-simple-size-n",
+            "3",
+            "--spec-ngram-simple-size-m",
+        ])
+        .arg(depth.to_string());
+    }
     if let Some(path) = std::env::var_os("QROX_NANO_MTP") {
         let depth = std::env::var("QROX_NANO_DRAFT").unwrap_or_else(|_| "1".into());
         if !matches!(depth.as_str(), "1" | "2" | "3" | "4") || layers != 28 {
