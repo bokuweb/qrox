@@ -156,6 +156,8 @@ test "single activation paired rows agree with individual rows" {
     let ws = scales(384)
     let xs = scales(64)
     let y = single_pairs(w,ws,x,xs)
+    let z = single_six(w,ws,x,xs)
+    for j in 0..6 { assert y[j] == z[j] }
     let r = separate(x,xs,w,ws)
     for j in 0..6 { assert y[j] == r[j] }
 }
@@ -236,6 +238,103 @@ pub fn bench_rows6_paired(mut b: std.perf.Bencher) -> u64 {
     while b.step() {
         let y = paired6(w,ws,x,xs)
         for j in 0..12 { let _ = std.f32.black_box(y[j]) }
+    }
+    1
+}
+
+pub fn single_six(w: [simd<i8,32>], ws: [f32], x: [simd<i8,32>], xs: [f32]) -> [f32;6] {
+    let y0: f32 = 0.0
+    let y1: f32 = 0.0
+    let y2: f32 = 0.0
+    let y3: f32 = 0.0
+    let y4: f32 = 0.0
+    let y5: f32 = 0.0
+    for k in 0..64 {
+        let v = x[k]
+        let s = xs[k]
+        y0 = y0 + dot(w[k+0],v).to_f32() * (ws[k+0]*s)
+        y1 = y1 + dot(w[k+64],v).to_f32() * (ws[k+64]*s)
+        y2 = y2 + dot(w[k+128],v).to_f32() * (ws[k+128]*s)
+        y3 = y3 + dot(w[k+192],v).to_f32() * (ws[k+192]*s)
+        y4 = y4 + dot(w[k+256],v).to_f32() * (ws[k+256]*s)
+        y5 = y5 + dot(w[k+320],v).to_f32() * (ws[k+320]*s)
+    }
+    [y0,y1,y2,y3,y4,y5]
+}
+
+pub fn bench_single_six(mut b: std.perf.Bencher) -> u64 {
+    let w = blocks(384,37)
+    let x = blocks(64,13)
+    let ws = scales(384)
+    let xs = scales(64)
+    while b.step() {
+        let y = single_six(w,ws,x,xs)
+        for j in 0..6 { let _ = std.f32.black_box(y[j]) }
+    }
+    1
+}
+
+// Bias signed weights once at load time, then share the activation correction
+// across all six rows. No extra correction table is needed.
+priv fn unsigned_blocks(w: [simd<i8,32>]) -> Vec<simd<u8,32>> {
+    let out: Vec<simd<u8,32>> = Vec.with_capacity(w.len())
+    for i in 0..w.len() {
+        let raw = std.simd.i8x32.to_array(w[i])
+        let biased = std.simd.u8x32.to_array(std.simd.u8x32.splat(0))
+        for j in 0..32 {
+            biased[j] = (raw[j].to_i32()+128).to_u8()
+        }
+        out.push(std.simd.u8x32.from_array(biased))
+    }
+    out
+}
+
+pub fn single_unsigned(w: [simd<u8,32>], ws: [f32], x: [simd<i8,32>], xs: [f32]) -> [f32;6] {
+    let y0: f32 = 0.0
+    let y1: f32 = 0.0
+    let y2: f32 = 0.0
+    let y3: f32 = 0.0
+    let y4: f32 = 0.0
+    let y5: f32 = 0.0
+    for k in 0..64 {
+        let v = x[k]
+        let corr = std.simd.i8x32.sdot(std.simd.i32x8.splat(0), std.simd.i8x32.splat(-128), v)
+        let d0 = std.simd.u8x32.usdot(corr,w[k+0],v)
+        y0 = y0 + std.simd.i32x8.reduce_add(d0).to_f32() * (ws[k+0]*xs[k])
+        let d1 = std.simd.u8x32.usdot(corr,w[k+64],v)
+        y1 = y1 + std.simd.i32x8.reduce_add(d1).to_f32() * (ws[k+64]*xs[k])
+        let d2 = std.simd.u8x32.usdot(corr,w[k+128],v)
+        y2 = y2 + std.simd.i32x8.reduce_add(d2).to_f32() * (ws[k+128]*xs[k])
+        let d3 = std.simd.u8x32.usdot(corr,w[k+192],v)
+        y3 = y3 + std.simd.i32x8.reduce_add(d3).to_f32() * (ws[k+192]*xs[k])
+        let d4 = std.simd.u8x32.usdot(corr,w[k+256],v)
+        y4 = y4 + std.simd.i32x8.reduce_add(d4).to_f32() * (ws[k+256]*xs[k])
+        let d5 = std.simd.u8x32.usdot(corr,w[k+320],v)
+        y5 = y5 + std.simd.i32x8.reduce_add(d5).to_f32() * (ws[k+320]*xs[k])
+    }
+    [y0,y1,y2,y3,y4,y5]
+}
+
+test "unsigned Q8 weights with shared activation correction" {
+    let w = blocks(384,37)
+    let x = blocks(64,13)
+    let ws = scales(384)
+    let xs = scales(64)
+    let u = unsigned_blocks(w)
+    let y = single_unsigned(u,ws,x,xs)
+    let r = separate(x,xs,w,ws)
+    for j in 0..6 { assert y[j] == r[j] }
+}
+
+pub fn bench_single_unsigned(mut b: std.perf.Bencher) -> u64 {
+    let w = blocks(384,37)
+    let u = unsigned_blocks(w)
+    let x = blocks(64,13)
+    let ws = scales(384)
+    let xs = scales(64)
+    while b.step() {
+        let y = single_unsigned(u,ws,x,xs)
+        for j in 0..6 { let _ = std.f32.black_box(y[j]) }
     }
     1
 }

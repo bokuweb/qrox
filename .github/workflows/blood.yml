@@ -1,5 +1,11 @@
 name: Blood and Rust Q6 comparison
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      single:
+        description: Compare single-token Q8 projections only
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -18,6 +24,14 @@ jobs:
           echo '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  build/compiler.tar.gz' | sha256sum -c -
           tar xzf build/compiler.tar.gz -C build/compiler
           export PATH="$PWD/build/compiler:$PATH"
+          if [[ "${{ inputs.single }}" == true ]]; then
+            cd blood
+            blood test --release
+            for rep in 1 2 3; do
+              blood bench -k single_ --samples 21
+            done
+            exit 0
+          fi
           RUSTFLAGS="-C target-cpu=native" cargo build --release --locked
           rustc --edition 2021 -C panic=abort -C target-cpu=native -O benches/blood_fixture.rs --extern qrox=target/release/libqrox.rlib -o build/blood_fixture
           QROX_BLOOD=1 cargo test --release --locked --bin qrox blood_matches_rust
