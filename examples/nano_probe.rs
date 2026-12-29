@@ -82,22 +82,22 @@ impl Stream {
         }
         Ok(())
     }
-    fn correct(&self, tool: bool) -> bool {
+    fn correct(&self, tool: bool, id: usize) -> bool {
         if tool {
             self.called
                 && self.finish == "tool_calls"
                 && self.name == "lookup"
-                && serde_json::from_str::<Value>(&self.args).ok() == Some(json!({"id":7}))
+                && serde_json::from_str::<Value>(&self.args).ok() == Some(json!({"id":id}))
         } else {
             !self.called && self.finish == "stop" && self.text.trim() == "Hello"
         }
     }
 }
-fn request(port: u16, tool: bool, fixture: bool) -> Result<Stream> {
+fn request(port: u16, tool: bool, fixture: bool, id: usize) -> Result<Stream> {
     let prompt = if tool {
-        "Call lookup with integer id 7. Do not answer in prose."
+        format!("Call lookup with integer id {id}. Do not answer in prose.")
     } else {
-        "Reply with exactly Hello and do not call a tool."
+        "Reply with exactly Hello and do not call a tool.".to_owned()
     };
     let mut body = json!({
         "messages":[{"role":"user","content":prompt}],
@@ -191,8 +191,14 @@ fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> R
     {
         for tool in [false, true] {
             let start = Instant::now();
+            let sequence = tool && std::env::var("QROX_PROBE_SEQUENCE").as_deref() == Ok("1");
+            // Keep the serial case identical. Catch arguments leaking between slots.
+            let id = |slot: usize| if sequence { 7 + slot * 11 } else { 7 };
             let jobs: Vec<_> = (0..n)
-                .map(|_| std::thread::spawn(move || request(port, tool, fixture)))
+                .map(|slot| {
+                    let expected = id(slot);
+                    std::thread::spawn(move || request(port, tool, fixture, expected))
+                })
                 .collect();
             let rows = jobs
                 .into_iter()
@@ -201,8 +207,16 @@ fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> R
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?;
             let elapsed = start.elapsed().as_secs_f64();
-            let correct = rows.iter().filter(|s| s.correct(tool)).count();
+            let correct = rows
+                .iter()
+                .enumerate()
+                .filter(|(slot, s)| s.correct(tool, id(*slot)))
+                .count();
             passed &= correct == n;
+            if sequence && variant == "qrox" && rows.iter().any(|s| s.accepted.unwrap_or(0) < 5) {
+                eprintln!("expected at least five accepted lookup tokens per request at n={n}");
+                passed = false;
+            }
             println!(
                 "{}",
                 json!({
@@ -249,9 +263,10 @@ fn split_arguments_and_reasoning() -> Result<()> {
     assert_eq!(s.ttft, Some(0));
     assert_eq!((s.first, s.visible), (Some(1), Some(2)));
     s.finish = "tool_calls".into();
-    assert!(s.correct(true));
+    assert!(s.correct(true, 7));
+    assert!(!s.correct(true, 18));
     s.args = "{}".into();
-    assert!(!s.correct(true));
-    assert!(!s.correct(false));
+    assert!(!s.correct(true, 7));
+    assert!(!s.correct(false, 7));
     Ok(())
 }

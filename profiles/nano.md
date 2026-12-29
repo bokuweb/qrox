@@ -2353,3 +2353,61 @@ qrox の採用は各回 118/118。初回の wait4 ピーク RSS は標準 12.19 
 qrox 12.84 GiB。入力にも大きな差があるため、倍率には先読み以外の
 既存の最適化やページ待ちの差も含まれる。先読みがほぼ完全に当たるような
 規則的な 2 入力に限った結果。一般の会話、ツール、AMD、単独、8 並列は未評価。
+
+### Tool Calling の宣言から候補を作る
+
+`QROX_NANO_CONSENSUS=sequence` では、Nano のターゲットが
+`[TOOL_CALLS]` を生成した後に限り、単一ツールの宣言から名前、
+`[ARGS]`、最初の引数キーまでを候補にする。必須の整数引数が 1 つで、
+最後のユーザー指示に数字列が 1 つだけあり、生成済みの推論でも同じ数字列が
+出ているときは値と閉じ括弧も試す。ターゲットが候補を検証する。
+テンプレートと語彙に依存し、未知の形式では従来の先読みに戻る。
+JSON の properties が type の前と後の両方に対応。
+
+M1 Pro 32 GiB、4 スレッド、実 MXFP4、非ストリーミングで
+`Call {method} with integer {key} {value}. Do not answer in prose.`
+を 2 件順に送信。temperature 0、seed 42、max_tokens 128、
+cache_prompt false。旧・新とも COPY=31、REPLAY=1、sequence。
+QROX_TRACE=types と QROX_NANO_QUEUE_TRACE=1 で最後の 9 / 12 列の
+演算時間を合算した。旧版は各列 1 グラフ、新版は各リクエスト 1 グラフ。
+
+| 呼び出し | 採用数 / 候補数 | 生成グラフ数 旧 → 新 | 末尾の演算秒 旧 → 新 | 生成全体秒 旧 → 新 |
+| --- | ---: | ---: | ---: | ---: |
+| lookup(id=7) | 8/8 | 30 → 22 | 4.00 → 2.53 | 10.75 → 18.47 |
+| find_invoice(invoice_number=83421) | 11/11 | 53 → 42 | 6.11 → 3.60 | 26.85 → 23.62 |
+
+ランダムな呼び出し ID を除き、終了理由、推論、本文、関数名、引数は一致。
+末尾の演算は合計 10.11 → 6.13 秒だが、候補生成前の演算は 27.24 → 35.68 秒。
+入力込みでは 65.53 → 74.46 秒に悪化。モデルが物理 RAM を超える環境の
+各 1 試行であり、末尾の短縮から全体の高速化は結論できない。
+
+標準版とストリーミング応答を比較するコマンド。通常応答の本文と呼び出し
+なし、ツール名と引数、終了理由を確認し、qrox のツール例で採用数が
+各 5 未満なら失敗する。並列ツール試験はスロットごとに異なる整数を要求する。長文の処理能力は
+別途測る。PACK16 と MTP は併用しない。
+
+```sh
+cargo build --locked --release --bin qrox --example nano_probe
+QROX_THREADS=4 QROX_NANO_BATCH_THREADS=4 QROX_NANO_MXFP4=1 \
+  QROX_NANO_QUEUE=1 QROX_NANO_DENSE=1 QROX_NANO_HEAD=1 \
+  QROX_NANO_PIN_Q8=1 QROX_NANO_PIPELINE=1 QROX_NANO_HINT_PAIR=128 \
+  QROX_NANO_HINT_EDGES=1 QROX_PROBE_SEQUENCE=1 QROX_PROBE_MAX_N=1 \
+  QROX_PROBE_ORDER=base-first target/release/examples/nano_probe "$MODEL"
+```
+
+上記の単独実行を標準版 → qrox の順で 1 回測った。ビルドやテストが
+重なった試行は除いた。TTFT は assistant ロール受信、表示開始は本文または
+ツールの最初の差分受信、完了は入力処理を含む実時間。単位は秒。
+
+| 応答 | 実装 | TTFT | 表示開始 | 完了 | 生成 tok/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 通常 30 tokens | 標準 | 57.81 | 89.21 | 90.04 | 0.900 |
+| 通常 30 tokens | qrox | 12.35 | 20.52 | 20.80 | 3.433 |
+| ツール 27 tokens | 標準 | 49.36 | 66.81 | 73.61 | 1.072 |
+| ツール 27 tokens | qrox | 12.02 | 18.66 | 18.66 | 3.915 |
+
+両方とも 2/2 正解。通常応答では先読みなし、ツールは 8/8 採用。
+起動を除く合計 163.66 → 39.46 秒（丸め前の比 4.15 倍）。
+生成速度比は通常 3.81、ツール 3.65 倍。ピーク RSS は 11.01 → 12.21 GiB。
+入力時点ですでに大きな差がある。mmap のページ待ちが発生する Mac の
+実装全体の比較で、ツール先読み単独の効果や RAM に収まる AMD の予測には使えない。

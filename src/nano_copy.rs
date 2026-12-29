@@ -1,4 +1,5 @@
 //! Draft only from the current slot's already observed tokens.
+mod tool;
 const MAX_MATCH: usize = 32;
 
 /// Return the index following the longest prior suffix match, or history.len().
@@ -529,7 +530,7 @@ fn repeated_field(
     0
 }
 
-/// First try a periodic counter, then a repeated field or a hybrid draft.
+/// Try a tool call prefix or periodic counter, then a repeated field or a hybrid draft.
 /// All predictions still require verification.
 pub fn sequence(
     h: &[i32],
@@ -538,6 +539,11 @@ pub fn sequence(
     ids: &[i32; DECIMALS],
     out: &mut [i32],
 ) -> usize {
+    if last == tool::CALL {
+        if let Some(n) = tool::draft(h, prompt, ids, out) {
+            return n;
+        }
+    }
     let n = h.len();
     let read = |i: usize| h.get(i).copied().unwrap_or(-1);
     // A token split between prompt and completion can add one position.

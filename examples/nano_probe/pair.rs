@@ -98,6 +98,14 @@ pub(super) fn run(
             return Err("expected QROX_PROBE_PACK16=0 or 1 (test-scalar for fixtures only)".into())
         }
     };
+    let sequence = match std::env::var("QROX_PROBE_SEQUENCE").as_deref() {
+        Ok("1") if !fixture => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => return Err("expected QROX_PROBE_SEQUENCE=0 or 1 (real model only)".into()),
+    };
+    if sequence && (packed.is_some() || std::env::var_os("QROX_NANO_MTP").is_some()) {
+        return Err("run the sequence comparison separately from PACK16 and MTP".into());
+    }
     if packed.is_some()
         && ["QROX_NANO_COPY", "QROX_NANO_MTP"]
             .iter()
@@ -121,6 +129,20 @@ pub(super) fn run(
                 format!("build/{variant}/bin/llama-server"),
             )
             .stdout(Stdio::from(std::io::stderr()));
+        if sequence {
+            cmd.env("QROX_NANO_MMAP", "1")
+                .env_remove("QROX_NANO_PACK16")
+                .env_remove("QROX_NANO_COPY")
+                .env_remove("QROX_NANO_REPLAY")
+                .env_remove("QROX_ADAPT_COPY")
+                .env_remove("QROX_COPY_REPLAY");
+            if variant == "qrox" {
+                cmd.env("QROX_NANO_COPY", "15")
+                    .env("QROX_NANO_REPLAY", "1")
+                    .env("QROX_NANO_ALIGN", "1")
+                    .env("QROX_NANO_CONSENSUS", "sequence");
+            }
+        }
         let check_packed = packed.is_some() && variant == "qrox";
         if let Some(pack) = packed {
             // Both servers use mmap. Keep stock on the original no-repack baseline.
