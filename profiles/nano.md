@@ -22,6 +22,22 @@ cargo run --locked --example nano_probe
 
 `QROX_PORT` は両端で共通に指定する。既定は 8080。各並列度で同一プロンプトを同時送信し、通常応答と lookup の引数を別々に検査する。temperature 0、seed 42、上限 512、プロンプトキャッシュなし。合計 tok/s は完了トークン数の合計を入力処理と通信を含む経過時間で割る。first_delta_ms は推論文を含む最初の空でない SSE 差分、visible_ms は本文・関数名・引数のいずれかが届いた時刻。curl 起動や解析待ちを含み、内部の初回トークン生成時刻とは異なる。
 
+### EPYC 32 スレッドで Q8_0 の変更だけを比較する
+
+対象 CPU 上で `./build.sh` を実行する。Rust の SIMD 命令はビルド時に決まる。
+同じ qrox で次の 2 通りを 1 台ずつ起動し、それぞれに上のプローブを実行する。
+既存の MXFP4 設定とモデルは両方で固定する。
+
+```sh
+export QROX_THREADS=32 QROX_NANO_DENSE=1 QROX_NANO_HEAD=1
+QROX_NANO_SINGLE=0 QROX_NANO_WIDE=0 target/release/qrox "$MODEL" --nano-server 8
+QROX_NANO_SINGLE=1 QROX_NANO_WIDE=1 target/release/qrox "$MODEL" --nano-server 8
+```
+
+`Rust Nano Q8 extra active (8 columns)` は 8 列の追加射影に入った目印。
+8 枠あっても終了時刻がずれると列数は減る。上記は SINGLE と WIDE の合算効果を
+測る比較で、標準 llama.cpp 比は別途ベース版で測定する。
+
 ## 部分データでの再現
 
 ```sh
@@ -631,7 +647,7 @@ M1 Pro の実モデルの過去のトレースを再集計した。28 回の UP 
 既存の QROX_NANO_DENSE と QROX_NANO_HEAD は入力幅 3072、2〜8 列用。対応するフラグを有効にした上で、以下を独立に試せる。どちらも既定は無効。
 
 - `QROX_NANO_SINGLE=1` で 1 列に Rust Q8 を適用する。DENSE は追加形状も含む。ARM dotprod では入力幅 3072 と 12288 は 1 行ずつ、4096 は 2 行ずつ、残りは 4 行ずつ処理する。
-- `QROX_NANO_WIDE=1` で DENSE の 2〜8 列に 768 / 1536 / 4096 / 12288 → 3072 と 3072 → 12288 を追加。入力幅が 3072 以外で 8 列のときは、重み 1 行につき 4 列ずつ 2 回計算する。重みの複製や再配置は不要。起動後の適用は `Rust Nano Q8 extra active` で確認できる。
+- `QROX_NANO_WIDE=1` で DENSE の 2〜8 列に 768 / 1536 / 4096 / 12288 → 3072 と 3072 → 12288 を追加。入力幅が 3072 以外で 8 列のときは、後述の AVX-512 対象を除き、重み 1 行につき 4 列ずつ 2 回計算する。重みの複製や再配置は不要。起動後の適用は `Rust Nano Q8 extra active` で確認できる。
 
 前掲の nano-head の第 2 引数に下表の名前を渡す。固定 GGUF の実重み、合成 Q8 入力、M1 Pro 単一スレッド。標準 ggml の行ごとの内積時間 ÷ Rust 時間。順序を交替させた 9 組のうち最初を除く 8 組の比の中央値を取り、3 試行の中央値を示す。1〜8 列の全試行で最大絶対誤差 0。
 
@@ -1810,3 +1826,38 @@ cargo test --locked --example nano_probe nano_hint_edges_real -- --ignored --noc
 平均生成時間は内部 13.18 秒、境界込み 9.66 秒（1.36 倍）、入力込みで
 29.00 秒、23.46 秒（1.24 倍）。比較対象は同じ qrox の内部ページ先読み。
 各 2 回の短い合成タスクで、ページキャッシュは制御していない。
+
+### 3072 行に戻す Q8_0 の射影を 8 列まとめて計算する
+
+Nano MXFP4 の GGUF で入力幅 768 / 1536 / 4096 / 12288 から 3072 行へ
+射影する Q8_0 は順に 28 / 32 / 36 / 4 個。計 0.812 GiB で、埋め込みを除く
+Q8_0 の 19.8% を占める。これは重みの容量比で、実行時間の割合は未測定。
+
+`QROX_NANO_DENSE=1 QROX_NANO_WIDE=1`、AVX-512 VNNI、8 列、
+1 ワーカー 96 行（3072 行を 32 分割）の場合、2 行ずつ計算する。
+入力をブロック順に並べ、ZMM の上下に 2 列を入れて 4 組に重みを共有する。
+従来は同一行を 4 列ずつ 2 回使っていた。L1 キャッシュにも残るため、
+DRAM の読み出しが半減するとは限らない。入力の作業領域は最大 108 KiB/ワーカー。
+
+[EPYC 9V45 の合成測定](https://github.com/bokuweb/qrox/actions/runs/52604682831/attempts/3)。
+単一ワーカーで入力変換を含む ns/行。順番を交代し 3 周予熱後の 15 周の中央値。
+各出力は従来とビット一致。再測定は `gh workflow run nano-cpu.yml -f q8_only=true`。
+
+| 入力幅 | 従来 4+4 列 | 8 列 × 1 行 | 8 列 × 2 行 | 倍率 |
+|---:|---:|---:|---:|---:|
+| 768 | 115.5 | 59.4 | 54.7 | 2.11 |
+| 1536 | 227.1 | 114.4 | 105.5 | 2.15 |
+| 4096 | 588.6 | 293.0 | 270.7 | 2.17 |
+| 12288 | 1777.8 | 913.9 | 800.5 | 2.22 |
+
+同じ 8 列 × 2 行は [EPYC 9V74 初回](https://github.com/bokuweb/qrox/actions/runs/52605293038/attempts/1)
+と [再測定](https://github.com/bokuweb/qrox/actions/runs/52605293038/attempts/2)
+で 1.21〜1.28 倍、[Xeon 6975P-C](https://github.com/bokuweb/qrox/actions/runs/52604682831/attempts/1)
+で 1.71〜1.74 倍、[Xeon 8573C](https://github.com/bokuweb/qrox/actions/runs/52604682831/attempts/2)
+で 1.88〜1.92 倍。96 行以外は従来の 4+4 列を維持した。
+
+1 列では `QROX_NANO_DENSE=1 QROX_NANO_SINGLE=1` を使う。
+EPYC 9V74 の同じ 2 回で ZMM 8 行は従来の 0.84〜0.86 倍に低下。
+AMD 19h は 96 行で入力幅 1536 / 4096 / 12288 の場合に限り、
+1.05〜1.07 倍だった YMM 8 行を使う。768 は初回 1.01 倍で従来のまま。
+いずれも同一重みを使い回す合成ベンチであり、サーバーの tok/s は未測定。
