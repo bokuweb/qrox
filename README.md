@@ -106,7 +106,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 [表の先頭と末尾の値を使う先読み](profiles/m1-qwen4/rust-columns.md) は Rust 版の単独・6 系列生成で `QROX_COLUMNS=1` を指定すると有効になる。既定は無効。
 
-[GGUF 語彙と入力末尾の出力例を使う先読み](profiles/m1-qwen4/rust-fields.md) は `QROX_FIELDS=1` で有効になる。等幅の表が対象で、候補はモデルで検証する。
+[GGUF 語彙と入力末尾の出力例を使う先読み](profiles/m1-qwen4/rust-fields.md) は `QROX_FIELDS=1` で有効になる。等幅の表が対象で、候補はモデルで検証する。 `QROX_EXAMPLE_ONLINE=1` を併用すると、生成中に最初のレコードが完成した場合も、次のキーを確認して後続の行を予測する。
 
 [記入例から区切りを推定する先読み](profiles/m1-qwen4/blood-example.md) は `QROX_EXAMPLE=1` で有効になる。4〜32トークンの可変長の値を出力形式に合わせて並べ、各候補をモデルで検証する。探索は標準ビルドで Rust、`QROX_BLOOD=1` ビルドで Blood が担当する。 記入例がない場合は `QROX_EXAMPLE_ONLINE=1` で[確定した1件目から書式を推定](profiles/m1-qwen4/online-example.md)できる。 `QROX_EXAMPLE_WRAPPER=1` はこの機能を有効にし、最初の値と区切りが確定した時点で次の開始記号も予測する。
 

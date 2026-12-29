@@ -76,14 +76,49 @@ fn resolve(
 }
 
 pub(super) fn plan(prompt: &[u64], map: &Pieces) -> Option<Vec<u64>> {
+    from_example(prompt, prompt.len(), map)
+}
+
+// Wait for a committed second key, including when a verification crossed
+// the boundary. Only the original prompt may supply the source table.
+pub(super) fn online(
+    row: &[u64],
+    prompt: usize,
+    scanned: &mut usize,
+    map: &Pieces,
+) -> Option<Vec<u64>> {
+    let generated = &row[prompt..];
+    let input = &row[prompt.saturating_sub(8192)..prompt];
+    while *scanned < generated.len().min(128) {
+        *scanned += 1;
+        let Some(at) = scanned.checked_sub(4) else {
+            continue;
+        };
+        if at == 0 || !input.windows(4).any(|w| w == &generated[at..*scanned]) {
+            continue;
+        }
+        let Some(rest) = from_example(&row[..prompt + at], prompt, map) else {
+            continue;
+        };
+        if rest.len() >= generated.len() - at + 5 && rest.starts_with(&generated[at..]) {
+            let mut result = generated[..at].to_vec();
+            result.extend(rest);
+            return Some(result);
+        }
+    }
+    None
+}
+
+fn from_example(prompt: &[u64], source_end: usize, map: &Pieces) -> Option<Vec<u64>> {
     if map.is_empty() {
         return None;
     }
     let mut result = None;
     for a in prompt.len().saturating_sub(96)..=prompt.len().checked_sub(10)? {
-        let source = &prompt[a.saturating_sub(8192)..a];
+        let end = a.min(source_end);
+        let source = &prompt[end.saturating_sub(8192)..end];
         let example = &prompt[a..];
-        for i in source_hits(None, source, a, &example[..4]) {
+        for i in source_hits(None, source, end, &example[..4]) {
             let delim = source[i - 1];
             let Some(width @ 7..=32) = source[i..].iter().take(33).position(|&x| x == delim) else {
                 continue;
@@ -269,6 +304,26 @@ fn word_variants_and_fallback() {
     assert_eq!(next(&guess, &[16, 99]), None);
     assert_eq!(next(&guess, &guess[..6]), None);
     assert_eq!(next(&guess, &prompt), None);
+    let n = 18;
+    let end = prompt.len();
+    prompt.extend_from_slice(&guess[..5]);
+    let mut scanned = 0;
+    assert!(online(&prompt[..end + 3], n, &mut scanned, &map).is_none());
+    let found = online(&prompt, n, &mut scanned, &map).unwrap();
+    assert_eq!(&found[..end - n], &prompt[n..end]);
+    assert_eq!(&found[end - n..], &guess);
+    // A real key with the wrong following delimiter, a different key,
+    // or a generated table must never establish a persistent plan.
+    for index in [end, end + 4] {
+        let mut wrong = prompt.clone();
+        wrong[index] += 1;
+        assert!(online(&wrong, n, &mut 0, &map).is_none());
+    }
+    assert!(online(&prompt, 1, &mut 0, &map).is_none());
+    let mut late = vec![77; 128];
+    late.extend_from_slice(&prompt[n..]);
+    assert!(online(&[&prompt[..n], &late].concat(), n, &mut 0, &map).is_none());
+    prompt.truncate(end);
     prompt[16] = 98;
     for n in 0..=prompt.len() {
         assert!(plan(&prompt[..n], &map).is_none());

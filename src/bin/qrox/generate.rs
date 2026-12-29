@@ -5415,7 +5415,8 @@ impl Model {
         let mut wrapper_batches = 0;
         let mut examples: [_; N] =
             std::array::from_fn(|i| execution.example.then(|| example_plan(&ids[i])).flatten());
-        let plans: [_; N] = std::array::from_fn(|i| {
+        let mut field_scanned = [0; N];
+        let mut plans: [_; N] = std::array::from_fn(|i| {
             execution
                 .fields
                 .then(|| fields::plan(&ids[i], &self.pieces))
@@ -5618,6 +5619,19 @@ impl Model {
                             if examples[i].is_none() {
                                 examples[i] = online_plan(&seq[i], ids[i].len(), &mut scanned[i]);
                                 discovered += usize::from(examples[i].is_some());
+                                if execution.fields
+                                    && !self.pieces.is_empty()
+                                    && examples[i].is_none()
+                                    && plans[i].is_none()
+                                {
+                                    plans[i] = fields::online(
+                                        &seq[i],
+                                        ids[i].len(),
+                                        &mut field_scanned[i],
+                                        &self.pieces,
+                                    );
+                                    discovered += usize::from(plans[i].is_some());
+                                }
                             }
                         }
                     }
@@ -7174,6 +7188,7 @@ fn replay_mixed_proposals() {
             map
         }
     };
+    replay_online_fields(&prompts[0], &outputs[0], &map);
     for enabled in [false, true] {
         let mut times = vec![];
         for _ in 0..101 {
@@ -8690,4 +8705,52 @@ fn profile_copy_resync() {
             }
             println!("6 positions, scalar/resumed us {times:?}");
         });
+}
+
+#[cfg(test)]
+fn replay_online_fields(input: &[u64], output: &[u64], map: &fields::Pieces) {
+    // Move the worked record across the generation boundary. The target
+    // suffix remains the same saved continuation, not a new model run.
+    for moved in [3, 9, 16] {
+        let n = input.len() - moved;
+        let target = [&input[n..], output].concat();
+        let run = |online| {
+            let mut row = input[..n].to_vec();
+            let index = PromptIndex::new(&row);
+            let mut plan = fields::plan(&row, map);
+            let mut scanned = 0;
+            let mut example_scanned = 0;
+            let mut calls = 0;
+            let mut scored = 0;
+            row.push(target[0]);
+            while row.len() - n < target.len() {
+                let pos = row.len() - n;
+                if plan.is_none() {
+                    plan = online_plan(&row, n, &mut example_scanned);
+                    if online && plan.is_none() {
+                        plan = fields::online(&row, n, &mut scanned, map);
+                    }
+                }
+                let guess = plan
+                    .as_ref()
+                    .and_then(|p| fields::next(p, &row[n..]))
+                    .or_else(|| propose(&row, n, true, true, false, false, Some(&index)));
+                if let Some(g) = guess.filter(|_| pos + 6 <= target.len()) {
+                    row.extend(g);
+                    commit_draft::<6>(&mut row, target[pos..pos + 6].try_into().unwrap());
+                    scored += 6;
+                } else {
+                    row.push(target[pos]);
+                    scored += 1;
+                }
+                calls += 1;
+            }
+            assert_eq!(&row[n..], &target);
+            (calls, scored)
+        };
+        let before = run(false);
+        let after = run(true);
+        println!("online moved={moved} {before:?} -> {after:?}");
+        assert!(after.0 < before.0 && after.1 <= before.1);
+    }
 }
