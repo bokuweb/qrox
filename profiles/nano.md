@@ -1707,3 +1707,33 @@ Expert 8.37 秒、Q8 2.51 秒。Expert のみなら 2.42 倍、両方なら 1.82
 sequence と先読み 64 の組み合わせは生成演算 12.96 秒のうち Expert 8.02 秒、
 Q8 2.27 秒。Expert のみなら 1.73 倍、両方なら 1.49 倍が必要。
 どちらも Q8 だけの短縮では届かない。これは AMD の速度予測ではない。
+
+### 長文入力・投機検証で Expert の列数を均等に分ける
+
+`QROX_NANO_PACK16=1 QROX_NANO_PREPARE=1` で、同じ Expert に 9 列以上
+集まると、Rust の `qrox_nano_balanced` が残り列数を残りパス数で割って
+切り上げる。UP は最大 6 列、DOWN は最大 8 列。たとえば UP 24 列は
+4 列 × 6 回から 6 列 × 4 回になり、重みを走査する回数が減る。
+DOWN 9 列は 8 + 1 から 5 + 4 になり、両方で準備済みの補正値を使える。
+追加の重みバッファはない。ログは `Rust Nano packed16 balanced passes active`。
+通常の単独生成や投機なしの 8 並列デコードでは対象の列数にならない。
+
+合成入力、1 ワーカー、従来の PACK16 + PREPARE 比。
+3 方式を循環し 3 周予熱後の 15 周の中央値。各出力のビット一致を確認。
+表の UP は 128 行、DOWN は 32 行。実モデルの生成速度は未測定。
+
+| CPU | UP 12 列 | UP 24 列 | UP 64 列 | DOWN 9 列 | DOWN 10 列 | DOWN 16 列 |
+|---|---:|---:|---:|---:|---:|---:|
+| [Xeon 6975P-C](https://github.com/bokuweb/qrox/actions/runs/52601541006/attempts/1) | 1.046 | 1.054 | 1.071 | 1.086 | 1.152 | 1.000 |
+| [Xeon 8573C](https://github.com/bokuweb/qrox/actions/runs/52601541006/attempts/2) | 1.045 | 1.052 | 1.031 | 1.147 | 1.160 | 1.000 |
+| [EPYC 9V45](https://github.com/bokuweb/qrox/actions/runs/52602100057) | 1.064 | 1.060 | 1.056 | 1.205 | 1.200 | 0.999 |
+
+EPYC の最小値は UP 128 行 9 列で 0.998 倍。UP 1024 行、DOWN 192 行も含めた
+40 条件で比較した。Mac では縮小モデルの `nano_suffix_replay` を実行し、
+qrox の全 5 起動で新経路のログ、関数名・引数・EOS を含む期待 ID の一致を確認。
+固定出力のため、実モデルでのツール判断精度は評価できない。
+
+```sh
+gh workflow run nano-cpu.yml -f pack_columns=true
+QROX_NANO_PACK16=test-scalar QROX_NANO_PREPARE=1 cargo test --locked --example nano_probe nano_suffix_replay -- --ignored --nocapture
+```
