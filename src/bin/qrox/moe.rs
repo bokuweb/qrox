@@ -502,6 +502,7 @@ thread_local! {
     pub(super) static Q6_SEEDS: std::cell::Cell<[usize;2]> = const {std::cell::Cell::new([0;2])};
     pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_ALIGNED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -647,6 +648,8 @@ impl Matrix {
             13 => project_k::<176>(w, x, y),
             #[cfg(feature = "runtime")]
             14 if Q6_BLOCKS4.get() && matches!(x.len(), 2 | 8) => match x.len() {
+                8 if Q6_ALIGNED.get() =>
+                    q6::matvec_blocks4_layout::<8, true>(w, x.try_into().unwrap(), y),
                 2 => q6::matvec_blocks4::<2>(w, x.try_into().unwrap(), y),
                 _ => q6::matvec_blocks4::<8>(w, x.try_into().unwrap(), y),
             },
@@ -4429,7 +4432,14 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let seeds = two && std::env::var_os("QROX_PROFILE_SEEDS").is_some();
     let planes = std::env::var_os("QROX_PROFILE_Q45_PLANES").is_some();
     let shared_planes = planes && B == 6 && std::env::var_os("QROX_PROFILE_Q45_SHARED").is_some();
-    let modes = if planes {
+    let aligned6 = std::env::var_os("QROX_PROFILE_Q6_ALIGNED").is_some();
+    let modes = if aligned6 {
+        if B == 1 {
+            2
+        } else {
+            3
+        }
+    } else if planes {
         3
     } else if seeds {
         7
@@ -4454,7 +4464,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     // Balance cache order across evenly spaced samples of the real routing trace.
     // Rotate the starting mode across full passes so each mode goes first
     // once on every route, including those with little expert overlap.
-    let passes = if planes { modes } else { 1 };
+    let passes = if aligned6 || planes { modes } else { 1 };
     for (pass, i) in (0..passes).flat_map(|p| (0..N + 6).map(move |i| (p, i))) {
         let route = routes[(i % N) * routes.len() / N];
         if i >= 6 {
@@ -4471,7 +4481,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         for step in 0..modes {
             let mode = (i + step + pass) % modes;
             pool.broadcast(|_| {
-                if planes || pair45 || single45 {
+                if aligned6 || planes || pair45 || single45 {
                     crate::shared::SIMD_QUANT.set(true);
                     SHARE_Q45.set(true);
                     Q45_FOLD.set(true);
@@ -4483,7 +4493,10 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     Q6_FUSED.set(true);
                     Q6_FOLD.set(true);
                     Q6_TWO.set(PAIRED_WIDTHS);
-                    if shared_planes {
+                    if aligned6 {
+                        Q6_BLOCKS4.set(B == 1 || mode > 0);
+                        Q6_ALIGNED.set(mode == modes - 1);
+                    } else if shared_planes {
                         Q45_SHARED_PLANES.set(mode != 0);
                         Q45_PLANES.set(mode == 2);
                     } else if planes {
@@ -4572,7 +4585,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
             }
         }
     }
-    if planes {
+    if passes > 1 {
         for row in &mut times[..modes] {
             for ns in row {
                 *ns /= passes as u64;
@@ -4623,6 +4636,23 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
 #[ignore = "one full FFN with synthetic weights and inputs"]
 fn profile_full_ffn() {
     for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
+        if std::env::var_os("QROX_PROFILE_Q6_ALIGNED").is_some() {
+            if kind == 14 {
+                assert!(q6::HAS_CENTERED);
+                let layer = synthetic_ffn(kind, size);
+                profile_routes::<1, 8>(
+                    &layer,
+                    kind,
+                    include_bytes!("../../../profiles/m1-qwen4/single.routes"),
+                );
+                profile_routes::<6, 48>(
+                    &layer,
+                    kind,
+                    include_bytes!("../../../profiles/m1-qwen4/six.routes"),
+                );
+            }
+            continue;
+        }
         if std::env::var_os("QROX_PROFILE_Q45_PLANES").is_some() {
             if kind != 14 {
                 let layer = if kind == 12 {

@@ -30,6 +30,7 @@ jobs:
           if [[ "${{ inputs.aligned6_amd }}" == true ]]; then
             if grep -qw AuthenticAMD /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
               cargo test --release --locked --lib -- q6::blocks4_matches_single q6::profile_q6_aligned --include-ignored --nocapture --test-threads=1
+              QROX_PROFILE_Q6_ALIGNED=1 cargo test --release --locked --bin qrox profile_full_ffn -- --ignored --nocapture
             else
               echo 'Skipping non-AMD or missing VNNI'
             fi
