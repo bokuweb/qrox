@@ -744,28 +744,63 @@ pub fn matvec_blocks4<const N: usize, const K: usize>(
     matvec_fixed::<N, K>(w, x, y)
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
 #[inline(always)]
-fn vector_factors<const N: usize>(b: &[u8; N]) -> ([u8; 8], [u8; 8]) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        use core::arch::x86_64::*;
-        assert!(N >= 16);
-        // The first 16 bytes are [d/dmin, a, b, c]. Build [a, c, b, c>>4]
-        // then fill the high two bits of the latter four scales and minima.
-        unsafe {
-            let h = _mm_loadu_si128(b.as_ptr().cast());
-            let low = _mm_srlv_epi32(_mm_shuffle_epi32::<0xed>(h), _mm_set_epi32(4, 0, 0, 0));
-            let upper = _mm_srli_epi32::<2>(_mm_shuffle_epi32::<0xa5>(h));
-            let parts = _mm_or_si128(
-                _mm_and_si128(low, _mm_set1_epi64x(0x0f0f0f0f3f3f3f3f)),
-                _mm_and_si128(upper, _mm_set1_epi64x(0x3030303000000000)),
+fn plane_dot<const N: usize>(b: &[u8; N], x: &Input, s: &[u8; 8]) -> i32 {
+    use core::arch::x86_64::*;
+    // Adjacent 32-byte groups now occupy opposite halves of each register:
+    // low nibbles use groups 0 and 2, high nibbles use 1 and 3.
+    assert!(matches!(N, 144 | 176));
+    unsafe {
+        let mut sum = _mm512_setzero_si512();
+        let scales = _mm_cvtepu8_epi16(_mm_loadl_epi64(s.as_ptr().cast()));
+        let idx = _mm512_set_epi16(
+            3, 3, 3, 3, 2, 2, 2, 2, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0,
+            0, 0, 0,
+        );
+        for pair in 0..2 {
+            let packed = _mm512_loadu_si512(b.as_ptr().add(N - 128 + 64 * pair).cast());
+            let mask = _mm512_set1_epi8(15);
+            let mut lo = _mm512_and_si512(packed, mask);
+            let mut hi = _mm512_and_si512(_mm512_srli_epi16::<4>(packed), mask);
+            if N == 176 {
+                let fifth = _mm512_broadcast_i64x4(_mm256_loadu_si256(b.as_ptr().add(16).cast()));
+                let add = |v, bit| {
+                    let bits = _mm512_mask_blend_epi8(
+                        0xffffffff00000000,
+                        _mm512_set1_epi8(1i8 << bit),
+                        _mm512_set1_epi8(4i8 << bit),
+                    );
+                    _mm512_mask_add_epi8(
+                        v,
+                        _mm512_test_epi8_mask(fifth, bits),
+                        v,
+                        _mm512_set1_epi8(16),
+                    )
+                };
+                lo = add(lo, pair * 4);
+                hi = add(hi, pair * 4 + 1);
+            }
+            let p = x.q.as_ptr().add(pair * 128);
+            let a = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, _mm512_loadu_si512(p.cast()));
+            let c = _mm512_dpbusd_epi32(
+                _mm512_setzero_si512(),
+                hi,
+                _mm512_loadu_si512(p.add(64).cast()),
             );
-            let [s, m] = core::mem::transmute::<_, [[u8; 8]; 2]>(parts);
-            (s, m)
+            let coeff = _mm512_permutexvar_epi16(
+                _mm512_add_epi16(idx, _mm512_set1_epi16((pair * 4) as i16)),
+                _mm512_castsi128_si512(scales),
+            );
+            sum = _mm512_dpwssd_epi32(sum, _mm512_packs_epi32(a, c), coeff);
         }
+        _mm512_reduce_add_epi32(sum)
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    factors(b)
 }
 
 pub fn matvec_fixed<const N: usize, const K: usize>(
@@ -773,10 +808,10 @@ pub fn matvec_fixed<const N: usize, const K: usize>(
     x: &[Input; K],
     y: &mut [f32],
 ) -> bool {
-    matvec_headers::<N, K, false>(w, x, y)
+    matvec_planes::<N, K, false>(w, x, y)
 }
 
-pub fn matvec_headers<const N: usize, const K: usize, const VECTOR: bool>(
+pub fn matvec_planes<const N: usize, const K: usize, const PLANES: bool>(
     w: &[u8],
     x: &[Input; K],
     y: &mut [f32],
@@ -787,6 +822,31 @@ pub fn matvec_headers<const N: usize, const K: usize, const VECTOR: bool>(
     {
         return false;
     }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    let mut planes;
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    let x = if PLANES {
+        planes = *x;
+        for a in &mut planes {
+            for group in a.q.as_chunks_mut::<128>().0 {
+                let (lo, hi) = group.split_at_mut(64);
+                lo[32..].swap_with_slice(&mut hi[..32]);
+            }
+        }
+        &planes
+    } else {
+        x
+    };
     let sums: [[i16; 8]; K] = core::array::from_fn(|k| {
         core::array::from_fn(|i| x[k].sums[2 * i].wrapping_add(x[k].sums[2 * i + 1]))
     });
@@ -794,15 +854,23 @@ pub fn matvec_headers<const N: usize, const K: usize, const VECTOR: bool>(
         let mut acc = 0.;
         for (k, b) in row.as_chunks::<N>().0.iter().enumerate() {
             let a = &x[k];
-            let (s, m) = if VECTOR {
-                vector_factors(b)
-            } else {
-                factors(b)
+            let (s, m) = factors(b);
+            let product = || {
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512bw",
+                    target_feature = "avx2"
+                ))]
+                if PLANES {
+                    return plane_dot(b, a, &s);
+                }
+                dot(b, a, &s)
             };
             let bias = compact_bias(&sums[k], &m);
             let d = half([b[0], b[1]]) * a.d;
             let dm = half([b[2], b[3]]) * a.d;
-            acc += d * dot(b, a, &s) as f32 - dm * bias as f32;
+            acc += d * product() as f32 - dm * bias as f32;
         }
         *out = acc;
     }
@@ -866,11 +934,8 @@ fn fixed_bias_matches_raw_rows() {
         assert!(matvec_fixed::<N, K>(&weights, &x, &mut out));
         assert_eq!(out.map(f32::to_bits), reference.map(f32::to_bits));
         out.fill(f32::NAN);
-        assert!(matvec_headers::<N, K, true>(&weights, &x, &mut out));
+        assert!(matvec_planes::<N, K, true>(&weights, &x, &mut out));
         assert_eq!(out.map(f32::to_bits), reference.map(f32::to_bits));
-        for b in weights.as_chunks::<N>().0 {
-            assert_eq!(factors(b), vector_factors(b));
-        }
         assert!(!matvec_fixed::<N, K>(&weights[1..], &x, &mut out));
         out.fill(f32::NAN);
         assert!(matvec_blocks4::<N, K>(&weights, &x, &mut out));
@@ -1218,7 +1283,7 @@ fn fold_columns_preserves_independent_wrapping_sums() {
 
 #[test]
 #[ignore = "paired single-token Q4_K and Q5_K projections"]
-fn profile_q45_headers() {
+fn profile_q45_planes() {
     extern crate std;
     use core::hint::black_box;
     use std::time::Instant;
@@ -1252,7 +1317,7 @@ fn profile_q45_headers() {
                             assert!(matvec_fixed::<N, K>(w, black_box(&x), &mut reference));
                             black_box(&reference);
                         } else {
-                            assert!(matvec_headers::<N, K, true>(w, black_box(&x), &mut out));
+                            assert!(matvec_planes::<N, K, true>(w, black_box(&x), &mut out));
                             black_box(&out);
                         }
                     }
@@ -1274,7 +1339,7 @@ fn profile_q45_headers() {
                 v[10]
             });
             std::println!(
-                "q45_headers N={N} K={K} matrices={count} ns={med:?} speedup={:.4}",
+                "q45_planes N={N} K={K} matrices={count} ns={med:?} speedup={:.4}",
                 ratios[10]
             );
         }
