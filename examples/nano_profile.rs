@@ -1,4 +1,6 @@
 //! Read QROX_TRACE=types stderr. Width is the dense input count, not server slots.
+#[path = "nano_profile/pages.rs"]
+mod pages;
 use std::{
     collections::BTreeMap,
     io::{self, BufRead},
@@ -277,6 +279,9 @@ fn zero_coverage() {
 }
 
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--pages") {
+        return pages::report(io::stdin().lock());
+    }
     if std::env::args().nth(1).as_deref() == Some("--zeros") {
         println!("width rows zero_pct zero16_pct zero32_pct");
         for (width, [rows, scalar, halves, blocks]) in zeros(io::stdin().lock())? {

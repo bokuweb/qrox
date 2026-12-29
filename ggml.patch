@@ -735,7 +735,7 @@ index 72a7519..0ff2d02 100644
      const int qk = QK8_0;
      const int nb = n / qk;
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index a645f2b..c3a0753 100644
+index a645f2b..b2ba42d 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1,6 +1,10 @@
@@ -975,11 +975,25 @@ index a645f2b..c3a0753 100644
                      vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                  }
  
-@@ -1730,7 +1888,20 @@ static void ggml_compute_forward_mul_mat_id_scale(
+@@ -1730,7 +1888,34 @@ static void ggml_compute_forward_mul_mat_id_scale(
      }
  }
  
 +#if defined(__APPLE__) || defined(__linux__)
++// Sample the same complete pages as the hint, before this worker issues it.
++static int qrox_nano_resident(const struct ggml_tensor * w, int a, long page, int * pages) {
++    const uintptr_t p = (uintptr_t) w->data + a * w->nb[2];
++    const uintptr_t first = (p + page - 1) / page * page;
++    const uintptr_t end = (p + w->nb[2]) / page * page;
++    unsigned char vec[512];
++    if (first >= end || (end - first)/page > sizeof(vec)) return -1;
++    *pages = (int) ((end - first)/page);
++    if (mincore((void *) first, end - first, (void *) vec) != 0) return -1;
++    int resident = 0;
++    for (int i = 0; i < *pages; ++i) resident += vec[i] & 1;
++    return resident;
++}
++
 +static void qrox_hint_expert(const struct ggml_tensor * w, int a, long page, int * hints, int * failures) {
 +    const uintptr_t p = (uintptr_t) w->data + a * w->nb[2];
 +    const uintptr_t first = (p + page - 1) / page * page;
@@ -996,7 +1010,7 @@ index a645f2b..c3a0753 100644
          const struct ggml_compute_params * params,
                struct ggml_tensor * dst) {
  
-@@ -1768,6 +1939,10 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1768,6 +1953,10 @@ static void ggml_compute_forward_mul_mat_id(
      const int n_ids = ids->ne[0]; // n_expert_used
      const int n_as  = ne02;       // n_expert
  
@@ -1007,7 +1021,7 @@ index a645f2b..c3a0753 100644
      void * wdata_cur = params->wdata;
  
      if (src1->type != vec_dot_type) {
-@@ -1789,7 +1964,30 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1789,7 +1978,30 @@ static void ggml_compute_forward_mul_mat_id(
  
      GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
  
@@ -1039,7 +1053,7 @@ index a645f2b..c3a0753 100644
          char * wdata = params->wdata;
  
          const size_t nbw0 = ggml_type_size(vec_dot_type);
-@@ -1842,7 +2040,7 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1842,7 +2054,7 @@ static void ggml_compute_forward_mul_mat_id(
                  GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
  
                  if (i02 == -1) {
@@ -1048,7 +1062,7 @@ index a645f2b..c3a0753 100644
                      continue;
                  }
  
-@@ -1860,6 +2058,113 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1860,6 +2072,121 @@ static void ggml_compute_forward_mul_mat_id(
  
      ggml_barrier(params->threadpool);
  
@@ -1092,9 +1106,17 @@ index a645f2b..c3a0753 100644
 +            // For short batches distribute selected pairs across workers before
 +            // computing rows. No additional barrier or scan of raw router IDs.
 +            if (page > 0 && ne12 <= 8) {
++                const bool trace_pages = getenv("QROX_NANO_PAGE_TRACE") != NULL;
 +                int ordinal = 0;
 +                for (int a = 0; a < n_as; ++a) {
 +                    if (tasks[a] && ordinal++ % nth == ith) {
++                        if (trace_pages) {
++                            int nu = 0, nd = 0;
++                            const int up = qrox_nano_resident(src0, a, page, &nu);
++                            const int down = qrox_nano_resident(next_down, a, page, &nd);
++                            fprintf(stderr, "QROX_NANO_PAGES %lld %s %d %d %d %d %d %ld\n",
++                                (long long) ne12, src0->name, a, up, nu, down, nd, page);
++                        }
 +                        qrox_hint_expert(src0, a, page, &hints, &failures);
 +                        qrox_hint_expert(next_down, a, page, &hints, &failures);
 +                    }
@@ -1162,7 +1184,7 @@ index a645f2b..c3a0753 100644
      for (int cur_a = 0; cur_a < n_as; ++cur_a) {
          const int64_t cne1 = matrix_row_counts[cur_a];
  
-@@ -1931,7 +2236,8 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1931,7 +2258,8 @@ static void ggml_compute_forward_mul_mat_id(
  
  /////////////////////////////////
  
@@ -1172,7 +1194,7 @@ index a645f2b..c3a0753 100644
      GGML_ASSERT(params);
  
      if (tensor->op == GGML_OP_NONE || ggml_is_empty(tensor)) {
-@@ -2063,11 +2369,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2063,11 +2391,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              } break;
          case GGML_OP_MUL_MAT:
              {
@@ -1186,7 +1208,7 @@ index a645f2b..c3a0753 100644
              } break;
          case GGML_OP_OUT_PROD:
              {
-@@ -2963,6 +3269,8 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
+@@ -2963,6 +3291,8 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
  
      const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
      ggml_aligned_free(threadpool->workers, workers_size);
@@ -1195,7 +1217,7 @@ index a645f2b..c3a0753 100644
      ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
  }
  
-@@ -3090,6 +3398,7 @@ struct ggml_cplan ggml_graph_plan(
+@@ -3090,6 +3420,7 @@ struct ggml_cplan ggml_graph_plan(
                          // Workspace for tiled (see tiled.h)
                          cur = GGML_PAD(cur, 64);
                          cur += ggml_tiled_wdata_size(n_tasks, node);
@@ -1203,7 +1225,7 @@ index a645f2b..c3a0753 100644
                      } break;
                  case GGML_OP_MUL_MAT_ID:
                      {
-@@ -3266,6 +3575,7 @@ struct ggml_cplan ggml_graph_plan(
+@@ -3266,6 +3597,7 @@ struct ggml_cplan ggml_graph_plan(
  // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
  static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
  
@@ -1211,7 +1233,7 @@ index a645f2b..c3a0753 100644
  static int ggml_cpu_try_fuse_ops(
          const struct ggml_cgraph * cgraph,
          const int node_n,
-@@ -3278,6 +3588,7 @@ static int ggml_cpu_try_fuse_ops(
+@@ -3278,6 +3610,7 @@ static int ggml_cpu_try_fuse_ops(
  
      struct ggml_tensor * node = cgraph->nodes[node_n];
  
@@ -1219,7 +1241,7 @@ index a645f2b..c3a0753 100644
      if (node->op == GGML_OP_RMS_NORM) {
          // RMS_NORM + MUL fusion
          const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
-@@ -3328,6 +3639,28 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3328,6 +3661,28 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
      GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
  #endif
  
@@ -1248,7 +1270,7 @@ index a645f2b..c3a0753 100644
      for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
          struct ggml_tensor * node = cgraph->nodes[node_n];
  
-@@ -3342,11 +3675,20 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3342,11 +3697,20 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
  
          // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
          // Try fused ops, fall back to normal compute
@@ -1270,7 +1292,7 @@ index a645f2b..c3a0753 100644
          }
  
          if (state->ith == 0 && cplan->abort_callback &&
-@@ -3356,7 +3698,39 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3356,7 +3720,39 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
          }
  
          if (node_n + 1 < cgraph->n_nodes) {
@@ -1310,7 +1332,7 @@ index a645f2b..c3a0753 100644
          }
      }
  
-@@ -3367,6 +3741,15 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3367,6 +3763,15 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
  #endif
  
      ggml_barrier(state->threadpool);
@@ -1326,7 +1348,7 @@ index a645f2b..c3a0753 100644
  
  #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
      ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
-@@ -3521,6 +3904,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
+@@ -3521,6 +3926,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
      struct ggml_threadpool * threadpool =
          ggml_aligned_malloc(sizeof(struct ggml_threadpool));
      {
