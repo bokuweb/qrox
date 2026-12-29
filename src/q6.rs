@@ -422,6 +422,19 @@ pub fn matvec_blocks4_layout<const K: usize, const ALIGNED: bool>(
     x: &[Input; K],
     y: &mut [f32],
 ) -> bool {
+    matvec_blocks4_impl::<K, ALIGNED, false>(w, x, y)
+}
+
+/// Keep the four folded integer dots together through both scale products.
+pub fn matvec_blocks4_scales<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
+    matvec_blocks4_impl::<K, false, true>(w, x, y)
+}
+
+fn matvec_blocks4_impl<const K: usize, const ALIGNED: bool, const GROUP: bool>(
+    w: &[u8],
+    x: &[Input; K],
+    y: &mut [f32],
+) -> bool {
     if !matches!(K, 2 | 8) || y.len().checked_mul(K * 210) != Some(w.len()) {
         return false;
     }
@@ -454,6 +467,28 @@ pub fn matvec_blocks4_layout<const K: usize, const ALIGNED: bool>(
                     dot_partials(&blocks[i], [&x[k]], [q], Some([&seeds[k]])).0[0]
                 });
                 let v = crate::q45::fold_columns(parts);
+                #[cfg(target_feature = "f16c")]
+                if GROUP {
+                    use core::arch::x86_64::*;
+                    let scales: [u16; 4] = core::array::from_fn(|i| {
+                        u16::from_le_bytes([blocks[i][208], blocks[i][209]])
+                    });
+                    let dx: [f32; 4] = core::array::from_fn(|i| x[(4 * g + i) % K].d);
+                    // Four full FP16, FP32 and i32 lanes. Keep both multiplies
+                    // separate and accumulate each row in original block order.
+                    let terms: [f32; 4] = unsafe {
+                        let d = _mm_cvtph_ps(_mm_loadl_epi64(scales.as_ptr().cast()));
+                        let dot = _mm_cvtepi32_ps(_mm_loadu_si128(v.as_ptr().cast()));
+                        core::mem::transmute(_mm_mul_ps(
+                            _mm_mul_ps(d, _mm_loadu_ps(dx.as_ptr())),
+                            dot,
+                        ))
+                    };
+                    for i in 0..4 {
+                        acc[i / K] += terms[i];
+                    }
+                    continue;
+                }
                 for i in 0..4 {
                     let b = &blocks[i];
                     let d = crate::q45::half([b[208], b[209]]);
@@ -500,6 +535,9 @@ fn blocks4_matches_single() {
             let data = &w[..n * K * 210];
             assert!(matvec::<true>(data, &x, &mut expected[..n]));
             assert!(matvec_blocks4(data, &x, &mut actual[..n]));
+            assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            actual.fill(0.);
+            assert!(matvec_blocks4_scales(data, &x, &mut actual[..n]));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
             actual.fill(0.);
             assert!(matvec_blocks4_layout::<K, true>(data, &x, &mut actual[..n]));
@@ -1138,6 +1176,7 @@ fn profile_q6_aligned() {
         };
         let x: [Input; K] =
             core::array::from_fn(|_| Input::new(0.004, core::array::from_fn(|_| byte() as i8)));
+        let grouped = std::env::var_os("QROX_PROFILE_Q6_SCALES").is_some();
         let rows = 4096 / K;
         let mut data = std::vec![0;N*K*rows*32];
         data.fill_with(&mut byte);
@@ -1158,6 +1197,9 @@ fn profile_q6_aligned() {
                         if mode == 0 {
                             assert!(matvec_blocks4::<K>(w, black_box(&x), &mut reference));
                             black_box(&reference);
+                        } else if grouped {
+                            assert!(matvec_blocks4_scales::<K>(w, black_box(&x), &mut out));
+                            black_box(&out);
                         } else {
                             assert!(matvec_blocks4_layout::<K, true>(w, black_box(&x), &mut out));
                             black_box(&out);
@@ -1181,7 +1223,7 @@ fn profile_q6_aligned() {
                 v[10]
             });
             std::println!(
-                "q6_aligned N={N} K={K} matrices={count} ns={med:?} speedup={:.4}",
+                "q6_aligned grouped={grouped} N={N} K={K} matrices={count} ns={med:?} speedup={:.4}",
                 ratios[10]
             );
         }

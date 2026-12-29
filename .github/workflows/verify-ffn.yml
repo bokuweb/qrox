@@ -2,6 +2,10 @@ name: Rust FFN verification widths
 on:
   workflow_dispatch:
     inputs:
+      scales6:
+        description: Profile grouped Q6_K scales on AVX-512 VNNI
+        type: boolean
+        default: false
       aligned6_amd:
         description: Profile aligned Q6_K activations on AMD VNNI
         type: boolean
@@ -27,6 +31,16 @@ jobs:
       - run: |
           lscpu | grep '^Model name'
           export RUSTFLAGS="-C target-cpu=native"
+          if [[ "${{ inputs.scales6 }}" == true ]]; then
+            if grep -qw avx512_vnni /proc/cpuinfo; then
+              export QROX_PROFILE_Q6_SCALES=1
+              cargo test --release --locked --lib -- q6::blocks4_matches_single q6::profile_q6_aligned --include-ignored --nocapture --test-threads=1
+              cargo test --release --locked --bin qrox profile_full_ffn -- --ignored --nocapture
+            else
+              echo 'Skipping missing VNNI'
+            fi
+            exit 0
+          fi
           if [[ "${{ inputs.aligned6_amd }}" == true ]]; then
             if grep -qw AuthenticAMD /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
               cargo test --release --locked --lib -- q6::blocks4_matches_single q6::profile_q6_aligned --include-ignored --nocapture --test-threads=1
