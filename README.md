@@ -1,6 +1,8 @@
 # qrox
 
-現在の最優先は [NemoChonk Nano 95B A7B MXFP4 の CPU 対応](profiles/nano.md)。通常応答とツール選択・引数を検証し、同一条件の llama.cpp と初回応答、1・2・4・8 並列の速度、ピーク RSS、精度を比較する。Nano のサーバーは llama.cpp ベースで、Rust 製の Expert 演算は実験オプション。以下の Qwen4 の目標も維持する。
+現在の目標は [Mistral 5 Nano（NemoChonk Nano 95B A7B MXFP4）](profiles/nano.md) の CPU 推論で、標準 llama.cpp に対して **単独生成と 8 並列の合計スループットの両方で 4 倍** を達成すること。未達。サーバーは llama.cpp ベースで、Rust 製の Expert 演算と出力層は実験オプション。
+
+## Qwen4 の既存実装と旧目標
 
 [開発目標](GOAL.md) は Rust で推論本体を自作すること。Rust 単体でトークン ID から単独・6系列の連続生成ができる。サーバーでは llama.cpp に一部の Rust 演算を組み込んで検証している。
 

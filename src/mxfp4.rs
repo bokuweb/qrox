@@ -14,7 +14,7 @@ fn scalar(w: &[u8], a: &[i8; 32]) -> i32 {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 #[inline(always)]
-fn simd(w: &[u8], a: &[i8; 32]) -> i32 {
+fn partial(w: &[u8], a: &[i8; 32]) -> core::arch::aarch64::int32x4_t {
     use core::arch::aarch64::*;
     // SAFETY: caller passes exactly 16 packed bytes and 32 activation bytes.
     unsafe {
@@ -32,13 +32,23 @@ fn simd(w: &[u8], a: &[i8; 32]) -> i32 {
             y = in(vreg) vld1q_s8(a.as_ptr().add(16)),
             options(pure,nomem,nostack)
         );
+        acc
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[inline(always)]
+fn single(w: &[u8], a: &[i8; 32]) -> i32 {
+    use core::arch::aarch64::*;
+    unsafe {
+        let acc = partial(w, a);
         vaddvq_s32(acc)
     }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline(always)]
-fn simd(w: &[u8], a: &[i8; 32]) -> i32 {
+fn partial(w: &[u8], a: &[i8; 32]) -> core::arch::x86_64::__m256i {
     use core::arch::x86_64::*;
     // SAFETY: unaligned 16-byte weight and 32-byte activation loads.
     unsafe {
@@ -57,10 +67,71 @@ fn simd(w: &[u8], a: &[i8; 32]) -> i32 {
             _mm256_maddubs_epi16(magnitude, signed),
             _mm256_set1_epi16(1),
         );
+        v
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+fn single(w: &[u8], a: &[i8; 32]) -> i32 {
+    use core::arch::x86_64::*;
+    unsafe {
+        let v = partial(w, a);
         let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
         let t = _mm_hadd_epi32(s, s);
         _mm_cvtsi128_si32(_mm_hadd_epi32(t, t))
     }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+type Partial = core::arch::aarch64::int32x4_t;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+type Partial = core::arch::x86_64::__m256i;
+
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "dotprod"),
+    all(target_arch = "x86_64", target_feature = "avx2")
+))]
+#[inline(always)]
+fn reduce4([a0, a1, a2, a3]: [Partial; 4]) -> [i32; 4] {
+    // SAFETY: the respective SIMD features are enabled at compile time.
+    #[cfg(target_arch = "aarch64")]
+    let dots: [i32; 4] = unsafe {
+        use core::arch::aarch64::*;
+        core::mem::transmute(vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3)))
+    };
+    #[cfg(target_arch = "x86_64")]
+    let dots: [i32; 4] = unsafe {
+        use core::arch::x86_64::*;
+        let halves = _mm256_hadd_epi32(_mm256_hadd_epi32(a0, a1), _mm256_hadd_epi32(a2, a3));
+        core::mem::transmute(_mm_add_epi32(
+            _mm256_castsi256_si128(halves),
+            _mm256_extracti128_si256::<1>(halves),
+        ))
+    };
+
+    dots
+}
+// Combine four independent rows before converting to f32. Every lane
+// still accumulates the blocks of one row in the original order.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "dotprod"),
+    all(target_arch = "x86_64", target_feature = "avx2")
+))]
+#[inline(always)]
+fn four<const K: usize>(tile: &[u8], x: &[Block], scales: &[f32; K]) -> [f32; 4] {
+    let mut sums = [0f32; 4];
+    for (k, a) in x.iter().take(K).enumerate() {
+        let blocks: [_; 4] = core::array::from_fn(|r| {
+            let start = (r * K + k) * 17;
+            &tile[start..start + 17]
+        });
+        let dots = reduce4(blocks.map(|b| partial(&b[1..], &a.values)));
+        for r in 0..4 {
+            sums[r] += SCALES[blocks[r][0] as usize] * scales[k] * dots[r] as f32;
+        }
+    }
+    sums
 }
 
 const SCALES: [f32; 256] = {
@@ -85,7 +156,7 @@ fn product<const FAST: bool>(b: &[u8], a: &Block, scale: f32) -> f32 {
             all(target_arch = "x86_64", target_feature = "avx2")
         ))]
         {
-            simd(&b[1..], &a.values)
+            single(&b[1..], &a.values)
         }
         #[cfg(not(any(
             all(target_arch = "aarch64", target_feature = "dotprod"),
@@ -144,13 +215,25 @@ fn tile<const K: usize>(weights: &[u8], x: &[Block], out: &mut [f32]) {
     let mut tiles = weights.chunks_exact(4 * stride);
     let mut dst = out.chunks_exact_mut(4);
     for (tile, values) in tiles.by_ref().zip(dst.by_ref()) {
-        let mut sums = [0f32; 4];
-        for (k, a) in x.iter().take(K).enumerate() {
-            for (r, sum) in sums.iter_mut().enumerate() {
-                let offset = r * stride + k * 17;
-                *sum += product::<true>(&tile[offset..offset + 17], a, scales[k]);
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "dotprod"),
+            all(target_arch = "x86_64", target_feature = "avx2")
+        ))]
+        let sums = four(tile, x, &scales);
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "dotprod"),
+            all(target_arch = "x86_64", target_feature = "avx2")
+        )))]
+        let sums = {
+            let mut sums = [0f32; 4];
+            for (k, a) in x.iter().take(K).enumerate() {
+                for (r, sum) in sums.iter_mut().enumerate() {
+                    let offset = r * stride + k * 17;
+                    *sum += product::<true>(&tile[offset..offset + 17], a, scales[k]);
+                }
             }
-        }
+            sums
+        };
         values.copy_from_slice(&sums);
     }
     for (row, y) in tiles
@@ -236,6 +319,10 @@ fn tiles_and_tail() {
             assert_eq!(y[n], -1.);
             let mut xs = [x; 4];
             for (i, col) in xs.iter_mut().enumerate() {
+                for (k, b) in col.iter_mut().enumerate() {
+                    b.values = core::array::from_fn(|j| (i * 53 + k * 17 + j * 79) as i8);
+                    b.scale = (0x2200u16 + ((i * 193 + k * 11) % 2048) as u16).to_le_bytes();
+                }
                 col[0].values[0] = i8::MIN + i as i8;
                 col[blocks - 1].values[17] = 85 - i as i8;
             }
@@ -264,7 +351,15 @@ fn tiles_and_tail() {
                         )
                     }
                 }
-                assert_eq!(out, expected);
+                assert_eq!(out.map(f32::to_bits), expected.map(f32::to_bits));
+                for c in 0..columns {
+                    for (r, row) in w.chunks_exact(blocks * 17).take(n).enumerate() {
+                        assert_eq!(
+                            out[16 * c + r].to_bits(),
+                            reference(row, &xs[c][..blocks]).to_bits()
+                        );
+                    }
+                }
             }
         }
     }
@@ -286,7 +381,65 @@ unsafe fn batch<const N: usize, const K: usize>(
             d[c] = half(xs[c][k].scale);
         }
     }
-    for r in 0..n {
+    let first = 0;
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "dotprod"),
+        all(target_arch = "x86_64", target_feature = "avx2")
+    ))]
+    let mut first = first;
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "dotprod"),
+        all(target_arch = "x86_64", target_feature = "avx2")
+    ))]
+    if N == 2 {
+        // Two inputs share both decoded rows. Keep the last odd row
+        // on the general path so no load crosses the tile boundary.
+        while first + 1 < n {
+            let mut sums = [0f32; 4];
+            for k in 0..K {
+                let b0 = &*w.add((first * K + k) * 17).cast::<[u8; 17]>();
+                let b1 = &*w.add(((first + 1) * K + k) * 17).cast::<[u8; 17]>();
+                let dots = reduce4([
+                    partial(&b0[1..], &xs[0][k].values),
+                    partial(&b0[1..], &xs[1][k].values),
+                    partial(&b1[1..], &xs[0][k].values),
+                    partial(&b1[1..], &xs[1][k].values),
+                ]);
+                let weights = [SCALES[b0[0] as usize], SCALES[b1[0] as usize]];
+                for i in 0..4 {
+                    sums[i] += weights[i / 2] * dx[k][i % 2] * dots[i] as f32;
+                }
+            }
+            for i in 0..4 {
+                dst.add((i % 2) * 16 + first + i / 2).write(sums[i]);
+            }
+            first += 2;
+        }
+    }
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "dotprod"),
+        all(target_arch = "x86_64", target_feature = "avx2")
+    ))]
+    if N >= 3 {
+        // For N=3 reuse column 0 in the unused lane. Never load a fourth input.
+        for r in 0..n {
+            let mut sums = [0f32; 4];
+            for k in 0..K {
+                let b = &*w.add((r * K + k) * 17).cast::<[u8; 17]>();
+                let dots = reduce4(core::array::from_fn(|c| {
+                    partial(&b[1..], &xs[c % N][k].values)
+                }));
+                for c in 0..4 {
+                    sums[c] += SCALES[b[0] as usize] * dx[k][c % N] * dots[c] as f32;
+                }
+            }
+            for c in 0..N {
+                dst.add(c * 16 + r).write(sums[c]);
+            }
+        }
+        return;
+    }
+    for r in first..n {
         let mut sums = [0f32; N];
         for k in 0..K {
             let b = &*w.add((r * K + k) * 17).cast::<[u8; 17]>();

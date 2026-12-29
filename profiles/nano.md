@@ -130,19 +130,25 @@ done
 
 ```sh
 rustc --edition 2021 -C opt-level=3 -C target-cpu=native benches/nano_batch.rs \
-  --extern qrox=build/libqrox_nano.rlib -o build/nano-batch
+  --extern qrox=build/libqrox_nano.rlib \
+  -L native=build/base/bin -C link-arg=-Wl,-rpath,"$PWD/build/base/bin" -o build/nano-batch
 build/nano-batch
 ```
 
-M1 Pro 単一スレッド、層 3 の Expert 0 の実重みと合成入力。16 行単位で 1 入力の標準 ggml 内積に対し up 1.36 倍、down 1.29 倍（3 回の中央値）。複数入力では、1 入力ずつ新しい Rust カーネルを呼ぶ場合と比較して以下の結果を得た。全出力がビット単位で一致。モデル全体の生成速度はこの測定から求められない。
+M1 Pro 単一スレッド、層 3 の Expert 0 の実重みと合成入力。16 行単位で 4 個の内積の加算を SIMD でまとめる。1 入力は 4 行、2 入力は 2 行、3〜4 入力は 1 行ずつ処理する。5 回の中央値。複数入力では標準 ggml、Rust 個別、Rust 共有の順序を交代し、最初の 3 回を除外した。
 
-| 同一 Expert の入力数 | up | down |
-|---:|---:|---:|
-| 2 | 1.05 倍 | 1.05 倍 |
-| 3 | 1.13 倍 | 1.14 倍 |
-| 4 | 1.55 倍 | 1.57 倍 |
+| 同一 Expert の入力数 | 標準 ggml 比 up | 標準 ggml 比 down | Rust 個別比 up | Rust 個別比 down |
+|---:|---:|---:|---:|---:|
+| 1 | 1.47 倍 | 1.39 倍 | — | — |
+| 2 | 1.68 倍 | 1.58 倍 | 1.12 倍 | 1.13 倍 |
+| 3 | 1.75 倍 | 1.65 倍 | 1.16 倍 | 1.18 倍 |
+| 4 | 2.36 倍 | 2.25 倍 | 1.57 倍 | 1.61 倍 |
+
+Rust 個別と共有の出力はビット単位で一致。標準 ggml の直接内積との最大絶対誤差は up 2.39e-7 以下、down 1.20e-6 以下。再配置を含むサーバー処理や AMD での倍率は別途測定が必要。
 
 ## 95B 実モデルの CPU 動作確認
+
+以下は SIMD 加算の変更前の結果。
 
 M1 Pro、32 GiB、4 スレッド。上記 SHA256 に一致した本体・補助モデルを使用。再配置と起動時のウォームアップを無効にして mmap で実行した。53.38 GB の本体が物理メモリに収まらず、ホスト負荷も変動した。いずれも各条件 1 回。常駐時の性能や AMD の速度を示す値ではない。
 
