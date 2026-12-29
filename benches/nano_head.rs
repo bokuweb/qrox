@@ -6,7 +6,6 @@ use std::{
     io::{Read, Seek, SeekFrom},
     time::Instant,
 };
-const K: usize = 96;
 #[link(name = "ggml-cpu")]
 unsafe extern "C" {
     fn ggml_cpu_init();
@@ -21,7 +20,7 @@ unsafe extern "C" {
         nrc: i32,
     );
 }
-fn compare<const N: usize>(w: &[Block]) {
+fn compare<const N: usize, const K: usize>(w: &[Block]) {
     let rows = w.len() / K;
     let x: Vec<_> = (0..N * K)
         .map(|i| Block {
@@ -43,7 +42,7 @@ fn compare<const N: usize>(w: &[Block]) {
                         // SAFETY: complete K-block rows, disjoint output, single-dot mode.
                         unsafe {
                             ggml_vec_dot_q8_0_q8_0(
-                                3072,
+                                (K * 32) as i32,
                                 v,
                                 0,
                                 row.as_ptr(),
@@ -57,13 +56,9 @@ fn compare<const N: usize>(w: &[Block]) {
                 }
                 black_box(&reference);
             } else {
-                if N == 1 {
-                    assert!(q8::matvec(w, &x, &mut y))
-                } else {
-                    // SAFETY: full matrix and N contiguous inputs and outputs.
-                    unsafe {
-                        q8::qrox_nano_project(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows, N, rows)
-                    }
+                // SAFETY: full matrix and N contiguous inputs and outputs.
+                unsafe {
+                    q8::qrox_nano_wide(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows, N, rows, K)
                 }
                 black_box(&y);
             }
@@ -95,12 +90,19 @@ fn compare<const N: usize>(w: &[Block]) {
 }
 fn main() -> std::io::Result<()> {
     let mut file = File::open(std::env::args().nth(1).expect("pinned MXFP4 GGUF"))?;
-    // blk.1.attn_k.weight or output.weight from the pinned GGUF.
-    let (offset, rows) = if std::env::args().nth(2).as_deref() == Some("attn_k") {
-        (1881574560, 9216)
-    } else {
-        (19266336, 262144)
-    };
+    // Byte offsets in the pinned MXFP4 GGUF only.
+    match std::env::args().nth(2).as_deref() {
+        Some("attn_k") => run::<96>(&mut file, 1881574560, 9216),
+        Some("attn_out") => run::<128>(&mut file, 2089193280, 3072),
+        Some("ffn_down") => run::<384>(&mut file, 1795742496, 3072),
+        Some("latent_up") => run::<24>(&mut file, 2994575168, 3072),
+        Some("ssm_out") => run::<48>(&mut file, 1765661472, 3072),
+        Some("ffn_up") => run::<96>(&mut file, 1835862816, 12288),
+        None | Some("head") => run::<96>(&mut file, 19266336, 262144),
+        _ => Err(std::io::ErrorKind::InvalidInput.into()),
+    }
+}
+fn run<const K: usize>(file: &mut File, offset: u64, rows: usize) -> std::io::Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![0; rows * K * 34];
     file.read_exact(&mut buf)?;
@@ -108,13 +110,13 @@ fn main() -> std::io::Result<()> {
     // SAFETY: Block is repr(C), size 34 and byte-aligned. All bit patterns are valid.
     let w = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<Block>(), rows * K) };
     unsafe { ggml_cpu_init() }
-    compare::<1>(w);
-    compare::<2>(w);
-    compare::<3>(w);
-    compare::<4>(w);
-    compare::<5>(w);
-    compare::<6>(w);
-    compare::<7>(w);
-    compare::<8>(w);
+    compare::<1, K>(w);
+    compare::<2, K>(w);
+    compare::<3, K>(w);
+    compare::<4, K>(w);
+    compare::<5, K>(w);
+    compare::<6, K>(w);
+    compare::<7, K>(w);
+    compare::<8, K>(w);
     Ok(())
 }

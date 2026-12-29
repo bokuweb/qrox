@@ -1979,6 +1979,92 @@ fn nano_pair<const N: usize>(w: &[[Block; 96]; 2], x: &[[Block; 96]; N]) -> [[f3
     }
 }
 
+/// Nano Q8 projections with variable input width. Use the fixed-width
+/// kernel where available and share each remaining weight row across columns.
+///
+/// # Safety
+/// w and x hold n*blocks and columns*blocks contiguous Q8_0 blocks.
+/// y points to n exclusive writable floats at each column offset c*stride.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_wide(
+    w: *const Block,
+    x: *const Block,
+    y: *mut f32,
+    n: usize,
+    columns: usize,
+    stride: usize,
+    blocks: usize,
+) {
+    if n == 0
+        || n > stride
+        || stride > 262144
+        || !(1..=8).contains(&columns)
+        || !matches!(blocks, 24 | 48 | 96 | 128 | 384)
+    {
+        return;
+    }
+    if columns > 1 && blocks == 96 {
+        return qrox_nano_project(w, x, y, n, columns, stride);
+    }
+    let weights = core::slice::from_raw_parts(w, n * blocks);
+    let inputs = core::slice::from_raw_parts(x, columns * blocks);
+    if columns == 1 {
+        let out = core::slice::from_raw_parts_mut(y, n);
+        // On M1 Pro long rows lose throughput with four concurrent streams.
+        #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+        match blocks {
+            128 => matvec_rows::<2>(weights, inputs, out),
+            96 | 384 => matvec_rows::<1>(weights, inputs, out),
+            _ => matvec(weights, inputs, out),
+        };
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
+        matvec(weights, inputs, out);
+        return;
+    }
+    #[inline(always)]
+    unsafe fn project<const N: usize>(
+        w: &[Block],
+        x: &[Block],
+        y: *mut f32,
+        stride: usize,
+        blocks: usize,
+        n: usize,
+    ) {
+        // The dispatcher validated n complete rows and nonzero blocks.
+        for i in 0..n {
+            let row = w.get_unchecked(i * blocks..(i + 1) * blocks);
+            let mut values = [0.; N];
+            rows::<N>(x, row, &mut values);
+            for (c, value) in values.into_iter().enumerate() {
+                y.add(c * stride + i).write(value);
+            }
+        }
+    }
+    match columns {
+        2 => project::<2>(weights, inputs, y, stride, blocks, n),
+        3 => project::<3>(weights, inputs, y, stride, blocks, n),
+        4 => project::<4>(weights, inputs, y, stride, blocks, n),
+        5 => project::<5>(weights, inputs, y, stride, blocks, n),
+        6 => project::<6>(weights, inputs, y, stride, blocks, n),
+        7 => project::<7>(weights, inputs, y, stride, blocks, n),
+        8 => {
+            // Keep both passes over the same row close together in L1.
+            for i in 0..n {
+                let row = weights.get_unchecked(i * blocks..(i + 1) * blocks);
+                for half in 0..2 {
+                    let x = inputs.get_unchecked(half * 4 * blocks..(half + 1) * 4 * blocks);
+                    let mut values = [0.; 4];
+                    rows::<4>(x, row, &mut values);
+                    for (c, value) in values.into_iter().enumerate() {
+                        y.add((half * 4 + c) * stride + i).write(value);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Project a worker's Nano 3072-wide Q8 rows into column-major output.
 /// Keep the input columns hot and read each 3072-wide Q8_0 row once.
 ///
@@ -2087,6 +2173,43 @@ fn nano_head_worker_columns() {
                 assert!(matvec(w, &blocks[c * 96..(c + 1) * 96], &mut expected));
                 assert_eq!(&col[7..14], &expected);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nano_wide_matches_independent_columns() {
+    extern crate std;
+    let data: std::vec::Vec<Block> = (0..384 * 8)
+        .map(|i| Block {
+            scale: (0x2000u16 + (i % 127) as u16).to_le_bytes(),
+            values: core::array::from_fn(|j| (i * 57 + j * 31) as i8),
+        })
+        .collect();
+    for blocks in [24, 48, 96, 128, 384] {
+        for columns in 1..=8 {
+            let mut actual = [-1.; 8 * 11];
+            let mut expected = actual;
+            unsafe {
+                qrox_nano_wide(
+                    data.as_ptr(),
+                    data.as_ptr(),
+                    actual.as_mut_ptr().add(2),
+                    7,
+                    columns,
+                    11,
+                    blocks,
+                )
+            }
+            for c in 0..columns {
+                assert!(matvec(
+                    &data[..7 * blocks],
+                    &data[c * blocks..(c + 1) * blocks],
+                    &mut expected[c * 11 + 2..c * 11 + 9]
+                ));
+            }
+            assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
         }
     }
 }
