@@ -112,7 +112,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 同じ設定で[単独生成の6位置検証](profiles/rust-verify72.md#単独生成の6位置検証)にも対応。EPYC 9V74 の合成測定で先頭の外れを検出できた場合、通常配置の語彙計算は30.21 msから15.36 msに短縮。実モデルでの検出率と生成全体の改善幅は未測定。
 
-6系列すべてで転記候補が11個以上揃う場合、`QROX_SIX12=1 QROX_VERIFY36=1` で[各系列12位置の一括検証](profiles/m1-qwen4/online-example.md#6系列で12位置ずつ検証)を試せる。Expert の処理を72位置でまとめる。さらに `QROX_VERIFY72=1` で[語彙層も72位置まとめて走査](profiles/rust-verify72.md)できる。EPYC 9V45 の合成測定で stream の語彙層が約1.09倍。`QROX_GDN_LAZY_RECOVERY=1` で[復元用の射影記録](profiles/m1-qwen4/online-example.md#12位置の遅延復元)を約5.67 MiB削減できる。[先頭の候補が外れた場合](profiles/m1-qwen4/online-example.md#先頭で外れた系列の復元)は1層・1系列あたり192 KiBの一時配列も省く。層全体では速度改善が安定せず、既定では無効。
+6系列すべてで転記候補が11個以上揃う場合、`QROX_SIX12=1 QROX_VERIFY36=1` で[各系列12位置の一括検証](profiles/m1-qwen4/online-example.md#6系列で12位置ずつ検証)を試せる。Expert の処理を72位置でまとめる。`QROX_SIX12_RESUME=1` を追加すると、[転記が途中でずれた後も直近12トークンが一致すれば再び延長できる](profiles/m1-qwen4/online-example.md#途中でずれた系列を12位置検証に戻す)。さらに `QROX_VERIFY72=1` で[語彙層も72位置まとめて走査](profiles/rust-verify72.md)できる。EPYC 9V45 の合成測定で stream の語彙層が約1.09倍。`QROX_GDN_LAZY_RECOVERY=1` で[復元用の射影記録](profiles/m1-qwen4/online-example.md#12位置の遅延復元)を約5.67 MiB削減できる。[先頭の候補が外れた場合](profiles/m1-qwen4/online-example.md#先頭で外れた系列の復元)は1層・1系列あたり192 KiBの一時配列も省く。層全体では速度改善が安定せず、既定では無効。
 6系列の転記予定のうち最短の残りが1〜4候補なら、`QROX_PLAN_TAIL=1` で[転記の末尾と次の1位置をまとめて検証](profiles/m1-qwen4/rust-plan-tail.md)できる。全系列で確定済み出力と転記予定の先頭が一致する場合に限る。既定では無効。
 
 [単独生成の可変幅の先読み](profiles/m1-qwen4/rust-adaptive.md) は `QROX_DRAFT_ADAPTIVE=1` で6〜36位置をまとめて検証する。実重みと短い数字列で検証回数は5回から1回に減ったが、速度向上は安定しなかった。 長い候補を外した後に再び幅を広げるには、キャッシュ再利用と併せて `QROX_DRAFT_RETRY=1` を指定する。 [周期的な変更](profiles/m1-qwen4/rust-adaptive.md#周期的な変更の後で先読みをまとめる) では、書式と直近2回の確定列が一致した範囲をまとめて検証する。
