@@ -630,3 +630,25 @@ QROX_THREADS=4,4,4,4,4,4,4,4,4,4 QROX_DFLASH_ENABLE=1,0,1,1,1,1,0,1,0,1 \
 QROX_THREADS=4,4 QROX_DRAFT_PAUSE=0,1 QROX_PREDICT=13 \
   target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/variable.ids
 ```
+
+## 検証に必要な先頭2位置だけを採点する
+
+`QROX_DRAFT_TRIM=1 QROX_DRAFT_HEAD2=1` は、FFN の検証が先頭2位置までに絞られた場合、出力層もその2位置に絞る。先頭の候補が一致した場合、次の誤りを訂正するには2番目のスコアも必要になる。6位置の混合処理は維持する。確定処理は元の6位置を使って候補の開始点を計算し、採点済みの2位置だけを読む。単独生成のタイル化された出力層が対象。元の Q8 重みを解放済みのときは既存経路を使う。既定は無効。
+
+過去の M1 Pro の story.ids の記録3本で、2位置を残した計28回はすべて最初の候補が不一致だった。同じ短文の反復を含む。該当区間合計 5472.96 ms 中、語彙スコア等の logits_ms は 494.95 ms（9.04%）。この比率は一般の文章や他の機種には外挿できない。`QROX_DRAFT_MARGIN=1` は先頭2個のスコア差が小さいと検証を見送るため、この実験と併用すると対象が減る。
+
+合成した Q8_0 行列（131072行 × 2048列）、4スレッド。3方式の順序を巡回し、4周の準備後12周の中央値を計測。各周で異なる入力を使い、6位置の先頭2個と2位置版で選択したトークンIDの一致を確認。各列は3回の中央値で単位は ms。出力層のみを測定した。
+
+| 実行環境 | 6位置 | 6位置（対応時に入力を再配置） | 2位置 |
+|---|---:|---:|---:|
+| [EPYC 7763](https://github.com/bokuweb/qrox/actions/runs/52418594495) | 338.621 | 338.727 | 124.668 |
+| [EPYC 9V74・AVX-512 VNNI](https://github.com/bokuweb/qrox/actions/runs/52418908899) | 18.936 | 14.663 | 7.345 |
+
+7763 では再配置用の SIMD 経路をコンパイルしていないため先頭2列は同じ実装。9V74 では再配置を使う6位置から2位置に変えると49.9%短縮した。これは c7a.8xlarge での生成速度ではない。M1 Pro は高負荷のため全層での比較を実行していない。
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo test --locked --release --bin qrox profile_trimmed_head -- --ignored --nocapture
+QROX_MMAP_Q8=1 QROX_THREADS=4,4,4,4 QROX_DRAFT_TRIM=1 QROX_DRAFT_HEAD2=0,1,1,0 \
+  QROX_DFLASH=build/dflash/model.safetensors QROX_DRAFT_TRACE=1 QROX_PREDICT=13 \
+  target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/story.ids
+```
