@@ -164,6 +164,42 @@ fn reduce4([a0, a1, a2, a3]: [Partial; 4]) -> [i32; 4] {
 
     dots
 }
+// VNNI multiplies unsigned bytes by signed bytes. Bias the weights into
+// [0,24] and subtract 12 * sum(x) once per group of four input bytes.
+// The same correction works for all four rows, even when x contains -128.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "avx512bw",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi"
+))]
+#[inline(always)]
+fn biased_dots(blocks: [&[u8; 17]; 4], a: &[i8; 32]) -> [i32; 4] {
+    use core::arch::x86_64::*;
+    // SAFETY: four() passes four complete 17-byte blocks.
+    unsafe {
+        let x = _mm256_loadu_si256(a.as_ptr().cast());
+        let bias = _mm256_set1_epi8(12);
+        let lut = _mm256_add_epi8(
+            bias,
+            _mm256_broadcastsi128_si256(_mm_loadu_si128(LUT.as_ptr().cast())),
+        );
+        let zero = _mm256_setzero_si256();
+        let correction = _mm256_sub_epi32(zero, _mm256_dpbusd_epi32(zero, bias, x));
+        reduce4(blocks.map(|b| {
+            let q = _mm256_broadcastsi128_si256(_mm_loadu_si128(b.as_ptr().add(1).cast()));
+            // Low nibbles in the first half, high in the second. VPERMB
+            // ignores bits 5..7 and bit 4 selects an identical LUT copy.
+            let idx =
+                _mm256_srlv_epi16(q, _mm256_set_m128i(_mm_set1_epi16(4), _mm_setzero_si128()));
+            let values = _mm256_permutexvar_epi8(idx, lut);
+            _mm256_dpbusd_epi32(correction, values, x)
+        }))
+    }
+}
+
 // Combine four independent rows before converting to f32. Every lane
 // still accumulates the blocks of one row in the original order.
 #[cfg(any(
@@ -174,10 +210,27 @@ fn reduce4([a0, a1, a2, a3]: [Partial; 4]) -> [i32; 4] {
 fn four<const K: usize>(tile: &[u8], x: &[Block], scales: &[f32; K]) -> [f32; 4] {
     let mut sums = [0f32; 4];
     for (k, a) in x.iter().take(K).enumerate() {
-        let blocks: [_; 4] = core::array::from_fn(|r| {
+        let blocks: [&[u8; 17]; 4] = core::array::from_fn(|r| {
             let start = (r * K + k) * 17;
-            &tile[start..start + 17]
+            tile[start..start + 17].try_into().unwrap()
         });
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vbmi"
+        ))]
+        let dots = biased_dots(blocks, &a.values);
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vbmi"
+        )))]
         let dots = reduce4(blocks.map(|b| partial(&b[1..], &a.values)));
         for r in 0..4 {
             sums[r] += SCALES[blocks[r][0] as usize] * scales[k] * dots[r] as f32;
@@ -351,12 +404,41 @@ pub unsafe extern "C" fn qrox_rust_mxfp4(
 }
 
 #[test]
+fn four_rows_all_packed_bytes() {
+    let mut weights = [0u8; 4 * 24 * 17];
+    let mut x = [Block {
+        scale: 0x3c00u16.to_le_bytes(),
+        values: [0; 32],
+    }; 24];
+    for k in 0..24 {
+        x[k].values = core::array::from_fn(|i| (k * 32 + i) as i8);
+    }
+    for base in (0..256).step_by(4) {
+        for (r, row) in weights.chunks_exact_mut(24 * 17).enumerate() {
+            for (k, b) in row.chunks_exact_mut(17).enumerate() {
+                b[0] = 128;
+                for (j, w) in b[1..].iter_mut().enumerate() {
+                    *w = (base + r + 17 * k + 71 * j) as u8;
+                }
+            }
+        }
+        let mut y = [0.; 4];
+        tile::<24>(&weights, &x, &mut y);
+        for (row, value) in weights.chunks_exact(24 * 17).zip(y) {
+            assert_eq!(value, reference(row, &x));
+        }
+    }
+}
+
+#[test]
 fn tiles_and_tail() {
     for blocks in [24, 128] {
-        let x = [Block {
+        let mut x = [Block {
             scale: 0x2d00u16.to_le_bytes(),
             values: core::array::from_fn(|i| (i * 79) as i8),
         }; 128];
+        x[0].values.fill(i8::MIN);
+        x[blocks - 1].values.fill(i8::MAX);
         let mut w = [0u8; 17 * 128 * 16];
         for (i, b) in w.chunks_exact_mut(17).enumerate() {
             b.fill((i * 71) as u8);

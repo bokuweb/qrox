@@ -212,6 +212,70 @@ fn separates_hint_time_from_projection_chunks() {
 }
 
 // Count routed inputs, not experts or requests. Narrow graphs are omitted.
+// Each UP expert occurs at most once per token. Count logical passes
+// over its weights, independently of cache hits and OS page residency.
+fn routes(reader: impl BufRead) -> io::Result<BTreeMap<usize, [u64; 8]>> {
+    let mut rows = BTreeMap::new();
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "invalid Nano route histogram");
+    for line in reader.lines() {
+        let line = line?;
+        let mut fields = line.split_ascii_whitespace();
+        if fields.next() != Some("QROX_NANO_ROUTES") {
+            continue;
+        }
+        let width: usize = fields.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+        if !(1..=8).contains(&width) {
+            return Err(bad());
+        }
+        let bins = rows.entry(width).or_insert([0u64; 8]);
+        let mut total = 0;
+        for (i, bin) in bins.iter_mut().enumerate() {
+            let count: u32 = fields.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+            if i >= width && count > 0 {
+                return Err(bad());
+            }
+            *bin += u64::from(count);
+            total += u64::from(count) * (i + 1) as u64;
+        }
+        if total == 0 || total % width as u64 != 0 || fields.next().is_some() {
+            return Err(bad());
+        }
+    }
+    Ok(rows)
+}
+
+fn passes(bins: [u64; 8]) -> [u64; 4] {
+    let mut result = [0; 4];
+    for (i, count) in bins.into_iter().enumerate() {
+        result[0] += (i + 1) as u64 * count;
+        result[1] += count;
+        result[2] += (i + 1).div_ceil(4) as u64 * count;
+        result[3] += if i == 7 {
+            count
+        } else {
+            (i + 1).div_ceil(4) as u64 * count
+        };
+    }
+    result
+}
+
+#[test]
+fn route_passes() {
+    let bins = routes(
+        &b"noise\nQROX_NANO_ROUTES 8 3 0 0 0 1 0 0 1\nQROX_NANO_ROUTES 8 0 0 0 2 0 0 0 0"[..],
+    )
+    .unwrap();
+    assert_eq!(passes(bins[&8]), [24, 7, 9, 8]);
+    for row in [
+        "0 1 0 0 0 0 0 0 0",
+        "2 0 0 2 0 0 0 0 0",
+        "2 1 0 0 0 0 0 0 0",
+        "1 1",
+    ] {
+        assert!(routes(format!("QROX_NANO_ROUTES {row}").as_bytes()).is_err());
+    }
+}
+
 fn tile8(reader: impl BufRead) -> io::Result<BTreeMap<u64, (u128, u128)>> {
     let mut counts = BTreeMap::new();
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid tile coverage");
@@ -324,6 +388,18 @@ fn main() -> io::Result<()> {
                 pct(16 * halves),
                 pct(32 * blocks)
             );
+        }
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--routes") {
+        println!("width routes unique passes4 passes_tile8 n1 n2 n3 n4 n5 n6 n7 n8");
+        for (width, bins) in routes(io::stdin().lock())? {
+            let [total, unique, four, eight] = passes(bins);
+            print!("{width} {total} {unique} {four} {eight}");
+            for count in bins {
+                print!(" {count}");
+            }
+            println!();
         }
         return Ok(());
     }
