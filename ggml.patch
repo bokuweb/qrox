@@ -735,7 +735,7 @@ index 72a7519..0ff2d02 100644
      const int qk = QK8_0;
      const int nb = n / qk;
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index a645f2b..937c5df 100644
+index a645f2b..660537b 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1,6 +1,7 @@
@@ -784,7 +784,7 @@ index a645f2b..937c5df 100644
 +                           ne01 == 4096 || ne01 == 4608 || ne01 == 9216;
 +    const char *nano_env = ne00 == 3072 && ne1 >= 2 && ne1 <= 8
 +        ? (ne01 == 262144 ? getenv("QROX_NANO_HEAD") :
-+           nano_body && (ne1 == 2 || ne1 == 4 || ne1 == 8) ? getenv("QROX_NANO_DENSE") : NULL)
++           nano_body ? getenv("QROX_NANO_DENSE") : NULL)
 +        : NULL;
 +    const bool nano_project = nano_env && strcmp(nano_env, "1") == 0 && !params->use_ref &&
 +        src0->type == GGML_TYPE_Q8_0 && vec_dot_type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 &&

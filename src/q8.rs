@@ -1892,6 +1892,75 @@ mod panel_reduce {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+#[inline(always)]
+fn nano_pair<const N: usize>(w: &[[Block; 96]; 2], x: &[[Block; 96]; N]) -> [[f32; N]; 2] {
+    use core::arch::aarch64::*;
+    // Preserve the two independent even/odd sums used by arm_rows.
+    unsafe {
+        let mut sums = [[[vdupq_n_f32(0.); N]; 2]; 2];
+        for k in 0..48 {
+            for lane in 0..2 {
+                let i = k * 2 + lane;
+                let d = [native_scale(&w[0][i]), native_scale(&w[1][i])];
+                for c in 0..N {
+                    let a = &x[c][i];
+                    let dx = native_scale(a);
+                    for r in 0..2 {
+                        let dot = vcvtq_f32_s32(partial_bytes(&w[r][i].values, &a.values));
+                        sums[r][lane][c] = vfmaq_n_f32(sums[r][lane][c], dot, dx * d[r]);
+                    }
+                }
+            }
+        }
+        sums.map(|[lo, hi]| core::array::from_fn(|c| vaddvq_f32(lo[c]) + vaddvq_f32(hi[c])))
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[inline(always)]
+fn nano_pair<const N: usize>(w: &[[Block; 96]; 2], x: &[[Block; 96]; N]) -> [[f32; N]; 2] {
+    use core::arch::x86_64::*;
+    // Share the signed correction for each weight row across all columns.
+    // Each vector load covers exactly one 32-byte Q8 block.
+    unsafe {
+        let mut sums = [[_mm256_setzero_ps(); N]; 2];
+        for i in 0..96 {
+            let weights: [_; 2] = core::array::from_fn(|r| {
+                let b = &w[r][i];
+                let wv = _mm256_loadu_si256(b.values.as_ptr().cast());
+                (wv, b.bias(wv), b.factor())
+            });
+            for c in 0..N {
+                let a = &x[c][i];
+                let xv = _mm256_xor_si256(
+                    _mm256_loadu_si256(a.values.as_ptr().cast()),
+                    _mm256_set1_epi8(-128),
+                );
+                let dx = a.factor();
+                for r in 0..2 {
+                    let (wv, correction, d) = weights[r];
+                    let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, xv, wv));
+                    sums[r][c] = _mm256_fmadd_ps(dot, _mm256_set1_ps(dx * d), sums[r][c]);
+                }
+            }
+        }
+        sums.map(|row| {
+            row.map(|v| {
+                let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)))
+            })
+        })
+    }
+}
+
 /// Project a worker's Nano 3072-wide Q8 rows into column-major output.
 /// Keep the input columns hot and read each 3072-wide Q8_0 row once.
 ///
@@ -1916,6 +1985,32 @@ pub unsafe extern "C" fn qrox_nano_project(
     let inputs = core::slice::from_raw_parts(x, columns * K);
     #[inline(always)]
     unsafe fn project<const N: usize>(w: &[Block], x: &[Block], y: *mut f32, stride: usize) {
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "dotprod"),
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            )
+        ))]
+        let (w, y) = if N <= 4 {
+            let (tiles, tail) = w.as_chunks::<{ 2 * K }>();
+            // Each tile and input contains exactly 2 or N contiguous K-block rows.
+            let inputs = &*x.as_ptr().cast::<[[Block; K]; N]>();
+            for (i, tile) in tiles.iter().enumerate() {
+                let pair = &*tile.as_ptr().cast::<[[Block; K]; 2]>();
+                let [a, b] = nano_pair(pair, inputs);
+                for c in 0..N {
+                    y.add(c * stride + 2 * i).write(a[c]);
+                    y.add(c * stride + 2 * i + 1).write(b[c]);
+                }
+            }
+            (tail, y.add(tiles.len() * 2))
+        } else {
+            (w, y)
+        };
         for (i, row) in w.chunks_exact(K).enumerate() {
             let mut values = [0.; N];
             rows::<N>(x, row, &mut values);
@@ -1953,26 +2048,26 @@ fn nano_head_worker_columns() {
     for stride in [768, 1536, 3072, 4096, 4608, 9216, 262144] {
         let mut dst = std::vec![f32::NAN;stride*8];
         for n in 2..=8 {
-            let w = &blocks[..96 * 3];
+            let w = &blocks[..96 * 7];
             unsafe {
                 qrox_nano_project(
                     w.as_ptr(),
                     blocks.as_ptr(),
                     dst.as_mut_ptr().add(7),
-                    3,
+                    7,
                     n,
                     stride,
                 )
             }
             for (c, col) in dst.chunks_exact(stride).enumerate() {
-                assert!(col[6].is_nan() && col[10].is_nan());
+                assert!(col[6].is_nan() && col[14].is_nan());
                 if c >= n {
-                    assert!(col[7..10].iter().all(|v| v.is_nan()));
+                    assert!(col[7..14].iter().all(|v| v.is_nan()));
                     continue;
                 }
-                let mut expected = [0.; 3];
+                let mut expected = [0.; 7];
                 assert!(matvec(w, &blocks[c * 96..(c + 1) * 96], &mut expected));
-                assert_eq!(&col[7..10], &expected);
+                assert_eq!(&col[7..14], &expected);
             }
         }
     }

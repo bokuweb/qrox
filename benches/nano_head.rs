@@ -110,7 +110,11 @@ fn main() -> std::io::Result<()> {
     unsafe { ggml_cpu_init() }
     compare::<1>(w);
     compare::<2>(w);
+    compare::<3>(w);
     compare::<4>(w);
+    compare::<5>(w);
+    compare::<6>(w);
+    compare::<7>(w);
     compare::<8>(w);
     Ok(())
 }
