@@ -1,5 +1,11 @@
 name: Nano CPU kernels
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      q8_only:
+        description: Only check and profile Nano Q8 kernels
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -16,6 +22,15 @@ jobs:
           rustc --version
           rustc -C target-cpu=native --print cfg | grep -E 'avx512|f16c|avx2|sse2'
           rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
+          if [[ "${{ inputs.q8_only }}" == "true" ]]; then
+            ./nano-tests q8::nano --test-threads=1
+            if ./nano-tests --list | grep 'q8::nano8::profile_pairs'; then
+              ./nano-tests q8::nano8::profile_ --ignored --nocapture --test-threads=1
+            else
+              echo "::notice::Skipping Q8 timings (AVX-512 VNNI, VL, F16C and FMA required)"
+            fi
+            exit 0
+          fi
           ./nano-tests mxfp4:: q8::nano --test-threads=1
           ./nano-tests --list > test-list
           if ! grep -q 'mxfp4::profile_experts' test-list; then
@@ -27,4 +42,5 @@ jobs:
           ./nano-tests q8::nano8::profile_ mxfp4::packed::profile_ mxfp4::profile_ --ignored --nocapture --test-threads=1
           QROX_PROFILE_SPLIT32=1 ./nano-tests mxfp4::profile_routed --ignored --nocapture --test-threads=1
       - name: Measure synthetic PACK16 loading in isolated processes
+        if: ${{ !inputs.q8_only }}
         run: cargo run --locked --release --example nano_pack_rss
