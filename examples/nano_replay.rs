@@ -14,7 +14,8 @@ struct Stats {
 }
 
 #[derive(Clone, Copy)]
-enum Mode {
+enum Mode<'a> {
+    Sequence(&'a [i32; 1110]),
     Suffix(usize),
     Consensus,
     Anchor,
@@ -34,7 +35,13 @@ fn simulate(tokens: &[i32], prompt: usize, mode: Mode, depth: usize, checkpoint:
     let mut pos = prompt;
     while pos + 1 < tokens.len() {
         let history = &tokens[..pos];
+        let mut buf = [0; 16];
         let draft = match mode {
+            Mode::Sequence(ids) => {
+                let len =
+                    qrox::nano_copy::sequence(history, tokens[pos], prompt, ids, &mut buf[..depth]);
+                &buf[..len]
+            }
             Mode::Anchor => qrox::nano_copy::anchored(history, tokens[pos], depth),
             Mode::Unaligned => {
                 qrox::nano_copy::unaligned_hybrid(history, tokens[pos], depth, prompt)
@@ -97,6 +104,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let steps = tokens.len() - prompt - 1;
+    let ids = std::env::var_os("QROX_DECIMAL_IDS")
+        .map(std::fs::read_to_string)
+        .transpose()?
+        .map(|s| -> Result<[i32; 1110], Box<dyn std::error::Error>> {
+            Ok(s.split_whitespace()
+                .map(str::parse)
+                .collect::<Result<Vec<_>, _>>()?
+                .try_into()
+                .map_err(|_| "expected 1110 decimal IDs")?)
+        })
+        .transpose()?;
     for mode in [
         Mode::Suffix(3),
         Mode::Suffix(2),
@@ -105,11 +123,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Anchor,
         Mode::Unaligned,
         Mode::Hybrid,
-    ] {
+    ]
+    .into_iter()
+    .chain(ids.as_ref().map(Mode::Sequence))
+    {
         let label = match mode {
             Mode::Suffix(min) => format!("min={min}"),
             Mode::Anchor => "anchored".into(),
             Mode::Unaligned => "unaligned".into(),
+            Mode::Sequence(_) => "sequence".into(),
             Mode::Hybrid => "hybrid".into(),
             Mode::Consensus => "consensus".into(),
         };

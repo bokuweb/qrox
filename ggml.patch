@@ -153,7 +153,7 @@ index 97608ef..4a56845 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..24e8dce 100644
+index c91ab11..3de1bf8 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -461,12 +461,13 @@ index c91ab11..24e8dce 100644
          const int32_t n_rows = verify_h_rows[seq_id];
          if (n_rows <= 0) {
              return;
-@@ -2520,12 +2707,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2520,12 +2707,40 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      }
  };
  
 +extern "C" size_t qrox_nano_consensus(const llama_token *, size_t, llama_token, llama_token *, size_t);
 +extern "C" size_t qrox_nano_anchored(const llama_token *, size_t, llama_token, llama_token *, size_t);
++extern "C" size_t qrox_nano_sequence(const llama_token *, size_t, llama_token, llama_token *, size_t, size_t, const llama_token *);
 +extern "C" size_t qrox_nano_hybrid(const llama_token *, size_t, llama_token, llama_token *, size_t, size_t);
 +extern "C" size_t qrox_nano_continuation(const llama_token *, size_t, llama_token, size_t);
 +
@@ -482,10 +483,26 @@ index c91ab11..24e8dce 100644
 +    bool consensus = false;
 +    bool anchored = false;
 +    bool hybrid = false;
++    bool sequence = false;
++    llama_tokens decimal_ids;
++
++    void init_decimal_ids(const llama_vocab * vocab) {
++        decimal_ids.assign(1110, LLAMA_TOKEN_NULL);
++        for (llama_token id = 0; id < llama_vocab_n_tokens(vocab); ++id) {
++            const char * p = llama_vocab_get_text(vocab, id);
++            if (!p || !*p || llama_vocab_is_control(vocab, id)) continue;
++            int digits = 0, value = 0;
++            while (digits < 3 && *p >= '0' && *p <= '9') {
++                value = value * 10 + (*p++ - '0');
++                ++digits;
++            }
++            if (!*p) decimal_ids[(digits == 1 ? 0 : digits == 2 ? 10 : 110) + value] = id;
++        }
++    }
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2732,23 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2749,24 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
@@ -494,9 +511,10 @@ index c91ab11..24e8dce 100644
 +        align_copy = nano_copy && align && std::string(align) == "1";
 +        const char * mode = std::getenv("QROX_NANO_CONSENSUS");
 +        anchored = nano_copy && mode && std::string(mode) == "anchor";
-+        hybrid = nano_copy && mode && std::string(mode) == "hybrid";
++        sequence = nano_copy && mode && std::string(mode) == "sequence";
++        hybrid = sequence || (nano_copy && mode && std::string(mode) == "hybrid");
 +        consensus = nano_copy && mode && std::string(mode) == "1";
-+        if (nano_copy) LOG_INF("qrox: Rust Nano %s drafts active (max %u)\n", hybrid ? "hybrid" : anchored ? "anchor" : consensus ? "consensus" : "suffix", unsigned(config.size_mgram));
++        if (nano_copy) LOG_INF("qrox: Rust Nano %s drafts active (max %u)\n", sequence ? "sequence" : hybrid ? "hybrid" : anchored ? "anchor" : consensus ? "consensus" : "suffix", unsigned(config.size_mgram));
 +        const char * adaptive = std::getenv("QROX_ADAPT_COPY");
 +        if (adaptive && std::string(adaptive) == "1") windows.resize(n_seq);
          SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
@@ -511,7 +529,7 @@ index c91ab11..24e8dce 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +2765,58 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2783,64 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  
@@ -533,6 +551,12 @@ index c91ab11..24e8dce 100644
 +                const auto propose = anchored ? qrox_nano_anchored : qrox_nano_consensus;
 +                const auto & h = *dp.prompt;
 +                dp.result->resize(std::min<size_t>(config.size_mgram, 16));
++                if (sequence && dp.qrox_vocab) {
++                    if (decimal_ids.empty()) init_decimal_ids(dp.qrox_vocab);
++                    dp.result->resize(qrox_nano_sequence(h.data(), h.size(), dp.id_last, dp.result->data(),
++                                dp.result->size(), dp.qrox_input_size, decimal_ids.data()));
++                    continue;
++                }
 +                dp.result->resize(hybrid
 +                        ? qrox_nano_hybrid(h.data(), h.size(), dp.id_last, dp.result->data(), dp.result->size(), dp.qrox_input_size)
 +                        : propose(h.data(), h.size(), dp.id_last, dp.result->data(), dp.result->size()));
@@ -574,15 +598,16 @@ index c91ab11..24e8dce 100644
  };
  
 diff --git a/common/speculative.h b/common/speculative.h
-index 949114f..8c307aa 100644
+index 949114f..b59ad58 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
-@@ -79,6 +79,9 @@ struct common_speculative_draft_params {
+@@ -79,6 +79,10 @@ struct common_speculative_draft_params {
      // the target's temp and seed, read only when the drafter samples probabilistically
      float    temp = 1.0f;
      uint32_t seed = LLAMA_DEFAULT_SEED;
 +    const llama_tokens * qrox_candidate = nullptr;
 +    size_t qrox_input_size = 0;
++    const llama_vocab * qrox_vocab = nullptr;
 +    bool qrox_keep_first = false; // single-slot MTP populated pos0 with the exact pending target embedding
  };
  
@@ -3096,19 +3121,20 @@ index 3a653fe..8e27734 100644
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 0be126f..4d4b9d9 100644
+index 0be126f..c1e5e12 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -4259,6 +4259,8 @@ private:
+@@ -4259,6 +4259,9 @@ private:
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                              /* .temp     = */ slot.task->params.sampling.temp,
                              /* .seed     = */ slot.task->params.sampling.seed,
 +                            &slot.task->params.qrox_candidate,
 +                            slot.task->tokens.size(),
++                            vocab,
                          };
  
                          drafting.push_back(&slot);
-@@ -4289,7 +4291,14 @@ private:
+@@ -4289,7 +4292,14 @@ private:
                      GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                  }
  
@@ -3124,7 +3150,7 @@ index 0be126f..4d4b9d9 100644
                      GGML_ABORT("failed to remove sequence %d\n", slot.id);
                  }
              }
-@@ -5851,6 +5860,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5851,6 +5861,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                      meta->logit_bias_eog,
                      data);
  

@@ -427,3 +427,161 @@ fn periodic_requires_two_aligned_contexts() {
     h[21] = 43;
     assert_eq!(periodic(&h, 7, 7, 0), None);
 }
+
+/// IDs in decimal order for 0..9, 00..99 and 000..999. -1 means absent.
+pub const DECIMALS: usize = 1110;
+
+fn advance(ids: &[i32; DECIMALS], x: i32, y: i32, z: i32) -> Option<i32> {
+    if x < 0 || y < 0 || z < 0 {
+        return None;
+    }
+    let i = ids.iter().position(|&t| t == x)?;
+    let end = if i < 10 {
+        10
+    } else if i < 110 {
+        110
+    } else {
+        DECIMALS
+    };
+    (i + 3 < end && ids[i + 1] == y && ids[i + 2] == z && ids[i + 3] >= 0).then(|| ids[i + 3])
+}
+
+/// Extend a periodic run only where the last three values demonstrate
+/// fixed-width +1 increments. All predictions still require verification.
+pub fn sequence(
+    h: &[i32],
+    last: i32,
+    prompt: usize,
+    ids: &[i32; DECIMALS],
+    out: &mut [i32],
+) -> usize {
+    let n = h.len();
+    let read = |i: usize| h.get(i).copied().unwrap_or(-1);
+    // A token split between prompt and completion can add one position.
+    // Try the unmodified history first. For the split hypothesis require
+    // two earlier records to agree on the piece covering the seam.
+    for split in [false, true] {
+        if split && (prompt == 0 || prompt >= n) {
+            continue;
+        }
+        let end = n - usize::from(split);
+        for s in 6..=128.min(end / 3) {
+            if split
+                && (prompt <= 2 * s
+                    || end - prompt >= 3 * s
+                    || read(prompt - 1 - s) != read(prompt - 1 - 2 * s))
+            {
+                continue;
+            }
+            let at = |i: usize| {
+                if i == end {
+                    last
+                } else if !split || i + 1 < prompt {
+                    read(i)
+                } else if i + 1 == prompt {
+                    read(i - s)
+                } else {
+                    read(i + 1)
+                }
+            };
+            if (end - 5..=end)
+                .filter(|&i| at(i) == at(i - s) && at(i) == at(i - 2 * s))
+                .count()
+                < 5
+            {
+                continue;
+            }
+            if last != at(end - s)
+                && advance(ids, at(end - 3 * s), at(end - 2 * s), at(end - s)) != Some(last)
+            {
+                continue;
+            }
+            let mut changed = false;
+            let mut len = 0;
+            for (j, token) in out.iter_mut().take(s).enumerate() {
+                let i = end + 1 + j - s;
+                if !split && i + 1 == prompt && prompt <= n {
+                    break;
+                }
+                let (x, y, z) = (at(i - 2 * s), at(i - s), at(i));
+                *token = if x == y && y == z {
+                    z
+                } else if let Some(next) = advance(ids, x, y, z) {
+                    changed = true;
+                    next
+                } else {
+                    break;
+                };
+                len += 1;
+            }
+            if changed {
+                return len;
+            }
+        }
+    }
+    let draft = hybrid(h, last, out.len(), prompt);
+    for (dst, src) in out.iter_mut().zip(draft) {
+        *dst = *src;
+    }
+    draft.len()
+}
+
+/// # Safety
+/// As for qrox_nano_hybrid. ids must point to DECIMALS initialized IDs,
+/// disjoint from the exclusive output buffer.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_sequence(
+    tokens: *const i32,
+    n: usize,
+    last: i32,
+    out: *mut i32,
+    capacity: usize,
+    prompt: usize,
+    ids: *const [i32; DECIMALS],
+) -> usize {
+    if n == 0 || capacity == 0 {
+        return 0;
+    }
+    sequence(
+        core::slice::from_raw_parts(tokens, n),
+        last,
+        prompt,
+        &*ids,
+        core::slice::from_raw_parts_mut(out, capacity),
+    )
+}
+
+#[test]
+fn decimal_sequence_respects_width_missing_ids_and_buffer_end() {
+    let mut ids = [-1; DECIMALS];
+    ids[7..14].copy_from_slice(&[51, 32, 11, 22, 41, 63, 95]);
+    assert_eq!(advance(&ids, 51, 32, 11), None);
+    assert_eq!(advance(&ids, 22, 41, 63), Some(95));
+    assert_eq!(advance(&ids, 41, 63, 95), None);
+    assert_eq!(advance(&ids, 22, 63, 41), None);
+    let h = [1, 2, 3, 22, 5, 6, 1, 2, 3, 41, 5, 6, 1, 2, 3, 63, 5, 6];
+    let mut out = [-1; 6];
+    let n = unsafe { qrox_nano_sequence(h.as_ptr(), h.len(), 1, out.as_mut_ptr(), 4, 0, &ids) };
+    assert_eq!(n, 4);
+    assert_eq!(out, [2, 3, 95, 5, -1, -1]);
+    ids[13] = -1;
+    let n = sequence(&h, 1, 0, &ids, &mut out);
+    assert_eq!(&out[..n], hybrid(&h, 1, out.len(), 0));
+}
+
+#[test]
+fn decimal_sequence_recovers_split_at_prompt_end() {
+    let mut ids = [-1; DECIMALS];
+    ids[..4].copy_from_slice(&[60, 80, 11, 91]);
+    let h = [
+        1, 2, 3, 60, 5, 6, 7, 8, 1, 2, 3, 80, 5, 6, 7, 8, 1, 2, 3, 11, 5, 6, 7, 99, 100,
+    ];
+    let mut out = [-1; 7];
+    assert_eq!(sequence(&h, 1, 24, &ids, &mut out), 7);
+    assert_eq!(out, [2, 3, 91, 5, 6, 7, 8]);
+    for n in 0..=h.len() {
+        for prompt in 0..=h.len() + 1 {
+            assert!(sequence(&h[..n], 1, prompt, &ids, &mut out) <= out.len());
+        }
+    }
+}

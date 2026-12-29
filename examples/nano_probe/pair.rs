@@ -467,23 +467,46 @@ fn post_json(port: u16, path: &str, body: serde_json::Value) -> Result<serde_jso
 #[test]
 #[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
 fn nano_copy_real() -> Result<()> {
-    let model = std::env::var_os("QROX_NANO_MODEL").ok_or("set QROX_NANO_MODEL")?;
     let prompts = [
         r#"[{"city":"Paris","country":"France","population_rank":1},{"city":"Berlin","country":"Germany","population_rank":1},{"city":"Rome""#,
         "def is_even(x):\n    return x % 2 == 0\n\ndef is_odd(x):\n    return x % 2 == 1\n\ndef is_positive(x):\n    return",
         "The planets in order from the Sun are",
         r#"[{"item":"tea","in_stock":true,"quantity":1},{"item":"green apples","in_stock":true,"quantity":2},{"item":"brown rice""#,
     ];
+    compare_copy(
+        &prompts,
+        &[
+            "stock",
+            "off",
+            "suffix",
+            "consensus",
+            "anchor",
+            "hybrid",
+            "repeat",
+        ],
+        "7",
+        48,
+    )
+}
+
+#[test]
+#[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
+fn nano_sequence_real() -> Result<()> {
+    compare_copy(
+        &[
+            r#"[{"code":"A01","status":"available","price":11},{"code":"A02","status":"available","price":12},{"code":"A03","status":"available","price":13},{"code":"A04""#,
+        ],
+        &["stock", "sequence", "hybrid", "hybrid", "sequence"],
+        "15",
+        64,
+    )
+}
+
+#[cfg(test)]
+fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> Result<()> {
+    let model = std::env::var_os("QROX_NANO_MODEL").ok_or("set QROX_NANO_MODEL")?;
     let mut reference = Vec::new();
-    for mode in [
-        "stock",
-        "off",
-        "suffix",
-        "consensus",
-        "anchor",
-        "hybrid",
-        "repeat",
-    ] {
+    for &mode in modes {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut cmd = Command::new(nano_launcher()?);
         cmd.arg(&model)
@@ -505,13 +528,16 @@ fn nano_copy_real() -> Result<()> {
                 "QROX_NANO_CONSENSUS",
                 match mode {
                     "consensus" => "1",
-                    "anchor" | "hybrid" => mode,
+                    "anchor" | "hybrid" | "sequence" => mode,
                     _ => "0",
                 },
             )
             .stdout(Stdio::null());
-        if matches!(mode, "suffix" | "consensus" | "anchor" | "hybrid") {
-            cmd.env("QROX_NANO_COPY", "7");
+        if matches!(
+            mode,
+            "suffix" | "consensus" | "anchor" | "hybrid" | "sequence"
+        ) {
+            cmd.env("QROX_NANO_COPY", depth);
         }
         let mut server = Server(cmd.spawn()?);
         server.ready(port, Instant::now())?;
@@ -520,10 +546,10 @@ fn nano_copy_real() -> Result<()> {
             let reply = post_json(
                 port,
                 "completion",
-                json!({"prompt":prompt["tokens"],"temperature":0,"n_predict":48,"cache_prompt":false,"return_tokens":true}),
+                json!({"prompt":prompt["tokens"],"temperature":0,"n_predict":count,"cache_prompt":false,"return_tokens":true}),
             )?;
             let tokens = reply["tokens"].as_array().ok_or("no token IDs")?;
-            assert_eq!(tokens.len(), 48);
+            assert_eq!(tokens.len(), count);
             if mode == "stock" {
                 reference.push(tokens.clone());
             } else {
