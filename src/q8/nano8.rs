@@ -3,6 +3,62 @@
 use super::*;
 use core::arch::x86_64::*;
 
+// For larger projections reuse the VNNI bias and F16C conversion for
+// all rows. Avoid the scratch copy on short worker slices.
+#[inline(never)]
+pub(super) fn one(w: &[Block], x: &[Block; 96], out: &mut [f32]) {
+    if out.len() < 288 {
+        matvec_rows::<8>(w, x, out);
+    } else {
+        let packed = x.each_ref().map(|b| {
+            let mut correction = [0i32; 8];
+            // Both operands are complete 32-byte arrays, possibly unaligned.
+            unsafe {
+                let v = _mm256_loadu_si256(b.values.as_ptr().cast());
+                _mm256_storeu_si256(correction.as_mut_ptr().cast(), b.bias(v));
+            }
+            Single {
+                values: b.values,
+                correction,
+                scale: b.factor(),
+            }
+        });
+        single_rows::<8>(w, &packed, out);
+    }
+}
+
+#[test]
+fn single_dispatch_boundaries() {
+    extern crate std;
+    let block = |i: usize| Block {
+        scale: (i as u16 % 0x3800).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 79 + j * 53) as i8),
+    };
+    let w: std::vec::Vec<_> = (0..289 * 96).map(block).collect();
+    let x: [Block; 96] = core::array::from_fn(|i| block(i * 137));
+    for n in [1, 7, 8, 9, 24, 96, 287, 288, 289] {
+        let mut out = [f32::NAN; 291];
+        unsafe {
+            qrox_nano_wide(
+                w.as_ptr(),
+                x.as_ptr(),
+                out.as_mut_ptr().add(1),
+                n,
+                1,
+                291,
+                96,
+            );
+        }
+        let mut expected = [0.; 289];
+        assert!(matvec(&w[..n * 96], &x, &mut expected[..n]));
+        assert!(out[0].is_nan() && out[n + 1..].iter().all(|v| v.is_nan()));
+        assert!(out[1..=n]
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
 #[repr(C, align(32))]
 struct Inputs {
     values: [[i8; 32]; 8],
@@ -145,12 +201,12 @@ fn profile_single() {
     let x: [Block; 96] = core::array::from_fn(block);
     for n in [24, 96, 288, 8192] {
         let w: Vec<_> = (0..n * 96).map(block).collect();
-        let mut outputs = core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; n]);
-        let mut times: [Vec<f64>; 4] = core::array::from_fn(|_| Vec::new());
+        let mut outputs = core::array::from_fn::<_, 5, _>(|_| vec![f32::NAN; n]);
+        let mut times: [Vec<f64>; 5] = core::array::from_fn(|_| Vec::new());
         let reps = (8192 / n).max(1);
-        for round in 0..20 {
-            for step in 0..4 {
-                let j = (round + step) % 4;
+        for round in 0..25 {
+            for step in 0..5 {
+                let j = (round + step) % 5;
                 let start = Instant::now();
                 for _ in 0..reps {
                     let y = &mut outputs[j];
@@ -158,11 +214,15 @@ fn profile_single() {
                         0 => matvec(&w, &x, y),
                         1 => matvec_rows::<8>(&w, &x, y),
                         2 => single_rows::<4>(&w, &x.each_ref().map(Single::pack), y),
-                        _ => single_rows::<8>(&w, &x.each_ref().map(Single::pack), y),
+                        3 => single_rows::<8>(&w, &x.each_ref().map(Single::pack), y),
+                        _ => {
+                            one(&w, &x, y);
+                            true
+                        }
                     };
                     black_box(y);
                 }
-                if round >= 4 {
+                if round >= 5 {
                     times[j].push(start.elapsed().as_nanos() as f64 / (reps * n) as f64);
                 }
             }
@@ -173,10 +233,10 @@ fn profile_single() {
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
         }
-        let [old, wide, p4, p8] = times.map(|mut v| {
+        let [old, wide, p4, p8, selected] = times.map(|mut v| {
             v.sort_by(f64::total_cmp);
-            (v[7] + v[8]) / 2.
+            (v[9] + v[10]) / 2.
         });
-        println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1}");
+        println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1} selected={selected:.1}");
     }
 }

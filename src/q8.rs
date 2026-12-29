@@ -2009,6 +2009,17 @@ pub unsafe extern "C" fn qrox_nano_wide(
     let inputs = core::slice::from_raw_parts(x, columns * blocks);
     if columns == 1 {
         let out = core::slice::from_raw_parts_mut(y, n);
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if blocks == 96 {
+            // The input slice holds one full 3072-element activation.
+            return nano8::one(weights, &*x.cast::<[Block; 96]>(), out);
+        }
         // On M1 Pro long rows lose throughput with four concurrent streams.
         #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
         match blocks {
