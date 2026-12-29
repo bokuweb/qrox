@@ -774,7 +774,8 @@ fn profile_streaming() {
     };
     let x: [[Block; 96]; 8] = core::array::from_fn(|c| core::array::from_fn(|k| block(91 * c + k)));
     let w: Vec<_> = (0..N * 96 * SLICES).map(block).collect();
-    for cols in [1, 8] {
+    fn run<const C: usize>(w: &[Block], x: &[[Block; 96]; C], cols: usize) {
+        assert!(cols == C || cols == 1);
         let mut results = core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; N * SLICES * cols]);
         let mut times: [Vec<f64>; 4] = core::array::from_fn(|_| Vec::new());
         for round in 0..15 {
@@ -786,22 +787,27 @@ fn profile_streaming() {
                     .zip(results[j].chunks_exact_mut(N * cols))
                 {
                     let dst = y.as_mut_ptr();
-                    match (cols, j) {
-                        (1, 0) => {
-                            matvec(tile, &x[0], y);
+                    if cols == 1 {
+                        match j {
+                            0 => {
+                                matvec(tile, &x[0], y);
+                            }
+                            1 => {
+                                matvec_rows::<8>(tile, &x[0], y);
+                            }
+                            2 => single_zmm::<2, 96>(tile, &x[0], y),
+                            _ => single_zmm::<4, 96>(tile, &x[0], y),
                         }
-                        (1, 1) => {
-                            matvec_rows::<8>(tile, &x[0], y);
+                    } else {
+                        // Each output slice holds exactly C columns at stride N.
+                        match j {
+                            0 => unsafe {
+                                nano_split(tile, x.as_flattened(), dst, black_box(C), N)
+                            },
+                            1 => unsafe { paired::<1, C, 96>(tile, x, dst, N) },
+                            2 => unsafe { paired::<2, C, 96>(tile, x, dst, N) },
+                            _ => unsafe { paired::<4, C, 96>(tile, x, dst, N) },
                         }
-                        (1, 2) => single_zmm::<2, 96>(tile, &x[0], y),
-                        (1, _) => single_zmm::<4, 96>(tile, &x[0], y),
-                        // Each output slice holds exactly eight columns at stride N.
-                        (_, 0) => unsafe {
-                            nano_split(tile, x.as_flattened(), dst, black_box(8), N)
-                        },
-                        (_, 1) => unsafe { paired::<1, 8, 96>(tile, &x, dst, N) },
-                        (_, 2) => unsafe { paired::<2, 8, 96>(tile, &x, dst, N) },
-                        _ => unsafe { paired::<4, 8, 96>(tile, &x, dst, N) },
                     }
                     black_box(y);
                 }
@@ -827,4 +833,9 @@ fn profile_streaming() {
         };
         println!("streaming 204 MiB cols={cols} ns/row {names} {medians:.1?}");
     }
+    run::<8>(&w, &x, 1);
+    run::<2>(&w, x[..2].try_into().unwrap(), 2);
+    run::<4>(&w, x[..4].try_into().unwrap(), 4);
+    run::<6>(&w, x[..6].try_into().unwrap(), 6);
+    run::<8>(&w, &x, 8);
 }
