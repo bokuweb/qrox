@@ -226,9 +226,20 @@ pub(super) unsafe fn extra<const K: usize>(
     y: *mut f32,
     stride: usize,
 ) {
+    extra_for::<K>(cpu(), w, x, y, stride);
+}
+
+#[inline]
+unsafe fn extra_for<const K: usize>(
+    model: Cpu,
+    w: &[Block],
+    x: *const Block,
+    y: *mut f32,
+    stride: usize,
+) {
     let inputs = &*x.cast::<[[Block; K]; 8]>();
     // Only the 96-row projection is dispatched here by qrox_nano_wide.
-    if cpu() == Cpu::Amd19 && w.len() == 96 * K {
+    if model == Cpu::Amd19 && w.len() == 96 * K {
         paired::<4, 8, K>(w, inputs, y, stride);
     } else {
         paired::<2, 8, K>(w, inputs, y, stride);
@@ -266,6 +277,22 @@ fn extra_dispatch_boundaries() {
                         stride,
                         k,
                     );
+                }
+                if columns == 8 && n == 96 {
+                    let mut amd = vec![f32::NAN; columns * stride];
+                    unsafe {
+                        let dst = amd.as_mut_ptr().add(1);
+                        match k {
+                            24 => extra_for::<24>(Cpu::Amd19, &w, x.as_ptr(), dst, stride),
+                            48 => extra_for::<48>(Cpu::Amd19, &w, x.as_ptr(), dst, stride),
+                            128 => extra_for::<128>(Cpu::Amd19, &w, x.as_ptr(), dst, stride),
+                            384 => extra_for::<384>(Cpu::Amd19, &w, x.as_ptr(), dst, stride),
+                            _ => unreachable!(),
+                        }
+                    }
+                    for (i, (a, b)) in expected.iter().zip(amd).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "AMD 19h k={k} i={i}");
+                    }
                 }
                 for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
                     assert_eq!(
