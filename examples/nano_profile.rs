@@ -12,6 +12,7 @@ struct Graph {
     us: u64,
     up: u64,
     projections: u64,
+    unique: u64,
     cpu: Option<u64>,
     down: u64,
     dense: u64,
@@ -26,10 +27,20 @@ fn parse(reader: impl BufRead) -> io::Result<BTreeMap<String, Vec<Graph>>> {
 // complete prefill graphs only. A partial graph cannot be charged to decode.
 fn parse_phase(
     reader: impl BufRead,
+    prompt: Option<u64>,
+) -> io::Result<BTreeMap<String, Vec<Graph>>> {
+    parse_with_reuse(reader, prompt, false)
+}
+
+fn parse_with_reuse(
+    reader: impl BufRead,
     mut prompt: Option<u64>,
+    reuse: bool,
 ) -> io::Result<BTreeMap<String, Vec<Graph>>> {
     let mut width = None;
     let mut layers = 0;
+    let mut pending = None;
+    let mut unique = 0;
     let mut groups = BTreeMap::<String, Vec<Graph>>::new();
     let mut current = None;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "malformed or interrupted graph");
@@ -37,6 +48,33 @@ fn parse_phase(
         let line = line?;
         let mut fields = line.split_ascii_whitespace();
         let kind = fields.next();
+        if reuse && matches!(kind, Some("QROX_NANO_ROUTES" | "QROX_NANO_UNIQUE")) {
+            let (n, distinct, total) = if kind == Some("QROX_NANO_ROUTES") {
+                let rows = routes(line.as_bytes())?;
+                let (&n, &bins) = rows.first_key_value().ok_or_else(invalid)?;
+                let [total, distinct, _, _] = passes(bins);
+                (n as u64, distinct, total)
+            } else {
+                let mut number = || {
+                    fields
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .ok_or_else(invalid)
+                };
+                let row = (number()?, number()?, number()?);
+                if row.0 <= 8 || fields.next().is_some() {
+                    return Err(invalid());
+                }
+                row
+            };
+            if n.checked_mul(10) != Some(total)
+                || !(10..=total.min(512)).contains(&distinct)
+                || pending.replace((n, distinct)).is_some()
+            {
+                return Err(invalid());
+            }
+            continue;
+        }
         if prompt.is_some() && kind == Some("QROX_NANO_QUEUE") && fields.next() == Some("4096") {
             let n = fields
                 .next()
@@ -44,6 +82,13 @@ fn parse_phase(
                 .ok_or_else(invalid)?;
             if n == 0 || width.replace(n).is_some_and(|prev| prev != n) || layers == 28 {
                 return Err(invalid());
+            }
+            if reuse {
+                let (columns, count) = pending.take().ok_or_else(invalid)?;
+                if columns != n {
+                    return Err(invalid());
+                }
+                unique += count;
             }
             layers += 1;
             continue;
@@ -63,6 +108,10 @@ fn parse_phase(
                     if layers != 28 || graph.projections != layers || graph.us == 0 {
                         return Err(invalid());
                     }
+                    if pending.is_some() {
+                        return Err(invalid());
+                    }
+                    graph.unique = std::mem::take(&mut unique);
                     layers = 0;
                     if *left > 0 {
                         *left = left.checked_sub(n).ok_or_else(invalid)?;
@@ -133,7 +182,7 @@ fn parse_phase(
             _ => {}
         }
     }
-    if current.is_some() || groups.is_empty() || width.is_some() {
+    if pending.is_some() || current.is_some() || groups.is_empty() || width.is_some() {
         return Err(invalid());
     }
     Ok(groups)
@@ -467,6 +516,31 @@ fn main() -> io::Result<()> {
         }
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("--reuse") {
+        let prompt = std::env::args()
+            .nth(2)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected --reuse PROMPT_COLUMNS",
+                )
+            })?;
+        let groups = parse_with_reuse(io::stdin().lock(), Some(prompt), true)?;
+        println!("up_calls width graphs routes unique shared_pct up_us_per_unique");
+        for (key, graphs) in groups {
+            let n = graphs.len();
+            let total = graphs[0].width.parse::<u128>().unwrap() * 280 * n as u128;
+            let distinct = graphs.iter().map(|g| g.unique).sum::<u64>();
+            let up = graphs.iter().map(|g| g.up as f64).sum::<f64>();
+            println!(
+                "{key} {n} {total} {distinct} {:.2} {:.2}",
+                100.0 * (1.0 - distinct as f64 / total as f64),
+                up / distinct as f64
+            );
+        }
+        return Ok(());
+    }
     println!("up_calls width graphs mean_ms up_pct down_pct dense_pct head_pct read_MiB_per_graph expert_only_ceiling cpu_cores");
     let groups = if std::env::args().nth(1).as_deref() == Some("--decode") {
         let prompt = std::env::args()
@@ -555,4 +629,30 @@ fn decode_skips_only_whole_prefill_graphs() {
     }
     assert!(parse_phase(graph(8, 27).as_bytes(), Some(0)).is_err());
     assert!(parse_phase((trace + "QROX_NANO_QUEUE 4096 8 1\n").as_bytes(), Some(0)).is_err());
+}
+
+#[test]
+fn reuse_pairs_each_layer_and_excludes_prefill() {
+    let graph = |n, record| {
+        format!(
+            "{}QROX_GRAPH_BEGIN\nQROX_OP EXPERT_GATE_UP_mxfp4 28 123\nQROX_GRAPH_END\n",
+            format!("{record}\nQROX_NANO_QUEUE 4096 {n} 80\n").repeat(28)
+        )
+    };
+    let wide = graph(14, "QROX_NANO_UNIQUE 14 60 140");
+    let small = graph(2, "QROX_NANO_ROUTES 2 4 8 0 0 0 0 0 0");
+    let trace = wide.clone() + &small + &wide;
+    let groups = parse_with_reuse(trace.as_bytes(), Some(14), true).unwrap();
+    assert_eq!(groups["28 14"].len(), 1);
+    assert_eq!(groups["28 14"][0].unique, 28 * 60);
+    assert_eq!(groups["28 2"][0].unique, 28 * 12);
+    for bad in [
+        "",
+        "QROX_NANO_UNIQUE 14 1 140",
+        "QROX_NANO_UNIQUE 13 60 130",
+        "QROX_NANO_UNIQUE 14 60 141",
+        "QROX_NANO_UNIQUE 14 60 140 extra",
+    ] {
+        assert!(parse_with_reuse(graph(14, bad).as_bytes(), Some(0), true).is_err());
+    }
 }
