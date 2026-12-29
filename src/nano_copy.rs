@@ -293,3 +293,68 @@ fn exact_anchor_requires_three_contexts() {
     assert_eq!(anchored(&h, 2, 7), &[3, 4]);
     assert!(anchored(&h[5..], 2, 7).is_empty());
 }
+
+/// Prefer agreement across examples. When that fails, allow a single
+/// long exact match to continue copying values from this slot.
+pub fn hybrid(h: &[i32], last: i32, depth: usize, prompt: usize) -> &[i32] {
+    let base = anchored(h, last, depth);
+    if !base.is_empty() {
+        return base;
+    }
+    let start = continuation(h, last, 8);
+    // Leave the final prompt token (often a partial field or delimiter)
+    // to the target and never splice the first generated token onto it.
+    let end = if start <= prompt && prompt <= h.len() {
+        prompt.saturating_sub(1)
+    } else {
+        h.len()
+    };
+    let tail = h.get(start..end).unwrap_or_default();
+    tail.get(..depth).unwrap_or(tail)
+}
+
+/// # Safety
+/// Same input and output buffer requirements as qrox_nano_consensus.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_hybrid(
+    tokens: *const i32,
+    n: usize,
+    last: i32,
+    out: *mut i32,
+    capacity: usize,
+    prompt: usize,
+) -> usize {
+    if n == 0 || capacity == 0 {
+        return 0;
+    }
+    let draft = hybrid(
+        core::slice::from_raw_parts(tokens, n),
+        last,
+        capacity,
+        prompt,
+    );
+    core::ptr::copy_nonoverlapping(draft.as_ptr(), out, draft.len());
+    draft.len()
+}
+
+#[test]
+fn hybrid_requires_long_match_and_bounds_ffi_output() {
+    let h = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7];
+    assert!(hybrid(&h[..18], 7, 7, 12).is_empty());
+    assert!(hybrid(&h, 8, 0, 12).is_empty());
+    assert_eq!(hybrid(&h, 8, 7, 0), &[9, 10, 11, 0, 1, 2, 3]);
+    assert_eq!(hybrid(&h, 8, 7, 12), &[9, 10, 11]);
+    assert!(hybrid(&h, 8, 7, 8).is_empty());
+    let mut out = [-1; 3];
+    unsafe {
+        assert_eq!(
+            qrox_nano_hybrid(h.as_ptr(), h.len(), 8, out.as_mut_ptr(), 2, 12),
+            2
+        );
+        assert_eq!(
+            qrox_nano_hybrid(core::ptr::null(), 0, 8, core::ptr::null_mut(), 2, 0),
+            0
+        );
+    }
+    assert_eq!(out, [9, 10, -1]);
+}

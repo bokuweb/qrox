@@ -1,10 +1,13 @@
 //! Replay greedy COPY on two lines of decimal token IDs (prompt, completion).
+//! Pass --checkpoint to model a full state restore on a rejected draft.
 //! Never expose future output to the drafter. No model or server needed.
 use qrox::nano_copy::continuation;
 
 #[derive(Default, Debug)]
 struct Stats {
     calls: usize,
+    retries: usize,
+    replayed: usize,
     proposed: usize,
     accepted: usize,
     width: [usize; 17],
@@ -15,9 +18,15 @@ enum Mode {
     Suffix(usize),
     Consensus,
     Anchor,
+    Hybrid,
 }
 
+#[cfg(test)]
 fn replay(tokens: &[i32], prompt: usize, mode: Mode, depth: usize) -> Stats {
+    simulate(tokens, prompt, mode, depth, false)
+}
+
+fn simulate(tokens: &[i32], prompt: usize, mode: Mode, depth: usize, checkpoint: bool) -> Stats {
     let mut stats = Stats::default();
     // The first generated token comes from prefill. Reserve one target
     // sample at the end of each graph, including the final decode step.
@@ -26,6 +35,7 @@ fn replay(tokens: &[i32], prompt: usize, mode: Mode, depth: usize) -> Stats {
         let history = &tokens[..pos];
         let draft = match mode {
             Mode::Anchor => qrox::nano_copy::anchored(history, tokens[pos], depth),
+            Mode::Hybrid => qrox::nano_copy::hybrid(history, tokens[pos], depth, prompt),
             Mode::Consensus => qrox::nano_copy::consensus(history, tokens[pos], depth),
             Mode::Suffix(min) => &history[continuation(history, tokens[pos], min)..],
         };
@@ -37,14 +47,31 @@ fn replay(tokens: &[i32], prompt: usize, mode: Mode, depth: usize) -> Stats {
             .count();
         stats.calls += 1;
         stats.proposed += n;
-        stats.accepted += accepted;
         stats.width[n] += 1;
+        if checkpoint && accepted < n {
+            // The failed graph is discarded. Retry with the matching prefix
+            // and the target correction, then sample one more token. The
+            // server charges the original proposal only once.
+            stats.retries += 1;
+            stats.calls += 1;
+            stats.replayed += accepted + 1;
+            stats.width[accepted + 1] += 1;
+            stats.accepted += accepted;
+            pos += accepted + 2;
+            continue;
+        }
+        stats.accepted += accepted;
         pos += 1 + accepted;
     }
     stats
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let checkpoint = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [flag] if flag == "--checkpoint" => true,
+        _ => return Err("usage: nano_replay [--checkpoint]".into()),
+    };
     let input = std::io::read_to_string(std::io::stdin())?;
     let mut lines = input.lines();
     let mut tokens = Vec::new();
@@ -72,19 +99,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Suffix(1),
         Mode::Consensus,
         Mode::Anchor,
+        Mode::Hybrid,
     ] {
         let label = match mode {
             Mode::Suffix(min) => format!("min={min}"),
             Mode::Anchor => "anchored".into(),
+            Mode::Hybrid => "hybrid".into(),
             Mode::Consensus => "consensus".into(),
         };
         for depth in [7, 3, 1, 15] {
-            let s = replay(&tokens, prompt, mode, depth);
+            let s = simulate(&tokens, prompt, mode, depth, checkpoint);
             let ceiling = steps as f64 / s.calls as f64;
-            let positions = s.calls + s.proposed;
+            let positions = s.calls + s.proposed + s.replayed;
             println!(
-                "{label} depth={depth} accepted={}/{} calls={}/{steps} positions={positions} constant_cost_ratio={ceiling:.3} width_counts={:?}",
-                s.accepted, s.proposed, s.calls, &s.width[..=depth]
+                "{label} depth={depth} accepted={}/{} calls={}/{steps} positions={positions} constant_cost_ratio={ceiling:.3} width_counts={:?} retries={}",
+                s.accepted, s.proposed, s.calls, &s.width[..=depth], s.retries
             );
         }
     }
@@ -123,4 +152,20 @@ fn consensus_needs_two_past_examples_and_charges_the_bonus() {
     assert_eq!((few.proposed, few.accepted, few.calls), (0, 0, 7));
     let many = replay(&tokens, 16, Mode::Consensus, 7);
     assert_eq!((many.proposed, many.accepted, many.calls), (5, 5, 2));
+}
+
+#[test]
+fn checkpoint_replays_correction_and_charges_both_graphs() {
+    let s = simulate(
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 0, 0],
+        11,
+        Mode::Suffix(3),
+        7,
+        true,
+    );
+    assert_eq!(
+        (s.calls, s.proposed, s.accepted, s.retries, s.replayed),
+        (2, 3, 2, 1, 3)
+    );
+    assert_eq!(s.width[3], 2);
 }

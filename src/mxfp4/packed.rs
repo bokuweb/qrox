@@ -283,7 +283,8 @@ pub unsafe extern "C" fn qrox_nano_pack(
 fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
     use super::{Activation, LUT, SCALES};
     out.fill(0.);
-    for (group, a) in w.chunks_exact(272).zip(x) {
+    let mut pending = [super::Pending::default(); 16];
+    for (k, (group, a)) in w.chunks_exact(272).zip(x).enumerate() {
         for (r, y) in out.iter_mut().take(16).enumerate() {
             let mut sum = 0i32;
             for j in 0..16 {
@@ -291,7 +292,7 @@ fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
                 sum += LUT[usize::from(b & 15)] as i32 * a.values[j] as i32
                     + LUT[usize::from(b >> 4)] as i32 * a.values[j + 16] as i32;
             }
-            *y += SCALES[group[256 + r] as usize] * a.factor() * sum as f32;
+            pending[r].add(y, k, SCALES[group[256 + r] as usize] * a.factor(), sum);
         }
     }
 }

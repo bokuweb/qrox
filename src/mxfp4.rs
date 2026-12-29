@@ -242,6 +242,72 @@ fn biased_dots(blocks: [&[u8; 17]; 4], a: &[i8; 32]) -> [i32; 4] {
     }
 }
 
+// Match ggml's ARM dotprod reduction: round the odd product, fuse the
+// even one into it, then add the pair to the running sum.
+#[derive(Clone, Copy, Default)]
+struct Pending {
+    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+    even: (f32, f32),
+}
+impl Pending {
+    #[inline(always)]
+    fn add(&mut self, sum: &mut f32, _k: usize, d: f32, q: i32) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+        {
+            if _k % 2 == 0 {
+                self.even = (d, q as f32);
+                return;
+            }
+            let pair: f32;
+            unsafe {
+                core::arch::asm!("fmadd {t:s}, {d:s}, {q:s}, {odd:s}",
+                    t=out(vreg)pair,d=in(vreg)self.even.0,q=in(vreg)self.even.1,
+                    odd=in(vreg)(d*q as f32),options(pure,nomem,nostack));
+            }
+            *sum += pair;
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
+        {
+            *sum += d * q as f32;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Pending4 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+    even: ([f32; 4], [f32; 4]),
+}
+impl Pending4 {
+    #[inline(always)]
+    fn add(&mut self, sum: &mut [f32], _k: usize, d: [f32; 4], q: [i32; 4]) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+        {
+            use core::arch::aarch64::*;
+            let q = q.map(|x| x as f32);
+            if _k % 2 == 0 {
+                self.even = (d, q);
+                return;
+            }
+            let sum = &mut sum[..4];
+            // Each lane is an independent row or input column.
+            unsafe {
+                let odd = vmulq_f32(vld1q_f32(d.as_ptr()), vld1q_f32(q.as_ptr()));
+                let pair = vfmaq_f32(
+                    odd,
+                    vld1q_f32(self.even.0.as_ptr()),
+                    vld1q_f32(self.even.1.as_ptr()),
+                );
+                vst1q_f32(sum.as_mut_ptr(), vaddq_f32(vld1q_f32(sum.as_ptr()), pair));
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
+        for i in 0..4 {
+            sum[i] += d[i] * q[i] as f32;
+        }
+    }
+}
+
 // Combine four independent rows before converting to f32. Every lane
 // still accumulates the blocks of one row in the original order.
 #[cfg(any(
@@ -251,6 +317,7 @@ fn biased_dots(blocks: [&[u8; 17]; 4], a: &[i8; 32]) -> [i32; 4] {
 #[inline(always)]
 fn four<const K: usize, const MODE: u8>(tile: &[u8], x: &[Block], scales: &[f32; K]) -> [f32; 4] {
     let mut sums = [0f32; 4];
+    let mut pending = Pending4::default();
     for (k, a) in x.iter().take(K).enumerate() {
         let blocks: [&[u8; 17]; 4] = core::array::from_fn(|r| {
             let start = (r * K + k) * 17;
@@ -280,9 +347,12 @@ fn four<const K: usize, const MODE: u8>(tile: &[u8], x: &[Block], scales: &[f32;
             target_feature = "avx512vbmi"
         )))]
         let dots = reduce4(blocks.map(|b| partial(&b[1..], &a.values)));
-        for r in 0..4 {
-            sums[r] += SCALES[blocks[r][0] as usize] * scales[k] * dots[r] as f32;
-        }
+        pending.add(
+            &mut sums,
+            k,
+            blocks.map(|b| SCALES[b[0] as usize] * scales[k]),
+            dots,
+        );
     }
     sums
 }
@@ -302,8 +372,8 @@ const SCALES: [f32; 256] = {
 };
 
 #[inline(always)]
-fn product<const FAST: bool>(b: &[u8], a: &Block, scale: f32) -> f32 {
-    let dot = if FAST {
+fn integer_dot<const FAST: bool>(b: &[u8], a: &Block) -> i32 {
+    if FAST {
         #[cfg(any(
             all(target_arch = "aarch64", target_feature = "dotprod"),
             all(target_arch = "x86_64", target_feature = "avx2")
@@ -320,25 +390,31 @@ fn product<const FAST: bool>(b: &[u8], a: &Block, scale: f32) -> f32 {
         }
     } else {
         scalar(&b[1..], &a.values)
-    };
-
-    SCALES[b[0] as usize] * scale * dot as f32
+    }
+}
+#[inline]
+fn row_dot<const FAST: bool>(row: &[u8], x: &[Block]) -> f32 {
+    assert_eq!(row.len(), x.len() * 17);
+    let mut sum = 0.;
+    let mut pending = Pending::default();
+    for (k, (b, a)) in row.chunks_exact(17).zip(x).enumerate() {
+        let d = SCALES[b[0] as usize] * half(a.scale);
+        let q = integer_dot::<FAST>(b, a);
+        if k + 1 == x.len() && k % 2 == 0 {
+            sum += d * q as f32;
+        } else {
+            pending.add(&mut sum, k, d, q);
+        }
+    }
+    sum
 }
 #[inline]
 pub fn reference(row: &[u8], x: &[Block]) -> f32 {
-    assert_eq!(row.len(), x.len() * 17);
-    row.chunks_exact(17)
-        .zip(x)
-        .map(|(b, a)| product::<false>(b, a, half(a.scale)))
-        .sum()
+    row_dot::<false>(row, x)
 }
 #[inline]
 pub fn dot(row: &[u8], x: &[Block]) -> f32 {
-    assert_eq!(row.len(), x.len() * 17);
-    row.chunks_exact(17)
-        .zip(x)
-        .map(|(b, a)| product::<true>(b, a, half(a.scale)))
-        .sum()
+    row_dot::<true>(row, x)
 }
 
 /// Reuse activation scales for every row without converting or copying weights.
@@ -379,10 +455,16 @@ fn tile<const K: usize, const MODE: u8>(weights: &[u8], x: &[Block], out: &mut [
         )))]
         let sums = {
             let mut sums = [0f32; 4];
+            let mut pending = [Pending::default(); 4];
             for (k, a) in x.iter().take(K).enumerate() {
                 for (r, sum) in sums.iter_mut().enumerate() {
                     let offset = r * stride + k * 17;
-                    *sum += product::<true>(&tile[offset..offset + 17], a, scales[k]);
+                    pending[r].add(
+                        sum,
+                        k,
+                        SCALES[tile[offset] as usize] * scales[k],
+                        integer_dot::<true>(&tile[offset..offset + 17], a),
+                    );
                 }
             }
             sums
@@ -395,17 +477,47 @@ fn tile<const K: usize, const MODE: u8>(weights: &[u8], x: &[Block], out: &mut [
         .zip(dst.into_remainder())
     {
         let mut sum = 0.;
+        let mut pending = Pending::default();
         for ((b, a), s) in row
             .chunks_exact(68)
             .zip(x.chunks_exact(4))
             .zip(scales.chunks_exact(4))
         {
             for i in 0..4 {
-                sum += product::<true>(&b[17 * i..17 * i + 17], &a[i], s[i]);
+                pending.add(
+                    &mut sum,
+                    i,
+                    SCALES[b[17 * i] as usize] * s[i],
+                    integer_dot::<true>(&b[17 * i..17 * i + 17], &a[i]),
+                );
             }
         }
         *y = sum;
     }
+}
+
+#[test]
+fn reduction_order_matches_cpu_backend() {
+    let mut x = [Block {
+        scale: 0x3c00u16.to_le_bytes(),
+        values: [0; 32],
+    }; 24];
+    let mut row = [0u8; 24 * 17];
+    // (-1 + 0) + (1 + 2^-24) differs from serial accumulation.
+    for (k, q, exponent) in [(0, -1, 128), (2, 1, 128), (3, 1, 104)] {
+        row[17 * k] = exponent;
+        row[17 * k + 1] = 1;
+        x[k].values[0] = q;
+    }
+    let expected = if cfg!(all(target_arch = "aarch64", target_feature = "dotprod")) {
+        0.
+    } else {
+        f32::EPSILON / 2.
+    };
+    let mut y = [0.; 5];
+    matvec(&row.repeat(5), &x, &mut y);
+    assert_eq!(y, [expected; 5]);
+    assert_eq!(dot(&row, &x), expected);
 }
 #[test]
 fn split_nibbles_signed_extremes() {
@@ -581,6 +693,7 @@ unsafe fn batch<const N: usize, const K: usize>(
         // on the general path so no load crosses the tile boundary.
         while first + 1 < n {
             let mut sums = [0f32; 4];
+            let mut pending = Pending4::default();
             for k in 0..K {
                 let b0 = &*w.add((first * K + k) * 17).cast::<[u8; 17]>();
                 let b1 = &*w.add(((first + 1) * K + k) * 17).cast::<[u8; 17]>();
@@ -591,9 +704,12 @@ unsafe fn batch<const N: usize, const K: usize>(
                     partial(&b1[1..], &xs[1][k].values),
                 ]);
                 let weights = [SCALES[b0[0] as usize], SCALES[b1[0] as usize]];
-                for i in 0..4 {
-                    sums[i] += weights[i / 2] * dx[k][i % 2] * dots[i] as f32;
-                }
+                pending.add(
+                    &mut sums,
+                    k,
+                    core::array::from_fn(|i| weights[i / 2] * dx[k][i % 2]),
+                    dots,
+                );
             }
             for i in 0..4 {
                 dst.add((i % 2) * 16 + first + i / 2).write(sums[i]);
@@ -610,16 +726,21 @@ unsafe fn batch<const N: usize, const K: usize>(
         // for N=8. For N=3 reuse input zero in the unused lane.
         for r in 0..n {
             let mut sums = [0f32; 8];
+            let mut pending = [Pending4::default(); 2];
             for k in 0..K {
                 let b = &*w.add((r * K + k) * 17).cast::<[u8; 17]>();
                 for group in 0..N.div_ceil(4) {
                     let dots = reduce4(core::array::from_fn(|lane| {
                         partial(&b[1..], &xs[(group * 4 + lane) % N][k].values)
                     }));
-                    for lane in 0..4 {
-                        let c = group * 4 + lane;
-                        sums[c] += SCALES[b[0] as usize] * dx[k][c % N] * dots[lane] as f32;
-                    }
+                    pending[group].add(
+                        &mut sums[group * 4..],
+                        k,
+                        core::array::from_fn(|i| {
+                            SCALES[b[0] as usize] * dx[k][(group * 4 + i) % N]
+                        }),
+                        dots,
+                    );
                 }
             }
             for c in 0..N {
@@ -630,10 +751,16 @@ unsafe fn batch<const N: usize, const K: usize>(
     }
     for r in first..n {
         let mut sums = [0f32; N];
+        let mut pending = [Pending::default(); N];
         for k in 0..K {
             let b = &*w.add((r * K + k) * 17).cast::<[u8; 17]>();
             for c in 0..N {
-                sums[c] += product::<true>(b, &xs[c][k], dx[k][c]);
+                pending[c].add(
+                    &mut sums[c],
+                    k,
+                    SCALES[b[0] as usize] * dx[k][c],
+                    integer_dot::<true>(b, &xs[c][k]),
+                );
             }
         }
         for c in 0..N {

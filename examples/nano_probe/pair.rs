@@ -327,6 +327,7 @@ fn nano_suffix_replay() -> Result<()> {
         ("qrox", true, "0"),
         ("qrox", true, "1"),
         ("qrox", true, "anchor"),
+        ("qrox", true, "hybrid"),
     ] {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut cmd = Command::new(&launcher);
@@ -367,7 +368,13 @@ fn nano_suffix_replay() -> Result<()> {
                 prefix.len(),
                 t["predicted_ms"]
             );
-            if mode == "anchor" {
+            if mode == "hybrid" {
+                if prefix.len() >= 8 && prefix.starts_with(&seq[..8]) {
+                    assert!(stats.1 > 0);
+                } else {
+                    assert_eq!(stats, (0, 0));
+                }
+            } else if mode == "anchor" {
                 assert_eq!(stats, (0, 0));
             } else if !copy || prefix.is_empty() || (mode == "1" && prefix != twice) {
                 assert_eq!(stats, (0, 0));
@@ -446,7 +453,15 @@ fn nano_copy_real() -> Result<()> {
         r#"[{"item":"tea","in_stock":true,"quantity":1},{"item":"green apples","in_stock":true,"quantity":2},{"item":"brown rice""#,
     ];
     let mut reference = Vec::new();
-    for mode in ["stock", "off", "suffix", "consensus", "anchor", "repeat"] {
+    for mode in [
+        "stock",
+        "off",
+        "suffix",
+        "consensus",
+        "anchor",
+        "hybrid",
+        "repeat",
+    ] {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut cmd = Command::new(nano_launcher()?);
         cmd.arg(&model)
@@ -468,12 +483,12 @@ fn nano_copy_real() -> Result<()> {
                 "QROX_NANO_CONSENSUS",
                 match mode {
                     "consensus" => "1",
-                    "anchor" => "anchor",
+                    "anchor" | "hybrid" => mode,
                     _ => "0",
                 },
             )
             .stdout(Stdio::null());
-        if matches!(mode, "suffix" | "consensus" | "anchor") {
+        if matches!(mode, "suffix" | "consensus" | "anchor" | "hybrid") {
             cmd.env("QROX_NANO_COPY", "7");
         }
         let mut server = Server(cmd.spawn()?);

@@ -153,7 +153,7 @@ index 97608ef..4a56845 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..01b5b56 100644
+index c91ab11..83cb119 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -461,12 +461,13 @@ index c91ab11..01b5b56 100644
          const int32_t n_rows = verify_h_rows[seq_id];
          if (n_rows <= 0) {
              return;
-@@ -2520,12 +2707,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2520,12 +2707,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      }
  };
  
 +extern "C" size_t qrox_nano_consensus(const llama_token *, size_t, llama_token, llama_token *, size_t);
 +extern "C" size_t qrox_nano_anchored(const llama_token *, size_t, llama_token, llama_token *, size_t);
++extern "C" size_t qrox_nano_hybrid(const llama_token *, size_t, llama_token, llama_token *, size_t, size_t);
 +extern "C" size_t qrox_nano_continuation(const llama_token *, size_t, llama_token, size_t);
 +
  // state of self-speculation (simple implementation, not ngram-map)
@@ -479,18 +480,20 @@ index c91ab11..01b5b56 100644
 +    bool nano_copy = false;
 +    bool consensus = false;
 +    bool anchored = false;
++    bool hybrid = false;
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2729,20 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2731,21 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
 +        nano_copy = std::getenv("QROX_NANO_COPY") != nullptr;
 +        const char * mode = std::getenv("QROX_NANO_CONSENSUS");
 +        anchored = nano_copy && mode && std::string(mode) == "anchor";
++        hybrid = nano_copy && mode && std::string(mode) == "hybrid";
 +        consensus = nano_copy && mode && std::string(mode) == "1";
-+        if (nano_copy) LOG_INF("qrox: Rust Nano %s drafts active (max %u)\n", anchored ? "anchor" : consensus ? "consensus" : "suffix", unsigned(config.size_mgram));
++        if (nano_copy) LOG_INF("qrox: Rust Nano %s drafts active (max %u)\n", hybrid ? "hybrid" : anchored ? "anchor" : consensus ? "consensus" : "suffix", unsigned(config.size_mgram));
 +        const char * adaptive = std::getenv("QROX_ADAPT_COPY");
 +        if (adaptive && std::string(adaptive) == "1") windows.resize(n_seq);
          SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
@@ -505,7 +508,7 @@ index c91ab11..01b5b56 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +2759,38 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2762,40 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  
@@ -523,11 +526,13 @@ index c91ab11..01b5b56 100644
 +                }
 +                continue;
 +            }
-+            if (consensus || anchored) {
++            if (consensus || anchored || hybrid) {
 +                const auto propose = anchored ? qrox_nano_anchored : qrox_nano_consensus;
 +                const auto & h = *dp.prompt;
 +                dp.result->resize(std::min<size_t>(config.size_mgram, 16));
-+                dp.result->resize(propose(h.data(), h.size(), dp.id_last, dp.result->data(), dp.result->size()));
++                dp.result->resize(hybrid
++                        ? qrox_nano_hybrid(h.data(), h.size(), dp.id_last, dp.result->data(), dp.result->size(), dp.qrox_input_size)
++                        : propose(h.data(), h.size(), dp.id_last, dp.result->data(), dp.result->size()));
 +            } else if (nano_copy) {
 +                const auto & h = *dp.prompt;
 +                const size_t start = qrox_nano_continuation(h.data(), h.size(), dp.id_last, config.size_ngram);
