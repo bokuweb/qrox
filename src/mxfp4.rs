@@ -317,7 +317,7 @@ fn tiles_and_tail() {
                 assert_eq!(*v, reference(r, &x[..blocks]));
             }
             assert_eq!(y[n], -1.);
-            let mut xs = [x; 4];
+            let mut xs = [x; 8];
             for (i, col) in xs.iter_mut().enumerate() {
                 for (k, b) in col.iter_mut().enumerate() {
                     b.values = core::array::from_fn(|j| (i * 53 + k * 17 + j * 79) as i8);
@@ -327,8 +327,8 @@ fn tiles_and_tail() {
                 col[blocks - 1].values[17] = 85 - i as i8;
             }
             let inputs = xs.each_ref().map(|v| v.as_ptr());
-            for columns in 2..=4 {
-                let mut out = [-1.; 65];
+            for columns in [2, 3, 4, 8] {
+                let mut out = [-1.; 129];
                 unsafe {
                     qrox_mxfp4_batch(
                         w.as_ptr(),
@@ -339,7 +339,7 @@ fn tiles_and_tail() {
                         columns,
                     )
                 }
-                let mut expected = [-1.; 65];
+                let mut expected = [-1.; 129];
                 for c in 0..columns {
                     unsafe {
                         qrox_rust_mxfp4(
@@ -421,16 +421,20 @@ unsafe fn batch<const N: usize, const K: usize>(
         all(target_arch = "x86_64", target_feature = "avx2")
     ))]
     if N >= 3 {
-        // For N=3 reuse column 0 in the unused lane. Never load a fourth input.
+        // Two independent sets of four SIMD reductions share one decoded block
+        // for N=8. For N=3 reuse input zero in the unused lane.
         for r in 0..n {
-            let mut sums = [0f32; 4];
+            let mut sums = [0f32; 8];
             for k in 0..K {
                 let b = &*w.add((r * K + k) * 17).cast::<[u8; 17]>();
-                let dots = reduce4(core::array::from_fn(|c| {
-                    partial(&b[1..], &xs[c % N][k].values)
-                }));
-                for c in 0..4 {
-                    sums[c] += SCALES[b[0] as usize] * dx[k][c % N] * dots[c] as f32;
+                for group in 0..N.div_ceil(4) {
+                    let dots = reduce4(core::array::from_fn(|lane| {
+                        partial(&b[1..], &xs[(group * 4 + lane) % N][k].values)
+                    }));
+                    for lane in 0..4 {
+                        let c = group * 4 + lane;
+                        sums[c] += SCALES[b[0] as usize] * dx[k][c % N] * dots[lane] as f32;
+                    }
                 }
             }
             for c in 0..N {
@@ -475,6 +479,8 @@ pub unsafe extern "C" fn qrox_mxfp4_batch(
         (3, 128) => batch::<3, 128>(w, inputs, dst, n),
         (4, 24) => batch::<4, 24>(w, inputs, dst, n),
         (4, 128) => batch::<4, 128>(w, inputs, dst, n),
+        (8, 24) => batch::<8, 24>(w, inputs, dst, n),
+        (8, 128) => batch::<8, 128>(w, inputs, dst, n),
         _ => {}
     }
 }

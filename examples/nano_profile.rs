@@ -180,7 +180,62 @@ fn combines_worker_times_outside_graph_markers() {
     }
 }
 
+// Count routed inputs, not experts or requests. Narrow graphs are omitted.
+fn tile8(reader: impl BufRead) -> io::Result<BTreeMap<u64, (u128, u128)>> {
+    let mut counts = BTreeMap::new();
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid tile coverage");
+    for line in reader.lines() {
+        let line = line?;
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("QROX_NANO_TILE8_ELIGIBLE") {
+            continue;
+        }
+        let mut next = || {
+            fields
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or_else(invalid)
+        };
+        let width = next()?;
+        let eligible = next()?;
+        let total = next()?;
+        if width < 8
+            || eligible % 8 != 0
+            || eligible > total
+            || total == 0
+            || fields.next().is_some()
+        {
+            return Err(invalid());
+        }
+        let entry = counts.entry(width).or_insert((0, 0));
+        entry.0 += u128::from(eligible);
+        entry.1 += u128::from(total);
+    }
+    Ok(counts)
+}
+
+#[test]
+fn tile8_coverage() {
+    let trace = b"QROX_NANO_QUEUE 4096 8 40\nQROX_NANO_TILE8_ELIGIBLE 8 0 80\nQROX_NANO_TILE8_ELIGIBLE 8 16 80\nQROX_NANO_TILE8_ELIGIBLE 76 720 760\n";
+    let rows = tile8(&trace[..]).unwrap();
+    assert_eq!(rows[&8], (16, 160));
+    assert_eq!(rows[&76], (720, 760));
+    for bad in ["8 9 80", "8 88 80", "8 0 0", "7 0 70", "8 8"] {
+        assert!(tile8(format!("QROX_NANO_TILE8_ELIGIBLE {bad}").as_bytes()).is_err());
+    }
+}
+
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--tile8") {
+        println!("width eligible_routes total_routes eligible_pct");
+        for (width, (eligible, total)) in tile8(io::stdin().lock())? {
+            println!(
+                "{width} {eligible} {total} {:.2}",
+                100.0 * eligible as f64 / total as f64
+            );
+        }
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("--wait") {
         let rows = waits(io::stdin().lock())?;
         println!("routed_ops width worker_samples up_wait_pct down_wait_pct other_wait_pct total_wait_pct");

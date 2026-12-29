@@ -24,14 +24,14 @@ fn main() {
     for (part, k) in [("up", 24), ("down", 128)] {
         let raw = std::fs::read(format!("build/nano.{part}")).unwrap();
         assert_eq!(raw.len(), 1671168);
-        let x: Vec<_> = (0..4 * k)
+        let x: Vec<_> = (0..8 * k)
             .map(|i| Block {
                 scale: (0x2000u16 + (i % 147) as u16).to_le_bytes(),
                 values: std::array::from_fn(|j| (i * 31 + j * 177) as i8),
             })
             .collect();
-        let inputs: [_; 4] = std::array::from_fn(|i| x[i * k..].as_ptr());
-        for cols in 2..=4 {
+        let inputs: [_; 8] = std::array::from_fn(|i| x[i * k..].as_ptr());
+        for cols in [2, 3, 4, 8] {
             let mut y = [
                 vec![0f32; raw.len() / (k * 17) * cols],
                 vec![0f32; raw.len() / (k * 17) * cols],
@@ -66,6 +66,17 @@ fn main() {
                                             1,
                                         );
                                     }
+                                }
+                            } else if j == 0 && cols == 8 {
+                                for c in [0, 4] {
+                                    qrox_mxfp4_batch(
+                                        w.as_ptr(),
+                                        inputs.as_ptr().add(c),
+                                        dst.as_mut_ptr().add(16 * c),
+                                        16,
+                                        k,
+                                        4,
+                                    );
                                 }
                             } else if j == 0 {
                                 for c in 0..cols {
@@ -114,8 +125,9 @@ fn main() {
             for v in &mut times {
                 v.sort_unstable();
             }
+            let baseline = if cols == 8 { "two_quads" } else { "single" };
             println!(
-                "{part} cols={cols} single_ns={} shared_ns={} ratio={:.3} ggml_ns={} ggml_speedup={:.3} max_abs_err={max_err}",
+                "{part} cols={cols} {baseline}_ns={} shared_ns={} ratio={:.3} ggml_ns={} ggml_speedup={:.3} max_abs_err={max_err}",
                 times[0][16], times[1][16], ratios[16], times[2][16],ggml_ratios[16]
             );
         }
