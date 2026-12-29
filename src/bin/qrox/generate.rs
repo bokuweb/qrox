@@ -1111,6 +1111,7 @@ pub fn run(
         println!("expert_join={join_projections}");
         let reuse_groups = scratch_flags[round % scratch_flags.len()];
         let reuse_outputs = reuse_flags[round % reuse_flags.len()];
+        let prompt_buffer = reuse_outputs.then(crate::moe::PromptBuffer::default);
         println!("share_q45={share} reuse_outputs={reuse_outputs} reuse_groups={reuse_groups}");
         let simd = simd_quant[round % simd_quant.len()];
         let silu = crate::silu::AVAILABLE && simd_silu[round % simd_silu.len()];
@@ -1153,6 +1154,7 @@ pub fn run(
             crate::moe::JOIN_PROJECTIONS.set(join_projections);
             crate::moe::REUSE_GROUPS.set(reuse_groups);
             crate::moe::REUSE_OUTPUTS.set(reuse_outputs);
+            crate::moe::PROMPT_BUFFER.set(prompt_buffer.clone());
             crate::moe::SHARE_Q45.set(share);
             crate::moe::Q6_BLOCKS4.set(q6_blocks4);
             crate::moe::Q6_TWO.set(if q6_two { crate::moe::PAIRED_WIDTHS } else { 0 });

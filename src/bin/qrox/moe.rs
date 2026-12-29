@@ -432,6 +432,60 @@ pub(super) enum SixPipe {
     Tail,
 }
 
+// Retain only one large allocation per pool. A stolen or nested job
+// takes an empty Vec while the buffer is in use, never a borrowed row.
+#[cfg(feature = "runtime")]
+pub(super) type PromptBuffer = std::sync::Arc<std::sync::Mutex<Vec<[f32; 2048]>>>;
+
+#[cfg(feature = "runtime")]
+fn take_prompt() -> Vec<[f32; 2048]> {
+    PROMPT_BUFFER.with_borrow(|slot| match slot {
+        Some(buf) => std::mem::take(&mut *buf.lock().unwrap()),
+        None => Vec::new(),
+    })
+}
+
+#[cfg(feature = "runtime")]
+fn return_prompt(rows: Vec<[f32; 2048]>) {
+    PROMPT_BUFFER.with_borrow(|slot| {
+        if let Some(buf) = slot {
+            let mut cached = buf.lock().unwrap();
+            if rows.len() > cached.len() {
+                *cached = rows;
+            }
+        }
+    });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn prompt_buffer_reuses_across_workers_without_aliasing() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let cache = PromptBuffer::default();
+    pool.broadcast(|_| PROMPT_BUFFER.set(Some(cache.clone())));
+    pool.broadcast(|ctx| {
+        if ctx.index() == 0 {
+            return_prompt(vec![[7.; 2048]; 3]);
+        }
+    });
+    pool.broadcast(|ctx| {
+        if ctx.index() == 1 {
+            let held = take_prompt();
+            assert_eq!(held.len(), 3);
+            assert!(take_prompt().is_empty());
+            return_prompt(vec![[8.; 2048]; 2]);
+            assert_eq!(held[0][0], 7.);
+            return_prompt(held);
+            return_prompt(vec![[9.; 2048]; 1]);
+        }
+    });
+    assert_eq!(cache.lock().unwrap().len(), 3);
+    assert_eq!(cache.lock().unwrap()[0][0], 7.);
+}
+
 #[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static BALANCE_EXPERTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -440,6 +494,7 @@ thread_local! {
     pub(super) static GROUP_HALVES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static JOIN_PROJECTIONS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static REUSE_OUTPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static PROMPT_BUFFER: std::cell::RefCell<Option<PromptBuffer>> = const {std::cell::RefCell::new(None)};
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static DOWN_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1617,7 +1672,14 @@ impl Layer {
         // Every down projection overwrites its complete row. Take ownership
         // before entering Rayon so a nested job on this worker cannot alias it.
         let reuse = REUSE_OUTPUTS.get();
-        let mut buf = if reuse { OUTPUTS.take() } else { Vec::new() };
+        let large = reuse && top.len() >= 120;
+        let mut buf = if large {
+            take_prompt()
+        } else if reuse {
+            OUTPUTS.take()
+        } else {
+            Vec::new()
+        };
         if buf.len() < count {
             buf = vec![[0.; 2048]; count];
         }
@@ -1633,7 +1695,7 @@ impl Layer {
         if *ROUTES {
             // Each projection has the same number of weights. Count matrices
             // by GGML type and number of activations sharing the Expert.
-            let mut hist = [[0u16; 241]; 4];
+            let mut hist: [Vec<u16>; 4] = std::array::from_fn(|_| vec![0; top.len() + 1]);
             for (g, _) in &groups {
                 for m in &self.experts[g[0].0] {
                     let i = match m.0 {
@@ -1694,7 +1756,9 @@ impl Layer {
                 }
             }
         });
-        if reuse {
+        if large {
+            return_prompt(buf);
+        } else if reuse {
             OUTPUTS.set(buf);
         }
         out
@@ -3576,8 +3640,9 @@ fn profile_prefill480_full() {
     });
     let mut layer = synthetic_ffn(14, 210);
     layer.parallel_router = true;
-    for parallel in [false, true] {
+    for experiment in ["width", "parallel", "reuse"] {
         for n in [480, 476] {
+            let cache = PromptBuffer::default();
             let mut us = [vec![], vec![]];
             for round in 0..10 {
                 let rows: Vec<_> = (0..n)
@@ -3587,16 +3652,24 @@ fn profile_prefill480_full() {
                 let mut gold = None;
                 for k in 0..2 {
                     let mode = (k + round) % 2;
-                    pool.broadcast(|_| PROMPT_PAR.set(parallel && mode == 1));
+                    pool.broadcast(|_| {
+                        PROMPT_PAR.set(experiment == "parallel" && mode == 1);
+                        REUSE_OUTPUTS.set(experiment == "reuse" && mode == 1);
+                        PROMPT_BUFFER.set(Some(cache.clone()));
+                    });
                     let now = std::time::Instant::now();
                     let result = pool.install(|| {
-                        x.chunks(if parallel { 480 } else { [240, 480][mode] })
-                            .map(|a| match a.len() {
-                                480 => layer.grouped_many::<480, 3840>(a.try_into().unwrap()),
-                                240 => layer.grouped_many::<240, 1920>(a.try_into().unwrap()),
-                                _ => layer.grouped_tail(a),
-                            })
-                            .collect::<Vec<_>>()
+                        x.chunks(if experiment != "width" {
+                            480
+                        } else {
+                            [240, 480][mode]
+                        })
+                        .map(|a| match a.len() {
+                            480 => layer.grouped_many::<480, 3840>(a.try_into().unwrap()),
+                            240 => layer.grouped_many::<240, 1920>(a.try_into().unwrap()),
+                            _ => layer.grouped_tail(a),
+                        })
+                        .collect::<Vec<_>>()
                     });
                     if round >= 2 {
                         us[mode].push(now.elapsed().as_micros());
@@ -3622,10 +3695,12 @@ fn profile_prefill480_full() {
                 t.sort_unstable();
                 (t[3] + t[4]) / 2
             });
+            let retained = cache.lock().unwrap().len();
+            assert_eq!(retained, if experiment == "reuse" { n * 8 } else { 0 });
             println!(
-            "prefill480_full parallel={parallel} n={n} base_us={a} candidate_us={b} speedup={:.3}",
-            a as f64 / b as f64
-        );
+                "prefill480_full experiment={experiment} n={n} base_us={a} candidate_us={b} retained_rows={retained} speedup={:.3}",
+                a as f64 / b as f64
+            );
         }
     }
 }
