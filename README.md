@@ -156,6 +156,8 @@ Rust の単独・6列の greedy 生成では、全語彙を採点後、16行ず�
 
 [検証幅に合わせた語彙採点](profiles/m1-qwen4/dflash.md#語彙の採点を検証幅に合わせる) は `QROX_DRAFT_TRIM=1 QROX_DRAFT_HEAD_COLUMNS=1` で有効。EPYC 9V74 の4スレッド合成テストで、6位置14.74 msに対し、従来の2位置8.05 ms、今回追加した3位置10.40 ms、4位置12.92 ms。5位置は遅いため6位置版を使う。`QROX_HEAD_PANEL6=1` では無効。
 
+`QROX_DRAFT_TRIM=1 QROX_LIVE_GDN=1` では[再帰計算と畳み込みも検証幅に合わせる](profiles/m1-qwen4/dflash.md#gdnの状態更新を検証幅で止める)。2位置の検証と確定は、射影だけを絞る従来版に対してEPYC 9V74の合成GDN層で1.23倍、M1 ProのUD-Q4_K_M第0層で1.32倍（直接書き込み、4スレッド）。
+
 [Expert の仕事量と読み出し順の比較](profiles/rust-expert-lpt.md) では、240位置の処理で動的キューを安定して上回る効果は確認できなかった。`QROX_EXPERT_LPT=1` と `local` は比較用で既定は無効。
 
 先読みの12〜36位置の一括検証では `QROX_VERIFY_ROWS=48` または `96` で6列のまま首位を選択できる。[出力層と実モデルの測定](profiles/rust-verify-rows.md) では生成全体の短縮を確認できず、既定は64行。

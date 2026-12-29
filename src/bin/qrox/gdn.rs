@@ -4175,7 +4175,8 @@ fn profile_live_gdn() {
 fn profile_prefixes(model: &Layer) {
     let scan = std::env::var_os("QROX_COMPARE_SCAN").is_some();
     let include_commit = std::env::var_os("QROX_SCAN_COMMIT").is_some();
-    eprintln!("include_commit={include_commit}");
+    let reject = std::env::var_os("QROX_SCAN_REJECT").is_some();
+    eprintln!("include_commit={include_commit} reject_first={reject}");
     let compare_rows = std::env::var("QROX_COMPARE_TAIL_ROWS")
         .ok()
         .map(|s| s.parse::<usize>().unwrap());
@@ -4203,7 +4204,11 @@ fn profile_prefixes(model: &Layer) {
                         model.mapped6(c, &x, None, if full_width { 6 } else { live })
                     };
                     let elapsed = now.elapsed();
-                    model.commit(&mut c[0], &mut saved[m][0][0], 1 + round % live);
+                    model.commit(
+                        &mut c[0],
+                        &mut saved[m][0][0],
+                        if reject { 1 } else { 1 + round % live },
+                    );
                     if round >= 5 {
                         times[m].push(
                             if include_commit {
