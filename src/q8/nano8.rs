@@ -90,7 +90,7 @@ unsafe fn paired<const R: usize, const C: usize>(
     stride: usize,
 ) {
     const {
-        assert!(matches!(C, 2 | 4 | 6 | 8));
+        assert!(C >= 2 && C <= 8);
     }
     debug_assert_eq!(w.len() % (R * 96), 0);
     let inputs: [Inputs<C>; 96] = core::array::from_fn(|k| Inputs {
@@ -109,12 +109,19 @@ unsafe fn paired<const R: usize, const C: usize>(
                     _mm512_set1_ps(b.factor()),
                 )
             });
-            for c in 0..C / 2 {
-                let xv = _mm512_loadu_si512(a.values.as_ptr().add(2 * c).cast());
+            for c in 0..C.div_ceil(2) {
+                // For a lone last column duplicate its 32 bytes into both
+                // halves. Never read the scales as activation data.
+                let p = a.values.as_ptr().add(2 * c);
+                let xv = if 2 * c + 1 < C {
+                    _mm512_loadu_si512(p.cast())
+                } else {
+                    _mm512_broadcast_i64x4(_mm256_loadu_si256(p.cast()))
+                };
                 let scale = _mm512_mask_blend_ps(
                     0xff00,
                     _mm512_set1_ps(a.scales[c * 2]),
-                    _mm512_set1_ps(a.scales[c * 2 + 1]),
+                    _mm512_set1_ps(a.scales[(c * 2 + 1).min(C - 1)]),
                 );
                 for r in 0..R {
                     let (v, bias, d) = weights[r];
@@ -124,12 +131,12 @@ unsafe fn paired<const R: usize, const C: usize>(
             }
         }
         for (r, row) in sums.into_iter().enumerate() {
-            for (c, pair) in row.into_iter().take(C / 2).enumerate() {
+            for (c, pair) in row.into_iter().take(C.div_ceil(2)).enumerate() {
                 let parts = [
                     _mm512_castps512_ps256(pair),
                     _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(pair))),
                 ];
-                for (j, v) in parts.into_iter().enumerate() {
+                for (j, v) in parts.into_iter().take(C - 2 * c).enumerate() {
                     let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
                     let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
                     y.add((2 * c + j) * stride + i * R + r)
@@ -322,8 +329,11 @@ fn profile_single() {
 #[ignore = "compare two-column VNNI groups against the previous Nano dispatch"]
 fn profile_pairs() {
     for_columns::<2>();
+    for_columns::<3>();
     for_columns::<4>();
+    for_columns::<5>();
     for_columns::<6>();
+    for_columns::<7>();
 }
 #[cfg(test)]
 fn for_columns<const C: usize>() {
