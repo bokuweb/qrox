@@ -7,7 +7,11 @@ use core::arch::x86_64::*;
 // all rows. Avoid the scratch copy on short worker slices.
 #[inline(never)]
 pub(super) fn one(w: &[Block], x: &[Block; 96], out: &mut [f32]) {
-    if out.len() < 288 {
+    // Large single-column head slices regressed on EPYC 9V45. Only
+    // specialize the measured range of dense worker sizes.
+    if !(24..=288).contains(&out.len()) {
+        matvec(w, x, out);
+    } else if out.len() < 288 {
         matvec_rows::<8>(w, x, out);
     } else {
         let packed = x.each_ref().map(|b| {
@@ -36,7 +40,7 @@ fn single_dispatch_boundaries() {
     };
     let w: std::vec::Vec<_> = (0..289 * 96).map(block).collect();
     let x: [Block; 96] = core::array::from_fn(|i| block(i * 137));
-    for n in [1, 7, 8, 9, 24, 96, 287, 288, 289] {
+    for n in [1, 7, 8, 9, 23, 24, 25, 96, 287, 288, 289] {
         let mut out = [f32::NAN; 291];
         unsafe {
             qrox_nano_wide(
