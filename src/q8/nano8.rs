@@ -69,23 +69,72 @@ struct Inputs<const C: usize = 8> {
     scales: [f32; C],
 }
 
-// Cache only the vendor decision. ISA requirements are enforced by
-// the module cfg. Repeating CPUID in every projection serializes the CPU.
-pub(super) fn amd() -> bool {
+// CPUID serializes the CPU, so cache the tuning decision. The module
+// cfg independently enforces all required ISA features.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cpu {
+    Other = 1,
+    Amd19,
+    Amd1a,
+}
+
+pub(super) fn cpu() -> Cpu {
     use core::sync::atomic::{AtomicU8, Ordering};
-    static VENDOR: AtomicU8 = AtomicU8::new(0);
-    match VENDOR.load(Ordering::Relaxed) {
+    static CPU: AtomicU8 = AtomicU8::new(0);
+    match CPU.load(Ordering::Relaxed) {
         0 => {
             let id = __cpuid(0);
-            let yes = [id.ebx, id.edx, id.ecx]
-                .map(u32::to_le_bytes)
-                .as_flattened()
-                == b"AuthenticAMD";
-            VENDOR.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
-            yes
+            let model = if id.eax >= 1
+                && [id.ebx, id.edx, id.ecx]
+                    .map(u32::to_le_bytes)
+                    .as_flattened()
+                    == b"AuthenticAMD"
+            {
+                let sig = __cpuid(1).eax;
+                match ((sig >> 8) & 15, (sig >> 20) & 255) {
+                    (15, 10) => Cpu::Amd19,
+                    (15, 11) => Cpu::Amd1a,
+                    _ => Cpu::Other,
+                }
+            } else {
+                Cpu::Other
+            };
+            CPU.store(model as u8, Ordering::Relaxed);
+            model
         }
-        v => v == 2,
+        v if v == Cpu::Amd19 as u8 => Cpu::Amd19,
+        v if v == Cpu::Amd1a as u8 => Cpu::Amd1a,
+        _ => Cpu::Other,
     }
+}
+
+impl Cpu {
+    pub(super) fn use_pairs(self, columns: usize, rows: usize) -> bool {
+        match (self, columns) {
+            (_, 8) => rows >= 96,
+            (Self::Amd19, 2..=4) => rows >= 8192,
+            (Self::Amd19, 6) => rows >= 96 && (rows >= 8192 || (rows <= 288 && rows % 2 == 0)),
+            (Self::Amd1a, 2 | 3) => rows >= 96,
+            (Self::Amd1a, 4..=7) => rows >= 24,
+            (Self::Other, 4..=7) => rows >= 96,
+            _ => false,
+        }
+    }
+}
+
+#[test]
+fn tuning_boundaries() {
+    use Cpu::*;
+    for c in 2..=7 {
+        assert!(!Amd19.use_pairs(c, 24));
+        assert_eq!(Amd19.use_pairs(c, 96), c == 6);
+        assert_eq!(Amd19.use_pairs(c, 8192), matches!(c, 2..=4 | 6));
+        assert_eq!(Amd1a.use_pairs(c, 24), c >= 4);
+        assert!(Amd1a.use_pairs(c, 96));
+        assert_eq!(Other.use_pairs(c, 96), c >= 4);
+    }
+    assert!(!Amd19.use_pairs(6, 97));
+    assert!(!Amd19.use_pairs(6, 290));
 }
 
 // Safety: C contiguous inputs of 96 blocks and C disjoint output columns
@@ -98,7 +147,7 @@ pub(super) unsafe fn project<const C: usize>(
 ) {
     let n = w.len() / 96;
     let inputs = &*x.cast::<[[Block; 96]; C]>();
-    if n % 2 == 0 && (n <= 288 || (C != 8 && !amd())) {
+    if n % 2 == 0 && (n <= 288 || (C != 8 && cpu() == Cpu::Other)) {
         paired::<2, C>(w, inputs, y, stride);
     } else {
         paired::<1, C>(w, inputs, y, stride);
