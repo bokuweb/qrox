@@ -137,7 +137,7 @@ Rust の単独・6列の greedy 生成では、全語彙を採点後、16行ず�
 [履歴を使った投機的デコード](profiles/m1-qwen4/rust-lookup.md) は単独生成と[6並列生成](profiles/m1-qwen4/rust-lookup6.md)で `QROX_LOOKUP=1` を指定すると有効になる。6並列では `QROX_LOOKUP_TAIL=1` を追加すると、末尾4〜5個も24〜30位置にまとめて検証する。`QROX_LOOKUP_SHORT=1` なら末尾2〜5個を12〜30位置にまとめる。さらに `QROX_LOOKUP_SKEW=1` で1系列だけ先行したときに残り5系列の末尾をまとめる。追加で [`QROX_LOOKUP_GROUP4=1`](profiles/m1-qwen4/rust-lookup6.md#group4) を指定すると、残り4系列でもまとめて処理し、完了した系列のルーティング先の Expert 計算を省く。予測が外れた場合は検証中の射影結果を再利用する。対応ビルドでは単独の6〜36位置、または6系列各6位置の検証時に [GDN の行列コピーを省く](profiles/rust-gdn-recovery.md)。従来のコピーに戻すには `QROX_LOOKUP_DIRECT=0` を指定する。従来の再計算と比較するには `QROX_LOOKUP_REUSE=0` を指定する。[Blood の候補探索と照合](blood/lookup.blood) も独立してテストできる。
 
 [履歴の先読みを編集後に再開する](profiles/m1-qwen4/rust-resync.md)には `QROX_LOOKUP_RESYNC=1` を追加する。複数トークンの変更にも対応する実験には代わりに `QROX_LOOKUP_SPAN=1` を指定する。単独生成と6並列に対応。既定は無効。
-[DFlash2 の2位置検証](profiles/m1-qwen4/dflash.md#検証に必要な先頭2位置だけを採点する) では `QROX_DRAFT_TRIM=1 QROX_DRAFT_HEAD2=1` で語彙スコアの計算も絞れる。EPYC 9V74 の合成出力層で14.663 msから7.345 msに短縮。生成全体への効果は未測定。
+[DFlash2 の2位置検証](profiles/m1-qwen4/dflash.md#検証に必要な先頭2位置だけを採点する) では `QROX_DRAFT_TRIM=1 QROX_DRAFT_HEAD2=1` で語彙スコアの計算も絞れる。EPYC 9V74 の合成出力層（131072行）で14.663 msから7.345 msに短縮。`QROX_HEAD_PANEL6=1` で元の語彙行列を解放した場合にも、[2位置専用のVNNIカーネル](profiles/rust-head16.md#再配置済みの語彙層で2位置を検証する)を使える。生成全体への効果は未測定。
 
 [Expert の仕事量と読み出し順の比較](profiles/rust-expert-lpt.md) では、240位置の処理で動的キューを安定して上回る効果は確認できなかった。`QROX_EXPERT_LPT=1` と `local` は比較用で既定は無効。
 
