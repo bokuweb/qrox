@@ -36,6 +36,69 @@ pub fn continuation(history: &[i32], last: i32, minimum: usize) -> usize {
     start
 }
 
+/// Copy the shared continuation of two prior contexts. In the second
+/// pass, allow a different final token after the same two-token key.
+/// Both values must have been observed with a continuation in this slot.
+pub fn consensus(h: &[i32], last: i32, depth: usize) -> &[i32] {
+    if h.len() < 5 || depth == 0 {
+        return &[];
+    }
+    let mut best: &[i32] = &[];
+    for wildcard in [false, true] {
+        let mut recent: Option<(i32, &[i32])> = None;
+        // Ignore the last history token as it has no known continuation.
+        for (i, window) in h.windows(2).enumerate().rev().skip(1) {
+            if wildcard {
+                if i == 0 || h.get(i - 1) != h.get(h.len() - 2) || window[0] != h[h.len() - 1] {
+                    continue;
+                }
+            } else if window[1] != last || window[0] != h[h.len() - 1] {
+                continue;
+            }
+            let Some(b) = h.get(i + 2..) else {
+                continue;
+            };
+            let Some((value, a)) = recent else {
+                recent = Some((window[1], b));
+                continue;
+            };
+            if wildcard && window[1] == value {
+                continue;
+            }
+            let n = a
+                .iter()
+                .zip(b)
+                .take(depth)
+                .take_while(|(x, y)| x == y)
+                .count();
+            if n > best.len() {
+                best = a.get(..n).unwrap_or_default();
+            }
+            break;
+        }
+    }
+    best
+}
+
+/// # Safety
+/// For nonzero lengths tokens must reference n initialized tokens, and
+/// out must reference capacity writable tokens disjoint from the input.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_consensus(
+    tokens: *const i32,
+    n: usize,
+    last: i32,
+    out: *mut i32,
+    capacity: usize,
+) -> usize {
+    if n == 0 || capacity == 0 {
+        return 0;
+    }
+    let draft = consensus(core::slice::from_raw_parts(tokens, n), last, capacity);
+    core::ptr::copy_nonoverlapping(draft.as_ptr(), out, draft.len());
+    draft.len()
+}
+
 /// # Safety
 /// For n > 0, tokens points to n initialized, immutable llama_token values.
 #[no_mangle]
@@ -54,6 +117,24 @@ pub unsafe extern "C" fn qrox_nano_continuation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn consensus_stops_at_first_difference() {
+        let h = [1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 7, 1];
+        assert_eq!(consensus(&h, 2, 7), &[3, 4]);
+        assert_eq!(consensus(&h, 2, 1), &[3]);
+        assert!(consensus(&h[..7], 2, 7).is_empty());
+        assert!(consensus(&h, 2, 0).is_empty());
+    }
+    #[test]
+    fn consensus_across_variable_values() {
+        let h = [1, 2, 9, 4, 5, 6, 1, 2, 8, 4, 5, 7, 1, 2];
+        let mut out = [-1; 4];
+        let n = unsafe { qrox_nano_consensus(h.as_ptr(), h.len(), 10, out.as_mut_ptr().add(1), 2) };
+        assert_eq!((n, out), (2, [-1, 4, 5, -1]));
+        let mut repeated = h;
+        repeated[8] = 9;
+        assert!(consensus(&repeated, 10, 7).is_empty());
+    }
     #[test]
     fn longest_beats_recent_and_ties_favor_recent() {
         let h = [1, 2, 3, 4, 5, 6, 9, 2, 3, 4, 8, 1, 2, 3];

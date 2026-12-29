@@ -315,17 +315,18 @@ fn nano_pin_q8() -> Result<()> {
 #[test]
 #[ignore = "requires qrox launcher, both servers and build/nano-fixture.gguf"]
 fn nano_suffix_replay() -> Result<()> {
-    let launcher = std::env::current_exe()?
-        .ancestors()
-        .filter(|p| p.ends_with("debug") || p.ends_with("release"))
-        .map(|p| p.join("qrox"))
-        .find(|p| p.is_file())
-        .ok_or("build qrox before running the replay test")?;
+    let launcher = nano_launcher()?;
     let seq = [100, 101, 4, 9, 64925, 32, 3745, 1328, 1557, 1055, 1125, 2];
     // A closer, shorter match predicts the wrong function name.
     let decoy = [&seq[..], &[200, 101, 4, 9, 400, 401, 402, 403]].concat();
     let partial = [&seq[..5], &[400, 401, 402, 403]].concat();
-    for (variant, copy) in [("base", false), ("base", true), ("qrox", true)] {
+    let twice = seq.repeat(2);
+    for (variant, copy, consensus) in [
+        ("base", false, false),
+        ("base", true, false),
+        ("qrox", true, false),
+        ("qrox", true, true),
+    ] {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut cmd = Command::new(&launcher);
         cmd.args(["build/nano-fixture.gguf", "--nano-server", "1"])
@@ -337,6 +338,7 @@ fn nano_suffix_replay() -> Result<()> {
             .env("QROX_THREADS", "2")
             .env("QROX_NANO_MMAP", "1")
             .env_remove("QROX_NANO_COPY")
+            .env("QROX_NANO_CONSENSUS", if consensus { "1" } else { "0" })
             .env_remove("QROX_NANO_MTP")
             .env_remove("QROX_ADAPT_COPY")
             .stdout(Stdio::null());
@@ -346,6 +348,7 @@ fn nano_suffix_replay() -> Result<()> {
         let mut server = Server(cmd.spawn()?);
         server.ready(port, Instant::now())?;
         for (prefix, accepted) in [
+            (&twice[..], 7),
             (&seq[..], 7),
             (&decoy[..], 7),
             (&partial[..], 1),
@@ -353,32 +356,17 @@ fn nano_suffix_replay() -> Result<()> {
         ] {
             let prompt = [&[1][..], prefix, &seq[..3]].concat();
             let body = json!({"prompt":prompt,"temperature":0,"n_predict":12,"cache_prompt":false,"return_tokens":true});
-            let response = Command::new("curl")
-                .args([
-                    "-qfsS",
-                    "--noproxy",
-                    "*",
-                    "--max-time",
-                    "120",
-                    "-H",
-                    "Content-Type: application/json",
-                    "-d",
-                ])
-                .arg(body.to_string())
-                .arg(format!("http://127.0.0.1:{port}/completion"))
-                .output()?;
-            assert!(response.status.success());
-            let reply: serde_json::Value = serde_json::from_slice(&response.stdout)?;
+            let reply = post_json(port, "completion", body)?;
             assert_eq!(reply["tokens"], json!(&seq[3..]));
             let t = &reply["timings"];
             let count = |key: &str| t[key].as_u64().unwrap_or_default();
             let stats = (count("draft_n"), count("draft_n_accepted"));
             eprintln!(
-                "{variant} copy={copy} prefix={} drafts={stats:?} ms={}",
+                "{variant} copy={copy} consensus={consensus} prefix={} drafts={stats:?} ms={}",
                 prefix.len(),
                 t["predicted_ms"]
             );
-            if !copy || prefix.is_empty() {
+            if !copy || prefix.is_empty() || (consensus && prefix != twice) {
                 assert_eq!(stats, (0, 0));
             } else if variant == "qrox" {
                 assert_eq!(stats, (7, accepted));
@@ -389,4 +377,95 @@ fn nano_suffix_replay() -> Result<()> {
         server.finish()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn post_json(port: u16, path: &str, body: serde_json::Value) -> Result<serde_json::Value> {
+    let response = Command::new("curl")
+        .args([
+            "-qfsS",
+            "--noproxy",
+            "*",
+            "--max-time",
+            "600",
+            "-H",
+            "Content-Type: application/json",
+            "-d",
+        ])
+        .arg(body.to_string())
+        .arg(format!("http://127.0.0.1:{port}/{path}"))
+        .output()?;
+    if !response.status.success() {
+        return Err(format!("request to {path} failed: {}", response.status).into());
+    }
+    Ok(serde_json::from_slice(&response.stdout)?)
+}
+
+#[test]
+#[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
+fn nano_copy_real() -> Result<()> {
+    let model = std::env::var_os("QROX_NANO_MODEL").ok_or("set QROX_NANO_MODEL")?;
+    let prompts = [
+        r#"[{"city":"Paris","country":"France","population_rank":1},{"city":"Berlin","country":"Germany","population_rank":1},{"city":"Rome""#,
+        "def is_even(x):\n    return x % 2 == 0\n\ndef is_odd(x):\n    return x % 2 == 1\n\ndef is_positive(x):\n    return",
+        "The planets in order from the Sun are",
+    ];
+    let mut reference = Vec::new();
+    for mode in ["stock", "off", "suffix", "consensus", "repeat"] {
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let mut cmd = Command::new(nano_launcher()?);
+        cmd.arg(&model)
+            .args(["--nano-server", "1"])
+            .env(
+                "QROX_LLAMA_SERVER",
+                if mode == "stock" {
+                    "build/base/bin/llama-server"
+                } else {
+                    "build/qrox/bin/llama-server"
+                },
+            )
+            .env("QROX_PORT", port.to_string())
+            .env("QROX_NANO_MMAP", "1")
+            .env_remove("QROX_NANO_COPY")
+            .env_remove("QROX_NANO_MTP")
+            .env_remove("QROX_ADAPT_COPY")
+            .env(
+                "QROX_NANO_CONSENSUS",
+                if mode == "consensus" { "1" } else { "0" },
+            )
+            .stdout(Stdio::null());
+        if matches!(mode, "suffix" | "consensus") {
+            cmd.env("QROX_NANO_COPY", "7");
+        }
+        let mut server = Server(cmd.spawn()?);
+        server.ready(port, Instant::now())?;
+        for (i, text) in prompts.iter().enumerate() {
+            let prompt = post_json(port, "tokenize", json!({"content":text,"add_special":true}))?;
+            let reply = post_json(
+                port,
+                "completion",
+                json!({"prompt":prompt["tokens"],"temperature":0,"n_predict":48,"cache_prompt":false,"return_tokens":true}),
+            )?;
+            let tokens = reply["tokens"].as_array().ok_or("no token IDs")?;
+            assert_eq!(tokens.len(), 48);
+            if mode == "stock" {
+                reference.push(tokens.clone());
+            } else {
+                assert_eq!(tokens, &reference[i], "greedy mismatch: {mode} prompt {i}");
+            }
+            eprintln!("mode={mode} prompt={i} timings={}", reply["timings"]);
+        }
+        eprintln!("mode={mode} peak_rss={}", server.finish()?);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn nano_launcher() -> Result<std::path::PathBuf> {
+    std::env::current_exe()?
+        .ancestors()
+        .filter(|p| p.ends_with("debug") || p.ends_with("release"))
+        .map(|p| p.join("qrox"))
+        .find(|p| p.is_file())
+        .ok_or_else(|| "build qrox before running the replay test".into())
 }
