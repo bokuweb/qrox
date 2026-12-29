@@ -9,8 +9,15 @@ struct Inputs {
     scales: [f32; 8],
 }
 
+// Caller supplies full R-row tiles, with stride >= row count and eight
+// disjoint output columns. The 27 KiB scratch is private to this worker.
 #[inline(never)]
-unsafe fn eight<const R: usize>(w: &[Block], x: &[[Block; 96]; 8], y: *mut f32, stride: usize) {
+pub(super) unsafe fn eight<const R: usize>(
+    w: &[Block],
+    x: &[[Block; 96]; 8],
+    y: *mut f32,
+    stride: usize,
+) {
     let inputs: [Inputs; 96] = core::array::from_fn(|k| Inputs {
         values: core::array::from_fn(|c| x[c][k].values.map(|v| v ^ i8::MIN)),
         scales: core::array::from_fn(|c| x[c][k].factor()),
@@ -66,7 +73,7 @@ fn profile_eight() {
                 for _ in 0..reps {
                     unsafe {
                         match j {
-                            0 => qrox_nano_project(w.as_ptr(), x.as_ptr().cast(), out, n, 8, n),
+                            0 => nano_split(&w, x.as_flattened(), out, 8, n),
                             1 => eight::<1>(&w, &x, out, n),
                             _ => eight::<2>(&w, &x, out, n),
                         }
@@ -89,5 +96,87 @@ fn profile_eight() {
             v[7]
         });
         println!("rows={n} ns/row split={old:.1} packed1={one:.1} packed2={two:.1} speedup1={:.3} speedup2={:.3}",old/one,old/two);
+    }
+}
+
+#[test]
+fn dispatch_boundaries() {
+    extern crate std;
+    let block = |i: usize| Block {
+        scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 79 + j * 53) as i8),
+    };
+    let w: std::vec::Vec<_> = (0..97 * 96).map(block).collect();
+    let x: [Block; 768] = core::array::from_fn(|i| block(i + 5));
+    for n in [95, 96, 97] {
+        let mut out = [f32::NAN; 8 * 100];
+        unsafe {
+            qrox_nano_wide(
+                w.as_ptr(),
+                x.as_ptr(),
+                out.as_mut_ptr().add(1),
+                n,
+                8,
+                100,
+                96,
+            );
+        }
+        for (col, input) in out.chunks_exact(100).zip(x.chunks_exact(96)) {
+            let mut expected = [0.; 97];
+            assert!(matvec(&w[..n * 96], input, &mut expected[..n]));
+            assert!(col[0].is_nan() && col[n + 1..].iter().all(|v| v.is_nan()));
+            assert!(col[1..=n]
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+    }
+}
+
+#[test]
+#[ignore = "synthetic Nano single-column profile"]
+fn profile_single() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    let block = |i: usize| Block {
+        scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
+    };
+    let x: [Block; 96] = core::array::from_fn(block);
+    for n in [24, 96, 288, 8192] {
+        let w: Vec<_> = (0..n * 96).map(block).collect();
+        let mut outputs = core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; n]);
+        let mut times: [Vec<f64>; 4] = core::array::from_fn(|_| Vec::new());
+        let reps = (8192 / n).max(1);
+        for round in 0..20 {
+            for step in 0..4 {
+                let j = (round + step) % 4;
+                let start = Instant::now();
+                for _ in 0..reps {
+                    let y = &mut outputs[j];
+                    match j {
+                        0 => matvec(&w, &x, y),
+                        1 => matvec_rows::<8>(&w, &x, y),
+                        2 => single_rows::<4>(&w, &x.each_ref().map(Single::pack), y),
+                        _ => single_rows::<8>(&w, &x.each_ref().map(Single::pack), y),
+                    };
+                    black_box(y);
+                }
+                if round >= 4 {
+                    times[j].push(start.elapsed().as_nanos() as f64 / (reps * n) as f64);
+                }
+            }
+            for result in &outputs[1..] {
+                assert!(result
+                    .iter()
+                    .zip(&outputs[0])
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        let [old, wide, p4, p8] = times.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            (v[7] + v[8]) / 2.
+        });
+        println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1}");
     }
 }

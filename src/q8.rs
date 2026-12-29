@@ -2086,6 +2086,29 @@ pub unsafe extern "C" fn qrox_nano_project(
     }
     let weights = core::slice::from_raw_parts(w, n * K);
     let inputs = core::slice::from_raw_parts(x, columns * K);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    if columns == 8 && n >= 96 {
+        // All eight complete inputs are contiguous. Pack only for workers
+        // with enough output rows to amortize conversion of 768 blocks.
+        return nano8::eight::<1>(weights, &*x.cast::<[[Block; 96]; 8]>(), y, stride);
+    }
+    nano_split(weights, inputs, y, columns, stride);
+}
+
+unsafe fn nano_split(
+    weights: &[Block],
+    inputs: &[Block],
+    y: *mut f32,
+    columns: usize,
+    stride: usize,
+) {
+    const K: usize = 96;
     #[inline(always)]
     unsafe fn project<const N: usize>(w: &[Block], x: &[Block], y: *mut f32, stride: usize) {
         #[cfg(any(
@@ -2214,7 +2237,6 @@ fn nano_wide_matches_independent_columns() {
 }
 
 #[cfg(all(
-    test,
     target_arch = "x86_64",
     target_feature = "avx512vnni",
     target_feature = "avx512vl",
