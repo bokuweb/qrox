@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Check native kernels and time synthetic projections
@@ -17,4 +17,11 @@ jobs:
           rustc -C target-cpu=native --print cfg | grep -E 'avx512|f16c|avx2|sse2'
           rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
           ./nano-tests mxfp4:: q8::nano --test-threads=1
+          ./nano-tests --list > test-list
+          if ! grep -q 'mxfp4::profile_experts' test-list; then
+            echo "::notice::Skipping MXFP4 timings (AVX-512 VNNI, VL, BW and VBMI required)"
+          fi
+          if ! grep -q 'q8::nano8::profile_eight' test-list; then
+            echo "::notice::Skipping Q8 timings (AVX-512 VNNI, VL, F16C and FMA required)"
+          fi
           ./nano-tests q8::nano8::profile_ mxfp4::profile_ --ignored --nocapture --test-threads=1
