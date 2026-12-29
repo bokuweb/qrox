@@ -811,3 +811,51 @@ CONSENSUS は都市リストで 23/33、Python で 17/26 を採用し、英文�
 サーバーを再起動し、残り 2 件はストリーミングで ID を照合した（Python 603.70 秒、英文 150.18 秒）。
 標準版の実行中にプロセスの RSS が大幅に変動しており、実行順とメモリ状態、配信条件も揃っていない。
 この照合試験での標準版との時間比は速度目標の判定から除外する。
+
+### Nano MXFP4 を 16 行ずつ並べ替えて VNNI で処理する
+
+`QROX_NANO_PACK16=1` は試験用。Rust のサーバー用オブジェクトに AVX-512 VL、BW、VNNI、VBMI が必要。
+読み込み時に 3 次元 MXFP4 Expert (768 → 4096、4096 → 768) を CPU_REPACK に配置する。
+元ファイルは変更しない。4 バイトずつ 16 行から集めた 64 バイトを 4 組、その後に 16 個の指数を置く。
+元の 17 × 16 = 272 バイトを維持し、各 32 ビットレーンが独立した出力行を積算する。
+入力側の補正は 16 行で共有し、行ごとの水平加算を省く。
+
+```sh
+QROX_THREADS=32 QROX_NANO_BATCH_THREADS=32 QROX_NANO_MMAP=1 \
+QROX_NANO_DENSE=1 QROX_NANO_HEAD=1 QROX_NANO_MXFP4=1 QROX_NANO_QUEUE=1 \
+QROX_NANO_PACK16=1 qrox /path/to/Nano-MXFP4.gguf --nano-server 8
+```
+
+起動後、最初の対象演算で `qrox: Rust Nano packed16 active (AVX512)` を確認する。
+直接 llama-server を使う場合は `--no-repack` を外す。未対応の CPU では従来の CPU 経路を使う。
+PACK16 を外すと qrox ランチャーは上記設定で再び --no-repack に戻る。
+対象の Expert は CPU_REPACK の行分割を使うため、従来の QUEUE、TILE8 と重ねては動作しない。
+入力が複数ある場合は入力ごとに重みを読む。長い prefill は要計測。
+重み本体のサイズは同じでも mmap のまま使えず、ロード時に変換先を確保する。
+実モデルの起動時間、ピーク RSS、ページフォルトを測るまではメモリ使用量が同じとは判断できない。
+
+[EPYC 9V74 の 4 行実験](https://github.com/bokuweb/qrox/actions/runs/52563339238)では
+既存の 256 ビット版に対して 0.79〜0.93 倍だったため採用しなかった。
+[EPYC 9V45 の 16 行実験](https://github.com/bokuweb/qrox/actions/runs/52563771940)は
+合成入力、1 スレッドで 4 方式を順に入れ替え、ウォームアップ 4 回後の 20 回の中央値。
+基準は従来の qrox 256 ビット版。標準 llama.cpp や生成速度の倍率ではない。
+
+| 演算 | Expert 数 | 256 bit ns/行 | 16 行 ns/行 | 比率 | 事前変換 ms |
+|---|---:|---:|---:|---:|---:|
+| UP | 1 | 19.5 | 6.3 | 3.12 | 0.71 |
+| DOWN | 1 | 102.8 | 36.2 | 2.84 | 0.62 |
+| UP | 32 | 45.0 | 12.0 | 3.74 | 23.81 |
+| DOWN | 32 | 276.4 | 64.3 | 4.30 | 23.64 |
+
+縮小モデルの配線確認には次を使う。非対応 CPU のテスト専用スカラー実装でも、同じ配置とサーバー経路を検証できる。
+M1 Pro では 2 回の qrox 起動で `packed16 active (test-scalar)` を確認。関数名・引数・EOS を含む期待 ID と一致。
+
+```sh
+QROX_NANO_PACK16=test-scalar cargo test --locked --example nano_probe nano_suffix_replay -- --ignored --nocapture
+```
+
+[EPYC 9V74 で再測定](https://github.com/bokuweb/qrox/actions/runs/52564458062)。
+サーバーと同じ Rust FFI を呼び、32 分割を想定して UP は 128 行、DOWN は 16 行境界に丸めた 32 行単位で計測した。
+この測定も 1 スレッドで、全出力が既存経路とビット一致。UP / DOWN は 1 Expert で 2.66 / 2.67 倍、
+32 Expert で 2.78 / 3.43 倍。51 MiB 分の変換は 29.39 / 28.19 ms。
+複数スレッドの帯域競合、入力の量子化、Attention、出力ヘッド、HTTP 配信は計測に含まない。
