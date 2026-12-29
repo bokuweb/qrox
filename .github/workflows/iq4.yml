@@ -38,6 +38,10 @@ on:
         description: Compare Q4_K and Q5_K paired block reductions on six recorded routes
         type: boolean
         default: false
+      q6_seeds:
+        description: Compare precomputed Q6 zero points on paired blocks
+        type: boolean
+        default: false
       two_blocks:
         description: Compare Q6 two-block reductions on six-position routes
         type: boolean
@@ -191,7 +195,8 @@ jobs:
             done
             exit 0
           fi
-          if [[ "${{ inputs.two_blocks }}" == true ]]; then
+          if [[ "${{ inputs.two_blocks }}" == true || "${{ inputs.q6_seeds }}" == true ]]; then
+            if [[ "${{ inputs.q6_seeds }}" == true ]]; then export QROX_PROFILE_SEEDS=1; fi
             if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
             export QROX_ROUTES_ONLY=1 QROX_PROFILE_TWO=1
             cargo test --locked --release --lib q6::

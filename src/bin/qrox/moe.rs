@@ -498,6 +498,8 @@ thread_local! {
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static DOWN_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    #[cfg(test)]
+    static Q6_SEEDS: std::cell::Cell<[usize;2]> = const {std::cell::Cell::new([0;2])};
     pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -572,11 +574,22 @@ fn centered_q6<const K: usize, const N: usize>(
     y: [&mut [f32]; N],
 ) -> bool {
     if matches!(N, 2 | 3 | 5 | 6) && Q6_TWO.get() & (1 << N) != 0 {
+        macro_rules! paired {
+            ($m:literal) => {{
+                #[cfg(test)]
+                match Q6_SEEDS.get()[usize::from(K == 2)] {
+                    2 => return q6::matvec_two_seeded::<K, N, $m, 2>(w, x, y),
+                    4 => return q6::matvec_two_seeded::<K, N, $m, 4>(w, x, y),
+                    _ => {}
+                }
+                q6::matvec_two_blocks::<K, N, $m>(w, x, y)
+            }};
+        }
         return match N {
-            2 => q6::matvec_two_blocks::<K, N, 4>(w, x, y),
-            3 => q6::matvec_two_blocks::<K, N, 6>(w, x, y),
-            5 => q6::matvec_two_blocks::<K, N, 10>(w, x, y),
-            6 => q6::matvec_two_blocks::<K, N, 12>(w, x, y),
+            2 => paired!(4),
+            3 => paired!(6),
+            5 => paired!(10),
+            6 => paired!(12),
             _ => unreachable!(),
         };
     }
@@ -4382,7 +4395,10 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let two = std::env::var_os("QROX_PROFILE_TWO").is_some();
     let pair45 = std::env::var_os("QROX_PROFILE_PAIR45").is_some();
     let single45 = std::env::var_os("QROX_PROFILE_SINGLE45").is_some();
-    let modes = if two || pair45 || single45 {
+    let seeds = two && std::env::var_os("QROX_PROFILE_SEEDS").is_some();
+    let modes = if seeds {
+        5
+    } else if two || pair45 || single45 {
         3
     } else if iqfold && B > 1 {
         3
@@ -4441,7 +4457,12 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     Q6_FUSED.set(true);
                     Q6_FOLD.set(true);
                     Q6_CENTERED.set(6);
-                    Q6_TWO.set([0, 1 << 2, PAIRED_WIDTHS][mode]);
+                    if seeds {
+                        Q6_TWO.set(PAIRED_WIDTHS);
+                        Q6_SEEDS.set([[0, 0], [0, 2], [0, 4], [2, 2], [4, 4]][mode]);
+                    } else {
+                        Q6_TWO.set([0, 1 << 2, PAIRED_WIDTHS][mode]);
+                    }
                     return;
                 }
                 if iqfold {

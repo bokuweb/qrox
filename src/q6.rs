@@ -956,6 +956,19 @@ pub fn matvec_two_blocks<const K: usize, const N: usize, const M: usize>(
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
+    matvec_two_seeded::<K, N, M, 0>(w, x, y)
+}
+
+// C=0 uses the 16-value input sums. C=2 and C=4 hoist the zero
+// point into signed 16-bit and 32-bit partial dots respectively.
+pub fn matvec_two_seeded<const K: usize, const N: usize, const M: usize, const C: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
+    if !matches!(C, 0 | 2 | 4) {
+        return false;
+    }
     if !matches!(N, 2 | 3 | 5 | 6)
         || M != 2 * N
         || !matches!(K, 2 | 8)
@@ -971,14 +984,14 @@ pub fn matvec_two_blocks<const K: usize, const N: usize, const M: usize>(
         target_feature = "avx2"
     ))]
     {
-        let seeds = x.each_ref().map(correction_seeds::<K, 0>);
+        let seeds = x.each_ref().map(correction_seeds::<K, C>);
         for (r, row) in w.chunks_exact(K * 210).enumerate() {
             let mut acc = [0f32; N];
             for (j, pair) in row.as_chunks::<420>().0.iter().enumerate() {
                 let blocks = pair.as_chunks::<210>().0;
                 let parts = core::array::from_fn::<_, 2, _>(|b| {
                     let k = 2 * j + b;
-                    dot_partials::<N, 0>(
+                    dot_partials::<N, C>(
                         &blocks[b],
                         core::array::from_fn(|i| &x[i][k]),
                         Some(core::array::from_fn(|i| &seeds[i][k])),
@@ -1040,6 +1053,30 @@ fn two_blocks_preserve_scales_and_row_order() {
             let mut expected = [0.; 3];
             assert!(matvec::<false>(&w, &x[i], &mut expected));
             assert_eq!(out[i].map(f32::to_bits), expected.map(f32::to_bits));
+        }
+        for kernel in [
+            matvec_two_seeded::<K, N, M, 2>,
+            matvec_two_seeded::<K, N, M, 4>,
+        ] {
+            for value in [None, Some(-128), Some(127)] {
+                let inputs = value.map_or(x, |v| x.map(|r| r.map(|a| Input::new(a.d, [v; 256]))));
+                let mut actual = [[f32::NAN; 3]; N];
+                assert!(kernel(
+                    w,
+                    &inputs,
+                    actual.each_mut().map(|a| a.as_mut_slice())
+                ));
+                for i in 0..N {
+                    for (j, row) in w.chunks_exact(K * 210).enumerate() {
+                        let mut expected = 0.;
+                        for (k, block) in row.as_chunks::<210>().0.iter().enumerate() {
+                            let d = crate::q45::half([block[208], block[209]]);
+                            expected += d * inputs[i][k].d * reference(block, &inputs[i][k]) as f32;
+                        }
+                        assert_eq!(actual[i][j].to_bits(), expected.to_bits());
+                    }
+                }
+            }
         }
         assert!(!matvec_two_blocks::<K, N, M>(
             &w[1..],
