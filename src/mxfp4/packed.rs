@@ -534,7 +534,7 @@ unsafe fn dispatch<const READY: bool>(
                 .enumerate()
             {
                 let out = y.map(|p| p.add(16 * i));
-                if N == 2 && !READY {
+                if N == 2 || (N == 1 && READY) {
                     dot_many::<N, READY, false, 8192>(tile, x, out, limit);
                 } else {
                     dot_many::<N, READY, false, 0>(tile, x, out, 0);

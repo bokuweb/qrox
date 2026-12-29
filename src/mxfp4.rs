@@ -1139,7 +1139,7 @@ fn profile_routed() {
                                 sync.wait();
                                 for worker in (tid..parts).step_by(threads) {
                                     let mut spans = [route::Span::default(); 80];
-                                    let jobs = if mode == 4 || mode == 7 {
+                                    let jobs = if mode == 4 || mode >= 6 {
                                         unsafe {
                                             route::qrox_nano_route(
                                                 black_box(counts.as_ptr()),
@@ -1154,7 +1154,7 @@ fn profile_routed() {
                                         singles + pairs + shared
                                     };
                                     for job in 0..jobs {
-                                        let (i, first, n) = if mode == 4 || mode == 7 {
+                                        let (i, first, n) = if mode == 4 || mode >= 6 {
                                             let s = spans[job];
                                             (
                                                 s.expert as usize,
@@ -1215,7 +1215,26 @@ fn profile_routed() {
                                         };
                                         for c in (0..cols).step_by(step) {
                                             unsafe {
-                                                if mode == 3 || mode == 5 {
+                                                if mode == 6 && step == 1 {
+                                                    let mut scratch = core::mem::MaybeUninit::<
+                                                        [u8; 128 * 42],
+                                                    >::uninit(
+                                                    );
+                                                    let a = scratch.as_mut_ptr().cast::<Block>();
+                                                    core::ptr::copy_nonoverlapping(xs[c], a, k);
+                                                    assert!(packed::qrox_nano_prepare(a, k));
+                                                    assert!(packed::qrox_nano_prepared(
+                                                        p,
+                                                        &a.cast_const(),
+                                                        ys[c..].as_ptr(),
+                                                        n,
+                                                        k,
+                                                        1
+                                                    ));
+                                                } else if mode == 3
+                                                    || mode == 5
+                                                    || (mode == 4 && step == 1)
+                                                {
                                                     assert!(packed::qrox_nano_prepared(
                                                         p,
                                                         prepared[c..].as_ptr(),
@@ -1267,7 +1286,7 @@ fn profile_routed() {
                 v.sort_by(f64::total_cmp);
                 (v[15] + v[16]) / 2.
             });
-            println!("routed K={k} workers={threads} parts={parts} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms ranges={ranges:.3}ms wide={wide:.3}ms stream={stream:.3}ms combined={combined:.3}ms ranges/combined={:.3} batch/stream={:.3} ready/wide={:.3} batch/ranges={:.3} prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",ranges/combined,batch/stream,ready/wide,batch/ranges,batch/ready,raw/ready);
+            println!("routed K={k} workers={threads} parts={parts} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms sharedmeta={ranges:.3}ms wide={wide:.3}ms localmeta={stream:.3}ms combined={combined:.3}ms combined/sharedmeta={:.3} combined/localmeta={:.3} ready/wide={:.3} batch/ranges={:.3} prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",combined/ranges,combined/stream,ready/wide,batch/ranges,batch/ready,raw/ready);
         }
     }
 }
