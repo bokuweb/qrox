@@ -110,3 +110,27 @@ AVX-512 VNNI 向けの `QROX_HEAD_PANEL6=1` と `QROX_VERIFY_PROBE=compact` を�
 正解IDが100000〜103071に入るよう合成し、外れるケースでは正解IDを後続候補にも含めて事前採点で必ず検出できるようにした。全走査の先頭2、18、36位置とそれぞれID一致を確認。実際の検出率や生成全体での速度比は測っていない。比較対象は同じ qrox の事前採点なし。
 
 実モデルでは `QROX_DRAFT_TRACE=1` を指定すると、先読みを延長した単独生成で `extended_calls`（検証回数）、`extended_positions`（短縮前の合計位置数）、`extended_head_ms`（事前採点、全語彙の確認、必要時の再実行と確定を含む合計）、`probe_ms`（そのうち事前採点のみ）を表示する。入力の量子化は計時に含めない。事前採点なしでも記録するため、同じ入力・出力IDで有効時と比較できる。
+
+## 単独生成の6位置検証
+
+通常の先読み5候補にも `QROX_VERIFY_PROBE=compact` を適用できる。単独の `--generate` でタイル化した語彙層を使う場合が対象。6並列の測定とは別。先頭か2番目の不一致を少数の語彙から予測し、先頭2位置を全語彙で照合する。不一致を確認できたときだけ残り4位置の採点を省く。予測が外れた場合は6位置を再計算する。既に FFN を2位置に絞った場合は `QROX_DRAFT_HEAD2=1` が優先される。既定では事前採点は無効。
+
+合成 Q8_0（248320行 × 2048列）、4スレッド。各セルは同じ qrox の通常処理 → compact の中央値（ms）。各方式を交互に先に実行し、10組のうち最初の1組を除外。入力の量子化後からID選択までを測り、各回で通常処理の対応位置とID一致を確認した。不一致の条件では正解IDを5番目の候補に置き、確実に検出できるようにした。
+
+| 環境と重み配置 | 1番目で外れ | 2番目で外れ | 全5候補一致 |
+| --- | ---: | ---: | ---: |
+| M1 Pro 通常配置 | 11.780 → 5.402 | 11.633 → 5.491 | 11.848 → 11.963 |
+| [EPYC 9V74](https://github.com/bokuweb/qrox/actions/runs/52433493036) 通常配置 | 30.210 → 15.356 | 30.181 → 15.359 | 30.197 → 30.171 |
+| 同上 16行パネル | 27.035 → 18.132 | 26.761 → 18.454 | 27.143 → 26.929 |
+
+[過去の M1 Pro の短文反復](m1-qwen4/dflash.md#検証に必要な先頭2位置だけを採点する)で、既に2位置に絞られた28回を除いた34回はすべて先頭で外れた。合計14866.67 ms のうち target_ms が12710.73 ms（85.5%）、logits_ms が796.13 ms（5.36%）。この区間では仮に logits_ms を半減できても時間短縮は約2.7%にとどまる。初回の読み込み等の影響を含み、今回の変更後の実モデル速度や検出率を示すものではない。
+
+実モデルでは `QROX_DRAFT_TRACE=1` で、対象回数 `probe6_calls`、省略位置数 `probe6_saved_positions`、再計算回数 `probe6_fallback`、事前採点時間 `probe6_ms`、混合・量子化を含む語彙層の合計時間 `probe6_head_ms` を確認できる。
+
+合成測定の再現コマンド（x86 の CI では追加で `RUSTFLAGS="-C target-cpu=native"` を設定）。
+
+```sh
+QROX_PROFILE_PROBE6=1 QROX_PROFILE_PROBE=1 QROX_PROFILE_COMPACT=1 \
+  cargo test --locked --release --bin qrox -- probe_ trimmed_head_matches_six \
+  profile_direct_verification --nocapture --include-ignored --test-threads=1
+```
