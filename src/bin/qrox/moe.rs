@@ -466,6 +466,7 @@ thread_local! {
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARED_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static PROMPT_PAR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARED_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SIX_PIPE: std::cell::Cell<SixPipe> = const {std::cell::Cell::new(SixPipe::Off)};
@@ -1699,6 +1700,25 @@ impl Layer {
         out
     }
 
+    #[cfg(feature = "runtime")]
+    fn merge_shared(out: &mut [[f32; 2048]], shared: Vec<Vec<[f32; 6]>>) {
+        use rayon::prelude::*;
+        let add = |(rows, values): (&mut [[f32; 2048]], Vec<[f32; 6]>)| {
+            for (i, dst) in rows.iter_mut().enumerate() {
+                for (v, row) in dst.iter_mut().zip(&values) {
+                    *v += row[i];
+                }
+            }
+        };
+        if out.len() >= 120 && PROMPT_PAR.get() {
+            out.par_chunks_exact_mut(6)
+                .zip(shared.into_par_iter())
+                .for_each(add);
+        } else {
+            out.chunks_exact_mut(6).zip(shared).for_each(add);
+        }
+    }
+
     // Keep the final partial prompt tile together. Never pad the router
     // or materialize dummy expert activations for missing positions.
     #[cfg(feature = "runtime")]
@@ -1711,8 +1731,18 @@ impl Layer {
         let (mut out, (shared, extra)) = rayon::join(
             || {
                 let mut top = Vec::with_capacity(x.len());
-                for group in chunks {
-                    top.extend(self.choose(*group));
+                if x.len() >= 120 && PROMPT_PAR.get() {
+                    // Keep six-wide arithmetic and the original token order.
+                    top.resize(chunks.len() * 6, [(0, 0.); 8]);
+                    top.par_chunks_exact_mut(6)
+                        .zip(chunks.par_iter())
+                        .for_each(|(dst, group)| {
+                            dst.copy_from_slice(&self.choose(*group));
+                        });
+                } else {
+                    for group in chunks {
+                        top.extend(self.choose(*group));
+                    }
                 }
                 top.extend(tail.iter().map(|a| self.router.one(a)));
                 let inputs: Vec<[Input; 8]> = x
@@ -1752,13 +1782,7 @@ impl Layer {
                 }
             },
         );
-        for (rows, values) in out.chunks_exact_mut(6).zip(shared) {
-            for (i, dst) in rows.iter_mut().enumerate() {
-                for (v, row) in dst.iter_mut().zip(&values) {
-                    *v += row[i];
-                }
-            }
-        }
+        Self::merge_shared(&mut out, shared);
         let rest = &mut out[chunks.len() * 6..];
         if overlap {
             for (row, values) in rest.iter_mut().zip(extra) {
@@ -1796,13 +1820,7 @@ impl Layer {
                     .collect::<Vec<_>>()
             },
         );
-        for (rows, values) in out.chunks_exact_mut(6).zip(shared) {
-            for (i, dst) in rows.iter_mut().enumerate() {
-                for (v, row) in dst.iter_mut().zip(&values) {
-                    *v += row[i];
-                }
-            }
-        }
+        Self::merge_shared(&mut out, shared);
         out
     }
 
@@ -3558,54 +3576,57 @@ fn profile_prefill480_full() {
     });
     let mut layer = synthetic_ffn(14, 210);
     layer.parallel_router = true;
-    for n in [480, 476] {
-        let mut us = [vec![], vec![]];
-        for round in 0..10 {
-            let rows: Vec<_> = (0..n)
-                .map(|i| crate::gdn::sample(i + round * 480))
-                .collect();
-            let x: Vec<_> = rows.iter().collect();
-            let mut gold = None;
-            for k in 0..2 {
-                let mode = (k + round) % 2;
-                let now = std::time::Instant::now();
-                let result = pool.install(|| {
-                    x.chunks([240, 480][mode])
-                        .map(|a| match a.len() {
-                            480 => layer.grouped_many::<480, 3840>(a.try_into().unwrap()),
-                            240 => layer.grouped_many::<240, 1920>(a.try_into().unwrap()),
-                            _ => layer.grouped_tail(a),
-                        })
-                        .collect::<Vec<_>>()
-                });
-                if round >= 2 {
-                    us[mode].push(now.elapsed().as_micros());
-                }
-                let bits: Vec<_> = result
-                    .iter()
-                    .flatten()
-                    .flatten()
-                    .map(|v| {
-                        assert!(v.is_finite());
-                        v.to_bits()
-                    })
+    for parallel in [false, true] {
+        for n in [480, 476] {
+            let mut us = [vec![], vec![]];
+            for round in 0..10 {
+                let rows: Vec<_> = (0..n)
+                    .map(|i| crate::gdn::sample(i + round * 480))
                     .collect();
-                assert_eq!(bits.len(), n * 2048);
-                if let Some(ref prev) = gold {
-                    assert!(prev == &bits, "n={n} round={round}");
-                } else {
-                    gold = Some(bits);
+                let x: Vec<_> = rows.iter().collect();
+                let mut gold = None;
+                for k in 0..2 {
+                    let mode = (k + round) % 2;
+                    pool.broadcast(|_| PROMPT_PAR.set(parallel && mode == 1));
+                    let now = std::time::Instant::now();
+                    let result = pool.install(|| {
+                        x.chunks(if parallel { 480 } else { [240, 480][mode] })
+                            .map(|a| match a.len() {
+                                480 => layer.grouped_many::<480, 3840>(a.try_into().unwrap()),
+                                240 => layer.grouped_many::<240, 1920>(a.try_into().unwrap()),
+                                _ => layer.grouped_tail(a),
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    if round >= 2 {
+                        us[mode].push(now.elapsed().as_micros());
+                    }
+                    let bits: Vec<_> = result
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .map(|v| {
+                            assert!(v.is_finite());
+                            v.to_bits()
+                        })
+                        .collect();
+                    assert_eq!(bits.len(), n * 2048);
+                    if let Some(ref prev) = gold {
+                        assert!(prev == &bits, "n={n} round={round}");
+                    } else {
+                        gold = Some(bits);
+                    }
                 }
             }
-        }
-        let [a, b] = us.map(|mut t| {
-            t.sort_unstable();
-            (t[3] + t[4]) / 2
-        });
-        println!(
-            "prefill480_full n={n} split_us={a} joint_us={b} speedup={:.3}",
+            let [a, b] = us.map(|mut t| {
+                t.sort_unstable();
+                (t[3] + t[4]) / 2
+            });
+            println!(
+            "prefill480_full parallel={parallel} n={n} base_us={a} candidate_us={b} speedup={:.3}",
             a as f64 / b as f64
         );
+        }
     }
 }
 

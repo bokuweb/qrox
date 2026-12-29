@@ -544,6 +544,7 @@ pub fn run(
     let down_sums = flags("QROX_DOWN_SUM", "0")?;
     let sums = flags("QROX_TILE_SUM", "0")?;
     let shared_columns = flags("QROX_SHARED_COLUMNS", "0")?;
+    let prompt_par = flags("QROX_PROMPT_PAR", "0")?;
     let shared_tails = flags("QROX_SHARED_TAIL", "0")?;
     let shared_flags = flags("QROX_SHARED_ROWS", "0")?;
     let split_flags = flags("QROX_EXPERT_SPLIT", "0")?;
@@ -913,9 +914,10 @@ pub fn run(
         println!("fuse_gate={gate}");
         let sum = sums[round % sums.len()];
         println!("tile_sum={sum}");
+        let prompt_parallel = prompt_par[round % prompt_par.len()];
         let shared_tail = shared_tails[round % shared_tails.len()];
         let batch_columns = shared_columns[round % shared_columns.len()];
-        println!("shared_tail={shared_tail} shared_columns={batch_columns}");
+        println!("prompt_parallel={prompt_parallel} shared_tail={shared_tail} shared_columns={batch_columns}");
         let shared_rows = shared_flags[round % shared_flags.len()];
         println!("shared_rows={shared_rows}");
         let down_sum = down_sums[round % down_sums.len()];
@@ -1132,6 +1134,7 @@ pub fn run(
             crate::moe::Q45_LANES16.set(q45_lanes);
             crate::moe::IQ4_LANES16.set(iq4_lanes);
             crate::moe::ROW_CACHE.set(panels);
+            crate::moe::PROMPT_PAR.set(prompt_parallel);
             crate::moe::SHARED_TAIL.set(shared_tail);
             crate::moe::SHARED_COLUMNS.set(batch_columns);
             crate::moe::SIX_SPLIT.set(six_split);
@@ -5487,6 +5490,88 @@ fn validates_ids() {
     assert!(tokens("1 2\n ", 2).is_err());
     assert_eq!(shared_prefix(&[vec![1; 30], vec![1; 7]]), 6);
     assert_eq!(shared_prefix(&[vec![1; 30], vec![1]]), 0);
+}
+
+#[test]
+#[ignore = "requires Qwen4 UD-Q4_K_M first shard, set QROX_FIRST_SHARD"]
+fn profile_prompt480_stages() {
+    fn check<A: Attention + Sync, const N: usize>(
+        pool: &rayon::ThreadPool,
+        m: &Linear<A>,
+        layer: u32,
+    ) where
+        A::Cache: Send,
+    {
+        let mut timings = [vec![], vec![], vec![]];
+        let len = if N == 1 { 476 } else { 80 };
+        for round in 0..7 {
+            let mut it = samples().into_iter().flatten().cycle().skip(round * 17);
+            let inputs: Vec<Position<N>> = (0..len)
+                .map(|_| (std::array::from_fn(|_| it.next().unwrap()), [[0.; 2048]; N]))
+                .collect();
+            let mut expected = None;
+            for k in 0..3 {
+                let mode = (k + round) % 3;
+                pool.broadcast(|_| crate::moe::PROMPT_PAR.set(mode == 2));
+                let mut tile = inputs.clone();
+                let mut cache: [A::Cache; N] = std::array::from_fn(|_| Default::default());
+                let mut stages = [Duration::ZERO; 3];
+                let start = std::time::Instant::now();
+                pool.install(|| {
+                    tile_block(
+                        m,
+                        &mut cache,
+                        &mut tile,
+                        &mut stages,
+                        Schedule::Grouped { parallel_mix: true },
+                        [240, 480, 480][mode],
+                        true,
+                        false,
+                        false,
+                        None,
+                    )
+                });
+                let elapsed = start.elapsed().as_micros();
+                if round > 0 {
+                    timings[mode].push([
+                        elapsed,
+                        stages[0].as_micros(),
+                        stages[1].as_micros(),
+                        stages[2].as_micros(),
+                    ]);
+                }
+                if let Some(ref gold) = expected {
+                    assert!(gold == &tile, "layer={layer} N={N} mode={mode}");
+                } else {
+                    expected = Some(tile);
+                }
+            }
+        }
+        for (mode, t) in timings.iter_mut().enumerate() {
+            let median: [u128; 4] = std::array::from_fn(|i| {
+                t.sort_unstable_by_key(|v| v[i]);
+                (t[2][i] + t[3][i]) / 2
+            });
+            println!(
+                "prompt480 layer={layer} lanes={N} mode={mode} wall_mix_attn_ffn_us={median:?}"
+            );
+        }
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap();
+    let mut r = BufReader::new(File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap());
+    let idx = Index::scan(&mut r).unwrap();
+    {
+        let m = Linear::<gdn::Layer>::load(&mut r, &idx, 0).unwrap();
+        check::<_, 1>(&pool, &m, 0);
+        check::<_, 6>(&pool, &m, 0);
+    }
+    let m = Linear::<qsa::Layer>::load(&mut r, &idx, 3).unwrap();
+    check::<_, 1>(&pool, &m, 3);
+    check::<_, 6>(&pool, &m, 3);
 }
 
 #[test]
