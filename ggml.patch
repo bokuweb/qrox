@@ -1592,7 +1592,7 @@ index f188691..d46d3da 100644
          const int64_t i0     = ir % n_embd;
          const int64_t idst   = (ir / n_embd) % hc;
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..013429f 100644
+index 6624398..8cfe32d 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -1615,7 +1615,7 @@ index 6624398..013429f 100644
  
  #if defined(__GNUC__)
  #pragma GCC diagnostic ignored "-Woverlength-strings"
-@@ -4298,6 +4305,32 @@ template <> int repack<block_iq4_nl, 8, 8>(struct ggml_tensor * t, const void *
+@@ -4298,6 +4305,33 @@ template <> int repack<block_iq4_nl, 8, 8>(struct ggml_tensor * t, const void *
      return repack_iq4_nl_to_iq4_nl_8_bl(t, 8, data, data_size);
  }
  
@@ -1632,6 +1632,7 @@ index 6624398..013429f 100644
 +extern "C" bool qrox_nano_packed_batch(const void *, const void * const *, float * const *, size_t, size_t, size_t);
 +extern "C" bool qrox_nano_prepared(const void *, const void * const *, float * const *, size_t, size_t, size_t);
 +extern "C" bool qrox_nano_prepare(void *, size_t);
++extern "C" size_t qrox_nano_balanced(size_t, size_t);
 +
 +static bool qrox_prepare_enabled() {
 +    static const bool enabled = []() {
@@ -1648,7 +1649,7 @@ index 6624398..013429f 100644
  template <> int repack<block_mxfp4, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
      return repack_mxfp4_to_mxfp4_4_bl(t, 4, data, data_size);
  }
-@@ -4403,6 +4436,15 @@ template <> void gemv<block_iq4_nl, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size
+@@ -4403,6 +4437,15 @@ template <> void gemv<block_iq4_nl, 8, 8, GGML_TYPE_Q8_0>(int n, float * s, size
      ggml_gemv_iq4_nl_8x8_q8_0(n, s, bs, vx, vy, nr, nc);
  }
  
@@ -1664,7 +1665,7 @@ index 6624398..013429f 100644
  template <> void gemv<block_mxfp4, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
      ggml_gemv_mxfp4_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
  }
-@@ -4564,6 +4606,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4564,6 +4607,10 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
              case GGML_OP_MUL_MAT_ID:
                  {
                      size = ggml_row_size(PARAM_TYPE, ggml_nelements(op->src[1]));
@@ -1675,7 +1676,7 @@ index 6624398..013429f 100644
                      size = GGML_PAD(size, sizeof(int64_t)); // + padding for next block.
  
                      const int64_t ne02 = op->src[0]->ne[2]; // n_as, n_expert
-@@ -4812,7 +4858,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4812,7 +4859,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
          const int n_ids = ids->ne[0]; // n_expert_used
          const int n_as  = ne02;       // n_expert
  
@@ -1690,7 +1691,7 @@ index 6624398..013429f 100644
          const size_t nbw2 = nbw1*ne11;
          const size_t nbw3 = nbw2*ne12;
  
-@@ -4833,12 +4885,32 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4833,12 +4886,32 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
          auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
          struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
  
@@ -1729,7 +1730,7 @@ index 6624398..013429f 100644
              }
          }
  
-@@ -4869,8 +4941,35 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4869,8 +4942,35 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
  
          ggml_barrier(params->threadpool);
  
@@ -1767,7 +1768,7 @@ index 6624398..013429f 100644
              const int64_t cne1 = matrix_row_counts[cur_a];
  
              if (cne1 == 0) {
-@@ -4882,21 +4981,82 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4882,21 +4982,91 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
              //const int64_t nr0 = ne01; // src0 rows
              const int64_t nr1 = cne1; // src1 rows
  
@@ -1807,12 +1808,21 @@ index 6624398..013429f 100644
 -                return;
 +            int ir1 = 0;
 +            if (nano && nr1 > 1) {
++                const bool balance = prepare && nr1 > 8;
++                if (balance) {
++                    static const bool logged = []() {
++                        fprintf(stderr, "qrox: Rust Nano packed16 balanced passes active\n");
++                        return true;
++                    }();
++                    GGML_UNUSED(logged);
++                }
 +                while (ir1 + 1 < nr1) {
 +                    const auto left = nr1 - ir1;
 +                    // Consume a final 5..7 prepared columns in one weight pass.
 +                    // For full groups of eight only DOWN benefits consistently.
 +                    const int width = prepare && (ne00 == 4096 || left < 8) ? 8 : 4;
-+                    const int count = std::min<int64_t>(width, left);
++                    const int count = balance ? int(qrox_nano_balanced(left, ne00 == 4096 ? 8 : 6))
++                                              : std::min<int64_t>(width, left);
 +                    if (count >= 5 && count <= 7) {
 +                        static const bool logged = []() {
 +                            fprintf(stderr, "qrox: Rust Nano packed16 prepared x5-7 active\n");
@@ -1861,7 +1871,7 @@ index 6624398..013429f 100644
                  struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
  
                  const int id = row_mapping.i1;  // selected expert index
-@@ -4909,6 +5069,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4909,6 +5079,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
  
                  const auto * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
  
@@ -1874,7 +1884,7 @@ index 6624398..013429f 100644
                  gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
                      ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
                      src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
-@@ -4924,9 +5090,87 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +5100,87 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
@@ -1962,7 +1972,7 @@ index 6624398..013429f 100644
      // instance for Q1_0
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
-@@ -5265,7 +5509,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+@@ -5265,7 +5519,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
                             /* .alloc_buffer_n       = */ nullptr,
                             /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
                             /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX

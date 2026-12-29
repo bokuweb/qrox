@@ -1071,8 +1071,12 @@ fn profile_tails() {
 
 // Distribute the remainder over the last groups. A greedy eight-wide
 // loop leaves one or two columns that need a second, mostly empty pass.
-fn balanced(left: usize, width: usize) -> usize {
-    left.div_ceil(left.div_ceil(width))
+#[no_mangle]
+pub extern "C" fn qrox_nano_balanced(left: usize, width: usize) -> usize {
+    if left == 0 || !matches!(width, 6 | 8) {
+        return 0;
+    }
+    left.div_ceil(left.div_ceil(width).max(1))
 }
 
 #[test]
@@ -1082,7 +1086,7 @@ fn balanced_passes() {
             let mut left = total;
             let mut passes = 0;
             while left > 0 {
-                let count = balanced(left, width);
+                let count = qrox_nano_balanced(left, width);
                 assert!((3..=width).contains(&count));
                 left -= count;
                 passes += 1;
@@ -1147,8 +1151,8 @@ fn profile_tails_long() {
                             let count = match mode {
                                 0 if k == 24 && left >= 8 => 4,
                                 0 => left.min(8),
-                                1 => balanced(left, 6),
-                                _ => balanced(left, 8),
+                                1 => qrox_nano_balanced(left, 6),
+                                _ => qrox_nano_balanced(left, 8),
                             };
                             let w = black_box(weights.as_ptr());
                             unsafe {
