@@ -27,11 +27,25 @@ pub fn pack16(src: &[u8], dst: &mut [u8]) -> bool {
 ))]
 #[inline(always)]
 pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
-    use super::{Activation, LUT};
-    use core::arch::x86_64::*;
     if out.len() != 16 || w.len() / 272 != x.len() {
         return;
     }
+    unsafe {
+        dot_many(w, [x.as_ptr()], [out.as_mut_ptr()]);
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512bw"
+))]
+#[inline(always)]
+unsafe fn dot_many<const N: usize>(w: &[u8], x: [*const super::Block; N], out: [*mut f32; N]) {
+    use super::{Activation, LUT};
+    use core::arch::x86_64::*;
     // SAFETY: each group has four complete 64-byte vectors plus 16 scales.
     // The two activation halves each hold four unaligned i32 words.
     unsafe {
@@ -41,24 +55,22 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
             bias,
             _mm512_broadcast_i32x4(_mm_loadu_si128(LUT.as_ptr().cast())),
         );
-        let mut sum = _mm512_setzero_ps();
-        for (group, a) in w.chunks_exact(272).zip(x) {
-            let mut lo = zero;
-            let mut hi = zero;
-            let xp = a.values.as_ptr();
+        let mut sum = [_mm512_setzero_ps(); N];
+        for (k, group) in w.chunks_exact(272).enumerate() {
+            let mut lo = [zero; N];
+            let mut hi = [zero; N];
             for j in 0..4 {
                 let q = _mm512_loadu_si512(group.as_ptr().add(j * 64).cast());
                 let l = _mm512_permutexvar_epi8(q, lut);
                 let h = _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut);
-                let u = _mm512_set1_epi32(xp.add(j * 4).cast::<i32>().read_unaligned());
-                let v = _mm512_set1_epi32(xp.add(j * 4 + 16).cast::<i32>().read_unaligned());
-                lo = _mm512_dpbusd_epi32(lo, l, u);
-                hi = _mm512_dpbusd_epi32(hi, h, v);
+                for c in 0..N {
+                    let xp = (*x[c].add(k)).values.as_ptr();
+                    let u = _mm512_set1_epi32(xp.add(j * 4).cast::<i32>().read_unaligned());
+                    let v = _mm512_set1_epi32(xp.add(j * 4 + 16).cast::<i32>().read_unaligned());
+                    lo[c] = _mm512_dpbusd_epi32(lo[c], l, u);
+                    hi[c] = _mm512_dpbusd_epi32(hi[c], h, v);
+                }
             }
-            let ax = _mm256_loadu_si256(xp.cast());
-            let c = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(12), ax);
-            let corr = _mm512_reduce_add_epi32(_mm512_zextsi256_si512(c));
-            let dots = _mm512_sub_epi32(_mm512_add_epi32(lo, hi), _mm512_set1_epi32(corr));
             let e = _mm512_cvtepu8_epi32(_mm_loadu_si128(group.as_ptr().add(256).cast()));
             let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
             let tiny = _mm512_sllv_epi32(_mm512_set1_epi32(0x00200000), e);
@@ -67,10 +79,20 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
                 _mm512_cmplt_epi32_mask(e, _mm512_set1_epi32(2)),
                 tiny,
             );
-            let scale = _mm512_mul_ps(_mm512_castsi512_ps(bits), _mm512_set1_ps(a.factor()));
-            sum = _mm512_add_ps(sum, _mm512_mul_ps(scale, _mm512_cvtepi32_ps(dots)));
+            for col in 0..N {
+                let a = &*x[col].add(k);
+                let ax = _mm256_loadu_si256(a.values.as_ptr().cast());
+                let c = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(12), ax);
+                let corr = _mm512_reduce_add_epi32(_mm512_zextsi256_si512(c));
+                let dots =
+                    _mm512_sub_epi32(_mm512_add_epi32(lo[col], hi[col]), _mm512_set1_epi32(corr));
+                let scale = _mm512_mul_ps(_mm512_castsi512_ps(bits), _mm512_set1_ps(a.factor()));
+                sum[col] = _mm512_add_ps(sum[col], _mm512_mul_ps(scale, _mm512_cvtepi32_ps(dots)));
+            }
         }
-        _mm512_storeu_ps(out.as_mut_ptr(), sum);
+        for c in 0..N {
+            _mm512_storeu_ps(out[c], sum[c]);
+        }
     }
 }
 
@@ -219,6 +241,115 @@ fn packed_ffi_matches_raw_rows() {
         }
         for (row, y) in w[..n].chunks_exact(17 * k).zip(result) {
             assert_eq!(y.to_bits(), super::reference(row, &x[..k]).to_bits());
+        }
+    }
+}
+
+/// # Safety
+/// Same storage requirements as qrox_nano_packed_mv for every entry
+/// in the two cols-element pointer tables. Outputs must be disjoint.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_packed_batch(
+    w: *const u8,
+    xs: *const *const super::Block,
+    ys: *const *mut f32,
+    n: usize,
+    k: usize,
+    cols: usize,
+) -> bool {
+    if !matches!((k, n), (24, 1..=4096) | (128, 1..=768)) || n % 16 != 0 || !(2..=4).contains(&cols)
+    {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512bw"
+    ))]
+    {
+        unsafe fn batch<const N: usize>(
+            w: *const u8,
+            xs: *const *const super::Block,
+            ys: *const *mut f32,
+            n: usize,
+            k: usize,
+        ) {
+            let x = xs.cast::<[*const super::Block; N]>().read();
+            let y = ys.cast::<[*mut f32; N]>().read();
+            for (i, tile) in core::slice::from_raw_parts(w, n * k * 17)
+                .chunks_exact(272 * k)
+                .enumerate()
+            {
+                dot_many(tile, x, y.map(|p| p.add(16 * i)));
+            }
+        }
+        match cols {
+            2 => batch::<2>(w, xs, ys, n, k),
+            3 => batch::<3>(w, xs, ys, n, k),
+            _ => batch::<4>(w, xs, ys, n, k),
+        }
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512bw"
+    )))]
+    for c in 0..cols {
+        qrox_nano_packed_mv(w, *xs.add(c), *ys.add(c), n, k);
+    }
+    true
+}
+
+#[test]
+fn batch_columns() {
+    use super::Block;
+    for k in [24, 128] {
+        let mut w = [0u8; 272 * 128 * 3];
+        for (i, b) in w.chunks_exact_mut(272).enumerate() {
+            for (j, q) in b.iter_mut().enumerate() {
+                *q = match j {
+                    256 => 0,
+                    257 => 1,
+                    258.. => 110 + ((i + j) % 24) as u8,
+                    _ => (i * 71 + j * 113) as u8,
+                };
+            }
+        }
+        let x = core::array::from_fn::<_, 512, _>(|i| Block {
+            scale: (0x3000 + i as u16).to_le_bytes(),
+            values: core::array::from_fn(|j| (i * 17 + j * 41 + i / 128) as i8),
+        });
+        let xs = core::array::from_fn::<_, 4, _>(|i| x[128 * i..].as_ptr());
+        for cols in 0..=5 {
+            let mut got = [[999.; 50]; 4];
+            let mut want = got;
+            let ys = got.each_mut().map(|v| v[1..].as_mut_ptr());
+            unsafe {
+                let valid = (2..=4).contains(&cols);
+                assert_eq!(
+                    qrox_nano_packed_batch(w.as_ptr(), xs.as_ptr(), ys.as_ptr(), 48, k, cols),
+                    valid
+                );
+                if valid {
+                    for c in 0..cols {
+                        assert!(qrox_nano_packed_mv(
+                            w.as_ptr(),
+                            xs[c],
+                            want[c][1..].as_mut_ptr(),
+                            48,
+                            k
+                        ));
+                    }
+                }
+            }
+            assert_eq!(
+                got.map(|a| a.map(f32::to_bits)),
+                want.map(|a| a.map(f32::to_bits))
+            );
         }
     }
 }

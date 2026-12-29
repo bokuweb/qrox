@@ -877,3 +877,104 @@ fn profile_experts() {
         compare::<128>(768, experts);
     }
 }
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "avx512bw",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi"
+))]
+#[test]
+#[ignore = "synthetic routed Nano projection, wall time including worker synchronization"]
+fn profile_routed() {
+    extern crate std;
+    use std::{hint::black_box, println, sync::Barrier, thread, time::Instant, vec, vec::Vec};
+    let threads = thread::available_parallelism().unwrap().get().min(4);
+    for (k, rows) in [(24usize, 4096usize), (128, 768)] {
+        let bytes = rows * k * 17;
+        let mut weights = vec![0u8; 68 * bytes];
+        for (i, g) in weights.chunks_exact_mut(272).enumerate() {
+            for (j, q) in g.iter_mut().enumerate() {
+                *q = if j < 256 {
+                    (i * 71 + j * 113) as u8
+                } else {
+                    115 + ((i + j) % 16) as u8
+                };
+            }
+        }
+        let x: Vec<_> = (0..8 * k)
+            .map(|i| Block {
+                scale: 0x3000u16.to_le_bytes(),
+                values: core::array::from_fn(|j| (i * 17 + j * 41) as i8),
+            })
+            .collect();
+        for (label, singles, pairs, shared) in [("mixed", 56, 12, 0), ("shared", 0, 0, 10)] {
+            let sync = Barrier::new(threads + 1);
+            let mut runs = [Vec::new(), Vec::new()];
+            thread::scope(|scope| {
+                for tid in 0..threads {
+                    let (sync, x, w) = (&sync, &x, &weights);
+                    scope.spawn(move || {
+                        let first = rows / 16 * tid / threads * 16;
+                        let n = rows / 16 * (tid + 1) / threads * 16 - first;
+                        let mut out = vec![0f32; 8 * n];
+                        let xs = core::array::from_fn::<_, 8, _>(|i| x[k * i..].as_ptr());
+                        let base = out.as_mut_ptr();
+                        let ys = core::array::from_fn::<_, 8, _>(|i| unsafe { base.add(n * i) });
+                        for round in 0..14 {
+                            for mode in [round % 2, 1 - round % 2] {
+                                sync.wait();
+                                for i in 0..singles + pairs + shared {
+                                    let p = w[bytes * i + first * k * 17..].as_ptr();
+                                    let cols = if i < singles {
+                                        1
+                                    } else if i < singles + pairs {
+                                        2
+                                    } else {
+                                        8
+                                    };
+                                    let step = if mode == 0 { 1 } else { cols.min(4) };
+                                    for c in (0..cols).step_by(step) {
+                                        unsafe {
+                                            if step == 1 {
+                                                packed::qrox_nano_packed_mv(p, xs[c], ys[c], n, k);
+                                            } else {
+                                                packed::qrox_nano_packed_batch(
+                                                    p,
+                                                    xs[c..].as_ptr(),
+                                                    ys[c..].as_ptr(),
+                                                    n,
+                                                    k,
+                                                    step,
+                                                );
+                                            }
+                                        }
+                                        black_box(&out);
+                                    }
+                                }
+                                sync.wait();
+                            }
+                        }
+                    });
+                }
+                for round in 0..14 {
+                    for mode in [round % 2, 1 - round % 2] {
+                        let start = Instant::now();
+                        sync.wait();
+                        sync.wait();
+                        if round >= 3 {
+                            runs[mode].push(start.elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                }
+            });
+            let [mv, batch] = runs.map(|mut v| {
+                v.sort_by(f64::total_cmp);
+                v[5]
+            });
+            println!("routed K={k} workers={threads} {label} mv={mv:.3}ms batch={batch:.3}ms ratio={:.3}",mv/batch);
+        }
+    }
+}
