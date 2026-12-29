@@ -75,7 +75,7 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
         return;
     }
     unsafe {
-        dot_many::<1, false>(w, [x.as_ptr()], [out.as_mut_ptr()]);
+        dot_many::<1, false, false>(w, [x.as_ptr()], [out.as_mut_ptr()]);
     }
 }
 
@@ -87,7 +87,7 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
     target_feature = "avx512bw"
 ))]
 #[inline(always)]
-unsafe fn dot_many<const N: usize, const READY: bool>(
+unsafe fn dot_many<const N: usize, const READY: bool, const SPLIT: bool>(
     w: &[u8],
     x: [*const super::Block; N],
     out: [*mut f32; N],
@@ -104,11 +104,18 @@ unsafe fn dot_many<const N: usize, const READY: bool>(
             _mm512_broadcast_i32x4(_mm_loadu_si128(LUT.as_ptr().cast())),
         );
         let mut sum = [_mm512_setzero_ps(); N];
-        for (k, group) in w.chunks_exact(272).enumerate() {
+        let blocks = w.len() / 272;
+        for k in 0..blocks {
+            let group = w.as_ptr().add(k * if SPLIT { 256 } else { 272 });
+            let scales = if SPLIT {
+                w.as_ptr().add(blocks * 256 + k * 16)
+            } else {
+                group.add(256)
+            };
             let mut lo = [zero; N];
             let mut hi = [zero; N];
             for j in 0..4 {
-                let q = _mm512_loadu_si512(group.as_ptr().add(j * 64).cast());
+                let q = _mm512_loadu_si512(group.add(j * 64).cast());
                 let l = _mm512_permutexvar_epi8(q, lut);
                 let h = _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut);
                 for c in 0..N {
@@ -119,7 +126,7 @@ unsafe fn dot_many<const N: usize, const READY: bool>(
                     hi[c] = _mm512_dpbusd_epi32(hi[c], h, v);
                 }
             }
-            let e = _mm512_cvtepu8_epi32(_mm_loadu_si128(group.as_ptr().add(256).cast()));
+            let e = _mm512_cvtepu8_epi32(_mm_loadu_si128(scales.cast()));
             let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
             let tiny = _mm512_sllv_epi32(_mm512_set1_epi32(0x00200000), e);
             let bits = _mm512_mask_mov_epi32(
@@ -428,7 +435,7 @@ unsafe fn dispatch<const READY: bool>(
                 .chunks_exact(272 * k)
                 .enumerate()
             {
-                dot_many::<N, READY>(tile, x, y.map(|p| p.add(16 * i)));
+                dot_many::<N, READY, false>(tile, x, y.map(|p| p.add(16 * i)));
             }
         }
         match cols {
@@ -531,5 +538,88 @@ fn batch_columns() {
             );
         }
         assert!(rows.iter().all(|r| r[42 * k] == 0xab));
+    }
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512bw"
+))]
+#[ignore = "compare interleaved and separate exponents for Nano tiles"]
+#[test]
+fn profile_layout() {
+    extern crate std;
+    use super::Block;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    #[inline(never)]
+    fn run<const SPLIT: bool>(w: &[u8], x: &[Block], out: &mut [f32]) {
+        for (tile, y) in w.chunks_exact(272 * x.len()).zip(out.chunks_exact_mut(16)) {
+            unsafe {
+                dot_many::<1, false, SPLIT>(tile, [x.as_ptr()], [y.as_mut_ptr()]);
+            }
+        }
+    }
+    for k in [24, 128] {
+        let x: Vec<_> = (0..k)
+            .map(|i| Block {
+                scale: 0x3000u16.to_le_bytes(),
+                values: core::array::from_fn(|j| (i * 17 + j * 41) as i8),
+            })
+            .collect();
+        for experts in [1, 32] {
+            let n = experts * 98304 / k;
+            let size = n * k * 17;
+            let mut a = vec![0u8; size + 63];
+            let mut b = vec![0u8; size + 63];
+            let align = |v: &Vec<u8>| v.as_ptr().align_offset(64);
+            let (i, j) = (align(&a), align(&b));
+            let a = &mut a[i..i + size];
+            let b = &mut b[j..j + size];
+            for (tile, split) in a.chunks_exact_mut(k * 272).zip(b.chunks_exact_mut(k * 272)) {
+                for (i, g) in tile.chunks_exact_mut(272).enumerate() {
+                    for (j, v) in g.iter_mut().enumerate() {
+                        *v = if j < 256 {
+                            (71 * i + 113 * j) as u8
+                        } else {
+                            115 + ((i + j) % 16) as u8
+                        };
+                    }
+                    split[256 * i..256 * i + 256].copy_from_slice(&g[..256]);
+                    split[256 * k + 16 * i..256 * k + 16 * i + 16].copy_from_slice(&g[256..]);
+                }
+            }
+            let mut out = [vec![f32::NAN; n], vec![f32::NAN; n]];
+            let mut times = [Vec::new(), Vec::new()];
+            for r in 0..36 {
+                for mode in [r % 2, 1 - r % 2] {
+                    let start = Instant::now();
+                    if mode == 0 {
+                        run::<false>(black_box(a), &x, &mut out[mode]);
+                    } else {
+                        run::<true>(black_box(b), &x, &mut out[mode]);
+                    }
+                    black_box(&out[mode]);
+                    if r >= 4 {
+                        times[mode].push(start.elapsed().as_nanos());
+                    }
+                }
+            }
+            assert!(out[0]
+                .iter()
+                .zip(&out[1])
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            let [old, new] = times.map(|mut t| {
+                t.sort_unstable();
+                (t[15] + t[16]) as f64 / (2 * n) as f64
+            });
+            println!(
+                "layout K={k} experts={experts} ns/row old={old:.2} split={new:.2} ratio={:.3}",
+                old / new
+            );
+        }
     }
 }
