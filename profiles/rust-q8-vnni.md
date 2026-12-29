@@ -59,7 +59,7 @@ QROX_THREADS=32,32,32,32 QROX_PACK_Q8=0,1,zmm,auto QROX_PREDICT=16 \
 | 2048 × 12288 | 2611 | 2958 | 2693 |
 | 2048 × 248320 | 53543 | 84496 | 65370 |
 
-`QROX_PACK_Q8=shapes` は実験用。従来の auto 判定後、入力幅256、4096、8192だけを追加計測する。出力層の先頭65536ブロックを各幅の行として読み、入力を並べ替えた後の5回の中央値で比べる。ログの choices は順に各幅の選択番号で、0 は YMM、1 は ZMM、2 は YMM 2行、3 は ZMM 4行。auto の時間の97%未満を採用し、ビット不一致時は YMM へ戻す。入力幅2048は既存の判定を維持する。起動時の追加時間は q8_shapes_ms で確認できる。実際の32ワーカーでの生成速度は未測定。
+`QROX_PACK_Q8=shapes` は実験用。従来の auto 判定後、入力幅256、4096、8192だけを追加計測する。出力層の先頭65536ブロックを各幅の行として読み、入力を並べ替えた後の5回の中央値で比べる。ログの choices は順に各幅の選択番号で、0 は YMM、1 は ZMM、2 は YMM 2行、3 は ZMM 4行、4 は入力幅256限定の ZMM 4行・2行ずつの加算。auto の時間の97%未満を採用し、ビット不一致時は YMM へ戻す。入力幅2048は既存の判定を維持する。起動時の追加時間は q8_shapes_ms で確認できる。実際の32ワーカーでの生成速度は未測定。
 
 ```sh
 QROX_THREADS=32,32,32,32 QROX_PACK_Q8=auto,shapes,shapes,auto QROX_PREDICT=32 \
@@ -67,3 +67,17 @@ QROX_THREADS=32,32,32,32 QROX_PACK_Q8=auto,shapes,shapes,auto QROX_PREDICT=32 \
 ```
 
 [統合テスト](https://github.com/bokuweb/qrox/actions/runs/52224608443) は Xeon Platinum 8370C で実行。3幅とも ZMM 4行を選択し、追加計測は28.666 ms。3ワーカーでの分割後も各幅で従来の6列出力と一致した。上表の EPYC でのカーネル単体試験とは別の環境。
+
+## 6列の Q8_0 内積を2行ずつまとめて加算
+
+AVX-512 VNNI の各列の部分和を8個から4個、2個、1個にまとめる順序を維持する。128ビットごとに1行目の偶数列、奇数列、2行目の偶数列、奇数列を割り当て、最後に12個の結果を行順に並べて書き込む。既存の重みと入力のレイアウトを使う。追加の重みバッファは不要。
+
+最初に6行の stream カーネルで加算部分だけを変更した。[Xeon 6975P-C](https://github.com/bokuweb/qrox/actions/runs/52454778208) では、256 × 8192 の組ごとの時間比の中央値が1.130倍、512 × 2048 が1.089倍、2048 × 248320 の語彙層が0.893倍だった。stream の変更は比較用に残し、通常の語彙層には採用していない。短い幅の実運用候補には通常のパック済み入力を扱う4行版を追加した。候補の選択は `QROX_PACK_Q8=shapes` のみで、標準の `auto` は従来通り。
+
+```sh
+export RUSTFLAGS="-C target-cpu=native"
+cargo test --release --locked --lib -- six_matches_independent_columns profile_stream_finish --include-ignored --nocapture --test-threads=1
+cargo test --release --locked --bin qrox -- shape_dispatch calibrate_and_split --nocapture --test-threads=1
+```
+
+[Xeon 6975P-C の再測定](https://github.com/bokuweb/qrox/actions/runs/52455098898) では合成入力の 256 × 8192 で従来4候補中の最速が213.409、195.338、216.105 µs、新しい4行版は176.099、159.029、161.638 µs。各回とも新方式が選択された。重みと入力は合成データで、入力の量子化、重みのロード、層全体の実行は含まない。全候補のビット一致と3スレッドに分割した結果を確認した。

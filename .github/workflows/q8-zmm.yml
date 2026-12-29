@@ -38,6 +38,10 @@ on:
         type: boolean
         default: false
         description: Compare greedy score selection and Q8 projection
+      reduce_amd:
+        type: boolean
+        default: false
+        description: Run the Q8 reduction comparison only on AMD with AVX-512 VNNI
       reduce_only:
         type: boolean
         default: false
@@ -130,7 +134,11 @@ jobs:
             echo "No native VNNI, skipping timings"
             exit 0
           fi
-          if [ "${{ inputs.reduce_only }}" = "true" ]; then
+          if [[ "${{ inputs.reduce_amd }}" == true ]] && ! grep -qw AuthenticAMD /proc/cpuinfo; then
+            echo 'Skipping non-AMD runner'
+            exit 0
+          fi
+          if [[ "${{ inputs.reduce_only }}" == true || "${{ inputs.reduce_amd }}" == true ]]; then
             rustc --edition 2021 -C target-cpu=native -O --test src/lib.rs -o /tmp/check
             /tmp/check panel_reduce six_matches_independent_columns --include-ignored --nocapture --test-threads=1
             export RUSTFLAGS="-C target-cpu=native"
