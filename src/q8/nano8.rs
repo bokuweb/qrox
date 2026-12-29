@@ -196,34 +196,34 @@ pub(super) unsafe fn project<const C: usize>(
     let n = w.len() / 96;
     let inputs = &*x.cast::<[[Block; 96]; C]>();
     if n % 2 == 0 && (n <= 288 || (C != 8 && cpu() == Cpu::Other)) {
-        paired::<2, C>(w, inputs, y, stride);
+        paired::<2, C, 96>(w, inputs, y, stride);
     } else {
-        paired::<1, C>(w, inputs, y, stride);
+        paired::<1, C, 96>(w, inputs, y, stride);
     }
 }
 
 // Pair two columns in one ZMM register. Each half retains exactly the
 // eight integer partial sums and FMA order of the 256-bit path.
 #[inline(never)]
-unsafe fn paired<const R: usize, const C: usize>(
+unsafe fn paired<const R: usize, const C: usize, const K: usize>(
     w: &[Block],
-    x: &[[Block; 96]; C],
+    x: &[[Block; K]; C],
     y: *mut f32,
     stride: usize,
 ) {
     const {
         assert!(C >= 2 && C <= 8);
     }
-    debug_assert_eq!(w.len() % (R * 96), 0);
-    let inputs: [Inputs<C>; 96] = core::array::from_fn(|k| Inputs {
+    debug_assert_eq!(w.len() % (R * K), 0);
+    let inputs: [Inputs<C>; K] = core::array::from_fn(|k| Inputs {
         values: core::array::from_fn(|c| x[c][k].values.map(|v| v ^ i8::MIN)),
         scales: core::array::from_fn(|c| x[c][k].factor()),
     });
-    for (i, tile) in w.chunks_exact(R * 96).enumerate() {
+    for (i, tile) in w.chunks_exact(R * K).enumerate() {
         let mut sums = [[_mm512_setzero_ps(); 4]; R];
         for (k, a) in inputs.iter().enumerate() {
             let weights: [_; R] = core::array::from_fn(|r| {
-                let b = tile.get_unchecked(r * 96 + k);
+                let b = tile.get_unchecked(r * K + k);
                 let v = _mm256_loadu_si256(b.values.as_ptr().cast());
                 (
                     _mm512_broadcast_i64x4(v),
@@ -307,6 +307,61 @@ unsafe fn eight<const R: usize>(w: &[Block], x: &[[Block; 96]; 8], y: *mut f32, 
 }
 
 #[test]
+#[ignore = "synthetic Nano variable-width projections"]
+fn profile_extra() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    fn compare<const K: usize>() {
+        let block = |i: usize| Block {
+            scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+            values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
+        };
+        let x: [[Block; K]; 8] =
+            core::array::from_fn(|c| core::array::from_fn(|k| block(91 * c + k)));
+        let n = 96;
+        let w: Vec<_> = (0..n * K).map(block).collect();
+        let mut outputs = core::array::from_fn::<_, 3, _>(|_| vec![f32::NAN; n * 8]);
+        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+        let reps = 196608 / (n * K);
+        for round in 0..18 {
+            for step in 0..3 {
+                let j = (round + step) % 3;
+                let out = outputs[j].as_mut_ptr();
+                let start = Instant::now();
+                for _ in 0..reps {
+                    unsafe {
+                        match j {
+                            0 => qrox_nano_wide(w.as_ptr(), x.as_ptr().cast(), out, n, 8, n, K),
+                            1 => paired::<1, 8, K>(&w, &x, out, n),
+                            _ => paired::<2, 8, K>(&w, &x, out, n),
+                        }
+                    }
+                    black_box(&outputs[j]);
+                }
+                if round >= 3 {
+                    times[j].push(start.elapsed().as_nanos() as f64 / (reps * n) as f64);
+                }
+            }
+            for result in &outputs[1..] {
+                assert!(result
+                    .iter()
+                    .zip(&outputs[0])
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        let [old, one, two] = times.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[7]
+        });
+        println!("extra k={} ns/row split={old:.1} pair1={one:.1} pair2={two:.1} speedup1={:.3} speedup2={:.3}",K*32,old/one,old/two);
+    }
+    compare::<24>();
+    compare::<48>();
+    compare::<128>();
+    compare::<384>();
+}
+
+#[test]
 #[ignore = "synthetic Nano dense profile"]
 fn profile_eight() {
     extern crate std;
@@ -330,8 +385,8 @@ fn profile_eight() {
                     unsafe {
                         match j {
                             0 => eight::<1>(&w, &x, out, n),
-                            1 => paired::<1, 8>(&w, &x, out, n),
-                            _ => paired::<2, 8>(&w, &x, out, n),
+                            1 => paired::<1, 8, 96>(&w, &x, out, n),
+                            _ => paired::<2, 8, 96>(&w, &x, out, n),
                         }
                     }
                     black_box(&outputs[j]);
@@ -532,8 +587,8 @@ fn for_columns<const C: usize>() {
                     unsafe {
                         match j {
                             0 => nano_split(&w, x.as_flattened(), out, black_box(C), n),
-                            1 => paired::<1, C>(&w, &x, out, n),
-                            _ => paired::<2, C>(&w, &x, out, n),
+                            1 => paired::<1, C, 96>(&w, &x, out, n),
+                            _ => paired::<2, C, 96>(&w, &x, out, n),
                         }
                     }
                     black_box(&outputs[j]);
