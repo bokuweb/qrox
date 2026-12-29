@@ -404,12 +404,40 @@ unsafe fn paired<const R: usize, const C: usize, const K: usize>(
     y: *mut f32,
     stride: usize,
 ) {
+    paired_impl::<R, C, K, 0>(w, x, y, stride)
+}
+
+#[inline(never)]
+unsafe fn paired_impl<const R: usize, const C: usize, const K: usize, const MODE: usize>(
+    w: &[Block],
+    x: &[[Block; K]; C],
+    y: *mut f32,
+    stride: usize,
+) {
     const {
         assert!(C >= 2 && C <= 8);
     }
     debug_assert_eq!(w.len() % (R * K), 0);
+    // Moving the unsigned offset to the weights lets all rows share
+    // the same eight input correction lanes. Precompute only for mode 4.
+    let corrections = if MODE == 4 {
+        Some(core::array::from_fn::<_, K, _>(|k| {
+            core::array::from_fn::<_, C, _>(|c| {
+                let b = &x[c][k];
+                b.bias(_mm256_loadu_si256(b.values.as_ptr().cast()))
+            })
+        }))
+    } else {
+        None
+    };
     let inputs: [Inputs<C>; K] = core::array::from_fn(|k| Inputs {
-        values: core::array::from_fn(|c| x[c][k].values.map(|v| v ^ i8::MIN)),
+        values: core::array::from_fn(|c| {
+            if MODE == 4 {
+                x[c][k].values
+            } else {
+                x[c][k].values.map(|v| v ^ i8::MIN)
+            }
+        }),
         scales: core::array::from_fn(|c| x[c][k].factor()),
     });
     for (i, tile) in w.chunks_exact(R * K).enumerate() {
@@ -418,11 +446,20 @@ unsafe fn paired<const R: usize, const C: usize, const K: usize>(
             let weights: [_; R] = core::array::from_fn(|r| {
                 let b = tile.get_unchecked(r * K + k);
                 let v = _mm256_loadu_si256(b.values.as_ptr().cast());
-                (
-                    _mm512_broadcast_i64x4(v),
-                    _mm512_broadcast_i64x4(b.bias(v)),
-                    _mm512_set1_ps(b.factor()),
-                )
+                let wide = _mm512_broadcast_i64x4(v);
+                let offset = _mm512_set1_epi8(i8::MIN);
+                let (values, bias) = if MODE == 4 {
+                    (_mm512_xor_si512(wide, offset), _mm512_setzero_si512())
+                } else if MODE & 1 != 0 {
+                    let zero = _mm512_setzero_si512();
+                    (
+                        wide,
+                        _mm512_sub_epi32(zero, _mm512_dpbusd_epi32(zero, offset, wide)),
+                    )
+                } else {
+                    (wide, _mm512_broadcast_i64x4(b.bias(v)))
+                };
+                (values, bias, _mm512_set1_ps(b.factor()))
             });
             for c in 0..C.div_ceil(2) {
                 // For a lone last column duplicate its 32 bytes into both
@@ -433,14 +470,32 @@ unsafe fn paired<const R: usize, const C: usize, const K: usize>(
                 } else {
                     _mm512_broadcast_i64x4(_mm256_loadu_si256(p.cast()))
                 };
-                let scale = _mm512_mask_blend_ps(
-                    0xff00,
-                    _mm512_set1_ps(a.scales[c * 2]),
-                    _mm512_set1_ps(a.scales[(c * 2 + 1).min(C - 1)]),
-                );
+                let scale = if MODE & 2 != 0 && 2 * c + 1 < C {
+                    let lanes = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+                    let pair = _mm_loadl_epi64(a.scales.as_ptr().add(2 * c).cast());
+                    _mm512_permutexvar_ps(lanes, _mm512_castps128_ps512(_mm_castsi128_ps(pair)))
+                } else {
+                    _mm512_mask_blend_ps(
+                        0xff00,
+                        _mm512_set1_ps(a.scales[c * 2]),
+                        _mm512_set1_ps(a.scales[(c * 2 + 1).min(C - 1)]),
+                    )
+                };
+                let corr = corrections.as_ref().map(|buf| {
+                    let pair = buf[k].as_ptr().add(2 * c);
+                    if 2 * c + 1 < C {
+                        _mm512_loadu_si512(pair.cast())
+                    } else {
+                        _mm512_broadcast_i64x4(*pair)
+                    }
+                });
                 for r in 0..R {
                     let (v, bias, d) = weights[r];
-                    let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, xv, v));
+                    let dot = _mm512_cvtepi32_ps(if let Some(b) = corr {
+                        _mm512_dpbusd_epi32(b, v, xv)
+                    } else {
+                        _mm512_dpbusd_epi32(bias, xv, v)
+                    });
                     sums[r][c] = _mm512_fmadd_ps(dot, _mm512_mul_ps(d, scale), sums[r][c]);
                 }
             }
@@ -542,6 +597,76 @@ fn profile_extra() {
     compare::<128, true>();
     compare::<384, false>();
     compare::<384, true>();
+}
+
+#[test]
+#[ignore = "synthetic Nano dense profile"]
+fn profile_offsets() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    let block = |i: usize| Block {
+        scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
+    };
+    let x = core::array::from_fn(|c| core::array::from_fn(|k| block(91 * c + k)));
+    for n in [24, 48, 96, 128, 144, 288, 384, 8192] {
+        let rows = if cpu().three_rows(8, n) {
+            3
+        } else if cpu().four_rows(8, n) {
+            4
+        } else if n <= 288 {
+            2
+        } else {
+            1
+        };
+        let w: Vec<_> = (0..n * 96).map(block).collect();
+        let mut outputs = core::array::from_fn::<_, 5, _>(|_| vec![f32::NAN; n * 8]);
+        let mut times = core::array::from_fn::<_, 5, _>(|_| Vec::new());
+        let reps = (4096 / n).max(1);
+        for round in 0..20 {
+            for step in 0..5 {
+                let j = (round + step) % 5;
+                let out = outputs[j].as_mut_ptr();
+                let start = Instant::now();
+                for _ in 0..reps {
+                    unsafe {
+                        macro_rules! call {
+                            ($m:literal) => {
+                                match rows {
+                                    1 => paired_impl::<1, 8, 96, $m>(&w, &x, out, n),
+                                    2 => paired_impl::<2, 8, 96, $m>(&w, &x, out, n),
+                                    3 => paired_impl::<3, 8, 96, $m>(&w, &x, out, n),
+                                    _ => paired_impl::<4, 8, 96, $m>(&w, &x, out, n),
+                                }
+                            };
+                        }
+                        match j {
+                            0 => call!(0),
+                            1 => call!(1),
+                            2 => call!(2),
+                            3 => call!(3),
+                            _ => call!(4),
+                        }
+                    }
+                    black_box(&outputs[j]);
+                }
+                if round >= 5 {
+                    times[j].push(start.elapsed().as_nanos() as f64 / (reps * n) as f64);
+                }
+            }
+            for result in &outputs[1..] {
+                assert!(result
+                    .iter()
+                    .zip(&outputs[0])
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        let [old, one, two, three, four] = times.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[7]
+        });
+        println!("offsets n={n} r={rows} ns/row base={old:.1} wide={one:.1} perm={two:.1} both={three:.1} shared={four:.1}");
+    }
 }
 
 #[test]
