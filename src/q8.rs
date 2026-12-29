@@ -1536,13 +1536,12 @@ fn single_pairs_impl<const GROUP: bool>(
     ))]
     {
         use core::arch::x86_64::*;
-        let full = out.len() / 8 * 8;
+        let groups = matrix.chunks_exact(8 * n);
+        let tail = groups.remainder();
+        let mut rows = out.chunks_exact_mut(8);
         // Each group contains eight complete rows by the shape check above.
         unsafe {
-            for (w, dst) in matrix[..full * n]
-                .chunks_exact(8 * n)
-                .zip(out.chunks_exact_mut(8))
-            {
+            for (w, dst) in groups.zip(rows.by_ref()) {
                 let mut acc = [_mm512_setzero_ps(); 4];
                 for (k, x) in input.iter().enumerate() {
                     let bytes =
@@ -1600,7 +1599,7 @@ fn single_pairs_impl<const GROUP: bool>(
                 }
             }
         }
-        single_rows::<4>(&matrix[full * n..], input, &mut out[full..])
+        single_rows::<4>(tail, input, rows.into_remainder())
     }
     #[cfg(not(all(
         target_arch = "x86_64",
