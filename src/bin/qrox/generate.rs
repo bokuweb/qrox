@@ -180,6 +180,7 @@ struct Execution {
     margin_guard: bool,
     adaptive_pause: bool,
     trim_draft: bool,
+    trim_head: bool,
     verify_live: usize,
     bridge: bool,
     pack_fc: bool,
@@ -706,6 +707,7 @@ pub fn run(
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
+    let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
     let margin_guard = flags("QROX_DRAFT_MARGIN", "0")?;
@@ -1237,6 +1239,7 @@ pub fn run(
             adaptive,
             draft_overlap: adaptive && overlap[round % overlap.len()],
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
+            trim_head: trim_head[round % trim_head.len()],
             trim_draft: trim_draft[round % trim_draft.len()],
             verify_live: 6,
             margin_guard: margin_guard[round % margin_guard.len()]
@@ -5025,7 +5028,30 @@ impl Model {
                             row
                         } else {
                             let inputs = std::array::from_fn(|t| tile[t].0[i]);
-                            self.greedy::<6>(&inputs, execution.tiled_head)?
+                            if N == 1
+                                && execution.trim_head
+                                && tile_execution.verify_live == 2
+                                && execution.tiled_head
+                                && !self.out.blocks.is_empty()
+                            {
+                                // Keep six-way mixing identical. commit_slice uses the
+                                // original width for indexing but reads only two IDs.
+                                let mixed = self.head.mix(&inputs);
+                                let packed: Vec<_> = mixed[..2]
+                                    .iter()
+                                    .flat_map(|b| {
+                                        b.input.as_chunks::<32>().0.iter().map(crate::shared::quant)
+                                    })
+                                    .collect();
+                                let mut ids = [0; 6];
+                                ids[..2].copy_from_slice(&crate::parallel::greedy::<2>(
+                                    &self.out.blocks,
+                                    &packed,
+                                )?);
+                                ids
+                            } else {
+                                self.greedy::<6>(&inputs, execution.tiled_head)?
+                            }
                         };
                         let (n, matched) = commit_slice(
                             &mut seq[i],

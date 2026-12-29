@@ -10,6 +10,10 @@ on:
         description: Compare fused down projection and ordered expert reduction
         type: boolean
         default: false
+      head2:
+        description: Compare two live DFlash scores against six
+        type: boolean
+        default: false
       lpt:
         description: Compare static and dynamic Expert scheduling on recorded routes
         type: boolean
@@ -117,6 +121,13 @@ jobs:
             cargo test --locked --release --bin qrox six_queue_preserves_mixed_expert_slots
             for i in 1 2 3; do
               cargo test --locked --release --bin qrox profile_six_queue -- --ignored --nocapture
+            done
+            exit 0
+          fi
+          if [[ "${{ inputs.head2 }}" == true ]]; then
+            cargo test --locked --release --bin qrox trimmed_head_matches_six
+            for i in 1 2 3; do
+              cargo test --locked --release --bin qrox profile_trimmed_head -- --ignored --nocapture
             done
             exit 0
           fi

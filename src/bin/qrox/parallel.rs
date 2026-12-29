@@ -1695,10 +1695,13 @@ pub fn verify_grouped<const N: usize>(
 }
 
 pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64; N]> {
-    if !matches!(N, 1 | 6) || x.is_empty() || !x.len().is_multiple_of(N) {
+    if !matches!(N, 1 | 2 | 6) || x.is_empty() || !x.len().is_multiple_of(N) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let width = x.len() / N;
+    if N == 2 {
+        return winners::<N, 256>(w, width, |tile, y| q8::matvec_columns(tile, x, y));
+    }
     if N == 1 {
         let kernel = single_kernel();
         return winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
@@ -1889,6 +1892,8 @@ fn tiled_greedy_ties_tails_and_invalid_values() {
             expected[..30]
         );
 
+        assert_eq!(greedy::<2>(&w, &x[..2]).unwrap(), [256, 514]);
+        assert!(greedy::<2>(&w, &x[..3]).is_err());
         assert_eq!(greedy::<1>(&w, &x[..1]).unwrap(), [256]);
         assert_eq!(greedy::<6>(&w, &x).unwrap(), ids.map(|i| i as u64));
     };
@@ -1949,4 +1954,64 @@ fn tiled_greedy_ties_tails_and_invalid_values() {
             std::io::ErrorKind::InvalidData
         );
     });
+}
+
+#[test]
+fn trimmed_head_matches_six() {
+    compare_trimmed_head(515, 1);
+}
+#[test]
+#[ignore = "synthetic Q8 output layer for two live DFlash positions"]
+fn profile_trimmed_head() {
+    compare_trimmed_head(131072, 16);
+}
+#[cfg(test)]
+fn compare_trimmed_head(rows: usize, rounds: usize) {
+    let mut seed = 1234567u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let mut block = || Block {
+        scale: (0x2400 + (next() % 2048) as u16).to_le_bytes(),
+        values: std::array::from_fn(|_| next() as i8),
+    };
+    let w: Vec<_> = (0..rows * 64).map(|_| block()).collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let mut samples = [vec![], vec![], vec![]];
+    for round in 0..rounds {
+        let x: Vec<_> = (0..384).map(|_| block()).collect();
+        let mut results = [[0; 2]; 3];
+        pool.install(|| {
+            let prior = PACK_MIN_ROWS.get();
+            for offset in 0..3 {
+                let mode = (round + offset) % 3;
+                PACK_MIN_ROWS.set(if mode == 1 { 0 } else { usize::MAX });
+                let start = std::time::Instant::now();
+                results[mode] = if mode == 2 {
+                    greedy::<2>(&w, &x[..128]).unwrap()
+                } else {
+                    greedy::<6>(&w, &x).unwrap()[..2].try_into().unwrap()
+                };
+                if round >= 4 {
+                    samples[mode].push(start.elapsed().as_micros());
+                }
+            }
+            PACK_MIN_ROWS.set(prior);
+        });
+        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0], results[2]);
+    }
+    if rounds > 4 {
+        let medians = samples.map(|mut v| {
+            v.sort_unstable();
+            (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2
+        });
+        println!("head_rows={rows} six_packed_pair_us={medians:?}");
+    }
 }
