@@ -133,9 +133,9 @@ fn profile_eight() {
                 for _ in 0..reps {
                     unsafe {
                         match j {
-                            0 => nano_split(&w, x.as_flattened(), out, 8, n),
-                            1 => eight::<1>(&w, &x, out, n),
-                            _ => eight::<2>(&w, &x, out, n),
+                            0 => eight::<1>(&w, &x, out, n),
+                            1 => paired::<1>(&w, &x, out, n),
+                            _ => paired::<2>(&w, &x, out, n),
                         }
                     }
                     black_box(&outputs[j]);
@@ -155,7 +155,7 @@ fn profile_eight() {
             v.sort_by(f64::total_cmp);
             v[7]
         });
-        println!("rows={n} ns/row split={old:.1} packed1={one:.1} packed2={two:.1} speedup1={:.3} speedup2={:.3}",old/one,old/two);
+        println!("rows={n} ns/row packed={old:.1} pair1={one:.1} pair2={two:.1} speedup1={:.3} speedup2={:.3}",old/one,old/two);
     }
 }
 
@@ -242,5 +242,56 @@ fn profile_single() {
             (v[9] + v[10]) / 2.
         });
         println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1} selected={selected:.1}");
+    }
+}
+
+// Pair two columns in one ZMM register. Each half retains exactly the
+// eight integer partial sums and FMA order of the 256-bit path.
+#[inline(never)]
+unsafe fn paired<const R: usize>(w: &[Block], x: &[[Block; 96]; 8], y: *mut f32, stride: usize) {
+    let inputs: [Inputs; 96] = core::array::from_fn(|k| Inputs {
+        values: core::array::from_fn(|c| x[c][k].values.map(|v| v ^ i8::MIN)),
+        scales: core::array::from_fn(|c| x[c][k].factor()),
+    });
+    for (i, tile) in w.chunks_exact(R * 96).enumerate() {
+        let mut sums = [[_mm512_setzero_ps(); 4]; R];
+        for (k, a) in inputs.iter().enumerate() {
+            let weights: [_; R] = core::array::from_fn(|r| {
+                let b = tile.get_unchecked(r * 96 + k);
+                let v = _mm256_loadu_si256(b.values.as_ptr().cast());
+                (
+                    _mm512_broadcast_i64x4(v),
+                    _mm512_broadcast_i64x4(b.bias(v)),
+                    _mm512_set1_ps(b.factor()),
+                )
+            });
+            for c in 0..4 {
+                let xv = _mm512_loadu_si512(a.values.as_ptr().add(2 * c).cast());
+                let scale = _mm512_mask_blend_ps(
+                    0xff00,
+                    _mm512_set1_ps(a.scales[c * 2]),
+                    _mm512_set1_ps(a.scales[c * 2 + 1]),
+                );
+                for r in 0..R {
+                    let (v, bias, d) = weights[r];
+                    let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, xv, v));
+                    sums[r][c] = _mm512_fmadd_ps(dot, _mm512_mul_ps(d, scale), sums[r][c]);
+                }
+            }
+        }
+        for (r, row) in sums.into_iter().enumerate() {
+            for (c, pair) in row.into_iter().enumerate() {
+                let parts = [
+                    _mm512_castps512_ps256(pair),
+                    _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(pair))),
+                ];
+                for (j, v) in parts.into_iter().enumerate() {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    y.add((2 * c + j) * stride + i * R + r)
+                        .write(_mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b))));
+                }
+            }
+        }
     }
 }
