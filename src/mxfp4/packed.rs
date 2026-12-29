@@ -566,7 +566,7 @@ pub unsafe extern "C" fn qrox_nano_prepared(
 }
 
 #[inline(always)]
-unsafe fn dispatch<const READY: bool, const ALT: bool>(
+pub(super) unsafe fn dispatch<const READY: bool, const ALT: bool>(
     w: *const u8,
     xs: *const *const super::Block,
     ys: *const *mut f32,

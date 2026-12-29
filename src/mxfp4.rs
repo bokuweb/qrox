@@ -1054,6 +1054,11 @@ fn profile_routed() {
     } else {
         threads
     };
+    let paired = std::env::var_os("QROX_PROFILE_PAIR").is_some();
+    let order = move |round: usize| {
+        let (start, len) = if paired { (6, 4) } else { (0, 8) };
+        (0..len).map(move |i| start + (round + i) % len)
+    };
     for (k, rows) in [(24usize, 4096usize), (128, 768)] {
         let bytes = rows * k * 17;
         let mut raw = vec![0u8; 68 * bytes];
@@ -1081,9 +1086,13 @@ fn profile_routed() {
             .collect();
         for (label, singles, pairs, shared) in [
             ("single", 10, 0, 0),
+            ("pairs", 0, 40, 0),
             ("mixed", 56, 12, 0),
             ("shared", 0, 0, 10),
         ] {
+            if (paired && pairs == 0) || (!paired && label == "pairs") {
+                continue;
+            }
             // Time all input rows on one worker separately, including every
             // DOWN expert even when several tokens select the same weights.
             let inputs = if pairs + shared == 0 { 1 } else { 8 } * if k == 128 { 10 } else { 1 };
@@ -1111,7 +1120,7 @@ fn profile_routed() {
             }
             let prep_us = start.elapsed().as_secs_f64() * 1e6 / 500.;
             let sync = Barrier::new(threads + 1);
-            let mut runs = core::array::from_fn::<_, 8, _>(|_| Vec::new());
+            let mut runs = core::array::from_fn::<_, 10, _>(|_| Vec::new());
             let mut counts = [0i64; 256];
             counts[..singles].fill(1);
             counts[singles..singles + pairs].fill(2);
@@ -1135,11 +1144,11 @@ fn profile_routed() {
                         let base = packed_out.as_mut_ptr();
                         let ys = core::array::from_fn::<_, 8, _>(|i| unsafe { base.add(rows * i) });
                         for round in 0..40 {
-                            for mode in (0..8).map(|i| (round + i) % 8) {
+                            for mode in order(round) {
                                 sync.wait();
                                 for worker in (tid..parts).step_by(threads) {
                                     let mut spans = [route::Span::default(); 80];
-                                    let jobs = if mode == 4 || mode == 7 {
+                                    let jobs = if matches!(mode, 4 | 7 | 9) {
                                         unsafe {
                                             route::qrox_nano_route(
                                                 black_box(counts.as_ptr()),
@@ -1154,7 +1163,7 @@ fn profile_routed() {
                                         singles + pairs + shared
                                     };
                                     for job in 0..jobs {
-                                        let (i, first, n) = if mode == 4 || mode == 7 {
+                                        let (i, first, n) = if matches!(mode, 4 | 7 | 9) {
                                             let s = spans[job];
                                             (
                                                 s.expert as usize,
@@ -1215,7 +1224,16 @@ fn profile_routed() {
                                         };
                                         for c in (0..cols).step_by(step) {
                                             unsafe {
-                                                if mode == 3 || mode == 5 {
+                                                if mode >= 8 && step == 2 {
+                                                    assert!(packed::dispatch::<true, true>(
+                                                        p,
+                                                        prepared[c..].as_ptr(),
+                                                        ys[c..].as_ptr(),
+                                                        n,
+                                                        k,
+                                                        step,
+                                                    ));
+                                                } else if mode == 3 || mode == 5 {
                                                     assert!(packed::qrox_nano_prepared(
                                                         p,
                                                         prepared[c..].as_ptr(),
@@ -1258,7 +1276,7 @@ fn profile_routed() {
                     });
                 }
                 for round in 0..40 {
-                    for mode in (0..8).map(|i| (round + i) % 8) {
+                    for mode in order(round) {
                         let start = Instant::now();
                         sync.wait();
                         sync.wait();
@@ -1268,10 +1286,26 @@ fn profile_routed() {
                     }
                 }
             });
-            let [mv, batch, raw, ready, ranges, wide, stream, combined] = runs.map(|mut v| {
-                v.sort_by(f64::total_cmp);
-                (v[15] + v[16]) / 2.
-            });
+            if paired {
+                for (name, base, next) in [("split", 6, 8), ("ranges", 7, 9)] {
+                    let median = |v: &mut Vec<f64>| {
+                        v.sort_by(f64::total_cmp);
+                        (v[15] + v[16]) / 2.
+                    };
+                    let old = median(&mut runs[base]);
+                    let new = median(&mut runs[next]);
+                    println!("routed_pair K={k} workers={threads} parts={parts} {label} {name} raw_ms={old:.3} prepared_hint_ms={new:.3} prep_serial_us={prep_us:.2} ratio={:.3}",old/new);
+                }
+                continue;
+            }
+            let [mv, batch, raw, ready, ranges, wide, stream, combined, _, _] =
+                runs.map(|mut v| {
+                    if v.is_empty() {
+                        return 0.;
+                    }
+                    v.sort_by(f64::total_cmp);
+                    (v[15] + v[16]) / 2.
+                });
             println!("routed K={k} workers={threads} parts={parts} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms ranges={ranges:.3}ms wide={wide:.3}ms stream={stream:.3}ms combined={combined:.3}ms ranges/combined={:.3} batch/stream={:.3} ready/wide={:.3} batch/ranges={:.3} prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",ranges/combined,batch/stream,ready/wide,batch/ranges,batch/ready,raw/ready);
         }
     }
