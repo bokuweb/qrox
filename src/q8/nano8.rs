@@ -718,14 +718,14 @@ fn for_columns<const C: usize>() {
         values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
     };
     let x: [[Block; 96]; C] = core::array::from_fn(|c| core::array::from_fn(|k| block(91 * c + k)));
-    for n in [24, 48, 96, 128, 288, 8192] {
+    for n in [24, 48, 96, 128, 144, 288, 384, 8192] {
         let w: Vec<_> = (0..n * 96).map(block).collect();
-        let mut outputs = core::array::from_fn::<_, 3, _>(|_| vec![f32::NAN; n * C]);
-        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+        let mut outputs = core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; n * C]);
+        let mut times = core::array::from_fn::<_, 4, _>(|_| Vec::new());
         let reps = (4096 / n).max(1);
-        for round in 0..18 {
-            for step in 0..3 {
-                let j = (round + step) % 3;
+        for round in 0..20 {
+            for step in 0..4 {
+                let j = (round + step) % 4;
                 let out = outputs[j].as_mut_ptr();
                 let start = Instant::now();
                 for _ in 0..reps {
@@ -733,12 +733,13 @@ fn for_columns<const C: usize>() {
                         match j {
                             0 => nano_split(&w, x.as_flattened(), out, black_box(C), n),
                             1 => paired::<1, C, 96>(&w, &x, out, n),
-                            _ => paired::<2, C, 96>(&w, &x, out, n),
+                            2 => paired::<2, C, 96>(&w, &x, out, n),
+                            _ => paired::<4, C, 96>(&w, &x, out, n),
                         }
                     }
                     black_box(&outputs[j]);
                 }
-                if round >= 3 {
+                if round >= 4 {
                     times[j].push(start.elapsed().as_nanos() as f64 / (reps * n) as f64);
                 }
             }
@@ -749,14 +750,13 @@ fn for_columns<const C: usize>() {
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
         }
-        let [old, one, two] = times.map(|mut v| {
+        let [old, one, two, four] = times.map(|mut v| {
             v.sort_by(f64::total_cmp);
-            v[7]
+            (v[7] + v[8]) / 2.0
         });
         println!(
-            "pair C={C} n={n} ns={old:.1}/{one:.1}/{two:.1} ratios={:.3}/{:.3}",
-            old / one,
-            old / two
+            "pair C={C} n={n} ns={old:.1}/{one:.1}/{two:.1}/{four:.1} best_vs_four={:.3}",
+            old.min(one).min(two) / four
         );
     }
 }
