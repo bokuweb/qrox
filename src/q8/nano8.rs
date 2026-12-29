@@ -292,11 +292,13 @@ pub(super) unsafe fn project<const C: usize>(
 ) {
     let n = w.len() / 96;
     let inputs = &*x.cast::<[[Block; 96]; C]>();
-    if model == Cpu::Amd19 && C == 8 && matches!(n, 48 | 96 | 128 | 144 | 288 | 384) {
-        // These worker slices fit the extra 24 KiB of input corrections.
-        paired_impl::<4, C, 96, 6>(w, inputs, y, stride);
-    } else if model.three_rows(C, n) {
-        paired::<3, C, 96>(w, inputs, y, stride);
+    // Share input corrections and permute pairs of scales only on the
+    // measured 8-column slices. The 8192-row output head streams differently.
+    const SHARED_SCALES: usize = 4 | 2;
+    if model.three_rows(C, n) {
+        paired_impl::<3, C, 96, SHARED_SCALES>(w, inputs, y, stride);
+    } else if C == 8 && n != 8192 && model.four_rows(C, n) {
+        paired_impl::<4, C, 96, SHARED_SCALES>(w, inputs, y, stride);
     } else if model.four_rows(C, n) {
         paired::<4, C, 96>(w, inputs, y, stride);
     } else if n % 2 == 0 && (n <= 288 || (C != 8 && model == Cpu::Other)) {
