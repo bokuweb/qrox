@@ -215,14 +215,14 @@ pub mod vnni {
         draft: &[u64],
         compact: bool,
     ) -> std::io::Result<usize> {
-        if !matches!(N, 12 | 18 | 24 | 30 | 36 | 72)
+        if !matches!(N, 6 | 12 | 18 | 24 | 30 | 36 | 72)
             || w.len() <= 192
             || x.len() != N * 64
             || draft.len() != N - 1
         {
             return Ok(N);
         }
-        let limit = (N - 6).min(36);
+        let limit = if N == 6 { 2 } else { (N - 6).min(36) };
         let mut panels: Vec<_> = (0..if compact { 8 } else { 192 }).collect();
         if compact {
             for &id in draft {
@@ -235,7 +235,7 @@ pub mod vnni {
             panels.dedup();
         }
         for base in (0..limit).step_by(6) {
-            let candidates = &draft[base..base + 6];
+            let candidates = &draft[base..limit.min(base + 6)];
             if !compact && candidates.iter().all(|&id| id >= 3072) {
                 continue;
             }
@@ -290,6 +290,16 @@ pub mod vnni {
                     stop
                 );
             }
+            for miss in 0..=5 {
+                let mut draft = [0; 5];
+                if miss < 5 {
+                    draft[miss] = 1;
+                }
+                assert_eq!(
+                    panel_probe::<6>(&panels, &x[..384], &draft, compact).unwrap(),
+                    if miss < 2 { 2 } else { 6 }
+                );
+            }
             let mut draft = [0; 11];
             draft[1] = 3080;
             assert_eq!(
@@ -316,6 +326,17 @@ pub mod vnni {
             .par_chunks_exact(16 * 64)
             .map(q8::Head16::pack)
             .collect::<Vec<_>>();
+        if std::env::var_os("QROX_PROFILE_PROBE6").is_some() {
+            super::measure_probe_six(
+                "panels",
+                base,
+                gold,
+                |draft| panel_probe::<6>(&panels, &x[..384], draft, compact).unwrap(),
+                || panel_two(&panels, &x[..128]).unwrap(),
+                || panel_head::<6>(&panels, &x[..384]).unwrap(),
+            );
+            return;
+        }
         for _ in 0..10 {
             assert_eq!(panel_head::<36>(&panels, x).unwrap(), *gold);
             assert_eq!(
@@ -1678,6 +1699,59 @@ fn direct_verification_tails() {
     );
 }
 
+#[cfg(test)]
+fn measure_probe_six(
+    layout: &str,
+    base: usize,
+    gold: &[u64],
+    probe: impl Fn(&[u64]) -> usize,
+    two: impl Fn() -> [u64; 2],
+    six: impl Fn() -> [u64; 6],
+) {
+    assert_eq!(six(), gold[..6]);
+    assert_eq!(two(), gold[..2]);
+    for miss in [0, 1, 5] {
+        let mut draft = gold[..5].to_vec();
+        if miss < 5 {
+            draft[4] = gold[miss];
+            draft[miss] = base as u64 + (gold[miss] + 1 - base as u64) % 3072;
+        }
+        let mut times = [vec![], vec![]];
+        for round in 0..10 {
+            for step in 0..2 {
+                let mode = (round + step) % 2;
+                let start = std::time::Instant::now();
+                let prefix = if mode == 1 && probe(&draft) == 2 {
+                    Some(two())
+                } else {
+                    None
+                };
+                let mut ids = [0; 6];
+                let n = if let Some(pair) = prefix.filter(|p| p[..] != draft[..2]) {
+                    ids[..2].copy_from_slice(&pair);
+                    2
+                } else {
+                    ids = six();
+                    6
+                };
+                if round >= 1 {
+                    times[mode].push(start.elapsed().as_micros());
+                }
+                assert_eq!(n, if mode == 1 && miss < 2 { 2 } else { 6 });
+                assert_eq!(ids[..n], gold[..n]);
+            }
+        }
+        let [a, b] = times.map(|mut v| {
+            v.sort_unstable();
+            v[4]
+        });
+        println!(
+            "probe6 layout={layout} miss={miss} full_us={a} probe_us={b} speedup={:.3}",
+            a as f64 / b as f64
+        );
+    }
+}
+
 #[test]
 #[ignore = "synthetic 248320-row verification"]
 fn profile_direct_verification() {
@@ -1804,6 +1878,13 @@ fn profile_direct_verification() {
                 assert!(gold.iter().all(|&id|(base as u64..base as u64+3072).contains(&id)));
                 #[cfg(all(target_arch="x86_64",target_feature="avx512vnni",target_feature="avx512vl",target_feature="f16c",target_feature="fma"))]
                 if !stream {vnni::profile_probe_panels(&w,x,&gold,base,compact);}
+                if std::env::var_os("QROX_PROFILE_PROBE6").is_some() {
+                    measure_probe_six("raw",base,&gold,
+                        |draft|probe_width::<6>(&w,&x[..384],false,draft,compact).unwrap(),
+                        ||greedy::<2>(&w,&x[..128]).unwrap(),
+                        ||greedy::<6>(&w,&x[..384]).unwrap());
+                    return;
+                }
                 for miss in [0,13,35] {
                     let mut draft=gold[..35].to_vec();
                     if miss<35 {
@@ -1955,6 +2036,36 @@ pub fn verify36(w: &[Block], x: &[Block], stream: bool) -> std::io::Result<[u64;
     verify_grouped::<36>(w, x, stream)
 }
 
+#[test]
+fn probe_six_boundaries() {
+    let zero = Block {
+        scale: [0, 60],
+        values: [0; 32],
+    };
+    let w = vec![zero; 3104 * 64];
+    let x = vec![zero; 6 * 64];
+    for compact in [false, true] {
+        for miss in 0..=5 {
+            let mut draft = [0; 5];
+            if miss < 5 {
+                draft[miss] = 1;
+            }
+            assert_eq!(
+                probe_width::<6>(&w, &x, false, &draft, compact).unwrap(),
+                if miss < 2 { 2 } else { 6 }
+            );
+        }
+        assert_eq!(
+            probe_width::<6>(&w, &x, false, &[0; 4], compact).unwrap(),
+            6
+        );
+        assert_eq!(
+            probe_width::<6>(&w, &x, false, &[u64::MAX; 5], compact).unwrap(),
+            6
+        );
+    }
+}
+
 fn probe_end(miss: usize) -> usize {
     if miss < 2 {
         2
@@ -1973,14 +2084,14 @@ pub fn probe_width<const N: usize>(
     compact: bool,
 ) -> std::io::Result<usize> {
     const ROWS: usize = 3072;
-    if !matches!(N, 12 | 18 | 24 | 30 | 36 | 72)
+    if !matches!(N, 6 | 12 | 18 | 24 | 30 | 36 | 72)
         || w.len() <= ROWS * 64
         || x.len() != N * 64
         || draft.len() != N - 1
     {
         return Ok(N);
     }
-    let limit = (N - 6).min(36);
+    let limit = if N == 6 { 2 } else { (N - 6).min(36) };
     if compact {
         // Preserve vocabulary tie order. Grouped kernels can read partial tiles.
         const COMMON: usize = 128;

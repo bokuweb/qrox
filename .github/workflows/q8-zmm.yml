@@ -2,6 +2,10 @@ name: Rust six-column Q8 VNNI
 on:
   workflow_dispatch:
     inputs:
+      probe6:
+        type: boolean
+        default: false
+        description: Compare early two-column verification with ordinary six-column scoring
       probe:
         type: boolean
         default: false
@@ -39,10 +43,14 @@ jobs:
           persist-credentials: false
       - run: |
           lscpu | grep '^Model name'
-          if [ "${{ inputs.probe }}" = "true" ]; then
+          if [[ "${{ inputs.probe }}" == true || "${{ inputs.probe6 }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native" QROX_PROFILE_PROBE=1 QROX_PROFILE_COMPACT=1
             cargo test --release --locked --bin qrox -- probe_ commit72 tiled_greedy panel_head_matches_raw
             if ! grep -qw avx512_vnni /proc/cpuinfo; then echo 'VNNI unavailable'; exit 0; fi
+            if [[ "${{ inputs.probe6 }}" == true ]]; then
+              QROX_PROFILE_PROBE6=1 cargo test --release --locked --bin qrox profile_direct_verification -- --ignored --nocapture
+              exit 0
+            fi
             cargo test --release --locked --bin qrox profile_direct_verification -- --ignored --nocapture
             QROX_PROFILE_STREAM=1 cargo test --release --locked --bin qrox profile_direct_verification -- --ignored --nocapture
             exit 0

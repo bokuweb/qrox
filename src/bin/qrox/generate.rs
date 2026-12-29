@@ -3263,8 +3263,8 @@ fn commit_probe(
 
 #[test]
 fn probe_cannot_commit_an_unverified_suffix() {
-    for width in [12usize, 18, 24, 30, 36, 72] {
-        for budget in [width - 2, width - 1, width] {
+    for width in [6usize, 12, 18, 24, 30, 36, 72] {
+        for budget in 2..=width {
             for miss in 0..width {
                 let draft: Vec<_> = (0..width as u64 + 1).collect();
                 let mut ids: Vec<_> = (2..width as u64 + 2).collect();
@@ -4245,6 +4245,25 @@ impl Model {
         crate::parallel::verify_grouped::<N>(&self.out.blocks, x, stream)
     }
 
+    fn tiled_greedy<const N: usize>(&self, packed: &[qrox::q8::Block]) -> io::Result<[u64; N]> {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if let Some((panels, multi)) = &self.head16 {
+            if N == 1 {
+                return Ok([crate::parallel::vnni::head16(panels, packed)?; N]);
+            }
+            if *multi {
+                return crate::parallel::vnni::panel_head::<N>(panels, packed);
+            }
+        }
+        crate::parallel::greedy(&self.out.blocks, packed)
+    }
+
     fn greedy<const N: usize>(&self, x: &[Residual; N], tiled: bool) -> io::Result<[u64; N]> {
         let mixed = self.head.mix(x);
         if tiled {
@@ -4252,22 +4271,7 @@ impl Model {
                 .iter()
                 .flat_map(|b| b.input.as_chunks::<32>().0.iter().map(crate::shared::quant))
                 .collect::<Vec<_>>();
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512vnni",
-                target_feature = "avx512vl",
-                target_feature = "f16c",
-                target_feature = "fma"
-            ))]
-            if let Some((panels, multi)) = &self.head16 {
-                if N == 1 {
-                    return Ok([crate::parallel::vnni::head16(panels, &packed)?; N]);
-                }
-                if *multi {
-                    return crate::parallel::vnni::panel_head::<N>(panels, &packed);
-                }
-            }
-            return crate::parallel::greedy(&self.out.blocks, &packed);
+            return self.tiled_greedy(&packed);
         }
         let flat = mixed.iter().flat_map(|b| b.input).collect::<Vec<_>>();
         let logits = multiply::<N>(&self.out, &flat);
@@ -4443,6 +4447,11 @@ impl Model {
         }
         let mut long_attempts = 0;
         let mut wide72 = 0;
+        let mut short_calls = 0usize;
+        let mut short_saved = 0usize;
+        let mut short_fallback = 0usize;
+        let mut short_probe_time = Duration::ZERO;
+        let mut short_head_time = Duration::ZERO;
         let mut probe_time = Duration::ZERO;
         let mut extended_head_time = Duration::ZERO;
         let mut extended_calls = 0usize;
@@ -5260,6 +5269,49 @@ impl Model {
                                 let mut ids = [0; 6];
                                 ids[..2].copy_from_slice(&self.verify_two(&packed)?);
                                 ids
+                            } else if let (1, true, Some(compact)) =
+                                (N, execution.tiled_head, execution.verify_probe)
+                            {
+                                // Reuse the exact six-column mixing and quantization on fallback.
+                                let start = trace.then(Instant::now);
+                                let mixed = self.head.mix(&inputs);
+                                let packed: Vec<_> = mixed
+                                    .iter()
+                                    .flat_map(|b| {
+                                        b.input.as_chunks::<32>().0.iter().map(crate::shared::quant)
+                                    })
+                                    .collect();
+                                let row = &mut seq[i];
+                                let probe_start = trace.then(Instant::now);
+                                let stop = self.probe_width::<6>(
+                                    &packed,
+                                    false,
+                                    &row[row.len() - 5..],
+                                    compact,
+                                )?;
+                                short_calls += 1;
+                                if let Some(t) = probe_start {
+                                    short_probe_time += t.elapsed();
+                                }
+                                if stop == 2 {
+                                    if let Some((n, matched)) =
+                                        self.confirm_probe(row, 6, budget, &packed[..128], false)?
+                                    {
+                                        keep[i] = n;
+                                        accepted += matched;
+                                        short_saved += 4;
+                                        if let Some(t) = start {
+                                            short_head_time += t.elapsed();
+                                        }
+                                        continue;
+                                    }
+                                    short_fallback += 1;
+                                }
+                                let tokens = self.tiled_greedy::<6>(&packed)?;
+                                if let Some(t) = start {
+                                    short_head_time += t.elapsed();
+                                }
+                                tokens
                             } else {
                                 self.greedy::<6>(&inputs, execution.tiled_head)?
                             }
@@ -5495,6 +5547,9 @@ impl Model {
                 "ple_hits={} ple_misses={} ple_passes={}",
                 cache.hits, cache.misses, cache.passes
             );
+        }
+        if trace && short_calls > 0 {
+            println!("probe6_calls={short_calls} probe6_saved_positions={short_saved} probe6_fallback={short_fallback} probe6_ms={:.3} probe6_head_ms={:.3}",ms(short_probe_time),ms(short_head_time));
         }
         if trace && extended_calls > 0 {
             println!("extended_calls={extended_calls} extended_positions={extended_positions} extended_head_ms={:.3} probe_ms={:.3}", ms(extended_head_time), ms(probe_time));
