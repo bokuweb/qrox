@@ -621,7 +621,7 @@ pub fn matvec_lanes16<const K: usize, const R: usize>(
     x: &[[Input; K]],
     y: &mut [[f32; R]],
 ) -> bool {
-    matvec_panels::<K, R, 1>(w, x, y)
+    matvec_panels::<K, R, 1, 1>(w, x, y)
 }
 
 /// Decode each IQ4_XS group once for two full panels.
@@ -630,10 +630,10 @@ pub fn matvec_lanes32<const K: usize, const R: usize>(
     x: &[[Input; K]],
     y: &mut [[f32; R]],
 ) -> bool {
-    matvec_panels::<K, R, 2>(w, x, y)
+    matvec_panels::<K, R, 2, 32>(w, x, y)
 }
 
-fn matvec_panels<const K: usize, const R: usize, const P: usize>(
+fn matvec_panels<const K: usize, const R: usize, const P: usize, const TILE: usize>(
     w: &[u8],
     x: &[[Input; K]],
     y: &mut [[f32; R]],
@@ -688,50 +688,61 @@ fn matvec_panels<const K: usize, const R: usize, const P: usize>(
                     Panel { q, bias, d }
                 })
             });
-            for (r, row) in w.chunks_exact(K * 136).enumerate() {
-                let mut acc = [_mm512_setzero_ps(); P];
-                for (b, ps) in row.as_chunks::<136>().0.iter().zip(&panels) {
-                    let mut sum = [zero; P];
-                    for g in 0..8 {
-                        let indices = _mm_loadu_si128(b.as_ptr().add(8 + 16 * g).cast());
-                        let decode = |v| -> [i32; 4] {
-                            core::mem::transmute(_mm_shuffle_epi8(
-                                lut,
-                                _mm_and_si128(v, _mm_set1_epi8(15)),
-                            ))
-                        };
-                        let lo = decode(indices);
-                        let hi = decode(_mm_srli_epi16::<4>(indices));
-                        let mut a = ps.each_ref().map(|p| p.bias[g]);
-                        let mut c = [zero; P];
-                        for t in 0..4 {
-                            let l = _mm512_set1_epi32(lo[t]);
-                            let h = _mm512_set1_epi32(hi[t]);
+            // Keep one block of both input panels hot across adjacent rows.
+            // Each output still accumulates blocks in their original order.
+            for (tile, rows) in w.chunks(TILE * K * 136).enumerate() {
+                let mut sums = [[_mm512_setzero_ps(); P]; TILE];
+                for (k, ps) in panels.iter().enumerate() {
+                    for (row, acc) in rows.chunks_exact(K * 136).zip(&mut sums) {
+                        let b = &row.as_chunks::<136>().0[k];
+                        let mut sum = [zero; P];
+                        for g in 0..8 {
+                            let indices = _mm_loadu_si128(b.as_ptr().add(8 + 16 * g).cast());
+                            let decode = |v| -> [i32; 4] {
+                                core::mem::transmute(_mm_shuffle_epi8(
+                                    lut,
+                                    _mm_and_si128(v, _mm_set1_epi8(15)),
+                                ))
+                            };
+                            let lo = decode(indices);
+                            let hi = decode(_mm_srli_epi16::<4>(indices));
+                            let mut a = ps.each_ref().map(|p| p.bias[g]);
+                            let mut c = [zero; P];
+                            for t in 0..4 {
+                                let l = _mm512_set1_epi32(lo[t]);
+                                let h = _mm512_set1_epi32(hi[t]);
+                                for i in 0..P {
+                                    a[i] = _mm512_dpbusd_epi32(a[i], l, ps[i].q[g * 8 + t]);
+                                    c[i] = _mm512_dpbusd_epi32(c[i], h, ps[i].q[g * 8 + 4 + t]);
+                                }
+                            }
+                            let scale = _mm512_set1_epi32(scale(b, g));
                             for i in 0..P {
-                                a[i] = _mm512_dpbusd_epi32(a[i], l, ps[i].q[g * 8 + t]);
-                                c[i] = _mm512_dpbusd_epi32(c[i], h, ps[i].q[g * 8 + 4 + t]);
+                                sum[i] = _mm512_add_epi32(
+                                    sum[i],
+                                    _mm512_mullo_epi32(_mm512_add_epi32(a[i], c[i]), scale),
+                                );
                             }
                         }
-                        let scale = _mm512_set1_epi32(scale(b, g));
+                        let d = _mm512_set1_ps(crate::q45::half([b[0], b[1]]));
                         for i in 0..P {
-                            sum[i] = _mm512_add_epi32(
-                                sum[i],
-                                _mm512_mullo_epi32(_mm512_add_epi32(a[i], c[i]), scale),
+                            acc[i] = _mm512_add_ps(
+                                acc[i],
+                                _mm512_mul_ps(
+                                    _mm512_mul_ps(d, ps[i].d),
+                                    _mm512_cvtepi32_ps(sum[i]),
+                                ),
                             );
                         }
                     }
-                    let d = _mm512_set1_ps(crate::q45::half([b[0], b[1]]));
-                    for i in 0..P {
-                        acc[i] = _mm512_add_ps(
-                            acc[i],
-                            _mm512_mul_ps(_mm512_mul_ps(d, ps[i].d), _mm512_cvtepi32_ps(sum[i])),
-                        );
-                    }
                 }
-                for (chunk, v) in y.chunks_mut(16).zip(acc) {
-                    let values: [f32; 16] = core::mem::transmute(v);
-                    for (dst, v) in chunk.iter_mut().zip(values) {
-                        dst[r] = v;
+                for (i, acc) in sums.into_iter().take(rows.len() / (K * 136)).enumerate() {
+                    let r = tile * TILE + i;
+                    for (chunk, v) in y.chunks_mut(16).zip(acc) {
+                        let values: [f32; 16] = core::mem::transmute(v);
+                        for (dst, v) in chunk.iter_mut().zip(values) {
+                            dst[r] = v;
+                        }
                     }
                 }
             }
