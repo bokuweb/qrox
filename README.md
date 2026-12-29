@@ -86,7 +86,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 同じ経路で [転置と畳み込みの統合](profiles/m1-qwen4/rust-gdn-temporal.md#6位置の転置と畳み込みをまとめる) を試すには `QROX_GDN_WINDOW6=1` を追加する。
 [6位置のレジスタ保持と先読み](profiles/rust-gdn-keep6.md) は AVX-512F 有効ビルドで `QROX_GDN_PREFETCH6=1` を指定すると試せる。
 [GDN 入出力を4行ずつ処理する実験](profiles/rust-gdn-bias6.md) は AVX-512 VNNI ビルドで `QROX_GDN_ZMM4=1` を指定する。
-[6 入力の GDN 射影で重みを共有する実験](profiles/rust-gdn-panel6.md) は `QROX_GDN_PANEL6=1` で入力側に 765 MiB のパネルを用意する。最終ラウンドではパネル化した射影の元の行列を層ごとに解放する。EPYC と Xeon で性能差があるため既定は無効。
+[6 入力の GDN 射影で重みを共有する実験](profiles/rust-gdn-panel6.md) は `QROX_GDN_PANEL6=1` で入力側に 765 MiB のパネルを用意する。追加で `QROX_GDN_ALIGN6=1` を指定すると 6 列の入力と符号補正値を 64 バイト境界に揃える。最終ラウンドではパネル化した射影の元の行列を層ごとに解放する。EPYC と Xeon で性能差があるため既定は無効。
 [単独生成の32ヘッド並列処理](profiles/rust-gdn-pipeline32.md) は `QROX_GDN_PIPELINE32=1` で試せる。AVX-512 VNNI では `QROX_GDN16=1` と併用できる。
 
 [Blood の Q8_0 量子化と長文の出力比較](profiles/m1-qwen4/blood-quant.md) では llama.cpp の重み再配置の影響を層ごとに測定した。
