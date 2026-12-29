@@ -328,10 +328,13 @@ fn nano_suffix_replay() -> Result<()> {
         ("qrox", true, "1"),
         ("qrox", true, "anchor"),
         ("qrox", true, "hybrid"),
+        ("qrox", true, "align"),
     ] {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut cmd = Command::new(&launcher);
-        cmd.args(["build/nano-fixture.gguf", "--nano-server", "1"])
+        let slots = if mode == "align" { "2" } else { "1" };
+        cmd.args(["build/nano-fixture.gguf", "--nano-server", slots])
+            .env("QROX_NANO_ALIGN", if mode == "align" { "1" } else { "0" })
             .env(
                 "QROX_LLAMA_SERVER",
                 format!("build/{variant}/bin/llama-server"),
@@ -382,6 +385,25 @@ fn nano_suffix_replay() -> Result<()> {
                 assert_eq!(stats, (7, accepted));
             } else {
                 assert!(stats.0 > 0);
+            }
+        }
+        if mode == "align" {
+            let repeated = [&[1][..], &seq[..], &seq[..3]].concat();
+            let fresh = [&[1][..], &[200; 12], &seq[..3]].concat();
+            for (second, expected) in [(&fresh, 0), (&repeated, 7)] {
+                let body = json!({
+                    "prompt": [&repeated, second], "temperature": 0,
+                    "n_predict": 12, "cache_prompt": false, "return_tokens": true
+                });
+                let batch = post_json(port, "completion", body)?;
+                let replies = batch.as_array().unwrap();
+                assert_eq!(replies.len(), 2);
+                for reply in replies {
+                    assert_eq!(reply["tokens"], json!(&seq[3..]));
+                    for key in ["draft_n", "draft_n_accepted"] {
+                        assert_eq!(reply["timings"][key].as_u64().unwrap_or_default(), expected);
+                    }
+                }
             }
         }
         if mode == "anchor" {

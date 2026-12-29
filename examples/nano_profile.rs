@@ -19,6 +19,17 @@ struct Graph {
     read: Option<u64>,
 }
 fn parse(reader: impl BufRead) -> io::Result<BTreeMap<String, Vec<Graph>>> {
+    parse_phase(reader, None)
+}
+
+// Queue records precede the timing summary. In a synchronized batch, skip
+// complete prefill graphs only. A partial graph cannot be charged to decode.
+fn parse_phase(
+    reader: impl BufRead,
+    mut prompt: Option<u64>,
+) -> io::Result<BTreeMap<String, Vec<Graph>>> {
+    let mut width = None;
+    let mut layers = 0;
     let mut groups = BTreeMap::<String, Vec<Graph>>::new();
     let mut current = None;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "malformed or interrupted graph");
@@ -26,6 +37,17 @@ fn parse(reader: impl BufRead) -> io::Result<BTreeMap<String, Vec<Graph>>> {
         let line = line?;
         let mut fields = line.split_ascii_whitespace();
         let kind = fields.next();
+        if prompt.is_some() && kind == Some("QROX_NANO_QUEUE") && fields.next() == Some("4096") {
+            let n = fields
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(invalid)?;
+            if n == 0 || width.replace(n).is_some_and(|prev| prev != n) || layers == 28 {
+                return Err(invalid());
+            }
+            layers += 1;
+            continue;
+        }
         if kind == Some("QROX_GRAPH_BEGIN") {
             if current.replace(Graph::default()).is_some() {
                 return Err(invalid());
@@ -35,7 +57,19 @@ fn parse(reader: impl BufRead) -> io::Result<BTreeMap<String, Vec<Graph>>> {
         let Some(g) = current.as_mut() else { continue };
         match kind {
             Some("QROX_GRAPH_END") => {
-                let graph = current.take().unwrap();
+                let mut graph = current.take().unwrap();
+                if let Some(left) = prompt.as_mut() {
+                    let n = width.take().ok_or_else(invalid)?;
+                    if layers != 28 || graph.projections != layers || graph.us == 0 {
+                        return Err(invalid());
+                    }
+                    layers = 0;
+                    if *left > 0 {
+                        *left = left.checked_sub(n).ok_or_else(invalid)?;
+                        continue;
+                    }
+                    graph.width = n.to_string();
+                }
                 if !graph.width.is_empty() && graph.us > 0 {
                     let key = format!("{} {}", graph.projections, graph.width);
                     groups.entry(key).or_default().push(graph);
@@ -99,7 +133,7 @@ fn parse(reader: impl BufRead) -> io::Result<BTreeMap<String, Vec<Graph>>> {
             _ => {}
         }
     }
-    if current.is_some() || groups.is_empty() {
+    if current.is_some() || groups.is_empty() || width.is_some() {
         return Err(invalid());
     }
     Ok(groups)
@@ -434,7 +468,21 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     println!("up_calls width graphs mean_ms up_pct down_pct dense_pct head_pct read_MiB_per_graph expert_only_ceiling cpu_cores");
-    for (width, rows) in parse(io::stdin().lock())? {
+    let groups = if std::env::args().nth(1).as_deref() == Some("--decode") {
+        let prompt = std::env::args()
+            .nth(2)
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected --decode PROMPT_COLUMNS",
+                )
+            })?;
+        parse_phase(io::stdin().lock(), Some(prompt))?
+    } else {
+        parse(io::stdin().lock())?
+    };
+    for (width, rows) in groups {
         let sum = |f: fn(&Graph) -> u64| rows.iter().map(f).sum::<u64>() as f64;
         let n = rows.len();
         let total = sum(|g| g.us);
@@ -488,4 +536,23 @@ fn separate_draft_and_target_and_normalize_linux_io() {
     ] {
         assert!(parse(graph(28, bad).as_bytes()).is_err());
     }
+}
+
+#[test]
+fn decode_skips_only_whole_prefill_graphs() {
+    let graph = |n, layers| {
+        format!(
+            "{}QROX_GRAPH_BEGIN\nQROX_OP EXPERT_GATE_UP_mxfp4 28 123\nQROX_GRAPH_END\n",
+            format!("QROX_NANO_QUEUE 4096 {n} 80\n").repeat(layers)
+        )
+    };
+    let trace = graph(12, 28) + &graph(4, 28) + &graph(8, 28);
+    let groups = parse_phase(trace.as_bytes(), Some(16)).unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups["28 8"].len(), 1);
+    for bad in [15, 24, 25] {
+        assert!(parse_phase(trace.as_bytes(), Some(bad)).is_err());
+    }
+    assert!(parse_phase(graph(8, 27).as_bytes(), Some(0)).is_err());
+    assert!(parse_phase((trace + "QROX_NANO_QUEUE 4096 8 1\n").as_bytes(), Some(0)).is_err());
 }
