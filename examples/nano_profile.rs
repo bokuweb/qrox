@@ -225,7 +225,71 @@ fn tile8_coverage() {
     }
 }
 
+fn zeros(reader: impl BufRead) -> io::Result<BTreeMap<u64, [u128; 4]>> {
+    let mut counts = BTreeMap::new();
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid zero counts");
+    for line in reader.lines() {
+        let line = line?;
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("QROX_NANO_ZEROS") {
+            continue;
+        }
+        let mut next = || {
+            fields
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or_else(invalid)
+        };
+        let width = next()?;
+        let values = [next()?, next()?, next()?, next()?].map(u128::from);
+        let [rows, scalar, halves, blocks] = values;
+        if width == 0
+            || rows == 0
+            || scalar > rows * 4096
+            || halves * 16 > scalar
+            || blocks * 2 > halves
+            || fields.next().is_some()
+        {
+            return Err(invalid());
+        }
+        let entry = counts.entry(width).or_insert([0; 4]);
+        for (sum, v) in entry.iter_mut().zip(values) {
+            *sum += v;
+        }
+    }
+    Ok(counts)
+}
+
+#[test]
+fn zero_coverage() {
+    let log =
+        b"QROX_NANO_ZEROS 1 1 4096 256 128\nQROX_NANO_QUEUE 768 1 10\nQROX_NANO_ZEROS 1 2 3 0 0\n";
+    assert_eq!(zeros(&log[..]).unwrap()[&1], [3, 4099, 256, 128]);
+    for bad in [
+        "0 1 2 0 0",
+        "1 1 4097 0 0",
+        "1 1 1 1 0",
+        "1 1 128 1 1",
+        "1 1 5",
+    ] {
+        assert!(zeros(format!("QROX_NANO_ZEROS {bad}").as_bytes()).is_err());
+    }
+}
+
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--zeros") {
+        println!("width rows zero_pct zero16_pct zero32_pct");
+        for (width, [rows, scalar, halves, blocks]) in zeros(io::stdin().lock())? {
+            let pct = |v: u128| 100.0 * v as f64 / (4096 * rows) as f64;
+            println!(
+                "{width} {rows} {:.3} {:.3} {:.3}",
+                pct(scalar),
+                pct(16 * halves),
+                pct(32 * blocks)
+            );
+        }
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("--tile8") {
         println!("width eligible_routes total_routes eligible_pct");
         for (width, (eligible, total)) in tile8(io::stdin().lock())? {

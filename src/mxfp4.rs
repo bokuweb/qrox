@@ -561,3 +561,38 @@ fn nano_task_coverage() {
         }
     }
 }
+
+/// Count exact zeros at scalar, half-block and whole-block granularity.
+///
+/// # Safety
+/// x points to 128 initialized Q8_0 blocks. counts points to three
+/// initialized, exclusive u64 counters disjoint from x.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_zeros(x: *const Block, counts: *mut u64) {
+    let mut totals = [0u64; 3];
+    for block in core::slice::from_raw_parts(x, 128) {
+        let a = &block.values;
+        totals[0] += a.iter().filter(|&&v| v == 0).count() as u64;
+        totals[1] += (a[..16] == [0; 16]) as u64 + (a[16..] == [0; 16]) as u64;
+        totals[2] += (*a == [0; 32]) as u64;
+    }
+    for (i, v) in totals.iter().enumerate() {
+        *counts.add(i) += v;
+    }
+}
+
+#[test]
+fn zero_counts_respect_block_boundaries() {
+    let mut x = [Block {
+        scale: [0, 60],
+        values: [0; 32],
+    }; 128];
+    x[0].values[15] = 1;
+    x[0].values[16] = -1;
+    x[127].values[31] = -128;
+    let mut counts = [0; 3];
+    for n in 1..=2 {
+        unsafe { qrox_nano_zeros(x.as_ptr(), counts.as_mut_ptr()) };
+        assert_eq!(counts, [4093 * n, 253 * n, 126 * n]);
+    }
+}
