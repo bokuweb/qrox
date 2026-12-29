@@ -1,4 +1,6 @@
 //! Direct GGUF MXFP4 x Q8_0. Low nibbles precede high nibbles.
+#[cfg(test)]
+mod packed;
 use crate::q8::{half, Activation, Block};
 const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
@@ -812,20 +814,32 @@ fn profile_experts() {
             scale: 0x2600u16.to_le_bytes(),
             values: core::array::from_fn(|i| (i * 31 + k * 83) as i8),
         });
-        let mut outputs = [vec![f32::NAN; n], vec![f32::NAN; n], vec![f32::NAN; n]];
-        let mut times = [Vec::new(), Vec::new(), Vec::new()];
-        for r in 0..21 {
-            for i in [r % 3, (r + 1) % 3, (r + 2) % 3] {
+        let mut data = vec![0u8; w.len()];
+        let start = Instant::now();
+        for (src, dst) in w.chunks_exact(K * 272).zip(data.chunks_exact_mut(K * 272)) {
+            assert!(packed::pack16(src, dst));
+        }
+        let pack_ms = start.elapsed().as_secs_f64() * 1000.;
+        let mut outputs = core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; n]);
+        let mut times = core::array::from_fn::<_, 4, _>(|_| Vec::new());
+        for r in 0..24 {
+            for i in [r % 4, (r + 1) % 4, (r + 2) % 4, (r + 3) % 4] {
                 let start = Instant::now();
-                if i == 0 {
-                    run::<K, 0>(&w, &x, &mut outputs[i]);
-                } else if i == 1 {
-                    run::<K, 1>(&w, &x, &mut outputs[i]);
-                } else {
-                    run::<K, 2>(&w, &x, &mut outputs[i]);
+                match i {
+                    0 => run::<K, 0>(&w, &x, &mut outputs[i]),
+                    1 => run::<K, 1>(&w, &x, &mut outputs[i]),
+                    2 => run::<K, 2>(&w, &x, &mut outputs[i]),
+                    _ => {
+                        for (src, dst) in data
+                            .chunks_exact(K * 272)
+                            .zip(outputs[i].chunks_exact_mut(16))
+                        {
+                            packed::dot16(src, &x, dst);
+                        }
+                    }
                 }
                 black_box(&outputs[i]);
-                if r >= 3 {
+                if r >= 4 {
                     times[i].push(start.elapsed().as_nanos());
                 }
             }
@@ -835,13 +849,17 @@ fn profile_experts() {
             .zip(&outputs[1])
             .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
         assert_eq!(outputs[1], outputs[2]);
-        let [old, bias, quad] = times.map(|mut t| {
+        assert!(outputs[1]
+            .iter()
+            .zip(&outputs[3])
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        let [old, bias, quad, packed] = times.map(|mut t| {
             t.sort_unstable();
-            (t[8] + t[9]) as f64 / (2 * n) as f64
+            (t[9] + t[10]) as f64 / (2 * n) as f64
         });
         println!(
-            "MXFP4 K={K} experts={experts} ns/row old={old:.1} bias={bias:.1} quad={quad:.1} speedup_vs_bias={:.3}",
-            bias / quad
+            "MXFP4 K={K} experts={experts} ns/row old={old:.1} bias={bias:.1} quad={quad:.1} packed={packed:.1} pack_ms={pack_ms:.2} speedup_vs_bias={:.3}",
+            bias / packed
         );
     }
     for experts in [1, 32] {
