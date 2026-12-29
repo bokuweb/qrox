@@ -1,6 +1,7 @@
 #pragma once
 #if defined(__APPLE__)
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #elif defined(__linux__)
@@ -8,18 +9,25 @@
 #endif
 
 struct qrox_io {
-    uint64_t faults, reads;
+    uint64_t faults, reads, cpu_us;
     bool valid;
 };
 static struct qrox_io qrox_io_snapshot(void) {
 #if defined(__APPLE__)
     struct rusage_info_v2 r;
-    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *)&r)==0)
-        return (struct qrox_io){r.ri_pageins, r.ri_diskio_bytesread, true};
+    mach_timebase_info_data_t tb;
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *)&r)==0 &&
+            mach_timebase_info(&tb)==KERN_SUCCESS && tb.denom) {
+        const uint64_t ticks=r.ri_user_time+r.ri_system_time;
+        const uint64_t us=(uint64_t)((double)ticks*tb.numer/tb.denom/1000.0);
+        return (struct qrox_io){r.ri_pageins, r.ri_diskio_bytesread, us, true};
+    }
 #elif defined(__linux__)
     struct rusage r;
     if (getrusage(RUSAGE_SELF, &r)==0)
-        return (struct qrox_io){(uint64_t)r.ru_majflt, (uint64_t)r.ru_inblock, true};
+        return (struct qrox_io){(uint64_t)r.ru_majflt, (uint64_t)r.ru_inblock,
+            (uint64_t)(r.ru_utime.tv_sec+r.ru_stime.tv_sec)*1000000 +
+            r.ru_utime.tv_usec+r.ru_stime.tv_usec, true};
 #endif
     return (struct qrox_io){0};
 }
@@ -84,6 +92,8 @@ static void qrox_report(const struct qrox_stats *stats) {
         fprintf(stderr,"QROX_BANKS %d %d %d %d %d %d\n",g[0],g[1],g[2],d[0],d[1],d[2]);
     }
     if(stats->advised) fprintf(stderr,"QROX_READAHEAD %d %d\n",stats->advised,stats->failed);
+    if(after.valid && after.cpu_us>=before.cpu_us)
+        fprintf(stderr,"QROX_CPU_US %llu\n",(unsigned long long)(after.cpu_us-before.cpu_us));
     if(after.valid && after.faults>=before.faults && after.reads>=before.reads) {
 #if defined(__APPLE__)
         const char *units="pageins bytes";
@@ -191,6 +201,58 @@ static void qrox_read_down(const struct ggml_cgraph *g, int index, struct qrox_s
             }
         }
         return;
+    }
+#else
+    (void)g; (void)index; (void)stats;
+#endif
+}
+
+// Match the next projection by routing tensor. Workers use the already
+// deduplicated up queue, so no separate pass over token IDs is needed.
+static const struct ggml_tensor * qrox_prefill_down(const struct ggml_cgraph *g, int index) {
+    const struct ggml_tensor *cur=g->nodes[index], *up=cur->src[0], *ids=cur->src[2];
+    if (up->type!=GGML_TYPE_MXFP4 || up->ne[0]!=768 || up->ne[1]!=4096 ||
+        up->ne[2]<10 || up->ne[2]>512 || ids->type!=GGML_TYPE_I32 ||
+        ids->ne[0]!=10 || ids->ne[1]<=8 || !ggml_is_matrix(ids)) return NULL;
+    for (int i=index+1;i<g->n_nodes;i++) {
+        const struct ggml_tensor *n=g->nodes[i];
+        if (n->op!=GGML_OP_MUL_MAT_ID) continue;
+        const struct ggml_tensor *w=n->src[0];
+        if (n->src[2]!=ids || w->type!=GGML_TYPE_MXFP4 || w->ne[0]!=4096 ||
+            w->ne[1]!=768 || w->ne[2]!=up->ne[2] || w->ne[3]!=1 ||
+            !w->data || !w->buffer || !ggml_is_contiguous(w) ||
+            strcmp(ggml_backend_buffer_name(w->buffer),"CPU_Mapped")!=0) return NULL;
+        return w;
+    }
+    return NULL;
+}
+
+// Overlap mapped Q8 reads with the current Nano expert pair. Stop at the
+// next routed layer. Only immutable model tensors are eligible.
+static void qrox_hint_dense(const struct ggml_cgraph *g, int index, struct qrox_stats *stats) {
+#if defined(__APPLE__) || defined(__linux__)
+    const struct ggml_tensor *up=g->nodes[index]->src[0];
+    if (up->type!=GGML_TYPE_MXFP4 || up->ne[0]!=768 || up->ne[1]!=4096 ||
+        up->ne[2]<10 || up->ne[2]>512 || g->nodes[index]->src[2]->ne[0]!=10 ||
+        g->nodes[index]->src[2]->ne[1]<=1) return;
+    const long page=sysconf(_SC_PAGESIZE);
+    if (page<=0) return;
+    for (int i=index+1;i<g->n_nodes;i++) {
+        const struct ggml_tensor *n=g->nodes[i];
+        if (n->op==GGML_OP_MUL_MAT_ID && n->src[0]->ne[0]!=4096) break;
+        if (n->op!=GGML_OP_MUL_MAT) continue;
+        const struct ggml_tensor *w=n->src[0];
+        if (w->type!=GGML_TYPE_Q8_0 || !w->data || !w->buffer ||
+            !ggml_is_matrix(w) || !ggml_is_contiguous(w) ||
+            strcmp(ggml_backend_buffer_name(w->buffer),"CPU_Mapped")!=0) continue;
+        const uintptr_t p=(uintptr_t)w->data;
+        const uintptr_t first=(p+page-1)/page*page, end=(p+ggml_nbytes(w))/page*page;
+        if (first>=end) continue;
+        int rc=madvise((void *)first,end-first,MADV_WILLNEED);
+        if (stats) {
+            stats->advised++;
+            stats->failed+=rc!=0;
+        }
     }
 #else
     (void)g; (void)index; (void)stats;
