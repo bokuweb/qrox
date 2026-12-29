@@ -2,6 +2,10 @@ name: Rust GDN and router AVX-512
 on:
   workflow_dispatch:
     inputs:
+      lazy12:
+        description: Compare six-lane twelve-position GDN recovery
+        type: boolean
+        default: false
       router:
         description: Compare BF16 router tiles and check all logits
         type: boolean
@@ -36,13 +40,23 @@ jobs:
             echo "AVX-512 unavailable, only portable checkpoint tests supported"
           fi
       - uses: actions/checkout@v4
-        if: inputs.checkpoint || steps.cpu.outputs.supported == 'true'
+        if: inputs.lazy12 || inputs.checkpoint || steps.cpu.outputs.supported == 'true'
         with:
           persist-credentials: false
-      - if: inputs.checkpoint || steps.cpu.outputs.supported == 'true'
+      - if: inputs.lazy12 || inputs.checkpoint || steps.cpu.outputs.supported == 'true'
         env:
           RUSTFLAGS: -C target-cpu=native
         run: |
+          if [[ "${{ inputs.lazy12 }}" == true ]]; then
+            cargo test --release --locked --bin qrox short_batched_recovery_matches_serial
+            export QROX_PROFILE_LAZY12=1
+            for rep in 1 2 3; do
+              for mode in full one mixed; do
+                QROX_PROFILE_LAZY=$mode cargo test --release --locked --bin qrox profile_direct_checkpoint -- --ignored --nocapture
+              done
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.router }}" == true ]]; then
             cargo test --release --locked --bin qrox router_rows_preserve
             QROX_PROFILE_ROUTER_PAIR=1 cargo test --release --locked --bin qrox profile_full_ffn -- --ignored --nocapture --test-threads=1

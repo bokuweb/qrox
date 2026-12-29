@@ -1046,7 +1046,7 @@ struct ProjectionStep {
 #[derive(Default, Clone)]
 pub struct Cache {
     #[cfg(feature = "runtime")]
-    pub(super) lazy_recovery: bool,
+    pub(super) lazy_width: usize,
     #[cfg(feature = "runtime")]
     lane: usize,
     #[cfg(feature = "runtime")]
@@ -1077,7 +1077,8 @@ pub struct Cache {
 impl Cache {
     fn record_column(&mut self, i: usize, bas: &[[f32; 6]; 64], qkvzs: &[[f32; 6]]) {
         let t = self.recorded;
-        if self.lazy_recovery {
+        if self.lazy_width != 0 {
+            debug_assert!(t < self.lazy_width);
             self.lane = i;
             self.recorded += 1;
             return;
@@ -1487,15 +1488,18 @@ impl Layer {
                 // Materialize only the prefix of the lane that needs replay.
                 let mut ba = [[0.; 6]; 64];
                 let mut qkv = vec![[0.; 6]; 8192];
-                for (t, step) in cache.steps[..keep].iter().enumerate() {
-                    for (dst, src) in ba.iter_mut().zip(&step.ba) {
-                        dst[t] = src[cache.lane];
+                for start in (0..keep).step_by(6) {
+                    let n = (keep - start).min(6);
+                    for (t, step) in cache.steps[start..start + n].iter().enumerate() {
+                        for (dst, src) in ba.iter_mut().zip(&step.ba) {
+                            dst[t] = src[cache.lane];
+                        }
+                        for (dst, src) in qkv.iter_mut().zip(&step.qkv) {
+                            dst[t] = src[cache.lane];
+                        }
                     }
-                    for (dst, src) in qkv.iter_mut().zip(&step.qkv) {
-                        dst[t] = src[cache.lane];
-                    }
+                    self.recover(cache, &ba, &qkv, n);
                 }
-                self.recover(cache, &ba, &qkv, keep);
             } else {
                 let tiles = std::mem::take(&mut cache.projected);
                 for (i, (bas, qkv)) in tiles.iter().take(keep.div_ceil(6)).enumerate() {
@@ -1774,11 +1778,10 @@ impl Layer {
         } else if !sequential
             && caches
                 .iter()
-                .any(|c| c.recording && c.lazy_recovery && c.recorded < 6)
+                .any(|c| c.recording && c.recorded < c.lazy_width)
         {
-            // Six independent lanes share a time step. A rejected six-token
-            // proposal can retain at most five positions. Full acceptance
-            // uses the current state directly, so never save the sixth.
+            // Share each step across lanes. Only a full acceptance keeps
+            // the final step, and it already has the correct live state.
             qkvzs.truncate(8192);
             let step = std::sync::Arc::new(ProjectionStep {
                 ba: bas,
@@ -1786,7 +1789,7 @@ impl Layer {
             });
             for c in caches
                 .iter_mut()
-                .filter(|c| c.recording && c.lazy_recovery && c.recorded < 6)
+                .filter(|c| c.recording && c.recorded < c.lazy_width)
             {
                 c.steps.push(step.clone());
             }
@@ -3003,7 +3006,7 @@ fn profile_direct_checkpoint() {
         tiles: usize,
         transpose: Option<bool>,
     ) {
-        assert!(tiles == 1 || N == 1);
+        assert!(tiles == 1 || N == 1 || (N == 6 && tiles == 2 && transpose.is_none()));
         let mut live: [Vec<[Cache; N]>; 2] = std::array::from_fn(|_| {
             vec![std::array::from_fn(|_| Cache {
                 temporal: tuned,
@@ -3027,7 +3030,11 @@ fn profile_direct_checkpoint() {
                 checkpoint(&mut live[m], &mut saved[m], direct);
                 for c in &mut live[m][0] {
                     c.recording = true;
-                    c.lazy_recovery = lazy.is_some() && m == 1;
+                    c.lazy_width = if lazy.is_some() && m == 1 {
+                        6 * tiles
+                    } else {
+                        0
+                    };
                     c.temporal = tuned || (transpose.is_some() && m == 1);
                     assert_eq!(c.previous.is_empty(), !direct);
                 }
@@ -3055,7 +3062,13 @@ fn profile_direct_checkpoint() {
                         if lazy.as_deref() == Some("full")
                             || (lazy.as_deref() == Some("one") && i != rep % 6)
                         {
-                            6
+                            6 * tiles
+                        } else if tiles == 2 && lazy.is_some() {
+                            if lazy.as_deref() == Some("one") {
+                                rep % 11 + 1
+                            } else {
+                                (rep + i) % 12 + 1
+                            }
                         } else if tiles == 1 {
                             (rep + i) % 6 + 1
                         } else {
@@ -3104,7 +3117,12 @@ fn profile_direct_checkpoint() {
         .unwrap();
     if let Ok(mode) = std::env::var("QROX_PROFILE_LAZY") {
         println!("lazy={mode}");
-        pool.install(|| run::<6>(&layer, file.is_some(), false, 1));
+        let tiles = if std::env::var_os("QROX_PROFILE_LAZY12").is_some() {
+            2
+        } else {
+            1
+        };
+        pool.install(|| run::<6>(&layer, file.is_some(), false, tiles));
         return;
     }
     pool.install(|| {
@@ -3450,20 +3468,35 @@ fn short_batched_recovery_matches_serial() {
     let bas = std::array::from_fn(|i| std::array::from_fn(|t| sample(t)[i]));
     let rows: Vec<_> = (0..36).flat_map(sample).collect();
     let qkv = rows.as_chunks::<6>().0;
-    for width in [2, 3, 4, 5, 6] {
+    let reverse = |mut r: [f32; 6]| {
+        r.reverse();
+        r
+    };
+    let tiles = [
+        (bas, qkv.to_vec()),
+        (bas.map(reverse), qkv.iter().copied().map(reverse).collect()),
+    ];
+    let advance = |c: &mut Cache, n: usize| {
+        for (i, (b, q)) in tiles.iter().take(n.div_ceil(6)).enumerate() {
+            layer.recover_reference(c, b, q, (n - i * 6).min(6));
+        }
+    };
+    for width in [2usize, 3, 4, 5, 6, 12] {
         for keep in 1..=width {
             let mut saved = Cache::default();
             layer.recover_reference(&mut saved, &bas, qkv, 2);
             let mut expected = saved.clone();
-            layer.recover_reference(&mut expected, &bas, qkv, keep);
+            advance(&mut expected, keep);
             for lazy in [false, true] {
                 let mut saved = saved.clone();
                 let mut live = saved.clone();
-                layer.recover_reference(&mut live, &bas, qkv, width);
+                advance(&mut live, width);
                 if lazy {
                     live.lane = keep % 6;
-                    live.steps = (0..width.min(5))
-                        .map(|t| {
+                    live.steps = (0..width - 1)
+                        .map(|step| {
+                            let t = step % 6;
+                            let (bas, qkv) = &tiles[step / 6];
                             let scatter = |v: &[f32; 6]| {
                                 let mut out = [f32::NAN; 6];
                                 out[live.lane] = v[t];
@@ -3476,7 +3509,9 @@ fn short_batched_recovery_matches_serial() {
                         })
                         .collect();
                 } else {
-                    live.projected.push((bas, qkv[..8192].to_vec()));
+                    for (b, q) in tiles.iter().take(width.div_ceil(6)) {
+                        live.projected.push((*b, q[..8192].to_vec()));
+                    }
                 }
                 live.recorded = width;
                 live.recording = true;

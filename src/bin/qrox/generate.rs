@@ -4145,7 +4145,6 @@ impl Model {
             cache.pipeline = execution.pipeline;
             cache.pipeline32 = execution.pipeline32;
             cache.pipeline6 = execution.pipeline6;
-            cache.lazy_recovery = execution.lazy_recovery;
             cache.temporal = execution.temporal || (N == 6 && execution.temporal6);
             cache.stripe = execution.stripe;
             cache.set_fusion(execution.gdn_fused);
@@ -4722,8 +4721,11 @@ impl Model {
                                 state.draft_width = if width == 6 { 0 } else { width };
                             }
                             for c in gdn.iter_mut().flatten() {
-                                // Lazy recovery retains only five steps.
-                                c.lazy_recovery = execution.lazy_recovery && width <= 6;
+                                c.lazy_width = if execution.lazy_recovery && N == 6 {
+                                    width
+                                } else {
+                                    0
+                                };
                                 c.recording = true;
                             }
                             for c in qsa.iter_mut().flatten().filter(|c| !c.dense) {
