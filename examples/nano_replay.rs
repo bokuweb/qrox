@@ -10,7 +10,7 @@ struct Stats {
     replayed: usize,
     proposed: usize,
     accepted: usize,
-    width: [usize; 17],
+    width: [usize; 32],
 }
 
 #[derive(Clone, Copy)]
@@ -35,7 +35,7 @@ fn simulate(tokens: &[i32], prompt: usize, mode: Mode, depth: usize, checkpoint:
     let mut pos = prompt;
     while pos + 1 < tokens.len() {
         let history = &tokens[..pos];
-        let mut buf = [0; 16];
+        let mut buf = [0; 31];
         let draft = match mode {
             Mode::Sequence(ids) => {
                 let len =
@@ -135,7 +135,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Mode::Hybrid => "hybrid".into(),
             Mode::Consensus => "consensus".into(),
         };
-        for depth in [7, 3, 1, 15] {
+        for depth in [7, 3, 1, 15, 23, 31] {
+            if depth > 16 && !matches!(mode, Mode::Sequence(_)) {
+                continue;
+            }
             let s = simulate(&tokens, prompt, mode, depth, checkpoint);
             let ceiling = steps as f64 / s.calls as f64;
             let positions = s.calls + s.proposed + s.replayed;
@@ -196,4 +199,30 @@ fn checkpoint_replays_correction_and_charges_both_graphs() {
         (2, 3, 2, 1, 3)
     );
     assert_eq!(s.width[3], 2);
+}
+
+#[test]
+fn multiple_records_verify_together_and_replay_a_late_mismatch() {
+    let mut ids = [-1; 1110];
+    let mut tokens = Vec::new();
+    for i in 0..10 {
+        ids[i] = 100 + i as i32;
+        tokens.extend([1, 2, 3, ids[i], 5, 6]);
+    }
+    let prompt = 18;
+    let mode = Mode::Sequence(&ids);
+    let mut prefix = vec![99];
+    prefix.extend_from_slice(&tokens);
+    let short = simulate(&prefix, prompt + 1, mode, 15, true);
+    let long = simulate(&prefix, prompt + 1, mode, 31, true);
+    assert!(long.calls < short.calls);
+    assert_eq!(long.accepted, long.proposed);
+    assert_eq!(long.retries, 0);
+    // Break a later increment. The candidate preceding it still has to
+    // be verified, and the target correction cannot be counted as accepted.
+    prefix[1 + 7 * 6 + 3] = 777;
+    let broken = simulate(&prefix, prompt + 1, mode, 31, true);
+    assert!(broken.retries > 0);
+    assert!(broken.proposed > broken.accepted);
+    assert!(broken.replayed > 1);
 }

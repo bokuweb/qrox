@@ -505,6 +505,17 @@ fn nano_sequence_real() -> Result<()> {
 
 #[test]
 #[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
+fn nano_multi_record_real() -> Result<()> {
+    compare_copy(
+        &[SEQUENCE_PROMPT],
+        &["stock", "sequence", "multi", "multi", "sequence"],
+        "15",
+        64,
+    )
+}
+
+#[test]
+#[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
 fn nano_hint_edges_real() -> Result<()> {
     compare_copy(
         &[SEQUENCE_PROMPT],
@@ -560,7 +571,10 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
                 },
             )
             .stdout(Stdio::null());
-        if matches!(mode, "interior" | "edges") {
+        if mode == "multi" {
+            cmd.env("QROX_NANO_CONSENSUS", "sequence")
+                .env("QROX_NANO_COPY", "31");
+        } else if matches!(mode, "interior" | "edges") {
             cmd.env("QROX_NANO_CONSENSUS", "sequence")
                 .env("QROX_NANO_COPY", depth)
                 .env("QROX_NANO_HINT_PAIR", "16")
@@ -594,6 +608,10 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
             if mode == "stock" {
                 reference.push(tokens.clone());
             } else {
+                if mode == "multi" {
+                    let accepted = reply["timings"]["draft_n_accepted"].as_u64().unwrap_or(0);
+                    assert!(accepted >= 60, "expected at most three verification calls");
+                }
                 assert_eq!(tokens, &reference[i], "greedy mismatch: {mode} prompt {i}");
             }
             eprintln!("mode={mode} prompt={i} timings={}", reply["timings"]);

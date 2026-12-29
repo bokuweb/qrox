@@ -74,12 +74,20 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
         cmd.arg("--no-repack");
     }
     if let Some(value) = std::env::var_os("QROX_NANO_COPY") {
+        let limit = if std::env::var("QROX_NANO_CONSENSUS").as_deref() == Ok("sequence") {
+            31
+        } else {
+            16
+        };
         let depth = value
             .to_str()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|n| (1..=16).contains(n))
+            .filter(|n| (1..=limit).contains(n))
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "expected QROX_NANO_COPY=1..16")
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("expected QROX_NANO_COPY=1..{limit}"),
+                )
             })?;
         if std::env::var_os("QROX_NANO_MTP").is_some() {
             return Err(io::Error::new(

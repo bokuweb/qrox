@@ -550,7 +550,7 @@ index c91ab11..3de1bf8 100644
 +            if (consensus || anchored || hybrid) {
 +                const auto propose = anchored ? qrox_nano_anchored : qrox_nano_consensus;
 +                const auto & h = *dp.prompt;
-+                dp.result->resize(std::min<size_t>(config.size_mgram, 16));
++                dp.result->resize(std::min<size_t>(config.size_mgram, sequence ? 31 : 16));
 +                if (sequence && dp.qrox_vocab) {
 +                    if (decimal_ids.empty()) init_decimal_ids(dp.qrox_vocab);
 +                    dp.result->resize(qrox_nano_sequence(h.data(), h.size(), dp.id_last, dp.result->data(),

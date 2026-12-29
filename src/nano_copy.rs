@@ -498,13 +498,30 @@ pub fn sequence(
             }
             let mut changed = false;
             let mut len = 0;
-            for (j, token) in out.iter_mut().take(s).enumerate() {
+            // Keep small requests within one period. Wider requests can
+            // cross into another record only after a complete match.
+            let limit = if out.len() > 16 {
+                out.len()
+            } else {
+                s.min(out.len())
+            };
+            for j in 0..limit {
                 let i = end + 1 + j - s;
                 if !split && i + 1 == prompt && prompt <= n {
                     break;
                 }
-                let (x, y, z) = (at(i - 2 * s), at(i - s), at(i));
-                *token = if x == y && y == z {
+                // Beyond the first period, use only positions already
+                // proposed in this call. The target verifies every token.
+                let prev = |pos: usize| {
+                    if pos <= end {
+                        at(pos)
+                    } else {
+                        out.get(pos - end - 1).copied().unwrap_or(-1)
+                    }
+                };
+                let (x, y, z) = (prev(i - 2 * s), prev(i - s), prev(i));
+                let Some(slot) = out.get_mut(j) else { break };
+                *slot = if x == y && y == z {
                     z
                 } else if let Some(next) = advance(ids, x, y, z) {
                     changed = true;
@@ -519,7 +536,7 @@ pub fn sequence(
             }
         }
     }
-    let draft = hybrid(h, last, out.len(), prompt);
+    let draft = hybrid(h, last, out.len().min(16), prompt);
     for (dst, src) in out.iter_mut().zip(draft) {
         *dst = *src;
     }
@@ -584,4 +601,21 @@ fn decimal_sequence_recovers_split_at_prompt_end() {
             assert!(sequence(&h[..n], 1, prompt, &ids, &mut out) <= out.len());
         }
     }
+}
+
+#[test]
+fn sequence_crosses_records_only_after_matching_a_whole_period() {
+    let mut ids = [-1; DECIMALS];
+    ids[..7].copy_from_slice(&[60, 80, 11, 91, 92, 93, 94]);
+    let h = [1, 2, 3, 60, 5, 6, 1, 2, 3, 80, 5, 6, 1, 2, 3, 11, 5, 6];
+    let mut out = [-1; 31];
+    assert_eq!(sequence(&h, 1, 0, &ids, &mut out[..15]), 6);
+    assert_eq!(sequence(&h, 1, 0, &ids, &mut out), 26);
+    assert_eq!(&out[..14], &[2, 3, 91, 5, 6, 1, 2, 3, 92, 5, 6, 1, 2, 3]);
+    assert_eq!(&out[20..26], &[94, 5, 6, 1, 2, 3]);
+    let broken = [
+        1, 60, 77, 4, 5, 6, 7, 8, 1, 80, 3, 4, 5, 6, 7, 8, 1, 11, 3, 4, 5, 6, 7, 8,
+    ];
+    assert_eq!(sequence(&broken, 1, 0, &ids, &mut out), 1);
+    assert_eq!(out[0], 91);
 }
