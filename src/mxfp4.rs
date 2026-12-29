@@ -984,7 +984,7 @@ fn profile_routed() {
             }
             let prep_us = start.elapsed().as_secs_f64() * 1e6 / 500.;
             let sync = Barrier::new(threads + 1);
-            let mut runs = core::array::from_fn::<_, 5, _>(|_| Vec::new());
+            let mut runs = core::array::from_fn::<_, 6, _>(|_| Vec::new());
             let mut counts = [0i64; 256];
             counts[..singles].fill(1);
             counts[singles..singles + pairs].fill(2);
@@ -1007,8 +1007,8 @@ fn profile_routed() {
                         let mut packed_out = vec![0f32; 8 * rows];
                         let base = packed_out.as_mut_ptr();
                         let ys = core::array::from_fn::<_, 8, _>(|i| unsafe { base.add(rows * i) });
-                        for round in 0..26 {
-                            for mode in (0..5).map(|i| (round + i) % 5) {
+                        for round in 0..30 {
+                            for mode in (0..6).map(|i| (round + i) % 6) {
                                 sync.wait();
                                 for worker in (tid..parts).step_by(threads) {
                                     let mut spans = [route::Span::default(); 80];
@@ -1079,18 +1079,24 @@ fn profile_routed() {
                                             black_box(&out);
                                             continue;
                                         }
-                                        let step = if mode == 0 { 1 } else { cols.min(4) };
+                                        let step = if mode == 0 {
+                                            1
+                                        } else if mode == 5 {
+                                            cols
+                                        } else {
+                                            cols.min(4)
+                                        };
                                         for c in (0..cols).step_by(step) {
                                             unsafe {
-                                                if mode == 3 {
-                                                    packed::qrox_nano_prepared(
+                                                if mode == 3 || mode == 5 {
+                                                    assert!(packed::qrox_nano_prepared(
                                                         p,
                                                         prepared[c..].as_ptr(),
                                                         ys[c..].as_ptr(),
                                                         n,
                                                         k,
                                                         step,
-                                                    );
+                                                    ));
                                                 } else if step == 1 {
                                                     packed::qrox_nano_packed_mv(
                                                         p, xs[c], ys[c], n, k,
@@ -1115,22 +1121,22 @@ fn profile_routed() {
                         }
                     });
                 }
-                for round in 0..26 {
-                    for mode in (0..5).map(|i| (round + i) % 5) {
+                for round in 0..30 {
+                    for mode in (0..6).map(|i| (round + i) % 6) {
                         let start = Instant::now();
                         sync.wait();
                         sync.wait();
-                        if round >= 5 {
+                        if round >= 6 {
                             runs[mode].push(start.elapsed().as_secs_f64() * 1e3);
                         }
                     }
                 }
             });
-            let [mv, batch, raw, ready, ranges] = runs.map(|mut v| {
+            let [mv, batch, raw, ready, ranges, wide] = runs.map(|mut v| {
                 v.sort_by(f64::total_cmp);
-                v[10]
+                (v[11] + v[12]) / 2.
             });
-            println!("routed K={k} workers={threads} parts={parts} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms ranges={ranges:.3}ms batch/ranges={:.3} prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",batch/ranges,batch/ready,raw/ready);
+            println!("routed K={k} workers={threads} parts={parts} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms ranges={ranges:.3}ms wide={wide:.3}ms ready/wide={:.3} batch/ranges={:.3} prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",ready/wide,batch/ranges,batch/ready,raw/ready);
         }
     }
 }

@@ -384,7 +384,7 @@ pub unsafe extern "C" fn qrox_nano_prepare(x: *mut super::Block, k: usize) -> bo
 }
 
 /// # Safety
-/// As for qrox_nano_packed_batch with 1..=4 columns. Every input row
+/// As for qrox_nano_packed_batch with 1..=4 or 8 columns. Every input row
 /// must include the unchanged tail initialized by qrox_nano_prepare.
 #[no_mangle]
 pub unsafe extern "C" fn qrox_nano_prepared(
@@ -409,7 +409,7 @@ unsafe fn dispatch<const READY: bool>(
 ) -> bool {
     if !matches!((k, n), (24, 1..=4096) | (128, 1..=768))
         || n % 16 != 0
-        || !(1..=4).contains(&cols)
+        || !((1..=4).contains(&cols) || (READY && cols == 8))
         || (!READY && cols == 1)
     {
         return false;
@@ -442,6 +442,7 @@ unsafe fn dispatch<const READY: bool>(
             1 => batch::<1, READY>(w, xs, ys, n, k),
             2 => batch::<2, READY>(w, xs, ys, n, k),
             3 => batch::<3, READY>(w, xs, ys, n, k),
+            8 if READY => batch::<8, READY>(w, xs, ys, n, k),
             _ => batch::<4, READY>(w, xs, ys, n, k),
         }
     }
@@ -473,12 +474,12 @@ fn batch_columns() {
                 };
             }
         }
-        let x = core::array::from_fn::<_, 512, _>(|i| Block {
+        let x = core::array::from_fn::<_, 1024, _>(|i| Block {
             scale: (0x3000 + i as u16).to_le_bytes(),
             values: core::array::from_fn(|j| (i * 17 + j * 41 + i / 128) as i8),
         });
-        let xs = core::array::from_fn::<_, 4, _>(|i| x[128 * i..].as_ptr());
-        let mut rows = [[0xabu8; 42 * 128 + 1]; 4];
+        let xs = core::array::from_fn::<_, 8, _>(|i| x[128 * i..].as_ptr());
+        let mut rows = [[0xabu8; 42 * 128 + 1]; 8];
         let mut inputs = xs;
         for (i, row) in rows.iter_mut().enumerate() {
             unsafe {
@@ -489,8 +490,8 @@ fn batch_columns() {
                 inputs[i] = p;
             }
         }
-        for cols in 0..=5 {
-            let mut got = [[999.; 50]; 4];
+        for cols in 0..=9 {
+            let mut got = [[999.; 50]; 8];
             let mut want = got;
             let ys = got.each_mut().map(|v| v[1..].as_mut_ptr());
             unsafe {
@@ -499,7 +500,10 @@ fn batch_columns() {
                     qrox_nano_packed_batch(w.as_ptr(), xs.as_ptr(), ys.as_ptr(), 48, k, cols),
                     valid
                 );
-                if valid {
+                if cols == 8 {
+                    assert_eq!(got, want);
+                }
+                if valid || cols == 8 {
                     for c in 0..cols {
                         assert!(qrox_nano_packed_mv(
                             w.as_ptr(),
@@ -521,15 +525,15 @@ fn batch_columns() {
                         k
                     ));
                 }
-            } else {
+            } else if cols != 8 {
                 assert_eq!(got, want);
             }
-            got = [[999.; 50]; 4];
+            got = [[999.; 50]; 8];
             let ys = got.each_mut().map(|v| v[1..].as_mut_ptr());
             unsafe {
                 assert_eq!(
                     qrox_nano_prepared(w.as_ptr(), inputs.as_ptr(), ys.as_ptr(), 48, k, cols),
-                    (1..=4).contains(&cols)
+                    (1..=4).contains(&cols) || cols == 8
                 );
             }
             assert_eq!(
