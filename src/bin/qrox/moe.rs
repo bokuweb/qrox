@@ -4422,7 +4422,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let seeds = two && std::env::var_os("QROX_PROFILE_SEEDS").is_some();
     let planes = std::env::var_os("QROX_PROFILE_Q45_PLANES").is_some();
     let modes = if planes {
-        2
+        3
     } else if seeds {
         7
     } else if two || pair45 || single45 {
@@ -4444,7 +4444,10 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let mut times = [[0u64; N]; 8];
     let mut distinct = [0; N];
     // Balance cache order across evenly spaced samples of the real routing trace.
-    for i in 0..N + 6 {
+    // Rotate the starting mode across full passes so each mode goes first
+    // once on every route, including those with little expert overlap.
+    let passes = if planes { modes } else { 1 };
+    for (pass, i) in (0..passes).flat_map(|p| (0..N + 6).map(move |i| (p, i))) {
         let route = routes[(i % N) * routes.len() / N];
         if i >= 6 {
             let mut seen = [false; 256];
@@ -4458,7 +4461,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
         });
         let mut expected = None;
         for step in 0..modes {
-            let mode = (i + step) % modes;
+            let mode = (i + step + pass) % modes;
             pool.broadcast(|_| {
                 if planes || pair45 || single45 {
                     crate::shared::SIMD_QUANT.set(true);
@@ -4474,6 +4477,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     Q6_TWO.set(PAIRED_WIDTHS);
                     if planes {
                         Q45_PLANES.set(mode == 1);
+                        Q45_BLOCKS4.set(usize::from(mode == 2));
                     } else if single45 {
                         Q45_BLOCKS4.set([0, 1, 3][mode]);
                     } else {
@@ -4540,7 +4544,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
             let out = pool.install(|| layer.expert_jobs::<J>(&top, &inputs));
             let ns = start.elapsed().as_nanos() as u64;
             if i >= 6 {
-                times[mode][i - 6] = ns;
+                times[mode][i - 6] += ns;
             }
             let bits = out
                 .as_flattened()
@@ -4554,6 +4558,13 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                 assert!(reference == &bits, "kind={kind} mode={mode} sample={i}");
             } else {
                 expected = Some(bits);
+            }
+        }
+    }
+    if planes {
+        for row in &mut times[..modes] {
+            for ns in row {
+                *ns /= passes as u64;
             }
         }
     }
