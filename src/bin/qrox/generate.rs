@@ -152,6 +152,7 @@ struct Execution {
     pool_partial: bool,
     ffn36: bool,
     six12: bool,
+    verify72: bool,
     plan_tail: bool,
     qsa_parallel: bool,
     qsa_rows: bool,
@@ -463,6 +464,7 @@ pub fn run(
         return Err(invalid());
     }
     let plan_tail = flags("QROX_PLAN_TAIL", "0")?;
+    let verify72 = flags("QROX_VERIFY72", "0")?;
     let six12 = flags("QROX_SIX12", "0")?;
     let ffn36 = flags("QROX_FFN36", "0")?;
     let prefill240 = flags("QROX_PREFILL240", "0")?;
@@ -1197,6 +1199,7 @@ pub fn run(
             tiled_head: tiled_heads[round % tiled_heads.len()],
             grouped,
             plan_tail: six && plan_tail[round % plan_tail.len()],
+            verify72: six && verify72[round % verify72.len()],
             six12: six && six12[round % six12.len()],
             ffn36: ffn36[round % ffn36.len()],
             wide: wide[round % wide.len()],
@@ -1288,9 +1291,10 @@ pub fn run(
             return Err(invalid());
         }
         println!(
-            "verify36={} stream36={} verify_rows={score_rows}",
+            "verify36={} stream36={} verify_rows={score_rows} verify72={}",
             execution.verify36 != Verification::Separate,
-            execution.verify36 == Verification::Stream
+            execution.verify36 == Verification::Stream,
+            execution.verify72
         );
         println!(
             "ffn36={} template_only={}",
@@ -4922,11 +4926,13 @@ impl Model {
                     accepted += matched;
                     None
                 } else if N == 6 && width == 12 {
-                    // Keep the established 36-way full-vocabulary kernel.
-                    // Each panel holds three complete lanes in temporal order.
-                    for base in [0, 3] {
-                        let mut packed = Vec::with_capacity(36 * 64);
-                        for i in base..base + 3 {
+                    // Keep each lane contiguous. A single pass shares each vocabulary
+                    // tile across all lanes without changing dot product order.
+                    let lanes = if execution.verify72 { 6 } else { 3 };
+                    let stream = execution.verify36 == Verification::Stream;
+                    for base in (0..6).step_by(lanes) {
+                        let mut packed = Vec::with_capacity(lanes * 12 * 64);
+                        for i in base..base + lanes {
                             for six in tile.chunks_exact(6) {
                                 let x: [Residual; 6] = std::array::from_fn(|t| six[t].0[i]);
                                 for b in &self.head.mix(&x) {
@@ -4940,11 +4946,14 @@ impl Model {
                                 }
                             }
                         }
-                        let tokens = self.verify_head::<36>(
-                            &packed,
-                            execution.verify36 == Verification::Stream,
-                        )?;
-                        for (j, &row) in tokens.as_chunks::<12>().0.iter().enumerate() {
+                        let mut tokens = [0; 72];
+                        if execution.verify72 {
+                            tokens = self.verify_head::<72>(&packed, stream)?;
+                        } else {
+                            tokens[..36].copy_from_slice(&self.verify_head::<36>(&packed, stream)?);
+                        }
+                        for (j, &row) in tokens[..lanes * 12].as_chunks::<12>().0.iter().enumerate()
+                        {
                             let (n, matched) = commit_limit(&mut seq[base + j], row, 12);
                             keep[base + j] = n;
                             accepted += matched;

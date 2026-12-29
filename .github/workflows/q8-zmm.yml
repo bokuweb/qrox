@@ -2,6 +2,10 @@ name: Rust six-column Q8 VNNI
 on:
   workflow_dispatch:
     inputs:
+      verify72:
+        type: boolean
+        default: false
+        description: Compare two 36-position passes with one 72-position pass
       verification_only:
         type: boolean
         default: false
@@ -31,6 +35,16 @@ jobs:
           persist-credentials: false
       - run: |
           lscpu | grep '^Model name'
+          if [ "${{ inputs.verify72 }}" = "true" ]; then
+            if ! grep -qw avx512_vnni /proc/cpuinfo; then echo 'VNNI unavailable'; exit 0; fi
+            export RUSTFLAGS="-C target-cpu=native" QROX_PROFILE_VERIFY72=1
+            cargo test --release --locked --bin qrox -- tiled_greedy panel_head_matches_raw
+            for trial in 1 2 3; do
+              cargo test --release --locked --bin qrox profile_direct_verification -- --ignored --nocapture
+              QROX_PROFILE_STREAM=1 cargo test --release --locked --bin qrox profile_direct_verification -- --ignored --nocapture
+            done
+            exit 0
+          fi
           if [ "${{ inputs.verification_only }}" = "true" ]; then
             for trial in 1 2 3; do
               RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- direct_verification tiled_greedy --include-ignored --nocapture --test-threads=1

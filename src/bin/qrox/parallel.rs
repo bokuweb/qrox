@@ -140,11 +140,11 @@ pub mod vnni {
         }
     }
     thread_local! {
-        static HEAD_TIMES: [std::cell::Cell<HeadTiming>; 6] = Default::default();
+        static HEAD_TIMES: [std::cell::Cell<HeadTiming>; 12] = Default::default();
     }
 
     pub fn panel_head<const N: usize>(w: &[q8::Head16], x: &[Block]) -> std::io::Result<[u64; N]> {
-        if !matches!(N, 6 | 12 | 18 | 24 | 30 | 36) {
+        if !matches!(N, 6 | 12 | 18 | 24 | 30 | 36 | 72) {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         HEAD_TIMES.with(|slots| {
@@ -167,7 +167,7 @@ pub mod vnni {
         w: &[q8::Head16],
         x: &[Block],
     ) -> std::io::Result<[u64; N]> {
-        if !matches!(N, 6 | 12 | 18 | 24 | 30 | 36) || x.len() != 64 * N {
+        if !matches!(N, 6 | 12 | 18 | 24 | 30 | 36 | 72) || x.len() != 64 * N {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         let groups: Vec<[[q8::Single; 6]; 64]> = x
@@ -256,7 +256,7 @@ pub mod vnni {
                 .chunks_exact(16 * 64)
                 .map(q8::Head16::pack)
                 .collect::<Vec<_>>();
-            let x = &blocks[33..][..36 * 64];
+            let x = &blocks[33..][..72 * 64];
             let input =
                 std::array::from_fn(|k| std::array::from_fn(|c| q8::Single::pack(&x[c * 64 + k])));
             for panel in &panels {
@@ -281,7 +281,7 @@ pub mod vnni {
                 .flat_map(|input| greedy::<6>(&blocks, input).unwrap())
                 .collect::<Vec<_>>();
             if ties {
-                assert_eq!(expected, [0; 36]);
+                assert_eq!(expected, [0; 72]);
             }
             macro_rules! check {
                 ($n:literal) => {
@@ -297,6 +297,7 @@ pub mod vnni {
             check!(24);
             check!(30);
             check!(36);
+            check!(72);
             assert!(panel_head::<6>(&panels, &x[..383]).is_err());
             assert!(panel_head::<6>(&[], &x[..384]).is_err());
             assert!(panel_head::<5>(&panels, &x[..320]).is_err());
@@ -1507,18 +1508,61 @@ fn profile_direct_verification() {
         scale: [rand() as u8, 0x24],
         values: std::array::from_fn(|_| rand()),
     };
-    let x: Vec<_> = (0..36 * 64).map(|_| block()).collect();
+    fn compare_passes(w: &[Block], x: &[Block]) {
+        PACK_MIN_ROWS.set(0);
+        let stream = std::env::var_os("QROX_PROFILE_STREAM").is_some();
+        for rows in [64, 48, 96] {
+            VERIFY_ROWS.set(rows);
+            let mut times = [vec![], vec![]];
+            for rep in 0..8 {
+                let mut results = [[0; 72]; 2];
+                for i in 0..2 {
+                    let m = (rep + i) % 2;
+                    let t = std::time::Instant::now();
+                    if m == 0 {
+                        for (dst, src) in
+                            results[0].chunks_exact_mut(36).zip(x.chunks_exact(36 * 64))
+                        {
+                            dst.copy_from_slice(&verify_grouped::<36>(w, src, stream).unwrap());
+                        }
+                    } else {
+                        results[1] = verify_grouped::<72>(w, x, stream).unwrap();
+                    }
+                    if rep > 0 {
+                        times[m].push(t.elapsed().as_micros());
+                    }
+                }
+                assert_eq!(results[0], results[1]);
+            }
+            let [a, b] = times.map(|mut v| {
+                v.sort();
+                v[3]
+            });
+            println!(
+                "verify72 rows={rows} stream={stream} split_us={a} joint_us={b} speedup={:.3}",
+                a as f64 / b as f64
+            );
+        }
+    }
+    let wide = std::env::var_os("QROX_PROFILE_VERIFY72").is_some();
+    let x: Vec<_> = (0..if wide { 72 * 64 } else { 36 * 64 })
+        .map(|_| block())
+        .collect();
     let w: Vec<_> = (0..248320 * 64).map(|_| block()).collect();
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()
         .unwrap()
         .install(|| {
+            if wide {
+                compare_passes(&w, &x);
+                return;
+            }
             run::<12>(&w, &x);
             run::<36>(&w, &x);
         });
 }
-// Keep a vocabulary tile in private cache for all six groups of six.
+// Keep a vocabulary tile in private cache for all groups of six.
 // Preserve the existing kernel and its per-column accumulation order.
 fn verify_tiles<const N: usize, T: Sync>(
     w: &[Block],
@@ -1637,7 +1681,7 @@ pub fn verify_grouped<const N: usize>(
     x: &[Block],
     stream: bool,
 ) -> std::io::Result<[u64; N]> {
-    if !matches!(N, 12 | 18 | 24 | 30 | 36) || x.is_empty() || !x.len().is_multiple_of(N) {
+    if !matches!(N, 12 | 18 | 24 | 30 | 36 | 72) || x.is_empty() || !x.len().is_multiple_of(N) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let width = x.len() / N;
@@ -1872,9 +1916,13 @@ fn tiled_greedy_ties_tails_and_invalid_values() {
     w[513].values[0] = 31;
     let all: Vec<_> = (0..36).map(|i| x[(i + i / 6) % 6]).collect();
     let expected = std::array::from_fn(|i| ids[(i + i / 6) % 6] as u64);
+    let wide: Vec<_> = all.iter().chain(all.iter().rev()).copied().collect();
+    let wanted: [u64; 72] = std::array::from_fn(|i| expected[if i < 36 { i } else { 71 - i }]);
+    assert!(verify_grouped::<72>(&w, &wide[..71], false).is_err());
     assert!(verify36(&w, &all[..35], false).is_err());
     let check = || {
         assert_eq!(verify36(&w, &all, false).unwrap(), expected);
+        assert_eq!(verify_grouped::<72>(&w, &wide, false).unwrap(), wanted);
         assert_eq!(
             verify_grouped::<12>(&w, &all[..12], false).unwrap(),
             expected[..12]
@@ -1935,6 +1983,7 @@ fn tiled_greedy_ties_tails_and_invalid_values() {
                 stream!(24);
                 stream!(30);
                 stream!(36);
+                assert_eq!(verify_grouped::<72>(&w, &wide, true).unwrap(), wanted);
             }
         }
         VERIFY_ROWS.set(64);
