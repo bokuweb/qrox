@@ -213,6 +213,7 @@ fn tuning_boundaries() {
 // Safety: C contiguous inputs of 96 blocks and C disjoint output columns
 // with room for w.len()/96 rows each. Scratch is private (at most 27 KiB).
 pub(super) unsafe fn project<const C: usize>(
+    model: Cpu,
     w: &[Block],
     x: *const Block,
     y: *mut f32,
@@ -220,9 +221,9 @@ pub(super) unsafe fn project<const C: usize>(
 ) {
     let n = w.len() / 96;
     let inputs = &*x.cast::<[[Block; 96]; C]>();
-    if cpu().four_rows(C, n) {
+    if model.four_rows(C, n) {
         paired::<4, C, 96>(w, inputs, y, stride);
-    } else if n % 2 == 0 && (n <= 288 || (C != 8 && cpu() == Cpu::Other)) {
+    } else if n % 2 == 0 && (n <= 288 || (C != 8 && model == Cpu::Other)) {
         paired::<2, C, 96>(w, inputs, y, stride);
     } else {
         paired::<1, C, 96>(w, inputs, y, stride);
@@ -552,7 +553,18 @@ fn check_rows<const C: usize>() {
                 C,
                 stride,
             );
-            paired::<4, C, 96>(weights, &x, actual.as_mut_ptr().add(1), stride);
+            if !Cpu::Amd19.four_rows(C, n) {
+                assert!(C == 7 && n == 48);
+                continue;
+            }
+            assert!(Cpu::Amd19.use_pairs(C, n));
+            project::<C>(
+                Cpu::Amd19,
+                weights,
+                x.as_ptr().cast(),
+                actual.as_mut_ptr().add(1),
+                stride,
+            );
         }
         for (a, b) in actual
             .chunks_exact(stride)

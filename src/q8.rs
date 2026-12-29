@@ -2159,16 +2159,20 @@ pub unsafe extern "C" fn qrox_nano_project(
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    if n >= 24 && nano8::cpu().use_pairs(columns, n) {
+    if n >= 24 {
+        let model = nano8::cpu();
+        if !model.use_pairs(columns, n) {
+            return nano_split(weights, inputs, y, columns, stride);
+        }
         // Each arm matches the number of complete contiguous input columns.
         match columns {
-            2 => return nano8::project::<2>(weights, x, y, stride),
-            3 => return nano8::project::<3>(weights, x, y, stride),
-            4 => return nano8::project::<4>(weights, x, y, stride),
-            5 => return nano8::project::<5>(weights, x, y, stride),
-            6 => return nano8::project::<6>(weights, x, y, stride),
-            7 => return nano8::project::<7>(weights, x, y, stride),
-            8 => return nano8::project::<8>(weights, x, y, stride),
+            2 => return nano8::project::<2>(model, weights, x, y, stride),
+            3 => return nano8::project::<3>(model, weights, x, y, stride),
+            4 => return nano8::project::<4>(model, weights, x, y, stride),
+            5 => return nano8::project::<5>(model, weights, x, y, stride),
+            6 => return nano8::project::<6>(model, weights, x, y, stride),
+            7 => return nano8::project::<7>(model, weights, x, y, stride),
+            8 => return nano8::project::<8>(model, weights, x, y, stride),
             _ => {}
         }
     }
