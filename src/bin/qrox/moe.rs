@@ -502,7 +502,8 @@ thread_local! {
     pub(super) static Q6_SEEDS: std::cell::Cell<[usize;2]> = const {std::cell::Cell::new([0;2])};
     pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
-    pub(super) static Q6_ALIGNED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    #[cfg(test)]
+    static Q6_ALIGNED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FOLD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -648,6 +649,7 @@ impl Matrix {
             13 => project_k::<176>(w, x, y),
             #[cfg(feature = "runtime")]
             14 if Q6_BLOCKS4.get() && matches!(x.len(), 2 | 8) => match x.len() {
+                #[cfg(test)]
                 8 if Q6_ALIGNED.get() =>
                     q6::matvec_blocks4_layout::<8, true>(w, x.try_into().unwrap(), y),
                 2 => q6::matvec_blocks4::<2>(w, x.try_into().unwrap(), y),
