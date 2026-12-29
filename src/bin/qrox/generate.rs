@@ -171,6 +171,7 @@ struct Execution {
     stripe: bool,
     lookup: bool,
     draft36: bool,
+    draft72: bool,
     adaptive: bool,
     draft_overlap: bool,
     retry: bool,
@@ -704,6 +705,7 @@ pub fn run(
     let overlap = flags("QROX_DRAFT_OVERLAP", "0")?;
     let adaptive = flags("QROX_DRAFT_ADAPTIVE", "0")?;
     let retry = flags("QROX_DRAFT_RETRY", "0")?;
+    let draft72 = flags("QROX_DRAFT72", "0")?;
     let draft36 = flags("QROX_DRAFT36", "0")?;
     let path = std::env::var_os("QROX_DFLASH");
     let span = flags("QROX_LOOKUP_SPAN", "0")?;
@@ -1202,6 +1204,10 @@ pub fn run(
             reuse: grouped && reuse[round % reuse.len()],
             fields: fields[round % fields.len()],
             draft36,
+            draft72: adaptive
+                && grouped
+                && reuse[round % reuse.len()]
+                && draft72[round % draft72.len()],
             adaptive,
             draft_overlap: adaptive && overlap[round % overlap.len()],
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
@@ -2461,6 +2467,7 @@ fn online_plan_crosses_verification_boundaries() {
 #[test]
 fn replay_example() {
     for case in [
+        "parcel-long",
         "variable",
         "parcel",
         "parcel6",
@@ -3085,6 +3092,58 @@ fn chain_with_overlap(
     row[ids.len()..ids.len() + width - 1].to_vec()
 }
 
+// A complete first panel supplies 35 predictions. Fill another 36
+// without touching the caches. If lookup runs out, keep the first panel.
+fn extend72(ids: &[u64], tokens: &mut Vec<u64>, mut next: impl FnMut(&[u64]) -> Option<[u64; 5]>) {
+    if tokens.len() != 35 {
+        return;
+    }
+    let mut row = Vec::with_capacity(ids.len() + 71);
+    row.extend_from_slice(ids);
+    row.extend_from_slice(tokens);
+    for _ in 0..7 {
+        let Some(chunk) = next(&row) else {
+            return;
+        };
+        row.extend(chunk);
+    }
+    // Only one more candidate fits. Retry with four overlapping tokens
+    // when the copy plan ends exactly at the panel boundary.
+    let last = if let Some(chunk) = next(&row) {
+        chunk[0]
+    } else {
+        let split = row.len() - 4;
+        let Some(chunk) = next(&row[..split]) else {
+            return;
+        };
+        if chunk[..4] != row[split..] {
+            return;
+        }
+        chunk[4]
+    };
+    tokens.extend_from_slice(&row[ids.len() + 35..]);
+    tokens.push(last);
+}
+
+#[test]
+fn extend72_requires_a_complete_second_panel() {
+    for n in 35..=78 {
+        let plan: Vec<_> = (0..n as u64).collect();
+        let mut tokens = plan[..35].to_vec();
+        extend72(&[99], &mut tokens, |row| {
+            plan.get(row.len() - 1..)?.first_chunk().copied()
+        });
+        assert_eq!(tokens, &plan[..if n >= 71 { 71 } else { 35 }]);
+    }
+    let mut tokens = vec![0; 35];
+    extend72(&[99], &mut tokens, |row| match row.len() {
+        71 => None,
+        67 => Some([1; 5]),
+        _ => Some([0; 5]),
+    });
+    assert_eq!(tokens, vec![0; 35]);
+}
+
 fn chain36(
     ids: &[u64],
     first: [u64; 5],
@@ -3107,6 +3166,50 @@ fn commit_limit<const W: usize>(
     budget: usize,
 ) -> (usize, usize) {
     commit_slice(row, &verified, budget)
+}
+
+// Skip the second full-vocabulary projection after an early rejection.
+fn commit72(
+    row: &mut Vec<u64>,
+    mut verify: impl FnMut(usize) -> io::Result<[u64; 36]>,
+) -> io::Result<(usize, usize)> {
+    let first = verify(0)?;
+    let start = row.len() - 71;
+    if first != row[start..start + 36] {
+        row.truncate(start + 35);
+        return Ok(commit_limit(row, first, 36));
+    }
+    let mut verified = [0; 72];
+    verified[..36].copy_from_slice(&first);
+    verified[36..].copy_from_slice(&verify(1)?);
+    Ok(commit_limit(row, verified, 72))
+}
+
+#[test]
+fn commit72_checks_each_rejection_boundary() {
+    for matched in 0..=71 {
+        let mut row: Vec<_> = (0..73u64).collect();
+        let mut calls = 0;
+        let result = commit72(&mut row, |panel| {
+            assert_eq!(panel, calls);
+            calls += 1;
+            Ok(std::array::from_fn(|i| {
+                let pos = panel * 36 + i;
+                if pos == matched {
+                    999
+                } else {
+                    pos as u64 + 2
+                }
+            }))
+        })
+        .unwrap();
+        assert_eq!(calls, 1 + usize::from(matched >= 36));
+        assert_eq!(result, (matched + 1, matched));
+        assert_eq!(
+            row,
+            (0..matched as u64 + 2).chain([999]).collect::<Vec<_>>()
+        );
+    }
 }
 
 fn commit_slice(row: &mut Vec<u64>, verified: &[u64], budget: usize) -> (usize, usize) {
@@ -3146,6 +3249,7 @@ fn final_verification_respects_budget_and_first_mismatch() {
     for_width::<24>();
     for_width::<30>();
     for_width::<36>();
+    for_width::<72>();
     fn for_width<const W: usize>() {
         for budget in 1..=W {
             for matched in 0..W {
@@ -3769,7 +3873,7 @@ impl Model {
         let columns = if execution.adaptive
             && N == 1
             && pos >= seq_prompt
-            && matches!(end - pos, 12 | 18 | 24 | 30)
+            && matches!(end - pos, 12 | 18 | 24 | 30 | 72)
         {
             end - pos
         } else if N == 6 && execution.six12 && pos >= seq_prompt && end - pos == 12 {
@@ -4150,6 +4254,7 @@ impl Model {
             println!("field_plans={}", plans.iter().flatten().count());
         }
         let mut long_attempts = 0;
+        let mut wide72 = 0;
         let mut drafted = 0;
         let mut overlap_fills = 0;
         let mut plan_batches = 0;
@@ -4506,13 +4611,20 @@ impl Model {
                         {
                             None
                         } else if execution.adaptive && limit >= 12 {
-                            let tokens = chain_with_overlap(
+                            let mut tokens = chain_with_overlap(
                                 &seq[0],
                                 guesses[0],
                                 limit,
                                 |row| candidate(row, 0),
                                 execution.draft_overlap.then_some(&mut overlap_fills),
                             );
+                            if execution.draft72
+                                && remaining >= 72
+                                && !window.periodic
+                                && window.last_miss.is_none()
+                            {
+                                extend72(&seq[0], &mut tokens, |row| candidate(row, 0));
+                            }
                             (tokens.len() > 5).then_some(tokens)
                         } else if limit >= 36 {
                             chain36(&seq[0], guesses[0], |row| candidate(row, 0)).map(Vec::from)
@@ -4759,7 +4871,26 @@ impl Model {
             if let Some((old_ple, old_qsa)) = snapshot {
                 let reuse = execution.reuse;
                 let mut keep = [0; N];
-                let joint = if N == 6 && width == 12 {
+                let joint = if N == 1 && width == 72 {
+                    wide72 += 1;
+                    assert_eq!(budget, 72);
+                    let (n, matched) = commit72(&mut seq[0], |panel| {
+                        let chunk = &tile[panel * 36..][..36];
+                        let mut packed = Vec::with_capacity(36 * 64);
+                        for six in chunk.chunks_exact(6) {
+                            let x: [Residual; 6] = std::array::from_fn(|t| six[t].0[0]);
+                            for b in &self.head.mix(&x) {
+                                packed.extend(
+                                    b.input.as_chunks::<32>().0.iter().map(crate::shared::quant),
+                                );
+                            }
+                        }
+                        self.verify_head::<36>(&packed, execution.verify36 == Verification::Stream)
+                    })?;
+                    keep[0] = n;
+                    accepted += matched;
+                    None
+                } else if N == 6 && width == 12 {
                     // Keep the established 36-way full-vocabulary kernel.
                     // Each panel holds three complete lanes in temporal order.
                     for base in [0, 3] {
@@ -5103,6 +5234,9 @@ impl Model {
             );
         }
         if execution.lookup {
+            if execution.draft72 {
+                println!("draft72_batches={wide72}");
+            }
             println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} verified_positions={verified_positions} grouped_tail={grouped_tail} caught={caught} drained={drained}",execution.template,cfg!(qrox_blood),drafted,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
         }
         let [input, gdn, qsa, head] = times.map(ms);

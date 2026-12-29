@@ -55,7 +55,7 @@ pub struct State {
 impl State {
     pub(super) fn commit(&mut self, mut before: Self, keep: usize) {
         // Newest first. A wide draft temporarily retains every position
-        // so a rejection can land anywhere in the 36-token window.
+        // so a rejection can land anywhere in the verification window.
         let width = if self.draft_width == 0 {
             6
         } else {
@@ -325,7 +325,7 @@ fn partial_commit_preserves_nine_most_recent_embeddings() {
         history: (0..n).rev().take(9).map(|i| vec![i as f32]).collect(),
     };
     for n in 0..15 {
-        for width in [4, 5, 12, 18, 24, 30, 36] {
+        for width in [4, 5, 12, 18, 24, 30, 36, 72] {
             for keep in 1..=width {
                 let mut state = history(n);
                 state.draft_width = width;

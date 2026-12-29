@@ -106,6 +106,8 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 [単独生成の可変幅の先読み](profiles/m1-qwen4/rust-adaptive.md) は `QROX_DRAFT_ADAPTIVE=1` で6〜36位置をまとめて検証する。実重みと短い数字列で検証回数は5回から1回に減ったが、速度向上は安定しなかった。 長い候補を外した後に再び幅を広げるには、キャッシュ再利用と併せて `QROX_DRAFT_RETRY=1` を指定する。 [周期的な変更](profiles/m1-qwen4/rust-adaptive.md#周期的な変更の後で先読みをまとめる) では、書式と直近2回の確定列が一致した範囲をまとめて検証する。
 
+[72位置の転記検証](profiles/m1-qwen4/rust-draft72.md) は単独生成で `QROX_DRAFT_ADAPTIVE=1 QROX_DRAFT72=1` を指定する。長い転記例で検証回数は3回から2回に減り、再測定で平均生成時間が13.3%短縮した。高負荷時には遅くなり、結果が安定しないため既定では無効。
+
 [転記候補の末尾を再検索](profiles/m1-qwen4/rust-overlap.md) するには `QROX_DRAFT_ADAPTIVE=1 QROX_DRAFT_OVERLAP=1` を指定する。単独生成の短い転記例で検証を2回から1回にまとめられたが、生成時間は入力やページ読み込みの影響を受けるため既定は無効。
 
 [DFlash2 の CPU 先読みと実測](profiles/m1-qwen4/dflash.md) は `QROX_DFLASH=/path/to/model.safetensors` で単独生成時に有効になる。指定した Qwen4 用補助モデルの重みを Rust で読み込み、5候補を本体で検証する。履歴が128位置以上なら過去4位置のキーと値をまとめて処理する。候補の採用が低迷すると休止する。`QROX_LOOKUP=1 QROX_DRAFT_ADAPTIVE=1` を併用すると、履歴から最大36位置をまとめて検証し、候補を作れないときはDFlash2に戻る。既定のモデル構成に追加ダウンロードは不要。

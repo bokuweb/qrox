@@ -3539,7 +3539,7 @@ fn wide_recovery_matches_serial_at_tile_boundaries() {
     let layer = synthetic_layer();
     let mut initial = Cache::default();
     let mut draft = Cache::default();
-    for tile in 0..6 {
+    for tile in 0..12 {
         let bas = std::array::from_fn(|i| std::array::from_fn(|t| sample(tile * 6 + t)[i]));
         let rows: Vec<_> = (0..36).flat_map(|j| sample(36 * tile + j)).collect();
         let qkv = rows.as_chunks::<6>().0.to_vec();
@@ -3557,7 +3557,7 @@ fn wide_recovery_matches_serial_at_tile_boundaries() {
             full.resize(12288, [0.; 6]);
             layer.recover_reference(&mut expected, bas, &full, n);
             let mut live = draft.clone();
-            if keep == 36 {
+            if keep == 72 {
                 live.state = expected.state.clone();
                 live.history = expected.history.clone();
             }
