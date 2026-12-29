@@ -321,11 +321,12 @@ fn nano_suffix_replay() -> Result<()> {
     let decoy = [&seq[..], &[200, 101, 4, 9, 400, 401, 402, 403]].concat();
     let partial = [&seq[..5], &[400, 401, 402, 403]].concat();
     let twice = seq.repeat(2);
-    for (variant, copy, consensus) in [
-        ("base", false, false),
-        ("base", true, false),
-        ("qrox", true, false),
-        ("qrox", true, true),
+    for (variant, copy, mode) in [
+        ("base", false, "0"),
+        ("base", true, "0"),
+        ("qrox", true, "0"),
+        ("qrox", true, "1"),
+        ("qrox", true, "anchor"),
     ] {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut cmd = Command::new(&launcher);
@@ -338,7 +339,7 @@ fn nano_suffix_replay() -> Result<()> {
             .env("QROX_THREADS", "2")
             .env("QROX_NANO_MMAP", "1")
             .env_remove("QROX_NANO_COPY")
-            .env("QROX_NANO_CONSENSUS", if consensus { "1" } else { "0" })
+            .env("QROX_NANO_CONSENSUS", mode)
             .env_remove("QROX_NANO_MTP")
             .env_remove("QROX_ADAPT_COPY")
             .stdout(Stdio::null());
@@ -362,16 +363,49 @@ fn nano_suffix_replay() -> Result<()> {
             let count = |key: &str| t[key].as_u64().unwrap_or_default();
             let stats = (count("draft_n"), count("draft_n_accepted"));
             eprintln!(
-                "{variant} copy={copy} consensus={consensus} prefix={} drafts={stats:?} ms={}",
+                "{variant} copy={copy} consensus={mode} prefix={} drafts={stats:?} ms={}",
                 prefix.len(),
                 t["predicted_ms"]
             );
-            if !copy || prefix.is_empty() || (consensus && prefix != twice) {
+            if mode == "anchor" {
+                assert_eq!(stats, (0, 0));
+            } else if !copy || prefix.is_empty() || (mode == "1" && prefix != twice) {
                 assert_eq!(stats, (0, 0));
             } else if variant == "qrox" {
                 assert_eq!(stats, (7, accepted));
             } else {
                 assert!(stats.0 > 0);
+            }
+        }
+        if mode == "anchor" {
+            // The two example values and the current value differ in length.
+            // Token 9 is the delimiter sampled by the target.
+            for valid in [true, false] {
+                let mut example = seq[3..].to_vec();
+                if !valid {
+                    example[1] = 400;
+                }
+                let prompt = [
+                    &[1, 100, 101, 42][..],
+                    &example,
+                    &[100, 101, 51, 52],
+                    &example,
+                    &seq[..3],
+                ]
+                .concat();
+                let reply = post_json(
+                    port,
+                    "completion",
+                    json!({"prompt":prompt,"temperature":0,"n_predict":12,"cache_prompt":false,"return_tokens":true}),
+                )?;
+                assert_eq!(reply["tokens"], json!(&seq[3..]));
+                let t = &reply["timings"];
+                let count = |k: &str| t[k].as_u64().unwrap_or_default();
+                let stats = (count("draft_n"), count("draft_n_accepted"));
+                eprintln!("anchor valid={valid} stats={stats:?}");
+                // A wrong first guess is rejected. Once the target restores
+                // context, a second draft recovers five correct tokens.
+                assert_eq!(stats, if valid { (7, 7) } else { (14, 5) });
             }
         }
         server.finish()?;
@@ -409,9 +443,10 @@ fn nano_copy_real() -> Result<()> {
         r#"[{"city":"Paris","country":"France","population_rank":1},{"city":"Berlin","country":"Germany","population_rank":1},{"city":"Rome""#,
         "def is_even(x):\n    return x % 2 == 0\n\ndef is_odd(x):\n    return x % 2 == 1\n\ndef is_positive(x):\n    return",
         "The planets in order from the Sun are",
+        r#"[{"item":"tea","in_stock":true,"quantity":1},{"item":"green apples","in_stock":true,"quantity":2},{"item":"brown rice""#,
     ];
     let mut reference = Vec::new();
-    for mode in ["stock", "off", "suffix", "consensus", "repeat"] {
+    for mode in ["stock", "off", "suffix", "consensus", "anchor", "repeat"] {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut cmd = Command::new(nano_launcher()?);
         cmd.arg(&model)
@@ -431,10 +466,14 @@ fn nano_copy_real() -> Result<()> {
             .env_remove("QROX_ADAPT_COPY")
             .env(
                 "QROX_NANO_CONSENSUS",
-                if mode == "consensus" { "1" } else { "0" },
+                match mode {
+                    "consensus" => "1",
+                    "anchor" => "anchor",
+                    _ => "0",
+                },
             )
             .stdout(Stdio::null());
-        if matches!(mode, "suffix" | "consensus") {
+        if matches!(mode, "suffix" | "consensus" | "anchor") {
             cmd.env("QROX_NANO_COPY", "7");
         }
         let mut server = Server(cmd.spawn()?);

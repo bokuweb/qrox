@@ -181,3 +181,115 @@ mod tests {
         assert_eq!(continuation(&[7; 256], 7, 3), 255);
     }
 }
+/// Wait for the target to emit a delimiter after a variable-length field.
+/// Match two distinct previous values for that key and delimiter, or three
+/// exact two-token contexts. Never look past the current slot's history.
+pub fn anchored(h: &[i32], last: i32, depth: usize) -> &[i32] {
+    if depth == 0 || h.len() < 5 {
+        return &[];
+    }
+    let mut best: &[i32] = &[];
+    let exact = [h[h.len() - 1], last];
+    for gap in 0..=4 {
+        let Some(split) = h.len().checked_sub(gap + 2) else {
+            break;
+        };
+        let key = if gap == 0 {
+            &exact[..]
+        } else {
+            h.get(split..split + 2).unwrap_or_default()
+        };
+        let mut first = None;
+        let mut common: &[i32] = &[];
+        let mut matches = 0;
+        for (i, pair) in h.windows(2).enumerate().rev().skip(1) {
+            if pair != key {
+                continue;
+            }
+            let Some(tail) = h.get(i + 2..) else { continue };
+            let (value, following) = if gap == 0 {
+                (&[][..], tail)
+            } else {
+                let Some(j) = tail
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .take(4)
+                    .find_map(|(j, &v)| (v == last).then_some(j))
+                else {
+                    continue;
+                };
+                if i + 2 + j >= split {
+                    continue;
+                }
+                let value = tail.get(..j).unwrap_or_default();
+                if first == Some(value) {
+                    continue;
+                }
+                (value, tail.get(j + 1..).unwrap_or_default())
+            };
+            matches += 1;
+            if matches == 1 {
+                first = Some(value);
+                common = following.get(..depth).unwrap_or(following);
+            } else {
+                let n = common
+                    .iter()
+                    .zip(following)
+                    .take_while(|(x, y)| x == y)
+                    .count();
+                if n <= best.len() {
+                    break;
+                }
+                common = common.get(..n).unwrap_or_default();
+                if gap != 0 || matches == 3 {
+                    best = common;
+                    if best.len() == depth {
+                        return best;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// # Safety
+/// Same input and output buffer requirements as qrox_nano_consensus.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_anchored(
+    tokens: *const i32,
+    n: usize,
+    last: i32,
+    out: *mut i32,
+    capacity: usize,
+) -> usize {
+    if n == 0 || capacity == 0 {
+        return 0;
+    }
+    let draft = anchored(core::slice::from_raw_parts(tokens, n), last, capacity);
+    core::ptr::copy_nonoverlapping(draft.as_ptr(), out, draft.len());
+    draft.len()
+}
+
+#[test]
+fn anchor_waits_for_delimiter() {
+    let h = [
+        1, 2, 10, 3, 4, 5, 6, 1, 2, 11, 12, 3, 4, 5, 7, 1, 2, 13, 14, 15,
+    ];
+    assert!(anchored(&h[..19], 15, 7).is_empty());
+    assert_eq!(anchored(&h, 3, 7), &[4, 5]);
+    let mut out = [-1; 3];
+    let n = unsafe { qrox_nano_anchored(h.as_ptr(), h.len(), 3, out.as_mut_ptr().add(1), 1) };
+    assert_eq!((n, out), (1, [-1, 4, -1]));
+    assert!(anchored(&[1, 2, 9, 3, 4, 1, 2, 9, 3, 4, 1, 2, 11], 3, 7).is_empty());
+    assert!(anchored(&h, 3, 0).is_empty());
+}
+
+#[test]
+fn exact_anchor_requires_three_contexts() {
+    let h = [1, 2, 3, 4, 6, 1, 2, 3, 4, 7, 1, 2, 3, 4, 8, 1];
+    assert_eq!(anchored(&h, 2, 7), &[3, 4]);
+    assert!(anchored(&h[5..], 2, 7).is_empty());
+}
