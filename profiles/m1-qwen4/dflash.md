@@ -752,3 +752,23 @@ export QROX_FIRST_SHARD="${QROX_FIRST_SHARD:?}"
 QROX_COMPARE_SCAN=1 QROX_SCAN_COMMIT=1 cargo test --release --locked --bin qrox profile_live_gdn -- --ignored --nocapture
 QROX_COMPARE_SCAN=1 QROX_SCAN_COMMIT=1 QROX_SCAN_REJECT=1 cargo test --release --locked --bin qrox profile_live_gdn -- --ignored --nocapture
 ```
+
+## 確定した位置だけ補助モデルの履歴に追加する
+
+`QROX_DFLASH_LIVE_CONTEXT=1` は単独生成の DFlash2 で、前回の提案から1〜3位置だけ進んだときに、確定分だけを履歴の射影と5層の K/V 変換に通す。例えば先頭候補を棄却した場合、確定済みの起点1個だけを処理する。4位置以上では元の6位置単位の処理を使う。既定は無効。追加の重みは不要。6件並列には適用しない。
+
+DFlash2 の公開重みと、各回異なる合成の中間出力を使用。4スレッドで従来版と交互に36回実行し、先頭5回を除いた31回の中央値で比較。各回の追加分は全5層の K/V を有限かつビット一致で確認した。表は独立した3回の計測で得た時間比の中央値。測定区間は補助モデルの履歴更新のみ。
+
+| CPU | 1位置 | 2位置 | 3位置 |
+|---|---:|---:|---:|
+| [EPYC 9V74](https://github.com/bokuweb/qrox/actions/runs/52452254984) | 3.017 | 2.016 | 1.620 |
+| [Xeon 6975P-C](https://github.com/bokuweb/qrox/actions/runs/52452020413) | 3.726 | 2.463 | 1.876 |
+
+M1 Pro でも3回とも一致したが、同じ1位置の従来版が3.11〜22.98 msと負荷で大きく変動し、速度比較からは除外した。
+
+過去の story.ids の反復3ログで通常幅の試行も含む62回を合算すると、履歴更新は145.02 ms、候補生成から検証・復旧までの合計は20339.6 ms（履歴の割合は0.71%）。このうち各試行の初回は9位置で短縮対象外。2回目は1位置で今回の対象になる。いずれも最初の候補が外れた。先頭候補のスコア差は0.68と0.03で、既存の `QROX_DRAFT_MARGIN=1` ならどちらも検証を見送る条件に入る。実際に見送ると次の提案位置も変わる。同じ短文の反復であり、長文の採用率や生成速度を推定する根拠には使えない。
+
+```sh
+RAYON_NUM_THREADS=4 QROX_DFLASH=build/dflash/model.safetensors \
+  cargo test --release --locked --bin qrox profile_dflash_short_context -- --ignored --nocapture
+```

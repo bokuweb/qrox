@@ -1778,11 +1778,14 @@ mod tests {
     }
     #[test]
     fn rejected_tail_is_not_context() {
-        for keep in 1..=B {
+        for (keep, live) in (1..=B).flat_map(|n| [(n, false), (n, true)]) {
             let mut state = State::new(W + 8);
+            state.live_context = live;
             state.pending = vec![1.; B * T];
             state.pending[keep * T..].fill(99.);
             assert_eq!(state.committed(state.base + keep), keep);
+            let width = if live && keep <= 3 { keep } else { B };
+            assert_eq!(state.pending.len(), width * T);
             assert!(state.pending[..keep * T].iter().all(|x| *x == 1.));
             assert!(state.pending[keep * T..].iter().all(|x| *x == 0.));
         }
