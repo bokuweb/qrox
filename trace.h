@@ -209,11 +209,15 @@ static void qrox_read_down(const struct ggml_cgraph *g, int index, struct qrox_s
 
 // Match the next projection by routing tensor. Workers use the already
 // deduplicated up queue, so no separate pass over token IDs is needed.
-static const struct ggml_tensor * qrox_prefill_down(const struct ggml_cgraph *g, int index) {
+static const struct ggml_tensor * qrox_pipeline_down(const struct ggml_cgraph *g, int index, bool prefill, bool pair) {
     const struct ggml_tensor *cur=g->nodes[index], *up=cur->src[0], *ids=cur->src[2];
     if (up->type!=GGML_TYPE_MXFP4 || up->ne[0]!=768 || up->ne[1]!=4096 ||
         up->ne[2]<10 || up->ne[2]>512 || ids->type!=GGML_TYPE_I32 ||
-        ids->ne[0]!=10 || ids->ne[1]<=8 || !ggml_is_matrix(ids)) return NULL;
+        ids->ne[0]!=10 || !ggml_is_matrix(ids)) return NULL;
+    if (ids->ne[1]<=8) {
+        if (!pair || !up->data || !up->buffer || !ggml_is_contiguous(up) ||
+            strcmp(ggml_backend_buffer_name(up->buffer),"CPU_Mapped")!=0) return NULL;
+    } else if (!prefill) return NULL;
     for (int i=index+1;i<g->n_nodes;i++) {
         const struct ggml_tensor *n=g->nodes[i];
         if (n->op!=GGML_OP_MUL_MAT_ID) continue;

@@ -168,18 +168,27 @@ fn main() -> Result<()> {
     if !matches!(limit, 1 | 2 | 4 | 8) {
         return Err("QROX_PROBE_MAX_N must be 1, 2, 4 or 8".into());
     }
+    let min: usize = std::env::var("QROX_PROBE_MIN_N")
+        .unwrap_or_else(|_| "1".into())
+        .parse()?;
+    if !matches!(min, 1 | 2 | 4 | 8) || min > limit {
+        return Err("QROX_PROBE_MIN_N must be 1, 2, 4 or 8 and <= QROX_PROBE_MAX_N".into());
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(model) = std::env::args_os().nth(1) {
-        return pair::run(model, limit, fixture);
+        return pair::run(model, min, limit, fixture);
     }
-    if !probe(port, fixture, limit, "external")? {
+    if !probe(port, fixture, min, limit, "external")? {
         return Err("response mismatch".into());
     }
     Ok(())
 }
-fn probe(port: u16, fixture: bool, limit: usize, variant: &str) -> Result<bool> {
+fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> Result<bool> {
     let mut passed = true;
-    for n in [1, 2, 4, 8].into_iter().take_while(|n| *n <= limit) {
+    for n in [1, 2, 4, 8]
+        .into_iter()
+        .filter(|n| (min..=limit).contains(n))
+    {
         for tool in [false, true] {
             let start = Instant::now();
             let jobs: Vec<_> = (0..n)

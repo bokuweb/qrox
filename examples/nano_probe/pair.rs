@@ -73,7 +73,12 @@ impl Server {
         }
     }
 }
-pub(super) fn run(model: std::ffi::OsString, slots: usize, fixture: bool) -> Result<()> {
+pub(super) fn run(
+    model: std::ffi::OsString,
+    min: usize,
+    slots: usize,
+    fixture: bool,
+) -> Result<()> {
     let launcher = std::env::current_exe()?
         .parent()
         .and_then(|p| p.parent())
@@ -103,7 +108,7 @@ pub(super) fn run(model: std::ffi::OsString, slots: usize, fixture: bool) -> Res
         );
         server.ready(port, start)?;
         let startup = start.elapsed().as_millis();
-        let outcome = super::probe(port, fixture, slots, variant);
+        let outcome = super::probe(port, fixture, min, slots, variant);
         let rss = server.finish()?;
         println!(
             "{}",
@@ -177,7 +182,7 @@ fn nano_mtp_cache() -> Result<()> {
                 .collect::<Vec<_>>()
         });
         server.ready(port, Instant::now())?;
-        let passed = super::probe(port, true, 1, "external")?;
+        let passed = super::probe(port, true, 1, 1, "external")?;
         server.finish()?;
         assert!(passed);
         let lines = reader.join().unwrap();
