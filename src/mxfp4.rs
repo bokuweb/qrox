@@ -207,7 +207,7 @@ fn biased_dots(blocks: [&[u8; 17]; 4], a: &[i8; 32]) -> [i32; 4] {
     all(target_arch = "x86_64", target_feature = "avx2")
 ))]
 #[inline(always)]
-fn four<const K: usize>(tile: &[u8], x: &[Block], scales: &[f32; K]) -> [f32; 4] {
+fn four<const K: usize, const BIAS: bool>(tile: &[u8], x: &[Block], scales: &[f32; K]) -> [f32; 4] {
     let mut sums = [0f32; 4];
     for (k, a) in x.iter().take(K).enumerate() {
         let blocks: [&[u8; 17]; 4] = core::array::from_fn(|r| {
@@ -222,7 +222,11 @@ fn four<const K: usize>(tile: &[u8], x: &[Block], scales: &[f32; K]) -> [f32; 4]
             target_feature = "avx512vnni",
             target_feature = "avx512vbmi"
         ))]
-        let dots = biased_dots(blocks, &a.values);
+        let dots = if BIAS {
+            biased_dots(blocks, &a.values)
+        } else {
+            reduce4(blocks.map(|b| partial(&b[1..], &a.values)))
+        };
         #[cfg(not(all(
             target_arch = "x86_64",
             target_feature = "avx2",
@@ -305,13 +309,13 @@ pub fn matvec(weights: &[u8], x: &[Block], out: &mut [f32]) {
 #[inline(always)]
 fn apply(weights: &[u8], x: &[Block], out: &mut [f32], stride: usize) {
     if stride == 24 * 17 {
-        tile::<24>(weights, x, out)
+        tile::<24, true>(weights, x, out)
     } else {
-        tile::<128>(weights, x, out)
+        tile::<128, true>(weights, x, out)
     }
 }
 #[inline(always)]
-fn tile<const K: usize>(weights: &[u8], x: &[Block], out: &mut [f32]) {
+fn tile<const K: usize, const BIAS: bool>(weights: &[u8], x: &[Block], out: &mut [f32]) {
     let stride = K * 17;
     let mut scales = [0.; K];
     for (s, a) in scales.iter_mut().zip(x) {
@@ -324,7 +328,7 @@ fn tile<const K: usize>(weights: &[u8], x: &[Block], out: &mut [f32]) {
             all(target_arch = "aarch64", target_feature = "dotprod"),
             all(target_arch = "x86_64", target_feature = "avx2")
         ))]
-        let sums = four(tile, x, &scales);
+        let sums = four::<K, BIAS>(tile, x, &scales);
         #[cfg(not(any(
             all(target_arch = "aarch64", target_feature = "dotprod"),
             all(target_arch = "x86_64", target_feature = "avx2")
@@ -423,7 +427,7 @@ fn four_rows_all_packed_bytes() {
             }
         }
         let mut y = [0.; 4];
-        tile::<24>(&weights, &x, &mut y);
+        tile::<24, true>(&weights, &x, &mut y);
         for (row, value) in weights.chunks_exact(24 * 17).zip(y) {
             assert_eq!(value, reference(row, &x));
         }
@@ -728,5 +732,73 @@ fn zero_counts_respect_block_boundaries() {
     for n in 1..=2 {
         unsafe { qrox_nano_zeros(x.as_ptr(), counts.as_mut_ptr()) };
         assert_eq!(counts, [4093 * n, 253 * n, 126 * n]);
+    }
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "avx512bw",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi"
+))]
+#[test]
+#[ignore = "synthetic Nano expert timing"]
+fn profile_experts() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    #[inline(never)]
+    fn run<const K: usize, const BIAS: bool>(w: &[u8], x: &[Block], out: &mut [f32]) {
+        for (weights, y) in w.chunks_exact(16 * K * 17).zip(out.chunks_exact_mut(16)) {
+            tile::<K, BIAS>(weights, x, y);
+        }
+    }
+    fn compare<const K: usize>(rows: usize, experts: usize) {
+        let n = rows * experts;
+        let mut w = vec![0u8; n * K * 17];
+        for (i, b) in w.chunks_exact_mut(17).enumerate() {
+            b[0] = 115 + (i % 16) as u8;
+            for (j, v) in b[1..].iter_mut().enumerate() {
+                *v = (i * 71 + j * 149) as u8;
+            }
+        }
+        let x = core::array::from_fn::<_, K, _>(|k| Block {
+            scale: 0x2600u16.to_le_bytes(),
+            values: core::array::from_fn(|i| (i * 31 + k * 83) as i8),
+        });
+        let mut outputs = [vec![f32::NAN; n], vec![f32::NAN; n]];
+        let mut times = [Vec::new(), Vec::new()];
+        for r in 0..18 {
+            for i in [r % 2, 1 - r % 2] {
+                let start = Instant::now();
+                if i == 0 {
+                    run::<K, false>(&w, &x, &mut outputs[i]);
+                } else {
+                    run::<K, true>(&w, &x, &mut outputs[i]);
+                }
+                black_box(&outputs[i]);
+                if r >= 2 {
+                    times[i].push(start.elapsed().as_nanos());
+                }
+            }
+        }
+        assert!(outputs[0]
+            .iter()
+            .zip(&outputs[1])
+            .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        let [old, bias] = times.map(|mut t| {
+            t.sort_unstable();
+            (t[7] + t[8]) as f64 / (2 * n) as f64
+        });
+        println!(
+            "MXFP4 K={K} experts={experts} ns/row old={old:.1} bias={bias:.1} speedup={:.3}",
+            old / bias
+        );
+    }
+    for experts in [1, 32] {
+        compare::<24>(4096, experts);
+        compare::<128>(768, experts);
     }
 }

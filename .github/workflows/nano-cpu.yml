@@ -17,4 +17,4 @@ jobs:
           rustc -C target-cpu=native --print cfg | grep -E 'avx512|f16c|avx2|sse2'
           rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
           ./nano-tests mxfp4:: q8::nano --test-threads=1
-          ./nano-tests q8::nano8::profile_ --ignored --nocapture --test-threads=1
+          ./nano-tests q8::nano8::profile_ mxfp4::profile_ --ignored --nocapture --test-threads=1
