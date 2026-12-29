@@ -2078,20 +2078,49 @@ pub unsafe extern "C" fn qrox_nano_wide(
         6 => project::<6>(weights, inputs, y, stride, blocks, n),
         7 => project::<7>(weights, inputs, y, stride, blocks, n),
         8 => {
-            // Keep both passes over the same row close together in L1.
-            for i in 0..n {
-                let row = weights.get_unchecked(i * blocks..(i + 1) * blocks);
-                for half in 0..2 {
-                    let x = inputs.get_unchecked(half * 4 * blocks..(half + 1) * 4 * blocks);
-                    let mut values = [0.; 4];
-                    rows::<4>(x, row, &mut values);
-                    for (c, value) in values.into_iter().enumerate() {
-                        y.add((half * 4 + c) * stride + i).write(value);
-                    }
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            if n == 96 && nano8::cpu() == nano8::Cpu::Amd1a {
+                // 3072 output rows / 32 workers. Width and column count
+                // were checked above, and the fixed 96-block case returned.
+                match blocks {
+                    24 => return nano8::extra::<24>(weights, x, y, stride),
+                    48 => return nano8::extra::<48>(weights, x, y, stride),
+                    128 => return nano8::extra::<128>(weights, x, y, stride),
+                    384 => return nano8::extra::<384>(weights, x, y, stride),
+                    _ => {}
                 }
             }
+            wide_split_eight(weights, inputs, y, n, stride, blocks);
         }
         _ => {}
+    }
+}
+
+unsafe fn wide_split_eight(
+    weights: &[Block],
+    inputs: &[Block],
+    y: *mut f32,
+    n: usize,
+    stride: usize,
+    blocks: usize,
+) {
+    // Keep both passes over the same row close together in L1.
+    for i in 0..n {
+        let row = weights.get_unchecked(i * blocks..(i + 1) * blocks);
+        for half in 0..2 {
+            let x = inputs.get_unchecked(half * 4 * blocks..(half + 1) * 4 * blocks);
+            let mut values = [0.; 4];
+            rows::<4>(x, row, &mut values);
+            for (c, value) in values.into_iter().enumerate() {
+                y.add((half * 4 + c) * stride + i).write(value);
+            }
+        }
     }
 }
 

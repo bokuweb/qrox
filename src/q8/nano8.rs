@@ -16,7 +16,7 @@ fn one_for(model: Cpu, w: &[Block], x: &[Block; 96], out: &mut [f32]) {
     if model == Cpu::Amd19 && out.len() == 8192 {
         matvec_rows::<8>(w, x, out);
     } else if model == Cpu::Amd1a && (24..=288).contains(&out.len()) && out.len() % 8 == 0 {
-        single_zmm::<4>(w, x, out);
+        single_zmm::<4, 96>(w, x, out);
     } else {
         single_ymm(w, x, out);
     }
@@ -97,7 +97,7 @@ fn single_dispatch_boundaries() {
         assert!(matvec(&w[..n * 96], &x, &mut expected[..n]));
         if n % 8 == 0 {
             let mut paired = [f32::NAN; 289];
-            single_zmm::<4>(&w[..n * 96], &x, &mut paired[..n]);
+            single_zmm::<4, 96>(&w[..n * 96], &x, &mut paired[..n]);
             assert!(paired[..n]
                 .iter()
                 .zip(expected)
@@ -199,6 +199,51 @@ pub(super) unsafe fn project<const C: usize>(
         paired::<2, C, 96>(w, inputs, y, stride);
     } else {
         paired::<1, C, 96>(w, inputs, y, stride);
+    }
+}
+
+// Same layout as project with eight columns and K blocks per row.
+// The largest input panel (K=384) uses 108 KiB of private scratch.
+pub(super) unsafe fn extra<const K: usize>(
+    w: &[Block],
+    x: *const Block,
+    y: *mut f32,
+    stride: usize,
+) {
+    paired::<2, 8, K>(w, &*x.cast::<[[Block; K]; 8]>(), y, stride);
+}
+
+#[test]
+fn extra_dispatch_boundaries() {
+    extern crate std;
+    use std::{vec, vec::Vec};
+    let block = |i: usize| Block {
+        scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
+    };
+    for k in [24, 48, 128, 384] {
+        let x: Vec<_> = (0..8 * k).map(|i| block(i + 373)).collect();
+        for n in [95, 96, 97] {
+            let w: Vec<_> = (0..n * k).map(block).collect();
+            let stride = n + 3;
+            let mut expected = vec![f32::NAN; 8 * stride];
+            let mut actual = expected.clone();
+            unsafe {
+                wide_split_eight(&w, &x, expected.as_mut_ptr().add(1), n, stride, k);
+                qrox_nano_wide(
+                    w.as_ptr(),
+                    x.as_ptr(),
+                    actual.as_mut_ptr().add(1),
+                    n,
+                    8,
+                    stride,
+                    k,
+                );
+            }
+            for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "k={k} n={n} i={i}");
+            }
+        }
     }
 }
 
@@ -311,7 +356,7 @@ unsafe fn eight<const R: usize>(w: &[Block], x: &[[Block; 96]; 8], y: *mut f32, 
 fn profile_extra() {
     extern crate std;
     use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
-    fn compare<const K: usize>() {
+    fn compare<const K: usize, const SINGLE: bool>() {
         let block = |i: usize| Block {
             scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
             values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
@@ -320,7 +365,8 @@ fn profile_extra() {
             core::array::from_fn(|c| core::array::from_fn(|k| block(91 * c + k)));
         let n = 96;
         let w: Vec<_> = (0..n * K).map(block).collect();
-        let mut outputs = core::array::from_fn::<_, 3, _>(|_| vec![f32::NAN; n * 8]);
+        let mut outputs =
+            core::array::from_fn::<_, 3, _>(|_| vec![f32::NAN; n * if SINGLE { 1 } else { 8 }]);
         let mut times = [Vec::new(), Vec::new(), Vec::new()];
         let reps = 196608 / (n * K);
         for round in 0..18 {
@@ -329,11 +375,24 @@ fn profile_extra() {
                 let out = outputs[j].as_mut_ptr();
                 let start = Instant::now();
                 for _ in 0..reps {
-                    unsafe {
+                    if SINGLE {
+                        let y = &mut outputs[j];
                         match j {
-                            0 => qrox_nano_wide(w.as_ptr(), x.as_ptr().cast(), out, n, 8, n, K),
-                            1 => paired::<1, 8, K>(&w, &x, out, n),
-                            _ => paired::<2, 8, K>(&w, &x, out, n),
+                            0 => {
+                                matvec(&w, &x[0], y);
+                            }
+                            1 => {
+                                matvec_rows::<8>(&w, &x[0], y);
+                            }
+                            _ => single_zmm::<4, K>(&w, &x[0], y),
+                        }
+                    } else {
+                        unsafe {
+                            match j {
+                                0 => wide_split_eight(&w, x.as_flattened(), out, n, n, K),
+                                1 => paired::<1, 8, K>(&w, &x, out, n),
+                                _ => paired::<2, 8, K>(&w, &x, out, n),
+                            }
                         }
                     }
                     black_box(&outputs[j]);
@@ -353,12 +412,20 @@ fn profile_extra() {
             v.sort_by(f64::total_cmp);
             v[7]
         });
-        println!("extra k={} ns/row split={old:.1} pair1={one:.1} pair2={two:.1} speedup1={:.3} speedup2={:.3}",K*32,old/one,old/two);
+        if SINGLE {
+            println!("single-extra k={} ns/row base={old:.1} ymm={one:.1} zmm={two:.1} speedup1={:.3} speedup2={:.3}",K*32,old/one,old/two);
+        } else {
+            println!("extra k={} ns/row split={old:.1} pair1={one:.1} pair2={two:.1} speedup1={:.3} speedup2={:.3}",K*32,old/one,old/two);
+        }
     }
-    compare::<24>();
-    compare::<48>();
-    compare::<128>();
-    compare::<384>();
+    compare::<24, false>();
+    compare::<24, true>();
+    compare::<48, false>();
+    compare::<48, true>();
+    compare::<128, false>();
+    compare::<128, true>();
+    compare::<384, false>();
+    compare::<384, true>();
 }
 
 #[test]
@@ -453,11 +520,15 @@ fn dispatch_boundaries() {
 // Two independent output rows per ZMM. Keep the original GGUF layout
 // and reduce each half in the same order as the YMM single-column path.
 #[inline(never)]
-fn single_zmm<const P: usize>(w: &[Block], x: &[impl Activation; 96], y: &mut [f32]) {
-    assert_eq!(w.len(), y.len() * 96);
+fn single_zmm<const P: usize, const K: usize>(
+    w: &[Block],
+    x: &[impl Activation; K],
+    y: &mut [f32],
+) {
+    assert_eq!(w.len(), y.len() * K);
     assert_eq!(y.len() % (2 * P), 0);
-    for (tile, out) in w.chunks_exact(192 * P).zip(y.chunks_exact_mut(2 * P)) {
-        // Each full tile contains P pairs of complete 96-block rows.
+    for (tile, out) in w.chunks_exact((2 * K) * P).zip(y.chunks_exact_mut(2 * P)) {
+        // Each full tile contains P pairs of complete K-block rows.
         unsafe {
             let mut acc = [_mm512_setzero_ps(); P];
             for (k, b) in x.iter().enumerate() {
@@ -466,8 +537,8 @@ fn single_zmm<const P: usize>(w: &[Block], x: &[impl Activation; 96], y: &mut [f
                 let bias = _mm512_broadcast_i64x4(b.bias(v));
                 let dx = _mm512_set1_ps(b.factor());
                 for (r, sum) in acc.iter_mut().enumerate() {
-                    let lo = tile.get_unchecked(r * 192 + k);
-                    let hi = tile.get_unchecked(r * 192 + k + 96);
+                    let lo = tile.get_unchecked(r * (2 * K) + k);
+                    let hi = tile.get_unchecked(r * (2 * K) + k + K);
                     let pair = _mm512_inserti64x4::<1>(
                         _mm512_castsi256_si512(_mm256_loadu_si256(lo.values.as_ptr().cast())),
                         _mm256_loadu_si256(hi.values.as_ptr().cast()),
@@ -526,9 +597,9 @@ fn profile_single() {
                         _ => {
                             match j {
                                 4 => single_ymm(&w, &x, y),
-                                5 => single_zmm::<2>(&w, &x, y),
-                                6 => single_zmm::<4>(&w, &x, y),
-                                _ => single_zmm::<4>(&w, &prepare(&x), y),
+                                5 => single_zmm::<2, 96>(&w, &x, y),
+                                6 => single_zmm::<4, 96>(&w, &x, y),
+                                _ => single_zmm::<4, 96>(&w, &prepare(&x), y),
                             }
                             true
                         }
