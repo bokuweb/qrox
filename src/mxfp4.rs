@@ -1,5 +1,5 @@
 //! Direct GGUF MXFP4 x Q8_0. Low nibbles precede high nibbles.
-use crate::q8::{half, Block};
+use crate::q8::{half, Activation, Block};
 const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 #[inline(always)]
@@ -210,7 +210,7 @@ fn tile<const K: usize>(weights: &[u8], x: &[Block], out: &mut [f32]) {
     let stride = K * 17;
     let mut scales = [0.; K];
     for (s, a) in scales.iter_mut().zip(x) {
-        *s = half(a.scale)
+        *s = a.factor()
     }
     let mut tiles = weights.chunks_exact(4 * stride);
     let mut dst = out.chunks_exact_mut(4);
@@ -378,7 +378,7 @@ unsafe fn batch<const N: usize, const K: usize>(
     let mut dx = [[0f32; N]; K];
     for (k, d) in dx.iter_mut().enumerate() {
         for c in 0..N {
-            d[c] = half(xs[c][k].scale);
+            d[c] = xs[c][k].factor();
         }
     }
     let first = 0;

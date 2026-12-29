@@ -92,7 +92,7 @@ impl Single {
 fn lane_correction(x: &[i8; 32]) -> [i32; 8] {
     core::array::from_fn(|i| -128 * x[4 * i..4 * i + 4].iter().map(|&v| v as i32).sum::<i32>())
 }
-trait Activation {
+pub(crate) trait Activation {
     fn bytes(&self) -> &[i8; 32];
     fn factor(&self) -> f32;
     #[cfg(all(
@@ -1071,6 +1071,24 @@ mod tests {
         assert!(!matvec6(&w[..34], &x, &mut y));
         assert!(!matvec6(&[], &[], &mut y));
     }
+    #[test]
+    fn activation_factor_matches_every_finite_half() {
+        for bits in 0..=u16::MAX {
+            if bits & 0x7c00 == 0x7c00 {
+                continue;
+            }
+            let block = Block {
+                scale: bits.to_le_bytes(),
+                values: [0; 32],
+            };
+            assert_eq!(
+                block.factor().to_bits(),
+                scale(&block).to_bits(),
+                "{bits:04x}"
+            );
+        }
+    }
+
     #[test]
     fn half_scale() {
         for (h, v) in [
