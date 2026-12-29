@@ -5,6 +5,50 @@ pub fn pack16(src: &[u8], dst: &mut [u8]) -> bool {
     if src.len() != dst.len() || !matches!(src.len(), 6528 | 34816) {
         return false;
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Both accepted lengths contain 16 complete rows of 17-byte blocks.
+        unsafe {
+            transpose(src.as_ptr(), dst.as_mut_ptr(), src.len() / 272);
+        }
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    scalar_pack(src, dst)
+}
+
+// Load each row's 16 quants together, then transpose four rows of dwords
+// into contiguous stores. Each iteration writes one complete 272-byte group.
+#[cfg(target_arch = "x86_64")]
+unsafe fn transpose(src: *const u8, dst: *mut u8, blocks: usize) {
+    use core::arch::x86_64::*;
+    let stride = blocks * 17;
+    for i in 0..blocks {
+        let group = dst.add(272 * i);
+        for r in (0..16).step_by(4) {
+            let p = src.add(stride * r + 17 * i);
+            for j in 0..4 {
+                *group.add(256 + r + j) = *p.add(stride * j);
+            }
+            let a = _mm_loadu_si128(p.add(1).cast());
+            let b = _mm_loadu_si128(p.add(1 + stride).cast());
+            let c = _mm_loadu_si128(p.add(1 + 2 * stride).cast());
+            let d = _mm_loadu_si128(p.add(1 + 3 * stride).cast());
+            let ab = _mm_unpacklo_epi32(a, b);
+            let cd = _mm_unpacklo_epi32(c, d);
+            let ef = _mm_unpackhi_epi32(a, b);
+            let gh = _mm_unpackhi_epi32(c, d);
+            let y = group.add(4 * r);
+            _mm_storeu_si128(y.cast(), _mm_unpacklo_epi64(ab, cd));
+            _mm_storeu_si128(y.add(64).cast(), _mm_unpackhi_epi64(ab, cd));
+            _mm_storeu_si128(y.add(128).cast(), _mm_unpacklo_epi64(ef, gh));
+            _mm_storeu_si128(y.add(192).cast(), _mm_unpackhi_epi64(ef, gh));
+        }
+    }
+}
+
+#[cfg(any(test, not(target_arch = "x86_64")))]
+pub(super) fn scalar_pack(src: &[u8], dst: &mut [u8]) -> bool {
     let stride = src.len() / 16;
     for (r, row) in src.chunks_exact(stride).take(16).enumerate() {
         for (b, group) in row.chunks_exact(17).zip(dst.chunks_exact_mut(272)) {
@@ -106,6 +150,9 @@ fn byte_layout() {
             *b = (i * 71 + i / 29) as u8;
         }
         assert!(pack16(&src[..n], &mut dst[..n]));
+        let mut expected = [0u8; 34816];
+        assert!(scalar_pack(&src[..n], &mut expected[..n]));
+        assert_eq!(&dst[..n], &expected[..n]);
         for i in 0..n {
             let row = i / (17 * k);
             let block = i / 17 % k;

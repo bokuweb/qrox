@@ -819,6 +819,32 @@ fn profile_experts() {
             assert!(packed::pack16(src, dst));
         }
         let pack_ms = start.elapsed().as_secs_f64() * 1000.;
+        if experts == 32 {
+            let mut times = [Vec::new(), Vec::new()];
+            for r in 0..8 {
+                for mode in [r % 2, 1 - r % 2] {
+                    let start = Instant::now();
+                    for (src, dst) in w.chunks_exact(K * 272).zip(data.chunks_exact_mut(K * 272)) {
+                        assert!(if mode == 0 {
+                            packed::scalar_pack(src, dst)
+                        } else {
+                            packed::pack16(src, dst)
+                        });
+                    }
+                    black_box(&data);
+                    times[mode].push(start.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+            let [old, new] = times.map(|mut v| {
+                v.sort_by(f64::total_cmp);
+                (v[3] + v[4]) / 2.
+            });
+            println!(
+                "pack16 K={K} MiB={} scalar_ms={old:.3} simd_ms={new:.3} ratio={:.3}",
+                w.len() >> 20,
+                old / new
+            );
+        }
         let mut outputs = core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; n]);
         let mut times = core::array::from_fn::<_, 4, _>(|_| Vec::new());
         for r in 0..24 {
