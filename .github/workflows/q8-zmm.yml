@@ -145,6 +145,7 @@ jobs:
             for i in 1 2 3; do
               cargo test --release --locked --bin qrox -- shape_dispatch calibrate_and_split --nocapture --test-threads=1
             done
+            QROX_PROFILE_HC_PAIRS=1 cargo test --release --locked --bin qrox profile_hc6_stream -- --ignored --nocapture
             exit 0
           fi
           if [ "${{ inputs.head_only }}" = "true" ]; then

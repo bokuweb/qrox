@@ -1654,12 +1654,14 @@ fn profile_hc6_stream() {
     });
     pool.install(|| {
         let mut mixes: Vec<_> = (0..80).map(|_| hc_fixture().0).collect();
+        let pairs = std::env::var_os("QROX_PROFILE_HC_PAIRS").is_some();
         let start = Instant::now();
-        let bytes: usize = mixes.iter_mut().map(|m| m.pack16(true, true)).sum();
+        let bytes: usize = mixes.iter_mut().map(|m| m.pack16(!pairs, !pairs)).sum();
         let pack_ms = start.elapsed().as_millis();
-        assert_eq!(bytes, 80 * 4456448);
-        let mut times = [vec![], vec![], vec![]];
-        for t in 0..21 {
+        assert_eq!(bytes, if pairs { 0 } else { 80 * 4456448 });
+        let modes = if pairs { 4 } else { 3 };
+        let mut times = vec![vec![]; modes];
+        for t in 0..7 * modes {
             let inputs: Vec<[Residual; 6]> = (0..80)
                 .map(|j| {
                     std::array::from_fn(|i| {
@@ -1668,11 +1670,18 @@ fn profile_hc6_stream() {
                 })
                 .collect();
             let mut reference: Option<Vec<Branch>> = None;
-            for offset in 0..3 {
-                let mode = (t + offset) % 3;
-                FUSE_GATE6.set(mode != 0);
-                for m in &mut mixes {
-                    assert_eq!(m.pack16(mode == 2, mode == 2), 0);
+            for offset in 0..modes {
+                let mode = (t + offset) % modes;
+                if pairs {
+                    pool.broadcast(|_| {
+                        FUSE_GATE6.set(mode >= 2);
+                        crate::parallel::vnni::SHAPES.set(Some([3 + mode % 2, 3, 3]));
+                    });
+                } else {
+                    FUSE_GATE6.set(mode != 0);
+                    for m in &mut mixes {
+                        assert_eq!(m.pack16(mode == 2, mode == 2), 0);
+                    }
                 }
                 let mut out = Vec::with_capacity(480);
                 let start = Instant::now();
@@ -1680,7 +1689,7 @@ fn profile_hc6_stream() {
                     out.extend(m.mix6_parallel(x));
                 }
                 let us = start.elapsed().as_micros();
-                if t >= 3 {
+                if t >= modes {
                     times[mode].push(us);
                 }
                 if let Some(expected) = &reference {
@@ -1689,7 +1698,7 @@ fn profile_hc6_stream() {
                     reference = Some(out);
                 }
             }
-            if t == 20 {
+            if !pairs && t == 20 {
                 let mut released = 0;
                 for m in &mut mixes {
                     m.pack16(true, true);
@@ -1705,13 +1714,20 @@ fn profile_hc6_stream() {
                 }
             }
         }
-        let med = times.map(|mut v| {
-            v.sort_unstable();
-            (v[8] + v[9]) as f64 / 2.
-        });
-        println!(
-            "hc6_stream_bytes={bytes} pack_ms={pack_ms} threads=4 base_fused_panel_us={med:?}"
-        );
+        let med: Vec<_> = times
+            .into_iter()
+            .map(|mut v| {
+                v.sort_unstable();
+                let mid = v.len() / 2;
+                (v[mid - 1] + v[mid]) as f64 / 2.
+            })
+            .collect();
+        let labels = if pairs {
+            "zmm4_pairs_fused_zmm4_fused_pairs"
+        } else {
+            "base_fused_panel"
+        };
+        println!("hc6_stream_bytes={bytes} pack_ms={pack_ms} threads=4 {labels}_us={med:?}");
     });
 }
 
