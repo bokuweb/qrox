@@ -1071,14 +1071,34 @@ pub struct Cache {
     recorded: usize,
     #[cfg(feature = "runtime")]
     previous: Vec<f32>,
+    // Spare history while the first (already committed) input runs in place.
+    #[cfg(feature = "runtime")]
+    first_history: Option<Vec<[f32; 3]>>,
     #[cfg(feature = "runtime")]
     projected: Vec<([[f32; 6]; 64], Vec<[f32; 6]>)>,
 }
 
 #[cfg(feature = "runtime")]
 impl Cache {
+    fn needs_step(&self) -> bool {
+        self.recording
+            && self.recorded > usize::from(self.first_history.is_some())
+            && self.recorded < self.lazy_width
+    }
+
     fn record_column(&mut self, i: usize, bas: &[[f32; 6]; 64], qkvzs: &[[f32; 6]]) {
-        let t = self.recorded;
+        let mut t = self.recorded;
+        if let Some(history) = &mut self.first_history {
+            if t == 0 {
+                self.recorded = 1;
+                return;
+            }
+            if t == 1 {
+                history.clone_from(&self.history.past);
+                std::mem::swap(&mut self.previous, &mut self.state.0);
+            }
+            t -= 1;
+        }
         if self.lazy_width != 0 {
             debug_assert!(t < self.lazy_width);
             self.lane = i;
@@ -1100,11 +1120,21 @@ impl Cache {
     }
 }
 
-#[cfg(feature = "runtime")]
-pub(super) fn checkpoint<const N: usize>(
+#[cfg(all(test, feature = "runtime"))]
+fn checkpoint<const N: usize>(
     current: &mut [[Cache; N]],
     saved: &mut Vec<[Cache; N]>,
     direct: bool,
+) {
+    checkpoint_at(current, saved, direct, false);
+}
+
+#[cfg(feature = "runtime")]
+pub(super) fn checkpoint_at<const N: usize>(
+    current: &mut [[Cache; N]],
+    saved: &mut Vec<[Cache; N]>,
+    direct: bool,
+    after_first: bool,
 ) {
     use rayon::prelude::*;
     let direct = direct && crate::parallel::active();
@@ -1121,6 +1151,11 @@ pub(super) fn checkpoint<const N: usize>(
                 // Keep the original matrix read-only until commit. Verification
                 // fills the other buffer as it computes the first update.
                 assert!(live.previous.is_empty());
+                if after_first && N == 6 {
+                    live.first_history = Some(std::mem::take(&mut old.history.past));
+                    live.previous = std::mem::take(&mut old.state.0);
+                    continue;
+                }
                 live.previous =
                     std::mem::replace(&mut live.state.0, std::mem::take(&mut old.state.0));
             } else {
@@ -1491,11 +1526,21 @@ impl Layer {
         if !cache.previous.is_empty() {
             before.state.0 = std::mem::take(&mut cache.previous);
         }
+        let start = if let Some(history) = cache.first_history.take() {
+            assert!(width >= 2);
+            before.history.past = history;
+            1
+        } else {
+            0
+        };
         if keep < width {
             cache.restore(before);
+            let keep = keep - start;
             // Recurrence crosses tile boundaries. Retain only the verified
             // prefix, with no repeated model projections or expert reads.
-            if !cache.steps.is_empty() {
+            if keep == 0 {
+                // The saved checkpoint already includes the entire prefix.
+            } else if !cache.steps.is_empty() {
                 self.recover_lane(cache, keep);
             } else {
                 let tiles = std::mem::take(&mut cache.projected);
@@ -1866,7 +1911,9 @@ impl Layer {
             );
             #[cfg(feature = "runtime")]
             if !cache.history.serial && crate::parallel::active() {
-                if cache.recorded == 1 && !cache.previous.is_empty() {
+                if cache.recorded == 1 + usize::from(cache.first_history.is_some())
+                    && !cache.previous.is_empty()
+                {
                     return self.direct_heads(cache, &[inp], 1)[0];
                 }
                 return self.packed_heads(&mut cache.state, &inp);
@@ -1911,11 +1958,7 @@ impl Layer {
             // The output gate is not needed for state recovery.
             qkvzs.truncate(8192);
             caches[0].projected.push((bas, qkvzs));
-        } else if !sequential
-            && caches
-                .iter()
-                .any(|c| c.recording && c.recorded < c.lazy_width)
-        {
+        } else if !sequential && caches.iter().any(|c| c.needs_step()) {
             // Share each step across lanes. Only a full acceptance keeps
             // the final step, and it already has the correct live state.
             qkvzs.truncate(8192);
@@ -1923,10 +1966,7 @@ impl Layer {
                 ba: bas,
                 qkv: qkvzs.into_boxed_slice(),
             });
-            for c in caches
-                .iter_mut()
-                .filter(|c| c.recording && c.recorded < c.lazy_width)
-            {
+            for c in caches.iter_mut().filter(|c| c.needs_step()) {
                 c.steps.push(step.clone());
             }
         }
@@ -3180,6 +3220,7 @@ fn profile_direct_checkpoint() {
         let mut saved = [Vec::new(), Vec::new()];
         let mut times = [Vec::new(), Vec::new()];
         let lazy = std::env::var("QROX_PROFILE_LAZY").ok();
+        let shifted = std::env::var("QROX_PROFILE_AFTER_FIRST").ok();
         let mut reference = Vec::new();
         for rep in 0..20 {
             let xs: Vec<[[f32; 2048]; 6]> = (0..N * tiles)
@@ -3190,14 +3231,20 @@ fn profile_direct_checkpoint() {
                 let mut results = Vec::with_capacity(xs.len());
                 let start = Instant::now();
                 let direct = transpose.unwrap_or(lazy.is_some() || m == 1);
-                checkpoint(&mut live[m], &mut saved[m], direct);
+                checkpoint_at(
+                    &mut live[m],
+                    &mut saved[m],
+                    direct,
+                    m == 1 && shifted.is_some(),
+                );
                 for c in &mut live[m][0] {
                     c.recording = true;
-                    c.lazy_width = if lazy.is_some() && m == 1 {
-                        6 * tiles
-                    } else {
-                        0
-                    };
+                    c.lazy_width =
+                        if lazy.is_some() && shifted.as_deref().map_or(m == 1, |v| v == "lazy") {
+                            6 * tiles
+                        } else {
+                            0
+                        };
                     c.temporal = tuned || (transpose.is_some() && m == 1);
                     assert_eq!(c.previous.is_empty(), !direct);
                 }
@@ -3222,7 +3269,9 @@ fn profile_direct_checkpoint() {
                     layer.commit(
                         &mut live[m][0][i],
                         &mut saved[m][0][i],
-                        if lazy.as_deref() == Some("full")
+                        if lazy.as_deref() == Some("first") {
+                            1
+                        } else if lazy.as_deref() == Some("full")
                             || (lazy.as_deref() == Some("one") && i != rep % 6)
                         {
                             6 * tiles
@@ -3776,6 +3825,11 @@ fn twelve_column_recovery_matches_serial_at_every_rejection() {
     let mut reference = Cache::default();
     let mut expected = Vec::new();
     let lane = 4;
+    let mut shifted = Cache {
+        first_history: Some(Vec::new()),
+        previous: State::default().0,
+        ..Cache::default()
+    };
     for t in 0..12 {
         let values = sample(t);
         let scatter = |v| {
@@ -3792,12 +3846,21 @@ fn twelve_column_recovery_matches_serial_at_every_rejection() {
             .map(scatter)
             .collect();
         draft.record_column(lane, &bas, &qkv);
+        shifted.record_column(lane, &bas, &qkv);
         let serial = qkv.iter().map(|row| [row[lane]; 6]).collect::<Vec<_>>();
         layer.recover_reference(&mut reference, &bas.map(|row| [row[lane]; 6]), &serial, 1);
         expected.push(reference.clone());
+        if t == 0 {
+            shifted.state = reference.state.clone();
+            shifted.history = reference.history.clone();
+        }
     }
     assert_eq!(draft.projected.len(), 2);
     for (i, want) in expected.iter().enumerate().take(11) {
+        let mut early = shifted.clone();
+        layer.commit(&mut early, &mut Cache::default(), i + 1);
+        assert!(early.state.0 == want.state.0 && early.history.past == want.history.past);
+        assert!(early.first_history.is_none() && early.previous.is_empty());
         let mut live = draft.clone();
         layer.commit(&mut live, &mut Cache::default(), i + 1);
         assert!(

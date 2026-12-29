@@ -2,6 +2,10 @@ name: Rust GDN and router AVX-512
 on:
   workflow_dispatch:
     inputs:
+      after_first:
+        description: Compare GDN checkpoints before and after the committed input
+        type: boolean
+        default: false
       aligned:
         description: Compare aligned and interleaved GDN activations
         type: boolean
@@ -44,10 +48,10 @@ jobs:
             echo "AVX-512 unavailable, only portable checkpoint tests supported"
           fi
       - uses: actions/checkout@v4
-        if: inputs.lazy12 || inputs.checkpoint || steps.cpu.outputs.supported == 'true'
+        if: inputs.after_first || inputs.lazy12 || inputs.checkpoint || steps.cpu.outputs.supported == 'true'
         with:
           persist-credentials: false
-      - if: inputs.lazy12 || inputs.checkpoint || steps.cpu.outputs.supported == 'true'
+      - if: inputs.after_first || inputs.lazy12 || inputs.checkpoint || steps.cpu.outputs.supported == 'true'
         env:
           RUSTFLAGS: -C target-cpu=native
         run: |
@@ -56,6 +60,19 @@ jobs:
             cargo test --release --locked --lib aligned_bits
             for rep in 1 2; do
               cargo test --release --locked --bin qrox profile_six_panels -- --ignored --nocapture
+            done
+            exit 0
+          fi
+          if [[ "${{ inputs.after_first }}" == true ]]; then
+            cargo test --release --locked --bin qrox twelve_column_recovery_matches_serial
+            export QROX_PROFILE_LAZY12=1
+            for rep in 1 2 3; do
+              for layout in copied lazy; do
+                for mode in first full mixed one; do
+                  echo "rep=$rep layout=$layout mode=$mode"
+                  QROX_PROFILE_AFTER_FIRST=$layout QROX_PROFILE_LAZY=$mode cargo test --release --locked --bin qrox profile_direct_checkpoint -- --ignored --nocapture
+                done
+              done
             done
             exit 0
           fi

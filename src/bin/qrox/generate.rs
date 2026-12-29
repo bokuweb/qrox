@@ -174,6 +174,7 @@ struct Execution {
     pipeline32: bool,
     pipeline6: bool,
     lazy_recovery: bool,
+    after_first: bool,
     temporal: bool,
     temporal6: bool,
     stripe: bool,
@@ -538,6 +539,7 @@ pub fn run(
     if registers.contains(&true) && !cfg!(all(target_arch = "x86_64", target_feature = "avx512f")) {
         return Err(invalid());
     }
+    let after_first_flags = flags("QROX_GDN_AFTER_FIRST", "0")?;
     let lazy_flags = flags("QROX_GDN_LAZY_RECOVERY", "0")?;
     let memo_flags = flags("QROX_GDN_MEMO", "0")?;
     let pipeline6_flags = flags("QROX_GDN_PIPELINE6", "0")?;
@@ -1319,6 +1321,7 @@ pub fn run(
             pipeline32,
             pipeline6,
             lazy_recovery,
+            after_first: six && !temporal6 && after_first_flags[round % after_first_flags.len()],
             temporal,
             temporal6,
             stripe,
@@ -6071,7 +6074,12 @@ impl Model {
                             .iter()
                             .map(|c| c.each_ref().map(|row| row.checkpoint()))
                             .collect::<Vec<_>>();
-                        gdn::checkpoint(&mut gdn, &mut saved_gdn, reuse && execution.direct);
+                        gdn::checkpoint_at(
+                            &mut gdn,
+                            &mut saved_gdn,
+                            reuse && execution.direct,
+                            execution.after_first,
+                        );
                         snapshot = Some((states.clone(), pending));
                         if reuse {
                             for state in &mut states {
