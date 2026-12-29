@@ -141,3 +141,46 @@ M1 Pro 単一スレッド、層 3 の Expert 0 の実重みと合成入力。16 
 | 2 | 1.05 倍 | 1.05 倍 |
 | 3 | 1.13 倍 | 1.14 倍 |
 | 4 | 1.55 倍 | 1.57 倍 |
+
+## 95B 実モデルの CPU 動作確認
+
+M1 Pro、32 GiB、4 スレッド。上記 SHA256 に一致した本体・補助モデルを使用。再配置と起動時のウォームアップを無効にして mmap で実行した。53.38 GB の本体が物理メモリに収まらず、ホスト負荷も変動した。いずれも各条件 1 回。常駐時の性能や AMD の速度を示す値ではない。
+
+```sh
+export QROX_THREADS=4 QROX_NANO_MMAP=1 QROX_NANO_MXFP4=1 QROX_NANO_HEAD=1
+unset QROX_NANO_FIXTURE QROX_NANO_MTP QROX_READAHEAD
+export QROX_PROBE_MAX_N=1
+target/release/examples/nano_probe "$MODEL" > single.jsonl
+QROX_PROBE_ORDER=qrox-first QROX_NANO_MTP="$DRAFT_MODEL" QROX_NANO_DRAFT=1 \
+  target/release/examples/nano_probe "$MODEL" > single-mtp.jsonl
+QROX_PROBE_MAX_N=8 QROX_PROBE_ORDER=qrox-first QROX_READAHEAD=down \
+  QROX_TRACE=types QROX_TRACE_IO=1 target/release/examples/nano_probe "$MODEL" > eight.jsonl
+```
+
+実測時の Rust 起動・計測ツールは debug ビルド、計算用 Rust オブジェクトは opt-level=3、target-cpu=native。通常応答はツールを呼ばず Hello と回答し、ツール指定時は lookup に整数 id 7 を渡した。同じ 2 問を各並列度で繰り返した。推論を含む出力はそれぞれ 30、27 トークン。各行の速度は出力トークン総数を 2 問のリクエスト所要時間の和で割った値。起動時間は除外。
+
+| 1 枠 | 採用 / 候補 | 2 問合計 秒 | 合計 tok/s | ピーク RSS GiB |
+|---|---:|---:|---:|---:|
+| 標準 | — | 329.5 | 0.173 | 8.68 |
+| qrox | — | 331.9 | 0.172 | 8.42 |
+| 標準 MTP | 23 / 32 | 283.4 | 0.201 | 9.19 |
+| qrox MTP | 24 / 31 | 380.1 | 0.150 | 9.93 |
+
+全条件で 2/2。qrox の採用率は 77.4% だが、MTP を使った方が 14.5% 長くかかった。両サーバーで起動順を入れ替えたため、キャッシュと負荷の影響を分離するには反復が必要。
+
+8 枠固定の別試行では両者 30/30。MTP は無効。qrox のみ down の先読みとプロファイルを有効にした。ピーク RSS は標準 9.48 GiB、qrox 10.18 GiB。TTFT は最初のロール通知、本文とツールはそれぞれ最初の表示可能な差分までの時間。時刻は各グループの中央値。
+
+| サーバー | 並列 | 合計 tok/s | TTFT 通常 / ツール 秒 | 本文 / ツール開始 秒 |
+|---|---:|---:|---:|---:|
+| 標準 | 1 | 0.360 | 53.8 / 48.2 | 81.3 / 69.2 |
+| qrox | 1 | 0.357 | 51.3 / 53.7 | 76.5 / 74.2 |
+| 標準 | 2 | 0.569 | 55.0 / 59.9 | 91.5 / 92.3 |
+| qrox | 2 | 0.555 | 88.6 / 52.5 | 121.4 / 74.5 |
+| 標準 | 4 | 0.510 | 109.2 / 95.9 | 250.8 / 175.1 |
+| qrox | 4 | 0.426 | 67.6 / 156.4 | 117.7 / 300.1 |
+| 標準 | 8 | 0.869 | 126.4 / 127.0 | 171.4 / 231.2 |
+| qrox | 8 | 0.842 | 166.8 / 137.9 | 284.5 / 232.7 |
+
+8 並列の通常応答だけでは標準 1.391、qrox 0.827 tok/s、ツールだけでは標準 0.613、qrox 0.860 tok/s。どの並列度でも 2 問合算での改善は確認できなかった。
+
+この 8 枠試行で qrox の 1 列処理 57 回の中央値は、グラフ内で計測した演算時間の和が 876 ms、MXFP4 up が 548 ms、down が 50 ms、出力以外の Q8 が 220 ms。プロセスの読み込みは約 440 MiB/回。追加で up も先読みする試作は、別試行で 1 問目が 600 秒でタイムアウトした。読み込みが 1 回あたり約 5 GiB に増え、負荷の違いもあるので効果を切り分けられず、採用を見送った。
