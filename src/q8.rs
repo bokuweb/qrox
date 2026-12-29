@@ -2041,8 +2041,7 @@ pub unsafe extern "C" fn qrox_nano_wide(
                 // The input slice holds one full 3072-element activation.
                 return nano8::one(weights, &*x.cast::<[Block; 96]>(), out);
             }
-            if n == 96 && blocks >= 48 && nano8::cpu() == nano8::Cpu::Amd19 {
-                matvec_rows::<8>(weights, inputs, out);
+            if n == 96 && nano8::one_extra(nano8::cpu(), weights, inputs, out) {
                 return;
             }
         }

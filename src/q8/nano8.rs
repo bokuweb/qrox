@@ -22,6 +22,58 @@ fn one_for(model: Cpu, w: &[Block], x: &[Block; 96], out: &mut [f32]) {
     }
 }
 
+// Each of the 32 workers owns 96 output rows in these projections.
+// Checked conversions keep the activation length checked in the no_std object.
+pub(super) fn one_extra(model: Cpu, w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
+    if out.len() != 96 || w.len() != 96 * x.len() {
+        return false;
+    }
+    fn project<const K: usize>(w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
+        let Ok(input) = x.try_into() else {
+            return false;
+        };
+        single_zmm::<4, K>(w, input, out);
+        true
+    }
+    match (model, x.len()) {
+        (Cpu::Amd19, 48 | 128 | 384) => matvec_rows::<8>(w, x, out),
+        (Cpu::Amd1a, 24) => project::<24>(w, x, out),
+        (Cpu::Amd1a, 48) => project::<48>(w, x, out),
+        (Cpu::Amd1a, 128) => project::<128>(w, x, out),
+        (Cpu::Amd1a, 384) => project::<384>(w, x, out),
+        _ => false,
+    }
+}
+
+#[test]
+fn single_extra_dispatch() {
+    extern crate std;
+    let block = |i: usize| Block {
+        scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
+    };
+    for k in [24, 48, 128, 384] {
+        let w: std::vec::Vec<_> = (0..96 * k).map(block).collect();
+        let x: std::vec::Vec<_> = (0..k).map(|i| block(137 * i)).collect();
+        let mut reference = [0.; 96];
+        assert!(matvec(&w, &x, &mut reference));
+        for model in [Cpu::Amd19, Cpu::Amd1a] {
+            let mut dst = [f32::NAN; 98];
+            assert!(!one_extra(model, &w, &x, &mut dst[1..96]));
+            if one_extra(model, &w, &x, &mut dst[1..97]) {
+                assert!(dst[1..97]
+                    .iter()
+                    .zip(reference)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            } else {
+                assert!(model == Cpu::Amd19 && k == 24);
+                assert!(dst.iter().all(|v| v.is_nan()));
+            }
+            assert!(dst[0].is_nan() && dst[97].is_nan());
+        }
+    }
+}
+
 fn prepare(x: &[Block; 96]) -> [Single; 96] {
     x.each_ref().map(|b| {
         let mut correction = [0i32; 8];
@@ -709,7 +761,7 @@ fn profile_single() {
         values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
     };
     let x: [Block; 96] = core::array::from_fn(block);
-    for n in [24, 96, 288, 8192] {
+    for n in [24, 96, 288, 384, 8192] {
         let w: Vec<_> = (0..n * 96).map(block).collect();
         let mut outputs = core::array::from_fn::<_, 8, _>(|_| vec![f32::NAN; n]);
         let mut times: [Vec<f64>; 8] = core::array::from_fn(|_| Vec::new());
