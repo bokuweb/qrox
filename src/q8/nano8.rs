@@ -226,22 +226,32 @@ fn extra_dispatch_boundaries() {
         for n in [95, 96, 97] {
             let w: Vec<_> = (0..n * k).map(block).collect();
             let stride = n + 3;
-            let mut expected = vec![f32::NAN; 8 * stride];
-            let mut actual = expected.clone();
-            unsafe {
-                wide_split_eight(&w, &x, expected.as_mut_ptr().add(1), n, stride, k);
-                qrox_nano_wide(
-                    w.as_ptr(),
-                    x.as_ptr(),
-                    actual.as_mut_ptr().add(1),
-                    n,
-                    8,
-                    stride,
-                    k,
-                );
-            }
-            for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "k={k} n={n} i={i}");
+            for columns in [1, 8] {
+                let mut expected = vec![f32::NAN; columns * stride];
+                let mut actual = expected.clone();
+                unsafe {
+                    if columns == 8 {
+                        wide_split_eight(&w, &x, expected.as_mut_ptr().add(1), n, stride, k);
+                    } else {
+                        assert!(matvec(&w, &x[..k], &mut expected[1..=n]));
+                    }
+                    qrox_nano_wide(
+                        w.as_ptr(),
+                        x.as_ptr(),
+                        actual.as_mut_ptr().add(1),
+                        n,
+                        columns,
+                        stride,
+                        k,
+                    );
+                }
+                for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "k={k} n={n} columns={columns} i={i}"
+                    );
+                }
             }
         }
     }
