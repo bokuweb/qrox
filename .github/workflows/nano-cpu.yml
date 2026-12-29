@@ -38,6 +38,7 @@ jobs:
           if [[ "${{ inputs.pack_columns }}" == "true" ]]; then
             ./nano-tests mxfp4::packed:: --test-threads=1
             ./nano-tests --exact mxfp4::packed::profile_tails --ignored --nocapture
+            ./nano-tests --exact mxfp4::packed::profile_tails_long --ignored --nocapture
             QROX_PROFILE_PAIR=1 ./nano-tests --exact mxfp4::profile_routed --ignored --nocapture
             QROX_PROFILE_PAIR=1 QROX_PROFILE_SPLIT32=1 ./nano-tests --exact mxfp4::profile_routed --ignored --nocapture
             exit 0

@@ -1068,3 +1068,136 @@ fn profile_tails() {
         }
     }
 }
+
+// Distribute the remainder over the last groups. A greedy eight-wide
+// loop leaves one or two columns that need a second, mostly empty pass.
+fn balanced(left: usize, width: usize) -> usize {
+    left.div_ceil(left.div_ceil(width))
+}
+
+#[test]
+fn balanced_passes() {
+    for width in [6, 8] {
+        for total in 9usize..=1024 {
+            let mut left = total;
+            let mut passes = 0;
+            while left > 0 {
+                let count = balanced(left, width);
+                assert!((3..=width).contains(&count));
+                left -= count;
+                passes += 1;
+            }
+            assert_eq!(passes, total.div_ceil(width));
+        }
+    }
+}
+
+#[test]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512bw"
+))]
+#[ignore = "prepared long-prompt and speculative expert widths"]
+fn profile_tails_long() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    for (k, n) in [(24, 128), (128, 32), (24, 1024), (128, 192)] {
+        let weights: Vec<u8> = (0..n * k * 17)
+            .map(|i| {
+                if i % 272 >= 256 {
+                    116 + (i % 16) as u8
+                } else {
+                    (i * 83 + i / 7) as u8
+                }
+            })
+            .collect();
+        let mut data = vec![0u8; 42 * k * 64];
+        let xs: Vec<_> = data
+            .chunks_exact_mut(42 * k)
+            .enumerate()
+            .map(|(c, row)| {
+                for (i, b) in row[..34 * k].chunks_exact_mut(34).enumerate() {
+                    b[..2].copy_from_slice(&0x3800u16.to_le_bytes());
+                    for (j, v) in b[2..].iter_mut().enumerate() {
+                        *v = (i * 43 + j * 17 + c * 31) as u8;
+                    }
+                }
+                let p = row.as_mut_ptr().cast();
+                assert!(unsafe { qrox_nano_prepare(p, k) });
+                p.cast_const()
+            })
+            .collect();
+        let mut out = vec![0f32; 64 * n];
+        let ys: Vec<_> = out.chunks_exact_mut(n).map(|r| r.as_mut_ptr()).collect();
+        for cols in [9, 10, 11, 12, 15, 16, 17, 24, 32, 64] {
+            let mut times = [[0u128; 15]; 3];
+            let mut reference = vec![0f32; n * cols];
+            for round in 0..18 {
+                for i in 0..3 {
+                    let mode = (round + i) % 3;
+                    out.fill(f32::NAN);
+                    let start = Instant::now();
+                    for _ in 0..4 {
+                        let mut c = 0;
+                        while c < cols {
+                            let left = cols - c;
+                            let count = match mode {
+                                0 if k == 24 && left >= 8 => 4,
+                                0 => left.min(8),
+                                1 => balanced(left, 6),
+                                _ => balanced(left, 8),
+                            };
+                            let w = black_box(weights.as_ptr());
+                            unsafe {
+                                let ok = match count {
+                                    1 => qrox_nano_packed_mv(w, xs[c], ys[c], n, k),
+                                    2 => qrox_nano_packed_batch(
+                                        w,
+                                        xs[c..].as_ptr(),
+                                        ys[c..].as_ptr(),
+                                        n,
+                                        k,
+                                        count,
+                                    ),
+                                    _ => qrox_nano_prepared(
+                                        w,
+                                        xs[c..].as_ptr(),
+                                        ys[c..].as_ptr(),
+                                        n,
+                                        k,
+                                        count,
+                                    ),
+                                };
+                                assert!(ok);
+                            }
+                            c += count;
+                        }
+                        black_box(&ys);
+                    }
+                    if round >= 3 {
+                        times[mode][round - 3] = start.elapsed().as_nanos();
+                    }
+                    if round == 0 && i == 0 {
+                        reference.copy_from_slice(&out[..n * cols]);
+                    }
+                    assert!(reference
+                        .iter()
+                        .zip(&out)
+                        .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                }
+            }
+            let [old, six, eight] = times.map(|mut t| {
+                t.sort_unstable();
+                t[7] as f64 / 4.
+            });
+            println!(
+                "long k={k} rows={n} cols={cols} old={old:.0} six={:.3} eight={:.3}",
+                old / six,
+                old / eight
+            );
+        }
+    }
+}
