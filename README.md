@@ -133,6 +133,8 @@ Rust の単独・6列の greedy 生成では、全語彙を採点後、16行ず�
 [履歴を使った投機的デコード](profiles/m1-qwen4/rust-lookup.md) は単独生成と[6並列生成](profiles/m1-qwen4/rust-lookup6.md)で `QROX_LOOKUP=1` を指定すると有効になる。6並列では `QROX_LOOKUP_TAIL=1` を追加すると、末尾4〜5個も24〜30位置にまとめて検証する。`QROX_LOOKUP_SHORT=1` なら末尾2〜5個を12〜30位置にまとめる。さらに `QROX_LOOKUP_SKEW=1` で1系列だけ先行したときに残り5系列の末尾をまとめる。追加で [`QROX_LOOKUP_GROUP4=1`](profiles/m1-qwen4/rust-lookup6.md#group4) を指定すると、残り4系列でもまとめて処理し、完了した系列のルーティング先の Expert 計算を省く。予測が外れた場合は検証中の射影結果を再利用する。対応ビルドでは単独の6〜36位置、または6系列各6位置の検証時に [GDN の行列コピーを省く](profiles/rust-gdn-recovery.md)。従来のコピーに戻すには `QROX_LOOKUP_DIRECT=0` を指定する。従来の再計算と比較するには `QROX_LOOKUP_REUSE=0` を指定する。[Blood の候補探索と照合](blood/lookup.blood) も独立してテストできる。
 
 [履歴の先読みを編集後に再開する](profiles/m1-qwen4/rust-resync.md)には `QROX_LOOKUP_RESYNC=1` を追加する。複数トークンの変更にも対応する実験には代わりに `QROX_LOOKUP_SPAN=1` を指定する。単独生成と6並列に対応。既定は無効。
+先読みの12〜36位置の一括検証では `QROX_VERIFY_ROWS=48` または `96` で6列のまま首位を選択できる。[出力層と実モデルの測定](profiles/rust-verify-rows.md) では生成全体の短縮を確認できず、既定は64行。
+
 [AVX-512 VNNI による語彙層の一括検証](profiles/rust-verify36-stream.md) は、6 系列では `QROX_LOOKUP=1`、単独生成では `QROX_DRAFT_ADAPTIVE=1` または `QROX_DRAFT36=1` と一緒に `QROX_VERIFY36=stream` を指定する。
 [残差混合と入力埋め込みの並列化](profiles/m1-qwen4/rust-mix-ple.md) は `QROX_MIX_PARALLEL` と `QROX_PLE_PARALLEL` で個別に切り替えられる。
 [PLE の投影結果の再利用](profiles/m1-qwen4/rust-ple-cache.md) は `QROX_PLE_CACHE=1` で試せる。最大512件、投影結果20 MiB。M1 Pro の短い合成転記で全114 IDが一致。生成全体の改善は未確認。
