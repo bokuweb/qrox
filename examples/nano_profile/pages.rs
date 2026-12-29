@@ -35,7 +35,7 @@ fn visit(
                 let w = fields
                     .next()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|w| (1..=64).contains(w))
+                    .filter(|w| (1..=256).contains(w))
                     .ok_or_else(invalid)?;
                 if single && w != 1 {
                     continue;
@@ -275,10 +275,10 @@ fn batch_reuse_and_malformed_graphs() {
         batches(both.as_bytes(), 1, 1).unwrap()[&2],
         [1, 2, 12288, 4096, 1]
     );
-    for width in [9, 14, 16, 32, 56, 64, 0, 65] {
+    for width in [9, 14, 16, 32, 56, 64, 65, 120, 128, 144, 256, 0, 257] {
         let wide = ok.replace("2 blk.3", &format!("{width} blk.3"));
         let result = batches(wide.as_bytes(), 1, 1);
-        if (1..=64).contains(&width) {
+        if (1..=256).contains(&width) {
             assert_eq!(result.unwrap()[&width], [1, 1, 12288, 4096, 0]);
         } else {
             assert!(result.is_err());

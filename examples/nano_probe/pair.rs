@@ -651,6 +651,8 @@ fn nano_sequence_eight_real() -> Result<()> {
         ("sequence", "16", "0"),
         ("pair64", "64", "0"),
         ("wide31", "64", "0"),
+        ("pair128", "128", "0"),
+        ("pair256", "256", "0"),
         ("panels", "64", "1"),
         ("plain", "16", "0"),
     ] {
@@ -676,9 +678,16 @@ fn nano_sequence_eight_real() -> Result<()> {
             cmd.env(format!("QROX_NANO_{flag}"), "1");
         }
         if mode != "stock" && mode != "plain" {
-            cmd.env("QROX_NANO_COPY", if mode == "wide31" { "31" } else { "7" })
-                .env("QROX_NANO_ALIGN", "1")
-                .env("QROX_NANO_CONSENSUS", "sequence");
+            cmd.env(
+                "QROX_NANO_COPY",
+                if matches!(mode, "wide31" | "pair128" | "pair256") {
+                    "31"
+                } else {
+                    "7"
+                },
+            )
+            .env("QROX_NANO_ALIGN", "1")
+            .env("QROX_NANO_CONSENSUS", "sequence");
         }
         let mut server = Server(cmd.spawn()?);
         server.ready(port, Instant::now())?;

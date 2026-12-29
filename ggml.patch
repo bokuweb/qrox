@@ -1072,7 +1072,7 @@ index a645f2b..658ff4f 100644
                      vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
                  }
  
-@@ -1730,7 +1903,45 @@ static void ggml_compute_forward_mul_mat_id_scale(
+@@ -1730,7 +1903,46 @@ static void ggml_compute_forward_mul_mat_id_scale(
      }
  }
  
@@ -1102,9 +1102,10 @@ index a645f2b..658ff4f 100644
 +}
 +#endif
 +
-+// Per-worker graph totals, measured only with QROX_TRACE_WAIT.
 +static int qrox_pair_limit(void) {
 +    const char * value = getenv("QROX_NANO_HINT_PAIR");
++    if (value && !strcmp(value, "256")) return 256;
++    if (value && !strcmp(value, "128")) return 128;
 +    if (value && !strcmp(value, "64")) return 64;
 +    if (value && !strcmp(value, "16")) return 16;
 +    return value && !strcmp(value, "1") ? 8 : 0;
