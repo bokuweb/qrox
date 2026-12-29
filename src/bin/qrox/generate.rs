@@ -705,6 +705,7 @@ pub fn run(
     });
     let blocks4_flags = flags("QROX_Q6_BLOCKS4", if six { "0" } else { q6_default })?;
     // Disabling the paired reduction alone retains the previous fused kernel.
+    let reload_flags = flags("QROX_Q6_RELOAD_DOWN", "0")?;
     let two_flags = flags("QROX_Q6_TWO", if six { q6_default } else { "0" })?;
     let q6_fold_flags = flags("QROX_Q6_FOLD", q6_default)?;
     let fused_offsets = flags("QROX_Q6_FUSED", q6_default)?;
@@ -1075,6 +1076,7 @@ pub fn run(
         println!("gdn_pair={pair} gdn_reg={reg} gdn_quad={quad}");
         let q6_blocks4 = blocks4_flags[round % blocks4_flags.len()] && qrox::q6::HAS_CENTERED;
         let q6_two = two_flags[round % two_flags.len()] && qrox::q6::HAS_CENTERED;
+        let q6_reload_down = q6_two && reload_flags[round % reload_flags.len()];
         let q6_fused =
             (q6_two || fused_offsets[round % fused_offsets.len()]) && qrox::q6::HAS_CENTERED;
         let q6_fold = q6_two || (q6_fused && q6_fold_flags[round % q6_fold_flags.len()]);
@@ -1088,7 +1090,7 @@ pub fn run(
         } else {
             0
         };
-        println!("q6_centered_max={q6_centered} q6_packed={q6_packed} q6_fused={q6_fused} q6_fold={q6_fold} q6_blocks4={q6_blocks4} q6_two={q6_two}");
+        println!("q6_centered_max={q6_centered} q6_packed={q6_packed} q6_fused={q6_fused} q6_fold={q6_fold} q6_blocks4={q6_blocks4} q6_two={q6_two} q6_reload_down={q6_reload_down}");
         let iq4_planes = planes[round % planes.len()] && qrox::iq4::HAS_PLANES;
         let iq4_blocks4 = iq4_planes && iq4_blocks4_flags[round % iq4_blocks4_flags.len()];
         let iq4_fold = iq4_planes && iq4_fold_flags[round % iq4_fold_flags.len()];
@@ -1180,6 +1182,7 @@ pub fn run(
             crate::moe::PROMPT_BUFFER.set(prompt_buffer.clone());
             crate::moe::SHARE_Q45.set(share);
             crate::moe::Q6_BLOCKS4.set(q6_blocks4);
+            crate::moe::Q6_SEEDS.set([0, usize::from(q6_reload_down)]);
             crate::moe::Q6_TWO.set(if q6_two { crate::moe::PAIRED_WIDTHS } else { 0 });
             crate::moe::Q6_FOLD.set(q6_fold);
             crate::moe::Q6_FUSED.set(q6_fused);

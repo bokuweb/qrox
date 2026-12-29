@@ -180,6 +180,8 @@ Rust の単独・6列の greedy 生成では、全語彙を採点後、16行ず�
 
 AMD 向けの AVX-512 VNNI・BW・AVX2 ビルドでは、Rust の生成時に [Q6_K の入力和補正と水平加算](profiles/rust-q6-packed.md) を自動選択する。単独リクエストでは1入力の行列積に連続4ブロック版も使う。6並列では2・3・5・6位置から選ばれた Expert に連続2ブロック版を使う。この変更だけを無効にするには `QROX_Q6_TWO=0`、従来の Q6_K に戻すには `QROX_Q6_FUSED=0` を指定する。
 
+[Q6_K の down で入力を行ごとに読み直す実験](profiles/rust-q6-packed.md#入力再読み込みの実測) は `QROX_Q6_TWO=1 QROX_Q6_RELOAD_DOWN=1` で試せる。EPYC 9V45 で6系列の Expert 選択を再生した合成測定では96件の合計時間が1.2〜2.6%短縮した。既定は無効。
+
 [Q6_K の16ビット補正](profiles/rust-q6-packed.md) は `QROX_Q6_PACKED=1` で有効になる。補正配列の容量は半分になる。EPYC の合成 FFN では `QROX_Q6_CENTERED=small` と併用して6位置で改善したが、単独と30位置では改善が安定せず、既定は無効。
 
 [Q6_K のゼロ点補正](profiles/rust-q6-centered.md) は AVX-512 VNNI 向けの実験機能。`QROX_Q6_CENTERED=small` は1・2入力、`QROX_Q6_CENTERED=1` は最大6入力に適用する。EPYC の合成試験で30位置の処理が遅くなる場合があり、既定では無効。

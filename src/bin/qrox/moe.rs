@@ -498,8 +498,8 @@ thread_local! {
     static OUTPUTS: std::cell::Cell<Vec<[f32;2048]>> = const {std::cell::Cell::new(Vec::new())};
     pub(super) static DOWN_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TILE_SUM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
-    #[cfg(test)]
-    static Q6_SEEDS: std::cell::Cell<[usize;2]> = const {std::cell::Cell::new([0;2])};
+    // [gate/up, down]. 1 reloads the input per row, 2/4 test offset widths.
+    pub(super) static Q6_SEEDS: std::cell::Cell<[usize;2]> = const {std::cell::Cell::new([0;2])};
     pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_FUSED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -576,10 +576,11 @@ fn centered_q6<const K: usize, const N: usize>(
     if matches!(N, 2 | 3 | 5 | 6) && Q6_TWO.get() & (1 << N) != 0 {
         macro_rules! paired {
             ($m:literal) => {{
-                #[cfg(test)]
                 match Q6_SEEDS.get()[usize::from(K == 2)] {
                     1 => return q6::matvec_two_seeded::<K, N, $m, 0, true>(w, x, y),
+                    #[cfg(test)]
                     2 => return q6::matvec_two_seeded::<K, N, $m, 2, false>(w, x, y),
+                    #[cfg(test)]
                     4 => return q6::matvec_two_seeded::<K, N, $m, 4, false>(w, x, y),
                     _ => {}
                 }
