@@ -156,6 +156,7 @@ struct Execution {
     six12_resume: bool,
     six12_prompt: bool,
     six12_retry: bool,
+    six12_retry_wide: bool,
     verify72: bool,
     verify_probe: Option<bool>,
     plan_tail: bool,
@@ -495,6 +496,7 @@ pub fn run(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let verify72 = flags("QROX_VERIFY72", "0")?;
+    let six12_retry_wide = flags("QROX_SIX12_RETRY_WIDE", "0")?;
     let six12_retry = flags("QROX_SIX12_RETRY", "0")?;
     let six12_prompt = flags("QROX_SIX12_PROMPT", "0")?;
     let six12_resume = flags("QROX_SIX12_RESUME", "0")?;
@@ -1284,6 +1286,7 @@ pub fn run(
             } else {
                 verify_probe[round % verify_probe.len()]
             },
+            six12_retry_wide: six && six12_retry_wide[round % six12_retry_wide.len()],
             six12_retry: six && six12_retry[round % six12_retry.len()],
             six12_prompt: six && six12_prompt[round % six12_prompt.len()],
             six12_resume: six && six12_resume[round % six12_resume.len()],
@@ -3629,21 +3632,25 @@ fn extend_six(plan: &[u64], generated: &[u64], first: [u64; 5]) -> Option<[u64; 
 // lanes drift apart, even simultaneous edits can look like isolated ones.
 #[derive(Default)]
 struct RetryGate {
-    correlated: bool,
+    disabled: bool,
 }
 
 impl RetryGate {
     fn allow(&mut self, keep: &[usize]) -> bool {
         let rejected = keep.iter().filter(|&&k| k < 12).count();
-        self.correlated |= rejected > 1;
-        !self.correlated && rejected == 1
+        self.disabled |= rejected > 1;
+        !self.disabled && rejected == 1
     }
 }
 
 // Wait one target step after a correction to identify a single edit.
-// Retry once at width six. All six continuations must come from their own
-// unique prompt anchors. A failed retry cannot arm another width-six retry.
-fn edit_retry(prompts: &[Vec<u64>], rows: &[Vec<u64>], keep: &[usize]) -> Option<Vec<[u64; 5]>> {
+// All six continuations must come from their own unique prompt anchors.
+// The caller never arms another retry directly from a rejected retry.
+fn edit_retry<const W: usize>(
+    prompts: &[Vec<u64>],
+    rows: &[Vec<u64>],
+    keep: &[usize],
+) -> Option<Vec<[u64; W]>> {
     if keep.len() != 6 || keep.iter().filter(|&&n| n == 12).count() != 5 {
         return None;
     }
@@ -3712,7 +3719,7 @@ fn six_extension_prompt() {
 
 #[test]
 fn six_extension_edit_replay() {
-    let replay = |inputs: &[Vec<u64>], outputs: &[Vec<u64>], enabled: bool| {
+    let replay = |inputs: &[Vec<u64>], outputs: &[Vec<u64>], mode: u8| {
         let mut rows = inputs.to_vec();
         for (row, out) in rows.iter_mut().zip(outputs) {
             row.push(out[0]);
@@ -3722,6 +3729,7 @@ fn six_extension_edit_replay() {
         let mut cooldown = 0usize;
         let mut gate = RetryGate::default();
         let mut pending: Option<[usize; 6]> = None;
+        let allow_wide = mode == 2;
         loop {
             let n: [usize; 6] = std::array::from_fn(|i| rows[i].len() - inputs[i].len());
             let left: [usize; 6] = std::array::from_fn(|i| outputs[i].len() - n[i]);
@@ -3749,9 +3757,16 @@ fn six_extension_edit_replay() {
                 })
                 .collect::<Option<Vec<_>>>();
             let mut retry = false;
+            let mut retry_wide = None;
             if cooldown == 8 && guesses.is_none() {
                 if let Some(k) = pending.take() {
-                    guesses = edit_retry(inputs, &rows, &k);
+                    if allow_wide && remaining >= 12 {
+                        retry_wide = edit_retry::<11>(inputs, &rows, &k);
+                    }
+                    guesses = retry_wide
+                        .as_ref()
+                        .map(|v| v.iter().map(|t| *t.first_chunk::<5>().unwrap()).collect())
+                        .or_else(|| edit_retry::<5>(inputs, &rows, &k));
                     retry = guesses.is_some();
                 }
             }
@@ -3763,7 +3778,9 @@ fn six_extension_edit_replay() {
                 }
                 continue;
             };
-            let wide = if remaining >= 12 && cooldown == 0 {
+            let wide = if retry {
+                retry_wide
+            } else if remaining >= 12 && cooldown == 0 {
                 (0..6)
                     .map(|i| {
                         extend_lane(
@@ -3801,7 +3818,10 @@ fn six_extension_edit_replay() {
                     recovery[i] = CopyRecovery::Rejected(CopySource::rejected(&rows[i]));
                 }
             }
-            pending = (enabled && width == 12 && gate.allow(&keep)).then_some(keep);
+            if retry && width == 12 && keep.iter().any(|&n| n < 12) {
+                gate.disabled = true;
+            }
+            pending = (mode != 0 && !retry && width == 12 && gate.allow(&keep)).then_some(keep);
         }
     };
     let inputs: Vec<Vec<u64>> = (0..6)
@@ -3819,18 +3839,29 @@ fn six_extension_edit_replay() {
     rows[0][968] = 9999;
     let one = [11, 12, 12, 12, 12, 12];
     assert_eq!(
-        edit_retry(&inputs, &rows, &one).unwrap()[0],
+        edit_retry::<5>(&inputs, &rows, &one).unwrap()[0],
         [24, 25, 26, 27, 28]
     );
-    assert!(edit_retry(&inputs, &rows, &[11, 11, 12, 12, 12, 12]).is_none());
+    assert!(edit_retry::<5>(&inputs, &rows, &[11, 11, 12, 12, 12, 12]).is_none());
+    let mut short = inputs.clone();
+    short[0].truncate(29);
+    let mut short_rows = rows.clone();
+    short_rows[0].drain(29..956);
+    assert!(edit_retry::<11>(&short, &short_rows, &one).is_none());
+    assert_eq!(
+        edit_retry::<5>(&short, &short_rows, &one).unwrap()[0],
+        [24, 25, 26, 27, 28]
+    );
     let mut ambiguous = inputs.clone();
     ambiguous[0][22] = 23;
-    assert!(edit_retry(&ambiguous, &rows, &one).is_none());
+    assert!(edit_retry::<5>(&ambiguous, &rows, &one).is_none());
     ambiguous[0][22] = 22;
     ambiguous[0].copy_within(10..22, 100);
-    assert!(edit_retry(&ambiguous, &rows, &one).is_none());
-    for edit in ["clean", "sub", "insert", "delete", "two", "burst"] {
-        let mut totals = [[0usize; 4]; 2];
+    assert!(edit_retry::<5>(&ambiguous, &rows, &one).is_none());
+    for edit in [
+        "clean", "sub", "insert", "delete", "two", "burst", "all", "delayed",
+    ] {
+        let mut totals = [[0usize; 4]; 3];
         for shift in 0..if edit == "clean" { 1 } else { 12 } {
             let mut saved = clean.clone();
             for j in (127 + shift..900).step_by(97) {
@@ -3850,28 +3881,46 @@ fn six_extension_edit_replay() {
                         row[j] = 9999;
                         saved[(lane + 1) % 6][j] = 9998;
                     }
+                    "all" => {
+                        for r in &mut saved {
+                            r[j] = 9999;
+                        }
+                    }
+                    "delayed" => {
+                        row[j] = 9999;
+                        row[j + 8] = 9998;
+                    }
                     "burst" => row[j..j + 5].fill(9999),
                     _ => {}
                 }
             }
-            let a = replay(&inputs, &saved, false);
-            let b = replay(&inputs, &saved, true);
-            for (total, run) in totals.iter_mut().zip([a, b]) {
+            for (mode, total) in totals.iter_mut().enumerate() {
+                let run = replay(&inputs, &saved, mode as u8);
                 for (sum, sample) in total.iter_mut().zip(run) {
                     *sum += sample;
                 }
             }
         }
-        let [a, b] = totals;
-        println!("six retry {edit}: {a:?} -> {b:?}");
+        let [a, b, c] = totals;
+        println!("six retry {edit}: {a:?} -> {b:?} -> {c:?}");
         match edit {
-            "clean" | "burst" | "two" => assert_eq!(a, b),
+            "clean" | "burst" | "two" | "all" => {
+                assert_eq!(a, b);
+                assert_eq!(b, c);
+            }
             "sub" | "insert" | "delete" => {
                 assert!(b[0] < a[0]);
                 assert!(b[2] > 0);
                 assert_eq!(b[3], b[2] * 30);
+                assert!(c[0] < b[0]);
+                assert_eq!(c[1], b[1]);
+                assert_eq!(c[3], c[2] * 66);
             }
-            _ => {}
+            "delayed" => {
+                assert_eq!(c[2], 12);
+                assert!(c[0] < b[0] && c[1] < b[1]);
+            }
+            _ => unreachable!(),
         }
     }
 }
@@ -5405,6 +5454,8 @@ impl Model {
         let mut retry_gate = RetryGate::default();
         let mut retry: Option<(usize, [usize; N])> = None;
         let mut retry_batches = 0;
+        let mut wide_retries = 0;
+        let allow_wide_retry = execution.six12_retry_wide;
         let mut cooldown = 0;
         let mut learned_resume = 0;
         let mut pause = LearnedPause::default();
@@ -5538,6 +5589,7 @@ impl Model {
             let mut proposal_time = None;
             // Discard a pending retry if rate control defers verification.
             let due_retry = retry.take_if(|(due, _)| *due <= pos);
+            let mut retry_extended = false;
             let mut suffix_batch = false;
             let mut learned_batch = false;
             let mut margins = [0.; 5];
@@ -5662,12 +5714,27 @@ impl Model {
                     if predictions.is_none() && remaining >= 6 && pos < cooldown {
                         if let Some((due, k)) = due_retry {
                             if due == pos {
-                                predictions = edit_retry(ids, &seq, &k);
+                                // A retry can only be armed by a width-12 verification.
+                                if allow_wide_retry && remaining >= 12 {
+                                    if let Some(rows) = edit_retry::<11>(ids, &seq, &k) {
+                                        for (row, tokens) in seq.iter_mut().zip(rows) {
+                                            row.extend(tokens);
+                                        }
+                                        budgets.fill(12);
+                                        retry_extended = true;
+                                        drafted += N * 11;
+                                        long_attempts += N;
+                                        wide_retries += 1;
+                                    }
+                                }
+                                if !retry_extended {
+                                    predictions = edit_retry::<5>(ids, &seq, &k);
+                                }
                             }
                         }
-                        retry_batches += usize::from(predictions.is_some());
+                        retry_batches += usize::from(retry_extended || predictions.is_some());
                     }
-                    if predictions.is_none() && pos >= learned_resume {
+                    if !retry_extended && predictions.is_none() && pos >= learned_resume {
                         if let (Some(state), Some(weights)) =
                             (draft.as_mut(), self.drafter.as_ref())
                         {
@@ -5700,7 +5767,11 @@ impl Model {
                             }
                         }
                     }
-                    if predictions.is_none() && execution.plan_tail && pos >= cooldown {
+                    if !retry_extended
+                        && predictions.is_none()
+                        && execution.plan_tail
+                        && pos >= cooldown
+                    {
                         let tails = (0..N)
                             .map(|i| {
                                 let plan = examples[i].as_ref().or(plans[i].as_ref())?;
@@ -5719,7 +5790,7 @@ impl Model {
                             }
                         }
                     }
-                    let verify_batch = partial || predictions.is_some();
+                    let verify_batch = partial || retry_extended || predictions.is_some();
                     if let Some(guesses) = predictions {
                         drafted += N * 5;
                         if !learned_batch && tentative.is_some() {
@@ -6396,7 +6467,11 @@ impl Model {
                 }
                 let advance = *keep.iter().min().unwrap();
                 pos = pos - width + advance;
+                if retry_extended && advance < 12 {
+                    retry_gate.disabled = true;
+                }
                 if retry_enabled
+                    && !retry_extended
                     && width == 12
                     && retry_gate.allow(&keep)
                     && examples.iter().chain(&plans).all(Option::is_none)
@@ -6519,6 +6594,7 @@ impl Model {
         }
         if retry_enabled {
             println!("six12_retry_batches={retry_batches}");
+            println!("six12_wide_retries={wide_retries}");
         }
         if let Some(d) = draft {
             d.report();
