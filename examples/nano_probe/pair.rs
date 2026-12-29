@@ -631,15 +631,29 @@ fn nano_recurrent_replay_real() -> Result<()> {
     )
 }
 
+#[test]
+#[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
+fn nano_aligned_records_real() -> Result<()> {
+    compare_copy(
+        &[SEQUENCE_PROMPT, REPEATED_FIELD_PROMPT],
+        &["stock", "aligned"],
+        "30",
+        64,
+    )
+}
+
 #[cfg(test)]
 fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> Result<()> {
     let model = std::env::var_os("QROX_NANO_MODEL").ok_or("set QROX_NANO_MODEL")?;
     let mut reference = Vec::new();
+    let batch = modes.contains(&"aligned");
     for &mode in modes {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut cmd = Command::new(nano_launcher()?);
         cmd.arg(&model)
-            .args(["--nano-server", "1"])
+            .arg("--nano-server")
+            .arg(if batch { prompts.len() } else { 1 }.to_string())
+            .env("QROX_NANO_ALIGN", if mode == "aligned" { "1" } else { "0" })
             .env(
                 "QROX_LLAMA_SERVER",
                 if mode == "stock" {
@@ -652,14 +666,21 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
             .env("QROX_NANO_MMAP", "1")
             .env_remove("QROX_NANO_COPY")
             .env_remove("QROX_COPY_REPLAY")
-            .env("QROX_NANO_REPLAY", if mode == "replay" { "1" } else { "0" })
+            .env(
+                "QROX_NANO_REPLAY",
+                if matches!(mode, "aligned" | "replay") {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
             .env_remove("QROX_NANO_MTP")
             .env_remove("QROX_ADAPT_COPY")
             .env(
                 "QROX_NANO_CONSENSUS",
                 match mode {
                     "consensus" => "1",
-                    "replay" => "sequence",
+                    "replay" | "aligned" => "sequence",
                     "anchor" | "hybrid" | "sequence" => mode,
                     _ => "0",
                 },
@@ -684,11 +705,11 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
                 .env("QROX_NANO_PIN_Q8", "1");
         } else if matches!(
             mode,
-            "suffix" | "consensus" | "anchor" | "hybrid" | "sequence" | "replay"
+            "suffix" | "consensus" | "anchor" | "hybrid" | "sequence" | "replay" | "aligned"
         ) {
             cmd.env("QROX_NANO_COPY", depth);
         }
-        if mode == "replay" {
+        if matches!(mode, "aligned" | "replay") {
             cmd.stderr(Stdio::piped());
         }
         let mut server = Server(cmd.spawn()?);
@@ -701,13 +722,31 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
         });
         server.ready(port, Instant::now())?;
         let mut partial = false;
-        for (i, text) in prompts.iter().enumerate() {
+        let mut inputs = Vec::new();
+        for text in prompts {
             let prompt = post_json(port, "tokenize", json!({"content":text,"add_special":true}))?;
+            inputs.push(prompt["tokens"].clone());
+        }
+        let mut replies = Vec::new();
+        for chunk in inputs.chunks(if batch { inputs.len() } else { 1 }) {
+            let prompt = if batch {
+                json!(chunk)
+            } else {
+                chunk[0].clone()
+            };
             let reply = post_json(
                 port,
                 "completion",
-                json!({"prompt":prompt["tokens"],"temperature":0,"n_predict":count,"cache_prompt":false,"return_tokens":true}),
+                json!({"prompt":prompt,"temperature":0,"n_predict":count,"cache_prompt":false,"return_tokens":true}),
             )?;
+            if batch {
+                replies.extend(reply.as_array().ok_or("no batch results")?.iter().cloned());
+            } else {
+                replies.push(reply);
+            }
+        }
+        assert_eq!(replies.len(), prompts.len());
+        for (i, reply) in replies.iter().enumerate() {
             let tokens = reply["tokens"].as_array().ok_or("no token IDs")?;
             assert_eq!(tokens.len(), count);
             if mode == "stock" {
@@ -718,9 +757,10 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
                     let accepted = reply["timings"]["draft_n_accepted"].as_u64().unwrap_or(0);
                     partial |= accepted > 0 && accepted < proposed;
                 }
-                if mode == "multi" {
+                if matches!(mode, "multi" | "aligned") {
                     let accepted = reply["timings"]["draft_n_accepted"].as_u64().unwrap_or(0);
-                    assert!(accepted >= 60, "expected at most three verification calls");
+                    let min = if mode == "aligned" { 59 } else { 60 };
+                    assert!(accepted >= min, "too few accepted candidates: {accepted}");
                 }
                 assert_eq!(tokens, &reference[i], "greedy mismatch: {mode} prompt {i}");
             }

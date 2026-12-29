@@ -589,15 +589,23 @@ pub fn sequence(
                 if end < 3 * s {
                     continue;
                 }
-                if (end - 5..=end)
-                    .filter(|&i| at(i) == at(i - s) && at(i) == at(i - 2 * s))
-                    .count()
-                    < 5
+                let stable = |i: usize| at(i) == at(i - s) && at(i) == at(i - 2 * s);
+                let matches = (end - 5..=end).filter(|&i| stable(i)).count();
+                // Two nearby counters can both change in the same window.
+                // Require a confirmed increment at each varying position.
+                if matches < 5
+                    && !(wide
+                        && matches == 4
+                        && (end - 5..=end).all(|i| {
+                            stable(i) || advance(ids, at(i - 2 * s), at(i - s), at(i)).is_some()
+                        }))
                 {
                     continue;
                 }
-                if last != at(end - s)
-                    && advance(ids, at(end - 3 * s), at(end - 2 * s), at(end - s)) != Some(last)
+                // For a split separator the last sampled token is only its
+                // second piece. Compare in the same coordinates as the cycle.
+                if at(end) != at(end - s)
+                    && advance(ids, at(end - 3 * s), at(end - 2 * s), at(end - s)) != Some(at(end))
                 {
                     continue;
                 }
@@ -843,4 +851,27 @@ fn wide_drafts_extend_past_a_dependent_numeric_field() {
     assert_eq!(&out[..n], &[6, 7, 103, 8, 9, 74, 10, 11, 1, 2, 3, 4, 5]);
     let n = repeated_field(&history, 103, &ids, &mut out[..16], 0);
     assert_eq!(&out[..n], &[6, 7, 103, 8, 9]);
+}
+
+#[test]
+fn wide_sequence_resumes_at_split_separator_with_two_counters() {
+    let mut ids = [-1; DECIMALS];
+    ids[..9].copy_from_slice(&[10, 11, 12, 13, 14, 15, 16, 17, 18]);
+    let mut h = [0; 32];
+    for i in 0..4 {
+        h[i * 8..][..8].copy_from_slice(&[1, 2, 3, 10 + i as i32, 5, 6, 12 + i as i32, 8]);
+    }
+    let mut out = [-1; 31];
+    let expected = [1, 2, 3, 14, 5, 6, 16, 8];
+    // Two increments in the six-token suffix. Resume even when the
+    // separator at the end of the fourth record spans two tokens.
+    for (piece, last) in [(8, 8), (98, 99)] {
+        h[31] = piece;
+        let prompt = if piece == 8 { 0 } else { 32 };
+        let history = if piece == 8 { &h[..31] } else { &h[..] };
+        assert!(sequence(history, last, prompt, &ids, &mut out) >= 8);
+        assert_eq!(&out[..8], &expected);
+    }
+    h[27] = 72;
+    assert!(sequence(&h, 99, h.len(), &ids, &mut out) < 8);
 }
