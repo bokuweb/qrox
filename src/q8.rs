@@ -2212,3 +2212,13 @@ fn nano_wide_matches_independent_columns() {
         }
     }
 }
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+mod nano8;

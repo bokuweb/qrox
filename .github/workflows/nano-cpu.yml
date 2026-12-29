@@ -1,0 +1,20 @@
+name: Nano CPU kernels
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check native kernels and time synthetic projections
+        run: |
+          lscpu | grep 'Model name'
+          rustc --version
+          rustc -C target-cpu=native --print cfg | grep -E 'avx512|f16c|avx2|sse2'
+          rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
+          ./nano-tests mxfp4:: q8::nano_ --test-threads=1
+          ./nano-tests q8::nano8::profile_eight --ignored --nocapture
