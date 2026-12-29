@@ -29,6 +29,25 @@ fn split<T: Send, U: Sync>(
         kernel(&w[start..start + dst.len() * width], x, dst)
     })
 }
+// Indexed by the number of positions minus two.
+pub fn tail_policy(value: &str, vnni: bool) -> Option<[usize; 4]> {
+    match value {
+        "0" => Some([0; 4]),
+        "auto" if vnni => Some([0, 2, 0, 0]),
+        "2" if vnni => Some([2; 4]),
+        "3" if vnni => Some([3; 4]),
+        _ => None,
+    }
+}
+#[test]
+fn short_projection_policy() {
+    assert_eq!(tail_policy("auto", true), Some([0, 2, 0, 0]));
+    assert_eq!(tail_policy("0", false), Some([0; 4]));
+    for mode in ["auto", "2", "3"] {
+        assert_eq!(tail_policy(mode, false), None);
+    }
+    assert_eq!(tail_policy("4", true), None);
+}
 pub fn matvec_tail<const N: usize>(w: &[Block], x: &[Block], out: &mut [[f32; N]]) -> bool {
     assert!((2..=5).contains(&N));
     #[cfg(all(
@@ -38,8 +57,11 @@ pub fn matvec_tail<const N: usize>(w: &[Block], x: &[Block], out: &mut [[f32; N]
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    if w.len() >= 32768 && TAIL_ROWS.get() != 0 {
-        return packed_columns(w, x, out, TAIL_ROWS.get());
+    if w.len() >= 32768 {
+        let rows = TAIL_ROWS.get()[N - 2];
+        if rows != 0 {
+            return packed_columns(w, x, out, rows);
+        }
     }
     split(w, x, out, x.len() / N, q8::matvec_columns)
 }
@@ -76,7 +98,7 @@ pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
 thread_local! {
     pub static GDN_ALIGN6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static VERIFY_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(64)};
-    pub static TAIL_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static TAIL_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     pub static Q8_TASKS: std::cell::Cell<usize> = const {std::cell::Cell::new(2)};
     pub static SINGLE_PAIRS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PACK_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};

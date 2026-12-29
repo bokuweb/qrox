@@ -2250,11 +2250,13 @@ fn profile_prefixes(layer: &Layer) {
                     }
                     let c = std::slice::from_mut(cache);
                     let full_width = mode == 0 && compare_rows.is_none();
-                    crate::parallel::TAIL_ROWS.set(if mode == 0 {
-                        0
-                    } else {
-                        compare_rows.unwrap_or(0)
-                    });
+                    crate::parallel::TAIL_ROWS.set(
+                        [if mode == 0 {
+                            0
+                        } else {
+                            compare_rows.unwrap_or(0)
+                        }; 4],
+                    );
                     let now = std::time::Instant::now();
                     outputs[mode] = if full_width {
                         layer.step6(c, &x)

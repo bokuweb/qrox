@@ -4128,11 +4128,8 @@ fn profile_prefixes(model: &Layer) {
                     c[0].temporal = true;
                     c[0].recording = true;
                     let full_width = m == 0 && compare_rows.is_none();
-                    crate::parallel::TAIL_ROWS.set(if m == 0 {
-                        0
-                    } else {
-                        compare_rows.unwrap_or(0)
-                    });
+                    crate::parallel::TAIL_ROWS
+                        .set([if m == 0 { 0 } else { compare_rows.unwrap_or(0) }; 4]);
                     let now = Instant::now();
                     outputs[m] = model.mapped6(c, &x, None, if full_width { 6 } else { live });
                     if round >= 5 {

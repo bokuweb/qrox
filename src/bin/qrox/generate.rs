@@ -372,10 +372,10 @@ pub fn run(
     let tail_rows = std::env::var("QROX_Q8_TAIL_ROWS")
         .unwrap_or_else(|_| "0".into())
         .split(',')
-        .map(|s| match s.parse::<usize>() {
-            Ok(0) => Ok(0),
-            Ok(r @ (2 | 3)) if NATIVE_VNNI => Ok(r),
-            _ => Err(invalid()),
+        .map(|s| {
+            crate::parallel::tail_policy(s, NATIVE_VNNI)
+                .map(|policy| (s.to_owned(), policy))
+                .ok_or_else(invalid)
         })
         .collect::<io::Result<Vec<_>>>()?;
     let single_rows = std::env::var("QROX_SINGLE_Q8")
@@ -991,8 +991,8 @@ pub fn run(
             .build()
             .map_err(io::Error::other)?;
         let score_rows = verify_rows[round % verify_rows.len()];
-        let tail = tail_rows[round % tail_rows.len()];
-        println!("q8_tail_rows={tail}");
+        let (ref label, tail) = tail_rows[round % tail_rows.len()];
+        println!("q8_tail_rows={label}");
         let tasks = q8_tasks[round % q8_tasks.len()];
         println!("q8_tasks={tasks}");
         let single = single_rows[round % single_rows.len()];

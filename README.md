@@ -70,6 +70,8 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 [大きな Q8_0 行列の分割数](profiles/rust-q8-tasks.md) は `QROX_Q8_TASKS=1,2,4,8,16` でラウンドごとに比較できる。既定はワーカーあたり2タスク。
 
+[短い検証の Q8_0 入力再配置](profiles/rust-q8-widths.md) は VNNI 対応ビルドで `QROX_Q8_TAIL_ROWS=auto` を指定すると、3位置をまとめて検証する場合だけ出力2行で入力を共有する。既定は無効。
+
 [単独生成の Q8_0 行数比較](profiles/rust-single-q8.md) は `QROX_SINGLE_Q8` で切り替える。AVX-512 VNNI ビルドでは `QROX_SINGLE_Q8=auto QROX_PACK_SINGLE=auto` で大きな投影に使う入力の符号補正も起動時に比較できる。符号補正の事前計算は既定で無効。
 [単独生成の Q8_0 を2行ずつ処理する実験](profiles/rust-single-pairs.md) は AVX-512 VNNI ビルドで `QROX_SINGLE_PAIRS=1` を指定する。重みの再配置は不要。既定は無効。
 [GDN 出力の重み再配置](profiles/rust-gdn-out16.md) は `QROX_GDN_OUT16=1` で試せる。30 層の合成測定では入力側だけの再配置が最速。出力側のパネルは 255 MiB、既定は無効。
