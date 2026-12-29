@@ -106,9 +106,15 @@ unsafe fn dot_many<const N: usize, const READY: bool, const SPLIT: bool>(
         let mut sum = [_mm512_setzero_ps(); N];
         let blocks = w.len() / 272;
         for k in 0..blocks {
-            let group = w.as_ptr().add(k * if SPLIT { 256 } else { 272 });
+            // Four groups share one cache line of exponents. Both supported
+            // tile sizes have a whole number of four-group panels.
+            let group = w.as_ptr().add(if SPLIT {
+                (k / 4) * 1088 + (k % 4) * 256
+            } else {
+                k * 272
+            });
             let scales = if SPLIT {
-                w.as_ptr().add(blocks * 256 + k * 16)
+                w.as_ptr().add((k / 4) * 1088 + 1024 + (k % 4) * 16)
             } else {
                 group.add(256)
             };
@@ -570,12 +576,15 @@ fn profile_layout() {
                 values: core::array::from_fn(|j| (i * 17 + j * 41) as i8),
             })
             .collect();
-        for experts in [1, 32] {
+        for (experts, reverse) in [(1, false), (32, false), (32, true)] {
             let n = experts * 98304 / k;
             let size = n * k * 17;
             let mut a = vec![0u8; size + 63];
             let mut b = vec![0u8; size + 63];
             let align = |v: &Vec<u8>| v.as_ptr().align_offset(64);
+            if reverse {
+                core::mem::swap(&mut a, &mut b);
+            }
             let (i, j) = (align(&a), align(&b));
             let a = &mut a[i..i + size];
             let b = &mut b[j..j + size];
@@ -588,8 +597,11 @@ fn profile_layout() {
                             115 + ((i + j) % 16) as u8
                         };
                     }
-                    split[256 * i..256 * i + 256].copy_from_slice(&g[..256]);
-                    split[256 * k + 16 * i..256 * k + 16 * i + 16].copy_from_slice(&g[256..]);
+                    let panel = 1088 * (i / 4);
+                    let values = panel + 256 * (i % 4);
+                    let scales = panel + 1024 + 16 * (i % 4);
+                    split[values..values + 256].copy_from_slice(&g[..256]);
+                    split[scales..scales + 16].copy_from_slice(&g[256..]);
                 }
             }
             let mut out = [vec![f32::NAN; n], vec![f32::NAN; n]];
@@ -617,7 +629,7 @@ fn profile_layout() {
                 (t[15] + t[16]) as f64 / (2 * n) as f64
             });
             println!(
-                "layout K={k} experts={experts} ns/row old={old:.2} split={new:.2} ratio={:.3}",
+                "layout K={k} experts={experts} reverse={reverse} ns/row old={old:.2} panel4={new:.2} ratio={:.3}",
                 old / new
             );
         }
