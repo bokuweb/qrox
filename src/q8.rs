@@ -1179,14 +1179,14 @@ impl<const B: usize> Panel16<B> {
     // Each pair holds two rows of eight partial sums. After the first
     // shuffle each 128-bit lane belongs to a different output row.
     #[inline(always)]
-    fn reduce3<const P: usize>(
+    fn reduce_columns<const P: usize, const TWO: bool>(
         cols: &[[core::arch::x86_64::__m512; P]],
         r: usize,
     ) -> core::arch::x86_64::__m512 {
         use core::arch::x86_64::*;
         // AVX-512 is enabled for Panel16. No memory is accessed by these shuffles.
         unsafe {
-            let four = |v: &[__m512; P]| {
+            let four = |v: &[__m512; P], r: usize| {
                 let (a, b) = (v[r], v[r + 1]);
                 _mm512_add_ps(
                     _mm512_shuffle_f32x4::<0xdd>(a, b),
@@ -1199,10 +1199,15 @@ impl<const B: usize> Panel16<B> {
                     _mm512_shuffle_ps::<0xee>(a, b),
                 )
             };
-            let a = two(four(&cols[0]), four(&cols[1]));
-            let c = four(&cols[2]);
-            let b = two(c, c);
-            // [column 0, column 1, column 2, duplicate] per row.
+            let a = two(four(&cols[0], r), four(&cols[1], r));
+            // Use the last two slots for the next four rows in a
+            // two-column tile, or duplicate column 2 in a three-column tile.
+            let b = if TWO {
+                two(four(&cols[0], r + 2), four(&cols[1], r + 2))
+            } else {
+                let c = four(&cols[2], r);
+                two(c, c)
+            };
             _mm512_add_ps(
                 _mm512_shuffle_ps::<0x88>(a, b),
                 _mm512_shuffle_ps::<0xdd>(a, b),
@@ -1237,7 +1242,10 @@ impl<const B: usize> Panel16<B> {
 
     /// Score only the live positions of a two-token verification.
     pub fn score2(&self, x: &[[Single; 2]; B], out: &mut [[f32; 2]; 16]) {
-        self.score_kernel::<2, 4, B, 2, false>(
+        self.score2_impl::<true>(x, out)
+    }
+    fn score2_impl<const WIDE: bool>(&self, x: &[[Single; 2]; B], out: &mut [[f32; 2]; 16]) {
+        self.score_kernel::<2, 4, B, 2, WIDE>(
             |k, c| {
                 let a = &x[k][c];
                 (&a.values, &a.correction, a.scale)
@@ -1266,7 +1274,7 @@ impl<const B: usize> Panel16<B> {
         const {
             assert!(
                 matches!((N, PAIRS, C), (6, 2, 6) | (6, 4, 6) | (6, 4, 3))
-                    || (N == 2 && PAIRS == 4 && C == 2 && !WIDE)
+                    || (N == 2 && PAIRS == 4 && C == 2)
             );
         }
         // The tile divides all eight pairs. Each load reads exactly one
@@ -1318,16 +1326,24 @@ impl<const B: usize> Panel16<B> {
                         partial[tile] = acc;
                         continue;
                     }
+                    if N == 2 && WIDE {
+                        let sums = Self::reduce_columns::<PAIRS, true>(&acc, 0);
+                        let order =
+                            _mm512_setr_epi32(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
+                        let dst = out[2 * base..][..8].as_flattened_mut();
+                        _mm512_storeu_ps(dst.as_mut_ptr(), _mm512_permutexvar_ps(order, sums));
+                        continue;
+                    }
                     if WIDE {
                         // 8x3 tiles arrive in consecutive left/right pairs.
                         // For 4x6 and 8x6 both halves already reside in acc.
                         for r in 0..PAIRS / 2 {
                             if col0 == 0 {
-                                left[r] = Self::reduce3(&acc, 2 * r);
+                                left[r] = Self::reduce_columns::<PAIRS, false>(&acc, 2 * r);
                             }
                             if col0 + C == 6 {
                                 let a = left[r];
-                                let b = Self::reduce3(&acc[C - 3..], 2 * r);
+                                let b = Self::reduce_columns::<PAIRS, false>(&acc[C - 3..], 2 * r);
                                 let lo = _mm512_setr_epi32(
                                     0, 1, 2, 16, 17, 18, 4, 5, 6, 20, 21, 22, 8, 9, 10, 24,
                                 );
@@ -1607,6 +1623,47 @@ mod panel_reduce {
         check::<128, 2>();
         check::<64, 4>();
         check::<128, 4>();
+    }
+
+    #[test]
+    #[ignore = "single-thread two-column Q8_0 reduction timing"]
+    fn profile_two() {
+        let panels: Vec<_> = (0..768)
+            .map(|p| {
+                Panel16::<64>::pack(&(0..1024).map(|k| block(1024 * p + k)).collect::<Vec<_>>())
+            })
+            .collect();
+        let input = core::array::from_fn(|i| {
+            core::array::from_fn(|c| Single::pack(&block(i + 69 * c + 71)))
+        });
+        let mut times: [Vec<_>; 2] = Default::default();
+        let mut a = std::vec![[[0.;2];16];panels.len()];
+        let mut b = a.clone();
+        for rep in 0..24 {
+            for m in [rep % 2, 1 - rep % 2] {
+                let dst = if m == 0 { &mut a } else { &mut b };
+                let start = Instant::now();
+                for (p, y) in black_box(&panels).iter().zip(dst.iter_mut()) {
+                    if m == 0 {
+                        p.score2_impl::<false>(&input, y)
+                    } else {
+                        p.score2(&input, y)
+                    }
+                }
+                black_box(dst);
+                if rep >= 4 {
+                    times[m].push(start.elapsed().as_nanos());
+                }
+            }
+            for (x, y) in a.as_flattened().iter().zip(b.as_flattened()) {
+                assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits));
+            }
+        }
+        let ns = times.map(|mut v| {
+            v.sort_unstable();
+            (v[9] + v[10]) / 2
+        });
+        std::println!("panel_two old_wide_ns={ns:?}");
     }
 
     #[test]
