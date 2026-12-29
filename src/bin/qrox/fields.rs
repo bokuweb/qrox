@@ -6,15 +6,55 @@ pub(super) type Pieces = HashMap<u64, Vec<u64>>;
 
 // A byte-level BPE word after whitespace may be one or two pieces after a
 // quote. This proposes a spelling only. The model verifies every token.
-pub(super) fn pieces(vocab: &[String], prompts: &[Vec<u64>]) -> Pieces {
+pub(super) fn pieces(vocab: &[&str], prompts: &[Vec<u64>]) -> Pieces {
+    // Filter by byte pairs before hashing. Include both sides of every
+    // possible split, then do exact comparisons in the reverse map.
+    let mut wanted = [0u64; 1024];
+    let key = |s: &str| match s.as_bytes() {
+        [a, b, ..] => u16::from_le_bytes([*a, *b]) as usize,
+        [a] => *a as usize,
+        [] => 0,
+    };
+    for &id in prompts.iter().flatten() {
+        if let Some(word) = vocab[id as usize].strip_prefix('Ġ') {
+            for (i, _) in word.char_indices() {
+                for part in [&word[i..], &word[..i]] {
+                    let k = key(part);
+                    wanted[k / 64] |= 1 << (k % 64);
+                }
+            }
+        }
+    }
     let reverse: HashMap<_, _> = vocab
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &s)| {
+            let k = key(s);
+            (wanted[k / 64] & (1 << (k % 64)) != 0).then_some((s, i as u64))
+        })
+        .collect();
+    resolve(vocab, prompts, &reverse)
+}
+
+#[cfg(test)]
+pub(super) fn owned_pieces(vocab: &[String], prompts: &[Vec<u64>]) -> Pieces {
+    let reverse = vocab
         .iter()
         .enumerate()
         .map(|(i, s)| (s.as_str(), i as u64))
         .collect();
+    resolve(vocab, prompts, &reverse)
+}
+
+fn resolve(
+    vocab: &[impl AsRef<str>],
+    prompts: &[Vec<u64>],
+    reverse: &HashMap<&str, u64>,
+) -> Pieces {
     let mut out = Pieces::new();
     for &id in prompts.iter().flatten() {
         let Some(word) = vocab[id as usize]
+            .as_ref()
             .strip_prefix('Ġ')
             .filter(|s| !s.is_empty())
         else {
@@ -186,11 +226,34 @@ fn unique_anchor_only() {
 }
 
 #[test]
+fn sparse_matches_full_reverse_with_collisions_and_duplicates() {
+    let vocab = [
+        "",
+        "Ġabxy",
+        "a",
+        "bxy",
+        "ab",
+        "xy",
+        "abzz",
+        "ab",
+        "Ġ字a",
+        "字",
+        "Ġa",
+        "Ġ",
+        "Ġmissing",
+    ];
+    let rows = [vec![1, 1, 8], vec![10, 11, 12]];
+    let map = pieces(&vocab, &rows);
+    assert_eq!(map, owned_pieces(&vocab.map(String::from), &rows));
+    assert_eq!(map[&1], [7, 5]);
+    assert_eq!(map[&8], [9, 2]);
+}
+
+#[test]
 fn word_variants_and_fallback() {
     let vocab = [
         "Ġink", "ink", "Ġglue", "gl", "ue", "Ġ", "Ġother", "Ġ文字", "文", "字",
-    ]
-    .map(String::from);
+    ];
     let map = pieces(&vocab, &[vec![0, 2, 5, 6, 7]]);
     assert_eq!(
         map,

@@ -826,7 +826,10 @@ pub fn run(
     idx.map_q8 = map_q8;
     let cfg = Ngrams::load(r)?;
     let pieces = if fields.contains(&true) {
-        fields::pieces(&crate::gguf::vocabulary(r)?, &ids)
+        fields::pieces(
+            &crate::gguf::vocabulary(r, idx.expert_map.as_deref().unwrap())?,
+            &ids,
+        )
     } else {
         Default::default()
     };
@@ -7150,9 +7153,27 @@ fn replay_mixed_proposals() {
     let indices = prompts.each_ref().map(|p| PromptIndex::new(p));
     let mut r = BufReader::new(File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap());
     Index::scan(&mut r).unwrap();
-    let start = Instant::now();
-    let map = fields::pieces(&crate::gguf::vocabulary(&mut r).unwrap(), &prompts);
-    println!("vocabulary_us={}", start.elapsed().as_micros());
+    // SAFETY: same immutable model file as in run().
+    let mapped = unsafe { memmap2::Mmap::map(r.get_ref()).unwrap() };
+    let mut measure = |old| {
+        let start = Instant::now();
+        let map = if old {
+            fields::owned_pieces(&crate::gguf::owned_vocabulary(&mut r).unwrap(), &prompts)
+        } else {
+            fields::pieces(&crate::gguf::vocabulary(&mut r, &mapped).unwrap(), &prompts)
+        };
+        println!("owned={old} vocabulary_us={}", start.elapsed().as_micros());
+        map
+    };
+    let map = match std::env::var("QROX_TEST_VOCAB").as_deref() {
+        Ok("owned") => measure(true),
+        Ok("mapped") => measure(false),
+        _ => {
+            let map = measure(false);
+            assert_eq!(map, measure(true));
+            map
+        }
+    };
     for enabled in [false, true] {
         let mut times = vec![];
         for _ in 0..101 {

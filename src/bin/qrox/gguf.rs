@@ -366,6 +366,34 @@ impl Index {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn mapped_vocabulary_checks_sizes_and_encoding() {
+        let mut data = vec![0; 16];
+        data.extend(1u64.to_le_bytes());
+        let key = b"tokenizer.ggml.tokens";
+        data.extend((key.len() as u64).to_le_bytes());
+        data.extend(key);
+        data.extend(9u32.to_le_bytes());
+        data.extend(8u32.to_le_bytes());
+        data.extend(248320u64.to_le_bytes());
+        let start = data.len();
+        data.extend(1u64.to_le_bytes());
+        data.push(b'a');
+        data.resize(data.len() + 8 * 248319, 0);
+        fn read(slice: &[u8]) -> io::Result<Vec<&str>> {
+            vocabulary(&mut Cursor::new(slice), slice)
+        }
+        assert_eq!(read(&data).unwrap()[0], "a");
+        for end in [start - 1, start, start + 8, data.len() - 1] {
+            assert!(read(&data[..end]).is_err());
+        }
+        data[start + 8] = 0xff;
+        assert!(read(&data).is_err());
+        data[start..start + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(read(&data).is_err());
+    }
+
     #[test]
     fn reads_aligned_q8_and_rejects_truncated_data() {
         let mut data = b"GGUF".to_vec();
@@ -559,7 +587,7 @@ impl Ngrams {
 }
 
 #[cfg(feature = "runtime")]
-pub fn vocabulary(r: &mut (impl Read + Seek)) -> io::Result<Vec<String>> {
+fn vocabulary_start(r: &mut (impl Read + Seek)) -> io::Result<u64> {
     // As with Ngrams, Index::scan validates the shard before this call.
     r.seek(SeekFrom::Start(16))?;
     for _ in 0..u64le(r)? {
@@ -569,9 +597,32 @@ pub fn vocabulary(r: &mut (impl Read + Seek)) -> io::Result<Vec<String>> {
             if k != 9 || u32le(r)? != 8 || u64le(r)? != 248320 {
                 return Err(invalid());
             }
-            return (0..248320).map(|_| name(r)).collect();
+            return r.stream_position();
         }
         skip(r, k, 1)?;
     }
     Err(invalid())
+}
+
+#[cfg(all(test, feature = "runtime"))]
+pub fn owned_vocabulary(r: &mut (impl Read + Seek)) -> io::Result<Vec<String>> {
+    vocabulary_start(r)?;
+    (0..248320).map(|_| name(r)).collect()
+}
+
+#[cfg(feature = "runtime")]
+pub fn vocabulary<'a>(r: &mut (impl Read + Seek), mapped: &'a [u8]) -> io::Result<Vec<&'a str>> {
+    let offset = usize::try_from(vocabulary_start(r)?).map_err(|_| invalid())?;
+    let mut data = mapped.get(offset..).ok_or_else(invalid)?;
+    (0..248320)
+        .map(|_| {
+            let size = u64le(&mut data)?;
+            if size > 65536 {
+                return Err(invalid());
+            }
+            let (word, rest) = data.split_at_checked(size as usize).ok_or_else(invalid)?;
+            data = rest;
+            std::str::from_utf8(word).map_err(|_| invalid())
+        })
+        .collect()
 }
