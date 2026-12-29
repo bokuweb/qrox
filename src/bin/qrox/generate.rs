@@ -3391,6 +3391,20 @@ impl DraftWindow {
     }
 }
 
+// On EPYC 7763 the generic four- and five-column kernels were
+// slower than scoring all six. Only widen the VNNI path.
+const HEAD_TRIM_LIMIT: usize = if cfg!(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+)) {
+    5
+} else {
+    3
+};
+
 // Position i of the target scores guess i. Keep that position to
 // provide a correction, even when the draft has a weak suffix.
 fn draft_live(margins: [f32; 5], budget: usize) -> usize {
@@ -5964,7 +5978,8 @@ impl Model {
                             if N == 1
                                 && execution.tiled_head
                                 && ((execution.trim_head && live == 2)
-                                    || (execution.trim_columns && (2..=5).contains(&live)))
+                                    || (execution.trim_columns
+                                        && (2..=HEAD_TRIM_LIMIT).contains(&live)))
                             {
                                 // Preserve six-way mixing and candidate offsets. Only
                                 // the prefix up to the commit budget can be read.
@@ -5977,21 +5992,7 @@ impl Model {
                                     .collect();
                                 let mut ids = [0; 6];
                                 match live {
-                                    2 if !execution.trim_columns => {
-                                        ids[..2].copy_from_slice(&self.verify_two(&packed)?)
-                                    }
-                                    2 => ids[..2].copy_from_slice(
-                                        &crate::parallel::trimmed_greedy::<2>(
-                                            &self.out.blocks,
-                                            &packed,
-                                        )?,
-                                    ),
-                                    5 => ids[..5].copy_from_slice(
-                                        &crate::parallel::trimmed_greedy::<5>(
-                                            &self.out.blocks,
-                                            &packed,
-                                        )?,
-                                    ),
+                                    2 => ids[..2].copy_from_slice(&self.verify_two(&packed)?),
                                     3 => ids[..3].copy_from_slice(
                                         &crate::parallel::trimmed_greedy::<3>(
                                             &self.out.blocks,
@@ -6000,6 +6001,12 @@ impl Model {
                                     ),
                                     4 => ids[..4].copy_from_slice(
                                         &crate::parallel::trimmed_greedy::<4>(
+                                            &self.out.blocks,
+                                            &packed,
+                                        )?,
+                                    ),
+                                    5 => ids[..5].copy_from_slice(
+                                        &crate::parallel::trimmed_greedy::<5>(
                                             &self.out.blocks,
                                             &packed,
                                         )?,

@@ -2233,26 +2233,6 @@ pub fn trimmed_greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Resu
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let width = x.len() / N;
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512vnni",
-        target_feature = "avx512vl",
-        target_feature = "f16c",
-        target_feature = "fma"
-    ))]
-    {
-        let p: Vec<_> = q8::packed::pack_columns::<N>(x).collect();
-        winners::<N, 256>(w, width, |tile, y| {
-            q8::packed::apply_columns::<3, N>(tile, &p, y)
-        })
-    }
-    #[cfg(not(all(
-        target_arch = "x86_64",
-        target_feature = "avx512vnni",
-        target_feature = "avx512vl",
-        target_feature = "f16c",
-        target_feature = "fma"
-    )))]
     winners::<N, 256>(w, width, |tile, y| q8::matvec_columns(tile, x, y))
 }
 
@@ -2589,7 +2569,7 @@ fn compare_trimmed_head(rows: usize, rounds: usize) {
             v.sort_unstable();
             (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2
         });
-        println!("head_rows={rows} six_packed_pair_three_four_five_packedpair_us={medians:?}");
+        println!("head_rows={rows} six_packed_pair_three_four_five_repeatpair_us={medians:?}");
     }
 }
 
