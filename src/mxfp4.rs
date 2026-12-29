@@ -2,6 +2,53 @@
 use crate::q8::{half, Activation, Block};
 const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
+/// Report the path compiled into the server object, independently of the launcher.
+#[no_mangle]
+pub extern "C" fn qrox_nano_isa() -> *const core::ffi::c_char {
+    let name = if cfg!(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi"
+    )) {
+        c"avx512vnni+vbmi-256"
+    } else if cfg!(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni"
+    )) {
+        c"avx512vnni-256"
+    } else if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
+        c"avx2"
+    } else if cfg!(all(target_arch = "aarch64", target_feature = "dotprod")) {
+        c"neon-dotprod"
+    } else {
+        c"scalar"
+    };
+    name.as_ptr()
+}
+
+#[test]
+fn permute_indices_preserve_both_nibbles() {
+    for word in 0..=u16::MAX {
+        let idx = [
+            word as u8,
+            (word >> 4) as u8,
+            (word >> 8) as u8,
+            (word >> 12) as u8,
+        ];
+        let table = [LUT, LUT];
+        for (i, v) in idx.into_iter().enumerate() {
+            assert_eq!(
+                table.as_flattened()[(v & 31) as usize],
+                LUT[((word >> (4 * i)) & 15) as usize]
+            );
+        }
+    }
+}
+
 #[inline(always)]
 fn scalar(w: &[u8], a: &[i8; 32]) -> i32 {
     let mut sum = 0;
@@ -55,6 +102,11 @@ fn partial(w: &[u8], a: &[i8; 32]) -> core::arch::x86_64::__m256i {
         let q = _mm_loadu_si128(w.as_ptr().cast());
         let idx = _mm256_set_m128i(_mm_srli_epi16::<4>(q), q);
         let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(LUT.as_ptr().cast()));
+        // VPERMB reads only the low five bits. Both 16-byte halves of
+        // the table are identical, so bit 4 and the shift carry are ignored.
+        #[cfg(all(target_feature = "avx512vbmi", target_feature = "avx512vl"))]
+        let vals = _mm256_permutexvar_epi8(idx, lut);
+        #[cfg(not(all(target_feature = "avx512vbmi", target_feature = "avx512vl")))]
         let vals = _mm256_shuffle_epi8(lut, _mm256_and_si256(idx, _mm256_set1_epi8(15)));
         let x = _mm256_loadu_si256(a.as_ptr().cast());
         // Keep -128 representable by taking the unsigned magnitude of x.

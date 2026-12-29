@@ -113,6 +113,7 @@ struct Wait {
     down: u128,
     other: u128,
     elapsed: u128,
+    phases: Option<[u128; 3]>,
 }
 fn waits(reader: impl BufRead) -> io::Result<BTreeMap<(u64, u64), Wait>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid QROX_WAIT");
@@ -136,15 +137,32 @@ fn waits(reader: impl BufRead) -> io::Result<BTreeMap<(u64, u64), Wait>> {
             next()? as u128,
             next()? as u128,
         );
+        let phases = if fields.clone().next().is_some() {
+            let mut phase = || {
+                fields
+                    .next()
+                    .and_then(|x| x.parse::<u64>().ok())
+                    .map(u128::from)
+                    .ok_or_else(invalid)
+            };
+            Some([phase()?, phase()?, phase()?])
+        } else {
+            None
+        };
         if fields.next().is_some()
             || width == 0
             || routed == 0
             || elapsed == 0
-            || up + down + other > elapsed
+            || up + down + other + phases.unwrap_or_default().iter().sum::<u128>() > elapsed
         {
             return Err(invalid());
         }
         let row = groups.entry((routed, width)).or_default();
+        row.phases = match (row.samples, row.phases, phases) {
+            (0, _, p) => p,
+            (_, Some(a), Some(b)) => Some(std::array::from_fn(|i| a[i] + b[i])),
+            _ => None,
+        };
         row.samples += 1;
         row.up += up;
         row.down += down;
@@ -169,7 +187,8 @@ fn combines_worker_times_outside_graph_markers() {
             up: 18,
             down: 3,
             other: 9,
-            elapsed: 150
+            elapsed: 150,
+            phases: None
         }
     );
     for bad in [
@@ -177,9 +196,19 @@ fn combines_worker_times_outside_graph_markers() {
         "QROX_WAIT 0 1 56 8 0 1 8",
         "QROX_WAIT 0 1 56 0 0 0",
         "QROX_WAIT 0 1 56 0 0 0 1 extra",
+        "QROX_WAIT 0 1 56 0 0 0 1 0 1",
+        "QROX_WAIT 0 1 56 1 1 1 5 1 1 1",
     ] {
         assert!(waits(bad.as_bytes()).is_err());
     }
+}
+
+#[test]
+fn separates_hint_time_from_projection_chunks() {
+    let log = b"QROX_WAIT 0 1 56 1 2 3 15 2 3 4\nQROX_WAIT 1 1 56 0 1 0 10 1 4 2\n";
+    assert_eq!(waits(&log[..]).unwrap()[&(56, 1)].phases, Some([3, 7, 6]));
+    let mixed = [log.as_slice(), b"QROX_WAIT 0 1 56 0 0 0 8\n"].concat();
+    assert_eq!(waits(&mixed[..]).unwrap()[&(56, 1)].phases, None);
 }
 
 // Count routed inputs, not experts or requests. Narrow graphs are omitted.
@@ -307,11 +336,15 @@ fn main() -> io::Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("--wait") {
         let rows = waits(io::stdin().lock())?;
-        println!("routed_ops width worker_samples up_wait_pct down_wait_pct other_wait_pct total_wait_pct");
+        println!("routed_ops width worker_samples up_wait_pct down_wait_pct other_wait_pct total_wait_pct hint_pct up_chunk_pct down_chunk_pct");
         for ((ops, width), w) in rows {
             let pct = |x: u128| 100.0 * x as f64 / w.elapsed as f64;
+            let phases = match w.phases {
+                Some([h, u, d]) => format!("{:.1} {:.1} {:.1}", pct(h), pct(u), pct(d)),
+                None => "unknown unknown unknown".to_owned(),
+            };
             println!(
-                "{ops} {width} {} {:.1} {:.1} {:.1} {:.1}",
+                "{ops} {width} {} {:.1} {:.1} {:.1} {:.1} {phases}",
                 w.samples,
                 pct(w.up),
                 pct(w.down),
