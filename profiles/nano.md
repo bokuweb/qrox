@@ -920,3 +920,30 @@ M1 Pro の 4 ワーカーで ggml の量子化関数を呼び、2 通りの分�
 rustc --edition 2021 -O profiles/nano_quant.rs -L build/qrox/bin -l dylib=ggml-cpu -o build/quant
 DYLD_LIBRARY_PATH="$PWD/build/qrox/bin" LD_LIBRARY_PATH="$PWD/build/qrox/bin" build/quant
 ```
+
+### PACK16 の Q8_0 補正共有（実験）
+
+`QROX_NANO_PACK16=1 QROX_NANO_PREPARE=1` で有効。後者の既定値は無効。
+4 トークン以上で量子化直後に入力の 32 要素ごとに VNNI で求めた補正値と f32 スケールを保存する。
+追加の一時領域は 32 要素あたり 8 バイト。8 入力 × 10 Expert の DOWN で 80 KiB。
+同じ Expert に 3〜4 列をまとめたときだけこの値を利用する。
+ログは `packed16 active (AVX512), prepared`。選択が分散すると準備費用だけが残る。
+
+[EPYC 9V45、4 ワーカーの合成射影](https://github.com/bokuweb/qrox/actions/runs/52567851343)
+で従来の PACK16 と補正共有を比較。25 回の先頭 4 回を除いた中央値。
+入力準備を除いた UP / DOWN の時間は、単独で 0.227 / 0.163 ms から 0.253 / 0.176 ms、
+8 入力が分散すると 2.171 / 2.213 ms から 2.233 / 2.189 ms、
+8 入力が同じ 10 Expert を選ぶと 0.627 / 0.696 ms から 0.448 / 0.600 ms。
+この結果から単独生成では準備自体を省く。3 列は 4 列と同じ扱いにしたが、個別の速度は未測定。
+`profile_routed` の ready は比較のため列数によらず補正共有を強制する。
+サーバーでの自動選択や実モデルの生成速度を測るものではない。
+
+[VNNI 版の再測定、Xeon 8573C](https://github.com/bokuweb/qrox/actions/runs/52568091447)
+では 8 入力全共有時の UP / DOWN が 1.293 / 1.301 ms から 0.943 / 0.937 ms。
+別途 1 ワーカーで準備だけを 500 回反復した平均は 0.19 / 11.05 µs。
+1〜4 列で既存の単独版とビット一致。Mac の縮小モデルでも以下で共有・通常バッチ・単独の
+3 経路を確認し、ツール呼び出しのトークン列が一致した。スカラー版は補正値を読み出さない。
+
+```sh
+QROX_NANO_PACK16=test-scalar QROX_NANO_PREPARE=1 cargo test --locked --example nano_probe nano_suffix_replay -- --ignored --nocapture
+```
