@@ -10,6 +10,10 @@ on:
         type: boolean
         default: false
         description: Profile QSA projections and KV recovery for trimmed verification
+      scan_gdn:
+        type: boolean
+        default: false
+        description: Compare full and prefix-only GDN recurrence on EPYC VNNI
       live_gdn:
         type: boolean
         default: false
@@ -70,6 +74,15 @@ jobs:
           if [[ "${{ inputs.live_qsa }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native"
             cargo test --release --locked --bin qrox profile_live_qsa -- --ignored --nocapture
+            exit 0
+          fi
+          if [[ "${{ inputs.scan_gdn }}" == true ]]; then
+            grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo || exit 0
+            export RUSTFLAGS="-C target-cpu=native"
+            cargo test --release --locked --bin qrox profile_live_gdn -- --ignored --nocapture
+            for i in 1 2 3; do
+              QROX_COMPARE_SCAN=1 cargo test --release --locked --bin qrox profile_live_gdn -- --ignored --nocapture
+            done
             exit 0
           fi
           if [[ "${{ inputs.live_gdn }}" == true ]]; then

@@ -473,6 +473,7 @@ fn keep_six(
     source: Option<&[f32]>,
     rows: &mut [f32],
     y: &mut [[f32; D]; 6],
+    steps: usize,
 ) {
     use core::arch::x86_64::*;
     const {
@@ -512,7 +513,7 @@ fn keep_six(
             let mut live: [[__m512; 8]; 2] = std::array::from_fn(|r| {
                 std::array::from_fn(|i| _mm512_loadu_ps(src[r].as_ptr().add(16 * i)))
             });
-            for (&(q, k, v, decay, beta), dst) in args.iter().zip(y.iter_mut()) {
+            for (&(q, k, v, decay, beta), dst) in args[..steps].iter().zip(y.iter_mut()) {
                 let mut pred = [_mm512_setzero_ps(); 2];
                 for i in 0..8 {
                     let key = _mm512_loadu_ps(k.as_ptr().add(16 * i));
@@ -1171,10 +1172,16 @@ impl Layer {
         blocks
     }
     #[cfg(feature = "runtime")]
-    fn striped_rows(inputs: &[Input; 6], head: usize, rows: &mut [f32], y: &mut [[f32; D]; 6]) {
+    fn striped_rows(
+        inputs: &[Input; 6],
+        head: usize,
+        rows: &mut [f32],
+        y: &mut [[f32; D]; 6],
+        steps: usize,
+    ) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
         if KEEP_SIX.get() {
-            return keep_six(inputs, head, None, rows, y);
+            return keep_six(inputs, head, None, rows, y, steps);
         }
         // Six causal updates on 8 KiB before moving to the next
         // rows. Gate only after a full head is available for RMS.
@@ -1183,7 +1190,7 @@ impl Layer {
         let start = (head % 16) * D;
         for (i, chunk) in rows.chunks_exact_mut(STRIPE * D).enumerate() {
             let j = i * STRIPE;
-            for (inp, dst) in inputs.iter().zip(y.iter_mut()) {
+            for (inp, dst) in inputs[..steps].iter().zip(y.iter_mut()) {
                 State::update_rows::<true>(
                     inp.qkv[start..][..D].try_into().unwrap(),
                     inp.qkv[2048 + start..][..D].try_into().unwrap(),
@@ -1201,6 +1208,7 @@ impl Layer {
         &self,
         cache: &mut Cache,
         inputs: &[Input; T],
+        steps: usize,
     ) -> [[qrox::q8::Block; V / 32]; T] {
         use rayon::prelude::*;
         const {
@@ -1232,6 +1240,7 @@ impl Layer {
                         Some(old),
                         rows,
                         y.as_mut_slice().try_into().unwrap(),
+                        steps,
                     );
                 } else {
                     let start = (head % 16) * D;
@@ -1255,14 +1264,14 @@ impl Layer {
                         .enumerate()
                     {
                         let mut row = *src;
-                        for (&(q, k, v, decay, beta), out) in args.iter().zip(&mut y) {
+                        for (&(q, k, v, decay, beta), out) in args[..steps].iter().zip(&mut y) {
                             out[j] = fused(&mut row, q, k, decay, v[j], beta)
                                 * (D as f32).sqrt().recip();
                         }
                         *dst = row;
                     }
                 }
-                for ((inp, dst), row) in inputs.iter().zip(blocks).zip(&mut y) {
+                for ((inp, dst), row) in inputs[..steps].iter().zip(blocks).zip(&mut y) {
                     self.gate_head(row, &inp.z[head * D..][..D]);
                     for (block, x) in dst.iter_mut().zip(row.as_chunks::<32>().0) {
                         *block = quant(x);
@@ -1279,6 +1288,7 @@ impl Layer {
         state: &mut State,
         inputs: &[Input; 6],
         stripe: bool,
+        steps: usize,
     ) -> [[qrox::q8::Block; V / 32]; 6] {
         use rayon::prelude::*;
         let zero = qrox::q8::Block {
@@ -1294,8 +1304,8 @@ impl Layer {
             .for_each(|(head, (rows, blocks))| {
                 if stripe {
                     let mut y = [[0.; D]; 6];
-                    Self::striped_rows(inputs, head, rows, &mut y);
-                    for ((inp, dst), row) in inputs.iter().zip(blocks).zip(&mut y) {
+                    Self::striped_rows(inputs, head, rows, &mut y, steps);
+                    for ((inp, dst), row) in inputs[..steps].iter().zip(blocks).zip(&mut y) {
                         self.gate_head(row, &inp.z[head * D..][..D]);
                         for (block, x) in dst.iter_mut().zip(row.as_chunks::<32>().0) {
                             *block = quant(x);
@@ -1303,7 +1313,7 @@ impl Layer {
                     }
                     return;
                 }
-                for (inp, dst) in inputs.iter().zip(blocks) {
+                for (inp, dst) in inputs[..steps].iter().zip(blocks) {
                     self.pack_head(inp, head, rows, dst);
                 }
             });
@@ -1740,6 +1750,20 @@ impl Layer {
         slots: Option<&[usize]>,
         live: usize,
     ) -> [[f32; 2048]; 6] {
+        self.mapped_steps(caches, xs, slots, live, live)
+    }
+
+    // The journal retains its six-column layout. On any partial tile
+    // commit restores the history and replays only the accepted prefix.
+    fn mapped_steps(
+        &self,
+        caches: &mut [Cache],
+        xs: &[[f32; 2048]; 6],
+        slots: Option<&[usize]>,
+        live: usize,
+        steps: usize,
+    ) -> [[f32; 2048]; 6] {
+        assert!((live..=6).contains(&steps));
         assert!(live == 6 || ((2..6).contains(&live) && slots.is_none() && caches.len() == 1));
         #[cfg(feature = "runtime")]
         if slots.is_some() {
@@ -1796,9 +1820,9 @@ impl Layer {
         {
             let inputs = self.temporal_inputs(&mut caches[0].history, &bas, &qkvzs);
             let packed = if !first_direct {
-                self.temporal_heads(&mut caches[0].state, &inputs, caches[0].stripe)
+                self.temporal_heads(&mut caches[0].state, &inputs, caches[0].stripe, steps)
             } else {
-                self.direct_heads(&mut caches[0], &inputs)
+                self.direct_heads(&mut caches[0], &inputs, steps)
             };
 
             #[cfg(feature = "runtime")]
@@ -1834,7 +1858,7 @@ impl Layer {
             #[cfg(feature = "runtime")]
             if !cache.history.serial && crate::parallel::active() {
                 if cache.recorded == 1 && !cache.previous.is_empty() {
-                    return self.direct_heads(cache, &[inp])[0];
+                    return self.direct_heads(cache, &[inp], 1)[0];
                 }
                 return self.packed_heads(&mut cache.state, &inp);
             }
@@ -1857,7 +1881,9 @@ impl Layer {
             packed.resize(6, packed[0]);
             packed
         } else if sequential {
-            (0..6).map(|i| project((i, &mut caches[0]))).collect()
+            let mut packed: Vec<_> = (0..steps).map(|i| project((i, &mut caches[0]))).collect();
+            packed.resize(6, packed[0]);
+            packed
         } else {
             #[cfg(feature = "runtime")]
             if crate::parallel::active() {
@@ -2102,13 +2128,13 @@ fn fused_convolution_and_packing_match_each_step() {
         });
         let packed = pool.install(|| {
             let inputs = layer.temporal_inputs(&mut fused.history, &bas, &projected);
-            let packed = layer.temporal_heads(&mut fused.state, &inputs, tile != 0);
+            let packed = layer.temporal_heads(&mut fused.state, &inputs, tile != 0, 6);
             let mut draft = Cache {
                 previous: before.state.0.clone(),
                 ..Cache::default()
             };
             draft.state.0.fill(f32::NAN);
-            let direct = layer.direct_heads(&mut draft, &inputs);
+            let direct = layer.direct_heads(&mut draft, &inputs, 6);
             assert!(draft.state.0 == fused.state.0);
             for (a, b) in direct.iter().flatten().zip(packed.iter().flatten()) {
                 assert_eq!(a.scale, b.scale);
@@ -2644,7 +2670,7 @@ fn profile_temporal_locality() {
                                                 State::head::<true>(input, h, rows, block);
                                             }
                                         } else {
-                                            Layer::striped_rows(&inputs, h, rows, y);
+                                            Layer::striped_rows(&inputs, h, rows, y, 6);
                                         }
                                     });
                             };
@@ -4110,6 +4136,7 @@ fn profile_live_gdn() {
 }
 #[cfg(all(test, feature = "runtime"))]
 fn profile_prefixes(model: &Layer) {
+    let scan = std::env::var_os("QROX_COMPARE_SCAN").is_some();
     let compare_rows = std::env::var("QROX_COMPARE_TAIL_ROWS")
         .ok()
         .map(|s| s.parse::<usize>().unwrap());
@@ -4131,7 +4158,11 @@ fn profile_prefixes(model: &Layer) {
                     crate::parallel::TAIL_ROWS
                         .set([if m == 0 { 0 } else { compare_rows.unwrap_or(0) }; 4]);
                     let now = Instant::now();
-                    outputs[m] = model.mapped6(c, &x, None, if full_width { 6 } else { live });
+                    outputs[m] = if scan && m == 0 {
+                        model.mapped_steps(c, &x, None, live, 6)
+                    } else {
+                        model.mapped6(c, &x, None, if full_width { 6 } else { live })
+                    };
                     if round >= 5 {
                         times[m].push(now.elapsed().as_micros());
                     }
@@ -4161,6 +4192,10 @@ fn profile_prefixes(model: &Layer) {
                 t.sort_unstable();
                 t[t.len() / 2]
             });
+            if scan {
+                eprintln!("scan_gdn direct={direct} width={live} prior_us={full} short_us={short}");
+                continue;
+            }
             if let Some(rows) = compare_rows {
                 eprintln!("tail_gdn rows={rows} direct={direct} width={live} raw_us={full} packed_us={short}");
                 continue;
