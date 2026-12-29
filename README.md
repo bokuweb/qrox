@@ -118,6 +118,8 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 6系列すべてで転記候補が11個以上揃う場合、`QROX_SIX12=1 QROX_VERIFY36=1` で[各系列12位置の一括検証](profiles/m1-qwen4/online-example.md#6系列で12位置ずつ検証)を試せる。Expert の処理を72位置でまとめる。`QROX_SIX12_RESUME=1` を追加すると、[転記が途中でずれた後も直近12トークンが一致すれば再び延長できる](profiles/m1-qwen4/online-example.md#途中でずれた系列を12位置検証に戻す)。さらに `QROX_VERIFY72=1` で[語彙層も72位置まとめて走査](profiles/rust-verify72.md)できる。EPYC 9V45 の合成測定で stream の語彙層が約1.09倍。`QROX_GDN_LAZY_RECOVERY=1` で[復元用の射影記録](profiles/m1-qwen4/online-example.md#12位置の遅延復元)を約5.67 MiB削減できる。[先頭の候補が外れた場合](profiles/m1-qwen4/online-example.md#先頭で外れた系列の復元)は1層・1系列あたり192 KiBの一時配列も省く。層全体では速度改善が安定せず、既定では無効。
 
+`QROX_LOOKUP_DIRECT=1 QROX_GDN_AFTER_FIRST=1` で[確定入力を処理した後のGDN状態を保存](profiles/m1-qwen4/online-example.md#確定入力を処理した後のgdn状態を保存)する。EPYC 9V74の合成測定で、6系列すべてが最初の候補で外れた場合はGDN 1層が1.030倍、全採用なら1.002倍。既定では無効。
+
 `QROX_SIX12_PROMPT=1` を追加すると、[書式がない系列の入力転記](profiles/m1-qwen4/online-example.md#書式がない系列の入力転記)でも12位置まで検証できる。入力中に直近12トークンが一度だけ現れることを Rust または Blood で確認する。
 
 1系列だけ転記がずれた後に `QROX_LOOKUP_RESYNC=1 QROX_SIX12_RETRY=1` で再試行する。さらに `QROX_SIX12_RETRY_WIDE=1` を指定すると、全系列で続きが一意に見つかった場合に[各11候補をまとめて検証](profiles/m1-qwen4/online-example.md#転記再開時の11候補検証)できる。`QROX_SIX12_RETRY_SYNC=1` を併用すると[6系列が同時に外れた場合](profiles/m1-qwen4/online-example.md#6系列が同時に外れた場合)も再試行できる。いずれも既定は無効。
