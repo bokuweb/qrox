@@ -282,7 +282,7 @@ fn tuning_boundaries() {
 }
 
 // Safety: C contiguous inputs of 96 blocks and C disjoint output columns
-// with room for w.len()/96 rows each. Scratch is private (at most 27 KiB).
+// with room for w.len()/96 rows each. Scratch is private (at most 51 KiB).
 pub(super) unsafe fn project<const C: usize>(
     model: Cpu,
     w: &[Block],
@@ -294,7 +294,7 @@ pub(super) unsafe fn project<const C: usize>(
     let inputs = &*x.cast::<[[Block; 96]; C]>();
     if model == Cpu::Amd19 && C == 8 && matches!(n, 48 | 96 | 128 | 144 | 288 | 384) {
         // These worker slices fit the extra 24 KiB of input corrections.
-        paired_impl::<4, C, 96, 4>(w, inputs, y, stride);
+        paired_impl::<4, C, 96, 6>(w, inputs, y, stride);
     } else if model.three_rows(C, n) {
         paired::<3, C, 96>(w, inputs, y, stride);
     } else if model.four_rows(C, n) {
@@ -423,13 +423,15 @@ unsafe fn paired_impl<const R: usize, const C: usize, const K: usize, const MODE
     debug_assert_eq!(w.len() % (R * K), 0);
     // Moving the unsigned offset to the weights lets all rows share
     // the same eight input correction lanes. Enable this with bit 2.
+    let storage;
     let corrections = if MODE & 4 != 0 {
-        Some(core::array::from_fn::<_, K, _>(|k| {
+        storage = core::array::from_fn::<_, K, _>(|k| {
             core::array::from_fn::<_, C, _>(|c| {
                 let b = &x[c][k];
                 b.bias(_mm256_loadu_si256(b.values.as_ptr().cast()))
             })
-        }))
+        });
+        Some(&storage)
     } else {
         None
     };
@@ -484,7 +486,7 @@ unsafe fn paired_impl<const R: usize, const C: usize, const K: usize, const MODE
                         _mm512_set1_ps(a.scales[(c * 2 + 1).min(C - 1)]),
                     )
                 };
-                let corr = corrections.as_ref().map(|buf| {
+                let corr = corrections.map(|buf| {
                     let pair = buf[k].as_ptr().add(2 * c);
                     if 2 * c + 1 < C {
                         _mm512_loadu_si512(pair.cast())
@@ -613,6 +615,9 @@ fn profile_offsets() {
     };
     let x = core::array::from_fn(|c| core::array::from_fn(|k| block(91 * c + k)));
     for n in [24, 48, 96, 128, 144, 288, 384, 8192] {
+        if !cpu().use_pairs(8, n) {
+            continue;
+        }
         let rows = if cpu().three_rows(8, n) {
             3
         } else if cpu().four_rows(8, n) {
@@ -1040,7 +1045,7 @@ fn profile_streaming() {
     };
     let x: [[Block; 96]; 8] = core::array::from_fn(|c| core::array::from_fn(|k| block(91 * c + k)));
     let w: Vec<_> = (0..N * 96 * SLICES).map(block).collect();
-    fn run<const C: usize>(w: &[Block], x: &[[Block; 96]; C], cols: usize) {
+    fn run<const C: usize, const OFFSETS: bool>(w: &[Block], x: &[[Block; 96]; C], cols: usize) {
         assert!(cols == C || cols == 1);
         let mut results = core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; N * SLICES * cols]);
         let mut times: [Vec<f64>; 4] = core::array::from_fn(|_| Vec::new());
@@ -1053,7 +1058,17 @@ fn profile_streaming() {
                     .zip(results[j].chunks_exact_mut(N * cols))
                 {
                     let dst = y.as_mut_ptr();
-                    if cols == 1 {
+                    if OFFSETS {
+                        assert_eq!(cols, C);
+                        unsafe {
+                            match j {
+                                0 => paired::<1, C, 96>(tile, x, dst, N),
+                                1 => paired_impl::<1, C, 96, 6>(tile, x, dst, N),
+                                2 => paired::<4, C, 96>(tile, x, dst, N),
+                                _ => paired_impl::<4, C, 96, 6>(tile, x, dst, N),
+                            }
+                        }
+                    } else if cols == 1 {
                         match j {
                             0 => {
                                 matvec(tile, &x[0], y);
@@ -1092,19 +1107,22 @@ fn profile_streaming() {
             v.sort_by(f64::total_cmp);
             (v[5] + v[6]) / 2.
         });
-        let names = if cols == 1 {
+        let names = if OFFSETS {
+            "r1/combined1/r4/combined4"
+        } else if cols == 1 {
             "old/ymm8/z4/z8"
         } else {
             "split/r1/r2/r4"
         };
         println!("streaming 204 MiB cols={cols} ns/row {names} {medians:.1?}");
     }
-    run::<8>(&w, &x, 1);
-    run::<2>(&w, x[..2].try_into().unwrap(), 2);
-    run::<4>(&w, x[..4].try_into().unwrap(), 4);
-    run::<6>(&w, x[..6].try_into().unwrap(), 6);
-    run::<7>(&w, x[..7].try_into().unwrap(), 7);
-    run::<8>(&w, &x, 8);
+    run::<8, false>(&w, &x, 1);
+    run::<2, false>(&w, x[..2].try_into().unwrap(), 2);
+    run::<4, false>(&w, x[..4].try_into().unwrap(), 4);
+    run::<6, false>(&w, x[..6].try_into().unwrap(), 6);
+    run::<7, false>(&w, x[..7].try_into().unwrap(), 7);
+    run::<8, false>(&w, &x, 8);
+    run::<8, true>(&w, &x, 8);
 }
 
 #[test]
