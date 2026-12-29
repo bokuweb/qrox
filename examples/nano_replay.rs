@@ -18,6 +18,7 @@ enum Mode {
     Suffix(usize),
     Consensus,
     Anchor,
+    Unaligned,
     Hybrid,
 }
 
@@ -35,6 +36,9 @@ fn simulate(tokens: &[i32], prompt: usize, mode: Mode, depth: usize, checkpoint:
         let history = &tokens[..pos];
         let draft = match mode {
             Mode::Anchor => qrox::nano_copy::anchored(history, tokens[pos], depth),
+            Mode::Unaligned => {
+                qrox::nano_copy::unaligned_hybrid(history, tokens[pos], depth, prompt)
+            }
             Mode::Hybrid => qrox::nano_copy::hybrid(history, tokens[pos], depth, prompt),
             Mode::Consensus => qrox::nano_copy::consensus(history, tokens[pos], depth),
             Mode::Suffix(min) => &history[continuation(history, tokens[pos], min)..],
@@ -99,11 +103,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Suffix(1),
         Mode::Consensus,
         Mode::Anchor,
+        Mode::Unaligned,
         Mode::Hybrid,
     ] {
         let label = match mode {
             Mode::Suffix(min) => format!("min={min}"),
             Mode::Anchor => "anchored".into(),
+            Mode::Unaligned => "unaligned".into(),
             Mode::Hybrid => "hybrid".into(),
             Mode::Consensus => "consensus".into(),
         };

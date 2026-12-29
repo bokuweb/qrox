@@ -296,7 +296,7 @@ fn exact_anchor_requires_three_contexts() {
 
 /// Prefer agreement across examples. When that fails, allow a single
 /// long exact match to continue copying values from this slot.
-pub fn hybrid(h: &[i32], last: i32, depth: usize, prompt: usize) -> &[i32] {
+pub fn unaligned_hybrid(h: &[i32], last: i32, depth: usize, prompt: usize) -> &[i32] {
     let base = anchored(h, last, depth);
     if !base.is_empty() {
         return base;
@@ -311,6 +311,50 @@ pub fn hybrid(h: &[i32], last: i32, depth: usize, prompt: usize) -> &[i32] {
     };
     let tail = h.get(start..end).unwrap_or_default();
     tail.get(..depth).unwrap_or(tail)
+}
+
+/// Two earlier records at the same stride must agree with at least five
+/// of the last six history tokens. Copy only up to the next varying field.
+/// An empty prefix is evidence against drafting at this position.
+fn periodic(h: &[i32], last: i32, depth: usize, prompt: usize) -> Option<&[i32]> {
+    let n = h.len();
+    for stride in 6..=128.min(n.saturating_sub(6) / 2) {
+        let a = n - stride;
+        let b = a - stride;
+        if h.get(a) == h.get(b) && h.get(a) != Some(&last) {
+            continue;
+        }
+        let matches = (1..=6)
+            .filter(|&j| h.get(n - j) == h.get(a - j) && h.get(a - j) == h.get(b - j))
+            .count();
+        if matches < 5 {
+            continue;
+        }
+        let tail = |i: usize| {
+            let end = if i < prompt && prompt <= n {
+                prompt.saturating_sub(1).min(i + stride)
+            } else {
+                i + stride
+            };
+            h.get(i + 1..end).unwrap_or_default()
+        };
+        let recent = tail(a);
+        let len = recent
+            .iter()
+            .zip(tail(b))
+            .take(depth)
+            .take_while(|(x, y)| x == y)
+            .count();
+        if len == stride - 1 && h.get(a) == h.get(b) {
+            continue;
+        }
+        return recent.get(..len);
+    }
+    None
+}
+
+pub fn hybrid(h: &[i32], last: i32, depth: usize, prompt: usize) -> &[i32] {
+    periodic(h, last, depth, prompt).unwrap_or_else(|| unaligned_hybrid(h, last, depth, prompt))
 }
 
 /// # Safety
@@ -357,4 +401,29 @@ fn hybrid_requires_long_match_and_bounds_ffi_output() {
         );
     }
     assert_eq!(out, [9, 10, -1]);
+}
+
+#[test]
+fn periodic_stops_before_varying_field_and_prompt_boundary() {
+    let h = [
+        1, 2, 3, 4, 5, 6, 10, 7, 8, 31, 1, 2, 3, 4, 5, 6, 11, 7, 8, 32, 1, 2, 3, 4, 5, 6,
+    ];
+    assert_eq!(periodic(&h, 12, 7, 0), Some(&[7, 8][..]));
+    assert_eq!(periodic(&h, 12, 1, 0), Some(&[7][..]));
+    assert_eq!(periodic(&h, 12, 7, 19), Some(&[7][..]));
+    assert_eq!(periodic(&h, 12, 7, 18), Some(&[][..]));
+    let mut h = h.to_vec();
+    h.extend([12, 7, 8]);
+    assert_eq!(periodic(&h, 33, 7, 0), Some(&[1, 2, 3, 4, 5, 6][..]));
+}
+
+#[test]
+fn periodic_requires_two_aligned_contexts() {
+    let mut h = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].repeat(2);
+    assert_eq!(periodic(&h, 1, 7, 0), None);
+    h.extend([1, 2, 3, 4, 5, 6]);
+    assert_eq!(periodic(&h, 99, 7, 0), None);
+    h[20] = 42;
+    h[21] = 43;
+    assert_eq!(periodic(&h, 7, 7, 0), None);
 }
