@@ -75,7 +75,7 @@ pub(super) fn dot16(w: &[u8], x: &[super::Block], out: &mut [f32]) {
         return;
     }
     unsafe {
-        dot_many::<1, false, false, 0>(w, [x.as_ptr()], [out.as_mut_ptr()], 0);
+        dot_many::<1, false, false, 0, 3>(w, [x.as_ptr()], [out.as_mut_ptr()], 0);
     }
 }
 
@@ -132,7 +132,7 @@ pub unsafe extern "C" fn qrox_nano_stream(
         let limit = prefetch_limit(w, size);
         for i in 0..n / 16 {
             let tile = core::slice::from_raw_parts(w.add(i * 272 * k), 272 * k);
-            dot_many::<1, false, false, 8192>(tile, [x], [y.add(i * 16)], limit);
+            dot_many::<1, false, false, 8192, 3>(tile, [x], [y.add(i * 16)], limit);
         }
         true
     }
@@ -156,7 +156,13 @@ pub unsafe extern "C" fn qrox_nano_stream(
     target_feature = "avx512bw"
 ))]
 #[inline(always)]
-unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool, const DISTANCE: usize>(
+unsafe fn dot_many<
+    const N: usize,
+    const READY: bool,
+    const LOCAL: bool,
+    const DISTANCE: usize,
+    const HINT: i32,
+>(
     w: &[u8],
     x: [*const super::Block; N],
     out: [*mut f32; N],
@@ -180,7 +186,7 @@ unsafe fn dot_many<const N: usize, const READY: bool, const LOCAL: bool, const D
             if DISTANCE != 0 && (group.as_ptr() as usize) < limit {
                 let ahead = group.as_ptr().wrapping_add(DISTANCE);
                 for line in 0..4 {
-                    _mm_prefetch::<_MM_HINT_T0>(ahead.wrapping_add(line * 64).cast());
+                    _mm_prefetch::<HINT>(ahead.wrapping_add(line * 64).cast());
                 }
             }
             let mut lo = [zero; N];
@@ -535,9 +541,9 @@ unsafe fn dispatch<const READY: bool>(
             {
                 let out = y.map(|p| p.add(16 * i));
                 if N == 2 && !READY {
-                    dot_many::<N, READY, false, 8192>(tile, x, out, limit);
+                    dot_many::<N, READY, false, 8192, 3>(tile, x, out, limit);
                 } else {
-                    dot_many::<N, READY, false, 0>(tile, x, out, 0);
+                    dot_many::<N, READY, false, 0, 3>(tile, x, out, 0);
                 }
             }
         }
@@ -666,7 +672,7 @@ fn profile_lookup() {
     fn run<const LOCAL: bool, const DISTANCE: usize>(w: &[u8], x: &[Block], out: &mut [f32]) {
         for (tile, y) in w.chunks_exact(272 * x.len()).zip(out.chunks_exact_mut(16)) {
             unsafe {
-                dot_many::<1, false, LOCAL, DISTANCE>(
+                dot_many::<1, false, LOCAL, DISTANCE, 3>(
                     tile,
                     [x.as_ptr()],
                     [y.as_mut_ptr()],
@@ -731,5 +737,28 @@ fn profile_lookup() {
                 old / p1, old/p2, old/p4, old/p8
             );
         }
+    }
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw"
+))]
+#[inline(never)]
+pub(super) unsafe fn stream_hint<const D: usize, const H: i32>(
+    w: *const u8,
+    x: *const super::Block,
+    y: *mut f32,
+    n: usize,
+    k: usize,
+) {
+    let limit = w as usize + (n * k * 17).saturating_sub(D + 255);
+    for i in 0..n / 16 {
+        let tile = core::slice::from_raw_parts(w.add(i * 272 * k), 272 * k);
+        dot_many::<1, false, false, D, H>(tile, [x], [y.add(i * 16)], limit);
     }
 }

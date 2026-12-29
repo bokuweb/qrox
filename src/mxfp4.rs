@@ -1125,7 +1125,7 @@ fn profile_routed() {
                         // Isolate projection time. Quantization and preparation are excluded.
                         let mut storage = vec![0u8; 8 * k * 42];
                         let base = storage.as_mut_ptr();
-                        let prepared = core::array::from_fn::<_, 8, _>(|i| unsafe {
+                        let _prepared = core::array::from_fn::<_, 8, _>(|i| unsafe {
                             let p = base.add(i * k * 42).cast::<Block>();
                             core::ptr::copy_nonoverlapping(xs[i], p, k);
                             assert!(packed::qrox_nano_prepare(p, k));
@@ -1139,7 +1139,7 @@ fn profile_routed() {
                                 sync.wait();
                                 for worker in (tid..parts).step_by(threads) {
                                     let mut spans = [route::Span::default(); 80];
-                                    let jobs = if mode == 4 || mode == 7 {
+                                    let jobs = if mode < 8 {
                                         unsafe {
                                             route::qrox_nano_route(
                                                 black_box(counts.as_ptr()),
@@ -1154,7 +1154,7 @@ fn profile_routed() {
                                         singles + pairs + shared
                                     };
                                     for job in 0..jobs {
-                                        let (i, first, n) = if mode == 4 || mode == 7 {
+                                        let (i, first, n) = if mode < 8 {
                                             let s = spans[job];
                                             (
                                                 s.expert as usize,
@@ -1181,7 +1181,7 @@ fn profile_routed() {
                                         } else {
                                             8
                                         };
-                                        if mode == 2 {
+                                        if mode == 9 {
                                             // Raw qrox uses 16-row output tiles, including for 8 columns.
                                             let offset = bytes * i + first * k * 17;
                                             for (tile, dst) in raw[offset..offset + n * k * 17]
@@ -1206,32 +1206,43 @@ fn profile_routed() {
                                             black_box(&out);
                                             continue;
                                         }
-                                        let step = if mode == 0 {
+                                        let step = if mode == 9 {
                                             1
-                                        } else if mode == 5 {
+                                        } else if mode == 10 {
                                             cols
                                         } else {
                                             cols.min(4)
                                         };
                                         for c in (0..cols).step_by(step) {
                                             unsafe {
-                                                if mode == 3 || mode == 5 {
-                                                    assert!(packed::qrox_nano_prepared(
-                                                        p,
-                                                        prepared[c..].as_ptr(),
-                                                        ys[c..].as_ptr(),
-                                                        n,
-                                                        k,
-                                                        step,
-                                                    ));
-                                                } else if mode >= 6 && step == 1 {
-                                                    assert!(packed::qrox_nano_stream(
-                                                        p, xs[c], ys[c], n, k
-                                                    ));
-                                                } else if step == 1 {
-                                                    packed::qrox_nano_packed_mv(
-                                                        p, xs[c], ys[c], n, k,
-                                                    );
+                                                if step == 1 {
+                                                    match mode {
+                                                        0 => packed::stream_hint::<8192, 2>(
+                                                            p, xs[c], ys[c], n, k,
+                                                        ),
+                                                        1 => packed::stream_hint::<8192, 0>(
+                                                            p, xs[c], ys[c], n, k,
+                                                        ),
+                                                        2 => packed::stream_hint::<16384, 3>(
+                                                            p, xs[c], ys[c], n, k,
+                                                        ),
+                                                        3 => packed::stream_hint::<16384, 2>(
+                                                            p, xs[c], ys[c], n, k,
+                                                        ),
+                                                        4 => packed::stream_hint::<16384, 0>(
+                                                            p, xs[c], ys[c], n, k,
+                                                        ),
+                                                        5 => packed::stream_hint::<32768, 3>(
+                                                            p, xs[c], ys[c], n, k,
+                                                        ),
+                                                        6 => packed::stream_hint::<32768, 2>(
+                                                            p, xs[c], ys[c], n, k,
+                                                        ),
+                                                        7 => packed::stream_hint::<8192, 3>(
+                                                            p, xs[c], ys[c], n, k,
+                                                        ),
+                                                        _ => unreachable!(),
+                                                    }
                                                 } else {
                                                     packed::qrox_nano_packed_batch(
                                                         p,
@@ -1263,11 +1274,11 @@ fn profile_routed() {
                     }
                 }
             });
-            let [mv, batch, raw, ready, ranges, wide, stream, combined] = runs.map(|mut v| {
+            let times = runs.map(|mut v| {
                 v.sort_by(f64::total_cmp);
                 (v[15] + v[16]) / 2.
             });
-            println!("routed K={k} workers={threads} parts={parts} {label} mv={mv:.3}ms batch={batch:.3}ms raw={raw:.3}ms ready={ready:.3}ms ranges={ranges:.3}ms wide={wide:.3}ms stream={stream:.3}ms combined={combined:.3}ms ranges/combined={:.3} batch/stream={:.3} ready/wide={:.3} batch/ranges={:.3} prep_serial={prep_us:.2}us batch/ready={:.3} raw/ready={:.3}",ranges/combined,batch/stream,ready/wide,batch/ranges,batch/ready,raw/ready);
+            println!("routed K={k} workers={threads} parts={parts} {label} T1/NTA8 T0/T1/NTA16 T0/T132 T08 ms={times:.4?} {prep_us:.2}");
         }
     }
 }
