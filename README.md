@@ -101,7 +101,7 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 `QROX_FIRST_COPY=1` はオンラインの書式推定を有効にし、出力冒頭が入力の行頭と一意に一致するとき、最初の値の続きも最大5トークン先読みする。追加のモデルは不要。
 
-単独生成で長い候補が途中で外れる場合、`QROX_VERIFY_PROBE=1` で[語彙層の早期終了](profiles/rust-verify72.md#単独生成での早期終了)を試せる。EPYC 9V45 の合成測定では、36位置の stream 検証で最初の候補が外れると79.7 msから27.6 msに短縮。全候補一致では約1.4%遅くなるので既定は無効。
+単独生成で長い候補が途中で外れる場合、`QROX_VERIFY_PROBE=1` で[語彙層の早期終了](profiles/rust-verify72.md#単独生成での早期終了)を試せる。EPYC 9V45 の合成測定では、36位置の stream 検証で最初の候補が外れると79.7 msから27.6 msに短縮。全候補一致では約1.4%遅くなるので既定は無効。IDが3072以上の候補も事前採点するには `QROX_VERIFY_PROBE=compact` を使う。
 
 6系列すべてで転記候補が11個以上揃う場合、`QROX_SIX12=1 QROX_VERIFY36=1` で[各系列12位置の一括検証](profiles/m1-qwen4/online-example.md#6系列で12位置ずつ検証)を試せる。Expert の処理を72位置でまとめる。さらに `QROX_VERIFY72=1` で[語彙層も72位置まとめて走査](profiles/rust-verify72.md)できる。EPYC 9V45 の合成測定で stream の語彙層が約1.09倍。`QROX_GDN_LAZY_RECOVERY=1` で[復元用の射影記録](profiles/m1-qwen4/online-example.md#12位置の遅延復元)を約5.67 MiB削減できる。M1 Pro では所要時間の改善が安定せず、既定では無効。
 6系列の転記予定のうち最短の残りが1〜4候補なら、`QROX_PLAN_TAIL=1` で[転記の末尾と次の1位置をまとめて検証](profiles/m1-qwen4/rust-plan-tail.md)できる。全系列で確定済み出力と転記予定の先頭が一致する場合に限る。既定では無効。

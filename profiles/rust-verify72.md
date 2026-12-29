@@ -63,3 +63,30 @@ QROX_PROFILE_STREAM=1 cargo test --release --locked --bin qrox profile_direct_ve
 |stream|なし|79.728|80.838|0.986|
 
 語彙層のみの比較で、実際の日本語入力でどれだけ候補の不一致を検知できるかは未測定。6並列や実モデル生成全体、llama.cpp比の倍率には換算できない。
+
+### 候補IDを集める方式
+
+`QROX_VERIFY_PROBE=compact` は、先頭128語と、先読み中に現れる全候補の重みを連続した領域にコピーして採点する。重複は除き、同点の優先順位を保つためID順に並べる。36位置では最大163語（Q8_0の重み346.375 KiB）、72位置では最大199語（422.875 KiB）。全語彙による確認と復帰は同じ。正しい次トークンがこの集合にないと不一致を見逃し得るが、その場合も通常の検証まで実行する。
+
+再現には上の合成測定の環境変数に `QROX_PROFILE_COMPACT=1` を加える。勝者をID 100000〜103071に限定し、誤候補を置いた位置の正解IDを後続の35番目に入れて集合内に競合があるケースを作る。実際の日本語でこの条件が何割成立するかを示す測定ではない。
+
+実モデルでは以下の順で切り替え、全出力ID、生成時間、短縮できた位置数を比較する。
+
+```sh
+unset QROX_DFLASH
+QROX_MMAP_Q8=1 QROX_THREADS=4,4,4,4 QROX_PREDICT=79 \
+QROX_EXAMPLE=1 QROX_RECORDS=1 QROX_DRAFT_ADAPTIVE=1 \
+QROX_DRAFT72=1 QROX_VERIFY72=1 QROX_VERIFY_PROBE=0,compact,compact,0 \
+target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/parcel-long.ids
+```
+
+[AMD EPYC 9V45、4スレッドの compact 合成測定](https://github.com/bokuweb/qrox/actions/runs/52423283503)。上記と同じ交互8組、初回除外の中央値。採点した全位置で通常版と勝者IDが一致した。低ID版とは候補と重みが異なるため、各行の通常版と比較する。
+
+|方式|最初の不一致|通常 ms|compact ms|倍率|
+|---|---|---:|---:|---:|
+|raw|1番目|128.737|25.977|4.956|
+|raw|14番目|135.163|70.685|1.912|
+|raw|なし|130.590|130.577|1.000|
+|stream|1番目|81.144|27.060|2.999|
+|stream|14番目|80.998|47.547|1.704|
+|stream|なし|81.194|81.647|0.994|
