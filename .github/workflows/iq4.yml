@@ -106,8 +106,10 @@ jobs:
           export RUSTFLAGS="-C target-cpu=native"
           rustc -C target-cpu=native --print cfg | grep -E 'avx512(vnni|bw)' || true
           if [[ "${{ inputs.prefill480 }}" == true ]]; then
+            if ! grep -qw avx512_vnni /proc/cpuinfo; then echo "VNNI unavailable"; exit 0; fi
             cargo test --locked --release --bin qrox prompt_tail_widths
-            cargo test --locked --release --bin qrox profile_prefill480 -- --ignored --nocapture --test-threads=1
+            cargo test --locked --release --bin qrox profile_prefill480_full -- --ignored --nocapture
+            cargo test --locked --release --bin qrox moe::profile_prefill480 -- --exact --ignored --nocapture
             exit 0
           fi
           if [[ "${{ inputs.down_sum }}" == true ]]; then
