@@ -143,7 +143,7 @@ Rust の単独・6列の greedy 生成では、全語彙を採点後、16行ず�
 
 [先読み時の状態保存と復元](profiles/rust-gdn-recovery.md) に、保存領域の再利用と採用位置数ごとの計測結果をまとめた。AVX-512 VNNI 対応ビルドでは先読み棄却時の GDN 復元に 2 行ずつの更新とプリフェッチを使う。比較用に `QROX_GDN_RECOVER_PAIR=0` で従来版に戻せる。
 
-[3〜5トークンの短い一致からの転記](profiles/m1-qwen4/rust-short-suffix.md) は `QROX_SHORT_SUFFIX=1` で通常の履歴検索に追加する。既定は無効。転記6件の保存済み出力を使った再生で本体呼び出しは35回から23回に減った。計算位置が増える例もあり、実モデルの時間短縮は未確認。
+[3〜5トークンの短い一致からの転記](profiles/m1-qwen4/rust-short-suffix.md) は `QROX_SHORT_SUFFIX=1` で通常の履歴検索に追加する。既定は無効。転記6件の保存済み出力を使った再生で本体呼び出しは35回から23回に減った。さらに `QROX_EXAMPLE_ONLINE=1` を併用し、[入力の隣り合う2行を使った推定](profiles/m1-qwen4/online-example.md#入力が値から直接始まる場合)を追加すると、同じ再生で14回になった。計算位置が増える例もあり、実モデルの時間短縮は未確認。
 
 [履歴を使った投機的デコード](profiles/m1-qwen4/rust-lookup.md) は単独生成と[6並列生成](profiles/m1-qwen4/rust-lookup6.md)で `QROX_LOOKUP=1` を指定すると有効になる。6並列では `QROX_LOOKUP_TAIL=1` を追加すると、末尾4〜5個も24〜30位置にまとめて検証する。`QROX_LOOKUP_SHORT=1` なら末尾2〜5個を12〜30位置にまとめる。さらに `QROX_LOOKUP_SKEW=1` で1系列だけ先行したときに残り5系列の末尾をまとめる。追加で [`QROX_LOOKUP_GROUP4=1`](profiles/m1-qwen4/rust-lookup6.md#group4) を指定すると、残り4系列でもまとめて処理し、完了した系列のルーティング先の Expert 計算を省く。予測が外れた場合は検証中の射影結果を再利用する。対応ビルドでは単独の6〜36位置、または6系列各6位置の検証時に [GDN の行列コピーを省く](profiles/rust-gdn-recovery.md)。従来のコピーに戻すには `QROX_LOOKUP_DIRECT=0` を指定する。従来の再計算と比較するには `QROX_LOOKUP_REUSE=0` を指定する。[Blood の候補探索と照合](blood/lookup.blood) も独立してテストできる。
 

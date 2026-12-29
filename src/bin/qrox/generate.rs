@@ -2415,9 +2415,78 @@ fn first_value_requires_bounded_unique_source() {
     }
 }
 
+// Match a complete value and the start of the following value. Unlike a
+// wrapper match, this also works with a bare first row or a one-token join.
+fn adjacent_plan(input: &[u64], generated: &[u64]) -> Option<Vec<u64>> {
+    if generated.len() < 9 {
+        return None;
+    }
+    let (prefix, key) = generated.split_at(generated.len() - 4);
+    let mut found = None;
+    let start = input.len().saturating_sub(8192).max(5);
+    for (j, part) in input.windows(4).enumerate().skip(start) {
+        if part != key {
+            continue;
+        }
+        let sep = input[j - 1];
+        let before = &input[..j - 1];
+        let a = before.len().saturating_sub(33);
+        let i = match before[a..].iter().rposition(|&x| x == sep) {
+            Some(k) => a + k + 1,
+            None if a == 0 => 0,
+            None => continue,
+        };
+        let value = &before[i..];
+        if !(4..=32).contains(&value.len()) {
+            continue;
+        }
+        let mut rows = input[j..]
+            .split_inclusive(|&x| x == sep)
+            .take_while(|r| (5..=33).contains(&r.len()) && r.last() == Some(&sep));
+        let Some(second) = rows.next() else { continue };
+        let Some(third) = rows.next() else { continue };
+        for n in 1..=16.min(prefix.len()) {
+            let (head, join) = prefix.split_at(prefix.len() - n);
+            if !head.ends_with(value) || join == [sep] {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let mut plan = prefix.to_vec();
+            plan.extend_from_slice(&second[..second.len() - 1]);
+            for row in std::iter::once(third).chain(rows.clone()) {
+                plan.extend_from_slice(join);
+                plan.extend_from_slice(&row[..row.len() - 1]);
+            }
+            found = Some(plan);
+        }
+    }
+    found
+}
+
+#[test]
+fn adjacent_plan_handles_bare_first_row() {
+    let input = [1, 2, 3, 4, 90, 5, 6, 7, 8, 9, 90, 10, 11, 12, 13, 90];
+    let out = [1, 2, 3, 4, 52, 5, 6, 7, 8, 9, 52, 10, 11, 12, 13];
+    assert_eq!(adjacent_plan(&input, &out[..9]).unwrap(), out);
+    assert!(adjacent_plan(&input, &out[..8]).is_none());
+    assert!(adjacent_plan(&input[..input.len() - 1], &out[..9]).is_none());
+    assert!(adjacent_plan(&input.repeat(2), &out[..9]).is_none());
+    let mut row = input.to_vec();
+    row.extend_from_slice(&out[..10]);
+    assert_eq!(online_plan(&row, input.len(), &mut 0).unwrap(), out);
+    *row.last_mut().unwrap() = 777;
+    assert!(online_plan(&row, input.len(), &mut 0).is_none());
+}
+
 // A verification can commit several tokens at once. Check each new boundary
 // once, even if the first complete wrapper ended in the middle of a batch.
 fn online_plan(row: &[u64], prompt: usize, scanned: &mut usize) -> Option<Vec<u64>> {
+    scan_plan(row, prompt, scanned, true)
+}
+
+fn scan_plan(row: &[u64], prompt: usize, scanned: &mut usize, adjacent: bool) -> Option<Vec<u64>> {
     let end = (row.len() - prompt).min(128);
     while *scanned < end {
         *scanned += 1;
@@ -2427,6 +2496,13 @@ fn online_plan(row: &[u64], prompt: usize, scanned: &mut usize) -> Option<Vec<u6
                 let mut plan = row[prompt..stop].to_vec();
                 plan.extend(rest);
                 return Some(plan);
+            }
+        }
+        if adjacent {
+            if let Some(plan) = adjacent_plan(&row[..prompt], &row[prompt..stop]) {
+                if plan.len() >= row.len() - prompt + 5 && plan.starts_with(&row[prompt..]) {
+                    return Some(plan);
+                }
             }
         }
     }
@@ -2749,13 +2825,15 @@ fn measure_suffix(
     saved: &[Vec<u64>],
 ) -> ([usize; 4], [usize; 4]) {
     let lanes = prompts.len();
-    let replay = |enabled: bool| {
+    let replay = |enabled: bool, online: Option<bool>| {
+        let mut scanned = vec![0; lanes];
+        let mut plans = vec![None; lanes];
         let mut rows = prompts.to_vec();
         for (r, out) in rows.iter_mut().zip(saved) {
             r.push(out[0]);
         }
         let mut stats = [0usize; 4];
-        let mut pause = 0;
+        let mut pause = 0usize;
         let mut search = Duration::ZERO;
         let mut next_short = 0;
         loop {
@@ -2768,21 +2846,41 @@ fn measure_suffix(
             }
             let start = Instant::now();
             let mut short = false;
-            let guesses = (pause == 0)
-                .then(|| {
-                    rows.iter()
-                        .map(|row| {
-                            draft(row).or_else(|| {
-                                if !enabled || saved[0].len() - left < next_short {
-                                    return None;
-                                }
-                                short = true;
-                                short_suffix(row)
-                            })
-                        })
-                        .collect::<Option<Vec<_>>>()
+            if let Some(adjacent) = online {
+                for i in 0..lanes {
+                    if plans[i].is_none() {
+                        plans[i] = scan_plan(&rows[i], prompts[i].len(), &mut scanned[i], adjacent);
+                    }
+                }
+            }
+            let progress = rows
+                .iter()
+                .zip(prompts)
+                .map(|(r, p)| r.len() - p.len())
+                .min()
+                .unwrap();
+            let guesses = rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    if let Some(g) = plans[i].as_ref().and_then(|p| {
+                        fields::candidate(p, &row[prompts[i].len()..], pause > 0, true, false)
+                    }) {
+                        return Some(g);
+                    }
+                    if pause > 0 {
+                        return None;
+                    }
+                    draft(row).or_else(|| {
+                        if !enabled || progress < next_short {
+                            return None;
+                        }
+                        let guess = short_suffix(row)?;
+                        short = true;
+                        Some(guess)
+                    })
                 })
-                .flatten();
+                .collect::<Option<Vec<_>>>();
             search += start.elapsed();
             stats[0] += 1;
             stats[1] += lanes;
@@ -2797,11 +2895,12 @@ fn measure_suffix(
                     stats[3] += hits;
                     advance = advance.min(kept);
                 }
+                pause = pause.saturating_sub(advance);
                 if advance < 6 {
                     let (delay, hold) = suffix_pause(short, advance);
                     pause = delay;
                     if hold > 0 {
-                        next_short = saved[0].len() - left + advance + hold;
+                        next_short = progress + advance + hold;
                     }
                 }
             } else {
@@ -2826,8 +2925,15 @@ fn measure_suffix(
         }
         (stats, search)
     };
-    let base = replay(false);
-    let test = replay(true);
+    let base = replay(false, None);
+    let test = replay(true, None);
+    let old = replay(true, Some(false));
+    let new = replay(true, Some(true));
+    println!("adjacent {name} {old:?} -> {new:?}");
+    if matches!(name, "parcel" | "parcel-long" | "parcel6") {
+        assert!(new.0[0] < old.0[0]);
+        assert!(new.0[1] <= old.0[1]);
+    }
     println!("suffix {name} {base:?} -> {test:?}");
     (base.0, test.0)
 }
