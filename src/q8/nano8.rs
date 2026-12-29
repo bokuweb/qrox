@@ -14,6 +14,22 @@ pub(super) fn one(w: &[Block], x: &[Block; 96], out: &mut [f32]) {
     }
 }
 
+fn prepare(x: &[Block; 96]) -> [Single; 96] {
+    x.each_ref().map(|b| {
+        let mut correction = [0i32; 8];
+        // Both operands are complete 32-byte arrays, possibly unaligned.
+        unsafe {
+            let v = _mm256_loadu_si256(b.values.as_ptr().cast());
+            _mm256_storeu_si256(correction.as_mut_ptr().cast(), b.bias(v));
+        }
+        Single {
+            values: b.values,
+            correction,
+            scale: b.factor(),
+        }
+    })
+}
+
 fn single_ymm(w: &[Block], x: &[Block; 96], out: &mut [f32]) {
     // Large single-column head slices regressed on EPYC 9V45. Only
     // specialize the measured range of dense worker sizes.
@@ -22,19 +38,7 @@ fn single_ymm(w: &[Block], x: &[Block; 96], out: &mut [f32]) {
     } else if out.len() < 288 {
         matvec_rows::<8>(w, x, out);
     } else {
-        let packed = x.each_ref().map(|b| {
-            let mut correction = [0i32; 8];
-            // Both operands are complete 32-byte arrays, possibly unaligned.
-            unsafe {
-                let v = _mm256_loadu_si256(b.values.as_ptr().cast());
-                _mm256_storeu_si256(correction.as_mut_ptr().cast(), b.bias(v));
-            }
-            Single {
-                values: b.values,
-                correction,
-                scale: b.factor(),
-            }
-        });
+        let packed = prepare(x);
         single_rows::<8>(w, &packed, out);
     }
 }
@@ -366,7 +370,7 @@ fn dispatch_boundaries() {
 // Two independent output rows per ZMM. Keep the original GGUF layout
 // and reduce each half in the same order as the YMM single-column path.
 #[inline(never)]
-fn single_zmm<const P: usize>(w: &[Block], x: &[Block; 96], y: &mut [f32]) {
+fn single_zmm<const P: usize>(w: &[Block], x: &[impl Activation; 96], y: &mut [f32]) {
     assert_eq!(w.len(), y.len() * 96);
     assert_eq!(y.len() % (2 * P), 0);
     for (tile, out) in w.chunks_exact(192 * P).zip(y.chunks_exact_mut(2 * P)) {
@@ -374,7 +378,7 @@ fn single_zmm<const P: usize>(w: &[Block], x: &[Block; 96], y: &mut [f32]) {
         unsafe {
             let mut acc = [_mm512_setzero_ps(); P];
             for (k, b) in x.iter().enumerate() {
-                let v = _mm256_loadu_si256(b.values.as_ptr().cast());
+                let v = _mm256_loadu_si256(b.bytes().as_ptr().cast());
                 let input = _mm512_broadcast_i64x4(v);
                 let bias = _mm512_broadcast_i64x4(b.bias(v));
                 let dx = _mm512_set1_ps(b.factor());
@@ -422,12 +426,12 @@ fn profile_single() {
     let x: [Block; 96] = core::array::from_fn(block);
     for n in [24, 96, 288, 8192] {
         let w: Vec<_> = (0..n * 96).map(block).collect();
-        let mut outputs = core::array::from_fn::<_, 7, _>(|_| vec![f32::NAN; n]);
-        let mut times: [Vec<f64>; 7] = core::array::from_fn(|_| Vec::new());
+        let mut outputs = core::array::from_fn::<_, 8, _>(|_| vec![f32::NAN; n]);
+        let mut times: [Vec<f64>; 8] = core::array::from_fn(|_| Vec::new());
         let reps = (8192 / n).max(1);
         for round in 0..25 {
-            for step in 0..7 {
-                let j = (round + step) % 7;
+            for step in 0..8 {
+                let j = (round + step) % 8;
                 let start = Instant::now();
                 for _ in 0..reps {
                     let y = &mut outputs[j];
@@ -440,7 +444,8 @@ fn profile_single() {
                             match j {
                                 4 => single_ymm(&w, &x, y),
                                 5 => single_zmm::<2>(&w, &x, y),
-                                _ => single_zmm::<4>(&w, &x, y),
+                                6 => single_zmm::<4>(&w, &x, y),
+                                _ => single_zmm::<4>(&w, &prepare(&x), y),
                             }
                             true
                         }
@@ -458,11 +463,11 @@ fn profile_single() {
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
         }
-        let [old, wide, p4, p8, ymm, z4, z8] = times.map(|mut v| {
+        let [old, wide, p4, p8, ymm, z4, z8, prepared] = times.map(|mut v| {
             v.sort_by(f64::total_cmp);
             (v[9] + v[10]) / 2.
         });
-        println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1} ymm={ymm:.1} z4={z4:.1} z8={z8:.1}");
+        println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1} ymm={ymm:.1} z4={z4:.1} z8={z8:.1} prepared={prepared:.1}");
     }
 }
 
