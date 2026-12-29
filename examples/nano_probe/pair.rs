@@ -525,13 +525,27 @@ fn nano_hint_edges_real() -> Result<()> {
     )
 }
 
+#[cfg(test)]
+const REPEATED_FIELD_PROMPT: &str = "fn read_u8(input: &[u8]) -> u8 {\n    u8::from_le_bytes(input[..1].try_into().unwrap())\n}\n\nfn read_u16(input: &[u8]) -> u16 {\n    u16::from_le_bytes(input[..2].try_into().unwrap())\n}\n\nfn read_u32(input: &[u8])";
+
+#[test]
+#[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
+fn nano_repeated_field_real() -> Result<()> {
+    compare_copy(
+        &[REPEATED_FIELD_PROMPT],
+        &["stock", "hybrid", "sequence", "sequence", "hybrid"],
+        "15",
+        64,
+    )
+}
+
 #[test]
 #[ignore = "requires QROX_NANO_MODEL and both CPU servers"]
 fn nano_mixed_sequence_real() -> Result<()> {
     compare_copy(
         &[
             SEQUENCE_PROMPT,
-            "fn read_u8(input: &[u8]) -> u8 {\n    u8::from_le_bytes(input[..1].try_into().unwrap())\n}\n\nfn read_u16(input: &[u8]) -> u16 {\n    u16::from_le_bytes(input[..2].try_into().unwrap())\n}\n\nfn read_u32(input: &[u8])",
+            REPEATED_FIELD_PROMPT,
             "Translate the following paragraph into French:\nThe old bridge across the river was rebuilt last year. Local residents are now able to walk to the market again.\nTranslation:",
         ],
         &["stock", "sequence"],

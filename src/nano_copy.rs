@@ -446,8 +446,49 @@ fn advance(ids: &[i32; DECIMALS], x: i32, y: i32, z: i32) -> Option<i32> {
     (i + 3 < end && ids[i + 1] == y && ids[i + 2] == z && ids[i + 3] >= 0).then(|| ids[i + 3])
 }
 
-/// Extend a periodic run only where the last three values demonstrate
-/// fixed-width +1 increments. All predictions still require verification.
+// In two equally spaced examples, a varying identifier may be repeated
+// later in each example. Reuse the current identifier only if both older
+// examples agree on its positions and all intervening tokens.
+fn repeated_field(h: &[i32], last: i32, out: &mut [i32], minimum: usize) -> usize {
+    let n = h.len();
+    if out.len() <= minimum {
+        return 0;
+    }
+    let read = |i: usize| h.get(i).copied().unwrap_or(last);
+    for s in 8..=128.min(n.saturating_sub(5) / 2) {
+        let same = |i: usize| read(i) == read(i - s) && read(i) == read(i - 2 * s);
+        let Some(gap) = (0..=s.min(n - 2 * s) - 3).find(|&j| !same(n - j)) else {
+            continue;
+        };
+        let i = n - gap;
+        let (a, b, c) = (read(i - 2 * s), read(i - s), read(i));
+        if a == b || a == c || b == c || !(i - 3..i).all(same) {
+            continue;
+        }
+        let mut len = 0;
+        let mut reused = false;
+        for (j, slot) in out.iter_mut().take(s - gap - 1).enumerate() {
+            let x = read(n + 1 + j - 2 * s);
+            let y = read(n + 1 + j - s);
+            *slot = if x == y {
+                x
+            } else if x == a && y == b {
+                reused = true;
+                c
+            } else {
+                break;
+            };
+            len += 1;
+        }
+        if reused && len > minimum {
+            return len;
+        }
+    }
+    0
+}
+
+/// First try a periodic counter, then a repeated field or a hybrid draft.
+/// All predictions still require verification.
 pub fn sequence(
     h: &[i32],
     last: i32,
@@ -566,6 +607,10 @@ pub fn sequence(
         }
     }
     let draft = hybrid(h, last, out.len().min(16), prompt);
+    let extended = repeated_field(h, last, out, draft.len());
+    if extended != 0 {
+        return extended;
+    }
     for (dst, src) in out.iter_mut().zip(draft) {
         *dst = *src;
     }
@@ -675,6 +720,45 @@ fn wide_sequence_handles_array_opener_and_split_separator() {
     for n in 0..=h.len() {
         for prompt in 0..=h.len() + 1 {
             assert!(sequence(&h[..n], 8, prompt, &ids, &mut out) <= out.len());
+        }
+    }
+}
+
+#[test]
+fn repeats_current_field_only_at_confirmed_positions() {
+    let history = [
+        1, 2, 3, 4, 5, 101, 6, 7, 101, 8, 101, 9, 71, 1, 2, 3, 4, 5, 102, 6, 7, 102, 8, 102, 9, 72,
+        1, 2, 3, 4, 5,
+    ];
+    let mut dst = [-1; 10];
+    let ids = [-1; DECIMALS];
+    let n = sequence(&history, 103, history.len(), &ids, &mut dst[1..9]);
+    assert_eq!(&dst[1..1 + n], &[6, 7, 103, 8, 103, 9]);
+    assert_eq!((dst[0], dst[9]), (-1, -1));
+    // Another field varies independently. Stop before it, even when the
+    // output has spare capacity. Do not replace an equally long draft.
+    assert_eq!(repeated_field(&history, 103, &mut dst, 6), 0);
+    assert_eq!(repeated_field(&history, 103, &mut dst[..2], 0), 0);
+    let mut broken = history;
+    broken[8] = 104;
+    assert_eq!(repeated_field(&broken, 103, &mut dst, 0), 0);
+    broken = history;
+    broken[30] = 106;
+    assert_eq!(repeated_field(&broken, 103, &mut dst, 0), 0);
+}
+
+#[test]
+fn repeated_field_can_resume_after_a_partial_record() {
+    let h = [
+        1, 2, 3, 4, 5, 101, 6, 7, 8, 101, 9, 1, 2, 3, 4, 5, 102, 6, 7, 8, 102, 9, 1, 2, 3, 4, 5,
+        103, 6, 7,
+    ];
+    let mut out = [-1; 4];
+    let n = repeated_field(&h, 8, &mut out, 0);
+    assert_eq!(&out[..n], &[103, 9, 1, 2]);
+    for n in 0..h.len() {
+        for capacity in 0..=out.len() {
+            assert!(repeated_field(&h[..n], h[n], &mut out[..capacity], 0) <= capacity);
         }
     }
 }

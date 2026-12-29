@@ -2127,3 +2127,40 @@ Rust matvec とのビット一致、出力前後の番兵、対象外の行数�
 は Xeon 6975P-C で、全行 matvec が 11.039 ms、K=3072 のみ切替が
 10.826 ms、実際のディスパッチが 10.876 ms。Intel では可変幅の
 AMD 向け処理は選択されない。後二者の微差から AMD の効果は判断できない。
+
+### 同じ値を複数箇所で参照するコードの投機的生成
+
+`QROX_NANO_CONSENSUS=sequence` で、同じ間隔で現れる過去 2 例の
+両方が同じ位置で値を再利用した場合、今回観測した値を候補に入れる。
+値の直前 3 トークンと間の固定部分の一致を要求し、別の可変値で止める。
+既存候補より長い場合だけ採用し、全位置をターゲットで検証する。
+
+M1 Pro 32 GiB、実モデル Nano MXFP4、CPU 4 スレッド、単独、温度 0。
+`nano_mixed_sequence_real` の Rust 継続生成のみ（入力 75、出力 64）。
+旧版と新版をそれぞれ別プロセスで実行。COPY=15、HINT_PAIR=128、
+HINT_EDGES、MMAP、HEAD、DENSE、MXFP4、QUEUE、PIPELINE、PIN_Q8 を使用。
+全試行で保存済みの標準版出力と 64/64 ID 一致。起動時間を除く。
+
+| 実行順 | 入力 秒 | 生成 秒 | 採用/提案 |
+|---|---:|---:|---:|
+| 旧 1 | 9.87 | 16.25 | 51/52 |
+| 新 1 | 10.34 | 16.39 | 56/57 |
+| 新 2 | 9.67 | 15.90 | 56/57 |
+| 旧 2 | 9.78 | 16.08 | 51/52 |
+
+平均生成時間 16.16 → 16.14 秒。採用数は増えたが時間はほぼ同じ。
+初回には別のビルドが重なった。追加で新版 COPY=23 を演算・キュー計測付きで
+1 回実行し、入力 10.12 秒、生成 15.27 秒、57/58 採用。生成グラフ幅は
+14, 11, 21, 11, 11, 6。演算合計 15.07 秒のうち Gate/Up 10.40 秒、
+Down 1.16 秒、Q8 1.59 秒、その他 1.93 秒。ページイン待ちも含む。
+この結果から AMD での改善や 23 の優位性は判断できない。
+
+同一ビルドで標準版と出力を比較し、従来の hybrid と sequence を比較する例。
+この入力では以前の sequence と hybrid の採用数は同じ。
+
+```sh
+QROX_NANO_MODEL=/path/to/Nano-MXFP4.gguf QROX_THREADS=4 QROX_NANO_BATCH_THREADS=4 \
+QROX_NANO_MXFP4=1 QROX_NANO_QUEUE=1 QROX_NANO_HEAD=1 QROX_NANO_DENSE=1 \
+QROX_NANO_PIPELINE=1 QROX_NANO_HINT_PAIR=128 QROX_NANO_HINT_EDGES=1 QROX_NANO_PIN_Q8=1 \
+cargo test --locked --example nano_probe nano_repeated_field_real -- --ignored --nocapture
+```
