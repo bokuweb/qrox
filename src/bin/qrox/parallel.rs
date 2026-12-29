@@ -31,6 +31,16 @@ fn split<T: Send, U: Sync>(
 }
 pub fn matvec_tail<const N: usize>(w: &[Block], x: &[Block], out: &mut [[f32; N]]) -> bool {
     assert!((2..=5).contains(&N));
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    if w.len() >= 32768 && TAIL_ROWS.get() != 0 {
+        return packed_columns(w, x, out, TAIL_ROWS.get());
+    }
     split(w, x, out, x.len() / N, q8::matvec_columns)
 }
 pub fn matvec(w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
@@ -66,6 +76,7 @@ pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
 thread_local! {
     pub static GDN_ALIGN6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static VERIFY_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(64)};
+    pub static TAIL_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub static Q8_TASKS: std::cell::Cell<usize> = const {std::cell::Cell::new(2)};
     pub static SINGLE_PAIRS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PACK_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -2519,4 +2530,106 @@ fn compare_trimmed_head(rows: usize, rounds: usize) {
         });
         println!("head_rows={rows} six_packed_pair_us={medians:?}");
     }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+fn packed_columns<const N: usize>(
+    w: &[Block],
+    x: &[Block],
+    out: &mut [[f32; N]],
+    rows: usize,
+) -> bool {
+    if x.is_empty() || !x.len().is_multiple_of(N) {
+        return false;
+    }
+    let p: Vec<_> = q8::packed::pack_columns::<N>(x).collect();
+    let kernel = match rows {
+        2 => q8::packed::apply_columns::<2, N>,
+        3 => q8::packed::apply_columns::<3, N>,
+        _ => return false,
+    };
+    split(w, &p, out, p.len(), kernel)
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+#[ignore = "paired Q8 projections with packing included"]
+fn profile_q8_widths() {
+    fn run<const N: usize>(w: &[Block], width: usize, x: &[Block]) {
+        let mut samples: [Vec<u128>; 3] = Default::default();
+        let mut results: [Vec<[f32; N]>; 3] =
+            std::array::from_fn(|_| vec![[0.; N]; w.len() / width]);
+        for round in 0..24 {
+            let input = &x[round..round + N * width];
+            for i in 0..3 {
+                let m = (round + i) % 3;
+                let now = std::time::Instant::now();
+                let out = &mut results[m];
+                assert!(if m == 0 {
+                    split(w, input, out, width, q8::matvec_columns)
+                } else {
+                    packed_columns(w, input, out, m + 1)
+                });
+                if round >= 3 {
+                    samples[m].push(now.elapsed().as_nanos());
+                }
+            }
+            for y in &results[1..] {
+                assert!(results[0]
+                    .as_flattened()
+                    .iter()
+                    .zip(y.as_flattened())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        let [raw, two, three] = samples.map(|mut s| {
+            s.sort_unstable();
+            s[s.len() / 2] / 1000
+        });
+        eprintln!(
+            "q8_width n={N} k={} rows={} raw_us={raw} pair_us={two} triple_us={three}",
+            width * 32,
+            w.len() / width
+        );
+    }
+    let mut seed = 19u32;
+    let mut make = |n: usize| {
+        (0..n)
+            .map(|i| Block {
+                scale: (0x1800 + (i % 1024) as u16).to_le_bytes(),
+                values: std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as i8
+                }),
+            })
+            .collect::<Vec<_>>()
+    };
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            for (width, rows) in [(64, 9216), (128, 2048), (64, 513)] {
+                let w = make(width * rows);
+                let x = make(width * 6 + 24);
+                run::<2>(&w, width, &x);
+                run::<3>(&w, width, &x);
+                run::<4>(&w, width, &x);
+                run::<5>(&w, width, &x);
+                run::<6>(&w, width, &x);
+            }
+        });
 }

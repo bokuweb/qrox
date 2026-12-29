@@ -339,19 +339,23 @@ fn apply_rows<const R: usize>(
         target_feature = "fma"
     )
 ))]
-/// Transpose six activation streams once per matrix so every worker reads
+/// Transpose activation streams once per matrix so every worker reads
 /// contiguous vectors and shares the same decoded activation scales.
 pub mod packed {
     use super::*;
     #[repr(C, align(32))]
-    pub struct Six {
-        values: [[i8; 32]; 6],
-        scales: [f32; 6],
+    pub struct Tile<const N: usize> {
+        values: [[i8; 32]; N],
+        scales: [f32; N],
     }
+    pub type Six = Tile<6>;
     pub fn pack(input: &[Block]) -> impl Iterator<Item = Six> + '_ {
-        assert!(input.len().is_multiple_of(6));
-        let n = input.len() / 6;
-        (0..n).map(move |k| Six {
+        pack_columns::<6>(input)
+    }
+    pub fn pack_columns<const N: usize>(input: &[Block]) -> impl Iterator<Item = Tile<N>> + '_ {
+        assert!(N > 0 && input.len().is_multiple_of(N));
+        let n = input.len() / N;
+        (0..n).map(move |k| Tile {
             values: core::array::from_fn(|i| {
                 let v = input[i * n + k].values;
                 #[cfg(target_arch = "x86_64")]
@@ -701,10 +705,10 @@ pub mod packed {
     // Reuse input loads and FP32 scale broadcasts across adjacent output rows.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn tile<const R: usize>(w: &[Block], p: &[Six]) -> [[f32; 6]; R] {
+    fn tile<const R: usize, const N: usize>(w: &[Block], p: &[Tile<N>]) -> [[f32; N]; R] {
         use core::arch::x86_64::*;
         unsafe {
-            let mut acc = [[_mm256_setzero_ps(); 6]; R];
+            let mut acc = [[_mm256_setzero_ps(); N]; R];
             for (k, b) in p.iter().enumerate() {
                 let mut wt = [_mm256_setzero_si256(); R];
                 let mut corr = wt;
@@ -721,7 +725,7 @@ pub mod packed {
                         _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_set1_epi8(-128), wt[r]),
                     );
                 }
-                for j in 0..6 {
+                for j in 0..N {
                     let u = _mm256_load_si256(b.values[j].as_ptr().cast());
                     let scale = _mm256_set1_ps(b.scales[j]);
                     for r in 0..R {
@@ -743,15 +747,30 @@ pub mod packed {
 
     #[cfg(target_arch = "x86_64")]
     pub fn apply_rows<const R: usize>(w: &[Block], p: &[Six], out: &mut [[f32; 6]]) -> bool {
-        if !matches!(R, 2 | 3) || p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
+        apply_columns::<R, 6>(w, p, out)
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn apply_columns<const R: usize, const N: usize>(
+        w: &[Block],
+        p: &[Tile<N>],
+        out: &mut [[f32; N]],
+    ) -> bool {
+        if !(2..=6).contains(&N)
+            || !matches!(R, 2 | 3)
+            || p.is_empty()
+            || p.len().checked_mul(out.len()) != Some(w.len())
+        {
             return false;
         }
         let (rows, tail) = out.as_chunks_mut::<R>();
         let mut weights = w.chunks_exact(R * p.len());
         for (r, y) in weights.by_ref().zip(rows) {
-            *y = tile::<R>(r, p);
+            *y = tile::<R, N>(r, p);
         }
-        apply(weights.remainder(), p, tail)
+        for (r, y) in weights.remainder().chunks_exact(p.len()).zip(tail) {
+            *y = tile::<1, N>(r, p)[0];
+        }
+        true
     }
     pub fn apply(w: &[Block], p: &[Six], out: &mut [[f32; 6]]) -> bool {
         if p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {

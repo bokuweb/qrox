@@ -2,6 +2,10 @@ name: Rust six-column Q8 VNNI
 on:
   workflow_dispatch:
     inputs:
+      q8_widths:
+        type: boolean
+        default: false
+        description: Compare raw and packed Q8 projections for two through six columns
       live_qsa:
         type: boolean
         default: false
@@ -51,6 +55,17 @@ jobs:
           persist-credentials: false
       - run: |
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.q8_widths }}" == true ]]; then
+            export RUSTFLAGS="-C target-cpu=native"
+            rustc --print cfg -C target-cpu=native | grep -E 'avx512vnni|avx512vl|f16c|fma'
+            grep -qw avx512_vnni /proc/cpuinfo || exit 1
+            cargo test --release --locked --bin qrox profile_q8_widths -- --ignored --nocapture
+            for rows in 0 2 3; do
+              echo "qsa_rows=$rows"
+              QROX_Q8_TAIL_ROWS=$rows cargo test --release --locked --bin qrox profile_live_qsa -- --ignored --nocapture
+            done
+            exit 0
+          fi
           if [[ "${{ inputs.live_qsa }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native"
             cargo test --release --locked --bin qrox profile_live_qsa -- --ignored --nocapture

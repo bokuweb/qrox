@@ -2216,44 +2216,83 @@ fn profile_live_qsa() {
     } else {
         synthetic_qsa()
     };
-    rayon::ThreadPoolBuilder::new().num_threads(4).stack_size(16<<20).build().unwrap().install(|| {
-        for (start,dense) in [(956,true),(4097,false)]{
-            let base=profile_cache(start,dense);
-            for live in 2..=5 {
-                let mut caches=[base.clone(),base.clone()];
-                let mut pos=start;
-                let mut times:[Vec<u128>;2]=Default::default();
-                for round in 0..26 {
-                    let x=std::array::from_fn(|i|super::gdn::sample(pos+i));
-                    let keep=1+round%live;
-                    let mut outputs=[[[0.;2048];6];2];
-                    let mut next=[[0.;2048];2];
-                    for mode in [round%2,1-round%2] {
-                        let cache=&mut caches[mode];
-                        cache.causal_rows=round>=2;
-                        let pending=cache.checkpoint();
-                        if !dense { cache.draft_keys=Some(Vec::with_capacity(6)); }
-                        let c=std::slice::from_mut(cache);
-                        let now=std::time::Instant::now();
-                        outputs[mode]=if mode==0 {layer.step6(c,&x)} else {layer.verify_prefix(c,&x,live)};
-                        if round>=5 {times[mode].push(now.elapsed().as_micros());}
-                        assert_eq!(cache.keys.len()+cache.prefix.len(),pos+if mode==0 {6} else {live});
-                        cache.commit(pos,keep,pending);
-                        next[mode]=layer.step(cache,&super::gdn::sample(pos+keep+97));
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(16 << 20)
+        .build()
+        .unwrap()
+        .install(|| profile_prefixes(&layer));
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn profile_prefixes(layer: &Layer) {
+    if let Ok(rows) = std::env::var("QROX_Q8_TAIL_ROWS") {
+        crate::parallel::TAIL_ROWS.set(rows.parse().unwrap());
+    }
+    for (start, dense) in [(956, true), (4097, false)] {
+        let base = profile_cache(start, dense);
+        for live in 2..=5 {
+            let mut caches = [base.clone(), base.clone()];
+            let mut pos = start;
+            let mut times: [Vec<u128>; 2] = Default::default();
+            for round in 0..26 {
+                let x = std::array::from_fn(|i| super::gdn::sample(pos + i));
+                let keep = 1 + round % live;
+                let mut outputs = [[[0.; 2048]; 6]; 2];
+                let mut next = [[0.; 2048]; 2];
+                for mode in [round % 2, 1 - round % 2] {
+                    let cache = &mut caches[mode];
+                    cache.causal_rows = round >= 2;
+                    let pending = cache.checkpoint();
+                    if !dense {
+                        cache.draft_keys = Some(Vec::with_capacity(6));
                     }
-                    let equal=|a:&[f32],b:&[f32]|a.len()==b.len()&&a.iter().zip(b).all(|(x,y)|x.is_finite()&&x.to_bits()==y.to_bits());
-                    assert!(equal(outputs[0][..live].as_flattened(),outputs[1][..live].as_flattened()),"prefix {start} {live} {round}");
-                    assert!(equal(&next[0],&next[1]),"next {start} {live} {round}");
-                    let [a,b]=&caches;
-                    assert_eq!(a.keys,b.keys);
-                    assert_eq!(a.values,b.values);
-                    assert_eq!(a.pending,b.pending);
-                    assert_eq!(a.pooled,b.pooled);
-                    pos+=keep+1;
+                    let c = std::slice::from_mut(cache);
+                    let now = std::time::Instant::now();
+                    outputs[mode] = if mode == 0 {
+                        layer.step6(c, &x)
+                    } else {
+                        layer.verify_prefix(c, &x, live)
+                    };
+                    if round >= 5 {
+                        times[mode].push(now.elapsed().as_micros());
+                    }
+                    assert_eq!(
+                        cache.keys.len() + cache.prefix.len(),
+                        pos + if mode == 0 { 6 } else { live }
+                    );
+                    cache.commit(pos, keep, pending);
+                    next[mode] = layer.step(cache, &super::gdn::sample(pos + keep + 97));
                 }
-                let [full,short]=times.map(|mut v|{v.sort_unstable(); v[v.len()/2]});
-                eprintln!("live_qsa start={start} width={live} full_us={full} short_us={short} ratio={:.3}",full as f64/short as f64);
+                let equal = |a: &[f32], b: &[f32]| {
+                    a.len() == b.len()
+                        && a.iter()
+                            .zip(b)
+                            .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits())
+                };
+                assert!(
+                    equal(
+                        outputs[0][..live].as_flattened(),
+                        outputs[1][..live].as_flattened()
+                    ),
+                    "prefix {start} {live} {round}"
+                );
+                assert!(equal(&next[0], &next[1]), "next {start} {live} {round}");
+                let [a, b] = &caches;
+                assert_eq!(a.keys, b.keys);
+                assert_eq!(a.values, b.values);
+                assert_eq!(a.pending, b.pending);
+                assert_eq!(a.pooled, b.pooled);
+                pos += keep + 1;
             }
+            let [full, short] = times.map(|mut v| {
+                v.sort_unstable();
+                v[v.len() / 2]
+            });
+            eprintln!(
+                "live_qsa start={start} width={live} full_us={full} short_us={short} ratio={:.3}",
+                full as f64 / short as f64
+            );
         }
-    });
+    }
 }
