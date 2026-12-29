@@ -1,4 +1,4 @@
-//! Eight Q8 columns in block-major order. Reuse each conversion across
+//! Paired Q8 columns in block-major order. Reuse each conversion across
 //! every output row owned by this worker.
 use super::*;
 use core::arch::x86_64::*;
@@ -64,9 +64,9 @@ fn single_dispatch_boundaries() {
 }
 
 #[repr(C, align(32))]
-struct Inputs {
-    values: [[i8; 32]; 8],
-    scales: [f32; 8],
+struct Inputs<const C: usize = 8> {
+    values: [[i8; 32]; C],
+    scales: [f32; C],
 }
 
 // Safety: eight disjoint columns with room for w.len()/96 rows each.
@@ -74,18 +74,26 @@ struct Inputs {
 pub(super) unsafe fn project8(w: &[Block], x: &[[Block; 96]; 8], y: *mut f32, stride: usize) {
     let n = w.len() / 96;
     if n <= 288 && n % 2 == 0 {
-        paired::<2>(w, x, y, stride);
+        paired::<2, 8>(w, x, y, stride);
     } else {
-        paired::<1>(w, x, y, stride);
+        paired::<1, 8>(w, x, y, stride);
     }
 }
 
 // Pair two columns in one ZMM register. Each half retains exactly the
 // eight integer partial sums and FMA order of the 256-bit path.
 #[inline(never)]
-unsafe fn paired<const R: usize>(w: &[Block], x: &[[Block; 96]; 8], y: *mut f32, stride: usize) {
+unsafe fn paired<const R: usize, const C: usize>(
+    w: &[Block],
+    x: &[[Block; 96]; C],
+    y: *mut f32,
+    stride: usize,
+) {
+    const {
+        assert!(matches!(C, 2 | 4 | 6 | 8));
+    }
     debug_assert_eq!(w.len() % (R * 96), 0);
-    let inputs: [Inputs; 96] = core::array::from_fn(|k| Inputs {
+    let inputs: [Inputs<C>; 96] = core::array::from_fn(|k| Inputs {
         values: core::array::from_fn(|c| x[c][k].values.map(|v| v ^ i8::MIN)),
         scales: core::array::from_fn(|c| x[c][k].factor()),
     });
@@ -101,7 +109,7 @@ unsafe fn paired<const R: usize>(w: &[Block], x: &[[Block; 96]; 8], y: *mut f32,
                     _mm512_set1_ps(b.factor()),
                 )
             });
-            for c in 0..4 {
+            for c in 0..C / 2 {
                 let xv = _mm512_loadu_si512(a.values.as_ptr().add(2 * c).cast());
                 let scale = _mm512_mask_blend_ps(
                     0xff00,
@@ -116,7 +124,7 @@ unsafe fn paired<const R: usize>(w: &[Block], x: &[[Block; 96]; 8], y: *mut f32,
             }
         }
         for (r, row) in sums.into_iter().enumerate() {
-            for (c, pair) in row.into_iter().enumerate() {
+            for (c, pair) in row.into_iter().take(C / 2).enumerate() {
                 let parts = [
                     _mm512_castps512_ps256(pair),
                     _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(pair))),
@@ -193,8 +201,8 @@ fn profile_eight() {
                     unsafe {
                         match j {
                             0 => eight::<1>(&w, &x, out, n),
-                            1 => paired::<1>(&w, &x, out, n),
-                            _ => paired::<2>(&w, &x, out, n),
+                            1 => paired::<1, 8>(&w, &x, out, n),
+                            _ => paired::<2, 8>(&w, &x, out, n),
                         }
                     }
                     black_box(&outputs[j]);
@@ -227,27 +235,33 @@ fn dispatch_boundaries() {
     };
     let w: std::vec::Vec<_> = (0..289 * 96).map(block).collect();
     let x: [Block; 768] = core::array::from_fn(|i| block(i + 5));
-    for n in [95, 96, 97, 288, 289] {
-        let mut out = [f32::NAN; 8 * 292];
-        unsafe {
-            qrox_nano_wide(
-                w.as_ptr(),
-                x.as_ptr(),
-                out.as_mut_ptr().add(1),
-                n,
-                8,
-                292,
-                96,
-            );
-        }
-        for (col, input) in out.chunks_exact(292).zip(x.chunks_exact(96)) {
-            let mut expected = [0.; 289];
-            assert!(matvec(&w[..n * 96], input, &mut expected[..n]));
-            assert!(col[0].is_nan() && col[n + 1..].iter().all(|v| v.is_nan()));
-            assert!(col[1..=n]
-                .iter()
-                .zip(expected)
-                .all(|(a, b)| a.to_bits() == b.to_bits()));
+    for columns in 2..=8 {
+        for n in [95, 96, 97, 288, 289] {
+            let mut out = [f32::NAN; 8 * 292];
+            unsafe {
+                qrox_nano_wide(
+                    w.as_ptr(),
+                    x.as_ptr(),
+                    out.as_mut_ptr().add(1),
+                    n,
+                    columns,
+                    292,
+                    96,
+                );
+            }
+            assert!(out[columns * 292..].iter().all(|v| v.is_nan()));
+            for (col, input) in out[..columns * 292]
+                .chunks_exact(292)
+                .zip(x.chunks_exact(96))
+            {
+                let mut expected = [0.; 289];
+                assert!(matvec(&w[..n * 96], input, &mut expected[..n]));
+                assert!(col[0].is_nan() && col[n + 1..].iter().all(|v| v.is_nan()));
+                assert!(col[1..=n]
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
         }
     }
 }
@@ -301,5 +315,64 @@ fn profile_single() {
             (v[9] + v[10]) / 2.
         });
         println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1} selected={selected:.1}");
+    }
+}
+
+#[test]
+#[ignore = "compare two-column VNNI groups against the previous Nano dispatch"]
+fn profile_pairs() {
+    for_columns::<2>();
+    for_columns::<4>();
+    for_columns::<6>();
+}
+#[cfg(test)]
+fn for_columns<const C: usize>() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    let block = |i: usize| Block {
+        scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
+    };
+    let x: [[Block; 96]; C] = core::array::from_fn(|c| core::array::from_fn(|k| block(91 * c + k)));
+    for n in [24, 48, 96, 128, 288, 8192] {
+        let w: Vec<_> = (0..n * 96).map(block).collect();
+        let mut outputs = core::array::from_fn::<_, 3, _>(|_| vec![f32::NAN; n * C]);
+        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+        let reps = (4096 / n).max(1);
+        for round in 0..18 {
+            for step in 0..3 {
+                let j = (round + step) % 3;
+                let out = outputs[j].as_mut_ptr();
+                let start = Instant::now();
+                for _ in 0..reps {
+                    unsafe {
+                        match j {
+                            0 => nano_split(&w, x.as_flattened(), out, black_box(C), n),
+                            1 => paired::<1, C>(&w, &x, out, n),
+                            _ => paired::<2, C>(&w, &x, out, n),
+                        }
+                    }
+                    black_box(&outputs[j]);
+                }
+                if round >= 3 {
+                    times[j].push(start.elapsed().as_nanos() as f64 / (reps * n) as f64);
+                }
+            }
+            for result in &outputs[1..] {
+                assert!(result
+                    .iter()
+                    .zip(&outputs[0])
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        let [old, one, two] = times.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[7]
+        });
+        println!(
+            "pair C={C} n={n} ns={old:.1}/{one:.1}/{two:.1} ratios={:.3}/{:.3}",
+            old / one,
+            old / two
+        );
     }
 }
