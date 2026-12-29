@@ -566,7 +566,7 @@ pub unsafe extern "C" fn qrox_nano_prepared(
 }
 
 #[inline(always)]
-unsafe fn dispatch<const READY: bool, const MERGE: bool>(
+unsafe fn dispatch<const READY: bool, const ALT: bool>(
     w: *const u8,
     xs: *const *const super::Block,
     ys: *const *mut f32,
@@ -588,7 +588,7 @@ unsafe fn dispatch<const READY: bool, const MERGE: bool>(
         target_feature = "avx512bw"
     ))]
     {
-        unsafe fn batch<const N: usize, const READY: bool, const MERGE: bool>(
+        unsafe fn batch<const N: usize, const READY: bool, const ALT: bool>(
             w: *const u8,
             xs: *const *const super::Block,
             ys: *const *mut f32,
@@ -603,22 +603,22 @@ unsafe fn dispatch<const READY: bool, const MERGE: bool>(
                 .enumerate()
             {
                 let out = y.map(|p| p.add(16 * i));
-                if N == 2 && !READY {
+                if N == 2 && (!READY || ALT) {
                     dot_many::<N, READY, false, 8192>(tile, x, out, limit);
                 } else {
-                    dot_many_scales::<N, READY, false, 0, 0, MERGE>(tile, x, out, 0);
+                    dot_many_scales::<N, READY, false, 0, 0, ALT>(tile, x, out, 0);
                 }
             }
         }
         match cols {
-            1 => batch::<1, READY, MERGE>(w, xs, ys, n, k),
-            2 => batch::<2, READY, MERGE>(w, xs, ys, n, k),
-            3 => batch::<3, READY, MERGE>(w, xs, ys, n, k),
-            5 if READY => batch::<5, READY, MERGE>(w, xs, ys, n, k),
-            6 if READY => batch::<6, READY, MERGE>(w, xs, ys, n, k),
-            7 if READY => batch::<7, READY, MERGE>(w, xs, ys, n, k),
-            8 if READY => batch::<8, READY, MERGE>(w, xs, ys, n, k),
-            _ => batch::<4, READY, MERGE>(w, xs, ys, n, k),
+            1 => batch::<1, READY, ALT>(w, xs, ys, n, k),
+            2 => batch::<2, READY, ALT>(w, xs, ys, n, k),
+            3 => batch::<3, READY, ALT>(w, xs, ys, n, k),
+            5 if READY => batch::<5, READY, ALT>(w, xs, ys, n, k),
+            6 if READY => batch::<6, READY, ALT>(w, xs, ys, n, k),
+            7 if READY => batch::<7, READY, ALT>(w, xs, ys, n, k),
+            8 if READY => batch::<8, READY, ALT>(w, xs, ys, n, k),
+            _ => batch::<4, READY, ALT>(w, xs, ys, n, k),
         }
     }
     #[cfg(not(all(
@@ -705,7 +705,7 @@ fn batch_columns() {
                 got.map(|a| a.map(f32::to_bits)),
                 want.map(|a| a.map(f32::to_bits))
             );
-            if (4..=8).contains(&cols) {
+            if (2..=8).contains(&cols) {
                 let mut merged = [[999.; 50]; 8];
                 let ys = merged.each_mut().map(|v| v[1..].as_mut_ptr());
                 assert!(unsafe {
@@ -1002,7 +1002,7 @@ fn profile_tails() {
             assert!(unsafe { qrox_nano_prepare(x, k) });
             x.cast_const()
         });
-        for cols in 4..=8 {
+        for cols in 2..=8 {
             let mut out = [[0f32; 1024]; 8];
             let ys = out.each_mut().map(|r| r.as_mut_ptr());
             let mut times = [[0u128; 24]; 3];
@@ -1017,7 +1017,7 @@ fn profile_tails() {
                             unsafe {
                                 let ok = match count {
                                     1 => qrox_nano_packed_mv(w, xs[c], ys[c], n, k),
-                                    2 => qrox_nano_packed_batch(
+                                    2 if mode == 0 => qrox_nano_packed_batch(
                                         w,
                                         xs[c..].as_ptr(),
                                         ys[c..].as_ptr(),
@@ -1057,6 +1057,10 @@ fn profile_tails() {
                 t.sort_unstable();
                 t[12] as f64 / 16.
             });
+            if cols == 2 {
+                println!("pair k={k} rows={n} raw_ns={split:.0} prepared_ns={wide:.0} prepared_prefetch_ns={merged:.0}");
+                continue;
+            }
             println!(
                 "tail k={k} rows={n} cols={cols} split_ns={split:.0} wide_ns={wide:.0} merged_ns={merged:.0} gain={:.3}",
                 split / wide
