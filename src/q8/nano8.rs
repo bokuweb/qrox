@@ -355,12 +355,13 @@ fn profile_extra() {
         let n = 96;
         let w: Vec<_> = (0..n * K).map(block).collect();
         let mut outputs =
-            core::array::from_fn::<_, 3, _>(|_| vec![f32::NAN; n * if SINGLE { 1 } else { 8 }]);
-        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+            core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; n * if SINGLE { 1 } else { 8 }]);
+        let mut times: [Vec<f64>; 4] = core::array::from_fn(|_| Vec::new());
+        let variants = if SINGLE { 3 } else { 4 };
         let reps = 196608 / (n * K);
         for round in 0..18 {
-            for step in 0..3 {
-                let j = (round + step) % 3;
+            for step in 0..variants {
+                let j = (round + step) % variants;
                 let out = outputs[j].as_mut_ptr();
                 let start = Instant::now();
                 for _ in 0..reps {
@@ -380,7 +381,8 @@ fn profile_extra() {
                             match j {
                                 0 => wide_split_eight(&w, x.as_flattened(), out, n, n, K),
                                 1 => paired::<1, 8, K>(&w, &x, out, n),
-                                _ => paired::<2, 8, K>(&w, &x, out, n),
+                                2 => paired::<2, 8, K>(&w, &x, out, n),
+                                _ => paired::<4, 8, K>(&w, &x, out, n),
                             }
                         }
                     }
@@ -390,21 +392,24 @@ fn profile_extra() {
                     times[j].push(start.elapsed().as_nanos() as f64 / (reps * n) as f64);
                 }
             }
-            for result in &outputs[1..] {
+            for result in &outputs[1..variants] {
                 assert!(result
                     .iter()
                     .zip(&outputs[0])
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
         }
-        let [old, one, two] = times.map(|mut v| {
+        let median = |v: &mut Vec<f64>| {
             v.sort_by(f64::total_cmp);
             v[7]
-        });
+        };
+        let [old, one, two, four] = &mut times;
+        let (old, one, two) = (median(old), median(one), median(two));
         if SINGLE {
             println!("single-extra k={} ns/row base={old:.1} ymm={one:.1} zmm={two:.1} speedup1={:.3} speedup2={:.3}",K*32,old/one,old/two);
         } else {
-            println!("extra k={} ns/row split={old:.1} pair1={one:.1} pair2={two:.1} speedup1={:.3} speedup2={:.3}",K*32,old/one,old/two);
+            let four = median(four);
+            println!("extra k={} ns/row split={old:.1} pair1={one:.1} pair2={two:.1} pair4={four:.1} speedup1={:.3} speedup2={:.3}",K*32,old/one,old/two);
         }
     }
     compare::<24, false>();
