@@ -1548,12 +1548,50 @@ fn profile_direct_verification() {
     let x: Vec<_> = (0..if wide { 72 * 64 } else { 36 * 64 })
         .map(|_| block())
         .collect();
-    let w: Vec<_> = (0..248320 * 64).map(|_| block()).collect();
+    let mut w: Vec<_> = (0..248320 * 64).map(|_| block()).collect();
+    let profile_probe = std::env::var_os("QROX_PROFILE_PROBE").is_some();
+    if profile_probe {
+        // Force low-ID winners, including the no-mismatch case.
+        for b in &mut w[..3072 * 64] {
+            b.scale[1] = 0x34;
+        }
+    }
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()
         .unwrap()
         .install(|| {
+            if profile_probe {
+                PACK_MIN_ROWS.set(0);
+                let stream=std::env::var_os("QROX_PROFILE_STREAM").is_some();
+                let x=&x[..36*64];
+                let gold=verify_grouped::<36>(&w,x,stream).unwrap();
+                assert!(gold.iter().all(|&id|id<3072));
+                for miss in [0,13,35] {
+                    let mut draft=gold[..35].to_vec();
+                    if miss<35 {draft[miss]=(gold[miss]+1)%3072;}
+                    let mut times=[vec![],vec![]];
+                    for rep in 0..8 {
+                        for i in 0..2 {
+                            let m=(i+rep)%2;
+                            let start=std::time::Instant::now();
+                            let stop=if m==0 {36} else {probe_width::<36>(&w,x,stream,&draft).unwrap()};
+                            let ids=match stop {
+                                6=>verify_grouped::<6>(&w,&x[..6*64],stream).unwrap().to_vec(),
+                                18=>verify_grouped::<18>(&w,&x[..18*64],stream).unwrap().to_vec(),
+                                36=>verify_grouped::<36>(&w,x,stream).unwrap().to_vec(),
+                                _=>panic!("unexpected stop {stop}"),
+                            };
+                            if rep>0 {times[m].push(start.elapsed().as_micros());}
+                            assert_eq!(ids,gold[..stop]);
+                            assert_eq!(stop,if m==0 {36}else{(miss/6+1)*6});
+                        }
+                    }
+                    let [a,b]=times.map(|mut t|{t.sort();t[3]});
+                    println!("probe36 stream={stream} miss={miss} full_us={a} probe_us={b} speedup={:.3}",a as f64/b as f64);
+                }
+                return;
+            }
             if wide {
                 compare_passes(&w, &x);
                 return;
@@ -1676,12 +1714,40 @@ pub fn verify36(w: &[Block], x: &[Block], stream: bool) -> std::io::Result<[u64;
     verify_grouped::<36>(w, x, stream)
 }
 
+// A candidate that loses inside the low vocabulary often fails globally.
+// Only a full-vocabulary result may authorize discarding later columns.
+pub fn probe_width<const N: usize>(
+    w: &[Block],
+    x: &[Block],
+    stream: bool,
+    draft: &[u64],
+) -> std::io::Result<usize> {
+    const ROWS: usize = 3072;
+    if !matches!(N, 12 | 18 | 24 | 30 | 36 | 72)
+        || w.len() <= ROWS * 64
+        || x.len() != N * 64
+        || draft.len() != N - 1
+    {
+        return Ok(N);
+    }
+    let limit = (N - 6).min(36);
+    if !draft[..limit].iter().any(|&id| id < ROWS as u64) {
+        return Ok(N);
+    }
+    let hints = verify_grouped::<N>(&w[..ROWS * 64], x, stream)?;
+    let mismatch = draft[..limit]
+        .iter()
+        .zip(hints)
+        .position(|(&id, hint)| id < ROWS as u64 && id != hint);
+    Ok(mismatch.map_or(N, |i| (i / 6 + 1) * 6))
+}
+
 pub fn verify_grouped<const N: usize>(
     w: &[Block],
     x: &[Block],
     stream: bool,
 ) -> std::io::Result<[u64; N]> {
-    if !matches!(N, 12 | 18 | 24 | 30 | 36 | 72) || x.is_empty() || !x.len().is_multiple_of(N) {
+    if !matches!(N, 6 | 12 | 18 | 24 | 30 | 36 | 72) || x.is_empty() || !x.len().is_multiple_of(N) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let width = x.len() / N;

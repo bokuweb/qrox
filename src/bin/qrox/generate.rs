@@ -153,6 +153,7 @@ struct Execution {
     ffn36: bool,
     six12: bool,
     verify72: bool,
+    verify_probe: bool,
     plan_tail: bool,
     qsa_parallel: bool,
     qsa_rows: bool,
@@ -464,6 +465,7 @@ pub fn run(
         return Err(invalid());
     }
     let plan_tail = flags("QROX_PLAN_TAIL", "0")?;
+    let verify_probe = flags("QROX_VERIFY_PROBE", "0")?;
     let verify72 = flags("QROX_VERIFY72", "0")?;
     let six12 = flags("QROX_SIX12", "0")?;
     let ffn36 = flags("QROX_FFN36", "0")?;
@@ -1199,7 +1201,8 @@ pub fn run(
             tiled_head: tiled_heads[round % tiled_heads.len()],
             grouped,
             plan_tail: six && plan_tail[round % plan_tail.len()],
-            verify72: six && verify72[round % verify72.len()],
+            verify72: verify72[round % verify72.len()],
+            verify_probe: !six && verify_probe[round % verify_probe.len()],
             six12: six && six12[round % six12.len()],
             ffn36: ffn36[round % ffn36.len()],
             wide: wide[round % wide.len()],
@@ -3201,6 +3204,53 @@ fn commit_limit<const W: usize>(
     commit_slice(row, &verified, budget)
 }
 
+// A short pass must find a real mismatch, including at its last position.
+// Otherwise retain the untouched draft and run the original full pass.
+fn commit_probe(
+    row: &mut Vec<u64>,
+    width: usize,
+    budget: usize,
+    ids: &[u64],
+) -> Option<(usize, usize)> {
+    let start = row.len() - (width - 1);
+    let mismatch = row[start..]
+        .iter()
+        .zip(ids)
+        .take(budget)
+        .position(|(a, b)| a != b)?;
+    row.truncate(start + mismatch);
+    row.push(ids[mismatch]);
+    Some((mismatch + 1, mismatch))
+}
+
+#[test]
+fn probe_cannot_commit_an_unverified_suffix() {
+    for width in [12usize, 18, 24, 30, 36, 72] {
+        for budget in [width - 2, width - 1, width] {
+            for miss in 0..width {
+                let draft: Vec<_> = (0..width as u64 + 1).collect();
+                let mut ids: Vec<_> = (2..width as u64 + 2).collect();
+                ids[miss] = 777;
+                let mut gold = draft.clone();
+                let expected = commit_slice(&mut gold, &ids, budget);
+                for stop in (6..width).step_by(6) {
+                    let mut row = draft.clone();
+                    match commit_probe(&mut row, width, budget, &ids[..stop]) {
+                        Some(pair) => {
+                            assert_eq!(pair, expected);
+                            assert_eq!(row, gold);
+                        }
+                        None => {
+                            assert_eq!(row, draft);
+                            assert!(miss >= stop.min(budget));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Skip the second full-vocabulary projection after an early rejection.
 fn commit72(
     row: &mut Vec<u64>,
@@ -4073,6 +4123,35 @@ impl Model {
         Ok(tile)
     }
 
+    fn confirm_probe(
+        &self,
+        row: &mut Vec<u64>,
+        width: usize,
+        budget: usize,
+        prefix: &[qrox::q8::Block],
+        stream: bool,
+    ) -> io::Result<Option<(usize, usize)>> {
+        macro_rules! confirm {
+            ($cols:literal) => {
+                commit_probe(
+                    row,
+                    width,
+                    budget,
+                    &self.verify_head::<$cols>(prefix, stream)?,
+                )
+            };
+        }
+        Ok(match prefix.len() / 64 {
+            6 => confirm!(6),
+            12 => confirm!(12),
+            18 => confirm!(18),
+            24 => confirm!(24),
+            30 => confirm!(30),
+            36 => confirm!(36),
+            _ => unreachable!(),
+        })
+    }
+
     fn verify_head<const N: usize>(
         &self,
         x: &[qrox::q8::Block],
@@ -4287,6 +4366,8 @@ impl Model {
         }
         let mut long_attempts = 0;
         let mut wide72 = 0;
+        let mut probe_saved = 0;
+        let mut probe_fallback = 0;
         let mut drafted = 0;
         let mut overlap_fills = 0;
         let mut plan_batches = 0;
@@ -4906,8 +4987,10 @@ impl Model {
             if let Some((old_ple, old_qsa)) = snapshot {
                 let reuse = execution.reuse;
                 let mut keep = [0; N];
-                let joint = if N == 1 && width == 72 {
+                if N == 1 && width == 72 {
                     wide72 += 1;
+                }
+                let joint = if N == 1 && width == 72 && !execution.verify72 {
                     assert_eq!(budget, 72);
                     let (n, matched) = commit72(&mut seq[0], |panel| {
                         let chunk = &tile[panel * 36..][..36];
@@ -4965,7 +5048,7 @@ impl Model {
                         && execution.verify36 != Verification::Separate
                         && execution.tiled_head)
                 {
-                    let mut packed = Vec::with_capacity(36 * 64);
+                    let mut packed = Vec::with_capacity(width * N * 64);
                     for i in 0..(width * N / 6) {
                         let inputs: [Residual; 6] = std::array::from_fn(|t| {
                             if width > 6 {
@@ -4988,8 +5071,38 @@ impl Model {
                     let stream = execution.verify36 == Verification::Stream && width * N >= 24;
                     macro_rules! verify {
                         ($n:literal) => {{
-                            let ids = self.verify_head::<$n>(&packed, stream)?;
-                            let (n, matched) = commit_limit(&mut seq[0], ids, budget);
+                            let row = &mut seq[0];
+                            let mut early = None;
+                            if execution.verify_probe {
+                                let stop = crate::parallel::probe_width::<$n>(
+                                    &self.out.blocks,
+                                    &packed,
+                                    stream,
+                                    &row[row.len() - ($n - 1)..],
+                                )?;
+                                if stop < $n {
+                                    early = self.confirm_probe(
+                                        row,
+                                        $n,
+                                        budget,
+                                        &packed[..stop * 64],
+                                        stream,
+                                    )?;
+                                    if early.is_some() {
+                                        probe_saved += $n - stop;
+                                    } else {
+                                        probe_fallback += 1;
+                                    }
+                                }
+                            }
+                            let (n, matched) = match early {
+                                Some(pair) => pair,
+                                None => commit_limit(
+                                    row,
+                                    self.verify_head::<$n>(&packed, stream)?,
+                                    budget,
+                                ),
+                            };
                             keep[0] = n;
                             accepted += matched;
                             None
@@ -5001,6 +5114,7 @@ impl Model {
                         24 => verify!(24),
                         30 => verify!(30),
                         36 => verify!(36),
+                        72 => verify!(72),
                         2..=5 => {
                             let mut out = [0; 36];
                             let dst = &mut out[..width * 6];
@@ -5297,6 +5411,9 @@ impl Model {
             );
         }
         if execution.lookup {
+            if execution.verify_probe {
+                println!("probe_saved_positions={probe_saved} probe_fallback={probe_fallback}");
+            }
             if execution.draft72 {
                 println!("draft72_batches={wide72}");
             }
