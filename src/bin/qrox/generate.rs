@@ -207,6 +207,7 @@ struct Execution {
     online_example: bool,
     predict_wrapper: bool,
     first_copy: bool,
+    short_suffix: bool,
     records: bool,
     fields: bool,
     columns: bool,
@@ -730,6 +731,7 @@ pub fn run(
     )?;
     let reuse = flags("QROX_LOOKUP_REUSE", "1")?;
     let columns = flags("QROX_COLUMNS", "0")?;
+    let suffix_flags = flags("QROX_SHORT_SUFFIX", "0")?;
     let first_flags = flags("QROX_FIRST_COPY", "0")?;
     let wrapper_flags = flags("QROX_EXAMPLE_WRAPPER", "0")?;
     let online_examples = flags("QROX_EXAMPLE_ONLINE", "0")?;
@@ -1231,7 +1233,9 @@ pub fn run(
         let first_copy = first_flags[round % first_flags.len()];
         let online_example =
             first_copy || predict_wrapper || online_examples[round % online_examples.len()];
-        let lookup_first = online_example
+        let short_suffix = suffix_flags[round % suffix_flags.len()] && !only[round % only.len()];
+        let lookup_first = short_suffix
+            || online_example
             || lookup[round % lookup.len()]
             || fields[round % fields.len()]
             || template[round % template.len()]
@@ -1327,6 +1331,7 @@ pub fn run(
             online_example,
             predict_wrapper,
             first_copy,
+            short_suffix,
             example: online_example || examples[round % examples.len()],
             records: records[round % records.len()],
             template: template[round % template.len()] || only[round % only.len()],
@@ -2625,6 +2630,208 @@ fn replay_example() {
 }
 
 // Match the longest recent suffix. Overlap allows short periodic continuations.
+// Only consider complete continuations already observed in the committed context.
+// A nearer, incomplete occurrence is evidence of ambiguity, never padding.
+fn short_suffix(row: &[u64]) -> Option<[u64; 5]> {
+    let n = row.len();
+    let history = &row[n.saturating_sub(8192)..];
+    for k in (3..=5.min(history.len())).rev() {
+        let suffix = &history[history.len() - k..];
+        let mut found = None;
+        for (start, key) in history[..history.len() - 1].windows(k).enumerate() {
+            if key != suffix {
+                continue;
+            }
+            let next = *history[start + k..].first_chunk::<5>()?;
+            if found.is_some_and(|prev| prev != next) {
+                return None;
+            }
+            found = Some(next);
+        }
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+// keep includes the target correction. Avoid probing weak matches repeatedly,
+// but allow another copy after a short separator on a productive match.
+fn suffix_pause(short: bool, keep: usize) -> (usize, usize) {
+    match (short, keep) {
+        (true, 1 | 2) => (9, 64),
+        (true, 3..=5) => (3, 3),
+        _ => (9, 0),
+    }
+}
+
+#[test]
+fn suffix_requires_unique_and_complete_continuation() {
+    let a = [1, 2, 3, 4, 5, 6, 7, 8];
+    assert_eq!(short_suffix(&[]), None);
+    assert_eq!(short_suffix(&[1, 2, 1, 2]), None);
+    assert_eq!(short_suffix(&[1, 2, 3, 4, 1, 2, 3]), None);
+    let row = |other: &[u64]| [&a[..], other, &a[..3]].concat();
+    assert_eq!(short_suffix(&row(&a)), Some([4, 5, 6, 7, 8]));
+    assert_eq!(short_suffix(&row(&[1, 2, 3, 4, 5, 6, 7, 9])), None);
+    assert_eq!(short_suffix(&row(&[1, 2, 3, 9])), None);
+    assert_eq!(short_suffix(&row(&vec![0; 8192])), None);
+}
+
+#[test]
+fn replay_short_suffix() {
+    for name in [
+        "lookup-copy",
+        "lookup-cycle",
+        "lookup-format",
+        "parcel",
+        "parcel-long",
+        "variable",
+        "story",
+        "parcel6",
+    ] {
+        let lanes = if name == "parcel6" { 6 } else { 1 };
+        let read = |dir: &str| {
+            tokens(
+                &std::fs::read_to_string(format!("profiles/m1-qwen4/{dir}{name}.ids")).unwrap(),
+                lanes,
+            )
+            .unwrap()
+        };
+        let prompts = read("");
+        let saved = read("replay/");
+        let (base, test) = measure_suffix(name, &prompts, &saved);
+        if matches!(name, "parcel" | "lookup-cycle" | "parcel6" | "variable") {
+            assert!(test[0] < base[0]);
+        }
+        if name == "story" {
+            assert_eq!(test, base);
+        }
+    }
+}
+
+#[test]
+#[ignore = "long synthetic token replay"]
+fn profile_short_suffix() {
+    for lanes in [1, 6] {
+        for width in [6, 10, 0] {
+            let mut rng = 347u64;
+            let mut next = || {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                rng >> 32
+            };
+            let (inputs, outputs): (Vec<_>, Vec<_>) = (0..lanes)
+                .map(|_| {
+                    let mut input = vec![];
+                    let mut output = vec![];
+                    while output.len() < 906 {
+                        let len = if width == 0 { 5 + next() % 8 } else { width };
+                        let id: Vec<_> = (0..len).map(|_| 15 + next() % 10).collect();
+                        input.extend_from_slice(&id);
+                        input.push(198);
+                        output.extend(id);
+                        output.extend([35303, 92603, 3147]);
+                    }
+                    input.resize(956, 198);
+                    output.truncate(906);
+                    (input, output)
+                })
+                .unzip();
+            measure_suffix(&format!("synthetic-{lanes}-{width}"), &inputs, &outputs);
+        }
+    }
+}
+
+#[cfg(test)]
+fn measure_suffix(
+    name: &str,
+    prompts: &[Vec<u64>],
+    saved: &[Vec<u64>],
+) -> ([usize; 4], [usize; 4]) {
+    let lanes = prompts.len();
+    let replay = |enabled: bool| {
+        let mut rows = prompts.to_vec();
+        for (r, out) in rows.iter_mut().zip(saved) {
+            r.push(out[0]);
+        }
+        let mut stats = [0usize; 4];
+        let mut pause = 0;
+        let mut search = Duration::ZERO;
+        let mut next_short = 0;
+        loop {
+            let left = (0..lanes)
+                .map(|i| saved[i].len() + prompts[i].len() - rows[i].len())
+                .min()
+                .unwrap();
+            if left < 6 {
+                break;
+            }
+            let start = Instant::now();
+            let mut short = false;
+            let guesses = (pause == 0)
+                .then(|| {
+                    rows.iter()
+                        .map(|row| {
+                            draft(row).or_else(|| {
+                                if !enabled || saved[0].len() - left < next_short {
+                                    return None;
+                                }
+                                short = true;
+                                short_suffix(row)
+                            })
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .flatten();
+            search += start.elapsed();
+            stats[0] += 1;
+            stats[1] += lanes;
+            if let Some(guesses) = guesses {
+                stats[1] += 5 * lanes;
+                stats[2] += usize::from(short);
+                let mut advance = 6;
+                for (i, g) in guesses.into_iter().enumerate() {
+                    let n = rows[i].len() - prompts[i].len();
+                    rows[i].extend(g);
+                    let (kept, hits) = commit_slice(&mut rows[i], &saved[i][n..n + 6], 6);
+                    stats[3] += hits;
+                    advance = advance.min(kept);
+                }
+                if advance < 6 {
+                    let (delay, hold) = suffix_pause(short, advance);
+                    pause = delay;
+                    if hold > 0 {
+                        next_short = saved[0].len() - left + advance + hold;
+                    }
+                }
+            } else {
+                pause = usize::saturating_sub(pause, 1);
+                for (i, row) in rows.iter_mut().enumerate() {
+                    row.push(saved[i][row.len() - prompts[i].len()]);
+                }
+            }
+        }
+        // Count the common tail in parallel and drain uneven remainders serially.
+        let left = (0..lanes)
+            .map(|i| saved[i].len() + prompts[i].len() - rows[i].len())
+            .min()
+            .unwrap();
+        stats[0] += left;
+        for (i, row) in rows.iter_mut().enumerate() {
+            let tail = &saved[i][row.len() - prompts[i].len()..];
+            stats[0] += tail.len() - left;
+            stats[1] += tail.len();
+            row.extend_from_slice(tail);
+            assert_eq!(&row[prompts[i].len()..], saved[i]);
+        }
+        (stats, search)
+    };
+    let base = replay(false);
+    let test = replay(true);
+    println!("suffix {name} {base:?} -> {test:?}");
+    (base.0, test.0)
+}
+
 fn draft_match(ids: &[u64]) -> Option<(usize, usize)> {
     let size = ids.len();
     let mut best = 5;
@@ -4470,6 +4677,8 @@ impl Model {
         });
         let mut scanned = [0; N];
         let mut discovered = 0;
+        let mut next_short = 0;
+        let mut suffix_batches = 0;
         let mut first_batches = 0;
         let mut wrapper_batches = 0;
         let mut examples: [_; N] =
@@ -4642,6 +4851,7 @@ impl Model {
             // committed tokens. Keep using full batches until one row ends.
             let mut clock = (guard && pos >= prompt).then(Instant::now);
             let mut proposal_time = None;
+            let mut suffix_batch = false;
             let mut learned_batch = false;
             let mut margins = [0.; 5];
             let mut budget = 6;
@@ -4736,16 +4946,29 @@ impl Model {
                             .iter()
                             .enumerate()
                             .map(|(i, row)| {
-                                candidate(row, i).or_else(|| {
-                                    if !can_start || examples[i].is_some() || plans[i].is_some() {
-                                        return None;
-                                    }
-                                    let guess = initial_copy(row, ids[i].len())?;
-                                    first_batch = true;
-                                    Some(guess)
-                                })
+                                candidate(row, i)
+                                    .or_else(|| {
+                                        if !can_start || examples[i].is_some() || plans[i].is_some()
+                                        {
+                                            return None;
+                                        }
+                                        let guess = initial_copy(row, ids[i].len())?;
+                                        first_batch = true;
+                                        Some(guess)
+                                    })
+                                    .or_else(|| {
+                                        if !execution.short_suffix || pos < cooldown.max(next_short)
+                                        {
+                                            return None;
+                                        }
+                                        let guess = short_suffix(row)?;
+                                        suffix_batch = true;
+                                        Some(guess)
+                                    })
                             })
                             .collect::<Option<Vec<_>>>();
+                        suffix_batch &= predictions.is_some();
+                        suffix_batches += usize::from(suffix_batch);
                         first_batch &= predictions.is_some();
                         first_batches += usize::from(first_batch);
                     }
@@ -4843,7 +5066,7 @@ impl Model {
                             && !execution.records
                             && !execution.columns
                             && !execution.template;
-                        let long = if first_batch {
+                        let long = if first_batch || suffix_batch {
                             None
                         } else if repeated.is_some() {
                             repeated
@@ -4872,7 +5095,8 @@ impl Model {
                         } else {
                             None
                         };
-                        let extended = if execution.six12
+                        let extended = if !suffix_batch
+                            && execution.six12
                             && N == 6
                             && remaining >= 12
                             && pos >= cooldown
@@ -5444,6 +5668,10 @@ impl Model {
                 }
                 let advance = *keep.iter().min().unwrap();
                 pos = pos - width + advance;
+                let (delay, hold) = suffix_pause(suffix_batch, advance);
+                if hold > 0 {
+                    next_short = pos + hold;
+                }
                 if resync {
                     cooldown = 0;
                     recovery.fill(CopyRecovery::Ready);
@@ -5458,9 +5686,9 @@ impl Model {
                             recovery[i] = CopyRecovery::Rejected(CopySource::rejected(&seq[i]));
                         }
                         if reuse && (execution.example || execution.fields || resync) {
-                            cooldown = pos + 9;
+                            cooldown = pos + delay;
                         } else {
-                            resume = pos + 9;
+                            resume = pos + delay;
                         }
                     }
                     if reuse {
@@ -5540,6 +5768,9 @@ impl Model {
         }
         if execution.online_example {
             println!("online_example_plans={discovered}");
+            if execution.short_suffix {
+                println!("short_suffix_batches={suffix_batches}");
+            }
             if execution.first_copy {
                 println!("first_copy_batches={first_batches}");
             }
