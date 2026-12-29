@@ -1547,6 +1547,113 @@ pub struct Layer {
     pub(super) shared: super::shared::Shared,
     experts: Vec<[Matrix; 3]>,
 }
+// Stable scatter preserves the slot tie-break of sorting (expert, slot).
+// Produce the inverse permutation in the same pass as the sorted jobs.
+#[cfg(feature = "runtime")]
+fn bucket_jobs(top: &[[(usize, f32); 8]], jobs: &mut [(usize, usize)], index: &mut [usize]) {
+    let mut cursor = [0usize; 256];
+    for &(expert, _) in top.as_flattened() {
+        cursor[expert] += 1;
+    }
+    let mut start = 0;
+    for pos in &mut cursor {
+        let count = *pos;
+        *pos = start;
+        start += count;
+    }
+    for (slot, &(expert, _)) in top.as_flattened().iter().enumerate() {
+        let pos = &mut cursor[expert];
+        jobs[*pos] = (expert, slot);
+        index[slot] = *pos;
+        *pos += 1;
+    }
+}
+
+#[cfg(feature = "runtime")]
+fn sort_jobs(top: &[[(usize, f32); 8]], jobs: &mut [(usize, usize)], index: &mut [usize]) {
+    for (i, job) in jobs.iter_mut().enumerate() {
+        *job = (top[i / 8][i % 8].0, i);
+    }
+    jobs.sort_unstable();
+    for (j, &(_, slot)) in jobs.iter().enumerate() {
+        index[slot] = j;
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn bucket_dispatch_preserves_experts_and_slots() {
+    let data = include_bytes!("../../../profiles/m1-qwen4/six.routes");
+    for n in [1, 2, 3, 4, 5, 6, 12, 30, 60, 119, 120, 239, 240, 476, 480] {
+        for ids in [data.as_slice(), &[255], &[0, 255, 0, 1]] {
+            let top: Vec<_> = (0..n)
+                .map(|r| std::array::from_fn(|i| (ids[(8 * r + i) % ids.len()] as usize, 1.)))
+                .collect();
+            let mut jobs = vec![(usize::MAX, usize::MAX); 8 * n];
+            let mut index = vec![usize::MAX; 8 * n];
+            bucket_jobs(&top, &mut jobs, &mut index);
+            assert!(jobs.windows(2).all(|w| w[0] < w[1]));
+            for (slot, &(id, _)) in top.as_flattened().iter().enumerate() {
+                assert_eq!(jobs[index[slot]], (id, slot));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "CPU timings for scheduling recorded expert routes"]
+fn profile_job_order() {
+    use std::hint::black_box;
+    for n in [1, 2, 3, 4, 5, 6, 12, 30, 60, 120, 240, 480] {
+        let (data, stride): (&[u8], usize) = if n <= 6 {
+            (include_bytes!("../../../profiles/m1-qwen4/six.routes"), 6)
+        } else {
+            (
+                include_bytes!("../../../profiles/m1-qwen4/ledger.routes"),
+                512,
+            )
+        };
+        let top: Vec<_> = data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|row| row.map(|id| (id as usize, 1.)))
+            .collect();
+        let mut jobs = [vec![(0, 0); n * 8], vec![(0, 0); n * 8]];
+        let mut index = [vec![0; n * 8], vec![0; n * 8]];
+        let mut samples = [vec![], vec![]];
+        let repeats = 1 + 768 / n;
+        for round in 0..69 {
+            for i in 0..2 {
+                let m = (i + round) % 2;
+                let now = std::time::Instant::now();
+                for j in 0..repeats {
+                    let record = (round * 7919 + j) % (top.len() / stride);
+                    let start = record * stride + (round + j) % (stride - n + 1);
+                    let rows = black_box(&top[start..start + n]);
+                    if m == 0 {
+                        sort_jobs(rows, &mut jobs[m], &mut index[m]);
+                    } else {
+                        bucket_jobs(rows, &mut jobs[m], &mut index[m]);
+                    }
+                    black_box((&jobs[m], &index[m]));
+                }
+                if round >= 6 {
+                    samples[m].push(now.elapsed().as_nanos() / repeats as u128);
+                }
+            }
+            assert_eq!(jobs[0], jobs[1]);
+            assert_eq!(index[0], index[1]);
+        }
+        let [sort, bucket] = samples.map(|mut s| {
+            s.sort_unstable();
+            s[s.len() / 2]
+        });
+        eprintln!("job_order n={n} sort_ns={sort} bucket_ns={bucket}");
+    }
+}
+
 impl Layer {
     #[cfg(feature = "runtime")]
     pub fn compact_router(&mut self, enable: bool) -> bool {
@@ -1708,10 +1815,12 @@ impl Layer {
         assert_eq!(inputs.len(), top.len());
         let mut slots = [(0, 0); J];
         let jobs = &mut slots[..count];
-        for (i, job) in jobs.iter_mut().enumerate() {
-            *job = (top[i / 8][i % 8].0, i);
+        let mut index = [0; J];
+        if count >= 48 {
+            bucket_jobs(top, jobs, &mut index[..count]);
+        } else {
+            sort_jobs(top, jobs, &mut index[..count]);
         }
-        jobs.sort_unstable();
         #[cfg(unix)]
         if self.prefetch {
             self.prefetch_experts(
@@ -1720,11 +1829,6 @@ impl Layer {
                     .filter(|(i, j)| *i == 0 || jobs[i - 1].0 != j.0)
                     .map(|(_, j)| j.0),
             );
-        }
-        // Undo the job permutation before accumulating in router order.
-        let mut index = [0; J];
-        for (j, &(_, slot)) in jobs.iter().enumerate() {
-            index[slot] = j;
         }
         // Every down projection overwrites its complete row. Take ownership
         // before entering Rayon so a nested job on this worker cannot alias it.
