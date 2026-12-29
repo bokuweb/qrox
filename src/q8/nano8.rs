@@ -949,3 +949,83 @@ fn profile_streaming() {
     run::<7>(&w, x[..7].try_into().unwrap(), 7);
     run::<8>(&w, &x, 8);
 }
+
+#[test]
+#[ignore = "synthetic 1/32 share of Nano single-token Q8 projections"]
+fn profile_worker() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    // (input blocks, rows per worker, tensor count). Exclude embedding
+    // lookups and small matrices outside the ggml Nano dispatcher.
+    let shapes = [
+        (96, 48, 32),
+        (96, 288, 32),
+        (48, 96, 32),
+        (96, 96, 32),
+        (96, 144, 32),
+        (384, 96, 4),
+        (96, 384, 4),
+        (128, 96, 36),
+        (96, 128, 36),
+        (96, 24, 28),
+        (24, 96, 28),
+        (96, 8192, 1),
+    ];
+    let block = |i: usize| Block {
+        scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
+    };
+    let weights: Vec<_> = (0..shapes.iter().map(|(k, n, c)| k * n * c).sum())
+        .map(block)
+        .collect();
+    let input: [Block; 384] = core::array::from_fn(|i| block(i * 137));
+    let rows: usize = shapes.iter().map(|(_, n, c)| n * c).sum();
+    let mut outputs = core::array::from_fn::<_, 3, _>(|_| vec![f32::NAN; rows]);
+    let mut times: [Vec<f64>; 3] = core::array::from_fn(|_| Vec::new());
+    for round in 0..15 {
+        for step in 0..3 {
+            let j = (round + step) % 3;
+            let start = Instant::now();
+            let (mut wi, mut yi) = (0, 0);
+            for (k, n, count) in shapes {
+                for _ in 0..count {
+                    let w = &weights[wi..wi + k * n];
+                    let y = &mut outputs[j][yi..yi + n];
+                    let x = &input[..k];
+                    match j {
+                        0 => {
+                            assert!(matvec(w, x, y));
+                        }
+                        1 if k == 96 => one(w, x.try_into().unwrap(), y),
+                        1 => {
+                            assert!(matvec(w, x, y));
+                        }
+                        _ => unsafe {
+                            qrox_nano_wide(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), n, 1, n * 32, k)
+                        },
+                    }
+                    wi += k * n;
+                    yi += n;
+                }
+            }
+            black_box(&outputs[j]);
+            if round >= 3 {
+                times[j].push(start.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        for out in &outputs[1..] {
+            assert!(out
+                .iter()
+                .zip(&outputs[0])
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+    }
+    let ms = times.map(|mut v| {
+        v.sort_by(f64::total_cmp);
+        (v[5] + v[6]) / 2.
+    });
+    println!(
+        "worker {} bytes {rows} rows ms matvec/k3072/all {ms:.3?}",
+        weights.len() * 34
+    );
+}
