@@ -7,6 +7,14 @@ use core::arch::x86_64::*;
 // all rows. Avoid the scratch copy on short worker slices.
 #[inline(never)]
 pub(super) fn one(w: &[Block], x: &[Block; 96], out: &mut [f32]) {
+    if cpu() == Cpu::Amd1a && (24..=288).contains(&out.len()) && out.len() % 8 == 0 {
+        single_zmm::<4>(w, x, out);
+    } else {
+        single_ymm(w, x, out);
+    }
+}
+
+fn single_ymm(w: &[Block], x: &[Block; 96], out: &mut [f32]) {
     // Large single-column head slices regressed on EPYC 9V45. Only
     // specialize the measured range of dense worker sizes.
     if !(24..=288).contains(&out.len()) {
@@ -55,6 +63,14 @@ fn single_dispatch_boundaries() {
         }
         let mut expected = [0.; 289];
         assert!(matvec(&w[..n * 96], &x, &mut expected[..n]));
+        if n % 8 == 0 {
+            let mut paired = [f32::NAN; 289];
+            single_zmm::<4>(&w[..n * 96], &x, &mut paired[..n]);
+            assert!(paired[..n]
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
         assert!(out[0].is_nan() && out[n + 1..].iter().all(|v| v.is_nan()));
         assert!(out[1..=n]
             .iter()
@@ -349,7 +365,6 @@ fn dispatch_boundaries() {
 
 // Two independent output rows per ZMM. Keep the original GGUF layout
 // and reduce each half in the same order as the YMM single-column path.
-#[cfg(test)]
 #[inline(never)]
 fn single_zmm<const P: usize>(w: &[Block], x: &[Block; 96], y: &mut [f32]) {
     assert_eq!(w.len(), y.len() * 96);
@@ -423,7 +438,7 @@ fn profile_single() {
                         3 => single_rows::<8>(&w, &x.each_ref().map(Single::pack), y),
                         _ => {
                             match j {
-                                4 => one(&w, &x, y),
+                                4 => single_ymm(&w, &x, y),
                                 5 => single_zmm::<2>(&w, &x, y),
                                 _ => single_zmm::<4>(&w, &x, y),
                             }
@@ -443,11 +458,11 @@ fn profile_single() {
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
         }
-        let [old, wide, p4, p8, selected, z4, z8] = times.map(|mut v| {
+        let [old, wide, p4, p8, ymm, z4, z8] = times.map(|mut v| {
             v.sort_by(f64::total_cmp);
             (v[9] + v[10]) / 2.
         });
-        println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1} selected={selected:.1} z4={z4:.1} z8={z8:.1}");
+        println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1} ymm={ymm:.1} z4={z4:.1} z8={z8:.1}");
     }
 }
 
