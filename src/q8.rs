@@ -1257,7 +1257,13 @@ impl<const B: usize> Panel16<B> {
                 for tile in 0..48 / (PAIRS * C) {
                     let base = tile / (6 / C) * PAIRS;
                     let col0 = tile % (6 / C) * C;
-                    let mut acc = partial[tile];
+                    // Full-width panels have no intermediate K boundary.
+                    // Avoid zeroing and reloading all 48 vectors on the stack.
+                    let mut acc = if K == B {
+                        [[_mm512_setzero_ps(); PAIRS]; C]
+                    } else {
+                        partial[tile]
+                    };
                     for k in start..start + K {
                         let s = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[k].as_ptr().cast()));
                         let mut scales = [_mm512_setzero_ps(); PAIRS];

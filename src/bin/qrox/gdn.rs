@@ -3292,7 +3292,7 @@ fn gdn_release_preserves_both_widths() {
     target_feature = "fma"
 ))]
 #[test]
-#[ignore = "Six independent GDN caches with VNNI projection panels"]
+#[ignore = "Independent and temporal GDN with VNNI projection panels"]
 fn profile_six_panels() {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
@@ -3308,66 +3308,75 @@ fn profile_six_panels() {
             .sum()
     });
     let pack_us = start.elapsed().as_micros();
-    let mut caches: Vec<Vec<[Cache; 6]>> = (0..8)
-        .map(|_| (0..3).map(|_| Default::default()).collect())
-        .collect();
-    let mut outputs = vec![vec![[[0.; 2048]; 6]; 3]; 8];
-    let mut times: [_; 8] = std::array::from_fn(|_| Vec::new());
-    for t in 0..40 {
-        let x = std::array::from_fn(|i| sample(t * 6 + i));
-        for j in 0..8 {
-            let mode = (j + t) % 8;
-            pool.broadcast(|_| {
-                crate::parallel::GDN_ALIGN6.set(mode >= 6);
-                crate::parallel::GDN_ZMM4.set(matches!(mode, 1..=3 | 6 | 7));
-                crate::parallel::BIAS6.set(if matches!(mode, 4 | 5) { mode + 6 } else { 0 });
-            });
-            for l in &mut layers {
-                assert_eq!(
-                    l.configure_projections(
-                        false,
-                        matches!(mode, 3 | 7),
-                        matches!(mode, 2 | 3 | 6 | 7)
-                    ),
-                    0
-                );
-            }
-            let elapsed = pool.install(|| {
-                let start = Instant::now();
-                for (i, l) in layers.iter().enumerate() {
-                    outputs[mode][i] = l.step6(&mut caches[mode][i], &x);
+    for temporal in [false, true] {
+        let mut caches: Vec<Vec<[Cache; 6]>> = (0..8)
+            .map(|_| (0..3).map(|_| Default::default()).collect())
+            .collect();
+        let mut outputs = vec![vec![[[0.; 2048]; 6]; 3]; 8];
+        let mut times: [_; 8] = std::array::from_fn(|_| Vec::new());
+        for t in 0..40 {
+            let x = std::array::from_fn(|i| sample(t * 6 + i));
+            for j in 0..8 {
+                let mode = (j + t) % 8;
+                pool.broadcast(|_| {
+                    crate::parallel::GDN_ALIGN6.set(mode >= 6);
+                    crate::parallel::GDN_ZMM4.set(matches!(mode, 1..=3 | 6 | 7));
+                    crate::parallel::BIAS6.set(if matches!(mode, 4 | 5) { mode + 6 } else { 0 });
+                });
+                for l in &mut layers {
+                    assert_eq!(
+                        l.configure_projections(
+                            false,
+                            matches!(mode, 3 | 7),
+                            matches!(mode, 2 | 3 | 6 | 7)
+                        ),
+                        0
+                    );
                 }
-                start.elapsed().as_micros()
-            });
-            if t >= 16 {
-                times[mode].push(elapsed);
+                let elapsed = pool.install(|| {
+                    let start = Instant::now();
+                    for (i, l) in layers.iter().enumerate() {
+                        outputs[mode][i] = if temporal {
+                            let c = &mut caches[mode][i][0];
+                            c.temporal = true;
+                            c.stripe = true;
+                            l.batch6(std::slice::from_mut(c), &x)
+                        } else {
+                            l.step6(&mut caches[mode][i], &x)
+                        };
+                    }
+                    start.elapsed().as_micros()
+                });
+                if t >= 16 {
+                    times[mode].push(elapsed);
+                }
+            }
+            for out in &outputs[1..] {
+                assert!(outputs[0]
+                    .iter()
+                    .flatten()
+                    .flatten()
+                    .zip(out.iter().flatten().flatten())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
         }
-        for out in &outputs[1..] {
-            assert!(outputs[0]
-                .iter()
-                .flatten()
-                .flatten()
-                .zip(out.iter().flatten().flatten())
-                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        for group in &caches[1..] {
+            for (a, b) in caches[0].iter().flatten().zip(group.iter().flatten()) {
+                assert_eq!(a.history.past, b.history.past);
+                assert!(a
+                    .state
+                    .0
+                    .iter()
+                    .zip(&b.state.0)
+                    .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+            }
         }
+        let med = times.map(|mut v| {
+            v.sort_unstable();
+            (v[11] + v[12]) / 2
+        });
+        println!("gdn_six temporal={temporal} layers=3 bytes={bytes} pack_us={pack_us} default_zmm4_input_both_stream4_stream6_alignedinput_alignedboth_us={med:?}");
     }
-    for group in &caches[1..] {
-        for (a, b) in caches[0].iter().flatten().zip(group.iter().flatten()) {
-            assert_eq!(a.history.past, b.history.past);
-            assert!(a
-                .state
-                .0
-                .iter()
-                .zip(&b.state.0)
-                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
-        }
-    }
-    let med = times.map(|mut v| {
-        v.sort_unstable();
-        (v[11] + v[12]) / 2
-    });
-    println!("gdn_six_independent layers=3 bytes={bytes} pack_us={pack_us} default_zmm4_input_both_stream4_stream6_alignedinput_alignedboth_us={med:?}");
 }
 
 #[cfg(all(test, feature = "runtime"))]
