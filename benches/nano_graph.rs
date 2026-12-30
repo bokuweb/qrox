@@ -57,6 +57,7 @@ fn main() {
     }
     assert!(std::env::var_os("QROX_RUST_Q8").is_none());
     std::env::set_var("QROX_NANO_HEAD16", "1");
+    std::env::set_var("QROX_NANO_BODY16", "1");
     unsafe {
         ggml_cpu_init();
         expert_graph(threads);
@@ -100,39 +101,51 @@ fn main() {
                 }
                 weights.push(w);
             }
-            let mut buf = std::ptr::null_mut();
+            let mut packed = Vec::new();
             let mut meta = std::ptr::null_mut();
-            let packed = if n == 262144 && qrox_head16_available() {
+            if k == 3072 && qrox_head16_available() {
+                let name = match n {
+                    768 => c"blk.4.ffn_latent_down.weight",
+                    1536 => c"blk.0.attn_gate.weight",
+                    3072 => c"blk.0.attn_q.weight",
+                    4096 => c"blk.4.ffn_up_shexp.weight",
+                    4608 => c"blk.0.attn_v.weight",
+                    9216 => c"blk.0.attn_k.weight",
+                    12288 => c"blk.0.ffn_up.weight",
+                    262144 => c"output.weight",
+                    _ => unreachable!(),
+                };
                 meta = ggml_init(Init {
                     size: 1 << 20,
                     buffer: std::ptr::null_mut(),
                     no_alloc: true,
                 });
-                let t = ggml_new_tensor_2d(meta, 8, k as i64, n as i64);
-                ggml_set_name(t, c"output.weight".as_ptr());
                 let start = Instant::now();
-                buf = ggml_backend_buft_alloc_buffer(qrox_test_repack_type(), bytes);
-                assert!(!buf.is_null());
-                assert_eq!(
-                    ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf)),
-                    0
-                );
-                ggml_backend_tensor_set(t, ggml_get_data(weights[0]), 0, bytes);
+                for &w in &weights {
+                    let t = ggml_new_tensor_2d(meta, 8, k as i64, n as i64);
+                    ggml_set_name(t, name.as_ptr());
+                    let buf = ggml_backend_buft_alloc_buffer(qrox_test_repack_type(), bytes);
+                    assert!(!buf.is_null());
+                    assert_eq!(
+                        ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf)),
+                        0
+                    );
+                    ggml_backend_tensor_set(t, ggml_get_data(w), 0, bytes);
+                    packed.push((buf, t));
+                }
                 println!(
-                    "graph head16 load_ms={:.3}",
+                    "graph panel16 n={n} copies={copies} load_ms={:.3}",
                     start.elapsed().as_secs_f64() * 1e3
                 );
-                Some(t)
-            } else {
-                None
-            };
-            let widths: &[usize] = if packed.is_some() {
+            }
+            let widths: &[usize] = if !packed.is_empty() && n == 262144 {
                 &[1, 2, 3, 4, 8]
             } else {
                 &[1, 8]
             };
             for &cols in widths {
-                let mut pg = None;
+                let pg = (!packed.is_empty()).then(|| ggml_new_graph(c));
+                let mut packed_outputs = Vec::new();
 
                 let g = ggml_new_graph(c);
                 let mut outputs = Vec::new();
@@ -144,11 +157,11 @@ fn main() {
                             .add(i)
                             .write((((i * 37 + j * 59) % 997) as f32 - 498.) / 500.);
                     }
-                    if let Some(t) = packed {
-                        let graph = ggml_new_graph(c);
+                    if let Some(graph) = pg {
+                        let t = packed[j].1;
                         let y = ggml_mul_mat(c, t, input);
                         ggml_build_forward_expand(graph, y);
-                        pg = Some((graph, ggml_get_data(y).cast::<f32>()));
+                        packed_outputs.push(ggml_get_data(y).cast::<f32>());
                     }
                     let out = ggml_mul_mat(c, w, input);
                     ggml_build_forward_expand(g, out);
@@ -162,7 +175,7 @@ fn main() {
                 for r in 0..11 {
                     for j in 0..modes {
                         let m = (r + j) % modes;
-                        let graph = if m == 2 { pg.unwrap().0 } else { g };
+                        let graph = if m == 2 { pg.unwrap() } else { g };
                         for key in ["QROX_NANO_HEAD", "QROX_NANO_DENSE"] {
                             std::env::set_var(key, if m == 0 { "0" } else { "1" });
                         }
@@ -175,14 +188,18 @@ fn main() {
                         }
                         if r == 0 {
                             for (i, &ptr) in outputs.iter().enumerate() {
-                                let ptr = if m == 2 { pg.unwrap().1 } else { ptr };
+                                let ptr = if m == 2 { packed_outputs[i] } else { ptr };
                                 let y = std::slice::from_raw_parts(ptr, n * cols);
                                 if pg.is_some() && m == 1 {
                                     bits.extend(y.iter().map(|v| v.to_bits()));
                                 }
                                 if m == 2 {
                                     assert!(
-                                        y.iter().map(|v| v.to_bits()).eq(bits.iter().copied()),
+                                        y.iter()
+                                            .map(|v| v.to_bits())
+                                            .eq(bits[i * n * cols..(i + 1) * n * cols]
+                                                .iter()
+                                                .copied()),
                                         "head16 bits cols={cols}"
                                     );
                                 }
@@ -209,7 +226,7 @@ fn main() {
                     t[4]
                 });
                 if pg.is_some() {
-                    println!("graph head16 cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} packed_ms={panel:.4} gain={:.3}",base/panel);
+                    println!("graph panel16 n={n} cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} packed_ms={panel:.4} gain={:.3}",base/panel);
                 }
                 if cols != 1 && cols != 8 {
                     continue;
@@ -226,8 +243,10 @@ fn main() {
                 }
                 println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} gain={:.3} abs={diff:.6}",base/rust);
             }
-            if packed.is_some() {
-                ggml_backend_buffer_free(buf);
+            if !packed.is_empty() {
+                for (buf, _) in packed {
+                    ggml_backend_buffer_free(buf);
+                }
                 ggml_free(meta);
             }
             ggml_free(scratch);

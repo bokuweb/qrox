@@ -67,6 +67,7 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
     );
     if !pack16
         && !enabled("QROX_NANO_HEAD16")
+        && !enabled("QROX_NANO_BODY16")
         && (mmap
             || enabled("QROX_NANO_DENSE")
             || enabled("QROX_NANO_HEAD")
