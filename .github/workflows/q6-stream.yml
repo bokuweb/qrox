@@ -1,0 +1,18 @@
+name: Qwen Q6_K streaming projections
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          lscpu | grep '^Model name'
+          if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o q6-tests
+          ./q6-tests q6:: --test-threads=1
+          ./q6-tests --exact q6::profile_q6_stream --ignored --nocapture --test-threads=1

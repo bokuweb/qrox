@@ -422,15 +422,15 @@ pub fn matvec_blocks4_layout<const K: usize, const ALIGNED: bool>(
     x: &[Input; K],
     y: &mut [f32],
 ) -> bool {
-    matvec_blocks4_impl::<K, ALIGNED, false>(w, x, y)
+    matvec_blocks4_impl::<K, ALIGNED, false, 0>(w, x, y)
 }
 
 /// Keep the four folded integer dots together through both scale products.
 pub fn matvec_blocks4_scales<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
-    matvec_blocks4_impl::<K, false, true>(w, x, y)
+    matvec_blocks4_impl::<K, false, true, 0>(w, x, y)
 }
 
-fn matvec_blocks4_impl<const K: usize, const ALIGNED: bool, const GROUP: bool>(
+fn matvec_blocks4_impl<const K: usize, const ALIGNED: bool, const GROUP: bool, const PF: usize>(
     w: &[u8],
     x: &[Input; K],
     y: &mut [f32],
@@ -454,10 +454,23 @@ fn matvec_blocks4_impl<const K: usize, const ALIGNED: bool, const GROUP: bool>(
         let n = y.len() / count * count;
         let (rows, tail) = y.split_at_mut(n);
         let (body, rest) = w.split_at(n * K * 210);
-        for (tile, dst) in body
-            .chunks_exact(count * K * 210)
+        let bytes = count * K * 210;
+        for (index, (tile, dst)) in body
+            .chunks_exact(bytes)
             .zip(rows.chunks_exact_mut(count))
+            .enumerate()
         {
+            if PF != 0 {
+                use core::arch::x86_64::*;
+                let next = (index + PF) * bytes;
+                if let Some(ahead) = body.get(next..next + bytes) {
+                    for line in ahead.chunks(64) {
+                        unsafe {
+                            _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast());
+                        }
+                    }
+                }
+            }
             let mut acc = [0f32; 2];
             for (g, group) in tile.as_chunks::<840>().0.iter().enumerate() {
                 let blocks = group.as_chunks::<210>().0;
@@ -1244,4 +1257,73 @@ fn profile_q6_aligned() {
     }
     run::<8>();
     run::<2>();
+}
+
+#[test]
+#[ignore = "Qwen Q6_K panel lookahead, one activation"]
+fn profile_q6_stream() {
+    extern crate std;
+    use std::{hint::black_box, time::Instant, vec};
+    fn run<const K: usize>() {
+        let rows = 4096 / K;
+        let size = rows * K * 210;
+        let mut data = vec![0u8; size * 128];
+        let mut state = 17u32;
+        data.fill_with(|| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        });
+        for block in data.chunks_exact_mut(210) {
+            block[209] = 0x28;
+        }
+        let x: [Input; K] = core::array::from_fn(|i| {
+            Input::new(0.004, core::array::from_fn(|j| (j * 83 + i * 7) as i8))
+        });
+        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 4] = [
+            matvec_blocks4_impl::<K, false, false, 0>,
+            matvec_blocks4_impl::<K, false, false, 1>,
+            matvec_blocks4_impl::<K, false, false, 2>,
+            matvec_blocks4_impl::<K, false, false, 4>,
+        ];
+        let mut y = vec![0.; rows];
+        let mut reference = y.clone();
+        for w in data.chunks_exact(size) {
+            assert!(matvec::<false>(w, &x, &mut reference));
+            for f in modes {
+                assert!(f(w, &x, &mut y));
+                assert!(y
+                    .iter()
+                    .zip(&reference)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        for count in [1, 128] {
+            let mut times = [[0u128; 15]; 4];
+            for r in 0..18 {
+                for j in 0..4 {
+                    let m = (r + j) % 4;
+                    let start = Instant::now();
+                    for i in 0..128 {
+                        let offset = (i % count) * size;
+                        assert!(modes[m](
+                            black_box(&data[offset..offset + size]),
+                            black_box(&x),
+                            &mut y
+                        ));
+                        black_box(&y);
+                    }
+                    if r >= 3 {
+                        times[m][r - 3] = start.elapsed().as_nanos() / 128;
+                    }
+                }
+            }
+            let med = times.map(|mut a| {
+                a.sort_unstable();
+                a[7]
+            });
+            std::println!("q6_stream K={K} count={count} lookahead=0,1,2,4 ns={med:?}");
+        }
+    }
+    run::<2>();
+    run::<8>();
 }
