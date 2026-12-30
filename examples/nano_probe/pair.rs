@@ -1181,7 +1181,6 @@ fn nano_group_replay() -> Result<()> {
             .env("QROX_LLAMA_SERVER", "build/qrox/bin/llama-server")
             .env("QROX_PORT", port.to_string())
             .env("QROX_THREADS", "2")
-            .env("LLAMA_ARG_KV_UNIFIED", "1")
             .env("QROX_NANO_MMAP", "1")
             .env("QROX_NANO_COPY", "7")
             .env("QROX_NANO_REPLAY", "1")
@@ -1197,6 +1196,13 @@ fn nano_group_replay() -> Result<()> {
             .env_remove("QROX_ADAPT_COPY")
             .env_remove("QROX_NANO_MTP")
             .stdout(Stdio::null());
+        // The launcher should choose unified KV when grouping is requested.
+        // Keep the same layout explicitly for the no-group control.
+        if group == "1" {
+            cmd.env_remove("LLAMA_ARG_KV_UNIFIED");
+        } else {
+            cmd.env("LLAMA_ARG_KV_UNIFIED", "1");
+        }
         let mut server = Server(cmd.spawn()?);
         let stderr = server.0.stderr.take().unwrap();
         let trace = std::thread::spawn(move || {

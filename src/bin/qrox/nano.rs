@@ -48,6 +48,24 @@ fn configure_parallel(cmd: &mut Command, args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+// An explicit -np disables llama-server's automatic unified KV selection.
+// Use the same layout for both children in paired runs, including the stock
+// binary, unless the caller has explicitly chosen the KV layout.
+fn configure_kv(cmd: &mut Command, slots: usize, requested: bool, explicit: bool, args: &[String]) {
+    if slots > 1
+        && requested
+        && !explicit
+        && !args.iter().any(|arg| {
+            matches!(
+                arg.split('=').next(),
+                Some("-kvu" | "--kv-unified" | "-no-kvu" | "--no-kv-unified")
+            )
+        })
+    {
+        cmd.env("LLAMA_ARG_KV_UNIFIED", "1");
+    }
+}
+
 fn supported() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -139,6 +157,15 @@ pub fn serve(file: &str, slots: Option<String>, extra: Option<Vec<String>>) -> i
             "Nano 95B parallel preset requires x86 AVX-512 VNNI/VBMI",
         ));
     }
+    configure_kv(
+        &mut cmd,
+        n,
+        ["QROX_NANO_PREFIX", "QROX_NANO_GROUP", "QROX_NANO_WHOLE"]
+            .iter()
+            .any(|&k| enabled(k)),
+        std::env::var_os("LLAMA_ARG_KV_UNIFIED").is_some(),
+        extra.as_deref().unwrap_or_default(),
+    );
     let mmap = parallel || enabled("QROX_NANO_MMAP");
     if mmap {
         cmd.args(["--load-mode", "mmap", "--no-warmup", "--cache-ram", "0"]);
@@ -238,5 +265,28 @@ fn parallel_server_options() {
     assert!(cmd.get_args().eq(["-fa", "on"]));
     for arg in ["--no-repack", "--model=other", "-np"] {
         assert!(configure_parallel(&mut cmd, &[arg.into()]).is_err());
+    }
+}
+
+#[test]
+fn explicit_slots_enable_requested_sharing_without_overriding_kv_options() {
+    for (n, requested, explicit, flag, auto) in [
+        (1, true, false, "", false),
+        (8, false, false, "", false),
+        (8, true, true, "", false),
+        (8, true, false, "--no-kv-unified", false),
+        (8, true, false, "-no-kvu", false),
+        (8, true, false, "--kv-unified", false),
+        (8, true, false, "-kvu", false),
+        (2, true, false, "-fa", true),
+        (8, true, false, "", true),
+    ] {
+        let mut cmd = Command::new("llama-server");
+        configure_kv(&mut cmd, n, requested, explicit, &[flag.into()]);
+        let value = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "LLAMA_ARG_KV_UNIFIED")
+            .and_then(|(_, v)| v);
+        assert_eq!(value, auto.then_some(std::ffi::OsStr::new("1")));
     }
 }
