@@ -5,6 +5,8 @@ struct qrox_dot_input { int8_t values[32]; float scale; int32_t bias; };
 static_assert(sizeof(qrox_dot_input) == 40 && alignof(qrox_dot_input) == 4, "Rust DotInput ABI");
 extern "C" void qrox_dot16_prepare(const void *, qrox_dot_input *, size_t);
 extern "C" bool qrox_dot16_ready(const void *, const qrox_dot_input *, float *, size_t, size_t, size_t, size_t);
+extern "C" void qrox_dot16_prepare8(const void *, qrox_dot_input *, size_t);
+extern "C" bool qrox_dot16_ready8(const void *, const qrox_dot_input *, float *, size_t, size_t, size_t);
 extern "C" void qrox_dot16_bias(const void *, int32_t *, size_t);
 extern "C" bool qrox_dot16(const void *, const void *, const int32_t *, float *, size_t, size_t, size_t, size_t);
 extern "C" bool qrox_head16_pack_layout(const void *, void *, size_t, size_t, bool);
@@ -54,6 +56,10 @@ class qrox_head16 final : public tensor_traits_base {
     const bool ready = dot && [] {
         const char *v = std::getenv("QROX_NANO_DOT_READY");
         return !v || !std::strcmp(v, "1");
+    }();
+    const bool interleave = ready && [] {
+        const char *v = std::getenv("QROX_NANO_INPUT8");
+        return v && !std::strcmp(v, "1");
     }();
     const bool lanes = [] {
         const char *v = std::getenv("QROX_NANO_LANES16");
@@ -120,7 +126,8 @@ public:
                      + (c / x->ne[1] % x->ne[2]) * x->nb[2] + (c / x->ne[1] / x->ne[2]) * x->nb[3];
             const size_t offset = size_t(c) * blocks + begin;
             quant((const float *) src + 32 * begin, q + offset, 32 * (end - begin));
-            if (ready) qrox_dot16_prepare(q + offset, input + offset, end - begin);
+            if (interleave && n == 8) qrox_dot16_prepare8(q + offset, input + 8 * begin + c, end - begin);
+            else if (ready) qrox_dot16_prepare(q + offset, input + offset, end - begin);
             else if (dot) qrox_dot16_bias(q + offset, bias + offset, end - begin);
         }
         ggml_barrier(p->threadpool);
@@ -130,7 +137,11 @@ public:
             if (last > first) {
                 auto panel = (const char *) w->data + first * 16 * w->nb[1];
                 auto y = (float *) op->data + first * 16;
-                if (ready) {
+                if (interleave && n == 8) {
+                    static const int marker = fprintf(stderr, "qrox: Rust Nano dot16 input8 active\n");
+                    (void) marker;
+                    GGML_ASSERT(qrox_dot16_ready8(panel, input, y, (last - first) * 16, rows, blocks));
+                } else if (ready) {
                     static const int marker = fprintf(stderr, "qrox: Rust Nano dot16 prepared active\n");
                     (void) marker;
                     GGML_ASSERT(qrox_dot16_ready(panel, input, y, (last - first) * 16, rows, blocks, n));
