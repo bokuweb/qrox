@@ -9,13 +9,8 @@ pub(super) unsafe fn project<const K: usize>(
     scales: &[f32; K],
 ) -> [f32; 4] {
     unsafe {
-        project_many::<K, 1, 0, 0, false, 0, false>(
-            tile,
-            [x],
-            core::array::from_ref(scales),
-            &[],
-            &[],
-        )[0]
+        project_many::<K, 1, 0, 0, false, 0, 0>(tile, [x], core::array::from_ref(scales), &[], &[])
+            [0]
     }
 }
 
@@ -127,7 +122,7 @@ fn prepared_panel<
         };
         let ahead = weights.get(next * bytes..(next + 1) * bytes).unwrap_or(&[]);
         let v = unsafe {
-            project_many::<K, 1, MODE, PF, EXPANDED, LOOKUP, false>(
+            project_many::<K, 1, MODE, PF, EXPANDED, LOOKUP, 0>(
                 tile,
                 [&[]],
                 &[[0.; K]],
@@ -147,7 +142,7 @@ unsafe fn shared<
     const G: usize,
     const N: usize,
     const MODE: u8,
-    const STRIPE: bool,
+    const LAYOUT: u8,
 >(
     w: *const u8,
     inputs: *const *const Block,
@@ -169,7 +164,7 @@ unsafe fn shared<
                 let scales: [f32; 4] = core::array::from_fn(|i| block[i].factor());
                 // In the striped layout the inner column loop reads adjacent
                 // 256-byte groups instead of stepping by 8 KiB on down.
-                ptr.add(if STRIPE { g * N + c } else { c * G + g })
+                ptr.add(if LAYOUT == 1 { g * N + c } else { c * G + g })
                     .write(group::<MODE>(block, &scales, 0));
             }
         }
@@ -179,7 +174,7 @@ unsafe fn shared<
         let bytes = 4 * K * 17;
         for (r, tile) in weights.chunks_exact(bytes).enumerate() {
             let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
-            let v = project_many::<K, N, MODE, 2, false, 0, STRIPE>(
+            let v = project_many::<K, N, MODE, 2, false, 0, LAYOUT>(
                 tile,
                 [&[]; N],
                 &[[0.; K]; N],
@@ -201,10 +196,10 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
-    shared_dispatch::<true, false>(w, inputs, outputs, n, k, cols)
+    shared_dispatch::<true, 0>(w, inputs, outputs, n, k, cols)
 }
 
-unsafe fn shared_dispatch<const AUTO: bool, const STRIPE: bool>(
+unsafe fn shared_dispatch<const AUTO: bool, const LAYOUT: u8>(
     w: *const u8,
     inputs: *const *const Block,
     outputs: *const *mut f32,
@@ -225,11 +220,11 @@ unsafe fn shared_dispatch<const AUTO: bool, const STRIPE: bool>(
             // up jobs. Retain the original correction on family 19h.
             let zen5 = super::raw4_cpu(false);
             if AUTO && zen5 && !($k == 24 && n == 16 && matches!($n, 2 | 7)) {
-                shared::<$k, $g, $n, 8, STRIPE>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 8, LAYOUT>(w, inputs, outputs, n)
             } else if zen5 {
-                shared::<$k, $g, $n, 7, STRIPE>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 7, LAYOUT>(w, inputs, outputs, n)
             } else {
-                shared::<$k, $g, $n, 6, STRIPE>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 6, LAYOUT>(w, inputs, outputs, n)
             }
         }};
     }
@@ -362,7 +357,7 @@ unsafe fn project_many<
     const PF: u8,
     const EXPANDED: bool,
     const LOOKUP: u8,
-    const STRIPE: bool,
+    const LAYOUT: u8,
 >(
     tile: &[u8],
     xs: [&[Block]; N],
@@ -398,6 +393,7 @@ unsafe fn project_many<
             ((i / 16) * 17 + 64 * (row % 2)) as u8
         }));
         let mut sums = [_mm_setzero_ps(); N];
+        let mut wide = [_mm512_setzero_ps(); 4];
         for k in (0..K).step_by(4) {
             // PF=0 is the original policy. Other policies skip hints (1)
             // or request one (2) or two (3) whole panels ahead, within this job.
@@ -486,16 +482,15 @@ unsafe fn project_many<
             let scale = _mm512_castsi512_ps(_mm512_max_epi32(normal, small));
 
             // Share decoded weights and exponents across all routed columns.
-            for col in 0..N {
+            let terms_for = |col: usize| {
                 let x = xs[col];
-                let mut sum = sums[col];
                 let Group {
                     lo,
                     hi,
                     corr,
                     factors,
                 } = if MODE >= 5 {
-                    *prepared.get_unchecked(if STRIPE {
+                    *prepared.get_unchecked(if LAYOUT == 1 {
                         (k / 4) * N + col
                     } else {
                         col * (K / 4) + k / 4
@@ -538,13 +533,38 @@ unsafe fn project_many<
                     };
                     dots
                 };
-                let terms = _mm512_mul_ps(_mm512_mul_ps(scale, factors), _mm512_cvtepi32_ps(dots));
+                _mm512_mul_ps(_mm512_mul_ps(scale, factors), _mm512_cvtepi32_ps(dots))
+            };
+            // Each lane is a four-row vector. Transpose four columns of
+            // those vectors so one ZMM addition advances all four sums in
+            // the original block order. Keep incomplete groups narrow.
+            let grouped = if LAYOUT == 2 { N / 4 } else { 0 };
+            for g in 0..grouped {
+                let [a, b, c, d] = core::array::from_fn(|j| terms_for(4 * g + j));
+                let ab02 = _mm512_shuffle_f32x4::<0x88>(a, b);
+                let ab13 = _mm512_shuffle_f32x4::<0xdd>(a, b);
+                let cd02 = _mm512_shuffle_f32x4::<0x88>(c, d);
+                let cd13 = _mm512_shuffle_f32x4::<0xdd>(c, d);
+                let mut acc = wide[g];
+                acc = _mm512_add_ps(acc, _mm512_shuffle_f32x4::<0x88>(ab02, cd02));
+                acc = _mm512_add_ps(acc, _mm512_shuffle_f32x4::<0x88>(ab13, cd13));
+                acc = _mm512_add_ps(acc, _mm512_shuffle_f32x4::<0xdd>(ab02, cd02));
+                wide[g] = _mm512_add_ps(acc, _mm512_shuffle_f32x4::<0xdd>(ab13, cd13));
+            }
+            for col in 4 * grouped..N {
+                let terms = terms_for(col);
+                let mut sum = sums[col];
                 sum = _mm_add_ps(sum, _mm512_castps512_ps128(terms));
                 sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<1>(terms));
                 sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<2>(terms));
                 sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<3>(terms));
 
                 sums[col] = sum;
+            }
+        }
+        if LAYOUT == 2 {
+            for (dst, acc) in sums.chunks_exact_mut(4).zip(wide) {
+                _mm512_storeu_ps(dst.as_mut_ptr().cast(), acc);
             }
         }
         sums.map(|s| core::mem::transmute::<__m128, [f32; 4]>(s))
@@ -568,7 +588,7 @@ pub(super) unsafe fn batch<const N: usize, const K: usize>(
             core::array::from_fn(|c| core::array::from_fn(|k| xs[c].get_unchecked(k).factor()));
         for r in (0..n).step_by(4) {
             let tile = core::slice::from_raw_parts(w.add(r * K * 17), 4 * K * 17);
-            let ys = project_many::<K, N, 0, 0, false, 0, false>(tile, xs, &scales, &[], &[]);
+            let ys = project_many::<K, N, 0, 0, false, 0, 0>(tile, xs, &scales, &[], &[]);
             for (c, y) in ys.iter().enumerate() {
                 core::ptr::copy_nonoverlapping(y.as_ptr(), dst.add(c * 16 + r), 4);
             }
@@ -805,7 +825,7 @@ pub(super) fn panel<const K: usize, const MODE: u8>(
     {
         let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
         let v = unsafe {
-            project_many::<K, 1, MODE, 0, false, 0, false>(
+            project_many::<K, 1, MODE, 0, false, 0, 0>(
                 tile,
                 [x],
                 core::array::from_ref(&scales),
@@ -1099,9 +1119,9 @@ fn profile_queue() {
                                         let out = multi.each_mut().map(|y| y.as_mut_ptr());
                                         if unsafe {
                                             let kernel = if mode == 25 {
-                                                shared_dispatch::<false, false>
+                                                shared_dispatch::<false, 0>
                                             } else {
-                                                shared_dispatch::<true, false>
+                                                shared_dispatch::<true, 0>
                                             };
                                             kernel(
                                                 w[pos..].as_ptr(),
@@ -1244,29 +1264,35 @@ fn profile_queue() {
 #[test]
 #[ignore]
 fn profile_shared_widths() {
-    compare_shared(false, false);
+    compare_shared(false, 0);
 }
 
 #[test]
 #[ignore = "AMD shared expert integer reduction"]
 fn profile_shared_reduction() {
-    compare_shared(true, false);
+    compare_shared(true, 0);
 }
 
 #[test]
 #[ignore = "AMD shared expert column layout"]
 fn profile_shared_stripes() {
-    compare_shared(true, true);
+    compare_shared(true, 1);
+}
+
+#[test]
+#[ignore = "AMD four-column ordered accumulation"]
+fn profile_shared_transpose() {
+    compare_shared(false, 2);
 }
 
 #[cfg(test)]
-fn compare_shared(narrow: bool, stripe: bool) {
+fn compare_shared(narrow: bool, layout: u8) {
     extern crate std;
     use std::{hint::black_box, println, time::Instant, vec};
     if !super::use_raw4() {
         return;
     }
-    fn bench<const K: usize>(narrow: bool, stripe: bool) {
+    fn bench<const K: usize>(narrow: bool, layout: u8) {
         let rows = 98304 / K;
         let experts = 32;
         let mut weights = vec![0u8; rows * K * 17 * experts + 1];
@@ -1300,11 +1326,13 @@ fn compare_shared(narrow: bool, stripe: bool) {
                                     out.as_mut_ptr().wrapping_add(c * (rows + 2) + 1 + r)
                                 });
                                 unsafe {
-                                    if stripe {
+                                    if layout != 0 {
                                         let kernel = if mode == 0 {
-                                            shared_dispatch::<true, false>
+                                            shared_dispatch::<true, 0>
+                                        } else if layout == 2 {
+                                            shared_dispatch::<true, 2>
                                         } else {
-                                            shared_dispatch::<true, true>
+                                            shared_dispatch::<true, 1>
                                         };
                                         assert!(kernel(
                                             expert[r * K * 17..].as_ptr(),
@@ -1315,7 +1343,7 @@ fn compare_shared(narrow: bool, stripe: bool) {
                                             cols
                                         ));
                                     } else if narrow && mode == 0 {
-                                        assert!(shared_dispatch::<false, false>(
+                                        assert!(shared_dispatch::<false, 0>(
                                             expert[r * K * 17..].as_ptr(),
                                             inputs.as_ptr(),
                                             ptrs.as_ptr(),
@@ -1396,7 +1424,9 @@ fn compare_shared(narrow: bool, stripe: bool) {
                     a.sort_unstable_by(f64::total_cmp);
                     a[4]
                 });
-                let name = if stripe {
+                let name = if layout == 2 {
+                    "transpose"
+                } else if layout == 1 {
                     "stripe"
                 } else if narrow {
                     "shared_i16"
@@ -1407,6 +1437,6 @@ fn compare_shared(narrow: bool, stripe: bool) {
             }
         }
     }
-    bench::<24>(narrow, stripe);
-    bench::<128>(narrow, stripe);
+    bench::<24>(narrow, layout);
+    bench::<128>(narrow, layout);
 }
