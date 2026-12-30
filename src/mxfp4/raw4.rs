@@ -93,6 +93,7 @@ fn prepare<const K: usize, const G: usize, const MODE: u8>(x: &[Block; K]) -> [G
     core::array::from_fn(|g| unsafe { group::<MODE>(x, &scales, g * 4) })
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn compact<const K: usize, const G: usize, const MODE: u8>(x: &[Block; K]) -> [Group; G] {
     use super::Activation;
@@ -107,6 +108,7 @@ fn compact<const K: usize, const G: usize, const MODE: u8>(x: &[Block; K]) -> [G
     })
 }
 
+#[cfg(test)]
 #[inline(never)]
 fn single_panel<
     const K: usize,
@@ -384,13 +386,7 @@ unsafe fn job_mode<const MODE: u8, const PF: u8, const EXPANDED: bool, const LOO
     unsafe {
         let weights = core::slice::from_raw_parts(w, n * k * 17);
         let out = core::slice::from_raw_parts_mut(y, n);
-        // Family 1Ah: group-local scale conversion wins only on short
-        // single-column jobs. Keep the streamed loop unchanged elsewhere.
-        if MODE == 7 && EXPANDED && PF == 2 && LOOKUP == 0 && k == 24 && n <= 32 {
-            single_panel::<24, 6, 7, 2, true, true>(weights, &*x.cast(), out);
-        } else if MODE == 7 && EXPANDED && PF == 2 && LOOKUP == 0 && k == 128 && n == 16 {
-            single_panel::<128, 32, 7, 2, true, true>(weights, &*x.cast(), out);
-        } else if k == 24 {
+        if k == 24 {
             prepared_panel::<24, 6, MODE, PF, EXPANDED, LOOKUP>(
                 weights,
                 &prepare::<24, 6, MODE>(&*x.cast()),
