@@ -2,6 +2,10 @@ name: Nano MXFP4 and Q8 graphs
 on:
   workflow_dispatch:
     inputs:
+      split_q8:
+        description: Compare Q8 activation partitioning on short batches
+        type: boolean
+        default: false
       lanes16:
         description: Profile packed Q8 with four half-rows per vector
         type: boolean
@@ -31,5 +35,8 @@ jobs:
           export RUSTFLAGS="-C target-cpu=native"
           if [[ "${{ inputs.lanes16 }}" == "true" ]]; then
             export QROX_NANO_LANES16=1
+          fi
+          if [[ "${{ inputs.split_q8 }}" == "true" ]]; then
+            export QROX_NANO_SPLIT_Q8=1
           fi
           JOBS=4 bash build.sh --nano-graph

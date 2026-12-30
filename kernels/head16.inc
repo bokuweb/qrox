@@ -35,6 +35,10 @@ static bool qrox_body16_shape(const ggml_tensor *w) {
 }
 
 class qrox_head16 final : public tensor_traits_base {
+    const bool split = [] {
+        const char *v = std::getenv("QROX_NANO_SPLIT_Q8");
+        return v && !std::strcmp(v, "1");
+    }();
     // A model must use the same layout for packing and every decode.
     const bool lanes = [] {
         const char *v = std::getenv("QROX_NANO_LANES16");
@@ -74,10 +78,23 @@ public:
         auto *q = (block_q8_0 *) p->wdata;
         const int n = ggml_nrows(x), rows = w->ne[1], blocks = w->ne[0] / 32;
         auto quant = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
-        for (int c = p->ith; c < n; c += p->nth) {
+        // Short decode batches leave most of a 32-core pool idle until the
+        // barrier. Each Q8_0 scale is local to 32 values. Keep at least eight
+        // blocks per shard, with no additional synchronization.
+#ifdef QROX_GRAPH_TEST
+        const bool use_split = split && std::getenv("QROX_GRAPH_SPLIT");
+#else
+        const bool use_split = split;
+#endif
+        const int shards = use_split && n > 0 && n < p->nth && blocks >= 16 ? std::min(p->nth / n, blocks / 8) : 1;
+        for (int job = p->ith; job < n * shards; job += p->nth) {
+            const int c = shards == 1 ? job : job / shards;
+            const int part = job - c * shards;
+            const int begin = shards == 1 ? 0 : blocks * part / shards;
+            const int end = shards == 1 ? blocks : blocks * (part + 1) / shards;
             auto src = (const char *) x->data + (c % x->ne[1]) * x->nb[1]
                      + (c / x->ne[1] % x->ne[2]) * x->nb[2] + (c / x->ne[1] / x->ne[2]) * x->nb[3];
-            quant((const float *) src, q + c * blocks, w->ne[0]);
+            quant((const float *) src + 32 * begin, q + c * blocks + begin, 32 * (end - begin));
         }
         ggml_barrier(p->threadpool);
         const int first = rows / 16 * p->ith / p->nth;
