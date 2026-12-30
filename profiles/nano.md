@@ -2945,3 +2945,12 @@ Family 19h の単一列用ジョブで down も 4 行先を読む。先読み範
 同一ジョブ内に限定する。69 Experts のうち複数列に選ばれた 10 個は従来通り。
 gate/up は従来から 4 行先を読んでおり、8 行先に変える利点は確認できなかった。
 各方式の出力は参照実装とビット単位で比較した。実モデルの生成速度は未測定。
+
+[EPYC 9V45 での追試](https://github.com/bokuweb/qrox/actions/runs/52657975784)
+でも Family 1Ah の down を 4 行先読みに変更する根拠が得られた。
+partitions=32 で 10 Experts は 0.484 → 0.426 ms、69 Experts は
+3.136 → 2.736 ms。partitions=4 は順に 0.500 → 0.414 ms、
+3.145 → 2.591 ms。gate/up で各行の 24 または 48 ブロック先を
+読む案は 69 Experts、partitions=32 で 3.065 → 3.106 / 3.328 ms
+となり採用しなかった。変更後の stream 行は両 CPU とも selected が
+ahead1 と同じ方式、down の変更前は nohint に相当する。

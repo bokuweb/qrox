@@ -120,16 +120,11 @@ fn prepared_panel<const K: usize, const G: usize, const MODE: u8, const PF: u8>(
 /// buffers as qrox_rust_mxfp4, extended to a whole worker range.
 #[inline(always)]
 pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
-    if super::raw4_cpu(false) {
-        unsafe { job_mode::<7, 0>(w, x, y, n, k) }
-    } else {
-        // Family 19h also benefits from fetching the next 1,632-byte
-        // down panel. K=128 already used a one-panel lookahead.
-        unsafe { job_mode::<6, 2>(w, x, y, n, k) }
-    }
+    // Both EPYC families benefit from one panel of lookahead even for
+    // the shorter 1,632-byte down panel. Stay within the worker range.
+    unsafe { job_prefetch::<2>(w, x, y, n, k) }
 }
 
-#[cfg(test)]
 #[inline(always)]
 unsafe fn job_prefetch<const PF: u8>(
     w: *const u8,
@@ -212,7 +207,7 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8, const PF:
         }));
         let mut sums = [_mm_setzero_ps(); N];
         for k in (0..K).step_by(4) {
-            // PF=0 is the original policy. The test variants skip hints (1)
+            // PF=0 is the original policy. Other policies skip hints (1)
             // or request one (2) or two (3) whole panels ahead, within this job.
             let hint = PF >= 2 || (PF == 0 && (MODE == 2 || MODE == 3 || (MODE >= 4 && K == 128)));
             if PF == 4 || PF == 5 {
