@@ -60,7 +60,7 @@ jobs:
             export QROX_NANO_PACK16=1 QROX_NANO_RANGES=1 QROX_NANO_PREPARE=0
           fi
           if [[ "${{ inputs.ready }}" == "true" ]]; then
-            export QROX_NANO_DOT16=1
+            export QROX_NANO_DOT16=1 QROX_NANO_DOT_READY=0
           fi
           JOBS=4 bash build.sh --nano-graph
           if [[ "${{ inputs.ready }}" == "true" ]]; then

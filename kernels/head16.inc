@@ -53,7 +53,7 @@ class qrox_head16 final : public tensor_traits_base {
     }();
     const bool ready = dot && [] {
         const char *v = std::getenv("QROX_NANO_DOT_READY");
-        return v && !std::strcmp(v, "1");
+        return !v || !std::strcmp(v, "1");
     }();
     const bool lanes = [] {
         const char *v = std::getenv("QROX_NANO_LANES16");

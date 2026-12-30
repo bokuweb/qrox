@@ -2710,6 +2710,17 @@ pub unsafe extern "C" fn qrox_dot16_prepare(x: *const Block, dst: *mut DotInput,
     }
 }
 
+#[inline]
+fn valid_dot16(w: *const u8, rows: usize, stride: usize, blocks: usize, cols: usize) -> bool {
+    rows != 0
+        && rows % 16 == 0
+        && rows <= stride
+        && stride <= 262144
+        && w as usize % 32 == 0
+        && matches!(blocks, 24 | 48 | 96 | 128 | 384)
+        && cols != 0
+}
+
 /// # Safety
 /// w holds packed rows, x holds cols*blocks prepared activations and y
 /// holds cols disjoint writable spans of rows floats at stride.
@@ -2724,14 +2735,7 @@ pub unsafe extern "C" fn qrox_dot16_ready(
     blocks: usize,
     cols: usize,
 ) -> bool {
-    if rows == 0
-        || rows % 16 != 0
-        || rows > stride
-        || stride > 262144
-        || w as usize % 32 != 0
-        || !matches!(blocks, 24 | 48 | 96 | 128 | 384)
-        || cols == 0
-    {
+    if !valid_dot16(w, rows, stride, blocks, cols) {
         return false;
     }
     #[cfg(all(
@@ -2774,14 +2778,7 @@ pub unsafe extern "C" fn qrox_dot16(
     blocks: usize,
     cols: usize,
 ) -> bool {
-    if rows == 0
-        || rows % 16 != 0
-        || rows > stride
-        || stride > 262144
-        || w as usize % 32 != 0
-        || !matches!(blocks, 24 | 48 | 96 | 128 | 384)
-        || cols == 0
-    {
+    if !valid_dot16(w, rows, stride, blocks, cols) {
         return false;
     }
     #[cfg(all(
