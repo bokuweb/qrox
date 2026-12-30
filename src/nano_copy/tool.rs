@@ -56,11 +56,13 @@ fn split<'a>(s: &'a [i32], delim: &[i32]) -> Option<(&'a [i32], &'a [i32])> {
     Some((s.get(..pos)?, s.get(pos + delim.len()..)?))
 }
 
-// A value is only worth proposing if the current instruction contains
-// a single decimal run and the model has independently repeated that run.
-fn echoed<'a>(
+// Reasoning may echo a number. For an immediate tool call only, allow a
+// short instruction ending in a single number to propose compact JSON.
+// The target still verifies every token, including the argument.
+fn argument<'a>(
     instruction: &'a [i32],
     generated: &[i32],
+    direct: bool,
     ids: &[i32; DECIMALS],
 ) -> Option<&'a [i32]> {
     let decimal = |&t: &i32| t >= 0 && ids.contains(&t);
@@ -70,6 +72,9 @@ fn echoed<'a>(
     let value = rest.get(..n)?;
     if n == 0 || n > 7 || rest.get(n..)?.iter().any(decimal) {
         return None;
+    }
+    if direct {
+        return (instruction.len() <= 32 && start > 0 && rest.len() == n).then_some(value);
     }
     generated
         .split(|t| !decimal(t))
@@ -152,12 +157,13 @@ pub(super) fn draft(
                 s == END || s == TYPE_LAST
             }
         });
+    let direct = generated.is_empty() && last == CALL;
     let value = if single_integer {
         tail.iter()
             .rposition(|&t| t == 3)
             .and_then(|i| tail.get(i + 1..))
             .and_then(|s| s.strip_suffix(&[4]))
-            .and_then(|s| echoed(s, generated, ids))
+            .and_then(|s| argument(s, generated, direct, ids))
     } else {
         None
     };
@@ -168,7 +174,7 @@ pub(super) fn draft(
             .chain(&[ARGS, OPEN])
             .chain(key)
             .chain(&[COLON])
-            .chain((single_integer && (!multiple || value.is_some())).then_some(&SPACE))
+            .chain((!direct && value.is_some()).then_some(&SPACE))
             .chain(value.unwrap_or_default())
             .chain(end),
     ) {
@@ -277,8 +283,8 @@ mod tests {
             h[n..n + part.len()].copy_from_slice(part);
             n += part.len();
         }
-        assert_eq!(draft(&h, CALL, n, &ids, &mut out), Some(6));
-        assert_eq!(&out[..6], &[8800, ARGS, OPEN, 7700, COLON, SPACE]);
+        assert_eq!(draft(&h, CALL, n, &ids, &mut out), Some(5));
+        assert_eq!(&out[..5], &[8800, ARGS, OPEN, 7700, COLON]);
         h[HEADER.len() + 2 + FIRST_PROPERTIES.len() + 1 + 5] = 9999;
         assert_eq!(draft(&h, CALL, n, &ids, &mut out), Some(5));
         n -= 1;
@@ -290,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn only_after_call_and_only_echoed_unambiguous_value() {
+    fn compact_direct_call_or_echoed_reasoning_value() {
         let mut ids = [-1; DECIMALS];
         ids[7] = 1055;
         ids[8] = 1056;
@@ -312,7 +318,12 @@ mod tests {
         let mut out = [-1; 31];
         let expected = [8800, 8801, ARGS, OPEN, 7700, COLON, SPACE, 1055, CLOSE];
         let run = |h: &[i32], last, out: &mut [i32]| super::super::sequence(h, last, n, &ids, out);
-        assert_eq!(run(&h[..n], CALL, &mut out), 7);
+        let compact = [8800, 8801, ARGS, OPEN, 7700, COLON, 1055, CLOSE];
+        for cap in 0..=31 {
+            let len = run(&h[..n], CALL, &mut out[..cap]);
+            assert_eq!(len, cap.min(compact.len()));
+            assert_eq!(&out[..len], &compact[..len]);
+        }
         assert_eq!(run(&h[..n], 34, &mut out), 0);
         h[n..n + 4].copy_from_slice(&[34, SPACE, 1055, 35]);
         for cap in 0..=31 {
@@ -321,10 +332,10 @@ mod tests {
             assert_eq!(&out[..len], &expected[..len]);
         }
         h[n + 1] = 1056;
-        assert_eq!(run(&h[..n + 4], CALL, &mut out), 7);
+        assert_eq!(run(&h[..n + 4], CALL, &mut out), 6);
         h[n + 1] = SPACE;
         h[n - 3] = 1056;
-        assert_eq!(run(&h[..n + 4], CALL, &mut out), 7);
+        assert_eq!(run(&h[..n + 4], CALL, &mut out), 6);
         h[1] = 0;
         assert_eq!(draft(&h, CALL, n, &ids, &mut out), None);
     }
@@ -333,10 +344,13 @@ mod tests {
     fn reject_second_number_and_partial_matches() {
         let mut ids = [-1; DECIMALS];
         ids[0..2].copy_from_slice(&[2000, 2001]);
-        assert_eq!(echoed(&[2000, 42, 2001], &[2001], &ids), None);
-        assert_eq!(echoed(&[2000], &[2000, 2001], &ids), None);
+        assert_eq!(argument(&[42, 2000, 42, 2001], &[], true, &ids), None);
+        assert_eq!(argument(&[42, 2000, 42], &[], true, &ids), None);
+        assert_eq!(argument(&[2000], &[], true, &ids), None);
+        assert_eq!(argument(&[2000, 42, 2001], &[2001], false, &ids), None);
+        assert_eq!(argument(&[2000], &[2000, 2001], false, &ids), None);
         assert_eq!(
-            echoed(&[2000, 2001], &[34, 2000, 2001, 35], &ids),
+            argument(&[2000, 2001], &[34, 2000, 2001, 35], false, &ids),
             Some(&[2000, 2001][..])
         );
     }

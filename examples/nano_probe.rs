@@ -98,7 +98,9 @@ impl Stream {
     }
 }
 fn request(port: u16, tool: bool, fixture: bool, id: usize) -> Result<Stream> {
-    let prompt = if tool {
+    let prompt = if tool && std::env::var("QROX_PROBE_SHORT").as_deref() == Ok("1") {
+        format!("Lookup {id}")
+    } else if tool {
         format!("Call lookup with integer id {id}. Do not answer in prose.")
     } else {
         "Reply with exactly Hello and do not call a tool.".to_owned()
@@ -254,6 +256,7 @@ fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> R
                 "{}",
                 json!({
                     "server":variant,"fixture":fixture,"n":n,"tool":tool,"mixed":mixed,"correct":correct,
+                    "short_tool":tool && std::env::var("QROX_PROBE_SHORT").as_deref() == Ok("1"),
                     "ttft_ms":rows.iter().map(|s|s.ttft).collect::<Vec<_>>(),
                     "prompt_n":rows.iter().map(|s|s.processed).collect::<Vec<_>>(),
                     "cache_n":rows.iter().map(|s|s.cached).collect::<Vec<_>>(),
