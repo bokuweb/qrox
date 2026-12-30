@@ -46,4 +46,17 @@ int main() {
     assert(copy(1)==4);
     assert(copy(3)==3);
     assert(copy(6)==6);
+
+    qrox_copy_window adaptive;
+    llama_tokens tokens(31, 3);
+    adaptive.trim(tokens, 20, 25);
+    assert(tokens.size() == 20);
+    adaptive.feedback(8, 31, 25);
+    adaptive.trim(tokens, 20, 25);
+    assert(tokens.size() >= 8 && tokens.size() < 20);
+    adaptive.feedback(0, 31, 25);
+    adaptive = {};
+    tokens.resize(31);
+    adaptive.trim(tokens, 20, 25);
+    assert(tokens.size() == 20);
 }

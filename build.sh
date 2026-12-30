@@ -101,5 +101,5 @@ fi
 for variant in qrox base; do
     cmake --build "build/$variant" -j "${JOBS:-8}" --target llama-batched-bench llama-completion llama-server
 done
-"${CXX:-c++}" -std=c++17 -I"$fast/common" -I"$fast/include" -I"$fast/ggml/include" draft-test.cpp -L"$lib" -Wl,-rpath,"$lib" -lllama-common -lllama -o build/draft-test
+"${CXX:-c++}" -std=c++17 -I"$fast/common" -I"$fast/include" -I"$fast/ggml/include" draft-test.cpp -L"$lib" -Wl,-rpath,"$lib" -lllama-common -lllama -lggml-cpu -o build/draft-test
 build/draft-test

@@ -30,7 +30,20 @@ fn replay(tokens: &[i32], prompt: usize, mode: Mode, depth: usize) -> Stats {
     simulate(tokens, prompt, mode, depth, false)
 }
 
+#[cfg(test)]
 fn simulate(tokens: &[i32], prompt: usize, mode: Mode, depth: usize, checkpoint: bool) -> Stats {
+    simulate_policy(tokens, prompt, mode, depth, checkpoint, None)
+}
+
+fn simulate_policy(
+    tokens: &[i32],
+    prompt: usize,
+    mode: Mode,
+    depth: usize,
+    checkpoint: bool,
+    cost: Option<u32>,
+) -> Stats {
+    let mut window = qrox::nano_copy::cost::CostWindow::default();
     let mut stats = Stats::default();
     // The first generated token comes from prefill. Reserve one target
     // sample at the end of each graph, including the final decode step.
@@ -59,11 +72,15 @@ fn simulate(tokens: &[i32], prompt: usize, mode: Mode, depth: usize, checkpoint:
             Mode::Suffix(min) => &history[continuation(history, tokens[pos], min)..],
         };
         let n = depth.min(draft.len()).min(tokens.len() - pos - 2);
+        let n = cost.map_or(n, |p| window.choose(n, p));
         let accepted = draft[..n]
             .iter()
             .zip(&tokens[pos + 1..])
             .take_while(|(a, b)| a == b)
             .count();
+        if cost.is_some() {
+            window.observe(n, accepted);
+        }
         stats.calls += 1;
         stats.proposed += n;
         stats.width[n] += 1;
@@ -171,13 +188,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|_| "expected 1110 decimal IDs")?)
         })
         .transpose()?;
+    let cost = std::env::var("QROX_REPLAY_COST_PCT")
+        .ok()
+        .map(|s| s.parse::<u32>())
+        .transpose()?;
+    if cost.is_some_and(|p| p > 999) {
+        return Err("expected QROX_REPLAY_COST_PCT in 0..999".into());
+    }
     let checkpoint = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => false,
         [flag] if flag == "--group" => {
+            if cost.is_some() {
+                return Err("cost policy requires single-slot replay".into());
+            }
             return replay_groups(
                 &std::io::read_to_string(std::io::stdin())?,
                 ids.as_ref().unwrap_or(&[-1; 1110]),
-            )
+            );
         }
         [flag] if flag == "--checkpoint" => true,
         _ => return Err("usage: nano_replay [--checkpoint | --group]".into()),
@@ -230,7 +257,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if depth > 16 && !matches!(mode, Mode::Sequence(_)) {
                 continue;
             }
-            let s = simulate(&tokens, prompt, mode, depth, checkpoint);
+            let s = simulate_policy(&tokens, prompt, mode, depth, checkpoint, cost);
             let ceiling = steps as f64 / s.calls as f64;
             let positions = s.calls + s.proposed + s.replayed;
             println!(
@@ -309,6 +336,8 @@ fn multiple_records_verify_together_and_replay_a_late_mismatch() {
     assert!(long.calls < short.calls);
     assert_eq!(long.accepted, long.proposed);
     assert_eq!(long.retries, 0);
+    let adaptive = simulate_policy(&prefix, prompt + 1, mode, 31, true, Some(25));
+    assert_eq!(adaptive.width, long.width);
     // Break a later increment. The candidate preceding it still has to
     // be verified, and the target correction cannot be counted as accepted.
     prefix[1 + 7 * 6 + 3] = 777;
@@ -449,4 +478,18 @@ fn raw_prompt_restart_profiles_early_divergence() {
             assert_eq!(work(&trial).1, work(&base).1);
         }
     }
+}
+
+#[test]
+fn learns_to_trim_repeated_divergences() {
+    let mut tokens: Vec<i32> = (1..=80).collect();
+    let prompt = tokens.len();
+    for i in 0..32 {
+        tokens.extend([1, 2, 3, 4, 5, 1000 + i]);
+    }
+    let fixed = simulate(&tokens, prompt, Mode::Suffix(3), 31, false);
+    let learned = simulate_policy(&tokens, prompt, Mode::Suffix(3), 31, false, Some(25));
+    assert!(learned.proposed < fixed.proposed);
+    assert_eq!(learned.calls + learned.accepted, tokens.len() - prompt - 1);
+    assert!(4 * learned.calls + learned.proposed < 4 * fixed.calls + fixed.proposed);
 }
