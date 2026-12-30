@@ -2610,3 +2610,43 @@ pub unsafe extern "C" fn qrox_head16_pair_layout(
     #[allow(unreachable_code)]
     false
 }
+
+// Callers using the original ABI always use the row-pair layout.
+/// # Safety
+/// Same buffers and alignment as qrox_head16_pack_layout.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_head16_pack(
+    src: *const Block,
+    dst: *mut u8,
+    rows: usize,
+    blocks: usize,
+) -> bool {
+    qrox_head16_pack_layout(src, dst, rows, blocks, false)
+}
+
+/// # Safety
+/// Same buffers as qrox_head16_mv_layout with weights from qrox_head16_pack.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_head16_mv(
+    w: *const u8,
+    x: *const Block,
+    y: *mut f32,
+    rows: usize,
+    blocks: usize,
+) -> bool {
+    qrox_head16_mv_layout(w, x, y, rows, blocks, false)
+}
+
+/// # Safety
+/// Same buffers as qrox_head16_pair_layout with weights from qrox_head16_pack.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_head16_pair(
+    w: *const u8,
+    x: *const Block,
+    y: *mut f32,
+    rows: usize,
+    stride: usize,
+    blocks: usize,
+) -> bool {
+    qrox_head16_pair_layout(w, x, y, rows, stride, blocks, false)
+}
