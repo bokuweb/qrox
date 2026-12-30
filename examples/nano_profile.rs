@@ -426,6 +426,87 @@ impl DecodeWeights {
     }
 }
 
+// Older captures lack step markers. Count complete graphs after the
+// prompt and charge rejected draft columns to the useful output.
+fn verification_budget(
+    reader: impl BufRead,
+    mut prompt: u128,
+    useful: u128,
+) -> io::Result<DecodeWeights> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected complete Nano graphs and valid prompt / useful column counts",
+        )
+    };
+    let mut d = DecodeWeights::default();
+    let mut queued = Vec::new();
+    let mut decoded = Vec::new();
+    let mut width = 0;
+    let mut layers = 0;
+    for line in reader.lines() {
+        let line = line?;
+        if let Some(row) = line.strip_prefix("QROX_NANO_QUEUE 4096 ") {
+            let w = row
+                .split_ascii_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(invalid)?;
+            queued.push(w);
+        }
+        let Some((n, distinct)) = layer_routes(&line)? else {
+            continue;
+        };
+        if layers == 0 {
+            width = u128::from(n);
+        } else if width != u128::from(n) {
+            return Err(invalid());
+        }
+        if prompt == 0 {
+            decoded.push(n);
+            d.experts += u128::from(distinct);
+        }
+        layers = (layers + 1) % 28;
+        if layers == 0 {
+            if prompt > 0 {
+                prompt = prompt.checked_sub(width).ok_or_else(invalid)?;
+            } else {
+                d.graphs += 1;
+                d.columns += width;
+            }
+        }
+    }
+    if layers != 0 || prompt != 0 || useful == 0 || useful > d.columns {
+        return Err(invalid());
+    }
+    // Some early servers only emitted ROUTES for widths <= 8. Compare
+    // the decode suffix to the independent queue log when available.
+    if !queued.is_empty() && !queued.ends_with(&decoded) {
+        return Err(invalid());
+    }
+    Ok(d)
+}
+
+#[test]
+fn variable_verification_widths_charge_rejections() {
+    let small = "QROX_NANO_ROUTES 2 4 8 0 0 0 0 0 0\n".repeat(28);
+    let wide = "QROX_NANO_UNIQUE 14 60 140\n".repeat(28);
+    let trace = format!("{small}{wide}{small}");
+    let queue =
+        "QROX_NANO_QUEUE 4096 14 100\n".repeat(28) + &"QROX_NANO_QUEUE 4096 2 40\n".repeat(28);
+    let checked = format!("{queue}{trace}");
+    let d = verification_budget(checked.as_bytes(), 2, 15).unwrap();
+    assert!(verification_budget(checked.replace("4096 14", "4096 13").as_bytes(), 2, 15).is_err());
+    assert_eq!((d.graphs, d.columns, d.experts), (2, 16, 72 * 28));
+    for (prompt, useful) in [(1, 1), (3, 1), (2, 17), (2, 0), (19, 1)] {
+        assert!(verification_budget(trace.as_bytes(), prompt, useful).is_err());
+    }
+    for input in [&trace, &small] {
+        let (_, truncated) = input.split_once('\n').unwrap();
+        assert!(verification_budget(truncated.as_bytes(), 0, 1).is_err());
+    }
+}
+
 // One MXFP4 weight pass per distinct expert, one Q8 pass per graph.
 // The input must contain only ordinary decode graphs of the requested width.
 fn route_budget(reader: impl BufRead, width: usize) -> io::Result<(DecodeWeights, u64)> {
@@ -914,6 +995,32 @@ fn main() -> io::Result<()> {
                 pct(32 * blocks)
             );
         }
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--verification-budget") {
+        let mut args = std::env::args().skip(2);
+        let mut count = || {
+            args.next()
+                .and_then(|v| v.parse::<u128>().ok())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "expected --verification-budget SKIP_TRACED_COLUMNS USEFUL_DECODE_COLUMNS",
+                    )
+                })
+        };
+        let prompt = count()?;
+        let useful = count()?;
+        let d = verification_budget(io::stdin().lock(), prompt, useful)?;
+        let gb = (d.expert_bytes() + d.q8_bytes()) as f64 / 1e9;
+        println!("graphs evaluated useful layer_experts logical_GB logical_GB_per_useful");
+        println!(
+            "{} {} {useful} {} {gb:.3} {:.4}",
+            d.graphs,
+            d.columns,
+            d.experts,
+            gb / useful as f64
+        );
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("--route-budget") {
