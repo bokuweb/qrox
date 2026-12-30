@@ -91,7 +91,7 @@ unsafe fn tile<const C: usize, T: Input>(
     }
 }
 
-pub(in crate::q8) unsafe fn project<T: Input>(
+pub(in crate::q8) unsafe fn project<T: Input, const MAX: usize>(
     w: *const u8,
     x: *const T,
     bias: *const i32,
@@ -118,6 +118,24 @@ pub(in crate::q8) unsafe fn project<T: Input>(
                     c += $n;
                 }
             };
+        }
+        if MAX >= 14 {
+            run!(14);
+        }
+        if MAX >= 13 {
+            run!(13);
+        }
+        if MAX >= 12 {
+            run!(12);
+        }
+        if MAX >= 11 {
+            run!(11);
+        }
+        if MAX >= 10 {
+            run!(10);
+        }
+        if MAX >= 9 {
+            run!(9);
         }
         run!(8);
         // A partially occupied batch still reads each weight only once.
@@ -212,6 +230,85 @@ fn matches_integer_reference_with_tails() {
                 }
                 assert_eq!(&y[c * STRIDE + ROWS..(c + 1) * STRIDE], &[-1.; 3]);
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "synthetic Q8 verification panel timing"]
+fn profile_dot_width() {
+    extern crate std;
+    use std::{println, time::Instant, vec, vec::Vec};
+    #[repr(C, align(32))]
+    #[derive(Clone)]
+    struct Storage([u8; 544]);
+    for (k, rows) in [(96, 96), (96, 8192), (384, 96), (24, 96)] {
+        let blocks: Vec<_> = (0..k * rows)
+            .map(|i| Block {
+                scale: (0x2000u16 + (i % 1024) as u16).to_le_bytes(),
+                values: core::array::from_fn(|j| (i * 41 + j * 73 + i * j) as i8),
+            })
+            .collect();
+        let mut packed = vec![Storage([0; 544]); rows / 16 * k];
+        let mut x = vec![DotInput::default(); 32 * k];
+        unsafe {
+            assert!(qrox_dot16_pack(
+                blocks.as_ptr(),
+                packed.as_mut_ptr().cast(),
+                rows,
+                k
+            ));
+            qrox_dot16_prepare(blocks.as_ptr(), x.as_mut_ptr(), x.len());
+        }
+        for cols in [8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 28, 32] {
+            let mut results = [vec![], vec![], vec![]];
+            let mut y = vec![0.; rows * cols];
+            let mut expected = Vec::new();
+            for r in 0..18 {
+                for j in 0..3 {
+                    let mode = (r + j) % 3;
+                    y.fill(f32::NAN);
+                    let reps = (8192 * 24 / (rows * k)).max(1);
+                    let start = Instant::now();
+                    for _ in 0..reps {
+                        macro_rules! apply {
+                            ($n:literal) => {
+                                unsafe {
+                                    project::<_, $n>(
+                                        packed.as_ptr().cast(),
+                                        x.as_ptr(),
+                                        core::ptr::null(),
+                                        core::hint::black_box(y.as_mut_ptr()),
+                                        rows,
+                                        rows,
+                                        k,
+                                        cols,
+                                    )
+                                }
+                            };
+                        }
+                        match mode {
+                            0 => apply!(8),
+                            1 => apply!(12),
+                            _ => apply!(14),
+                        }
+                    }
+                    let ns = start.elapsed().as_nanos() as f64 / reps as f64;
+                    if r >= 3 {
+                        results[mode].push(ns);
+                    }
+                    if expected.is_empty() {
+                        expected.extend(y.iter().map(|v| v.to_bits()));
+                    }
+                    assert!(y.iter().all(|v| v.is_finite()));
+                    assert!(y.iter().map(|v| v.to_bits()).eq(expected.iter().copied()));
+                }
+            }
+            let [a, b, c] = results.map(|mut t| {
+                t.sort_unstable_by(f64::total_cmp);
+                t[7]
+            });
+            println!("dotwidth k={k} rows={rows} cols={cols} ns={a:.0}/{b:.0}/{c:.0} speed12={:.3} speed14={:.3}",a/b,a/c);
         }
     }
 }
