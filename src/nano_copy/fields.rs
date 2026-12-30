@@ -99,3 +99,80 @@ fn labeled_values() {
         assert_eq!(field(s.as_bytes(), b"city"), None);
     }
 }
+
+// A negative marker in a private field plan separates literal token runs.
+// A gap is sampled by the target up to the next compact JSON separator.
+// Never put a marker (or the target's unknown value) in the output batch.
+fn remaining<'a>(plan: &'a [i32], generated: &[i32], last: i32) -> &'a [i32] {
+    let mut rest = plan;
+    for &id in generated.iter().chain(core::iter::once(&last)) {
+        if let [-1, anchor, tail @ ..] = rest {
+            if *anchor < 0 {
+                return &[];
+            }
+            if *anchor == id {
+                rest = tail;
+            }
+        } else if let Some((&expected, tail)) = rest.split_first() {
+            if expected != id {
+                return &[];
+            }
+            rest = tail;
+        } else {
+            return &[];
+        }
+    }
+    rest.split(|&id| id < 0).next().unwrap_or_default()
+}
+
+/// # Safety
+/// Both inputs are readable for the indicated number of tokens. The output
+/// holds cap writable tokens and does not alias either input.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_fields_continue(
+    plan: *const i32,
+    size: usize,
+    history: *const i32,
+    n: usize,
+    last: i32,
+    out: *mut i32,
+    cap: usize,
+) -> usize {
+    if plan.is_null() || history.is_null() || out.is_null() || n > 16384 {
+        return 0;
+    }
+    let draft = remaining(
+        core::slice::from_raw_parts(plan, size),
+        core::slice::from_raw_parts(history, n),
+        last,
+    );
+    let count = draft.len().min(cap);
+    core::ptr::copy_nonoverlapping(draft.as_ptr(), out, count);
+    count
+}
+
+#[test]
+fn mixed_fields_resume_after_each_value() {
+    let plan = [10, 11, 12, -1, 19, 13, 14, -1, 19, 15, 16];
+    let answer = [10, 11, 12, 23, 24, 19, 13, 14, 25, 19, 15, 16];
+    let lengths = [2, 1, 0, 0, 0, 2, 1, 0, 0, 2, 1, 0];
+    for (i, count) in lengths.into_iter().enumerate() {
+        let r = remaining(&plan, &answer[..i], answer[i]);
+        assert_eq!(r, &answer[i + 1..i + 1 + count]);
+    }
+    assert!(remaining(&plan, &[10], 99).is_empty());
+    assert!(remaining(&plan, &answer, 19).is_empty());
+    let mut dst = [-2; 3];
+    let count = unsafe {
+        qrox_nano_fields_continue(
+            plan.as_ptr(),
+            plan.len(),
+            answer.as_ptr(),
+            5,
+            19,
+            dst.as_mut_ptr().add(1),
+            1,
+        )
+    };
+    assert_eq!((count, dst), (1, [-2, 13, -2]));
+}

@@ -186,7 +186,7 @@ index 97608ef..d31ef9f 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..b3d5d44 100644
+index c91ab11..3d41e25 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -494,7 +494,7 @@ index c91ab11..b3d5d44 100644
          const int32_t n_rows = verify_h_rows[seq_id];
          if (n_rows <= 0) {
              return;
-@@ -2520,12 +2707,46 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2520,12 +2707,47 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      }
  };
  
@@ -502,6 +502,7 @@ index c91ab11..b3d5d44 100644
 +extern "C" size_t qrox_nano_anchored(const llama_token *, size_t, llama_token, llama_token *, size_t);
 +extern "C" size_t qrox_nano_group_depth(const size_t *, size_t);
 +extern "C" size_t qrox_nano_tool_depth(llama_token, const llama_token *, size_t, size_t, size_t);
++extern "C" size_t qrox_nano_fields_continue(const llama_token *, size_t, const llama_token *, size_t, llama_token, llama_token *, size_t);
 +extern "C" size_t qrox_nano_sequence(const llama_token *, size_t, llama_token, llama_token *, size_t, size_t, const llama_token *);
 +extern "C" size_t qrox_nano_hybrid(const llama_token *, size_t, llama_token, llama_token *, size_t, size_t);
 +extern "C" size_t qrox_nano_continuation(const llama_token *, size_t, llama_token, size_t);
@@ -541,7 +542,7 @@ index c91ab11..b3d5d44 100644
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2755,40 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2756,40 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
@@ -584,7 +585,7 @@ index c91ab11..b3d5d44 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +2805,82 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2806,88 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  
@@ -595,7 +596,13 @@ index c91ab11..b3d5d44 100644
 +                dp.result->clear();
 +                if (dp.prompt->size() < dp.qrox_input_size) continue;
 +                const size_t pos = dp.prompt->size() - dp.qrox_input_size;
-+                if (pos < hint.size() && hint[pos] == dp.id_last &&
++                if (hint.front() == -1) {
++                    // Internal field plans may include gaps. Rust returns literal IDs only.
++                    dp.result->resize(config.size_mgram);
++                    dp.result->resize(qrox_nano_fields_continue(hint.data() + 1, hint.size() - 1,
++                                dp.prompt->data() + dp.qrox_input_size, pos, dp.id_last,
++                                dp.result->data(), dp.result->size()));
++                } else if (pos < hint.size() && hint[pos] == dp.id_last &&
 +                    std::equal(dp.prompt->begin() + dp.qrox_input_size, dp.prompt->end(), hint.begin())) {
 +                    const size_t end = std::min(hint.size(), pos + 1 + config.size_mgram);
 +                    dp.result->assign(hint.begin() + pos + 1, hint.begin() + end);
@@ -670,7 +677,7 @@ index c91ab11..b3d5d44 100644
      }
  };
  
-@@ -2943,6 +3261,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+@@ -2943,6 +3268,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
  
@@ -3312,10 +3319,10 @@ index 3a653fe..8e27734 100644
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 0be126f..d0bbe35 100644
+index 0be126f..79877c8 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -45,6 +45,34 @@
+@@ -45,6 +45,54 @@
  #include <windows.h>
  #endif
  
@@ -3332,25 +3339,45 @@ index 0be126f..d0bbe35 100644
 +    if (!props.is_object() || !keys.is_array() || props.size() != keys.size() ||
 +        props.size() < 2 || props.size() > 32) return {};
 +    const auto text = common_detokenize(vocab, input, false);
++    llama_tokens plan;
++    size_t known = 0;
 +    std::string draft = "{";
-+    for (const auto & item : keys) {
-+        if (!item.is_string()) return {};
-+        const auto key = item.get<std::string>();
-+        if (!props.contains(key) || !props.at(key).contains("type") ||
-+            props.at(key).at("type") != "string") return {};
++    // The grammar emits properties in schema order, independent of required.
++    for (const auto & [key, prop] : props.items()) {
++        if (!prop.contains("type") || prop.at("type") != "string" ||
++            std::none_of(keys.begin(), keys.end(), [&](const auto & item) { return item == key; })) return {};
 +        size_t offset = 0;
 +        const auto n = qrox_nano_field(text.data(), text.size(), key.data(), key.size(), &offset);
-+        if (!n) return {};
-+        if (draft.size() > 1) draft += ",";
-+        draft += item.dump() + ":" + json(text.substr(offset, n)).dump_safe();
++        if (draft != "{") draft += ",";
++        draft += json(key).dump() + ":";
++        if (n) {
++            ++known;
++            draft += json(text.substr(offset, n)).dump_safe();
++            continue;
++        }
++        // End the literal before the target decides this value. The next
++        // run starts with the closing quote plus the next field separator.
++        if (plan.empty()) plan.push_back(-1);
++        const auto run = common_tokenize(vocab, draft + "\"", false, false);
++        plan.insert(plan.end(), run.begin(), run.end());
++        plan.push_back(-1);
++        draft = "\"";
 +    }
-+    return common_tokenize(vocab, draft + "}", false, false);
++    if (known < 2) return {};
++    if (plan.empty()) return common_tokenize(vocab, draft + "}", false, false);
++    if (draft.size() == 1) {
++        plan.pop_back(); // Last value is unknown. No continuation.
++    } else {
++        const auto run = common_tokenize(vocab, draft + "}", false, false);
++        plan.insert(plan.end(), run.begin(), run.end());
++    }
++    return plan;
 +}
 +
  constexpr int HTTP_POLLING_SECONDS = 1;
  
  static common_speculative_output_limits server_output_limits(const common_params & params) {
-@@ -1193,6 +1221,8 @@ private:
+@@ -1193,6 +1241,8 @@ private:
  
      // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
      bool can_share_prompt = false;
@@ -3359,7 +3386,7 @@ index 0be126f..d0bbe35 100644
  
      // the memory has no partial copy: the donor splits its prompt at the end of the shared tokens, see n_tokens_split
      bool share_prompt_exact = false;
-@@ -1691,7 +1721,21 @@ private:
+@@ -1691,7 +1741,21 @@ private:
                  reason = "the draft model does not use KV rows";
              }
  
@@ -3382,7 +3409,7 @@ index 0be126f..d0bbe35 100644
              slot_sched.donor_exact = share_prompt_exact;
  
              if (can_share_prompt) {
-@@ -2022,7 +2066,7 @@ private:
+@@ -2022,7 +2086,7 @@ private:
  
      // a busy slot that the task can copy the start of its prompt from, call after the prompt cache update
      server_slot_donor find_donor(const server_slot & slot, const server_task & task) {
@@ -3391,7 +3418,7 @@ index 0be126f..d0bbe35 100644
              return {};
          }
  
-@@ -2036,6 +2080,10 @@ private:
+@@ -2036,6 +2100,10 @@ private:
          for (size_t i = 0; i < infos.size(); i++) {
              const server_slot & other = slots[i];
              infos[i].can_donate = other.is_processing()
@@ -3402,7 +3429,7 @@ index 0be126f..d0bbe35 100644
                  && other.task->type == task.type
                  && can_share_task(*other.task)
                  && are_lora_equal(other.lora, task_loras);
-@@ -2068,9 +2116,19 @@ private:
+@@ -2068,9 +2136,19 @@ private:
              const bool is_pending = same_task &&
                  (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
  
@@ -3423,7 +3450,7 @@ index 0be126f..d0bbe35 100644
              const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
              if (is_pending && n_donor < slot.n_tokens_donor && !past_split) {
                  // the nearest split first, the donor goes on to the next one after the copy
-@@ -3787,6 +3845,21 @@ private:
+@@ -3787,6 +3865,21 @@ private:
      }
  
      // @ngxson : for debugging only
@@ -3445,7 +3472,7 @@ index 0be126f..d0bbe35 100644
      int64_t t_pre_decode  = 0;
      int64_t t_decode      = 0;
      int64_t t_post_decode = 0;
-@@ -3922,6 +3995,7 @@ private:
+@@ -3922,6 +4015,7 @@ private:
  
          try {
              scoped_timer t(t_pre_decode, n_pre_decode);
@@ -3453,7 +3480,7 @@ index 0be126f..d0bbe35 100644
              pre_decode();
          } catch (const std::exception & e) {
              SRV_ERR("pre_decode() failed: %s\n", e.what());
-@@ -3972,12 +4046,20 @@ private:
+@@ -3972,12 +4066,20 @@ private:
          int32_t n_batch = llama_n_batch(ctx_tgt);
          for (int32_t off = 0; off < batch.size(); off = off_next) {
              const int32_t n_tokens = std::min(n_batch, batch.size() - off);
@@ -3474,7 +3501,7 @@ index 0be126f..d0bbe35 100644
  #ifdef DEBUG_TIMINGS
                  llama_synchronize(ctx_tgt);
  #endif
-@@ -4001,6 +4083,19 @@ private:
+@@ -4001,6 +4103,19 @@ private:
              try {
                  scoped_timer t(t_post_decode, n_post_decode);
                  post_decode(n_tokens, off);
@@ -3494,7 +3521,7 @@ index 0be126f..d0bbe35 100644
              } catch (const std::exception & e) {
                  SRV_ERR("post_decode() failed: %s\n", e.what());
                  abort_all_slots("post_decode() failed: " + std::string(e.what()));
-@@ -4259,6 +4354,9 @@ private:
+@@ -4259,6 +4374,9 @@ private:
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                              /* .temp     = */ slot.task->params.sampling.temp,
                              /* .seed     = */ slot.task->params.sampling.seed,
@@ -3504,7 +3531,7 @@ index 0be126f..d0bbe35 100644
                          };
  
                          drafting.push_back(&slot);
-@@ -4269,9 +4367,23 @@ private:
+@@ -4269,9 +4387,23 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -3528,7 +3555,7 @@ index 0be126f..d0bbe35 100644
          }
  
          // make checkpoints if needed
-@@ -4289,7 +4401,14 @@ private:
+@@ -4289,7 +4421,14 @@ private:
                      GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                  }
  
@@ -3544,7 +3571,7 @@ index 0be126f..d0bbe35 100644
                      GGML_ABORT("failed to remove sequence %d\n", slot.id);
                  }
              }
-@@ -4322,10 +4441,31 @@ private:
+@@ -4322,10 +4461,31 @@ private:
              }
          });
  
@@ -3576,7 +3603,7 @@ index 0be126f..d0bbe35 100644
  
          // process in chunks of params.n_batch
          int32_t n_batch  = llama_n_batch(ctx_tgt);
-@@ -5851,6 +5991,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5851,6 +6011,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                      meta->logit_bias_eog,
                      data);
  

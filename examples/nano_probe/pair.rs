@@ -1141,6 +1141,41 @@ fn nano_fields_checked_by_target() -> Result<()> {
                 reference.push(r["tokens"].clone());
             }
         }
+        let mixed = r#"{"city":"Kyoto","continent":"Asia","country":"Japan"}"#;
+        let ids = post_json(
+            port,
+            "tokenize",
+            json!({"content":mixed,"add_special":false}),
+        )?;
+        let bias = ids["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| json!([id, 100.0]))
+            .collect::<Vec<_>>();
+        let r = post_json(
+            port,
+            "completion",
+            json!({
+                "prompt":"City: Kyoto. Country: Japan.","temperature":0,"cache_prompt":false,
+                "return_tokens":true,"n_predict":32,"logit_bias":bias,
+                "json_schema":{"type":"object","properties":{
+                    "city":{"type":"string","enum":["Kyoto"]},
+                    "continent":{"type":"string","enum":["Asia","other"]},
+                    "country":{"type":"string","enum":["Japan"]}},
+                    "required":["country","city","continent"],"additionalProperties":false}
+            }),
+        )?;
+        assert_eq!(r["content"], mixed);
+        if enabled {
+            assert_eq!(r["tokens"], reference[3]);
+            let t = &r["timings"];
+            let expected = ids["tokens"].as_array().unwrap().len() as u64 - 3; // opening, decision and separator
+            assert_eq!(t["draft_n"], expected);
+            assert_eq!(t["draft_n_accepted"], expected);
+        } else {
+            reference.push(r["tokens"].clone());
+        }
     }
     Ok(())
 }
