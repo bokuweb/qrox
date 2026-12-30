@@ -1070,3 +1070,47 @@ fn deletion_resumes_only_at_unique_pair_after_long_prefix() {
         assert_eq!(after_edit(&duplicate, last, 160, 6), None);
     }
 }
+
+/// Split off short drafts only when a dense group can verify at least
+/// four tokens per slot. The two resulting widths bound graph fragmentation.
+/// Each input length already accounts for the slot's generation budget.
+pub fn group_depth(lengths: &[usize]) -> usize {
+    let minimum = lengths.iter().copied().min().unwrap_or(0);
+    if lengths.len() < 4 || minimum >= 4 {
+        return minimum;
+    }
+    let mut group = usize::MAX;
+    let mut short = 0;
+    for &n in lengths {
+        if n >= 4 {
+            group = group.min(n);
+        } else {
+            short += 1;
+        }
+    }
+    if short <= lengths.len() / 4 {
+        group
+    } else {
+        minimum
+    }
+}
+
+/// # Safety
+/// For positive count, lengths must point to count initialized slot lengths.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_group_depth(lengths: *const usize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    group_depth(core::slice::from_raw_parts(lengths, count))
+}
+
+#[test]
+fn group_depth_requires_three_quarters_and_respects_slot_caps() {
+    assert_eq!(group_depth(&[]), 0);
+    assert_eq!(group_depth(&[0, 7, 7]), 0);
+    assert_eq!(group_depth(&[7, 0, 5, 6]), 5);
+    assert_eq!(group_depth(&[1, 2, 7, 5]), 1);
+    assert_eq!(group_depth(&[4, 4, 5, 3, 0, 6, 9, 8]), 4);
+    assert_eq!(group_depth(&[7, 6, 5, 4]), 4);
+}

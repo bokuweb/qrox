@@ -1,5 +1,6 @@
 //! Replay greedy COPY on two lines of decimal token IDs (prompt, completion).
 //! Pass --checkpoint to model a full state restore on a rejected draft.
+//! With --group, concatenate prompt/completion pairs, one per concurrent slot.
 //! Never expose future output to the drafter. No model or server needed.
 use qrox::nano_copy::continuation;
 
@@ -84,11 +85,102 @@ fn simulate(tokens: &[i32], prompt: usize, mode: Mode, depth: usize, checkpoint:
     stats
 }
 
+/// Approximate recurrent graph counts by distinct verification widths per step.
+/// All slots start together. Count rejected positions, without checkpoint restores.
+fn replay_groups(input: &str, ids: &[i32; 1110]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut lines = input.lines();
+    let mut slots = Vec::new();
+    while let Some(prompt) = lines.next() {
+        let mut tokens = prompt
+            .split_whitespace()
+            .map(str::parse::<i32>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let start = tokens.len();
+        for word in lines.next().ok_or("missing completion")?.split_whitespace() {
+            tokens.push(word.parse()?);
+        }
+        if start == 0 || tokens.len() <= start + 1 {
+            return Err("invalid slot".into());
+        }
+        slots.push((tokens, start));
+    }
+    if slots.is_empty() {
+        return Err("no slots".into());
+    }
+    for policy in ["independent", "minimum", "group"] {
+        let mut finished = vec![0; slots.len()];
+        let mut pos: Vec<_> = slots.iter().map(|s| s.1).collect();
+        let (mut steps, mut graphs, mut positions, mut accepted, mut rejected) = (0, 0, 0, 0, 0);
+        loop {
+            let mut drafts = Vec::new();
+            for (i, (tokens, prompt)) in slots.iter().enumerate() {
+                let p = pos[i];
+                if p + 1 >= tokens.len() {
+                    continue;
+                }
+                let mut buf = [0; 30];
+                let n = qrox::nano_copy::sequence(&tokens[..p], tokens[p], *prompt, ids, &mut buf)
+                    .min(tokens.len() - p - 2);
+                drafts.push((i, n, buf));
+            }
+            if drafts.is_empty() {
+                break;
+            }
+            let lengths: Vec<_> = drafts.iter().map(|d| d.1).collect();
+            let minimum = *lengths.iter().min().unwrap();
+            let group = qrox::nano_copy::group_depth(&lengths);
+            let mut widths = 0u32;
+            for (i, n, buf) in drafts {
+                let keep = match policy {
+                    "independent" => n,
+                    "group" if n >= group => group,
+                    _ => minimum,
+                };
+                widths |= 1 << keep;
+                let target = &slots[i].0[pos[i] + 1..];
+                let hit = buf[..keep]
+                    .iter()
+                    .zip(target)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                pos[i] += hit + 1;
+                if pos[i] + 1 == slots[i].0.len() {
+                    finished[i] = steps + 1;
+                }
+                accepted += hit;
+                rejected += keep - hit;
+                positions += keep + 1;
+            }
+            graphs += widths.count_ones();
+            steps += 1;
+        }
+        println!("{policy} steps={steps} widths={graphs} positions={positions} accepted={accepted} rejected={rejected} finished={finished:?}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let ids = std::env::var_os("QROX_DECIMAL_IDS")
+        .map(std::fs::read_to_string)
+        .transpose()?
+        .map(|s| -> Result<[i32; 1110], Box<dyn std::error::Error>> {
+            Ok(s.split_whitespace()
+                .map(str::parse)
+                .collect::<Result<Vec<_>, _>>()?
+                .try_into()
+                .map_err(|_| "expected 1110 decimal IDs")?)
+        })
+        .transpose()?;
     let checkpoint = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => false,
+        [flag] if flag == "--group" => {
+            return replay_groups(
+                &std::io::read_to_string(std::io::stdin())?,
+                ids.as_ref().unwrap_or(&[-1; 1110]),
+            )
+        }
         [flag] if flag == "--checkpoint" => true,
-        _ => return Err("usage: nano_replay [--checkpoint]".into()),
+        _ => return Err("usage: nano_replay [--checkpoint | --group]".into()),
     };
     let input = std::io::read_to_string(std::io::stdin())?;
     let mut lines = input.lines();
@@ -111,17 +203,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let steps = tokens.len() - prompt - 1;
-    let ids = std::env::var_os("QROX_DECIMAL_IDS")
-        .map(std::fs::read_to_string)
-        .transpose()?
-        .map(|s| -> Result<[i32; 1110], Box<dyn std::error::Error>> {
-            Ok(s.split_whitespace()
-                .map(str::parse)
-                .collect::<Result<Vec<_>, _>>()?
-                .try_into()
-                .map_err(|_| "expected 1110 decimal IDs")?)
-        })
-        .transpose()?;
     for mode in [
         Mode::Suffix(3),
         Mode::Suffix(2),
