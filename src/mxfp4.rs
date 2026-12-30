@@ -1353,8 +1353,7 @@ fn profile_routed() {
     } else {
         threads
     };
-    let seed = std::env::var_os("QROX_PROFILE_SEED").is_some();
-    let paired = seed || std::env::var_os("QROX_PROFILE_PAIR").is_some();
+    let paired = std::env::var_os("QROX_PROFILE_PAIR").is_some();
     let order = move |round: usize| {
         let (start, len) = if paired { (6, 4) } else { (0, 8) };
         (0..len).map(move |i| start + (round + i) % len)
@@ -1524,7 +1523,7 @@ fn profile_routed() {
                                         };
                                         for c in (0..cols).step_by(step) {
                                             unsafe {
-                                                if mode >= 8 && step == if seed { 1 } else { 2 } {
+                                                if mode >= 8 && step == 2 {
                                                     assert!(packed::dispatch::<true, true>(
                                                         p,
                                                         prepared[c..].as_ptr(),
@@ -1594,8 +1593,7 @@ fn profile_routed() {
                     };
                     let old = median(&mut runs[base]);
                     let new = median(&mut runs[next]);
-                    let test = if seed { "seed" } else { "pair" };
-                    println!("routed_{test} K={k} workers={threads} parts={parts} {label} {name} raw_ms={old:.3} prepared_hint_ms={new:.3} prep_serial_us={prep_us:.2} ratio={:.3}",old/new);
+                    println!("routed_pair K={k} workers={threads} parts={parts} {label} {name} raw_ms={old:.3} prepared_hint_ms={new:.3} prep_serial_us={prep_us:.2} ratio={:.3}",old/new);
                 }
                 continue;
             }
