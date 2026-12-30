@@ -2,6 +2,10 @@ name: Nano MXFP4 and Q8 graphs
 on:
   workflow_dispatch:
     inputs:
+      input8:
+        description: Compare eight-column interleaved activations with prepared DOT16
+        type: boolean
+        default: false
       ready:
         description: Compare preconverted Q8 activation scales in DOT16
         type: boolean
@@ -44,7 +48,7 @@ jobs:
             echo "::notice::Skipped AMD AVX-512 measurements on this runner"
             exit 0
           fi
-          if [[ "${{ inputs.ready }}" == "true" || "${{ inputs.pack16 }}" == "true" || "${{ inputs.dot16 }}" == "true" ]] &&
+          if [[ "${{ inputs.input8 }}" == "true" || "${{ inputs.ready }}" == "true" || "${{ inputs.pack16 }}" == "true" || "${{ inputs.dot16 }}" == "true" ]] &&
             { ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; }; then
             echo "::notice::Skipped packed projections without AVX-512 VBMI and VNNI"
             exit 0
@@ -62,8 +66,15 @@ jobs:
           if [[ "${{ inputs.ready }}" == "true" ]]; then
             export QROX_NANO_DOT16=1 QROX_NANO_DOT_READY=0
           fi
+          if [[ "${{ inputs.input8 }}" == "true" ]]; then
+            export QROX_NANO_DOT16=1 QROX_NANO_DOT_READY=1
+          fi
           JOBS=4 bash build.sh --nano-graph
-          if [[ "${{ inputs.ready }}" == "true" ]]; then
+          if [[ "${{ inputs.input8 }}" == "true" ]]; then
+            set -o pipefail
+            QROX_NANO_INPUT8=1 build/nano-graph 4 2>&1 | tee build/input8.log
+            grep -q "Rust Nano dot16 input8 active" build/input8.log
+          elif [[ "${{ inputs.ready }}" == "true" ]]; then
             set -o pipefail
             QROX_NANO_DOT_READY=1 build/nano-graph 4 2>&1 | tee build/ready.log
             grep -q "Rust Nano dot16 prepared active" build/ready.log

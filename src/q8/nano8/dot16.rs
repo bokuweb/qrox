@@ -57,7 +57,7 @@ impl Input for DotInput {
 }
 
 #[inline(always)]
-unsafe fn tile<const C: usize, T: Input>(
+unsafe fn tile<const C: usize, T: Input, const INTERLEAVE: bool>(
     w: *const Tile,
     x: *const T,
     bias: *const i32,
@@ -65,24 +65,31 @@ unsafe fn tile<const C: usize, T: Input>(
     stride: usize,
     blocks: usize,
 ) {
+    let idx = |c: usize, k: usize| {
+        if INTERLEAVE {
+            k * C + c
+        } else {
+            c * blocks + k
+        }
+    };
     let mut sums = [_mm512_setzero_ps(); C];
     for k in 0..blocks {
         let t = &*w.add(k);
         let mut dot = [_mm512_setzero_si512(); C];
         for c in 0..C {
-            dot[c] = _mm512_set1_epi32((*x.add(c * blocks + k)).correction(bias, c * blocks + k));
+            dot[c] = _mm512_set1_epi32((*x.add(idx(c, k))).correction(bias, c * blocks + k));
         }
         for g in 0..8 {
             let v = _mm512_loadu_si512(t.quants[g].as_ptr().cast());
             for c in 0..C {
-                let b = &*x.add(c * blocks + k);
+                let b = &*x.add(idx(c, k));
                 let q = b.words().add(g).read_unaligned();
                 dot[c] = _mm512_dpbusd_epi32(dot[c], v, _mm512_set1_epi32(q));
             }
         }
         let scales = _mm512_cvtph_ps(_mm256_load_si256(t.scales.as_ptr().cast()));
         for c in 0..C {
-            let d = _mm512_mul_ps(scales, _mm512_set1_ps((*x.add(c * blocks + k)).scale()));
+            let d = _mm512_mul_ps(scales, _mm512_set1_ps((*x.add(idx(c, k))).scale()));
             sums[c] = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(dot[c]), sums[c]);
         }
     }
@@ -107,7 +114,7 @@ pub(in crate::q8) unsafe fn project<T: Input>(
         macro_rules! run {
             ($n:literal) => {
                 while cols - c >= $n {
-                    tile::<$n, T>(
+                    tile::<$n, T, false>(
                         t,
                         x.add(c * blocks),
                         bias.wrapping_add(c * blocks),
@@ -126,7 +133,7 @@ pub(in crate::q8) unsafe fn project<T: Input>(
             && matches!(blocks, 24 | 96 | 384)
             && matches!(cols, 9 | 17 | 25)
         {
-            tile::<9, T>(t, x, bias, y.add(16 * p), stride, blocks);
+            tile::<9, T, false>(t, x, bias, y.add(16 * p), stride, blocks);
             c = 9;
         }
         run!(8);
@@ -199,6 +206,35 @@ fn matches_integer_reference_with_tails() {
                     cols
                 ));
             }
+            if cols == 8 {
+                let mut z = vec![DotInput::default(); 8 * k];
+                assert!(actual
+                    .iter()
+                    .zip(&y)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                actual.fill(-1.);
+                unsafe {
+                    for c in 0..8 {
+                        for part in 0..5 {
+                            let begin = k * part / 5;
+                            let end = k * (part + 1) / 5;
+                            qrox_dot16_prepare8(
+                                x.as_ptr().add(c * k + begin),
+                                z.as_mut_ptr().add(begin * 8 + c),
+                                end - begin,
+                            );
+                        }
+                    }
+                    assert!(qrox_dot16_ready8(
+                        packed,
+                        z.as_ptr(),
+                        actual.as_mut_ptr(),
+                        ROWS,
+                        STRIDE,
+                        k
+                    ));
+                }
+            }
             assert!(actual
                 .iter()
                 .zip(&y)
@@ -223,5 +259,25 @@ fn matches_integer_reference_with_tails() {
                 assert_eq!(&y[c * STRIDE + ROWS..(c + 1) * STRIDE], &[-1.; 3]);
             }
         }
+    }
+}
+
+pub(in crate::q8) unsafe fn interleaved(
+    w: *const u8,
+    x: *const DotInput,
+    y: *mut f32,
+    rows: usize,
+    stride: usize,
+    blocks: usize,
+) {
+    for p in 0..rows / 16 {
+        tile::<8, DotInput, true>(
+            w.cast::<Tile>().add(p * blocks),
+            x,
+            core::ptr::null(),
+            y.add(16 * p),
+            stride,
+            blocks,
+        );
     }
 }

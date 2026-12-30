@@ -2699,10 +2699,23 @@ const _: () =
 /// x and dst are disjoint spans of n blocks and n writable DotInputs.
 #[no_mangle]
 pub unsafe extern "C" fn qrox_dot16_prepare(x: *const Block, dst: *mut DotInput, n: usize) {
+    prepare_dot::<1>(x, dst, n);
+}
+
+/// # Safety
+/// The caller owns n input blocks and n every-eighth output slots
+/// beginning at dst. Other shards may write the intervening slots.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_dot16_prepare8(x: *const Block, dst: *mut DotInput, n: usize) {
+    prepare_dot::<8>(x, dst, n);
+}
+
+#[inline(always)]
+unsafe fn prepare_dot<const STEP: usize>(x: *const Block, dst: *mut DotInput, n: usize) {
     for i in 0..n {
         let b = &*x.add(i);
         let sum = b.values.iter().map(|&v| v as i32).sum::<i32>();
-        dst.add(i).write(DotInput {
+        dst.add(i * STEP).write(DotInput {
             values: b.values,
             scale: b.factor(),
             bias: -128 * sum,
@@ -2747,6 +2760,37 @@ pub unsafe extern "C" fn qrox_dot16_ready(
     ))]
     {
         nano8::dot16::project(w, x, core::ptr::null(), y, rows, stride, blocks, cols);
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// # Safety
+/// w holds packed rows, x holds 8*blocks interleaved prepared activations and y
+/// holds eight disjoint writable spans of rows floats at stride.
+#[no_mangle]
+#[allow(unused_variables)]
+pub unsafe extern "C" fn qrox_dot16_ready8(
+    w: *const u8,
+    x: *const DotInput,
+    y: *mut f32,
+    rows: usize,
+    stride: usize,
+    blocks: usize,
+) -> bool {
+    if !valid_dot16(w, rows, stride, blocks, 8) {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    {
+        nano8::dot16::interleaved(w, x, y, rows, stride, blocks);
         return true;
     }
     #[allow(unreachable_code)]
