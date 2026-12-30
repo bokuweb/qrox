@@ -23,8 +23,6 @@ struct Group {
 #[inline(always)]
 unsafe fn group<const MODE: u8>(x: &[Block], scales: &[f32], k: usize) -> Group {
     unsafe {
-        let zero = _mm512_setzero_si512();
-        let bias = _mm512_set1_epi8(12);
         let load = |off: usize| {
             if MODE == 4 {
                 // Four Q8 blocks occupy 136 bytes. For either half, load
@@ -55,6 +53,45 @@ unsafe fn group<const MODE: u8>(x: &[Block], scales: &[f32], k: usize) -> Group 
         };
         let lo = load(0);
         let hi = load(16);
+        let factors = _mm512_permutexvar_ps(
+            _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
+            _mm512_castps128_ps512(_mm_loadu_ps(scales.as_ptr().add(k))),
+        );
+
+        finish::<MODE>(lo, hi, factors)
+    }
+}
+
+#[inline(always)]
+unsafe fn windows<const MODE: u8>(block: &[Block; 4]) -> Group {
+    unsafe {
+        // Read bytes 0..64, 68..132, 4..68 and 72..136. The low
+        // windows contain all four scales as well as the low halves.
+        let p = block.as_ptr().cast::<u8>();
+        let a = _mm512_loadu_si512(p.cast());
+        let b = _mm512_loadu_si512(p.add(68).cast());
+        let halves = core::mem::transmute::<[u8; 64], __m512i>(core::array::from_fn(|i| {
+            (i / 32 * 64 + i % 32 / 16 * 34 + i % 16 + 2) as u8
+        }));
+        let lo = _mm512_permutex2var_epi8(a, halves, b);
+        let hi = _mm512_permutex2var_epi8(
+            _mm512_loadu_si512(p.add(4).cast()),
+            _mm512_add_epi8(halves, _mm512_set1_epi8(12)),
+            _mm512_loadu_si512(p.add(72).cast()),
+        );
+        let idx = core::mem::transmute::<[i16; 32], __m512i>(core::array::from_fn(|i| {
+            [0, 17, 32, 49][i % 16 / 4]
+        }));
+        let factors = _mm512_cvtph_ps(_mm512_castsi512_si256(_mm512_permutex2var_epi16(a, idx, b)));
+        finish::<MODE>(lo, hi, factors)
+    }
+}
+
+#[inline(always)]
+unsafe fn finish<const MODE: u8>(lo: __m512i, hi: __m512i, factors: __m512) -> Group {
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let bias = _mm512_set1_epi8(12);
         let corr = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, bias, lo), bias, hi);
         // All four rows use the same Q8 input. Prepare either the signed
         // accumulator seed or the total correction for each 32-value block.
@@ -66,11 +103,6 @@ unsafe fn group<const MODE: u8>(x: &[Block], scales: &[f32], k: usize) -> Group 
             }
             _ => corr,
         };
-        let factors = _mm512_permutexvar_ps(
-            _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
-            _mm512_castps128_ps512(_mm_loadu_ps(scales.as_ptr().add(k))),
-        );
-
         Group {
             lo,
             hi,
@@ -119,7 +151,13 @@ fn prepared_panel<const K: usize, const G: usize, const MODE: u8, const PF: u8>(
 // Keep per-column Q8 permutations and corrections live across a worker's
 // row range. The routed destinations need not be adjacent.
 #[inline(never)]
-unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>(
+unsafe fn shared<
+    const WINDOWS: bool,
+    const K: usize,
+    const G: usize,
+    const N: usize,
+    const MODE: u8,
+>(
     w: *const u8,
     inputs: *const *const Block,
     outputs: *const *mut f32,
@@ -137,6 +175,10 @@ unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>
         for c in 0..N {
             let x = &*(*inputs.add(c)).cast::<[Block; K]>();
             for (g, block) in x.as_chunks::<4>().0.iter().enumerate() {
+                if WINDOWS {
+                    ptr.add(c * G + g).write(windows::<MODE>(block));
+                    continue;
+                }
                 let scales: [f32; 4] = core::array::from_fn(|i| block[i].factor());
                 ptr.add(c * G + g).write(group::<MODE>(block, &scales, 0));
             }
@@ -169,6 +211,17 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
+    unsafe { shared_impl::<true>(w, inputs, outputs, n, k, cols) }
+}
+
+unsafe fn shared_impl<const WINDOWS: bool>(
+    w: *const u8,
+    inputs: *const *const Block,
+    outputs: *const *mut f32,
+    n: usize,
+    k: usize,
+    cols: usize,
+) -> bool {
     if !super::use_raw4()
         || n == 0
         || n % 16 != 0
@@ -179,9 +232,9 @@ pub(super) unsafe fn shared_job(
     macro_rules! run {
         ($k:literal,$g:literal,$n:literal) => {{
             if super::raw4_cpu(false) {
-                shared::<$k, $g, $n, 7>(w, inputs, outputs, n)
+                shared::<WINDOWS, $k, $g, $n, 7>(w, inputs, outputs, n)
             } else {
-                shared::<$k, $g, $n, 6>(w, inputs, outputs, n)
+                shared::<WINDOWS, $k, $g, $n, 6>(w, inputs, outputs, n)
             }
         }};
     }
@@ -956,7 +1009,7 @@ fn profile_shared_widths() {
             })
         });
         let inputs = x.each_ref().map(|a| a.as_ptr());
-        for cols in 4..=8 {
+        for cols in 2..=8 {
             for span in [16, 128, rows] {
                 let mut outputs =
                     core::array::from_fn::<_, 2, _>(|_| vec![-9999f32; 8 * (rows + 2)]);
@@ -982,38 +1035,14 @@ fn profile_shared_widths() {
                                             cols
                                         ));
                                     } else {
-                                        let mut buf = [0f32; 128];
-                                        for t in (0..span).step_by(16) {
-                                            let w = expert[(r + t) * K * 17..].as_ptr();
-                                            if cols == 8 && !super::qrox_nano_join(K, cols) {
-                                                for c in [0, 4] {
-                                                    super::qrox_mxfp4_batch(
-                                                        w,
-                                                        inputs.as_ptr().add(c),
-                                                        buf.as_mut_ptr().add(16 * c),
-                                                        16,
-                                                        K,
-                                                        4,
-                                                    );
-                                                }
-                                            } else {
-                                                super::qrox_mxfp4_batch(
-                                                    w,
-                                                    inputs.as_ptr(),
-                                                    buf.as_mut_ptr(),
-                                                    16,
-                                                    K,
-                                                    cols,
-                                                );
-                                            }
-                                            for c in 0..cols {
-                                                core::ptr::copy_nonoverlapping(
-                                                    buf.as_ptr().add(16 * c),
-                                                    ptrs[c].add(t),
-                                                    16,
-                                                );
-                                            }
-                                        }
+                                        assert!(shared_impl::<false>(
+                                            expert[r * K * 17..].as_ptr(),
+                                            inputs.as_ptr(),
+                                            ptrs.as_ptr(),
+                                            span,
+                                            K,
+                                            cols
+                                        ));
                                     }
                                 }
                             }
