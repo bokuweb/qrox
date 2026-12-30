@@ -180,6 +180,7 @@ unsafe fn shared<
     const N: usize,
     const MODE: u8,
     const LAYOUT: u8,
+    const EXPANDED: bool,
 >(
     w: *const u8,
     inputs: *const *const Block,
@@ -211,7 +212,7 @@ unsafe fn shared<
         let bytes = 4 * K * 17;
         for (r, tile) in weights.chunks_exact(bytes).enumerate() {
             let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
-            let v = project_many::<K, N, MODE, 2, false, 0, LAYOUT>(
+            let v = project_many::<K, N, MODE, 2, EXPANDED, 0, LAYOUT>(
                 tile,
                 [&[]; N],
                 &[[0.; K]; N],
@@ -238,10 +239,10 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
-    shared_dispatch::<true, SELECTED>(w, inputs, outputs, n, k, cols)
+    shared_dispatch::<true, SELECTED, false>(w, inputs, outputs, n, k, cols)
 }
 
-unsafe fn shared_dispatch<const AUTO: bool, const LAYOUT: u8>(
+unsafe fn shared_dispatch<const AUTO: bool, const LAYOUT: u8, const EXPANDED: bool>(
     w: *const u8,
     inputs: *const *const Block,
     outputs: *const *mut f32,
@@ -270,15 +271,15 @@ unsafe fn shared_dispatch<const AUTO: bool, const LAYOUT: u8>(
                 _ => false,
             };
             if LAYOUT == SELECTED && zen5 && paired {
-                shared::<$k, $g, $n, 8, PAIRS>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 8, PAIRS, EXPANDED>(w, inputs, outputs, n)
             } else if LAYOUT == SELECTED && !zen5 && !($k == 24 && $n == 2 && n == 16) {
-                shared::<$k, $g, $n, 6, PAIRS>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 6, PAIRS, EXPANDED>(w, inputs, outputs, n)
             } else if AUTO && zen5 && !($k == 24 && n == 16 && matches!($n, 2 | 7)) {
-                shared::<$k, $g, $n, 8, LAYOUT>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 8, LAYOUT, EXPANDED>(w, inputs, outputs, n)
             } else if zen5 {
-                shared::<$k, $g, $n, 7, LAYOUT>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 7, LAYOUT, EXPANDED>(w, inputs, outputs, n)
             } else {
-                shared::<$k, $g, $n, 6, LAYOUT>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 6, LAYOUT, EXPANDED>(w, inputs, outputs, n)
             }
         }};
     }
@@ -1429,7 +1430,7 @@ fn profile_queue() {
                                         let out = multi.each_mut().map(|y| y.as_mut_ptr());
                                         if unsafe {
                                             let kernel = if mode == 25 {
-                                                shared_dispatch::<false, 0>
+                                                shared_dispatch::<false, 0, false>
                                             } else {
                                                 shared_job
                                             };
@@ -1637,6 +1638,12 @@ fn profile_pairs() {
     }
 }
 
+#[test]
+#[ignore = "AMD shared MXFP4 exponent extraction"]
+fn profile_shared_exponents() {
+    compare_shared(false, SELECTED);
+}
+
 #[cfg(test)]
 fn compare_shared(narrow: bool, layout: u8) {
     extern crate std;
@@ -1661,7 +1668,11 @@ fn compare_shared(narrow: bool, layout: u8) {
             })
         });
         let inputs = x.each_ref().map(|a| a.as_ptr());
-        let first = if narrow || layout == PAIRS { 2 } else { 4 };
+        let first = if narrow || layout == PAIRS || layout == SELECTED {
+            2
+        } else {
+            4
+        };
         for cols in (first..=8).chain((K == 24).then_some(16)) {
             if layout == PAIRS && cols % 4 < 2 {
                 continue;
@@ -1682,18 +1693,24 @@ fn compare_shared(narrow: bool, layout: u8) {
                                 });
                                 unsafe {
                                     if layout != 0 {
-                                        let kernel = if layout == PAIRS {
+                                        let kernel = if layout == SELECTED {
                                             if mode == 0 {
-                                                shared_dispatch::<true, ORDERED>
+                                                shared_dispatch::<true, SELECTED, false>
                                             } else {
-                                                shared_dispatch::<true, PAIRS>
+                                                shared_dispatch::<true, SELECTED, true>
+                                            }
+                                        } else if layout == PAIRS {
+                                            if mode == 0 {
+                                                shared_dispatch::<true, ORDERED, false>
+                                            } else {
+                                                shared_dispatch::<true, PAIRS, false>
                                             }
                                         } else if mode == 0 {
-                                            shared_dispatch::<true, 0>
+                                            shared_dispatch::<true, 0, false>
                                         } else if layout == ORDERED {
-                                            shared_dispatch::<true, ORDERED>
+                                            shared_dispatch::<true, ORDERED, false>
                                         } else {
-                                            shared_dispatch::<true, 1>
+                                            shared_dispatch::<true, 1, false>
                                         };
                                         assert!(kernel(
                                             expert[r * K * 17..].as_ptr(),
@@ -1704,7 +1721,7 @@ fn compare_shared(narrow: bool, layout: u8) {
                                             cols
                                         ));
                                     } else if narrow && mode == 0 {
-                                        assert!(shared_dispatch::<false, 0>(
+                                        assert!(shared_dispatch::<false, 0, false>(
                                             expert[r * K * 17..].as_ptr(),
                                             inputs.as_ptr(),
                                             ptrs.as_ptr(),
@@ -1713,7 +1730,7 @@ fn compare_shared(narrow: bool, layout: u8) {
                                             cols
                                         ));
                                     } else if mode == 1 {
-                                        assert!(shared_dispatch::<true, 0>(
+                                        assert!(shared_dispatch::<true, 0, false>(
                                             expert[r * K * 17..].as_ptr(),
                                             inputs.as_ptr(),
                                             ptrs.as_ptr(),
@@ -1785,7 +1802,9 @@ fn compare_shared(narrow: bool, layout: u8) {
                     a.sort_unstable_by(f64::total_cmp);
                     a[4]
                 });
-                let name = if layout == PAIRS {
+                let name = if layout == SELECTED {
+                    "exponents"
+                } else if layout == PAIRS {
                     "pairs"
                 } else if layout == 2 {
                     "transpose"
