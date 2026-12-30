@@ -105,7 +105,11 @@ fn prepared_panel<const K: usize, const G: usize, const MODE: u8, const PF: u8>(
         .zip(out.chunks_exact_mut(4))
         .enumerate()
     {
-        let next = r + if PF == 3 { 2 } else { 1 };
+        let next = r + if PF == 3 || (PF == 5 && K == 24) {
+            2
+        } else {
+            1
+        };
         let ahead = weights.get(next * bytes..(next + 1) * bytes).unwrap_or(&[]);
         let v = unsafe { project_many::<K, 1, MODE, PF>(tile, [&[]], &[[0.; K]], ahead, groups) };
         y.copy_from_slice(&v[0]);
@@ -204,7 +208,18 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8, const PF:
             // PF=0 is the original policy. The test variants skip hints (1)
             // or request one (2) or two (3) whole panels ahead, within this job.
             let hint = PF >= 2 || (PF == 0 && (MODE == 2 || MODE == 3 || (MODE >= 4 && K == 128)));
-            if hint && ahead.len() == 4 * K * 17 {
+            if PF == 4 || PF == 5 {
+                // Follow all four input streams, wrapping to the same row
+                // of the next panel only while it belongs to this job.
+                let cursor = k + if PF == 4 { 24 } else { 48 };
+                let src = if cursor < K { tile } else { ahead };
+                if src.len() == 4 * K * 17 {
+                    for row in 0..4 {
+                        let offset = (row * K + cursor % K) * 17;
+                        _mm_prefetch::<_MM_HINT_T0>(src.as_ptr().add(offset).cast());
+                    }
+                }
+            } else if hint && ahead.len() == 4 * K * 17 {
                 for i in 0..4 {
                     let offset = if MODE != 3 {
                         (k + i) * 17 * 4
@@ -533,7 +548,14 @@ fn profile_queue() {
             }
         }
         if super::use_raw4() {
-            for kernel in [job, job_prefetch::<1>, job_prefetch::<2>, job_prefetch::<3>] {
+            for kernel in [
+                job,
+                job_prefetch::<1>,
+                job_prefetch::<2>,
+                job_prefetch::<3>,
+                job_prefetch::<4>,
+                job_prefetch::<5>,
+            ] {
                 let mut rows = vec![f32::NAN; tiles * 16 + 2];
                 assert!(unsafe {
                     kernel(
@@ -562,7 +584,7 @@ fn profile_queue() {
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        const MODES: usize = 16;
+        const MODES: usize = 18;
         let mut times = [[0.; 15]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
@@ -600,6 +622,8 @@ fn profile_queue() {
                                                 12 => job_prefetch::<1>,
                                                 13 => job_prefetch::<2>,
                                                 14 => job_prefetch::<3>,
+                                                16 => job_prefetch::<4>,
+                                                17 => job_prefetch::<5>,
                                                 _ => job_mode::<5, 0>,
                                             };
                                             kernel(
@@ -662,13 +686,13 @@ fn profile_queue() {
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms] =
+        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48] =
             times.map(|mut t| {
                 t.sort_by(f64::total_cmp);
                 t[7]
             });
         let mb = (experts * tiles * K * 272) as f64 / 1e6;
-        println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3}", mb/scan_ms,mb/selected);
+        println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3}", mb/scan_ms,mb/selected);
         println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} selected_ms={selected:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
     }
     for partitions in [
