@@ -2393,6 +2393,28 @@ fn nano_wide_matches_independent_columns() {
     }
 }
 
+/// Return the AMD family shared by the Nano launcher and Q8 dispatch.
+/// Callers check the required instruction set separately.
+pub fn nano_amd_family() -> Option<u32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::__cpuid;
+        let id = __cpuid(0);
+        if id.eax >= 1
+            && [id.ebx, id.edx, id.ecx]
+                .map(u32::to_le_bytes)
+                .as_flattened()
+                == b"AuthenticAMD"
+        {
+            let sig = __cpuid(1).eax;
+            if (sig >> 8) & 15 == 15 {
+                return Some(15 + ((sig >> 20) & 255));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512vnni",

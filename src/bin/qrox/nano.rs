@@ -110,6 +110,65 @@ fn supported() -> bool {
     }
 }
 
+// The parallel launcher has already checked Nano 95B and AVX-512 support.
+// Preserve explicit settings and leave speculative replay independently opt-in.
+fn configure_gdp(cmd: &mut Command, family: Option<u32>, present: impl Fn(&str) -> bool) {
+    let speculative = cmd.get_args().any(|arg| {
+        let flag = arg
+            .to_str()
+            .unwrap_or_default()
+            .split('=')
+            .next()
+            .unwrap_or_default();
+        flag.starts_with("--spec-") || matches!(flag, "-md" | "--model-draft")
+    });
+    if matches!(family, Some(0x19 | 0x1a))
+        && !speculative
+        && ![
+            "QROX_NANO_GDP",
+            "LLAMA_ARG_SPEC_TYPE",
+            "LLAMA_ARG_SPEC_DRAFT_MODEL",
+        ]
+        .into_iter()
+        .any(present)
+    {
+        cmd.env("QROX_NANO_GDP", "1");
+    }
+}
+
+#[test]
+fn gdp_defaults_only_for_regular_amd_parallel_decode() {
+    for arg in [
+        "--spec-type",
+        "--spec-type=draft-mtp",
+        "--spec-draft-model",
+        "-md",
+        "--model-draft",
+    ] {
+        let mut cmd = Command::new("llama-server");
+        cmd.arg(arg);
+        configure_gdp(&mut cmd, Some(0x1a), |_| false);
+        assert_eq!(cmd.get_envs().count(), 0);
+    }
+    for family in [None, Some(0x19), Some(0x1a), Some(0x1b)] {
+        for key in [
+            "",
+            "QROX_NANO_GDP",
+            "LLAMA_ARG_SPEC_TYPE",
+            "LLAMA_ARG_SPEC_DRAFT_MODEL",
+        ] {
+            let mut cmd = Command::new("llama-server");
+            configure_gdp(&mut cmd, family, |name| name == key);
+            let value = cmd.get_envs().find(|(k, _)| *k == "QROX_NANO_GDP");
+            let enabled = key.is_empty() && matches!(family, Some(0x19) | Some(0x1a));
+            assert_eq!(
+                value.map(|(_, v)| v),
+                enabled.then_some(Some(std::ffi::OsStr::new("1")))
+            );
+        }
+    }
+}
+
 pub fn serve(file: &str, slots: Option<String>, extra: Option<Vec<String>>) -> io::Result<()> {
     let parallel = extra.is_some();
     if parallel && slots.is_none() {
@@ -284,6 +343,9 @@ pub fn serve(file: &str, slots: Option<String>, extra: Option<Vec<String>>) -> i
             std::env::var_os("QROX_NANO_DOT16").as_deref(),
             std::env::var_os("QROX_NANO_PROFILE").as_deref(),
         )?;
+        configure_gdp(&mut cmd, qrox::q8::nano_amd_family(), |key| {
+            std::env::var_os(key).is_some()
+        });
     }
     Err(cmd.exec())
 }

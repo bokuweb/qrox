@@ -258,21 +258,10 @@ pub(super) fn cpu() -> Cpu {
     static CPU: AtomicU8 = AtomicU8::new(0);
     match CPU.load(Ordering::Relaxed) {
         0 => {
-            let id = __cpuid(0);
-            let model = if id.eax >= 1
-                && [id.ebx, id.edx, id.ecx]
-                    .map(u32::to_le_bytes)
-                    .as_flattened()
-                    == b"AuthenticAMD"
-            {
-                let sig = __cpuid(1).eax;
-                match ((sig >> 8) & 15, (sig >> 20) & 255) {
-                    (15, 10) => Cpu::Amd19,
-                    (15, 11) => Cpu::Amd1a,
-                    _ => Cpu::Other,
-                }
-            } else {
-                Cpu::Other
+            let model = match super::nano_amd_family() {
+                Some(0x19) => Cpu::Amd19,
+                Some(0x1a) => Cpu::Amd1a,
+                _ => Cpu::Other,
             };
             CPU.store(model as u8, Ordering::Relaxed);
             model
