@@ -1275,3 +1275,69 @@ fn profile_worker() {
         weights.len() * 34
     );
 }
+#[test]
+#[ignore = "compare single-column dispatch on streaming 32-way weight slices"]
+fn profile_single_slices() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    let block = |i: usize| Block {
+        scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
+    };
+    // Keep the working set above L3 even for narrow projections.
+    let weights: Vec<_> = (0..(128 << 20) / 34).map(block).collect();
+    for (k, n) in [
+        (24, 96),
+        (48, 96),
+        (96, 24),
+        (96, 48),
+        (96, 96),
+        (96, 128),
+        (96, 144),
+        (96, 288),
+        (96, 384),
+        (96, 8192),
+        (128, 96),
+        (384, 96),
+    ] {
+        let x: Vec<_> = (0..k).map(|i| block(137 * i)).collect();
+        let tiles = weights.len() / (k * n);
+        let mut ys = [vec![f32::NAN; n * tiles], vec![f32::NAN; n * tiles]];
+        let mut times = [[0.; 9]; 2];
+        for r in 0..11 {
+            for m in [r % 2, 1 - r % 2] {
+                let start = Instant::now();
+                for (w, y) in weights.chunks_exact(k * n).zip(ys[m].chunks_exact_mut(n)) {
+                    if m == 0 {
+                        if k == 96 {
+                            one(w, x.as_slice().try_into().unwrap(), y);
+                        } else if !one_extra(cpu(), w, &x, y) {
+                            assert!(matvec(w, &x, y));
+                        }
+                    } else {
+                        assert!(matvec_rows::<1>(w, &x, y));
+                    }
+                }
+                let elapsed = start.elapsed().as_secs_f64() * 1e3;
+                black_box(&ys[m]);
+                if r >= 2 {
+                    times[m][r - 2] = elapsed;
+                }
+            }
+            if r == 0 {
+                assert!(ys[0]
+                    .iter()
+                    .zip(&ys[1])
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        let [old, r1] = times.map(|mut t| {
+            t.sort_unstable_by(f64::total_cmp);
+            t[4]
+        });
+        println!(
+            "slice k={k} n={n} tiles={tiles} old_ms={old:.3} r1_ms={r1:.3} gain={:.3}",
+            old / r1
+        );
+    }
+}
