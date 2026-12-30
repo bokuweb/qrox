@@ -3,6 +3,7 @@
 //! With --group, concatenate prompt/completion pairs, one per concurrent slot.
 //! --ragged N also estimates merged graphs and extra recurrent positions.
 //! --refill N starts the next waiting pair on the step after a slot finishes.
+//! --order MODE reads one prompt per line and emits zero-based dispatch indices.
 //! Never expose future output to the drafter. No model or server needed.
 use qrox::nano_copy::continuation;
 
@@ -106,11 +107,11 @@ fn simulate_policy(
 
 /// Approximate recurrent graph counts by distinct verification widths per step.
 /// All slots start together. Count rejected positions, without checkpoint restores.
-fn refill(active: &mut [usize], finished: &[usize], next: &mut usize) {
+fn refill(active: &mut [usize], finished: &[usize], next: &mut impl Iterator<Item = usize>) {
     for i in active {
-        if finished[*i] != 0 && *next < finished.len() {
-            *i = *next;
-            *next += 1;
+        if finished[*i] != 0 {
+            let Some(id) = next.next() else { break };
+            *i = id;
         }
     }
 }
@@ -118,14 +119,14 @@ fn refill(active: &mut [usize], finished: &[usize], next: &mut usize) {
 #[test]
 fn refill_keeps_live_requests_and_drains_in_order() {
     let mut active = [0, 1, 2];
-    let mut next = 3;
+    let mut next = [3, 4, 5].into_iter();
     refill(&mut active, &[1, 0, 1, 0, 0, 0], &mut next);
     assert_eq!(active, [3, 1, 4]);
     refill(&mut active, &[1, 2, 1, 0, 2, 0], &mut next);
     assert_eq!(active, [3, 5, 4]);
-    assert_eq!(next, 6);
+    assert_eq!(next.len(), 0);
     refill(&mut active, &[1, 2, 1, 3, 2, 3], &mut next);
-    assert_eq!(next, 6);
+    assert_eq!(next.len(), 0);
 }
 
 fn record_widths(rows: &[u32], merged: bool, counts: &mut [usize; 257]) {
@@ -318,13 +319,36 @@ fn quote_batch_requires_every_active_slot() {
     }
 }
 
+// Order only by prompt IDs. Stable ties retain arrival order even if the
+// completions differ. The permutation maps dispatch index to original ID.
+fn dispatch_order(prompts: &[&[i32]], mode: &str) -> Result<Vec<usize>, &'static str> {
+    let mut order: Vec<_> = (0..prompts.len()).collect();
+    match mode {
+        "fifo" => (),
+        "prefix" => order.sort_by_key(|&i| prompts[i]),
+        "suffix" => order.sort_by(|&a, &b| prompts[a].iter().rev().cmp(prompts[b].iter().rev())),
+        "length" => order.sort_by_key(|&i| prompts[i].len()),
+        _ => return Err("expected fifo, prefix, suffix or length"),
+    }
+    Ok(order)
+}
+
+#[test]
+fn schedule_preserves_equal_prompts_and_numeric_order() {
+    let prompts: &[&[i32]] = &[&[10, 1], &[2, 3], &[10, 1], &[1]];
+    assert_eq!(dispatch_order(prompts, "prefix").unwrap(), [3, 1, 0, 2]);
+    assert_eq!(dispatch_order(prompts, "suffix").unwrap(), [3, 0, 2, 1]);
+    assert_eq!(dispatch_order(prompts, "length").unwrap(), [3, 0, 1, 2]);
+    assert!(dispatch_order(prompts, "unknown").is_err());
+}
+
 fn replay_groups(
     ragged: bool,
     limit: usize,
     input: &str,
     ids: &[i32; 1110],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let costs = if ragged {
+    let costs = if limit <= 8 {
         std::env::var_os("QROX_REPLAY_HEAD_LOG")
             .map(std::fs::read_to_string)
             .transpose()?
@@ -334,6 +358,9 @@ fn replay_groups(
     } else {
         None
     };
+    let trace_widths = ragged
+        || costs.is_some()
+        || (limit <= 8 && std::env::var_os("QROX_REPLAY_WIDTHS").is_some());
     let mut lines = input.lines();
     let mut slots = Vec::new();
     while let Some(prompt) = lines.next() {
@@ -353,6 +380,14 @@ fn replay_groups(
     if slots.is_empty() || limit == 0 {
         return Err("no slots".into());
     }
+    let mode = std::env::var("QROX_REPLAY_ORDER").unwrap_or_else(|_| "fifo".into());
+    let order = dispatch_order(
+        &slots
+            .iter()
+            .map(|(tokens, start)| &tokens[..*start])
+            .collect::<Vec<_>>(),
+        &mode,
+    )?;
     let trace_misses = std::env::var_os("QROX_REPLAY_MISSES").is_some();
     let quote_batch = std::env::var("QROX_NANO_QUOTE_BATCH").as_deref() == Ok("1");
     for policy in [
@@ -375,8 +410,8 @@ fn replay_groups(
         let mut finished = vec![0; slots.len()];
         let mut pos: Vec<_> = slots.iter().map(|s| s.1).collect();
         let (mut steps, mut graphs, mut positions, mut accepted, mut rejected) = (0, 0, 0, 0, 0);
-        let mut next = limit.min(slots.len());
-        let mut active: Vec<_> = (0..next).collect();
+        let mut next = order.iter().copied();
+        let mut active: Vec<_> = next.by_ref().take(limit).collect();
         loop {
             let mut drafts = Vec::new();
             for &i in &active {
@@ -431,7 +466,7 @@ fn replay_groups(
                     _ => minimum,
                 };
                 widths |= 1 << keep;
-                if ragged {
+                if trace_widths {
                     rows[slot] = (keep + 1) as u32;
                 }
                 let target = &slots[i].0[pos[i] + 1..];
@@ -455,16 +490,20 @@ fn replay_groups(
                 rejected += keep - hit;
                 positions += keep + 1;
             }
-            if ragged {
+            if trace_widths {
                 let rows = &rows[..lengths.len()];
-                let width = merged_width(
-                    rows,
-                    if matches!(policy, "cap8" | "cap8-panel") {
-                        8
-                    } else {
-                        4
-                    },
-                );
+                let width = if ragged {
+                    merged_width(
+                        rows,
+                        if matches!(policy, "cap8" | "cap8-panel") {
+                            8
+                        } else {
+                            4
+                        },
+                    )
+                } else {
+                    0
+                };
                 record_widths(rows, width != 0, &mut counts);
                 if width != 0 {
                     saved += widths.count_ones() - 1;
@@ -479,7 +518,7 @@ fn replay_groups(
             print!("graphs={} saved={saved} padding={padding} ", graphs - saved);
         }
         print!("{policy} steps={steps} widths={graphs} positions={positions} accepted={accepted} rejected={rejected}");
-        if ragged {
+        if trace_widths {
             let passes = panel_passes(&counts);
             assert_eq!(counts.iter().sum::<usize>(), (graphs - saved) as usize);
             print!(" passes={passes}");
@@ -500,6 +539,27 @@ fn replay_groups(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let [flag, mode] = std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        if flag == "--order" {
+            let prompts = std::io::stdin()
+                .lines()
+                .map(|line| -> Result<Vec<i32>, Box<dyn std::error::Error>> {
+                    let tokens = line?
+                        .split_whitespace()
+                        .map(str::parse)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if tokens.is_empty() {
+                        return Err("empty prompt".into());
+                    }
+                    Ok(tokens)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            for i in dispatch_order(&prompts.iter().map(Vec::as_slice).collect::<Vec<_>>(), mode)? {
+                println!("{i}");
+            }
+            return Ok(());
+        }
+    }
     let ids = std::env::var_os("QROX_DECIMAL_IDS")
         .map(std::fs::read_to_string)
         .transpose()?
@@ -544,7 +604,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [flag] if flag == "--checkpoint" => true,
         _ => {
             return Err(
-                "usage: nano_replay [--checkpoint | --group | --refill N | --ragged N]".into(),
+                "usage: nano_replay [--order fifo|prefix|suffix|length | --checkpoint | --group | --refill N | --ragged N]".into(),
             )
         }
     };
