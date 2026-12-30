@@ -3,6 +3,8 @@ use super::{json, peak_rss_bytes, post_json, Command, Instant, Result, Server, T
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 
+const GGML_EXPERT: &str = "Nano ggml expert active";
+const RUST_EXPERT: &str = "Rust MXFP4 expert tiles active";
 const RANGE_UP: &str = "Rust Nano Q8 range active k=768 lanes=1 ";
 const RANGE_DOWN: &str = "Rust Nano Q8 range active k=4096 lanes=10 ";
 
@@ -15,7 +17,8 @@ fn log_paths(reader: impl BufRead) -> std::io::Result<Value> {
         for marker in [
             RANGE_UP,
             RANGE_DOWN,
-            "Rust MXFP4 expert tiles active",
+            GGML_EXPERT,
+            RUST_EXPERT,
             "Rust Nano dot16 active",
             "Rust Nano Q8 ",
             "Rust Nano packed16",
@@ -162,17 +165,47 @@ fn accuracy(port: u16) -> Result<usize> {
         .count())
 }
 
-fn variants(round: usize, ranges: bool) -> Vec<&'static str> {
+fn variants(round: usize, extra: Option<&'static str>) -> Vec<&'static str> {
     let mut order = vec!["base", "qrox"];
-    if ranges {
-        order.push("qrox-range");
+    if let Some(name) = extra {
+        order.push(name);
         order.rotate_left(round % 3);
     }
-    let cycle = if ranges { round / 3 } else { round };
+    let cycle = if extra.is_some() { round / 3 } else { round };
     if cycle % 2 == 1 {
         order.reverse();
     }
     order
+}
+
+fn expert_observed(markers: &Value, ggml: bool) -> bool {
+    let seen = |name: &str| {
+        markers
+            .as_array()
+            .is_some_and(|m| m.iter().any(|v| v.as_str() == Some(name)))
+    };
+    seen(GGML_EXPERT) == ggml && seen(RUST_EXPERT) != ggml
+}
+
+#[test]
+fn expert_comparison_requires_one_matching_backend() {
+    let ggml = "qrox: Nano ggml expert active rows=8";
+    let rust = "qrox: Rust MXFP4 expert tiles active isa=avx512vnni+vbmi-raw4";
+    for want in [false, true] {
+        assert!(!expert_observed(&json!([]), want));
+        assert!(!expert_observed(
+            &log_paths(format!("{ggml}\n{rust}").as_bytes()).unwrap(),
+            want
+        ));
+        assert_eq!(
+            expert_observed(&log_paths(ggml.as_bytes()).unwrap(), want),
+            want
+        );
+        assert_ne!(
+            expert_observed(&log_paths(rust.as_bytes()).unwrap(), want),
+            want
+        );
+    }
 }
 
 fn range_observed(markers: &Value) -> bool {
@@ -199,11 +232,19 @@ pub(crate) fn run() -> Result<()> {
         return Err("invalid price, threads or rounds".into());
     }
     let ranges = args[0] == "nano" && std::env::var("QROX_PROBE_QUANT_RANGE").as_deref() == Ok("1");
+    let hybrid = args[0] == "nano" && std::env::var("QROX_PROBE_GGML_EXPERT").as_deref() == Ok("1");
+    let extra = match (ranges, hybrid) {
+        (true, true) => return Err("choose one Nano comparison at a time".into()),
+        (true, false) => Some("qrox-range"),
+        (false, true) => Some("qrox-ggml"),
+        _ => None,
+    };
     for round in 0..rounds {
-        for variant in variants(round, ranges) {
+        for variant in variants(round, extra) {
             let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
             let range = variant == "qrox-range";
-            let build = if range { "qrox" } else { variant };
+            let ggml = variant == "qrox-ggml";
+            let build = if range || ggml { "qrox" } else { variant };
             let mut cmd = Command::new(format!("build/{build}/bin/llama-server"));
             for (key, _) in std::env::vars_os() {
                 if key.to_string_lossy().starts_with("QROX_")
@@ -259,6 +300,9 @@ pub(crate) fn run() -> Result<()> {
                         cmd.env(format!("QROX_NANO_{key}"), "1");
                     }
                     cmd.env("QROX_NANO_PREPARE", "0");
+                    if ggml {
+                        cmd.env("QROX_NANO_GGML_EXPERT", "1");
+                    }
                     if range {
                         cmd.env("QROX_NANO_QUANT_RANGE", "1");
                     }
@@ -288,6 +332,13 @@ pub(crate) fn run() -> Result<()> {
             }
             let rss = peak_rss_bytes(&server.finish()?);
             let markers = paths.join().map_err(|_| "server log reader failed")??;
+            if hybrid && build == "qrox" {
+                if !expert_observed(&markers, ggml) {
+                    return Err(
+                        format!("unexpected expert backend for {variant}: {markers}").into(),
+                    );
+                }
+            }
             if range && !range_observed(&markers) {
                 return Err("missing Nano Q8 range confirmation for up or down".into());
             }
@@ -318,11 +369,14 @@ fn paths_require_runtime_confirmation() {
 
 #[test]
 fn range_trials_cover_all_orders_and_require_both_projections() {
-    assert_eq!(variants(1, false), ["qrox", "base"]);
-    let orders: std::collections::BTreeSet<_> = (0..6).map(|i| variants(i, true)).collect();
+    assert_eq!(variants(1, None), ["qrox", "base"]);
+    let orders: std::collections::BTreeSet<_> =
+        (0..6).map(|i| variants(i, Some("qrox-range"))).collect();
     assert_eq!(orders.len(), 6);
     for pos in 0..3 {
-        let seen: std::collections::BTreeSet<_> = (0..3).map(|i| variants(i, true)[pos]).collect();
+        let seen: std::collections::BTreeSet<_> = (0..3)
+            .map(|i| variants(i, Some("qrox-range"))[pos])
+            .collect();
         assert_eq!(seen.len(), 3);
     }
     let up = "qrox: Rust Nano Q8 range active k=768 lanes=1 cols=8";

@@ -42,6 +42,21 @@ minor_faults はサーバープロセスのページフォルト数。
 取得できない値は null。8 枠で遅くなった場合は同じ並列数の標準版と比較し、
 読み出しと major_faults が急増した試行を区別する。
 
+## AMD の Nano Expert 配置の切り分け
+
+```sh
+QROX_PROBE_GGML_EXPERT=1 "$bin/nano_probe" --cpu-pair nano "$NANO" "$USD" 32 3 >nano-experts.jsonl 2>nano-experts.log
+```
+
+標準版、通常の qrox、Q8 設定を維持して MXFP4 のみ ggml の
+再配置を許す qrox-ggml を順番を変えて実行する。qrox の 2 条件では
+Rust と ggml の Expert 実行ログが想定どおり排他的に出た場合のみ記録する。
+QROX_PROBE_QUANT_RANGE と併用不可。比較時は observed_markers の
+Q8 経路も確認する。再配置で起動時間、常駐量、ページキャッシュの使われ方も
+変わり得る。8 枠の wall_tok_s と server の差を合わせて見る。
+qrox-ggml のサーバー設定は QROX_NANO_GGML_EXPERT=1。通常は無効。
+PACK16 を同時指定すると PACK16 が優先される。
+
 ## AMD の Nano 入力量子化の比較
 
 ```sh

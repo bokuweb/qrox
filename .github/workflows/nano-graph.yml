@@ -92,7 +92,7 @@ jobs:
             set -o pipefail
             for trial in 1 2 3; do
               QROX_EXPERT_REPACK=1 build/nano-graph 4 2>&1 | tee build/repack.log
-              grep -q 'with mxfp4_8x8' build/repack.log
+              grep -q 'Nano ggml expert active rows=8' build/repack.log
               grep -q 'Rust MXFP4 expert tiles active' build/repack.log
               test "$(grep -c '^repack_compare ' build/repack.log)" -eq 14
             done

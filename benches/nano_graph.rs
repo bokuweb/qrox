@@ -69,10 +69,7 @@ fn main() {
     }
     if std::env::var_os("QROX_EXPERT_REPACK").is_some() {
         assert!(!pack && std::env::var_os("QROX_EXPERT_ONLY").is_some());
-        // Allow ggml's own MXFP4 repack traits, which the Nano Q8 overrides suppress.
-        for key in ["QROX_NANO_HEAD16", "QROX_NANO_BODY16", "QROX_NANO_RETURN16"] {
-            std::env::remove_var(key);
-        }
+        std::env::set_var("QROX_NANO_GGML_EXPERT", "1");
     }
     let large = std::env::var("QROX_GRAPH_TAILS").as_deref() == Ok("large");
     let expert = unsafe {

@@ -2043,7 +2043,7 @@ index f188691..95f0f61 100644
          const int64_t i0     = ir % n_embd;
          const int64_t idst   = (ir / n_embd) % hc;
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..54ea59c 100644
+index 6624398..f226c0f 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -2127,7 +2127,7 @@ index 6624398..54ea59c 100644
                      size = GGML_PAD(size, sizeof(int64_t)); // + padding for next block.
  
                      const int64_t ne02 = op->src[0]->ne[2]; // n_as, n_expert
-@@ -4812,7 +4859,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4812,7 +4859,23 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
          const int n_ids = ids->ne[0]; // n_expert_used
          const int n_as  = ne02;       // n_expert
  
@@ -2137,12 +2137,22 @@ index 6624398..54ea59c 100644
 +#include "decode.inc"
 +
 +        constexpr bool nano = std::is_same<BLOC_TYPE, block_mxfp4>::value && NB_COLS == 16;
++        if constexpr (std::is_same<BLOC_TYPE, block_mxfp4>::value && NB_COLS != 16) {
++            static const bool logged = []() {
++                const char * hybrid = std::getenv("QROX_NANO_GGML_EXPERT");
++                if (hybrid && !std::strcmp(hybrid, "1")) {
++                    fprintf(stderr, "qrox: Nano ggml expert active rows=%d\n", int(NB_COLS));
++                }
++                return true;
++            }();
++            GGML_UNUSED(logged);
++        }
 +        const bool prepare = nano && ne12 >= 4 && qrox_prepare_enabled();
 +        const size_t nbw1 = ggml_row_size(PARAM_TYPE, ne10) + (prepare ? ne10/32 * 8 : 0);
          const size_t nbw2 = nbw1*ne11;
          const size_t nbw3 = nbw2*ne12;
  
-@@ -4833,12 +4886,32 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4833,12 +4896,32 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
          auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
          struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
  
@@ -2181,7 +2191,7 @@ index 6624398..54ea59c 100644
              }
          }
  
-@@ -4869,8 +4942,35 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4869,8 +4952,35 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
  
          ggml_barrier(params->threadpool);
  
@@ -2219,7 +2229,7 @@ index 6624398..54ea59c 100644
              const int64_t cne1 = matrix_row_counts[cur_a];
  
              if (cne1 == 0) {
-@@ -4882,21 +4982,91 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4882,21 +4992,91 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
              //const int64_t nr0 = ne01; // src0 rows
              const int64_t nr1 = cne1; // src1 rows
  
@@ -2322,7 +2332,7 @@ index 6624398..54ea59c 100644
                  struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
  
                  const int id = row_mapping.i1;  // selected expert index
-@@ -4909,6 +5079,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4909,6 +5089,12 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
  
                  const auto * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
  
@@ -2335,7 +2345,7 @@ index 6624398..54ea59c 100644
                  gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
                      ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
                      src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
-@@ -4924,9 +5100,103 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +5110,111 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
@@ -2386,7 +2396,15 @@ index 6624398..54ea59c 100644
 +        // Keep the other weights on the regular CPU path, as with --no-repack.
 +        return nullptr;
 +    }
-+    if (head16 || body16) return nullptr;
++    if (head16 || body16) {
++        // Isolate the expert layout while retaining the same Rust Q8 projections.
++        static const char * hybrid = std::getenv("QROX_NANO_GGML_EXPERT");
++        if (!hybrid || std::strcmp(hybrid, "1") || cur->type != GGML_TYPE_MXFP4 ||
++            ggml_n_dims(cur) != 3 || !ggml_is_contiguous(cur) ||
++            !((cur->ne[0] == 768 && cur->ne[1] == 4096) || (cur->ne[0] == 4096 && cur->ne[1] == 768))) {
++            return nullptr;
++        }
++    }
 +    static const ggml::cpu::repack::qrox_bf16 bf;
 +    static const char *b16=std::getenv("QROX_BF16");
 +    if (b16 && (
@@ -2439,7 +2457,7 @@ index 6624398..54ea59c 100644
      // instance for Q1_0
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
-@@ -5265,7 +5535,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+@@ -5265,7 +5553,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
                             /* .alloc_buffer_n       = */ nullptr,
                             /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
                             /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX
@@ -2450,7 +2468,7 @@ index 6624398..54ea59c 100644
                             /* .get_alloc_size_n     = */ NULL,
                             /* .is_host              = */ nullptr,
                             },
-@@ -5275,3 +5547,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+@@ -5275,3 +5565,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
  
      return &ggml_backend_cpu_buffer_type_repack;
  }
@@ -3066,7 +3084,7 @@ index cb00a9f..5544987 100644
          cell.seq_id.clear();
          for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index 43d001b..767a5f9 100644
+index 43d001b..481ea85 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -10,6 +10,11 @@
@@ -3081,7 +3099,7 @@ index 43d001b..767a5f9 100644
  #include <cstring>
  #include <future>
  #include <regex>
-@@ -1595,9 +1600,40 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
+@@ -1595,9 +1600,42 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
      }
  }
  
@@ -3089,7 +3107,9 @@ index 43d001b..767a5f9 100644
 +static bool qrox_stream_pack16(const llama_model_loader & loader) {
 +    const char * pack = std::getenv("QROX_NANO_PACK16");
 +    const char * stream = std::getenv("QROX_NANO_STREAM_PACK");
-+    return pack && (!std::strcmp(pack, "1") || !std::strcmp(pack, "test-scalar")) &&
++    const char * hybrid = std::getenv("QROX_NANO_GGML_EXPERT");
++    return ((pack && (!std::strcmp(pack, "1") || !std::strcmp(pack, "test-scalar"))) ||
++            (hybrid && !std::strcmp(hybrid, "1"))) &&
 +           (!stream || std::strcmp(stream, "0")) && loader.get_arch() == LLM_ARCH_NEMOCHONK;
 +}
 +
@@ -3105,7 +3125,7 @@ index 43d001b..767a5f9 100644
 +    if (madvise(data + skip, len, MADV_DONTNEED) != 0) {
 +        LLAMA_LOG_WARN("qrox: could not release packed source pages\n");
 +    } else {
-+        LLAMA_LOG_DEBUG("qrox: packed16 source advised %zu bytes\n", len);
++        LLAMA_LOG_DEBUG("qrox: packed source advised %zu bytes\n", len);
 +    }
 +}
 +#endif
@@ -3116,13 +3136,13 @@ index 43d001b..767a5f9 100644
 +#if defined(__linux__) || defined(__APPLE__)
 +        if (use_mmap && !mlock_mmaps && !check_tensors && qrox_stream_pack16(*this)) {
 +            prefetch = false;
-+            LLAMA_LOG_INFO("qrox: streaming Nano packed16 source pages\n");
++            LLAMA_LOG_INFO("qrox: streaming Nano packed source pages\n");
 +        }
 +#endif
          mappings.reserve(files.size());
          mmaps_used.reserve(files.size());
          for (uint32_t idx = 0; idx < files.size(); idx++) {
-@@ -1923,6 +1959,13 @@ bool llama_model_loader::load_all_data(
+@@ -1923,6 +1961,13 @@ bool llama_model_loader::load_all_data(
                  mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
              } else {
                  ggml_backend_tensor_set(cur, data, 0, n_size);
