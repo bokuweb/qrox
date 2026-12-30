@@ -731,6 +731,25 @@ fn head_times(groups: &BTreeMap<String, Vec<Graph>>) -> (u64, BTreeMap<i64, (usi
     (total, times)
 }
 
+fn head_band(times: &BTreeMap<i64, (usize, u64)>, total: u64, lo: i64, hi: i64) -> (u64, String) {
+    let wide: u64 = times.range(lo..=hi).map(|(_, (_, us))| us).sum();
+    let ceiling = if !times.is_empty() && times.keys().all(|&w| w > 0) && wide < total {
+        format!("{:.4}", total as f64 / (total - wide) as f64)
+    } else {
+        "unknown".into()
+    };
+    (wide, ceiling)
+}
+
+#[test]
+fn head_bands_do_not_overlap() {
+    let mut times = BTreeMap::from([(64, (1, 20)), (65, (1, 30)), (256, (1, 20)), (257, (1, 5))]);
+    assert_eq!(head_band(&times, 100, 17, 64), (20, "1.2500".into()));
+    assert_eq!(head_band(&times, 100, 65, 256), (50, "2.0000".into()));
+    times.insert(-1, (1, 10));
+    assert_eq!(head_band(&times, 100, 65, 256).1, "unknown");
+}
+
 #[test]
 fn head_columns_are_independent_of_graph_width() {
     let trace = "QROX_GRAPH_BEGIN\nQROX_NANO_HEAD_WIDTH 19\nQROX_OP Q8_OTHER_B7_PLUS 1 70\nQROX_OP Q8_OUTPUT_B7_PLUS 1 10\nQROX_GRAPH_END\nQROX_GRAPH_BEGIN\nQROX_OP Q8_OTHER_B1 1 15\nQROX_OP Q8_OUTPUT_B1 1 5\nQROX_GRAPH_END\n";
@@ -931,12 +950,7 @@ fn main() -> io::Result<()> {
     if heads {
         let (total, times) = head_times(&groups);
         println!("head_columns graphs head_ms all_ops_pct");
-        let complete = !times.is_empty() && times.keys().all(|&w| w > 0);
-        let mut wide = 0;
-        for (width, (graphs, us)) in times {
-            if (17..=64).contains(&width) {
-                wide += us;
-            }
+        for (&width, &(graphs, us)) in &times {
             let label = match width {
                 -1 => "mixed".into(),
                 0 => "unknown".into(),
@@ -948,12 +962,12 @@ fn main() -> io::Result<()> {
                 100. * us as f64 / total as f64
             );
         }
-        let ceiling = if complete && wide < total {
-            format!("{:.4}", total as f64 / (total - wide) as f64)
-        } else {
-            "unknown".into()
-        };
-        println!("head_17_64_us={wide} all_ops_us={total} head_17_64_ceiling={ceiling}");
+        for (lo, hi) in [(17, 64), (65, 256)] {
+            let (wide, ceiling) = head_band(&times, total, lo, hi);
+            println!(
+                "head_{lo}_{hi}_us={wide} all_ops_us={total} head_{lo}_{hi}_ceiling={ceiling}"
+            );
+        }
         return Ok(());
     }
     println!("up_calls width graphs mean_ms up_pct down_pct dense_pct head_pct read_MiB_per_graph expert_only_ceiling cpu_cores");
