@@ -74,6 +74,7 @@ jobs:
               exit 0
             fi
             if [[ "${{ inputs.amd_queue }}" == "true" ]]; then
+              ./nano-tests mxfp4::raw4:: --test-threads=1
               for trial in 1 2 3; do
                 ./nano-tests --exact mxfp4::raw4::profile_compact --ignored --nocapture | tee compact.log
                 test "$(grep -c '^compact K=' compact.log)" -eq 8

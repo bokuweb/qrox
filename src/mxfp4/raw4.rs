@@ -93,7 +93,6 @@ fn prepare<const K: usize, const G: usize, const MODE: u8>(x: &[Block; K]) -> [G
     core::array::from_fn(|g| unsafe { group::<MODE>(x, &scales, g * 4) })
 }
 
-#[cfg(test)]
 #[inline(always)]
 fn compact<const K: usize, const G: usize, const MODE: u8>(x: &[Block; K]) -> [Group; G] {
     use super::Activation;
@@ -106,6 +105,27 @@ fn compact<const K: usize, const G: usize, const MODE: u8>(x: &[Block; K]) -> [G
         let scales: [f32; 4] = core::array::from_fn(|i| block[i].factor());
         group::<MODE>(block, &scales, 0)
     })
+}
+
+#[inline(never)]
+fn single_panel<
+    const K: usize,
+    const G: usize,
+    const M: u8,
+    const PF: u8,
+    const E: bool,
+    const C: bool,
+>(
+    w: &[u8],
+    x: &[Block; K],
+    y: &mut [f32],
+) {
+    let groups = if C {
+        compact::<K, G, M>(x)
+    } else {
+        prepare::<K, G, M>(x)
+    };
+    prepared_panel::<K, G, M, PF, E, 0>(w, &groups, y);
 }
 
 #[inline(always)]
@@ -364,7 +384,13 @@ unsafe fn job_mode<const MODE: u8, const PF: u8, const EXPANDED: bool, const LOO
     unsafe {
         let weights = core::slice::from_raw_parts(w, n * k * 17);
         let out = core::slice::from_raw_parts_mut(y, n);
-        if k == 24 {
+        // Family 1Ah: group-local scale conversion wins only on short
+        // single-column jobs. Keep the streamed loop unchanged elsewhere.
+        if MODE == 7 && EXPANDED && PF == 2 && LOOKUP == 0 && k == 24 && n <= 32 {
+            single_panel::<24, 6, 7, 2, true, true>(weights, &*x.cast(), out);
+        } else if MODE == 7 && EXPANDED && PF == 2 && LOOKUP == 0 && k == 128 && n == 16 {
+            single_panel::<128, 32, 7, 2, true, true>(weights, &*x.cast(), out);
+        } else if k == 24 {
             prepared_panel::<24, 6, MODE, PF, EXPANDED, LOOKUP>(
                 weights,
                 &prepare::<24, 6, MODE>(&*x.cast()),
@@ -685,6 +711,31 @@ fn single_route_correction_extremes() {
     }
     check::<24, 6>();
     check::<128, 32>();
+}
+
+#[test]
+fn compact_matches_full_preparation() {
+    fn check<const K: usize, const G: usize, const M: u8>() {
+        let x = core::array::from_fn(|k| Block {
+            values: core::array::from_fn(|i| (k * 31 + i * 17) as i8),
+            scale: [0u16, 0x8000, 1, 0x83ff, 0x0400, 0x7bff, 0xbc00][k % 7].to_le_bytes(),
+        });
+        let full = prepare::<K, G, M>(&x);
+        let small = compact::<K, G, M>(&x);
+        for (a, b) in full.iter().zip(&small) {
+            // Compare the four SIMD fields individually, including signed zero.
+            let bits = |v: __m512i| unsafe { core::mem::transmute::<_, [u64; 8]>(v) };
+            assert_eq!(bits(a.lo), bits(b.lo));
+            assert_eq!(bits(a.hi), bits(b.hi));
+            assert_eq!(bits(a.corr), bits(b.corr));
+            let scales = |v: __m512| unsafe { core::mem::transmute::<_, [u32; 16]>(v) };
+            assert_eq!(scales(a.factors), scales(b.factors));
+        }
+    }
+    check::<24, 6, 6>();
+    check::<24, 6, 7>();
+    check::<128, 32, 6>();
+    check::<128, 32, 7>();
 }
 
 #[test]
@@ -1569,26 +1620,6 @@ fn compare_shared(narrow: bool, layout: u8) {
 fn profile_compact() {
     extern crate std;
     use std::{hint::black_box, println, time::Instant, vec};
-    #[inline(never)]
-    fn projection<
-        const K: usize,
-        const G: usize,
-        const M: u8,
-        const PF: u8,
-        const E: bool,
-        const C: bool,
-    >(
-        w: &[u8],
-        x: &[Block; K],
-        y: &mut [f32],
-    ) {
-        let groups = if C {
-            compact::<K, G, M>(x)
-        } else {
-            prepare::<K, G, M>(x)
-        };
-        prepared_panel::<K, G, M, PF, E, 0>(w, &groups, y);
-    }
     fn bench<const K: usize, const G: usize>() {
         let rows = 98304 / K;
         let mut weights = vec![0u8; 32 * rows * K * 17 + 1];
@@ -1607,23 +1638,23 @@ fn profile_compact() {
             let pair: [fn(&[u8], &[Block; K], &mut [f32]); 2] =
                 if zen5 && ((K == 24 && span <= 1024) || (K == 128 && span <= 32)) {
                     [
-                        projection::<K, G, 7, 2, true, false>,
-                        projection::<K, G, 7, 2, true, true>,
+                        single_panel::<K, G, 7, 2, true, false>,
+                        single_panel::<K, G, 7, 2, true, true>,
                     ]
                 } else if zen5 {
                     [
-                        projection::<K, G, 7, 2, false, false>,
-                        projection::<K, G, 7, 2, false, true>,
+                        single_panel::<K, G, 7, 2, false, false>,
+                        single_panel::<K, G, 7, 2, false, true>,
                     ]
                 } else if K == 128 {
                     [
-                        projection::<K, G, 6, 8, true, false>,
-                        projection::<K, G, 6, 8, true, true>,
+                        single_panel::<K, G, 6, 8, true, false>,
+                        single_panel::<K, G, 6, 8, true, true>,
                     ]
                 } else {
                     [
-                        projection::<K, G, 6, 2, true, false>,
-                        projection::<K, G, 6, 2, true, true>,
+                        single_panel::<K, G, 6, 2, true, false>,
+                        single_panel::<K, G, 6, 2, true, true>,
                     ]
                 };
             let mut out = [vec![f32::NAN; 32 * rows], vec![f32::NAN; 32 * rows]];
