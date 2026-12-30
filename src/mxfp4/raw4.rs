@@ -1730,6 +1730,22 @@ const PICKED: u8 = 6;
 const SCALES: u8 = 7;
 
 #[cfg(test)]
+type SharedKernel =
+    unsafe fn(*const u8, *const *const Block, *const *mut f32, usize, usize, usize) -> bool;
+
+#[cfg(test)]
+fn replay_kernel(layout: u8, narrow: bool, mode: usize) -> SharedKernel {
+    match (layout, mode) {
+        (SCALES, 0) | (PICKED, 1) => shared_job,
+        (SCALES, _) => dispatch_lookup::<true, SELECTED, false, true, 0, true, true>,
+        (_, 0) => shared_dispatch::<true, SELECTED, false, true>,
+        (LOOKUPS, _) if narrow => dispatch_lookup::<true, SELECTED, false, true, 2, false, false>,
+        (LOOKUPS, _) => dispatch_lookup::<true, SELECTED, false, true, 1, false, false>,
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
 fn compare_shared(narrow: bool, layout: u8) {
     extern crate std;
     use std::{hint::black_box, println, time::Instant, vec};
@@ -1807,45 +1823,7 @@ fn compare_shared(narrow: bool, layout: u8) {
                                     if layout != 0 {
                                         let kernel = if matches!(layout, LOOKUPS | PICKED | SCALES)
                                         {
-                                            if layout == SCALES {
-                                                if mode == 0 {
-                                                    shared_job
-                                                } else {
-                                                    dispatch_lookup::<
-                                                        true,
-                                                        SELECTED,
-                                                        false,
-                                                        true,
-                                                        0,
-                                                        true,
-                                                        true,
-                                                    >
-                                                }
-                                            } else if mode == 0 {
-                                                shared_dispatch::<true, SELECTED, false, true>
-                                            } else if layout == PICKED {
-                                                shared_job
-                                            } else if narrow {
-                                                dispatch_lookup::<
-                                                    true,
-                                                    SELECTED,
-                                                    false,
-                                                    true,
-                                                    2,
-                                                    false,
-                                                    false,
-                                                >
-                                            } else {
-                                                dispatch_lookup::<
-                                                    true,
-                                                    SELECTED,
-                                                    false,
-                                                    true,
-                                                    1,
-                                                    false,
-                                                    false,
-                                                >
-                                            }
+                                            replay_kernel(layout, narrow, mode)
                                         } else if layout == SELECTED {
                                             if mode == 0 {
                                                 shared_dispatch::<true, SELECTED, false, false>
