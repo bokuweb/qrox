@@ -4275,3 +4275,40 @@ DOT16 + QUEUE 合計は 1 列 90.26 + 13.62 = 103.88 ms（標準 125.67 ms）、
 DOT16 を明示したときだけ入力変換も既定で有効。変更前との比較には
 `QROX_NANO_DOT_READY=0`（nano_probe では `QROX_PROBE_DOT_READY=0`）
 を使う。nano_probe の JSON で dot16 と dot_ready の両方を確認できる。
+
+
+#### MXFP4 で 1 列だけが選んだ Expert の読み出し
+
+[実験コード](https://github.com/bokuweb/qrox/commit/8901932) で、
+指数を最初から 32 ビット幅に複製して固定シフトで取り出す変更と、
+Q8 入力の 4 ブロックを 2 組の 64 バイト窓から取り出す変更を比較した。
+列を共有する Expert は元の実装を使用。4 ワーカーで 32 分割時の担当行数を
+再現した。実際の 32 コア間の帯域競合やバリア待ち時間は含まない。
+15 回の中央値、単位は ms。10 Expert は 1 列、69 Expert は 8 列分。
+
+| EPYC | Expert 数 | 投影 | 従来 | 指数 | 入力 | 両方 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| [9V45](https://github.com/bokuweb/qrox/actions/runs/52720912357) | 10 | up | 0.455 | 0.452 | 0.474 | 0.470 |
+| [9V45](https://github.com/bokuweb/qrox/actions/runs/52720912357) | 10 | down | 0.516 | 0.490 | 0.493 | 0.477 |
+| [9V45](https://github.com/bokuweb/qrox/actions/runs/52720912357) | 69 | up | 2.995 | 2.937 | 3.025 | 2.892 |
+| [9V45](https://github.com/bokuweb/qrox/actions/runs/52720912357) | 69 | down | 2.978 | 2.961 | 2.864 | 2.910 |
+| [9V74](https://github.com/bokuweb/qrox/actions/runs/52721687605) | 10 | up | 0.522 | 0.487 | 0.506 | 0.499 |
+| [9V74](https://github.com/bokuweb/qrox/actions/runs/52721687605) | 10 | down | 0.606 | 0.586 | 0.588 | 0.579 |
+| [9V74](https://github.com/bokuweb/qrox/actions/runs/52721687605) | 69 | up | 3.117 | 3.087 | 3.095 | 3.112 |
+| [9V74](https://github.com/bokuweb/qrox/actions/runs/52721687605) | 69 | down | 3.698 | 3.667 | 3.688 | 3.746 |
+
+指数だけを変更した場合、up と down の中央値の和は 1 列で 3.0〜4.9%、
+8 列で 0.9〜1.3% 短縮した。9V45 の 4 分割の down は 10 Expert で
+0.432 → 0.454 ms、69 Expert で 2.960 → 3.047 ms に悪化した。
+このため Family 1Ah は up の担当行数が 1024 以下、down が 32 以下の
+場合に限って新しい指数処理を使う。Family 19h では両方に適用する。
+重みの形式とメモリ量は変わらない。
+
+9V45 の 8 列で同じ重みを XOR で走査した時間の和は 5.602 ms、
+指数変更版の投影は 5.898 ms。これは合成試験での参考値であり、
+実サーバーの帯域上限や生成速度を表すものではない。
+
+[分岐を含む再試験](https://github.com/bokuweb/qrox/actions/runs/52722394556)
+では 9V45 で MXFP4 の 19 テストと 4 件の計測が成功した。
+32 分割の up と down は 1 列で 0.468、0.417 ms、8 列で 2.788、
+2.580 ms。別実行のため上表との比率は採用判断に使っていない。
