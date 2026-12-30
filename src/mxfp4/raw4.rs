@@ -284,7 +284,7 @@ unsafe fn shared_dispatch<
             } else if TUNE
                 && zen5
                 && (($k == 24 && matches!($n, 3 | 6) && n >= 128)
-                    || ($k == 128 && matches!($n, 3 | 7) && n == 16))
+                    || ($k == 128 && $n == 3 && n == 16))
             {
                 shared::<$k, $g, $n, 8, SELECTED, true>(w, inputs, outputs, n)
             } else if LAYOUT == SELECTED && zen5 && paired {
