@@ -20,10 +20,17 @@ fn use_raw4() -> bool {
     raw4_cpu(true)
 }
 
-// Only split long prompt groups for a supported whole-range kernel.
+// Small route groups amortize Q8 preparation over the worker's row range.
+// Keep ARM at its measured decode limit and unsupported kernels disabled.
 #[no_mangle]
-pub extern "C" fn qrox_nano_wide_jobs() -> bool {
-    cfg!(all(target_arch = "aarch64", target_feature = "dotprod")) || use_raw4()
+pub extern "C" fn qrox_nano_job_limit() -> i32 {
+    if use_raw4() {
+        16
+    } else if cfg!(all(target_arch = "aarch64", target_feature = "dotprod")) {
+        8
+    } else {
+        0
+    }
 }
 
 // Only family 1Ah up projections benefited in the 16 vs 8+8 profile.

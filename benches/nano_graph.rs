@@ -368,6 +368,7 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
     if jobs {
         assert!(!pack && std::env::var_os("QROX_EXPERT_ONLY").is_some());
         assert!(std::env::var_os("QROX_NANO_JOB").is_none());
+        assert!(std::env::var_os("QROX_NANO_JOB16").is_none());
     }
     for (k, n, lanes) in [(768usize, 4096usize, 1usize), (4096, 768, 10)] {
         let c = ctx(288);
@@ -458,9 +459,9 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                     std::env::set_var("QROX_NANO_QUEUE", if mode >= 2 { "1" } else { "0" });
                     if jobs {
                         if mode == 3 {
-                            std::env::set_var("QROX_NANO_JOB", "1");
+                            std::env::set_var("QROX_NANO_JOB16", "0");
                         } else {
-                            std::env::remove_var("QROX_NANO_JOB");
+                            std::env::remove_var("QROX_NANO_JOB16");
                         }
                     }
                     ggml_reset(scratch);
@@ -498,8 +499,8 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                 t[4]
             });
             if jobs {
-                std::env::remove_var("QROX_NANO_JOB");
-                println!("job_compare k={k} cols={cols} mixed={mixed} ggml={stock:.4} auto={queue:.4} job={panel:.4} gain={:.3} abs={diff:.6}",queue/panel);
+                std::env::remove_var("QROX_NANO_JOB16");
+                println!("job_compare k={k} cols={cols} mixed={mixed} ggml={stock:.4} legacy={panel:.4} auto={queue:.4} gain={:.3} abs={diff:.6}",panel/queue);
                 continue;
             }
             if slot < WIDTHS.len() {

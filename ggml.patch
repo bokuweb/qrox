@@ -1143,8 +1143,8 @@ index a645f2b..c022db6 100644
  };
  
 +struct qrox_expert_options {
-+    bool enabled, wide, up16;
-+    int job, tile8; // -1 automatic, 0 disabled, 1 enabled
++    bool enabled, up16;
++    int job_limit, job, tile8; // -1 automatic, 0 disabled, 1 enabled
 +};
 +
 +static int qrox_expert_option(const char * key) {
@@ -1170,8 +1170,8 @@ index a645f2b..c022db6 100644
      float tmp[16];
  
 -    for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
-+    const bool jobs = options->wide && (ir0_end - ir0_start) % 16 == 0 &&
-+        (options->job < 0 ? ne12 <= 8 || ir1_end - ir1_start >= 4 : options->job);
++    const bool jobs = options->job_limit && (ir0_end - ir0_start) % 16 == 0 &&
++        (options->job < 0 ? ne12 <= options->job_limit || ir1_end - ir1_start >= 4 : options->job);
 +    for (int64_t iir1 = ir1_start; iir1 < ir1_end; ) {
 +        int64_t stop = MIN(iir1 + blck_1, ir1_end);
 +        const bool join = nano && stop - iir1 >= 5 &&
@@ -1345,7 +1345,7 @@ index a645f2b..c022db6 100644
                      continue;
                  }
  
-@@ -1860,6 +2130,169 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1860,6 +2130,170 @@ static void ggml_compute_forward_mul_mat_id(
  
      ggml_barrier(params->threadpool);
  
@@ -1356,13 +1356,14 @@ index a645f2b..c022db6 100644
 +        ((ne00 == 768 && ne01 == 4096) || (ne00 == 4096 && ne01 == 768)) &&
 +        nb01 == (size_t) (ne00 / 32) * 17 && nb00 == 17 &&
 +        qrox_expert_option("QROX_NANO_MXFP4") == 1) {
-+        extern bool qrox_nano_wide_jobs(void);
++        extern int qrox_nano_job_limit(void);
 +        extern bool qrox_nano_up16(void);
 +        options.enabled = true;
-+        options.wide = dst->type == GGML_TYPE_F32 && nb0 == sizeof(float) && qrox_nano_wide_jobs();
-+        options.job = options.wide ? qrox_expert_option("QROX_NANO_JOB") : 0;
++        options.job_limit = dst->type == GGML_TYPE_F32 && nb0 == sizeof(float) ? qrox_nano_job_limit() : 0;
++        options.job = options.job_limit ? qrox_expert_option("QROX_NANO_JOB") : 0;
++        if (options.job_limit == 16 && ne12 > 8 && ne12 <= 16 && qrox_expert_option("QROX_NANO_JOB16") == 0) options.job_limit = 8;
 +        options.tile8 = ne12 >= 5 ? qrox_expert_option("QROX_NANO_TILE8") : 0;
-+        options.up16 = options.wide && ne00 == 768 && ne12 >= 16 && qrox_nano_up16() &&
++        options.up16 = options.job_limit && ne00 == 768 && ne12 >= 16 && qrox_nano_up16() &&
 +            qrox_expert_option("QROX_NANO_TILE16") != 0;
 +        static atomic_bool logged = false;
 +        if (ith == 0 && !atomic_load(&logged) && !atomic_exchange(&logged, true)) {
