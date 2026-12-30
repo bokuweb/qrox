@@ -1,4 +1,4 @@
-//! Fixed-cost variant of the expected progress per verification idea in
+//! Fixed and online variants of the expected progress per verification idea in
 //! Atomic Engine's draft_policy.hpp. Learn per proposal length, not per
 //! match length: structured drafts need not have any matching suffix.
 #[derive(Default, Clone, Copy)]
@@ -7,6 +7,7 @@ pub struct CostWindow {
     hits: [u32; 4],
     misses: [u32; 4],
     prefix: [u32; 4],
+    skipped: [u32; 4],
     bucket: u32,
 }
 
@@ -14,6 +15,14 @@ impl CostWindow {
     /// Extra cost per candidate as a percentage of a single decode step.
     /// Probe at least one token so a low estimate can recover after a miss.
     pub fn choose(&mut self, available: usize, extra: u32) -> usize {
+        self.select(available, extra, false)
+    }
+
+    pub fn online(&mut self, available: usize, extra: u32) -> usize {
+        self.select(available, extra, true)
+    }
+
+    fn select(&mut self, available: usize, extra: u32, online: bool) -> usize {
         let n = available.min(31);
         let b = match n {
             0 => return 0,
@@ -25,7 +34,7 @@ impl CostWindow {
         self.bucket = b as u32;
         // Preserve the configured window on exact copies. A cold prior
         // would split even a single perfectly predictable record.
-        if self.misses[b] == 0 {
+        if self.misses[b] == 0 && (!online || extra < 100) {
             return n;
         }
         // Start with three successes and one failure. The prior is independent
@@ -33,9 +42,12 @@ impl CostWindow {
         let hit = self.hits[b] as f64 + 3.;
         let q = hit / (hit + self.misses[b] as f64 + 1.);
         let (mut best, mut score) = (1, 0.);
+        let prefix = (self.prefix[b] as usize).min(n);
         let (mut reach, mut expected) = (1., 1.);
         for k in 1..=n {
-            reach *= q;
+            if !online || k > prefix {
+                reach *= q;
+            }
             expected += reach;
             let rate = expected / (100. + k as f64 * extra as f64);
             if rate > score {
@@ -43,9 +55,24 @@ impl CostWindow {
                 score = rate;
             }
         }
+        // Compare against an ordinary target step. Occasionally probe again
+        // even when recent history makes every draft look unprofitable.
+        if online && score <= 0.01 {
+            if self.skipped[b] < 7 {
+                self.skipped[b] += 1;
+                return 0;
+            }
+            self.skipped[b] = 0;
+            return 1;
+        }
+        self.skipped[b] = 0;
         // A recurring field boundary makes consecutive successes correlated.
         // Keep the last verified prefix until a shorter rejection disproves it.
-        best.max(self.prefix[b] as usize).min(n)
+        if online {
+            best
+        } else {
+            best.max(prefix)
+        }
     }
 
     pub fn observe(&mut self, offered: usize, accepted: usize) {
@@ -103,4 +130,109 @@ fn costs_and_feedback_control_depth_without_crossing_buckets() {
     a.choose(12, 25);
     a.observe(9, 2);
     assert_eq!((a.hits[2], a.misses[2]), (2, 1));
+}
+
+/// One estimator per active slot count. Only feed whole decode batches.
+/// Estimate the extra time per candidate relative to a plain decode batch,
+/// amortizing shared work across the slots that produced that batch.
+#[repr(C)]
+#[derive(Default)]
+pub struct BatchCost {
+    base: f64,
+    marginal: f64,
+    plain_samples: u32,
+    draft_samples: u32,
+}
+
+impl BatchCost {
+    pub fn record(&mut self, slots: u32, tokens: u32, us: u64) -> u32 {
+        if slots > 0 && tokens >= slots && us > 0 {
+            let elapsed = us as f64;
+            if tokens == slots {
+                self.base = smooth(self.base, elapsed, self.plain_samples, 0.);
+                self.plain_samples = self.plain_samples.saturating_add(1);
+            } else if self.plain_samples >= 3 {
+                let delta = (elapsed - self.base).max(0.) * slots as f64 / (tokens - slots) as f64;
+                self.marginal = smooth(
+                    self.marginal,
+                    delta.min(self.base * 3.),
+                    self.draft_samples,
+                    self.base * 0.1,
+                );
+                self.draft_samples = self.draft_samples.saturating_add(1);
+            }
+        }
+        if self.draft_samples == 0 || self.base <= 0. {
+            return 25;
+        }
+        // On short requests there may be only one or two verified drafts.
+        // Blend them into the prior rather than ignoring the entire trace.
+        let weight = self.draft_samples.min(3) as f64 / 3.;
+        let pct = 25. + weight * (100. * self.marginal / self.base - 25.);
+        (pct + 0.5).clamp(1., 300.) as u32
+    }
+}
+
+fn smooth(prev: f64, sample: f64, count: u32, floor: f64) -> f64 {
+    if count == 0 {
+        return sample;
+    }
+    // Limit a single scheduler stall to a fraction of the estimate.
+    let bounded = if count >= 3 {
+        sample.min((prev * 3.).max(floor))
+    } else {
+        sample
+    };
+    prev + (bounded - prev) / (count.min(7) + 1) as f64
+}
+
+#[no_mangle]
+pub extern "C" fn qrox_cost_record(state: &mut BatchCost, slots: u32, tokens: u32, us: u64) -> u32 {
+    state.record(slots, tokens, us)
+}
+
+#[no_mangle]
+pub extern "C" fn qrox_cost_online(window: &mut CostWindow, n: usize, pct: u32) -> usize {
+    window.online(n, pct)
+}
+
+#[test]
+fn normalizes_parallel_cost_and_recovers_after_skips() {
+    let mut batch = BatchCost::default();
+    assert_eq!(batch.record(0, 0, 0), 25);
+    assert_eq!(batch.record(4, 8, 500), 25);
+    for _ in 0..3 {
+        batch.record(4, 4, 1000);
+    }
+    assert_eq!(batch.record(4, 12, 1800), 30);
+    assert_eq!(batch.record(4, 12, 1800), 35);
+    assert_eq!(batch.record(4, 12, 1800), 40);
+    assert_eq!(batch.record(4, 3, 50000), 40);
+    assert!(batch.record(4, 8, 100000) <= 61);
+    let mut w = CostWindow::default();
+    assert_eq!(w.online(8, 40), 8);
+    w.observe(8, 0);
+    for _ in 0..7 {
+        assert_eq!(w.online(8, 125), 0);
+    }
+    assert_eq!(w.online(8, 125), 1);
+    w.observe(1, 1);
+    assert!(w.online(8, 10) > 1);
+    assert_eq!(w.online(31, 10), 31);
+}
+
+#[test]
+fn noisy_zero_cost_can_recover() {
+    let mut state = BatchCost::default();
+    for _ in 0..4 {
+        state.record(1, 1, 100_000);
+    }
+    for _ in 0..4 {
+        state.record(1, 2, 90_000);
+    }
+    assert_eq!(state.record(1, 2, 90_000), 1);
+    for _ in 0..20 {
+        state.record(1, 2, 175_000);
+    }
+    assert!(state.record(1, 2, 175_000) > 50);
 }

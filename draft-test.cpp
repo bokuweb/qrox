@@ -59,4 +59,16 @@ int main() {
     tokens.resize(31);
     adaptive.trim(tokens, 20, 25);
     assert(tokens.size() == 20);
+
+    qrox_copy_window online;
+    tokens.resize(15);
+    online.trim(tokens, 10, 25, true);
+    assert(tokens.size() == 10);
+    online.feedback(0, 15, 25);
+    for (int i = 0; i < 8; ++i) {
+        tokens.resize(15);
+        online.trim(tokens, 10, 120, true);
+        assert(tokens.size() == size_t(i == 7));
+        online.feedback(0, 15, 120);
+    }
 }

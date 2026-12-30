@@ -135,10 +135,10 @@ index d1cb451..15a5d91 100644
      draft_tokens.reserve(copy_max);
      for (size_t j = 0; j < copy_max; ++j) {
 diff --git a/common/ngram-map.h b/common/ngram-map.h
-index 97608ef..65e52d9 100644
+index 97608ef..c802775 100644
 --- a/common/ngram-map.h
 +++ b/common/ngram-map.h
-@@ -26,6 +26,43 @@ struct common_ngram_simple_config {
+@@ -26,6 +26,46 @@ struct common_ngram_simple_config {
      uint16_t   size_mgram;      // size of m-grams to draft in self-mode
  };
  
@@ -148,8 +148,10 @@ index 97608ef..65e52d9 100644
 +    uint32_t hits[4] = {};
 +    uint32_t misses[4] = {};
 +    uint32_t prefix[4] = {};
++    uint32_t skipped[4] = {};
 +    uint32_t bucket = 0;
 +};
++extern "C" size_t qrox_cost_online(qrox_cost_state *, size_t, uint32_t);
 +extern "C" size_t qrox_cost_choose(qrox_cost_state *, size_t, uint32_t);
 +extern "C" void qrox_cost_observe(qrox_cost_state *, size_t, size_t);
 +
@@ -158,10 +160,11 @@ index 97608ef..65e52d9 100644
 +    unsigned limit = 4;
 +    unsigned offered = 0;
 +
-+    void trim(llama_tokens & tokens, int max_tokens, int pct = -1) {
++    void trim(llama_tokens & tokens, int max_tokens, int pct = -1, bool online = false) {
 +        unsigned n = tokens.size();
 +        if (max_tokens > 0 && n > unsigned(max_tokens)) n = max_tokens;
-+        offered = pct >= 0 ? unsigned(qrox_cost_choose(&cost, n, pct)) : (n < limit ? n : limit);
++        offered = online ? unsigned(qrox_cost_online(&cost, n, pct)) :
++                  pct >= 0 ? unsigned(qrox_cost_choose(&cost, n, pct)) : (n < limit ? n : limit);
 +        tokens.resize(offered);
 +    }
 +
@@ -183,7 +186,7 @@ index 97608ef..65e52d9 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..f8fd099 100644
+index c91ab11..8951e71 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -491,7 +494,7 @@ index c91ab11..f8fd099 100644
          const int32_t n_rows = verify_h_rows[seq_id];
          if (n_rows <= 0) {
              return;
-@@ -2520,12 +2707,45 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2520,12 +2707,46 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      }
  };
  
@@ -509,6 +512,7 @@ index c91ab11..f8fd099 100644
  
      // shared across all sequences
      common_ngram_simple_config config;
++    bool online_cost = false;
 +    int cost_pct = -1;
 +    std::vector<qrox_copy_window> windows;
 +    std::vector<size_t> group_lengths;
@@ -537,7 +541,7 @@ index c91ab11..f8fd099 100644
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2754,35 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2755,40 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
@@ -553,6 +557,11 @@ index c91ab11..f8fd099 100644
 +        consensus = nano_copy && mode && std::string(mode) == "1";
 +        if (nano_copy) LOG_INF("qrox: Rust Nano %s drafts active (max %u)\n", sequence ? "sequence" : hybrid ? "hybrid" : anchored ? "anchor" : consensus ? "consensus" : "suffix", unsigned(config.size_mgram));
 +        const char * adaptive = std::getenv("QROX_ADAPT_COPY");
++        if (adaptive && std::string(adaptive) == "online") {
++            online_cost = true;
++            cost_pct = 25;
++            LOG_INF("qrox: Rust online COPY policy active\n");
++        }
 +        if (adaptive && std::string(adaptive).find("cost:") == 0) {
 +            const std::string pct(adaptive + 5);
 +            if (!pct.empty() && pct.size() <= 3 && pct.find_first_not_of("0123456789") == std::string::npos) {
@@ -575,7 +584,7 @@ index c91ab11..f8fd099 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +2799,81 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2805,81 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  
@@ -614,7 +623,7 @@ index c91ab11..f8fd099 100644
 +            } else {
 +                *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
 +            }
-+            if (!windows.empty()) windows[seq_id].trim(*dp.result, dp.n_max, cost_pct);
++            if (!windows.empty()) windows[seq_id].trim(*dp.result, dp.n_max, online_cost ? int(dp.qrox_pct) : cost_pct, online_cost);
 +        }
 +
 +        // Hybrid recurrent batches split unequal verification lengths into separate graphs.
@@ -660,18 +669,46 @@ index c91ab11..f8fd099 100644
      }
  };
  
+@@ -2943,6 +3260,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+     }
+ };
+ 
++extern "C" uint32_t qrox_cost_record(qrox_batch_cost *, uint32_t, uint32_t, uint64_t);
++
++uint32_t common_speculative_measure(qrox_batch_cost & state, uint32_t slots, uint32_t tokens, uint64_t us) {
++    return qrox_cost_record(&state, slots, tokens, us);
++}
++
+ struct common_speculative {
+     common_speculative_draft_params_vec dparams;
+ 
 diff --git a/common/speculative.h b/common/speculative.h
-index 949114f..b59ad58 100644
+index 949114f..583df31 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
-@@ -79,6 +79,10 @@ struct common_speculative_draft_params {
+@@ -53,6 +53,12 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+ 
+ void common_speculative_free(common_speculative * spec);
+ 
++struct qrox_batch_cost {
++    double base = 0, marginal = 0;
++    uint32_t plain_samples = 0, draft_samples = 0;
++};
++uint32_t common_speculative_measure(qrox_batch_cost & state, uint32_t slots, uint32_t tokens, uint64_t us);
++
+ struct common_speculative_draft_params {
+     // this flag is used to chain the drafts through all the available implementations
+     // after the first successful draft from an implementation, we set it
+@@ -79,6 +85,12 @@ struct common_speculative_draft_params {
      // the target's temp and seed, read only when the drafter samples probabilistically
      float    temp = 1.0f;
      uint32_t seed = LLAMA_DEFAULT_SEED;
 +    const llama_tokens * qrox_candidate = nullptr;
 +    size_t qrox_input_size = 0;
 +    const llama_vocab * qrox_vocab = nullptr;
++
 +    bool qrox_keep_first = false; // single-slot MTP populated pos0 with the exact pending target embedding
++    uint32_t qrox_pct = 25;
  };
  
  common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -3260,7 +3297,7 @@ index 3a653fe..8e27734 100644
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 0be126f..4ba72eb 100644
+index 0be126f..57ea9c2 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1193,6 +1193,8 @@ private:
@@ -3336,7 +3373,7 @@ index 0be126f..4ba72eb 100644
              const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
              if (is_pending && n_donor < slot.n_tokens_donor && !past_split) {
                  // the nearest split first, the donor goes on to the next one after the copy
-@@ -3787,6 +3817,11 @@ private:
+@@ -3787,6 +3817,21 @@ private:
      }
  
      // @ngxson : for debugging only
@@ -3345,14 +3382,34 @@ index 0be126f..4ba72eb 100644
 +        const char * value = std::getenv("QROX_NANO_STEPS");
 +        return value && !strcmp(value, "1");
 +    }();
++    const bool qrox_online = [] {
++        const char * value = std::getenv("QROX_ADAPT_COPY");
++        return value && !strcmp(value, "online");
++    }();
++    struct copy_timing {
++        qrox_batch_cost cost;
++        uint32_t pct = 25;
++    } copy_times[8];
++    size_t copy_slots = 0;
++    int32_t copy_tokens = 0;
      int64_t t_pre_decode  = 0;
      int64_t t_decode      = 0;
      int64_t t_post_decode = 0;
-@@ -3972,12 +4007,18 @@ private:
+@@ -3922,6 +3967,7 @@ private:
+ 
+         try {
+             scoped_timer t(t_pre_decode, n_pre_decode);
++            copy_slots = 0;
+             pre_decode();
+         } catch (const std::exception & e) {
+             SRV_ERR("pre_decode() failed: %s\n", e.what());
+@@ -3972,12 +4018,20 @@ private:
          int32_t n_batch = llama_n_batch(ctx_tgt);
          for (int32_t off = 0; off < batch.size(); off = off_next) {
              const int32_t n_tokens = std::min(n_batch, batch.size() - off);
-+            const int64_t start_us = qrox_steps ? ggml_time_us() : 0;
++            // Exclude mixed prefill, checkpoint retries and split batches.
++            const bool measure = copy_slots && off == 0 && n_tokens == copy_tokens && n_tokens == batch.size();
++            const int64_t start_us = (measure || qrox_steps) ? ggml_time_us() : 0;
 +            int64_t done_us = 0;
              try {
                  scoped_timer t(t_decode, n_decode);
@@ -3367,10 +3424,19 @@ index 0be126f..4ba72eb 100644
  #ifdef DEBUG_TIMINGS
                  llama_synchronize(ctx_tgt);
  #endif
-@@ -4001,6 +4042,10 @@ private:
+@@ -4001,6 +4055,19 @@ private:
              try {
                  scoped_timer t(t_post_decode, n_post_decode);
                  post_decode(n_tokens, off);
++                if (measure) {
++                    auto & profile = copy_times[copy_slots - 1];
++                    const int64_t us = ggml_time_us() - start_us;
++                    profile.pct = common_speculative_measure(profile.cost, copy_slots, n_tokens, us);
++                    if (qrox_steps) {
++                        SRV_INF("QROX_COPY_COST slots=%zu tokens=%d us=%lld pct=%u\n",
++                                copy_slots, n_tokens, (long long) us, profile.pct);
++                    }
++                }
 +                if (qrox_steps) {
 +                    SRV_INF("QROX_NANO_STEP tokens=%d decode_us=%lld post_us=%lld\n",
 +                            n_tokens, (long long) (done_us - start_us), (long long) (ggml_time_us() - done_us));
@@ -3378,7 +3444,7 @@ index 0be126f..4ba72eb 100644
              } catch (const std::exception & e) {
                  SRV_ERR("post_decode() failed: %s\n", e.what());
                  abort_all_slots("post_decode() failed: " + std::string(e.what()));
-@@ -4259,6 +4304,9 @@ private:
+@@ -4259,6 +4326,9 @@ private:
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                              /* .temp     = */ slot.task->params.sampling.temp,
                              /* .seed     = */ slot.task->params.sampling.seed,
@@ -3388,10 +3454,16 @@ index 0be126f..4ba72eb 100644
                          };
  
                          drafting.push_back(&slot);
-@@ -4269,9 +4317,17 @@ private:
+@@ -4269,9 +4339,23 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
++            if (qrox_online && drafting.size() == generating.size() && generating.size() <= 8) {
++                copy_slots = generating.size();
++                for (auto * slot : drafting) {
++                    common_speculative_get_draft_params(spec.get(), slot->id).qrox_pct = copy_times[copy_slots - 1].pct;
++                }
++            }
 +            const int64_t start_us = qrox_steps ? ggml_time_us() : 0;
              queue_tasks.yield_to_queue([&]() {
                  common_speculative_draft(spec.get());
@@ -3406,7 +3478,7 @@ index 0be126f..4ba72eb 100644
          }
  
          // make checkpoints if needed
-@@ -4289,7 +4345,14 @@ private:
+@@ -4289,7 +4373,14 @@ private:
                      GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                  }
  
@@ -3422,7 +3494,7 @@ index 0be126f..4ba72eb 100644
                      GGML_ABORT("failed to remove sequence %d\n", slot.id);
                  }
              }
-@@ -4322,6 +4385,26 @@ private:
+@@ -4322,10 +4413,31 @@ private:
              }
          });
  
@@ -3449,7 +3521,12 @@ index 0be126f..4ba72eb 100644
          // update the batch with the sampled/drafted tokens
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
-@@ -5851,6 +5934,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+         });
++        if (copy_slots) copy_tokens = batch.size();
+ 
+         // process in chunks of params.n_batch
+         int32_t n_batch  = llama_n_batch(ctx_tgt);
+@@ -5851,6 +5963,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                      meta->logit_bias_eog,
                      data);
  

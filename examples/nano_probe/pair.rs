@@ -111,6 +111,7 @@ pub(super) fn run(
         Ok("0") | Err(std::env::VarError::NotPresent) => false,
         _ => return Err("expected QROX_PROBE_SEQUENCE=0 or 1 (real model only)".into()),
     };
+    let online = sequence && std::env::var("QROX_ADAPT_COPY").as_deref() == Ok("online");
     if sequence && (packed.is_some() || std::env::var_os("QROX_NANO_MTP").is_some()) {
         return Err("run the sequence comparison separately from PACK16 and MTP".into());
     }
@@ -137,6 +138,7 @@ pub(super) fn run(
                 format!("build/{variant}/bin/llama-server"),
             )
             .stdout(Stdio::from(std::io::stderr()));
+        let check_online = online && variant == "qrox";
         if sequence {
             cmd.env("QROX_NANO_MMAP", "1")
                 .env_remove("QROX_NANO_PACK16")
@@ -145,6 +147,9 @@ pub(super) fn run(
                 .env_remove("QROX_ADAPT_COPY")
                 .env_remove("QROX_COPY_REPLAY");
             if variant == "qrox" {
+                if check_online {
+                    cmd.env("QROX_ADAPT_COPY", "online").stderr(Stdio::piped());
+                }
                 let alignment = match std::env::var("QROX_NANO_ALIGN").as_deref() {
                     Ok("tools") => "tools",
                     Ok("1") | Err(std::env::VarError::NotPresent) => "1",
@@ -175,11 +180,12 @@ pub(super) fn run(
         let markers = server.0.stderr.take().map(|stderr| {
             std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
-                let mut active = [false; 3];
+                let mut active = [false; 4];
                 for line in BufReader::new(stderr).split(b'\n') {
                     let line = line?;
                     let line = String::from_utf8_lossy(&line);
                     eprintln!("{line}");
+                    active[3] |= line.contains("Rust online COPY policy active");
                     // The range path bypasses the generic packed GEMV logger.
                     active[0] |= line.contains("Rust Nano packed16 ranges active");
                     if line.contains("Rust Nano Q8 ") {
@@ -195,13 +201,16 @@ pub(super) fn run(
         let outcome = super::probe(port, fixture, min, slots, variant);
         let usage = server.finish()?;
         if let Some(reader) = markers {
-            let [ranges, single, multi] =
+            let [ranges, single, multi, adaptive] =
                 reader.join().map_err(|_| "kernel log reader failed")??;
             println!(
                 "{}",
-                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi})
+                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive})
             );
-            if !ranges || !(single || multi) {
+            if check_online && !adaptive {
+                return Err("missing online COPY activation marker".into());
+            }
+            if check_packed && (!ranges || !(single || multi)) {
                 return Err("missing PACK16 range partition or Q8 activation marker".into());
             }
         }
