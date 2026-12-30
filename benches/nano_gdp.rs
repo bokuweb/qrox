@@ -114,7 +114,8 @@ unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
     let graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, out);
     let mut times = [vec![], vec![]];
-    let mut reference = Vec::new();
+    let mut outputs = [Vec::new(), Vec::new()];
+    let rolling = !replay && t == 3;
     for round in 0..13 {
         for mode in [round % 2, 1 - round % 2] {
             let params = &mut (*out.cast::<TensorPrefix>()).params;
@@ -135,19 +136,31 @@ unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
                 times[mode].push(start.elapsed().as_nanos());
             }
             let result = slice::from_raw_parts(ggml_get_data(out).cast::<u32>(), D * n + size);
-            if mode == 0 {
-                reference = result.to_vec();
-                continue;
-            }
-            assert!(result[D * n..] == reference[D * n..], "state mismatch");
-            for (i, &len) in lengths.iter().enumerate() {
-                let begin = i * t * H * D;
-                let end = begin + 3 * len * H * D;
-                assert!(
-                    result[begin..end] == reference[begin..end],
-                    "real output mismatch at slot {i}"
-                );
-                assert!(result[end..begin + t * H * D].iter().all(|&x| x == 0));
+            outputs[mode].clear();
+            outputs[mode].extend_from_slice(result);
+        }
+        // Compare within the same round even when the optimized graph ran first.
+        let [reference, result] = &outputs;
+        assert!(result[D * n..] == reference[D * n..], "state mismatch");
+        for (i, &len) in lengths.iter().enumerate() {
+            let begin = i * t * H * D;
+            let end = begin + 3 * len * H * D;
+            assert!(
+                result[begin..end] == reference[begin..end],
+                "real output mismatch at slot {i}"
+            );
+            assert!(result[end..begin + t * H * D].iter().all(|&x| x == 0));
+        }
+        if rolling {
+            // Feed the verified state back into both paths. Vary keys and values
+            // between steps so later updates cannot reuse the first dot product.
+            std::ptr::copy_nonoverlapping(
+                reference.as_ptr().add(D * n),
+                ggml_get_data(state).cast(),
+                size,
+            );
+            for input in [k, v] {
+                slice::from_raw_parts_mut(ggml_get_data(input).cast::<f32>(), D * n).rotate_left(D);
             }
         }
     }
@@ -156,7 +169,7 @@ unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
         x[x.len() / 2] as f64 / 1000.
     });
     println!(
-        "threads={threads} {lengths:?} replay={replay} imported={imported} base={a:.1}us gdp={b:.1}us {:.2}x",
+        "threads={threads} {lengths:?} replay={replay} imported={imported} rolling={rolling} base={a:.1}us gdp={b:.1}us {:.2}x",
         a / b
     );
     ggml_free(ctx);
@@ -165,6 +178,7 @@ fn main() {
     unsafe {
         ggml_cpu_init();
         run(&[1], false, false);
+        run(&[1; 2], false, false);
         run(&[1; 8], false, false);
         run(&[1; 8], false, true);
         run(&[1; 4], false, false);

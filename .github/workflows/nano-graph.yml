@@ -87,6 +87,7 @@ jobs:
           if [[ "${{ inputs.expert_jobs }}" == "true" ]]; then
             export QROX_EXPERT_ONLY=1 QROX_EXPERT_JOBS=1
             JOBS=4 bash build.sh --nano-graph
+            GDP_THREADS=4 build/nano-gdp
             build/nano-graph 4
             unset QROX_EXPERT_JOBS
             set -o pipefail
