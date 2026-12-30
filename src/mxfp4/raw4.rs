@@ -482,6 +482,21 @@ fn shared_matches_generic_with_partial_tiles() {
                 batch::<N, K>(w[1..].as_ptr(), ptrs.as_ptr(), got.as_mut_ptr(), n);
             }
             assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
+            if n == 16 && super::use_raw4() {
+                // Independent output rows can follow the expert routing in any order.
+                let mut rows = [[-1.; 18]; N];
+                let dst = rows.each_mut().map(|r| r[1..].as_mut_ptr());
+                assert!(unsafe {
+                    shared_job(w[1..].as_ptr(), ptrs.as_ptr(), dst.as_ptr(), n, K, N)
+                });
+                for (row, reference) in rows.iter().zip(expected.chunks_exact(16)) {
+                    assert_eq!((row[0], row[17]), (-1., -1.));
+                    assert!(row[1..17]
+                        .iter()
+                        .zip(reference)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+            }
         }
     }
     fn shapes<const N: usize>() {

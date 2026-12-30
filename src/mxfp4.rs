@@ -18,6 +18,12 @@ fn use_raw4() -> bool {
     raw4_cpu(true)
 }
 
+// Only split long prompt groups for a supported whole-range kernel.
+#[no_mangle]
+pub extern "C" fn qrox_nano_wide_jobs() -> bool {
+    use_raw4()
+}
+
 // K=128 full octets regressed on streamed family 1Ah projections.
 #[no_mangle]
 pub extern "C" fn qrox_nano_join(blocks: usize, columns: usize) -> bool {
