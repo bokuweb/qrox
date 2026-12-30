@@ -848,7 +848,7 @@ index 72a7519..0ff2d02 100644
      const int qk = QK8_0;
      const int nb = n / qk;
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index a645f2b..00be450 100644
+index a645f2b..e6eecab 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1,6 +1,10 @@
@@ -1084,10 +1084,10 @@ index a645f2b..00be450 100644
 +                    if (ir1_end - ir1_start == 1 && iir0 == ir0_start &&
 +                        dst->type == GGML_TYPE_F32 && nb0 == sizeof(float)) {
 +                        const char * whole = getenv("QROX_NANO_JOB");
-+                        extern bool qrox_nano_job(const void *, const void *, float *, size_t, size_t);
-+                        if (whole && !strcmp(whole, "1") &&
++                        extern bool qrox_nano_job(const void *, const void *, float *, size_t, size_t, bool);
++                        if ((whole ? !strcmp(whole, "1") : ne12 == 1) &&
 +                            qrox_nano_job(src0_cur + iir0*nb01, src1_col,
-+                                (float *) (dst_col + iir0*nb0), ir0_end - iir0, ne00 / 32)) {
++                                (float *) (dst_col + iir0*nb0), ir0_end - iir0, ne00 / 32, whole != NULL)) {
 +                            return;
 +                        }
 +                    }
