@@ -263,7 +263,8 @@ pub(super) fn run(
             }
         }
         if parallel {
-            cmd.env_remove("QROX_NANO_PACK16");
+            cmd.env_remove("QROX_NANO_PACK16")
+                .env_remove("QROX_NANO_PROFILE");
         }
         let check_packed = packed.is_some() && variant == "qrox";
         if let Some(pack) = packed {

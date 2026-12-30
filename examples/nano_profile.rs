@@ -8,6 +8,7 @@ use std::{
 
 #[derive(Default)]
 struct Graph {
+    ops: Vec<(String, u64, u64)>,
     width: String,
     us: u64,
     up: u64,
@@ -35,8 +36,17 @@ fn parse_phase(
 
 fn parse_with_reuse(
     reader: impl BufRead,
+    prompt: Option<u64>,
+    reuse: bool,
+) -> io::Result<BTreeMap<String, Vec<Graph>>> {
+    parse_graphs(reader, prompt, reuse, false)
+}
+
+fn parse_graphs(
+    reader: impl BufRead,
     mut prompt: Option<u64>,
     reuse: bool,
+    record_ops: bool,
 ) -> io::Result<BTreeMap<String, Vec<Graph>>> {
     let mut width = None;
     let mut layers = 0;
@@ -154,7 +164,10 @@ fn parse_with_reuse(
                     .next()
                     .and_then(|s| s.parse::<u64>().ok())
                     .ok_or_else(invalid)?;
-                g.us += us;
+                g.us = g.us.checked_add(us).ok_or_else(invalid)?;
+                if record_ops && prompt == Some(0) {
+                    g.ops.push((name.into(), calls, us));
+                }
                 match name {
                     "EXPERT_GATE_UP_mxfp4" => {
                         g.up += us;
@@ -761,6 +774,61 @@ fn head_columns_are_independent_of_graph_width() {
     assert!(parse(trace.replace("WIDTH 19", "WIDTH 0").as_bytes()).is_err());
 }
 
+// Use the summed duration across all widths so that a short eight-way
+// burst cannot hide the cost of finishing at lower occupancy.
+fn hotspots(groups: &BTreeMap<String, Vec<Graph>>, mut out: impl io::Write) -> io::Result<()> {
+    let mut by_op = BTreeMap::new();
+    let mut total = 0u128;
+    for g in groups.values().flatten() {
+        total += g.us as u128;
+        for (name, calls, time) in &g.ops {
+            let entry = by_op.entry((name, &g.width)).or_insert((0u128, 0u128));
+            entry.0 += *calls as u128;
+            entry.1 += *time as u128;
+        }
+    }
+    let mut rows: Vec<_> = by_op.into_iter().collect();
+    rows.sort_by_key(|(_, (_, us))| std::cmp::Reverse(*us));
+    writeln!(
+        out,
+        "op width calls ms decode_pct cumulative_pct cumulative_2x_gain cumulative_ceiling"
+    )?;
+    let mut cumulative = 0;
+    for ((name, width), (calls, time)) in rows {
+        cumulative += time;
+        let share = cumulative as f64 / total as f64;
+        let gain = 1. / (1. - share / 2.);
+        let ceiling = total as f64 / (total - cumulative) as f64;
+        writeln!(
+            out,
+            "{name} {width} {calls} {:.3} {:.3} {:.3} {gain:.3} {ceiling:.3}",
+            time as f64 / 1000.,
+            100. * time as f64 / total as f64,
+            100. * share
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn hotspots_weight_widths_and_exclude_prefill() {
+    let graph = |n, us| {
+        format!("{}QROX_GRAPH_BEGIN\nQROX_OP EXPERT_GATE_UP_mxfp4 28 {us}\nQROX_OP CPY 1 10\nQROX_GRAPH_END\n",
+        format!("QROX_NANO_QUEUE 4096 {n} 80\n").repeat(28))
+    };
+    let trace = graph(20, 5000) + &graph(8, 30) + &graph(8, 20) + &graph(1, 20);
+    let groups = parse_graphs(trace.as_bytes(), Some(20), false, true).unwrap();
+    let mut result = Vec::new();
+    hotspots(&groups, &mut result).unwrap();
+    let text = String::from_utf8(result).unwrap();
+    assert_eq!(
+        text.lines().nth(1),
+        Some("EXPERT_GATE_UP_mxfp4 8 56 0.050 50.000 50.000 1.333 2.000")
+    );
+    assert_eq!(text.lines().count(), 5);
+    assert!(text.ends_with("100.000 2.000 inf\n"));
+}
+
 fn main() -> io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--budget") {
         let invalid = || {
@@ -933,20 +1001,24 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     let heads = std::env::args().nth(1).as_deref() == Some("--heads");
-    let groups = if heads || std::env::args().nth(1).as_deref() == Some("--decode") {
+    let hot = std::env::args().nth(1).as_deref() == Some("--hotspots");
+    let groups = if hot || heads || std::env::args().nth(1).as_deref() == Some("--decode") {
         let prompt = std::env::args()
             .nth(2)
             .and_then(|v| v.parse().ok())
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "expected --decode or --heads followed by PROMPT_COLUMNS",
+                    "expected --decode, --hotspots or --heads followed by PROMPT_COLUMNS",
                 )
             })?;
-        parse_phase(io::stdin().lock(), Some(prompt))?
+        parse_graphs(io::stdin().lock(), Some(prompt), false, hot)?
     } else {
         parse(io::stdin().lock())?
     };
+    if hot {
+        return hotspots(&groups, io::stdout().lock());
+    }
     if heads {
         let (total, times) = head_times(&groups);
         println!("head_columns graphs head_ms all_ops_pct");

@@ -4214,7 +4214,7 @@ grep -F 'Rust MXFP4 expert tiles active isa=' server.log
 前者は Q8 入力変換、後者は Expert 経路の使用を示す。全演算の適用率は
 示さない。時間測定中は `QROX_NANO_QUEUE_TRACE` を未設定にする。
 `0` でも環境変数が存在すればログが出る。`--nano-parallel` は起動時に
-この変数を削除する。直接 llama-server を使う場合は明示的に unset する。
+既定でこの変数を削除する。直接 llama-server を使う場合は明示的に unset する。
 
 加算順による差を見るには固定版 MXFP4 の出力層で次を実行する。
 
@@ -4505,7 +4505,7 @@ M=32 の場合、中央の枠を 1 だけ進めると残りが 31 になり、�
 
 診断時は `--nano-server 8` に QROX_NANO_MXFP4=1、QROX_NANO_QUEUE=1、
 QROX_NANO_QUEUE_TRACE=1、QROX_NANO_STEPS=1 を設定し、標準エラーを保存する。
-`--nano-parallel` は速度測定用にトレースを外す。
+`--nano-parallel` は既定で速度測定用にトレースを外す。診断時は `QROX_NANO_PROFILE=ops` を指定する。
 
 ```sh
 cargo run --release --example nano_profile -- --steps < server.log
@@ -5541,7 +5541,7 @@ Nano COPY の anchored で、同じキーと区切りの間が 3 回とも同じ
 実モデルでは `QROX_TRACE=types QROX_NANO_QUEUE_TRACE=1` で記録した
 同期 1 バッチのログを次のように集計する。前述の `--decode` と同様に
 起動時の予熱を除外し、145 を実際に評価した入力列の総数に置き換える。
-`--nano-parallel` はトレースを解除するので、計測時は同等の環境変数を個別に指定する。
+`--nano-parallel` では `QROX_NANO_PROFILE=ops` を指定する。
 
 ```sh
 sed -n '/server_run_i: model loaded/,$p' server.log |
@@ -6159,3 +6159,40 @@ d3ea29a と比較。上記 EPYC 9V74 の出力層 37 幅を使い、nano_replay
 棄却 64 → 1439。複数枠には採用せず、変更後も 64。
 保存済み生成 4 件の出力のみをダミー入力 1 個で再生した場合は
 各 128 トークンで変更前後とも候補なし。実機の生成速度と精度は未測定。
+
+## 8 並列の生成時に時間を使う演算の特定
+
+並列プリセットを保ったまま診断する。以下は同時に投入した 8 件の
+プロンプト合計が 184 列で、入力処理と生成が同じグラフに混在しない場合。
+起動後に 1 バッチを実行して停止し、解析時は実際の合計列数を指定する。
+
+```sh
+QROX_THREADS=32 QROX_NANO_BATCH_THREADS=32 QROX_NANO_PROFILE=ops \
+  target/release/qrox "$MODEL" --nano-parallel 8 2>server.log
+sed -n '/server_run_i: model loaded/,$p' server.log |
+  cargo run --locked --example nano_profile -- --hotspots 184
+```
+
+待ち時間も必要な場合は `QROX_NANO_PROFILE=wait` で別途記録し、
+`nano_profile --wait` にログを標準入力で渡す。速度測定時は未設定か 0 にする。
+nano_probe の parallel ペア比較はこの設定を引き継がない。
+
+`--hotspots` は生成グラフの QROX_OP 時間を演算種別と実際の列数ごとに合計する。
+上位からその行までをすべて 2 倍速にした場合が cumulative_2x_gain、
+所要時間をゼロとした上限が cumulative_ceiling。分母は記録された演算時間で、
+サーバー処理や入力処理を含む実効速度への換算には使えない。
+
+M1 Pro 32 GiB、4 ワーカーの Nano MXFP4 実モデルの保存ログを再集計した。
+合成 JSON 8 件、各 16 トークン、投機なし、生成グラフ 15 回。設定が異なる
+2 試行の内訳で、変更前後の比較や AMD の推定値には使わない。
+
+| 試行 | Expert gate/up | Q8 other | Gated Delta Net | Expert down | 4 項目合計 | 4 項目を倍速にした効果 |
+|---|---:|---:|---:|---:|---:|---:|
+| A | 49.39% | 14.17% | 7.49% | 6.65% | 77.69% | 1.635 倍 |
+| B | 47.45% | 14.60% | 7.53% | 10.34% | 79.92% | 1.666 倍 |
+
+両ログとも 420 層分で延べ 33,600 選択、層ごとに重複を除いた合計は
+15,890（平均 37.83）。同一 Expert を 1〜8 列が使った回数は順に
+7337, 4475, 1366, 1512, 471, 435, 150, 144。
+合成ベンチの repack_overlap37 は平均に近い分布
+17, 11, 2, 4, 1, 1, 0, 1 を使う。重みと ID は合成したもの。

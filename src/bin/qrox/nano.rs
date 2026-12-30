@@ -11,6 +11,7 @@ fn configure_parallel(
     args: &[String],
     slots: usize,
     dot: Option<&std::ffi::OsStr>,
+    profile: Option<&std::ffi::OsStr>,
 ) -> io::Result<()> {
     for arg in args {
         match arg.split('=').next().unwrap() {
@@ -53,6 +54,23 @@ fn configure_parallel(
         "QROX_NANO_ZERO_TRACE",
     ] {
         cmd.env_remove(key);
+    }
+    match profile {
+        None => {}
+        Some(mode) if mode == "0" => {}
+        Some(mode) if mode == "ops" || mode == "wait" => {
+            cmd.env("QROX_TRACE", "types")
+                .env("QROX_NANO_QUEUE_TRACE", "1");
+            if mode == "wait" {
+                cmd.env("QROX_TRACE_WAIT", "1");
+            }
+        }
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected QROX_NANO_PROFILE=0, ops or wait",
+            ))
+        }
     }
     cmd.env("QROX_NANO_PREPARE", "0").args(args);
     Ok(())
@@ -264,6 +282,7 @@ pub fn serve(file: &str, slots: Option<String>, extra: Option<Vec<String>>) -> i
             &args,
             n,
             std::env::var_os("QROX_NANO_DOT16").as_deref(),
+            std::env::var_os("QROX_NANO_PROFILE").as_deref(),
         )?;
     }
     Err(cmd.exec())
@@ -275,7 +294,7 @@ fn parallel_dot16_default_respects_explicit_layout() {
     for slots in [1, 2, 4, 8] {
         for setting in [None, Some("0"), Some("1")] {
             let mut cmd = Command::new("llama-server");
-            configure_parallel(&mut cmd, &[], slots, setting.map(OsStr::new)).unwrap();
+            configure_parallel(&mut cmd, &[], slots, setting.map(OsStr::new), None).unwrap();
             let override_value = cmd.get_envs().find(|(k, _)| *k == "QROX_NANO_DOT16");
             if slots == 8 && setting.is_none() {
                 assert_eq!(override_value.unwrap().1, Some(OsStr::new("1")));
@@ -292,7 +311,7 @@ fn parallel_dot16_default_respects_explicit_layout() {
 #[test]
 fn parallel_server_options() {
     let mut cmd = Command::new("llama-server");
-    configure_parallel(&mut cmd, &["-fa".into(), "on".into()], 8, None).unwrap();
+    configure_parallel(&mut cmd, &["-fa".into(), "on".into()], 8, None, None).unwrap();
     let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
     for key in ["QUEUE", "RANGES", "HEAD16", "BODY16", "RETURN16", "LANES16"] {
         assert_eq!(
@@ -304,7 +323,7 @@ fn parallel_server_options() {
     assert_eq!(env[std::ffi::OsStr::new("QROX_NANO_QUEUE_TRACE")], None);
     assert!(cmd.get_args().eq(["-fa", "on"]));
     for arg in ["--no-repack", "--model=other", "-np"] {
-        assert!(configure_parallel(&mut cmd, &[arg.into()], 8, None).is_err());
+        assert!(configure_parallel(&mut cmd, &[arg.into()], 8, None, None).is_err());
     }
 }
 
@@ -329,4 +348,34 @@ fn explicit_slots_enable_requested_sharing_without_overriding_kv_options() {
             .and_then(|(_, v)| v);
         assert_eq!(value, auto.then_some(std::ffi::OsStr::new("1")));
     }
+}
+
+#[test]
+fn profile_preserves_parallel_preset() {
+    use std::ffi::OsStr;
+    for mode in ["0", "ops", "wait"] {
+        let mut cmd = Command::new("llama-server");
+        configure_parallel(&mut cmd, &[], 8, None, Some(OsStr::new(mode))).unwrap();
+        let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for key in ["QROX_NANO_DOT16", "QROX_NANO_QUEUE", "QROX_NANO_MXFP4"] {
+            assert_eq!(env[OsStr::new(key)], Some(OsStr::new("1")));
+        }
+        for (key, on, value) in [
+            ("QROX_TRACE", mode != "0", "types"),
+            ("QROX_NANO_QUEUE_TRACE", mode != "0", "1"),
+            ("QROX_TRACE_WAIT", mode == "wait", "1"),
+            ("QROX_NANO_PAGE_TRACE", false, ""),
+            ("QROX_NANO_ZERO_TRACE", false, ""),
+        ] {
+            assert_eq!(env[OsStr::new(key)], on.then_some(OsStr::new(value)));
+        }
+    }
+    assert!(configure_parallel(
+        &mut Command::new("llama-server"),
+        &[],
+        8,
+        None,
+        Some(OsStr::new("typo"))
+    )
+    .is_err());
 }
