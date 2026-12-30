@@ -2050,6 +2050,10 @@ pub unsafe extern "C" fn qrox_nano_wide(
             target_feature = "fma"
         ))]
         {
+            if nano8::stream(nano8::cpu(), blocks, stride, n) {
+                matvec_rows::<1>(weights, inputs, out);
+                return;
+            }
             if blocks == 96 {
                 // The input slice holds one full 3072-element activation.
                 return nano8::one(weights, &*x.cast::<[Block; 96]>(), out);

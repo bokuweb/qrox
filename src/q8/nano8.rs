@@ -3,6 +3,73 @@
 use super::*;
 use core::arch::x86_64::*;
 
+// A four-worker projection streams hundreds of rows per worker. On EPYC,
+// a single sequential stream beat concurrent strided reads on these shapes.
+pub(super) fn stream(model: Cpu, blocks: usize, stride: usize, rows: usize) -> bool {
+    if rows * 4 != stride || model == Cpu::Other {
+        return false;
+    }
+    match blocks {
+        96 => matches!(
+            stride,
+            768 | 1536 | 3072 | 4096 | 4608 | 9216 | 12288 | 262144
+        ),
+        24 | 48 | 128 => stride == 3072,
+        384 => stride == 3072 && model == Cpu::Amd1a,
+        _ => false,
+    }
+}
+
+#[test]
+fn stream_matches_reference() {
+    extern crate std;
+    for k in [24, 48, 96, 128, 384] {
+        let rows = if k == 96 { 192 } else { 768 };
+        let data: std::vec::Vec<_> = (0..(rows + 1) * k)
+            .map(|i| Block {
+                scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+                values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
+            })
+            .collect();
+        let (x, w) = data.split_at(k);
+        let mut reference = std::vec![0.;rows];
+        let mut actual = std::vec![f32::NAN;rows+2];
+        assert!(matvec(w, x, &mut reference));
+        unsafe {
+            qrox_nano_wide(
+                w.as_ptr(),
+                x.as_ptr(),
+                actual.as_mut_ptr().add(1),
+                rows,
+                1,
+                rows * 4,
+                k,
+            );
+        }
+        assert!(actual[0].is_nan() && actual[rows + 1].is_nan());
+        assert!(actual[1..=rows]
+            .iter()
+            .zip(reference)
+            .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+    }
+}
+
+#[test]
+fn stream_boundaries() {
+    for model in [Cpu::Amd19, Cpu::Amd1a] {
+        for n in [768, 1536, 3072, 4096, 4608, 9216, 12288, 262144] {
+            assert!(stream(model, 96, n, n / 4));
+            assert!(!stream(model, 96, n, n / 32));
+            assert!(!stream(Cpu::Other, 96, n, n / 4));
+        }
+        for k in [24, 48, 128, 384] {
+            assert_eq!(stream(model, k, 3072, 768), k != 384 || model == Cpu::Amd1a);
+            assert!(!stream(model, k, 3072, 96));
+            assert!(!stream(model, k, 4096, 1024));
+        }
+    }
+}
+
 // For larger projections reuse the VNNI bias and F16C conversion for
 // all rows. Avoid the scratch copy on short worker slices.
 #[inline(never)]
