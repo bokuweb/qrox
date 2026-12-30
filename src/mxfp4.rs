@@ -24,6 +24,12 @@ pub extern "C" fn qrox_nano_wide_jobs() -> bool {
     use_raw4()
 }
 
+// Only family 1Ah down projections benefited in the 16 vs 8+8 profile.
+#[no_mangle]
+pub extern "C" fn qrox_nano_down16() -> bool {
+    raw4_cpu(false)
+}
+
 // K=128 full octets regressed on streamed family 1Ah projections.
 #[no_mangle]
 pub extern "C" fn qrox_nano_join(blocks: usize, columns: usize) -> bool {

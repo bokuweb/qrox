@@ -359,13 +359,14 @@ fn route_passes() {
     }
 }
 
-fn tile8(reader: impl BufRead) -> io::Result<BTreeMap<u64, (u128, u128)>> {
+fn tile_coverage(reader: impl BufRead, size: u64) -> io::Result<BTreeMap<u64, (u128, u128)>> {
     let mut counts = BTreeMap::new();
+    let label = format!("QROX_NANO_TILE{size}_ELIGIBLE");
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid tile coverage");
     for line in reader.lines() {
         let line = line?;
         let mut fields = line.split_whitespace();
-        if fields.next() != Some("QROX_NANO_TILE8_ELIGIBLE") {
+        if fields.next() != Some(label.as_str()) {
             continue;
         }
         let mut next = || {
@@ -377,8 +378,8 @@ fn tile8(reader: impl BufRead) -> io::Result<BTreeMap<u64, (u128, u128)>> {
         let width = next()?;
         let eligible = next()?;
         let total = next()?;
-        if width < 8
-            || eligible % 8 != 0
+        if width < size
+            || eligible % size != 0
             || eligible > total
             || total == 0
             || fields.next().is_some()
@@ -393,13 +394,20 @@ fn tile8(reader: impl BufRead) -> io::Result<BTreeMap<u64, (u128, u128)>> {
 }
 
 #[test]
+fn tile16_coverage() {
+    let trace = b"QROX_NANO_TILE8_ELIGIBLE 24 24 240\nQROX_NANO_TILE16_ELIGIBLE 24 16 240\n";
+    assert_eq!(tile_coverage(&trace[..], 16).unwrap()[&24], (16, 240));
+    assert!(tile_coverage(&b"QROX_NANO_TILE16_ELIGIBLE 24 8 240"[..], 16).is_err());
+}
+
+#[test]
 fn tile8_coverage() {
     let trace = b"QROX_NANO_QUEUE 4096 8 40\nQROX_NANO_TILE8_ELIGIBLE 8 0 80\nQROX_NANO_TILE8_ELIGIBLE 8 16 80\nQROX_NANO_TILE8_ELIGIBLE 76 720 760\n";
-    let rows = tile8(&trace[..]).unwrap();
+    let rows = tile_coverage(&trace[..], 8).unwrap();
     assert_eq!(rows[&8], (16, 160));
     assert_eq!(rows[&76], (720, 760));
     for bad in ["8 9 80", "8 88 80", "8 0 0", "7 0 70", "8 8"] {
-        assert!(tile8(format!("QROX_NANO_TILE8_ELIGIBLE {bad}").as_bytes()).is_err());
+        assert!(tile_coverage(format!("QROX_NANO_TILE8_ELIGIBLE {bad}").as_bytes(), 8).is_err());
     }
 }
 
@@ -553,9 +561,11 @@ fn main() -> io::Result<()> {
         }
         return Ok(());
     }
-    if std::env::args().nth(1).as_deref() == Some("--tile8") {
+    if let Some(arg @ ("--tile8" | "--tile16")) = std::env::args().nth(1).as_deref() {
         println!("width eligible_routes total_routes eligible_pct");
-        for (width, (eligible, total)) in tile8(io::stdin().lock())? {
+        for (width, (eligible, total)) in
+            tile_coverage(io::stdin().lock(), if arg == "--tile16" { 16 } else { 8 })?
+        {
             println!(
                 "{width} {eligible} {total} {:.2}",
                 100.0 * eligible as f64 / total as f64
