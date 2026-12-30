@@ -6,11 +6,16 @@ use core::arch::x86_64::*;
 // A four-worker projection streams hundreds of rows per worker. On EPYC,
 // a single sequential stream beat concurrent strided reads on these shapes.
 pub(super) fn stream(model: Cpu, blocks: usize, stride: usize, rows: usize) -> bool {
-    // With 32 workers only short inputs benefited in the streaming test.
-    if rows == 96 && stride == 3072 {
-        return model == Cpu::Amd1a && matches!(blocks, 24 | 48);
+    if model == Cpu::Other {
+        return false;
     }
-    if rows * 4 != stride || model == Cpu::Other {
+    // At 32 workers the single-stream gains depend on both the input
+    // width and slice length. Keep the existing large vocabulary tiles.
+    if rows * 32 == stride {
+        return (stride == 3072 && matches!(blocks, 24 | 48))
+            || (model == Cpu::Amd19 && blocks == 96 && matches!(rows, 24 | 48 | 384));
+    }
+    if rows * 4 != stride {
         return false;
     }
     match blocks {
@@ -35,6 +40,9 @@ fn stream_matches_reference() {
         (384, 768, 4),
         (24, 96, 32),
         (48, 96, 32),
+        (96, 24, 32),
+        (96, 48, 32),
+        (96, 384, 32),
     ] {
         let data: std::vec::Vec<_> = (0..(rows + 1) * k)
             .map(|i| Block {
@@ -70,15 +78,15 @@ fn stream_boundaries() {
     for model in [Cpu::Amd19, Cpu::Amd1a] {
         for n in [768, 1536, 3072, 4096, 4608, 9216, 12288, 262144] {
             assert!(stream(model, 96, n, n / 4));
-            assert!(!stream(model, 96, n, n / 32));
+            assert_eq!(
+                stream(model, 96, n, n / 32),
+                model == Cpu::Amd19 && matches!(n, 768 | 1536 | 12288)
+            );
             assert!(!stream(Cpu::Other, 96, n, n / 4));
         }
         for k in [24, 48, 128, 384] {
             assert_eq!(stream(model, k, 3072, 768), k != 384 || model == Cpu::Amd1a);
-            assert_eq!(
-                stream(model, k, 3072, 96),
-                model == Cpu::Amd1a && matches!(k, 24 | 48)
-            );
+            assert_eq!(stream(model, k, 3072, 96), matches!(k, 24 | 48));
             assert!(!stream(model, k, 4096, 1024));
         }
     }
@@ -1221,6 +1229,9 @@ fn profile_worker() {
         (96, 48, 32),
         (96, 288, 32),
         (48, 96, 32),
+        (96, 24, 32),
+        (96, 48, 32),
+        (96, 384, 32),
         (96, 96, 32),
         (96, 144, 32),
         (384, 96, 4),
