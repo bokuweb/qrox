@@ -1,0 +1,127 @@
+//! One 64-byte VNNI load covers the same block in two vocabulary rows.
+//! Keep the original eight partial sums per row and the reduction order.
+use super::*;
+
+const K: usize = 96;
+const ROWS: usize = 16;
+const LEN: usize = K * ROWS;
+
+#[repr(C, align(64))]
+#[derive(Clone)]
+struct Panel {
+    bytes: [[[u8; 32]; ROWS]; K],
+    scales: [[u16; ROWS]; K],
+}
+const _: () = assert!(core::mem::size_of::<Panel>() == LEN * 34);
+
+fn pack(w: &[Block], panels: &mut [Panel]) {
+    for (src, dst) in w.chunks_exact(LEN).zip(panels) {
+        for (r, row) in src.chunks_exact(K).enumerate() {
+            for (k, b) in row.iter().enumerate() {
+                dst.bytes[k][r] = b.values.map(|v| v as u8 ^ 128);
+                dst.scales[k][r] = u16::from_le_bytes(b.scale);
+            }
+        }
+    }
+}
+
+fn project(panels: &[Panel], x: &[Block; K], out: &mut [f32]) {
+    for (p, dst) in panels.iter().zip(out.chunks_exact_mut(ROWS)) {
+        // Each aligned block holds 16 rows of 32 bytes and 16 FP16 scales.
+        unsafe {
+            let mut acc = [_mm512_setzero_ps(); 8];
+            for (k, b) in x.iter().enumerate() {
+                let v = _mm256_loadu_si256(b.values.as_ptr().cast());
+                let input = _mm512_broadcast_i64x4(v);
+                let bias = _mm512_broadcast_i64x4(b.bias(v));
+                let scales = _mm512_mul_ps(
+                    _mm512_set1_ps(b.factor()),
+                    _mm512_cvtph_ps(_mm256_load_si256(p.scales[k].as_ptr().cast())),
+                );
+                for (i, sum) in acc.iter_mut().enumerate() {
+                    let weights = _mm512_load_si512(p.bytes[k].as_ptr().add(2 * i).cast());
+                    let indices = _mm512_mask_set1_epi32(
+                        _mm512_set1_epi32(2 * i as i32),
+                        0xff00,
+                        2 * i as i32 + 1,
+                    );
+                    let scale = _mm512_permutexvar_ps(indices, scales);
+                    let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, weights, input));
+                    *sum = _mm512_fmadd_ps(dot, scale, *sum);
+                }
+            }
+            for (pair, d) in acc.into_iter().zip(dst.chunks_exact_mut(2)) {
+                let halves = [
+                    _mm512_castps512_ps256(pair),
+                    _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(pair))),
+                ];
+                for (v, y) in halves.into_iter().zip(d) {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    *y = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "stream 8 x 8192 vocabulary rows"]
+fn profile_head16() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    const N: usize = 8192;
+    const TOTAL: usize = N * 8;
+    let block = |i: usize| Block {
+        scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 37 + j * 13 + i * j) as i8),
+    };
+    let w: Vec<_> = (0..TOTAL * K).map(block).collect();
+    let x = core::array::from_fn(|i| block(i * 137));
+    let mut panels = vec![
+        Panel {
+            bytes: [[[0; 32]; ROWS]; K],
+            scales: [[0; ROWS]; K]
+        };
+        TOTAL / ROWS
+    ];
+    let start = Instant::now();
+    pack(&w, &mut panels);
+    println!("head16 pack_ms={:.3}", start.elapsed().as_secs_f64() * 1e3);
+    let mut times = [[0.; 9]; 3];
+    let mut ys = [vec![0.; TOTAL], vec![1.; TOTAL], vec![2.; TOTAL]];
+    for r in 0..12 {
+        for m in [r % 3, (r + 1) % 3, (r + 2) % 3] {
+            let start = Instant::now();
+            for (i, y) in ys[m].chunks_exact_mut(N).enumerate() {
+                let tile = &w[i * N * K..(i + 1) * N * K];
+                match m {
+                    0 => one(tile, &x, y),
+                    1 => {
+                        assert!(matvec_rows::<1>(tile, &x, y));
+                    }
+                    _ => project(&panels[i * N / ROWS..(i + 1) * N / ROWS], &x, y),
+                }
+            }
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            black_box(&ys[m]);
+            if r >= 3 {
+                times[m][r - 3] = ms;
+            }
+        }
+        for y in &ys[1..] {
+            assert!(ys[0]
+                .iter()
+                .zip(y)
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+    }
+    let [base, r1, packed] = times.map(|mut v| {
+        v.sort_unstable_by(f64::total_cmp);
+        v[4]
+    });
+    println!(
+        "head16 base_ms={base:.3} r1_ms={r1:.3} packed_ms={packed:.3} gain={:.3}",
+        base / packed
+    );
+}

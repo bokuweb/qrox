@@ -1353,3 +1353,6 @@ fn profile_single_slices() {
         );
     }
 }
+
+#[cfg(test)]
+mod head16;

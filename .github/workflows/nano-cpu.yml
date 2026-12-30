@@ -71,7 +71,7 @@ jobs:
           if [[ "${{ inputs.q8_only }}" == "true" ]]; then
             ./nano-tests q8::nano --test-threads=1
             if ./nano-tests --list | grep 'q8::nano8::profile_pairs'; then
-              ./nano-tests q8::nano8::profile_ --ignored --nocapture --test-threads=1
+              ./nano-tests q8::nano8::profile_ q8::nano8::head16::profile_ --ignored --nocapture --test-threads=1
             else
               echo "::notice::Skipping Q8 timings (AVX-512 VNNI, VL, F16C and FMA required)"
             fi
