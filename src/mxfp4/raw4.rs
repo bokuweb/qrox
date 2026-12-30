@@ -227,9 +227,8 @@ fn shared_matches_generic_with_partial_tiles() {
     shapes::<8>();
 }
 
-#[cfg(test)]
 #[inline(never)]
-pub(super) fn probe<const K: usize, const MODE: u8>(
+pub(super) fn panel<const K: usize, const MODE: u8>(
     weights: &[u8],
     x: &[Block; K],
     out: &mut [f32],
@@ -246,5 +245,147 @@ pub(super) fn probe<const K: usize, const MODE: u8>(
         let v =
             unsafe { project_many::<K, 1, MODE>(tile, [x], core::array::from_ref(&scales), ahead) };
         y.copy_from_slice(&v[0]);
+    }
+}
+
+#[test]
+#[ignore = "synthetic direct Expert queue with mixed column counts"]
+fn profile_queue() {
+    extern crate std;
+    use std::{
+        hint::black_box,
+        println,
+        sync::{
+            atomic::{AtomicU32, Ordering::Relaxed},
+            Barrier,
+        },
+        thread,
+        time::Instant,
+        vec,
+    };
+    #[inline(never)]
+    fn project_tile<const K: usize>(
+        mode: usize,
+        w: &[u8],
+        x: &[[Block; K]; 3],
+        y: &mut [f32; 48],
+        n: usize,
+    ) {
+        let ptrs = x.each_ref().map(|v| v.as_ptr());
+        unsafe {
+            match (mode, n) {
+                (0, 1) => super::tile::<K, 1>(w, &x[0], &mut y[..16]),
+                (0, 2) => {
+                    super::batch_generic::<2, K>(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr(), 16)
+                }
+                (0, 3) => {
+                    super::batch_generic::<3, K>(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr(), 16)
+                }
+                (1, 1) => super::tile::<K, 3>(w, &x[0], &mut y[..16]),
+                (_, 1) => super::qrox_rust_mxfp4(w.as_ptr(), ptrs[0], y.as_mut_ptr(), 16, K),
+                _ => super::qrox_mxfp4_batch(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr(), 16, K, n),
+            }
+        }
+    }
+    fn bench<const K: usize>(mixed: bool) {
+        let threads = thread::available_parallelism().unwrap().get().min(4);
+        let mut counts = [0i64; 256];
+        if mixed {
+            counts[..59].fill(1);
+            counts[59..68].fill(2);
+            counts[68] = 3;
+        } else {
+            counts[..10].fill(1);
+        }
+        let mut tasks = [0u32; 256];
+        let tiles = 98304 / K / 16;
+        let total = super::expert_tasks(&counts, tiles as u32, threads as u32, &mut tasks);
+        let experts = if mixed { 69 } else { 10 };
+        // Cycle through distinct projections to exceed the warm single-expert case.
+        let copies = if mixed { 2 } else { 12 };
+        let mut w = vec![0u8; copies * experts * 98304 * 17];
+        for (i, b) in w.chunks_exact_mut(17).enumerate() {
+            b.fill((i * 71) as u8);
+            b[0] = 115 + (i % 16) as u8;
+        }
+        let x: [[Block; K]; 3] = core::array::from_fn(|c| {
+            core::array::from_fn(|k| Block {
+                scale: (0x2600u16 + (c * 37 + k * 5) as u16).to_le_bytes(),
+                values: core::array::from_fn(|i| (i * 17 + k * 43 + c * 71) as i8),
+            })
+        });
+        for n in 1..=3 {
+            let mut expected = [-1.; 48];
+            project_tile(0, &w[..K * 272], &x, &mut expected, n);
+            for mode in 1..=2 {
+                let mut got = [-1.; 48];
+                project_tile(mode, &w[..K * 272], &x, &mut got, n);
+                assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
+            }
+        }
+        let sync = Barrier::new(threads + 1);
+        let next = AtomicU32::new(0);
+        let mut times = [[0.; 15]; 3];
+        thread::scope(|scope| {
+            for tid in 0..threads {
+                let (sync, next, w, x) = (&sync, &next, &w, &x);
+                scope.spawn(move || {
+                    let mut y = [0.; 48];
+                    for r in 0..18 {
+                        for j in 0..3 {
+                            let mode = (r + j) % 3;
+                            sync.wait();
+                            let mut job = tid as u32;
+                            let mut start = 0;
+                            for (a, &parts) in tasks.iter().take(experts).enumerate() {
+                                while job < start + parts {
+                                    let part = (job - start) as usize;
+                                    let offset = (r % copies * experts + a) * tiles;
+                                    for t in part * tiles / parts as usize
+                                        ..(part + 1) * tiles / parts as usize
+                                    {
+                                        let pos = (offset + t) * K * 272;
+                                        project_tile(
+                                            mode,
+                                            &w[pos..pos + K * 272],
+                                            x,
+                                            &mut y,
+                                            counts[a] as usize,
+                                        );
+                                        black_box(&y);
+                                    }
+                                    job = next.fetch_add(1, Relaxed);
+                                }
+                                start += parts;
+                                if job >= total {
+                                    break;
+                                }
+                            }
+                            sync.wait();
+                        }
+                    }
+                });
+            }
+            for r in 0..18 {
+                for j in 0..3 {
+                    next.store(threads as u32, Relaxed);
+                    let start = Instant::now();
+                    sync.wait();
+                    sync.wait();
+                    if r >= 3 {
+                        times[(r + j) % 3][r - 3] = start.elapsed().as_secs_f64() * 1e3;
+                    }
+                }
+            }
+        });
+        let [old, direct, ffi] = times.map(|mut t| {
+            t.sort_by(f64::total_cmp);
+            t[7]
+        });
+        println!("direct_queue K={K} experts={experts} workers={threads} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
+    }
+    for mixed in [false, true] {
+        bench::<24>(mixed);
+        bench::<128>(mixed);
     }
 }

@@ -2367,12 +2367,8 @@ fn nano_wide_matches_independent_columns() {
 ))]
 #[allow(dead_code)]
 #[inline]
-pub(crate) fn nano_raw4_cpu(shared: bool) -> bool {
-    match nano8::cpu() {
-        nano8::Cpu::Amd19 => !shared,
-        nano8::Cpu::Amd1a => true,
-        _ => false,
-    }
+pub(crate) fn nano_raw4_cpu() -> bool {
+    matches!(nano8::cpu(), nano8::Cpu::Amd19 | nano8::Cpu::Amd1a)
 }
 
 #[cfg(all(
