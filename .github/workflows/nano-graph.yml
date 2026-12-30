@@ -92,6 +92,7 @@ jobs:
             export QROX_NANO_DOT16=1 QROX_NANO_DOT_READY=1 QROX_NANO_INPUT8=0 QROX_GRAPH_TAILS=short QROX_NANO_PANELS8=0
           fi
           JOBS=4 bash build.sh --nano-graph
+          GDP_THREADS=4 build/nano-gdp
           if [[ "${{ inputs.input8 }}" == "true" ]]; then
             set -o pipefail
             if grep -q AuthenticAMD /proc/cpuinfo && grep -Eq '^cpu family[[:space:]]*: 26$' /proc/cpuinfo; then

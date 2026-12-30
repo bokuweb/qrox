@@ -1,6 +1,8 @@
 #![no_std]
 
 pub mod expert;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+mod nano_gdp;
 pub mod iq4;
 pub mod mxfp4;
 pub mod nano_copy;
