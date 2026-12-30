@@ -18,6 +18,11 @@ const TYPE_LAST: &[i32] = &[26477, 1418, 4999, COLON, 1418, 6692, 62551, 11686];
 const INTEGER: &[i32] = &[
     COLON, 6333, 4999, COLON, 1418, 37375, 23665, 2424, 1418, 21036, COLON, 10003,
 ];
+const STRING: &[i32] = &[
+    COLON, 6333, 4999, COLON, 1418, 3711, 23665, 2424, 1418, 21036, COLON, 10003,
+];
+const STRING_COLON: i32 = 1951; // ":"
+const STRING_END: i32 = 23665; // "}
 const END: &[i32] = &[6230, 3500, 11686]; // "]}}}]
 
 /// A tool prefix can be verified separately when other slots are still
@@ -80,6 +85,32 @@ fn argument<'a>(
         .split(|t| !decimal(t))
         .any(|run| run == value)
         .then_some(value)
+}
+
+// Only reuse a literal JSON value in the latest instruction. In particular,
+// quoted prose alone isn't evidence for assigning it to this property.
+fn explicit_string<'a>(instruction: &'a [i32], key: &[i32]) -> Option<&'a [i32]> {
+    if instruction.len() > 96 {
+        return None;
+    }
+    let open = instruction.iter().position(|&t| t == OPEN || t == 6333)?;
+    let field = instruction.get(open + 1..)?.strip_prefix(key)?;
+    let value = field
+        .strip_prefix(&[COLON, 1418])
+        .or_else(|| field.strip_prefix(&[STRING_COLON]))?
+        .strip_suffix(&[STRING_END])?;
+    if !(1..=24).contains(&value.len())
+        || value.iter().any(|&t| {
+            t < 1024
+                || matches!(
+                    t,
+                    1034 | 1418 | 1588 | STRING_COLON | STRING_END | 2690 | OPEN | 6333
+                )
+        })
+    {
+        return None;
+    }
+    Some(value)
 }
 
 // Match two required integer properties in declaration order. The last
@@ -217,18 +248,26 @@ pub(super) fn draft(
             s == END || s == TYPE_LAST
         }
     };
-    let single_integer = props
-        .strip_prefix(key)?
-        .strip_prefix(INTEGER)
-        .and_then(|s| s.strip_prefix(key))
-        .is_some_and(complete);
+    let single = |kind: &[i32]| {
+        props
+            .strip_prefix(key)
+            .and_then(|s| s.strip_prefix(kind))
+            .and_then(|s| s.strip_prefix(key))
+            .is_some_and(complete)
+    };
+    let single_integer = single(INTEGER);
     let direct = before_call.is_empty();
     let instruction = tail
         .iter()
         .rposition(|&t| t == 3)
         .and_then(|i| tail.get(i + 1..))
         .and_then(|s| s.strip_suffix(&[4]));
-    let pair = if !single_integer && resume.is_none() {
+    let literal = if resume.is_none() && single(STRING) {
+        instruction.and_then(|s| explicit_string(s, key))
+    } else {
+        None
+    };
+    let pair = if literal.is_none() && !single_integer && resume.is_none() {
         instruction.and_then(|s| integer_pair(props, key, s, ids, complete))
     } else {
         None
@@ -268,6 +307,16 @@ pub(super) fn draft(
     emit(name);
     emit(&[ARGS, OPEN]);
     emit(key);
+    if let Some(text) = literal {
+        emit(if direct {
+            &[STRING_COLON]
+        } else {
+            &[COLON, 1418]
+        });
+        emit(text);
+        emit(&[STRING_END]);
+        return Some(written);
+    }
     emit(&[COLON]);
     if let Some((a, second, b)) = pair {
         emit(space);
@@ -289,6 +338,63 @@ pub(super) fn draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_string_uses_current_instruction_only_after_selection() {
+        extern crate std;
+        let ids = [-1; DECIMALS];
+        let key = &[6001, 6002][..];
+        let mut h = [
+            HEADER,
+            &[88477, 1588],
+            PROPERTIES,
+            key,
+            STRING,
+            key,
+            END,
+            &[6, 3, 1122],
+        ]
+        .concat();
+        let value = &[3241, 5200, 9210][..];
+        let initial = h.len();
+        for input in [&[STRING_COLON][..], &[COLON, 1418]] {
+            h.truncate(initial);
+            h.extend([&[6333][..], key, input, value, &[STRING_END, 4]].concat());
+            let prompt = h.len();
+            for separator in [&[STRING_COLON][..], &[COLON, 1418]] {
+                let expected = [
+                    &[88477, ARGS, OPEN][..],
+                    key,
+                    separator,
+                    value,
+                    &[STRING_END],
+                ]
+                .concat();
+                for cap in 0..=31 {
+                    let mut buf = [-1; 32];
+                    let n = draft(&h, CALL, prompt, &ids, &mut buf[..cap]).unwrap();
+                    assert_eq!(n, expected.len().min(cap));
+                    assert_eq!(buf[..n], expected[..n]);
+                    assert!(buf[n..].iter().all(|&t| t == -1));
+                }
+                assert_eq!(draft(&h, 42, prompt, &ids, &mut [0; 31]), None);
+                h.push(1321);
+            }
+        }
+        h.truncate(h.len() - 2);
+        for bad in [
+            &[1418, 3241, 1034][..],
+            &[OPEN, 6001, STRING_COLON, 3241, STRING_END],
+            &[OPEN, 6001, 6002, STRING_COLON, CALL, STRING_END],
+            &[OPEN, 6001, 6002, STRING_COLON, 3241, STRING_END, 1044],
+        ] {
+            let current = [&h[..], &[3], bad, &[4]].concat();
+            assert_eq!(
+                draft(&current, CALL, current.len(), &ids, &mut [0; 31]),
+                Some(6)
+            );
+        }
+    }
 
     #[test]
     fn two_required_integers_follow_the_last_explicit_object() {
