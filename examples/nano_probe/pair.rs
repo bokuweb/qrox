@@ -284,11 +284,13 @@ pub(super) fn run(
         let markers = server.0.stderr.take().map(|stderr| {
             std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
-                let mut active = [false; 11];
+                let mut active = [false; 13];
                 for line in BufReader::new(stderr).split(b'\n') {
                     let line = line?;
                     let line = String::from_utf8_lossy(&line);
                     eprintln!("{line}");
+                    active[12] |= line.contains("Rust Nano dot16 panels8 active");
+                    active[11] |= line.contains("Rust Nano dot16 input8 active");
                     active[10] |= line.contains("Rust Nano sequence drafts active");
                     active[9] |= line.contains("Rust Nano dot16 prepared active");
                     active[8] |= line.contains("Rust Nano dot16 active");
@@ -319,11 +321,11 @@ pub(super) fn run(
         );
         let usage = server.finish()?;
         if let Some(reader) = markers {
-            let [ranges, single, multi, adaptive, head_active, body_active, return_active, lanes_active, dot_active, ready_active, sequence_active] =
+            let [ranges, single, multi, adaptive, head_active, body_active, return_active, lanes_active, dot_active, ready_active, sequence_active, input8_active, panels8_active] =
                 reader.join().map_err(|_| "kernel log reader failed")??;
             println!(
                 "{}",
-                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active,"body16":body_active,"return16":return_active,"lanes16":lanes_active,"dot16":dot_active,"dot_ready":ready_active,"sequence":sequence_active})
+                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active,"body16":body_active,"return16":return_active,"lanes16":lanes_active,"dot16":dot_active,"dot_ready":ready_active,"dot_input8":input8_active,"dot_panels8":panels8_active,"sequence":sequence_active})
             );
             if sequence && variant == "qrox" && !sequence_active {
                 return Err("missing sequence draft marker".into());

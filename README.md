@@ -4,7 +4,7 @@
 
 Nano 95B の AVX-512 対応 CPU での 8 並列には [`qrox "$MODEL" --nano-parallel 8`](profiles/nano.md#dot16実験用--nano-parallel-8-で既定オン) を使う。Rust の DOT16 と Expert キューを併用する。llama-server を直接 `--no-repack` で起動すると DOT16 は動かない。従来の 8 枠設定は `QROX_NANO_DOT16=0` で比較できる。
 
-EPYC で 8 列の入力配置を試す場合は `QROX_NANO_INPUT8=1 qrox "$MODEL" --nano-parallel 8` を使う。合成ベンチでは CPU により差があり、[測定結果](profiles/nano.md)を踏まえ既定では無効。
+AMD Family 1Ah の対応 CPU では、準備済み DOT16 の 8 列入力を自動で並べ替える。従来の配置と比較するには `QROX_NANO_INPUT8=0 qrox "$MODEL" --nano-parallel 8` を使う。[合成ベンチ](profiles/nano.md)では CPU によって効果が異なるため、他の CPU は従来の配置を維持する。
 
 [Graviton5 と AMD の CPU 比較手順](profiles/ec2-cpu.md) で、実効読み出し帯域、生成速度、簡易精度、出力単価を測定できる。
 

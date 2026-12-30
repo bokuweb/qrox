@@ -4997,7 +4997,7 @@ EPYC では全 12 形状で短縮し、出力投影（3072 × 262144）は 25.61
 
 試すには `QROX_NANO_INPUT8=1 qrox "$MODEL" --nano-parallel 8` を使い、
 ログの `Rust Nano dot16 input8 active` を確認する。比較時は同じ条件で
-`QROX_NANO_INPUT8=0`（既定）に戻す。対象は準備済み DOT16 の 8 列処理だけで、
+`QROX_NANO_INPUT8=0` に戻す。対象は準備済み DOT16 の 8 列処理だけで、
 8 並列でもバッチが 8 列になるとは限らない。重み配置と作業領域のサイズは変わらない。
 [Rust テスト](https://github.com/bokuweb/qrox/actions/runs/52770590021)で
 24、48、96、128、384 ブロックの従来版とのビット一致と整数参照値を確認した。
@@ -5073,7 +5073,7 @@ Family 1Ah では補正位置も変わる。共有 Expert は従来のまま。
 作業領域は増えない。8 列のみを制御する従来の `QROX_NANO_INPUT8` と独立。
 両方を試すには `QROX_NANO_INPUT8=1 QROX_NANO_PANELS8=1 qrox "$MODEL" --nano-parallel 8`。
 広い入力での動作はログの `Rust Nano dot16 panels8 active` で確認する。
-両方とも既定オフ。
+`QROX_NANO_PANELS8` は既定オフ。8 列だけは AMD Family 1Ah の対応 CPU で自動的に有効になる。
 
 [EPYC 9V74、4 スレッド](https://github.com/bokuweb/qrox/actions/runs/52777650145/attempts/7)
 の合成グラフで従来の準備済み DOT16 と両オプション有効時を順に比較。
@@ -5198,3 +5198,27 @@ BOS 直後にオブジェクトまたはオブジェクトの配列がある場�
 224.60 まで減ったがパディングが 10584.10 まで増えた。上限を 5 に固定しても
 cap8 の推定 passes は微増し、cap4 では棄却とパディングが微増した。
 AMD の実機速度や Agent の精度はこの再生からは判断できない。
+
+### AMD Family 1Ah での 8 列 DOT16 の自動選択
+
+[EPYC 9V45 での比較](https://github.com/bokuweb/qrox/actions/runs/52785555170)。
+4 スレッドで同じ合成グラフを従来配置、自動選択の順に各 1 回実行した。
+`gh workflow run nano-graph.yml -f input8=true -f amd_only=true` で再現可能。
+1 回目は `QROX_NANO_INPUT8=0`、2 回目は Family 1Ah でこの変数を解除。
+2 回目の `QROX_NANO_PANELS8=1` は 16・24・32 列だけに影響する。
+ログで 8 列専用マーカーを確認した。単位は ms。
+
+| 8 列の投影 | 標準 ggml（前 / 後） | 従来 DOT16 | 自動選択 | 従来比 |
+| --- | ---: | ---: | ---: | ---: |
+| Q8 加重合計 | 267.9719 / 268.2455 | 108.1585 | 97.6657 | 1.107 倍 |
+| Q8 + Expert | 535.0973 / 536.9190 | 228.5334 | 218.7764 | 1.045 倍 |
+
+Q8 全 12 形状で短縮し、出力投影は 20.3126 → 18.3969 ms。
+8 列の Q8 投影で標準 ggml に対する最大絶対誤差はログ表示で 0.001587。
+Rust の単体テストでは従来配置、自動選択先の配置、整数参照値がビット一致。
+109 件成功、31 件対象外。実モデルの tok/s、精度、c8a の 32 コアでの
+スケーリングは未確認。単独の 1 列処理は変更していない。
+
+`nano_probe` のカーネル利用状況 JSON に `dot_input8` と `dot_panels8`
+を追加した。各値は実行中に対応する経路を一度でも観測したかを示す。
+8 枠確保しても 8 列同時に計算しなければ前者は false になる。
