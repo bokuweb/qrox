@@ -314,3 +314,93 @@ pub(in crate::q8) unsafe fn interleaved(
         }
     }
 }
+
+#[test]
+#[ignore = "synthetic AVX-512 projection timing"]
+fn profile_wide_panel() {
+    extern crate std;
+    use core::hint::black_box;
+    use std::{println, time::Instant, vec, vec::Vec};
+
+    fn compare<const C: usize>(rows: usize, blocks: usize) {
+        let block = |i: usize| Block {
+            scale: (0x2200 + (i % 127) as u16).to_le_bytes(),
+            values: core::array::from_fn(|j| (i * 71 + j * 19 + i * j) as i8),
+        };
+        let w: Vec<_> = (0..rows * blocks).map(block).collect();
+        let x: Vec<_> = (0..C * blocks).map(block).collect();
+        let mut tiles = Vec::<core::mem::MaybeUninit<Tile>>::with_capacity(w.len() / 16);
+        let packed = tiles.as_mut_ptr().cast::<u8>();
+        let mut ready = vec![DotInput::default(); x.len()];
+        let mut panel = ready.clone();
+        unsafe {
+            pack(w.as_ptr(), packed, rows, blocks);
+            prepare_dot::<1>(x.as_ptr(), ready.as_mut_ptr(), x.len());
+            for c in 0..C {
+                prepare_dot::<C>(
+                    x.as_ptr().add(c * blocks),
+                    panel.as_mut_ptr().add(c),
+                    blocks,
+                );
+            }
+        }
+        let mut outputs = [vec![0.; C * rows], vec![0.; C * rows]];
+        let mut times = [Vec::new(), Vec::new()];
+        let reps = (32768 / (rows * blocks)).max(1);
+        for i in 0..24 {
+            for variant in [i % 2, 1 - i % 2] {
+                let y = outputs[variant].as_mut_ptr();
+                let start = Instant::now();
+                for _ in 0..reps {
+                    unsafe {
+                        let w = black_box(packed);
+                        if variant == 0 {
+                            project(
+                                w,
+                                ready.as_ptr(),
+                                core::ptr::null(),
+                                y,
+                                rows,
+                                rows,
+                                blocks,
+                                C,
+                            );
+                        } else {
+                            for p in 0..rows / 16 {
+                                tile::<C, DotInput, true>(
+                                    w.cast::<Tile>().add(p * blocks),
+                                    panel.as_ptr(),
+                                    core::ptr::null(),
+                                    y.add(16 * p),
+                                    rows,
+                                    blocks,
+                                );
+                            }
+                        }
+                        black_box(&outputs[variant]);
+                    }
+                }
+                if i >= 3 {
+                    times[variant].push(start.elapsed().as_secs_f64() * 1e6 / reps as f64);
+                }
+            }
+            assert!(outputs[0]
+                .iter()
+                .zip(&outputs[1])
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        let [old, new] = times.map(|mut t| {
+            t.sort_unstable_by(f64::total_cmp);
+            t[t.len() / 2]
+        });
+        println!("wide rows={rows} blocks={blocks} cols={C} prepared_us={old:.3} panel_us={new:.3} speedup={:.3}",old/new);
+    }
+    for (rows, k) in [(96, 24), (96, 96), (96, 384), (8192, 96)] {
+        compare::<9>(rows, k);
+        compare::<10>(rows, k);
+        compare::<11>(rows, k);
+        compare::<12>(rows, k);
+        compare::<13>(rows, k);
+        compare::<14>(rows, k);
+    }
+}
