@@ -345,7 +345,12 @@ mod tests {
         let prompt = h.len();
         h.extend([34, 6001]);
         let mut out = [-1; 8];
-        for (recover, single, expected) in [(false, true, 0), (true, false, 0), (true, true, 3)] {
+        for (recover, single, expected) in [
+            (false, true, 0),
+            (false, false, 0),
+            (true, false, 3),
+            (true, true, 3),
+        ] {
             assert_eq!(
                 super::super::sequence_for_slots(&h, 7000, prompt, &ids, &mut out, recover, single),
                 expected

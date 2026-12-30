@@ -142,6 +142,76 @@ fn record_widths(rows: &[u32], merged: bool, counts: &mut [usize; 257]) {
     }
 }
 
+// Price the actual width histogram, not the number of eight-column panels.
+// Use a single run's packed timings. A second run must be selected explicitly
+// by filtering the log so unrelated hosts or configurations cannot be mixed.
+struct HeadCosts(Vec<(usize, f64)>);
+
+impl HeadCosts {
+    fn parse(log: &str) -> Result<Self, &'static str> {
+        let mut samples = Vec::new();
+        for line in log.lines() {
+            let Some((_, fields)) = line.split_once("graph panel16 k=3072 n=262144 cols=") else {
+                continue;
+            };
+            let mut fields = fields.split_whitespace();
+            let n = fields
+                .next()
+                .and_then(|v| v.parse::<usize>().ok())
+                .ok_or("missing width")?;
+            let ms = fields
+                .find_map(|v| v.strip_prefix("packed_ms="))
+                .and_then(|v| v.parse::<f64>().ok())
+                .ok_or("missing packed timing")?;
+            if n == 0 || !ms.is_finite() || ms <= 0.0 {
+                return Err("invalid head timing");
+            }
+            samples.push((n, ms));
+        }
+        samples.sort_by_key(|s| s.0);
+        if samples.len() < 2 || samples[0].0 != 1 || samples.windows(2).any(|p| p[0].0 == p[1].0) {
+            return Err("supply one packed head run with distinct widths starting at one");
+        }
+        Ok(Self(samples))
+    }
+
+    fn estimate(&self, counts: &[usize; 257]) -> (f64, usize, usize) {
+        let (mut total, mut interpolated, mut extrapolated) = (0., 0, 0);
+        for (n, &count) in counts.iter().enumerate().skip(1).filter(|(_, v)| **v != 0) {
+            let idx = self.0.partition_point(|&(w, _)| w < n);
+            let cost = match self.0.get(idx) {
+                Some(&(w, t)) if n == w => t,
+                Some(&(w, t)) => {
+                    interpolated += n * count;
+                    let (lo, base) = self.0[idx - 1];
+                    base + (t - base) * (n - lo) as f64 / (w - lo) as f64
+                }
+                None => {
+                    extrapolated += n * count;
+                    let (w, t) = self.0[idx - 1];
+                    t * n as f64 / w as f64
+                }
+            };
+            total += cost * count as f64;
+        }
+        (total, interpolated, extrapolated)
+    }
+}
+
+#[test]
+fn replay_head_costs_distinguish_unmeasured_positions() {
+    let a = "graph panel16 k=3072 n=262144 cols=1 ggml_ms=3 packed_ms=2";
+    let b = "graph panel16 k=3072 n=262144 cols=3 packed_ms=6 gain=2";
+    let costs = HeadCosts::parse(&format!("{b}\n{a}")).unwrap();
+    let mut counts = [0; 257];
+    counts[1] = 2;
+    counts[2] = 3;
+    counts[4] = 1;
+    assert_eq!(costs.estimate(&counts), (24., 6, 4));
+    assert!(HeadCosts::parse(&format!("{a}\n{b}\n{a}")).is_err());
+    assert!(HeadCosts::parse(&format!("{a}\n{}", b.replace("=6", "=NaN"))).is_err());
+}
+
 fn panel_passes(counts: &[usize; 257]) -> usize {
     counts
         .iter()
@@ -199,6 +269,16 @@ fn replay_groups(
     input: &str,
     ids: &[i32; 1110],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let costs = if ragged {
+        std::env::var_os("QROX_REPLAY_HEAD_LOG")
+            .map(std::fs::read_to_string)
+            .transpose()?
+            .as_deref()
+            .map(HeadCosts::parse)
+            .transpose()?
+    } else {
+        None
+    };
     let mut lines = input.lines();
     let mut slots = Vec::new();
     while let Some(prompt) = lines.next() {
@@ -336,6 +416,10 @@ fn replay_groups(
             let passes = panel_passes(&counts);
             assert_eq!(counts.iter().sum::<usize>(), (graphs - saved) as usize);
             print!(" passes={passes}");
+            if let Some(costs) = &costs {
+                let (ms, interp, extra) = costs.estimate(&counts);
+                print!(" estimated_head_ms={ms:.3} interpolated_positions={interp} extrapolated_positions={extra}");
+            }
             if std::env::var_os("QROX_REPLAY_WIDTHS").is_some() {
                 print!(" columns=");
                 for (n, count) in counts.iter().enumerate().filter(|(_, count)| **count != 0) {

@@ -1246,9 +1246,17 @@ pub fn sequence_for_slots(
     };
     let draft = if draft.is_empty() {
         let list = short_list(h, last, prompt, out.len());
-        if single && recover && list.is_empty() {
+        if recover && list.is_empty() {
             tool::reasoning_number(h, last, prompt, ids, out.len())
-                .or_else(|| field_tail(h, last, prompt, out.len()))
+                .or_else(|| {
+                    // Field lengths can vary between records. Keep that fallback
+                    // confined to a single slot, even on a number miss.
+                    if single {
+                        field_tail(h, last, prompt, out.len())
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or_default()
         } else {
             list
