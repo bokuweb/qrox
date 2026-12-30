@@ -239,10 +239,15 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
-    shared_dispatch::<true, SELECTED, false>(w, inputs, outputs, n, k, cols)
+    shared_dispatch::<true, SELECTED, false, true>(w, inputs, outputs, n, k, cols)
 }
 
-unsafe fn shared_dispatch<const AUTO: bool, const LAYOUT: u8, const EXPANDED: bool>(
+unsafe fn shared_dispatch<
+    const AUTO: bool,
+    const LAYOUT: u8,
+    const EXPANDED: bool,
+    const TUNE: bool,
+>(
     w: *const u8,
     inputs: *const *const Block,
     outputs: *const *mut f32,
@@ -270,7 +275,15 @@ unsafe fn shared_dispatch<const AUTO: bool, const LAYOUT: u8, const EXPANDED: bo
                 (128, 2) => true,
                 _ => false,
             };
-            if LAYOUT == SELECTED && zen5 && paired {
+            // Family 19h only. Replication wins for 16-row up jobs at
+            // widths 2 and 4, but slows down wider groups (notably 8).
+            if TUNE && !zen5 && $k == 24 && n == 16 && matches!($n, 2 | 4) {
+                if $n == 2 {
+                    shared::<24, 6, 2, 6, SELECTED, true>(w, inputs, outputs, n)
+                } else {
+                    shared::<24, 6, 4, 6, PAIRS, true>(w, inputs, outputs, n)
+                }
+            } else if LAYOUT == SELECTED && zen5 && paired {
                 shared::<$k, $g, $n, 8, PAIRS, EXPANDED>(w, inputs, outputs, n)
             } else if LAYOUT == SELECTED && !zen5 && !($k == 24 && $n == 2 && n == 16) {
                 shared::<$k, $g, $n, 6, PAIRS, EXPANDED>(w, inputs, outputs, n)
@@ -1430,7 +1443,7 @@ fn profile_queue() {
                                         let out = multi.each_mut().map(|y| y.as_mut_ptr());
                                         if unsafe {
                                             let kernel = if mode == 25 {
-                                                shared_dispatch::<false, 0, false>
+                                                shared_dispatch::<false, 0, false, false>
                                             } else {
                                                 shared_job
                                             };
@@ -1695,22 +1708,22 @@ fn compare_shared(narrow: bool, layout: u8) {
                                     if layout != 0 {
                                         let kernel = if layout == SELECTED {
                                             if mode == 0 {
-                                                shared_dispatch::<true, SELECTED, false>
+                                                shared_dispatch::<true, SELECTED, false, false>
                                             } else {
-                                                shared_dispatch::<true, SELECTED, true>
+                                                shared_dispatch::<true, SELECTED, true, false>
                                             }
                                         } else if layout == PAIRS {
                                             if mode == 0 {
-                                                shared_dispatch::<true, ORDERED, false>
+                                                shared_dispatch::<true, ORDERED, false, false>
                                             } else {
-                                                shared_dispatch::<true, PAIRS, false>
+                                                shared_dispatch::<true, PAIRS, false, false>
                                             }
                                         } else if mode == 0 {
-                                            shared_dispatch::<true, 0, false>
+                                            shared_dispatch::<true, 0, false, false>
                                         } else if layout == ORDERED {
-                                            shared_dispatch::<true, ORDERED, false>
+                                            shared_dispatch::<true, ORDERED, false, false>
                                         } else {
-                                            shared_dispatch::<true, 1, false>
+                                            shared_dispatch::<true, 1, false, false>
                                         };
                                         assert!(kernel(
                                             expert[r * K * 17..].as_ptr(),
@@ -1721,7 +1734,7 @@ fn compare_shared(narrow: bool, layout: u8) {
                                             cols
                                         ));
                                     } else if narrow && mode == 0 {
-                                        assert!(shared_dispatch::<false, 0, false>(
+                                        assert!(shared_dispatch::<false, 0, false, false>(
                                             expert[r * K * 17..].as_ptr(),
                                             inputs.as_ptr(),
                                             ptrs.as_ptr(),
@@ -1730,7 +1743,7 @@ fn compare_shared(narrow: bool, layout: u8) {
                                             cols
                                         ));
                                     } else if mode == 1 {
-                                        assert!(shared_dispatch::<true, 0, false>(
+                                        assert!(shared_dispatch::<true, 0, false, false>(
                                             expert[r * K * 17..].as_ptr(),
                                             inputs.as_ptr(),
                                             ptrs.as_ptr(),
