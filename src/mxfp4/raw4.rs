@@ -372,7 +372,11 @@ unsafe fn project_many<
         }));
         // Each lane takes exponents from the same block in two rows.
         let exp: __m512i = core::mem::transmute(core::array::from_fn::<u8, 64, _>(|i| {
-            let row = if EXPANDED || LOOKUP >= 3 { i / 4 } else { i };
+            let row = if EXPANDED || (3..=5).contains(&LOOKUP) {
+                i / 4
+            } else {
+                i
+            };
             ((i / 16) * 17 + 64 * (row % 2)) as u8
         }));
         let mut sums = [_mm_setzero_ps(); N];
@@ -449,7 +453,7 @@ unsafe fn project_many<
             let (d, z) = row(3);
             let ab = _mm512_permutex2var_epi8(a, exp, b);
             let cd = _mm512_permutex2var_epi8(c, exp, d);
-            let e = if LOOKUP >= 3 {
+            let e = if (3..=5).contains(&LOOKUP) {
                 let mask = 0x1111111111111111;
                 let ab = _mm512_maskz_permutex2var_epi8(mask, a, exp, b);
                 let cd = _mm512_maskz_permutex2var_epi8(mask, c, exp, d);
@@ -466,7 +470,15 @@ unsafe fn project_many<
             };
             let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
             let small = _mm512_slli_epi32::<21>(_mm512_add_epi32(e, _mm512_set1_epi32(1)));
-            let scale = if LOOKUP == 4 && _mm512_cmplt_epu32_mask(e, _mm512_set1_epi32(2)) == 0 {
+            let scale = if LOOKUP == 5 || LOOKUP == 6 {
+                let bits = _mm512_mask_sllv_epi32(
+                    normal,
+                    _mm512_cmplt_epu32_mask(e, _mm512_set1_epi32(2)),
+                    _mm512_set1_epi32(1 << 21),
+                    e,
+                );
+                _mm512_castsi512_ps(bits)
+            } else if LOOKUP == 4 && _mm512_cmplt_epu32_mask(e, _mm512_set1_epi32(2)) == 0 {
                 _mm512_castsi512_ps(normal)
             } else {
                 _mm512_castsi512_ps(_mm512_max_epi32(normal, small))
@@ -623,6 +635,14 @@ fn raw4_matches_scalar() {
             prepared_panel::<K, G, 7, 0, false, 1>(w, &prepare::<K, G, 7>(&x), &mut got);
             assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
             prepared_panel::<K, G, 7, 0, false, 2>(w, &prepare::<K, G, 7>(&x), &mut got);
+            assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
+            prepared_panel::<K, G, 7, 0, false, 3>(w, &prepare::<K, G, 7>(&x), &mut got);
+            assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
+            prepared_panel::<K, G, 7, 0, false, 4>(w, &prepare::<K, G, 7>(&x), &mut got);
+            assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
+            prepared_panel::<K, G, 7, 0, false, 5>(w, &prepare::<K, G, 7>(&x), &mut got);
+            assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
+            prepared_panel::<K, G, 7, 0, false, 6>(w, &prepare::<K, G, 7>(&x), &mut got);
             assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
             for (r, row) in w.chunks_exact(17 * K).enumerate() {
                 let expected = super::reference(row, &x);
@@ -935,8 +955,8 @@ fn profile_queue() {
                 trial_job::<7, 0>,
                 trial_job::<8, 0>,
                 trial_job::<9, 0>,
-                trial_job::<2, 3>,
-                trial_job::<2, 4>,
+                trial_job::<2, 5>,
+                trial_job::<2, 6>,
                 trial_job::<2, 2>,
                 job_prefetch::<1>,
                 job_prefetch::<2>,
@@ -1042,8 +1062,8 @@ fn profile_queue() {
                                                 22 => trial_job::<7, 0>,
                                                 23 => trial_job::<8, 0>,
                                                 24 => trial_job::<2, 0>,
-                                                19 => trial_job::<2, 3>,
-                                                20 => trial_job::<2, 4>,
+                                                19 => trial_job::<2, 5>,
+                                                20 => trial_job::<2, 6>,
                                                 21 => trial_job::<2, 2>,
                                                 12 => job_prefetch::<1>,
                                                 13 => job_prefetch::<2>,
@@ -1116,7 +1136,7 @@ fn profile_queue() {
             t.sort_by(f64::total_cmp);
             t[16]
         });
-        println!("expmask K={K} experts={experts} partitions={partitions} old={old:.4} masked={pair:.4} branch={near:.4} control={control:.4} repeat={repeat:.4}");
+        println!("expmask K={K} experts={experts} partitions={partitions} old={old:.4} masked={pair:.4} shift={near:.4} control={control:.4} repeat={repeat:.4}");
     }
     for partitions in [
         thread::available_parallelism().unwrap().get().min(4) as u32,
