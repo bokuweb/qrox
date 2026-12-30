@@ -4450,7 +4450,9 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let grouped6 = std::env::var_os("QROX_PROFILE_Q6_SCALES").is_some();
     let stream6 = std::env::var_os("QROX_PROFILE_Q6_STREAM").is_some();
     let aligned6 = stream6 || grouped6 || std::env::var_os("QROX_PROFILE_Q6_ALIGNED").is_some();
-    let modes = if stream6 && B == 1 {
+    let modes = if stream6 && B == 8 {
+        4
+    } else if stream6 && B == 1 {
         6
     } else if aligned6 {
         if B == 1 {
@@ -4516,12 +4518,13 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                         Q6_BLOCKS4.set(B == 1 || mode > 0);
                         Q6_ALIGNED.set(!stream6 && !grouped6 && mode == modes - 1);
                         // Single sequence: default, gate/up, down, both, sparse down, shuffle down.
-                        Q6_SHUFFLE_DOWN.set(stream6 && B == 1 && mode == 5);
+                        Q6_SHUFFLE_DOWN
+                            .set(stream6 && ((B == 1 && mode == 5) || (B == 8 && mode == 3)));
                         Q6_SPARSE_DOWN.set(stream6 && B == 1 && mode == 4);
                         Q6_STREAM.set(if stream6 && B == 1 {
                             [mode < 4 && mode & 1 != 0, mode & 2 != 0]
                         } else {
-                            [stream6 && mode == modes - 1; 2]
+                            [stream6 && mode == 2; 2]
                         });
                         Q6_SCALES.set(grouped6 && mode == modes - 1);
                     } else if shared_planes {
@@ -4681,6 +4684,23 @@ fn profile_full_ffn() {
                     kind,
                     include_bytes!("../../../profiles/m1-qwen4/six.routes"),
                 );
+
+                if std::env::var_os("QROX_PROFILE_Q6_STREAM").is_some() {
+                    // Synthetic 8-way batches. Vary overlap by appending two
+                    // routes from the same record or from a different record.
+                    let (six, tail) =
+                        include_bytes!("../../../profiles/m1-qwen4/six.routes").as_chunks::<48>();
+                    assert!(tail.is_empty());
+                    for offset in [0, 17] {
+                        let mut eight = Vec::with_capacity(six.len() * 64);
+                        for (i, record) in six.iter().enumerate() {
+                            eight.extend_from_slice(record);
+                            eight.extend_from_slice(&six[(i + offset) % six.len()][..16]);
+                        }
+                        println!("synthetic batch=8 extra_route_offset={offset}");
+                        profile_routes::<8, 64>(&layer, kind, &eight);
+                    }
+                }
             }
             continue;
         }
