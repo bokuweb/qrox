@@ -1633,7 +1633,17 @@ fn profile_compact() {
             values: core::array::from_fn(|i| (i * 17 + k * 43) as i8),
             scale: (0x2600u16 + (k * 5) as u16).to_le_bytes(),
         });
-        for span in [16, 32, 128, rows] {
+        // With 32 workers the default queue splits a one-column expert
+        // into 26 parts for one token and 4 parts for eight tokens.
+        // Include both integer row sizes when 256 tiles split unevenly.
+        let spans: &[usize] = if K == 24 {
+            &[16, 32, 128, 144, 160, 1024, rows]
+        } else {
+            &[16, 32, 128, 192, rows]
+        };
+        for &span in spans {
+            // Use only complete jobs. No unchecked or unverified tail.
+            let used = (32 * rows / span) * span;
             let zen5 = super::raw4_cpu(false);
             let pair: [fn(&[u8], &[Block; K], &mut [f32]); 2] =
                 if zen5 && ((K == 24 && span <= 1024) || (K == 128 && span <= 32)) {
@@ -1657,7 +1667,7 @@ fn profile_compact() {
                         single_panel::<K, G, 6, 2, true, true>,
                     ]
                 };
-            let mut out = [vec![f32::NAN; 32 * rows], vec![f32::NAN; 32 * rows]];
+            let mut out = [vec![f32::NAN; used], vec![f32::NAN; used]];
             let mut times = [[0u128; 15]; 2];
             for round in 0..18 {
                 for order in 0..2 {
