@@ -1,6 +1,10 @@
 // ggml owns the panel storage. Nano projections with 24 to 384 Q8_0 blocks per row.
 extern "C" bool qrox_head16_available();
 extern "C" bool qrox_dot16_pack(const void *, void *, size_t, size_t);
+struct qrox_dot_input { int8_t values[32]; float scale; int32_t bias; };
+static_assert(sizeof(qrox_dot_input) == 40 && alignof(qrox_dot_input) == 4, "Rust DotInput ABI");
+extern "C" void qrox_dot16_prepare(const void *, qrox_dot_input *, size_t);
+extern "C" bool qrox_dot16_ready(const void *, const qrox_dot_input *, float *, size_t, size_t, size_t, size_t);
 extern "C" void qrox_dot16_bias(const void *, int32_t *, size_t);
 extern "C" bool qrox_dot16(const void *, const void *, const int32_t *, float *, size_t, size_t, size_t, size_t);
 extern "C" bool qrox_head16_pack_layout(const void *, void *, size_t, size_t, bool);
@@ -47,6 +51,10 @@ class qrox_head16 final : public tensor_traits_base {
         const char *v = std::getenv("QROX_NANO_DOT16");
         return v && !std::strcmp(v, "1");
     }();
+    const bool ready = dot && [] {
+        const char *v = std::getenv("QROX_NANO_DOT_READY");
+        return v && !std::strcmp(v, "1");
+    }();
     const bool lanes = [] {
         const char *v = std::getenv("QROX_NANO_LANES16");
         return v && !std::strcmp(v, "1");
@@ -61,7 +69,7 @@ public:
     }
     bool work_size(int, const ggml_tensor *op, size_t &size) override {
         if (op->op != GGML_OP_MUL_MAT) return false;
-        size = (sizeof(block_q8_0) + (dot ? sizeof(int32_t) : 0)) * (op->src[0]->ne[0] / 32) * ggml_nrows(op->src[1]);
+        size = (sizeof(block_q8_0) + (ready ? sizeof(qrox_dot_input) : dot ? sizeof(int32_t) : 0)) * (op->src[0]->ne[0] / 32) * ggml_nrows(op->src[1]);
         return true;
     }
     bool compute_forward(ggml_compute_params *p, ggml_tensor *op) override {
@@ -92,6 +100,7 @@ public:
         const int n = ggml_nrows(x), rows = w->ne[1], blocks = w->ne[0] / 32;
         // All supported widths contain an even number of 34-byte blocks.
         auto *bias = dot ? reinterpret_cast<int32_t *>(q + size_t(n) * blocks) : nullptr;
+        auto *input = ready ? reinterpret_cast<qrox_dot_input *>(bias) : nullptr;
         auto quant = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
         // Short decode batches leave most of a 32-core pool idle until the
         // barrier. Each Q8_0 scale is local to 32 values. Keep at least eight
@@ -111,7 +120,8 @@ public:
                      + (c / x->ne[1] % x->ne[2]) * x->nb[2] + (c / x->ne[1] / x->ne[2]) * x->nb[3];
             const size_t offset = size_t(c) * blocks + begin;
             quant((const float *) src + 32 * begin, q + offset, 32 * (end - begin));
-            if (dot) qrox_dot16_bias(q + offset, bias + offset, end - begin);
+            if (ready) qrox_dot16_prepare(q + offset, input + offset, end - begin);
+            else if (dot) qrox_dot16_bias(q + offset, bias + offset, end - begin);
         }
         ggml_barrier(p->threadpool);
         const int first = rows / 16 * p->ith / p->nth;
@@ -120,7 +130,11 @@ public:
             if (last > first) {
                 auto panel = (const char *) w->data + first * 16 * w->nb[1];
                 auto y = (float *) op->data + first * 16;
-                GGML_ASSERT(qrox_dot16(panel, q, bias, y, (last - first) * 16, rows, blocks, n));
+                if (ready) {
+                    static const int marker = fprintf(stderr, "qrox: Rust Nano dot16 prepared active\n");
+                    (void) marker;
+                    GGML_ASSERT(qrox_dot16_ready(panel, input, y, (last - first) * 16, rows, blocks, n));
+                } else GGML_ASSERT(qrox_dot16(panel, q, bias, y, (last - first) * 16, rows, blocks, n));
             }
             return true;
         }

@@ -28,10 +28,38 @@ pub(in crate::q8) unsafe fn pack(src: *const Block, dst: *mut u8, rows: usize, b
     }
 }
 
+pub(in crate::q8) trait Input {
+    fn words(&self) -> *const i32;
+    fn scale(&self) -> f32;
+    unsafe fn correction(&self, bias: *const i32, i: usize) -> i32;
+}
+impl Input for Block {
+    fn words(&self) -> *const i32 {
+        self.values.as_ptr().cast()
+    }
+    fn scale(&self) -> f32 {
+        self.factor()
+    }
+    unsafe fn correction(&self, bias: *const i32, i: usize) -> i32 {
+        *bias.add(i)
+    }
+}
+impl Input for DotInput {
+    fn words(&self) -> *const i32 {
+        self.values.as_ptr().cast()
+    }
+    fn scale(&self) -> f32 {
+        self.scale
+    }
+    unsafe fn correction(&self, _: *const i32, _: usize) -> i32 {
+        self.bias
+    }
+}
+
 #[inline(always)]
-unsafe fn tile<const C: usize>(
+unsafe fn tile<const C: usize, T: Input>(
     w: *const Tile,
-    x: *const Block,
+    x: *const T,
     bias: *const i32,
     y: *mut f32,
     stride: usize,
@@ -42,19 +70,19 @@ unsafe fn tile<const C: usize>(
         let t = &*w.add(k);
         let mut dot = [_mm512_setzero_si512(); C];
         for c in 0..C {
-            dot[c] = _mm512_set1_epi32(*bias.add(c * blocks + k));
+            dot[c] = _mm512_set1_epi32((*x.add(c * blocks + k)).correction(bias, c * blocks + k));
         }
         for g in 0..8 {
             let v = _mm512_loadu_si512(t.quants[g].as_ptr().cast());
             for c in 0..C {
                 let b = &*x.add(c * blocks + k);
-                let q = b.values.as_ptr().cast::<i32>().add(g).read_unaligned();
+                let q = b.words().add(g).read_unaligned();
                 dot[c] = _mm512_dpbusd_epi32(dot[c], v, _mm512_set1_epi32(q));
             }
         }
         let scales = _mm512_cvtph_ps(_mm256_load_si256(t.scales.as_ptr().cast()));
         for c in 0..C {
-            let d = _mm512_mul_ps(scales, _mm512_set1_ps((*x.add(c * blocks + k)).factor()));
+            let d = _mm512_mul_ps(scales, _mm512_set1_ps((*x.add(c * blocks + k)).scale()));
             sums[c] = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(dot[c]), sums[c]);
         }
     }
@@ -63,9 +91,9 @@ unsafe fn tile<const C: usize>(
     }
 }
 
-pub(in crate::q8) unsafe fn project(
+pub(in crate::q8) unsafe fn project<T: Input>(
     w: *const u8,
-    x: *const Block,
+    x: *const T,
     bias: *const i32,
     y: *mut f32,
     rows: usize,
@@ -79,10 +107,10 @@ pub(in crate::q8) unsafe fn project(
         macro_rules! run {
             ($n:literal) => {
                 while cols - c >= $n {
-                    tile::<$n>(
+                    tile::<$n, T>(
                         t,
                         x.add(c * blocks),
-                        bias.add(c * blocks),
+                        bias.wrapping_add(c * blocks),
                         y.add(16 * p + c * stride),
                         stride,
                         blocks,
@@ -128,12 +156,14 @@ fn matches_integer_reference_with_tails() {
         let mut storage = vec![Storage([0; 544]); ROWS / 16 * k];
         let packed = storage.as_mut_ptr().cast();
         let mut bias = vec![0; COLS * k];
+        let mut ready = vec![DotInput::default(); COLS * k];
         let mut y = vec![-1.; COLS * STRIDE];
         unsafe {
             assert!(qrox_dot16_pack(w.as_ptr(), packed, ROWS, k));
+            qrox_dot16_prepare(x.as_ptr(), ready.as_mut_ptr(), x.len());
             qrox_dot16_bias(x.as_ptr(), bias.as_mut_ptr(), x.len());
         }
-        for cols in 8..=COLS {
+        for cols in 1..=COLS {
             y.fill(-1.);
             unsafe {
                 assert!(qrox_dot16(
@@ -147,6 +177,22 @@ fn matches_integer_reference_with_tails() {
                     cols
                 ));
             }
+            let mut actual = vec![-1.; COLS * STRIDE];
+            unsafe {
+                assert!(qrox_dot16_ready(
+                    packed,
+                    ready.as_ptr(),
+                    actual.as_mut_ptr(),
+                    ROWS,
+                    STRIDE,
+                    k,
+                    cols
+                ));
+            }
+            assert!(actual
+                .iter()
+                .zip(&y)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
             assert!(y[cols * STRIDE..].iter().all(|&v| v == -1.));
             for c in 0..cols {
                 for r in 0..ROWS {

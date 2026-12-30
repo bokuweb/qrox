@@ -2684,6 +2684,71 @@ pub unsafe extern "C" fn qrox_dot16_pack(
     false
 }
 
+/// Aligned Q8 activation with the conversion and correction shared across rows.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DotInput {
+    values: [i8; 32],
+    scale: f32,
+    bias: i32,
+}
+const _: () =
+    assert!(core::mem::size_of::<DotInput>() == 40 && core::mem::align_of::<DotInput>() == 4);
+
+/// # Safety
+/// x and dst are disjoint spans of n blocks and n writable DotInputs.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_dot16_prepare(x: *const Block, dst: *mut DotInput, n: usize) {
+    for i in 0..n {
+        let b = &*x.add(i);
+        let sum = b.values.iter().map(|&v| v as i32).sum::<i32>();
+        dst.add(i).write(DotInput {
+            values: b.values,
+            scale: b.factor(),
+            bias: -128 * sum,
+        });
+    }
+}
+
+/// # Safety
+/// w holds packed rows, x holds cols*blocks prepared activations and y
+/// holds cols disjoint writable spans of rows floats at stride.
+#[no_mangle]
+#[allow(unused_variables)]
+pub unsafe extern "C" fn qrox_dot16_ready(
+    w: *const u8,
+    x: *const DotInput,
+    y: *mut f32,
+    rows: usize,
+    stride: usize,
+    blocks: usize,
+    cols: usize,
+) -> bool {
+    if rows == 0
+        || rows % 16 != 0
+        || rows > stride
+        || stride > 262144
+        || w as usize % 32 != 0
+        || !matches!(blocks, 24 | 48 | 96 | 128 | 384)
+        || cols == 0
+    {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    {
+        nano8::dot16::project(w, x, core::ptr::null(), y, rows, stride, blocks, cols);
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 /// # Safety
 /// x and bias are disjoint arrays of n blocks and n writable integers.
 #[no_mangle]
