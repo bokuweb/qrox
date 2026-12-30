@@ -1,3 +1,4 @@
+#include "speculative.h"
 #include "ngram-map.h"
 #include <cassert>
 #include <cstdlib>
@@ -71,4 +72,43 @@ int main() {
         assert(tokens.size() == size_t(i == 7));
         online.feedback(0, 15, 120);
     }
+
+    const char * fixture = std::getenv("QROX_TEST_VOCAB");
+    if (!fixture) return 0;
+    auto model_params = llama_model_default_params();
+    model_params.vocab_only = true;
+    auto * model = llama_model_load_from_file(fixture, model_params);
+    assert(model);
+    setenv("QROX_NANO_COPY", "1", 1);
+    setenv("QROX_NANO_CONSENSUS", "sequence", 1);
+    setenv("QROX_NANO_RAGGED", "1", 1);
+    setenv("QROX_NANO_ALIGN", "cap8", 1);
+    unsetenv("QROX_ADAPT_COPY");
+    spec.ngram_simple.size_m = 30;
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        setenv("QROX_NANO_QUOTE_BATCH", scenario ? "1" : "0", 1);
+        auto * state = common_speculative_init(spec, 8);
+        assert(state);
+        llama_tokens history[8], result[8];
+        for (int i = 0; i < 8; ++i) {
+            auto & dp = common_speculative_get_draft_params(state, i);
+            for (int j = 0; j < 200; ++j) history[i].push_back(10000+j);
+            for (int j = 0; j < 96; ++j) history[i].push_back(10000+i+j);
+            if (scenario == 2 && i == 7) history[i][200]++;
+            if (scenario == 3 && i == 7) dp.n_max = 22;
+            dp.drafting = true;
+            dp.prompt = &history[i];
+            dp.id_last = 10096+i;
+            dp.qrox_input_size = 200;
+            dp.qrox_vocab = llama_model_get_vocab(model);
+            dp.result = &result[i];
+        }
+        common_speculative_draft(state);
+        for (int i = 0; i < 8; ++i) {
+            assert(result[i].size() == (scenario == 1 ? 23 : 16));
+            for (size_t j = 0; j < result[i].size(); ++j) assert(result[i][j] == 10097+i+int(j));
+        }
+        common_speculative_free(state);
+    }
+    llama_model_free(model);
 }

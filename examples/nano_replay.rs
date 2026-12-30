@@ -263,6 +263,61 @@ fn ragged_width_tracks_server_fallback() {
     assert_eq!(merged_width(&[8, 8], 4), 0);
 }
 
+fn extend_quotes(
+    drafts: &mut [(usize, usize, [i32; 30])],
+    slots: &[(Vec<i32>, usize)],
+    pos: &[usize],
+) {
+    if (2..=8).contains(&drafts.len())
+        && drafts.iter_mut().all(|(i, n, buf)| {
+            let (tokens, prompt) = &slots[*i];
+            let p = pos[*i];
+            *n == 16
+                && tokens.len() - p - 2 >= 23
+                && qrox::nano_copy::quote_panel(&tokens[..p], tokens[p], *prompt, &mut buf[..23])
+        })
+    {
+        for (_, n, _) in drafts {
+            *n = 23;
+        }
+    }
+}
+
+#[test]
+fn quote_batch_requires_every_active_slot() {
+    let mut slots = Vec::new();
+    let mut drafts = Vec::new();
+    for i in 0..8 {
+        let mut tokens: Vec<_> = (10000..10200).collect();
+        tokens.extend_from_within(i..i + 150);
+        let mut buf = [0; 30];
+        buf[..16].copy_from_slice(&tokens[i + 97..i + 113]);
+        slots.push((tokens, 200));
+        drafts.push((i, 16, buf));
+    }
+    let pos = [296; 8];
+    let mut full = drafts.clone();
+    extend_quotes(&mut full, &slots, &pos);
+    for (i, n, buf) in full {
+        assert_eq!(n, 23);
+        assert_eq!(buf[..n], slots[i].0[i + 97..i + 120]);
+    }
+    for truncated in [false, true] {
+        let mut partial = slots.clone();
+        if truncated {
+            partial[7].0.truncate(320);
+        } else {
+            partial[7].0[200] += 1;
+        }
+        let mut batch = drafts.clone();
+        extend_quotes(&mut batch, &partial, &pos);
+        for (i, n, buf) in batch {
+            assert_eq!(n, 16);
+            assert_eq!(buf[..n], drafts[i].2[..n]);
+        }
+    }
+}
+
 fn replay_groups(
     ragged: bool,
     limit: usize,
@@ -298,6 +353,7 @@ fn replay_groups(
     if slots.is_empty() || limit == 0 {
         return Err("no slots".into());
     }
+    let quote_batch = std::env::var("QROX_NANO_QUOTE_BATCH").as_deref() == Ok("1");
     for policy in [
         "independent",
         "minimum",
@@ -343,6 +399,9 @@ fn replay_groups(
             }
             if drafts.is_empty() {
                 break;
+            }
+            if quote_batch && ragged && policy == "cap8" && limit <= 8 {
+                extend_quotes(&mut drafts, &slots, &pos);
             }
             let lengths: Vec<_> = drafts.iter().map(|d| d.1).collect();
             let minimum = *lengths.iter().min().unwrap();

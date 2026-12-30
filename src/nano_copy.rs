@@ -1103,6 +1103,61 @@ fn long_quote(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32
     tail.get(..n).filter(|s| s.len() > 16)
 }
 
+/// Extend an existing verification group only if the caller can keep every
+/// active sequence at exactly 24 positions, including the sampled token.
+pub fn quote_panel(h: &[i32], last: i32, prompt: usize, draft: &mut [i32]) -> bool {
+    if draft.len() != 23 {
+        return false;
+    }
+    let Some(tail) = long_quote(h, last, prompt, 23) else {
+        return false;
+    };
+    if tail.len() != 23 || tail.get(..16) != draft.get(..16) {
+        return false;
+    }
+    draft.copy_from_slice(tail);
+    true
+}
+
+/// # Safety
+/// `h` contains n initialized IDs. `draft` is a disjoint writable slice
+/// of 23 initialized IDs, with the original candidate in its first 16.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_quote_panel(
+    h: *const i32,
+    n: usize,
+    last: i32,
+    prompt: usize,
+    draft: *mut i32,
+) -> bool {
+    if n == 0 {
+        return false;
+    }
+    quote_panel(
+        core::slice::from_raw_parts(h, n),
+        last,
+        prompt,
+        core::slice::from_raw_parts_mut(draft, 23),
+    )
+}
+
+#[test]
+fn quote_panel_preserves_the_existing_draft() {
+    extern crate std;
+    let mut h: std::vec::Vec<i32> = (10000..10200).collect();
+    h.extend_from_within(5..101);
+    let mut out = [-1; 24];
+    out[..16].copy_from_slice(&h[102..118]);
+    out[15] += 1;
+    let before = out;
+    assert!(!quote_panel(&h, 10101, 200, &mut out[..23]));
+    assert_eq!(out, before);
+    out[15] -= 1;
+    assert!(unsafe { qrox_nano_quote_panel(h.as_ptr(), h.len(), 10101, 200, out.as_mut_ptr()) });
+    assert_eq!(out[..23], h[102..125]);
+    assert_eq!(out[23], -1);
+}
+
 #[test]
 fn long_quote_is_single_slot_and_requires_verbatim_prefix() {
     extern crate std;

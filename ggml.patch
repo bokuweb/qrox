@@ -186,7 +186,7 @@ index 97608ef..d31ef9f 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..e7a5526 100644
+index c91ab11..3d5d670 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -494,12 +494,13 @@ index c91ab11..e7a5526 100644
          const int32_t n_rows = verify_h_rows[seq_id];
          if (n_rows <= 0) {
              return;
-@@ -2520,12 +2707,55 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2520,12 +2707,57 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      }
  };
  
 +extern "C" size_t qrox_nano_consensus(const llama_token *, size_t, llama_token, llama_token *, size_t);
 +extern "C" size_t qrox_nano_anchored(const llama_token *, size_t, llama_token, llama_token *, size_t);
++extern "C" bool qrox_nano_quote_panel(const llama_token *, size_t, llama_token, size_t, llama_token *);
 +extern "C" size_t qrox_nano_panel_depth(const size_t *, size_t);
 +extern "C" size_t qrox_nano_bounded_depth(const size_t *, size_t, size_t);
 +extern "C" size_t qrox_nano_refill_depth(const size_t *, size_t);
@@ -522,6 +523,7 @@ index c91ab11..e7a5526 100644
 +    std::vector<qrox_copy_window> windows;
 +    size_t capped_copy = 0;
 +    bool panel_copy = false;
++    bool quote_batch = false;
 +    bool refill_copy = false;
 +    bool gain_copy = false;
 +    std::vector<size_t> group_lengths;
@@ -550,7 +552,7 @@ index c91ab11..e7a5526 100644
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2764,49 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2766,51 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
@@ -565,6 +567,8 @@ index c91ab11..e7a5526 100644
 +            if (std::string(align) == "cap4") capped_copy = 4;
 +            panel_copy = std::string(align) == "cap8-panel";
 +            if (panel_copy || std::string(align) == "cap8") capped_copy = 8;
++            const char * quote = std::getenv("QROX_NANO_QUOTE_BATCH");
++            quote_batch = !panel_copy && capped_copy == 8 && quote && std::string(quote) == "1";
 +        }
 +        if (capped_copy || gain_copy || refill_copy || (nano_copy && align && std::string(align) == "group")) group_lengths.resize(n_seq);
 +        align_copy = !group_lengths.empty() || split_tools || (nano_copy && align && std::string(align) == "1");
@@ -602,7 +606,7 @@ index c91ab11..e7a5526 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +2823,93 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2827,112 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  
@@ -653,11 +657,13 @@ index c91ab11..e7a5526 100644
 +
 +        // Hybrid recurrent batches split unequal verification lengths into separate graphs.
 +        if (align_copy && n_seq > 1) {
++            bool extend_quotes = quote_batch && sequence && windows.empty() && config.size_mgram >= 23;
 +            size_t depth = config.size_mgram;
 +            size_t active = 0;
 +            for (const auto & dp : dparams) {
 +                if (!dp.drafting) continue;
 +                if (dp.qrox_candidate && !dp.qrox_candidate->empty()) return;
++                extend_quotes = extend_quotes && dp.qrox_vocab && dp.result->size() == 16 && (dp.n_max <= 0 || dp.n_max >= 23);
 +                size_t n = std::min(size_t(config.size_mgram), dp.result->size());
 +                if (dp.n_max > 0) n = std::min(n, size_t(dp.n_max));
 +                if (!group_lengths.empty()) group_lengths[active] = n;
@@ -665,6 +671,23 @@ index c91ab11..e7a5526 100644
 +                depth = std::min(depth, n);
 +            }
 +            if (active > 1) {
++                if (extend_quotes) {
++                    for (auto & dp : dparams) {
++                        if (!dp.drafting) continue;
++                        dp.result->resize(23);
++                        const auto & h = *dp.prompt;
++                        if (!qrox_nano_quote_panel(h.data(), h.size(), dp.id_last, dp.qrox_input_size, dp.result->data())) {
++                            extend_quotes = false;
++                            break;
++                        }
++                    }
++                    if (extend_quotes) {
++                        if (std::getenv("QROX_NANO_QUEUE_TRACE")) LOG_INF("qrox: quote batch 23 active %zu\n", active);
++                        return;
++                    }
++                    // Rust preserves the original prefix, including on success.
++                    for (auto & dp : dparams) if (dp.drafting) dp.result->resize(16);
++                }
 +                const size_t group = group_lengths.empty() ? depth
 +                    : panel_copy ? qrox_nano_panel_depth(group_lengths.data(), active)
 +                    : capped_copy ? qrox_nano_bounded_depth(group_lengths.data(), active, capped_copy)
@@ -699,7 +722,7 @@ index c91ab11..e7a5526 100644
      }
  };
  
-@@ -2943,6 +3290,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+@@ -2943,6 +3313,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
  
