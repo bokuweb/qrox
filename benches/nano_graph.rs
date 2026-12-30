@@ -174,7 +174,12 @@ fn main() {
                 );
             }
             let widths: &[usize] = if !packed.is_empty() && tails {
-                TAIL_WIDTHS
+                // The paired pass already times linear input for all wider cases.
+                if std::env::var("QROX_GRAPH_TAILS").as_deref() == Ok("short") {
+                    &TAIL_WIDTHS[..TAIL_WIDTHS.partition_point(|&n| n <= 16)]
+                } else {
+                    TAIL_WIDTHS
+                }
             } else if !packed.is_empty() && n == 262144 {
                 &[1, 2, 3, 4, 5, 6, 7, 8, 16]
             } else if !packed.is_empty() && short8 {
