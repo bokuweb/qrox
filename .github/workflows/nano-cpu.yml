@@ -79,8 +79,8 @@ jobs:
             if [[ "${{ inputs.amd_lookup }}" == "true" ]]; then
               for trial in 1 2 3; do
                 ./nano-tests --exact mxfp4::raw4::profile_shared_lookup --ignored --nocapture | tee lookup.log
-                test "$(grep -c '^mixed K=' lookup.log)" -eq 45
-                test "$(grep -c '^shuffle K=' lookup.log)" -eq 45
+                test "$(grep -c '^mixed K=' lookup.log)" -eq 14
+                test "$(grep -c '^shuffle K=' lookup.log)" -eq 14
               done
               exit 0
             fi

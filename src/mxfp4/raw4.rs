@@ -1728,7 +1728,34 @@ fn compare_shared(narrow: bool, layout: u8) {
             if layout == PAIRS && cols % 4 < 2 {
                 continue;
             }
-            for span in [16, 128, rows] {
+            // Replay the exact row boundaries for 8 tokens x 10 routes
+            // on 32 workers. Fixed spans miss both sizes of an uneven split.
+            let mut tasks = [0; 2];
+            super::expert_tasks(
+                &[cols as i64, 80 - cols as i64],
+                (rows / 16) as u32,
+                32,
+                &mut tasks,
+            );
+            let queue = layout == LOOKUPS && cols <= 8;
+            let cases: &[usize] = if queue { &[0] } else { &[16, 128, rows] };
+            if layout == LOOKUPS && !queue {
+                continue;
+            }
+            for &span in cases {
+                let parts = if queue {
+                    tasks[0] as usize
+                } else {
+                    rows / span
+                };
+                let ranges: std::vec::Vec<_> = (0..parts)
+                    .map(|part| {
+                        let start = 16 * (part * (rows / 16) / parts);
+                        let end = 16 * ((part + 1) * (rows / 16) / parts);
+                        (start, end - start)
+                    })
+                    .collect();
+                assert_eq!(ranges.last().map(|(start, len)| start + len), Some(rows));
                 let mut outputs =
                     core::array::from_fn::<_, 2, _>(|_| vec![-9999f32; cols * (rows + 2)]);
                 let mut times = [[0.; 9]; 2];
@@ -1738,7 +1765,7 @@ fn compare_shared(narrow: bool, layout: u8) {
                         let out = &mut outputs[mode];
                         let start = Instant::now();
                         for expert in weights[1..].chunks_exact(rows * K * 17) {
-                            for r in (0..rows).step_by(span) {
+                            for &(r, span) in &ranges {
                                 let ptrs = core::array::from_fn::<_, 16, _>(|c| {
                                     out.as_mut_ptr().wrapping_add(c * (rows + 2) + 1 + r)
                                 });
@@ -1886,7 +1913,12 @@ fn compare_shared(narrow: bool, layout: u8) {
                 } else {
                     "wide_job"
                 };
-                println!("{name} K={K} cols={cols} span={span} base={base:.3} shared={new:.3} gain={:.3}",base/new);
+                let size = if queue {
+                    std::format!("parts={parts}")
+                } else {
+                    std::format!("span={span}")
+                };
+                println!("{name} K={K} cols={cols} {size} base={base:.3} shared={new:.3} gain={:.3}",base/new);
             }
         }
     }
