@@ -480,6 +480,34 @@ pub(super) unsafe fn batch<const N: usize, const K: usize>(
 }
 
 #[test]
+fn single_route_correction_extremes() {
+    extern crate std;
+    fn check<const K: usize, const G: usize>() {
+        let mut w = std::vec![0;4*K*17];
+        for (i, b) in w.chunks_exact_mut(17).enumerate() {
+            b[0] = 127;
+            b[1..].fill([0x77, 0xff, 0xf7, 0x7f][i / K]);
+        }
+        for v in [-128i8, 127] {
+            let x = [Block {
+                scale: 0x3c00u16.to_le_bytes(),
+                values: [v; 32],
+            }; K];
+            let expected = core::array::from_fn::<_, 4, _>(|r| {
+                super::reference(&w[r * K * 17..(r + 1) * K * 17], &x).to_bits()
+            });
+            let mut y = [0.; 4];
+            prepared_panel::<K, G, 6, 2, true>(&w, &prepare::<K, G, 6>(&x), &mut y);
+            assert_eq!(y.map(f32::to_bits), expected);
+            prepared_panel::<K, G, 7, 2, false>(&w, &prepare::<K, G, 7>(&x), &mut y);
+            assert_eq!(y.map(f32::to_bits), expected);
+        }
+    }
+    check::<24, 6>();
+    check::<128, 32>();
+}
+
+#[test]
 fn raw4_matches_scalar() {
     extern crate std;
     use std::vec;
