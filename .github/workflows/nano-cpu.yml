@@ -75,6 +75,8 @@ jobs:
             fi
             if [[ "${{ inputs.amd_queue }}" == "true" ]]; then
               for trial in 1 2 3; do
+                ./nano-tests --exact mxfp4::raw4::profile_compact --ignored --nocapture | tee compact.log
+                test "$(grep -c '^compact K=' compact.log)" -eq 8
                 QROX_PROFILE_OVERLAP=1 ./nano-tests --exact mxfp4::raw4::profile_queue --ignored --nocapture | tee overlap.log
                 test "$(grep -c '^overlap37 K=' overlap.log)" -eq 4
               done

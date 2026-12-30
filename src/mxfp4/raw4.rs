@@ -93,6 +93,21 @@ fn prepare<const K: usize, const G: usize, const MODE: u8>(x: &[Block; K]) -> [G
     core::array::from_fn(|g| unsafe { group::<MODE>(x, &scales, g * 4) })
 }
 
+#[cfg(test)]
+#[inline(always)]
+fn compact<const K: usize, const G: usize, const MODE: u8>(x: &[Block; K]) -> [Group; G] {
+    use super::Activation;
+    const {
+        assert!(G * 4 == K);
+    }
+    core::array::from_fn(|g| unsafe {
+        // G * 4 == K guarantees four complete blocks for each index.
+        let block = x.as_chunks::<4>().0.get_unchecked(g);
+        let scales: [f32; 4] = core::array::from_fn(|i| block[i].factor());
+        group::<MODE>(block, &scales, 0)
+    })
+}
+
 #[inline(always)]
 fn prepared_panel<
     const K: usize,
@@ -1547,4 +1562,102 @@ fn compare_shared(narrow: bool, layout: u8) {
     }
     bench::<24>(narrow, layout);
     bench::<128>(narrow, layout);
+}
+
+#[test]
+#[ignore = "single-route Q8 input conversion on AMD"]
+fn profile_compact() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec};
+    #[inline(never)]
+    fn projection<
+        const K: usize,
+        const G: usize,
+        const M: u8,
+        const PF: u8,
+        const E: bool,
+        const C: bool,
+    >(
+        w: &[u8],
+        x: &[Block; K],
+        y: &mut [f32],
+    ) {
+        let groups = if C {
+            compact::<K, G, M>(x)
+        } else {
+            prepare::<K, G, M>(x)
+        };
+        prepared_panel::<K, G, M, PF, E, 0>(w, &groups, y);
+    }
+    fn bench<const K: usize, const G: usize>() {
+        let rows = 98304 / K;
+        let mut weights = vec![0u8; 32 * rows * K * 17 + 1];
+        for (i, b) in weights[1..].chunks_exact_mut(17).enumerate() {
+            for (j, v) in b.iter_mut().enumerate() {
+                *v = (i * 59 + j * 83) as u8;
+            }
+            b[0] = 110 + (i % 23) as u8;
+        }
+        let x: [Block; K] = core::array::from_fn(|k| Block {
+            values: core::array::from_fn(|i| (i * 17 + k * 43) as i8),
+            scale: (0x2600u16 + (k * 5) as u16).to_le_bytes(),
+        });
+        for span in [16, 32, 128, rows] {
+            let zen5 = super::raw4_cpu(false);
+            let pair: [fn(&[u8], &[Block; K], &mut [f32]); 2] =
+                if zen5 && ((K == 24 && span <= 1024) || (K == 128 && span <= 32)) {
+                    [
+                        projection::<K, G, 7, 2, true, false>,
+                        projection::<K, G, 7, 2, true, true>,
+                    ]
+                } else if zen5 {
+                    [
+                        projection::<K, G, 7, 2, false, false>,
+                        projection::<K, G, 7, 2, false, true>,
+                    ]
+                } else if K == 128 {
+                    [
+                        projection::<K, G, 6, 8, true, false>,
+                        projection::<K, G, 6, 8, true, true>,
+                    ]
+                } else {
+                    [
+                        projection::<K, G, 6, 2, true, false>,
+                        projection::<K, G, 6, 2, true, true>,
+                    ]
+                };
+            let mut out = [vec![f32::NAN; 32 * rows], vec![f32::NAN; 32 * rows]];
+            let mut times = [[0u128; 15]; 2];
+            for round in 0..18 {
+                for order in 0..2 {
+                    let c = (round + order) % 2;
+                    let start = Instant::now();
+                    for (w, y) in weights[1..]
+                        .chunks_exact(span * K * 17)
+                        .zip(out[c].chunks_exact_mut(span))
+                    {
+                        pair[c](w, black_box(&x), y);
+                    }
+                    if round >= 3 {
+                        times[c][round - 3] = start.elapsed().as_nanos();
+                    }
+                }
+                assert!(out[0]
+                    .iter()
+                    .zip(&out[1])
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+            let [base, trial] = times.map(|mut t| {
+                t.sort_unstable();
+                t[7] as f64 / 1e6
+            });
+            println!(
+                "compact K={K} rows={span} base={base:.4} trial={trial:.4} gain={:.3}",
+                base / trial
+            );
+        }
+    }
+    assert!(super::use_raw4());
+    bench::<24, 6>();
+    bench::<128, 32>();
 }
