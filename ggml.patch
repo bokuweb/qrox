@@ -1757,7 +1757,7 @@ index bd05bfb..a50885b 100644
          ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
          return (void *)fct;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index f188691..048f19b 100644
+index f188691..f7d7836 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -10,8 +10,16 @@
@@ -1771,7 +1771,7 @@ index f188691..048f19b 100644
  
 +#if defined(__AVX512F__) && defined(__x86_64__)
 +extern "C" void qrox_nano_gdp_decode(const float *, float *, const float *, size_t,
-+        const float *, size_t, const float *, const float *, float, float, float *);
++        const float *, size_t, const float *, const float *, float, float, float *, bool);
 +#endif
 +
  // ggml_compute_forward_dup
@@ -1812,7 +1812,7 @@ index f188691..048f19b 100644
      // q, k and v rows that are not F32 are converted to F32 rows in the work buffer
      constexpr bool convert_qkv = !std::is_same_v<T, float>;
  
-@@ -11428,7 +11450,40 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11428,7 +11450,43 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
          // copy input state into the working buffer and operate in-place
          // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
          const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
@@ -1825,10 +1825,8 @@ index f188691..048f19b 100644
 +        const int64_t active = limit > 0 && limit <= n_tokens && limit % 3 == 0 ? limit : n_tokens;
 +
 +#if defined(__AVX512F__) && defined(__x86_64__)
-+        if (nano && !convert_qkv && !keep && (n_tokens == 3 || gdp == 0x47445034) && rows == 64 &&
-+                (!src_pk || ((const int32_t *) src_n_rep->data)[iv3] == 0)) {
-+            // Only the final state escapes. Reuse it in place after the first token.
-+            for (int64_t t = 0; t < n_tokens; t += 3) {
++        auto update_gdp = [&](const float * initial, int64_t count) {
++            for (int64_t t = 0; t < count; t += 3) {
 +                const float * key = (const float *)((const char *)src_k->data + ik3*nbk3 + t*nbk2 + ik1*nbk1);
 +                const float * val = (const float *)((const char *)src_v->data + iv3*nbv3 + t*nbv2 + iv1*nbv1);
 +                const float * query = (const float *)((const char *)src_q->data + iq3*nbq3 + (t+2)*nbq2 + iq1*nbq1);
@@ -1840,9 +1838,14 @@ index f188691..048f19b 100644
 +                float * scores = attn_out_base + ((iv3 * n_tokens + t) * H + iv1) * 128;
 +                memset(scores, 0, 128*sizeof(float));
 +                memset(scores + 128*H, 0, 128*sizeof(float));
-+                qrox_nano_gdp_decode(t == 0 ? s_in : s_out, s_out, key, nbk2/sizeof(float), val, nbv2/sizeof(float),
-+                        query, beta, decay, scale, scores + 256*H);
++                qrox_nano_gdp_decode(t == 0 ? initial : s_out, s_out, key, nbk2/sizeof(float), val, nbv2/sizeof(float),
++                        query, beta, decay, scale, scores + 256*H, keep);
 +            }
++        };
++        if (nano && !convert_qkv && !keep && (n_tokens == 3 || gdp == 0x47445034) && rows == 64 &&
++                (!src_pk || ((const int32_t *) src_n_rep->data)[iv3] == 0)) {
++            // Only the final state escapes. Reuse it in place after the first token.
++            update_gdp(s_in, n_tokens);
 +            continue;
 +        }
 +#endif
@@ -1854,7 +1857,7 @@ index f188691..048f19b 100644
  
          if (src_pk) {
              const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
-@@ -11448,34 +11503,79 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11448,34 +11506,90 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                      for (int64_t i = 0; i < S_v; ++i) {
                          delta[i] = expf(g_d[i]);
                      }
@@ -1896,6 +1899,17 @@ index f188691..048f19b 100644
  
 -        for (int64_t t = 0; t < n_tokens; t++) {
 +        if (nano && keep && !convert_qkv && active <= 96) {
++#if defined(__AVX512F__) && defined(__x86_64__)
++            if (gdp == 0x47445034 && rows == 64) {
++                // Pending updates have already been committed. Drafts may
++                // only modify the scratch state, never the rollback point.
++                update_gdp(s_out, active);
++                for (int64_t t = active; t < n_tokens; ++t) {
++                    memset(attn_data + t*S_v*H, 0, S_v*sizeof(float));
++                }
++                continue;
++            }
++#endif
 +            // Each row evolves independently. Complete all updates for a
 +            // small block before moving on to the next part of the state.
 +            float decay[32];
@@ -1940,7 +1954,7 @@ index f188691..048f19b 100644
              const T * q_t = (const T *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
              const T * k_t = (const T *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
              const T * v_t = (const T *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
-@@ -11510,27 +11610,37 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11510,27 +11624,37 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                      delta[i] = expf(g_d[i]);
                  }
                  // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
@@ -1983,7 +1997,7 @@ index f188691..048f19b 100644
                  float sum = 0.0f;
                  ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
                  attn_data[j] = sum * scale;
-@@ -11547,6 +11657,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11547,6 +11671,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                  }
              }
          }
@@ -1995,7 +2009,7 @@ index f188691..048f19b 100644
      }
  }
  
-@@ -11837,6 +11952,21 @@ void ggml_compute_forward_dsv4_hc_pre(
+@@ -11837,6 +11966,21 @@ void ggml_compute_forward_dsv4_hc_pre(
      }
  }
  
@@ -2017,7 +2031,7 @@ index f188691..048f19b 100644
  // ggml_compute_forward_dsv4_hc_post
  
  template <typename T>
-@@ -11891,6 +12021,28 @@ static void ggml_compute_forward_dsv4_hc_post_t(
+@@ -11891,6 +12035,28 @@ static void ggml_compute_forward_dsv4_hc_post_t(
      const int64_t ir0 = dr * ith;
      const int64_t ir1 = MIN(ir0 + dr, nr);
  

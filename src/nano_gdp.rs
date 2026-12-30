@@ -27,6 +27,7 @@ unsafe fn load(p: *const f32) -> [__m512; 8] {
 /// Each row is loaded before it is overwritten. Only the first
 /// 64 rows carry data. Keys and values contain three 128-float rows with
 /// strides in floats. Query and result span 128 floats, beta spans three.
+/// Scratch updates leave the unused upper half of the state untouched.
 #[no_mangle]
 pub unsafe extern "C" fn qrox_nano_gdp_decode(
     src: *const f32,
@@ -40,6 +41,7 @@ pub unsafe extern "C" fn qrox_nano_gdp_decode(
     decay: f32,
     scale: f32,
     result: *mut f32,
+    scratch: bool,
 ) {
     let query = load(q);
     for base in (0..64).step_by(16) {
@@ -72,7 +74,9 @@ pub unsafe extern "C" fn qrox_nano_gdp_decode(
             }
         }
     }
-    dst.add(64 * 128).write_bytes(0, 64 * 128);
+    if !scratch {
+        dst.add(64 * 128).write_bytes(0, 64 * 128);
+    }
     result.add(64).write_bytes(0, 64);
 }
 
@@ -116,6 +120,7 @@ fn padded_strides_and_distinct_updates() {
             0.94,
             0.09,
             result.as_mut_ptr(),
+            false,
         );
     }
     for (j, row) in state.chunks_exact_mut(128).take(64).enumerate() {

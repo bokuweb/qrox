@@ -131,7 +131,7 @@ unsafe fn compare(lengths: &[usize], replay: bool, imported: bool, previous: boo
                 0
             };
             for (i, &len) in lengths.iter().enumerate() {
-                params[4 + i] = if mode == 1 && replay {
+                params[4 + i] = if (mode == 1 || previous) && replay {
                     (3 * len) as i32
                 } else {
                     0
@@ -201,6 +201,15 @@ fn main() {
         run(&[1, 3, 2, 3, 2, 2, 1, 1], true, false);
         run(&[15, 15, 1, 1, 1, 1, 1, 1], true, false);
         run(&[1, 2, 4, 3], true, true);
+        for lens in [
+            &[8, 1, 1, 1, 1, 1, 1, 1][..],
+            &[1, 3, 2, 3, 2, 2, 1, 1],
+            &[15; 8],
+            &[32, 1],
+            &[33, 1],
+        ] {
+            compare(lens, true, false, true);
+        }
         run(&[32, 1], true, false);
         run(&[33, 1], true, false);
     }
