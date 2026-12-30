@@ -925,7 +925,11 @@ fn profile_queue() {
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        const MODES: usize = 22;
+        // Mode 22 repeats the current kernel after both trials. For modes
+        // 18..=22, consecutive rounds advance MODES - 1 copies because
+        // the starting mode rotates. Visit every backing buffer.
+        const MODES: usize = 23;
+        assert_ne!((MODES - 1) % copies, 0); // copies is prime (3 or 13)
         let mut times = [[0.; 15]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
@@ -981,7 +985,7 @@ fn profile_queue() {
                                             let kernel = match mode {
                                                 9 => job_mode::<6, 0, false, 0>,
                                                 10 => job_mode::<7, 0, false, 0>,
-                                                11 | 18 => self::job,
+                                                11 | 18 | 22 => self::job,
                                                 19 => trial_job::<6, 0>,
                                                 20 => trial_job::<2, 1>,
                                                 21 => trial_job::<2, 2>,
@@ -1052,13 +1056,13 @@ fn profile_queue() {
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, line_ms, shuffle_ms, mixed_ms] =
+        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, line_ms, shuffle_ms, mixed_ms, control_ms] =
             times.map(|mut t| {
                 t.sort_by(f64::total_cmp);
                 t[7]
             });
         let mb = (experts * tiles * K * 272) as f64 / 1e6;
-        println!("lookup K={K} experts={experts} partitions={partitions} current={shared_ms:.4} shuffle={shuffle_ms:.4} mixed={mixed_ms:.4}");
+        println!("lookup K={K} experts={experts} partitions={partitions} current={shared_ms:.4} shuffle={shuffle_ms:.4} mixed={mixed_ms:.4} control={control_ms:.4}");
         println!("lines K={K} experts={experts} partitions={partitions} current={shared_ms:.4} contiguous={line_ms:.4} gain={:.3}",shared_ms/line_ms);
         println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3} shared={shared_ms:.3} gain={:.3}", mb/scan_ms,mb/selected,selected/shared_ms);
         println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} selected_ms={selected:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
