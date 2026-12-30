@@ -1049,7 +1049,7 @@ fn profile_streaming() {
     };
     let x: [[Block; 96]; 8] = core::array::from_fn(|c| core::array::from_fn(|k| block(91 * c + k)));
     let w: Vec<_> = (0..N * 96 * SLICES).map(block).collect();
-    fn run<const C: usize, const OFFSETS: bool>(w: &[Block], x: &[[Block; 96]; C], cols: usize) {
+    fn run<const C: usize, const KIND: u8>(w: &[Block], x: &[[Block; 96]; C], cols: usize) {
         assert!(cols == C || cols == 1);
         let mut results = core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; N * SLICES * cols]);
         let mut times: [Vec<f64>; 4] = core::array::from_fn(|_| Vec::new());
@@ -1062,7 +1062,25 @@ fn profile_streaming() {
                     .zip(results[j].chunks_exact_mut(N * cols))
                 {
                     let dst = y.as_mut_ptr();
-                    if OFFSETS {
+                    if KIND == 2 {
+                        assert_eq!(cols, C);
+                        unsafe {
+                            match j {
+                                0 => paired::<1, C, 96>(tile, x, dst, N),
+                                1 => paired::<4, C, 96>(tile, x, dst, N),
+                                2 | 3 => {
+                                    let (body, tail) = tile.split_at(8190 * 96);
+                                    if j == 2 {
+                                        paired::<3, C, 96>(body, x, dst, N);
+                                    } else {
+                                        paired_impl::<3, C, 96, 6>(body, x, dst, N);
+                                    }
+                                    paired::<1, C, 96>(tail, x, dst.add(8190), N);
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    } else if KIND == 1 {
                         assert_eq!(cols, C);
                         unsafe {
                             match j {
@@ -1111,7 +1129,9 @@ fn profile_streaming() {
             v.sort_by(f64::total_cmp);
             (v[5] + v[6]) / 2.
         });
-        let names = if OFFSETS {
+        let names = if KIND == 2 {
+            "r1/r4/r3/combined3"
+        } else if KIND == 1 {
             "r1/combined1/r4/combined4"
         } else if cols == 1 {
             "old/ymm8/z4/z8"
@@ -1120,13 +1140,14 @@ fn profile_streaming() {
         };
         println!("streaming 204 MiB cols={cols} ns/row {names} {medians:.1?}");
     }
-    run::<8, false>(&w, &x, 1);
-    run::<2, false>(&w, x[..2].try_into().unwrap(), 2);
-    run::<4, false>(&w, x[..4].try_into().unwrap(), 4);
-    run::<6, false>(&w, x[..6].try_into().unwrap(), 6);
-    run::<7, false>(&w, x[..7].try_into().unwrap(), 7);
-    run::<8, false>(&w, &x, 8);
-    run::<8, true>(&w, &x, 8);
+    run::<8, 0>(&w, &x, 1);
+    run::<2, 0>(&w, x[..2].try_into().unwrap(), 2);
+    run::<4, 0>(&w, x[..4].try_into().unwrap(), 4);
+    run::<6, 0>(&w, x[..6].try_into().unwrap(), 6);
+    run::<7, 0>(&w, x[..7].try_into().unwrap(), 7);
+    run::<8, 0>(&w, &x, 8);
+    run::<8, 1>(&w, &x, 8);
+    run::<8, 2>(&w, &x, 8);
 }
 
 #[test]
