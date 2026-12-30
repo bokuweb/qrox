@@ -66,14 +66,20 @@ unsafe fn tile<const C: usize, T: Input, const INTERLEAVE: bool>(
     blocks: usize,
 ) {
     let mut sums = [_mm512_setzero_ps(); C];
-    accumulate::<C, T, INTERLEAVE, false>(w, x, bias, &mut sums, blocks);
+    accumulate::<C, T, INTERLEAVE, false, 0>(w, x, bias, &mut sums, blocks);
     for c in 0..C {
         _mm512_storeu_ps(y.add(c * stride), sums[c]);
     }
 }
 
 #[inline(always)]
-unsafe fn accumulate<const C: usize, T: Input, const INTERLEAVE: bool, const ALIGNED: bool>(
+unsafe fn accumulate<
+    const C: usize,
+    T: Input,
+    const INTERLEAVE: bool,
+    const ALIGNED: bool,
+    const AHEAD: usize,
+>(
     w: *const Tile,
     x: *const T,
     bias: *const i32,
@@ -89,6 +95,12 @@ unsafe fn accumulate<const C: usize, T: Input, const INTERLEAVE: bool, const ALI
     };
     for k in 0..blocks {
         let t = w.add(k).cast::<u8>();
+        if AHEAD != 0 && k + AHEAD < blocks {
+            let next = w.add(k + AHEAD).cast::<i8>();
+            for line in 0..8 {
+                _mm_prefetch::<_MM_HINT_T0>(next.add(64 * line));
+            }
+        }
         // Experimental layout puts scales first on alternate half-lines.
         let offset = if ALIGNED { (t as usize) & 32 } else { 0 };
         let mut dot = [_mm512_setzero_si512(); C];
@@ -126,14 +138,14 @@ unsafe fn striped<const TAIL: usize>(
     let mut b = [_mm512_setzero_ps(); TAIL];
     for k in (0..blocks).step_by(step) {
         let len = (blocks - k).min(step);
-        accumulate::<8, DotInput, true, false>(
+        accumulate::<8, DotInput, true, false, 0>(
             w.add(k),
             x.add(k * 8),
             core::ptr::null(),
             &mut a,
             len,
         );
-        accumulate::<TAIL, DotInput, true, false>(
+        accumulate::<TAIL, DotInput, true, false, 0>(
             w.add(k),
             x.add(8 * blocks + k * TAIL),
             core::ptr::null(),
@@ -519,7 +531,7 @@ fn profile_alignment() {
     use core::hint::black_box;
     use std::{println, sync::Barrier, thread, time::Instant, vec, vec::Vec};
 
-    unsafe fn project<const C: usize, const ALIGNED: bool>(
+    unsafe fn project<const C: usize, const ALIGNED: bool, const AHEAD: usize>(
         w: &[Tile],
         x: &[DotInput],
         out: &mut [f32],
@@ -528,7 +540,7 @@ fn profile_alignment() {
         let rows = w.len() / blocks * 16;
         for (p, panel) in w.chunks_exact(blocks).enumerate() {
             let mut sums = [_mm512_setzero_ps(); C];
-            accumulate::<C, DotInput, true, ALIGNED>(
+            accumulate::<C, DotInput, true, ALIGNED, AHEAD>(
                 panel.as_ptr(),
                 x.as_ptr(),
                 core::ptr::null(),
@@ -575,34 +587,36 @@ fn profile_alignment() {
                             core::ptr::copy_nonoverlapping(src.add(512),dst.add(512 - offset*16),32);
                         }
                     }
-                    let mut out = [vec![0.;rows*C],vec![0.;rows*C]];
-                    let mut times = [[0.;16];2];
+                    let mut out: [_;5] = core::array::from_fn(|_| vec![0.;rows*C]);
+                    let mut times = [[0.;20];5];
                     let mut exact = true;
-                    for trial in 0..20 {
-                        for step in 0..2 {
-                            let m = (step+trial)%2;
-                            let w = if m==0 { &tiles } else { &aligned };
+                    for trial in 0..25 {
+                        for step in 0..5 {
+                            let m = (step+trial)%5;
+                            let w = if m==1 { &aligned } else { &tiles };
                             sync.wait();
                             let start = Instant::now();
                             for slab in w.chunks_exact(n) {
                                 unsafe {
-                                    if m==0 {
-                                        project::<C,false>(slab,&ready,&mut out[m],blocks);
-                                    } else {
-                                        project::<C,true>(slab,&ready,&mut out[m],blocks);
+                                    match m {
+                                        0 => project::<C,false,0>(slab,&ready,&mut out[m],blocks),
+                                        1 => project::<C,true,0>(slab,&ready,&mut out[m],blocks),
+                                        2 => project::<C,false,4>(slab,&ready,&mut out[m],blocks),
+                                        3 => project::<C,false,8>(slab,&ready,&mut out[m],blocks),
+                                        _ => project::<C,false,16>(slab,&ready,&mut out[m],blocks),
                                     }
                                 }
                                 black_box(&out[m]);
                             }
                             sync.wait();
-                            if trial>=4 { times[m][trial-4] = start.elapsed().as_secs_f64()*1e3; }
+                            if trial>=5 { times[m][trial-5] = start.elapsed().as_secs_f64()*1e3; }
                         }
-                        exact &= out[0].iter().zip(&out[1]).all(|(a,b)| a.to_bits()==b.to_bits());
+                        exact &= out[1..].iter().all(|v| out[0].iter().zip(v).all(|(a,b)| a.to_bits()==b.to_bits()));
                     }
                     assert!(exact);
                     if worker==0 {
-                        let [a,b] = times.map(|mut t| {t.sort_unstable_by(f64::total_cmp);(t[7]+t[8])/2.});
-                        println!("alignment rows={rows} blocks={blocks} cols={C} copies={copies} current_ms={a:.3} aligned_ms={b:.3} gain={:.3}",a/b);
+                        let [a,b,c,d,e] = times.map(|mut t| {t.sort_unstable_by(f64::total_cmp);(t[9]+t[10])/2.});
+                        println!("alignment rows={rows} blocks={blocks} cols={C} copies={copies} current_ms={a:.3} aligned_ms={b:.3} gain={:.3} pf4={:.3} pf8={:.3} pf16={:.3}",a/b,a/c,a/d,a/e);
                     }
                 });
             }
