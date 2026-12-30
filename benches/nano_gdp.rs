@@ -47,6 +47,9 @@ extern "C" {
 const D: usize = 128;
 const H: usize = 8;
 unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
+    compare(lengths, replay, imported, false);
+}
+unsafe fn compare(lengths: &[usize], replay: bool, imported: bool, previous: bool) {
     let threads: i32 = std::env::var("GDP_THREADS")
         .unwrap_or_else(|_| "1".into())
         .parse()
@@ -120,7 +123,13 @@ unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
         for mode in [round % 2, 1 - round % 2] {
             let params = &mut (*out.cast::<TensorPrefix>()).params;
             assert_eq!(params[0], 1);
-            params[3] = if mode == 1 { 0x47445033 } else { 0 };
+            params[3] = if mode == 1 {
+                0x47445034
+            } else if previous {
+                0x47445033
+            } else {
+                0
+            };
             for (i, &len) in lengths.iter().enumerate() {
                 params[4 + i] = if mode == 1 && replay {
                     (3 * len) as i32
@@ -169,7 +178,7 @@ unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
         x[x.len() / 2] as f64 / 1000.
     });
     println!(
-        "threads={threads} {lengths:?} replay={replay} imported={imported} rolling={rolling} base={a:.1}us gdp={b:.1}us {:.2}x",
+        "threads={threads} {lengths:?} replay={replay} imported={imported} rolling={rolling} previous={previous} base={a:.1}us gdp={b:.1}us {:.2}x",
         a / b
     );
     ggml_free(ctx);
@@ -183,7 +192,11 @@ fn main() {
         run(&[1; 8], false, true);
         run(&[1; 4], false, false);
         run(&[1; 8], true, false);
-        run(&[8; 8], false, false);
+        for lens in [&[2][..], &[8; 8], &[32], &[128]] {
+            compare(lens, false, false, false);
+            compare(lens, false, false, true);
+        }
+        run(&[8; 2], false, true);
         run(&[8, 1, 1, 1, 1, 1, 1, 1], true, false);
         run(&[1, 3, 2, 3, 2, 2, 1, 1], true, false);
         run(&[15, 15, 1, 1, 1, 1, 1, 1], true, false);

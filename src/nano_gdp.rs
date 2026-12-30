@@ -23,7 +23,8 @@ unsafe fn load(p: *const f32) -> [__m512; 8] {
 }
 
 /// # Safety
-/// Input and output states are distinct 128x128 matrices. Only the first
+/// Input and output states are 128x128 matrices, either disjoint or identical.
+/// Each row is loaded before it is overwritten. Only the first
 /// 64 rows carry data. Keys and values contain three 128-float rows with
 /// strides in floats. Query and result span 128 floats, beta spans three.
 #[no_mangle]

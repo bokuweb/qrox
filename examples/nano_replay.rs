@@ -353,6 +353,7 @@ fn replay_groups(
     if slots.is_empty() || limit == 0 {
         return Err("no slots".into());
     }
+    let trace_misses = std::env::var_os("QROX_REPLAY_MISSES").is_some();
     let quote_batch = std::env::var("QROX_NANO_QUOTE_BATCH").as_deref() == Ok("1");
     for policy in [
         "independent",
@@ -439,6 +440,13 @@ fn replay_groups(
                     .zip(target)
                     .take_while(|(a, b)| a == b)
                     .count();
+                if trace_misses && policy == "cap8" && hit < keep {
+                    eprintln!(
+                        "miss slot={i} offset={} proposed={keep} accepted={hit} wasted={}",
+                        pos[i] - slots[i].1 + 1,
+                        keep - hit
+                    );
+                }
                 pos[i] += hit + 1;
                 if pos[i] + 1 == slots[i].0.len() {
                     finished[i] = steps + 1;
