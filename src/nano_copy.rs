@@ -558,6 +558,57 @@ fn repeated_field(
     0
 }
 
+// Three distinct one-token items followed by the same separator.
+// Stay inside the generated portion, never across a prompt boundary.
+fn short_list(h: &[i32], last: i32, prompt: usize, depth: usize) -> &[i32] {
+    let generated = h.get(prompt..).unwrap_or_default();
+    for width in 2..=5 {
+        let Some(start) = generated.len().checked_sub(3 * width) else {
+            break;
+        };
+        let mut records = generated
+            .get(start..)
+            .unwrap_or_default()
+            .chunks_exact(width);
+        let (Some((&a, x)), Some((&b, y)), Some((&c, z))) = (
+            records.next().and_then(|r| r.split_first()),
+            records.next().and_then(|r| r.split_first()),
+            records.next().and_then(|r| r.split_first()),
+        ) else {
+            continue;
+        };
+        if a != b
+            && b != c
+            && a != c
+            && ![a, b, c].contains(&last)
+            && x == y
+            && y == z
+            && !z.iter().any(|t| [a, b, c, last].contains(t))
+        {
+            return z.get(..depth).unwrap_or(z);
+        }
+    }
+    &[]
+}
+
+#[test]
+fn list_separator_stays_inside_generated_records() {
+    let h = [99, 1, 8, 9, 2, 8, 9, 3, 8, 9];
+    assert_eq!(short_list(&h, 4, 1, 30), &[8, 9]);
+    assert_eq!(short_list(&h, 4, 1, 1), &[8]);
+    assert_eq!(short_list(&h, 4, 1, 0), &[]);
+    assert!(short_list(&h, 4, 2, 30).is_empty());
+    assert!(short_list(&h, 3, 1, 30).is_empty());
+    assert!(short_list(&h, 8, 1, 30).is_empty());
+    assert!(short_list(&[1, 8, 2, 9, 3, 8], 4, 0, 30).is_empty());
+    let mut out = [-1; 2];
+    assert_eq!(
+        sequence(&[99, 1, 8, 2, 8, 3, 8], 4, 1, &[-1; DECIMALS], &mut out),
+        1
+    );
+    assert_eq!(out, [8, -1]);
+}
+
 /// Try a tool call prefix or periodic counter, then a repeated field or a hybrid draft.
 /// All predictions still require verification.
 pub fn sequence(
@@ -894,6 +945,11 @@ pub fn sequence_with_recovery(
         quotation(h, last, prompt, out.len())
             .filter(|q| q.len() > draft.len() && q.starts_with(draft))
             .unwrap_or(draft)
+    } else {
+        draft
+    };
+    let draft = if draft.is_empty() {
+        short_list(h, last, prompt, out.len())
     } else {
         draft
     };
