@@ -449,18 +449,17 @@ fn profile_wide_panel() {
                                 blocks,
                                 C,
                             );
-                        } else if variant >= 3 {
+                        } else if variant == 3 && C < 16 {
                             for p in 0..rows / 16 {
-                                striped::<TAIL>(
+                                fused::<C>(
                                     w.cast::<Tile>().add(p * blocks),
                                     split.as_ptr(),
                                     y.add(16 * p),
                                     rows,
                                     blocks,
-                                    if variant == 3 { 16 } else { 32 },
                                 );
                             }
-                        } else if variant == 2 {
+                        } else if variant >= 2 {
                             for p in 0..rows / 16 {
                                 let weight = w.cast::<Tile>().add(p * blocks);
                                 tile::<8, DotInput, true>(
@@ -510,9 +509,9 @@ fn profile_wide_panel() {
             t.sort_unstable_by(f64::total_cmp);
             t[t.len() / 2]
         });
-        println!("wide rows={rows} blocks={blocks} cols={C} prepared_us={old:.3} panel_us={new:.3} split_us={split:.3} speedup={:.3} split={:.3} k16_gain={:.3} k32_gain={:.3}",old/new,old/split,split/k16,split/k32);
+        println!("wide rows={rows} blocks={blocks} cols={C} old={split:.2} fused={k16:.2} control={k32:.2} gain={:.3} full={new:.2} prepared={old:.2}",split/k16);
     }
-    for (rows, k) in [(96, 24), (96, 96), (96, 384), (8192, 96)] {
+    for (rows, k) in [(8192, 96), (32768, 96)] {
         compare::<9, 1>(rows, k);
         compare::<10, 2>(rows, k);
         compare::<11, 3>(rows, k);
@@ -626,4 +625,209 @@ fn profile_alignment() {
         compare::<1>(rows, blocks);
         compare::<8>(rows, blocks);
     }
+}
+
+#[cfg(test)]
+unsafe fn fused<const C: usize>(
+    w: *const Tile,
+    x: *const DotInput,
+    y: *mut f32,
+    stride: usize,
+    blocks: usize,
+) {
+    assert!(blocks > 0 && (9..=15).contains(&C));
+    core::arch::asm!(r#"
+        vxorps zmm0,zmm0,zmm0
+        vxorps zmm1,zmm1,zmm1
+        vxorps zmm2,zmm2,zmm2
+        vxorps zmm3,zmm3,zmm3
+        vxorps zmm4,zmm4,zmm4
+        vxorps zmm5,zmm5,zmm5
+        vxorps zmm6,zmm6,zmm6
+        vxorps zmm7,zmm7,zmm7
+        vxorps zmm8,zmm8,zmm8
+        .if {cols} > 9
+        vxorps zmm9,zmm9,zmm9
+        .endif
+        .if {cols} > 10
+        vxorps zmm10,zmm10,zmm10
+        .endif
+        .if {cols} > 11
+        vxorps zmm11,zmm11,zmm11
+        .endif
+        .if {cols} > 12
+        vxorps zmm12,zmm12,zmm12
+        .endif
+        .if {cols} > 13
+        vxorps zmm13,zmm13,zmm13
+        .endif
+        .if {cols} > 14
+        vxorps zmm14,zmm14,zmm14
+        .endif
+        2:
+        vpbroadcastd zmm16,dword ptr [{x}+0+36]
+        vpbroadcastd zmm17,dword ptr [{x}+40+36]
+        vpbroadcastd zmm18,dword ptr [{x}+80+36]
+        vpbroadcastd zmm19,dword ptr [{x}+120+36]
+        vpbroadcastd zmm20,dword ptr [{x}+160+36]
+        vpbroadcastd zmm21,dword ptr [{x}+200+36]
+        vpbroadcastd zmm22,dword ptr [{x}+240+36]
+        vpbroadcastd zmm23,dword ptr [{x}+280+36]
+        vpbroadcastd zmm24,dword ptr [{tail}+0+36]
+        .if {cols} > 9
+        vpbroadcastd zmm25,dword ptr [{tail}+40+36]
+        .endif
+        .if {cols} > 10
+        vpbroadcastd zmm26,dword ptr [{tail}+80+36]
+        .endif
+        .if {cols} > 11
+        vpbroadcastd zmm27,dword ptr [{tail}+120+36]
+        .endif
+        .if {cols} > 12
+        vpbroadcastd zmm28,dword ptr [{tail}+160+36]
+        .endif
+        .if {cols} > 13
+        vpbroadcastd zmm29,dword ptr [{tail}+200+36]
+        .endif
+        .if {cols} > 14
+        vpbroadcastd zmm30,dword ptr [{tail}+240+36]
+        .endif
+        .irp g,0,1,2,3,4,5,6,7
+        vmovdqu64 zmm15,zmmword ptr [{w}+64*\g]
+        vpdpbusd zmm16,zmm15,dword ptr [{x}+0+4*\g]{{1to16}}
+        vpdpbusd zmm17,zmm15,dword ptr [{x}+40+4*\g]{{1to16}}
+        vpdpbusd zmm18,zmm15,dword ptr [{x}+80+4*\g]{{1to16}}
+        vpdpbusd zmm19,zmm15,dword ptr [{x}+120+4*\g]{{1to16}}
+        vpdpbusd zmm20,zmm15,dword ptr [{x}+160+4*\g]{{1to16}}
+        vpdpbusd zmm21,zmm15,dword ptr [{x}+200+4*\g]{{1to16}}
+        vpdpbusd zmm22,zmm15,dword ptr [{x}+240+4*\g]{{1to16}}
+        vpdpbusd zmm23,zmm15,dword ptr [{x}+280+4*\g]{{1to16}}
+        vpdpbusd zmm24,zmm15,dword ptr [{tail}+0+4*\g]{{1to16}}
+        .if {cols} > 9
+        vpdpbusd zmm25,zmm15,dword ptr [{tail}+40+4*\g]{{1to16}}
+        .endif
+        .if {cols} > 10
+        vpdpbusd zmm26,zmm15,dword ptr [{tail}+80+4*\g]{{1to16}}
+        .endif
+        .if {cols} > 11
+        vpdpbusd zmm27,zmm15,dword ptr [{tail}+120+4*\g]{{1to16}}
+        .endif
+        .if {cols} > 12
+        vpdpbusd zmm28,zmm15,dword ptr [{tail}+160+4*\g]{{1to16}}
+        .endif
+        .if {cols} > 13
+        vpdpbusd zmm29,zmm15,dword ptr [{tail}+200+4*\g]{{1to16}}
+        .endif
+        .if {cols} > 14
+        vpdpbusd zmm30,zmm15,dword ptr [{tail}+240+4*\g]{{1to16}}
+        .endif
+        .endr
+        vcvtph2ps zmm15,ymmword ptr [{w}+512]
+        vcvtdq2ps zmm16,zmm16
+        vmulps zmm31,zmm15,dword ptr [{x}+0+32]{{1to16}}
+        vfmadd231ps zmm0,zmm31,zmm16
+        vcvtdq2ps zmm17,zmm17
+        vmulps zmm31,zmm15,dword ptr [{x}+40+32]{{1to16}}
+        vfmadd231ps zmm1,zmm31,zmm17
+        vcvtdq2ps zmm18,zmm18
+        vmulps zmm31,zmm15,dword ptr [{x}+80+32]{{1to16}}
+        vfmadd231ps zmm2,zmm31,zmm18
+        vcvtdq2ps zmm19,zmm19
+        vmulps zmm31,zmm15,dword ptr [{x}+120+32]{{1to16}}
+        vfmadd231ps zmm3,zmm31,zmm19
+        vcvtdq2ps zmm20,zmm20
+        vmulps zmm31,zmm15,dword ptr [{x}+160+32]{{1to16}}
+        vfmadd231ps zmm4,zmm31,zmm20
+        vcvtdq2ps zmm21,zmm21
+        vmulps zmm31,zmm15,dword ptr [{x}+200+32]{{1to16}}
+        vfmadd231ps zmm5,zmm31,zmm21
+        vcvtdq2ps zmm22,zmm22
+        vmulps zmm31,zmm15,dword ptr [{x}+240+32]{{1to16}}
+        vfmadd231ps zmm6,zmm31,zmm22
+        vcvtdq2ps zmm23,zmm23
+        vmulps zmm31,zmm15,dword ptr [{x}+280+32]{{1to16}}
+        vfmadd231ps zmm7,zmm31,zmm23
+        vcvtdq2ps zmm24,zmm24
+        vmulps zmm31,zmm15,dword ptr [{tail}+0+32]{{1to16}}
+        vfmadd231ps zmm8,zmm31,zmm24
+        .if {cols} > 9
+        vcvtdq2ps zmm25,zmm25
+        vmulps zmm31,zmm15,dword ptr [{tail}+40+32]{{1to16}}
+        vfmadd231ps zmm9,zmm31,zmm25
+        .endif
+        .if {cols} > 10
+        vcvtdq2ps zmm26,zmm26
+        vmulps zmm31,zmm15,dword ptr [{tail}+80+32]{{1to16}}
+        vfmadd231ps zmm10,zmm31,zmm26
+        .endif
+        .if {cols} > 11
+        vcvtdq2ps zmm27,zmm27
+        vmulps zmm31,zmm15,dword ptr [{tail}+120+32]{{1to16}}
+        vfmadd231ps zmm11,zmm31,zmm27
+        .endif
+        .if {cols} > 12
+        vcvtdq2ps zmm28,zmm28
+        vmulps zmm31,zmm15,dword ptr [{tail}+160+32]{{1to16}}
+        vfmadd231ps zmm12,zmm31,zmm28
+        .endif
+        .if {cols} > 13
+        vcvtdq2ps zmm29,zmm29
+        vmulps zmm31,zmm15,dword ptr [{tail}+200+32]{{1to16}}
+        vfmadd231ps zmm13,zmm31,zmm29
+        .endif
+        .if {cols} > 14
+        vcvtdq2ps zmm30,zmm30
+        vmulps zmm31,zmm15,dword ptr [{tail}+240+32]{{1to16}}
+        vfmadd231ps zmm14,zmm31,zmm30
+        .endif
+        add {w},544
+        add {x},320
+        add {tail},{inc}
+        dec {k}
+        jnz 2b
+        vmovups zmmword ptr [{y}],zmm0
+        add {y},{stride}
+        vmovups zmmword ptr [{y}],zmm1
+        add {y},{stride}
+        vmovups zmmword ptr [{y}],zmm2
+        add {y},{stride}
+        vmovups zmmword ptr [{y}],zmm3
+        add {y},{stride}
+        vmovups zmmword ptr [{y}],zmm4
+        add {y},{stride}
+        vmovups zmmword ptr [{y}],zmm5
+        add {y},{stride}
+        vmovups zmmword ptr [{y}],zmm6
+        add {y},{stride}
+        vmovups zmmword ptr [{y}],zmm7
+        add {y},{stride}
+        vmovups zmmword ptr [{y}],zmm8
+        add {y},{stride}
+        .if {cols} > 9
+        vmovups zmmword ptr [{y}],zmm9
+        add {y},{stride}
+        .endif
+        .if {cols} > 10
+        vmovups zmmword ptr [{y}],zmm10
+        add {y},{stride}
+        .endif
+        .if {cols} > 11
+        vmovups zmmword ptr [{y}],zmm11
+        add {y},{stride}
+        .endif
+        .if {cols} > 12
+        vmovups zmmword ptr [{y}],zmm12
+        add {y},{stride}
+        .endif
+        .if {cols} > 13
+        vmovups zmmword ptr [{y}],zmm13
+        add {y},{stride}
+        .endif
+        .if {cols} > 14
+        vmovups zmmword ptr [{y}],zmm14
+        add {y},{stride}
+        .endif
+"#, w=inout(reg) w=>_, x=inout(reg) x=>_, tail=inout(reg) x.add(8*blocks)=>_, y=inout(reg)y=>_, stride=in(reg)stride*4, k=inout(reg)blocks=>_, inc=const (C-8)*40, cols=const C,
+out("zmm0") _,out("zmm1") _,out("zmm2") _,out("zmm3") _,out("zmm4") _,out("zmm5") _,out("zmm6") _,out("zmm7") _,out("zmm8") _,out("zmm9") _,out("zmm10") _,out("zmm11") _,out("zmm12") _,out("zmm13") _,out("zmm14") _,out("zmm15") _,out("zmm16") _,out("zmm17") _,out("zmm18") _,out("zmm19") _,out("zmm20") _,out("zmm21") _,out("zmm22") _,out("zmm23") _,out("zmm24") _,out("zmm25") _,out("zmm26") _,out("zmm27") _,out("zmm28") _,out("zmm29") _,out("zmm30") _,out("zmm31") _
+,options(nostack))
 }

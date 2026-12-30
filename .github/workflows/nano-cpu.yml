@@ -22,13 +22,14 @@ permissions:
   contents: read
 jobs:
   profile:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Link the standalone Rust server object without the Rust runtime
+        if: ${{ !inputs.amd_dot }}
         run: |
           rustc --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu=native -C panic=abort --emit=obj src/lib.rs -o plan.o
           echo 'int main(void) { return 0; }' > link.c
@@ -44,7 +45,7 @@ jobs:
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
             if [[ "${{ inputs.amd_dot }}" == "true" ]]; then
               ./nano-tests q8::nano --test-threads=1
-              ./nano-tests --exact q8::nano8::dot16::profile_alignment --ignored --nocapture
+              ./nano-tests --exact q8::nano8::dot16::profile_wide_panel --ignored --nocapture
               exit 0
             fi
             ./nano-tests mxfp4:: --test-threads=1
