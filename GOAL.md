@@ -1,6 +1,6 @@
 # 開発目標
 
-現在の目標は [Mistral 5 Nano（NemoChonk Nano 95B A7B MXFP4）](profiles/nano.md) の CPU 推論で、標準 llama.cpp に対して **単独生成と 8 並列の合計スループットの両方で 4 倍** を達成すること。未達。サーバーは llama.cpp ベースで、Rust 製の Expert 演算と出力層は実験オプション。
+現在の目標は [Mistral 5 Nano（NemoChonk Nano 95B A7B MXFP4）](profiles/nano.md) の CPU 推論で AMD EPYC（c8a.8xlarge）を優先し、標準 llama.cpp に対して **単独生成と 8 並列の合計スループットの両方で 4 倍** を達成すること。未達。サーバーは llama.cpp ベースで、Rust 製の Expert 演算と出力層は実験オプション。
 
 同一 CPU、同一 GGUF、同一入力・生成条件で、標準版と交互に反復して比較する。単独は生成中の tok/s、8 並列は全応答の生成トークン数をリクエスト開始から最後の完了までの秒数で割る。1・2・4・8 並列で TTFT、本文・ツール開始時間、ピーク RSS、通常応答、ツールの要否・引数の正答率を記録する。精度を維持し、実モデル全体で判定する。各変更の前後でプロファイルを採り、MTP の候補採用率と検証コスト、重みの読み込み、演算別の時間を確認する。
 

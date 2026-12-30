@@ -128,23 +128,44 @@ fn refill_keeps_live_requests_and_drains_in_order() {
     assert_eq!(next, 6);
 }
 
-fn panel_passes(rows: &[u32], merged: bool) -> usize {
+fn record_widths(rows: &[u32], merged: bool, counts: &mut [usize; 257]) {
     if merged {
-        return (rows.iter().sum::<u32>() as usize).div_ceil(8);
+        counts[rows.iter().sum::<u32>() as usize] += 1;
+        return;
     }
     let mut groups = [0usize; 33];
     for &width in rows {
         groups[width as usize] += width as usize;
     }
-    groups.iter().map(|n| n.div_ceil(8)).sum()
+    for n in groups.into_iter().filter(|&n| n > 0) {
+        counts[n] += 1;
+    }
+}
+
+fn panel_passes(counts: &[usize; 257]) -> usize {
+    counts
+        .iter()
+        .enumerate()
+        .map(|(n, count)| count * n.div_ceil(8))
+        .sum()
 }
 
 #[test]
 fn large_dot16_panel_reads_follow_graph_splits() {
     let rows = [1, 1, 1, 1, 1, 1, 1, 9];
-    assert_eq!(panel_passes(&rows, true), 2);
-    assert_eq!(panel_passes(&rows, false), 3);
-    assert_eq!(panel_passes(&[8, 8], false), 2);
+    let mut counts = [0; 257];
+    record_widths(&rows, true, &mut counts);
+    assert_eq!(counts[16], 1);
+    assert_eq!(panel_passes(&counts), 2);
+    counts.fill(0);
+    record_widths(&rows, false, &mut counts);
+    assert_eq!((counts[7], counts[9]), (1, 1));
+    assert_eq!(panel_passes(&counts), 3);
+    record_widths(&[8, 8], false, &mut counts);
+    assert_eq!(counts[16], 1);
+    assert_eq!(panel_passes(&counts), 5);
+    record_widths(&[32; 8], true, &mut counts);
+    assert_eq!(counts[256], 1);
 }
 
 fn merged_width(lengths: &[u32], ratio: usize) -> usize {
@@ -212,7 +233,7 @@ fn replay_groups(
         }
 
         let (mut padding, mut saved) = (0usize, 0u32);
-        let mut passes = 0;
+        let mut counts = [0; 257];
         let mut finished = vec![0; slots.len()];
         let mut pos: Vec<_> = slots.iter().map(|s| s.1).collect();
         let (mut steps, mut graphs, mut positions, mut accepted, mut rejected) = (0, 0, 0, 0, 0);
@@ -279,7 +300,7 @@ fn replay_groups(
             if ragged {
                 let rows = &rows[..lengths.len()];
                 let width = merged_width(rows, if policy == "cap8" { 8 } else { 4 });
-                passes += panel_passes(rows, width != 0);
+                record_widths(rows, width != 0, &mut counts);
                 if width != 0 {
                     saved += widths.count_ones() - 1;
                     padding += width * rows.len() - rows.iter().sum::<u32>() as usize;
@@ -294,7 +315,15 @@ fn replay_groups(
         }
         print!("{policy} steps={steps} widths={graphs} positions={positions} accepted={accepted} rejected={rejected}");
         if ragged {
+            let passes = panel_passes(&counts);
+            assert_eq!(counts.iter().sum::<usize>(), (graphs - saved) as usize);
             print!(" passes={passes}");
+            if std::env::var_os("QROX_REPLAY_WIDTHS").is_some() {
+                print!(" columns=");
+                for (n, count) in counts.iter().enumerate().filter(|(_, count)| **count != 0) {
+                    print!("{n}:{count},");
+                }
+            }
         }
         println!(" finished={finished:?}");
     }
