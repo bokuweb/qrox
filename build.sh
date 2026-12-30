@@ -61,6 +61,7 @@ if [[ $old == d82eafcacea2ac1024d610dc7138916dcb8b4a0a ||
       $old == 5ab1e691961aa05699342676ebcdc74247e40e95 ||
       $old == bb381c232388bb7e6df595881a30cf186d1754a5 ||
       $old == 0bd431978765436fe303936dbd0cd98c4f4efcfe ||
+      $old == 3e1768c1f47224f0af84ba5f3408824cbd61ac0c ||
       $old == ff69fea806fa902b45fff07e58497ed7859f83f2 ||
       $old == 35c7a29c867cb8c06adcee9b69810baab442bd31 ||
       $old == 3cabb4d5eb6ff4c57aea611d99ed8233227f243e ||
@@ -97,6 +98,8 @@ cmake --build build/qrox -j "${JOBS:-8}" --target ggml
 if [[ ${1:-} == --nano-graph ]]; then
     lib="$PWD/build/qrox/bin"
     rustc --edition 2021 -O benches/nano_graph.rs -L native="$lib" -C link-arg=-Wl,-rpath,"$lib" -o build/nano-graph
+    rustc --edition 2021 -O benches/nano_gdp.rs -L native="$lib" -C link-arg=-Wl,-rpath,"$lib" -o build/nano-gdp
+    build/nano-gdp
     build/nano-graph "${QROX_THREADS:-4}"
     exit 0
 fi

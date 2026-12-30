@@ -1708,7 +1708,7 @@ index bd05bfb..a50885b 100644
          ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
          return (void *)fct;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index f188691..d46d3da 100644
+index f188691..a2e0fd8 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -10,6 +10,9 @@
@@ -1745,7 +1745,120 @@ index f188691..d46d3da 100644
                  const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
  
                  ggml_float sum = 0.0;
-@@ -11837,6 +11850,21 @@ void ggml_compute_forward_dsv4_hc_pre(
+@@ -11378,6 +11391,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
+     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
+ 
++    const bool nano = ggml_get_op_params_i32(dst, 3) == 0x47445033 &&
++            S_v == 128 && !kda && K == 1 && n_tokens % 3 == 0;
++
+     // q, k and v rows that are not F32 are converted to F32 rows in the work buffer
+     constexpr bool convert_qkv = !std::is_same_v<T, float>;
+ 
+@@ -11430,6 +11446,13 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
+         memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+ 
++        // Nano pads V with 64 zero rows. Preserve the full path for
++        // imported states with any nonzero high row.
++        static const float zeros[64*128] = {};
++        const int64_t rows = nano && !memcmp(s_in + 64*128, zeros, sizeof(zeros)) ? 64 : S_v;
++        const int64_t limit = nano && keep && n_seqs <= 8 ? ggml_get_op_params_i32(dst, 4 + iv3) : 0;
++        const int64_t active = limit > 0 && limit <= n_tokens && limit % 3 == 0 ? limit : n_tokens;
++
+         if (src_pk) {
+             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
+             GGML_ASSERT(n_r >= 0 && n_r <= n_pend);
+@@ -11448,20 +11471,20 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+                     for (int64_t i = 0; i < S_v; ++i) {
+                         delta[i] = expf(g_d[i]);
+                     }
+-                    for (int64_t j = 0; j < S_v; ++j) {
++                    for (int64_t j = 0; j < rows; ++j) {
+                         ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
+                     }
+                 } else {
+-                    ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
++                    if (!nano || t % 3 == 0) { ggml_vec_scale_f32(rows * S_v, s_out, expf(g_d[0])); }
+                 }
+ 
+-                for (int64_t j = 0; j < S_v; ++j) {
++                for (int64_t j = 0; j < rows; ++j) {
+                     float sum = 0.0f;
+                     ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
+                     delta[j] = (v_d[j] - sum) * beta_val;
+                 }
+ 
+-                for (int64_t j = 0; j < S_v; ++j) {
++                for (int64_t j = 0; j < rows; ++j) {
+                     ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
+                 }
+             }
+@@ -11475,7 +11498,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+         // attn output pointer for first token of this (head, seq)
+         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+ 
+-        for (int64_t t = 0; t < n_tokens; t++) {
++        for (int64_t t = 0; t < active; t++) {
+             const T * q_t = (const T *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
+             const T * k_t = (const T *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
+             const T * v_t = (const T *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
+@@ -11510,27 +11533,37 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+                     delta[i] = expf(g_d[i]);
+                 }
+                 // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
+-                for (int64_t j = 0; j < S_v; ++j) {
++                for (int64_t j = 0; j < rows; ++j) {
+                     ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
+                 }
+             } else {
+-                ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
++                if (!nano || t % 3 == 0) { ggml_vec_scale_f32(rows * S_v, s_out, expf(g_d[0])); }
+             }
+ 
+             // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
+-            for (int64_t j = 0; j < S_v; ++j) {
++            for (int64_t j = 0; j < rows; ++j) {
+                 float sum = 0.0f;
+                 ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
+                 delta[j] = (v_d[j] - sum) * beta_val;
+             }
+ 
+             // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
+-            for (int64_t j = 0; j < S_v; ++j) {
++            for (int64_t j = 0; j < rows; ++j) {
+                 ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
+             }
+ 
++            // Only the last update has a nonzero query.
++            if (nano && t % 3 != 2) {
++                memset(attn_data, 0, S_v*sizeof(float));
++                attn_data += S_v * H;
++                continue;
++            }
++            if (rows < S_v) {
++                memset(attn_data + rows, 0, (S_v - rows)*sizeof(float));
++            }
++
+             // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
+-            for (int64_t j = 0; j < S_v; ++j) {
++            for (int64_t j = 0; j < rows; ++j) {
+                 float sum = 0.0f;
+                 ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
+                 attn_data[j] = sum * scale;
+@@ -11547,6 +11580,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+                 }
+             }
+         }
++        // The consumer discards these suffix positions before projecting.
++        for (int64_t t = active; t < n_tokens; ++t) {
++            memset(attn_data, 0, S_v*sizeof(float));
++            attn_data += S_v * H;
++        }
+     }
+ }
+ 
+@@ -11837,6 +11875,21 @@ void ggml_compute_forward_dsv4_hc_pre(
      }
  }
  
@@ -1767,7 +1880,7 @@ index f188691..d46d3da 100644
  // ggml_compute_forward_dsv4_hc_post
  
  template <typename T>
-@@ -11891,6 +11919,28 @@ static void ggml_compute_forward_dsv4_hc_post_t(
+@@ -11891,6 +11944,28 @@ static void ggml_compute_forward_dsv4_hc_post_t(
      const int64_t ir0 = dr * ith;
      const int64_t ir1 = MIN(ir0 + dr, nr);
  
@@ -3026,7 +3139,7 @@ index 8a27c7a..d320d16 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index 9734d25..19f3c3a 100644
+index 9734d25..60eac0c 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
 @@ -1,4 +1,8 @@
@@ -3179,12 +3292,28 @@ index 9734d25..19f3c3a 100644
  
      // the delta-net kernel expects a square state
      value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
-@@ -419,8 +491,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -419,8 +491,27 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
              ggml_reshape_4d(ctx0, value, d, h, t*r, s),
              ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
              ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
 -    out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
 -    out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
++    // Only Nano reads the first 64 rows of every third output. The other
++    // half of V and the two intermediate queries are structural zeros.
++    static const bool nano_gdp = [] {
++        const char * mode = std::getenv("QROX_NANO_GDP");
++        return mode && std::strcmp(mode, "1") == 0;
++    }();
++    auto * gdn = out->view_src;
++    if (nano_gdp && d == 128 && v == 64 && r == 3 && gdn && gdn->op == GGML_OP_GATED_DELTA_NET) {
++        gdn->op_params[3] = 0x47445033; // GDP3
++        if (ubatch.nano_rows()) {
++            GGML_ASSERT(s <= 8);
++            for (int i = 0; i < s; ++i) {
++                gdn->op_params[4+i] = r*(ubatch.seq_begin(i+1) - ubatch.seq_begin(i));
++            }
++        }
++    }
 +    out = ggml_view_3d(ctx0, out, v, h, t*s, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
 +    out = ggml_cont_2d(ctx0, out, v*h, t*s);
 +    if (nano_compact) {

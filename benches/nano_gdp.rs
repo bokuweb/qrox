@@ -1,0 +1,169 @@
+//! CPU-only Nano GDP differential benchmark against the pinned ggml ABI.
+use std::{ffi::c_void, ptr::null_mut, slice, time::Instant};
+type P = *mut c_void;
+#[repr(C)]
+struct Init {
+    size: usize,
+    buffer: P,
+    no_alloc: bool,
+}
+#[repr(C)]
+struct TensorPrefix {
+    ty: i32,
+    buffer: P,
+    ne: [i64; 4],
+    nb: [usize; 4],
+    op: i32,
+    params: [i32; 16],
+}
+#[link(name = "ggml-base")]
+extern "C" {
+    fn ggml_init(p: Init) -> P;
+    fn ggml_free(ctx: P);
+    fn ggml_new_tensor_4d(ctx: P, ty: i32, x: i64, y: i64, z: i64, w: i64) -> P;
+    fn ggml_get_data(t: P) -> P;
+    fn ggml_gated_delta_net_ext(
+        ctx: P,
+        q: P,
+        k: P,
+        v: P,
+        g: P,
+        b: P,
+        s: P,
+        pk: P,
+        pv: P,
+        pgb: P,
+        n: P,
+        keep: bool,
+    ) -> P;
+    fn ggml_new_graph(ctx: P) -> P;
+    fn ggml_build_forward_expand(graph: P, t: P);
+}
+#[link(name = "ggml-cpu")]
+extern "C" {
+    fn ggml_cpu_init();
+    fn ggml_graph_compute_with_ctx(ctx: P, graph: P, n: i32) -> i32;
+}
+const D: usize = 128;
+const H: usize = 8;
+unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
+    let slots = lengths.len();
+    let t = 3 * lengths.iter().max().unwrap();
+    let n = H * t * slots;
+    let ctx = ggml_init(Init {
+        size: 64 << 20,
+        buffer: null_mut(),
+        no_alloc: false,
+    });
+    assert!(!ctx.is_null());
+    let tensor = |d: usize, z: usize, fill: fn(usize, f32) -> f32| {
+        let p = ggml_new_tensor_4d(ctx, 0, d as _, H as _, z as _, slots as _);
+        for (i, x) in slice::from_raw_parts_mut(ggml_get_data(p).cast::<f32>(), d * H * z * slots)
+            .iter_mut()
+            .enumerate()
+        {
+            *x = fill(i, ((i * 73 + 17) % 251) as f32 / 1024. - 0.12);
+        }
+        p
+    };
+    let q = tensor(D, t, |i, x| if i / (D * H) % 3 == 2 { x } else { 0. });
+    let k = tensor(D, t, |_, x| x);
+    let v = tensor(D, t, |i, x| if i % D < 64 { x } else { 0. });
+    let g = tensor(1, t, |i, _| if i / H % 3 == 0 { -0.12 } else { 0. });
+    let b = tensor(1, t, |_, _| 0.3);
+    let s = tensor(D * D, 1, |i, x| if i % (D * D) < D * 64 { x } else { 0. });
+    // Reshape state as [D,D,H,slots] using a separate contiguous tensor.
+    let state = ggml_new_tensor_4d(ctx, 0, 128, 128, H as _, slots as _);
+    let size = D * D * H * slots;
+    std::ptr::copy_nonoverlapping(
+        ggml_get_data(s).cast::<f32>(),
+        ggml_get_data(state).cast(),
+        size,
+    );
+    if imported {
+        *ggml_get_data(state).cast::<f32>().add(D * 64) = 0.125;
+    }
+    let (pk, pv, gb, rep) = if replay {
+        let rep = ggml_new_tensor_4d(ctx, 26, slots as _, 1, 1, 1);
+        for i in 0..slots {
+            *ggml_get_data(rep).cast::<i32>().add(i) = 3 * (i % 3) as i32;
+        }
+        (
+            tensor(D, 6, |_, x| x),
+            tensor(D, 6, |i, x| if i % D < 64 { x } else { 0. }),
+            tensor(1, 12, |i, _| {
+                if i / H % 12 >= 6 {
+                    0.25
+                } else if i / H % 3 == 0 {
+                    -0.13
+                } else {
+                    0.
+                }
+            }),
+            rep,
+        )
+    } else {
+        (null_mut(), null_mut(), null_mut(), null_mut())
+    };
+    let out = ggml_gated_delta_net_ext(ctx, q, k, v, g, b, state, pk, pv, gb, rep, replay && t > 3);
+    let graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    let mut times = [vec![], vec![]];
+    let mut reference = Vec::new();
+    for round in 0..13 {
+        for mode in [round % 2, 1 - round % 2] {
+            let params = &mut (*out.cast::<TensorPrefix>()).params;
+            assert_eq!(params[0], 1);
+            params[3] = if mode == 1 { 0x47445033 } else { 0 };
+            for (i, &len) in lengths.iter().enumerate() {
+                params[4 + i] = if mode == 1 && replay {
+                    (3 * len) as i32
+                } else {
+                    0
+                };
+            }
+            // Poison both output and state before each execution.
+            std::ptr::write_bytes(ggml_get_data(out).cast::<u32>(), 0xff, D * n + size);
+            let start = Instant::now();
+            assert_eq!(ggml_graph_compute_with_ctx(ctx, graph, 1), 0);
+            if round > 0 {
+                times[mode].push(start.elapsed().as_nanos());
+            }
+            let result = slice::from_raw_parts(ggml_get_data(out).cast::<u32>(), D * n + size);
+            if mode == 0 {
+                reference = result.to_vec();
+                continue;
+            }
+            assert!(result[D * n..] == reference[D * n..], "state mismatch");
+            for (i, &len) in lengths.iter().enumerate() {
+                let begin = i * t * H * D;
+                let end = begin + 3 * len * H * D;
+                assert!(
+                    result[begin..end] == reference[begin..end],
+                    "real output mismatch at slot {i}"
+                );
+                assert!(result[end..begin + t * H * D].iter().all(|&x| x == 0));
+            }
+        }
+    }
+    let [a, b] = times.map(|mut x| {
+        x.sort();
+        x[x.len() / 2] as f64 / 1000.
+    });
+    println!(
+        "{lengths:?} replay={replay} imported={imported} base={a:.1}us gdp={b:.1}us {:.2}x",
+        a / b
+    );
+    ggml_free(ctx);
+}
+fn main() {
+    unsafe {
+        ggml_cpu_init();
+        run(&[1], false, false);
+        run(&[1; 8], false, false);
+        run(&[1; 8], true, false);
+        run(&[8; 8], false, false);
+        run(&[15, 15, 1, 1, 1, 1, 1, 1], true, false);
+        run(&[1, 2, 4, 3], true, true);
+    }
+}
