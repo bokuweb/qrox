@@ -237,6 +237,18 @@ unsafe fn dot_many_scales<
                 }
             }
             let mut lo = [zero; N];
+            // Prepared rows store -12 * sum(x). Seed one independent VNNI
+            // chain so its last dot does not depend on a final correction.
+            if MODE == 7 && READY {
+                for c in 0..N {
+                    let m = x[c]
+                        .add(w.len() / 272)
+                        .cast::<Meta>()
+                        .add(k)
+                        .read_unaligned();
+                    lo[c] = _mm512_set1_epi32(m.corr);
+                }
+            }
             let mut hi = [zero; N];
             let mut lo2 = [zero; N];
             let mut hi2 = [zero; N];
@@ -324,7 +336,13 @@ unsafe fn dot_many_scales<
                 } else {
                     _mm512_set1_epi32(corr)
                 };
-                let dots = _mm512_sub_epi32(total, corr);
+                let dots = if READY && MODE == 7 {
+                    total
+                } else if READY {
+                    _mm512_add_epi32(total, corr)
+                } else {
+                    _mm512_sub_epi32(total, corr)
+                };
                 let scale = _mm512_mul_ps(_mm512_castsi512_ps(bits), _mm512_set1_ps(scale));
                 sum[col] = _mm512_add_ps(sum[col], _mm512_mul_ps(scale, _mm512_cvtepi32_ps(dots)));
             }
@@ -570,7 +588,7 @@ pub unsafe extern "C" fn qrox_nano_prepare(x: *mut super::Block, k: usize) -> bo
         let a = &*x.add(i);
         let corr = correction(a);
         tail.add(i).write_unaligned(Meta {
-            corr,
+            corr: -corr,
             scale: a.factor(),
         });
     }
@@ -632,7 +650,9 @@ pub(super) unsafe fn dispatch<const READY: bool, const ALT: bool>(
             for i in 0..n / 16 {
                 let tile = core::slice::from_raw_parts(w.add(i * bytes), bytes);
                 let out = y.map(|p| p.add(16 * i));
-                if N == 2 && (!READY || ALT) {
+                if N == 1 && READY && ALT {
+                    dot_many_scales::<N, READY, false, 8192, 7, false>(tile, x, out, limit);
+                } else if N == 2 && (!READY || ALT) {
                     dot_many::<N, READY, false, 8192>(tile, x, out, limit);
                 } else {
                     dot_many_scales::<N, READY, false, 0, 0, ALT>(tile, x, out, 0);
@@ -734,7 +754,7 @@ fn batch_columns() {
                 got.map(|a| a.map(f32::to_bits)),
                 want.map(|a| a.map(f32::to_bits))
             );
-            if (2..=8).contains(&cols) {
+            if (1..=8).contains(&cols) {
                 let mut merged = [[999.; 50]; 8];
                 let ys = merged.each_mut().map(|v| v[1..].as_mut_ptr());
                 assert!(unsafe {
