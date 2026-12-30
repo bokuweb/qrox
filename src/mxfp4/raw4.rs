@@ -71,7 +71,6 @@ unsafe fn group<const MODE: u8>(x: &[Block], scales: &[f32], k: usize) -> Group 
 }
 
 #[inline(always)]
-#[cfg(test)]
 fn prepare<const K: usize, const G: usize>(x: &[Block; K]) -> [Group; G] {
     use super::Activation;
     const {
@@ -82,7 +81,6 @@ fn prepare<const K: usize, const G: usize>(x: &[Block; K]) -> [Group; G] {
 }
 
 #[inline(always)]
-#[cfg(test)]
 fn prepared_panel<const K: usize, const G: usize>(
     weights: &[u8],
     groups: &[Group; G],
@@ -102,6 +100,30 @@ fn prepared_panel<const K: usize, const G: usize>(
         y.copy_from_slice(&v[0]);
     }
 }
+
+/// Caller owns n contiguous output rows, with the same valid weight and input
+/// buffers as qrox_rust_mxfp4, extended to a whole worker range.
+#[inline(never)]
+pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
+    if !super::use_raw4()
+        || n == 0
+        || n % 16 != 0
+        || !matches!((k, n), (24, 1..=4096) | (128, 1..=768))
+    {
+        return false;
+    }
+    unsafe {
+        let weights = core::slice::from_raw_parts(w, n * k * 17);
+        let out = core::slice::from_raw_parts_mut(y, n);
+        if k == 24 {
+            prepared_panel::<24, 6>(weights, &prepare::<24, 6>(&*x.cast()), out);
+        } else {
+            prepared_panel::<128, 32>(weights, &prepare::<128, 32>(&*x.cast()), out);
+        }
+    }
+    true
+}
+
 #[inline(always)]
 unsafe fn project_many<const K: usize, const N: usize, const MODE: u8>(
     tile: &[u8],
@@ -426,17 +448,38 @@ fn profile_queue() {
                 assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
             }
         }
+        if super::use_raw4() {
+            let mut rows = vec![f32::NAN; tiles * 16 + 2];
+            assert!(unsafe {
+                job(
+                    w.as_ptr(),
+                    x[0].as_ptr(),
+                    rows[1..].as_mut_ptr(),
+                    tiles * 16,
+                    K,
+                )
+            });
+            assert!(rows[0].is_nan() && rows[tiles * 16 + 1].is_nan());
+            for t in 0..tiles {
+                let mut expected = [0.; 48];
+                project_tile::<K, G>(0, &w[t * K * 272..(t + 1) * K * 272], &x, &mut expected, 1);
+                for r in 0..16 {
+                    assert_eq!(rows[1 + t * 16 + r].to_bits(), expected[r].to_bits());
+                }
+            }
+        }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        let mut times = [[0.; 15]; 8];
+        let mut times = [[0.; 15]; 9];
         thread::scope(|scope| {
             for tid in 0..threads {
                 let (sync, next, w, x) = (&sync, &next, &w, &x);
                 scope.spawn(move || {
                     let mut y = [0.; 48];
+                    let mut rows = [0.; 4096];
                     for r in 0..18 {
-                        for j in 0..8 {
-                            let mode = (r + j) % 8;
+                        for j in 0..9 {
+                            let mode = (r + j) % 9;
                             sync.wait();
                             let mut job = tid as u32;
                             let mut start = 0;
@@ -444,6 +487,24 @@ fn profile_queue() {
                                 while job < start + parts {
                                     let part = (job - start) as usize;
                                     let offset = (r % copies * experts + a) * tiles;
+                                    if mode == 8 && counts[a] == 1 {
+                                        let t = part * tiles / parts as usize;
+                                        let n = ((part + 1) * tiles / parts as usize - t) * 16;
+                                        let pos = (offset + t) * K * 272;
+                                        if unsafe {
+                                            self::job(
+                                                w[pos..].as_ptr(),
+                                                x[0].as_ptr(),
+                                                rows.as_mut_ptr(),
+                                                n,
+                                                K,
+                                            )
+                                        } {
+                                            black_box(&rows[..n]);
+                                            job = next.fetch_add(1, Relaxed);
+                                            continue;
+                                        }
+                                    }
                                     let groups = (mode == 7 && counts[a] == 1)
                                         .then(|| prepare::<K, G>(&x[0]));
                                     for t in part * tiles / parts as usize
@@ -480,22 +541,22 @@ fn profile_queue() {
                 });
             }
             for r in 0..18 {
-                for j in 0..8 {
+                for j in 0..9 {
                     next.store(threads as u32, Relaxed);
                     let start = Instant::now();
                     sync.wait();
                     sync.wait();
                     if r >= 3 {
-                        times[(r + j) % 8][r - 3] = start.elapsed().as_secs_f64() * 1e3;
+                        times[(r + j) % 9][r - 3] = start.elapsed().as_secs_f64() * 1e3;
                     }
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job] = times.map(|mut t| {
+        let [old, direct, ffi, neg, rows, perm, prep, job, whole] = times.map(|mut t| {
             t.sort_by(f64::total_cmp);
             t[7]
         });
-        println!("direct_queue K={K} experts={experts} workers={threads} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
+        println!("direct_queue K={K} experts={experts} workers={threads} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
     }
     for mixed in [false, true] {
         bench::<24, 6>(mixed);

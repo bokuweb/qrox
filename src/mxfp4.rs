@@ -614,6 +614,29 @@ fn split_nibbles_signed_extremes() {
 }
 
 /// # Safety
+/// Same buffer requirements as qrox_rust_mxfp4, for n contiguous rows of
+/// one routed expert. A false return leaves all output untouched.
+#[no_mangle]
+#[allow(unused_variables, unreachable_code)]
+pub unsafe extern "C" fn qrox_nano_job(
+    w: *const u8,
+    x: *const Block,
+    y: *mut f32,
+    n: usize,
+    blocks: usize,
+) -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi"
+    ))]
+    return unsafe { raw4::job(w, x, y, n, blocks) };
+    false
+}
+
+/// # Safety
 /// The caller supplies a contiguous tile of n rows (17 bytes per block),
 /// blocks Q8_0 inputs and n exclusive, aligned f32 outputs.
 #[no_mangle]
