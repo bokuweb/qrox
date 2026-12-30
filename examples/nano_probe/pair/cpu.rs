@@ -3,6 +3,9 @@ use super::{json, peak_rss_bytes, post_json, Command, Instant, Result, Server, T
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 
+const RANGE_UP: &str = "Rust Nano Q8 range active k=768 lanes=1 ";
+const RANGE_DOWN: &str = "Rust Nano Q8 range active k=4096 lanes=10 ";
+
 fn log_paths(reader: impl BufRead) -> std::io::Result<Value> {
     let mut active = std::collections::BTreeSet::new();
     for line in reader.split(b'\n') {
@@ -10,6 +13,8 @@ fn log_paths(reader: impl BufRead) -> std::io::Result<Value> {
         let line = String::from_utf8_lossy(&line);
         eprintln!("{line}");
         for marker in [
+            RANGE_UP,
+            RANGE_DOWN,
             "Rust MXFP4 expert tiles active",
             "Rust Nano dot16 active",
             "Rust Nano Q8 ",
@@ -91,6 +96,27 @@ fn accuracy(port: u16) -> Result<usize> {
         .count())
 }
 
+fn variants(round: usize, ranges: bool) -> Vec<&'static str> {
+    let mut order = vec!["base", "qrox"];
+    if ranges {
+        order.push("qrox-range");
+        order.rotate_left(round % 3);
+    }
+    let cycle = if ranges { round / 3 } else { round };
+    if cycle % 2 == 1 {
+        order.reverse();
+    }
+    order
+}
+
+fn range_observed(markers: &Value) -> bool {
+    [RANGE_UP, RANGE_DOWN].iter().all(|name| {
+        markers
+            .as_array()
+            .is_some_and(|paths| paths.iter().any(|v| v.as_str() == Some(name.trim())))
+    })
+}
+
 pub(crate) fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(2).collect();
     if args.len() != 5 || !matches!(args[0].as_str(), "nano" | "qwen") {
@@ -106,14 +132,13 @@ pub(crate) fn run() -> Result<()> {
     {
         return Err("invalid price, threads or rounds".into());
     }
+    let ranges = args[0] == "nano" && std::env::var("QROX_PROBE_QUANT_RANGE").as_deref() == Ok("1");
     for round in 0..rounds {
-        let mut variants = ["base", "qrox"];
-        if round % 2 == 1 {
-            variants.reverse();
-        }
-        for variant in variants {
+        for variant in variants(round, ranges) {
             let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
-            let mut cmd = Command::new(format!("build/{variant}/bin/llama-server"));
+            let range = variant == "qrox-range";
+            let build = if range { "qrox" } else { variant };
+            let mut cmd = Command::new(format!("build/{build}/bin/llama-server"));
             for (key, _) in std::env::vars_os() {
                 if key.to_string_lossy().starts_with("QROX_")
                     || key.to_string_lossy().starts_with("LLAMA_ARG_")
@@ -147,7 +172,7 @@ pub(crate) fn run() -> Result<()> {
                 "mmap",
             ])
             .stdout(std::process::Stdio::from(std::io::stderr()));
-            if variant == "qrox" {
+            if build == "qrox" {
                 if args[0] == "nano" {
                     for key in [
                         "MMAP",
@@ -168,6 +193,9 @@ pub(crate) fn run() -> Result<()> {
                         cmd.env(format!("QROX_NANO_{key}"), "1");
                     }
                     cmd.env("QROX_NANO_PREPARE", "0");
+                    if range {
+                        cmd.env("QROX_NANO_QUANT_RANGE", "1");
+                    }
                 } else {
                     cmd.env("QROX_RUST_EXPERT", "56");
                 }
@@ -188,6 +216,9 @@ pub(crate) fn run() -> Result<()> {
             }
             let rss = peak_rss_bytes(&server.finish()?);
             let markers = paths.join().map_err(|_| "server log reader failed")??;
+            if range && !range_observed(&markers) {
+                return Err("missing Nano Q8 range confirmation for up or down".into());
+            }
             println!(
                 "{}",
                 json!({"observed_markers":markers,"model":args[0],"arch":std::env::consts::ARCH,"variant":variant,"threads":threads,"round":round,"hourly_usd":price,"rss_bytes":rss,"correct":correct,"questions":8,"runs":results})
@@ -211,4 +242,21 @@ fn paths_require_runtime_confirmation() {
         log_paths(&b"QROX_RUST_EXPERT active q6_K\nqrox: Rust Nano dot16 active\n"[..]).unwrap(),
         json!(["QROX_RUST_EXPERT active q6_K", "Rust Nano dot16 active"])
     );
+}
+
+#[test]
+fn range_trials_cover_all_orders_and_require_both_projections() {
+    assert_eq!(variants(1, false), ["qrox", "base"]);
+    let orders: std::collections::BTreeSet<_> = (0..6).map(|i| variants(i, true)).collect();
+    assert_eq!(orders.len(), 6);
+    for pos in 0..3 {
+        let seen: std::collections::BTreeSet<_> = (0..3).map(|i| variants(i, true)[pos]).collect();
+        assert_eq!(seen.len(), 3);
+    }
+    let up = "qrox: Rust Nano Q8 range active k=768 lanes=1 cols=8";
+    let down = "qrox: Rust Nano Q8 range active k=4096 lanes=10 cols=8";
+    assert!(!range_observed(&log_paths(up.as_bytes()).unwrap()));
+    assert!(range_observed(
+        &log_paths(format!("{up}\n{down}").as_bytes()).unwrap()
+    ));
 }

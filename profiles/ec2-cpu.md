@@ -33,6 +33,17 @@ bin="${CARGO_TARGET_DIR:-target}/release/examples"
 - correct は別リクエストの簡易抽出 8 問の完全一致数。生の completion で、チャットやツールの精度は別途同じ評価セットで確認する。
 - observed_markers は全フェーズで検出した実行ログ。空なら専用経路の利用は未確認。Qwen の通常配置用 Q5_K/Q6_K は再配置時に迂回され得る。Nano の DOT16 は AVX-512 専用。ARM は NEON dotprod に対応するが SVE2 の専用実装と同等の性能は仮定しない。結果ファイルとログはローカルに保管する。
 
+## AMD の Nano 入力量子化の比較
+
+```sh
+QROX_PROBE_QUANT_RANGE=1 "$bin/nano_probe" --cpu-pair nano "$NANO" "$USD" 32 3 >nano-range.jsonl 2>nano-range.log
+```
+
+標準版、qrox、同じ qrox に `QROX_NANO_QUANT_RANGE=1` を設定した
+`qrox-range` の 3 条件で、各条件が各順番に 1 回ずつ来るように 3 周する。
+6 周指定では後半に逆順も含める。qrox-range は up と down 両方の発動ログが
+なければエラーにする。Qwen の測定と未指定時の順番は変わらない。
+
 ## ARM MXFP4 の部分計測
 
 ```sh
