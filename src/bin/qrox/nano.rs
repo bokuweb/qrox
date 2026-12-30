@@ -6,7 +6,12 @@ use std::{
     process::Command,
 };
 
-fn configure_parallel(cmd: &mut Command, args: &[String]) -> io::Result<()> {
+fn configure_parallel(
+    cmd: &mut Command,
+    args: &[String],
+    slots: usize,
+    dot: Option<&std::ffi::OsStr>,
+) -> io::Result<()> {
     for arg in args {
         match arg.split('=').next().unwrap() {
             "--no-repack" | "--load-mode" | "-m" | "--model" | "-np" | "--parallel" => {
@@ -17,6 +22,11 @@ fn configure_parallel(cmd: &mut Command, args: &[String]) -> io::Result<()> {
             }
             _ => {}
         }
+    }
+    // DOT16 reuses a Q8 panel across eight columns. Keep the previous
+    // layout for shorter runs or an explicit comparison with DOT16=0.
+    if slots == 8 && dot.is_none() {
+        cmd.env("QROX_NANO_DOT16", "1");
     }
     for key in [
         "MMAP",
@@ -249,15 +259,40 @@ pub fn serve(file: &str, slots: Option<String>, extra: Option<Vec<String>>) -> i
         }
     }
     if let Some(args) = extra {
-        configure_parallel(&mut cmd, &args)?;
+        configure_parallel(
+            &mut cmd,
+            &args,
+            n,
+            std::env::var_os("QROX_NANO_DOT16").as_deref(),
+        )?;
     }
     Err(cmd.exec())
 }
 
 #[test]
+fn parallel_dot16_default_respects_explicit_layout() {
+    use std::ffi::OsStr;
+    for slots in [1, 2, 4, 8] {
+        for setting in [None, Some("0"), Some("1")] {
+            let mut cmd = Command::new("llama-server");
+            configure_parallel(&mut cmd, &[], slots, setting.map(OsStr::new)).unwrap();
+            let override_value = cmd.get_envs().find(|(k, _)| *k == "QROX_NANO_DOT16");
+            if slots == 8 && setting.is_none() {
+                assert_eq!(override_value.unwrap().1, Some(OsStr::new("1")));
+            } else {
+                assert!(
+                    override_value.is_none(),
+                    "inherit explicit or shorter-run setting"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn parallel_server_options() {
     let mut cmd = Command::new("llama-server");
-    configure_parallel(&mut cmd, &["-fa".into(), "on".into()]).unwrap();
+    configure_parallel(&mut cmd, &["-fa".into(), "on".into()], 8, None).unwrap();
     let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
     for key in ["QUEUE", "RANGES", "HEAD16", "BODY16", "RETURN16", "LANES16"] {
         assert_eq!(
@@ -269,7 +304,7 @@ fn parallel_server_options() {
     assert_eq!(env[std::ffi::OsStr::new("QROX_NANO_QUEUE_TRACE")], None);
     assert!(cmd.get_args().eq(["-fa", "on"]));
     for arg in ["--no-repack", "--model=other", "-np"] {
-        assert!(configure_parallel(&mut cmd, &[arg.into()]).is_err());
+        assert!(configure_parallel(&mut cmd, &[arg.into()], 8, None).is_err());
     }
 }
 

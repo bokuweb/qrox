@@ -113,7 +113,11 @@ pub(super) fn run(
     let head16 = parallel || flag("QROX_PROBE_HEAD16")?;
     let return16 = parallel || flag("QROX_PROBE_RETURN16")?;
     let body16 = parallel || flag("QROX_PROBE_BODY16")?;
-    let dot16 = flag("QROX_PROBE_DOT16")?;
+    let explicit_lanes = flag("QROX_PROBE_LANES16")?;
+    let dot16 = match std::env::var_os("QROX_PROBE_DOT16") {
+        None => parallel && slots == 8 && !explicit_lanes,
+        Some(_) => flag("QROX_PROBE_DOT16")?,
+    };
     let ready = match std::env::var_os("QROX_PROBE_DOT_READY") {
         None => dot16,
         Some(_) => flag("QROX_PROBE_DOT_READY")?,
@@ -121,10 +125,10 @@ pub(super) fn run(
     if ready && !dot16 {
         return Err("DOT_READY requires DOT16".into());
     }
-    if dot16 && (fixture || !parallel || flag("QROX_PROBE_LANES16")?) {
+    if dot16 && (fixture || !parallel || explicit_lanes) {
         return Err("DOT16 requires a real parallel probe without explicit LANES16".into());
     }
-    let lanes16 = !dot16 && (parallel || flag("QROX_PROBE_LANES16")?);
+    let lanes16 = !dot16 && (parallel || explicit_lanes);
     if lanes16 && !(head16 || body16 || return16) {
         return Err("LANES16 requires HEAD16, BODY16 or RETURN16".into());
     }
@@ -213,7 +217,8 @@ pub(super) fn run(
         }
         let check_lanes = lanes16 && variant == "qrox";
         if check_lanes {
-            cmd.env("QROX_NANO_LANES16", "1");
+            cmd.env("QROX_NANO_LANES16", "1")
+                .env("QROX_NANO_DOT16", "0");
         }
         if head16 || body16 || return16 {
             if check_return {

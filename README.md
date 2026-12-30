@@ -2,6 +2,8 @@
 
 現在の目標は [Mistral 5 Nano（NemoChonk Nano 95B A7B MXFP4）](profiles/nano.md) の CPU 推論で、標準 llama.cpp に対して **単独生成と 8 並列の合計スループットの両方で 4 倍** を達成すること。未達。サーバーは llama.cpp ベースで、Rust 製の Expert 演算と出力層は実験オプション。
 
+Nano 95B の AVX-512 対応 CPU での 8 並列には [`qrox "$MODEL" --nano-parallel 8`](profiles/nano.md#dot16実験用--nano-parallel-8-で既定オン) を使う。Rust の DOT16 と Expert キューを併用する。llama-server を直接 `--no-repack` で起動すると DOT16 は動かない。従来の 8 枠設定は `QROX_NANO_DOT16=0` で比較できる。
+
 ## Qwen4 の高速化目標
 
 [開発目標](GOAL.md) は Rust で推論本体を自作すること。Rust 単体でトークン ID から単独・6系列の連続生成ができる。サーバーでは llama.cpp に一部の Rust 演算を組み込んで検証している。
