@@ -212,11 +212,21 @@ pub(super) unsafe fn shared_job(
 /// buffers as qrox_rust_mxfp4, extended to a whole worker range.
 #[inline(always)]
 pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
-    // Both EPYC families benefit from one panel of lookahead even for
-    // the shorter 1,632-byte down panel. Stay within the worker range.
-    unsafe { job_prefetch::<2>(w, x, y, n, k) }
+    // On family 19h follow each long gate/up row by 24 blocks (408 B).
+    // Keep the next-panel policy for down and for family 1Ah. job_mode
+    // rejects unsupported CPUs before dereferencing any argument.
+    unsafe {
+        if super::raw4_cpu(false) {
+            job_mode::<7, 2>(w, x, y, n, k)
+        } else if k == 128 {
+            job_mode::<6, 4>(w, x, y, n, k)
+        } else {
+            job_mode::<6, 2>(w, x, y, n, k)
+        }
+    }
 }
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn job_prefetch<const PF: u8>(
     w: *const u8,
