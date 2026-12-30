@@ -3298,7 +3298,7 @@ index 8a27c7a..d320d16 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index 9734d25..03d0da8 100644
+index 9734d25..d1d8d6d 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
 @@ -1,4 +1,8 @@
@@ -3451,7 +3451,7 @@ index 9734d25..03d0da8 100644
  
      // the delta-net kernel expects a square state
      value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
-@@ -419,8 +491,27 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -419,8 +491,28 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
              ggml_reshape_4d(ctx0, value, d, h, t*r, s),
              ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
              ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
@@ -3459,13 +3459,14 @@ index 9734d25..03d0da8 100644
 -    out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
 +    // Only Nano reads the first 64 rows of every third output. The other
 +    // half of V and the two intermediate queries are structural zeros.
-+    static const bool nano_gdp = [] {
++    static const int32_t nano_gdp = [] {
 +        const char * mode = std::getenv("QROX_NANO_GDP");
-+        return mode && std::strcmp(mode, "1") == 0;
++        if (mode && std::strcmp(mode, "decode") == 0) { return 0x47445033; }
++        return mode && std::strcmp(mode, "1") == 0 ? 0x47445034 : 0;
 +    }();
 +    auto * gdn = out->view_src;
 +    if (nano_gdp && d == 128 && v == 64 && r == 3 && gdn && gdn->op == GGML_OP_GATED_DELTA_NET) {
-+        gdn->op_params[3] = 0x47445034; // GDP4
++        gdn->op_params[3] = nano_gdp;
 +        if (ubatch.nano_rows()) {
 +            GGML_ASSERT(s <= 8);
 +            for (int i = 0; i < s; ++i) {
