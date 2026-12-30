@@ -110,7 +110,6 @@ unsafe fn project_many<const K: usize, const N: usize>(
 }
 
 // Caller supplies n whole rows in groups of four and N output columns of stride 16.
-#[cfg(test)]
 #[inline(always)]
 pub(super) unsafe fn batch<const N: usize, const K: usize>(
     w: *const u8,
@@ -168,4 +167,46 @@ fn raw4_matches_scalar() {
     }
     check::<24>();
     check::<128>();
+}
+
+#[test]
+fn shared_matches_generic_with_partial_tiles() {
+    fn check<const N: usize, const K: usize>() {
+        extern crate std;
+        use std::vec;
+        let xs: [[Block; K]; N] = core::array::from_fn(|c| {
+            core::array::from_fn(|k| Block {
+                scale: (0x2800u16 + (c * 79 + k * 11) as u16).to_le_bytes(),
+                values: core::array::from_fn(|i| (i * 53 + c * 17 + k * 79) as i8),
+            })
+        });
+        let ptrs = xs.each_ref().map(|x| x.as_ptr());
+        for n in [4, 8, 12, 16] {
+            let mut w = vec![0u8; 1 + n * K * 17];
+            for (i, b) in w[1..].chunks_exact_mut(17).enumerate() {
+                b.fill((i * 113) as u8);
+                b[0] = 110 + (i % 20) as u8;
+            }
+            let mut expected = [-1f32; 129];
+            let mut got = expected;
+            unsafe {
+                super::batch_generic::<N, K>(
+                    w[1..].as_ptr(),
+                    ptrs.as_ptr(),
+                    expected.as_mut_ptr(),
+                    n,
+                );
+                batch::<N, K>(w[1..].as_ptr(), ptrs.as_ptr(), got.as_mut_ptr(), n);
+            }
+            assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
+        }
+    }
+    fn shapes<const N: usize>() {
+        check::<N, 24>();
+        check::<N, 128>();
+    }
+    shapes::<2>();
+    shapes::<3>();
+    shapes::<4>();
+    shapes::<8>();
 }

@@ -14,7 +14,7 @@ pub use packed::qrox_nano_pack;
 const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 #[inline(always)]
-fn use_raw4() -> bool {
+fn use_raw4(_shared: bool) -> bool {
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx2",
@@ -26,7 +26,7 @@ fn use_raw4() -> bool {
         target_feature = "fma"
     ))]
     {
-        return crate::q8::nano_amd19();
+        return crate::q8::nano_raw4_cpu(_shared);
     }
     #[allow(unreachable_code)]
     false
@@ -35,7 +35,7 @@ fn use_raw4() -> bool {
 /// Report the path compiled into the server object, independently of the launcher.
 #[no_mangle]
 pub extern "C" fn qrox_nano_isa() -> *const core::ffi::c_char {
-    let name = if use_raw4() {
+    let name = if use_raw4(false) {
         c"avx512vnni+vbmi-raw4"
     } else if cfg!(all(
         target_arch = "x86_64",
@@ -468,7 +468,7 @@ pub fn matvec(weights: &[u8], x: &[Block], out: &mut [f32]) {
 
 #[inline(always)]
 fn apply(weights: &[u8], x: &[Block], out: &mut [f32], stride: usize) {
-    if use_raw4() {
+    if use_raw4(false) {
         if stride == 24 * 17 {
             return tile::<24, 3>(weights, x, out);
         }
@@ -712,6 +712,25 @@ fn tiles_and_tail() {
 /// and its exponent are independent of the selected input column.
 #[inline(always)]
 unsafe fn batch<const N: usize, const K: usize>(
+    w: *const u8,
+    inputs: *const *const Block,
+    dst: *mut f32,
+    n: usize,
+) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi"
+    ))]
+    if n % 4 == 0 && use_raw4(true) {
+        return raw4::batch::<N, K>(w, inputs, dst, n);
+    }
+    batch_generic::<N, K>(w, inputs, dst, n)
+}
+#[inline(always)]
+unsafe fn batch_generic<const N: usize, const K: usize>(
     w: *const u8,
     inputs: *const *const Block,
     dst: *mut f32,
@@ -1092,7 +1111,7 @@ fn profile_experts() {
         });
         println!(
             "MXFP4 K={K} experts={experts} ns/row old={old:.1} bias={bias:.1} quad={quad:.1} packed={packed:.1} pack_ms={pack_ms:.2} speedup_vs_bias={:.3} raw4={raw4:.1} raw_speedup={:.3} ffi={ffi:.1} active_raw4={}",
-            bias / packed, bias / raw4, use_raw4()
+            bias / packed, bias / raw4, use_raw4(false)
         );
     }
     for experts in [1, 32] {
@@ -1401,7 +1420,7 @@ fn profile_raw_batch() {
         if NEW {
             raw4::batch::<N, K>(w, x, y, 16)
         } else {
-            batch::<N, K>(w, x, y, 16)
+            batch_generic::<N, K>(w, x, y, 16)
         }
     }
     fn compare<const N: usize, const K: usize>(experts: usize) {
@@ -1420,12 +1439,12 @@ fn profile_raw_batch() {
             })
         });
         let ptrs = xs.each_ref().map(|x| x.as_ptr());
-        let mut out = [vec![0f32; rows * N], vec![0f32; rows * N]];
-        let mut samples = [[0.; 9]; 2];
+        let mut out = core::array::from_fn::<_, 3, _>(|_| vec![0f32; rows * N]);
+        let mut samples = [[0.; 9]; 3];
         let reps = 32 / experts;
         for round in 0..11 {
-            for j in 0..2 {
-                let mode = (round + j) % 2;
+            for j in 0..3 {
+                let mode = (round + j) % 3;
                 let start = Instant::now();
                 for _ in 0..reps {
                     for (w, y) in weights
@@ -1435,8 +1454,15 @@ fn profile_raw_batch() {
                         unsafe {
                             if mode == 0 {
                                 run::<N, K, false>(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr())
-                            } else {
+                            } else if mode == 1 {
                                 run::<N, K, true>(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr())
+                            } else {
+                                black_box(
+                                    qrox_mxfp4_batch
+                                        as unsafe extern "C" fn(_, _, _, usize, usize, usize),
+                                )(
+                                    w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr(), 16, K, N
+                                )
                             }
                         }
                     }
@@ -1448,16 +1474,18 @@ fn profile_raw_batch() {
                 }
             }
             if round == 0 {
-                for (a, b) in out[0].iter().zip(&out[1]) {
-                    assert_eq!(a.to_bits(), b.to_bits());
+                for candidate in &out[1..] {
+                    for (a, b) in out[0].iter().zip(candidate) {
+                        assert_eq!(a.to_bits(), b.to_bits());
+                    }
                 }
             }
         }
-        let [old, new] = samples.map(|mut t| {
+        let [old, new, ffi] = samples.map(|mut t| {
             t.sort_unstable_by(f64::total_cmp);
             t[4]
         });
-        println!("raw_batch N={N} K={K} experts={experts} ns/output old={old:.2} raw4={new:.2} speedup={:.3}",old/new);
+        println!("raw_batch N={N} K={K} experts={experts} ns/output old={old:.2} raw4={new:.2} speedup={:.3} ffi={ffi:.2} ffi_speedup={:.3} active_raw4={}",old/new,old/ffi,use_raw4(true));
     }
     fn shapes<const N: usize>() {
         for experts in [1, 32] {
