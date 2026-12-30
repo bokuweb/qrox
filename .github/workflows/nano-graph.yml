@@ -7,7 +7,7 @@ on:
         type: boolean
         default: false
       expert_jobs:
-        description: Compare whole-range jobs on 8 to 16 verification positions
+        description: Compare expert jobs and contiguous Q8 input quantization
         type: boolean
         default: false
       short8:
@@ -88,6 +88,11 @@ jobs:
             export QROX_EXPERT_ONLY=1 QROX_EXPERT_JOBS=1
             JOBS=4 bash build.sh --nano-graph
             build/nano-graph 4
+            unset QROX_EXPERT_JOBS
+            export QROX_EXPERT_QUANT=1
+            for trial in 1 2 3; do
+              build/nano-graph 4
+            done
             exit 0
           fi
           if [[ "${{ inputs.lanes16 }}" == "true" ]]; then

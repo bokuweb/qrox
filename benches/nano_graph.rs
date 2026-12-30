@@ -434,6 +434,10 @@ fn mixed_routes() -> [usize; 80] {
 unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
     let mut sums = [[0.; 3]; WIDTHS.len()];
     let jobs = std::env::var_os("QROX_EXPERT_JOBS").is_some();
+    let ranges = std::env::var_os("QROX_EXPERT_QUANT").is_some();
+    if ranges {
+        assert!(!jobs && !pack && std::env::var_os("QROX_EXPERT_ONLY").is_some());
+    }
     if jobs {
         assert!(!pack && std::env::var_os("QROX_EXPERT_ONLY").is_some());
         assert!(std::env::var_os("QROX_NANO_JOB").is_none());
@@ -511,7 +515,7 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                 ggml_build_forward_expand(graph, dst);
                 (graph, ggml_get_data(dst).cast::<f32>())
             });
-            let modes = if pack || jobs { 4 } else { 3 };
+            let modes = if pack || jobs || ranges { 4 } else { 3 };
             let mut baseline = Vec::new();
             let mut times = [[0.; 9]; 4];
             let mut reference = Vec::new();
@@ -519,13 +523,19 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
             for r in 0..12 {
                 for j in 0..modes {
                     let mode = (r + j) % modes;
-                    let (g, y) = if mode == 3 && !jobs {
+                    let (g, y) = if mode == 3 && !jobs && !ranges {
                         pg.unwrap()
                     } else {
                         (g, y)
                     };
                     std::env::set_var("QROX_NANO_MXFP4", if mode == 0 { "0" } else { "1" });
                     std::env::set_var("QROX_NANO_QUEUE", if mode >= 2 { "1" } else { "0" });
+                    if ranges {
+                        std::env::set_var(
+                            "QROX_NANO_QUANT_RANGE",
+                            if mode == 3 { "1" } else { "0" },
+                        );
+                    }
                     if jobs {
                         if mode == 3 {
                             std::env::set_var("QROX_NANO_JOB16", "0");
@@ -544,7 +554,7 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                     if r == 0 && mode == 0 {
                         reference.extend_from_slice(values);
                     }
-                    if jobs && mode >= 2 {
+                    if (jobs || ranges) && mode >= 2 {
                         if baseline.is_empty() {
                             baseline.extend_from_slice(values);
                         }
@@ -567,6 +577,10 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                 t.sort_unstable_by(f64::total_cmp);
                 t[4]
             });
+            if ranges {
+                println!("quant_compare k={k} cols={cols} mixed={mixed} shared={shared} queue_ms={queue:.4} range_ms={panel:.4} gain={:.3} abs={diff:.6}",queue/panel);
+                continue;
+            }
             if jobs {
                 std::env::remove_var("QROX_NANO_JOB16");
                 println!("job_compare k={k} cols={cols} mixed={mixed} ggml={stock:.4} legacy={panel:.4} auto={queue:.4} gain={:.3} abs={diff:.6}",panel/queue);
