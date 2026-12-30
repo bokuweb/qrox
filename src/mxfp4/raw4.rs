@@ -282,6 +282,8 @@ fn profile_queue() {
                     super::batch_generic::<3, K>(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr(), 16)
                 }
                 (1, 1) => super::tile::<K, 3>(w, &x[0], &mut y[..16]),
+                (3, 1) => panel::<K, 1>(w, &x[0], &mut y[..16]),
+                (4, 1) => panel::<K, 3>(w, &x[0], &mut y[..16]),
                 (_, 1) => super::qrox_rust_mxfp4(w.as_ptr(), ptrs[0], y.as_mut_ptr(), 16, K),
                 _ => super::qrox_mxfp4_batch(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr(), 16, K, n),
             }
@@ -317,7 +319,7 @@ fn profile_queue() {
         for n in 1..=3 {
             let mut expected = [-1.; 48];
             project_tile(0, &w[..K * 272], &x, &mut expected, n);
-            for mode in 1..=2 {
+            for mode in 1..=4 {
                 let mut got = [-1.; 48];
                 project_tile(mode, &w[..K * 272], &x, &mut got, n);
                 assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
@@ -325,15 +327,15 @@ fn profile_queue() {
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        let mut times = [[0.; 15]; 3];
+        let mut times = [[0.; 15]; 5];
         thread::scope(|scope| {
             for tid in 0..threads {
                 let (sync, next, w, x) = (&sync, &next, &w, &x);
                 scope.spawn(move || {
                     let mut y = [0.; 48];
                     for r in 0..18 {
-                        for j in 0..3 {
-                            let mode = (r + j) % 3;
+                        for j in 0..5 {
+                            let mode = (r + j) % 5;
                             sync.wait();
                             let mut job = tid as u32;
                             let mut start = 0;
@@ -367,22 +369,22 @@ fn profile_queue() {
                 });
             }
             for r in 0..18 {
-                for j in 0..3 {
+                for j in 0..5 {
                     next.store(threads as u32, Relaxed);
                     let start = Instant::now();
                     sync.wait();
                     sync.wait();
                     if r >= 3 {
-                        times[(r + j) % 3][r - 3] = start.elapsed().as_secs_f64() * 1e3;
+                        times[(r + j) % 5][r - 3] = start.elapsed().as_secs_f64() * 1e3;
                     }
                 }
             }
         });
-        let [old, direct, ffi] = times.map(|mut t| {
+        let [old, direct, ffi, neg, rows] = times.map(|mut t| {
             t.sort_by(f64::total_cmp);
             t[7]
         });
-        println!("direct_queue K={K} experts={experts} workers={threads} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
+        println!("direct_queue K={K} experts={experts} workers={threads} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
     }
     for mixed in [false, true] {
         bench::<24>(mixed);
