@@ -180,10 +180,10 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
-    shared_dispatch::<false>(w, inputs, outputs, n, k, cols)
+    shared_dispatch::<true>(w, inputs, outputs, n, k, cols)
 }
 
-unsafe fn shared_dispatch<const NARROW: bool>(
+unsafe fn shared_dispatch<const AUTO: bool>(
     w: *const u8,
     inputs: *const *const Block,
     outputs: *const *mut f32,
@@ -200,9 +200,12 @@ unsafe fn shared_dispatch<const NARROW: bool>(
     }
     macro_rules! run {
         ($k:literal,$g:literal,$n:literal) => {{
-            if NARROW {
+            // Zen 5 benefits from packed reductions except for two short
+            // up jobs. Retain the original correction on family 19h.
+            let zen5 = super::raw4_cpu(false);
+            if AUTO && zen5 && !($k == 24 && n == 16 && matches!($n, 2 | 7)) {
                 shared::<$k, $g, $n, 8>(w, inputs, outputs, n)
-            } else if super::raw4_cpu(false) {
+            } else if zen5 {
                 shared::<$k, $g, $n, 7>(w, inputs, outputs, n)
             } else {
                 shared::<$k, $g, $n, 6>(w, inputs, outputs, n)
@@ -1173,8 +1176,8 @@ fn compare_shared(narrow: bool) {
                                     out.as_mut_ptr().wrapping_add(c * (rows + 2) + 1 + r)
                                 });
                                 unsafe {
-                                    if narrow && mode == 1 {
-                                        assert!(shared_dispatch::<true>(
+                                    if narrow && mode == 0 {
+                                        assert!(shared_dispatch::<false>(
                                             expert[r * K * 17..].as_ptr(),
                                             inputs.as_ptr(),
                                             ptrs.as_ptr(),
@@ -1182,7 +1185,7 @@ fn compare_shared(narrow: bool) {
                                             K,
                                             cols
                                         ));
-                                    } else if narrow || mode == 1 {
+                                    } else if mode == 1 {
                                         assert!(super::qrox_nano_shared_job(
                                             expert[r * K * 17..].as_ptr(),
                                             inputs.as_ptr(),
