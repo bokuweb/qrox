@@ -2365,6 +2365,19 @@ fn nano_wide_matches_independent_columns() {
     target_feature = "f16c",
     target_feature = "fma"
 ))]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn nano_amd19() -> bool {
+    nano8::cpu() == nano8::Cpu::Amd19
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
 mod nano8;
 
 #[cfg(test)]

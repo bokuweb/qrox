@@ -1,7 +1,6 @@
 //! Direct GGUF MXFP4 x Q8_0. Low nibbles precede high nibbles.
 mod packed;
 #[cfg(all(
-    test,
     target_arch = "x86_64",
     target_feature = "avx512bw",
     target_feature = "avx512vl",
@@ -14,10 +13,31 @@ use crate::q8::{half, Activation, Block};
 pub use packed::qrox_nano_pack;
 const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
+#[inline(always)]
+fn use_raw4() -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    {
+        return crate::q8::nano_amd19();
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 /// Report the path compiled into the server object, independently of the launcher.
 #[no_mangle]
 pub extern "C" fn qrox_nano_isa() -> *const core::ffi::c_char {
-    let name = if cfg!(all(
+    let name = if use_raw4() {
+        c"avx512vnni+vbmi-raw4"
+    } else if cfg!(all(
         target_arch = "x86_64",
         target_feature = "avx2",
         target_feature = "avx512vl",
@@ -326,15 +346,15 @@ impl Pending4 {
 #[inline(always)]
 fn four<const K: usize, const MODE: u8>(tile: &[u8], x: &[Block], scales: &[f32; K]) -> [f32; 4] {
     #[cfg(all(
-        test,
         target_arch = "x86_64",
         target_feature = "avx512bw",
         target_feature = "avx512vl",
         target_feature = "avx512vnni",
         target_feature = "avx512vbmi"
     ))]
-    if MODE == 3 {
-        return raw4::project(tile, x, scales);
+    if MODE == 3 && K % 4 == 0 && x.len() == K && tile.len() == 4 * K * 17 {
+        // SAFETY: the complete four-row tile and all activation groups were checked above.
+        return unsafe { raw4::project(tile, x, scales) };
     }
     let mut sums = [0f32; 4];
     let mut pending = Pending4::default();
@@ -448,6 +468,12 @@ pub fn matvec(weights: &[u8], x: &[Block], out: &mut [f32]) {
 
 #[inline(always)]
 fn apply(weights: &[u8], x: &[Block], out: &mut [f32], stride: usize) {
+    if use_raw4() {
+        if stride == 24 * 17 {
+            return tile::<24, 3>(weights, x, out);
+        }
+        return tile::<128, 3>(weights, x, out);
+    }
     if stride == 24 * 17 {
         tile::<24, 1>(weights, x, out)
     } else {
@@ -994,16 +1020,29 @@ fn profile_experts() {
                 old / new
             );
         }
-        let mut outputs = core::array::from_fn::<_, 5, _>(|_| vec![f32::NAN; n]);
-        let mut times = core::array::from_fn::<_, 5, _>(|_| Vec::new());
-        for r in 0..25 {
-            for i in (0..5).map(|j| (r + j) % 5) {
+        let mut outputs = core::array::from_fn::<_, 6, _>(|_| vec![f32::NAN; n]);
+        let mut times = core::array::from_fn::<_, 6, _>(|_| Vec::new());
+        for r in 0..30 {
+            for i in (0..6).map(|j| (r + j) % 6) {
                 let start = Instant::now();
                 match i {
                     0 => run::<K, 0>(&w, &x, &mut outputs[i]),
                     1 => run::<K, 1>(&w, &x, &mut outputs[i]),
                     2 => run::<K, 2>(&w, &x, &mut outputs[i]),
                     4 => run::<K, 3>(&w, &x, &mut outputs[i]),
+                    5 => {
+                        for (src, dst) in w.chunks(16 * K * 17).zip(outputs[i].chunks_mut(16)) {
+                            unsafe {
+                                black_box(qrox_rust_mxfp4)(
+                                    src.as_ptr(),
+                                    x.as_ptr(),
+                                    dst.as_mut_ptr(),
+                                    dst.len(),
+                                    K,
+                                );
+                            }
+                        }
+                    }
                     _ => {
                         // Same ABI as the CPU repack backend, 32 workers
                         // sharing rows (round worker boundaries to 16).
@@ -1025,7 +1064,7 @@ fn profile_experts() {
                     }
                 }
                 black_box(&outputs[i]);
-                if r >= 5 {
+                if r >= 6 {
                     times[i].push(start.elapsed().as_nanos());
                 }
             }
@@ -1043,13 +1082,17 @@ fn profile_experts() {
             .iter()
             .zip(&outputs[4])
             .all(|(a, b)| a.to_bits() == b.to_bits()));
-        let [old, bias, quad, packed, raw4] = times.map(|mut t| {
+        assert!(outputs[0]
+            .iter()
+            .zip(&outputs[5])
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        let [old, bias, quad, packed, raw4, ffi] = times.map(|mut t| {
             t.sort_unstable();
-            (t[9] + t[10]) as f64 / (2 * n) as f64
+            (t[11] + t[12]) as f64 / (2 * n) as f64
         });
         println!(
-            "MXFP4 K={K} experts={experts} ns/row old={old:.1} bias={bias:.1} quad={quad:.1} packed={packed:.1} pack_ms={pack_ms:.2} speedup_vs_bias={:.3} raw4={raw4:.1} raw_speedup={:.3}",
-            bias / packed, bias / raw4
+            "MXFP4 K={K} experts={experts} ns/row old={old:.1} bias={bias:.1} quad={quad:.1} packed={packed:.1} pack_ms={pack_ms:.2} speedup_vs_bias={:.3} raw4={raw4:.1} raw_speedup={:.3} ffi={ffi:.1} active_raw4={}",
+            bias / packed, bias / raw4, use_raw4()
         );
     }
     for experts in [1, 32] {

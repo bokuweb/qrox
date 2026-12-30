@@ -3,8 +3,12 @@ use super::Block;
 use core::arch::x86_64::*;
 
 #[inline(always)]
-pub(super) fn project<const K: usize>(tile: &[u8], x: &[Block], scales: &[f32; K]) -> [f32; 4] {
-    assert!(K % 4 == 0 && x.len() == K && tile.len() == 4 * K * 17);
+pub(super) unsafe fn project<const K: usize>(
+    tile: &[u8],
+    x: &[Block],
+    scales: &[f32; K],
+) -> [f32; 4] {
+    debug_assert!(K % 4 == 0 && x.len() == K && tile.len() == 4 * K * 17);
     // SAFETY: each iteration reads 64+4 bytes of each 68-byte weight group
     // and both 16-byte halves of four Q8 blocks. No padding is required.
     unsafe {
