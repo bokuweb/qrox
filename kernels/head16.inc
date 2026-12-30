@@ -71,7 +71,7 @@ class qrox_head16 final : public tensor_traits_base {
         const char *v = std::getenv("QROX_NANO_PANELS8");
         return v && !std::strcmp(v, "1");
     }();
-    // Large output only. Keep 24/32 columns opt-in, and honor an
+    // Large output only. Honor an
     // explicit PANELS8=0 even when 8-column interleaving is automatic.
     const bool compact_tail = wide || (interleave && !std::getenv("QROX_NANO_PANELS8")
                                       && qrox_dot16_default_input8());
@@ -118,8 +118,9 @@ public:
         }
         auto *q = (block_q8_0 *) p->wdata;
         const int n = ggml_nrows(x), rows = w->ne[1], blocks = w->ne[0] / 32;
-        const bool output_panels = compact_tail && rows == 262144 && blocks == 96 && n >= 9 && n <= 16;
-        const bool tail = output_panels && n < 16;
+        const bool output_panels = compact_tail && rows == 262144 && blocks == 96 && n >= 9 && n <= 32;
+        const int full = n / 8 * 8;
+        const bool tail = output_panels && n != full;
         const bool panels = output_panels || (wide && (n == 16 || n == 24 || n == 32));
         const bool partial = short_input && n >= 5 && n < 8;
         const bool packed_input = partial || panels || (interleave && n == 8);
@@ -145,8 +146,8 @@ public:
                      + (c / x->ne[1] % x->ne[2]) * x->nb[2] + (c / x->ne[1] / x->ne[2]) * x->nb[3];
             const size_t offset = size_t(c) * blocks + begin;
             quant((const float *) src + 32 * begin, q + offset, 32 * (end - begin));
-            if (tail && c >= 8) {
-                GGML_ASSERT(qrox_dot16_prepare_short(q + offset, input + 8 * blocks + begin * (n - 8) + c - 8, end - begin, n - 8));
+            if (tail && c >= full) {
+                GGML_ASSERT(qrox_dot16_prepare_short(q + offset, input + full * blocks + begin * (n - full) + c - full, end - begin, n - full));
             } else if (partial) {
                 GGML_ASSERT(qrox_dot16_prepare_short(q + offset, input + begin * n + c, end - begin, n));
             } else if (packed_input) {

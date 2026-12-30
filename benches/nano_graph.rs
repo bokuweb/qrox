@@ -103,12 +103,15 @@ fn main() {
         let copies = count.min((192usize << 20) / bytes).max(1);
         unsafe {
             let tails = n == 262144 && std::env::var_os("QROX_GRAPH_TAILS").is_some();
-            const TAIL_WIDTHS: &[usize] = &[1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+            const TAIL_WIDTHS: &[usize] = &[
+                1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+                27, 28, 29, 30, 31, 32,
+            ];
             // Both graphs retain their output tensors for every width.
             let extra_mib = if tails {
                 let outputs =
                     2 * copies * n * std::mem::size_of::<f32>() * TAIL_WIDTHS.iter().sum::<usize>();
-                32 + outputs.div_ceil(1 << 20)
+                64 + outputs.div_ceil(1 << 20)
             } else {
                 128
             };

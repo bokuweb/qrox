@@ -269,7 +269,7 @@ fn matches_integer_reference_with_tails() {
                     cols
                 ));
             }
-            if (2..=16).contains(&cols) || cols % 8 == 0 {
+            if cols >= 2 {
                 let mut z = vec![DotInput::default(); cols * k];
                 assert!(actual
                     .iter()
