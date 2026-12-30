@@ -29,22 +29,30 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     steps:
+      - name: Check CPU before compiling AMD benchmarks
+        id: cpu
+        if: ${{ inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}
+        run: |
+          lscpu | grep 'Model name'
+          if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; then
+            echo "::notice::Skipped AMD AVX-512 measurements on this runner"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v6
+        if: steps.cpu.outputs.skip != 'true'
         with:
           persist-credentials: false
       - name: Link the standalone Rust server object without the Rust runtime
+        if: steps.cpu.outputs.skip != 'true'
         run: |
           rustc --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu=native -C panic=abort --emit=obj src/lib.rs -o plan.o
           echo 'int main(void) { return 0; }' > link.c
           cc link.c plan.o -o check-link
       - name: Check native kernels and time synthetic projections
+        if: steps.cpu.outputs.skip != 'true'
         run: |
           lscpu | grep 'Model name'
-          if [[ "${{ inputs.amd_queue }}" == "true" || "${{ inputs.amd_raw }}" == "true" || "${{ inputs.amd_dot }}" == "true" ]]; then
-            if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo; then
-              echo "::notice::Skipped AMD AVX-512 measurements on this runner"
-              exit 0
-            fi
+          if [[ "${{ inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}" == "true" ]]; then
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
             if [[ "${{ inputs.amd_dot }}" == "true" ]]; then
               ./nano-tests q8::nano --test-threads=1
