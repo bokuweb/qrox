@@ -1177,9 +1177,7 @@ fn nano_prefix_fanout() -> Result<()> {
 #[test]
 #[ignore = "requires qrox launcher, patched server and build/nano-fixture.gguf"]
 fn nano_group_replay() -> Result<()> {
-    let launcher = nano_launcher()?;
-    let seq = [100, 101, 4, 9, 64925, 32, 3745, 1328, 1557, 1055, 1125, 2];
-    for (group, checkpoints, align, ragged) in [
+    check_group_replay(&[
         ("0", "32", "0", "0"),
         ("1", "32", "0", "0"),
         ("1", "0", "0", "0"),
@@ -1188,8 +1186,21 @@ fn nano_group_replay() -> Result<()> {
         ("1", "0", "0", "1"),
         ("0", "0", "0", "1"),
         ("1", "0", "refill", "1"),
-    ] {
-        let sparse = align == "refill";
+    ])
+}
+
+#[test]
+#[ignore = "requires qrox launcher, patched server and build/nano-fixture.gguf"]
+fn nano_sparse_replay() -> Result<()> {
+    check_group_replay(&[("1", "0", "refill", "1"), ("1", "0", "cap4", "1")])
+}
+
+fn check_group_replay(cases: &[(&str, &str, &str, &str)]) -> Result<()> {
+    let launcher = nano_launcher()?;
+    let seq = [100, 101, 4, 9, 64925, 32, 3745, 1328, 1557, 1055, 1125, 2];
+    for &(group, checkpoints, align, ragged) in cases {
+        let sparse = matches!(align, "refill" | "cap4");
+        let depth = if align == "cap4" { 6 } else { 7 };
         let has_draft = |i: usize| if sparse { i == 0 } else { i % 2 == 0 };
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut cmd = Command::new(&launcher);
@@ -1271,9 +1282,10 @@ fn nano_group_replay() -> Result<()> {
                 let expected = if !has_draft(i) {
                     (0, 0)
                 } else if reject {
-                    (7, 1)
+                    (depth, 1)
                 } else {
-                    (7, 7)
+                    // After six hits and the bonus token, three guesses miss at EOS.
+                    (if align == "cap4" { 9 } else { depth }, depth)
                 };
                 assert_eq!((stats("draft_n"), stats("draft_n_accepted")), expected);
             }
@@ -1283,7 +1295,9 @@ fn nano_group_replay() -> Result<()> {
         // prompt checkpoints the last four tokens stay in the first graph.
         // Recurrent draft rollback must still work on a partial hit.
         let widths = trace.join().unwrap();
-        let verify = if ragged == "1" && !sparse {
+        let verify = if align == "cap4" {
+            vec![14]
+        } else if ragged == "1" && !sparse {
             vec![36]
         } else if sparse {
             vec![7, 8]
@@ -1294,7 +1308,11 @@ fn nano_group_replay() -> Result<()> {
         };
         let mut expected = Vec::new();
         let plain = if sparse { 7 } else { 4 };
-        for suffix in [[plain; 7], [8, 8, 8, 8, 8, 8, plain]] {
+        let mut accepted = [plain; 7];
+        if align == "cap4" {
+            accepted[0] = 11;
+        }
+        for suffix in [accepted, [8, 8, 8, 8, 8, 8, plain]] {
             if checkpoints == "0" {
                 expected.push(128);
             } else {

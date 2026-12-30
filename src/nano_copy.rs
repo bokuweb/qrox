@@ -1281,12 +1281,25 @@ pub fn refill_depth(lengths: &[usize]) -> usize {
 /// Largest common upper bound keeping total recurrent work within twice
 /// the useful positions. Include the mandatory target position per slot.
 pub fn capped_depth(lengths: &[usize]) -> usize {
+    bounded_depth(lengths, 2)
+}
+
+// Match the row-map limit so the widest draft cannot force a split
+// solely because one slot has a much longer candidate.
+const ROW_RATIO: usize = 4;
+
+pub fn merged_depth(lengths: &[usize]) -> usize {
+    bounded_depth(lengths, ROW_RATIO)
+}
+
+fn bounded_depth(lengths: &[usize], ratio: usize) -> usize {
     if lengths.len() > 8 || lengths.iter().any(|&n| n > 31) {
         return 0;
     }
     let mut cap = lengths.iter().copied().max().unwrap_or(0);
     while cap > 0
-        && (cap + 1) * lengths.len() > 2 * lengths.iter().map(|&x| x.min(cap) + 1).sum::<usize>()
+        && (cap + 1) * lengths.len()
+            > ratio * lengths.iter().map(|&x| x.min(cap) + 1).sum::<usize>()
     {
         cap -= 1;
     }
@@ -1296,11 +1309,64 @@ pub fn capped_depth(lengths: &[usize]) -> usize {
 /// # Safety
 /// lengths points to count readable draft lengths for 1..=8 slots.
 #[no_mangle]
-pub unsafe extern "C" fn qrox_nano_capped_depth(lengths: *const usize, count: usize) -> usize {
+pub unsafe extern "C" fn qrox_nano_bounded_depth(
+    lengths: *const usize,
+    count: usize,
+    ratio: usize,
+) -> usize {
     if !(1..=8).contains(&count) {
         return 0;
     }
-    capped_depth(core::slice::from_raw_parts(lengths, count))
+    let lengths = core::slice::from_raw_parts(lengths, count);
+    match ratio {
+        2 => capped_depth(lengths),
+        ROW_RATIO => merged_depth(lengths),
+        _ => 0,
+    }
+}
+
+#[test]
+fn bounded_verification_fits_a_single_recurrent_graph() {
+    assert_eq!(merged_depth(&[7, 0, 0, 0, 0, 0, 0, 0]), 6);
+    assert_eq!(merged_depth(&[31, 0, 0, 0]), 31);
+    assert_eq!(merged_depth(&[32]), 0);
+    assert_eq!(merged_depth(&[1; 9]), 0);
+    for count in 2..=8 {
+        for long in 1..count {
+            for n in 1..=31 {
+                for short in 0..n {
+                    let mut lengths = [short; 8];
+                    lengths[..long].fill(n);
+                    let lengths = &lengths[..count];
+                    for ratio in [2, 4] {
+                        let cap =
+                            unsafe { qrox_nano_bounded_depth(lengths.as_ptr(), count, ratio) };
+                        let fits = |c| {
+                            count * (c + 1)
+                                <= ratio * lengths.iter().map(|&x| x.min(c) + 1).sum::<usize>()
+                        };
+                        assert!(fits(cap) && (cap == n || !fits(cap + 1)));
+                        let rows: [u32; 8] = core::array::from_fn(|i| {
+                            lengths.get(i).map_or(0, |&x| (1 + x.min(cap)) as u32)
+                        });
+                        let mut expand = [0; 256];
+                        let mut compact = [0; 256];
+                        let width = unsafe {
+                            qrox_nano_rows(
+                                rows.as_ptr(),
+                                count,
+                                32,
+                                256,
+                                expand.as_mut_ptr(),
+                                compact.as_mut_ptr(),
+                            )
+                        };
+                        assert_eq!(width, if short >= cap { 0 } else { cap + 1 });
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1525,7 +1591,7 @@ pub unsafe extern "C" fn qrox_nano_rows(
         return 0;
     }
     let total = lens.iter().map(|&n| n as usize).sum::<usize>();
-    if total == width * count || width * count > 4 * total {
+    if total == width * count || width * count > ROW_RATIO * total {
         return 0;
     }
     let mut base = 0;

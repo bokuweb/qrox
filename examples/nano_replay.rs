@@ -176,7 +176,15 @@ fn replay_groups(
     if slots.is_empty() || limit == 0 {
         return Err("no slots".into());
     }
-    for policy in ["independent", "minimum", "group", "gain", "refill", "cap2"] {
+    for policy in [
+        "independent",
+        "minimum",
+        "group",
+        "gain",
+        "refill",
+        "cap2",
+        "cap4",
+    ] {
         if !ragged && policy.starts_with("cap") {
             continue;
         }
@@ -212,7 +220,9 @@ fn replay_groups(
             } else {
                 qrox::nano_copy::group_depth(&lengths)
             };
-            let cap = if policy == "cap2" {
+            let cap = if policy == "cap4" {
+                qrox::nano_copy::merged_depth(&lengths)
+            } else if policy == "cap2" {
                 qrox::nano_copy::capped_depth(&lengths)
             } else {
                 usize::MAX
@@ -221,7 +231,7 @@ fn replay_groups(
             let mut rows = [0; 8];
             for (slot, (i, n, buf)) in drafts.into_iter().enumerate() {
                 let keep = match policy {
-                    "independent" | "cap2" => n.min(cap),
+                    "independent" | "cap2" | "cap4" => n.min(cap),
                     "group" | "gain" | "refill" if n >= group => group,
                     _ => minimum,
                 };
