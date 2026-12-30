@@ -337,6 +337,74 @@ fn matches_integer_reference_with_tails() {
     }
 }
 
+// One weight stream for the last complete panel and its compact tail.
+// Registers 0..14 hold float sums, 16..30 hold exact integer dots.
+// Use memory broadcasts so even 15 columns fit without spilling.
+#[inline(always)]
+unsafe fn fused<const C: usize>(
+    w: *const Tile,
+    x: *const DotInput,
+    y: *mut f32,
+    stride: usize,
+    blocks: usize,
+) {
+    const _: () = {
+        assert!(core::mem::offset_of!(DotInput, values) == 0);
+        assert!(core::mem::offset_of!(DotInput, scale) == 32);
+        assert!(core::mem::offset_of!(DotInput, bias) == 36);
+    };
+    debug_assert!(blocks > 0 && (9..=15).contains(&C));
+    macro_rules! panel {
+        ($(($s:literal,$d:literal,$base:literal)),+) => {
+            core::arch::asm!(
+                $(concat!(".if {cols} > ",$s,"\nvxorps zmm",$s,",zmm",$s,",zmm",$s,"\n.endif"),)+
+                "2:",
+                $(concat!(".if {cols} > ",$s,"\nvpbroadcastd zmm",$d,",dword ptr [",$base,"+36]\n.endif"),)+
+                ".irp g,0,1,2,3,4,5,6,7",
+                r"prefetcht0 byte ptr [{w}+3264+64*\g]",
+                r"vmovdqu64 zmm15,zmmword ptr [{w}+64*\g]",
+                $(concat!(".if {cols} > ",$s,"\nvpdpbusd zmm",$d,",zmm15,dword ptr [",$base,"+4*\\g]{{1to16}}\n.endif"),)+
+                ".endr",
+                "vcvtph2ps zmm15,ymmword ptr [{w}+512]",
+                $(concat!(".if {cols} > ",$s,
+                    "\nvcvtdq2ps zmm",$d,",zmm",$d,
+                    "\nvmulps zmm31,zmm15,dword ptr [",$base,"+32]{{1to16}}",
+                    "\nvfmadd231ps zmm",$s,",zmm31,zmm",$d,"\n.endif"),)+
+                "add {w},544","add {x},320","add {tail},{inc}","dec {k}","jnz 2b",
+                $(concat!(".if {cols} > ",$s,"\nvmovups zmmword ptr [{y}],zmm",$s,"\nadd {y},{stride}\n.endif"),)+
+                w=inout(reg) w=>_, x=inout(reg) x=>_, tail=inout(reg) x.add(8*blocks)=>_,
+                y=inout(reg)y=>_, stride=in(reg)stride*4, k=inout(reg)blocks=>_,
+                inc=const (C-8)*40, cols=const C,
+                out("zmm0") _,out("zmm1") _,out("zmm2") _,out("zmm3") _,
+                out("zmm4") _,out("zmm5") _,out("zmm6") _,out("zmm7") _,
+                out("zmm8") _,out("zmm9") _,out("zmm10") _,out("zmm11") _,
+                out("zmm12") _,out("zmm13") _,out("zmm14") _,out("zmm15") _,
+                out("zmm16") _,out("zmm17") _,out("zmm18") _,out("zmm19") _,
+                out("zmm20") _,out("zmm21") _,out("zmm22") _,out("zmm23") _,
+                out("zmm24") _,out("zmm25") _,out("zmm26") _,out("zmm27") _,
+                out("zmm28") _,out("zmm29") _,out("zmm30") _,out("zmm31") _,
+                options(nostack))
+        };
+    }
+    panel!(
+        (0, 16, "{x}"),
+        (1, 17, "{x}+40"),
+        (2, 18, "{x}+80"),
+        (3, 19, "{x}+120"),
+        (4, 20, "{x}+160"),
+        (5, 21, "{x}+200"),
+        (6, 22, "{x}+240"),
+        (7, 23, "{x}+280"),
+        (8, 24, "{tail}"),
+        (9, 25, "{tail}+40"),
+        (10, 26, "{tail}+80"),
+        (11, 27, "{tail}+120"),
+        (12, 28, "{tail}+160"),
+        (13, 29, "{tail}+200"),
+        (14, 30, "{tail}+240")
+    );
+}
+
 pub(in crate::q8) unsafe fn interleaved(
     w: *const u8,
     x: *const DotInput,
@@ -346,6 +414,32 @@ pub(in crate::q8) unsafe fn interleaved(
     blocks: usize,
     cols: usize,
 ) {
+    if blocks == 96 && (9..=15).contains(&cols) && crate::q8::qrox_dot16_default_input8() {
+        macro_rules! run {
+            ($n:literal) => {{
+                for p in 0..rows / 16 {
+                    fused::<$n>(
+                        w.cast::<Tile>().add(p * blocks),
+                        x,
+                        y.add(16 * p),
+                        stride,
+                        blocks,
+                    );
+                }
+                return;
+            }};
+        }
+        match cols {
+            9 => run!(9),
+            10 => run!(10),
+            11 => run!(11),
+            12 => run!(12),
+            13 => run!(13),
+            14 => run!(14),
+            15 => run!(15),
+            _ => {}
+        }
+    }
     for p in 0..rows / 16 {
         let full = cols / 8 * 8;
         let t = w.cast::<Tile>().add(p * blocks);
@@ -427,12 +521,12 @@ fn profile_wide_panel() {
                 );
             }
         }
-        let mut outputs = core::array::from_fn::<_, 5, _>(|_| vec![0.; C * rows]);
-        let mut times = core::array::from_fn::<_, 5, _>(|_| Vec::new());
+        let mut outputs = core::array::from_fn::<_, 6, _>(|_| vec![0.; C * rows]);
+        let mut times = core::array::from_fn::<_, 6, _>(|_| Vec::new());
         let reps = (32768 / (rows * blocks)).max(1);
         for i in 0..24 {
-            for j in 0..5 {
-                let variant = (i + j) % 5;
+            for j in 0..6 {
+                let variant = (i + j) % 6;
                 let y = outputs[variant].as_mut_ptr();
                 let start = Instant::now();
                 for _ in 0..reps {
@@ -449,6 +543,8 @@ fn profile_wide_panel() {
                                 blocks,
                                 C,
                             );
+                        } else if variant == 5 {
+                            interleaved(w, split.as_ptr(), y, rows, rows, blocks, C);
                         } else if variant >= 3 {
                             for p in 0..rows / 16 {
                                 striped::<TAIL>(
@@ -506,13 +602,13 @@ fn profile_wide_panel() {
                     .all(|(a, b)| a.to_bits() == b.to_bits()));
             }
         }
-        let [old, new, split, k16, k32] = times.map(|mut t| {
+        let [old, new, split, k16, k32, dispatch] = times.map(|mut t| {
             t.sort_unstable_by(f64::total_cmp);
             t[t.len() / 2]
         });
-        println!("wide rows={rows} blocks={blocks} cols={C} prepared_us={old:.3} panel_us={new:.3} split_us={split:.3} speedup={:.3} split={:.3} k16_gain={:.3} k32_gain={:.3}",old/new,old/split,split/k16,split/k32);
+        println!("wide rows={rows} blocks={blocks} cols={C} dispatch_gain={:.3} dispatch_us={dispatch:.2} prepared_us={old:.3} panel_us={new:.3} split_us={split:.3} speedup={:.3} split={:.3} k16_gain={:.3} k32_gain={:.3}",split/dispatch,old/new,old/split,split/k16,split/k32);
     }
-    for (rows, k) in [(96, 24), (96, 96), (96, 384), (8192, 96)] {
+    for (rows, k) in [(96, 24), (96, 96), (96, 384), (8192, 96), (32768, 96)] {
         compare::<9, 1>(rows, k);
         compare::<10, 2>(rows, k);
         compare::<11, 3>(rows, k);
