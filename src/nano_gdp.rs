@@ -256,6 +256,39 @@ fn padded_strides_and_distinct_updates() {
             false,
         );
     }
+    // Subsequent tokens reuse the previous state in place. Scratch mode
+    // must leave its unused half untouched, even with nonzero padding.
+    for scratch in [false, true] {
+        let mut in_place = state.clone();
+        in_place[64 * 128..].fill(42.);
+        let ptr = in_place.as_mut_ptr();
+        let mut scores = [f32::NAN; 128];
+        unsafe {
+            register_pair(
+                ptr,
+                ptr,
+                key.as_ptr(),
+                ks,
+                val.as_ptr(),
+                vs,
+                query.as_ptr(),
+                beta.as_ptr(),
+                0.94,
+                0.09,
+                scores.as_mut_ptr(),
+                scratch,
+            );
+        }
+        assert_eq!(scores.map(f32::to_bits), result.map(f32::to_bits));
+        assert!(in_place[..64 * 128]
+            .iter()
+            .zip(&next)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        let pad: f32 = if scratch { 42. } else { 0. };
+        assert!(in_place[64 * 128..]
+            .iter()
+            .all(|x| x.to_bits() == pad.to_bits()));
+    }
     for (j, row) in state.chunks_exact_mut(128).take(64).enumerate() {
         for x in row.iter_mut() {
             *x *= 0.94;
