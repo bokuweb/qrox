@@ -125,10 +125,24 @@ unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>
     outputs: *const *mut f32,
     n: usize,
 ) {
+    use super::Activation;
+    const {
+        assert!(G * 4 == K && MODE >= 5 && MODE <= 7);
+    }
     unsafe {
-        let groups: [[Group; G]; N] = core::array::from_fn(|c| {
-            prepare::<K, G, MODE>(&*(*inputs.add(c)).cast::<[Block; K]>())
-        });
+        // Construct in place. Returning a whole column from array::from_fn
+        // can copy the 8 KiB K=128 column twice before its first use.
+        let mut storage = core::mem::MaybeUninit::<[[Group; G]; N]>::uninit();
+        let ptr = storage.as_mut_ptr().cast::<Group>();
+        for c in 0..N {
+            let x = &*(*inputs.add(c)).cast::<[Block; K]>();
+            for (g, block) in x.as_chunks::<4>().0.iter().enumerate() {
+                let scales: [f32; 4] = core::array::from_fn(|i| block[i].factor());
+                ptr.add(c * G + g).write(group::<MODE>(block, &scales, 0));
+            }
+        }
+        // Exactly K/4 groups were written for each of the N columns.
+        let groups = storage.assume_init_ref();
         let weights = core::slice::from_raw_parts(w, n * K * 17);
         let bytes = 4 * K * 17;
         for (r, tile) in weights.chunks_exact(bytes).enumerate() {
@@ -450,6 +464,51 @@ fn raw4_matches_scalar() {
     }
     check::<24, 6>();
     check::<128, 32>();
+}
+
+#[test]
+fn shared_jobs_match_separate_columns_across_panels() {
+    extern crate std;
+    use std::vec;
+    if !super::use_raw4() {
+        return;
+    }
+    fn check<const K: usize>() {
+        const ROWS: usize = 48;
+        let mut w = vec![0u8; ROWS * K * 17 + 1];
+        let mut seed = 19u32;
+        for block in w[1..].chunks_exact_mut(17) {
+            block.fill_with(|| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            });
+            block[0] = 108 + block[0] % 30;
+        }
+        let x: [[Block; K]; 8] = core::array::from_fn(|c| {
+            core::array::from_fn(|k| Block {
+                scale: (0x2800u16 + (c * 83 + k * 29) as u16).to_le_bytes(),
+                values: core::array::from_fn(|i| (i * 31 + k * 53 + c * 107) as i8),
+            })
+        });
+        let inputs = x.each_ref().map(|a| a.as_ptr());
+        let mut expected = [[-1f32; ROWS + 2]; 8];
+        for (input, out) in inputs.iter().zip(&mut expected) {
+            assert!(unsafe { job(w[1..].as_ptr(), *input, out[1..].as_mut_ptr(), ROWS, K) });
+        }
+        for n in 2..=8 {
+            let mut got = [[-1f32; ROWS + 2]; 8];
+            let dst = got.each_mut().map(|a| a[1..].as_mut_ptr());
+            assert!(unsafe {
+                shared_job(w[1..].as_ptr(), inputs.as_ptr(), dst.as_ptr(), ROWS, K, n)
+            });
+            for c in 0..8 {
+                let reference = if c < n { expected[c] } else { [-1.; ROWS + 2] };
+                assert_eq!(got[c].map(f32::to_bits), reference.map(f32::to_bits));
+            }
+        }
+    }
+    check::<24>();
+    check::<128>();
 }
 
 #[test]

@@ -78,3 +78,28 @@ EPYC 9V45 の 128 行列を順に読む合成 down の中央値は
 45.2 ms（96 件中 4 件のみ短縮）。6 並列では既定 150.5 ms、
 4 ブロック版 155.9 ms、stream 版 160.2 ms。6 並列は sparse down の
 対象外。9V45 の改善は再現せず、追加の組み合わせは計測専用とした。
+
+### Q6_K の符号付きスケールの展開
+
+[比較用 Rust 実装](https://github.com/bokuweb/qrox/commit/4d82115)で
+16 バイトを各 128 bit レーンに複製し、VPSHUFB で各係数を同じワードの
+上下バイトに配置して VPSRAW で符号拡張した。従来の VPERMW と比較。
+入力の補正を 32 bit のままにした場合の 1 行列あたりの中央値（ns）。
+128 行列の巡回と 1 行列の反復を区別した。全行列で出力ビットを照合した。
+
+| CPU | 射影 | 行列数 | 既定 | レーン内展開 |
+|---|---|---:|---:|---:|
+| [9V45](https://github.com/bokuweb/qrox/actions/runs/52668277432) | down | 1 | 10,518 | 10,726 |
+| 9V45 | down | 128 | 23,284 | 21,329 |
+| 9V45 | gate/up | 1 | 11,226 | 11,013 |
+| 9V45 | gate/up | 128 | 22,564 | 40,444 |
+
+[9V45 での追試](https://github.com/bokuweb/qrox/actions/runs/52668667353)でも
+128 行列は down が 23,075 → 20,967 ns、gate/up が 23,260 → 41,442 ns。
+down だけ変更した単独の合成 FFN は 96 件中 83 件で短縮、
+合計 25.9 → 24.9 ms、出力はビット一致。この追試の mode 4 はレーン内展開。
+main の比較では mode 4 は先読み、mode 5 がレーン内展開。
+
+Rust 単体生成の単独かつ q6_blocks4 有効時に
+`QROX_Q6_SHUFFLE_DOWN=1` で試せる。down では SPARSE_DOWN と STREAM より
+優先し、gate/up の選択は維持する。既定は無効。実モデルの tok/s は未測定。
