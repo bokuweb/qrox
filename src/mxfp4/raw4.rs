@@ -8,13 +8,14 @@ pub(super) unsafe fn project<const K: usize>(
     x: &[Block],
     scales: &[f32; K],
 ) -> [f32; 4] {
-    unsafe { project_many(tile, [x], core::array::from_ref(scales))[0] }
+    unsafe { project_many::<K, 1, 0>(tile, [x], core::array::from_ref(scales), &[])[0] }
 }
 #[inline(always)]
-unsafe fn project_many<const K: usize, const N: usize>(
+unsafe fn project_many<const K: usize, const N: usize, const MODE: u8>(
     tile: &[u8],
     xs: [&[Block]; N],
     scales: &[[f32; K]; N],
+    ahead: &[u8],
 ) -> [[f32; 4]; N] {
     debug_assert!(K % 4 == 0 && xs.iter().all(|x| x.len() == K) && tile.len() == 4 * K * 17);
     // SAFETY: each iteration reads 64+4 bytes of each 68-byte weight group
@@ -36,6 +37,17 @@ unsafe fn project_many<const K: usize, const N: usize>(
         }));
         let mut sums = [_mm_setzero_ps(); N];
         for k in (0..K).step_by(4) {
+            // The optional slice contains exactly the next four rows of this job.
+            if MODE >= 2 && ahead.len() == 4 * K * 17 {
+                for i in 0..4 {
+                    let offset = if MODE == 2 {
+                        (k + i) * 17 * 4
+                    } else {
+                        (i * K + k) * 17
+                    };
+                    _mm_prefetch::<_MM_HINT_T0>(ahead.as_ptr().add(offset).cast());
+                }
+            }
             let row = |r: usize| {
                 let p = tile.as_ptr().add((r * K + k) * 17);
                 let a = _mm512_loadu_si512(p.cast());
@@ -81,6 +93,10 @@ unsafe fn project_many<const K: usize, const N: usize>(
                 let hi = load(16);
                 let corr = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, bias, lo), bias, hi);
                 let [u, v, w, z] = [u, v, w, z].map(|(l, h)| {
+                    if MODE == 1 {
+                        let init = _mm512_sub_epi32(zero, corr);
+                        return _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(init, l, lo), h, hi);
+                    }
                     let dot = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, l, lo), h, hi);
                     _mm512_sub_epi32(dot, corr)
                 });
@@ -126,7 +142,7 @@ pub(super) unsafe fn batch<const N: usize, const K: usize>(
             core::array::from_fn(|c| core::array::from_fn(|k| xs[c].get_unchecked(k).factor()));
         for r in (0..n).step_by(4) {
             let tile = core::slice::from_raw_parts(w.add(r * K * 17), 4 * K * 17);
-            let ys = project_many(tile, xs, &scales);
+            let ys = project_many::<K, N, 0>(tile, xs, &scales, &[]);
             for (c, y) in ys.iter().enumerate() {
                 core::ptr::copy_nonoverlapping(y.as_ptr(), dst.add(c * 16 + r), 4);
             }
@@ -209,4 +225,26 @@ fn shared_matches_generic_with_partial_tiles() {
     shapes::<3>();
     shapes::<4>();
     shapes::<8>();
+}
+
+#[cfg(test)]
+#[inline(never)]
+pub(super) fn probe<const K: usize, const MODE: u8>(
+    weights: &[u8],
+    x: &[Block; K],
+    out: &mut [f32],
+) {
+    use super::Activation;
+    let scales: [f32; K] = core::array::from_fn(|k| x[k].factor());
+    let bytes = 4 * K * 17;
+    for (r, (tile, y)) in weights
+        .chunks_exact(bytes)
+        .zip(out.chunks_exact_mut(4))
+        .enumerate()
+    {
+        let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
+        let v =
+            unsafe { project_many::<K, 1, MODE>(tile, [x], core::array::from_ref(&scales), ahead) };
+        y.copy_from_slice(&v[0]);
+    }
 }

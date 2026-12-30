@@ -1039,16 +1039,29 @@ fn profile_experts() {
                 old / new
             );
         }
-        let mut outputs = core::array::from_fn::<_, 6, _>(|_| vec![f32::NAN; n]);
-        let mut times = core::array::from_fn::<_, 6, _>(|_| Vec::new());
+        let mut outputs = core::array::from_fn::<_, 10, _>(|_| vec![f32::NAN; n]);
+        let mut times = core::array::from_fn::<_, 10, _>(|_| Vec::new());
         for r in 0..30 {
-            for i in (0..6).map(|j| (r + j) % 6) {
+            for i in (0..10).map(|j| (r + j) % 10) {
                 let start = Instant::now();
                 match i {
                     0 => run::<K, 0>(&w, &x, &mut outputs[i]),
                     1 => run::<K, 1>(&w, &x, &mut outputs[i]),
                     2 => run::<K, 2>(&w, &x, &mut outputs[i]),
                     4 => run::<K, 3>(&w, &x, &mut outputs[i]),
+                    6..=9 => {
+                        for (src, dst) in w
+                            .chunks_exact(16 * K * 17)
+                            .zip(outputs[i].chunks_exact_mut(16))
+                        {
+                            match i {
+                                6 => raw4::probe::<K, 0>(src, &x, dst),
+                                7 => raw4::probe::<K, 1>(src, &x, dst),
+                                8 => raw4::probe::<K, 2>(src, &x, dst),
+                                _ => raw4::probe::<K, 3>(src, &x, dst),
+                            }
+                        }
+                    }
                     5 => {
                         for (src, dst) in w.chunks(16 * K * 17).zip(outputs[i].chunks_mut(16)) {
                             unsafe {
@@ -1105,10 +1118,18 @@ fn profile_experts() {
             .iter()
             .zip(&outputs[5])
             .all(|(a, b)| a.to_bits() == b.to_bits()));
-        let [old, bias, quad, packed, raw4, ffi] = times.map(|mut t| {
-            t.sort_unstable();
-            (t[11] + t[12]) as f64 / (2 * n) as f64
-        });
+        for v in &outputs[6..] {
+            assert!(outputs[0]
+                .iter()
+                .zip(v)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        let [old, bias, quad, packed, raw4, ffi, base, neg, linear, rows_pf] =
+            times.map(|mut t| {
+                t.sort_unstable();
+                (t[11] + t[12]) as f64 / (2 * n) as f64
+            });
+        println!("prefetch K={K} experts={experts} ns/row base={base:.2} neg={neg:.2} linear={linear:.2} rows={rows_pf:.2}");
         println!(
             "MXFP4 K={K} experts={experts} ns/row old={old:.1} bias={bias:.1} quad={quad:.1} packed={packed:.1} pack_ms={pack_ms:.2} speedup_vs_bias={:.3} raw4={raw4:.1} raw_speedup={:.3} ffi={ffi:.1} active_raw4={}",
             bias / packed, bias / raw4, use_raw4(false)
