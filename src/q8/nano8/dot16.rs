@@ -249,7 +249,7 @@ fn matches_integer_reference_with_tails() {
                     cols
                 ));
             }
-            if (2..=14).contains(&cols) || cols % 8 == 0 {
+            if (2..=16).contains(&cols) || cols % 8 == 0 {
                 let mut z = vec![DotInput::default(); cols * k];
                 assert!(actual
                     .iter()
@@ -499,6 +499,7 @@ fn profile_wide_panel() {
         compare::<12, 4>(rows, k);
         compare::<13, 5>(rows, k);
         compare::<14, 6>(rows, k);
+        compare::<15, 7>(rows, k);
         compare::<16, 8>(rows, k);
     }
 }

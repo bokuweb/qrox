@@ -2821,7 +2821,7 @@ pub unsafe extern "C" fn qrox_dot16_panels8(
     blocks: usize,
     cols: usize,
 ) -> bool {
-    if !matches!(cols, 2..=14 | 16 | 24 | 32) || !valid_dot16(w, rows, stride, blocks, cols) {
+    if !matches!(cols, 2..=16 | 24 | 32) || !valid_dot16(w, rows, stride, blocks, cols) {
         return false;
     }
     #[cfg(all(
