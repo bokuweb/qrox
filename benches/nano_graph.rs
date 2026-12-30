@@ -338,6 +338,28 @@ fn main() {
     }
 }
 
+// Approximate the overlap of a short mixed-prompt run. Assign each
+// expert to consecutive distinct columns, wrapping after column seven.
+fn mixed_routes() -> [usize; 80] {
+    let mut ids = [usize::MAX; 80];
+    let mut pos = 0;
+    let mut id = 0;
+    for (j, count) in [32, 10, 4, 1, 1, 0, 1, 0].into_iter().enumerate() {
+        for _ in 0..count {
+            for _ in 0..=j {
+                ids[(pos % 8) * 10 + pos / 8] = id;
+                pos += 1;
+            }
+            id += 1;
+        }
+    }
+    assert_eq!((pos, id), (80, 49));
+    for row in ids.chunks_exact(10) {
+        assert!(row.iter().enumerate().all(|(i, v)| !row[..i].contains(v)));
+    }
+    ids
+}
+
 // One route per selected expert per token. The eight-token trace has 59
 // singleton, nine double and one triple hits. Exercise both input strides.
 unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
@@ -374,7 +396,9 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
         };
         // Repeat the eight-column route pattern on a disjoint expert bank.
         // Keep the old all-shared 16-column case as a separate best case.
-        for (slot, cols) in WIDTHS.into_iter().chain([16]).enumerate() {
+        let mixed_ids = mixed_routes();
+        for (slot, cols) in WIDTHS.into_iter().chain([16, 8]).enumerate() {
+            let mixed = slot == WIDTHS.len() + 1;
             let shared = slot == WIDTHS.len();
             let g = ggml_new_graph(c);
             let x = ggml_new_tensor_3d(c, 0, k as _, lanes as _, cols as _);
@@ -387,6 +411,7 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
             let ids = ggml_new_tensor_2d(c, 26, 10, cols as _);
             for i in 0..cols * 10 {
                 let id = match cols {
+                    8 if mixed => mixed_ids[i],
                     16 if shared => i % 10,
                     _ => (i / 80) * 69 + if i % 80 == 79 { 0 } else { i % 80 % 69 },
                 };
@@ -434,12 +459,14 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                 t.sort_unstable_by(f64::total_cmp);
                 t[4]
             });
-            if !shared {
+            if slot < WIDTHS.len() {
                 sums[slot][0] += stock * 28.;
                 sums[slot][1] += queue * 28.;
                 sums[slot][2] += (if pack { panel } else { queue }) * 28.;
             }
-            let label = if cols == 16 && !shared {
+            let label = if mixed {
+                "expert_mixed"
+            } else if cols == 16 && !shared {
                 "expert_spread"
             } else {
                 "expert"
