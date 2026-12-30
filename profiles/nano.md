@@ -6592,3 +6592,34 @@ Apple Silicon の CPU、1 層の合成 Nano、4 スレッド、ngram-simple (n=3
 1 回のウォームアップ後、3 回の HTTP 完了時間中央値は 5.872 → 5.717 秒。
 採用は合計 28 → 120、全試行で出力 ID 列が一致した。遅い枠の待ち時間が残る。
 候補を与えた機構試験であり、自由生成や AMD 95B の速度倍率には換算できない。
+
+### JSON Schema の先頭文字による絞り込み
+
+`QROX_GRAMMAR_ASCII=1` で、4,096 候補以上を検査する場合に、
+現在の文法で先頭に来られない ASCII 文字の候補を UTF-8 展開前に棄却する。
+途中の UTF-8 列、トークン単位の規則、非 ASCII から始まる候補は通常処理。
+通過した候補は従来の文法検査にかける。既定は無効。
+
+上と同じ縮小モデル、8 枠、候補なし、温度 0。必須 3 項目の JSON Schema
+（id は 12/34/56、ok は真偽値、name は東京/abc、追加項目なし）。
+1 枠 37 トークン。全枠で出力 ID 列が一致した。既定を先に実行。
+
+| 指標 | 既定 | 絞り込み |
+|---|---:|---:|
+| HTTP 完了時間中央値（初回を除く 3 回） | 7.777 秒 | 5.727 秒 |
+| decode_us 合計の平均（初回込み 4 回） | 2.418 秒 | 2.401 秒 |
+| post_us 合計の平均（同上） | 5.457 秒 | 3.412 秒 |
+
+1 層の合成重みでは文法による再サンプリングが多い。95B の実モデルや
+制約なしの通常生成にこの倍率は適用できない。Nano の 262,144 語彙で
+8 文法、28 状態、7,340,032 件の許可・拒否が一致した。再現手順は以下。
+
+```sh
+set -e
+c++ -std=c++17 -Ibuild/patched/include -Ibuild/patched/ggml/include tests/grammar-mask.cpp \
+  -Lbuild/qrox/bin -Wl,-rpath,"$PWD/build/qrox/bin" -lllama -o build/grammar-mask
+for i in 0 1; do
+  QROX_GRAMMAR_ASCII=$i build/grammar-mask build/nano-fixture.gguf >build/filter-mask-$i
+done
+cmp build/filter-mask-0 build/filter-mask-1
+```

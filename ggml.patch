@@ -2873,6 +2873,57 @@ index 0c7fcf6..c6a2a23 100644
  
      // sequence-set-wise split - each ubatch contains a single sequence-set
      // TODO: extend to support multiple _full_ sequences in the ubatch
+diff --git a/src/llama-grammar.cpp b/src/llama-grammar.cpp
+index feda326..e018461 100644
+--- a/src/llama-grammar.cpp
++++ b/src/llama-grammar.cpp
+@@ -5,6 +5,7 @@
+ #include "llama-sampler.h"
+ 
+ #include <cmath>
++#include <cstdlib>
+ #include <algorithm>
+ #include <cstdint>
+ #include <limits>
+@@ -1696,6 +1697,28 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+         }
+     }
+ 
++    // A nonzero ASCII lead byte is already a complete code point.
++    // Only reject impossible starts. Keep the full validator for survivors.
++    static const bool enabled = [] {
++        const char * opt = std::getenv("QROX_GRAMMAR_ASCII");
++        return opt && opt[0] == '1' && !opt[1];
++    }();
++    bool filter = enabled && cur_p->size >= 4096 && grammar.partial_utf8.n_remain == 0;
++    bool starts[128] = {};
++    if (filter) {
++        for (const auto & stack : grammar.stacks) {
++            if (stack.empty()) continue;
++            const auto * top = stack.back();
++            if (top->type == LLAMA_GRETYPE_TOKEN || top->type == LLAMA_GRETYPE_TOKEN_NOT) {
++                filter = false;
++                break;
++            }
++            for (unsigned c = 1; c < 128; ++c) {
++                starts[c] |= llama_grammar_match_char(top, c).first;
++            }
++        }
++    }
++
+     std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> candidates_decoded;
+     candidates_decoded.reserve(cur_p->size);
+ 
+@@ -1710,7 +1733,8 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+             if (!allow_eog) {
+                 cur_p->data[i].logit = -INFINITY;
+             }
+-        } else if (piece.empty() || piece[0] == 0) {
++        } else if (piece.empty() || piece[0] == 0 ||
++                   (filter && uint8_t(piece[0]) < 128 && !starts[uint8_t(piece[0])])) {
+             cur_p->data[i].logit = -INFINITY;
+         } else {
+             candidates_decoded.push_back(llama_grammar_decode_utf8(piece, grammar.partial_utf8));
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index 21967fd..0a65ea9 100644
 --- a/src/llama-graph.cpp
