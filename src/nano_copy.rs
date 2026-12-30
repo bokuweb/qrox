@@ -6,9 +6,17 @@ const MAX_MATCH: usize = 32;
 // Visit hits newest first to preserve suffix tie breaking and anchor order.
 fn occurrences(h: &[i32], token: i32) -> impl Iterator<Item = usize> + '_ {
     const BLOCK: usize = 32;
-    h.chunks(BLOCK)
-        .enumerate()
+    // An explicit range keeps the standalone server object independent
+    // of the Rust panic runtime used by the generic Chunks iterator.
+    (0..h.len().div_ceil(BLOCK))
         .rev()
+        .map(move |base| {
+            let start = base * BLOCK;
+            (
+                base,
+                h.get(start..h.len().min(start + BLOCK)).unwrap_or_default(),
+            )
+        })
         .filter(move |(_, chunk)| chunk.contains(&token))
         .flat_map(move |(base, chunk)| {
             chunk
@@ -218,8 +226,11 @@ pub fn anchored(h: &[i32], last: i32, depth: usize) -> &[i32] {
         let mut first = None;
         let mut common: &[i32] = &[];
         let mut matches = 0;
-        for i in occurrences(&h[..h.len() - 2], key[0]) {
-            if h[i + 1] != key[1] {
+        let &[first_token, second_token] = key else {
+            continue;
+        };
+        for i in occurrences(&h[..h.len() - 2], first_token) {
+            if h.get(i + 1) != Some(&second_token) {
                 continue;
             }
             let Some(tail) = h.get(i + 2..) else { continue };

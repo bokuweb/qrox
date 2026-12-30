@@ -24,6 +24,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Link the standalone Rust server object without the Rust runtime
+        run: |
+          rustc --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu=native -C panic=abort --emit=obj src/lib.rs -o plan.o
+          echo 'int main(void) { return 0; }' > link.c
+          cc link.c plan.o -o check-link
       - name: Check native kernels and time synthetic projections
         run: |
           lscpu | grep 'Model name'
