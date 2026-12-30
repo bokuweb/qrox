@@ -322,15 +322,11 @@ fn profile_dot_input8() {
                             if prep {
                                 if mode == 1 {
                                     for c in 0..8 {
-                                        for i in 0..k {
-                                            let mut a = DotInput::default();
-                                            qrox_dot16_prepare(
-                                                blocks.as_ptr().add(c * k + i),
-                                                &mut a,
-                                                1,
-                                            );
-                                            z[i * 8 + c] = a;
-                                        }
+                                        prepare8(
+                                            blocks.as_ptr().add(c * k),
+                                            z.as_mut_ptr().add(c),
+                                            k,
+                                        );
                                     }
                                 } else {
                                     qrox_dot16_prepare(blocks.as_ptr(), x.as_mut_ptr(), 8 * k);
@@ -391,5 +387,19 @@ fn profile_dot_input8() {
                 a / b,a/d
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[inline(never)]
+unsafe fn prepare8(src: *const Block, dst: *mut DotInput, n: usize) {
+    for i in 0..n {
+        let b = &*src.add(i);
+        let sum = b.values.iter().map(|&v| v as i32).sum::<i32>();
+        dst.add(i * 8).write(DotInput {
+            values: b.values,
+            scale: b.factor(),
+            bias: -128 * sum,
+        });
     }
 }
