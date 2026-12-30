@@ -31,6 +31,7 @@ extern "C" {
 #[link(name = "ggml-cpu")]
 extern "C" {
     fn qrox_test_repack_type() -> P;
+    fn qrox_fold16(enable: bool);
     fn qrox_head16_available() -> bool;
     fn ggml_cpu_init();
     fn qrox_nano_q8_enabled() -> bool;
@@ -182,15 +183,16 @@ fn main() {
                     ggml_build_forward_expand(g, out);
                     outputs.push(ggml_get_data(out).cast::<f32>());
                 }
-                let mut times = [[0.; 9]; 3];
-                let modes = if pg.is_some() { 3 } else { 2 };
+                let mut times = [[0.; 9]; 4];
+                let modes = if pg.is_some() { 4 } else { 2 };
                 let mut bits = Vec::new();
                 let mut reference = Vec::new();
                 let mut diff = 0f32;
-                for r in 0..11 {
+                for r in 0..12 {
                     for j in 0..modes {
                         let m = (r + j) % modes;
-                        let graph = if m == 2 { pg.unwrap() } else { g };
+                        qrox_fold16(m == 3);
+                        let graph = if m >= 2 { pg.unwrap() } else { g };
                         for key in ["QROX_NANO_HEAD", "QROX_NANO_DENSE"] {
                             std::env::set_var(key, if m == 0 { "0" } else { "1" });
                         }
@@ -198,19 +200,19 @@ fn main() {
                         let now = Instant::now();
                         assert_eq!(ggml_graph_compute_with_ctx(scratch, graph, threads), 0);
                         let ms = now.elapsed().as_secs_f64() * 1000. / copies as f64;
-                        if r >= 2 {
-                            times[m][r - 2] = ms;
+                        if r >= 3 {
+                            times[m][r - 3] = ms;
                         }
                         if r == 0 {
                             for (i, &ptr) in outputs.iter().enumerate() {
-                                let ptr = if m == 2 { packed_outputs[i] } else { ptr };
+                                let ptr = if m >= 2 { packed_outputs[i] } else { ptr };
                                 let y = std::slice::from_raw_parts(ptr, n * cols);
-                                if pg.is_some() && m == 1 && cols <= 8 {
+                                if pg.is_some() && ((m == 1 && cols <= 8) || (m == 2 && cols > 8)) {
                                     bits.extend(y.iter().map(|v| v.to_bits()));
                                 }
                                 // Above eight columns the default path uses ggml's
                                 // own reduction order; compare that with tolerance.
-                                if m == 2 && cols <= 8 {
+                                if (m == 2 && cols <= 8) || m == 3 {
                                     assert!(
                                         y.iter()
                                             .map(|v| v.to_bits())
@@ -238,7 +240,7 @@ fn main() {
                         }
                     }
                 }
-                let [base, rust, panel] = times.map(|mut t| {
+                let [base, rust, prior, panel] = times.map(|mut t| {
                     t.sort_unstable_by(f64::total_cmp);
                     t[4]
                 });
@@ -250,11 +252,11 @@ fn main() {
                             32 => 2,
                             _ => unreachable!(),
                         };
-                        for (sum, t) in body[slot].iter_mut().zip([base, rust, panel]) {
+                        for (sum, t) in body[slot].iter_mut().zip([base, rust, prior, panel]) {
                             *sum += count as f64 * t;
                         }
                     }
-                    println!("graph panel16 k={k} n={n} cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} packed_ms={panel:.4} gain={:.3} abs={diff:.6}",base/panel);
+                    println!("graph panel16 k={k} n={n} cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} prior_ms={prior:.4} packed_ms={panel:.4} gain={:.3} abs={diff:.6}",base/panel);
                 }
                 let Some(slot) = WIDTHS.iter().position(|&w| w == cols) else {
                     continue;
@@ -284,7 +286,7 @@ fn main() {
     }
     for (cols, [stock, rust, panel]) in [1, 8, 32].into_iter().zip(body) {
         if panel > 0.0 {
-            println!("weighted_body16 cols={cols} ggml_ms={stock:.4} rust_ms={rust:.4} packed_ms={panel:.4}");
+            println!("weighted_body16 cols={cols} ggml_ms={stock:.4} rust_ms={rust:.4} prior_ms={prior:.4} packed_ms={panel:.4}");
         }
     }
     let has_packed = unsafe { qrox_head16_available() };
