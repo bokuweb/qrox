@@ -422,15 +422,21 @@ pub fn matvec_blocks4_layout<const K: usize, const ALIGNED: bool>(
     x: &[Input; K],
     y: &mut [f32],
 ) -> bool {
-    matvec_blocks4_impl::<K, ALIGNED, false, 0>(w, x, y)
+    matvec_blocks4_impl::<K, ALIGNED, false, 0, 4>(w, x, y)
 }
 
 /// Keep the four folded integer dots together through both scale products.
 pub fn matvec_blocks4_scales<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
-    matvec_blocks4_impl::<K, false, true, 0>(w, x, y)
+    matvec_blocks4_impl::<K, false, true, 0, 4>(w, x, y)
 }
 
-fn matvec_blocks4_impl<const K: usize, const ALIGNED: bool, const GROUP: bool, const PF: usize>(
+fn matvec_blocks4_impl<
+    const K: usize,
+    const ALIGNED: bool,
+    const GROUP: bool,
+    const PF: usize,
+    const C: usize,
+>(
     w: &[u8],
     x: &[Input; K],
     y: &mut [f32],
@@ -445,7 +451,7 @@ fn matvec_blocks4_impl<const K: usize, const ALIGNED: bool, const GROUP: bool, c
         target_feature = "avx2"
     ))]
     {
-        let seeds = correction_seeds::<K, 4>(x);
+        let seeds = correction_seeds::<K, C>(x);
         #[repr(align(64))]
         struct Aligned<const L: usize>([[i8; 256]; L]);
         let aligned = ALIGNED.then(|| Aligned(core::array::from_fn::<_, K, _>(|i| x[i].q)));
@@ -1279,11 +1285,13 @@ fn profile_q6_stream() {
         let x: [Input; K] = core::array::from_fn(|i| {
             Input::new(0.004, core::array::from_fn(|j| (j * 83 + i * 7) as i8))
         });
-        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 4] = [
-            matvec_blocks4_impl::<K, false, false, 0>,
-            matvec_blocks4_impl::<K, false, false, 1>,
-            matvec_blocks4_impl::<K, false, false, 2>,
-            matvec_blocks4_impl::<K, false, false, 4>,
+        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 6] = [
+            matvec_blocks4_impl::<K, false, false, 0, 4>,
+            matvec_blocks4_impl::<K, false, false, 1, 4>,
+            matvec_blocks4_impl::<K, false, false, 2, 4>,
+            matvec_blocks4_impl::<K, false, false, 4, 4>,
+            matvec_blocks4_impl::<K, false, false, 0, 2>,
+            matvec_blocks4_impl::<K, false, false, 0, 0>,
         ];
         let mut y = vec![0.; rows];
         let mut reference = y.clone();
@@ -1298,10 +1306,10 @@ fn profile_q6_stream() {
             }
         }
         for count in [1, 128] {
-            let mut times = [[0u128; 15]; 4];
+            let mut times = [[0u128; 15]; 6];
             for r in 0..18 {
-                for j in 0..4 {
-                    let m = (r + j) % 4;
+                for j in 0..modes.len() {
+                    let m = (r + j) % modes.len();
                     let start = Instant::now();
                     for i in 0..128 {
                         let offset = (i % count) * size;
@@ -1321,7 +1329,9 @@ fn profile_q6_stream() {
                 a.sort_unstable();
                 a[7]
             });
-            std::println!("q6_stream K={K} count={count} lookahead=0,1,2,4 ns={med:?}");
+            std::println!(
+                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias ns={med:?}"
+            );
         }
     }
     run::<2>();
