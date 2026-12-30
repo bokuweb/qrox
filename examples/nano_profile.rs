@@ -17,6 +17,7 @@ struct Graph {
     down: u64,
     dense: u64,
     head: u64,
+    head_width: Option<i64>,
     read: Option<u64>,
 }
 fn parse(reader: impl BufRead) -> io::Result<BTreeMap<String, Vec<Graph>>> {
@@ -127,6 +128,19 @@ fn parse_with_reuse(
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(invalid)?;
                 if g.cpu.replace(us).is_some() || fields.next().is_some() {
+                    return Err(invalid());
+                }
+            }
+            Some("QROX_NANO_HEAD_WIDTH") => {
+                let width = fields
+                    .next()
+                    .and_then(|w| w.parse::<i64>().ok())
+                    .ok_or_else(invalid)?;
+                if width < -1
+                    || width == 0
+                    || fields.next().is_some()
+                    || g.head_width.replace(width).is_some()
+                {
                     return Err(invalid());
                 }
             }
@@ -701,6 +715,33 @@ fn budget(reader: impl BufRead, prompt: u64, target_ms: f64) -> io::Result<()> {
     Ok(())
 }
 
+// Keep graphs without logits in the denominator. Dense graph widths may
+// include prompt positions whose logits were never requested.
+fn head_times(groups: &BTreeMap<String, Vec<Graph>>) -> (u64, BTreeMap<i64, (usize, u64)>) {
+    let mut times = BTreeMap::new();
+    let mut total = 0;
+    for g in groups.values().flatten() {
+        total += g.us;
+        if g.head_width.is_some() || g.head > 0 {
+            let row = times.entry(g.head_width.unwrap_or(0)).or_insert((0, 0));
+            row.0 += 1;
+            row.1 += g.head;
+        }
+    }
+    (total, times)
+}
+
+#[test]
+fn head_columns_are_independent_of_graph_width() {
+    let trace = "QROX_GRAPH_BEGIN\nQROX_NANO_HEAD_WIDTH 19\nQROX_OP Q8_OTHER_B7_PLUS 1 70\nQROX_OP Q8_OUTPUT_B7_PLUS 1 10\nQROX_GRAPH_END\nQROX_GRAPH_BEGIN\nQROX_OP Q8_OTHER_B1 1 15\nQROX_OP Q8_OUTPUT_B1 1 5\nQROX_GRAPH_END\n";
+    let groups = parse(trace.as_bytes()).unwrap();
+    let (total, times) = head_times(&groups);
+    assert_eq!(total, 100);
+    assert_eq!(times[&19], (1, 10));
+    assert_eq!(times[&0], (1, 5));
+    assert!(parse(trace.replace("WIDTH 19", "WIDTH 0").as_bytes()).is_err());
+}
+
 fn main() -> io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--budget") {
         let invalid = || {
@@ -872,21 +913,50 @@ fn main() -> io::Result<()> {
         }
         return Ok(());
     }
-    println!("up_calls width graphs mean_ms up_pct down_pct dense_pct head_pct read_MiB_per_graph expert_only_ceiling cpu_cores");
-    let groups = if std::env::args().nth(1).as_deref() == Some("--decode") {
+    let heads = std::env::args().nth(1).as_deref() == Some("--heads");
+    let groups = if heads || std::env::args().nth(1).as_deref() == Some("--decode") {
         let prompt = std::env::args()
             .nth(2)
             .and_then(|v| v.parse().ok())
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "expected --decode PROMPT_COLUMNS",
+                    "expected --decode or --heads followed by PROMPT_COLUMNS",
                 )
             })?;
         parse_phase(io::stdin().lock(), Some(prompt))?
     } else {
         parse(io::stdin().lock())?
     };
+    if heads {
+        let (total, times) = head_times(&groups);
+        println!("head_columns graphs head_ms all_ops_pct");
+        let complete = !times.is_empty() && times.keys().all(|&w| w > 0);
+        let mut wide = 0;
+        for (width, (graphs, us)) in times {
+            if (17..=64).contains(&width) {
+                wide += us;
+            }
+            let label = match width {
+                -1 => "mixed".into(),
+                0 => "unknown".into(),
+                _ => width.to_string(),
+            };
+            println!(
+                "{label} {graphs} {:.3} {:.3}",
+                us as f64 / 1000.,
+                100. * us as f64 / total as f64
+            );
+        }
+        let ceiling = if complete && wide < total {
+            format!("{:.4}", total as f64 / (total - wide) as f64)
+        } else {
+            "unknown".into()
+        };
+        println!("head_17_64_us={wide} all_ops_us={total} head_17_64_ceiling={ceiling}");
+        return Ok(());
+    }
+    println!("up_calls width graphs mean_ms up_pct down_pct dense_pct head_pct read_MiB_per_graph expert_only_ceiling cpu_cores");
     for (width, rows) in groups {
         let sum = |f: fn(&Graph) -> u64| rows.iter().map(f).sum::<u64>() as f64;
         let n = rows.len();

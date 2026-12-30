@@ -943,7 +943,7 @@ index 72a7519..0ff2d02 100644
      const int qk = QK8_0;
      const int nb = n / qk;
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index a645f2b..70d595f 100644
+index a645f2b..74541e3 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1,6 +1,10 @@
@@ -1661,7 +1661,7 @@ index a645f2b..70d595f 100644
 +        if (trace) {
 +            int key=node->op;
 +            if (key==GGML_OP_MUL_MAT_ID) key=qrox_expert_key(&stats,node,n_fused,trace_types);
-+            if (key==GGML_OP_MUL_MAT) key=node->src[0]->type==GGML_TYPE_Q8_0 ? qrox_dense_key(node) : qrox_mm_key(&stats,node->src[0]);
++            if (key==GGML_OP_MUL_MAT) key=node->src[0]->type==GGML_TYPE_Q8_0 ? qrox_dense_key(&stats,node) : qrox_mm_key(&stats,node->src[0]);
 +            stats.calls[key]++;
 +            if(node_n+1<cgraph->n_nodes) {
 +                const int64_t elapsed = ggml_time_us()-start_us;

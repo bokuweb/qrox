@@ -37,6 +37,7 @@ enum { QROX_WIDTHS=7, QROX_DENSE_START=GGML_OP_COUNT+3, QROX_MM_START=QROX_DENSE
 struct qrox_stats {
     struct qrox_io io;
     int advised, failed;
+    int64_t nano_head_width;
     int placement[2][3];
     int64_t us[QROX_GROUPS];
     int calls[QROX_GROUPS];
@@ -69,9 +70,13 @@ static int qrox_mm_key(struct qrox_stats *stats, const struct ggml_tensor *w) {
     }
     return GGML_OP_MUL_MAT;
 }
-static int qrox_dense_key(const struct ggml_tensor *node) {
+static int qrox_dense_key(struct qrox_stats *stats, const struct ggml_tensor *node) {
     const int64_t k=node->src[0]->ne[0], rows=node->src[0]->ne[1];
     const int64_t n=ggml_nrows(node->src[1]);
+    if (k==3072 && rows==262144) {
+        const int64_t prev=stats->nano_head_width;
+        stats->nano_head_width=(!prev || prev==n) ? n : -1;
+    }
     int shape=5;
     if ((k==2048 && rows==248320) || (k==3072 && rows==262144)) shape=0;
     else if (k==2048 && rows==12288) shape=1;
@@ -91,6 +96,8 @@ static void qrox_report(const struct qrox_stats *stats) {
         const int *g=stats->placement[0], *d=stats->placement[1];
         fprintf(stderr,"QROX_BANKS %d %d %d %d %d %d\n",g[0],g[1],g[2],d[0],d[1],d[2]);
     }
+    if(stats->nano_head_width)
+        fprintf(stderr,"QROX_NANO_HEAD_WIDTH %lld\n",(long long)stats->nano_head_width);
     if(stats->advised) fprintf(stderr,"QROX_READAHEAD %d %d\n",stats->advised,stats->failed);
     if(after.valid && after.cpu_us>=before.cpu_us)
         fprintf(stderr,"QROX_CPU_US %llu\n",(unsigned long long)(after.cpu_us-before.cpu_us));
