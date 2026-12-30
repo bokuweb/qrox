@@ -1060,6 +1060,32 @@ fn single_waves_cover_both_projections() {
     assert_eq!(jobs, original);
 }
 
+#[test]
+fn single_wave_ideal_makespan() {
+    // Scheduling model only: identical workers, one time unit per 16 rows,
+    // no launch, memory or synchronization costs.
+    fn finish(parts: &[u32], tiles: u32) -> u32 {
+        let mut workers = [0; 32];
+        for &n in parts {
+            for i in 0..n {
+                let worker = workers.iter_mut().min().unwrap();
+                *worker += (i + 1) * tiles / n - i * tiles / n;
+            }
+        }
+        *workers.iter().max().unwrap()
+    }
+
+    let counts = [1; 10];
+    for (tiles, baseline, equal) in [(256, 87, 80), (48, 16, 15)] {
+        let mut jobs = [0; 10];
+        assert_eq!(expert_tasks(&counts, tiles, 32, &mut jobs), 260);
+        assert_eq!(finish(&jobs, tiles), baseline);
+        assert_eq!(single_waves(&counts, tiles, 32, &mut jobs), 160);
+        assert_eq!(finish(&jobs, tiles), equal);
+        assert_eq!(equal * 32, tiles * 10);
+    }
+}
+
 // Retain fine-grained work at the end of the shared queue. Round up
 // separately for each expert so no non-empty route can disappear.
 #[cfg(test)]
