@@ -2548,7 +2548,7 @@ pub unsafe extern "C" fn qrox_head16_pair(
         target_feature = "fma"
     ))]
     {
-        nano8::head16::project_impl::<2, false>(
+        nano8::head16::project_batch(
             core::slice::from_raw_parts(w.cast(), rows / 16),
             [&*x.cast(), &*x.add(96).cast()],
             [

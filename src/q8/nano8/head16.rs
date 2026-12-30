@@ -26,44 +26,27 @@ pub(in crate::q8) fn pack(w: &[Block], panels: &mut [Panel]) {
 }
 
 pub(in crate::q8) fn project(panels: &[Panel], x: &[Block; K], out: &mut [f32]) {
-    if panels.len() >= 8 {
-        project_impl::<1, true>(panels, [x], [out]);
-    } else {
-        project_impl::<1, false>(panels, [x], [out]);
-    }
+    project_batch(panels, [x], [out]);
 }
 
-pub(in crate::q8) fn project_impl<const C: usize, const PREP: bool>(
+pub(in crate::q8) fn project_batch<const C: usize>(
     panels: &[Panel],
     x: [&[Block; K]; C],
     out: [&mut [f32]; C],
 ) {
-    // Reuse the 96 signed-dot corrections across panels of one worker.
-    // A batched call normally receives just one panel, so skip that pass.
-    let prepared = if PREP { Some(x.map(prepare)) } else { None };
     let mut chunks = out.map(|y| y.chunks_exact_mut(ROWS));
     for p in panels {
         unsafe {
             let mut sums = [[_mm512_setzero_ps(); 8]; C];
             for k in 0..K {
                 let factors = _mm512_cvtph_ps(_mm256_load_si256(p.scales[k].as_ptr().cast()));
-                let inputs = core::array::from_fn::<_, C, _>(|c| {
-                    let (v, bias, d) = if let Some(cache) = &prepared {
-                        let b = &cache[c][k];
-                        (
-                            _mm256_loadu_si256(b.values.as_ptr().cast()),
-                            _mm256_loadu_si256(b.correction.as_ptr().cast()),
-                            b.scale,
-                        )
-                    } else {
-                        let b = &x[c][k];
-                        let v = _mm256_loadu_si256(b.values.as_ptr().cast());
-                        (v, b.bias(v), b.factor())
-                    };
+                let inputs = x.map(|col| {
+                    let b = &col[k];
+                    let v = _mm256_loadu_si256(b.values.as_ptr().cast());
                     (
                         _mm512_broadcast_i64x4(v),
-                        _mm512_broadcast_i64x4(bias),
-                        _mm512_mul_ps(_mm512_set1_ps(d), factors),
+                        _mm512_broadcast_i64x4(b.bias(v)),
+                        _mm512_mul_ps(_mm512_set1_ps(b.factor()), factors),
                     )
                 });
                 for i in 0..8 {
