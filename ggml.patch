@@ -2876,7 +2876,7 @@ index 0c7fcf6..c6a2a23 100644
      // sequence-set-wise split - each ubatch contains a single sequence-set
      // TODO: extend to support multiple _full_ sequences in the ubatch
 diff --git a/src/llama-grammar.cpp b/src/llama-grammar.cpp
-index feda326..e018461 100644
+index feda326..54bfdcc 100644
 --- a/src/llama-grammar.cpp
 +++ b/src/llama-grammar.cpp
 @@ -5,6 +5,7 @@
@@ -2887,7 +2887,16 @@ index feda326..e018461 100644
  #include <algorithm>
  #include <cstdint>
  #include <limits>
-@@ -1696,6 +1697,28 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+@@ -1681,6 +1682,8 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
+     return new llama_grammar(grammar);
+ }
+ 
++extern "C" void qrox_grammar_range(uint8_t *, uint32_t, uint32_t);
++
+ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
+     GGML_ASSERT(grammar.vocab != nullptr);
+ 
+@@ -1696,6 +1699,49 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
          }
      }
  
@@ -2897,8 +2906,16 @@ index feda326..e018461 100644
 +        const char * opt = std::getenv("QROX_GRAMMAR_ASCII");
 +        return opt && opt[0] == '1' && !opt[1];
 +    }();
-+    bool filter = enabled && cur_p->size >= 4096 && grammar.partial_utf8.n_remain == 0;
-+    bool starts[128] = {};
++    static const bool wide = [] {
++        const char * opt = std::getenv("QROX_GRAMMAR_UTF8");
++        return opt && opt[0] == '1' && !opt[1];
++    }();
++    bool filter = (enabled || wide) && cur_p->size >= 4096 && grammar.partial_utf8.n_remain == 0;
++    uint8_t starts[256] = {};
++    // An empty stack can accept a noncanonical encoding of the NUL sentinel.
++    // Fall back to ASCII if no positive range initialized the wide table.
++    bool ascii_only = !wide;
++    bool have_range = false;
 +    if (filter) {
 +        for (const auto & stack : grammar.stacks) {
 +            if (stack.empty()) continue;
@@ -2907,22 +2924,35 @@ index feda326..e018461 100644
 +                filter = false;
 +                break;
 +            }
++            if (wide && top->type == LLAMA_GRETYPE_CHAR) {
++                have_range = true;
++                do {
++                    const uint32_t lo = top->value;
++                    ++top;
++                    const uint32_t hi = top->type == LLAMA_GRETYPE_CHAR_RNG_UPPER ? (top++)->value : lo;
++                    qrox_grammar_range(starts, lo, hi);
++                } while (top->type == LLAMA_GRETYPE_CHAR_ALT);
++                continue;
++            }
++            // Inverse ranges and wildcards need the full non-ASCII validator.
++            ascii_only = true;
 +            for (unsigned c = 1; c < 128; ++c) {
 +                starts[c] |= llama_grammar_match_char(top, c).first;
 +            }
 +        }
 +    }
 +
++    ascii_only |= !have_range;
      std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> candidates_decoded;
      candidates_decoded.reserve(cur_p->size);
  
-@@ -1710,7 +1733,8 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+@@ -1710,7 +1756,8 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
              if (!allow_eog) {
                  cur_p->data[i].logit = -INFINITY;
              }
 -        } else if (piece.empty() || piece[0] == 0) {
 +        } else if (piece.empty() || piece[0] == 0 ||
-+                   (filter && uint8_t(piece[0]) < 128 && !starts[uint8_t(piece[0])])) {
++                   (filter && (!ascii_only || uint8_t(piece[0]) < 128) && !starts[uint8_t(piece[0])])) {
              cur_p->data[i].logit = -INFINITY;
          } else {
              candidates_decoded.push_back(llama_grammar_decode_utf8(piece, grammar.partial_utf8));

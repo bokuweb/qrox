@@ -1,6 +1,7 @@
 #![no_std]
 
 pub mod expert;
+mod grammar;
 pub mod iq4;
 pub mod mxfp4;
 pub mod nano_copy;
