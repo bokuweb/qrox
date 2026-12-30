@@ -9,7 +9,8 @@ pub(super) unsafe fn project<const K: usize>(
     scales: &[f32; K],
 ) -> [f32; 4] {
     unsafe {
-        project_many::<K, 1, 0, 0, false>(tile, [x], core::array::from_ref(scales), &[], &[])[0]
+        project_many::<false, K, 1, 0, 0, false>(tile, [x], core::array::from_ref(scales), &[], &[])
+            [0]
     }
 }
 
@@ -120,7 +121,7 @@ fn prepared_panel<
         };
         let ahead = weights.get(next * bytes..(next + 1) * bytes).unwrap_or(&[]);
         let v = unsafe {
-            project_many::<K, 1, MODE, PF, EXPANDED>(tile, [&[]], &[[0.; K]], ahead, groups)
+            project_many::<false, K, 1, MODE, PF, EXPANDED>(tile, [&[]], &[[0.; K]], ahead, groups)
         };
         y.copy_from_slice(&v[0]);
     }
@@ -129,7 +130,13 @@ fn prepared_panel<
 // Keep per-column Q8 permutations and corrections live across a worker's
 // row range. The routed destinations need not be adjacent.
 #[inline(never)]
-unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>(
+unsafe fn shared<
+    const INTERLEAVE: bool,
+    const K: usize,
+    const G: usize,
+    const N: usize,
+    const MODE: u8,
+>(
     w: *const u8,
     inputs: *const *const Block,
     outputs: *const *mut f32,
@@ -148,7 +155,8 @@ unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>
             let x = &*(*inputs.add(c)).cast::<[Block; K]>();
             for (g, block) in x.as_chunks::<4>().0.iter().enumerate() {
                 let scales: [f32; 4] = core::array::from_fn(|i| block[i].factor());
-                ptr.add(c * G + g).write(group::<MODE>(block, &scales, 0));
+                ptr.add(if INTERLEAVE { g * N + c } else { c * G + g })
+                    .write(group::<MODE>(block, &scales, 0));
             }
         }
         // Exactly K/4 groups were written for each of the N columns.
@@ -157,7 +165,7 @@ unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>
         let bytes = 4 * K * 17;
         for (r, tile) in weights.chunks_exact(bytes).enumerate() {
             let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
-            let v = project_many::<K, N, MODE, 2, false>(
+            let v = project_many::<INTERLEAVE, K, N, MODE, 2, false>(
                 tile,
                 [&[]; N],
                 &[[0.; K]; N],
@@ -179,6 +187,16 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
+    shared_layout::<false>(w, inputs, outputs, n, k, cols)
+}
+unsafe fn shared_layout<const INTERLEAVE: bool>(
+    w: *const u8,
+    inputs: *const *const Block,
+    outputs: *const *mut f32,
+    n: usize,
+    k: usize,
+    cols: usize,
+) -> bool {
     if !super::use_raw4()
         || n == 0
         || n % 16 != 0
@@ -189,9 +207,9 @@ pub(super) unsafe fn shared_job(
     macro_rules! run {
         ($k:literal,$g:literal,$n:literal) => {{
             if super::raw4_cpu(false) {
-                shared::<$k, $g, $n, 7>(w, inputs, outputs, n)
+                shared::<INTERLEAVE, $k, $g, $n, 7>(w, inputs, outputs, n)
             } else {
-                shared::<$k, $g, $n, 6>(w, inputs, outputs, n)
+                shared::<INTERLEAVE, $k, $g, $n, 6>(w, inputs, outputs, n)
             }
         }};
     }
@@ -295,6 +313,7 @@ unsafe fn job_mode<const MODE: u8, const PF: u8, const EXPANDED: bool>(
 
 #[inline(always)]
 unsafe fn project_many<
+    const INTERLEAVE: bool,
     const K: usize,
     const N: usize,
     const MODE: u8,
@@ -399,7 +418,11 @@ unsafe fn project_many<
                     corr,
                     factors,
                 } = if MODE >= 5 {
-                    *prepared.get_unchecked(col * (K / 4) + k / 4)
+                    *prepared.get_unchecked(if INTERLEAVE {
+                        k / 4 * N + col
+                    } else {
+                        col * (K / 4) + k / 4
+                    })
                 } else {
                     group::<MODE>(x, &scales[col], k)
                 };
@@ -458,7 +481,7 @@ pub(super) unsafe fn batch<const N: usize, const K: usize>(
             core::array::from_fn(|c| core::array::from_fn(|k| xs[c].get_unchecked(k).factor()));
         for r in (0..n).step_by(4) {
             let tile = core::slice::from_raw_parts(w.add(r * K * 17), 4 * K * 17);
-            let ys = project_many::<K, N, 0, 0, false>(tile, xs, &scales, &[], &[]);
+            let ys = project_many::<false, K, N, 0, 0, false>(tile, xs, &scales, &[], &[]);
             for (c, y) in ys.iter().enumerate() {
                 core::ptr::copy_nonoverlapping(y.as_ptr(), dst.add(c * 16 + r), 4);
             }
@@ -633,7 +656,7 @@ pub(super) fn panel<const K: usize, const MODE: u8>(
     {
         let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
         let v = unsafe {
-            project_many::<K, 1, MODE, 0, false>(
+            project_many::<false, K, 1, MODE, 0, false>(
                 tile,
                 [x],
                 core::array::from_ref(&scales),
@@ -1140,16 +1163,17 @@ fn profile_queue32() {
         let inputs = x.each_ref().map(|v| v.as_ptr());
         let mut y = vec![0f32; rows * cols.iter().sum::<usize>()];
         let mut reference = Vec::new();
-        let mut times = [[[0u64; 3]; 21]; 5];
+        let mut times = [[[0u64; 3]; 21]; 2];
+        let mut widths = [[[0u64; 8]; 21]; 2];
         let mut seed = 123456789u32;
         for rep in 0..24 {
             for i in 1..cols.len() {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 cols.swap(i, seed as usize % (i + 1));
             }
-            for order in 0..5 {
-                let mode = (rep + order) % 5;
-                let factor = [8, 6, 4, 3, 2][mode];
+            for order in 0..2 {
+                let mode = (rep + order) % 2;
+                let factor = 8;
                 let counts: Vec<_> = cols.iter().map(|&v| v as i64).collect();
                 let mut parts = vec![0; cols.len()];
                 let jobs = super::expert_tasks(&counts, (rows / 16) as u32, 4 * factor, &mut parts);
@@ -1174,10 +1198,31 @@ fn profile_queue32() {
                             if n == 1 {
                                 assert!(job(ptr, inputs[0], out[0], len, K));
                             } else {
-                                assert!(shared_job(ptr, inputs.as_ptr(), out.as_ptr(), len, K, n));
+                                if mode == 0 {
+                                    assert!(shared_job(
+                                        ptr,
+                                        inputs.as_ptr(),
+                                        out.as_ptr(),
+                                        len,
+                                        K,
+                                        n
+                                    ));
+                                } else {
+                                    assert!(shared_layout::<true>(
+                                        ptr,
+                                        inputs.as_ptr(),
+                                        out.as_ptr(),
+                                        len,
+                                        K,
+                                        n
+                                    ));
+                                }
                             }
                         }
                         let elapsed = start.elapsed().as_nanos() as u64;
+                        if rep >= 3 {
+                            widths[mode][rep - 3][n - 1] += elapsed;
+                        }
                         let worker = workers.iter_mut().min().unwrap();
                         *worker += elapsed;
                     }
@@ -1202,13 +1247,24 @@ fn profile_queue32() {
             }
         }
         for (mode, samples) in times.into_iter().enumerate() {
+            for c in 0..8 {
+                let mut t = widths[mode].map(|v| v[c]);
+                t.sort_unstable();
+                if t[10] > 0 {
+                    println!(
+                        "layout k={K} single={single} mode={mode} n={} ns={}",
+                        c + 1,
+                        t[10]
+                    );
+                }
+            }
             let mut work = samples.map(|s| s[0]);
             work.sort_unstable();
             let mut end = samples.map(|s| s[1]);
             end.sort_unstable();
             println!(
-                "queue32 K={K} single={single} factor={} tasks={} work_ns={} estimated_ns={}",
-                [8, 6, 4, 3, 2][mode],
+                "queue32 mode={mode} K={K} single={single} factor={} tasks={} work_ns={} estimated_ns={}",
+                8,
                 samples[0][2],
                 work[10],
                 end[10]
