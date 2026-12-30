@@ -2,7 +2,7 @@
 
 現在の目標は [Mistral 5 Nano（NemoChonk Nano 95B A7B MXFP4）](profiles/nano.md) の CPU 推論で、標準 llama.cpp に対して **単独生成と 8 並列の合計スループットの両方で 4 倍** を達成すること。未達。サーバーは llama.cpp ベースで、Rust 製の Expert 演算と出力層は実験オプション。
 
-## Qwen4 の既存実装と旧目標
+## Qwen4 の高速化目標
 
 [開発目標](GOAL.md) は Rust で推論本体を自作すること。Rust 単体でトークン ID から単独・6系列の連続生成ができる。サーバーでは llama.cpp に一部の Rust 演算を組み込んで検証している。
 

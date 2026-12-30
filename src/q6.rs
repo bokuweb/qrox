@@ -415,6 +415,16 @@ pub fn matvec_blocks4<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -
     matvec_blocks4_layout::<K, false>(w, x, y)
 }
 
+/// Experimental streaming projection for single-column Qwen experts.
+/// K=2 uses packed corrections. K=8 prefetches four rows ahead.
+pub fn matvec_stream<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
+    match K {
+        2 => matvec_blocks4_impl::<K, false, false, 0, 2>(w, x, y),
+        8 => matvec_blocks4_impl::<K, false, false, 4, 4>(w, x, y),
+        _ => false,
+    }
+}
+
 /// Optionally gather just the activation bytes once per projection so each
 /// 512-bit VNNI operand occupies one cache line despite Input's 292-byte stride.
 pub fn matvec_blocks4_layout<const K: usize, const ALIGNED: bool>(
@@ -554,6 +564,9 @@ fn blocks4_matches_single() {
             let data = &w[..n * K * 210];
             assert!(matvec::<true>(data, &x, &mut expected[..n]));
             assert!(matvec_blocks4(data, &x, &mut actual[..n]));
+            assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            actual.fill(0.);
+            assert!(matvec_stream(data, &x, &mut actual[..n]));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
             actual.fill(0.);
             assert!(matvec_blocks4_scales(data, &x, &mut actual[..n]));
