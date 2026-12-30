@@ -384,7 +384,13 @@ unsafe fn project_many<
                     } else {
                         (i * K + k) * 17
                     };
-                    _mm_prefetch::<_MM_HINT_T0>(ahead.as_ptr().add(offset).cast());
+                    let ptr = ahead.as_ptr().add(offset).cast();
+                    match PF {
+                        7 => _mm_prefetch::<_MM_HINT_T1>(ptr),
+                        8 => _mm_prefetch::<_MM_HINT_T2>(ptr),
+                        9 => _mm_prefetch::<_MM_HINT_NTA>(ptr),
+                        _ => _mm_prefetch::<_MM_HINT_T0>(ptr),
+                    }
                 }
             }
             // Four 68-byte groups span 272 bytes. Issue a fifth hint
@@ -888,6 +894,9 @@ fn profile_queue() {
             }
             for kernel in [
                 job,
+                trial_job::<7, 0>,
+                trial_job::<8, 0>,
+                trial_job::<9, 0>,
                 trial_job::<6, 0>,
                 trial_job::<2, 1>,
                 trial_job::<2, 2>,
@@ -925,10 +934,10 @@ fn profile_queue() {
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        // Mode 22 repeats the current kernel after both trials. For modes
-        // 18..=22, consecutive rounds advance MODES - 1 copies because
+        // Modes 18 and 25 bracket the trials with the current kernel. For modes
+        // 18..=25, consecutive rounds advance MODES - 1 copies because
         // the starting mode rotates. Visit every backing buffer.
-        const MODES: usize = 23;
+        const MODES: usize = 26;
         assert_ne!((MODES - 1) % copies, 0); // copies is prime (3 or 13)
         let mut times = [[0.; 15]; MODES];
         thread::scope(|scope| {
@@ -985,7 +994,10 @@ fn profile_queue() {
                                             let kernel = match mode {
                                                 9 => job_mode::<6, 0, false, 0>,
                                                 10 => job_mode::<7, 0, false, 0>,
-                                                11 | 18 | 22 => self::job,
+                                                11 | 18 | 25 => self::job,
+                                                22 => trial_job::<7, 0>,
+                                                23 => trial_job::<8, 0>,
+                                                24 => trial_job::<9, 0>,
                                                 19 => trial_job::<6, 0>,
                                                 20 => trial_job::<2, 1>,
                                                 21 => trial_job::<2, 2>,
@@ -1056,12 +1068,13 @@ fn profile_queue() {
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, line_ms, shuffle_ms, mixed_ms, control_ms] =
+        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, line_ms, shuffle_ms, mixed_ms, t1, t2, nta, control_ms] =
             times.map(|mut t| {
                 t.sort_by(f64::total_cmp);
                 t[7]
             });
         let mb = (experts * tiles * K * 272) as f64 / 1e6;
+        println!("cache K={K} experts={experts} partitions={partitions} current={shared_ms:.4} t1={t1:.4} t2={t2:.4} nta={nta:.4} control={control_ms:.4}");
         println!("lookup K={K} experts={experts} partitions={partitions} current={shared_ms:.4} shuffle={shuffle_ms:.4} mixed={mixed_ms:.4} control={control_ms:.4}");
         println!("lines K={K} experts={experts} partitions={partitions} current={shared_ms:.4} contiguous={line_ms:.4} gain={:.3}",shared_ms/line_ms);
         println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3} shared={shared_ms:.3} gain={:.3}", mb/scan_ms,mb/selected,selected/shared_ms);
