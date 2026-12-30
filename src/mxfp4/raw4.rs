@@ -38,9 +38,9 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8>(
         let mut sums = [_mm_setzero_ps(); N];
         for k in (0..K).step_by(4) {
             // The optional slice contains exactly the next four rows of this job.
-            if MODE >= 2 && ahead.len() == 4 * K * 17 {
+            if (MODE == 2 || MODE == 3 || (MODE == 4 && K == 128)) && ahead.len() == 4 * K * 17 {
                 for i in 0..4 {
-                    let offset = if MODE == 2 {
+                    let offset = if MODE != 3 {
                         (k + i) * 17 * 4
                     } else {
                         (i * K + k) * 17
@@ -78,6 +78,24 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8>(
                 let x = xs[col];
                 let mut sum = sums[col];
                 let load = |off: usize| {
+                    if MODE == 4 {
+                        // Four Q8 blocks occupy 136 bytes. For either half, load
+                        // two 64-byte windows 68 bytes apart, skipping scales.
+                        let p = x.as_ptr().add(k).cast::<u8>().add(2 + off);
+                        let idx =
+                            core::mem::transmute::<[u8; 64], __m512i>(core::array::from_fn(|i| {
+                                (i / 32 * 64 + i % 32 / 16 * 34 + i % 16) as u8
+                            }));
+                        // The final window must end at byte 136. Shift each
+                        // pair back 14 bytes for the upper half only.
+                        let shift = if off == 0 { 0 } else { 14 };
+                        let idx = _mm512_add_epi8(idx, _mm512_set1_epi8(shift as i8));
+                        return _mm512_permutex2var_epi8(
+                            _mm512_loadu_si512(p.sub(shift).cast()),
+                            idx,
+                            _mm512_loadu_si512(p.add(68 - shift).cast()),
+                        );
+                    }
                     let part = |i: usize| {
                         _mm_loadu_si128(x.get_unchecked(k + i).values.as_ptr().add(off).cast())
                     };
@@ -286,6 +304,7 @@ fn profile_queue() {
                 }
                 (1, 1) => super::tile::<K, 3>(w, &x[0], &mut y[..16]),
                 (3, 1) => panel::<K, 1>(w, &x[0], &mut y[..16]),
+                (5, 1) => panel::<K, 4>(w, &x[0], &mut y[..16]),
                 (4, 1) => panel::<K, 3>(w, &x[0], &mut y[..16]),
                 (_, 1) => super::qrox_rust_mxfp4(w.as_ptr(), ptrs[0], y.as_mut_ptr(), 16, K),
                 _ => super::qrox_mxfp4_batch(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr(), 16, K, n),
@@ -322,7 +341,7 @@ fn profile_queue() {
         for n in 1..=3 {
             let mut expected = [-1.; 48];
             project_tile(0, &w[..K * 272], &x, &mut expected, n);
-            for mode in 1..=4 {
+            for mode in 1..=5 {
                 let mut got = [-1.; 48];
                 project_tile(mode, &w[..K * 272], &x, &mut got, n);
                 assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
@@ -330,15 +349,15 @@ fn profile_queue() {
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        let mut times = [[0.; 15]; 5];
+        let mut times = [[0.; 15]; 6];
         thread::scope(|scope| {
             for tid in 0..threads {
                 let (sync, next, w, x) = (&sync, &next, &w, &x);
                 scope.spawn(move || {
                     let mut y = [0.; 48];
                     for r in 0..18 {
-                        for j in 0..5 {
-                            let mode = (r + j) % 5;
+                        for j in 0..6 {
+                            let mode = (r + j) % 6;
                             sync.wait();
                             let mut job = tid as u32;
                             let mut start = 0;
@@ -372,22 +391,22 @@ fn profile_queue() {
                 });
             }
             for r in 0..18 {
-                for j in 0..5 {
+                for j in 0..6 {
                     next.store(threads as u32, Relaxed);
                     let start = Instant::now();
                     sync.wait();
                     sync.wait();
                     if r >= 3 {
-                        times[(r + j) % 5][r - 3] = start.elapsed().as_secs_f64() * 1e3;
+                        times[(r + j) % 6][r - 3] = start.elapsed().as_secs_f64() * 1e3;
                     }
                 }
             }
         });
-        let [old, direct, ffi, neg, rows] = times.map(|mut t| {
+        let [old, direct, ffi, neg, rows, perm] = times.map(|mut t| {
             t.sort_by(f64::total_cmp);
             t[7]
         });
-        println!("direct_queue K={K} experts={experts} workers={threads} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
+        println!("direct_queue K={K} experts={experts} workers={threads} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
     }
     for mixed in [false, true] {
         bench::<24>(mixed);
