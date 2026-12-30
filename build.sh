@@ -19,7 +19,8 @@ fi
 test "$(git -C "$fast" rev-parse HEAD)" = "$rev"
 # Upgrade the original generated worktree only if its diff is known verbatim.
 old=$(git -C "$fast" diff HEAD | git hash-object --stdin)
-if [[ $old == 5c776da0420049262dc6edd8912a0f50706683c5 ||
+if [[ $old == 0cd75a275fae7f9d5dd63a0ee2e9e1c5934ce360 ||
+      $old == 5c776da0420049262dc6edd8912a0f50706683c5 ||
       $old == e6a4147f8dda1883ff600f5eaabafa0d93ae474b ||
       $old == 89e0e0f73abb0d268370ea2aa16337e4d4604887 ||
       $old == f63ff69e8771061a6c71d365c08257a76ea6e5cc ||
@@ -74,6 +75,12 @@ if [[ ${QROX_PREFETCH:-0} == 1 ]]; then features="$features -DQROX_PREFETCH"; fi
 if [[ ${QROX_DECODE:-0} == 1 ]]; then features="$features -DQROX_DECODE"; fi
 cmake -S "$fast" -DCMAKE_CXX_FLAGS="${CXXFLAGS:-} $features" -B build/qrox -DCMAKE_C_FLAGS="${CFLAGS:-} $features" "${args[@]}" -DQROX_DIR="$PWD" -DQROX_OBJ="$PWD/build/plan.o"
 cmake --build build/qrox -j "${JOBS:-8}" --target ggml
+if [[ ${1:-} == --nano-graph ]]; then
+    lib="$PWD/build/qrox/bin"
+    rustc --edition 2021 -O benches/nano_graph.rs -L native="$lib" -C link-arg=-Wl,-rpath,"$lib" -o build/nano-graph
+    build/nano-graph "${QROX_THREADS:-4}"
+    exit 0
+fi
 lib="$PWD/build/qrox/bin"
 "${CXX:-c++}" -O3 -march=native -I"$fast/ggml/src" -std=c++17 -I"$fast/ggml/include" packed.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/packed
 build/packed
