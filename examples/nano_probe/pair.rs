@@ -155,7 +155,9 @@ pub(super) fn run(
                     Ok("1") | Err(std::env::VarError::NotPresent) => "1",
                     _ => return Err("sequence probe expects QROX_NANO_ALIGN=1 or tools".into()),
                 };
-                cmd.env("QROX_NANO_COPY", "15")
+                // Two spaced integer arguments need 16 tokens after CALL.
+                let pair = std::env::var("QROX_PROBE_PAIR").as_deref() == Ok("1");
+                cmd.env("QROX_NANO_COPY", if pair { "31" } else { "15" })
                     .env("QROX_NANO_REPLAY", "1")
                     .env("QROX_NANO_ALIGN", alignment)
                     .env("QROX_NANO_CONSENSUS", "sequence");

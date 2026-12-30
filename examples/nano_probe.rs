@@ -86,19 +86,26 @@ impl Stream {
         }
         Ok(())
     }
-    fn correct(&self, tool: bool, id: usize) -> bool {
+    fn correct(&self, tool: bool, id: usize, pair: bool) -> bool {
         if tool {
+            let (name, args) = if pair {
+                ("transfer", json!({"item_id":id,"quantity":12}))
+            } else {
+                ("lookup", json!({"id":id}))
+            };
             self.called
                 && self.finish == "tool_calls"
-                && self.name == "lookup"
-                && serde_json::from_str::<Value>(&self.args).ok() == Some(json!({"id":id}))
+                && self.name == name
+                && serde_json::from_str::<Value>(&self.args).ok() == Some(args)
         } else {
             !self.called && self.finish == "stop" && self.text.trim() == "Hello"
         }
     }
 }
-fn request(port: u16, tool: bool, fixture: bool, id: usize) -> Result<Stream> {
-    let prompt = if tool && std::env::var("QROX_PROBE_SHORT").as_deref() == Ok("1") {
+fn request(port: u16, tool: bool, fixture: bool, id: usize, pair: bool) -> Result<Stream> {
+    let prompt = if tool && pair {
+        format!(r#"Call transfer with {{"item_id":{id},"quantity":12}}"#)
+    } else if tool && std::env::var("QROX_PROBE_SHORT").as_deref() == Ok("1") {
         format!("Lookup {id}")
     } else if tool {
         format!("Call lookup with integer id {id}. Do not answer in prose.")
@@ -114,6 +121,15 @@ fn request(port: u16, tool: bool, fixture: bool, id: usize) -> Result<Stream> {
         "temperature":0,"seed":42,"max_tokens":512,"cache_prompt":std::env::var("QROX_PROBE_CACHE").as_deref() == Ok("1"),
         "stream":true,"stream_options":{"include_usage":true}
     });
+    if pair {
+        body["tools"][0]["function"] = json!({
+            "name":"transfer","description":"Move inventory",
+            "parameters":{"type":"object","properties":{
+                "item_id":{"type":"integer"},"quantity":{"type":"integer"}
+            },"required":["item_id","quantity"]}
+        });
+        body["max_tokens"] = json!(160);
+    }
     if let Ok(position) = std::env::var("QROX_PROBE_DISTRACTOR") {
         let index = match position.as_str() {
             "first" => 0,
@@ -203,6 +219,10 @@ fn main() -> Result<()> {
     Ok(())
 }
 fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> Result<bool> {
+    let pair = std::env::var("QROX_PROBE_PAIR").as_deref() == Ok("1");
+    if pair && (fixture || std::env::var("QROX_PROBE_SHORT").as_deref() == Ok("1")) {
+        return Err("pair requires the real model and a full prompt".into());
+    }
     let mut passed = true;
     for n in [1, 2, 4, 8]
         .into_iter()
@@ -221,12 +241,20 @@ fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> R
             let start = Instant::now();
             let sequence = tool && std::env::var("QROX_PROBE_SEQUENCE").as_deref() == Ok("1");
             // Keep the serial case identical. Catch arguments leaking between slots.
-            let id = |slot: usize| if sequence { 7 + slot * 11 } else { 7 };
+            let id = |slot: usize| {
+                if pair {
+                    83421 + slot
+                } else if sequence {
+                    7 + slot * 11
+                } else {
+                    7
+                }
+            };
             let jobs: Vec<_> = (0..n)
                 .map(|slot| {
                     let expected = id(slot);
                     let call = calls(slot);
-                    std::thread::spawn(move || request(port, call, fixture, expected))
+                    std::thread::spawn(move || request(port, call, fixture, expected, pair))
                 })
                 .collect();
             let rows = jobs
@@ -239,24 +267,27 @@ fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> R
             let correct = rows
                 .iter()
                 .enumerate()
-                .filter(|(slot, s)| s.correct(calls(*slot), id(*slot)))
+                .filter(|(slot, s)| s.correct(calls(*slot), id(*slot), pair))
                 .count();
             passed &= correct == n;
+            let min_accepted = if pair { 13 } else { 5 };
             if sequence
                 && variant == "qrox"
                 && rows
                     .iter()
                     .enumerate()
-                    .any(|(i, s)| calls(i) && s.accepted.unwrap_or(0) < 5)
+                    .any(|(i, s)| calls(i) && s.accepted.unwrap_or(0) < min_accepted)
             {
-                eprintln!("expected at least five accepted lookup tokens per request at n={n}");
+                eprintln!(
+                    "expected at least {min_accepted} accepted tool tokens per request at n={n}"
+                );
                 passed = false;
             }
             println!(
                 "{}",
                 json!({
                     "server":variant,"fixture":fixture,"n":n,"tool":tool,"mixed":mixed,"correct":correct,
-                    "short_tool":tool && std::env::var("QROX_PROBE_SHORT").as_deref() == Ok("1"),
+                    "pair":pair,"short_tool":tool && std::env::var("QROX_PROBE_SHORT").as_deref() == Ok("1"),
                     "ttft_ms":rows.iter().map(|s|s.ttft).collect::<Vec<_>>(),
                     "prompt_n":rows.iter().map(|s|s.processed).collect::<Vec<_>>(),
                     "cache_n":rows.iter().map(|s|s.cached).collect::<Vec<_>>(),
@@ -302,11 +333,18 @@ fn split_arguments_and_reasoning() -> Result<()> {
     assert_eq!(s.ttft, Some(0));
     assert_eq!((s.first, s.visible), (Some(1), Some(2)));
     s.finish = "tool_calls".into();
-    assert!(s.correct(true, 7));
-    assert!(!s.correct(true, 18));
+    assert!(s.correct(true, 7, false));
+    assert!(!s.correct(true, 18, false));
+    s.name = "transfer".into();
+    s.args = r#"{"quantity":12,"item_id":83421}"#.into();
+    assert!(s.correct(true, 83421, true));
+    assert!(!s.correct(true, 83422, true));
+    s.args = r#"{"item_id":83421,"quantity":13}"#.into();
+    assert!(!s.correct(true, 83421, true));
+    s.name = "lookup".into();
     s.args = "{}".into();
-    assert!(!s.correct(true, 7));
-    assert!(!s.correct(false, 7));
+    assert!(!s.correct(true, 7, false));
+    assert!(!s.correct(false, 7, false));
     Ok(())
 }
 
@@ -323,11 +361,11 @@ fn resume_after_integer_correction() -> Result<()> {
     ));
     let port = std::env::var("QROX_PORT")?.parse()?;
     for (id, drafted, accepted) in [(7, 6, 6), (8, 7, 5), (7, 6, 6)] {
-        let result = request(port, true, true, id)?;
-        assert!(result.correct(true, 7));
+        let result = request(port, true, true, id, false)?;
+        assert!(result.correct(true, 7, false));
         assert_eq!(result.draft, Some(drafted));
         assert_eq!(result.accepted, Some(accepted));
     }
-    assert!(request(port, false, true, 7)?.correct(false, 7));
+    assert!(request(port, false, true, 7, false)?.correct(false, 7, false));
     Ok(())
 }

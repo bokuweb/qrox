@@ -82,6 +82,57 @@ fn argument<'a>(
         .then_some(value)
 }
 
+// Match two required integer properties in declaration order. The last
+// instruction must end in that exact object. Never assign numbers by
+// position in prose (e.g. "move 12 units of item 83421").
+fn integer_pair<'a>(
+    props: &'a [i32],
+    key: &[i32],
+    instruction: &'a [i32],
+    ids: &[i32; DECIMALS],
+    complete: impl Fn(&[i32]) -> bool,
+) -> Option<(&'a [i32], &'a [i32], &'a [i32])> {
+    if instruction.len() > 64 {
+        return None;
+    }
+    let rest = props
+        .strip_prefix(key)?
+        .strip_prefix(&[COLON, 6333, 4999, COLON, 1418, 37375, 10274, 1418])?;
+    let (second, required) = split(rest, INTEGER)?;
+    if second.is_empty()
+        || second.len() > 24
+        || second == key
+        || !complete(
+            required
+                .strip_prefix(key)?
+                .strip_prefix(&[1588, 1418])?
+                .strip_prefix(second)?,
+        )
+    {
+        return None;
+    }
+    let decimal = |&t: &i32| t >= 0 && ids.contains(&t);
+    let field = |s: &'a [i32], name: &[i32]| {
+        let s = s.strip_prefix(name)?.strip_prefix(&[COLON])?;
+        let s = s.strip_prefix(&[SPACE]).unwrap_or(s);
+        let n = s.iter().take_while(|t| decimal(t)).count();
+        if !(1..=7).contains(&n) {
+            return None;
+        }
+        s.split_at_checked(n)
+    };
+    let start = instruction.iter().position(|&t| t == OPEN || t == 6333)?;
+    if instruction.get(..start)?.iter().any(decimal) {
+        return None;
+    }
+    let (a, rest) = field(instruction.get(start + 1..)?, key)?;
+    let rest = rest
+        .strip_prefix(&[2690])
+        .or_else(|| rest.strip_prefix(&[1044, 1418]))?;
+    let (b, end) = field(rest, second)?;
+    (end == [CLOSE]).then_some((a, second, b))
+}
+
 pub(super) fn draft(
     h: &[i32],
     last: i32,
@@ -159,24 +210,31 @@ pub(super) fn draft(
     if key.is_empty() || key.len() > 24 || !ty.starts_with(&[4999, COLON, 1418]) {
         return None;
     }
+    let complete = |s: &[i32]| {
+        if nonfinal {
+            s == &END[..END.len() - 1] || s == &TYPE_LAST[..TYPE_LAST.len() - 1]
+        } else {
+            s == END || s == TYPE_LAST
+        }
+    };
     let single_integer = props
         .strip_prefix(key)?
         .strip_prefix(INTEGER)
         .and_then(|s| s.strip_prefix(key))
-        .is_some_and(|s| {
-            if nonfinal {
-                s == &END[..END.len() - 1] || s == &TYPE_LAST[..TYPE_LAST.len() - 1]
-            } else {
-                s == END || s == TYPE_LAST
-            }
-        });
+        .is_some_and(complete);
     let direct = before_call.is_empty();
+    let instruction = tail
+        .iter()
+        .rposition(|&t| t == 3)
+        .and_then(|i| tail.get(i + 1..))
+        .and_then(|s| s.strip_suffix(&[4]));
+    let pair = if !single_integer && resume.is_none() {
+        instruction.and_then(|s| integer_pair(props, key, s, ids, complete))
+    } else {
+        None
+    };
     let value = if single_integer {
-        tail.iter()
-            .rposition(|&t| t == 3)
-            .and_then(|i| tail.get(i + 1..))
-            .and_then(|s| s.strip_suffix(&[4]))
-            .and_then(|s| argument(s, before_call, direct, ids))
+        instruction.and_then(|s| argument(s, before_call, direct, ids))
     } else {
         None
     };
@@ -199,19 +257,31 @@ pub(super) fn draft(
         *out.first_mut()? = CLOSE;
         return Some(1);
     }
-    let end = if value.is_some() { &[CLOSE][..] } else { &[] };
+    let space: &[i32] = if direct { &[] } else { &[SPACE] };
     let mut written = 0;
-    for (dst, t) in out.iter_mut().zip(
-        name.iter()
-            .chain(&[ARGS, OPEN])
-            .chain(key)
-            .chain(&[COLON])
-            .chain((!direct && value.is_some()).then_some(&SPACE))
-            .chain(value.unwrap_or_default())
-            .chain(end),
-    ) {
-        *dst = *t;
-        written += 1;
+    let mut emit = |part: &[i32]| {
+        for (dst, t) in out.iter_mut().skip(written).zip(part) {
+            *dst = *t;
+            written += 1;
+        }
+    };
+    emit(name);
+    emit(&[ARGS, OPEN]);
+    emit(key);
+    emit(&[COLON]);
+    if let Some((a, second, b)) = pair {
+        emit(space);
+        emit(a);
+        emit(if direct { &[2690] } else { &[1044, 1418] });
+        emit(second);
+        emit(&[COLON]);
+        emit(space);
+        emit(b);
+        emit(&[CLOSE]);
+    } else if let Some(value) = value {
+        emit(space);
+        emit(value);
+        emit(&[CLOSE]);
     }
     Some(written)
 }
@@ -219,6 +289,77 @@ pub(super) fn draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_required_integers_follow_the_last_explicit_object() {
+        extern crate std;
+        let mut ids = [-1; DECIMALS];
+        ids[..3].copy_from_slice(&[7938, 28674, 1690]);
+        let mut h = std::vec::Vec::new();
+        for part in [
+            HEADER,
+            &[88477, 1588],
+            PROPERTIES,
+            &[
+                3497, 2582, COLON, 6333, 4999, COLON, 1418, 37375, 10274, 1418, 30930,
+            ],
+            INTEGER,
+            &[3497, 2582, 1588, 1418, 30930],
+            END,
+            &[6, 3, 10611, 10938, 1724],
+        ] {
+            h.extend_from_slice(part);
+        }
+        let compact = [
+            OPEN, 3497, 2582, COLON, 7938, 28674, 2690, 30930, COLON, 1690, CLOSE,
+        ];
+        let spaced = [
+            6333, 3497, 2582, COLON, SPACE, 7938, 28674, 1044, 1418, 30930, COLON, SPACE, 1690,
+            CLOSE,
+        ];
+        let len = h.len();
+        for object in [&compact[..], &spaced] {
+            h.truncate(len);
+            h.extend_from_slice(object);
+            h.push(4);
+            let prompt = h.len();
+            for body in [&compact[..], &spaced] {
+                let expected = [&[88477, ARGS, OPEN][..], &body[1..]].concat();
+                for cap in 0..=31 {
+                    let mut buf = [-1; 32];
+                    let n = draft(&h, CALL, prompt, &ids, &mut buf[..cap]).unwrap();
+                    assert_eq!(n, cap.min(expected.len()));
+                    assert_eq!(buf[..n], expected[..n]);
+                    assert!(buf[n..].iter().all(|&t| t == -1));
+                }
+                assert_eq!(draft(&h, 42, prompt, &ids, &mut [0; 31]), None);
+                h.extend_from_slice(&[7938, 28674, 42, 1690]);
+            }
+        }
+        for bad in [
+            &[1690, 42, 7938, 28674][..],
+            &[OPEN, 3497, 2582, COLON, 1690, CLOSE],
+            &[
+                OPEN, 3497, 2582, COLON, 1690, 2690, 3497, 2582, COLON, 1690, CLOSE,
+            ],
+            &[OPEN, 3497, 2582, COLON, 1690, 2690, 30930, COLON, 42, CLOSE],
+            &[
+                OPEN, 30930, COLON, 1690, 2690, 3497, 2582, COLON, 7938, 28674, CLOSE,
+            ],
+            &[
+                OPEN, 3497, 2582, COLON, 1690, 2690, 30930, COLON, 1690, 2690, 42, CLOSE,
+            ],
+        ] {
+            h.truncate(len);
+            h.extend_from_slice(&compact);
+            h.extend_from_slice(&[4, 3]);
+            h.extend_from_slice(bad);
+            h.push(4);
+            let mut buf = [0; 31];
+            assert_eq!(draft(&h, CALL, h.len(), &ids, &mut buf), Some(6));
+            assert_eq!(buf[..6], [88477, ARGS, OPEN, 3497, 2582, COLON]);
+        }
+    }
 
     #[test]
     fn separate_only_tool_prefixes() {
