@@ -2446,6 +2446,48 @@ index 1638cd8..510147b 100644
  target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
  target_include_directories(llama PUBLIC ../include)
  target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index f1ac0da..30de8d0 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -9,6 +9,7 @@
+ #include "llama-context.h"
+ 
+ #include <cassert>
++#include <cstdlib>
+ #include <cstring>
+ #include <algorithm>
+ #include <sstream>
+@@ -763,6 +764,8 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
+     return ubatch_add(idxs, idxs.size(), false);
+ }
+ 
++extern "C" size_t qrox_nano_whole_prefix(const size_t *, size_t, size_t, size_t);
++
+ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
+     if (sequential && has_cpl) {
+         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
+@@ -822,6 +825,20 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
+         }
+     }
+ 
++    if (n_keep_tail && !sequential && !has_cpl && n_seqs > 1 && n_seqs <= 8) {
++        static const bool whole = [] {
++            const char * mode = std::getenv("QROX_NANO_WHOLE");
++            return mode && !strcmp(mode, "1") && std::getenv("QROX_NANO_COPY");
++        }();
++        if (whole) {
++            size_t remaining[8];
++            for (uint32_t s = 0; s < n_seqs; ++s) {
++                remaining[s] = seq_set_map[cur_seq_set[s]].size() - cur_idx[s];
++            }
++            n_seqs = (uint32_t) qrox_nano_whole_prefix(remaining, n_seqs, n_keep_tail, n_ubatch);
++        }
++    }
++
+     // the list of batch indices for each sequence set
+     // at the end we will concat these to get the final ubatch
+     std::vector<idx_vec_t> idxs_per_seq(n_seqs);
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index 21967fd..0a65ea9 100644
 --- a/src/llama-graph.cpp
@@ -3404,6 +3446,34 @@ index 3a653fe..8e27734 100644
              LLM_FFN_SILU, true,
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
+diff --git a/tests/test-batch-alloc.cpp b/tests/test-batch-alloc.cpp
+index be8eee0..9f09620 100644
+--- a/tests/test-batch-alloc.cpp
++++ b/tests/test-batch-alloc.cpp
+@@ -844,6 +844,23 @@ static void test_keep_tail(testing & t) {
+         }
+     };
+ 
++    t.test("qrox_prefix", [&](testing & t) {
++        batch_builder bb;
++        make_batch(bb, {14,14,19,2});
++        llama_batch_allocr ba(1);
++        t.assert_true(ba.init(bb.b, vocab, false));
++        const char * mode = std::getenv("QROX_NANO_WHOLE");
++        const bool whole = mode && std::string(mode) == "1" && std::getenv("QROX_NANO_COPY");
++        llama_ubatch ub = ba.split_equal(64, false, 8);
++        t.assert_equal(whole ? 28u : 8u, ub.n_tokens);
++        if (whole) {
++            t.assert_equal(2u, ub.n_seqs);
++            t.assert_equal(19u, ba.split_equal(64, false, 8).n_tokens);
++            t.assert_equal(2u, ba.split_equal(64, false, 8).n_tokens);
++            t.assert_equal(49u, ba.get_n_used());
++        }
++    });
++
+     t.test("noop_when_seqs_complete", [&](testing & t) {
+         batch_builder bb;
+         make_batch(bb, {2, 2});
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 index 0be126f..ce8badb 100644
 --- a/tools/server/server-context.cpp

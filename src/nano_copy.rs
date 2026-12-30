@@ -1307,3 +1307,60 @@ fn quotation_probes_then_extends_only_the_verified_prefix() {
     let at_end = [2000, 2001, 2002, 2003, 2100, 2000, 2001, 2002];
     assert_eq!(quotation(&at_end, 2003, 5, 31), None);
 }
+
+/// With bounded rollback, a short trailing slot can repeatedly cut the
+/// leading prompts into tiny chunks without consuming the short slot.
+/// Finish the equal-length prefix when it fits in this microbatch.
+fn whole_prefix(remaining: &[usize], tail: usize, capacity: usize) -> usize {
+    let Some(&first) = remaining.first() else {
+        return 0;
+    };
+    let shortest = remaining.iter().copied().min().unwrap_or(0);
+    if first == 0
+        || shortest == 0
+        || shortest >= tail
+        || first - shortest < tail
+        || first > capacity
+    {
+        return remaining.len();
+    }
+    remaining
+        .iter()
+        .take_while(|&&n| n == first)
+        .count()
+        .min(capacity / first)
+}
+
+/// # Safety
+/// For positive count, remaining must point to count initialized lengths.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_whole_prefix(
+    remaining: *const usize,
+    count: usize,
+    tail: usize,
+    capacity: usize,
+) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    whole_prefix(
+        core::slice::from_raw_parts(remaining, count),
+        tail,
+        capacity,
+    )
+}
+
+#[test]
+fn whole_prefix_avoids_repeated_short_splits_without_cutting_the_tail() {
+    assert_eq!(whole_prefix(&[43, 71, 29, 5], 32, 512), 1);
+    assert_eq!(whole_prefix(&[71, 71, 29, 5], 32, 512), 2);
+    assert_eq!(whole_prefix(&[71, 71, 29, 5], 32, 128), 1);
+    assert_eq!(whole_prefix(&[71, 71, 29, 5], 32, 64), 4);
+    assert_eq!(whole_prefix(&[36, 5], 32, 512), 2);
+    assert_eq!(whole_prefix(&[37, 5], 32, 512), 1);
+    assert_eq!(whole_prefix(&[70, 32], 32, 512), 2);
+    assert_eq!(whole_prefix(&[9, 9, 1, 1], 32, 512), 4);
+    assert_eq!(whole_prefix(&[5, 43, 29], 32, 512), 3);
+    assert_eq!(whole_prefix(&[43, 5], 0, 512), 2);
+    assert_eq!(whole_prefix(&[], 32, 512), 0);
+}

@@ -858,18 +858,43 @@ fn nano_aligned_records_real() -> Result<()> {
     )
 }
 
+#[test]
+#[ignore = "requires QROX_NANO_MODEL and the patched CPU server"]
+fn nano_mixed_depth_real() -> Result<()> {
+    compare_copy(
+        &[
+            SEQUENCE_PROMPT,
+            REPEATED_FIELD_PROMPT,
+            "Translate the following paragraph into French:\nThe old bridge across the river was rebuilt last year. Local residents are now able to walk to the market again.\nTranslation:",
+            "The planets in order from the Sun are",
+        ],
+        &["group", "gain", "whole"],
+        "31",
+        10,
+    )
+}
+
 #[cfg(test)]
 fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> Result<()> {
     let model = std::env::var_os("QROX_NANO_MODEL").ok_or("set QROX_NANO_MODEL")?;
     let mut reference = Vec::new();
-    let batch = modes.contains(&"aligned");
+    let batch = modes.contains(&"aligned") || modes.contains(&"group");
     for &mode in modes {
+        let grouped = matches!(mode, "group" | "gain" | "whole");
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut cmd = Command::new(nano_launcher()?);
         cmd.arg(&model)
             .arg("--nano-server")
             .arg(if batch { prompts.len() } else { 1 }.to_string())
-            .env("QROX_NANO_ALIGN", if mode == "aligned" { "1" } else { "0" })
+            .env(
+                "QROX_NANO_ALIGN",
+                match mode {
+                    "aligned" => "1",
+                    "group" => "group",
+                    "gain" | "whole" => "gain",
+                    _ => "0",
+                },
+            )
             .env(
                 "QROX_LLAMA_SERVER",
                 if mode == "stock" {
@@ -884,7 +909,7 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
             .env_remove("QROX_COPY_REPLAY")
             .env(
                 "QROX_NANO_REPLAY",
-                if matches!(mode, "aligned" | "replay") {
+                if grouped || matches!(mode, "aligned" | "replay") {
                     "1"
                 } else {
                     "0"
@@ -896,13 +921,17 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
                 "QROX_NANO_CONSENSUS",
                 match mode {
                     "consensus" => "1",
-                    "replay" | "aligned" => "sequence",
+                    "replay" | "aligned" | "group" | "gain" | "whole" => "sequence",
                     "anchor" | "hybrid" | "sequence" => mode,
                     _ => "0",
                 },
             )
             .stdout(Stdio::null());
-        if mode == "multi" {
+        if grouped {
+            cmd.env("QROX_NANO_COPY", depth)
+                .env("QROX_NANO_WHOLE", if mode == "whole" { "1" } else { "0" })
+                .env("QROX_NANO_GROUP", "0");
+        } else if mode == "multi" {
             cmd.env("QROX_NANO_CONSENSUS", "sequence")
                 .env("QROX_NANO_COPY", "31");
         } else if matches!(mode, "interior" | "edges") {
@@ -925,7 +954,7 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
         ) {
             cmd.env("QROX_NANO_COPY", depth);
         }
-        if matches!(mode, "aligned" | "replay") {
+        if grouped || matches!(mode, "aligned" | "replay") {
             cmd.stderr(Stdio::piped());
         }
         let mut server = Server(cmd.spawn()?);
@@ -965,9 +994,12 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
         for (i, reply) in replies.iter().enumerate() {
             let tokens = reply["tokens"].as_array().ok_or("no token IDs")?;
             assert_eq!(tokens.len(), count);
-            if mode == "stock" {
+            if mode == "stock" || mode == "group" {
                 reference.push(tokens.clone());
             } else {
+                if grouped && i < 2 {
+                    assert_eq!(reply["timings"]["draft_n_accepted"].as_u64(), Some(8));
+                }
                 if mode == "replay" {
                     let proposed = reply["timings"]["draft_n"].as_u64().unwrap_or(0);
                     let accepted = reply["timings"]["draft_n_accepted"].as_u64().unwrap_or(0);
