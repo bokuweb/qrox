@@ -1981,9 +1981,20 @@ fn compare_shared(narrow: bool, layout: u8) {
 #[test]
 #[ignore = "single-route Q8 input conversion on AMD"]
 fn profile_compact() {
+    compare_single(false);
+}
+
+#[test]
+#[ignore = "AMD single-column integer reduction"]
+fn profile_single_reduction() {
+    compare_single(true);
+}
+
+#[cfg(test)]
+fn compare_single(narrow: bool) {
     extern crate std;
     use std::{hint::black_box, println, time::Instant, vec};
-    fn bench<const K: usize, const G: usize>() {
+    fn bench<const K: usize, const G: usize>(narrow: bool) {
         let rows = 98304 / K;
         let mut weights = vec![0u8; 32 * rows * K * 17 + 1];
         for (i, b) in weights[1..].chunks_exact_mut(17).enumerate() {
@@ -2012,22 +2023,38 @@ fn profile_compact() {
                 if zen5 && ((K == 24 && span <= 1024) || (K == 128 && span <= 32)) {
                     [
                         single_panel::<K, G, 7, 2, true, false>,
-                        single_panel::<K, G, 7, 2, true, true>,
+                        if narrow {
+                            single_panel::<K, G, 8, 2, true, false>
+                        } else {
+                            single_panel::<K, G, 7, 2, true, true>
+                        },
                     ]
                 } else if zen5 {
                     [
                         single_panel::<K, G, 7, 2, false, false>,
-                        single_panel::<K, G, 7, 2, false, true>,
+                        if narrow {
+                            single_panel::<K, G, 8, 2, false, false>
+                        } else {
+                            single_panel::<K, G, 7, 2, false, true>
+                        },
                     ]
                 } else if K == 128 {
                     [
                         single_panel::<K, G, 6, 8, true, false>,
-                        single_panel::<K, G, 6, 8, true, true>,
+                        if narrow {
+                            single_panel::<K, G, 8, 8, true, false>
+                        } else {
+                            single_panel::<K, G, 6, 8, true, true>
+                        },
                     ]
                 } else {
                     [
                         single_panel::<K, G, 6, 2, true, false>,
-                        single_panel::<K, G, 6, 2, true, true>,
+                        if narrow {
+                            single_panel::<K, G, 8, 2, true, false>
+                        } else {
+                            single_panel::<K, G, 6, 2, true, true>
+                        },
                     ]
                 };
             let mut out = [vec![f32::NAN; used], vec![f32::NAN; used]];
@@ -2055,13 +2082,14 @@ fn profile_compact() {
                 t.sort_unstable();
                 t[7] as f64 / 1e6
             });
+            let name = if narrow { "narrow" } else { "compact" };
             println!(
-                "compact K={K} rows={span} base={base:.4} trial={trial:.4} gain={:.3}",
+                "{name} K={K} rows={span} base={base:.4} trial={trial:.4} gain={:.3}",
                 base / trial
             );
         }
     }
     assert!(super::use_raw4());
-    bench::<24, 6>();
-    bench::<128, 32>();
+    bench::<24, 6>(narrow);
+    bench::<128, 32>(narrow);
 }
