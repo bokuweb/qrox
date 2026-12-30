@@ -1020,9 +1020,60 @@ fn profile_queue() {
             black_box(acc);
         }
     }
+    // Replay per-job times without assuming a four-core host has server
+    // bandwidth. Only compare idle fractions under the same fixed costs.
+    fn replay(costs: &[u32], workers: usize, order: &[usize]) -> f64 {
+        let mut lanes = [0u64; 32];
+        let lanes = &mut lanes[..workers];
+        for &i in order {
+            *lanes.iter_mut().min().unwrap() += u64::from(costs[i]);
+        }
+        let peak = *lanes.iter().max().unwrap();
+        100. * (1. - lanes.iter().sum::<u64>() as f64 / (workers as u64 * peak) as f64)
+    }
+    fn imbalance(costs: &[AtomicU32], stride: usize, workers: usize, k: usize, experts: usize) {
+        for (variant, name) in ["base", "taper", "weighted_taper"].iter().enumerate() {
+            let read = |r: usize| {
+                costs
+                    .chunks_exact(stride)
+                    .nth(3 * r + variant)
+                    .unwrap()
+                    .iter()
+                    .map(|t| t.load(Relaxed))
+                    .collect::<std::vec::Vec<_>>()
+            };
+            let jobs = read(0).iter().take_while(|&&v| v > 0).count();
+            assert!(jobs >= workers);
+            let plain = (0..jobs).collect::<std::vec::Vec<_>>();
+            let mut heavy = plain.clone();
+            let training = (0..12).map(read).collect::<std::vec::Vec<_>>();
+            heavy.sort_by_cached_key(|&i| {
+                let mut ns = core::array::from_fn::<_, 12, _>(|r| training[r][i]);
+                ns.sort_unstable();
+                core::cmp::Reverse(ns[6])
+            });
+            let mut idle = [[0.; 23]; 3];
+            for r in 12..35 {
+                let ns = read(r);
+                assert!(ns[..jobs].iter().all(|&t| t > 0) && ns[jobs..].iter().all(|&t| t == 0));
+                let mut oracle = plain.clone();
+                oracle.sort_by_key(|&i| core::cmp::Reverse(ns[i]));
+                for (idx, order) in [&plain, &heavy, &oracle].into_iter().enumerate() {
+                    idle[idx][r - 12] = replay(&ns, workers, order);
+                }
+            }
+            let [fifo, trained, oracle] = idle.map(|mut p| {
+                p.sort_by(f64::total_cmp);
+                p[11]
+            });
+            println!("idle K={k} experts={experts} lanes={workers} policy={name} jobs={jobs} fifo={fifo:.2} trained={trained:.2} oracle={oracle:.2}");
+        }
+    }
     fn bench<const K: usize, const G: usize>(width: usize, partitions: u32) {
+        let trace = std::env::var_os("QROX_PROFILE_IDLE").is_some();
         let prime = std::env::var_os("QROX_PROFILE_PRIME").is_some();
-        let scheduling = prime || width >= 8 || std::env::var_os("QROX_PROFILE_TAPER").is_some();
+        let scheduling =
+            trace || prime || width >= 8 || std::env::var_os("QROX_PROFILE_TAPER").is_some();
         // The overlap benchmark is only valid with full-span kernels. Legacy
         // per-tile variants support at most three distinct inputs.
         let overlap = width >= 8;
@@ -1181,7 +1232,9 @@ fn profile_queue() {
         // the starting mode rotates. Visit every backing buffer.
         const MODES: usize = 26;
         assert_ne!((MODES - 1) % copies, 0); // copies is prime (3 or 13)
-        let modes = if prime {
+        let modes = if trace {
+            3
+        } else if prime {
             6
         } else if scheduling {
             if overlap {
@@ -1195,9 +1248,14 @@ fn profile_queue() {
             MODES
         };
         let samples = if scheduling { 35 } else { 15 };
+        let stride = partitions as usize * 8 + experts;
+        let costs = (0..if trace { stride * modes * samples } else { 0 })
+            .map(|_| AtomicU32::new(0))
+            .collect::<std::vec::Vec<_>>();
         let mut times = [[0.; 35]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
+                let costs = &costs;
                 let (sync, next, w, x, inputs) = (&sync, &next, &w, &x, &inputs);
                 scope.spawn(move || {
                     let mut y = [0.; 48];
@@ -1206,7 +1264,8 @@ fn profile_queue() {
                     let ptrs = inputs.each_ref().map(|v| v.as_ptr());
                     for r in 0..samples + 3 {
                         for j in 0..modes {
-                            let variant = (r + j) % modes;
+                            let index = (r + j) % modes;
+                            let variant = if trace { [0, 3, 7][index] } else { index };
                             let mode = if !prime && overlap && variant == 5 {
                                 15
                             } else if scheduling {
@@ -1226,7 +1285,7 @@ fn profile_queue() {
                                     &mut local,
                                 );
                                 (&local, n)
-                            } else if overlap && variant >= 6 {
+                            } else if (overlap || trace) && variant >= 6 {
                                 let workers = if variant == 8 {
                                     (partitions / 2).max(1)
                                 } else {
@@ -1269,6 +1328,19 @@ fn profile_queue() {
                             let mut start = 0;
                             for (a, &parts) in tasks.iter().take(experts).enumerate() {
                                 while job < start + parts {
+                                    let stamp = (trace && r >= 3).then(Instant::now);
+                                    let advance = || {
+                                        if let Some(t) = stamp {
+                                            let ns =
+                                                t.elapsed().as_nanos().clamp(1, u32::MAX as u128)
+                                                    as u32;
+                                            assert!((job as usize) < stride);
+                                            costs
+                                                [((r - 3) * modes + index) * stride + job as usize]
+                                                .store(ns, Relaxed);
+                                        }
+                                        next.fetch_add(1, Relaxed)
+                                    };
                                     let part = (job - start) as usize;
                                     // Rotate on each invocation, not just between rounds.
                                     let offset = ((r * modes + j) % copies * experts + a) * tiles;
@@ -1304,7 +1376,7 @@ fn profile_queue() {
                                         let lo = part * tiles / parts as usize;
                                         let hi = (part + 1) * tiles / parts as usize;
                                         scan(&w[(offset + lo) * K * 272..(offset + hi) * K * 272]);
-                                        job = next.fetch_add(1, Relaxed);
+                                        job = advance();
                                         continue;
                                     }
                                     if mode >= 18 && counts[a] > 1 {
@@ -1328,7 +1400,7 @@ fn profile_queue() {
                                             )
                                         } {
                                             black_box(&multi);
-                                            job = next.fetch_add(1, Relaxed);
+                                            job = advance();
                                             continue;
                                         }
                                     }
@@ -1363,7 +1435,7 @@ fn profile_queue() {
                                             )
                                         } {
                                             black_box(&rows[..n]);
-                                            job = next.fetch_add(1, Relaxed);
+                                            job = advance();
                                             continue;
                                         }
                                     }
@@ -1391,7 +1463,7 @@ fn profile_queue() {
                                         }
                                         black_box(&y);
                                     }
-                                    job = next.fetch_add(1, Relaxed);
+                                    job = advance();
                                 }
                                 start += parts;
                                 if job >= total {
@@ -1415,6 +1487,10 @@ fn profile_queue() {
                 }
             }
         });
+        if trace {
+            imbalance(&costs, stride, partitions as usize, K, experts);
+            return;
+        }
         if scheduling {
             let mut reduced = tasks;
             let jobs = super::taper(&mut reduced, total);
@@ -1457,7 +1533,9 @@ fn profile_queue() {
         thread::available_parallelism().unwrap().get().min(4) as u32,
         32,
     ] {
-        if std::env::var_os("QROX_PROFILE_PRIME").is_some() {
+        if std::env::var_os("QROX_PROFILE_PRIME").is_some()
+            || std::env::var_os("QROX_PROFILE_IDLE").is_some()
+        {
             for width in [1, 8, 66] {
                 bench::<24, 6>(width, partitions);
                 bench::<128, 32>(width, partitions);
