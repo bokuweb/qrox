@@ -72,9 +72,10 @@ fn main() {
         std::env::set_var("QROX_NANO_GGML_EXPERT", "1");
     }
     let large = std::env::var("QROX_GRAPH_TAILS").as_deref() == Ok("large");
+    let small_only = std::env::var_os("QROX_GRAPH_SMALL_ONLY").is_some();
     let expert = unsafe {
         ggml_cpu_init();
-        if large {
+        if large || small_only {
             [[0.; 3]; WIDTHS.len()]
         } else {
             expert_graph(threads, pack)
@@ -95,7 +96,12 @@ fn main() {
     let mut body = [[0.0; 3]; 3];
     let mut q8 = [[0.0; 4]; WIDTHS.len()];
     for (k, n, count) in [
-        (3072usize, 1536usize, 32),
+        // Short context: indexer K runs even below top-k, Q does not.
+        (3072usize, 24usize, 32),
+        (3072, 72, 32),
+        (3072, 128, 8),
+        (3072, 256, 16),
+        (3072, 1536, 32),
         (3072, 9216, 32),
         (1536, 3072, 32),
         (3072, 3072, 32),
@@ -108,7 +114,8 @@ fn main() {
         (768, 3072, 28),
         (3072, 262144, 1),
     ] {
-        if large && n != 262144 {
+        let small = n < 768;
+        if (small_only && !small) || (large && n != 262144) {
             continue;
         }
         let bytes = k / 32 * 34 * n;
@@ -147,7 +154,7 @@ fn main() {
             }
             let mut packed = Vec::new();
             let mut meta = std::ptr::null_mut();
-            if qrox_head16_available() {
+            if !small && qrox_head16_available() {
                 let name = match n {
                     768 => c"blk.4.ffn_latent_down.weight",
                     1536 => c"blk.0.attn_gate.weight",
@@ -197,6 +204,8 @@ fn main() {
                     tail_widths
                 }
             } else if !packed.is_empty() && n == 262144 {
+                &[1, 2, 3, 4, 5, 6, 7, 8, 16]
+            } else if short8 && small {
                 &[1, 2, 3, 4, 5, 6, 7, 8, 16]
             } else if !packed.is_empty() && short8 {
                 &[1, 2, 3, 4, 5, 6, 7, 8, 16, 32]
@@ -325,6 +334,14 @@ fn main() {
                 if split {
                     println!("split k={k} n={n} cols={cols} panel_ms={panel:.4} split_ms={sharded:.4} gain={:.3}",panel/sharded);
                 }
+                // Both paths use ordinary ggml on these small matrices.
+                // Charge the same median to avoid attributing noise to DOT16.
+                if small && short8 && cols <= 8 {
+                    let (shapes, stock, packed) = &mut projections[cols - 1];
+                    *shapes += 1;
+                    *stock += count as f64 * base;
+                    *packed += count as f64 * base;
+                }
                 if pg.is_some() {
                     if short8 && cols <= 8 {
                         let (shapes, stock, packed) = &mut projections[cols - 1];
@@ -349,14 +366,18 @@ fn main() {
                     continue;
                 };
                 // With HEAD and DENSE enabled, SINGLE and WIDE remain opt-in.
-                let selected = if (2..=8).contains(&cols) && k == 3072 && n != 12288 {
+                let selected = if !small && (2..=8).contains(&cols) && k == 3072 && n != 12288 {
                     rust
                 } else {
                     base
                 };
                 let packed = if pg.is_some() { panel } else { selected };
                 let totals = &mut q8[slot];
-                for (sum, t) in totals.iter_mut().zip([base, selected, rust, packed]) {
+                for (sum, t) in
+                    totals
+                        .iter_mut()
+                        .zip([base, selected, if small { base } else { rust }, packed])
+                {
                     *sum += count as f64 * t;
                 }
                 println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} gain={:.3} abs={diff:.6}",base/rust);
@@ -377,7 +398,11 @@ fn main() {
     if short8 {
         for (i, (shapes, stock, packed)) in projections.into_iter().enumerate() {
             let cols = i + 1;
-            assert_eq!(shapes, 12, "incomplete DOT16 coverage at {cols} columns");
+            assert_eq!(
+                shapes,
+                if small_only { 4 } else { 16 },
+                "incomplete DOT16 coverage at {cols} columns"
+            );
             println!("weighted_short8 cols={cols} shapes={shapes} ggml_ms={stock:.4} packed_ms={packed:.4}");
         }
     }
@@ -385,6 +410,9 @@ fn main() {
         if panel > 0.0 {
             println!("weighted_body16 cols={cols} ggml_ms={stock:.4} rust_ms={rust:.4} packed_ms={panel:.4}");
         }
+    }
+    if small_only {
+        return;
     }
     let has_packed = unsafe { qrox_head16_available() };
     let mut single = [0.; 3];

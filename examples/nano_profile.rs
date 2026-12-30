@@ -177,6 +177,7 @@ fn parse_graphs(
                     _ if name.starts_with("Q8_OUTPUT_") => g.head += us,
                     _ => {
                         if let Some(width) = name.strip_prefix("Q8_OTHER_") {
+                            let width = width.split('@').next().unwrap();
                             if !g.width.is_empty() && g.width != width {
                                 g.width = "mixed".into()
                             } else {
@@ -1072,7 +1073,7 @@ fn main() -> io::Result<()> {
 }
 #[test]
 fn counts_dense_width_and_rejects_truncation() {
-    let trace="QROX_GRAPH_BEGIN\nQROX_OP Q8_OUTPUT_B1 1 7\nQROX_OP Q8_OTHER_B7_PLUS 384 21\nQROX_IO pageins bytes 3 4096\nQROX_GRAPH_END\n";
+    let trace="QROX_GRAPH_BEGIN\nQROX_OP Q8_OUTPUT_B1 1 7\nQROX_OP Q8_OTHER_B7_PLUS@3072x24 32 5\nQROX_OP Q8_OTHER_B7_PLUS@3072x9216 352 16\nQROX_IO pageins bytes 3 4096\nQROX_GRAPH_END\n";
     let groups = parse(trace.as_bytes()).unwrap();
     let g = &groups["0 B7_PLUS"][0];
     assert_eq!((g.us, g.head, g.dense, g.read), (28, 7, 21, Some(4096)));

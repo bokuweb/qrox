@@ -33,9 +33,15 @@ static struct qrox_io qrox_io_snapshot(void) {
 }
 
 // One summary per graph, written after the last barrier by worker zero.
-enum { QROX_WIDTHS=7, QROX_DENSE_START=GGML_OP_COUNT+3, QROX_MM_START=QROX_DENSE_START+QROX_WIDTHS*6, QROX_EXPERT_START=QROX_MM_START+16, QROX_GROUPS=QROX_EXPERT_START+3*GGML_TYPE_COUNT };
+static const int qrox_q8_shapes[][2]={
+    {3072,24},{3072,72},{3072,128},{3072,256},{3072,512},{3072,768},
+    {3072,1536},{3072,3072},{3072,4096},{3072,4608},{3072,9216},{3072,12288},
+    {768,3072},{1536,3072},{4096,3072},{12288,3072}
+};
+enum { QROX_SHAPES=sizeof(qrox_q8_shapes)/sizeof(*qrox_q8_shapes), QROX_WIDTHS=7, QROX_DENSE_START=GGML_OP_COUNT+3, QROX_MM_START=QROX_DENSE_START+QROX_WIDTHS*(6+QROX_SHAPES), QROX_EXPERT_START=QROX_MM_START+16, QROX_GROUPS=QROX_EXPERT_START+3*GGML_TYPE_COUNT };
 struct qrox_stats {
     struct qrox_io io;
+    bool split_q8;
     int advised, failed;
     int64_t nano_head_width;
     int placement[2][3];
@@ -45,6 +51,8 @@ struct qrox_stats {
 };
 static void qrox_trace_init(struct qrox_stats *stats) {
     memset(stats,0,sizeof(*stats));
+    const char *split=getenv("QROX_TRACE_Q8_SHAPES");
+    stats->split_q8=split && !strcmp(split,"1");
     const char *io=getenv("QROX_TRACE_IO");
     if(io && !strcmp(io,"1")) stats->io=qrox_io_snapshot();
 }
@@ -83,6 +91,11 @@ static int qrox_dense_key(struct qrox_stats *stats, const struct ggml_tensor *no
     else if (k==4096 && rows==2048) shape=2;
     else if (k==8192 || k==256) shape=3;
     else if (k==512 || (k==2048 && rows==512)) shape=4;
+    else if (stats->split_q8) {
+        for(int i=0;i<QROX_SHAPES;++i) {
+            if(k==qrox_q8_shapes[i][0] && rows==qrox_q8_shapes[i][1]) { shape=6+i; break; }
+        }
+    }
     return QROX_DENSE_START+shape*QROX_WIDTHS+(n>=1 && n<=6?(int)n-1:6);
 }
 static void qrox_report(const struct qrox_stats *stats) {
@@ -122,7 +135,11 @@ static void qrox_report(const struct qrox_stats *stats) {
                     (long long)w->ne[0],(long long)w->ne[1],stats->calls[i],(long long)stats->us[i]);
         } else if(i>=QROX_DENSE_START) {
             const int j=i-QROX_DENSE_START;
-            fprintf(stderr,"QROX_OP Q8_%s_%s %d %lld\n",dense[j/QROX_WIDTHS],batch[j%QROX_WIDTHS],
+            if(j/QROX_WIDTHS>=6) {
+                const int *dims=qrox_q8_shapes[j/QROX_WIDTHS-6];
+                fprintf(stderr,"QROX_OP Q8_OTHER_%s@%dx%d %d %lld\n",batch[j%QROX_WIDTHS],
+                        dims[0],dims[1],stats->calls[i],(long long)stats->us[i]);
+            } else fprintf(stderr,"QROX_OP Q8_%s_%s %d %lld\n",dense[j/QROX_WIDTHS],batch[j%QROX_WIDTHS],
                     stats->calls[i],(long long)stats->us[i]);
         } else {
             fprintf(stderr,"QROX_OP %s %d %lld\n",

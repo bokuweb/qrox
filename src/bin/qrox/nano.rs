@@ -48,6 +48,7 @@ fn configure_parallel(
     }
     for key in [
         "QROX_TRACE",
+        "QROX_TRACE_Q8_SHAPES",
         "QROX_TRACE_WAIT",
         "QROX_NANO_QUEUE_TRACE",
         "QROX_NANO_PAGE_TRACE",
@@ -60,6 +61,7 @@ fn configure_parallel(
         Some(mode) if mode == "0" => {}
         Some(mode) if mode == "ops" || mode == "wait" => {
             cmd.env("QROX_TRACE", "types")
+                .env("QROX_TRACE_Q8_SHAPES", "1")
                 .env("QROX_NANO_QUEUE_TRACE", "1");
             if mode == "wait" {
                 cmd.env("QROX_TRACE_WAIT", "1");
@@ -425,6 +427,7 @@ fn profile_preserves_parallel_preset() {
         for (key, on, value) in [
             ("QROX_TRACE", mode != "0", "types"),
             ("QROX_NANO_QUEUE_TRACE", mode != "0", "1"),
+            ("QROX_TRACE_Q8_SHAPES", mode != "0", "1"),
             ("QROX_TRACE_WAIT", mode == "wait", "1"),
             ("QROX_NANO_PAGE_TRACE", false, ""),
             ("QROX_NANO_ZERO_TRACE", false, ""),
