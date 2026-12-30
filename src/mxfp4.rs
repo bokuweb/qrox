@@ -47,7 +47,7 @@ fn raw4_cpu(_allow_19h: bool) -> bool {
         target_feature = "fma"
     ))]
     {
-        return crate::q8::nano_raw4_cpu(_allow_19h);
+        return cfg!(all(test, windows_profile)) || crate::q8::nano_raw4_cpu(_allow_19h);
     }
     #[allow(unreachable_code)]
     false
