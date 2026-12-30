@@ -4,6 +4,7 @@ extern "C" bool qrox_head16_pack(const void *, void *, size_t, size_t);
 extern "C" bool qrox_head16_mv(const void *, const void *, float *, size_t, size_t);
 
 extern "C" bool qrox_head16_pair(const void *, const void *, float *, size_t, size_t, size_t);
+extern "C" bool qrox_head16_quad(const void *, const void *, float *, size_t, size_t, size_t);
 
 static bool qrox_return16_shape(const ggml_tensor *w) {
     if (w->ne[1] != 3072 || std::strncmp(w->name, "blk.", 4)) return false;
@@ -79,6 +80,9 @@ public:
             auto panel = (const char *) w->data + i * 16 * w->nb[1];
             auto y = (float *) op->data + i * 16;
             int c = 0;
+            for (; c + 3 < n; c += 4) {
+                if (!qrox_head16_quad(panel, q + c * blocks, y + size_t(c) * rows, count * 16, rows, blocks)) break;
+            }
             for (; c + 1 < n; c += 2) {
                 GGML_ASSERT(qrox_head16_pair(panel, q + c * blocks, y + size_t(c) * rows, count * 16, rows, blocks));
             }

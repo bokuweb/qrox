@@ -2610,3 +2610,43 @@ static FOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::ne
 pub extern "C" fn qrox_fold16(enable: bool) {
     FOLD.store(enable, core::sync::atomic::Ordering::Relaxed);
 }
+/// # Safety
+/// As for qrox_head16_mv, with four contiguous activation columns and
+/// four disjoint output columns separated by stride floats.
+#[no_mangle]
+#[allow(unused_variables)]
+pub unsafe extern "C" fn qrox_head16_quad(
+    w: *const u8,
+    x: *const Block,
+    y: *mut f32,
+    rows: usize,
+    stride: usize,
+    blocks: usize,
+) -> bool {
+    if !FOLD.load(core::sync::atomic::Ordering::Relaxed)
+        || rows == 0
+        || rows > 262144
+        || rows % 16 != 0
+        || w as usize % 32 != 0
+        || stride < rows
+    {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    nano_width!(blocks, B, {
+        nano8::head16::quad::<B>(
+            core::slice::from_raw_parts(w.cast(), rows / 16),
+            core::array::from_fn(|i| &*x.add(i * B).cast()),
+            core::array::from_fn(|i| core::slice::from_raw_parts_mut(y.add(i * stride), rows)),
+        );
+        return true;
+    });
+    #[allow(unreachable_code)]
+    false
+}
