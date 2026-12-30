@@ -2604,3 +2604,9 @@ pub unsafe extern "C" fn qrox_head16_pair(
     #[allow(unreachable_code)]
     false
 }
+
+static FOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+#[no_mangle]
+pub extern "C" fn qrox_fold16(enable: bool) {
+    FOLD.store(enable, core::sync::atomic::Ordering::Relaxed);
+}

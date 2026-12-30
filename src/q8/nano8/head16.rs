@@ -18,7 +18,18 @@ pub(in crate::q8) fn pack<const B: usize>(w: &[Block], panels: &mut [Panel<B>]) 
     for (src, dst) in w.chunks_exact(B * ROWS).zip(panels) {
         for (r, row) in src.chunks_exact(B).enumerate() {
             for (k, b) in row.iter().enumerate() {
-                dst.bytes[k][r] = b.values.map(|v| v as u8 ^ 128);
+                if FOLD.load(core::sync::atomic::Ordering::Relaxed) {
+                    for h in 0..2 {
+                        let i = 4 * h + r % 4;
+                        let offset = 16 * (r / 4 % 2);
+                        for j in 0..16 {
+                            dst.bytes[k][2 * i + r / 8][offset + j] =
+                                b.values[16 * h + j] as u8 ^ 128;
+                        }
+                    }
+                } else {
+                    dst.bytes[k][r] = b.values.map(|v| v as u8 ^ 128);
+                }
                 dst.scales[k][r] = u16::from_le_bytes(b.scale);
             }
         }
@@ -30,6 +41,69 @@ pub(in crate::q8) fn project<const B: usize>(panels: &[Panel<B>], x: &[Block; B]
 }
 
 pub(in crate::q8) fn project_batch<const C: usize, const B: usize>(
+    panels: &[Panel<B>],
+    x: [&[Block; B]; C],
+    out: [&mut [f32]; C],
+) {
+    if !FOLD.load(core::sync::atomic::Ordering::Relaxed) {
+        return prior(panels, x, out);
+    }
+    let mut chunks = out.map(|y| y.chunks_exact_mut(ROWS));
+    for p in panels {
+        unsafe {
+            let mut sums = [[_mm512_setzero_ps(); 8]; C];
+            for k in 0..B {
+                let factors = _mm512_cvtph_ps(_mm256_load_si256(p.scales[k].as_ptr().cast()));
+                let scales = x.map(|col| _mm512_mul_ps(_mm512_set1_ps(col[k].factor()), factors));
+                for h in 0..2 {
+                    let inputs = x.map(|col| {
+                        let ptr = col[k].values.as_ptr().add(16 * h);
+                        let v = _mm512_broadcast_i32x4(_mm_loadu_si128(ptr.cast()));
+                        let bias = _mm512_sub_epi32(
+                            _mm512_setzero_si512(),
+                            _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_set1_epi8(-128), v),
+                        );
+                        (v, bias)
+                    });
+                    for i in 0..4 {
+                        let index = 4 * h + i;
+                        let w = _mm512_loadu_si512(p.bytes[k].as_ptr().add(2 * index).cast());
+                        for c in 0..C {
+                            let (v, bias) = inputs[c];
+                            let scale = match i {
+                                0 => _mm512_permute_ps::<0x00>(scales[c]),
+                                1 => _mm512_permute_ps::<0x55>(scales[c]),
+                                2 => _mm512_permute_ps::<0xaa>(scales[c]),
+                                _ => _mm512_permute_ps::<0xff>(scales[c]),
+                            };
+                            let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, v));
+                            sums[c][index] = _mm512_fmadd_ps(dot, scale, sums[c][index]);
+                        }
+                    }
+                }
+            }
+            for (acc, y) in sums.into_iter().zip(chunks.iter_mut()) {
+                let Some(dst) = y.next() else { return };
+                let half = |i: usize| _mm512_add_ps(acc[i], acc[i + 4]);
+                let pair = |a, b| {
+                    _mm512_add_ps(
+                        _mm512_shuffle_ps::<0x44>(a, b),
+                        _mm512_shuffle_ps::<0xee>(a, b),
+                    )
+                };
+                let lo = pair(half(0), half(1));
+                let hi = pair(half(2), half(3));
+                let sums = _mm512_add_ps(
+                    _mm512_shuffle_ps::<0x88>(lo, hi),
+                    _mm512_shuffle_ps::<0xdd>(lo, hi),
+                );
+                _mm512_storeu_ps(dst.as_mut_ptr(), sums);
+            }
+        }
+    }
+}
+
+pub(in crate::q8) fn prior<const C: usize, const B: usize>(
     panels: &[Panel<B>],
     x: [&[Block; B]; C],
     out: [&mut [f32]; C],

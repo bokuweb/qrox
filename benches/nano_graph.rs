@@ -31,6 +31,7 @@ extern "C" {
 #[link(name = "ggml-cpu")]
 extern "C" {
     fn qrox_test_repack_type() -> P;
+    fn qrox_fold16(enable: bool);
     fn qrox_head16_available() -> bool;
     fn ggml_cpu_init();
     fn qrox_nano_q8_enabled() -> bool;
@@ -134,17 +135,20 @@ fn main() {
                     no_alloc: true,
                 });
                 let start = Instant::now();
-                for &w in &weights {
-                    let t = ggml_new_tensor_2d(meta, 8, k as i64, n as i64);
-                    ggml_set_name(t, name.as_ptr());
-                    let buf = ggml_backend_buft_alloc_buffer(qrox_test_repack_type(), bytes);
-                    assert!(!buf.is_null());
-                    assert_eq!(
-                        ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf)),
-                        0
-                    );
-                    ggml_backend_tensor_set(t, ggml_get_data(w), 0, bytes);
-                    packed.push((buf, t));
+                for alt in [false, true] {
+                    qrox_fold16(alt);
+                    for &w in &weights {
+                        let t = ggml_new_tensor_2d(meta, 8, k as i64, n as i64);
+                        ggml_set_name(t, name.as_ptr());
+                        let buf = ggml_backend_buft_alloc_buffer(qrox_test_repack_type(), bytes);
+                        assert!(!buf.is_null());
+                        assert_eq!(
+                            ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf)),
+                            0
+                        );
+                        ggml_backend_tensor_set(t, ggml_get_data(w), 0, bytes);
+                        packed.push((buf, t));
+                    }
                 }
                 println!(
                     "graph panel16 k={k} n={n} copies={copies} load_ms={:.3}",
@@ -160,6 +164,8 @@ fn main() {
             };
             for &cols in widths {
                 let pg = (!packed.is_empty()).then(|| ggml_new_graph(c));
+                let alt_pg = pg.map(|_| ggml_new_graph(c));
+                let mut alt_outputs = Vec::new();
                 let mut packed_outputs = Vec::new();
 
                 let g = ggml_new_graph(c);
@@ -173,6 +179,9 @@ fn main() {
                             .write((((i * 37 + j * 59) % 997) as f32 - 498.) / 500.);
                     }
                     if let Some(graph) = pg {
+                        let alt_y = ggml_mul_mat(c, packed[j + copies].1, input);
+                        ggml_build_forward_expand(alt_pg.unwrap(), alt_y);
+                        alt_outputs.push(ggml_get_data(alt_y).cast::<f32>());
                         let t = packed[j].1;
                         let y = ggml_mul_mat(c, t, input);
                         ggml_build_forward_expand(graph, y);
@@ -182,15 +191,22 @@ fn main() {
                     ggml_build_forward_expand(g, out);
                     outputs.push(ggml_get_data(out).cast::<f32>());
                 }
-                let mut times = [[0.; 9]; 3];
-                let modes = if pg.is_some() { 3 } else { 2 };
+                let mut times = [[0.; 9]; 4];
+                let modes = if pg.is_some() { 4 } else { 2 };
                 let mut bits = Vec::new();
                 let mut reference = Vec::new();
                 let mut diff = 0f32;
-                for r in 0..11 {
+                for r in 0..12 {
                     for j in 0..modes {
                         let m = (r + j) % modes;
-                        let graph = if m == 2 { pg.unwrap() } else { g };
+                        qrox_fold16(m == 3);
+                        let graph = if m == 3 {
+                            alt_pg.unwrap()
+                        } else if m == 2 {
+                            pg.unwrap()
+                        } else {
+                            g
+                        };
                         for key in ["QROX_NANO_HEAD", "QROX_NANO_DENSE"] {
                             std::env::set_var(key, if m == 0 { "0" } else { "1" });
                         }
@@ -198,19 +214,25 @@ fn main() {
                         let now = Instant::now();
                         assert_eq!(ggml_graph_compute_with_ctx(scratch, graph, threads), 0);
                         let ms = now.elapsed().as_secs_f64() * 1000. / copies as f64;
-                        if r >= 2 {
-                            times[m][r - 2] = ms;
+                        if r >= 3 {
+                            times[m][r - 3] = ms;
                         }
                         if r == 0 {
                             for (i, &ptr) in outputs.iter().enumerate() {
-                                let ptr = if m == 2 { packed_outputs[i] } else { ptr };
+                                let ptr = if m == 3 {
+                                    alt_outputs[i]
+                                } else if m == 2 {
+                                    packed_outputs[i]
+                                } else {
+                                    ptr
+                                };
                                 let y = std::slice::from_raw_parts(ptr, n * cols);
-                                if pg.is_some() && m == 1 && cols <= 8 {
+                                if pg.is_some() && ((m == 1 && cols <= 8) || (m == 2 && cols > 8)) {
                                     bits.extend(y.iter().map(|v| v.to_bits()));
                                 }
                                 // Above eight columns the default path uses ggml's
                                 // own reduction order; compare that with tolerance.
-                                if m == 2 && cols <= 8 {
+                                if (m == 2 && cols <= 8) || m == 3 {
                                     assert!(
                                         y.iter()
                                             .map(|v| v.to_bits())
@@ -238,7 +260,7 @@ fn main() {
                         }
                     }
                 }
-                let [base, rust, panel] = times.map(|mut t| {
+                let [base, rust, prior, panel] = times.map(|mut t| {
                     t.sort_unstable_by(f64::total_cmp);
                     t[4]
                 });
@@ -250,11 +272,11 @@ fn main() {
                             32 => 2,
                             _ => unreachable!(),
                         };
-                        for (sum, t) in body[slot].iter_mut().zip([base, rust, panel]) {
+                        for (sum, t) in body[slot].iter_mut().zip([base, rust, prior, panel]) {
                             *sum += count as f64 * t;
                         }
                     }
-                    println!("graph panel16 k={k} n={n} cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} packed_ms={panel:.4} gain={:.3} abs={diff:.6}",base/panel);
+                    println!("graph panel16 k={k} n={n} cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} prior_ms={prior:.4} packed_ms={panel:.4} gain={:.3} abs={diff:.6}",base/panel);
                 }
                 let Some(slot) = WIDTHS.iter().position(|&w| w == cols) else {
                     continue;
