@@ -103,7 +103,16 @@ fn main() {
         let copies = count.min((192usize << 20) / bytes).max(1);
         unsafe {
             let tails = n == 262144 && std::env::var_os("QROX_GRAPH_TAILS").is_some();
-            let c = ctx((copies * bytes >> 20) + if tails { 224 } else { 128 });
+            const TAIL_WIDTHS: &[usize] = &[1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+            // Both graphs retain their output tensors for every width.
+            let extra_mib = if tails {
+                let outputs =
+                    2 * copies * n * std::mem::size_of::<f32>() * TAIL_WIDTHS.iter().sum::<usize>();
+                32 + outputs.div_ceil(1 << 20)
+            } else {
+                128
+            };
+            let c = ctx((copies * bytes).div_ceil(1 << 20) + extra_mib);
             let scratch = ctx(32);
             let mut weights = Vec::new();
             for j in 0..copies {
@@ -162,7 +171,7 @@ fn main() {
                 );
             }
             let widths: &[usize] = if !packed.is_empty() && tails {
-                &[1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+                TAIL_WIDTHS
             } else if !packed.is_empty() && n == 262144 {
                 &[1, 2, 3, 4, 5, 6, 7, 8, 16]
             } else if !packed.is_empty() && short8 {
