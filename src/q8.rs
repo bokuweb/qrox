@@ -2090,8 +2090,8 @@ pub unsafe extern "C" fn qrox_nano_wide(
                 target_feature = "f16c",
                 target_feature = "fma"
             ))]
-            if n == 96 {
-                // 3072 output rows / 32 workers. Width and column count
+            if n == 96 || (n == 768 && nano8::cpu() == nano8::Cpu::Amd19) {
+                // 3072 output rows / 32 or 4 workers. Width and column count
                 // were checked above, and the fixed 96-block case returned.
                 match blocks {
                     24 => return nano8::extra::<24>(weights, x, y, stride),
