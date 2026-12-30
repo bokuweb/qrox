@@ -2,6 +2,10 @@ name: Nano CPU kernels
 on:
   workflow_dispatch:
     inputs:
+      zen4_gdp:
+        description: Verify GDP runtime selection on AVX-512 family 19h
+        type: boolean
+        default: false
       amd_lookup:
         description: Compare shared MXFP4 lookup and single-column reduction on AMD AVX-512
         type: boolean
@@ -43,11 +47,15 @@ jobs:
     steps:
       - name: Check CPU before compiling AMD benchmarks
         id: cpu
-        if: ${{ inputs.amd_lookup || inputs.zen5_dispatch || inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}
+        if: ${{ inputs.zen4_gdp || inputs.amd_lookup || inputs.zen5_dispatch || inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}
         run: |
           lscpu | grep -E 'Model name|CPU family'
           if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; then
             echo "::notice::Skipped AMD AVX-512 measurements on this runner"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "${{ inputs.zen4_gdp }}" == "true" ]] && ! grep -Eq '^cpu family[[:space:]]*: 25$' /proc/cpuinfo; then
+            echo "::notice::Skipped family 19h comparison on this runner"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
           if [[ "${{ inputs.zen5_dispatch }}" == "true" ]] && ! grep -Eq '^cpu family[[:space:]]*: 26$' /proc/cpuinfo; then
@@ -68,7 +76,7 @@ jobs:
         if: steps.cpu.outputs.skip != 'true'
         run: |
           lscpu | grep -E 'Model name|CPU family'
-          if [[ "${{ inputs.amd_lookup || inputs.zen5_dispatch || inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}" == "true" ]]; then
+          if [[ "${{ inputs.zen4_gdp || inputs.amd_lookup || inputs.zen5_dispatch || inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}" == "true" ]]; then
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
             if [[ "${{ inputs.amd_dot }}" == "true" ]]; then
               ./nano-tests q8::nano --test-threads=1
@@ -76,11 +84,15 @@ jobs:
               exit 0
             fi
             ./nano-tests mxfp4:: --test-threads=1
-            if [[ "${{ inputs.amd_lookup }}" == "true" ]]; then
+            if [[ "${{ inputs.zen4_gdp || inputs.amd_lookup }}" == "true" ]]; then
               ./nano-tests --exact nano_gdp::padded_strides_and_distinct_updates
               for trial in 1 2 3; do
                 ./nano-tests --exact nano_gdp::profile_register_pair --ignored --nocapture | tee pair.log
                 test "$(grep -c '^gdp_pair slots=' pair.log)" -eq 4
+                if [[ "${{ inputs.zen4_gdp }}" == "true" ]]; then
+                  grep -qx 'gdp_pair dispatched=true' pair.log
+                  continue
+                fi
                 ./nano-tests --exact mxfp4::raw4::profile_single_reduction --ignored --nocapture | tee narrow.log
                 test "$(grep -c '^narrow K=' narrow.log)" -eq 12
                 ./nano-tests --exact mxfp4::raw4::profile_shared_lookup --ignored --nocapture | tee lookup.log
