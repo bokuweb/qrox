@@ -109,6 +109,36 @@ fn prepared_panel<
         assert!(G * 4 == K && MODE >= 5 && MODE <= 8);
     }
     let bytes = 4 * K * 17;
+    if LOOKUP == 3 || LOOKUP == 4 {
+        for (r, (pair, y)) in weights
+            .chunks_exact(2 * bytes)
+            .zip(out.chunks_exact_mut(8))
+            .enumerate()
+        {
+            let (a, b) = pair.split_at(bytes);
+            let next = |offset: usize| {
+                let t = r * 2 + offset;
+                weights.get(t * bytes..(t + 1) * bytes).unwrap_or(&[])
+            };
+            let future = if LOOKUP == 3 {
+                [next(2), next(3)]
+            } else {
+                [b, next(2)]
+            };
+            let v = unsafe {
+                project_panels::<K, 1, MODE, PF, EXPANDED, 0, 2>(
+                    [a, b],
+                    [&[]],
+                    &[[0.; K]],
+                    future,
+                    groups,
+                )
+            };
+            y[..4].copy_from_slice(&v[0][0]);
+            y[4..].copy_from_slice(&v[1][0]);
+        }
+        return;
+    }
     for (r, (tile, y)) in weights
         .chunks_exact(bytes)
         .zip(out.chunks_exact_mut(4))
@@ -348,6 +378,25 @@ unsafe fn project_many<
     ahead: &[u8],
     prepared: &[Group],
 ) -> [[f32; 4]; N] {
+    project_panels::<K, N, MODE, PF, EXPANDED, LOOKUP, 1>([tile], xs, scales, [ahead], prepared)[0]
+}
+
+#[inline(always)]
+unsafe fn project_panels<
+    const K: usize,
+    const N: usize,
+    const MODE: u8,
+    const PF: u8,
+    const EXPANDED: bool,
+    const LOOKUP: u8,
+    const P: usize,
+>(
+    tiles: [&[u8]; P],
+    xs: [&[Block]; N],
+    scales: &[[f32; K]; N],
+    future: [&[u8]; P],
+    prepared: &[Group],
+) -> [[[f32; 4]; N]; P] {
     debug_assert!(
         K % 4 == 0
             && (if MODE >= 5 {
@@ -355,7 +404,7 @@ unsafe fn project_many<
             } else {
                 xs.iter().all(|x| x.len() == K)
             })
-            && tile.len() == 4 * K * 17
+            && tiles.iter().all(|t| t.len() == 4 * K * 17)
     );
     // SAFETY: each iteration reads 64+4 bytes of each 68-byte weight group
     // and both 16-byte halves of four Q8 blocks. No padding is required.
@@ -375,153 +424,166 @@ unsafe fn project_many<
             let row = if EXPANDED { i / 4 } else { i };
             ((i / 16) * 17 + 64 * (row % 2)) as u8
         }));
-        let mut sums = [_mm_setzero_ps(); N];
+        let mut accum = [[_mm_setzero_ps(); N]; P];
         for k in (0..K).step_by(4) {
-            // PF=0 is the original policy. Other policies skip hints (1)
-            // or request one (2) or two (3) whole panels ahead, within this job.
-            let hint = PF >= 2 || (PF == 0 && (MODE == 2 || MODE == 3 || (MODE >= 4 && K == 128)));
-            if PF == 4 || PF == 5 {
-                // Follow all four input streams, wrapping to the same row
-                // of the next panel only while it belongs to this job.
-                let cursor = k + if PF == 4 { 24 } else { 48 };
-                let src = if cursor < K { tile } else { ahead };
-                if src.len() == 4 * K * 17 {
-                    for row in 0..4 {
-                        let offset = (row * K + cursor % K) * 17;
-                        _mm_prefetch::<_MM_HINT_T0>(src.as_ptr().add(offset).cast());
+            for panel in 0..P {
+                let tile = tiles[panel];
+                let ahead = future[panel];
+                let sums = &mut accum[panel];
+                // PF=0 is the original policy. Other policies skip hints (1)
+                // or request one (2) or two (3) whole panels ahead, within this job.
+                let hint =
+                    PF >= 2 || (PF == 0 && (MODE == 2 || MODE == 3 || (MODE >= 4 && K == 128)));
+                if PF == 4 || PF == 5 {
+                    // Follow all four input streams, wrapping to the same row
+                    // of the next panel only while it belongs to this job.
+                    let cursor = k + if PF == 4 { 24 } else { 48 };
+                    let src = if cursor < K { tile } else { ahead };
+                    if src.len() == 4 * K * 17 {
+                        for row in 0..4 {
+                            let offset = (row * K + cursor % K) * 17;
+                            _mm_prefetch::<_MM_HINT_T0>(src.as_ptr().add(offset).cast());
+                        }
+                    }
+                } else if hint && ahead.len() == 4 * K * 17 {
+                    for i in 0..4 {
+                        let offset = if PF == 6 {
+                            (k + k / 16 + i) * 64
+                        } else if MODE != 3 {
+                            (k + i) * 17 * 4
+                        } else {
+                            (i * K + k) * 17
+                        };
+                        let ptr = ahead.as_ptr().add(offset).cast();
+                        match PF {
+                            7 => _mm_prefetch::<_MM_HINT_T1>(ptr),
+                            8 => _mm_prefetch::<_MM_HINT_T2>(ptr),
+                            9 => _mm_prefetch::<_MM_HINT_NTA>(ptr),
+                            _ => _mm_prefetch::<_MM_HINT_T0>(ptr),
+                        }
                     }
                 }
-            } else if hint && ahead.len() == 4 * K * 17 {
-                for i in 0..4 {
-                    let offset = if PF == 6 {
-                        (k + k / 16 + i) * 64
-                    } else if MODE != 3 {
-                        (k + i) * 17 * 4
+                // Four 68-byte groups span 272 bytes. Issue a fifth hint
+                // every fourth iteration to cover the accumulated 64-byte gap.
+                if PF == 6 && (k % 16 == 12 || k + 4 == K) && ahead.len() == 4 * K * 17 {
+                    _mm_prefetch::<_MM_HINT_T0>(ahead.as_ptr().add((k + k / 16 + 4) * 64).cast());
+                }
+                let row = |r: usize| {
+                    let p = tile.as_ptr().add((r * K + k) * 17);
+                    let a = _mm512_loadu_si512(p.cast());
+                    let b = _mm512_castsi128_si512(_mm_loadu_si32(p.add(64).cast()));
+                    let q = _mm512_permutex2var_epi8(a, idx, b);
+                    // For one up-projection input each 128-bit lane has the
+                    // whole LUT. Mask both indices, including PSHUFB's zero bit.
+                    let (l, h) = if (K == 24 && N == 1 && MODE >= 6) || LOOKUP == 1 {
+                        let mask = _mm512_set1_epi8(15);
+                        let high = _mm512_srli_epi32::<4>(q);
+                        (
+                            _mm512_shuffle_epi8(lut, _mm512_and_si512(q, mask)),
+                            _mm512_shuffle_epi8(lut, _mm512_and_si512(high, mask)),
+                        )
+                    } else if LOOKUP == 2 {
+                        // VPERMB ignores high index bits with the replicated LUT.
+                        // Only VPSHUFB needs a mask to prevent bit 7 zeroing a byte.
+                        (
+                            _mm512_shuffle_epi8(lut, _mm512_and_si512(q, _mm512_set1_epi8(15))),
+                            _mm512_permutexvar_epi8(_mm512_srli_epi32::<4>(q), lut),
+                        )
                     } else {
-                        (i * K + k) * 17
+                        (
+                            _mm512_permutexvar_epi8(q, lut),
+                            _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut),
+                        )
                     };
-                    let ptr = ahead.as_ptr().add(offset).cast();
-                    match PF {
-                        7 => _mm_prefetch::<_MM_HINT_T1>(ptr),
-                        8 => _mm_prefetch::<_MM_HINT_T2>(ptr),
-                        9 => _mm_prefetch::<_MM_HINT_NTA>(ptr),
-                        _ => _mm_prefetch::<_MM_HINT_T0>(ptr),
-                    }
-                }
-            }
-            // Four 68-byte groups span 272 bytes. Issue a fifth hint
-            // every fourth iteration to cover the accumulated 64-byte gap.
-            if PF == 6 && (k % 16 == 12 || k + 4 == K) && ahead.len() == 4 * K * 17 {
-                _mm_prefetch::<_MM_HINT_T0>(ahead.as_ptr().add((k + k / 16 + 4) * 64).cast());
-            }
-            let row = |r: usize| {
-                let p = tile.as_ptr().add((r * K + k) * 17);
-                let a = _mm512_loadu_si512(p.cast());
-                let b = _mm512_castsi128_si512(_mm_loadu_si32(p.add(64).cast()));
-                let q = _mm512_permutex2var_epi8(a, idx, b);
-                // For one up-projection input each 128-bit lane has the
-                // whole LUT. Mask both indices, including PSHUFB's zero bit.
-                let (l, h) = if (K == 24 && N == 1 && MODE >= 6) || LOOKUP == 1 {
-                    let mask = _mm512_set1_epi8(15);
-                    let high = _mm512_srli_epi32::<4>(q);
-                    (
-                        _mm512_shuffle_epi8(lut, _mm512_and_si512(q, mask)),
-                        _mm512_shuffle_epi8(lut, _mm512_and_si512(high, mask)),
-                    )
-                } else if LOOKUP == 2 {
-                    // VPERMB ignores high index bits with the replicated LUT.
-                    // Only VPSHUFB needs a mask to prevent bit 7 zeroing a byte.
-                    (
-                        _mm512_shuffle_epi8(lut, _mm512_and_si512(q, _mm512_set1_epi8(15))),
-                        _mm512_permutexvar_epi8(_mm512_srli_epi32::<4>(q), lut),
-                    )
+                    (a, (l, h))
+                };
+                let (a, u) = row(0);
+                let (b, v) = row(1);
+                let (c, w) = row(2);
+                let (d, z) = row(3);
+                let ab = _mm512_permutex2var_epi8(a, exp, b);
+                let cd = _mm512_permutex2var_epi8(c, exp, d);
+                let e = if EXPANDED {
+                    // The exponent is already replicated across each dword.
+                    _mm512_srli_epi32::<24>(_mm512_unpacklo_epi64(ab, cd))
                 } else {
-                    (
-                        _mm512_permutexvar_epi8(q, lut),
-                        _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut),
+                    let packed = _mm512_unpacklo_epi16(ab, cd);
+                    _mm512_and_si512(
+                        _mm512_srlv_epi32(packed, _mm512_set4_epi32(24, 16, 8, 0)),
+                        _mm512_set1_epi32(255),
                     )
                 };
-                (a, (l, h))
-            };
-            let (a, u) = row(0);
-            let (b, v) = row(1);
-            let (c, w) = row(2);
-            let (d, z) = row(3);
-            let ab = _mm512_permutex2var_epi8(a, exp, b);
-            let cd = _mm512_permutex2var_epi8(c, exp, d);
-            let e = if EXPANDED {
-                // The exponent is already replicated across each dword.
-                _mm512_srli_epi32::<24>(_mm512_unpacklo_epi64(ab, cd))
-            } else {
-                let packed = _mm512_unpacklo_epi16(ab, cd);
-                _mm512_and_si512(
-                    _mm512_srlv_epi32(packed, _mm512_set4_epi32(24, 16, 8, 0)),
-                    _mm512_set1_epi32(255),
-                )
-            };
-            let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
-            let small = _mm512_slli_epi32::<21>(_mm512_add_epi32(e, _mm512_set1_epi32(1)));
-            let scale = _mm512_castsi512_ps(_mm512_max_epi32(normal, small));
+                let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
+                let small = _mm512_slli_epi32::<21>(_mm512_add_epi32(e, _mm512_set1_epi32(1)));
+                let scale = _mm512_castsi512_ps(_mm512_max_epi32(normal, small));
 
-            // Share decoded weights and exponents across all routed columns.
-            for col in 0..N {
-                let x = xs[col];
-                let mut sum = sums[col];
-                let Group {
-                    lo,
-                    hi,
-                    corr,
-                    factors,
-                } = if MODE >= 5 {
-                    *prepared.get_unchecked(col * (K / 4) + k / 4)
-                } else {
-                    group::<MODE>(x, &scales[col], k)
-                };
-                let [u, v, w, z] = [u, v, w, z].map(|(l, h)| {
-                    if MODE == 1 {
-                        let init = _mm512_sub_epi32(zero, corr);
-                        return _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(init, l, lo), h, hi);
-                    }
-                    let seed = if MODE == 6 || MODE == 8 { corr } else { zero };
-                    let dot = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(seed, l, lo), h, hi);
-                    if MODE >= 6 {
-                        return dot;
-                    }
-                    _mm512_sub_epi32(dot, corr)
-                });
-                // Each 128-bit lane now holds the four row totals for one block.
-                let dots = if MODE == 8 {
-                    // Seed the dot with the input correction before narrowing.
-                    // 8 and 16 signed terms fit i16 (12 * 128 * 16 = 24576).
-                    // The final sum of 32 terms stays in i32.
-                    let pair =
-                        |a, b| _mm512_madd_epi16(_mm512_packs_epi32(a, b), _mm512_set1_epi16(1));
-                    pair(pair(u, v), pair(w, z))
-                } else {
-                    let pair = |a, b| {
-                        _mm512_add_epi32(_mm512_unpacklo_epi32(a, b), _mm512_unpackhi_epi32(a, b))
-                    };
-                    let p = pair(u, v);
-                    let q = pair(w, z);
-                    let dots =
-                        _mm512_add_epi32(_mm512_unpacklo_epi64(p, q), _mm512_unpackhi_epi64(p, q));
-                    let dots = if MODE == 7 {
-                        _mm512_sub_epi32(dots, corr)
+                // Share decoded weights and exponents across all routed columns.
+                for col in 0..N {
+                    let x = xs[col];
+                    let mut sum = sums[col];
+                    let Group {
+                        lo,
+                        hi,
+                        corr,
+                        factors,
+                    } = if MODE >= 5 {
+                        *prepared.get_unchecked(col * (K / 4) + k / 4)
                     } else {
+                        group::<MODE>(x, &scales[col], k)
+                    };
+                    let [u, v, w, z] = [u, v, w, z].map(|(l, h)| {
+                        if MODE == 1 {
+                            let init = _mm512_sub_epi32(zero, corr);
+                            return _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(init, l, lo), h, hi);
+                        }
+                        let seed = if MODE == 6 || MODE == 8 { corr } else { zero };
+                        let dot = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(seed, l, lo), h, hi);
+                        if MODE >= 6 {
+                            return dot;
+                        }
+                        _mm512_sub_epi32(dot, corr)
+                    });
+                    // Each 128-bit lane now holds the four row totals for one block.
+                    let dots = if MODE == 8 {
+                        // Seed the dot with the input correction before narrowing.
+                        // 8 and 16 signed terms fit i16 (12 * 128 * 16 = 24576).
+                        // The final sum of 32 terms stays in i32.
+                        let pair = |a, b| {
+                            _mm512_madd_epi16(_mm512_packs_epi32(a, b), _mm512_set1_epi16(1))
+                        };
+                        pair(pair(u, v), pair(w, z))
+                    } else {
+                        let pair = |a, b| {
+                            _mm512_add_epi32(
+                                _mm512_unpacklo_epi32(a, b),
+                                _mm512_unpackhi_epi32(a, b),
+                            )
+                        };
+                        let p = pair(u, v);
+                        let q = pair(w, z);
+                        let dots = _mm512_add_epi32(
+                            _mm512_unpacklo_epi64(p, q),
+                            _mm512_unpackhi_epi64(p, q),
+                        );
+                        let dots = if MODE == 7 {
+                            _mm512_sub_epi32(dots, corr)
+                        } else {
+                            dots
+                        };
                         dots
                     };
-                    dots
-                };
-                let terms = _mm512_mul_ps(_mm512_mul_ps(scale, factors), _mm512_cvtepi32_ps(dots));
-                sum = _mm_add_ps(sum, _mm512_castps512_ps128(terms));
-                sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<1>(terms));
-                sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<2>(terms));
-                sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<3>(terms));
+                    let terms =
+                        _mm512_mul_ps(_mm512_mul_ps(scale, factors), _mm512_cvtepi32_ps(dots));
+                    sum = _mm_add_ps(sum, _mm512_castps512_ps128(terms));
+                    sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<1>(terms));
+                    sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<2>(terms));
+                    sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<3>(terms));
 
-                sums[col] = sum;
+                    sums[col] = sum;
+                }
             }
         }
-        sums.map(|s| core::mem::transmute::<__m128, [f32; 4]>(s))
+        accum.map(|sums| sums.map(|s| core::mem::transmute::<__m128, [f32; 4]>(s)))
     }
 }
 
@@ -926,8 +988,8 @@ fn profile_queue() {
                 trial_job::<7, 0>,
                 trial_job::<8, 0>,
                 trial_job::<9, 0>,
-                trial_job::<6, 0>,
-                trial_job::<2, 1>,
+                trial_job::<2, 3>,
+                trial_job::<2, 4>,
                 trial_job::<2, 2>,
                 job_prefetch::<1>,
                 job_prefetch::<2>,
@@ -967,9 +1029,9 @@ fn profile_queue() {
         // previous shared reduction as a paired baseline. For modes
         // 18..=25, consecutive rounds advance MODES - 1 copies because
         // the starting mode rotates. Visit every backing buffer.
-        const MODES: usize = 26;
+        const MODES: usize = 5;
         assert_ne!((MODES - 1) % copies, 0); // copies is prime (3 or 13)
-        let mut times = [[0.; 15]; MODES];
+        let mut times = [[0.; 33]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
                 let (sync, next, w, x) = (&sync, &next, &w, &x);
@@ -978,9 +1040,9 @@ fn profile_queue() {
                     let mut rows = [0.; 4096];
                     let mut multi = [[0f32; 4096]; 3];
                     let ptrs = x.each_ref().map(|v| v.as_ptr());
-                    for r in 0..18 {
+                    for r in 0..36 {
                         for j in 0..MODES {
-                            let mode = (r + j) % MODES;
+                            let mode = [18, 19, 20, 24, 18][(r + j) % MODES];
                             sync.wait();
                             let mut job = tid as u32;
                             let mut start = 0;
@@ -1033,8 +1095,8 @@ fn profile_queue() {
                                                 22 => trial_job::<7, 0>,
                                                 23 => trial_job::<8, 0>,
                                                 24 => trial_job::<2, 0>,
-                                                19 => trial_job::<6, 0>,
-                                                20 => trial_job::<2, 1>,
+                                                19 => trial_job::<2, 3>,
+                                                20 => trial_job::<2, 4>,
                                                 21 => trial_job::<2, 2>,
                                                 12 => job_prefetch::<1>,
                                                 13 => job_prefetch::<2>,
@@ -1091,7 +1153,7 @@ fn profile_queue() {
                     }
                 });
             }
-            for r in 0..18 {
+            for r in 0..36 {
                 for j in 0..MODES {
                     next.store(threads as u32, Relaxed);
                     let start = Instant::now();
@@ -1103,26 +1165,17 @@ fn profile_queue() {
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, line_ms, shuffle_ms, mixed_ms, t1, t2, previous, control_ms] =
-            times.map(|mut t| {
-                t.sort_by(f64::total_cmp);
-                t[7]
-            });
-        let mb = (experts * tiles * K * 272) as f64 / 1e6;
-        if width != 1 {
-            println!("queue_reduce K={K} width={width} workers={threads} partitions={partitions} old={control_ms:.4} auto={shared_ms:.4} gain={:.3}",control_ms/shared_ms);
-        }
-        println!("cache K={K} experts={experts} partitions={partitions} current={shared_ms:.4} t1={t1:.4} t2={t2:.4} previous={previous:.4} control={control_ms:.4}");
-        println!("lookup K={K} experts={experts} partitions={partitions} current={shared_ms:.4} shuffle={shuffle_ms:.4} mixed={mixed_ms:.4} control={control_ms:.4}");
-        println!("lines K={K} experts={experts} partitions={partitions} current={shared_ms:.4} contiguous={line_ms:.4} gain={:.3}",shared_ms/line_ms);
-        println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3} shared={shared_ms:.3} gain={:.3}", mb/scan_ms,mb/selected,selected/shared_ms);
-        println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} selected_ms={selected:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
+        let [old, pair, near, control, repeat] = times.map(|mut t| {
+            t.sort_by(f64::total_cmp);
+            t[16]
+        });
+        println!("raw8 K={K} experts={experts} partitions={partitions} old={old:.4} pair={pair:.4} near={near:.4} control={control:.4} repeat={repeat:.4}");
     }
     for partitions in [
         thread::available_parallelism().unwrap().get().min(4) as u32,
         32,
     ] {
-        for mixed in [1, 0, 2, 3] {
+        for mixed in [1, 0] {
             if mixed > 1 && partitions != 32 {
                 continue;
             }
