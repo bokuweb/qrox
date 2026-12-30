@@ -163,7 +163,11 @@ fn main() {
         run(&[1; 8], false, false);
         run(&[1; 8], true, false);
         run(&[8; 8], false, false);
+        run(&[8, 1, 1, 1, 1, 1, 1, 1], true, false);
+        run(&[1, 3, 2, 3, 2, 2, 1, 1], true, false);
         run(&[15, 15, 1, 1, 1, 1, 1, 1], true, false);
         run(&[1, 2, 4, 3], true, true);
+        run(&[32, 1], true, false);
+        run(&[33, 1], true, false);
     }
 }
