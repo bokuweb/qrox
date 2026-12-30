@@ -4181,3 +4181,64 @@ Q8 の分割なしで比較した。
 
 8 列同士で標準比 2.09 倍。Attention のスコア、再帰状態更新、
 サンプリングやサーバー処理は含まない。95B 全体の生成速度は未測定。
+
+### DOT16（実験用、既定オフ）
+
+`QROX_NANO_DOT16=1` は `--nano-parallel` の LANES16 より優先する。
+VNNI で最大 8 列に同じ重みを使い、32 要素の内積を整数で完成してから
+スケールを掛ける。16 行分の重みは従来と同じ 544 バイト。
+入力 32 要素ごとに符号補正用の 4 バイトを作業領域に追加する。
+`--no-repack` を指定するとこの経路は使えない。
+
+```sh
+QROX_NANO_DOT16=1 QROX_THREADS=32 QROX_NANO_BATCH_THREADS=32 QROX_NANO_CTX=49152 \
+    target/release/qrox "$MODEL" --nano-parallel 8 -fa on --reasoning-budget 128
+```
+
+実モデルの比較用 nano_probe では `QROX_PROBE_PARALLEL=1 QROX_PROBE_DOT16=1`
+を指定する。演算時に `Rust Nano dot16 active` が出たことを確認する。
+
+加算順による差を見るには固定版 MXFP4 の出力層で次を実行する。
+
+```sh
+rustc --edition 2021 --crate-type rlib --crate-name qrox -O src/lib.rs -o build/libqrox.rlib
+rustc --edition 2021 -O --extern qrox=build/libqrox.rlib benches/nano_dot_error.rs -o build/nano-dot-error
+build/nano-dot-error "$MODEL"
+```
+
+実重み 262144 行と合成入力 1 列で両方の加算順をスカラーで再現すると、
+最大絶対差 4.29e-6、RMS 4.67e-7、首位一致、上位 10 件の集合も一致。
+全層を通した生成やツール呼び出し精度の検証は別途必要。
+
+#### 4 スレッドでの合成 Q8 投影
+
+同じホストで LANES16 と DOT16 を順に実行した。各形状の中央値を
+層数で重み付けした時間（ms）。標準は DOT16 測定時の ggml。
+Expert とその他の演算は含まない。
+
+| CPU | 列 | 標準 | LANES16 | DOT16 |
+| --- | ---: | ---: | ---: | ---: |
+| [Xeon 8573C](https://github.com/bokuweb/qrox/actions/runs/52717046971) | 1 | 186.62 | 148.20 | 139.95 |
+| 同上 | 8 | 451.63 | 318.15 | 182.69 |
+| [Xeon 6975P-C](https://github.com/bokuweb/qrox/actions/runs/52717630541) | 1 | 147.83 | 117.22 | 122.53 |
+| 同上 | 8 | 357.03 | 263.22 | 156.59 |
+| [EPYC 9V74](https://github.com/bokuweb/qrox/actions/runs/52717796692) | 1 | 123.49 | 123.72 | 124.21 |
+| 同上 | 8 | 342.63 | 223.59 | 155.22 |
+
+EPYC 9V74 では、再配置しない MXFP4 Expert の処理を含めると、
+8 列で標準 726.20 ms、HEAD・DENSE・QUEUE 構成 478.10 ms、
+DOT16 と QUEUE の組み合わせ 344.68 ms（標準比 2.11 倍）。
+単独は 174.81 → 148.90 ms。Q8 単体では単独の改善が見られない。
+
+#### [EPYC 9V45、4 スレッド、PACK16 も同時に比較](https://github.com/bokuweb/qrox/actions/runs/52718003221)
+
+| 列 | Q8 標準 ms | LANES16 ms | DOT16 ms | Expert 標準 ms | QUEUE ms | PACK16 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 102.44 | 103.89 | 96.53 | 37.97 | 17.55 | 18.51 |
+| 8 | 287.84 | 146.39 | 142.99 | 291.22 | 133.54 | 147.41 |
+
+8 列では 80 回の選択を 69 Expert に振り分ける。各投影の中央値から
+合算すると、標準 579.06 ms、DOT16 + QUEUE 276.54 ms（2.09 倍）、
+DOT16 + PACK16 290.40 ms。今回の選択パターンでは Expert の再配置は
+逆効果だったので既定オフを維持。単独の DOT16 + QUEUE は
+140.41 → 114.08 ms。いずれもサーバー全体の tok/s ではない。
