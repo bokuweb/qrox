@@ -112,6 +112,19 @@ fn request(port: u16, tool: bool, fixture: bool, id: usize) -> Result<Stream> {
         "temperature":0,"seed":42,"max_tokens":512,"cache_prompt":std::env::var("QROX_PROBE_CACHE").as_deref() == Ok("1"),
         "stream":true,"stream_options":{"include_usage":true}
     });
+    if let Ok(position) = std::env::var("QROX_PROBE_DISTRACTOR") {
+        let index = match position.as_str() {
+            "first" => 0,
+            "last" => 1,
+            _ => return Err("QROX_PROBE_DISTRACTOR must be first or last".into()),
+        };
+        body["tools"].as_array_mut().unwrap().insert(index, json!({
+            "type":"function","function":{
+                "name":"fetch_user","description":"Read user",
+                "parameters":{"type":"object","properties":{"user_id":{"type":"integer"}},"required":["user_id"]}
+            }
+        }));
+    }
     if fixture && !tool {
         body["logit_bias"] = json!({"9":-100});
     }

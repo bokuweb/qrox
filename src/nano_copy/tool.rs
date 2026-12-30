@@ -34,11 +34,17 @@ pub unsafe extern "C" fn qrox_nano_tool_depth(
     limit: usize,
 ) -> usize {
     let cap = n.min(limit);
-    if depth != 0 || last != CALL || !(4..=31).contains(&n) {
+    if depth != 0 || !(4..=31).contains(&n) {
         return depth.min(cap);
     }
     let draft = core::slice::from_raw_parts(tokens, n);
-    if draft[1..].windows(2).any(|w| w == [ARGS, OPEN]) {
+    // The special ARGS marker immediately follows the selected name.
+    let tool = if last == CALL {
+        draft[1..].windows(2).any(|w| w == [ARGS, OPEN])
+    } else {
+        draft.starts_with(&[ARGS, OPEN])
+    };
+    if tool {
         cap
     } else {
         0
@@ -73,21 +79,63 @@ fn echoed<'a>(
 
 pub(super) fn draft(
     h: &[i32],
+    last: i32,
     prompt: usize,
     ids: &[i32; DECIMALS],
     out: &mut [i32],
 ) -> Option<usize> {
+    // The final sampled token is pending, outside h. Only inspect a bounded
+    // suffix until we know we are at a tool name in this completion.
+    let generated = h.get(prompt..)?;
+    let prefix = if last == CALL {
+        &[][..]
+    } else {
+        let recent = generated.get(generated.len().saturating_sub(24)..)?;
+        let prefix = recent.get(recent.iter().rposition(|&t| t == CALL)? + 1..)?;
+        if last == ARGS || prefix.contains(&ARGS) {
+            return None;
+        }
+        prefix
+    };
     let input = h.get(..prompt)?;
     let start = input.iter().rposition(|&t| t == 5)?;
-    let (schema, tail) = split(input.get(start..)?.strip_prefix(HEADER)?, &[6])?;
-    let (name, body) = split(schema, &[1588])?;
-    // Reject multiple declarations or unfamiliar template layouts.
-    if name.is_empty()
-        || name.len() > 24
-        || schema.windows(HEADER.len() - 3).any(|w| w == &HEADER[3..])
-    {
+    let (mut schema, tail) = split(input.get(start..)?.strip_prefix(HEADER)?, &[6])?;
+    let mut selected = None;
+    let mut multiple = false;
+    loop {
+        let next = split(schema, &HEADER[3..]);
+        let declaration = if let Some((part, _)) = next {
+            multiple = true;
+            part.strip_suffix(&[2424, 6333])?
+        } else {
+            schema
+        };
+        let (name, body) = split(declaration, &[1588])?;
+        if name.is_empty() || name.len() > 24 {
+            return None;
+        }
+        let remaining = if last == CALL {
+            Some(name)
+        } else {
+            name.strip_prefix(prefix)
+                .and_then(|s| s.strip_prefix(&[last]))
+        };
+        if let Some(rest) = remaining {
+            if selected.is_some() {
+                return None;
+            }
+            selected = Some((rest, body, next.is_some()));
+        }
+        if let Some((_, rest)) = next {
+            schema = rest;
+        } else {
+            break;
+        }
+    }
+    if !multiple && last != CALL {
         return None;
     }
+    let (name, body, nonfinal) = selected?;
     let (_, props) = split(body, PROPERTIES).or_else(|| split(body, FIRST_PROPERTIES))?;
     let (key, ty) = split(props, &[COLON, 6333])?;
     if key.is_empty() || key.len() > 24 || !ty.starts_with(&[4999, COLON, 1418]) {
@@ -97,13 +145,19 @@ pub(super) fn draft(
         .strip_prefix(key)?
         .strip_prefix(INTEGER)
         .and_then(|s| s.strip_prefix(key))
-        .is_some_and(|s| s == END || s == TYPE_LAST);
+        .is_some_and(|s| {
+            if nonfinal {
+                s == &END[..END.len() - 1] || s == &TYPE_LAST[..TYPE_LAST.len() - 1]
+            } else {
+                s == END || s == TYPE_LAST
+            }
+        });
     let value = if single_integer {
         tail.iter()
             .rposition(|&t| t == 3)
             .and_then(|i| tail.get(i + 1..))
             .and_then(|s| s.strip_suffix(&[4]))
-            .and_then(|s| echoed(s, h.get(prompt..)?, ids))
+            .and_then(|s| echoed(s, generated, ids))
     } else {
         None
     };
@@ -114,7 +168,7 @@ pub(super) fn draft(
             .chain(&[ARGS, OPEN])
             .chain(key)
             .chain(&[COLON])
-            .chain(single_integer.then_some(&SPACE))
+            .chain((single_integer && (!multiple || value.is_some())).then_some(&SPACE))
             .chain(value.unwrap_or_default())
             .chain(end),
     ) {
@@ -147,6 +201,64 @@ mod tests {
     }
 
     #[test]
+    fn multiple_declarations_wait_for_a_unique_name_in_this_completion() {
+        extern crate std;
+        let mut ids = [-1; DECIMALS];
+        ids[7] = 1055;
+        let mut h = std::vec::Vec::new();
+        for part in [
+            HEADER,
+            &[8800, 8801, 1588],
+            PROPERTIES,
+            &[7700],
+            INTEGER,
+            &[7700],
+            &[6230, 3500, 2424, 6333],
+            &HEADER[3..],
+            &[8800, 8802, 1588],
+            FIRST_PROPERTIES,
+            &[7701],
+            INTEGER,
+            &[7701],
+            TYPE_LAST,
+            &[6, 3, 1055, 4],
+        ] {
+            h.extend_from_slice(part);
+        }
+        let prompt = h.len();
+        let mut out = [-1; 31];
+        let run = |h: &[i32], last, out: &mut [i32]| draft(h, last, prompt, &ids, out);
+        assert_eq!(run(&h, CALL, &mut out), None);
+        assert_eq!(run(&h, 8801, &mut out), None);
+        h.push(CALL);
+        assert_eq!(run(&h, 8800, &mut out), None);
+        h.push(8800);
+        assert_eq!(run(&h, 8850, &mut out), None);
+        for (last, key) in [(8801, 7700), (8802, 7701)] {
+            assert_eq!(run(&h, last, &mut out), Some(4));
+            assert_eq!(&out[..4], &[ARGS, OPEN, key, COLON]);
+            assert_eq!(
+                unsafe { qrox_nano_tool_depth(last, out.as_ptr(), 4, 0, 3) },
+                3
+            );
+        }
+        h.truncate(prompt);
+        h.extend_from_slice(&[1055, 35, CALL, 8800]);
+        for (last, key) in [(8801, 7700), (8802, 7701)] {
+            let expected = [ARGS, OPEN, key, COLON, SPACE, 1055, CLOSE];
+            for cap in 0..=8 {
+                out.fill(-1);
+                let n = cap.min(expected.len());
+                assert_eq!(run(&h, last, &mut out[..cap]), Some(n));
+                assert_eq!(&out[..n], &expected[..n]);
+                assert_eq!(out[n], -1);
+            }
+        }
+        h.extend_from_slice(&[8801, ARGS]);
+        assert_eq!(run(&h, 8801, &mut out), None);
+    }
+
+    #[test]
     fn sorted_schema_and_multiple_tools() {
         let ids = [-1; DECIMALS];
         let mut out = [0; 16];
@@ -165,16 +277,16 @@ mod tests {
             h[n..n + part.len()].copy_from_slice(part);
             n += part.len();
         }
-        assert_eq!(draft(&h, n, &ids, &mut out), Some(6));
+        assert_eq!(draft(&h, CALL, n, &ids, &mut out), Some(6));
         assert_eq!(&out[..6], &[8800, ARGS, OPEN, 7700, COLON, SPACE]);
         h[HEADER.len() + 2 + FIRST_PROPERTIES.len() + 1 + 5] = 9999;
-        assert_eq!(draft(&h, n, &ids, &mut out), Some(5));
+        assert_eq!(draft(&h, CALL, n, &ids, &mut out), Some(5));
         n -= 1;
         for part in [&HEADER[3..], &[8801, 1588, 6]] {
             h[n..n + part.len()].copy_from_slice(part);
             n += part.len();
         }
-        assert_eq!(draft(&h, n, &ids, &mut out), None);
+        assert_eq!(draft(&h, CALL, n, &ids, &mut out), None);
     }
 
     #[test]
@@ -214,7 +326,7 @@ mod tests {
         h[n - 3] = 1056;
         assert_eq!(run(&h[..n + 4], CALL, &mut out), 7);
         h[1] = 0;
-        assert_eq!(draft(&h, n, &ids, &mut out), None);
+        assert_eq!(draft(&h, CALL, n, &ids, &mut out), None);
     }
 
     #[test]
