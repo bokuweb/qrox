@@ -121,6 +121,22 @@ pub(super) fn run(
         Ok("0") | Err(std::env::VarError::NotPresent) => false,
         _ => return Err("expected QROX_PROBE_SEQUENCE=0 or 1 (real model only)".into()),
     };
+    let pair = std::env::var("QROX_PROBE_PAIR").as_deref() == Ok("1");
+    let depth = match std::env::var("QROX_PROBE_PAIR_DEPTH") {
+        Err(std::env::VarError::NotPresent) => {
+            if pair {
+                31
+            } else {
+                15
+            }
+        }
+        Ok(d) if pair && sequence => d
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=31).contains(n))
+            .ok_or("expected QROX_PROBE_PAIR_DEPTH=1..31")?,
+        _ => return Err("QROX_PROBE_PAIR_DEPTH requires PAIR and SEQUENCE".into()),
+    };
     let online = sequence && std::env::var("QROX_ADAPT_COPY").as_deref() == Ok("online");
     if sequence && (packed.is_some() || std::env::var_os("QROX_NANO_MTP").is_some()) {
         return Err("run the sequence comparison separately from PACK16 and MTP".into());
@@ -183,9 +199,7 @@ pub(super) fn run(
                     Ok("1") | Err(std::env::VarError::NotPresent) => "1",
                     _ => return Err("sequence probe expects QROX_NANO_ALIGN=1 or tools".into()),
                 };
-                // Two spaced integer arguments need 16 tokens after CALL.
-                let pair = std::env::var("QROX_PROBE_PAIR").as_deref() == Ok("1");
-                cmd.env("QROX_NANO_COPY", if pair { "31" } else { "15" })
+                cmd.env("QROX_NANO_COPY", depth.to_string())
                     .env("QROX_NANO_REPLAY", "1")
                     .env("QROX_NANO_ALIGN", alignment)
                     .env("QROX_NANO_CONSENSUS", "sequence");
@@ -231,7 +245,14 @@ pub(super) fn run(
         });
         server.ready(port, start)?;
         let startup = start.elapsed().as_millis();
-        let outcome = super::probe(port, fixture, min, slots, variant);
+        let outcome = super::probe(
+            port,
+            fixture,
+            min,
+            slots,
+            variant,
+            (sequence && variant == "qrox").then_some(depth),
+        );
         let usage = server.finish()?;
         if let Some(reader) = markers {
             let [ranges, single, multi, adaptive, head_active, body_active, return_active] =
@@ -335,7 +356,7 @@ fn nano_mtp_cache() -> Result<()> {
                 .collect::<Vec<_>>()
         });
         server.ready(port, Instant::now())?;
-        let passed = super::probe(port, true, 1, 1, "external")?;
+        let passed = super::probe(port, true, 1, 1, "external", None)?;
         server.finish()?;
         assert!(passed);
         let lines = reader.join().unwrap();
@@ -434,7 +455,7 @@ fn nano_pin_q8() -> Result<()> {
             log
         });
         server.ready(port, Instant::now())?;
-        let passed = super::probe(port, true, 1, 1, "external")?;
+        let passed = super::probe(port, true, 1, 1, "external", None)?;
         server.finish()?;
         assert!(passed);
         let log = reader.join().unwrap();

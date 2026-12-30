@@ -146,20 +146,16 @@ pub(super) fn draft(
     let (prefix, before_call, resume) = if last == CALL {
         (&[][..], generated, None)
     } else {
-        // Name and key (24 each), delimiters, space and up to 7 digits.
-        let recent = generated.get(generated.len().saturating_sub(60)..)?;
+        // Name and two keys (24 each), two numbers (7 each) and delimiters.
+        let recent = generated.get(generated.len().saturating_sub(96)..)?;
         let prefix = recent.get(recent.iter().rposition(|&t| t == CALL)? + 1..)?;
-        if last == ARGS {
-            return None;
-        }
         // A tool name may itself contain digits. Only tokens before
         // the marker can establish a reasoning echo.
         let before = generated.get(..generated.len() - prefix.len() - 1)?;
         if let Some((name, args)) = split(prefix, &[ARGS]) {
-            if last < 0 || !ids.contains(&last) {
-                return None;
-            }
-            (name, before, Some(args))
+            (name, before, Some((args, Some(last))))
+        } else if last == ARGS {
+            (prefix, before, Some((&[][..], None)))
         } else {
             (prefix, before, None)
         }
@@ -168,11 +164,10 @@ pub(super) fn draft(
     let start = input.iter().rposition(|&t| t == 5)?;
     let (mut schema, tail) = split(input.get(start..)?.strip_prefix(HEADER)?, &[6])?;
     let mut selected = None;
-    let mut multiple = false;
+
     loop {
         let next = split(schema, &HEADER[3..]);
         let declaration = if let Some((part, _)) = next {
-            multiple = true;
             part.strip_suffix(&[2424, 6333])?
         } else {
             schema
@@ -201,9 +196,6 @@ pub(super) fn draft(
             break;
         }
     }
-    if !multiple && last != CALL && resume.is_none() {
-        return None;
-    }
     let (name, body, nonfinal) = selected?;
     let (_, props) = split(body, PROPERTIES).or_else(|| split(body, FIRST_PROPERTIES))?;
     let (key, ty) = split(props, &[COLON, 6333])?;
@@ -228,7 +220,7 @@ pub(super) fn draft(
         .rposition(|&t| t == 3)
         .and_then(|i| tail.get(i + 1..))
         .and_then(|s| s.strip_suffix(&[4]));
-    let pair = if !single_integer && resume.is_none() {
+    let pair = if !single_integer {
         instruction.and_then(|s| integer_pair(props, key, s, ids, complete))
     } else {
         None
@@ -238,50 +230,56 @@ pub(super) fn draft(
     } else {
         None
     };
-    if let Some(args) = resume {
-        // When the target corrects the last digit, verify the delimiter
-        // alongside that correction. Never copy the rejected number back.
-        let digits = args
-            .strip_prefix(&[OPEN])?
-            .strip_prefix(key)?
-            .strip_prefix(&[COLON])?;
-        let digits = if direct {
-            digits
-        } else {
-            digits.strip_prefix(&[SPACE])?
-        };
-        let (_, head) = value?.split_last()?;
-        if digits != head {
+    let space: &[i32] = if direct { &[] } else { &[SPACE] };
+    let separator: &[i32] = if direct { &[2690] } else { &[1044, 1418] };
+    // A draft can be clipped by the depth limit or batch alignment.
+    // Reconstruct the argument stream on the stack and check the entire
+    // verified prefix, including the pending token, before writing any IDs.
+    let mut parts: [&[i32]; 11] = [&[]; 11];
+    parts[..3].copy_from_slice(&[&[OPEN], key, &[COLON]]);
+    if let Some((a, second, b)) = pair {
+        parts[3..].copy_from_slice(&[space, a, separator, second, &[COLON], space, b, &[CLOSE]]);
+    } else if let Some(v) = value {
+        parts[3..6].copy_from_slice(&[space, v, &[CLOSE]]);
+    }
+    let mut args = parts.into_iter().flatten().copied();
+    let mut written = 0;
+    if let Some((prefix, pending)) = resume {
+        if !prefix.iter().all(|&t| args.next() == Some(t)) {
             return None;
         }
-        *out.first_mut()? = CLOSE;
-        return Some(1);
-    }
-    let space: &[i32] = if direct { &[] } else { &[SPACE] };
-    let mut written = 0;
-    let mut emit = |part: &[i32]| {
-        for (dst, t) in out.iter_mut().skip(written).zip(part) {
-            *dst = *t;
+        if let Some(t) = pending {
+            let expected = args.next()?;
+            if t != expected {
+                // A corrected final decimal token can still precede the
+                // closing brace. Never re-propose the rejected value.
+                if value.is_none()
+                    || t < 0
+                    || !ids.contains(&t)
+                    || !ids.contains(&expected)
+                    || args.next() != Some(CLOSE)
+                {
+                    return None;
+                }
+                *out.first_mut()? = CLOSE;
+                return Some(1);
+            }
+        }
+        if out.is_empty() {
+            return None;
+        }
+    } else {
+        for (dst, t) in out.iter_mut().zip(name.iter().copied().chain([ARGS])) {
+            *dst = t;
             written += 1;
         }
-    };
-    emit(name);
-    emit(&[ARGS, OPEN]);
-    emit(key);
-    emit(&[COLON]);
-    if let Some((a, second, b)) = pair {
-        emit(space);
-        emit(a);
-        emit(if direct { &[2690] } else { &[1044, 1418] });
-        emit(second);
-        emit(&[COLON]);
-        emit(space);
-        emit(b);
-        emit(&[CLOSE]);
-    } else if let Some(value) = value {
-        emit(space);
-        emit(value);
-        emit(&[CLOSE]);
+    }
+    for (dst, t) in out.iter_mut().skip(written).zip(args) {
+        *dst = t;
+        written += 1;
+    }
+    if resume.is_some() && written == 0 {
+        return None;
     }
     Some(written)
 }
@@ -332,6 +330,50 @@ mod tests {
                     assert_eq!(buf[..n], expected[..n]);
                     assert!(buf[n..].iter().all(|&t| t == -1));
                 }
+                // Batch alignment may cut at any position. The next
+                // target token is outside the history, even at [ARGS].
+                let start = h.len();
+                h.push(CALL);
+                for (i, &pending) in expected.iter().enumerate() {
+                    for cap in [1, 3, 7, 31] {
+                        let mut buf = [-1; 32];
+                        let n = cap.min(expected.len() - i - 1);
+                        assert_eq!(
+                            draft(&h, pending, prompt, &ids, &mut buf[..cap]),
+                            (n > 0).then_some(n)
+                        );
+                        assert_eq!(buf[..n], expected[i + 1..i + 1 + n]);
+                        assert!(buf[n..].iter().all(|&t| t == -1));
+                    }
+                    let mut buf = [-1; 31];
+                    assert_eq!(draft(&h, 42, prompt, &ids, &mut buf), None);
+                    assert_eq!(buf, [-1; 31]);
+                    h.push(pending);
+                }
+                // Replay target verification including the bonus token.
+                for cap in 1..=31 {
+                    let mut pos = start;
+                    let mut steps = 0;
+                    while pos < h.len() {
+                        let mut buf = [-1; 31];
+                        let n = super::super::sequence(
+                            &h[..pos],
+                            h[pos],
+                            prompt,
+                            &ids,
+                            &mut buf[..cap],
+                        );
+                        assert_eq!(&buf[..n], &h[pos + 1..pos + 1 + n]);
+                        pos += n + 1;
+                        steps += 1;
+                    }
+                    assert_eq!(steps, (expected.len() + 1).div_ceil(cap + 1));
+                }
+                // A changed first value invalidates even a matching suffix.
+                h.truncate(start + expected.len() - 1);
+                h[start + 1 + expected.iter().position(|&t| t == 7938).unwrap()] = 1690;
+                assert_eq!(draft(&h, 1690, prompt, &ids, &mut [0; 31]), None);
+                h.truncate(start);
                 assert_eq!(draft(&h, 42, prompt, &ids, &mut [0; 31]), None);
                 h.extend_from_slice(&[7938, 28674, 42, 1690]);
             }

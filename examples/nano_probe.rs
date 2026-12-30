@@ -213,12 +213,33 @@ fn main() -> Result<()> {
     if let Some(model) = std::env::args_os().nth(1) {
         return pair::run(model, min, limit, fixture);
     }
-    if !probe(port, fixture, min, limit, "external")? {
+    if !probe(port, fixture, min, limit, "external", None)? {
         return Err("response mismatch".into());
     }
     Ok(())
 }
-fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> Result<bool> {
+// Compact transfer has 13 tokens after CALL. Each full verification
+// window also samples one token that is not counted as a draft acceptance.
+fn pair_min_accepted(depth: u64) -> u64 {
+    13 - 13 / (depth + 1)
+}
+
+#[test]
+fn compact_transfer_at_each_depth() {
+    for depth in 1..=31 {
+        let accepted = (1..=13).filter(|i| i % (depth + 1) != 0).count();
+        assert_eq!(pair_min_accepted(depth), accepted as u64);
+    }
+}
+
+fn probe(
+    port: u16,
+    fixture: bool,
+    min: usize,
+    limit: usize,
+    variant: &str,
+    copy_depth: Option<u64>,
+) -> Result<bool> {
     let pair = std::env::var("QROX_PROBE_PAIR").as_deref() == Ok("1");
     if pair && (fixture || std::env::var("QROX_PROBE_SHORT").as_deref() == Ok("1")) {
         return Err("pair requires the real model and a full prompt".into());
@@ -270,7 +291,11 @@ fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> R
                 .filter(|(slot, s)| s.correct(calls(*slot), id(*slot), pair))
                 .count();
             passed &= correct == n;
-            let min_accepted = if pair { 13 } else { 5 };
+            let min_accepted = if pair {
+                pair_min_accepted(copy_depth.unwrap_or(31))
+            } else {
+                5
+            };
             if sequence
                 && variant == "qrox"
                 && rows
@@ -286,7 +311,7 @@ fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> R
             println!(
                 "{}",
                 json!({
-                    "server":variant,"fixture":fixture,"n":n,"tool":tool,"mixed":mixed,"correct":correct,
+                    "server":variant,"copy_depth":copy_depth,"fixture":fixture,"n":n,"tool":tool,"mixed":mixed,"correct":correct,
                     "pair":pair,"short_tool":tool && std::env::var("QROX_PROBE_SHORT").as_deref() == Ok("1"),
                     "ttft_ms":rows.iter().map(|s|s.ttft).collect::<Vec<_>>(),
                     "prompt_n":rows.iter().map(|s|s.processed).collect::<Vec<_>>(),
