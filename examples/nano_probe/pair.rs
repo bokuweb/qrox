@@ -900,3 +900,50 @@ fn nano_sequence_eight_real() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires qrox launcher, patched server and build/nano-fixture.gguf"]
+fn nano_prefix_fanout() -> Result<()> {
+    let launcher = nano_launcher()?;
+    for cache in [false, true] {
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let mut cmd = Command::new(&launcher);
+        cmd.args(["build/nano-fixture.gguf", "--nano-server", "4"])
+            .env("QROX_LLAMA_SERVER", "build/qrox/bin/llama-server")
+            .env("QROX_PORT", port.to_string())
+            .env("QROX_THREADS", "2")
+            .env("LLAMA_ARG_KV_UNIFIED", "1")
+            .env("QROX_NANO_MMAP", "1")
+            .env("QROX_NANO_COPY", "7")
+            .env("QROX_NANO_REPLAY", "1")
+            .env("QROX_NANO_PREFIX", "1")
+            .env_remove("QROX_NANO_MTP")
+            .stdout(Stdio::null());
+        let mut server = Server(cmd.spawn()?);
+        server.ready(port, Instant::now())?;
+        // One longer match must still branch at the first shared boundary.
+        let prompts = [[201, 202], [201, 203], [204, 205], [206, 207]]
+            .map(|tail| [&[1][..], &[100; 40], &tail, &[101, 4]].concat());
+        let batch = post_json(
+            port,
+            "completion",
+            json!({
+                "prompt": prompts, "temperature": 0, "n_predict": 12,
+                "cache_prompt": cache, "return_tokens": true
+            }),
+        )?;
+        let replies = batch.as_array().unwrap();
+        assert_eq!(replies.len(), 4);
+        let mut reused = Vec::new();
+        for reply in replies {
+            assert_eq!(
+                reply["tokens"],
+                json!([9, 64925, 32, 3745, 1328, 1557, 1055, 1125, 2])
+            );
+            reused.push(reply["timings"]["cache_n"].as_u64().unwrap());
+        }
+        reused.sort_unstable();
+        assert_eq!(reused, if cache { [0, 41, 41, 41] } else { [0; 4] });
+    }
+    Ok(())
+}

@@ -3190,10 +3190,79 @@ index 3a653fe..8e27734 100644
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 0be126f..c1e5e12 100644
+index 0be126f..8db6a3c 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -4259,6 +4259,9 @@ private:
+@@ -1193,6 +1193,7 @@ private:
+ 
+     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
+     bool can_share_prompt = false;
++    bool nano_fanout = false;
+ 
+     // the memory has no partial copy: the donor splits its prompt at the end of the shared tokens, see n_tokens_split
+     bool share_prompt_exact = false;
+@@ -1691,7 +1692,18 @@ private:
+                 reason = "the draft model does not use KV rows";
+             }
+ 
+-            can_share_prompt = reason == nullptr;
++            // Nano hybrid memory only supports a whole live sequence copy.
++            // Never offer rollback snapshots, generated suffixes or partial rows.
++            const char * fanout = std::getenv("QROX_NANO_PREFIX");
++            char arch[64] = {};
++            nano_fanout = fanout && std::string(fanout) == "1" &&
++                params_base.n_parallel >= 2 && params_base.kv_unified && !params_base.ctx_shift &&
++                params_base.n_cache_reuse == 0 && n_swa == 0 && !ctx_dft && !mctx &&
++                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
++                llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 &&
++                std::string(arch) == "nemochonk";
++            slot_sched.n_donor_min = nano_fanout ? 32 : server_slot_sched{}.n_donor_min;
++            can_share_prompt = nano_fanout || reason == nullptr;
+             slot_sched.donor_exact = share_prompt_exact;
+ 
+             if (can_share_prompt) {
+@@ -2022,7 +2034,7 @@ private:
+ 
+     // a busy slot that the task can copy the start of its prompt from, call after the prompt cache update
+     server_slot_donor find_donor(const server_slot & slot, const server_task & task) {
+-        if (!can_share_prompt || !can_share_task(task)) {
++        if (!can_share_prompt || !can_share_task(task) || (nano_fanout && slot.prompt.n_tokens() != 0)) {
+             return {};
+         }
+ 
+@@ -2036,6 +2048,10 @@ private:
+         for (size_t i = 0; i < infos.size(); i++) {
+             const server_slot & other = slots[i];
+             infos[i].can_donate = other.is_processing()
++                && (!nano_fanout || (other.state == SLOT_STATE_STARTED && other.prompt.n_tokens() == 0) ||
++                    (other.state == SLOT_STATE_PROCESSING_PROMPT && other.prompt.n_tokens() >= slot_sched.n_donor_min &&
++                     other.prompt.n_tokens() < task.n_tokens() &&
++                     other.prompt.tokens.get_common_prefix(task.tokens) == other.prompt.tokens.size()))
+                 && other.task->type == task.type
+                 && can_share_task(*other.task)
+                 && are_lora_equal(other.lora, task_loras);
+@@ -2068,9 +2084,19 @@ private:
+             const bool is_pending = same_task &&
+                 (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
+ 
+-            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
++            int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
+                 ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
+ 
++            if (nano_fanout) {
++                if (donor.state != SLOT_STATE_PROCESSING_PROMPT || n_donor != donor.prompt.n_tokens() ||
++                        n_donor >= slot.task->n_tokens()) {
++                    n_donor = 0;
++                } else if (n_donor >= slot_sched.n_donor_min) {
++                    // Fan out at the first common boundary. Waiting for a few
++                    // more matching tokens fragments the remaining prefill.
++                    slot.n_tokens_donor = n_donor;
++                }
++            }
+             const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
+             if (is_pending && n_donor < slot.n_tokens_donor && !past_split) {
+                 // the nearest split first, the donor goes on to the next one after the copy
+@@ -4259,6 +4285,9 @@ private:
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                              /* .temp     = */ slot.task->params.sampling.temp,
                              /* .seed     = */ slot.task->params.sampling.seed,
@@ -3203,7 +3272,7 @@ index 0be126f..c1e5e12 100644
                          };
  
                          drafting.push_back(&slot);
-@@ -4289,7 +4292,14 @@ private:
+@@ -4289,7 +4318,14 @@ private:
                      GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                  }
  
@@ -3219,7 +3288,7 @@ index 0be126f..c1e5e12 100644
                      GGML_ABORT("failed to remove sequence %d\n", slot.id);
                  }
              }
-@@ -5851,6 +5861,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5851,6 +5887,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                      meta->logit_bias_eog,
                      data);
  

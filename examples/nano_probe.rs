@@ -16,6 +16,8 @@ struct Stream {
     first: Option<u128>,
     visible: Option<u128>,
     tokens: u64,
+    processed: Option<u64>,
+    cached: Option<u64>,
     prompt_ms: Option<f64>,
     decode_tps: Option<f64>,
     draft: Option<u64>,
@@ -41,6 +43,8 @@ impl Stream {
         }
         let timings = &v["timings"];
         if let Some(ms) = timings["prompt_ms"].as_f64() {
+            self.processed = timings["prompt_n"].as_u64();
+            self.cached = timings["cache_n"].as_u64();
             self.prompt_ms = Some(ms);
             self.decode_tps = timings["predicted_per_second"].as_f64();
         }
@@ -105,7 +109,7 @@ fn request(port: u16, tool: bool, fixture: bool, id: usize) -> Result<Stream> {
             "name":"lookup","description":"Lookup item",
             "parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}
         }}],
-        "temperature":0,"seed":42,"max_tokens":512,"cache_prompt":false,
+        "temperature":0,"seed":42,"max_tokens":512,"cache_prompt":std::env::var("QROX_PROBE_CACHE").as_deref() == Ok("1"),
         "stream":true,"stream_options":{"include_usage":true}
     });
     if fixture && !tool {
@@ -238,6 +242,8 @@ fn probe(port: u16, fixture: bool, min: usize, limit: usize, variant: &str) -> R
                 json!({
                     "server":variant,"fixture":fixture,"n":n,"tool":tool,"mixed":mixed,"correct":correct,
                     "ttft_ms":rows.iter().map(|s|s.ttft).collect::<Vec<_>>(),
+                    "prompt_n":rows.iter().map(|s|s.processed).collect::<Vec<_>>(),
+                    "cache_n":rows.iter().map(|s|s.cached).collect::<Vec<_>>(),
                     "prompt_ms":rows.iter().map(|s|s.prompt_ms).collect::<Vec<_>>(),
                     "decode_tok_s":rows.iter().map(|s|s.decode_tps).collect::<Vec<_>>(),
                     "draft_n":rows.iter().map(|s|s.draft).collect::<Vec<_>>(),
@@ -271,9 +277,10 @@ fn split_arguments_and_reasoning() -> Result<()> {
         )?;
     }
     s.event(
-        r#"data: {"choices":[],"timings":{"prompt_ms":25,"predicted_per_second":14.5,"draft_n":8,"draft_n_accepted":5}}"#,
+        r#"data: {"choices":[],"timings":{"prompt_n":17,"cache_n":61,"prompt_ms":25,"predicted_per_second":14.5,"draft_n":8,"draft_n_accepted":5}}"#,
         4,
     )?;
+    assert_eq!((s.processed, s.cached), (Some(17), Some(61)));
     assert_eq!((s.prompt_ms, s.decode_tps), (Some(25.), Some(14.5)));
     assert_eq!((s.draft, s.accepted), (Some(8), Some(5)));
     assert_eq!(s.ttft, Some(0));
