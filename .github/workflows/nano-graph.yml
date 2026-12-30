@@ -2,6 +2,10 @@ name: Nano MXFP4 and Q8 graphs
 on:
   workflow_dispatch:
     inputs:
+      pack16:
+        description: Include packed MXFP4 experts in projection timings
+        type: boolean
+        default: false
       dot16:
         description: Compare eight-column integer-block Q8 projections
         type: boolean
@@ -42,6 +46,9 @@ jobs:
           fi
           if [[ "${{ inputs.split_q8 }}" == "true" ]]; then
             export QROX_NANO_SPLIT_Q8=1
+          fi
+          if [[ "${{ inputs.pack16 }}" == "true" ]]; then
+            export QROX_NANO_PACK16=1 QROX_NANO_RANGES=1 QROX_NANO_PREPARE=0
           fi
           JOBS=4 bash build.sh --nano-graph
           if [[ "${{ inputs.dot16 }}" == "true" ]]; then

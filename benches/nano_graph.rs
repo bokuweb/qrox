@@ -61,9 +61,10 @@ fn main() {
     std::env::set_var("QROX_NANO_HEAD16", "1");
     std::env::set_var("QROX_NANO_BODY16", "1");
     std::env::set_var("QROX_NANO_RETURN16", "1");
+    let pack = std::env::var("QROX_NANO_PACK16").as_deref() == Ok("1");
     let expert = unsafe {
         ggml_cpu_init();
-        expert_graph(threads)
+        expert_graph(threads, pack)
     };
     unsafe {
         if std::env::var_os("QROX_EXPERT_ONLY").is_some() {
@@ -309,11 +310,11 @@ fn main() {
     }
     let has_packed = unsafe { qrox_head16_available() };
     let mut single = [0.; 3];
-    for ((cols, [stock, selected, forced, packed]), [ggml, queue]) in
+    for ((cols, [stock, selected, forced, packed]), [ggml, queue, expert_panel]) in
         WIDTHS.into_iter().zip(q8).zip(expert)
     {
         println!("weighted_q8 cols={cols} ggml_ms={stock:.4} head_dense_ms={selected:.4} forced_ms={forced:.4} packed_ms={packed:.4}");
-        let sums = [stock + ggml, selected + queue, packed + queue];
+        let sums = [stock + ggml, selected + queue, packed + expert_panel];
         if cols == 1 {
             single = sums;
         }
@@ -334,8 +335,8 @@ fn main() {
 
 // One route per selected expert per token. The eight-token trace has 59
 // singleton, nine double and one triple hits. Exercise both input strides.
-unsafe fn expert_graph(threads: i32) -> [[f64; 2]; WIDTHS.len()] {
-    let mut sums = [[0.; 2]; WIDTHS.len()];
+unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
+    let mut sums = [[0.; 3]; WIDTHS.len()];
     for (k, n, lanes) in [(768usize, 4096usize, 1usize), (4096, 768, 10)] {
         let c = ctx(288);
         let scratch = ctx(16);
@@ -348,6 +349,25 @@ unsafe fn expert_graph(threads: i32) -> [[f64; 2]; WIDTHS.len()] {
                 *v = (i * 37 + j * 59 + i * j) as u8;
             }
         }
+        let packed = if pack {
+            assert!(qrox_head16_available());
+            let meta = ggml_init(Init {
+                size: 1 << 20,
+                buffer: std::ptr::null_mut(),
+                no_alloc: true,
+            });
+            let t = ggml_new_tensor_3d(meta, 39, k as _, n as _, 138);
+            let buf = ggml_backend_buft_alloc_buffer(qrox_test_repack_type(), data.len());
+            assert!(!buf.is_null());
+            assert_eq!(
+                ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf)),
+                0
+            );
+            ggml_backend_tensor_set(t, data.as_mut_ptr().cast(), 0, data.len());
+            Some((meta, buf, t))
+        } else {
+            None
+        };
         // Repeat the eight-column route pattern on a disjoint expert bank.
         // Keep the old all-shared 16-column case as a separate best case.
         for (slot, cols) in WIDTHS.into_iter().chain([16]).enumerate() {
@@ -372,14 +392,22 @@ unsafe fn expert_graph(threads: i32) -> [[f64; 2]; WIDTHS.len()] {
             ggml_build_forward_expand(g, out);
             let y = ggml_get_data(out).cast::<f32>();
             let len = n * cols * 10;
-            let mut times = [[0.; 9]; 3];
+            let pg = packed.map(|(_, _, t)| {
+                let graph = ggml_new_graph(c);
+                let dst = ggml_mul_mat_id(c, t, x, ids);
+                ggml_build_forward_expand(graph, dst);
+                (graph, ggml_get_data(dst).cast::<f32>())
+            });
+            let modes = if pack { 4 } else { 3 };
+            let mut times = [[0.; 9]; 4];
             let mut reference = Vec::new();
             let mut diff = 0f32;
             for r in 0..12 {
-                for j in 0..3 {
-                    let mode = (r + j) % 3;
+                for j in 0..modes {
+                    let mode = (r + j) % modes;
+                    let (g, y) = if mode == 3 { pg.unwrap() } else { (g, y) };
                     std::env::set_var("QROX_NANO_MXFP4", if mode == 0 { "0" } else { "1" });
-                    std::env::set_var("QROX_NANO_QUEUE", if mode == 2 { "1" } else { "0" });
+                    std::env::set_var("QROX_NANO_QUEUE", if mode >= 2 { "1" } else { "0" });
                     ggml_reset(scratch);
                     std::ptr::write_bytes(y, 255, len);
                     let now = Instant::now();
@@ -398,20 +426,25 @@ unsafe fn expert_graph(threads: i32) -> [[f64; 2]; WIDTHS.len()] {
                     }
                 }
             }
-            let [stock, tiles, queue] = times.map(|mut t| {
+            let [stock, tiles, queue, panel] = times.map(|mut t| {
                 t.sort_unstable_by(f64::total_cmp);
                 t[4]
             });
             if !shared {
                 sums[slot][0] += stock * 28.;
                 sums[slot][1] += queue * 28.;
+                sums[slot][2] += (if pack { panel } else { queue }) * 28.;
             }
             let label = if cols == 16 && !shared {
                 "expert_spread"
             } else {
                 "expert"
             };
-            println!("{label} k={k} n={n} cols={cols} threads={threads} ggml_ms={stock:.4} tiles_ms={tiles:.4} queue_ms={queue:.4} gain={:.3} abs={diff:.6}",stock/queue);
+            println!("{label} k={k} n={n} cols={cols} threads={threads} ggml_ms={stock:.4} tiles_ms={tiles:.4} queue_ms={queue:.4} pack16_ms={panel:.4} gain={:.3} abs={diff:.6}",stock/queue);
+        }
+        if let Some((meta, buf, _)) = packed {
+            ggml_backend_buffer_free(buf);
+            ggml_free(meta);
         }
         ggml_free(scratch);
         ggml_free(c);
