@@ -2463,12 +2463,53 @@ pub extern "C" fn qrox_head16_available() -> bool {
     ))
 }
 
+// Specialize the inner loops for each Nano projection width.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+macro_rules! nano_width {
+    ($blocks:expr, $b:ident, $body:block) => {
+        match $blocks {
+            24 => {
+                const $b: usize = 24;
+                $body
+            }
+            48 => {
+                const $b: usize = 48;
+                $body
+            }
+            96 => {
+                const $b: usize = 96;
+                $body
+            }
+            128 => {
+                const $b: usize = 128;
+                $body
+            }
+            384 => {
+                const $b: usize = 384;
+                $body
+            }
+            _ => return false,
+        }
+    };
+}
+
 /// # Safety
-/// src and dst are disjoint matrices of rows x 96 blocks. dst is writable,
+/// src and dst are disjoint matrices of rows x blocks blocks. dst is writable,
 /// 32-byte aligned, and retains the same number of bytes as the source.
 #[no_mangle]
 #[allow(unused_variables)]
-pub unsafe extern "C" fn qrox_head16_pack(src: *const Block, dst: *mut u8, rows: usize) -> bool {
+pub unsafe extern "C" fn qrox_head16_pack(
+    src: *const Block,
+    dst: *mut u8,
+    rows: usize,
+    blocks: usize,
+) -> bool {
     if rows == 0 || rows > 262144 || rows % 16 != 0 || dst as usize % 32 != 0 {
         return false;
     }
@@ -2479,15 +2520,15 @@ pub unsafe extern "C" fn qrox_head16_pack(src: *const Block, dst: *mut u8, rows:
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    {
+    nano_width!(blocks, B, {
         // Initialize before borrowing the new backend allocation as panels.
-        dst.write_bytes(0, rows * 96 * 34);
-        nano8::head16::pack(
-            core::slice::from_raw_parts(src, rows * 96),
+        dst.write_bytes(0, rows * B * 34);
+        nano8::head16::pack::<B>(
+            core::slice::from_raw_parts(src, rows * B),
             core::slice::from_raw_parts_mut(dst.cast(), rows / 16),
         );
         return true;
-    }
+    });
     #[allow(unreachable_code)]
     false
 }
@@ -2502,6 +2543,7 @@ pub unsafe extern "C" fn qrox_head16_mv(
     x: *const Block,
     y: *mut f32,
     rows: usize,
+    blocks: usize,
 ) -> bool {
     if rows == 0 || rows > 262144 || rows % 16 != 0 || w as usize % 32 != 0 {
         return false;
@@ -2513,14 +2555,14 @@ pub unsafe extern "C" fn qrox_head16_mv(
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    {
+    nano_width!(blocks, B, {
         nano8::head16::project(
             core::slice::from_raw_parts(w.cast(), rows / 16),
-            &*x.cast::<[Block; 96]>(),
+            &*x.cast::<[Block; B]>(),
             core::slice::from_raw_parts_mut(y, rows),
         );
         return true;
-    }
+    });
     #[allow(unreachable_code)]
     false
 }
@@ -2536,6 +2578,7 @@ pub unsafe extern "C" fn qrox_head16_pair(
     y: *mut f32,
     rows: usize,
     stride: usize,
+    blocks: usize,
 ) -> bool {
     if rows == 0 || rows > 262144 || rows % 16 != 0 || w as usize % 32 != 0 || stride < rows {
         return false;
@@ -2547,17 +2590,17 @@ pub unsafe extern "C" fn qrox_head16_pair(
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    {
-        nano8::head16::project_batch(
+    nano_width!(blocks, B, {
+        nano8::head16::project_batch::<2, B>(
             core::slice::from_raw_parts(w.cast(), rows / 16),
-            [&*x.cast(), &*x.add(96).cast()],
+            [&*x.cast(), &*x.add(B).cast()],
             [
                 core::slice::from_raw_parts_mut(y, rows),
                 core::slice::from_raw_parts_mut(y.add(stride), rows),
             ],
         );
         return true;
-    }
+    });
     #[allow(unreachable_code)]
     false
 }

@@ -60,6 +60,7 @@ fn main() {
     assert!(std::env::var_os("QROX_RUST_Q8").is_none());
     std::env::set_var("QROX_NANO_HEAD16", "1");
     std::env::set_var("QROX_NANO_BODY16", "1");
+    std::env::set_var("QROX_NANO_RETURN16", "1");
     let expert = unsafe {
         ggml_cpu_init();
         expert_graph(threads)
@@ -108,11 +109,18 @@ fn main() {
             }
             let mut packed = Vec::new();
             let mut meta = std::ptr::null_mut();
-            if k == 3072 && qrox_head16_available() {
+            if qrox_head16_available() {
                 let name = match n {
                     768 => c"blk.4.ffn_latent_down.weight",
                     1536 => c"blk.0.attn_gate.weight",
-                    3072 => c"blk.0.attn_q.weight",
+                    3072 => match k {
+                        768 => c"blk.4.ffn_latent_up.weight",
+                        1536 => c"blk.0.attn_output.weight",
+                        4096 => c"blk.4.ffn_down_shexp.weight",
+                        12288 => c"blk.0.ffn_down.weight",
+                        3072 => c"blk.0.attn_q.weight",
+                        _ => unreachable!(),
+                    },
                     4096 => c"blk.4.ffn_up_shexp.weight",
                     4608 => c"blk.0.attn_v.weight",
                     9216 => c"blk.0.attn_k.weight",
@@ -139,7 +147,7 @@ fn main() {
                     packed.push((buf, t));
                 }
                 println!(
-                    "graph panel16 n={n} copies={copies} load_ms={:.3}",
+                    "graph panel16 k={k} n={n} copies={copies} load_ms={:.3}",
                     start.elapsed().as_secs_f64() * 1e3
                 );
             }
@@ -235,7 +243,7 @@ fn main() {
                     t[4]
                 });
                 if pg.is_some() {
-                    if n != 262144 && matches!(cols, 1 | 8 | 32) {
+                    if k == 3072 && n != 262144 && matches!(cols, 1 | 8 | 32) {
                         let slot = match cols {
                             1 => 0,
                             8 => 1,
@@ -246,7 +254,7 @@ fn main() {
                             *sum += count as f64 * t;
                         }
                     }
-                    println!("graph panel16 n={n} cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} packed_ms={panel:.4} gain={:.3} abs={diff:.6}",base/panel);
+                    println!("graph panel16 k={k} n={n} cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} packed_ms={panel:.4} gain={:.3} abs={diff:.6}",base/panel);
                 }
                 let Some(slot) = WIDTHS.iter().position(|&w| w == cols) else {
                     continue;

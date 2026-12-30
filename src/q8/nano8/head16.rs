@@ -8,15 +8,15 @@ const LEN: usize = K * ROWS;
 
 #[repr(C, align(32))]
 #[derive(Clone)]
-pub(in crate::q8) struct Panel {
-    bytes: [[[u8; 32]; ROWS]; K],
-    scales: [[u16; ROWS]; K],
+pub(in crate::q8) struct Panel<const B: usize = K> {
+    bytes: [[[u8; 32]; ROWS]; B],
+    scales: [[u16; ROWS]; B],
 }
 const _: () = assert!(core::mem::size_of::<Panel>() == LEN * 34);
 
-pub(in crate::q8) fn pack(w: &[Block], panels: &mut [Panel]) {
-    for (src, dst) in w.chunks_exact(LEN).zip(panels) {
-        for (r, row) in src.chunks_exact(K).enumerate() {
+pub(in crate::q8) fn pack<const B: usize>(w: &[Block], panels: &mut [Panel<B>]) {
+    for (src, dst) in w.chunks_exact(B * ROWS).zip(panels) {
+        for (r, row) in src.chunks_exact(B).enumerate() {
             for (k, b) in row.iter().enumerate() {
                 dst.bytes[k][r] = b.values.map(|v| v as u8 ^ 128);
                 dst.scales[k][r] = u16::from_le_bytes(b.scale);
@@ -25,20 +25,20 @@ pub(in crate::q8) fn pack(w: &[Block], panels: &mut [Panel]) {
     }
 }
 
-pub(in crate::q8) fn project(panels: &[Panel], x: &[Block; K], out: &mut [f32]) {
+pub(in crate::q8) fn project<const B: usize>(panels: &[Panel<B>], x: &[Block; B], out: &mut [f32]) {
     project_batch(panels, [x], [out]);
 }
 
-pub(in crate::q8) fn project_batch<const C: usize>(
-    panels: &[Panel],
-    x: [&[Block; K]; C],
+pub(in crate::q8) fn project_batch<const C: usize, const B: usize>(
+    panels: &[Panel<B>],
+    x: [&[Block; B]; C],
     out: [&mut [f32]; C],
 ) {
     let mut chunks = out.map(|y| y.chunks_exact_mut(ROWS));
     for p in panels {
         unsafe {
             let mut sums = [[_mm512_setzero_ps(); 8]; C];
-            for k in 0..K {
+            for k in 0..B {
                 let factors = _mm512_cvtph_ps(_mm256_load_si256(p.scales[k].as_ptr().cast()));
                 let inputs = x.map(|col| {
                     let b = &col[k];
@@ -106,7 +106,7 @@ fn profile_head16() {
         TOTAL / ROWS
     ];
     let start = Instant::now();
-    assert!(unsafe { qrox_head16_pack(w.as_ptr(), panels.as_mut_ptr().cast(), TOTAL) });
+    assert!(unsafe { qrox_head16_pack(w.as_ptr(), panels.as_mut_ptr().cast(), TOTAL, K) });
     println!("head16 pack_ms={:.3}", start.elapsed().as_secs_f64() * 1e3);
     let mut times = [[0.; 9]; 3];
     let mut ys = [vec![0.; TOTAL], vec![1.; TOTAL], vec![2.; TOTAL]];
@@ -165,11 +165,17 @@ fn head16_unaligned_cache_line() {
     one(&w, &x, &mut expected);
     unsafe {
         assert!(qrox_head16_available());
-        assert!(!qrox_head16_pack(w.as_ptr(), dst.add(1), 16));
-        assert!(!qrox_head16_pack(w.as_ptr(), dst, 31));
-        assert!(qrox_head16_pack(w.as_ptr(), dst, 32));
-        assert!(!qrox_head16_mv(dst, x.as_ptr(), y.as_mut_ptr(), 17));
-        assert!(qrox_head16_mv(dst, x.as_ptr(), y.as_mut_ptr().add(1), 32));
+        assert!(!qrox_head16_pack(w.as_ptr(), dst.add(1), 16, K));
+        assert!(!qrox_head16_pack(w.as_ptr(), dst, 31, K));
+        assert!(qrox_head16_pack(w.as_ptr(), dst, 32, K));
+        assert!(!qrox_head16_mv(dst, x.as_ptr(), y.as_mut_ptr(), 17, K));
+        assert!(qrox_head16_mv(
+            dst,
+            x.as_ptr(),
+            y.as_mut_ptr().add(1),
+            32,
+            K
+        ));
     }
     assert_eq!(storage.0, [13; 32]);
     assert_eq!(storage.2, [17; 32]);
