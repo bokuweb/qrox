@@ -103,7 +103,7 @@ struct Layer {
     down: Matrix,
 }
 // Keep original vocabulary IDs for the successor codebook and the verifier.
-fn draft_pages(prefix: usize, history: &[u64]) -> Option<Vec<usize>> {
+pub(super) fn draft_pages(prefix: usize, history: &[u64]) -> Option<Vec<usize>> {
     use crate::parallel::DRAFT_PAGE;
     if prefix == V {
         return None;

@@ -164,7 +164,7 @@ fn select(mut logits: [(usize, f32); 256]) -> [(usize, f32); 8] {
     }
     top
 }
-fn route(w: &[f32], x: &[f32; 2048]) -> [(usize, f32); 8] {
+pub(super) fn route(w: &[f32], x: &[f32; 2048]) -> [(usize, f32); 8] {
     select(std::array::from_fn(|i| {
         let row = &w[i * 2048..(i + 1) * 2048];
         let mut partial = [0f32; 8];
@@ -1529,7 +1529,11 @@ fn execute(
     }
     out
 }
-fn load_router(r: &mut (impl Read + Seek), idx: &Index, layer: u32) -> io::Result<Vec<f32>> {
+pub(super) fn load_router(
+    r: &mut (impl Read + Seek),
+    idx: &Index,
+    layer: u32,
+) -> io::Result<Vec<f32>> {
     let (_, data) = idx.load(
         r,
         &format!("blk.{layer}.ffn_gate_inp.weight"),

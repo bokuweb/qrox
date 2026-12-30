@@ -729,7 +729,8 @@ impl Layer {
 impl Attention for Layer {
     type Cache = Cache;
     fn load(idx: &Index, r: &mut (impl Read + Seek), layer: u32) -> io::Result<Self> {
-        if layer >= 40 || layer % 4 != 3 {
+        // Block 40 is the MTP layer. It has the same attention as the trunk.
+        if layer != 40 && (layer > 40 || layer % 4 != 3) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let name = |s: &str| format!("blk.{layer}.{s}.weight");
@@ -1183,7 +1184,7 @@ fn partial_commit_keeps_exact_index_tail() {
 }
 
 #[cfg(all(test, feature = "runtime"))]
-fn synthetic_qsa() -> Layer {
+pub(super) fn synthetic_qsa() -> Layer {
     let mut seed = 12345u32;
     let mut matrix = |rows, width| Matrix {
         rows,

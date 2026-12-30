@@ -218,6 +218,25 @@ impl Mix {
         }
         Ok(Self::new(norm, down, up))
     }
+    // An output mixer has no injection rows.
+    fn load_output(idx: &Index, r: &mut (impl Read + Seek), prefix: &str) -> io::Result<Self> {
+        let (_, raw) = idx.load(r, &format!("{prefix}_norm.weight"), None, [8192, 1, 1, 1])?;
+        let head = Self::new(
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect(),
+            idx.q8(r, &format!("{prefix}_down.weight"))?,
+            idx.q8(r, &format!("{prefix}_up.weight"))?,
+        );
+        if (head.down.width, head.down.rows, head.up.width, head.up.rows) != (8192, 256, 256, 8192)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(head)
+    }
     fn new(norm: Vec<f32>, down: Matrix, up: Matrix) -> Self {
         Self {
             #[cfg(all(
@@ -1147,27 +1166,9 @@ pub fn forward(
 
 fn load_head(idx: &Index, r: &mut (impl Read + Seek)) -> io::Result<(Mix, Matrix)> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-    let (_, raw) = idx.load(r, "output_hc_norm.weight", None, [8192, 1, 1, 1])?;
-    let head = Mix::new(
-        raw.as_chunks::<4>()
-            .0
-            .iter()
-            .copied()
-            .map(f32::from_le_bytes)
-            .collect(),
-        idx.q8(r, "output_hc_down.weight")?,
-        idx.q8(r, "output_hc_up.weight")?,
-    );
+    let head = Mix::load_output(idx, r, "output_hc")?;
     let out = idx.q8(r, "output.weight")?;
-    if (
-        head.down.width,
-        head.down.rows,
-        head.up.width,
-        head.up.rows,
-        out.width,
-        out.rows,
-    ) != (8192, 256, 256, 8192, 2048, 248320)
-    {
+    if (out.width, out.rows) != (2048, 248320) {
         return Err(invalid());
     }
     Ok((head, out))
