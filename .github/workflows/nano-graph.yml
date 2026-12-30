@@ -50,25 +50,4 @@ jobs:
             exit 0
           fi
           export RUSTFLAGS="-C target-cpu=native"
-          if [[ "${{ inputs.lanes16 }}" == "true" ]]; then
-            export QROX_NANO_LANES16=1
-          fi
-          if [[ "${{ inputs.split_q8 }}" == "true" ]]; then
-            export QROX_NANO_SPLIT_Q8=1
-          fi
-          if [[ "${{ inputs.pack16 }}" == "true" ]]; then
-            export QROX_NANO_PACK16=1 QROX_NANO_RANGES=1 QROX_NANO_PREPARE=0
-          fi
-          if [[ "${{ inputs.ready }}" == "true" ]]; then
-            export QROX_NANO_DOT16=1 QROX_NANO_DOT_READY=0
-          fi
-          JOBS=4 bash build.sh --nano-graph
-          if [[ "${{ inputs.ready }}" == "true" ]]; then
-            set -o pipefail
-            QROX_NANO_DOT_READY=1 build/nano-graph 4 2>&1 | tee build/ready.log
-            grep -q "Rust Nano dot16 prepared active" build/ready.log
-          elif [[ "${{ inputs.dot16 }}" == "true" ]]; then
-            set -o pipefail
-            QROX_NANO_DOT16=1 build/nano-graph 4 2>&1 | tee build/dot16.log
-            grep -q "Rust Nano dot16 active" build/dot16.log
-          fi
+          cargo test --locked --release --lib mxfp4::raw4::profile_queue -- --exact --ignored --nocapture

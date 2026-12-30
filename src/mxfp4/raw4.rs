@@ -242,6 +242,69 @@ pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k
     }
 }
 
+pub(super) unsafe fn shuffle1(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
+    // On family 19h follow each long down row by 24 blocks (408 B).
+    // Keep the next-panel policy for up and for family 1Ah. job_mode
+    // rejects unsupported CPUs before dereferencing any argument.
+    unsafe {
+        if super::raw4_cpu(false) {
+            // Small single-route ranges on 1Ah benefit from dword
+            // exponents. Long down projections regressed with that layout.
+            if (k == 24 && n <= 1024) || (k == 128 && n <= 32) {
+                job_mode::<7, 12, true>(w, x, y, n, k)
+            } else {
+                job_mode::<7, 12, false>(w, x, y, n, k)
+            }
+        } else if k == 128 {
+            job_mode::<6, 14, true>(w, x, y, n, k)
+        } else {
+            job_mode::<6, 12, true>(w, x, y, n, k)
+        }
+    }
+}
+
+pub(super) unsafe fn shuffle2(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
+    // On family 19h follow each long down row by 24 blocks (408 B).
+    // Keep the next-panel policy for up and for family 1Ah. job_mode
+    // rejects unsupported CPUs before dereferencing any argument.
+    unsafe {
+        if super::raw4_cpu(false) {
+            // Small single-route ranges on 1Ah benefit from dword
+            // exponents. Long down projections regressed with that layout.
+            if (k == 24 && n <= 1024) || (k == 128 && n <= 32) {
+                job_mode::<7, 22, true>(w, x, y, n, k)
+            } else {
+                job_mode::<7, 22, false>(w, x, y, n, k)
+            }
+        } else if k == 128 {
+            job_mode::<6, 24, true>(w, x, y, n, k)
+        } else {
+            job_mode::<6, 22, true>(w, x, y, n, k)
+        }
+    }
+}
+
+pub(super) unsafe fn shuffle3(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
+    // On family 19h follow each long down row by 24 blocks (408 B).
+    // Keep the next-panel policy for up and for family 1Ah. job_mode
+    // rejects unsupported CPUs before dereferencing any argument.
+    unsafe {
+        if super::raw4_cpu(false) {
+            // Small single-route ranges on 1Ah benefit from dword
+            // exponents. Long down projections regressed with that layout.
+            if (k == 24 && n <= 1024) || (k == 128 && n <= 32) {
+                job_mode::<7, 32, true>(w, x, y, n, k)
+            } else {
+                job_mode::<7, 32, false>(w, x, y, n, k)
+            }
+        } else if k == 128 {
+            job_mode::<6, 34, true>(w, x, y, n, k)
+        } else {
+            job_mode::<6, 32, true>(w, x, y, n, k)
+        }
+    }
+}
+
 #[cfg(test)]
 #[inline(always)]
 unsafe fn job_prefetch<const PF: u8>(
@@ -339,10 +402,10 @@ unsafe fn project_many<
             // PF=0 is the original policy. Other policies skip hints (1)
             // or request one (2) or two (3) whole panels ahead, within this job.
             let hint = PF >= 2 || (PF == 0 && (MODE == 2 || MODE == 3 || (MODE >= 4 && K == 128)));
-            if PF == 4 || PF == 5 {
+            if PF % 10 == 4 || PF == 5 {
                 // Follow all four input streams, wrapping to the same row
                 // of the next panel only while it belongs to this job.
-                let cursor = k + if PF == 4 { 24 } else { 48 };
+                let cursor = k + if PF % 10 == 4 { 24 } else { 48 };
                 let src = if cursor < K { tile } else { ahead };
                 if src.len() == 4 * K * 17 {
                     for row in 0..4 {
@@ -365,8 +428,16 @@ unsafe fn project_many<
                 let a = _mm512_loadu_si512(p.cast());
                 let b = _mm512_castsi128_si512(_mm_loadu_si32(p.add(64).cast()));
                 let q = _mm512_permutex2var_epi8(a, idx, b);
-                let l = _mm512_permutexvar_epi8(q, lut);
-                let h = _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut);
+                let mask = _mm512_set1_epi8(15);
+                let high = _mm512_srli_epi32::<4>(q);
+                let l = if PF / 10 == 1 || PF / 10 == 2 {
+                    _mm512_shuffle_epi8(lut, _mm512_and_si512(q, mask))
+                } else { _mm512_permutexvar_epi8(q, lut) };
+                let h = if PF / 10 == 1 {
+                    _mm512_shuffle_epi8(lut, _mm512_and_si512(high, mask))
+                } else if PF / 10 == 0 {
+                    _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut)
+                } else { _mm512_permutexvar_epi8(high, lut) };
                 (a, (l, h))
             };
             let (a, u) = row(0);
@@ -719,9 +790,10 @@ fn profile_queue() {
         let threads = thread::available_parallelism().unwrap().get().min(4);
         let mut counts = [0i64; 256];
         if mixed {
-            counts[..59].fill(1);
-            counts[59..68].fill(2);
-            counts[68] = 3;
+            counts[..32].fill(1);
+            counts[32..42].fill(2);
+            counts[42..46].fill(3);
+            counts[46..49].copy_from_slice(&[4, 5, 7]);
         } else {
             counts[..10].fill(1);
             if width > 1 {
@@ -734,7 +806,7 @@ fn profile_queue() {
         // cores are available. This does not simulate its memory bandwidth.
         let total = super::expert_tasks(&counts, tiles as u32, partitions, &mut tasks);
         let experts = if mixed {
-            69
+            49
         } else if width > 1 {
             80 / width
         } else {
@@ -744,7 +816,7 @@ fn profile_queue() {
         let copies = if width == 1 { 13 } else { 3 };
         let mut w = vec![0u8; copies * experts * 98304 * 17];
         for (i, b) in w.chunks_exact_mut(17).enumerate() {
-            b.fill((i * 71) as u8);
+            for (j,v) in b.iter_mut().enumerate() { *v = (i * 37 + j * 59 + i * j) as u8; }
             b[0] = 115 + (i % 16) as u8;
         }
         let x: [[Block; K]; 3] = core::array::from_fn(|c| {
@@ -802,7 +874,7 @@ fn profile_queue() {
             }
             for kernel in [
                 job,
-                job_prefetch::<1>,
+                shuffle1, shuffle2, shuffle3, job_prefetch::<1>,
                 job_prefetch::<2>,
                 job_prefetch::<3>,
                 job_prefetch::<4>,
@@ -836,7 +908,7 @@ fn profile_queue() {
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        const MODES: usize = 19;
+        const MODES: usize = 6;
         let mut times = [[0.; 15]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
@@ -844,11 +916,11 @@ fn profile_queue() {
                 scope.spawn(move || {
                     let mut y = [0.; 48];
                     let mut rows = [0.; 4096];
-                    let mut multi = [[0f32; 4096]; 3];
-                    let ptrs = x.each_ref().map(|v| v.as_ptr());
+                    let mut multi = [[0f32; 4096]; 7];
+                    let ptrs: [_; 7] = core::array::from_fn(|i| x[i % 3].as_ptr());
                     for r in 0..18 {
                         for j in 0..MODES {
-                            let mode = (r + j) % MODES;
+                            let mode = [11, 12, 13, 14, 15, 18][(r + j) % MODES];
                             sync.wait();
                             let mut job = tid as u32;
                             let mut start = 0;
@@ -864,7 +936,7 @@ fn profile_queue() {
                                         job = next.fetch_add(1, Relaxed);
                                         continue;
                                     }
-                                    if mode == 18 && counts[a] > 1 {
+                                    if (mode == 18 || (11..=14).contains(&mode)) && counts[a] > 1 {
                                         let t = part * tiles / parts as usize;
                                         let n = ((part + 1) * tiles / parts as usize - t) * 16;
                                         let pos = (offset + t) * K * 272;
@@ -893,9 +965,9 @@ fn profile_queue() {
                                                 9 => job_mode::<6, 0, false>,
                                                 10 => job_mode::<7, 0, false>,
                                                 11 | 18 => self::job,
-                                                12 => job_prefetch::<1>,
-                                                13 => job_prefetch::<2>,
-                                                14 => job_prefetch::<3>,
+                                                12 => shuffle1,
+                                                13 => shuffle2,
+                                                14 => shuffle3,
                                                 16 => job_prefetch::<4>,
                                                 17 => job_prefetch::<5>,
                                                 _ => job_mode::<5, 0, false>,
@@ -960,26 +1032,15 @@ fn profile_queue() {
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms] =
-            times.map(|mut t| {
-                t.sort_by(f64::total_cmp);
-                t[7]
-            });
-        let mb = (experts * tiles * K * 272) as f64 / 1e6;
-        println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3} shared={shared_ms:.3} gain={:.3}", mb/scan_ms,mb/selected,selected/shared_ms);
-        println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} selected_ms={selected:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
+        let [base, m6, m7, correction, scan, repeat] = times.map(|mut t| {
+            t.sort_by(f64::total_cmp);
+            t[7]
+        });
+        println!("queue32 K={K} partitions={partitions} threads={threads} base={base:.4} shuffle={m6:.4} mixed={m7:.4} shift32={correction:.4} scan={scan:.4} repeat={repeat:.4}");
     }
-    for partitions in [
-        thread::available_parallelism().unwrap().get().min(4) as u32,
-        32,
-    ] {
-        for mixed in [1, 0, 2, 3] {
-            if mixed > 1 && partitions != 32 {
-                continue;
-            }
-            bench::<24, 6>(mixed, partitions);
-            bench::<128, 32>(mixed, partitions);
-        }
+    for partitions in [32, 4, 32] {
+        bench::<24, 6>(0, partitions);
+        bench::<128, 32>(0, partitions);
     }
 }
 
@@ -1103,4 +1164,141 @@ fn profile_shared_widths() {
     }
     bench::<24>();
     bench::<128>();
+}
+
+#[test]
+#[ignore = "single-worker time and simulated 32-worker completion"]
+fn profile_queue32() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    if !super::use_raw4() {
+        return;
+    }
+    fn bench<const K: usize>(single: bool) {
+        let rows = 98304 / K;
+        let mut cols = vec![];
+        let bins = if single {
+            [10, 0, 0, 0, 0, 0, 0, 0]
+        } else {
+            [32, 10, 4, 1, 1, 0, 1, 0]
+        };
+        for (j, n) in bins.into_iter().enumerate() {
+            cols.extend(core::iter::repeat_n(j + 1, n));
+        }
+        let mut weights = vec![0u8; rows * K * 17 * cols.len() + 1];
+        for (i, b) in weights[1..].chunks_exact_mut(17).enumerate() {
+            b[0] = 110 + (i % 23) as u8;
+            for (j, v) in b[1..].iter_mut().enumerate() {
+                *v = (i * 37 + j * 59 + i * j) as u8;
+            }
+        }
+        let x: [[Block; K]; 8] = core::array::from_fn(|c| {
+            core::array::from_fn(|k| Block {
+                values: core::array::from_fn(|i| (i * 17 + k * 43 + c * 71) as i8),
+                scale: (0x2600u16 + (c * 37 + k * 5) as u16).to_le_bytes(),
+            })
+        });
+        let inputs = x.each_ref().map(|v| v.as_ptr());
+        let mut y = vec![0f32; rows * cols.iter().sum::<usize>()];
+        let mut reference = Vec::new();
+        let mut times = [[[0u64; 3]; 21]; 6];
+        let mut widths = [[[0u64; 8]; 21]; 6];
+        let mut seed = 123456789u32;
+        for rep in 0..24 {
+            for i in 1..cols.len() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                cols.swap(i, seed as usize % (i + 1));
+            }
+            for order in 0..6 {
+                let mode = (rep + order) % 6;
+                let factor = 8;
+                let counts: Vec<_> = cols.iter().map(|&v| v as i64).collect();
+                let mut parts = vec![0; cols.len()];
+                let jobs = super::expert_tasks(&counts, (rows / 16) as u32, 4 * factor, &mut parts);
+                let mut workers = [0u64; 32];
+                let mut offset = 0;
+                y.fill(f32::NAN);
+                for ((w, &n), p) in weights[1..]
+                    .chunks_exact(rows * K * 17)
+                    .zip(&cols)
+                    .zip(parts)
+                {
+                    let p = p as usize;
+                    for i in 0..p {
+                        let r = 16 * (i * (rows / 16) / p);
+                        let len = 16 * ((i + 1) * (rows / 16) / p) - r;
+                        let out = core::array::from_fn::<_, 8, _>(|c| {
+                            y.as_mut_ptr().wrapping_add(offset + c * rows + r)
+                        });
+                        let ptr = w[r * K * 17..].as_ptr();
+                        let start = Instant::now();
+                        unsafe {
+                            if n == 1 {
+                                assert!(match mode {
+                                    0 => job(ptr, inputs[0], out[0], len, K),
+                                    1 => job_mode::<6, 2, true>(ptr, inputs[0], out[0], len, K),
+                                    2 => job_mode::<6, 1, true>(ptr, inputs[0], out[0], len, K),
+                                    3 => job_mode::<6, 5, true>(ptr, inputs[0], out[0], len, K),
+                                    4 => job_mode::<6, 2, false>(ptr, inputs[0], out[0], len, K),
+                                    _ => job_mode::<7, 2, true>(ptr, inputs[0], out[0], len, K),
+                                });
+                            } else {
+                                assert!(shared_job(ptr, inputs.as_ptr(), out.as_ptr(), len, K, n));
+                            }
+                        }
+                        let elapsed = start.elapsed().as_nanos() as u64;
+                        if rep >= 3 {
+                            widths[mode][rep - 3][n - 1] += elapsed;
+                        }
+                        let worker = workers.iter_mut().min().unwrap();
+                        *worker += elapsed;
+                    }
+                    offset += n * rows;
+                }
+                black_box(&y);
+                if order == 0 {
+                    reference.clone_from(&y);
+                } else {
+                    assert!(y
+                        .iter()
+                        .zip(&reference)
+                        .all(|(a, b)| a.to_bits() == b.to_bits() && a.is_finite()));
+                }
+                if rep >= 3 {
+                    times[mode][rep - 3] = [
+                        workers.iter().sum(),
+                        *workers.iter().max().unwrap(),
+                        jobs as u64,
+                    ];
+                }
+            }
+        }
+        for (mode, samples) in times.into_iter().enumerate() {
+            for c in 0..8 {
+                let mut t = widths[mode].map(|v| v[c]);
+                t.sort_unstable();
+                if t[10] > 0 {
+                    println!(
+                        "layout k={K} single={single} mode={mode} n={} ns={}",
+                        c + 1,
+                        t[10]
+                    );
+                }
+            }
+            let mut work = samples.map(|s| s[0]);
+            work.sort_unstable();
+            let mut end = samples.map(|s| s[1]);
+            end.sort_unstable();
+            println!(
+                "queue32 mode={mode} K={K} single={single} factor={} tasks={} work_ns={} estimated_ns={}",
+                8,
+                samples[0][2],
+                work[10],
+                end[10]
+            );
+        }
+    }
+    for single in [true, false] {
+        bench::<128>(single);
+    }
 }
