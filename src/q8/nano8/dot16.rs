@@ -218,7 +218,7 @@ fn matches_integer_reference_with_tails() {
     use std::vec::Vec;
     const ROWS: usize = 32;
     const STRIDE: usize = 35;
-    const COLS: usize = 32;
+    const COLS: usize = 64;
     #[repr(C, align(32))]
     #[derive(Clone)]
     struct Storage([u8; 544]);

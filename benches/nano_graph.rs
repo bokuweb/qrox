@@ -105,7 +105,7 @@ fn main() {
             let tails = n == 262144 && std::env::var_os("QROX_GRAPH_TAILS").is_some();
             const TAIL_WIDTHS: &[usize] = &[
                 1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-                27, 28, 29, 30, 31, 32,
+                27, 28, 29, 30, 31, 32, 33, 38, 39, 40, 44, 47, 48, 56, 64,
             ];
             // Both graphs retain their output tensors for every width.
             let extra_mib = if tails {
@@ -212,7 +212,13 @@ fn main() {
                     && cols < threads as usize
                     && std::env::var("QROX_NANO_SPLIT_Q8").as_deref() == Ok("1");
                 let mut times = [[0.; 9]; 4];
-                let modes = if split {
+                let compare = tails
+                    && pg.is_some()
+                    && dot16
+                    && !split
+                    && cols >= 17
+                    && std::env::var_os("QROX_GRAPH_COMPARE").is_some();
+                let modes = if split || compare {
                     4
                 } else if pg.is_some() {
                     3
@@ -232,6 +238,13 @@ fn main() {
                                 std::env::remove_var("QROX_GRAPH_SPLIT");
                             }
                         }
+                        if compare {
+                            if m == 3 {
+                                std::env::set_var("QROX_GRAPH_LINEAR", "1");
+                            } else {
+                                std::env::remove_var("QROX_GRAPH_LINEAR");
+                            }
+                        }
                         let graph = if m >= 2 { pg.unwrap() } else { g };
                         for key in ["QROX_NANO_HEAD", "QROX_NANO_DENSE"] {
                             std::env::set_var(key, if m == 0 { "0" } else { "1" });
@@ -247,12 +260,12 @@ fn main() {
                             for (i, &ptr) in outputs.iter().enumerate() {
                                 let ptr = if m >= 2 { packed_outputs[i] } else { ptr };
                                 let y = std::slice::from_raw_parts(ptr, n * cols);
-                                if pg.is_some() && m == 1 && cols <= 8 {
+                                if (pg.is_some() && m == 1 && cols <= 8) || (compare && m == 2) {
                                     bits.extend(y.iter().map(|v| v.to_bits()));
                                 }
                                 // Above eight columns the default path uses ggml's
                                 // own reduction order; compare that with tolerance.
-                                if m >= 2 && cols <= 8 && !dot16 {
+                                if (m >= 2 && cols <= 8 && !dot16) || (compare && m == 3) {
                                     assert!(
                                         y.iter()
                                             .map(|v| v.to_bits())
@@ -284,6 +297,10 @@ fn main() {
                     t.sort_unstable_by(f64::total_cmp);
                     t[4]
                 });
+                if compare {
+                    std::env::remove_var("QROX_GRAPH_LINEAR");
+                    println!("paired_output cols={cols} linear_ms={sharded:.4} panel_ms={panel:.4} gain={:.3}",sharded/panel);
+                }
                 if split {
                     println!("split k={k} n={n} cols={cols} panel_ms={panel:.4} split_ms={sharded:.4} gain={:.3}",panel/sharded);
                 }

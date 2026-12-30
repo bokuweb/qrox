@@ -71,8 +71,7 @@ class qrox_head16 final : public tensor_traits_base {
         const char *v = std::getenv("QROX_NANO_PANELS8");
         return v && !std::strcmp(v, "1");
     }();
-    // Large output only. Honor an
-    // explicit PANELS8=0 even when 8-column interleaving is automatic.
+    // Large output only. Honor PANELS8=0 even with automatic interleaving.
     const bool compact_tail = wide || (interleave && !std::getenv("QROX_NANO_PANELS8")
                                       && qrox_dot16_default_input8());
     const bool lanes = [] {
@@ -118,10 +117,17 @@ public:
         }
         auto *q = (block_q8_0 *) p->wdata;
         const int n = ggml_nrows(x), rows = w->ne[1], blocks = w->ne[0] / 32;
-        const bool output_panels = compact_tail && rows == 262144 && blocks == 96 && n >= 9 && n <= 32;
+        bool output_panels = compact_tail && rows == 262144 && blocks == 96 && n >= 9 && n <= 64;
+#ifdef QROX_GRAPH_TEST
+        // Compare identical packed weights and quantized activations in one process.
+        const bool linear = std::getenv("QROX_GRAPH_LINEAR") != nullptr;
+        if (linear) output_panels = false;
+#else
+        constexpr bool linear = false;
+#endif
         const int full = n / 8 * 8;
         const bool tail = output_panels && n != full;
-        const bool panels = output_panels || (wide && (n == 16 || n == 24 || n == 32));
+        const bool panels = output_panels || (!linear && wide && (n == 16 || n == 24 || n == 32));
         const bool partial = short_input && n >= 5 && n < 8;
         const bool packed_input = partial || panels || (interleave && n == 8);
         // All supported widths contain an even number of 34-byte blocks.

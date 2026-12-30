@@ -100,7 +100,8 @@ jobs:
             else
               export QROX_NANO_INPUT8=1 QROX_NANO_PANELS8=1
             fi
-            build/nano-graph 4 2>&1 | tee build/input8.log
+            QROX_GRAPH_COMPARE=1 build/nano-graph 4 2>&1 | tee build/input8.log
+            grep -q "paired_output cols=64 " build/input8.log
             grep -q "Rust Nano dot16 input8 active" build/input8.log
             grep -q "Rust Nano dot16 tail active" build/input8.log
             grep -q "Rust Nano dot16 panels8 active" build/input8.log
