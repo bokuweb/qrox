@@ -225,7 +225,7 @@ pub fn anchored(h: &[i32], last: i32, depth: usize) -> &[i32] {
         } else {
             h.get(split..split + 2).unwrap_or_default()
         };
-        let mut first = None;
+        let mut first: Option<&[i32]> = None;
         let mut common: &[i32] = &[];
         let mut matches = 0;
         let &[first_token, second_token] = key else {
@@ -254,6 +254,38 @@ pub fn anchored(h: &[i32], last: i32, depth: usize) -> &[i32] {
                 let value = tail.get(..j).unwrap_or_default();
                 if first == Some(value) {
                     continue;
+                }
+                // Two records can differ in the value but still share a
+                // fixed field (e.g. a unit). If that field has changed,
+                // their common suffix is weak evidence for this record.
+                // Only compare equal widths so offsets remain aligned.
+                if let Some(prev) = first {
+                    let current = h.get(split + 2..).unwrap_or_default();
+                    if prev.len() == j
+                        && current.len() == j
+                        && prev
+                            .iter()
+                            .zip(value)
+                            .zip(current)
+                            .any(|((x, y), z)| x == y && x != z)
+                        && common.first().is_some_and(|&next| {
+                            // A changed field alone is not enough. Require
+                            // an older counterexample to the predicted suffix.
+                            occurrences(
+                                h.get(i.saturating_sub(256)..i).unwrap_or_default(),
+                                first_token,
+                            )
+                            .any(|offset| {
+                                let k = i.saturating_sub(256) + offset;
+                                h.get(k + 1) == Some(&second_token)
+                                    && h.get(k + 2 + j) == Some(&last)
+                                    && k + 3 + j < i
+                                    && h.get(k + 3 + j) != Some(&next)
+                            })
+                        })
+                    {
+                        break;
+                    }
                 }
                 (value, tail.get(j + 1..).unwrap_or_default())
             };
@@ -314,6 +346,20 @@ fn anchor_waits_for_delimiter() {
     assert_eq!((n, out), (1, [-1, 4, -1]));
     assert!(anchored(&[1, 2, 9, 3, 4, 1, 2, 9, 3, 4, 1, 2, 11], 3, 7).is_empty());
     assert!(anchored(&h, 3, 0).is_empty());
+}
+
+#[test]
+fn anchored_variable_field_respects_stable_positions() {
+    let mut h = [
+        1, 2, 9, 70, 29, 3, 8, 5, 6, 1, 2, 10, 70, 30, 3, 4, 5, 6, 1, 2, 11, 70, 31, 3, 4, 5, 7, 1,
+        2, 12, 70, 32,
+    ];
+    assert_eq!(anchored(&h, 3, 8), &[4, 5]);
+    h[30] = 71;
+    assert_eq!(anchored(&h[9..], 3, 8), &[4, 5]);
+    assert!(anchored(&h, 3, 8).is_empty());
+    // A shorter value does not establish an aligned contradiction.
+    assert_eq!(anchored(&h[..31], 3, 8), &[4, 5]);
 }
 
 #[test]
