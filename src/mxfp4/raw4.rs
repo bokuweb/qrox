@@ -223,9 +223,9 @@ pub(super) unsafe fn shared_job(
 /// buffers as qrox_rust_mxfp4, extended to a whole worker range.
 #[inline(always)]
 pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
-    // On family 19h follow each long down row by 24 blocks (408 B).
-    // Keep the next-panel policy for up and for family 1Ah. job_mode
-    // rejects unsupported CPUs before dereferencing any argument.
+    // Family 19h down streams the next four rows with PREFETCHT2.
+    // Keep T0 for up and for family 1Ah. job_mode rejects unsupported
+    // CPUs before dereferencing any argument.
     unsafe {
         if super::raw4_cpu(false) {
             // Small single-route ranges on 1Ah benefit from dword
@@ -236,7 +236,7 @@ pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k
                 job_mode::<7, 2, false, 0>(w, x, y, n, k)
             }
         } else if k == 128 {
-            job_mode::<6, 4, true, 0>(w, x, y, n, k)
+            job_mode::<6, 8, true, 0>(w, x, y, n, k)
         } else {
             job_mode::<6, 2, true, 0>(w, x, y, n, k)
         }
@@ -894,6 +894,7 @@ fn profile_queue() {
             }
             for kernel in [
                 job,
+                trial_job::<2, 0>,
                 trial_job::<7, 0>,
                 trial_job::<8, 0>,
                 trial_job::<9, 0>,
@@ -997,7 +998,7 @@ fn profile_queue() {
                                                 11 | 18 | 25 => self::job,
                                                 22 => trial_job::<7, 0>,
                                                 23 => trial_job::<8, 0>,
-                                                24 => trial_job::<9, 0>,
+                                                24 => trial_job::<2, 0>,
                                                 19 => trial_job::<6, 0>,
                                                 20 => trial_job::<2, 1>,
                                                 21 => trial_job::<2, 2>,
@@ -1068,13 +1069,13 @@ fn profile_queue() {
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, line_ms, shuffle_ms, mixed_ms, t1, t2, nta, control_ms] =
+        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, line_ms, shuffle_ms, mixed_ms, t1, t2, previous, control_ms] =
             times.map(|mut t| {
                 t.sort_by(f64::total_cmp);
                 t[7]
             });
         let mb = (experts * tiles * K * 272) as f64 / 1e6;
-        println!("cache K={K} experts={experts} partitions={partitions} current={shared_ms:.4} t1={t1:.4} t2={t2:.4} nta={nta:.4} control={control_ms:.4}");
+        println!("cache K={K} experts={experts} partitions={partitions} current={shared_ms:.4} t1={t1:.4} t2={t2:.4} previous={previous:.4} control={control_ms:.4}");
         println!("lookup K={K} experts={experts} partitions={partitions} current={shared_ms:.4} shuffle={shuffle_ms:.4} mixed={mixed_ms:.4} control={control_ms:.4}");
         println!("lines K={K} experts={experts} partitions={partitions} current={shared_ms:.4} contiguous={line_ms:.4} gain={:.3}",shared_ms/line_ms);
         println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3} shared={shared_ms:.3} gain={:.3}", mb/scan_ms,mb/selected,selected/shared_ms);
