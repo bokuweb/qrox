@@ -70,7 +70,7 @@ unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
     let k = tensor(D, t, |_, x| x);
     let v = tensor(D, t, |i, x| if i % D < 64 { x } else { 0. });
     let g = tensor(1, t, |i, _| if i / H % 3 == 0 { -0.12 } else { 0. });
-    let b = tensor(1, t, |_, _| 0.3);
+    let b = tensor(1, t, |i, _| 0.2 + (i / H % 3) as f32 * 0.1);
     let s = tensor(D * D, 1, |i, x| if i % (D * D) < D * 64 { x } else { 0. });
     // Reshape state as [D,D,H,slots] using a separate contiguous tensor.
     let state = ggml_new_tensor_4d(ctx, 0, 128, 128, H as _, slots as _);
@@ -161,6 +161,8 @@ fn main() {
         ggml_cpu_init();
         run(&[1], false, false);
         run(&[1; 8], false, false);
+        run(&[1; 8], false, true);
+        run(&[1; 4], false, false);
         run(&[1; 8], true, false);
         run(&[8; 8], false, false);
         run(&[8, 1, 1, 1, 1, 1, 1, 1], true, false);
