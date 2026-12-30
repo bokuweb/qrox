@@ -2,6 +2,10 @@ name: Nano CPU kernels
 on:
   workflow_dispatch:
     inputs:
+      amd_lookup:
+        description: Compare shared MXFP4 nibble lookup on AMD AVX-512
+        type: boolean
+        default: false
       zen5_dispatch:
         description: Only verify selected MXFP4 dispatch on AMD family 1Ah
         type: boolean
@@ -39,7 +43,7 @@ jobs:
     steps:
       - name: Check CPU before compiling AMD benchmarks
         id: cpu
-        if: ${{ inputs.zen5_dispatch || inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}
+        if: ${{ inputs.amd_lookup || inputs.zen5_dispatch || inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}
         run: |
           lscpu | grep -E 'Model name|CPU family'
           if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; then
@@ -64,7 +68,7 @@ jobs:
         if: steps.cpu.outputs.skip != 'true'
         run: |
           lscpu | grep -E 'Model name|CPU family'
-          if [[ "${{ inputs.zen5_dispatch || inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}" == "true" ]]; then
+          if [[ "${{ inputs.amd_lookup || inputs.zen5_dispatch || inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}" == "true" ]]; then
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
             if [[ "${{ inputs.amd_dot }}" == "true" ]]; then
               ./nano-tests q8::nano --test-threads=1
@@ -72,6 +76,14 @@ jobs:
               exit 0
             fi
             ./nano-tests mxfp4:: --test-threads=1
+            if [[ "${{ inputs.amd_lookup }}" == "true" ]]; then
+              for trial in 1 2 3; do
+                ./nano-tests --exact mxfp4::raw4::profile_shared_lookup --ignored --nocapture | tee lookup.log
+                test "$(grep -c '^mixed K=' lookup.log)" -eq 45
+                test "$(grep -c '^shuffle K=' lookup.log)" -eq 45
+              done
+              exit 0
+            fi
             if [[ "${{ inputs.zen5_dispatch }}" == "true" ]]; then
               for trial in 1 2 3; do
                 ./nano-tests --exact mxfp4::raw4::profile_selected_exponents --ignored --nocapture | tee tuned.log

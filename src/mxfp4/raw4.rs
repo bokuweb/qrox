@@ -181,6 +181,7 @@ unsafe fn shared<
     const MODE: u8,
     const LAYOUT: u8,
     const EXPANDED: bool,
+    const LOOKUP: u8,
 >(
     w: *const u8,
     inputs: *const *const Block,
@@ -212,7 +213,7 @@ unsafe fn shared<
         let bytes = 4 * K * 17;
         for (r, tile) in weights.chunks_exact(bytes).enumerate() {
             let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
-            let v = project_many::<K, N, MODE, 2, EXPANDED, 0, LAYOUT>(
+            let v = project_many::<K, N, MODE, 2, EXPANDED, LOOKUP, LAYOUT>(
                 tile,
                 [&[]; N],
                 &[[0.; K]; N],
@@ -255,6 +256,23 @@ unsafe fn shared_dispatch<
     k: usize,
     cols: usize,
 ) -> bool {
+    dispatch_lookup::<AUTO, LAYOUT, EXPANDED, TUNE, 0>(w, inputs, outputs, n, k, cols)
+}
+
+unsafe fn dispatch_lookup<
+    const AUTO: bool,
+    const LAYOUT: u8,
+    const EXPANDED: bool,
+    const TUNE: bool,
+    const LOOKUP: u8,
+>(
+    w: *const u8,
+    inputs: *const *const Block,
+    outputs: *const *mut f32,
+    n: usize,
+    k: usize,
+    cols: usize,
+) -> bool {
     if !super::use_raw4()
         || n == 0
         || n % 16 != 0
@@ -277,26 +295,26 @@ unsafe fn shared_dispatch<
             };
             // On family 19h the two-column gain was unstable on replay.
             if TUNE && !zen5 && $k == 24 && n == 16 && $n == 4 {
-                shared::<24, 6, 4, 6, PAIRS, true>(w, inputs, outputs, n)
+                shared::<24, 6, 4, 6, PAIRS, true, LOOKUP>(w, inputs, outputs, n)
             } else if TUNE && zen5 && $k == 24 && $n == 7 && n == 16 {
                 // Keep mode 7 for this short up job, including its narrow sums.
-                shared::<24, 6, 7, 7, SELECTED, true>(w, inputs, outputs, n)
+                shared::<24, 6, 7, 7, SELECTED, true, LOOKUP>(w, inputs, outputs, n)
             } else if TUNE
                 && zen5
                 && (($k == 24 && matches!($n, 3 | 6) && n >= 128)
                     || ($k == 128 && $n == 3 && n == 16))
             {
-                shared::<$k, $g, $n, 8, SELECTED, true>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 8, SELECTED, true, LOOKUP>(w, inputs, outputs, n)
             } else if LAYOUT == SELECTED && zen5 && paired {
-                shared::<$k, $g, $n, 8, PAIRS, EXPANDED>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 8, PAIRS, EXPANDED, LOOKUP>(w, inputs, outputs, n)
             } else if LAYOUT == SELECTED && !zen5 && !($k == 24 && $n == 2 && n == 16) {
-                shared::<$k, $g, $n, 6, PAIRS, EXPANDED>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 6, PAIRS, EXPANDED, LOOKUP>(w, inputs, outputs, n)
             } else if AUTO && zen5 && !($k == 24 && n == 16 && matches!($n, 2 | 7)) {
-                shared::<$k, $g, $n, 8, LAYOUT, EXPANDED>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 8, LAYOUT, EXPANDED, LOOKUP>(w, inputs, outputs, n)
             } else if zen5 {
-                shared::<$k, $g, $n, 7, LAYOUT, EXPANDED>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 7, LAYOUT, EXPANDED, LOOKUP>(w, inputs, outputs, n)
             } else {
-                shared::<$k, $g, $n, 6, LAYOUT, EXPANDED>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 6, LAYOUT, EXPANDED, LOOKUP>(w, inputs, outputs, n)
             }
         }};
     }
@@ -1667,6 +1685,16 @@ fn profile_selected_exponents() {
     compare_shared(true, SELECTED);
 }
 
+#[test]
+#[ignore = "AMD shared MXFP4 nibble lookup"]
+fn profile_shared_lookup() {
+    compare_shared(false, LOOKUPS);
+    compare_shared(true, LOOKUPS);
+}
+
+#[cfg(test)]
+const LOOKUPS: u8 = 5;
+
 #[cfg(test)]
 fn compare_shared(narrow: bool, layout: u8) {
     extern crate std;
@@ -1691,7 +1719,7 @@ fn compare_shared(narrow: bool, layout: u8) {
             })
         });
         let inputs = x.each_ref().map(|a| a.as_ptr());
-        let first = if narrow || layout == PAIRS || layout == SELECTED {
+        let first = if layout == LOOKUPS || narrow || layout == PAIRS || layout == SELECTED {
             2
         } else {
             4
@@ -1716,7 +1744,15 @@ fn compare_shared(narrow: bool, layout: u8) {
                                 });
                                 unsafe {
                                     if layout != 0 {
-                                        let kernel = if layout == SELECTED {
+                                        let kernel = if layout == LOOKUPS {
+                                            if mode == 0 {
+                                                shared_job
+                                            } else if narrow {
+                                                dispatch_lookup::<true, SELECTED, false, true, 2>
+                                            } else {
+                                                dispatch_lookup::<true, SELECTED, false, true, 1>
+                                            }
+                                        } else if layout == SELECTED {
                                             if mode == 0 {
                                                 shared_dispatch::<true, SELECTED, false, false>
                                             } else if narrow {
@@ -1827,7 +1863,13 @@ fn compare_shared(narrow: bool, layout: u8) {
                     a.sort_unstable_by(f64::total_cmp);
                     a[4]
                 });
-                let name = if layout == SELECTED {
+                let name = if layout == LOOKUPS {
+                    if narrow {
+                        "mixed"
+                    } else {
+                        "shuffle"
+                    }
+                } else if layout == SELECTED {
                     if narrow {
                         "tuned"
                     } else {
