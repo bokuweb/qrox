@@ -1991,6 +1991,12 @@ pub extern "C" fn qrox_nano_q8_enabled() -> bool {
         ))
 }
 
+static VARIANT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[no_mangle]
+pub extern "C" fn qrox_test_set_variant(m: usize) {
+    VARIANT.store(m, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Nano Q8 projections with variable input width. Use the fixed-width
 /// kernel where available and share each remaining weight row across columns.
 ///
@@ -2050,6 +2056,10 @@ pub unsafe extern "C" fn qrox_nano_wide(
             target_feature = "fma"
         ))]
         {
+            let mode = VARIANT.load(core::sync::atomic::Ordering::Relaxed);
+            if mode >= 2 && nano8::experiment(mode, weights, inputs, out) {
+                return;
+            }
             if blocks == 96 {
                 // The input slice holds one full 3072-element activation.
                 return nano8::one(weights, &*x.cast::<[Block; 96]>(), out);

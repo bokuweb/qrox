@@ -1208,3 +1208,28 @@ fn profile_worker() {
         weights.len() * 34
     );
 }
+
+pub(super) fn experiment(mode: usize, w: &[Block], x: &[Block], y: &mut [f32]) -> bool {
+    fn run<const K: usize>(mode: usize, w: &[Block], x: &[Block], y: &mut [f32]) -> bool {
+        let Ok(a) = <&[Block; K]>::try_from(x) else {
+            return false;
+        };
+        match mode {
+            2 => return matvec_rows::<1>(w, a, y),
+            3 => return matvec_rows::<2>(w, a, y),
+            4 => return matvec_rows::<8>(w, a, y),
+            5 if y.len() % 8 == 0 => single_zmm::<4, K>(w, a, y),
+            6 if y.len() % 4 == 0 => single_zmm::<2, K>(w, a, y),
+            _ => return false,
+        }
+        true
+    }
+    match x.len() {
+        24 => run::<24>(mode, w, x, y),
+        48 => run::<48>(mode, w, x, y),
+        96 => run::<96>(mode, w, x, y),
+        128 => run::<128>(mode, w, x, y),
+        384 => run::<384>(mode, w, x, y),
+        _ => false,
+    }
+}

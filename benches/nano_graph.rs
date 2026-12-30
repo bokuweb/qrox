@@ -25,6 +25,7 @@ extern "C" {
 #[link(name = "ggml-cpu")]
 extern "C" {
     fn ggml_cpu_init();
+    fn qrox_test_set_variant(m: usize);
     fn qrox_nano_q8_enabled() -> bool;
     fn ggml_graph_compute_with_ctx(ctx: P, g: P, n: i32) -> i32;
 }
@@ -91,7 +92,7 @@ fn main() {
                 }
                 weights.push(w);
             }
-            for cols in [1usize, 8] {
+            for cols in [1usize] {
                 let g = ggml_new_graph(c);
                 let mut outputs = Vec::new();
                 for (j, &w) in weights.iter().enumerate() {
@@ -106,12 +107,13 @@ fn main() {
                     ggml_build_forward_expand(g, out);
                     outputs.push(ggml_get_data(out).cast::<f32>());
                 }
-                let mut times = [[0.; 9]; 2];
+                let mut times = [[0.; 9]; 7];
                 let mut reference = Vec::new();
                 let mut diff = 0f32;
                 for r in 0..11 {
-                    for j in 0..2 {
-                        let m = (r + j) % 2;
+                    for j in 0..7 {
+                        let m = (r + j) % 7;
+                        qrox_test_set_variant(m);
                         for key in ["QROX_NANO_HEAD", "QROX_NANO_DENSE"] {
                             std::env::set_var(key, if m == 0 { "0" } else { "1" });
                         }
@@ -143,7 +145,7 @@ fn main() {
                         }
                     }
                 }
-                let [base, rust] = times.map(|mut t| {
+                let [base, rust, r1, r2, r8, z8, z4] = times.map(|mut t| {
                     t.sort_unstable_by(f64::total_cmp);
                     t[4]
                 });
@@ -157,7 +159,7 @@ fn main() {
                 for (sum, t) in totals.iter_mut().zip([base, selected, rust]) {
                     *sum += count as f64 * t;
                 }
-                println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} gain={:.3} abs={diff:.6}",base/rust);
+                println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} r1={r1:.4} r2={r2:.4} r8={r8:.4} z8={z8:.4} z4={z4:.4} gain={:.3} abs={diff:.6}",base/rust);
             }
             ggml_free(scratch);
             ggml_free(c);
