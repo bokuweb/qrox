@@ -4124,3 +4124,60 @@ transfer (item_id=83421, quantity=12) は 98 入力、83 出力で引数が一�
 生成 0.34 → 0.39 tok/s。全語彙の別試行（旧版で mmap のため全語彙に
 フォールバック）では 1.03 tok/s。メモリに収まらず試行間の変動が大きい。
 実モデルでの改善は確認できず、既定では無効。
+
+### 並列生成用の比較設定
+
+Nano 95B MXFP4 を対象に、AVX-512 VNNI/VBMI 対応の x86 ホストで
+`bash build.sh` により対象 CPU 用のサーバーをビルドして使う。次は試験用の起動例。
+
+```sh
+cargo build --locked --release --bin qrox --example nano_probe
+QROX_THREADS=32 QROX_NANO_BATCH_THREADS=32 \
+  target/release/qrox "$MODEL" --nano-parallel 8 -fa on
+```
+
+スロット数は 1、2、4、8 から選ぶ。総コンテキスト長は既定で 8192 × スロット数。
+`QROX_NANO_CTX` で両サーバーの総コンテキスト長を指定できる。
+追加のサーバー引数はスロット数の後ろに渡す。`--no-repack` は併用できない。
+mmap で読み込み、MXFP4 Expert のキューと Q8 の HEAD16・BODY16・
+RETURN16 と LANES16 を一緒に使う。キューやページの詳細ログは解除する。
+Expert の再配置も試す場合はサーバーで `QROX_NANO_PACK16=1`、
+下記の比較ツールで `QROX_PROBE_PACK16=1` を追加する。範囲分割も有効になる。
+重みの変換に起動時間と常駐メモリが必要になる。
+単独生成と短いジョブでは不利になる可能性がある。従来の起動方法はそのまま使える。
+
+```sh
+for order in base-first qrox-first; do
+  QROX_PROBE_PARALLEL=1 QROX_PROBE_ORDER="$order" QROX_THREADS=32 \
+    QROX_NANO_BATCH_THREADS=32 QROX_PROBE_MAX_N=8 \
+    target/release/examples/nano_probe "$MODEL" >"parallel-$order.jsonl" || exit 1
+done
+```
+
+この比較では標準側でも通常の再配置を許可する。起動時間、ピーク RSS、
+ページフォルト、応答の正否と速度を記録し、qrox 側で各カーネルの実行ログを確認する。
+個別比較でも `QROX_PROBE_BASE_REPACK=1` を指定すると標準側で
+`--no-repack` を付けずに比較できる。COPY と MTP は別に検証する。
+
+`QROX_NANO_SPLIT_Q8=1` は独立した実験用オプション。
+入力列数がスレッド数に満たない場合、Q8 の量子化を 32 要素のブロック境界で
+分ける。最小単位は 8 ブロック。既定では無効。
+`QROX_NANO_SPLIT_Q8=1 QROX_NANO_LANES16=1 bash build.sh --nano-graph`
+で分割の有無を同一プロセスで比較できる。
+
+[EPYC 9V45 での合成グラフ測定](https://github.com/bokuweb/qrox/actions/runs/52715510726)
+は 4 スレッド、LANES16 有効。各形状の中央値を行列数で重み付けした。
+量子化分割により Q8 の合計は 1 列で 100.58 → 98.05 ms、2 列で
+103.29 → 101.88 ms。小幅な差で、4 スレッドでは 8 列の分割は発生しない。
+出力は 8 列まで既存の Rust 経路とビット単位で照合した。
+
+同じ測定の Q8 と MXFP4 Expert の合成投影時間。Expert は再配置せず、
+Q8 の分割なしで比較した。
+
+| 列数 | 標準 (ms) | HEAD・DENSE・MXFP4・QUEUE (ms) | Q8 再配置と LANES16 追加 (ms) |
+| ---: | ---: | ---: | ---: |
+| 1 | 131.37 | 112.39 | 115.23 |
+| 8 | 556.76 | 349.56 | 266.12 |
+
+8 列同士で標準比 2.09 倍。Attention のスコア、再帰状態更新、
+サンプリングやサーバー処理は含まない。95B 全体の生成速度は未測定。

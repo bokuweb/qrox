@@ -105,10 +105,15 @@ pub(super) fn run(
             _ => return Err(format!("expected {key}=0 or 1").into()),
         })
     };
-    let head16 = flag("QROX_PROBE_HEAD16")?;
-    let return16 = flag("QROX_PROBE_RETURN16")?;
-    let body16 = flag("QROX_PROBE_BODY16")?;
-    let lanes16 = flag("QROX_PROBE_LANES16")?;
+    let parallel = flag("QROX_PROBE_PARALLEL")?;
+    let base_repack = parallel || flag("QROX_PROBE_BASE_REPACK")?;
+    if parallel && fixture {
+        return Err("parallel preset requires real Nano 95B".into());
+    }
+    let head16 = parallel || flag("QROX_PROBE_HEAD16")?;
+    let return16 = parallel || flag("QROX_PROBE_RETURN16")?;
+    let body16 = parallel || flag("QROX_PROBE_BODY16")?;
+    let lanes16 = parallel || flag("QROX_PROBE_LANES16")?;
     if lanes16 && !(head16 || body16 || return16) {
         return Err("LANES16 requires HEAD16, BODY16 or RETURN16".into());
     }
@@ -142,16 +147,16 @@ pub(super) fn run(
         _ => return Err("QROX_PROBE_PAIR_DEPTH requires PAIR and SEQUENCE".into()),
     };
     let online = sequence && std::env::var("QROX_ADAPT_COPY").as_deref() == Ok("online");
-    if sequence && (packed.is_some() || std::env::var_os("QROX_NANO_MTP").is_some()) {
+    if sequence && (parallel || packed.is_some() || std::env::var_os("QROX_NANO_MTP").is_some()) {
         return Err("run the sequence comparison separately from PACK16 and MTP".into());
     }
-    if packed.is_some()
+    if (parallel || packed.is_some())
         && ["QROX_NANO_COPY", "QROX_NANO_MTP"]
             .iter()
             .any(|k| std::env::var_os(k).is_some())
     {
         return Err(
-            "PACK16 comparison requires ordinary decoding, unset QROX_NANO_COPY and QROX_NANO_MTP"
+            "parallel or PACK16 comparison requires ordinary decoding, unset QROX_NANO_COPY and QROX_NANO_MTP"
                 .into(),
         );
     }
@@ -160,7 +165,19 @@ pub(super) fn run(
         let start = Instant::now();
         let mut cmd = Command::new(&launcher);
         cmd.arg(&model)
-            .arg("--nano-server")
+            .arg(if parallel && variant == "qrox" {
+                "--nano-parallel"
+            } else {
+                "--nano-server"
+            })
+            .env(
+                "QROX_NANO_STOCK_REPACK",
+                if base_repack && variant == "base" {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
             .arg(slots.to_string())
             .env("QROX_PORT", port.to_string())
             .env(
@@ -214,9 +231,12 @@ pub(super) fn run(
                     .env("QROX_NANO_CONSENSUS", "sequence");
             }
         }
+        if parallel {
+            cmd.env_remove("QROX_NANO_PACK16");
+        }
         let check_packed = packed.is_some() && variant == "qrox";
         if let Some(pack) = packed {
-            // Both servers use mmap. Keep stock on the original no-repack baseline.
+            // Both servers use mmap. Stock repacking is controlled separately.
             cmd.env("QROX_NANO_MMAP", "1")
                 .env_remove("QROX_NANO_PACK16");
             if check_packed {
@@ -295,7 +315,7 @@ pub(super) fn run(
         println!(
             "{}",
             json!({
-                "server":variant, "startup_ms":startup, "slots":slots, "fixture":fixture,
+                "server":variant, "startup_ms":startup,"base_repack":base_repack,"parallel_preset":parallel, "slots":slots, "fixture":fixture,
                 "peak_rss_bytes":peak_rss_bytes(&usage),
                 "process_major_faults":usage.ru_majflt, "process_minor_faults":usage.ru_minflt,
                 "process_user_us":cpu_us(usage.ru_utime), "process_system_us":cpu_us(usage.ru_stime)

@@ -6,7 +6,69 @@ use std::{
     process::Command,
 };
 
-pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
+fn configure_parallel(cmd: &mut Command, args: &[String]) -> io::Result<()> {
+    for arg in args {
+        match arg.split('=').next().unwrap() {
+            "--no-repack" | "--load-mode" | "-m" | "--model" | "-np" | "--parallel" => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("conflicting parallel option {arg}"),
+                ));
+            }
+            _ => {}
+        }
+    }
+    for key in [
+        "MMAP",
+        "HEAD",
+        "DENSE",
+        "SINGLE",
+        "WIDE",
+        "MXFP4",
+        "QUEUE",
+        "RANGES",
+        "HEAD16",
+        "BODY16",
+        "RETURN16",
+        "LANES16",
+        "STREAM_PACK",
+    ] {
+        cmd.env(format!("QROX_NANO_{key}"), "1");
+    }
+    for key in [
+        "QROX_TRACE",
+        "QROX_TRACE_WAIT",
+        "QROX_NANO_QUEUE_TRACE",
+        "QROX_NANO_PAGE_TRACE",
+        "QROX_NANO_ZERO_TRACE",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("QROX_NANO_PREPARE", "0").args(args);
+    Ok(())
+}
+
+fn supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx512vnni")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vbmi")
+            && is_x86_feature_detected!("f16c")
+            && is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub fn serve(file: &str, slots: Option<String>, extra: Option<Vec<String>>) -> io::Result<()> {
+    let parallel = extra.is_some();
+    if parallel && slots.is_none() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let n = match slots.as_deref().unwrap_or("1") {
         "1" => 1,
         "2" => 2,
@@ -44,9 +106,23 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
         "--no-ui",
         "-np",
         &n.to_string(),
-        "-c",
-        &(8192 * n).to_string(),
     ]);
+    if !extra
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|s| matches!(s.split('=').next(), Some("-c" | "--ctx-size")))
+    {
+        let ctx = match std::env::var("QROX_NANO_CTX") {
+            Ok(v) => v
+                .parse::<std::num::NonZeroUsize>()
+                .map_err(|_| io::ErrorKind::InvalidInput)?
+                .get(),
+            Err(std::env::VarError::NotPresent) => 8192 * n,
+            Err(_) => return Err(io::ErrorKind::InvalidInput.into()),
+        };
+        cmd.arg("-c").arg(ctx.to_string());
+    }
     // llama.cpp selects -tb for any multi-token graph, including parallel decode.
     for (key, flag) in [("QROX_THREADS", "-t"), ("QROX_NANO_BATCH_THREADS", "-tb")] {
         if let Ok(t) = std::env::var(key) {
@@ -57,7 +133,13 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
         }
     }
     let enabled = |key| std::env::var(key).as_deref() == Ok("1");
-    let mmap = enabled("QROX_NANO_MMAP");
+    if parallel && (layers != 28 || !supported()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Nano 95B parallel preset requires x86 AVX-512 VNNI/VBMI",
+        ));
+    }
+    let mmap = parallel || enabled("QROX_NANO_MMAP");
     if mmap {
         cmd.args(["--load-mode", "mmap", "--no-warmup", "--cache-ram", "0"]);
     }
@@ -65,7 +147,9 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
         std::env::var("QROX_NANO_PACK16").as_deref(),
         Ok("1" | "test-scalar")
     );
-    if !pack16
+    if !parallel
+        && !enabled("QROX_NANO_STOCK_REPACK")
+        && !pack16
         && !enabled("QROX_NANO_HEAD16")
         && !enabled("QROX_NANO_BODY16")
         && !enabled("QROX_NANO_RETURN16")
@@ -132,5 +216,27 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
             cmd.arg("--spec-draft-threads").arg(t);
         }
     }
+    if let Some(args) = extra {
+        configure_parallel(&mut cmd, &args)?;
+    }
     Err(cmd.exec())
+}
+
+#[test]
+fn parallel_server_options() {
+    let mut cmd = Command::new("llama-server");
+    configure_parallel(&mut cmd, &["-fa".into(), "on".into()]).unwrap();
+    let env: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+    for key in ["QUEUE", "RANGES", "HEAD16", "BODY16", "RETURN16", "LANES16"] {
+        assert_eq!(
+            env[std::ffi::OsStr::new(&format!("QROX_NANO_{key}"))],
+            Some(std::ffi::OsStr::new("1"))
+        );
+    }
+    assert!(!env.contains_key(std::ffi::OsStr::new("QROX_NANO_PACK16")));
+    assert_eq!(env[std::ffi::OsStr::new("QROX_NANO_QUEUE_TRACE")], None);
+    assert!(cmd.get_args().eq(["-fa", "on"]));
+    for arg in ["--no-repack", "--model=other", "-np"] {
+        assert!(configure_parallel(&mut cmd, &[arg.into()]).is_err());
+    }
 }

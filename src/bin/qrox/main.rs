@@ -25,15 +25,21 @@ use std::{fs::File, hint::black_box, io::BufReader, time::Instant};
 
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
+    #[cfg(unix)]
+    if std::env::args().nth(2).as_deref() == Some("--nano-parallel") {
+        let file = args.next().unwrap();
+        args.next();
+        return nano::serve(&file, args.next(), Some(args.collect()));
+    }
     let (Some(file), Some(name), expert, None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
-        eprintln!("usage: qrox MODEL.gguf --nano-weights or qrox MODEL.gguf --nano-server [1|2|4|8] or qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn | --gdn | --gdn6 | --linear6 | --qsa6 | --block6 | --qsa-long) (LAYER | all) or qrox SHARD.gguf --stack6 or qrox SHARD.gguf (--forward6 | --generate | --generate6) IDS_FILE");
+        eprintln!("usage: qrox MODEL.gguf --nano-weights or qrox MODEL.gguf --nano-parallel SLOTS [SERVER_ARGS...] or qrox MODEL.gguf --nano-server [1|2|4|8] or qrox SHARD.gguf TENSOR [EXPERT_INDEX] or qrox SHARD.gguf (--moe | --ffn | --gdn | --gdn6 | --linear6 | --qsa6 | --block6 | --qsa-long) (LAYER | all) or qrox SHARD.gguf --stack6 or qrox SHARD.gguf (--forward6 | --generate | --generate6) IDS_FILE");
         std::process::exit(2);
     };
     #[cfg(unix)]
     if name == "--nano-server" {
-        return nano::serve(&file, expert);
+        return nano::serve(&file, expert, None);
     }
     if matches!(name.as_str(), "--forward6" | "--generate" | "--generate6") {
         let ids = std::fs::read_to_string(expert.ok_or(std::io::ErrorKind::InvalidInput)?)?;
