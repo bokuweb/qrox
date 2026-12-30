@@ -92,6 +92,8 @@ jobs:
             unset QROX_EXPERT_JOBS
             set -o pipefail
             for trial in 1 2 3; do
+              QROX_EXPERT_ORDER=1 build/nano-graph 4 2>&1 | tee build/order.log
+              test "$(grep -c '^order_compare ' build/order.log)" -eq 16
               QROX_EXPERT_REPACK=1 build/nano-graph 4 2>&1 | tee build/repack.log
               grep -q 'Nano ggml expert active rows=8' build/repack.log
               grep -q 'Rust MXFP4 expert tiles active' build/repack.log

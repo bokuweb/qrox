@@ -466,7 +466,8 @@ fn mixed_routes(histogram: [usize; 8]) -> [usize; 80] {
 unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
     let mut sums = [[0.; 3]; WIDTHS.len()];
     let jobs = std::env::var_os("QROX_EXPERT_JOBS").is_some();
-    let ranges = std::env::var_os("QROX_EXPERT_QUANT").is_some();
+    let order = std::env::var_os("QROX_EXPERT_ORDER").is_some();
+    let ranges = order || std::env::var_os("QROX_EXPERT_QUANT").is_some();
     let control = ranges && std::env::var("QROX_EXPERT_QUANT").as_deref() == Ok("control");
     let repack = std::env::var_os("QROX_EXPERT_REPACK").is_some();
     if repack {
@@ -529,7 +530,7 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
             WIDTHS
                 .into_iter()
                 .chain([16, 8])
-                .chain(repack.then_some(8))
+                .chain((repack || order).then_some(8))
                 .collect()
         };
         for (slot, cols) in widths.into_iter().enumerate() {
@@ -538,7 +539,7 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
             } else {
                 slot == WIDTHS.len() + 1
             };
-            let traced = repack && slot == WIDTHS.len() + 2;
+            let traced = (repack || order) && slot == WIDTHS.len() + 2;
             let shared = !jobs && slot == WIDTHS.len();
             let g = ggml_new_graph(c);
             let x = ggml_new_tensor_3d(c, 0, k as _, lanes as _, cols as _);
@@ -595,7 +596,9 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                     };
                     std::env::set_var("QROX_NANO_MXFP4", if mode == 0 { "0" } else { "1" });
                     std::env::set_var("QROX_NANO_QUEUE", if mode >= 2 { "1" } else { "0" });
-                    if ranges {
+                    if order {
+                        std::env::set_var("QROX_NANO_ORDER", if mode == 3 { "1" } else { "0" });
+                    } else if ranges {
                         std::env::set_var(
                             "QROX_NANO_QUANT_RANGE",
                             if mode == 3 && !control { "1" } else { "0" },
@@ -649,6 +652,10 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                     "repack_compare"
                 };
                 println!("{label} k={k} cols={cols} mixed={mixed} shared={shared} queue_ms={queue:.4} repack_ms={panel:.4} gain={:.3} abs={diff:.6}",panel/queue);
+                continue;
+            }
+            if order {
+                println!("order_compare k={k} cols={cols} mixed={mixed} traced={traced} queue_ms={queue:.4} ordered_ms={panel:.4} gain={:.3} abs={diff:.6}",queue/panel);
                 continue;
             }
             if ranges {

@@ -1243,11 +1243,13 @@ fn divide_tasks(counts: &[i64], tiles: u32, workers: u32, tasks: &mut [u32], tot
 
 // A single-route expert gets fewer, longer row ranges. Visit these first
 // while preserving the order of the ranges within each expert.
-#[cfg(test)]
 fn decode_order(counts: &[i64], order: &mut [u16]) -> usize {
     let mut starts = [0usize; 9];
     for &n in counts {
-        starts[n as usize] += 1;
+        let Some(slot) = starts.get_mut(n as usize) else {
+            return 0;
+        };
+        *slot += 1;
     }
     let mut len = 0;
     for start in &mut starts[1..] {
@@ -1257,12 +1259,48 @@ fn decode_order(counts: &[i64], order: &mut [u16]) -> usize {
     }
     for (a, &n) in counts.iter().enumerate() {
         if n != 0 {
-            let pos = &mut starts[n as usize];
-            order[*pos] = a as u16;
+            let Some(pos) = starts.get_mut(n as usize) else {
+                return 0;
+            };
+            let Some(dest) = order.get_mut(*pos) else {
+                return 0;
+            };
+            *dest = a as u16;
             *pos += 1;
         }
     }
     len
+}
+
+/// # Safety
+/// counts and order are disjoint arrays of experts entries. The caller
+/// uses the original queue if any route count exceeds the decode width.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_order(
+    counts: *const i64,
+    order: *mut u16,
+    experts: usize,
+) -> usize {
+    if !(1..=512).contains(&experts) {
+        return 0;
+    }
+    let counts = unsafe { core::slice::from_raw_parts(counts, experts) };
+    decode_order(counts, unsafe {
+        core::slice::from_raw_parts_mut(order, experts)
+    })
+}
+
+#[test]
+fn decode_order_fallback() {
+    for invalid in [-1, 9, i64::MAX] {
+        let counts = [1, invalid, 4];
+        let mut order = [u16::MAX; 3];
+        assert_eq!(
+            unsafe { qrox_nano_order(counts.as_ptr(), order.as_mut_ptr(), 3) },
+            0
+        );
+        assert_eq!(order, [u16::MAX; 3]);
+    }
 }
 
 #[test]
