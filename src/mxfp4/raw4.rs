@@ -120,9 +120,16 @@ fn prepared_panel<const K: usize, const G: usize, const MODE: u8, const PF: u8>(
 /// buffers as qrox_rust_mxfp4, extended to a whole worker range.
 #[inline(always)]
 pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
-    unsafe { job_prefetch::<0>(w, x, y, n, k) }
+    if super::raw4_cpu(false) {
+        unsafe { job_mode::<7, 0>(w, x, y, n, k) }
+    } else {
+        // Family 19h also benefits from fetching the next 1,632-byte
+        // down panel. K=128 already used a one-panel lookahead.
+        unsafe { job_mode::<6, 2>(w, x, y, n, k) }
+    }
 }
 
+#[cfg(test)]
 #[inline(always)]
 unsafe fn job_prefetch<const PF: u8>(
     w: *const u8,
