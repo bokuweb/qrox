@@ -1321,6 +1321,7 @@ pub unsafe extern "C" fn qrox_nano_bounded_depth(
     match ratio {
         2 => capped_depth(lengths),
         ROW_RATIO => merged_depth(lengths),
+        8 => bounded_depth(lengths, 8),
         _ => 0,
     }
 }
@@ -1338,7 +1339,7 @@ fn bounded_verification_fits_a_single_recurrent_graph() {
                     let mut lengths = [short; 8];
                     lengths[..long].fill(n);
                     let lengths = &lengths[..count];
-                    for ratio in [2, 4] {
+                    for ratio in [2, 4, 8] {
                         let cap =
                             unsafe { qrox_nano_bounded_depth(lengths.as_ptr(), count, ratio) };
                         let fits = |c| {
@@ -1352,13 +1353,14 @@ fn bounded_verification_fits_a_single_recurrent_graph() {
                         let mut expand = [0; 256];
                         let mut compact = [0; 256];
                         let width = unsafe {
-                            qrox_nano_rows(
+                            qrox_nano_rows_with_ratio(
                                 rows.as_ptr(),
                                 count,
                                 32,
                                 256,
                                 expand.as_mut_ptr(),
                                 compact.as_mut_ptr(),
+                                ratio.max(ROW_RATIO),
                             )
                         };
                         assert_eq!(width, if short >= cap { 0 } else { cap + 1 });
@@ -1582,6 +1584,25 @@ pub unsafe extern "C" fn qrox_nano_rows(
     expand: *mut i32,
     compact: *mut i32,
 ) -> usize {
+    qrox_nano_rows_with_ratio(lengths, count, tail, capacity, expand, compact, ROW_RATIO)
+}
+
+/// Allow the full eight-slot rectangle only on explicit opt-in.
+/// # Safety
+/// The same buffer requirements as qrox_nano_rows apply.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_rows_with_ratio(
+    lengths: *const u32,
+    count: usize,
+    tail: usize,
+    capacity: usize,
+    expand: *mut i32,
+    compact: *mut i32,
+    ratio: usize,
+) -> usize {
+    if !matches!(ratio, ROW_RATIO | 8) {
+        return 0;
+    }
     if !(2..=8).contains(&count) {
         return 0;
     }
@@ -1591,7 +1612,7 @@ pub unsafe extern "C" fn qrox_nano_rows(
         return 0;
     }
     let total = lens.iter().map(|&n| n as usize).sum::<usize>();
-    if total == width * count || width * count > ROW_RATIO * total {
+    if total == width * count || width * count > ratio * total {
         return 0;
     }
     let mut base = 0;

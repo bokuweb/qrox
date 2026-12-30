@@ -128,27 +128,48 @@ fn refill_keeps_live_requests_and_drains_in_order() {
     assert_eq!(next, 6);
 }
 
-fn merged_width(lengths: &[u32]) -> usize {
+fn panel_passes(rows: &[u32], merged: bool) -> usize {
+    if merged {
+        return (rows.iter().sum::<u32>() as usize).div_ceil(8);
+    }
+    let mut groups = [0usize; 33];
+    for &width in rows {
+        groups[width as usize] += width as usize;
+    }
+    groups.iter().map(|n| n.div_ceil(8)).sum()
+}
+
+#[test]
+fn large_dot16_panel_reads_follow_graph_splits() {
+    let rows = [1, 1, 1, 1, 1, 1, 1, 9];
+    assert_eq!(panel_passes(&rows, true), 2);
+    assert_eq!(panel_passes(&rows, false), 3);
+    assert_eq!(panel_passes(&[8, 8], false), 2);
+}
+
+fn merged_width(lengths: &[u32], ratio: usize) -> usize {
     let mut expand = [0; 256];
     let mut compact = [0; 256];
     // At most 8 sequences of width <= 32. Use the server's padding limit.
     unsafe {
-        qrox::nano_copy::qrox_nano_rows(
+        qrox::nano_copy::qrox_nano_rows_with_ratio(
             lengths.as_ptr(),
             lengths.len(),
             32,
             256,
             expand.as_mut_ptr(),
             compact.as_mut_ptr(),
+            ratio,
         )
     }
 }
 
 #[test]
 fn ragged_width_tracks_server_fallback() {
-    assert_eq!(merged_width(&[1, 1, 1, 1, 8, 8, 8, 8]), 8);
-    assert_eq!(merged_width(&[1, 1, 1, 1, 1, 1, 1, 8]), 0);
-    assert_eq!(merged_width(&[8, 8]), 0);
+    assert_eq!(merged_width(&[1, 1, 1, 1, 8, 8, 8, 8], 4), 8);
+    assert_eq!(merged_width(&[1, 1, 1, 1, 1, 1, 1, 8], 4), 0);
+    assert_eq!(merged_width(&[1, 1, 1, 1, 1, 1, 1, 8], 8), 8);
+    assert_eq!(merged_width(&[8, 8], 4), 0);
 }
 
 fn replay_groups(
@@ -184,12 +205,14 @@ fn replay_groups(
         "refill",
         "cap2",
         "cap4",
+        "cap8",
     ] {
         if !ragged && policy.starts_with("cap") {
             continue;
         }
 
         let (mut padding, mut saved) = (0usize, 0u32);
+        let mut passes = 0;
         let mut finished = vec![0; slots.len()];
         let mut pos: Vec<_> = slots.iter().map(|s| s.1).collect();
         let (mut steps, mut graphs, mut positions, mut accepted, mut rejected) = (0, 0, 0, 0, 0);
@@ -231,7 +254,7 @@ fn replay_groups(
             let mut rows = [0; 8];
             for (slot, (i, n, buf)) in drafts.into_iter().enumerate() {
                 let keep = match policy {
-                    "independent" | "cap2" | "cap4" => n.min(cap),
+                    "independent" | "cap2" | "cap4" | "cap8" => n.min(cap),
                     "group" | "gain" | "refill" if n >= group => group,
                     _ => minimum,
                 };
@@ -255,7 +278,8 @@ fn replay_groups(
             }
             if ragged {
                 let rows = &rows[..lengths.len()];
-                let width = merged_width(rows);
+                let width = merged_width(rows, if policy == "cap8" { 8 } else { 4 });
+                passes += panel_passes(rows, width != 0);
                 if width != 0 {
                     saved += widths.count_ones() - 1;
                     padding += width * rows.len() - rows.iter().sum::<u32>() as usize;
@@ -268,7 +292,11 @@ fn replay_groups(
         if ragged {
             print!("graphs={} saved={saved} padding={padding} ", graphs - saved);
         }
-        println!("{policy} steps={steps} widths={graphs} positions={positions} accepted={accepted} rejected={rejected} finished={finished:?}");
+        print!("{policy} steps={steps} widths={graphs} positions={positions} accepted={accepted} rejected={rejected}");
+        if ragged {
+            print!(" passes={passes}");
+        }
+        println!(" finished={finished:?}");
     }
     Ok(())
 }

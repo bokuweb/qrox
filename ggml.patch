@@ -186,7 +186,7 @@ index 97608ef..d31ef9f 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..907b154 100644
+index c91ab11..da1f914 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -548,7 +548,7 @@ index c91ab11..907b154 100644
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2762,47 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2762,48 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
@@ -561,6 +561,7 @@ index c91ab11..907b154 100644
 +                std::string(std::getenv("QROX_NANO_RAGGED")) == "1") {
 +            if (std::string(align) == "cap2") capped_copy = 2;
 +            if (std::string(align) == "cap4") capped_copy = 4;
++            if (std::string(align) == "cap8") capped_copy = 8;
 +        }
 +        if (capped_copy || gain_copy || refill_copy || (nano_copy && align && std::string(align) == "group")) group_lengths.resize(n_seq);
 +        align_copy = !group_lengths.empty() || split_tools || (nano_copy && align && std::string(align) == "1");
@@ -598,7 +599,7 @@ index c91ab11..907b154 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +2819,92 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2820,92 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  
@@ -694,7 +695,7 @@ index c91ab11..907b154 100644
      }
  };
  
-@@ -2943,6 +3285,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+@@ -2943,6 +3286,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
  
@@ -2573,7 +2574,7 @@ index 1638cd8..510147b 100644
  target_include_directories(llama PUBLIC ../include)
  target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
-index f1ac0da..bdef83c 100644
+index f1ac0da..714b8f7 100644
 --- a/src/llama-batch.cpp
 +++ b/src/llama-batch.cpp
 @@ -9,6 +9,7 @@
@@ -2591,13 +2592,13 @@ index f1ac0da..bdef83c 100644
 -llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
 +extern "C" size_t qrox_nano_whole_prefix(const size_t *, size_t, size_t, size_t);
 +
-+extern "C" size_t qrox_nano_rows(const uint32_t *, size_t, size_t, size_t, int32_t *, int32_t *);
++extern "C" size_t qrox_nano_rows_with_ratio(const uint32_t *, size_t, size_t, size_t, int32_t *, int32_t *, size_t);
 +
 +llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail, bool nano) {
      if (sequential && has_cpl) {
          LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
  
-@@ -822,6 +827,61 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
+@@ -822,6 +827,63 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
          }
      }
  
@@ -2609,7 +2610,9 @@ index f1ac0da..bdef83c 100644
 +        for (uint32_t s = 0; s < n_seqs; ++s) {
 +            lengths[s] = seq_set_map[cur_seq_set[s]].size() - cur_idx[s];
 +        }
-+        const size_t width = qrox_nano_rows(lengths, n_seqs, n_keep_tail, n_ubatch, expand, compact);
++        const char * align = std::getenv("QROX_NANO_ALIGN");
++        const size_t ratio = align && std::string(align) == "cap8" ? 8 : 4;
++        const size_t width = qrox_nano_rows_with_ratio(lengths, n_seqs, n_keep_tail, n_ubatch, expand, compact, ratio);
 +        if (width) {
 +            std::vector<int32_t> idxs;
 +            std::vector<uint32_t> offsets = {0};

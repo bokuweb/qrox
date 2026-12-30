@@ -1192,14 +1192,18 @@ fn nano_group_replay() -> Result<()> {
 #[test]
 #[ignore = "requires qrox launcher, patched server and build/nano-fixture.gguf"]
 fn nano_sparse_replay() -> Result<()> {
-    check_group_replay(&[("1", "0", "refill", "1"), ("1", "0", "cap4", "1")])
+    check_group_replay(&[
+        ("1", "0", "refill", "1"),
+        ("1", "0", "cap4", "1"),
+        ("1", "0", "cap8", "1"),
+    ])
 }
 
 fn check_group_replay(cases: &[(&str, &str, &str, &str)]) -> Result<()> {
     let launcher = nano_launcher()?;
     let seq = [100, 101, 4, 9, 64925, 32, 3745, 1328, 1557, 1055, 1125, 2];
     for &(group, checkpoints, align, ragged) in cases {
-        let sparse = matches!(align, "refill" | "cap4");
+        let sparse = matches!(align, "refill" | "cap4" | "cap8");
         let depth = if align == "cap4" { 6 } else { 7 };
         let has_draft = |i: usize| if sparse { i == 0 } else { i % 2 == 0 };
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
@@ -1297,6 +1301,8 @@ fn check_group_replay(cases: &[(&str, &str, &str, &str)]) -> Result<()> {
         let widths = trace.join().unwrap();
         let verify = if align == "cap4" {
             vec![14]
+        } else if align == "cap8" {
+            vec![15]
         } else if ragged == "1" && !sparse {
             vec![36]
         } else if sparse {
