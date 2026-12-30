@@ -4187,7 +4187,8 @@ Q8 の分割なしで比較した。
 `QROX_NANO_DOT16=1` は `--nano-parallel` の LANES16 より優先する。
 VNNI で最大 8 列に同じ重みを使い、32 要素の内積を整数で完成してから
 スケールを掛ける。16 行分の重みは従来と同じ 544 バイト。
-入力 32 要素ごとに符号補正用の 4 バイトを作業領域に追加する。
+入力 32 要素ごとに変換済みデータ 40 バイトを作業領域に追加する。
+`QROX_NANO_DOT_READY=0` の場合は符号補正用の 4 バイトだけを追加する。
 `--no-repack` を指定するとこの経路は使えない。
 
 ```sh
@@ -4197,6 +4198,19 @@ QROX_NANO_DOT16=1 QROX_THREADS=32 QROX_NANO_BATCH_THREADS=32 QROX_NANO_CTX=49152
 
 実モデルの比較用 nano_probe では `QROX_PROBE_PARALLEL=1 QROX_PROBE_DOT16=1`
 を指定する。演算時に `Rust Nano dot16 active` が出たことを確認する。
+
+初回の生成を終えた時点で、サーバーの標準エラーに次の 2 行があるか確認する。
+起動直後はまだ演算していないため表示されないことがある。
+
+```sh
+grep -F 'Rust Nano dot16 prepared active' server.log &&
+grep -F 'Rust MXFP4 expert tiles active isa=' server.log
+```
+
+前者は Q8 入力変換、後者は Expert 経路の使用を示す。全演算の適用率は
+示さない。時間測定中は `QROX_NANO_QUEUE_TRACE` を未設定にする。
+`0` でも環境変数が存在すればログが出る。`--nano-parallel` は起動時に
+この変数を削除する。直接 llama-server を使う場合は明示的に unset する。
 
 加算順による差を見るには固定版 MXFP4 の出力層で次を実行する。
 
