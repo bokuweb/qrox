@@ -24,12 +24,23 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Check CPU for the isolated DOT16 trial
+        if: inputs.amd_raw && inputs.q8_only
+        id: chains
+        run: |
+          lscpu | grep 'Model name'
+          if grep -q AuthenticAMD /proc/cpuinfo && grep -q avx512vbmi /proc/cpuinfo; then
+            rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
+            ./nano-tests q8::nano8::dot16:: --include-ignored --nocapture --test-threads=1
+          fi
       - name: Link the standalone Rust server object without the Rust runtime
+        if: steps.chains.outcome == 'skipped'
         run: |
           rustc --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu=native -C panic=abort --emit=obj src/lib.rs -o plan.o
           echo 'int main(void) { return 0; }' > link.c
           cc link.c plan.o -o check-link
       - name: Check native kernels and time synthetic projections
+        if: steps.chains.outcome == 'skipped'
         run: |
           lscpu | grep 'Model name'
           if [[ "${{ inputs.amd_raw }}" == "true" ]]; then
