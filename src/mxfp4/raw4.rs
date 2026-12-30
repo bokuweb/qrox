@@ -61,7 +61,7 @@ unsafe fn group<const MODE: u8>(x: &[Block], scales: &[f32], k: usize) -> Group 
         // All four rows use the same Q8 input. Prepare either the signed
         // accumulator seed or the total correction for each 32-value block.
         let corr = match MODE {
-            6 => _mm512_sub_epi32(zero, corr),
+            6 | 8 => _mm512_sub_epi32(zero, corr),
             7 => {
                 let p = _mm512_add_epi32(corr, _mm512_shuffle_epi32::<0xb1>(corr));
                 _mm512_add_epi32(p, _mm512_shuffle_epi32::<0x4e>(p))
@@ -86,7 +86,7 @@ unsafe fn group<const MODE: u8>(x: &[Block], scales: &[f32], k: usize) -> Group 
 fn prepare<const K: usize, const G: usize, const MODE: u8>(x: &[Block; K]) -> [Group; G] {
     use super::Activation;
     const {
-        assert!(G * 4 == K && MODE >= 5 && MODE <= 7);
+        assert!(G * 4 == K && MODE >= 5 && MODE <= 8);
     }
     let scales: [f32; K] = core::array::from_fn(|k| x[k].factor());
     core::array::from_fn(|g| unsafe { group::<MODE>(x, &scales, g * 4) })
@@ -106,7 +106,7 @@ fn prepared_panel<
     out: &mut [f32],
 ) {
     const {
-        assert!(G * 4 == K && MODE >= 5 && MODE <= 7);
+        assert!(G * 4 == K && MODE >= 5 && MODE <= 8);
     }
     let bytes = 4 * K * 17;
     for (r, (tile, y)) in weights
@@ -138,7 +138,7 @@ unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>
 ) {
     use super::Activation;
     const {
-        assert!(G * 4 == K && MODE >= 5 && MODE <= 7);
+        assert!(G * 4 == K && MODE >= 5 && MODE <= 8);
     }
     unsafe {
         // Construct in place. Returning a whole column from array::from_fn
@@ -180,6 +180,17 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
+    shared_dispatch::<false>(w, inputs, outputs, n, k, cols)
+}
+
+unsafe fn shared_dispatch<const NARROW: bool>(
+    w: *const u8,
+    inputs: *const *const Block,
+    outputs: *const *mut f32,
+    n: usize,
+    k: usize,
+    cols: usize,
+) -> bool {
     if !super::use_raw4()
         || n == 0
         || n % 16 != 0
@@ -189,7 +200,9 @@ pub(super) unsafe fn shared_job(
     }
     macro_rules! run {
         ($k:literal,$g:literal,$n:literal) => {{
-            if super::raw4_cpu(false) {
+            if NARROW {
+                shared::<$k, $g, $n, 8>(w, inputs, outputs, n)
+            } else if super::raw4_cpu(false) {
                 shared::<$k, $g, $n, 7>(w, inputs, outputs, n)
             } else {
                 shared::<$k, $g, $n, 6>(w, inputs, outputs, n)
@@ -466,7 +479,7 @@ unsafe fn project_many<
                         let init = _mm512_sub_epi32(zero, corr);
                         return _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(init, l, lo), h, hi);
                     }
-                    let seed = if MODE == 6 { corr } else { zero };
+                    let seed = if MODE == 6 || MODE == 8 { corr } else { zero };
                     let dot = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(seed, l, lo), h, hi);
                     if MODE >= 6 {
                         return dot;
@@ -474,16 +487,26 @@ unsafe fn project_many<
                     _mm512_sub_epi32(dot, corr)
                 });
                 // Each 128-bit lane now holds the four row totals for one block.
-                let pair = |a, b| {
-                    _mm512_add_epi32(_mm512_unpacklo_epi32(a, b), _mm512_unpackhi_epi32(a, b))
-                };
-                let p = pair(u, v);
-                let q = pair(w, z);
-                let dots =
-                    _mm512_add_epi32(_mm512_unpacklo_epi64(p, q), _mm512_unpackhi_epi64(p, q));
-                let dots = if MODE == 7 {
-                    _mm512_sub_epi32(dots, corr)
+                let dots = if MODE == 8 {
+                    // Seed the dot with the input correction before narrowing.
+                    // 8 and 16 signed terms fit i16 (12 * 128 * 16 = 24576).
+                    // The final sum of 32 terms stays in i32.
+                    let pair =
+                        |a, b| _mm512_madd_epi16(_mm512_packs_epi32(a, b), _mm512_set1_epi16(1));
+                    pair(pair(u, v), pair(w, z))
                 } else {
+                    let pair = |a, b| {
+                        _mm512_add_epi32(_mm512_unpacklo_epi32(a, b), _mm512_unpackhi_epi32(a, b))
+                    };
+                    let p = pair(u, v);
+                    let q = pair(w, z);
+                    let dots =
+                        _mm512_add_epi32(_mm512_unpacklo_epi64(p, q), _mm512_unpackhi_epi64(p, q));
+                    let dots = if MODE == 7 {
+                        _mm512_sub_epi32(dots, corr)
+                    } else {
+                        dots
+                    };
                     dots
                 };
                 let terms = _mm512_mul_ps(_mm512_mul_ps(scale, factors), _mm512_cvtepi32_ps(dots));
@@ -543,6 +566,8 @@ fn single_route_correction_extremes() {
             });
             let mut y = [0.; 4];
             prepared_panel::<K, G, 6, 2, true, 0>(&w, &prepare::<K, G, 6>(&x), &mut y);
+            assert_eq!(y.map(f32::to_bits), expected);
+            prepared_panel::<K, G, 8, 2, false, 0>(&w, &prepare::<K, G, 8>(&x), &mut y);
             assert_eq!(y.map(f32::to_bits), expected);
             prepared_panel::<K, G, 7, 2, false, 0>(&w, &prepare::<K, G, 7>(&x), &mut y);
             assert_eq!(y.map(f32::to_bits), expected);
@@ -1098,12 +1123,23 @@ fn profile_queue() {
 #[test]
 #[ignore]
 fn profile_shared_widths() {
+    compare_shared(false);
+}
+
+#[test]
+#[ignore = "AMD shared expert integer reduction"]
+fn profile_shared_reduction() {
+    compare_shared(true);
+}
+
+#[cfg(test)]
+fn compare_shared(narrow: bool) {
     extern crate std;
     use std::{hint::black_box, println, time::Instant, vec};
     if !super::use_raw4() {
         return;
     }
-    fn bench<const K: usize>() {
+    fn bench<const K: usize>(narrow: bool) {
         let rows = 98304 / K;
         let experts = 32;
         let mut weights = vec![0u8; rows * K * 17 * experts + 1];
@@ -1120,7 +1156,8 @@ fn profile_shared_widths() {
             })
         });
         let inputs = x.each_ref().map(|a| a.as_ptr());
-        for cols in (4..=8).chain((K == 24).then_some(16)) {
+        let first = if narrow { 2 } else { 4 };
+        for cols in (first..=8).chain((K == 24).then_some(16)) {
             for span in [16, 128, rows] {
                 let mut outputs =
                     core::array::from_fn::<_, 2, _>(|_| vec![-9999f32; cols * (rows + 2)]);
@@ -1136,7 +1173,16 @@ fn profile_shared_widths() {
                                     out.as_mut_ptr().wrapping_add(c * (rows + 2) + 1 + r)
                                 });
                                 unsafe {
-                                    if mode == 1 {
+                                    if narrow && mode == 1 {
+                                        assert!(shared_dispatch::<true>(
+                                            expert[r * K * 17..].as_ptr(),
+                                            inputs.as_ptr(),
+                                            ptrs.as_ptr(),
+                                            span,
+                                            K,
+                                            cols
+                                        ));
+                                    } else if narrow || mode == 1 {
                                         assert!(super::qrox_nano_shared_job(
                                             expert[r * K * 17..].as_ptr(),
                                             inputs.as_ptr(),
@@ -1209,10 +1255,11 @@ fn profile_shared_widths() {
                     a.sort_unstable_by(f64::total_cmp);
                     a[4]
                 });
-                println!("wide_job K={K} cols={cols} span={span} base={base:.3} shared={new:.3} gain={:.3}",base/new);
+                let name = if narrow { "shared_i16" } else { "wide_job" };
+                println!("{name} K={K} cols={cols} span={span} base={base:.3} shared={new:.3} gain={:.3}",base/new);
             }
         }
     }
-    bench::<24>();
-    bench::<128>();
+    bench::<24>(narrow);
+    bench::<128>(narrow);
 }
