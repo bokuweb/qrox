@@ -454,6 +454,7 @@ pub fn matvec_stream<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) ->
 }
 
 /// Expand signed scales in each 128-bit lane for single-column down.
+#[cfg(any(test, feature = "runtime"))]
 pub fn matvec_shuffle_down(w: &[u8], x: &[Input; 2], y: &mut [f32]) -> bool {
     stream_layout::<2, false, false, 0, 4, 64, true>(w, x, y)
 }
