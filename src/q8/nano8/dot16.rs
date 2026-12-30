@@ -751,3 +751,55 @@ fn profile_alignment() {
         compare::<8>(rows, blocks);
     }
 }
+#[test]
+fn streaming_output_with_padded_stride() {
+    extern crate std;
+    use std::{vec, vec::Vec};
+    const ROWS: usize = 1024;
+    const STRIDE: usize = ROWS + 3;
+    const K: usize = 96;
+    let block = |i: usize| Block {
+        scale: (0x2400 + (i % 127) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 71 + j * 19 + i * j) as i8),
+    };
+    let w: Vec<_> = (0..ROWS * K).map(block).collect();
+    let x: Vec<_> = (0..8 * K).map(|i| block(i * 17 + 3)).collect();
+    let mut tiles = Vec::new();
+    tiles.resize_with(ROWS * K / 16, || Tile {
+        quants: [[0; 64]; 8],
+        scales: [0; 16],
+    });
+    let packed = tiles.as_mut_ptr().cast::<u8>();
+    let mut z = vec![DotInput::default(); 8 * K];
+    let mut expected = vec![-1.; STRIDE * 8];
+    let mut actual = expected.clone();
+    unsafe {
+        pack(w.as_ptr(), packed, ROWS, K);
+        for c in 0..8 {
+            prepare_dot::<8>(x.as_ptr().add(c * K), z.as_mut_ptr().add(c), K);
+        }
+        for p in 0..ROWS / 16 {
+            tile::<8, DotInput, true>(
+                tiles.as_ptr().add(p * K),
+                z.as_ptr(),
+                core::ptr::null(),
+                expected.as_mut_ptr().add(p * 16),
+                STRIDE,
+                K,
+            );
+        }
+        interleaved(packed, z.as_ptr(), actual.as_mut_ptr(), ROWS, STRIDE, K, 8);
+        assert!(expected
+            .iter()
+            .zip(&actual)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        actual.fill(-1.);
+        prepare_dot::<1>(x.as_ptr(), z.as_mut_ptr(), K);
+        ready_output(packed, z.as_ptr(), actual.as_mut_ptr(), ROWS, STRIDE, K, 1);
+        assert!(expected[..STRIDE]
+            .iter()
+            .zip(&actual)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(actual[STRIDE..].iter().all(|&a| a == -1.));
+    }
+}
