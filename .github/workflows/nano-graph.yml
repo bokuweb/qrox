@@ -1,4 +1,4 @@
-name: Nano Q8 graph
+name: Nano MXFP4 and Q8 graphs
 on: workflow_dispatch
 permissions:
   contents: read

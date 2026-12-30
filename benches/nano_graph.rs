@@ -15,6 +15,8 @@ extern "C" {
     fn ggml_free(ctx: P);
 
     fn ggml_new_tensor_2d(ctx: P, ty: i32, x: i64, y: i64) -> P;
+    fn ggml_new_tensor_3d(ctx: P, ty: i32, x: i64, y: i64, z: i64) -> P;
+    fn ggml_mul_mat_id(ctx: P, w: P, input: P, ids: P) -> P;
     fn ggml_mul_mat(ctx: P, w: P, input: P) -> P;
     fn ggml_get_data(t: P) -> P;
     fn ggml_new_graph(ctx: P) -> P;
@@ -48,6 +50,10 @@ fn main() {
     assert!(std::env::var_os("QROX_RUST_Q8").is_none());
     unsafe {
         ggml_cpu_init();
+        expert_graph(threads);
+        if std::env::var_os("QROX_EXPERT_ONLY").is_some() {
+            return;
+        }
         if !qrox_nano_q8_enabled() {
             println!("skip: Rust Nano Q8 SIMD unavailable, ggml uses its standard path");
             return;
@@ -145,5 +151,78 @@ fn main() {
             ggml_free(scratch);
             ggml_free(c);
         }
+    }
+}
+// One route per selected expert per token. The eight-token trace has 59
+// singleton, nine double and one triple hits. Exercise both input strides.
+unsafe fn expert_graph(threads: i32) {
+    for (k, n, lanes) in [(768usize, 4096usize, 1usize), (4096, 768, 10)] {
+        let c = ctx(144);
+        let scratch = ctx(16);
+        let w = ggml_new_tensor_3d(c, 39, k as _, n as _, 69);
+        let data =
+            std::slice::from_raw_parts_mut(ggml_get_data(w).cast::<u8>(), 69 * n * k / 32 * 17);
+        for (i, b) in data.chunks_exact_mut(17).enumerate() {
+            b[0] = 119 + (i % 6) as u8;
+            for (j, v) in b[1..].iter_mut().enumerate() {
+                *v = (i * 37 + j * 59 + i * j) as u8;
+            }
+        }
+        for cols in [1usize, 8, 16] {
+            let g = ggml_new_graph(c);
+            let x = ggml_new_tensor_3d(c, 0, k as _, lanes as _, cols as _);
+            for i in 0..cols * k * lanes {
+                ggml_get_data(x)
+                    .cast::<f32>()
+                    .add(i)
+                    .write(((i * 53 % 997) as f32 - 498.) / 500.);
+            }
+            let ids = ggml_new_tensor_2d(c, 26, 10, cols as _);
+            for i in 0..cols * 10 {
+                let id = match cols {
+                    16 => i % 10,
+                    8 if i == 79 => 0,
+                    _ => i % 69,
+                };
+                ggml_get_data(ids).cast::<i32>().add(i).write(id as _);
+            }
+            let out = ggml_mul_mat_id(c, w, x, ids);
+            ggml_build_forward_expand(g, out);
+            let y = ggml_get_data(out).cast::<f32>();
+            let len = n * cols * 10;
+            let mut times = [[0.; 9]; 3];
+            let mut reference = Vec::new();
+            let mut diff = 0f32;
+            for r in 0..12 {
+                for j in 0..3 {
+                    let mode = (r + j) % 3;
+                    std::env::set_var("QROX_NANO_MXFP4", if mode == 0 { "0" } else { "1" });
+                    std::env::set_var("QROX_NANO_QUEUE", if mode == 2 { "1" } else { "0" });
+                    ggml_reset(scratch);
+                    std::ptr::write_bytes(y, 255, len);
+                    let now = Instant::now();
+                    assert_eq!(ggml_graph_compute_with_ctx(scratch, g, threads), 0);
+                    if r >= 3 {
+                        times[mode][r - 3] = now.elapsed().as_secs_f64() * 1000.;
+                    }
+                    let values = std::slice::from_raw_parts(y, len);
+                    if r == 0 && mode == 0 {
+                        reference.extend_from_slice(values);
+                    }
+                    for (&a, &b) in values.iter().zip(&reference) {
+                        let d = (a - b).abs();
+                        assert!(d < 0.005 + 0.0001 * b.abs(), "{k} {cols} {mode}: {a} {b}");
+                        diff = diff.max(d);
+                    }
+                }
+            }
+            let [stock, tiles, queue] = times.map(|mut t| {
+                t.sort_unstable_by(f64::total_cmp);
+                t[4]
+            });
+            println!("expert k={k} n={n} cols={cols} threads={threads} ggml_ms={stock:.4} tiles_ms={tiles:.4} queue_ms={queue:.4} gain={:.3} abs={diff:.6}",stock/queue);
+        }
+        ggml_free(scratch);
+        ggml_free(c);
     }
 }

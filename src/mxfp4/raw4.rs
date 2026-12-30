@@ -212,8 +212,8 @@ pub(super) unsafe fn shared_job(
 /// buffers as qrox_rust_mxfp4, extended to a whole worker range.
 #[inline(always)]
 pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
-    // On family 19h follow each long gate/up row by 24 blocks (408 B).
-    // Keep the next-panel policy for down and for family 1Ah. job_mode
+    // On family 19h follow each long down row by 24 blocks (408 B).
+    // Keep the next-panel policy for up and for family 1Ah. job_mode
     // rejects unsupported CPUs before dereferencing any argument.
     unsafe {
         if super::raw4_cpu(false) {
