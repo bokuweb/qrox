@@ -50,7 +50,7 @@ pub extern "C" fn qrox_nano_join(blocks: usize, columns: usize) -> bool {
 }
 
 #[inline(always)]
-fn raw4_cpu(_allow_19h: bool) -> bool {
+pub(crate) fn raw4_cpu(_allow_19h: bool) -> bool {
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx2",

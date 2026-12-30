@@ -43,6 +43,33 @@ pub unsafe extern "C" fn qrox_nano_gdp_decode(
     result: *mut f32,
     scratch: bool,
 ) {
+    // Family 19h (Zen 4) was profiled separately from 1Ah.
+    let kernel = if use_pair() { register_pair } else { staged };
+    kernel(
+        src, dst, k, ks, v, vs, q, beta, decay, scale, result, scratch,
+    );
+}
+
+#[inline]
+fn use_pair() -> bool {
+    crate::mxfp4::raw4_cpu(true) && !crate::mxfp4::raw4_cpu(false)
+}
+
+#[inline(never)]
+unsafe extern "C" fn staged(
+    src: *const f32,
+    dst: *mut f32,
+    k: *const f32,
+    ks: usize,
+    v: *const f32,
+    vs: usize,
+    q: *const f32,
+    beta: *const f32,
+    decay: f32,
+    scale: f32,
+    result: *mut f32,
+    scratch: bool,
+) {
     let query = load(q);
     for base in (0..64).step_by(16) {
         for t in 0..3 {
@@ -80,8 +107,8 @@ pub unsafe extern "C" fn qrox_nano_gdp_decode(
     result.add(64).write_bytes(0, 64);
 }
 
-#[cfg(test)]
-unsafe fn register_pair(
+#[inline(never)]
+unsafe extern "C" fn register_pair(
     src: *const f32,
     dst: *mut f32,
     k: *const f32,
@@ -137,6 +164,12 @@ fn profile_register_pair() {
             .map(|i| ((i * 37 + 73) % 307) as f32 / 1536. - 0.1)
             .collect::<Vec<_>>()
     };
+    println!("gdp_pair dispatched={}", use_pair());
+    let trial = if use_pair() {
+        qrox_nano_gdp_decode
+    } else {
+        register_pair
+    };
     for slots in [1, 8] {
         let heads = slots * 8;
         let size = heads * 128 * 128;
@@ -158,7 +191,7 @@ fn profile_register_pair() {
                             let k = kv.as_ptr().add(h * 7 * 128);
                             let y = out[mode].as_mut_ptr().add(h * 128);
                             if mode == 0 {
-                                qrox_nano_gdp_decode(
+                                staged(
                                     input,
                                     dst,
                                     k,
@@ -173,7 +206,7 @@ fn profile_register_pair() {
                                     scratch,
                                 );
                             } else {
-                                register_pair(
+                                trial(
                                     input,
                                     dst,
                                     k,
