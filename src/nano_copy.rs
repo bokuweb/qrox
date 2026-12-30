@@ -750,6 +750,66 @@ fn after_edit(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32
     tail.get(..limit.min(tail.len()))
 }
 
+const JSON_PROBE: usize = 5;
+
+// A short preamble can precede a copy of a raw JSON object or array.
+// Require the first string field and part of its value, not just a key.
+// Keep the prompt seam and all special tokens out of the draft.
+fn json_opening(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32]> {
+    const OPEN: i32 = 3745;
+    const STRING: i32 = 1951;
+    let generated = h.get(prompt..)?;
+    if !(4..=39).contains(&generated.len()) || last < 1024 {
+        return None;
+    }
+    let source = h.get(..prompt.checked_sub(1)?)?.strip_prefix(&[1])?;
+    let source = source.strip_prefix(&[1091]).unwrap_or(source);
+    if source.first() != Some(&OPEN) {
+        return None;
+    }
+    let start = generated.iter().position(|&v| v == OPEN)?;
+    let prefix = generated.get(start..)?;
+    if start == 0 || start > 8 || prefix.len() > 31 || generated.iter().any(|&v| v < 1024) {
+        return None;
+    }
+    let field = prefix.iter().position(|&v| v == STRING)?;
+    if field < 2
+        || source.get(..prefix.len()) != Some(prefix)
+        || source.get(prefix.len()) != Some(&last)
+    {
+        return None;
+    }
+    let matched = prefix.len() + 1;
+    let cap = limit.min(JSON_PROBE);
+    let tail = source.get(matched..)?;
+    let n = tail.iter().take(cap).take_while(|&&v| v >= 1024).count();
+    tail.get(..n).filter(|s| !s.is_empty())
+}
+
+#[test]
+fn json_opening_after_preamble_checks_value_and_limits() {
+    let h = [
+        1, 1091, 3745, 3001, 1951, 3002, 1980, 3003, 1557, 3004, 2690, 3005, 1557, 3006, 1125,
+        2000, 1091, 3745, 3001, 1951, 3002, 1980, 3003, 1557,
+    ];
+    let p = 15;
+    let mut out = [-1; 6];
+    let ids = [-1; DECIMALS];
+    assert_eq!(sequence(&h[..20], 3002, p, &ids, &mut out), 5);
+    assert_eq!(out, [1980, 3003, 1557, 3004, 2690, -1]);
+    assert_eq!(json_opening(&h[..20], 3002, p, 2), Some(&h[6..8]));
+    assert_eq!(json_opening(&h, 3004, p, 30), Some(&h[10..14]));
+    assert_eq!(json_opening(&h[..20], 3002, p, 0), None);
+    assert_eq!(json_opening(&h[..20], 4000, p, 30), None);
+    assert_eq!(json_opening(&h[..19], 1951, p, 30), None);
+    assert_eq!(json_opening(&h, 3004, h.len() + 1, 30), None);
+    let mut changed = h;
+    changed[10] = 9;
+    assert_eq!(json_opening(&changed, 3004, p, 30), None);
+    changed[15] = 34;
+    assert_eq!(json_opening(&changed[..20], 3002, p, 30), None);
+}
+
 // Bootstrap a quotation only from a unique match entirely within the
 // current prompt. Avoid control tokens, repeated keys, and crossing the
 // boundary into the completion. A short probe can establish an 8-token match.
@@ -943,6 +1003,13 @@ pub fn sequence_with_recovery(
     };
     let draft = if recover && (draft.is_empty() || (draft.len() == 16 && out.len() > 16)) {
         quotation(h, last, prompt, out.len())
+            .filter(|q| q.len() > draft.len() && q.starts_with(draft))
+            .unwrap_or(draft)
+    } else {
+        draft
+    };
+    let draft = if recover && draft.len() < out.len().min(JSON_PROBE) {
+        json_opening(h, last, prompt, out.len())
             .filter(|q| q.len() > draft.len() && q.starts_with(draft))
             .unwrap_or(draft)
     } else {
