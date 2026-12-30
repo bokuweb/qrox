@@ -314,13 +314,15 @@ pub(super) fn run(
 fn nano_mtp_cache() -> Result<()> {
     use std::io::{BufRead, BufReader};
     let draft = std::env::var_os("QROX_NANO_MTP").expect("set QROX_NANO_MTP");
-    let run = |mode: &str| -> Result<Vec<String>> {
+    let run = |mode: &str, vocab: &str| -> Result<Vec<String>> {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut server = Server(
             Command::new("build/qrox/bin/llama-server")
                 .args([
                     "-m",
                     "build/nano-fixture.gguf",
+                    "--load-mode",
+                    "mmap",
                     "-ngl",
                     "0",
                     "--jinja",
@@ -351,6 +353,7 @@ fn nano_mtp_cache() -> Result<()> {
                 ])
                 .arg(port.to_string())
                 .env("QROX_NANO_MTP_CACHE", mode)
+                .env("QROX_NANO_MTP_VOCAB", vocab)
                 .env("QROX_NANO_MXFP4", "1")
                 .env("QROX_NANO_HEAD", "1")
                 .env("QROX_TRACE", "types")
@@ -373,10 +376,27 @@ fn nano_mtp_cache() -> Result<()> {
         server.finish()?;
         assert!(passed);
         let lines = reader.join().unwrap();
+        let limited = vocab == "32768";
+        assert_eq!(
+            lines
+                .iter()
+                .any(|s| s.starts_with("QROX_NANO_MTP_VOCAB_GRAPH ")),
+            limited
+        );
         let mut graph = Vec::new();
         let mut timings = Vec::new();
         let mut candidates = Vec::new();
+        let mut draft_us = Vec::new();
         for line in &lines {
+            if let Some(us) = line.strip_prefix("QROX_MTP_US draft 1 ") {
+                assert_eq!(
+                    graph
+                        .iter()
+                        .any(|op: &&str| op.starts_with("QROX_OP Q8_OUTPUT_")),
+                    !limited
+                );
+                draft_us.push(us.parse::<u64>()?);
+            }
             if line == "QROX_GRAPH_BEGIN" {
                 graph.clear();
             }
@@ -395,11 +415,22 @@ fn nano_mtp_cache() -> Result<()> {
                 }
             }
             if line.starts_with("QROX_MTP_CAND ") || line.starts_with("QROX_MTP_ACCEPT ") {
+                if limited && line.starts_with("QROX_MTP_CAND ") {
+                    let id = line.split_whitespace().nth(4).unwrap().parse::<u32>()?;
+                    assert!(id < 32768);
+                }
                 candidates.push(line.clone());
             }
         }
         assert!(candidates.iter().any(|s| s.starts_with("QROX_MTP_CAND ")));
         assert!(!timings.is_empty());
+        assert!(!draft_us.is_empty());
+        draft_us.sort_unstable();
+        eprintln!(
+            "cache={mode} limited={limited} draft_calls={} draft_p50_us={}",
+            draft_us.len(),
+            draft_us[(draft_us.len() - 1) / 2]
+        );
         eprintln!(
             "cache={mode} calls={} total_us={} samples={timings:?}",
             timings.len(),
@@ -407,9 +438,9 @@ fn nano_mtp_cache() -> Result<()> {
         );
         Ok(candidates)
     };
-    let baseline = run("0")?;
-    assert_eq!(baseline, run("1")?);
-    assert_eq!(run("1")?, run("0")?);
+    let baseline = run("0", "")?;
+    assert_eq!(baseline, run("1", "invalid")?);
+    assert_eq!(run("1", "32768")?, run("0", "32768")?);
     Ok(())
 }
 
