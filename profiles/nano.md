@@ -3011,3 +3011,25 @@ QROX_NANO_CONSENSUS=sequence で起動して以下の回帰テストを実行す
 QROX_PORT=18793 QROX_NANO_FIXTURE=1 QROX_PROBE_SHORT=1 QROX_PROBE_DISTRACTOR=first \
  cargo test --locked --example nano_probe resume_after_integer_correction -- --ignored
 ```
+
+### 2〜3 列で同じ Expert を使う場合の入力準備
+
+4 行ごとに共有していた重みの展開に加え、Q8 の並べ替えと補正を
+ワーカーの担当行全体で再利用する。出力は各列へ直接書く。
+既定は 8 位置以下。単一列と同じく `QROX_NANO_JOB=0` で無効化できる。
+列数、行数、型、CPU が対象外なら従来の処理に戻る。
+
+EPYC 9V45 の [測定 1](https://github.com/bokuweb/qrox/actions/runs/52659614431)
+と [測定 2](https://github.com/bokuweb/qrox/actions/runs/52659820204)。
+合成重み、4 ワーカー、32 分割相当の担当幅、15 回の中央値。
+表は変更前の時間を変更後の時間で割った値で、測定 1 / 2 の順。
+
+| 列の分布 | down | gate/up |
+|---|---:|---:|
+| 59 個が単独、9 個が 2 列、1 個が 3 列 | 1.048 / 1.037 | 1.024 / 1.020 |
+| 40 個が各 2 列 | 1.124 / 1.149 | 1.178 / 1.141 |
+| 26 個が各 3 列 | 1.439 / 1.435 | 1.466 / 1.467 |
+
+全行で参照出力とビット一致し、出力前後の番兵も維持した。
+実際の選択分布で利得は変わる。4 分割の混合 down は 0.988 / 1.054 と
+ばらついた。単独の Expert は処理を変えていない。実モデルの tok/s は未測定。
