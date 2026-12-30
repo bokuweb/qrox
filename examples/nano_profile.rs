@@ -426,6 +426,54 @@ impl DecodeWeights {
     }
 }
 
+// One MXFP4 weight pass per distinct expert, one Q8 pass per graph.
+// The input must contain only ordinary decode graphs of the requested width.
+fn route_budget(reader: impl BufRead, width: usize) -> io::Result<(DecodeWeights, u64)> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected complete fixed-width Nano decode graphs",
+        )
+    };
+    let mut d = DecodeWeights::default();
+    let mut layers = 0usize;
+    let mut packed = 0u64;
+    for line in reader.lines() {
+        let line = line?;
+        if let Some((n, distinct)) = layer_routes(&line)? {
+            if n != width as u64 || !(1..=8).contains(&width) {
+                return Err(invalid());
+            }
+            let bins = routes(line.as_bytes())?[&width];
+            for (i, count) in bins.into_iter().enumerate() {
+                packed += count * (((i + 1) / 4) * 4) as u64;
+            }
+            d.experts += u128::from(distinct);
+            layers += 1;
+        }
+    }
+    if layers == 0 || layers % 28 != 0 {
+        return Err(invalid());
+    }
+    d.graphs = layers / 28;
+    d.columns = d.graphs as u128 * width as u128;
+    Ok((d, packed))
+}
+
+#[test]
+fn fixed_route_budget() {
+    let line = "QROX_NANO_ROUTES 8 17 11 2 4 1 1 0 1\n";
+    let trace = line.repeat(28);
+    let (d, packed) = route_budget(trace.as_bytes(), 8).unwrap();
+    assert_eq!(
+        (d.graphs, d.columns, d.experts, packed),
+        (1, 8, 37 * 28, 32 * 28)
+    );
+    assert!(route_budget(line.as_bytes(), 8).is_err());
+    assert!(route_budget(trace.as_bytes(), 1).is_err());
+    assert!(route_budget(&b""[..], 1).is_err());
+}
+
 fn decode_weights(rows: &[Step], mut prompt: u64) -> io::Result<DecodeWeights> {
     let mut result = DecodeWeights::default();
     for row in rows {
@@ -866,6 +914,35 @@ fn main() -> io::Result<()> {
                 pct(32 * blocks)
             );
         }
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--route-budget") {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected --route-budget WIDTH TARGET_TPS",
+            )
+        };
+        let width = std::env::args()
+            .nth(2)
+            .and_then(|x| x.parse().ok())
+            .ok_or_else(invalid)?;
+        let target: f64 = std::env::args()
+            .nth(3)
+            .and_then(|x| x.parse().ok())
+            .filter(|x: &f64| x.is_finite() && *x > 0.)
+            .ok_or_else(invalid)?;
+        let (d, packed) = route_budget(io::stdin().lock(), width)?;
+        let gb = (d.expert_bytes() + d.q8_bytes()) as f64 / d.columns as f64 / 1e9;
+        println!("width graphs columns layer_experts four_col_routes total_routes logical_GB_per_token target_tps logical_GB_per_s");
+        println!(
+            "{width} {} {} {} {packed} {} {gb:.4} {target:.2} {:.2}",
+            d.graphs,
+            d.columns,
+            d.experts,
+            d.columns * 280,
+            gb * target
+        );
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("--routes") {
