@@ -286,7 +286,7 @@ fn main() {
     }
     for (cols, [stock, rust, panel]) in [1, 8, 32].into_iter().zip(body) {
         if panel > 0.0 {
-            println!("weighted_body16 cols={cols} ggml_ms={stock:.4} rust_ms={rust:.4} prior_ms={prior:.4} packed_ms={panel:.4}");
+            println!("weighted_body16 cols={cols} ggml_ms={stock:.4} rust_ms={rust:.4} packed_ms={panel:.4}");
         }
     }
     let has_packed = unsafe { qrox_head16_available() };
