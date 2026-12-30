@@ -1175,7 +1175,9 @@ fn profile_queue() {
         const MODES: usize = 26;
         assert_ne!((MODES - 1) % copies, 0); // copies is prime (3 or 13)
         let modes = if scheduling {
-            if width == 1 || overlap {
+            if overlap {
+                9
+            } else if width == 1 {
                 6
             } else {
                 5
@@ -1212,6 +1214,24 @@ fn profile_queue() {
                                     partitions,
                                     &mut local,
                                 );
+                                (&local, n)
+                            } else if overlap && variant >= 6 {
+                                let workers = if variant == 8 {
+                                    (partitions / 2).max(1)
+                                } else {
+                                    partitions
+                                };
+                                let n = super::weighted_decode(
+                                    black_box(&counts),
+                                    tiles as u32,
+                                    workers,
+                                    &mut local,
+                                );
+                                let n = if variant == 7 {
+                                    super::taper(&mut local, n)
+                                } else {
+                                    n
+                                };
                                 (&local, n)
                             } else if scheduling {
                                 let div = match variant {
@@ -1365,8 +1385,8 @@ fn profile_queue() {
             });
             if overlap {
                 let mb = (experts * tiles * K * 272) as f64 / 1e6;
-                println!("overlap37 K={K} workers={threads} partitions={partitions} jobs={total} scan_ms={:.4} scan_gbs={:.2} projection_ms={:.4} projection_gbs={:.2} control_ms={:.4} div2_ms={:.4} div4_ms={:.4} taper_ms={:.4}",
-                    med[5], mb / med[5], med[0], mb / med[0], med[4], med[1], med[2], med[3]);
+                println!("overlap37 K={K} workers={threads} partitions={partitions} jobs={total} scan_ms={:.4} scan_gbs={:.2} projection_ms={:.4} projection_gbs={:.2} control_ms={:.4} div2_ms={:.4} div4_ms={:.4} taper_ms={:.4} weighted_ms={:.4} weighted_taper_ms={:.4} weighted_half_ms={:.4}",
+                    med[5], mb / med[5], med[0], mb / med[0], med[4], med[1], med[2], med[3], med[6], med[7], med[8]);
                 return;
             }
             if width == 1 {

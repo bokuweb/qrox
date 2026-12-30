@@ -1086,6 +1086,47 @@ fn single_wave_ideal_makespan() {
     }
 }
 
+// Decode experiment: a shared weight read costs five units, each column one.
+// At most 80 routes, so the same 20-bit reciprocal as expert_tasks is exact.
+#[cfg(test)]
+fn weighted_decode(counts: &[i64], tiles: u32, workers: u32, tasks: &mut [u32]) -> u32 {
+    let cost = |n: i64| if n == 0 { 0 } else { n as u32 + 5 };
+    let total: u32 = counts.iter().map(|&n| cost(n)).sum();
+    assert!(total <= 480 && workers <= 256);
+    let slope = (workers << 23) / total.max(1);
+    let mut jobs = 0;
+    for (&n, out) in counts.iter().zip(tasks) {
+        *out = ((cost(n) * slope + ((1 << 20) - 1)) >> 20).min(tiles);
+        jobs += *out;
+    }
+    jobs
+}
+
+#[test]
+fn weighted_decode_matches_exact_division() {
+    for active in 10..=80 {
+        let mut counts = [0i64; 256];
+        for i in 0..80 {
+            counts[(i % active) * 3] += 1;
+        }
+        for workers in [1, 4, 16, 32, 256] {
+            for tiles in [48, 256] {
+                let mut parts = [0; 256];
+                let jobs = weighted_decode(&counts, tiles, workers, &mut parts);
+                assert_eq!(jobs, parts.iter().sum());
+                for (n, p) in counts.into_iter().zip(parts) {
+                    let expected = if n == 0 {
+                        0
+                    } else {
+                        ((n as u32 + 5) * workers * 8).div_ceil(80 + 5 * active as u32)
+                    };
+                    assert_eq!(p, expected.min(tiles));
+                }
+            }
+        }
+    }
+}
+
 // Retain fine-grained work at the end of the shared queue. Round up
 // separately for each expert so no non-empty route can disappear.
 fn taper(tasks: &mut [u32], total: u32) -> u32 {
