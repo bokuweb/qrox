@@ -1,4 +1,6 @@
 //! Direct GGUF MXFP4 x Q8_0. Low nibbles precede high nibbles.
+#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+mod arm_job;
 mod packed;
 #[cfg(all(
     target_arch = "x86_64",
@@ -21,7 +23,7 @@ fn use_raw4() -> bool {
 // Only split long prompt groups for a supported whole-range kernel.
 #[no_mangle]
 pub extern "C" fn qrox_nano_wide_jobs() -> bool {
-    use_raw4()
+    cfg!(all(target_arch = "aarch64", target_feature = "dotprod")) || use_raw4()
 }
 
 // Only family 1Ah up projections benefited in the 16 vs 8+8 profile.
@@ -658,6 +660,8 @@ pub unsafe extern "C" fn qrox_nano_job(
         target_feature = "avx512vbmi"
     ))]
     return unsafe { raw4::job(w, x, y, n, blocks) };
+    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+    return unsafe { arm_job::job(w, x, y, n, blocks) };
     false
 }
 
@@ -683,6 +687,8 @@ pub unsafe extern "C" fn qrox_nano_shared_job(
         target_feature = "avx512vbmi"
     ))]
     return unsafe { raw4::shared_job(w, x, y, n, blocks, cols) };
+    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+    return unsafe { arm_job::shared_job(w, x, y, n, blocks, cols) };
     false
 }
 
@@ -836,6 +842,18 @@ unsafe fn batch_generic<const N: usize, const K: usize>(
     dst: *mut f32,
     n: usize,
 ) {
+    batch_rows::<N, K, false>(w, inputs, core::array::from_fn(|c| dst.add(16 * c)), n)
+}
+
+// The C tile writes into a temporary with stride 16. Whole-range jobs
+// instead pass disjoint output pointers for the selected token columns.
+#[inline(always)]
+unsafe fn batch_rows<const N: usize, const K: usize, const PAIR: bool>(
+    w: *const u8,
+    inputs: *const *const Block,
+    dst: [*mut f32; N],
+    n: usize,
+) {
     let xs: [&[Block; K]; N] = core::array::from_fn(|i| &*(*inputs.add(i)).cast::<[Block; K]>());
     let mut dx = [[0f32; N]; K];
     for (k, d) in dx.iter_mut().enumerate() {
@@ -859,7 +877,7 @@ unsafe fn batch_generic<const N: usize, const K: usize>(
         while first + 1 < n {
             let mut sums = [0f32; 4];
             let mut pending = Pending4::default();
-            for k in 0..K {
+            let mut step = |k: usize| {
                 let b0 = &*w.add((first * K + k) * 17).cast::<[u8; 17]>();
                 let b1 = &*w.add(((first + 1) * K + k) * 17).cast::<[u8; 17]>();
                 let dots = reduce4([
@@ -875,9 +893,19 @@ unsafe fn batch_generic<const N: usize, const K: usize>(
                     core::array::from_fn(|i| weights[i / 2] * dx[k][i % 2]),
                     dots,
                 );
+            };
+            if PAIR && K % 2 == 0 {
+                for k in (0..K).step_by(2) {
+                    step(k);
+                    step(k + 1);
+                }
+            } else {
+                for k in 0..K {
+                    step(k);
+                }
             }
             for i in 0..4 {
-                dst.add((i % 2) * 16 + first + i / 2).write(sums[i]);
+                dst[i % 2].add(first + i / 2).write(sums[i]);
             }
             first += 2;
         }
@@ -892,7 +920,7 @@ unsafe fn batch_generic<const N: usize, const K: usize>(
         for r in 0..n {
             let mut sums = [0f32; 8];
             let mut pending = [Pending4::default(); 2];
-            for k in 0..K {
+            let mut step = |k: usize| {
                 let b = &*w.add((r * K + k) * 17).cast::<[u8; 17]>();
                 for group in 0..N.div_ceil(4) {
                     let dots = reduce4(core::array::from_fn(|lane| {
@@ -907,9 +935,19 @@ unsafe fn batch_generic<const N: usize, const K: usize>(
                         dots,
                     );
                 }
+            };
+            if PAIR && K % 2 == 0 {
+                for k in (0..K).step_by(2) {
+                    step(k);
+                    step(k + 1);
+                }
+            } else {
+                for k in 0..K {
+                    step(k);
+                }
             }
             for c in 0..N {
-                dst.add(c * 16 + r).write(sums[c]);
+                dst[c].add(r).write(sums[c]);
             }
         }
         return;
@@ -929,7 +967,7 @@ unsafe fn batch_generic<const N: usize, const K: usize>(
             }
         }
         for c in 0..N {
-            dst.add(c * 16 + r).write(sums[c]);
+            dst[c].add(r).write(sums[c]);
         }
     }
 }
