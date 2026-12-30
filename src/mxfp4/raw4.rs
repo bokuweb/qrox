@@ -8,7 +8,15 @@ pub(super) unsafe fn project<const K: usize>(
     x: &[Block],
     scales: &[f32; K],
 ) -> [f32; 4] {
-    debug_assert!(K % 4 == 0 && x.len() == K && tile.len() == 4 * K * 17);
+    unsafe { project_many(tile, [x], core::array::from_ref(scales))[0] }
+}
+#[inline(always)]
+unsafe fn project_many<const K: usize, const N: usize>(
+    tile: &[u8],
+    xs: [&[Block]; N],
+    scales: &[[f32; K]; N],
+) -> [[f32; 4]; N] {
+    debug_assert!(K % 4 == 0 && xs.iter().all(|x| x.len() == K) && tile.len() == 4 * K * 17);
     // SAFETY: each iteration reads 64+4 bytes of each 68-byte weight group
     // and both 16-byte halves of four Q8 blocks. No padding is required.
     unsafe {
@@ -26,23 +34,8 @@ pub(super) unsafe fn project<const K: usize>(
         let exp: __m512i = core::mem::transmute(core::array::from_fn::<u8, 64, _>(|i| {
             ((i / 16) * 17 + 64 * (i % 2)) as u8
         }));
-        let mut sum = _mm_setzero_ps();
+        let mut sums = [_mm_setzero_ps(); N];
         for k in (0..K).step_by(4) {
-            let load = |off: usize| {
-                let part = |i: usize| {
-                    _mm_loadu_si128(x.get_unchecked(k + i).values.as_ptr().add(off).cast())
-                };
-                _mm512_inserti32x4::<3>(
-                    _mm512_inserti32x4::<2>(
-                        _mm512_inserti32x4::<1>(_mm512_castsi128_si512(part(0)), part(1)),
-                        part(2),
-                    ),
-                    part(3),
-                )
-            };
-            let lo = load(0);
-            let hi = load(16);
-            let corr = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, bias, lo), bias, hi);
             let row = |r: usize| {
                 let p = tile.as_ptr().add((r * K + k) * 17);
                 let a = _mm512_loadu_si512(p.cast());
@@ -50,19 +43,12 @@ pub(super) unsafe fn project<const K: usize>(
                 let q = _mm512_permutex2var_epi8(a, idx, b);
                 let l = _mm512_permutexvar_epi8(q, lut);
                 let h = _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut);
-                let dot = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, l, lo), h, hi);
-                (a, _mm512_sub_epi32(dot, corr))
+                (a, (l, h))
             };
             let (a, u) = row(0);
             let (b, v) = row(1);
             let (c, w) = row(2);
             let (d, z) = row(3);
-            // Each 128-bit lane now holds the four row totals for one block.
-            let pair =
-                |a, b| _mm512_add_epi32(_mm512_unpacklo_epi32(a, b), _mm512_unpackhi_epi32(a, b));
-            let p = pair(u, v);
-            let q = pair(w, z);
-            let dots = _mm512_add_epi32(_mm512_unpacklo_epi64(p, q), _mm512_unpackhi_epi64(p, q));
             let ab = _mm512_permutex2var_epi8(a, exp, b);
             let cd = _mm512_permutex2var_epi8(c, exp, d);
             // Broadcast each lane's four bytes as separate i32 exponents.
@@ -74,17 +60,78 @@ pub(super) unsafe fn project<const K: usize>(
             let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
             let small = _mm512_slli_epi32::<21>(_mm512_add_epi32(e, _mm512_set1_epi32(1)));
             let scale = _mm512_castsi512_ps(_mm512_max_epi32(normal, small));
-            let factors = _mm512_permutexvar_ps(
-                _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
-                _mm512_castps128_ps512(_mm_loadu_ps(scales.as_ptr().add(k))),
-            );
-            let terms = _mm512_mul_ps(_mm512_mul_ps(scale, factors), _mm512_cvtepi32_ps(dots));
-            sum = _mm_add_ps(sum, _mm512_castps512_ps128(terms));
-            sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<1>(terms));
-            sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<2>(terms));
-            sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<3>(terms));
+
+            // Share decoded weights and exponents across all routed columns.
+            for col in 0..N {
+                let x = xs[col];
+                let mut sum = sums[col];
+                let load = |off: usize| {
+                    let part = |i: usize| {
+                        _mm_loadu_si128(x.get_unchecked(k + i).values.as_ptr().add(off).cast())
+                    };
+                    _mm512_inserti32x4::<3>(
+                        _mm512_inserti32x4::<2>(
+                            _mm512_inserti32x4::<1>(_mm512_castsi128_si512(part(0)), part(1)),
+                            part(2),
+                        ),
+                        part(3),
+                    )
+                };
+                let lo = load(0);
+                let hi = load(16);
+                let corr = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, bias, lo), bias, hi);
+                let [u, v, w, z] = [u, v, w, z].map(|(l, h)| {
+                    let dot = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, l, lo), h, hi);
+                    _mm512_sub_epi32(dot, corr)
+                });
+                // Each 128-bit lane now holds the four row totals for one block.
+                let pair = |a, b| {
+                    _mm512_add_epi32(_mm512_unpacklo_epi32(a, b), _mm512_unpackhi_epi32(a, b))
+                };
+                let p = pair(u, v);
+                let q = pair(w, z);
+                let dots =
+                    _mm512_add_epi32(_mm512_unpacklo_epi64(p, q), _mm512_unpackhi_epi64(p, q));
+                let factors = _mm512_permutexvar_ps(
+                    _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
+                    _mm512_castps128_ps512(_mm_loadu_ps(scales[col].as_ptr().add(k))),
+                );
+                let terms = _mm512_mul_ps(_mm512_mul_ps(scale, factors), _mm512_cvtepi32_ps(dots));
+                sum = _mm_add_ps(sum, _mm512_castps512_ps128(terms));
+                sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<1>(terms));
+                sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<2>(terms));
+                sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<3>(terms));
+
+                sums[col] = sum;
+            }
         }
-        core::mem::transmute(sum)
+        sums.map(|s| core::mem::transmute::<__m128, [f32; 4]>(s))
+    }
+}
+
+// Caller supplies n whole rows in groups of four and N output columns of stride 16.
+#[cfg(test)]
+#[inline(always)]
+pub(super) unsafe fn batch<const N: usize, const K: usize>(
+    w: *const u8,
+    inputs: *const *const Block,
+    dst: *mut f32,
+    n: usize,
+) {
+    use super::Activation;
+    debug_assert!(n <= 16 && n % 4 == 0);
+    unsafe {
+        let xs: [&[Block]; N] =
+            core::array::from_fn(|i| core::slice::from_raw_parts(*inputs.add(i), K));
+        let scales: [[f32; K]; N] =
+            core::array::from_fn(|c| core::array::from_fn(|k| xs[c].get_unchecked(k).factor()));
+        for r in (0..n).step_by(4) {
+            let tile = core::slice::from_raw_parts(w.add(r * K * 17), 4 * K * 17);
+            let ys = project_many(tile, xs, &scales);
+            for (c, y) in ys.iter().enumerate() {
+                core::ptr::copy_nonoverlapping(y.as_ptr(), dst.add(c * 16 + r), 4);
+            }
+        }
     }
 }
 

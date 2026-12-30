@@ -1378,3 +1378,95 @@ fn profile_routed() {
         }
     }
 }
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512bw",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi"
+))]
+#[test]
+#[ignore = "synthetic shared expert timing"]
+fn profile_raw_batch() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec};
+    #[inline(never)]
+    unsafe fn run<const N: usize, const K: usize, const NEW: bool>(
+        w: *const u8,
+        x: *const *const Block,
+        y: *mut f32,
+    ) {
+        if NEW {
+            raw4::batch::<N, K>(w, x, y, 16)
+        } else {
+            batch::<N, K>(w, x, y, 16)
+        }
+    }
+    fn compare<const N: usize, const K: usize>(experts: usize) {
+        let rows = 98304 / K * experts;
+        let mut weights = vec![0u8; rows * K * 17];
+        for (i, b) in weights.chunks_exact_mut(17).enumerate() {
+            b[0] = 115 + (i % 16) as u8;
+            for (j, v) in b[1..].iter_mut().enumerate() {
+                *v = (i * 71 + j * 149) as u8;
+            }
+        }
+        let xs: [[Block; K]; N] = core::array::from_fn(|c| {
+            core::array::from_fn(|k| Block {
+                scale: (0x2400u16 + ((c * 113 + k * 31) % 1024) as u16).to_le_bytes(),
+                values: core::array::from_fn(|i| (i * 31 + k * 83 + c * 59) as i8),
+            })
+        });
+        let ptrs = xs.each_ref().map(|x| x.as_ptr());
+        let mut out = [vec![0f32; rows * N], vec![0f32; rows * N]];
+        let mut samples = [[0.; 9]; 2];
+        let reps = 32 / experts;
+        for round in 0..11 {
+            for j in 0..2 {
+                let mode = (round + j) % 2;
+                let start = Instant::now();
+                for _ in 0..reps {
+                    for (w, y) in weights
+                        .chunks_exact(16 * K * 17)
+                        .zip(out[mode].chunks_exact_mut(16 * N))
+                    {
+                        unsafe {
+                            if mode == 0 {
+                                run::<N, K, false>(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr())
+                            } else {
+                                run::<N, K, true>(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr())
+                            }
+                        }
+                    }
+                    black_box(&out[mode]);
+                }
+                if round >= 2 {
+                    samples[mode][round - 2] =
+                        start.elapsed().as_secs_f64() * 1e9 / (rows * reps * N) as f64;
+                }
+            }
+            if round == 0 {
+                for (a, b) in out[0].iter().zip(&out[1]) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
+        let [old, new] = samples.map(|mut t| {
+            t.sort_unstable_by(f64::total_cmp);
+            t[4]
+        });
+        println!("raw_batch N={N} K={K} experts={experts} ns/output old={old:.2} raw4={new:.2} speedup={:.3}",old/new);
+    }
+    fn shapes<const N: usize>() {
+        for experts in [1, 32] {
+            compare::<N, 24>(experts);
+            compare::<N, 128>(experts);
+        }
+    }
+    shapes::<2>();
+    shapes::<3>();
+    shapes::<4>();
+    shapes::<8>();
+}
