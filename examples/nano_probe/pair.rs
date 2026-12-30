@@ -723,7 +723,6 @@ fn nano_suffix_replay() -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
 fn post_json(port: u16, path: &str, body: serde_json::Value) -> Result<serde_json::Value> {
     let response = Command::new("curl")
         .args([
@@ -1199,6 +1198,7 @@ fn nano_sparse_replay() -> Result<()> {
     ])
 }
 
+#[cfg(test)]
 fn check_group_replay(cases: &[(&str, &str, &str, &str)]) -> Result<()> {
     let launcher = nano_launcher()?;
     let seq = [100, 101, 4, 9, 64925, 32, 3745, 1328, 1557, 1055, 1125, 2];
@@ -1457,3 +1457,6 @@ fn nano_fields_checked_by_target() -> Result<()> {
     }
     Ok(())
 }
+
+#[path = "pair/cpu.rs"]
+pub(super) mod cpu;

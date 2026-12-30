@@ -193,6 +193,10 @@ fn request(port: u16, tool: bool, fixture: bool, id: usize, pair: bool) -> Resul
 #[path = "nano_probe/pair.rs"]
 mod pair;
 fn main() -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if std::env::args().nth(1).as_deref() == Some("--cpu-pair") {
+        return pair::cpu::run();
+    }
     let port = std::env::var("QROX_PORT")
         .unwrap_or_else(|_| "8080".into())
         .parse()?;

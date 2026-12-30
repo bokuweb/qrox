@@ -24,3 +24,7 @@ required-features = ["runtime"]
 [[example]]
 name = "nano_pack_rss"
 required-features = ["runtime"]
+
+[[example]]
+name = "read_bandwidth"
+required-features = ["runtime"]
