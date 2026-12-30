@@ -40,6 +40,11 @@ jobs:
             echo "::notice::Skipped AMD AVX-512 measurements on this runner"
             exit 0
           fi
+          if [[ "${{ inputs.pack16 }}" == "true" || "${{ inputs.dot16 }}" == "true" ]] &&
+            { ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; }; then
+            echo "::notice::Skipped packed projections without AVX-512 VBMI and VNNI"
+            exit 0
+          fi
           export RUSTFLAGS="-C target-cpu=native"
           if [[ "${{ inputs.lanes16 }}" == "true" ]]; then
             export QROX_NANO_LANES16=1

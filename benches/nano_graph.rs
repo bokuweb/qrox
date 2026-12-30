@@ -32,6 +32,7 @@ extern "C" {
 extern "C" {
     fn qrox_test_repack_type() -> P;
     fn qrox_head16_available() -> bool;
+    fn qrox_nano_pack_available() -> bool;
     fn ggml_cpu_init();
     fn qrox_nano_q8_enabled() -> bool;
     fn ggml_graph_compute_with_ctx(ctx: P, g: P, n: i32) -> i32;
@@ -62,6 +63,10 @@ fn main() {
     std::env::set_var("QROX_NANO_BODY16", "1");
     std::env::set_var("QROX_NANO_RETURN16", "1");
     let pack = std::env::var("QROX_NANO_PACK16").as_deref() == Ok("1");
+    if pack && !unsafe { qrox_nano_pack_available() } {
+        println!("skip: MXFP4 PACK16 requires AVX-512 VBMI and VNNI");
+        return;
+    }
     let expert = unsafe {
         ggml_cpu_init();
         expert_graph(threads, pack)
@@ -350,7 +355,6 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
             }
         }
         let packed = if pack {
-            assert!(qrox_head16_available());
             let meta = ggml_init(Init {
                 size: 1 << 20,
                 buffer: std::ptr::null_mut(),
