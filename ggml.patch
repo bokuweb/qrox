@@ -2914,7 +2914,7 @@ index 0c7fcf6..c6a2a23 100644
      // sequence-set-wise split - each ubatch contains a single sequence-set
      // TODO: extend to support multiple _full_ sequences in the ubatch
 diff --git a/src/llama-grammar.cpp b/src/llama-grammar.cpp
-index feda326..54bfdcc 100644
+index feda326..a51b986 100644
 --- a/src/llama-grammar.cpp
 +++ b/src/llama-grammar.cpp
 @@ -5,6 +5,7 @@
@@ -2925,16 +2925,131 @@ index feda326..54bfdcc 100644
  #include <algorithm>
  #include <cstdint>
  #include <limits>
-@@ -1681,6 +1682,8 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
+@@ -1458,6 +1459,34 @@ llama_grammar_candidates llama_grammar_reject_candidates_for_stack(
+ 
+ ////////////////////
+ 
++static bool qrox_cache_grammar() {
++    static const bool enabled = [] {
++        const char * opt = std::getenv("QROX_GRAMMAR_CACHE");
++        return opt && opt[0] == '1' && !opt[1];
++    }();
++    return enabled;
++}
++
++// Share only immutable rules between simultaneous same-schema requests.
++// Build stack pointers after selecting the rule storage, never relocate them.
++static std::shared_ptr<const llama_grammar_rules> qrox_rule_storage(
++        const llama_vocab * vocab, llama_grammar_rules && rules) {
++    if (!qrox_cache_grammar()) return std::make_shared<const llama_grammar_rules>(std::move(rules));
++    static thread_local std::weak_ptr<const llama_grammar_rules> last;
++    static thread_local const llama_vocab * owner = nullptr;
++    auto same = [](const auto & a, const auto & b) {
++        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
++            [](const auto & x, const auto & y) { return x.type == y.type && x.value == y.value; });
++    };
++    auto prior = last.lock();
++    if (owner == vocab && prior && prior->size() == rules.size() &&
++        std::equal(rules.begin(), rules.end(), prior->begin(), same)) return prior;
++    auto current = std::make_shared<const llama_grammar_rules>(std::move(rules));
++    owner = vocab;
++    last = current;
++    return current;
++}
++
+ struct llama_grammar * llama_grammar_init_impl(
+         const struct llama_vocab * vocab,
+         const llama_grammar_element ** rules,
+@@ -1614,16 +1643,17 @@ struct llama_grammar * llama_grammar_init_impl(
+         return nullptr;
+     }
+ 
++    auto storage = qrox_rule_storage(vocab, std::move(vec_rules));
+     // loop over alternates of start rule to build initial stacks
+     llama_grammar_stacks stacks;
+-    pos = vec_rules[start_rule_index].data();
++    pos = (*storage)[start_rule_index].data();
+     do {
+         llama_grammar_stack stack;
+         if (!llama_grammar_is_end_of_sequence(pos)) {
+             // if alternate is nonempty, add to stack
+             stack.push_back(pos);
+         }
+-        llama_grammar_advance_stack(vec_rules, stack, stacks);
++        llama_grammar_advance_stack(*storage, stack, stacks);
+         while (!llama_grammar_is_end_of_sequence(pos)) {
+             // scan to end of alternate def
+             pos++;
+@@ -1649,14 +1679,11 @@ struct llama_grammar * llama_grammar_init_impl(
+         trigger.regex = std::regex(trigger.pattern);
+     }
+ 
+-    auto opaque_tokens = llama_grammar_opaque_tokens(vec_rules);
++    auto opaque_tokens = llama_grammar_opaque_tokens(*storage);
+ 
+-    // Important: vec_rules has to be moved here, not copied, because stacks contains
+-    // pointers to elements of vec_rules. If vec_rules were copied into llama_grammar
+-    // then the pointers would be invalidated when the local vec_rules goes out of scope.
+     return new llama_grammar {
+         vocab,
+-        std::make_shared<const llama_grammar_rules>(std::move(vec_rules)),
++        std::move(storage),
+         std::move(stacks),
+         /* .partial_utf8 = */             {},
+         /* .lazy = */                     lazy,
+@@ -1681,6 +1708,11 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
      return new llama_grammar(grammar);
  }
  
 +extern "C" void qrox_grammar_range(uint8_t *, uint32_t, uint32_t);
 +
++extern "C" bool qrox_grammar_mask(llama_token_data *, size_t, const uint8_t *, size_t);
++static_assert(sizeof(llama_token_data) == 12 && offsetof(llama_token_data, logit) == 4);
++
  void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
      GGML_ASSERT(grammar.vocab != nullptr);
  
-@@ -1696,6 +1699,49 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+@@ -1688,6 +1720,39 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+         return;
+     }
+ 
++    // Entries are private to a sampling thread. Hold a weak identity for
++    // the immutable rule graph so stale stack addresses cannot hit on reuse.
++    struct entry {
++        std::weak_ptr<const llama_grammar_rules> rules;
++        const llama_vocab * vocab;
++        llama_grammar_stacks stacks;
++        decltype(grammar.opaque_tokens) opaque;
++        std::vector<uint8_t> reject;
++    };
++    static thread_local std::vector<entry> masks;
++    static thread_local size_t cursor = 0;
++    std::vector<uint8_t> reject_mask;
++    bool record = false;
++    if (qrox_cache_grammar() && cur_p->size >= 4096 && grammar.partial_utf8.n_remain == 0 &&
++        grammar.stacks.size() <= 128 && grammar.opaque_tokens.size() <= 1024 &&
++        std::all_of(grammar.stacks.begin(), grammar.stacks.end(), [](const auto & s) { return s.size() <= 64; })) {
++        const size_t count = grammar.vocab->n_tokens();
++        for (const auto & m : masks) {
++            if (m.vocab == grammar.vocab && m.rules.lock() == grammar.rules &&
++                m.reject.size() == count && m.stacks == grammar.stacks && m.opaque == grammar.opaque_tokens &&
++                qrox_grammar_mask(cur_p->data, cur_p->size, m.reject.data(), count)) {
++                return;
++            }
++        }
++        // Only a complete canonical candidate list can populate the cache.
++        record = cur_p->size == count && count <= 524288;
++        if (record) reject_mask.resize(count);
++    }
++    auto reject_at = [&](size_t i) {
++        cur_p->data[i].logit = -INFINITY;
++        if (record) reject_mask[i] = 1;
++    };
++
+     bool allow_eog = false;
+     for (const auto & stack : grammar.stacks) {
+         if (stack.empty()) {
+@@ -1696,6 +1761,49 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
          }
      }
  
@@ -2984,16 +3099,40 @@ index feda326..54bfdcc 100644
      std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> candidates_decoded;
      candidates_decoded.reserve(cur_p->size);
  
-@@ -1710,7 +1756,8 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+@@ -1704,14 +1812,16 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+ 
+     for (size_t i = 0; i < cur_p->size; ++i) {
+         const llama_token id      = cur_p->data[i].id;
++        if (record && size_t(id) != i) record = false;
+         const std::string & piece = grammar.vocab->token_to_piece(id);
+ 
+         if (grammar.vocab->is_eog(id)) {
              if (!allow_eog) {
-                 cur_p->data[i].logit = -INFINITY;
+-                cur_p->data[i].logit = -INFINITY;
++                reject_at(i);
              }
 -        } else if (piece.empty() || piece[0] == 0) {
+-            cur_p->data[i].logit = -INFINITY;
 +        } else if (piece.empty() || piece[0] == 0 ||
 +                   (filter && (!ascii_only || uint8_t(piece[0]) < 128) && !starts[uint8_t(piece[0])])) {
-             cur_p->data[i].logit = -INFINITY;
++            reject_at(i);
          } else {
              candidates_decoded.push_back(llama_grammar_decode_utf8(piece, grammar.partial_utf8));
+             candidates_grammar.push_back({ i, candidates_decoded.back().first.data(), candidates_decoded.back().second, id,
+@@ -1721,7 +1831,12 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+ 
+     const auto rejects = llama_grammar_reject_candidates(*grammar.rules, grammar.stacks, candidates_grammar);
+     for (const auto & reject : rejects) {
+-        cur_p->data[reject.index].logit = -INFINITY;
++        reject_at(reject.index);
++    }
++    if (record) {
++        entry item{grammar.rules, grammar.vocab, grammar.stacks, grammar.opaque_tokens, std::move(reject_mask)};
++        if (masks.size() < 32) masks.push_back(std::move(item));
++        else masks[cursor++ % masks.size()] = std::move(item);
+     }
+ }
+ 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index 21967fd..0a65ea9 100644
 --- a/src/llama-graph.cpp

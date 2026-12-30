@@ -20,6 +20,22 @@ int main(int argc, char ** argv) {
     using clock = std::chrono::steady_clock;
     clock::duration elapsed{};
     bool split = false;
+    std::vector<llama_token_data> other(n);
+    // Populate with pre-masked logits. Same-sized grammars differing only
+    // by one literal must still produce different masks while both are live.
+    auto * first = llama_sampler_init_grammar(vocab, R"(root ::= "a")", "root");
+    auto * same = llama_sampler_init_grammar(vocab, R"(root ::= "a")", "root");
+    auto * different = llama_sampler_init_grammar(vocab, R"(root ::= "b")", "root");
+    if (!first || !same || !different) return 7;
+    for (int i = 0; i < n; ++i) data[i] = {i, -INFINITY, 0};
+    llama_token_data_array candidates{data.data(), data.size(), -1, false};
+    llama_sampler_apply(first, &candidates);
+    for (auto * s : {same, different}) {
+        for (int i = 0; i < n; ++i) data[i] = {i, 1, 0};
+        llama_sampler_apply(s, &candidates);
+        for (auto item : data) std::putchar(std::isfinite(item.logit));
+    }
+    for (auto * s : {first, same, different}) llama_sampler_free(s);
     for (auto rule : {
             R"(root ::= "東")",
             R"(root ::= [1-9] [0-9]*)",
@@ -36,13 +52,25 @@ int main(int argc, char ** argv) {
             R"(root ::= [A-Z] | [0-9]+ | "日本")",
     }) {
         auto * sampler = llama_sampler_init_grammar(vocab, rule, "root");
-        if (!sampler) return 4;
+        auto * peer = llama_sampler_init_grammar(vocab, rule, "root");
+        if (!sampler || !peer) return 4;
         for (int step = 0; step < 5; ++step) {
             for (int i = 0; i < n; ++i) data[i] = {i, 0, 0};
             llama_token_data_array arr{data.data(), data.size(), -1, false};
             const auto begin = clock::now();
             llama_sampler_apply(sampler, &arr);
             elapsed += clock::now() - begin;
+            // A second request can have a different candidate order and
+            // scores even when its grammar is at the exact same state.
+            for (int i = 0; i < n; ++i) {
+                other[i] = {n-1-i, i % 7 ? float(i) : -INFINITY, 0.25f};
+            }
+            llama_token_data_array reversed{other.data(), other.size(), -1, false};
+            llama_sampler_apply(peer, &reversed);
+            for (int i = 0; i < n; ++i) {
+                const float expected = i % 7 && std::isfinite(data[n-1-i].logit) ? float(i) : -INFINITY;
+                if (other[i].logit != expected || other[i].p != 0.25f || other[i].id != n-1-i) return 6;
+            }
             int next = -1;
             for (auto item : data) {
                 bool allowed = std::isfinite(item.logit);
@@ -63,7 +91,9 @@ int main(int argc, char ** argv) {
             }
             if (next < 0) break;
             llama_sampler_accept(sampler, next);
+            llama_sampler_accept(peer, next);
         }
+        llama_sampler_free(peer);
         llama_sampler_free(sampler);
     }
     std::fprintf(stderr, "apply_ms=%.3f split_utf8=%d\n",

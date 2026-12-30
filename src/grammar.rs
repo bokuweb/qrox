@@ -41,3 +41,52 @@ fn utf8_lead_ranges() {
         }
     }
 }
+
+#[repr(C)]
+pub struct Candidate {
+    id: i32,
+    logit: f32,
+    p: f32,
+}
+
+/// # Safety
+/// The caller supplies len writable llama_token_data records with initialized
+/// IDs, and a disjoint rejection table of vocab bytes. Other fields can be
+/// uninitialized. Never read a previous score or overwrite an accepted one.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_grammar_mask(
+    data: *mut Candidate,
+    len: usize,
+    reject: *const u8,
+    vocab: usize,
+) -> bool {
+    for i in 0..len {
+        let item = unsafe { data.add(i) };
+        let id = unsafe { (*item).id } as usize;
+        if id >= vocab {
+            // Previous writes are idempotent if the caller falls back.
+            return false;
+        }
+        if unsafe { *reject.add(id) } != 0 {
+            unsafe { (*item).logit = f32::NEG_INFINITY };
+        }
+    }
+    true
+}
+
+#[test]
+fn grammar_mask_respects_permutations_and_existing_scores() {
+    let mut v = [2, 0, 2, 1].map(|id| Candidate {
+        id,
+        logit: 2.5,
+        p: 0.25,
+    });
+    v[1].logit = f32::NEG_INFINITY;
+    let reject = [0, 0, 1];
+    assert!(unsafe { qrox_grammar_mask(v.as_mut_ptr(), v.len(), reject.as_ptr(), 3) });
+    assert!(v.iter().all(|x| x.p == 0.25));
+    assert_eq!(
+        v.map(|x| x.logit),
+        [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, 2.5]
+    );
+}

@@ -6,6 +6,26 @@ use std::{
     process::Command,
 };
 
+fn configure_grammar_cache(cmd: &mut Command, slots: usize, explicit: bool) {
+    if slots == 8 && !explicit {
+        cmd.env("QROX_GRAMMAR_CACHE", "1");
+    }
+}
+
+#[test]
+fn grammar_cache_only_defaults_for_eight_slots() {
+    for slots in [1, 2, 4, 8] {
+        for explicit in [false, true] {
+            let mut cmd = Command::new("llama-server");
+            configure_grammar_cache(&mut cmd, slots, explicit);
+            let set = cmd
+                .get_envs()
+                .any(|(k, v)| k == "QROX_GRAMMAR_CACHE" && v == Some(std::ffi::OsStr::new("1")));
+            assert_eq!(set, slots == 8 && !explicit);
+        }
+    }
+}
+
 fn configure_parallel(
     cmd: &mut Command,
     args: &[String],
@@ -345,6 +365,11 @@ pub fn serve(file: &str, slots: Option<String>, extra: Option<Vec<String>>) -> i
             std::env::var_os("QROX_NANO_DOT16").as_deref(),
             std::env::var_os("QROX_NANO_PROFILE").as_deref(),
         )?;
+        configure_grammar_cache(
+            &mut cmd,
+            n,
+            std::env::var_os("QROX_GRAMMAR_CACHE").is_some(),
+        );
         configure_gdp(&mut cmd, qrox::q8::nano_amd_family(), |key| {
             std::env::var_os(key).is_some()
         });
