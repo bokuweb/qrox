@@ -2057,14 +2057,20 @@ pub unsafe extern "C" fn qrox_nano_wide(
         ))]
         {
             let mode = VARIANT.load(core::sync::atomic::Ordering::Relaxed);
-            if mode >= 2 && nano8::experiment(mode, weights, inputs, out) {
-                return;
-            }
-            if blocks == 96 {
-                // The input slice holds one full 3072-element activation.
-                return nano8::one(weights, &*x.cast::<[Block; 96]>(), out);
-            }
-            if n == 96 && nano8::one_extra(nano8::cpu(), weights, inputs, out) {
+            if n * 4 == stride && n % 8 == 0 {
+                for (w, y) in weights
+                    .chunks_exact(n / 8 * blocks)
+                    .zip(out.chunks_exact_mut(n / 8))
+                {
+                    if mode >= 2 && nano8::experiment(mode, w, inputs, y) {
+                        continue;
+                    }
+                    if blocks == 96 {
+                        nano8::one(w, &*x.cast::<[Block; 96]>(), y);
+                    } else if !nano8::one_extra(nano8::cpu(), w, inputs, y) {
+                        matvec(w, inputs, y);
+                    }
+                }
                 return;
             }
         }
