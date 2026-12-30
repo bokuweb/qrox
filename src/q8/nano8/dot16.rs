@@ -65,6 +65,21 @@ unsafe fn tile<const C: usize, T: Input, const INTERLEAVE: bool>(
     stride: usize,
     blocks: usize,
 ) {
+    let mut sums = [_mm512_setzero_ps(); C];
+    accumulate::<C, T, INTERLEAVE>(w, x, bias, &mut sums, blocks);
+    for c in 0..C {
+        _mm512_storeu_ps(y.add(c * stride), sums[c]);
+    }
+}
+
+#[inline(always)]
+unsafe fn accumulate<const C: usize, T: Input, const INTERLEAVE: bool>(
+    w: *const Tile,
+    x: *const T,
+    bias: *const i32,
+    sums: &mut [__m512; C],
+    blocks: usize,
+) {
     let idx = |c: usize, k: usize| {
         if INTERLEAVE {
             k * C + c
@@ -72,7 +87,6 @@ unsafe fn tile<const C: usize, T: Input, const INTERLEAVE: bool>(
             c * blocks + k
         }
     };
-    let mut sums = [_mm512_setzero_ps(); C];
     for k in 0..blocks {
         let t = &*w.add(k);
         let mut dot = [_mm512_setzero_si512(); C];
@@ -93,8 +107,37 @@ unsafe fn tile<const C: usize, T: Input, const INTERLEAVE: bool>(
             sums[c] = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(dot[c]), sums[c]);
         }
     }
-    for c in 0..C {
-        _mm512_storeu_ps(y.add(c * stride), sums[c]);
+}
+
+// Keep the two sets of accumulators separate so the original FMA order
+// is unchanged. Revisit each stripe before streaming the next one.
+#[cfg(test)]
+unsafe fn striped<const TAIL: usize>(
+    w: *const Tile,
+    x: *const DotInput,
+    y: *mut f32,
+    stride: usize,
+    blocks: usize,
+    step: usize,
+) {
+    let mut a = [_mm512_setzero_ps(); 8];
+    let mut b = [_mm512_setzero_ps(); TAIL];
+    for k in (0..blocks).step_by(step) {
+        let len = (blocks - k).min(step);
+        accumulate::<8, DotInput, true>(w.add(k), x.add(k * 8), core::ptr::null(), &mut a, len);
+        accumulate::<TAIL, DotInput, true>(
+            w.add(k),
+            x.add(8 * blocks + k * TAIL),
+            core::ptr::null(),
+            &mut b,
+            len,
+        );
+    }
+    for c in 0..8 {
+        _mm512_storeu_ps(y.add(c * stride), a[c]);
+    }
+    for c in 0..TAIL {
+        _mm512_storeu_ps(y.add((8 + c) * stride), b[c]);
     }
 }
 
@@ -364,12 +407,12 @@ fn profile_wide_panel() {
                 );
             }
         }
-        let mut outputs = [vec![0.; C * rows], vec![0.; C * rows], vec![0.; C * rows]];
-        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+        let mut outputs = core::array::from_fn::<_, 5, _>(|_| vec![0.; C * rows]);
+        let mut times = core::array::from_fn::<_, 5, _>(|_| Vec::new());
         let reps = (32768 / (rows * blocks)).max(1);
         for i in 0..24 {
-            for j in 0..3 {
-                let variant = (i + j) % 3;
+            for j in 0..5 {
+                let variant = (i + j) % 5;
                 let y = outputs[variant].as_mut_ptr();
                 let start = Instant::now();
                 for _ in 0..reps {
@@ -386,6 +429,17 @@ fn profile_wide_panel() {
                                 blocks,
                                 C,
                             );
+                        } else if variant >= 3 {
+                            for p in 0..rows / 16 {
+                                striped::<TAIL>(
+                                    w.cast::<Tile>().add(p * blocks),
+                                    split.as_ptr(),
+                                    y.add(16 * p),
+                                    rows,
+                                    blocks,
+                                    if variant == 3 { 16 } else { 32 },
+                                );
+                            }
                         } else if variant == 2 {
                             for p in 0..rows / 16 {
                                 let weight = w.cast::<Tile>().add(p * blocks);
@@ -432,11 +486,11 @@ fn profile_wide_panel() {
                     .all(|(a, b)| a.to_bits() == b.to_bits()));
             }
         }
-        let [old, new, split] = times.map(|mut t| {
+        let [old, new, split, k16, k32] = times.map(|mut t| {
             t.sort_unstable_by(f64::total_cmp);
             t[t.len() / 2]
         });
-        println!("wide rows={rows} blocks={blocks} cols={C} prepared_us={old:.3} panel_us={new:.3} split_us={split:.3} speedup={:.3} split={:.3}",old/new,old/split);
+        println!("wide rows={rows} blocks={blocks} cols={C} prepared_us={old:.3} panel_us={new:.3} split_us={split:.3} speedup={:.3} split={:.3} k16_gain={:.3} k32_gain={:.3}",old/new,old/split,split/k16,split/k32);
     }
     for (rows, k) in [(96, 24), (96, 96), (96, 384), (8192, 96)] {
         compare::<9, 1>(rows, k);
@@ -445,5 +499,6 @@ fn profile_wide_panel() {
         compare::<12, 4>(rows, k);
         compare::<13, 5>(rows, k);
         compare::<14, 6>(rows, k);
+        compare::<16, 8>(rows, k);
     }
 }
