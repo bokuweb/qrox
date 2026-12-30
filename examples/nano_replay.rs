@@ -227,3 +227,30 @@ fn multiple_records_verify_together_and_replay_a_late_mismatch() {
     assert!(broken.proposed > broken.accepted);
     assert!(broken.replayed > 1);
 }
+
+#[test]
+#[ignore = "synthetic sequence search timing"]
+fn profile_sequence_search() {
+    let ids = core::array::from_fn(|i| i as i32);
+    for len in [1024, 4096, 16384] {
+        let mut x = 7u32;
+        let h: Vec<_> = (0..len)
+            .map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (x >> 24) as i32 + 2000
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let mut out = [0; 15];
+        for j in 0..1000 {
+            std::hint::black_box(qrox::nano_copy::sequence(
+                &h,
+                2000 + j % 256,
+                len - 20,
+                &ids,
+                std::hint::black_box(&mut out),
+            ));
+        }
+        eprintln!("history={len} ns_per_call={}", start.elapsed().as_micros());
+    }
+}

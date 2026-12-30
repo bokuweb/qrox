@@ -2,6 +2,23 @@
 mod tool;
 const MAX_MATCH: usize = 32;
 
+// Let slice::contains skip whole blocks without branching on each token.
+// Visit hits newest first to preserve suffix tie breaking and anchor order.
+fn occurrences(h: &[i32], token: i32) -> impl Iterator<Item = usize> + '_ {
+    const BLOCK: usize = 32;
+    h.chunks(BLOCK)
+        .enumerate()
+        .rev()
+        .filter(move |(_, chunk)| chunk.contains(&token))
+        .flat_map(move |(base, chunk)| {
+            chunk
+                .iter()
+                .enumerate()
+                .rev()
+                .filter_map(move |(i, &v)| (v == token).then_some(base * BLOCK + i))
+        })
+}
+
 /// Return the index following the longest prior suffix match, or history.len().
 /// On ties prefer the most recent continuation. The newest sampled token is
 /// not yet in history. Never propose a continuation from outside history.
@@ -11,13 +28,11 @@ pub fn continuation(history: &[i32], last: i32, minimum: usize) -> usize {
         return start;
     }
     let mut best = minimum - 1;
-    for (end, &token) in history.iter().enumerate().rev().skip(1) {
+    for end in occurrences(&history[..history.len() - 1], last) {
         if end < best {
             break;
         }
-        if token != last {
-            continue;
-        }
+
         let matched = 1 + history
             .iter()
             .take(end)
@@ -203,8 +218,8 @@ pub fn anchored(h: &[i32], last: i32, depth: usize) -> &[i32] {
         let mut first = None;
         let mut common: &[i32] = &[];
         let mut matches = 0;
-        for (i, pair) in h.windows(2).enumerate().rev().skip(1) {
-            if pair != key {
+        for i in occurrences(&h[..h.len() - 2], key[0]) {
+            if h[i + 1] != key[1] {
                 continue;
             }
             let Some(tail) = h.get(i + 2..) else { continue };
@@ -878,4 +893,14 @@ fn wide_sequence_resumes_at_split_separator_with_two_counters() {
     }
     h[27] = 72;
     assert!(sequence(&h, 99, h.len(), &ids, &mut out) < 8);
+}
+
+#[test]
+fn occurrence_order_across_blocks() {
+    let h: [i32; 137] = core::array::from_fn(|i| if i % 32 < 2 || i % 32 == 31 { 1 } else { 2 });
+    for n in 0..=h.len() {
+        for t in 0..=2 {
+            assert!(occurrences(&h[..n], t).eq((0..n).rev().filter(|&i| h[i] == t)));
+        }
+    }
 }
