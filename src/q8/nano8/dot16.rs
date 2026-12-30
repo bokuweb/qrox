@@ -66,7 +66,7 @@ unsafe fn tile<const C: usize, T: Input, const INTERLEAVE: bool>(
     blocks: usize,
 ) {
     let mut sums = [_mm512_setzero_ps(); C];
-    accumulate::<C, T, INTERLEAVE, false, 0>(w, x, bias, &mut sums, blocks);
+    accumulate::<C, T, INTERLEAVE, false, 0, false>(w, x, bias, &mut sums, blocks);
     for c in 0..C {
         _mm512_storeu_ps(y.add(c * stride), sums[c]);
     }
@@ -79,6 +79,7 @@ unsafe fn accumulate<
     const INTERLEAVE: bool,
     const ALIGNED: bool,
     const AHEAD: usize,
+    const SPLIT: bool,
 >(
     w: *const Tile,
     x: *const T,
@@ -87,7 +88,13 @@ unsafe fn accumulate<
     blocks: usize,
 ) {
     let idx = |c: usize, k: usize| {
-        if INTERLEAVE {
+        if SPLIT {
+            if c < 8 {
+                8 * k + c
+            } else {
+                8 * blocks + (C - 8) * k + c - 8
+            }
+        } else if INTERLEAVE {
             k * C + c
         } else {
             c * blocks + k
@@ -138,14 +145,14 @@ unsafe fn striped<const TAIL: usize>(
     let mut b = [_mm512_setzero_ps(); TAIL];
     for k in (0..blocks).step_by(step) {
         let len = (blocks - k).min(step);
-        accumulate::<8, DotInput, true, false, 0>(
+        accumulate::<8, DotInput, true, false, 0, false>(
             w.add(k),
             x.add(k * 8),
             core::ptr::null(),
             &mut a,
             len,
         );
-        accumulate::<TAIL, DotInput, true, false, 0>(
+        accumulate::<TAIL, DotInput, true, false, 0, false>(
             w.add(k),
             x.add(8 * blocks + k * TAIL),
             core::ptr::null(),
@@ -449,25 +456,29 @@ fn profile_wide_panel() {
                                 blocks,
                                 C,
                             );
-                        } else if variant >= 3 && C < 16 {
+                        } else if variant == 3 && C < 16 {
                             for p in 0..rows / 16 {
-                                if variant == 3 {
-                                    fused::<C, 2>(
-                                        w.cast::<Tile>().add(p * blocks),
-                                        split.as_ptr(),
-                                        y.add(16 * p),
-                                        rows,
-                                        blocks,
-                                    );
-                                } else {
-                                    fused::<C, 6>(
-                                        w.cast::<Tile>().add(p * blocks),
-                                        split.as_ptr(),
-                                        y.add(16 * p),
-                                        rows,
-                                        blocks,
-                                    );
+                                let mut sums = [_mm512_setzero_ps(); C];
+                                accumulate::<C, DotInput, true, false, 6, true>(
+                                    w.cast::<Tile>().add(p * blocks),
+                                    split.as_ptr(),
+                                    core::ptr::null(),
+                                    &mut sums,
+                                    blocks,
+                                );
+                                for c in 0..C {
+                                    _mm512_storeu_ps(y.add(16 * p + c * rows), sums[c]);
                                 }
+                            }
+                        } else if variant == 4 && C < 16 {
+                            for p in 0..rows / 16 {
+                                fused::<C, 6>(
+                                    w.cast::<Tile>().add(p * blocks),
+                                    split.as_ptr(),
+                                    y.add(16 * p),
+                                    rows,
+                                    blocks,
+                                );
                             }
                         } else if variant >= 2 {
                             for p in 0..rows / 16 {
@@ -519,7 +530,7 @@ fn profile_wide_panel() {
             t.sort_unstable_by(f64::total_cmp);
             t[t.len() / 2]
         });
-        println!("wide rows={rows} blocks={blocks} cols={C} old={split:.2} pf2={k16:.2} pf6={k32:.2} gain={:.3} full={new:.2} prepared={old:.2}",split/k16);
+        println!("wide rows={rows} blocks={blocks} cols={C} old={split:.2} rust={k16:.2} asm={k32:.2} gain={:.3} full={new:.2} prepared={old:.2}",split/k16);
     }
     for (rows, k) in [(8192, 96), (32768, 96)] {
         compare::<9, 1>(rows, k);
@@ -549,7 +560,7 @@ fn profile_alignment() {
         let rows = w.len() / blocks * 16;
         for (p, panel) in w.chunks_exact(blocks).enumerate() {
             let mut sums = [_mm512_setzero_ps(); C];
-            accumulate::<C, DotInput, true, ALIGNED, AHEAD>(
+            accumulate::<C, DotInput, true, ALIGNED, AHEAD, false>(
                 panel.as_ptr(),
                 x.as_ptr(),
                 core::ptr::null(),
