@@ -135,7 +135,7 @@ index d1cb451..15a5d91 100644
      draft_tokens.reserve(copy_max);
      for (size_t j = 0; j < copy_max; ++j) {
 diff --git a/common/ngram-map.h b/common/ngram-map.h
-index 97608ef..c802775 100644
+index 97608ef..d31ef9f 100644
 --- a/common/ngram-map.h
 +++ b/common/ngram-map.h
 @@ -26,6 +26,46 @@ struct common_ngram_simple_config {
@@ -151,7 +151,7 @@ index 97608ef..c802775 100644
 +    uint32_t skipped[4] = {};
 +    uint32_t bucket = 0;
 +};
-+extern "C" size_t qrox_cost_online(qrox_cost_state *, size_t, uint32_t);
++extern "C" size_t qrox_cost_online(qrox_cost_state *, size_t, uint32_t, bool);
 +extern "C" size_t qrox_cost_choose(qrox_cost_state *, size_t, uint32_t);
 +extern "C" void qrox_cost_observe(qrox_cost_state *, size_t, size_t);
 +
@@ -160,10 +160,10 @@ index 97608ef..c802775 100644
 +    unsigned limit = 4;
 +    unsigned offered = 0;
 +
-+    void trim(llama_tokens & tokens, int max_tokens, int pct = -1, bool online = false) {
++    void trim(llama_tokens & tokens, int max_tokens, int pct = -1, bool online = false, bool trusted = true) {
 +        unsigned n = tokens.size();
 +        if (max_tokens > 0 && n > unsigned(max_tokens)) n = max_tokens;
-+        offered = online ? unsigned(qrox_cost_online(&cost, n, pct)) :
++        offered = online ? unsigned(qrox_cost_online(&cost, n, pct, trusted)) :
 +                  pct >= 0 ? unsigned(qrox_cost_choose(&cost, n, pct)) : (n < limit ? n : limit);
 +        tokens.resize(offered);
 +    }
@@ -186,7 +186,7 @@ index 97608ef..c802775 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..8951e71 100644
+index c91ab11..b3d5d44 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -584,7 +584,7 @@ index c91ab11..8951e71 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +2805,81 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2805,82 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  
@@ -623,7 +623,8 @@ index c91ab11..8951e71 100644
 +            } else {
 +                *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
 +            }
-+            if (!windows.empty()) windows[seq_id].trim(*dp.result, dp.n_max, online_cost ? int(dp.qrox_pct) : cost_pct, online_cost);
++            if (!windows.empty()) windows[seq_id].trim(*dp.result, dp.n_max, online_cost ? int(dp.qrox_pct) : cost_pct, online_cost,
++                    consensus || anchored || hybrid || config.size_ngram >= 5);
 +        }
 +
 +        // Hybrid recurrent batches split unequal verification lengths into separate graphs.
@@ -669,7 +670,7 @@ index c91ab11..8951e71 100644
      }
  };
  
-@@ -2943,6 +3260,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+@@ -2943,6 +3261,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
  

@@ -15,14 +15,14 @@ impl CostWindow {
     /// Extra cost per candidate as a percentage of a single decode step.
     /// Probe at least one token so a low estimate can recover after a miss.
     pub fn choose(&mut self, available: usize, extra: u32) -> usize {
-        self.select(available, extra, false)
+        self.select(available, extra, false, true)
     }
 
     pub fn online(&mut self, available: usize, extra: u32) -> usize {
-        self.select(available, extra, true)
+        self.select(available, extra, true, true)
     }
 
-    fn select(&mut self, available: usize, extra: u32, online: bool) -> usize {
+    fn select(&mut self, available: usize, extra: u32, online: bool, trusted: bool) -> usize {
         let n = available.min(31);
         let b = match n {
             0 => return 0,
@@ -34,7 +34,9 @@ impl CostWindow {
         self.bucket = b as u32;
         // Preserve the configured window on exact copies. A cold prior
         // would split even a single perfectly predictable record.
-        if self.misses[b] == 0 && (!online || extra < 100) {
+        // Short n-grams alone are weak evidence. Price the first attempt
+        // with the prior and unlock full depth on a successful probe.
+        if self.misses[b] == 0 && (!online || (extra < 100 && (trusted || self.hits[b] > 0))) {
             return n;
         }
         // Start with three successes and one failure. The prior is independent
@@ -192,8 +194,13 @@ pub extern "C" fn qrox_cost_record(state: &mut BatchCost, slots: u32, tokens: u3
 }
 
 #[no_mangle]
-pub extern "C" fn qrox_cost_online(window: &mut CostWindow, n: usize, pct: u32) -> usize {
-    window.online(n, pct)
+pub extern "C" fn qrox_cost_online(
+    window: &mut CostWindow,
+    n: usize,
+    pct: u32,
+    trusted: bool,
+) -> usize {
+    window.select(n, pct, true, trusted)
 }
 
 #[test]
@@ -235,4 +242,15 @@ fn noisy_zero_cost_can_recover() {
         state.record(1, 2, 175_000);
     }
     assert!(state.record(1, 2, 175_000) > 50);
+}
+
+#[test]
+fn weak_matches_probe_before_using_the_full_window() {
+    let mut w = CostWindow::default();
+    let k = qrox_cost_online(&mut w, 15, 25, false);
+    assert!((1..15).contains(&k));
+    assert_eq!(qrox_cost_online(&mut w, 15, 25, true), 15);
+    w.observe(k, k);
+    assert_eq!(qrox_cost_online(&mut w, 15, 25, false), 15);
+    assert!(qrox_cost_online(&mut w, 31, 25, false) < 31);
 }
