@@ -107,12 +107,12 @@ fn main() {
                     ggml_build_forward_expand(g, out);
                     outputs.push(ggml_get_data(out).cast::<f32>());
                 }
-                let mut times = [[0.; 9]; 7];
+                let mut times = [[0.; 9]; 9];
                 let mut reference = Vec::new();
                 let mut diff = 0f32;
                 for r in 0..11 {
-                    for j in 0..7 {
-                        let m = (r + j) % 7;
+                    for j in 0..9 {
+                        let m = (r + j) % 9;
                         qrox_test_set_variant(m);
                         for key in ["QROX_NANO_HEAD", "QROX_NANO_DENSE"] {
                             std::env::set_var(key, if m == 0 { "0" } else { "1" });
@@ -145,7 +145,7 @@ fn main() {
                         }
                     }
                 }
-                let [base, rust, r1, r2, r8, z8, z4] = times.map(|mut t| {
+                let [base, rust, r1, r2, r8, z8, z4, p8, p4] = times.map(|mut t| {
                     t.sort_unstable_by(f64::total_cmp);
                     t[4]
                 });
@@ -159,7 +159,7 @@ fn main() {
                 for (sum, t) in totals.iter_mut().zip([base, selected, rust]) {
                     *sum += count as f64 * t;
                 }
-                println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} r1={r1:.4} r2={r2:.4} r8={r8:.4} z8={z8:.4} z4={z4:.4} gain={:.3} abs={diff:.6}",base/rust);
+                println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} r1={r1:.4} r2={r2:.4} r8={r8:.4} z8={z8:.4} z4={z4:.4} p8={p8:.4} p4={p4:.4} gain={:.3} abs={diff:.6}",base/rust);
             }
             ggml_free(scratch);
             ggml_free(c);

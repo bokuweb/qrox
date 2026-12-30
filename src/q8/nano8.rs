@@ -872,6 +872,14 @@ fn single_zmm<const P: usize, const K: usize>(
     x: &[impl Activation; K],
     y: &mut [f32],
 ) {
+    single_zmm_mode::<P, K, false>(w, x, y)
+}
+
+fn single_zmm_mode<const P: usize, const K: usize, const PAIR: bool>(
+    w: &[Block],
+    x: &[impl Activation; K],
+    y: &mut [f32],
+) {
     // one_for selects full tiles. The zipped chunks below also bound
     // both slices independently in the standalone release object.
     debug_assert_eq!(w.len(), y.len() * K);
@@ -893,11 +901,18 @@ fn single_zmm<const P: usize, const K: usize>(
                         _mm256_loadu_si256(hi.values.as_ptr().cast()),
                     );
                     let weights = _mm512_xor_si512(pair, _mm512_set1_epi32(0x80808080u32 as i32));
-                    let scales = _mm512_mask_blend_ps(
-                        0xff00,
-                        _mm512_set1_ps(lo.factor()),
-                        _mm512_set1_ps(hi.factor()),
-                    );
+                    let scales = if PAIR {
+                        let low = _mm256_set1_epi16(i16::from_le_bytes(lo.scale));
+                        let both =
+                            _mm256_mask_set1_epi16(low, 0xff00, i16::from_le_bytes(hi.scale));
+                        _mm512_cvtph_ps(both)
+                    } else {
+                        _mm512_mask_blend_ps(
+                            0xff00,
+                            _mm512_set1_ps(lo.factor()),
+                            _mm512_set1_ps(hi.factor()),
+                        )
+                    };
                     let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, weights, input));
                     *sum = _mm512_fmadd_ps(dot, _mm512_mul_ps(dx, scales), *sum);
                 }
@@ -1219,6 +1234,8 @@ pub(super) fn experiment(mode: usize, w: &[Block], x: &[Block], y: &mut [f32]) -
             3 => return matvec_rows::<2>(w, a, y),
             4 => return matvec_rows::<8>(w, a, y),
             5 if y.len() % 8 == 0 => single_zmm::<4, K>(w, a, y),
+            7 if y.len() % 8 == 0 => single_zmm_mode::<4, K, true>(w, a, y),
+            8 if y.len() % 4 == 0 => single_zmm_mode::<2, K, true>(w, a, y),
             6 if y.len() % 4 == 0 => single_zmm::<2, K>(w, a, y),
             _ => return false,
         }
