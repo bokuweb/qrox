@@ -439,7 +439,9 @@ pub(in crate::q8) unsafe fn interleaved(
     cols: usize,
 ) {
     if blocks == 96
-        && ((cols == 8 && rows >= 1024) || (9..=15).contains(&cols))
+        && ((matches!(cols, 5..=7) && rows >= 96)
+            || (cols == 8 && rows >= 1024)
+            || (9..=15).contains(&cols))
         && crate::q8::qrox_dot16_default_input8()
     {
         macro_rules! run {
@@ -457,6 +459,9 @@ pub(in crate::q8) unsafe fn interleaved(
             }};
         }
         match cols {
+            5 => run!(5),
+            6 => run!(6),
+            7 => run!(7),
             8 => run!(8),
             9 => run!(9),
             10 => run!(10),
@@ -794,6 +799,23 @@ fn streaming_output_with_padded_stride() {
             .iter()
             .zip(&actual)
             .all(|(a, b)| a.to_bits() == b.to_bits()));
+        for cols in 2..8 {
+            actual.fill(-1.);
+            for c in 0..cols {
+                assert!(crate::q8::qrox_dot16_prepare_short(
+                    x.as_ptr().add(c * K),
+                    z.as_mut_ptr().add(c),
+                    K,
+                    cols,
+                ));
+            }
+            interleaved(packed, z.as_ptr(), actual.as_mut_ptr(), ROWS, STRIDE, K, cols);
+            assert!(expected[..cols * STRIDE]
+                .iter()
+                .zip(&actual)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert!(actual[cols * STRIDE..].iter().all(|&a| a == -1.));
+        }
         actual.fill(-1.);
         prepare_dot::<1>(x.as_ptr(), z.as_mut_ptr(), K);
         ready_output(packed, z.as_ptr(), actual.as_mut_ptr(), ROWS, STRIDE, K, 1);

@@ -67,6 +67,8 @@ class qrox_head16 final : public tensor_traits_base {
         const char *v = std::getenv("QROX_NANO_SHORT8");
         return v && !std::strcmp(v, "1");
     }();
+    const bool auto_short = interleave && !std::getenv("QROX_NANO_SHORT8")
+                            && qrox_dot16_default_input8();
     const bool wide = ready && [] {
         const char *v = std::getenv("QROX_NANO_PANELS8");
         return v && !std::strcmp(v, "1");
@@ -128,7 +130,9 @@ public:
         const int full = n / 8 * 8;
         const bool tail = output_panels && n != full;
         const bool panels = output_panels || (!linear && wide && (n == 16 || n == 24 || n == 32));
-        const bool partial = short_input && n >= 5 && n < 8;
+        // All workers must agree on the activation layout before quantization.
+        const bool partial = n >= 5 && n < 8 && (short_input ||
+            (!linear && auto_short && blocks == 96 && rows >= 96 * p->nth));
         const bool packed_input = partial || panels || (interleave && n == 8);
         // All supported widths contain an even number of 34-byte blocks.
         auto *bias = dot ? reinterpret_cast<int32_t *>(q + size_t(n) * blocks) : nullptr;
