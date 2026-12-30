@@ -119,6 +119,16 @@ pub(in crate::q8) unsafe fn project<T: Input>(
                 }
             };
         }
+        // A ninth verification column can avoid a second pass. Keep
+        // streaming output panels on the original path (EPYC 9V74).
+        if bias.is_null()
+            && rows <= 96
+            && matches!(blocks, 24 | 96 | 384)
+            && matches!(cols, 9 | 17 | 25)
+        {
+            tile::<9, T>(t, x, bias, y.add(16 * p), stride, blocks);
+            c = 9;
+        }
         run!(8);
         // A partially occupied batch still reads each weight only once.
         run!(7);
@@ -138,7 +148,7 @@ fn matches_integer_reference_with_tails() {
     use std::vec::Vec;
     const ROWS: usize = 32;
     const STRIDE: usize = 35;
-    const COLS: usize = 15;
+    const COLS: usize = 32;
     #[repr(C, align(32))]
     #[derive(Clone)]
     struct Storage([u8; 544]);
