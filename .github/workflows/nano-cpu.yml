@@ -80,6 +80,7 @@ jobs:
                 test "$(grep -c '^compact K=' compact.log)" -eq 12
                 QROX_PROFILE_OVERLAP=1 ./nano-tests --exact mxfp4::raw4::profile_queue --ignored --nocapture | tee overlap.log
                 test "$(grep -c '^overlap37 K=' overlap.log)" -eq 4
+                test "$(grep -c '^overlap66 K=' overlap.log)" -eq 4
               done
               QROX_PROFILE_TAPER=1 ./nano-tests --exact mxfp4::raw4::profile_queue --ignored --nocapture
               exit 0

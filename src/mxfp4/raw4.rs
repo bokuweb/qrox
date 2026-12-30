@@ -1021,23 +1021,29 @@ fn profile_queue() {
         }
     }
     fn bench<const K: usize, const G: usize>(width: usize, partitions: u32) {
-        let scheduling = width == 8 || std::env::var_os("QROX_PROFILE_TAPER").is_some();
-        // The 37-expert case is only valid with full-span kernels. Legacy
+        let scheduling = width >= 8 || std::env::var_os("QROX_PROFILE_TAPER").is_some();
+        // The overlap benchmark is only valid with full-span kernels. Legacy
         // per-tile variants support at most three distinct inputs.
-        let overlap = width == 8;
+        let overlap = width >= 8;
         let mixed = width == 0;
         let threads = thread::available_parallelism().unwrap().get().min(4);
         let mut counts = [0i64; 256];
         if overlap {
             assert!(scheduling && super::use_raw4());
             // Interleave wide and narrow jobs; do not put all wide jobs last.
-            for (i, c) in [17, 11, 2, 4, 1, 1, 0, 1]
+            let bins = if width == 66 {
+                [54, 10, 2, 0, 0, 0, 0, 0]
+            } else {
+                [17, 11, 2, 4, 1, 1, 0, 1]
+            };
+            let active = bins.iter().sum::<usize>();
+            for (i, c) in bins
                 .into_iter()
                 .enumerate()
                 .flat_map(|(i, n)| core::iter::repeat_n(i as i64 + 1, n))
                 .enumerate()
             {
-                counts[(i * 17) % 37] = c;
+                counts[(i * 17) % active] = c;
             }
             assert_eq!(counts.iter().sum::<i64>(), 80);
         } else if mixed {
@@ -1056,7 +1062,7 @@ fn profile_queue() {
         // cores are available. This does not simulate its memory bandwidth.
         let total = super::expert_tasks(&counts, tiles as u32, partitions, &mut tasks);
         let experts = if overlap {
-            37
+            counts.iter().filter(|&&n| n > 0).count()
         } else if mixed {
             69
         } else if width > 1 {
@@ -1385,7 +1391,7 @@ fn profile_queue() {
             });
             if overlap {
                 let mb = (experts * tiles * K * 272) as f64 / 1e6;
-                println!("overlap37 K={K} workers={threads} partitions={partitions} jobs={total} scan_ms={:.4} scan_gbs={:.2} projection_ms={:.4} projection_gbs={:.2} control_ms={:.4} div2_ms={:.4} div4_ms={:.4} taper_ms={:.4} weighted_ms={:.4} weighted_taper_ms={:.4} weighted_half_ms={:.4}",
+                println!("overlap{experts} K={K} workers={threads} partitions={partitions} jobs={total} scan_ms={:.4} scan_gbs={:.2} projection_ms={:.4} projection_gbs={:.2} control_ms={:.4} div2_ms={:.4} div4_ms={:.4} taper_ms={:.4} weighted_ms={:.4} weighted_taper_ms={:.4} weighted_half_ms={:.4}",
                     med[5], mb / med[5], med[0], mb / med[0], med[4], med[1], med[2], med[3], med[6], med[7], med[8]);
                 return;
             }
@@ -1417,6 +1423,8 @@ fn profile_queue() {
         if std::env::var_os("QROX_PROFILE_OVERLAP").is_some() {
             bench::<24, 6>(8, partitions);
             bench::<128, 32>(8, partitions);
+            bench::<24, 6>(66, partitions);
+            bench::<128, 32>(66, partitions);
             continue;
         }
         for mixed in [1, 0, 2, 3] {
