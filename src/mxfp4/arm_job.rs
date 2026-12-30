@@ -51,14 +51,14 @@ pub(super) unsafe fn shared_job(
                 }
             }};
         }
-        match (cols - first).min(4) {
+        match cols - first {
             1 => {
                 single_rows(w, *x, *y, n, k);
             }
             2 => run!(2),
             3 => run!(3),
-            4 => run!(4),
-            _ => unreachable!(),
+            // first < cols. Avoid a panic dependency in the standalone object.
+            _ => run!(4),
         }
     }
     true
