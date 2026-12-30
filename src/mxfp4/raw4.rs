@@ -963,7 +963,8 @@ fn profile_queue() {
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        // Modes 18 and 25 bracket the trials with the current kernel. For modes
+        // Modes 18 and 25 use identical single jobs. Mode 25 keeps the
+        // previous shared reduction as a paired baseline. For modes
         // 18..=25, consecutive rounds advance MODES - 1 copies because
         // the starting mode rotates. Visit every backing buffer.
         const MODES: usize = 26;
@@ -1001,7 +1002,12 @@ fn profile_queue() {
                                         let pos = (offset + t) * K * 272;
                                         let out = multi.each_mut().map(|y| y.as_mut_ptr());
                                         if unsafe {
-                                            shared_job(
+                                            let kernel = if mode == 25 {
+                                                shared_dispatch::<false>
+                                            } else {
+                                                shared_dispatch::<true>
+                                            };
+                                            kernel(
                                                 w[pos..].as_ptr(),
                                                 ptrs.as_ptr(),
                                                 out.as_ptr(),
@@ -1103,6 +1109,9 @@ fn profile_queue() {
                 t[7]
             });
         let mb = (experts * tiles * K * 272) as f64 / 1e6;
+        if width != 1 {
+            println!("queue_reduce K={K} width={width} workers={threads} partitions={partitions} old={control_ms:.4} auto={shared_ms:.4} gain={:.3}",control_ms/shared_ms);
+        }
         println!("cache K={K} experts={experts} partitions={partitions} current={shared_ms:.4} t1={t1:.4} t2={t2:.4} previous={previous:.4} control={control_ms:.4}");
         println!("lookup K={K} experts={experts} partitions={partitions} current={shared_ms:.4} shuffle={shuffle_ms:.4} mixed={mixed_ms:.4} control={control_ms:.4}");
         println!("lines K={K} experts={experts} partitions={partitions} current={shared_ms:.4} contiguous={line_ms:.4} gain={:.3}",shared_ms/line_ms);
