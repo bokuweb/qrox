@@ -190,6 +190,7 @@ unsafe fn shared<
 
 // Modes 7 and 8 are dispatched only on AMD family 1Ah.
 const ORDERED_ZEN5: u8 = 2;
+const PAIRS: u8 = 3;
 
 pub(super) unsafe fn shared_job(
     w: *const u8,
@@ -396,8 +397,10 @@ unsafe fn project_many<
             ((i / 16) * 17 + 64 * (row % 2)) as u8
         }));
         let mut sums = [_mm_setzero_ps(); N];
-        const { assert!(LAYOUT != ORDERED_ZEN5 || N <= 16) };
-        let transpose = LAYOUT == ORDERED_ZEN5 && MODE >= 7 && N >= 4;
+        const { assert!(LAYOUT < ORDERED_ZEN5 || N <= 16) };
+        let transpose = LAYOUT >= ORDERED_ZEN5 && MODE >= 7 && N >= 4;
+        let pair = LAYOUT == PAIRS && MODE >= 7 && N % 4 >= 2;
+        let mut tail = _mm256_setzero_ps();
         let mut wide = [_mm512_setzero_ps(); 4];
         for k in (0..K).step_by(4) {
             // PF=0 is the original policy. Other policies skip hints (1)
@@ -556,7 +559,27 @@ unsafe fn project_many<
                 acc = _mm512_add_ps(acc, _mm512_shuffle_f32x4::<0xdd>(ab02, cd02));
                 wide[g] = _mm512_add_ps(acc, _mm512_shuffle_f32x4::<0xdd>(ab13, cd13));
             }
-            for col in 4 * grouped..N {
+            if pair {
+                // Gather two columns for blocks 0/2 and 1/3 respectively.
+                // The low and high halves then advance a pair of row sums.
+                let a = terms_for(4 * grouped);
+                let b = terms_for(4 * grouped + 1);
+                let even = _mm512_permutex2var_ps(
+                    a,
+                    _mm512_setr_epi32(0, 1, 2, 3, 16, 17, 18, 19, 8, 9, 10, 11, 24, 25, 26, 27),
+                    b,
+                );
+                let odd = _mm512_permutex2var_ps(
+                    a,
+                    _mm512_setr_epi32(4, 5, 6, 7, 20, 21, 22, 23, 12, 13, 14, 15, 28, 29, 30, 31),
+                    b,
+                );
+                tail = _mm256_add_ps(tail, _mm512_castps512_ps256(even));
+                tail = _mm256_add_ps(tail, _mm512_castps512_ps256(odd));
+                tail = _mm256_add_ps(tail, _mm512_extractf32x8_ps::<1>(even));
+                tail = _mm256_add_ps(tail, _mm512_extractf32x8_ps::<1>(odd));
+            }
+            for col in 4 * grouped + 2 * (pair as usize)..N {
                 let terms = terms_for(col);
                 let mut sum = sums[col];
                 sum = _mm_add_ps(sum, _mm512_castps512_ps128(terms));
@@ -571,6 +594,9 @@ unsafe fn project_many<
             for (dst, acc) in sums.chunks_exact_mut(4).zip(wide) {
                 _mm512_storeu_ps(dst.as_mut_ptr().cast(), acc);
             }
+        }
+        if pair {
+            _mm256_storeu_ps(sums.as_mut_ptr().add(N / 4 * 4).cast(), tail);
         }
         sums.map(|s| core::mem::transmute::<__m128, [f32; 4]>(s))
     }
@@ -1293,6 +1319,15 @@ fn profile_shared_transpose() {
 }
 
 #[cfg(test)]
+#[test]
+#[ignore]
+fn profile_pairs() {
+    if super::raw4_cpu(false) {
+        compare_shared(false, PAIRS);
+    }
+}
+
+#[cfg(test)]
 fn compare_shared(narrow: bool, layout: u8) {
     extern crate std;
     use std::{hint::black_box, println, time::Instant, vec};
@@ -1316,8 +1351,11 @@ fn compare_shared(narrow: bool, layout: u8) {
             })
         });
         let inputs = x.each_ref().map(|a| a.as_ptr());
-        let first = if narrow { 2 } else { 4 };
+        let first = if narrow || layout == PAIRS { 2 } else { 4 };
         for cols in (first..=8).chain((K == 24).then_some(16)) {
+            if layout == PAIRS && cols % 4 < 2 {
+                continue;
+            }
             for span in [16, 128, rows] {
                 let mut outputs =
                     core::array::from_fn::<_, 2, _>(|_| vec![-9999f32; cols * (rows + 2)]);
@@ -1334,7 +1372,13 @@ fn compare_shared(narrow: bool, layout: u8) {
                                 });
                                 unsafe {
                                     if layout != 0 {
-                                        let kernel = if mode == 0 {
+                                        let kernel = if layout == PAIRS {
+                                            if mode == 0 {
+                                                shared_job
+                                            } else {
+                                                shared_dispatch::<true, PAIRS>
+                                            }
+                                        } else if mode == 0 {
                                             shared_dispatch::<true, 0>
                                         } else if layout == 2 {
                                             shared_job
@@ -1431,7 +1475,9 @@ fn compare_shared(narrow: bool, layout: u8) {
                     a.sort_unstable_by(f64::total_cmp);
                     a[4]
                 });
-                let name = if layout == 2 {
+                let name = if layout == PAIRS {
+                    "pairs"
+                } else if layout == 2 {
                     "transpose"
                 } else if layout == 1 {
                     "stripe"

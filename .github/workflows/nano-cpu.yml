@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       amd_transpose:
-        description: Compare ordered four-column MXFP4 accumulation on AMD
+        description: Compare ordered two- and four-column MXFP4 accumulation on AMD
         type: boolean
         default: false
       amd_dot:
@@ -38,7 +38,10 @@ jobs:
         if: ${{ inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}
         run: |
           lscpu | grep -E 'Model name|CPU family'
-          if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; then
+          if [[ "${{ inputs.amd_transpose }}" == true && "$(awk '/^cpu family/{print $NF;exit}' /proc/cpuinfo)" != 26 ]]; then
+            echo "::notice::Ordered comparisons require AMD family 1Ah"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; then
             echo "::notice::Skipped AMD AVX-512 measurements on this runner"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
@@ -68,6 +71,8 @@ jobs:
               for trial in 1 2 3; do
                 ./nano-tests --exact mxfp4::raw4::profile_shared_transpose --ignored --nocapture | tee ordered.log
                 test "$(grep -c '^transpose K=' ordered.log)" -eq 33
+                ./nano-tests --exact mxfp4::raw4::profile_pairs --ignored --nocapture | tee pairs.log
+                test "$(grep -c '^pairs K=' pairs.log)" -eq 24
               done
               exit 0
             fi
