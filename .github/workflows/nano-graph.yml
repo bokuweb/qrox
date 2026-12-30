@@ -6,6 +6,10 @@ on:
         description: Compare whole-range jobs on 8 to 16 verification positions
         type: boolean
         default: false
+      short8:
+        description: Compare prepared DOT16 on two through seven columns
+        type: boolean
+        default: false
       input8:
         description: Compare eight-column interleaved activations with prepared DOT16
         type: boolean
@@ -52,12 +56,20 @@ jobs:
             echo "::notice::Skipped AMD AVX-512 measurements on this runner"
             exit 0
           fi
-          if [[ "${{ inputs.input8 }}" == "true" || "${{ inputs.ready }}" == "true" || "${{ inputs.pack16 }}" == "true" || "${{ inputs.dot16 }}" == "true" ]] &&
+          if [[ "${{ inputs.short8 }}" == "true" || "${{ inputs.input8 }}" == "true" || "${{ inputs.ready }}" == "true" || "${{ inputs.pack16 }}" == "true" || "${{ inputs.dot16 }}" == "true" ]] &&
             { ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; }; then
             echo "::notice::Skipped packed projections without AVX-512 VBMI and VNNI"
             exit 0
           fi
           export RUSTFLAGS="-C target-cpu=native"
+          if [[ "${{ inputs.short8 }}" == "true" ]]; then
+            export QROX_NANO_DOT16=1 QROX_NANO_DOT_READY=1 QROX_GRAPH_SHORT8=1
+            JOBS=4 bash build.sh --nano-graph
+            set -o pipefail
+            QROX_NANO_SHORT8=1 build/nano-graph 4 2>&1 | tee build/short8.log
+            grep -q "Rust Nano dot16 short8 active" build/short8.log
+            exit 0
+          fi
           if [[ "${{ inputs.expert_jobs }}" == "true" ]]; then
             export QROX_EXPERT_ONLY=1 QROX_EXPERT_JOBS=1
             JOBS=4 bash build.sh --nano-graph

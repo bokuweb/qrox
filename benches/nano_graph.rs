@@ -160,6 +160,8 @@ fn main() {
             }
             let widths: &[usize] = if !packed.is_empty() && n == 262144 {
                 &[1, 2, 3, 4, 5, 6, 7, 8, 16]
+            } else if !packed.is_empty() && std::env::var_os("QROX_GRAPH_SHORT8").is_some() {
+                &[1, 2, 3, 4, 5, 6, 7, 8, 16, 32]
             } else if !packed.is_empty() {
                 &[1, 2, 4, 8, 16, 32]
             } else {

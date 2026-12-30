@@ -206,7 +206,7 @@ fn matches_integer_reference_with_tails() {
                     cols
                 ));
             }
-            if cols % 8 == 0 {
+            if (2..8).contains(&cols) || cols % 8 == 0 {
                 let mut z = vec![DotInput::default(); cols * k];
                 assert!(actual
                     .iter()
@@ -218,6 +218,15 @@ fn matches_integer_reference_with_tails() {
                         for part in 0..5 {
                             let begin = k * part / 5;
                             let end = k * (part + 1) / 5;
+                            if cols < 8 {
+                                assert!(qrox_dot16_prepare_short(
+                                    x.as_ptr().add(c * k + begin),
+                                    z.as_mut_ptr().add(begin * cols + c),
+                                    end - begin,
+                                    cols,
+                                ));
+                                continue;
+                            }
                             qrox_dot16_prepare8(
                                 x.as_ptr().add(c * k + begin),
                                 z.as_mut_ptr().add((c / 8 * k + begin) * 8 + c % 8),
@@ -273,6 +282,25 @@ pub(in crate::q8) unsafe fn interleaved(
     cols: usize,
 ) {
     for p in 0..rows / 16 {
+        if cols < 8 {
+            let t = w.cast::<Tile>().add(p * blocks);
+            let dst = y.add(16 * p);
+            macro_rules! short {
+                ($n:literal) => {
+                    tile::<$n, DotInput, true>(t, x, core::ptr::null(), dst, stride, blocks)
+                };
+            }
+            match cols {
+                2 => short!(2),
+                3 => short!(3),
+                4 => short!(4),
+                5 => short!(5),
+                6 => short!(6),
+                7 => short!(7),
+                _ => return,
+            }
+            continue;
+        }
         // Keep the weight tile hot across adjacent panels.
         for c in (0..cols).step_by(8) {
             tile::<8, DotInput, true>(

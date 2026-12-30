@@ -2728,6 +2728,28 @@ pub unsafe extern "C" fn qrox_dot16_prepare8(x: *const Block, dst: *mut DotInput
     prepare_dot::<8>(x, dst, n);
 }
 
+/// # Safety
+/// The caller owns n input blocks and n output slots at stride cols,
+/// starting at dst. Other workers may write the intervening slots.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_dot16_prepare_short(
+    x: *const Block,
+    dst: *mut DotInput,
+    n: usize,
+    cols: usize,
+) -> bool {
+    match cols {
+        2 => prepare_dot::<2>(x, dst, n),
+        3 => prepare_dot::<3>(x, dst, n),
+        4 => prepare_dot::<4>(x, dst, n),
+        5 => prepare_dot::<5>(x, dst, n),
+        6 => prepare_dot::<6>(x, dst, n),
+        7 => prepare_dot::<7>(x, dst, n),
+        _ => return false,
+    }
+    true
+}
+
 #[inline(always)]
 unsafe fn prepare_dot<const STEP: usize>(x: *const Block, dst: *mut DotInput, n: usize) {
     for i in 0..n {
@@ -2785,7 +2807,7 @@ pub unsafe extern "C" fn qrox_dot16_ready(
 }
 
 /// # Safety
-/// w holds packed rows, x holds cols*blocks prepared activations in interleaved groups of 8 and y
+/// w holds packed rows, x holds cols*blocks prepared activations in interleaved groups of min(cols, 8) and y
 /// holds cols disjoint writable spans of rows floats at stride.
 #[no_mangle]
 #[allow(unused_variables)]
@@ -2798,7 +2820,7 @@ pub unsafe extern "C" fn qrox_dot16_panels8(
     blocks: usize,
     cols: usize,
 ) -> bool {
-    if !matches!(cols, 8 | 16 | 24 | 32) || !valid_dot16(w, rows, stride, blocks, cols) {
+    if !matches!(cols, 2..=8 | 16 | 24 | 32) || !valid_dot16(w, rows, stride, blocks, cols) {
         return false;
     }
     #[cfg(all(

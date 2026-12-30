@@ -6,6 +6,7 @@ static_assert(sizeof(qrox_dot_input) == 40 && alignof(qrox_dot_input) == 4, "Rus
 extern "C" void qrox_dot16_prepare(const void *, qrox_dot_input *, size_t);
 extern "C" bool qrox_dot16_ready(const void *, const qrox_dot_input *, float *, size_t, size_t, size_t, size_t);
 extern "C" bool qrox_dot16_default_input8();
+extern "C" bool qrox_dot16_prepare_short(const void *, qrox_dot_input *, size_t, size_t);
 extern "C" void qrox_dot16_prepare8(const void *, qrox_dot_input *, size_t);
 extern "C" bool qrox_dot16_panels8(const void *, const qrox_dot_input *, float *, size_t, size_t, size_t, size_t);
 extern "C" void qrox_dot16_bias(const void *, int32_t *, size_t);
@@ -62,6 +63,10 @@ class qrox_head16 final : public tensor_traits_base {
         const char *v = std::getenv("QROX_NANO_INPUT8");
         return v ? !std::strcmp(v, "1") : qrox_dot16_default_input8();
     }();
+    const bool short_input = ready && [] {
+        const char *v = std::getenv("QROX_NANO_SHORT8");
+        return v && !std::strcmp(v, "1");
+    }();
     const bool wide = ready && [] {
         const char *v = std::getenv("QROX_NANO_PANELS8");
         return v && !std::strcmp(v, "1");
@@ -110,7 +115,8 @@ public:
         auto *q = (block_q8_0 *) p->wdata;
         const int n = ggml_nrows(x), rows = w->ne[1], blocks = w->ne[0] / 32;
         const bool panels = wide && (n == 16 || n == 24 || n == 32);
-        const bool packed_input = panels || (interleave && n == 8);
+        const bool partial = short_input && n >= 2 && n < 8;
+        const bool packed_input = partial || panels || (interleave && n == 8);
         // All supported widths contain an even number of 34-byte blocks.
         auto *bias = dot ? reinterpret_cast<int32_t *>(q + size_t(n) * blocks) : nullptr;
         auto *input = ready ? reinterpret_cast<qrox_dot_input *>(bias) : nullptr;
@@ -133,7 +139,8 @@ public:
                      + (c / x->ne[1] % x->ne[2]) * x->nb[2] + (c / x->ne[1] / x->ne[2]) * x->nb[3];
             const size_t offset = size_t(c) * blocks + begin;
             quant((const float *) src + 32 * begin, q + offset, 32 * (end - begin));
-            if (packed_input) qrox_dot16_prepare8(q + offset, input + 8 * (c / 8 * blocks + begin) + c % 8, end - begin);
+            if (partial) GGML_ASSERT(qrox_dot16_prepare_short(q + offset, input + begin * n + c, end - begin, n));
+            else if (packed_input) qrox_dot16_prepare8(q + offset, input + 8 * (c / 8 * blocks + begin) + c % 8, end - begin);
             else if (ready) qrox_dot16_prepare(q + offset, input + offset, end - begin);
             else if (dot) qrox_dot16_bias(q + offset, bias + offset, end - begin);
         }
@@ -148,7 +155,10 @@ public:
                     static const int marker = fprintf(stderr, "qrox: Rust Nano dot16 prepared active\n");
                     (void) marker;
                     if (packed_input) {
-                        if (panels) {
+                        if (partial) {
+                            static const int marker_short = fprintf(stderr, "qrox: Rust Nano dot16 short8 active\n");
+                            (void) marker_short;
+                        } else if (panels) {
                             static const int marker_wide = fprintf(stderr, "qrox: Rust Nano dot16 panels8 active\n");
                             (void) marker_wide;
                         } else {
