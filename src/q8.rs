@@ -2451,3 +2451,76 @@ fn nano_profile_panels() {
         );
     }
 }
+
+#[no_mangle]
+pub extern "C" fn qrox_head16_available() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))
+}
+
+/// # Safety
+/// src and dst are disjoint matrices of rows x 96 blocks. dst is writable,
+/// 32-byte aligned, and retains the same number of bytes as the source.
+#[no_mangle]
+#[allow(unused_variables)]
+pub unsafe extern "C" fn qrox_head16_pack(src: *const Block, dst: *mut u8, rows: usize) -> bool {
+    if rows == 0 || rows > 262144 || rows % 16 != 0 || dst as usize % 32 != 0 {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    {
+        // Initialize before borrowing the new backend allocation as panels.
+        dst.write_bytes(0, rows * 96 * 34);
+        nano8::head16::pack(
+            core::slice::from_raw_parts(src, rows * 96),
+            core::slice::from_raw_parts_mut(dst.cast(), rows / 16),
+        );
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// # Safety
+/// w points at rows of packed head16 weights, x at one complete activation,
+/// and y at rows writable floats disjoint from both.
+#[no_mangle]
+#[allow(unused_variables)]
+pub unsafe extern "C" fn qrox_head16_mv(
+    w: *const u8,
+    x: *const Block,
+    y: *mut f32,
+    rows: usize,
+) -> bool {
+    if rows == 0 || rows > 262144 || rows % 16 != 0 || w as usize % 32 != 0 {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    {
+        nano8::head16::project(
+            core::slice::from_raw_parts(w.cast(), rows / 16),
+            &*x.cast::<[Block; 96]>(),
+            core::slice::from_raw_parts_mut(y, rows),
+        );
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
+}

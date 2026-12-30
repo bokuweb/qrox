@@ -19,7 +19,8 @@ fi
 test "$(git -C "$fast" rev-parse HEAD)" = "$rev"
 # Upgrade the original generated worktree only if its diff is known verbatim.
 old=$(git -C "$fast" diff HEAD | git hash-object --stdin)
-if [[ $old == 5de54381ba7d8410c48a74c0f6056b38a81466e9 ||
+if [[ $old == 09972d21ead8f044e7cbdeac455545c9750889fc ||
+      $old == 5de54381ba7d8410c48a74c0f6056b38a81466e9 ||
       $old == df88677064f5068799ee88a646cc3191e24b3225 ||
       $old == 5aebcfd4a36177c10d375da099d93d5fa3633df9 ||
       $old == a94bedaf57beeb55d6dd6b7ae793b1b7fe1f9297 ||
@@ -79,7 +80,8 @@ fi
 rustc --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu=native -C panic=abort --emit=obj src/lib.rs -o build/plan.o
 args=(-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=OFF -DGGML_CUDA=OFF -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=OFF)
 features=""
-if [[ ${QROX_FUSION:-0} == 1 ]]; then features="-DQROX_FUSION"; fi
+if [[ ${1:-} == --nano-graph ]]; then features="-DQROX_GRAPH_TEST"; fi
+if [[ ${QROX_FUSION:-0} == 1 ]]; then features="$features -DQROX_FUSION"; fi
 if [[ ${QROX_PREFETCH:-0} == 1 ]]; then features="$features -DQROX_PREFETCH"; fi
 if [[ ${QROX_DECODE:-0} == 1 ]]; then features="$features -DQROX_DECODE"; fi
 cmake -S "$fast" -DCMAKE_CXX_FLAGS="${CXXFLAGS:-} $features" -B build/qrox -DCMAKE_C_FLAGS="${CFLAGS:-} $features" "${args[@]}" -DQROX_DIR="$PWD" -DQROX_OBJ="$PWD/build/plan.o"

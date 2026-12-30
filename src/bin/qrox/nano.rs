@@ -66,6 +66,7 @@ pub fn serve(file: &str, slots: Option<String>) -> io::Result<()> {
         Ok("1" | "test-scalar")
     );
     if !pack16
+        && !enabled("QROX_NANO_HEAD16")
         && (mmap
             || enabled("QROX_NANO_DENSE")
             || enabled("QROX_NANO_HEAD")

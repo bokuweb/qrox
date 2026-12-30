@@ -6,15 +6,15 @@ const K: usize = 96;
 const ROWS: usize = 16;
 const LEN: usize = K * ROWS;
 
-#[repr(C, align(64))]
+#[repr(C, align(32))]
 #[derive(Clone)]
-struct Panel {
+pub(in crate::q8) struct Panel {
     bytes: [[[u8; 32]; ROWS]; K],
     scales: [[u16; ROWS]; K],
 }
 const _: () = assert!(core::mem::size_of::<Panel>() == LEN * 34);
 
-fn pack(w: &[Block], panels: &mut [Panel]) {
+pub(in crate::q8) fn pack(w: &[Block], panels: &mut [Panel]) {
     for (src, dst) in w.chunks_exact(LEN).zip(panels) {
         for (r, row) in src.chunks_exact(K).enumerate() {
             for (k, b) in row.iter().enumerate() {
@@ -25,7 +25,7 @@ fn pack(w: &[Block], panels: &mut [Panel]) {
     }
 }
 
-fn project(panels: &[Panel], x: &[Block; K], out: &mut [f32]) {
+pub(in crate::q8) fn project(panels: &[Panel], x: &[Block; K], out: &mut [f32]) {
     for (p, dst) in panels.iter().zip(out.chunks_exact_mut(ROWS)) {
         // Each aligned block holds 16 rows of 32 bytes and 16 FP16 scales.
         unsafe {
@@ -39,7 +39,7 @@ fn project(panels: &[Panel], x: &[Block; K], out: &mut [f32]) {
                     _mm512_cvtph_ps(_mm256_load_si256(p.scales[k].as_ptr().cast())),
                 );
                 for (i, sum) in acc.iter_mut().enumerate() {
-                    let weights = _mm512_load_si512(p.bytes[k].as_ptr().add(2 * i).cast());
+                    let weights = _mm512_loadu_si512(p.bytes[k].as_ptr().add(2 * i).cast());
                     let indices = _mm512_mask_set1_epi32(
                         _mm512_set1_epi32(2 * i as i32),
                         0xff00,
@@ -86,7 +86,7 @@ fn profile_head16() {
         TOTAL / ROWS
     ];
     let start = Instant::now();
-    pack(&w, &mut panels);
+    assert!(unsafe { qrox_head16_pack(w.as_ptr(), panels.as_mut_ptr().cast(), TOTAL) });
     println!("head16 pack_ms={:.3}", start.elapsed().as_secs_f64() * 1e3);
     let mut times = [[0.; 9]; 3];
     let mut ys = [vec![0.; TOTAL], vec![1.; TOTAL], vec![2.; TOTAL]];
@@ -124,4 +124,38 @@ fn profile_head16() {
         "head16 base_ms={base:.3} r1_ms={r1:.3} packed_ms={packed:.3} gain={:.3}",
         base / packed
     );
+}
+
+#[test]
+fn head16_unaligned_cache_line() {
+    extern crate std;
+    use std::vec::Vec;
+    #[repr(C, align(64))]
+    struct Storage([u8; 32], [u8; 2 * LEN * 34], [u8; 32]);
+    let mut storage = Storage([13; 32], [0; 2 * LEN * 34], [17; 32]);
+    let dst = storage.1.as_mut_ptr();
+    let block = |i: usize| Block {
+        values: core::array::from_fn(|j| (i * 17 + j * 53) as i8),
+        scale: [0x8001_u16, 0xa334, 0x2401, 0x100][i % 4].to_le_bytes(),
+    };
+    let w: Vec<_> = (0..2 * LEN).map(block).collect();
+    let x: [Block; K] = core::array::from_fn(block);
+    let mut y = [42.; 34];
+    let mut expected = [0.; 32];
+    one(&w, &x, &mut expected);
+    unsafe {
+        assert!(qrox_head16_available());
+        assert!(!qrox_head16_pack(w.as_ptr(), dst.add(1), 16));
+        assert!(!qrox_head16_pack(w.as_ptr(), dst, 31));
+        assert!(qrox_head16_pack(w.as_ptr(), dst, 32));
+        assert!(!qrox_head16_mv(dst, x.as_ptr(), y.as_mut_ptr(), 17));
+        assert!(qrox_head16_mv(dst, x.as_ptr(), y.as_mut_ptr().add(1), 32));
+    }
+    assert_eq!(storage.0, [13; 32]);
+    assert_eq!(storage.2, [17; 32]);
+    assert_eq!((y[0], y[33]), (42., 42.));
+    assert!(y[1..33]
+        .iter()
+        .map(|v| v.to_bits())
+        .eq(expected.map(f32::to_bits)));
 }

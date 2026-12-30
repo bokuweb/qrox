@@ -1354,5 +1354,4 @@ fn profile_single_slices() {
     }
 }
 
-#[cfg(test)]
-mod head16;
+pub(super) mod head16;

@@ -1783,7 +1783,7 @@ index f188691..d46d3da 100644
          const int64_t i0     = ir % n_embd;
          const int64_t idst   = (ir / n_embd) % hc;
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..8cfe32d 100644
+index 6624398..5550271 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,5 +1,6 @@
@@ -2075,7 +2075,7 @@ index 6624398..8cfe32d 100644
                  gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
                      ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
                      src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
-@@ -4924,9 +5100,87 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +5100,97 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
@@ -2087,6 +2087,7 @@ index 6624398..8cfe32d 100644
 +
 +#include "kernels/experts.inc"
 +#include "kernels/dense.inc"
++#include "kernels/head16.inc"
 +#include "kernels/bf16.inc"
  }  // namespace ggml::cpu::repack
  
@@ -2100,6 +2101,14 @@ index 6624398..8cfe32d 100644
 +}
 +
  static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
++    static const char * h = std::getenv("QROX_NANO_HEAD16");
++    const bool head16 = h && !std::strcmp(h, "1");
++    if (head16 && cur->type == GGML_TYPE_Q8_0 && ggml_is_matrix(cur) &&
++        cur->ne[0] == 3072 && cur->ne[1] == 262144 && ggml_is_contiguous(cur) &&
++        !std::strcmp(cur->name, "output.weight") && ggml::cpu::repack::qrox_head16_available()) {
++        static const ggml::cpu::repack::qrox_head16 head;
++        return &head;
++    }
 +    static const char * pack = std::getenv("QROX_NANO_PACK16");
 +    if (pack && (!std::strcmp(pack, "1") || !std::strcmp(pack, "test-scalar"))) {
 +        static const ggml::cpu::repack::tensor_traits<block_mxfp4, 4, 16, GGML_TYPE_Q8_0> nano;
@@ -2111,6 +2120,7 @@ index 6624398..8cfe32d 100644
 +        // Keep the other weights on the regular CPU path, as with --no-repack.
 +        return nullptr;
 +    }
++    if (head16) return nullptr;
 +    static const ggml::cpu::repack::qrox_bf16 bf;
 +    static const char *b16=std::getenv("QROX_BF16");
 +    if (b16 && (
@@ -2163,7 +2173,7 @@ index 6624398..8cfe32d 100644
      // instance for Q1_0
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
-@@ -5265,7 +5519,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+@@ -5265,7 +5529,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
                             /* .alloc_buffer_n       = */ nullptr,
                             /* .get_alignment        = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
                             /* .get_max_size         = */ nullptr,  // defaults to SIZE_MAX
@@ -2174,6 +2184,16 @@ index 6624398..8cfe32d 100644
                             /* .get_alloc_size_n     = */ NULL,
                             /* .is_host              = */ nullptr,
                             },
+@@ -5275,3 +5541,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+ 
+     return &ggml_backend_cpu_buffer_type_repack;
+ }
++
++#ifdef QROX_GRAPH_TEST
++extern "C" ggml_backend_buffer_type_t qrox_test_repack_type() {
++    return ggml_backend_cpu_repack_buffer_type();
++}
++#endif
 diff --git a/ggml/src/ggml-cpu/repack.h b/ggml/src/ggml-cpu/repack.h
 index fc6715c..bbdff63 100644
 --- a/ggml/src/ggml-cpu/repack.h

@@ -11,6 +11,12 @@ struct Init {
 #[link(name = "ggml-base")]
 extern "C" {
     fn ggml_init(p: Init) -> P;
+    fn ggml_set_name(t: P, name: *const i8) -> P;
+    fn ggml_backend_buft_alloc_buffer(ty: P, bytes: usize) -> P;
+    fn ggml_backend_buffer_get_base(buf: P) -> P;
+    fn ggml_backend_tensor_alloc(buf: P, t: P, addr: P) -> i32;
+    fn ggml_backend_tensor_set(t: P, data: P, off: usize, size: usize);
+    fn ggml_backend_buffer_free(buf: P);
     fn ggml_reset(ctx: P);
     fn ggml_free(ctx: P);
 
@@ -24,6 +30,8 @@ extern "C" {
 }
 #[link(name = "ggml-cpu")]
 extern "C" {
+    fn qrox_test_repack_type() -> P;
+    fn qrox_head16_available() -> bool;
     fn ggml_cpu_init();
     fn qrox_nano_q8_enabled() -> bool;
     fn ggml_graph_compute_with_ctx(ctx: P, g: P, n: i32) -> i32;
@@ -48,6 +56,7 @@ fn main() {
         std::env::set_var(key, "1");
     }
     assert!(std::env::var_os("QROX_RUST_Q8").is_none());
+    std::env::set_var("QROX_NANO_HEAD16", "1");
     unsafe {
         ggml_cpu_init();
         expert_graph(threads);
@@ -91,7 +100,35 @@ fn main() {
                 }
                 weights.push(w);
             }
+            let mut buf = std::ptr::null_mut();
+            let mut meta = std::ptr::null_mut();
+            let packed = if n == 262144 && qrox_head16_available() {
+                meta = ggml_init(Init {
+                    size: 1 << 20,
+                    buffer: std::ptr::null_mut(),
+                    no_alloc: true,
+                });
+                let t = ggml_new_tensor_2d(meta, 8, k as i64, n as i64);
+                ggml_set_name(t, c"output.weight".as_ptr());
+                let start = Instant::now();
+                buf = ggml_backend_buft_alloc_buffer(qrox_test_repack_type(), bytes);
+                assert!(!buf.is_null());
+                assert_eq!(
+                    ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf)),
+                    0
+                );
+                ggml_backend_tensor_set(t, ggml_get_data(weights[0]), 0, bytes);
+                println!(
+                    "graph head16 load_ms={:.3}",
+                    start.elapsed().as_secs_f64() * 1e3
+                );
+                Some(t)
+            } else {
+                None
+            };
             for cols in [1usize, 8] {
+                let mut pg = None;
+
                 let g = ggml_new_graph(c);
                 let mut outputs = Vec::new();
                 for (j, &w) in weights.iter().enumerate() {
@@ -102,29 +139,48 @@ fn main() {
                             .add(i)
                             .write((((i * 37 + j * 59) % 997) as f32 - 498.) / 500.);
                     }
+                    if let Some(t) = packed {
+                        let graph = ggml_new_graph(c);
+                        let y = ggml_mul_mat(c, t, input);
+                        ggml_build_forward_expand(graph, y);
+                        pg = Some((graph, ggml_get_data(y).cast::<f32>()));
+                    }
                     let out = ggml_mul_mat(c, w, input);
                     ggml_build_forward_expand(g, out);
                     outputs.push(ggml_get_data(out).cast::<f32>());
                 }
-                let mut times = [[0.; 9]; 2];
+                let mut times = [[0.; 9]; 3];
+                let modes = if pg.is_some() { 3 } else { 2 };
+                let mut bits = Vec::new();
                 let mut reference = Vec::new();
                 let mut diff = 0f32;
                 for r in 0..11 {
-                    for j in 0..2 {
-                        let m = (r + j) % 2;
+                    for j in 0..modes {
+                        let m = (r + j) % modes;
+                        let graph = if m == 2 { pg.unwrap().0 } else { g };
                         for key in ["QROX_NANO_HEAD", "QROX_NANO_DENSE"] {
                             std::env::set_var(key, if m == 0 { "0" } else { "1" });
                         }
                         ggml_reset(scratch);
                         let now = Instant::now();
-                        assert_eq!(ggml_graph_compute_with_ctx(scratch, g, threads), 0);
+                        assert_eq!(ggml_graph_compute_with_ctx(scratch, graph, threads), 0);
                         let ms = now.elapsed().as_secs_f64() * 1000. / copies as f64;
                         if r >= 2 {
                             times[m][r - 2] = ms;
                         }
                         if r == 0 {
                             for (i, &ptr) in outputs.iter().enumerate() {
+                                let ptr = if m == 2 { pg.unwrap().1 } else { ptr };
                                 let y = std::slice::from_raw_parts(ptr, n * cols);
+                                if pg.is_some() && m == 1 {
+                                    bits.extend(y.iter().map(|v| v.to_bits()));
+                                }
+                                if m == 2 {
+                                    assert!(
+                                        y.iter().map(|v| v.to_bits()).eq(bits.iter().copied()),
+                                        "head16 bits cols={cols}"
+                                    );
+                                }
                                 assert!(y.iter().all(|x| x.is_finite()));
                                 if m == 0 {
                                     reference.extend_from_slice(y);
@@ -143,10 +199,13 @@ fn main() {
                         }
                     }
                 }
-                let [base, rust] = times.map(|mut t| {
+                let [base, rust, panel] = times.map(|mut t| {
                     t.sort_unstable_by(f64::total_cmp);
                     t[4]
                 });
+                if pg.is_some() {
+                    println!("graph head16 cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} packed_ms={panel:.4} gain={:.3}",base/panel);
+                }
                 // With HEAD and DENSE enabled, SINGLE and WIDE remain opt-in.
                 let selected = if cols == 8 && k == 3072 && n != 12288 {
                     rust
@@ -158,6 +217,10 @@ fn main() {
                     *sum += count as f64 * t;
                 }
                 println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} gain={:.3} abs={diff:.6}",base/rust);
+            }
+            if packed.is_some() {
+                ggml_backend_buffer_free(buf);
+                ggml_free(meta);
             }
             ggml_free(scratch);
             ggml_free(c);
