@@ -182,6 +182,7 @@ unsafe fn shared<
     const LAYOUT: u8,
     const EXPANDED: bool,
     const LOOKUP: u8,
+    const SIMD: bool,
 >(
     w: *const u8,
     inputs: *const *const Block,
@@ -200,7 +201,14 @@ unsafe fn shared<
         for c in 0..N {
             let x = &*(*inputs.add(c)).cast::<[Block; K]>();
             for (g, block) in x.as_chunks::<4>().0.iter().enumerate() {
-                let scales: [f32; 4] = core::array::from_fn(|i| block[i].factor());
+                let scales: [f32; 4] = if SIMD {
+                    // Pack four strided half scales into the low 64 bits for F16C.
+                    let h = block.each_ref().map(|b| i16::from_le_bytes(b.scale));
+                    let v = _mm_setr_epi16(h[0], h[1], h[2], h[3], 0, 0, 0, 0);
+                    core::mem::transmute::<__m128, [f32; 4]>(_mm_cvtph_ps(v))
+                } else {
+                    core::array::from_fn(|i| block[i].factor())
+                };
                 // In the striped layout the inner column loop reads adjacent
                 // 256-byte groups instead of stepping by 8 KiB on down.
                 ptr.add(if LAYOUT == 1 { g * N + c } else { c * G + g })
@@ -240,7 +248,7 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
-    dispatch_lookup::<true, SELECTED, false, true, 0, true>(w, inputs, outputs, n, k, cols)
+    dispatch_lookup::<true, SELECTED, false, true, 0, false, true>(w, inputs, outputs, n, k, cols)
 }
 
 #[cfg(test)]
@@ -257,7 +265,7 @@ unsafe fn shared_dispatch<
     k: usize,
     cols: usize,
 ) -> bool {
-    dispatch_lookup::<AUTO, LAYOUT, EXPANDED, TUNE, 0, false>(w, inputs, outputs, n, k, cols)
+    dispatch_lookup::<AUTO, LAYOUT, EXPANDED, TUNE, 0, false, false>(w, inputs, outputs, n, k, cols)
 }
 
 unsafe fn dispatch_lookup<
@@ -266,6 +274,7 @@ unsafe fn dispatch_lookup<
     const EXPANDED: bool,
     const TUNE: bool,
     const LOOKUP: u8,
+    const SIMD: bool,
     const PICK: bool,
 >(
     w: *const u8,
@@ -300,36 +309,36 @@ unsafe fn dispatch_lookup<
             // layout and arithmetic identical to the selected paths below.
             if PICK && zen5 && $k == 24 {
                 if $n == 5 && n == 256 {
-                    shared::<24, 6, 5, 8, SELECTED, false, 1>(w, inputs, outputs, n);
+                    shared::<24, 6, 5, 8, SELECTED, false, 1, SIMD>(w, inputs, outputs, n);
                     return true;
                 }
                 if $n == 6 && matches!(n, 192 | 208) {
-                    shared::<24, 6, 6, 8, SELECTED, true, 2>(w, inputs, outputs, n);
+                    shared::<24, 6, 6, 8, SELECTED, true, 2, SIMD>(w, inputs, outputs, n);
                     return true;
                 }
             }
             // On family 19h the two-column gain was unstable on replay.
             if TUNE && !zen5 && $k == 24 && n == 16 && $n == 4 {
-                shared::<24, 6, 4, 6, PAIRS, true, LOOKUP>(w, inputs, outputs, n)
+                shared::<24, 6, 4, 6, PAIRS, true, LOOKUP, SIMD>(w, inputs, outputs, n)
             } else if TUNE && zen5 && $k == 24 && $n == 7 && n == 16 {
                 // Keep mode 7 for this short up job, including its narrow sums.
-                shared::<24, 6, 7, 7, SELECTED, true, LOOKUP>(w, inputs, outputs, n)
+                shared::<24, 6, 7, 7, SELECTED, true, LOOKUP, SIMD>(w, inputs, outputs, n)
             } else if TUNE
                 && zen5
                 && (($k == 24 && matches!($n, 3 | 6) && n >= 128)
                     || ($k == 128 && $n == 3 && n == 16))
             {
-                shared::<$k, $g, $n, 8, SELECTED, true, LOOKUP>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 8, SELECTED, true, LOOKUP, SIMD>(w, inputs, outputs, n)
             } else if LAYOUT == SELECTED && zen5 && paired {
-                shared::<$k, $g, $n, 8, PAIRS, EXPANDED, LOOKUP>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 8, PAIRS, EXPANDED, LOOKUP, SIMD>(w, inputs, outputs, n)
             } else if LAYOUT == SELECTED && !zen5 && !($k == 24 && $n == 2 && n == 16) {
-                shared::<$k, $g, $n, 6, PAIRS, EXPANDED, LOOKUP>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 6, PAIRS, EXPANDED, LOOKUP, SIMD>(w, inputs, outputs, n)
             } else if AUTO && zen5 && !($k == 24 && n == 16 && matches!($n, 2 | 7)) {
-                shared::<$k, $g, $n, 8, LAYOUT, EXPANDED, LOOKUP>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 8, LAYOUT, EXPANDED, LOOKUP, SIMD>(w, inputs, outputs, n)
             } else if zen5 {
-                shared::<$k, $g, $n, 7, LAYOUT, EXPANDED, LOOKUP>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 7, LAYOUT, EXPANDED, LOOKUP, SIMD>(w, inputs, outputs, n)
             } else {
-                shared::<$k, $g, $n, 6, LAYOUT, EXPANDED, LOOKUP>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 6, LAYOUT, EXPANDED, LOOKUP, SIMD>(w, inputs, outputs, n)
             }
         }};
     }
@@ -1710,12 +1719,15 @@ fn profile_shared_lookup() {
     compare_shared(false, LOOKUPS);
     compare_shared(true, LOOKUPS);
     compare_shared(true, PICKED);
+    compare_shared(true, SCALES);
 }
 
 #[cfg(test)]
 const LOOKUPS: u8 = 5;
 #[cfg(test)]
 const PICKED: u8 = 6;
+#[cfg(test)]
+const SCALES: u8 = 7;
 
 #[cfg(test)]
 fn compare_shared(narrow: bool, layout: u8) {
@@ -1759,9 +1771,9 @@ fn compare_shared(narrow: bool, layout: u8) {
                 32,
                 &mut tasks,
             );
-            let queue = matches!(layout, LOOKUPS | PICKED) && cols <= 8;
+            let queue = matches!(layout, LOOKUPS | PICKED | SCALES) && cols <= 8;
             let cases: &[usize] = if queue { &[0] } else { &[16, 128, rows] };
-            if matches!(layout, LOOKUPS | PICKED) && !queue {
+            if matches!(layout, LOOKUPS | PICKED | SCALES) && !queue {
                 continue;
             }
             for &span in cases {
@@ -1793,8 +1805,23 @@ fn compare_shared(narrow: bool, layout: u8) {
                                 });
                                 unsafe {
                                     if layout != 0 {
-                                        let kernel = if matches!(layout, LOOKUPS | PICKED) {
-                                            if mode == 0 {
+                                        let kernel = if matches!(layout, LOOKUPS | PICKED | SCALES)
+                                        {
+                                            if layout == SCALES {
+                                                if mode == 0 {
+                                                    shared_job
+                                                } else {
+                                                    dispatch_lookup::<
+                                                        true,
+                                                        SELECTED,
+                                                        false,
+                                                        true,
+                                                        0,
+                                                        true,
+                                                        true,
+                                                    >
+                                                }
+                                            } else if mode == 0 {
                                                 shared_dispatch::<true, SELECTED, false, true>
                                             } else if layout == PICKED {
                                                 shared_job
@@ -1806,6 +1833,7 @@ fn compare_shared(narrow: bool, layout: u8) {
                                                     true,
                                                     2,
                                                     false,
+                                                    false,
                                                 >
                                             } else {
                                                 dispatch_lookup::<
@@ -1814,6 +1842,7 @@ fn compare_shared(narrow: bool, layout: u8) {
                                                     false,
                                                     true,
                                                     1,
+                                                    false,
                                                     false,
                                                 >
                                             }
@@ -1928,7 +1957,9 @@ fn compare_shared(narrow: bool, layout: u8) {
                     a.sort_unstable_by(f64::total_cmp);
                     a[4]
                 });
-                let name = if layout == PICKED {
+                let name = if layout == SCALES {
+                    "scales"
+                } else if layout == PICKED {
                     "picked"
                 } else if layout == LOOKUPS {
                     if narrow {
