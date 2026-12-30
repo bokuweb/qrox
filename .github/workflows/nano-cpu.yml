@@ -126,6 +126,8 @@ jobs:
             if [[ "${{ inputs.amd_queue }}" == "true" ]]; then
               ./nano-tests mxfp4::raw4:: --test-threads=1
               for trial in 1 2 3; do
+                ./nano-tests --exact mxfp4::raw4::profile_activation --ignored --nocapture | tee activation.log
+                test "$(grep -c '^activation K=' activation.log)" -eq 6
                 QROX_PROFILE_IDLE=1 ./nano-tests --exact mxfp4::raw4::profile_queue --ignored --nocapture | tee idle.log
                 test "$(grep -c '^idle K=' idle.log)" -eq 36
                 QROX_PROFILE_PRIME=1 ./nano-tests --exact mxfp4::raw4::profile_queue --ignored --nocapture | tee prime.log

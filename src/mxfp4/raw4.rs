@@ -777,15 +777,16 @@ fn compact_matches_full_preparation() {
             scale: [0u16, 0x8000, 1, 0x83ff, 0x0400, 0x7bff, 0xbc00][k % 7].to_le_bytes(),
         });
         let full = prepare::<K, G, M>(&x);
-        let small = compact::<K, G, M>(&x);
-        for (a, b) in full.iter().zip(&small) {
-            // Compare the four SIMD fields individually, including signed zero.
-            let bits = |v: __m512i| unsafe { core::mem::transmute::<_, [u64; 8]>(v) };
-            assert_eq!(bits(a.lo), bits(b.lo));
-            assert_eq!(bits(a.hi), bits(b.hi));
-            assert_eq!(bits(a.corr), bits(b.corr));
-            let scales = |v: __m512| unsafe { core::mem::transmute::<_, [u32; 16]>(v) };
-            assert_eq!(scales(a.factors), scales(b.factors));
+        for small in [compact::<K, G, M>(&x), packed_scales::<K, G, M>(&x)] {
+            for (a, b) in full.iter().zip(&small) {
+                // Compare the four SIMD fields individually, including signed zero.
+                let bits = |v: __m512i| unsafe { core::mem::transmute::<_, [u64; 8]>(v) };
+                assert_eq!(bits(a.lo), bits(b.lo));
+                assert_eq!(bits(a.hi), bits(b.hi));
+                assert_eq!(bits(a.corr), bits(b.corr));
+                let scales = |v: __m512| unsafe { core::mem::transmute::<_, [u32; 16]>(v) };
+                assert_eq!(scales(a.factors), scales(b.factors));
+            }
         }
     }
     check::<24, 6, 6>();
@@ -2092,4 +2093,125 @@ fn compare_single(narrow: bool) {
     assert!(super::use_raw4());
     bench::<24, 6>(narrow);
     bench::<128, 32>(narrow);
+}
+
+#[cfg(test)]
+#[inline(always)]
+fn packed_scales<const K: usize, const G: usize, const M: u8>(x: &[Block; K]) -> [Group; G] {
+    const {
+        assert!(K % 8 == 0 && K == G * 4);
+    }
+    let mut scales = [0.0f32; K];
+    for (blocks, dst) in x
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(scales.as_chunks_mut::<8>().0)
+    {
+        let h = blocks.each_ref().map(|b| i16::from_le_bytes(b.scale));
+        unsafe {
+            let v = _mm_setr_epi16(h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+            _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_cvtph_ps(v));
+        }
+    }
+    core::array::from_fn(|g| unsafe { group::<M>(x, &scales, g * 4) })
+}
+
+#[test]
+#[ignore = "AMD compare activation preparation with ideal local reuse"]
+fn profile_activation() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec};
+    #[inline(never)]
+    fn panel<
+        const K: usize,
+        const G: usize,
+        const M: u8,
+        const PF: u8,
+        const E: bool,
+        const C: u8,
+    >(
+        w: &[u8],
+        x: &[Block; K],
+        cache: &[Group; G],
+        y: &mut [f32],
+    ) {
+        let tmp;
+        let groups = if C == 2 {
+            cache
+        } else {
+            tmp = if C == 1 {
+                packed_scales::<K, G, M>(x)
+            } else {
+                prepare::<K, G, M>(x)
+            };
+            &tmp
+        };
+        prepared_panel::<K, G, M, PF, E, 0>(w, groups, y);
+    }
+    fn bench<const K: usize, const G: usize, const M: u8, const PF: u8, const E: bool>(
+        spans: &[usize],
+    ) {
+        let x = core::array::from_fn(|k| Block {
+            values: core::array::from_fn(|i| (i * 17 + k * 43) as i8),
+            scale: (0x2600u16 + (k * 5) as u16).to_le_bytes(),
+        });
+        let cache = prepare::<K, G, M>(&x);
+        let mut w = vec![0u8; 32 * 98304 * 17 + 1];
+        for (i, b) in w[1..].chunks_exact_mut(17).enumerate() {
+            for (j, v) in b.iter_mut().enumerate() {
+                *v = (i * 59 + j * 83) as u8;
+            }
+            b[0] = 110 + (i % 23) as u8;
+        }
+        let kernels: [fn(&[u8], &[Block; K], &[Group; G], &mut [f32]); 3] = [
+            panel::<K, G, M, PF, E, 0>,
+            panel::<K, G, M, PF, E, 1>,
+            panel::<K, G, M, PF, E, 2>,
+        ];
+        for &n in spans {
+            let used = 32 * 98304 / K / n * n;
+            let mut out = [(); 3].map(|_| vec![f32::NAN; used]);
+            let mut times = [[0u128; 15]; 3];
+            for round in 0..18 {
+                for j in 0..3 {
+                    let c = (round + j) % 3;
+                    let start = Instant::now();
+                    for (weights, y) in w[1..]
+                        .chunks_exact(n * K * 17)
+                        .zip(out[c].chunks_exact_mut(n))
+                    {
+                        kernels[c](weights, black_box(&x), black_box(&cache), y);
+                    }
+                    if round >= 3 {
+                        times[c][round - 3] = start.elapsed().as_nanos();
+                    }
+                }
+                for test in &out[1..] {
+                    assert!(out[0]
+                        .iter()
+                        .zip(test)
+                        .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                }
+            }
+            let [base, packed, reuse] = times.map(|mut t| {
+                t.sort_unstable();
+                t[7] as f64 / 1e6
+            });
+            println!(
+                "activation K={K} rows={n} base_ms={base:.4} packed_gain={:.3} reuse_gain={:.3}",
+                base / packed,
+                base / reuse
+            );
+        }
+    }
+    assert!(super::use_raw4());
+    if super::raw4_cpu(false) {
+        bench::<24, 6, 7, 2, true>(&[144, 160, 1024]);
+        bench::<128, 32, 7, 2, true>(&[16, 32]);
+        bench::<128, 32, 7, 2, false>(&[192]);
+    } else {
+        bench::<24, 6, 6, 2, true>(&[144, 160, 1024]);
+        bench::<128, 32, 6, 8, true>(&[16, 32, 192]);
+    }
 }
