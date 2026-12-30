@@ -581,6 +581,34 @@ fn single_route_correction_extremes() {
 }
 
 #[test]
+fn single_route_small_scales() {
+    extern crate std;
+    fn check<const K: usize, const G: usize>() {
+        let mut w = std::vec![0x11; 4 * K * 17];
+        for (i, b) in w.chunks_exact_mut(17).enumerate() {
+            b[0] = (i / K) as u8;
+        }
+        // Amplify each tiny scale before accumulation. Mixing these
+        // blocks with regular exponents would hide errors in the sum.
+        let x = [Block {
+            scale: 0x6000u16.to_le_bytes(),
+            values: [1; 32],
+        }; K];
+        let expected = core::array::from_fn::<_, 4, _>(|r| {
+            super::reference(&w[r * K * 17..(r + 1) * K * 17], &x).to_bits()
+        });
+        let mut y = [0.; 4];
+        let p = prepare::<K, G, 7>(&x);
+        prepared_panel::<K, G, 7, 2, true, 0>(&w, &p, &mut y);
+        assert_eq!(y.map(f32::to_bits), expected);
+        prepared_panel::<K, G, 7, 2, false, 0>(&w, &p, &mut y);
+        assert_eq!(y.map(f32::to_bits), expected);
+    }
+    check::<24, 6>();
+    check::<128, 32>();
+}
+
+#[test]
 fn raw4_matches_scalar() {
     extern crate std;
     use std::vec;
