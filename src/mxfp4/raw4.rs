@@ -1128,6 +1128,7 @@ fn profile_shared_widths() {
 // Preserve the 17-byte storage budget. Each four-row tile has one
 // contiguous nibble plane and a trailing plane of block-major exponents.
 pub(super) fn pack_plane4<const K: usize>(src: &[u8], dst: &mut [u8]) {
+    const { assert!(K == 24 || K == 128) };
     debug_assert_eq!(src.len(), dst.len());
     debug_assert_eq!(src.len() % (4 * K * 17), 0);
     for (raw, packed) in src

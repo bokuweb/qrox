@@ -715,7 +715,11 @@ fn batch_columns() {
         let mut w = [0u8; 272 * 128 * 3];
         let mut raw = [0u8; 272 * 128 * 3];
         for (i, b) in raw.chunks_exact_mut(17).enumerate() {
-            b[0] = 110 + (i % 24) as u8;
+            b[0] = match i % 16 {
+                0 => 0,
+                1 => 1,
+                _ => 110 + (i % 24) as u8,
+            };
             for (j, q) in b[1..].iter_mut().enumerate() {
                 *q = (i * 71 + j * 113) as u8;
             }
