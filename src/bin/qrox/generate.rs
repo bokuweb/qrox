@@ -1110,7 +1110,7 @@ pub fn run(
         println!("fixed_q4={} fixed_q5={}", fixed.0, fixed.1);
         println!("gdn_pair={pair} gdn_reg={reg} gdn_quad={quad}");
         let q6_blocks4 = blocks4_flags[round % blocks4_flags.len()] && qrox::q6::HAS_CENTERED;
-        let q6_stream = q6_blocks4 && stream6_flags[round % stream6_flags.len()];
+        let q6_stream = !six && q6_blocks4 && stream6_flags[round % stream6_flags.len()];
         let q6_two = two_flags[round % two_flags.len()] && qrox::q6::HAS_CENTERED;
         let q6_reload_down = q6_two && reload_flags[round % reload_flags.len()];
         let q6_fused =
@@ -1231,7 +1231,7 @@ pub fn run(
             crate::moe::PROMPT_BUFFER.set(prompt_buffer.clone());
             crate::moe::SHARE_Q45.set(share);
             crate::moe::Q6_BLOCKS4.set(q6_blocks4);
-            crate::moe::Q6_STREAM.set(q6_stream);
+            crate::moe::Q6_STREAM.set([q6_stream; 2]);
             crate::moe::Q6_SEEDS.set([0, usize::from(q6_reload_down)]);
             crate::moe::Q6_TWO.set(if q6_two { crate::moe::PAIRED_WIDTHS } else { 0 });
             crate::moe::Q6_FOLD.set(q6_fold);

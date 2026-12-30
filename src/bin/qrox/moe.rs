@@ -501,7 +501,7 @@ thread_local! {
     // [gate/up, down]. 1 reloads the input per row, 2/4 test offset widths.
     pub(super) static Q6_SEEDS: std::cell::Cell<[usize;2]> = const {std::cell::Cell::new([0;2])};
     pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
-    pub(super) static Q6_STREAM: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_STREAM: std::cell::Cell<[bool; 2]> = const {std::cell::Cell::new([false; 2])};
     pub(super) static Q6_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     #[cfg(test)]
     static Q6_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -659,8 +659,8 @@ impl Matrix {
                 #[cfg(test)]
                 8 if Q6_ALIGNED.get() =>
                     q6::matvec_blocks4_layout::<8, true>(w, x.try_into().unwrap(), y),
-                2 if Q6_STREAM.get() => q6::matvec_stream::<2>(w, x.try_into().unwrap(), y),
-                8 if Q6_STREAM.get() => q6::matvec_stream::<8>(w, x.try_into().unwrap(), y),
+                2 if Q6_STREAM.get()[1] => q6::matvec_stream::<2>(w, x.try_into().unwrap(), y),
+                8 if Q6_STREAM.get()[0] => q6::matvec_stream::<8>(w, x.try_into().unwrap(), y),
                 2 => q6::matvec_blocks4::<2>(w, x.try_into().unwrap(), y),
                 _ => q6::matvec_blocks4::<8>(w, x.try_into().unwrap(), y),
             },
@@ -4446,7 +4446,9 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let grouped6 = std::env::var_os("QROX_PROFILE_Q6_SCALES").is_some();
     let stream6 = std::env::var_os("QROX_PROFILE_Q6_STREAM").is_some();
     let aligned6 = stream6 || grouped6 || std::env::var_os("QROX_PROFILE_Q6_ALIGNED").is_some();
-    let modes = if aligned6 {
+    let modes = if stream6 && B == 1 {
+        4
+    } else if aligned6 {
         if B == 1 {
             2
         } else {
@@ -4509,7 +4511,12 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     if aligned6 {
                         Q6_BLOCKS4.set(B == 1 || mode > 0);
                         Q6_ALIGNED.set(!stream6 && !grouped6 && mode == modes - 1);
-                        Q6_STREAM.set(stream6 && mode == modes - 1);
+                        // Single sequence: default, gate/up, down, both.
+                        Q6_STREAM.set(if stream6 && B == 1 {
+                            [mode & 1 != 0, mode & 2 != 0]
+                        } else {
+                            [stream6 && mode == modes - 1; 2]
+                        });
                         Q6_SCALES.set(grouped6 && mode == modes - 1);
                     } else if shared_planes {
                         Q45_SHARED_PLANES.set(mode != 0);
