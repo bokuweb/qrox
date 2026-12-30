@@ -3425,3 +3425,36 @@ Q8 の 12 形状で標準比 1.11〜1.29 倍、加重合計で 1.23 倍。
 Rust 944.9 ms。x86_64 では Rust オブジェクトの AVX-512 VNNI、VL、F16C、FMA
 が揃わない場合、Nano Q8 は ggml 標準経路へ戻し、この比較はスキップする。
 これはビルド時の判定。別 CPU 向けにビルドしたバイナリの移植性は保証しない。
+
+### 転記冒頭の短い照合と文末での停止
+
+`QROX_NANO_COPY=31 QROX_NANO_CONSENSUS=sequence` の試験。
+生成冒頭の異なる 4 トークンが入力中で一意に一致すると、まず最大 4 個を提示する。
+以降も生成済みの先頭から一致し、8 個以上確認できた場合に最大 31 個まで延ばす。
+既存の 16 個の候補を延ばす際はその全体と一致する場合に限る。
+NemoChonk のピリオド＋改行（ID 1452）を含めて止め、次の指示を巻き込まない。
+全候補をターゲットで検証する。通常の単独生成では無効。
+
+Apple Silicon 32 GiB、NemoChonk Nano 95B MXFP4 実モデル、CPU 4 スレッド、
+1 枠、mmap、no-repack、no-warmup、キャッシュなし。各 1 回、旧版、標準、新版の順。
+`/tokenize` で add_special=true、`/completion` に 50 ID を渡し、
+temperature=0、ignore_eos=true、n_predict=44。qrox は QROX_NANO_STEPS=1。
+合成した入力は以下の通り（末尾改行なし）。
+
+```text
+Copy the following text exactly.
+Text: The bronze bell stood near the southern entrance. At dawn the keeper opened the small wooden gate and walked towards the river. A flock of birds passed over the bridge as the first boat arrived.
+Exact copy:
+```
+
+| 経路 | 入力秒 | 生成秒 | 生成 tok/s | 採用/候補 |
+| --- | ---: | ---: | ---: | ---: |
+| llama.cpp | 44.60 | 54.50 | 0.789 | — |
+| qrox 4dcddf9 | 48.08 | 90.99 | 0.473 | 30/32 |
+| qrox 転記対応 | 46.32 | 49.49 | 0.869 | 33/33 |
+
+旧版では 2 回目の 16 候補の末尾で棄却し、16 位置の再計算に 26.81 秒。
+新版は 4 + 29 候補で再計算なし。転記した 38 ID は全経路で入力と一致した。
+続く 6 ID は qrox の新旧で同じだが標準とは異なる。原因は未特定。
+モデルが物理メモリに収まらず、読み込みや実行順による変動を含む。
+標準比で生成 1.10 倍、入力込み 1.03 倍という単発の観測で、AMD や自由生成には外挿できない。

@@ -698,6 +698,53 @@ fn after_edit(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32
     tail.get(..limit.min(tail.len()))
 }
 
+// Bootstrap a quotation only from a unique match entirely within the
+// current prompt. Avoid control tokens, repeated keys, and crossing the
+// boundary into the completion. A short probe can establish an 8-token match.
+fn quotation(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32]> {
+    let generated = h.get(prompt..)?;
+    // Only probe at the start of a verbatim answer. This also bounds
+    // unsuccessful prompt scans on long free-form completions.
+    if !(3..=31).contains(&generated.len()) {
+        return None;
+    }
+    let key = generated.last_chunk::<3>()?;
+    if last < 1024
+        || key.iter().any(|&t| t < 1024 || t == last)
+        || key[0] == key[1]
+        || key[1] == key[2]
+        || key[0] == key[2]
+    {
+        return None;
+    }
+    let source = h.get(..prompt.checked_sub(1)?)?;
+    let mut hits =
+        occurrences(source, last).filter(|&end| end >= 3 && source.get(end - 3..end) == Some(key));
+    let end = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    if source.get(end.checked_sub(generated.len())?..end) != Some(generated) {
+        return None;
+    }
+    let confirmed = generated.len() >= 7;
+    let cap = limit.min(if confirmed { 31 } else { 4 });
+    let tail = source.get(end + 1..)?;
+    let mut n = 0;
+    for &token in tail.iter().take(cap) {
+        if token < 1024 {
+            break;
+        }
+        n += 1;
+        // NemoChonk ".\n" often ends the copied passage. Avoid drafting
+        // the next instruction, which could force a full batch replay.
+        if token == 1452 {
+            break;
+        }
+    }
+    tail.get(..n).filter(|v| !v.is_empty())
+}
+
 /// Replay can disable edit recovery for paired comparisons.
 pub fn sequence_with_recovery(
     h: &[i32],
@@ -839,6 +886,13 @@ pub fn sequence_with_recovery(
         prompt_restart(h, last, prompt)
             .or_else(|| after_edit(h, last, prompt, out.len()))
             .unwrap_or_default()
+    } else {
+        draft
+    };
+    let draft = if recover && (draft.is_empty() || (draft.len() == 16 && out.len() > 16)) {
+        quotation(h, last, prompt, out.len())
+            .filter(|q| q.len() > draft.len() && q.starts_with(draft))
+            .unwrap_or(draft)
     } else {
         draft
     };
@@ -1166,4 +1220,32 @@ fn group_depth_requires_three_quarters_and_respects_slot_caps() {
     assert_eq!(group_depth(&[1, 2, 7, 5]), 1);
     assert_eq!(group_depth(&[4, 4, 5, 3, 0, 6, 9, 8]), 4);
     assert_eq!(group_depth(&[7, 6, 5, 4]), 4);
+}
+
+#[test]
+fn quotation_probes_then_extends_only_the_verified_prefix() {
+    let p = 51;
+    let mut history: [i32; 59] = core::array::from_fn(|i| 2000 + (i % p) as i32);
+    let h = &history[..p + 3];
+    let mut out = [-1; 31];
+    let ids = [-1; DECIMALS];
+    assert_eq!(sequence(h, 2003, p, &ids, &mut out), 4);
+    assert_eq!(&out[..4], &h[4..8]);
+    assert_eq!(quotation(h, 2003, p, 0), None);
+    assert_eq!(quotation(h, 2003, p, 2), Some(&h[4..6]));
+    assert_eq!(quotation(h, 2003, p + 1, 31), None);
+    let h = &mut history;
+    assert_eq!(sequence(h, 2008, p, &ids, &mut out), 31);
+    assert_eq!(&out[..], &h[9..40]);
+    h[33] = 1452;
+    assert_eq!(sequence(h, 2008, p, &ids, &mut out), 25);
+    h[20] = 9;
+    assert_eq!(quotation(h, 2008, p, 31), Some(&h[9..20]));
+    h[0] = 3100;
+    assert_eq!(quotation(h, 2008, p, 31), None);
+    h[0] = 2000;
+    h.copy_within(5..9, 35);
+    assert_eq!(quotation(h, 2008, p, 31), None);
+    let at_end = [2000, 2001, 2002, 2003, 2100, 2000, 2001, 2002];
+    assert_eq!(quotation(&at_end, 2003, 5, 31), None);
 }

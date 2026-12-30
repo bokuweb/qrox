@@ -493,3 +493,16 @@ fn learns_to_trim_repeated_divergences() {
     assert_eq!(learned.calls + learned.accepted, tokens.len() - prompt - 1);
     assert!(4 * learned.calls + learned.proposed < 4 * fixed.calls + fixed.proposed);
 }
+
+#[test]
+fn quotation_stops_before_next_instruction_without_checkpoint_replay() {
+    let mut tokens: Vec<i32> = (2000..2046).collect();
+    tokens.push(1452);
+    tokens.extend([3000, 3001, 2008]);
+    let prompt = tokens.len();
+    tokens.extend_from_within(9..47);
+    tokens.extend(4000..4006);
+    let s = simulate(&tokens, prompt, Mode::Sequence(&[-1; 1110]), 31, true);
+    assert_eq!((s.calls, s.proposed, s.accepted, s.retries), (10, 33, 33, 0));
+    assert_eq!((s.width[4], s.width[29]), (1, 1));
+}
