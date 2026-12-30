@@ -191,6 +191,7 @@ unsafe fn shared<
 // Shared jobs on AMD families 19h and 1Ah preserve block order.
 const ORDERED: u8 = 2;
 const PAIRS: u8 = 3;
+const SELECTED: u8 = 4;
 
 pub(super) unsafe fn shared_job(
     w: *const u8,
@@ -200,7 +201,7 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
-    shared_dispatch::<true, ORDERED>(w, inputs, outputs, n, k, cols)
+    shared_dispatch::<true, SELECTED>(w, inputs, outputs, n, k, cols)
 }
 
 unsafe fn shared_dispatch<const AUTO: bool, const LAYOUT: u8>(
@@ -223,7 +224,9 @@ unsafe fn shared_dispatch<const AUTO: bool, const LAYOUT: u8>(
             // Zen 5 benefits from packed reductions except for two short
             // up jobs. Retain the original correction on family 19h.
             let zen5 = super::raw4_cpu(false);
-            if AUTO && zen5 && !($k == 24 && n == 16 && matches!($n, 2 | 7)) {
+            if LAYOUT == SELECTED && !zen5 && !($k == 24 && $n == 2 && n == 16) {
+                shared::<$k, $g, $n, 6, PAIRS>(w, inputs, outputs, n)
+            } else if AUTO && zen5 && !($k == 24 && n == 16 && matches!($n, 2 | 7)) {
                 shared::<$k, $g, $n, 8, LAYOUT>(w, inputs, outputs, n)
             } else if zen5 {
                 shared::<$k, $g, $n, 7, LAYOUT>(w, inputs, outputs, n)
@@ -398,7 +401,9 @@ unsafe fn project_many<
         }));
         let mut sums = [_mm_setzero_ps(); N];
         const { assert!(LAYOUT < ORDERED || N <= 16) };
-        let transpose = LAYOUT >= ORDERED && N >= 4;
+        // Four-column sums alone regressed on 7-column Zen 5 up jobs.
+        let transpose =
+            LAYOUT >= ORDERED && N >= 4 && !(LAYOUT == SELECTED && MODE >= 7 && K == 24 && N == 7);
         let pair = LAYOUT == PAIRS && N % 4 >= 2;
         let mut tail = _mm256_setzero_ps();
         let mut wide = [_mm512_setzero_ps(); 4];
@@ -1374,14 +1379,14 @@ fn compare_shared(narrow: bool, layout: u8) {
                                     if layout != 0 {
                                         let kernel = if layout == PAIRS {
                                             if mode == 0 {
-                                                shared_job
+                                                shared_dispatch::<true, ORDERED>
                                             } else {
                                                 shared_dispatch::<true, PAIRS>
                                             }
                                         } else if mode == 0 {
                                             shared_dispatch::<true, 0>
-                                        } else if layout == 2 {
-                                            shared_job
+                                        } else if layout == ORDERED {
+                                            shared_dispatch::<true, ORDERED>
                                         } else {
                                             shared_dispatch::<true, 1>
                                         };
