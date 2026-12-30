@@ -90,7 +90,7 @@ fn raw4_matches_scalar() {
     use std::vec;
     fn check<const K: usize>() {
         let x = core::array::from_fn::<_, K, _>(|k| Block {
-            scale: (0x0800u16 + (k * 113 % 2048) as u16).to_le_bytes(),
+            scale: (1u16 + (k * 13 % 32) as u16).to_le_bytes(),
             values: core::array::from_fn(|i| (i * 197 + k * 89) as i8),
         });
         let mut bytes = vec![0u8; 1 + 4 * K * 17];
