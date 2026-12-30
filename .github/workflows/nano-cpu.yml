@@ -158,5 +158,5 @@ jobs:
           ./nano-tests q8::nano8::profile_ mxfp4::packed::profile_ mxfp4::profile_ --ignored --nocapture --test-threads=1
           QROX_PROFILE_SPLIT32=1 ./nano-tests mxfp4::profile_routed --ignored --nocapture --test-threads=1
       - name: Measure synthetic PACK16 loading in isolated processes
-        if: ${{ !inputs.amd_transpose && !inputs.amd_queue && !inputs.amd_dot && !inputs.amd_raw && !inputs.q8_only && !inputs.pack_columns }}
+        if: ${{ !inputs.zen5_dispatch && !inputs.amd_transpose && !inputs.amd_queue && !inputs.amd_dot && !inputs.amd_raw && !inputs.q8_only && !inputs.pack_columns }}
         run: cargo run --locked --release --example nano_pack_rss
