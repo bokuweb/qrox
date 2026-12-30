@@ -435,6 +435,7 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
     let mut sums = [[0.; 3]; WIDTHS.len()];
     let jobs = std::env::var_os("QROX_EXPERT_JOBS").is_some();
     let ranges = std::env::var_os("QROX_EXPERT_QUANT").is_some();
+    let control = ranges && std::env::var("QROX_EXPERT_QUANT").as_deref() == Ok("control");
     if ranges {
         assert!(!jobs && !pack && std::env::var_os("QROX_EXPERT_ONLY").is_some());
     }
@@ -517,12 +518,20 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
             });
             let modes = if pack || jobs || ranges { 4 } else { 3 };
             let mut baseline = Vec::new();
-            let mut times = [[0.; 9]; 4];
+            let mut times = [[0.; 20]; 4];
             let mut reference = Vec::new();
             let mut diff = 0f32;
-            for r in 0..12 {
-                for j in 0..modes {
-                    let mode = (r + j) % modes;
+            let samples = if ranges { 20 } else { 9 };
+            for r in 0..samples + 3 {
+                // After warmup, alternate the two queue modes without
+                // interleaving the slower stock and unqueued paths.
+                let paired = ranges && r >= 3;
+                for j in 0..if paired { 2 } else { modes } {
+                    let mode = if paired {
+                        2 + (r + j) % 2
+                    } else {
+                        (r + j) % modes
+                    };
                     let (g, y) = if mode == 3 && !jobs && !ranges {
                         pg.unwrap()
                     } else {
@@ -533,7 +542,7 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                     if ranges {
                         std::env::set_var(
                             "QROX_NANO_QUANT_RANGE",
-                            if mode == 3 { "1" } else { "0" },
+                            if mode == 3 && !control { "1" } else { "0" },
                         );
                     }
                     if jobs {
@@ -574,11 +583,16 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                 }
             }
             let [stock, tiles, queue, panel] = times.map(|mut t| {
-                t.sort_unstable_by(f64::total_cmp);
-                t[4]
+                t[..samples].sort_unstable_by(f64::total_cmp);
+                (t[(samples - 1) / 2] + t[samples / 2]) * 0.5
             });
             if ranges {
-                println!("quant_compare k={k} cols={cols} mixed={mixed} shared={shared} queue_ms={queue:.4} range_ms={panel:.4} gain={:.3} abs={diff:.6}",queue/panel);
+                let label = if control {
+                    "quant_control"
+                } else {
+                    "quant_compare"
+                };
+                println!("{label} k={k} cols={cols} mixed={mixed} shared={shared} queue_ms={queue:.4} range_ms={panel:.4} gain={:.3} abs={diff:.6}",queue/panel);
                 continue;
             }
             if jobs {

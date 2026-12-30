@@ -89,9 +89,14 @@ jobs:
             JOBS=4 bash build.sh --nano-graph
             build/nano-graph 4
             unset QROX_EXPERT_JOBS
+            QROX_EXPERT_QUANT=control build/nano-graph 4
             export QROX_EXPERT_QUANT=1
+            set -o pipefail
             for trial in 1 2 3; do
-              build/nano-graph 4
+              build/nano-graph 4 2>&1 | tee build/quant.log
+              grep -q "Rust Nano Q8 range active k=768 lanes=1 " build/quant.log
+              grep -q "Rust Nano Q8 range active k=4096 lanes=10 " build/quant.log
+              test "$(grep -c '^quant_compare ' build/quant.log)" -eq 14
             done
             exit 0
           fi
