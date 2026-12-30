@@ -92,17 +92,26 @@ pub(super) fn draft(
     // The final sampled token is pending, outside h. Only inspect a bounded
     // suffix until we know we are at a tool name in this completion.
     let generated = h.get(prompt..)?;
-    let (prefix, before_call) = if last == CALL {
-        (&[][..], generated)
+    let (prefix, before_call, resume) = if last == CALL {
+        (&[][..], generated, None)
     } else {
-        let recent = generated.get(generated.len().saturating_sub(24)..)?;
+        // Name and key (24 each), delimiters, space and up to 7 digits.
+        let recent = generated.get(generated.len().saturating_sub(60)..)?;
         let prefix = recent.get(recent.iter().rposition(|&t| t == CALL)? + 1..)?;
-        if last == ARGS || prefix.contains(&ARGS) {
+        if last == ARGS {
             return None;
         }
         // A tool name may itself contain digits. Only tokens before
         // the marker can establish a reasoning echo.
-        (prefix, generated.get(..generated.len() - prefix.len() - 1)?)
+        let before = generated.get(..generated.len() - prefix.len() - 1)?;
+        if let Some((name, args)) = split(prefix, &[ARGS]) {
+            if last < 0 || !ids.contains(&last) {
+                return None;
+            }
+            (name, before, Some(args))
+        } else {
+            (prefix, before, None)
+        }
     };
     let input = h.get(..prompt)?;
     let start = input.iter().rposition(|&t| t == 5)?;
@@ -121,7 +130,9 @@ pub(super) fn draft(
         if name.is_empty() || name.len() > 24 {
             return None;
         }
-        let remaining = if last == CALL {
+        let remaining = if resume.is_some() {
+            (name == prefix).then_some(&[][..])
+        } else if last == CALL {
             Some(name)
         } else {
             name.strip_prefix(prefix)
@@ -139,7 +150,7 @@ pub(super) fn draft(
             break;
         }
     }
-    if !multiple && last != CALL {
+    if !multiple && last != CALL && resume.is_none() {
         return None;
     }
     let (name, body, nonfinal) = selected?;
@@ -169,6 +180,25 @@ pub(super) fn draft(
     } else {
         None
     };
+    if let Some(args) = resume {
+        // When the target corrects the last digit, verify the delimiter
+        // alongside that correction. Never copy the rejected number back.
+        let digits = args
+            .strip_prefix(&[OPEN])?
+            .strip_prefix(key)?
+            .strip_prefix(&[COLON])?;
+        let digits = if direct {
+            digits
+        } else {
+            digits.strip_prefix(&[SPACE])?
+        };
+        let (_, head) = value?.split_last()?;
+        if digits != head {
+            return None;
+        }
+        *out.first_mut()? = CLOSE;
+        return Some(1);
+    }
     let end = if value.is_some() { &[CLOSE][..] } else { &[] };
     let mut written = 0;
     for (dst, t) in out.iter_mut().zip(
@@ -344,6 +374,18 @@ mod tests {
         let expected = [8800, 8801, ARGS, OPEN, 7700, COLON, SPACE, 1055, CLOSE];
         let run = |h: &[i32], last, out: &mut [i32]| super::super::sequence(h, last, n, &ids, out);
         let compact = [8800, 8801, ARGS, OPEN, 7700, COLON, 1055, CLOSE];
+        // The target chose 8 instead of 7. Propose only the closing brace.
+        h[n..n + 7].copy_from_slice(&[CALL, 8800, 8801, ARGS, OPEN, 7700, COLON]);
+        assert_eq!(run(&h[..n + 7], 1056, &mut out), 1);
+        assert_eq!(out[0], CLOSE);
+        assert_eq!(draft(&h[..n + 7], 1056, n, &ids, &mut []), None);
+        assert_eq!(draft(&h[..n + 7], SPACE, n, &ids, &mut out), None);
+        h[n + 5] = 7701;
+        assert_eq!(draft(&h[..n + 7], 1056, n, &ids, &mut out), None);
+        h[n + 5] = 7700;
+        h[n + 7] = 1055;
+        assert_eq!(draft(&h[..n + 8], 1056, n, &ids, &mut out), None);
+
         for cap in 0..=31 {
             let len = run(&h[..n], CALL, &mut out[..cap]);
             assert_eq!(len, cap.min(compact.len()));

@@ -309,3 +309,25 @@ fn split_arguments_and_reasoning() -> Result<()> {
     assert!(!s.correct(false, 7));
     Ok(())
 }
+
+/// Run against the fixed lookup fixture with COPY=15, CONSENSUS=sequence
+/// and NANO_REPLAY=1. The fixture always generates 7, even when asked for 8.
+#[test]
+#[ignore = "requires a running Nano fixture with two tool declarations and replay"]
+fn resume_after_integer_correction() -> Result<()> {
+    assert_eq!(std::env::var("QROX_NANO_FIXTURE").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("QROX_PROBE_SHORT").as_deref(), Ok("1"));
+    assert!(matches!(
+        std::env::var("QROX_PROBE_DISTRACTOR").as_deref(),
+        Ok("first" | "last")
+    ));
+    let port = std::env::var("QROX_PORT")?.parse()?;
+    for (id, drafted, accepted) in [(7, 6, 6), (8, 7, 5), (7, 6, 6)] {
+        let result = request(port, true, true, id)?;
+        assert!(result.correct(true, 7));
+        assert_eq!(result.draft, Some(drafted));
+        assert_eq!(result.accepted, Some(accepted));
+    }
+    assert!(request(port, false, true, 7)?.correct(false, 7));
+    Ok(())
+}

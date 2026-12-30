@@ -2981,3 +2981,33 @@ STEPS=1。lookup と remove を宣言し、温度 0 で Lookup 7 を 7 回、
 QROX_PROBE_SHORT=1 QROX_NANO_FIXTURE=1 QROX_PROBE_DISTRACTOR=first \
   QROX_PROBE_MAX_N=8 cargo run --locked --example nano_probe
 ```
+
+### 整数引数を訂正した直後の閉じ括弧
+
+前節の縮小モデルで、モデル自身が出した訂正値に続けて閉じ括弧だけを提案する。
+ツール名とキーが宣言と一致し、整数の最後のトークンより前の部分と書式が
+予測に一致した場合に限る。閉じ括弧も本体が検証する。
+
+M1 Pro、CPU 2 スレッド、1 枠、MXFP4、STEPS、COPY=15、CONSENSUS=sequence。
+lookup と remove を宣言し、Lookup 7 と Lookup 8 を交互に各 6 回実行。
+固定出力は 7。8 を指定した場合に棄却されることを利用した試験。
+部分復元を有効にしたまま 63d4b9f、新版、新版、63d4b9f の順で再起動。
+各欄は 12 件の predicted_ms 中央値。入力時間を含まない。
+
+| 条件 | 旧版 ms | 新版 ms | ツール名選択後の decode 幅 |
+|---|---:|---:|---|
+| 数値一致 | 122.7 | 124.3 | 7 → 7 |
+| 数値訂正 | 177.0 | 156.6 | 7,1,1 → 7,2 |
+
+訂正時の採用は 4/6 → 5/7。別試行で部分復元を無効にした場合は
+従来のチェックポイント復元で 7,6,1 のまま、215.4 → 221.9 ms。
+実モデルの誤予測率、AMD での改善、一般の文章への効果を示す値ではない。
+
+固定応答の縮小モデルを QROX_NANO_REPLAY=1、QROX_NANO_COPY=15、
+QROX_NANO_CONSENSUS=sequence で起動して以下の回帰テストを実行する。
+接続先ポートは起動時と合わせる。first と last の両方で確認した。
+
+```sh
+QROX_PORT=18793 QROX_NANO_FIXTURE=1 QROX_PROBE_SHORT=1 QROX_PROBE_DISTRACTOR=first \
+ cargo test --locked --example nano_probe resume_after_integer_correction -- --ignored
+```
