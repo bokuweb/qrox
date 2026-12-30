@@ -59,6 +59,7 @@ fn main() {
             return;
         }
     }
+    let mut q8 = [[0.0; 3]; 2];
     for (k, n, count) in [
         (3072usize, 1536usize, 32),
         (3072, 9216, 32),
@@ -146,13 +147,27 @@ fn main() {
                     t.sort_unstable_by(f64::total_cmp);
                     t[4]
                 });
+                // With HEAD and DENSE enabled, SINGLE and WIDE remain opt-in.
+                let selected = if cols == 8 && k == 3072 && n != 12288 {
+                    rust
+                } else {
+                    base
+                };
+                let totals = &mut q8[usize::from(cols == 8)];
+                for (sum, t) in totals.iter_mut().zip([base, selected, rust]) {
+                    *sum += count as f64 * t;
+                }
                 println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} gain={:.3} abs={diff:.6}",base/rust);
             }
             ggml_free(scratch);
             ggml_free(c);
         }
     }
+    for (cols, [stock, selected, forced]) in [1, 8].into_iter().zip(q8) {
+        println!("weighted_q8 cols={cols} ggml_ms={stock:.4} head_dense_ms={selected:.4} forced_ms={forced:.4}");
+    }
 }
+
 // One route per selected expert per token. The eight-token trace has 59
 // singleton, nine double and one triple hits. Exercise both input strides.
 unsafe fn expert_graph(threads: i32) {
