@@ -36,7 +36,7 @@ pub(super) fn one_extra(model: Cpu, w: &[Block], x: &[Block], out: &mut [f32]) -
         true
     }
     match (model, x.len()) {
-        (Cpu::Amd19, 48 | 128 | 384) => matvec_rows::<8>(w, x, out),
+        (Cpu::Amd19, 24 | 48 | 128 | 384) => matvec_rows::<8>(w, x, out),
         (Cpu::Amd1a, 24) => project::<24>(w, x, out),
         (Cpu::Amd1a, 48) => project::<48>(w, x, out),
         (Cpu::Amd1a, 128) => project::<128>(w, x, out),
@@ -60,15 +60,11 @@ fn single_extra_dispatch() {
         for model in [Cpu::Amd19, Cpu::Amd1a] {
             let mut dst = [f32::NAN; 98];
             assert!(!one_extra(model, &w, &x, &mut dst[1..96]));
-            if one_extra(model, &w, &x, &mut dst[1..97]) {
-                assert!(dst[1..97]
-                    .iter()
-                    .zip(reference)
-                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
-            } else {
-                assert!(model == Cpu::Amd19 && k == 24);
-                assert!(dst.iter().all(|v| v.is_nan()));
-            }
+            assert!(one_extra(model, &w, &x, &mut dst[1..97]));
+            assert!(dst[1..97]
+                .iter()
+                .zip(reference)
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             assert!(dst[0].is_nan() && dst[97].is_nan());
         }
     }
