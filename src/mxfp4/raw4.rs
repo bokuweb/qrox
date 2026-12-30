@@ -116,6 +116,73 @@ fn prepared_panel<const K: usize, const G: usize, const MODE: u8, const PF: u8>(
     }
 }
 
+// Keep per-column Q8 permutations and corrections live across a worker's
+// row range. The routed destinations need not be adjacent.
+#[inline(never)]
+unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>(
+    w: *const u8,
+    inputs: *const *const Block,
+    outputs: *const *mut f32,
+    n: usize,
+) {
+    unsafe {
+        let groups: [[Group; G]; N] = core::array::from_fn(|c| {
+            prepare::<K, G, MODE>(&*(*inputs.add(c)).cast::<[Block; K]>())
+        });
+        let weights = core::slice::from_raw_parts(w, n * K * 17);
+        let bytes = 4 * K * 17;
+        for (r, tile) in weights.chunks_exact(bytes).enumerate() {
+            let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
+            let v = project_many::<K, N, MODE, 2>(
+                tile,
+                [&[]; N],
+                &[[0.; K]; N],
+                ahead,
+                groups.as_flattened(),
+            );
+            for (c, y) in v.iter().enumerate() {
+                core::ptr::copy_nonoverlapping(y.as_ptr(), (*outputs.add(c)).add(r * 4), 4);
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn shared_job(
+    w: *const u8,
+    inputs: *const *const Block,
+    outputs: *const *mut f32,
+    n: usize,
+    k: usize,
+    cols: usize,
+) -> bool {
+    if !super::use_raw4()
+        || n == 0
+        || n % 16 != 0
+        || !matches!((k, n), (24, 1..=4096) | (128, 1..=768))
+    {
+        return false;
+    }
+    macro_rules! run {
+        ($k:literal,$g:literal,$n:literal) => {{
+            if super::raw4_cpu(false) {
+                shared::<$k, $g, $n, 7>(w, inputs, outputs, n)
+            } else {
+                shared::<$k, $g, $n, 6>(w, inputs, outputs, n)
+            }
+        }};
+    }
+    unsafe {
+        match (k, cols) {
+            (24, 2) => run!(24, 6, 2),
+            (24, 3) => run!(24, 6, 3),
+            (128, 2) => run!(128, 32, 2),
+            (128, 3) => run!(128, 32, 3),
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Caller owns n contiguous output rows, with the same valid weight and input
 /// buffers as qrox_rust_mxfp4, extended to a whole worker range.
 #[inline(always)]
@@ -182,7 +249,7 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8, const PF:
     debug_assert!(
         K % 4 == 0
             && (if MODE >= 5 {
-                N == 1 && prepared.len() == K / 4
+                prepared.len() == N * (K / 4)
             } else {
                 xs.iter().all(|x| x.len() == K)
             })
@@ -266,7 +333,7 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8, const PF:
                     corr,
                     factors,
                 } = if MODE >= 5 {
-                    *prepared.get_unchecked(k / 4)
+                    *prepared.get_unchecked(col * (K / 4) + k / 4)
                 } else {
                     group::<MODE>(x, &scales[col], k)
                 };
@@ -511,7 +578,8 @@ fn profile_queue() {
             black_box(acc);
         }
     }
-    fn bench<const K: usize, const G: usize>(mixed: bool, partitions: u32) {
+    fn bench<const K: usize, const G: usize>(width: usize, partitions: u32) {
+        let mixed = width == 0;
         let threads = thread::available_parallelism().unwrap().get().min(4);
         let mut counts = [0i64; 256];
         if mixed {
@@ -520,15 +588,24 @@ fn profile_queue() {
             counts[68] = 3;
         } else {
             counts[..10].fill(1);
+            if width > 1 {
+                counts[..80 / width].fill(width as i64);
+            }
         }
         let mut tasks = [0u32; 256];
         let tiles = 98304 / K / 16;
         // Use the same row spans as a larger server even when only four
         // cores are available. This does not simulate its memory bandwidth.
         let total = super::expert_tasks(&counts, tiles as u32, partitions, &mut tasks);
-        let experts = if mixed { 69 } else { 10 };
+        let experts = if mixed {
+            69
+        } else if width > 1 {
+            80 / width
+        } else {
+            10
+        };
         // Cycle through distinct projections to exceed the warm single-expert case.
-        let copies = if mixed { 3 } else { 13 };
+        let copies = if width == 1 { 13 } else { 3 };
         let mut w = vec![0u8; copies * experts * 98304 * 17];
         for (i, b) in w.chunks_exact_mut(17).enumerate() {
             b.fill((i * 71) as u8);
@@ -550,6 +627,43 @@ fn profile_queue() {
             }
         }
         if super::use_raw4() {
+            let ptrs = x.each_ref().map(|a| a.as_ptr());
+            for cols in 2..=3 {
+                let mut rows = core::array::from_fn::<_, 3, _>(|_| vec![f32::NAN; tiles * 16 + 2]);
+                let out = rows.each_mut().map(|y| y[1..].as_mut_ptr());
+                for (n, k, c) in [(0, K, cols), (17, K, cols), (16, 32, cols), (16, K, 4)] {
+                    assert!(!unsafe {
+                        shared_job(w.as_ptr(), ptrs.as_ptr(), out.as_ptr(), n, k, c)
+                    });
+                }
+                assert!(rows.iter().flatten().all(|v| v.is_nan()));
+                let out = rows.each_mut().map(|y| y[1..].as_mut_ptr());
+                assert!(unsafe {
+                    shared_job(w.as_ptr(), ptrs.as_ptr(), out.as_ptr(), tiles * 16, K, cols)
+                });
+                assert!(rows
+                    .iter()
+                    .all(|y| y[0].is_nan() && y[tiles * 16 + 1].is_nan()));
+                assert!(rows[cols..].iter().flatten().all(|v| v.is_nan()));
+                for t in 0..tiles {
+                    let mut expected = [0.; 48];
+                    project_tile::<K, G>(
+                        0,
+                        &w[t * K * 272..(t + 1) * K * 272],
+                        &x,
+                        &mut expected,
+                        cols,
+                    );
+                    for c in 0..cols {
+                        for r in 0..16 {
+                            assert_eq!(
+                                rows[c][1 + t * 16 + r].to_bits(),
+                                expected[16 * c + r].to_bits()
+                            );
+                        }
+                    }
+                }
+            }
             for kernel in [
                 job,
                 job_prefetch::<1>,
@@ -586,7 +700,7 @@ fn profile_queue() {
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        const MODES: usize = 18;
+        const MODES: usize = 19;
         let mut times = [[0.; 15]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
@@ -594,6 +708,8 @@ fn profile_queue() {
                 scope.spawn(move || {
                     let mut y = [0.; 48];
                     let mut rows = [0.; 4096];
+                    let mut multi = [[0f32; 4096]; 3];
+                    let ptrs = x.each_ref().map(|v| v.as_ptr());
                     for r in 0..18 {
                         for j in 0..MODES {
                             let mode = (r + j) % MODES;
@@ -612,6 +728,26 @@ fn profile_queue() {
                                         job = next.fetch_add(1, Relaxed);
                                         continue;
                                     }
+                                    if mode == 18 && counts[a] > 1 {
+                                        let t = part * tiles / parts as usize;
+                                        let n = ((part + 1) * tiles / parts as usize - t) * 16;
+                                        let pos = (offset + t) * K * 272;
+                                        let out = multi.each_mut().map(|y| y.as_mut_ptr());
+                                        if unsafe {
+                                            shared_job(
+                                                w[pos..].as_ptr(),
+                                                ptrs.as_ptr(),
+                                                out.as_ptr(),
+                                                n,
+                                                K,
+                                                counts[a] as usize,
+                                            )
+                                        } {
+                                            black_box(&multi);
+                                            job = next.fetch_add(1, Relaxed);
+                                            continue;
+                                        }
+                                    }
                                     if mode >= 8 && counts[a] == 1 {
                                         let t = part * tiles / parts as usize;
                                         let n = ((part + 1) * tiles / parts as usize - t) * 16;
@@ -620,7 +756,7 @@ fn profile_queue() {
                                             let kernel = match mode {
                                                 9 => job_mode::<6, 0>,
                                                 10 => job_mode::<7, 0>,
-                                                11 => self::job,
+                                                11 | 18 => self::job,
                                                 12 => job_prefetch::<1>,
                                                 13 => job_prefetch::<2>,
                                                 14 => job_prefetch::<3>,
@@ -688,20 +824,23 @@ fn profile_queue() {
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48] =
+        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms] =
             times.map(|mut t| {
                 t.sort_by(f64::total_cmp);
                 t[7]
             });
         let mb = (experts * tiles * K * 272) as f64 / 1e6;
-        println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3}", mb/scan_ms,mb/selected);
+        println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3} shared={shared_ms:.3} gain={:.3}", mb/scan_ms,mb/selected,selected/shared_ms);
         println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} selected_ms={selected:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
     }
     for partitions in [
         thread::available_parallelism().unwrap().get().min(4) as u32,
         32,
     ] {
-        for mixed in [false, true] {
+        for mixed in [1, 0, 2, 3] {
+            if mixed > 1 && partitions != 32 {
+                continue;
+            }
             bench::<24, 6>(mixed, partitions);
             bench::<128, 32>(mixed, partitions);
         }

@@ -637,6 +637,31 @@ pub unsafe extern "C" fn qrox_nano_job(
 }
 
 /// # Safety
+/// Same buffer requirements as qrox_rust_mxfp4, for n contiguous rows of
+/// one routed expert per call. x and y each contain cols valid pointers.
+/// Output ranges must be mutually exclusive and disjoint from all inputs. A false return leaves all output untouched.
+#[no_mangle]
+#[allow(unused_variables, unreachable_code)]
+pub unsafe extern "C" fn qrox_nano_shared_job(
+    w: *const u8,
+    x: *const *const Block,
+    y: *const *mut f32,
+    n: usize,
+    blocks: usize,
+    cols: usize,
+) -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi"
+    ))]
+    return unsafe { raw4::shared_job(w, x, y, n, blocks, cols) };
+    false
+}
+
+/// # Safety
 /// The caller supplies a contiguous tile of n rows (17 bytes per block),
 /// blocks Q8_0 inputs and n exclusive, aligned f32 outputs.
 #[no_mangle]
