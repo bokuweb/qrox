@@ -126,7 +126,12 @@ fn main() {
             } else {
                 None
             };
-            for cols in [1usize, 8] {
+            let widths: &[usize] = if packed.is_some() {
+                &[1, 2, 3, 4, 8]
+            } else {
+                &[1, 8]
+            };
+            for &cols in widths {
                 let mut pg = None;
 
                 let g = ggml_new_graph(c);
@@ -205,6 +210,9 @@ fn main() {
                 });
                 if pg.is_some() {
                     println!("graph head16 cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} packed_ms={panel:.4} gain={:.3}",base/panel);
+                }
+                if cols != 1 && cols != 8 {
+                    continue;
                 }
                 // With HEAD and DENSE enabled, SINGLE and WIDE remain opt-in.
                 let selected = if cols == 8 && k == 3072 && n != 12288 {
