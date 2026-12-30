@@ -224,7 +224,17 @@ unsafe fn shared_dispatch<const AUTO: bool, const LAYOUT: u8>(
             // Zen 5 benefits from packed reductions except for two short
             // up jobs. Retain the original correction on family 19h.
             let zen5 = super::raw4_cpu(false);
-            if LAYOUT == SELECTED && !zen5 && !($k == 24 && $n == 2 && n == 16) {
+            // Family 1Ah: short down tails at widths 3 and 6 regress.
+            // For up, those widths benefit only on the smallest row span.
+            let paired = match ($k, $n) {
+                (24, 2 | 7) | (128, 7) => n >= 128,
+                (24, 3 | 6) => n == 16,
+                (128, 2) => true,
+                _ => false,
+            };
+            if LAYOUT == SELECTED && zen5 && paired {
+                shared::<$k, $g, $n, 8, PAIRS>(w, inputs, outputs, n)
+            } else if LAYOUT == SELECTED && !zen5 && !($k == 24 && $n == 2 && n == 16) {
                 shared::<$k, $g, $n, 6, PAIRS>(w, inputs, outputs, n)
             } else if AUTO && zen5 && !($k == 24 && n == 16 && matches!($n, 2 | 7)) {
                 shared::<$k, $g, $n, 8, LAYOUT>(w, inputs, outputs, n)
@@ -747,9 +757,9 @@ fn shared_jobs_match_separate_columns_across_panels() {
     if !super::use_raw4() {
         return;
     }
-    fn check<const K: usize>() {
-        const ROWS: usize = 48;
-        let mut w = vec![0u8; ROWS * K * 17 + 1];
+    fn check<const K: usize, const LEN: usize>() {
+        let rows = LEN - 2;
+        let mut w = vec![0u8; rows * K * 17 + 1];
         let mut seed = 19u32;
         for block in w[1..].chunks_exact_mut(17) {
             block.fill_with(|| {
@@ -765,24 +775,28 @@ fn shared_jobs_match_separate_columns_across_panels() {
             })
         });
         let inputs = x.each_ref().map(|a| a.as_ptr());
-        let mut expected = [[-1f32; ROWS + 2]; 16];
+        let mut expected = [[-1f32; LEN]; 16];
         for (input, out) in inputs.iter().zip(&mut expected) {
-            assert!(unsafe { job(w[1..].as_ptr(), *input, out[1..].as_mut_ptr(), ROWS, K) });
+            assert!(unsafe { job(w[1..].as_ptr(), *input, out[1..].as_mut_ptr(), rows, K) });
         }
         for n in (2..=8).chain((K == 24).then_some(16)) {
-            let mut got = [[-1f32; ROWS + 2]; 16];
+            let mut got = [[-1f32; LEN]; 16];
             let dst = got.each_mut().map(|a| a[1..].as_mut_ptr());
             assert!(unsafe {
-                shared_job(w[1..].as_ptr(), inputs.as_ptr(), dst.as_ptr(), ROWS, K, n)
+                shared_job(w[1..].as_ptr(), inputs.as_ptr(), dst.as_ptr(), rows, K, n)
             });
             for c in 0..16 {
-                let reference = if c < n { expected[c] } else { [-1.; ROWS + 2] };
+                let reference = if c < n { expected[c] } else { [-1.; LEN] };
                 assert_eq!(got[c].map(f32::to_bits), reference.map(f32::to_bits));
             }
         }
     }
-    check::<24>();
-    check::<128>();
+    check::<24, { 16 + 2 }>();
+    check::<24, { 48 + 2 }>();
+    check::<24, { 128 + 2 }>();
+    check::<128, { 16 + 2 }>();
+    check::<128, { 48 + 2 }>();
+    check::<128, { 128 + 2 }>();
 }
 
 #[test]
