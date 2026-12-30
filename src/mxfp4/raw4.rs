@@ -907,6 +907,10 @@ fn shared_jobs_match_separate_columns_across_panels() {
     check::<24, { 16 + 2 }>();
     check::<24, { 48 + 2 }>();
     check::<24, { 128 + 2 }>();
+    // Both 6-way spans and the 5-way span used by a 32-worker split.
+    check::<24, { 192 + 2 }>();
+    check::<24, { 208 + 2 }>();
+    check::<24, { 256 + 2 }>();
     check::<128, { 16 + 2 }>();
     check::<128, { 48 + 2 }>();
     check::<128, { 128 + 2 }>();
