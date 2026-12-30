@@ -248,8 +248,16 @@ fn replay_groups(
                     continue;
                 }
                 let mut buf = [0; 30];
-                let n = qrox::nano_copy::sequence(&tokens[..p], tokens[p], *prompt, ids, &mut buf)
-                    .min(tokens.len() - p - 2);
+                let n = qrox::nano_copy::sequence_for_slots(
+                    &tokens[..p],
+                    tokens[p],
+                    *prompt,
+                    ids,
+                    &mut buf,
+                    true,
+                    limit == 1,
+                )
+                .min(tokens.len() - p - 2);
                 drafts.push((i, n, buf));
             }
             if drafts.is_empty() {

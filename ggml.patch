@@ -186,7 +186,7 @@ index 97608ef..d31ef9f 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..da1f914 100644
+index c91ab11..931f7f3 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -506,7 +506,7 @@ index c91ab11..da1f914 100644
 +extern "C" size_t qrox_nano_group_depth(const size_t *, size_t);
 +extern "C" size_t qrox_nano_tool_depth(llama_token, const llama_token *, size_t, size_t, size_t);
 +extern "C" size_t qrox_nano_fields_continue(const llama_token *, size_t, const llama_token *, size_t, llama_token, llama_token *, size_t);
-+extern "C" size_t qrox_nano_sequence(const llama_token *, size_t, llama_token, llama_token *, size_t, size_t, const llama_token *);
++extern "C" size_t qrox_nano_sequence_for_slots(const llama_token *, size_t, llama_token, llama_token *, size_t, size_t, const llama_token *, bool);
 +extern "C" size_t qrox_nano_hybrid(const llama_token *, size_t, llama_token, llama_token *, size_t, size_t);
 +extern "C" size_t qrox_nano_continuation(const llama_token *, size_t, llama_token, size_t);
 +
@@ -629,8 +629,8 @@ index c91ab11..da1f914 100644
 +                dp.result->resize(std::min<size_t>(config.size_mgram, sequence ? 31 : 16));
 +                if (sequence && dp.qrox_vocab) {
 +                    if (decimal_ids.empty()) init_decimal_ids(dp.qrox_vocab);
-+                    dp.result->resize(qrox_nano_sequence(h.data(), h.size(), dp.id_last, dp.result->data(),
-+                                dp.result->size(), dp.qrox_input_size, decimal_ids.data()));
++                    dp.result->resize(qrox_nano_sequence_for_slots(h.data(), h.size(), dp.id_last, dp.result->data(),
++                                dp.result->size(), dp.qrox_input_size, decimal_ids.data(), n_seq == 1));
 +                } else {
 +                    dp.result->resize(hybrid
 +                            ? qrox_nano_hybrid(h.data(), h.size(), dp.id_last, dp.result->data(), dp.result->size(), dp.qrox_input_size)

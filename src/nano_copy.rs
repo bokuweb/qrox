@@ -750,16 +750,32 @@ fn after_edit(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32
     tail.get(..limit.min(tail.len()))
 }
 
-const JSON_PROBE: usize = 5;
+fn json_probe(single: bool) -> usize {
+    if single {
+        6
+    } else {
+        5
+    }
+}
 
 // A short preamble can precede a copy of a raw JSON object or array.
-// Require the first string field and part of its value, not just a key.
+// Require a matching value prefix before drafting any of the value.
 // Keep the prompt seam and all special tokens out of the draft.
+#[cfg(test)]
 fn json_opening(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32]> {
+    opening_draft(h, last, prompt, limit, true)
+}
+fn opening_draft(
+    h: &[i32],
+    last: i32,
+    prompt: usize,
+    limit: usize,
+    single: bool,
+) -> Option<&[i32]> {
     const OPEN: i32 = 3745;
     const STRING: i32 = 1951;
     let generated = h.get(prompt..)?;
-    if !(4..=39).contains(&generated.len()) || last < 1024 {
+    if !(2..=39).contains(&generated.len()) || last < 1024 || limit == 0 {
         return None;
     }
     let source = h.get(..prompt.checked_sub(1)?)?.strip_prefix(&[1])?;
@@ -772,18 +788,63 @@ fn json_opening(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i
     if start == 0 || start > 8 || prefix.len() > 31 || generated.iter().any(|&v| v < 1024) {
         return None;
     }
-    let field = prefix.iter().position(|&v| v == STRING)?;
-    if field < 2
-        || source.get(..prefix.len()) != Some(prefix)
-        || source.get(prefix.len()) != Some(&last)
-    {
+    if source.get(..prefix.len()) != Some(prefix) || source.get(prefix.len()) != Some(&last) {
         return None;
     }
     let matched = prefix.len() + 1;
-    let cap = limit.min(JSON_PROBE);
+    // Only predict the separator after the complete key. The target
+    // supplies the first value token, which must match before copying.
+    match prefix.iter().position(|&v| v == STRING) {
+        None if single && last != STRING && matched <= 31 => {
+            return source.get(matched..matched + 1).filter(|s| *s == [STRING]);
+        }
+        Some(2..) => {}
+        _ => return None,
+    }
+    let cap = limit.min(json_probe(single));
     let tail = source.get(matched..)?;
     let n = tail.iter().take(cap).take_while(|&&v| v >= 1024).count();
     tail.get(..n).filter(|s| !s.is_empty())
+}
+
+#[test]
+fn json_key_only_predicts_separator_before_target_checks_value() {
+    let h = [
+        1, 1091, 3745, 3001, 1951, 3002, 1980, 3003, 1125, 2000, 3745,
+    ];
+    let p = 9;
+    let ids = [-1; DECIMALS];
+    let mut out = [-1; 3];
+    assert_eq!(sequence(&h, 3001, p, &ids, &mut out), 1);
+    assert_eq!(out, [1951, -1, -1]);
+    assert_eq!(
+        sequence_for_slots(&h, 3001, p, &ids, &mut out, true, false),
+        0
+    );
+    assert_eq!(sequence(&h, 3001, p, &ids, &mut []), 0);
+    assert_eq!(
+        sequence_with_recovery(&h, 3001, p, &ids, &mut out, false),
+        0
+    );
+    assert_eq!(json_opening(&h, 3004, p, 1), None);
+    let mut changed = h;
+    changed[4] = 1557;
+    assert_eq!(json_opening(&changed, 3001, p, 1), None);
+    changed[4] = 9;
+    assert_eq!(json_opening(&changed, 3001, p, 1), None);
+    assert_eq!(
+        json_opening(&[1, 3745, 3001, 1951, 2000, 3745], 3001, 4, 1),
+        None
+    );
+    assert_eq!(
+        json_opening(
+            &[1, 3745, 3001, 1951, 3002, 1980, 1125, 2000, 3745, 3001, 1951],
+            4000,
+            7,
+            1
+        ),
+        None
+    );
 }
 
 #[test]
@@ -795,8 +856,12 @@ fn json_opening_after_preamble_checks_value_and_limits() {
     let p = 15;
     let mut out = [-1; 6];
     let ids = [-1; DECIMALS];
-    assert_eq!(sequence(&h[..20], 3002, p, &ids, &mut out), 5);
-    assert_eq!(out, [1980, 3003, 1557, 3004, 2690, -1]);
+    assert_eq!(
+        sequence_for_slots(&h[..20], 3002, p, &ids, &mut out, true, false),
+        5
+    );
+    assert_eq!(sequence(&h[..20], 3002, p, &ids, &mut out), 6);
+    assert_eq!(out, [1980, 3003, 1557, 3004, 2690, 3005]);
     assert_eq!(json_opening(&h[..20], 3002, p, 2), Some(&h[6..8]));
     assert_eq!(json_opening(&h, 3004, p, 30), Some(&h[10..14]));
     assert_eq!(json_opening(&h[..20], 3002, p, 0), None);
@@ -865,6 +930,18 @@ pub fn sequence_with_recovery(
     ids: &[i32; DECIMALS],
     out: &mut [i32],
     recover: bool,
+) -> usize {
+    sequence_for_slots(h, last, prompt, ids, out, recover, true)
+}
+
+pub fn sequence_for_slots(
+    h: &[i32],
+    last: i32,
+    prompt: usize,
+    ids: &[i32; DECIMALS],
+    out: &mut [i32],
+    recover: bool,
+    single: bool,
 ) -> usize {
     if let Some(n) = tool::draft(h, last, prompt, ids, out) {
         return n;
@@ -1008,8 +1085,8 @@ pub fn sequence_with_recovery(
     } else {
         draft
     };
-    let draft = if recover && draft.len() < out.len().min(JSON_PROBE) {
-        json_opening(h, last, prompt, out.len())
+    let draft = if recover && draft.len() < out.len().min(json_probe(single)) {
+        opening_draft(h, last, prompt, out.len(), single)
             .filter(|q| q.len() > draft.len() && q.starts_with(draft))
             .unwrap_or(draft)
     } else {
@@ -1030,7 +1107,7 @@ pub fn sequence_with_recovery(
 /// As for qrox_nano_hybrid. ids must point to DECIMALS initialized IDs,
 /// disjoint from the exclusive output buffer.
 #[no_mangle]
-pub unsafe extern "C" fn qrox_nano_sequence(
+pub unsafe extern "C" fn qrox_nano_sequence_for_slots(
     tokens: *const i32,
     n: usize,
     last: i32,
@@ -1038,16 +1115,19 @@ pub unsafe extern "C" fn qrox_nano_sequence(
     capacity: usize,
     prompt: usize,
     ids: *const [i32; DECIMALS],
+    single: bool,
 ) -> usize {
     if n == 0 || capacity == 0 {
         return 0;
     }
-    sequence(
+    sequence_for_slots(
         core::slice::from_raw_parts(tokens, n),
         last,
         prompt,
         &*ids,
         core::slice::from_raw_parts_mut(out, capacity),
+        true,
+        single,
     )
 }
 
@@ -1061,7 +1141,9 @@ fn decimal_sequence_respects_width_missing_ids_and_buffer_end() {
     assert_eq!(advance(&ids, 22, 63, 41), None);
     let h = [1, 2, 3, 22, 5, 6, 1, 2, 3, 41, 5, 6, 1, 2, 3, 63, 5, 6];
     let mut out = [-1; 6];
-    let n = unsafe { qrox_nano_sequence(h.as_ptr(), h.len(), 1, out.as_mut_ptr(), 4, 0, &ids) };
+    let n = unsafe {
+        qrox_nano_sequence_for_slots(h.as_ptr(), h.len(), 1, out.as_mut_ptr(), 4, 0, &ids, true)
+    };
     assert_eq!(n, 4);
     assert_eq!(out, [2, 3, 95, 5, -1, -1]);
     ids[13] = -1;
