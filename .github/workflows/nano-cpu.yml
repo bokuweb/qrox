@@ -45,7 +45,7 @@ jobs:
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
             if [[ "${{ inputs.amd_dot }}" == "true" ]]; then
               ./nano-tests q8::nano --test-threads=1
-              ./nano-tests --exact q8::nano8::dot16::profile_wide_panel --ignored --nocapture
+              ./nano-tests --exact q8::nano8::dot16::profile_alignment --ignored --nocapture
               exit 0
             fi
             ./nano-tests mxfp4:: --test-threads=1

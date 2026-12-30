@@ -341,7 +341,7 @@ fn matches_integer_reference_with_tails() {
 // Registers 0..14 hold float sums, 16..30 hold exact integer dots.
 // Use memory broadcasts so even 15 columns fit without spilling.
 #[inline(always)]
-unsafe fn fused<const C: usize>(
+unsafe fn fused<const C: usize, const D: usize>(
     w: *const Tile,
     x: *const DotInput,
     y: *mut f32,
@@ -353,7 +353,7 @@ unsafe fn fused<const C: usize>(
         assert!(core::mem::offset_of!(DotInput, scale) == 32);
         assert!(core::mem::offset_of!(DotInput, bias) == 36);
     };
-    debug_assert!(blocks > 0 && (9..=15).contains(&C));
+    debug_assert!(blocks > 0 && (1..=15).contains(&C));
     macro_rules! panel {
         ($(($s:literal,$d:literal,$base:literal)),+) => {
             core::arch::asm!(
@@ -361,7 +361,7 @@ unsafe fn fused<const C: usize>(
                 "2:",
                 $(concat!(".if {cols} > ",$s,"\nvpbroadcastd zmm",$d,",dword ptr [",$base,"+36]\n.endif"),)+
                 ".irp g,0,1,2,3,4,5,6,7",
-                r"prefetcht0 byte ptr [{w}+3264+64*\g]",
+                r"prefetcht0 byte ptr [{w}+{dist}+64*\g]",
                 r"vmovdqu64 zmm15,zmmword ptr [{w}+64*\g]",
                 $(concat!(".if {cols} > ",$s,"\nvpdpbusd zmm",$d,",zmm15,dword ptr [",$base,"+4*\\g]{{1to16}}\n.endif"),)+
                 ".endr",
@@ -372,9 +372,9 @@ unsafe fn fused<const C: usize>(
                     "\nvfmadd231ps zmm",$s,",zmm31,zmm",$d,"\n.endif"),)+
                 "add {w},544","add {x},320","add {tail},{inc}","dec {k}","jnz 2b",
                 $(concat!(".if {cols} > ",$s,"\nvmovups zmmword ptr [{y}],zmm",$s,"\nadd {y},{stride}\n.endif"),)+
-                w=inout(reg) w=>_, x=inout(reg) x=>_, tail=inout(reg) x.add(8*blocks)=>_,
+                w=inout(reg) w=>_, x=inout(reg) x=>_, tail=inout(reg) x.add(C.min(8)*blocks)=>_,
                 y=inout(reg)y=>_, stride=in(reg)stride*4, k=inout(reg)blocks=>_,
-                inc=const (C-8)*40, cols=const C,
+                dist=const D*544, inc=const C.saturating_sub(8)*40, cols=const C,
                 out("zmm0") _,out("zmm1") _,out("zmm2") _,out("zmm3") _,
                 out("zmm4") _,out("zmm5") _,out("zmm6") _,out("zmm7") _,
                 out("zmm8") _,out("zmm9") _,out("zmm10") _,out("zmm11") _,
@@ -414,32 +414,6 @@ pub(in crate::q8) unsafe fn interleaved(
     blocks: usize,
     cols: usize,
 ) {
-    if blocks == 96 && (9..=15).contains(&cols) && crate::q8::qrox_dot16_default_input8() {
-        macro_rules! run {
-            ($n:literal) => {{
-                for p in 0..rows / 16 {
-                    fused::<$n>(
-                        w.cast::<Tile>().add(p * blocks),
-                        x,
-                        y.add(16 * p),
-                        stride,
-                        blocks,
-                    );
-                }
-                return;
-            }};
-        }
-        match cols {
-            9 => run!(9),
-            10 => run!(10),
-            11 => run!(11),
-            12 => run!(12),
-            13 => run!(13),
-            14 => run!(14),
-            15 => run!(15),
-            _ => {}
-        }
-    }
     for p in 0..rows / 16 {
         let full = cols / 8 * 8;
         let t = w.cast::<Tile>().add(p * blocks);
@@ -627,28 +601,35 @@ fn profile_alignment() {
     use core::hint::black_box;
     use std::{println, sync::Barrier, thread, time::Instant, vec, vec::Vec};
 
-    unsafe fn project<const C: usize, const ALIGNED: bool, const AHEAD: usize>(
+    unsafe fn project<const C: usize, const D: usize>(
         w: &[Tile],
         x: &[DotInput],
         out: &mut [f32],
         blocks: usize,
     ) {
         let rows = w.len() / blocks * 16;
-        for (p, panel) in w.chunks_exact(blocks).enumerate() {
-            let mut sums = [_mm512_setzero_ps(); C];
-            accumulate::<C, DotInput, true, ALIGNED, AHEAD>(
-                panel.as_ptr(),
+        if D == 0 {
+            interleaved(
+                w.as_ptr().cast(),
                 x.as_ptr(),
-                core::ptr::null(),
-                &mut sums,
+                out.as_mut_ptr(),
+                rows,
+                rows,
                 blocks,
+                C,
             );
-            for c in 0..C {
-                _mm512_storeu_ps(out.as_mut_ptr().add(c * rows + p * 16), sums[c]);
+        } else {
+            for (p, panel) in w.chunks_exact(blocks).enumerate() {
+                fused::<C, D>(
+                    panel.as_ptr(),
+                    x.as_ptr(),
+                    out.as_mut_ptr().add(16 * p),
+                    rows,
+                    blocks,
+                );
             }
         }
     }
-
     fn compare<const C: usize>(rows: usize, blocks: usize) {
         let n = rows / 16 * blocks;
         let copies = (48 * 1024 * 1024 / (544 * n)).max(2);
@@ -670,7 +651,7 @@ fn profile_alignment() {
                     let weights: Vec<_> = (0..rows*blocks).map(block).collect();
                     unsafe {
                         for c in 0..C {
-                            prepare_dot::<C>(x.as_ptr().add(c*blocks),ready.as_mut_ptr().add(c),blocks);
+                            for k in 0..blocks { prepare_dot::<1>(x.as_ptr().add(c*blocks+k),ready.as_mut_ptr().add(if c<8 {k*C.min(8)+c} else {8*blocks+k*(C-8)+c-8}),1); }
                         }
                         for slab in tiles.chunks_exact_mut(n) {
                             pack(weights.as_ptr(),slab.as_mut_ptr().cast(),rows,blocks);
@@ -689,17 +670,17 @@ fn profile_alignment() {
                     for trial in 0..25 {
                         for step in 0..5 {
                             let m = (step+trial)%5;
-                            let w = if m==1 { &aligned } else { &tiles };
+                            let w = &tiles;
                             sync.wait();
                             let start = Instant::now();
                             for slab in w.chunks_exact(n) {
                                 unsafe {
                                     match m {
-                                        0 => project::<C,false,0>(slab,&ready,&mut out[m],blocks),
-                                        1 => project::<C,true,0>(slab,&ready,&mut out[m],blocks),
-                                        2 => project::<C,false,4>(slab,&ready,&mut out[m],blocks),
-                                        3 => project::<C,false,8>(slab,&ready,&mut out[m],blocks),
-                                        _ => project::<C,false,16>(slab,&ready,&mut out[m],blocks),
+                                        0 => project::<C,0>(slab,&ready,&mut out[m],blocks),
+                                        1 => project::<C,6>(slab,&ready,&mut out[m],blocks),
+                                        2 => project::<C,3>(slab,&ready,&mut out[m],blocks),
+                                        3 => project::<C,10>(slab,&ready,&mut out[m],blocks),
+                                        _ => project::<C,0>(slab,&ready,&mut out[m],blocks),
                                     }
                                 }
                                 black_box(&out[m]);
@@ -712,14 +693,21 @@ fn profile_alignment() {
                     assert!(exact);
                     if worker==0 {
                         let [a,b,c,d,e] = times.map(|mut t| {t.sort_unstable_by(f64::total_cmp);(t[9]+t[10])/2.});
-                        println!("alignment rows={rows} blocks={blocks} cols={C} copies={copies} current_ms={a:.3} aligned_ms={b:.3} gain={:.3} pf4={:.3} pf8={:.3} pf16={:.3}",a/b,a/c,a/d,a/e);
+                        println!("alignment rows={rows} blocks={blocks} cols={C} copies={copies} current_ms={a:.3} asm6_ms={b:.3} gain={:.3} asm3={:.3} asm10={:.3} control={:.3}",a/b,a/c,a/d,a/e);
                     }
                 });
             }
         });
     }
-    for (rows, blocks) in [(96, 96), (96, 384), (8192, 96)] {
+    for (rows, blocks) in [(8192, 96)] {
         compare::<1>(rows, blocks);
         compare::<8>(rows, blocks);
+        compare::<9>(rows, blocks);
+        compare::<10>(rows, blocks);
+        compare::<11>(rows, blocks);
+        compare::<12>(rows, blocks);
+        compare::<13>(rows, blocks);
+        compare::<14>(rows, blocks);
+        compare::<15>(rows, blocks);
     }
 }
