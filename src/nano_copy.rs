@@ -1073,6 +1073,67 @@ fn quotation(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32]
     tail.get(..n).filter(|v| !v.is_empty())
 }
 
+// Spend the remaining lanes of a third pass only for a still-verbatim
+// completion. A single edit disables expansion for the rest of the answer.
+fn long_quote(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32]> {
+    let generated = h.get(prompt..)?;
+    if !(96..=4096).contains(&generated.len())
+        || generated.len() >= prompt
+        || last < 1024
+        || generated.iter().any(|&t| t < 1024)
+    {
+        return None;
+    }
+    let source = h.get(..prompt.checked_sub(1)?)?;
+    let key = generated.last_chunk::<31>()?;
+    let mut matches =
+        occurrences(source, last).filter(|&i| i >= 31 && source.get(i - 31..i) == Some(key));
+    let end = matches.next()?;
+    if matches.next().is_some()
+        || source.get(end.checked_sub(generated.len())?..end) != Some(generated)
+    {
+        return None;
+    }
+    let tail = source.get(end + 1..)?;
+    let n = tail
+        .iter()
+        .take(limit.min(23))
+        .take_while(|&&t| t >= 1024 && t != 1452)
+        .count();
+    tail.get(..n).filter(|s| s.len() > 16)
+}
+
+#[test]
+fn long_quote_is_single_slot_and_requires_verbatim_prefix() {
+    extern crate std;
+    let mut h: std::vec::Vec<i32> = (10000..10200).collect();
+    let prompt = h.len();
+    h.extend_from_within(5..101);
+    let ids = [-1; DECIMALS];
+    for (single, recover, cap, expected) in [
+        (true, true, 30, 23),
+        (true, true, 19, 19),
+        (false, true, 30, 16),
+        (true, false, 30, 16),
+    ] {
+        let mut out = [-1; 31];
+        let n = sequence_for_slots(&h, 10101, prompt, &ids, &mut out[..cap], recover, single);
+        assert_eq!(n, expected);
+        assert_eq!(out[..n], h[102..102 + n]);
+        assert_eq!(out[n], -1);
+    }
+    h[prompt] += 1;
+    assert!(long_quote(&h, 10101, prompt, 30).is_none());
+    h[prompt] -= 1;
+    h[121] = 9;
+    assert_eq!(long_quote(&h, 10101, prompt, 30), Some(&h[102..121]));
+    h[118] = 1452;
+    assert!(long_quote(&h, 10101, prompt, 30).is_none());
+    h[118] = 10118;
+    h.copy_within(70..102, 140);
+    assert!(long_quote(&h, 10101, prompt, 30).is_none());
+}
+
 /// Replay can disable edit recovery for paired comparisons.
 pub fn sequence_with_recovery(
     h: &[i32],
@@ -1237,6 +1298,13 @@ pub fn sequence_for_slots(
         draft
     };
     let extend = single && draft.len() == 16 && out.len() > 16;
+    let draft = if recover && extend {
+        long_quote(h, last, prompt, out.len())
+            .filter(|q| q.starts_with(draft))
+            .unwrap_or(draft)
+    } else {
+        draft
+    };
     let draft = if recover && (draft.len() < out.len().min(json_probe(single)) || extend) {
         opening_draft(h, last, prompt, out.len(), single, extend)
             .filter(|q| q.len() > draft.len() && q.starts_with(draft))

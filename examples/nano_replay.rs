@@ -817,3 +817,72 @@ fn profile_field_tail() {
         }
     }
 }
+
+#[test]
+#[ignore = "profile long exact quotations and edits with checkpoint restore"]
+fn profile_long_quote() {
+    let costs = std::env::var_os("QROX_REPLAY_HEAD_LOG")
+        .map(|p| HeadCosts::parse(&std::fs::read_to_string(p).unwrap()).unwrap());
+    let ids = [-1; 1110];
+    let prompt: Vec<i32> = (10000..10956).collect();
+    for kind in [
+        "copy", "replace", "insert", "delete", "break", "late", "stop",
+    ] {
+        let mut counts = [0usize; 257];
+        let mut total = [0usize; 6];
+        for stride in [41, 72, 91] {
+            for offset in 0..8 {
+                let mut answer = prompt[offset..offset + 906].to_vec();
+                let first = if matches!(kind, "late" | "stop") {
+                    stride * 5 + offset * 9
+                } else {
+                    64 + offset
+                };
+                for i in (first..890).step_by(stride).rev() {
+                    match kind {
+                        "replace" | "late" => answer[i] = 40000,
+                        "insert" => answer.insert(i, 40000),
+                        "delete" => {
+                            answer.remove(i);
+                        }
+                        "break" => answer[i..].fill(30000),
+                        "stop" => {
+                            for (j, t) in answer[i..].iter_mut().enumerate() {
+                                *t = 50000 + j as i32;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut tokens = prompt.clone();
+                tokens.extend(answer);
+                let s = simulate(&tokens, prompt.len(), Mode::Sequence(&ids), 30, true);
+                for (w, c) in s.width.iter().enumerate() {
+                    counts[w + 1] += c;
+                }
+                let passes = s
+                    .width
+                    .iter()
+                    .enumerate()
+                    .map(|(n, c)| (n + 1).div_ceil(8) * c)
+                    .sum::<usize>();
+                assert_eq!(s.calls + s.accepted, tokens.len() - prompt.len() - 1);
+                for (a, b) in total.iter_mut().zip([
+                    s.calls,
+                    passes,
+                    s.accepted,
+                    s.proposed - s.accepted,
+                    s.retries,
+                    s.replayed,
+                ]) {
+                    *a += b;
+                }
+            }
+        }
+        if let Some(costs) = &costs {
+            let (ms, interp, extra) = costs.estimate(&counts);
+            println!("{kind} estimated_head_ms={ms:.2} interpolated_positions={interp} extrapolated_positions={extra}");
+        }
+        println!("{kind} calls/passes/accepted/rejected/retries/replayed {total:?}");
+    }
+}
