@@ -1154,6 +1154,166 @@ fn quotation(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32]
     tail.get(..n).filter(|v| !v.is_empty())
 }
 
+// Replay a one-token edit only after four identical edits at equal
+// source intervals. The target model still verifies the whole draft.
+fn edited_span(
+    h: &[i32],
+    last: i32,
+    prompt: usize,
+    draft: &[i32],
+    out: &mut [i32],
+) -> Option<usize> {
+    let generated = h.get(prompt..)?;
+    if !(108..=4096).contains(&generated.len()) || last < 1024 || out.len() < 16 {
+        return None;
+    }
+    let source = h.get(..prompt.checked_sub(1)?)?;
+    let anchor = generated.last_chunk::<7>()?;
+    let mut matches =
+        occurrences(source, last).filter(|&i| i >= 7 && source.get(i - 7..i) == Some(anchor));
+    let end = matches.next()?;
+    if matches.next().is_some() || !source.get(end + 1..)?.starts_with(draft) {
+        return None;
+    }
+    let mut g = generated.len();
+    let mut s = end;
+    let mut edit = None;
+    let mut previous = 0;
+    let mut stride = 0;
+    let mut distance = 0;
+    for round in 0..4 {
+        let run = generated
+            .get(..g)?
+            .iter()
+            .rev()
+            .zip(source.get(..s)?.iter().rev())
+            .take(193)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if run > 192 {
+            return None;
+        }
+        g -= run;
+        s -= run;
+        let mut found = None;
+        for (src, gen) in [(1, 1), (0, 1), (1, 0)] {
+            let a = s.checked_sub(src)?;
+            let b = g.checked_sub(gen)?;
+            if source.get(a.checked_sub(12)?..a) == generated.get(b.checked_sub(12)?..b) {
+                let token = if gen == 1 {
+                    Some(*generated.get(b)?)
+                } else {
+                    None
+                };
+                if found.replace((src, token)).is_some() {
+                    return None;
+                }
+            }
+        }
+        let kind = found?;
+        if edit.replace(kind).is_some_and(|x| x != kind) {
+            return None;
+        }
+        s -= kind.0;
+        g -= usize::from(kind.1.is_some());
+        match round {
+            0 => distance = end + 1 - s,
+            1 => {
+                stride = previous - s;
+                if !(32..=192).contains(&stride) || distance > stride {
+                    return None;
+                }
+            }
+            _ if previous - s != stride => return None,
+            _ => {}
+        }
+        previous = s;
+    }
+    let (skip, token) = edit?;
+    let gap = stride - distance;
+    let n = out.len().min(23);
+    if gap >= n && n <= draft.len() {
+        return None;
+    }
+    let tail = source.get(end + 1..)?;
+    let prefix = tail.get(..gap.min(n))?;
+    let mid = token.filter(|_| gap < n);
+    let rest = n - prefix.len() - usize::from(mid.is_some());
+    let suffix = if rest > 0 {
+        tail.get(gap + skip..gap + skip + rest)?
+    } else {
+        &[]
+    };
+    if prefix
+        .iter()
+        .chain(mid.iter())
+        .chain(suffix)
+        .any(|&t| t < 1024 || t == 1452)
+    {
+        return None;
+    }
+    for (d, &t) in out
+        .iter_mut()
+        .zip(prefix.iter().chain(mid.iter()).chain(suffix))
+    {
+        *d = t;
+    }
+    Some(n)
+}
+
+#[test]
+fn periodic_edits_are_verified_from_history_only() {
+    extern crate std;
+    let prompt: std::vec::Vec<i32> = (10000..10500).collect();
+    for (skip, inserted) in [(1, true), (0, true), (1, false)] {
+        let mut h = prompt.clone();
+        let mut start = 0;
+        for at in [40, 80, 120, 160] {
+            h.extend_from_slice(&prompt[start..at]);
+            if inserted {
+                h.push(40000);
+            }
+            start = at + skip;
+        }
+        h.extend_from_slice(&prompt[start..191]);
+        let mut answer = prompt[192..200].to_vec();
+        if inserted {
+            answer.push(40000);
+        }
+        answer.extend_from_slice(&prompt[200 + skip..230]);
+        for single in [false, true] {
+            let mut out = [-1; 31];
+            let n = sequence_for_slots(
+                &h,
+                prompt[191],
+                prompt.len(),
+                &[-1; DECIMALS],
+                &mut out,
+                true,
+                single,
+            );
+            assert_eq!(n, if single { 23 } else { 16 });
+            assert_eq!(&out[..n], &answer[..n]);
+            assert_eq!(out[n], -1);
+        }
+        let mut buf = [-1; 23];
+        let draft = &prompt[192..208];
+        h[prompt.len() + 39] = 7777;
+        assert_eq!(
+            edited_span(&h, prompt[191], prompt.len(), draft, &mut buf),
+            None
+        );
+        assert_eq!(buf, [-1; 23]);
+        h[prompt.len() + 39] = prompt[39];
+        h[210] = 1452;
+        assert_eq!(
+            edited_span(&h, prompt[191], prompt.len(), draft, &mut buf),
+            None
+        );
+        assert_eq!(buf, [-1; 23]);
+    }
+}
+
 // Spend the remaining lanes of a third pass only for a still-verbatim
 // suffix. Ignore at most the first 96 tokens after two full confirmation
 // windows. An edit beyond the preface disables extension for the rest.
@@ -1544,6 +1704,17 @@ pub fn sequence_for_slots(
     } else {
         draft
     };
+    if recover && draft.len() == 16 {
+        // Keep parallel verification widths aligned even across an edit.
+        let buf = if single {
+            &mut *out
+        } else {
+            out.get_mut(..16).unwrap_or_default()
+        };
+        if let Some(n) = edited_span(h, last, prompt, draft, buf) {
+            return n;
+        }
+    }
     for (dst, src) in out.iter_mut().zip(draft) {
         *dst = *src;
     }
