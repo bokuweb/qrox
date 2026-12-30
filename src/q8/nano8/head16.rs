@@ -1,4 +1,4 @@
-//! One 64-byte VNNI load covers the same block in two vocabulary rows.
+//! Each VNNI lane owns one row. A load covers four values from each row.
 //! Keep the original eight partial sums per row and the reduction order.
 use super::*;
 
@@ -9,7 +9,7 @@ const LEN: usize = K * ROWS;
 #[repr(C, align(32))]
 #[derive(Clone)]
 pub(in crate::q8) struct Panel<const B: usize = K> {
-    bytes: [[[u8; 32]; ROWS]; B],
+    bytes: [[[i32; ROWS]; 8]; B],
     scales: [[u16; ROWS]; B],
 }
 const _: () = assert!(core::mem::size_of::<Panel>() == LEN * 34);
@@ -18,7 +18,11 @@ pub(in crate::q8) fn pack<const B: usize>(w: &[Block], panels: &mut [Panel<B>]) 
     for (src, dst) in w.chunks_exact(B * ROWS).zip(panels) {
         for (r, row) in src.chunks_exact(B).enumerate() {
             for (k, b) in row.iter().enumerate() {
-                dst.bytes[k][r] = b.values.map(|v| v as u8 ^ 128);
+                for i in 0..8 {
+                    dst.bytes[k][i][r] =
+                        unsafe { b.values.as_ptr().add(i * 4).cast::<i32>().read_unaligned() }
+                            ^ 0x80808080u32 as i32;
+                }
                 dst.scales[k][r] = u16::from_le_bytes(b.scale);
             }
         }
@@ -44,21 +48,18 @@ pub(in crate::q8) fn project_batch<const C: usize, const B: usize>(
                     let b = &col[k];
                     let v = _mm256_loadu_si256(b.values.as_ptr().cast());
                     (
-                        _mm512_broadcast_i64x4(v),
-                        _mm512_broadcast_i64x4(b.bias(v)),
+                        b.values.as_ptr(),
+                        core::mem::transmute::<_, [i32; 8]>(b.bias(v)),
                         _mm512_mul_ps(_mm512_set1_ps(b.factor()), factors),
                     )
                 });
                 for i in 0..8 {
-                    let weights = _mm512_loadu_si512(p.bytes[k].as_ptr().add(2 * i).cast());
-                    let indices = _mm512_mask_set1_epi32(
-                        _mm512_set1_epi32(2 * i as i32),
-                        0xff00,
-                        2 * i as i32 + 1,
-                    );
+                    let weights = _mm512_loadu_si512(p.bytes[k][i].as_ptr().cast());
                     for c in 0..C {
-                        let (input, bias, scales) = inputs[c];
-                        let scale = _mm512_permutexvar_ps(indices, scales);
+                        let (values, correction, scale) = inputs[c];
+                        let input =
+                            _mm512_set1_epi32(values.add(4 * i).cast::<i32>().read_unaligned());
+                        let bias = _mm512_set1_epi32(correction[i]);
                         let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, weights, input));
                         sums[c][i] = _mm512_fmadd_ps(dot, scale, sums[c][i]);
                     }
@@ -66,20 +67,12 @@ pub(in crate::q8) fn project_batch<const C: usize, const B: usize>(
             }
             for (acc, y) in sums.into_iter().zip(chunks.iter_mut()) {
                 let Some(dst) = y.next() else { return };
-                for (pair, d) in acc.into_iter().zip(dst.chunks_exact_mut(2)) {
-                    let halves = [
-                        _mm512_castps512_ps256(pair),
-                        _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(
-                            pair,
-                        ))),
-                    ];
-                    for (v, y) in halves.into_iter().zip(d) {
-                        let a =
-                            _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
-                        let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
-                        *y = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
-                    }
-                }
+                let a = _mm512_add_ps(acc[0], acc[4]);
+                let b = _mm512_add_ps(acc[1], acc[5]);
+                let c = _mm512_add_ps(acc[2], acc[6]);
+                let d = _mm512_add_ps(acc[3], acc[7]);
+                let result = _mm512_add_ps(_mm512_add_ps(a, c), _mm512_add_ps(b, d));
+                _mm512_storeu_ps(dst.as_mut_ptr(), result);
             }
         }
     }
@@ -100,7 +93,7 @@ fn profile_head16() {
     let x = core::array::from_fn(|i| block(i * 137));
     let mut panels = vec![
         Panel {
-            bytes: [[[0; 32]; ROWS]; K],
+            bytes: [[[0; ROWS]; 8]; K],
             scales: [[0; ROWS]; K]
         };
         TOTAL / ROWS
