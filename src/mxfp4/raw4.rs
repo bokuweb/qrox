@@ -1104,3 +1104,119 @@ fn profile_shared_widths() {
     bench::<24>();
     bench::<128>();
 }
+
+#[test]
+#[ignore = "single-worker time and simulated 32-worker completion"]
+fn profile_queue32() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec, vec::Vec};
+    if !super::use_raw4() {
+        return;
+    }
+    fn bench<const K: usize>(single: bool) {
+        let rows = 98304 / K;
+        let mut cols = vec![];
+        let bins = if single {
+            [10, 0, 0, 0, 0, 0, 0, 0]
+        } else {
+            [32, 10, 4, 1, 1, 0, 1, 0]
+        };
+        for (j, n) in bins.into_iter().enumerate() {
+            cols.extend(core::iter::repeat_n(j + 1, n));
+        }
+        let mut weights = vec![0u8; rows * K * 17 * cols.len() + 1];
+        for (i, b) in weights[1..].chunks_exact_mut(17).enumerate() {
+            b[0] = 110 + (i % 23) as u8;
+            for (j, v) in b[1..].iter_mut().enumerate() {
+                *v = (i * 37 + j * 59 + i * j) as u8;
+            }
+        }
+        let x: [[Block; K]; 8] = core::array::from_fn(|c| {
+            core::array::from_fn(|k| Block {
+                values: core::array::from_fn(|i| (i * 17 + k * 43 + c * 71) as i8),
+                scale: (0x2600u16 + (c * 37 + k * 5) as u16).to_le_bytes(),
+            })
+        });
+        let inputs = x.each_ref().map(|v| v.as_ptr());
+        let mut y = vec![0f32; rows * cols.iter().sum::<usize>()];
+        let mut reference = Vec::new();
+        let mut times = [[[0u64; 3]; 21]; 5];
+        let mut seed = 123456789u32;
+        for rep in 0..24 {
+            for i in 1..cols.len() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                cols.swap(i, seed as usize % (i + 1));
+            }
+            for order in 0..5 {
+                let mode = (rep + order) % 5;
+                let factor = [8, 6, 4, 3, 2][mode];
+                let counts: Vec<_> = cols.iter().map(|&v| v as i64).collect();
+                let mut parts = vec![0; cols.len()];
+                let jobs = super::expert_tasks(&counts, (rows / 16) as u32, 4 * factor, &mut parts);
+                let mut workers = [0u64; 32];
+                let mut offset = 0;
+                y.fill(f32::NAN);
+                for ((w, &n), p) in weights[1..]
+                    .chunks_exact(rows * K * 17)
+                    .zip(&cols)
+                    .zip(parts)
+                {
+                    let p = p as usize;
+                    for i in 0..p {
+                        let r = 16 * (i * (rows / 16) / p);
+                        let len = 16 * ((i + 1) * (rows / 16) / p) - r;
+                        let out = core::array::from_fn::<_, 8, _>(|c| {
+                            y.as_mut_ptr().wrapping_add(offset + c * rows + r)
+                        });
+                        let ptr = w[r * K * 17..].as_ptr();
+                        let start = Instant::now();
+                        unsafe {
+                            if n == 1 {
+                                assert!(job(ptr, inputs[0], out[0], len, K));
+                            } else {
+                                assert!(shared_job(ptr, inputs.as_ptr(), out.as_ptr(), len, K, n));
+                            }
+                        }
+                        let elapsed = start.elapsed().as_nanos() as u64;
+                        let worker = workers.iter_mut().min().unwrap();
+                        *worker += elapsed;
+                    }
+                    offset += n * rows;
+                }
+                black_box(&y);
+                if order == 0 {
+                    reference.clone_from(&y);
+                } else {
+                    assert!(y
+                        .iter()
+                        .zip(&reference)
+                        .all(|(a, b)| a.to_bits() == b.to_bits() && a.is_finite()));
+                }
+                if rep >= 3 {
+                    times[mode][rep - 3] = [
+                        workers.iter().sum(),
+                        *workers.iter().max().unwrap(),
+                        jobs as u64,
+                    ];
+                }
+            }
+        }
+        for (mode, samples) in times.into_iter().enumerate() {
+            let mut work = samples.map(|s| s[0]);
+            work.sort_unstable();
+            let mut end = samples.map(|s| s[1]);
+            end.sort_unstable();
+            println!(
+                "queue32 K={K} single={single} factor={} tasks={} work_ns={} estimated_ns={}",
+                [8, 6, 4, 3, 2][mode],
+                samples[0][2],
+                work[10],
+                end[10]
+            );
+        }
+    }
+    for single in [true, false] {
+        bench::<24>(single);
+        bench::<128>(single);
+    }
+}

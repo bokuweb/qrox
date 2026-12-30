@@ -39,7 +39,7 @@ jobs:
             fi
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
             ./nano-tests mxfp4:: --test-threads=1
-            ./nano-tests --exact mxfp4::profile_experts mxfp4::profile_raw_batch mxfp4::raw4::profile_queue mxfp4::raw4::profile_shared_widths --ignored --nocapture --test-threads=1
+            ./nano-tests --exact mxfp4::raw4::profile_queue32 --ignored --nocapture --test-threads=1
             exit 0
           fi
           rustc --version
