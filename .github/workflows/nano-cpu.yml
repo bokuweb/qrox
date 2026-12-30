@@ -1,92 +1,16 @@
-name: Nano CPU kernels
-on:
-  workflow_dispatch:
-    inputs:
-      amd_raw:
-        description: Profile direct MXFP4 only on AMD AVX-512 runners
-        type: boolean
-        default: false
-      pack_columns:
-        description: Only compare AVX-512 PACK16 column kernels
-        type: boolean
-        default: false
-      q8_only:
-        description: Only check and profile Nano Q8 kernels
-        type: boolean
-        default: false
+name: Nano Q8 graph
+on: workflow_dispatch
 permissions:
   contents: read
 jobs:
   profile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Link the standalone Rust server object without the Rust runtime
-        run: |
-          rustc --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu=native -C panic=abort --emit=obj src/lib.rs -o plan.o
-          echo 'int main(void) { return 0; }' > link.c
-          cc link.c plan.o -o check-link
-      - name: Check native kernels and time synthetic projections
+      - name: Compare stock and Rust projection paths in the same ggml graph
         run: |
           lscpu | grep 'Model name'
-          if [[ "${{ inputs.amd_raw }}" == "true" ]]; then
-            if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo; then
-              echo "::notice::Skipped AMD AVX-512 measurements on this runner"
-              exit 0
-            fi
-            rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
-            ./nano-tests mxfp4:: --test-threads=1
-            ./nano-tests --exact mxfp4::profile_experts mxfp4::profile_raw_batch mxfp4::raw4::profile_queue mxfp4::raw4::profile_shared_widths --ignored --nocapture --test-threads=1
-            exit 0
-          fi
-          rustc --version
-          # build.sh links a standalone no_std object into ggml-cpu.
-          # A Rust test harness would silently supply panic symbols.
-          for cpu in native znver4 znver5; do
-            rustc --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu="$cpu" -C panic=abort --emit=obj src/lib.rs -o "nano-$cpu.o"
-            cc -shared -Wl,-z,defs "nano-$cpu.o" -o "libnano-$cpu.so"
-          done
-          rustc -C target-cpu=native --print cfg | grep -E 'avx512|f16c|avx2|sse2'
-          if [[ "${{ inputs.pack_columns }}" == "true" ]]; then
-            features=$(rustc -C target-cpu=native --print cfg)
-            for feature in avx512vnni avx512vbmi avx512bw avx512vl; do
-              if ! grep -q "target_feature=\"$feature\"" <<< "$features"; then
-                echo "::notice::Skipping PACK16 timings (missing $feature)"
-                exit 0
-              fi
-            done
-          fi
-          rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
-          if [[ "${{ inputs.pack_columns }}" == "true" ]]; then
-            ./nano-tests mxfp4::packed:: --test-threads=1
-            ./nano-tests --exact mxfp4::packed::profile_tails --ignored --nocapture
-            ./nano-tests --exact mxfp4::packed::profile_tails_long --ignored --nocapture
-            QROX_PROFILE_PAIR=1 ./nano-tests --exact mxfp4::profile_routed --ignored --nocapture
-            QROX_PROFILE_PAIR=1 QROX_PROFILE_SPLIT32=1 ./nano-tests --exact mxfp4::profile_routed --ignored --nocapture
-            exit 0
-          fi
-          if [[ "${{ inputs.q8_only }}" == "true" ]]; then
-            ./nano-tests q8::nano --test-threads=1
-            if ./nano-tests --list | grep 'q8::nano8::profile_pairs'; then
-              ./nano-tests q8::nano8::profile_ --ignored --nocapture --test-threads=1
-            else
-              echo "::notice::Skipping Q8 timings (AVX-512 VNNI, VL, F16C and FMA required)"
-            fi
-            exit 0
-          fi
-          ./nano-tests mxfp4:: q8::nano --test-threads=1
-          ./nano-tests --list > test-list
-          if ! grep -q 'mxfp4::profile_experts' test-list; then
-            echo "::notice::Skipping MXFP4 timings (AVX-512 VNNI, VL, BW and VBMI required)"
-          fi
-          if ! grep -q 'q8::nano8::profile_eight' test-list; then
-            echo "::notice::Skipping Q8 timings (AVX-512 VNNI, VL, F16C and FMA required)"
-          fi
-          ./nano-tests q8::nano8::profile_ mxfp4::packed::profile_ mxfp4::profile_ --ignored --nocapture --test-threads=1
-          QROX_PROFILE_SPLIT32=1 ./nano-tests mxfp4::profile_routed --ignored --nocapture --test-threads=1
-      - name: Measure synthetic PACK16 loading in isolated processes
-        if: ${{ !inputs.amd_raw && !inputs.q8_only && !inputs.pack_columns }}
-        run: cargo run --locked --release --example nano_pack_rss
+          JOBS=4 bash build.sh --nano-graph
