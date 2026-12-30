@@ -194,6 +194,7 @@ pub(super) unsafe fn shared_job(
             (24, 6) => run!(24, 6, 6),
             (24, 7) => run!(24, 6, 7),
             (24, 8) => run!(24, 6, 8),
+            (24, 16) => run!(24, 6, 16),
             (128, 2) => run!(128, 32, 2),
             (128, 3) => run!(128, 32, 3),
             (128, 4) => run!(128, 32, 4),
@@ -201,6 +202,7 @@ pub(super) unsafe fn shared_job(
             (128, 6) => run!(128, 32, 6),
             (128, 7) => run!(128, 32, 7),
             (128, 8) => run!(128, 32, 8),
+            (128, 16) => run!(128, 32, 16),
             _ => return false,
         }
     }
@@ -484,24 +486,24 @@ fn shared_jobs_match_separate_columns_across_panels() {
             });
             block[0] = 108 + block[0] % 30;
         }
-        let x: [[Block; K]; 8] = core::array::from_fn(|c| {
+        let x: [[Block; K]; 16] = core::array::from_fn(|c| {
             core::array::from_fn(|k| Block {
                 scale: (0x2800u16 + (c * 83 + k * 29) as u16).to_le_bytes(),
                 values: core::array::from_fn(|i| (i * 31 + k * 53 + c * 107) as i8),
             })
         });
         let inputs = x.each_ref().map(|a| a.as_ptr());
-        let mut expected = [[-1f32; ROWS + 2]; 8];
+        let mut expected = [[-1f32; ROWS + 2]; 16];
         for (input, out) in inputs.iter().zip(&mut expected) {
             assert!(unsafe { job(w[1..].as_ptr(), *input, out[1..].as_mut_ptr(), ROWS, K) });
         }
-        for n in 2..=8 {
-            let mut got = [[-1f32; ROWS + 2]; 8];
+        for n in (2..=8).chain([16]) {
+            let mut got = [[-1f32; ROWS + 2]; 16];
             let dst = got.each_mut().map(|a| a[1..].as_mut_ptr());
             assert!(unsafe {
                 shared_job(w[1..].as_ptr(), inputs.as_ptr(), dst.as_ptr(), ROWS, K, n)
             });
-            for c in 0..8 {
+            for c in 0..16 {
                 let reference = if c < n { expected[c] } else { [-1.; ROWS + 2] };
                 assert_eq!(got[c].map(f32::to_bits), reference.map(f32::to_bits));
             }
@@ -1035,6 +1037,95 @@ fn profile_shared_widths() {
                     a[4]
                 });
                 println!("wide_job K={K} cols={cols} span={span} base={base:.3} shared={new:.3} gain={:.3}",base/new);
+            }
+        }
+    }
+    bench::<24>();
+    bench::<128>();
+}
+
+#[test]
+#[ignore]
+fn profile_sixteen() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec};
+    if !super::use_raw4() {
+        return;
+    }
+    fn bench<const K: usize>() {
+        let rows = 98304 / K;
+        let experts = 32;
+        let mut weights = vec![0u8; rows * K * 17 * experts + 1];
+        for (i, b) in weights[1..].chunks_exact_mut(17).enumerate() {
+            for (j, v) in b.iter_mut().enumerate() {
+                *v = (i * 59 + j * 83) as u8;
+            }
+            b[0] = 110 + (i % 23) as u8;
+        }
+        let x: [[Block; K]; 16] = core::array::from_fn(|c| {
+            core::array::from_fn(|k| Block {
+                values: core::array::from_fn(|i| (i * 17 + k * 43 + c * 71) as i8),
+                scale: (0x2600u16 + (c * 37 + k * 5) as u16).to_le_bytes(),
+            })
+        });
+        let inputs = x.each_ref().map(|a| a.as_ptr());
+        for cols in [16] {
+            for span in [16, 64, 128, rows] {
+                let mut outputs =
+                    core::array::from_fn::<_, 2, _>(|_| vec![-9999f32; 16 * (rows + 2)]);
+                let mut times = [[0.; 9]; 2];
+                for round in 0..11 {
+                    for order in 0..2 {
+                        let mode = (round + order) % 2;
+                        let out = &mut outputs[mode];
+                        let start = Instant::now();
+                        for expert in weights[1..].chunks_exact(rows * K * 17) {
+                            for r in (0..rows).step_by(span) {
+                                let ptrs = core::array::from_fn::<_, 16, _>(|c| {
+                                    out.as_mut_ptr().wrapping_add(c * (rows + 2) + 1 + r)
+                                });
+                                unsafe {
+                                    if mode == 1 {
+                                        assert!(super::qrox_nano_shared_job(
+                                            expert[r * K * 17..].as_ptr(),
+                                            inputs.as_ptr(),
+                                            ptrs.as_ptr(),
+                                            span,
+                                            K,
+                                            cols
+                                        ));
+                                    } else {
+                                        for c in [0, 8] {
+                                            assert!(super::qrox_nano_shared_job(
+                                                expert[r * K * 17..].as_ptr(),
+                                                inputs.as_ptr().add(c),
+                                                ptrs.as_ptr().add(c),
+                                                span,
+                                                K,
+                                                8
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            black_box(&out);
+                        }
+                        if round >= 2 {
+                            times[mode][round - 2] = start.elapsed().as_secs_f64() * 1000.;
+                        }
+                    }
+                    if round == 0 {
+                        assert!(outputs[0]
+                            .iter()
+                            .zip(&outputs[1])
+                            .all(|(a, b)| a.to_bits() == b.to_bits()));
+                    }
+                }
+                let [base, new] = times.map(|mut a| {
+                    a.sort_unstable_by(f64::total_cmp);
+                    a[4]
+                });
+                println!("sixteen_job K={K} cols={cols} span={span} base={base:.3} shared={new:.3} gain={:.3}",base/new);
             }
         }
     }
