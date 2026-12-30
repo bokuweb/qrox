@@ -362,6 +362,12 @@ unsafe fn project_many<
             }
             let row = |r: usize| {
                 let p = tile.as_ptr().add((r * K + k) * 17);
+                if PF == 6 {
+                    let q = _mm512_loadu_si512(tile.as_ptr().add(k * 64 + r * 64).cast());
+                    let lo = _mm512_permutexvar_epi8(q, lut);
+                    let hi = _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut);
+                    return (zero, (lo, hi));
+                }
                 let a = _mm512_loadu_si512(p.cast());
                 let b = _mm512_castsi128_si512(_mm_loadu_si32(p.add(64).cast()));
                 let q = _mm512_permutex2var_epi8(a, idx, b);
@@ -375,7 +381,9 @@ unsafe fn project_many<
             let (d, z) = row(3);
             let ab = _mm512_permutex2var_epi8(a, exp, b);
             let cd = _mm512_permutex2var_epi8(c, exp, d);
-            let e = if EXPANDED {
+            let e = if PF == 6 {
+                _mm512_cvtepu8_epi32(_mm_loadu_si128(tile.as_ptr().add(K * 64 + k * 4).cast()))
+            } else if EXPANDED {
                 // The exponent is already replicated across each dword.
                 _mm512_srli_epi32::<24>(_mm512_unpacklo_epi64(ab, cd))
             } else {
@@ -1103,4 +1111,142 @@ fn profile_shared_widths() {
     }
     bench::<24>();
     bench::<128>();
+}
+
+// Preserve the 17-byte storage budget. Each four-row tile has one
+// contiguous nibble plane and a trailing plane of block-major exponents.
+#[cfg(test)]
+fn pack_plane4<const K: usize>(src: &[u8], dst: &mut [u8]) {
+    assert_eq!(src.len(), dst.len());
+    assert_eq!(src.len() % (4 * K * 17), 0);
+    for (raw, packed) in src
+        .chunks_exact(4 * K * 17)
+        .zip(dst.chunks_exact_mut(4 * K * 17))
+    {
+        for k in 0..K {
+            for r in 0..4 {
+                let p = (r * K + k) * 17;
+                let q = ((k / 4) * 16 + r * 4 + k % 4) * 16;
+                packed[q..q + 16].copy_from_slice(&raw[p + 1..p + 17]);
+                packed[64 * K + k * 4 + r] = raw[p];
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn profile_plane4() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec};
+    if !super::use_raw4() {
+        return;
+    }
+    fn bench<const K: usize, const G: usize, const N: usize, const M: u8>(experts: usize) {
+        let rows = 98304 / K;
+        let mut raw = vec![0u8; rows * K * 17 * experts];
+        for (i, b) in raw.chunks_exact_mut(17).enumerate() {
+            for (j, v) in b.iter_mut().enumerate() {
+                *v = (i * 59 + j * 83) as u8;
+            }
+            b[0] = if i % 111 == 0 {
+                (i % 2) as u8
+            } else {
+                110 + (i % 23) as u8
+            };
+        }
+        let mut storage = vec![0u8; raw.len() + 63];
+        let offset = storage.as_ptr().align_offset(64);
+        let packed = &mut storage[offset..offset + raw.len()];
+        let t = Instant::now();
+        pack_plane4::<K>(&raw, packed);
+        let convert = t.elapsed().as_secs_f64() * 1e3;
+        let x: [[Block; K]; N] = core::array::from_fn(|c| {
+            core::array::from_fn(|k| Block {
+                values: core::array::from_fn(|i| (i * 17 + k * 43 + c * 71) as i8),
+                scale: (0x2600u16 + (c * 37 + k * 5) as u16).to_le_bytes(),
+            })
+        });
+        let inputs = x.each_ref().map(|a| a.as_ptr());
+        let mut results = core::array::from_fn::<_, 2, _>(|_| vec![0f32; rows * experts * N]);
+        let mut times = [[0.; 11]; 2];
+        for round in 0..14 {
+            for mode in [round % 2, 1 - round % 2] {
+                let w = if mode == 1 { &packed[..] } else { &raw[..] };
+                let output = &mut results[mode];
+                let start = Instant::now();
+                for (i, expert) in w.chunks_exact(rows * K * 17).enumerate() {
+                    let out = &mut output[i * rows * N..][..rows * N];
+                    if mode == 0 {
+                        let ptrs = core::array::from_fn::<_, N, _>(|c| {
+                            out.as_mut_ptr().wrapping_add(c * rows)
+                        });
+                        unsafe {
+                            if N == 1 {
+                                assert!(job(expert.as_ptr(), inputs[0], ptrs[0], rows, K));
+                            } else {
+                                assert!(shared_job(
+                                    expert.as_ptr(),
+                                    inputs.as_ptr(),
+                                    ptrs.as_ptr(),
+                                    rows,
+                                    K,
+                                    N
+                                ));
+                            }
+                        }
+                    } else {
+                        let groups = black_box(&x).each_ref().map(prepare::<K, G, M>);
+                        for (r, tile) in expert.chunks_exact(4 * K * 17).enumerate() {
+                            let ahead = expert
+                                .get((r + 1) * 4 * K * 17..(r + 2) * 4 * K * 17)
+                                .unwrap_or(&[]);
+                            let y = unsafe {
+                                project_many::<K, N, M, 6, false>(
+                                    tile,
+                                    [&[]; N],
+                                    &[[0.; K]; N],
+                                    ahead,
+                                    groups.as_flattened(),
+                                )
+                            };
+                            for c in 0..N {
+                                let p = c * rows + r * 4;
+                                out[p..p + 4].copy_from_slice(&y[c]);
+                            }
+                        }
+                    }
+                }
+                black_box(output);
+                if round >= 3 {
+                    times[mode][round - 3] = start.elapsed().as_secs_f64() * 1e3;
+                }
+            }
+            if round == 0 {
+                assert!(results[0]
+                    .iter()
+                    .zip(&results[1])
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+        for a in &mut times {
+            a.sort_by(f64::total_cmp);
+        }
+        println!("plane4 k={K} n={N} experts={experts} convert={convert:.3} raw={:.3} packed={:.3} gain={:.3}",times[0][5],times[1][5],times[0][5]/times[1][5]);
+    }
+    fn family<const M: u8>() {
+        for n in [10, 69] {
+            bench::<24, 6, 1, M>(n);
+            bench::<128, 32, 1, M>(n);
+            bench::<24, 6, 2, M>(n);
+            bench::<128, 32, 2, M>(n);
+            bench::<24, 6, 4, M>(n);
+            bench::<128, 32, 4, M>(n);
+        }
+    }
+    if super::raw4_cpu(false) {
+        family::<7>()
+    } else {
+        family::<6>()
+    }
 }
