@@ -148,6 +148,16 @@ pub unsafe extern "C" fn qrox_nano_stream_span(
         target_feature = "avx512vbmi",
         target_feature = "avx512bw"
     ))]
+    if option_env!("QROX_PLANE4") == Some("1") && super::use_raw4() {
+        return qrox_nano_packed_mv(w, x, y, n, k);
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512bw"
+    ))]
     {
         if !matches!((k, n), (24, 1..=4096) | (128, 1..=768)) || n % 16 != 0 {
             return false;
@@ -388,6 +398,21 @@ pub unsafe extern "C" fn qrox_nano_pack(
     }
     let input = core::slice::from_raw_parts(src, size);
     let output = core::slice::from_raw_parts_mut(dst, size);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512bw"
+    ))]
+    if option_env!("QROX_PLANE4") == Some("1") && super::use_raw4() {
+        if k == 24 {
+            super::raw4::pack_plane4::<24>(input, output);
+        } else {
+            super::raw4::pack_plane4::<128>(input, output);
+        }
+        return true;
+    }
     input
         .chunks_exact(272 * k)
         .zip(output.chunks_exact_mut(272 * k))
@@ -430,6 +455,16 @@ pub unsafe extern "C" fn qrox_nano_packed_mv(
     n: usize,
     k: usize,
 ) -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512bw"
+    ))]
+    if option_env!("QROX_PLANE4") == Some("1") && super::use_raw4() {
+        return super::raw4::shared_layout::<6>(w, &x, &y, n, k, 1);
+    }
     if !matches!((k, n), (24, 1..=4096) | (128, 1..=768)) || n % 16 != 0 {
         return false;
     }
@@ -614,6 +649,16 @@ pub(super) unsafe fn dispatch<const READY: bool, const ALT: bool>(
         target_feature = "avx512vbmi",
         target_feature = "avx512bw"
     ))]
+    if option_env!("QROX_PLANE4") == Some("1") && super::use_raw4() {
+        return super::raw4::shared_layout::<6>(w, xs, ys, n, k, cols);
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512bw"
+    ))]
     {
         unsafe fn batch<const N: usize, const READY: bool, const ALT: bool>(
             w: *const u8,
@@ -668,15 +713,15 @@ fn batch_columns() {
     use super::Block;
     for k in [24, 128] {
         let mut w = [0u8; 272 * 128 * 3];
-        for (i, b) in w.chunks_exact_mut(272).enumerate() {
-            for (j, q) in b.iter_mut().enumerate() {
-                *q = match j {
-                    256 => 0,
-                    257 => 1,
-                    258.. => 110 + ((i + j) % 24) as u8,
-                    _ => (i * 71 + j * 113) as u8,
-                };
+        let mut raw = [0u8; 272 * 128 * 3];
+        for (i, b) in raw.chunks_exact_mut(17).enumerate() {
+            b[0] = 110 + (i % 24) as u8;
+            for (j, q) in b[1..].iter_mut().enumerate() {
+                *q = (i * 71 + j * 113) as u8;
             }
+        }
+        unsafe {
+            assert!(qrox_nano_pack(raw.as_ptr(), w.as_mut_ptr(), 272 * k * 3, k));
         }
         let x = core::array::from_fn::<_, 1024, _>(|i| Block {
             scale: (0x3000 + i as u16).to_le_bytes(),

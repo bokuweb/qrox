@@ -129,7 +129,7 @@ fn prepared_panel<
 // Keep per-column Q8 permutations and corrections live across a worker's
 // row range. The routed destinations need not be adjacent.
 #[inline(never)]
-unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>(
+unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8, const PF: u8>(
     w: *const u8,
     inputs: *const *const Block,
     outputs: *const *mut f32,
@@ -157,7 +157,7 @@ unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>
         let bytes = 4 * K * 17;
         for (r, tile) in weights.chunks_exact(bytes).enumerate() {
             let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
-            let v = project_many::<K, N, MODE, 2, false>(
+            let v = project_many::<K, N, MODE, PF, false>(
                 tile,
                 [&[]; N],
                 &[[0.; K]; N],
@@ -179,6 +179,16 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
+    shared_layout::<2>(w, inputs, outputs, n, k, cols)
+}
+pub(super) unsafe fn shared_layout<const PF: u8>(
+    w: *const u8,
+    inputs: *const *const Block,
+    outputs: *const *mut f32,
+    n: usize,
+    k: usize,
+    cols: usize,
+) -> bool {
     if !super::use_raw4()
         || n == 0
         || n % 16 != 0
@@ -189,14 +199,16 @@ pub(super) unsafe fn shared_job(
     macro_rules! run {
         ($k:literal,$g:literal,$n:literal) => {{
             if super::raw4_cpu(false) {
-                shared::<$k, $g, $n, 7>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 7, PF>(w, inputs, outputs, n)
             } else {
-                shared::<$k, $g, $n, 6>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 6, PF>(w, inputs, outputs, n)
             }
         }};
     }
     unsafe {
         match (k, cols) {
+            (24, 1) if PF == 6 => run!(24, 6, 1),
+            (128, 1) if PF == 6 => run!(128, 32, 1),
             (24, 2) => run!(24, 6, 2),
             (24, 3) => run!(24, 6, 3),
             (24, 4) => run!(24, 6, 4),
@@ -1115,10 +1127,9 @@ fn profile_shared_widths() {
 
 // Preserve the 17-byte storage budget. Each four-row tile has one
 // contiguous nibble plane and a trailing plane of block-major exponents.
-#[cfg(test)]
-fn pack_plane4<const K: usize>(src: &[u8], dst: &mut [u8]) {
-    assert_eq!(src.len(), dst.len());
-    assert_eq!(src.len() % (4 * K * 17), 0);
+pub(super) fn pack_plane4<const K: usize>(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    debug_assert_eq!(src.len() % (4 * K * 17), 0);
     for (raw, packed) in src
         .chunks_exact(4 * K * 17)
         .zip(dst.chunks_exact_mut(4 * K * 17))
@@ -1127,8 +1138,16 @@ fn pack_plane4<const K: usize>(src: &[u8], dst: &mut [u8]) {
             for r in 0..4 {
                 let p = (r * K + k) * 17;
                 let q = ((k / 4) * 16 + r * 4 + k % 4) * 16;
-                packed[q..q + 16].copy_from_slice(&raw[p + 1..p + 17]);
-                packed[64 * K + k * 4 + r] = raw[p];
+                // k<K and r<4 keep the 16-byte run inside 64*K and
+                // the exponent inside the trailing 4*K bytes.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        raw.as_ptr().add(p + 1),
+                        packed.as_mut_ptr().add(q),
+                        16,
+                    );
+                    *packed.get_unchecked_mut(64 * K + k * 4 + r) = *raw.get_unchecked(p);
+                }
             }
         }
     }

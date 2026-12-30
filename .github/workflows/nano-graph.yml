@@ -49,6 +49,7 @@ jobs:
             echo "::notice::Skipped packed projections without AVX-512 VBMI and VNNI"
             exit 0
           fi
+          export QROX_PLANE4=1
           export RUSTFLAGS="-C target-cpu=native"
           if [[ "${{ inputs.lanes16 }}" == "true" ]]; then
             export QROX_NANO_LANES16=1
