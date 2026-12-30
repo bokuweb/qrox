@@ -372,7 +372,7 @@ unsafe fn project_many<
         }));
         // Each lane takes exponents from the same block in two rows.
         let exp: __m512i = core::mem::transmute(core::array::from_fn::<u8, 64, _>(|i| {
-            let row = if EXPANDED { i / 4 } else { i };
+            let row = if EXPANDED || LOOKUP >= 3 { i / 4 } else { i };
             ((i / 16) * 17 + 64 * (row % 2)) as u8
         }));
         let mut sums = [_mm_setzero_ps(); N];
@@ -449,7 +449,12 @@ unsafe fn project_many<
             let (d, z) = row(3);
             let ab = _mm512_permutex2var_epi8(a, exp, b);
             let cd = _mm512_permutex2var_epi8(c, exp, d);
-            let e = if EXPANDED {
+            let e = if LOOKUP >= 3 {
+                let mask = 0x1111111111111111;
+                let ab = _mm512_maskz_permutex2var_epi8(mask, a, exp, b);
+                let cd = _mm512_maskz_permutex2var_epi8(mask, c, exp, d);
+                _mm512_unpacklo_epi64(ab, cd)
+            } else if EXPANDED {
                 // The exponent is already replicated across each dword.
                 _mm512_srli_epi32::<24>(_mm512_unpacklo_epi64(ab, cd))
             } else {
@@ -461,7 +466,11 @@ unsafe fn project_many<
             };
             let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
             let small = _mm512_slli_epi32::<21>(_mm512_add_epi32(e, _mm512_set1_epi32(1)));
-            let scale = _mm512_castsi512_ps(_mm512_max_epi32(normal, small));
+            let scale = if LOOKUP == 4 && _mm512_cmplt_epu32_mask(e, _mm512_set1_epi32(2)) == 0 {
+                _mm512_castsi512_ps(normal)
+            } else {
+                _mm512_castsi512_ps(_mm512_max_epi32(normal, small))
+            };
 
             // Share decoded weights and exponents across all routed columns.
             for col in 0..N {
@@ -926,8 +935,8 @@ fn profile_queue() {
                 trial_job::<7, 0>,
                 trial_job::<8, 0>,
                 trial_job::<9, 0>,
-                trial_job::<6, 0>,
-                trial_job::<2, 1>,
+                trial_job::<2, 3>,
+                trial_job::<2, 4>,
                 trial_job::<2, 2>,
                 job_prefetch::<1>,
                 job_prefetch::<2>,
@@ -967,9 +976,9 @@ fn profile_queue() {
         // previous shared reduction as a paired baseline. For modes
         // 18..=25, consecutive rounds advance MODES - 1 copies because
         // the starting mode rotates. Visit every backing buffer.
-        const MODES: usize = 26;
+        const MODES: usize = 5;
         assert_ne!((MODES - 1) % copies, 0); // copies is prime (3 or 13)
-        let mut times = [[0.; 15]; MODES];
+        let mut times = [[0.; 33]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
                 let (sync, next, w, x) = (&sync, &next, &w, &x);
@@ -978,9 +987,9 @@ fn profile_queue() {
                     let mut rows = [0.; 4096];
                     let mut multi = [[0f32; 4096]; 3];
                     let ptrs = x.each_ref().map(|v| v.as_ptr());
-                    for r in 0..18 {
+                    for r in 0..36 {
                         for j in 0..MODES {
-                            let mode = (r + j) % MODES;
+                            let mode = [18, 19, 20, 24, 18][(r + j) % MODES];
                             sync.wait();
                             let mut job = tid as u32;
                             let mut start = 0;
@@ -1033,8 +1042,8 @@ fn profile_queue() {
                                                 22 => trial_job::<7, 0>,
                                                 23 => trial_job::<8, 0>,
                                                 24 => trial_job::<2, 0>,
-                                                19 => trial_job::<6, 0>,
-                                                20 => trial_job::<2, 1>,
+                                                19 => trial_job::<2, 3>,
+                                                20 => trial_job::<2, 4>,
                                                 21 => trial_job::<2, 2>,
                                                 12 => job_prefetch::<1>,
                                                 13 => job_prefetch::<2>,
@@ -1091,7 +1100,7 @@ fn profile_queue() {
                     }
                 });
             }
-            for r in 0..18 {
+            for r in 0..36 {
                 for j in 0..MODES {
                     next.store(threads as u32, Relaxed);
                     let start = Instant::now();
@@ -1103,26 +1112,17 @@ fn profile_queue() {
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, line_ms, shuffle_ms, mixed_ms, t1, t2, previous, control_ms] =
-            times.map(|mut t| {
-                t.sort_by(f64::total_cmp);
-                t[7]
-            });
-        let mb = (experts * tiles * K * 272) as f64 / 1e6;
-        if width != 1 {
-            println!("queue_reduce K={K} width={width} workers={threads} partitions={partitions} old={control_ms:.4} auto={shared_ms:.4} gain={:.3}",control_ms/shared_ms);
-        }
-        println!("cache K={K} experts={experts} partitions={partitions} current={shared_ms:.4} t1={t1:.4} t2={t2:.4} previous={previous:.4} control={control_ms:.4}");
-        println!("lookup K={K} experts={experts} partitions={partitions} current={shared_ms:.4} shuffle={shuffle_ms:.4} mixed={mixed_ms:.4} control={control_ms:.4}");
-        println!("lines K={K} experts={experts} partitions={partitions} current={shared_ms:.4} contiguous={line_ms:.4} gain={:.3}",shared_ms/line_ms);
-        println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3} shared={shared_ms:.3} gain={:.3}", mb/scan_ms,mb/selected,selected/shared_ms);
-        println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} selected_ms={selected:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
+        let [old, pair, near, control, repeat] = times.map(|mut t| {
+            t.sort_by(f64::total_cmp);
+            t[16]
+        });
+        println!("expmask K={K} experts={experts} partitions={partitions} old={old:.4} masked={pair:.4} branch={near:.4} control={control:.4} repeat={repeat:.4}");
     }
     for partitions in [
         thread::available_parallelism().unwrap().get().min(4) as u32,
         32,
     ] {
-        for mixed in [1, 0, 2, 3] {
+        for mixed in [1, 0] {
             if mixed > 1 && partitions != 32 {
                 continue;
             }
