@@ -1,6 +1,7 @@
 //! Replay greedy COPY on two lines of decimal token IDs (prompt, completion).
 //! Pass --checkpoint to model a full state restore on a rejected draft.
 //! With --group, concatenate prompt/completion pairs, one per concurrent slot.
+//! --refill N starts the next waiting pair on the step after a slot finishes.
 //! Never expose future output to the drafter. No model or server needed.
 use qrox::nano_copy::continuation;
 
@@ -104,7 +105,33 @@ fn simulate_policy(
 
 /// Approximate recurrent graph counts by distinct verification widths per step.
 /// All slots start together. Count rejected positions, without checkpoint restores.
-fn replay_groups(input: &str, ids: &[i32; 1110]) -> Result<(), Box<dyn std::error::Error>> {
+fn refill(active: &mut [usize], finished: &[usize], next: &mut usize) {
+    for i in active {
+        if finished[*i] != 0 && *next < finished.len() {
+            *i = *next;
+            *next += 1;
+        }
+    }
+}
+
+#[test]
+fn refill_keeps_live_requests_and_drains_in_order() {
+    let mut active = [0, 1, 2];
+    let mut next = 3;
+    refill(&mut active, &[1, 0, 1, 0, 0, 0], &mut next);
+    assert_eq!(active, [3, 1, 4]);
+    refill(&mut active, &[1, 2, 1, 0, 2, 0], &mut next);
+    assert_eq!(active, [3, 5, 4]);
+    assert_eq!(next, 6);
+    refill(&mut active, &[1, 2, 1, 3, 2, 3], &mut next);
+    assert_eq!(next, 6);
+}
+
+fn replay_groups(
+    limit: usize,
+    input: &str,
+    ids: &[i32; 1110],
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut lines = input.lines();
     let mut slots = Vec::new();
     while let Some(prompt) = lines.next() {
@@ -121,16 +148,19 @@ fn replay_groups(input: &str, ids: &[i32; 1110]) -> Result<(), Box<dyn std::erro
         }
         slots.push((tokens, start));
     }
-    if slots.is_empty() {
+    if slots.is_empty() || limit == 0 {
         return Err("no slots".into());
     }
-    for policy in ["independent", "minimum", "group", "gain"] {
+    for policy in ["independent", "minimum", "group", "gain", "refill"] {
         let mut finished = vec![0; slots.len()];
         let mut pos: Vec<_> = slots.iter().map(|s| s.1).collect();
         let (mut steps, mut graphs, mut positions, mut accepted, mut rejected) = (0, 0, 0, 0, 0);
+        let mut next = limit.min(slots.len());
+        let mut active: Vec<_> = (0..next).collect();
         loop {
             let mut drafts = Vec::new();
-            for (i, (tokens, prompt)) in slots.iter().enumerate() {
+            for &i in &active {
+                let (tokens, prompt) = &slots[i];
                 let p = pos[i];
                 if p + 1 >= tokens.len() {
                     continue;
@@ -145,7 +175,9 @@ fn replay_groups(input: &str, ids: &[i32; 1110]) -> Result<(), Box<dyn std::erro
             }
             let lengths: Vec<_> = drafts.iter().map(|d| d.1).collect();
             let minimum = *lengths.iter().min().unwrap();
-            let group = if policy == "gain" {
+            let group = if policy == "refill" {
+                qrox::nano_copy::refill_depth(&lengths)
+            } else if policy == "gain" {
                 qrox::nano_copy::gain_depth(&lengths)
             } else {
                 qrox::nano_copy::group_depth(&lengths)
@@ -154,7 +186,7 @@ fn replay_groups(input: &str, ids: &[i32; 1110]) -> Result<(), Box<dyn std::erro
             for (i, n, buf) in drafts {
                 let keep = match policy {
                     "independent" => n,
-                    "group" | "gain" if n >= group => group,
+                    "group" | "gain" | "refill" if n >= group => group,
                     _ => minimum,
                 };
                 widths |= 1 << keep;
@@ -172,6 +204,7 @@ fn replay_groups(input: &str, ids: &[i32; 1110]) -> Result<(), Box<dyn std::erro
                 rejected += keep - hit;
                 positions += keep + 1;
             }
+            refill(&mut active, &finished, &mut next);
             graphs += widths.count_ones();
             steps += 1;
         }
@@ -201,17 +234,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let checkpoint = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => false,
-        [flag] if flag == "--group" => {
+        args if matches!(args, [flag] if flag == "--group")
+            || matches!(args, [flag, _] if flag == "--refill") =>
+        {
+            let limit = match args {
+                [_, n] => n
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=8).contains(n))
+                    .ok_or("expected 1..8 slots")?,
+                _ => usize::MAX,
+            };
             if cost.is_some() {
                 return Err("cost policy requires single-slot replay".into());
             }
             return replay_groups(
+                limit,
                 &std::io::read_to_string(std::io::stdin())?,
                 ids.as_ref().unwrap_or(&[-1; 1110]),
             );
         }
         [flag] if flag == "--checkpoint" => true,
-        _ => return Err("usage: nano_replay [--checkpoint | --group]".into()),
+        _ => return Err("usage: nano_replay [--checkpoint | --group | --refill N]".into()),
     };
     let input = std::io::read_to_string(std::io::stdin())?;
     let mut lines = input.lines();

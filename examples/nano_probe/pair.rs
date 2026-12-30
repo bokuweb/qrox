@@ -1174,7 +1174,15 @@ fn nano_prefix_fanout() -> Result<()> {
 fn nano_group_replay() -> Result<()> {
     let launcher = nano_launcher()?;
     let seq = [100, 101, 4, 9, 64925, 32, 3745, 1328, 1557, 1055, 1125, 2];
-    for (group, checkpoints) in [("0", "32"), ("1", "32"), ("1", "0"), ("0", "0")] {
+    for (group, checkpoints, align) in [
+        ("0", "32", "0"),
+        ("1", "32", "0"),
+        ("1", "0", "0"),
+        ("0", "0", "0"),
+        ("1", "0", "refill"),
+    ] {
+        let sparse = align == "refill";
+        let has_draft = |i: usize| if sparse { i == 0 } else { i % 2 == 0 };
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut cmd = Command::new(&launcher);
         cmd.args(["build/nano-fixture.gguf", "--nano-server", "8"])
@@ -1192,7 +1200,7 @@ fn nano_group_replay() -> Result<()> {
             .env("QROX_NANO_PREFIX", "0")
             .env("QROX_NANO_BATCH_THREADS", "2")
             .stderr(Stdio::piped())
-            .env("QROX_NANO_ALIGN", "0")
+            .env("QROX_NANO_ALIGN", align)
             .env("QROX_NANO_CONSENSUS", "0")
             .env_remove("QROX_ADAPT_COPY")
             .env_remove("QROX_NANO_MTP")
@@ -1229,7 +1237,7 @@ fn nano_group_replay() -> Result<()> {
             }
             let prompts: Vec<_> = (0..8)
                 .map(|i| {
-                    let prefix = if i % 2 == 0 { &example } else { &[200; 12] };
+                    let prefix = if has_draft(i) { &example } else { &[200; 12] };
                     [&[1][..], prefix, &seq[..3]].concat()
                 })
                 .collect();
@@ -1243,7 +1251,7 @@ fn nano_group_replay() -> Result<()> {
                 }),
             )?;
             eprintln!(
-                "group={group} checkpoints={checkpoints} reject={reject} elapsed={:?}",
+                "group={group} checkpoints={checkpoints} align={align} reject={reject} elapsed={:?}",
                 start.elapsed()
             );
             let replies = batch.as_array().unwrap();
@@ -1251,7 +1259,7 @@ fn nano_group_replay() -> Result<()> {
             for (i, reply) in replies.iter().enumerate() {
                 assert_eq!(reply["tokens"], json!(&seq[3..]));
                 let stats = |k: &str| reply["timings"][k].as_u64().unwrap_or_default();
-                let expected = if i % 2 != 0 {
+                let expected = if !has_draft(i) {
                     (0, 0)
                 } else if reject {
                     (7, 1)
@@ -1266,13 +1274,16 @@ fn nano_group_replay() -> Result<()> {
         // prompt checkpoints the last four tokens stay in the first graph.
         // Recurrent draft rollback must still work on a partial hit.
         let widths = trace.join().unwrap();
-        let verify = if group == "1" {
+        let verify = if sparse {
+            vec![7, 8]
+        } else if group == "1" {
             vec![4, 32]
         } else {
             vec![8, 1, 8, 1, 8, 1, 8, 1]
         };
         let mut expected = Vec::new();
-        for suffix in [[4; 7], [8, 8, 8, 8, 8, 8, 4]] {
+        let plain = if sparse { 7 } else { 4 };
+        for suffix in [[plain; 7], [8, 8, 8, 8, 8, 8, plain]] {
             if checkpoints == "0" {
                 expected.push(128);
             } else {

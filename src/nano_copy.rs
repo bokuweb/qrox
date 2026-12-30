@@ -1212,15 +1212,31 @@ pub fn gain_depth(lengths: &[usize]) -> usize {
     if group != minimum || minimum >= 4 || lengths.len() < 2 {
         return group;
     }
+    extra_depth(lengths, minimum, 4, 14)
+}
+
+/// For sustained queues, finishing a slot earlier lets another request start.
+/// Allow a second width for six extra candidates, even in a sparse group.
+pub fn refill_depth(lengths: &[usize]) -> usize {
+    let minimum = lengths.iter().copied().min().unwrap_or(0);
+    extra_depth(lengths, minimum, 2, 6)
+}
+
+fn extra_depth(lengths: &[usize], minimum: usize, floor: usize, threshold: usize) -> usize {
     let mut counts = [0usize; 32];
     for &n in lengths {
         let Some(count) = counts.get_mut(n) else {
-            return group;
+            return minimum;
         };
         *count += 1;
     }
-    let (mut best, mut score, mut slots) = (minimum, 14, 0usize);
-    for (depth, &count) in counts.iter().enumerate().skip(4).rev() {
+    let (mut best, mut score, mut slots) = (minimum, threshold, 0usize);
+    for (depth, &count) in counts
+        .iter()
+        .enumerate()
+        .skip(floor.max(minimum.saturating_add(1)))
+        .rev()
+    {
         if count == 0 {
             continue;
         }
@@ -1233,6 +1249,28 @@ pub fn gain_depth(lengths: &[usize]) -> usize {
         }
     }
     best
+}
+
+/// # Safety
+/// For positive count, lengths must point to count initialized slot lengths.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_refill_depth(lengths: *const usize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    refill_depth(core::slice::from_raw_parts(lengths, count))
+}
+
+#[test]
+fn refill_bounds_extra_work_and_respects_remaining_budgets() {
+    assert_eq!(refill_depth(&[0, 5]), 0);
+    assert_eq!(refill_depth(&[0, 6]), 6);
+    assert_eq!(refill_depth(&[0, 3, 6]), 3);
+    assert_eq!(refill_depth(&[4, 10]), 10);
+    assert_eq!(refill_depth(&[4, 9]), 4);
+    assert_eq!(refill_depth(&[0, 32]), 0);
+    assert_eq!(refill_depth(&[31; 8]), 31);
+    assert_eq!(unsafe { qrox_nano_refill_depth(core::ptr::null(), 0) }, 0);
 }
 
 /// # Safety

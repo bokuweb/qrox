@@ -186,7 +186,7 @@ index 97608ef..d31ef9f 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..c6078d8 100644
+index c91ab11..1d180d0 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -494,12 +494,13 @@ index c91ab11..c6078d8 100644
          const int32_t n_rows = verify_h_rows[seq_id];
          if (n_rows <= 0) {
              return;
-@@ -2520,12 +2707,49 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2520,12 +2707,51 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      }
  };
  
 +extern "C" size_t qrox_nano_consensus(const llama_token *, size_t, llama_token, llama_token *, size_t);
 +extern "C" size_t qrox_nano_anchored(const llama_token *, size_t, llama_token, llama_token *, size_t);
++extern "C" size_t qrox_nano_refill_depth(const size_t *, size_t);
 +extern "C" size_t qrox_nano_gain_depth(const size_t *, size_t);
 +extern "C" size_t qrox_nano_group_depth(const size_t *, size_t);
 +extern "C" size_t qrox_nano_tool_depth(llama_token, const llama_token *, size_t, size_t, size_t);
@@ -517,6 +518,7 @@ index c91ab11..c6078d8 100644
 +    bool online_cost = false;
 +    int cost_pct = -1;
 +    std::vector<qrox_copy_window> windows;
++    bool refill_copy = false;
 +    bool gain_copy = false;
 +    std::vector<size_t> group_lengths;
 +    bool align_copy = false;
@@ -544,7 +546,7 @@ index c91ab11..c6078d8 100644
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2758,41 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2760,42 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
@@ -552,7 +554,8 @@ index c91ab11..c6078d8 100644
 +        const char * align = std::getenv("QROX_NANO_ALIGN");
 +        split_tools = nano_copy && align && std::string(align) == "tools";
 +        gain_copy = nano_copy && align && std::string(align) == "gain";
-+        if (gain_copy || (nano_copy && align && std::string(align) == "group")) group_lengths.resize(n_seq);
++        refill_copy = nano_copy && align && std::string(align) == "refill";
++        if (gain_copy || refill_copy || (nano_copy && align && std::string(align) == "group")) group_lengths.resize(n_seq);
 +        align_copy = !group_lengths.empty() || split_tools || (nano_copy && align && std::string(align) == "1");
 +        const char * mode = std::getenv("QROX_NANO_CONSENSUS");
 +        anchored = nano_copy && mode && std::string(mode) == "anchor";
@@ -588,7 +591,7 @@ index c91ab11..c6078d8 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +2809,89 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2812,90 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  
@@ -652,6 +655,7 @@ index c91ab11..c6078d8 100644
 +            }
 +            if (active > 1) {
 +                const size_t group = group_lengths.empty() ? depth
++                    : refill_copy ? qrox_nano_refill_depth(group_lengths.data(), active)
 +                    : gain_copy ? qrox_nano_gain_depth(group_lengths.data(), active)
 +                                : qrox_nano_group_depth(group_lengths.data(), active);
 +                if (group > depth && std::getenv("QROX_NANO_QUEUE_TRACE")) {
@@ -681,7 +685,7 @@ index c91ab11..c6078d8 100644
      }
  };
  
-@@ -2943,6 +3272,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+@@ -2943,6 +3276,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
  
