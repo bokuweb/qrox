@@ -85,7 +85,7 @@ int main() {
     setenv("QROX_NANO_ALIGN", "cap8", 1);
     unsetenv("QROX_ADAPT_COPY");
     spec.ngram_simple.size_m = 30;
-    for (int scenario = 0; scenario < 4; ++scenario) {
+    for (int scenario = 0; scenario < 7; ++scenario) {
         setenv("QROX_NANO_QUOTE_BATCH", scenario ? "1" : "0", 1);
         auto * state = common_speculative_init(spec, 8);
         assert(state);
@@ -94,9 +94,9 @@ int main() {
             auto & dp = common_speculative_get_draft_params(state, i);
             for (int j = 0; j < 200; ++j) history[i].push_back(10000+j);
             for (int j = 0; j < 96; ++j) history[i].push_back(10000+i+j);
-            if (scenario == 2 && i == 7) history[i][200]++;
-            if (scenario == 3 && i == 7) dp.n_max = 22;
-            dp.drafting = true;
+            if ((scenario == 2 || scenario == 5) && i == 7) history[i][200]++;
+            if ((scenario == 3 || scenario == 6) && i == 7) dp.n_max = 22;
+            dp.drafting = scenario < 4 || i == 7;
             dp.prompt = &history[i];
             dp.id_last = 10096+i;
             dp.qrox_input_size = 200;
@@ -105,7 +105,11 @@ int main() {
         }
         common_speculative_draft(state);
         for (int i = 0; i < 8; ++i) {
-            assert(result[i].size() == (scenario == 1 ? 23 : 16));
+            if (scenario >= 4 && i != 7) {
+                assert(result[i].empty());
+                continue;
+            }
+            assert(result[i].size() == (scenario == 1 || scenario == 4 ? 23 : 16));
             for (size_t j = 0; j < result[i].size(); ++j) assert(result[i][j] == 10097+i+int(j));
         }
         common_speculative_free(state);

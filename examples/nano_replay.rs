@@ -269,7 +269,7 @@ fn extend_quotes(
     slots: &[(Vec<i32>, usize)],
     pos: &[usize],
 ) {
-    if (2..=8).contains(&drafts.len())
+    if (1..=8).contains(&drafts.len())
         && drafts.iter_mut().all(|(i, n, buf)| {
             let (tokens, prompt) = &slots[*i];
             let p = pos[*i];
@@ -297,6 +297,10 @@ fn quote_batch_requires_every_active_slot() {
         drafts.push((i, 16, buf));
     }
     let pos = [296; 8];
+    let mut last = drafts[7..].to_vec();
+    extend_quotes(&mut last, &slots, &pos);
+    assert_eq!(last[0].1, 23);
+    assert_eq!(last[0].2[..23], slots[7].0[104..127]);
     let mut full = drafts.clone();
     extend_quotes(&mut full, &slots, &pos);
     for (i, n, buf) in full {
@@ -436,7 +440,7 @@ fn replay_groups(
             if drafts.is_empty() {
                 break;
             }
-            if quote_batch && ragged && policy == "cap8" && limit <= 8 {
+            if quote_batch && ragged && policy == "cap8" && (2..=8).contains(&limit) {
                 extend_quotes(&mut drafts, &slots, &pos);
             }
             let lengths: Vec<_> = drafts.iter().map(|d| d.1).collect();
