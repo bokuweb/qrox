@@ -7089,3 +7089,70 @@ Family 19h 限定の確認は `gh workflow run nano-cpu.yml -f zen4_gdp=true`。
 3 回の一致で発動すると位置のずれで棄却が 4472 に増えた。4 回での発動でも
 直後に編集が終わる場合は悪化する。合成再生での候補数と推定値であり、
 実モデルでの生成速度・精度、通常の Agent タスクでの出現頻度は未測定。
+
+## 8 並列で Expert 計算を切り分ける
+
+以前の `--nano-parallel` は `QROX_NANO_MXFP4=0` と `QROX_NANO_QUEUE=0`
+を起動時に 1 で上書きしていた。明示値を優先し、MXFP4 無効時はキューも
+無効にする。指定しなければ両方有効。Q8 の配置を揃えたまま比較する。
+`00` は Expert を再配置なしの ggml 計算に戻す。標準の再配置も比較する場合は
+00 に QROX_NANO_GGML_EXPERT=1 を加える。全体の標準値には各試行の base を使う。
+
+```sh
+for order in base-first qrox-first; do
+  for mode in 00 10 11; do
+    out="expert-$order-$mode"
+    QROX_PROBE_PARALLEL=1 QROX_PROBE_ORDER="$order" QROX_THREADS=32 \
+    QROX_NANO_BATCH_THREADS=32 QROX_PROBE_MIN_N=8 QROX_PROBE_MAX_N=8 \
+    QROX_NANO_MXFP4="${mode%?}" QROX_NANO_QUEUE="${mode#?}" \
+    QROX_NANO_STEPS=1 target/release/examples/nano_probe "$MODEL" \
+      >"$out.jsonl" 2>"$out.log" || exit 1
+    target/release/examples/nano_profile --phases <"$out.log" || exit 1
+  done
+done
+```
+
+汎用生成の比較では COPY と MTP を外す。JSONL の mxfp4 は対象形状の検出、
+mxfp4_tiles8 と mxfp4_queue8 は 8 列でのキューなし・ありの実行を示す。
+両方 false の場合は 8 列の該当処理を観測できていない。
+`--phases` は入力列数ごとの decode_us、post_us と、枠数ごとの提案数、
+提案作成時間を集計する。入力処理と検証が同じ列数なら合算される。
+提案数は採択数とは異なる。post_us は文法以外のサンプリング等も含む。
+STEP 計測は同期を追加するため、本計測では QROX_NANO_STEPS と集計行を外す。
+演算別・同期調査には別試行で QROX_PROBE_PROFILE=wait を加える。
+経路の確認と性能の測定を分け、Agent の完了時間と正答数も別に記録する。
+
+[EPYC 9V45、4 ワーカーでの合成グラフ](https://github.com/bokuweb/qrox/actions/runs/52864035188)
+でキュー有無の 8 列マーカーを確認。80 経路が 37 Expert に集まるケースで、
+各 20 回の中央値を 3 試行で再度中央値にした。単位は投影 1 回あたりの ms。
+
+| 入力幅 | ggml 再配置 | Rust キュー | 最大絶対差 |
+| ---: | ---: | ---: | ---: |
+| 768 | 2.9064 | 1.2897 | 0.000001 |
+| 4096 | 2.9702 | 1.3220 | 0.000005 |
+
+[別の EPYC 9V45 で 3 経路を比較](https://github.com/bokuweb/qrox/actions/runs/52864322031)。
+同じく 4 ワーカー、8 列。各 9 回の中央値、単位 ms。こちらは再配置なし。
+
+| 入力幅 | 分布 | ggml | Rust キューなし | Rust キューあり |
+| ---: | --- | ---: | ---: | ---: |
+| 768 | expert | 5.5466 | 2.9220 | 2.2445 |
+| 768 | expert_mixed | 5.2756 | 2.3110 | 1.6400 |
+| 4096 | expert | 4.2333 | 2.2784 | 2.1714 |
+| 4096 | expert_mixed | 4.1860 | 1.7333 | 1.5499 |
+
+同じ重みを繰り返す合成試験。32 vCPU の実モデル全体での帯域、同期コスト、
+スループットは未測定。既定値を変える判断には用いていない。
+
+## 文法の先頭バイトによる候補の圧縮
+
+`QROX_GRAMMAR_UTF8=1` の場合、語彙順の完全な候補列では Rust で先頭バイトを
+検査し、残った位置を通常の文法検査に渡す。EOG、空文字、NUL も通常検査。
+`QROX_GRAMMAR_LEADS=0` で圧縮だけを外せる。語彙 262,144 件でスレッドごとに
+最大約 1.25 MiB の配列を保持する。UTF8 は既定で無効。
+
+M1 Pro 上で tests/grammar-mask.cpp を再ビルドし、標準版との 45 状態 ×
+262,144 件を比較。キャッシュの有無とも全 11,796,480 判定が一致した。
+キャッシュ有効時の apply_ms は各 4 回で、従来 1079.8〜5581.6、UTF8 のみ
+296.8〜1639.1、圧縮併用 344.7〜1627.7。ホスト負荷が高く分散が大きいため、
+速度向上の判定は保留。HTTP 計測もスワップ負荷により中断した。

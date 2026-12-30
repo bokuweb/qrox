@@ -265,6 +265,12 @@ pub(super) fn run(
         if parallel {
             cmd.env_remove("QROX_NANO_PACK16")
                 .env_remove("QROX_NANO_PROFILE");
+            // Never inherit diagnostic overhead in throughput runs.
+            if variant == "qrox" {
+                if let Some(mode) = std::env::var_os("QROX_PROBE_PROFILE") {
+                    cmd.env("QROX_NANO_PROFILE", mode);
+                }
+            }
         }
         let check_packed = packed.is_some() && variant == "qrox";
         if let Some(pack) = packed {
