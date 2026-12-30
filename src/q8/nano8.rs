@@ -1231,12 +1231,12 @@ pub(super) fn experiment(mode: usize, w: &[Block], x: &[Block], y: &mut [f32]) -
         };
         match mode {
             2 => return matvec_rows::<1>(w, a, y),
-            3 => return matvec_rows::<2>(w, a, y),
-            4 => return matvec_rows::<8>(w, a, y),
-            5 if y.len() % 8 == 0 => single_zmm::<4, K>(w, a, y),
-            7 if y.len() % 8 == 0 => single_zmm_mode::<4, K, true>(w, a, y),
-            8 if y.len() % 4 == 0 => single_zmm_mode::<2, K, true>(w, a, y),
-            6 if y.len() % 4 == 0 => single_zmm::<2, K>(w, a, y),
+            3 => return single_rows::<1>(w, &a.each_ref().map(Single::pack), y),
+            4 => packed_stream::<K, 1>(w, a, y),
+            5 if y.len() % 2 == 0 => packed_stream::<K, 2>(w, a, y),
+            6 if y.len() % 4 == 0 => packed_stream::<K, 4>(w, a, y),
+            7 if y.len() % 8 == 0 => packed_stream::<K, 8>(w, a, y),
+            8 => return single_rows::<4>(w, &a.each_ref().map(Single::pack), y),
             _ => return false,
         }
         true
@@ -1248,5 +1248,37 @@ pub(super) fn experiment(mode: usize, w: &[Block], x: &[Block], y: &mut [f32]) -
         128 => run::<128>(mode, w, x, y),
         384 => run::<384>(mode, w, x, y),
         _ => false,
+    }
+}
+
+fn packed_stream<const K: usize, const R: usize>(w: &[Block], x: &[Block; K], out: &mut [f32]) {
+    unsafe {
+        let mut values = [_mm256_setzero_si256(); K];
+        let mut correction = values;
+        let mut scales = [0.0f32; K];
+        for (k, b) in x.iter().enumerate() {
+            values[k] = _mm256_loadu_si256(b.values.as_ptr().cast());
+            correction[k] = b.bias(values[k]);
+            scales[k] = b.factor();
+        }
+        for (tile, y) in w.chunks_exact(R * K).zip(out.chunks_exact_mut(R)) {
+            let mut acc = [_mm256_setzero_ps(); R];
+            for k in 0..K {
+                for r in 0..R {
+                    let b = tile.get_unchecked(r * K + k);
+                    let v = _mm256_xor_si256(
+                        _mm256_loadu_si256(b.values.as_ptr().cast()),
+                        _mm256_set1_epi8(-128),
+                    );
+                    let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction[k], v, values[k]));
+                    acc[r] = _mm256_fmadd_ps(dot, _mm256_set1_ps(scales[k] * b.factor()), acc[r]);
+                }
+            }
+            for (v, dst) in acc.into_iter().zip(y) {
+                let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                *dst = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+            }
+        }
     }
 }

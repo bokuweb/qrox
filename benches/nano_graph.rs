@@ -145,7 +145,7 @@ fn main() {
                         }
                     }
                 }
-                let [base, rust, r1, r2, r8, z8, z4, p8, p4] = times.map(|mut t| {
+                let [base, rust, r1, s1, a1, a2, a4, a8, s4] = times.map(|mut t| {
                     t.sort_unstable_by(f64::total_cmp);
                     t[4]
                 });
@@ -159,7 +159,7 @@ fn main() {
                 for (sum, t) in totals.iter_mut().zip([base, selected, rust]) {
                     *sum += count as f64 * t;
                 }
-                println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} r1={r1:.4} r2={r2:.4} r8={r8:.4} z8={z8:.4} z4={z4:.4} p8={p8:.4} p4={p4:.4} gain={:.3} abs={diff:.6}",base/rust);
+                println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} r1={r1:.4} s1={s1:.4} a1={a1:.4} a2={a2:.4} a4={a4:.4} a8={a8:.4} s4={s4:.4} gain={:.3} abs={diff:.6}",base/rust);
             }
             ggml_free(scratch);
             ggml_free(c);
