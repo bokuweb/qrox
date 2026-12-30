@@ -33,7 +33,7 @@ jobs:
         run: |
           lscpu | grep 'Model name'
           if [[ "${{ inputs.amd_raw }}" == "true" ]]; then
-            if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo; then
+            if ! grep -q 9V74 /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo; then
               echo "::notice::Skipped AMD AVX-512 measurements on this runner"
               exit 0
             fi
