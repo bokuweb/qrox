@@ -119,23 +119,33 @@ pub(in crate::q8) unsafe fn project<T: Input, const MAX: usize>(
                 }
             };
         }
-        if MAX >= 14 {
-            run!(14);
-        }
-        if MAX >= 13 {
-            run!(13);
-        }
-        if MAX >= 12 {
-            run!(12);
-        }
-        if MAX >= 11 {
-            run!(11);
-        }
-        if MAX >= 10 {
-            run!(10);
-        }
-        if MAX >= 9 {
-            run!(9);
+        // Add one or two columns to a full tile only when this
+        // eliminates a weight pass without creating a shorter tail.
+        if MAX == 10 && (9..=30).contains(&cols) {
+            let tiles = cols.div_ceil(10);
+            let extra = cols.saturating_sub(8 * tiles);
+            for _ in 0..extra / 2 {
+                tile::<10, T>(
+                    t,
+                    x.add(c * blocks),
+                    bias.wrapping_add(c * blocks),
+                    y.add(16 * p + c * stride),
+                    stride,
+                    blocks,
+                );
+                c += 10;
+            }
+            if extra % 2 != 0 {
+                tile::<9, T>(
+                    t,
+                    x.add(c * blocks),
+                    bias.wrapping_add(c * blocks),
+                    y.add(16 * p + c * stride),
+                    stride,
+                    blocks,
+                );
+                c += 9;
+            }
         }
         run!(8);
         // A partially occupied batch still reads each weight only once.
@@ -156,7 +166,7 @@ fn matches_integer_reference_with_tails() {
     use std::vec::Vec;
     const ROWS: usize = 32;
     const STRIDE: usize = 35;
-    const COLS: usize = 15;
+    const COLS: usize = 32;
     #[repr(C, align(32))]
     #[derive(Clone)]
     struct Storage([u8; 544]);
@@ -260,13 +270,15 @@ fn profile_dot_width() {
             ));
             qrox_dot16_prepare(blocks.as_ptr(), x.as_mut_ptr(), x.len());
         }
-        for cols in [8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 28, 32] {
-            let mut results = [vec![], vec![], vec![]];
+        for cols in [
+            1, 4, 8, 9, 10, 11, 16, 17, 18, 19, 20, 24, 25, 26, 27, 28, 29, 30, 32,
+        ] {
+            let mut results = [vec![], vec![]];
             let mut y = vec![0.; rows * cols];
             let mut expected = Vec::new();
             for r in 0..18 {
-                for j in 0..3 {
-                    let mode = (r + j) % 3;
+                for j in 0..2 {
+                    let mode = (r + j) % 2;
                     y.fill(f32::NAN);
                     let reps = (8192 * 24 / (rows * k)).max(1);
                     let start = Instant::now();
@@ -289,8 +301,8 @@ fn profile_dot_width() {
                         }
                         match mode {
                             0 => apply!(8),
-                            1 => apply!(12),
-                            _ => apply!(14),
+
+                            _ => apply!(10),
                         }
                     }
                     let ns = start.elapsed().as_nanos() as f64 / reps as f64;
@@ -304,11 +316,14 @@ fn profile_dot_width() {
                     assert!(y.iter().map(|v| v.to_bits()).eq(expected.iter().copied()));
                 }
             }
-            let [a, b, c] = results.map(|mut t| {
+            let [a, b] = results.map(|mut t| {
                 t.sort_unstable_by(f64::total_cmp);
                 t[7]
             });
-            println!("dotwidth k={k} rows={rows} cols={cols} ns={a:.0}/{b:.0}/{c:.0} speed12={:.3} speed14={:.3}",a/b,a/c);
+            println!(
+                "dotwidth k={k} rows={rows} cols={cols} ns={a:.0}/{b:.0} speed10={:.3}",
+                a / b
+            );
         }
     }
 }

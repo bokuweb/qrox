@@ -2746,7 +2746,7 @@ pub unsafe extern "C" fn qrox_dot16_ready(
         target_feature = "fma"
     ))]
     {
-        nano8::dot16::project::<_, 8>(w, x, core::ptr::null(), y, rows, stride, blocks, cols);
+        nano8::dot16::project::<_, 10>(w, x, core::ptr::null(), y, rows, stride, blocks, cols);
         return true;
     }
     #[allow(unreachable_code)]
