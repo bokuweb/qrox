@@ -49,20 +49,12 @@ public:
         auto *q = (block_q8_0 *) p->wdata;
         const int n = ggml_nrows(x), rows = w->ne[1];
         auto quant = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
-        // A single column fits in L1. Give each worker a private copy
-        // so decode does not wait for a quantizer on another core.
-        alignas(64) block_q8_0 local[96];
-        if (n == 1) {
-            q = local;
-            quant((const float *) x->data, q, 3072);
-        } else {
-            for (int c = p->ith; c < n; c += p->nth) {
-                auto src = (const char *) x->data + (c % x->ne[1]) * x->nb[1]
-                         + (c / x->ne[1] % x->ne[2]) * x->nb[2] + (c / x->ne[1] / x->ne[2]) * x->nb[3];
-                quant((const float *) src, q + c * 96, 3072);
-            }
-            ggml_barrier(p->threadpool);
+        for (int c = p->ith; c < n; c += p->nth) {
+            auto src = (const char *) x->data + (c % x->ne[1]) * x->nb[1]
+                     + (c / x->ne[1] % x->ne[2]) * x->nb[2] + (c / x->ne[1] / x->ne[2]) * x->nb[3];
+            quant((const float *) src, q + c * 96, 3072);
         }
+        ggml_barrier(p->threadpool);
         const int first = rows / 16 * p->ith / p->nth;
         const int last = rows / 16 * (p->ith + 1) / p->nth;
         // Reuse a 51 KiB panel across columns while it is hot.

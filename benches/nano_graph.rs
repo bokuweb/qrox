@@ -69,6 +69,7 @@ fn main() {
             return;
         }
     }
+    let mut body = [[0.0; 3]; 3];
     let mut q8 = [[0.0; 3]; 2];
     for (k, n, count) in [
         (3072usize, 1536usize, 32),
@@ -230,6 +231,17 @@ fn main() {
                     t[4]
                 });
                 if pg.is_some() {
+                    if n != 262144 {
+                        let slot = match cols {
+                            1 => 0,
+                            8 => 1,
+                            32 => 2,
+                            _ => unreachable!(),
+                        };
+                        for (sum, t) in body[slot].iter_mut().zip([base, rust, panel]) {
+                            *sum += count as f64 * t;
+                        }
+                    }
                     println!("graph panel16 n={n} cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} packed_ms={panel:.4} gain={:.3} abs={diff:.6}",base/panel);
                 }
                 if cols != 1 && cols != 8 {
@@ -255,6 +267,11 @@ fn main() {
             }
             ggml_free(scratch);
             ggml_free(c);
+        }
+    }
+    for (cols, [stock, rust, panel]) in [1, 8, 32].into_iter().zip(body) {
+        if panel > 0.0 {
+            println!("weighted_body16 cols={cols} ggml_ms={stock:.4} rust_ms={rust:.4} packed_ms={panel:.4}");
         }
     }
     for (cols, [stock, selected, forced]) in [1, 8].into_iter().zip(q8) {
