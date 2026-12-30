@@ -377,7 +377,7 @@ unsafe fn fused<const C: usize>(
         assert!(core::mem::offset_of!(DotInput, scale) == 32);
         assert!(core::mem::offset_of!(DotInput, bias) == 36);
     };
-    debug_assert!(blocks > 0 && matches!(C, 1 | 8..=15));
+    debug_assert!(blocks > 0 && matches!(C, 1..=15));
     macro_rules! panel {
         ($(($s:literal,$d:literal,$base:literal)),+) => {
             core::arch::asm!(
@@ -802,5 +802,89 @@ fn streaming_output_with_padded_stride() {
             .zip(&actual)
             .all(|(a, b)| a.to_bits() == b.to_bits()));
         assert!(actual[STRIDE..].iter().all(|&a| a == -1.));
+    }
+}
+
+#[test]
+#[ignore = "four-worker AVX-512 DOT16 streaming benchmark"]
+fn profile_short_stream() {
+    extern crate std;
+    use core::hint::black_box;
+    use std::{println, sync::Barrier, thread, time::Instant, vec, vec::Vec};
+
+    fn compare<const C: usize>(rows: usize, blocks: usize) {
+        let n = rows / 16 * blocks;
+        let copies = (48 * 1024 * 1024 / (544 * n)).max(2);
+        let sync = Barrier::new(4);
+        thread::scope(|scope| {
+            for worker in 0..4 {
+                let sync = &sync;
+                scope.spawn(move || {
+                    let block = |i: usize| Block {
+                        scale: (0x2200 + (i % 127) as u16).to_le_bytes(),
+                        values: core::array::from_fn(|j| (i * 71 + j * 19 + i * j + worker) as i8),
+                    };
+                    let x: Vec<_> = (0..C * blocks).map(block).collect();
+                    let mut ready = vec![DotInput::default(); x.len()];
+                    let mut tiles = Vec::new();
+                    tiles.resize_with(n*copies,|| Tile{quants:[[0;64];8],scales:[0;16]});
+                    let mut linear = vec![DotInput::default(); x.len()];
+                    let weights: Vec<_> = (0..rows*blocks).map(block).collect();
+                    unsafe {
+                        for c in 0..C {
+                            prepare_dot::<C>(x.as_ptr().add(c*blocks),ready.as_mut_ptr().add(c),blocks);
+                        }
+                        for slab in tiles.chunks_exact_mut(n) {
+                            pack(weights.as_ptr(),slab.as_mut_ptr().cast(),rows,blocks);
+                        }
+                        prepare_dot::<1>(x.as_ptr(),linear.as_mut_ptr(),x.len());
+                    }
+                    let stride = rows+13;
+                    let mut out: [_;4] = core::array::from_fn(|_| vec![123.;stride*C]);
+                    let mut times = [[0.;16];4];
+                    let mut exact=true;
+                    // Balance position and preceding mode. Modes 0 and 3 are identical controls.
+                    for trial in 0..20 {
+                        for m in [[0,1,3,2],[1,2,0,3],[2,3,1,0],[3,0,2,1]][trial%4] {
+                            sync.wait();
+                            let start=Instant::now();
+                            for slab in tiles.chunks_exact(n) {
+                                unsafe {
+                                    let y=out[m].as_mut_ptr();
+                                    if m==0 || m==3 {
+                                        ready_output(slab.as_ptr().cast(),linear.as_ptr(),y,rows,stride,blocks,C);
+                                    } else {
+                                        for (i,panel) in slab.chunks_exact(blocks).enumerate() {
+                                            if m==1 {
+                                                tile::<C,DotInput,true>(panel.as_ptr(),ready.as_ptr(),core::ptr::null(),y.add(i*16),stride,blocks);
+                                            } else {
+                                                fused::<C>(panel.as_ptr(),ready.as_ptr(),y.add(i*16),stride,blocks);
+                                            }
+                                        }
+                                    }
+                                }
+                                black_box(&out[m]);
+                            }
+                            sync.wait();
+                            if trial>=4 { times[m][trial-4]=start.elapsed().as_secs_f64()*1e3; }
+                        }
+                        exact &= out[0].chunks_exact(stride).all(|col|col[..rows].iter().all(|a|a.is_finite()) && col[rows..].iter().all(|a|*a==123.)) && out[1..].iter().all(|v|out[0].iter().zip(v).all(|(a,b)|a.to_bits()==b.to_bits()));
+                    }
+                    assert!(exact);
+                    if worker==0 {
+                        let [a,b,c,d]=times.map(|mut t| {t.sort_unstable_by(f64::total_cmp);(t[7]+t[8])/2.});
+                        println!("short_stream rows={rows} cols={C} base_ms={a:.3} packed={:.3} asm={:.3} control={:.3}",a/b,a/c,a/d);
+                    }
+                });
+            }
+        });
+    }
+    for rows in [96, 288, 8192] {
+        compare::<2>(rows, 96);
+        compare::<3>(rows, 96);
+        compare::<4>(rows, 96);
+        compare::<5>(rows, 96);
+        compare::<6>(rows, 96);
+        compare::<7>(rows, 96);
     }
 }
