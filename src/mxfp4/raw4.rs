@@ -61,8 +61,8 @@ unsafe fn group<const MODE: u8>(x: &[Block], scales: &[f32], k: usize) -> Group 
         // All four rows use the same Q8 input. Prepare either the signed
         // accumulator seed or the total correction for each 32-value block.
         let corr = match MODE {
-            6 => _mm512_sub_epi32(zero, corr),
-            7 => {
+            6 | 8 => _mm512_sub_epi32(zero, corr),
+            7 | 9 => {
                 let p = _mm512_add_epi32(corr, _mm512_shuffle_epi32::<0xb1>(corr));
                 _mm512_add_epi32(p, _mm512_shuffle_epi32::<0x4e>(p))
             }
@@ -86,7 +86,7 @@ unsafe fn group<const MODE: u8>(x: &[Block], scales: &[f32], k: usize) -> Group 
 fn prepare<const K: usize, const G: usize, const MODE: u8>(x: &[Block; K]) -> [Group; G] {
     use super::Activation;
     const {
-        assert!(G * 4 == K && MODE >= 5 && MODE <= 7);
+        assert!(G * 4 == K && MODE >= 5 && MODE <= 9);
     }
     let scales: [f32; K] = core::array::from_fn(|k| x[k].factor());
     core::array::from_fn(|g| unsafe { group::<MODE>(x, &scales, g * 4) })
@@ -105,7 +105,7 @@ fn prepared_panel<
     out: &mut [f32],
 ) {
     const {
-        assert!(G * 4 == K && MODE >= 5 && MODE <= 7);
+        assert!(G * 4 == K && MODE >= 5 && MODE <= 9);
     }
     let bytes = 4 * K * 17;
     for (r, (tile, y)) in weights
@@ -137,7 +137,7 @@ unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>
 ) {
     use super::Activation;
     const {
-        assert!(G * 4 == K && MODE >= 5 && MODE <= 7);
+        assert!(G * 4 == K && MODE >= 5 && MODE <= 9);
     }
     unsafe {
         // Construct in place. Returning a whole column from array::from_fn
@@ -243,6 +243,23 @@ pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k
 }
 
 #[cfg(test)]
+unsafe fn lanes_job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
+    unsafe {
+        if super::raw4_cpu(false) {
+            if (k == 24 && n <= 1024) || (k == 128 && n <= 32) {
+                job_mode::<9, 2, true>(w, x, y, n, k)
+            } else {
+                job_mode::<9, 2, false>(w, x, y, n, k)
+            }
+        } else if k == 128 {
+            job_mode::<8, 4, true>(w, x, y, n, k)
+        } else {
+            job_mode::<8, 2, true>(w, x, y, n, k)
+        }
+    }
+}
+
+#[cfg(test)]
 #[inline(always)]
 unsafe fn job_prefetch<const PF: u8>(
     w: *const u8,
@@ -335,6 +352,7 @@ unsafe fn project_many<
             ((i / 16) * 17 + 64 * (row % 2)) as u8
         }));
         let mut sums = [_mm_setzero_ps(); N];
+        let mut lanes = [_mm512_setzero_ps(); N];
         for k in (0..K).step_by(4) {
             // PF=0 is the original policy. Other policies skip hints (1)
             // or request one (2) or two (3) whole panels ahead, within this job.
@@ -408,7 +426,7 @@ unsafe fn project_many<
                         let init = _mm512_sub_epi32(zero, corr);
                         return _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(init, l, lo), h, hi);
                     }
-                    let seed = if MODE == 6 { corr } else { zero };
+                    let seed = if matches!(MODE, 6 | 8) { corr } else { zero };
                     let dot = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(seed, l, lo), h, hi);
                     if MODE >= 6 {
                         return dot;
@@ -423,18 +441,34 @@ unsafe fn project_many<
                 let q = pair(w, z);
                 let dots =
                     _mm512_add_epi32(_mm512_unpacklo_epi64(p, q), _mm512_unpackhi_epi64(p, q));
-                let dots = if MODE == 7 {
+                let dots = if matches!(MODE, 7 | 9) {
                     _mm512_sub_epi32(dots, corr)
                 } else {
                     dots
                 };
                 let terms = _mm512_mul_ps(_mm512_mul_ps(scale, factors), _mm512_cvtepi32_ps(dots));
+                // Modes 8/9 keep four partial sums per row until the end.
+                // This changes rounding, so only benchmark it explicitly.
+                if MODE >= 8 {
+                    lanes[col] = _mm512_add_ps(lanes[col], terms);
+                    continue;
+                }
                 sum = _mm_add_ps(sum, _mm512_castps512_ps128(terms));
                 sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<1>(terms));
                 sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<2>(terms));
                 sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<3>(terms));
 
                 sums[col] = sum;
+            }
+        }
+        if MODE >= 8 {
+            for (s, v) in sums.iter_mut().zip(lanes) {
+                let a = _mm_add_ps(_mm512_castps512_ps128(v), _mm512_extractf32x4_ps::<1>(v));
+                let b = _mm_add_ps(
+                    _mm512_extractf32x4_ps::<2>(v),
+                    _mm512_extractf32x4_ps::<3>(v),
+                );
+                *s = _mm_add_ps(a, b);
             }
         }
         sums.map(|s| core::mem::transmute::<__m128, [f32; 4]>(s))
@@ -836,7 +870,28 @@ fn profile_queue() {
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        const MODES: usize = 19;
+        if mixed {
+            let mut max_err = 0f32;
+            let mut peak = 0f32;
+            for n in [16, 32, 768] {
+                let mut a = vec![0.; n];
+                let mut b = vec![0.; n];
+                for input in &x {
+                    unsafe {
+                        assert!(job(w.as_ptr(), input.as_ptr(), a.as_mut_ptr(), n, K));
+                        assert!(lanes_job(w.as_ptr(), input.as_ptr(), b.as_mut_ptr(), n, K));
+                    }
+                    for (&u, &v) in a.iter().zip(&b) {
+                        assert!(u.is_finite() && v.is_finite());
+                        max_err = max_err.max((u - v).abs());
+                        peak = peak.max(u.abs());
+                    }
+                }
+            }
+            println!("raw_lanes K={K} peak={peak} max_err={max_err}");
+            assert!(peak > 0. && max_err < peak * 1e-5);
+        }
+        const MODES: usize = 20;
         let mut times = [[0.; 15]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
@@ -864,7 +919,7 @@ fn profile_queue() {
                                         job = next.fetch_add(1, Relaxed);
                                         continue;
                                     }
-                                    if mode == 18 && counts[a] > 1 {
+                                    if mode >= 18 && counts[a] > 1 {
                                         let t = part * tiles / parts as usize;
                                         let n = ((part + 1) * tiles / parts as usize - t) * 16;
                                         let pos = (offset + t) * K * 272;
@@ -893,6 +948,7 @@ fn profile_queue() {
                                                 9 => job_mode::<6, 0, false>,
                                                 10 => job_mode::<7, 0, false>,
                                                 11 | 18 => self::job,
+                                                19 => lanes_job,
                                                 12 => job_prefetch::<1>,
                                                 13 => job_prefetch::<2>,
                                                 14 => job_prefetch::<3>,
@@ -960,12 +1016,13 @@ fn profile_queue() {
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms] =
+        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, lanes_ms] =
             times.map(|mut t| {
                 t.sort_by(f64::total_cmp);
                 t[7]
             });
         let mb = (experts * tiles * K * 272) as f64 / 1e6;
+        println!("raw_lanes K={K} experts={experts} partitions={partitions} original={shared_ms:.4} lanes={lanes_ms:.4} ratio={:.3}",shared_ms/lanes_ms);
         println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3} shared={shared_ms:.3} gain={:.3}", mb/scan_ms,mb/selected,selected/shared_ms);
         println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} selected_ms={selected:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
     }
