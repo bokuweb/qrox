@@ -448,7 +448,7 @@ fn profile_queue() {
             }
         }
     }
-    fn bench<const K: usize, const G: usize>(mixed: bool) {
+    fn bench<const K: usize, const G: usize>(mixed: bool, partitions: u32) {
         let threads = thread::available_parallelism().unwrap().get().min(4);
         let mut counts = [0i64; 256];
         if mixed {
@@ -460,7 +460,9 @@ fn profile_queue() {
         }
         let mut tasks = [0u32; 256];
         let tiles = 98304 / K / 16;
-        let total = super::expert_tasks(&counts, tiles as u32, threads as u32, &mut tasks);
+        // Use the same row spans as a larger server even when only four
+        // cores are available. This does not simulate its memory bandwidth.
+        let total = super::expert_tasks(&counts, tiles as u32, partitions, &mut tasks);
         let experts = if mixed { 69 } else { 10 };
         // Cycle through distinct projections to exceed the warm single-expert case.
         let copies = if mixed { 2 } else { 12 };
@@ -598,10 +600,15 @@ fn profile_queue() {
                 t.sort_by(f64::total_cmp);
                 t[7]
             });
-        println!("direct_queue K={K} experts={experts} workers={threads} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
+        println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
     }
-    for mixed in [false, true] {
-        bench::<24, 6>(mixed);
-        bench::<128, 32>(mixed);
+    for partitions in [
+        thread::available_parallelism().unwrap().get().min(4) as u32,
+        32,
+    ] {
+        for mixed in [false, true] {
+            bench::<24, 6>(mixed, partitions);
+            bench::<128, 32>(mixed, partitions);
+        }
     }
 }
