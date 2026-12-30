@@ -124,7 +124,7 @@ fn replay_groups(input: &str, ids: &[i32; 1110]) -> Result<(), Box<dyn std::erro
     if slots.is_empty() {
         return Err("no slots".into());
     }
-    for policy in ["independent", "minimum", "group"] {
+    for policy in ["independent", "minimum", "group", "gain"] {
         let mut finished = vec![0; slots.len()];
         let mut pos: Vec<_> = slots.iter().map(|s| s.1).collect();
         let (mut steps, mut graphs, mut positions, mut accepted, mut rejected) = (0, 0, 0, 0, 0);
@@ -145,12 +145,16 @@ fn replay_groups(input: &str, ids: &[i32; 1110]) -> Result<(), Box<dyn std::erro
             }
             let lengths: Vec<_> = drafts.iter().map(|d| d.1).collect();
             let minimum = *lengths.iter().min().unwrap();
-            let group = qrox::nano_copy::group_depth(&lengths);
+            let group = if policy == "gain" {
+                qrox::nano_copy::gain_depth(&lengths)
+            } else {
+                qrox::nano_copy::group_depth(&lengths)
+            };
             let mut widths = 0u32;
             for (i, n, buf) in drafts {
                 let keep = match policy {
                     "independent" => n,
-                    "group" if n >= group => group,
+                    "group" | "gain" if n >= group => group,
                     _ => minimum,
                 };
                 widths |= 1 << keep;
@@ -503,6 +507,9 @@ fn quotation_stops_before_next_instruction_without_checkpoint_replay() {
     tokens.extend_from_within(9..47);
     tokens.extend(4000..4006);
     let s = simulate(&tokens, prompt, Mode::Sequence(&[-1; 1110]), 31, true);
-    assert_eq!((s.calls, s.proposed, s.accepted, s.retries), (10, 33, 33, 0));
+    assert_eq!(
+        (s.calls, s.proposed, s.accepted, s.retries),
+        (10, 33, 33, 0)
+    );
     assert_eq!((s.width[4], s.width[29]), (1, 1));
 }

@@ -158,7 +158,7 @@ pub(super) fn run(
         _ => return Err("QROX_PROBE_PAIR_DEPTH requires PAIR and SEQUENCE".into()),
     };
     let online = sequence && std::env::var("QROX_ADAPT_COPY").as_deref() == Ok("online");
-    if sequence && (parallel || packed.is_some() || std::env::var_os("QROX_NANO_MTP").is_some()) {
+    if sequence && (packed.is_some() || std::env::var_os("QROX_NANO_MTP").is_some()) {
         return Err("run the sequence comparison separately from PACK16 and MTP".into());
     }
     if (parallel || packed.is_some())
@@ -241,10 +241,17 @@ pub(super) fn run(
                 }
                 let alignment = match std::env::var("QROX_NANO_ALIGN").as_deref() {
                     Ok("tools") => "tools",
+                    Ok("group") => "group",
+                    Ok("gain") => "gain",
                     Ok("1") | Err(std::env::VarError::NotPresent) => "1",
-                    _ => return Err("sequence probe expects QROX_NANO_ALIGN=1 or tools".into()),
+                    _ => {
+                        return Err(
+                            "sequence probe expects QROX_NANO_ALIGN=1, tools, group or gain".into(),
+                        )
+                    }
                 };
-                cmd.env("QROX_NANO_COPY", depth.to_string())
+                cmd.stderr(Stdio::piped())
+                    .env("QROX_NANO_COPY", depth.to_string())
                     .env("QROX_NANO_REPLAY", "1")
                     .env("QROX_NANO_ALIGN", alignment)
                     .env("QROX_NANO_CONSENSUS", "sequence");
@@ -272,11 +279,12 @@ pub(super) fn run(
         let markers = server.0.stderr.take().map(|stderr| {
             std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
-                let mut active = [false; 10];
+                let mut active = [false; 11];
                 for line in BufReader::new(stderr).split(b'\n') {
                     let line = line?;
                     let line = String::from_utf8_lossy(&line);
                     eprintln!("{line}");
+                    active[10] |= line.contains("Rust Nano sequence drafts active");
                     active[9] |= line.contains("Rust Nano dot16 prepared active");
                     active[8] |= line.contains("Rust Nano dot16 active");
                     active[7] |= line.contains("Rust Nano lanes16 active");
@@ -306,12 +314,15 @@ pub(super) fn run(
         );
         let usage = server.finish()?;
         if let Some(reader) = markers {
-            let [ranges, single, multi, adaptive, head_active, body_active, return_active, lanes_active, dot_active, ready_active] =
+            let [ranges, single, multi, adaptive, head_active, body_active, return_active, lanes_active, dot_active, ready_active, sequence_active] =
                 reader.join().map_err(|_| "kernel log reader failed")??;
             println!(
                 "{}",
-                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active,"body16":body_active,"return16":return_active,"lanes16":lanes_active,"dot16":dot_active,"dot_ready":ready_active})
+                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active,"body16":body_active,"return16":return_active,"lanes16":lanes_active,"dot16":dot_active,"dot_ready":ready_active,"sequence":sequence_active})
             );
+            if sequence && variant == "qrox" && !sequence_active {
+                return Err("missing sequence draft marker".into());
+            }
             if check_ready != ready_active {
                 return Err("unexpected Nano dot16 prepared compute marker state".into());
             }

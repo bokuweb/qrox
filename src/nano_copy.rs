@@ -1203,6 +1203,63 @@ pub fn group_depth(lengths: &[usize]) -> usize {
     }
 }
 
+/// Retain a dense group when available. Otherwise open one extra graph
+/// only if it can verify at least 14 additional candidates across slots.
+/// The threshold comes from mixed request replay, not a time estimate.
+pub fn gain_depth(lengths: &[usize]) -> usize {
+    let group = group_depth(lengths);
+    let minimum = lengths.iter().copied().min().unwrap_or(0);
+    if group != minimum || minimum >= 4 || lengths.len() < 2 {
+        return group;
+    }
+    let mut counts = [0usize; 32];
+    for &n in lengths {
+        let Some(count) = counts.get_mut(n) else {
+            return group;
+        };
+        *count += 1;
+    }
+    let (mut best, mut score, mut slots) = (minimum, 14, 0usize);
+    for (depth, &count) in counts.iter().enumerate().skip(4).rev() {
+        if count == 0 {
+            continue;
+        }
+        slots += count;
+        let gain = (depth - minimum).saturating_mul(slots);
+        // On ties prefer the wider group with shorter drafts.
+        if gain >= score {
+            score = gain;
+            best = depth;
+        }
+    }
+    best
+}
+
+/// # Safety
+/// For positive count, lengths must point to count initialized slot lengths.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_gain_depth(lengths: *const usize, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    gain_depth(core::slice::from_raw_parts(lengths, count))
+}
+
+#[test]
+fn gain_preserves_dense_groups_and_bounds_extra_verification() {
+    assert_eq!(gain_depth(&[]), 0);
+    assert_eq!(gain_depth(&[1, 14]), 1);
+    assert_eq!(gain_depth(&[1, 15]), 15);
+    assert_eq!(gain_depth(&[0, 7, 7]), 7);
+    assert_eq!(gain_depth(&[0, 7, 14]), 7);
+    assert_eq!(gain_depth(&[0, 14, 7]), 7);
+    assert_eq!(gain_depth(&[0, 4, 4, 30]), 4);
+    assert_eq!(gain_depth(&[0, 0, 5, 30]), 30);
+    assert_eq!(gain_depth(&[1, 32]), 1);
+    assert_eq!(gain_depth(&[4, 31]), 4);
+    assert_eq!(unsafe { qrox_nano_gain_depth(core::ptr::null(), 0) }, 0);
+}
+
 /// # Safety
 /// For positive count, lengths must point to count initialized slot lengths.
 #[no_mangle]
