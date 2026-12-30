@@ -1,5 +1,11 @@
 name: Nano MXFP4 and Q8 graphs
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      amd_only:
+        description: Only profile AMD AVX-512 runners
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -13,5 +19,10 @@ jobs:
       - name: Compare stock and Rust projection paths in the same ggml graph
         run: |
           lscpu | grep 'Model name'
+          if [[ "${{ inputs.amd_only }}" == "true" ]] &&
+            { ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo; }; then
+            echo "::notice::Skipped AMD AVX-512 measurements on this runner"
+            exit 0
+          fi
           export RUSTFLAGS="-C target-cpu=native"
           JOBS=4 bash build.sh --nano-graph
