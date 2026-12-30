@@ -91,7 +91,7 @@ unsafe fn tile<const C: usize, T: Input>(
     }
 }
 
-pub(in crate::q8) unsafe fn project<T: Input, const MAX: usize>(
+pub(in crate::q8) unsafe fn project<T: Input>(
     w: *const u8,
     x: *const T,
     bias: *const i32,
@@ -119,33 +119,15 @@ pub(in crate::q8) unsafe fn project<T: Input, const MAX: usize>(
                 }
             };
         }
-        // Add one or two columns to a full tile only when this
-        // eliminates a weight pass without creating a shorter tail.
-        if MAX == 10 && (9..=30).contains(&cols) {
-            let tiles = cols.div_ceil(10);
-            let extra = cols.saturating_sub(8 * tiles);
-            for _ in 0..extra / 2 {
-                tile::<10, T>(
-                    t,
-                    x.add(c * blocks),
-                    bias.wrapping_add(c * blocks),
-                    y.add(16 * p + c * stride),
-                    stride,
-                    blocks,
-                );
-                c += 10;
-            }
-            if extra % 2 != 0 {
-                tile::<9, T>(
-                    t,
-                    x.add(c * blocks),
-                    bias.wrapping_add(c * blocks),
-                    y.add(16 * p + c * stride),
-                    stride,
-                    blocks,
-                );
-                c += 9;
-            }
+        // A ninth verification column can avoid a second pass. Keep
+        // streaming output panels on the original path (EPYC 9V74).
+        if bias.is_null()
+            && rows <= 96
+            && matches!(blocks, 24 | 96 | 384)
+            && matches!(cols, 9 | 17 | 25)
+        {
+            tile::<9, T>(t, x, bias, y.add(16 * p), stride, blocks);
+            c = 9;
         }
         run!(8);
         // A partially occupied batch still reads each weight only once.
@@ -244,6 +226,47 @@ fn matches_integer_reference_with_tails() {
     }
 }
 
+#[cfg(test)]
+pub(in crate::q8) unsafe fn baseline<T: Input>(
+    w: *const u8,
+    x: *const T,
+    bias: *const i32,
+    y: *mut f32,
+    rows: usize,
+    stride: usize,
+    blocks: usize,
+    cols: usize,
+) {
+    for p in 0..rows / 16 {
+        let t = w.cast::<Tile>().add(p * blocks);
+        let mut c = 0;
+        macro_rules! run {
+            ($n:literal) => {
+                while cols - c >= $n {
+                    tile::<$n, T>(
+                        t,
+                        x.add(c * blocks),
+                        bias.wrapping_add(c * blocks),
+                        y.add(16 * p + c * stride),
+                        stride,
+                        blocks,
+                    );
+                    c += $n;
+                }
+            };
+        }
+        run!(8);
+        // A partially occupied batch still reads each weight only once.
+        run!(7);
+        run!(6);
+        run!(5);
+        run!(4);
+        run!(3);
+        run!(2);
+        run!(1);
+    }
+}
+
 #[test]
 #[ignore = "synthetic Q8 verification panel timing"]
 fn profile_dot_width() {
@@ -284,9 +307,9 @@ fn profile_dot_width() {
                     let start = Instant::now();
                     for _ in 0..reps {
                         macro_rules! apply {
-                            ($n:literal) => {
+                            ($n:ident) => {
                                 unsafe {
-                                    project::<_, $n>(
+                                    $n(
                                         packed.as_ptr().cast(),
                                         x.as_ptr(),
                                         core::ptr::null(),
@@ -300,9 +323,9 @@ fn profile_dot_width() {
                             };
                         }
                         match mode {
-                            0 => apply!(8),
+                            0 => apply!(baseline),
 
-                            _ => apply!(10),
+                            _ => apply!(project),
                         }
                     }
                     let ns = start.elapsed().as_nanos() as f64 / reps as f64;
@@ -321,7 +344,7 @@ fn profile_dot_width() {
                 t[7]
             });
             println!(
-                "dotwidth k={k} rows={rows} cols={cols} ns={a:.0}/{b:.0} speed10={:.3}",
+                "dotwidth k={k} rows={rows} cols={cols} ns={a:.0}/{b:.0} speed9={:.3}",
                 a / b
             );
         }
