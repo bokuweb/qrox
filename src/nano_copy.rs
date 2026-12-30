@@ -583,6 +583,56 @@ fn follows_deletion(source: &[i32], generated: &[i32], stop: usize) -> bool {
     false
 }
 
+// A new passage can repeat the opening of the raw prompt after BOS.
+// Bridge to the normal eight-token suffix match with only three guesses.
+// Never use the final prompt token or a fragment of another completion.
+fn prompt_restart(h: &[i32], last: i32, prompt: usize) -> Option<&[i32]> {
+    let source = h.get(..prompt)?.strip_prefix(&[1])?;
+    if source.get(3) != Some(&last) || source.len() < 8 {
+        return None;
+    }
+    let generated = h.get(prompt..)?;
+    if generated.len() < 11 || !generated.ends_with(source.get(..3)?) {
+        return None;
+    }
+    // Common headings and repeated delimiters are poor restart signals.
+    // A prior occurrence in this output also rules out repeated retries.
+    let key = source.get(..4)?;
+    if source.get(..7)?.iter().any(|&t| t < 1024)
+        || key.get(..3) == key.get(1..)
+        || generated.windows(4).any(|w| w == key)
+    {
+        return None;
+    }
+    source.get(4..7)
+}
+
+#[test]
+fn restart_only_after_an_observed_opening_and_inside_prompt() {
+    let mut h = [
+        1, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047, 100, 101, 102, 103, 104, 105, 106, 107,
+        1040, 1041, 1042,
+    ];
+    let ids = [-1; DECIMALS];
+    let mut out = [-1; 7];
+    assert_eq!(sequence(&h, 1043, 9, &ids, &mut out), 3);
+    assert_eq!(out, [1044, 1045, 1046, -1, -1, -1, -1]);
+    assert_eq!(prompt_restart(&h, 1044, 9), None);
+    assert_eq!(prompt_restart(&h, 1043, 8), None);
+    assert_eq!(prompt_restart(&h, 1043, 21), None);
+    h[0] = 7;
+    assert_eq!(prompt_restart(&h, 1043, 9), None);
+    h[0] = 1;
+    h[6] = 9;
+    assert_eq!(prompt_restart(&h, 1043, 9), None);
+    h[6] = 1045;
+    h[9..13].copy_from_slice(&[1040, 1041, 1042, 1043]);
+    assert_eq!(prompt_restart(&h, 1043, 9), None);
+    h[9] = 100;
+    h[18] = 99;
+    assert_eq!(prompt_restart(&h, 1043, 9), None);
+}
+
 // Require 12 copied tokens before a short edit and three matches after.
 // Abstain on ambiguous source positions and frequent triples.
 fn after_edit(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32]> {
@@ -785,7 +835,9 @@ pub fn sequence_with_recovery(
     // Restore an eight-token match with five guesses after a triple
     // or six after a deletion pair. The target checks every guess.
     let draft = if recover && draft.is_empty() && out.len() >= 3 {
-        after_edit(h, last, prompt, out.len()).unwrap_or_default()
+        prompt_restart(h, last, prompt)
+            .or_else(|| after_edit(h, last, prompt, out.len()))
+            .unwrap_or_default()
     } else {
         draft
     };

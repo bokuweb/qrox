@@ -420,3 +420,33 @@ fn profile_edit() {
         }
     }
 }
+
+#[test]
+fn raw_prompt_restart_profiles_early_divergence() {
+    let ids = [-1; 1110];
+    let mut prompt = vec![1];
+    prompt.extend(2000..2032);
+    for matched in [3, 4, 5, 6, 7, 8, 31] {
+        let mut tokens = prompt.clone();
+        tokens.extend(3000..3026);
+        tokens.extend_from_slice(&prompt[1..=matched]);
+        tokens.extend(4000..4012);
+        let base = simulate(&tokens, prompt.len(), Mode::Baseline(&ids), 15, true);
+        let trial = simulate(&tokens, prompt.len(), Mode::Sequence(&ids), 15, true);
+        let work = |s: &Stats| (s.calls, s.calls + s.proposed + s.replayed, s.retries);
+        println!(
+            "matched={matched} calls/positions/retries {:?} -> {:?}",
+            work(&base),
+            work(&trial)
+        );
+        if matched < 4 {
+            assert_eq!(work(&base), work(&trial));
+        } else if matched < 7 {
+            assert_eq!(trial.retries, base.retries + 1);
+            assert!(work(&trial).1 <= work(&base).1 + 4);
+        } else {
+            assert_eq!(trial.calls + 3, base.calls);
+            assert_eq!(work(&trial).1, work(&base).1);
+        }
+    }
+}
