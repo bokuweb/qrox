@@ -337,6 +337,30 @@ fn matches_integer_reference_with_tails() {
     }
 }
 
+pub(in crate::q8) unsafe fn ready_output(
+    w: *const u8,
+    x: *const DotInput,
+    y: *mut f32,
+    rows: usize,
+    stride: usize,
+    blocks: usize,
+    cols: usize,
+) {
+    if cols == 1 && blocks == 96 && rows >= 1024 && crate::q8::qrox_dot16_default_input8() {
+        for p in 0..rows / 16 {
+            fused::<1>(
+                w.cast::<Tile>().add(p * blocks),
+                x,
+                y.add(p * 16),
+                stride,
+                blocks,
+            );
+        }
+    } else {
+        project(w, x, core::ptr::null(), y, rows, stride, blocks, cols);
+    }
+}
+
 // One weight stream for the last complete panel and its compact tail.
 // Registers 0..14 hold float sums, 16..30 hold exact integer dots.
 // Use memory broadcasts so even 15 columns fit without spilling.
@@ -353,7 +377,7 @@ unsafe fn fused<const C: usize>(
         assert!(core::mem::offset_of!(DotInput, scale) == 32);
         assert!(core::mem::offset_of!(DotInput, bias) == 36);
     };
-    debug_assert!(blocks > 0 && (9..=15).contains(&C));
+    debug_assert!(blocks > 0 && matches!(C, 1 | 8..=15));
     macro_rules! panel {
         ($(($s:literal,$d:literal,$base:literal)),+) => {
             core::arch::asm!(
@@ -370,11 +394,11 @@ unsafe fn fused<const C: usize>(
                     "\nvcvtdq2ps zmm",$d,",zmm",$d,
                     "\nvmulps zmm31,zmm15,dword ptr [",$base,"+32]{{1to16}}",
                     "\nvfmadd231ps zmm",$s,",zmm31,zmm",$d,"\n.endif"),)+
-                "add {w},544","add {x},320","add {tail},{inc}","dec {k}","jnz 2b",
+                "add {w},544","add {x},{step}","add {tail},{inc}","dec {k}","jnz 2b",
                 $(concat!(".if {cols} > ",$s,"\nvmovups zmmword ptr [{y}],zmm",$s,"\nadd {y},{stride}\n.endif"),)+
-                w=inout(reg) w=>_, x=inout(reg) x=>_, tail=inout(reg) x.add(8*blocks)=>_,
+                w=inout(reg) w=>_, x=inout(reg) x=>_, tail=inout(reg) x.add(C.min(8)*blocks)=>_,
                 y=inout(reg)y=>_, stride=in(reg)stride*4, k=inout(reg)blocks=>_,
-                inc=const (C-8)*40, cols=const C,
+                step=const (if C<8 {C} else {8})*40, inc=const C.saturating_sub(8)*40, cols=const C,
                 out("zmm0") _,out("zmm1") _,out("zmm2") _,out("zmm3") _,
                 out("zmm4") _,out("zmm5") _,out("zmm6") _,out("zmm7") _,
                 out("zmm8") _,out("zmm9") _,out("zmm10") _,out("zmm11") _,
@@ -414,7 +438,10 @@ pub(in crate::q8) unsafe fn interleaved(
     blocks: usize,
     cols: usize,
 ) {
-    if blocks == 96 && (9..=15).contains(&cols) && crate::q8::qrox_dot16_default_input8() {
+    if blocks == 96
+        && ((cols == 8 && rows >= 1024) || (9..=15).contains(&cols))
+        && crate::q8::qrox_dot16_default_input8()
+    {
         macro_rules! run {
             ($n:literal) => {{
                 for p in 0..rows / 16 {
@@ -430,6 +457,7 @@ pub(in crate::q8) unsafe fn interleaved(
             }};
         }
         match cols {
+            8 => run!(8),
             9 => run!(9),
             10 => run!(10),
             11 => run!(11),
@@ -721,5 +749,58 @@ fn profile_alignment() {
     for (rows, blocks) in [(96, 96), (96, 384), (8192, 96)] {
         compare::<1>(rows, blocks);
         compare::<8>(rows, blocks);
+    }
+}
+
+#[test]
+fn streaming_output_with_padded_stride() {
+    extern crate std;
+    use std::{vec, vec::Vec};
+    const ROWS: usize = 1024;
+    const STRIDE: usize = ROWS + 3;
+    const K: usize = 96;
+    let block = |i: usize| Block {
+        scale: (0x2400 + (i % 127) as u16).to_le_bytes(),
+        values: core::array::from_fn(|j| (i * 71 + j * 19 + i * j) as i8),
+    };
+    let w: Vec<_> = (0..ROWS * K).map(block).collect();
+    let x: Vec<_> = (0..8 * K).map(|i| block(i * 17 + 3)).collect();
+    let mut tiles = Vec::new();
+    tiles.resize_with(ROWS * K / 16, || Tile {
+        quants: [[0; 64]; 8],
+        scales: [0; 16],
+    });
+    let packed = tiles.as_mut_ptr().cast::<u8>();
+    let mut z = vec![DotInput::default(); 8 * K];
+    let mut expected = vec![-1.; STRIDE * 8];
+    let mut actual = expected.clone();
+    unsafe {
+        pack(w.as_ptr(), packed, ROWS, K);
+        for c in 0..8 {
+            prepare_dot::<8>(x.as_ptr().add(c * K), z.as_mut_ptr().add(c), K);
+        }
+        for p in 0..ROWS / 16 {
+            tile::<8, DotInput, true>(
+                tiles.as_ptr().add(p * K),
+                z.as_ptr(),
+                core::ptr::null(),
+                expected.as_mut_ptr().add(p * 16),
+                STRIDE,
+                K,
+            );
+        }
+        interleaved(packed, z.as_ptr(), actual.as_mut_ptr(), ROWS, STRIDE, K, 8);
+        assert!(expected
+            .iter()
+            .zip(&actual)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        actual.fill(-1.);
+        prepare_dot::<1>(x.as_ptr(), z.as_mut_ptr(), K);
+        ready_output(packed, z.as_ptr(), actual.as_mut_ptr(), ROWS, STRIDE, K, 1);
+        assert!(expected[..STRIDE]
+            .iter()
+            .zip(&actual)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(actual[STRIDE..].iter().all(|&a| a == -1.));
     }
 }
