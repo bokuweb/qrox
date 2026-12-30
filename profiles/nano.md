@@ -3481,7 +3481,7 @@ EPYC 9V74 の過去の合成計測 10 件では、同じ重みを繰り返し読
 
 `QROX_NANO_COPY=31 QROX_NANO_CONSENSUS=sequence QROX_NANO_FIELDS=1`
 で有効。既定では無効。CPU サーバーの `/completion` に直接渡す
-`json_schema` 用で、grammar へ変換済みのリクエストは対象外。
+`json_schema` と、下記のチャット形式に対応。grammar 単独は対象外。
 追加プロパティ禁止、必須文字列 2〜32 件の単純なオブジェクトで使う。
 入力内の各ラベルと値の位置を Rust が探す。英字の大小を区別せず、
 半角・全角のコロンに対応。改行、句点、セミコロンなどで値を区切る。
@@ -3548,3 +3548,16 @@ Return JSON only. Is this city in Asia? Set region to Asia or other. City: Kyoto
 8 位置に 44.97 秒、1 位置に 29.13 秒、13 位置に 58.40 秒。
 生成 1.70 倍、入力込み 1.65 倍。候補を使わない入力時間にも大きな差があり、
 この単発測定では候補再開単独の効果や AMD での倍率は判定できない。
+
+### チャットでの JSON 抽出
+
+同じ設定で `/v1/chat/completions` の `response_format.type=json_schema`
+と `response_format.json_schema.schema` に対応。最後のメッセージが user で
+content が文字列の場合に、その本文だけから抽出する。先行する会話やテンプレートは
+照合対象に含めない。文法制約はチャットセッションに任せ、JSON の先頭に一致する
+トークンが生成されてから候補を検証する。通常のツール呼び出しは対象外。
+
+`QROX_NANO_STEPS=1` で plan の長さ（内部の区切りを含む）と実際の proposals を
+区別できる。上記の合成モデル回帰テストではチャットの city / country の
+9 候補がすべて採用され、無効時と同じ JSON 本文を確認。句読点に logit_bias を
+使った動作試験であり、95B のチャット速度や採用率を示すものではない。

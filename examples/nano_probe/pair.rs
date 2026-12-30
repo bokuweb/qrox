@@ -1089,6 +1089,7 @@ fn nano_fields_checked_by_target() -> Result<()> {
             .env("QROX_NANO_MMAP", "1")
             .env("QROX_NANO_COPY", "31")
             .env("QROX_NANO_CONSENSUS", "sequence")
+            .env("QROX_NANO_STEPS", "1")
             .env("QROX_NANO_FIELDS", if enabled { "1" } else { "0" })
             .env_remove("QROX_NANO_MTP")
             .stdout(Stdio::null());
@@ -1141,6 +1142,26 @@ fn nano_fields_checked_by_target() -> Result<()> {
                 reference.push(r["tokens"].clone());
             }
         }
+        let chat = post_json(
+            port,
+            "v1/chat/completions",
+            json!({
+                "messages":[{"role":"user","content":"City: Kyoto. Country: Japan."}],
+                "temperature":0,"cache_prompt":false,"max_tokens":32,"logit_bias":bias,
+                "response_format":{"type":"json_schema","json_schema":{"name":"location","strict":true,
+                    "schema":{"type":"object","properties":{
+                        "city":{"type":"string","enum":["Kyoto"]},
+                        "country":{"type":"string","enum":["Japan"]}},
+                        "required":["city","country"],"additionalProperties":false}}}
+            }),
+        )?;
+        assert_eq!(chat["choices"][0]["message"]["content"], answer, "{chat}");
+        let count = chat["timings"]["draft_n"].as_u64().unwrap_or(0);
+        assert_eq!(count > 0, enabled, "{chat}");
+        assert_eq!(
+            chat["timings"]["draft_n_accepted"].as_u64().unwrap_or(0),
+            count
+        );
         let mixed = r#"{"city":"Kyoto","continent":"Asia","country":"Japan"}"#;
         let ids = post_json(
             port,

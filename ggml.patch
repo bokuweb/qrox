@@ -3319,10 +3319,10 @@ index 3a653fe..8e27734 100644
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 0be126f..79877c8 100644
+index 0be126f..ce8badb 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -45,6 +45,54 @@
+@@ -45,6 +45,53 @@
  #include <windows.h>
  #endif
  
@@ -3330,22 +3330,21 @@ index 0be126f..79877c8 100644
 +
 +// Build a speculative prefix only for closed, flat string records. Grammar
 +// enforcement and the target sampler remain active for every position.
-+static llama_tokens qrox_fields(const llama_vocab * vocab, const json & schema, const llama_tokens & input) {
++static llama_tokens qrox_fields(const llama_vocab * vocab, const json & schema, const std::string & text) {
 +    if (!schema.is_object() || !schema.contains("properties") || !schema.contains("required") ||
 +        !schema.contains("additionalProperties") || schema.at("additionalProperties") != false ||
-+        input.size() > 16384) return {};
++        text.size() > 65536) return {};
 +    const auto & props = schema.at("properties");
 +    const auto & keys = schema.at("required");
 +    if (!props.is_object() || !keys.is_array() || props.size() != keys.size() ||
 +        props.size() < 2 || props.size() > 32) return {};
-+    const auto text = common_detokenize(vocab, input, false);
 +    llama_tokens plan;
 +    size_t known = 0;
 +    std::string draft = "{";
 +    // The grammar emits properties in schema order, independent of required.
 +    for (const auto & [key, prop] : props.items()) {
 +        if (!prop.contains("type") || prop.at("type") != "string" ||
-+            std::none_of(keys.begin(), keys.end(), [&](const auto & item) { return item == key; })) return {};
++            std::find(keys.begin(), keys.end(), key) == keys.end()) return {};
 +        size_t offset = 0;
 +        const auto n = qrox_nano_field(text.data(), text.size(), key.data(), key.size(), &offset);
 +        if (draft != "{") draft += ",";
@@ -3377,7 +3376,7 @@ index 0be126f..79877c8 100644
  constexpr int HTTP_POLLING_SECONDS = 1;
  
  static common_speculative_output_limits server_output_limits(const common_params & params) {
-@@ -1193,6 +1241,8 @@ private:
+@@ -1193,6 +1240,8 @@ private:
  
      // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
      bool can_share_prompt = false;
@@ -3386,7 +3385,7 @@ index 0be126f..79877c8 100644
  
      // the memory has no partial copy: the donor splits its prompt at the end of the shared tokens, see n_tokens_split
      bool share_prompt_exact = false;
-@@ -1691,7 +1741,21 @@ private:
+@@ -1691,7 +1740,21 @@ private:
                  reason = "the draft model does not use KV rows";
              }
  
@@ -3409,7 +3408,7 @@ index 0be126f..79877c8 100644
              slot_sched.donor_exact = share_prompt_exact;
  
              if (can_share_prompt) {
-@@ -2022,7 +2086,7 @@ private:
+@@ -2022,7 +2085,7 @@ private:
  
      // a busy slot that the task can copy the start of its prompt from, call after the prompt cache update
      server_slot_donor find_donor(const server_slot & slot, const server_task & task) {
@@ -3418,7 +3417,7 @@ index 0be126f..79877c8 100644
              return {};
          }
  
-@@ -2036,6 +2100,10 @@ private:
+@@ -2036,6 +2099,10 @@ private:
          for (size_t i = 0; i < infos.size(); i++) {
              const server_slot & other = slots[i];
              infos[i].can_donate = other.is_processing()
@@ -3429,7 +3428,7 @@ index 0be126f..79877c8 100644
                  && other.task->type == task.type
                  && can_share_task(*other.task)
                  && are_lora_equal(other.lora, task_loras);
-@@ -2068,9 +2136,19 @@ private:
+@@ -2068,9 +2135,19 @@ private:
              const bool is_pending = same_task &&
                  (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
  
@@ -3450,7 +3449,7 @@ index 0be126f..79877c8 100644
              const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
              if (is_pending && n_donor < slot.n_tokens_donor && !past_split) {
                  // the nearest split first, the donor goes on to the next one after the copy
-@@ -3787,6 +3865,21 @@ private:
+@@ -3787,6 +3864,21 @@ private:
      }
  
      // @ngxson : for debugging only
@@ -3472,7 +3471,7 @@ index 0be126f..79877c8 100644
      int64_t t_pre_decode  = 0;
      int64_t t_decode      = 0;
      int64_t t_post_decode = 0;
-@@ -3922,6 +4015,7 @@ private:
+@@ -3922,6 +4014,7 @@ private:
  
          try {
              scoped_timer t(t_pre_decode, n_pre_decode);
@@ -3480,7 +3479,7 @@ index 0be126f..79877c8 100644
              pre_decode();
          } catch (const std::exception & e) {
              SRV_ERR("pre_decode() failed: %s\n", e.what());
-@@ -3972,12 +4066,20 @@ private:
+@@ -3972,12 +4065,20 @@ private:
          int32_t n_batch = llama_n_batch(ctx_tgt);
          for (int32_t off = 0; off < batch.size(); off = off_next) {
              const int32_t n_tokens = std::min(n_batch, batch.size() - off);
@@ -3501,7 +3500,7 @@ index 0be126f..79877c8 100644
  #ifdef DEBUG_TIMINGS
                  llama_synchronize(ctx_tgt);
  #endif
-@@ -4001,6 +4103,19 @@ private:
+@@ -4001,6 +4102,19 @@ private:
              try {
                  scoped_timer t(t_post_decode, n_post_decode);
                  post_decode(n_tokens, off);
@@ -3521,7 +3520,7 @@ index 0be126f..79877c8 100644
              } catch (const std::exception & e) {
                  SRV_ERR("post_decode() failed: %s\n", e.what());
                  abort_all_slots("post_decode() failed: " + std::string(e.what()));
-@@ -4259,6 +4374,9 @@ private:
+@@ -4259,6 +4373,9 @@ private:
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                              /* .temp     = */ slot.task->params.sampling.temp,
                              /* .seed     = */ slot.task->params.sampling.seed,
@@ -3531,7 +3530,7 @@ index 0be126f..79877c8 100644
                          };
  
                          drafting.push_back(&slot);
-@@ -4269,9 +4387,23 @@ private:
+@@ -4269,9 +4386,23 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -3555,7 +3554,7 @@ index 0be126f..79877c8 100644
          }
  
          // make checkpoints if needed
-@@ -4289,7 +4421,14 @@ private:
+@@ -4289,7 +4420,14 @@ private:
                      GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                  }
  
@@ -3571,7 +3570,7 @@ index 0be126f..79877c8 100644
                      GGML_ABORT("failed to remove sequence %d\n", slot.id);
                  }
              }
-@@ -4322,10 +4461,31 @@ private:
+@@ -4322,10 +4460,31 @@ private:
              }
          });
  
@@ -3603,7 +3602,7 @@ index 0be126f..79877c8 100644
  
          // process in chunks of params.n_batch
          int32_t n_batch  = llama_n_batch(ctx_tgt);
-@@ -5851,6 +6011,17 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+@@ -5851,6 +6010,52 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                      meta->logit_bias_eog,
                      data);
  
@@ -3613,10 +3612,45 @@ index 0be126f..79877c8 100644
 +                    throw std::invalid_argument("qrox_candidates requires one string per input");
 +                }
 +                task.params.qrox_candidate = common_tokenize(ctx_server.vocab, hints.at(i).get<std::string>(), false);
-+            } else if (data.contains("json_schema") && !data.contains("grammar") && task.tokens.n_media() == 0 &&
++            } else if (!data.contains("grammar") && task.tokens.n_media() == 0 &&
 +                       std::getenv("QROX_NANO_COPY") && std::getenv("QROX_NANO_FIELDS") &&
 +                       std::string(std::getenv("QROX_NANO_FIELDS")) == "1") {
-+                task.params.qrox_candidate = qrox_fields(ctx_server.vocab, data.at("json_schema"), task.tokens.get_text_tokens());
++                // The chat session owns its grammar. Read only the original
++                // response format for draft hints, without reapplying a schema.
++                const json * schema = nullptr;
++                if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT && data.contains("response_format")) {
++                    const auto & format = data.at("response_format");
++                    if (format.contains("type") && format.at("type") == "json_schema" &&
++                        format.contains("json_schema") && format.at("json_schema").contains("schema")) {
++                        schema = &format.at("json_schema").at("schema");
++                    }
++                } else if (data.contains("json_schema")) {
++                    schema = &data.at("json_schema");
++                }
++                if (schema && schema->is_object() && task.tokens.size() <= 16384) {
++                    auto & hint = task.params.qrox_candidate;
++                    if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT) {
++                        // Template markers may touch the first and last values.
++                        // Restrict extraction to the current plain user turn.
++                        const auto & messages = data.at("messages");
++                        if (!messages.empty()) {
++                            const auto & msg = messages.back();
++                            if (msg.contains("role") && msg.at("role") == "user" &&
++                                msg.contains("content") && msg.at("content").is_string()) {
++                                hint = qrox_fields(ctx_server.vocab, *schema, msg.at("content").get<std::string>());
++                            }
++                        }
++                    } else {
++                        hint = qrox_fields(ctx_server.vocab, *schema, common_detokenize(ctx_server.vocab, task.tokens.get_text_tokens(), false));
++                    }
++                    if (std::getenv("QROX_NANO_STEPS")) SRV_INF("QROX_NANO_FIELDS plan=%zu\n", hint.size());
++                    if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT && !hint.empty()) {
++                        // Skip optional template / reasoning tokens until the
++                        // target emits the opening JSON token itself.
++                        const size_t markers = hint.front() == -1 ? 1 : 2;
++                        hint.insert(hint.begin(), markers, -1);
++                    }
++                }
 +            }
              task.apply_chat_session(chat_session);
  
