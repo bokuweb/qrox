@@ -32,3 +32,18 @@ bin="${CARGO_TARGET_DIR:-target}/release/examples"
 - usd_per_million_generated は時間単価 × 100万 ÷ 3600 ÷ wall_tok_s。連続稼働時の出力単価で、起動や待機は含まない。rss_bytes はサーバーのピーク RSS。
 - correct は別リクエストの簡易抽出 8 問の完全一致数。生の completion で、チャットやツールの精度は別途同じ評価セットで確認する。
 - observed_markers は全フェーズで検出した実行ログ。空なら専用経路の利用は未確認。Qwen の通常配置用 Q5_K/Q6_K は再配置時に迂回され得る。Nano の DOT16 は AVX-512 専用。ARM は NEON dotprod に対応するが SVE2 の専用実装と同等の性能は仮定しない。結果ファイルとログはローカルに保管する。
+
+## ARM MXFP4 の部分計測
+
+```sh
+rustc --edition 2021 -C target-cpu=native -O --test src/lib.rs -o build/arm-pair-test
+build/arm-pair-test --test-threads=1
+build/arm-pair-test profile_arm_pairs --ignored --nocapture
+```
+
+AArch64 dotprod の 4 行演算で偶奇をペア化する。モデルと同じ形状の合成データを
+使い、元のループと交互に 16 回走らせ、初回を除いた中央値を比較する。出力は毎回
+ビット単位で照合する。Apple Silicon 高負荷時の再試行 9 回では倍率の中央値が
+K=24 で 1.32 倍（0.88〜2.74）、K=128 で 1.51 倍（0.43〜8.54）。
+K は 32 要素ブロック数。スケジューリングの影響が大きく、Graviton5 や実モデルの
+速度見積もりには使わない。ARM の同一条件で再確認する。

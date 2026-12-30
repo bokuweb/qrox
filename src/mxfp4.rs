@@ -385,7 +385,7 @@ fn four<const K: usize, const MODE: u8>(tile: &[u8], x: &[Block], scales: &[f32;
     }
     let mut sums = [0f32; 4];
     let mut pending = Pending4::default();
-    for (k, a) in x.iter().take(K).enumerate() {
+    let mut step = |k: usize, a: &Block| {
         let blocks: [&[u8; 17]; 4] = core::array::from_fn(|r| {
             let start = (r * K + k) * 17;
             tile[start..start + 17].try_into().unwrap()
@@ -420,6 +420,19 @@ fn four<const K: usize, const MODE: u8>(tile: &[u8], x: &[Block], scales: &[f32;
             blocks.map(|b| SCALES[b[0] as usize] * scales[k]),
             dots,
         );
+    };
+    // Keep both halves of the ARM reduction in the same loop iteration.
+    // This makes the parity constant and avoids spilling the even block.
+    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+    if MODE == 1 && K % 2 == 0 && x.len() == K && tile.len() == 4 * K * 17 {
+        for k in (0..K).step_by(2) {
+            step(k, &x[k]);
+            step(k + 1, &x[k + 1]);
+        }
+        return sums;
+    }
+    for (k, a) in x.iter().take(K).enumerate() {
+        step(k, a);
     }
     sums
 }
@@ -1730,4 +1743,56 @@ fn profile_raw_batch() {
     shapes::<6>();
     shapes::<7>();
     shapes::<8>();
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_feature = "dotprod"))]
+#[test]
+#[ignore = "synthetic ARM MXFP4 projection"]
+fn profile_arm_pairs() {
+    extern crate std;
+    use std::{hint::black_box, println, time::Instant, vec};
+    fn compare<const K: usize>(rows: usize) {
+        let mut w = vec![0u8; rows * K * 17];
+        for (i, b) in w.chunks_exact_mut(17).enumerate() {
+            b[0] = 115 + (i % 16) as u8;
+            for (j, v) in b[1..].iter_mut().enumerate() {
+                *v = (i * 71 + j * 149) as u8;
+            }
+        }
+        let x = core::array::from_fn::<_, K, _>(|k| Block {
+            scale: (0x2600u16 + k as u16).to_le_bytes(),
+            values: core::array::from_fn(|i| (i * 31 + k * 83) as i8),
+        });
+        let mut y = [vec![0.; rows], vec![0.; rows]];
+        let mut ns = [[0u128; 15]; 2];
+        for r in 0..16 {
+            for m in [r % 2, 1 - r % 2] {
+                let start = Instant::now();
+                for _ in 0..8 {
+                    if m == 0 {
+                        tile::<K, 0>(black_box(&w), black_box(&x), black_box(&mut y[m]));
+                    } else {
+                        tile::<K, 1>(black_box(&w), black_box(&x), black_box(&mut y[m]));
+                    }
+                }
+                if r > 0 {
+                    ns[m][r - 1] = start.elapsed().as_nanos();
+                }
+            }
+            assert!(y[0]
+                .iter()
+                .zip(&y[1])
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+        let [old, new] = ns.map(|mut times| {
+            times.sort_unstable();
+            times[7] as f64 / (8 * rows) as f64
+        });
+        println!(
+            "ARM K={K} ns/row original={old:.1} paired={new:.1} ratio={:.3}",
+            old / new
+        );
+    }
+    compare::<24>(4096);
+    compare::<128>(768);
 }
