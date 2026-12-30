@@ -33,6 +33,15 @@ bin="${CARGO_TARGET_DIR:-target}/release/examples"
 - correct は別リクエストの簡易抽出 8 問の完全一致数。生の completion で、チャットやツールの精度は別途同じ評価セットで確認する。
 - observed_markers は全フェーズで検出した実行ログ。空なら専用経路の利用は未確認。Qwen の通常配置用 Q5_K/Q6_K は再配置時に迂回され得る。Nano の DOT16 は AVX-512 専用。ARM は NEON dotprod に対応するが SVE2 の専用実装と同等の性能は仮定しない。結果ファイルとログはローカルに保管する。
 
+Linux では各 runs 要素の server に、その並列数のリクエスト前後の差を記録する。
+起動・ウォームアップ・正解判定は含めない。mean_cpu_cores はユーザーと
+システムの CPU 秒の和を経過秒で割った平均使用コア数。major_faults と
+minor_faults はサーバープロセスのページフォルト数。
+[storage_read_bytes](https://docs.kernel.org/filesystems/proc.html#read-bytes)
+はストレージ読み出しの目安で、DRAM の転送量は分からない。
+取得できない値は null。8 枠で遅くなった場合は同じ並列数の標準版と比較し、
+読み出しと major_faults が急増した試行を区別する。
+
 ## AMD の Nano 入力量子化の比較
 
 ```sh

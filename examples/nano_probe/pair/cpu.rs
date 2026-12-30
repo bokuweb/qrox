@@ -56,6 +56,72 @@ fn replies(result: &Value, n: usize) -> Result<&[Value]> {
     Ok(rows)
 }
 
+#[derive(Default)]
+struct Counters {
+    minor: Option<u64>,
+    major: Option<u64>,
+    ticks: Option<u64>,
+    read: Option<u64>,
+}
+
+impl Counters {
+    fn parse(stat: &str, io: &str) -> Self {
+        // comm in /proc/PID/stat can include spaces and parentheses. State is field 3.
+        let fields: Vec<_> = stat
+            .rsplit_once(')')
+            .map_or("", |(_, s)| s)
+            .split_whitespace()
+            .collect();
+        let field = |n: usize| fields.get(n - 3)?.parse::<u64>().ok();
+        Self {
+            minor: field(10),
+            major: field(12),
+            ticks: field(14).and_then(|user| user.checked_add(field(15)?)),
+            read: io
+                .lines()
+                .find_map(|s| s.strip_prefix("read_bytes:")?.trim().parse().ok()),
+        }
+    }
+
+    fn sample(pid: u32) -> Self {
+        let read =
+            |file| std::fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default();
+        Self::parse(&read("stat"), &read("io"))
+    }
+
+    fn delta(&self, before: Self, seconds: f64, hz: i64) -> Value {
+        let diff = |end: Option<u64>, start: Option<u64>| end?.checked_sub(start?);
+        let cores = diff(self.ticks, before.ticks)
+            .filter(|_| hz > 0 && seconds > 0.)
+            .map(|ticks| ticks as f64 / hz as f64 / seconds);
+        json!({"mean_cpu_cores":cores, "storage_read_bytes":diff(self.read,before.read),
+               "minor_faults":diff(self.minor,before.minor),"major_faults":diff(self.major,before.major)})
+    }
+}
+
+#[test]
+fn server_counters_exclude_children_and_missing_samples() {
+    let start = Counters::parse(
+        "42 (test ) name) S 4 5 6 7 8 9 10 11 12 13 14 15 16",
+        "rchar: 12\nread_bytes: 4096\n",
+    );
+    let end = Counters::parse(
+        "42 (worker) R 4 5 6 7 8 9 30 99 14 98 114 315 90",
+        "read_bytes: 8192\n",
+    );
+    assert_eq!(
+        end.delta(start, 2., 100),
+        json!({"mean_cpu_cores":2.0,"storage_read_bytes":4096,"minor_faults":20,"major_faults":2})
+    );
+    assert!(end
+        .delta(Counters::default(), 1., 100)
+        .as_object()
+        .unwrap()
+        .values()
+        .all(Value::is_null));
+    assert!(Counters::default().delta(end, 1., 100)["major_faults"].is_null());
+}
+
 fn speed(port: u16, n: usize, k: u64) -> Result<Value> {
     let body = json!({"prompt":&PROMPTS[..n],"n_predict":k,"ignore_eos":true,"seed":123,"temperature":0,"cache_prompt":false,"return_tokens":true});
     let start = Instant::now();
@@ -209,7 +275,13 @@ pub(crate) fn run() -> Result<()> {
             let correct = accuracy(port)?;
             let mut results = Vec::new();
             for n in [1, 2, 4, 8] {
+                let before = Counters::sample(server.0.id());
+                let window = Instant::now();
                 let mut row = speed(port, n, 128)?;
+                let after = Counters::sample(server.0.id());
+                row["server"] = after.delta(before, window.elapsed().as_secs_f64(), unsafe {
+                    libc::sysconf(libc::_SC_CLK_TCK) as i64
+                });
                 row["usd_per_million_generated"] =
                     json!(price * 1e6 / 3600. / row["wall_tok_s"].as_f64().unwrap());
                 results.push(row);
