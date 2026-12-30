@@ -67,7 +67,7 @@ if git -C "$fast" diff --quiet HEAD; then
 fi
 git -C "$fast" diff HEAD | cmp - ggml.patch
 cargo test --locked
-rustc --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu=native -C panic=abort --emit=obj src/lib.rs -o build/plan.o
+rustc --cfg qrox_graph --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu=native -C panic=abort --emit=obj src/lib.rs -o build/plan.o
 args=(-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=OFF -DGGML_CUDA=OFF -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_TESTS=OFF)
 features=""
 if [[ ${QROX_FUSION:-0} == 1 ]]; then features="-DQROX_FUSION"; fi

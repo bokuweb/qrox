@@ -2003,6 +2003,28 @@ pub unsafe extern "C" fn qrox_nano_wide(
     {
         return;
     }
+    #[cfg(qrox_graph)]
+    if columns <= 8 && stride >= 32 && n > stride / 32 {
+        extern "C" {
+            fn getenv(key: *const u8) -> *const u8;
+        }
+        let mode = getenv(b"QROX_GRAPH_SPLIT32\0".as_ptr());
+        if !mode.is_null() && *mode == b'1' {
+            let step = stride / 32;
+            for r in (0..n).step_by(step) {
+                qrox_nano_wide(
+                    w.add(r * blocks),
+                    x,
+                    y.add(r),
+                    step.min(n - r),
+                    columns,
+                    stride,
+                    blocks,
+                );
+            }
+            return;
+        }
+    }
     if columns > 8 {
         // 128 rows of Q8_0 occupy 408 KiB. Finish all activation panels
         // before moving on so a large head does not stream once per panel.

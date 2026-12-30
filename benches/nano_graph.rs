@@ -94,12 +94,13 @@ fn main() {
                     ggml_build_forward_expand(g, out);
                     outputs.push(ggml_get_data(out).cast::<f32>());
                 }
-                let mut times = [[0.; 9]; 2];
+                let mut times = [[0.; 9]; 3];
                 let mut reference = Vec::new();
                 let mut diff = 0f32;
                 for r in 0..11 {
-                    for j in 0..2 {
-                        let m = (r + j) % 2;
+                    for j in 0..3 {
+                        let m = (r + j) % 3;
+                        std::env::set_var("QROX_GRAPH_SPLIT32", if m == 2 { "1" } else { "0" });
                         for key in ["QROX_NANO_HEAD", "QROX_NANO_DENSE"] {
                             std::env::set_var(key, if m == 0 { "0" } else { "1" });
                         }
@@ -131,11 +132,11 @@ fn main() {
                         }
                     }
                 }
-                let [base, rust] = times.map(|mut t| {
+                let [base, rust, split] = times.map(|mut t| {
                     t.sort_unstable_by(f64::total_cmp);
                     t[4]
                 });
-                println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} gain={:.3} abs={diff:.6}",base/rust);
+                println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} split_ms={split:.4} gain={:.3} abs={diff:.6}",base/rust);
             }
             ggml_free(scratch);
             ggml_free(c);
