@@ -413,11 +413,11 @@ fn main() {
 
 // Approximate the overlap of a short mixed-prompt run. Assign each
 // expert to consecutive distinct columns, wrapping after column seven.
-fn mixed_routes() -> [usize; 80] {
+fn mixed_routes(histogram: [usize; 8]) -> [usize; 80] {
     let mut ids = [usize::MAX; 80];
     let mut pos = 0;
     let mut id = 0;
-    for (j, count) in [32, 10, 4, 1, 1, 0, 1, 0].into_iter().enumerate() {
+    for (j, count) in histogram.into_iter().enumerate() {
         for _ in 0..count {
             for _ in 0..=j {
                 ids[(pos % 8) * 10 + pos / 8] = id;
@@ -426,7 +426,7 @@ fn mixed_routes() -> [usize; 80] {
             id += 1;
         }
     }
-    assert_eq!((pos, id), (80, 49));
+    assert_eq!(pos, 80);
     for row in ids.chunks_exact(10) {
         assert!(row.iter().enumerate().all(|(i, v)| !row[..i].contains(v)));
     }
@@ -484,11 +484,25 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
         };
         // Repeat the eight-column route pattern on a disjoint expert bank.
         // Keep the old all-shared 16-column case as a separate best case.
-        let mixed_ids = mixed_routes();
+        let mixed_ids = mixed_routes([32, 10, 4, 1, 1, 0, 1, 0]);
+        // Nearest observed layer to the mean histogram of 420 layers.
+        // Scatter the multiplicities to avoid sorting jobs by reuse.
+        let overlap = mixed_routes([17, 11, 2, 4, 1, 1, 0, 1]).map(|i| i * 17 % 37);
+        assert_eq!(
+            overlap
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            37
+        );
         let widths: Vec<_> = if jobs {
             [8, 9, 12, 15, 16].repeat(2)
         } else {
-            WIDTHS.into_iter().chain([16, 8]).collect()
+            WIDTHS
+                .into_iter()
+                .chain([16, 8])
+                .chain(repack.then_some(8))
+                .collect()
         };
         for (slot, cols) in widths.into_iter().enumerate() {
             let mixed = if jobs {
@@ -496,6 +510,7 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
             } else {
                 slot == WIDTHS.len() + 1
             };
+            let traced = repack && slot == WIDTHS.len() + 2;
             let shared = !jobs && slot == WIDTHS.len();
             let g = ggml_new_graph(c);
             let x = ggml_new_tensor_3d(c, 0, k as _, lanes as _, cols as _);
@@ -508,6 +523,7 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
             let ids = ggml_new_tensor_2d(c, 26, 10, cols as _);
             for i in 0..cols * 10 {
                 let id = match cols {
+                    _ if traced => overlap[i],
                     _ if mixed => (i / 80) * 49 + mixed_ids[i % 80],
                     16 if shared => i % 10,
                     _ => (i / 80) * 69 + if i % 80 == 79 { 0 } else { i % 80 % 69 },
@@ -599,7 +615,12 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                 (t[(samples - 1) / 2] + t[samples / 2]) * 0.5
             });
             if repack {
-                println!("repack_compare k={k} cols={cols} mixed={mixed} shared={shared} queue_ms={queue:.4} repack_ms={panel:.4} gain={:.3} abs={diff:.6}",panel/queue);
+                let label = if traced {
+                    "repack_overlap37"
+                } else {
+                    "repack_compare"
+                };
+                println!("{label} k={k} cols={cols} mixed={mixed} shared={shared} queue_ms={queue:.4} repack_ms={panel:.4} gain={:.3} abs={diff:.6}",panel/queue);
                 continue;
             }
             if ranges {

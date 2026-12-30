@@ -95,6 +95,7 @@ jobs:
               grep -q 'Nano ggml expert active rows=8' build/repack.log
               grep -q 'Rust MXFP4 expert tiles active' build/repack.log
               test "$(grep -c '^repack_compare ' build/repack.log)" -eq 14
+              test "$(grep -c '^repack_overlap37 .*cols=8 ' build/repack.log)" -eq 2
             done
             QROX_EXPERT_QUANT=control build/nano-graph 4
             export QROX_EXPERT_QUANT=1
