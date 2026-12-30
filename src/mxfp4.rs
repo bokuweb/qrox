@@ -1013,6 +1013,27 @@ pub unsafe extern "C" fn qrox_mxfp4_batch(
     }
 }
 
+// Retain fine-grained work at the end of the shared queue. Round up
+// separately for each expert so no non-empty route can disappear.
+#[cfg(test)]
+fn taper(tasks: &mut [u32], total: u32) -> u32 {
+    let mut done = 0;
+    let mut jobs = 0;
+    for parts in tasks {
+        let divisor = if done * 2 < total {
+            4
+        } else if done * 4 < total * 3 {
+            2
+        } else {
+            1
+        };
+        done += *parts;
+        *parts = parts.div_ceil(divisor);
+        jobs += *parts;
+    }
+    jobs
+}
+
 /// Partition one routed projection into contiguous groups of 16 output rows.
 /// A popular expert gets proportionally more tasks. Each task processes all
 /// tokens routed to its rows, so weights never migrate between workers.
@@ -1172,6 +1193,13 @@ fn nano_task_coverage() {
                 let n = expert_tasks(&counts, tiles, workers, &mut tasks);
                 assert_eq!(n, tasks.iter().sum::<u32>());
                 assert!(n <= 8 * workers + active as u32);
+                let mut reduced = tasks;
+                let jobs = taper(&mut reduced, n);
+                assert_eq!(jobs, reduced.iter().sum::<u32>());
+                for (&before, &after) in tasks.iter().zip(&reduced) {
+                    assert_eq!(before == 0, after == 0);
+                    assert!(after <= before);
+                }
                 for (&count, &parts) in counts.iter().zip(&tasks) {
                     assert_eq!(parts == 0, count == 0);
                     let mut cursor = 0;

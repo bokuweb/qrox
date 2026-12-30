@@ -48,6 +48,7 @@ jobs:
               exit 0
             fi
             ./nano-tests mxfp4:: --test-threads=1
+            QROX_PROFILE_TAPER=1 ./nano-tests --exact mxfp4::raw4::profile_queue --ignored --nocapture
             ./nano-tests --exact mxfp4::profile_experts mxfp4::profile_raw_batch mxfp4::raw4::profile_queue mxfp4::raw4::profile_shared_widths mxfp4::raw4::profile_shared_reduction --ignored --nocapture --test-threads=1
             exit 0
           fi

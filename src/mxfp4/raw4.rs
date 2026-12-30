@@ -863,6 +863,7 @@ fn profile_queue() {
         }
     }
     fn bench<const K: usize, const G: usize>(width: usize, partitions: u32) {
+        let scheduling = std::env::var_os("QROX_PROFILE_TAPER").is_some();
         let mixed = width == 0;
         let threads = thread::available_parallelism().unwrap().get().min(4);
         let mut counts = [0i64; 256];
@@ -997,7 +998,9 @@ fn profile_queue() {
         // the starting mode rotates. Visit every backing buffer.
         const MODES: usize = 26;
         assert_ne!((MODES - 1) % copies, 0); // copies is prime (3 or 13)
-        let mut times = [[0.; 15]; MODES];
+        let modes = if scheduling { 5 } else { MODES };
+        let samples = if scheduling { 35 } else { 15 };
+        let mut times = [[0.; 35]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
                 let (sync, next, w, x) = (&sync, &next, &w, &x);
@@ -1006,17 +1009,33 @@ fn profile_queue() {
                     let mut rows = [0.; 4096];
                     let mut multi = [[0f32; 4096]; 3];
                     let ptrs = x.each_ref().map(|v| v.as_ptr());
-                    for r in 0..18 {
-                        for j in 0..MODES {
-                            let mode = (r + j) % MODES;
+                    for r in 0..samples + 3 {
+                        for j in 0..modes {
+                            let variant = (r + j) % modes;
+                            let mode = if scheduling { 18 } else { variant };
                             sync.wait();
+                            let mut local = [0u32; 256];
+                            let (tasks, total) = if scheduling {
+                                let div = match variant {
+                                    1 => 2,
+                                    2 => 4,
+                                    _ => 1,
+                                };
+                                let n = super::expert_tasks(
+                                    black_box(&counts), tiles as u32, (partitions / div).max(1), &mut local,
+                                );
+                                let n = if variant == 3 { super::taper(&mut local, n) } else { n };
+                                (&local, n)
+                            } else {
+                                (&tasks, total)
+                            };
                             let mut job = tid as u32;
                             let mut start = 0;
                             for (a, &parts) in tasks.iter().take(experts).enumerate() {
                                 while job < start + parts {
                                     let part = (job - start) as usize;
                                     // Rotate on each invocation, not just between rounds.
-                                    let offset = ((r * MODES + j) % copies * experts + a) * tiles;
+                                    let offset = ((r * modes + j) % copies * experts + a) * tiles;
                                     if mode == 15 {
                                         let lo = part * tiles / parts as usize;
                                         let hi = (part + 1) * tiles / parts as usize;
@@ -1119,21 +1138,31 @@ fn profile_queue() {
                     }
                 });
             }
-            for r in 0..18 {
-                for j in 0..MODES {
+            for r in 0..samples + 3 {
+                for j in 0..modes {
                     next.store(threads as u32, Relaxed);
                     let start = Instant::now();
                     sync.wait();
                     sync.wait();
                     if r >= 3 {
-                        times[(r + j) % MODES][r - 3] = start.elapsed().as_secs_f64() * 1e3;
+                        times[(r + j) % modes][r - 3] = start.elapsed().as_secs_f64() * 1e3;
                     }
                 }
             }
         });
+        if scheduling {
+            let mut reduced = tasks;
+            let jobs = super::taper(&mut reduced, total);
+            let med = times.map(|mut t| {
+                t.sort_by(f64::total_cmp);
+                t[17]
+            });
+            println!("taper K={K} experts={experts} threads={threads} partitions={partitions} jobs={total}/{jobs} base={:.4} div2={:.4} div4={:.4} taper={:.4} control={:.4}",med[0],med[1],med[2],med[3],med[4]);
+            return;
+        }
         let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, line_ms, shuffle_ms, mixed_ms, t1, t2, previous, control_ms] =
             times.map(|mut t| {
-                t.sort_by(f64::total_cmp);
+                t[..samples].sort_by(f64::total_cmp);
                 t[7]
             });
         let mb = (experts * tiles * K * 272) as f64 / 1e6;
