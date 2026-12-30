@@ -328,6 +328,9 @@ fn apply_rows<const R: usize>(
     true
 }
 
+#[cfg(feature = "runtime")]
+pub mod coarse;
+
 /// Six contiguous inputs, output indexed by weight row then sequence.
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "dotprod"),

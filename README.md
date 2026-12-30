@@ -96,6 +96,8 @@ Rust の生成時は [QSA の KV キャッシュ](profiles/m1-qwen4/rust-qsa-val
 
 [残差混合の重み再配置](profiles/rust-hc16.md) は AVX-512 VNNI ビルドで、単独生成には `QROX_HC16=1`、6 位置の一括処理には `QROX_HC_PANEL6=1` を指定する。片方だけならそれぞれ 344.25 MiB、340 MiB 増える。両方を有効にすると同じ重みを共有し、最終ラウンドで元の行列を解放するため、変換後の行列本体の増分はゼロ。いずれも既定は無効。
 
+[Q6_K 単独生成の読み込み量の試算と4ビットで絞り込む語彙出力](profiles/q6-c8a-budget.md) は `QROX_HEAD_COARSE=1` または `likely` で試せる。`likely` は首位を保証しない。既定は無効で、実モデルの速度は未測定。
+
 [単独生成の語彙層と GDN 入力の重み再配置](profiles/rust-head16.md) は `QROX_HEAD16=1` と `QROX_GDN16=1` で個別に試せる。変換中は両方で約 1.25 GiB 追加。先読みなしの単独生成では最終ラウンドで元の語彙重み約 515 MiB を解放する。6 並列や一括検証にも再配置を使う実験は `QROX_HEAD_PANEL6=1`。6 位置で遅くなる場合があり、いずれも既定は無効。
 
 [Q8_0 の6入力の並べ替え](profiles/m1-qwen4/rust-pack-q8.md) は `QROX_PACK_Q8=1` で全6列積、`head` で語彙出力層に適用する。対象の x86_64 ビルドでは[起動時に VNNI の幅を自動選択](profiles/rust-q8-vnni.md)する。他の環境の既定は無効。

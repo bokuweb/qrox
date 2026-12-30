@@ -1,4 +1,6 @@
 //! Standalone recurrent block, Q8 projection and routed expert profiler. No ggml runtime or FFI required.
+#[cfg(feature = "runtime")]
+mod coarse;
 mod gdn;
 mod gguf;
 mod linear;

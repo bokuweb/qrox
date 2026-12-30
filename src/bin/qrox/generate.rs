@@ -250,6 +250,7 @@ struct Model {
     tab: Index,
     head: Mix,
     out: Matrix,
+    coarse: Option<crate::coarse::Head>,
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512vnni",
@@ -457,6 +458,16 @@ pub fn run(
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
     let stripes = flags("QROX_HEAD16", "0")?;
     let head_panels = flags("QROX_HEAD_PANEL6", "0")?;
+    let coarse_heads = std::env::var("QROX_HEAD_COARSE")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|s| match s {
+            "0" => Ok(None),
+            "1" => Ok(Some(crate::coarse::Bound::Proven)),
+            "likely" => Ok(Some(crate::coarse::Bound::Likely)),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     if !NATIVE_VNNI && head_panels.contains(&true) {
         return Err(invalid());
     }
@@ -866,6 +877,7 @@ pub fn run(
         tab,
         head,
         out,
+        coarse: None,
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -884,6 +896,7 @@ pub fn run(
         target_feature = "fma"
     ))]
     let (mut prefer_zmm, mut preferred_rows, mut preferred_shapes) = (None, [None; 2], None);
+    let mut cached_coarse = None;
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512vnni",
@@ -1446,6 +1459,31 @@ pub fn run(
         if stripe && !execution.tiled_head {
             return Err(invalid());
         }
+        let coarse = coarse_heads[round % coarse_heads.len()];
+        if coarse.is_some() && (stripe || !execution.tiled_head) {
+            return Err(invalid());
+        }
+        println!("head_coarse={coarse:?}");
+        cached_coarse = model.coarse.take().or(cached_coarse);
+        if let Some(bound) = coarse {
+            let start = Instant::now();
+            let mut head = match cached_coarse.take() {
+                Some(head) => head,
+                None => {
+                    let head = pool
+                        .install(|| crate::coarse::Head::pack(&model.out.blocks, bound))
+                        .ok_or_else(invalid)?;
+                    println!(
+                        "head_coarse_pack_ms={:.2} head_coarse_bytes={}",
+                        start.elapsed().as_secs_f64() * 1e3,
+                        head.bytes()
+                    );
+                    head
+                }
+            };
+            head.bound = bound;
+            model.coarse = Some(head);
+        }
         let qsa_panel = qsa_panels[round % qsa_panels.len()];
         println!("qsa_panel6={qsa_panel}");
         let shared_panel = shared_panels[round % shared_panels.len()];
@@ -1611,6 +1649,10 @@ pub fn run(
                 model.decode::<1>(r, table, &ids, count, execution)
             }
         })?;
+        if let Some(head) = &model.coarse {
+            let [columns, rescored, full_scans] = head.take_stats();
+            println!("head_coarse_columns={columns} rescored_rows={rescored} full_scans={full_scans}");
+        }
         if six {
             println!(
                 "serial_six={serial} prompt_tokens={} wall_ms={:.2}",
@@ -5696,6 +5738,9 @@ impl Model {
     }
 
     fn verify_two(&self, x: &[qrox::q8::Block]) -> io::Result<[u64; 2]> {
+        if let Some(head) = &self.coarse {
+            return head.greedy(&self.out.blocks, x);
+        }
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -5714,6 +5759,10 @@ impl Model {
         x: &[qrox::q8::Block],
         stream: bool,
     ) -> io::Result<[u64; N]> {
+        if let (Some(head), 6) = (&self.coarse, N) {
+            let ids = head.greedy::<6>(&self.out.blocks, x)?;
+            return Ok(std::array::from_fn(|i| ids[i]));
+        }
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -5728,6 +5777,9 @@ impl Model {
     }
 
     fn tiled_greedy<const N: usize>(&self, packed: &[qrox::q8::Block]) -> io::Result<[u64; N]> {
+        if let Some(head) = &self.coarse {
+            return head.greedy(&self.out.blocks, packed);
+        }
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
