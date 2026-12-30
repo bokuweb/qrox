@@ -108,6 +108,10 @@ pub(super) fn run(
     let head16 = flag("QROX_PROBE_HEAD16")?;
     let return16 = flag("QROX_PROBE_RETURN16")?;
     let body16 = flag("QROX_PROBE_BODY16")?;
+    let lanes16 = flag("QROX_PROBE_LANES16")?;
+    if lanes16 && !(head16 || body16 || return16) {
+        return Err("LANES16 requires HEAD16, BODY16 or RETURN16".into());
+    }
     let packed = match std::env::var("QROX_PROBE_PACK16").as_deref() {
         Ok("1") => Some("1"),
         Ok("test-scalar") if fixture => Some("test-scalar"),
@@ -169,7 +173,12 @@ pub(super) fn run(
         let check_body = body16 && variant == "qrox";
         cmd.env_remove("QROX_NANO_HEAD16")
             .env_remove("QROX_NANO_BODY16")
-            .env_remove("QROX_NANO_RETURN16");
+            .env_remove("QROX_NANO_RETURN16")
+            .env_remove("QROX_NANO_LANES16");
+        let check_lanes = lanes16 && variant == "qrox";
+        if check_lanes {
+            cmd.env("QROX_NANO_LANES16", "1");
+        }
         if head16 || body16 || return16 {
             if check_return {
                 cmd.env("QROX_NANO_RETURN16", "1").stderr(Stdio::piped());
@@ -224,11 +233,12 @@ pub(super) fn run(
         let markers = server.0.stderr.take().map(|stderr| {
             std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
-                let mut active = [false; 7];
+                let mut active = [false; 8];
                 for line in BufReader::new(stderr).split(b'\n') {
                     let line = line?;
                     let line = String::from_utf8_lossy(&line);
                     eprintln!("{line}");
+                    active[7] |= line.contains("Rust Nano lanes16 active");
                     active[6] |= line.contains("Rust Nano return16 active");
                     active[5] |= line.contains("Rust Nano body16 active");
                     active[4] |= line.contains("Rust Nano head16 active");
@@ -255,12 +265,15 @@ pub(super) fn run(
         );
         let usage = server.finish()?;
         if let Some(reader) = markers {
-            let [ranges, single, multi, adaptive, head_active, body_active, return_active] =
+            let [ranges, single, multi, adaptive, head_active, body_active, return_active, lanes_active] =
                 reader.join().map_err(|_| "kernel log reader failed")??;
             println!(
                 "{}",
-                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active,"body16":body_active,"return16":return_active})
+                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active,"body16":body_active,"return16":return_active,"lanes16":lanes_active})
             );
+            if check_lanes != lanes_active {
+                return Err("unexpected Nano lanes16 compute marker state".into());
+            }
             if check_return && !return_active {
                 return Err("missing Nano return16 compute marker".into());
             }

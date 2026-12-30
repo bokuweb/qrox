@@ -293,6 +293,11 @@ fn head16_unaligned_cache_line() {
                 lanes
             ));
         }
+        assert_eq!((y[0], y[33]), (42., 42.));
+        assert!(y[1..33]
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(expected.map(f32::to_bits)));
         let inputs = [x, core::array::from_fn(|i| block(i * 31 + 57))];
         let mut pair = [42.; 66];
         assert!(unsafe {
@@ -316,10 +321,5 @@ fn head16_unaligned_cache_line() {
         }
         assert_eq!(storage.0, [13; 32]);
         assert_eq!(storage.2, [17; 32]);
-        assert_eq!((y[0], y[33]), (42., 42.));
-        assert!(y[1..33]
-            .iter()
-            .map(|v| v.to_bits())
-            .eq(expected.map(f32::to_bits)));
     }
 }
