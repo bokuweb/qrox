@@ -358,6 +358,87 @@ fn steps(reader: impl BufRead) -> io::Result<Vec<Step>> {
     Ok(rows)
 }
 
+// One logical pass over the Nano MXFP4 GGUF weights. This proxy does
+// not model cache hits, conditional execution, or multiple tile reads.
+#[derive(Default)]
+struct DecodeWeights {
+    steps: usize,
+    graphs: usize,
+    columns: u128,
+    experts: u128,
+    decode_us: u128,
+}
+
+impl DecodeWeights {
+    fn q8_bytes(&self) -> u128 {
+        self.graphs as u128 * 129_564_672 * 34
+    }
+
+    fn expert_bytes(&self) -> u128 {
+        self.experts * (2 * 4096 * 768 / 32 * 17)
+    }
+}
+
+fn decode_weights(rows: &[Step], mut prompt: u64) -> io::Result<DecodeWeights> {
+    let mut result = DecodeWeights::default();
+    for row in rows {
+        let columns = row.widths.iter().sum::<u64>();
+        if prompt > 0 {
+            prompt = prompt.checked_sub(columns).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "prompt ends inside a decode step",
+                )
+            })?;
+            continue;
+        }
+        result.steps += 1;
+        result.graphs += row.widths.len();
+        result.columns += u128::from(columns);
+        result.experts += u128::from(row.experts);
+        result.decode_us += u128::from(row.decode_us);
+    }
+    if result.steps == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no decode steps after prompt",
+        ));
+    }
+    Ok(result)
+}
+
+#[test]
+fn decode_weights_respects_complete_prompt_steps() {
+    let rows = [
+        Step {
+            widths: vec![1, 2],
+            experts: 710,
+            decode_us: 10,
+        },
+        Step {
+            widths: vec![3],
+            experts: 600,
+            decode_us: 20,
+        },
+        Step {
+            widths: vec![2, 4],
+            experts: 1000,
+            decode_us: 30,
+        },
+    ];
+    let d = decode_weights(&rows, 6).unwrap();
+    assert_eq!(
+        (d.steps, d.graphs, d.columns, d.experts, d.decode_us),
+        (1, 2, 6, 1000, 30)
+    );
+    assert_eq!(d.q8_bytes(), 2 * 129_564_672 * 34);
+    assert_eq!(d.expert_bytes(), 3_342_336_000);
+    assert_eq!(decode_weights(&rows, 0).unwrap().graphs, 5);
+    for prompt in [1, 4, 12, 13] {
+        assert!(decode_weights(&rows, prompt).is_err());
+    }
+}
+
 #[test]
 fn step_trace_counts_graphs_and_requires_complete_layers() {
     let short = "QROX_NANO_ROUTES 2 4 8 0 0 0 0 0 0\n".repeat(28);
@@ -673,6 +754,34 @@ fn main() -> io::Result<()> {
                 pct(w.up + w.down + w.other)
             );
         }
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--decode-weights") {
+        let prompt = std::env::args()
+            .nth(2)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected --decode-weights PROMPT_COLUMNS",
+                )
+            })?;
+        let d = decode_weights(&steps(io::stdin().lock())?, prompt)?;
+        let gib = |bytes: u128| bytes as f64 / (1u64 << 30) as f64;
+        println!(
+            "steps graphs columns layer_experts decode_us est_q8_GiB est_mxfp4_GiB est_total_GiB"
+        );
+        println!(
+            "{} {} {} {} {} {:.3} {:.3} {:.3}",
+            d.steps,
+            d.graphs,
+            d.columns,
+            d.experts,
+            d.decode_us,
+            gib(d.q8_bytes()),
+            gib(d.expert_bytes()),
+            gib(d.q8_bytes() + d.expert_bytes())
+        );
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("--steps") {

@@ -243,12 +243,12 @@ pub(super) fn run(
                     Ok("tools") => "tools",
                     Ok("group") => "group",
                     Ok("gain") => "gain",
+                    Ok("refill") => "refill",
                     Ok("1") | Err(std::env::VarError::NotPresent) => "1",
-                    _ => {
-                        return Err(
-                            "sequence probe expects QROX_NANO_ALIGN=1, tools, group or gain".into(),
-                        )
-                    }
+                    _ => return Err(
+                        "sequence probe expects QROX_NANO_ALIGN=1, tools, group, gain or refill"
+                            .into(),
+                    ),
                 };
                 cmd.stderr(Stdio::piped())
                     .env("QROX_NANO_COPY", depth.to_string())
