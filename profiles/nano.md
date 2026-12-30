@@ -6540,3 +6540,35 @@ QROX_REPLAY_ORDER=length QROX_DECIMAL_IDS=decimal.txt QROX_REPLAY_HEAD_LOG=head.
 後者では gate/up が 1024 行、down が 192 行になる。
 短い 3 条件だけでの改善が仮に再現しても、該当するのは単独生成の
 down の 48 タイル中 4 タイルだけ。実モデルの tok/s とタスク精度は未測定。
+
+[EPYC 9V74 で行数を追加した測定](https://github.com/bokuweb/qrox/actions/runs/52846053373/attempts/2)
+では gate/up の 144・160・1024 行が 1.012・1.003・1.001 倍、
+down の 192 行が 1.003 倍。いずれも 3 セット中に低下した回がある。
+
+### 8 列限定でキューの前半をまとめる実験
+
+`QROX_NANO_QUEUE=1 QROX_NANO_QUEUE_DIVISOR=taper` を指定すると、
+8 列の MXFP4 Expert 投影だけで、各 Expert の先頭ジョブが元のキューの
+前半なら分割数を 1/4、次の 1/4 なら 1/2 に切り上げ、最後の 1/4 は保持する。
+単独生成や 8 列以外は通常分割。列数は実際のグラフで決まり、並列枠数とは
+異なる場合がある。`QROX_NANO_QUEUE_TRACE=1` で列数とタスク数を確認する。
+速度測定時はトレースを外す。既存の 2・4 指定と既定値は変更していない。
+
+上記 overlap37 の合成投影で、32 ワーカー向けに分割した仕事を **4 ワーカー**
+で処理した。各投影の中央値の合計を比較。各行は別のランナー実行。
+
+| CPU / 実行 | 通常 ms | taper ms | 短縮率 |
+|---|---:|---:|---:|
+| [9V74](https://github.com/bokuweb/qrox/actions/runs/52845031842) | 3.8509 | 3.7221 | 3.3% |
+| [9V45](https://github.com/bokuweb/qrox/actions/runs/52845329170/attempts/3) | 2.6775 | 2.5665 | 4.1% |
+| [9V45](https://github.com/bokuweb/qrox/actions/runs/52845896537) | 2.7292 | 2.6537 | 2.8% |
+| [9V74](https://github.com/bokuweb/qrox/actions/runs/52846053373/attempts/2) | 4.5647 | 4.4027 | 3.5% |
+
+実際に 32 ワーカーが並走すると、終了時の負荷の偏りが異なる。
+実モデルでの精度・スループットを確認するまで自動選択しない。
+
+Apple Silicon で 32 スレッドを使い、接続と出力を確認した。
+`QROX_NANO_QUEUE_TRACE=1 QROX_NANO_QUEUE_DIVISOR=taper QROX_EXPERT_ONLY=1 QROX_EXPERT_REPACK=1 build/nano-graph 32`
+で repack_overlap37 の両投影が通常の計算上の 279 件から実測 136 件になった。
+参照出力との最大絶対差は gate/up が 0.000001、down が 0.000005。
+この実行では物理コア数を超えるため時間を AMD と比較しない。

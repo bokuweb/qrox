@@ -1088,7 +1088,6 @@ fn single_wave_ideal_makespan() {
 
 // Retain fine-grained work at the end of the shared queue. Round up
 // separately for each expert so no non-empty route can disappear.
-#[cfg(test)]
 fn taper(tasks: &mut [u32], total: u32) -> u32 {
     let mut done = 0;
     let mut jobs = 0;
@@ -1105,6 +1104,50 @@ fn taper(tasks: &mut [u32], total: u32) -> u32 {
         jobs += *parts;
     }
     jobs
+}
+
+/// # Safety
+/// Pass the worker-local array and result from qrox_nano_tasks unchanged.
+/// Each task count is bounded by 256 tiles across at most 512 experts.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_taper(tasks: *mut u32, experts: usize, total: u32) -> u32 {
+    if !(1..=512).contains(&experts) {
+        return 0;
+    }
+    taper(
+        unsafe { core::slice::from_raw_parts_mut(tasks, experts) },
+        total,
+    )
+}
+
+#[test]
+fn tapered_decode_covers_every_tile() {
+    let mut counts = [0i64; 128];
+    for i in 0..80 {
+        counts[(i * 31) % 37 * 3] += 1;
+    }
+    for workers in [1, 4, 32, 256] {
+        for rows in [768, 4096] {
+            let mut jobs = [0u32; 128];
+            let initial = expert_tasks(&counts, rows / 16, workers, &mut jobs);
+            let old = jobs;
+            let total = unsafe { qrox_nano_taper(jobs.as_mut_ptr(), jobs.len(), initial) };
+            assert_eq!(total, jobs.iter().sum::<u32>());
+            assert!(total < initial || workers == 1 || workers == 4);
+            for (i, &n) in jobs.iter().enumerate() {
+                assert_eq!(n == 0, counts[i] == 0);
+                assert!(n <= old[i]);
+                let mut end = 0;
+                for part in 0..n {
+                    assert_eq!(end, part * (rows / 16) / n);
+                    let next = (part + 1) * (rows / 16) / n;
+                    assert!(next > end);
+                    end = next;
+                }
+                assert_eq!(end, if n == 0 { 0 } else { rows / 16 });
+            }
+        }
+    }
 }
 
 /// Partition one routed projection into contiguous groups of 16 output rows.
