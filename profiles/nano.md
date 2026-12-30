@@ -3816,3 +3816,34 @@ qrox の応答は変更前後で一致した。標準版は推論文が異なる
 に `QROX_PROBE_PAIR=1` を追加する。通常応答も検査し、並列時は枠ごとに
 商品番号を変える。qrox でのツール呼び出しは各リクエストで少なくとも
 13トークン（空白なしの候補長）の採用を要求する。採用数は応答全体の集計。
+
+### Nano の語彙出力を 16 行ずつ再配置する試験
+
+`QROX_NANO_HEAD16=1` は AVX-512 VNNI / VL、F16C、FMA が有効な
+x86_64 ビルド用。対象を連続した Q8_0 の `output.weight`
+（3072 × 262144）に限定する。手動起動時は `--no-repack` を外す。
+従来の HEAD と独立に選択でき、他の行列は PACK16 を併用しない限り
+通常の CPU 配置を維持する。非対応 CPU は通常経路を使う。
+
+重みの各バイトの符号ビットを読み込み時に反転し、同じ位置にある
+2 行分を 64 バイトの VNNI 命令で処理する。32 要素ごとの FP16
+スケールと 8 個の部分和の加算順を保持する。1 パネルは 51 KiB、
+全体は 816 MiB。再配置先は元と同じサイズだが、mmap の読み込み中は
+元ページと別に最大 816 MiB の重みバッファが必要になる。
+起動時間とピーク RSS は別途測る。
+
+`bash build.sh --nano-graph` で合成行列を ggml の CPU 再配置バッファに
+読み込み、1 列・8 列の全出力を既存 Rust とビット単位、標準 ggml と
+数値許容差で比較する。実モデルの比較は次のように行う。
+
+```sh
+cargo build --locked --release --bin qrox --example nano_probe
+for order in base-first qrox-first; do
+  QROX_PROBE_ORDER="$order" QROX_PROBE_HEAD16=1 QROX_THREADS=32 \
+    QROX_NANO_BATCH_THREADS=32 QROX_PROBE_MAX_N=8 \
+    target/release/examples/nano_probe "$MODEL" >"head16-$order.jsonl" || exit 1
+done
+```
+
+両方とも mmap を使う。qrox 側に `Rust Nano head16 active` の実行ログが
+なければ比較を失敗扱いとする。

@@ -2524,3 +2524,40 @@ pub unsafe extern "C" fn qrox_head16_mv(
     #[allow(unreachable_code)]
     false
 }
+
+/// # Safety
+/// As for qrox_head16_mv, with two contiguous activation columns and
+/// two disjoint output columns separated by stride floats.
+#[no_mangle]
+#[allow(unused_variables)]
+pub unsafe extern "C" fn qrox_head16_pair(
+    w: *const u8,
+    x: *const Block,
+    y: *mut f32,
+    rows: usize,
+    stride: usize,
+) -> bool {
+    if rows == 0 || rows > 262144 || rows % 16 != 0 || w as usize % 32 != 0 || stride < rows {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    {
+        nano8::head16::project_batch(
+            core::slice::from_raw_parts(w.cast(), rows / 16),
+            [&*x.cast(), &*x.add(96).cast()],
+            [
+                core::slice::from_raw_parts_mut(y, rows),
+                core::slice::from_raw_parts_mut(y.add(stride), rows),
+            ],
+        );
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
+}

@@ -98,6 +98,11 @@ pub(super) fn run(
         Ok("base-first") | Err(std::env::VarError::NotPresent) => ["base", "qrox"],
         _ => return Err("expected QROX_PROBE_ORDER=base-first or qrox-first".into()),
     };
+    let head16 = match std::env::var("QROX_PROBE_HEAD16").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => return Err("expected QROX_PROBE_HEAD16=0 or 1".into()),
+    };
     let packed = match std::env::var("QROX_PROBE_PACK16").as_deref() {
         Ok("1") => Some("1"),
         Ok("test-scalar") if fixture => Some("test-scalar"),
@@ -138,6 +143,14 @@ pub(super) fn run(
                 format!("build/{variant}/bin/llama-server"),
             )
             .stdout(Stdio::from(std::io::stderr()));
+        let check_head = head16 && variant == "qrox";
+        cmd.env_remove("QROX_NANO_HEAD16");
+        if head16 {
+            cmd.env("QROX_NANO_MMAP", "1");
+            if check_head {
+                cmd.env("QROX_NANO_HEAD16", "1").stderr(Stdio::piped());
+            }
+        }
         let check_online = online && variant == "qrox";
         if sequence {
             cmd.env("QROX_NANO_MMAP", "1")
@@ -182,11 +195,12 @@ pub(super) fn run(
         let markers = server.0.stderr.take().map(|stderr| {
             std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
-                let mut active = [false; 4];
+                let mut active = [false; 5];
                 for line in BufReader::new(stderr).split(b'\n') {
                     let line = line?;
                     let line = String::from_utf8_lossy(&line);
                     eprintln!("{line}");
+                    active[4] |= line.contains("Rust Nano head16 active");
                     active[3] |= line.contains("Rust online COPY policy active");
                     // The range path bypasses the generic packed GEMV logger.
                     active[0] |= line.contains("Rust Nano packed16 ranges active");
@@ -203,12 +217,15 @@ pub(super) fn run(
         let outcome = super::probe(port, fixture, min, slots, variant);
         let usage = server.finish()?;
         if let Some(reader) = markers {
-            let [ranges, single, multi, adaptive] =
+            let [ranges, single, multi, adaptive, head_active] =
                 reader.join().map_err(|_| "kernel log reader failed")??;
             println!(
                 "{}",
-                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive})
+                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active})
             );
+            if check_head && !head_active {
+                return Err("missing Nano head16 compute marker".into());
+            }
             if check_online && !adaptive {
                 return Err("missing online COPY activation marker".into());
             }

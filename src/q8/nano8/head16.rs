@@ -26,39 +26,59 @@ pub(in crate::q8) fn pack(w: &[Block], panels: &mut [Panel]) {
 }
 
 pub(in crate::q8) fn project(panels: &[Panel], x: &[Block; K], out: &mut [f32]) {
-    for (p, dst) in panels.iter().zip(out.chunks_exact_mut(ROWS)) {
-        // Each aligned block holds 16 rows of 32 bytes and 16 FP16 scales.
+    project_batch(panels, [x], [out]);
+}
+
+pub(in crate::q8) fn project_batch<const C: usize>(
+    panels: &[Panel],
+    x: [&[Block; K]; C],
+    out: [&mut [f32]; C],
+) {
+    let mut chunks = out.map(|y| y.chunks_exact_mut(ROWS));
+    for p in panels {
         unsafe {
-            let mut acc = [_mm512_setzero_ps(); 8];
-            for (k, b) in x.iter().enumerate() {
-                let v = _mm256_loadu_si256(b.values.as_ptr().cast());
-                let input = _mm512_broadcast_i64x4(v);
-                let bias = _mm512_broadcast_i64x4(b.bias(v));
-                let scales = _mm512_mul_ps(
-                    _mm512_set1_ps(b.factor()),
-                    _mm512_cvtph_ps(_mm256_load_si256(p.scales[k].as_ptr().cast())),
-                );
-                for (i, sum) in acc.iter_mut().enumerate() {
+            let mut sums = [[_mm512_setzero_ps(); 8]; C];
+            for k in 0..K {
+                let factors = _mm512_cvtph_ps(_mm256_load_si256(p.scales[k].as_ptr().cast()));
+                let inputs = x.map(|col| {
+                    let b = &col[k];
+                    let v = _mm256_loadu_si256(b.values.as_ptr().cast());
+                    (
+                        _mm512_broadcast_i64x4(v),
+                        _mm512_broadcast_i64x4(b.bias(v)),
+                        _mm512_mul_ps(_mm512_set1_ps(b.factor()), factors),
+                    )
+                });
+                for i in 0..8 {
                     let weights = _mm512_loadu_si512(p.bytes[k].as_ptr().add(2 * i).cast());
                     let indices = _mm512_mask_set1_epi32(
                         _mm512_set1_epi32(2 * i as i32),
                         0xff00,
                         2 * i as i32 + 1,
                     );
-                    let scale = _mm512_permutexvar_ps(indices, scales);
-                    let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, weights, input));
-                    *sum = _mm512_fmadd_ps(dot, scale, *sum);
+                    for c in 0..C {
+                        let (input, bias, scales) = inputs[c];
+                        let scale = _mm512_permutexvar_ps(indices, scales);
+                        let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, weights, input));
+                        sums[c][i] = _mm512_fmadd_ps(dot, scale, sums[c][i]);
+                    }
                 }
             }
-            for (pair, d) in acc.into_iter().zip(dst.chunks_exact_mut(2)) {
-                let halves = [
-                    _mm512_castps512_ps256(pair),
-                    _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(pair))),
-                ];
-                for (v, y) in halves.into_iter().zip(d) {
-                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
-                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
-                    *y = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+            for (acc, y) in sums.into_iter().zip(chunks.iter_mut()) {
+                let Some(dst) = y.next() else { return };
+                for (pair, d) in acc.into_iter().zip(dst.chunks_exact_mut(2)) {
+                    let halves = [
+                        _mm512_castps512_ps256(pair),
+                        _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(
+                            pair,
+                        ))),
+                    ];
+                    for (v, y) in halves.into_iter().zip(d) {
+                        let a =
+                            _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                        let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                        *y = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                    }
                 }
             }
         }

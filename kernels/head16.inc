@@ -3,6 +3,8 @@ extern "C" bool qrox_head16_available();
 extern "C" bool qrox_head16_pack(const void *, void *, size_t);
 extern "C" bool qrox_head16_mv(const void *, const void *, float *, size_t);
 
+extern "C" bool qrox_head16_pair(const void *, const void *, float *, size_t, size_t);
+
 class qrox_head16 final : public tensor_traits_base {
 public:
     int repack(ggml_tensor *w, const void *data, size_t bytes) override {
@@ -21,6 +23,10 @@ public:
         auto *w = op->src[0], *x = op->src[1];
         GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == 4 && x->ne[0] == 3072 &&
                     op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) && bytes <= p->wsize);
+        if (p->ith == 0) {
+            static const int marker = fprintf(stderr, "qrox: Rust Nano head16 active\n");
+            (void) marker;
+        }
         auto *q = (block_q8_0 *) p->wdata;
         const int n = ggml_nrows(x), rows = w->ne[1];
         auto quant = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
@@ -35,9 +41,14 @@ public:
         // Reuse a 51 KiB panel across columns while it is hot.
         for (int i = first; i < last; ) {
             const int count = n == 1 ? last - i : 1;
-            for (int c = 0; c < n; ++c) {
-                GGML_ASSERT(qrox_head16_mv((const char *) w->data + i * 16 * w->nb[1], q + c * 96,
-                    (float *) op->data + size_t(c) * rows + i * 16, count * 16));
+            auto panel = (const char *) w->data + i * 16 * w->nb[1];
+            auto y = (float *) op->data + i * 16;
+            int c = 0;
+            for (; c + 1 < n; c += 2) {
+                GGML_ASSERT(qrox_head16_pair(panel, q + c * 96, y + size_t(c) * rows, count * 16, rows));
+            }
+            if (c < n) {
+                GGML_ASSERT(qrox_head16_mv(panel, q + c * 96, y + size_t(c) * rows, count * 16));
             }
             i += count;
         }
