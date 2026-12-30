@@ -209,7 +209,7 @@ pub(super) fn cpu() -> Cpu {
 }
 
 impl Cpu {
-    // Exact worker sizes from Nano's 3072-wide projections at 32 threads.
+    // Worker sizes from Nano's 3072-wide projections at 32 and 4 threads.
     fn three_rows(self, columns: usize, rows: usize) -> bool {
         self == Self::Amd1a && columns == 8 && matches!(rows, 24 | 48 | 96 | 144 | 288 | 384)
     }
@@ -224,6 +224,7 @@ impl Cpu {
         }
         self == Self::Amd19
             && match columns {
+                8 if matches!(rows, 192 | 768 | 1024 | 1152 | 2304 | 3072 | 65536) => true,
                 6 | 8 => matches!(rows, 48 | 96 | 128 | 144 | 288 | 384 | 8192),
                 7 => matches!(rows, 96 | 128 | 144 | 288 | 384 | 8192),
                 _ => false,
@@ -277,6 +278,11 @@ fn tuning_boundaries() {
             );
         }
     }
+    for n in [192, 768, 1024, 1152, 2304, 3072, 65536] {
+        assert!(Amd19.four_rows(8, n));
+        assert!(!Amd19.four_rows(8, n + 1));
+        assert!(!Amd19.four_rows(6, n));
+    }
     assert!(!Amd19.use_pairs(6, 97));
     assert!(!Amd19.use_pairs(6, 290));
 }
@@ -297,7 +303,7 @@ pub(super) unsafe fn project<const C: usize>(
     const SHARED_SCALES: usize = 4 | 2;
     if model.three_rows(C, n) {
         paired_impl::<3, C, 96, SHARED_SCALES>(w, inputs, y, stride);
-    } else if C == 8 && n != 8192 && model.four_rows(C, n) {
+    } else if C == 8 && n < 8192 && model.four_rows(C, n) {
         paired_impl::<4, C, 96, SHARED_SCALES>(w, inputs, y, stride);
     } else if model.four_rows(C, n) {
         paired::<4, C, 96>(w, inputs, y, stride);
@@ -328,9 +334,9 @@ unsafe fn extra_for<const K: usize>(
     stride: usize,
 ) {
     let inputs = &*x.cast::<[[Block; K]; 8]>();
-    // Only the 96-row projection is dispatched here by qrox_nano_wide.
-    if w.len() == 96 * K
-        && (model == Cpu::Amd19 || (model == Cpu::Amd1a && matches!(K, 24 | 48 | 384)))
+    if (model == Cpu::Amd19 && w.len() == 768 * K)
+        || w.len() == 96 * K
+            && (model == Cpu::Amd19 || (model == Cpu::Amd1a && matches!(K, 24 | 48 | 384)))
     {
         paired::<4, 8, K>(w, inputs, y, stride);
     } else {
@@ -348,7 +354,7 @@ fn extra_dispatch_boundaries() {
     };
     for k in [24, 48, 128, 384] {
         let x: Vec<_> = (0..8 * k).map(|i| block(i + 373)).collect();
-        for n in [95, 96, 97] {
+        for n in [95, 96, 97, 767, 768, 769] {
             let w: Vec<_> = (0..n * k).map(block).collect();
             let stride = n + 3;
             for columns in [1, 8] {
@@ -370,7 +376,7 @@ fn extra_dispatch_boundaries() {
                         k,
                     );
                 }
-                if columns == 8 && n == 96 {
+                if columns == 8 && matches!(n, 96 | 768) {
                     for model in [Cpu::Amd19, Cpu::Amd1a] {
                         let mut amd = vec![f32::NAN; columns * stride];
                         unsafe {

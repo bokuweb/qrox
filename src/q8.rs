@@ -1978,6 +1978,19 @@ fn nano_pair<const N: usize>(w: &[[Block; 96]; 2], x: &[[Block; 96]; N]) -> [[f3
     }
 }
 
+/// A VM may mask AVX-512 even on a recent EPYC. Match the Rust object,
+/// since C and Rust may have been built with different target flags.
+#[no_mangle]
+pub extern "C" fn qrox_nano_q8_enabled() -> bool {
+    !cfg!(target_arch = "x86_64")
+        || cfg!(all(
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))
+}
+
 /// Nano Q8 projections with variable input width. Use the fixed-width
 /// kernel where available and share each remaining weight row across columns.
 ///
@@ -2090,8 +2103,8 @@ pub unsafe extern "C" fn qrox_nano_wide(
                 target_feature = "f16c",
                 target_feature = "fma"
             ))]
-            if n == 96 {
-                // 3072 output rows / 32 workers. Width and column count
+            if n == 96 || (n == 768 && nano8::cpu() == nano8::Cpu::Amd19) {
+                // 3072 output rows / 32 or 4 workers. Width and column count
                 // were checked above, and the fixed 96-block case returned.
                 match blocks {
                     24 => return nano8::extra::<24>(weights, x, y, stride),

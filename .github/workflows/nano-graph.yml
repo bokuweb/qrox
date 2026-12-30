@@ -1,0 +1,17 @@
+name: Nano Q8 graph
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compare stock and Rust projection paths in the same ggml graph
+        run: |
+          lscpu | grep 'Model name'
+          export RUSTFLAGS="-C target-cpu=native"
+          JOBS=4 bash build.sh --nano-graph
