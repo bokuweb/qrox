@@ -2,6 +2,10 @@ name: Nano MXFP4 and Q8 graphs
 on:
   workflow_dispatch:
     inputs:
+      dot16:
+        description: Compare eight-column integer-block Q8 projections
+        type: boolean
+        default: false
       split_q8:
         description: Compare Q8 activation partitioning on short batches
         type: boolean
@@ -40,3 +44,6 @@ jobs:
             export QROX_NANO_SPLIT_Q8=1
           fi
           JOBS=4 bash build.sh --nano-graph
+          if [[ "${{ inputs.dot16 }}" == "true" ]]; then
+            QROX_NANO_DOT16=1 build/nano-graph 4
+          fi

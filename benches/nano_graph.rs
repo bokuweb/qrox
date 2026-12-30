@@ -74,6 +74,7 @@ fn main() {
             return;
         }
     }
+    let dot16 = std::env::var("QROX_NANO_DOT16").as_deref() == Ok("1");
     let mut body = [[0.0; 3]; 3];
     let mut q8 = [[0.0; 4]; WIDTHS.len()];
     for (k, n, count) in [
@@ -226,7 +227,7 @@ fn main() {
                                 }
                                 // Above eight columns the default path uses ggml's
                                 // own reduction order; compare that with tolerance.
-                                if m >= 2 && cols <= 8 {
+                                if m >= 2 && cols <= 8 && !dot16 {
                                     assert!(
                                         y.iter()
                                             .map(|v| v.to_bits())

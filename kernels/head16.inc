@@ -1,5 +1,8 @@
 // ggml owns the panel storage. Nano projections with 24 to 384 Q8_0 blocks per row.
 extern "C" bool qrox_head16_available();
+extern "C" bool qrox_dot16_pack(const void *, void *, size_t, size_t);
+extern "C" void qrox_dot16_bias(const void *, int32_t *, size_t);
+extern "C" bool qrox_dot16(const void *, const void *, const int32_t *, float *, size_t, size_t, size_t, size_t);
 extern "C" bool qrox_head16_pack_layout(const void *, void *, size_t, size_t, bool);
 extern "C" bool qrox_head16_mv_layout(const void *, const void *, float *, size_t, size_t, bool);
 
@@ -40,19 +43,25 @@ class qrox_head16 final : public tensor_traits_base {
         return v && !std::strcmp(v, "1");
     }();
     // A model must use the same layout for packing and every decode.
+    const bool dot = [] {
+        const char *v = std::getenv("QROX_NANO_DOT16");
+        return v && !std::strcmp(v, "1");
+    }();
     const bool lanes = [] {
         const char *v = std::getenv("QROX_NANO_LANES16");
         return v && !std::strcmp(v, "1");
     }();
 public:
     int repack(ggml_tensor *w, const void *data, size_t bytes) override {
-        if (bytes != ggml_nbytes(w) || !qrox_head16_pack_layout(data, w->data, w->ne[1], w->ne[0] / 32, lanes)) return -1;
+        if (bytes != ggml_nbytes(w)) return -1;
+        if (dot) return qrox_dot16_pack(data, w->data, w->ne[1], w->ne[0] / 32) ? 0 : -1;
+        if (!qrox_head16_pack_layout(data, w->data, w->ne[1], w->ne[0] / 32, lanes)) return -1;
         if (w->ne[1] == 262144) fprintf(stderr, "qrox: Rust Nano head16 packed %zu bytes\n", bytes);
         return 0;
     }
     bool work_size(int, const ggml_tensor *op, size_t &size) override {
         if (op->op != GGML_OP_MUL_MAT) return false;
-        size = sizeof(block_q8_0) * (op->src[0]->ne[0] / 32) * ggml_nrows(op->src[1]);
+        size = (sizeof(block_q8_0) + (dot ? sizeof(int32_t) : 0)) * (op->src[0]->ne[0] / 32) * ggml_nrows(op->src[1]);
         return true;
     }
     bool compute_forward(ggml_compute_params *p, ggml_tensor *op) override {
@@ -61,7 +70,11 @@ public:
         auto *w = op->src[0], *x = op->src[1];
         GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == 4 && x->ne[0] == w->ne[0] &&
                     op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) && bytes <= p->wsize);
-        if (lanes && p->ith == 0) {
+        if (dot && p->ith == 0) {
+            static const int marker = fprintf(stderr, "qrox: Rust Nano dot16 active\n");
+            (void) marker;
+        }
+        if (!dot && lanes && p->ith == 0) {
             static const int marker = fprintf(stderr, "qrox: Rust Nano lanes16 active\n");
             (void) marker;
         }
@@ -77,6 +90,8 @@ public:
         }
         auto *q = (block_q8_0 *) p->wdata;
         const int n = ggml_nrows(x), rows = w->ne[1], blocks = w->ne[0] / 32;
+        // All supported widths contain an even number of 34-byte blocks.
+        auto *bias = dot ? reinterpret_cast<int32_t *>(q + size_t(n) * blocks) : nullptr;
         auto quant = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
         // Short decode batches leave most of a 32-core pool idle until the
         // barrier. Each Q8_0 scale is local to 32 values. Keep at least eight
@@ -94,11 +109,21 @@ public:
             const int end = shards == 1 ? blocks : blocks * (part + 1) / shards;
             auto src = (const char *) x->data + (c % x->ne[1]) * x->nb[1]
                      + (c / x->ne[1] % x->ne[2]) * x->nb[2] + (c / x->ne[1] / x->ne[2]) * x->nb[3];
-            quant((const float *) src + 32 * begin, q + c * blocks + begin, 32 * (end - begin));
+            const size_t offset = size_t(c) * blocks + begin;
+            quant((const float *) src + 32 * begin, q + offset, 32 * (end - begin));
+            if (dot) qrox_dot16_bias(q + offset, bias + offset, end - begin);
         }
         ggml_barrier(p->threadpool);
         const int first = rows / 16 * p->ith / p->nth;
         const int last = rows / 16 * (p->ith + 1) / p->nth;
+        if (dot) {
+            if (last > first) {
+                auto panel = (const char *) w->data + first * 16 * w->nb[1];
+                auto y = (float *) op->data + first * 16;
+                GGML_ASSERT(qrox_dot16(panel, q, bias, y, (last - first) * 16, rows, blocks, n));
+            }
+            return true;
+        }
         // Reuse one panel across columns while it is hot.
         for (int i = first; i < last; ) {
             const int count = n == 1 ? last - i : 1;

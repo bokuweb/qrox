@@ -1,0 +1,160 @@
+//! One dword per output row. Finish each 32-value dot in integers before
+//! scaling. This is exact for the integer dot, but changes FP summation order.
+use super::*;
+
+#[repr(C, align(32))]
+pub(super) struct Tile {
+    quants: [[u8; 64]; 8],
+    scales: [u16; 16],
+}
+const _: () = assert!(core::mem::size_of::<Tile>() == 34 * 16);
+
+pub(in crate::q8) unsafe fn pack(src: *const Block, dst: *mut u8, rows: usize, blocks: usize) {
+    for p in 0..rows / 16 {
+        for k in 0..blocks {
+            let t = dst.cast::<Tile>().add(p * blocks + k);
+            for r in 0..16 {
+                let b = &*src.add((16 * p + r) * blocks + k);
+                (*t).scales[r] = u16::from_le_bytes(b.scale);
+                for g in 0..8 {
+                    let a = b.values.as_ptr().add(g * 4).cast::<u32>().read_unaligned();
+                    core::ptr::addr_of_mut!((*t).quants[g])
+                        .cast::<u32>()
+                        .add(r)
+                        .write(a ^ 0x80808080);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn tile<const C: usize>(
+    w: *const Tile,
+    x: *const Block,
+    bias: *const i32,
+    y: *mut f32,
+    stride: usize,
+    blocks: usize,
+) {
+    let mut sums = [_mm512_setzero_ps(); C];
+    for k in 0..blocks {
+        let t = &*w.add(k);
+        let mut dot = [_mm512_setzero_si512(); C];
+        for c in 0..C {
+            dot[c] = _mm512_set1_epi32(*bias.add(c * blocks + k));
+        }
+        for g in 0..8 {
+            let v = _mm512_loadu_si512(t.quants[g].as_ptr().cast());
+            for c in 0..C {
+                let b = &*x.add(c * blocks + k);
+                let q = b.values.as_ptr().cast::<i32>().add(g).read_unaligned();
+                dot[c] = _mm512_dpbusd_epi32(dot[c], v, _mm512_set1_epi32(q));
+            }
+        }
+        let scales = _mm512_cvtph_ps(_mm256_load_si256(t.scales.as_ptr().cast()));
+        for c in 0..C {
+            let d = _mm512_mul_ps(scales, _mm512_set1_ps((*x.add(c * blocks + k)).factor()));
+            sums[c] = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(dot[c]), sums[c]);
+        }
+    }
+    for c in 0..C {
+        _mm512_storeu_ps(y.add(c * stride), sums[c]);
+    }
+}
+
+pub(in crate::q8) unsafe fn project(
+    w: *const u8,
+    x: *const Block,
+    bias: *const i32,
+    y: *mut f32,
+    rows: usize,
+    stride: usize,
+    blocks: usize,
+    cols: usize,
+) {
+    for p in 0..rows / 16 {
+        let t = w.cast::<Tile>().add(p * blocks);
+        let mut c = 0;
+        macro_rules! run {
+            ($n:literal) => {
+                while cols - c >= $n {
+                    tile::<$n>(
+                        t,
+                        x.add(c * blocks),
+                        bias.add(c * blocks),
+                        y.add(16 * p + c * stride),
+                        stride,
+                        blocks,
+                    );
+                    c += $n;
+                }
+            };
+        }
+        run!(8);
+        run!(4);
+        run!(2);
+        run!(1);
+    }
+}
+
+#[test]
+fn matches_integer_reference_with_tails() {
+    extern crate std;
+    use std::vec;
+    use std::vec::Vec;
+    const ROWS: usize = 32;
+    const STRIDE: usize = 35;
+    const COLS: usize = 15;
+    #[repr(C, align(32))]
+    #[derive(Clone)]
+    struct Storage([u8; 544]);
+    let block = |i: usize| Block {
+        scale: [0x2001u16, 0xa020, 0x2804, 0x9400][i % 4].to_le_bytes(),
+        values: core::array::from_fn(|j| match i % 11 {
+            0 => -128,
+            1 => 127,
+            _ => (i * 71 + j * 19 + i * j) as i8,
+        }),
+    };
+    for k in [24, 48, 96, 128, 384] {
+        let w: Vec<_> = (0..ROWS * k).map(block).collect();
+        let x: Vec<_> = (0..COLS * k).map(|i| block(i * 73 + 4)).collect();
+        let mut storage = vec![Storage([0; 544]); ROWS / 16 * k];
+        let packed = storage.as_mut_ptr().cast();
+        let mut bias = vec![0; COLS * k];
+        let mut y = vec![-1.; COLS * STRIDE];
+        unsafe {
+            assert!(qrox_dot16_pack(w.as_ptr(), packed, ROWS, k));
+            qrox_dot16_bias(x.as_ptr(), bias.as_mut_ptr(), x.len());
+            assert!(qrox_dot16(
+                packed,
+                x.as_ptr(),
+                bias.as_ptr(),
+                y.as_mut_ptr(),
+                ROWS,
+                STRIDE,
+                k,
+                COLS
+            ));
+        }
+        for c in 0..COLS {
+            for r in 0..ROWS {
+                let mut acc = 0f32;
+                for i in 0..k {
+                    let a = &w[r * k + i];
+                    let b = &x[c * k + i];
+                    let dot: i32 = a
+                        .values
+                        .iter()
+                        .zip(b.values)
+                        .map(|(&u, v)| u as i32 * v as i32)
+                        .sum();
+                    acc = (dot as f32).mul_add(a.factor() * b.factor(), acc);
+                }
+                assert_eq!(y[c * STRIDE + r].to_bits(), acc.to_bits());
+            }
+            assert_eq!(&y[c * STRIDE + ROWS..(c + 1) * STRIDE], &[-1.; 3]);
+        }
+    }
+}

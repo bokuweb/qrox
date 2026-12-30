@@ -2650,3 +2650,86 @@ pub unsafe extern "C" fn qrox_head16_pair(
 ) -> bool {
     qrox_head16_pair_layout(w, x, y, rows, stride, blocks, false)
 }
+
+/// # Safety
+/// src and dst are disjoint, rows*blocks Q8 blocks each. dst is 32-byte aligned.
+#[no_mangle]
+#[allow(unused_variables)]
+pub unsafe extern "C" fn qrox_dot16_pack(
+    src: *const Block,
+    dst: *mut u8,
+    rows: usize,
+    blocks: usize,
+) -> bool {
+    if rows == 0
+        || rows > 262144
+        || rows % 16 != 0
+        || dst as usize % 32 != 0
+        || !matches!(blocks, 24 | 48 | 96 | 128 | 384)
+    {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    {
+        nano8::dot16::pack(src, dst, rows, blocks);
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// # Safety
+/// x and bias are disjoint arrays of n blocks and n writable integers.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_dot16_bias(x: *const Block, bias: *mut i32, n: usize) {
+    for i in 0..n {
+        let sum = (*x.add(i)).values.iter().map(|&v| v as i32).sum::<i32>();
+        bias.add(i).write(-128 * sum);
+    }
+}
+
+/// # Safety
+/// w contains rows packed by qrox_dot16_pack. x and bias contain cols*blocks
+/// entries, y holds cols disjoint writable spans of rows floats at stride.
+#[no_mangle]
+#[allow(unused_variables)]
+pub unsafe extern "C" fn qrox_dot16(
+    w: *const u8,
+    x: *const Block,
+    bias: *const i32,
+    y: *mut f32,
+    rows: usize,
+    stride: usize,
+    blocks: usize,
+    cols: usize,
+) -> bool {
+    if rows == 0
+        || rows % 16 != 0
+        || rows > stride
+        || stride > 262144
+        || w as usize % 32 != 0
+        || !matches!(blocks, 24 | 48 | 96 | 128 | 384)
+        || cols == 0
+    {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    {
+        nano8::dot16::project(w, x, bias, y, rows, stride, blocks, cols);
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
+}

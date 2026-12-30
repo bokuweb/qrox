@@ -1354,4 +1354,5 @@ fn profile_single_slices() {
     }
 }
 
+pub(super) mod dot16;
 pub(super) mod head16;
