@@ -1155,14 +1155,25 @@ fn quotation(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32]
 }
 
 // Spend the remaining lanes of a third pass only for a still-verbatim
-// completion. A single edit disables expansion for the rest of the answer.
+// suffix. Ignore at most the first 96 tokens after two full confirmation
+// windows. An edit beyond the preface disables extension for the rest.
 fn long_quote(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32]> {
+    quote_suffix(h, last, prompt, limit, 96)
+}
+
+fn quote_suffix(
+    h: &[i32],
+    last: i32,
+    prompt: usize,
+    limit: usize,
+    preface: usize,
+) -> Option<&[i32]> {
     let generated = h.get(prompt..)?;
-    if !(96..=4096).contains(&generated.len())
-        || generated.len() >= prompt
-        || last < 1024
-        || generated.iter().any(|&t| t < 1024)
-    {
+    if !(96..=4096).contains(&generated.len()) || generated.len() >= prompt || last < 1024 {
+        return None;
+    }
+    let generated = generated.get(generated.len().saturating_sub(192).min(preface)..)?;
+    if generated.iter().any(|&t| t < 1024) {
         return None;
     }
     let source = h.get(..prompt.checked_sub(1)?)?;
@@ -1190,7 +1201,8 @@ pub fn quote_panel(h: &[i32], last: i32, prompt: usize, draft: &mut [i32]) -> bo
     if draft.len() != 23 {
         return false;
     }
-    let Some(tail) = long_quote(h, last, prompt, 23) else {
+    // A rejected panel can force other slots to replay too.
+    let Some(tail) = quote_suffix(h, last, prompt, 23, 32) else {
         return false;
     };
     if tail.len() != 23 || tail.get(..16) != draft.get(..16) {
@@ -1237,6 +1249,49 @@ fn quote_panel_preserves_the_existing_draft() {
     assert!(unsafe { qrox_nano_quote_panel(h.as_ptr(), h.len(), 10101, 200, out.as_mut_ptr()) });
     assert_eq!(out[..23], h[102..125]);
     assert_eq!(out[23], -1);
+}
+
+#[test]
+fn quote_resumes_only_after_an_uninterrupted_suffix() {
+    extern crate std;
+    let mut h: std::vec::Vec<i32> = (10000..10400).collect();
+    let prompt = h.len();
+    h.push(1);
+    h.extend_from_within(20..211);
+    assert!(long_quote(&h, 10211, prompt, 23).is_none());
+    h.push(10211);
+    let mut out = [-1; 24];
+    let n = sequence_with_recovery(&h, 10212, prompt, &[-1; DECIMALS], &mut out[..23], true);
+    assert_eq!(n, 23);
+    assert_eq!(out[..23], h[213..236]);
+    assert_eq!(out[23], -1);
+    assert!(quote_panel(&h, 10212, prompt, &mut out[..23]));
+    h[prompt + 1] += 1;
+    assert!(!quote_panel(&h, 10212, prompt, &mut out[..23]));
+    h[prompt + 1] -= 1;
+    h.copy_within(181..213, 300);
+    assert!(long_quote(&h, 10212, prompt, 23).is_none());
+}
+
+#[test]
+fn quote_preface_is_bounded_even_after_a_long_match() {
+    extern crate std;
+    let mut h: std::vec::Vec<i32> = (10000..10400).collect();
+    let prompt = h.len();
+    h.extend_from_within(0..300);
+    let mut draft = [0; 23];
+    draft[..16].copy_from_slice(&h[301..317]);
+    for (offset, single, panel) in [
+        (31, true, true),
+        (32, true, false),
+        (95, true, false),
+        (96, false, false),
+    ] {
+        h[prompt + offset] += 1;
+        assert_eq!(long_quote(&h, 10300, prompt, 23).is_some(), single);
+        assert_eq!(quote_panel(&h, 10300, prompt, &mut draft), panel);
+        h[prompt + offset] -= 1;
+    }
 }
 
 #[test]

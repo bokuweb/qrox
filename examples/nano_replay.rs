@@ -957,7 +957,8 @@ fn profile_long_quote() {
     let ids = [-1; 1110];
     let prompt: Vec<i32> = (10000..10956).collect();
     for kind in [
-        "copy", "replace", "insert", "delete", "break", "late", "stop",
+        "copy", "replace", "insert", "delete", "break", "late", "stop", "preface", "one_edit",
+        "sparse", "excerpt",
     ] {
         let mut counts = [0usize; 257];
         let mut total = [0usize; 6];
@@ -984,6 +985,22 @@ fn profile_long_quote() {
                         }
                         _ => {}
                     }
+                }
+                match kind {
+                    "preface" => answer[..12].fill(30000),
+                    "one_edit" => answer[first] = 40000,
+                    "sparse" => {
+                        for i in (first..890).step_by(stride * 5) {
+                            answer[i] = 40000;
+                        }
+                    }
+                    "excerpt" => {
+                        answer[..12].fill(30000);
+                        for (i, t) in answer[400 + offset * 9..].iter_mut().enumerate() {
+                            *t = 50000 + i as i32;
+                        }
+                    }
+                    _ => {}
                 }
                 let mut tokens = prompt.clone();
                 tokens.extend(answer);
