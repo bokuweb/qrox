@@ -864,7 +864,7 @@ fn profile_queue() {
                                         job = next.fetch_add(1, Relaxed);
                                         continue;
                                     }
-                                    if mode == 18 && counts[a] > 1 {
+                                    if (mode == 18 || (11..=13).contains(&mode)) && counts[a] > 1 {
                                         let t = part * tiles / parts as usize;
                                         let n = ((part + 1) * tiles / parts as usize - t) * 16;
                                         let pos = (offset + t) * K * 272;
@@ -893,8 +893,8 @@ fn profile_queue() {
                                                 9 => job_mode::<6, 0, false>,
                                                 10 => job_mode::<7, 0, false>,
                                                 11 | 18 => self::job,
-                                                12 => job_prefetch::<1>,
-                                                13 => job_prefetch::<2>,
+                                                12 => job_mode::<6, 2, true>,
+                                                13 => job_mode::<7, 2, true>,
                                                 14 => job_prefetch::<3>,
                                                 16 => job_prefetch::<4>,
                                                 17 => job_prefetch::<5>,
@@ -966,20 +966,12 @@ fn profile_queue() {
                 t[7]
             });
         let mb = (experts * tiles * K * 272) as f64 / 1e6;
+        println!("queue32 K={K} partitions={partitions} threads={threads} base={selected:.4} m6={nohint:.4} m7={ahead1:.4} repeat={shared_ms:.4}");
         println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3} shared={shared_ms:.3} gain={:.3}", mb/scan_ms,mb/selected,selected/shared_ms);
         println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} selected_ms={selected:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
     }
-    for partitions in [
-        thread::available_parallelism().unwrap().get().min(4) as u32,
-        32,
-    ] {
-        for mixed in [1, 0, 2, 3] {
-            if mixed > 1 && partitions != 32 {
-                continue;
-            }
-            bench::<24, 6>(mixed, partitions);
-            bench::<128, 32>(mixed, partitions);
-        }
+    for partitions in [32, 24, 16, 32] {
+        bench::<128, 32>(0, partitions);
     }
 }
 
