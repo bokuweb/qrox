@@ -137,14 +137,14 @@ public:
             if (last > first) {
                 auto panel = (const char *) w->data + first * 16 * w->nb[1];
                 auto y = (float *) op->data + first * 16;
-                if (interleave && n == 8) {
-                    static const int marker = fprintf(stderr, "qrox: Rust Nano dot16 input8 active\n");
-                    (void) marker;
-                    GGML_ASSERT(qrox_dot16_ready8(panel, input, y, (last - first) * 16, rows, blocks));
-                } else if (ready) {
+                if (ready) {
                     static const int marker = fprintf(stderr, "qrox: Rust Nano dot16 prepared active\n");
                     (void) marker;
-                    GGML_ASSERT(qrox_dot16_ready(panel, input, y, (last - first) * 16, rows, blocks, n));
+                    if (interleave && n == 8) {
+                        static const int marker8 = fprintf(stderr, "qrox: Rust Nano dot16 input8 active\n");
+                        (void) marker8;
+                        GGML_ASSERT(qrox_dot16_ready8(panel, input, y, (last - first) * 16, rows, blocks));
+                    } else GGML_ASSERT(qrox_dot16_ready(panel, input, y, (last - first) * 16, rows, blocks, n));
                 } else GGML_ASSERT(qrox_dot16(panel, q, bias, y, (last - first) * 16, rows, blocks, n));
             }
             return true;
