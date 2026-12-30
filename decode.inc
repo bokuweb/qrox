@@ -7,7 +7,8 @@ if (ith==0 && ne00==512 && ne01==2048 && ne02==256 &&
 #ifndef __cplusplus
 const char * rust_mode = ne12 <= 8 ? getenv("QROX_RUST_EXPERT") : NULL;
 const bool rust_all = rust_mode && !strcmp(rust_mode, "1");
-const bool rust_56 = rust_mode && !strcmp(rust_mode, "56");
+const bool rust_panel = rust_mode && !strcmp(rust_mode, "56-panel");
+const bool rust_56 = rust_panel || (rust_mode && !strcmp(rust_mode, "56"));
 const bool rust_dots = rust_all || rust_56 || (rust_mode && !strcmp(rust_mode, "6"));
 #endif
 if (
@@ -70,6 +71,17 @@ if (
 #ifndef __cplusplus
         if (rust_dots && (type == GGML_TYPE_Q6_K || ((rust_all || rust_56) && type == GGML_TYPE_Q5_K) || (rust_all && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ4_XS))) &&
                 nb01 == ggml_row_size(type, ne00) && nb0 == sizeof(float)) {
+            if (rust_panel && type == GGML_TYPE_Q6_K) {
+                extern bool qrox_q6_panel(const void *, const void *, float *, size_t, size_t);
+                if (qrox_q6_panel(weights + s.start*nb01, scratch, out+s.start, s.end-s.start, ne00/256)) {
+                    static atomic_int seen[2];
+                    const int down = ne00 == 512;
+                    if (!atomic_load_explicit(&seen[down], memory_order_relaxed) &&
+                            !atomic_exchange_explicit(&seen[down], 1, memory_order_relaxed))
+                        fprintf(stderr, "QROX_Q6_PANEL active %s\n", down ? "down" : "gate-up");
+                    continue;
+                }
+            }
             extern bool qrox_rust_expert(const void *, const void *, float *, size_t, size_t, size_t);
             if (qrox_rust_expert(weights + s.start*nb01, scratch, out+s.start,
                                  s.end-s.start, ne00/256, ggml_type_size(type))) {

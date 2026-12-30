@@ -38,3 +38,29 @@ pub unsafe extern "C" fn qrox_rust_expert(
         _ => q6::matvec::<false>(w, x, y),
     }
 }
+
+/// Direct Q6_K path for the server's contiguous row slices.
+///
+/// # Safety
+/// Same contract as qrox_rust_expert, with exactly 210 bytes per block.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_q6_panel(
+    w: *const u8,
+    x: *const Input,
+    y: *mut f32,
+    rows: usize,
+    blocks: usize,
+) -> bool {
+    if !q6::HAS_CENTERED || !matches!(blocks, 2 | 8) || !(1..=2048).contains(&rows) {
+        return false;
+    }
+    unsafe {
+        let w = core::slice::from_raw_parts(w, rows * blocks * 210);
+        let y = core::slice::from_raw_parts_mut(y, rows);
+        if blocks == 2 {
+            q6::matvec_shuffle_down(w, &*x.cast::<[Input; 2]>(), y)
+        } else {
+            q6::matvec_blocks4(w, &*x.cast::<[Input; 8]>(), y)
+        }
+    }
+}

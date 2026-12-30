@@ -1363,7 +1363,7 @@ fn profile_q6_stream() {
         let x: [Input; K] = core::array::from_fn(|i| {
             Input::new(0.004, core::array::from_fn(|j| (j * 83 + i * 7) as i8))
         });
-        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 14] = [
+        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 16] = [
             matvec_blocks4_impl::<K, false, false, 0, 4, 64>,
             matvec_blocks4_impl::<K, false, false, 1, 4, 64>,
             matvec_blocks4_impl::<K, false, false, 2, 4, 64>,
@@ -1378,6 +1378,19 @@ fn profile_q6_stream() {
             matvec_blocks4_impl::<K, false, false, 6, 4, 256>,
             matvec_blocks4_impl::<K, false, false, 4, 4, 512>,
             stream_layout::<K, false, false, 0, 4, 64, true>,
+            |w, x, y| unsafe {
+                crate::expert::qrox_rust_expert(
+                    w.as_ptr(),
+                    x.as_ptr(),
+                    y.as_mut_ptr(),
+                    y.len(),
+                    K,
+                    210,
+                )
+            },
+            |w, x, y| unsafe {
+                crate::expert::qrox_q6_panel(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), y.len(), K)
+            },
         ];
         let mut y = vec![0.; rows];
         let mut reference = y.clone();
@@ -1392,7 +1405,7 @@ fn profile_q6_stream() {
             }
         }
         for count in [1, 128] {
-            let mut times = [[0u128; 15]; 14];
+            let mut times = [[0u128; 15]; 16];
             for r in 0..18 {
                 for j in 0..modes.len() {
                     let m = (r + j) % modes.len();
@@ -1416,7 +1429,7 @@ fn profile_q6_stream() {
                 a[7]
             });
             std::println!(
-                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias,4x128,4x256,2x128,4x256_packed,2x256,6x256,4x512,shuffle ns={med:?}"
+                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias,4x128,4x256,2x128,4x256_packed,2x256,6x256,4x512,shuffle,server,panel ns={med:?}"
             );
         }
     }

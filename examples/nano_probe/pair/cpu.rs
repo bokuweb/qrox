@@ -3,6 +3,8 @@ use super::{json, peak_rss_bytes, post_json, Command, Instant, Result, Server, T
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 
+const PANEL_UP: &str = "QROX_Q6_PANEL active gate-up";
+const PANEL_DOWN: &str = "QROX_Q6_PANEL active down";
 const GGML_EXPERT: &str = "Nano ggml expert active";
 const RUST_EXPERT: &str = "Rust MXFP4 expert tiles active";
 const RANGE_UP: &str = "Rust Nano Q8 range active k=768 lanes=1 ";
@@ -15,6 +17,8 @@ fn log_paths(reader: impl BufRead) -> std::io::Result<Value> {
         let line = String::from_utf8_lossy(&line);
         eprintln!("{line}");
         for marker in [
+            PANEL_UP,
+            PANEL_DOWN,
             RANGE_UP,
             RANGE_DOWN,
             GGML_EXPERT,
@@ -233,7 +237,9 @@ pub(crate) fn run() -> Result<()> {
     }
     let ranges = args[0] == "nano" && std::env::var("QROX_PROBE_QUANT_RANGE").as_deref() == Ok("1");
     let hybrid = args[0] == "nano" && std::env::var("QROX_PROBE_GGML_EXPERT").as_deref() == Ok("1");
+    let panel = args[0] == "qwen" && std::env::var("QROX_PROBE_Q6_PANEL").as_deref() == Ok("1");
     let extra = match (ranges, hybrid) {
+        (false, false) if panel => Some("qrox-panel"),
         (true, true) => return Err("choose one Nano comparison at a time".into()),
         (true, false) => Some("qrox-range"),
         (false, true) => Some("qrox-ggml"),
@@ -244,7 +250,11 @@ pub(crate) fn run() -> Result<()> {
             let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
             let range = variant == "qrox-range";
             let ggml = variant == "qrox-ggml";
-            let build = if range || ggml { "qrox" } else { variant };
+            let build = if range || ggml || variant == "qrox-panel" {
+                "qrox"
+            } else {
+                variant
+            };
             let mut cmd = Command::new(format!("build/{build}/bin/llama-server"));
             for (key, _) in std::env::vars_os() {
                 if key.to_string_lossy().starts_with("QROX_")
@@ -307,7 +317,14 @@ pub(crate) fn run() -> Result<()> {
                         cmd.env("QROX_NANO_QUANT_RANGE", "1");
                     }
                 } else {
-                    cmd.env("QROX_RUST_EXPERT", "56");
+                    cmd.env(
+                        "QROX_RUST_EXPERT",
+                        if variant == "qrox-panel" {
+                            "56-panel"
+                        } else {
+                            "56"
+                        },
+                    );
                 }
             }
             eprintln!("cpu-pair model={} round={round} variant={variant}", args[0]);
@@ -338,6 +355,9 @@ pub(crate) fn run() -> Result<()> {
                         format!("unexpected expert backend for {variant}: {markers}").into(),
                     );
                 }
+            }
+            if variant == "qrox-panel" && !panel_observed(&markers) {
+                return Err("missing Q6 panel confirmation for gate/up or down".into());
             }
             if range && !range_observed(&markers) {
                 return Err("missing Nano Q8 range confirmation for up or down".into());
@@ -384,5 +404,23 @@ fn range_trials_cover_all_orders_and_require_both_projections() {
     assert!(!range_observed(&log_paths(up.as_bytes()).unwrap()));
     assert!(range_observed(
         &log_paths(format!("{up}\n{down}").as_bytes()).unwrap()
+    ));
+}
+
+fn panel_observed(markers: &Value) -> bool {
+    [PANEL_UP, PANEL_DOWN].iter().all(|m| {
+        markers
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(*m)))
+    })
+}
+#[test]
+fn panel_requires_both_paths() {
+    assert!(!panel_observed(
+        &log_paths(b"QROX_RUST_EXPERT active q6_K\nQROX_Q6_PANEL active down\n".as_slice())
+            .unwrap()
+    ));
+    assert!(panel_observed(
+        &log_paths(format!("{PANEL_UP}\n{PANEL_DOWN}").as_bytes()).unwrap()
     ));
 }
