@@ -206,32 +206,33 @@ fn matches_integer_reference_with_tails() {
                     cols
                 ));
             }
-            if cols == 8 {
-                let mut z = vec![DotInput::default(); 8 * k];
+            if cols % 8 == 0 {
+                let mut z = vec![DotInput::default(); cols * k];
                 assert!(actual
                     .iter()
                     .zip(&y)
                     .all(|(a, b)| a.to_bits() == b.to_bits()));
                 actual.fill(-1.);
                 unsafe {
-                    for c in 0..8 {
+                    for c in 0..cols {
                         for part in 0..5 {
                             let begin = k * part / 5;
                             let end = k * (part + 1) / 5;
                             qrox_dot16_prepare8(
                                 x.as_ptr().add(c * k + begin),
-                                z.as_mut_ptr().add(begin * 8 + c),
+                                z.as_mut_ptr().add((c / 8 * k + begin) * 8 + c % 8),
                                 end - begin,
                             );
                         }
                     }
-                    assert!(qrox_dot16_ready8(
+                    assert!(qrox_dot16_panels8(
                         packed,
                         z.as_ptr(),
                         actual.as_mut_ptr(),
                         ROWS,
                         STRIDE,
-                        k
+                        k,
+                        cols
                     ));
                 }
             }
@@ -269,15 +270,19 @@ pub(in crate::q8) unsafe fn interleaved(
     rows: usize,
     stride: usize,
     blocks: usize,
+    cols: usize,
 ) {
     for p in 0..rows / 16 {
-        tile::<8, DotInput, true>(
-            w.cast::<Tile>().add(p * blocks),
-            x,
-            core::ptr::null(),
-            y.add(16 * p),
-            stride,
-            blocks,
-        );
+        // Keep the weight tile hot across adjacent panels.
+        for c in (0..cols).step_by(8) {
+            tile::<8, DotInput, true>(
+                w.cast::<Tile>().add(p * blocks),
+                x.add(c * blocks),
+                core::ptr::null(),
+                y.add(16 * p + c * stride),
+                stride,
+                blocks,
+            );
+        }
     }
 }

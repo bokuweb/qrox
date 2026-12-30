@@ -72,8 +72,9 @@ jobs:
           JOBS=4 bash build.sh --nano-graph
           if [[ "${{ inputs.input8 }}" == "true" ]]; then
             set -o pipefail
-            QROX_NANO_INPUT8=1 build/nano-graph 4 2>&1 | tee build/input8.log
+            QROX_NANO_INPUT8=1 QROX_NANO_PANELS8=1 build/nano-graph 4 2>&1 | tee build/input8.log
             grep -q "Rust Nano dot16 input8 active" build/input8.log
+            grep -q "Rust Nano dot16 panels8 active" build/input8.log
           elif [[ "${{ inputs.ready }}" == "true" ]]; then
             set -o pipefail
             QROX_NANO_DOT_READY=1 build/nano-graph 4 2>&1 | tee build/ready.log

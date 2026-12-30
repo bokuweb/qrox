@@ -2767,19 +2767,20 @@ pub unsafe extern "C" fn qrox_dot16_ready(
 }
 
 /// # Safety
-/// w holds packed rows, x holds 8*blocks interleaved prepared activations and y
-/// holds eight disjoint writable spans of rows floats at stride.
+/// w holds packed rows, x holds cols*blocks prepared activations in interleaved groups of 8 and y
+/// holds cols disjoint writable spans of rows floats at stride.
 #[no_mangle]
 #[allow(unused_variables)]
-pub unsafe extern "C" fn qrox_dot16_ready8(
+pub unsafe extern "C" fn qrox_dot16_panels8(
     w: *const u8,
     x: *const DotInput,
     y: *mut f32,
     rows: usize,
     stride: usize,
     blocks: usize,
+    cols: usize,
 ) -> bool {
-    if !valid_dot16(w, rows, stride, blocks, 8) {
+    if !matches!(cols, 8 | 16 | 24 | 32) || !valid_dot16(w, rows, stride, blocks, cols) {
         return false;
     }
     #[cfg(all(
@@ -2790,7 +2791,7 @@ pub unsafe extern "C" fn qrox_dot16_ready8(
         target_feature = "fma"
     ))]
     {
-        nano8::dot16::interleaved(w, x, y, rows, stride, blocks);
+        nano8::dot16::interleaved(w, x, y, rows, stride, blocks, cols);
         return true;
     }
     #[allow(unreachable_code)]
