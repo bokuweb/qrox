@@ -1031,7 +1031,16 @@ fn profile_queue() {
         let peak = *lanes.iter().max().unwrap();
         100. * (1. - lanes.iter().sum::<u64>() as f64 / (workers as u64 * peak) as f64)
     }
-    fn imbalance(costs: &[AtomicU32], stride: usize, workers: usize, k: usize, experts: usize) {
+    fn imbalance(
+        costs: &[AtomicU32],
+        stride: usize,
+        workers: usize,
+        k: usize,
+        experts: usize,
+        counts: &[i64],
+    ) {
+        let mut ids = [0u16; 256];
+        assert_eq!(super::decode_order(counts, &mut ids), experts);
         for (variant, name) in ["base", "taper", "weighted_taper"].iter().enumerate() {
             let read = |r: usize| {
                 costs
@@ -1052,21 +1061,55 @@ fn profile_queue() {
                 ns.sort_unstable();
                 core::cmp::Reverse(ns[6])
             });
-            let mut idle = [[0.; 23]; 3];
+            let tiles = (98304 / k / 16) as u32;
+            let mut tasks = [0u32; 256];
+            let split = if variant == 2 {
+                super::weighted_decode
+            } else {
+                super::expert_tasks
+            };
+            let n = split(counts, tiles, workers as u32, &mut tasks);
+            if variant != 0 {
+                super::taper(&mut tasks, n);
+            }
+            let mut pos = 0;
+            let ranges = tasks.map(|parts| {
+                let start = pos;
+                pos += parts as usize;
+                start..pos
+            });
+            assert_eq!(pos, jobs);
+            let by_count = ids[..experts]
+                .iter()
+                .flat_map(|&a| ranges[a as usize].clone())
+                .collect::<std::vec::Vec<_>>();
+            let mut by_rows = plain.clone();
+            let mut estimate = std::vec::Vec::new();
+            for (a, &parts) in tasks.iter().enumerate() {
+                for p in 0..parts {
+                    let span = (p + 1) * tiles / parts - p * tiles / parts;
+                    estimate.push(span * (5 + counts[a] as u32));
+                }
+            }
+            by_rows.sort_by_key(|&i| core::cmp::Reverse(estimate[i]));
+            let mut idle = [[0.; 23]; 5];
             for r in 12..35 {
                 let ns = read(r);
                 assert!(ns[..jobs].iter().all(|&t| t > 0) && ns[jobs..].iter().all(|&t| t == 0));
                 let mut oracle = plain.clone();
                 oracle.sort_by_key(|&i| core::cmp::Reverse(ns[i]));
-                for (idx, order) in [&plain, &heavy, &oracle].into_iter().enumerate() {
+                for (idx, order) in [&plain, &heavy, &oracle, &by_count, &by_rows]
+                    .into_iter()
+                    .enumerate()
+                {
                     idle[idx][r - 12] = replay(&ns, workers, order);
                 }
             }
-            let [fifo, trained, oracle] = idle.map(|mut p| {
+            let [fifo, trained, oracle, count, rows] = idle.map(|mut p| {
                 p.sort_by(f64::total_cmp);
                 p[11]
             });
-            println!("idle K={k} experts={experts} lanes={workers} policy={name} jobs={jobs} fifo={fifo:.2} trained={trained:.2} oracle={oracle:.2}");
+            println!("idle K={k} experts={experts} lanes={workers} policy={name} jobs={jobs} fifo={fifo:.2} trained={trained:.2} oracle={oracle:.2} count={count:.2} rows={rows:.2}");
         }
     }
     fn bench<const K: usize, const G: usize>(width: usize, partitions: u32) {
@@ -1488,7 +1531,7 @@ fn profile_queue() {
             }
         });
         if trace {
-            imbalance(&costs, stride, partitions as usize, K, experts);
+            imbalance(&costs, stride, partitions as usize, K, experts, &counts);
             return;
         }
         if scheduling {

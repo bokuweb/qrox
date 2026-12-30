@@ -1241,6 +1241,46 @@ fn divide_tasks(counts: &[i64], tiles: u32, workers: u32, tasks: &mut [u32], tot
     end
 }
 
+// A single-route expert gets fewer, longer row ranges. Visit these first
+// while preserving the order of the ranges within each expert.
+#[cfg(test)]
+fn decode_order(counts: &[i64], order: &mut [u16]) -> usize {
+    let mut starts = [0usize; 9];
+    for &n in counts {
+        starts[n as usize] += 1;
+    }
+    let mut len = 0;
+    for start in &mut starts[1..] {
+        let size = *start;
+        *start = len;
+        len += size;
+    }
+    for (a, &n) in counts.iter().enumerate() {
+        if n != 0 {
+            let pos = &mut starts[n as usize];
+            order[*pos] = a as u16;
+            *pos += 1;
+        }
+    }
+    len
+}
+
+#[test]
+fn decode_order_preserves_active_experts() {
+    extern crate std;
+    for shift in 0..9 {
+        let counts = core::array::from_fn::<_, 512, _>(|i| ((i * 7 + shift) % 9) as i64);
+        let mut order = [u16::MAX; 512];
+        let len = decode_order(&counts, &mut order);
+        let mut want = (0..512u16)
+            .filter(|&i| counts[i as usize] > 0)
+            .collect::<std::vec::Vec<_>>();
+        want.sort_by_key(|&i| counts[i as usize]);
+        assert_eq!(&order[..len], want.as_slice());
+        assert!(order[len..].iter().all(|&x| x == u16::MAX));
+    }
+}
+
 #[test]
 fn nano_task_rounding() {
     for total in (1..=2048).chain([32767, 65534, 65535, 65536, 65537, i32::MAX as i64]) {
