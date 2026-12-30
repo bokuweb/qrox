@@ -102,7 +102,8 @@ fn main() {
         let bytes = k / 32 * 34 * n;
         let copies = count.min((192usize << 20) / bytes).max(1);
         unsafe {
-            let c = ctx((copies * bytes >> 20) + 128);
+            let tails = n == 262144 && std::env::var_os("QROX_GRAPH_TAILS").is_some();
+            let c = ctx((copies * bytes >> 20) + if tails { 224 } else { 128 });
             let scratch = ctx(32);
             let mut weights = Vec::new();
             for j in 0..copies {
@@ -160,7 +161,9 @@ fn main() {
                     start.elapsed().as_secs_f64() * 1e3
                 );
             }
-            let widths: &[usize] = if !packed.is_empty() && n == 262144 {
+            let widths: &[usize] = if !packed.is_empty() && tails {
+                &[1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 16]
+            } else if !packed.is_empty() && n == 262144 {
                 &[1, 2, 3, 4, 5, 6, 7, 8, 16]
             } else if !packed.is_empty() && short8 {
                 &[1, 2, 3, 4, 5, 6, 7, 8, 16, 32]

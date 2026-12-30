@@ -114,7 +114,8 @@ public:
         }
         auto *q = (block_q8_0 *) p->wdata;
         const int n = ggml_nrows(x), rows = w->ne[1], blocks = w->ne[0] / 32;
-        const bool panels = wide && (n == 16 || n == 24 || n == 32);
+        const bool tail = wide && rows == 262144 && blocks == 96 && n >= 9 && n <= 14;
+        const bool panels = wide && (tail || n == 16 || n == 24 || n == 32);
         const bool partial = short_input && n >= 5 && n < 8;
         const bool packed_input = partial || panels || (interleave && n == 8);
         // All supported widths contain an even number of 34-byte blocks.
@@ -139,7 +140,9 @@ public:
                      + (c / x->ne[1] % x->ne[2]) * x->nb[2] + (c / x->ne[1] / x->ne[2]) * x->nb[3];
             const size_t offset = size_t(c) * blocks + begin;
             quant((const float *) src + 32 * begin, q + offset, 32 * (end - begin));
-            if (partial) {
+            if (tail && c >= 8) {
+                GGML_ASSERT(qrox_dot16_prepare_short(q + offset, input + 8 * blocks + begin * (n - 8) + c - 8, end - begin, n - 8));
+            } else if (partial) {
                 GGML_ASSERT(qrox_dot16_prepare_short(q + offset, input + begin * n + c, end - begin, n));
             } else if (packed_input) {
                 qrox_dot16_prepare8(q + offset, input + 8 * (c / 8 * blocks + begin) + c % 8, end - begin);
@@ -163,6 +166,9 @@ public:
                         if (partial) {
                             static const int marker_short = fprintf(stderr, "qrox: Rust Nano dot16 short8 active\n");
                             (void) marker_short;
+                        } else if (tail) {
+                            static const int marker_tail = fprintf(stderr, "qrox: Rust Nano dot16 tail active\n");
+                            (void) marker_tail;
                         } else if (panels) {
                             static const int marker_wide = fprintf(stderr, "qrox: Rust Nano dot16 panels8 active\n");
                             (void) marker_wide;

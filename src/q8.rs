@@ -2739,6 +2739,7 @@ pub unsafe extern "C" fn qrox_dot16_prepare_short(
     cols: usize,
 ) -> bool {
     match cols {
+        1 => prepare_dot::<1>(x, dst, n),
         2 => prepare_dot::<2>(x, dst, n),
         3 => prepare_dot::<3>(x, dst, n),
         4 => prepare_dot::<4>(x, dst, n),
@@ -2807,7 +2808,7 @@ pub unsafe extern "C" fn qrox_dot16_ready(
 }
 
 /// # Safety
-/// w holds packed rows, x holds cols*blocks prepared activations in interleaved groups of min(cols, 8) and y
+/// w holds packed rows, x holds cols*blocks prepared activations in groups of eight followed by a compact interleaved tail. y
 /// holds cols disjoint writable spans of rows floats at stride.
 #[no_mangle]
 #[allow(unused_variables)]
@@ -2820,7 +2821,7 @@ pub unsafe extern "C" fn qrox_dot16_panels8(
     blocks: usize,
     cols: usize,
 ) -> bool {
-    if !matches!(cols, 2..=8 | 16 | 24 | 32) || !valid_dot16(w, rows, stride, blocks, cols) {
+    if !matches!(cols, 2..=14 | 16 | 24 | 32) || !valid_dot16(w, rows, stride, blocks, cols) {
         return false;
     }
     #[cfg(all(

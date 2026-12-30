@@ -206,7 +206,7 @@ fn matches_integer_reference_with_tails() {
                     cols
                 ));
             }
-            if (2..8).contains(&cols) || cols % 8 == 0 {
+            if (2..=14).contains(&cols) || cols % 8 == 0 {
                 let mut z = vec![DotInput::default(); cols * k];
                 assert!(actual
                     .iter()
@@ -218,12 +218,14 @@ fn matches_integer_reference_with_tails() {
                         for part in 0..5 {
                             let begin = k * part / 5;
                             let end = k * (part + 1) / 5;
-                            if cols < 8 {
+                            let start = c / 8 * 8;
+                            let width = (cols - start).min(8);
+                            if width < 8 {
                                 assert!(qrox_dot16_prepare_short(
                                     x.as_ptr().add(c * k + begin),
-                                    z.as_mut_ptr().add(begin * cols + c),
+                                    z.as_mut_ptr().add(start * k + begin * width + c - start),
                                     end - begin,
-                                    cols,
+                                    width,
                                 ));
                                 continue;
                             }
@@ -282,35 +284,38 @@ pub(in crate::q8) unsafe fn interleaved(
     cols: usize,
 ) {
     for p in 0..rows / 16 {
-        if cols < 8 {
-            let t = w.cast::<Tile>().add(p * blocks);
-            let dst = y.add(16 * p);
-            macro_rules! short {
-                ($n:literal) => {
-                    tile::<$n, DotInput, true>(t, x, core::ptr::null(), dst, stride, blocks)
-                };
-            }
-            match cols {
-                2 => short!(2),
-                3 => short!(3),
-                4 => short!(4),
-                5 => short!(5),
-                6 => short!(6),
-                7 => short!(7),
-                _ => return,
-            }
-            continue;
-        }
-        // Keep the weight tile hot across adjacent panels.
-        for c in (0..cols).step_by(8) {
+        let full = cols / 8 * 8;
+        let t = w.cast::<Tile>().add(p * blocks);
+        for c in (0..full).step_by(8) {
             tile::<8, DotInput, true>(
-                w.cast::<Tile>().add(p * blocks),
+                t,
                 x.add(c * blocks),
                 core::ptr::null(),
                 y.add(16 * p + c * stride),
                 stride,
                 blocks,
             );
+        }
+        if full == cols {
+            continue;
+        }
+        // The last panel is compact. No padding or extra scratch space.
+        let tail = x.add(full * blocks);
+        let dst = y.add(16 * p + full * stride);
+        macro_rules! short {
+            ($n:literal) => {
+                tile::<$n, DotInput, true>(t, tail, core::ptr::null(), dst, stride, blocks)
+            };
+        }
+        match cols - full {
+            1 => short!(1),
+            2 => short!(2),
+            3 => short!(3),
+            4 => short!(4),
+            5 => short!(5),
+            6 => short!(6),
+            7 => short!(7),
+            _ => return,
         }
     }
 }
