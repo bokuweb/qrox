@@ -224,6 +224,9 @@ fn shared_matches_generic_with_partial_tiles() {
     shapes::<2>();
     shapes::<3>();
     shapes::<4>();
+    shapes::<5>();
+    shapes::<6>();
+    shapes::<7>();
     shapes::<8>();
 }
 

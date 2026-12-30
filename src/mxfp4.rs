@@ -682,7 +682,7 @@ fn tiles_and_tail() {
                 col[blocks - 1].values[17] = 85 - i as i8;
             }
             let inputs = xs.each_ref().map(|v| v.as_ptr());
-            for columns in [2, 3, 4, 8] {
+            for columns in 2..=8 {
                 let mut out = [-1.; 129];
                 unsafe {
                     qrox_mxfp4_batch(
@@ -800,7 +800,7 @@ unsafe fn batch_generic<const N: usize, const K: usize>(
     ))]
     if N >= 3 {
         // Two independent sets of four SIMD reductions share one decoded block
-        // for N=8. For N=3 reuse input zero in the unused lane.
+        // for N>4. Wrap input indices for unused lanes in partial groups.
         for r in 0..n {
             let mut sums = [0f32; 8];
             let mut pending = [Pending4::default(); 2];
@@ -868,6 +868,12 @@ pub unsafe extern "C" fn qrox_mxfp4_batch(
         (3, 128) => batch::<3, 128>(w, inputs, dst, n),
         (4, 24) => batch::<4, 24>(w, inputs, dst, n),
         (4, 128) => batch::<4, 128>(w, inputs, dst, n),
+        (5, 24) => batch::<5, 24>(w, inputs, dst, n),
+        (5, 128) => batch::<5, 128>(w, inputs, dst, n),
+        (6, 24) => batch::<6, 24>(w, inputs, dst, n),
+        (6, 128) => batch::<6, 128>(w, inputs, dst, n),
+        (7, 24) => batch::<7, 24>(w, inputs, dst, n),
+        (7, 128) => batch::<7, 128>(w, inputs, dst, n),
         (8, 24) => batch::<8, 24>(w, inputs, dst, n),
         (8, 128) => batch::<8, 128>(w, inputs, dst, n),
         _ => {}
@@ -1472,12 +1478,13 @@ fn profile_raw_batch() {
             })
         });
         let ptrs = xs.each_ref().map(|x| x.as_ptr());
-        let mut out = core::array::from_fn::<_, 3, _>(|_| vec![0f32; rows * N]);
-        let mut samples = [[0.; 9]; 3];
+        let modes = if N > 4 { 4 } else { 3 };
+        let mut out = core::array::from_fn::<_, 4, _>(|_| vec![0f32; rows * N]);
+        let mut samples = [[0.; 9]; 4];
         let reps = 32 / experts;
         for round in 0..11 {
-            for j in 0..3 {
-                let mode = (round + j) % 3;
+            for j in 0..modes {
+                let mode = (round + j) % modes;
                 let start = Instant::now();
                 for _ in 0..reps {
                     for (w, y) in weights
@@ -1490,12 +1497,26 @@ fn profile_raw_batch() {
                             } else if mode == 1 {
                                 run::<N, K, true>(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr())
                             } else {
-                                black_box(
+                                let batch = black_box(
                                     qrox_mxfp4_batch
                                         as unsafe extern "C" fn(_, _, _, usize, usize, usize),
-                                )(
-                                    w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr(), 16, K, N
-                                )
+                                );
+                                if mode == 2 {
+                                    batch(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr(), 16, K, N);
+                                } else {
+                                    batch(w.as_ptr(), ptrs.as_ptr(), y.as_mut_ptr(), 16, K, 4);
+                                    let tail = y.as_mut_ptr().add(64);
+                                    if N == 5 {
+                                        black_box(
+                                            qrox_rust_mxfp4
+                                                as unsafe extern "C" fn(_, _, _, usize, usize),
+                                        )(
+                                            w.as_ptr(), ptrs[4], tail, 16, K
+                                        );
+                                    } else {
+                                        batch(w.as_ptr(), ptrs.as_ptr().add(4), tail, 16, K, N - 4);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1507,17 +1528,20 @@ fn profile_raw_batch() {
                 }
             }
             if round == 0 {
-                for candidate in &out[1..] {
+                for candidate in &out[1..modes] {
                     for (a, b) in out[0].iter().zip(candidate) {
                         assert_eq!(a.to_bits(), b.to_bits());
                     }
                 }
             }
         }
-        let [old, new, ffi] = samples.map(|mut t| {
+        let [old, new, ffi, split] = samples.map(|mut t| {
             t.sort_unstable_by(f64::total_cmp);
             t[4]
         });
+        if N > 4 {
+            println!("raw_join N={N} K={K} experts={experts} split={split:.2} joined={ffi:.2} ratio={:.3}",split/ffi);
+        }
         println!("raw_batch N={N} K={K} experts={experts} ns/output old={old:.2} raw4={new:.2} speedup={:.3} ffi={ffi:.2} ffi_speedup={:.3} active_raw4={}",old/new,old/ffi,use_raw4());
     }
     fn shapes<const N: usize>() {
@@ -1529,5 +1553,8 @@ fn profile_raw_batch() {
     shapes::<2>();
     shapes::<3>();
     shapes::<4>();
+    shapes::<5>();
+    shapes::<6>();
+    shapes::<7>();
     shapes::<8>();
 }
