@@ -139,10 +139,15 @@ public:
                      + (c / x->ne[1] % x->ne[2]) * x->nb[2] + (c / x->ne[1] / x->ne[2]) * x->nb[3];
             const size_t offset = size_t(c) * blocks + begin;
             quant((const float *) src + 32 * begin, q + offset, 32 * (end - begin));
-            if (partial) GGML_ASSERT(qrox_dot16_prepare_short(q + offset, input + begin * n + c, end - begin, n));
-            else if (packed_input) qrox_dot16_prepare8(q + offset, input + 8 * (c / 8 * blocks + begin) + c % 8, end - begin);
-            else if (ready) qrox_dot16_prepare(q + offset, input + offset, end - begin);
-            else if (dot) qrox_dot16_bias(q + offset, bias + offset, end - begin);
+            if (partial) {
+                GGML_ASSERT(qrox_dot16_prepare_short(q + offset, input + begin * n + c, end - begin, n));
+            } else if (packed_input) {
+                qrox_dot16_prepare8(q + offset, input + 8 * (c / 8 * blocks + begin) + c % 8, end - begin);
+            } else if (ready) {
+                qrox_dot16_prepare(q + offset, input + offset, end - begin);
+            } else if (dot) {
+                qrox_dot16_bias(q + offset, bias + offset, end - begin);
+            }
         }
         ggml_barrier(p->threadpool);
         const int first = rows / 16 * p->ith / p->nth;
