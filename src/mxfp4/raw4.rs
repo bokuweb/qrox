@@ -188,8 +188,8 @@ unsafe fn shared<
     }
 }
 
-// Modes 7 and 8 are dispatched only on AMD family 1Ah.
-const ORDERED_ZEN5: u8 = 2;
+// Shared jobs on AMD families 19h and 1Ah preserve block order.
+const ORDERED: u8 = 2;
 const PAIRS: u8 = 3;
 
 pub(super) unsafe fn shared_job(
@@ -200,7 +200,7 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
-    shared_dispatch::<true, ORDERED_ZEN5>(w, inputs, outputs, n, k, cols)
+    shared_dispatch::<true, ORDERED>(w, inputs, outputs, n, k, cols)
 }
 
 unsafe fn shared_dispatch<const AUTO: bool, const LAYOUT: u8>(
@@ -397,9 +397,9 @@ unsafe fn project_many<
             ((i / 16) * 17 + 64 * (row % 2)) as u8
         }));
         let mut sums = [_mm_setzero_ps(); N];
-        const { assert!(LAYOUT < ORDERED_ZEN5 || N <= 16) };
-        let transpose = LAYOUT >= ORDERED_ZEN5 && MODE >= 7 && N >= 4;
-        let pair = LAYOUT == PAIRS && MODE >= 7 && N % 4 >= 2;
+        const { assert!(LAYOUT < ORDERED || N <= 16) };
+        let transpose = LAYOUT >= ORDERED && N >= 4;
+        let pair = LAYOUT == PAIRS && N % 4 >= 2;
         let mut tail = _mm256_setzero_ps();
         let mut wide = [_mm512_setzero_ps(); 4];
         for k in (0..K).step_by(4) {
@@ -1152,7 +1152,7 @@ fn profile_queue() {
                                             let kernel = if mode == 25 {
                                                 shared_dispatch::<false, 0>
                                             } else {
-                                                shared_dispatch::<true, 0>
+                                                shared_job
                                             };
                                             kernel(
                                                 w[pos..].as_ptr(),
@@ -1313,8 +1313,8 @@ fn profile_shared_stripes() {
 #[test]
 #[ignore = "AMD four-column ordered accumulation"]
 fn profile_shared_transpose() {
-    if super::raw4_cpu(false) {
-        compare_shared(false, ORDERED_ZEN5);
+    if super::use_raw4() {
+        compare_shared(false, ORDERED);
     }
 }
 
@@ -1322,7 +1322,7 @@ fn profile_shared_transpose() {
 #[test]
 #[ignore]
 fn profile_pairs() {
-    if super::raw4_cpu(false) {
+    if super::use_raw4() {
         compare_shared(false, PAIRS);
     }
 }

@@ -38,10 +38,7 @@ jobs:
         if: ${{ inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}
         run: |
           lscpu | grep -E 'Model name|CPU family'
-          if [[ "${{ inputs.amd_transpose }}" == true && "$(awk '/^cpu family/{print $NF;exit}' /proc/cpuinfo)" != 26 ]]; then
-            echo "::notice::Ordered comparisons require AMD family 1Ah"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          elif ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; then
+          if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; then
             echo "::notice::Skipped AMD AVX-512 measurements on this runner"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
