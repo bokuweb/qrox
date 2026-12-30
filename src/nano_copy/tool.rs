@@ -92,15 +92,17 @@ pub(super) fn draft(
     // The final sampled token is pending, outside h. Only inspect a bounded
     // suffix until we know we are at a tool name in this completion.
     let generated = h.get(prompt..)?;
-    let prefix = if last == CALL {
-        &[][..]
+    let (prefix, before_call) = if last == CALL {
+        (&[][..], generated)
     } else {
         let recent = generated.get(generated.len().saturating_sub(24)..)?;
         let prefix = recent.get(recent.iter().rposition(|&t| t == CALL)? + 1..)?;
         if last == ARGS || prefix.contains(&ARGS) {
             return None;
         }
-        prefix
+        // A tool name may itself contain digits. Only tokens before
+        // the marker can establish a reasoning echo.
+        (prefix, generated.get(..generated.len() - prefix.len() - 1)?)
     };
     let input = h.get(..prompt)?;
     let start = input.iter().rposition(|&t| t == 5)?;
@@ -157,13 +159,13 @@ pub(super) fn draft(
                 s == END || s == TYPE_LAST
             }
         });
-    let direct = generated.is_empty() && last == CALL;
+    let direct = before_call.is_empty();
     let value = if single_integer {
         tail.iter()
             .rposition(|&t| t == 3)
             .and_then(|i| tail.get(i + 1..))
             .and_then(|s| s.strip_suffix(&[4]))
-            .and_then(|s| argument(s, generated, direct, ids))
+            .and_then(|s| argument(s, before_call, direct, ids))
     } else {
         None
     };
@@ -248,6 +250,20 @@ mod tests {
                 3
             );
         }
+        // Add an instruction before the number. The model has selected
+        // the tool but has emitted no reasoning before its marker.
+        h.insert(prompt - 2, SPACE);
+        for (last, key) in [(8801, 7700), (8802, 7701)] {
+            let expected = [ARGS, OPEN, key, COLON, 1055, CLOSE];
+            for cap in 0..=8 {
+                out.fill(-1);
+                let n = cap.min(expected.len());
+                assert_eq!(draft(&h, last, prompt + 1, &ids, &mut out[..cap]), Some(n));
+                assert_eq!(&out[..n], &expected[..n]);
+                assert_eq!(out[n], -1);
+            }
+        }
+        h.remove(prompt - 2);
         h.truncate(prompt);
         h.extend_from_slice(&[1055, 35, CALL, 8800]);
         for (last, key) in [(8801, 7700), (8802, 7701)] {
@@ -260,6 +276,15 @@ mod tests {
                 assert_eq!(out[n], -1);
             }
         }
+        // A digit in the name alone is not an echo in the reasoning.
+        h[prompt] = SPACE;
+        for token in &mut h {
+            if *token == 8800 {
+                *token = 1055;
+            }
+        }
+        assert_eq!(run(&h, 8801, &mut out), Some(4));
+        assert_eq!(&out[..4], &[ARGS, OPEN, 7700, COLON]);
         h.extend_from_slice(&[8801, ARGS]);
         assert_eq!(run(&h, 8801, &mut out), None);
     }
