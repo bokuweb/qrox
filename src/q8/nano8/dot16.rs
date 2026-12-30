@@ -257,8 +257,17 @@ fn profile_chains() {
             _mm512_storeu_ps(out.as_mut_ptr(), sum);
         }
     }
-    for (rows, k) in [(96, 96), (288, 96), (96, 384), (8192, 96), (8192, 128)] {
-        let w: Vec<_> = (0..rows / 16 * k)
+    for (rows, k, banks) in [
+        (96, 96, 1),
+        (288, 96, 1),
+        (96, 384, 1),
+        (8192, 96, 1),
+        (8192, 128, 1),
+        (8192, 96, 8),
+        (4096, 96, 16),
+    ] {
+        let span = rows / 16 * k;
+        let w: Vec<_> = (0..span * banks)
             .map(|i| Tile {
                 quants: core::array::from_fn(|g| {
                     core::array::from_fn(|j| (i * 37 + j * 71 + g * 23) as u8)
@@ -278,16 +287,18 @@ fn profile_chains() {
             .collect();
         let mut base = vec![0.; rows];
         let mut out = vec![0.; rows];
-        unsafe { split::<1>(&w, &x, &mut base) };
+        unsafe { split::<1>(&w[..span], &x, &mut base) };
         let repeat = (32768 / (rows / 16 * k)).max(1);
         let mut samples = [[0u128; 21]; 3];
         for round in 0..24 {
             for j in 0..3 {
                 let m = (j + round) % 3;
                 let f = [split::<1>, split::<2>, split::<4>][m];
+                let start_at = ((round * 3 + j) % banks) * span;
+                let weights = &w[start_at..start_at + span];
                 let start = Instant::now();
                 for _ in 0..repeat {
-                    unsafe { f(&w, &x, black_box(&mut out)) };
+                    unsafe { f(weights, &x, black_box(&mut out)) };
                 }
                 let ns = start.elapsed().as_nanos();
                 if round >= 3 {
@@ -303,6 +314,6 @@ fn profile_chains() {
             t.sort_unstable();
             t[10]
         });
-        std::println!("chains rows={rows} blocks={k} ns={times:?}");
+        std::println!("chains rows={rows} blocks={k} banks={banks} ns={times:?}");
     }
 }
