@@ -2,6 +2,10 @@ name: Nano CPU kernels
 on:
   workflow_dispatch:
     inputs:
+      zen5_dispatch:
+        description: Only verify selected MXFP4 dispatch on AMD family 1Ah
+        type: boolean
+        default: false
       amd_transpose:
         description: Compare ordered two- and four-column MXFP4 accumulation on AMD
         type: boolean
@@ -35,11 +39,15 @@ jobs:
     steps:
       - name: Check CPU before compiling AMD benchmarks
         id: cpu
-        if: ${{ inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}
+        if: ${{ inputs.zen5_dispatch || inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}
         run: |
           lscpu | grep -E 'Model name|CPU family'
           if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; then
             echo "::notice::Skipped AMD AVX-512 measurements on this runner"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "${{ inputs.zen5_dispatch }}" == "true" ]] && ! grep -Eq '^cpu family[[:space:]]*: 26$' /proc/cpuinfo; then
+            echo "::notice::Skipped family 1Ah comparison on this runner"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@v6
@@ -56,7 +64,7 @@ jobs:
         if: steps.cpu.outputs.skip != 'true'
         run: |
           lscpu | grep -E 'Model name|CPU family'
-          if [[ "${{ inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}" == "true" ]]; then
+          if [[ "${{ inputs.zen5_dispatch || inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}" == "true" ]]; then
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
             if [[ "${{ inputs.amd_dot }}" == "true" ]]; then
               ./nano-tests q8::nano --test-threads=1
@@ -64,6 +72,13 @@ jobs:
               exit 0
             fi
             ./nano-tests mxfp4:: --test-threads=1
+            if [[ "${{ inputs.zen5_dispatch }}" == "true" ]]; then
+              for trial in 1 2 3; do
+                ./nano-tests --exact mxfp4::raw4::profile_selected_exponents --ignored --nocapture | tee tuned.log
+                test "$(grep -c '^tuned K=' tuned.log)" -eq 45
+              done
+              exit 0
+            fi
             if [[ "${{ inputs.amd_transpose }}" == "true" ]]; then
               for trial in 1 2 3; do
                 ./nano-tests --exact mxfp4::raw4::profile_shared_exponents --ignored --nocapture | tee exponents.log

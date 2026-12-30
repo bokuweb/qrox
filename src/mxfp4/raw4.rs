@@ -275,14 +275,9 @@ unsafe fn shared_dispatch<
                 (128, 2) => true,
                 _ => false,
             };
-            // Family 19h only. Replication wins for 16-row up jobs at
-            // widths 2 and 4, but slows down wider groups (notably 8).
-            if TUNE && !zen5 && $k == 24 && n == 16 && matches!($n, 2 | 4) {
-                if $n == 2 {
-                    shared::<24, 6, 2, 6, SELECTED, true>(w, inputs, outputs, n)
-                } else {
-                    shared::<24, 6, 4, 6, PAIRS, true>(w, inputs, outputs, n)
-                }
+            // On family 19h the two-column gain was unstable on replay.
+            if TUNE && !zen5 && $k == 24 && n == 16 && $n == 4 {
+                shared::<24, 6, 4, 6, PAIRS, true>(w, inputs, outputs, n)
             } else if TUNE && zen5 && $k == 24 && $n == 7 && n == 16 {
                 // Keep mode 7 for this short up job, including its narrow sums.
                 shared::<24, 6, 7, 7, SELECTED, true>(w, inputs, outputs, n)
