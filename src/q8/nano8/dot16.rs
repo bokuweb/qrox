@@ -370,11 +370,11 @@ unsafe fn fused<const C: usize, const D: usize>(
                     "\nvcvtdq2ps zmm",$d,",zmm",$d,
                     "\nvmulps zmm31,zmm15,dword ptr [",$base,"+32]{{1to16}}",
                     "\nvfmadd231ps zmm",$s,",zmm31,zmm",$d,"\n.endif"),)+
-                "add {w},544","add {x},320","add {tail},{inc}","dec {k}","jnz 2b",
+                "add {w},544","add {x},{step}","add {tail},{inc}","dec {k}","jnz 2b",
                 $(concat!(".if {cols} > ",$s,"\nvmovups zmmword ptr [{y}],zmm",$s,"\nadd {y},{stride}\n.endif"),)+
                 w=inout(reg) w=>_, x=inout(reg) x=>_, tail=inout(reg) x.add(C.min(8)*blocks)=>_,
                 y=inout(reg)y=>_, stride=in(reg)stride*4, k=inout(reg)blocks=>_,
-                dist=const D*544, inc=const C.saturating_sub(8)*40, cols=const C,
+                step=const (if C<8 {C} else {8})*40, dist=const D*544, inc=const C.saturating_sub(8)*40, cols=const C,
                 out("zmm0") _,out("zmm1") _,out("zmm2") _,out("zmm3") _,
                 out("zmm4") _,out("zmm5") _,out("zmm6") _,out("zmm7") _,
                 out("zmm8") _,out("zmm9") _,out("zmm10") _,out("zmm11") _,
