@@ -47,6 +47,7 @@ extern "C" {
 const D: usize = 128;
 const H: usize = 8;
 unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
+    let threads = std::env::var("GDP_THREADS").ok().and_then(|x|x.parse().ok()).unwrap_or(1);
     let slots = lengths.len();
     let t = 3 * lengths.iter().max().unwrap();
     let n = H * t * slots;
@@ -108,15 +109,16 @@ unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
     let out = ggml_gated_delta_net_ext(ctx, q, k, v, g, b, state, pk, pv, gb, rep, replay && t > 3);
     let graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, out);
-    let mut times = [vec![], vec![]];
+    let mut times = [vec![], vec![], vec![]];
     let mut reference = Vec::new();
     for round in 0..13 {
-        for mode in [round % 2, 1 - round % 2] {
+        for mode in [0, 1 + round % 2, 2 - round % 2] {
             let params = &mut (*out.cast::<TensorPrefix>()).params;
             assert_eq!(params[0], 1);
-            params[3] = if mode == 1 { 0x47445033 } else { 0 };
+            params[12] = i32::from(mode == 2);
+            params[3] = if mode != 0 { 0x47445033 } else { 0 };
             for (i, &len) in lengths.iter().enumerate() {
-                params[4 + i] = if mode == 1 && replay {
+                params[4 + i] = if mode != 0 && replay {
                     (3 * len) as i32
                 } else {
                     0
@@ -125,7 +127,7 @@ unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
             // Poison both output and state before each execution.
             std::ptr::write_bytes(ggml_get_data(out).cast::<u32>(), 0xff, D * n + size);
             let start = Instant::now();
-            assert_eq!(ggml_graph_compute_with_ctx(ctx, graph, 1), 0);
+            assert_eq!(ggml_graph_compute_with_ctx(ctx, graph, threads), 0);
             if round > 0 {
                 times[mode].push(start.elapsed().as_nanos());
             }
@@ -146,13 +148,13 @@ unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
             }
         }
     }
-    let [a, b] = times.map(|mut x| {
+    let [a, b, c] = times.map(|mut x| {
         x.sort();
         x[x.len() / 2] as f64 / 1000.
     });
     println!(
-        "{lengths:?} replay={replay} imported={imported} base={a:.1}us gdp={b:.1}us {:.2}x",
-        a / b
+        "{lengths:?} replay={replay} imported={imported} base={a:.1}us gdp={b:.1}us tile={c:.1}us {:.2}x",
+        b / c
     );
     ggml_free(ctx);
 }
@@ -163,6 +165,8 @@ fn main() {
         run(&[1; 8], false, false);
         run(&[1; 8], true, false);
         run(&[8; 8], false, false);
+        run(&[8, 1, 1, 1, 1, 1, 1, 1], true, false);
+        run(&[1, 3, 2, 3, 2, 2, 1, 1], true, false);
         run(&[15, 15, 1, 1, 1, 1, 1, 1], true, false);
         run(&[1, 2, 4, 3], true, true);
     }
