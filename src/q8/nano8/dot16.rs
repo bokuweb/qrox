@@ -3,22 +3,25 @@
 use super::*;
 
 #[repr(C, align(32))]
-pub(super) struct Tile {
-    quants: [[u8; 64]; 8],
-    scales: [u16; 16],
+// Two consecutive blocks share one cache line of scales. Every 64-byte
+// quant load stays aligned for cache-line-aligned ggml storage. The ABI
+// also accepts 32-byte alignment, so keep using unaligned load intrinsics.
+pub(super) struct Pair {
+    quants: [[[u8; 64]; 8]; 2],
+    scales: [[u16; 16]; 2],
 }
-const _: () = assert!(core::mem::size_of::<Tile>() == 34 * 16);
+const _: () = assert!(core::mem::size_of::<Pair>() == 34 * 16 * 2);
 
 pub(in crate::q8) unsafe fn pack(src: *const Block, dst: *mut u8, rows: usize, blocks: usize) {
     for p in 0..rows / 16 {
         for k in 0..blocks {
-            let t = dst.cast::<Tile>().add(p * blocks + k);
+            let t = dst.cast::<Pair>().add((p * blocks + k) / 2);
             for r in 0..16 {
                 let b = &*src.add((16 * p + r) * blocks + k);
-                (*t).scales[r] = u16::from_le_bytes(b.scale);
+                (*t).scales[k % 2][r] = u16::from_le_bytes(b.scale);
                 for g in 0..8 {
                     let a = b.values.as_ptr().add(g * 4).cast::<u32>().read_unaligned();
-                    core::ptr::addr_of_mut!((*t).quants[g])
+                    core::ptr::addr_of_mut!((*t).quants[k % 2][g])
                         .cast::<u32>()
                         .add(r)
                         .write(a ^ 0x80808080);
@@ -58,7 +61,7 @@ impl Input for DotInput {
 
 #[inline(always)]
 unsafe fn tile<const C: usize, T: Input>(
-    w: *const Tile,
+    w: *const Pair,
     x: *const T,
     bias: *const i32,
     y: *mut f32,
@@ -66,24 +69,28 @@ unsafe fn tile<const C: usize, T: Input>(
     blocks: usize,
 ) {
     let mut sums = [_mm512_setzero_ps(); C];
-    for k in 0..blocks {
-        let t = &*w.add(k);
-        let mut dot = [_mm512_setzero_si512(); C];
-        for c in 0..C {
-            dot[c] = _mm512_set1_epi32((*x.add(c * blocks + k)).correction(bias, c * blocks + k));
-        }
-        for g in 0..8 {
-            let v = _mm512_loadu_si512(t.quants[g].as_ptr().cast());
+    for pair in 0..blocks / 2 {
+        let t = &*w.add(pair);
+        for i in 0..2 {
+            let k = pair * 2 + i;
+            let mut dot = [_mm512_setzero_si512(); C];
             for c in 0..C {
-                let b = &*x.add(c * blocks + k);
-                let q = b.words().add(g).read_unaligned();
-                dot[c] = _mm512_dpbusd_epi32(dot[c], v, _mm512_set1_epi32(q));
+                dot[c] =
+                    _mm512_set1_epi32((*x.add(c * blocks + k)).correction(bias, c * blocks + k));
             }
-        }
-        let scales = _mm512_cvtph_ps(_mm256_load_si256(t.scales.as_ptr().cast()));
-        for c in 0..C {
-            let d = _mm512_mul_ps(scales, _mm512_set1_ps((*x.add(c * blocks + k)).scale()));
-            sums[c] = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(dot[c]), sums[c]);
+            for g in 0..8 {
+                let v = _mm512_loadu_si512(t.quants[i][g].as_ptr().cast());
+                for c in 0..C {
+                    let b = &*x.add(c * blocks + k);
+                    let q = b.words().add(g).read_unaligned();
+                    dot[c] = _mm512_dpbusd_epi32(dot[c], v, _mm512_set1_epi32(q));
+                }
+            }
+            let scales = _mm512_cvtph_ps(_mm256_load_si256(t.scales[i].as_ptr().cast()));
+            for c in 0..C {
+                let d = _mm512_mul_ps(scales, _mm512_set1_ps((*x.add(c * blocks + k)).scale()));
+                sums[c] = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(dot[c]), sums[c]);
+            }
         }
     }
     for c in 0..C {
@@ -102,7 +109,7 @@ pub(in crate::q8) unsafe fn project<T: Input>(
     cols: usize,
 ) {
     for p in 0..rows / 16 {
-        let t = w.cast::<Tile>().add(p * blocks);
+        let t = w.cast::<Pair>().add(p * (blocks / 2));
         let mut c = 0;
         macro_rules! run {
             ($n:literal) => {
