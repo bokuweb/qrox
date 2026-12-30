@@ -313,6 +313,7 @@ fn layer_routes(line: &str) -> io::Result<Option<(u64, u64)>> {
 // Account for each layer independently, even when two graphs have equal width.
 #[derive(Debug, Default)]
 struct Step {
+    padding: u64,
     widths: Vec<u64>,
     experts: u64,
     decode_us: u64,
@@ -325,7 +326,25 @@ fn steps(reader: impl BufRead) -> io::Result<Vec<Step>> {
     let mut layers = 0;
     for line in reader.lines() {
         let line = line?;
-        if let Some((n, count)) = layer_routes(&line)? {
+        if let Some((_, info)) = line.split_once("QROX_NANO_RAGGED ") {
+            let mut fields = info.split_ascii_whitespace();
+            let mut next = || fields.next()?.parse::<u64>().ok();
+            let real = next().ok_or_else(invalid)?;
+            let slots = next().ok_or_else(invalid)?;
+            let width = next().ok_or_else(invalid)?;
+            if fields.next().is_some()
+                || !(2..=8).contains(&slots)
+                || !(2..=32).contains(&width)
+                || !(slots + width - 1..slots * width).contains(&real)
+                || slots * width > 4 * real
+            {
+                return Err(invalid());
+            }
+            step.padding = step
+                .padding
+                .checked_add(slots * width - real)
+                .ok_or_else(invalid)?;
+        } else if let Some((n, count)) = layer_routes(&line)? {
             if layers == 0 {
                 step.widths.push(n);
             } else if step.widths.last() != Some(&n) {
@@ -352,7 +371,7 @@ fn steps(reader: impl BufRead) -> io::Result<Vec<Step>> {
             rows.push(std::mem::take(&mut step));
         }
     }
-    if rows.is_empty() || !step.widths.is_empty() {
+    if rows.is_empty() || !step.widths.is_empty() || step.padding != 0 {
         return Err(invalid());
     }
     Ok(rows)
@@ -411,16 +430,19 @@ fn decode_weights(rows: &[Step], mut prompt: u64) -> io::Result<DecodeWeights> {
 fn decode_weights_respects_complete_prompt_steps() {
     let rows = [
         Step {
+            padding: 0,
             widths: vec![1, 2],
             experts: 710,
             decode_us: 10,
         },
         Step {
+            padding: 0,
             widths: vec![3],
             experts: 600,
             decode_us: 20,
         },
         Step {
+            padding: 0,
             widths: vec![2, 4],
             experts: 1000,
             decode_us: 30,
@@ -450,8 +472,13 @@ fn step_trace_counts_graphs_and_requires_complete_layers() {
     assert_eq!(rows[1].widths, [2, 14]);
     assert_eq!(rows[1].experts, 72 * 28);
     assert_eq!(rows[1].decode_us, 4321);
+    let padded = format!("QROX_NANO_RAGGED 14 4 5\n{full}{full}");
+    let rows = steps(padded.as_bytes()).unwrap();
+    assert_eq!((rows[0].padding, rows[1].padding), (6, 0));
     for invalid in [
         format!("{full}{short}"),
+        format!("{full}QROX_NANO_RAGGED 14 4 5\n"),
+        format!("QROX_NANO_RAGGED 14 4 3\n{full}"),
         format!("{short}{end}"),
         full.replacen("14 60 140", "13 60 130", 1),
         full.lines().skip(1).collect::<Vec<_>>().join("\n"),
@@ -782,6 +809,21 @@ fn main() -> io::Result<()> {
             gib(d.expert_bytes()),
             gib(d.q8_bytes() + d.expert_bytes())
         );
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--padding") {
+        let rows = steps(io::stdin().lock())?;
+        println!("step graphs columns extra_recurrent_columns decode_us");
+        for (i, step) in rows.iter().enumerate() {
+            println!(
+                "{} {} {} {} {}",
+                i + 1,
+                step.widths.len(),
+                step.widths.iter().sum::<u64>(),
+                step.padding,
+                step.decode_us
+            );
+        }
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("--steps") {

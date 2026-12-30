@@ -1174,12 +1174,15 @@ fn nano_prefix_fanout() -> Result<()> {
 fn nano_group_replay() -> Result<()> {
     let launcher = nano_launcher()?;
     let seq = [100, 101, 4, 9, 64925, 32, 3745, 1328, 1557, 1055, 1125, 2];
-    for (group, checkpoints, align) in [
-        ("0", "32", "0"),
-        ("1", "32", "0"),
-        ("1", "0", "0"),
-        ("0", "0", "0"),
-        ("1", "0", "refill"),
+    for (group, checkpoints, align, ragged) in [
+        ("0", "32", "0", "0"),
+        ("1", "32", "0", "0"),
+        ("1", "0", "0", "0"),
+        ("0", "0", "0", "0"),
+        ("1", "0", "refill", "0"),
+        ("1", "0", "0", "1"),
+        ("0", "0", "0", "1"),
+        ("1", "0", "refill", "1"),
     ] {
         let sparse = align == "refill";
         let has_draft = |i: usize| if sparse { i == 0 } else { i % 2 == 0 };
@@ -1193,6 +1196,7 @@ fn nano_group_replay() -> Result<()> {
             .env("QROX_NANO_COPY", "7")
             .env("QROX_NANO_REPLAY", "1")
             .env("QROX_NANO_GROUP", group)
+            .env("QROX_NANO_RAGGED", ragged)
             .env("LLAMA_ARG_CTX_CHECKPOINTS", checkpoints)
             .env("QROX_NANO_QUEUE", "1")
             .env("QROX_NANO_MXFP4", "1")
@@ -1251,7 +1255,7 @@ fn nano_group_replay() -> Result<()> {
                 }),
             )?;
             eprintln!(
-                "group={group} checkpoints={checkpoints} align={align} reject={reject} elapsed={:?}",
+                "group={group} checkpoints={checkpoints} align={align} ragged={ragged} reject={reject} elapsed={:?}",
                 start.elapsed()
             );
             let replies = batch.as_array().unwrap();
@@ -1274,7 +1278,9 @@ fn nano_group_replay() -> Result<()> {
         // prompt checkpoints the last four tokens stay in the first graph.
         // Recurrent draft rollback must still work on a partial hit.
         let widths = trace.join().unwrap();
-        let verify = if sparse {
+        let verify = if ragged == "1" && !sparse {
+            vec![36]
+        } else if sparse {
             vec![7, 8]
         } else if group == "1" {
             vec![4, 32]

@@ -61,6 +61,7 @@ if [[ $old == d82eafcacea2ac1024d610dc7138916dcb8b4a0a ||
       $old == 5ab1e691961aa05699342676ebcdc74247e40e95 ||
       $old == bb381c232388bb7e6df595881a30cf186d1754a5 ||
       $old == 0bd431978765436fe303936dbd0cd98c4f4efcfe ||
+      $old == ff69fea806fa902b45fff07e58497ed7859f83f2 ||
       $old == 35c7a29c867cb8c06adcee9b69810baab442bd31 ||
       $old == 3cabb4d5eb6ff4c57aea611d99ed8233227f243e ||
       $old == 359f6ad0b3b813f3e647311c52071e783b31cbf3 ||

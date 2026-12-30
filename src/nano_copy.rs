@@ -1222,6 +1222,40 @@ pub fn refill_depth(lengths: &[usize]) -> usize {
     extra_depth(lengths, minimum, 2, 6)
 }
 
+/// Largest common upper bound keeping total recurrent work within twice
+/// the useful positions. Include the mandatory target position per slot.
+pub fn capped_depth(lengths: &[usize]) -> usize {
+    if lengths.len() > 8 || lengths.iter().any(|&n| n > 31) {
+        return 0;
+    }
+    let mut cap = lengths.iter().copied().max().unwrap_or(0);
+    while cap > 0
+        && (cap + 1) * lengths.len() > 2 * lengths.iter().map(|&x| x.min(cap) + 1).sum::<usize>()
+    {
+        cap -= 1;
+    }
+    cap
+}
+
+/// # Safety
+/// lengths points to count readable draft lengths for 1..=8 slots.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_capped_depth(lengths: *const usize, count: usize) -> usize {
+    if !(1..=8).contains(&count) {
+        return 0;
+    }
+    capped_depth(core::slice::from_raw_parts(lengths, count))
+}
+
+#[test]
+fn cap_includes_target_and_retains_shorter_drafts() {
+    assert_eq!(capped_depth(&[14, 14, 0, 0, 0, 0, 0, 0]), 2);
+    assert_eq!(capped_depth(&[31, 0]), 31);
+    assert_eq!(capped_depth(&[31, 1, 0, 0]), 3);
+    assert_eq!(capped_depth(&[0; 8]), 0);
+    assert_eq!(capped_depth(&[32]), 0);
+}
+
 fn extra_depth(lengths: &[usize], minimum: usize, floor: usize, threshold: usize) -> usize {
     let mut counts = [0usize; 32];
     for &n in lengths {
@@ -1408,4 +1442,106 @@ fn whole_prefix_avoids_repeated_short_splits_without_cutting_the_tail() {
     assert_eq!(whole_prefix(&[5, 43, 29], 32, 512), 3);
     assert_eq!(whole_prefix(&[43, 5], 0, 512), 2);
     assert_eq!(whole_prefix(&[], 32, 512), 0);
+}
+
+/// Build row maps for a rectangular recurrent kernel on compact verification
+/// batches. The dummy suffix repeats the last input of its own slot. Only
+/// real positions are emitted or replayed. Zero selects normal splitting.
+///
+/// # Safety
+/// lengths has count elements. expand and compact are separate writable
+/// buffers of 256 i32s each, disjoint from lengths.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_rows(
+    lengths: *const u32,
+    count: usize,
+    tail: usize,
+    capacity: usize,
+    expand: *mut i32,
+    compact: *mut i32,
+) -> usize {
+    if !(2..=8).contains(&count) {
+        return 0;
+    }
+    let lens = core::slice::from_raw_parts(lengths, count);
+    let width = lens.iter().copied().max().unwrap() as usize;
+    if width > tail.min(32) || width * count > capacity || lens.contains(&0) {
+        return 0;
+    }
+    let total = lens.iter().map(|&n| n as usize).sum::<usize>();
+    if total == width * count || width * count > 4 * total {
+        return 0;
+    }
+    let mut base = 0;
+    for (slot, &n) in lens.iter().enumerate() {
+        let n = n as usize;
+        for t in 0..width {
+            let row = slot * width + t;
+            *expand.add(row) = (base + t.min(n - 1)) as i32;
+            if t < n {
+                *compact.add(base + t) = row as i32;
+            }
+        }
+        base += n;
+    }
+    width
+}
+
+#[test]
+fn recurrent_rows_preserve_all_real_positions() {
+    let mut expand = [-1; 256];
+    let mut compact = [-1; 256];
+    for lengths in [
+        &[1, 1, 1, 1, 1, 1, 15, 15][..],
+        &[8, 1, 1, 1, 1, 1],
+        &[2, 5, 1, 3],
+        &[32, 31],
+    ] {
+        let width = unsafe {
+            qrox_nano_rows(
+                lengths.as_ptr(),
+                lengths.len(),
+                32,
+                256,
+                expand.as_mut_ptr(),
+                compact.as_mut_ptr(),
+            )
+        };
+        assert_eq!(width, *lengths.iter().max().unwrap() as usize);
+        let mut base = 0;
+        for (slot, &n) in lengths.iter().enumerate() {
+            for t in 0..width {
+                assert_eq!(
+                    expand[slot * width + t] as usize,
+                    base + t.min(n as usize - 1)
+                );
+                if t < n as usize {
+                    assert_eq!(compact[base + t] as usize, slot * width + t);
+                }
+            }
+            base += n as usize;
+        }
+    }
+    for lengths in [
+        &[1, 1][..],
+        &[1, 0],
+        &[2, 33],
+        &[32, 1, 1, 1, 1, 1, 1, 1],
+        &[1],
+        &[1; 9],
+    ] {
+        assert_eq!(
+            unsafe {
+                qrox_nano_rows(
+                    lengths.as_ptr(),
+                    lengths.len(),
+                    32,
+                    256,
+                    expand.as_mut_ptr(),
+                    compact.as_mut_ptr(),
+                )
+            },
+            0
+        );
+    }
 }

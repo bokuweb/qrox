@@ -1,6 +1,7 @@
 //! Replay greedy COPY on two lines of decimal token IDs (prompt, completion).
 //! Pass --checkpoint to model a full state restore on a rejected draft.
 //! With --group, concatenate prompt/completion pairs, one per concurrent slot.
+//! --ragged N also estimates merged graphs and extra recurrent positions.
 //! --refill N starts the next waiting pair on the step after a slot finishes.
 //! Never expose future output to the drafter. No model or server needed.
 use qrox::nano_copy::continuation;
@@ -127,7 +128,31 @@ fn refill_keeps_live_requests_and_drains_in_order() {
     assert_eq!(next, 6);
 }
 
+fn merged_width(lengths: &[u32]) -> usize {
+    let mut expand = [0; 256];
+    let mut compact = [0; 256];
+    // At most 8 sequences of width <= 32. Use the server's padding limit.
+    unsafe {
+        qrox::nano_copy::qrox_nano_rows(
+            lengths.as_ptr(),
+            lengths.len(),
+            32,
+            256,
+            expand.as_mut_ptr(),
+            compact.as_mut_ptr(),
+        )
+    }
+}
+
+#[test]
+fn ragged_width_tracks_server_fallback() {
+    assert_eq!(merged_width(&[1, 1, 1, 1, 8, 8, 8, 8]), 8);
+    assert_eq!(merged_width(&[1, 1, 1, 1, 1, 1, 1, 8]), 0);
+    assert_eq!(merged_width(&[8, 8]), 0);
+}
+
 fn replay_groups(
+    ragged: bool,
     limit: usize,
     input: &str,
     ids: &[i32; 1110],
@@ -151,7 +176,12 @@ fn replay_groups(
     if slots.is_empty() || limit == 0 {
         return Err("no slots".into());
     }
-    for policy in ["independent", "minimum", "group", "gain", "refill"] {
+    for policy in ["independent", "minimum", "group", "gain", "refill", "cap2"] {
+        if !ragged && policy.starts_with("cap") {
+            continue;
+        }
+
+        let (mut padding, mut saved) = (0usize, 0u32);
         let mut finished = vec![0; slots.len()];
         let mut pos: Vec<_> = slots.iter().map(|s| s.1).collect();
         let (mut steps, mut graphs, mut positions, mut accepted, mut rejected) = (0, 0, 0, 0, 0);
@@ -182,14 +212,23 @@ fn replay_groups(
             } else {
                 qrox::nano_copy::group_depth(&lengths)
             };
+            let cap = if policy == "cap2" {
+                qrox::nano_copy::capped_depth(&lengths)
+            } else {
+                usize::MAX
+            };
             let mut widths = 0u32;
-            for (i, n, buf) in drafts {
+            let mut rows = [0; 8];
+            for (slot, (i, n, buf)) in drafts.into_iter().enumerate() {
                 let keep = match policy {
-                    "independent" => n,
+                    "independent" | "cap2" => n.min(cap),
                     "group" | "gain" | "refill" if n >= group => group,
                     _ => minimum,
                 };
                 widths |= 1 << keep;
+                if ragged {
+                    rows[slot] = (keep + 1) as u32;
+                }
                 let target = &slots[i].0[pos[i] + 1..];
                 let hit = buf[..keep]
                     .iter()
@@ -204,9 +243,20 @@ fn replay_groups(
                 rejected += keep - hit;
                 positions += keep + 1;
             }
+            if ragged {
+                let rows = &rows[..lengths.len()];
+                let width = merged_width(rows);
+                if width != 0 {
+                    saved += widths.count_ones() - 1;
+                    padding += width * rows.len() - rows.iter().sum::<u32>() as usize;
+                }
+            }
             refill(&mut active, &finished, &mut next);
             graphs += widths.count_ones();
             steps += 1;
+        }
+        if ragged {
+            print!("graphs={} saved={saved} padding={padding} ", graphs - saved);
         }
         println!("{policy} steps={steps} widths={graphs} positions={positions} accepted={accepted} rejected={rejected} finished={finished:?}");
     }
@@ -235,7 +285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let checkpoint = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => false,
         args if matches!(args, [flag] if flag == "--group")
-            || matches!(args, [flag, _] if flag == "--refill") =>
+            || matches!(args, [flag, _] if flag == "--refill" || flag == "--ragged") =>
         {
             let limit = match args {
                 [_, n] => n
@@ -249,13 +299,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("cost policy requires single-slot replay".into());
             }
             return replay_groups(
+                args[0] == "--ragged",
                 limit,
                 &std::io::read_to_string(std::io::stdin())?,
                 ids.as_ref().unwrap_or(&[-1; 1110]),
             );
         }
         [flag] if flag == "--checkpoint" => true,
-        _ => return Err("usage: nano_replay [--checkpoint | --group | --refill N]".into()),
+        _ => {
+            return Err(
+                "usage: nano_replay [--checkpoint | --group | --refill N | --ragged N]".into(),
+            )
+        }
     };
     let input = std::io::read_to_string(std::io::stdin())?;
     let mut lines = input.lines();

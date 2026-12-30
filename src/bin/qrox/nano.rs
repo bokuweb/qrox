@@ -160,9 +160,14 @@ pub fn serve(file: &str, slots: Option<String>, extra: Option<Vec<String>>) -> i
     configure_kv(
         &mut cmd,
         n,
-        ["QROX_NANO_PREFIX", "QROX_NANO_GROUP", "QROX_NANO_WHOLE"]
-            .iter()
-            .any(|&k| enabled(k)),
+        [
+            "QROX_NANO_PREFIX",
+            "QROX_NANO_GROUP",
+            "QROX_NANO_WHOLE",
+            "QROX_NANO_RAGGED",
+        ]
+        .iter()
+        .any(|&k| enabled(k)),
         std::env::var_os("LLAMA_ARG_KV_UNIFIED").is_some(),
         extra.as_deref().unwrap_or_default(),
     );
