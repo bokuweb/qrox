@@ -188,6 +188,9 @@ unsafe fn shared<
     }
 }
 
+// Modes 7 and 8 are dispatched only on AMD family 1Ah.
+const ORDERED_ZEN5: u8 = 2;
+
 pub(super) unsafe fn shared_job(
     w: *const u8,
     inputs: *const *const Block,
@@ -196,7 +199,7 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
-    shared_dispatch::<true, 0>(w, inputs, outputs, n, k, cols)
+    shared_dispatch::<true, ORDERED_ZEN5>(w, inputs, outputs, n, k, cols)
 }
 
 unsafe fn shared_dispatch<const AUTO: bool, const LAYOUT: u8>(
@@ -393,6 +396,8 @@ unsafe fn project_many<
             ((i / 16) * 17 + 64 * (row % 2)) as u8
         }));
         let mut sums = [_mm_setzero_ps(); N];
+        const { assert!(LAYOUT != ORDERED_ZEN5 || N <= 16) };
+        let transpose = LAYOUT == ORDERED_ZEN5 && MODE >= 7 && N >= 4;
         let mut wide = [_mm512_setzero_ps(); 4];
         for k in (0..K).step_by(4) {
             // PF=0 is the original policy. Other policies skip hints (1)
@@ -538,7 +543,7 @@ unsafe fn project_many<
             // Each lane is a four-row vector. Transpose four columns of
             // those vectors so one ZMM addition advances all four sums in
             // the original block order. Keep incomplete groups narrow.
-            let grouped = if LAYOUT == 2 { N / 4 } else { 0 };
+            let grouped = if transpose { N / 4 } else { 0 };
             for g in 0..grouped {
                 let [a, b, c, d] = core::array::from_fn(|j| terms_for(4 * g + j));
                 let ab02 = _mm512_shuffle_f32x4::<0x88>(a, b);
@@ -562,7 +567,7 @@ unsafe fn project_many<
                 sums[col] = sum;
             }
         }
-        if LAYOUT == 2 {
+        if transpose {
             for (dst, acc) in sums.chunks_exact_mut(4).zip(wide) {
                 _mm512_storeu_ps(dst.as_mut_ptr().cast(), acc);
             }
@@ -1282,7 +1287,9 @@ fn profile_shared_stripes() {
 #[test]
 #[ignore = "AMD four-column ordered accumulation"]
 fn profile_shared_transpose() {
-    compare_shared(false, 2);
+    if super::raw4_cpu(false) {
+        compare_shared(false, ORDERED_ZEN5);
+    }
 }
 
 #[cfg(test)]
@@ -1330,7 +1337,7 @@ fn compare_shared(narrow: bool, layout: u8) {
                                         let kernel = if mode == 0 {
                                             shared_dispatch::<true, 0>
                                         } else if layout == 2 {
-                                            shared_dispatch::<true, 2>
+                                            shared_job
                                         } else {
                                             shared_dispatch::<true, 1>
                                         };
@@ -1352,7 +1359,7 @@ fn compare_shared(narrow: bool, layout: u8) {
                                             cols
                                         ));
                                     } else if mode == 1 {
-                                        assert!(super::qrox_nano_shared_job(
+                                        assert!(shared_dispatch::<true, 0>(
                                             expert[r * K * 17..].as_ptr(),
                                             inputs.as_ptr(),
                                             ptrs.as_ptr(),

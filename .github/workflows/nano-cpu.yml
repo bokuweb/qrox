@@ -37,7 +37,7 @@ jobs:
         id: cpu
         if: ${{ inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}
         run: |
-          lscpu | grep 'Model name'
+          lscpu | grep -E 'Model name|CPU family'
           if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; then
             echo "::notice::Skipped AMD AVX-512 measurements on this runner"
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -55,7 +55,7 @@ jobs:
       - name: Check native kernels and time synthetic projections
         if: steps.cpu.outputs.skip != 'true'
         run: |
-          lscpu | grep 'Model name'
+          lscpu | grep -E 'Model name|CPU family'
           if [[ "${{ inputs.amd_transpose || inputs.amd_queue || inputs.amd_raw || inputs.amd_dot }}" == "true" ]]; then
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
             if [[ "${{ inputs.amd_dot }}" == "true" ]]; then
