@@ -425,6 +425,11 @@ pub fn matvec_stream<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) ->
     }
 }
 
+/// Request one line in four, four two-row groups ahead for down.
+pub fn matvec_sparse_down(w: &[u8], x: &[Input; 2], y: &mut [f32]) -> bool {
+    matvec_blocks4_impl::<2, false, false, 4, 4, 256>(w, x, y)
+}
+
 /// Optionally gather just the activation bytes once per projection so each
 /// 512-bit VNNI operand occupies one cache line despite Input's 292-byte stride.
 pub fn matvec_blocks4_layout<const K: usize, const ALIGNED: bool>(
