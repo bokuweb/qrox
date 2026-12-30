@@ -1614,6 +1614,65 @@ fn bounded_depth(lengths: &[usize], ratio: usize) -> usize {
     cap
 }
 
+/// Drop at most three speculative positions when this saves an eight-column
+/// panel. Every slot retains its mandatory target. Tied drafts stay tied.
+pub fn panel_depth(lengths: &[usize]) -> usize {
+    if lengths.len() > 8 || lengths.iter().any(|&n| n > 31) {
+        return 0;
+    }
+    let max = lengths.iter().copied().max().unwrap_or(0);
+    let tail = (lengths.len() + lengths.iter().sum::<usize>()) % 8;
+    if lengths.len() < 2 || !(1..=3).contains(&tail) {
+        return max;
+    }
+    for cap in (max.saturating_sub(tail)..max).rev() {
+        let removed = lengths.iter().map(|n| n.saturating_sub(cap)).sum::<usize>();
+        if removed >= tail {
+            return if removed <= 3 { cap } else { max };
+        }
+    }
+    max
+}
+
+/// # Safety
+/// lengths points to count readable draft lengths for 1..=8 slots.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_panel_depth(lengths: *const usize, count: usize) -> usize {
+    if !(1..=8).contains(&count) {
+        return 0;
+    }
+    panel_depth(core::slice::from_raw_parts(lengths, count))
+}
+
+#[test]
+fn trim_only_when_a_panel_is_saved() {
+    assert_eq!(panel_depth(&[8]), 8);
+    assert_eq!(panel_depth(&[7, 0]), 6);
+    assert_eq!(panel_depth(&[1, 0, 0, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(panel_depth(&[5, 4]), 3);
+    assert_eq!(panel_depth(&[3, 3]), 3);
+    assert_eq!(panel_depth(&[4, 4, 4, 4, 0]), 4);
+    assert_eq!(panel_depth(&[32, 1]), 0);
+    for slots in 2..=8 {
+        for k in 1..slots {
+            for hi in 0..=31 {
+                for lo in 0..=hi {
+                    let mut ns = [lo; 8];
+                    ns[..k].fill(hi);
+                    let ns = &ns[..slots];
+                    let cap = panel_depth(ns);
+                    let rows = |c| slots + ns.iter().map(|&n| n.min(c)).sum::<usize>();
+                    assert!(cap <= hi && rows(hi) - rows(cap) <= 3);
+                    if cap < hi {
+                        assert_eq!(rows(hi).div_ceil(8), rows(cap).div_ceil(8) + 1);
+                        assert_eq!(rows(hi).div_ceil(8), rows(cap + 1).div_ceil(8));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// # Safety
 /// lengths points to count readable draft lengths for 1..=8 slots.
 #[no_mangle]

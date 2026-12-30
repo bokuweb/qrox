@@ -227,6 +227,7 @@ fn replay_groups(
         "cap2",
         "cap4",
         "cap8",
+        "cap8-panel",
     ] {
         if !ragged && policy.starts_with("cap") {
             continue;
@@ -272,7 +273,9 @@ fn replay_groups(
             } else {
                 qrox::nano_copy::group_depth(&lengths)
             };
-            let cap = if policy == "cap4" {
+            let cap = if policy == "cap8-panel" {
+                qrox::nano_copy::panel_depth(&lengths)
+            } else if policy == "cap4" {
                 qrox::nano_copy::merged_depth(&lengths)
             } else if policy == "cap2" {
                 qrox::nano_copy::capped_depth(&lengths)
@@ -283,7 +286,7 @@ fn replay_groups(
             let mut rows = [0; 8];
             for (slot, (i, n, buf)) in drafts.into_iter().enumerate() {
                 let keep = match policy {
-                    "independent" | "cap2" | "cap4" | "cap8" => n.min(cap),
+                    "independent" | "cap2" | "cap4" | "cap8" | "cap8-panel" => n.min(cap),
                     "group" | "gain" | "refill" if n >= group => group,
                     _ => minimum,
                 };
@@ -307,7 +310,14 @@ fn replay_groups(
             }
             if ragged {
                 let rows = &rows[..lengths.len()];
-                let width = merged_width(rows, if policy == "cap8" { 8 } else { 4 });
+                let width = merged_width(
+                    rows,
+                    if matches!(policy, "cap8" | "cap8-panel") {
+                        8
+                    } else {
+                        4
+                    },
+                );
                 record_widths(rows, width != 0, &mut counts);
                 if width != 0 {
                     saved += widths.count_ones() - 1;

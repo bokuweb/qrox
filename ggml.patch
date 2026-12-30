@@ -186,7 +186,7 @@ index 97608ef..d31ef9f 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..931f7f3 100644
+index c91ab11..e7a5526 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -494,12 +494,13 @@ index c91ab11..931f7f3 100644
          const int32_t n_rows = verify_h_rows[seq_id];
          if (n_rows <= 0) {
              return;
-@@ -2520,12 +2707,53 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2520,12 +2707,55 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      }
  };
  
 +extern "C" size_t qrox_nano_consensus(const llama_token *, size_t, llama_token, llama_token *, size_t);
 +extern "C" size_t qrox_nano_anchored(const llama_token *, size_t, llama_token, llama_token *, size_t);
++extern "C" size_t qrox_nano_panel_depth(const size_t *, size_t);
 +extern "C" size_t qrox_nano_bounded_depth(const size_t *, size_t, size_t);
 +extern "C" size_t qrox_nano_refill_depth(const size_t *, size_t);
 +extern "C" size_t qrox_nano_gain_depth(const size_t *, size_t);
@@ -520,6 +521,7 @@ index c91ab11..931f7f3 100644
 +    int cost_pct = -1;
 +    std::vector<qrox_copy_window> windows;
 +    size_t capped_copy = 0;
++    bool panel_copy = false;
 +    bool refill_copy = false;
 +    bool gain_copy = false;
 +    std::vector<size_t> group_lengths;
@@ -548,7 +550,7 @@ index c91ab11..931f7f3 100644
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2762,48 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2764,49 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
@@ -561,7 +563,8 @@ index c91ab11..931f7f3 100644
 +                std::string(std::getenv("QROX_NANO_RAGGED")) == "1") {
 +            if (std::string(align) == "cap2") capped_copy = 2;
 +            if (std::string(align) == "cap4") capped_copy = 4;
-+            if (std::string(align) == "cap8") capped_copy = 8;
++            panel_copy = std::string(align) == "cap8-panel";
++            if (panel_copy || std::string(align) == "cap8") capped_copy = 8;
 +        }
 +        if (capped_copy || gain_copy || refill_copy || (nano_copy && align && std::string(align) == "group")) group_lengths.resize(n_seq);
 +        align_copy = !group_lengths.empty() || split_tools || (nano_copy && align && std::string(align) == "1");
@@ -599,7 +602,7 @@ index c91ab11..931f7f3 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +2820,92 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2823,93 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  
@@ -663,6 +666,7 @@ index c91ab11..931f7f3 100644
 +            }
 +            if (active > 1) {
 +                const size_t group = group_lengths.empty() ? depth
++                    : panel_copy ? qrox_nano_panel_depth(group_lengths.data(), active)
 +                    : capped_copy ? qrox_nano_bounded_depth(group_lengths.data(), active, capped_copy)
 +                    : refill_copy ? qrox_nano_refill_depth(group_lengths.data(), active)
 +                    : gain_copy ? qrox_nano_gain_depth(group_lengths.data(), active)
@@ -695,7 +699,7 @@ index c91ab11..931f7f3 100644
      }
  };
  
-@@ -2943,6 +3286,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+@@ -2943,6 +3290,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
  
@@ -2662,7 +2666,7 @@ index 1638cd8..510147b 100644
  target_include_directories(llama PUBLIC ../include)
  target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
-index f1ac0da..714b8f7 100644
+index f1ac0da..2bc203a 100644
 --- a/src/llama-batch.cpp
 +++ b/src/llama-batch.cpp
 @@ -9,6 +9,7 @@
@@ -2699,7 +2703,7 @@ index f1ac0da..714b8f7 100644
 +            lengths[s] = seq_set_map[cur_seq_set[s]].size() - cur_idx[s];
 +        }
 +        const char * align = std::getenv("QROX_NANO_ALIGN");
-+        const size_t ratio = align && std::string(align) == "cap8" ? 8 : 4;
++        const size_t ratio = align && (std::string(align) == "cap8" || std::string(align) == "cap8-panel") ? 8 : 4;
 +        const size_t width = qrox_nano_rows_with_ratio(lengths, n_seqs, n_keep_tail, n_ubatch, expand, compact, ratio);
 +        if (width) {
 +            std::vector<int32_t> idxs;
