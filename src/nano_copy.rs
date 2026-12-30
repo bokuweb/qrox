@@ -1175,7 +1175,12 @@ pub fn sequence_for_slots(
         draft
     };
     let draft = if draft.is_empty() {
-        short_list(h, last, prompt, out.len())
+        let list = short_list(h, last, prompt, out.len());
+        if single && recover && list.is_empty() {
+            tool::reasoning_number(h, last, prompt, ids, out.len()).unwrap_or_default()
+        } else {
+            list
+        }
     } else {
         draft
     };

@@ -1,5 +1,5 @@
 //! Token patterns from the embedded NemoChonk MXFP4 Jinja template.
-//! Only predict after the target emits [TOOL_CALLS]. Never emit EOS.
+//! Only draft calls after the target emits [TOOL_CALLS]. Never emit EOS.
 use super::DECIMALS;
 pub(super) const CALL: i32 = 9;
 const ARGS: i32 = 32;
@@ -65,6 +65,21 @@ fn argument<'a>(
     direct: bool,
     ids: &[i32; DECIMALS],
 ) -> Option<&'a [i32]> {
+    let value = only_number(instruction, ids)?;
+    let decimal = |&t: &i32| t >= 0 && ids.contains(&t);
+    if direct {
+        return (instruction.len() <= 32
+            && instruction.len() > value.len()
+            && instruction.ends_with(value))
+        .then_some(value);
+    }
+    generated
+        .split(|t| !decimal(t))
+        .any(|run| run == value)
+        .then_some(value)
+}
+
+fn only_number<'a>(instruction: &'a [i32], ids: &[i32; DECIMALS]) -> Option<&'a [i32]> {
     let decimal = |&t: &i32| t >= 0 && ids.contains(&t);
     let start = instruction.iter().position(decimal)?;
     let rest = instruction.get(start..)?;
@@ -73,13 +88,43 @@ fn argument<'a>(
     if n == 0 || n > 7 || rest.get(n..)?.iter().any(decimal) {
         return None;
     }
-    if direct {
-        return (instruction.len() <= 32 && start > 0 && rest.len() == n).then_some(value);
+    Some(value)
+}
+
+// During early reasoning the model often repeats a labeled number from
+// the user turn. Copy only the space and digits, never the punctuation.
+pub(super) fn reasoning_number<'a>(
+    h: &'a [i32],
+    last: i32,
+    prompt: usize,
+    ids: &[i32; DECIMALS],
+    limit: usize,
+) -> Option<&'a [i32]> {
+    let generated = h.get(prompt..)?;
+    if last <= SPACE
+        || generated.len() > 64
+        || !generated.starts_with(&[34])
+        || generated.iter().any(|&t| t == 35 || t == CALL)
+    {
+        return None;
     }
-    generated
-        .split(|t| !decimal(t))
-        .any(|run| run == value)
-        .then_some(value)
+    let input = h.get(..prompt)?.strip_suffix(&[4])?;
+    let recent = input.get(input.len().saturating_sub(96)..)?;
+    let text = recent.get(recent.iter().rposition(|&t| t == 3)? + 1..)?;
+    let mut matches = text.iter().enumerate().filter(|(_, t)| **t == last);
+    let (i, _) = matches.next()?;
+    let rest = text.get(i + 1..)?;
+    if matches.next().is_some() || !rest.starts_with(&[SPACE]) {
+        return None;
+    }
+    let context = input.get(input.len().saturating_sub(4096)..)?;
+    let header = context.iter().rposition(|&t| t == 5)?;
+    context.get(header..)?.strip_prefix(HEADER)?;
+    let digits = only_number(text, ids)?;
+    if !rest.get(1..)?.starts_with(digits) {
+        return None;
+    }
+    rest.get(..limit.min(1 + digits.len()))
 }
 
 // Match two required integer properties in declaration order. The last
@@ -287,6 +332,46 @@ pub(super) fn draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_echo_requires_unique_label_and_number_in_final_turn() {
+        extern crate std;
+        let mut ids = [-1; DECIMALS];
+        ids[..2].copy_from_slice(&[8000, 8001]);
+        let mut h = HEADER.to_vec();
+        h.extend([
+            6000, 6, 3, 7000, SPACE, 8001, 4, 3, 7000, SPACE, 8000, 8001, 1046, 4,
+        ]);
+        let prompt = h.len();
+        h.extend([34, 6001]);
+        let mut out = [-1; 8];
+        for (recover, single, expected) in [(false, true, 0), (true, false, 0), (true, true, 3)] {
+            assert_eq!(
+                super::super::sequence_for_slots(&h, 7000, prompt, &ids, &mut out, recover, single),
+                expected
+            );
+        }
+        assert_eq!(&out[..4], &[SPACE, 8000, 8001, -1]);
+        let check =
+            |tokens: &[i32]| reasoning_number(tokens, 7000, prompt, &ids, 1).map(|s| s.len());
+        assert_eq!(check(&h), Some(1));
+        for (i, t) in [
+            (0, 7),
+            (prompt - 3, SPACE),
+            (prompt - 2, 7000),
+            (prompt, 35),
+            (prompt + 1, CALL),
+            (prompt + 1, 35),
+        ] {
+            let mut bad = h.clone();
+            if i == prompt - 3 {
+                bad[prompt - 2] = 8000;
+            }
+            bad[i] = t;
+            assert_eq!(check(&bad), None);
+        }
+        assert_eq!(reasoning_number(&h, 7000, prompt, &[-1; DECIMALS], 8), None);
+    }
 
     #[test]
     fn two_required_integers_follow_the_last_explicit_object() {
