@@ -81,6 +81,8 @@ fn main() {
         }
     }
     let dot16 = std::env::var("QROX_NANO_DOT16").as_deref() == Ok("1");
+    let short8 = std::env::var_os("QROX_GRAPH_SHORT8").is_some();
+    let mut projections = [(0usize, 0.0, 0.0); 8];
     let mut body = [[0.0; 3]; 3];
     let mut q8 = [[0.0; 4]; WIDTHS.len()];
     for (k, n, count) in [
@@ -160,7 +162,7 @@ fn main() {
             }
             let widths: &[usize] = if !packed.is_empty() && n == 262144 {
                 &[1, 2, 3, 4, 5, 6, 7, 8, 16]
-            } else if !packed.is_empty() && std::env::var_os("QROX_GRAPH_SHORT8").is_some() {
+            } else if !packed.is_empty() && short8 {
                 &[1, 2, 3, 4, 5, 6, 7, 8, 16, 32]
             } else if !packed.is_empty() {
                 &[1, 2, 4, 8, 16, 32]
@@ -271,6 +273,12 @@ fn main() {
                     println!("split k={k} n={n} cols={cols} panel_ms={panel:.4} split_ms={sharded:.4} gain={:.3}",panel/sharded);
                 }
                 if pg.is_some() {
+                    if short8 && cols <= 8 {
+                        let (shapes, stock, packed) = &mut projections[cols - 1];
+                        *shapes += 1;
+                        *stock += count as f64 * base;
+                        *packed += count as f64 * panel;
+                    }
                     if k == 3072 && n != 262144 && matches!(cols, 1 | 8 | 32) {
                         let slot = match cols {
                             1 => 0,
@@ -308,6 +316,13 @@ fn main() {
             }
             ggml_free(scratch);
             ggml_free(c);
+        }
+    }
+    if short8 {
+        for (i, (shapes, stock, packed)) in projections.into_iter().enumerate() {
+            let cols = i + 1;
+            assert_eq!(shapes, 12, "incomplete DOT16 coverage at {cols} columns");
+            println!("weighted_short8 cols={cols} shapes={shapes} ggml_ms={stock:.4} packed_ms={packed:.4}");
         }
     }
     for (cols, [stock, rust, panel]) in [1, 8, 32].into_iter().zip(body) {

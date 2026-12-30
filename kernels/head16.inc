@@ -115,7 +115,7 @@ public:
         auto *q = (block_q8_0 *) p->wdata;
         const int n = ggml_nrows(x), rows = w->ne[1], blocks = w->ne[0] / 32;
         const bool panels = wide && (n == 16 || n == 24 || n == 32);
-        const bool partial = short_input && n >= 2 && n < 8;
+        const bool partial = short_input && n >= 5 && n < 8;
         const bool packed_input = partial || panels || (interleave && n == 8);
         // All supported widths contain an even number of 34-byte blocks.
         auto *bias = dot ? reinterpret_cast<int32_t *>(q + size_t(n) * blocks) : nullptr;
