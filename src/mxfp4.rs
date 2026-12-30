@@ -624,12 +624,7 @@ pub unsafe extern "C" fn qrox_nano_job(
     y: *mut f32,
     n: usize,
     blocks: usize,
-    force: bool,
 ) -> bool {
-    // Only family 19h has a full-range replay for single-token decode.
-    if !force && raw4_cpu(false) {
-        return false;
-    }
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512bw",

@@ -115,7 +115,11 @@ fn prepared_panel<const K: usize, const G: usize, const MODE: u8>(
 /// buffers as qrox_rust_mxfp4, extended to a whole worker range.
 #[inline(always)]
 pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
-    unsafe { job_mode::<5>(w, x, y, n, k) }
+    if super::raw4_cpu(false) {
+        unsafe { job_mode::<7>(w, x, y, n, k) }
+    } else {
+        unsafe { job_mode::<6>(w, x, y, n, k) }
+    }
 }
 
 #[inline(never)]
@@ -508,7 +512,8 @@ fn profile_queue() {
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        let mut times = [[0.; 15]; 11];
+        const MODES: usize = 12;
+        let mut times = [[0.; 15]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
                 let (sync, next, w, x) = (&sync, &next, &w, &x);
@@ -516,8 +521,8 @@ fn profile_queue() {
                     let mut y = [0.; 48];
                     let mut rows = [0.; 4096];
                     for r in 0..18 {
-                        for j in 0..11 {
-                            let mode = (r + j) % 11;
+                        for j in 0..MODES {
+                            let mode = (r + j) % MODES;
                             sync.wait();
                             let mut job = tid as u32;
                             let mut start = 0;
@@ -533,6 +538,7 @@ fn profile_queue() {
                                             let kernel = match mode {
                                                 9 => job_mode::<6>,
                                                 10 => job_mode::<7>,
+                                                11 => self::job,
                                                 _ => job_mode::<5>,
                                             };
                                             kernel(
@@ -584,23 +590,23 @@ fn profile_queue() {
                 });
             }
             for r in 0..18 {
-                for j in 0..11 {
+                for j in 0..MODES {
                     next.store(threads as u32, Relaxed);
                     let start = Instant::now();
                     sync.wait();
                     sync.wait();
                     if r >= 3 {
-                        times[(r + j) % 11][r - 3] = start.elapsed().as_secs_f64() * 1e3;
+                        times[(r + j) % MODES][r - 3] = start.elapsed().as_secs_f64() * 1e3;
                     }
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced] =
-            times.map(|mut t| {
+        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected] = times
+            .map(|mut t| {
                 t.sort_by(f64::total_cmp);
                 t[7]
             });
-        println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
+        println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} selected_ms={selected:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
     }
     for partitions in [
         thread::available_parallelism().unwrap().get().min(4) as u32,
