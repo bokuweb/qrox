@@ -506,19 +506,30 @@ fn periodic_requires_two_aligned_contexts() {
 /// IDs in decimal order for 0..9, 00..99 and 000..999. -1 means absent.
 pub const DECIMALS: usize = 1110;
 
-fn advance(ids: &[i32; DECIMALS], x: i32, y: i32, z: i32) -> Option<i32> {
+fn advance<const STRIDED: bool>(ids: &[i32; DECIMALS], x: i32, y: i32, z: i32) -> Option<i32> {
     if x < 0 || y < 0 || z < 0 {
         return None;
     }
     let i = ids.iter().position(|&t| t == x)?;
-    let end = if i < 10 {
-        10
-    } else if i < 110 {
-        110
-    } else {
-        DECIMALS
+    let range = match i {
+        0..10 => 0..10,
+        10..110 => 10..110,
+        _ => 110..DECIMALS,
     };
-    (i + 3 < end && ids[i + 1] == y && ids[i + 2] == z && ids[i + 3] >= 0).then(|| ids[i + 3])
+    // Keep the common +1 path to one vocabulary lookup.
+    if i + 3 < range.end && ids[i + 1] == y && ids[i + 2] == z {
+        return (ids[i + 3] >= 0).then(|| ids[i + 3]);
+    }
+    if !STRIDED || x == y || y == z || x == z {
+        return None;
+    }
+    // Decimal pieces are grouped by printed width. Never carry into
+    // another group or infer a token across a missing vocabulary entry.
+    let j = range.start + ids[range.clone()].iter().position(|&t| t == y)?;
+    let k = (2 * j).checked_sub(i)?;
+    let next = (2 * k).checked_sub(j)?;
+    (range.contains(&k) && ids[k] == z && range.contains(&next) && ids[next] >= 0)
+        .then(|| ids[next])
 }
 
 // Only unpadded positive decimal tokens. A dependent field must track
@@ -712,7 +723,7 @@ fn list_separator_stays_inside_generated_records() {
     let h = [99, 1, 8, 9, 2, 8, 9, 3, 8, 9];
     assert_eq!(short_list(&h, 4, 1, 30), &[8, 9]);
     assert_eq!(short_list(&h, 4, 1, 1), &[8]);
-    assert_eq!(short_list(&h, 4, 1, 0), &[]);
+    assert!(short_list(&h, 4, 1, 0).is_empty());
     assert!(short_list(&h, 4, 2, 30).is_empty());
     assert!(short_list(&h, 3, 1, 30).is_empty());
     assert!(short_list(&h, 8, 1, 30).is_empty());
@@ -1213,6 +1224,13 @@ pub fn sequence_for_slots(
     if let Some(n) = tool::draft(h, last, prompt, ids, out) {
         return n;
     }
+    let predict = |ids: &[i32; DECIMALS], x, y, z| {
+        if single {
+            advance::<true>(ids, x, y, z)
+        } else {
+            advance::<false>(ids, x, y, z)
+        }
+    };
     let n = h.len();
     let read = |i: usize| h.get(i).copied().unwrap_or(-1);
     // A token split between prompt and completion can add one position.
@@ -1255,7 +1273,7 @@ pub fn sequence_for_slots(
                     if counter || i < 2 * s {
                         return false;
                     }
-                    counter = advance(ids, at(i - 2 * s), at(i - s), at(i)).is_some();
+                    counter = predict(ids, at(i - 2 * s), at(i - s), at(i)).is_some();
                     counter
                 });
                 matches && counter
@@ -1267,12 +1285,12 @@ pub fn sequence_for_slots(
                 let stable = |i: usize| at(i) == at(i - s) && at(i) == at(i - 2 * s);
                 let matches = (end - 5..=end).filter(|&i| stable(i)).count();
                 // Two nearby counters can both change in the same window.
-                // Require a confirmed increment at each varying position.
+                // Require a confirmed step at each varying position.
                 if matches < 5
                     && !(wide
                         && matches == 4
                         && (end - 5..=end).all(|i| {
-                            stable(i) || advance(ids, at(i - 2 * s), at(i - s), at(i)).is_some()
+                            stable(i) || predict(ids, at(i - 2 * s), at(i - s), at(i)).is_some()
                         }))
                 {
                     continue;
@@ -1280,7 +1298,7 @@ pub fn sequence_for_slots(
                 // For a split separator the last sampled token is only its
                 // second piece. Compare in the same coordinates as the cycle.
                 if at(end) != at(end - s)
-                    && advance(ids, at(end - 3 * s), at(end - 2 * s), at(end - s)) != Some(at(end))
+                    && predict(ids, at(end - 3 * s), at(end - 2 * s), at(end - s)) != Some(at(end))
                 {
                     continue;
                 }
@@ -1315,15 +1333,28 @@ pub fn sequence_for_slots(
                 } else {
                     prev(i.saturating_sub(2 * s))
                 };
-                let Some(slot) = out.get_mut(j) else { break };
-                *slot = if x == y && y == z {
+                let token = if x == y && y == z {
                     z
-                } else if let Some(next) = advance(ids, x, y, z) {
+                } else if let Some(next) = predict(ids, x, y, z) {
+                    // A broken series can cost an entire verification window.
+                    // Check the preceding rows once per varying field.
+                    if single
+                        && j < s
+                        && advance::<false>(ids, x, y, z).is_none()
+                        && (3..=12.min(i / s)).any(|r| {
+                            let p = i - r * s;
+                            predict(ids, prev(p), prev(p + s), prev(p + 2 * s))
+                                != Some(prev(p + 3 * s))
+                        })
+                    {
+                        break;
+                    }
                     changed = true;
                     next
                 } else {
                     break;
                 };
+                out[j] = token;
                 len += 1;
             }
             if changed {
@@ -1422,13 +1453,58 @@ pub unsafe extern "C" fn qrox_nano_sequence_for_slots(
 }
 
 #[test]
+fn fixed_width_stride_and_countdown() {
+    let ids = core::array::from_fn(|i| (i * 17 + 200) as i32);
+    for (a, b, c, d) in [(100, 97, 94, 91), (111, 116, 121, 126), (8, 6, 4, 2)] {
+        assert_eq!(advance::<true>(&ids, ids[a], ids[b], ids[c]), Some(ids[d]));
+    }
+    for (a, b, c) in [
+        (2, 1, 0),
+        (4, 6, 8),
+        (16, 13, 10),
+        (107, 109, 111),
+        (20, 20, 20),
+        (11, 15, 18),
+        (1103, 1106, 1109),
+    ] {
+        assert_eq!(advance::<true>(&ids, ids[a], ids[b], ids[c]), None);
+    }
+    let mut out = [-1; 18];
+    let h = [1, 2, 3, ids[100], 5, 6, 1, 2, 3, ids[97], 5, 6, 1, 2, 3];
+    assert_eq!(
+        sequence_for_slots(&h, ids[94], 15, &ids, &mut out, true, true),
+        18
+    );
+    assert_eq!([out[5], out[11], out[17]], [ids[91], ids[88], ids[85]]);
+    assert_eq!(advance::<false>(&ids, ids[100], ids[97], ids[94]), None);
+}
+
+#[test]
+fn strided_drafts_back_off_after_an_exception() {
+    let ids = core::array::from_fn(|i| (i * 17 + 200) as i32);
+    let mut h = [0; 54];
+    for (i, row) in h.chunks_exact_mut(6).enumerate() {
+        row.copy_from_slice(&[1, 2, 3, ids[50 + 3 * i], 5, 6]);
+    }
+    let mut out = [-1; 30];
+    let draft = |h: &[i32], out: &mut [i32], single| {
+        sequence_for_slots(&h[..53], h[53], 0, &ids, out, true, single)
+    };
+    assert_eq!(draft(&h, &mut out, true), 30);
+    assert_eq!(out[3], ids[77]);
+    assert!(draft(&h, &mut out, false) < 30);
+    h[15] = 77777;
+    assert!(draft(&h, &mut out, true) < 30);
+}
+
+#[test]
 fn decimal_sequence_respects_width_missing_ids_and_buffer_end() {
     let mut ids = [-1; DECIMALS];
     ids[7..14].copy_from_slice(&[51, 32, 11, 22, 41, 63, 95]);
-    assert_eq!(advance(&ids, 51, 32, 11), None);
-    assert_eq!(advance(&ids, 22, 41, 63), Some(95));
-    assert_eq!(advance(&ids, 41, 63, 95), None);
-    assert_eq!(advance(&ids, 22, 63, 41), None);
+    assert_eq!(advance::<true>(&ids, 51, 32, 11), None);
+    assert_eq!(advance::<true>(&ids, 22, 41, 63), Some(95));
+    assert_eq!(advance::<true>(&ids, 41, 63, 95), None);
+    assert_eq!(advance::<true>(&ids, 22, 63, 41), None);
     let h = [1, 2, 3, 22, 5, 6, 1, 2, 3, 41, 5, 6, 1, 2, 3, 63, 5, 6];
     let mut out = [-1; 6];
     let n = unsafe {
