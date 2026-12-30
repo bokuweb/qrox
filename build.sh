@@ -19,7 +19,8 @@ fi
 test "$(git -C "$fast" rev-parse HEAD)" = "$rev"
 # Upgrade the original generated worktree only if its diff is known verbatim.
 old=$(git -C "$fast" diff HEAD | git hash-object --stdin)
-if [[ $old == ef8e1f007dae5d8465cab937900c3256c9ae9a07 ||
+if [[ $old == 426226f46c3a6414827fc1df35c9c3f431b7e68e ||
+      $old == ef8e1f007dae5d8465cab937900c3256c9ae9a07 ||
       $old == 43acb4983e443020b2b116c5c5437f26be650a4b ||
       $old == aef24391ce62f7dc495c090d131fcf2ff0c0ae7c ||
       $old == bbe8e55c55c3dac03dd9887be687d332788bbdb1 ||

@@ -15,6 +15,17 @@ const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 #[inline(always)]
 fn use_raw4() -> bool {
+    raw4_cpu(true)
+}
+
+// Only family 1Ah has split vs joined measurements for now.
+#[no_mangle]
+pub extern "C" fn qrox_nano_join(blocks: usize, columns: usize) -> bool {
+    matches!((blocks, columns), (24, 5..=16) | (128, 5..=7)) && raw4_cpu(false)
+}
+
+#[inline(always)]
+fn raw4_cpu(_allow_19h: bool) -> bool {
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx2",
@@ -26,7 +37,7 @@ fn use_raw4() -> bool {
         target_feature = "fma"
     ))]
     {
-        return crate::q8::nano_raw4_cpu();
+        return crate::q8::nano_raw4_cpu(_allow_19h);
     }
     #[allow(unreachable_code)]
     false
