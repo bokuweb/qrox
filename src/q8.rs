@@ -2504,11 +2504,12 @@ macro_rules! nano_width {
 /// 32-byte aligned, and retains the same number of bytes as the source.
 #[no_mangle]
 #[allow(unused_variables)]
-pub unsafe extern "C" fn qrox_head16_pack(
+pub unsafe extern "C" fn qrox_head16_pack_layout(
     src: *const Block,
     dst: *mut u8,
     rows: usize,
     blocks: usize,
+    lanes: bool,
 ) -> bool {
     if rows == 0 || rows > 262144 || rows % 16 != 0 || dst as usize % 32 != 0 {
         return false;
@@ -2526,6 +2527,7 @@ pub unsafe extern "C" fn qrox_head16_pack(
         nano8::head16::pack::<B>(
             core::slice::from_raw_parts(src, rows * B),
             core::slice::from_raw_parts_mut(dst.cast(), rows / 16),
+            lanes,
         );
         return true;
     });
@@ -2535,15 +2537,16 @@ pub unsafe extern "C" fn qrox_head16_pack(
 
 /// # Safety
 /// w points at rows of packed head16 weights, x at one complete activation,
-/// and y at rows writable floats disjoint from both.
+/// and y at rows writable floats disjoint from both. lanes must match packing.
 #[no_mangle]
 #[allow(unused_variables)]
-pub unsafe extern "C" fn qrox_head16_mv(
+pub unsafe extern "C" fn qrox_head16_mv_layout(
     w: *const u8,
     x: *const Block,
     y: *mut f32,
     rows: usize,
     blocks: usize,
+    lanes: bool,
 ) -> bool {
     if rows == 0 || rows > 262144 || rows % 16 != 0 || w as usize % 32 != 0 {
         return false;
@@ -2560,6 +2563,7 @@ pub unsafe extern "C" fn qrox_head16_mv(
             core::slice::from_raw_parts(w.cast(), rows / 16),
             &*x.cast::<[Block; B]>(),
             core::slice::from_raw_parts_mut(y, rows),
+            lanes,
         );
         return true;
     });
@@ -2568,17 +2572,18 @@ pub unsafe extern "C" fn qrox_head16_mv(
 }
 
 /// # Safety
-/// As for qrox_head16_mv, with two contiguous activation columns and
+/// As for qrox_head16_mv_layout, with two contiguous activation columns and
 /// two disjoint output columns separated by stride floats.
 #[no_mangle]
 #[allow(unused_variables)]
-pub unsafe extern "C" fn qrox_head16_pair(
+pub unsafe extern "C" fn qrox_head16_pair_layout(
     w: *const u8,
     x: *const Block,
     y: *mut f32,
     rows: usize,
     stride: usize,
     blocks: usize,
+    lanes: bool,
 ) -> bool {
     if rows == 0 || rows > 262144 || rows % 16 != 0 || w as usize % 32 != 0 || stride < rows {
         return false;
@@ -2598,6 +2603,7 @@ pub unsafe extern "C" fn qrox_head16_pair(
                 core::slice::from_raw_parts_mut(y, rows),
                 core::slice::from_raw_parts_mut(y.add(stride), rows),
             ],
+            lanes,
         );
         return true;
     });

@@ -1,4 +1,5 @@
-//! One 64-byte VNNI load covers the same block in two vocabulary rows.
+//! A VNNI load covers two rows or four half-rows, according to the
+//! layout chosen when the model is loaded.
 //! Keep the original eight partial sums per row and the reduction order.
 use super::*;
 
@@ -9,27 +10,116 @@ const LEN: usize = K * ROWS;
 #[repr(C, align(32))]
 #[derive(Clone)]
 pub(in crate::q8) struct Panel<const B: usize = K> {
-    bytes: [[[u8; 32]; ROWS]; B],
+    bytes: [[[u8; 64]; 8]; B],
     scales: [[u16; ROWS]; B],
 }
 const _: () = assert!(core::mem::size_of::<Panel>() == LEN * 34);
 
-pub(in crate::q8) fn pack<const B: usize>(w: &[Block], panels: &mut [Panel<B>]) {
+pub(in crate::q8) fn pack<const B: usize>(w: &[Block], panels: &mut [Panel<B>], lanes: bool) {
     for (src, dst) in w.chunks_exact(B * ROWS).zip(panels) {
         for (r, row) in src.chunks_exact(B).enumerate() {
             for (k, b) in row.iter().enumerate() {
-                dst.bytes[k][r] = b.values.map(|v| v as u8 ^ 128);
+                let values = b.values.map(|v| v as u8 ^ 128);
+                if lanes {
+                    // Vector i holds rows i, i+4, i+8, i+12. The second
+                    // group of four vectors holds the upper halves.
+                    for h in 0..2 {
+                        let row = &mut dst.bytes[k][4 * h + r % 4];
+                        row.as_chunks_mut::<16>().0[r / 4] = values.as_chunks::<16>().0[h];
+                    }
+                } else {
+                    dst.bytes[k][r / 2].as_chunks_mut::<32>().0[r % 2] = values;
+                }
                 dst.scales[k][r] = u16::from_le_bytes(b.scale);
             }
         }
     }
 }
 
-pub(in crate::q8) fn project<const B: usize>(panels: &[Panel<B>], x: &[Block; B], out: &mut [f32]) {
-    project_batch(panels, [x], [out]);
+pub(in crate::q8) fn project<const B: usize>(
+    panels: &[Panel<B>],
+    x: &[Block; B],
+    out: &mut [f32],
+    lanes: bool,
+) {
+    project_batch(panels, [x], [out], lanes);
 }
 
 pub(in crate::q8) fn project_batch<const C: usize, const B: usize>(
+    panels: &[Panel<B>],
+    x: [&[Block; B]; C],
+    out: [&mut [f32]; C],
+    lanes: bool,
+) {
+    if lanes {
+        return half_rows(panels, x, out);
+    }
+    row_pairs(panels, x, out);
+}
+
+// Each 128-bit lane uses the same immediate shuffle to pick its own
+// row scale. Reuse the four shuffles across both halves of each row.
+fn half_rows<const C: usize, const B: usize>(
+    panels: &[Panel<B>],
+    x: [&[Block; B]; C],
+    out: [&mut [f32]; C],
+) {
+    let mut chunks = out.map(|y| y.chunks_exact_mut(ROWS));
+    for p in panels {
+        unsafe {
+            let mut sums = [[_mm512_setzero_ps(); 8]; C];
+            for k in 0..B {
+                let factors = _mm512_cvtph_ps(_mm256_load_si256(p.scales[k].as_ptr().cast()));
+                let scales = x.map(|col| _mm512_mul_ps(_mm512_set1_ps(col[k].factor()), factors));
+                for h in 0..2 {
+                    let inputs = x.map(|col| {
+                        let ptr = col[k].values.as_ptr().add(16 * h);
+                        let v = _mm512_broadcast_i32x4(_mm_loadu_si128(ptr.cast()));
+                        let bias = _mm512_sub_epi32(
+                            _mm512_setzero_si512(),
+                            _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_set1_epi8(-128), v),
+                        );
+                        (v, bias)
+                    });
+                    for i in 0..4 {
+                        let index = 4 * h + i;
+                        let w = _mm512_loadu_si512(p.bytes[k].as_ptr().add(index).cast());
+                        for c in 0..C {
+                            let (v, bias) = inputs[c];
+                            let scale = match i {
+                                0 => _mm512_permute_ps::<0x00>(scales[c]),
+                                1 => _mm512_permute_ps::<0x55>(scales[c]),
+                                2 => _mm512_permute_ps::<0xaa>(scales[c]),
+                                _ => _mm512_permute_ps::<0xff>(scales[c]),
+                            };
+                            let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, w, v));
+                            sums[c][index] = _mm512_fmadd_ps(dot, scale, sums[c][index]);
+                        }
+                    }
+                }
+            }
+            for (acc, y) in sums.into_iter().zip(chunks.iter_mut()) {
+                let Some(dst) = y.next() else { return };
+                let half = |i: usize| _mm512_add_ps(acc[i], acc[i + 4]);
+                let pair = |a, b| {
+                    _mm512_add_ps(
+                        _mm512_shuffle_ps::<0x44>(a, b),
+                        _mm512_shuffle_ps::<0xee>(a, b),
+                    )
+                };
+                let lo = pair(half(0), half(1));
+                let hi = pair(half(2), half(3));
+                let sums = _mm512_add_ps(
+                    _mm512_shuffle_ps::<0x88>(lo, hi),
+                    _mm512_shuffle_ps::<0xdd>(lo, hi),
+                );
+                _mm512_storeu_ps(dst.as_mut_ptr(), sums);
+            }
+        }
+    }
+}
+
+fn row_pairs<const C: usize, const B: usize>(
     panels: &[Panel<B>],
     x: [&[Block; B]; C],
     out: [&mut [f32]; C],
@@ -50,7 +140,7 @@ pub(in crate::q8) fn project_batch<const C: usize, const B: usize>(
                     )
                 });
                 for i in 0..8 {
-                    let weights = _mm512_loadu_si512(p.bytes[k].as_ptr().add(2 * i).cast());
+                    let weights = _mm512_loadu_si512(p.bytes[k].as_ptr().add(i).cast());
                     let indices = _mm512_mask_set1_epi32(
                         _mm512_set1_epi32(2 * i as i32),
                         0xff00,
@@ -108,13 +198,15 @@ fn profile_head16() {
     let x = core::array::from_fn(|i| block(i * 137));
     let mut panels = vec![
         Panel {
-            bytes: [[[0; 32]; ROWS]; K],
+            bytes: [[[0; 64]; 8]; K],
             scales: [[0; ROWS]; K]
         };
         TOTAL / ROWS
     ];
     let start = Instant::now();
-    assert!(unsafe { qrox_head16_pack(w.as_ptr(), panels.as_mut_ptr().cast(), TOTAL, K) });
+    assert!(unsafe {
+        qrox_head16_pack_layout(w.as_ptr(), panels.as_mut_ptr().cast(), TOTAL, K, false)
+    });
     println!("head16 pack_ms={:.3}", start.elapsed().as_secs_f64() * 1e3);
     let mut times = [[0.; 9]; 3];
     let mut ys = [vec![0.; TOTAL], vec![1.; TOTAL], vec![2.; TOTAL]];
@@ -128,7 +220,7 @@ fn profile_head16() {
                     1 => {
                         assert!(matvec_rows::<1>(tile, &x, y));
                     }
-                    _ => project(&panels[i * N / ROWS..(i + 1) * N / ROWS], &x, y),
+                    _ => project(&panels[i * N / ROWS..(i + 1) * N / ROWS], &x, y, false),
                 }
             }
             let ms = start.elapsed().as_secs_f64() * 1e3;
@@ -168,29 +260,66 @@ fn head16_unaligned_cache_line() {
     };
     let w: Vec<_> = (0..2 * LEN).map(block).collect();
     let x: [Block; K] = core::array::from_fn(block);
-    let mut y = [42.; 34];
-    let mut expected = [0.; 32];
-    one(&w, &x, &mut expected);
-    unsafe {
-        assert!(qrox_head16_available());
-        assert!(!qrox_head16_pack(w.as_ptr(), dst, 16, 95));
-        assert!(!qrox_head16_pack(w.as_ptr(), dst.add(1), 16, K));
-        assert!(!qrox_head16_pack(w.as_ptr(), dst, 31, K));
-        assert!(qrox_head16_pack(w.as_ptr(), dst, 32, K));
-        assert!(!qrox_head16_mv(dst, x.as_ptr(), y.as_mut_ptr(), 17, K));
-        assert!(qrox_head16_mv(
-            dst,
-            x.as_ptr(),
-            y.as_mut_ptr().add(1),
-            32,
-            K
-        ));
+    for lanes in [false, true] {
+        let mut y = [42.; 34];
+        let mut expected = [0.; 32];
+        one(&w, &x, &mut expected);
+        unsafe {
+            assert!(qrox_head16_available());
+            assert!(!qrox_head16_pack_layout(w.as_ptr(), dst, 16, 95, lanes));
+            assert!(!qrox_head16_pack_layout(
+                w.as_ptr(),
+                dst.add(1),
+                16,
+                K,
+                lanes
+            ));
+            assert!(!qrox_head16_pack_layout(w.as_ptr(), dst, 31, K, lanes));
+            assert!(qrox_head16_pack_layout(w.as_ptr(), dst, 32, K, lanes));
+            assert!(!qrox_head16_mv_layout(
+                dst,
+                x.as_ptr(),
+                y.as_mut_ptr(),
+                17,
+                K,
+                lanes
+            ));
+            assert!(qrox_head16_mv_layout(
+                dst,
+                x.as_ptr(),
+                y.as_mut_ptr().add(1),
+                32,
+                K,
+                lanes
+            ));
+        }
+        let inputs = [x, core::array::from_fn(|i| block(i * 31 + 57))];
+        let mut pair = [42.; 66];
+        assert!(unsafe {
+            qrox_head16_pair_layout(
+                dst,
+                inputs.as_ptr().cast(),
+                pair.as_mut_ptr(),
+                32,
+                33,
+                K,
+                lanes,
+            )
+        });
+        for (col, result) in inputs.iter().zip(pair.chunks_exact(33)) {
+            one(&w, col, &mut expected);
+            assert_eq!(result[32], 42.);
+            assert!(result[..32]
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(expected.map(f32::to_bits)));
+        }
+        assert_eq!(storage.0, [13; 32]);
+        assert_eq!(storage.2, [17; 32]);
+        assert_eq!((y[0], y[33]), (42., 42.));
+        assert!(y[1..33]
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(expected.map(f32::to_bits)));
     }
-    assert_eq!(storage.0, [13; 32]);
-    assert_eq!(storage.2, [17; 32]);
-    assert_eq!((y[0], y[33]), (42., 42.));
-    assert!(y[1..33]
-        .iter()
-        .map(|v| v.to_bits())
-        .eq(expected.map(f32::to_bits)));
 }

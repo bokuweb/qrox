@@ -1,9 +1,9 @@
 // ggml owns the panel storage. Nano projections with 24 to 384 Q8_0 blocks per row.
 extern "C" bool qrox_head16_available();
-extern "C" bool qrox_head16_pack(const void *, void *, size_t, size_t);
-extern "C" bool qrox_head16_mv(const void *, const void *, float *, size_t, size_t);
+extern "C" bool qrox_head16_pack_layout(const void *, void *, size_t, size_t, bool);
+extern "C" bool qrox_head16_mv_layout(const void *, const void *, float *, size_t, size_t, bool);
 
-extern "C" bool qrox_head16_pair(const void *, const void *, float *, size_t, size_t, size_t);
+extern "C" bool qrox_head16_pair_layout(const void *, const void *, float *, size_t, size_t, size_t, bool);
 
 static bool qrox_return16_shape(const ggml_tensor *w) {
     if (w->ne[1] != 3072 || std::strncmp(w->name, "blk.", 4)) return false;
@@ -35,9 +35,14 @@ static bool qrox_body16_shape(const ggml_tensor *w) {
 }
 
 class qrox_head16 final : public tensor_traits_base {
+    // A model must use the same layout for packing and every decode.
+    const bool lanes = [] {
+        const char *v = std::getenv("QROX_NANO_LANES16");
+        return v && !std::strcmp(v, "1");
+    }();
 public:
     int repack(ggml_tensor *w, const void *data, size_t bytes) override {
-        if (bytes != ggml_nbytes(w) || !qrox_head16_pack(data, w->data, w->ne[1], w->ne[0] / 32)) return -1;
+        if (bytes != ggml_nbytes(w) || !qrox_head16_pack_layout(data, w->data, w->ne[1], w->ne[0] / 32, lanes)) return -1;
         if (w->ne[1] == 262144) fprintf(stderr, "qrox: Rust Nano head16 packed %zu bytes\n", bytes);
         return 0;
     }
@@ -52,6 +57,10 @@ public:
         auto *w = op->src[0], *x = op->src[1];
         GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == 4 && x->ne[0] == w->ne[0] &&
                     op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) && bytes <= p->wsize);
+        if (lanes && p->ith == 0) {
+            static const int marker = fprintf(stderr, "qrox: Rust Nano lanes16 active\n");
+            (void) marker;
+        }
         if (p->ith == 0 && w->ne[0] != 3072) {
             static const int marker = fprintf(stderr, "qrox: Rust Nano return16 active\n");
             (void) marker;
@@ -80,10 +89,10 @@ public:
             auto y = (float *) op->data + i * 16;
             int c = 0;
             for (; c + 1 < n; c += 2) {
-                GGML_ASSERT(qrox_head16_pair(panel, q + c * blocks, y + size_t(c) * rows, count * 16, rows, blocks));
+                GGML_ASSERT(qrox_head16_pair_layout(panel, q + c * blocks, y + size_t(c) * rows, count * 16, rows, blocks, lanes));
             }
             if (c < n) {
-                GGML_ASSERT(qrox_head16_mv(panel, q + c * blocks, y + size_t(c) * rows, count * 16, blocks));
+                GGML_ASSERT(qrox_head16_mv_layout(panel, q + c * blocks, y + size_t(c) * rows, count * 16, blocks, lanes));
             }
             i += count;
         }
