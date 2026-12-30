@@ -18,6 +18,11 @@ const TYPE_LAST: &[i32] = &[26477, 1418, 4999, COLON, 1418, 6692, 62551, 11686];
 const INTEGER: &[i32] = &[
     COLON, 6333, 4999, COLON, 1418, 37375, 23665, 2424, 1418, 21036, COLON, 10003,
 ];
+const STRING: &[i32] = &[
+    COLON, 6333, 4999, COLON, 1418, 3711, 23665, 2424, 1418, 21036, COLON, 10003,
+];
+const STRING_COLON: i32 = 1951; // ":"
+const STRING_END: i32 = 23665; // "}
 const END: &[i32] = &[6230, 3500, 11686]; // "]}}}]
 
 /// A tool prefix can be verified separately when other slots are still
@@ -80,6 +85,22 @@ fn argument<'a>(
         .split(|t| !decimal(t))
         .any(|run| run == value)
         .then_some(value)
+}
+
+// A short final quoted phrase in the current instruction can be copied
+// verbatim into compact JSON. Keep special tokens out of the candidate.
+fn quoted(instruction: &[i32]) -> Option<&[i32]> {
+    if instruction.len() > 64 {
+        return None;
+    }
+    let (label, value) = split(instruction.strip_suffix(&[1034])?, &[1418])?;
+    (!label.is_empty()
+        && (1..=24).contains(&value.len())
+        && !label
+            .iter()
+            .chain(value)
+            .any(|&t| t < 1024 || matches!(t, 1034 | 1418 | 1588 | STRING_COLON | STRING_END)))
+    .then_some(value)
 }
 
 pub(super) fn draft(
@@ -159,24 +180,29 @@ pub(super) fn draft(
     if key.is_empty() || key.len() > 24 || !ty.starts_with(&[4999, COLON, 1418]) {
         return None;
     }
-    let single_integer = props
-        .strip_prefix(key)?
-        .strip_prefix(INTEGER)
-        .and_then(|s| s.strip_prefix(key))
-        .is_some_and(|s| {
-            if nonfinal {
-                s == &END[..END.len() - 1] || s == &TYPE_LAST[..TYPE_LAST.len() - 1]
-            } else {
-                s == END || s == TYPE_LAST
-            }
-        });
+    let single = |kind: &[i32]| {
+        props
+            .strip_prefix(key)
+            .and_then(|s| s.strip_prefix(kind))
+            .and_then(|s| s.strip_prefix(key))
+            .is_some_and(|s| {
+                if nonfinal {
+                    s == &END[..END.len() - 1] || s == &TYPE_LAST[..TYPE_LAST.len() - 1]
+                } else {
+                    s == END || s == TYPE_LAST
+                }
+            })
+    };
     let direct = before_call.is_empty();
-    let value = if single_integer {
-        tail.iter()
-            .rposition(|&t| t == 3)
-            .and_then(|i| tail.get(i + 1..))
-            .and_then(|s| s.strip_suffix(&[4]))
-            .and_then(|s| argument(s, before_call, direct, ids))
+    let instruction = || {
+        let i = tail.iter().rposition(|&t| t == 3)?;
+        tail.get(i + 1..)?.strip_suffix(&[4])
+    };
+    let string = direct && resume.is_none() && single(STRING);
+    let value = if string {
+        instruction().and_then(quoted)
+    } else if single(INTEGER) {
+        instruction().and_then(|s| argument(s, before_call, direct, ids))
     } else {
         None
     };
@@ -199,16 +225,17 @@ pub(super) fn draft(
         *out.first_mut()? = CLOSE;
         return Some(1);
     }
-    let end = if value.is_some() { &[CLOSE][..] } else { &[] };
+    let colon = if string { STRING_COLON } else { COLON };
+    let end = value.map(|_| if string { STRING_END } else { CLOSE });
     let mut written = 0;
     for (dst, t) in out.iter_mut().zip(
         name.iter()
             .chain(&[ARGS, OPEN])
             .chain(key)
-            .chain(&[COLON])
+            .chain(&[colon])
             .chain((!direct && value.is_some()).then_some(&SPACE))
             .chain(value.unwrap_or_default())
-            .chain(end),
+            .chain(end.iter()),
     ) {
         *dst = *t;
         written += 1;
@@ -219,6 +246,44 @@ pub(super) fn draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_string_uses_compact_tokens_and_only_the_last_instruction() {
+        let mut h = [0; 128];
+        let mut n = 0;
+        for part in [
+            HEADER,
+            &[64925, 1588],
+            PROPERTIES,
+            &[5376],
+            STRING,
+            &[5376],
+            END,
+            &[
+                6, 3, 70210, 1418, 65852, 1034, 4, 3, 70210, 1418, 24351, 142486, 1034, 4,
+            ],
+        ] {
+            h[n..n + part.len()].copy_from_slice(part);
+            n += part.len();
+        }
+        let ids = [-1; DECIMALS];
+        let mut out = [0; 16];
+        let expected = [64925, ARGS, OPEN, 5376, 1951, 24351, 142486, 23665];
+        for cap in 1..=out.len() {
+            let len = cap.min(expected.len());
+            assert_eq!(draft(&h[..n], CALL, n, &ids, &mut out[..cap]), Some(len));
+            assert_eq!(&out[..len], &expected[..len]);
+        }
+        h[n - 4] = CALL;
+        assert_eq!(draft(&h[..n], CALL, n, &ids, &mut out), Some(5));
+        assert_eq!(&out[..5], &expected[..5]);
+        h[n] = 70210;
+        assert_eq!(draft(&h[..=n], CALL, n, &ids, &mut out), Some(5));
+        assert_eq!(out[4], COLON);
+        assert_eq!(quoted(&[70210, 1418, 65852, 1034, 1418, 65852, 1034]), None);
+        assert_eq!(quoted(&[70210, 1418, 1034]), None);
+        assert_eq!(quoted(&[70210, 1418, 65852]), None);
+    }
 
     #[test]
     fn separate_only_tool_prefixes() {
