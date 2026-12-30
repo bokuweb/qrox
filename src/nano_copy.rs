@@ -763,7 +763,7 @@ fn json_probe(single: bool) -> usize {
 // Keep the prompt seam and all special tokens out of the draft.
 #[cfg(test)]
 fn json_opening(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32]> {
-    opening_draft(h, last, prompt, limit, true)
+    opening_draft(h, last, prompt, limit, true, false)
 }
 fn opening_draft(
     h: &[i32],
@@ -771,6 +771,7 @@ fn opening_draft(
     prompt: usize,
     limit: usize,
     single: bool,
+    extend: bool,
 ) -> Option<&[i32]> {
     const OPEN: i32 = 3745;
     const STRING: i32 = 1951;
@@ -801,7 +802,13 @@ fn opening_draft(
         Some(2..) => {}
         _ => return None,
     }
-    let cap = limit.min(json_probe(single));
+    // Once an entire 16-token draft is supported by a verbatim JSON
+    // prefix, use the remaining lanes of the third eight-column pass.
+    let cap = limit.min(if extend && matched >= 10 {
+        23
+    } else {
+        json_probe(single)
+    });
     let tail = source.get(matched..)?;
     let n = tail.iter().take(cap).take_while(|&&v| v >= 1024).count();
     tail.get(..n).filter(|s| !s.is_empty())
@@ -873,6 +880,34 @@ fn json_opening_after_preamble_checks_value_and_limits() {
     assert_eq!(json_opening(&changed, 3004, p, 30), None);
     changed[15] = 34;
     assert_eq!(json_opening(&changed[..20], 3002, p, 30), None);
+}
+
+#[test]
+fn verbatim_json_fills_single_slot_panel_only() {
+    extern crate std;
+    let mut h = std::vec![1, 3745, 3001, 1951];
+    h.extend(4000..4040);
+    let p = h.len();
+    h.push(2000);
+    h.extend_from_within(1..10);
+    let ids = [-1; DECIMALS];
+    let mut out = [-1; 30];
+    for (single, recover, cap, expected) in [
+        (true, true, 30, 23),
+        (true, true, 18, 18),
+        (true, false, 30, 16),
+        (false, true, 30, 16),
+    ] {
+        out.fill(-1);
+        let n = sequence_for_slots(&h, h[10], p, &ids, &mut out[..cap], recover, single);
+        assert_eq!(n, expected);
+        assert_eq!(out[..n], h[11..11 + n]);
+        assert_eq!(out[n], -1);
+    }
+    h[28] = 9;
+    assert_eq!(sequence(&h, h[10], p, &ids, &mut out), 17);
+    h[p + 2] += 1;
+    assert_eq!(opening_draft(&h, h[10], p, 30, true, true), None);
 }
 
 // Bootstrap a quotation only from a unique match entirely within the
@@ -1085,8 +1120,9 @@ pub fn sequence_for_slots(
     } else {
         draft
     };
-    let draft = if recover && draft.len() < out.len().min(json_probe(single)) {
-        opening_draft(h, last, prompt, out.len(), single)
+    let extend = single && draft.len() == 16 && out.len() > 16;
+    let draft = if recover && (draft.len() < out.len().min(json_probe(single)) || extend) {
+        opening_draft(h, last, prompt, out.len(), single, extend)
             .filter(|q| q.len() > draft.len() && q.starts_with(draft))
             .unwrap_or(draft)
     } else {
