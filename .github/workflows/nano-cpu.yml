@@ -78,6 +78,8 @@ jobs:
             ./nano-tests mxfp4:: --test-threads=1
             if [[ "${{ inputs.amd_lookup }}" == "true" ]]; then
               for trial in 1 2 3; do
+                ./nano-tests --exact nano_gdp::profile_register_pair --ignored --nocapture | tee pair.log
+                test "$(grep -c '^gdp_pair slots=' pair.log)" -eq 4
                 ./nano-tests --exact mxfp4::raw4::profile_single_reduction --ignored --nocapture | tee narrow.log
                 test "$(grep -c '^narrow K=' narrow.log)" -eq 12
                 ./nano-tests --exact mxfp4::raw4::profile_shared_lookup --ignored --nocapture | tee lookup.log
