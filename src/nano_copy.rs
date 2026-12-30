@@ -568,6 +568,21 @@ pub fn sequence(
     sequence_with_recovery(h, last, prompt, ids, out, true)
 }
 
+// Only speculate early if the preceding copied run also started with
+// a short deletion. Skip the 16 tokens already checked by the caller.
+fn follows_deletion(source: &[i32], generated: &[i32], stop: usize) -> bool {
+    let end = generated.len().saturating_sub(1);
+    for n in 16..=128.min(stop.saturating_sub(13)).min(end.saturating_sub(12)) {
+        let i = stop - n;
+        let j = end - n;
+        if source.get(i - 1) != generated.get(j - 1) {
+            let prefix = generated.get(j - 12..j);
+            return (1..=8.min(i - 12)).any(|gap| source.get(i - gap - 12..i - gap) == prefix);
+        }
+    }
+    false
+}
+
 // Require 12 copied tokens before a short edit and three matches after.
 // Abstain on ambiguous source positions and frequent triples.
 fn after_edit(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32]> {
@@ -577,9 +592,32 @@ fn after_edit(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32
     }
     let (before, prev) = generated.split_at_checked(generated.len() - 2)?;
     let source = h.get(..prompt.checked_sub(1)?)?;
+    // A deletion can resume after just two matches when a longer
+    // prefix ends immediately before the pair. Search both in one pass.
+    let anchor = generated
+        .len()
+        .checked_sub(17)
+        .and_then(|i| generated.get(i..i + 16));
+    let mut deletion = None;
+    let mut pairs = 0;
     let mut found = None;
     let mut hits = 0;
     for end in occurrences(source, last) {
+        if let Some(prefix) = anchor {
+            if end >= 18 && source.get(end - 1) == prev.last() {
+                pairs += 1;
+                if pairs <= 8
+                    && (1..=8.min(end - 17)).any(|gap| {
+                        let stop = end - 1 - gap;
+                        source.get(stop - 16..stop) == Some(prefix)
+                            && follows_deletion(source, generated, stop)
+                    })
+                    && deletion.replace(end + 1).is_some()
+                {
+                    pairs = 9;
+                }
+            }
+        }
         if end < 14 || source.get(end - 2..end) != Some(prev) {
             continue;
         }
@@ -599,7 +637,13 @@ fn after_edit(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32
             return None;
         }
     }
-    let tail = source.get(found?..)?;
+    let (start, cap) = match found {
+        Some(start) => (start, 5),
+        None if pairs <= 8 => (deletion?, 6),
+        None => return None,
+    };
+    let tail = source.get(start..)?;
+    let limit = limit.min(cap);
     tail.get(..limit.min(tail.len()))
 }
 
@@ -738,10 +782,10 @@ pub fn sequence_with_recovery(
     if extended != 0 {
         return extended;
     }
-    // Five guesses plus the sampled token restore the normal eight-token
-    // match without risking a wide verification immediately after an edit.
+    // Restore an eight-token match with five guesses after a triple
+    // or six after a deletion pair. The target checks every guess.
     let draft = if recover && draft.is_empty() && out.len() >= 3 {
-        after_edit(h, last, prompt, out.len().min(5)).unwrap_or_default()
+        after_edit(h, last, prompt, out.len()).unwrap_or_default()
     } else {
         draft
     };
@@ -990,10 +1034,39 @@ fn edit_recovery_bounds_and_ambiguity() {
         );
         assert_eq!(&out[..3], &source[15 + skip..18 + skip]);
         assert_eq!(out[3], -1);
-        assert_eq!(after_edit(&h, last, 32, 64), Some(&source[15 + skip..31]));
+        assert_eq!(
+            after_edit(&h, last, 32, 64),
+            Some(&source[15 + skip..(20 + skip).min(31)])
+        );
         assert_eq!(after_edit(&h, last, 33, 64), None);
         let mut twice = source.clone();
         twice.extend_from_slice(&h);
         assert_eq!(after_edit(&twice, last, 64, 64), None);
+    }
+}
+
+#[test]
+fn deletion_resumes_only_at_unique_pair_after_long_prefix() {
+    extern crate std;
+    let source: std::vec::Vec<_> = (10000..10080).collect();
+    for gap in [1, 8, 9] {
+        let mut h = source.clone();
+        h.extend_from_slice(&source[..12]);
+        h.extend_from_slice(&source[15..31]);
+        h.push(source[31 + gap]);
+        let last = source[32 + gap];
+        let mut out = [-1; 9];
+        let n = sequence(&h, last, 80, &[-1; DECIMALS], &mut out);
+        if gap == 9 {
+            assert_eq!(n, 0);
+            continue;
+        }
+        assert_eq!(n, 6);
+        assert_eq!(&out[..n], &source[33 + gap..39 + gap]);
+        assert_eq!(out[n], -1);
+        assert_eq!(after_edit(&h, last, 80, 3), Some(&out[..3]));
+        let mut duplicate = source.clone();
+        duplicate.extend_from_slice(&h);
+        assert_eq!(after_edit(&duplicate, last, 160, 6), None);
     }
 }

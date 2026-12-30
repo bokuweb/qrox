@@ -269,7 +269,14 @@ fn profile_sequence_search() {
 fn profile_edit() {
     let ids = [-1; 1110];
     let prompt: Vec<i32> = (10000..10956).collect();
-    for kind in ["replace", "insert", "delete", "unrelated", "diverge"] {
+    for kind in [
+        "replace",
+        "insert",
+        "delete",
+        "unrelated",
+        "diverge",
+        "false_delete",
+    ] {
         let mut totals = [[0usize; 5]; 2];
         for stride in [41, 72, 91] {
             for offset in 0..8 {
@@ -286,6 +293,11 @@ fn profile_edit() {
                             output.splice(i..i, values);
                         }
                         "delete" => {
+                            output.drain(i..i + n);
+                        }
+                        "false_delete" => {
+                            // Exactly two matching IDs after a gap, then a new passage.
+                            output[i + n + 2..i + n + 10].fill(changed);
                             output.drain(i..i + n);
                         }
                         "diverge" => {
@@ -319,6 +331,9 @@ fn profile_edit() {
             }
         }
         println!("{kind} calls/positions/retries/accepted/us {totals:?}");
+        if kind == "false_delete" {
+            assert_eq!(&totals[0][..4], &totals[1][..4]);
+        }
         if matches!(kind, "replace" | "insert" | "delete") {
             assert!(totals[1][0] < totals[0][0]);
         }
