@@ -216,47 +216,47 @@ fn matches_integer_reference_with_tails() {
     }
 }
 
+#[inline(never)]
+pub(in crate::q8) unsafe fn head(w: *const u8, x: *const DotInput, y: *mut f32, rows: usize) {
+    // One prepared column, 3072 inputs. Split only the exact integer sum.
+    // All four chains share a single bias; keep FP reduction in block order.
+    let w = core::slice::from_raw_parts(w.cast::<Tile>(), rows / 16 * 96);
+    let x = core::slice::from_raw_parts(x, 96);
+    let y = core::slice::from_raw_parts_mut(y, rows);
+    for (panel, out) in w.chunks_exact(x.len()).zip(y.chunks_exact_mut(16)) {
+        let mut sum = _mm512_setzero_ps();
+        for (t, b) in panel.iter().zip(x) {
+            let mut dot = [_mm512_setzero_si512(); 4];
+            dot[0] = _mm512_set1_epi32(b.bias);
+            for g in 0..8 {
+                let v = _mm512_loadu_si512(t.quants[g].as_ptr().cast());
+                let q = b.words().add(g).read_unaligned();
+                dot[g % 4] = _mm512_dpbusd_epi32(dot[g % 4], v, _mm512_set1_epi32(q));
+            }
+            {
+                dot[0] = _mm512_add_epi32(dot[0], dot[2]);
+                dot[1] = _mm512_add_epi32(dot[1], dot[3]);
+            }
+            let d = _mm512_mul_ps(
+                _mm512_cvtph_ps(_mm256_load_si256(t.scales.as_ptr().cast())),
+                _mm512_set1_ps(b.scale),
+            );
+            sum = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(_mm512_add_epi32(dot[0], dot[1])), sum);
+        }
+        _mm512_storeu_ps(out.as_mut_ptr(), sum);
+    }
+}
+
 #[test]
 #[ignore = "single-column VNNI dependency chain experiment"]
 fn profile_chains() {
     extern crate std;
     use std::{hint::black_box, time::Instant, vec, vec::Vec};
-    #[inline(never)]
-    unsafe fn split<const N: usize>(w: &[Tile], x: &[DotInput], y: &mut [f32]) {
-        for (panel, out) in w.chunks_exact(x.len()).zip(y.chunks_exact_mut(16)) {
-            if N == 1 {
-                tile::<1, DotInput>(
-                    panel.as_ptr(),
-                    x.as_ptr(),
-                    core::ptr::null(),
-                    out.as_mut_ptr(),
-                    16,
-                    x.len(),
-                );
-                continue;
-            }
-            let mut sum = _mm512_setzero_ps();
-            for (t, b) in panel.iter().zip(x) {
-                let mut dot = [_mm512_setzero_si512(); N];
-                dot[0] = _mm512_set1_epi32(b.bias);
-                for g in 0..8 {
-                    let v = _mm512_loadu_si512(t.quants[g].as_ptr().cast());
-                    let q = b.words().add(g).read_unaligned();
-                    dot[g % N] = _mm512_dpbusd_epi32(dot[g % N], v, _mm512_set1_epi32(q));
-                }
-                if N == 4 {
-                    dot[0] = _mm512_add_epi32(dot[0], dot[2]);
-                    dot[1] = _mm512_add_epi32(dot[1], dot[3]);
-                }
-                let d = _mm512_mul_ps(
-                    _mm512_cvtph_ps(_mm256_load_si256(t.scales.as_ptr().cast())),
-                    _mm512_set1_ps(b.scale),
-                );
-                sum = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(_mm512_add_epi32(dot[0], dot[1])), sum);
-            }
-            _mm512_storeu_ps(out.as_mut_ptr(), sum);
-        }
-    }
+    std::println!(
+        "amd19={} amd1a={}",
+        cpu() == Cpu::Amd19,
+        cpu() == Cpu::Amd1a
+    );
     for (rows, k, banks) in [
         (96, 96, 1),
         (288, 96, 1),
@@ -287,22 +287,47 @@ fn profile_chains() {
             .collect();
         let mut base = vec![0.; rows];
         let mut out = vec![0.; rows];
-        unsafe { split::<1>(&w[..span], &x, &mut base) };
+        let run = |mode: usize, w: &[Tile], y: &mut [f32]| unsafe {
+            let ptr = w.as_ptr().cast();
+            if mode == 0 {
+                project(
+                    ptr,
+                    x.as_ptr(),
+                    core::ptr::null(),
+                    y.as_mut_ptr(),
+                    rows,
+                    262144,
+                    k,
+                    1,
+                )
+            } else {
+                assert!(qrox_dot16_ready(
+                    ptr,
+                    x.as_ptr(),
+                    y.as_mut_ptr(),
+                    rows,
+                    262144,
+                    k,
+                    1
+                ));
+            }
+        };
+        run(0, &w[..span], &mut base);
         let repeat = (32768 / (rows / 16 * k)).max(1);
-        let mut samples = [[0u128; 21]; 3];
-        for round in 0..24 {
-            for j in 0..3 {
-                let m = (j + round) % 3;
-                let f = [split::<1>, split::<2>, split::<4>][m];
-                let start_at = ((round * 3 + j) % banks) * span;
+        let mut samples = [[0u128; 30]; 2];
+        for round in 0..34 {
+            for j in 0..2 {
+                let m = (j + round) % 2;
+
+                let start_at = ((round * 2 + j) % banks) * span;
                 let weights = &w[start_at..start_at + span];
                 let start = Instant::now();
                 for _ in 0..repeat {
-                    unsafe { f(weights, &x, black_box(&mut out)) };
+                    run(m, weights, black_box(&mut out));
                 }
                 let ns = start.elapsed().as_nanos();
-                if round >= 3 {
-                    samples[m][round - 3] = ns / repeat as u128;
+                if round >= 4 {
+                    samples[m][round - 4] = ns / repeat as u128;
                 }
                 assert!(base
                     .iter()
@@ -312,7 +337,7 @@ fn profile_chains() {
         }
         let times = samples.map(|mut t| {
             t.sort_unstable();
-            t[10]
+            t[15]
         });
         std::println!("chains rows={rows} blocks={k} banks={banks} ns={times:?}");
     }

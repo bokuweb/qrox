@@ -2746,7 +2746,11 @@ pub unsafe extern "C" fn qrox_dot16_ready(
         target_feature = "fma"
     ))]
     {
-        nano8::dot16::project(w, x, core::ptr::null(), y, rows, stride, blocks, cols);
+        if cols == 1 && blocks == 96 && stride == 262144 && rows >= 4096 && nano_raw4_cpu(true) {
+            nano8::dot16::head(w, x, y, rows);
+        } else {
+            nano8::dot16::project(w, x, core::ptr::null(), y, rows, stride, blocks, cols);
+        }
         return true;
     }
     #[allow(unreachable_code)]
