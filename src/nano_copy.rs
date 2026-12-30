@@ -525,11 +525,12 @@ fn advance<const STRIDED: bool>(ids: &[i32; DECIMALS], x: i32, y: i32, z: i32) -
     }
     // Decimal pieces are grouped by printed width. Never carry into
     // another group or infer a token across a missing vocabulary entry.
-    let j = range.start + ids[range.clone()].iter().position(|&t| t == y)?;
+    let j = range.start + ids.get(range.clone())?.iter().position(|&t| t == y)?;
     let k = (2 * j).checked_sub(i)?;
     let next = (2 * k).checked_sub(j)?;
-    (range.contains(&k) && ids[k] == z && range.contains(&next) && ids[next] >= 0)
-        .then(|| ids[next])
+    let token = *ids.get(next)?;
+    (range.contains(&k) && *ids.get(k)? == z && range.contains(&next) && token >= 0)
+        .then_some(token)
 }
 
 // Only unpadded positive decimal tokens. A dependent field must track
@@ -1354,7 +1355,8 @@ pub fn sequence_for_slots(
                 } else {
                     break;
                 };
-                out[j] = token;
+                let Some(slot) = out.get_mut(j) else { break };
+                *slot = token;
                 len += 1;
             }
             if changed {
