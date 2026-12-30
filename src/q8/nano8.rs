@@ -295,11 +295,11 @@ pub(super) unsafe fn project<const C: usize>(
     let n = w.len() / 96;
     let inputs = &*x.cast::<[[Block; 96]; C]>();
     // Share input corrections and permute pairs of scales only on the
-    // measured 8-column slices. The 8192-row output head streams differently.
+    // measured 8-column slices, including 8192-row family 19h head workers.
     const SHARED_SCALES: usize = 4 | 2;
     if model.three_rows(C, n) {
         paired_impl::<3, C, 96, SHARED_SCALES>(w, inputs, y, stride);
-    } else if C == 8 && n < 8192 && model.four_rows(C, n) {
+    } else if C == 8 && n <= 8192 && model.four_rows(C, n) {
         paired_impl::<4, C, 96, SHARED_SCALES>(w, inputs, y, stride);
     } else if model.four_rows(C, n) {
         paired::<4, C, 96>(w, inputs, y, stride);
@@ -1069,7 +1069,7 @@ fn profile_streaming() {
                                 0 => paired::<1, C, 96>(tile, x, dst, N),
                                 1 => paired_impl::<1, C, 96, 6>(tile, x, dst, N),
                                 2 => paired::<4, C, 96>(tile, x, dst, N),
-                                _ => paired_impl::<4, C, 96, 6>(tile, x, dst, N),
+                                _ => project::<C>(cpu(), tile, x.as_ptr().cast(), dst, N),
                             }
                         }
                     } else if cols == 1 {
@@ -1112,7 +1112,7 @@ fn profile_streaming() {
             (v[5] + v[6]) / 2.
         });
         let names = if OFFSETS {
-            "r1/combined1/r4/combined4"
+            "r1/combined1/r4/selected"
         } else if cols == 1 {
             "old/ymm8/z4/z8"
         } else {
