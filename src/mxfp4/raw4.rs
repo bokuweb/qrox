@@ -243,6 +243,21 @@ pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k
 }
 
 #[cfg(test)]
+unsafe fn line_job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
+    unsafe {
+        if super::raw4_cpu(false) {
+            if (k == 24 && n <= 1024) || (k == 128 && n <= 32) {
+                job_mode::<7, 6, true>(w, x, y, n, k)
+            } else {
+                job_mode::<7, 6, false>(w, x, y, n, k)
+            }
+        } else {
+            job_mode::<6, 6, true>(w, x, y, n, k)
+        }
+    }
+}
+
+#[cfg(test)]
 #[inline(always)]
 unsafe fn job_prefetch<const PF: u8>(
     w: *const u8,
@@ -352,13 +367,20 @@ unsafe fn project_many<
                 }
             } else if hint && ahead.len() == 4 * K * 17 {
                 for i in 0..4 {
-                    let offset = if MODE != 3 {
+                    let offset = if PF == 6 {
+                        (k + k / 16 + i) * 64
+                    } else if MODE != 3 {
                         (k + i) * 17 * 4
                     } else {
                         (i * K + k) * 17
                     };
                     _mm_prefetch::<_MM_HINT_T0>(ahead.as_ptr().add(offset).cast());
                 }
+            }
+            // Four 68-byte groups span 272 bytes. Issue a fifth hint
+            // every fourth iteration to cover the accumulated 64-byte gap.
+            if PF == 6 && (k % 16 == 12 || k + 4 == K) && ahead.len() == 4 * K * 17 {
+                _mm_prefetch::<_MM_HINT_T0>(ahead.as_ptr().add((k + k / 16 + 4) * 64).cast());
             }
             let row = |r: usize| {
                 let p = tile.as_ptr().add((r * K + k) * 17);
@@ -843,6 +865,7 @@ fn profile_queue() {
             }
             for kernel in [
                 job,
+                line_job,
                 job_prefetch::<1>,
                 job_prefetch::<2>,
                 job_prefetch::<3>,
@@ -877,7 +900,7 @@ fn profile_queue() {
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        const MODES: usize = 19;
+        const MODES: usize = 20;
         let mut times = [[0.; 15]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
@@ -905,7 +928,7 @@ fn profile_queue() {
                                         job = next.fetch_add(1, Relaxed);
                                         continue;
                                     }
-                                    if mode == 18 && counts[a] > 1 {
+                                    if mode >= 18 && counts[a] > 1 {
                                         let t = part * tiles / parts as usize;
                                         let n = ((part + 1) * tiles / parts as usize - t) * 16;
                                         let pos = (offset + t) * K * 272;
@@ -934,6 +957,7 @@ fn profile_queue() {
                                                 9 => job_mode::<6, 0, false>,
                                                 10 => job_mode::<7, 0, false>,
                                                 11 | 18 => self::job,
+                                                19 => line_job,
                                                 12 => job_prefetch::<1>,
                                                 13 => job_prefetch::<2>,
                                                 14 => job_prefetch::<3>,
@@ -1001,12 +1025,13 @@ fn profile_queue() {
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms] =
+        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, line_ms] =
             times.map(|mut t| {
                 t.sort_by(f64::total_cmp);
                 t[7]
             });
         let mb = (experts * tiles * K * 272) as f64 / 1e6;
+        println!("lines K={K} experts={experts} partitions={partitions} current={shared_ms:.4} contiguous={line_ms:.4} gain={:.3}",shared_ms/line_ms);
         println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3} shared={shared_ms:.3} gain={:.3}", mb/scan_ms,mb/selected,selected/shared_ms);
         println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} selected_ms={selected:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
     }
