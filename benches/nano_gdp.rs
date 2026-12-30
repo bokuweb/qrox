@@ -47,6 +47,11 @@ extern "C" {
 const D: usize = 128;
 const H: usize = 8;
 unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
+    let threads: i32 = std::env::var("GDP_THREADS")
+        .unwrap_or_else(|_| "1".into())
+        .parse()
+        .expect("GDP_THREADS must be a positive integer");
+    assert!(threads > 0);
     let slots = lengths.len();
     let t = 3 * lengths.iter().max().unwrap();
     let n = H * t * slots;
@@ -125,7 +130,7 @@ unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
             // Poison both output and state before each execution.
             std::ptr::write_bytes(ggml_get_data(out).cast::<u32>(), 0xff, D * n + size);
             let start = Instant::now();
-            assert_eq!(ggml_graph_compute_with_ctx(ctx, graph, 1), 0);
+            assert_eq!(ggml_graph_compute_with_ctx(ctx, graph, threads), 0);
             if round > 0 {
                 times[mode].push(start.elapsed().as_nanos());
             }
@@ -151,7 +156,7 @@ unsafe fn run(lengths: &[usize], replay: bool, imported: bool) {
         x[x.len() / 2] as f64 / 1000.
     });
     println!(
-        "{lengths:?} replay={replay} imported={imported} base={a:.1}us gdp={b:.1}us {:.2}x",
+        "threads={threads} {lengths:?} replay={replay} imported={imported} base={a:.1}us gdp={b:.1}us {:.2}x",
         a / b
     );
     ggml_free(ctx);
