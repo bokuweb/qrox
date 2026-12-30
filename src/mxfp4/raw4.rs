@@ -506,6 +506,31 @@ pub(super) unsafe fn batch<const N: usize, const K: usize>(
 }
 
 #[test]
+fn centered_pack_extremes() {
+    extern crate std;
+    fn check<const K: usize, const G: usize>() {
+        let mut w = std::vec![0;4*K*17];
+        for (i, b) in w.chunks_exact_mut(17).enumerate() {
+            b[0] = 127;
+            b[1..].fill([0x77, 0xff, 0xf7, 0x7f][i / K]);
+        }
+        for v in [-128i8, 127] {
+            let x = [Block {
+                scale: 0x3c00u16.to_le_bytes(),
+                values: [v; 32],
+            }; K];
+            let mut y = [0.; 4];
+            prepared_panel::<K, G, 6, 6, false>(&w, &prepare::<K, G, 6>(&x), &mut y);
+            for (r, row) in w.chunks_exact(K * 17).enumerate() {
+                assert_eq!(y[r].to_bits(), super::reference(row, &x).to_bits());
+            }
+        }
+    }
+    check::<24, 6>();
+    check::<128, 32>();
+}
+
+#[test]
 fn raw4_matches_scalar() {
     extern crate std;
     use std::vec;
@@ -535,6 +560,8 @@ fn raw4_matches_scalar() {
             prepared_panel::<K, G, 6, 0, true>(w, &prepare::<K, G, 6>(&x), &mut got);
             assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
             prepared_panel::<K, G, 7, 0, true>(w, &prepare::<K, G, 7>(&x), &mut got);
+            assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
+            prepared_panel::<K, G, 6, 6, true>(w, &prepare::<K, G, 6>(&x), &mut got);
             assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
             for (r, row) in w.chunks_exact(17 * K).enumerate() {
                 let expected = super::reference(row, &x);
@@ -903,7 +930,8 @@ fn profile_queue() {
                                 while job < start + parts {
                                     let part = (job - start) as usize;
                                     // Rotate on each invocation, not just between rounds.
-                                    let offset = ((r * (MODES + 2) + j) % copies * experts + a) * tiles;
+                                    let offset =
+                                        ((r * (MODES + 2) + j) % copies * experts + a) * tiles;
                                     if mode == 15 {
                                         let lo = part * tiles / parts as usize;
                                         let hi = (part + 1) * tiles / parts as usize;
