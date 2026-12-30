@@ -8,7 +8,99 @@ pub(super) unsafe fn project<const K: usize>(
     x: &[Block],
     scales: &[f32; K],
 ) -> [f32; 4] {
-    unsafe { project_many::<K, 1, 0>(tile, [x], core::array::from_ref(scales), &[])[0] }
+    unsafe { project_many::<K, 1, 0>(tile, [x], core::array::from_ref(scales), &[], &[])[0] }
+}
+
+#[derive(Clone, Copy)]
+struct Group {
+    lo: __m512i,
+    hi: __m512i,
+    corr: __m512i,
+    factors: __m512,
+}
+
+// Caller provides four consecutive blocks and their scales starting at k.
+#[inline(always)]
+unsafe fn group<const MODE: u8>(x: &[Block], scales: &[f32], k: usize) -> Group {
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let bias = _mm512_set1_epi8(12);
+        let load = |off: usize| {
+            if MODE == 4 {
+                // Four Q8 blocks occupy 136 bytes. For either half, load
+                // two 64-byte windows 68 bytes apart, skipping scales.
+                let p = x.as_ptr().add(k).cast::<u8>().add(2 + off);
+                let idx = core::mem::transmute::<[u8; 64], __m512i>(core::array::from_fn(|i| {
+                    (i / 32 * 64 + i % 32 / 16 * 34 + i % 16) as u8
+                }));
+                // The final window must end at byte 136. Shift each
+                // pair back 14 bytes for the upper half only.
+                let shift = if off == 0 { 0 } else { 14 };
+                let idx = _mm512_add_epi8(idx, _mm512_set1_epi8(shift as i8));
+                return _mm512_permutex2var_epi8(
+                    _mm512_loadu_si512(p.sub(shift).cast()),
+                    idx,
+                    _mm512_loadu_si512(p.add(68 - shift).cast()),
+                );
+            }
+            let part =
+                |i: usize| _mm_loadu_si128(x.get_unchecked(k + i).values.as_ptr().add(off).cast());
+            _mm512_inserti32x4::<3>(
+                _mm512_inserti32x4::<2>(
+                    _mm512_inserti32x4::<1>(_mm512_castsi128_si512(part(0)), part(1)),
+                    part(2),
+                ),
+                part(3),
+            )
+        };
+        let lo = load(0);
+        let hi = load(16);
+        let corr = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, bias, lo), bias, hi);
+        let factors = _mm512_permutexvar_ps(
+            _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
+            _mm512_castps128_ps512(_mm_loadu_ps(scales.as_ptr().add(k))),
+        );
+
+        Group {
+            lo,
+            hi,
+            corr,
+            factors,
+        }
+    }
+}
+
+#[inline(always)]
+#[cfg(test)]
+fn prepare<const K: usize, const G: usize>(x: &[Block; K]) -> [Group; G] {
+    use super::Activation;
+    const {
+        assert!(G * 4 == K);
+    }
+    let scales: [f32; K] = core::array::from_fn(|k| x[k].factor());
+    core::array::from_fn(|g| unsafe { group::<0>(x, &scales, g * 4) })
+}
+
+#[inline(always)]
+#[cfg(test)]
+fn prepared_panel<const K: usize, const G: usize>(
+    weights: &[u8],
+    groups: &[Group; G],
+    out: &mut [f32],
+) {
+    const {
+        assert!(G * 4 == K);
+    }
+    let bytes = 4 * K * 17;
+    for (r, (tile, y)) in weights
+        .chunks_exact(bytes)
+        .zip(out.chunks_exact_mut(4))
+        .enumerate()
+    {
+        let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
+        let v = unsafe { project_many::<K, 1, 5>(tile, [&[]], &[[0.; K]], ahead, groups) };
+        y.copy_from_slice(&v[0]);
+    }
 }
 #[inline(always)]
 unsafe fn project_many<const K: usize, const N: usize, const MODE: u8>(
@@ -16,8 +108,17 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8>(
     xs: [&[Block]; N],
     scales: &[[f32; K]; N],
     ahead: &[u8],
+    prepared: &[Group],
 ) -> [[f32; 4]; N] {
-    debug_assert!(K % 4 == 0 && xs.iter().all(|x| x.len() == K) && tile.len() == 4 * K * 17);
+    debug_assert!(
+        K % 4 == 0
+            && (if MODE == 5 {
+                N == 1 && prepared.len() == K / 4
+            } else {
+                xs.iter().all(|x| x.len() == K)
+            })
+            && tile.len() == 4 * K * 17
+    );
     // SAFETY: each iteration reads 64+4 bytes of each 68-byte weight group
     // and both 16-byte halves of four Q8 blocks. No padding is required.
     unsafe {
@@ -38,7 +139,7 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8>(
         let mut sums = [_mm_setzero_ps(); N];
         for k in (0..K).step_by(4) {
             // The optional slice contains exactly the next four rows of this job.
-            if (MODE == 2 || MODE == 3 || (MODE == 4 && K == 128)) && ahead.len() == 4 * K * 17 {
+            if (MODE == 2 || MODE == 3 || (MODE >= 4 && K == 128)) && ahead.len() == 4 * K * 17 {
                 for i in 0..4 {
                     let offset = if MODE != 3 {
                         (k + i) * 17 * 4
@@ -77,39 +178,16 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8>(
             for col in 0..N {
                 let x = xs[col];
                 let mut sum = sums[col];
-                let load = |off: usize| {
-                    if MODE == 4 {
-                        // Four Q8 blocks occupy 136 bytes. For either half, load
-                        // two 64-byte windows 68 bytes apart, skipping scales.
-                        let p = x.as_ptr().add(k).cast::<u8>().add(2 + off);
-                        let idx =
-                            core::mem::transmute::<[u8; 64], __m512i>(core::array::from_fn(|i| {
-                                (i / 32 * 64 + i % 32 / 16 * 34 + i % 16) as u8
-                            }));
-                        // The final window must end at byte 136. Shift each
-                        // pair back 14 bytes for the upper half only.
-                        let shift = if off == 0 { 0 } else { 14 };
-                        let idx = _mm512_add_epi8(idx, _mm512_set1_epi8(shift as i8));
-                        return _mm512_permutex2var_epi8(
-                            _mm512_loadu_si512(p.sub(shift).cast()),
-                            idx,
-                            _mm512_loadu_si512(p.add(68 - shift).cast()),
-                        );
-                    }
-                    let part = |i: usize| {
-                        _mm_loadu_si128(x.get_unchecked(k + i).values.as_ptr().add(off).cast())
-                    };
-                    _mm512_inserti32x4::<3>(
-                        _mm512_inserti32x4::<2>(
-                            _mm512_inserti32x4::<1>(_mm512_castsi128_si512(part(0)), part(1)),
-                            part(2),
-                        ),
-                        part(3),
-                    )
+                let Group {
+                    lo,
+                    hi,
+                    corr,
+                    factors,
+                } = if MODE == 5 {
+                    *prepared.get_unchecked(k / 4)
+                } else {
+                    group::<MODE>(x, &scales[col], k)
                 };
-                let lo = load(0);
-                let hi = load(16);
-                let corr = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, bias, lo), bias, hi);
                 let [u, v, w, z] = [u, v, w, z].map(|(l, h)| {
                     if MODE == 1 {
                         let init = _mm512_sub_epi32(zero, corr);
@@ -126,10 +204,6 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8>(
                 let q = pair(w, z);
                 let dots =
                     _mm512_add_epi32(_mm512_unpacklo_epi64(p, q), _mm512_unpackhi_epi64(p, q));
-                let factors = _mm512_permutexvar_ps(
-                    _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
-                    _mm512_castps128_ps512(_mm_loadu_ps(scales[col].as_ptr().add(k))),
-                );
                 let terms = _mm512_mul_ps(_mm512_mul_ps(scale, factors), _mm512_cvtepi32_ps(dots));
                 sum = _mm_add_ps(sum, _mm512_castps512_ps128(terms));
                 sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<1>(terms));
@@ -160,7 +234,7 @@ pub(super) unsafe fn batch<const N: usize, const K: usize>(
             core::array::from_fn(|c| core::array::from_fn(|k| xs[c].get_unchecked(k).factor()));
         for r in (0..n).step_by(4) {
             let tile = core::slice::from_raw_parts(w.add(r * K * 17), 4 * K * 17);
-            let ys = project_many::<K, N, 0>(tile, xs, &scales, &[]);
+            let ys = project_many::<K, N, 0>(tile, xs, &scales, &[], &[]);
             for (c, y) in ys.iter().enumerate() {
                 core::ptr::copy_nonoverlapping(y.as_ptr(), dst.add(c * 16 + r), 4);
             }
@@ -172,7 +246,7 @@ pub(super) unsafe fn batch<const N: usize, const K: usize>(
 fn raw4_matches_scalar() {
     extern crate std;
     use std::vec;
-    fn check<const K: usize>() {
+    fn check<const K: usize, const G: usize>() {
         let x = core::array::from_fn::<_, K, _>(|k| Block {
             scale: (1u16 + (k * 13 % 32) as u16).to_le_bytes(),
             values: core::array::from_fn(|i| (i * 197 + k * 89) as i8),
@@ -188,6 +262,9 @@ fn raw4_matches_scalar() {
             }
             let mut y = [0.; 4];
             super::tile::<K, 3>(w, &x, &mut y);
+            let mut got = [0.; 4];
+            prepared_panel::<K, G>(w, &prepare::<K, G>(&x), &mut got);
+            assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
             for (r, row) in w.chunks_exact(17 * K).enumerate() {
                 let expected = super::reference(row, &x);
                 assert!(expected.is_finite());
@@ -199,8 +276,8 @@ fn raw4_matches_scalar() {
             }
         }
     }
-    check::<24>();
-    check::<128>();
+    check::<24, 6>();
+    check::<128, 32>();
 }
 
 #[test]
@@ -263,8 +340,9 @@ pub(super) fn panel<const K: usize, const MODE: u8>(
         .enumerate()
     {
         let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
-        let v =
-            unsafe { project_many::<K, 1, MODE>(tile, [x], core::array::from_ref(&scales), ahead) };
+        let v = unsafe {
+            project_many::<K, 1, MODE>(tile, [x], core::array::from_ref(&scales), ahead, &[])
+        };
         y.copy_from_slice(&v[0]);
     }
 }
@@ -285,7 +363,7 @@ fn profile_queue() {
         vec,
     };
     #[inline(never)]
-    fn project_tile<const K: usize>(
+    fn project_tile<const K: usize, const G: usize>(
         mode: usize,
         w: &[u8],
         x: &[[Block; K]; 3],
@@ -304,6 +382,7 @@ fn profile_queue() {
                 }
                 (1, 1) => super::tile::<K, 3>(w, &x[0], &mut y[..16]),
                 (3, 1) => panel::<K, 1>(w, &x[0], &mut y[..16]),
+                (6..=7, 1) => prepared_panel::<K, G>(w, &prepare::<K, G>(&x[0]), &mut y[..16]),
                 (5, 1) => panel::<K, 4>(w, &x[0], &mut y[..16]),
                 (4, 1) => panel::<K, 3>(w, &x[0], &mut y[..16]),
                 (_, 1) => super::qrox_rust_mxfp4(w.as_ptr(), ptrs[0], y.as_mut_ptr(), 16, K),
@@ -311,7 +390,7 @@ fn profile_queue() {
             }
         }
     }
-    fn bench<const K: usize>(mixed: bool) {
+    fn bench<const K: usize, const G: usize>(mixed: bool) {
         let threads = thread::available_parallelism().unwrap().get().min(4);
         let mut counts = [0i64; 256];
         if mixed {
@@ -340,24 +419,24 @@ fn profile_queue() {
         });
         for n in 1..=3 {
             let mut expected = [-1.; 48];
-            project_tile(0, &w[..K * 272], &x, &mut expected, n);
-            for mode in 1..=5 {
+            project_tile::<K, G>(0, &w[..K * 272], &x, &mut expected, n);
+            for mode in 1..=7 {
                 let mut got = [-1.; 48];
-                project_tile(mode, &w[..K * 272], &x, &mut got, n);
+                project_tile::<K, G>(mode, &w[..K * 272], &x, &mut got, n);
                 assert_eq!(got.map(f32::to_bits), expected.map(f32::to_bits));
             }
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        let mut times = [[0.; 15]; 6];
+        let mut times = [[0.; 15]; 8];
         thread::scope(|scope| {
             for tid in 0..threads {
                 let (sync, next, w, x) = (&sync, &next, &w, &x);
                 scope.spawn(move || {
                     let mut y = [0.; 48];
                     for r in 0..18 {
-                        for j in 0..6 {
-                            let mode = (r + j) % 6;
+                        for j in 0..8 {
+                            let mode = (r + j) % 8;
                             sync.wait();
                             let mut job = tid as u32;
                             let mut start = 0;
@@ -365,17 +444,27 @@ fn profile_queue() {
                                 while job < start + parts {
                                     let part = (job - start) as usize;
                                     let offset = (r % copies * experts + a) * tiles;
+                                    let groups = (mode == 7 && counts[a] == 1)
+                                        .then(|| prepare::<K, G>(&x[0]));
                                     for t in part * tiles / parts as usize
                                         ..(part + 1) * tiles / parts as usize
                                     {
                                         let pos = (offset + t) * K * 272;
-                                        project_tile(
-                                            mode,
-                                            &w[pos..pos + K * 272],
-                                            x,
-                                            &mut y,
-                                            counts[a] as usize,
-                                        );
+                                        if let Some(ref g) = groups {
+                                            prepared_panel::<K, G>(
+                                                &w[pos..pos + K * 272],
+                                                g,
+                                                &mut y[..16],
+                                            );
+                                        } else {
+                                            project_tile::<K, G>(
+                                                mode,
+                                                &w[pos..pos + K * 272],
+                                                x,
+                                                &mut y,
+                                                counts[a] as usize,
+                                            );
+                                        }
                                         black_box(&y);
                                     }
                                     job = next.fetch_add(1, Relaxed);
@@ -391,25 +480,25 @@ fn profile_queue() {
                 });
             }
             for r in 0..18 {
-                for j in 0..6 {
+                for j in 0..8 {
                     next.store(threads as u32, Relaxed);
                     let start = Instant::now();
                     sync.wait();
                     sync.wait();
                     if r >= 3 {
-                        times[(r + j) % 6][r - 3] = start.elapsed().as_secs_f64() * 1e3;
+                        times[(r + j) % 8][r - 3] = start.elapsed().as_secs_f64() * 1e3;
                     }
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm] = times.map(|mut t| {
+        let [old, direct, ffi, neg, rows, perm, prep, job] = times.map(|mut t| {
             t.sort_by(f64::total_cmp);
             t[7]
         });
-        println!("direct_queue K={K} experts={experts} workers={threads} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
+        println!("direct_queue K={K} experts={experts} workers={threads} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
     }
     for mixed in [false, true] {
-        bench::<24>(mixed);
-        bench::<128>(mixed);
+        bench::<24, 6>(mixed);
+        bench::<128, 32>(mixed);
     }
 }
