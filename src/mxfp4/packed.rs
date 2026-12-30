@@ -1007,25 +1007,25 @@ fn stream_up_spans() {
     // prefetchable group for both partial and full expert ranges.
     let mut storage = vec![0u8; 4096 * K * 17 + 1];
     let weights = &mut storage[1..];
-    for (i, group) in weights.chunks_exact_mut(272).enumerate() {
-        for (j, v) in group.iter_mut().enumerate() {
-            *v = if j < 256 {
-                (i * 31 + j * 113) as u8
-            } else {
-                101 + ((i + j) % 37) as u8
-            };
+    let mut raw = vec![0u8; weights.len()];
+    for (i, b) in raw.chunks_exact_mut(17).enumerate() {
+        b[0] = 101 + (i % 37) as u8;
+        for (j, v) in b[1..].iter_mut().enumerate() {
+            *v = (i * 31 + j * 113) as u8;
         }
     }
-    let mut expected = vec![f32::NAN; 4096];
     unsafe {
-        assert!(qrox_nano_packed_mv(
-            weights.as_ptr(),
-            x.as_ptr(),
-            expected.as_mut_ptr(),
-            4096,
+        assert!(qrox_nano_pack(
+            raw.as_ptr(),
+            weights.as_mut_ptr(),
+            weights.len(),
             K
         ));
     }
+    let expected: std::vec::Vec<_> = raw
+        .chunks_exact(17 * K)
+        .map(|row| super::reference(row, &x))
+        .collect();
     for width in [1, 8] {
         for n in [16, 1008, 1024, 1040, 1280, 4096] {
             let mut y = vec![f32::NAN; n + 2];
