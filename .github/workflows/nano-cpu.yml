@@ -76,6 +76,8 @@ jobs:
             if [[ "${{ inputs.amd_queue }}" == "true" ]]; then
               ./nano-tests mxfp4::raw4:: --test-threads=1
               for trial in 1 2 3; do
+                QROX_PROFILE_PRIME=1 ./nano-tests --exact mxfp4::raw4::profile_queue --ignored --nocapture | tee prime.log
+                test "$(grep -c '^prime K=' prime.log)" -eq 12
                 ./nano-tests --exact mxfp4::raw4::profile_compact --ignored --nocapture | tee compact.log
                 test "$(grep -c '^compact K=' compact.log)" -eq 12
                 QROX_PROFILE_OVERLAP=1 ./nano-tests --exact mxfp4::raw4::profile_queue --ignored --nocapture | tee overlap.log

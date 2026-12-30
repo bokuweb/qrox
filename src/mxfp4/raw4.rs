@@ -1021,7 +1021,8 @@ fn profile_queue() {
         }
     }
     fn bench<const K: usize, const G: usize>(width: usize, partitions: u32) {
-        let scheduling = width >= 8 || std::env::var_os("QROX_PROFILE_TAPER").is_some();
+        let prime = std::env::var_os("QROX_PROFILE_PRIME").is_some();
+        let scheduling = prime || width >= 8 || std::env::var_os("QROX_PROFILE_TAPER").is_some();
         // The overlap benchmark is only valid with full-span kernels. Legacy
         // per-tile variants support at most three distinct inputs.
         let overlap = width >= 8;
@@ -1180,7 +1181,9 @@ fn profile_queue() {
         // the starting mode rotates. Visit every backing buffer.
         const MODES: usize = 26;
         assert_ne!((MODES - 1) % copies, 0); // copies is prime (3 or 13)
-        let modes = if scheduling {
+        let modes = if prime {
+            6
+        } else if scheduling {
             if overlap {
                 9
             } else if width == 1 {
@@ -1204,7 +1207,7 @@ fn profile_queue() {
                     for r in 0..samples + 3 {
                         for j in 0..modes {
                             let variant = (r + j) % modes;
-                            let mode = if overlap && variant == 5 {
+                            let mode = if !prime && overlap && variant == 5 {
                                 15
                             } else if scheduling {
                                 18
@@ -1213,7 +1216,9 @@ fn profile_queue() {
                             };
                             sync.wait();
                             let mut local = [0u32; 256];
-                            let (tasks, total) = if scheduling && !overlap && variant == 5 {
+                            let (tasks, total) = if prime {
+                                (&tasks, total)
+                            } else if scheduling && !overlap && variant == 5 {
                                 let n = super::single_waves(
                                     black_box(&counts),
                                     tiles as u32,
@@ -1267,6 +1272,34 @@ fn profile_queue() {
                                     let part = (job - start) as usize;
                                     // Rotate on each invocation, not just between rounds.
                                     let offset = ((r * modes + j) % copies * experts + a) * tiles;
+                                    if prime {
+                                        // Prepare the cold first four rows while the kernel
+                                        // sets up Q8 inputs. Later panels already have hints.
+                                        let first =
+                                            (offset + part * tiles / parts as usize) * K * 272;
+                                        let tile = &w[first..first + K * 272];
+                                        let hint = |byte: usize| unsafe {
+                                            _mm_prefetch::<_MM_HINT_T0>(
+                                                (&tile[byte] as *const u8).cast(),
+                                            );
+                                        };
+                                        match variant {
+                                            1 => (0..32).for_each(|i| hint(i * 64)),
+                                            2..=4 => {
+                                                let lines = if K == 24 {
+                                                    2 * (variant - 1)
+                                                } else {
+                                                    1 << variant
+                                                };
+                                                for line in 0..lines {
+                                                    for row in 0..4 {
+                                                        hint(row * K * 17 + line * 64);
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
                                     if mode == 15 {
                                         let lo = part * tiles / parts as usize;
                                         let hi = (part + 1) * tiles / parts as usize;
@@ -1389,6 +1422,10 @@ fn profile_queue() {
                 t.sort_by(f64::total_cmp);
                 t[17]
             });
+            if prime {
+                println!("prime K={K} experts={experts} workers={threads} partitions={partitions} jobs={total} base={:.4} linear={:.4} short={:.4} medium={:.4} long={:.4} control={:.4}",med[0],med[1],med[2],med[3],med[4],med[5]);
+                return;
+            }
             if overlap {
                 let mb = (experts * tiles * K * 272) as f64 / 1e6;
                 println!("overlap{experts} K={K} workers={threads} partitions={partitions} jobs={total} scan_ms={:.4} scan_gbs={:.2} projection_ms={:.4} projection_gbs={:.2} control_ms={:.4} div2_ms={:.4} div4_ms={:.4} taper_ms={:.4} weighted_ms={:.4} weighted_taper_ms={:.4} weighted_half_ms={:.4}",
@@ -1420,6 +1457,13 @@ fn profile_queue() {
         thread::available_parallelism().unwrap().get().min(4) as u32,
         32,
     ] {
+        if std::env::var_os("QROX_PROFILE_PRIME").is_some() {
+            for width in [1, 8, 66] {
+                bench::<24, 6>(width, partitions);
+                bench::<128, 32>(width, partitions);
+            }
+            continue;
+        }
         if std::env::var_os("QROX_PROFILE_OVERLAP").is_some() {
             bench::<24, 6>(8, partitions);
             bench::<128, 32>(8, partitions);
