@@ -3096,6 +3096,47 @@ fn measure_suffix(
 }
 
 fn draft_match(ids: &[u64]) -> Option<(usize, usize)> {
+    let (&last, prefix) = ids.split_last()?;
+    let mut best = 5;
+    let mut distance = None;
+    // Keep nearest-match tie breaking while skipping blocks without
+    // the last token. A better match must also agree at offset best.
+    for (b, chunk) in prefix.chunks(32).enumerate().rev() {
+        if b * 32 + chunk.len() <= best {
+            break;
+        }
+        if !chunk.contains(&last) {
+            continue;
+        }
+        for (i, &token) in chunk.iter().enumerate().rev() {
+            let end = b * 32 + i;
+            if end < best {
+                return distance.map(|gap| (gap, best));
+            }
+            if (token != last) | (ids[end - best] != prefix[prefix.len() - best]) {
+                continue;
+            }
+            let n = 1 + prefix
+                .iter()
+                .rev()
+                .zip(ids[..end].iter().rev())
+                .take(15)
+                .take_while(|(a, b)| a == b)
+                .count();
+            if n > best {
+                best = n;
+                distance = Some(prefix.len() - end);
+                if best == 16 {
+                    return distance.map(|gap| (gap, best));
+                }
+            }
+        }
+    }
+    distance.map(|gap| (gap, best))
+}
+
+#[cfg(test)]
+fn reference_match(ids: &[u64]) -> Option<(usize, usize)> {
     let size = ids.len();
     let mut best = 5;
     let mut distance = None;
@@ -3119,6 +3160,56 @@ fn draft_match(ids: &[u64]) -> Option<(usize, usize)> {
         }
     }
     distance.map(|gap| (gap, best))
+}
+
+#[test]
+fn suffix_search_preserves_nearest_longest() {
+    let mut seed = 77u64;
+    for range in [1, 2, 7, 256, 100000] {
+        let mut row = Vec::new();
+        for i in 0..512 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let v = if i % 47 >= 30 {
+                row[i - 23]
+            } else {
+                (seed >> 32) % range
+            };
+            row.push(v);
+            assert_eq!(draft_match(&row), reference_match(&row));
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn profile_match() {
+    use std::hint::black_box;
+    for range in [4, 128, 100000] {
+        let mut seed = 77u64;
+        let row: Vec<_> = (0..4127)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 32) % range
+            })
+            .collect();
+        for len in [956, 4127] {
+            for f in [
+                reference_match as fn(&[u64]) -> Option<(usize, usize)>,
+                draft_match,
+            ] {
+                let start = std::time::Instant::now();
+                for _ in 0..16 {
+                    for n in len - 128..len {
+                        black_box(f(black_box(&row[..n])));
+                    }
+                }
+                println!(
+                    "range={range} len={len} ns/lookup {}",
+                    start.elapsed().as_nanos() / 2048
+                );
+            }
+        }
+    }
 }
 
 fn draft(ids: &[u64]) -> Option<[u64; 5]> {

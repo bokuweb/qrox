@@ -15,6 +15,7 @@ struct Stats {
 
 #[derive(Clone, Copy)]
 enum Mode<'a> {
+    Baseline(&'a [i32; 1110]),
     Sequence(&'a [i32; 1110]),
     Suffix(usize),
     Consensus,
@@ -37,9 +38,15 @@ fn simulate(tokens: &[i32], prompt: usize, mode: Mode, depth: usize, checkpoint:
         let history = &tokens[..pos];
         let mut buf = [0; 31];
         let draft = match mode {
-            Mode::Sequence(ids) => {
-                let len =
-                    qrox::nano_copy::sequence(history, tokens[pos], prompt, ids, &mut buf[..depth]);
+            Mode::Sequence(ids) | Mode::Baseline(ids) => {
+                let len = qrox::nano_copy::sequence_with_recovery(
+                    history,
+                    tokens[pos],
+                    prompt,
+                    ids,
+                    &mut buf[..depth],
+                    matches!(mode, Mode::Sequence(_)),
+                );
                 &buf[..len]
             }
             Mode::Anchor => qrox::nano_copy::anchored(history, tokens[pos], depth),
@@ -125,12 +132,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Hybrid,
     ]
     .into_iter()
+    .chain(ids.as_ref().map(Mode::Baseline))
     .chain(ids.as_ref().map(Mode::Sequence))
     {
         let label = match mode {
             Mode::Suffix(min) => format!("min={min}"),
             Mode::Anchor => "anchored".into(),
             Mode::Unaligned => "unaligned".into(),
+            Mode::Baseline(_) => "no-edits".into(),
             Mode::Sequence(_) => "sequence".into(),
             Mode::Hybrid => "hybrid".into(),
             Mode::Consensus => "consensus".into(),
@@ -252,5 +261,66 @@ fn profile_sequence_search() {
             ));
         }
         eprintln!("history={len} ns_per_call={}", start.elapsed().as_micros());
+    }
+}
+
+#[test]
+#[ignore]
+fn profile_edit() {
+    let ids = [-1; 1110];
+    let prompt: Vec<i32> = (10000..10956).collect();
+    for kind in ["replace", "insert", "delete", "unrelated", "diverge"] {
+        let mut totals = [[0usize; 5]; 2];
+        for stride in [41, 72, 91] {
+            for offset in 0..8 {
+                let mut output = prompt[..906].to_vec();
+                for i in ((32 + offset)..890).step_by(stride).rev() {
+                    let n = 1 + i % 5;
+                    let changed = 30000 + i as i32;
+                    let values = changed..changed + n as i32;
+                    match kind {
+                        "replace" => {
+                            output.splice(i..i + n, values);
+                        }
+                        "insert" => {
+                            output.splice(i..i, values);
+                        }
+                        "delete" => {
+                            output.drain(i..i + n);
+                        }
+                        "diverge" => {
+                            output[i] = changed;
+                            output[i + 3..i + 18].fill(changed + 1);
+                        }
+                        _ => {}
+                    }
+                }
+                if kind == "unrelated" {
+                    output.iter_mut().for_each(|x| *x += 50000);
+                }
+                let mut tokens = prompt.clone();
+                tokens.extend(output);
+                for (t, m) in totals
+                    .iter_mut()
+                    .zip([Mode::Baseline(&ids), Mode::Sequence(&ids)])
+                {
+                    let start = std::time::Instant::now();
+                    let s = simulate(&tokens, prompt.len(), m, 15, true);
+                    for (a, b) in t.iter_mut().zip([
+                        s.calls,
+                        s.calls + s.proposed + s.replayed,
+                        s.retries,
+                        s.accepted,
+                        start.elapsed().as_micros() as usize,
+                    ]) {
+                        *a += b;
+                    }
+                }
+            }
+        }
+        println!("{kind} calls/positions/retries/accepted/us {totals:?}");
+        if matches!(kind, "replace" | "insert" | "delete") {
+            assert!(totals[1][0] < totals[0][0]);
+        }
     }
 }

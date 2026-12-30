@@ -565,6 +565,53 @@ pub fn sequence(
     ids: &[i32; DECIMALS],
     out: &mut [i32],
 ) -> usize {
+    sequence_with_recovery(h, last, prompt, ids, out, true)
+}
+
+// Require 12 copied tokens before a short edit and three matches after.
+// Abstain on ambiguous source positions and frequent triples.
+fn after_edit(h: &[i32], last: i32, prompt: usize, limit: usize) -> Option<&[i32]> {
+    let generated = h.get(prompt..)?;
+    if generated.len() < 14 {
+        return None;
+    }
+    let (before, prev) = generated.split_at_checked(generated.len() - 2)?;
+    let source = h.get(..prompt.checked_sub(1)?)?;
+    let mut found = None;
+    let mut hits = 0;
+    for end in occurrences(source, last) {
+        if end < 14 || source.get(end - 2..end) != Some(prev) {
+            continue;
+        }
+        hits += 1;
+        if hits > 8 {
+            return None;
+        }
+        let matched = (0..=8.min(before.len() - 12)).any(|skip| {
+            let stop = before.len() - skip;
+            let anchor = before.get(stop - 12..stop);
+            (0..=8.min(end - 14)).any(|gap| {
+                let i = end - 2 - gap;
+                (gap + skip > 0) && source.get(i - 12..i) == anchor
+            })
+        });
+        if matched && found.replace(end + 1).is_some() {
+            return None;
+        }
+    }
+    let tail = source.get(found?..)?;
+    tail.get(..limit.min(tail.len()))
+}
+
+/// Replay can disable edit recovery for paired comparisons.
+pub fn sequence_with_recovery(
+    h: &[i32],
+    last: i32,
+    prompt: usize,
+    ids: &[i32; DECIMALS],
+    out: &mut [i32],
+    recover: bool,
+) -> usize {
     if let Some(n) = tool::draft(h, last, prompt, ids, out) {
         return n;
     }
@@ -691,6 +738,13 @@ pub fn sequence(
     if extended != 0 {
         return extended;
     }
+    // Five guesses plus the sampled token restore the normal eight-token
+    // match without risking a wide verification immediately after an edit.
+    let draft = if recover && draft.is_empty() && out.len() >= 3 {
+        after_edit(h, last, prompt, out.len().min(5)).unwrap_or_default()
+    } else {
+        draft
+    };
     for (dst, src) in out.iter_mut().zip(draft) {
         *dst = *src;
     }
@@ -913,5 +967,33 @@ fn occurrence_order_across_blocks() {
         for t in 0..=2 {
             assert!(occurrences(&h[..n], t).eq((0..n).rev().filter(|&i| h[i] == t)));
         }
+    }
+}
+
+#[test]
+fn edit_recovery_bounds_and_ambiguity() {
+    extern crate std;
+    use std::vec::Vec;
+    let source: Vec<_> = (10000..10032).collect();
+    for (skip, insert) in [(0, 4), (5, 0), (8, 8)] {
+        let mut h = source.clone();
+        h.extend_from_slice(&source[..12]);
+        h.extend(20000..20000 + insert);
+        h.push(source[12 + skip]);
+        assert_eq!(after_edit(&h, source[13 + skip], 32, 16), None);
+        h.push(source[13 + skip]);
+        let last = source[14 + skip];
+        let mut out = [-1; 4];
+        assert_eq!(
+            sequence(&h, last, source.len(), &[-1; DECIMALS], &mut out[..3]),
+            3
+        );
+        assert_eq!(&out[..3], &source[15 + skip..18 + skip]);
+        assert_eq!(out[3], -1);
+        assert_eq!(after_edit(&h, last, 32, 64), Some(&source[15 + skip..31]));
+        assert_eq!(after_edit(&h, last, 33, 64), None);
+        let mut twice = source.clone();
+        twice.extend_from_slice(&h);
+        assert_eq!(after_edit(&twice, last, 64, 64), None);
     }
 }
