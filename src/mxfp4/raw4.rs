@@ -8,7 +8,9 @@ pub(super) unsafe fn project<const K: usize>(
     x: &[Block],
     scales: &[f32; K],
 ) -> [f32; 4] {
-    unsafe { project_many::<K, 1, 0, 0>(tile, [x], core::array::from_ref(scales), &[], &[])[0] }
+    unsafe {
+        project_many::<K, 1, 0, 0, false>(tile, [x], core::array::from_ref(scales), &[], &[])[0]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -91,7 +93,13 @@ fn prepare<const K: usize, const G: usize, const MODE: u8>(x: &[Block; K]) -> [G
 }
 
 #[inline(always)]
-fn prepared_panel<const K: usize, const G: usize, const MODE: u8, const PF: u8>(
+fn prepared_panel<
+    const K: usize,
+    const G: usize,
+    const MODE: u8,
+    const PF: u8,
+    const EXPANDED: bool,
+>(
     weights: &[u8],
     groups: &[Group; G],
     out: &mut [f32],
@@ -111,7 +119,9 @@ fn prepared_panel<const K: usize, const G: usize, const MODE: u8, const PF: u8>(
             1
         };
         let ahead = weights.get(next * bytes..(next + 1) * bytes).unwrap_or(&[]);
-        let v = unsafe { project_many::<K, 1, MODE, PF>(tile, [&[]], &[[0.; K]], ahead, groups) };
+        let v = unsafe {
+            project_many::<K, 1, MODE, PF, EXPANDED>(tile, [&[]], &[[0.; K]], ahead, groups)
+        };
         y.copy_from_slice(&v[0]);
     }
 }
@@ -147,7 +157,7 @@ unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>
         let bytes = 4 * K * 17;
         for (r, tile) in weights.chunks_exact(bytes).enumerate() {
             let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
-            let v = project_many::<K, N, MODE, 2>(
+            let v = project_many::<K, N, MODE, 2, false>(
                 tile,
                 [&[]; N],
                 &[[0.; K]; N],
@@ -217,11 +227,17 @@ pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k
     // rejects unsupported CPUs before dereferencing any argument.
     unsafe {
         if super::raw4_cpu(false) {
-            job_mode::<7, 2>(w, x, y, n, k)
+            // Small single-route ranges on 1Ah benefit from dword
+            // exponents. Long down projections regressed with that layout.
+            if (k == 24 && n <= 1024) || (k == 128 && n <= 32) {
+                job_mode::<7, 2, true>(w, x, y, n, k)
+            } else {
+                job_mode::<7, 2, false>(w, x, y, n, k)
+            }
         } else if k == 128 {
-            job_mode::<6, 4>(w, x, y, n, k)
+            job_mode::<6, 4, true>(w, x, y, n, k)
         } else {
-            job_mode::<6, 2>(w, x, y, n, k)
+            job_mode::<6, 2, true>(w, x, y, n, k)
         }
     }
 }
@@ -236,14 +252,14 @@ unsafe fn job_prefetch<const PF: u8>(
     k: usize,
 ) -> bool {
     if super::raw4_cpu(false) {
-        unsafe { job_mode::<7, PF>(w, x, y, n, k) }
+        unsafe { job_mode::<7, PF, false>(w, x, y, n, k) }
     } else {
-        unsafe { job_mode::<6, PF>(w, x, y, n, k) }
+        unsafe { job_mode::<6, PF, false>(w, x, y, n, k) }
     }
 }
 
 #[inline(never)]
-unsafe fn job_mode<const MODE: u8, const PF: u8>(
+unsafe fn job_mode<const MODE: u8, const PF: u8, const EXPANDED: bool>(
     w: *const u8,
     x: *const Block,
     y: *mut f32,
@@ -261,9 +277,13 @@ unsafe fn job_mode<const MODE: u8, const PF: u8>(
         let weights = core::slice::from_raw_parts(w, n * k * 17);
         let out = core::slice::from_raw_parts_mut(y, n);
         if k == 24 {
-            prepared_panel::<24, 6, MODE, PF>(weights, &prepare::<24, 6, MODE>(&*x.cast()), out);
+            prepared_panel::<24, 6, MODE, PF, EXPANDED>(
+                weights,
+                &prepare::<24, 6, MODE>(&*x.cast()),
+                out,
+            );
         } else {
-            prepared_panel::<128, 32, MODE, PF>(
+            prepared_panel::<128, 32, MODE, PF, EXPANDED>(
                 weights,
                 &prepare::<128, 32, MODE>(&*x.cast()),
                 out,
@@ -274,7 +294,13 @@ unsafe fn job_mode<const MODE: u8, const PF: u8>(
 }
 
 #[inline(always)]
-unsafe fn project_many<const K: usize, const N: usize, const MODE: u8, const PF: u8>(
+unsafe fn project_many<
+    const K: usize,
+    const N: usize,
+    const MODE: u8,
+    const PF: u8,
+    const EXPANDED: bool,
+>(
     tile: &[u8],
     xs: [&[Block]; N],
     scales: &[[f32; K]; N],
@@ -305,7 +331,8 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8, const PF:
         }));
         // Each lane takes exponents from the same block in two rows.
         let exp: __m512i = core::mem::transmute(core::array::from_fn::<u8, 64, _>(|i| {
-            ((i / 16) * 17 + 64 * (i % 2)) as u8
+            let row = if EXPANDED { i / 4 } else { i };
+            ((i / 16) * 17 + 64 * (row % 2)) as u8
         }));
         let mut sums = [_mm_setzero_ps(); N];
         for k in (0..K).step_by(4) {
@@ -348,12 +375,16 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8, const PF:
             let (d, z) = row(3);
             let ab = _mm512_permutex2var_epi8(a, exp, b);
             let cd = _mm512_permutex2var_epi8(c, exp, d);
-            // Broadcast each lane's four bytes as separate i32 exponents.
-            let packed = _mm512_unpacklo_epi16(ab, cd);
-            let e = _mm512_and_si512(
-                _mm512_srlv_epi32(packed, _mm512_set4_epi32(24, 16, 8, 0)),
-                _mm512_set1_epi32(255),
-            );
+            let e = if EXPANDED {
+                // The exponent is already replicated across each dword.
+                _mm512_srli_epi32::<24>(_mm512_unpacklo_epi64(ab, cd))
+            } else {
+                let packed = _mm512_unpacklo_epi16(ab, cd);
+                _mm512_and_si512(
+                    _mm512_srlv_epi32(packed, _mm512_set4_epi32(24, 16, 8, 0)),
+                    _mm512_set1_epi32(255),
+                )
+            };
             let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
             let small = _mm512_slli_epi32::<21>(_mm512_add_epi32(e, _mm512_set1_epi32(1)));
             let scale = _mm512_castsi512_ps(_mm512_max_epi32(normal, small));
@@ -427,7 +458,7 @@ pub(super) unsafe fn batch<const N: usize, const K: usize>(
             core::array::from_fn(|c| core::array::from_fn(|k| xs[c].get_unchecked(k).factor()));
         for r in (0..n).step_by(4) {
             let tile = core::slice::from_raw_parts(w.add(r * K * 17), 4 * K * 17);
-            let ys = project_many::<K, N, 0, 0>(tile, xs, &scales, &[], &[]);
+            let ys = project_many::<K, N, 0, 0, false>(tile, xs, &scales, &[], &[]);
             for (c, y) in ys.iter().enumerate() {
                 core::ptr::copy_nonoverlapping(y.as_ptr(), dst.add(c * 16 + r), 4);
             }
@@ -456,11 +487,15 @@ fn raw4_matches_scalar() {
             let mut y = [0.; 4];
             super::tile::<K, 3>(w, &x, &mut y);
             let mut got = [0.; 4];
-            prepared_panel::<K, G, 5, 0>(w, &prepare::<K, G, 5>(&x), &mut got);
+            prepared_panel::<K, G, 5, 0, false>(w, &prepare::<K, G, 5>(&x), &mut got);
             assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
-            prepared_panel::<K, G, 6, 0>(w, &prepare::<K, G, 6>(&x), &mut got);
+            prepared_panel::<K, G, 6, 0, false>(w, &prepare::<K, G, 6>(&x), &mut got);
             assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
-            prepared_panel::<K, G, 7, 0>(w, &prepare::<K, G, 7>(&x), &mut got);
+            prepared_panel::<K, G, 7, 0, false>(w, &prepare::<K, G, 7>(&x), &mut got);
+            assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
+            prepared_panel::<K, G, 6, 0, true>(w, &prepare::<K, G, 6>(&x), &mut got);
+            assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
+            prepared_panel::<K, G, 7, 0, true>(w, &prepare::<K, G, 7>(&x), &mut got);
             assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
             for (r, row) in w.chunks_exact(17 * K).enumerate() {
                 let expected = super::reference(row, &x);
@@ -598,7 +633,13 @@ pub(super) fn panel<const K: usize, const MODE: u8>(
     {
         let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
         let v = unsafe {
-            project_many::<K, 1, MODE, 0>(tile, [x], core::array::from_ref(&scales), ahead, &[])
+            project_many::<K, 1, MODE, 0, false>(
+                tile,
+                [x],
+                core::array::from_ref(&scales),
+                ahead,
+                &[],
+            )
         };
         y.copy_from_slice(&v[0]);
     }
@@ -640,7 +681,7 @@ fn profile_queue() {
                 (1, 1) => super::tile::<K, 3>(w, &x[0], &mut y[..16]),
                 (3, 1) => panel::<K, 1>(w, &x[0], &mut y[..16]),
                 (6..=7, 1) => {
-                    prepared_panel::<K, G, 5, 0>(w, &prepare::<K, G, 5>(&x[0]), &mut y[..16])
+                    prepared_panel::<K, G, 5, 0, false>(w, &prepare::<K, G, 5>(&x[0]), &mut y[..16])
                 }
                 (5, 1) => panel::<K, 4>(w, &x[0], &mut y[..16]),
                 (4, 1) => panel::<K, 3>(w, &x[0], &mut y[..16]),
@@ -849,15 +890,15 @@ fn profile_queue() {
                                         let pos = (offset + t) * K * 272;
                                         if unsafe {
                                             let kernel = match mode {
-                                                9 => job_mode::<6, 0>,
-                                                10 => job_mode::<7, 0>,
+                                                9 => job_mode::<6, 0, false>,
+                                                10 => job_mode::<7, 0, false>,
                                                 11 | 18 => self::job,
                                                 12 => job_prefetch::<1>,
                                                 13 => job_prefetch::<2>,
                                                 14 => job_prefetch::<3>,
                                                 16 => job_prefetch::<4>,
                                                 17 => job_prefetch::<5>,
-                                                _ => job_mode::<5, 0>,
+                                                _ => job_mode::<5, 0, false>,
                                             };
                                             kernel(
                                                 w[pos..].as_ptr(),
@@ -879,7 +920,7 @@ fn profile_queue() {
                                     {
                                         let pos = (offset + t) * K * 272;
                                         if let Some(ref g) = groups {
-                                            prepared_panel::<K, G, 5, 0>(
+                                            prepared_panel::<K, G, 5, 0, false>(
                                                 &w[pos..pos + K * 272],
                                                 g,
                                                 &mut y[..16],
