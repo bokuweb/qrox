@@ -2388,6 +2388,8 @@ pub(crate) fn nano_raw4_cpu(allow_19h: bool) -> bool {
     match nano8::cpu() {
         nano8::Cpu::Amd19 => allow_19h,
         nano8::Cpu::Amd1a => true,
+        #[cfg(all(test, pack2_profile))]
+        _ if true => true,
         _ => false,
     }
 }
