@@ -660,6 +660,9 @@ impl Matrix {
                 #[cfg(test)]
                 8 if Q6_ALIGNED.get() =>
                     q6::matvec_blocks4_layout::<8, true>(w, x.try_into().unwrap(), y),
+                #[cfg(test)]
+                2 if Q6_SPARSE_DOWN.get() => q6::matvec_shuffle_down(w, x.try_into().unwrap(), y),
+                #[cfg(not(test))]
                 2 if Q6_SPARSE_DOWN.get() => q6::matvec_sparse_down(w, x.try_into().unwrap(), y),
                 2 if Q6_STREAM.get()[1] => q6::matvec_stream::<2>(w, x.try_into().unwrap(), y),
                 8 if Q6_STREAM.get()[0] => q6::matvec_stream::<8>(w, x.try_into().unwrap(), y),
@@ -4513,7 +4516,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     if aligned6 {
                         Q6_BLOCKS4.set(B == 1 || mode > 0);
                         Q6_ALIGNED.set(!stream6 && !grouped6 && mode == modes - 1);
-                        // Single sequence: default, gate/up, down, both, sparse down.
+                        // Single sequence: default, gate/up, down, both, shuffle down.
                         Q6_SPARSE_DOWN.set(stream6 && B == 1 && mode == 4);
                         Q6_STREAM.set(if stream6 && B == 1 {
                             [mode & 1 != 0, mode & 2 != 0]

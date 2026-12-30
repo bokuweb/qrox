@@ -453,6 +453,11 @@ pub fn matvec_stream<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) ->
     }
 }
 
+/// Benchmark-only alternative to sparse prefetch.
+pub fn matvec_shuffle_down(w: &[u8], x: &[Input; 2], y: &mut [f32]) -> bool {
+    stream_layout::<2, false, false, 0, 4, 64, true>(w, x, y)
+}
+
 /// Request one line in four, four two-row groups ahead for down.
 #[inline]
 pub fn matvec_sparse_down(w: &[u8], x: &[Input; 2], y: &mut [f32]) -> bool {
