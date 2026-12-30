@@ -9,7 +9,13 @@ pub(super) unsafe fn project<const K: usize>(
     scales: &[f32; K],
 ) -> [f32; 4] {
     unsafe {
-        project_many::<K, 1, 0, 0, false, 0>(tile, [x], core::array::from_ref(scales), &[], &[])[0]
+        project_many::<K, 1, 0, 0, false, 0, false>(
+            tile,
+            [x],
+            core::array::from_ref(scales),
+            &[],
+            &[],
+        )[0]
     }
 }
 
@@ -121,7 +127,13 @@ fn prepared_panel<
         };
         let ahead = weights.get(next * bytes..(next + 1) * bytes).unwrap_or(&[]);
         let v = unsafe {
-            project_many::<K, 1, MODE, PF, EXPANDED, LOOKUP>(tile, [&[]], &[[0.; K]], ahead, groups)
+            project_many::<K, 1, MODE, PF, EXPANDED, LOOKUP, false>(
+                tile,
+                [&[]],
+                &[[0.; K]],
+                ahead,
+                groups,
+            )
         };
         y.copy_from_slice(&v[0]);
     }
@@ -130,7 +142,13 @@ fn prepared_panel<
 // Keep per-column Q8 permutations and corrections live across a worker's
 // row range. The routed destinations need not be adjacent.
 #[inline(never)]
-unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>(
+unsafe fn shared<
+    const K: usize,
+    const G: usize,
+    const N: usize,
+    const MODE: u8,
+    const STRIPE: bool,
+>(
     w: *const u8,
     inputs: *const *const Block,
     outputs: *const *mut f32,
@@ -149,7 +167,10 @@ unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>
             let x = &*(*inputs.add(c)).cast::<[Block; K]>();
             for (g, block) in x.as_chunks::<4>().0.iter().enumerate() {
                 let scales: [f32; 4] = core::array::from_fn(|i| block[i].factor());
-                ptr.add(c * G + g).write(group::<MODE>(block, &scales, 0));
+                // In the striped layout the inner column loop reads adjacent
+                // 256-byte groups instead of stepping by 8 KiB on down.
+                ptr.add(if STRIPE { g * N + c } else { c * G + g })
+                    .write(group::<MODE>(block, &scales, 0));
             }
         }
         // Exactly K/4 groups were written for each of the N columns.
@@ -158,7 +179,7 @@ unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>
         let bytes = 4 * K * 17;
         for (r, tile) in weights.chunks_exact(bytes).enumerate() {
             let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
-            let v = project_many::<K, N, MODE, 2, false, 0>(
+            let v = project_many::<K, N, MODE, 2, false, 0, STRIPE>(
                 tile,
                 [&[]; N],
                 &[[0.; K]; N],
@@ -180,10 +201,10 @@ pub(super) unsafe fn shared_job(
     k: usize,
     cols: usize,
 ) -> bool {
-    shared_dispatch::<true>(w, inputs, outputs, n, k, cols)
+    shared_dispatch::<true, false>(w, inputs, outputs, n, k, cols)
 }
 
-unsafe fn shared_dispatch<const AUTO: bool>(
+unsafe fn shared_dispatch<const AUTO: bool, const STRIPE: bool>(
     w: *const u8,
     inputs: *const *const Block,
     outputs: *const *mut f32,
@@ -204,11 +225,11 @@ unsafe fn shared_dispatch<const AUTO: bool>(
             // up jobs. Retain the original correction on family 19h.
             let zen5 = super::raw4_cpu(false);
             if AUTO && zen5 && !($k == 24 && n == 16 && matches!($n, 2 | 7)) {
-                shared::<$k, $g, $n, 8>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 8, STRIPE>(w, inputs, outputs, n)
             } else if zen5 {
-                shared::<$k, $g, $n, 7>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 7, STRIPE>(w, inputs, outputs, n)
             } else {
-                shared::<$k, $g, $n, 6>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 6, STRIPE>(w, inputs, outputs, n)
             }
         }};
     }
@@ -341,6 +362,7 @@ unsafe fn project_many<
     const PF: u8,
     const EXPANDED: bool,
     const LOOKUP: u8,
+    const STRIPE: bool,
 >(
     tile: &[u8],
     xs: [&[Block]; N],
@@ -473,7 +495,11 @@ unsafe fn project_many<
                     corr,
                     factors,
                 } = if MODE >= 5 {
-                    *prepared.get_unchecked(col * (K / 4) + k / 4)
+                    *prepared.get_unchecked(if STRIPE {
+                        (k / 4) * N + col
+                    } else {
+                        col * (K / 4) + k / 4
+                    })
                 } else {
                     group::<MODE>(x, &scales[col], k)
                 };
@@ -542,7 +568,7 @@ pub(super) unsafe fn batch<const N: usize, const K: usize>(
             core::array::from_fn(|c| core::array::from_fn(|k| xs[c].get_unchecked(k).factor()));
         for r in (0..n).step_by(4) {
             let tile = core::slice::from_raw_parts(w.add(r * K * 17), 4 * K * 17);
-            let ys = project_many::<K, N, 0, 0, false, 0>(tile, xs, &scales, &[], &[]);
+            let ys = project_many::<K, N, 0, 0, false, 0, false>(tile, xs, &scales, &[], &[]);
             for (c, y) in ys.iter().enumerate() {
                 core::ptr::copy_nonoverlapping(y.as_ptr(), dst.add(c * 16 + r), 4);
             }
@@ -779,7 +805,7 @@ pub(super) fn panel<const K: usize, const MODE: u8>(
     {
         let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
         let v = unsafe {
-            project_many::<K, 1, MODE, 0, false, 0>(
+            project_many::<K, 1, MODE, 0, false, 0, false>(
                 tile,
                 [x],
                 core::array::from_ref(&scales),
@@ -998,7 +1024,15 @@ fn profile_queue() {
         // the starting mode rotates. Visit every backing buffer.
         const MODES: usize = 26;
         assert_ne!((MODES - 1) % copies, 0); // copies is prime (3 or 13)
-        let modes = if scheduling { if width == 1 { 6 } else { 5 } } else { MODES };
+        let modes = if scheduling {
+            if width == 1 {
+                6
+            } else {
+                5
+            }
+        } else {
+            MODES
+        };
         let samples = if scheduling { 35 } else { 15 };
         let mut times = [[0.; 35]; MODES];
         thread::scope(|scope| {
@@ -1017,7 +1051,10 @@ fn profile_queue() {
                             let mut local = [0u32; 256];
                             let (tasks, total) = if scheduling && variant == 5 {
                                 let n = super::single_waves(
-                                    black_box(&counts), tiles as u32, partitions, &mut local,
+                                    black_box(&counts),
+                                    tiles as u32,
+                                    partitions,
+                                    &mut local,
                                 );
                                 (&local, n)
                             } else if scheduling {
@@ -1027,9 +1064,16 @@ fn profile_queue() {
                                     _ => 1,
                                 };
                                 let n = super::expert_tasks(
-                                    black_box(&counts), tiles as u32, (partitions / div).max(1), &mut local,
+                                    black_box(&counts),
+                                    tiles as u32,
+                                    (partitions / div).max(1),
+                                    &mut local,
                                 );
-                                let n = if variant == 3 { super::taper(&mut local, n) } else { n };
+                                let n = if variant == 3 {
+                                    super::taper(&mut local, n)
+                                } else {
+                                    n
+                                };
                                 (&local, n)
                             } else {
                                 (&tasks, total)
@@ -1055,9 +1099,9 @@ fn profile_queue() {
                                         let out = multi.each_mut().map(|y| y.as_mut_ptr());
                                         if unsafe {
                                             let kernel = if mode == 25 {
-                                                shared_dispatch::<false>
+                                                shared_dispatch::<false, false>
                                             } else {
-                                                shared_dispatch::<true>
+                                                shared_dispatch::<true, false>
                                             };
                                             kernel(
                                                 w[pos..].as_ptr(),
@@ -1200,23 +1244,29 @@ fn profile_queue() {
 #[test]
 #[ignore]
 fn profile_shared_widths() {
-    compare_shared(false);
+    compare_shared(false, false);
 }
 
 #[test]
 #[ignore = "AMD shared expert integer reduction"]
 fn profile_shared_reduction() {
-    compare_shared(true);
+    compare_shared(true, false);
+}
+
+#[test]
+#[ignore = "AMD shared expert column layout"]
+fn profile_shared_stripes() {
+    compare_shared(true, true);
 }
 
 #[cfg(test)]
-fn compare_shared(narrow: bool) {
+fn compare_shared(narrow: bool, stripe: bool) {
     extern crate std;
     use std::{hint::black_box, println, time::Instant, vec};
     if !super::use_raw4() {
         return;
     }
-    fn bench<const K: usize>(narrow: bool) {
+    fn bench<const K: usize>(narrow: bool, stripe: bool) {
         let rows = 98304 / K;
         let experts = 32;
         let mut weights = vec![0u8; rows * K * 17 * experts + 1];
@@ -1250,8 +1300,22 @@ fn compare_shared(narrow: bool) {
                                     out.as_mut_ptr().wrapping_add(c * (rows + 2) + 1 + r)
                                 });
                                 unsafe {
-                                    if narrow && mode == 0 {
-                                        assert!(shared_dispatch::<false>(
+                                    if stripe {
+                                        let kernel = if mode == 0 {
+                                            shared_dispatch::<true, false>
+                                        } else {
+                                            shared_dispatch::<true, true>
+                                        };
+                                        assert!(kernel(
+                                            expert[r * K * 17..].as_ptr(),
+                                            inputs.as_ptr(),
+                                            ptrs.as_ptr(),
+                                            span,
+                                            K,
+                                            cols
+                                        ));
+                                    } else if narrow && mode == 0 {
+                                        assert!(shared_dispatch::<false, false>(
                                             expert[r * K * 17..].as_ptr(),
                                             inputs.as_ptr(),
                                             ptrs.as_ptr(),
@@ -1332,11 +1396,17 @@ fn compare_shared(narrow: bool) {
                     a.sort_unstable_by(f64::total_cmp);
                     a[4]
                 });
-                let name = if narrow { "shared_i16" } else { "wide_job" };
+                let name = if stripe {
+                    "stripe"
+                } else if narrow {
+                    "shared_i16"
+                } else {
+                    "wide_job"
+                };
                 println!("{name} K={K} cols={cols} span={span} base={base:.3} shared={new:.3} gain={:.3}",base/new);
             }
         }
     }
-    bench::<24>(narrow);
-    bench::<128>(narrow);
+    bench::<24>(narrow, stripe);
+    bench::<128>(narrow, stripe);
 }
