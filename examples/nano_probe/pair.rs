@@ -98,11 +98,15 @@ pub(super) fn run(
         Ok("base-first") | Err(std::env::VarError::NotPresent) => ["base", "qrox"],
         _ => return Err("expected QROX_PROBE_ORDER=base-first or qrox-first".into()),
     };
-    let head16 = match std::env::var("QROX_PROBE_HEAD16").as_deref() {
-        Ok("1") => true,
-        Ok("0") | Err(std::env::VarError::NotPresent) => false,
-        _ => return Err("expected QROX_PROBE_HEAD16=0 or 1".into()),
+    let flag = |key: &str| -> Result<bool> {
+        Ok(match std::env::var(key).as_deref() {
+            Ok("1") => true,
+            Ok("0") | Err(std::env::VarError::NotPresent) => false,
+            _ => return Err(format!("expected {key}=0 or 1").into()),
+        })
     };
+    let head16 = flag("QROX_PROBE_HEAD16")?;
+    let body16 = flag("QROX_PROBE_BODY16")?;
     let packed = match std::env::var("QROX_PROBE_PACK16").as_deref() {
         Ok("1") => Some("1"),
         Ok("test-scalar") if fixture => Some("test-scalar"),
@@ -144,8 +148,13 @@ pub(super) fn run(
             )
             .stdout(Stdio::from(std::io::stderr()));
         let check_head = head16 && variant == "qrox";
-        cmd.env_remove("QROX_NANO_HEAD16");
-        if head16 {
+        let check_body = body16 && variant == "qrox";
+        cmd.env_remove("QROX_NANO_HEAD16")
+            .env_remove("QROX_NANO_BODY16");
+        if head16 || body16 {
+            if check_body {
+                cmd.env("QROX_NANO_BODY16", "1").stderr(Stdio::piped());
+            }
             cmd.env("QROX_NANO_MMAP", "1");
             if check_head {
                 cmd.env("QROX_NANO_HEAD16", "1").stderr(Stdio::piped());
@@ -195,11 +204,12 @@ pub(super) fn run(
         let markers = server.0.stderr.take().map(|stderr| {
             std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
-                let mut active = [false; 5];
+                let mut active = [false; 6];
                 for line in BufReader::new(stderr).split(b'\n') {
                     let line = line?;
                     let line = String::from_utf8_lossy(&line);
                     eprintln!("{line}");
+                    active[5] |= line.contains("Rust Nano body16 active");
                     active[4] |= line.contains("Rust Nano head16 active");
                     active[3] |= line.contains("Rust online COPY policy active");
                     // The range path bypasses the generic packed GEMV logger.
@@ -217,12 +227,15 @@ pub(super) fn run(
         let outcome = super::probe(port, fixture, min, slots, variant);
         let usage = server.finish()?;
         if let Some(reader) = markers {
-            let [ranges, single, multi, adaptive, head_active] =
+            let [ranges, single, multi, adaptive, head_active, body_active] =
                 reader.join().map_err(|_| "kernel log reader failed")??;
             println!(
                 "{}",
-                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active})
+                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active,"body16":body_active})
             );
+            if check_body && !body_active {
+                return Err("missing Nano body16 compute marker".into());
+            }
             if check_head && !head_active {
                 return Err("missing Nano head16 compute marker".into());
             }
