@@ -7,6 +7,14 @@ use std::{
     time::Duration,
 };
 
+fn peak_rss_bytes(usage: &libc::rusage) -> i64 {
+    usage.ru_maxrss as i64 * if cfg!(target_os = "macos") { 1 } else { 1024 }
+}
+
+fn cpu_us(t: libc::timeval) -> i64 {
+    t.tv_sec as i64 * 1_000_000 + t.tv_usec as i64
+}
+
 struct Server(Child);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -39,7 +47,7 @@ impl Server {
         }
         Err("server not ready in 600 seconds".into())
     }
-    fn finish(self) -> Result<i64> {
+    fn finish(self) -> Result<libc::rusage> {
         let pid = self.0.id() as libc::pid_t;
         // SAFETY: the owned child has not been waited on. wait4 fills usage on success.
         unsafe {
@@ -69,7 +77,7 @@ impl Server {
             {
                 return Err(format!("server ended with wait status {status}").into());
             }
-            Ok(usage.ru_maxrss as i64 * if cfg!(target_os = "macos") { 1 } else { 1024 })
+            Ok(usage)
         }
     }
 }
@@ -185,7 +193,7 @@ pub(super) fn run(
         server.ready(port, start)?;
         let startup = start.elapsed().as_millis();
         let outcome = super::probe(port, fixture, min, slots, variant);
-        let rss = server.finish()?;
+        let usage = server.finish()?;
         if let Some(reader) = markers {
             let [ranges, single, multi] =
                 reader.join().map_err(|_| "kernel log reader failed")??;
@@ -199,7 +207,12 @@ pub(super) fn run(
         }
         println!(
             "{}",
-            json!({"server":variant,"startup_ms":startup,"peak_rss_bytes":rss,"slots":slots,"fixture":fixture})
+            json!({
+                "server":variant, "startup_ms":startup, "slots":slots, "fixture":fixture,
+                "peak_rss_bytes":peak_rss_bytes(&usage),
+                "process_major_faults":usage.ru_majflt, "process_minor_faults":usage.ru_minflt,
+                "process_user_us":cpu_us(usage.ru_utime), "process_system_us":cpu_us(usage.ru_stime)
+            })
         );
         passed &= outcome?;
     }
@@ -796,7 +809,7 @@ fn compare_copy(prompts: &[&str], modes: &[&str], depth: &str, count: usize) -> 
         if mode == "replay" {
             assert!(partial, "expected both accepted and rejected candidates");
         }
-        eprintln!("mode={mode} peak_rss={}", server.finish()?);
+        eprintln!("mode={mode} peak_rss={}", peak_rss_bytes(&server.finish()?));
         if let Some(reader) = replay_log {
             let marker = format!("QROX_NANO_REPLAY active={depth}");
             assert!(
@@ -895,7 +908,7 @@ fn nano_sequence_eight_real() -> Result<()> {
         }
         eprintln!(
             "mode={mode} elapsed={elapsed:?} peak_rss={}",
-            server.finish()?
+            peak_rss_bytes(&server.finish()?)
         );
     }
     Ok(())
@@ -944,6 +957,111 @@ fn nano_prefix_fanout() -> Result<()> {
         }
         reused.sort_unstable();
         assert_eq!(reused, if cache { [0, 41, 41, 41] } else { [0; 4] });
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires qrox launcher, patched server and build/nano-fixture.gguf"]
+fn nano_group_replay() -> Result<()> {
+    let launcher = nano_launcher()?;
+    let seq = [100, 101, 4, 9, 64925, 32, 3745, 1328, 1557, 1055, 1125, 2];
+    for group in ["0", "1", "1", "0"] {
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let mut cmd = Command::new(&launcher);
+        cmd.args(["build/nano-fixture.gguf", "--nano-server", "8"])
+            .env("QROX_LLAMA_SERVER", "build/qrox/bin/llama-server")
+            .env("QROX_PORT", port.to_string())
+            .env("QROX_THREADS", "2")
+            .env("LLAMA_ARG_KV_UNIFIED", "1")
+            .env("QROX_NANO_MMAP", "1")
+            .env("QROX_NANO_COPY", "7")
+            .env("QROX_NANO_REPLAY", "1")
+            .env("QROX_NANO_GROUP", group)
+            .env("QROX_NANO_QUEUE", "1")
+            .env("QROX_NANO_MXFP4", "1")
+            .env("QROX_NANO_QUEUE_TRACE", "1")
+            .env("QROX_NANO_PREFIX", "0")
+            .env("QROX_NANO_BATCH_THREADS", "2")
+            .stderr(Stdio::piped())
+            .env("QROX_NANO_ALIGN", "0")
+            .env("QROX_NANO_CONSENSUS", "0")
+            .env_remove("QROX_ADAPT_COPY")
+            .env_remove("QROX_NANO_MTP")
+            .stdout(Stdio::null());
+        let mut server = Server(cmd.spawn()?);
+        let stderr = server.0.stderr.take().unwrap();
+        let trace = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            BufReader::new(stderr)
+                .lines()
+                .map_while(std::result::Result::ok)
+                .filter_map(|line| {
+                    line.split_once("QROX_NANO_QUEUE 4096 ")?
+                        .1
+                        .split_whitespace()
+                        .next()?
+                        .parse::<usize>()
+                        .ok()
+                })
+                .collect::<Vec<_>>()
+        });
+        server.ready(port, Instant::now())?;
+        for reject in [false, true] {
+            let mut example = seq;
+            if reject {
+                example[5..].fill(400);
+            }
+            let prompts: Vec<_> = (0..8)
+                .map(|i| {
+                    let prefix = if i % 2 == 0 { &example } else { &[200; 12] };
+                    [&[1][..], prefix, &seq[..3]].concat()
+                })
+                .collect();
+            let start = Instant::now();
+            let batch = post_json(
+                port,
+                "completion",
+                json!({
+                    "prompt": prompts, "temperature": 0, "n_predict": 12,
+                    "cache_prompt": false, "return_tokens": true
+                }),
+            )?;
+            eprintln!(
+                "group={group} reject={reject} elapsed={:?}",
+                start.elapsed()
+            );
+            let replies = batch.as_array().unwrap();
+            assert_eq!(replies.len(), 8);
+            for (i, reply) in replies.iter().enumerate() {
+                assert_eq!(reply["tokens"], json!(&seq[3..]));
+                let stats = |k: &str| reply["timings"][k].as_u64().unwrap_or_default();
+                let expected = if i % 2 != 0 {
+                    (0, 0)
+                } else if reject {
+                    (7, 1)
+                } else {
+                    (7, 7)
+                };
+                assert_eq!((stats("draft_n"), stats("draft_n_accepted")), expected);
+            }
+        }
+        drop(server);
+        // The fixture emits one up-projection trace per graph. Both cases
+        // start with two prompt graphs; only the verification layout changes.
+        let widths = trace.join().unwrap();
+        let verify = if group == "1" {
+            vec![4, 32]
+        } else {
+            vec![8, 1, 8, 1, 8, 1, 8, 1]
+        };
+        let mut expected = Vec::new();
+        for suffix in [[4; 7], [8, 8, 8, 8, 8, 8, 4]] {
+            expected.extend([96, 32]);
+            expected.extend(&verify);
+            expected.extend(suffix);
+        }
+        assert_eq!(widths, expected);
     }
     Ok(())
 }
