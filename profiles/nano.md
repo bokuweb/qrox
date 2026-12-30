@@ -2590,3 +2590,50 @@ cargo test --locked --release --example nano_probe nano_group_replay -- --ignore
 `process_major_faults`、`process_minor_faults`、`process_user_us`、
 `process_system_us` を追加した。起動から終了までの累計であり、
 リクエスト単位の値ではない。ページフォルト数は読み込みバイト数とは異なる。
+
+### 元の GGUF から連続する 4 ブロックを直接読む
+
+`QROX_NANO_MXFP4=1` の単一列で、AMD Family 19h かつ AVX2、AVX-512
+VL/BW/VNNI/VBMI、F16C、FMA を有効にしたビルドは、起動後に
+`Rust MXFP4 expert tiles active isa=avx512vnni+vbmi-raw4` と表示する。
+PACK16 を使わず、4 行それぞれから 68 バイトずつ取り出し、VBMI で
+指数と重みを分離する。各行の積を元の順序で足す。4 行に満たない端数は
+従来どおり。複数列をまとめて呼ぶ経路、PACK16、Q8 の演算は変更しない。
+
+[EPYC 9V74 の試作測定](https://github.com/bokuweb/qrox/actions/runs/52647142850)。
+1 スレッド、合成入力、16 行ごとに呼び出す。5 方式の順序を交替し、
+25 周から先頭 5 周を除いた中央値。従来は 256 bit の補正付き VNNI。
+
+| 方向 | Expert 数 | 従来 ns/行 | 4 ブロック ns/行 | 時間比 |
+|---|---:|---:|---:|---:|
+| UP | 1 | 26.3 | 17.6 | 1.491 |
+| DOWN | 1 | 139.8 | 96.0 | 1.455 |
+| UP | 32 | 35.7 | 24.7 | 1.444 |
+| DOWN | 32 | 248.0 | 198.7 | 1.248 |
+
+両方向で指数 256 種、非整列の重み、符号付き入力を使いスカラー版と
+ビット一致を確認。最大指数でも参照値が有限になるよう、この検査では
+Q8 の倍率を小さくした。速度測定は通常の倍率を使う。
+
+[サーバー用の関数を含む再測定](https://github.com/bokuweb/qrox/actions/runs/52647554762)
+も EPYC 9V74。6 方式、先頭 6 周を除く 24 周の中央値。
+`qrox_rust_mxfp4` は全条件で `active_raw4=true`。16 行ごとに外部関数を
+呼んだ時間と、従来の補正付きカーネルを直接呼んだ時間を比較する。
+
+| 方向 | Expert 数 | 従来 ns/行 | 新しい外部関数 ns/行 | 時間比 |
+|---|---:|---:|---:|---:|
+| UP | 1 | 26.3 | 18.2 | 1.45 |
+| DOWN | 1 | 138.9 | 97.6 | 1.42 |
+| UP | 32 | 34.2 | 22.6 | 1.51 |
+| DOWN | 32 | 238.8 | 189.0 | 1.26 |
+
+外部関数は 1〜16 行の出力と範囲外の番兵を検査した。いずれの時間比も
+Expert 演算の比較に限る。モデルの生成速度や標準 llama.cpp 比ではない。
+再現には `rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests`
+の後、`./nano-tests --exact mxfp4::profile_experts --ignored --nocapture` を使う。
+
+[同じコミットの 9V74 再試行](https://github.com/bokuweb/qrox/actions/runs/52648024770)
+では表の順に 1.45、1.43、1.48、1.26 倍。
+[EPYC 7763](https://github.com/bokuweb/qrox/actions/runs/52647833005)
+は AVX-512 非対応で従来経路のテスト 18 件が成功。Family 1Ah はこの試験で
+割り当てられなかったため、従来の選択を維持した。
