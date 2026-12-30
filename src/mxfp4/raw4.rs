@@ -9,7 +9,7 @@ pub(super) unsafe fn project<const K: usize>(
     scales: &[f32; K],
 ) -> [f32; 4] {
     unsafe {
-        project_many::<K, 1, 0, 0, false>(tile, [x], core::array::from_ref(scales), &[], &[])[0]
+        project_many::<K, 1, 0, 0, false, 0>(tile, [x], core::array::from_ref(scales), &[], &[])[0]
     }
 }
 
@@ -99,6 +99,7 @@ fn prepared_panel<
     const MODE: u8,
     const PF: u8,
     const EXPANDED: bool,
+    const LOOKUP: u8,
 >(
     weights: &[u8],
     groups: &[Group; G],
@@ -120,7 +121,7 @@ fn prepared_panel<
         };
         let ahead = weights.get(next * bytes..(next + 1) * bytes).unwrap_or(&[]);
         let v = unsafe {
-            project_many::<K, 1, MODE, PF, EXPANDED>(tile, [&[]], &[[0.; K]], ahead, groups)
+            project_many::<K, 1, MODE, PF, EXPANDED, LOOKUP>(tile, [&[]], &[[0.; K]], ahead, groups)
         };
         y.copy_from_slice(&v[0]);
     }
@@ -157,7 +158,7 @@ unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>
         let bytes = 4 * K * 17;
         for (r, tile) in weights.chunks_exact(bytes).enumerate() {
             let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
-            let v = project_many::<K, N, MODE, 2, false>(
+            let v = project_many::<K, N, MODE, 2, false, 0>(
                 tile,
                 [&[]; N],
                 &[[0.; K]; N],
@@ -230,29 +231,37 @@ pub(super) unsafe fn job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k
             // Small single-route ranges on 1Ah benefit from dword
             // exponents. Long down projections regressed with that layout.
             if (k == 24 && n <= 1024) || (k == 128 && n <= 32) {
-                job_mode::<7, 2, true>(w, x, y, n, k)
+                job_mode::<7, 2, true, 0>(w, x, y, n, k)
             } else {
-                job_mode::<7, 2, false>(w, x, y, n, k)
+                job_mode::<7, 2, false, 0>(w, x, y, n, k)
             }
         } else if k == 128 {
-            job_mode::<6, 4, true>(w, x, y, n, k)
+            job_mode::<6, 4, true, 0>(w, x, y, n, k)
         } else {
-            job_mode::<6, 2, true>(w, x, y, n, k)
+            job_mode::<6, 2, true, 0>(w, x, y, n, k)
         }
     }
 }
 
 #[cfg(test)]
-unsafe fn line_job(w: *const u8, x: *const Block, y: *mut f32, n: usize, k: usize) -> bool {
+unsafe fn trial_job<const PF: u8, const LOOKUP: u8>(
+    w: *const u8,
+    x: *const Block,
+    y: *mut f32,
+    n: usize,
+    k: usize,
+) -> bool {
     unsafe {
         if super::raw4_cpu(false) {
             if (k == 24 && n <= 1024) || (k == 128 && n <= 32) {
-                job_mode::<7, 6, true>(w, x, y, n, k)
+                job_mode::<7, PF, true, LOOKUP>(w, x, y, n, k)
             } else {
-                job_mode::<7, 6, false>(w, x, y, n, k)
+                job_mode::<7, PF, false, LOOKUP>(w, x, y, n, k)
             }
+        } else if k == 128 && PF == 2 {
+            job_mode::<6, 4, true, LOOKUP>(w, x, y, n, k)
         } else {
-            job_mode::<6, 6, true>(w, x, y, n, k)
+            job_mode::<6, PF, true, LOOKUP>(w, x, y, n, k)
         }
     }
 }
@@ -267,14 +276,14 @@ unsafe fn job_prefetch<const PF: u8>(
     k: usize,
 ) -> bool {
     if super::raw4_cpu(false) {
-        unsafe { job_mode::<7, PF, false>(w, x, y, n, k) }
+        unsafe { job_mode::<7, PF, false, 0>(w, x, y, n, k) }
     } else {
-        unsafe { job_mode::<6, PF, false>(w, x, y, n, k) }
+        unsafe { job_mode::<6, PF, false, 0>(w, x, y, n, k) }
     }
 }
 
 #[inline(never)]
-unsafe fn job_mode<const MODE: u8, const PF: u8, const EXPANDED: bool>(
+unsafe fn job_mode<const MODE: u8, const PF: u8, const EXPANDED: bool, const LOOKUP: u8>(
     w: *const u8,
     x: *const Block,
     y: *mut f32,
@@ -292,13 +301,13 @@ unsafe fn job_mode<const MODE: u8, const PF: u8, const EXPANDED: bool>(
         let weights = core::slice::from_raw_parts(w, n * k * 17);
         let out = core::slice::from_raw_parts_mut(y, n);
         if k == 24 {
-            prepared_panel::<24, 6, MODE, PF, EXPANDED>(
+            prepared_panel::<24, 6, MODE, PF, EXPANDED, LOOKUP>(
                 weights,
                 &prepare::<24, 6, MODE>(&*x.cast()),
                 out,
             );
         } else {
-            prepared_panel::<128, 32, MODE, PF, EXPANDED>(
+            prepared_panel::<128, 32, MODE, PF, EXPANDED, LOOKUP>(
                 weights,
                 &prepare::<128, 32, MODE>(&*x.cast()),
                 out,
@@ -315,6 +324,7 @@ unsafe fn project_many<
     const MODE: u8,
     const PF: u8,
     const EXPANDED: bool,
+    const LOOKUP: u8,
 >(
     tile: &[u8],
     xs: [&[Block]; N],
@@ -389,12 +399,19 @@ unsafe fn project_many<
                 let q = _mm512_permutex2var_epi8(a, idx, b);
                 // For one up-projection input each 128-bit lane has the
                 // whole LUT. Mask both indices, including PSHUFB's zero bit.
-                let (l, h) = if K == 24 && N == 1 && MODE >= 6 {
+                let (l, h) = if (K == 24 && N == 1 && MODE >= 6) || LOOKUP == 1 {
                     let mask = _mm512_set1_epi8(15);
                     let high = _mm512_srli_epi32::<4>(q);
                     (
                         _mm512_shuffle_epi8(lut, _mm512_and_si512(q, mask)),
                         _mm512_shuffle_epi8(lut, _mm512_and_si512(high, mask)),
+                    )
+                } else if LOOKUP == 2 {
+                    // VPERMB ignores high index bits with the replicated LUT.
+                    // Only VPSHUFB needs a mask to prevent bit 7 zeroing a byte.
+                    (
+                        _mm512_shuffle_epi8(lut, _mm512_and_si512(q, _mm512_set1_epi8(15))),
+                        _mm512_permutexvar_epi8(_mm512_srli_epi32::<4>(q), lut),
                     )
                 } else {
                     (
@@ -493,7 +510,7 @@ pub(super) unsafe fn batch<const N: usize, const K: usize>(
             core::array::from_fn(|c| core::array::from_fn(|k| xs[c].get_unchecked(k).factor()));
         for r in (0..n).step_by(4) {
             let tile = core::slice::from_raw_parts(w.add(r * K * 17), 4 * K * 17);
-            let ys = project_many::<K, N, 0, 0, false>(tile, xs, &scales, &[], &[]);
+            let ys = project_many::<K, N, 0, 0, false, 0>(tile, xs, &scales, &[], &[]);
             for (c, y) in ys.iter().enumerate() {
                 core::ptr::copy_nonoverlapping(y.as_ptr(), dst.add(c * 16 + r), 4);
             }
@@ -519,9 +536,9 @@ fn single_route_correction_extremes() {
                 super::reference(&w[r * K * 17..(r + 1) * K * 17], &x).to_bits()
             });
             let mut y = [0.; 4];
-            prepared_panel::<K, G, 6, 2, true>(&w, &prepare::<K, G, 6>(&x), &mut y);
+            prepared_panel::<K, G, 6, 2, true, 0>(&w, &prepare::<K, G, 6>(&x), &mut y);
             assert_eq!(y.map(f32::to_bits), expected);
-            prepared_panel::<K, G, 7, 2, false>(&w, &prepare::<K, G, 7>(&x), &mut y);
+            prepared_panel::<K, G, 7, 2, false, 0>(&w, &prepare::<K, G, 7>(&x), &mut y);
             assert_eq!(y.map(f32::to_bits), expected);
         }
     }
@@ -550,15 +567,19 @@ fn raw4_matches_scalar() {
             let mut y = [0.; 4];
             super::tile::<K, 3>(w, &x, &mut y);
             let mut got = [0.; 4];
-            prepared_panel::<K, G, 5, 0, false>(w, &prepare::<K, G, 5>(&x), &mut got);
+            prepared_panel::<K, G, 5, 0, false, 0>(w, &prepare::<K, G, 5>(&x), &mut got);
             assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
-            prepared_panel::<K, G, 6, 0, false>(w, &prepare::<K, G, 6>(&x), &mut got);
+            prepared_panel::<K, G, 6, 0, false, 0>(w, &prepare::<K, G, 6>(&x), &mut got);
             assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
-            prepared_panel::<K, G, 7, 0, false>(w, &prepare::<K, G, 7>(&x), &mut got);
+            prepared_panel::<K, G, 7, 0, false, 0>(w, &prepare::<K, G, 7>(&x), &mut got);
             assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
-            prepared_panel::<K, G, 6, 0, true>(w, &prepare::<K, G, 6>(&x), &mut got);
+            prepared_panel::<K, G, 6, 0, true, 0>(w, &prepare::<K, G, 6>(&x), &mut got);
             assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
-            prepared_panel::<K, G, 7, 0, true>(w, &prepare::<K, G, 7>(&x), &mut got);
+            prepared_panel::<K, G, 7, 0, true, 0>(w, &prepare::<K, G, 7>(&x), &mut got);
+            assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
+            prepared_panel::<K, G, 7, 0, false, 1>(w, &prepare::<K, G, 7>(&x), &mut got);
+            assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
+            prepared_panel::<K, G, 7, 0, false, 2>(w, &prepare::<K, G, 7>(&x), &mut got);
             assert_eq!(got.map(f32::to_bits), y.map(f32::to_bits));
             for (r, row) in w.chunks_exact(17 * K).enumerate() {
                 let expected = super::reference(row, &x);
@@ -696,7 +717,7 @@ pub(super) fn panel<const K: usize, const MODE: u8>(
     {
         let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
         let v = unsafe {
-            project_many::<K, 1, MODE, 0, false>(
+            project_many::<K, 1, MODE, 0, false, 0>(
                 tile,
                 [x],
                 core::array::from_ref(&scales),
@@ -743,9 +764,11 @@ fn profile_queue() {
                 }
                 (1, 1) => super::tile::<K, 3>(w, &x[0], &mut y[..16]),
                 (3, 1) => panel::<K, 1>(w, &x[0], &mut y[..16]),
-                (6..=7, 1) => {
-                    prepared_panel::<K, G, 5, 0, false>(w, &prepare::<K, G, 5>(&x[0]), &mut y[..16])
-                }
+                (6..=7, 1) => prepared_panel::<K, G, 5, 0, false, 0>(
+                    w,
+                    &prepare::<K, G, 5>(&x[0]),
+                    &mut y[..16],
+                ),
                 (5, 1) => panel::<K, 4>(w, &x[0], &mut y[..16]),
                 (4, 1) => panel::<K, 3>(w, &x[0], &mut y[..16]),
                 (_, 1) => super::qrox_rust_mxfp4(w.as_ptr(), ptrs[0], y.as_mut_ptr(), 16, K),
@@ -865,7 +888,9 @@ fn profile_queue() {
             }
             for kernel in [
                 job,
-                line_job,
+                trial_job::<6, 0>,
+                trial_job::<2, 1>,
+                trial_job::<2, 2>,
                 job_prefetch::<1>,
                 job_prefetch::<2>,
                 job_prefetch::<3>,
@@ -900,7 +925,7 @@ fn profile_queue() {
         }
         let sync = Barrier::new(threads + 1);
         let next = AtomicU32::new(0);
-        const MODES: usize = 20;
+        const MODES: usize = 22;
         let mut times = [[0.; 15]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
@@ -954,16 +979,18 @@ fn profile_queue() {
                                         let pos = (offset + t) * K * 272;
                                         if unsafe {
                                             let kernel = match mode {
-                                                9 => job_mode::<6, 0, false>,
-                                                10 => job_mode::<7, 0, false>,
+                                                9 => job_mode::<6, 0, false, 0>,
+                                                10 => job_mode::<7, 0, false, 0>,
                                                 11 | 18 => self::job,
-                                                19 => line_job,
+                                                19 => trial_job::<6, 0>,
+                                                20 => trial_job::<2, 1>,
+                                                21 => trial_job::<2, 2>,
                                                 12 => job_prefetch::<1>,
                                                 13 => job_prefetch::<2>,
                                                 14 => job_prefetch::<3>,
                                                 16 => job_prefetch::<4>,
                                                 17 => job_prefetch::<5>,
-                                                _ => job_mode::<5, 0, false>,
+                                                _ => job_mode::<5, 0, false, 0>,
                                             };
                                             kernel(
                                                 w[pos..].as_ptr(),
@@ -985,7 +1012,7 @@ fn profile_queue() {
                                     {
                                         let pos = (offset + t) * K * 272;
                                         if let Some(ref g) = groups {
-                                            prepared_panel::<K, G, 5, 0, false>(
+                                            prepared_panel::<K, G, 5, 0, false, 0>(
                                                 &w[pos..pos + K * 272],
                                                 g,
                                                 &mut y[..16],
@@ -1025,12 +1052,13 @@ fn profile_queue() {
                 }
             }
         });
-        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, line_ms] =
+        let [old, direct, ffi, neg, rows, perm, prep, job, whole, seed, reduced, selected, nohint, ahead1, ahead2, scan_ms, row24, row48, shared_ms, line_ms, shuffle_ms, mixed_ms] =
             times.map(|mut t| {
                 t.sort_by(f64::total_cmp);
                 t[7]
             });
         let mb = (experts * tiles * K * 272) as f64 / 1e6;
+        println!("lookup K={K} experts={experts} partitions={partitions} current={shared_ms:.4} shuffle={shuffle_ms:.4} mixed={mixed_ms:.4}");
         println!("lines K={K} experts={experts} partitions={partitions} current={shared_ms:.4} contiguous={line_ms:.4} gain={:.3}",shared_ms/line_ms);
         println!("stream K={K} experts={experts} partitions={partitions} bytes_mb={mb:.3} scan={scan_ms:.3} scan_gbs={:.2} selected={selected:.3} selected_gbs={:.2} nohint={nohint:.3} ahead1={ahead1:.3} ahead2={ahead2:.3} row24={row24:.3} row48={row48:.3} shared={shared_ms:.3} gain={:.3}", mb/scan_ms,mb/selected,selected/shared_ms);
         println!("direct_queue K={K} experts={experts} workers={threads} partitions={partitions} old_ms={old:.3} direct_ms={direct:.3} ffi_ms={ffi:.3} neg_ms={neg:.3} rows_ms={rows:.3} perm_ms={perm:.3} prep_ms={prep:.3} job_ms={job:.3} whole_ms={whole:.3} seed_ms={seed:.3} reduced_ms={reduced:.3} selected_ms={selected:.3} old/ffi={:.3} direct/ffi={:.3} active={}",old/ffi,direct/ffi,super::use_raw4());
