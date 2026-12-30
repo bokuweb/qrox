@@ -604,6 +604,76 @@ fn repeated_field(
     0
 }
 
+// The two-token label may start on the final prompt token. Require
+// both sampled values and their continuations to come from this output.
+// Leave one position for the target in an eight-position panel.
+fn field_tail(h: &[i32], last: i32, prompt: usize, depth: usize) -> Option<&[i32]> {
+    let generated = h.get(prompt.saturating_sub(1)..)?;
+    if generated.len() < 16 || depth < 4 {
+        return None;
+    }
+    let (prefix, key) = generated.split_at_checked(generated.len() - 2)?;
+    let &[a, b] = key else { return None };
+    let mut end = prefix.len();
+    let mut previous = || {
+        let text = prefix.get(end.saturating_sub(128)..end)?;
+        let i = occurrences(text, a).find(|&i| text.get(i + 1) == Some(&b))?;
+        end -= text.len() - i;
+        text.get(i + 2..)?.split_first()
+    };
+    let (&one, recent) = previous()?;
+    let (&two, older) = previous()?;
+    if one == two || one == last || two == last {
+        return None;
+    }
+    let len = recent
+        .iter()
+        .zip(older)
+        .take(8)
+        .take_while(|(x, y)| x == y)
+        .count();
+    if !(4..=7).contains(&len) {
+        return None;
+    }
+    // A changed value width can move the delimiter. Suppress guesses
+    // after seeing a different boundary on this label.
+    for _ in 0..3 {
+        let Some((_, earlier)) = previous() else {
+            break;
+        };
+        if earlier.first() != recent.first() {
+            return None;
+        }
+    }
+    recent.get(..len.min(depth))
+}
+
+#[test]
+fn field_tail_requires_stable_boundaries_and_a_single_slot() {
+    let h = [
+        101, 102, 200, 300, 301, 302, 303, 304, 401, 402, 101, 102, 201, 300, 301, 302, 303, 304,
+        403, 404, 405, 101, 102,
+    ];
+    assert_eq!(field_tail(&h, 202, 1, 30), Some(&h[3..8]));
+    assert_eq!(field_tail(&h, 202, 1, 4), Some(&h[3..7]));
+    assert_eq!(field_tail(&h, 202, 1, 3), None);
+    assert_eq!(field_tail(&h, 201, 1, 30), None);
+    assert_eq!(field_tail(&h, 202, 3, 30), None);
+    let mut varied = [0; 30];
+    varied[..7].copy_from_slice(&[101, 102, 199, 999, 300, 301, 302]);
+    varied[7..].copy_from_slice(&h);
+    assert_eq!(field_tail(&varied, 202, 1, 30), None);
+    for (recover, single) in [(true, true), (true, false), (false, true)] {
+        let mut buf = [-1; 31];
+        let n = sequence_for_slots(&h, 202, 1, &[-1; DECIMALS], &mut buf[..30], recover, single);
+        assert_eq!(n, if recover && single { 5 } else { 0 });
+        if n > 0 {
+            assert_eq!(&buf[..n], &h[3..8]);
+        }
+        assert_eq!(buf[30], -1);
+    }
+}
+
 // Three distinct one-token items followed by the same separator.
 // Stay inside the generated portion, never across a prompt boundary.
 fn short_list(h: &[i32], last: i32, prompt: usize, depth: usize) -> &[i32] {
@@ -1177,7 +1247,9 @@ pub fn sequence_for_slots(
     let draft = if draft.is_empty() {
         let list = short_list(h, last, prompt, out.len());
         if single && recover && list.is_empty() {
-            tool::reasoning_number(h, last, prompt, ids, out.len()).unwrap_or_default()
+            tool::reasoning_number(h, last, prompt, ids, out.len())
+                .or_else(|| field_tail(h, last, prompt, out.len()))
+                .unwrap_or_default()
         } else {
             list
         }

@@ -687,3 +687,39 @@ fn quotation_stops_before_next_instruction_without_checkpoint_replay() {
     );
     assert_eq!((s.width[4], s.width[29]), (1, 1));
 }
+
+#[test]
+#[ignore]
+fn profile_field_tail() {
+    // Vary spacing between records independently of the suffix length.
+    // With variable values every fifth record needs a second token.
+    for checkpoint in [false, true] {
+        for variable in [false, true] {
+            for width in 3..=9 {
+                let mut passes = 0;
+                let mut rejected = 0;
+                let mut calls = 0;
+                for seed in 0..24 {
+                    let mut tokens = vec![1000, 1001];
+                    for r in 0..10 {
+                        tokens.extend([101, 102, 200 + r]);
+                        if variable && (r + seed) % 5 == 0 {
+                            tokens.push(800 + r);
+                        }
+                        tokens.extend(300..300 + width);
+                        tokens.extend([400 + r, 500 + r]);
+                        tokens.extend(600..600 + (seed + r) % 4);
+                    }
+                    let s = simulate(&tokens, 2, Mode::Sequence(&[-1; 1110]), 30, checkpoint);
+                    assert_eq!(s.calls + s.accepted, tokens.len() - 3);
+                    calls += s.calls;
+                    rejected += s.proposed - s.accepted;
+                    for (n, count) in s.width.iter().enumerate() {
+                        passes += count * (n + 1).div_ceil(8);
+                    }
+                }
+                eprintln!("checkpoint={checkpoint} variable={variable} width={width} calls={calls} passes={passes} rejected={rejected}");
+            }
+        }
+    }
+}
