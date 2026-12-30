@@ -45,6 +45,8 @@ unsafe fn ctx(mb: usize) -> P {
     assert!(!p.is_null());
     p
 }
+const WIDTHS: [usize; 5] = [1, 2, 4, 8, 16];
+
 fn main() {
     let threads: i32 = std::env::args()
         .nth(1)
@@ -58,9 +60,11 @@ fn main() {
     assert!(std::env::var_os("QROX_RUST_Q8").is_none());
     std::env::set_var("QROX_NANO_HEAD16", "1");
     std::env::set_var("QROX_NANO_BODY16", "1");
-    unsafe {
+    let expert = unsafe {
         ggml_cpu_init();
-        expert_graph(threads);
+        expert_graph(threads)
+    };
+    unsafe {
         if std::env::var_os("QROX_EXPERT_ONLY").is_some() {
             return;
         }
@@ -70,7 +74,7 @@ fn main() {
         }
     }
     let mut body = [[0.0; 3]; 3];
-    let mut q8 = [[0.0; 3]; 2];
+    let mut q8 = [[0.0; 4]; WIDTHS.len()];
     for (k, n, count) in [
         (3072usize, 1536usize, 32),
         (3072, 9216, 32),
@@ -140,11 +144,11 @@ fn main() {
                 );
             }
             let widths: &[usize] = if !packed.is_empty() && n == 262144 {
-                &[1, 2, 3, 4, 8]
+                &[1, 2, 3, 4, 8, 16]
             } else if !packed.is_empty() {
-                &[1, 8, 32]
+                &[1, 2, 4, 8, 16, 32]
             } else {
-                &[1, 8]
+                &WIDTHS
             };
             for &cols in widths {
                 let pg = (!packed.is_empty()).then(|| ggml_new_graph(c));
@@ -231,7 +235,7 @@ fn main() {
                     t[4]
                 });
                 if pg.is_some() {
-                    if n != 262144 {
+                    if n != 262144 && matches!(cols, 1 | 8 | 32) {
                         let slot = match cols {
                             1 => 0,
                             8 => 1,
@@ -244,17 +248,18 @@ fn main() {
                     }
                     println!("graph panel16 n={n} cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} packed_ms={panel:.4} gain={:.3} abs={diff:.6}",base/panel);
                 }
-                if cols != 1 && cols != 8 {
+                let Some(slot) = WIDTHS.iter().position(|&w| w == cols) else {
                     continue;
-                }
+                };
                 // With HEAD and DENSE enabled, SINGLE and WIDE remain opt-in.
-                let selected = if cols == 8 && k == 3072 && n != 12288 {
+                let selected = if (2..=8).contains(&cols) && k == 3072 && n != 12288 {
                     rust
                 } else {
                     base
                 };
-                let totals = &mut q8[usize::from(cols == 8)];
-                for (sum, t) in totals.iter_mut().zip([base, selected, rust]) {
+                let packed = if pg.is_some() { panel } else { selected };
+                let totals = &mut q8[slot];
+                for (sum, t) in totals.iter_mut().zip([base, selected, rust, packed]) {
                     *sum += count as f64 * t;
                 }
                 println!("graph k={k} n={n} cols={cols} count={count} copies={copies} threads={threads} ggml_ms={base:.4} rust_ms={rust:.4} gain={:.3} abs={diff:.6}",base/rust);
@@ -274,27 +279,51 @@ fn main() {
             println!("weighted_body16 cols={cols} ggml_ms={stock:.4} rust_ms={rust:.4} packed_ms={panel:.4}");
         }
     }
-    for (cols, [stock, selected, forced]) in [1, 8].into_iter().zip(q8) {
-        println!("weighted_q8 cols={cols} ggml_ms={stock:.4} head_dense_ms={selected:.4} forced_ms={forced:.4}");
+    let has_packed = unsafe { qrox_head16_available() };
+    let mut single = [0.; 3];
+    for ((cols, [stock, selected, forced, packed]), [ggml, queue]) in
+        WIDTHS.into_iter().zip(q8).zip(expert)
+    {
+        println!("weighted_q8 cols={cols} ggml_ms={stock:.4} head_dense_ms={selected:.4} forced_ms={forced:.4} packed_ms={packed:.4}");
+        let sums = [stock + ggml, selected + queue, packed + queue];
+        if cols == 1 {
+            single = sums;
+        }
+        for ((path, ms), one) in ["ggml", "selected", "packed"]
+            .into_iter()
+            .zip(sums)
+            .zip(single)
+        {
+            if path == "packed" && !has_packed {
+                continue;
+            }
+            // One sampled token plus an accepted prefix. Equality is a tie.
+            let ratio = ms / one;
+            println!("verification path={path} cols={cols} projection_ms={ms:.4} relative={ratio:.3} min_accept={} ideal_vs_stock={:.3}",if cols == 1 { 0 } else { ratio.floor() as usize },cols as f64 * single[0] / ms);
+        }
     }
 }
 
 // One route per selected expert per token. The eight-token trace has 59
 // singleton, nine double and one triple hits. Exercise both input strides.
-unsafe fn expert_graph(threads: i32) {
+unsafe fn expert_graph(threads: i32) -> [[f64; 2]; WIDTHS.len()] {
+    let mut sums = [[0.; 2]; WIDTHS.len()];
     for (k, n, lanes) in [(768usize, 4096usize, 1usize), (4096, 768, 10)] {
-        let c = ctx(144);
+        let c = ctx(288);
         let scratch = ctx(16);
-        let w = ggml_new_tensor_3d(c, 39, k as _, n as _, 69);
+        let w = ggml_new_tensor_3d(c, 39, k as _, n as _, 138);
         let data =
-            std::slice::from_raw_parts_mut(ggml_get_data(w).cast::<u8>(), 69 * n * k / 32 * 17);
+            std::slice::from_raw_parts_mut(ggml_get_data(w).cast::<u8>(), 138 * n * k / 32 * 17);
         for (i, b) in data.chunks_exact_mut(17).enumerate() {
             b[0] = 119 + (i % 6) as u8;
             for (j, v) in b[1..].iter_mut().enumerate() {
                 *v = (i * 37 + j * 59 + i * j) as u8;
             }
         }
-        for cols in [1usize, 8, 16] {
+        // Repeat the eight-column route pattern on a disjoint expert bank.
+        // Keep the old all-shared 16-column case as a separate best case.
+        for (slot, cols) in WIDTHS.into_iter().chain([16]).enumerate() {
+            let shared = slot == WIDTHS.len();
             let g = ggml_new_graph(c);
             let x = ggml_new_tensor_3d(c, 0, k as _, lanes as _, cols as _);
             for i in 0..cols * k * lanes {
@@ -306,9 +335,8 @@ unsafe fn expert_graph(threads: i32) {
             let ids = ggml_new_tensor_2d(c, 26, 10, cols as _);
             for i in 0..cols * 10 {
                 let id = match cols {
-                    16 => i % 10,
-                    8 if i == 79 => 0,
-                    _ => i % 69,
+                    16 if shared => i % 10,
+                    _ => (i / 80) * 69 + if i % 80 == 79 { 0 } else { i % 80 % 69 },
                 };
                 ggml_get_data(ids).cast::<i32>().add(i).write(id as _);
             }
@@ -346,9 +374,19 @@ unsafe fn expert_graph(threads: i32) {
                 t.sort_unstable_by(f64::total_cmp);
                 t[4]
             });
-            println!("expert k={k} n={n} cols={cols} threads={threads} ggml_ms={stock:.4} tiles_ms={tiles:.4} queue_ms={queue:.4} gain={:.3} abs={diff:.6}",stock/queue);
+            if !shared {
+                sums[slot][0] += stock * 28.;
+                sums[slot][1] += queue * 28.;
+            }
+            let label = if cols == 16 && !shared {
+                "expert_spread"
+            } else {
+                "expert"
+            };
+            println!("{label} k={k} n={n} cols={cols} threads={threads} ggml_ms={stock:.4} tiles_ms={tiles:.4} queue_ms={queue:.4} gain={:.3} abs={diff:.6}",stock/queue);
         }
         ggml_free(scratch);
         ggml_free(c);
     }
+    sums
 }
