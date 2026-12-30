@@ -576,11 +576,11 @@ index c91ab11..b35d308 100644
 +                    if (decimal_ids.empty()) init_decimal_ids(dp.qrox_vocab);
 +                    dp.result->resize(qrox_nano_sequence(h.data(), h.size(), dp.id_last, dp.result->data(),
 +                                dp.result->size(), dp.qrox_input_size, decimal_ids.data()));
-+                    continue;
++                } else {
++                    dp.result->resize(hybrid
++                            ? qrox_nano_hybrid(h.data(), h.size(), dp.id_last, dp.result->data(), dp.result->size(), dp.qrox_input_size)
++                            : propose(h.data(), h.size(), dp.id_last, dp.result->data(), dp.result->size()));
 +                }
-+                dp.result->resize(hybrid
-+                        ? qrox_nano_hybrid(h.data(), h.size(), dp.id_last, dp.result->data(), dp.result->size(), dp.qrox_input_size)
-+                        : propose(h.data(), h.size(), dp.id_last, dp.result->data(), dp.result->size()));
 +            } else if (nano_copy) {
 +                const auto & h = *dp.prompt;
 +                const size_t start = qrox_nano_continuation(h.data(), h.size(), dp.id_last, config.size_ngram);
@@ -604,10 +604,9 @@ index c91ab11..b35d308 100644
 +                if (dp.n_max > 0) depth = std::min(depth, size_t(dp.n_max));
 +            }
 +            if (active > 1) {
-+                for (auto & dp : dparams) {
++                for (size_t id = 0; id < dparams.size(); ++id) {
++                    auto & dp = dparams[id];
 +                    if (!dp.drafting) continue;
-+                    // A slot without a proposal would erase a whole tool call.
-+                    // Keep the server's per-slot verification limit in force.
 +                    const size_t limit = dp.n_max > 0 ? size_t(dp.n_max) : dp.result->size();
 +                    const size_t keep = split_tools && sequence
 +                        ? qrox_nano_tool_depth(dp.id_last, dp.result->data(), dp.result->size(), depth, limit)
@@ -616,6 +615,7 @@ index c91ab11..b35d308 100644
 +                        LOG_INF("qrox: preserving %zu tool tokens at depth %zu\n", keep, depth);
 +                    }
 +                    dp.result->resize(keep);
++                    if (!windows.empty()) windows[id].offered = unsigned(keep);
 +                }
 +            }
          }
