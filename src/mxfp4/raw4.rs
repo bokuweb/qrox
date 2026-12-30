@@ -8,7 +8,9 @@ pub(super) unsafe fn project<const K: usize>(
     x: &[Block],
     scales: &[f32; K],
 ) -> [f32; 4] {
-    unsafe { project_many::<K, 1, 0, 0>(tile, [x], core::array::from_ref(scales), &[], &[])[0] }
+    unsafe {
+        project_many::<K, 1, 0, 0, false>(tile, [x], core::array::from_ref(scales), &[], &[])[0]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -111,7 +113,9 @@ fn prepared_panel<const K: usize, const G: usize, const MODE: u8, const PF: u8>(
             1
         };
         let ahead = weights.get(next * bytes..(next + 1) * bytes).unwrap_or(&[]);
-        let v = unsafe { project_many::<K, 1, MODE, PF>(tile, [&[]], &[[0.; K]], ahead, groups) };
+        let v = unsafe {
+            project_many::<K, 1, MODE, PF, false>(tile, [&[]], &[[0.; K]], ahead, groups)
+        };
         y.copy_from_slice(&v[0]);
     }
 }
@@ -119,27 +123,44 @@ fn prepared_panel<const K: usize, const G: usize, const MODE: u8, const PF: u8>(
 // Keep per-column Q8 permutations and corrections live across a worker's
 // row range. The routed destinations need not be adjacent.
 #[inline(never)]
-unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>(
+unsafe fn shared<
+    const K: usize,
+    const G: usize,
+    const N: usize,
+    const MODE: u8,
+    const LINEAR: bool,
+>(
     w: *const u8,
     inputs: *const *const Block,
     outputs: *const *mut f32,
     n: usize,
 ) {
     unsafe {
-        let groups: [[Group; G]; N] = core::array::from_fn(|c| {
-            prepare::<K, G, MODE>(&*(*inputs.add(c)).cast::<[Block; K]>())
-        });
+        let mut linear;
+        let columns;
+        let groups = if LINEAR {
+            linear = core::mem::MaybeUninit::<[[Group; N]; G]>::uninit();
+            let ptr = linear.as_mut_ptr().cast::<Group>();
+            for c in 0..N {
+                let a = prepare::<K, G, MODE>(&*(*inputs.add(c)).cast::<[Block; K]>());
+                for (g, v) in a.into_iter().enumerate() {
+                    ptr.add(g * N + c).write(v);
+                }
+            }
+            // Each of G groups has one initialized entry per column.
+            linear.assume_init_ref().as_flattened()
+        } else {
+            columns = core::array::from_fn::<_, N, _>(|c| {
+                prepare::<K, G, MODE>(&*(*inputs.add(c)).cast::<[Block; K]>())
+            });
+            columns.as_flattened()
+        };
         let weights = core::slice::from_raw_parts(w, n * K * 17);
         let bytes = 4 * K * 17;
         for (r, tile) in weights.chunks_exact(bytes).enumerate() {
             let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
-            let v = project_many::<K, N, MODE, 2>(
-                tile,
-                [&[]; N],
-                &[[0.; K]; N],
-                ahead,
-                groups.as_flattened(),
-            );
+            let v =
+                project_many::<K, N, MODE, 2, LINEAR>(tile, [&[]; N], &[[0.; K]; N], ahead, groups);
             for (c, y) in v.iter().enumerate() {
                 core::ptr::copy_nonoverlapping(y.as_ptr(), (*outputs.add(c)).add(r * 4), 4);
             }
@@ -148,6 +169,16 @@ unsafe fn shared<const K: usize, const G: usize, const N: usize, const MODE: u8>
 }
 
 pub(super) unsafe fn shared_job(
+    w: *const u8,
+    inputs: *const *const Block,
+    outputs: *const *mut f32,
+    n: usize,
+    k: usize,
+    cols: usize,
+) -> bool {
+    unsafe { layout::<false>(w, inputs, outputs, n, k, cols) }
+}
+unsafe fn layout<const LINEAR: bool>(
     w: *const u8,
     inputs: *const *const Block,
     outputs: *const *mut f32,
@@ -165,9 +196,9 @@ pub(super) unsafe fn shared_job(
     macro_rules! run {
         ($k:literal,$g:literal,$n:literal) => {{
             if super::raw4_cpu(false) {
-                shared::<$k, $g, $n, 7>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 7, LINEAR>(w, inputs, outputs, n)
             } else {
-                shared::<$k, $g, $n, 6>(w, inputs, outputs, n)
+                shared::<$k, $g, $n, 6, LINEAR>(w, inputs, outputs, n)
             }
         }};
     }
@@ -249,7 +280,13 @@ unsafe fn job_mode<const MODE: u8, const PF: u8>(
 }
 
 #[inline(always)]
-unsafe fn project_many<const K: usize, const N: usize, const MODE: u8, const PF: u8>(
+unsafe fn project_many<
+    const K: usize,
+    const N: usize,
+    const MODE: u8,
+    const PF: u8,
+    const LINEAR: bool,
+>(
     tile: &[u8],
     xs: [&[Block]; N],
     scales: &[[f32; K]; N],
@@ -343,7 +380,11 @@ unsafe fn project_many<const K: usize, const N: usize, const MODE: u8, const PF:
                     corr,
                     factors,
                 } = if MODE >= 5 {
-                    *prepared.get_unchecked(col * (K / 4) + k / 4)
+                    *prepared.get_unchecked(if LINEAR {
+                        k / 4 * N + col
+                    } else {
+                        col * (K / 4) + k / 4
+                    })
                 } else {
                     group::<MODE>(x, &scales[col], k)
                 };
@@ -402,7 +443,7 @@ pub(super) unsafe fn batch<const N: usize, const K: usize>(
             core::array::from_fn(|c| core::array::from_fn(|k| xs[c].get_unchecked(k).factor()));
         for r in (0..n).step_by(4) {
             let tile = core::slice::from_raw_parts(w.add(r * K * 17), 4 * K * 17);
-            let ys = project_many::<K, N, 0, 0>(tile, xs, &scales, &[], &[]);
+            let ys = project_many::<K, N, 0, 0, false>(tile, xs, &scales, &[], &[]);
             for (c, y) in ys.iter().enumerate() {
                 core::ptr::copy_nonoverlapping(y.as_ptr(), dst.add(c * 16 + r), 4);
             }
@@ -528,7 +569,13 @@ pub(super) fn panel<const K: usize, const MODE: u8>(
     {
         let ahead = weights.get((r + 1) * bytes..(r + 2) * bytes).unwrap_or(&[]);
         let v = unsafe {
-            project_many::<K, 1, MODE, 0>(tile, [x], core::array::from_ref(&scales), ahead, &[])
+            project_many::<K, 1, MODE, 0, false>(
+                tile,
+                [x],
+                core::array::from_ref(&scales),
+                ahead,
+                &[],
+            )
         };
         y.copy_from_slice(&v[0]);
     }
@@ -882,7 +929,7 @@ fn profile_shared_widths() {
     }
     fn bench<const K: usize>() {
         let rows = 98304 / K;
-        let experts = 32;
+        let experts = 16;
         let mut weights = vec![0u8; rows * K * 17 * experts + 1];
         for (i, b) in weights[1..].chunks_exact_mut(17).enumerate() {
             for (j, v) in b.iter_mut().enumerate() {
@@ -897,8 +944,8 @@ fn profile_shared_widths() {
             })
         });
         let inputs = x.each_ref().map(|a| a.as_ptr());
-        for cols in 4..=8 {
-            for span in [16, 128, rows] {
+        for cols in 2..=8 {
+            for span in [16, 128] {
                 let mut outputs =
                     core::array::from_fn::<_, 2, _>(|_| vec![-9999f32; 8 * (rows + 2)]);
                 let mut times = [[0.; 9]; 2];
@@ -913,49 +960,19 @@ fn profile_shared_widths() {
                                     out.as_mut_ptr().wrapping_add(c * (rows + 2) + 1 + r)
                                 });
                                 unsafe {
-                                    if mode == 1 {
-                                        assert!(super::qrox_nano_shared_job(
-                                            expert[r * K * 17..].as_ptr(),
-                                            inputs.as_ptr(),
-                                            ptrs.as_ptr(),
-                                            span,
-                                            K,
-                                            cols
-                                        ));
+                                    let run = if mode == 1 {
+                                        layout::<true>
                                     } else {
-                                        let mut buf = [0f32; 128];
-                                        for t in (0..span).step_by(16) {
-                                            let w = expert[(r + t) * K * 17..].as_ptr();
-                                            if cols == 8 && !super::qrox_nano_join(K, cols) {
-                                                for c in [0, 4] {
-                                                    super::qrox_mxfp4_batch(
-                                                        w,
-                                                        inputs.as_ptr().add(c),
-                                                        buf.as_mut_ptr().add(16 * c),
-                                                        16,
-                                                        K,
-                                                        4,
-                                                    );
-                                                }
-                                            } else {
-                                                super::qrox_mxfp4_batch(
-                                                    w,
-                                                    inputs.as_ptr(),
-                                                    buf.as_mut_ptr(),
-                                                    16,
-                                                    K,
-                                                    cols,
-                                                );
-                                            }
-                                            for c in 0..cols {
-                                                core::ptr::copy_nonoverlapping(
-                                                    buf.as_ptr().add(16 * c),
-                                                    ptrs[c].add(t),
-                                                    16,
-                                                );
-                                            }
-                                        }
-                                    }
+                                        layout::<false>
+                                    };
+                                    assert!(run(
+                                        expert[r * K * 17..].as_ptr(),
+                                        inputs.as_ptr(),
+                                        ptrs.as_ptr(),
+                                        span,
+                                        K,
+                                        cols
+                                    ));
                                 }
                             }
                             black_box(&out);
@@ -975,7 +992,7 @@ fn profile_shared_widths() {
                     a.sort_unstable_by(f64::total_cmp);
                     a[4]
                 });
-                println!("wide_job K={K} cols={cols} span={span} base={base:.3} shared={new:.3} gain={:.3}",base/new);
+                println!("stride K={K} cols={cols} span={span} base={base:.3} linear={new:.3} gain={:.3}",base/new);
             }
         }
     }
