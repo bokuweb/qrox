@@ -48,32 +48,13 @@ fn parse_with_reuse(
         let line = line?;
         let mut fields = line.split_ascii_whitespace();
         let kind = fields.next();
-        if reuse && matches!(kind, Some("QROX_NANO_ROUTES" | "QROX_NANO_UNIQUE")) {
-            let (n, distinct, total) = if kind == Some("QROX_NANO_ROUTES") {
-                let rows = routes(line.as_bytes())?;
-                let (&n, &bins) = rows.first_key_value().ok_or_else(invalid)?;
-                let [total, distinct, _, _] = passes(bins);
-                (n as u64, distinct, total)
-            } else {
-                let mut number = || {
-                    fields
-                        .next()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .ok_or_else(invalid)
-                };
-                let row = (number()?, number()?, number()?);
-                if row.0 <= 8 || fields.next().is_some() {
+        if reuse {
+            if let Some(route) = layer_routes(&line)? {
+                if pending.replace(route).is_some() {
                     return Err(invalid());
                 }
-                row
-            };
-            if n.checked_mul(10) != Some(total)
-                || !(10..=total.min(512)).contains(&distinct)
-                || pending.replace((n, distinct)).is_some()
-            {
-                return Err(invalid());
+                continue;
             }
-            continue;
         }
         if prompt.is_some() && kind == Some("QROX_NANO_QUEUE") && fields.next() == Some("4096") {
             let n = fields
@@ -297,6 +278,107 @@ fn separates_hint_time_from_projection_chunks() {
 // Count routed inputs, not experts or requests. Narrow graphs are omitted.
 // Each UP expert occurs at most once per token. Count logical passes
 // over its weights, independently of cache hits and OS page residency.
+fn layer_routes(line: &str) -> io::Result<Option<(u64, u64)>> {
+    let mut fields = line.split_ascii_whitespace();
+    let kind = fields.next();
+    if !matches!(kind, Some("QROX_NANO_ROUTES" | "QROX_NANO_UNIQUE")) {
+        return Ok(None);
+    }
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Nano layer");
+    let (n, distinct, total) = if kind == Some("QROX_NANO_ROUTES") {
+        let rows = routes(line.as_bytes())?;
+        let (&n, &bins) = rows.first_key_value().ok_or_else(invalid)?;
+        let [total, distinct, _, _] = passes(bins);
+        (n as u64, distinct, total)
+    } else {
+        let mut number = || {
+            fields
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or_else(invalid)
+        };
+        let row = (number()?, number()?, number()?);
+        if row.0 <= 8 || fields.next().is_some() {
+            return Err(invalid());
+        }
+        row
+    };
+    if n.checked_mul(10) != Some(total) || !(10..=total.min(512)).contains(&distinct) {
+        return Err(invalid());
+    }
+    Ok(Some((n, distinct)))
+}
+
+// The server may evaluate several recurrent graphs in one decode call.
+// Account for each layer independently, even when two graphs have equal width.
+#[derive(Debug, Default)]
+struct Step {
+    widths: Vec<u64>,
+    experts: u64,
+    decode_us: u64,
+}
+
+fn steps(reader: impl BufRead) -> io::Result<Vec<Step>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "incomplete Nano step trace");
+    let mut rows = Vec::new();
+    let mut step = Step::default();
+    let mut layers = 0;
+    for line in reader.lines() {
+        let line = line?;
+        if let Some((n, count)) = layer_routes(&line)? {
+            if layers == 0 {
+                step.widths.push(n);
+            } else if step.widths.last() != Some(&n) {
+                return Err(invalid());
+            }
+            layers = (layers + 1) % 28;
+            step.experts += count;
+        } else if let Some((_, info)) = line.split_once("QROX_NANO_STEP ") {
+            let mut fields = info.split_ascii_whitespace();
+            let mut number =
+                |prefix: &str| fields.next()?.strip_prefix(prefix)?.parse::<u64>().ok();
+            let tokens = number("tokens=").ok_or_else(invalid)?;
+            step.decode_us = number("decode_us=").ok_or_else(invalid)?;
+            if tokens == 0
+                || layers != 0
+                || step
+                    .widths
+                    .iter()
+                    .try_fold(0u64, |sum, &n| sum.checked_add(n))
+                    != Some(tokens)
+            {
+                return Err(invalid());
+            }
+            rows.push(std::mem::take(&mut step));
+        }
+    }
+    if rows.is_empty() || !step.widths.is_empty() {
+        return Err(invalid());
+    }
+    Ok(rows)
+}
+
+#[test]
+fn step_trace_counts_graphs_and_requires_complete_layers() {
+    let short = "QROX_NANO_ROUTES 2 4 8 0 0 0 0 0 0\n".repeat(28);
+    let long = "QROX_NANO_UNIQUE 14 60 140\n".repeat(28);
+    let end = "I srv update_slots: QROX_NANO_STEP tokens=16 decode_us=4321 post_us=8\n";
+    let full = format!("{short}{long}{end}");
+    let rows = steps(full.repeat(2).as_bytes()).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].widths, [2, 14]);
+    assert_eq!(rows[1].experts, 72 * 28);
+    assert_eq!(rows[1].decode_us, 4321);
+    for invalid in [
+        format!("{full}{short}"),
+        format!("{short}{end}"),
+        full.replacen("14 60 140", "13 60 130", 1),
+        full.lines().skip(1).collect::<Vec<_>>().join("\n"),
+    ] {
+        assert!(steps(invalid.as_bytes()).is_err());
+    }
+}
+
 fn routes(reader: impl BufRead) -> io::Result<BTreeMap<usize, [u64; 8]>> {
     let mut rows = BTreeMap::new();
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "invalid Nano route histogram");
@@ -589,6 +671,27 @@ fn main() -> io::Result<()> {
                 pct(w.down),
                 pct(w.other),
                 pct(w.up + w.down + w.other)
+            );
+        }
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--steps") {
+        let rows = steps(io::stdin().lock())?;
+        println!("step graphs columns layer_experts decode_us widths");
+        for (i, step) in rows.iter().enumerate() {
+            let columns = step.widths.iter().sum::<u64>();
+            let widths = step
+                .widths
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            println!(
+                "{} {} {columns} {} {} {widths}",
+                i + 1,
+                step.widths.len(),
+                step.experts,
+                step.decode_us
             );
         }
         return Ok(());

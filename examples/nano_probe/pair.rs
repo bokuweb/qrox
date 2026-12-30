@@ -1174,7 +1174,7 @@ fn nano_prefix_fanout() -> Result<()> {
 fn nano_group_replay() -> Result<()> {
     let launcher = nano_launcher()?;
     let seq = [100, 101, 4, 9, 64925, 32, 3745, 1328, 1557, 1055, 1125, 2];
-    for group in ["0", "1", "1", "0"] {
+    for (group, checkpoints) in [("0", "32"), ("1", "32"), ("1", "0"), ("0", "0")] {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut cmd = Command::new(&launcher);
         cmd.args(["build/nano-fixture.gguf", "--nano-server", "8"])
@@ -1185,6 +1185,7 @@ fn nano_group_replay() -> Result<()> {
             .env("QROX_NANO_COPY", "7")
             .env("QROX_NANO_REPLAY", "1")
             .env("QROX_NANO_GROUP", group)
+            .env("LLAMA_ARG_CTX_CHECKPOINTS", checkpoints)
             .env("QROX_NANO_QUEUE", "1")
             .env("QROX_NANO_MXFP4", "1")
             .env("QROX_NANO_QUEUE_TRACE", "1")
@@ -1242,7 +1243,7 @@ fn nano_group_replay() -> Result<()> {
                 }),
             )?;
             eprintln!(
-                "group={group} reject={reject} elapsed={:?}",
+                "group={group} checkpoints={checkpoints} reject={reject} elapsed={:?}",
                 start.elapsed()
             );
             let replies = batch.as_array().unwrap();
@@ -1261,8 +1262,9 @@ fn nano_group_replay() -> Result<()> {
             }
         }
         drop(server);
-        // The fixture emits one up-projection trace per graph. Both cases
-        // start with two prompt graphs; only the verification layout changes.
+        // The fixture emits one up-projection trace per graph. Without
+        // prompt checkpoints the last four tokens stay in the first graph.
+        // Recurrent draft rollback must still work on a partial hit.
         let widths = trace.join().unwrap();
         let verify = if group == "1" {
             vec![4, 32]
@@ -1271,7 +1273,11 @@ fn nano_group_replay() -> Result<()> {
         };
         let mut expected = Vec::new();
         for suffix in [[4; 7], [8, 8, 8, 8, 8, 8, 4]] {
-            expected.extend([96, 32]);
+            if checkpoints == "0" {
+                expected.push(128);
+            } else {
+                expected.extend([96, 32]);
+            }
             expected.extend(&verify);
             expected.extend(suffix);
         }

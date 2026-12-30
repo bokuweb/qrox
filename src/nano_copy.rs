@@ -1310,7 +1310,10 @@ fn quotation_probes_then_extends_only_the_verified_prefix() {
 
 /// With bounded rollback, a short trailing slot can repeatedly cut the
 /// leading prompts into tiny chunks without consuming the short slot.
-/// Finish the equal-length prefix when it fits in this microbatch.
+/// Finish the equal-length prefix if it fits. For an oversized leader,
+/// consume one microbatch at a time and let split_equal reserve its tail.
+/// Otherwise a deferred middle slot can leave the shortest slot untouched
+/// and limit every microbatch to a single token.
 fn whole_prefix(remaining: &[usize], tail: usize, capacity: usize) -> usize {
     let Some(&first) = remaining.first() else {
         return 0;
@@ -1320,7 +1323,7 @@ fn whole_prefix(remaining: &[usize], tail: usize, capacity: usize) -> usize {
         || shortest == 0
         || shortest >= tail
         || first - shortest < tail
-        || first > capacity
+        || capacity <= tail
     {
         return remaining.len();
     }
@@ -1328,7 +1331,7 @@ fn whole_prefix(remaining: &[usize], tail: usize, capacity: usize) -> usize {
         .iter()
         .take_while(|&&n| n == first)
         .count()
-        .min(capacity / first)
+        .min((capacity / first).max(1))
 }
 
 /// # Safety
@@ -1355,7 +1358,11 @@ fn whole_prefix_avoids_repeated_short_splits_without_cutting_the_tail() {
     assert_eq!(whole_prefix(&[43, 71, 29, 5], 32, 512), 1);
     assert_eq!(whole_prefix(&[71, 71, 29, 5], 32, 512), 2);
     assert_eq!(whole_prefix(&[71, 71, 29, 5], 32, 128), 1);
-    assert_eq!(whole_prefix(&[71, 71, 29, 5], 32, 64), 4);
+    assert_eq!(whole_prefix(&[71, 71, 29, 5], 32, 64), 1);
+    assert_eq!(whole_prefix(&[4096, 32, 1], 32, 512), 1);
+    assert_eq!(whole_prefix(&[513, 32, 1], 32, 512), 1);
+    assert_eq!(whole_prefix(&[513, 32, 1], 32, 32), 3);
+    assert_eq!(whole_prefix(&[513, 32, 32], 32, 512), 3);
     assert_eq!(whole_prefix(&[36, 5], 32, 512), 2);
     assert_eq!(whole_prefix(&[37, 5], 32, 512), 1);
     assert_eq!(whole_prefix(&[70, 32], 32, 512), 2);

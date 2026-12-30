@@ -3447,10 +3447,10 @@ index 3a653fe..8e27734 100644
              hparams.expert_weights_scale,
              LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
 diff --git a/tests/test-batch-alloc.cpp b/tests/test-batch-alloc.cpp
-index be8eee0..9f09620 100644
+index be8eee0..5661d9e 100644
 --- a/tests/test-batch-alloc.cpp
 +++ b/tests/test-batch-alloc.cpp
-@@ -844,6 +844,23 @@ static void test_keep_tail(testing & t) {
+@@ -844,6 +844,41 @@ static void test_keep_tail(testing & t) {
          }
      };
  
@@ -3468,6 +3468,24 @@ index be8eee0..9f09620 100644
 +            t.assert_equal(19u, ba.split_equal(64, false, 8).n_tokens);
 +            t.assert_equal(2u, ba.split_equal(64, false, 8).n_tokens);
 +            t.assert_equal(49u, ba.get_n_used());
++        }
++    });
++
++    t.test("qrox_oversized_prefix", [&](testing & t) {
++        batch_builder bb;
++        make_batch(bb, {35, 8, 1});
++        llama_batch_allocr ba(1);
++        t.assert_true(ba.init(bb.b, vocab, false));
++        const char * mode = std::getenv("QROX_NANO_WHOLE");
++        const bool whole = mode && std::string(mode) == "1" && std::getenv("QROX_NANO_COPY");
++        if (whole) {
++            // Shorten the second cut to leave the protected 8 tokens together.
++            for (uint32_t n : {16u, 11u, 8u, 8u, 1u}) {
++                t.assert_equal(n, ba.split_equal(16, false, 8).n_tokens);
++            }
++            t.assert_equal(44u, ba.get_n_used());
++        } else {
++            t.assert_equal(1u, ba.split_equal(16, false, 8).n_tokens);
 +        }
 +    });
 +
