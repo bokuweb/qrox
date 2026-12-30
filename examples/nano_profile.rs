@@ -959,7 +959,69 @@ fn hotspots_weight_widths_and_exclude_prefill() {
     assert!(text.ends_with("100.000 2.000 inf\n"));
 }
 
+// Independent of queue tracing so the same report works with stock experts.
+fn phases(reader: impl BufRead) -> io::Result<BTreeMap<(&'static str, u64), [u64; 3]>> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing or invalid Nano phase counters",
+        )
+    };
+    let mut sums = BTreeMap::new();
+    for line in reader.lines() {
+        let line = line?;
+        let (kind, rest, keys) = if let Some((_, rest)) = line.split_once("QROX_NANO_STEP ") {
+            ("step", rest, ["tokens=", "decode_us=", "post_us="])
+        } else if let Some((_, rest)) = line.split_once("QROX_NANO_DRAFT ") {
+            ("draft", rest, ["slots=", "proposals=", "us="])
+        } else {
+            continue;
+        };
+        let mut fields = rest.split_ascii_whitespace();
+        let mut values = [0u64; 3];
+        for (value, key) in values.iter_mut().zip(keys) {
+            *value = fields
+                .next()
+                .and_then(|f| f.strip_prefix(key))
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(invalid)?;
+        }
+        let [width, a, b] = values;
+        if width == 0 && kind == "step" {
+            return Err(invalid());
+        }
+        let row = sums.entry((kind, width)).or_insert([0u64; 3]);
+        for (sum, value) in row.iter_mut().zip([1, a, b]) {
+            *sum = sum.checked_add(value).ok_or_else(invalid)?;
+        }
+    }
+    if !sums.keys().any(|k| k.0 == "step") {
+        return Err(invalid());
+    }
+    Ok(sums)
+}
+
+#[test]
+fn phases_separate_draft_slots_from_decode_columns() {
+    let rows=phases(&b"log QROX_NANO_STEP tokens=8 decode_us=100 post_us=4\nQROX_NANO_DRAFT slots=8 proposals=5 us=2\nQROX_NANO_STEP tokens=8 decode_us=50 post_us=7\nQROX_NANO_STEP tokens=13 decode_us=120 post_us=10"[..]).unwrap();
+    assert_eq!(rows[&("step", 8)], [2, 150, 11]);
+    assert_eq!(rows[&("draft", 8)], [1, 5, 2]);
+    assert_eq!(rows[&("step", 13)], [1, 120, 10]);
+    assert!(phases(&b"QROX_NANO_STEP tokens=1 decode_us=8"[..]).is_err());
+    assert!(phases(&b"unrelated"[..]).is_err());
+}
+
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--phases") {
+        for ((kind, width), [count, a, b]) in phases(io::stdin().lock())? {
+            if kind == "step" {
+                println!("step tokens={width} count={count} decode_us={a} post_us={b}");
+            } else {
+                println!("draft slots={width} count={count} proposals={a} draft_us={b}");
+            }
+        }
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("--budget") {
         let invalid = || {
             io::Error::new(

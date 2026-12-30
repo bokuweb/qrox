@@ -980,7 +980,7 @@ index 72a7519..0ff2d02 100644
      const int qk = QK8_0;
      const int nb = n / qk;
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index a645f2b..88e8d65 100644
+index a645f2b..02b721f 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -1,6 +1,10 @@
@@ -1414,7 +1414,7 @@ index a645f2b..88e8d65 100644
                      continue;
                  }
  
-@@ -1860,6 +2153,187 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1860,6 +2153,195 @@ static void ggml_compute_forward_mul_mat_id(
  
      ggml_barrier(params->threadpool);
  
@@ -1444,7 +1444,15 @@ index a645f2b..88e8d65 100644
 +    // All workers see the same routing table after the barrier. Reuse
 +    // counter zero (initialized to nth) for the entire projection.
 +    if (options.enabled && !params->use_ref && n_as > 0 && n_as <= 512 && nth > 1 && nth <= 256) {
-+        if (QROX_SETTING(NANO_QUEUE) == 1) {
++        const bool queue = QROX_SETTING(NANO_QUEUE) == 1;
++        if (ne12 == 8 && ith == 0) {
++            static atomic_bool seen8[2] = {false, false};
++            atomic_bool * seen = &seen8[queue];
++            if (!atomic_load(seen) && !atomic_exchange(seen, true)) {
++                fprintf(stderr, "qrox: Rust Nano MXFP4 cols=8 queue=%d\n", (int) queue);
++            }
++        }
++        if (queue) {
 +            extern uint32_t qrox_nano_tasks(const int64_t *, uint32_t *, size_t, uint32_t, uint32_t);
 +            uint32_t tasks[512];
 +            // Coarsen decode tasks only. Keep all nth workers and their shared counter.
@@ -1602,7 +1610,7 @@ index a645f2b..88e8d65 100644
      for (int cur_a = 0; cur_a < n_as; ++cur_a) {
          const int64_t cne1 = matrix_row_counts[cur_a];
  
-@@ -1913,7 +2387,7 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1913,7 +2395,7 @@ static void ggml_compute_forward_mul_mat_id(
              const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
  
              ggml_compute_forward_mul_mat_id_one_chunk(
@@ -1611,7 +1619,7 @@ index a645f2b..88e8d65 100644
                  ir0_start, ir0_end, ir1_start, ir1_end,
                  src0_cur, matrix_rows, row_size, src1_cont, wdata
              );
-@@ -1931,7 +2405,10 @@ static void ggml_compute_forward_mul_mat_id(
+@@ -1931,7 +2413,10 @@ static void ggml_compute_forward_mul_mat_id(
  
  /////////////////////////////////
  
@@ -1623,7 +1631,7 @@ index a645f2b..88e8d65 100644
      GGML_ASSERT(params);
  
      if (tensor->op == GGML_OP_NONE || ggml_is_empty(tensor)) {
-@@ -2063,11 +2540,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+@@ -2063,11 +2548,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              } break;
          case GGML_OP_MUL_MAT:
              {
@@ -1637,7 +1645,7 @@ index a645f2b..88e8d65 100644
              } break;
          case GGML_OP_OUT_PROD:
              {
-@@ -2963,6 +3440,8 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
+@@ -2963,6 +3448,8 @@ void ggml_threadpool_free(struct ggml_threadpool* threadpool) {
  
      const size_t workers_size = sizeof(struct ggml_compute_state) * n_threads;
      ggml_aligned_free(threadpool->workers, workers_size);
@@ -1646,7 +1654,7 @@ index a645f2b..88e8d65 100644
      ggml_aligned_free(threadpool, sizeof(struct ggml_threadpool));
  }
  
-@@ -3090,6 +3569,7 @@ struct ggml_cplan ggml_graph_plan(
+@@ -3090,6 +3577,7 @@ struct ggml_cplan ggml_graph_plan(
                          // Workspace for tiled (see tiled.h)
                          cur = GGML_PAD(cur, 64);
                          cur += ggml_tiled_wdata_size(n_tasks, node);
@@ -1654,7 +1662,7 @@ index a645f2b..88e8d65 100644
                      } break;
                  case GGML_OP_MUL_MAT_ID:
                      {
-@@ -3266,6 +3746,7 @@ struct ggml_cplan ggml_graph_plan(
+@@ -3266,6 +3754,7 @@ struct ggml_cplan ggml_graph_plan(
  // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
  static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
  
@@ -1662,7 +1670,7 @@ index a645f2b..88e8d65 100644
  static int ggml_cpu_try_fuse_ops(
          const struct ggml_cgraph * cgraph,
          const int node_n,
-@@ -3278,6 +3759,7 @@ static int ggml_cpu_try_fuse_ops(
+@@ -3278,6 +3767,7 @@ static int ggml_cpu_try_fuse_ops(
  
      struct ggml_tensor * node = cgraph->nodes[node_n];
  
@@ -1670,7 +1678,7 @@ index a645f2b..88e8d65 100644
      if (node->op == GGML_OP_RMS_NORM) {
          // RMS_NORM + MUL fusion
          const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
-@@ -3313,6 +3795,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3313,6 +3803,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
      set_numa_thread_affinity(state->ith);
  #endif
  
@@ -1678,7 +1686,7 @@ index a645f2b..88e8d65 100644
      struct ggml_compute_params params = {
          /*.ith        =*/ state->ith,
          /*.nth        =*/ atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK,
-@@ -3328,6 +3811,28 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3328,6 +3819,28 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
      GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
  #endif
  
@@ -1707,7 +1715,7 @@ index a645f2b..88e8d65 100644
      for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
          struct ggml_tensor * node = cgraph->nodes[node_n];
  
-@@ -3342,11 +3847,20 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3342,11 +3855,20 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
  
          // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
          // Try fused ops, fall back to normal compute
@@ -1729,7 +1737,7 @@ index a645f2b..88e8d65 100644
          }
  
          if (state->ith == 0 && cplan->abort_callback &&
-@@ -3356,7 +3870,39 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3356,7 +3878,39 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
          }
  
          if (node_n + 1 < cgraph->n_nodes) {
@@ -1769,7 +1777,7 @@ index a645f2b..88e8d65 100644
          }
      }
  
-@@ -3367,6 +3913,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3367,6 +3921,16 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
  #endif
  
      ggml_barrier(state->threadpool);
@@ -1786,7 +1794,7 @@ index a645f2b..88e8d65 100644
  
  #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
      ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
-@@ -3521,6 +4077,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
+@@ -3521,6 +4085,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
      struct ggml_threadpool * threadpool =
          ggml_aligned_malloc(sizeof(struct ggml_threadpool));
      {
@@ -2914,7 +2922,7 @@ index 0c7fcf6..c6a2a23 100644
      // sequence-set-wise split - each ubatch contains a single sequence-set
      // TODO: extend to support multiple _full_ sequences in the ubatch
 diff --git a/src/llama-grammar.cpp b/src/llama-grammar.cpp
-index feda326..a51b986 100644
+index feda326..ef4bb7e 100644
 --- a/src/llama-grammar.cpp
 +++ b/src/llama-grammar.cpp
 @@ -5,6 +5,7 @@
@@ -2997,19 +3005,20 @@ index feda326..a51b986 100644
          std::move(stacks),
          /* .partial_utf8 = */             {},
          /* .lazy = */                     lazy,
-@@ -1681,6 +1708,11 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
+@@ -1681,6 +1708,12 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
      return new llama_grammar(grammar);
  }
  
 +extern "C" void qrox_grammar_range(uint8_t *, uint32_t, uint32_t);
 +
++extern "C" size_t qrox_grammar_leads(llama_token_data *, size_t, const uint8_t *, const uint8_t *, uint8_t *, uint32_t *);
 +extern "C" bool qrox_grammar_mask(llama_token_data *, size_t, const uint8_t *, size_t);
 +static_assert(sizeof(llama_token_data) == 12 && offsetof(llama_token_data, logit) == 4);
 +
  void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
      GGML_ASSERT(grammar.vocab != nullptr);
  
-@@ -1688,6 +1720,39 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+@@ -1688,6 +1721,39 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
          return;
      }
  
@@ -3049,7 +3058,7 @@ index feda326..a51b986 100644
      bool allow_eog = false;
      for (const auto & stack : grammar.stacks) {
          if (stack.empty()) {
-@@ -1696,6 +1761,49 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+@@ -1696,22 +1762,97 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
          }
      }
  
@@ -3096,12 +3105,46 @@ index feda326..a51b986 100644
 +    }
 +
 +    ascii_only |= !have_range;
++    static const bool compact = [] {
++        const char * opt = std::getenv("QROX_GRAMMAR_LEADS");
++        return !opt || (opt[0] == '1' && !opt[1]);
++    }();
++    size_t scan = cur_p->size;
++    static thread_local std::vector<uint32_t> positions;
++    bool indexed = false;
++    if (filter && wide && compact && scan <= 524288 && scan == size_t(grammar.vocab->n_tokens())) {
++        static thread_local std::vector<uint8_t> leads;
++        static thread_local std::weak_ptr<const llama_grammar_rules> owner;
++        static thread_local const llama_vocab * vocab = nullptr;
++        if (owner.lock() != grammar.rules || vocab != grammar.vocab || leads.size() != scan) {
++            leads.resize(scan);
++            for (size_t i = 0; i < scan; ++i) {
++                const auto & piece = grammar.vocab->token_to_piece(i);
++                leads[i] = piece.empty() || grammar.vocab->is_eog(i) ? 0 : uint8_t(piece[0]);
++            }
++            owner = grammar.rules;
++            vocab = grammar.vocab;
++        }
++        if (ascii_only) std::fill(starts + 128, starts + 256, 1);
++        positions.resize(scan);
++        const size_t n = qrox_grammar_leads(cur_p->data, scan, leads.data(), starts,
++                                             record ? reject_mask.data() : nullptr, positions.data());
++        if (n <= scan) {
++            indexed = true;
++            scan = n;
++        }
++    }
      std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> candidates_decoded;
-     candidates_decoded.reserve(cur_p->size);
+-    candidates_decoded.reserve(cur_p->size);
++    candidates_decoded.reserve(scan);
  
-@@ -1704,14 +1812,16 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+     llama_grammar_candidates candidates_grammar;
+-    candidates_grammar.reserve(cur_p->size);
++    candidates_grammar.reserve(scan);
  
-     for (size_t i = 0; i < cur_p->size; ++i) {
+-    for (size_t i = 0; i < cur_p->size; ++i) {
++    for (size_t j = 0; j < scan; ++j) {
++        const size_t i = indexed ? positions[j] : j;
          const llama_token id      = cur_p->data[i].id;
 +        if (record && size_t(id) != i) record = false;
          const std::string & piece = grammar.vocab->token_to_piece(id);
@@ -3119,7 +3162,7 @@ index feda326..a51b986 100644
          } else {
              candidates_decoded.push_back(llama_grammar_decode_utf8(piece, grammar.partial_utf8));
              candidates_grammar.push_back({ i, candidates_decoded.back().first.data(), candidates_decoded.back().second, id,
-@@ -1721,7 +1831,12 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
+@@ -1721,7 +1862,12 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
  
      const auto rejects = llama_grammar_reject_candidates(*grammar.rules, grammar.stacks, candidates_grammar);
      for (const auto & reject : rejects) {

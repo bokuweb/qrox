@@ -90,3 +90,73 @@ fn grammar_mask_respects_permutations_and_existing_scores() {
         [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, 2.5]
     );
 }
+
+/// Compact canonical vocabulary positions for the full grammar validator.
+/// Zero leads include EOG, empty pieces and NUL. Always defer them to llama.
+///
+/// # Safety
+/// data has len records with initialized IDs. leads has len bytes, starts has
+/// 256 bytes, out has len writable u32s and reject is null or len zeroed bytes.
+/// All buffers are disjoint and len <= 524288.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_grammar_leads(
+    data: *mut Candidate,
+    len: usize,
+    leads: *const u8,
+    starts: *const u8,
+    reject: *mut u8,
+    out: *mut u32,
+) -> usize {
+    let mut n = 0;
+    for i in 0..len {
+        unsafe {
+            let item = data.add(i);
+            if (*item).id as usize != i {
+                // Earlier rejections are idempotent on the full fallback path.
+                return len + 1;
+            }
+            let lead = *leads.add(i);
+            if lead == 0 || *starts.add(lead as usize) != 0 {
+                *out.add(n) = i as u32;
+                n += 1;
+            } else {
+                (*item).logit = f32::NEG_INFINITY;
+                if !reject.is_null() {
+                    *reject.add(i) = 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+#[test]
+fn leads_preserve_special_tokens_and_detect_reordering() {
+    let mut data = [0, 1, 2, 3].map(|id| Candidate {
+        id,
+        logit: 1.,
+        p: 0.2,
+    });
+    let mut starts = [0; 256];
+    starts[230] = 1;
+    let leads = [0, 65, 230, 32];
+    let mut out = [99; 4];
+    let mut reject = [0; 4];
+    let scan = |data: &mut [Candidate; 4], reject, out| unsafe {
+        qrox_grammar_leads(
+            data.as_mut_ptr(),
+            4,
+            leads.as_ptr(),
+            starts.as_ptr(),
+            reject,
+            out,
+        )
+    };
+    assert_eq!(scan(&mut data, reject.as_mut_ptr(), out.as_mut_ptr()), 2);
+    assert_eq!(out, [0, 2, 99, 99]);
+    assert_eq!(reject, [0, 1, 0, 1]);
+    assert_eq!(data[1].logit, f32::NEG_INFINITY);
+    data.swap(2, 3);
+    assert_eq!(scan(&mut data, core::ptr::null_mut(), out.as_mut_ptr()), 5);
+    assert_eq!(data[3].logit, 1.);
+}

@@ -26,6 +26,54 @@ fn grammar_cache_only_defaults_for_eight_slots() {
     }
 }
 
+// Keep the packed dense layers unchanged when isolating the MoE path.
+fn expert_overrides(cmd: &mut Command, mx: Option<&str>, queue: Option<&str>) -> io::Result<()> {
+    for (key, value) in [("QROX_NANO_MXFP4", mx), ("QROX_NANO_QUEUE", queue)] {
+        if let Some(v) = value {
+            if !matches!(v, "0" | "1") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("expected {key}=0 or 1"),
+                ));
+            }
+            cmd.env(key, v);
+        }
+    }
+    if mx == Some("0") {
+        cmd.env("QROX_NANO_QUEUE", "0");
+    }
+    Ok(())
+}
+
+#[test]
+fn isolate_experts_without_changing_dense_layout() {
+    for (mx, queue, expected) in [
+        (None, None, ("1", "1")),
+        (None, Some("0"), ("1", "0")),
+        (Some("0"), Some("1"), ("0", "0")),
+    ] {
+        let mut cmd = Command::new("llama-server");
+        configure_parallel(&mut cmd, &[], 8, None, None).unwrap();
+        expert_overrides(&mut cmd, mx, queue).unwrap();
+        let value = |key: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == key)
+                .unwrap()
+                .1
+                .unwrap()
+                .to_str()
+                .unwrap()
+        };
+        assert_eq!(
+            (value("QROX_NANO_MXFP4"), value("QROX_NANO_QUEUE")),
+            expected
+        );
+        assert_eq!(value("QROX_NANO_DOT16"), "1");
+        assert_eq!(value("QROX_NANO_BODY16"), "1");
+    }
+    assert!(expert_overrides(&mut Command::new("server"), Some("no"), None).is_err());
+}
+
 fn configure_parallel(
     cmd: &mut Command,
     args: &[String],
@@ -364,6 +412,11 @@ pub fn serve(file: &str, slots: Option<String>, extra: Option<Vec<String>>) -> i
             n,
             std::env::var_os("QROX_NANO_DOT16").as_deref(),
             std::env::var_os("QROX_NANO_PROFILE").as_deref(),
+        )?;
+        expert_overrides(
+            &mut cmd,
+            std::env::var("QROX_NANO_MXFP4").ok().as_deref(),
+            std::env::var("QROX_NANO_QUEUE").ok().as_deref(),
         )?;
         configure_grammar_cache(
             &mut cmd,
