@@ -365,8 +365,21 @@ unsafe fn project_many<
                 let a = _mm512_loadu_si512(p.cast());
                 let b = _mm512_castsi128_si512(_mm_loadu_si32(p.add(64).cast()));
                 let q = _mm512_permutex2var_epi8(a, idx, b);
-                let l = _mm512_permutexvar_epi8(q, lut);
-                let h = _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut);
+                // For one up-projection input each 128-bit lane has the
+                // whole LUT. Mask both indices, including PSHUFB's zero bit.
+                let (l, h) = if K == 24 && N == 1 && MODE >= 6 {
+                    let mask = _mm512_set1_epi8(15);
+                    let high = _mm512_srli_epi32::<4>(q);
+                    (
+                        _mm512_shuffle_epi8(lut, _mm512_and_si512(q, mask)),
+                        _mm512_shuffle_epi8(lut, _mm512_and_si512(high, mask)),
+                    )
+                } else {
+                    (
+                        _mm512_permutexvar_epi8(q, lut),
+                        _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut),
+                    )
+                };
                 (a, (l, h))
             };
             let (a, u) = row(0);
