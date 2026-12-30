@@ -18,10 +18,14 @@ fn use_raw4() -> bool {
     raw4_cpu(true)
 }
 
-// Only family 1Ah has split vs joined measurements for now.
+// K=128 full octets regressed on streamed family 1Ah projections.
 #[no_mangle]
 pub extern "C" fn qrox_nano_join(blocks: usize, columns: usize) -> bool {
-    matches!((blocks, columns), (24, 5..=16) | (128, 5..=7)) && raw4_cpu(false)
+    match (blocks, columns) {
+        (24, 5..=16) | (128, 5..=7) => use_raw4(),
+        (128, 8..=16) => use_raw4() && !raw4_cpu(false),
+        _ => false,
+    }
 }
 
 #[inline(always)]
