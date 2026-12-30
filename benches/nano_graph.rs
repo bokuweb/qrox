@@ -67,9 +67,14 @@ fn main() {
         println!("skip: MXFP4 PACK16 requires AVX-512 VBMI and VNNI");
         return;
     }
+    let large = std::env::var("QROX_GRAPH_TAILS").as_deref() == Ok("large");
     let expert = unsafe {
         ggml_cpu_init();
-        expert_graph(threads, pack)
+        if large {
+            [[0.; 3]; WIDTHS.len()]
+        } else {
+            expert_graph(threads, pack)
+        }
     };
     unsafe {
         if std::env::var_os("QROX_EXPERT_ONLY").is_some() {
@@ -99,18 +104,25 @@ fn main() {
         (768, 3072, 28),
         (3072, 262144, 1),
     ] {
+        if large && n != 262144 {
+            continue;
+        }
         let bytes = k / 32 * 34 * n;
         let copies = count.min((192usize << 20) / bytes).max(1);
         unsafe {
             let tails = n == 262144 && std::env::var_os("QROX_GRAPH_TAILS").is_some();
-            const TAIL_WIDTHS: &[usize] = &[
-                1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-                27, 28, 29, 30, 31, 32, 33, 38, 39, 40, 44, 47, 48, 56, 64,
-            ];
+            let tail_widths: &[usize] = if large {
+                &[65, 68, 72, 80, 88, 96, 127, 142, 256]
+            } else {
+                &[
+                    1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+                    26, 27, 28, 29, 30, 31, 32, 33, 38, 39, 40, 44, 47, 48, 56, 64,
+                ]
+            };
             // Both graphs retain their output tensors for every width.
             let extra_mib = if tails {
                 let outputs =
-                    2 * copies * n * std::mem::size_of::<f32>() * TAIL_WIDTHS.iter().sum::<usize>();
+                    2 * copies * n * std::mem::size_of::<f32>() * tail_widths.iter().sum::<usize>();
                 64 + outputs.div_ceil(1 << 20)
             } else {
                 128
@@ -176,9 +188,9 @@ fn main() {
             let widths: &[usize] = if !packed.is_empty() && tails {
                 // The paired pass already times linear input for all wider cases.
                 if std::env::var("QROX_GRAPH_TAILS").as_deref() == Ok("short") {
-                    &TAIL_WIDTHS[..TAIL_WIDTHS.partition_point(|&n| n <= 16)]
+                    &tail_widths[..tail_widths.partition_point(|&n| n <= 16)]
                 } else {
-                    TAIL_WIDTHS
+                    tail_widths
                 }
             } else if !packed.is_empty() && n == 262144 {
                 &[1, 2, 3, 4, 5, 6, 7, 8, 16]
@@ -354,6 +366,9 @@ fn main() {
             ggml_free(scratch);
             ggml_free(c);
         }
+    }
+    if large {
+        return;
     }
     if short8 {
         for (i, (shapes, stock, packed)) in projections.into_iter().enumerate() {

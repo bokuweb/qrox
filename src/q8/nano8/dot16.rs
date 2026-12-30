@@ -218,7 +218,7 @@ fn matches_integer_reference_with_tails() {
     use std::vec::Vec;
     const ROWS: usize = 32;
     const STRIDE: usize = 35;
-    const COLS: usize = 64;
+    const COLS: usize = 256;
     #[repr(C, align(32))]
     #[derive(Clone)]
     struct Storage([u8; 544]);
@@ -243,7 +243,7 @@ fn matches_integer_reference_with_tails() {
             qrox_dot16_prepare(x.as_ptr(), ready.as_mut_ptr(), x.len());
             qrox_dot16_bias(x.as_ptr(), bias.as_mut_ptr(), x.len());
         }
-        for cols in 1..=COLS {
+        for cols in (1..=72).chain([80, 88, 96, 127, 142, 192, 255, COLS]) {
             y.fill(-1.);
             unsafe {
                 assert!(qrox_dot16(

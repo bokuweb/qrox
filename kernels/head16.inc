@@ -117,7 +117,7 @@ public:
         }
         auto *q = (block_q8_0 *) p->wdata;
         const int n = ggml_nrows(x), rows = w->ne[1], blocks = w->ne[0] / 32;
-        bool output_panels = compact_tail && rows == 262144 && blocks == 96 && n >= 9 && n <= 64;
+        bool output_panels = compact_tail && rows == 262144 && blocks == 96 && n >= 9 && n <= (wide ? 256 : 64);
 #ifdef QROX_GRAPH_TEST
         // Compare identical packed weights and quantized activations in one process.
         const bool linear = std::getenv("QROX_GRAPH_LINEAR") != nullptr;

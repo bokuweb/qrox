@@ -2821,7 +2821,7 @@ pub unsafe extern "C" fn qrox_dot16_panels8(
     blocks: usize,
     cols: usize,
 ) -> bool {
-    if !(2..=64).contains(&cols) || !valid_dot16(w, rows, stride, blocks, cols) {
+    if !(2..=256).contains(&cols) || !valid_dot16(w, rows, stride, blocks, cols) {
         return false;
     }
     #[cfg(all(
