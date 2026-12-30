@@ -87,7 +87,7 @@ fn main() {
         let bytes = k / 32 * 34 * n;
         let copies = count.min((192usize << 20) / bytes).max(1);
         unsafe {
-            let c = ctx((copies * bytes >> 20) + 64);
+            let c = ctx((copies * bytes >> 20) + 128);
             let scratch = ctx(32);
             let mut weights = Vec::new();
             for j in 0..copies {
@@ -140,6 +140,8 @@ fn main() {
             }
             let widths: &[usize] = if !packed.is_empty() && n == 262144 {
                 &[1, 2, 3, 4, 8]
+            } else if !packed.is_empty() {
+                &[1, 8, 32]
             } else {
                 &[1, 8]
             };
@@ -190,17 +192,19 @@ fn main() {
                             for (i, &ptr) in outputs.iter().enumerate() {
                                 let ptr = if m == 2 { packed_outputs[i] } else { ptr };
                                 let y = std::slice::from_raw_parts(ptr, n * cols);
-                                if pg.is_some() && m == 1 {
+                                if pg.is_some() && m == 1 && cols <= 8 {
                                     bits.extend(y.iter().map(|v| v.to_bits()));
                                 }
-                                if m == 2 {
+                                // Above eight columns the default path uses ggml's
+                                // own reduction order; compare that with tolerance.
+                                if m == 2 && cols <= 8 {
                                     assert!(
                                         y.iter()
                                             .map(|v| v.to_bits())
                                             .eq(bits[i * n * cols..(i + 1) * n * cols]
                                                 .iter()
                                                 .copied()),
-                                        "head16 bits cols={cols}"
+                                        "panel16 bits n={n} cols={cols} copy={i}"
                                     );
                                 }
                                 assert!(y.iter().all(|x| x.is_finite()));
@@ -226,7 +230,7 @@ fn main() {
                     t[4]
                 });
                 if pg.is_some() {
-                    println!("graph panel16 n={n} cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} packed_ms={panel:.4} gain={:.3}",base/panel);
+                    println!("graph panel16 n={n} cols={cols} ggml_ms={base:.4} rust_ms={rust:.4} packed_ms={panel:.4} gain={:.3} abs={diff:.6}",base/panel);
                 }
                 if cols != 1 && cols != 8 {
                     continue;
