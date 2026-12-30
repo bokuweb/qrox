@@ -9,17 +9,19 @@ const LEN: usize = K * ROWS;
 #[repr(C, align(32))]
 #[derive(Clone)]
 pub(in crate::q8) struct Panel<const B: usize = K> {
-    bytes: [[[u8; 32]; ROWS]; B],
-    scales: [[u16; ROWS]; B],
+    // Two blocks share a cache line of scales, then 16 lines of values.
+    lines: [[[u8; 32]; ROWS + 1]; B],
 }
 const _: () = assert!(core::mem::size_of::<Panel>() == LEN * 34);
 
 pub(in crate::q8) fn pack<const B: usize>(w: &[Block], panels: &mut [Panel<B>]) {
     for (src, dst) in w.chunks_exact(B * ROWS).zip(panels) {
+        let lines = dst.lines.as_flattened_mut();
         for (r, row) in src.chunks_exact(B).enumerate() {
             for (k, b) in row.iter().enumerate() {
-                dst.bytes[k][r] = b.values.map(|v| v as u8 ^ 128);
-                dst.scales[k][r] = u16::from_le_bytes(b.scale);
+                let base = (k & !1) * (ROWS + 1);
+                lines[base + 2 + (k & 1) * ROWS + r] = b.values.map(|v| v as u8 ^ 128);
+                lines[base + (k & 1)][2 * r..2 * r + 2].copy_from_slice(&b.scale);
             }
         }
     }
@@ -38,29 +40,38 @@ pub(in crate::q8) fn project_batch<const C: usize, const B: usize>(
     for p in panels {
         unsafe {
             let mut sums = [[_mm512_setzero_ps(); 8]; C];
-            for k in 0..B {
-                let factors = _mm512_cvtph_ps(_mm256_load_si256(p.scales[k].as_ptr().cast()));
-                let inputs = x.map(|col| {
-                    let b = &col[k];
-                    let v = _mm256_loadu_si256(b.values.as_ptr().cast());
-                    (
-                        _mm512_broadcast_i64x4(v),
-                        _mm512_broadcast_i64x4(b.bias(v)),
-                        _mm512_mul_ps(_mm512_set1_ps(b.factor()), factors),
-                    )
-                });
-                for i in 0..8 {
-                    let weights = _mm512_loadu_si512(p.bytes[k].as_ptr().add(2 * i).cast());
-                    let indices = _mm512_mask_set1_epi32(
-                        _mm512_set1_epi32(2 * i as i32),
-                        0xff00,
-                        2 * i as i32 + 1,
-                    );
-                    for c in 0..C {
-                        let (input, bias, scales) = inputs[c];
-                        let scale = _mm512_permutexvar_ps(indices, scales);
-                        let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, weights, input));
-                        sums[c][i] = _mm512_fmadd_ps(dot, scale, sums[c][i]);
+            for (pair, lines) in p
+                .lines
+                .as_flattened()
+                .chunks_exact(2 * (ROWS + 1))
+                .enumerate()
+            {
+                for j in 0..2 {
+                    let k = 2 * pair + j;
+                    let factors = _mm512_cvtph_ps(_mm256_load_si256(lines[j].as_ptr().cast()));
+                    let inputs = x.map(|col| {
+                        let b = &col[k];
+                        let v = _mm256_loadu_si256(b.values.as_ptr().cast());
+                        (
+                            _mm512_broadcast_i64x4(v),
+                            _mm512_broadcast_i64x4(b.bias(v)),
+                            _mm512_mul_ps(_mm512_set1_ps(b.factor()), factors),
+                        )
+                    });
+                    for i in 0..8 {
+                        let weights =
+                            _mm512_loadu_si512(lines.as_ptr().add(2 + j * ROWS + 2 * i).cast());
+                        let indices = _mm512_mask_set1_epi32(
+                            _mm512_set1_epi32(2 * i as i32),
+                            0xff00,
+                            2 * i as i32 + 1,
+                        );
+                        for c in 0..C {
+                            let (input, bias, scales) = inputs[c];
+                            let scale = _mm512_permutexvar_ps(indices, scales);
+                            let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, weights, input));
+                            sums[c][i] = _mm512_fmadd_ps(dot, scale, sums[c][i]);
+                        }
                     }
                 }
             }
@@ -100,8 +111,7 @@ fn profile_head16() {
     let x = core::array::from_fn(|i| block(i * 137));
     let mut panels = vec![
         Panel {
-            bytes: [[[0; 32]; ROWS]; K],
-            scales: [[0; ROWS]; K]
+            lines: [[[0; 32]; ROWS + 1]; K]
         };
         TOTAL / ROWS
     ];
