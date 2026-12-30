@@ -1074,3 +1074,73 @@ fn nano_group_replay() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires qrox launcher, patched server and build/nano-fixture.gguf"]
+fn nano_fields_checked_by_target() -> Result<()> {
+    let mut reference = Vec::new();
+    for enabled in [false, true] {
+        let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+        let mut cmd = Command::new(nano_launcher()?);
+        cmd.args(["build/nano-fixture.gguf", "--nano-server", "1"])
+            .env("QROX_LLAMA_SERVER", "build/qrox/bin/llama-server")
+            .env("QROX_PORT", port.to_string())
+            .env("QROX_THREADS", "2")
+            .env("QROX_NANO_MMAP", "1")
+            .env("QROX_NANO_COPY", "31")
+            .env("QROX_NANO_CONSENSUS", "sequence")
+            .env("QROX_NANO_FIELDS", if enabled { "1" } else { "0" })
+            .env_remove("QROX_NANO_MTP")
+            .stdout(Stdio::null());
+        let mut server = Server(cmd.spawn()?);
+        server.ready(port, Instant::now())?;
+        // Force compact punctuation on the synthetic fixture. The second
+        // proposal conflicts with the grammar and must be rejected.
+        let answer = r#"{"city":"Kyoto","country":"Japan"}"#;
+        let ids = post_json(
+            port,
+            "tokenize",
+            json!({"content":answer,"add_special":false}),
+        )?;
+        let bias = ids["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| json!([id, 100.0]))
+            .collect::<Vec<_>>();
+        for (i, prompt) in [
+            "City: Kyoto. Country: Japan.",
+            "City: Tokyo. Country: Japan.",
+            "City: Kyoto. City: Tokyo. Country: Japan.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = post_json(
+                port,
+                "completion",
+                json!({
+                    "prompt":prompt,"temperature":0,"cache_prompt":false,"return_tokens":true,
+                    "n_predict":32,"logit_bias":bias,"json_schema":{"type":"object",
+                        "properties":{"city":{"type":"string","enum":["Kyoto"]},"country":{"type":"string","enum":["Japan"]}},
+                        "required":["city","country"],"additionalProperties":false}
+                }),
+            )?;
+            let t = &r["timings"];
+            let drafts = t["draft_n"].as_u64().unwrap_or(0);
+            let accepted = t["draft_n_accepted"].as_u64().unwrap_or(0);
+            assert_eq!(r["content"], answer);
+            if enabled {
+                assert_eq!(r["tokens"], reference[i]);
+                match i {
+                    0 => assert!(drafts > 0 && drafts == accepted),
+                    1 => assert!(drafts > accepted),
+                    _ => assert_eq!(drafts, 0),
+                }
+            } else {
+                reference.push(r["tokens"].clone());
+            }
+        }
+    }
+    Ok(())
+}

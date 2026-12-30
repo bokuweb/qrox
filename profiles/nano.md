@@ -3476,3 +3476,49 @@ EPYC 9V74 の過去の合成計測 10 件では、同じ重みを繰り返し読
 では入力幅 3072 で 80.7 → 86.4 ns/行、768 で 20.7 → 22.9 ns/行に悪化。
 204 MiB の出力重みを走査する場合も 188.1 → 186.2 ns/行と差が小さく、
 この変更は採用しなかった。
+
+### ラベル付き入力からの JSON 抽出をまとめて検証
+
+`QROX_NANO_COPY=31 QROX_NANO_CONSENSUS=sequence QROX_NANO_FIELDS=1`
+で有効。既定では無効。CPU サーバーの `/completion` に直接渡す
+`json_schema` 用で、grammar へ変換済みのリクエストは対象外。
+追加プロパティ禁止、必須文字列 2〜32 件の単純なオブジェクトで使う。
+入力内の各ラベルと値の位置を Rust が探す。英字の大小を区別せず、
+半角・全角のコロンに対応。改行、句点、セミコロンなどで値を区切る。
+重複や欠落があれば専用候補を作らない。入力は最大 16384 トークンかつ
+65536 バイト、キーは 96 バイト、値は 256 バイトまで。
+
+サーバーで必須キー順に JSON エスケープし、空白なしの候補を作る。
+明示した qrox_candidates を優先。先頭から一致する間だけ候補を出し、
+各位置でターゲットの文法制約とサンプリングを通す。出力書式が違う場合や
+正規化・判断を伴う場合は外れやすく、再計算で遅くなる可能性がある。
+
+Apple Silicon 32 GiB、Nano 95B MXFP4 実モデル、4 CPU スレッド、1 枠。
+mmap、no-repack、no-warmup、キャッシュなし。表の順に各 1 回実行。
+qrox は QROX_NANO_STEPS=1。入力は以下の合成文（末尾改行なし）。
+
+```text
+Return JSON only. City: Kyoto. Country: Japan. Currency: yen. Language: Japanese. JSON:
+```
+
+/tokenize で add_special=true。23 ID を /completion に渡し temperature=0、
+n_predict=48、ignore_eos=false。必須文字列 city, country, currency, language
+をこの順で定義し additionalProperties=false。全経路で EOS 込み 19 ID が一致し
+4 項目とも正解。起動時間を除くサーバーの timings で比較した。
+
+| 経路 | 入力秒 | 生成秒 | 生成 tok/s | 合計秒 |
+| --- | ---: | ---: | ---: | ---: |
+| qrox 5c7c5cf sequence | 116.87 | 154.68 | 0.116 | 271.55 |
+| qrox sequence + fields | 76.07 | 30.19 | 0.596 | 106.27 |
+| llama.cpp | 62.23 | 109.59 | 0.164 | 171.82 |
+
+先頭トークン以降、従来版の 18 回の逐次 decode が 18 位置の 1 回に減った。
+候補作成 1.63 ms、採用 17/17。標準比で生成 3.63 倍、入力込み 1.62 倍。
+モデルが RAM に収まらず、入力時間だけでも最大 1.88 倍の差がある。
+最初の 2 試行は読み込み中に別のコンパイルも走った。速度比は単発の観測で、
+AMD、並列処理、長文、自由生成には外挿できない。
+
+合成モデルでの回帰確認は
+`cargo test --example nano_probe nano_fields_checked_by_target -- --ignored`。
+候補一致時 9/9、enum と矛盾する場合 2/9、重複ラベルは候補なし。
+3 ケースとも機能オフと全出力 ID が一致した。

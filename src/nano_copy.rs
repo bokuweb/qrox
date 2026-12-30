@@ -1,5 +1,6 @@
 //! Draft only from the current slot's already observed tokens.
 pub mod cost;
+mod fields;
 mod tool;
 const MAX_MATCH: usize = 32;
 
