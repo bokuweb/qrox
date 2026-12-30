@@ -50,4 +50,5 @@ jobs:
             exit 0
           fi
           export RUSTFLAGS="-C target-cpu=native"
+          cargo test --locked --release --lib shared_jobs_match_separate_columns_across_panels
           cargo test --locked --release --lib mxfp4::raw4::profile_queue -- --exact --ignored --nocapture
