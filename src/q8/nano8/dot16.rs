@@ -215,3 +215,94 @@ fn matches_integer_reference_with_tails() {
         }
     }
 }
+
+#[test]
+#[ignore = "single-column VNNI dependency chain experiment"]
+fn profile_chains() {
+    extern crate std;
+    use std::{hint::black_box, time::Instant, vec, vec::Vec};
+    #[inline(never)]
+    unsafe fn split<const N: usize>(w: &[Tile], x: &[DotInput], y: &mut [f32]) {
+        for (panel, out) in w.chunks_exact(x.len()).zip(y.chunks_exact_mut(16)) {
+            if N == 1 {
+                tile::<1, DotInput>(
+                    panel.as_ptr(),
+                    x.as_ptr(),
+                    core::ptr::null(),
+                    out.as_mut_ptr(),
+                    16,
+                    x.len(),
+                );
+                continue;
+            }
+            let mut sum = _mm512_setzero_ps();
+            for (t, b) in panel.iter().zip(x) {
+                let mut dot = [_mm512_setzero_si512(); N];
+                dot[0] = _mm512_set1_epi32(b.bias);
+                for g in 0..8 {
+                    let v = _mm512_loadu_si512(t.quants[g].as_ptr().cast());
+                    let q = b.words().add(g).read_unaligned();
+                    dot[g % N] = _mm512_dpbusd_epi32(dot[g % N], v, _mm512_set1_epi32(q));
+                }
+                if N == 4 {
+                    dot[0] = _mm512_add_epi32(dot[0], dot[2]);
+                    dot[1] = _mm512_add_epi32(dot[1], dot[3]);
+                }
+                let d = _mm512_mul_ps(
+                    _mm512_cvtph_ps(_mm256_load_si256(t.scales.as_ptr().cast())),
+                    _mm512_set1_ps(b.scale),
+                );
+                sum = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(_mm512_add_epi32(dot[0], dot[1])), sum);
+            }
+            _mm512_storeu_ps(out.as_mut_ptr(), sum);
+        }
+    }
+    for (rows, k) in [(96, 96), (288, 96), (96, 384), (8192, 96), (8192, 128)] {
+        let w: Vec<_> = (0..rows / 16 * k)
+            .map(|i| Tile {
+                quants: core::array::from_fn(|g| {
+                    core::array::from_fn(|j| (i * 37 + j * 71 + g * 23) as u8)
+                }),
+                scales: core::array::from_fn(|j| (0x2400 + (i + j) % 1024) as u16),
+            })
+            .collect();
+        let x: Vec<_> = (0..k)
+            .map(|i| {
+                let values = core::array::from_fn(|j| (i * 41 + j * 67) as i8);
+                DotInput {
+                    values,
+                    scale: 0.005 + i as f32 * 0.00001,
+                    bias: -128 * values.iter().map(|&v| v as i32).sum::<i32>(),
+                }
+            })
+            .collect();
+        let mut base = vec![0.; rows];
+        let mut out = vec![0.; rows];
+        unsafe { split::<1>(&w, &x, &mut base) };
+        let repeat = (32768 / (rows / 16 * k)).max(1);
+        let mut samples = [[0u128; 21]; 3];
+        for round in 0..24 {
+            for j in 0..3 {
+                let m = (j + round) % 3;
+                let f = [split::<1>, split::<2>, split::<4>][m];
+                let start = Instant::now();
+                for _ in 0..repeat {
+                    unsafe { f(&w, &x, black_box(&mut out)) };
+                }
+                let ns = start.elapsed().as_nanos();
+                if round >= 3 {
+                    samples[m][round - 3] = ns / repeat as u128;
+                }
+                assert!(base
+                    .iter()
+                    .zip(&out)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+        let times = samples.map(|mut t| {
+            t.sort_unstable();
+            t[10]
+        });
+        std::println!("chains rows={rows} blocks={k} ns={times:?}");
+    }
+}
