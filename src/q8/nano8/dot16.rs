@@ -92,7 +92,12 @@ pub(in crate::q8) unsafe fn project(
             };
         }
         run!(8);
+        // A partially occupied batch still reads each weight only once.
+        run!(7);
+        run!(6);
+        run!(5);
         run!(4);
+        run!(3);
         run!(2);
         run!(1);
     }
@@ -127,34 +132,40 @@ fn matches_integer_reference_with_tails() {
         unsafe {
             assert!(qrox_dot16_pack(w.as_ptr(), packed, ROWS, k));
             qrox_dot16_bias(x.as_ptr(), bias.as_mut_ptr(), x.len());
-            assert!(qrox_dot16(
-                packed,
-                x.as_ptr(),
-                bias.as_ptr(),
-                y.as_mut_ptr(),
-                ROWS,
-                STRIDE,
-                k,
-                COLS
-            ));
         }
-        for c in 0..COLS {
-            for r in 0..ROWS {
-                let mut acc = 0f32;
-                for i in 0..k {
-                    let a = &w[r * k + i];
-                    let b = &x[c * k + i];
-                    let dot: i32 = a
-                        .values
-                        .iter()
-                        .zip(b.values)
-                        .map(|(&u, v)| u as i32 * v as i32)
-                        .sum();
-                    acc = (dot as f32).mul_add(a.factor() * b.factor(), acc);
-                }
-                assert_eq!(y[c * STRIDE + r].to_bits(), acc.to_bits());
+        for cols in 8..=COLS {
+            y.fill(-1.);
+            unsafe {
+                assert!(qrox_dot16(
+                    packed,
+                    x.as_ptr(),
+                    bias.as_ptr(),
+                    y.as_mut_ptr(),
+                    ROWS,
+                    STRIDE,
+                    k,
+                    cols
+                ));
             }
-            assert_eq!(&y[c * STRIDE + ROWS..(c + 1) * STRIDE], &[-1.; 3]);
+            assert!(y[cols * STRIDE..].iter().all(|&v| v == -1.));
+            for c in 0..cols {
+                for r in 0..ROWS {
+                    let mut acc = 0f32;
+                    for i in 0..k {
+                        let a = &w[r * k + i];
+                        let b = &x[c * k + i];
+                        let dot: i32 = a
+                            .values
+                            .iter()
+                            .zip(b.values)
+                            .map(|(&u, v)| u as i32 * v as i32)
+                            .sum();
+                        acc = (dot as f32).mul_add(a.factor() * b.factor(), acc);
+                    }
+                    assert_eq!(y[c * STRIDE + r].to_bits(), acc.to_bits());
+                }
+                assert_eq!(&y[c * STRIDE + ROWS..(c + 1) * STRIDE], &[-1.; 3]);
+            }
         }
     }
 }
