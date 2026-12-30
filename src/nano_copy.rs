@@ -1667,3 +1667,52 @@ fn recurrent_rows_preserve_all_real_positions() {
         );
     }
 }
+
+/// Sort independent GDP slots by descending update count. Each nibble
+/// maps a queue slot to its original sequence, preserving all tensor offsets.
+/// # Safety
+/// For 2..=8 slots, both arrays contain count readable i32 values.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_nano_gdp_order(
+    lengths: *const i32,
+    pending: *const i32,
+    count: usize,
+) -> u32 {
+    if !(2..=8).contains(&count) {
+        return 0;
+    }
+    let mut work = [0i64; 8];
+    let mut order = 0u32;
+    for i in 0..count {
+        let n = *lengths.add(i);
+        if n <= 0 {
+            return 0;
+        }
+        let cost = i64::from(n) + i64::from(*pending.add(i));
+        let mut j = i;
+        while j > 0 && work[j - 1] < cost {
+            work[j] = work[j - 1];
+            j -= 1;
+        }
+        work[j] = cost;
+        let mask = (1u32 << (4 * j)) - 1;
+        order = (order & mask) | ((i as u32) << (4 * j)) | ((order & !mask) << 4);
+    }
+    order
+}
+
+#[test]
+fn gdp_queue_counts_pending_and_preserves_slot_identity() {
+    let pending = [0, 6, 0, 0, 3, 0, 0, 0];
+    for bits in 0..256 {
+        let lengths: [i32; 8] = core::array::from_fn(|i| if bits & (1 << i) == 0 { 3 } else { 9 });
+        for count in 2..=8 {
+            let order = unsafe { qrox_nano_gdp_order(lengths.as_ptr(), pending.as_ptr(), count) };
+            let mut expected = [0, 1, 2, 3, 4, 5, 6, 7];
+            expected[..count].sort_unstable_by_key(|&i| (-(lengths[i] + pending[i]), i));
+            for (j, &i) in expected[..count].iter().enumerate() {
+                assert_eq!((order >> (4 * j)) & 15, i as u32);
+            }
+        }
+    }
+}
