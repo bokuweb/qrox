@@ -113,7 +113,11 @@ pub(super) fn run(
     let head16 = parallel || flag("QROX_PROBE_HEAD16")?;
     let return16 = parallel || flag("QROX_PROBE_RETURN16")?;
     let body16 = parallel || flag("QROX_PROBE_BODY16")?;
-    let lanes16 = parallel || flag("QROX_PROBE_LANES16")?;
+    let dot16 = flag("QROX_PROBE_DOT16")?;
+    if dot16 && (fixture || !parallel || flag("QROX_PROBE_LANES16")?) {
+        return Err("DOT16 requires a real parallel probe without explicit LANES16".into());
+    }
+    let lanes16 = !dot16 && (parallel || flag("QROX_PROBE_LANES16")?);
     if lanes16 && !(head16 || body16 || return16) {
         return Err("LANES16 requires HEAD16, BODY16 or RETURN16".into());
     }
@@ -191,7 +195,12 @@ pub(super) fn run(
         cmd.env_remove("QROX_NANO_HEAD16")
             .env_remove("QROX_NANO_BODY16")
             .env_remove("QROX_NANO_RETURN16")
-            .env_remove("QROX_NANO_LANES16");
+            .env_remove("QROX_NANO_LANES16")
+            .env_remove("QROX_NANO_DOT16");
+        let check_dot = dot16 && variant == "qrox";
+        if check_dot {
+            cmd.env("QROX_NANO_DOT16", "1");
+        }
         let check_lanes = lanes16 && variant == "qrox";
         if check_lanes {
             cmd.env("QROX_NANO_LANES16", "1");
@@ -253,11 +262,12 @@ pub(super) fn run(
         let markers = server.0.stderr.take().map(|stderr| {
             std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
-                let mut active = [false; 8];
+                let mut active = [false; 9];
                 for line in BufReader::new(stderr).split(b'\n') {
                     let line = line?;
                     let line = String::from_utf8_lossy(&line);
                     eprintln!("{line}");
+                    active[8] |= line.contains("Rust Nano dot16 active");
                     active[7] |= line.contains("Rust Nano lanes16 active");
                     active[6] |= line.contains("Rust Nano return16 active");
                     active[5] |= line.contains("Rust Nano body16 active");
@@ -285,12 +295,15 @@ pub(super) fn run(
         );
         let usage = server.finish()?;
         if let Some(reader) = markers {
-            let [ranges, single, multi, adaptive, head_active, body_active, return_active, lanes_active] =
+            let [ranges, single, multi, adaptive, head_active, body_active, return_active, lanes_active, dot_active] =
                 reader.join().map_err(|_| "kernel log reader failed")??;
             println!(
                 "{}",
-                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active,"body16":body_active,"return16":return_active,"lanes16":lanes_active})
+                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active,"body16":body_active,"return16":return_active,"lanes16":lanes_active,"dot16":dot_active})
             );
+            if check_dot != dot_active {
+                return Err("unexpected Nano dot16 compute marker state".into());
+            }
             if check_lanes != lanes_active {
                 return Err("unexpected Nano lanes16 compute marker state".into());
             }

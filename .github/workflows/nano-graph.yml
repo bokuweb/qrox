@@ -45,5 +45,7 @@ jobs:
           fi
           JOBS=4 bash build.sh --nano-graph
           if [[ "${{ inputs.dot16 }}" == "true" ]]; then
-            QROX_NANO_DOT16=1 build/nano-graph 4
+            set -o pipefail
+            QROX_NANO_DOT16=1 build/nano-graph 4 2>&1 | tee build/dot16.log
+            grep -q "Rust Nano dot16 active" build/dot16.log
           fi
