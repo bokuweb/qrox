@@ -67,6 +67,13 @@ fn main() {
         println!("skip: MXFP4 PACK16 requires AVX-512 VBMI and VNNI");
         return;
     }
+    if std::env::var_os("QROX_EXPERT_REPACK").is_some() {
+        assert!(!pack && std::env::var_os("QROX_EXPERT_ONLY").is_some());
+        // Allow ggml's own MXFP4 repack traits, which the Nano Q8 overrides suppress.
+        for key in ["QROX_NANO_HEAD16", "QROX_NANO_BODY16", "QROX_NANO_RETURN16"] {
+            std::env::remove_var(key);
+        }
+    }
     let large = std::env::var("QROX_GRAPH_TAILS").as_deref() == Ok("large");
     let expert = unsafe {
         ggml_cpu_init();
@@ -436,6 +443,10 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
     let jobs = std::env::var_os("QROX_EXPERT_JOBS").is_some();
     let ranges = std::env::var_os("QROX_EXPERT_QUANT").is_some();
     let control = ranges && std::env::var("QROX_EXPERT_QUANT").as_deref() == Ok("control");
+    let repack = std::env::var_os("QROX_EXPERT_REPACK").is_some();
+    if repack {
+        assert!(!jobs && !ranges && !pack);
+    }
     if ranges {
         assert!(!jobs && !pack && std::env::var_os("QROX_EXPERT_ONLY").is_some());
     }
@@ -456,7 +467,7 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                 *v = (i * 37 + j * 59 + i * j) as u8;
             }
         }
-        let packed = if pack {
+        let packed = if pack || repack {
             let meta = ggml_init(Init {
                 size: 1 << 20,
                 buffer: std::ptr::null_mut(),
@@ -516,16 +527,20 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                 ggml_build_forward_expand(graph, dst);
                 (graph, ggml_get_data(dst).cast::<f32>())
             });
-            let modes = if pack || jobs || ranges { 4 } else { 3 };
+            let modes = if packed.is_some() || jobs || ranges {
+                4
+            } else {
+                3
+            };
             let mut baseline = Vec::new();
             let mut times = [[0.; 20]; 4];
             let mut reference = Vec::new();
             let mut diff = 0f32;
-            let samples = if ranges { 20 } else { 9 };
+            let samples = if ranges || repack { 20 } else { 9 };
             for r in 0..samples + 3 {
                 // After warmup, alternate the two queue modes without
                 // interleaving the slower stock and unqueued paths.
-                let paired = ranges && r >= 3;
+                let paired = (ranges || repack) && r >= 3;
                 for j in 0..if paired { 2 } else { modes } {
                     let mode = if paired {
                         2 + (r + j) % 2
@@ -586,6 +601,10 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                 t[..samples].sort_unstable_by(f64::total_cmp);
                 (t[(samples - 1) / 2] + t[samples / 2]) * 0.5
             });
+            if repack {
+                println!("repack_compare k={k} cols={cols} mixed={mixed} shared={shared} queue_ms={queue:.4} repack_ms={panel:.4} gain={:.3} abs={diff:.6}",panel/queue);
+                continue;
+            }
             if ranges {
                 let label = if control {
                     "quant_control"

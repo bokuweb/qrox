@@ -89,6 +89,13 @@ jobs:
             JOBS=4 bash build.sh --nano-graph
             build/nano-graph 4
             unset QROX_EXPERT_JOBS
+            set -o pipefail
+            for trial in 1 2 3; do
+              QROX_EXPERT_REPACK=1 build/nano-graph 4 2>&1 | tee build/repack.log
+              grep -q 'with mxfp4_8x8' build/repack.log
+              grep -q 'Rust MXFP4 expert tiles active' build/repack.log
+              test "$(grep -c '^repack_compare ' build/repack.log)" -eq 14
+            done
             QROX_EXPERT_QUANT=control build/nano-graph 4
             export QROX_EXPERT_QUANT=1
             set -o pipefail
