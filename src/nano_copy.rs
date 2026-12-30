@@ -29,6 +29,75 @@ fn occurrences(h: &[i32], token: i32) -> impl Iterator<Item = usize> + '_ {
         })
 }
 
+/// Resume a literal draft only at a unique eight-token anchor. Count matches
+/// at the very end too: they make an earlier continuation ambiguous.
+pub fn candidate_resume(hint: &[i32], generated: &[i32], last: i32) -> usize {
+    const PREV: usize = 7;
+    if hint.len() <= PREV + 1
+        || hint.len() > 16384
+        || generated.len() < PREV
+        || generated.len() > 16384
+        || last < 0
+    {
+        return hint.len();
+    }
+    let suffix = &generated[generated.len() - PREV..];
+    let mut found = None;
+    for end in occurrences(hint, last) {
+        if end < PREV {
+            break;
+        }
+        if hint.get(end - PREV..end) == Some(suffix) {
+            if found.is_some() {
+                return hint.len();
+            }
+            found = Some(end + 1);
+        }
+    }
+    found.unwrap_or(hint.len())
+}
+
+/// # Safety
+/// Both pointers refer to readable token arrays of the stated lengths.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_candidate_resume(
+    hint: *const i32,
+    n: usize,
+    generated: *const i32,
+    pos: usize,
+    last: i32,
+) -> usize {
+    if hint.is_null() || generated.is_null() || n > 16384 || pos > 16384 {
+        return n;
+    }
+    unsafe {
+        candidate_resume(
+            core::slice::from_raw_parts(hint, n),
+            core::slice::from_raw_parts(generated, pos),
+            last,
+        )
+    }
+}
+
+#[test]
+fn candidate_resume_requires_one_complete_anchor() {
+    let hint = [50, 51, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    for prefix in [0, 1, 2, 5] {
+        let mut generated = [99; 12];
+        generated[prefix..prefix + 7].copy_from_slice(&hint[2..9]);
+        assert_eq!(candidate_resume(&hint, &generated[..prefix + 7], 8), 10);
+        assert_eq!(
+            candidate_resume(&hint, &generated[..prefix + 7], 9),
+            hint.len()
+        );
+    }
+    assert_eq!(candidate_resume(&hint, &hint[3..9], 8), hint.len());
+    let repeated = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8];
+    assert_eq!(candidate_resume(&repeated, &hint[2..9], 8), repeated.len());
+    assert_eq!(candidate_resume(&[3; 64], &[3; 7], 3), 64);
+    assert_eq!(candidate_resume(&[3; 16385], &[3; 7], 3), 16385);
+}
+
 /// Return the index following the longest prior suffix match, or history.len().
 /// On ties prefer the most recent continuation. The newest sampled token is
 /// not yet in history. Never propose a continuation from outside history.

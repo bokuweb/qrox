@@ -2825,6 +2825,8 @@ python3 workload.py "$model" build/key-source.json --hint-schema ledger-hint.jso
 対象行だけで回答できる場合は `--key-lookup` を加え、出力先を変えて別に測る。
 直接サーバーを使う場合は `--spec-type ngram-simple --spec-ngram-simple-size-m 48` で起動し、`/completion` の `qrox_candidates` にプロンプトと同じ順序で候補文字列の配列を渡す。単一入力でも長さ 1 の配列を使う。候補は特殊トークンを解釈せずにトークン化する。
 
+`QROX_CANDIDATE_RESUME=1` で、候補と出力が途中でずれた後も、生成済み末尾 8 トークンが候補内で一意に一致すれば、その直後から再提案する。先頭一致時は従来通り。再検索は候補と直前までの履歴がそれぞれ 16,384 トークン以内の場合に限る。内部の穴あきプランは従来の経路を使う。既定は無効。
+
 [M1 Pro の測定記録](profiles/m1-qwen4/ledger-hint.jsonl)。実モデル UD-Q4_K_M、合成台帳 6 件、CPU 6 スレッド、各条件 1 回。全文は hint48 → qrox の順で実行し、ビルドと重なった予備測定は除いた。対象行のみは qrox → hint48 の順。入力と生成はサーバーが報告した各段階の最長時間。リクエスト全体の時間には候補作成と検索を含め、起動を含めない。
 
 | 入力 | モード | 入力秒 | 生成秒 | 完了秒 | 採用 / 提案 | 抽出 |

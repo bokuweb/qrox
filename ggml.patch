@@ -186,7 +186,7 @@ index 97608ef..d31ef9f 100644
  llama_tokens common_ngram_simple_draft(
          const common_ngram_simple_config & config,
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11..3d5d670 100644
+index c91ab11..33b810c 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -2028,6 +2028,74 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -494,7 +494,7 @@ index c91ab11..3d5d670 100644
          const int32_t n_rows = verify_h_rows[seq_id];
          if (n_rows <= 0) {
              return;
-@@ -2520,12 +2707,57 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2520,12 +2707,58 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      }
  };
  
@@ -507,6 +507,7 @@ index c91ab11..3d5d670 100644
 +extern "C" size_t qrox_nano_gain_depth(const size_t *, size_t);
 +extern "C" size_t qrox_nano_group_depth(const size_t *, size_t);
 +extern "C" size_t qrox_nano_tool_depth(llama_token, const llama_token *, size_t, size_t, size_t);
++extern "C" size_t qrox_candidate_resume(const llama_token *, size_t, const llama_token *, size_t, llama_token);
 +extern "C" size_t qrox_nano_fields_continue(const llama_token *, size_t, const llama_token *, size_t, llama_token, llama_token *, size_t);
 +extern "C" size_t qrox_nano_sequence_for_slots(const llama_token *, size_t, llama_token, llama_token *, size_t, size_t, const llama_token *, bool);
 +extern "C" size_t qrox_nano_hybrid(const llama_token *, size_t, llama_token, llama_token *, size_t, size_t);
@@ -552,7 +553,7 @@ index c91ab11..3d5d670 100644
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2534,13 +2766,51 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2534,13 +2767,51 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          , params(params.ngram_simple)
          , config(config)
      {
@@ -606,12 +607,12 @@ index c91ab11..3d5d670 100644
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +2827,112 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +2828,119 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  
 -            *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
-+            // Only continue an exact prefix. The target still samples every position.
++            // By default only continue an exact prefix. The target still samples every position.
 +            if (dp.qrox_candidate && !dp.qrox_candidate->empty()) {
 +                const auto & hint = *dp.qrox_candidate;
 +                dp.result->clear();
@@ -627,6 +628,13 @@ index c91ab11..3d5d670 100644
 +                    std::equal(dp.prompt->begin() + dp.qrox_input_size, dp.prompt->end(), hint.begin())) {
 +                    const size_t end = std::min(hint.size(), pos + 1 + config.size_mgram);
 +                    dp.result->assign(hint.begin() + pos + 1, hint.begin() + end);
++                } else if (const char * resume = std::getenv("QROX_CANDIDATE_RESUME"); resume && !strcmp(resume, "1") && pos >= 7) {
++                    const size_t start = qrox_candidate_resume(hint.data(), hint.size(),
++                                dp.prompt->data() + dp.qrox_input_size, pos, dp.id_last);
++                    if (start < hint.size()) {
++                        const size_t end = std::min(hint.size(), start + config.size_mgram);
++                        dp.result->assign(hint.begin() + start, hint.begin() + end);
++                    }
 +                }
 +                continue;
 +            }
@@ -722,7 +730,7 @@ index c91ab11..3d5d670 100644
      }
  };
  
-@@ -2943,6 +3313,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
+@@ -2943,6 +3321,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
      }
  };
  
