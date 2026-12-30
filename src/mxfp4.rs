@@ -1,5 +1,14 @@
 //! Direct GGUF MXFP4 x Q8_0. Low nibbles precede high nibbles.
 mod packed;
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512bw",
+    target_feature = "avx512vl",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vbmi"
+))]
+mod raw4;
 mod route;
 use crate::q8::{half, Activation, Block};
 pub use packed::qrox_nano_pack;
@@ -316,6 +325,17 @@ impl Pending4 {
 ))]
 #[inline(always)]
 fn four<const K: usize, const MODE: u8>(tile: &[u8], x: &[Block], scales: &[f32; K]) -> [f32; 4] {
+    #[cfg(all(
+        test,
+        target_arch = "x86_64",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vbmi"
+    ))]
+    if MODE == 3 {
+        return raw4::project(tile, x, scales);
+    }
     let mut sums = [0f32; 4];
     let mut pending = Pending4::default();
     for (k, a) in x.iter().take(K).enumerate() {
@@ -974,15 +994,16 @@ fn profile_experts() {
                 old / new
             );
         }
-        let mut outputs = core::array::from_fn::<_, 4, _>(|_| vec![f32::NAN; n]);
-        let mut times = core::array::from_fn::<_, 4, _>(|_| Vec::new());
-        for r in 0..24 {
-            for i in [r % 4, (r + 1) % 4, (r + 2) % 4, (r + 3) % 4] {
+        let mut outputs = core::array::from_fn::<_, 5, _>(|_| vec![f32::NAN; n]);
+        let mut times = core::array::from_fn::<_, 5, _>(|_| Vec::new());
+        for r in 0..25 {
+            for i in (0..5).map(|j| (r + j) % 5) {
                 let start = Instant::now();
                 match i {
                     0 => run::<K, 0>(&w, &x, &mut outputs[i]),
                     1 => run::<K, 1>(&w, &x, &mut outputs[i]),
                     2 => run::<K, 2>(&w, &x, &mut outputs[i]),
+                    4 => run::<K, 3>(&w, &x, &mut outputs[i]),
                     _ => {
                         // Same ABI as the CPU repack backend, 32 workers
                         // sharing rows (round worker boundaries to 16).
@@ -1004,7 +1025,7 @@ fn profile_experts() {
                     }
                 }
                 black_box(&outputs[i]);
-                if r >= 4 {
+                if r >= 5 {
                     times[i].push(start.elapsed().as_nanos());
                 }
             }
@@ -1018,13 +1039,17 @@ fn profile_experts() {
             .iter()
             .zip(&outputs[3])
             .all(|(a, b)| a.to_bits() == b.to_bits()));
-        let [old, bias, quad, packed] = times.map(|mut t| {
+        assert!(outputs[0]
+            .iter()
+            .zip(&outputs[4])
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        let [old, bias, quad, packed, raw4] = times.map(|mut t| {
             t.sort_unstable();
             (t[9] + t[10]) as f64 / (2 * n) as f64
         });
         println!(
-            "MXFP4 K={K} experts={experts} ns/row old={old:.1} bias={bias:.1} quad={quad:.1} packed={packed:.1} pack_ms={pack_ms:.2} speedup_vs_bias={:.3}",
-            bias / packed
+            "MXFP4 K={K} experts={experts} ns/row old={old:.1} bias={bias:.1} quad={quad:.1} packed={packed:.1} pack_ms={pack_ms:.2} speedup_vs_bias={:.3} raw4={raw4:.1} raw_speedup={:.3}",
+            bias / packed, bias / raw4
         );
     }
     for experts in [1, 32] {

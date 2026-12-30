@@ -1,0 +1,120 @@
+//! Four adjacent MXFP4 blocks from each of four original GGUF rows.
+use super::Block;
+use core::arch::x86_64::*;
+
+#[inline(always)]
+pub(super) fn project<const K: usize>(tile: &[u8], x: &[Block], scales: &[f32; K]) -> [f32; 4] {
+    assert!(K % 4 == 0 && x.len() == K && tile.len() == 4 * K * 17);
+    // SAFETY: each iteration reads 64+4 bytes of each 68-byte weight group
+    // and both 16-byte halves of four Q8 blocks. No padding is required.
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let bias = _mm512_set1_epi8(12);
+        let lut = _mm512_add_epi8(
+            bias,
+            _mm512_broadcast_i32x4(_mm_loadu_si128(super::LUT.as_ptr().cast())),
+        );
+        // Skip the four interleaved exponents in each row.
+        let idx: __m512i = core::mem::transmute(core::array::from_fn::<u8, 64, _>(|i| {
+            (i + 1 + i / 16) as u8
+        }));
+        // Each lane takes exponents from the same block in two rows.
+        let exp: __m512i = core::mem::transmute(core::array::from_fn::<u8, 64, _>(|i| {
+            ((i / 16) * 17 + 64 * (i % 2)) as u8
+        }));
+        let mut sum = _mm_setzero_ps();
+        for k in (0..K).step_by(4) {
+            let load = |off: usize| {
+                let part = |i: usize| {
+                    _mm_loadu_si128(x.get_unchecked(k + i).values.as_ptr().add(off).cast())
+                };
+                _mm512_inserti32x4::<3>(
+                    _mm512_inserti32x4::<2>(
+                        _mm512_inserti32x4::<1>(_mm512_castsi128_si512(part(0)), part(1)),
+                        part(2),
+                    ),
+                    part(3),
+                )
+            };
+            let lo = load(0);
+            let hi = load(16);
+            let corr = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, bias, lo), bias, hi);
+            let row = |r: usize| {
+                let p = tile.as_ptr().add((r * K + k) * 17);
+                let a = _mm512_loadu_si512(p.cast());
+                let b = _mm512_castsi128_si512(_mm_loadu_si32(p.add(64).cast()));
+                let q = _mm512_permutex2var_epi8(a, idx, b);
+                let l = _mm512_permutexvar_epi8(q, lut);
+                let h = _mm512_permutexvar_epi8(_mm512_srli_epi16::<4>(q), lut);
+                let dot = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, l, lo), h, hi);
+                (a, _mm512_sub_epi32(dot, corr))
+            };
+            let (a, u) = row(0);
+            let (b, v) = row(1);
+            let (c, w) = row(2);
+            let (d, z) = row(3);
+            // Each 128-bit lane now holds the four row totals for one block.
+            let pair =
+                |a, b| _mm512_add_epi32(_mm512_unpacklo_epi32(a, b), _mm512_unpackhi_epi32(a, b));
+            let p = pair(u, v);
+            let q = pair(w, z);
+            let dots = _mm512_add_epi32(_mm512_unpacklo_epi64(p, q), _mm512_unpackhi_epi64(p, q));
+            let ab = _mm512_permutex2var_epi8(a, exp, b);
+            let cd = _mm512_permutex2var_epi8(c, exp, d);
+            // Broadcast each lane's four bytes as separate i32 exponents.
+            let packed = _mm512_unpacklo_epi16(ab, cd);
+            let e = _mm512_and_si512(
+                _mm512_srlv_epi32(packed, _mm512_set4_epi32(24, 16, 8, 0)),
+                _mm512_set1_epi32(255),
+            );
+            let normal = _mm512_slli_epi32::<23>(_mm512_sub_epi32(e, _mm512_set1_epi32(1)));
+            let small = _mm512_slli_epi32::<21>(_mm512_add_epi32(e, _mm512_set1_epi32(1)));
+            let scale = _mm512_castsi512_ps(_mm512_max_epi32(normal, small));
+            let factors = _mm512_permutexvar_ps(
+                _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3),
+                _mm512_castps128_ps512(_mm_loadu_ps(scales.as_ptr().add(k))),
+            );
+            let terms = _mm512_mul_ps(_mm512_mul_ps(scale, factors), _mm512_cvtepi32_ps(dots));
+            sum = _mm_add_ps(sum, _mm512_castps512_ps128(terms));
+            sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<1>(terms));
+            sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<2>(terms));
+            sum = _mm_add_ps(sum, _mm512_extractf32x4_ps::<3>(terms));
+        }
+        core::mem::transmute(sum)
+    }
+}
+
+#[test]
+fn raw4_matches_scalar() {
+    extern crate std;
+    use std::vec;
+    fn check<const K: usize>() {
+        let x = core::array::from_fn::<_, K, _>(|k| Block {
+            scale: (0x0800u16 + (k * 113 % 2048) as u16).to_le_bytes(),
+            values: core::array::from_fn(|i| (i * 197 + k * 89) as i8),
+        });
+        let mut bytes = vec![0u8; 1 + 4 * K * 17];
+        let w = &mut bytes[1..];
+        for base in 0..256 {
+            for (j, block) in w.chunks_exact_mut(17).enumerate() {
+                block[0] = (base + j % K * 11 + j / K * 17) as u8;
+                for (i, b) in block[1..].iter_mut().enumerate() {
+                    *b = (base * 43 + j * 73 + i * 157 + j / K) as u8;
+                }
+            }
+            let mut y = [0.; 4];
+            super::tile::<K, 3>(w, &x, &mut y);
+            for (r, row) in w.chunks_exact(17 * K).enumerate() {
+                let expected = super::reference(row, &x);
+                assert!(expected.is_finite());
+                assert_eq!(
+                    y[r].to_bits(),
+                    expected.to_bits(),
+                    "K={K} base={base} row={r}"
+                );
+            }
+        }
+    }
+    check::<24>();
+    check::<128>();
+}
