@@ -77,12 +77,18 @@ jobs:
             export QROX_NANO_DOT16=1 QROX_NANO_DOT_READY=0
           fi
           if [[ "${{ inputs.input8 }}" == "true" ]]; then
-            export QROX_NANO_DOT16=1 QROX_NANO_DOT_READY=1
+            export QROX_NANO_DOT16=1 QROX_NANO_DOT_READY=1 QROX_NANO_INPUT8=0
           fi
           JOBS=4 bash build.sh --nano-graph
           if [[ "${{ inputs.input8 }}" == "true" ]]; then
             set -o pipefail
-            QROX_NANO_INPUT8=1 QROX_NANO_PANELS8=1 build/nano-graph 4 2>&1 | tee build/input8.log
+            if grep -q AuthenticAMD /proc/cpuinfo && grep -Eq '^cpu family[[:space:]]*: 26$' /proc/cpuinfo; then
+              unset QROX_NANO_INPUT8
+              echo "Testing AMD family 1Ah automatic input8 selection"
+            else
+              export QROX_NANO_INPUT8=1
+            fi
+            QROX_NANO_PANELS8=1 build/nano-graph 4 2>&1 | tee build/input8.log
             grep -q "Rust Nano dot16 input8 active" build/input8.log
             grep -q "Rust Nano dot16 panels8 active" build/input8.log
           elif [[ "${{ inputs.ready }}" == "true" ]]; then

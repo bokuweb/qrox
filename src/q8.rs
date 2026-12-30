@@ -1991,6 +1991,24 @@ pub extern "C" fn qrox_nano_q8_enabled() -> bool {
         ))
 }
 
+/// Prefer interleaving eight prepared DOT16 columns only on AMD family 1Ah.
+/// Other CPUs keep the original layout unless the caller explicitly opts in.
+#[no_mangle]
+pub extern "C" fn qrox_dot16_default_input8() -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    {
+        return nano8::cpu() == nano8::Cpu::Amd1a;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 /// Nano Q8 projections with variable input width. Use the fixed-width
 /// kernel where available and share each remaining weight row across columns.
 ///

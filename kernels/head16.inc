@@ -5,6 +5,7 @@ struct qrox_dot_input { int8_t values[32]; float scale; int32_t bias; };
 static_assert(sizeof(qrox_dot_input) == 40 && alignof(qrox_dot_input) == 4, "Rust DotInput ABI");
 extern "C" void qrox_dot16_prepare(const void *, qrox_dot_input *, size_t);
 extern "C" bool qrox_dot16_ready(const void *, const qrox_dot_input *, float *, size_t, size_t, size_t, size_t);
+extern "C" bool qrox_dot16_default_input8();
 extern "C" void qrox_dot16_prepare8(const void *, qrox_dot_input *, size_t);
 extern "C" bool qrox_dot16_panels8(const void *, const qrox_dot_input *, float *, size_t, size_t, size_t, size_t);
 extern "C" void qrox_dot16_bias(const void *, int32_t *, size_t);
@@ -59,7 +60,7 @@ class qrox_head16 final : public tensor_traits_base {
     }();
     const bool interleave = ready && [] {
         const char *v = std::getenv("QROX_NANO_INPUT8");
-        return v && !std::strcmp(v, "1");
+        return v ? !std::strcmp(v, "1") : qrox_dot16_default_input8();
     }();
     const bool wide = ready && [] {
         const char *v = std::getenv("QROX_NANO_PANELS8");
@@ -147,11 +148,12 @@ public:
                     static const int marker = fprintf(stderr, "qrox: Rust Nano dot16 prepared active\n");
                     (void) marker;
                     if (packed_input) {
-                        static const int marker8 = fprintf(stderr, "qrox: Rust Nano dot16 input8 active\n");
-                        (void) marker8;
                         if (panels) {
                             static const int marker_wide = fprintf(stderr, "qrox: Rust Nano dot16 panels8 active\n");
                             (void) marker_wide;
+                        } else {
+                            static const int marker8 = fprintf(stderr, "qrox: Rust Nano dot16 input8 active\n");
+                            (void) marker8;
                         }
                         GGML_ASSERT(qrox_dot16_panels8(panel, input, y, (last - first) * 16, rows, blocks, n));
                     } else GGML_ASSERT(qrox_dot16_ready(panel, input, y, (last - first) * 16, rows, blocks, n));
