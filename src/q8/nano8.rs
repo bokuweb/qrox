@@ -6,6 +6,10 @@ use core::arch::x86_64::*;
 // A four-worker projection streams hundreds of rows per worker. On EPYC,
 // a single sequential stream beat concurrent strided reads on these shapes.
 pub(super) fn stream(model: Cpu, blocks: usize, stride: usize, rows: usize) -> bool {
+    // With 32 workers only short inputs benefited in the streaming test.
+    if rows == 96 && stride == 3072 {
+        return model == Cpu::Amd1a && matches!(blocks, 24 | 48);
+    }
     if rows * 4 != stride || model == Cpu::Other {
         return false;
     }
@@ -23,8 +27,15 @@ pub(super) fn stream(model: Cpu, blocks: usize, stride: usize, rows: usize) -> b
 #[test]
 fn stream_matches_reference() {
     extern crate std;
-    for k in [24, 48, 96, 128, 384] {
-        let rows = if k == 96 { 192 } else { 768 };
+    for (k, rows, workers) in [
+        (24, 768, 4),
+        (48, 768, 4),
+        (96, 192, 4),
+        (128, 768, 4),
+        (384, 768, 4),
+        (24, 96, 32),
+        (48, 96, 32),
+    ] {
         let data: std::vec::Vec<_> = (0..(rows + 1) * k)
             .map(|i| Block {
                 scale: (0x2000u16 + (i % 4096) as u16).to_le_bytes(),
@@ -32,8 +43,8 @@ fn stream_matches_reference() {
             })
             .collect();
         let (x, w) = data.split_at(k);
-        let mut reference = std::vec![0.;rows];
-        let mut actual = std::vec![f32::NAN;rows+2];
+        let mut reference = std::vec![0.; rows];
+        let mut actual = std::vec![f32::NAN; rows + 2];
         assert!(matvec(w, x, &mut reference));
         unsafe {
             qrox_nano_wide(
@@ -42,7 +53,7 @@ fn stream_matches_reference() {
                 actual.as_mut_ptr().add(1),
                 rows,
                 1,
-                rows * 4,
+                rows * workers,
                 k,
             );
         }
@@ -64,7 +75,10 @@ fn stream_boundaries() {
         }
         for k in [24, 48, 128, 384] {
             assert_eq!(stream(model, k, 3072, 768), k != 384 || model == Cpu::Amd1a);
-            assert!(!stream(model, k, 3072, 96));
+            assert_eq!(
+                stream(model, k, 3072, 96),
+                model == Cpu::Amd1a && matches!(k, 24 | 48)
+            );
             assert!(!stream(model, k, 4096, 1024));
         }
     }
