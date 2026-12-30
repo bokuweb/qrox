@@ -337,6 +337,30 @@ fn matches_integer_reference_with_tails() {
     }
 }
 
+pub(in crate::q8) unsafe fn ready_output(
+    w: *const u8,
+    x: *const DotInput,
+    y: *mut f32,
+    rows: usize,
+    stride: usize,
+    blocks: usize,
+    cols: usize,
+) {
+    if cols == 1 && blocks == 96 && rows >= 1024 && crate::q8::qrox_dot16_default_input8() {
+        for p in 0..rows / 16 {
+            fused::<1>(
+                w.cast::<Tile>().add(p * blocks),
+                x,
+                y.add(p * 16),
+                stride,
+                blocks,
+            );
+        }
+    } else {
+        project(w, x, core::ptr::null(), y, rows, stride, blocks, cols);
+    }
+}
+
 // One weight stream for the last complete panel and its compact tail.
 // Registers 0..14 hold float sums, 16..30 hold exact integer dots.
 // Use memory broadcasts so even 15 columns fit without spilling.
@@ -353,7 +377,7 @@ unsafe fn fused<const C: usize>(
         assert!(core::mem::offset_of!(DotInput, scale) == 32);
         assert!(core::mem::offset_of!(DotInput, bias) == 36);
     };
-    debug_assert!(blocks > 0 && (9..=15).contains(&C));
+    debug_assert!(blocks > 0 && matches!(C, 1 | 8..=15));
     macro_rules! panel {
         ($(($s:literal,$d:literal,$base:literal)),+) => {
             core::arch::asm!(
@@ -370,11 +394,11 @@ unsafe fn fused<const C: usize>(
                     "\nvcvtdq2ps zmm",$d,",zmm",$d,
                     "\nvmulps zmm31,zmm15,dword ptr [",$base,"+32]{{1to16}}",
                     "\nvfmadd231ps zmm",$s,",zmm31,zmm",$d,"\n.endif"),)+
-                "add {w},544","add {x},320","add {tail},{inc}","dec {k}","jnz 2b",
+                "add {w},544","add {x},{step}","add {tail},{inc}","dec {k}","jnz 2b",
                 $(concat!(".if {cols} > ",$s,"\nvmovups zmmword ptr [{y}],zmm",$s,"\nadd {y},{stride}\n.endif"),)+
-                w=inout(reg) w=>_, x=inout(reg) x=>_, tail=inout(reg) x.add(8*blocks)=>_,
+                w=inout(reg) w=>_, x=inout(reg) x=>_, tail=inout(reg) x.add(C.min(8)*blocks)=>_,
                 y=inout(reg)y=>_, stride=in(reg)stride*4, k=inout(reg)blocks=>_,
-                inc=const (C-8)*40, cols=const C,
+                step=const (if C<8 {C} else {8})*40, inc=const C.saturating_sub(8)*40, cols=const C,
                 out("zmm0") _,out("zmm1") _,out("zmm2") _,out("zmm3") _,
                 out("zmm4") _,out("zmm5") _,out("zmm6") _,out("zmm7") _,
                 out("zmm8") _,out("zmm9") _,out("zmm10") _,out("zmm11") _,
@@ -414,7 +438,10 @@ pub(in crate::q8) unsafe fn interleaved(
     blocks: usize,
     cols: usize,
 ) {
-    if blocks == 96 && (9..=15).contains(&cols) && crate::q8::qrox_dot16_default_input8() {
+    if blocks == 96
+        && ((cols == 8 && rows >= 1024) || (9..=15).contains(&cols))
+        && crate::q8::qrox_dot16_default_input8()
+    {
         macro_rules! run {
             ($n:literal) => {{
                 for p in 0..rows / 16 {
@@ -430,6 +457,7 @@ pub(in crate::q8) unsafe fn interleaved(
             }};
         }
         match cols {
+            8 => run!(8),
             9 => run!(9),
             10 => run!(10),
             11 => run!(11),
@@ -689,17 +717,17 @@ fn profile_alignment() {
                     for trial in 0..25 {
                         for step in 0..5 {
                             let m = (step+trial)%5;
-                            let w = if m==1 { &aligned } else { &tiles };
+                            let w = &tiles;
                             sync.wait();
                             let start = Instant::now();
                             for slab in w.chunks_exact(n) {
                                 unsafe {
                                     match m {
                                         0 => project::<C,false,0>(slab,&ready,&mut out[m],blocks),
-                                        1 => project::<C,true,0>(slab,&ready,&mut out[m],blocks),
+                                        1 => if C==1 {ready_output(slab.as_ptr().cast(),ready.as_ptr(),out[m].as_mut_ptr(),rows,rows,blocks,C)}else{interleaved(slab.as_ptr().cast(),ready.as_ptr(),out[m].as_mut_ptr(),rows,rows,blocks,C)},
                                         2 => project::<C,false,4>(slab,&ready,&mut out[m],blocks),
                                         3 => project::<C,false,8>(slab,&ready,&mut out[m],blocks),
-                                        _ => project::<C,false,16>(slab,&ready,&mut out[m],blocks),
+                                        _ => project::<C,false,0>(slab,&ready,&mut out[m],blocks),
                                     }
                                 }
                                 black_box(&out[m]);
@@ -712,13 +740,13 @@ fn profile_alignment() {
                     assert!(exact);
                     if worker==0 {
                         let [a,b,c,d,e] = times.map(|mut t| {t.sort_unstable_by(f64::total_cmp);(t[9]+t[10])/2.});
-                        println!("alignment rows={rows} blocks={blocks} cols={C} copies={copies} current_ms={a:.3} aligned_ms={b:.3} gain={:.3} pf4={:.3} pf8={:.3} pf16={:.3}",a/b,a/c,a/d,a/e);
+                        println!("alignment rows={rows} blocks={blocks} cols={C} copies={copies} current_ms={a:.3} dispatch_ms={b:.3} gain={:.3} pf4={:.3} pf8={:.3} control={:.3}",a/b,a/c,a/d,a/e);
                     }
                 });
             }
         });
     }
-    for (rows, blocks) in [(96, 96), (96, 384), (8192, 96)] {
+    for (rows, blocks) in [(1024, 96), (8192, 96), (32768, 96)] {
         compare::<1>(rows, blocks);
         compare::<8>(rows, blocks);
     }
