@@ -960,6 +960,36 @@ pub unsafe extern "C" fn qrox_mxfp4_batch(
 /// tokens routed to its rows, so weights never migrate between workers.
 fn expert_tasks(counts: &[i64], tiles: u32, workers: u32, tasks: &mut [u32]) -> u32 {
     let total = counts.iter().map(|&v| v as u64).sum::<u64>().max(1);
+    if total <= 1023 {
+        // With <= 10 routes per token, decode fits a 20-bit fraction.
+        // As below, total^2 < 2^20 and (8 * 256 + 1) * 2^20 fits u32.
+        let slope = (workers << 23) / total as u32;
+        let mut end = 0;
+        for (&count, task) in counts.iter().zip(tasks) {
+            let parts = (count as u32 * slope + ((1 << 20) - 1)) >> 20;
+            *task = parts.min(tiles);
+            end += *task;
+        }
+        return end;
+    }
+    if total <= 65535 {
+        // Floor the slope once, then round each product up. Truncation
+        // loses < total / 2^32, less than the smallest nonzero fraction
+        // 1 / total. Exact integer quotients also round back to themselves.
+        // The largest intermediate is (8 * 256 + 1) * 2^32 - 1.
+        let slope = ((workers as u64) << 35) / total;
+        let mut end = 0;
+        for (&count, task) in counts.iter().zip(tasks) {
+            let parts = ((count as u64 * slope + u32::MAX as u64) >> 32) as u32;
+            *task = parts.min(tiles);
+            end += *task;
+        }
+        return end;
+    }
+    divide_tasks(counts, tiles, workers, tasks, total)
+}
+
+fn divide_tasks(counts: &[i64], tiles: u32, workers: u32, tasks: &mut [u32], total: u64) -> u32 {
     let mut end = 0;
     for (&count, task) in counts.iter().zip(tasks) {
         let parts = if count == 0 {
@@ -973,6 +1003,74 @@ fn expert_tasks(counts: &[i64], tiles: u32, workers: u32, tasks: &mut [u32]) -> 
         end += parts;
     }
     end
+}
+
+#[test]
+fn nano_task_rounding() {
+    for total in (1..=2048).chain([32767, 65534, 65535, 65536, 65537, i32::MAX as i64]) {
+        for workers in [1, 4, 7, 32, 63, 128, 255, 256] {
+            for c in [0, 1, total / 3, total / 2, total - 1, total] {
+                let counts = [c, total - c, 0];
+                let mut got = [99; 3];
+                let mut expected = [0; 3];
+                let n = expert_tasks(&counts, 256, workers, &mut got);
+                assert_eq!(
+                    n,
+                    divide_tasks(&counts, 256, workers, &mut expected, total as u64)
+                );
+                assert_eq!(got, expected);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Nano scheduling only, nanoseconds per worker and projection"]
+fn nano_profile_tasks() {
+    extern crate std;
+    use std::{hint::black_box, time::Instant};
+    for width in [1, 8, 128] {
+        let mut inputs = [[0i64; 512]; 64];
+        let mut seed = 17u32;
+        for row in &mut inputs {
+            for _ in 0..width * 10 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                row[(seed >> 23) as usize] += 1;
+            }
+        }
+        let mut samples = [[0u128; 15]; 2];
+        let mut out = [0; 512];
+        for repeat in 0..16 {
+            for path in [repeat % 2, 1 - repeat % 2] {
+                let start = Instant::now();
+                for _ in 0..64 {
+                    for counts in &inputs {
+                        let counts = black_box(counts);
+                        let workers = black_box(32);
+                        let tiles = black_box(48);
+                        black_box(if path == 0 {
+                            let total = counts.iter().map(|&v| v as u64).sum::<u64>().max(1);
+                            divide_tasks(counts, tiles, workers, &mut out, total)
+                        } else {
+                            expert_tasks(counts, tiles, workers, &mut out)
+                        });
+                        black_box(&out);
+                    }
+                }
+                if repeat > 0 {
+                    samples[path][repeat - 1] = start.elapsed().as_nanos() / 4096;
+                }
+            }
+        }
+        for s in &mut samples {
+            s.sort_unstable();
+        }
+        std::println!(
+            "width={width} divide_ns={} fixed_ns={}",
+            samples[0][7],
+            samples[1][7]
+        );
+    }
 }
 
 /// # Safety
