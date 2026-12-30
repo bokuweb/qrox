@@ -2637,3 +2637,35 @@ Expert 演算の比較に限る。モデルの生成速度や標準 llama.cpp �
 [EPYC 7763](https://github.com/bokuweb/qrox/actions/runs/52647833005)
 は AVX-512 非対応で従来経路のテスト 18 件が成功。Family 1Ah はこの試験で
 割り当てられなかったため、従来の選択を維持した。
+
+### Family 1Ah の直接読み出しと複数列の共有
+
+`QROX_NANO_MXFP4=1` の直接読み出しで Family 1Ah の単一列にも
+`avx512vnni+vbmi-raw4` を選択する。同じ Expert を処理する 2、3、4、8 列で
+行数が 4 の倍数なら、4 行 × 4 ブロックの重み展開と指数変換を列間で共有する。
+加算順は列ごとに保つ。その他の行数は従来処理を使う。全重みの再配置は不要。
+8 列の呼び出しには従来通り `QROX_NANO_TILE8=1` が必要。
+並列リクエスト数と同一 Expert の入力列数は異なる。
+
+[EPYC 9V45 の合成測定](https://github.com/bokuweb/qrox/actions/runs/52649413343)
+で、単一列は従来の bias 方式、複数列は従来の batch 方式に対する速度比。
+K は 32 要素単位のブロック数。1 Expert は同じ 1.59 MiB を反復し、
+32 Experts は 51 MiB を順に読む。キャッシュのヒット率は未測定。
+
+| 入力列 | K=24 × 1 | K=128 × 1 | K=24 × 32 | K=128 × 32 |
+|---:|---:|---:|---:|---:|
+| 1 | 2.23 | 2.24 | 2.38 | 2.38 |
+| 2 | 2.69 | 2.70 | 1.88 | 3.67 |
+| 3 | 3.26 | 3.23 | 2.58 | 2.62 |
+| 4 | 2.37 | 2.38 | 1.98 | 2.00 |
+| 8 | 2.13 | 2.12 | 2.07 | 2.06 |
+
+複数列は初回に全出力のビット一致を検査し、最初の 2 回を除いて 9 回の中央値を取る。
+再現は Nano CPU kernels の `amd_raw=true` または上記の nano-tests で
+`./nano-tests --exact mxfp4::profile_experts mxfp4::profile_raw_batch --ignored --nocapture --test-threads=1`。
+単一スレッドの演算だけを測っており、標準 llama.cpp と比較した生成速度は未測定。
+
+[自動選択を有効にした 9V45 再測定](https://github.com/bokuweb/qrox/actions/runs/52649586323)
+では全 20 条件で `active_raw4=true`。従来の内部関数と新しい外部関数を比較すると、
+単一列は `bias / ffi` が 2.17〜2.39 倍、複数列は `ffi_speedup` が
+1.83〜3.41 倍。8 列の 4 条件は 1.94〜2.06 倍。MXFP4 テスト 17 件が成功。
