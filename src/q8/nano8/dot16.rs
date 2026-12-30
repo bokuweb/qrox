@@ -66,14 +66,14 @@ unsafe fn tile<const C: usize, T: Input, const INTERLEAVE: bool>(
     blocks: usize,
 ) {
     let mut sums = [_mm512_setzero_ps(); C];
-    accumulate::<C, T, INTERLEAVE>(w, x, bias, &mut sums, blocks);
+    accumulate::<C, T, INTERLEAVE, false>(w, x, bias, &mut sums, blocks);
     for c in 0..C {
         _mm512_storeu_ps(y.add(c * stride), sums[c]);
     }
 }
 
 #[inline(always)]
-unsafe fn accumulate<const C: usize, T: Input, const INTERLEAVE: bool>(
+unsafe fn accumulate<const C: usize, T: Input, const INTERLEAVE: bool, const ALIGNED: bool>(
     w: *const Tile,
     x: *const T,
     bias: *const i32,
@@ -88,20 +88,22 @@ unsafe fn accumulate<const C: usize, T: Input, const INTERLEAVE: bool>(
         }
     };
     for k in 0..blocks {
-        let t = &*w.add(k);
+        let t = w.add(k).cast::<u8>();
+        // Experimental layout puts scales first on alternate half-lines.
+        let offset = if ALIGNED { (t as usize) & 32 } else { 0 };
         let mut dot = [_mm512_setzero_si512(); C];
         for c in 0..C {
             dot[c] = _mm512_set1_epi32((*x.add(idx(c, k))).correction(bias, c * blocks + k));
         }
         for g in 0..8 {
-            let v = _mm512_loadu_si512(t.quants[g].as_ptr().cast());
+            let v = _mm512_loadu_si512(t.add(offset + g * 64).cast());
             for c in 0..C {
                 let b = &*x.add(idx(c, k));
                 let q = b.words().add(g).read_unaligned();
                 dot[c] = _mm512_dpbusd_epi32(dot[c], v, _mm512_set1_epi32(q));
             }
         }
-        let scales = _mm512_cvtph_ps(_mm256_load_si256(t.scales.as_ptr().cast()));
+        let scales = _mm512_cvtph_ps(_mm256_load_si256(t.add(512 - offset * 16).cast()));
         for c in 0..C {
             let d = _mm512_mul_ps(scales, _mm512_set1_ps((*x.add(idx(c, k))).scale()));
             sums[c] = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(dot[c]), sums[c]);
@@ -124,8 +126,14 @@ unsafe fn striped<const TAIL: usize>(
     let mut b = [_mm512_setzero_ps(); TAIL];
     for k in (0..blocks).step_by(step) {
         let len = (blocks - k).min(step);
-        accumulate::<8, DotInput, true>(w.add(k), x.add(k * 8), core::ptr::null(), &mut a, len);
-        accumulate::<TAIL, DotInput, true>(
+        accumulate::<8, DotInput, true, false>(
+            w.add(k),
+            x.add(k * 8),
+            core::ptr::null(),
+            &mut a,
+            len,
+        );
+        accumulate::<TAIL, DotInput, true, false>(
             w.add(k),
             x.add(8 * blocks + k * TAIL),
             core::ptr::null(),
@@ -501,5 +509,107 @@ fn profile_wide_panel() {
         compare::<14, 6>(rows, k);
         compare::<15, 7>(rows, k);
         compare::<16, 8>(rows, k);
+    }
+}
+
+#[test]
+#[ignore = "four-worker AVX-512 DOT16 streaming benchmark"]
+fn profile_alignment() {
+    extern crate std;
+    use core::hint::black_box;
+    use std::{println, sync::Barrier, thread, time::Instant, vec, vec::Vec};
+
+    unsafe fn project<const C: usize, const ALIGNED: bool>(
+        w: &[Tile],
+        x: &[DotInput],
+        out: &mut [f32],
+        blocks: usize,
+    ) {
+        let rows = w.len() / blocks * 16;
+        for (p, panel) in w.chunks_exact(blocks).enumerate() {
+            let mut sums = [_mm512_setzero_ps(); C];
+            accumulate::<C, DotInput, true, ALIGNED>(
+                panel.as_ptr(),
+                x.as_ptr(),
+                core::ptr::null(),
+                &mut sums,
+                blocks,
+            );
+            for c in 0..C {
+                _mm512_storeu_ps(out.as_mut_ptr().add(c * rows + p * 16), sums[c]);
+            }
+        }
+    }
+
+    fn compare<const C: usize>(rows: usize, blocks: usize) {
+        let n = rows / 16 * blocks;
+        let copies = (48 * 1024 * 1024 / (544 * n)).max(2);
+        let sync = Barrier::new(4);
+        thread::scope(|scope| {
+            for worker in 0..4 {
+                let sync = &sync;
+                scope.spawn(move || {
+                    let block = |i: usize| Block {
+                        scale: (0x2200 + (i % 127) as u16).to_le_bytes(),
+                        values: core::array::from_fn(|j| (i * 71 + j * 19 + i * j + worker) as i8),
+                    };
+                    let x: Vec<_> = (0..C * blocks).map(block).collect();
+                    let mut ready = vec![DotInput::default(); x.len()];
+                    let mut tiles = Vec::new();
+                    tiles.resize_with(n*copies,|| Tile{quants:[[0;64];8],scales:[0;16]});
+                    let mut aligned = Vec::new();
+                    aligned.resize_with(n*copies,|| Tile{quants:[[0;64];8],scales:[0;16]});
+                    let weights: Vec<_> = (0..rows*blocks).map(block).collect();
+                    unsafe {
+                        for c in 0..C {
+                            prepare_dot::<C>(x.as_ptr().add(c*blocks),ready.as_mut_ptr().add(c),blocks);
+                        }
+                        for slab in tiles.chunks_exact_mut(n) {
+                            pack(weights.as_ptr(),slab.as_mut_ptr().cast(),rows,blocks);
+                        }
+                        for (src,dst) in tiles.iter().zip(&mut aligned) {
+                            let src = core::ptr::from_ref(src).cast::<u8>();
+                            let dst = core::ptr::from_mut(dst).cast::<u8>();
+                            let offset = (dst as usize) & 32;
+                            core::ptr::copy_nonoverlapping(src,dst.add(offset),512);
+                            core::ptr::copy_nonoverlapping(src.add(512),dst.add(512 - offset*16),32);
+                        }
+                    }
+                    let mut out = [vec![0.;rows*C],vec![0.;rows*C]];
+                    let mut times = [[0.;16];2];
+                    let mut exact = true;
+                    for trial in 0..20 {
+                        for step in 0..2 {
+                            let m = (step+trial)%2;
+                            let w = if m==0 { &tiles } else { &aligned };
+                            sync.wait();
+                            let start = Instant::now();
+                            for slab in w.chunks_exact(n) {
+                                unsafe {
+                                    if m==0 {
+                                        project::<C,false>(slab,&ready,&mut out[m],blocks);
+                                    } else {
+                                        project::<C,true>(slab,&ready,&mut out[m],blocks);
+                                    }
+                                }
+                                black_box(&out[m]);
+                            }
+                            sync.wait();
+                            if trial>=4 { times[m][trial-4] = start.elapsed().as_secs_f64()*1e3; }
+                        }
+                        exact &= out[0].iter().zip(&out[1]).all(|(a,b)| a.to_bits()==b.to_bits());
+                    }
+                    assert!(exact);
+                    if worker==0 {
+                        let [a,b] = times.map(|mut t| {t.sort_unstable_by(f64::total_cmp);(t[7]+t[8])/2.});
+                        println!("alignment rows={rows} blocks={blocks} cols={C} copies={copies} current_ms={a:.3} aligned_ms={b:.3} gain={:.3}",a/b);
+                    }
+                });
+            }
+        });
+    }
+    for (rows, blocks) in [(96, 96), (96, 384), (8192, 96)] {
+        compare::<1>(rows, blocks);
+        compare::<8>(rows, blocks);
     }
 }
