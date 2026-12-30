@@ -106,6 +106,7 @@ pub(super) fn run(
         })
     };
     let head16 = flag("QROX_PROBE_HEAD16")?;
+    let return16 = flag("QROX_PROBE_RETURN16")?;
     let body16 = flag("QROX_PROBE_BODY16")?;
     let packed = match std::env::var("QROX_PROBE_PACK16").as_deref() {
         Ok("1") => Some("1"),
@@ -148,10 +149,15 @@ pub(super) fn run(
             )
             .stdout(Stdio::from(std::io::stderr()));
         let check_head = head16 && variant == "qrox";
+        let check_return = return16 && variant == "qrox";
         let check_body = body16 && variant == "qrox";
         cmd.env_remove("QROX_NANO_HEAD16")
-            .env_remove("QROX_NANO_BODY16");
-        if head16 || body16 {
+            .env_remove("QROX_NANO_BODY16")
+            .env_remove("QROX_NANO_RETURN16");
+        if head16 || body16 || return16 {
+            if check_return {
+                cmd.env("QROX_NANO_RETURN16", "1").stderr(Stdio::piped());
+            }
             if check_body {
                 cmd.env("QROX_NANO_BODY16", "1").stderr(Stdio::piped());
             }
@@ -204,11 +210,12 @@ pub(super) fn run(
         let markers = server.0.stderr.take().map(|stderr| {
             std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
-                let mut active = [false; 6];
+                let mut active = [false; 7];
                 for line in BufReader::new(stderr).split(b'\n') {
                     let line = line?;
                     let line = String::from_utf8_lossy(&line);
                     eprintln!("{line}");
+                    active[6] |= line.contains("Rust Nano return16 active");
                     active[5] |= line.contains("Rust Nano body16 active");
                     active[4] |= line.contains("Rust Nano head16 active");
                     active[3] |= line.contains("Rust online COPY policy active");
@@ -227,12 +234,15 @@ pub(super) fn run(
         let outcome = super::probe(port, fixture, min, slots, variant);
         let usage = server.finish()?;
         if let Some(reader) = markers {
-            let [ranges, single, multi, adaptive, head_active, body_active] =
+            let [ranges, single, multi, adaptive, head_active, body_active, return_active] =
                 reader.join().map_err(|_| "kernel log reader failed")??;
             println!(
                 "{}",
-                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active,"body16":body_active})
+                json!({"server":variant, "fixture":fixture, "pack16_ranges":ranges, "q8_single":single, "q8_multi":multi, "online_copy":adaptive,"head16":head_active,"body16":body_active,"return16":return_active})
             );
+            if check_return && !return_active {
+                return Err("missing Nano return16 compute marker".into());
+            }
             if check_body && !body_active {
                 return Err("missing Nano body16 compute marker".into());
             }
@@ -242,7 +252,9 @@ pub(super) fn run(
             if check_online && !adaptive {
                 return Err("missing online COPY activation marker".into());
             }
-            if check_packed && (!ranges || !(single || multi)) {
+            if check_packed
+                && (!ranges || !(single || multi || (head_active && body_active && return_active)))
+            {
                 return Err("missing PACK16 range partition or Q8 activation marker".into());
             }
         }

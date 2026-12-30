@@ -2500,7 +2500,7 @@ macro_rules! nano_width {
 }
 
 /// # Safety
-/// src and dst are disjoint matrices of rows x blocks blocks. dst is writable,
+/// src and dst are disjoint matrices of rows × blocks. dst is writable,
 /// 32-byte aligned, and retains the same number of bytes as the source.
 #[no_mangle]
 #[allow(unused_variables)]

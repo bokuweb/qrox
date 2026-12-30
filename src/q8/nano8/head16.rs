@@ -165,6 +165,7 @@ fn head16_unaligned_cache_line() {
     one(&w, &x, &mut expected);
     unsafe {
         assert!(qrox_head16_available());
+        assert!(!qrox_head16_pack(w.as_ptr(), dst, 16, 95));
         assert!(!qrox_head16_pack(w.as_ptr(), dst.add(1), 16, K));
         assert!(!qrox_head16_pack(w.as_ptr(), dst, 31, K));
         assert!(qrox_head16_pack(w.as_ptr(), dst, 32, K));
