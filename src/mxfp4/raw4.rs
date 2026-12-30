@@ -1070,3 +1070,33 @@ fn profile_shared_widths() {
     bench::<24>();
     bench::<128>();
 }
+#[test]
+fn window_unpack_preserves_both_halves_and_scales() {
+    use super::Activation;
+    fn check<const MODE: u8>() {
+        for start in [0, 1, 0x3fe, 0x3c00, 0x7bfc, 0x8000, 0xfbfc] {
+            let blocks = core::array::from_fn::<_, 4, _>(|b| Block {
+                scale: (start + b as u16).to_le_bytes(),
+                values: core::array::from_fn(|i| (b * 32 + i + 93) as i8),
+            });
+            let scales = blocks.map(|b| b.factor());
+            unsafe {
+                let a = windows::<MODE>(&blocks);
+                let b = group::<MODE>(&blocks, &scales, 0);
+                for (x, y) in [
+                    (a.lo, b.lo),
+                    (a.hi, b.hi),
+                    (a.corr, b.corr),
+                    (
+                        _mm512_castps_si512(a.factors),
+                        _mm512_castps_si512(b.factors),
+                    ),
+                ] {
+                    assert_eq!(_mm512_cmpeq_epi8_mask(x, y), u64::MAX);
+                }
+            }
+        }
+    }
+    check::<6>();
+    check::<7>();
+}
