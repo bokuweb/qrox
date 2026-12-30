@@ -6,6 +6,10 @@ on:
         description: Profile DOT16 short batches on AMD AVX-512 runners
         type: boolean
         default: false
+      amd_queue:
+        description: Profile MXFP4 queue scheduling only on AMD AVX-512 runners
+        type: boolean
+        default: false
       amd_raw:
         description: Profile direct MXFP4 only on AMD AVX-512 runners
         type: boolean
@@ -36,7 +40,7 @@ jobs:
       - name: Check native kernels and time synthetic projections
         run: |
           lscpu | grep 'Model name'
-          if [[ "${{ inputs.amd_raw }}" == "true" || "${{ inputs.amd_dot }}" == "true" ]]; then
+          if [[ "${{ inputs.amd_queue }}" == "true" || "${{ inputs.amd_raw }}" == "true" || "${{ inputs.amd_dot }}" == "true" ]]; then
             if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo; then
               echo "::notice::Skipped AMD AVX-512 measurements on this runner"
               exit 0
@@ -48,7 +52,10 @@ jobs:
               exit 0
             fi
             ./nano-tests mxfp4:: --test-threads=1
-            QROX_PROFILE_TAPER=1 ./nano-tests --exact mxfp4::raw4::profile_queue --ignored --nocapture
+            if [[ "${{ inputs.amd_queue }}" == "true" ]]; then
+              QROX_PROFILE_TAPER=1 ./nano-tests --exact mxfp4::raw4::profile_queue --ignored --nocapture
+              exit 0
+            fi
             ./nano-tests --exact mxfp4::profile_experts mxfp4::profile_raw_batch mxfp4::raw4::profile_queue mxfp4::raw4::profile_shared_widths mxfp4::raw4::profile_shared_reduction --ignored --nocapture --test-threads=1
             exit 0
           fi
@@ -98,5 +105,5 @@ jobs:
           ./nano-tests q8::nano8::profile_ mxfp4::packed::profile_ mxfp4::profile_ --ignored --nocapture --test-threads=1
           QROX_PROFILE_SPLIT32=1 ./nano-tests mxfp4::profile_routed --ignored --nocapture --test-threads=1
       - name: Measure synthetic PACK16 loading in isolated processes
-        if: ${{ !inputs.amd_dot && !inputs.amd_raw && !inputs.q8_only && !inputs.pack_columns }}
+        if: ${{ !inputs.amd_queue && !inputs.amd_dot && !inputs.amd_raw && !inputs.q8_only && !inputs.pack_columns }}
         run: cargo run --locked --release --example nano_pack_rss

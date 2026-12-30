@@ -998,7 +998,7 @@ fn profile_queue() {
         // the starting mode rotates. Visit every backing buffer.
         const MODES: usize = 26;
         assert_ne!((MODES - 1) % copies, 0); // copies is prime (3 or 13)
-        let modes = if scheduling { 5 } else { MODES };
+        let modes = if scheduling { if width == 1 { 6 } else { 5 } } else { MODES };
         let samples = if scheduling { 35 } else { 15 };
         let mut times = [[0.; 35]; MODES];
         thread::scope(|scope| {
@@ -1015,7 +1015,12 @@ fn profile_queue() {
                             let mode = if scheduling { 18 } else { variant };
                             sync.wait();
                             let mut local = [0u32; 256];
-                            let (tasks, total) = if scheduling {
+                            let (tasks, total) = if scheduling && variant == 5 {
+                                let n = super::single_waves(
+                                    black_box(&counts), tiles as u32, partitions, &mut local,
+                                );
+                                (&local, n)
+                            } else if scheduling {
                                 let div = match variant {
                                     1 => 2,
                                     2 => 4,
@@ -1157,6 +1162,9 @@ fn profile_queue() {
                 t.sort_by(f64::total_cmp);
                 t[17]
             });
+            if width == 1 {
+                println!("waves K={K} threads={threads} partitions={partitions} base={:.4} waves={:.4} control={:.4}", med[0],med[5],med[4]);
+            }
             println!("taper K={K} experts={experts} threads={threads} partitions={partitions} jobs={total}/{jobs} base={:.4} div2={:.4} div4={:.4} taper={:.4} control={:.4}",med[0],med[1],med[2],med[3],med[4]);
             return;
         }

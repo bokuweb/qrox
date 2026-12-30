@@ -1013,6 +1013,53 @@ pub unsafe extern "C" fn qrox_mxfp4_batch(
     }
 }
 
+// A single Nano token selects ten experts. Both projections have a
+// multiple of 16 tiles, so five full waves fit 32 workers without a tail.
+#[cfg(test)]
+fn single_waves(counts: &[i64], tiles: u32, workers: u32, tasks: &mut [u32]) -> u32 {
+    if matches!(workers, 4 | 8 | 16 | 32) && matches!(tiles, 48 | 256) {
+        let mut active = 0;
+        for (&count, task) in counts.iter().zip(tasks.iter_mut()) {
+            if !(0..=1).contains(&count) {
+                return expert_tasks(counts, tiles, workers, tasks);
+            }
+            *task = count as u32 * (workers / 2);
+            active += count;
+        }
+        if active == 10 {
+            return workers * 5;
+        }
+    }
+    expert_tasks(counts, tiles, workers, tasks)
+}
+
+#[test]
+fn single_waves_cover_both_projections() {
+    let mut counts = [0; 256];
+    for i in 0..10 {
+        counts[i * 27] = 1;
+    }
+    for workers in [4, 8, 16, 32] {
+        for tiles in [48, 256] {
+            let mut jobs = [0; 256];
+            assert_eq!(single_waves(&counts, tiles, workers, &mut jobs), 5 * workers);
+            assert_eq!(jobs.iter().sum::<u32>(), 5 * workers);
+            for (&count, &parts) in counts.iter().zip(&jobs) {
+                assert_eq!(parts == 0, count == 0);
+                if parts != 0 {
+                    assert_eq!(tiles % parts, 0);
+                }
+            }
+        }
+    }
+    counts[255] = 2;
+    let mut jobs = [0; 256];
+    let mut original = jobs;
+    assert_eq!(single_waves(&counts, 48, 32, &mut jobs),
+               expert_tasks(&counts, 48, 32, &mut original));
+    assert_eq!(jobs, original);
+}
+
 // Retain fine-grained work at the end of the shared queue. Round up
 // separately for each expert so no non-empty route can disappear.
 #[cfg(test)]
