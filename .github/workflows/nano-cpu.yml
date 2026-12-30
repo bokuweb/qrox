@@ -33,7 +33,8 @@ jobs:
         run: |
           lscpu | grep 'Model name'
           if [[ "${{ inputs.amd_raw }}" == "true" ]]; then
-            if ! grep -q avx512vbmi /proc/cpuinfo || ! grep -q avx512_vnni /proc/cpuinfo; then
+            features=$(rustc -C target-cpu=native --print cfg)
+            if ! grep -q avx512vbmi <<< "$features" || ! grep -q avx512vnni <<< "$features"; then
               echo "::notice::Skipped AVX-512 measurements on this runner"
               exit 0
             fi
