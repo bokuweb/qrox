@@ -71,6 +71,10 @@ class qrox_head16 final : public tensor_traits_base {
         const char *v = std::getenv("QROX_NANO_PANELS8");
         return v && !std::strcmp(v, "1");
     }();
+    // Large output only. Keep 16/24/32 columns opt-in, and honor an
+    // explicit PANELS8=0 even when 8-column interleaving is automatic.
+    const bool compact_tail = wide || (interleave && !std::getenv("QROX_NANO_PANELS8")
+                                      && qrox_dot16_default_input8());
     const bool lanes = [] {
         const char *v = std::getenv("QROX_NANO_LANES16");
         return v && !std::strcmp(v, "1");
@@ -114,8 +118,8 @@ public:
         }
         auto *q = (block_q8_0 *) p->wdata;
         const int n = ggml_nrows(x), rows = w->ne[1], blocks = w->ne[0] / 32;
-        const bool tail = wide && rows == 262144 && blocks == 96 && n >= 9 && n <= 14;
-        const bool panels = wide && (tail || n == 16 || n == 24 || n == 32);
+        const bool tail = compact_tail && rows == 262144 && blocks == 96 && n >= 9 && n <= 14;
+        const bool panels = tail || (wide && (n == 16 || n == 24 || n == 32));
         const bool partial = short_input && n >= 5 && n < 8;
         const bool packed_input = partial || panels || (interleave && n == 8);
         // All supported widths contain an even number of 34-byte blocks.
