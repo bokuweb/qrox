@@ -283,6 +283,15 @@ unsafe fn shared_dispatch<
                 } else {
                     shared::<24, 6, 4, 6, PAIRS, true>(w, inputs, outputs, n)
                 }
+            } else if TUNE && zen5 && $k == 24 && $n == 7 && n == 16 {
+                // Keep mode 7 for this short up job, including its narrow sums.
+                shared::<24, 6, 7, 7, SELECTED, true>(w, inputs, outputs, n)
+            } else if TUNE
+                && zen5
+                && (($k == 24 && matches!($n, 3 | 6) && n >= 128)
+                    || ($k == 128 && matches!($n, 3 | 7) && n == 16))
+            {
+                shared::<$k, $g, $n, 8, SELECTED, true>(w, inputs, outputs, n)
             } else if LAYOUT == SELECTED && zen5 && paired {
                 shared::<$k, $g, $n, 8, PAIRS, EXPANDED>(w, inputs, outputs, n)
             } else if LAYOUT == SELECTED && !zen5 && !($k == 24 && $n == 2 && n == 16) {
@@ -1657,6 +1666,12 @@ fn profile_shared_exponents() {
     compare_shared(false, SELECTED);
 }
 
+#[test]
+#[ignore = "production MXFP4 exponent dispatch on AMD"]
+fn profile_selected_exponents() {
+    compare_shared(true, SELECTED);
+}
+
 #[cfg(test)]
 fn compare_shared(narrow: bool, layout: u8) {
     extern crate std;
@@ -1709,6 +1724,8 @@ fn compare_shared(narrow: bool, layout: u8) {
                                         let kernel = if layout == SELECTED {
                                             if mode == 0 {
                                                 shared_dispatch::<true, SELECTED, false, false>
+                                            } else if narrow {
+                                                shared_job
                                             } else {
                                                 shared_dispatch::<true, SELECTED, true, false>
                                             }
@@ -1816,7 +1833,11 @@ fn compare_shared(narrow: bool, layout: u8) {
                     a[4]
                 });
                 let name = if layout == SELECTED {
-                    "exponents"
+                    if narrow {
+                        "tuned"
+                    } else {
+                        "exponents"
+                    }
                 } else if layout == PAIRS {
                     "pairs"
                 } else if layout == 2 {

@@ -68,6 +68,8 @@ jobs:
               for trial in 1 2 3; do
                 ./nano-tests --exact mxfp4::raw4::profile_shared_exponents --ignored --nocapture | tee exponents.log
                 test "$(grep -c '^exponents K=' exponents.log)" -eq 45
+                ./nano-tests --exact mxfp4::raw4::profile_selected_exponents --ignored --nocapture | tee tuned.log
+                test "$(grep -c '^tuned K=' tuned.log)" -eq 45
                 ./nano-tests --exact mxfp4::raw4::profile_shared_transpose --ignored --nocapture | tee ordered.log
                 test "$(grep -c '^transpose K=' ordered.log)" -eq 33
                 ./nano-tests --exact mxfp4::raw4::profile_pairs --ignored --nocapture | tee pairs.log
