@@ -2,6 +2,10 @@ name: Nano MXFP4 and Q8 graphs
 on:
   workflow_dispatch:
     inputs:
+      expert_jobs:
+        description: Compare whole-range jobs on 8 to 16 verification positions
+        type: boolean
+        default: false
       input8:
         description: Compare eight-column interleaved activations with prepared DOT16
         type: boolean
@@ -54,6 +58,12 @@ jobs:
             exit 0
           fi
           export RUSTFLAGS="-C target-cpu=native"
+          if [[ "${{ inputs.expert_jobs }}" == "true" ]]; then
+            export QROX_EXPERT_ONLY=1 QROX_EXPERT_JOBS=1
+            JOBS=4 bash build.sh --nano-graph
+            build/nano-graph 4
+            exit 0
+          fi
           if [[ "${{ inputs.lanes16 }}" == "true" ]]; then
             export QROX_NANO_LANES16=1
           fi

@@ -364,6 +364,11 @@ fn mixed_routes() -> [usize; 80] {
 // singleton, nine double and one triple hits. Exercise both input strides.
 unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
     let mut sums = [[0.; 3]; WIDTHS.len()];
+    let jobs = std::env::var_os("QROX_EXPERT_JOBS").is_some();
+    if jobs {
+        assert!(!pack && std::env::var_os("QROX_EXPERT_ONLY").is_some());
+        assert!(std::env::var_os("QROX_NANO_JOB").is_none());
+    }
     for (k, n, lanes) in [(768usize, 4096usize, 1usize), (4096, 768, 10)] {
         let c = ctx(288);
         let scratch = ctx(16);
@@ -397,9 +402,18 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
         // Repeat the eight-column route pattern on a disjoint expert bank.
         // Keep the old all-shared 16-column case as a separate best case.
         let mixed_ids = mixed_routes();
-        for (slot, cols) in WIDTHS.into_iter().chain([16, 8]).enumerate() {
-            let mixed = slot == WIDTHS.len() + 1;
-            let shared = slot == WIDTHS.len();
+        let widths: Vec<_> = if jobs {
+            [8, 9, 12, 15, 16].repeat(2)
+        } else {
+            WIDTHS.into_iter().chain([16, 8]).collect()
+        };
+        for (slot, cols) in widths.into_iter().enumerate() {
+            let mixed = if jobs {
+                slot >= 5
+            } else {
+                slot == WIDTHS.len() + 1
+            };
+            let shared = !jobs && slot == WIDTHS.len();
             let g = ggml_new_graph(c);
             let x = ggml_new_tensor_3d(c, 0, k as _, lanes as _, cols as _);
             for i in 0..cols * k * lanes {
@@ -411,7 +425,7 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
             let ids = ggml_new_tensor_2d(c, 26, 10, cols as _);
             for i in 0..cols * 10 {
                 let id = match cols {
-                    8 if mixed => mixed_ids[i],
+                    _ if mixed => (i / 80) * 49 + mixed_ids[i % 80],
                     16 if shared => i % 10,
                     _ => (i / 80) * 69 + if i % 80 == 79 { 0 } else { i % 80 % 69 },
                 };
@@ -427,16 +441,28 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                 ggml_build_forward_expand(graph, dst);
                 (graph, ggml_get_data(dst).cast::<f32>())
             });
-            let modes = if pack { 4 } else { 3 };
+            let modes = if pack || jobs { 4 } else { 3 };
+            let mut baseline = Vec::new();
             let mut times = [[0.; 9]; 4];
             let mut reference = Vec::new();
             let mut diff = 0f32;
             for r in 0..12 {
                 for j in 0..modes {
                     let mode = (r + j) % modes;
-                    let (g, y) = if mode == 3 { pg.unwrap() } else { (g, y) };
+                    let (g, y) = if mode == 3 && !jobs {
+                        pg.unwrap()
+                    } else {
+                        (g, y)
+                    };
                     std::env::set_var("QROX_NANO_MXFP4", if mode == 0 { "0" } else { "1" });
                     std::env::set_var("QROX_NANO_QUEUE", if mode >= 2 { "1" } else { "0" });
+                    if jobs {
+                        if mode == 3 {
+                            std::env::set_var("QROX_NANO_JOB", "1");
+                        } else {
+                            std::env::remove_var("QROX_NANO_JOB");
+                        }
+                    }
                     ggml_reset(scratch);
                     std::ptr::write_bytes(y, 255, len);
                     let now = Instant::now();
@@ -447,6 +473,18 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                     let values = std::slice::from_raw_parts(y, len);
                     if r == 0 && mode == 0 {
                         reference.extend_from_slice(values);
+                    }
+                    if jobs && mode >= 2 {
+                        if baseline.is_empty() {
+                            baseline.extend_from_slice(values);
+                        }
+                        assert!(
+                            values
+                                .iter()
+                                .zip(&baseline)
+                                .all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "job mismatch k={k} cols={cols}"
+                        );
                     }
                     for (&a, &b) in values.iter().zip(&reference) {
                         let d = (a - b).abs();
@@ -459,6 +497,11 @@ unsafe fn expert_graph(threads: i32, pack: bool) -> [[f64; 3]; WIDTHS.len()] {
                 t.sort_unstable_by(f64::total_cmp);
                 t[4]
             });
+            if jobs {
+                std::env::remove_var("QROX_NANO_JOB");
+                println!("job_compare k={k} cols={cols} mixed={mixed} ggml={stock:.4} auto={queue:.4} job={panel:.4} gain={:.3} abs={diff:.6}",queue/panel);
+                continue;
+            }
             if slot < WIDTHS.len() {
                 sums[slot][0] += stock * 28.;
                 sums[slot][1] += queue * 28.;
