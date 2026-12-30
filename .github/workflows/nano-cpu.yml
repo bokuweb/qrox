@@ -2,6 +2,10 @@ name: Nano CPU kernels
 on:
   workflow_dispatch:
     inputs:
+      amd_raw:
+        description: Profile direct MXFP4 only on AMD AVX-512 runners
+        type: boolean
+        default: false
       pack_columns:
         description: Only compare AVX-512 PACK16 column kernels
         type: boolean
@@ -23,6 +27,16 @@ jobs:
       - name: Check native kernels and time synthetic projections
         run: |
           lscpu | grep 'Model name'
+          if [[ "${{ inputs.amd_raw }}" == "true" ]]; then
+            if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -q avx512vbmi /proc/cpuinfo; then
+              echo "::notice::Skipped AMD AVX-512 measurements on this runner"
+              exit 0
+            fi
+            rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o nano-tests
+            ./nano-tests mxfp4:: --test-threads=1
+            ./nano-tests --exact mxfp4::profile_experts mxfp4::profile_raw_batch --ignored --nocapture --test-threads=1
+            exit 0
+          fi
           rustc --version
           # build.sh links a standalone no_std object into ggml-cpu.
           # A Rust test harness would silently supply panic symbols.
@@ -69,5 +83,5 @@ jobs:
           ./nano-tests q8::nano8::profile_ mxfp4::packed::profile_ mxfp4::profile_ --ignored --nocapture --test-threads=1
           QROX_PROFILE_SPLIT32=1 ./nano-tests mxfp4::profile_routed --ignored --nocapture --test-threads=1
       - name: Measure synthetic PACK16 loading in isolated processes
-        if: ${{ !inputs.q8_only && !inputs.pack_columns }}
+        if: ${{ !inputs.amd_raw && !inputs.q8_only && !inputs.pack_columns }}
         run: cargo run --locked --release --example nano_pack_rss
