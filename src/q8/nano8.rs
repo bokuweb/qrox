@@ -876,6 +876,14 @@ fn single_zmm<const P: usize, const K: usize>(
     x: &[impl Activation; K],
     y: &mut [f32],
 ) {
+    zmm_scale::<P, K, false>(w, x, y)
+}
+
+fn zmm_scale<const P: usize, const K: usize, const PACK: bool>(
+    w: &[Block],
+    x: &[impl Activation; K],
+    y: &mut [f32],
+) {
     // one_for selects full tiles. The zipped chunks below also bound
     // both slices independently in the standalone release object.
     debug_assert_eq!(w.len(), y.len() * K);
@@ -897,11 +905,20 @@ fn single_zmm<const P: usize, const K: usize>(
                         _mm256_loadu_si256(hi.values.as_ptr().cast()),
                     );
                     let weights = _mm512_xor_si512(pair, _mm512_set1_epi32(0x80808080u32 as i32));
-                    let scales = _mm512_mask_blend_ps(
-                        0xff00,
-                        _mm512_set1_ps(lo.factor()),
-                        _mm512_set1_ps(hi.factor()),
-                    );
+                    let scales = if PACK {
+                        let lo = _mm_set1_epi16(i16::from_le_bytes(lo.scale));
+                        let hi = _mm_set1_epi16(i16::from_le_bytes(hi.scale));
+                        _mm512_cvtph_ps(_mm256_inserti128_si256::<1>(
+                            _mm256_castsi128_si256(lo),
+                            hi,
+                        ))
+                    } else {
+                        _mm512_mask_blend_ps(
+                            0xff00,
+                            _mm512_set1_ps(lo.factor()),
+                            _mm512_set1_ps(hi.factor()),
+                        )
+                    };
                     let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, weights, input));
                     *sum = _mm512_fmadd_ps(dot, _mm512_mul_ps(dx, scales), *sum);
                 }
@@ -952,7 +969,7 @@ fn profile_single() {
                                 4 => single_ymm(&w, &x, y),
                                 5 => single_zmm::<2, 96>(&w, &x, y),
                                 6 => single_zmm::<4, 96>(&w, &x, y),
-                                _ => single_zmm::<4, 96>(&w, &prepare(&x), y),
+                                _ => zmm_scale::<4, 96, true>(&w, &x, y),
                             }
                             true
                         }
@@ -974,7 +991,7 @@ fn profile_single() {
             v.sort_by(f64::total_cmp);
             (v[9] + v[10]) / 2.
         });
-        println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1} ymm={ymm:.1} z4={z4:.1} z8={z8:.1} prepared={prepared:.1}");
+        println!("single rows={n} ns/row old={old:.1} wide={wide:.1} pack4={p4:.1} pack8={p8:.1} ymm={ymm:.1} z4={z4:.1} z8={z8:.1} packed={prepared:.1}");
     }
 }
 
