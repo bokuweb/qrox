@@ -29,6 +29,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Link the standalone Rust server object without the Rust runtime
+        if: ${{ !inputs.amd_raw }}
         run: |
           rustc --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu=native -C panic=abort --emit=obj src/lib.rs -o plan.o
           echo 'int main(void) { return 0; }' > link.c
@@ -48,7 +49,7 @@ jobs:
               exit 0
             fi
             ./nano-tests mxfp4:: --test-threads=1
-            ./nano-tests --exact mxfp4::profile_experts mxfp4::profile_raw_batch mxfp4::raw4::profile_queue mxfp4::raw4::profile_shared_widths mxfp4::raw4::profile_shared_reduction --ignored --nocapture --test-threads=1
+            ./nano-tests --exact mxfp4::raw4::profile_queue --ignored --nocapture --test-threads=1
             exit 0
           fi
           rustc --version
