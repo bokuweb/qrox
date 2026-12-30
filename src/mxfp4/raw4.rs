@@ -959,11 +959,26 @@ fn profile_queue() {
         }
     }
     fn bench<const K: usize, const G: usize>(width: usize, partitions: u32) {
-        let scheduling = std::env::var_os("QROX_PROFILE_TAPER").is_some();
+        let scheduling = width == 8 || std::env::var_os("QROX_PROFILE_TAPER").is_some();
+        // The 37-expert case is only valid with full-span kernels. Legacy
+        // per-tile variants support at most three distinct inputs.
+        let overlap = width == 8;
         let mixed = width == 0;
         let threads = thread::available_parallelism().unwrap().get().min(4);
         let mut counts = [0i64; 256];
-        if mixed {
+        if overlap {
+            assert!(scheduling && super::use_raw4());
+            // Interleave wide and narrow jobs; do not put all wide jobs last.
+            for (i, c) in [17, 11, 2, 4, 1, 1, 0, 1]
+                .into_iter()
+                .enumerate()
+                .flat_map(|(i, n)| core::iter::repeat_n(i as i64 + 1, n))
+                .enumerate()
+            {
+                counts[(i * 17) % 37] = c;
+            }
+            assert_eq!(counts.iter().sum::<i64>(), 80);
+        } else if mixed {
             counts[..59].fill(1);
             counts[59..68].fill(2);
             counts[68] = 3;
@@ -978,7 +993,9 @@ fn profile_queue() {
         // Use the same row spans as a larger server even when only four
         // cores are available. This does not simulate its memory bandwidth.
         let total = super::expert_tasks(&counts, tiles as u32, partitions, &mut tasks);
-        let experts = if mixed {
+        let experts = if overlap {
+            37
+        } else if mixed {
             69
         } else if width > 1 {
             80 / width
@@ -992,12 +1009,13 @@ fn profile_queue() {
             b.fill((i * 71) as u8);
             b[0] = 115 + (i % 16) as u8;
         }
-        let x: [[Block; K]; 3] = core::array::from_fn(|c| {
+        let inputs: [[Block; K]; 8] = core::array::from_fn(|c| {
             core::array::from_fn(|k| Block {
                 scale: (0x2600u16 + (c * 37 + k * 5) as u16).to_le_bytes(),
                 values: core::array::from_fn(|i| (i * 17 + k * 43 + c * 71) as i8),
             })
         });
+        let x: [[Block; K]; 3] = core::array::from_fn(|i| inputs[i]);
         for n in 1..=3 {
             let mut expected = [-1.; 48];
             project_tile::<K, G>(0, &w[..K * 272], &x, &mut expected, n);
@@ -1095,7 +1113,7 @@ fn profile_queue() {
         const MODES: usize = 26;
         assert_ne!((MODES - 1) % copies, 0); // copies is prime (3 or 13)
         let modes = if scheduling {
-            if width == 1 {
+            if width == 1 || overlap {
                 6
             } else {
                 5
@@ -1107,19 +1125,25 @@ fn profile_queue() {
         let mut times = [[0.; 35]; MODES];
         thread::scope(|scope| {
             for tid in 0..threads {
-                let (sync, next, w, x) = (&sync, &next, &w, &x);
+                let (sync, next, w, x, inputs) = (&sync, &next, &w, &x, &inputs);
                 scope.spawn(move || {
                     let mut y = [0.; 48];
                     let mut rows = [0.; 4096];
-                    let mut multi = [[0f32; 4096]; 3];
-                    let ptrs = x.each_ref().map(|v| v.as_ptr());
+                    let mut multi = [[0f32; 4096]; 8];
+                    let ptrs = inputs.each_ref().map(|v| v.as_ptr());
                     for r in 0..samples + 3 {
                         for j in 0..modes {
                             let variant = (r + j) % modes;
-                            let mode = if scheduling { 18 } else { variant };
+                            let mode = if overlap && variant == 5 {
+                                15
+                            } else if scheduling {
+                                18
+                            } else {
+                                variant
+                            };
                             sync.wait();
                             let mut local = [0u32; 256];
-                            let (tasks, total) = if scheduling && variant == 5 {
+                            let (tasks, total) = if scheduling && !overlap && variant == 5 {
                                 let n = super::single_waves(
                                     black_box(&counts),
                                     tiles as u32,
@@ -1222,6 +1246,7 @@ fn profile_queue() {
                                             continue;
                                         }
                                     }
+                                    assert!(!overlap, "missing full-span kernel");
                                     let groups = (mode == 7 && counts[a] == 1)
                                         .then(|| prepare::<K, G, 5>(&x[0]));
                                     for t in part * tiles / parts as usize
@@ -1276,6 +1301,12 @@ fn profile_queue() {
                 t.sort_by(f64::total_cmp);
                 t[17]
             });
+            if overlap {
+                let mb = (experts * tiles * K * 272) as f64 / 1e6;
+                println!("overlap37 K={K} workers={threads} partitions={partitions} jobs={total} scan_ms={:.4} scan_gbs={:.2} projection_ms={:.4} projection_gbs={:.2} control_ms={:.4} div2_ms={:.4} div4_ms={:.4} taper_ms={:.4}",
+                    med[5], mb / med[5], med[0], mb / med[0], med[4], med[1], med[2], med[3]);
+                return;
+            }
             if width == 1 {
                 println!("waves K={K} threads={threads} partitions={partitions} base={:.4} waves={:.4} control={:.4}", med[0],med[5],med[4]);
             }
@@ -1301,6 +1332,11 @@ fn profile_queue() {
         thread::available_parallelism().unwrap().get().min(4) as u32,
         32,
     ] {
+        if std::env::var_os("QROX_PROFILE_OVERLAP").is_some() {
+            bench::<24, 6>(8, partitions);
+            bench::<128, 32>(8, partitions);
+            continue;
+        }
         for mixed in [1, 0, 2, 3] {
             if mixed > 1 && partitions != 32 {
                 continue;
