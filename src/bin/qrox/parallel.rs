@@ -101,6 +101,7 @@ thread_local! {
     pub static GDN_ALIGN6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static VERIFY_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(64)};
     pub static TAIL_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+    pub static HEAD_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     pub static Q8_TASKS: std::cell::Cell<usize> = const {std::cell::Cell::new(2)};
     pub static GROUP_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_PAIRS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -2242,6 +2243,22 @@ pub fn trimmed_greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Resu
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let width = x.len() / N;
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    if let rows @ (2 | 3) = HEAD_ROWS.get()[N - 2] {
+        // Pack once per verification, outside the parallel vocabulary scan.
+        let packed: Vec<_> = q8::packed::pack_columns::<N>(x).collect();
+        let kernel = match rows {
+            2 => q8::packed::apply_columns::<2, N>,
+            _ => q8::packed::apply_columns::<3, N>,
+        };
+        return winners::<N, 256>(w, width, |tile, y| kernel(tile, &packed, y));
+    }
     winners::<N, 256>(w, width, |tile, y| q8::matvec_columns(tile, x, y))
 }
 
@@ -2519,7 +2536,7 @@ fn trimmed_head_matches_six() {
 #[test]
 #[ignore = "synthetic Q8 output layer for two to five live DFlash positions"]
 fn profile_trimmed_head() {
-    compare_trimmed_head(131072, 16);
+    compare_trimmed_head(248320, 18);
 }
 #[cfg(test)]
 fn compare_trimmed_head(rows: usize, rounds: usize) {
@@ -2539,38 +2556,48 @@ fn compare_trimmed_head(rows: usize, rounds: usize) {
         .num_threads(4)
         .build()
         .unwrap();
-    let mut samples: [Vec<u128>; 7] = Default::default();
+    // Six raw, six packed, then widths 2..5 for each of raw, two and three rows.
+    const MODES: usize = 14;
+    let mut samples: [Vec<u128>; MODES] = Default::default();
     for round in 0..rounds {
         let x: Vec<_> = (0..384).map(|_| block()).collect();
-        let mut results = [[0; 6]; 7];
+        let mut results = [[0; 6]; MODES];
         pool.install(|| {
             let prior = PACK_MIN_ROWS.get();
-            for offset in 0..7 {
-                let mode = (round + offset) % 7;
+            let prior_rows = HEAD_ROWS.get();
+            for offset in 0..MODES {
+                let mode = (round + offset) % MODES;
                 PACK_MIN_ROWS.set(if mode == 1 { 0 } else { usize::MAX });
+                HEAD_ROWS.set(
+                    [match mode {
+                        0..=5 => 0,
+                        6..=9 => 2,
+                        _ => 3,
+                    }; 4],
+                );
                 let start = std::time::Instant::now();
                 match mode {
-                    2 => results[mode][..2].copy_from_slice(&greedy::<2>(&w, &x[..128]).unwrap()),
-                    3 => results[mode][..3]
-                        .copy_from_slice(&trimmed_greedy::<3>(&w, &x[..192]).unwrap()),
-                    4 => results[mode][..4]
-                        .copy_from_slice(&trimmed_greedy::<4>(&w, &x[..256]).unwrap()),
-                    5 => results[mode][..5]
-                        .copy_from_slice(&trimmed_greedy::<5>(&w, &x[..320]).unwrap()),
-                    6 => results[mode][..2]
+                    0 | 1 => results[mode] = greedy::<6>(&w, &x).unwrap(),
+                    2 | 6 | 10 => results[mode][..2]
                         .copy_from_slice(&trimmed_greedy::<2>(&w, &x[..128]).unwrap()),
-                    _ => results[mode] = greedy::<6>(&w, &x).unwrap(),
+                    3 | 7 | 11 => results[mode][..3]
+                        .copy_from_slice(&trimmed_greedy::<3>(&w, &x[..192]).unwrap()),
+                    4 | 8 | 12 => results[mode][..4]
+                        .copy_from_slice(&trimmed_greedy::<4>(&w, &x[..256]).unwrap()),
+                    _ => results[mode][..5]
+                        .copy_from_slice(&trimmed_greedy::<5>(&w, &x[..320]).unwrap()),
                 }
                 if round >= 4 {
                     samples[mode].push(start.elapsed().as_micros());
                 }
             }
+            HEAD_ROWS.set(prior_rows);
             PACK_MIN_ROWS.set(prior);
         });
         assert_eq!(results[0], results[1]);
-        assert_eq!(results[2], results[6]);
-        for n in 2..=5 {
-            assert_eq!(results[0][..n], results[n][..n]);
+        for (mode, result) in results.iter().enumerate().skip(2) {
+            let n = 2 + (mode - 2) % 4;
+            assert_eq!(results[0][..n], result[..n], "mode={mode}");
         }
     }
     if rounds > 4 {
@@ -2578,7 +2605,7 @@ fn compare_trimmed_head(rows: usize, rounds: usize) {
             v.sort_unstable();
             (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2
         });
-        println!("head_rows={rows} six_packed_pair_three_four_five_repeatpair_us={medians:?}");
+        println!("head_rows={rows} six_packed_raw2to5_rows2_rows3_us={medians:?}");
     }
 }
 

@@ -390,6 +390,18 @@ pub fn run(
                 .ok_or_else(invalid)
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let head_rows = std::env::var("QROX_Q8_HEAD_ROWS")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|s| {
+            match s {
+                "auto" => None,
+                _ => crate::parallel::tail_policy(s, NATIVE_VNNI),
+            }
+            .map(|policy| (s.to_owned(), policy))
+            .ok_or_else(invalid)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let single_rows = std::env::var("QROX_SINGLE_Q8")
         .unwrap_or_else(|_| {
             if apple_dot {
@@ -1029,6 +1041,8 @@ pub fn run(
         let score_rows = verify_rows[round % verify_rows.len()];
         let (ref label, tail) = tail_rows[round % tail_rows.len()];
         println!("q8_tail_rows={label}");
+        let (ref head_label, head_policy) = head_rows[round % head_rows.len()];
+        println!("q8_head_rows={head_label}");
         let tasks = q8_tasks[round % q8_tasks.len()];
         println!("q8_tasks={tasks}");
         let single = single_rows[round % single_rows.len()];
@@ -1276,6 +1290,7 @@ pub fn run(
             crate::parallel::VERIFY_ROWS.set(score_rows);
             crate::parallel::Q8_TASKS.set(tasks);
             crate::parallel::TAIL_ROWS.set(tail);
+            crate::parallel::HEAD_ROWS.set(head_policy);
             crate::parallel::GDN_ZMM4.set(zmm4);
             crate::parallel::GDN_ALIGN6.set(align6);
             crate::parallel::EXPAND_Q8.set(expand);
@@ -5706,7 +5721,7 @@ impl Model {
         if let Some((panels, true)) = &self.head16 {
             return crate::parallel::vnni::panel_two(panels, x);
         }
-        crate::parallel::greedy::<2>(&self.out.blocks, x)
+        crate::parallel::trimmed_greedy::<2>(&self.out.blocks, x)
     }
 
     fn verify_head<const N: usize>(
