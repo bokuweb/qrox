@@ -10,6 +10,7 @@ set -eo pipefail
   if [[ "${MTP_GDN:-false}" == true ]] && grep -qw avx512_vnni /proc/cpuinfo && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
     echo "::notice::Non-EPYC AVX-512 runner: checking GDN correctness only, skipping AMD timing"
     export RUSTFLAGS="-C target-cpu=native"
+    cargo test --release --locked --lib dual_matches_columns | grep 'dual_matches_columns .* ok'
     cargo test --release --locked --bin qrox fused_convolution_and_packing_match_each_step | grep 'fused_convolution_and_packing_match_each_step .* ok'
     if [[ "${MTP_EXPERTS:-false}" == true ]]; then
       cargo test --release --locked --bin qrox split_experts_match_full_rows | grep 'split_experts_match_full_rows .* ok'
