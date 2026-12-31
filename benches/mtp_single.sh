@@ -50,6 +50,7 @@ run_mode() (
     fi
     if [[ $compare_combined == 1 ]]; then
         export QROX_MTP_REJECT_HEAD=0 QROX_MTP_PAIR_HEAD=0 QROX_MTP_SHARED_ROWS=0
+        export QROX_TILED_HEAD=1 QROX_DRAFT_HEAD_COLUMNS=1 QROX_HEAD_PANEL6=0 QROX_HEAD_COARSE=0
         if [[ $mode == mtp_cut_split ]]; then export QROX_MTP_REJECT_HEAD=1; fi
         if [[ $mode == mtp_* ]]; then export QROX_MTP_END=1; fi
     fi
@@ -234,6 +235,12 @@ run_mode() (
     fi
     if [[ $mode == mtp_panel* ]]; then
         grep -Eq '^gdn_pair_rows=.* input_calls=[1-9][0-9]* output_calls=[1-9]' "$dir/log"
+    fi
+    if [[ $compare_combined == 1 && $mode == mtp* ]]; then
+        grep -Eq '^trimmed_head_width=2 calls=[1-9]' "$dir/log" || {
+            echo "mode=$mode missing two-column verification" >&2
+            exit 1
+        }
     fi
     if [[ $mode == mtp_panel_raw ]]; then
         grep 'gdn_out16=false gdn_panel6=false$' "$dir/log"

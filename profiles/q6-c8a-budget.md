@@ -1284,3 +1284,28 @@ M1 Pro では Q4_K_M 第0層の実重みと合成入力で、採択長を変え�
 合成試験は `gh workflow run rust-q8.yml -f mtp_experts=true -f mtp_defaults=true`、
 実モデルは `QROX_COMPARE_MTP_GROUP_SPLIT=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"`。
 実モデルの c8a.8xlarge での llama.cpp 比は未測定。
+
+### 1候補の最適化を併用した場合
+
+[EPYC 9V74、4スレッドの合成試験](https://github.com/bokuweb/qrox/actions/runs/52956576740/attempts/3)。
+41トークン入力、112生成。同じExpertに集まりやすい合成重みを使用した。
+下表は往復2回の平均で、時間はMTP検証ループ内の累積ミリ秒。全10試行で生成IDが一致した。
+
+| Rust単独生成 | tok/s | 採択/提案 | ドラフト | 本体検証 | 語彙計算 | 復元 |
+|---|---:|---:|---:|---:|---:|---:|
+| 投機なし | 9.60 | — | — | — | — | — |
+| 1候補、粗い語彙探索2ビット | 12.75 | 44/63 | 549 | 6641 | 996 | 64 |
+| ＋末尾まで検証 | 12.95 | 46/65 | 573 | 6836 | 1043 | 66 |
+| ＋GDNの2位置専用処理、Expert分割とスタック使用 | 13.32 | 46/65 | 570 | 6618 | 1031 | 65 |
+| ＋棄却確定時に後続列を省略 | 13.39 | 46/65 | 564 | 6587 | 1020 | 64 |
+
+最終構成は従来の1候補より約5.1%速かった。末尾検証ありの3構成では
+複数位置で共有したExpertのグループ数も各9073で一致した。
+各回19件の棄却で後続列の約229万〜241万行を省略したが、最後の差は試行間の変動より小さい。
+本体検証が上記4区間の約80%を占める。既定値は変更していない。
+実モデルでの標準llama.cpp比は未測定。
+
+```sh
+gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true -f mtp_end=true
+QROX_COMPARE_MTP_COMBINED=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
+```
