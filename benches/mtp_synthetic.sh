@@ -182,6 +182,12 @@ trap 'rm -rf "$dir"' EXIT
     modes=(plain twobothrouteple1 twobothrouteple3 twobothroutepleauto twobothrouteplebackoff5
            twobothrouteplebackoff5 twobothroutepleauto twobothrouteple3 twobothrouteple1 plain_end)
   fi
+  if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_SUFFIX:-false}" == true ]]; then
+    cargo test --release --locked --lib six_matches_independent_columns | grep 'six_matches_independent_columns .* ok'
+    QROX_COMPARE_GDN_PREFIX=1 QROX_SCAN_COMMIT=1 cargo test --release --locked --bin qrox profile_live_gdn -- --ignored --nocapture | grep 'profile_live_gdn .* ok'
+    modes=(plain twobothrouteple1 twobothrouteple3 twobothroutepleprefix3 twobothrouteple4 twobothroutepleprefix4
+           twobothroutepleprefix4 twobothrouteple4 twobothroutepleprefix3 twobothrouteple3 twobothrouteple1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
     export QROX_MTP_END=0
     if [[ "$mode" == twogdnend* ]]; then export QROX_MTP_END=1; fi
@@ -274,9 +280,17 @@ trap 'rm -rf "$dir"' EXIT
       export QROX_GDN_PREFIX=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1
       if [[ "$mode" == *backoff5 ]]; then export QROX_MTP_BACKOFF=1; fi
     fi
+    if [[ "$mode" == *prefix[34] ]]; then export QROX_GDN_PREFIX=1; fi
     export QROX_MTP_REJECT_HEAD=0
     if [[ "$mode" == *reject? ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+    if [[ "$mode" == *prefix[34] ]]; then
+      grep -q ' gdn_prefix=true$' "$dir/$mode.log"
+      for variant in "${mode/prefix/}" "$mode"; do
+        grep '^mtp_calls=' "$dir/$variant.log" | cut -d']' -f1 > "$dir/$variant.counts"
+      done
+      diff "$dir/${mode/prefix/}.counts" "$dir/$mode.counts"
+    fi
     if [[ "$mode" == *backoff5 ]]; then
       grep -E '^mtp_backoff_calls=\[[1-9][0-9]*, [1-9]' "$dir/$mode.log"
     fi

@@ -1373,6 +1373,16 @@ mod tests {
             assert_eq!(a[..3], b[..3]);
             assert_eq!(a[3..], [17.; 3]);
         }
+        assert!(matvec_prefix::<4, 6>(&w, &x[..20], &mut padded));
+        for (a, b) in padded.iter().zip(y) {
+            assert_eq!(a[..4], b[..4]);
+            assert_eq!(a[4..], [17.; 2]);
+        }
+        assert!(matvec_prefix::<5, 6>(&w, &x[..25], &mut padded));
+        for (a, b) in padded.iter().zip(y) {
+            assert_eq!(a[..5], b[..5]);
+            assert_eq!(a[5], 17.);
+        }
         assert!(!matvec_prefix::<7, 6>(&w, &w, &mut padded));
         assert!(!matvec_prefix::<3, 6>(&w, &x[..14], &mut padded));
         #[cfg(any(

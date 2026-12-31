@@ -1931,7 +1931,7 @@ impl Layer {
 
     #[cfg(feature = "runtime")]
     fn direct_prefix(&self, live: usize) -> bool {
-        (2..=3).contains(&live)
+        (2..=5).contains(&live)
             && crate::parallel::GDN_PREFIX.get()
             && crate::parallel::TAIL_ROWS.get()[live - 2] == 0
             && !self.qkvz.blocks.is_empty()
@@ -4445,7 +4445,7 @@ fn profile_prefixes(model: &Layer) {
         .map(|s| s.parse::<usize>().unwrap());
     assert!(!prefix || (!scan && compare_rows.is_none()));
     for direct in [false, true] {
-        for live in 2..=if prefix { 3 } else { 5 } {
+        for live in 2..=5 {
             let mut caches: [[[Cache; 1]; 1]; 2] = Default::default();
             let mut saved = [Vec::new(), Vec::new()];
             let mut times: [Vec<u128>; 2] = Default::default();

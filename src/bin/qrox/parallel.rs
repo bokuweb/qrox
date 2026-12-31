@@ -1215,6 +1215,8 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
         },
         2 => q8::matvec_prefix::<2, 6>,
         3 => q8::matvec_prefix::<3, 6>,
+        4 => q8::matvec_prefix::<4, 6>,
+        5 => q8::matvec_prefix::<5, 6>,
         _ => unreachable!(),
     };
     assert!(split(w, inputs, out, width, kernel));
