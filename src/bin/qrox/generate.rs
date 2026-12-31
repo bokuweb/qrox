@@ -101,6 +101,18 @@ impl DraftRate {
         };
     }
 
+    // A bypass still ran the MTP drafter, so charge the whole step to
+    // speculation. Only unassisted tokens can establish a plain baseline.
+    fn scalar(&mut self, lanes: usize, elapsed: Duration, bypass: bool) -> usize {
+        if bypass {
+            debug_assert_eq!(lanes, 1);
+            self.verify([1], elapsed)
+        } else {
+            self.plain(lanes, elapsed);
+            0
+        }
+    }
+
     fn verify<const N: usize>(&mut self, keep: [usize; N], elapsed: Duration) -> usize {
         // Compare useful tokens, including corrections. The shortest row
         // sets the cursor advance, but other rows can commit more tokens.
@@ -6825,6 +6837,8 @@ impl Model {
         let mut mtp_verify = Duration::ZERO;
         let mut mtp_logits = Duration::ZERO;
         let mut mtp_recovery = Duration::ZERO;
+        let mut bypass_draft = Duration::ZERO;
+        let mut bypass_decode = Duration::ZERO;
         let mut mtp_record_hits = 0;
         let mut mtp_costs = [MtpCost::default(); 4];
         let mut mtp_committed = 0usize;
@@ -7018,6 +7032,7 @@ impl Model {
             let mut suffix_batch = false;
             let mut learned_batch = false;
             let mut mtp_depth = mtp_limit;
+            let mut bypass_start = None;
             let mut history_extended = false;
             let mut mtp_cost_index = None;
             let mut proposal_elapsed = Duration::ZERO;
@@ -7238,6 +7253,10 @@ impl Model {
                                 (ids, mtp::UNSCORED)
                             });
                             proposal_elapsed = begin.elapsed();
+                            if proposal.is_none() {
+                                bypass_draft += proposal_elapsed;
+                                bypass_start = Some(Instant::now());
+                            }
                             proposal
                         } else if let (Some(state), Some(weights)) =
                             (draft.as_mut(), self.drafter.as_ref())
@@ -8200,8 +8219,14 @@ impl Model {
                 seq[i].push(next[i]);
             }
             times[3] += timer.elapsed();
+            if let Some(t) = bypass_start {
+                bypass_decode += t.elapsed();
+            }
             if let Some(t) = clock {
-                rate.plain(N, t.elapsed());
+                let delay = rate.scalar(N, t.elapsed(), bypass_start.is_some());
+                if delay > 0 {
+                    resume = resume.max(pos + delay);
+                }
             }
             if pos == prompt {
                 elapsed = start.elapsed();
@@ -8250,6 +8275,7 @@ impl Model {
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if let Some((state, _)) = &mtp {
             state.report();
+            println!("mtp_bypass_proposal_ms={:.2} mtp_bypass_decode_ms={:.2}", ms(bypass_draft), ms(bypass_decode));
             println!("mtp_end={mtp_end} calls={mtp_end_calls}");
             println!("mtp_record={} hits={mtp_record_hits}", execution.mtp_record);
             for (kind, c) in ["full", "reject", "history_full", "history_reject"]
@@ -10420,4 +10446,17 @@ fn replay_online_fields(input: &[u64], output: &[u64], map: &fields::Pieces) {
         println!("online moved={moved} {before:?} -> {after:?}");
         assert!(after.0 < before.0 && after.1 <= before.1);
     }
+}
+
+#[test]
+fn bypass_cost_counts_against_speculation_only() {
+    let mut rate = DraftRate::default();
+    assert_eq!(rate.scalar(1, Duration::from_millis(10), false), 0);
+    assert_eq!(rate.scalar(1, Duration::from_millis(14), true), 0);
+    assert_eq!(rate.verify([2], Duration::from_millis(17)), 0);
+    assert_eq!(rate.scalar(1, Duration::from_millis(13), true), 12);
+    assert_eq!(rate.plain_ns, 10_000_000.);
+    assert_eq!(rate.batches, 0);
+    assert_eq!(rate.scalar(1, Duration::from_millis(18), false), 0);
+    assert_eq!(rate.plain_ns, 11_000_000.);
 }
