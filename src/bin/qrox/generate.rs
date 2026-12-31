@@ -344,7 +344,7 @@ const LIVE_OPTIONS: [&str; 4] = [
     "QROX_LIVE_COLUMNS",
 ];
 
-// Only the fixed one-token, two-bit draft was profiled as a complete configuration.
+// Two-bit MTP wins with live scheduling for one or two fixed proposals on EPYC.
 // An explicit switch keeps all other switches at their historical defaults.
 fn live_default(
     amd_vnni: bool,
@@ -354,7 +354,7 @@ fn live_default(
     configured: impl Fn(&str) -> bool,
 ) -> &'static str {
     if amd_vnni
-        && drafts == [1]
+        && matches!(drafts, [1] | [2])
         && adaptive == [false]
         && bits == 2
         && !LIVE_OPTIONS.into_iter().any(configured)
@@ -423,9 +423,19 @@ fn automatic_live_only_for_profiled_mtp() {
     for key in ["QROX_LIVE_ROUTER", "QROX_LIVE_PLE"] {
         assert_eq!(live_pair_default("1", |k| k == key), "0");
     }
-    assert_eq!(live_default(true, &[1], &[false], 2, |_| false), "1");
+    for depth in [1, 2] {
+        assert_eq!(live_default(true, &[depth], &[false], 2, |_| false), "1");
+        for key in LIVE_OPTIONS {
+            assert_eq!(live_default(true, &[depth], &[false], 2, |k| k == key), "0");
+        }
+    }
     for (amd, draft, adaptive, bits) in [
         (false, 1, false, 2),
+        (false, 2, false, 2),
+        (true, 2, true, 2),
+        (true, 2, false, 4),
+        (true, 4, false, 2),
+        (true, 5, false, 2),
         (true, 0, false, 2),
         (true, 3, false, 2),
         (true, 1, true, 2),
@@ -437,9 +447,7 @@ fn automatic_live_only_for_profiled_mtp() {
             "0"
         );
     }
-    for key in LIVE_OPTIONS {
-        assert_eq!(live_default(true, &[1], &[false], 2, |k| k == key), "0");
-    }
+    assert_eq!(live_default(true, &[1, 2], &[false], 2, |_| false), "0");
     assert_eq!(live_default(true, &[1, 3], &[false], 2, |_| false), "0");
 }
 
@@ -1070,7 +1078,7 @@ pub fn run(
         _ => return Err(invalid()),
     };
     let live = live_default(
-        NATIVE_VNNI && fixed_default == "1",
+        NATIVE_VNNI && fixed_default == "1" && mtp_backoff == [false],
         &mtp_draft,
         &adaptive_mtp,
         mtp_coarse,
