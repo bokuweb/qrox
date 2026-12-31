@@ -4,7 +4,7 @@ use qrox::q8::{matvec, Block};
 use std::io::{self, Read, Seek};
 
 // Nonnegative FP32 to FP16, round-to-nearest-even, including subnormals.
-fn scale_bits(x: f32) -> u16 {
+pub(super) fn scale_bits(x: f32) -> u16 {
     let bits = x.to_bits();
     if bits >= 0x47800000 {
         return 0x7c00;

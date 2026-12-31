@@ -484,6 +484,15 @@ pub fn run(
         .unwrap_or_else(|_| "8".into())
         .parse::<usize>()
         .map_err(|_| invalid())?;
+    if std::env::var_os("QROX_ISOLATE_LAYERS").is_some() {
+        if six || count != 1 || std::env::var_os("QROX_REFERENCE").is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "layer isolation requires one sequence, QROX_PREDICT=1 and QROX_REFERENCE",
+            ));
+        }
+        eprintln!("diagnostic replay with reference layer inputs, not a generation benchmark");
+    }
     if count == 0
         || ids
             .iter()
@@ -1140,6 +1149,7 @@ pub fn run(
     };
     let split_tail = live_split && flags("QROX_MTP_SPLIT_TAIL", "0")? == [true];
     let stack_pair = group_split == 4 && flags("QROX_MTP_STACK_PAIR", "0")? == [true];
+    let local_pair = stack_pair && split_tail && flags("QROX_MTP_LOCAL_PAIR", "0")? == [true];
     let pair_two = match (use_mtp, std::env::var("QROX_MTP_Q6_TWO").as_deref()) {
         (false, _) | (_, Err(std::env::VarError::NotPresent)) | (_, Ok("off")) => [false; 2],
         (_, Ok("gate")) if stack_pair => [true, false],
@@ -1624,6 +1634,7 @@ pub fn run(
             crate::moe::LIVE_GROUP_SPLIT.set(group_split);
             crate::moe::LIVE_SPLIT_TAIL.set(split_tail);
             crate::moe::LIVE_STACK_PAIR.set(stack_pair);
+            crate::moe::LIVE_LOCAL_PAIR.set(local_pair);
             crate::moe::LIVE_Q6_TWO.set(pair_two);
             crate::moe::LIVE_EXPERT_PROFILE.set(live_profile.then(Default::default));
             SKIPPED_INPUTS.set(0);
@@ -2162,6 +2173,7 @@ pub fn run(
                 total.routed_tail.as_secs_f64() * 1e3
             );
             println!("mtp_stack_pair={stack_pair}");
+            println!("mtp_local_pair={local_pair}");
             println!("mtp_q6_two_gate={} down={}", pair_two[0], pair_two[1]);
             println!("mtp_group_split={group_split} multi_groups={}", total.groups - total.singletons);
             println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
@@ -6477,8 +6489,10 @@ impl Model {
         } else {
             None
         };
+        let isolate = reference.is_some() && std::env::var_os("QROX_ISOLATE_LAYERS").is_some();
+        let stride = if isolate { seq_prompt * 32768 } else { 32768 };
         if let Some(bytes) = &reference {
-            if bytes.len() != self.layers.len() * 8192 * 4 {
+            if (isolate && pos != 0) || bytes.len() != self.layers.len() * stride {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "wrong QROX_REFERENCE size",
@@ -6626,7 +6640,8 @@ impl Model {
                 }
             }
             if let Some(bytes) = &reference {
-                let row = &bytes[l * 32768..(l + 1) * 32768];
+                let rows = &bytes[l * stride..(l + 1) * stride];
+                let row = &rows[stride - 32768..];
                 let mut err = 0.;
                 let mut norm = 0.;
                 for (x, y) in tile.last().unwrap().0[0]
@@ -6639,6 +6654,14 @@ impl Model {
                     norm += y * y;
                 }
                 eprintln!("layer={l} rel_l2={:.8}", (err / norm).sqrt());
+                // Diagnostic replay only. Feed each layer the reference inputs.
+                if isolate && l + 1 < self.layers.len() {
+                    for ((x, _), src) in tile.iter_mut().zip(rows.chunks_exact(32768)) {
+                        for (v, bytes) in x[0].as_flattened_mut().iter_mut().zip(src.chunks_exact(4)) {
+                            *v = f32::from_le_bytes(bytes.try_into().unwrap());
+                        }
+                    }
+                }
             }
         }
 

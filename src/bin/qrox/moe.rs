@@ -533,6 +533,7 @@ thread_local! {
     pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
     pub(super) static LIVE_SPLIT_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_Q6_TWO: std::cell::Cell<[bool; 2]> = const {std::cell::Cell::new([false; 2])};
+    pub(super) static LIVE_LOCAL_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_STACK_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_GROUP_SPLIT: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static LIVE_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -994,6 +995,27 @@ fn pair_rows<const K: usize, const R: usize>(
 }
 
 #[cfg(feature = "runtime")]
+fn local_pair(
+    [gate, up, down]: &[Matrix; 3],
+    q: &[[Input; 8]; 2],
+    out: &mut [[f32; 2048]; 2],
+    wide: bool,
+    two: [bool; 2],
+) {
+    // While whole Experts are queued, one worker can own both tokens
+    // through all three projections without nested joins or scratch copies.
+    let mut a = [[0.; 512]; 2];
+    let mut b = [[0.; 512]; 2];
+    pair_rows(gate, &gate.1, q, &mut a, wide, two[0]);
+    pair_rows(up, &up.1, q, &mut b, wide, two[0]);
+    let h = std::array::from_fn(|i| {
+        crate::silu::apply(&mut a[i], &b[i]);
+        std::array::from_fn::<_, 2, _>(|j| quant(&a[i].as_chunks::<256>().0[j]))
+    });
+    pair_rows(down, &down.1, &h, out, wide, two[1]);
+}
+
+#[cfg(feature = "runtime")]
 fn quarter_pair(
     [gate, up, down]: &[Matrix; 3],
     q: &[[Input; 8]; 2],
@@ -1441,6 +1463,7 @@ fn dispatch_groups(
     let split_single = split_live || (inputs.len() == 6 && SIX_SPLIT.get());
     let two = LIVE_Q6_TWO.get();
     let stack_pair = live_parts == 4 && LIVE_STACK_PAIR.get();
+    let local = stack_pair && LIVE_LOCAL_PAIR.get();
     let apply_job = |(g, dst): ExpertGroup<'_>, finish: bool| {
         let weights = &experts[g[0].0];
         // A singleton has no other activations to share weights with.
@@ -1481,6 +1504,12 @@ fn dispatch_groups(
         let remaining = AtomicUsize::new(groups.len());
         groups.into_par_iter().with_max_len(1).for_each(|(g, dst)| {
             let left = remaining.fetch_sub(1, Ordering::Relaxed);
+            if local && left > workers && g.len() == 2 {
+                if let Some(q) = consecutive_inputs(g, inputs) {
+                    local_pair(&experts[g[0].0], q.try_into().unwrap(), dst.try_into().unwrap(), wide, two);
+                    return;
+                }
+            }
             if left > workers {
                 group_run(&experts[g[0].0], g, inputs, dst, wide, false);
             } else if left > workers.div_ceil(4) && live_parts == 4 && g.len() > 1 {
@@ -2835,6 +2864,7 @@ fn tail_split_preserves_pair_rows() {
         let jobs = [(0, 0), (0, 8)];
         let mut expected = [[0.; 2048]; 2];
         group_run(&weights, &jobs, &inputs, &mut expected, false, false);
+        LIVE_LOCAL_PAIR.set(true);
         LIVE_SPLIT_TAIL.set(true);
         LIVE_GROUP_SPLIT.set(4);
         LIVE_STACK_PAIR.set(true);

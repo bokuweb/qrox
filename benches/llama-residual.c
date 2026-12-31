@@ -7,6 +7,8 @@
 
 static float last[40][8192];
 static bool seen[40];
+static float *all;
+static int width;
 
 static bool capture(struct ggml_tensor *t, bool ask, void *unused) {
     (void) unused;
@@ -20,6 +22,11 @@ static bool capture(struct ggml_tensor *t, bool ask, void *unused) {
     // Each microbatch overwrites the previous one. Unscored batches may
     // have an empty last layer when only the final position needs logits.
     memcpy(last[layer], (float *) t->data + ggml_nelements(t) - 8192, sizeof last[layer]);
+    if (all) {
+        int rows = ggml_nelements(t) / 8192;
+        if (rows != width && !(layer == 39 && rows == 1)) abort();
+        memcpy(all + ((layer + 1) * width - rows) * 8192, t->data, rows * sizeof last[layer]);
+    }
     seen[layer] = true;
     return true;
 }
@@ -33,6 +40,12 @@ int main(int argc, char **argv) {
         ids[n++] = id;
     }
     if (!feof(stdin) || n == 0) return 1;
+    if (getenv("QROX_ISOLATE_LAYERS")) {
+        if (n > 512) return 1;
+        width = n;
+        all = calloc(n, sizeof last);
+        if (!all) return 1;
+    }
     llama_backend_init();
     struct llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
@@ -57,7 +70,10 @@ int main(int argc, char **argv) {
     }
     printf("best=%d %.6f second=%d %.6f\n", best, x[best], second, x[second]);
     FILE *out = fopen(argv[2], "wb");
-    if (!out || fwrite(last, sizeof last, 1, out) != 1 || fclose(out)) return 4;
+    size_t count = all ? n : 1;
+    const void *data = all ? (void *) all : (void *) last;
+    if (!out || fwrite(data, sizeof last, count, out) != count || fclose(out)) return 4;
+    free(all);
     llama_free(ctx);
     llama_model_free(m);
     llama_backend_free();

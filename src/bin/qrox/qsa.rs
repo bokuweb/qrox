@@ -240,6 +240,79 @@ fn rotation(pos: usize) -> Rotation {
     r
 }
 
+// Match the input precision of CPU Flash Attention for diagnostic replays.
+// Storage and accumulation remain f32.
+static FLASH_INPUTS: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("QROX_QSA_FLASH_INPUTS").as_deref() == Ok("1"));
+
+fn round_flash_inputs(row: &mut [f32]) {
+    let (chunks, tail) = row.as_chunks_mut::<8>();
+    assert!(tail.is_empty());
+    for chunk in chunks {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use core::arch::aarch64::*;
+            let p = chunk.as_mut_ptr();
+            let mut lo = vld1q_f32(p);
+            let mut hi = vld1q_f32(p.add(4));
+            core::arch::asm!(
+                "fcvtn {tmp:v}.4h, {lo:v}.4s",
+                "fcvtn2 {tmp:v}.8h, {hi:v}.4s",
+                "fcvtl {lo:v}.4s, {tmp:v}.4h",
+                "fcvtl2 {hi:v}.4s, {tmp:v}.8h",
+                lo = inout(vreg) lo, hi = inout(vreg) hi, tmp = out(vreg) _,
+                options(pure, nomem, nostack)
+            );
+            vst1q_f32(p, lo);
+            vst1q_f32(p.add(4), hi);
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "f16c"))]
+        unsafe {
+            use core::arch::x86_64::*;
+            let p = chunk.as_mut_ptr();
+            let h = _mm256_cvtps_ph::<0>(_mm256_loadu_ps(p));
+            _mm256_storeu_ps(p, _mm256_cvtph_ps(h));
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_feature = "f16c")
+        )))]
+        for v in chunk {
+            let h = super::shared::scale_bits(v.abs());
+            *v = qrox::q8::half(h.to_le_bytes()).copysign(*v);
+        }
+    }
+}
+
+#[test]
+fn flash_inputs_match_binary16() {
+    // Every finite half, plus both signs of the midpoint to the next half.
+    for base in (0..0x7c00u16).step_by(8) {
+        let row =
+            std::array::from_fn::<_, 8, _>(|i| qrox::q8::half((base + i as u16).to_le_bytes()));
+        let next = std::array::from_fn::<_, 8, _>(|i| {
+            if base + i as u16 == 0x7bff {
+                65536.
+            } else {
+                qrox::q8::half((base + i as u16 + 1).to_le_bytes())
+            }
+        });
+        for sign in [1., -1.] {
+            let mut actual = row.map(|v| v * sign);
+            round_flash_inputs(&mut actual);
+            assert_eq!(actual.map(f32::to_bits), row.map(|v| (sign * v).to_bits()));
+            for i in 0..8 {
+                actual[i] = sign * (row[i] + next[i]) * 0.5;
+            }
+            let expected = actual.map(|v| {
+                qrox::q8::half(super::shared::scale_bits(v.abs()).to_le_bytes()).copysign(v)
+            });
+            round_flash_inputs(&mut actual);
+            assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+        }
+    }
+}
+
 fn norm_rope(head: &mut [f32], scale: &[f32], r: &Rotation) {
     assert_eq!(head.len(), scale.len());
     let mean = head.iter().map(|v| (*v * *v) as f64).sum::<f64>() / head.len() as f64;
@@ -340,6 +413,11 @@ impl Layer {
         let r = rotation(pos);
         for h in k.chunks_exact_mut(256) {
             norm_rope(h, &self.knorm, &r)
+        }
+        let mut v = v;
+        if *FLASH_INPUTS {
+            round_flash_inputs(&mut k);
+            round_flash_inputs(&mut v);
         }
         cache.keys.push(k);
         cache.values.push(v);
@@ -511,6 +589,9 @@ impl Layer {
             let mut scores = vec![0.; n * (heads.len() / 512)];
             for head in heads.chunks_exact_mut(512) {
                 norm_rope(&mut head[..256], &self.qnorm, &r);
+                if *FLASH_INPUTS {
+                    round_flash_inputs(&mut head[..256]);
+                }
             }
             // Reuse each KV tile across the assigned heads before moving on.
             if cache.share_keys && heads.len() >= 1024 {

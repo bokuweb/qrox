@@ -283,6 +283,11 @@ trap 'rm -rf "$dir"' EXIT
            twogdndepth4 twogdndepthlive4 twogdndepthlive4 twogdndepth4 twogdndepthlive3
            twogdndepth3 twogdndepth2 twogdndepthold2 twogdndepth1 plain_end)
   fi
+  if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" != true ]]; then
+    cargo test --release --locked --bin qrox tail_split_preserves_pair_rows | grep 'tail_split_preserves_pair_rows .* ok'
+    modes=(plain twogdn1 twogdnendcutbothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutowntailbothpairsplit1
+           twogdnendcutowntailbothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
     if [[ "$mixed" == true ]]; then
       export QROX_Q45_TWO=0 QROX_Q45_SHARED_PLANES=0 QROX_Q45_COLUMNS=0
@@ -421,7 +426,9 @@ trap 'rm -rf "$dir"' EXIT
       if [[ "$mode" == twogdnendcut*split1 ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     fi
     export QROX_MTP_JOIN=routed QROX_MTP_SPLIT_TAIL=0
-    if [[ "$mode" == *tailsplit1 ]]; then export QROX_MTP_SPLIT_TAIL=1; fi
+    export QROX_MTP_LOCAL_PAIR=0
+    if [[ "$mode" == *tailsplit1 || "$mode" == *tailbothpairsplit1 ]]; then export QROX_MTP_SPLIT_TAIL=1; fi
+    if [[ "$mode" == *owntailbothpairsplit1 ]]; then export QROX_MTP_LOCAL_PAIR=1; fi
     if [[ "$join_profile" == true && "$mode" == twogdnendcut*split1 ]]; then
       export QROX_GDN_INPUT_PAIR=1
       if [[ "$mode" == *sharedsplit1 ]]; then export QROX_MTP_JOIN=shared; fi
@@ -511,6 +518,7 @@ trap 'rm -rf "$dir"' EXIT
       case "$QROX_MTP_Q6_TWO" in gate|both) gate=true ;; esac
       case "$QROX_MTP_Q6_TWO" in down|both) down=true ;; esac
       grep -qx "mtp_q6_two_gate=$gate down=$down" "$dir/$mode.log"
+      if [[ $QROX_MTP_LOCAL_PAIR == 1 ]]; then grep -qx 'mtp_local_pair=true' "$dir/$mode.log"; fi
       grep -qx "mtp_stack_pair=$stack" "$dir/$mode.log"
       if [[ "$mode" == twogdndepth5 ]]; then
         grep -x 'mtp_group_split=0 multi_groups=0' "$dir/$mode.log"

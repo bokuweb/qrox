@@ -105,3 +105,28 @@ for 58 committed tokens. In the repeat run, plain measured 11.59 and
 12.09 tok/s, rejection-only 4.89 and 8.60, and trim 10.94 and 13.29.
 The first run drifted from 1.59 to 19.22 tok/s between greedy controls.
 There is no stable advantage over ordinary Rust decode in these tests.
+
+## Flash Attention 入力精度の比較
+
+同じ story.ids の先頭9 ID と標準版の生成先頭6 ID を連結して再入力した。
+標準版の7個目は3777、次点1546。qrox の通常経路では1546だった。
+`benches/llama-residual.c` と qrox 双方に `QROX_ISOLATE_LAYERS=1` を設定し、
+標準版の各層の残差を全位置で記録して次層の入力に使った。
+単一タイルの短い入力、単独、`QROX_REFERENCE` 指定、`QROX_PREDICT=1` 専用。
+最後の層で標準版が省略した位置はゼロ埋めし、評価は最後の位置のみ。
+この診断の出力は生成性能・精度の集計から除外する。
+
+各層単独の相対 L2 誤差が最大だったのは23層目 (0始まり、0.00439)。
+標準側の KV を F32 に変更しても残差ファイルは同一だった。
+Flash Attention の直前でも K/V を半精度化するため。
+`QROX_QSA_FLASH_INPUTS=1` は qrox の正規化・回転後の Q/K と V を
+半精度へ丸め、保持と集計は引き続き F32 で行う。通常の累積誤差は
+最終層で 0.06822 → 0.06480。23層単独では 0.00566 に増えた。
+既定値は変更しない。
+
+残差注入を無効にして story.ids から64個を greedy 生成。
+半精度入力では通常、MTP 1段ともに標準版の64 IDと全て一致した。
+MTP は2回とも35回中27回採択。1入力での結果であり、他の入力や
+AMD での一致は未確認。4スレッド、後半の major fault がゼロの回でも
+平均 CPU 使用は0.65 / 0.73コア相当、通常4.17、MTP 4.55 tok/s。
+同居処理の影響が大きく、速度の判定には使わない。
