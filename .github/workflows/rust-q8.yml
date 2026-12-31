@@ -50,6 +50,10 @@ on:
         description: Compare raw and panel GDN two-position verification on EPYC
         type: boolean
         default: false
+      mtp_tail_gap:
+        description: Compare weak MTP suffix pruning on EPYC
+        type: boolean
+        default: false
       mtp_first_gap:
         description: Bypass verification of uncertain first MTP guesses on EPYC
         type: boolean
@@ -110,6 +114,7 @@ jobs:
           MTP_DEFAULTS: ${{ inputs.mtp_defaults }}
           MTP_DUAL: ${{ inputs.mtp_dual }}
           MTP_EXPERTS: ${{ inputs.mtp_experts }}
+          MTP_TAIL_GAP: ${{ inputs.mtp_tail_gap }}
           MTP_FIRST_GAP: ${{ inputs.mtp_first_gap }}
           MTP_GAP: ${{ inputs.mtp_gap }}
           MTP_GATE2: ${{ inputs.mtp_gate2 }}
@@ -139,7 +144,7 @@ jobs:
             cargo test --release --locked --bin qrox coarse::draft2 -- --include-ignored --nocapture --test-threads=1
             exit 0
           fi
-          if [[ "${{ inputs.mtp_experts }}" == true || "${{ inputs.mtp_suffix }}" == true || "${{ inputs.mtp_seed }}" == true || "${{ inputs.mtp_borrow }}" == true || "${{ inputs.mtp_gate2 }}" == true || "${{ inputs.mtp_panel2 }}" == true || "${{ inputs.mtp_first_gap }}" == true || "${{ inputs.mtp_ymm }}" == true || "${{ inputs.mtp_pair }}" == true || "${{ inputs.mtp_gap }}" == true || "${{ inputs.mtp_defaults }}" == true || "${{ inputs.mtp_gdn }}" == true || "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
+          if [[ "$MTP_TAIL_GAP" == true || "${{ inputs.mtp_experts }}" == true || "${{ inputs.mtp_suffix }}" == true || "${{ inputs.mtp_seed }}" == true || "${{ inputs.mtp_borrow }}" == true || "${{ inputs.mtp_gate2 }}" == true || "${{ inputs.mtp_panel2 }}" == true || "${{ inputs.mtp_first_gap }}" == true || "${{ inputs.mtp_ymm }}" == true || "${{ inputs.mtp_pair }}" == true || "${{ inputs.mtp_gap }}" == true || "${{ inputs.mtp_defaults }}" == true || "${{ inputs.mtp_gdn }}" == true || "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
             bash benches/mtp_synthetic.sh
             exit 0
           fi

@@ -29,6 +29,7 @@ pub(super) struct Weights {
     sparse_history: bool,
     min_gap: f32,
     first_gap: f32,
+    tail_gap: f32,
 }
 
 fn gap_setting(key: &str) -> io::Result<f32> {
@@ -117,6 +118,7 @@ impl Weights {
             shared: Shared::load(idx, r, LAYER)?,
             head: Mix::load_output(idx, r, &format!("blk.{LAYER}.nextn.hc_head"))?,
             min_gap: gap_setting("QROX_MTP_MIN_GAP")?,
+            tail_gap: gap_setting("QROX_MTP_TAIL_GAP")?,
             first_gap: gap_setting("QROX_MTP_FIRST_GAP")?,
             sparse_history: match std::env::var("QROX_MTP_SPARSE_HISTORY").as_deref() {
                 Ok("1") => true,
@@ -394,6 +396,7 @@ pub(super) struct State {
     calls: usize,
     saved_steps: usize,
     bypassed: usize,
+    pruned: usize,
     accepted: [usize; 5],
 }
 
@@ -411,6 +414,7 @@ impl State {
             calls: 0,
             saved_steps: 0,
             bypassed: 0,
+            pruned: 0,
             accepted: [0; 5],
         }
     }
@@ -487,19 +491,23 @@ impl State {
         let mut head = Duration::ZERO;
         let mut first = true;
         let mut bypass = false;
-        let (ids, used) = self.chain(
+        let mut prune = false;
+        let (mut ids, used) = self.chain(
             w,
             tokens[pos],
             depth,
             |id| model.idx.token(r, id),
             |x, can_extend| {
                 let now = Instant::now();
-                let rank_gap = (first && w.first_gap > 0.) || (can_extend && w.min_gap > 0.);
+                let rank_gap = (first && w.first_gap > 0.)
+                    || (!first && w.tail_gap > 0.)
+                    || (can_extend && w.min_gap > 0.);
                 let (id, gap) = w.next(model, x, pages.as_deref(), rank_gap)?;
                 head += now.elapsed();
                 bypass = first && gap.is_some_and(|g| g < w.first_gap);
+                prune = !first && gap.is_some_and(|g| g < w.tail_gap);
                 first = false;
-                Ok((id, !bypass && gap.is_none_or(|g| g >= w.min_gap)))
+                Ok((id, !bypass && !prune && gap.is_none_or(|g| g >= w.min_gap)))
             },
         )?;
         self.draft += start.elapsed();
@@ -519,7 +527,15 @@ impl State {
             self.bypassed += 1;
             Ok(None)
         } else {
-            Ok(Some((ids, used)))
+            // The weak row was scored and paid for, but the verifier can
+            // produce its correction as the bonus after the trusted prefix.
+            let keep = used - usize::from(prune);
+            if prune {
+                self.pruned += 1;
+                let pad = ids[keep - 1];
+                ids[keep..].fill(pad);
+            }
+            Ok(Some((ids, keep)))
         }
     }
 
@@ -567,6 +583,7 @@ impl State {
     }
 
     pub fn report(&self) {
+        println!("mtp_tail_pruned={}", self.pruned);
         println!("mtp_first_bypassed={}", self.bypassed);
         println!("mtp_gap_saved_steps={}", self.saved_steps);
         println!(
@@ -669,6 +686,7 @@ mod tests {
             sparse_history: false,
             min_gap: 0.,
             first_gap: 0.,
+            tail_gap: 0.,
         }
     }
 

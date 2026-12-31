@@ -98,7 +98,12 @@ trap 'rm -rf "$dir"' EXIT
            twobothrouteple3 twobothrouteplesplit3 twobothrouteplesplit3 twobothrouteple3
            twobothrouteplesplit2 twobothrouteple2 twogdnsplit1 twogdn1 plain_end)
   fi
+  if [[ "${MTP_TAIL_GAP:-false}" == true ]]; then
+    modes=(plain twobothrouteple1 twobothrouteple3 twobothrouteplekeep3 twobothroutepleprune3
+           twobothroutepleprune3 twobothrouteplekeep3 twobothrouteple3 twobothrouteple1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
+    export QROX_MTP_TAIL_GAP=0
     export QROX_MTP_SPLIT=0
     if [[ "$mode" == *split? ]]; then export QROX_MTP_SPLIT=1; fi
     export QROX_TRIM_SUFFIX=0
@@ -125,6 +130,8 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_GDN_INPUT_PAIR=0
     if [[ "$mode" == *pair1 ]]; then export QROX_GDN_INPUT_PAIR=1; fi
     export QROX_MTP_MIN_GAP=0
+    if [[ "$mode" == *keep3 || "$mode" == *prune3 ]]; then export QROX_MTP_MIN_GAP=0.2; fi
+    if [[ "$mode" == *prune3 ]]; then export QROX_MTP_TAIL_GAP=0.2; fi
     if [[ "$mode" == *gap3 ]]; then export QROX_MTP_MIN_GAP=2; fi
     export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0
     if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
@@ -213,6 +220,7 @@ trap 'rm -rf "$dir"' EXIT
       grep '^gdn16_pack_ms=' "$dir/$mode.log"
     fi
     if [[ "$mode" == twobothrouteplehigh1 ]]; then grep -Eq "^mtp_first_bypassed=[1-9]" "$dir/$mode.log"; fi
+    if [[ "$mode" == *prune3 ]]; then grep -Eq '^mtp_tail_pruned=[1-9]' "$dir/$mode.log"; fi
     if [[ "$mode" == *ymm1 ]]; then grep -q "^q8_tail_rows=ymm " "$dir/$mode.log"; fi
     if [[ "$mode" == *pair1 ]]; then grep '^gdn_input_pair=true$' "$dir/$mode.log"; fi
     if [[ "$mode" == *gap3 ]]; then grep -Eq '^mtp_gap_saved_steps=[1-9]' "$dir/$mode.log"; fi
