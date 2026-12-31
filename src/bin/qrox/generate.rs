@@ -36,6 +36,10 @@ fn report_usage(phase: &str, a: &libc::rusage, b: &libc::rusage, wall: Duration)
     );
 }
 
+thread_local! {
+    static BORROW_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    static BORROW_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
 // The decoder drives layers serially on its pool thread. Process-wide
 // counters include the Rayon workers that complete each synchronous FFN.
 #[cfg(unix)]
@@ -953,6 +957,7 @@ pub fn run(
         (live_gdn?, live_qsa?, live_mix?, live_columns?);
     // Keep the original four defaults independent of the newer pair's overrides.
     let pair = live_pair_default(live, |k| std::env::var_os(k).is_some());
+    let borrow_pairs = flags("QROX_BORROW_PAIR", "0")?;
     let gates2 = flags("QROX_FUSE_GATE2", gate2_default(pair, &tail_rows))?;
     let live_router = flags("QROX_LIVE_ROUTER", pair)?;
     let live_ple = flags("QROX_LIVE_PLE", pair)?;
@@ -1119,6 +1124,7 @@ pub fn run(
         println!("hc16={hc16} mix_streams={mix_streams}");
         let gate = hc16 || gates[round % gates.len()];
         let hc_panel = hc_panels[round % hc_panels.len()];
+        let borrow_pair = borrow_pairs[round % borrow_pairs.len()];
         let gate2 = gates2[round % gates2.len()];
         let gate6 = hc_panel || gates6[round % gates6.len()];
         println!("fuse_gate6={gate6} hc_panel6={hc_panel}");
@@ -1421,6 +1427,8 @@ pub fn run(
             crate::moe::SHARE_IQ4.set(iq4);
             crate::linear::MIX_STREAMS.set(mix_streams);
             crate::linear::FUSE_GATE.set(gate);
+            BORROW_PAIR.set(borrow_pair);
+            BORROW_CALLS.set(0);
             crate::linear::FUSE_GATE2.set(gate2);
             crate::linear::GATE2_CALLS.set(0);
             crate::linear::FUSE_GATE6.set(gate6);
@@ -1844,6 +1852,10 @@ pub fn run(
                 model.decode::<1>(r, table, &ids, count, execution)
             }
         })?;
+        if borrow_pair {
+            let calls: usize = pool.broadcast(|_| BORROW_CALLS.get()).into_iter().sum();
+            println!("borrow_pair_calls={calls}");
+        }
         if gate2 {
             let calls: usize = pool
                 .broadcast(|_| crate::linear::GATE2_CALLS.get())
@@ -2092,8 +2104,23 @@ fn tile_block<A: Attention, const N: usize>(
     let tail = if N == 1 && matches!(schedule, Schedule::Grouped { .. } | Schedule::Tail { .. }) {
         let (groups, tail) = tile.as_chunks_mut::<6>();
         for group in groups {
+            if matches!(
+                schedule,
+                Schedule::Tail {
+                    projection_width: 2,
+                    ..
+                }
+            ) && BORROW_PAIR.get()
+            {
+                // Each time step owns a disjoint residual. Keep the tile in place
+                // across attention and FFN, including the inactive suffix.
+                let mut rows = group.each_mut().map(|(x, _)| &mut x[0]);
+                m.step6_timed(cache, &mut rows, stages, schedule, &mut tap);
+                BORROW_CALLS.set(BORROW_CALLS.get() + 1);
+                continue;
+            }
             let mut res = std::array::from_fn(|i| group[i].0[0]);
-            m.step6_timed(cache, &mut res, stages, schedule, &mut tap);
+            m.step6_timed::<Residual>(cache, &mut res, stages, schedule, &mut tap);
             for ((x, _), r) in group.iter_mut().zip(res) {
                 x[0] = r;
             }
@@ -2145,7 +2172,7 @@ fn block<A: Attention, const N: usize>(
     if N == 1 {
         m.step_timed(&mut cache[0], &mut x[0], stages, tap)
     } else {
-        m.step6_timed(
+        m.step6_timed::<Residual>(
             cache,
             x.as_mut_slice().try_into().unwrap(),
             stages,
@@ -7791,7 +7818,7 @@ fn prefill_preserves_residuals_across_cache_updates() {
             for x in &mut expected {
                 m.step(&mut serial, x);
             }
-            m.step6_timed(
+            m.step6_timed::<Residual>(
                 std::slice::from_mut(&mut batched),
                 actual.as_mut_slice().try_into().unwrap(),
                 &mut Default::default(),

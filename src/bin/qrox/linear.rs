@@ -797,10 +797,10 @@ impl<A: Attention> Linear<A> {
             &mut None,
         );
     }
-    fn step6_timed(
+    fn step6_timed<R: std::borrow::BorrowMut<Residual> + Sync + Send>(
         &self,
         caches: &mut [A::Cache],
-        res: &mut [Residual; 6],
+        res: &mut [R; 6],
         stages: &mut [std::time::Duration; 3],
         schedule: Schedule,
         tap: &mut Tap<'_>,
@@ -884,40 +884,45 @@ impl<A: Attention> Linear<A> {
         stages[1] += after_attn - after_mix;
         f
     }
-    fn apply_ffn6(&self, res: &mut [Residual; 6], f: &[Branch; 6], _schedule: Schedule) {
+    fn apply_ffn6<R: std::borrow::BorrowMut<Residual> + Send>(
+        &self,
+        res: &mut [R; 6],
+        f: &[Branch; 6],
+        _schedule: Schedule,
+    ) {
         #[cfg(feature = "runtime")]
         if crate::parallel::active() {
             if let Schedule::Tail { finished, .. } = _schedule {
                 let live: Vec<_> = (0..6).filter(|&i| !finished[i]).collect();
                 let y = self.ffn.grouped_live(f.each_ref().map(|b| &b.input), &live);
                 for (i, row) in live.into_iter().zip(y) {
-                    f[i].combine(&mut res[i], &row);
+                    f[i].combine(res[i].borrow_mut(), &row);
                 }
                 return;
             }
             if matches!(_schedule, Schedule::Grouped { .. }) {
                 let y = self.ffn.grouped(f.each_ref().map(|b| &b.input));
                 for i in 0..6 {
-                    f[i].combine(&mut res[i], &y[i]);
+                    f[i].combine(res[i].borrow_mut(), &y[i]);
                 }
                 return;
             }
             if matches!(_schedule, Schedule::Independent) {
                 use rayon::prelude::*;
                 let ffn = &self.ffn;
-                res.par_iter_mut()
-                    .zip(f.par_iter())
-                    .for_each(|(dst, b)| b.combine(dst, &ffn.step_independent(&b.input)));
+                res.par_iter_mut().zip(f.par_iter()).for_each(|(dst, b)| {
+                    b.combine(dst.borrow_mut(), &ffn.step_independent(&b.input))
+                });
                 return;
             }
             let y = self.ffn.step6(f.each_ref().map(|b| &b.input));
             for i in 0..6 {
-                f[i].combine(&mut res[i], &y[i]);
+                f[i].combine(res[i].borrow_mut(), &y[i]);
             }
             return;
         }
         for i in 0..6 {
-            f[i].combine(&mut res[i], &self.ffn.step(&f[i].input));
+            f[i].combine(res[i].borrow_mut(), &self.ffn.step(&f[i].input));
         }
     }
 }
@@ -1375,7 +1380,7 @@ fn profile_fused_layers() {
                     set(&mut m.attn, i == 1);
                     let mut times = Default::default();
                     let start = Instant::now();
-                    m.step6_timed(
+                    m.step6_timed::<Residual>(
                         &mut cache[i],
                         results[i].as_mut_slice().try_into().unwrap(),
                         &mut times,
