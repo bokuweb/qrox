@@ -543,6 +543,7 @@ thread_local! {
     pub(super) static LIVE_JOIN: std::cell::Cell<LiveJoin> = const {std::cell::Cell::new(LiveJoin::Routed)};
     pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
     pub(super) static LIVE_DOWN8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static LIVE_QUEUE_LOCAL: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static LIVE_SPLIT_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_Q6_TWO: std::cell::Cell<[bool; 2]> = const {std::cell::Cell::new([false; 2])};
     pub(super) static LIVE_LOCAL_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1477,8 +1478,21 @@ fn dispatch_groups(
     let two = LIVE_Q6_TWO.get();
     let stack_pair = live_parts == 4 && LIVE_STACK_PAIR.get();
     let local = stack_pair && LIVE_LOCAL_PAIR.get();
+    let queue_local = if split_live { LIVE_QUEUE_LOCAL.get() } else { 0 };
     let apply_job = |(g, dst): ExpertGroup<'_>, finish: bool| {
         let weights = &experts[g[0].0];
+        // Check the executing worker, since a stolen job may have an empty
+        // deque. A stale hint only changes partitioning, never ownership.
+        if g.len() <= queue_local && rayon_core::current_thread_has_pending_tasks() == Some(true) {
+            if g.len() == 1 {
+                run(&inputs[g[0].1 / 8], std::slice::from_ref(weights), dst);
+                return;
+            }
+            if let Some(q) = consecutive_inputs(g, inputs) {
+                local_pair(weights, q.try_into().unwrap(), dst.try_into().unwrap(), wide, two);
+                return;
+            }
+        }
         // A singleton has no other activations to share weights with.
         // Let idle workers steal disjoint rows, retaining whole Q8 blocks.
         if (split_single || finish) && g.len() == 1 {
@@ -2919,6 +2933,19 @@ fn tail_split_preserves_pair_rows() {
         for pair in actual.chunks_exact(2) {
             assert!(pair.as_flattened().iter().zip(expected.as_flattened())
                 .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+        LIVE_SPLIT_TAIL.set(false);
+        for limit in [1, 2] {
+            LIVE_QUEUE_LOCAL.set(limit);
+            for width in [1, 2] {
+                actual.fill([f32::NAN; 2048]);
+                let groups = actual.chunks_exact_mut(width).map(|dst| (&jobs[..width], dst)).collect();
+                dispatch_groups(groups, std::slice::from_ref(&weights), &inputs, false, false, false, true);
+                for chunk in actual.chunks_exact(width) {
+                    assert!(chunk.as_flattened().iter().zip(expected.as_flattened())
+                        .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+                }
+            }
         }
     });
 }

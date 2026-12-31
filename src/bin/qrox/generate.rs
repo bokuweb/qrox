@@ -343,12 +343,13 @@ fn automatic_q6_respects_overrides() {
 
 // Only choose the measured four-worker layout for a fixed one-token draft.
 // An explicit split option keeps the old opt-in semantics for the entire group.
-const SPLIT_OPTIONS: [&str; 6] = [
+const SPLIT_OPTIONS: [&str; 7] = [
     "QROX_MTP_SPLIT",
     "QROX_MTP_GROUP_SPLIT",
     "QROX_MTP_STACK_PAIR",
     "QROX_MTP_SPLIT_TAIL",
     "QROX_MTP_LOCAL_PAIR",
+    "QROX_MTP_QUEUE_LOCAL",
     "QROX_MTP_Q6_TWO",
 ];
 
@@ -1183,6 +1184,16 @@ pub fn run(
     let down8_flags = flags("QROX_MTP_DOWN8", "0")?;
     let split_tail = live_split && flags("QROX_MTP_SPLIT_TAIL", "0")? == [true];
     let stack_pair = group_split == 4 && flags("QROX_MTP_STACK_PAIR", "0")? == [true];
+    let queue_limits = std::env::var("QROX_MTP_QUEUE_LOCAL")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|v| match v {
+            "0" => Ok(0),
+            "1" if live_split && !split_tail => Ok(1),
+            "2" if stack_pair && !split_tail => Ok(2),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let local_pair = stack_pair && split_tail && flags("QROX_MTP_LOCAL_PAIR", "0")? == [true];
     let pair_two = match (use_mtp, std::env::var("QROX_MTP_Q6_TWO").as_deref()) {
         (false, _) | (_, Err(std::env::VarError::NotPresent)) | (_, Ok("off")) => [false; 2],
@@ -1343,6 +1354,7 @@ pub fn run(
         let trim_residual = trim_suffix || (use_mtp && residual_flags[round % residual_flags.len()]);
         let trim_inputs = trim_suffix || (use_mtp && input_flags[round % input_flags.len()]);
         let live_split = live_split || split;
+        let queue_local = queue_limits[round % queue_limits.len()];
         let down8 = live_split && down8_flags[round % down8_flags.len()];
         let group_split = if split { 4 } else { group_split };
         #[cfg(unix)]
@@ -1722,6 +1734,7 @@ pub fn run(
             crate::moe::LIVE_DOWN8.set(down8);
             crate::moe::LIVE_GROUP_SPLIT.set(group_split);
             crate::moe::LIVE_SPLIT_TAIL.set(split_tail);
+            crate::moe::LIVE_QUEUE_LOCAL.set(queue_local);
             crate::moe::LIVE_STACK_PAIR.set(stack_pair);
             crate::moe::LIVE_LOCAL_PAIR.set(local_pair);
             crate::moe::LIVE_Q6_TWO.set(pair_two);
@@ -2302,6 +2315,7 @@ pub fn run(
             println!("mtp_stack_pair={stack_pair}");
             println!("mtp_local_pair={local_pair}");
             println!("mtp_q6_two_gate={} down={}", pair_two[0], pair_two[1]);
+            println!("mtp_queue_local={queue_local}");
             println!("mtp_group_split={group_split} multi_groups={}", total.groups - total.singletons);
             println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
                 total.calls, total.routes, total.groups, total.singletons, total.dispatch.as_secs_f64()*1e3);
