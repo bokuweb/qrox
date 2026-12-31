@@ -566,8 +566,8 @@ pub fn run(
     let gdn_outputs = flags("QROX_GDN_OUT16", "0")?;
     let panel_pair_rows = match std::env::var("QROX_GDN_PANEL2_ROWS").as_deref() {
         Ok("0") => 0,
-        Ok("16") => 16,
-        Ok("8") | Err(std::env::VarError::NotPresent) => 8,
+        Ok("16") | Err(std::env::VarError::NotPresent) => 16,
+        Ok("8") => 8,
         _ => return Err(invalid()),
     };
     let panels6 = flags("QROX_GDN_PANEL6", "0")?;
