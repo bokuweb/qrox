@@ -259,6 +259,12 @@ trap 'rm -rf "$dir"' EXIT
            twogdnendcutq5colbothpairsplit1 twogdnendcutq5planesbothpairsplit1
            twogdnendcutq5twobothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
   fi
+  if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true ]]; then
+    modes=(plain twogdn1 twogdnendcutbothpairsplit1 twogdnendcutgrain1bothpairsplit1
+           twogdnendcutgrain4bothpairsplit1 twogdnendcutgrain8bothpairsplit1
+           twogdnendcutgrain8bothpairsplit1 twogdnendcutgrain4bothpairsplit1
+           twogdnendcutgrain1bothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
     if [[ "$mixed" == true ]]; then
       export QROX_Q45_TWO=0 QROX_Q45_SHARED_PLANES=0 QROX_Q45_COLUMNS=0
@@ -345,7 +351,9 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_HEAD_COARSE=0 QROX_DRAFT_HEAD2=0 QROX_Q8_TASKS=2
     case "$mode" in
       twobothhead1) export QROX_HEAD_COARSE=1 QROX_DRAFT_HEAD2=1 ;;
-      twobothgrain1) export QROX_Q8_TASKS=1 ;;
+      twobothgrain1|*grain1both*) export QROX_Q8_TASKS=1 ;;
+      *grain4both*) export QROX_Q8_TASKS=4 ;;
+      *grain8both*) export QROX_Q8_TASKS=8 ;;
     esac
     export QROX_Q8_TAIL_ROWS=0
     if [[ "$mode" == *ymm1 ]]; then export QROX_Q8_TAIL_ROWS=ymm; fi
@@ -405,6 +413,7 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twogdnend*split1 ]]; then
       calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
       projections=$((30 * calls))
+      grep -x "q8_tasks=$QROX_Q8_TASKS" "$dir/$mode.log"
       grep "^gdn_pair_rows=.* input_calls=$projections output_calls=$projections " "$dir/$mode.log"
       grep "^gdn_conv_calls=$projections " "$dir/$mode.log"
       grep "^gdn_input_pair=$([[ $QROX_GDN_INPUT_PAIR == 1 ]] && echo true || echo false)$" "$dir/$mode.log"
