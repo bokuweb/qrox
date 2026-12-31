@@ -12,7 +12,11 @@ export QROX_DFLASH="$drafter" QROX_DFLASH_ENABLE=0,1,1,1,1,0
 export QROX_DFLASH_REJECT_HEAD=0,0,1,1,0,0 QROX_DFLASH_BACKOFF=0
 export QROX_DRAFT_TRACE=1 QROX_MTP_REJECT_HEAD=0 QROX_DRAFT_TRIM=0
 trim=${QROX_COMPARE_DFLASH_TRIM:-0}
-[[ $trim == 0 || $trim == 1 ]] || exit 2
+pack=${QROX_COMPARE_DFLASH_PACK:-0}
+[[ $trim:$pack == 0:0 || $trim:$pack == 1:0 || $trim:$pack == 0:1 ]] || exit 2
+if [[ $pack == 1 ]]; then
+    export QROX_DFLASH_REJECT_HEAD=0,1,1,1,1,0 QROX_PACK_Q8=0,0,head,head,0,0
+fi
 if [[ $trim == 1 ]]; then
     export QROX_DFLASH_REJECT_HEAD=0,1,1,1,1,0 QROX_DRAFT_TRIM=0,0,1,1,0,0
     export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1
@@ -25,7 +29,7 @@ trap 'rm -rf "$dir"' EXIT
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$dir/log"
 # Do not emit prompts or generated IDs. Keep per-trial sums separate from
 # wall time because a short final suffix may use ordinary decoding.
-awk -v trim="$trim" -v count="$QROX_PREDICT" '
+awk -v pack="$pack" -v trim="$trim" -v count="$QROX_PREDICT" '
 function fail(msg) {print msg > "/dev/stderr"; bad=1; exit 1}
 function val(name,   i,p) {
     for (i=1;i<=NF;i++) {
@@ -34,6 +38,7 @@ function val(name,   i,p) {
     }
     fail("missing field " name)
 }
+/^pack_q8=/ {head=($0=="pack_q8=Head")}
 /^draft_keep=/ {
     keeps=keeps ":" val("draft_keep")
     calls++
@@ -59,9 +64,10 @@ function val(name,   i,p) {
     plain=(trial==0 || trial==5)
     if ((!plain && (!calls || keeps!=baseline[trim && cut])) || (plain && calls)) fail("draft schedule mismatch")
     if (live!=(trim && cut ? calls : 0)) fail("unexpected draft trim schedule")
-    reject=!plain && (trim || cut)
+    if (pack && head!=cut) fail("unexpected pack setting")
+    reject=!plain && (trim || pack || cut)
     if (seen!=reject || (reject && scans!=calls)) fail("unexpected verification path")
-    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d\n",trial,(plain?"plain":trim && cut?"trim":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls)
+    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d\n",trial,(plain?"plain":pack && cut?"packed":trim && cut?"trim":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls)
     trial++
     keeps=""
     live=positions=seen=scans=skipped=calls=committed=draft=target=logits=recovery=tps=0

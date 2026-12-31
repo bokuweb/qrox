@@ -850,3 +850,28 @@ M1 Pro、実モデル Q4、story の24出力、分割なし・あり・あり・
 
 全位置は10回で60位置、短縮は11回で24位置を検証し、ともに18トークン確定。
 短縮の分割なしでも12.06〜15.43 tok/sと振れた。AMD Q6 の標準版比は未測定。
+
+### 6位置の棄却判定と一括採点で同じ入力配置を使用
+
+`QROX_COMPARE_DFLASH_PACK=1` では、両条件とも早期打ち切りを有効にし、
+`QROX_PACK_Q8=0` と `head` を ABBA 順で比較する。6位置の間は通常の
+語彙採点と同じカーネルを使い、棄却が確定したら残りの列だけを計算する。
+採択判定に使う候補自身のスコアも同じ配置で計算する。
+`QROX_COMPARE_DFLASH_TRIM=1` との併用は不可。
+
+```sh
+QROX_COMPARE_DFLASH_PACK=1 QROX_THREADS=4 QROX_MMAP_Q8=1 QROX_PREDICT=13 \
+bash benches/dflash_single.sh "$model" "$drafter" profiles/m1-qwen4/variable.ids
+```
+
+M1 Pro、実モデル Q4、各入力で2プロセス、各方式4試行の中央値。
+前後の通常生成を含めて全24試行で各プロセスの出力 ID が一致。
+
+| 入力 | 採択 / 提案 | 従来 logits ms | head logits ms | 従来 tok/s | head tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| variable 13出力 | 10/10 | 37.64 | 24.86 | 23.66 | 27.89 |
+| story 24出力 | 8/50 | 89.43 | 81.04 | 8.66 | 8.88 |
+
+通常生成は各プロセスの最後でも variable が7.45〜17.03 tok/s、
+story が9.29〜17.78 tok/sと変動が大きい。全体速度の差をそのまま
+カーネルの効果とはみなせない。AMD Q6 や llama.cpp との比較には使わない。
