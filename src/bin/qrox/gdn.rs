@@ -2412,6 +2412,9 @@ fn fused_convolution_and_packing_match_each_step() {
             // state bit and every packed block, including the unused suffix.
             #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
             {
+                WINDOW6.set(true);
+                let pair = layer.input_pair(&mut before.history.clone(), &bas, &projected);
+                WINDOW6.set(window);
                 let reference = layer.direct_heads(&mut draft, &pair, 2);
                 let state = draft.state.0.clone();
                 draft.state.0.fill(f32::NAN);
