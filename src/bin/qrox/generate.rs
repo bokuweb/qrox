@@ -1123,6 +1123,13 @@ pub fn run(
     };
     let split_tail = live_split && flags("QROX_MTP_SPLIT_TAIL", "0")? == [true];
     let stack_pair = group_split == 4 && flags("QROX_MTP_STACK_PAIR", "0")? == [true];
+    let pair_two = match (use_mtp, std::env::var("QROX_MTP_Q6_TWO").as_deref()) {
+        (false, _) | (_, Err(std::env::VarError::NotPresent)) | (_, Ok("off")) => [false; 2],
+        (_, Ok("gate")) if stack_pair => [true, false],
+        (_, Ok("down")) if stack_pair => [false, true],
+        (_, Ok("both")) if stack_pair => [true; 2],
+        _ => return Err(invalid()),
+    };
     let live_profile = split_controls && flags("QROX_PROFILE_MTP_EXPERTS", "0")? == [true];
     let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
     let mtp = if use_mtp {
@@ -1600,6 +1607,7 @@ pub fn run(
             crate::moe::LIVE_GROUP_SPLIT.set(group_split);
             crate::moe::LIVE_SPLIT_TAIL.set(split_tail);
             crate::moe::LIVE_STACK_PAIR.set(stack_pair);
+            crate::moe::LIVE_Q6_TWO.set(pair_two);
             crate::moe::LIVE_EXPERT_PROFILE.set(live_profile.then(Default::default));
             SKIPPED_INPUTS.set(0);
             BORROW_PAIR.set(borrow_pair);
@@ -2126,6 +2134,7 @@ pub fn run(
                 total.routed_tail.as_secs_f64() * 1e3
             );
             println!("mtp_stack_pair={stack_pair}");
+            println!("mtp_q6_two_gate={} down={}", pair_two[0], pair_two[1]);
             println!("mtp_group_split={group_split} multi_groups={}", total.groups - total.singletons);
             println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
                 total.calls, total.routes, total.groups, total.singletons, total.dispatch.as_secs_f64()*1e3);

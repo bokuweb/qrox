@@ -238,7 +238,19 @@ trap 'rm -rf "$dir"' EXIT
     modes=(plain twobothrouteple1 twobothrouteple3 twobothroutepleprefix3 twobothrouteple4 twobothroutepleprefix4
            twobothroutepleprefix4 twobothrouteple4 twobothroutepleprefix3 twobothrouteple3 twobothrouteple1 plain_end)
   fi
+  if [[ "$combined" == true && "${MTP_DUAL:-false}" == true ]]; then
+    modes=(plain twogdn1 twogdnendcutpairsplit1 twogdnendcutgatepairsplit1
+           twogdnendcutdownpairsplit1 twogdnendcutbothpairsplit1
+           twogdnendcutbothpairsplit1 twogdnendcutdownpairsplit1
+           twogdnendcutgatepairsplit1 twogdnendcutpairsplit1 twogdn1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
+    export QROX_MTP_Q6_TWO=off
+    case "$mode" in
+      *gatepairsplit1) export QROX_MTP_Q6_TWO=gate ;;
+      *downpairsplit1) export QROX_MTP_Q6_TWO=down ;;
+      *bothpairsplit1) export QROX_MTP_Q6_TWO=both ;;
+    esac
     export QROX_MTP_END=0
     if [[ "$mode" == twogdnend* ]]; then export QROX_MTP_END=1; fi
     export QROX_MTP_GROUP_SPLIT=0 QROX_MTP_STACK_PAIR=0
@@ -282,7 +294,7 @@ trap 'rm -rf "$dir"' EXIT
       twobothrouteplehigh1) export QROX_MTP_FIRST_GAP=0.2 ;;
     esac
     export QROX_GDN_INPUT_PAIR=0 QROX_GDN_WINDOW6=0
-    if [[ "$mode" == twogdnendcutpairsplit1 || "$mode" == twogdnendcutwindowsplit1 ]]; then
+    if [[ "$mode" == twogdnendcut*pairsplit1 || "$mode" == twogdnendcutwindowsplit1 ]]; then
       export QROX_GDN_INPUT_PAIR=1
       if [[ "$mode" == twogdnendcutwindowsplit1 ]]; then export QROX_GDN_WINDOW6=1; fi
     fi
@@ -408,6 +420,10 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$hot_groups" == true && "$mode" == two* ]]; then
       stack=false
       if [[ "$QROX_MTP_STACK_PAIR" == 1 ]]; then stack=true; fi
+      gate=false down=false
+      case "$QROX_MTP_Q6_TWO" in gate|both) gate=true ;; esac
+      case "$QROX_MTP_Q6_TWO" in down|both) down=true ;; esac
+      grep -qx "mtp_q6_two_gate=$gate down=$down" "$dir/$mode.log"
       grep -qx "mtp_stack_pair=$stack" "$dir/$mode.log"
       grep -Eq "^mtp_group_split=$QROX_MTP_GROUP_SPLIT multi_groups=[1-9]" "$dir/$mode.log"
       {

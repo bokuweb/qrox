@@ -532,6 +532,7 @@ thread_local! {
     pub(super) static LIVE_JOIN: std::cell::Cell<LiveJoin> = const {std::cell::Cell::new(LiveJoin::Routed)};
     pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
     pub(super) static LIVE_SPLIT_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static LIVE_Q6_TWO: std::cell::Cell<[bool; 2]> = const {std::cell::Cell::new([false; 2])};
     pub(super) static LIVE_STACK_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_GROUP_SPLIT: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static LIVE_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -980,11 +981,25 @@ thread_local! {
     })};
 }
 #[cfg(feature = "runtime")]
+fn pair_rows<const K: usize, const R: usize>(
+    m: &Matrix, w: &[u8], q: &[[Input; K]; 2], y: &mut [[f32; R]; 2],
+    wide: bool, two: bool,
+) {
+    if two && m.0 == 14 {
+        // Fold two adjacent Q6 blocks across both tokens in one reduction.
+        assert!(q6::matvec_two_blocks::<K, 2, 4>(w, q, y.each_mut().map(|r| r.as_mut_slice())));
+    } else {
+        m.project_rows(w, q, y, wide);
+    }
+}
+
+#[cfg(feature = "runtime")]
 fn quarter_pair(
     [gate, up, down]: &[Matrix; 3],
     q: &[[Input; 8]; 2],
     [left, right]: &mut [[f32; 2048]; 2],
     wide: bool,
+    two: [bool; 2],
 ) {
     use rayon::prelude::*;
     // Keep each worker's two rows local. Each hidden half owns a complete
@@ -993,7 +1008,7 @@ fn quarter_pair(
         let project = |m: &Matrix| {
             let size = m.1.len() / 2;
             let mut y = [[0.; 256]; 2];
-            m.project_rows(&m.1[half * size..(half + 1) * size], q, &mut y, wide);
+            pair_rows(m, &m.1[half * size..(half + 1) * size], q, &mut y, wide, two[0]);
             y
         };
         let (mut a, b) = rayon::join(|| project(gate), || project(up));
@@ -1009,7 +1024,7 @@ fn quarter_pair(
         .zip(down.1.par_chunks_exact(down.1.len() / 4))
         .for_each(|((a, b), w)| {
             let mut y = [[0.; 512]; 2];
-            down.project_rows(w, &h, &mut y, wide);
+            pair_rows(down, w, &h, &mut y, wide, two[1]);
             a.copy_from_slice(&y[0]);
             b.copy_from_slice(&y[1]);
         });
@@ -1418,6 +1433,7 @@ fn dispatch_groups(
     // Read the policy before dispatch. A stolen job may run on another worker.
     let live_parts = if split_live { LIVE_GROUP_SPLIT.get() } else { 0 };
     let split_single = split_live || (inputs.len() == 6 && SIX_SPLIT.get());
+    let two = LIVE_Q6_TWO.get();
     let stack_pair = live_parts == 4 && LIVE_STACK_PAIR.get();
     let apply_job = |(g, dst): ExpertGroup<'_>, finish: bool| {
         let weights = &experts[g[0].0];
@@ -1428,10 +1444,10 @@ fn dispatch_groups(
         } else if stack_pair && g.len() == 2 {
             let dst = dst.try_into().unwrap();
             if let Some(q) = consecutive_inputs(g, inputs) {
-                quarter_pair(weights, q.try_into().unwrap(), dst, wide);
+                quarter_pair(weights, q.try_into().unwrap(), dst, wide, two);
             } else {
                 let q = [inputs[g[0].1 / 8], inputs[g[1].1 / 8]];
-                quarter_pair(weights, &q, dst, wide);
+                quarter_pair(weights, &q, dst, wide, two);
             }
         } else if live_parts == 4 {
             // Keep every activation for this Expert together. Split only
@@ -2841,7 +2857,11 @@ fn split_experts_match_full_rows() {
             let jobs: Vec<_> = slots.iter().map(|&i| (0, i)).collect();
             let mut expected = vec![[0.; 2048]; jobs.len()];
             group_run(&weights, &jobs, &inputs, &mut expected, false, false);
-            for (parts, stack) in [(2, false), (4, false), (4, true)] {
+            for (parts, stack, two) in [
+                (2, false, [false; 2]), (4, false, [false; 2]), (4, true, [false; 2]),
+                (4, true, [true, false]), (4, true, [false, true]), (4, true, [true; 2]),
+            ] {
+                let old_two = LIVE_Q6_TWO.replace(two);
                 let old_stack = LIVE_STACK_PAIR.replace(stack);
                 let prior = LIVE_GROUP_SPLIT.replace(parts);
                 let mut actual = vec![[f32::NAN; 2048]; jobs.len()];
@@ -2852,6 +2872,7 @@ fn split_experts_match_full_rows() {
                 );
                 LIVE_GROUP_SPLIT.set(prior);
                 LIVE_STACK_PAIR.set(old_stack);
+                LIVE_Q6_TWO.set(old_two);
                 assert!(actual.as_flattened().iter().zip(expected.as_flattened())
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
