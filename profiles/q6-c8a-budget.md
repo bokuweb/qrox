@@ -1878,3 +1878,13 @@ Expert 統計は記録されない。代わりに全提案数と検証回数の�
 `QROX_LIVE_GDN=0` で自動設定を解除できる。他の明示設定がない場合に
 以前の2段と比較できる。選択する下書き長は変更しない。4倍達成の判定には
 実モデルの同条件 llama.cpp 測定が必要。
+
+[自動設定の再検証](https://github.com/bokuweb/qrox/actions/runs/52995866348/attempts/5)
+では同じ EPYC 9V45 の4スレッドで旧2段 12.80 → 新2段 14.00 tok/s（+9.4%）。
+本体6361 → 5663 ms、復元131 → 77 ms。両方とも54回検証し52トークンを採択。
+通常生成10.25、1段15.12 tok/s。合成入力で全出力 ID が一致した。
+
+```sh
+gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
+  -f mtp_end=true -f mtp_reads=true -f mtp_depth=true -f mtp_borrow=true
+```
