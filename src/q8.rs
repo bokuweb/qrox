@@ -877,6 +877,76 @@ pub mod packed {
         true
     }
 
+    // Combine adjacent K blocks in the integer dot only. The low and high
+    // halves still update the same eight float lanes in the original order.
+    #[cfg(target_arch = "x86_64")]
+    pub struct Adjacent {
+        bytes: [[u8; 64]; 2],
+        scales: [[f32; 2]; 2],
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn adjacent(input: &[Block]) -> impl Iterator<Item = Adjacent> + '_ {
+        assert!(input.len().is_multiple_of(4));
+        let (a, b) = input.split_at(input.len() / 2);
+        a.chunks_exact(2).zip(b.chunks_exact(2)).map(|(x, y)| {
+            let columns = [x, y];
+            Adjacent {
+                bytes: columns
+                    .map(|c| core::array::from_fn(|j| c[j / 32].values[j % 32] as u8 ^ 128)),
+                scales: columns.map(|c| [c[0].factor(), c[1].factor()]),
+            }
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn adjacent_prefix(w: &[Block], p: &[Adjacent], out: &mut [[f32; 6]]) -> bool {
+        use core::arch::x86_64::*;
+        let width = 2 * p.len();
+        if width == 0 || width.checked_mul(out.len()) != Some(w.len()) {
+            return false;
+        }
+        // SAFETY: each pair has two complete 32-byte values fields and each
+        // packed column contains exactly 64 bytes. Loads can be unaligned.
+        unsafe {
+            let zero = _mm512_setzero_si512();
+            for (row, dst) in w.chunks_exact(width).zip(out) {
+                let mut acc = [_mm256_setzero_ps(); 2];
+                for (pair, x) in row.as_chunks::<2>().0.iter().zip(p) {
+                    let [a, b] = pair
+                        .each_ref()
+                        .map(|v| _mm256_loadu_si256(v.values.as_ptr().cast()));
+                    let values = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b);
+                    let correction = _mm512_sub_epi32(
+                        zero,
+                        _mm512_dpbusd_epi32(zero, _mm512_set1_epi8(-128), values),
+                    );
+                    let scales = pair.each_ref().map(|v| v.factor());
+                    for (i, sum) in acc.iter_mut().enumerate() {
+                        let activation = _mm512_loadu_si512(x.bytes[i].as_ptr().cast());
+                        let dot =
+                            _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(correction, activation, values));
+                        let lo = _mm512_castps512_ps256(dot);
+                        let hi = _mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(dot));
+                        *sum =
+                            _mm256_fmadd_ps(lo, _mm256_set1_ps(scales[0] * x.scales[i][0]), *sum);
+                        *sum = _mm256_fmadd_ps(
+                            _mm256_castsi256_ps(hi),
+                            _mm256_set1_ps(scales[1] * x.scales[i][1]),
+                            *sum,
+                        );
+                    }
+                }
+                for (y, v) in dst.iter_mut().zip(acc) {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    *y = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                }
+            }
+        }
+        true
+    }
+
     #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn dual_matches_columns() {
@@ -897,6 +967,16 @@ pub mod packed {
             let mut b = a;
             assert!(matvec_columns(&w, &x, &mut a));
             let packed: Vec<_> = compact_pair(&x).collect();
+            if k % 2 == 0 {
+                let pairs: Vec<_> = adjacent(&x).collect();
+                let mut out = [[17.; 6]; 11];
+                assert!(!adjacent_prefix(&w[1..], &pairs, &mut out));
+                assert!(adjacent_prefix(&w, &pairs, &mut out));
+                for (y, expected) in out.iter().zip(a) {
+                    assert_eq!([y[0], y[1]].map(f32::to_bits), expected.map(f32::to_bits));
+                    assert_eq!(y[2..], [17.; 4]);
+                }
+            }
             assert_eq!(core::mem::size_of::<CompactPair>(), 72);
             for kernel in [
                 compact_prefix::<1>,

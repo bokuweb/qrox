@@ -311,6 +311,10 @@ trap 'rm -rf "$dir"' EXIT
     cargo test --release --locked --bin qrox mix_prefix_matches_full_tile | grep 'mix_prefix_matches_full_tile .* ok'
     a=twogdnendcutbothpairsplit1
     b=twogdnendcutdualgbothpairsplit1
+    if [[ "${MTP_BORROW:-false}" == true ]]; then
+      cargo test --release --locked --lib dual_matches_columns | grep 'dual_matches_columns .* ok'
+      b=twogdnendcutz91bothpairsplit1
+    fi
     modes=(plain "$a" "$b" "$b" "$a" "$b" "$a" "$a" "$b" plain_end)
   fi
   for mode in "${modes[@]}"; do
@@ -389,7 +393,7 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0 QROX_GDN_FIXED_TWO=0
     if [[ "$mode" == twogdnfixed* ]]; then export QROX_GDN_FIXED_TWO=1; fi
     if [[ "$mode" =~ ^twogdncompact(7[124])x1$ ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; unset QROX_GDN_PREFIX; fi
-    if [[ "$mode" =~ cutz(8[124])both ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; fi
+    if [[ "$mode" =~ cutz(8[124]|91)both ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; fi
     if [[ "$mode" == twogdnproj256x1 ]]; then export QROX_GDN_PAIR_ROWS=256; fi
     if [[ "$mode" =~ ^twogdnproj(51[234])x1$ ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; fi
     if [[ "$mode" == twogdndual1 ]]; then export QROX_GDN_PAIR_ROWS=8; fi

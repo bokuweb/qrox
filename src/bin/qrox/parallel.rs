@@ -1259,6 +1259,12 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             1 => q8::pair_prefix_sign,
             2 => q8::pair_prefix_rows::<2>,
             4 => q8::pair_prefix_rows::<4>,
+            91 if width.is_multiple_of(2) => {
+                let pairs: Vec<_> = q8::packed::adjacent(inputs).collect();
+                assert!(split(w, &pairs, out, width, q8::packed::adjacent_prefix));
+                return;
+            }
+            91 => q8::matvec_prefix::<2, 6>,
             layout @ (71 | 72 | 74 | 81 | 82 | 84) => {
                 let packed: Vec<_> = q8::packed::compact_pair(inputs).collect();
                 let kernel = match layout {

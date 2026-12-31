@@ -598,6 +598,7 @@ pub fn run(
         Ok("81") if NATIVE_VNNI => 81,
         Ok("82") if NATIVE_VNNI => 82,
         Ok("84") if NATIVE_VNNI => 84,
+        Ok("91") if NATIVE_VNNI => 91,
         Ok("256") if NATIVE_VNNI => 256,
         Ok("512") if NATIVE_VNNI => 512,
         Ok("513") if NATIVE_VNNI => 513,
