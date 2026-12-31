@@ -2,14 +2,14 @@
 usage: python synthetic_qwen4.py DIR [NOISE [SEED]], then run qrox on DIR/synthetic-00001-of-00002.gguf
 
 The tensors have the real names, shapes and types, except that all trunk experts
-are Q6_K. They share random data, so both shards need about 1.2 GB on disk. The text is meaningless. The next token mostly
+are Q6_K by default. QROX_SYNTHETIC_MIXED=1 matches the Q5_K/Q6_K split. They share random data, so both shards need about 1.2 GB on disk. The text is meaningless. The next token mostly
 depends on the current one, and NOISE controls how often the MTP layer agrees."""
 import os
 import random
 import struct
 import sys
 
-GROUP = {0: (1, 4), 1: (1, 2), 8: (32, 34), 14: (256, 210), 30: (1, 2)}
+GROUP = {0: (1, 4), 1: (1, 2), 8: (32, 34), 13: (256, 176), 14: (256, 210), 30: (1, 2)}
 WIDTH, VOCAB, PLE_ROWS = 2048, 248320, 160003584
 
 
@@ -53,6 +53,16 @@ def random_data(n, random_bytes):
 def dense(n, scale, random_bytes):
     data = random_data(n, random_bytes)
     data[0::34], data[1::34] = (bytes([b]) * (n // 34) for b in f16(scale))
+    return data
+
+
+def q5(n, scale, random_bytes):
+    # Eight groups with scale 8 and min 8. The last four scale/min
+    # pairs share a byte. Center random codes around 16.
+    data = random_data(n, random_bytes)
+    header = f16(scale) + f16(16 * scale) + bytes([8] * 8 + [0x88] * 4)
+    for i, value in enumerate(header):
+        data[i::176] = bytes([value]) * (n // 176)
     return data
 
 
@@ -100,6 +110,9 @@ def main():
         neg = struct.pack("<18432f", *(-x for (x,) in struct.iter_unpack("<f", pos)))
         pad = bytes((256 - 18) * WIDTH * 4)
         regions["hot"] = pad + pos + neg + pad
+    mixed = os.getenv("QROX_SYNTHETIC_MIXED") == "1"
+    if mixed:
+        regions["q5"] = q5(size(13, [WIDTH, 512, 256]), 1e-4 * noise, random_bytes)
     base, end = {}, 0
     for name, data in regions.items():
         base[name] = end
@@ -155,7 +168,8 @@ def main():
             add(b + "ssm_a", 0, [32], "zeros")
         kind, region = (8, "dense") if layer == 40 else (14, "experts")
         for part, dims in [("gate", [WIDTH, 512]), ("up", [WIDTH, 512]), ("down", [512, WIDTH])]:
-            add(b + f"ffn_{part}_exps.weight", kind, dims + [256], region)
+            expert = (13, "q5") if mixed and layer < 16 and part != "down" else (kind, region)
+            add(b + f"ffn_{part}_exps.weight", expert[0], dims + [256], expert[1])
             add(b + f"ffn_{part}_shexp.weight", 8, dims, "dense")
         add(b + "ffn_gate_inp.weight", 0, [WIDTH, 256], "hot" if hot and layer < 40 else "router")
         add(b + "ffn_gate_inp_shexp.weight", 0, [WIDTH], "router")

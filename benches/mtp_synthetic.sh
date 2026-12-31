@@ -46,6 +46,11 @@ trap 'rm -rf "$dir"' EXIT
     hot_groups=true
     export QROX_SYNTHETIC_HOT=1
   fi
+  mixed=false
+  if [[ "$combined" == true && "${MTP_READS:-false}" == true ]]; then
+    mixed=true
+    export QROX_SYNTHETIC_MIXED=1
+  fi
   python3 synthetic_qwen4.py "$dir" 1 42
   model="$dir/synthetic-00001-of-00002.gguf"
   python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
@@ -248,7 +253,21 @@ trap 'rm -rf "$dir"' EXIT
     cargo test --release --locked --bin qrox history_span_requires | grep 'history_span_requires_full_seed_and_stops_at_conflicts .* ok'
     modes=(plain twodefault1 twoseed1 twodefault5 twodefaultcopy5 twohybridwide1 twohybridwide1 twodefaultcopy5 twodefault5 twoseed1 twodefault1 plain_end)
   fi
+  if [[ "$mixed" == true ]]; then
+    modes=(plain twogdn1 twogdnendcutbothpairsplit1 twogdnendcutq5twobothpairsplit1
+           twogdnendcutq5planesbothpairsplit1 twogdnendcutq5colbothpairsplit1
+           twogdnendcutq5colbothpairsplit1 twogdnendcutq5planesbothpairsplit1
+           twogdnendcutq5twobothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
+    if [[ "$mixed" == true ]]; then
+      export QROX_Q45_TWO=0 QROX_Q45_SHARED_PLANES=0 QROX_Q45_COLUMNS=0
+      case "$mode" in
+        *q5two*) export QROX_Q45_TWO=1 ;;
+        *q5planes*) export QROX_Q45_SHARED_PLANES=1 ;;
+        *q5col*) export QROX_Q45_COLUMNS=1 ;;
+      esac
+    fi
     export QROX_MTP_COPY_MIN=0
     if [[ "$mode" == twodefaultcopy5 ]]; then export QROX_MTP_COPY_MIN=2; fi
     export QROX_MTP_Q6_TWO=off
@@ -424,6 +443,15 @@ trap 'rm -rf "$dir"' EXIT
       grep -Eq "^mtp_expert_split=$expected calls=[1-9][0-9]* routes=[1-9][0-9]* groups=[1-9][0-9]* singletons=[1-9]" "$dir/$mode.log"
     fi
     if [[ "$hot_groups" == true && "$mode" == two* ]]; then
+      if [[ "$mixed" == true ]]; then
+        grep -qx 'q45_fold=true' "$dir/$mode.log"
+        for feature in TWO SHARED_PLANES COLUMNS; do
+          var="QROX_Q45_$feature"
+          on=false
+          if [[ "${!var}" == 1 ]]; then on=true; fi
+          grep -x "q45_${feature,,}=$on" "$dir/$mode.log"
+        done
+      fi
       stack=false
       if [[ "$QROX_MTP_STACK_PAIR" == 1 ]]; then stack=true; fi
       gate=false down=false
