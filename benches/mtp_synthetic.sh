@@ -91,7 +91,8 @@ trap 'rm -rf "$dir"' EXIT
   if [[ "${MTP_PANEL2:-false}" == true ]]; then
     cargo test --release --locked --bin qrox panel_pair_matches_raw_prefix | grep -E 'panel_pair_matches_raw_prefix .* ok'
     target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-    modes=(plain twobothrouteple1 twobothroutepleoldpanelio1 twobothrouteplepanelio1 twobothrouteplewidepanelio1 twobothrouteplewidepanelio1 twobothrouteplepanelio1 twobothroutepleoldpanelio1 twobothrouteple1 plain_end)
+    modes=(plain twobothrouteple1 twobothroutepleoldpanelio1 twobothrouteplepanelio1 twobothrouteplewidepanelio1 twobothrouteplelanepanelio1
+           twobothrouteplelanepanelio1 twobothrouteplewidepanelio1 twobothrouteplepanelio1 twobothroutepleoldpanelio1 twobothrouteple1 plain_end)
   fi
   if [[ "${MTP_GATE2:-false}" == true ]]; then
     cargo test --release --locked --bin qrox mix_prefix_matches_full_tile | grep -E 'mix_prefix_matches_full_tile .* ok'
@@ -215,7 +216,8 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_FUSE_GATE2=0 QROX_FUSE_GATE34=0
     if [[ "$mode" == *gate[23] ]]; then export QROX_FUSE_GATE34=1; fi
     if [[ "$mode" == *gate1 ]]; then export QROX_FUSE_GATE2=1; fi
-    export QROX_GDN_PANEL6=0 QROX_GDN_OUT16=0 QROX_GDN_PANEL2_ROWS=8
+    export QROX_GDN_PANEL6=0 QROX_GDN_OUT16=0 QROX_GDN_PANEL2_ROWS=8 QROX_GDN_PANEL2_LANES=0
+    if [[ "$mode" == *lanepanelio1 ]]; then export QROX_GDN_PANEL2_ROWS=16 QROX_GDN_PANEL2_LANES=1; fi
     if [[ "$mode" == *oldpanelio1 ]]; then export QROX_GDN_PANEL2_ROWS=0; fi
     if [[ "$mode" == *widepanelio1 ]]; then export QROX_GDN_PANEL2_ROWS=16; fi
     if [[ "$mode" == *panelio1 ]]; then export QROX_GDN_OUT16=1 QROX_GDN_PANEL6=1; fi
@@ -390,6 +392,12 @@ trap 'rm -rf "$dir"' EXIT
       grep -q 'live_columns=true' "$dir/$mode.log"
     fi
     if [[ "$mode" == *panelio1 ]]; then
+      lanes=false
+      if [[ "$mode" == *lanepanelio1 ]]; then lanes=true; fi
+      grep "^gdn_panel2_lanes=$lanes$" "$dir/$mode.log"
+      grep '^mtp_calls=' "$dir/$mode.log" | cut -d']' -f1 > "$dir/panel_counts"
+      if [[ ! -f "$dir/panel_ref" ]]; then cp "$dir/panel_counts" "$dir/panel_ref"; fi
+      diff -u "$dir/panel_ref" "$dir/panel_counts"
       grep "^gdn_panel2_rows=$QROX_GDN_PANEL2_ROWS$" "$dir/$mode.log"
       grep '^gdn16_released_bytes=[1-9]' "$dir/$mode.log"
       grep '^gdn16_pack_ms=' "$dir/$mode.log"

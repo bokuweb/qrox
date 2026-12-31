@@ -30,7 +30,11 @@ impl<const B: usize> Projection<B> {
         std::mem::size_of_val(self.panels.as_slice())
     }
     // Keep the six-column rollback journal but only score the two live positions.
-    pub(super) fn project2<const FULL: bool>(&self, x: &[qrox::q8::Block], y: &mut [[f32; 6]]) {
+    pub(super) fn project2<const FULL: bool, const LANES: bool>(
+        &self,
+        x: &[qrox::q8::Block],
+        y: &mut [[f32; 6]],
+    ) {
         use rayon::prelude::*;
         assert!(x.len() >= 2 * B);
         let packed =
@@ -40,7 +44,9 @@ impl<const B: usize> Projection<B> {
         assert_eq!(dst.len(), self.panels.len());
         let score = |(rows, panel): (&mut [[f32; 6]; 16], &qrox::q8::Panel16<B>)| {
             let mut pair = [[0.; 2]; 16];
-            if FULL {
+            if LANES {
+                panel.score2_lane(&packed, &mut pair);
+            } else if FULL {
                 panel.score2_full(&packed, &mut pair);
             } else {
                 panel.score2(&packed, &mut pair);
@@ -171,12 +177,17 @@ fn panel_pair_matches_raw_prefix() {
             &mut expected
         ));
         let mut actual = [[-7.; 6]; 32];
-        panel.project2::<false>(&x, &mut actual);
+        panel.project2::<false, false>(&x, &mut actual);
         for (a, b) in actual.iter().zip(expected) {
             assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
         }
         actual.fill([-7.; 6]);
-        panel.project2::<true>(&x, &mut actual);
+        panel.project2::<true, false>(&x, &mut actual);
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+        }
+        actual.fill([-7.; 6]);
+        panel.project2::<true, true>(&x, &mut actual);
         for (a, b) in actual.iter().zip(expected) {
             assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
         }

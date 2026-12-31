@@ -635,6 +635,7 @@ pub fn run(
         Ok("8") => 8,
         _ => return Err(invalid()),
     };
+    let panel_pair_lanes = panel_pair_rows == 16 && flags("QROX_GDN_PANEL2_LANES", "0")? == [true];
     let panels6 = flags("QROX_GDN_PANEL6", "0")?;
     if (stripes.contains(&true) && (!NATIVE_VNNI || six))
         || ((panels6.contains(&true) || gdn_stripes.contains(&true) || gdn_outputs.contains(&true))
@@ -1813,6 +1814,7 @@ pub fn run(
 
         let panel6 = panels6[round % panels6.len()];
         if panel6 {
+            println!("gdn_panel2_lanes={panel_pair_lanes}");
             println!("gdn_panel2_rows={panel_pair_rows}");
         }
         let gdn16 = panel6 || gdn_stripes[round % gdn_stripes.len()];
@@ -1863,7 +1865,7 @@ pub fn run(
                 let mut released = 0;
                 for layer in &mut model.layers {
                     if let Block::Gdn(m) = layer {
-                        m.attn.set_pair_rows(panel_pair_rows);
+                        m.attn.set_pair_rows(panel_pair_rows, panel_pair_lanes);
                         bytes += m.attn.configure_projections(gdn16, out16, panel6);
                         if round + 1 == rounds {
                             released += m.attn.release_raw_projections();

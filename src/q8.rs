@@ -1749,6 +1749,17 @@ impl<const B: usize> Panel16<B> {
     }
     /// Read each scale vector and activation pair once for all sixteen rows.
     pub fn score2_full(&self, x: &[[Single; 2]; B], out: &mut [[f32; 2]; 16]) {
+        self.score2_paired::<false>(x, out)
+    }
+
+    /// Arrange even and odd scales in separate halves before broadcasting
+    /// within 128-bit lanes. The FMA sequence for every dot stays unchanged.
+    pub fn score2_lane(&self, x: &[[Single; 2]; B], out: &mut [[f32; 2]; 16]) {
+        self.score2_paired::<true>(x, out)
+    }
+
+    #[inline(always)]
+    fn score2_paired<const LANES: bool>(&self, x: &[[Single; 2]; B], out: &mut [[f32; 2]; 16]) {
         use core::arch::x86_64::*;
         // One full 64-byte weight pair and two 32-byte inputs per dot product.
         // Each half of the result writes eight complete two-column rows.
@@ -1763,13 +1774,43 @@ impl<const B: usize> Panel16<B> {
                         _mm512_set1_ps(a.scale),
                     )
                 });
+                let lanes = if LANES {
+                    [0, 8].map(|base| {
+                        let order =
+                            _mm512_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6, 1, 3, 5, 7, 1, 3, 5, 7);
+                        let indices = _mm512_add_epi32(order, _mm512_set1_epi32(base));
+                        // LLVM folds the two-stage shuffle back into eight
+                        // distinct index vectors unless the first is explicit.
+                        let arranged: __m512;
+                        core::arch::asm!(
+                            "vpermps {out}, {idx}, {src}",
+                            out = lateout(zmm_reg) arranged,
+                            idx = in(zmm_reg) indices,
+                            src = in(zmm_reg) s,
+                            options(pure, nomem, nostack, preserves_flags),
+                        );
+                        arranged
+                    })
+                } else {
+                    [s; 2]
+                };
                 for r in 0..8 {
-                    let indices = _mm512_mask_mov_epi32(
-                        _mm512_set1_epi32((2 * r) as i32),
-                        0xff00,
-                        _mm512_set1_epi32((2 * r + 1) as i32),
-                    );
-                    let scale = _mm512_permutexvar_ps(indices, s);
+                    let scale = if LANES {
+                        let v = lanes[r / 4];
+                        match r % 4 {
+                            0 => _mm512_permute_ps::<0x00>(v),
+                            1 => _mm512_permute_ps::<0x55>(v),
+                            2 => _mm512_permute_ps::<0xaa>(v),
+                            _ => _mm512_permute_ps::<0xff>(v),
+                        }
+                    } else {
+                        let indices = _mm512_mask_mov_epi32(
+                            _mm512_set1_epi32((2 * r) as i32),
+                            0xff00,
+                            _mm512_set1_epi32((2 * r + 1) as i32),
+                        );
+                        _mm512_permutexvar_ps(indices, s)
+                    };
                     let w = _mm512_loadu_si512(self.pairs[k][r].as_ptr().cast());
                     for (c, &(v, correction, factor)) in inputs.iter().enumerate() {
                         let d = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(correction, w, v));

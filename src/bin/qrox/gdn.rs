@@ -39,6 +39,7 @@ const EPS: f32 = 1e-6;
 #[derive(Default)]
 struct Projections {
     pair_rows: usize,
+    pair_lanes: bool,
     six: usize,
     input: Projection<64>,
     output: Projection<128>,
@@ -173,7 +174,8 @@ impl Layer {
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    pub(super) fn set_pair_rows(&mut self, rows: usize) {
+    pub(super) fn set_pair_rows(&mut self, rows: usize, lanes: bool) {
+        self.stripes.pair_lanes = lanes;
         self.stripes.pair_rows = rows;
     }
     #[cfg(all(
@@ -1857,17 +1859,21 @@ impl Layer {
             ))]
             if live == 2 && self.stripes.six != 0 && self.stripes.pair_rows != 0 {
                 if input && self.stripes.input.enabled {
-                    return if self.stripes.pair_rows == 16 {
-                        self.stripes.input.project2::<true>(x, y)
+                    return if self.stripes.pair_lanes {
+                        self.stripes.input.project2::<true, true>(x, y)
+                    } else if self.stripes.pair_rows == 16 {
+                        self.stripes.input.project2::<true, false>(x, y)
                     } else {
-                        self.stripes.input.project2::<false>(x, y)
+                        self.stripes.input.project2::<false, false>(x, y)
                     };
                 }
                 if !input && self.stripes.output.enabled {
-                    return if self.stripes.pair_rows == 16 {
-                        self.stripes.output.project2::<true>(x, y)
+                    return if self.stripes.pair_lanes {
+                        self.stripes.output.project2::<true, true>(x, y)
+                    } else if self.stripes.pair_rows == 16 {
+                        self.stripes.output.project2::<true, false>(x, y)
                     } else {
-                        self.stripes.output.project2::<false>(x, y)
+                        self.stripes.output.project2::<false, false>(x, y)
                     };
                 }
             }
