@@ -20,8 +20,9 @@ compare_state=${QROX_COMPARE_GDN_STATE:-0}
 compare_reject=${QROX_COMPARE_REJECT_HEAD:-0}
 compare_gate=${QROX_COMPARE_GATE34:-0}
 compare_shared=${QROX_COMPARE_MTP_SHARED:-0}
+compare_pair=${QROX_COMPARE_MTP_PAIR_HEAD:-0}
 check_mtp=0
-if [[ $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
+if [[ $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
 fi
 run_mode() (
@@ -31,8 +32,12 @@ run_mode() (
     if [[ $check_mtp == 1 ]]; then
         unset QROX_MTP_MIN_GAP QROX_MTP_TAIL_GAP QROX_MTP_FIRST_GAP
     fi
+    if [[ $compare_pair == 1 ]]; then
+        export QROX_MTP_PAIR_HEAD=0 QROX_HEAD_PANEL6=0 QROX_HEAD_COARSE=0
+        if [[ $mode == pair* ]]; then export QROX_MTP_PAIR_HEAD="${mode:4:3}"; fi
+    fi
     case $mode in
-        verify[123]|reject[123]|gate[23])
+        pair256x1|pair512x1|verify[123]|reject[123]|gate[23])
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT="${mode: -1}"
             export QROX_DRAFT_TRACE=1 QROX_DRAFT_HEAD_COLUMNS=1 QROX_MTP_REJECT_HEAD=0
             if [[ $compare_gate == 1 ]]; then
@@ -121,12 +126,15 @@ run_mode() (
         echo "mode=$mode output IDs differ from Rust greedy" >&2
         exit 1
     fi
-    if [[ $mode == verify* || $mode == reject* || $mode == gate* ]]; then
+    if [[ $mode == pair* || $mode == verify* || $mode == reject* || $mode == gate* ]]; then
         if [[ $mode == gate* ]]; then
             grep -Eq '^fuse_gate34_calls=[1-9]' "$dir/log" || {
                 echo "mode=$mode fused gate not exercised" >&2
                 exit 1
             }
+        fi
+        if [[ $mode == pair* ]]; then
+            grep -qx "mtp_pair_head=$QROX_MTP_PAIR_HEAD" "$dir/log" || exit 1
         fi
         width=$((QROX_MTP_DRAFT + 1))
         grep -Eq "^trimmed_head_width=$width calls=[1-9]" "$dir/log" || {
@@ -184,9 +192,15 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ $compare_pair == 1 ]]; then
+    for mode in plain verify1 pair256x1 pair512x1 pair512x1 pair256x1 verify1 plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_shared == 1 ]]; then
     for mode in plain mtp_experts mtp_rows mtp_rows_local mtp_rows_local_split mtp_split \
                 mtp_split mtp_rows_local_split mtp_rows_local mtp_rows mtp_experts plain; do
