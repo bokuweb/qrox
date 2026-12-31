@@ -533,10 +533,46 @@ fn even_block(x: &[f32; 32]) -> Block {
 fn even_block(x: &[f32; 32]) -> Block {
     let d = peak(x) / 127.;
     let inv = if d == 0. { 0. } else { d.recip() };
+    // Valid scaled lanes are in [-127, 127]. Preserve scalar saturation
+    // for tiny scales whose reciprocal overflows and for non-finite input.
+    #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx512f")))]
+    if inv.is_finite() && d.is_finite() {
+        let mut values = [0i8; 32];
+        // SAFETY: both vectors stay within the 32-lane arrays. Round
+        // independently of the caller's floating point rounding mode.
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        unsafe {
+            use core::arch::x86_64::*;
+            for j in [0, 16] {
+                let v = _mm512_mul_ps(_mm512_loadu_ps(x.as_ptr().add(j)), _mm512_set1_ps(inv));
+                let q = _mm512_cvt_roundps_epi32::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(v);
+                // Narrowing also maps the invalid conversion of NaN to zero.
+                _mm_storeu_si128(values.as_mut_ptr().add(j).cast(), _mm512_cvtepi32_epi8(q));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use core::arch::aarch64::*;
+            for j in [0, 8, 16, 24] {
+                let a = vmulq_n_f32(vld1q_f32(x.as_ptr().add(j)), inv);
+                let b = vmulq_n_f32(vld1q_f32(x.as_ptr().add(j + 4)), inv);
+                let pair = vcombine_s16(vmovn_s32(vcvtnq_s32_f32(a)), vmovn_s32(vcvtnq_s32_f32(b)));
+                vst1_s8(values.as_mut_ptr().add(j), vmovn_s16(pair));
+            }
+        }
+        return Block { scale: scale_bits(d).to_le_bytes(), values };
+    }
     Block {
         scale: scale_bits(d).to_le_bytes(),
         values: x.map(|v| (v * inv).round_ties_even() as i8),
     }
+}
+
+#[test]
+fn even_halfway_lanes() {
+    let mut x = std::array::from_fn(|i| (i as f32 - 15.5) * 0.25);
+    x[31] = -127.0 * 0.25;
+    assert_eq!(even_block(&x).values, x.map(|v| (v * 4.).round_ties_even() as i8));
 }
 
 #[test]
@@ -558,19 +594,27 @@ fn profile_even_block() {
     let input: Vec<[f32; 32]> = (0..512)
         .map(|k| std::array::from_fn(|i| ((i * 53 + k * 17) as f32).sin()))
         .collect();
-    for even in [false, true, true, false] {
+    for mode in ["fast", "scalar_even", "even", "even", "scalar_even", "fast"] {
         let start = Instant::now();
         for _ in 0..2000 {
             for x in &input {
-                black_box(if even {
-                    even_block(black_box(x))
-                } else {
-                    fast_quant(black_box(x))
+                let x = black_box(x);
+                black_box(match mode {
+                    "scalar_even" => {
+                        let d = peak(x) / 127.;
+                        let inv = if d == 0. { 0. } else { d.recip() };
+                        Block {
+                            scale: scale_bits(d).to_le_bytes(),
+                            values: x.map(|v| (v * inv).round_ties_even() as i8),
+                        }
+                    }
+                    "even" => even_block(x),
+                    _ => fast_quant(x),
                 });
             }
         }
         eprintln!(
-            "blood={} ties_even={even} ns/block={:.2}",
+            "blood={} mode={mode} ns/block={:.2}",
             cfg!(qrox_blood),
             start.elapsed().as_nanos() as f64 / 1_024_000.
         );

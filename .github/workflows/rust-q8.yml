@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       qwen_eight:
-        description: Compare eight-column Qwen projections on EPYC
+        description: Compare Qwen projections and Q8 rounding on EPYC
         type: boolean
         default: false
       mtp_shortlist:
@@ -138,6 +138,7 @@ jobs:
           lscpu | grep '^Model name'
           if [[ "${{ inputs.qwen_eight }}" == true ]]; then
             grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo || exit 0
+            RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- --include-ignored --nocapture --test-threads=1 even_halfway_lanes even_matches_float_reference profile_even_block
             RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --lib profile_qwen_eight -- --ignored --nocapture
             exit 0
           fi
