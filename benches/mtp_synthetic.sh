@@ -294,8 +294,8 @@ trap 'rm -rf "$dir"' EXIT
            twogdnendcutowntailbothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutdown8bothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" == true ]]; then
-    modes=(plain twogdnendcutbothpairsplit1 twogdnendconfidence1 twogdnendconfidence2 twogdnendprefix5 twogdnendconfidence5
-           twogdnendconfidence5 twogdnendprefix5 twogdnendconfidence2 twogdnendconfidence1 twogdnendcutbothpairsplit1 plain_end)
+    modes=(plain twogdnendcutbothpairsplit1 twogdnendconfidence1 twogdnendconfidence2 twogdnendconfidencepair2 twogdnendprefix5 twogdnendconfidence5
+           twogdnendconfidence5 twogdnendprefix5 twogdnendconfidencepair2 twogdnendconfidence2 twogdnendconfidence1 twogdnendcutbothpairsplit1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" != true && "${MTP_BORROW:-false}" == true ]]; then
     modes=(plain twogdnendcutbothpairsplit1 twogdnendcutreusebothpairsplit1
@@ -385,7 +385,7 @@ trap 'rm -rf "$dir"' EXIT
       export QROX_GDN_INPUT_PAIR=1
       if [[ "$mode" == twogdnendcutwindowsplit1 ]]; then export QROX_GDN_WINDOW6=1; fi
     fi
-    if [[ "$mode" == *pair1 ]]; then export QROX_GDN_INPUT_PAIR=1; fi
+    if [[ "$mode" == *pair1 || "$mode" == twogdnendconfidencepair2 ]]; then export QROX_GDN_INPUT_PAIR=1; fi
     export QROX_MTP_MIN_GAP=0
     if [[ "$mode" == *keep3 || "$mode" == *prune3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
     if [[ "$mode" == *prune3 ]]; then export QROX_MTP_TAIL_GAP=0.01; fi
@@ -476,6 +476,10 @@ trap 'rm -rf "$dir"' EXIT
     fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
     if [[ "$QROX_DUAL_GATE" == 1 ]]; then grep '^dual_gate_calls=[1-9]' "$dir/$mode.log"; fi
+    if [[ "$mode" == twogdnendconfidence2 || "$mode" == twogdnendconfidencepair2 ]]; then
+      grep -E '^gdn_conv3_calls=[1-9][0-9]* conv3_ms=' "$dir/$mode.log"
+      grep -x "gdn_input_pair=$([[ $QROX_GDN_INPUT_PAIR == 1 ]] && echo true || echo false)" "$dir/$mode.log"
+    fi
     if [[ "$mode" == twogdnendconfidence5 || "$mode" == twogdnendprefix5 ]]; then
       grep -E '^mtp_(calls|first_bypassed|tail_pruned|end|expert_split|group_split|prefix_pct|depth)=' "$dir/$mode.log"
       grep -qx 'mtp_prefix_pct=80' "$dir/$mode.log"

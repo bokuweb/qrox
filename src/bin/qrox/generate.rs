@@ -2177,7 +2177,7 @@ pub fn run(
         if pair_profile {
             // Nested Rayon work may run on any worker. Read counters after
             // decode so collection is outside the timed region.
-            let mut totals = [(0usize, Duration::ZERO); 4];
+            let mut totals = [(0usize, Duration::ZERO); 5];
             let mut direct = 0;
             let mut reuses = 0;
             for (counts, hits, recycled) in pool.broadcast(|_| {
@@ -2195,7 +2195,8 @@ pub fn run(
                 }
             }
             println!("gdn_pair_reuses={reuses}");
-            let [(ni, ti), (no, to), (ns, ts), (nc, tc)] = totals;
+            let [(ni, ti), (no, to), (ns, ts), (nc, tc), (n3, t3)] = totals;
+            println!("gdn_conv3_calls={n3} conv3_ms={:.3}", t3.as_secs_f64() * 1e3);
             println!(
                 "gdn_conv_calls={nc} conv_ms={:.3}",
                 tc.as_secs_f64() * 1e3
