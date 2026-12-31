@@ -17,8 +17,9 @@ draft=${QROX_MTP:-$model}
 compare_record=${QROX_COMPARE_MTP_RECORD:-0}
 compare_key=${QROX_COMPARE_MTP_SHORT_KEY:-0}
 compare_state=${QROX_COMPARE_GDN_STATE:-0}
+compare_reject=${QROX_COMPARE_REJECT_HEAD:-0}
 check_mtp=0
-if [[ $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
+if [[ $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
 fi
 run_mode() (
@@ -29,6 +30,10 @@ run_mode() (
         unset QROX_MTP_MIN_GAP QROX_MTP_TAIL_GAP QROX_MTP_FIRST_GAP
     fi
     case $mode in
+        verify[123]|reject[123])
+            export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT="${mode: -1}"
+            export QROX_DRAFT_TRACE=1 QROX_DRAFT_HEAD_COLUMNS=1 QROX_MTP_REJECT_HEAD=0
+            if [[ $mode == reject* ]]; then export QROX_MTP_REJECT_HEAD=1; fi ;;
         mtp_full3|mtp_keep3|mtp_prune3)
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
             if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
@@ -104,6 +109,20 @@ run_mode() (
         echo "mode=$mode output IDs differ from Rust greedy" >&2
         exit 1
     fi
+    if [[ $mode == verify* || $mode == reject* ]]; then
+        width=$((QROX_MTP_DRAFT + 1))
+        grep -Eq "^trimmed_head_width=$width calls=[1-9]" "$dir/log" || {
+            echo "mode=$mode missing verifier width $width" >&2
+            exit 1
+        }
+        if [[ $mode == reject* ]]; then
+            grep -Eq '^reject_head_calls=[0-9]+ skipped_rows=[0-9]+$' "$dir/log" || exit 1
+        fi
+        grep '^mtp_calls=' "$dir/log" | cut -d' ' -f1-6 > "$dir/accepted"
+        ref="$dir/accepted-$width"
+        if [[ ! -f $ref ]]; then cp "$dir/accepted" "$ref"; fi
+        cmp -s "$ref" "$dir/accepted" || { echo "mode=$mode MTP acceptance changed" >&2; exit 1; }
+    fi
     if [[ $mode == mtp_copy || $mode == mtp_prefix ]]; then
         awk -v prefix="$QROX_GDN_PREFIX" '
             /^gdn_pair_rows=0 / {
@@ -135,9 +154,16 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(threads=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(record=|tail_pruned=|gap_saved_steps=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(threads=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(record=|tail_pruned=|gap_saved_steps=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ $compare_reject == 1 ]]; then
+    for mode in plain verify1 reject1 verify2 reject2 verify3 reject3 \
+                reject3 verify3 reject2 verify2 reject1 verify1 plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_state == 1 ]]; then
     for mode in plain mtp_experts mtp_fixed mtp_fixed_split mtp_split \
                 mtp_split mtp_fixed_split mtp_fixed mtp_experts plain; do
