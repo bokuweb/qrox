@@ -16,6 +16,12 @@ use std::{
 #[cfg(feature = "runtime")]
 pub(crate) mod memo;
 
+#[cfg(feature = "runtime")]
+thread_local! {
+    pub(super) static PAIR_PROFILE: std::cell::Cell<Option<[(usize, std::time::Duration); 2]>> =
+        const { std::cell::Cell::new(None) };
+}
+
 const D: usize = 128;
 const H: usize = 32;
 const V: usize = D * H;
@@ -1805,6 +1811,28 @@ impl Layer {
     // The recovery journal always stores six columns. Complete only the
     // live prefix and leave the unused suffix zeroed for the causal scan.
     fn project_live(&self, input: bool, x: &[qrox::q8::Block], y: &mut [[f32; 6]], live: usize) {
+        #[cfg(feature = "runtime")]
+        if live == 2 {
+            if let Some(mut stats) = PAIR_PROFILE.get() {
+                let start = Instant::now();
+                self.project_live_inner(input, x, y, live);
+                let slot = &mut stats[usize::from(!input)];
+                slot.1 += start.elapsed();
+                slot.0 += 1;
+                PAIR_PROFILE.set(Some(stats));
+                return;
+            }
+        }
+        self.project_live_inner(input, x, y, live)
+    }
+
+    fn project_live_inner(
+        &self,
+        input: bool,
+        x: &[qrox::q8::Block],
+        y: &mut [[f32; 6]],
+        live: usize,
+    ) {
         #[cfg(feature = "runtime")]
         if live < 6 {
             #[cfg(all(

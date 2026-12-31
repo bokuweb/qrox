@@ -476,6 +476,13 @@ pub fn run(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let gdn_pair = flags("QROX_GDN_INPUT_PAIR", "0")?;
+    let pair_profile = std::env::var("QROX_PROFILE_GDN_PAIR").as_deref() == Ok("1");
+    let pair_rows = match std::env::var("QROX_GDN_PAIR_ROWS").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => 0,
+        Ok("2") if NATIVE_VNNI => 2,
+        Ok("4") if NATIVE_VNNI => 4,
+        _ => return Err(invalid()),
+    };
     let gdn_prefix = flags("QROX_GDN_PREFIX", "0")?;
     let tail_rows = std::env::var("QROX_Q8_TAIL_ROWS")
         .unwrap_or_else(|_| "0".into())
@@ -1209,7 +1216,10 @@ pub fn run(
         let (ref label, tail) = tail_rows[round % tail_rows.len()];
         let input_pair = gdn_pair[round % gdn_pair.len()];
         println!("gdn_input_pair={input_pair}");
-        let prefix = gdn_prefix[round % gdn_prefix.len()];
+        let prefix = pair_rows != 0 || gdn_prefix[round % gdn_prefix.len()];
+        if pair_rows != 0 && tail[0] != 0 {
+            return Err(invalid());
+        }
         println!("q8_tail_rows={label} gdn_prefix={prefix}");
         let tasks = q8_tasks[round % q8_tasks.len()];
         println!("q8_tasks={tasks}");
@@ -1466,6 +1476,8 @@ pub fn run(
             crate::parallel::Q8_TASKS.set(tasks);
             crate::parallel::TAIL_ROWS.set(tail);
             crate::parallel::GDN_PREFIX.set(prefix);
+            crate::parallel::GDN_PAIR_ROWS.set(pair_rows);
+            gdn::PAIR_PROFILE.set(pair_profile.then(Default::default));
             crate::parallel::GDN_ZMM4.set(zmm4);
             crate::parallel::GDN_ALIGN6.set(align6);
             crate::parallel::EXPAND_Q8.set(expand);
@@ -7707,6 +7719,13 @@ impl Model {
             }
         }
         let total = start.elapsed();
+        if let Some([(ni, ti), (no, to)]) = gdn::PAIR_PROFILE.get() {
+            gdn::PAIR_PROFILE.set(Some(Default::default()));
+            println!(
+                "gdn_pair_rows={} input_calls={ni} output_calls={no} input_ms={:.3} output_ms={:.3}",
+                crate::parallel::GDN_PAIR_ROWS.get(), ti.as_secs_f64() * 1e3, to.as_secs_f64() * 1e3
+            );
+        }
         #[cfg(unix)]
         if let Some(mid) = boundary {
             let end = usage()?;

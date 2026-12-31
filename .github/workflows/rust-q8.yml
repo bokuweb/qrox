@@ -154,7 +154,8 @@ jobs:
             if [[ "${{ inputs.mtp_gdn }}" == true ]]; then
               cargo test --release --locked --lib six_matches_independent_columns
               target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twobothrouteple1 twobothrouteplegdn1 twobothrouteplegdn1 twobothrouteple1 twobothrouteple2 twobothrouteplegdn2 twobothrouteplegdn2 twobothrouteple2 plain_end)
+              export QROX_PROFILE_GDN_PAIR=1
+              modes=(plain twodefault1 twogdn1 twogdnrow2x1 twogdnrow4x1 twogdnrow4x1 twogdnrow2x1 twogdn1 twodefault1 plain_end)
             fi
             if [[ "${{ inputs.mtp_gap }}" == true ]]; then
               cargo test --release --locked --bin qrox packed_scores_and_selection
@@ -219,7 +220,9 @@ jobs:
               if [[ "$mode" == *pair1 ]]; then export QROX_GDN_INPUT_PAIR=1; fi
               export QROX_MTP_MIN_GAP=0
               if [[ "$mode" == *gap3 ]]; then export QROX_MTP_MIN_GAP=2; fi
-              export QROX_GDN_PREFIX=0
+              export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0
+              if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi
+              if [[ "$mode" == twogdnrow4x1 ]]; then export QROX_GDN_PAIR_ROWS=4; fi
               if [[ "$mode" == *gdn* ]]; then export QROX_GDN_PREFIX=1; fi
               export QROX_LIVE_PLE=0
               if [[ "$mode" == twoboth*ple* ]]; then export QROX_LIVE_PLE=1; fi
@@ -256,11 +259,14 @@ jobs:
                 fi
               fi
               if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
-              if [[ "$mode" == twodefault1 || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
+              if [[ "$mode" == twogdn* || "$mode" == twodefault1 || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
               if [[ "${{ inputs.mtp_gdn }}" == true ]]; then
                 expected=false
                 if [[ "$mode" == *gdn* ]]; then expected=true; fi
+                if [[ "$mode" == two* ]]; then
+                  grep -E "^gdn_pair_rows=$QROX_GDN_PAIR_ROWS input_calls=[1-9][0-9]* output_calls=[1-9]" "$dir/$mode.log"
+                fi
                 grep -q " gdn_prefix=$expected$" "$dir/$mode.log"
               fi
               if [[ "${{ inputs.mtp_router }}" == true ]]; then

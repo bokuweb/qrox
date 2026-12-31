@@ -1079,6 +1079,67 @@ pub fn matvec_prefix<const N: usize, const STRIDE: usize>(
     true
 }
 
+// Two consecutive positions share every Q8 weight. Reuse both activation
+// loads and fp16 conversions across R rows without packing either operand.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub fn pair_prefix_rows<const R: usize>(
+    matrix: &[Block],
+    inputs: &[Block],
+    out: &mut [[f32; 6]],
+) -> bool {
+    use core::arch::x86_64::*;
+    const { assert!(R == 2 || R == 4) }
+    let n = inputs.len() / 2;
+    if n == 0 || inputs.len() != 2 * n || n.checked_mul(out.len()) != Some(matrix.len()) {
+        return false;
+    }
+    let (a, b) = inputs.split_at(n);
+    let mut rows = out.chunks_exact_mut(R);
+    let mut weights = matrix;
+    for dst in rows.by_ref() {
+        let (tile, rest) = weights.split_at(R * n);
+        weights = rest;
+        // SAFETY: tile has R complete rows of n blocks. Both inputs have
+        // n blocks and all byte loads cover exactly one 32-byte values field.
+        unsafe {
+            let mut acc = [[_mm256_setzero_ps(); 2]; R];
+            for (k, (x, y)) in a.iter().zip(b).enumerate() {
+                let xv = [x, y].map(|v| {
+                    _mm256_xor_si256(
+                        _mm256_loadu_si256(v.values.as_ptr().cast()),
+                        _mm256_set1_epi8(-128),
+                    )
+                });
+                let dx = [x.factor(), y.factor()];
+                for r in 0..R {
+                    let w = tile.get_unchecked(r * n + k);
+                    let v = _mm256_loadu_si256(w.values.as_ptr().cast());
+                    let correction = w.bias(v);
+                    let scale = w.factor();
+                    for c in 0..2 {
+                        let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, xv[c], v));
+                        acc[r][c] = _mm256_fmadd_ps(dot, _mm256_set1_ps(scale * dx[c]), acc[r][c]);
+                    }
+                }
+            }
+            for (d, row) in dst.iter_mut().zip(acc) {
+                for (val, v) in d.iter_mut().zip(row) {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    *val = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                }
+            }
+        }
+    }
+    matvec_prefix::<2, 6>(weights, inputs, rows.into_remainder())
+}
+
 /// # Safety
 /// Caller supplies contiguous matrix (n * blocks), vector (blocks) and
 /// exclusive output (n). All sizes are nonzero and fit in isize bytes.
@@ -1188,6 +1249,20 @@ mod tests {
         assert!(matvec6(&w, &x, &mut y));
         let mut padded = [[17.; 6]; 7];
         assert!(matvec_prefix::<2, 6>(&w, &x[..10], &mut padded));
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        for kernel in [pair_prefix_rows::<2>, pair_prefix_rows::<4>] {
+            let mut got = [[17.; 6]; 7];
+            assert!(!kernel(&w, &x[..9], &mut got));
+            assert!(!kernel(&w[..34], &x[..10], &mut got));
+            assert!(kernel(&w, &x[..10], &mut got));
+            assert_eq!(got.map(|r| r.map(f32::to_bits)), padded.map(|r| r.map(f32::to_bits)));
+        }
         for (a, b) in padded.iter().zip(y) {
             assert_eq!(a[..2], b[..2]);
             assert_eq!(a[2..], [17.; 4]);
