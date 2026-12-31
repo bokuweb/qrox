@@ -52,7 +52,7 @@ run_mode() (
         ' "$dir/log" || { echo "mode=$mode GDN path not exercised" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(threads=|gdn_pair_rows=|blocks=|lookup |mtp_(calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(threads=|gdn_pair_rows=|blocks=|lookup |mtp_(expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
 if [[ ${QROX_COMPARE_GDN_PREFIX:-0} == 1 ]]; then

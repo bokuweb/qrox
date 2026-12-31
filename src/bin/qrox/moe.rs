@@ -500,8 +500,22 @@ fn prompt_buffer_reuses_across_workers_without_aliasing() {
     assert_eq!(cache.lock().unwrap()[0][0], 7.);
 }
 
+// Group counts describe the logical weight footprint. They do not measure
+// DRAM traffic: a kernel can reload a row, or hit a resident cache line.
+#[cfg(feature = "runtime")]
+#[derive(Default, Copy, Clone)]
+pub(super) struct LiveExpertProfile {
+    pub calls: usize,
+    pub routes: usize,
+    pub groups: usize,
+    pub singletons: usize,
+    pub dispatch: std::time::Duration,
+}
+
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static LIVE_EXPERT_PROFILE: std::cell::Cell<Option<LiveExpertProfile>> = const {std::cell::Cell::new(None)};
+    pub(super) static LIVE_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static BALANCE_EXPERTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static HOT_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static GROUP_QUARTERS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -1295,6 +1309,7 @@ fn dispatch_groups(
     wide: bool,
     chunk: bool,
     spread: bool,
+    split_live: bool,
 ) {
     use rayon::prelude::*;
     let balance = BALANCE_EXPERTS.get() && inputs.len() > 6;
@@ -1346,7 +1361,7 @@ fn dispatch_groups(
         return project_six(groups, experts, inputs, wide, SIX_PIPE.get());
     }
     let threshold = GROUP_QUARTERS.get();
-    let split_single = inputs.len() == 6 && SIX_SPLIT.get();
+    let split_single = split_live || (inputs.len() == 6 && SIX_SPLIT.get());
     let apply_job = |(g, dst): ExpertGroup<'_>, finish: bool| {
         let weights = &experts[g[0].0];
         // A singleton has no other activations to share weights with.
@@ -1976,6 +1991,14 @@ impl Layer {
             }
             eprintln!("expert_passes six={six} wide={wide}");
         }
+        // Only grouped_live uses the 48-slot array with a partial tile.
+        let live = J == 48 && (2..=5).contains(&inputs.len());
+        let profile = if live && LIVE_EXPERT_PROFILE.get().is_some() {
+            let singles = groups.iter().filter(|(g, _)| g.len() == 1).count();
+            Some((groups.len(), singles, Instant::now()))
+        } else {
+            None
+        };
         dispatch_groups(
             groups,
             &self.experts,
@@ -1983,7 +2006,18 @@ impl Layer {
             self.wide_q45,
             self.chunk_groups && count > 48,
             self.spread_groups,
+            live && LIVE_SPLIT.get(),
         );
+        if let Some((distinct, singles, start)) = profile {
+            let elapsed = start.elapsed();
+            let mut stats = LIVE_EXPERT_PROFILE.get().unwrap();
+            stats.calls += 1;
+            stats.routes += count;
+            stats.groups += distinct;
+            stats.singletons += singles;
+            stats.dispatch += elapsed;
+            LIVE_EXPERT_PROFILE.set(Some(stats));
+        }
         let mut out = vec![[0.; 2048]; top.len()];
         out.par_iter_mut().enumerate().for_each(|(i, row)| {
             if TILE_SUM.get() {
@@ -2624,6 +2658,7 @@ fn grouped_projections_match_individual_experts_full_q6() {
         false,
         true,
         true,
+        false,
     );
     assert!(split
         .as_flattened()
@@ -3186,6 +3221,7 @@ fn queued_splits_keep_rows_in_slot_order() {
                 false,
                 false,
                 true,
+                false,
             );
         });
         out.as_flattened()
@@ -3241,6 +3277,7 @@ fn six_queue_preserves_mixed_expert_slots() {
                     false,
                     false,
                     true,
+                    false,
                 );
             });
             out
@@ -3302,6 +3339,7 @@ fn hot_rows_preserve_panel_tails_and_slot_order() {
                     vec![(&jobs, &mut out)],
                     &experts,
                     &inputs,
+                    false,
                     false,
                     false,
                     false,
@@ -3537,6 +3575,7 @@ fn profile_groups<const B: usize>(bins: [usize; B], name: &str) {
                     false,
                     chunk,
                     enabled && name.starts_with("expert_spread"),
+                    false,
                 );
             });
             let us = now.elapsed().as_micros();

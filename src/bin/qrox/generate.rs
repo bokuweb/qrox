@@ -1011,6 +1011,8 @@ pub fn run(
             "MTP requires --generate and QROX_MTP pointing at a GGUF with blk.40, without DFlash2",
         ));
     }
+    let live_split = use_mtp && flags("QROX_MTP_SPLIT", "0")? == [true];
+    let live_profile = use_mtp && flags("QROX_PROFILE_MTP_EXPERTS", "0")? == [true];
     let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
     let mtp = if use_mtp {
         Some(mtp::Weights::load(mtp_path.unwrap())?)
@@ -1479,6 +1481,8 @@ pub fn run(
             crate::linear::MIX_STREAMS.set(mix_streams);
             crate::linear::FUSE_GATE.set(gate);
             crate::linear::TRIM_SUFFIX.set(trim_suffix);
+            crate::moe::LIVE_SPLIT.set(live_split);
+            crate::moe::LIVE_EXPERT_PROFILE.set(live_profile.then(Default::default));
             SKIPPED_INPUTS.set(0);
             BORROW_PAIR.set(borrow_pair);
             BORROW_CALLS.set(0);
@@ -1931,6 +1935,22 @@ pub fn run(
                 "gdn_pair_rows={pair_rows} input_calls={ni} output_calls={no} direct_calls={direct} input_ms={:.3} output_ms={:.3}",
                 ti.as_secs_f64() * 1e3, to.as_secs_f64() * 1e3
             );
+        }
+        if live_profile {
+            let mut total = crate::moe::LiveExpertProfile::default();
+            for stats in pool
+                .broadcast(|_| crate::moe::LIVE_EXPERT_PROFILE.take())
+                .into_iter()
+                .flatten()
+            {
+                total.calls += stats.calls;
+                total.routes += stats.routes;
+                total.groups += stats.groups;
+                total.singletons += stats.singletons;
+                total.dispatch += stats.dispatch;
+            }
+            println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
+                total.calls, total.routes, total.groups, total.singletons, total.dispatch.as_secs_f64()*1e3);
         }
         if trim_suffix {
             let skipped: usize = pool.broadcast(|_| SKIPPED_INPUTS.get()).into_iter().sum();
