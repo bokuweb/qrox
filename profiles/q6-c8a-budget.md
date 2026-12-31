@@ -1911,3 +1911,29 @@ logits 791 ms、復元65 ms。Expertの時間は本体に含まれる。
 gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
   -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true
 ```
+
+### 先読み延長と初手の足切りを分離
+
+[EPYC 9V74、4スレッド、合成モデル](https://github.com/bokuweb/qrox/actions/runs/53013044613/attempts/3)。
+同じ入力41、出力112を順方向と逆方向で測定。全条件で通常生成とID一致。
+速度は2回の平均、時間は投機部分の合計の2回平均。通常生成への切り替え分は
+速度に含むが検証時間には含まない。
+
+| 設定 | tok/s | 採択数 | ドラフト ms | 本体検証 ms | logits ms | 復元 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| qrox 通常 | 9.66 | — | — | — | — | — |
+| 調整済み1段 | 12.03 | 40 | 607 | 7251 | 1119 | 99 |
+| 固定1段 | 11.66 | 40 | 610 | 7536 | 1121 | 98 |
+| 固定2段 | 10.59 | 53 | 996 | 8046 | 1146 | 127 |
+| 最大5段、延長80% | 11.63 | 40 | 617 | 7549 | 1125 | 99 |
+| 最大5段、初手40%、延長80% | 8.93 | 0 | 964 | 0 | 0 | 0 |
+
+固定2段は検証が70回から57回に減っても本体の合計時間が増えた。
+合成モデルでは延長80%だけだと全て1段、初手40%を加えると110回全て見送り。
+この入力で確信度のしきい値を選んでも、実際に延長する実モデルの予測には使えない。
+調整済み1段の1.25倍は同一環境のqrox通常生成比。AMD実モデルでの標準版比は未測定。
+
+```sh
+gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
+  -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true -f mtp_depth=true
+```
