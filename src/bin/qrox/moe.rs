@@ -517,7 +517,7 @@ pub(super) struct LiveExpertProfile {
 #[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static LIVE_EXPERT_PROFILE: std::cell::Cell<Option<LiveExpertProfile>> = const {std::cell::Cell::new(None)};
-    pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
     pub(super) static LIVE_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static BALANCE_EXPERTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static HOT_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};

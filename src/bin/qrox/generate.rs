@@ -1021,7 +1021,13 @@ pub fn run(
             "MTP requires --generate and QROX_MTP pointing at a GGUF with blk.40, without DFlash2",
         ));
     }
-    let live_shared = use_mtp && flags("QROX_MTP_SHARED_ROWS", "0")? == [true];
+    use crate::shared::SharedRows;
+    let live_shared = match (use_mtp, std::env::var("QROX_MTP_SHARED_ROWS").as_deref()) {
+        (false, _) | (_, Err(std::env::VarError::NotPresent)) | (_, Ok("0")) => SharedRows::Off,
+        (_, Ok("1")) => SharedRows::Parallel,
+        (_, Ok("2")) => SharedRows::Local,
+        _ => return Err(invalid()),
+    };
     let live_split = use_mtp && flags("QROX_MTP_SPLIT", "0")? == [true];
     let live_profile = use_mtp && flags("QROX_PROFILE_MTP_EXPERTS", "0")? == [true];
     let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
@@ -1975,7 +1981,7 @@ pub fn run(
                 total.shared += stats.shared;
                 total.dispatch += stats.dispatch;
             }
-            println!("mtp_shared_rows={live_shared} calls={} shared_ms={:.2}",
+            println!("mtp_shared_rows={live_shared:?} calls={} shared_ms={:.2}",
                 total.shared_calls, total.shared.as_secs_f64()*1e3);
             println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
                 total.calls, total.routes, total.groups, total.singletons, total.dispatch.as_secs_f64()*1e3);

@@ -14,6 +14,14 @@ fn scale_bits(x: f32) -> u16 {
     }
     ((bits - 0x38000000 + 0xfff + ((bits >> 13) & 1)) >> 13) as u16
 }
+#[cfg(feature = "runtime")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SharedRows {
+    Off,
+    Parallel,
+    Local,
+}
+
 thread_local! {
     #[cfg(feature="runtime")]
     pub(crate) static SHARED_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -199,21 +207,21 @@ impl Shared {
     }
     #[cfg(feature = "runtime")]
     pub fn project6(&self, x: [&[f32; 2048]; 6]) -> Vec<[f32; 6]> {
-        self.project(x, crate::parallel::matvec6, false)
+        self.project(x, crate::parallel::matvec6, SharedRows::Off)
     }
 
     #[cfg(feature = "runtime")]
     pub fn tail(&self, x: &[&[f32; 2048]]) -> Option<Vec<[f32; 2048]>> {
-        self.tail_rows(x, false)
+        self.tail_rows(x, SharedRows::Off)
     }
 
     #[cfg(feature = "runtime")]
-    pub fn tail_rows(&self, x: &[&[f32; 2048]], fuse: bool) -> Option<Vec<[f32; 2048]>> {
+    pub fn tail_rows(&self, x: &[&[f32; 2048]], fuse: SharedRows) -> Option<Vec<[f32; 2048]>> {
         // Packed panels can own the only copy and require six columns.
         if self.packed() {
             return None;
         }
-        fn batch<const N: usize>(s: &Shared, x: &[&[f32; 2048]], fuse: bool) -> Vec<[f32; 2048]> {
+        fn batch<const N: usize>(s: &Shared, x: &[&[f32; 2048]], fuse: SharedRows) -> Vec<[f32; 2048]> {
             let y = s.project::<N>(x.try_into().unwrap(), crate::parallel::matvec_tail, fuse);
             (0..N).map(|i| std::array::from_fn(|j| y[j][i])).collect()
         }
@@ -231,7 +239,7 @@ impl Shared {
         &self,
         x: [&[f32; 2048]; N],
         kernel: impl Fn(&[Block], &[Block], &mut [[f32; N]]) -> bool + Sync,
-        fuse: bool,
+        fuse: SharedRows,
     ) -> Vec<[f32; N]> {
         let p = x.map(|x| {
             let z = self.router.iter().zip(x).map(|(w, x)| w * x).sum::<f32>();
@@ -241,8 +249,8 @@ impl Shared {
             .iter()
             .flat_map(|row| row.as_chunks::<32>().0.iter().map(quant))
             .collect::<Vec<_>>();
-        let h = if fuse {
-            self.hidden_rows::<N>(&input)
+        let h = if fuse != SharedRows::Off {
+            self.hidden_rows::<N>(&input, fuse)
         } else {
             let mut ab = [[0.; N]; 1024];
             if self.packed() {
@@ -291,7 +299,11 @@ impl Shared {
                 .1
                 .project6::<2>(&h, y.as_flattened_mut().as_chunks_mut::<6>().0);
         } else {
-            assert!(kernel(&self.down, &h, &mut y));
+            if fuse == SharedRows::Local {
+                assert!(qrox::q8::matvec_columns(&self.down, &h, &mut y));
+            } else {
+                assert!(kernel(&self.down, &h, &mut y));
+            }
         }
         for row in &mut y {
             for i in 0..N {
@@ -303,10 +315,10 @@ impl Shared {
     // Each job owns one full Q8_0 activation block per position.
     // Keep gate and up local until the block has been requantized.
     #[cfg(feature = "runtime")]
-    fn hidden_rows<const N: usize>(&self, input: &[Block]) -> Vec<Block> {
+    fn hidden_rows<const N: usize>(&self, input: &[Block], fuse: SharedRows) -> Vec<Block> {
         use rayon::prelude::*;
         let mut tiles = [[input[0]; N]; 16];
-        tiles.par_iter_mut().enumerate().for_each(|(t, dst)| {
+        let project = |(t, dst): (usize, &mut [Block; N])| {
             let range = t * 32 * 64..(t + 1) * 32 * 64;
             let mut gate = [[0.; N]; 32];
             let mut up = [[0.; N]; 32];
@@ -318,7 +330,12 @@ impl Shared {
                     g / (1. + (-g).exp()) * up[j][i]
                 }));
             }
-        });
+        };
+        if fuse == SharedRows::Local {
+            tiles.iter_mut().enumerate().for_each(project);
+        } else {
+            tiles.par_iter_mut().enumerate().for_each(project);
+        }
         (0..N).flat_map(|i| tiles.iter().map(move |tile| tile[i])).collect()
     }
 
@@ -458,9 +475,11 @@ fn batched_shared_expert_matches_six_independent_projections() {
         for n in 2..=5 {
             let refs = xs.each_ref();
             let baseline = shared.tail(&refs[..n]).unwrap();
-            let fused = shared.tail_rows(&refs[..n], true).unwrap();
-            for (a, b) in baseline.iter().flatten().zip(fused.iter().flatten()) {
-                assert_eq!(a.to_bits(), b.to_bits());
+            for mode in [SharedRows::Parallel, SharedRows::Local] {
+                let fused = shared.tail_rows(&refs[..n], mode).unwrap();
+                for (a, b) in baseline.iter().flatten().zip(fused.iter().flatten()) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
             }
         }
     });

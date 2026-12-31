@@ -141,10 +141,15 @@ trap 'rm -rf "$dir"' EXIT
     cargo test --release --locked --bin qrox batched_shared_expert_matches_six_independent_projections | grep 'batched_shared_expert_matches_six_independent_projections .* ok'
     modes=(plain twogdn1 twogdnrows1 twobothrouteple2 twobothrouteplerows2 twobothrouteple3 twobothrouteplerows3
            twobothrouteplerows3 twobothrouteple3 twobothrouteplerows2 twobothrouteple2 twogdnrows1 twogdn1 plain_end)
+    if [[ "${MTP_GDN:-false}" == true ]]; then
+      modes=(plain twogdn1 twogdnrows1 twogdnlocal1 twogdnlocalsplit1 twogdnsplit1
+             twogdnsplit1 twogdnlocalsplit1 twogdnlocal1 twogdnrows1 twogdn1 plain_end)
+    fi
   fi
   for mode in "${modes[@]}"; do
     export QROX_MTP_SHARED_ROWS=0
     if [[ "$mode" == *rows? ]]; then export QROX_MTP_SHARED_ROWS=1; fi
+    if [[ "$mode" == twogdnlocal* ]]; then export QROX_MTP_SHARED_ROWS=2; fi
     export QROX_MTP_TAIL_GAP=0
     export QROX_MTP_SPLIT=0
     if [[ "$mode" == *split? ]]; then export QROX_MTP_SPLIT=1; fi
@@ -182,7 +187,7 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
     if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi
     if [[ "$mode" == twogdnrow4x1 ]]; then export QROX_GDN_PAIR_ROWS=4; fi
-    if [[ "$mode" == twogdnfixed* || "$mode" == twogdn1 || "$mode" == twogdntrim1 || "$mode" == twogdnsplit1 ]]; then unset QROX_GDN_PREFIX; fi
+    if [[ "$mode" == twogdnfixed* || "$mode" == twogdn1 || "$mode" == twogdntrim1 || "$mode" == twogdnsplit1 || "$mode" == twogdnrows1 || "$mode" == twogdnlocal* ]]; then unset QROX_GDN_PREFIX; fi
     export QROX_LIVE_PLE=0
     if [[ "$mode" == twoboth*ple* ]]; then export QROX_LIVE_PLE=1; fi
     export QROX_LIVE_ROUTER=0
@@ -237,8 +242,9 @@ trap 'rm -rf "$dir"' EXIT
       grep -Eq "^mtp_expert_split=$expected calls=[1-9][0-9]* routes=[1-9][0-9]* groups=[1-9][0-9]* singletons=[1-9]" "$dir/$mode.log"
     fi
     if [[ "$shared_rows" == true && "$mode" == two* ]]; then
-      expected=false
-      if [[ "$mode" == *rows? ]]; then expected=true; fi
+      expected=Off
+      if [[ "$mode" == *rows? ]]; then expected=Parallel; fi
+      if [[ "$mode" == twogdnlocal* ]]; then expected=Local; fi
       grep -Eq "^mtp_shared_rows=$expected calls=[1-9]" "$dir/$mode.log"
       {
         grep '^mtp_calls=' "$dir/$mode.log" | cut -d']' -f1

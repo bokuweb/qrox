@@ -19,8 +19,9 @@ compare_key=${QROX_COMPARE_MTP_SHORT_KEY:-0}
 compare_state=${QROX_COMPARE_GDN_STATE:-0}
 compare_reject=${QROX_COMPARE_REJECT_HEAD:-0}
 compare_gate=${QROX_COMPARE_GATE34:-0}
+compare_shared=${QROX_COMPARE_MTP_SHARED:-0}
 check_mtp=0
-if [[ $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
+if [[ $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
 fi
 run_mode() (
@@ -44,11 +45,16 @@ run_mode() (
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
             if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
             if [[ $mode == mtp_prune3 ]]; then export QROX_MTP_TAIL_GAP=0.01; fi ;;
-        mtp|mtp_prefix|mtp_copy|mtp_experts|mtp_split|mtp_fixed|mtp_fixed_split|seed|seed_short|record_*|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
+        mtp|mtp_prefix|mtp_copy|mtp_experts|mtp_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split|seed|seed_short|record_*|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
     esac
     case $mode in
-        mtp_experts|mtp_split|mtp_fixed|mtp_fixed_split)
+        mtp_experts|mtp_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split)
             export QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_SPLIT=0
+            if [[ $compare_shared == 1 ]]; then
+                export QROX_MTP_SHARED_ROWS=0
+                if [[ $mode == mtp_rows* ]]; then export QROX_MTP_SHARED_ROWS=1; fi
+                if [[ $mode == mtp_rows_local* ]]; then export QROX_MTP_SHARED_ROWS=2; fi
+            fi
             if [[ $mode == mtp*split ]]; then export QROX_MTP_SPLIT=1; fi ;;
         mtp_copy|mtp_prefix)
             export QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=0
@@ -146,7 +152,19 @@ run_mode() (
             END {exit !ok}
         ' "$dir/log" || { echo "mode=$mode GDN path not exercised" >&2; exit 1; }
     fi
-    if [[ $mode == mtp_experts || $mode == mtp_split || $mode == mtp_fixed* ]]; then
+    if [[ $mode == mtp_experts || $mode == mtp_split || $mode == mtp_fixed* || $mode == mtp_rows* ]]; then
+        if [[ $compare_shared == 1 ]]; then
+            fused=Off
+            if [[ $mode == mtp_rows* ]]; then fused=Parallel; fi
+            if [[ $mode == mtp_rows_local* ]]; then fused=Local; fi
+            grep -E "^mtp_shared_rows=$fused calls=[1-9]" "$dir/log" | cut -d' ' -f2 > "$dir/shared" || {
+                echo "mode=$mode missing shared Expert calls" >&2
+                exit 1
+            }
+            grep '^mtp_calls=' "$dir/log" | cut -d']' -f1 >> "$dir/shared"
+            if [[ ! -f $dir/base_shared ]]; then cp "$dir/shared" "$dir/base_shared"; fi
+            cmp -s "$dir/base_shared" "$dir/shared" || { echo "mode=$mode shared calls or MTP acceptance changed" >&2; exit 1; }
+        fi
         if [[ $compare_state == 1 ]]; then
             fixed=false
             if [[ $mode == mtp_fixed* ]]; then fixed=true; fi
@@ -166,9 +184,16 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(record=|tail_pruned=|gap_saved_steps=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ $compare_shared == 1 ]]; then
+    for mode in plain mtp_experts mtp_rows mtp_rows_local mtp_rows_local_split mtp_split \
+                mtp_split mtp_rows_local_split mtp_rows_local mtp_rows mtp_experts plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_gate == 1 ]]; then
     for mode in plain verify1 verify2 gate2 verify3 gate3 gate3 verify3 gate2 verify2 verify1 plain; do
         run_mode "$mode"
