@@ -528,7 +528,7 @@ pub(super) struct LiveExpertProfile {
     pub singletons: usize,
     pub local_groups: [usize; 2],
     // Logical matrix bytes, not DRAM traffic. Index by live positions minus two.
-    pub widths: [ExpertWidth; 4],
+    pub widths: [ExpertWidth; 5],
     pub dispatch: std::time::Duration,
     pub shared_calls: usize,
     pub shared: std::time::Duration,
@@ -542,11 +542,18 @@ pub(super) struct LiveExpertProfile {
 // per pool round and drain it after the single sequence's verifier joins.
 #[cfg(feature = "runtime")]
 #[derive(Default)]
-pub(super) struct ExpertTraffic([std::sync::atomic::AtomicU64; 5]);
+pub(super) struct ExpertTraffic(
+    [std::sync::atomic::AtomicU64; 6],
+    std::sync::atomic::AtomicBool,
+);
 
 #[cfg(feature = "runtime")]
 impl ExpertTraffic {
-    fn record(&self, first_use: [u64; 5]) {
+    pub(super) fn verifying(&self, active: bool) {
+        self.1.store(active, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn record(&self, first_use: [u64; 6]) {
         for (counter, bytes) in self.0.iter().zip(first_use) {
             if bytes != 0 {
                 counter.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -564,14 +571,16 @@ impl ExpertTraffic {
 #[test]
 fn traffic_counts_only_experts_first_needed_in_discarded_suffix() {
     let t = ExpertTraffic::default();
-    t.record([100, 60, 30, 0, 0]);
-    t.record([90, 70, 40, 0, 0]);
+    t.record([100, 60, 30, 0, 0, 0]);
+    t.record([90, 70, 40, 0, 0, 0]);
     assert_eq!(t.take(2), (390, 200, 70));
     assert_eq!(t.take(1), (0, 0, 0));
-    t.record([80, 40, 0, 0, 0]);
+    t.record([80, 40, 0, 0, 0, 0]);
     assert_eq!(t.take(2), (120, 40, 0));
-    t.record([80, 40, 0, 0, 0]);
+    t.record([80, 40, 0, 0, 0, 0]);
     assert_eq!(t.take(1), (120, 40, 40));
+    t.record([10, 20, 30, 40, 50, 60]);
+    assert_eq!(t.take(5), (210, 200, 60));
 }
 
 #[cfg(feature = "runtime")]
@@ -2216,11 +2225,17 @@ impl Layer {
         }
         // Only grouped_live uses the 48-slot array with a partial tile.
         let live = J == 48 && (2..=5).contains(&inputs.len());
-        let profile = if live && LIVE_EXPERT_PROFILE.get().is_some() {
+        // A full tile also runs during prefill. Count it only inside the
+        // verifier, without changing split dispatch for partial tiles.
+        let profile = if J == 48 && LIVE_EXPERT_PROFILE.get().is_some()
+            && (live || (inputs.len() == 6 && LIVE_TRAFFIC.with_borrow(|t| {
+                t.as_ref().is_some_and(|t| t.1.load(std::sync::atomic::Ordering::Relaxed))
+            })))
+        {
             let singles = groups.iter().filter(|(g, _)| g.len() == 1).count();
             let mut unique = 0u64;
             let mut separate = 0u64;
-            let mut first_use = [0; 5];
+            let mut first_use = [0; 6];
             for (g, _) in &groups {
                 let bytes = self.experts[g[0].0].iter().map(|m| m.1.len() as u64).sum::<u64>();
                 // Both job sorters order slots within each expert.

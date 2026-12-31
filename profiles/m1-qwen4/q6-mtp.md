@@ -1164,3 +1164,59 @@ for order in 0 1; do
   bash benches/mtp_pack_prefix.sh "$model" profiles/m1-qwen4/story.ids
 done
 ```
+
+## 浅いMTPから検証付き転記を延ばす
+
+`QROX_MTP_COPY_WIDE=1` で、MTPの候補生成を1個または2個に抑えたまま、
+入力例から末尾を補い、本体で最大5候補まで検証する。
+`QROX_MTP_COPY_MIN` は必要な転記長（1〜4）。出力予算の最後の1枠は
+本体の補正用に残す。候補の棄却や不一致があれば本体の出力を優先する。
+既定は無効。6位置のExpert計測は本体検証中だけ有効にし、入力処理を除外した。
+
+M1 Proの実モデル、4スレッド、単独。投機なしのウォームアップ後、
+MTP深さ2（延長95%、保持80%）と同じ設定に転記を加えたものを
+ABBA BAABで各4回。各列は中央値。生成速度は初回トークンを除く。
+外付けSSD上でページ読み込みの影響がある。標準llama.cppとは保存済みの
+greedy IDを照合した。速度比はqrox内の比較で、AMDの実測ではない。
+
+| 入力・設定 | tok/s | 本体検証回数 | 下書き ms | 本体 ms | 出力層 ms | 復元 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 自由生成 | 23.15 | 41 | 120.81 | 2996.67 | 254.68 | 13.88 |
+| 自由生成＋転記 | 24.83 | 41 | 116.00 | 2782.82 | 244.82 | 13.55 |
+| 書式変換 | 28.02 | 16 | 66.50 | 1474.14 | 115.52 | 0.64 |
+| 書式変換＋短い履歴で転記 | 24.22 | 17 | 53.14 | 1721.78 | 137.47 | 9.06 |
+| JSON転記 | 28.70 | 21 | 82.65 | 1856.34 | 180.00 | 0.81 |
+| JSON転記＋候補延長 | 34.95 | 11 | 22.50 | 1590.87 | 167.14 | 0.36 |
+
+JSON転記は全9試行で標準版の64 IDに一致。転記41/41採択。
+各層・各検証内で重複を除いたExpert重みの合計は37.49→30.75 GB。
+これは論理量で、DRAMの実測値とは異なる。深さ5＋転記でも以前に
+同程度の速度が出ている。今回の改善は深さ2で転記長を確保できた点にある。
+自由生成は全9試行で標準版の80 IDに一致。転記ゼロ、MTP採択31＋7、
+Expert重み50.35 GBで共通だったため、速度差を転記による改善とは扱わない。
+
+書式変換は各試行でqrox投機なしの48 IDと一致。
+`QROX_MTP_SHORT_KEY=1` では転記4/14採択、4回の棄却で4.63 GB分の
+Expert重みが無駄になった。この設定は既定で無効。
+通常の履歴照合でも転記0/7採択で28.92→25.11 tok/sと低下した。
+このため候補延長時の履歴照合は別途 `QROX_MTP_COPY_HISTORY=1` を指定した
+実験に限る。上の自由生成と書式変換は履歴照合を許した試験。
+入力例を必須にした再試験では、書式変換の転記候補がゼロになった。
+MTPのみ29.81、候補延長あり29.90 tok/sで、どちらも検証16回、30.90 GB。
+同じ制限でJSON転記も再試験し、29.98→34.96 tok/s、41/41採択、
+全9試行で64 ID一致。初回トークンは2454→2456 msで差は小さい。
+
+```bash
+export QROX_THREADS=4 QROX_QSA_FLASH_INPUTS=1 QROX_MTP_COARSE_ROWS=32768
+export QROX_COMPARE_MTP_COPY=2 QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0
+p=profiles/m1-qwen4
+QROX_PREDICT=64 QROX_EXPECT_IDS=$p/variable-q6-greedy.ids \
+  bash benches/mtp_depth.sh "$model" "$p/variable.ids"
+QROX_MTP_COPY_HISTORY=1 QROX_Q8_EVEN=1 QROX_PREDICT=80 QROX_EXPECT_IDS=$p/story-q6-greedy80.ids \
+  bash benches/mtp_depth.sh "$model" "$p/story.ids"
+QROX_PREDICT=48 bash benches/mtp_depth.sh "$model" "$p/lookup-format.ids"
+for short in 0 1; do
+  QROX_MTP_COPY_HISTORY=1 QROX_MTP_SHORT_KEY=$short QROX_PREDICT=48 \
+    bash benches/mtp_depth.sh "$model" "$p/lookup-format.ids"
+done
+```

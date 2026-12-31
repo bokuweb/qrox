@@ -251,6 +251,8 @@ struct Execution {
     mtp_end: bool,
     mtp_history_tail: bool,
     mtp_copy_min: usize,
+    mtp_copy_wide: bool,
+    mtp_copy_history: bool,
     mtp_short_key: bool,
     mtp_record: bool,
     cold_guard: bool,
@@ -1139,6 +1141,8 @@ pub fn run(
     let first_pct = percentages("QROX_MTP_FIRST_PCT")?;
     let mtp_tail_pause = flags("QROX_MTP_TAIL_PAUSE", "0")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
+    let copy_history = flags("QROX_MTP_COPY_HISTORY", "0")?;
+    let copy_wide = flags("QROX_MTP_COPY_WIDE", "0")?;
     let copy_min = percentages("QROX_MTP_COPY_MIN")?;
     let history_tail = flags("QROX_MTP_HISTORY_TAIL", "0")?;
     let mtp_records = flags("QROX_MTP_RECORD", "0")?;
@@ -1852,7 +1856,11 @@ pub fn run(
             return Err(invalid());
         }
         let mtp_copy_min = usize::from(copy_min[round % copy_min.len()]);
-        if mtp_copy_min > 0 && (mtp_copy_min >= mtp || backoff || adaptive_mtp[round % adaptive_mtp.len()]) {
+        let mtp_copy_wide = copy_wide[round % copy_wide.len()];
+        let copy_limit = if mtp_copy_wide { 5 } else { mtp };
+        if (mtp_copy_wide && (mtp_copy_min == 0 || !matches!(mtp, 1 | 2)))
+            || (mtp_copy_min > 0 && (mtp_copy_min >= copy_limit || backoff || adaptive_mtp[round % adaptive_mtp.len()]))
+        {
             return Err(invalid());
         }
         let mtp_prefix_pct = prefix_pct[round % prefix_pct.len()];
@@ -1868,6 +1876,7 @@ pub fn run(
         {
             return Err(invalid());
         }
+        println!("mtp_copy_wide={mtp_copy_wide}");
         println!("mtp_prefix_pct={mtp_prefix_pct}");
         println!("mtp_keep_pct={mtp_keep_pct}");
         println!("mtp_first_pct={mtp_first_pct}");
@@ -1974,6 +1983,8 @@ pub fn run(
             mtp_end: mtp_end[round % mtp_end.len()],
             mtp_history_tail,
             mtp_copy_min,
+            mtp_copy_wide,
+            mtp_copy_history: copy_history[round % copy_history.len()],
             mtp_short_key,
             mtp_record: mtp_records[round % mtp_records.len()],
             adaptive_mtp: adaptive_mtp[round % adaptive_mtp.len()],
@@ -4492,6 +4503,59 @@ fn draft_trim_never_commits_uncomputed_outputs() {
 // prefix so conflicting delimiters do not inflate verification width.
 fn mtp_history_tail(row: &[u64], ids: &mut [u64; 5], limit: usize, short: bool) -> usize {
     history_span(row, ids, 1, limit, short)
+}
+
+// Leave one output slot for the target correction, even on a full hit.
+fn copy_window(wide: bool, depth: usize, remaining: usize) -> usize {
+    (if wide { 5 } else { depth }).min(remaining.saturating_sub(1))
+}
+
+fn copy_proposal(
+    plan: Option<&[u64]>,
+    row: &[u64],
+    prompt: usize,
+    seed: &[u64],
+    min: usize,
+    limit: usize,
+    short: bool,
+) -> Option<([u64; 5], usize)> {
+    if min == 0 || seed.len() + min > limit {
+        return None;
+    }
+    let mut guess = [0; 5];
+    guess[..seed.len()].copy_from_slice(seed);
+    let n = if let Some(plan) = plan {
+        planned_tail(plan, &row[prompt..], &mut guess, seed.len(), limit)
+    } else {
+        history_span(row, &mut guess, seed.len(), limit, short)
+    };
+    (n >= seed.len() + min).then_some((guess, n))
+}
+
+#[test]
+fn copy_after_last_neural_guess_reserves_correction() {
+    let plan = [1, 2, 3, 4, 5, 6];
+    let row = [99, 1];
+    for depth in 1..=2 {
+        for remaining in 0usize..=7 {
+            let seed = &plan[1..=depth];
+            let propose = |wide, min| {
+                copy_proposal(Some(&plan), &row, 1, seed, min, copy_window(wide, depth, remaining), false)
+            };
+            assert_eq!(propose(false, 1), None);
+            assert_eq!(propose(true, 0), None);
+            let n = remaining.saturating_sub(1).min(5);
+            for min in 1..=4 {
+                let result = propose(true, min);
+                assert_eq!(result.is_some(), n >= depth + min);
+                if let Some((ids, used)) = result {
+                    assert_eq!(used, n);
+                    assert_eq!(&ids[..used], &plan[1..=n]);
+                }
+            }
+        }
+    }
+    assert_eq!(copy_proposal(Some(&plan), &row, 1, &[2, 9], 1, 5, false), None);
 }
 
 fn planned_tail(
@@ -7735,6 +7799,7 @@ impl Model {
                         let proposal = if let Some((state, weights)) = mtp.as_mut() {
                             let begin = Instant::now();
                             candidates.clear();
+                            let plan = examples[0].as_deref().or(mtp_plan.as_deref());
                             let draft = state.propose(
                                 weights,
                                 self,
@@ -7745,24 +7810,23 @@ impl Model {
                                 execution.mtp_confidence,
                                 trace.then_some(&mut first_score),
                                 execution.probe_head.then_some(&mut candidates),
+                                execution.mtp_copy_wide,
                                 |seed| {
-                                    let min = execution.mtp_copy_min;
-                                    let limit = mtp_limit.min(remaining - 1);
-                                    if min == 0 || seed.len() + min > limit {
+                                    // Repeated field labels can precede different values.
+                                    // Require an input example unless testing raw history.
+                                    if execution.mtp_copy_wide && plan.is_none() && !execution.mtp_copy_history {
                                         return false;
                                     }
-                                    let mut guess = [0; 5];
-                                    guess[..seed.len()].copy_from_slice(seed);
-                                    let n = if let Some(plan) = examples[0].as_ref().or(mtp_plan.as_ref()) {
-                                        planned_tail(plan, &seq[0][prompt..=pos], &mut guess, seed.len(), limit)
-                                    } else {
-                                        history_span(&seq[0][..=pos], &mut guess, seed.len(), limit, execution.mtp_short_key)
-                                    };
-                                    if n < seed.len() + min {
-                                        return false;
-                                    }
-                                    copied_tail = Some((guess, n));
-                                    true
+                                    copied_tail = copy_proposal(
+                                        plan,
+                                        &seq[0][..=pos],
+                                        prompt,
+                                        seed,
+                                        execution.mtp_copy_min,
+                                        copy_window(execution.mtp_copy_wide, mtp_limit, remaining),
+                                        execution.mtp_short_key,
+                                    );
+                                    copied_tail.is_some()
                                 },
                             )?;
                             let proposal = draft.map(|(mut ids, used)| {
@@ -8236,10 +8300,16 @@ impl Model {
             if learned_batch {
                 if let Some(t) = &traffic {
                     t.take(0);
+                    t.verifying(true);
                 }
             }
             let verify_start = ((trace || mtp.is_some()) && learned_batch).then(Instant::now);
             let tile = self.tile::<N, N>(pass, pos, end)?;
+            if learned_batch {
+                if let Some(t) = &traffic {
+                    t.verifying(false);
+                }
+            }
             if let Some((state, w)) = &mut mtp {
                 state.record(pos, tile.iter().map(|(x, _)| x[0]));
                 if pos < prompt {

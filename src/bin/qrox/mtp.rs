@@ -601,6 +601,7 @@ impl State {
         confidence: Confidence,
         mut first_score: Option<&mut Option<(u64, f32)>>,
         mut candidates: Option<&mut Vec<usize>>,
+        wide_copy: bool,
         mut copy_tail: impl FnMut(&[u64]) -> bool,
     ) -> io::Result<Option<([u64; 5], usize)>> {
         self.advance(w, &model.idx, r, tokens, pos)?;
@@ -666,7 +667,12 @@ impl State {
                 seed[scored] = id;
                 scored += 1;
                 let more = !bypass && !prune && extend_prefix && gap.is_none_or(|g| g >= w.min_gap);
-                let extend = more && can_extend && !copy_tail(&seed[..scored]);
+                // The neural budget can end before the verification window.
+                // Only retained neural guesses can anchor a copied continuation.
+                let neural = more && can_extend;
+                let copied = (neural || (wide_copy && !bypass && !prune))
+                    && copy_tail(&seed[..scored]);
+                let extend = neural && !copied;
                 skipped = extend && scored == 1 && pause;
                 Ok((id, extend && !skipped))
             },
