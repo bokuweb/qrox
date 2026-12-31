@@ -70,11 +70,12 @@ run_mode() (
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
             if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
             if [[ $mode == mtp_prune3 ]]; then export QROX_MTP_TAIL_GAP=0.01; fi ;;
-        mtp|mtp_proj*|mtp_end|mtp_prefix|mtp_copy|mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split|seed|seed_short|record_*|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
+        mtp|mtp_proj*|mtp_end|mtp_prefix|mtp_copy|mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_stack_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split|seed|seed_short|record_*|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
     esac
     case $mode in
-        mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split)
-            export QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_SPLIT=0 QROX_MTP_GROUP_SPLIT=0
+        mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_stack_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split)
+            export QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_SPLIT=0 QROX_MTP_GROUP_SPLIT=0 QROX_MTP_STACK_PAIR=0
+            if [[ $mode == mtp_stack_split ]]; then export QROX_MTP_GROUP_SPLIT=4 QROX_MTP_STACK_PAIR=1; fi
             if [[ $mode == mtp_half_split ]]; then export QROX_MTP_GROUP_SPLIT=2; fi
             if [[ $mode == mtp_quarter_split ]]; then export QROX_MTP_GROUP_SPLIT=4; fi
             if [[ $compare_shared == 1 ]]; then
@@ -245,6 +246,9 @@ run_mode() (
         grep -E "^mtp_expert_split=$expected calls=[1-9][0-9]* routes=[1-9][0-9]* groups=[1-9][0-9]* singletons=[1-9]" "$dir/log" \
             | cut -d' ' -f2-5 > "$dir/routes" || { echo "mode=$mode no singleton jobs measured" >&2; exit 1; }
         if [[ $compare_groups == 1 ]]; then
+            stack=false
+            if [[ $mode == mtp_stack_split ]]; then stack=true; fi
+            grep -qx "mtp_stack_pair=$stack" "$dir/log"
             grep -Eq "^mtp_group_split=$QROX_MTP_GROUP_SPLIT multi_groups=[1-9]" "$dir/log" || {
                 echo "mode=$mode missing multi-position Expert groups" >&2
                 exit 1
@@ -255,7 +259,7 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
 if [[ $compare_wide == 1 ]]; then
@@ -284,8 +288,8 @@ if [[ $compare_end == 1 ]]; then
     exit 0
 fi
 if [[ $compare_groups == 1 ]]; then
-    for mode in plain mtp_experts mtp_split mtp_half_split mtp_quarter_split \
-                mtp_quarter_split mtp_half_split mtp_split mtp_experts plain; do
+    for mode in plain mtp_experts mtp_split mtp_half_split mtp_quarter_split mtp_stack_split \
+                mtp_stack_split mtp_quarter_split mtp_half_split mtp_split mtp_experts plain; do
         run_mode "$mode"
     done
     exit 0

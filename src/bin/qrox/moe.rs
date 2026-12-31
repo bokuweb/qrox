@@ -518,6 +518,7 @@ pub(super) struct LiveExpertProfile {
 thread_local! {
     pub(super) static LIVE_EXPERT_PROFILE: std::cell::Cell<Option<LiveExpertProfile>> = const {std::cell::Cell::new(None)};
     pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
+    pub(super) static LIVE_STACK_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_GROUP_SPLIT: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static LIVE_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static BALANCE_EXPERTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -965,6 +966,41 @@ thread_local! {
     })};
 }
 #[cfg(feature = "runtime")]
+fn quarter_pair(
+    [gate, up, down]: &[Matrix; 3],
+    q: &[[Input; 8]; 2],
+    [left, right]: &mut [[f32; 2048]; 2],
+    wide: bool,
+) {
+    use rayon::prelude::*;
+    // Keep each worker's two rows local. Each hidden half owns a complete
+    // quantization block, and each down task writes both final slices.
+    let hidden = |half: usize| {
+        let project = |m: &Matrix| {
+            let size = m.1.len() / 2;
+            let mut y = [[0.; 256]; 2];
+            m.project_rows(&m.1[half * size..(half + 1) * size], q, &mut y, wide);
+            y
+        };
+        let (mut a, b) = rayon::join(|| project(gate), || project(up));
+        std::array::from_fn::<_, 2, _>(|i| {
+            crate::silu::apply(&mut a[i], &b[i]);
+            quant(&a[i])
+        })
+    };
+    let (l, r) = rayon::join(|| hidden(0), || hidden(1));
+    let h = [[l[0], r[0]], [l[1], r[1]]];
+    left.par_chunks_exact_mut(512)
+        .zip(right.par_chunks_exact_mut(512))
+        .zip(down.1.par_chunks_exact(down.1.len() / 4))
+        .for_each(|((a, b), w)| {
+            let mut y = [[0.; 512]; 2];
+            down.project_rows(w, &h, &mut y, wide);
+            a.copy_from_slice(&y[0]);
+            b.copy_from_slice(&y[1]);
+        });
+}
+#[cfg(feature = "runtime")]
 fn quarter_group(
     [gate, up, down]: &[Matrix; 3],
     q: &[[Input; 8]],
@@ -1368,12 +1404,21 @@ fn dispatch_groups(
     // Read the policy before dispatch. A stolen job may run on another worker.
     let live_parts = if split_live { LIVE_GROUP_SPLIT.get() } else { 0 };
     let split_single = split_live || (inputs.len() == 6 && SIX_SPLIT.get());
+    let stack_pair = live_parts == 4 && LIVE_STACK_PAIR.get();
     let apply_job = |(g, dst): ExpertGroup<'_>, finish: bool| {
         let weights = &experts[g[0].0];
         // A singleton has no other activations to share weights with.
         // Let idle workers steal disjoint rows, retaining whole Q8 blocks.
         if (split_single || finish) && g.len() == 1 {
             split_expert(&inputs[g[0].1 / 8], weights, &mut dst[0]);
+        } else if stack_pair && g.len() == 2 {
+            let dst = dst.try_into().unwrap();
+            if let Some(q) = consecutive_inputs(g, inputs) {
+                quarter_pair(weights, q.try_into().unwrap(), dst, wide);
+            } else {
+                let q = [inputs[g[0].1 / 8], inputs[g[1].1 / 8]];
+                quarter_pair(weights, &q, dst, wide);
+            }
         } else if live_parts == 4 {
             // Keep every activation for this Expert together. Split only
             // across complete output rows, preserving one pass over weights.
@@ -2717,7 +2762,8 @@ fn split_experts_match_full_rows() {
             let jobs: Vec<_> = slots.iter().map(|&i| (0, i)).collect();
             let mut expected = vec![[0.; 2048]; jobs.len()];
             group_run(&weights, &jobs, &inputs, &mut expected, false, false);
-            for parts in [2, 4] {
+            for (parts, stack) in [(2, false), (4, false), (4, true)] {
+                let old_stack = LIVE_STACK_PAIR.replace(stack);
                 let prior = LIVE_GROUP_SPLIT.replace(parts);
                 let mut actual = vec![[f32::NAN; 2048]; jobs.len()];
                 dispatch_groups(
@@ -2726,6 +2772,7 @@ fn split_experts_match_full_rows() {
                     &inputs, false, false, false, true,
                 );
                 LIVE_GROUP_SPLIT.set(prior);
+                LIVE_STACK_PAIR.set(old_stack);
                 assert!(actual.as_flattened().iter().zip(expected.as_flattened())
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }

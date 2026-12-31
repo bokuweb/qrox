@@ -159,8 +159,8 @@ trap 'rm -rf "$dir"' EXIT
            twogdndual1 twogdnproj512x1 twogdnproj256x1 twogdn1 plain_end)
   fi
   if [[ "$hot_groups" == true ]]; then
-    modes=(plain twogdn1 twogdnsplit1 twogdnhalfsplit1 twogdnquartersplit1
-           twogdnquartersplit1 twogdnhalfsplit1 twogdnsplit1 twogdn1 plain_end)
+    modes=(plain twogdn1 twogdnsplit1 twogdnhalfsplit1 twogdnquartersplit1 twogdnstacksplit1
+           twogdnstacksplit1 twogdnquartersplit1 twogdnhalfsplit1 twogdnsplit1 twogdn1 plain_end)
   fi
   if [[ "${MTP_END:-false}" == true ]]; then
     if ! grep -q 'AMD EPYC' /proc/cpuinfo; then
@@ -191,7 +191,8 @@ trap 'rm -rf "$dir"' EXIT
   for mode in "${modes[@]}"; do
     export QROX_MTP_END=0
     if [[ "$mode" == twogdnend* ]]; then export QROX_MTP_END=1; fi
-    export QROX_MTP_GROUP_SPLIT=0
+    export QROX_MTP_GROUP_SPLIT=0 QROX_MTP_STACK_PAIR=0
+    if [[ "$mode" == twogdnstacksplit1 ]]; then export QROX_MTP_GROUP_SPLIT=4 QROX_MTP_STACK_PAIR=1; fi
     if [[ "$mode" == twogdnhalfsplit1 ]]; then export QROX_MTP_GROUP_SPLIT=2; fi
     if [[ "$mode" == twogdnquartersplit1 ]]; then export QROX_MTP_GROUP_SPLIT=4; fi
     export QROX_MTP_PAIR_HEAD=0
@@ -318,6 +319,9 @@ trap 'rm -rf "$dir"' EXIT
       grep -Eq "^mtp_expert_split=$expected calls=[1-9][0-9]* routes=[1-9][0-9]* groups=[1-9][0-9]* singletons=[1-9]" "$dir/$mode.log"
     fi
     if [[ "$hot_groups" == true && "$mode" == two* ]]; then
+      stack=false
+      if [[ "$mode" == twogdnstacksplit1 ]]; then stack=true; fi
+      grep -qx "mtp_stack_pair=$stack" "$dir/$mode.log"
       grep -Eq "^mtp_group_split=$QROX_MTP_GROUP_SPLIT multi_groups=[1-9]" "$dir/$mode.log"
       {
         grep '^mtp_calls=' "$dir/$mode.log" | cut -d']' -f1
