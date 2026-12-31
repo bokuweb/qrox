@@ -34,7 +34,7 @@ jobs:
           if [[ "${{ inputs.mtp_history }}" == true ]]; then
             grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo || exit 0
             export RUSTFLAGS="-C target-cpu=native"
-            cargo test --release --locked --bin qrox 'mtp::'
+            cargo test --release --locked --bin qrox 'mtp'
             cargo test --release --locked --bin qrox profile_mtp_sparse_history -- --ignored --nocapture
             cargo build --release --locked --bin qrox
             dir=$(mktemp -d)
@@ -42,12 +42,14 @@ jobs:
             model="$dir/synthetic-00001-of-00002.gguf"
             python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
             export QROX_THREADS=4 QROX_PREDICT=24 QROX_MMAP_Q8=1
-            for mode in plain pages sparse; do
+            for mode in plain pages sparse adaptive full; do
               echo "synthetic mode=$mode"
               if [[ "$mode" != plain ]]; then
                 export QROX_MTP="$model" QROX_MTP_VOCAB=8192 QROX_MTP_DRAFT=3
               fi
               if [[ "$mode" == sparse ]]; then export QROX_MTP_SPARSE_HISTORY=1; fi
+              if [[ "$mode" == adaptive ]]; then export QROX_MTP_ADAPTIVE=1; fi
+              if [[ "$mode" == full ]]; then unset QROX_MTP_VOCAB QROX_MTP_SPARSE_HISTORY; fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
               grep -E '^(mtp_|threads=)' "$dir/$mode.log"
               grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"

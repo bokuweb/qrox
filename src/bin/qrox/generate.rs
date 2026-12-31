@@ -205,6 +205,7 @@ struct Execution {
     learned: bool,
     // Tokens drafted per verification by the MTP layer. Zero disables it.
     mtp: usize,
+    adaptive_mtp: bool,
     cold_guard: bool,
     draft_tail: bool,
     short_tail: bool,
@@ -845,6 +846,7 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
     let use_mtp = mtp_draft.iter().any(|&n| n > 0);
     if use_mtp && (six || mtp_path.is_none() || learned.contains(&true)) {
         return Err(io::Error::new(
@@ -1430,6 +1432,7 @@ pub fn run(
             rate_guard: count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
             mtp,
+            adaptive_mtp: adaptive_mtp[round % adaptive_mtp.len()],
             span: span[round % span.len()],
             resync: resync[round % resync.len()],
             catchup: six && catchup[round % catchup.len()],
@@ -3668,6 +3671,26 @@ fn draft_trim_never_commits_uncomputed_outputs() {
 
 // Measured in committed positions. A skipped proposal has no target
 // result, so retry it sooner than an observed zero-match verification.
+// Probe one token after a miss. Grow only when the target verifies
+// every proposed token, and shorten partial hits to their useful prefix.
+fn next_mtp_depth(depth: usize, limit: usize, committed: usize) -> usize {
+    if committed > depth {
+        (depth + 1).min(limit)
+    } else {
+        committed.saturating_sub(1).max(1)
+    }
+}
+
+#[test]
+fn adaptive_mtp_depth_tracks_verified_prefix() {
+    assert_eq!(next_mtp_depth(1, 3, 2), 2);
+    assert_eq!(next_mtp_depth(2, 3, 3), 3);
+    assert_eq!(next_mtp_depth(3, 3, 4), 3);
+    assert_eq!(next_mtp_depth(3, 3, 2), 1);
+    assert_eq!(next_mtp_depth(3, 3, 1), 1);
+    assert_eq!(next_mtp_depth(1, 1, 2), 1);
+}
+
 #[derive(Default)]
 struct LearnedPause(usize);
 
@@ -6066,6 +6089,11 @@ impl Model {
         let mut wide_retries = 0;
         let allow_wide_retry = execution.six12_retry_wide;
         let mut cooldown = 0;
+        let mut mtp_depth = if execution.adaptive_mtp {
+            execution.mtp.min(1)
+        } else {
+            execution.mtp
+        };
         let mut learned_resume = 0;
         let mut pause = LearnedPause::default();
         let mut skipped = 0;
@@ -6387,7 +6415,7 @@ impl Model {
                         let proposal_start = trace.then(Instant::now);
                         let proposal = if let Some((state, weights)) = mtp.as_mut() {
                             let ids =
-                                state.propose(weights, self, r, &seq[0], pos, execution.mtp)?;
+                                state.propose(weights, self, r, &seq[0], pos, mtp_depth)?;
                             Some((ids, mtp::UNSCORED))
                         } else if let (Some(state), Some(weights)) =
                             (draft.as_mut(), self.drafter.as_ref())
@@ -6450,7 +6478,7 @@ impl Model {
                     let verify_batch = partial || retry_extended || predictions.is_some();
                     if let Some(guesses) = predictions {
                         drafted += if learned_batch && execution.mtp > 0 {
-                            execution.mtp
+                            mtp_depth
                         } else {
                             N * 5
                         };
@@ -6740,7 +6768,7 @@ impl Model {
             // padding, so they need neither experts nor vocabulary scores.
             if learned_batch && execution.mtp > 0 {
                 assert_eq!(width, 6);
-                budget = budget.min(execution.mtp + 1);
+                budget = budget.min(mtp_depth + 1);
                 if execution.grouped && crate::parallel::active() {
                     tile_execution.verify_live = budget;
                 }
@@ -7263,7 +7291,11 @@ impl Model {
                     mtp_recovery += recovery_elapsed;
                 }
                 report_batch(recovery_elapsed);
-                if learned_batch && execution.adaptive_pause {
+                if learned_batch && execution.adaptive_mtp && mtp.is_some() {
+                    mtp_depth = next_mtp_depth(mtp_depth, execution.mtp, advance);
+                    // A one-token probe committing two positions is a full hit.
+                    learned_resume = pos + pause.observe(Some(if advance == 1 { 1 } else { 3 }));
+                } else if learned_batch && execution.adaptive_pause {
                     learned_resume = pos + pause.observe(Some(advance));
                     if trace {
                         println!("draft_pause={}", learned_resume - pos);
