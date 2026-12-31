@@ -752,6 +752,68 @@ pub mod packed {
         true
     }
 
+    // A ZMM holds two output rows, one per YMM half. Both positions reuse
+    // the shifted weights and the same two FP16 scales. Preserve K order.
+    #[cfg(target_arch = "x86_64")]
+    pub fn cross_prefix<const PAIRS: usize>(
+        w: &[Block],
+        p: &[Dual],
+        out: &mut [[f32; 6]],
+    ) -> bool {
+        use core::arch::x86_64::*;
+        const { assert!(PAIRS == 1 || PAIRS == 2 || PAIRS == 4) }
+        let n = p.len();
+        if n == 0 || n.checked_mul(out.len()) != Some(w.len()) {
+            return false;
+        }
+        let step = 2 * PAIRS;
+        let tail = out.len() / step * step;
+        let (body, rest) = out.split_at_mut(tail);
+        for (tile, dst) in w.chunks_exact(step * n).zip(body.chunks_exact_mut(step)) {
+            // SAFETY: tiles contain step full rows. Each byte load covers a
+            // 32-byte field and each bias load covers eight i32 lanes.
+            unsafe {
+                let mut acc = [[_mm512_setzero_ps(); PAIRS]; 2];
+                for (k, x) in p.iter().enumerate() {
+                    let input = x.values.each_ref().map(|v| {
+                        _mm512_broadcast_i64x4(_mm256_loadu_si256(v.as_ptr().cast()))
+                    });
+                    let bias = x.correction.each_ref().map(|v| {
+                        _mm512_broadcast_i64x4(_mm256_loadu_si256(v.as_ptr().cast()))
+                    });
+                    for j in 0..PAIRS {
+                        let a = tile.get_unchecked(2 * j * n + k);
+                        let b = tile.get_unchecked((2 * j + 1) * n + k);
+                        let lo = _mm256_loadu_si256(a.values.as_ptr().cast());
+                        let hi = _mm256_loadu_si256(b.values.as_ptr().cast());
+                        let bytes = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+                        let shifted = _mm512_xor_si512(bytes, _mm512_set1_epi8(-128));
+                        let scales = _mm512_cvtph_ps(_mm256_set_m128i(
+                            _mm_set1_epi16(i16::from_le_bytes(b.scale)),
+                            _mm_set1_epi16(i16::from_le_bytes(a.scale)),
+                        ));
+                        for i in 0..2 {
+                            let dot = _mm512_dpbusd_epi32(bias[i], shifted, input[i]);
+                            let dx = _mm512_set1_ps(x.scales[i * 8]);
+                            acc[i][j] = _mm512_fmadd_ps(
+                                _mm512_cvtepi32_ps(dot),
+                                _mm512_mul_ps(scales, dx),
+                                acc[i][j],
+                            );
+                        }
+                    }
+                }
+                for j in 0..PAIRS {
+                    let cols = reduce_pairs::<2, 1, 2>([[acc[0][j]], [acc[1][j]]]);
+                    for i in 0..2 {
+                        dst[2 * j + i][..2].copy_from_slice(&[cols[0][i], cols[1][i]]);
+                    }
+                }
+            }
+        }
+        dual_prefix(&w[tail * n..], p, rest)
+    }
+
     // Unlike Dual, keep the two shifted inputs and their scalar factors only.
     // Each weight's signed correction is shared by both VNNI instructions.
     #[cfg(target_arch = "x86_64")]
@@ -1003,6 +1065,9 @@ pub mod packed {
             assert!(!apply_dual(&w[1..], &p, &mut b));
             for kernel in [
                 dual_prefix,
+                cross_prefix::<1>,
+                cross_prefix::<2>,
+                cross_prefix::<4>,
                 dual_prefix_four::<true>,
                 dual_prefix_four::<false>,
                 dual_prefix_rows::<1, false>,

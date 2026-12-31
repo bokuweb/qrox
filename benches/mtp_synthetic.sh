@@ -300,8 +300,11 @@ trap 'rm -rf "$dir"' EXIT
            twogdnendconfidence5 twogdnendprefix5 twogdnendconfidencepair2 twogdnendconfidence2 twogdnendconfidenceinput1 twogdnendconfidence1 twogdnendcutadaptbothpairsplit1 twogdnendcutrowsbothpairsplit1 twogdnendcutmixbothpairsplit1 twogdnendcutresbothpairsplit1 twogdnendcutbothpairsplit1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" != true && "${MTP_BORROW:-false}" == true ]]; then
-    modes=(plain twogdnendcutbothpairsplit1 twogdnendcutreusebothpairsplit1
-           twogdnendcutreusebothpairsplit1 twogdnendcutbothpairsplit1 plain_end)
+    cargo test --release --locked --lib dual_matches_columns | grep 'dual_matches_columns .* ok'
+    modes=(plain twogdnendcutbothpairsplit1 twogdnendcutmixbufbothpairsplit1 twogdnendcutreusebothpairsplit1
+           twogdnendcutz521bothpairsplit1 twogdnendcutz522bothpairsplit1 twogdnendcutz524bothpairsplit1
+           twogdnendcutz524bothpairsplit1 twogdnendcutz522bothpairsplit1 twogdnendcutz521bothpairsplit1
+           twogdnendcutreusebothpairsplit1 twogdnendcutmixbufbothpairsplit1 twogdnendcutbothpairsplit1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_GATE2:-false}" == true ]]; then
     cargo test --release --locked --bin qrox reject_pair_preserves_accepted_and_corrected_ids | grep 'reject_pair_preserves_accepted_and_corrected_ids .* ok'
@@ -397,7 +400,7 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0 QROX_GDN_FIXED_TWO=0
     if [[ "$mode" == twogdnfixed* ]]; then export QROX_GDN_FIXED_TWO=1; fi
     if [[ "$mode" =~ ^twogdncompact(7[124])x1$ ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; unset QROX_GDN_PREFIX; fi
-    if [[ "$mode" =~ cutz(8[124]|91)both ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; fi
+    if [[ "$mode" =~ cutz(8[124]|91|52[124])both ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; fi
     if [[ "$mode" == twogdnproj256x1 ]]; then export QROX_GDN_PAIR_ROWS=256; fi
     if [[ "$mode" =~ ^twogdnproj(51[234])x1$ ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; fi
     if [[ "$mode" == twogdndual1 ]]; then export QROX_GDN_PAIR_ROWS=8; fi
@@ -475,7 +478,7 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twogdnendcutdown8bothpairsplit1 ]]; then export QROX_MTP_DOWN8=1; fi
     export QROX_MTP_JOIN=routed QROX_MTP_SPLIT_TAIL=0
     export QROX_REUSE_MIX=0
-    if [[ "$mode" == *reusebothpairsplit1 ]]; then export QROX_REUSE_MIX=1; fi
+    if [[ "$mode" == twogdnendcutmixbufbothpairsplit1 ]]; then export QROX_REUSE_MIX=1; fi
     export QROX_MTP_LOCAL_PAIR=0 QROX_MTP_QUEUE_LOCAL=0
     if [[ "$mode" == *queue1bothpairsplit1 ]]; then export QROX_MTP_QUEUE_LOCAL=1; fi
     if [[ "$mode" == *queue2bothpairsplit1 ]]; then export QROX_MTP_QUEUE_LOCAL=2; fi
