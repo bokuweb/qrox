@@ -271,3 +271,33 @@ Mac arm64とAMD VNNIではQ6_K埋め込み、4スレッド、固定1候補、
 23.21、22.80、23.02、22.97 tok/s。初回ウォームアップを含む9試行で
 Rust基準と256 ID一致。標準版とは72トークン目に差があり、
 長文での標準版との精度同等性は未確認。共有は既定にしない。
+
+### 1a7bffd の自動分割と標準版の再比較
+
+M1 Pro、CPU 4スレッド、UD-Q6_K、story.ids 9入力、greedy 64出力。
+標準 llama-server 525dba5（-ngl 0 --no-repack --no-warmup -c 512 -np 1、
+プロンプトキャッシュなし）→Rust CLI→Rust CLI→標準の順。
+各プロセス3回、初回除外。全12回で story-q6-greedy.ids と一致。
+初回応答やモデル読み込みを除く各実装の生成速度。HTTPの往復は含めない。
+
+| 実装 | 1巡目 tok/s | 2巡目 tok/s | 平均 |
+|---|---|---|---:|
+| 標準 | 16.792 / 17.007 | 15.963 / 17.004 | 16.691 |
+| Rust MTP | 21.303 / 20.564 | 23.486 / 24.161 | 22.379 |
+
+速度比1.34倍。Rustの各回で27/35採択。平均ドラフト169 ms、本体検証2366 ms、
+語彙210 ms、復元11 ms。集計対象4回のdecode中のmajor faultは3307、6、0、0。
+Macでの単一短文の結果に限る。AMDでの参考倍率には使わない。
+
+```sh
+QROX_THREADS=4,4,4 QROX_PREDICT=64 QROX_MMAP_Q8=1 QROX_QSA_FLASH_INPUTS=1 \
+QROX_MTP="$model" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 QROX_MTP_END=1 \
+QROX_PROFILE_GDN_PAIR=1 QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0 \
+QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 \
+QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 \
+QROX_GDN_PREFIX=1 target/release/qrox "$model" --generate profiles/m1-qwen4/story.ids
+```
+
+別試行でQSAの値を逐次加算し、最大値更新時に累積値も正規化し直す方式を試作。
+256出力で標準版との差は通常丸め・偶数丸めとも72番目から。QSA attention時間は
+通常丸めの2回平均で907→959 ms。試作を外して再ビルドし、従来方式を維持した。
