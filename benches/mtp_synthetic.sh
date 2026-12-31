@@ -175,6 +175,13 @@ trap 'rm -rf "$dir"' EXIT
       modes=(plain twogdn1 twogdnend1 twogdnend2 twogdnend3 twogdnend1 twogdn1 plain_end)
     fi
   fi
+  backoff=false
+  if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_FIRST_GAP:-false}" == true ]]; then
+    backoff=true
+    cargo test --release --locked --bin qrox mtp_backoff_retries | grep 'mtp_backoff_retries_only_after_full_passes .* ok'
+    modes=(plain twobothrouteple1 twobothrouteple3 twobothroutepleauto twobothrouteplebackoff5
+           twobothrouteplebackoff5 twobothroutepleauto twobothrouteple3 twobothrouteple1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
     export QROX_MTP_END=0
     if [[ "$mode" == twogdnend* ]]; then export QROX_MTP_END=1; fi
@@ -262,9 +269,17 @@ trap 'rm -rf "$dir"' EXIT
     fi
     if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
     if [[ "$mode" == twogdn* || "$mode" == twodefault* || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
+    export QROX_MTP_BACKOFF=0
+    if [[ "$backoff" == true ]]; then
+      export QROX_GDN_PREFIX=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1
+      if [[ "$mode" == *backoff5 ]]; then export QROX_MTP_BACKOFF=1; fi
+    fi
     export QROX_MTP_REJECT_HEAD=0
     if [[ "$mode" == *reject? ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+    if [[ "$mode" == *backoff5 ]]; then
+      grep -E '^mtp_backoff_calls=\[[1-9][0-9]*, [1-9]' "$dir/$mode.log"
+    fi
     if [[ "${MTP_END:-false}" == true && "$mode" == two* ]]; then
       expected='false calls=0'
       if [[ "$mode" == twogdnend* ]]; then expected='true calls=[1-9][0-9]*'; fi

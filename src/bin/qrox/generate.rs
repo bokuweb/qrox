@@ -213,6 +213,7 @@ struct Execution {
     // Tokens drafted per verification by the MTP layer. Zero disables it.
     mtp: usize,
     adaptive_mtp: bool,
+    mtp_backoff: bool,
     mtp_end: bool,
     mtp_history_tail: bool,
     mtp_short_key: bool,
@@ -1000,6 +1001,7 @@ pub fn run(
     let history_tail = flags("QROX_MTP_HISTORY_TAIL", "0")?;
     let mtp_records = flags("QROX_MTP_RECORD", "0")?;
     let short_key = flags("QROX_MTP_SHORT_KEY", "0")?;
+    let mtp_backoff = flags("QROX_MTP_BACKOFF", "0")?;
     let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
     let mtp_coarse = match std::env::var("QROX_MTP_COARSE").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("0") => 0,
@@ -1594,7 +1596,12 @@ pub fn run(
             || examples[round % examples.len()]
             || records[round % records.len()]
             || only[round % only.len()];
+        let backoff = mtp_backoff[round % mtp_backoff.len()];
+        if backoff && (mtp < 2 || adaptive_mtp[round % adaptive_mtp.len()]) {
+            return Err(invalid());
+        }
         let execution = Execution {
+            mtp_backoff: backoff,
             prune: prune_flags[round % prune_flags.len()],
             verify36: verify36[round % verify36.len()],
             tiled_head: tiled_heads[round % tiled_heads.len()],
@@ -4184,6 +4191,57 @@ struct MtpCost {
     recovery: Duration,
 }
 
+// Require consecutive full passes before buying another draft position.
+// Charge only the first rejected depth: later guesses were never tested.
+#[derive(Default)]
+struct MtpBackoff {
+    misses: [u8; 5],
+    streak: usize,
+    calls: [usize; 5],
+}
+impl MtpBackoff {
+    fn observe(&mut self, depth: usize, matched: usize, limit: usize) -> usize {
+        debug_assert!(matched <= depth && (1..=limit).contains(&depth) && limit <= 5);
+        self.calls[depth - 1] += 1;
+        for penalty in &mut self.misses[1..matched.max(1)] {
+            *penalty = penalty.saturating_sub(1);
+        }
+        if matched < depth {
+            if matched > 0 {
+                self.misses[matched] = (self.misses[matched] + 1).min(3);
+            }
+            self.streak = 0;
+            return matched.max(1);
+        }
+        self.streak += 1;
+        if depth < limit && self.streak >= 2 << self.misses[depth] {
+            self.streak = 0;
+            depth + 1
+        } else {
+            depth
+        }
+    }
+}
+
+#[test]
+fn mtp_backoff_retries_only_after_full_passes() {
+    let mut b = MtpBackoff::default();
+    assert_eq!(b.observe(1, 1, 3), 1);
+    assert_eq!(b.observe(1, 1, 3), 2);
+    assert_eq!(b.observe(2, 1, 3), 1);
+    assert_eq!([1; 4].map(|n| b.observe(1, n, 3)), [1, 1, 1, 2]);
+    assert_eq!(b.observe(2, 2, 3), 2);
+    assert_eq!(b.observe(2, 2, 3), 3);
+    assert_eq!(b.observe(3, 0, 3), 1);
+    assert_eq!(b.misses, [0; 5]);
+    assert_eq!(b.calls, [6, 3, 1, 0, 0]);
+    for _ in 0..32 {
+        assert_eq!(b.observe(5, 4, 5), 4);
+    }
+    assert_eq!(b.misses[4], 3);
+    assert_eq!(b.observe(5, 5, 5), 5);
+}
+
 // Probe one token after a miss. Grow only when the target verifies
 // every proposed token, and shorten partial hits to their useful prefix.
 fn next_mtp_depth(depth: usize, limit: usize, committed: usize) -> usize {
@@ -6712,7 +6770,8 @@ impl Model {
         let allow_wide_retry = execution.six12_retry_wide;
         let mut cooldown = 0;
         let mut mtp_credit = 0u8;
-        let mut mtp_limit = if execution.adaptive_mtp {
+        let mut backoff = MtpBackoff::default();
+        let mut mtp_limit = if execution.adaptive_mtp || execution.mtp_backoff {
             execution.mtp.min(1)
         } else {
             execution.mtp
@@ -7831,6 +7890,9 @@ impl Model {
                     // A repeated padding ID can match the target's bonus
                     // token. It was never proposed by the draft model.
                     let matched = (accepted - accepted_before).min(mtp_depth);
+                    if execution.mtp_backoff {
+                        mtp_limit = backoff.observe(mtp_depth, matched, execution.mtp);
+                    }
                     accepted = accepted_before + matched;
                     state.observe(if history_extended {
                         matched.min(1)
@@ -8090,6 +8152,9 @@ impl Model {
                 if c.calls > 0 {
                     println!("mtp_outcome={kind} calls={} proposed={} accepted={} proposal_ms={:.2} target_ms={:.2} logits_ms={:.2} recovery_ms={:.2}", c.calls, c.proposed, c.accepted, ms(c.draft), ms(c.target), ms(c.logits), ms(c.recovery));
                 }
+            }
+            if execution.mtp_backoff {
+                println!("mtp_backoff_calls={:?} penalties={:?}", backoff.calls, backoff.misses);
             }
             println!("mtp_committed={mtp_committed} mtp_replayed={mtp_replayed} mtp_target_ms={:.2} mtp_logits_ms={:.2} mtp_recovery_ms={:.2}",
                 ms(mtp_verify), ms(mtp_logits), ms(mtp_recovery));
