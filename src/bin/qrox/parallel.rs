@@ -1199,6 +1199,13 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             1 => q8::pair_prefix_sign,
             2 => q8::pair_prefix_rows::<2>,
             4 => q8::pair_prefix_rows::<4>,
+            8 => {
+                // Share the signed-dot corrections and expanded scales across
+                // workers, writing directly into the two live tile columns.
+                let packed: Vec<_> = q8::packed::dual(inputs).collect();
+                assert!(split(w, &packed, out, width, q8::packed::dual_prefix));
+                return;
+            }
             _ => unreachable!(),
         },
         2 => q8::matvec_prefix::<2, 6>,

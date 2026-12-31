@@ -42,7 +42,8 @@ trap 'rm -rf "$dir"' EXIT
     cargo test --release --locked --lib six_matches_independent_columns
     target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
     export QROX_PROFILE_GDN_PAIR=1
-    modes=(plain twogdn1 twogdnsign1 twogdnsign1 twogdn1 twogdn1 twogdnsign1 twogdnsign1 twogdn1 plain_end)
+    cargo test --release --locked --lib dual_matches_columns
+    modes=(plain twogdn1 twogdnsign1 twogdndual1 twogdndual1 twogdnsign1 twogdn1 plain_end)
   fi
   if [[ "${MTP_GAP:-false}" == true ]]; then
     cargo test --release --locked --bin qrox packed_scores_and_selection
@@ -134,6 +135,7 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == *prune3 ]]; then export QROX_MTP_TAIL_GAP=0.01; fi
     if [[ "$mode" == *gap3 ]]; then export QROX_MTP_MIN_GAP=2; fi
     export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0
+    if [[ "$mode" == twogdndual1 ]]; then export QROX_GDN_PAIR_ROWS=8; fi
     if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
     if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi
     if [[ "$mode" == twogdnrow4x1 ]]; then export QROX_GDN_PAIR_ROWS=4; fi

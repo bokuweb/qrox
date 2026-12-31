@@ -508,6 +508,7 @@ pub fn run(
         Ok("1") if NATIVE_VNNI => 1,
         Ok("2") if NATIVE_VNNI => 2,
         Ok("4") if NATIVE_VNNI => 4,
+        Ok("8") if NATIVE_VNNI => 8,
         _ => return Err(invalid()),
     };
     let tail_rows = std::env::var("QROX_Q8_TAIL_ROWS")

@@ -700,26 +700,30 @@ pub mod packed {
     }
     #[cfg(target_arch = "x86_64")]
     pub fn apply_dual<const N: usize>(w: &[Block], p: &[Dual], out: &mut [[f32; N]]) -> bool {
-        apply_dual_impl::<N, false>(w, p, out)
+        N == 2 && apply_dual_impl::<4, N, false>(w, p, out)
     }
     #[cfg(target_arch = "x86_64")]
     pub fn apply_dual_ymm<const N: usize>(w: &[Block], p: &[Dual], out: &mut [[f32; N]]) -> bool {
-        apply_dual_impl::<N, true>(w, p, out)
+        N == 2 && apply_dual_impl::<4, N, true>(w, p, out)
     }
     #[cfg(target_arch = "x86_64")]
-    fn apply_dual_impl<const N: usize, const YMM: bool>(
+    pub fn dual_prefix(w: &[Block], p: &[Dual], out: &mut [[f32; 6]]) -> bool {
+        apply_dual_impl::<8, 6, false>(w, p, out)
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn apply_dual_impl<const R: usize, const N: usize, const YMM: bool>(
         w: &[Block],
         p: &[Dual],
         out: &mut [[f32; N]],
     ) -> bool {
-        if N != 2 || p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
+        if N < 2 || p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
             return false;
         }
-        let mut rows = w.chunks_exact(4 * p.len());
-        let mut dst = out.chunks_exact_mut(4);
+        let mut rows = w.chunks_exact(R * p.len());
+        let mut dst = out.chunks_exact_mut(R);
         for (r, y) in rows.by_ref().zip(dst.by_ref()) {
-            for (d, v) in y.iter_mut().zip(dual_kernel::<4, YMM>(r, p)) {
-                d.copy_from_slice(&v);
+            for (d, v) in y.iter_mut().zip(dual_kernel::<R, YMM>(r, p)) {
+                d[..2].copy_from_slice(&v);
             }
         }
         for (r, y) in rows
@@ -727,7 +731,7 @@ pub mod packed {
             .chunks_exact(p.len())
             .zip(dst.into_remainder())
         {
-            y.copy_from_slice(&dual_kernel::<1, YMM>(r, p)[0]);
+            y[..2].copy_from_slice(&dual_kernel::<1, YMM>(r, p)[0]);
         }
         true
     }
@@ -758,6 +762,16 @@ pub mod packed {
                 b.map(|v| v.map(f32::to_bits))
             );
             assert!(!apply_dual(&w[1..], &p, &mut b));
+            let mut tile = [[-123.; 6]; 11];
+            assert!(dual_prefix(&w, &p, &mut tile));
+            for (row, expected) in tile.iter().zip(a) {
+                assert_eq!(
+                    [row[0], row[1]].map(f32::to_bits),
+                    expected.map(f32::to_bits)
+                );
+                assert_eq!(row[2..], [-123.; 4]);
+            }
+            assert!(!dual_prefix(&w[1..], &p, &mut tile));
             b.fill([f32::NAN; 2]);
             assert!(apply_dual_ymm(&w, &p, &mut b));
             assert_eq!(
