@@ -4421,6 +4421,36 @@ fn mtp_history_tail(row: &[u64], ids: &mut [u64; 5], limit: usize, short: bool) 
     history_span(row, ids, 1, limit, short)
 }
 
+fn planned_tail(
+    plan: &[u64],
+    committed: &[u64],
+    ids: &mut [u64; 5],
+    seed: usize,
+    limit: usize,
+) -> usize {
+    let Some(rest) = plan.strip_prefix(committed) else { return seed };
+    if !rest.starts_with(&ids[..seed]) {
+        return seed;
+    }
+    let n = limit.min(rest.len());
+    ids[..n].copy_from_slice(&rest[..n]);
+    ids[n..].fill(rest[n - 1]);
+    n
+}
+
+#[test]
+fn planned_tail_checks_committed_output_and_neural_seed() {
+    let plan = [3, 4, 5, 90, 91, 6];
+    let mut ids = [5, 90, 0, 0, 0];
+    assert_eq!(planned_tail(&plan, &[3, 1], &mut ids, 2, 5), 2);
+    assert_eq!(planned_tail(&plan, &[3], &mut ids, 2, 5), 2);
+    assert_eq!(ids, [5, 90, 0, 0, 0]);
+    assert_eq!(planned_tail(&plan, &[3, 4], &mut ids, 2, 3), 3);
+    assert_eq!(ids, [5, 90, 91, 91, 91]);
+    assert_eq!(planned_tail(&plan, &[3, 4], &mut ids, 2, 5), 4);
+    assert_eq!(ids, [5, 90, 91, 6, 6]);
+}
+
 // Match the complete scored prefix against committed tokens. Guesses
 // participate in the key only, never in the source of a copy.
 fn history_span(row: &[u64], ids: &mut [u64; 5], seed: usize, limit: usize, short: bool) -> usize {
@@ -7167,6 +7197,10 @@ impl Model {
         let mut wrapper_batches = 0;
         let mut examples: [_; N] =
             std::array::from_fn(|i| execution.example.then(|| example_plan(&ids[i])).flatten());
+        // Neural-first copying can reuse the example's output separators without
+        // enabling lookup-first scheduling. A conflicting plan vetoes raw copying.
+        let mtp_plan = (execution.mtp_copy_min > 0 && !execution.example)
+            .then(|| example_plan(&ids[0])).flatten();
         let mut field_scanned = [0; N];
         let mut plans: [_; N] = std::array::from_fn(|i| {
             execution
@@ -7616,7 +7650,11 @@ impl Model {
                                     }
                                     let mut guess = [0; 5];
                                     guess[..seed.len()].copy_from_slice(seed);
-                                    let n = history_span(&seq[0][..=pos], &mut guess, seed.len(), limit, execution.mtp_short_key);
+                                    let n = if let Some(plan) = examples[0].as_ref().or(mtp_plan.as_ref()) {
+                                        planned_tail(plan, &seq[0][prompt..=pos], &mut guess, seed.len(), limit)
+                                    } else {
+                                        history_span(&seq[0][..=pos], &mut guess, seed.len(), limit, execution.mtp_short_key)
+                                    };
                                     if n < seed.len() + min {
                                         return false;
                                     }
