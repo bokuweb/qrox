@@ -61,6 +61,14 @@ case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_
             export QROX_MTP_KEEP_PCT=0,80,80,80,80,80,80,80,80
         fi
         ;;
+    0,0,2,0)
+        expected=8
+        export QROX_MTP_DRAFT=0,1,1,1,1,1,1,1,1
+        export QROX_MTP_FIRST_PCT=0 QROX_MTP_PREFIX_PCT=0 QROX_MTP_KEEP_PCT=0
+        export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
+        export QROX_MTP_REJECT_HEAD=0 QROX_DRAFT_HEAD_COLUMNS=1
+        export QROX_MTP_HEAD_MIX=0,0,1,1,0,1,0,0,1
+        ;;
     0,0,1,0)
         expected=8
         export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
@@ -89,6 +97,8 @@ export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 Q
 bash "$(dirname "$0")/check_greedy.sh" "$log"
 awk -v expected="$expected" -v count="$QROX_PREDICT" -v check="${QROX_COMPARE_KEEP_PCT:-0}" '
 BEGIN {
+    head = ENVIRON["QROX_COMPARE_HEAD_COLUMNS"] == "2"
+    split(ENVIRON["QROX_MTP_HEAD_MIX"], mix, ",")
     inputs = ENVIRON["QROX_COMPARE_MTP_INPUTS"] == "1"
     split(ENVIRON["QROX_MTP_TRIM_INPUTS"], trim, ",")
     split(ENVIRON["QROX_MTP_FIRST_PCT"], first, ",")
@@ -142,6 +152,12 @@ check == 5 && /^mtp_calls=/ {
     committed = accepted = outcomes = 0
     reports++
 }
+head && /^head_mix_calls=/ {
+    split($1, hc, "=")
+    split($2, hs, "=")
+    if (runs && (hc[2] <= 0 || hs[2] != 4 * hc[2] * mix[runs+1])) bad = 1
+    if (runs) mixes++
+}
 inputs && /^mtp_calls=/ { split($1, calls, "=") }
 inputs && /^mtp_skipped_inputs=/ {
     split($1, omitted, "=")
@@ -150,9 +166,10 @@ inputs && /^mtp_skipped_inputs=/ {
 }
 /^threads=/ { runs++ }
 END {
+    if (head && mixes != 8) exit 1
     if (inputs && trims != 4) exit 1
     if (check == 5 && (fc != 9 || score_reports != expected || bypass_reports != expected)) exit 1
     if (n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"

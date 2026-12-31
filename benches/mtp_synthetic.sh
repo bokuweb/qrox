@@ -294,8 +294,8 @@ trap 'rm -rf "$dir"' EXIT
            twogdnendcutowntailbothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutdown8bothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" == true ]]; then
-    modes=(plain twogdnendcutbothpairsplit1 twogdnendconfidence1 twogdnendconfidenceinput1 twogdnendconfidence2 twogdnendconfidencepair2 twogdnendprefix5 twogdnendconfidence5
-           twogdnendconfidence5 twogdnendprefix5 twogdnendconfidencepair2 twogdnendconfidence2 twogdnendconfidenceinput1 twogdnendconfidence1 twogdnendcutbothpairsplit1 plain_end)
+    modes=(plain twogdnendcutbothpairsplit1 twogdnendcutmixbothpairsplit1 twogdnendconfidence1 twogdnendconfidenceinput1 twogdnendconfidence2 twogdnendconfidencepair2 twogdnendprefix5 twogdnendconfidence5
+           twogdnendconfidence5 twogdnendprefix5 twogdnendconfidencepair2 twogdnendconfidence2 twogdnendconfidenceinput1 twogdnendconfidence1 twogdnendcutmixbothpairsplit1 twogdnendcutbothpairsplit1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" != true && "${MTP_BORROW:-false}" == true ]]; then
     modes=(plain twogdnendcutbothpairsplit1 twogdnendcutreusebothpairsplit1
@@ -463,6 +463,8 @@ trap 'rm -rf "$dir"' EXIT
       export QROX_GDN_FIXED_TWO=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_STACK_PAIR=1
       if [[ "$mode" == twogdnendcut*split1 ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     fi
+    export QROX_MTP_HEAD_MIX=0
+    if [[ "$mode" == twogdnendcutmixbothpairsplit1 ]]; then export QROX_MTP_HEAD_MIX=1; fi
     export QROX_MTP_DOWN8=0
     if [[ "$mode" == twogdnendcutdown8bothpairsplit1 ]]; then export QROX_MTP_DOWN8=1; fi
     export QROX_MTP_JOIN=routed QROX_MTP_SPLIT_TAIL=0
@@ -498,6 +500,9 @@ trap 'rm -rf "$dir"' EXIT
     fi
     if [[ "$mode" == twogdnend*split1 ]]; then
       calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
+      if [[ "$mode" == twogdnendcutmixbothpairsplit1 ]]; then
+        grep "^head_mix_calls=$calls skipped=$((4 * calls)) " "$dir/$mode.log"
+      fi
       projections=$((30 * calls))
       if [[ "$QROX_MTP_PROBE_HEAD" == 1 ]]; then
         grep -E "^mtp_probe_calls=$calls early_rejects=[0-9]+$" "$dir/$mode.log"
@@ -701,7 +706,7 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == two* ]]; then grep -q "mtp_coarse_bits=2" "$dir/$mode.log"; fi
     if [[ "$mode" == coarse* ]]; then grep -Eq '^mtp_coarse_columns=[1-9]' "$dir/$mode.log"; fi
     if [[ "$mode" == plain_wide || "$mode" == twohybridwide1 ]]; then grep -Eq '^lookup .*long_attempts=[1-9]' "$dir/$mode.log"; fi
-    grep -E '^(lookup |ple_parallel=|q8_tail_rows=|head_coarse_|mtp_|threads=|blocks=|prefill=|live_mix=|prompt_parallel=)' "$dir/$mode.log"
+    grep -E '^(lookup |head_mix_calls=|ple_parallel=|q8_tail_rows=|head_coarse_|mtp_|threads=|blocks=|prefill=|live_mix=|prompt_parallel=)' "$dir/$mode.log"
     grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
     diff -u "$dir/plain.ids" "$dir/$mode.ids"
     if [[ "$mode" == twodefaultcopy5 ]]; then grep -Eq '^mtp_copy_min=2 .* copied=[1-9]' "$dir/$mode.log"; fi

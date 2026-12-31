@@ -1623,6 +1623,20 @@ fn check_mix_streams(mix: &mut Mix) {
 #[test]
 fn mix_prefix_matches_full_tile() {
     let (mix, _) = hc_fixture();
+    check_prefix_mix(&mix);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn output_mix_prefix_matches_full_tile() {
+    let (mut mix, _) = hc_fixture();
+    mix.down.rows = 256;
+    mix.down.blocks.make_mut().truncate(256 * 256);
+    check_prefix_mix(&mix);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+fn check_prefix_mix(mix: &Mix) {
     rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .stack_size(8 << 20)

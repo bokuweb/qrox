@@ -227,6 +227,7 @@ struct Execution {
     trim_inputs: bool,
     dflash_cap3: bool,
     trim_head: bool,
+    trim_head_mix: bool,
     reject_head: bool,
     probe_head: bool,
     pair_head: u16,
@@ -1050,6 +1051,7 @@ pub fn run(
     {
         return Err(invalid());
     }
+    let trim_head_mix = flags("QROX_MTP_HEAD_MIX", "0")?;
     let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let dflash_cap3 = flags("QROX_DFLASH_CAP3", "0")?;
@@ -1893,6 +1895,7 @@ pub fn run(
             pair_head,
             reject_head,
             probe_head: reject_head && probe_head[round % probe_head.len()],
+            trim_head_mix: trim_head_mix[round % trim_head_mix.len()],
             trim_head: trim_head[round % trim_head.len()],
             trim_inputs,
             trim_draft: trim_draft[round % trim_draft.len()],
@@ -7176,6 +7179,7 @@ impl Model {
         let mut candidates = Vec::new();
         let mut probes = (0usize, 0usize);
         let mut reject_stats = (0usize, 0usize);
+        let mut head_mix_profile = (0usize, 0usize, Duration::ZERO);
         let mut trimmed_heads = [(0usize, Duration::ZERO); 5];
         let mut extended_head_time = Duration::ZERO;
         let mut extended_calls = 0usize;
@@ -8267,10 +8271,25 @@ impl Model {
                                         && ((2..=HEAD_TRIM_LIMIT).contains(&live)
                                             || (execution.reject_head && learned_batch && (2..=6).contains(&live)))))
                             {
-                                // Preserve six-way mixing and candidate offsets. Only
-                                // the prefix up to the commit budget can be read.
+                                // Only the prefix reaches the vocabulary projection.
+                                // Packed six-column panels may no longer have raw weights.
                                 let started = trace.then(Instant::now);
-                                let mixed = self.head.mix(&inputs);
+                                let trim_mix = execution.trim_head_mix
+                                    && execution.mtp > 0
+                                    && live < 6
+                                    && !self.head.both_widths();
+                                let mixed = if trim_mix {
+                                    self.head.mix_prefix(
+                                        &inputs, live, execution.parallel_mix && crate::parallel::active(),
+                                    )
+                                } else {
+                                    self.head.mix(&inputs)
+                                };
+                                if let Some(start) = started {
+                                    head_mix_profile.0 += 1;
+                                    head_mix_profile.1 += if trim_mix { 6 - live } else { 0 };
+                                    head_mix_profile.2 += start.elapsed();
+                                }
                                 let packed: Vec<_> = mixed[..live]
                                     .iter()
                                     .flat_map(|b| {
@@ -8777,6 +8796,8 @@ impl Model {
                 println!("mtp_probe_calls={} early_rejects={}", probes.0, probes.1);
                 println!("reject_head_calls={} skipped_rows={}", reject_stats.0, reject_stats.1);
             }
+            let (calls, skipped, elapsed) = head_mix_profile;
+            println!("head_mix_calls={calls} skipped={skipped} mix_ms={:.3}", ms(elapsed));
             for (index, (calls, elapsed)) in trimmed_heads.into_iter().enumerate() {
                 println!(
                     "trimmed_head_width={} calls={calls} total_ms={:.3}",
