@@ -19,7 +19,7 @@ pub(crate) mod memo;
 #[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static DIRECT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static PAIR_PROFILE: std::cell::Cell<Option<[(usize, std::time::Duration); 3]>> =
+    pub(super) static PAIR_PROFILE: std::cell::Cell<Option<[(usize, std::time::Duration); 4]>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -344,6 +344,7 @@ impl Layer {
         });
         h.past.resize(8192, [0.; 3]);
         let [a, b, ..] = &mut inputs;
+        let window = WINDOW6.get();
         (
             h.past.par_chunks_mut(D),
             a.qkv.par_chunks_mut(D),
@@ -353,6 +354,29 @@ impl Layer {
             .into_par_iter()
             .enumerate()
             .for_each(|(i, (hist, a, b, src))| {
+                if window {
+                    // Use the same three history samples for both time steps.
+                    // Keep the projected rows intact for rejected-draft replay.
+                    let start = i * D;
+                    let weights = self.conv[start * 4..][..4 * D].as_chunks::<4>().0;
+                    for j in 0..D {
+                        let [p, q, r] = hist[j];
+                        let [x, y, ..] = src[j];
+                        let [u, v, w, z] = weights[j];
+                        a[j] = p * u + q * v + r * w + x * z;
+                        b[j] = q * u + r * v + x * w + y * z;
+                        hist[j] = [r, x, y];
+                    }
+                    for values in [a, b] {
+                        for x in values.iter_mut() {
+                            *x *= sigmoid(*x);
+                        }
+                        if start < 4096 {
+                            Self::normalize_channel(values);
+                        }
+                    }
+                    return;
+                }
                 for ((x, y), row) in a.iter_mut().zip(b.iter_mut()).zip(src) {
                     *x = row[0];
                     *y = row[1];
@@ -2030,7 +2054,14 @@ impl Layer {
             && !caches[0].history.serial
             && crate::parallel::active()
         {
+            let start = (steps == 2 && PAIR_PROFILE.get().is_some()).then(Instant::now);
             let inputs = self.temporal_inputs(&mut caches[0].history, &bas, &qkvzs, steps);
+            if let Some(start) = start {
+                let mut stats = PAIR_PROFILE.get().unwrap();
+                stats[3].1 += start.elapsed();
+                stats[3].0 += 1;
+                PAIR_PROFILE.set(Some(stats));
+            }
             let packed = if !first_direct {
                 self.temporal_heads(&mut caches[0].state, &inputs, caches[0].stripe, steps)
             } else {
@@ -2357,18 +2388,26 @@ fn fused_convolution_and_packing_match_each_step() {
             }
             // Each tile exercises a different live width, with the same
             // checkpoint as the full scan and no writes to the suffix.
-            let mut pair_history = before.history.clone();
+            let window = WINDOW6.get();
+            let use_pair = INPUT_PAIR.replace(false);
+            WINDOW6.set(false);
             let mut full_history = before.history.clone();
             let expected = layer.temporal_inputs(&mut full_history, &bas, &projected, 2);
-            let pair = layer.input_pair(&mut pair_history, &bas, &projected);
-            assert_eq!(pair_history.past, full_history.past);
-            for (actual, reference) in pair[..2].iter().zip(&expected) {
-                assert_eq!(actual.qkv, reference.qkv);
-                assert_eq!(actual.z, reference.z);
-                assert_eq!(actual.g, reference.g);
-                assert_eq!(actual.beta, reference.beta);
+            for fused in [false, true] {
+                WINDOW6.set(fused);
+                let mut pair_history = before.history.clone();
+                let pair = layer.input_pair(&mut pair_history, &bas, &projected);
+                assert_eq!(pair_history.past, full_history.past);
+                for (actual, reference) in pair[..2].iter().zip(&expected) {
+                    assert_eq!(actual.qkv, reference.qkv);
+                    assert_eq!(actual.z, reference.z);
+                    assert_eq!(actual.g, reference.g);
+                    assert_eq!(actual.beta, reference.beta);
+                }
+                assert!(pair[2..].iter().all(|x| x.z.is_empty() && x.qkv.is_empty()));
             }
-            assert!(pair[2..].iter().all(|x| x.z.is_empty() && x.qkv.is_empty()));
+            WINDOW6.set(window);
+            INPUT_PAIR.set(use_pair);
             // Exercise both cold and carried checkpoints. Compare every
             // state bit and every packed block, including the unused suffix.
             #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]

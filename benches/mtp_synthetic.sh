@@ -193,6 +193,8 @@ trap 'rm -rf "$dir"' EXIT
   if [[ "$combined" == true ]]; then
     export QROX_PROFILE_GDN_PAIR=1
     modes=(plain twogdn1 twogdnend1 twogdnendfastsplit1 twogdnendcutsplit1
+           twogdnendcutpairsplit1 twogdnendcutwindowsplit1
+           twogdnendcutwindowsplit1 twogdnendcutpairsplit1
            twogdnendcutsplit1 twogdnendfastsplit1 twogdnend1 twogdn1 plain_end)
   fi
   backoff=false
@@ -246,7 +248,11 @@ trap 'rm -rf "$dir"' EXIT
       twobothrouteplemid1) export QROX_MTP_FIRST_GAP=0.05 ;;
       twobothrouteplehigh1) export QROX_MTP_FIRST_GAP=0.2 ;;
     esac
-    export QROX_GDN_INPUT_PAIR=0
+    export QROX_GDN_INPUT_PAIR=0 QROX_GDN_WINDOW6=0
+    if [[ "$mode" == twogdnendcutpairsplit1 || "$mode" == twogdnendcutwindowsplit1 ]]; then
+      export QROX_GDN_INPUT_PAIR=1
+      if [[ "$mode" == twogdnendcutwindowsplit1 ]]; then export QROX_GDN_WINDOW6=1; fi
+    fi
     if [[ "$mode" == *pair1 ]]; then export QROX_GDN_INPUT_PAIR=1; fi
     export QROX_MTP_MIN_GAP=0
     if [[ "$mode" == *keep3 || "$mode" == *prune3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
@@ -307,12 +313,15 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == *reject? ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     if [[ "$mode" == twogdnend*split1 ]]; then
       export QROX_GDN_FIXED_TWO=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_STACK_PAIR=1
-      if [[ "$mode" == twogdnendcutsplit1 ]]; then export QROX_MTP_REJECT_HEAD=1; fi
+      if [[ "$mode" == twogdnendcut*split1 ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
     if [[ "$mode" == twogdnend*split1 ]]; then
+      grep '^gdn_conv_calls=[1-9]' "$dir/$mode.log"
+      grep "^gdn_input_pair=$([[ $QROX_GDN_INPUT_PAIR == 1 ]] && echo true || echo false)$" "$dir/$mode.log"
+      grep "^gdn_window6=$([[ $QROX_GDN_WINDOW6 == 1 ]] && echo true || echo false)$" "$dir/$mode.log"
       grep '^gdn_fixed_two=true state_calls=[1-9]' "$dir/$mode.log"
-      if [[ "$mode" == twogdnendcutsplit1 ]]; then grep '^reject_head_calls=[1-9]' "$dir/$mode.log"; fi
+      if [[ "$mode" == twogdnendcut*split1 ]]; then grep '^reject_head_calls=[1-9]' "$dir/$mode.log"; fi
     fi
     if [[ "$mode" == *prefix[34] ]]; then
       grep -q ' gdn_prefix=true$' "$dir/$mode.log"
