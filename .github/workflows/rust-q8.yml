@@ -75,8 +75,8 @@ jobs:
             exit 0
           fi
           if [[ "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
-            if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${{ inputs.mtp_router }}" != true && "${{ inputs.mtp_ple }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
-              echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC for other MTP profiles"
+            if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${{ inputs.mtp_router }}" == "${{ inputs.mtp_ple }}" ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
+              echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC except for individual router or PLE profiles"
               exit 0
             fi
             export RUSTFLAGS="-C target-cpu=native"
@@ -103,7 +103,7 @@ jobs:
             fi
             if [[ "${{ inputs.mtp_router }}" == true && "${{ inputs.mtp_ple }}" == true ]]; then
               target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twoboth1 twobothrouteple1 twobothrouteple1 twoboth1 twoboth2 twobothrouteple2 twobothrouteple2 twoboth2)
+              modes=(plain twoboth1 twobothrouteple1 twobothrouteple1 twoboth1 twoboth2 twobothrouteple2 twobothrouteple2 twoboth2 plain_end)
             fi
             for mode in "${modes[@]}"; do
               export QROX_LIVE_PLE=0
@@ -121,7 +121,9 @@ jobs:
               export QROX_LIVE_MIX=0 QROX_LIVE_COLUMNS=0
               if [[ "$mode" == twomix* || "$mode" == twoboth* ]]; then export QROX_LIVE_MIX=1; fi
               if [[ "$mode" == twoshared* || "$mode" == twoboth* ]]; then export QROX_LIVE_COLUMNS=1; fi
-              if [[ "$mode" != plain ]]; then
+              if [[ "$mode" == plain* ]]; then
+                unset QROX_MTP QROX_MTP_COARSE QROX_MTP_DRAFT QROX_MTP_ADAPTIVE QROX_LIVE_GDN QROX_LIVE_QSA
+              else
                 export QROX_MTP="$model"
                 export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0 QROX_MTP_COARSE=0
                 if [[ "$mode" == coarse* ]]; then
