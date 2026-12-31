@@ -752,6 +752,80 @@ pub mod packed {
         true
     }
 
+    // Unlike Dual, keep the two shifted inputs and their scalar factors only.
+    // Each weight's signed correction is shared by both VNNI instructions.
+    #[cfg(target_arch = "x86_64")]
+    pub struct CompactPair {
+        values: [[u8; 32]; 2],
+        scales: [f32; 2],
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn compact_pair(input: &[Block]) -> impl Iterator<Item = CompactPair> + '_ {
+        assert!(input.len().is_multiple_of(2));
+        let (a, b) = input.split_at(input.len() / 2);
+        a.iter().zip(b).map(|(x, y)| CompactPair {
+            values: [x, y].map(|v| v.values.map(|q| q as u8 ^ 128)),
+            scales: [x.factor(), y.factor()],
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn compact_tile<const R: usize>(w: &[Block], p: &[CompactPair], out: &mut [[f32; 6]]) {
+        use core::arch::x86_64::*;
+        assert_eq!(out.len(), R);
+        assert_eq!(w.len(), R * p.len());
+        // SAFETY: each input and weight has 32 values, and w holds R full rows.
+        unsafe {
+            let mut acc = [[_mm256_setzero_ps(); 2]; R];
+            for (k, x) in p.iter().enumerate() {
+                let xv = x
+                    .values
+                    .each_ref()
+                    .map(|v| _mm256_loadu_si256(v.as_ptr().cast()));
+                for r in 0..R {
+                    let a = w.get_unchecked(r * p.len() + k);
+                    let v = _mm256_loadu_si256(a.values.as_ptr().cast());
+                    let correction = a.bias(v);
+                    let scale = a.factor();
+                    for c in 0..2 {
+                        let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, xv[c], v));
+                        acc[r][c] =
+                            _mm256_fmadd_ps(dot, _mm256_set1_ps(scale * x.scales[c]), acc[r][c]);
+                    }
+                }
+            }
+            for (d, row) in out.iter_mut().zip(acc) {
+                for (val, v) in d.iter_mut().zip(row) {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    *val = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                }
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn compact_prefix<const R: usize>(
+        w: &[Block],
+        p: &[CompactPair],
+        out: &mut [[f32; 6]],
+    ) -> bool {
+        const { assert!(matches!(R, 1 | 2 | 4)) }
+        if p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
+            return false;
+        }
+        for (tile, dst) in w.chunks(R * p.len()).zip(out.chunks_mut(R)) {
+            if dst.len() == R {
+                compact_tile::<R>(tile, p, dst);
+            } else {
+                for (row, y) in tile.chunks_exact(p.len()).zip(dst) {
+                    compact_tile::<1>(row, p, core::slice::from_mut(y));
+                }
+            }
+        }
+        true
+    }
+
     #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     fn dual_matches_columns() {
@@ -771,6 +845,21 @@ pub mod packed {
             let mut a = [[0.; 2]; 11];
             let mut b = a;
             assert!(matvec_columns(&w, &x, &mut a));
+            let packed: Vec<_> = compact_pair(&x).collect();
+            assert_eq!(core::mem::size_of::<CompactPair>(), 72);
+            for kernel in [
+                compact_prefix::<1>,
+                compact_prefix::<2>,
+                compact_prefix::<4>,
+            ] {
+                let mut dst = [[17.; 6]; 11];
+                assert!(!kernel(&w[1..], &packed, &mut dst));
+                assert!(kernel(&w, &packed, &mut dst));
+                for (y, expected) in dst.iter().zip(a) {
+                    assert_eq!(y[..2], expected);
+                    assert_eq!(y[2..], [17.; 4]);
+                }
+            }
             let p: Vec<_> = dual(&x).collect();
             assert!(apply_dual(&w, &p, &mut b));
             assert_eq!(

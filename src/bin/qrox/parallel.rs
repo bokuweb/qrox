@@ -1259,6 +1259,16 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             1 => q8::pair_prefix_sign,
             2 => q8::pair_prefix_rows::<2>,
             4 => q8::pair_prefix_rows::<4>,
+            layout @ (71 | 72 | 74) => {
+                let packed: Vec<_> = q8::packed::compact_pair(inputs).collect();
+                let kernel = match layout {
+                    71 => q8::packed::compact_prefix::<1>,
+                    72 => q8::packed::compact_prefix::<2>,
+                    _ => q8::packed::compact_prefix::<4>,
+                };
+                assert!(split(w, &packed, out, width, kernel));
+                return;
+            }
             layout @ (8 | 256 | 512..=514) => {
                 // Share the signed-dot corrections and expanded scales across
                 // workers, writing directly into the two live tile columns.

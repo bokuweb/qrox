@@ -173,8 +173,13 @@ trap 'rm -rf "$dir"' EXIT
     modes=(plain twogdn1 twogdnhead256x1 twogdnhead512x1 twogdnhead512x1 twogdnhead256x1 twogdn1 plain_end)
   fi
   if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_GDN:-false}" == true && "${MTP_EXPERTS:-false}" != true ]]; then
-    modes=(plain twogdn1 twogdnproj256x1 twogdnproj512x1 twogdnproj513x1 twogdnproj514x1 twogdndual1
-           twogdndual1 twogdnproj514x1 twogdnproj513x1 twogdnproj512x1 twogdnproj256x1 twogdn1 plain_end)
+    if [[ "${MTP_YMM:-false}" == true ]]; then
+      modes=(plain twogdn1 twogdncompact71x1 twogdncompact72x1 twogdncompact74x1
+             twogdncompact74x1 twogdncompact72x1 twogdncompact71x1 twogdn1 plain_end)
+    else
+      modes=(plain twogdn1 twogdnproj256x1 twogdnproj512x1 twogdnproj513x1 twogdnproj514x1 twogdndual1
+             twogdndual1 twogdnproj514x1 twogdnproj513x1 twogdnproj512x1 twogdnproj256x1 twogdn1 plain_end)
+    fi
   fi
   if [[ "$hot_groups" == true ]]; then
     modes=(plain twogdn1 twogdnsplit1 twogdnhalfsplit1 twogdnquartersplit1 twogdnstacksplit1
@@ -271,6 +276,7 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == *gap3 ]]; then export QROX_MTP_MIN_GAP=2; fi
     export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0 QROX_GDN_FIXED_TWO=0
     if [[ "$mode" == twogdnfixed* ]]; then export QROX_GDN_FIXED_TWO=1; fi
+    if [[ "$mode" =~ ^twogdncompact(7[124])x1$ ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; unset QROX_GDN_PREFIX; fi
     if [[ "$mode" == twogdnproj256x1 ]]; then export QROX_GDN_PAIR_ROWS=256; fi
     if [[ "$mode" =~ ^twogdnproj(51[234])x1$ ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; fi
     if [[ "$mode" == twogdndual1 ]]; then export QROX_GDN_PAIR_ROWS=8; fi
