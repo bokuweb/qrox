@@ -1153,3 +1153,28 @@ gh workflow run rust-q8.yml -f mtp_end=true
 gh workflow run rust-q8.yml -f mtp_end=true -f mtp_defaults=true
 QROX_COMPARE_MTP_END=1 QROX_PREDICT=112 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
 ```
+
+### MTP の GDN 投影で2位置の入力補正を共有
+
+[4c26d92 の合成測定](https://github.com/bokuweb/qrox/actions/runs/52948914436)。
+EPYC 9V74、4スレッド、41入力・112出力、順序を反転して各2回の平均。
+Rust 単独生成で MTP なしは 9.81 tok/s。下表は MTP 1候補で、入力と出力の
+射影をそれぞれ1950回実行した累計。Q6 実モデルや llama.cpp との比較は未実施。
+
+| QROX_GDN_PAIR_ROWS | 入力 ms | 出力 ms | tok/s |
+|---|---:|---:|---:|
+| 0（既定） | 1593 | 501 | 11.72 |
+| 256（4行 YMM） | 1899 | 547 | 11.32 |
+| 512（4行 ZMM） | 1822 | 531 | 11.42 |
+| 8（8行 ZMM） | 1690 | 511 | 11.73 |
+
+全試行で生成 ID は Rust greedy と一致。各方式とも65回中41候補を採択。
+既定のデコード9477 msのうちドラフト592 ms、本体検証7143 ms、語彙出力1088 ms、
+復旧83 ms。投影は本体検証の内数。4行版は入力投影が遅く、8行版の差は
+既定の試行幅（11.44〜12.00 tok/s）に収まるため、切り替えは任意とした。
+既定で投影の時間を全て除けたとしても、この測定での上限は
+9477 / (9477 − 2094) ≈ 1.28 倍。4倍には他の処理も含む本体検証の回数削減が重要。
+
+```sh
+QROX_COMPARE_GDN_PROJECTION=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
+```
