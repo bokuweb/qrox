@@ -1649,3 +1649,34 @@ QROX_COMPARE_MTP_RATE=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
 40%では全候補を見送り、両方式とも同じ回数で休止。既定は変更しない。
 Mac の実重み試験は初回の通常生成で major=413437、平均0.39コアのため中止。
 この試験から c8a.8xlarge の実モデル速度や llama.cpp 比は算出できない。
+
+### 同じ Expert の2トークンで Q6 の2ブロックをまとめて集計
+
+`QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_STACK_PAIR=1` で
+2トークンが同じ Expert に入ったとき、従来も重みの展開を共有している。
+`QROX_MTP_Q6_TWO=gate|down|both` では指定した射影の Q6 行だけで
+既存の AVX-512 VNNI カーネルを使い、2ブロック×2トークンの部分和を
+まとめて集計する。gate は up も含む。Q5 と単独の行は従来通り。既定 off。
+
+[EPYC 9V45 合成測定](https://github.com/bokuweb/qrox/actions/runs/52983394685/attempts/2)。
+4スレッド、41入力、112出力、順逆各1回。全12試行の出力IDは Rust 通常生成と一致。
+通常生成10.52 tok/s、深さ1の MTP 単体16.06 tok/s。下表は終端検証・GDN・
+Expert 分割・棄却時の語彙計算削減を共通にした4構成の平均。
+
+|Q6 の適用範囲|tok/s|Expert 処理の経過時間 ms|本体検証 ms|語彙射影 ms|
+|---|---:|---:|---:|---:|
+|off|17.07|1464|5121|807|
+|gate + up|17.27|1436|5053|804|
+|down|17.49|1414|4999|787|
+|both|17.80|1393|4908|770|
+
+各構成とも65回中46回採択、19回棄却、2トークンを共有した Expert は延べ9073。
+both の下書き470 ms、復元42 ms。Expert の経過時間は本体検証に含まれる。
+off 比で Expert 時間は4.8%減、生成速度は4.3%増。語彙射影など変更外の
+時間も動いている。Expert の短縮分だけなら約71 msで、生成全体の約1%。
+合成重みの共有と偏ったルーティングがあり、実モデルや llama.cpp 比は未測定。
+
+```bash
+gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true -f mtp_end=true -f mtp_dual=true
+QROX_COMPARE_MTP_Q6_TWO=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
+```
