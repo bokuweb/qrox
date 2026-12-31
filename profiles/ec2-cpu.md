@@ -129,3 +129,7 @@ down で 2 行をまとめる。gate/up と Q5_K は 56 と共通。
 ```sh
 QROX_PROBE_Q6_PAIR=1 "$bin/nano_probe" --cpu-pair qwen "$QWEN" "$USD" 32 3 >q6-pair.jsonl 2>q6-pair.log
 ```
+
+Q5_K もまとめる場合は同じコマンドで `QROX_PROBE_Q6_PAIR=all` を指定する。
+比較対象は標準、56、56-pair-all（記録名 `qrox-pair-all`）。
+Q6_K の確認に加えて `QROX_Q5_PAIR active` も必須。Q5_K のないモデルには使わない。

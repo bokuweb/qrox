@@ -3,6 +3,7 @@ use super::{json, peak_rss_bytes, post_json, Command, Instant, Result, Server, T
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 
+const PAIR5: &str = "QROX_Q5_PAIR active";
 const PAIR: &str = "QROX_Q6_PAIR active";
 const PANEL_UP: &str = "QROX_Q6_PANEL active original-gate-up";
 const PANEL_DOWN: &str = "QROX_Q6_PANEL active down";
@@ -19,6 +20,7 @@ fn log_paths(reader: impl BufRead) -> std::io::Result<Value> {
         eprintln!("{line}");
         for marker in [
             PAIR,
+            PAIR5,
             PANEL_UP,
             PANEL_DOWN,
             RANGE_UP,
@@ -241,10 +243,12 @@ pub(crate) fn run() -> Result<()> {
     let hybrid = args[0] == "nano" && std::env::var("QROX_PROBE_GGML_EXPERT").as_deref() == Ok("1");
     let panel = args[0] == "qwen" && std::env::var("QROX_PROBE_Q6_PANEL").as_deref() == Ok("1");
     let pair = args[0] == "qwen" && std::env::var("QROX_PROBE_Q6_PAIR").as_deref() == Ok("1");
-    if pair && panel {
+    let pair_all = args[0] == "qwen" && std::env::var("QROX_PROBE_Q6_PAIR").as_deref() == Ok("all");
+    if (pair || pair_all) && panel {
         return Err("choose one Qwen comparison at a time".into());
     }
     let extra = match (ranges, hybrid) {
+        (false, false) if pair_all => Some("qrox-pair-all"),
         (false, false) if pair => Some("qrox-pair"),
         (false, false) if panel => Some("qrox-panel"),
         (true, true) => return Err("choose one Nano comparison at a time".into()),
@@ -257,11 +261,13 @@ pub(crate) fn run() -> Result<()> {
             let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
             let range = variant == "qrox-range";
             let ggml = variant == "qrox-ggml";
-            let build = if range || ggml || matches!(variant, "qrox-panel" | "qrox-pair") {
-                "qrox"
-            } else {
-                variant
-            };
+            let build =
+                if range || ggml || matches!(variant, "qrox-panel" | "qrox-pair" | "qrox-pair-all")
+                {
+                    "qrox"
+                } else {
+                    variant
+                };
             let mut cmd = Command::new(format!("build/{build}/bin/llama-server"));
             for (key, _) in std::env::vars_os() {
                 if key.to_string_lossy().starts_with("QROX_")
@@ -326,7 +332,9 @@ pub(crate) fn run() -> Result<()> {
                 } else {
                     cmd.env(
                         "QROX_RUST_EXPERT",
-                        if variant == "qrox-pair" {
+                        if variant == "qrox-pair-all" {
+                            "56-pair-all"
+                        } else if variant == "qrox-pair" {
                             "56-pair"
                         } else if variant == "qrox-panel" {
                             "56-panel"
@@ -365,10 +373,16 @@ pub(crate) fn run() -> Result<()> {
                     );
                 }
             }
-            if variant == "qrox-pair" && !pair_observed(&markers) {
-                return Err("missing Q6 paired projection confirmation".into());
+            if matches!(variant, "qrox-pair" | "qrox-pair-all")
+                && !pair_observed(&markers, variant == "qrox-pair-all")
+            {
+                return Err(
+                    "missing paired projection confirmation for selected quantization(s)".into(),
+                );
             }
-            if matches!(variant, "qrox-panel" | "qrox-pair") && !panel_observed(&markers) {
+            if matches!(variant, "qrox-panel" | "qrox-pair" | "qrox-pair-all")
+                && !panel_observed(&markers)
+            {
                 return Err("missing Q6 panel confirmation for gate/up or down".into());
             }
             if range && !range_observed(&markers) {
@@ -437,15 +451,26 @@ fn panel_requires_both_paths() {
     ));
 }
 
-fn pair_observed(markers: &Value) -> bool {
-    markers
-        .as_array()
-        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(PAIR)))
+fn pair_observed(markers: &Value, include_q5: bool) -> bool {
+    let seen = |name: &str| {
+        markers
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)))
+    };
+    seen(PAIR) && (!include_q5 || seen(PAIR5))
 }
 #[test]
 fn pair_requires_execution() {
     assert!(!pair_observed(
-        &log_paths(b"QROX_RUST_EXPERT=56-pair\n".as_slice()).unwrap()
+        &log_paths(b"QROX_RUST_EXPERT=56-pair-all\n".as_slice()).unwrap(),
+        false
     ));
-    assert!(pair_observed(&log_paths(PAIR.as_bytes()).unwrap()));
+    let q6 = log_paths(PAIR.as_bytes()).unwrap();
+    assert!(pair_observed(&q6, false));
+    assert!(!pair_observed(&q6, true));
+    assert!(!pair_observed(&log_paths(PAIR5.as_bytes()).unwrap(), true));
+    assert!(pair_observed(
+        &log_paths(format!("{PAIR}\n{PAIR5}").as_bytes()).unwrap(),
+        true
+    ));
 }
