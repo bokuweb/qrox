@@ -39,7 +39,7 @@ on:
         type: boolean
         default: false
       mtp_history:
-        description: Compare MTP draft vocabulary scans on EPYC
+        description: Check MTP output on VNNI and profile vocabulary scans on EPYC
         type: boolean
         default: false
       hc_rms4:
@@ -191,13 +191,19 @@ jobs:
             exit 0
           fi
           if [[ "${{ inputs.mtp_history }}" == true ]]; then
-            grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo || exit 0
+            if ! grep -qw avx512_vnni /proc/cpuinfo; then
+              echo "::notice::Skipped MTP history checks: AVX-512 VNNI unavailable"
+              exit 0
+            fi
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+              echo "::notice::Non-EPYC correctness check only. Exclude timings from AMD profiles."
+            fi
             export RUSTFLAGS="-C target-cpu=native"
             cargo test --release --locked --bin qrox 'mtp'
             cargo test --release --locked --bin qrox profile_mtp_sparse_history -- --ignored --nocapture
             cargo build --release --locked --bin qrox
             dir=$(mktemp -d)
-            python3 synthetic_qwen4.py "$dir" 2
+            python3 synthetic_qwen4.py "$dir" 1 17
             model="$dir/synthetic-00001-of-00002.gguf"
             python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
             export QROX_THREADS=4 QROX_PREDICT=24 QROX_MMAP_Q8=1
