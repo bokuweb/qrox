@@ -1807,3 +1807,30 @@ EPYC 9V45、4スレッド、合成重み、入力41・生成112。順方向と�
 QROX_COMPARE_MTP_Q8=tasks bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
 QROX_COMPARE_MTP_Q8=zmm bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
 ```
+
+### 確定トークンあたりの時間を使う MTP 制御
+
+[EPYC 9V74、4 スレッド](https://github.com/bokuweb/qrox/actions/runs/52993049582)
+で従来の合成 Q6（混合量子化なし、反復の強調なし）を使った。
+入力41、生成112、順方向と逆方向の平均。通常生成 9.96 tok/s。
+全試行の出力 ID は Rust 通常生成と一致した。各方式が投機で確定したのは
+106トークン。表の採択数には本体のボーナストークンを含めない。
+
+|方式|tok/s|検証回数|採択数|下書き ms|本体 ms|語彙 ms|復元 ms|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|固定1|11.90|65|41|582|7036|1070|81|
+|固定3|9.79|44|62|1184|8381|1097|123|
+|従来の自動調整|10.74|55|51|879|7732|1072|95|
+|連続成功で延長|11.51|61|45|680|7245|1070|85|
+|時間による抑制も併用|11.31|60|46|697|7370|1083|85|
+
+`QROX_MTP_BACKOFF=1 QROX_MTP_COST_GUARD=1` では同じ長さで2回検証するごとに、
+下書き、本体、語彙、復元の合計を確定数で割り、1段短い直近の2回と比較する。
+割高ならその長さ以上を12回抑制する。今回は延長を5回抑えたものの、検証の
+開始位置も変わり、2段目を試す回数が5回から8回に増えた。固定1を上回らず
+実験設定に留めた。実モデルでは以下で比較できる。
+
+```sh
+QROX_COMPARE_MTP_BACKOFF=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
+QROX_COMPARE_MTP_DEPTH=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
+```

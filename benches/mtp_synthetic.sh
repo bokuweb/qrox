@@ -278,6 +278,11 @@ trap 'rm -rf "$dir"' EXIT
     modes=(plain twogdndepth1 twogdndepth2 twogdndepth3 twogdndepth4 twogdndepth5
            twogdndepth5 twogdndepth4 twogdndepth3 twogdndepth2 twogdndepth1 plain_end)
   fi
+  if [[ "$mixed" == true && "${MTP_DEPTH:-false}" == true && "${MTP_BORROW:-false}" == true ]]; then
+    modes=(plain twogdndepth1 twogdndepth2 twogdndepthlive2 twogdndepth3 twogdndepthlive3
+           twogdndepth4 twogdndepthlive4 twogdndepthlive4 twogdndepth4 twogdndepthlive3
+           twogdndepth3 twogdndepthlive2 twogdndepth2 twogdndepth1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
     if [[ "$mixed" == true ]]; then
       export QROX_Q45_TWO=0 QROX_Q45_SHARED_PLANES=0 QROX_Q45_COLUMNS=0
@@ -397,7 +402,7 @@ trap 'rm -rf "$dir"' EXIT
     fi
     if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
     if [[ "$mode" == twogdn* || "$mode" == twodefault* || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
-    if [[ "$mode" == twogdndepth* && "${MTP_PAIR:-false}" == true ]]; then
+    if [[ "$mode" == twogdndepthlive* || ( "$mode" == twogdndepth* && "${MTP_PAIR:-false}" == true ) ]]; then
       export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1
       export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_GDN_PREFIX=1
     fi
@@ -470,7 +475,7 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twodefault* && "${MTP_DEFAULTS:-false}" == true ]]; then
       grep '^trimmed_head_width=2 calls=[1-9]' "$dir/$mode.log"
     fi
-    if [[ "$mode" == twogdndepth* && "${MTP_PAIR:-false}" == true ]]; then
+    if [[ "$mode" == twogdndepthlive* || ( "$mode" == twogdndepth* && "${MTP_PAIR:-false}" == true ) ]]; then
       grep -qx 'live_mix=true live_router=true' "$dir/$mode.log"
       grep -q ' live_columns=true$' "$dir/$mode.log"
       grep -q ' live_ple=true$' "$dir/$mode.log"
