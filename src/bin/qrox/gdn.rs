@@ -19,7 +19,7 @@ pub(crate) mod memo;
 #[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static DIRECT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static PAIR_PROFILE: std::cell::Cell<Option<[(usize, std::time::Duration); 2]>> =
+    pub(super) static PAIR_PROFILE: std::cell::Cell<Option<[(usize, std::time::Duration); 3]>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -500,6 +500,7 @@ fn fused(row: &mut [f32; D], q: &[f32; D], k: &[f32; D], decay: f32, val: f32, b
 thread_local! {
     pub static RECOVER_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PREFETCH_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static FIXED_TWO: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static KEEP_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REG_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static INPUT_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -533,7 +534,7 @@ fn lane_sum(v: core::arch::x86_64::__m512) -> f32 {
     target_arch = "x86_64",
     target_feature = "avx512f"
 ))]
-fn keep_six(
+fn keep_six<const TWO: bool>(
     inputs: &[Input; 6],
     head: usize,
     source: Option<&[f32]>,
@@ -547,6 +548,14 @@ fn keep_six(
     }
     assert_eq!(rows.len(), D * D);
     let start = (head % 16) * D;
+    // Direct verification has exactly two live positions. Give LLVM a
+    // constant trip count without changing the FP32 reductions or journal.
+    let steps = if TWO {
+        assert_eq!(steps, 2);
+        2
+    } else {
+        steps
+    };
     let args = std::array::from_fn::<_, 6, _>(|t| {
         let x = &inputs[t.min(steps - 1)];
         let q: &[f32; D] = x.qkv[start..][..D].try_into().unwrap();
@@ -1283,7 +1292,7 @@ impl Layer {
     ) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
         if KEEP_SIX.get() {
-            return keep_six(inputs, head, None, rows, y, steps);
+            return keep_six::<false>(inputs, head, None, rows, y, steps);
         }
         // Six causal updates on 8 KiB before moving to the next
         // rows. Gate only after a full head is available for RMS.
@@ -1320,6 +1329,8 @@ impl Layer {
             scale: [0; 2],
             values: [0; 32],
         };
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        let fixed = T == 6 && steps == 2 && FIXED_TWO.get();
         let mut packed = [[[zero; D / 32]; T]; H];
         cache
             .state
@@ -1336,14 +1347,15 @@ impl Layer {
                 let paired = false;
                 if paired {
                     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-                    keep_six(
-                        inputs.as_slice().try_into().unwrap(),
-                        head,
-                        Some(old),
-                        rows,
-                        y.as_mut_slice().try_into().unwrap(),
-                        steps,
-                    );
+                    {
+                        let inputs = inputs.as_slice().try_into().unwrap();
+                        let y = y.as_mut_slice().try_into().unwrap();
+                        if fixed {
+                            keep_six::<true>(inputs, head, Some(old), rows, y, steps);
+                        } else {
+                            keep_six::<false>(inputs, head, Some(old), rows, y, steps);
+                        }
+                    }
                 } else {
                     let start = (head % 16) * D;
                     let args = std::array::from_fn::<_, T, _>(|t| {
@@ -2016,7 +2028,15 @@ impl Layer {
             let packed = if !first_direct {
                 self.temporal_heads(&mut caches[0].state, &inputs, caches[0].stripe, steps)
             } else {
-                self.direct_heads(&mut caches[0], &inputs, steps)
+                let start = (steps == 2 && PAIR_PROFILE.get().is_some()).then(Instant::now);
+                let packed = self.direct_heads(&mut caches[0], &inputs, steps);
+                if let Some(start) = start {
+                    let mut stats = PAIR_PROFILE.get().unwrap();
+                    stats[2].1 += start.elapsed();
+                    stats[2].0 += 1;
+                    PAIR_PROFILE.set(Some(stats));
+                }
+                packed
             };
 
             #[cfg(feature = "runtime")]
@@ -2351,6 +2371,18 @@ fn fused_convolution_and_packing_match_each_step() {
             draft.state.0.fill(f32::NAN);
             let short_direct = layer.direct_heads(&mut draft, &inputs, steps);
             assert!(draft.state.0 == prefix.state.0);
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+            if steps == 2 {
+                draft.state.0.fill(f32::NAN);
+                FIXED_TWO.set(true);
+                let fixed = layer.direct_heads(&mut draft, &inputs, steps);
+                FIXED_TWO.set(false);
+                assert!(draft.state.0 == prefix.state.0);
+                for (a, b) in fixed.iter().flatten().zip(short_direct.iter().flatten()) {
+                    assert_eq!(a.scale, b.scale);
+                    assert_eq!(a.values, b.values);
+                }
+            }
             for result in [&short, &short_direct] {
                 for (a, b) in result[..steps]
                     .iter()

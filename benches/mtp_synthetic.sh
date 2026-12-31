@@ -45,7 +45,8 @@ trap 'rm -rf "$dir"' EXIT
     target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
     export QROX_PROFILE_GDN_PAIR=1
     cargo test --release --locked --lib dual_matches_columns
-    modes=(plain twogdn1 twogdnsign1 twogdndual1 twogdndual1 twogdnsign1 twogdn1 plain_end)
+    cargo test --release --locked --bin qrox fused_convolution_and_packing_match_each_step | grep 'fused_convolution_and_packing_match_each_step .* ok'
+    modes=(plain twogdn1 twogdnfixed1 twogdnsign1 twogdndual1 twogdndual1 twogdnsign1 twogdnfixed1 twogdn1 twogdnfixed1 twogdn1 plain_end)
   fi
   if [[ "${MTP_GAP:-false}" == true ]]; then
     cargo test --release --locked --bin qrox packed_scores_and_selection
@@ -136,12 +137,13 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == *keep3 || "$mode" == *prune3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
     if [[ "$mode" == *prune3 ]]; then export QROX_MTP_TAIL_GAP=0.01; fi
     if [[ "$mode" == *gap3 ]]; then export QROX_MTP_MIN_GAP=2; fi
-    export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0
+    export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0 QROX_GDN_FIXED_TWO=0
+    if [[ "$mode" == twogdnfixed1 ]]; then export QROX_GDN_FIXED_TWO=1; fi
     if [[ "$mode" == twogdndual1 ]]; then export QROX_GDN_PAIR_ROWS=8; fi
     if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
     if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi
     if [[ "$mode" == twogdnrow4x1 ]]; then export QROX_GDN_PAIR_ROWS=4; fi
-    if [[ "$mode" == twogdn1 || "$mode" == twogdntrim1 || "$mode" == twogdnsplit1 ]]; then unset QROX_GDN_PREFIX; fi
+    if [[ "$mode" == twogdnfixed1 || "$mode" == twogdn1 || "$mode" == twogdntrim1 || "$mode" == twogdnsplit1 ]]; then unset QROX_GDN_PREFIX; fi
     export QROX_LIVE_PLE=0
     if [[ "$mode" == twoboth*ple* ]]; then export QROX_LIVE_PLE=1; fi
     export QROX_LIVE_ROUTER=0
@@ -203,6 +205,9 @@ trap 'rm -rf "$dir"' EXIT
         (( calls > 0 ))
         # Each verification visits 30 GDN layers in this fixture.
         projections=$((30 * calls))
+        fixed=false
+        if [[ "$mode" == twogdnfixed1 ]]; then fixed=true; fi
+        grep "^gdn_fixed_two=$fixed state_calls=$projections state_ms=" "$dir/$mode.log"
         direct=0
         if [[ "$expected" == true ]]; then direct=$((2 * projections)); fi
         grep "^gdn_pair_rows=$QROX_GDN_PAIR_ROWS input_calls=$projections output_calls=$projections direct_calls=$direct " "$dir/$mode.log"

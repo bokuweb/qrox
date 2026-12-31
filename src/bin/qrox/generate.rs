@@ -676,9 +676,11 @@ pub fn run(
         return Err(invalid());
     }
     let recover_flags = flags("QROX_GDN_RECOVER_PAIR", if NATIVE_VNNI { "1" } else { "0" })?;
+    let fixed_two_flags = flags("QROX_GDN_FIXED_TWO", "0")?;
     let keep_flags = flags("QROX_GDN_KEEP6", "0")?;
     let prefetch6_flags = flags("QROX_GDN_PREFETCH6", "0")?;
     if (recover_flags.contains(&true)
+        || fixed_two_flags.contains(&true)
         || prefetch6_flags.contains(&true)
         || keep_flags.contains(&true))
         && !cfg!(all(target_arch = "x86_64", target_feature = "avx512f"))
@@ -1137,6 +1139,7 @@ pub fn run(
         println!("prefetch_experts={prefetch}");
         let grouped = options[round % options.len()];
         let fused = fusion[round % fusion.len()];
+        let fixed_two = fixed_two_flags[round % fixed_two_flags.len()];
         let prefetch6 = prefetch6_flags[round % prefetch6_flags.len()];
         let zmm4 = zmm4_flags[round % zmm4_flags.len()];
         let align6 = align6_flags[round % align6_flags.len()];
@@ -1505,6 +1508,7 @@ pub fn run(
             crate::shared::Q8_EVEN.set(even);
             crate::moe::FIXED_K.set([fixed.0, fixed.1]);
             gdn::RECOVER_PAIR.set(recover_pair);
+            gdn::FIXED_TWO.set(fixed_two);
             gdn::KEEP_SIX.set(keep);
             gdn::PREFETCH_SIX.set(prefetch6);
             gdn::WINDOW6.set(window6);
@@ -1929,7 +1933,7 @@ pub fn run(
         if pair_profile {
             // Nested Rayon work may run on any worker. Read counters after
             // decode so collection is outside the timed region.
-            let mut totals = [(0usize, Duration::ZERO); 2];
+            let mut totals = [(0usize, Duration::ZERO); 3];
             let mut direct = 0;
             for (counts, hits) in pool.broadcast(|_| {
                 (
@@ -1943,7 +1947,8 @@ pub fn run(
                     total.1 += elapsed;
                 }
             }
-            let [(ni, ti), (no, to)] = totals;
+            let [(ni, ti), (no, to), (ns, ts)] = totals;
+            println!("gdn_fixed_two={fixed_two} state_calls={ns} state_ms={:.3}", ts.as_secs_f64() * 1e3);
             println!(
                 "gdn_pair_rows={pair_rows} input_calls={ni} output_calls={no} direct_calls={direct} input_ms={:.3} output_ms={:.3}",
                 ti.as_secs_f64() * 1e3, to.as_secs_f64() * 1e3
