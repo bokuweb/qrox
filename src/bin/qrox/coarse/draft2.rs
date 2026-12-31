@@ -48,7 +48,7 @@ impl Tile {
         })
     }
     #[inline]
-    fn score(&self, x: &[Block], bias: &[i32; B]) -> [f32; 16] {
+    fn score<const SPLIT: bool>(&self, x: &[Block], bias: &[i32; B]) -> [f32; 16] {
         #[cfg(not(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -72,8 +72,9 @@ impl Tile {
             let mask = _mm512_set1_epi8(3);
             let mut acc = _mm512_setzero_ps();
             for (b, a) in x.iter().enumerate() {
-                let mut dots = _mm512_setzero_si512();
+                let mut partial = [_mm512_setzero_si512(); 2];
                 for g in 0..2 {
+                    let dots = &mut partial[if SPLIT { g } else { 0 }];
                     let w = _mm512_load_si512(self.data[b].as_ptr().add(g * 64).cast());
                     macro_rules! group {
                         ($i:literal) => {{
@@ -84,7 +85,7 @@ impl Tile {
                                 .cast::<i32>()
                                 .read_unaligned();
                             let v = _mm512_and_si512(_mm512_srli_epi32::<{ 2 * $i }>(w), mask);
-                            dots = _mm512_dpbusd_epi32(dots, v, _mm512_set1_epi32(p));
+                            *dots = _mm512_dpbusd_epi32(*dots, v, _mm512_set1_epi32(p));
                         }};
                     }
                     group!(0);
@@ -92,6 +93,7 @@ impl Tile {
                     group!(2);
                     group!(3);
                 }
+                let dots = _mm512_add_epi32(partial[0], partial[1]);
                 // The common factor 32 in {-96,-32,32,96} does not affect ranks.
                 let centered =
                     _mm512_add_epi32(_mm512_add_epi32(dots, dots), _mm512_set1_epi32(bias[b]));
@@ -149,6 +151,13 @@ impl Shortlist {
         w: &[Block],
         x: &[Block],
     ) -> std::io::Result<(u64, f32, f32)> {
+        self.scan::<GAP, MASS, false>(w, x)
+    }
+    fn scan<const GAP: bool, const MASS: bool, const SPLIT: bool>(
+        &self,
+        w: &[Block],
+        x: &[Block],
+    ) -> std::io::Result<(u64, f32, f32)> {
         if x.len() != B || w.len() != self.tiles.len() * 16 * B {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -163,7 +172,7 @@ impl Shortlist {
                 let mut rows = Vec::with_capacity(2 * K);
                 let mut floor = f32::NEG_INFINITY;
                 for (i, t) in tiles.iter().enumerate() {
-                    for (r, v) in t.score(x, &bias).into_iter().enumerate() {
+                    for (r, v) in t.score::<SPLIT>(x, &bias).into_iter().enumerate() {
                         if v >= floor {
                             rows.push((v, (piece * grain + i) * 16 + r));
                             if rows.len() == 2 * K {
@@ -244,7 +253,8 @@ fn packed_scores_and_selection() {
     let x = &w[B * 937..][..B];
     let head = Shortlist::pack(&w).unwrap();
     for t in &head.tiles {
-        assert_eq!(t.score(x, &bias(x)), t.reference(x));
+        assert_eq!(t.score::<true>(x, &bias(x)), t.reference(x));
+        assert_eq!(t.score::<false>(x, &bias(x)), t.reference(x));
     }
     assert_eq!(head.propose(&w, x).unwrap(), 937);
     assert!(head.propose(&w, &x[1..]).is_err());
@@ -312,21 +322,26 @@ fn profile_real_proposals() {
     assert!(n > 0);
     let four = Proposal::pack(&w, false).unwrap();
     let two = Proposal::pack(&w, true).unwrap();
-    let mut times = [vec![], vec![], vec![]];
-    let mut hits = [0; 3];
+    let mut times = [vec![], vec![], vec![], vec![]];
+    let mut hits = [0; 4];
     for (i, x) in inputs.chunks_exact(B).enumerate() {
-        let mut ids = [0; 3];
-        for j in 0..3 {
-            let k = (i + j) % 3;
+        let mut ids = [0; 4];
+        for j in 0..4 {
+            let k = (i + j) % 4;
             let start = std::time::Instant::now();
             ids[k] = match k {
                 0 => crate::parallel::greedy::<1>(&w, x).unwrap()[0],
                 1 => four.propose(&w, x).unwrap(),
-                _ => two.propose(&w, x).unwrap(),
+                2 => two.propose(&w, x).unwrap(),
+                _ => match &two {
+                    Proposal::Two(h) => h.scan::<false, false, true>(&w, x).unwrap().0,
+                    _ => unreachable!(),
+                },
             };
             times[k].push(start.elapsed().as_micros());
         }
-        for k in 0..3 {
+        assert_eq!(ids[2], ids[3]);
+        for k in 0..4 {
             hits[k] += usize::from(ids[0] == ids[k]);
         }
     }
@@ -335,7 +350,7 @@ fn profile_real_proposals() {
         t[n / 2]
     });
     println!(
-        "proposal_rows={n} full_four_two_us={median:?} matches={hits:?} four_bytes={} two_bytes={} four_stats={:?} two_stats={:?}",
+        "proposal_rows={n} full_four_two_split_us={median:?} matches={hits:?} four_bytes={} two_bytes={} four_stats={:?} two_stats={:?}",
         four.bytes(),
         two.bytes(),
         four.take_stats(),
