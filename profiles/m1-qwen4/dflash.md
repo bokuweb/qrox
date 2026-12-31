@@ -772,3 +772,25 @@ M1 Pro でも3回とも一致したが、同じ1位置の従来版が3.11〜22.9
 RAYON_NUM_THREADS=4 QROX_DFLASH=build/dflash/model.safetensors \
   cargo test --release --locked --bin qrox profile_dflash_short_context -- --ignored --nocapture
 ```
+
+## DFlash2 の MLP を AVX-512 で6位置まとめて処理する
+
+`QROX_DFLASH_PANEL=1` で補助モデルの5層の up と gate を同じ16行単位の配列に並べ、6位置分をまとめて射影する。down も同形式に変換する。既定は無効。対応ビルドでは読み込み時に `dflash_mlp_panel=true` が出る。非対応ビルドは通常の行列を使う。変換後に元の行列を解放するため、5層の MLP 重み本体は変換前後とも計191.25 MiB。変換中は1層の up と gate で最大25.5 MiB の重みが一時的に重複する。これは配列サイズの計算値で、ピーク RSS は未測定。
+
+固定版の実重みを従来と同じ Q8 に変換。合成入力と合成 KV 履歴で補助モデル5層を ABBA 順で各方式12回ずつ実行した中央値。4スレッド。各試行の最終層出力 6 × 2048 要素がすべて有限かつ従来版とビット一致。位置4127では直近2048位置の履歴を渡した。
+
+| 実行環境 | 位置 | 従来 ms | 変換後 ms | 倍率 |
+|---|---:|---:|---:|---:|
+| [EPYC 9V45](https://github.com/bokuweb/qrox/actions/runs/52927298186/attempts/1) | 96 | 17.775 | 12.688 | 1.40 |
+| EPYC 9V45 | 956 | 18.404 | 13.594 | 1.35 |
+| EPYC 9V45 | 4127 | 20.677 | 15.749 | 1.31 |
+| [Xeon 6975P-C](https://github.com/bokuweb/qrox/actions/runs/52927298186/attempts/2) | 96 | 33.690 | 28.271 | 1.19 |
+| Xeon 6975P-C | 956 | 35.692 | 30.330 | 1.18 |
+| Xeon 6975P-C | 4127 | 39.075 | 34.109 | 1.15 |
+
+履歴の生成、候補選択、本体検証、棄却時の復旧は計測外。実際の生成 tok/s や採択率、標準 llama.cpp 比はここから算出できない。
+
+```sh
+QROX_DFLASH=build/dflash/model.safetensors RUSTFLAGS="-C target-cpu=native" RAYON_NUM_THREADS=4 \
+  cargo test --release --locked --bin qrox profile_dflash_panels -- --ignored --nocapture
+```

@@ -160,6 +160,8 @@ Rust の単独・6列の greedy 生成では、全語彙を採点後、16行ず�
 
 [DFlash2 の CPU 先読みと実測](profiles/m1-qwen4/dflash.md) は `QROX_DFLASH=/path/to/model.safetensors` で単独生成時に有効になる。指定した Qwen4 用補助モデルの重みを Rust で読み込み、5候補を本体で検証する。履歴が128位置以上なら過去4位置のキーと値をまとめて処理する。候補の採用が低迷すると休止する。`QROX_LOOKUP=1 QROX_DRAFT_ADAPTIVE=1` を併用すると、履歴から最大36位置をまとめて検証し、候補を作れないときはDFlash2に戻る。既定のモデル構成に追加ダウンロードは不要。
 
+AVX-512 VNNI 対応ビルドでは `QROX_DFLASH_PANEL=1` で補助モデルの MLP 重みを読み込み時に並べ替えられる。[EPYC 9V45 での補助モデル5層の比較](profiles/m1-qwen4/dflash.md#dflash2-の-mlp-を-avx-512-で6位置まとめて処理する) は実重みと合成履歴で1.31〜1.40倍。生成全体の倍率は未測定。
+
 先読み時だけ候補を絞るには `QROX_DFLASH_VOCAB=8192` を追加する。先頭8192行と履歴のトークンを含む範囲を使い、本体の検証では全語彙を使う。[候補選択の測定条件と制約](profiles/m1-qwen4/dflash.md#履歴を使った候補語彙の絞り込み) を参照。 履歴の周辺行を省く実験は [QROX_DFLASH_SPARSE=1](profiles/m1-qwen4/dflash.md#履歴中のトークンだけを追加する実験) を参照。
 
 単独生成で `QROX_DRAFT_TRACE=1` を指定すると候補作成・本体検証・復旧の時間を確認できる。[初回履歴の短縮](profiles/m1-qwen4/dflash.md#初回履歴の短縮) は `QROX_DFLASH_HISTORY=256` で試せる。短くすると採用率が下がる場合があるため既定は2047位置のまま。

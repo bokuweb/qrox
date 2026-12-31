@@ -1,6 +1,13 @@
 //! Qwen4 35B DFlash2 CPU draft. Only the target verifier commits tokens.
 use super::*;
 use rayon::prelude::*;
+const MLP_PANEL_AVAILABLE: bool = cfg!(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+));
 const H: usize = 2048;
 const KV: usize = 256;
 const W: usize = 2048;
@@ -164,7 +171,7 @@ impl Weights {
     }
 
     fn load_mlp(path: std::ffi::OsString, panel: bool) -> io::Result<Self> {
-        let _ = panel;
+        let panel_enabled = panel && MLP_PANEL_AVAILABLE;
         let start = Instant::now();
         let file = File::open(path)?;
         if file.metadata()?.len() != 790326352 {
@@ -213,10 +220,11 @@ impl Weights {
                 target_feature = "f16c",
                 target_feature = "fma"
             ))]
-            if panel {
+            if panel_enabled {
                 layers[i].pack_mlp();
             }
         }
+        println!("dflash_mlp_panel={panel_enabled}");
         let w = Self {
             sparse: std::env::var("QROX_DFLASH_SPARSE").as_deref() == Ok("1"),
             vocab: match std::env::var_os("QROX_DFLASH_VOCAB") {
@@ -1510,16 +1518,7 @@ mod tests {
     #[test]
     #[ignore = "needs pinned DFlash2 weights"]
     fn profile_dflash_panels() {
-        assert!(
-            cfg!(all(
-                target_arch = "x86_64",
-                target_feature = "avx512vnni",
-                target_feature = "avx512vl",
-                target_feature = "f16c",
-                target_feature = "fma"
-            )),
-            "requires AVX-512 VNNI"
-        );
+        assert!(MLP_PANEL_AVAILABLE, "requires AVX-512 VNNI");
         compare_layers(LayerProfile::Panels);
     }
     enum LayerProfile {
