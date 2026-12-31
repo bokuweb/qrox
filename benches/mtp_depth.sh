@@ -116,6 +116,16 @@ if [[ ${QROX_COMPARE_MTP_COPY:-0} == 1 ]]; then
     export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
     export QROX_MTP_COPY_MIN=0,0,1,1,0,1,0,0,1
 fi
+if [[ ${QROX_COMPARE_MTP_QUEUE:-0} != 0 ]]; then
+    q=$QROX_COMPARE_MTP_QUEUE
+    [[ $expected == 6 && $q =~ ^[12]$ ]] || exit 2
+    expected=8
+    export QROX_MTP_DRAFT=0,1,1,1,1,1,1,1,1
+    export QROX_MTP_FIRST_PCT=0 QROX_MTP_PREFIX_PCT=0 QROX_MTP_KEEP_PCT=0
+    export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_STACK_PAIR=1
+    export QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_SPLIT_TAIL=0
+    export QROX_MTP_QUEUE_LOCAL=0,0,$q,$q,0,$q,0,0,$q
+fi
 if [[ ${QROX_COMPARE_MTP_ROWS:-0} != 0 ]]; then
     r=$QROX_COMPARE_MTP_ROWS
     [[ $expected == 6 && $r =~ ^[1-9][0-9]{2,5}$ ]] || exit 2
@@ -132,6 +142,8 @@ bash "$(dirname "$0")/check_greedy.sh" "$log"
 awk -v expected="$expected" -v count="$QROX_PREDICT" -v check="${QROX_COMPARE_KEEP_PCT:-0}" '
 BEGIN {
     split(ENVIRON["QROX_LIVE_ROUTER"], modes, ",")
+    queue = ENVIRON["QROX_COMPARE_MTP_QUEUE"] + 0
+    split(ENVIRON["QROX_MTP_QUEUE_LOCAL"], policy, ",")
     rows = ENVIRON["QROX_COMPARE_MTP_ROWS"] + 0
     split(ENVIRON["QROX_MTP_COARSE_ROWS"], limits, ",")
     router = ENVIRON["QROX_COMPARE_MTP_ROUTER"] + 0
@@ -149,6 +161,14 @@ rows && /^mtp_coarse_prefix_rows=/ {
     if ($0 != "mtp_coarse_prefix_rows=" limits[runs+1]) bad = 1
     prefixes++
 }
+queue && /^mtp_queue_local=/ {
+    split($2, singles, "=")
+    split($3, pairs, "=")
+    if ($1 != "mtp_queue_local=" policy[runs] || NF != 3) bad = 1
+    if ((!policy[runs] && singles[2]) || (policy[runs] < 2 && pairs[2])) bad = 1
+    policies++
+}
+queue && runs > 1 && /^mtp_expert_split=true calls=[1-9]/ { dispatches++ }
 rows && /^mtp_head_rows=/ { split($1, scanned, "=") }
 rows && /^mtp_calls=/ {
     split($1, attempts, "=")
@@ -232,6 +252,7 @@ inputs && /^mtp_skipped_inputs=/ {
 /^threads=/ { runs++ }
 END {
     if (ENVIRON["QROX_COMPARE_MTP_COPY"] == 1 && copies != 4) exit 1
+    if (queue && (policies != 9 || dispatches != 8)) exit 1
     if (rows && (prefixes != 8 || reduced != 4)) exit 1
     if (router && (routed != expected || rc != 9)) exit 1
     if (head && mixes != 8) exit 1
@@ -241,4 +262,4 @@ END {
     if (n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"

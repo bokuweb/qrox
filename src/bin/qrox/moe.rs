@@ -526,6 +526,7 @@ pub(super) struct LiveExpertProfile {
     pub routes: usize,
     pub groups: usize,
     pub singletons: usize,
+    pub local_groups: [usize; 2],
     // Logical matrix bytes, not DRAM traffic. Index by live positions minus two.
     pub widths: [ExpertWidth; 4],
     pub dispatch: std::time::Duration,
@@ -1484,12 +1485,16 @@ fn dispatch_groups(
         // Check the executing worker, since a stolen job may have an empty
         // deque. A stale hint only changes partitioning, never ownership.
         if g.len() <= queue_local && rayon_core::current_thread_has_pending_tasks() == Some(true) {
-            if g.len() == 1 {
-                run(&inputs[g[0].1 / 8], std::slice::from_ref(weights), dst);
-                return;
-            }
             if let Some(q) = consecutive_inputs(g, inputs) {
-                local_pair(weights, q.try_into().unwrap(), dst.try_into().unwrap(), wide, two);
+                if let Some(mut stats) = LIVE_EXPERT_PROFILE.get() {
+                    stats.local_groups[g.len() - 1] += 1;
+                    LIVE_EXPERT_PROFILE.set(Some(stats));
+                }
+                if g.len() == 1 {
+                    run(&q[0], std::slice::from_ref(weights), dst);
+                } else {
+                    local_pair(weights, q.try_into().unwrap(), dst.try_into().unwrap(), wide, two);
+                }
                 return;
             }
         }
@@ -2947,6 +2952,33 @@ fn tail_split_preserves_pair_rows() {
                 }
             }
         }
+    });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn queue_local_only_counts_consecutive_jobs_with_pending_work() {
+    // A single worker cannot lose its pending sibling to a thief.
+    rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap().install(|| {
+        let (q, weights) = fixture(14, 210, (14, 210), 17);
+        let inputs = [q; 3];
+        LIVE_GROUP_SPLIT.set(4);
+        LIVE_STACK_PAIR.set(true);
+        LIVE_QUEUE_LOCAL.set(2);
+        LIVE_EXPERT_PROFILE.set(Some(Default::default()));
+        let dispatch = |jobs: &[(usize, usize)]| {
+            let mut out = vec![[0.; 2048]; jobs.len()];
+            dispatch_groups(vec![(jobs, &mut out)], std::slice::from_ref(&weights),
+                &inputs, false, false, false, true);
+        };
+        dispatch(&[(0, 0)]);
+        assert_eq!(LIVE_EXPERT_PROFILE.get().unwrap().local_groups, [0, 0]);
+        rayon::join(|| {
+            dispatch(&[(0, 0)]);
+            dispatch(&[(0, 0), (0, 8)]);
+            dispatch(&[(0, 0), (0, 16)]);
+        }, || {});
+        assert_eq!(LIVE_EXPERT_PROFILE.take().unwrap().local_groups, [1, 1]);
     });
 }
 

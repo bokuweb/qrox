@@ -2283,6 +2283,9 @@ pub fn run(
                 total.routes += stats.routes;
                 total.groups += stats.groups;
                 total.singletons += stats.singletons;
+                for (count, n) in total.local_groups.iter_mut().zip(stats.local_groups) {
+                    *count += n;
+                }
                 for (out, w) in total.widths.iter_mut().zip(stats.widths) {
                     out.calls += w.calls;
                     out.unique += w.unique;
@@ -2315,7 +2318,8 @@ pub fn run(
             println!("mtp_stack_pair={stack_pair}");
             println!("mtp_local_pair={local_pair}");
             println!("mtp_q6_two_gate={} down={}", pair_two[0], pair_two[1]);
-            println!("mtp_queue_local={queue_local}");
+            let [singles, pairs] = total.local_groups;
+            println!("mtp_queue_local={queue_local} local_singles={singles} local_pairs={pairs}");
             println!("mtp_group_split={group_split} multi_groups={}", total.groups - total.singletons);
             println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
                 total.calls, total.routes, total.groups, total.singletons, total.dispatch.as_secs_f64()*1e3);
