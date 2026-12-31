@@ -17,18 +17,23 @@ export QROX_MTP_FIRST_PCT=0,0,0,0,40,40,0,0,0 QROX_MTP_PREFIX_PCT=0,0,0,0,80,80,
 expected=6
 case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_HEAD_COLUMNS:-0},${QROX_COMPARE_KEEP_PCT:-0} in
     0,0,0,0) ;;
-    0,0,0,1|0,0,0,2|0,0,0,3)
+    0,0,0,[1-4])
         expected=8
         export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
         export QROX_MTP_FIRST_PCT=0,40,40,40,40,40,40,40,40
         export QROX_MTP_PREFIX_PCT=0,80,80,80,80,80,80,80,80
         if [[ $QROX_COMPARE_KEEP_PCT == 1 ]]; then
             export QROX_MTP_KEEP_PCT=0,80,40,40,80,40,80,80,40
-        elif [[ $QROX_COMPARE_KEEP_PCT == 3 ]]; then
+        elif [[ $QROX_COMPARE_KEEP_PCT == [34] ]]; then
             # Fixed one-token draft vs confidence-limited drafts, same expert layout.
             export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
-            export QROX_MTP_DRAFT=0,1,5,5,1,5,1,1,5
-            export QROX_MTP_FIRST_PCT=0,0,40,40,0,40,0,0,40
+            if [[ $QROX_COMPARE_KEEP_PCT == 3 ]]; then
+                export QROX_MTP_DRAFT=0,1,5,5,1,5,1,1,5
+                export QROX_MTP_FIRST_PCT=0,0,40,40,0,40,0,0,40
+            else
+                export QROX_MTP_DRAFT=0,1,2,2,1,2,1,1,2
+                export QROX_MTP_FIRST_PCT=0
+            fi
             export QROX_MTP_PREFIX_PCT=0,0,95,95,0,95,0,0,95
             export QROX_MTP_KEEP_PCT=0,0,80,80,0,80,0,0,80
         else
