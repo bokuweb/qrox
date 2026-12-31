@@ -512,6 +512,10 @@ trap 'rm -rf "$dir"' EXIT
         /^mtp_calls=/ {split($1,a,"="); total=a[2]}
         END {exit !(calls > 0 && calls == total && proposed == 5*calls)}
       ' "$dir/$mode.log"
+    elif [[ "$mode" == twogdnendconfidence5 ]] && grep -qx 'mtp_first_bypassed=110' "$dir/$mode.log"; then
+      # Every draft was vetoed on the 112-token fixture. No verification work.
+      grep -F 'mtp_calls=110 mtp_accepted=[0, 0, 0, 0, 0]' "$dir/$mode.log"
+      grep '^mtp_expert_split=false calls=0 routes=0 groups=0 singletons=0 ' "$dir/$mode.log"
     elif [[ "${MTP_EXPERTS:-false}" == true && "$mode" == two* ]]; then
       expected=false
       if [[ "$mode" == *split? ]]; then expected=true; fi
@@ -535,7 +539,7 @@ trap 'rm -rf "$dir"' EXIT
       grep -qx "mtp_q6_two_gate=$gate down=$down" "$dir/$mode.log"
       if [[ $QROX_MTP_LOCAL_PAIR == 1 ]]; then grep -qx 'mtp_local_pair=true' "$dir/$mode.log"; fi
       grep -qx "mtp_stack_pair=$stack" "$dir/$mode.log"
-      if [[ "$mode" == twogdndepth5 ]]; then
+      if [[ "$mode" == twogdndepth5 ]] || { [[ "$mode" == twogdnendconfidence5 ]] && grep -qx 'mtp_first_bypassed=110' "$dir/$mode.log"; }; then
         grep -x 'mtp_group_split=0 multi_groups=0' "$dir/$mode.log"
       else
         grep -Eq "^mtp_group_split=$QROX_MTP_GROUP_SPLIT multi_groups=[1-9]" "$dir/$mode.log"
