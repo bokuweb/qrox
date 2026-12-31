@@ -16,8 +16,9 @@ trap 'rm -rf "$dir"' EXIT
 draft=${QROX_MTP:-$model}
 compare_record=${QROX_COMPARE_MTP_RECORD:-0}
 compare_key=${QROX_COMPARE_MTP_SHORT_KEY:-0}
+compare_state=${QROX_COMPARE_GDN_STATE:-0}
 check_mtp=0
-if [[ ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
+if [[ $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
 fi
 run_mode() (
@@ -32,16 +33,20 @@ run_mode() (
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
             if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
             if [[ $mode == mtp_prune3 ]]; then export QROX_MTP_TAIL_GAP=0.01; fi ;;
-        mtp|mtp_prefix|mtp_copy|mtp_experts|mtp_split|seed|seed_short|record_*|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
+        mtp|mtp_prefix|mtp_copy|mtp_experts|mtp_split|mtp_fixed|mtp_fixed_split|seed|seed_short|record_*|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
     esac
     case $mode in
-        mtp_experts|mtp_split)
+        mtp_experts|mtp_split|mtp_fixed|mtp_fixed_split)
             export QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_SPLIT=0
-            if [[ $mode == mtp_split ]]; then export QROX_MTP_SPLIT=1; fi ;;
+            if [[ $mode == mtp*split ]]; then export QROX_MTP_SPLIT=1; fi ;;
         mtp_copy|mtp_prefix)
             export QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=0
             if [[ $mode == mtp_prefix ]]; then export QROX_GDN_PREFIX=1; fi ;;
     esac
+    if [[ $compare_state == 1 ]]; then
+        export QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=1 QROX_GDN_FIXED_TWO=0
+        if [[ $mode == mtp_fixed* ]]; then export QROX_GDN_FIXED_TWO=1; fi
+    fi
     case $mode in seed|seed_short|record_*|hybrid*) export QROX_MTP_HISTORY_TAIL=1 ;; esac
     if [[ $compare_record == 1 || $compare_key == 1 ]]; then
         export QROX_MTP_RECORD=0 QROX_RECORDS=0
@@ -110,9 +115,18 @@ run_mode() (
             END {exit !ok}
         ' "$dir/log" || { echo "mode=$mode GDN path not exercised" >&2; exit 1; }
     fi
-    if [[ $mode == mtp_experts || $mode == mtp_split ]]; then
+    if [[ $mode == mtp_experts || $mode == mtp_split || $mode == mtp_fixed* ]]; then
+        if [[ $compare_state == 1 ]]; then
+            fixed=false
+            if [[ $mode == mtp_fixed* ]]; then fixed=true; fi
+            calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/log")
+            grep -q "^gdn_fixed_two=$fixed state_calls=$((30 * calls)) " "$dir/log" || {
+                echo "mode=$mode unexpected GDN state path or count" >&2
+                exit 1
+            }
+        fi
         expected=false
-        if [[ $mode == mtp_split ]]; then expected=true; fi
+        if [[ $mode == mtp*split ]]; then expected=true; fi
         # Compare the route counts too. Changes in the proposal stream
         # would otherwise mask a dispatch regression behind the same IDs.
         grep -E "^mtp_expert_split=$expected calls=[1-9][0-9]* routes=[1-9][0-9]* groups=[1-9][0-9]* singletons=[1-9]" "$dir/log" \
@@ -121,9 +135,16 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(threads=|gdn_pair_rows=|blocks=|lookup |mtp_(record=|tail_pruned=|gap_saved_steps=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(threads=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(record=|tail_pruned=|gap_saved_steps=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ $compare_state == 1 ]]; then
+    for mode in plain mtp_experts mtp_fixed mtp_fixed_split mtp_split \
+                mtp_split mtp_fixed_split mtp_fixed mtp_experts plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_record == 1 ]]; then
     for mode in plain mtp seed_short record_seed record_first record_both record_first_wide record_both_wide \
                 record_both_wide record_first_wide record_both record_first record_seed seed_short mtp plain; do

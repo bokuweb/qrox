@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 # Run from the repository root. Example: MTP_EXPERTS=true bash benches/mtp_synthetic.sh
 set -eo pipefail
+  if [[ "${MTP_GDN:-false}" == true ]] && grep -qw avx512_vnni /proc/cpuinfo && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+    echo "::notice::Non-EPYC AVX-512 runner: checking GDN correctness only, skipping AMD timing"
+    export RUSTFLAGS="-C target-cpu=native"
+    cargo test --release --locked --bin qrox fused_convolution_and_packing_match_each_step | grep 'fused_convolution_and_packing_match_each_step .* ok'
+    if [[ "${MTP_EXPERTS:-false}" == true ]]; then
+      cargo test --release --locked --bin qrox split_experts_match_full_rows | grep 'split_experts_match_full_rows .* ok'
+    fi
+    exit 0
+  fi
   if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${MTP_ROUTER:-false}" == "${MTP_PLE:-false}" ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
     echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC except for individual router or PLE profiles"
     exit 0
