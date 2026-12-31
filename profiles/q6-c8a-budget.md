@@ -1937,3 +1937,26 @@ gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
 gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
   -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true -f mtp_depth=true
 ```
+
+### 2列のGDN作業領域の再利用
+
+[EPYC 9V45、4スレッド、合成モデル](https://github.com/bokuweb/qrox/actions/runs/53014668928)。
+入力41、出力112。調整済み1段で QROX_GDN_REUSE_PAIR を切り替えた。
+30層それぞれで最初の1回だけ288 KiBの領域を作り、残り69回を再利用。
+初期化を省けるのは最大約582 MiB分で、モデル重みの読み出し量は変わらない。
+リクエスト中に30層で合計8.44 MiBの領域を保持する。RSSの実測差ではない。
+
+| 設定 | 順方向 tok/s | 逆方向 tok/s | 平均 tok/s | 本体検証 ms | 復元 ms |
+|---|---:|---:|---:|---:|---:|
+| qrox 通常 | 11.017 | 10.985 | 11.00 | — | — |
+| 調整済み1段 | 17.069 | 16.835 | 16.95 | 5098 | 62.1 |
+| 同じ設定で領域を再利用 | 17.036 | 16.900 | 16.97 | 5091 | 60.9 |
+
+全出力ID一致。両方とも70回検証、40トークン採択。再利用は2巡とも2070回。
+平均差は約0.1%で順序により逆転するため既定では無効。
+1段の通常生成比は約1.54倍で、標準llama.cppとの実モデル比較は未実施。
+
+```sh
+gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
+  -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true -f mtp_borrow=true
+```
