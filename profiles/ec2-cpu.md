@@ -143,6 +143,11 @@ down だけを変更する場合は `QROX_PROBE_Q6_PAIR=down` を指定する。
 `qrox-pair-down` は gate/up の `QROX_Q6_PAIR active` と down の
 `QROX_Q6_PAIR_FOLD active` の両方が記録された場合だけ計測成功とする。
 
+down で同じ Expert を使う最大 4 入力をまとめる実験は `QROX_PROBE_Q6_PAIR=group`。
+`qrox-group-down` は gate/up の `QROX_Q6_PAIR active` と down の
+`QROX_Q6_GROUP active down` の両方を確認する。2 入力版に戻すには
+`QROX_PROBE_Q6_PAIR=down` を使う。既定の比較ではこの変数を解除する。
+
 公開可能な合成入力を使い、通常配置の qrox サーバーを `QROX_ROUTES=eight` 付きで
 別途起動すると、8 位置分の Expert 番号が標準エラーに記録される。記録はタイミング測定と分ける。
 8 位置には入力処理も含み得るので、同時リクエスト数を意味しない。
