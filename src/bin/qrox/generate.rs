@@ -244,6 +244,7 @@ struct Execution {
     mtp_backoff: bool,
     mtp_end: bool,
     mtp_history_tail: bool,
+    mtp_copy_min: usize,
     mtp_short_key: bool,
     mtp_record: bool,
     cold_guard: bool,
@@ -1051,6 +1052,7 @@ pub fn run(
     let prefix_pct = percentages("QROX_MTP_PREFIX_PCT")?;
     let first_pct = percentages("QROX_MTP_FIRST_PCT")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
+    let copy_min = percentages("QROX_MTP_COPY_MIN")?;
     let history_tail = flags("QROX_MTP_HISTORY_TAIL", "0")?;
     let mtp_records = flags("QROX_MTP_RECORD", "0")?;
     let short_key = flags("QROX_MTP_SHORT_KEY", "0")?;
@@ -1681,6 +1683,10 @@ pub fn run(
         if backoff && (mtp < 2 || adaptive_mtp[round % adaptive_mtp.len()]) {
             return Err(invalid());
         }
+        let mtp_copy_min = usize::from(copy_min[round % copy_min.len()]);
+        if mtp_copy_min > 0 && (mtp_copy_min >= mtp || backoff || adaptive_mtp[round % adaptive_mtp.len()]) {
+            return Err(invalid());
+        }
         let mtp_prefix_pct = prefix_pct[round % prefix_pct.len()];
         let mtp_first_pct = first_pct[round % first_pct.len()];
         if (mtp_prefix_pct > 0 && mtp < 2)
@@ -1787,6 +1793,7 @@ pub fn run(
             mtp,
             mtp_end: mtp_end[round % mtp_end.len()],
             mtp_history_tail,
+            mtp_copy_min,
             mtp_short_key,
             mtp_record: mtp_records[round % mtp_records.len()],
             adaptive_mtp: adaptive_mtp[round % adaptive_mtp.len()],
@@ -4203,15 +4210,22 @@ fn draft_trim_never_commits_uncomputed_outputs() {
 // committed history can supply the continuation. A tie keeps the common
 // prefix so conflicting delimiters do not inflate verification width.
 fn mtp_history_tail(row: &[u64], ids: &mut [u64; 5], limit: usize, short: bool) -> usize {
+    history_span(row, ids, 1, limit, short)
+}
+
+// Match the complete scored prefix against committed tokens. Guesses
+// participate in the key only, never in the source of a copy.
+fn history_span(row: &[u64], ids: &mut [u64; 5], seed: usize, limit: usize, short: bool) -> usize {
     let history = &row[row.len().saturating_sub(8192)..];
-    assert!((1..=5).contains(&limit));
+    assert!((1..=limit).contains(&seed) && limit <= 5);
     let min_match = if short { 1 } else { 3 };
     let mut best = 0;
     let mut extra = 0;
     for (end, &token) in history.iter().enumerate() {
         if token != ids[0]
             || end < min_match
-            || end + (if short { 2 } else { limit }) > history.len()
+            || end + (if short { seed + 1 } else { limit }) > history.len()
+            || history[end..end + seed] != ids[..seed]
         {
             continue;
         }
@@ -4225,26 +4239,43 @@ fn mtp_history_tail(row: &[u64], ids: &mut [u64; 5], limit: usize, short: bool) 
         if matched < min_match || matched < best {
             continue;
         }
-        let next = &history[end + 1..];
+        let next = &history[end + seed..];
         if matched > best {
             best = matched;
             // With only one or two confirmed tokens before the MTP seed,
             // risk at most that many extra positions. Never wrap a short source.
             let cap = if matched < 3 { matched } else { 4 };
-            extra = (limit - 1).min(cap).min(next.len());
-            ids[1..1 + extra].copy_from_slice(&next[..extra]);
+            extra = (limit - seed).min(cap).min(next.len());
+            ids[seed..seed + extra].copy_from_slice(&next[..extra]);
         } else {
-            extra = ids[1..1 + extra]
+            extra = ids[seed..seed + extra]
                 .iter()
                 .zip(next)
                 .take_while(|(a, b)| a == b)
                 .count();
         }
     }
-    let last = ids[extra];
-    ids[1 + extra..].fill(last);
-    extra + 1
+    let last = ids[seed + extra - 1];
+    ids[seed + extra..].fill(last);
+    seed + extra
 }
+
+#[test]
+fn history_span_requires_full_seed_and_stops_at_conflicts() {
+    let history = [1, 2, 3, 7, 8, 9, 10, 11, 1, 2, 3, 7, 8, 9, 10, 12, 1, 2, 3];
+    for seed in 1..=4 {
+        let mut ids = [7, 8, 9, 10, 99];
+        assert_eq!(history_span(&history, &mut ids, seed, 5, false), 4);
+        assert_eq!(ids, [7, 8, 9, 10, 10]);
+    }
+    let mut ids = [7, 77, 0, 0, 0];
+    assert_eq!(history_span(&history, &mut ids, 2, 5, true), 2);
+    assert_eq!(ids, [7, 77, 77, 77, 77]);
+    let mut ids = [7, 8, 9, 0, 0];
+    assert_eq!(history_span(&[1, 7, 8, 9, 1], &mut ids, 3, 5, true), 4);
+    assert_eq!(ids, [7, 8, 9, 1, 1]);
+}
+
 
 #[test]
 fn mtp_history_tail_respects_conflicts_and_budget() {
@@ -6864,6 +6895,9 @@ impl Model {
         let mut bypass_draft = Duration::ZERO;
         let mut bypass_decode = Duration::ZERO;
         let mut mtp_record_hits = 0;
+        let mut copy_hits = [0usize; 4];
+        let mut copied = 0;
+        let mut copy_accepted = 0;
         let mut mtp_costs = [MtpCost::default(); 4];
         let mut mtp_committed = 0usize;
         let mut mtp_replayed = 0usize;
@@ -7059,6 +7093,8 @@ impl Model {
             let mut mtp_depth = mtp_limit;
             let mut bypass_start = None;
             let mut history_extended = false;
+            let mut scored_depth = 1;
+            let mut copied_tail = None;
             let mut mtp_cost_index = None;
             let mut proposal_elapsed = Duration::ZERO;
             let mut margins = [0.; 5];
@@ -7250,11 +7286,33 @@ impl Model {
                                 mtp_limit.min(remaining - 1),
                                 execution.mtp_prefix_pct,
                                 execution.mtp_first_pct,
+                                |seed| {
+                                    let min = execution.mtp_copy_min;
+                                    let limit = mtp_limit.min(remaining - 1);
+                                    if min == 0 || seed.len() + min > limit {
+                                        return false;
+                                    }
+                                    let mut guess = [0; 5];
+                                    guess[..seed.len()].copy_from_slice(seed);
+                                    let n = history_span(&seq[0][..=pos], &mut guess, seed.len(), limit, execution.mtp_short_key);
+                                    if n < seed.len() + min {
+                                        return false;
+                                    }
+                                    copied_tail = Some((guess, n));
+                                    true
+                                },
                             )?;
                             let proposal = draft.map(|(mut ids, used)| {
                                 mtp_end_calls += usize::from(end_pass);
                                 mtp_depth = used;
-                                if execution.mtp_history_tail && execution.mtp == 1 && used == 1 {
+                                if let Some((guess, n)) = copied_tail {
+                                    scored_depth = used;
+                                    copy_hits[used - 1] += 1;
+                                    copied += n - used;
+                                    ids = guess;
+                                    mtp_depth = n;
+                                    history_extended = true;
+                                } else if execution.mtp_history_tail && execution.mtp == 1 && used == 1 {
                                     let row = &seq[0][..=pos];
                                     let record = if execution.mtp_record && remaining >= 6 {
                                         record_match(row, prompt, indices[0].as_ref(), Some(ids[0]))
@@ -8045,8 +8103,11 @@ impl Model {
                         mtp_limit = backoff.observe(mtp_depth, matched, execution.mtp);
                     }
                     accepted = accepted_before + matched;
+                    if copied_tail.is_some() {
+                        copy_accepted += matched.saturating_sub(scored_depth);
+                    }
                     state.observe(if history_extended {
-                        matched.min(1)
+                        matched.min(scored_depth)
                     } else {
                         matched
                     });
@@ -8302,6 +8363,9 @@ impl Model {
             state.report();
             println!("mtp_bypass_proposal_ms={:.2} mtp_bypass_decode_ms={:.2}", ms(bypass_draft), ms(bypass_decode));
             println!("mtp_end={mtp_end} calls={mtp_end_calls}");
+            if execution.mtp_copy_min > 0 {
+                println!("mtp_copy_min={} hits_by_depth={copy_hits:?} copied={copied} accepted={copy_accepted}", execution.mtp_copy_min);
+            }
             println!("mtp_record={} hits={mtp_record_hits}", execution.mtp_record);
             for (kind, c) in ["full", "reject", "history_full", "history_reject"]
                 .into_iter()

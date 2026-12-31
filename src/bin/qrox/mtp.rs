@@ -495,6 +495,7 @@ impl State {
         depth: usize,
         prefix_pct: u8,
         first_pct: u8,
+        mut copy_tail: impl FnMut(&[u64]) -> bool,
     ) -> io::Result<Option<([u64; 5], usize)>> {
         self.advance(w, &model.idx, r, tokens, pos)?;
         let start = Instant::now();
@@ -505,6 +506,8 @@ impl State {
         let mut first = true;
         let mut bypass = false;
         let mut prune = false;
+        let mut seed = [0; 5];
+        let mut scored = 0;
         let (mut ids, used) = self.chain(
             w,
             tokens[pos],
@@ -530,10 +533,10 @@ impl State {
                 // Later weak guesses become the verifier's correction slot.
                 prune = !first && (prefix < floor || gap.is_some_and(|g| g < w.tail_gap));
                 first = false;
-                Ok((
-                    id,
-                    !bypass && !prune && prefix >= floor && gap.is_none_or(|g| g >= w.min_gap),
-                ))
+                seed[scored] = id;
+                scored += 1;
+                let more = !bypass && !prune && prefix >= floor && gap.is_none_or(|g| g >= w.min_gap);
+                Ok((id, more && !(can_extend && copy_tail(&seed[..scored]))))
             },
         )?;
         self.draft += start.elapsed();

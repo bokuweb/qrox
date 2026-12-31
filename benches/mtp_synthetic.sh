@@ -244,7 +244,13 @@ trap 'rm -rf "$dir"' EXIT
            twogdnendcutbothpairsplit1 twogdnendcutdownpairsplit1
            twogdnendcutgatepairsplit1 twogdnendcutpairsplit1 twogdn1 plain_end)
   fi
+  if [[ "${MTP_SEED:-false}" == true && "${MTP_PAIR:-false}" == true ]]; then
+    cargo test --release --locked --bin qrox history_span_requires | grep 'history_span_requires_full_seed_and_stops_at_conflicts .* ok'
+    modes=(plain twodefault1 twoseed1 twodefault5 twodefaultcopy5 twohybridwide1 twohybridwide1 twodefaultcopy5 twodefault5 twoseed1 twodefault1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
+    export QROX_MTP_COPY_MIN=0
+    if [[ "$mode" == twodefaultcopy5 ]]; then export QROX_MTP_COPY_MIN=2; fi
     export QROX_MTP_Q6_TWO=off
     case "$mode" in
       *gatepairsplit1) export QROX_MTP_Q6_TWO=gate ;;
@@ -527,6 +533,7 @@ trap 'rm -rf "$dir"' EXIT
     grep -E '^(lookup |ple_parallel=|q8_tail_rows=|head_coarse_|mtp_|threads=|blocks=|prefill=|live_mix=|prompt_parallel=)' "$dir/$mode.log"
     grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
     diff -u "$dir/plain.ids" "$dir/$mode.ids"
+    if [[ "$mode" == twodefaultcopy5 ]]; then grep -Eq '^mtp_copy_min=2 .* copied=[1-9]' "$dir/$mode.log"; fi
     if [[ "$mode" == twoseed1 ]]; then grep -q '^mtp_outcome=history_' "$dir/$mode.log"; fi
   done
   if [[ "${MTP_SEED:-false}" == true ]]; then
@@ -559,6 +566,9 @@ PY
     QROX_MTP="$model" QROX_MTP_HISTORY_TAIL=1 QROX_MTP_DRAFT=1 QROX_MTP_COARSE=2 target/release/qrox "$model" --generate "$dir/trap" > "$dir/trap-seed.log"
     diff -u <(grep '^seq=0 ids=' "$dir/trap-plain.log") <(grep '^seq=0 ids=' "$dir/trap-seed.log")
     grep '^mtp_outcome=history_reject ' "$dir/trap-seed.log"
+    QROX_MTP="$model" QROX_MTP_COPY_MIN=2 QROX_MTP_DRAFT=5 QROX_MTP_COARSE=2 target/release/qrox "$model" --generate "$dir/trap" > "$dir/trap-copy.log"
+    diff -u <(grep '^seq=0 ids=' "$dir/trap-plain.log") <(grep '^seq=0 ids=' "$dir/trap-copy.log")
+    grep '^mtp_outcome=history_reject ' "$dir/trap-copy.log"
     export QROX_PREDICT=8
     target/release/qrox "$model" --generate "$dir/short" > "$dir/short-plain.log"
     QROX_MTP="$model" QROX_MTP_HISTORY_TAIL=1 QROX_MTP_SHORT_KEY=1 QROX_MTP_DRAFT=1 QROX_MTP_COARSE=2 \
