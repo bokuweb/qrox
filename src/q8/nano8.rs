@@ -517,6 +517,18 @@ unsafe fn paired_impl<const R: usize, const C: usize, const K: usize, const MODE
         }),
         scales: core::array::from_fn(|c| x[c][k].factor()),
     });
+    // Keep every pair on a cache-line boundary, including odd blocks.
+    #[repr(align(64))]
+    struct Aligned([[i8; 32]; 8]);
+    let aligned = if MODE & 8 != 0 {
+        Some(core::array::from_fn::<_, K, _>(|k| {
+            let mut v = Aligned([[0; 32]; 8]);
+            v.0[..C].copy_from_slice(&inputs[k].values);
+            v
+        }))
+    } else {
+        None
+    };
     for (i, tile) in w.chunks_exact(R * K).enumerate() {
         let mut sums = [[_mm512_setzero_ps(); 4]; R];
         for (k, a) in inputs.iter().enumerate() {
@@ -541,7 +553,11 @@ unsafe fn paired_impl<const R: usize, const C: usize, const K: usize, const MODE
             for c in 0..C.div_ceil(2) {
                 // For a lone last column duplicate its 32 bytes into both
                 // halves. Never read the scales as activation data.
-                let p = a.values.as_ptr().add(2 * c);
+                let p = match &aligned {
+                    Some(buf) => buf[k].0.as_ptr(),
+                    None => a.values.as_ptr(),
+                }
+                .add(2 * c);
                 let xv = if 2 * c + 1 < C {
                     _mm512_loadu_si512(p.cast())
                 } else {
@@ -1384,7 +1400,7 @@ fn profile_qwen_eight() {
         let mut y = vec![77.; stride * 8];
         let mut tmp = vec![[0.; 8]; rows];
         let mut golden = y.clone();
-        let mut times = [[0u128; 9]; 8];
+        let mut times = [[0u128; 9]; 17];
         for rep in 0..9 {
             for index in 0..times.len() {
                 let i = (index + rep) % times.len();
@@ -1424,7 +1440,16 @@ fn profile_qwen_eight() {
                         4 => run!(3, 0),
                         5 => run!(1, 1),
                         6 => run!(2, 1),
-                        _ => run!(2, 4),
+                        7 => run!(2, 4),
+                        8 => run!(3, 4),
+                        9 => run!(4, 4),
+                        10 => run!(2, 6),
+                        11 => run!(3, 6),
+                        12 => run!(4, 6),
+                        13 => run!(2, 12),
+                        14 => run!(3, 12),
+                        15 => run!(2, 14),
+                        _ => run!(3, 14),
                     }
                 }
                 black_box(&y);
@@ -1438,7 +1463,7 @@ fn profile_qwen_eight() {
             }
         }
         std::println!(
-            "qwen_eight k={} rows={rows} median_ns independent columns r1 r2 r3 r1b r2b r2x {:?}",
+            "qwen_eight k={} rows={rows} median_ns independent columns r1 r2 r3 r1b r2b r2x r3x r4x r2p r3p r4p r2a r3a r2ap r3ap {:?}",
             K * 32,
             times.map(|mut t| {
                 t.sort_unstable();
@@ -1450,5 +1475,5 @@ fn profile_qwen_eight() {
     bench::<64>(2048);
     bench::<64>(7760);
     bench::<128>(64);
-    bench::<8>(256);
+    bench::<128>(512);
 }
