@@ -160,6 +160,7 @@ pub(super) struct Weights {
     selector: Matrix,
     vocab: usize,
     sparse: bool,
+    head5: bool,
     pred: Vec<u8>,
     succ: Vec<u8>,
 }
@@ -230,7 +231,9 @@ impl Weights {
         }
         println!("dflash_mlp_panel={panel_enabled}");
         println!("dflash_attention_panel={attention}");
+        let head5 = PANEL_AVAILABLE && std::env::var("QROX_DFLASH_HEAD5").as_deref() == Ok("1");
         let w = Self {
+            head5,
             sparse: std::env::var("QROX_DFLASH_SPARSE").as_deref() == Ok("1"),
             vocab: match std::env::var_os("QROX_DFLASH_VOCAB") {
                 None => V,
@@ -252,6 +255,7 @@ impl Weights {
             "dflash_load_ms={:.2}",
             start.elapsed().as_secs_f64() * 1000.
         );
+        println!("dflash_head5={}", w.head5);
         Ok(w)
     }
 }
@@ -972,7 +976,7 @@ impl State {
                 let pages = draft_pages(w.vocab, &history[..=pos]);
                 use crate::parallel::vnni::panel_draft;
                 use qrox::q8::Head16;
-                if std::env::var("QROX_DFLASH_HEAD5").as_deref() == Ok("1") {
+                if w.head5 {
                     return panel_draft(Head16::score5, panels, &packed, pages.as_deref());
                 }
                 return panel_draft(
