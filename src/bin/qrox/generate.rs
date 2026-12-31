@@ -376,16 +376,21 @@ const LIVE_OPTIONS: [&str; 4] = [
     "QROX_LIVE_COLUMNS",
 ];
 
-// The Apple Silicon trial covers one fixed Q6 proposal and four workers.
+// Apple Silicon profiles cover a fixed cap of one or two Q6 proposals and four workers.
 fn mac_live_pair(threads: &[usize], drafts: &[usize], q6: bool) -> bool {
-    q6 && drafts == [1] && !threads.is_empty() && threads.iter().all(|&t| t == 4)
+    q6 && matches!(drafts, [1] | [2])
+        && !threads.is_empty()
+        && threads.iter().all(|&t| t == 4)
 }
 
 #[test]
 fn mac_live_pair_requires_the_measured_configuration() {
     assert!(mac_live_pair(&[4, 4], &[1], true));
     assert!(!mac_live_pair(&[4, 8], &[1], true));
-    assert!(!mac_live_pair(&[4], &[2], true));
+    assert!(mac_live_pair(&[4], &[2], true));
+    assert!(!mac_live_pair(&[4], &[3], true));
+    assert!(!mac_live_pair(&[4], &[1, 2], true));
+    assert!(!mac_live_pair(&[4], &[2], false));
     assert!(!mac_live_pair(&[4], &[1], false));
     assert!(!mac_live_pair(&[4], &[0, 1], true));
 }
