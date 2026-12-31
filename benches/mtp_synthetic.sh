@@ -265,6 +265,12 @@ trap 'rm -rf "$dir"' EXIT
            twogdnendcutgrain8bothpairsplit1 twogdnendcutgrain4bothpairsplit1
            twogdnendcutgrain1bothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
   fi
+  if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_YMM:-false}" == true ]]; then
+    modes=(plain twogdn1 twogdnendcutbothpairsplit1 twogdnendcutz81bothpairsplit1
+           twogdnendcutz82bothpairsplit1 twogdnendcutz84bothpairsplit1
+           twogdnendcutz84bothpairsplit1 twogdnendcutz82bothpairsplit1
+           twogdnendcutz81bothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
     if [[ "$mixed" == true ]]; then
       export QROX_Q45_TWO=0 QROX_Q45_SHARED_PLANES=0 QROX_Q45_COLUMNS=0
@@ -337,6 +343,7 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0 QROX_GDN_FIXED_TWO=0
     if [[ "$mode" == twogdnfixed* ]]; then export QROX_GDN_FIXED_TWO=1; fi
     if [[ "$mode" =~ ^twogdncompact(7[124])x1$ ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; unset QROX_GDN_PREFIX; fi
+    if [[ "$mode" =~ cutz(8[124])both ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; fi
     if [[ "$mode" == twogdnproj256x1 ]]; then export QROX_GDN_PAIR_ROWS=256; fi
     if [[ "$mode" =~ ^twogdnproj(51[234])x1$ ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; fi
     if [[ "$mode" == twogdndual1 ]]; then export QROX_GDN_PAIR_ROWS=8; fi
@@ -414,7 +421,7 @@ trap 'rm -rf "$dir"' EXIT
       calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
       projections=$((30 * calls))
       grep -x "q8_tasks=$QROX_Q8_TASKS" "$dir/$mode.log"
-      grep "^gdn_pair_rows=.* input_calls=$projections output_calls=$projections " "$dir/$mode.log"
+      grep "^gdn_pair_rows=$QROX_GDN_PAIR_ROWS input_calls=$projections output_calls=$projections " "$dir/$mode.log"
       grep "^gdn_conv_calls=$projections " "$dir/$mode.log"
       grep "^gdn_input_pair=$([[ $QROX_GDN_INPUT_PAIR == 1 ]] && echo true || echo false)$" "$dir/$mode.log"
       grep "^gdn_window6=$([[ $QROX_GDN_WINDOW6 == 1 ]] && echo true || echo false)$" "$dir/$mode.log"

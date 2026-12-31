@@ -1259,12 +1259,15 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             1 => q8::pair_prefix_sign,
             2 => q8::pair_prefix_rows::<2>,
             4 => q8::pair_prefix_rows::<4>,
-            layout @ (71 | 72 | 74) => {
+            layout @ (71 | 72 | 74 | 81 | 82 | 84) => {
                 let packed: Vec<_> = q8::packed::compact_pair(inputs).collect();
                 let kernel = match layout {
                     71 => q8::packed::compact_prefix::<1>,
                     72 => q8::packed::compact_prefix::<2>,
-                    _ => q8::packed::compact_prefix::<4>,
+                    74 => q8::packed::compact_prefix::<4>,
+                    81 => q8::packed::compact_rows::<1, true>,
+                    82 => q8::packed::compact_rows::<2, true>,
+                    _ => q8::packed::compact_rows::<4, true>,
                 };
                 assert!(split(w, &packed, out, width, kernel));
                 return;

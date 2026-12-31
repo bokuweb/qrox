@@ -804,8 +804,55 @@ pub mod packed {
             }
         }
     }
+    // Two positions in one ZMM, retaining CompactPair's 72-byte footprint.
+    // Subtract unsigned bias in i32 before conversion, including for -128.
+    #[cfg(target_arch = "x86_64")]
+    fn compact_zmm_tile<const R: usize>(w: &[Block], p: &[CompactPair], out: &mut [[f32; 6]]) {
+        use core::arch::x86_64::*;
+        assert_eq!(out.len(), R);
+        assert_eq!(w.len(), R * p.len());
+        // SAFETY: values holds two contiguous 32-byte arrays. Every row
+        // contains p.len() blocks. Each weight load covers exactly 32 bytes.
+        unsafe {
+            let mut acc = [_mm512_setzero_ps(); R];
+            for (k, x) in p.iter().enumerate() {
+                let xv = _mm512_loadu_si512(x.values.as_ptr().cast());
+                let scales = _mm512_mask_blend_ps(
+                    0xff00,
+                    _mm512_set1_ps(x.scales[0]),
+                    _mm512_set1_ps(x.scales[1]),
+                );
+                for r in 0..R {
+                    let a = w.get_unchecked(r * p.len() + k);
+                    let v = _mm512_broadcast_i64x4(_mm256_loadu_si256(a.values.as_ptr().cast()));
+                    let zero = _mm512_setzero_si512();
+                    let bias = _mm512_dpbusd_epi32(zero, _mm512_set1_epi8(-128), v);
+                    let raw = _mm512_dpbusd_epi32(zero, xv, v);
+                    let dot = _mm512_cvtepi32_ps(_mm512_sub_epi32(raw, bias));
+                    let scale = _mm512_mul_ps(scales, _mm512_set1_ps(a.factor()));
+                    acc[r] = _mm512_fmadd_ps(dot, scale, acc[r]);
+                }
+            }
+            for (d, v) in out.iter_mut().zip(acc) {
+                let halves = [_mm512_castps512_ps256(v), _mm512_extractf32x8_ps::<1>(v)];
+                for (val, h) in d.iter_mut().zip(halves) {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(h), _mm256_castps256_ps128(h));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    *val = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                }
+            }
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     pub fn compact_prefix<const R: usize>(
+        w: &[Block],
+        p: &[CompactPair],
+        out: &mut [[f32; 6]],
+    ) -> bool {
+        compact_rows::<R, false>(w, p, out)
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn compact_rows<const R: usize, const ZMM: bool>(
         w: &[Block],
         p: &[CompactPair],
         out: &mut [[f32; 6]],
@@ -816,7 +863,11 @@ pub mod packed {
         }
         for (tile, dst) in w.chunks(R * p.len()).zip(out.chunks_mut(R)) {
             if dst.len() == R {
-                compact_tile::<R>(tile, p, dst);
+                if ZMM {
+                    compact_zmm_tile::<R>(tile, p, dst);
+                } else {
+                    compact_tile::<R>(tile, p, dst);
+                }
             } else {
                 for (row, y) in tile.chunks_exact(p.len()).zip(dst) {
                     compact_tile::<1>(row, p, core::slice::from_mut(y));
@@ -851,6 +902,9 @@ pub mod packed {
                 compact_prefix::<1>,
                 compact_prefix::<2>,
                 compact_prefix::<4>,
+                compact_rows::<1, true>,
+                compact_rows::<2, true>,
+                compact_rows::<4, true>,
             ] {
                 let mut dst = [[17.; 6]; 11];
                 assert!(!kernel(&w[1..], &packed, &mut dst));
