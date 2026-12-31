@@ -18,7 +18,14 @@ run_mode() (
     mode=$1
     unset QROX_MTP QROX_MTP_COARSE QROX_MTP_DRAFT
     export QROX_MTP_ADAPTIVE=0 QROX_MTP_HISTORY_TAIL=0 QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
+    if [[ ${QROX_COMPARE_MTP_TAIL:-0} == 1 ]]; then
+        unset QROX_MTP_MIN_GAP QROX_MTP_TAIL_GAP QROX_MTP_FIRST_GAP
+    fi
     case $mode in
+        mtp_full3|mtp_keep3|mtp_prune3)
+            export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
+            if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.2; fi
+            if [[ $mode == mtp_prune3 ]]; then export QROX_MTP_TAIL_GAP=0.2; fi ;;
         mtp|mtp_prefix|mtp_copy|mtp_experts|mtp_split|seed|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
     esac
     case $mode in
@@ -65,9 +72,16 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(threads=|gdn_pair_rows=|blocks=|lookup |mtp_(expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(threads=|gdn_pair_rows=|blocks=|lookup |mtp_(tail_pruned=|gap_saved_steps=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ ${QROX_COMPARE_MTP_TAIL:-0} == 1 ]]; then
+    for mode in plain mtp mtp_full3 mtp_keep3 mtp_prune3 \
+                mtp_prune3 mtp_keep3 mtp_full3 mtp plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ ${QROX_COMPARE_MTP_EXPERTS:-0} == 1 ]]; then
     for mode in plain mtp_experts mtp_split mtp_split mtp_experts plain; do
         run_mode "$mode"
