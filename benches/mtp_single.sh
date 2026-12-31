@@ -42,6 +42,19 @@ run_mode() (
     "$bin" "$model" --generate "$prompt" > "$dir/log"
     grep '^seq=0 ids=' "$dir/log" > "$dir/out"
     [[ $(wc -l < "$dir/out") -eq 1 ]]
+    if [[ ${QROX_COMPARE_MTP_TAIL:-0} == 1 ]]; then
+        grep -qx "mtp_draft=${QROX_MTP_DRAFT:-0}" "$dir/log" || {
+            echo "mode=$mode unexpected MTP depth" >&2
+            exit 1
+        }
+        if [[ -n ${QROX_MTP_DRAFT:-} ]]; then
+            grep -Eq '^mtp_calls=[1-9]' "$dir/log" && grep -q 'mtp_coarse_bits=2' "$dir/log" &&
+                grep -Eq '^mtp_tail_pruned=[0-9]+$' "$dir/log" || {
+                echo "mode=$mode missing MTP counters or coarse head" >&2
+                exit 1
+            }
+        fi
+    fi
     if [[ $mode == warmup ]]; then
         mv "$dir/out" "$dir/ref"
         exit 0
