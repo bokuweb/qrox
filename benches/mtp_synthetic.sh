@@ -313,12 +313,8 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "${MTP_BORROW:-false}" == true ]]; then
       cargo test --release --locked --bin qrox partial_shared_rows_keep_lane_order | grep 'partial_shared_rows_keep_lane_order .* ok'
       b=twogdnendcutaddbothpairsplit1
-      c=twogdnendcuttilebothpairsplit1
-      cargo test --release --locked --bin qrox router_rows_preserve_top_eight_and_probabilities | grep 'router_rows_preserve_top_eight_and_probabilities .* ok'
-      modes=(plain "$a" "$b" "$c" "$c" "$b" "$a" "$b" "$c" "$a" "$a" "$c" "$b" plain_end)
-    else
-      modes=(plain "$a" "$b" "$b" "$a" "$b" "$a" "$a" "$b" plain_end)
     fi
+    modes=(plain "$a" "$b" "$b" "$a" "$b" "$a" "$a" "$b" plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_GATE2:-false}" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" != true ]]; then
     cargo test --release --locked --bin qrox mix_prefix_matches_full_tile | grep 'mix_prefix_matches_full_tile .* ok'
@@ -485,8 +481,7 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_MTP_DOWN8=0
     if [[ "$mode" == twogdnendcutdown8bothpairsplit1 ]]; then export QROX_MTP_DOWN8=1; fi
     export QROX_MTP_JOIN=routed QROX_MTP_SPLIT_TAIL=0
-    export QROX_MTP_DIRECT_ADD=0 QROX_ROUTER_TILE=0
-    if [[ "$mode" == twogdnendcuttilebothpairsplit1 ]]; then export QROX_ROUTER_TILE=1; fi
+    export QROX_MTP_DIRECT_ADD=0
     if [[ "$mode" == twogdnendcutaddbothpairsplit1 ]]; then export QROX_MTP_DIRECT_ADD=1; fi
     export QROX_REUSE_MIX=0
     if [[ "$mode" == twogdnendcutmixbufbothpairsplit1 ]]; then export QROX_REUSE_MIX=1; fi
@@ -502,10 +497,6 @@ trap 'rm -rf "$dir"' EXIT
       if [[ "$mode" == *local* ]]; then export QROX_MTP_SHARED_ROWS=2; fi
     fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
-    if [[ "$mode" == twogdnendcuttilebothpairsplit1 ]]; then
-      grep ' router_tile=true router_bf16_layers=0 ' "$dir/$mode.log"
-      grep ' live_router=true$' "$dir/$mode.log"
-    fi
     if [[ "$mode" == twogdnendcutbothpairsplit1 || "$mode" == twogdnendcutaddbothpairsplit1 ]]; then
       grep -x "mtp_direct_add=$([[ $QROX_MTP_DIRECT_ADD == 1 ]] && echo true || echo false)" "$dir/$mode.log"
       grep -E '^mtp_(join|shared_rows|expert_width)=' "$dir/$mode.log"

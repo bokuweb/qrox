@@ -2369,12 +2369,6 @@ impl Layer {
         let short = LIVE_ROUTER.get();
         let routed = || {
             let selected = match live {
-                // A one-candidate MTP pass uses two target rows. Load each
-                // router weight once and preserve dot's eight-lane reduction.
-                [a, b] if short && self.tiled_router => match &self.router {
-                    Router::Full(w) => route_tile::<4, 2>(w, [x[*a], x[*b]]).to_vec(),
-                    Router::Compact(_) => self.router.live(x, &[*a, *b]),
-                },
                 [a, b] if short => self.router.live(x, &[*a, *b]),
                 [a, b, c] if short => self.router.live(x, &[*a, *b, *c]),
                 [a, b, c, d] if short => self.router.live(x, &[*a, *b, *c, *d]),
@@ -2846,12 +2840,6 @@ fn router_rows_preserve_top_eight_and_probabilities() {
         assert_eq!(router.compact(compact), compact);
         for i in 0..6 {
             for j in i + 1..6 {
-                if !compact {
-                    assert_eq!(
-                        route_tile::<4, 2>(&w, [&x[i], &x[j]]),
-                        [expected[i], expected[j]]
-                    );
-                }
                 assert_eq!(
                     router.live(x.each_ref(), &[i, j]),
                     [expected[i], expected[j]]
