@@ -1615,6 +1615,8 @@ done
 
 ### 複数リクエストの通常生成で Q8_0 の読み出しを共有する
 
+`QROX_Q8_EIGHT=1` は Qwen4 の 8 系列が各 1 トークンを生成するステップで、未再配置の Q8_0 重みを共有する実験用設定。既定は無効。AVX-512 VNNI 対応の x86_64 で入力幅 2048、出力 8192 / 12288 / 248320 行が対象。起動設定だけでは適用を確認できないので、生成時のログで `Rust Qwen Q8 dense active (8 columns) width=2048` を確認する。[合成測定と再現手順](profiles/qwen-eight.md)
+
 `QROX_NATIVE_BATCH=1` は未再配置の Q8_0 で 2〜6 系列の各 1 トークンを同時に処理する場合に使う。既定は無効。Qwen4 本体、AVX-512 VNNI と AVX2、内積長 8192 以下が対象。検証用の full と同じ作業配列を使う。追加の重みコピーは不要。単独生成には別途 `QROX_NATIVE_ROWS=1` を使う。
 
 [EPYC 9V74 の合成測定](profiles/native-batch-52071390579.txt) は [batch=true](.github/workflows/verify-widths.yml) で再現できる。2 スレッドで全 413 行列を処理し、9 回の中央値を 2 セット平均した。通常 ggml との最大絶対誤差は全幅で 0。別に VERIFY_DOT とバイト一致を確認した。Apple Silicon では専用経路が動かず、小規模試験で通常 ggml と最大絶対誤差 0、VERIFY_DOT とは幅 2 でバイト不一致だった。
