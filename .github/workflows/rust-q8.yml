@@ -197,7 +197,7 @@ jobs:
             fi
             for mode in "${modes[@]}"; do
               export QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
-              if [[ "$mode" == *wide* ]]; then export QROX_LOOKUP=1 QROX_DRAFT_ADAPTIVE=1; fi
+              if [[ "$mode" == plain_wide || "$mode" == twohybridwide1 ]]; then export QROX_LOOKUP=1 QROX_DRAFT_ADAPTIVE=1; fi
               if [[ "$mode" == plain_lookup || "$mode" == twohybrid* ]]; then export QROX_LOOKUP=1; fi
               export QROX_MTP_HISTORY_TAIL=0
               if [[ "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then export QROX_MTP_HISTORY_TAIL=1; fi
@@ -291,7 +291,7 @@ jobs:
               if [[ "$mode" == *gap3 ]]; then grep -Eq '^mtp_gap_saved_steps=[1-9]' "$dir/$mode.log"; fi
               if [[ "$mode" == two* ]]; then grep -q "mtp_coarse_bits=2" "$dir/$mode.log"; fi
               if [[ "$mode" == coarse* ]]; then grep -Eq '^mtp_coarse_columns=[1-9]' "$dir/$mode.log"; fi
-              if [[ "$mode" == *wide* ]]; then grep -Eq '^lookup .*long_attempts=[1-9]' "$dir/$mode.log"; fi
+              if [[ "$mode" == plain_wide || "$mode" == twohybridwide1 ]]; then grep -Eq '^lookup .*long_attempts=[1-9]' "$dir/$mode.log"; fi
               grep -E '^(lookup |ple_parallel=|q8_tail_rows=|head_coarse_|mtp_|threads=|blocks=|prefill=|live_mix=|prompt_parallel=)' "$dir/$mode.log"
               grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
               diff -u "$dir/plain.ids" "$dir/$mode.ids"

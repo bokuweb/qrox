@@ -428,6 +428,13 @@ impl State {
         self.inputs.len()
     }
 
+    // Near the end a lookup streak may never need another neural draft.
+    // Bound deferred residuals to 256 positions plus any final panel padding.
+    // propose() advances the committed prefix before the next neural draft.
+    pub fn should_flush(&self, lookup_first: bool, remaining: usize) -> bool {
+        self.pending() >= 64 && (!lookup_first || self.pending().saturating_add(remaining) > 256)
+    }
+
     /// Fill the cache for the committed tokens before end.
     pub fn advance(
         &mut self,
@@ -739,6 +746,25 @@ mod tests {
     }
 
     // A rejected draft must leave the same state as never having drafted.
+    #[test]
+    fn deferred_lookup_drops_rejected_residuals() {
+        let mut state = State::new(Default::default());
+        for pos in (0..72).step_by(6) {
+            state.record(pos, (pos..pos + 6).map(|i| [[i as f32; H]; 4]));
+        }
+        assert!(state.should_flush(false, 0));
+        assert!(state.should_flush(true, 184));
+        assert!(!state.should_flush(true, 183));
+        // Only two positions of the last six matched. The next pass starts
+        // with the correction and must replace all four rejected residuals.
+        state.record(68, std::iter::once([[999.; H]; 4]));
+        assert_eq!(state.pending(), 70);
+        for (i, row) in state.inputs[1..69].iter().enumerate() {
+            assert_eq!(row[0][0], i as f32);
+        }
+        assert_eq!(state.inputs[69][0][0], 999.);
+    }
+
     #[test]
     fn rejected_guesses_leave_no_trace() {
         let w = weights();
