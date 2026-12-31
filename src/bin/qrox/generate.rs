@@ -196,6 +196,7 @@ struct Execution {
     rate_guard: bool,
     early_rate: bool,
     margin_guard: bool,
+    skip_weak_first: bool,
     adaptive_pause: bool,
     trim_draft: bool,
     trim_head: bool,
@@ -954,6 +955,7 @@ pub fn run(
     let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
+    let skip_weak_first = flags("QROX_DFLASH_SKIP_FIRST", "0")?;
     let margin_guard = flags("QROX_DRAFT_MARGIN", "0")?;
     let draft_history = std::env::var("QROX_DFLASH_HISTORY")
         .unwrap_or_else(|_| "2047".into())
@@ -1704,6 +1706,7 @@ pub fn run(
             verify_live: 6,
             live_gdn: live_gdn[round % live_gdn.len()],
             live_qsa: live_qsa[round % live_qsa.len()],
+            skip_weak_first: learned && mtp == 0 && skip_weak_first[round % skip_weak_first.len()],
             margin_guard: margin_guard[round % margin_guard.len()]
                 || adaptive_pause[round % adaptive_pause.len()],
             adaptive_pause: adaptive_pause[round % adaptive_pause.len()],
@@ -4387,9 +4390,21 @@ fn skipping_capture_excludes_even_padded_queries() {
     }
 }
 
+fn weak_first(margin: f32) -> bool {
+    !margin.is_finite() || margin < 1.
+}
+
+#[test]
+fn weak_first_checks_the_first_draft_position_only() {
+    assert!(!weak_first(1.));
+    assert!(weak_first(0.999));
+    assert!(weak_first(f32::NAN));
+    assert!(weak_first(f32::INFINITY));
+}
+
 fn weak_prefix(margins: [f32; 5]) -> bool {
     // At least two consecutive matches are needed to commit three positions.
-    margins[..2].iter().any(|&m| !m.is_finite() || m < 1.0)
+    margins[..2].iter().any(|&m| weak_first(m))
 }
 
 #[test]
@@ -7200,10 +7215,15 @@ impl Model {
                         if let Some((ids, scores)) = proposal {
                             proposal_time = proposal_start.map(|start| (start, start.elapsed()));
                             margins = scores;
-                            if execution.margin_guard && weak_prefix(margins) {
+                            // A weak first prediction can make every later row unreachable.
+                            // Retry on the next token unless the longer pause policy fired.
+                            let pause_prefix = execution.margin_guard && weak_prefix(margins);
+                            if pause_prefix || (execution.skip_weak_first && weak_first(margins[0])) {
                                 // Keep deterministic lookup available during the pause.
                                 learned_resume = pos
-                                    + if execution.adaptive_pause {
+                                    + if !pause_prefix {
+                                        1
+                                    } else if execution.adaptive_pause {
                                         pause.observe(None)
                                     } else if guard && execution.early_rate {
                                         24
@@ -8214,7 +8234,7 @@ impl Model {
         }
         if let Some(d) = draft {
             d.report();
-            if execution.margin_guard {
+            if execution.margin_guard || execution.skip_weak_first {
                 println!("draft_margin_skips={skipped}");
             }
         }
