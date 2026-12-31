@@ -87,7 +87,7 @@ on:
         type: boolean
         default: false
       dflash_context:
-        description: Compare DFlash2 context projections using pinned public weights
+        description: Compare DFlash2 context and MLP projections using pinned public weights
         type: boolean
         default: false
       dflash_conv:
@@ -193,6 +193,9 @@ jobs:
             for i in 1 2 3; do
               cargo test --release --locked --bin qrox profile_dflash_short_context -- --ignored --nocapture
             done
+            if grep -qw avx512_vnni /proc/cpuinfo; then
+              cargo test --release --locked --bin qrox profile_dflash_panels -- --ignored --nocapture
+            fi
             exit 0
           fi
           if [[ "${{ inputs.dflash_conv }}" == true ]]; then

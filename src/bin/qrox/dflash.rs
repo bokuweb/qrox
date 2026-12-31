@@ -89,7 +89,28 @@ struct Conv {
     proj: Matrix,
     norm: Vec<f32>,
 }
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[derive(Default)]
+struct MlpPanels {
+    up_gate: crate::panel::Projection<64>,
+    down: crate::panel::Projection<192>,
+}
+
 struct Layer {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    panels: Option<MlpPanels>,
     a: Conv,
     m: Conv,
     q: Matrix,
@@ -136,6 +157,14 @@ pub(super) struct Weights {
 }
 impl Weights {
     pub fn load(path: std::ffi::OsString) -> io::Result<Self> {
+        Self::load_mlp(
+            path,
+            std::env::var("QROX_DFLASH_PANEL").as_deref() == Ok("1"),
+        )
+    }
+
+    fn load_mlp(path: std::ffi::OsString, panel: bool) -> io::Result<Self> {
+        let _ = panel;
         let start = Instant::now();
         let file = File::open(path)?;
         if file.metadata()?.len() != 790326352 {
@@ -157,6 +186,14 @@ impl Weights {
                 })
             };
             layers.push(Layer {
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512vl",
+                    target_feature = "f16c",
+                    target_feature = "fma"
+                ))]
+                panels: None,
                 a: conv("attention", "input_layernorm")?,
                 m: conv("mlp", "post_attention_layernorm")?,
                 q: mat("self_attn.q_proj", H, H)?,
@@ -169,6 +206,16 @@ impl Weights {
                 up: mat("mlp.up_proj", 6144, H)?,
                 down: mat("mlp.down_proj", H, 6144)?,
             });
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            if panel {
+                layers[i].pack_mlp();
+            }
         }
         let w = Self {
             sparse: std::env::var("QROX_DFLASH_SPARSE").as_deref() == Ok("1"),
@@ -532,8 +579,44 @@ impl Layer {
             .collect()
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    fn pack_mlp(&mut self) {
+        let mut panels = MlpPanels::default();
+        panels
+            .up_gate
+            .configure_pair(true, &self.up.blocks, &self.gate.blocks);
+        // Discard each original projection before packing the next.
+        self.up.blocks = Default::default();
+        self.gate.blocks = Default::default();
+        panels.down.configure(true, &self.down.blocks);
+        self.down.blocks = Default::default();
+        self.panels = Some(panels);
+    }
+
     fn paired_mlp(&self, x: &[f32]) -> Vec<f32> {
         let input = packed_input(x);
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if let Some(panels) = &self.panels {
+            let mut both = vec![[0.; B]; self.up.rows + self.gate.rows];
+            panels.up_gate.project6::<2>(&input, &mut both);
+            let (up, gate) = both.split_at(self.up.rows);
+            let packed = Self::silu_blocks(up, gate);
+            let mut y = vec![[0.; B]; H];
+            panels.down.project6::<2>(&packed, &mut y);
+            return (0..B).flat_map(|t| y.iter().map(move |v| v[t])).collect();
+        }
         let (up, gate) = rayon::join(
             || Self::project(&self.up, &input),
             || Self::project(&self.gate, &input),
@@ -1424,7 +1507,23 @@ mod tests {
     fn profile_dflash_fused_layers() {
         compare_layers(LayerProfile::Conv);
     }
+    #[test]
+    #[ignore = "needs pinned DFlash2 weights"]
+    fn profile_dflash_panels() {
+        assert!(
+            cfg!(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            )),
+            "requires AVX-512 VNNI"
+        );
+        compare_layers(LayerProfile::Panels);
+    }
     enum LayerProfile {
+        Panels,
         Conv,
         Heads,
         Paired,
@@ -1432,10 +1531,14 @@ mod tests {
     }
 
     fn compare_layers(profile: LayerProfile) {
+        let panels = matches!(profile, LayerProfile::Panels);
         let conv = matches!(profile, LayerProfile::Conv);
         let paired = matches!(profile, LayerProfile::Paired);
         let keys = matches!(profile, LayerProfile::Keys);
-        let w = Weights::load(std::env::var_os("QROX_DFLASH").unwrap()).unwrap();
+        let load =
+            |enabled| Weights::load_mlp(std::env::var_os("QROX_DFLASH").unwrap(), enabled).unwrap();
+        let w = load(false);
+        let alternative = panels.then(|| load(true));
         let val = |i: usize| ((i * 127 % 331) as f32 - 165.) / 100.;
         let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
         for pos in [96, 956, 4127] {
@@ -1456,7 +1559,12 @@ mod tests {
                     let start = Instant::now();
                     let rope = rotations(pos);
                     REFERENCE_CONV.set(conv && mode == 0);
-                    for l in &w.layers {
+                    let weights = if mode == 1 {
+                        alternative.as_ref().unwrap_or(&w)
+                    } else {
+                        &w
+                    };
+                    for l in &weights.layers {
                         if keys {
                             l.forward::<true>(
                                 &mut x,
@@ -1464,7 +1572,7 @@ mod tests {
                                 &rope,
                                 [grouped_keys::<1>, attention_grouped][mode],
                             );
-                        } else if conv || (paired && mode == 1) {
+                        } else if panels || conv || (paired && mode == 1) {
                             l.forward::<true>(&mut x, &history, &rope, attention)
                         } else if paired {
                             l.forward::<false>(&mut x, &history, &rope, attention)
@@ -1488,7 +1596,12 @@ mod tests {
                 t.sort_by(f64::total_cmp);
                 (t[5] + t[6]) / 2.
             });
-            if conv {
+            if panels {
+                println!(
+                    "threads={} pos={pos} original_ms={before:.3} panel_ms={after:.3}",
+                    pool.current_num_threads()
+                );
+            } else if conv {
                 println!(
                     "threads={} pos={pos} original_ms={before:.3} fused_ms={after:.3}",
                     pool.current_num_threads()
