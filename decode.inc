@@ -7,7 +7,8 @@ if (ith==0 && ne00==512 && ne01==2048 && ne02==256 &&
 #ifndef __cplusplus
 const char * rust_mode = ne12 <= 8 ? getenv("QROX_RUST_EXPERT") : NULL;
 const bool rust_all = rust_mode && !strcmp(rust_mode, "1");
-const bool rust_pair = rust_mode && !strcmp(rust_mode, "56-pair");
+const bool rust_pair_all = rust_mode && !strcmp(rust_mode, "56-pair-all");
+const bool rust_pair = rust_pair_all || (rust_mode && !strcmp(rust_mode, "56-pair"));
 const bool rust_panel = rust_pair || (rust_mode && !strcmp(rust_mode, "56-panel"));
 const bool rust_56 = rust_panel || (rust_mode && !strcmp(rust_mode, "56"));
 const bool rust_dots = rust_all || rust_56 || (rust_mode && !strcmp(rust_mode, "6"));
@@ -27,7 +28,7 @@ if (
     uint32_t count;
 #if !defined(__cplusplus) && defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__)
     uint32_t partners[64];
-    const bool pairing = rust_pair && ne12 > 1 && type == GGML_TYPE_Q6_K &&
+    const bool pairing = rust_pair && ne12 > 1 && (type == GGML_TYPE_Q6_K || (rust_pair_all && type == GGML_TYPE_Q5_K)) &&
         nb01 == ggml_row_size(type, ne00) && nb0 == sizeof(float) && !params->use_ref;
     if (pairing) {
         extern uint32_t qrox_pair_plan(uint32_t,uint32_t,uint32_t,uint32_t,const int32_t *,struct qrox_span *,uint32_t *);
@@ -69,7 +70,7 @@ if (
         const char * weights = (const char *) src0->data + id*nb02;
 #if !defined(__cplusplus) && defined(QROX_PREFETCH)
         // Four rows ahead, within this worker's range. Only use on multi-token down projections.
-        if (type == GGML_TYPE_Q5_K && ne00 == 512 && ne12 > 1) {
+        if (!rust_pair_all && type == GGML_TYPE_Q5_K && ne00 == 512 && ne12 > 1) {
             for (uint32_t r = s.start; r < s.end; ++r) {
                 if (r + 4 < s.end) {
                     const char * ahead = weights + (r + 4)*nb01;
@@ -94,15 +95,17 @@ if (
                 memset(scratch2, 0, ggml_row_size(GGML_TYPE_Q8_K, ne00));
                 from_float(input2, scratch2, ne00);
                 extern bool qrox_q6_pair(const void *,const void *,const void *,float *,float *,size_t,size_t);
-                if (!qrox_q6_pair(weights+s.start*nb01, scratch, scratch2, out+s.start, out2+s.start, s.end-s.start, ne00/256)) {
+                extern bool qrox_q5_pair(const void *,const void *,const void *,float *,float *,size_t,size_t);
+                const bool q5 = type == GGML_TYPE_Q5_K;
+                if (!(q5 ? qrox_q5_pair : qrox_q6_pair)(weights+s.start*nb01, scratch, scratch2, out+s.start, out2+s.start, s.end-s.start, ne00/256)) {
                     // The Rust object may have been built with fewer ISA features.
                     for (uint32_t r=s.start; r<s.end; ++r)
                         type_traits_cpu[type].vec_dot(ne00, out2+r, 0, weights+r*nb01, 0, scratch2, 0, 1);
                 } else {
-                    static atomic_int seen_pair;
-                    if (!atomic_load_explicit(&seen_pair, memory_order_relaxed) &&
-                        !atomic_exchange_explicit(&seen_pair, 1, memory_order_relaxed))
-                        fprintf(stderr, "QROX_Q6_PAIR active\n");
+                    static atomic_int seen_pair[2];
+                    if (!atomic_load_explicit(&seen_pair[q5], memory_order_relaxed) &&
+                        !atomic_exchange_explicit(&seen_pair[q5], 1, memory_order_relaxed))
+                        fprintf(stderr, "%s", q5 ? "QROX_Q5_PAIR active\n" : "QROX_Q6_PAIR active\n");
                     continue;
                 }
             }

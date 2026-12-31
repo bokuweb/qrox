@@ -4,26 +4,34 @@ set -euo pipefail
 lib="$PWD/build/qrox/bin"
 "${CXX:-c++}" -O3 -std=c++17 -Ibuild/patched/ggml/include profile.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/profile-pair
 export PROFILE_PAIR=1 PROFILE_DECODE=1
+q=6
+paired=56-pair
+if [[ ${PROFILE_PAIR_Q5:-0} == 1 ]]; then
+    q=5
+    paired=56-pair-all
+else
+    unset PROFILE_PAIR_Q5
+fi
 for pool in 256 32; do
     if [[ $pool == 32 ]]; then export PROFILE_HOT=1; else unset PROFILE_HOT; fi
     # Compare every element outside of timed runs. No repack buffer is installed.
     ref=$(mktemp -d)
     for mode in ggml 56-panel; do
-        QROX_Q6=only PROFILE_REFERENCE="$ref" PROFILE_WRITE=1 QROX_RUST_EXPERT=$mode build/profile-pair "${1:-4}" 24 >/dev/null
+        QROX_Q6=1 PROFILE_REFERENCE="$ref" PROFILE_WRITE=1 QROX_RUST_EXPERT=$mode build/profile-pair "${1:-4}" 24 >/dev/null
         for k in 512 2048; do
-            for b in 1 8; do test -s "$ref/ref_q6_K_${k}_$b"; done
+            for b in 1 8; do test -s "$ref/ref_q${q}_K_${k}_$b"; done
         done
         strict=0
         if [[ $mode == 56-panel ]]; then strict=1; fi
-        QROX_Q6=only PROFILE_REFERENCE="$ref" QROX_COMPARE_SHARED6=$strict QROX_RUST_EXPERT=56-pair build/profile-pair "${1:-4}" 24
+        QROX_Q6=1 PROFILE_REFERENCE="$ref" QROX_COMPARE_SHARED6=$strict QROX_RUST_EXPERT="$paired" build/profile-pair "${1:-4}" 24
     done
-    rm -f "$ref"/ref_q6_K_*
+    rm -f "$ref"/ref_q${q}_K_*
     rmdir "$ref"
     i=0
-    for mode in ggml 56-panel 56-pair 56-pair 56-panel ggml; do
+    for mode in ggml 56-panel "$paired" "$paired" 56-panel ggml; do
         f=build/pair-$pool-$i
         QROX_RUST_EXPERT=$mode build/profile-pair "${1:-4}" "${2:-96}" >"$f" 2>"$f.err" || { cat "$f.err"; exit 1; }
-        if [[ $mode == 56-pair ]]; then grep -q 'QROX_Q6_PAIR active' "$f.err"; fi
+        if [[ $mode == "$paired" ]]; then grep -q "QROX_Q${q}_PAIR active" "$f.err"; fi
         if [[ $mode != ggml ]]; then
             diff <(cut -d, -f1-4,7 build/pair-$pool-1) <(cut -d, -f1-4,7 "$f")
         fi

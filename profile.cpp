@@ -187,8 +187,9 @@ int main(int argc,char **argv) {
     puts("type,k,b,threads,median_us,p95_us,checksum,verified_max_abs");
     if (getenv("PROFILE_PAIR")) {
         replay_width=8;
-        run(GGML_TYPE_Q6_K,2048,512,nth,reps,pool);
-        run(GGML_TYPE_Q6_K,512,2048,nth,reps,pool);
+        const auto type=getenv("PROFILE_PAIR_Q5") ? GGML_TYPE_Q5_K : GGML_TYPE_Q6_K;
+        run(type,2048,512,nth,reps,pool);
+        run(type,512,2048,nth,reps,pool);
         ggml_threadpool_free(pool);
         return 0;
     }

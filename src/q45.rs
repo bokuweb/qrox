@@ -1460,3 +1460,105 @@ fn profile_q45_planes() {
     run::<176, 8>();
     run::<176, 2>();
 }
+
+/// Share Q5_K unpacking between two routes to the same expert.
+///
+/// # Safety
+/// w holds rows * blocks * 176 readable bytes, x and x2 each hold blocks
+/// aligned Inputs, and both outputs have rows writable floats, disjoint
+/// from each other and the inputs.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_q5_pair(
+    w: *const u8,
+    x: *const Input,
+    x2: *const Input,
+    y: *mut f32,
+    y2: *mut f32,
+    rows: usize,
+    blocks: usize,
+) -> bool {
+    if !matches!(blocks, 2 | 8) || !(1..=2048).contains(&rows) {
+        return false;
+    }
+    let weights = core::slice::from_raw_parts(w, rows * blocks * 176);
+    for (r, row) in weights.chunks_exact(blocks * 176).enumerate() {
+        let mut acc = [0.; 2];
+        for (k, b) in row.as_chunks::<176>().0.iter().enumerate() {
+            let inputs = [&*x.add(k), &*x2.add(k)];
+            let (s, m) = factors(b);
+            let d = half([b[0], b[1]]);
+            let dm = half([b[2], b[3]]);
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512bw",
+                target_feature = "avx2"
+            ))]
+            let dots = shared_dot::<176, 2, false>(b, inputs, &s);
+            #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+            let dots = shared_dot::<176, 2>(b, inputs, &s);
+            #[cfg(not(any(
+                all(target_arch = "aarch64", target_feature = "dotprod"),
+                all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512bw",
+                    target_feature = "avx2"
+                )
+            )))]
+            let dots = inputs.map(|a| dot(b, a, &s));
+            for i in 0..2 {
+                let a = inputs[i];
+                acc[i] += d * a.d * dots[i] as f32 - dm * a.d * correction(a, &m) as f32;
+            }
+        }
+        y.add(r).write(acc[0]);
+        y2.add(r).write(acc[1]);
+    }
+    true
+}
+
+#[test]
+fn q5_pair_span() {
+    let mut weights = [0u8; 17 * 8 * 176];
+    for (i, b) in weights.chunks_exact_mut(176).enumerate() {
+        for (j, v) in b.iter_mut().enumerate() {
+            *v = (i * 57 + j * 137 + i * j) as u8;
+        }
+        b[..4].copy_from_slice(&[i as u8, 0x24, (7 * i) as u8, 0x30]);
+    }
+    let x: [[Input; 8]; 2] = core::array::from_fn(|c| {
+        core::array::from_fn(|k| {
+            Input::new(
+                (1 + c + k) as f32 / 53.,
+                core::array::from_fn(|i| (i * 83 + k * 7 + c * 97) as i8),
+            )
+        })
+    });
+    for blocks in [2, 8, 3] {
+        let mut y = [[123.; 19]; 2];
+        let ok = unsafe {
+            qrox_q5_pair(
+                weights.as_ptr(),
+                x[0].as_ptr(),
+                x[1].as_ptr(),
+                y[0].as_mut_ptr().add(1),
+                y[1].as_mut_ptr().add(1),
+                17,
+                blocks,
+            )
+        };
+        assert_eq!(ok, blocks != 3);
+        for c in 0..2 {
+            let mut expected = [123.; 19];
+            if ok {
+                assert!(matvec::<176>(
+                    &weights[..17 * blocks * 176],
+                    &x[c][..blocks],
+                    &mut expected[1..18]
+                ));
+            }
+            assert_eq!(expected.map(f32::to_bits), y[c].map(f32::to_bits));
+        }
+    }
+}
