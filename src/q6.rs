@@ -1161,7 +1161,8 @@ pub(crate) fn matvec_two_refs<
     ))]
     {
         let seeds = x.map(correction_seeds::<K, C>);
-        for (r, row) in w.chunks_exact(K * 210).enumerate() {
+        let mut outputs = y.map(|column| column.iter_mut());
+        for row in w.chunks_exact(K * 210) {
             // Benchmark reloading inputs from their original layout instead of
             // letting LLVM hoist vectors into stack slots across rows.
             let x = if RELOAD { core::hint::black_box(x) } else { x };
@@ -1189,7 +1190,10 @@ pub(crate) fn matvec_two_refs<
                 }
             }
             for i in 0..N {
-                y[i][r] = acc[i];
+                let Some(out) = outputs[i].next() else {
+                    return false;
+                };
+                *out = acc[i];
             }
         }
         true
