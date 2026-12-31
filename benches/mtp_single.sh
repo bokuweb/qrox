@@ -19,9 +19,12 @@ run_mode() (
     unset QROX_MTP QROX_MTP_COARSE QROX_MTP_DRAFT
     export QROX_MTP_ADAPTIVE=0 QROX_MTP_HISTORY_TAIL=0 QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
     case $mode in
-        mtp|mtp_prefix|mtp_copy|seed|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
+        mtp|mtp_prefix|mtp_copy|mtp_experts|mtp_split|seed|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
     esac
     case $mode in
+        mtp_experts|mtp_split)
+            export QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_SPLIT=0
+            if [[ $mode == mtp_split ]]; then export QROX_MTP_SPLIT=1; fi ;;
         mtp_copy|mtp_prefix)
             export QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=0
             if [[ $mode == mtp_prefix ]]; then export QROX_GDN_PREFIX=1; fi ;;
@@ -51,10 +54,26 @@ run_mode() (
             END {exit !ok}
         ' "$dir/log" || { echo "mode=$mode GDN path not exercised" >&2; exit 1; }
     fi
+    if [[ $mode == mtp_experts || $mode == mtp_split ]]; then
+        expected=false
+        if [[ $mode == mtp_split ]]; then expected=true; fi
+        # Compare the route counts too. Changes in the proposal stream
+        # would otherwise mask a dispatch regression behind the same IDs.
+        grep -E "^mtp_expert_split=$expected calls=[1-9][0-9]* routes=[1-9][0-9]* groups=[1-9][0-9]* singletons=[1-9]" "$dir/log" \
+            | cut -d' ' -f2-5 > "$dir/routes" || { echo "mode=$mode no singleton jobs measured" >&2; exit 1; }
+        if [[ ! -f $dir/first ]]; then cp "$dir/routes" "$dir/first"; fi
+        cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
+    fi
     echo "mode=$mode ids_equal=true"
     grep -E '^(threads=|gdn_pair_rows=|blocks=|lookup |mtp_(expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ ${QROX_COMPARE_MTP_EXPERTS:-0} == 1 ]]; then
+    for mode in plain mtp_experts mtp_split mtp_split mtp_experts plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ ${QROX_COMPARE_GDN_PREFIX:-0} == 1 ]]; then
     for mode in plain mtp_copy mtp_prefix mtp_prefix mtp_copy plain; do
         run_mode "$mode"
