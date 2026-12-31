@@ -1356,9 +1356,11 @@ pub(super) unsafe fn qwen_eight(
     // an odd number of rows even when the matrix height is even.
     let rows = w.len() / 64;
     let even = rows & !1;
-    paired_impl::<2, 8, 64, 4>(&w[..even * 64], x, y, stride);
+    // even <= floor(w.len() / 64), so both slices are in bounds.
+    let (body, tail) = w.split_at_unchecked(even * 64);
+    paired_impl::<2, 8, 64, 4>(body, x, y, stride);
     if rows != even {
-        paired_impl::<1, 8, 64, 0>(&w[even * 64..], x, y.add(even), stride);
+        paired_impl::<1, 8, 64, 0>(tail, x, y.add(even), stride);
     }
 }
 
