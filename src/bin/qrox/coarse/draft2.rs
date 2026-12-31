@@ -33,6 +33,7 @@ impl Tile {
             target_feature = "fma"
         ))
     ))]
+    #[allow(dead_code)]
     fn reference(&self, x: &[Block]) -> [f32; 16] {
         std::array::from_fn(|r| {
             let mut sum = 0f32;
@@ -47,6 +48,60 @@ impl Tile {
             sum
         })
     }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "dotprod",
+        target_endian = "little"
+    ))]
+    #[inline]
+    fn neon(&self, x: &[Block], bias: &[i32; B]) -> [f32; 16] {
+        use std::arch::aarch64::*;
+        // SAFETY: each half-block contains four groups of four rows, with
+        // four packed bytes per row. Loads stay inside the corresponding
+        // 64-byte group, 16-byte activation and 16-element scale array.
+        unsafe {
+            let mut acc = [vdupq_n_f32(0.); 4];
+            let mask = vdupq_n_u8(3);
+            for (b, a) in x.iter().enumerate() {
+                let mut dots = [vdupq_n_s32(0); 4];
+                for g in 0..2 {
+                    let y = vld1q_s8(a.values.as_ptr().add(g * 16));
+                    for (r, dot) in dots.iter_mut().enumerate() {
+                        let w = vld1q_u8(self.data[b].as_ptr().add(g * 64 + r * 16));
+                        macro_rules! lane {
+                            ($i:literal,$v:expr) => {
+                                *dot = vdotq_laneq_s32::<$i>(
+                                    *dot,
+                                    vreinterpretq_s8_u8(vandq_u8($v, mask)),
+                                    y,
+                                );
+                            };
+                        }
+                        lane!(0, w);
+                        lane!(1, vshrq_n_u8::<2>(w));
+                        lane!(2, vshrq_n_u8::<4>(w));
+                        lane!(3, vshrq_n_u8::<6>(w));
+                    }
+                }
+                for r in 0..4 {
+                    let centered = vaddq_s32(vaddq_s32(dots[r], dots[r]), vdupq_n_s32(bias[b]));
+                    let halves = vld1_u16(self.scales[b].as_ptr().add(r * 4).cast());
+                    let scales: float32x4_t;
+                    std::arch::asm!("fcvtl {s:v}.4s, {h:v}.4h",s=out(vreg) scales,h=in(vreg) halves, options(pure,nomem,nostack));
+                    acc[r] = vfmaq_f32(
+                        acc[r],
+                        vcvtq_f32_s32(centered),
+                        vmulq_n_f32(scales, q8::half(a.scale)),
+                    );
+                }
+            }
+            let mut out = [0.; 16];
+            for (r, v) in acc.into_iter().enumerate() {
+                vst1q_f32(out.as_mut_ptr().add(r * 4), v);
+            }
+            out
+        }
+    }
     #[inline]
     fn score<const SPLIT: bool>(&self, x: &[Block], bias: &[i32; B]) -> [f32; 16] {
         #[cfg(not(all(
@@ -56,8 +111,23 @@ impl Tile {
             target_feature = "fma"
         )))]
         {
-            let _ = bias;
-            self.reference(x)
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "dotprod",
+                target_endian = "little"
+            ))]
+            {
+                self.neon(x, bias)
+            }
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                target_feature = "dotprod",
+                target_endian = "little"
+            )))]
+            {
+                let _ = bias;
+                self.reference(x)
+            }
         }
         #[cfg(all(
             target_arch = "x86_64",
@@ -243,7 +313,7 @@ impl Shortlist {
 fn packed_scores_and_selection() {
     let mut rng = 1u32;
     let mut block = || Block {
-        scale: 0x1800u16.to_le_bytes(),
+        scale: (0x1800u16 | ((rng >> 16) as u16 & 0x83ff)).to_le_bytes(),
         values: std::array::from_fn(|_| {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
             (rng >> 24) as i8

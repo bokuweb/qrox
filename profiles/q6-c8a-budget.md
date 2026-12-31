@@ -1483,3 +1483,29 @@ target/release/qrox "$model_q4" --generate profiles/m1-qwen4/story.ids
 QROX_COMPARE_MTP_MASS=1 QROX_MASS_PCT=50 QROX_MTP_END=1 QROX_THREADS=32 \
 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
 ```
+
+### MTP 2ビット候補検索の内積と生成全体
+
+[EPYC 9V45、4スレッドの部分測定](https://github.com/bokuweb/qrox/actions/runs/52975730214/attempts/2)
+では UD-Q6_K の実際の出力行列と合成入力32本を使用した。
+`gh workflow run rust-q8.yml -f mtp_shortlist=true` で再測定できる。
+1入力あたりの中央値は全行Q8が26.642 ms、4ビット候補検索が6.789 ms、
+2ビットが4.065 ms、2ビットでVNNIの内積を2系統に分けると4.123 ms。
+全方式で32本ともQ8の選択IDに一致した。分割版はテストからのみ比較する。
+これは下書きの語彙検索の測定で、実際の生成中の採択率は分からない。
+
+M1 Pro 4スレッドでは実モデルのQ4本体、Q6のMTP層、`profiles/m1-qwen4/story.ids`
+の9入力、32出力を使用した。Rust nativeビルドで `QROX_MTP_COARSE=2`、
+`QROX_MTP_DRAFT=1`、`QROX_MTP_END=1`、`QROX_MMAP_Q8=1`、
+`QROX_LIVE_GDN=1`、`QROX_LIVE_QSA=1`。旧版、NEON、NEON、旧版の順に
+各プロセスで通常生成1回とMTP生成2回を実行し、12回すべての出力IDが一致した。
+MTPは毎回18候補中12採択。各方式4回の中央値を示す。各時間は32出力分の合計。
+
+| 方式 | 語彙検索 ms | 検索を含む下書き ms | 本体検証 ms | logits ms | 復元 ms | tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| スカラー | 372.49 | 413.68 | 1666.02 | 294.49 | 8.23 | 12.62 |
+| NEON dotprod | 50.84 | 82.23 | 1611.18 | 293.64 | 8.36 | 15.09 |
+
+語彙検索は7.33倍、MTP生成は1.20倍。プロセス初回の通常生成は8.49〜18.51 tok/sと
+幅があり、別の同一プロセス内のウォーム通常生成は16.65〜20.53 tok/sだった。
+この短い例ではMTPを常時有効にする根拠は得られなかった。
