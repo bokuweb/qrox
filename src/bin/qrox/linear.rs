@@ -68,6 +68,8 @@ thread_local! {
     pub static MIX_STREAMS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static GATE2_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static FUSE_GATE2: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static GATE34_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub static FUSE_GATE34: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static FUSE_GATE6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static FUSE_GATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
@@ -465,11 +467,13 @@ impl Mix {
         sum
     }
     #[cfg(feature = "runtime")]
-    fn gate2(&self, hidden: &[f32], normed: &[f32]) -> Vec<[f32; 2]> {
-        let x: [_; 16] = std::array::from_fn(|i| quant(&hidden.as_chunks::<32>().0[i]));
+    fn gate_short<const N: usize>(&self, hidden: &[f32], normed: &[f32]) -> Vec<[f32; N]> {
+        let chunks = hidden.as_chunks::<32>().0;
+        let x: [[_; 8]; N] =
+            std::array::from_fn(|t| std::array::from_fn(|i| quant(&chunks[t * 8 + i])));
         Self::gate_tiles(normed, |row, dst| {
             let weights = &self.up.blocks[row * 8..(row + dst.len()) * 8];
-            qrox::q8::matvec_columns(weights, &x, dst)
+            qrox::q8::matvec_columns(weights, x.as_flattened(), dst)
         })
     }
     #[cfg(feature = "runtime")]
@@ -605,9 +609,15 @@ impl Mix {
             });
         }
         #[cfg(feature = "runtime")]
-        if N == 2 && FUSE_GATE2.get() && crate::parallel::active() {
-            GATE2_CALLS.set(GATE2_CALLS.get() + 1);
-            let sum = self.gate2(&hidden, normed);
+        if ((N == 2 && FUSE_GATE2.get()) || (matches!(N, 3 | 4) && FUSE_GATE34.get()))
+            && crate::parallel::active()
+        {
+            if N == 2 {
+                GATE2_CALLS.set(GATE2_CALLS.get() + 1);
+            } else {
+                GATE34_CALLS.set(GATE34_CALLS.get() + 1);
+            }
+            let sum = self.gate_short::<N>(&hidden, normed);
             return std::array::from_fn(|i| Branch {
                 input: std::array::from_fn(|j| sum[j][i] * 0.25),
                 inject: if low.len() == 256 {
@@ -1605,9 +1615,15 @@ fn mix_prefix_matches_full_tile() {
                 } else {
                     mix.mix(&x)
                 };
-                for (n, fused) in [(2, false), (2, true), (3, false), (4, false), (5, false)] {
+                for (n, fused) in [
+                    (2, false), (2, true), (3, false), (3, true),
+                    (4, false), (4, true), (5, false),
+                ] {
                     FUSE_GATE2.set(fused);
+                    FUSE_GATE34.set(fused);
+                    GATE34_CALLS.set(0);
                     let actual = mix.mix_prefix(&x, n, parallel);
+                    assert_eq!(GATE34_CALLS.get(), usize::from(fused && n > 2));
                     for (a, b) in actual[..n].iter().zip(&full) {
                         assert_eq!(a.inject.map(f32::to_bits), b.inject.map(f32::to_bits));
                         assert!(a

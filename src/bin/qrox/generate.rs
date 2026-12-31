@@ -1003,6 +1003,7 @@ pub fn run(
     let pair = live_pair_default(live, |k| std::env::var_os(k).is_some());
     let auto_gate = gate2_default(pair, &tail_rows);
     let gates2 = flags("QROX_FUSE_GATE2", auto_gate)?;
+    let gates34 = flags("QROX_FUSE_GATE34", "0")?;
     let borrow_pairs = flags(
         "QROX_BORROW_PAIR",
         if gates2.iter().all(|&enabled| enabled) {
@@ -1186,6 +1187,7 @@ pub fn run(
         let hc_panel = hc_panels[round % hc_panels.len()];
         let borrow_pair = borrow_pairs[round % borrow_pairs.len()];
         let gate2 = gates2[round % gates2.len()];
+        let gate34 = gates34[round % gates34.len()];
         let gate6 = hc_panel || gates6[round % gates6.len()];
         println!("fuse_gate6={gate6} hc_panel6={hc_panel}");
         println!("fuse_gate={gate}");
@@ -1498,6 +1500,8 @@ pub fn run(
             BORROW_CALLS.set(0);
             crate::linear::FUSE_GATE2.set(gate2);
             crate::linear::GATE2_CALLS.set(0);
+            crate::linear::FUSE_GATE34.set(gate34);
+            crate::linear::GATE34_CALLS.set(0);
             crate::linear::FUSE_GATE6.set(gate6);
             crate::moe::DOWN_SUM.set(down_sum);
             crate::moe::TILE_SUM.set(sum);
@@ -1984,6 +1988,13 @@ pub fn run(
                 .into_iter()
                 .sum();
             println!("fuse_gate2_calls={calls}");
+        }
+        if gate34 {
+            let calls: usize = pool
+                .broadcast(|_| crate::linear::GATE34_CALLS.get())
+                .into_iter()
+                .sum();
+            println!("fuse_gate34_calls={calls}");
         }
         if let Some(head) = &model.mtp_coarse {
             let [columns, rescored, full_scans] = head.take_stats();

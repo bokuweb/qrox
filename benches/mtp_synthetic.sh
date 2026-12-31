@@ -131,6 +131,10 @@ trap 'rm -rf "$dir"' EXIT
     modes=(plain twobothrouteple1 twobothrouteple2 twobothrouteplereject2 twobothrouteple3 twobothrouteplereject3
            twobothrouteplereject3 twobothrouteple3 twobothrouteplereject2 twobothrouteple2 twobothrouteple1 plain_end)
   fi
+  if [[ "${MTP_GATE2:-false}" == true && "${MTP_TAIL_GAP:-false}" == true ]]; then
+    modes=(plain twobothrouteple1 twobothrouteple2 twobothrouteplegate2 twobothrouteple3 twobothrouteplegate3
+           twobothrouteplegate3 twobothrouteple3 twobothrouteplegate2 twobothrouteple2 twobothrouteple1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
     export QROX_MTP_TAIL_GAP=0
     export QROX_MTP_SPLIT=0
@@ -144,7 +148,8 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then export QROX_MTP_HISTORY_TAIL=1; fi
     export QROX_BORROW_PAIR=0
     if [[ "$mode" == *borrowgate1 ]]; then export QROX_BORROW_PAIR=1; fi
-    export QROX_FUSE_GATE2=0
+    export QROX_FUSE_GATE2=0 QROX_FUSE_GATE34=0
+    if [[ "$mode" == *gate[23] ]]; then export QROX_FUSE_GATE34=1; fi
     if [[ "$mode" == *gate1 ]]; then export QROX_FUSE_GATE2=1; fi
     export QROX_GDN_PANEL6=0 QROX_GDN_OUT16=0 QROX_GDN_PANEL2_ROWS=8
     if [[ "$mode" == *oldpanelio1 ]]; then export QROX_GDN_PANEL2_ROWS=0; fi
@@ -253,6 +258,14 @@ trap 'rm -rf "$dir"' EXIT
       grep -q "^ple_parallel=true live_ple=$expected$" "$dir/$mode.log"
     fi
     if [[ "$mode" == *borrowgate1 || "$mode" == twodefault1 ]]; then grep '^borrow_pair_calls=[1-9]' "$dir/$mode.log"; fi
+    if [[ "$mode" == *gate[23] ]]; then
+      grep '^fuse_gate34_calls=[1-9]' "$dir/$mode.log"
+      # Check both the number of verifications and acceptance by position.
+      for variant in "${mode/gate/}" "$mode"; do
+        grep '^mtp_calls=' "$dir/$variant.log" | cut -d']' -f1 > "$dir/$variant.counts"
+      done
+      diff -u "$dir/${mode/gate/}.counts" "$dir/$mode.counts"
+    fi
     if [[ "$mode" == *gate1 || "$mode" == twodefault1 ]]; then grep '^fuse_gate2_calls=[1-9]' "$dir/$mode.log"; fi
     if [[ "$mode" == twodefault1 ]]; then
       grep -q '^ple_parallel=true live_ple=true$' "$dir/$mode.log"
