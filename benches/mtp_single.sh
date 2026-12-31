@@ -24,6 +24,8 @@ compare_pair=${QROX_COMPARE_MTP_PAIR_HEAD:-0}
 compare_groups=${QROX_COMPARE_MTP_GROUP_SPLIT:-0}
 compare_end=${QROX_COMPARE_MTP_END:-0}
 compare_projection=${QROX_COMPARE_GDN_PROJECTION:-0}
+compare_compact=${QROX_COMPARE_GDN_COMPACT:-0}
+if [[ $compare_compact == 1 ]]; then compare_projection=1; fi
 compare_wide=${QROX_COMPARE_GDN_WIDE:-0}
 compare_panel=${QROX_COMPARE_MTP_PANEL:-0}
 compare_backoff=${QROX_COMPARE_MTP_BACKOFF:-0}
@@ -395,10 +397,12 @@ if [[ $compare_backoff == 1 ]]; then
     exit 0
 fi
 if [[ $compare_projection == 1 ]]; then
-    for mode in plain mtp_proj0 mtp_proj256 mtp_proj512 mtp_proj513 mtp_proj514 mtp_proj8 \
-                mtp_proj8 mtp_proj514 mtp_proj513 mtp_proj512 mtp_proj256 mtp_proj0 plain; do
-        run_mode "$mode"
-    done
+    layouts=(0 256 512 513 514 8)
+    if [[ $compare_compact == 1 ]]; then layouts=(0 71 72 74); fi
+    run_mode plain
+    for layout in "${layouts[@]}"; do run_mode "mtp_proj$layout"; done
+    for ((i=${#layouts[@]}-1; i>=0; i--)); do run_mode "mtp_proj${layouts[i]}"; done
+    run_mode plain
     exit 0
 fi
 if [[ $compare_end == 1 ]]; then
