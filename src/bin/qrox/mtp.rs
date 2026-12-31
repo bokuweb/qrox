@@ -288,7 +288,7 @@ impl Weights {
         model: &Model,
         x: &Residual,
         pages: Option<&[Page]>,
-        extra: &[usize],
+        extra: Option<&[usize]>,
         rank_gap: bool,
         prefix: Option<&mut f32>,
         candidates: Option<&mut Vec<usize>>,
@@ -500,6 +500,8 @@ pub(super) struct State {
     context: Duration,
     draft: Duration,
     head: Duration,
+    draft_start: Option<usize>,
+    expanded_steps: usize,
     head_rows: usize,
     calls: usize,
     saved_steps: usize,
@@ -519,6 +521,8 @@ impl State {
             context: Duration::ZERO,
             draft: Duration::ZERO,
             head: Duration::ZERO,
+            draft_start: None,
+            expanded_steps: 0,
             head_rows: 0,
             calls: 0,
             saved_steps: 0,
@@ -602,13 +606,18 @@ impl State {
         self.advance(w, &model.idx, r, tokens, pos)?;
         let start = Instant::now();
         let pages = draft_rows(w.vocab, &tokens[..=pos], w.sparse_history);
+        let first_pos = *self.draft_start.get_or_insert(pos);
         let (extra, rows) = match model.mtp_coarse.as_ref() {
             Some(crate::coarse::Proposal::Two(head)) if pages.is_none() => {
-                let extra = head.history_tiles(&tokens[..=pos]);
-                let rows = head.rows(&extra);
-                (extra, rows)
+                if head.should_expand(&tokens[..=pos], first_pos) {
+                    (None, V)
+                } else {
+                    let extra = head.history_tiles(&tokens[..=pos]);
+                    let rows = head.rows(&extra);
+                    (Some(extra), rows)
+                }
             }
-            _ => (Vec::new(), V),
+            _ => (Some(Vec::new()), V),
         };
         let mut head = Duration::ZERO;
         let mut prefix = 1.;
@@ -634,7 +643,7 @@ impl State {
                     model,
                     x,
                     pages.as_deref(),
-                    &extra,
+                    extra.as_deref(),
                     rank_gap,
                     (confidence.tail_enabled() || (first && confidence.first > 0.))
                         .then_some(&mut prefix),
@@ -667,6 +676,9 @@ impl State {
         }
         self.draft += start.elapsed();
         self.head += head;
+        if extra.is_none() {
+            self.expanded_steps += used;
+        }
         self.saved_steps += depth - used;
         self.head_rows += used
             * pages
@@ -744,6 +756,7 @@ impl State {
         if let Some(p) = &self.pause {
             println!("mtp_tail_skips={}", p.skips);
         }
+        println!("mtp_expanded_steps={}", self.expanded_steps);
         println!("mtp_tail_pruned={}", self.pruned);
         println!("mtp_first_bypassed={}", self.bypassed);
         println!("mtp_gap_saved_steps={}", self.saved_steps);

@@ -186,6 +186,7 @@ fn bias(x: &[Block]) -> [i32; B] {
 pub(crate) struct Shortlist {
     tiles: Vec<Tile>,
     prefix: usize,
+    adaptive: bool,
     calls: AtomicUsize,
 }
 impl Shortlist {
@@ -194,17 +195,39 @@ impl Shortlist {
             return None;
         }
         Some(Self {
+            adaptive: false,
             prefix: w.len() / (B * 16),
             tiles: w.par_chunks_exact(B * 16).map(Tile::pack).collect(),
             calls: 0.into(),
         })
     }
-    pub(crate) fn set_rows(&mut self, rows: usize) -> std::io::Result<()> {
+    pub(crate) fn set_rows(&mut self, rows: usize, adaptive: bool) -> std::io::Result<()> {
         if rows < K || !rows.is_multiple_of(16) || rows / 16 > self.tiles.len() {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
+        if adaptive && rows / 16 == self.tiles.len() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        self.adaptive = adaptive;
         self.prefix = rows / 16;
         Ok(())
+    }
+
+    // A previously unseen tile outside the prefix was unavailable to the
+    // restricted draft. Only count misses in committed output, never guesses.
+    pub(crate) fn should_expand(&self, tokens: &[u64], start: usize) -> bool {
+        if !self.adaptive {
+            return false;
+        }
+        let recent = start.max(tokens.len().saturating_sub(16));
+        (recent..tokens.len())
+            .filter(|&i| {
+                let tile = tokens[i] / 16;
+                (self.prefix as u64..self.tiles.len() as u64).contains(&tile)
+                    && !tokens[..i].iter().any(|t| *t / 16 == tile)
+            })
+            .take(2)
+            .count() == 2
     }
 
     pub(crate) fn history_tiles(&self, tokens: &[u64]) -> Vec<usize> {
@@ -246,7 +269,7 @@ impl Shortlist {
         w: &[Block],
         x: &[Block],
     ) -> std::io::Result<(u64, f32, f32)> {
-        self.scan::<GAP, MASS, false>(w, x, None, &[])
+        self.scan::<GAP, MASS, false>(w, x, None, Some(&[]))
     }
 
     pub(crate) fn scan<const GAP: bool, const MASS: bool, const SPLIT: bool>(
@@ -254,15 +277,19 @@ impl Shortlist {
         w: &[Block],
         x: &[Block],
         candidates: Option<&mut Vec<usize>>,
-        extra: &[usize],
+        extra: Option<&[usize]>,
     ) -> std::io::Result<(u64, f32, f32)> {
         if x.len() != B || w.len() != self.tiles.len() * 16 * B {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         let bias = bias(x);
-        let grain = self.prefix.div_ceil(4 * rayon::current_num_threads());
+        let (prefix, extra) = match extra {
+            Some(ids) => (self.prefix, ids),
+            None => (self.tiles.len(), &[][..]),
+        };
+        let grain = prefix.div_ceil(4 * rayon::current_num_threads());
         let compare = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
-        let mut best: Vec<_> = self.tiles[..self.prefix]
+        let mut best: Vec<_> = self.tiles[..prefix]
             .par_chunks(grain)
             .enumerate()
             .flat_map_iter(|(piece, tiles)| {
@@ -361,15 +388,26 @@ fn packed_scores_and_selection() {
     let x = &w[B * 937..][..B];
     let mut restricted = Shortlist::pack(&w).unwrap();
     for n in [0, K - 16, K + 1, 1040] {
-        assert!(restricted.set_rows(n).is_err());
+        assert!(restricted.set_rows(n, false).is_err());
     }
-    restricted.set_rows(K).unwrap();
+    restricted.set_rows(K, false).unwrap();
     assert!(restricted.propose(&w, x).unwrap() < K as u64);
     let extra = restricted.history_tiles(&[0, 937, 936, 937, 1024, u64::MAX]);
     assert_eq!(extra, [937 / 16]);
     assert_eq!(restricted.rows(&extra), K + 16);
-    assert_eq!(restricted.scan::<true, true, false>(&w, x, None, &extra).unwrap().0, 937);
-    restricted.set_rows(1024).unwrap();
+    assert_eq!(restricted.scan::<true, true, false>(&w, x, None, Some(&extra)).unwrap().0, 937);
+    assert!(!restricted.should_expand(&[937, 800], 0));
+    restricted.set_rows(K, true).unwrap();
+    assert!(restricted.should_expand(&[1, 937, 800], 1));
+    assert!(!restricted.should_expand(&[937, 800], 1));
+    assert!(!restricted.should_expand(&[937, 938, 800], 1));
+    assert!(!restricted.should_expand(&[937, 938, 1], 0));
+    let mut expired = vec![937, 800];
+    expired.extend([1; 15]);
+    assert!(!restricted.should_expand(&expired, 0));
+    assert_eq!(restricted.scan::<true, true, false>(&w, x, None, None).unwrap().0, 937);
+    assert!(restricted.set_rows(1024, true).is_err());
+    restricted.set_rows(1024, false).unwrap();
     assert!(restricted.history_tiles(&[937]).is_empty());
     let head = Shortlist::pack(&w).unwrap();
     for t in &head.tiles {
@@ -454,7 +492,7 @@ fn profile_real_proposals() {
                 1 => four.propose(&w, x).unwrap(),
                 2 => two.propose(&w, x).unwrap(),
                 _ => match &two {
-                    Proposal::Two(h) => h.scan::<false, false, true>(&w, x, None, &[]).unwrap().0,
+                    Proposal::Two(h) => h.scan::<false, false, true>(&w, x, None, Some(&[])).unwrap().0,
                     _ => unreachable!(),
                 },
             };
