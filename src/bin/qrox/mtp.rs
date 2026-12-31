@@ -242,6 +242,7 @@ impl Weights {
         x: &Residual,
         pages: Option<&[Page]>,
         rank_gap: bool,
+        prefix: Option<&mut f32>,
     ) -> io::Result<(u64, Option<f32>)> {
         let [b] = self.head.mix(std::array::from_ref(x));
         let q: Vec<_> = b
@@ -251,6 +252,14 @@ impl Weights {
             .iter()
             .map(crate::shared::quant)
             .collect();
+        if let Some(prefix) = prefix {
+            let Some(crate::coarse::Proposal::Two(shortlist)) = model.mtp_coarse.as_ref() else {
+                return Err(invalid());
+            };
+            let (id, gap, probability) = shortlist.score::<true, true>(&model.out.blocks, &q)?;
+            *prefix *= probability;
+            return Ok((id, Some(gap)));
+        }
         // Packed heads may own the only copy of the vocabulary matrix.
         if let (None, Some(head)) = (pages, model.mtp_coarse.as_ref()) {
             if rank_gap {
@@ -484,11 +493,14 @@ impl State {
         tokens: &[u64],
         pos: usize,
         depth: usize,
+        prefix_pct: u8,
     ) -> io::Result<Option<([u64; 5], usize)>> {
         self.advance(w, &model.idx, r, tokens, pos)?;
         let start = Instant::now();
         let pages = draft_rows(w.vocab, &tokens[..=pos], w.sparse_history);
         let mut head = Duration::ZERO;
+        let mut prefix = 1.;
+        let floor = f32::from(prefix_pct) / 100.;
         let mut first = true;
         let mut bypass = false;
         let mut prune = false;
@@ -502,12 +514,23 @@ impl State {
                 let rank_gap = (first && w.first_gap > 0.)
                     || (!first && w.tail_gap > 0.)
                     || (can_extend && w.min_gap > 0.);
-                let (id, gap) = w.next(model, x, pages.as_deref(), rank_gap)?;
+                let (id, gap) = w.next(
+                    model,
+                    x,
+                    pages.as_deref(),
+                    rank_gap,
+                    (prefix_pct > 0).then_some(&mut prefix),
+                )?;
                 head += now.elapsed();
                 bypass = first && gap.is_some_and(|g| g < w.first_gap);
-                prune = !first && gap.is_some_and(|g| g < w.tail_gap);
+                // Always retain the first guess unless FIRST_GAP opts out.
+                // Later weak guesses become the verifier's correction slot.
+                prune = !first && (prefix < floor || gap.is_some_and(|g| g < w.tail_gap));
                 first = false;
-                Ok((id, !bypass && !prune && gap.is_none_or(|g| g >= w.min_gap)))
+                Ok((
+                    id,
+                    !bypass && !prune && prefix >= floor && gap.is_none_or(|g| g >= w.min_gap),
+                ))
             },
         )?;
         self.draft += start.elapsed();

@@ -141,6 +141,14 @@ impl Shortlist {
         w: &[Block],
         x: &[Block],
     ) -> std::io::Result<(u64, f32)> {
+        self.score::<GAP, false>(w, x).map(|(id, gap, _)| (id, gap))
+    }
+
+    pub(crate) fn score<const GAP: bool, const MASS: bool>(
+        &self,
+        w: &[Block],
+        x: &[Block],
+    ) -> std::io::Result<(u64, f32, f32)> {
         if x.len() != B || w.len() != self.tiles.len() * 16 * B {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -182,10 +190,19 @@ impl Shortlist {
                 (y[0], id)
             })
             .filter(|v| v.0.is_finite());
+        if MASS {
+            // Indexed order makes the sum independent of Rayon work stealing.
+            let mut rows: Vec<_> = scores.collect();
+            rows.sort_unstable_by(compare);
+            let &(top, id) = rows.first().ok_or(std::io::ErrorKind::InvalidData)?;
+            let gap = rows.get(1).map_or(0., |r| top - r.0);
+            let mass = rows.iter().map(|r| (r.0 - top).exp()).sum::<f32>();
+            return Ok((id as u64, gap, mass.recip()));
+        }
         if !GAP {
             return scores
                 .min_by(compare)
-                .map(|v| (v.1 as u64, 0.))
+                .map(|v| (v.1 as u64, 0., 1.))
                 .ok_or_else(|| std::io::ErrorKind::InvalidData.into());
         }
         scores
@@ -206,6 +223,7 @@ impl Shortlist {
                     } else {
                         0.
                     },
+                    1.,
                 )
             })
             .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
@@ -235,11 +253,18 @@ fn packed_scores_and_selection() {
     let (id, gap) = head.rank::<true>(&w, x).unwrap();
     assert_eq!(id, 937);
     assert!(gap > 0. && gap.is_finite());
+    let (winner, delta, prob) = head.score::<true, true>(&w, x).unwrap();
+    assert_eq!((winner, delta), (id, gap));
+    assert!((1. / K as f32..=1.).contains(&prob));
     let zero = [Block {
         scale: [0; 2],
         values: [0; 32],
     }; B];
     assert_eq!(head.rank::<true>(&w, &zero).unwrap(), (0, 0.));
+    assert_eq!(
+        head.score::<true, true>(&w, &zero).unwrap(),
+        (0, 0., 1. / K as f32)
+    );
     assert_eq!(
         head.propose(
             &w,
