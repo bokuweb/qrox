@@ -2000,3 +2000,27 @@ gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
 丸め規則間で出力は変わり得るため、偶数丸めは明示指定時だけ使用。
 いずれも量子化の単体測定。生成全体の速度比は未確認。
 再現は `gh workflow run rust-q8.yml -f qwen_eight=true`。
+
+### 前回の出力を検証して再利用する試験
+
+[EPYC 9V74、4スレッドの合成測定](https://github.com/bokuweb/qrox/actions/runs/53019981590/attempts/10)。
+`04f30cc`、Q5_K/Q6_K混在、41入力、112出力。MTPなし。
+ウォームアップ時の通常生成から下書きを作成。再計測した通常生成は
+10.077 tok/s。下書きの作成時間を除き、全試行で通常生成と全ID一致。
+
+| 下書き | 検証幅 | tok/s | 採択/候補 | 復元 ms |
+|---|---|---|---|---|
+| 完全一致 | 6 | 25.021 / 25.045 | 90/90 | 0 |
+| 完全一致 | 自動で最大36 | 26.131 / 26.118 | 105/105 | 0 |
+| 3か所編集 | 6 | 17.092 / 16.961 | 65/75 | 12.55 / 12.41 |
+| 3か所編集 | 自動で最大36 | 15.549 / 15.465 | 67/95 | 22.64 / 22.24 |
+
+編集ありでは検証位置が90から108へ増え、採択増は2だけ。6位置を優先する。
+完全一致の最大2.59倍は正解を事前に与えた上限診断。比較元はRust通常生成。
+c8aの実モデルや標準llama.cppとの速度比には使わない。
+後続の再同期条件変更は[Macで別途検証](m1-qwen4/q6-mtp.md)。
+
+```sh
+gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
+  -f mtp_end=true -f mtp_reads=true -f mtp_history=true
+```
