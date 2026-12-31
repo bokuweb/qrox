@@ -954,3 +954,32 @@ bash benches/dflash_single.sh "$model_q6" "$drafter" "$prompt_ids"
 
 実モデル用スクリプトは両方とも QROX_DFLASH_PANEL=2、早期棄却なし。
 プロセスごとに通常生成を先に実行し、計8回の出力IDと4回の投機の確定数列を照合する。
+
+### Q6実モデルでの語彙範囲とExpert分割
+
+M1 Pro、CPU 4スレッド。上記のRadixArk DFlash2とUD-Q6_Kの組み合わせ。
+story 9入力、64出力。下記4プロセス各6試行のすべてで標準llama.cppの64 IDと一致。
+各プロセスの順序は通常、可変長、上限3、上限3、可変長、通常。
+後半の可変長と最後の通常生成を抜粋した。時間はms。語彙は下書きの内数。
+採択は検証で確定した58個から各回の本体トークンを除いた数。
+
+|下書き語彙|採択/検証|検証位置|下書き語彙 ms|下書き ms|本体 ms|語彙判定 ms|復元 ms|DFlash tok/s|通常Rust tok/s|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|全行|25/33|78|350|686|2483|195|24|17.27|19.51|
+|32768＋履歴|25/33|78|54|386|2494|197|24|18.75|20.07|
+|8192＋履歴|26/32|85|19|355|2733|214|26|17.47|17.93|
+|32768＋履歴、分割など併用|25/33|78|54|390|2342|203|24|19.58|20.28|
+
+探索幅を狭くしても検証位置数が増える場合がある。上限3の2試行も
+分割等を併用して19.38、19.58 tok/s。最終行は複数設定の併用で、
+分割単独の効果は分からない。AMD実測への換算は行わない。
+
+```sh
+p=profiles/m1-qwen4
+# 最終行だけ次の2行も指定
+export QROX_DFLASH_MTP_EXPERTS=1 QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_PROFILE_MTP_EXPERTS=1
+export QROX_GDN_PREFIX=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1
+QROX_THREADS=4 QROX_PREDICT=64 QROX_QSA_FLASH_INPUTS=1 QROX_MMAP_Q8=1 \
+QROX_COMPARE_DFLASH_CAP3=1 QROX_DFLASH_VOCAB=32768 QROX_EXPECT_IDS="$p/story-q6-greedy.ids" \
+bash benches/dflash_single.sh "$model_q6" build/dflash/model.safetensors "$p/story.ids"
+```
