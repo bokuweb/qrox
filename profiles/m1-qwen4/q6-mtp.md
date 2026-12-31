@@ -959,3 +959,48 @@ QROX_DFLASH_MTP_EXPERTS=1 QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 \
 QROX_PROFILE_MTP_EXPERTS=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_GDN_PREFIX=1 \
 bash benches/dflash_single.sh "$model" "$drafter" profiles/m1-qwen4/story.ids
 ```
+
+### MTPの2位置でルーターの重みを共有
+
+68122c6。M1 Proの4スレッド、実モデルQ6、9入力64生成。2プロセスでウォームアップ後に
+ABBA BAABとBAAB ABBA。全18試行で標準版の64 IDと一致。ウォームアップを除く各8試行の中央値。
+
+| QROX_ROUTER_TILE | 本体検証 ms | tok/s |
+|---|---:|---:|
+| 0 | 2068.22 | 25.15 |
+| 1 | 2143.08 | 24.32 |
+
+両設定とも32回検証、初手25採択、2手目5採択、62確定。2位置では4行単位で
+同一のFP32重みを両方の入力に掛け、各内積の加算順を維持する。既存のフラグは
+通常生成などのルーターにも作用する。全体では約3.3%低下したため既定を変えない。
+
+```sh
+for schedule in 0,0,1,1,0,1,0,0,1 0,1,0,0,1,0,1,1,0; do
+  QROX_THREADS=4,4,4,4,4,4,4,4,4 QROX_ROUTER_TILE=$schedule QROX_PREDICT=64 \
+  QROX_QSA_FLASH_INPUTS=1 QROX_MMAP_Q8=1 QROX_MTP="$model" QROX_MTP_COARSE=2 \
+  QROX_MTP_DRAFT=2 QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80 QROX_MTP_SPLIT=1 \
+  QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1 QROX_PROFILE_GDN_PAIR=1 \
+  QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0 \
+  target/release/qrox "$model" --generate profiles/m1-qwen4/story.ids
+done
+```
+
+### 256生成で3候補目を検証する効果
+
+上と同じ実モデル、入力とスレッドで、ルーターのタイル化を無効にし、
+`QROX_MTP_DRAFT=2,2,3,3,2,3,2,2,3`、`QROX_PREDICT=256`、`QROX_DRAFT_TRACE=1`。
+LIVE_MIX、LIVE_COLUMNS、LIVE_GDN、LIVE_QSA、LIVE_ROUTER、LIVE_PLE、
+BORROW_PAIR、FUSE_GATE2、GDN_PREFIXを全試行で有効化。採点95%、保持80%。
+最初の1試行を除き各4試行の中央値。9試行ともRust通常生成と256 ID一致。
+標準版とは72トークン目から異なるため、標準版比に使わない。
+
+| 最大候補 | 採点位置 | 検証回数 | 採択数 | 下書き ms | 本体 ms | 語彙 ms | 復元 ms | tok/s |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| 2 | 193 | 139 | 97 / 19 | 777 | 9298 | 831 | 64 | 23.10 |
+| 3 | 205 | 137 | 96 / 19 / 3 | 830 | 9179 | 846 | 64 | 23.20 |
+
+3候補目まで検証したのは4回。追加採点の負担が本体時間の短縮を一部相殺し、
+速度差は約0.4%。下書きとは別に文脈更新が両方とも約52 ms。既定は変更しない。
+
+ルーターの試験は[EPYCの合成試験](../q6-c8a-budget.md)でも遅く、実装を撤回した。
+4行×2位置の比較を再現する場合は68122c6を使用する。
