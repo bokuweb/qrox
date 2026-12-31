@@ -331,6 +331,24 @@ fn live_pair_default(live: &'static str, configured: impl Fn(&str) -> bool) -> &
     }
 }
 
+// A tuned two-position Q8 kernel must keep its own dispatch by default.
+fn gate2_default(pair: &str, tails: &[(String, [usize; 4])]) -> &'static str {
+    if pair == "1" && tails.iter().all(|(_, rows)| rows[0] == 0) {
+        "1"
+    } else {
+        "0"
+    }
+}
+
+#[test]
+fn automatic_gate2_respects_tail_overrides() {
+    let mut tails = vec![("0".to_owned(), [0; 4])];
+    assert_eq!(gate2_default("1", &tails), "1");
+    assert_eq!(gate2_default("0", &tails), "0");
+    tails.push(("ymm".to_owned(), [5, 0, 0, 0]));
+    assert_eq!(gate2_default("1", &tails), "0");
+}
+
 #[test]
 fn automatic_live_only_for_profiled_mtp() {
     assert_eq!(live_pair_default("1", |_| false), "1");
@@ -661,7 +679,6 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let gates2 = flags("QROX_FUSE_GATE2", "0")?;
     let gates6 = flags("QROX_FUSE_GATE6", "0")?;
     let gates = flags("QROX_FUSE_GATE", "0")?;
     let down_sums = flags("QROX_DOWN_SUM", "0")?;
@@ -936,6 +953,7 @@ pub fn run(
         (live_gdn?, live_qsa?, live_mix?, live_columns?);
     // Keep the original four defaults independent of the newer pair's overrides.
     let pair = live_pair_default(live, |k| std::env::var_os(k).is_some());
+    let gates2 = flags("QROX_FUSE_GATE2", gate2_default(pair, &tail_rows))?;
     let live_router = flags("QROX_LIVE_ROUTER", pair)?;
     let live_ple = flags("QROX_LIVE_PLE", pair)?;
     let use_mtp = mtp_draft.iter().any(|&n| n > 0);
