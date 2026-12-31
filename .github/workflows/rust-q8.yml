@@ -298,14 +298,14 @@ jobs:
               # to force rollback after an accepted MTP seed. Never time this
               # as a throughput workload, since it uses the warmup output.
               python3 - "$dir" <<'PY'
-            import json, sys
-            from pathlib import Path
-            root = Path(sys.argv[1])
-            prompt = list(map(int, (root / 'input').read_text().split()))
-            generated = json.loads((root / 'plain.ids').read_text().split('ids=')[1])
-            trap = prompt[-4:] + generated[:3] + [20000, 20001, 20002, 20003]
-            (root / 'trap').write_text(' '.join(map(str, trap + prompt)) + '\n')
-            PY
+          import json, sys
+          from pathlib import Path
+          root = Path(sys.argv[1])
+          prompt = list(map(int, (root / 'input').read_text().split()))
+          generated = json.loads((root / 'plain.ids').read_text().split('ids=')[1])
+          trap = prompt[-4:] + generated[:3] + [20000, 20001, 20002, 20003]
+          (root / 'trap').write_text(' '.join(map(str, trap + prompt)) + '\n')
+          PY
               export QROX_PREDICT=40
               unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE
               target/release/qrox "$model" --generate "$dir/trap" > "$dir/trap-plain.log"
