@@ -58,8 +58,11 @@ jobs:
             model="$dir/synthetic-00001-of-00002.gguf"
             python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
             export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
-            for mode in plain fixed1 live1 live3 fixed3 fixed5 adaptive liveauto coarse3 coarse1 coarseauto coarseprobe two1 two3; do
+            for mode in plain fixed1 live1 live3 fixed3 fixed5 adaptive liveauto coarse3 coarse1 coarseauto coarseprobe two1 twomix1 twoboth1 twoshared1 two3 twoboth3; do
               echo "synthetic mode=$mode"
+              export QROX_LIVE_MIX=0 QROX_LIVE_COLUMNS=0
+              if [[ "$mode" == twomix* || "$mode" == twoboth* ]]; then export QROX_LIVE_MIX=1; fi
+              if [[ "$mode" == twoshared* || "$mode" == twoboth* ]]; then export QROX_LIVE_COLUMNS=1; fi
               if [[ "$mode" != plain ]]; then
                 export QROX_MTP="$model"
                 export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0 QROX_MTP_COARSE=0
@@ -79,7 +82,7 @@ jobs:
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
               if [[ "$mode" == two* ]]; then grep -q "mtp_coarse_bits=2" "$dir/$mode.log"; fi
               if [[ "$mode" == coarse* ]]; then grep -Eq '^mtp_coarse_columns=[1-9]' "$dir/$mode.log"; fi
-              grep -E '^(mtp_|threads=)' "$dir/$mode.log"
+              grep -E '^(mtp_|threads=|blocks=|prefill=|live_mix=|prompt_parallel=)' "$dir/$mode.log"
               grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
               diff -u "$dir/plain.ids" "$dir/$mode.ids"
             done
@@ -98,6 +101,9 @@ jobs:
             export QROX_THREADS=4 QROX_PREDICT=24 QROX_MMAP_Q8=1
             for mode in plain pages sparse adaptive full; do
               echo "synthetic mode=$mode"
+              export QROX_LIVE_MIX=0 QROX_LIVE_COLUMNS=0
+              if [[ "$mode" == twomix* || "$mode" == twoboth* ]]; then export QROX_LIVE_MIX=1; fi
+              if [[ "$mode" == twoshared* || "$mode" == twoboth* ]]; then export QROX_LIVE_COLUMNS=1; fi
               if [[ "$mode" != plain ]]; then
                 export QROX_MTP="$model" QROX_MTP_VOCAB=8192 QROX_MTP_DRAFT=3
               fi
@@ -105,7 +111,7 @@ jobs:
               if [[ "$mode" == adaptive ]]; then export QROX_MTP_ADAPTIVE=1; fi
               if [[ "$mode" == full ]]; then unset QROX_MTP_VOCAB QROX_MTP_SPARSE_HISTORY; fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
-              grep -E '^(mtp_|threads=)' "$dir/$mode.log"
+              grep -E '^(mtp_|threads=|blocks=|prefill=|live_mix=|prompt_parallel=)' "$dir/$mode.log"
               grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
               diff -u "$dir/plain.ids" "$dir/$mode.ids"
             done

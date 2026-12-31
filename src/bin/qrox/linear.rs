@@ -62,6 +62,7 @@ fn rms4_stream_order() {
 }
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub static LIVE_MIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static HC_RMS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static MIX_STREAMS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static FUSE_GATE6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -300,6 +301,40 @@ impl Mix {
         let low = multiply::<N>(&self.down, &normed);
         self.finish(&normed, &low, false)
     }
+    #[cfg(feature = "runtime")]
+    fn mix_prefix<R: std::borrow::Borrow<Residual> + Sync>(
+        &self,
+        res: &[R; 6],
+        width: usize,
+        parallel: bool,
+    ) -> [Branch; 6] {
+        // A single temporal tile has no consumers for the padded suffix.
+        // Keep the six-slot interface used by the router and capture hooks.
+        macro_rules! prefix {
+            ($n:literal) => {{
+                let rows: &[R; $n] = res[..$n].try_into().unwrap();
+                let mut active = if parallel {
+                    self.mix_parallel(rows)
+                } else {
+                    self.mix(rows)
+                }
+                .into_iter();
+                std::array::from_fn(|_| {
+                    active.next().unwrap_or_else(|| Branch {
+                        input: [0.; 2048],
+                        inject: [0.; 4],
+                    })
+                })
+            }};
+        }
+        match width {
+            2 => prefix!(2),
+            3 => prefix!(3),
+            4 => prefix!(4),
+            5 => prefix!(5),
+            _ => unreachable!(),
+        }
+    }
     // Keep each stream's reduction order and quantization exactly as in mix().
     #[cfg(feature = "runtime")]
     fn mix6_parallel(
@@ -314,7 +349,7 @@ impl Mix {
         residual: &[impl std::borrow::Borrow<Residual> + Sync; N],
     ) -> [Branch; N] {
         const {
-            assert!(N == 1 || N == 6);
+            assert!(N >= 1 && N <= 6);
         }
         use rayon::prelude::*;
         let mut normed = vec![0.; 8192 * N];
@@ -364,6 +399,12 @@ impl Mix {
                 return self.finish(&normed, &low, true);
             }
             assert!(matvec(&self.down.blocks, &packed, out));
+        } else if N < 6 {
+            assert!(crate::parallel::matvec_tail(
+                &self.down.blocks,
+                &packed,
+                &mut low
+            ));
         } else {
             #[cfg(all(
                 feature = "runtime",
@@ -749,6 +790,25 @@ impl<A: Attention> Linear<A> {
         tap: &mut Tap<'_>,
     ) -> [Branch; 6] {
         let mix = |m: &Mix, res: &[R; 6]| {
+            #[cfg(feature = "runtime")]
+            if let Schedule::Tail {
+                projection_width,
+                parallel_mix,
+                finished,
+            } = _schedule
+            {
+                if (2..6).contains(&projection_width)
+                    && LIVE_MIX.get()
+                    && !m.both_widths()
+                    && finished == std::array::from_fn(|i| i >= projection_width)
+                {
+                    return m.mix_prefix(
+                        res,
+                        projection_width,
+                        parallel_mix && crate::parallel::active(),
+                    );
+                }
+            }
             #[cfg(feature = "runtime")]
             if matches!(
                 _schedule,
@@ -1477,6 +1537,38 @@ fn check_mix_streams(mix: &mut Mix) {
             reference.inject.map(f32::to_bits)
         );
     });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn mix_prefix_matches_full_tile() {
+    let (mix, _) = hc_fixture();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            let x = std::array::from_fn(|i| std::array::from_fn(|j| gdn::sample(i * 4 + j)));
+            for parallel in [false, true] {
+                let full = if parallel {
+                    mix.mix6_parallel(&x)
+                } else {
+                    mix.mix(&x)
+                };
+                for n in 2..6 {
+                    let actual = mix.mix_prefix(&x, n, parallel);
+                    for (a, b) in actual[..n].iter().zip(&full) {
+                        assert_eq!(a.inject.map(f32::to_bits), b.inject.map(f32::to_bits));
+                        assert!(a
+                            .input
+                            .iter()
+                            .zip(&b.input)
+                            .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+                    }
+                }
+            }
+        });
 }
 
 #[cfg(all(test, feature = "runtime"))]
