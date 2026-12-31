@@ -24,14 +24,15 @@ compare_pair=${QROX_COMPARE_MTP_PAIR_HEAD:-0}
 compare_groups=${QROX_COMPARE_MTP_GROUP_SPLIT:-0}
 compare_end=${QROX_COMPARE_MTP_END:-0}
 compare_projection=${QROX_COMPARE_GDN_PROJECTION:-0}
+compare_backoff=${QROX_COMPARE_MTP_BACKOFF:-0}
 check_mtp=0
-if [[ $compare_projection == 1 || $compare_end == 1 || $compare_groups == 1 || $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
+if [[ $compare_backoff == 1 || $compare_projection == 1 || $compare_end == 1 || $compare_groups == 1 || $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
 fi
 run_mode() (
     mode=$1
     unset QROX_MTP QROX_MTP_COARSE QROX_MTP_DRAFT
-    export QROX_MTP_ADAPTIVE=0 QROX_MTP_SHORT_KEY=0 QROX_MTP_HISTORY_TAIL=0 QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
+    export QROX_MTP_BACKOFF=0 QROX_MTP_ADAPTIVE=0 QROX_MTP_SHORT_KEY=0 QROX_MTP_HISTORY_TAIL=0 QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
     if [[ $check_mtp == 1 ]]; then
         unset QROX_MTP_MIN_GAP QROX_MTP_TAIL_GAP QROX_MTP_FIRST_GAP
     fi
@@ -53,6 +54,13 @@ run_mode() (
                 if [[ $mode == gate* ]]; then export QROX_FUSE_GATE34=1; fi
             fi
             if [[ $mode == reject* ]]; then export QROX_MTP_REJECT_HEAD=1; fi ;;
+        depth1|depth3|adaptive5|backoff5)
+            export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT="${mode: -1}"
+            export QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
+            export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1
+            export QROX_GDN_PREFIX=1 QROX_DRAFT_TRACE=1
+            if [[ $mode == adaptive5 ]]; then export QROX_MTP_ADAPTIVE=1; fi
+            if [[ $mode == backoff5 ]]; then export QROX_MTP_BACKOFF=1; fi ;;
         mtp_full3|mtp_keep3|mtp_prune3)
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
             if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
@@ -183,6 +191,12 @@ run_mode() (
             END {exit !ok}
         ' "$dir/log" || { echo "mode=$mode GDN path not exercised" >&2; exit 1; }
     fi
+    if [[ $mode == backoff5 ]]; then
+        grep -Eq '^mtp_backoff_calls=\[[1-9]' "$dir/log" || {
+            echo "missing MTP backoff verification counts" >&2
+            exit 1
+        }
+    fi
     if [[ $mode == mtp_proj* ]]; then
         grep '^mtp_calls=' "$dir/log" | cut -d']' -f1 > "$dir/projection"
         if [[ ! -f $dir/base_projection ]]; then cp "$dir/projection" "$dir/base_projection"; fi
@@ -227,9 +241,15 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ $compare_backoff == 1 ]]; then
+    for mode in plain depth1 depth3 adaptive5 backoff5 backoff5 adaptive5 depth3 depth1 plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_projection == 1 ]]; then
     for mode in plain mtp_proj0 mtp_proj256 mtp_proj512 mtp_proj8 \
                 mtp_proj8 mtp_proj512 mtp_proj256 mtp_proj0 plain; do
