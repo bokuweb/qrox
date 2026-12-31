@@ -2280,6 +2280,37 @@ pub fn verify_grouped<const N: usize>(
     verify_tiles(w, width, x, width * 6, q8::matvec6)
 }
 
+// Select once per vocabulary scan. Both ordinary decoding and speculative
+// verification use the same six-position projection until the first mismatch.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "dotprod"),
+    all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    )
+))]
+fn packed_head<const N: usize>(
+    x: &[Block],
+    count: usize,
+) -> impl Fn(&[Block], &mut [[f32; N]]) -> bool + Sync + use<N> {
+    assert_eq!(N, 6);
+    let (expand, chosen) = large_choice(x.len() / 6, count);
+    let expanded = EXPAND_Q8.get() || expand;
+    let packed = (!expanded).then(|| q8::packed::pack(x).collect::<Vec<_>>());
+    let wide = expanded.then(|| q8::packed::expand(x).collect::<Vec<_>>());
+    let kernel = chosen.unwrap_or_else(head_kernel);
+    move |tile, rows| {
+        let out = rows.as_flattened_mut().as_chunks_mut::<6>().0;
+        match &packed {
+            Some(p) => kernel(tile, p, out),
+            None => q8::packed::apply_expanded(tile, wide.as_ref().unwrap(), out),
+        }
+    }
+}
+
 pub fn reject_pair(w: &[Block], x: &[Block], draft: u64) -> std::io::Result<([u64; 2], usize)> {
     reject_prefix::<2>(w, x, &[draft])
 }
@@ -2293,7 +2324,6 @@ pub fn reject_prefix<const N: usize>(
     draft: &[u64],
 ) -> std::io::Result<([u64; N], usize)> {
     use std::io::ErrorKind;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     if !(2..=6).contains(&N) || draft.len() != N - 1 || x.is_empty() || !x.len().is_multiple_of(N) {
         return Err(ErrorKind::InvalidInput.into());
     }
@@ -2301,6 +2331,31 @@ pub fn reject_prefix<const N: usize>(
     if !w.len().is_multiple_of(width) {
         return Err(ErrorKind::InvalidInput.into());
     }
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "dotprod"),
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        )
+    ))]
+    if N == 6 && w.len() / width >= PACK_MIN_ROWS.get() {
+        return reject_tiles(w, x, draft, packed_head(x, w.len() / width));
+    }
+    reject_tiles(w, x, draft, |tile, rows| q8::matvec_columns(tile, x, rows))
+}
+
+fn reject_tiles<const N: usize>(
+    w: &[Block],
+    x: &[Block],
+    draft: &[u64],
+    full: impl Fn(&[Block], &mut [[f32; N]]) -> bool + Sync,
+) -> std::io::Result<([u64; N], usize)> {
+    use std::io::ErrorKind;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let width = x.len() / N;
     let count = w.len() / width;
     let mut thresholds = [0.; N];
     for (i, &id) in draft.iter().enumerate() {
@@ -2309,7 +2364,7 @@ pub fn reject_prefix<const N: usize>(
         }
         let start = id as usize * width;
         let mut target = [[0.; N]];
-        if !q8::matvec_columns(&w[start..start + width], x, &mut target) {
+        if !full(&w[start..start + width], &mut target) {
             return Err(ErrorKind::InvalidInput.into());
         }
         thresholds[i] = target[0][i];
@@ -2325,7 +2380,7 @@ pub fn reject_prefix<const N: usize>(
         let rows = &mut rows[..len];
         let cols = live.load(Relaxed);
         let ok = match cols {
-            c if c == N => q8::matvec_columns(tile, x, rows),
+            c if c == N => full(tile, rows),
             1 => q8::matvec_prefix::<1, N>(tile, &x[..width], rows),
             2 => q8::matvec_prefix::<2, N>(tile, &x[..2 * width], rows),
             3 => q8::matvec_prefix::<3, N>(tile, &x[..3 * width], rows),
@@ -2394,6 +2449,44 @@ fn reject_prefix_matches_all_first_mismatch_positions() {
     check::<4>();
     check::<5>();
     check::<6>();
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "dotprod"),
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        )
+    ))]
+    {
+        let old = PACK_MIN_ROWS.replace(0);
+        let expand = EXPAND_Q8.replace(false);
+        let mut state = 123u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state
+        };
+        let mut block = || Block {
+            scale: (0x1800u16 + (next() % 8192) as u16).to_le_bytes(),
+            values: std::array::from_fn(|_| (next() >> 24) as i8),
+        };
+        let w: Vec<_> = (0..257 * 64).map(|_| block()).collect();
+        let x: Vec<_> = (0..6 * 64).map(|_| block()).collect();
+        let mut reference = [[0.; 6]; 257];
+        assert!(q8::matvec_columns(&w, &x, &mut reference));
+        for expanded in [false, true] {
+            EXPAND_Q8.set(expanded);
+            check::<6>();
+            let project = packed_head::<6>(&x, 257);
+            let mut actual = [[0.; 6]; 257];
+            assert!(project(&w[..64], &mut actual[..1]));
+            assert!(project(&w[64..], &mut actual[1..]));
+            assert_eq!(actual, reference);
+        }
+        EXPAND_Q8.set(expand);
+        PACK_MIN_ROWS.set(old);
+    }
 }
 
 #[test]
@@ -2492,18 +2585,7 @@ pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64;
         )
     ))]
     if w.len() / width >= PACK_MIN_ROWS.get() {
-        let (expand, chosen) = large_choice(width, w.len() / width);
-        if EXPAND_Q8.get() || expand {
-            let p: Vec<_> = q8::packed::expand(x).collect();
-            return winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
-                q8::packed::apply_expanded(tile, &p, y.as_flattened_mut().as_chunks_mut::<6>().0)
-            });
-        }
-        let p: Vec<_> = q8::packed::pack(x).collect();
-        let kernel = chosen.unwrap_or_else(head_kernel);
-        return winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
-            kernel(tile, &p, y.as_flattened_mut().as_chunks_mut::<6>().0)
-        });
+        return winners::<N, 256>(w, width, packed_head(x, w.len() / width));
     }
     winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
         q8::matvec6(tile, x, y.as_flattened_mut().as_chunks_mut::<6>().0)
