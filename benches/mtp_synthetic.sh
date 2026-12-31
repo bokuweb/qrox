@@ -55,6 +55,11 @@ trap 'rm -rf "$dir"' EXIT
   model="$dir/synthetic-00001-of-00002.gguf"
   python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
   export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
+  if [[ "$mixed" == true && "${MTP_HISTORY:-false}" == true ]]; then
+    cargo test --release --locked --bin qrox prior_draft_resynchronizes_only_on_a_unique_suffix | grep 'prior_draft_resynchronizes_only_on_a_unique_suffix .* ok'
+    bash benches/prior.sh "$model" "$dir/input"
+    exit 0
+  fi
   modes=(plain fixed1 live1 live3 fixed3 fixed5 adaptive liveauto coarse3 coarse1 coarseauto coarseprobe two1 twomix1 twoboth1 twoshared1 two3 twoboth3)
   if [[ "${MTP_DUAL:-false}" == true ]]; then
     cargo test --release --locked --lib dual_matches_columns | grep 'dual_matches_columns .* ok'

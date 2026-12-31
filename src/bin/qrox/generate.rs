@@ -3440,6 +3440,37 @@ fn replay_example() {
     }
 }
 
+// A previous completion can propose tokens for a revision. Never put
+// its tokens in the prompt or KV cache without ordinary verification.
+fn prior_draft(prior: &[u64], generated: &[u64]) -> Option<[u64; 5]> {
+    if generated.is_empty() {
+        return None;
+    }
+    if prior.starts_with(generated) {
+        return prior.get(generated.len()..)?.first_chunk().copied();
+    }
+    // After an insertion or deletion, require an unambiguous anchor.
+    let anchor = generated.last_chunk::<4>()?;
+    let mut matches = prior.windows(4).enumerate().filter(|(_, w)| *w == anchor);
+    let (at, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    prior[at + 4..].first_chunk().copied()
+}
+
+#[test]
+fn prior_draft_resynchronizes_only_on_a_unique_suffix() {
+    let prior = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    assert_eq!(prior_draft(&prior, &[1]), Some([2, 3, 4, 5, 6]));
+    assert_eq!(prior_draft(&prior, &[99, 2, 3, 4, 5]), Some([6, 7, 8, 9, 10]));
+    assert_eq!(prior_draft(&prior, &[2, 3, 4, 5]), Some([6, 7, 8, 9, 10]));
+    assert_eq!(prior_draft(&prior, &[2, 3, 4]), None);
+    assert_eq!(prior_draft(&prior, &[3, 4, 5, 6]), None);
+    assert_eq!(prior_draft(&[1; 12], &[2, 1, 1, 1, 1]), None);
+    assert_eq!(prior_draft(&prior, &[]), None);
+}
+
 // Match the longest recent suffix. Overlap allows short periodic continuations.
 // Only consider complete continuations already observed in the committed context.
 // A nearer, incomplete occurrence is evidence of ambiguity, never padding.
@@ -6901,6 +6932,16 @@ impl Model {
             (execution.ple_cache && execution.parallel_ple).then(ple::ProjectionCache::default);
         let mut states: [ple::State; 6] = Default::default();
         let mut seq = ids.to_vec();
+        let prior = match std::env::var_os("QROX_PRIOR_IDS") {
+            Some(path) if execution.lookup_first && N == 1 => {
+                let mut rows = tokens(&std::fs::read_to_string(path)?, 1)?;
+                println!("prior_draft_tokens={}", rows[0].len());
+                rows.pop()
+            }
+            Some(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "QROX_PRIOR_IDS requires QROX_LOOKUP=1 and one sequence")),
+            None => None,
+        };
         let prompt = ids.iter().map(Vec::len).min().unwrap();
         let mut offsets: [usize; N] = std::array::from_fn(|i| ids[i].len() - prompt);
         let start = Instant::now();
@@ -7277,6 +7318,11 @@ impl Model {
                         let input = &ids[i];
                         let waiting = pos < cooldown;
                         let generated = &row[input.len()..];
+                        if !waiting {
+                            if let Some(next) = prior.as_ref().and_then(|p| prior_draft(p, generated)) {
+                                return Some(next);
+                            }
+                        }
                         for p in [
                             examples[i].as_ref(),
                             plans[i].as_ref(),

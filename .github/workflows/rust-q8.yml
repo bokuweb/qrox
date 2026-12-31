@@ -131,6 +131,7 @@ jobs:
           MTP_PLE: ${{ inputs.mtp_ple }}
           MTP_READS: ${{ inputs.mtp_reads }}
           MTP_ROUTER: ${{ inputs.mtp_router }}
+          MTP_HISTORY: ${{ inputs.mtp_history }}
           MTP_SEED: ${{ inputs.mtp_seed }}
           MTP_SUFFIX: ${{ inputs.mtp_suffix }}
           MTP_YMM: ${{ inputs.mtp_ymm }}
