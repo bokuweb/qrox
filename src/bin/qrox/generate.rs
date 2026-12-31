@@ -5953,6 +5953,7 @@ impl Model {
         let mut short_probe_time = Duration::ZERO;
         let mut short_head_time = Duration::ZERO;
         let mut probe_time = Duration::ZERO;
+        let mut trimmed_heads = [(0usize, Duration::ZERO); 3];
         let mut extended_head_time = Duration::ZERO;
         let mut extended_calls = 0usize;
         let mut extended_positions = 0usize;
@@ -6879,6 +6880,7 @@ impl Model {
                             {
                                 // Preserve six-way mixing and candidate offsets. Only
                                 // the prefix up to the commit budget can be read.
+                                let started = trace.then(Instant::now);
                                 let mixed = self.head.mix(&inputs);
                                 let packed: Vec<_> = mixed[..live]
                                     .iter()
@@ -6902,6 +6904,11 @@ impl Model {
                                         )?,
                                     ),
                                     _ => unreachable!(),
+                                }
+                                if let Some(start) = started {
+                                    let (calls, elapsed) = &mut trimmed_heads[live - 2];
+                                    *calls += 1;
+                                    *elapsed += start.elapsed();
                                 }
                                 ids
                             } else if let (1, true, Some(compact)) =
@@ -7216,6 +7223,15 @@ impl Model {
                 "ple_hits={} ple_misses={} ple_passes={}",
                 cache.hits, cache.misses, cache.passes
             );
+        }
+        if trace {
+            for (index, (calls, elapsed)) in trimmed_heads.into_iter().enumerate() {
+                println!(
+                    "trimmed_head_width={} calls={calls} total_ms={:.3}",
+                    index + 2,
+                    ms(elapsed)
+                );
+            }
         }
         if trace && short_calls > 0 {
             println!("probe6_calls={short_calls} probe6_saved_positions={short_saved} probe6_fallback={short_fallback} probe6_ms={:.3} probe6_head_ms={:.3}",ms(short_probe_time),ms(short_head_time));
