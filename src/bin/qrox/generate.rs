@@ -6028,6 +6028,11 @@ impl Model {
         let mut short_probe_time = Duration::ZERO;
         let mut short_head_time = Duration::ZERO;
         let mut probe_time = Duration::ZERO;
+        let mut mtp_verify = Duration::ZERO;
+        let mut mtp_logits = Duration::ZERO;
+        let mut mtp_recovery = Duration::ZERO;
+        let mut mtp_committed = 0usize;
+        let mut mtp_replayed = 0usize;
         let mut trimmed_heads = [(0usize, Duration::ZERO); 3];
         let mut extended_head_time = Duration::ZERO;
         let mut extended_calls = 0usize;
@@ -6792,7 +6797,7 @@ impl Model {
                 }
                 continue;
             }
-            let verify_start = (trace && learned_batch).then(Instant::now);
+            let verify_start = ((trace || mtp.is_some()) && learned_batch).then(Instant::now);
             let tile = self.tile::<N, N>(pass, pos, end)?;
             if let Some((state, w)) = &mut mtp {
                 state.record(pos, tile.iter().map(|(x, _)| x[0]));
@@ -7104,6 +7109,11 @@ impl Model {
                 // The last verified batch has no rollback, but still contributes
                 // to the cost per committed token. Include setup in the total.
                 let head_end = verify_start.map(|_| Instant::now());
+                if let (Some(start), Some(end), true) = (verify_start, head_end, mtp.is_some()) {
+                    mtp_verify += timer - start;
+                    mtp_logits += end - timer;
+                    mtp_committed += keep[0];
+                }
                 let report_batch = |recovery: Duration| {
                     if let (Some((start, proposal)), Some(verify), Some(end)) =
                         (proposal_time, verify_start, head_end)
@@ -7221,6 +7231,9 @@ impl Model {
                         recovered += keep[i];
                         continue;
                     }
+                    if learned_batch && mtp.is_some() {
+                        mtp_replayed += keep[i];
+                    }
                     replayed += keep[i];
                     self.tile::<1, N>(
                         Pass {
@@ -7246,6 +7259,9 @@ impl Model {
                 }
                 let recovery_elapsed = now.elapsed();
                 recovery_time += recovery_elapsed;
+                if learned_batch && mtp.is_some() {
+                    mtp_recovery += recovery_elapsed;
+                }
                 report_batch(recovery_elapsed);
                 if learned_batch && execution.adaptive_pause {
                     learned_resume = pos + pause.observe(Some(advance));
@@ -7314,8 +7330,11 @@ impl Model {
             }
             println!("six12_wide_retries={wide_retries}");
         }
+        let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if let Some((state, _)) = &mtp {
             state.report();
+            println!("mtp_committed={mtp_committed} mtp_replayed={mtp_replayed} mtp_target_ms={:.2} mtp_logits_ms={:.2} mtp_recovery_ms={:.2}",
+                ms(mtp_verify), ms(mtp_logits), ms(mtp_recovery));
         }
         if let Some(d) = draft {
             d.report();
@@ -7336,7 +7355,6 @@ impl Model {
                 }
             }
         }
-        let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if execution.draft_overlap {
             println!("draft_overlap_fills={overlap_fills}");
         }
