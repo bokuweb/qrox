@@ -248,6 +248,7 @@ pub(crate) fn run() -> Result<()> {
         match std::env::var("QROX_PROBE_Q6_PAIR").as_deref() {
             Ok("1") => Some("qrox-pair"),
             Ok("all") => Some("qrox-pair-all"),
+            Ok("down") => Some("qrox-pair-down"),
             Ok("fold") => Some("qrox-pair-fold"),
             _ => None,
         }
@@ -339,7 +340,9 @@ pub(crate) fn run() -> Result<()> {
                 } else {
                     cmd.env(
                         "QROX_RUST_EXPERT",
-                        if variant == "qrox-pair-fold" {
+                        if variant == "qrox-pair-down" {
+                            "56-pair-down"
+                        } else if variant == "qrox-pair-fold" {
                             "56-pair-fold"
                         } else if variant == "qrox-pair-all" {
                             "56-pair-all"
@@ -463,6 +466,7 @@ fn pair_observed(markers: &Value, variant: &str) -> bool {
             .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)))
     };
     match variant {
+        "qrox-pair-down" => seen(PAIR) && seen(FOLD),
         "qrox-pair-fold" => seen(FOLD),
         "qrox-pair-all" => seen(PAIR) && seen(PAIR5),
         "qrox-pair" => seen(PAIR),
@@ -490,4 +494,10 @@ fn pair_requires_execution() {
     assert!(pair_observed(&folded, "qrox-pair-fold"));
     assert!(!pair_observed(&folded, "qrox-pair"));
     assert!(!pair_observed(&q6, "qrox-pair-fold"));
+    assert!(!pair_observed(&q6, "qrox-pair-down"));
+    assert!(!pair_observed(&folded, "qrox-pair-down"));
+    assert!(pair_observed(
+        &log_paths(format!("{FOLD}\n{PAIR}").as_bytes()).unwrap(),
+        "qrox-pair-down"
+    ));
 }

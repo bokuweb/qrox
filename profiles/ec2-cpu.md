@@ -138,3 +138,17 @@ Q6_K の補正を先に計算する版は同じコマンドで `QROX_PROBE_Q6_PA
 標準、56、56-pair-fold（記録名 `qrox-pair-fold`）を比較する。
 通常のペア版のログだけでは成功扱いにせず、`QROX_Q6_PAIR_FOLD active` を必須とする。
 このログは測定中に一度以上ペア処理を実行したことを示す。単独入力には適用されない。
+
+down だけを変更する場合は `QROX_PROBE_Q6_PAIR=down` を指定する。
+`qrox-pair-down` は gate/up の `QROX_Q6_PAIR active` と down の
+`QROX_Q6_PAIR_FOLD active` の両方が記録された場合だけ計測成功とする。
+
+公開可能な合成入力を使い、通常配置の qrox サーバーを `QROX_ROUTES=eight` 付きで
+別途起動すると、8 位置分の Expert 番号が標準エラーに記録される。記録はタイミング測定と分ける。
+8 位置には入力処理も含み得るので、同時リクエスト数を意味しない。
+次の再生には最低 8 レコード必要。重みと入力値は合成し、記録の選択順だけを使う。
+
+```sh
+python3 capture_six.py build/eight.log build/eight.routes --width 8
+PROFILE_EIGHT=build/eight.routes PROFILE_PAIR_DOWN=1 bash benches/q6_pair.sh 4 96
+```
