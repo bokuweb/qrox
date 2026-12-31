@@ -239,8 +239,7 @@ struct Execution {
     learned: bool,
     // Tokens drafted per verification by the MTP layer. Zero disables it.
     mtp: usize,
-    mtp_prefix_pct: u8,
-    mtp_first_pct: u8,
+    mtp_confidence: mtp::Confidence,
     mtp_tail_pause: bool,
     adaptive_mtp: bool,
     mtp_backoff: bool,
@@ -1103,6 +1102,11 @@ pub fn run(
             .collect::<io::Result<Vec<_>>>()
     };
     let prefix_pct = percentages("QROX_MTP_PREFIX_PCT")?;
+    let keep_pct = if std::env::var_os("QROX_MTP_KEEP_PCT").is_some() {
+        percentages("QROX_MTP_KEEP_PCT")?
+    } else {
+        prefix_pct.clone()
+    };
     let first_pct = percentages("QROX_MTP_FIRST_PCT")?;
     let mtp_tail_pause = flags("QROX_MTP_TAIL_PAUSE", "0")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
@@ -1764,7 +1768,9 @@ pub fn run(
             return Err(invalid());
         }
         let mtp_prefix_pct = prefix_pct[round % prefix_pct.len()];
+        let mtp_keep_pct = keep_pct[round % keep_pct.len()];
         let mtp_first_pct = first_pct[round % first_pct.len()];
+        let mtp_confidence = mtp::Confidence::new(mtp_first_pct, mtp_keep_pct, mtp_prefix_pct)?;
         if (mtp_prefix_pct > 0 && mtp < 2)
             || ((mtp_prefix_pct > 0 || mtp_first_pct > 0)
                 && (mtp == 0
@@ -1775,10 +1781,10 @@ pub fn run(
             return Err(invalid());
         }
         println!("mtp_prefix_pct={mtp_prefix_pct}");
+        println!("mtp_keep_pct={mtp_keep_pct}");
         println!("mtp_first_pct={mtp_first_pct}");
         let execution = Execution {
-            mtp_prefix_pct,
-            mtp_first_pct,
+            mtp_confidence,
             mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
             mtp_backoff: backoff,
             mtp_cost_guard: cost_guard,
@@ -7189,7 +7195,7 @@ impl Model {
             cache.share_values = execution.share_values;
             cache.serial = !execution.qsa_parallel;
             cache.reserve_to(prompt + count);
-            (mtp::State::new(cache, execution.mtp_tail_pause && execution.mtp_prefix_pct > 0), w)
+            (mtp::State::new(cache, execution.mtp_tail_pause && execution.mtp_confidence.tail_enabled()), w)
         });
         let mut window = DraftWindow::new(N == 1 && execution.draft36, execution.retry);
         let mut replayed = 0;
@@ -7518,8 +7524,7 @@ impl Model {
                                 &seq[0],
                                 pos,
                                 mtp_limit.min(remaining - 1),
-                                execution.mtp_prefix_pct,
-                                execution.mtp_first_pct,
+                                execution.mtp_confidence,
                                 execution.probe_head.then_some(&mut candidates),
                                 |seed| {
                                     let min = execution.mtp_copy_min;

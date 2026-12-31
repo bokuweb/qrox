@@ -15,22 +15,41 @@ export QROX_MMAP_Q8=1 QROX_MTP="$model" QROX_MTP_COARSE=2
 export QROX_MTP_DRAFT=0,0,1,2,5,5,2,1,0 QROX_DRAFT_TRACE=1 QROX_MTP_END=1
 export QROX_MTP_FIRST_PCT=0,0,0,0,40,40,0,0,0 QROX_MTP_PREFIX_PCT=0,0,0,0,80,80,0,0,0
 expected=6
-case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_HEAD_COLUMNS:-0} in
-    0,0,0) ;;
-    0,0,1)
+case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_HEAD_COLUMNS:-0},${QROX_COMPARE_KEEP_PCT:-0} in
+    0,0,0,0) ;;
+    0,0,0,1|0,0,0,2|0,0,0,3)
+        expected=8
+        export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
+        export QROX_MTP_FIRST_PCT=0,40,40,40,40,40,40,40,40
+        export QROX_MTP_PREFIX_PCT=0,80,80,80,80,80,80,80,80
+        if [[ $QROX_COMPARE_KEEP_PCT == 1 ]]; then
+            export QROX_MTP_KEEP_PCT=0,80,40,40,80,40,80,80,40
+        elif [[ $QROX_COMPARE_KEEP_PCT == 3 ]]; then
+            # Fixed one-token draft vs confidence-limited drafts, same expert layout.
+            export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
+            export QROX_MTP_DRAFT=0,1,5,5,1,5,1,1,5
+            export QROX_MTP_FIRST_PCT=0,0,40,40,0,40,0,0,40
+            export QROX_MTP_PREFIX_PCT=0,0,95,95,0,95,0,0,95
+            export QROX_MTP_KEEP_PCT=0,0,80,80,0,80,0,0,80
+        else
+            export QROX_MTP_PREFIX_PCT=0,80,95,95,80,95,80,80,95
+            export QROX_MTP_KEEP_PCT=0,80,80,80,80,80,80,80,80
+        fi
+        ;;
+    0,0,1,0)
         expected=8
         export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
         export QROX_MTP_FIRST_PCT=0,40,40,40,40,40,40,40,40
         export QROX_MTP_PREFIX_PCT=0,80,80,80,80,80,80,80,80
         export QROX_MTP_REJECT_HEAD=0 QROX_DRAFT_HEAD_COLUMNS=0,0,1,1,0,1,0,0,1
         ;;
-    0,1,0)
+    0,1,0,0)
         expected=8
         export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
         export QROX_MTP_FIRST_PCT=0,40,40,40,40,40,40,40,40
         export QROX_MTP_PREFIX_PCT=0,80,60,70,90,90,70,60,80
         ;;
-    1,0,0)
+    1,0,0,0)
         expected=8
         export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
         export QROX_MTP_FIRST_PCT=0,40,40,40,40,40,40,40,40
@@ -67,7 +86,13 @@ if [[ -n ${QROX_EXPECT_IDS:-} ]]; then
     ' "$QROX_EXPECT_IDS" "$log" || { echo "external greedy ID check failed" >&2; exit 1; }
     echo "baseline_ids_matched=$QROX_PREDICT"
 fi
-awk -v expected="$expected" -v count="$QROX_PREDICT" '
+awk -v expected="$expected" -v count="$QROX_PREDICT" -v check="${QROX_COMPARE_KEEP_PCT:-0}" '
+BEGIN {
+    split(ENVIRON["QROX_MTP_KEEP_PCT"], keep, ",")
+    split(ENVIRON["QROX_MTP_PREFIX_PCT"], prefix, ",")
+}
+check && /^mtp_keep_pct=/ { if ($0 != "mtp_keep_pct=" keep[++kc]) bad = 1 }
+check && /^mtp_prefix_pct=/ { if ($0 != "mtp_prefix_pct=" prefix[++pc]) bad = 1 }
 /^seq=0 ids=/ {
     if (++n == 1) ref = $0
     if ($0 != ref || split($0, ids, ",") != count) bad = 1
@@ -92,6 +117,6 @@ awk -v expected="$expected" -v count="$QROX_PREDICT" '
     reports++
 }
 /^threads=/ { runs++ }
-END { if (n != 9 || runs != 9 || reports != expected || bad) exit 1 }
+END { if (n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(mtp_prefix_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"

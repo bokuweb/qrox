@@ -14,6 +14,53 @@ const LAYER: u32 = 40;
 /// The layer has no calibrated margins. Pass every margin threshold instead.
 pub(super) const UNSCORED: [f32; 5] = [1e6; 5];
 
+// Verifying an already scored token costs one extra target column. Starting
+// another draft also requires an MTP forward pass and a vocabulary search.
+#[derive(Clone, Copy)]
+pub(super) struct Confidence {
+    first: f32,
+    keep: f32,
+    extend: f32,
+}
+
+impl Confidence {
+    pub fn new(first: u8, keep: u8, extend: u8) -> io::Result<Self> {
+        if keep > extend || extend > 100 || first > 100 {
+            return Err(invalid());
+        }
+        let [first, keep, extend] = [first, keep, extend].map(|x| f32::from(x) / 100.);
+        Ok(Self {
+            first,
+            keep,
+            extend,
+        })
+    }
+
+    pub fn tail_enabled(self) -> bool {
+        self.extend > 0.
+    }
+
+    fn thresholds(self, first: bool, prefix: f32) -> (bool, bool) {
+        let floor = if first { self.first } else { self.keep };
+        (prefix < floor, prefix >= self.extend)
+    }
+}
+
+#[test]
+fn scored_tail_can_stop_without_being_discarded() {
+    let policy = Confidence::new(40, 80, 95).unwrap();
+    assert_eq!(policy.thresholds(true, 0.40), (false, false));
+    assert_eq!(policy.thresholds(false, 0.79), (true, false));
+    assert_eq!(policy.thresholds(false, 0.80), (false, false));
+    assert_eq!(policy.thresholds(false, 0.95), (false, true));
+    assert!(Confidence::new(0, 95, 80).is_err());
+    let original = Confidence::new(40, 80, 80).unwrap();
+    for i in 0..=100 {
+        let p = i as f32 / 100.;
+        assert_eq!(original.thresholds(false, p), (i < 80, i >= 80));
+    }
+}
+
 pub(super) struct Weights {
     enorm: Vec<f32>,
     hnorm: Vec<f32>,
@@ -545,8 +592,7 @@ impl State {
         tokens: &[u64],
         pos: usize,
         depth: usize,
-        prefix_pct: u8,
-        first_pct: u8,
+        confidence: Confidence,
         mut candidates: Option<&mut Vec<usize>>,
         mut copy_tail: impl FnMut(&[u64]) -> bool,
     ) -> io::Result<Option<([u64; 5], usize)>> {
@@ -555,13 +601,13 @@ impl State {
         let pages = draft_rows(w.vocab, &tokens[..=pos], w.sparse_history);
         let mut head = Duration::ZERO;
         let mut prefix = 1.;
-        let floor = f32::from(prefix_pct) / 100.;
         let mut first = true;
         let mut bypass = false;
         let mut prune = false;
         let mut seed = [0; 5];
         let mut scored = 0;
-        let pause = prefix_pct > 0 && self.pause.as_ref().is_some_and(|p| p.remaining > 0);
+        let pause =
+            confidence.tail_enabled() && self.pause.as_ref().is_some_and(|p| p.remaining > 0);
         let mut skipped = false;
         let (mut ids, used) = self.chain(
             w,
@@ -578,21 +624,20 @@ impl State {
                     x,
                     pages.as_deref(),
                     rank_gap,
-                    (prefix_pct > 0 || (first && first_pct > 0)).then_some(&mut prefix),
+                    (confidence.tail_enabled() || (first && confidence.first > 0.))
+                        .then_some(&mut prefix),
                     candidates.take(),
                 )?;
                 head += now.elapsed();
-                bypass = first
-                    && (gap.is_some_and(|g| g < w.first_gap)
-                        || prefix < f32::from(first_pct) / 100.);
+                let (weak, extend_prefix) = confidence.thresholds(first, prefix);
+                bypass = first && (gap.is_some_and(|g| g < w.first_gap) || weak);
                 // The first-token threshold is independent of tail pruning.
                 // Later weak guesses become the verifier's correction slot.
-                prune = !first && (prefix < floor || gap.is_some_and(|g| g < w.tail_gap));
+                prune = !first && (weak || gap.is_some_and(|g| g < w.tail_gap));
                 first = false;
                 seed[scored] = id;
                 scored += 1;
-                let more =
-                    !bypass && !prune && prefix >= floor && gap.is_none_or(|g| g >= w.min_gap);
+                let more = !bypass && !prune && extend_prefix && gap.is_none_or(|g| g >= w.min_gap);
                 let extend = more && can_extend && !copy_tail(&seed[..scored]);
                 skipped = extend && scored == 1 && pause;
                 Ok((id, extend && !skipped))
