@@ -28,6 +28,19 @@ pub(super) struct Weights {
     vocab: usize,
     sparse_history: bool,
     min_gap: f32,
+    first_gap: f32,
+}
+
+fn gap_setting(key: &str) -> io::Result<f32> {
+    Ok(match std::env::var(key) {
+        Ok(v) => v
+            .parse::<f32>()
+            .ok()
+            .filter(|x| x.is_finite() && *x >= 0.)
+            .ok_or_else(invalid)?,
+        Err(std::env::VarError::NotPresent) => 0.,
+        _ => return Err(invalid()),
+    })
 }
 
 fn norm(x: &mut [f32], w: &[f32]) {
@@ -103,15 +116,8 @@ impl Weights {
             router: crate::moe::load_router(r, idx, LAYER)?,
             shared: Shared::load(idx, r, LAYER)?,
             head: Mix::load_output(idx, r, &format!("blk.{LAYER}.nextn.hc_head"))?,
-            min_gap: match std::env::var("QROX_MTP_MIN_GAP") {
-                Ok(v) => v
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|x| x.is_finite() && *x >= 0.)
-                    .ok_or_else(invalid)?,
-                Err(std::env::VarError::NotPresent) => 0.,
-                _ => return Err(invalid()),
-            },
+            min_gap: gap_setting("QROX_MTP_MIN_GAP")?,
+            first_gap: gap_setting("QROX_MTP_FIRST_GAP")?,
             sparse_history: match std::env::var("QROX_MTP_SPARSE_HISTORY").as_deref() {
                 Ok("1") => true,
                 Ok("0") | Err(std::env::VarError::NotPresent) => false,
@@ -233,8 +239,8 @@ impl Weights {
         model: &Model,
         x: &Residual,
         pages: Option<&[Page]>,
-        can_extend: bool,
-    ) -> io::Result<(u64, bool)> {
+        rank_gap: bool,
+    ) -> io::Result<(u64, Option<f32>)> {
         let [b] = self.head.mix(std::array::from_ref(x));
         let q: Vec<_> = b
             .input
@@ -245,24 +251,24 @@ impl Weights {
             .collect();
         // Packed heads may own the only copy of the vocabulary matrix.
         if let (None, Some(head)) = (pages, model.mtp_coarse.as_ref()) {
-            if can_extend && self.min_gap > 0. {
+            if rank_gap {
                 if let crate::coarse::Proposal::Two(shortlist) = head {
                     let (id, gap) = shortlist.rank::<true>(&model.out.blocks, &q)?;
-                    return Ok((id, gap >= self.min_gap));
+                    return Ok((id, Some(gap)));
                 }
             }
-            return head.propose(&model.out.blocks, &q).map(|id| (id, true));
+            return head.propose(&model.out.blocks, &q).map(|id| (id, None));
         }
         match pages {
             Some(pages) if !model.out.blocks.is_empty() => {
-                if can_extend && self.min_gap > 0. {
+                if rank_gap {
                     let (id, gap) = scan_pages::<true>(&model.out.blocks, &q, pages)?;
-                    Ok((id, gap >= self.min_gap))
+                    Ok((id, Some(gap)))
                 } else {
-                    best_page(&model.out.blocks, &q, pages).map(|id| (id, true))
+                    best_page(&model.out.blocks, &q, pages).map(|id| (id, None))
                 }
             }
-            _ => Ok((model.tiled_greedy::<1>(&q)?[0], true)),
+            _ => Ok((model.tiled_greedy::<1>(&q)?[0], None)),
         }
     }
 }
@@ -387,6 +393,7 @@ pub(super) struct State {
     head_rows: usize,
     calls: usize,
     saved_steps: usize,
+    bypassed: usize,
     accepted: [usize; 5],
 }
 
@@ -403,6 +410,7 @@ impl State {
             head_rows: 0,
             calls: 0,
             saved_steps: 0,
+            bypassed: 0,
             accepted: [0; 5],
         }
     }
@@ -465,11 +473,13 @@ impl State {
         tokens: &[u64],
         pos: usize,
         depth: usize,
-    ) -> io::Result<([u64; 5], usize)> {
+    ) -> io::Result<Option<([u64; 5], usize)>> {
         self.advance(w, &model.idx, r, tokens, pos)?;
         let start = Instant::now();
         let pages = draft_rows(w.vocab, &tokens[..=pos], w.sparse_history);
         let mut head = Duration::ZERO;
+        let mut first = true;
+        let mut bypass = false;
         let (ids, used) = self.chain(
             w,
             tokens[pos],
@@ -477,9 +487,12 @@ impl State {
             |id| model.idx.token(r, id),
             |x, can_extend| {
                 let now = Instant::now();
-                let result = w.next(model, x, pages.as_deref(), can_extend);
+                let rank_gap = (first && w.first_gap > 0.) || (can_extend && w.min_gap > 0.);
+                let (id, gap) = w.next(model, x, pages.as_deref(), rank_gap)?;
                 head += now.elapsed();
-                result
+                bypass = first && gap.is_some_and(|g| g < w.first_gap);
+                first = false;
+                Ok((id, !bypass && gap.is_none_or(|g| g >= w.min_gap)))
             },
         )?;
         self.draft += start.elapsed();
@@ -493,7 +506,14 @@ impl State {
                     p.iter().map(|page| page.mask.count_ones() as usize).sum()
                 });
         self.calls += 1;
-        Ok((ids, used))
+        // The first cache row is committed context even on a bypass.
+        // The scalar trunk will record its residual at this same position.
+        if bypass {
+            self.bypassed += 1;
+            Ok(None)
+        } else {
+            Ok(Some((ids, used)))
+        }
     }
 
     fn chain(
@@ -540,6 +560,7 @@ impl State {
     }
 
     pub fn report(&self) {
+        println!("mtp_first_bypassed={}", self.bypassed);
         println!("mtp_gap_saved_steps={}", self.saved_steps);
         println!(
             "mtp_head_rows={} mtp_head_ms={:.2} mtp_non_head_ms={:.2}",
@@ -640,6 +661,7 @@ mod tests {
             vocab: V,
             sparse_history: false,
             min_gap: 0.,
+            first_gap: 0.,
         }
     }
 

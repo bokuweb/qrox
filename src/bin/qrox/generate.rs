@@ -6592,7 +6592,7 @@ impl Model {
                     if !retry_extended && predictions.is_none() && pos >= learned_resume {
                         let proposal_start = trace.then(Instant::now);
                         let proposal = if let Some((state, weights)) = mtp.as_mut() {
-                            let (ids, used) = state.propose(
+                            let draft = state.propose(
                                 weights,
                                 self,
                                 r,
@@ -6600,8 +6600,10 @@ impl Model {
                                 pos,
                                 mtp_limit.min(remaining - 1),
                             )?;
-                            mtp_depth = used;
-                            Some((ids, mtp::UNSCORED))
+                            draft.map(|(ids, used)| {
+                                mtp_depth = used;
+                                (ids, mtp::UNSCORED)
+                            })
                         } else if let (Some(state), Some(weights)) =
                             (draft.as_mut(), self.drafter.as_ref())
                         {
