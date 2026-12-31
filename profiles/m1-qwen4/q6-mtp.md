@@ -117,8 +117,7 @@ There is no stable advantage over ordinary Rust decode in these tests.
 この診断の出力は生成性能・精度の集計から除外する。
 
 各層単独の相対 L2 誤差が最大だったのは23層目 (0始まり、0.00439)。
-標準側の KV を F32 に変更しても残差ファイルは同一だった。
-Flash Attention の直前でも K/V を半精度化するため。
+以前の KV 型の比較は保存済みの残差とログの対応が不明なため撤回。
 `QROX_QSA_FLASH_INPUTS=1` は qrox の正規化・回転後の Q/K と V を
 半精度へ丸め、保持と集計は引き続き F32 で行う。通常の累積誤差は
 最終層で 0.06822 → 0.06480。23層単独では 0.00566 に増えた。
@@ -301,3 +300,24 @@ QROX_GDN_PREFIX=1 target/release/qrox "$model" --generate profiles/m1-qwen4/stor
 別試行でQSAの値を逐次加算し、最大値更新時に累積値も正規化し直す方式を試作。
 256出力で標準版との差は通常丸め・偶数丸めとも72番目から。QSA attention時間は
 通常丸めの2回平均で907→959 ms。試作を外して再ビルドし、従来方式を維持した。
+
+### Flash Attention の参照条件を固定した再検証
+
+M1 Pro、4スレッド、KV は両方 F16、repack 無効。標準版で15位置をまとめて処理。
+qrox の層別誤差はどちらも QROX_QSA_FLASH_INPUTS=1 で各層の入力を標準版に固定した。
+
+|標準版の設定|1位 ID 3777|2位 ID 1546|23層 相対L2|39層 相対L2|
+|---|---:|---:|---:|---:|
+|auto (有効)|18.308361|17.894703|0.00566424|0.00258770|
+|off|18.309231|18.033367|0.00407800|0.00137762|
+
+標準版の残差は0始まりの11層から異なる。同じ設定での再取得はそれぞれバイト単位で一致。
+この診断から長文の一致や速度は判断できない。新しい出力先に両条件を取得し、
+ログと残差の組を SHA256SUMS で確認する。
+
+```sh
+p=profiles/m1-qwen4
+{ cat "$p/story.ids"; cut -d' ' -f1-6 "$p/story-q6-greedy.ids"; } > replay.ids
+benches/compare-residual.sh "$LLAMA_RESIDUAL" "$QROX" "$MODEL" replay.ids capture
+(cd capture && shasum -c SHA256SUMS)
+```

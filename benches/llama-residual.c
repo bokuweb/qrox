@@ -46,6 +46,11 @@ int main(int argc, char **argv) {
         all = calloc(n, sizeof last);
         if (!all) return 1;
     }
+    const char *flash = getenv("QROX_REFERENCE_FLASH");
+    if (flash && strcmp(flash, "auto") && strcmp(flash, "off")) {
+        fprintf(stderr, "QROX_REFERENCE_FLASH expects auto or off\n");
+        return 1;
+    }
     llama_backend_init();
     struct llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
@@ -58,6 +63,8 @@ int main(int argc, char **argv) {
     cp.n_threads = cp.n_threads_batch = 4;
     cp.n_ctx = cp.n_batch = 2048;
     cp.n_ubatch = 512;
+    if (flash) cp.flash_attn_type = !strcmp(flash, "auto")
+        ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cp.cb_eval = capture;
     struct llama_context *ctx = llama_init_from_model(m, cp);
     if (!ctx || llama_decode(ctx, llama_batch_get_one(ids, n))) return 2;
