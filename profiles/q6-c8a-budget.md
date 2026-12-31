@@ -2214,3 +2214,18 @@ gh workflow run rust-q8.yml -f mtp_experts=true -f mtp_defaults=true -f mtp_end=
 ```sh
 gh workflow run rust-q8.yml -f mtp_experts=true -f mtp_defaults=true -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true -f mtp_depth=true
 ```
+
+### MTPの2位置検証でMixの作業領域を再利用
+
+[ebd86d8 の合成試験](https://github.com/bokuweb/qrox/actions/runs/53041926487/attempts/3)。
+EPYC 9V74、4スレッド、Q6/Q5混合、41入力112生成、順方向と逆方向の平均。
+固定1候補で70回中40採択。再利用時は各試行5,599回ヒット。
+同一実行内のRust通常生成は10.052 tok/s。c8a実モデルの標準版比較は未測定。
+
+| QROX_REUSE_MIX | 下書き ms | 本体検証 ms | うちMix ms | 語彙出力 ms | 復元 ms | tok/s 2回 |
+|---|---:|---:|---:|---:|---:|---|
+| 0 | 587.6 | 6999.9 | 1168.5 | 1070.8 | 95.6 | 12.484 / 12.450 |
+| 1 | 586.0 | 6941.0 | 1135.6 | 1069.3 | 94.2 | 12.550 / 12.563 |
+
+MixはGDNとQSAの合計で2.8%短縮、全体は平均12.467→12.557 tok/s（+0.7%）。
+[Mac実モデル](m1-qwen4/q6-mtp.md)で一貫した改善がなく、既定は無効。
