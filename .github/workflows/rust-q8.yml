@@ -105,6 +105,23 @@ jobs:
         with:
           persist-credentials: false
       - name: Test native Rust kernels and compare to pinned ggml
+        env:
+          MTP_BORROW: ${{ inputs.mtp_borrow }}
+          MTP_DEFAULTS: ${{ inputs.mtp_defaults }}
+          MTP_DUAL: ${{ inputs.mtp_dual }}
+          MTP_EXPERTS: ${{ inputs.mtp_experts }}
+          MTP_FIRST_GAP: ${{ inputs.mtp_first_gap }}
+          MTP_GAP: ${{ inputs.mtp_gap }}
+          MTP_GATE2: ${{ inputs.mtp_gate2 }}
+          MTP_GDN: ${{ inputs.mtp_gdn }}
+          MTP_PAIR: ${{ inputs.mtp_pair }}
+          MTP_PANEL2: ${{ inputs.mtp_panel2 }}
+          MTP_PLE: ${{ inputs.mtp_ple }}
+          MTP_READS: ${{ inputs.mtp_reads }}
+          MTP_ROUTER: ${{ inputs.mtp_router }}
+          MTP_SEED: ${{ inputs.mtp_seed }}
+          MTP_SUFFIX: ${{ inputs.mtp_suffix }}
+          MTP_YMM: ${{ inputs.mtp_ymm }}
         run: |
           lscpu | grep '^Model name'
           if [[ "${{ inputs.qwen_eight }}" == true ]]; then
@@ -123,248 +140,7 @@ jobs:
             exit 0
           fi
           if [[ "${{ inputs.mtp_experts }}" == true || "${{ inputs.mtp_suffix }}" == true || "${{ inputs.mtp_seed }}" == true || "${{ inputs.mtp_borrow }}" == true || "${{ inputs.mtp_gate2 }}" == true || "${{ inputs.mtp_panel2 }}" == true || "${{ inputs.mtp_first_gap }}" == true || "${{ inputs.mtp_ymm }}" == true || "${{ inputs.mtp_pair }}" == true || "${{ inputs.mtp_gap }}" == true || "${{ inputs.mtp_defaults }}" == true || "${{ inputs.mtp_gdn }}" == true || "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
-            if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${{ inputs.mtp_router }}" == "${{ inputs.mtp_ple }}" ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
-              echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC except for individual router or PLE profiles"
-              exit 0
-            fi
-            export RUSTFLAGS="-C target-cpu=native"
-            cargo build --release --locked --bin qrox
-            dir=$(mktemp -d)
-            if [[ "${{ inputs.mtp_seed }}" == true ]]; then export QROX_SYNTHETIC_REPEAT=1; fi
-            python3 synthetic_qwen4.py "$dir" 1 42
-            model="$dir/synthetic-00001-of-00002.gguf"
-            python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
-            export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
-            modes=(plain fixed1 live1 live3 fixed3 fixed5 adaptive liveauto coarse3 coarse1 coarseauto coarseprobe two1 twomix1 twoboth1 twoshared1 two3 twoboth3)
-            if [[ "${{ inputs.mtp_dual }}" == true ]]; then
-              cargo test --release --locked --lib dual_matches_columns
-              modes=(plain twoboth1 twobothzmm1 twobothzmm1 twoboth1 twoboth1 twobothzmm1)
-            fi
-            if [[ "${{ inputs.mtp_reads }}" == true ]]; then
-              modes=(plain twofull1 twodefault1 twoboth1 twobothhead1 twobothgrain1 twodefault1 twofull1)
-            fi
-            if [[ "${{ inputs.mtp_defaults }}" == true ]]; then
-              cargo test --release --locked --bin qrox automatic_live_only_for_profiled_mtp
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twoboth1 twodefault1 twodefault1 twoboth1 twoboth1 twodefault1 twodefault1 twoboth1 plain_end)
-            fi
-            if [[ "${{ inputs.mtp_router }}" == true ]]; then
-              modes=(plain twoboth1 twobothroute1 twobothroute1 twoboth1 twoboth2 twobothroute2 twobothroute2 twoboth2)
-            fi
-            if [[ "${{ inputs.mtp_ple }}" == true ]]; then
-              cargo test --release --locked --bin qrox -- router_rows_preserve_top_eight_and_probabilities partial_commit_preserves_nine_most_recent_embeddings
-              modes=(plain twoboth1 twobothple1 twobothple1 twoboth1 twoboth2 twobothple2 twobothple2 twoboth2)
-            fi
-            if [[ "${{ inputs.mtp_router }}" == true && "${{ inputs.mtp_ple }}" == true ]]; then
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twoboth1 twobothrouteple1 twobothrouteple1 twoboth1 twoboth2 twobothrouteple2 twobothrouteple2 twoboth2 plain_end)
-            fi
-            if [[ "${{ inputs.mtp_gdn }}" == true ]]; then
-              cargo test --release --locked --lib six_matches_independent_columns
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              export QROX_PROFILE_GDN_PAIR=1
-              modes=(plain twogdn1 twogdnsign1 twogdnsign1 twogdn1 twogdn1 twogdnsign1 twogdnsign1 twogdn1 plain_end)
-            fi
-            if [[ "${{ inputs.mtp_gap }}" == true ]]; then
-              cargo test --release --locked --bin qrox packed_scores_and_selection
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twobothrouteple1 twobothrouteple3 twobothrouteplegap3 twobothrouteplegap3 twobothrouteple3 twobothrouteple1 plain_end)
-            fi
-            if [[ "${{ inputs.mtp_pair }}" == true ]]; then
-              cargo test --release --locked --bin qrox fused_convolution_and_packing_match_each_step
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twobothrouteple1 twobothrouteplepair1 twobothrouteplepair1 twobothrouteple1 twobothrouteple1 twobothrouteplepair1 plain_end)
-            fi
-            if [[ "${{ inputs.mtp_ymm }}" == true ]]; then
-              cargo test --release --locked --lib dual_matches_columns | grep -E 'dual_matches_columns .* ok'
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twobothrouteple1 twobothroutepleymm1 twobothroutepleymm1 twobothrouteple1 twobothrouteple1 twobothroutepleymm1 plain_end)
-            fi
-            if [[ "${{ inputs.mtp_first_gap }}" == true ]]; then
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twobothrouteple1 twobothrouteplelow1 twobothrouteplemid1 twobothrouteplehigh1 twobothrouteplehigh1 twobothrouteplemid1 twobothrouteplelow1 twobothrouteple1 plain_end)
-            fi
-            if [[ "${{ inputs.mtp_panel2 }}" == true ]]; then
-              cargo test --release --locked --bin qrox panel_pair_matches_raw_prefix | grep -E 'panel_pair_matches_raw_prefix .* ok'
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twobothrouteple1 twobothroutepleoldpanelio1 twobothrouteplepanelio1 twobothrouteplewidepanelio1 twobothrouteplewidepanelio1 twobothrouteplepanelio1 twobothroutepleoldpanelio1 twobothrouteple1 plain_end)
-            fi
-            if [[ "${{ inputs.mtp_gate2 }}" == true ]]; then
-              cargo test --release --locked --bin qrox mix_prefix_matches_full_tile | grep -E 'mix_prefix_matches_full_tile .* ok'
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twobothrouteple1 twobothrouteplegate1 twobothrouteplegate1 twobothrouteple1 twobothrouteple1 twobothrouteplegate1 plain_end)
-            fi
-            if [[ "${{ inputs.mtp_borrow }}" == true ]]; then
-              cargo test --release --locked --bin qrox mix_prefix_matches_full_tile | grep -E 'mix_prefix_matches_full_tile .* ok'
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twobothrouteplegate1 twobothroutepleborrowgate1 twobothroutepleborrowgate1 twobothrouteplegate1 twobothrouteplegate1 twobothroutepleborrowgate1 plain_end)
-            fi
-            if [[ "${{ inputs.mtp_seed }}" == true ]]; then
-              cargo test --release --locked --bin qrox mtp_history_tail | grep -E 'mtp_history_tail_respects_conflicts_and_budget .* ok'
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twodefault1 twoseed1 plain_lookup twohybrid1 plain_wide twohybridwide1 twohybridwide1 plain_wide twohybrid1 plain_lookup twoseed1 twodefault1 plain_end)
-            fi
-            if [[ "${{ inputs.mtp_suffix }}" == true ]]; then
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twogdn1 twogdntrim1 twobothrouteple2 twobothroutepletrim2
-                     twobothrouteple3 twobothroutepletrim3 twobothrouteple4 twobothroutepletrim4
-                     twobothroutepletrim3 twobothrouteple3 twobothroutepletrim2 twobothrouteple2
-                     twogdntrim1 twogdn1 plain_end)
-            fi
-            if [[ "${{ inputs.mtp_experts }}" == true ]]; then
-              cargo test --release --locked --bin qrox split_experts_match_full_rows | grep 'split_experts_match_full_rows .* ok'
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              export QROX_PROFILE_MTP_EXPERTS=1
-              modes=(plain twogdn1 twogdnsplit1 twobothrouteple2 twobothrouteplesplit2
-                     twobothrouteple3 twobothrouteplesplit3 twobothrouteplesplit3 twobothrouteple3
-                     twobothrouteplesplit2 twobothrouteple2 twogdnsplit1 twogdn1 plain_end)
-            fi
-            for mode in "${modes[@]}"; do
-              export QROX_MTP_SPLIT=0
-              if [[ "$mode" == *split? ]]; then export QROX_MTP_SPLIT=1; fi
-              export QROX_TRIM_SUFFIX=0
-              if [[ "$mode" == *trim? ]]; then export QROX_TRIM_SUFFIX=1; fi
-              export QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
-              if [[ "$mode" == plain_wide || "$mode" == twohybridwide1 ]]; then export QROX_LOOKUP=1 QROX_DRAFT_ADAPTIVE=1; fi
-              if [[ "$mode" == plain_lookup || "$mode" == twohybrid* ]]; then export QROX_LOOKUP=1; fi
-              export QROX_MTP_HISTORY_TAIL=0
-              if [[ "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then export QROX_MTP_HISTORY_TAIL=1; fi
-              export QROX_BORROW_PAIR=0
-              if [[ "$mode" == *borrowgate1 ]]; then export QROX_BORROW_PAIR=1; fi
-              export QROX_FUSE_GATE2=0
-              if [[ "$mode" == *gate1 ]]; then export QROX_FUSE_GATE2=1; fi
-              export QROX_GDN_PANEL6=0 QROX_GDN_OUT16=0 QROX_GDN_PANEL2_ROWS=8
-              if [[ "$mode" == *oldpanelio1 ]]; then export QROX_GDN_PANEL2_ROWS=0; fi
-              if [[ "$mode" == *widepanelio1 ]]; then export QROX_GDN_PANEL2_ROWS=16; fi
-              if [[ "$mode" == *panelio1 ]]; then export QROX_GDN_OUT16=1 QROX_GDN_PANEL6=1; fi
-              export QROX_MTP_FIRST_GAP=0
-              case "$mode" in
-                twobothrouteplelow1) export QROX_MTP_FIRST_GAP=0.01 ;;
-                twobothrouteplemid1) export QROX_MTP_FIRST_GAP=0.05 ;;
-                twobothrouteplehigh1) export QROX_MTP_FIRST_GAP=0.2 ;;
-              esac
-              export QROX_GDN_INPUT_PAIR=0
-              if [[ "$mode" == *pair1 ]]; then export QROX_GDN_INPUT_PAIR=1; fi
-              export QROX_MTP_MIN_GAP=0
-              if [[ "$mode" == *gap3 ]]; then export QROX_MTP_MIN_GAP=2; fi
-              export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0
-              if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
-              if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi
-              if [[ "$mode" == twogdnrow4x1 ]]; then export QROX_GDN_PAIR_ROWS=4; fi
-              if [[ "$mode" == twogdn1 || "$mode" == twogdntrim1 || "$mode" == twogdnsplit1 ]]; then unset QROX_GDN_PREFIX; fi
-              export QROX_LIVE_PLE=0
-              if [[ "$mode" == twoboth*ple* ]]; then export QROX_LIVE_PLE=1; fi
-              export QROX_LIVE_ROUTER=0
-              if [[ "$mode" == twobothroute* ]]; then export QROX_LIVE_ROUTER=1; fi
-              export QROX_HEAD_COARSE=0 QROX_DRAFT_HEAD2=0 QROX_Q8_TASKS=2
-              case "$mode" in
-                twobothhead1) export QROX_HEAD_COARSE=1 QROX_DRAFT_HEAD2=1 ;;
-                twobothgrain1) export QROX_Q8_TASKS=1 ;;
-              esac
-              export QROX_Q8_TAIL_ROWS=0
-              if [[ "$mode" == *ymm1 ]]; then export QROX_Q8_TAIL_ROWS=ymm; fi
-              if [[ "$mode" == twobothzmm1 ]]; then export QROX_Q8_TAIL_ROWS=zmm; fi
-              echo "synthetic mode=$mode"
-              export QROX_LIVE_MIX=0 QROX_LIVE_COLUMNS=0
-              if [[ "$mode" == twomix* || "$mode" == twoboth* ]]; then export QROX_LIVE_MIX=1; fi
-              if [[ "$mode" == twoshared* || "$mode" == twoboth* ]]; then export QROX_LIVE_COLUMNS=1; fi
-              if [[ "$mode" == plain* ]]; then
-                unset QROX_MTP QROX_MTP_COARSE QROX_MTP_DRAFT QROX_MTP_ADAPTIVE QROX_LIVE_GDN QROX_LIVE_QSA
-              else
-                export QROX_MTP="$model"
-                export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0 QROX_MTP_COARSE=0
-                if [[ "$mode" == coarse* ]]; then
-                  export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_MTP_COARSE=1
-                fi
-                if [[ "$mode" == two* ]]; then export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_MTP_COARSE=2; fi
-                if [[ "$mode" == live* ]]; then export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1; fi
-                if [[ "$mode" == adaptive || "$mode" == *auto ]]; then
-                  export QROX_MTP_ADAPTIVE=1 QROX_MTP_DRAFT=5
-                elif [[ "$mode" == coarseprobe ]]; then
-                  export QROX_MTP_ADAPTIVE=1 QROX_MTP_DRAFT=1
-                else
-                  export QROX_MTP_ADAPTIVE=0 QROX_MTP_DRAFT="${mode: -1}"
-                fi
-              fi
-              if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
-              if [[ "$mode" == twogdn* || "$mode" == twodefault1 || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
-              target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
-              if [[ "${{ inputs.mtp_experts }}" == true && "$mode" == two* ]]; then
-                expected=false
-                if [[ "$mode" == *split? ]]; then expected=true; fi
-                grep -Eq "^mtp_expert_split=$expected calls=[1-9][0-9]* routes=[1-9][0-9]* groups=[1-9][0-9]* singletons=[1-9]" "$dir/$mode.log"
-              fi
-              if [[ "$mode" == *trim? ]]; then
-                grep -Eq '^mtp_skipped_inputs=[1-9]' "$dir/$mode.log"
-              fi
-              if [[ "${{ inputs.mtp_gdn }}" == true ]]; then
-                expected=false
-                if [[ "$mode" == *gdn* ]]; then expected=true; fi
-                if [[ "$mode" == two* ]]; then
-                  calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
-                  (( calls > 0 ))
-                  # Each verification visits 30 GDN layers in this fixture.
-                  projections=$((30 * calls))
-                  direct=0
-                  if [[ "$expected" == true ]]; then direct=$((2 * projections)); fi
-                  grep "^gdn_pair_rows=$QROX_GDN_PAIR_ROWS input_calls=$projections output_calls=$projections direct_calls=$direct " "$dir/$mode.log"
-                fi
-                grep -q " gdn_prefix=$expected$" "$dir/$mode.log"
-              fi
-              if [[ "${{ inputs.mtp_router }}" == true ]]; then
-                expected=false
-                if [[ "$mode" == twobothroute* ]]; then expected=true; fi
-                grep -q " live_router=$expected$" "$dir/$mode.log"
-              fi
-              if [[ "${{ inputs.mtp_ple }}" == true ]]; then
-                expected=false
-                if [[ "$mode" == twoboth*ple* ]]; then expected=true; fi
-                grep -q "^ple_parallel=true live_ple=$expected$" "$dir/$mode.log"
-              fi
-              if [[ "$mode" == *borrowgate1 || "$mode" == twodefault1 ]]; then grep '^borrow_pair_calls=[1-9]' "$dir/$mode.log"; fi
-              if [[ "$mode" == *gate1 || "$mode" == twodefault1 ]]; then grep '^fuse_gate2_calls=[1-9]' "$dir/$mode.log"; fi
-              if [[ "$mode" == twodefault1 ]]; then
-                grep -q '^ple_parallel=true live_ple=true$' "$dir/$mode.log"
-                grep -q '^live_mix=true live_router=true$' "$dir/$mode.log"
-                grep -q 'live_columns=true' "$dir/$mode.log"
-              fi
-              if [[ "$mode" == *panelio1 ]]; then
-                grep "^gdn_panel2_rows=$QROX_GDN_PANEL2_ROWS$" "$dir/$mode.log"
-                grep '^gdn16_released_bytes=[1-9]' "$dir/$mode.log"
-                grep '^gdn16_pack_ms=' "$dir/$mode.log"
-              fi
-              if [[ "$mode" == twobothrouteplehigh1 ]]; then grep -Eq "^mtp_first_bypassed=[1-9]" "$dir/$mode.log"; fi
-              if [[ "$mode" == *ymm1 ]]; then grep -q "^q8_tail_rows=ymm " "$dir/$mode.log"; fi
-              if [[ "$mode" == *pair1 ]]; then grep '^gdn_input_pair=true$' "$dir/$mode.log"; fi
-              if [[ "$mode" == *gap3 ]]; then grep -Eq '^mtp_gap_saved_steps=[1-9]' "$dir/$mode.log"; fi
-              if [[ "$mode" == two* ]]; then grep -q "mtp_coarse_bits=2" "$dir/$mode.log"; fi
-              if [[ "$mode" == coarse* ]]; then grep -Eq '^mtp_coarse_columns=[1-9]' "$dir/$mode.log"; fi
-              if [[ "$mode" == plain_wide || "$mode" == twohybridwide1 ]]; then grep -Eq '^lookup .*long_attempts=[1-9]' "$dir/$mode.log"; fi
-              grep -E '^(lookup |ple_parallel=|q8_tail_rows=|head_coarse_|mtp_|threads=|blocks=|prefill=|live_mix=|prompt_parallel=)' "$dir/$mode.log"
-              grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
-              diff -u "$dir/plain.ids" "$dir/$mode.ids"
-              if [[ "$mode" == twoseed1 ]]; then grep -q '^mtp_outcome=history_' "$dir/$mode.log"; fi
-            done
-            if [[ "${{ inputs.mtp_seed }}" == true ]]; then
-              # Separate correctness test. Prepend a misleading continuation
-              # to force rollback after an accepted MTP seed. Never time this
-              # as a throughput workload, since it uses the warmup output.
-              python3 - "$dir" <<'PY'
-          import json, sys
-          from pathlib import Path
-          root = Path(sys.argv[1])
-          prompt = list(map(int, (root / 'input').read_text().split()))
-          generated = json.loads((root / 'plain.ids').read_text().split('ids=')[1])
-          trap = prompt[-4:] + generated[:3] + [20000, 20001, 20002, 20003]
-          (root / 'trap').write_text(' '.join(map(str, trap + prompt)) + '\n')
-          PY
-              export QROX_PREDICT=40
-              unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE
-              target/release/qrox "$model" --generate "$dir/trap" > "$dir/trap-plain.log"
-              QROX_MTP="$model" QROX_MTP_HISTORY_TAIL=1 QROX_MTP_DRAFT=1 QROX_MTP_COARSE=2 target/release/qrox "$model" --generate "$dir/trap" > "$dir/trap-seed.log"
-              diff -u <(grep '^seq=0 ids=' "$dir/trap-plain.log") <(grep '^seq=0 ids=' "$dir/trap-seed.log")
-              grep '^mtp_outcome=history_reject ' "$dir/trap-seed.log"
-            fi
+            bash benches/mtp_synthetic.sh
             exit 0
           fi
           if [[ "${{ inputs.mtp_history }}" == true ]]; then
