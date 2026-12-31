@@ -1627,6 +1627,15 @@ QROX_Q8_SEVEN=1 QROX_Q8_EIGHT=1 python3 bench.py "$MODEL" --parallel 1 7 8 \
 
 `--require-qwen-q8` は有効にした列数の両方の入力幅についてプロセス内での発動を確認する。再配置で通常経路に戻った場合など、ログが不足すると計測を中断する。JSONL の `qwen_q8_observed_widths` は確認できた入力幅で、各ステップでの利用率は示さない。比較は同じスレッド数の行を使う。
 
+再配置した Q8_0 には別の実験設定を使う。次の例では 7・8 列で 16 行分の重みを共有する Rust カーネルを有効にする。既定は無効。通常の 16 行配置、処理幅 8、AVX-512 VNNI が必要。ペア配置、コンパクト配置、パネル処理、行タイル数がワーカー数より少ない場合は既存経路を使う。[合成測定](profiles/qwen-eight.md) は実モデルの速度と区別する。
+
+```sh
+QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_Q8_PACKED_BATCH=1 python3 bench.py "$MODEL" \
+  --parallel 1 7 8 --threads 16 32 --runs 3 --require-packed-batch --out build/packed78.jsonl
+```
+
+`--require-packed-batch` は指定した 7・8 列それぞれの実行ログがなければ停止する。`packed_batch_observed` はプロセス内で該当列数が一度でも観測されたことを示す。入力処理や投機検証も同じ列数なら対象になるため、生成中の利用率はこの値からは求められない。
+
 `QROX_NATIVE_BATCH=1` は未再配置の Q8_0 で 2〜6 系列の各 1 トークンを同時に処理する場合に使う。既定は無効。Qwen4 本体、AVX-512 VNNI と AVX2、内積長 8192 以下が対象。検証用の full と同じ作業配列を使う。追加の重みコピーは不要。単独生成には別途 `QROX_NATIVE_ROWS=1` を使う。
 
 [EPYC 9V74 の合成測定](profiles/native-batch-52071390579.txt) は [batch=true](.github/workflows/verify-widths.yml) で再現できる。2 スレッドで全 413 行列を処理し、9 回の中央値を 2 セット平均した。通常 ggml との最大絶対誤差は全幅で 0。別に VERIFY_DOT とバイト一致を確認した。Apple Silicon では専用経路が動かず、小規模試験で通常 ggml と最大絶対誤差 0、VERIFY_DOT とは幅 2 でバイト不一致だった。
