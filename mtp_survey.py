@@ -1,6 +1,9 @@
 """Replay greedy MTP cutoffs on all positions of a single target completion."""
 
 
+import math
+
+
 def survey(lines, prompt, tokens, depth_limit=4):
     # Reserve a final target token after the last speculative token.
     rows = [[] for _ in range(len(tokens) - 2)]
@@ -20,7 +23,7 @@ def survey(lines, prompt, tokens, depth_limit=4):
 
 def replay(rows, first, later, prefix):
     i = offered = attempts = rounds = 0
-    widths = [0] * (1 + max(4, len(rows[0])))
+    widths = [0] * (1 + max(4, max(map(len, rows))))
     while i <= len(rows):
         rounds += 1
         if i == len(rows):
@@ -43,6 +46,26 @@ def replay(rows, first, later, prefix):
         i += 1 + hits
     return dict(widths=widths, rounds=rounds, verified_rows=rounds+offered, attempts=attempts,
                 accepted=len(rows)+1-rounds, dropped=attempts-offered)
+
+
+def gap_policies(rows, candidates, prompt):
+    """Approximate a logit gap from the rounded probabilities of two candidates."""
+    gaps = [[] for _ in rows]
+    for line in candidates:
+        if line.startswith("QROX_MTP_CAND "):
+            _, _, pos, _, _, first, second = line.split()
+            p, q = float(first), float(second)
+            gaps[int(pos) - prompt].append(math.log(p / q) if q else math.inf)
+    for depth in (2, 3, 5):
+        if depth > len(rows[0]):
+            continue
+        for threshold in (0, 1, 2, 3, 4):
+            truncated = []
+            for row, margins in zip(rows, gaps):
+                stop = next((i + 1 for i, gap in enumerate(margins[:depth])
+                             if gap < threshold), depth)
+                truncated.append(row[:stop])
+            yield dict(depth=depth, min_gap=threshold, **replay(truncated, 0, 0, 0))
 
 
 def ideal_rounds(rows):
@@ -99,7 +122,8 @@ def summary(lines, prompt, tokens, depth_limit=4):
     top_k = 4 if alternatives else 1
     depths = {d: ideal_rounds([row[:d] for row in rows])
               for d in sorted({1, 2, 4, depth_limit}) if d <= depth_limit}
-    return dict(ranks=ranks, top_k=top_k, ideal_rounds=depths[depth_limit],
+    return dict(ranks=ranks, gap_policies=list(gap_policies(rows, events, prompt)),
+                top_k=top_k, ideal_rounds=depths[depth_limit],
                 depth_bounds=depths, serial_rounds=len(rows)+1,
                 branch_bounds=[branch_bound(ranks, k) for k in range(1, top_k + 1)],
                 policies=[dict(first=first, later=later, prefix=prefix,

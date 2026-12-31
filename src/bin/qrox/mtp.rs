@@ -27,6 +27,7 @@ pub(super) struct Weights {
     head: Mix,
     vocab: usize,
     sparse_history: bool,
+    min_gap: f32,
 }
 
 fn norm(x: &mut [f32], w: &[f32]) {
@@ -102,6 +103,15 @@ impl Weights {
             router: crate::moe::load_router(r, idx, LAYER)?,
             shared: Shared::load(idx, r, LAYER)?,
             head: Mix::load_output(idx, r, &format!("blk.{LAYER}.nextn.hc_head"))?,
+            min_gap: match std::env::var("QROX_MTP_MIN_GAP") {
+                Ok(v) => v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|x| x.is_finite() && *x >= 0.)
+                    .ok_or_else(invalid)?,
+                Err(std::env::VarError::NotPresent) => 0.,
+                _ => return Err(invalid()),
+            },
             sparse_history: match std::env::var("QROX_MTP_SPARSE_HISTORY").as_deref() {
                 Ok("1") => true,
                 Ok("0") | Err(std::env::VarError::NotPresent) => false,
@@ -218,7 +228,13 @@ impl Weights {
         out
     }
 
-    fn next(&self, model: &Model, x: &Residual, pages: Option<&[Page]>) -> io::Result<u64> {
+    fn next(
+        &self,
+        model: &Model,
+        x: &Residual,
+        pages: Option<&[Page]>,
+        can_extend: bool,
+    ) -> io::Result<(u64, bool)> {
         let [b] = self.head.mix(std::array::from_ref(x));
         let q: Vec<_> = b
             .input
@@ -229,11 +245,18 @@ impl Weights {
             .collect();
         // Packed heads may own the only copy of the vocabulary matrix.
         if let (None, Some(head)) = (pages, model.mtp_coarse.as_ref()) {
-            return head.propose(&model.out.blocks, &q);
+            return head.propose(&model.out.blocks, &q).map(|id| (id, true));
         }
         match pages {
-            Some(pages) if !model.out.blocks.is_empty() => best_page(&model.out.blocks, &q, pages),
-            _ => Ok(model.tiled_greedy::<1>(&q)?[0]),
+            Some(pages) if !model.out.blocks.is_empty() => {
+                if can_extend && self.min_gap > 0. {
+                    let (id, gap) = scan_pages::<true>(&model.out.blocks, &q, pages)?;
+                    Ok((id, gap >= self.min_gap))
+                } else {
+                    best_page(&model.out.blocks, &q, pages).map(|id| (id, true))
+                }
+            }
+            _ => Ok((model.tiled_greedy::<1>(&q)?[0], true)),
         }
     }
 }
@@ -287,14 +310,24 @@ fn draft_rows(prefix: usize, history: &[u64], sparse: bool) -> Option<Vec<Page>>
 
 // Ties keep the smallest ID, as in the full scan.
 fn best_page(w: &[q8::Block], x: &[q8::Block], pages: &[Page]) -> io::Result<u64> {
+    Ok(scan_pages::<false>(w, x, pages)?.0)
+}
+
+// Keep the runner-up during the existing scan. A tie across two pages
+// has zero margin even though the smaller token ID wins deterministically.
+fn scan_pages<const GAP: bool>(
+    w: &[q8::Block],
+    x: &[q8::Block],
+    pages: &[Page],
+) -> io::Result<(u64, f32)> {
     let kernel = crate::parallel::single_kernel();
     let rows = w.len() / x.len();
-    let (score, id) = pages
+    let (score, id, second) = pages
         .par_iter()
         .with_min_len(8)
         .map(|&Page { first, mut mask }| {
             let mut y = [0.; DRAFT_PAGE];
-            let mut best = (f32::NEG_INFINITY, usize::MAX);
+            let mut best = (f32::NEG_INFINITY, usize::MAX, f32::NEG_INFINITY);
             while mask != 0 {
                 let offset = mask.trailing_zeros() as usize;
                 let begin = first + offset;
@@ -307,7 +340,9 @@ fn best_page(w: &[q8::Block], x: &[q8::Block], pages: &[Page]) -> io::Result<u64
                 assert!(kernel(&w[begin * x.len()..end * x.len()], x, scores));
                 for (i, &s) in scores.iter().enumerate() {
                     if s > best.0 {
-                        best = (s, begin + i);
+                        best = (s, begin + i, if GAP { best.0 } else { f32::NEG_INFINITY });
+                    } else if GAP && s > best.2 {
+                        best.2 = s;
                     }
                 }
                 mask &= u32::MAX.checked_shl((offset + run) as u32).unwrap_or(0);
@@ -315,19 +350,23 @@ fn best_page(w: &[q8::Block], x: &[q8::Block], pages: &[Page]) -> io::Result<u64
             best
         })
         .reduce(
-            || (f32::NEG_INFINITY, usize::MAX),
+            || (f32::NEG_INFINITY, usize::MAX, f32::NEG_INFINITY),
             |a, b| {
-                if b.0 > a.0 || (b.0 == a.0 && b.1 < a.1) {
-                    b
+                let (mut winner, other) = if b.0 > a.0 || (b.0 == a.0 && b.1 < a.1) {
+                    (b, a)
                 } else {
-                    a
+                    (a, b)
+                };
+                if GAP {
+                    winner.2 = winner.2.max(other.0);
                 }
+                winner
             },
         );
     if !score.is_finite() {
         return Err(invalid());
     }
-    Ok(id as u64)
+    Ok((id as u64, score - second))
 }
 
 pub(super) struct State {
@@ -341,6 +380,7 @@ pub(super) struct State {
     head: Duration,
     head_rows: usize,
     calls: usize,
+    saved_steps: usize,
     accepted: [usize; 5],
 }
 
@@ -356,6 +396,7 @@ impl State {
             head: Duration::ZERO,
             head_rows: 0,
             calls: 0,
+            saved_steps: 0,
             accepted: [0; 5],
         }
     }
@@ -418,26 +459,27 @@ impl State {
         tokens: &[u64],
         pos: usize,
         depth: usize,
-    ) -> io::Result<[u64; 5]> {
+    ) -> io::Result<([u64; 5], usize)> {
         self.advance(w, &model.idx, r, tokens, pos)?;
         let start = Instant::now();
         let pages = draft_rows(w.vocab, &tokens[..=pos], w.sparse_history);
         let mut head = Duration::ZERO;
-        let ids = self.chain(
+        let (ids, used) = self.chain(
             w,
             tokens[pos],
             depth,
             |id| model.idx.token(r, id),
-            |x| {
+            |x, can_extend| {
                 let now = Instant::now();
-                let result = w.next(model, x, pages.as_deref());
+                let result = w.next(model, x, pages.as_deref(), can_extend);
                 head += now.elapsed();
                 result
             },
         )?;
         self.draft += start.elapsed();
         self.head += head;
-        self.head_rows += depth
+        self.saved_steps += depth - used;
+        self.head_rows += used
             * pages
                 .as_ref()
                 .filter(|_| !model.out.blocks.is_empty())
@@ -445,7 +487,7 @@ impl State {
                     p.iter().map(|page| page.mask.count_ones() as usize).sum()
                 });
         self.calls += 1;
-        Ok(ids)
+        Ok((ids, used))
     }
 
     fn chain(
@@ -454,12 +496,13 @@ impl State {
         mut token: u64,
         depth: usize,
         mut embed: impl FnMut(u64) -> io::Result<[f32; H]>,
-        mut score: impl FnMut(&Residual) -> io::Result<u64>,
-    ) -> io::Result<[u64; 5]> {
+        mut score: impl FnMut(&Residual, bool) -> io::Result<(u64, bool)>,
+    ) -> io::Result<([u64; 5], usize)> {
         assert!((1..=5).contains(&depth));
         let mut previous = self.inputs[0];
         let mut index = Vec::new();
         let mut ids = [0; 5];
+        let mut used = 0;
         for (i, id) in ids[..depth].iter_mut().enumerate() {
             let mut x = w.inputs(&[embed(token)?], std::slice::from_ref(&previous))[0];
             w.step(&mut self.cache, &mut x);
@@ -467,16 +510,21 @@ impl State {
                 // This row used a committed token and the trunk's residual.
                 index = self.cache.checkpoint();
             }
-            token = score(&x)?;
+            let (next, more) = score(&x, i + 1 < depth)?;
+            token = next;
             *id = token;
+            used += 1;
+            if !more {
+                break;
+            }
             previous = x;
         }
-        ids[depth..].fill(token);
+        ids[used..].fill(token);
         // Later rows were built from guesses. Rebuild them from the trunk.
         self.inputs.clear();
         self.first += 1;
         self.cache.rewind(self.first, index);
-        Ok(ids)
+        Ok((ids, used))
     }
 
     pub fn observe(&mut self, matched: usize) {
@@ -486,6 +534,7 @@ impl State {
     }
 
     pub fn report(&self) {
+        println!("mtp_gap_saved_steps={}", self.saved_steps);
         println!(
             "mtp_head_rows={} mtp_head_ms={:.2} mtp_non_head_ms={:.2}",
             self.head_rows,
@@ -584,6 +633,7 @@ mod tests {
             head: g.mix(256),
             vocab: V,
             sparse_history: false,
+            min_gap: 0.,
         }
     }
 
@@ -667,7 +717,7 @@ mod tests {
         let mut g = Random(5);
         let trunk: Vec<Residual> = (0..14).map(|_| g.residual()).collect();
         let embed = |id: u64| Ok(std::array::from_fn(|j| Random(id * 9973 + j as u64).next()));
-        let score = |x: &Residual| Ok(u64::from(x[0][0].to_bits()));
+        let score = |x: &Residual, _: bool| Ok((u64::from(x[0][0].to_bits()), true));
         let remember = |s: &mut State, end: usize| {
             for p in s.first..end {
                 let x = w.inputs(&[embed(p as u64).unwrap()], &s.inputs[..1]);
@@ -680,7 +730,18 @@ mod tests {
             let mut drafted = State::new(Default::default());
             drafted.record(0, trunk[..pos].iter().copied());
             remember(&mut drafted, pos);
-            let first = drafted.chain(&w, pos as u64, 3, embed, score).unwrap();
+            let (first, used) = drafted.chain(&w, pos as u64, 3, embed, score).unwrap();
+            assert_eq!(used, 3);
+            let mut early = State::new(Default::default());
+            early.record(0, trunk[..pos].iter().copied());
+            remember(&mut early, pos);
+            let (short, used) = early
+                .chain(&w, pos as u64, 3, embed, |x, more| {
+                    Ok((score(x, more)?.0, false))
+                })
+                .unwrap();
+            assert_eq!((short, used), ([first[0]; 5], 1));
+            assert_eq!(early.cache.checkpoint(), drafted.cache.checkpoint());
             assert_eq!([first[3], first[4]], [first[2]; 2]);
             // Six verified rows, of which only the first ones are committed.
             drafted.record(pos, trunk[pos..pos + 6].iter().copied());
@@ -742,6 +803,10 @@ mod tests {
         assert_eq!(best_page(&m.blocks, &x, &pages).unwrap(), 3);
         let id = (3 * DRAFT_PAGE + 3) as u64;
         assert_eq!(best_page(&m.blocks, &x, &pages[2..]).unwrap(), id);
+        assert_eq!(scan_pages::<true>(&m.blocks, &x, &pages).unwrap(), (3, 0.));
+        let (winner, gap) = scan_pages::<true>(&m.blocks, &x, &pages[2..]).unwrap();
+        assert_eq!(winner, id);
+        assert!(gap.is_finite() && gap > 0.);
         assert!(best_page(&m.blocks, &x, &[]).is_err());
     }
 
@@ -764,6 +829,13 @@ mod tests {
                     id = i;
                 }
             }
+            let runner = (0..128)
+                .filter(|&i| i != id && (i < 64 || history.contains(&(i as u64))))
+                .map(|i| scores[i])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let (winner, gap) = scan_pages::<true>(&weights.blocks, &x.blocks, &pages).unwrap();
+            assert_eq!(winner, id as u64);
+            assert!((gap - (scores[id] - runner)).abs() < 1e-4);
             assert_eq!(
                 best_page(&weights.blocks, &x.blocks, &pages).unwrap(),
                 id as u64
@@ -783,14 +855,22 @@ mod tests {
         pool.install(|| {
             for len in [956, 4127] {
                 let history: Vec<_> = (0..len).map(|i| (i * 7541usize % V) as u64).collect();
-                let mut us: [Vec<u128>; 2] = Default::default();
-                let mut rows = [0; 2];
+                let mut us: [Vec<u128>; 3] = Default::default();
+                let mut rows = [0; 3];
                 for round in 0..17 {
                     let x = rng.matrix(H, 1, 0.2);
-                    for mode in [round % 2, 1 - round % 2] {
+                    let mut ids = [0; 3];
+                    for mode in [round % 3, (round + 1) % 3, (round + 2) % 3] {
                         let start = Instant::now();
-                        let pages = draft_rows(8192, &history, mode == 1).unwrap();
-                        let id = best_page(&weights.blocks, &x.blocks, &pages).unwrap();
+                        let pages = draft_rows(8192, &history, mode != 0).unwrap();
+                        let id = if mode == 2 {
+                            let result =
+                                scan_pages::<true>(&weights.blocks, &x.blocks, &pages).unwrap();
+                            std::hint::black_box(result).0
+                        } else {
+                            best_page(&weights.blocks, &x.blocks, &pages).unwrap()
+                        };
+                        ids[mode] = id;
                         let elapsed = start.elapsed().as_micros();
                         assert!(id < 8192 || mode == 0 || history.contains(&id));
                         rows[mode] = pages.iter().map(|p| p.mask.count_ones()).sum::<u32>();
@@ -798,6 +878,7 @@ mod tests {
                             us[mode].push(elapsed);
                         }
                     }
+                    assert_eq!(ids[1], ids[2]);
                 }
                 let medians = us.map(|mut v| {
                     v.sort_unstable();

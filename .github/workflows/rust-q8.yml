@@ -201,7 +201,7 @@ jobs:
             model="$dir/synthetic-00001-of-00002.gguf"
             python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
             export QROX_THREADS=4 QROX_PREDICT=24 QROX_MMAP_Q8=1
-            for mode in plain pages sparse adaptive full; do
+            for mode in plain pages sparse adaptive full fixed5 gap5; do
               echo "synthetic mode=$mode"
               if [[ "$mode" != plain ]]; then
                 export QROX_MTP="$model" QROX_MTP_VOCAB=8192 QROX_MTP_DRAFT=3
@@ -209,7 +209,12 @@ jobs:
               if [[ "$mode" == sparse ]]; then export QROX_MTP_SPARSE_HISTORY=1; fi
               if [[ "$mode" == adaptive ]]; then export QROX_MTP_ADAPTIVE=1; fi
               if [[ "$mode" == full ]]; then unset QROX_MTP_VOCAB QROX_MTP_SPARSE_HISTORY; fi
+              if [[ "$mode" == fixed5 || "$mode" == gap5 ]]; then
+                export QROX_MTP_VOCAB=131072 QROX_MTP_DRAFT=5 QROX_MTP_ADAPTIVE=0 QROX_MTP_SPARSE_HISTORY=1
+                if [[ "$mode" == gap5 ]]; then export QROX_MTP_MIN_GAP=2; fi
+              fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+              if [[ "$mode" == gap5 ]]; then grep -Eq '^mtp_gap_saved_steps=[1-9]' "$dir/$mode.log"; fi
               grep -E '^(mtp_|threads=)' "$dir/$mode.log"
               grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
               diff -u "$dir/plain.ids" "$dir/$mode.ids"

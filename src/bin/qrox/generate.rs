@@ -6262,7 +6262,7 @@ impl Model {
         let allow_wide_retry = execution.six12_retry_wide;
         let mut cooldown = 0;
         let mut mtp_credit = 0u8;
-        let mut mtp_depth = if execution.adaptive_mtp {
+        let mut mtp_limit = if execution.adaptive_mtp {
             execution.mtp.min(1)
         } else {
             execution.mtp
@@ -6414,6 +6414,7 @@ impl Model {
             let mut trimmed = false;
             let mut suffix_batch = false;
             let mut learned_batch = false;
+            let mut mtp_depth = mtp_limit;
             let mut margins = [0.; 5];
             let mut budget = 6;
             let mut budgets = [6; N];
@@ -6587,7 +6588,15 @@ impl Model {
                     if !retry_extended && predictions.is_none() && pos >= learned_resume {
                         let proposal_start = trace.then(Instant::now);
                         let proposal = if let Some((state, weights)) = mtp.as_mut() {
-                            let ids = state.propose(weights, self, r, &seq[0], pos, mtp_depth)?;
+                            let (ids, used) = state.propose(
+                                weights,
+                                self,
+                                r,
+                                &seq[0],
+                                pos,
+                                mtp_limit.min(remaining - 1),
+                            )?;
+                            mtp_depth = used;
                             Some((ids, mtp::UNSCORED))
                         } else if let (Some(state), Some(weights)) =
                             (draft.as_mut(), self.drafter.as_ref())
@@ -7468,7 +7477,7 @@ impl Model {
                 }
                 report_batch(recovery_elapsed);
                 if learned_batch && execution.adaptive_mtp && mtp.is_some() {
-                    mtp_depth = next_mtp_depth(mtp_depth, execution.mtp, advance);
+                    mtp_limit = next_mtp_depth(mtp_depth, execution.mtp, advance);
                     learned_resume = pos + mtp_rest(&mut mtp_credit, &mut pause, advance);
                 } else if learned_batch && execution.adaptive_pause {
                     learned_resume = pos + pause.observe(Some(advance));

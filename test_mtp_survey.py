@@ -14,6 +14,14 @@ QROX_MTP_CAND 0 11 1 4 0.9 0.1""".splitlines()
         self.assertEqual(replay(rows, .8, .95, 1)['attempts'], 1)
         self.assertEqual(ideal_rounds(rows), 2)
 
+    def test_gap_stops_after_current_guess(self):
+        events = [self.lines[0].replace("0.99 0.01", "0.5 0.5"), *self.lines[1:]]
+        policies = summary(events, 10, [1, 5, 4, 2])["gap_policies"]
+        fixed, gated = policies[:2]
+        self.assertEqual((fixed["attempts"], gated["attempts"]), (2, 1))
+        self.assertEqual((fixed["accepted"], gated["accepted"]), (1, 1))
+        self.assertEqual(gated["dropped"], 0)
+
     def test_mismatch_blocks_suffix(self):
         rows = survey(self.lines, 10, [1, 6, 3, 2])
         self.assertEqual(replay(rows, .4, .4, .5)['accepted'], 0)
