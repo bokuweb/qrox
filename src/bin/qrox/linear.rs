@@ -65,6 +65,8 @@ thread_local! {
     pub static LIVE_MIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static HC_RMS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static MIX_STREAMS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static GATE2_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub static FUSE_GATE2: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static FUSE_GATE6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static FUSE_GATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
 }
@@ -438,33 +440,48 @@ impl Mix {
         self.finish(&normed, &low, true)
     }
     #[cfg(feature = "runtime")]
+    // A worker owns matching columns across all four streams. Consume the
+    // logits while still hot, preserving the stream reduction order.
+    fn gate_tiles<const N: usize>(
+        normed: &[f32],
+        kernel: impl Fn(usize, &mut [[f32; N]]) -> bool + Sync,
+    ) -> Vec<[f32; N]> {
+        use rayon::prelude::*;
+        const TILE: usize = 64;
+        let mut sum = vec![[0.; N]; 2048];
+        sum.par_chunks_mut(TILE).enumerate().for_each(|(t, dst)| {
+            let mut logits = [[0.; N]; TILE];
+            for stream in 0..4 {
+                let row = stream * 2048 + t * TILE;
+                assert!(kernel(row, &mut logits));
+                for j in 0..TILE {
+                    for i in 0..N {
+                        dst[j][i] += normed[i * 8192 + row + j] * sigmoid(logits[j][i]);
+                    }
+                }
+            }
+        });
+        sum
+    }
+    #[cfg(feature = "runtime")]
+    fn gate2(&self, hidden: &[f32], normed: &[f32]) -> Vec<[f32; 2]> {
+        let x: [_; 16] = std::array::from_fn(|i| quant(&hidden.as_chunks::<32>().0[i]));
+        Self::gate_tiles(normed, |row, dst| {
+            let weights = &self.up.blocks[row * 8..(row + dst.len()) * 8];
+            qrox::q8::matvec_columns(weights, &x, dst)
+        })
+    }
+    #[cfg(feature = "runtime")]
     fn gate6(&self, hidden: &[f32], normed: &[f32]) -> Vec<[f32; 6]> {
         use qrox::q8;
-        use rayon::prelude::*;
         let x = hidden
             .as_chunks::<32>()
             .0
             .iter()
             .map(quant)
             .collect::<Vec<_>>();
-        // Give each worker the same columns from all four streams. Reduce
-        // in stream order while the six-column tile is still in L1.
-        const TILE: usize = 64;
         let compute = |kernel: &(dyn Fn(usize, &mut [[f32; 6]]) -> bool + Sync)| {
-            let mut sum = vec![[0.; 6]; 2048];
-            sum.par_chunks_mut(TILE).enumerate().for_each(|(t, dst)| {
-                let mut logits = [[0.; 6]; TILE];
-                for stream in 0..4 {
-                    let row = stream * 2048 + t * TILE;
-                    assert!(kernel(row, &mut logits));
-                    for j in 0..TILE {
-                        for i in 0..6 {
-                            dst[j][i] += normed[i * 8192 + row + j] * sigmoid(logits[j][i]);
-                        }
-                    }
-                }
-            });
-            sum
+            Self::gate_tiles(normed, kernel)
         };
         #[cfg(all(
             feature = "runtime",
@@ -484,6 +501,7 @@ impl Mix {
                 true
             });
         }
+        const TILE: usize = 64;
         let weights = |row: usize| &self.up.blocks[row * 8..(row + TILE) * 8];
         #[cfg(any(
             all(target_arch = "aarch64", target_feature = "dotprod"),
@@ -582,6 +600,19 @@ impl Mix {
                     [0.; 4]
                 } else {
                     std::array::from_fn(|k| 2. * sigmoid(low[256 + k][0] * 0.25))
+                },
+            });
+        }
+        #[cfg(feature = "runtime")]
+        if N == 2 && FUSE_GATE2.get() && crate::parallel::active() {
+            GATE2_CALLS.set(GATE2_CALLS.get() + 1);
+            let sum = self.gate2(&hidden, normed);
+            return std::array::from_fn(|i| Branch {
+                input: std::array::from_fn(|j| sum[j][i] * 0.25),
+                inject: if low.len() == 256 {
+                    [0.; 4]
+                } else {
+                    std::array::from_fn(|k| 2. * sigmoid(low[256 + k][i] * 0.25))
                 },
             });
         }
@@ -1556,7 +1587,8 @@ fn mix_prefix_matches_full_tile() {
                 } else {
                     mix.mix(&x)
                 };
-                for n in 2..6 {
+                for (n, fused) in [(2, false), (2, true), (3, false), (4, false), (5, false)] {
+                    FUSE_GATE2.set(fused);
                     let actual = mix.mix_prefix(&x, n, parallel);
                     for (a, b) in actual[..n].iter().zip(&full) {
                         assert_eq!(a.inject.map(f32::to_bits), b.inject.map(f32::to_bits));

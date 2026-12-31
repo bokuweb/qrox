@@ -661,6 +661,7 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let gates2 = flags("QROX_FUSE_GATE2", "0")?;
     let gates6 = flags("QROX_FUSE_GATE6", "0")?;
     let gates = flags("QROX_FUSE_GATE", "0")?;
     let down_sums = flags("QROX_DOWN_SUM", "0")?;
@@ -1100,6 +1101,7 @@ pub fn run(
         println!("hc16={hc16} mix_streams={mix_streams}");
         let gate = hc16 || gates[round % gates.len()];
         let hc_panel = hc_panels[round % hc_panels.len()];
+        let gate2 = gates2[round % gates2.len()];
         let gate6 = hc_panel || gates6[round % gates6.len()];
         println!("fuse_gate6={gate6} hc_panel6={hc_panel}");
         println!("fuse_gate={gate}");
@@ -1401,6 +1403,8 @@ pub fn run(
             crate::moe::SHARE_IQ4.set(iq4);
             crate::linear::MIX_STREAMS.set(mix_streams);
             crate::linear::FUSE_GATE.set(gate);
+            crate::linear::FUSE_GATE2.set(gate2);
+            crate::linear::GATE2_CALLS.set(0);
             crate::linear::FUSE_GATE6.set(gate6);
             crate::moe::DOWN_SUM.set(down_sum);
             crate::moe::TILE_SUM.set(sum);
@@ -1822,6 +1826,13 @@ pub fn run(
                 model.decode::<1>(r, table, &ids, count, execution)
             }
         })?;
+        if gate2 {
+            let calls: usize = pool
+                .broadcast(|_| crate::linear::GATE2_CALLS.get())
+                .into_iter()
+                .sum();
+            println!("fuse_gate2_calls={calls}");
+        }
         if let Some(head) = &model.mtp_coarse {
             let [columns, rescored, full_scans] = head.take_stats();
             println!(
