@@ -133,6 +133,14 @@ impl Shortlist {
         [n, n * K.min(self.tiles.len() * 16), 0]
     }
     pub fn propose(&self, w: &[Block], x: &[Block]) -> std::io::Result<u64> {
+        self.rank::<false>(w, x).map(|v| v.0)
+    }
+    // The margin only describes the reranked shortlist, never target confidence.
+    pub(crate) fn rank<const GAP: bool>(
+        &self,
+        w: &[Block],
+        x: &[Block],
+    ) -> std::io::Result<(u64, f32)> {
         if x.len() != B || w.len() != self.tiles.len() * 16 * B {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -165,16 +173,41 @@ impl Shortlist {
             best.truncate(K);
         }
         self.calls.fetch_add(1, Relaxed);
-        best.par_iter()
+        let scores = best
+            .par_iter()
             .with_min_len(16)
             .map(|&(_, id)| {
                 let mut y = [0.];
                 q8::matvec(&w[id * B..][..B], x, &mut y);
                 (y[0], id)
             })
-            .filter(|v| v.0.is_finite())
-            .min_by(compare)
-            .map(|v| v.1 as u64)
+            .filter(|v| v.0.is_finite());
+        if !GAP {
+            return scores
+                .min_by(compare)
+                .map(|v| (v.1 as u64, 0.))
+                .ok_or_else(|| std::io::ErrorKind::InvalidData.into());
+        }
+        scores
+            .map(|v| (v, f32::NEG_INFINITY))
+            .reduce_with(|a, b| {
+                let (winner, other) = if compare(&a.0, &b.0).is_gt() {
+                    (b, a)
+                } else {
+                    (a, b)
+                };
+                (winner.0, winner.1.max(other.0 .0))
+            })
+            .map(|((score, id), second)| {
+                (
+                    id as u64,
+                    if second.is_finite() {
+                        score - second
+                    } else {
+                        0.
+                    },
+                )
+            })
             .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
     }
 }
@@ -199,6 +232,14 @@ fn packed_scores_and_selection() {
     assert!(head.propose(&w, &x[1..]).is_err());
     assert!(head.propose(&w[1..], x).is_err());
     assert_eq!(head.take_stats(), [1, K, 0]);
+    let (id, gap) = head.rank::<true>(&w, x).unwrap();
+    assert_eq!(id, 937);
+    assert!(gap > 0. && gap.is_finite());
+    let zero = [Block {
+        scale: [0; 2],
+        values: [0; 32],
+    }; B];
+    assert_eq!(head.rank::<true>(&w, &zero).unwrap(), (0, 0.));
     assert_eq!(
         head.propose(
             &w,
@@ -268,5 +309,11 @@ fn profile_real_proposals() {
         t.sort_unstable();
         t[n / 2]
     });
-    println!("proposal_rows={n} full_four_two_us={median:?} matches={hits:?} four_bytes={} two_bytes={} four_stats={:?} two_stats={:?}",four.bytes(),two.bytes(),four.take_stats(),two.take_stats());
+    println!(
+        "proposal_rows={n} full_four_two_us={median:?} matches={hits:?} four_bytes={} two_bytes={} four_stats={:?} two_stats={:?}",
+        four.bytes(),
+        two.bytes(),
+        four.take_stats(),
+        two.take_stats()
+    );
 }

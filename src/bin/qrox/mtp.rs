@@ -245,6 +245,12 @@ impl Weights {
             .collect();
         // Packed heads may own the only copy of the vocabulary matrix.
         if let (None, Some(head)) = (pages, model.mtp_coarse.as_ref()) {
+            if can_extend && self.min_gap > 0. {
+                if let crate::coarse::Proposal::Two(shortlist) = head {
+                    let (id, gap) = shortlist.rank::<true>(&model.out.blocks, &q)?;
+                    return Ok((id, gap >= self.min_gap));
+                }
+            }
             return head.propose(&model.out.blocks, &q).map(|id| (id, true));
         }
         match pages {
