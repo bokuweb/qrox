@@ -101,7 +101,9 @@ trap 'rm -rf "$dir"' EXIT
   fi
   if [[ "${MTP_FIRST_GAP:-false}" == true ]]; then
     target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-    modes=(plain twobothrouteple1 twobothrouteplelow1 twobothrouteplemid1 twobothrouteplehigh1 twobothrouteplehigh1 twobothrouteplemid1 twobothrouteplelow1 twobothrouteple1 plain_end)
+    modes=(plain twobothrouteple1 twobothrouteplelow1 twobothrouteplemid1 twobothrouteplehigh1
+           twobothrouteplemass1 twobothrouteplebypass1 twobothrouteplebypass1 twobothrouteplemass1
+           twobothrouteplehigh1 twobothrouteplemid1 twobothrouteplelow1 twobothrouteple1 plain_end)
   fi
   if [[ "${MTP_PANEL2:-false}" == true ]]; then
     cargo test --release --locked --bin qrox panel_pair_matches_raw_prefix | grep -E 'panel_pair_matches_raw_prefix .* ok'
@@ -258,8 +260,10 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == *oldpanelio1 ]]; then export QROX_GDN_PANEL2_ROWS=0; fi
     if [[ "$mode" == *widepanelio1 ]]; then export QROX_GDN_PANEL2_ROWS=16; fi
     if [[ "$mode" == *panelio1 ]]; then export QROX_GDN_OUT16=1 QROX_GDN_PANEL6=1; fi
-    export QROX_MTP_FIRST_GAP=0
+    export QROX_MTP_FIRST_GAP=0 QROX_MTP_FIRST_PCT=0
     case "$mode" in
+      twobothrouteplemass1) export QROX_MTP_FIRST_PCT=1 ;;
+      twobothrouteplebypass1) export QROX_MTP_FIRST_PCT=40 ;;
       twobothrouteplelow1) export QROX_MTP_FIRST_GAP=0.01 ;;
       twobothrouteplemid1) export QROX_MTP_FIRST_GAP=0.05 ;;
       twobothrouteplehigh1) export QROX_MTP_FIRST_GAP=0.2 ;;
@@ -470,6 +474,10 @@ trap 'rm -rf "$dir"' EXIT
       grep "^gdn_panel2_rows=$QROX_GDN_PANEL2_ROWS$" "$dir/$mode.log"
       grep '^gdn16_released_bytes=[1-9]' "$dir/$mode.log"
       grep '^gdn16_pack_ms=' "$dir/$mode.log"
+    fi
+    if [[ "$QROX_MTP_FIRST_PCT" != 0 ]]; then
+      grep -x "mtp_first_pct=$QROX_MTP_FIRST_PCT" "$dir/$mode.log"
+      grep '^mtp_first_bypassed=' "$dir/$mode.log"
     fi
     if [[ "$mode" == twobothrouteplehigh1 ]]; then grep -Eq "^mtp_first_bypassed=[1-9]" "$dir/$mode.log"; fi
     if [[ "$mode" == *prune3 ]]; then grep -Eq '^mtp_tail_pruned=[1-9]' "$dir/$mode.log"; fi

@@ -214,6 +214,7 @@ struct Execution {
     // Tokens drafted per verification by the MTP layer. Zero disables it.
     mtp: usize,
     mtp_prefix_pct: u8,
+    mtp_first_pct: u8,
     adaptive_mtp: bool,
     mtp_backoff: bool,
     mtp_end: bool,
@@ -1011,14 +1012,18 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let prefix_pct = std::env::var("QROX_MTP_PREFIX_PCT")
-        .unwrap_or_else(|_| "0".into())
-        .split(',')
-        .map(|v| match v.parse::<u8>() {
-            Ok(n @ 0..=100) => Ok(n),
-            _ => Err(invalid()),
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    let percentages = |key: &str| {
+        std::env::var(key)
+            .unwrap_or_else(|_| "0".into())
+            .split(',')
+            .map(|v| match v.parse::<u8>() {
+                Ok(n @ 0..=100) => Ok(n),
+                _ => Err(invalid()),
+            })
+            .collect::<io::Result<Vec<_>>>()
+    };
+    let prefix_pct = percentages("QROX_MTP_PREFIX_PCT")?;
+    let first_pct = percentages("QROX_MTP_FIRST_PCT")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
     let history_tail = flags("QROX_MTP_HISTORY_TAIL", "0")?;
     let mtp_records = flags("QROX_MTP_RECORD", "0")?;
@@ -1643,15 +1648,21 @@ pub fn run(
             return Err(invalid());
         }
         let mtp_prefix_pct = prefix_pct[round % prefix_pct.len()];
-        if mtp_prefix_pct > 0
-            && (mtp < 2 || mtp_coarse != 2 || head_panels[round % head_panels.len()]
-                || !model.mtp.as_ref().is_some_and(|w| w.full_vocab()))
+        let mtp_first_pct = first_pct[round % first_pct.len()];
+        if (mtp_prefix_pct > 0 && mtp < 2)
+            || ((mtp_prefix_pct > 0 || mtp_first_pct > 0)
+                && (mtp == 0
+                    || mtp_coarse != 2
+                    || head_panels[round % head_panels.len()]
+                    || !model.mtp.as_ref().is_some_and(|w| w.full_vocab())))
         {
             return Err(invalid());
         }
         println!("mtp_prefix_pct={mtp_prefix_pct}");
+        println!("mtp_first_pct={mtp_first_pct}");
         let execution = Execution {
             mtp_prefix_pct,
+            mtp_first_pct,
             mtp_backoff: backoff,
             prune: prune_flags[round % prune_flags.len()],
             verify36: verify36[round % verify36.len()],
@@ -7198,6 +7209,7 @@ impl Model {
                                 pos,
                                 mtp_limit.min(remaining - 1),
                                 execution.mtp_prefix_pct,
+                                execution.mtp_first_pct,
                             )?;
                             let proposal = draft.map(|(mut ids, used)| {
                                 mtp_end_calls += usize::from(end_pass);

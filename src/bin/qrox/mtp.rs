@@ -494,6 +494,7 @@ impl State {
         pos: usize,
         depth: usize,
         prefix_pct: u8,
+        first_pct: u8,
     ) -> io::Result<Option<([u64; 5], usize)>> {
         self.advance(w, &model.idx, r, tokens, pos)?;
         let start = Instant::now();
@@ -519,11 +520,13 @@ impl State {
                     x,
                     pages.as_deref(),
                     rank_gap,
-                    (prefix_pct > 0).then_some(&mut prefix),
+                    (prefix_pct > 0 || (first && first_pct > 0)).then_some(&mut prefix),
                 )?;
                 head += now.elapsed();
-                bypass = first && gap.is_some_and(|g| g < w.first_gap);
-                // Always retain the first guess unless FIRST_GAP opts out.
+                bypass = first
+                    && (gap.is_some_and(|g| g < w.first_gap)
+                        || prefix < f32::from(first_pct) / 100.);
+                // The first-token threshold is independent of tail pruning.
                 // Later weak guesses become the verifier's correction slot.
                 prune = !first && (prefix < floor || gap.is_some_and(|g| g < w.tail_gap));
                 first = false;

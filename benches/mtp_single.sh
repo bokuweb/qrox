@@ -38,8 +38,9 @@ if [[ $compare_combined == 1 ]]; then
     compare_groups=1
 fi
 compare_mass=${QROX_COMPARE_MTP_MASS:-0}
+compare_first_mass=${QROX_COMPARE_MTP_FIRST_MASS:-0}
 check_mtp=0
-if [[ $compare_mass == 1 ]]; then check_mtp=1; fi
+if [[ $compare_mass == 1 || $compare_first_mass == 1 ]]; then check_mtp=1; fi
 if [[ $compare_panel == 1 || $compare_wide == 1 || $compare_backoff == 1 || $compare_projection == 1 || $compare_end == 1 || $compare_groups == 1 || $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
 fi
@@ -48,7 +49,7 @@ run_mode() (
     unset QROX_MTP QROX_MTP_COARSE QROX_MTP_DRAFT
     export QROX_MTP_BACKOFF=0 QROX_MTP_ADAPTIVE=0 QROX_MTP_SHORT_KEY=0 QROX_MTP_HISTORY_TAIL=0 QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
     if [[ $check_mtp == 1 ]]; then
-        unset QROX_MTP_PREFIX_PCT QROX_MTP_MIN_GAP QROX_MTP_TAIL_GAP QROX_MTP_FIRST_GAP
+        unset QROX_MTP_FIRST_PCT QROX_MTP_PREFIX_PCT QROX_MTP_MIN_GAP QROX_MTP_TAIL_GAP QROX_MTP_FIRST_GAP
     fi
     if [[ $compare_end == 1 ]]; then
         export QROX_MTP_END=0 QROX_DFLASH_TAIL=0 QROX_DRAFT_TRACE=1
@@ -87,7 +88,7 @@ run_mode() (
                 if [[ $mode == gate* ]]; then export QROX_FUSE_GATE34=1; fi
             fi
             if [[ $mode == reject* ]]; then export QROX_MTP_REJECT_HEAD=1; fi ;;
-        depth1|depth3|depth5|mass5|adaptive5|backoff5|copy[34]|direct[34])
+        depth1|depth3|depth5|first_mass1|mass5|adaptive5|backoff5|copy[34]|direct[34])
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT="${mode: -1}"
             export QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
             export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1
@@ -96,6 +97,7 @@ run_mode() (
                 export QROX_Q8_TAIL_ROWS=0 QROX_GDN_PAIR_ROWS=0
                 if [[ $mode == copy* ]]; then export QROX_GDN_PREFIX=0; fi
             fi
+            if [[ $mode == first_mass1 ]]; then export QROX_MTP_FIRST_PCT=${QROX_MASS_PCT:-40}; fi
             if [[ $mode == mass5 ]]; then export QROX_MTP_PREFIX_PCT=${QROX_MASS_PCT:-50}; fi
             if [[ $mode == adaptive5 ]]; then export QROX_MTP_ADAPTIVE=1; fi
             if [[ $mode == backoff5 ]]; then export QROX_MTP_BACKOFF=1; fi ;;
@@ -159,6 +161,12 @@ run_mode() (
                 echo "mode=$mode unexpected history configuration" >&2
                 exit 1
             }
+        fi
+        if [[ $compare_first_mass == 1 ]]; then
+            grep -qx "mtp_first_pct=${QROX_MTP_FIRST_PCT:-0}" "$dir/log" || exit 1
+            if [[ -n ${QROX_MTP_DRAFT:-} ]]; then
+                grep -Eq '^mtp_first_bypassed=[0-9]+$' "$dir/log" || exit 1
+            fi
         fi
         if [[ $compare_mass == 1 ]]; then
             grep -qx "mtp_prefix_pct=${QROX_MTP_PREFIX_PCT:-0}" "$dir/log" || exit 1
@@ -352,9 +360,16 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_conv_calls=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(prefix_pct=|join=|stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_conv_calls=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(first_pct=|first_bypassed=|prefix_pct=|join=|stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ $compare_first_mass == 1 ]]; then
+    [[ ${QROX_MASS_PCT:-40} =~ ^([1-9][0-9]?|100)$ ]] || exit 2
+    for mode in plain depth1 first_mass1 first_mass1 depth1 plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_mass == 1 ]]; then
     [[ ${QROX_MASS_PCT:-50} =~ ^([1-9][0-9]?|100)$ ]] || exit 2
     for mode in plain depth1 depth5 mass5 mass5 depth5 depth1 plain; do
