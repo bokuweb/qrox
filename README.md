@@ -1634,7 +1634,9 @@ QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_Q8_PACKED_BATCH=1 python3 bench.py "$MODEL" \
   --parallel 1 7 8 --threads 16 32 --runs 3 --require-packed-batch --out build/packed78.jsonl
 ```
 
-`--require-packed-batch` は指定した 7・8 列それぞれの実行ログがなければ停止する。`packed_batch_observed` はプロセス内で該当列数が一度でも観測されたことを示す。入力処理や投機検証も同じ列数なら対象になるため、生成中の利用率はこの値からは求められない。
+`QROX_Q8_PACKED_BATCH=1` は従来どおり 7・8 列のみを選ぶ。2〜8 の数字を区切りなしで並べると列数を個別に選択できる。例えば `QROX_Q8_PACKED_BATCH=678` は 6〜8 列を対象にする。条件を満たした場合は既存の SIX_DUAL や VERIFY_BLOCKS より優先する。入力を分割量子化し、出力の行数が 16 の倍数でない場合は既存処理を使う。2 列と 4 列では遅い試行もあり、全幅の有効化は推奨しない。
+
+`--require-packed-batch` は選択した列数と `--parallel` の共通部分について、いずれかの実行ログがなければ停止する。`packed_batch_observed` はプロセス内で該当列数が一度でも観測されたことを示す。入力処理や投機検証も同じ列数なら対象になるため、生成中の利用率はこの値からは求められない。
 
 `QROX_NATIVE_BATCH=1` は未再配置の Q8_0 で 2〜6 系列の各 1 トークンを同時に処理する場合に使う。既定は無効。Qwen4 本体、AVX-512 VNNI と AVX2、内積長 8192 以下が対象。検証用の full と同じ作業配列を使う。追加の重みコピーは不要。単独生成には別途 `QROX_NATIVE_ROWS=1` を使う。
 
@@ -1679,7 +1681,7 @@ QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_Q8_PACKED_BATCH=1 python3 bench.py "$MODEL" \
 
 [M1 Pro の実モデルでの 6 件全体の内訳](profiles/m1-qwen4/six-ops.txt) は以前の [合成台帳の計測](profiles/m1-qwen4/README.md) で得た全 66 グラフを `python3 trace.py` で再集計した。ワーカー 0 の同期待ちを含む演算時間合計のうち、Q8_0 の 2〜6 列を合わせて 5511.44 ms（2.94%）、Expert が 53.77%。6 列単独の割合や EPYC の演算時間比率はこのログから分からない。
 
-新規の `QROX_TRACE=1` ログでは Q8 の列数を B1、B2、B3、B4、B5、B6、B7_PLUS に分ける。`python3 trace.py <ログファイル>` の B6 で 6 列の合計を確認できる。入力や出力の選択でも列数は変わるため、同時リクエスト数とは限らない。旧ログの B2_6 はそのまま集計する。
+新規の `QROX_TRACE=1` ログでは Q8 の列数を B1〜B8 と B9_PLUS に分ける。旧 B7_PLUS は 7 列以上をまとめた記録として読み込む。`python3 trace.py <ログファイル>` の B6 で 6 列の合計を確認できる。入力や出力の選択でも列数は変わるため、同時リクエスト数とは限らない。旧ログの B2_6 はそのまま集計する。
 
 [6 列限定版の再検証](profiles/six-dual-52072992493.txt) は Xeon Platinum 8573C、2 スレッド。重みのペア配置と並列量子化の有無を組み合わせた 4 条件すべてで端数を含むテスト出力が従来版とバイト一致。合成 413 行列の 6 列は各 9 回の中央値を順方向と逆方向で平均し、従来版 129.18 ms、限定版 90.84 ms（1.42 倍）。EPYC の結果とは別の測定。
 

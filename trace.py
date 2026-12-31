@@ -89,6 +89,15 @@ def qsa_profile(lines):
     return phases
 
 
+def wide_gate_count(counts):
+    """Retain the six-slot prompt classifier across old and new trace formats."""
+    active = [counts["Q8_QKV_GATE_B" + w] for w in ("7_PLUS", "7", "8", "9_PLUS")
+              if counts["Q8_QKV_GATE_B" + w]]
+    if len(active) > 1:
+        raise ValueError("Mixed Qwen4 projection widths")
+    return sum(active)
+
+
 def dense_counts(graph, linear=30, depth=40):
     """Validate Qwen4 linear projections using the remaining Q8 attention output for batch width."""
     counts = Counter()
@@ -149,7 +158,7 @@ def io_profile(lines, skip_blocks=""):
             active = False
             graph = graphs[len(rows)]
             counts = dense_counts(graph, linear, 40 - len(skipped))
-            n = counts["Q8_QKV_GATE_B7_PLUS"]
+            n = wide_gate_count(counts)
             if skipped:
                 outputs = [key[len("Q8_OUT_PROJ_"):] for key in counts if key.startswith("Q8_OUT_PROJ_")]
                 if (len(outputs) != 1 or counts["Q8_OUT_PROJ_"+outputs[0]] != 40-len(skipped)
@@ -230,7 +239,7 @@ def shared_routes(lines, *, timings=False):
             widths.clear()
             if pending:
                 if (len(pending) not in (39, 40) or len({r[0] for r in pending}) != 1 or
-                        dense_counts(graphs[index])["Q8_QKV_GATE_B7_PLUS"] != 30):
+                        wide_gate_count(dense_counts(graphs[index])) != 30):
                     raise ValueError("Incomplete or duplicate shared prompt routes")
                 row = (index, len(pending), *map(sum, zip(*pending)))
                 if timings:
@@ -252,7 +261,7 @@ def prompt_graphs(lines):
     """B>6 excludes ordinary decode for runs with at most six slots and no speculation."""
     graphs = []
     for graph in split_graphs(lines):
-        n = dense_counts(graph)["Q8_QKV_GATE_B7_PLUS"]
+        n = wide_gate_count(dense_counts(graph))
         if n and n != 30:
             raise ValueError("Incomplete Qwen4 prompt graph")
         if n:

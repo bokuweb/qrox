@@ -148,6 +148,14 @@ class TraceTests(unittest.TestCase):
                 report(steps, True)
             self.assertIn("Q8_OUTPUT_B1 2 0.02 9.0 39.13 9.0 10", out.getvalue())
 
+    def test_wide_batches(self):
+        lines = graph("7") + graph("8") + graph("9_PLUS") + graph("7_PLUS")
+        self.assertEqual(len(prompt_graphs(lines)), 4)
+        mixed = graph("7")
+        mixed.insert(2, "QROX_OP Q8_QKV_GATE_B8 1 1")
+        with self.assertRaisesRegex(ValueError, "Mixed"):
+            prompt_graphs(mixed)
+
     def test_mixed_prompt_batches(self):
         lines = graph("2") + graph("7_PLUS") + graph("6") + graph("7_PLUS") + graph()
         self.assertEqual(len(prompt_graphs(lines)), 2)

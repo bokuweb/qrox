@@ -39,6 +39,21 @@ class ExpertTrafficTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 target_io(bad, rounds)
 
+    def test_exact_wide_target_width(self):
+        from verify_traffic import target_io
+
+        def measure(label, width):
+            lines = [f"QROX_VERIFY_ROUTE {i} {width} 8" for i in range(40)]
+            lines += ["QROX_GRAPH_BEGIN", "QROX_IO majflt inblock 1 40",
+                      f"QROX_OP Q8_QKV_GATE_B{label} 30 5", "QROX_GRAPH_END"]
+            return target_io(lines, [([0.9] * (width - 1), 0)], ordinary=True)
+
+        for width in (7, 8, 9, 12):
+            label = width if width <= 8 else "9_PLUS"
+            self.assertEqual(measure(label, width), measure("7_PLUS", width))
+        with self.assertRaisesRegex(ValueError, "Unexpected target graph width"):
+            measure(7, 8)
+
     def test_ordinary_decode_tail(self):
         from verify_traffic import decode_tail, target_io
 

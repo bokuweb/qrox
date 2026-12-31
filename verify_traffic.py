@@ -66,8 +66,10 @@ def target_io(lines, samples, *, ordinary=False):
         if not active:
             continue
         width = len(samples[index][0]) + 1
-        key = "Q8_QKV_GATE_B" + (str(width) if width <= 6 else "7_PLUS")
-        if sum(n for op, n, _ in graph if op == key) != 30:
+        keys = {"Q8_QKV_GATE_B" + (str(width) if width <= 8 else "9_PLUS")}
+        if width >= 7:
+            keys.add("Q8_QKV_GATE_B7_PLUS")  # Historical traces combined all wide passes.
+        if sum(n for op, n, _ in graph if op in keys) != 30:
             raise ValueError("Unexpected target graph width")
         index += 1
         _, _, us, faults, reads, calls, errors = row

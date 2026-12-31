@@ -38,7 +38,7 @@ static const int qrox_q8_shapes[][2]={
     {3072,1536},{3072,3072},{3072,4096},{3072,4608},{3072,9216},{3072,12288},
     {768,3072},{1536,3072},{4096,3072},{12288,3072}
 };
-enum { QROX_SHAPES=sizeof(qrox_q8_shapes)/sizeof(*qrox_q8_shapes), QROX_WIDTHS=7, QROX_DENSE_START=GGML_OP_COUNT+3, QROX_MM_START=QROX_DENSE_START+QROX_WIDTHS*(6+QROX_SHAPES), QROX_EXPERT_START=QROX_MM_START+16, QROX_GROUPS=QROX_EXPERT_START+3*GGML_TYPE_COUNT };
+enum { QROX_SHAPES=sizeof(qrox_q8_shapes)/sizeof(*qrox_q8_shapes), QROX_WIDTHS=9, QROX_DENSE_START=GGML_OP_COUNT+3, QROX_MM_START=QROX_DENSE_START+QROX_WIDTHS*(6+QROX_SHAPES), QROX_EXPERT_START=QROX_MM_START+16, QROX_GROUPS=QROX_EXPERT_START+3*GGML_TYPE_COUNT };
 struct qrox_stats {
     struct qrox_io io;
     bool split_q8;
@@ -96,12 +96,12 @@ static int qrox_dense_key(struct qrox_stats *stats, const struct ggml_tensor *no
             if(k==qrox_q8_shapes[i][0] && rows==qrox_q8_shapes[i][1]) { shape=6+i; break; }
         }
     }
-    return QROX_DENSE_START+shape*QROX_WIDTHS+(n>=1 && n<=6?(int)n-1:6);
+    return QROX_DENSE_START+shape*QROX_WIDTHS+(n>=1 && n<QROX_WIDTHS?(int)n-1:QROX_WIDTHS-1);
 }
 static void qrox_report(const struct qrox_stats *stats) {
     const char *groups[]={"FUSED_SWIGLU","EXPERT_GATE_UP","EXPERT_DOWN"};
     const char *dense[]={"OUTPUT","QKV_GATE","OUT_PROJ","HC","SMALL","OTHER"};
-    const char *batch[]={"B1","B2","B3","B4","B5","B6","B7_PLUS"};
+    const char *batch[]={"B1","B2","B3","B4","B5","B6","B7","B8","B9_PLUS"};
     const struct qrox_io before=stats->io;
     const struct qrox_io after=before.valid ? qrox_io_snapshot() : before;
     fprintf(stderr,"QROX_GRAPH_BEGIN\n");
