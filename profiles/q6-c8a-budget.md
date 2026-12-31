@@ -2045,3 +2045,24 @@ mixの増加分156 msが本体検証の増加分とほぼ一致したため既�
 gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
   -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_gate2=true
 ```
+
+### GDN の連続する Q8 ブロックを AVX-512 でまとめる試験
+
+[EPYC 9V45、4スレッド](https://github.com/bokuweb/qrox/actions/runs/53023797463)。
+合成 Q5_K/Q6_K 混在、入力41、出力112、単独 MTP 1段。A は従来の投影、
+B は QROX_GDN_PAIR_ROWS=91。K 方向の2ブロックを1本の ZMM で内積し、
+浮動小数点の加算順序は維持する。ABBA BAAB 各4回の平均、時間は ms。
+
+|設定|tok/s|下書き|本体|うちGDN入力|うちGDN出力|語彙|復元|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|A|16.768|479|5149|1126|384|797|64|
+|B|16.890|470|5126|1168|387|784|63|
+
+全試行で通常生成と112 ID一致、採択40/70。ブロック単位の一致テストも通過。
+入力投影は3.8%遅く、全体の差0.7%も A の範囲 (16.484〜16.959) に収まる。
+既定値は変更しない。実モデルの標準 llama.cpp との比較には使えない。
+
+```sh
+gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
+  -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_gate2=true -f mtp_borrow=true
+```
