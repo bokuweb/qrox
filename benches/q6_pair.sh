@@ -12,30 +12,38 @@ if [[ ${PROFILE_PAIR_Q5:-0} == 1 ]]; then
 else
     unset PROFILE_PAIR_Q5
 fi
+base=56-panel
+marker="QROX_Q${q}_PAIR active"
+if [[ ${PROFILE_PAIR_FOLD:-0} == 1 ]]; then
+    [[ $q == 6 ]]
+    base=56-pair
+    paired=56-pair-fold
+    marker="QROX_Q6_PAIR_FOLD active"
+fi
 for pool in 256 32; do
     if [[ $pool == 32 ]]; then export PROFILE_HOT=1; else unset PROFILE_HOT; fi
     # Compare every element outside of timed runs. No repack buffer is installed.
     ref=$(mktemp -d)
-    for mode in ggml 56-panel; do
+    for mode in ggml "$base"; do
         QROX_Q6=1 PROFILE_REFERENCE="$ref" PROFILE_WRITE=1 QROX_RUST_EXPERT=$mode build/profile-pair "${1:-4}" 24 >/dev/null
         for k in 512 2048; do
             for b in 1 8; do test -s "$ref/ref_q${q}_K_${k}_$b"; done
         done
         strict=0
-        if [[ $mode == 56-panel ]]; then strict=1; fi
+        if [[ $mode == "$base" ]]; then strict=1; fi
         QROX_Q6=1 PROFILE_REFERENCE="$ref" QROX_COMPARE_SHARED6=$strict QROX_RUST_EXPERT="$paired" build/profile-pair "${1:-4}" 24
     done
     rm -f "$ref"/ref_q${q}_K_*
     rmdir "$ref"
     i=0
-    for mode in ggml 56-panel "$paired" "$paired" 56-panel ggml; do
+    for mode in ggml "$base" "$paired" "$paired" "$base" ggml; do
         f=build/pair-$pool-$i
         QROX_RUST_EXPERT=$mode build/profile-pair "${1:-4}" "${2:-96}" >"$f" 2>"$f.err" || { cat "$f.err"; exit 1; }
-        if [[ $mode == "$paired" ]]; then grep -q "QROX_Q${q}_PAIR active" "$f.err"; fi
+        if [[ $mode == "$paired" ]]; then grep -q "$marker" "$f.err"; fi
         if [[ $mode != ggml ]]; then
             diff <(cut -d, -f1-4,7 build/pair-$pool-1) <(cut -d, -f1-4,7 "$f")
         fi
-        grep ',8,' "$f" | sed "s/^/pair_profile pool=$pool mode=$mode /"
+        grep -E ',(1|8),' "$f" | sed "s/^/pair_profile pool=$pool mode=$mode /"
         i=$((i+1))
     done
 done

@@ -1126,6 +1126,22 @@ pub fn matvec_two_seeded<
     x: &[[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
+    matvec_two_refs::<K, N, M, C, RELOAD, false>(w, x.each_ref(), y)
+}
+
+#[inline(always)]
+pub(crate) fn matvec_two_refs<
+    const K: usize,
+    const N: usize,
+    const M: usize,
+    const C: usize,
+    const RELOAD: bool,
+    const SHUFFLE: bool,
+>(
+    w: &[u8],
+    x: [&[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
     if !matches!(C, 0 | 2 | 4) {
         return false;
     }
@@ -1144,7 +1160,7 @@ pub fn matvec_two_seeded<
         target_feature = "avx2"
     ))]
     {
-        let seeds = x.each_ref().map(correction_seeds::<K, C>);
+        let seeds = x.map(correction_seeds::<K, C>);
         for (r, row) in w.chunks_exact(K * 210).enumerate() {
             // Benchmark reloading inputs from their original layout instead of
             // letting LLVM hoist vectors into stack slots across rows.
@@ -1154,7 +1170,7 @@ pub fn matvec_two_seeded<
                 let blocks = pair.as_chunks::<210>().0;
                 let parts = core::array::from_fn::<_, 2, _>(|b| {
                     let k = 2 * j + b;
-                    dot_partials::<N, C>(
+                    dot_layout::<N, C, SHUFFLE>(
                         &blocks[b],
                         core::array::from_fn(|i| &x[i][k]),
                         core::array::from_fn(|i| &x[i][k].q),
@@ -1185,7 +1201,7 @@ pub fn matvec_two_seeded<
         target_feature = "avx2"
     )))]
     {
-        x.iter().zip(y).all(|(a, b)| matvec::<false>(w, a, b))
+        x.into_iter().zip(y).all(|(a, b)| matvec::<false>(w, a, b))
     }
 }
 

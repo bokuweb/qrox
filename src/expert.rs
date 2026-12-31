@@ -136,6 +136,79 @@ pub unsafe extern "C" fn qrox_pair_plan(
 /// # Safety
 /// Same as qrox_q6_panel for two independent input vectors and disjoint outputs.
 #[no_mangle]
+pub unsafe extern "C" fn qrox_q6_pair_fold(
+    w: *const u8,
+    x: *const Input,
+    x2: *const Input,
+    y: *mut f32,
+    y2: *mut f32,
+    rows: usize,
+    blocks: usize,
+) -> bool {
+    if !q6::HAS_CENTERED || !matches!(blocks, 2 | 8) || !(1..=2048).contains(&rows) {
+        return false;
+    }
+    let weights = core::slice::from_raw_parts(w, rows * blocks * 210);
+    let dst = [
+        core::slice::from_raw_parts_mut(y, rows),
+        core::slice::from_raw_parts_mut(y2, rows),
+    ];
+    // The router may select non-adjacent slots. Borrow each vector in place.
+    if blocks == 2 {
+        q6::matvec_two_refs::<2, 2, 4, 4, false, true>(weights, [&*x.cast(), &*x2.cast()], dst)
+    } else {
+        q6::matvec_two_refs::<8, 2, 4, 4, false, true>(weights, [&*x.cast(), &*x2.cast()], dst)
+    }
+}
+
+#[test]
+fn folded_pair_matches_old() {
+    if !q6::HAS_CENTERED {
+        return;
+    }
+    let mut w: [u8; 210 * 8 * 5] = core::array::from_fn(|i| (i * 73 + i / 17) as u8);
+    for b in w.chunks_exact_mut(210) {
+        b[209] = 0x28;
+    }
+    for blocks in [2, 8] {
+        for extreme in [None, Some(-128), Some(127)] {
+            let inputs: [Input; 19] = core::array::from_fn(|k| {
+                Input::new(
+                    (k + 1) as f32 * 0.017,
+                    core::array::from_fn(|i| extreme.unwrap_or((i * 71 + k * 113) as i8)),
+                )
+            });
+            let run = |kernel: unsafe extern "C" fn(
+                *const u8,
+                *const Input,
+                *const Input,
+                *mut f32,
+                *mut f32,
+                usize,
+                usize,
+            ) -> bool| {
+                let mut out = [f32::NAN; 10];
+                unsafe {
+                    assert!(kernel(
+                        w.as_ptr(),
+                        &inputs[11],
+                        &inputs[0],
+                        out.as_mut_ptr(),
+                        out.as_mut_ptr().add(5),
+                        5,
+                        blocks
+                    ));
+                }
+                out.map(f32::to_bits)
+            };
+            assert_eq!(run(qrox_q6_pair), run(qrox_q6_pair_fold));
+        }
+    }
+}
+
+/// # Safety
+/// Same as qrox_q6_panel for two independent input vectors and disjoint outputs.
+#[no_mangle]
 pub unsafe extern "C" fn qrox_q6_pair(
     w: *const u8,
     x: *const Input,
