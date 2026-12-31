@@ -1199,13 +1199,15 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             1 => q8::pair_prefix_sign,
             2 => q8::pair_prefix_rows::<2>,
             4 => q8::pair_prefix_rows::<4>,
-            width_bits @ (8 | 256 | 512) => {
+            layout @ (8 | 256 | 512..=514) => {
                 // Share the signed-dot corrections and expanded scales across
                 // workers, writing directly into the two live tile columns.
                 let packed: Vec<_> = q8::packed::dual(inputs).collect();
-                let kernel = match width_bits {
-                    256 => q8::packed::dual_prefix_four::<true>,
-                    512 => q8::packed::dual_prefix_four::<false>,
+                let kernel = match layout {
+                    256 => q8::packed::dual_prefix_rows::<4, true>,
+                    512 => q8::packed::dual_prefix_rows::<4, false>,
+                    513 => q8::packed::dual_prefix_rows::<1, false>,
+                    514 => q8::packed::dual_prefix_rows::<2, false>,
                     _ => q8::packed::dual_prefix,
                 };
                 assert!(split(w, &packed, out, width, kernel));

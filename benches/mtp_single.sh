@@ -382,8 +382,8 @@ if [[ $compare_backoff == 1 ]]; then
     exit 0
 fi
 if [[ $compare_projection == 1 ]]; then
-    for mode in plain mtp_proj0 mtp_proj256 mtp_proj512 mtp_proj8 \
-                mtp_proj8 mtp_proj512 mtp_proj256 mtp_proj0 plain; do
+    for mode in plain mtp_proj0 mtp_proj256 mtp_proj512 mtp_proj513 mtp_proj514 mtp_proj8 \
+                mtp_proj8 mtp_proj514 mtp_proj513 mtp_proj512 mtp_proj256 mtp_proj0 plain; do
         run_mode "$mode"
     done
     exit 0

@@ -711,12 +711,12 @@ pub mod packed {
         apply_dual_impl::<8, 6, false>(w, p, out)
     }
     #[cfg(target_arch = "x86_64")]
-    pub fn dual_prefix_four<const YMM: bool>(
+    pub fn dual_prefix_rows<const R: usize, const YMM: bool>(
         w: &[Block],
         p: &[Dual],
         out: &mut [[f32; 6]],
     ) -> bool {
-        apply_dual_impl::<4, 6, YMM>(w, p, out)
+        apply_dual_impl::<R, 6, YMM>(w, p, out)
     }
     #[cfg(target_arch = "x86_64")]
     fn apply_dual_impl<const R: usize, const N: usize, const YMM: bool>(
@@ -772,8 +772,10 @@ pub mod packed {
             assert!(!apply_dual(&w[1..], &p, &mut b));
             for kernel in [
                 dual_prefix,
-                dual_prefix_four::<true>,
-                dual_prefix_four::<false>,
+                dual_prefix_rows::<4, true>,
+                dual_prefix_rows::<4, false>,
+                dual_prefix_rows::<1, false>,
+                dual_prefix_rows::<2, false>,
             ] {
                 let mut tile = [[-123.; 6]; 11];
                 assert!(kernel(&w, &p, &mut tile));
