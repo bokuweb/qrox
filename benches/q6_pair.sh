@@ -10,6 +10,9 @@ for pool in 256 32; do
     ref=$(mktemp -d)
     for mode in ggml 56-panel; do
         QROX_Q6=only PROFILE_REFERENCE="$ref" PROFILE_WRITE=1 QROX_RUST_EXPERT=$mode build/profile-pair "${1:-4}" 24 >/dev/null
+        for k in 512 2048; do
+            for b in 1 8; do test -s "$ref/ref_q6_K_${k}_$b"; done
+        done
         strict=0
         if [[ $mode == 56-panel ]]; then strict=1; fi
         QROX_Q6=only PROFILE_REFERENCE="$ref" QROX_COMPARE_SHARED6=$strict QROX_RUST_EXPERT=56-pair build/profile-pair "${1:-4}" 24

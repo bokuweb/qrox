@@ -120,3 +120,12 @@ down で 2 行をまとめる。gate/up と Q5_K は 56 と共通。
 非対応 CPU では既存経路に戻る。通常配置が再配置で迂回されることもあるため、
 比較実行では gate/up と down の実行ログがそろわなければエラーにする。
 ログは全フェーズを通した発動確認。短い正解確認 8 件と Agent 100 件は別評価。
+
+[重複 Expert の共有](qwen-q6-pair.md) は次のコマンドで標準、56、56-pair を比較する。
+上記の PANEL 指定とは併用しない。gate/up と down のログに加えて
+`QROX_Q6_PAIR active` が出なければ失敗する。これはサーバー内で少なくとも
+一度ペア処理を使ったことを示す。各並列数での使用率は示さない。
+
+```sh
+QROX_PROBE_Q6_PAIR=1 "$bin/nano_probe" --cpu-pair qwen "$QWEN" "$USD" 32 3 >q6-pair.jsonl 2>q6-pair.log
+```

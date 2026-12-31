@@ -42,6 +42,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 [Expert の配分と 8 入力共有の比較](profiles/rust-expert8.md) は `QROX_EXPERT_SPREAD=1` と `QROX_EXPERT8=1` で個別に試せる。
 [Q6_K の先読みと補正](profiles/rust-q6-stream.md) は Rust 単独生成の連続4ブロック版で `QROX_Q6_STREAM=1` を指定すると試せる。既定は無効。
+[Q6_K の重複 Expert 共有](profiles/qwen-q6-pair.md) は AVX-512 VNNI の CPU サーバーで `QROX_RUST_EXPERT=56-pair` を指定すると試せる。既定は無効。
 
 [Q6_K の入力を64バイト境界にそろえる実験](profiles/rust-q6-aligned.md) は EPYC 9V45 の合成 Expert 処理で単独が4.41%、6並列が既定比2.43%遅くなったため、テスト限定。
 

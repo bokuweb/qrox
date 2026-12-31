@@ -145,14 +145,15 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
             for (size_t j=0;j<ggml_nbytes(y);++j)
                 hash=(hash^((unsigned char*)y->data)[j])*1099511628211ULL;
         }
+        const bool verified=file && !write;
         if(file) {
             if(!write && fgetc(file)!=EOF) std::abort();
             if(fclose(file)!=0) std::abort();
-            if(!write && buf) fprintf(stderr,"%s K=%d B=%d max_abs=%g\n",ggml_type_name(type),k,b,max_error);
+            if(verified) fprintf(stderr,"%s K=%d B=%d max_abs=%g\n",ggml_type_name(type),k,b,max_error);
         }
         std::sort(us.begin(),us.end());
         printf("%s,%d,%d,%d,%.3f,%.3f,%llx,%.9g\n",ggml_type_name(type),k,b,threads,
-               us[us.size()/2],us[us.size()*95/100],(unsigned long long)hash,buf && file && !write?max_error:-1.f);
+               us[us.size()/2],us[us.size()*95/100],(unsigned long long)hash,verified?max_error:-1.f);
         fflush(stdout);
     }
     if(buf) ggml_backend_buffer_free(buf);
