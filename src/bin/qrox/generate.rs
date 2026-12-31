@@ -200,6 +200,7 @@ struct Execution {
     trim_draft: bool,
     trim_head: bool,
     reject_head: bool,
+    pair_head: u16,
     trim_columns: bool,
     verify_live: usize,
     live_gdn: bool,
@@ -925,6 +926,19 @@ pub fn run(
         if short_head_default { "1" } else { "0" },
     )?;
     let reject_head = flags("QROX_MTP_REJECT_HEAD", "0")?;
+    let pair_head = match std::env::var("QROX_MTP_PAIR_HEAD").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => 0,
+        Ok("256") if NATIVE_VNNI => 256,
+        Ok("512") if NATIVE_VNNI => 512,
+        _ => return Err(invalid()),
+    };
+    if pair_head != 0
+        && (reject_head.contains(&true)
+            || head_panels.contains(&true)
+            || coarse_heads.iter().any(Option::is_some))
+    {
+        return Err(invalid());
+    }
     let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
@@ -1636,6 +1650,7 @@ pub fn run(
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             trim_columns: trim_columns[round % trim_columns.len()]
                 && !head_panels[round % head_panels.len()],
+            pair_head,
             reject_head: reject_head[round % reject_head.len()],
             trim_head: trim_head[round % trim_head.len()],
             trim_draft: trim_draft[round % trim_draft.len()],
@@ -6344,7 +6359,7 @@ impl Model {
             };
         }
         Ok(match prefix.len() / 64 {
-            2 => commit_probe(row, width, budget, &self.verify_two(prefix, None)?.0),
+            2 => commit_probe(row, width, budget, &self.verify_two(prefix, None, 0)?.0),
             6 => confirm!(6),
             12 => confirm!(12),
             18 => confirm!(18),
@@ -6355,7 +6370,12 @@ impl Model {
         })
     }
 
-    fn verify_two(&self, x: &[qrox::q8::Block], draft: Option<u64>) -> io::Result<([u64; 2], usize)> {
+    fn verify_two(
+        &self,
+        x: &[qrox::q8::Block],
+        draft: Option<u64>,
+        pair_head: u16,
+    ) -> io::Result<([u64; 2], usize)> {
         if let Some(head) = &self.coarse {
             return head.greedy(&self.out.blocks, x).map(|ids| (ids, 0));
         }
@@ -6368,6 +6388,10 @@ impl Model {
         ))]
         if let Some((panels, true)) = &self.head16 {
             return crate::parallel::vnni::panel_two(panels, x).map(|ids| (ids, 0));
+        }
+        if pair_head != 0 {
+            return crate::parallel::packed_pair_head(&self.out.blocks, x, pair_head)
+                .map(|ids| (ids, 0));
         }
         if let Some(id) = draft {
             return crate::parallel::reject_pair(&self.out.blocks, x, id);
@@ -7657,7 +7681,7 @@ impl Model {
                                             let n = if partial { width } else { 6 };
                                             seq[i][seq[i].len() - (n - 1)]
                                         });
-                                        let (pair, skipped) = self.verify_two(&packed, draft)?;
+                                        let (pair, skipped) = self.verify_two(&packed, draft, execution.pair_head)?;
                                         ids[..2].copy_from_slice(&pair);
                                         reject_stats.0 += usize::from(skipped > 0);
                                         reject_stats.1 += skipped;
@@ -8067,6 +8091,9 @@ impl Model {
             );
         }
         if trace {
+            if execution.pair_head != 0 {
+                println!("mtp_pair_head={}", execution.pair_head);
+            }
             if execution.reject_head {
                 println!("reject_head_calls={} skipped_rows={}", reject_stats.0, reject_stats.1);
             }

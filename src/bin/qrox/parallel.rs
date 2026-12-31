@@ -2404,6 +2404,29 @@ fn reject_pair_preserves_accepted_and_corrected_ids() {
 }
 
 // A trimmed DFlash proposal still needs the first rejected token's score.
+// Reuse activation corrections and scales across the entire vocabulary.
+// The original row-major weights remain available for draft rescoring.
+pub fn packed_pair_head(w: &[Block], x: &[Block], bits: u16) -> std::io::Result<[u64; 2]> {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    if !x.is_empty() && x.len().is_multiple_of(2) && matches!(bits, 256 | 512) {
+        let packed: Vec<_> = q8::packed::dual(x).collect();
+        let kernel = if bits == 256 {
+            q8::packed::apply_dual_ymm::<2>
+        } else {
+            q8::packed::apply_dual::<2>
+        };
+        return winners::<2, 256>(w, x.len() / 2, |tile, y| kernel(tile, &packed, y));
+    }
+    let _ = (w, x, bits);
+    Err(std::io::ErrorKind::InvalidInput.into())
+}
+
 pub fn trimmed_greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64; N]> {
     if !(2..=5).contains(&N) || x.is_empty() || !x.len().is_multiple_of(N) {
         return Err(std::io::ErrorKind::InvalidInput.into());

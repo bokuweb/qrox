@@ -146,7 +146,12 @@ trap 'rm -rf "$dir"' EXIT
              twogdnsplit1 twogdnlocalsplit1 twogdnlocal1 twogdnrows1 twogdn1 plain_end)
     fi
   fi
+  if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_GATE2:-false}" == true ]]; then
+    modes=(plain twogdn1 twogdnhead256x1 twogdnhead512x1 twogdnhead512x1 twogdnhead256x1 twogdn1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
+    export QROX_MTP_PAIR_HEAD=0
+    if [[ "$mode" == twogdnhead*x1 ]]; then export QROX_MTP_PAIR_HEAD="${mode:10:3}"; fi
     export QROX_MTP_SHARED_ROWS=0
     if [[ "$mode" == *rows? ]]; then export QROX_MTP_SHARED_ROWS=1; fi
     if [[ "$mode" == twogdnlocal* ]]; then export QROX_MTP_SHARED_ROWS=2; fi
@@ -187,7 +192,7 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
     if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi
     if [[ "$mode" == twogdnrow4x1 ]]; then export QROX_GDN_PAIR_ROWS=4; fi
-    if [[ "$mode" == twogdnfixed* || "$mode" == twogdn1 || "$mode" == twogdntrim1 || "$mode" == twogdnsplit1 || "$mode" == twogdnrows1 || "$mode" == twogdnlocal* ]]; then unset QROX_GDN_PREFIX; fi
+    if [[ "$mode" == twogdnfixed* || "$mode" == twogdn1 || "$mode" == twogdntrim1 || "$mode" == twogdnsplit1 || "$mode" == twogdnrows1 || "$mode" == twogdnlocal* || "$mode" == twogdnhead* ]]; then unset QROX_GDN_PREFIX; fi
     export QROX_LIVE_PLE=0
     if [[ "$mode" == twoboth*ple* ]]; then export QROX_LIVE_PLE=1; fi
     export QROX_LIVE_ROUTER=0
@@ -227,6 +232,10 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_MTP_REJECT_HEAD=0
     if [[ "$mode" == *reject? ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+    if [[ "$mode" == twogdnhead* ]]; then
+      grep "^mtp_pair_head=$QROX_MTP_PAIR_HEAD$" "$dir/$mode.log"
+      grep '^trimmed_head_width=2 calls=[1-9]' "$dir/$mode.log"
+    fi
     if [[ "$mode" == *reject? ]]; then
       if [[ "$multi_reject" == true ]]; then
         grep "^trimmed_head_width=$((1 + ${mode: -1})) calls=[1-9]" "$dir/$mode.log"
