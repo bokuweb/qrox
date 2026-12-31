@@ -1104,6 +1104,7 @@ pub fn run(
     // Keep the original four defaults independent of the newer pair's overrides.
     let pair = live_pair_default(live, |k| std::env::var_os(k).is_some());
     let auto_gate = gate2_default(pair, &tail_rows);
+    let dual_gate = flags("QROX_DUAL_GATE", "0")? == [true];
     let gates2 = flags("QROX_FUSE_GATE2", auto_gate)?;
     let gates34 = flags("QROX_FUSE_GATE34", "0")?;
     let borrow_pairs = flags(
@@ -1643,6 +1644,8 @@ pub fn run(
             SKIPPED_INPUTS.set(0);
             BORROW_PAIR.set(borrow_pair);
             BORROW_CALLS.set(0);
+            crate::linear::DUAL_GATE.set(dual_gate);
+            crate::linear::DUAL_GATE_CALLS.set(0);
             crate::linear::FUSE_GATE2.set(gate2);
             crate::linear::GATE2_CALLS.set(0);
             crate::linear::FUSE_GATE34.set(gate34);
@@ -2206,6 +2209,13 @@ pub fn run(
                 .into_iter()
                 .sum();
             println!("fuse_gate2_calls={calls}");
+            if dual_gate {
+                let dual: usize = pool
+                    .broadcast(|_| crate::linear::DUAL_GATE_CALLS.get())
+                    .into_iter()
+                    .sum();
+                println!("dual_gate_calls={dual}");
+            }
         }
         if gate34 {
             let calls: usize = pool

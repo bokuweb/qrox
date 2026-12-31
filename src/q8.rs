@@ -890,7 +890,7 @@ pub mod packed {
                 })
                 .collect::<Vec<_>>()
         };
-        for k in [1, 63, 64, 128] {
+        for k in [1, 8, 63, 64, 128] {
             let x = blocks(2 * k, 31);
             let w = blocks(11 * k, 97);
             let mut a = [[0.; 2]; 11];

@@ -67,6 +67,8 @@ thread_local! {
     pub static HC_RMS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static MIX_STREAMS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static GATE2_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub static DUAL_GATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static DUAL_GATE_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static FUSE_GATE2: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static GATE34_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static FUSE_GATE34: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -471,6 +473,25 @@ impl Mix {
         let chunks = hidden.as_chunks::<32>().0;
         let x: [[_; 8]; N] =
             std::array::from_fn(|t| std::array::from_fn(|i| quant(&chunks[t * 8 + i])));
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        if N == 2 && DUAL_GATE.get() {
+            // All 8192 rows use the same eight pairs. Keep the packed
+            // activations and signed dot corrections local to this call.
+            use qrox::q8::packed;
+            let mut pairs = packed::dual(x.as_flattened());
+            let packed: [_; 8] = std::array::from_fn(|_| pairs.next().unwrap());
+            DUAL_GATE_CALLS.set(DUAL_GATE_CALLS.get() + 1);
+            return Self::gate_tiles(normed, |row, dst| {
+                let weights = &self.up.blocks[row * 8..(row + dst.len()) * 8];
+                packed::apply_dual(weights, &packed, dst)
+            });
+        }
         Self::gate_tiles(normed, |row, dst| {
             let weights = &self.up.blocks[row * 8..(row + dst.len()) * 8];
             qrox::q8::matvec_columns(weights, x.as_flattened(), dst)
@@ -1619,6 +1640,7 @@ fn mix_prefix_matches_full_tile() {
                     (2, false), (2, true), (3, false), (3, true),
                     (4, false), (4, true), (5, false),
                 ] {
+                    DUAL_GATE.set(fused);
                     FUSE_GATE2.set(fused);
                     FUSE_GATE34.set(fused);
                     GATE34_CALLS.set(0);

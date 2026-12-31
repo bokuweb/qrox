@@ -307,7 +307,15 @@ trap 'rm -rf "$dir"' EXIT
     b=twogdnendcutprobebothpairsplit1
     modes=(plain "$a" "$b" "$b" "$a" "$b" "$a" "$a" "$b" plain_end)
   fi
+  if [[ "$mixed" == true && "${MTP_GATE2:-false}" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" != true ]]; then
+    cargo test --release --locked --bin qrox mix_prefix_matches_full_tile | grep 'mix_prefix_matches_full_tile .* ok'
+    a=twogdnendcutbothpairsplit1
+    b=twogdnendcutdualgbothpairsplit1
+    modes=(plain "$a" "$b" "$b" "$a" "$b" "$a" "$a" "$b" plain_end)
+  fi
   for mode in "${modes[@]}"; do
+    export QROX_DUAL_GATE=0
+    if [[ "$mode" == *dualg* ]]; then export QROX_DUAL_GATE=1; fi
     if [[ "$mixed" == true ]]; then
       export QROX_Q45_TWO=0 QROX_Q45_SHARED_PLANES=0 QROX_Q45_COLUMNS=0
       case "$mode" in
@@ -461,6 +469,7 @@ trap 'rm -rf "$dir"' EXIT
       if [[ "$mode" == *local* ]]; then export QROX_MTP_SHARED_ROWS=2; fi
     fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+    if [[ "$QROX_DUAL_GATE" == 1 ]]; then grep '^dual_gate_calls=[1-9]' "$dir/$mode.log"; fi
     if [[ "$mode" == twogdnendconfidence5 || "$mode" == twogdnendprefix5 ]]; then
       grep -E '^mtp_(calls|first_bypassed|tail_pruned|end|expert_split|group_split|prefix_pct|depth)=' "$dir/$mode.log"
       grep -qx 'mtp_prefix_pct=80' "$dir/$mode.log"
