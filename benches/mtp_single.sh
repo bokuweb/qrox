@@ -75,7 +75,7 @@ run_mode() (
             if [[ $mode == mtp_prefix ]]; then export QROX_GDN_PREFIX=1; fi ;;
     esac
     if [[ $compare_projection == 1 ]]; then
-        export QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=1
+        export QROX_Q8_TAIL_ROWS=0 QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=1
         if [[ $mode == mtp_proj* ]]; then export QROX_GDN_PAIR_ROWS=${mode#mtp_proj}; fi
     fi
     if [[ $compare_state == 1 ]]; then

@@ -155,8 +155,8 @@ trap 'rm -rf "$dir"' EXIT
     modes=(plain twogdn1 twogdnhead256x1 twogdnhead512x1 twogdnhead512x1 twogdnhead256x1 twogdn1 plain_end)
   fi
   if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_GDN:-false}" == true && "${MTP_EXPERTS:-false}" != true ]]; then
-    modes=(plain twogdn1 twogdnymm1 twogdnzmm1 twogdndual1
-           twogdndual1 twogdnzmm1 twogdnymm1 twogdn1 plain_end)
+    modes=(plain twogdn1 twogdnproj256x1 twogdnproj512x1 twogdndual1
+           twogdndual1 twogdnproj512x1 twogdnproj256x1 twogdn1 plain_end)
   fi
   if [[ "$hot_groups" == true ]]; then
     modes=(plain twogdn1 twogdnsplit1 twogdnhalfsplit1 twogdnquartersplit1
@@ -219,8 +219,8 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == *gap3 ]]; then export QROX_MTP_MIN_GAP=2; fi
     export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0 QROX_GDN_FIXED_TWO=0
     if [[ "$mode" == twogdnfixed* ]]; then export QROX_GDN_FIXED_TWO=1; fi
-    if [[ "$mode" == twogdnymm1 ]]; then export QROX_GDN_PAIR_ROWS=256; fi
-    if [[ "$mode" == twogdnzmm1 ]]; then export QROX_GDN_PAIR_ROWS=512; fi
+    if [[ "$mode" == twogdnproj256x1 ]]; then export QROX_GDN_PAIR_ROWS=256; fi
+    if [[ "$mode" == twogdnproj512x1 ]]; then export QROX_GDN_PAIR_ROWS=512; fi
     if [[ "$mode" == twogdndual1 ]]; then export QROX_GDN_PAIR_ROWS=8; fi
     if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
     if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi
