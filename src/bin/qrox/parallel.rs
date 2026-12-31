@@ -101,7 +101,8 @@ thread_local! {
     pub static GDN_ALIGN6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static VERIFY_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(64)};
     pub static TAIL_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
-    pub static HEAD_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+    #[cfg(test)]
+    static HEAD_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     pub static Q8_TASKS: std::cell::Cell<usize> = const {std::cell::Cell::new(2)};
     pub static GROUP_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_PAIRS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -2244,6 +2245,7 @@ pub fn trimmed_greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Resu
     }
     let width = x.len() / N;
     #[cfg(all(
+        test,
         target_arch = "x86_64",
         target_feature = "avx512vnni",
         target_feature = "avx512vl",

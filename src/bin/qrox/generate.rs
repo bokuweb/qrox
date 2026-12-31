@@ -390,18 +390,6 @@ pub fn run(
                 .ok_or_else(invalid)
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let head_rows = std::env::var("QROX_Q8_HEAD_ROWS")
-        .unwrap_or_else(|_| "0".into())
-        .split(',')
-        .map(|s| {
-            match s {
-                "auto" => None,
-                _ => crate::parallel::tail_policy(s, NATIVE_VNNI),
-            }
-            .map(|policy| (s.to_owned(), policy))
-            .ok_or_else(invalid)
-        })
-        .collect::<io::Result<Vec<_>>>()?;
     let single_rows = std::env::var("QROX_SINGLE_Q8")
         .unwrap_or_else(|_| {
             if apple_dot {
@@ -779,7 +767,13 @@ pub fn run(
     let only = flags("QROX_TEMPLATE_ONLY", "0")?;
     let template = flags("QROX_TEMPLATE", "0")?;
     let fields = flags("QROX_FIELDS", "0")?;
-    let trim_columns = flags("QROX_DRAFT_HEAD_COLUMNS", "0")?;
+    // A raw 2..4-column scan beat even packed six on EPYC. Preserve
+    // explicit probe selection and allow disabling this for paired trials.
+    let short_head_default = NATIVE_VNNI && verify_probe.iter().all(Option::is_none);
+    let trim_columns = flags(
+        "QROX_DRAFT_HEAD_COLUMNS",
+        if short_head_default { "1" } else { "0" },
+    )?;
     let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
     let live_gdn = flags("QROX_LIVE_GDN", "0")?;
     let live_qsa = flags("QROX_LIVE_QSA", "0")?;
@@ -1041,8 +1035,6 @@ pub fn run(
         let score_rows = verify_rows[round % verify_rows.len()];
         let (ref label, tail) = tail_rows[round % tail_rows.len()];
         println!("q8_tail_rows={label}");
-        let (ref head_label, head_policy) = head_rows[round % head_rows.len()];
-        println!("q8_head_rows={head_label}");
         let tasks = q8_tasks[round % q8_tasks.len()];
         println!("q8_tasks={tasks}");
         let single = single_rows[round % single_rows.len()];
@@ -1290,7 +1282,6 @@ pub fn run(
             crate::parallel::VERIFY_ROWS.set(score_rows);
             crate::parallel::Q8_TASKS.set(tasks);
             crate::parallel::TAIL_ROWS.set(tail);
-            crate::parallel::HEAD_ROWS.set(head_policy);
             crate::parallel::GDN_ZMM4.set(zmm4);
             crate::parallel::GDN_ALIGN6.set(align6);
             crate::parallel::EXPAND_Q8.set(expand);
