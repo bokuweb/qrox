@@ -28,6 +28,8 @@ compare_wide=${QROX_COMPARE_GDN_WIDE:-0}
 compare_panel=${QROX_COMPARE_MTP_PANEL:-0}
 compare_backoff=${QROX_COMPARE_MTP_BACKOFF:-0}
 compare_combined=${QROX_COMPARE_MTP_COMBINED:-0}
+compare_join=${QROX_COMPARE_MTP_JOIN:-0}
+if [[ $compare_join == 1 ]]; then compare_combined=1; fi
 if [[ $compare_combined == 1 ]]; then
     compare_end=1
     compare_state=1
@@ -49,7 +51,7 @@ run_mode() (
         if [[ $mode == mtp_end ]]; then export QROX_MTP_END=1; fi
     fi
     if [[ $compare_combined == 1 ]]; then
-        export QROX_GDN_INPUT_PAIR=0 QROX_GDN_WINDOW6=0
+        export QROX_GDN_INPUT_PAIR=0 QROX_GDN_WINDOW6=0 QROX_MTP_JOIN=routed
         if [[ $mode == mtp_cut_pair_split || $mode == mtp_cut_window_split ]]; then
             export QROX_GDN_INPUT_PAIR=1
             if [[ $mode == mtp_cut_window_split ]]; then export QROX_GDN_WINDOW6=1; fi
@@ -57,6 +59,12 @@ run_mode() (
         export QROX_MTP_REJECT_HEAD=0 QROX_MTP_PAIR_HEAD=0 QROX_MTP_SHARED_ROWS=0
         export QROX_TILED_HEAD=1 QROX_DRAFT_HEAD_COLUMNS=1 QROX_HEAD_PANEL6=0 QROX_HEAD_COARSE=0
         if [[ $mode == mtp_cut*split ]]; then export QROX_MTP_REJECT_HEAD=1; fi
+        if [[ $compare_join == 1 && $mode == mtp_cut*split ]]; then
+            export QROX_GDN_INPUT_PAIR=1
+            if [[ $mode == *shared_split ]]; then export QROX_MTP_JOIN=shared; fi
+            if [[ $mode == *serial_split ]]; then export QROX_MTP_JOIN=serial; fi
+            if [[ $mode == *local* ]]; then export QROX_MTP_SHARED_ROWS=2; fi
+        fi
         if [[ $mode == mtp_* ]]; then export QROX_MTP_END=1; fi
     fi
     if [[ $compare_pair == 1 ]]; then
@@ -301,6 +309,19 @@ run_mode() (
                 echo "mode=$mode unexpected GDN convolution count" >&2
                 exit 1
             }
+            if [[ $compare_join == 1 ]]; then
+                rows=Off
+                if [[ $QROX_MTP_SHARED_ROWS == 2 ]]; then rows=Local; fi
+                grep -q "^mtp_shared_rows=$rows calls=$((40 * calls)) " "$dir/log"
+                awk -F'[= ]' -v order="$QROX_MTP_JOIN" -v n="$((40 * calls))" '
+                    /^mtp_join=/ && tolower($2)==order && $4==n && $6>0 && NF==12 &&
+                    $8<=n && $10+$12<=$6+0.02 &&
+                    (order!="serial" || ($8==n && $12==0)) {ok=1}
+                    END {exit !ok}' "$dir/log" || {
+                    echo "mode=$mode missing or inconsistent Expert join timings" >&2
+                    exit 1
+                }
+            fi
             # All drafts may be accepted, in which case no rows can be skipped.
             grep -Eq '^reject_head_calls=[0-9]+ skipped_rows=[0-9]+$' "$dir/log"
         fi
@@ -318,9 +339,17 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_conv_calls=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_conv_calls=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(join=|stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ $compare_join == 1 ]]; then
+    for mode in plain mtp mtp_cut_pair_split mtp_cut_shared_split mtp_cut_serial_split \
+                mtp_cut_local_split mtp_cut_local_shared_split mtp_cut_local_shared_split \
+                mtp_cut_local_split mtp_cut_serial_split mtp_cut_shared_split mtp_cut_pair_split mtp plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_combined == 1 ]]; then
     for mode in plain mtp mtp_experts mtp_stack_split mtp_cut_split \
                 mtp_cut_pair_split mtp_cut_window_split mtp_cut_window_split mtp_cut_pair_split \
