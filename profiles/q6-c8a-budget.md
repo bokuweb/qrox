@@ -1982,3 +1982,21 @@ Aは従来の語彙順、Bは2ビット下書きの上位128件を本体のQ8で
 gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
   -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true -f mtp_gate2=true
 ```
+
+### Q8 活性値の丸め
+
+[同一EPYC 9V45での比較](https://github.com/bokuweb/qrox/actions/runs/53018891710)。
+32要素の入力512組を各2000周。下表の時間は1ブロックあたり。
+既定では切り捨てた整数との差を符号付きで評価し、±0.5で加減算。
+従来の絶対値と符号復元を省いた。参照実装と境界値のテストを通過。
+
+| 丸め | 旧処理 ns | 新処理 ns | 平均時間の比 |
+|---|---:|---:|---:|
+| 既定、ちょうど半分はゼロから遠い方 | 6.99 / 7.15 | 6.17 / 6.26 | 1.14倍 |
+| QROX_Q8_EVEN=1、ちょうど半分は偶数 | 28.79 / 28.64 | 4.15 / 4.13 | 6.94倍 |
+
+[別のEPYC 9V74](https://github.com/bokuweb/qrox/actions/runs/53018016344)では
+偶数丸めのスカラー版48.90 / 48.77 ns、AVX-512版5.77 / 5.78 ns。
+丸め規則間で出力は変わり得るため、偶数丸めは明示指定時だけ使用。
+いずれも量子化の単体測定。生成全体の速度比は未確認。
+再現は `gh workflow run rust-q8.yml -f qwen_eight=true`。
