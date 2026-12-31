@@ -27,6 +27,14 @@ set -eo pipefail
     echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC except for individual router or PLE profiles"
     exit 0
   fi
+  combined=false
+  if [[ "${MTP_END:-false}" == true && "${MTP_EXPERTS:-false}" == true && "${MTP_DEFAULTS:-false}" == true ]]; then
+    combined=true
+    if ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+      echo "::notice::Skipped combined profile on non-EPYC"
+      exit 0
+    fi
+  fi
   export RUSTFLAGS="-C target-cpu=native"
   cargo build --release --locked --bin qrox
   dir=$(mktemp -d)
@@ -182,6 +190,11 @@ trap 'rm -rf "$dir"' EXIT
       modes=(plain twogdn1 twogdnend1 twogdnend2 twogdnend3 twogdnend1 twogdn1 plain_end)
     fi
   fi
+  if [[ "$combined" == true ]]; then
+    export QROX_PROFILE_GDN_PAIR=1
+    modes=(plain twogdn1 twogdnend1 twogdnendfastsplit1 twogdnendcutsplit1
+           twogdnendcutsplit1 twogdnendfastsplit1 twogdnend1 twogdn1 plain_end)
+  fi
   backoff=false
   if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_FIRST_GAP:-false}" == true ]]; then
     backoff=true
@@ -292,7 +305,15 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == *prefix[34] ]]; then export QROX_GDN_PREFIX=1; fi
     export QROX_MTP_REJECT_HEAD=0
     if [[ "$mode" == *reject? ]]; then export QROX_MTP_REJECT_HEAD=1; fi
+    if [[ "$mode" == twogdnend*split1 ]]; then
+      export QROX_GDN_FIXED_TWO=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_STACK_PAIR=1
+      if [[ "$mode" == twogdnendcutsplit1 ]]; then export QROX_MTP_REJECT_HEAD=1; fi
+    fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+    if [[ "$mode" == twogdnend*split1 ]]; then
+      grep '^gdn_fixed_two=true state_calls=[1-9]' "$dir/$mode.log"
+      if [[ "$mode" == twogdnendcutsplit1 ]]; then grep '^reject_head_calls=[1-9]' "$dir/$mode.log"; fi
+    fi
     if [[ "$mode" == *prefix[34] ]]; then
       grep -q ' gdn_prefix=true$' "$dir/$mode.log"
       for variant in "${mode/prefix/}" "$mode"; do
@@ -328,15 +349,16 @@ trap 'rm -rf "$dir"' EXIT
     fi
     if [[ "$hot_groups" == true && "$mode" == two* ]]; then
       stack=false
-      if [[ "$mode" == twogdnstacksplit1 ]]; then stack=true; fi
+      if [[ "$QROX_MTP_STACK_PAIR" == 1 ]]; then stack=true; fi
       grep -qx "mtp_stack_pair=$stack" "$dir/$mode.log"
       grep -Eq "^mtp_group_split=$QROX_MTP_GROUP_SPLIT multi_groups=[1-9]" "$dir/$mode.log"
       {
         grep '^mtp_calls=' "$dir/$mode.log" | cut -d']' -f1
         grep '^mtp_expert_split=' "$dir/$mode.log" | cut -d' ' -f2-5
       } > "$dir/hot_counts"
-      if [[ ! -f "$dir/hot_ref" ]]; then cp "$dir/hot_counts" "$dir/hot_ref"; fi
-      diff -u "$dir/hot_ref" "$dir/hot_counts"
+      ref="$dir/hot_ref_$QROX_MTP_END"
+      if [[ ! -f "$ref" ]]; then cp "$dir/hot_counts" "$ref"; fi
+      diff -u "$ref" "$dir/hot_counts"
     fi
     if [[ "$shared_rows" == true && "$mode" == two* ]]; then
       expected=Off
