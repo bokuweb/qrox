@@ -1332,6 +1332,63 @@ pub mod packed {
     pub fn apply_rows<const R: usize>(w: &[Block], p: &[Six], out: &mut [[f32; 6]]) -> bool {
         apply_columns::<R, 6>(w, p, out)
     }
+    // Keep the even/odd reduction order of arm_rows for greedy parity.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn tile<const R: usize, const N: usize>(w: &[Block], p: &[Tile<N>]) -> [[f32; N]; R] {
+        use core::arch::aarch64::*;
+        // SAFETY: apply_prefix checks the shape and supplies R complete rows.
+        unsafe {
+            let mut sums = [[[vdupq_n_f32(0.); N]; R]; 2];
+            let mut add = |k: usize, b: &Tile<N>, lane: usize| {
+                for r in 0..R {
+                    let a = w.get_unchecked(r * p.len() + k);
+                    let d = native_scale(a);
+                    for j in 0..N {
+                        let dot = vcvtq_f32_s32(partial_bytes(&a.values, &b.values[j]));
+                        sums[lane][r][j] = vfmaq_n_f32(sums[lane][r][j], dot, d * b.scales[j]);
+                    }
+                }
+            };
+            let mut pairs = p.chunks_exact(2);
+            for (i, pair) in pairs.by_ref().enumerate() {
+                add(2 * i, &pair[0], 0);
+                add(2 * i + 1, &pair[1], 1);
+            }
+            if let [last] = pairs.remainder() {
+                add(p.len() - 1, last, 0);
+            }
+            core::array::from_fn(|r| {
+                core::array::from_fn(|j| vaddvq_f32(sums[0][r][j]) + vaddvq_f32(sums[1][r][j]))
+            })
+        }
+    }
+
+    /// Store only the live columns, preserving unscored journal entries.
+    pub fn apply_prefix<const N: usize>(
+        w: &[Block],
+        p: &[Tile<N>],
+        out: &mut [[f32; 6]],
+    ) -> bool {
+        if !matches!(N, 2 | 3)
+            || p.is_empty()
+            || p.len().checked_mul(out.len()) != Some(w.len())
+        {
+            return false;
+        }
+        let (rows, tail) = out.as_chunks_mut::<2>();
+        let mut weights = w.chunks_exact(2 * p.len());
+        for (r, y) in weights.by_ref().zip(rows) {
+            for (dst, src) in y.iter_mut().zip(tile::<2, N>(r, p)) {
+                dst[..N].copy_from_slice(&src);
+            }
+        }
+        if let [dst] = tail {
+            dst[..N].copy_from_slice(&tile::<1, N>(weights.remainder(), p)[0]);
+        }
+        true
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub fn apply_columns<const R: usize, const N: usize>(
         w: &[Block],
@@ -1599,6 +1656,48 @@ mod tests {
         assert!(!matvec(&data, x, &mut out));
         assert!(!matvec(&[], &[], &mut out));
     }
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "dotprod"),
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        )
+    ))]
+    #[test]
+    fn packed_live_columns_preserve_journal() {
+        extern crate std;
+        fn check<const N: usize>(n: usize, rows: usize) {
+            let mut state = 145u32;
+            let mut block = |_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                Block {
+                    scale: (0x2800 + (state >> 22) as u16).to_le_bytes(),
+                    values: core::array::from_fn(|i| (state >> (i % 24)) as i8),
+                }
+            };
+            let mut x: std::vec::Vec<_> = (0..N * n).map(&mut block).collect();
+            let mut w: std::vec::Vec<_> = (0..rows * n).map(block).collect();
+            x[0].values = [-128; 32];
+            w[0].values = [-128; 32];
+            let packed: std::vec::Vec<_> = packed::pack_columns::<N>(&x).collect();
+            let mut a = std::vec![[17.; 6]; rows];
+            let mut b = a.clone();
+            assert!(matvec_prefix::<N, 6>(&w, &x, &mut a));
+            assert!(!packed::apply_prefix::<N>(&w[1..], &packed, &mut b));
+            assert!(packed::apply_prefix::<N>(&w, &packed, &mut b));
+            for (x, y) in a.iter().zip(b) {
+                assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits));
+            }
+        }
+        for n in [1, 5, 64, 128] {
+            check::<2>(n, 7);
+            check::<3>(n, 8);
+        }
+    }
+
     #[test]
     fn six_matches_independent_columns() {
         let mut seed = 41u32;

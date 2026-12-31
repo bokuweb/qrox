@@ -103,6 +103,7 @@ thread_local! {
     pub static GDN_ALIGN6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static VERIFY_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(64)};
     pub static GDN_PAIR_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub static PACK_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static GDN_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static TAIL_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     #[cfg(test)]
@@ -1247,6 +1248,33 @@ pub mod vnni {
 pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usize) {
     let width = w.len() / out.len();
     let inputs = &x[..width * live];
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "dotprod"),
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        )
+    ))]
+    if PACK_PREFIX.get() && w.len() >= 32768 && matches!(live, 2 | 3) {
+        fn run<const N: usize>(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) {
+            let packed: Vec<_> = q8::packed::pack_columns::<N>(x).collect();
+            assert!(split(
+                w,
+                &packed,
+                out,
+                packed.len(),
+                q8::packed::apply_prefix::<N>
+            ));
+        }
+        return if live == 2 {
+            run::<2>(w, inputs, out)
+        } else {
+            run::<3>(w, inputs, out)
+        };
+    }
     let kernel = match live {
         #[cfg(all(
             target_arch = "x86_64",

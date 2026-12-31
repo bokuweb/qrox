@@ -1274,6 +1274,7 @@ pub fn run(
     let direct_add = flags("QROX_MTP_DIRECT_ADD", "0")?;
     let live_router = flags("QROX_LIVE_ROUTER", pair)?;
     let live_ple = flags("QROX_LIVE_PLE", pair)?;
+    let pack_prefix = flags("QROX_PACK_PREFIX", "0")?;
     let gdn_prefix = flags(
         "QROX_GDN_PREFIX",
         prefix_default(auto_gate, &gates2, &borrow_pairs, &lookup),
@@ -1510,7 +1511,16 @@ pub fn run(
         let (ref label, tail) = tail_rows[round % tail_rows.len()];
         let input_pair = gdn_pair[round % gdn_pair.len()];
         println!("gdn_input_pair={input_pair}");
-        let prefix = pair_rows != 0 || gdn_prefix[round % gdn_prefix.len()];
+        let packed_prefix = pack_prefix[round % pack_prefix.len()];
+        if packed_prefix
+            && (!(NATIVE_VNNI || cfg!(all(target_arch = "aarch64", target_feature = "dotprod")))
+                || pair_rows != 0
+                || tail[..2] != [0, 0])
+        {
+            return Err(invalid());
+        }
+        println!("pack_prefix={packed_prefix}");
+        let prefix = packed_prefix || pair_rows != 0 || gdn_prefix[round % gdn_prefix.len()];
         if pair_rows != 0 && tail[0] != 0 {
             return Err(invalid());
         }
@@ -1795,6 +1805,7 @@ pub fn run(
             crate::parallel::VERIFY_ROWS.set(score_rows);
             crate::parallel::Q8_TASKS.set(tasks);
             crate::parallel::TAIL_ROWS.set(tail);
+            crate::parallel::PACK_PREFIX.set(packed_prefix);
             crate::parallel::GDN_PREFIX.set(prefix);
             crate::parallel::GDN_PAIR_ROWS.set(pair_rows);
             gdn::DIRECT_CALLS.set(0);

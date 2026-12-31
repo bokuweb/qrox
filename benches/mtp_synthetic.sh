@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Run from the repository root. Example: MTP_EXPERTS=true bash benches/mtp_synthetic.sh
 set -eo pipefail
+  packed_prefix=false
+  if [[ "${MTP_PAIR:-false}" == true && "${MTP_YMM:-false}" == true && "${MTP_EXPERTS:-false}" != true ]]; then
+    packed_prefix=true
+    if grep -qw avx512_vnni /proc/cpuinfo; then
+      RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --lib packed_live_columns_preserve_journal | grep 'packed_live_columns_preserve_journal .* ok'
+    fi
+  fi
   if [[ "${MTP_PANEL2:-false}" == true ]] && grep -qw avx512_vnni /proc/cpuinfo && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
     echo "::notice::Non-EPYC AVX-512 runner: checking paired projections only, skipping AMD timing"
     export RUSTFLAGS="-C target-cpu=native"
@@ -55,6 +62,10 @@ trap 'rm -rf "$dir"' EXIT
   model="$dir/synthetic-00001-of-00002.gguf"
   python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
   export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
+  if [[ "$packed_prefix" == true ]]; then
+    QROX_MTP_COARSE_ROWS=248320 bash benches/mtp_pack_prefix.sh "$model" "$dir/input"
+    exit 0
+  fi
   if [[ "$mixed" == true && "${MTP_HISTORY:-false}" == true ]]; then
     cargo test --release --locked --bin qrox prior_draft_resynchronizes_only_on_a_unique_suffix | grep 'prior_draft_resynchronizes_only_on_a_unique_suffix .* ok'
     bash benches/prior.sh "$model" "$dir/input"
