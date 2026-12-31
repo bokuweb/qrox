@@ -1,5 +1,5 @@
 """Write a small stand-in for Qwen4-35B-A3B UD-Q6_K, to run qrox end to end.
-usage: python synthetic_qwen4.py DIR [NOISE], then run qrox on DIR/synthetic-00001-of-00002.gguf
+usage: python synthetic_qwen4.py DIR [NOISE [SEED]], then run qrox on DIR/synthetic-00001-of-00002.gguf
 
 The tensors have the real names, shapes and types, except that all trunk experts
 are Q6_K. They share random data, so both shards need about 1.2 GB on disk. The text is meaningless. The next token mostly
@@ -41,14 +41,14 @@ def header(tensors, meta):
     return out + bytes(-len(out) % 32)
 
 
-def dense(n, scale):
-    data = bytearray(os.urandom(n))
+def dense(n, scale, random_bytes):
+    data = bytearray(random_bytes(n))
     data[0::34], data[1::34] = (bytes([b]) * (n // 34) for b in f16(scale))
     return data
 
 
-def q6(n, scale):
-    data = bytearray(os.urandom(n))
+def q6(n, scale, random_bytes):
+    data = bytearray(random_bytes(n))
     for i in range(16):
         data[192 + i::210] = bytes([8]) * (n // 210)
     data[208::210], data[209::210] = (bytes([b]) * (n // 210) for b in f16(scale))
@@ -57,6 +57,7 @@ def q6(n, scale):
 
 def main():
     out, noise = sys.argv[1], float(sys.argv[2]) if len(sys.argv) > 2 else 1.0
+    random_bytes = random.Random(int(sys.argv[3])).randbytes if len(sys.argv) > 3 else os.urandom
     rng = random.Random(1)
     experts = size(14, [WIDTH, 512, 256])
     # Regions of data. Tensors point into them and overlap.
@@ -67,9 +68,9 @@ def main():
         identity[at:at + 2] = f16(1 / 127)
         identity[at + 2 + row % 32] = 127
     regions = {
-        "dense": dense(size(8, [WIDTH, VOCAB]), 1e-4 * noise),
-        "tokens": q6(size(14, [WIDTH, VOCAB]), 0.007),
-        "experts": q6(experts, 5e-5 * noise),
+        "dense": dense(size(8, [WIDTH, VOCAB]), 1e-4 * noise, random_bytes),
+        "tokens": q6(size(14, [WIDTH, VOCAB]), 0.007, random_bytes),
+        "experts": q6(experts, 5e-5 * noise, random_bytes),
         "identity": identity,
         "ones": struct.pack("<f", 1) * 8192,
         "router": b"".join(floats[4 * i:] + floats[:4 * i] for i in range(256)),
