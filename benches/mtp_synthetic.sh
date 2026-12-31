@@ -162,8 +162,14 @@ trap 'rm -rf "$dir"' EXIT
     if ! grep -q 'AMD EPYC' /proc/cpuinfo; then
       echo "::notice::Checking short MTP windows only. Exclude non-AMD timings."
     fi
-    export QROX_PREDICT=16
-    modes=(plain twogdn1 twogdnend1 twogdnend2 twogdnend3 twogdnend1 twogdn1 plain_end)
+    if [[ "${MTP_DEFAULTS:-false}" == true ]]; then
+      # Keep the usual 112 outputs to measure how the last few passes
+      # affect a longer decode with both accepted and rejected proposals.
+      modes=(plain twogdn1 twogdnend1 twogdnend1 twogdn1 plain_end)
+    else
+      export QROX_PREDICT=16
+      modes=(plain twogdn1 twogdnend1 twogdnend2 twogdnend3 twogdnend1 twogdn1 plain_end)
+    fi
   fi
   for mode in "${modes[@]}"; do
     export QROX_MTP_END=0
@@ -256,7 +262,7 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "${MTP_END:-false}" == true && "$mode" == two* ]]; then
       expected='false calls=0'
       if [[ "$mode" == twogdnend* ]]; then expected='true calls=[1-9][0-9]*'; fi
-      grep -E "^mtp_end=$expected$" "$dir/$mode.log"
+      grep -Eq "^mtp_end=$expected$" "$dir/$mode.log"
     fi
     if [[ "$mode" == twogdnhead* ]]; then
       grep "^mtp_pair_head=$QROX_MTP_PAIR_HEAD$" "$dir/$mode.log"
