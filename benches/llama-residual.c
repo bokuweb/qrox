@@ -8,7 +8,9 @@
 static float last[40][8192];
 static bool seen[40];
 static float *all;
-static int width;
+// With QROX_REFERENCE_PREFILL, capture a prompt followed by teacher-forced
+// one-token decode steps. Keep every row in the original layer-major format.
+static int width, batch_start, batch_rows;
 
 static bool capture(struct ggml_tensor *t, bool ask, void *unused) {
     (void) unused;
@@ -24,8 +26,8 @@ static bool capture(struct ggml_tensor *t, bool ask, void *unused) {
     memcpy(last[layer], (float *) t->data + ggml_nelements(t) - 8192, sizeof last[layer]);
     if (all) {
         int rows = ggml_nelements(t) / 8192;
-        if (rows != width && !(layer == 39 && rows == 1)) abort();
-        memcpy(all + ((layer + 1) * width - rows) * 8192, t->data, rows * sizeof last[layer]);
+        if (rows != batch_rows && !(layer == 39 && rows == 1)) abort();
+        memcpy(all + (layer * width + batch_start + batch_rows - rows) * 8192, t->data, rows * sizeof last[layer]);
     }
     seen[layer] = true;
     return true;
@@ -40,6 +42,14 @@ int main(int argc, char **argv) {
         ids[n++] = id;
     }
     if (!feof(stdin) || n == 0) return 1;
+    int prefill = n;
+    const char *prefix = getenv("QROX_REFERENCE_PREFILL");
+    if (prefix) {
+        char *end;
+        long value = strtol(prefix, &end, 10);
+        if (*end || value < 1 || value > n || value > 512) return 1;
+        prefill = (int) value;
+    }
     if (getenv("QROX_ISOLATE_LAYERS")) {
         if (n > 512) return 1;
         width = n;
@@ -67,8 +77,13 @@ int main(int argc, char **argv) {
         ? LLAMA_FLASH_ATTN_TYPE_AUTO : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cp.cb_eval = capture;
     struct llama_context *ctx = llama_init_from_model(m, cp);
-    if (!ctx || llama_decode(ctx, llama_batch_get_one(ids, n))) return 2;
-    for (int i = 0; i < 40; i++) if (!seen[i]) return 3;
+    if (!ctx) return 2;
+    for (batch_start = 0; batch_start < n; batch_start += batch_rows) {
+        batch_rows = batch_start == 0 ? prefill : 1;
+        memset(seen, 0, sizeof seen);
+        if (llama_decode(ctx, llama_batch_get_one(ids + batch_start, batch_rows))) return 2;
+        for (int i = 0; i < 40; i++) if (!seen[i]) return 3;
+    }
     const float *x = llama_get_logits_ith(ctx, -1);
     int best = 0, second = -1;
     for (int i = 1; i < vocab; i++) {

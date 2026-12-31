@@ -1077,3 +1077,66 @@ RSSは両設定を含むプロセスの最大値。時間はms。
 全語彙20.35〜23.35、縮小22.44〜24.21 tok/s。各群に最大158、594件の
 major faultがあり、本体時間の変動も含む。短い英語入力1件での結果で、
 AMD実機や日本語での改善、標準版との256 ID一致は未確認。
+
+### 逐次生成の参照と2段目の採択条件
+
+M1 Pro、CPU 4スレッド、同じQ6、英語の9入力。標準版の256生成の先頭80件を
+`story-q6-greedy80.ids` に保存した。先頭64件は従来の参照と一致。
+以前の比較で通常生成が分岐した72番目と、偶数丸めでも分岐した81番目のうち、
+今回は前者を含む80件までを検査した。
+
+```bash
+p=profiles/m1-qwen4
+export QROX_EXPECT_IDS="$p/story-q6-greedy80.ids"
+export QROX_THREADS=4 QROX_PREDICT=80 QROX_QSA_FLASH_INPUTS=1 QROX_Q8_EVEN=1
+export QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0
+QROX_COMPARE_MTP_ROWS=32768 QROX_COMPARE_ROWS_DEPTH=2 \
+  bash benches/mtp_depth.sh "$model" "$p/story.ids"
+QROX_MTP_COARSE_ROWS=32768 QROX_COMPARE_KEEP_PCT=6 \
+  bash benches/mtp_depth.sh "$model" "$p/story.ids"
+```
+
+各比較は通常生成1回と2段MTPをABBA BAABの順で実行し、全9回で標準版の80 IDと一致。
+各群4回の中央値。延長は初手から次の候補を計算する閾値、保持は2手目を検証に回す
+累積確率の閾値。いずれも下書き側のみで適用し、本体の語彙は全件を維持した。
+時間はms。各比較内で速度を比べる。
+
+|比較|下書き先頭行数|延長/保持 %|検証回数|初手/2手目採択|下書き|本体検証|語彙|復元|tok/s|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|語彙|248320|95/80|41|31/7|232|2676|243|13|24.78|
+|語彙|32768|95/80|41|31/7|114|2684|245|14|25.65|
+|閾値|32768|95/80|41|31/7|125|3003|267|14|22.91|
+|閾値|32768|80/60|40|30/9|120|2748|256|13|24.99|
+|低閾値|32768|95/80|41|31/7|115|2693|243|13|25.59|
+|低閾値|32768|60/40|38|28/13|123|2767|240|18|24.91|
+
+低閾値は2本目のコマンドに `QROX_COMPARE_SECOND_EXTEND=60 QROX_COMPARE_SECOND_KEEP=40`
+を加えた。検証3回を省けても、棄却位置専用の重みは3.88→5.72 GB、
+検証用Expert全体は50.35→51.44 GBに増えて速度も低下した。
+
+延長80%・保持60%では、検証用Expertの論理読み出しは50.35→50.30 GB、
+棄却位置でしか使わない重みは3.88→3.90 GB。実際のDRAM転送量は未測定。
+95/80の4回が18.60〜25.76 tok/s、80/60が24.12〜25.75 tok/sで範囲は重なる。
+この1入力から既定値は変更しない。AMDの速度やAgent精度は未確認。
+
+#### 72番目の出力を層別に追跡
+
+```bash
+{ cat "$p/story.ids"; cut -d' ' -f1-71 "$p/story-q6-greedy80.ids"; } > step80.ids
+QROX_REFERENCE_PREFILL=9 QROX_REFERENCE_FLASH=auto QROX_ISOLATE_LAYERS=1 \
+  "$LLAMA_RESIDUAL" "$model" step80.bin 0 < step80.ids
+for even in 0 1; do
+  QROX_Q8_EVEN=$even QROX_PREFILL120=1 QROX_PREDICT=1 QROX_MMAP_Q8=1 \
+    QROX_ISOLATE_LAYERS=1 QROX_REFERENCE=step80.bin \
+    "$QROX" "$model" --generate step80.ids
+done
+```
+
+標準版は9入力を一括で処理してから、既知の71トークンを1件ずつ入力した。
+9入力だけの従来形式と明示的に9を指定した参照はバイト単位で一致し、
+80位置の先頭9件とも全40層で一致。標準版の次候補は321と13、logit差0.205695。
+Rust側は80位置を一括処理し、各層に標準版の中間値を渡すと両設定で321になった。
+最終層は標準版が出力した72位置を比較し、Rustの未採点行の省略は診断時のみ解除した。
+全位置の相対L2はどちらも層23が最大で、通常0.007861、偶数丸め0.010642。
+最終層は両方0.002121。偶数丸めで一致する出力が伸びても層別誤差が一律に縮む
+わけではない。逐次処理と一括処理の差も含むため、単一の演算への原因特定は保留。

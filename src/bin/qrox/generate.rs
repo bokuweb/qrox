@@ -6891,7 +6891,8 @@ impl Model {
                 Block::Qsa(b) => {
                     let schedule = qsa_schedule;
                     let cache: &mut [_; N] = (&mut qsa[l / 4][slot..slot + N]).try_into().unwrap();
-                    let skip = if l + 1 == self.layers.len() {
+                    // A teacher-forced reference can contain logits for every decode row.
+                    let skip = if !isolate && l + 1 == self.layers.len() {
                         unscored
                     } else {
                         0
@@ -6916,19 +6917,44 @@ impl Model {
             }
             if let Some(bytes) = &reference {
                 let rows = &bytes[l * stride..(l + 1) * stride];
-                let row = &rows[stride - 32768..];
-                let mut err = 0.;
-                let mut norm = 0.;
-                for (x, y) in tile.last().unwrap().0[0]
-                    .as_flattened()
+                let mut compared = 0;
+                let mut total_err = 0.;
+                let mut total_norm = 0.;
+                let mut worst = (0, 0.);
+                let start = if isolate { 0 } else { tile.len() - 1 };
+                for (i, ((x, _), row)) in tile
                     .iter()
-                    .zip(row.chunks_exact(4))
+                    .skip(start)
+                    .zip(rows.chunks_exact(32768))
+                    .enumerate()
                 {
-                    let y = f32::from_le_bytes(y.try_into().unwrap()) as f64;
-                    err += (*x as f64 - y).powi(2);
-                    norm += y * y;
+                    let mut err = 0.;
+                    let mut norm = 0.;
+                    for (x, y) in x[0].as_flattened().iter().zip(row.chunks_exact(4)) {
+                        let y = f32::from_le_bytes(y.try_into().unwrap()) as f64;
+                        err += (*x as f64 - y).powi(2);
+                        norm += y * y;
+                    }
+                    let rel = (err / norm).sqrt();
+                    if start + i + 1 == tile.len() {
+                        eprintln!("layer={l} rel_l2={rel:.8}");
+                    }
+                    // llama.cpp may only emit the last prompt row at layer 39.
+                    if norm > 0. {
+                        compared += 1;
+                        total_err += err;
+                        total_norm += norm;
+                        if rel > worst.1 {
+                            worst = (i, rel);
+                        }
+                    }
                 }
-                eprintln!("layer={l} rel_l2={:.8}", (err / norm).sqrt());
+                if isolate {
+                    eprintln!(
+                        "residual_rows={compared} layer={l} aggregate_rel_l2={:.8} worst_pos={} worst_rel_l2={:.8}",
+                        (total_err / total_norm).sqrt(), worst.0, worst.1
+                    );
+                }
                 // Diagnostic replay only. Feed each layer the reference inputs.
                 if isolate && l + 1 < self.layers.len() {
                     for ((x, _), src) in tile.iter_mut().zip(rows.chunks_exact(32768)) {

@@ -32,6 +32,18 @@ case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_
             *) exit 2 ;;
         esac
         ;;
+    0,0,0,6)
+        # Compare two depth-two policies with identical first-token handling.
+        expected=8
+        keep=${QROX_COMPARE_SECOND_KEEP:-60}
+        extend=${QROX_COMPARE_SECOND_EXTEND:-80}
+        [[ $keep =~ ^([1-9][0-9]?|100)$ && $extend =~ ^([1-9][0-9]?|100)$ ]] || exit 2
+        (( keep <= extend )) || exit 2
+        export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
+        export QROX_MTP_DRAFT=0,2,2,2,2,2,2,2,2 QROX_MTP_FIRST_PCT=0
+        export QROX_MTP_PREFIX_PCT=0,95,$extend,$extend,95,$extend,95,95,$extend
+        export QROX_MTP_KEEP_PCT=0,80,$keep,$keep,80,$keep,80,80,$keep
+        ;;
     0,0,0,[1-5])
         expected=8
         export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
