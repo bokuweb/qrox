@@ -935,6 +935,7 @@ pub fn run(
         if short_head_default { "1" } else { "0" },
     )?;
     let reject_head = flags("QROX_MTP_REJECT_HEAD", "0")?;
+    let flash_reject = flags("QROX_DFLASH_REJECT_HEAD", "0")?;
     let pair_head = match std::env::var("QROX_MTP_PAIR_HEAD").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("0") => 0,
         Ok("256") if NATIVE_VNNI => 256,
@@ -942,7 +943,7 @@ pub fn run(
         _ => return Err(invalid()),
     };
     if pair_head != 0
-        && (reject_head.contains(&true)
+        && (reject_head.contains(&true) || flash_reject.contains(&true)
             || head_panels.contains(&true)
             || coarse_heads.iter().any(Option::is_some))
     {
@@ -1600,6 +1601,7 @@ pub fn run(
         println!("mtp_history_tail={mtp_history_tail} mtp_short_key={mtp_short_key}");
         // Both learned drafters share the scheduling around a proposal.
         let learned = mtp > 0 || learned[round % learned.len()];
+        let reject_head = reject_head || (learned && mtp == 0 && flash_reject[round % flash_reject.len()]);
         let predict_wrapper = wrapper_flags[round % wrapper_flags.len()];
         let first_copy = first_flags[round % first_flags.len()];
         let online_example =
@@ -1685,7 +1687,7 @@ pub fn run(
             draft_overlap: adaptive && overlap[round % overlap.len()],
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             trim_columns: (trim_columns[round % trim_columns.len()]
-                || (auto_reject_columns && mtp > 0 && reject_head))
+                || (auto_reject_columns && learned && reject_head))
                 && !head_panels[round % head_panels.len()],
             pair_head,
             reject_head,
@@ -6773,7 +6775,7 @@ impl Model {
         let mut mtp_committed = 0usize;
         let mut mtp_replayed = 0usize;
         let mut reject_stats = (0usize, 0usize);
-        let mut trimmed_heads = [(0usize, Duration::ZERO); 3];
+        let mut trimmed_heads = [(0usize, Duration::ZERO); 5];
         let mut extended_head_time = Duration::ZERO;
         let mut extended_calls = 0usize;
         let mut extended_positions = 0usize;
@@ -7799,7 +7801,8 @@ impl Model {
                                 && ((execution.trim_head && live == 2)
                                     || (execution.trim_columns
                                         && self.coarse.is_none()
-                                        && (2..=HEAD_TRIM_LIMIT).contains(&live)))
+                                        && ((2..=HEAD_TRIM_LIMIT).contains(&live)
+                                            || (execution.reject_head && learned_batch && (2..=6).contains(&live)))))
                             {
                                 // Preserve six-way mixing and candidate offsets. Only
                                 // the prefix up to the commit budget can be read.
@@ -7823,22 +7826,27 @@ impl Model {
                                         reject_stats.0 += usize::from(skipped > 0);
                                         reject_stats.1 += skipped;
                                     }
-                                    3 | 4 if execution.reject_head && learned_batch && execution.mtp > 0 => {
+                                    3..=6 if execution.reject_head && learned_batch => {
                                         let n = if partial { width } else { 6 };
                                         let first = seq[i].len() - (n - 1);
                                         let draft = &seq[i][first..first + live - 1];
-                                        let skipped = if live == 3 {
-                                            let (out, skipped) = crate::parallel::reject_prefix::<3>(
-                                                &self.out.blocks, &packed, draft,
-                                            )?;
-                                            ids[..3].copy_from_slice(&out);
-                                            skipped
-                                        } else {
-                                            let (out, skipped) = crate::parallel::reject_prefix::<4>(
-                                                &self.out.blocks, &packed, draft,
-                                            )?;
-                                            ids[..4].copy_from_slice(&out);
-                                            skipped
+                                        // A proven mismatch makes only the following
+                                        // positions unreachable. Finish the correction.
+                                        macro_rules! scan {
+                                            ($n:literal) => {{
+                                                let (out, skipped) = crate::parallel::reject_prefix::<$n>(
+                                                    &self.out.blocks, &packed, draft,
+                                                )?;
+                                                ids[..$n].copy_from_slice(&out);
+                                                skipped
+                                            }};
+                                        }
+                                        let skipped = match live {
+                                            3 => scan!(3),
+                                            4 => scan!(4),
+                                            5 => scan!(5),
+                                            6 => scan!(6),
+                                            _ => unreachable!(),
                                         };
                                         reject_stats.0 += usize::from(skipped > 0);
                                         reject_stats.1 += skipped;

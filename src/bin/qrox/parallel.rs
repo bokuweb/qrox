@@ -2294,7 +2294,7 @@ pub fn reject_prefix<const N: usize>(
 ) -> std::io::Result<([u64; N], usize)> {
     use std::io::ErrorKind;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    if !(2..=4).contains(&N) || draft.len() != N - 1 || x.is_empty() || !x.len().is_multiple_of(N) {
+    if !(2..=6).contains(&N) || draft.len() != N - 1 || x.is_empty() || !x.len().is_multiple_of(N) {
         return Err(ErrorKind::InvalidInput.into());
     }
     let width = x.len() / N;
@@ -2329,6 +2329,8 @@ pub fn reject_prefix<const N: usize>(
             1 => q8::matvec_prefix::<1, N>(tile, &x[..width], rows),
             2 => q8::matvec_prefix::<2, N>(tile, &x[..2 * width], rows),
             3 => q8::matvec_prefix::<3, N>(tile, &x[..3 * width], rows),
+            4 => q8::matvec_prefix::<4, N>(tile, &x[..4 * width], rows),
+            5 => q8::matvec_prefix::<5, N>(tile, &x[..5 * width], rows),
             _ => unreachable!(),
         };
         if !ok {
@@ -2367,7 +2369,11 @@ fn reject_prefix_matches_all_first_mismatch_positions() {
         }
         w[7 * 3..8 * 3].fill(block(-128));
         let x: Vec<_> = (0..N * 3).map(|i| block(if i / 3 % 2 == 0 { 1 } else { -1 })).collect();
-        let reference = trimmed_greedy::<N>(&w, &x).unwrap();
+        let reference = if N == 6 {
+            greedy::<N>(&w, &x).unwrap()
+        } else {
+            trimmed_greedy::<N>(&w, &x).unwrap()
+        };
         for pos in 0..N {
             let mut draft = reference[..N - 1].to_vec();
             if pos < N - 1 {
@@ -2386,6 +2392,8 @@ fn reject_prefix_matches_all_first_mismatch_positions() {
     check::<2>();
     check::<3>();
     check::<4>();
+    check::<5>();
+    check::<6>();
 }
 
 #[test]

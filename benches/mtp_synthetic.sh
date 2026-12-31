@@ -149,6 +149,8 @@ trap 'rm -rf "$dir"' EXIT
   if [[ "$multi_reject" == true ]]; then
     cargo test --release --locked --bin qrox reject_prefix_matches | grep 'reject_prefix_matches.* ok'
     modes=(plain twobothrouteple1 twobothrouteple2 twobothrouteplereject2 twobothrouteple3 twobothrouteplereject3
+           twobothrouteple4 twobothrouteplereject4 twobothrouteple5 twobothrouteplereject5
+           twobothrouteplereject5 twobothrouteple5 twobothrouteplereject4 twobothrouteple4
            twobothrouteplereject3 twobothrouteple3 twobothrouteplereject2 twobothrouteple2 twobothrouteple1 plain_end)
   fi
   if [[ "${MTP_GATE2:-false}" == true && "${MTP_TAIL_GAP:-false}" == true ]]; then
