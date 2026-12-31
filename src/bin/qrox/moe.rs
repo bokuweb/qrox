@@ -512,11 +512,22 @@ pub(super) enum LiveJoin {
 
 #[cfg(feature = "runtime")]
 #[derive(Default, Copy, Clone)]
+pub(super) struct ExpertWidth {
+    pub calls: usize,
+    pub unique: u64,
+    pub separate: u64,
+    pub dispatch: std::time::Duration,
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Default, Copy, Clone)]
 pub(super) struct LiveExpertProfile {
     pub calls: usize,
     pub routes: usize,
     pub groups: usize,
     pub singletons: usize,
+    // Logical matrix bytes, not DRAM traffic. Index by live positions minus two.
+    pub widths: [ExpertWidth; 4],
     pub dispatch: std::time::Duration,
     pub shared_calls: usize,
     pub shared: std::time::Duration,
@@ -531,6 +542,7 @@ thread_local! {
     pub(super) static LIVE_EXPERT_PROFILE: std::cell::Cell<Option<LiveExpertProfile>> = const {std::cell::Cell::new(None)};
     pub(super) static LIVE_JOIN: std::cell::Cell<LiveJoin> = const {std::cell::Cell::new(LiveJoin::Routed)};
     pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
+    pub(super) static LIVE_DOWN8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_SPLIT_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_Q6_TWO: std::cell::Cell<[bool; 2]> = const {std::cell::Cell::new([false; 2])};
     pub(super) static LIVE_LOCAL_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1460,6 +1472,7 @@ fn dispatch_groups(
     let threshold = GROUP_QUARTERS.get();
     // Read the policy before dispatch. A stolen job may run on another worker.
     let live_parts = if split_live { LIVE_GROUP_SPLIT.get() } else { 0 };
+    let down8 = split_live && LIVE_DOWN8.get();
     let split_single = split_live || (inputs.len() == 6 && SIX_SPLIT.get());
     let two = LIVE_Q6_TWO.get();
     let stack_pair = live_parts == 4 && LIVE_STACK_PAIR.get();
@@ -1469,7 +1482,12 @@ fn dispatch_groups(
         // A singleton has no other activations to share weights with.
         // Let idle workers steal disjoint rows, retaining whole Q8 blocks.
         if (split_single || finish) && g.len() == 1 {
-            split_expert(&inputs[g[0].1 / 8], weights, &mut dst[0]);
+            let q = &inputs[g[0].1 / 8];
+            if down8 {
+                split_rows::<8>(q, weights, &mut dst[0]);
+            } else {
+                split_expert(q, weights, &mut dst[0]);
+            }
         } else if stack_pair && g.len() == 2 {
             let dst = dst.try_into().unwrap();
             if let Some(q) = consecutive_inputs(g, inputs) {
@@ -1631,11 +1649,16 @@ fn split_hidden(q: &[Input; 8], [gate, up, _]: &[Matrix; 3]) -> [Input; 2] {
 }
 #[cfg(feature = "runtime")]
 fn split_expert(q: &[Input; 8], weights: &[Matrix; 3], dst: &mut [f32; 2048]) {
+    split_rows::<4>(q, weights, dst);
+}
+#[cfg(feature = "runtime")]
+fn split_rows<const PARTS: usize>(q: &[Input; 8], weights: &[Matrix; 3], dst: &mut [f32; 2048]) {
     use rayon::prelude::*;
+    const { assert!(matches!(PARTS, 4 | 8)) };
     let h = split_hidden(q, weights);
     let down = &weights[2];
-    dst.par_chunks_mut(512)
-        .zip(down.1.par_chunks_exact(down.1.len() / 4))
+    dst.par_chunks_mut(2048 / PARTS)
+        .zip(down.1.par_chunks_exact(down.1.len() / PARTS))
         .for_each(|(y, w)| down.apply_rows(w, &h, y));
 }
 // Each output strip has one owner and visits experts in router order.
@@ -2138,7 +2161,14 @@ impl Layer {
         let live = J == 48 && (2..=5).contains(&inputs.len());
         let profile = if live && LIVE_EXPERT_PROFILE.get().is_some() {
             let singles = groups.iter().filter(|(g, _)| g.len() == 1).count();
-            Some((groups.len(), singles, Instant::now()))
+            let mut unique = 0u64;
+            let mut separate = 0u64;
+            for (g, _) in &groups {
+                let bytes = self.experts[g[0].0].iter().map(|m| m.1.len() as u64).sum::<u64>();
+                unique += bytes;
+                separate += bytes * g.len() as u64;
+            }
+            Some((groups.len(), singles, unique, separate, Instant::now()))
         } else {
             None
         };
@@ -2151,13 +2181,18 @@ impl Layer {
             self.spread_groups,
             live && LIVE_SPLIT.get(),
         );
-        if let Some((distinct, singles, start)) = profile {
+        if let Some((distinct, singles, unique, separate, start)) = profile {
             let elapsed = start.elapsed();
             let mut stats = LIVE_EXPERT_PROFILE.get().unwrap();
             stats.calls += 1;
             stats.routes += count;
             stats.groups += distinct;
             stats.singletons += singles;
+            let width = &mut stats.widths[inputs.len() - 2];
+            width.calls += 1;
+            width.unique += unique;
+            width.separate += separate;
+            width.dispatch += elapsed;
             stats.dispatch += elapsed;
             LIVE_EXPERT_PROFILE.set(Some(stats));
         }
@@ -2921,6 +2956,9 @@ fn split_experts_match_full_rows() {
         let mut actual = [0.; 2048];
         split_expert(&q, &weights, &mut actual);
         assert_eq!(actual, expected[0], "kind={kind}");
+        actual.fill(f32::NAN);
+        split_rows::<8>(&q, &weights, &mut actual);
+        assert_eq!(actual.map(f32::to_bits), expected[0].map(f32::to_bits), "kind={kind}");
     }
 }
 

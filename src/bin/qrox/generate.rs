@@ -1183,6 +1183,7 @@ pub fn run(
         (_, Ok("4")) if live_split => 4,
         _ => return Err(invalid()),
     };
+    let down8_flags = flags("QROX_MTP_DOWN8", "0")?;
     let split_tail = live_split && flags("QROX_MTP_SPLIT_TAIL", "0")? == [true];
     let stack_pair = group_split == 4 && flags("QROX_MTP_STACK_PAIR", "0")? == [true];
     let local_pair = stack_pair && split_tail && flags("QROX_MTP_LOCAL_PAIR", "0")? == [true];
@@ -1304,6 +1305,7 @@ pub fn run(
     for (round, t) in threads.into_iter().enumerate() {
         let split = auto_split(t, split_eligible, |k| std::env::var_os(k).is_some());
         let live_split = live_split || split;
+        let down8 = live_split && down8_flags[round % down8_flags.len()];
         let group_split = if split { 4 } else { group_split };
         #[cfg(unix)]
         if std::env::var_os("QROX_RANDOM_MAP").is_some() {
@@ -1677,6 +1679,7 @@ pub fn run(
             crate::moe::LIVE_JOIN.set(live_join);
             crate::moe::LIVE_SHARED_ROWS.set(live_shared);
             crate::moe::LIVE_SPLIT.set(live_split);
+            crate::moe::LIVE_DOWN8.set(down8);
             crate::moe::LIVE_GROUP_SPLIT.set(group_split);
             crate::moe::LIVE_SPLIT_TAIL.set(split_tail);
             crate::moe::LIVE_STACK_PAIR.set(stack_pair);
@@ -2214,6 +2217,12 @@ pub fn run(
                 total.routes += stats.routes;
                 total.groups += stats.groups;
                 total.singletons += stats.singletons;
+                for (out, w) in total.widths.iter_mut().zip(stats.widths) {
+                    out.calls += w.calls;
+                    out.unique += w.unique;
+                    out.separate += w.separate;
+                    out.dispatch += w.dispatch;
+                }
                 total.shared_calls += stats.shared_calls;
                 total.shared += stats.shared;
                 total.join_wall += stats.join_wall;
@@ -2232,6 +2241,11 @@ pub fn run(
                 total.shared_tail.as_secs_f64() * 1e3,
                 total.routed_tail.as_secs_f64() * 1e3
             );
+            println!("mtp_down8={down8}");
+            for (i, w) in total.widths.iter().enumerate().filter(|(_, w)| w.calls > 0) {
+                println!("mtp_expert_width={} calls={} unique_bytes={} separate_bytes={} dispatch_ms={:.2}",
+                    i + 2, w.calls, w.unique, w.separate, w.dispatch.as_secs_f64() * 1e3);
+            }
             println!("mtp_stack_pair={stack_pair}");
             println!("mtp_local_pair={local_pair}");
             println!("mtp_q6_two_gate={} down={}", pair_two[0], pair_two[1]);

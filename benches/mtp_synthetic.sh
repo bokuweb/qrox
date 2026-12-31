@@ -290,8 +290,8 @@ trap 'rm -rf "$dir"' EXIT
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" != true ]]; then
     cargo test --release --locked --bin qrox tail_split_preserves_pair_rows | grep 'tail_split_preserves_pair_rows .* ok'
-    modes=(plain twogdn1 twogdnendcutbothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutowntailbothpairsplit1
-           twogdnendcutowntailbothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
+    modes=(plain twogdn1 twogdnendcutbothpairsplit1 twogdnendcutdown8bothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutowntailbothpairsplit1
+           twogdnendcutowntailbothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutdown8bothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" == true ]]; then
     modes=(plain twogdnendcutbothpairsplit1 twogdnendconfidence1 twogdnendconfidence2 twogdnendprefix5 twogdnendconfidence5
@@ -462,6 +462,8 @@ trap 'rm -rf "$dir"' EXIT
       export QROX_GDN_FIXED_TWO=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_STACK_PAIR=1
       if [[ "$mode" == twogdnendcut*split1 ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     fi
+    export QROX_MTP_DOWN8=0
+    if [[ "$mode" == twogdnendcutdown8bothpairsplit1 ]]; then export QROX_MTP_DOWN8=1; fi
     export QROX_MTP_JOIN=routed QROX_MTP_SPLIT_TAIL=0
     export QROX_MTP_LOCAL_PAIR=0
     if [[ "$mode" == *tailsplit1 || "$mode" == *tailbothpairsplit1 ]]; then export QROX_MTP_SPLIT_TAIL=1; fi
@@ -579,6 +581,13 @@ trap 'rm -rf "$dir"' EXIT
       grep -qx "mtp_q6_two_gate=$gate down=$down" "$dir/$mode.log"
       if [[ $QROX_MTP_LOCAL_PAIR == 1 ]]; then grep -qx 'mtp_local_pair=true' "$dir/$mode.log"; fi
       grep -qx "mtp_stack_pair=$stack" "$dir/$mode.log"
+      if [[ "$mode" == twogdnendcutdown8bothpairsplit1 || "$mode" == twogdnendcutbothpairsplit1 ]]; then
+        down8=false
+        if [[ "$QROX_MTP_DOWN8" == 1 ]]; then down8=true; fi
+        grep -qx "mtp_down8=$down8" "$dir/$mode.log"
+        awk -F'[= ]' '/^mtp_expert_width=2 / { valid = ($4 > 0 && $6 > 0 && $8 > $6 && $8 <= 2 * $6) }
+                     END { exit !valid }' "$dir/$mode.log"
+      fi
       if [[ "$mode" == twogdndepth5 ]] || { [[ "$mode" == twogdnendconfidence5 ]] && grep -qx 'mtp_first_bypassed=110' "$dir/$mode.log"; }; then
         grep -x 'mtp_group_split=0 multi_groups=0' "$dir/$mode.log"
       else
