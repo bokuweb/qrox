@@ -1043,6 +1043,12 @@ pub fn run(
         _ => return Err(invalid()),
     };
     let live_split = use_mtp && flags("QROX_MTP_SPLIT", "0")? == [true];
+    let group_split = match (use_mtp, std::env::var("QROX_MTP_GROUP_SPLIT").as_deref()) {
+        (false, _) | (_, Err(std::env::VarError::NotPresent)) | (_, Ok("0")) => 0,
+        (_, Ok("2")) if live_split => 2,
+        (_, Ok("4")) if live_split => 4,
+        _ => return Err(invalid()),
+    };
     let live_profile = use_mtp && flags("QROX_PROFILE_MTP_EXPERTS", "0")? == [true];
     let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
     let mtp = if use_mtp {
@@ -1516,6 +1522,7 @@ pub fn run(
             crate::linear::TRIM_SUFFIX.set(trim_suffix);
             crate::moe::LIVE_SHARED_ROWS.set(live_shared);
             crate::moe::LIVE_SPLIT.set(live_split);
+            crate::moe::LIVE_GROUP_SPLIT.set(group_split);
             crate::moe::LIVE_EXPERT_PROFILE.set(live_profile.then(Default::default));
             SKIPPED_INPUTS.set(0);
             BORROW_PAIR.set(borrow_pair);
@@ -1998,6 +2005,7 @@ pub fn run(
             }
             println!("mtp_shared_rows={live_shared:?} calls={} shared_ms={:.2}",
                 total.shared_calls, total.shared.as_secs_f64()*1e3);
+            println!("mtp_group_split={group_split} multi_groups={}", total.groups - total.singletons);
             println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
                 total.calls, total.routes, total.groups, total.singletons, total.dispatch.as_secs_f64()*1e3);
         }

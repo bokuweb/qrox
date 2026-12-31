@@ -26,6 +26,11 @@ set -eo pipefail
   dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
   if [[ "${MTP_SEED:-false}" == true ]]; then export QROX_SYNTHETIC_REPEAT=1; fi
+  hot_groups=false
+  if [[ "${MTP_EXPERTS:-false}" == true && "${MTP_DEFAULTS:-false}" == true ]]; then
+    hot_groups=true
+    export QROX_SYNTHETIC_HOT=1
+  fi
   python3 synthetic_qwen4.py "$dir" 1 42
   model="$dir/synthetic-00001-of-00002.gguf"
   python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
@@ -149,7 +154,14 @@ trap 'rm -rf "$dir"' EXIT
   if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_GATE2:-false}" == true ]]; then
     modes=(plain twogdn1 twogdnhead256x1 twogdnhead512x1 twogdnhead512x1 twogdnhead256x1 twogdn1 plain_end)
   fi
+  if [[ "$hot_groups" == true ]]; then
+    modes=(plain twogdn1 twogdnsplit1 twogdnhalfsplit1 twogdnquartersplit1
+           twogdnquartersplit1 twogdnhalfsplit1 twogdnsplit1 twogdn1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
+    export QROX_MTP_GROUP_SPLIT=0
+    if [[ "$mode" == twogdnhalfsplit1 ]]; then export QROX_MTP_GROUP_SPLIT=2; fi
+    if [[ "$mode" == twogdnquartersplit1 ]]; then export QROX_MTP_GROUP_SPLIT=4; fi
     export QROX_MTP_PAIR_HEAD=0
     if [[ "$mode" == twogdnhead*x1 ]]; then export QROX_MTP_PAIR_HEAD="${mode:10:3}"; fi
     export QROX_MTP_SHARED_ROWS=0
@@ -192,7 +204,7 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
     if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi
     if [[ "$mode" == twogdnrow4x1 ]]; then export QROX_GDN_PAIR_ROWS=4; fi
-    if [[ "$mode" == twogdnfixed* || "$mode" == twogdn1 || "$mode" == twogdntrim1 || "$mode" == twogdnsplit1 || "$mode" == twogdnrows1 || "$mode" == twogdnlocal* || "$mode" == twogdnhead* ]]; then unset QROX_GDN_PREFIX; fi
+    if [[ "$mode" == twogdnfixed* || "$mode" == twogdn1 || "$mode" == twogdntrim1 || "$mode" == twogdn*split1 || "$mode" == twogdnrows1 || "$mode" == twogdnlocal* || "$mode" == twogdnhead* ]]; then unset QROX_GDN_PREFIX; fi
     export QROX_LIVE_PLE=0
     if [[ "$mode" == twoboth*ple* ]]; then export QROX_LIVE_PLE=1; fi
     export QROX_LIVE_ROUTER=0
@@ -249,6 +261,15 @@ trap 'rm -rf "$dir"' EXIT
       expected=false
       if [[ "$mode" == *split? ]]; then expected=true; fi
       grep -Eq "^mtp_expert_split=$expected calls=[1-9][0-9]* routes=[1-9][0-9]* groups=[1-9][0-9]* singletons=[1-9]" "$dir/$mode.log"
+    fi
+    if [[ "$hot_groups" == true && "$mode" == two* ]]; then
+      grep -Eq "^mtp_group_split=$QROX_MTP_GROUP_SPLIT multi_groups=[1-9]" "$dir/$mode.log"
+      {
+        grep '^mtp_calls=' "$dir/$mode.log" | cut -d']' -f1
+        grep '^mtp_expert_split=' "$dir/$mode.log" | cut -d' ' -f2-5
+      } > "$dir/hot_counts"
+      if [[ ! -f "$dir/hot_ref" ]]; then cp "$dir/hot_counts" "$dir/hot_ref"; fi
+      diff -u "$dir/hot_ref" "$dir/hot_counts"
     fi
     if [[ "$shared_rows" == true && "$mode" == two* ]]; then
       expected=Off

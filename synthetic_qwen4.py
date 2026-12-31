@@ -92,6 +92,14 @@ def main():
     repeat = os.getenv("QROX_SYNTHETIC_REPEAT") == "1"
     if repeat:
         regions["repeat_head"] = size(8, [WIDTH, VOCAB])
+    # Nine opposite pairs give eight winners from an 18-expert hot set.
+    # Rotate the set across layers without modifying MTP or shared gates.
+    hot = os.getenv("QROX_SYNTHETIC_HOT") == "1"
+    if hot:
+        pos = regions["router"][:9 * WIDTH * 4]
+        neg = struct.pack("<18432f", *(-x for (x,) in struct.iter_unpack("<f", pos)))
+        pad = bytes((256 - 18) * WIDTH * 4)
+        regions["hot"] = pad + pos + neg + pad
     base, end = {}, 0
     for name, data in regions.items():
         base[name] = end
@@ -100,6 +108,8 @@ def main():
 
     def add(name, kind, dims, region):
         offset = base[region]
+        if region == "hot":
+            offset += (238 - (layer * 37 % 239)) * WIDTH * 4
         if region == "dense" and name != "output.weight":
             # Both the block size and the alignment divide 544.
             room = size(8, [WIDTH, VOCAB]) - size(kind, dims)
@@ -147,7 +157,7 @@ def main():
         for part, dims in [("gate", [WIDTH, 512]), ("up", [WIDTH, 512]), ("down", [512, WIDTH])]:
             add(b + f"ffn_{part}_exps.weight", kind, dims + [256], region)
             add(b + f"ffn_{part}_shexp.weight", 8, dims, "dense")
-        add(b + "ffn_gate_inp.weight", 0, [WIDTH, 256], "router")
+        add(b + "ffn_gate_inp.weight", 0, [WIDTH, 256], "hot" if hot and layer < 40 else "router")
         add(b + "ffn_gate_inp_shexp.weight", 0, [WIDTH], "router")
     add("blk.40.nextn.eh_proj.weight", 8, [2 * WIDTH, WIDTH], "identity")
     add("blk.40.nextn.enorm.weight", 0, [WIDTH], "ones")

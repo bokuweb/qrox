@@ -518,6 +518,7 @@ pub(super) struct LiveExpertProfile {
 thread_local! {
     pub(super) static LIVE_EXPERT_PROFILE: std::cell::Cell<Option<LiveExpertProfile>> = const {std::cell::Cell::new(None)};
     pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
+    pub(super) static LIVE_GROUP_SPLIT: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static LIVE_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static BALANCE_EXPERTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static HOT_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -1364,6 +1365,8 @@ fn dispatch_groups(
         return project_six(groups, experts, inputs, wide, SIX_PIPE.get());
     }
     let threshold = GROUP_QUARTERS.get();
+    // Read the policy before dispatch. A stolen job may run on another worker.
+    let live_parts = if split_live { LIVE_GROUP_SPLIT.get() } else { 0 };
     let split_single = split_live || (inputs.len() == 6 && SIX_SPLIT.get());
     let apply_job = |(g, dst): ExpertGroup<'_>, finish: bool| {
         let weights = &experts[g[0].0];
@@ -1371,11 +1374,20 @@ fn dispatch_groups(
         // Let idle workers steal disjoint rows, retaining whole Q8 blocks.
         if (split_single || finish) && g.len() == 1 {
             split_expert(&inputs[g[0].1 / 8], weights, &mut dst[0]);
+        } else if live_parts == 4 {
+            // Keep every activation for this Expert together. Split only
+            // across complete output rows, preserving one pass over weights.
+            if let Some(q) = consecutive_inputs(g, inputs) {
+                quarter_group(weights, q, dst, wide);
+            } else {
+                let q: Vec<_> = g.iter().map(|&(_, slot)| inputs[slot / 8]).collect();
+                quarter_group(weights, &q, dst, wide);
+            }
         } else if inputs.len() == 6 && threshold != 0 && g.len() >= threshold {
             let q: Vec<_> = g.iter().map(|&(_, slot)| inputs[slot / 8]).collect();
             quarter_group(weights, &q, dst, wide);
         } else {
-            group_run(weights, g, inputs, dst, wide, finish)
+            group_run(weights, g, inputs, dst, wide, finish || live_parts == 2)
         }
     };
     let apply = |job| apply_job(job, false);
@@ -2693,6 +2705,32 @@ fn grouped_projections_match_individual_experts_full_q6() {
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 fn split_experts_match_full_rows() {
+    // Mixed Q5/Q6 and all-Q6 layers, contiguous and sparse routing.
+    for (kind, size) in [(13, 176), (14, 210)] {
+        let (q, weights) = fixture(kind, size, (14, 210), 17);
+        let inputs: Vec<_> = (0..5).map(|i| {
+            let mut x = q;
+            x.rotate_left(i);
+            x
+        }).collect();
+        for slots in [&[0, 9][..], &[2, 19], &[1, 18, 34], &[1, 9, 20, 25, 32]] {
+            let jobs: Vec<_> = slots.iter().map(|&i| (0, i)).collect();
+            let mut expected = vec![[0.; 2048]; jobs.len()];
+            group_run(&weights, &jobs, &inputs, &mut expected, false, false);
+            for parts in [2, 4] {
+                let prior = LIVE_GROUP_SPLIT.replace(parts);
+                let mut actual = vec![[f32::NAN; 2048]; jobs.len()];
+                dispatch_groups(
+                    vec![(&jobs, &mut actual)],
+                    std::slice::from_ref(&weights),
+                    &inputs, false, false, false, true,
+                );
+                LIVE_GROUP_SPLIT.set(prior);
+                assert!(actual.as_flattened().iter().zip(expected.as_flattened())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+    }
     for (kind, size) in [(23, 136), (12, 144), (13, 176), (14, 210)] {
         let (q, weights) = fixture(kind, size, (14, 210), 0);
         let mut expected = [[0.; 2048]];
