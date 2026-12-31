@@ -1691,6 +1691,9 @@ pub fn run(
             if (head_panel || (stripe && !six && !execution.lookup && !learned))
                 && round + 1 == rounds
             {
+                // A prior benchmark round may have packed a draft head.
+                // It cannot rescore candidates once raw Q8 rows are gone.
+                model.mtp_coarse = None;
                 let raw = std::mem::take(&mut model.out.blocks);
                 println!("head_released_bytes={}", std::mem::size_of_val(&raw[..]));
             }
@@ -3742,6 +3745,30 @@ impl LearnedPause {
         };
         self.0
     }
+}
+
+// Recent target-confirmed matches pay for isolated misses. A cold
+// drafter still backs off on its first miss, even at depth one.
+fn mtp_rest(credit: &mut u8, pause: &mut LearnedPause, advance: usize) -> usize {
+    if advance > 1 {
+        *credit = (*credit + 1).min(3);
+        *pause = LearnedPause::default();
+        0
+    } else if *credit > 0 {
+        *credit -= 1;
+        0
+    } else {
+        pause.observe(Some(1))
+    }
+}
+
+#[test]
+fn mtp_pauses_only_after_exhausting_recent_hits() {
+    let mut credit = 0;
+    let mut pause = LearnedPause::default();
+    let rest =
+        [1, 1, 2, 1, 2, 3, 2, 2, 1, 1, 1, 1, 1].map(|n| mtp_rest(&mut credit, &mut pause, n));
+    assert_eq!(rest, [48, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 48, 96]);
 }
 
 #[test]
@@ -6122,6 +6149,7 @@ impl Model {
         let mut wide_retries = 0;
         let allow_wide_retry = execution.six12_retry_wide;
         let mut cooldown = 0;
+        let mut mtp_credit = 0u8;
         let mut mtp_depth = if execution.adaptive_mtp {
             execution.mtp.min(1)
         } else {
@@ -7329,12 +7357,7 @@ impl Model {
                 report_batch(recovery_elapsed);
                 if learned_batch && execution.adaptive_mtp && mtp.is_some() {
                     mtp_depth = next_mtp_depth(mtp_depth, execution.mtp, advance);
-                    // A one-token probe committing two positions is a full hit.
-                    if advance == 1 {
-                        learned_resume = pos + pause.observe(Some(1));
-                    } else {
-                        pause = LearnedPause::default();
-                    }
+                    learned_resume = pos + mtp_rest(&mut mtp_credit, &mut pause, advance);
                 } else if learned_batch && execution.adaptive_pause {
                     learned_resume = pos + pause.observe(Some(advance));
                     if trace {

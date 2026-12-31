@@ -44,7 +44,7 @@ jobs:
             model="$dir/synthetic-00001-of-00002.gguf"
             python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
             export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
-            for mode in plain fixed1 live1 live3 fixed3 fixed5 adaptive liveauto coarse3 coarse1; do
+            for mode in plain fixed1 live1 live3 fixed3 fixed5 adaptive liveauto coarse3 coarse1 coarseauto coarseprobe; do
               echo "synthetic mode=$mode"
               if [[ "$mode" != plain ]]; then
                 export QROX_MTP="$model"
@@ -53,8 +53,10 @@ jobs:
                   export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_MTP_COARSE=1
                 fi
                 if [[ "$mode" == live* ]]; then export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1; fi
-                if [[ "$mode" == adaptive || "$mode" == liveauto ]]; then
+                if [[ "$mode" == adaptive || "$mode" == *auto ]]; then
                   export QROX_MTP_ADAPTIVE=1 QROX_MTP_DRAFT=5
+                elif [[ "$mode" == coarseprobe ]]; then
+                  export QROX_MTP_ADAPTIVE=1 QROX_MTP_DRAFT=1
                 else
                   export QROX_MTP_ADAPTIVE=0 QROX_MTP_DRAFT="${mode: -1}"
                 fi
