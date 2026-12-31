@@ -24,8 +24,8 @@ run_mode() (
     case $mode in
         mtp_full3|mtp_keep3|mtp_prune3)
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
-            if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.2; fi
-            if [[ $mode == mtp_prune3 ]]; then export QROX_MTP_TAIL_GAP=0.2; fi ;;
+            if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
+            if [[ $mode == mtp_prune3 ]]; then export QROX_MTP_TAIL_GAP=0.01; fi ;;
         mtp|mtp_prefix|mtp_copy|mtp_experts|mtp_split|seed|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
     esac
     case $mode in

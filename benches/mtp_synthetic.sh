@@ -130,8 +130,8 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_GDN_INPUT_PAIR=0
     if [[ "$mode" == *pair1 ]]; then export QROX_GDN_INPUT_PAIR=1; fi
     export QROX_MTP_MIN_GAP=0
-    if [[ "$mode" == *keep3 || "$mode" == *prune3 ]]; then export QROX_MTP_MIN_GAP=0.2; fi
-    if [[ "$mode" == *prune3 ]]; then export QROX_MTP_TAIL_GAP=0.2; fi
+    if [[ "$mode" == *keep3 || "$mode" == *prune3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
+    if [[ "$mode" == *prune3 ]]; then export QROX_MTP_TAIL_GAP=0.01; fi
     if [[ "$mode" == *gap3 ]]; then export QROX_MTP_MIN_GAP=2; fi
     export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0
     if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
