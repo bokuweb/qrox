@@ -256,6 +256,7 @@ struct Model {
     head: Mix,
     out: Matrix,
     coarse: Option<crate::coarse::Head>,
+    mtp_coarse: Option<crate::coarse::Head>,
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512vnni",
@@ -847,6 +848,9 @@ pub fn run(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
+    let [mtp_coarse] = flags("QROX_MTP_COARSE", "0")?
+        .try_into()
+        .map_err(|_| invalid())?;
     let use_mtp = mtp_draft.iter().any(|&n| n > 0);
     if use_mtp && (six || mtp_path.is_none() || learned.contains(&true)) {
         return Err(io::Error::new(
@@ -912,6 +916,7 @@ pub fn run(
         head,
         out,
         coarse: None,
+        mtp_coarse: None,
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -1498,6 +1503,28 @@ pub fn run(
         if stripe && !execution.tiled_head {
             return Err(invalid());
         }
+        // The proposal head must never replace the target head. A limited
+        // vocabulary already uses a smaller scan, so skip packing in that case.
+        if mtp_coarse
+            && !head_panel
+            && mtp > 0
+            && model.mtp_coarse.is_none()
+            && model.mtp.as_ref().is_some_and(|w| w.full_vocab())
+            && !model.out.blocks.is_empty()
+        {
+            let start = Instant::now();
+            let head = pool
+                .install(|| {
+                    crate::coarse::Head::pack(&model.out.blocks, crate::coarse::Bound::Draft)
+                })
+                .ok_or_else(invalid)?;
+            println!(
+                "mtp_coarse_pack_ms={:.2} mtp_coarse_bytes={}",
+                start.elapsed().as_secs_f64() * 1e3,
+                head.bytes()
+            );
+            model.mtp_coarse = Some(head);
+        }
         let coarse = coarse_heads[round % coarse_heads.len()];
         if coarse.is_some() && (stripe || !execution.tiled_head) {
             return Err(invalid());
@@ -1688,6 +1715,12 @@ pub fn run(
                 model.decode::<1>(r, table, &ids, count, execution)
             }
         })?;
+        if let Some(head) = &model.mtp_coarse {
+            let [columns, rescored, full_scans] = head.take_stats();
+            println!(
+                "mtp_coarse_columns={columns} rescored_rows={rescored} full_scans={full_scans}"
+            );
+        }
         if let Some(head) = &model.coarse {
             let [columns, rescored, full_scans] = head.take_stats();
             println!(

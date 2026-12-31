@@ -19,11 +19,14 @@ pub enum Bound {
     Proven,
     /// Eight standard deviations of independent errors. Not a guarantee.
     Likely,
+    /// Tighter heuristic for proposals only. Never select target tokens with it.
+    Draft,
 }
 impl Bound {
     fn factor(self) -> f32 {
         match self {
             Self::Proven => 1.,
+            Self::Draft => 2. / ((32 * B) as f32).sqrt(),
             Self::Likely => 8. / ((32 * B) as f32).sqrt(),
         }
     }

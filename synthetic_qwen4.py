@@ -41,14 +41,23 @@ def header(tensors, meta):
     return out + bytes(-len(out) % 32)
 
 
+def random_data(n, random_bytes):
+    # Python randbytes accepts at most INT_MAX bits per call.
+    chunk = 8 << 20
+    data = bytearray()
+    for start in range(0, n, chunk):
+        data.extend(random_bytes(min(chunk, n - start)))
+    return data
+
+
 def dense(n, scale, random_bytes):
-    data = bytearray(random_bytes(n))
+    data = random_data(n, random_bytes)
     data[0::34], data[1::34] = (bytes([b]) * (n // 34) for b in f16(scale))
     return data
 
 
 def q6(n, scale, random_bytes):
-    data = bytearray(random_bytes(n))
+    data = random_data(n, random_bytes)
     for i in range(16):
         data[192 + i::210] = bytes([8]) * (n // 210)
     data[208::210], data[209::210] = (bytes([b]) * (n // 210) for b in f16(scale))

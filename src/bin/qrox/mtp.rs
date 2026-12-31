@@ -39,6 +39,10 @@ fn norm(x: &mut [f32], w: &[f32]) {
 }
 
 impl Weights {
+    pub(super) fn full_vocab(&self) -> bool {
+        self.vocab == V
+    }
+
     /// Accepts the main Q6 shard or the separate Q8_0 MTP file. Both keep this
     /// layer, including its experts, in Q8_0.
     pub fn load(path: std::ffi::OsString) -> io::Result<Self> {
@@ -224,6 +228,9 @@ impl Weights {
             .map(crate::shared::quant)
             .collect();
         // Packed heads may own the only copy of the vocabulary matrix.
+        if let (None, Some(head)) = (pages, model.mtp_coarse.as_ref()) {
+            return Ok(head.greedy::<1>(&model.out.blocks, &q)?[0]);
+        }
         match pages {
             Some(pages) if !model.out.blocks.is_empty() => best_page(&model.out.blocks, &q, pages),
             _ => Ok(model.tiled_greedy::<1>(&q)?[0]),
