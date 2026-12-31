@@ -101,9 +101,13 @@ jobs:
               cargo test --release --locked --bin qrox -- router_rows_preserve_top_eight_and_probabilities partial_commit_preserves_nine_most_recent_embeddings
               modes=(plain twoboth1 twobothple1 twobothple1 twoboth1 twoboth2 twobothple2 twobothple2 twoboth2)
             fi
+            if [[ "${{ inputs.mtp_router }}" == true && "${{ inputs.mtp_ple }}" == true ]]; then
+              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
+              modes=(plain twoboth1 twobothrouteple1 twobothrouteple1 twoboth1 twoboth2 twobothrouteple2 twobothrouteple2 twoboth2)
+            fi
             for mode in "${modes[@]}"; do
               export QROX_LIVE_PLE=0
-              if [[ "$mode" == twobothple* ]]; then export QROX_LIVE_PLE=1; fi
+              if [[ "$mode" == twoboth*ple* ]]; then export QROX_LIVE_PLE=1; fi
               export QROX_LIVE_ROUTER=0
               if [[ "$mode" == twobothroute* ]]; then export QROX_LIVE_ROUTER=1; fi
               export QROX_HEAD_COARSE=0 QROX_DRAFT_HEAD2=0 QROX_Q8_TASKS=2
@@ -140,6 +144,11 @@ jobs:
                 expected=false
                 if [[ "$mode" == twobothroute* ]]; then expected=true; fi
                 grep -q " live_router=$expected$" "$dir/$mode.log"
+              fi
+              if [[ "${{ inputs.mtp_ple }}" == true ]]; then
+                expected=false
+                if [[ "$mode" == twoboth*ple* ]]; then expected=true; fi
+                grep -q "^ple_parallel=true live_ple=$expected$" "$dir/$mode.log"
               fi
               if [[ "$mode" == twodefault1 ]]; then
                 grep -q '^live_mix=true' "$dir/$mode.log"
