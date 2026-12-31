@@ -1138,6 +1138,7 @@ pub fn run(
     } else {
         prefix_pct.clone()
     };
+    let deep_keep_pct = percentages("QROX_MTP_DEEP_KEEP_PCT")?;
     let first_pct = percentages("QROX_MTP_FIRST_PCT")?;
     let mtp_tail_pause = flags("QROX_MTP_TAIL_PAUSE", "0")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
@@ -1866,8 +1867,15 @@ pub fn run(
         let mtp_prefix_pct = prefix_pct[round % prefix_pct.len()];
         let mtp_keep_pct = keep_pct[round % keep_pct.len()];
         let mtp_first_pct = first_pct[round % first_pct.len()];
-        let mtp_confidence = mtp::Confidence::new(mtp_first_pct, mtp_keep_pct, mtp_prefix_pct)?;
-        if (mtp_prefix_pct > 0 && mtp < 2)
+        let mtp_deep_keep_pct = deep_keep_pct[round % deep_keep_pct.len()];
+        let mtp_confidence = mtp::Confidence::new(
+            mtp_first_pct,
+            mtp_keep_pct,
+            mtp_prefix_pct,
+            mtp_deep_keep_pct,
+        )?;
+        if (mtp_deep_keep_pct > 0 && mtp < 3)
+            || (mtp_prefix_pct > 0 && mtp < 2)
             || ((mtp_prefix_pct > 0 || mtp_first_pct > 0)
                 && (mtp == 0
                     || mtp_coarse != 2
@@ -1878,6 +1886,7 @@ pub fn run(
         }
         println!("mtp_copy_wide={mtp_copy_wide}");
         println!("mtp_prefix_pct={mtp_prefix_pct}");
+        println!("mtp_deep_keep_pct={mtp_deep_keep_pct}");
         println!("mtp_keep_pct={mtp_keep_pct}");
         println!("mtp_first_pct={mtp_first_pct}");
         let execution = Execution {

@@ -1220,3 +1220,39 @@ for short in 0 1; do
     bash benches/mtp_depth.sh "$model" "$p/lookup-format.ids"
 done
 ```
+
+## 自由生成で3候補目から保持条件を強める
+
+M1 Pro、4スレッド、Q6実モデル、story 9入力・80出力。下書き先頭の
+累積確率が80%以上なら2候補目を採点し、60%以上なら保持する。
+3候補目以降は `QROX_MTP_DEEP_KEEP_PCT=90` とし、累積確率が90%を
+割ると次を採点しない。0なら従来通り。標準設定は変更していない。
+
+ABBA BAABとその逆順を別プロセスで実施。各プロセスの通常生成を含めて
+18回とも標準llama.cppのgreedy 80 IDと一致した。通常生成を除いた各8回の中央値。
+速度は初回を除く79トークンで算出。プロセス全体の最大RSSは12,377.6 MiB。
+
+| 最大候補 | 検証回数 | 位置別の採択数 | 下書き ms | 本体 ms | 語彙 ms | 復元 ms | tok/s |
+|---|---:|---|---:|---:|---:|---:|---:|
+| 2（採点95%、保持80%） | 41 | 31/7 | 113.03 | 2678.78 | 248.23 | 13.29 | 25.62 |
+| 5（80%、60%、深部90%） | 39 | 28/9/2/1/0 | 137.72 | 2682.48 | 257.99 | 14.51 | 25.33 |
+
+両方の順序で最大2候補が速かった。検証内で重複を除いたExpertの論理重み量は
+50.35→49.58 GB、棄却位置しか使わなかった分は3.88→4.19 GB。
+物理メモリの転送量は未測定。3候補以上を検証したのは各生成で2回だけで、
+両方とも全候補を採択したが、本体の総時間は短縮しなかった。
+先行の片順序各4回では、最大5候補で採点95%・保持80%が25.64→25.76、
+採点80%・保持60%が25.53→24.88 tok/s。いずれもMacでのqrox内比較。
+
+```bash
+export QROX_THREADS=4 QROX_QSA_FLASH_INPUTS=1 QROX_MTP_COARSE_ROWS=32768
+export QROX_COMPARE_KEEP_PCT=6 QROX_COMPARE_SECOND_DEPTH=5
+export QROX_COMPARE_SECOND_KEEP=60 QROX_COMPARE_SECOND_EXTEND=80
+export QROX_COMPARE_SECOND_DEEP_KEEP=90 QROX_PROFILE_MTP_EXPERTS=1
+export QROX_MTP_REJECT_HEAD=0 QROX_Q8_EVEN=1 QROX_PREDICT=80
+p=profiles/m1-qwen4
+for reverse in 0 1; do
+  QROX_COMPARE_SECOND_FIRST=$reverse QROX_EXPECT_IDS=$p/story-q6-greedy80.ids \
+    bash benches/mtp_depth.sh "$model" "$p/story.ids"
+done
+```

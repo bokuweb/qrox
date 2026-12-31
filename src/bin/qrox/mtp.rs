@@ -20,18 +20,25 @@ pub(super) const UNSCORED: [f32; 5] = [1e6; 5];
 pub(super) struct Confidence {
     first: f32,
     keep: f32,
+    deep: f32,
     extend: f32,
 }
 
 impl Confidence {
-    pub fn new(first: u8, keep: u8, extend: u8) -> io::Result<Self> {
-        if keep > extend || extend > 100 || first > 100 {
+    pub fn new(first: u8, keep: u8, extend: u8, deep: u8) -> io::Result<Self> {
+        if deep > 100
+            || (deep != 0 && (deep < keep || extend == 0))
+            || keep > extend
+            || extend > 100
+            || first > 100
+        {
             return Err(invalid());
         }
         let [first, keep, extend] = [first, keep, extend].map(|x| f32::from(x) / 100.);
         Ok(Self {
             first,
             keep,
+            deep: keep.max(f32::from(deep) / 100.),
             extend,
         })
     }
@@ -40,25 +47,46 @@ impl Confidence {
         self.extend > 0.
     }
 
-    fn thresholds(self, first: bool, prefix: f32) -> (bool, bool) {
-        let floor = if first { self.first } else { self.keep };
-        (prefix < floor, prefix >= self.extend)
+    fn thresholds(self, scored: usize, prefix: f32) -> (bool, bool) {
+        let floor = match scored {
+            0 => self.first,
+            1 => self.keep,
+            _ => self.deep,
+        };
+        // Cumulative probability cannot recover on the next proposal.
+        let next = if scored == 0 {
+            self.extend
+        } else {
+            self.extend.max(self.deep)
+        };
+        (prefix < floor, prefix >= next)
     }
 }
 
 #[test]
 fn scored_tail_can_stop_without_being_discarded() {
-    let policy = Confidence::new(40, 80, 95).unwrap();
-    assert_eq!(policy.thresholds(true, 0.40), (false, false));
-    assert_eq!(policy.thresholds(false, 0.79), (true, false));
-    assert_eq!(policy.thresholds(false, 0.80), (false, false));
-    assert_eq!(policy.thresholds(false, 0.95), (false, true));
-    assert!(Confidence::new(0, 95, 80).is_err());
-    let original = Confidence::new(40, 80, 80).unwrap();
+    let policy = Confidence::new(40, 80, 95, 0).unwrap();
+    assert_eq!(policy.thresholds(0, 0.40), (false, false));
+    assert_eq!(policy.thresholds(1, 0.79), (true, false));
+    assert_eq!(policy.thresholds(1, 0.80), (false, false));
+    assert_eq!(policy.thresholds(1, 0.95), (false, true));
+    assert!(Confidence::new(0, 95, 80, 0).is_err());
+    let original = Confidence::new(40, 80, 80, 0).unwrap();
     for i in 0..=100 {
         let p = i as f32 / 100.;
-        assert_eq!(original.thresholds(false, p), (i < 80, i >= 80));
+        assert_eq!(original.thresholds(1, p), (i < 80, i >= 80));
     }
+}
+
+#[test]
+fn deep_floor_limits_proposals_after_two_guesses() {
+    let policy = Confidence::new(0, 60, 80, 90).unwrap();
+    assert_eq!(policy.thresholds(0, 0.85), (false, true));
+    assert_eq!(policy.thresholds(1, 0.85), (false, false));
+    assert_eq!(policy.thresholds(2, 0.85), (true, false));
+    assert_eq!(policy.thresholds(2, 0.90), (false, true));
+    assert!(Confidence::new(0, 60, 80, 59).is_err());
+    assert!(Confidence::new(0, 0, 0, 90).is_err());
 }
 
 pub(super) struct Weights {
@@ -658,7 +686,7 @@ impl State {
                         *slot = Some((id, prefix));
                     }
                 }
-                let (weak, extend_prefix) = confidence.thresholds(first, prefix);
+                let (weak, extend_prefix) = confidence.thresholds(scored, prefix);
                 bypass = first && (gap.is_some_and(|g| g < w.first_gap) || weak);
                 // The first-token threshold is independent of tail pruning.
                 // Later weak guesses become the verifier's correction slot.

@@ -33,16 +33,29 @@ case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_
         esac
         ;;
     0,0,0,6)
-        # Compare two depth-two policies with identical first-token handling.
+        # Compare two draft policies with identical first-token handling.
         expected=8
+        depth=${QROX_COMPARE_SECOND_DEPTH:-2}
+        [[ $depth =~ ^[2-5]$ ]] || exit 2
         keep=${QROX_COMPARE_SECOND_KEEP:-60}
         extend=${QROX_COMPARE_SECOND_EXTEND:-80}
         [[ $keep =~ ^([1-9][0-9]?|100)$ && $extend =~ ^([1-9][0-9]?|100)$ ]] || exit 2
-        (( keep <= extend )) || exit 2
-        export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
-        export QROX_MTP_DRAFT=0,2,2,2,2,2,2,2,2 QROX_MTP_FIRST_PCT=0
-        export QROX_MTP_PREFIX_PCT=0,95,$extend,$extend,95,$extend,95,95,$extend
-        export QROX_MTP_KEEP_PCT=0,80,$keep,$keep,80,$keep,80,80,$keep
+        deep=${QROX_COMPARE_SECOND_DEEP_KEEP:-0}
+        [[ $deep =~ ^(0|[1-9][0-9]?|100)$ ]] || exit 2
+        (( keep <= extend && (deep == 0 || (depth >= 3 && deep >= keep)) )) || exit 2
+        # Reverse both four-run blocks together to balance cold-page costs.
+        reverse=${QROX_COMPARE_SECOND_FIRST:-0}
+        [[ $reverse == [01] ]] || exit 2
+        schedule() {
+            local a=$1 b=$2
+            if [[ $reverse == 1 ]]; then a=$2 b=$1; fi
+            echo "0,$a,$b,$b,$a,$b,$a,$a,$b"
+        }
+        export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_FIRST_PCT=0
+        export QROX_MTP_DRAFT="$(schedule 2 "$depth")"
+        export QROX_MTP_PREFIX_PCT="$(schedule 95 "$extend")"
+        export QROX_MTP_KEEP_PCT="$(schedule 80 "$keep")"
+        export QROX_MTP_DEEP_KEEP_PCT="$(schedule 0 "$deep")"
         ;;
     0,0,0,[1-5])
         expected=8
@@ -194,6 +207,8 @@ BEGIN {
     split(ENVIRON["QROX_MTP_TRIM_INPUTS"], trim, ",")
     split(ENVIRON["QROX_MTP_TRIM_RESIDUAL"], skip, ",")
     split(ENVIRON["QROX_MTP_FIRST_PCT"], first, ",")
+    split(ENVIRON["QROX_MTP_DEEP_KEEP_PCT"], floors, ",")
+    split(ENVIRON["QROX_MTP_DRAFT"], depths, ",")
     split(ENVIRON["QROX_MTP_KEEP_PCT"], keep, ",")
     split(ENVIRON["QROX_MTP_PREFIX_PCT"], prefix, ",")
 }
@@ -237,6 +252,8 @@ rows && /^mtp_committed=/ {
 router && /^live_mix=/ {
     if ($2 != "live_router=" (modes[++rc] ? "true" : "false")) bad = 1
 }
+check == 6 && /^mtp_deep_keep_pct=/ { if ($0 != "mtp_deep_keep_pct=" floors[++fcdeep]) bad = 1 }
+check == 6 && /^mtp_draft=/ { if ($0 != "mtp_draft=" depths[++dc]) bad = 1 }
 check && /^mtp_keep_pct=/ { if ($0 != "mtp_keep_pct=" keep[++kc]) bad = 1 }
 check && /^mtp_prefix_pct=/ { if ($0 != "mtp_prefix_pct=" prefix[++pc]) bad = 1 }
 /^seq=0 ids=/ {
@@ -279,14 +296,14 @@ check == 5 && /^mtp_calls=/ {
         if (kv[1] == "accepted") outcomes += kv[2]
     }
 }
-copy_mode && /^mtp_calls=/ { split($1, neural_calls, "=") }
+(copy_mode || check == 6) && /^mtp_calls=/ { split($1, neural_calls, "=") }
 /^mtp_expert_traffic_calls=/ {
     split($1, tc, "=")
     split($2, tu, "=")
     split($3, ts, "=")
     split($4, td, "=")
     if (td[2]+0 > ts[2]+0 || ts[2]+0 > tu[2]+0 || tc[2]+0 <= 0) bad = 1
-    if (copy_mode && tc[2]+0 != neural_calls[2]+0) bad = 1
+    if ((copy_mode || check == 6) && tc[2]+0 != neural_calls[2]+0) bad = 1
     traffic = tc[2]+0
     unique = tu[2]+0
 }
@@ -347,8 +364,9 @@ END {
     if (head && mixes != 8) exit 1
     if (residual && skips != 4) exit 1
     if (inputs && trims != 4) exit 1
+    if (check == 6 && (dc != 9 || fcdeep != 9)) exit 1
     if (check == 5 && (fc != 9 || score_reports != expected || bypass_reports != expected)) exit 1
     if (traffic || layers || n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(mtp_expert_traffic_calls=|mtp_expert_width=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(mtp_expert_traffic_calls=|mtp_expert_width=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
