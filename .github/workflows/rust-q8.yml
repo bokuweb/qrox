@@ -223,7 +223,7 @@ jobs:
               export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0
               if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi
               if [[ "$mode" == twogdnrow4x1 ]]; then export QROX_GDN_PAIR_ROWS=4; fi
-              if [[ "$mode" == *gdn* ]]; then export QROX_GDN_PREFIX=1; fi
+              if [[ "$mode" == twogdn1 ]]; then unset QROX_GDN_PREFIX; fi
               export QROX_LIVE_PLE=0
               if [[ "$mode" == twoboth*ple* ]]; then export QROX_LIVE_PLE=1; fi
               export QROX_LIVE_ROUTER=0

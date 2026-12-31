@@ -345,6 +345,31 @@ fn gate2_default(pair: &str, tails: &[(String, [usize; 4])]) -> &'static str {
     }
 }
 
+fn prefix_default(
+    auto_gate: &'static str,
+    gate: &[bool],
+    borrow: &[bool],
+    lookup: &[bool],
+) -> &'static str {
+    if gate == [true] && borrow == [true] && lookup == [false] {
+        auto_gate
+    } else {
+        "0"
+    }
+}
+
+#[test]
+fn automatic_prefix_only_for_profiled_pair() {
+    let on = &[true];
+    let off = &[false];
+    assert_eq!(prefix_default("1", on, on, off), "1");
+    assert_eq!(prefix_default("0", on, on, off), "0");
+    assert_eq!(prefix_default("1", off, on, off), "0");
+    assert_eq!(prefix_default("1", on, off, off), "0");
+    assert_eq!(prefix_default("1", on, on, on), "0");
+    assert_eq!(prefix_default("1", on, on, &[false, true]), "0");
+}
+
 #[test]
 fn automatic_gate2_respects_tail_overrides() {
     let mut tails = vec![("0".to_owned(), [0; 4])];
@@ -483,7 +508,6 @@ pub fn run(
         Ok("4") if NATIVE_VNNI => 4,
         _ => return Err(invalid()),
     };
-    let gdn_prefix = flags("QROX_GDN_PREFIX", "0")?;
     let tail_rows = std::env::var("QROX_Q8_TAIL_ROWS")
         .unwrap_or_else(|_| "0".into())
         .split(',')
@@ -991,6 +1015,10 @@ pub fn run(
         None
     };
     let lookup = flags("QROX_LOOKUP", "0")?;
+    let gdn_prefix = flags(
+        "QROX_GDN_PREFIX",
+        prefix_default(auto_gate, &gates2, &borrow_pairs, &lookup),
+    )?;
     let threads = std::env::var("QROX_THREADS")
         .unwrap_or_else(|_| "1".into())
         .split(',')
