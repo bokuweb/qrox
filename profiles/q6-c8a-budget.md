@@ -2326,3 +2326,20 @@ Bの前回の改善も再現せず、既定では無効のまま。標準llama.c
 入力の短縮と出力の増加がほぼ相殺され、全体は0.34%低下した。
 異なるランナーをまたいだ比較は避け、既定では既存の直接投影を維持する。
 再現は `MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh`。
+
+### EPYC 9V45 での入力スケール再利用（合成）
+
+[73978a0 の実行ログ](https://github.com/bokuweb/qrox/actions/runs/53055671239/attempts/3)。
+4スレッド、41入力、112出力、最大2候補。初回を除き ABBA BAAB の各4回の中央値。
+B は `QROX_PACK_PREFIX=1 QROX_PREFIX_SCALES=1`。
+全9回で既存Rust経路と生成IDが一致。いずれも67検証、初手43採択、2手目0採択、
+2位置のGDN処理2,010回、ピークRSS 1,775.2 MiB。時間はmsでGDNは本体検証の内数。
+
+|qrox|GDN入力|GDN出力|本体検証|下書き|復元|tok/s|
+|---|---:|---:|---:|---:|---:|---:|
+|A 既存|1077.70|376.43|4890.06|464.62|53.18|17.613|
+|B スケール再利用|1114.71|381.01|4947.98|458.84|52.76|17.516|
+
+znver4 の2位置用ループで32要素あたりの vcvtph2ps は3回から1回に減ったが、
+生成速度は0.55%低く、既定では無効。c8a 実モデルと標準 llama.cpp の比較は含まない。
+再現は `MTP_PAIR=true MTP_YMM=true MTP_READS=true bash benches/mtp_synthetic.sh`。
