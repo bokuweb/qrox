@@ -2121,3 +2121,16 @@ gh workflow run rust-q8.yml -f mtp_experts=true -f mtp_defaults=true \
 生成全体は約1.2%改善。2候補では検証回数が減っても本体と下書きの合計が
 最速の1候補設定を約1.28秒上回る。上の1候補設定は他の最適化も異なる。
 この測定の比較元は合成重みのRust通常生成で、c8a上の実モデル倍率は未測定。
+
+### AMD の固定1候補で入力読み出しを省いた場合
+
+[EPYC 9V74 の合成試験](https://github.com/bokuweb/qrox/actions/runs/53032219349/attempts/3)。
+4スレッド、Q5/Q6混合、41入力112出力。confidence1 と confidenceinput1 の
+往復各2回平均。QROX_MTP_TRIM_INPUTS を0から1にすると、検証70回で
+280位置を省略。入力処理226.96→217.56 ms、12.046→12.107 tok/s。
+いずれも40候補採択、通常のRust生成と全IDが一致。通常生成10.16 tok/s、
+他の調整を併用したcutbothpairsplit1は12.44 tok/s。
+c8a.8xlarge の実モデルや標準 llama.cpp との比較はこの測定には含まない。
+
+[出力側の残差合成の比較](https://github.com/bokuweb/qrox/actions/runs/53033319367)
+は3回ともCPU条件によりスキップされた。上記の入力読み出しの数値には含めない。
