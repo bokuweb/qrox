@@ -542,6 +542,7 @@ pub(super) struct LiveExpertProfile {
 thread_local! {
     pub(super) static LIVE_EXPERT_PROFILE: std::cell::Cell<Option<LiveExpertProfile>> = const {std::cell::Cell::new(None)};
     pub(super) static LIVE_JOIN: std::cell::Cell<LiveJoin> = const {std::cell::Cell::new(LiveJoin::Routed)};
+    pub(super) static LIVE_DIRECT_ADD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
     pub(super) static LIVE_DOWN8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_QUEUE_LOCAL: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -2387,6 +2388,14 @@ impl Layer {
             // Both branches can run nested Rayon jobs. Time their completions
             // against one clock, without adding overlapping worker durations.
             let order = LIVE_JOIN.get();
+            // Keep the down projection interleaved until the routed sum is ready.
+            // This avoids a second 16/24 KiB allocation and a full transpose.
+            enum SharedOutput {
+                Rows(Vec<[f32; 2048]>),
+                Pair(Vec<[f32; 2]>),
+                Triple(Vec<[f32; 3]>),
+            }
+            let direct = LIVE_DIRECT_ADD.get();
             let fuse = LIVE_SHARED_ROWS.get();
             let start = LIVE_EXPERT_PROFILE.get().map(|_| std::time::Instant::now());
             let routed_job = || (routed(), start.map(|t| t.elapsed()));
@@ -2396,7 +2405,11 @@ impl Layer {
                     *row = x[i];
                 }
                 let begin = start.map(|t| t.elapsed());
-                let out = self.shared.tail_rows(&rows[..live.len()], fuse).unwrap();
+                let out = match live.len() {
+                    2 if direct => SharedOutput::Pair(self.shared.live_columns([rows[0], rows[1]], fuse)),
+                    3 if direct => SharedOutput::Triple(self.shared.live_columns([rows[0], rows[1], rows[2]], fuse)),
+                    n => SharedOutput::Rows(self.shared.tail_rows(&rows[..n], fuse).unwrap()),
+                };
                 (out, begin, start.map(|t| t.elapsed()))
             };
             let ((mut out, routed_end), (shared, begin, shared_end)) = match order {
@@ -2420,10 +2433,28 @@ impl Layer {
                 stats.shared_last += usize::from(s > r);
                 LIVE_EXPERT_PROFILE.set(Some(stats));
             }
-            for (dst, row) in out.iter_mut().zip(&shared) {
-                for (v, y) in dst.iter_mut().zip(row) {
-                    *v += y;
+            match (shared, out.as_mut_slice()) {
+                (SharedOutput::Pair(values), [a, b]) => {
+                    for (i, &[x, y]) in values.iter().enumerate() {
+                        a[i] += x;
+                        b[i] += y;
+                    }
                 }
+                (SharedOutput::Triple(values), [a, b, c]) => {
+                    for (i, &[x, y, z]) in values.iter().enumerate() {
+                        a[i] += x;
+                        b[i] += y;
+                        c[i] += z;
+                    }
+                }
+                (SharedOutput::Rows(values), dst) => {
+                    for (row, src) in dst.iter_mut().zip(&values) {
+                        for (v, y) in row.iter_mut().zip(src) {
+                            *v += y;
+                        }
+                    }
+                }
+                _ => unreachable!(),
             }
             return out;
         }
@@ -5463,6 +5494,15 @@ fn partial_shared_rows_keep_lane_order() {
             LIVE_COLUMNS.set(true);
             layer.grouped_live(six, live)
         });
+        let direct = pool.install(|| {
+            LIVE_COLUMNS.set(true);
+            LIVE_DIRECT_ADD.set(true);
+            let out = layer.grouped_live(six, live);
+            LIVE_DIRECT_ADD.set(false);
+            out
+        });
+        assert!(direct.as_flattened().iter().map(|x| x.to_bits())
+            .eq(columns.as_flattened().iter().map(|x| x.to_bits())));
         assert_eq!(columns.len(), live.len());
         for (row, &lane) in columns.iter().zip(live) {
             for (a, b) in row.iter().zip(&full[lane]) {

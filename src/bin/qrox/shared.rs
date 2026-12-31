@@ -213,13 +213,23 @@ impl Shared {
     }
 
     #[cfg(feature = "runtime")]
+    pub(super) fn live_columns<const N: usize>(
+        &self,
+        x: [&[f32; 2048]; N],
+        fuse: SharedRows,
+    ) -> Vec<[f32; N]> {
+        assert!(!self.packed());
+        self.project(x, crate::parallel::matvec_tail, fuse)
+    }
+
+    #[cfg(feature = "runtime")]
     pub fn tail_rows(&self, x: &[&[f32; 2048]], fuse: SharedRows) -> Option<Vec<[f32; 2048]>> {
         // Packed panels can own the only copy and require six columns.
         if self.packed() {
             return None;
         }
         fn batch<const N: usize>(s: &Shared, x: &[&[f32; 2048]], fuse: SharedRows) -> Vec<[f32; 2048]> {
-            let y = s.project::<N>(x.try_into().unwrap(), crate::parallel::matvec_tail, fuse);
+            let y = s.live_columns::<N>(x.try_into().unwrap(), fuse);
             (0..N).map(|i| std::array::from_fn(|j| y[j][i])).collect()
         }
         Some(match x.len() {

@@ -1269,6 +1269,7 @@ pub fn run(
             "0"
         },
     )?;
+    let direct_add = flags("QROX_MTP_DIRECT_ADD", "0")?;
     let live_router = flags("QROX_LIVE_ROUTER", pair)?;
     let live_ple = flags("QROX_LIVE_PLE", pair)?;
     let gdn_prefix = flags(
@@ -1445,6 +1446,8 @@ pub fn run(
             live_router[round % live_router.len()]
         );
         let live_cols = live_columns[round % live_columns.len()];
+        let add_columns = direct_add[round % direct_add.len()] && live_cols;
+        println!("mtp_direct_add={add_columns}");
         let batch_columns = shared_columns[round % shared_columns.len()];
         println!("prompt_parallel={prompt_parallel} shared_tail={shared_tail} shared_columns={batch_columns} live_columns={live_cols}");
         let shared_rows = shared_flags[round % shared_flags.len()];
@@ -1739,6 +1742,7 @@ pub fn run(
             crate::linear::TRIM_SUFFIX.set(trim_suffix);
             crate::linear::TRIM_RESIDUAL.set(trim_residual);
             crate::linear::SKIPPED_RESIDUALS.set(0);
+            crate::moe::LIVE_DIRECT_ADD.set(add_columns);
             crate::moe::LIVE_JOIN.set(live_join);
             crate::moe::LIVE_SHARED_ROWS.set(live_shared);
             crate::moe::LIVE_SPLIT.set(live_split);

@@ -310,6 +310,10 @@ trap 'rm -rf "$dir"' EXIT
     cargo test --release --locked --bin qrox reject_pair_preserves_accepted_and_corrected_ids | grep 'reject_pair_preserves_accepted_and_corrected_ids .* ok'
     a=twogdnendcutbothpairsplit1
     b=twogdnendcutprobebothpairsplit1
+    if [[ "${MTP_BORROW:-false}" == true ]]; then
+      cargo test --release --locked --bin qrox partial_shared_rows_keep_lane_order | grep 'partial_shared_rows_keep_lane_order .* ok'
+      b=twogdnendcutaddbothpairsplit1
+    fi
     modes=(plain "$a" "$b" "$b" "$a" "$b" "$a" "$a" "$b" plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_GATE2:-false}" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" != true ]]; then
@@ -477,6 +481,8 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_MTP_DOWN8=0
     if [[ "$mode" == twogdnendcutdown8bothpairsplit1 ]]; then export QROX_MTP_DOWN8=1; fi
     export QROX_MTP_JOIN=routed QROX_MTP_SPLIT_TAIL=0
+    export QROX_MTP_DIRECT_ADD=0
+    if [[ "$mode" == twogdnendcutaddbothpairsplit1 ]]; then export QROX_MTP_DIRECT_ADD=1; fi
     export QROX_REUSE_MIX=0
     if [[ "$mode" == twogdnendcutmixbufbothpairsplit1 ]]; then export QROX_REUSE_MIX=1; fi
     export QROX_MTP_LOCAL_PAIR=0 QROX_MTP_QUEUE_LOCAL=0
@@ -491,6 +497,10 @@ trap 'rm -rf "$dir"' EXIT
       if [[ "$mode" == *local* ]]; then export QROX_MTP_SHARED_ROWS=2; fi
     fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+    if [[ "$mode" == twogdnendcutbothpairsplit1 || "$mode" == twogdnendcutaddbothpairsplit1 ]]; then
+      grep -x "mtp_direct_add=$([[ $QROX_MTP_DIRECT_ADD == 1 ]] && echo true || echo false)" "$dir/$mode.log"
+      grep -E '^mtp_(join|shared_rows|expert_width)=' "$dir/$mode.log"
+    fi
     if [[ "$QROX_REUSE_MIX" == 1 ]]; then grep '^mix_reuse_hits=[1-9]' "$dir/$mode.log"; fi
     if [[ "$QROX_DUAL_GATE" == 1 ]]; then grep '^dual_gate_calls=[1-9]' "$dir/$mode.log"; fi
     if [[ "$mode" == twogdnendconfidenceinput1 ]]; then
