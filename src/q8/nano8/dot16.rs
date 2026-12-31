@@ -348,7 +348,7 @@ pub(in crate::q8) unsafe fn ready_output(
 ) {
     if cols == 1 && blocks == 96 && rows >= 1024 && crate::q8::qrox_dot16_default_input8() {
         for p in 0..rows / 16 {
-            fused::<1>(
+            fused::<1, false>(
                 w.cast::<Tile>().add(p * blocks),
                 x,
                 y.add(p * 16),
@@ -365,7 +365,7 @@ pub(in crate::q8) unsafe fn ready_output(
 // Registers 0..14 hold float sums, 16..30 hold exact integer dots.
 // Use memory broadcasts so even 15 columns fit without spilling.
 #[inline(always)]
-unsafe fn fused<const C: usize>(
+unsafe fn fused<const C: usize, const PACKED: bool>(
     w: *const Tile,
     x: *const DotInput,
     y: *mut f32,
@@ -383,7 +383,7 @@ unsafe fn fused<const C: usize>(
             core::arch::asm!(
                 $(concat!(".if {cols} > ",$s,"\nvxorps zmm",$s,",zmm",$s,",zmm",$s,"\n.endif"),)+
                 "2:",
-                $(concat!(".if {cols} > ",$s,"\nvpbroadcastd zmm",$d,",dword ptr [",$base,"+36]\n.endif"),)+
+                $(concat!(".if {cols} > ",$s,"\nvpbroadcastd zmm",$d,",dword ptr [",$base,"+{bias}]\n.endif"),)+
                 ".irp g,0,1,2,3,4,5,6,7",
                 r"prefetcht0 byte ptr [{w}+3264+64*\g]",
                 r"vmovdqu64 zmm15,zmmword ptr [{w}+64*\g]",
@@ -392,12 +392,13 @@ unsafe fn fused<const C: usize>(
                 "vcvtph2ps zmm15,ymmword ptr [{w}+512]",
                 $(concat!(".if {cols} > ",$s,
                     "\nvcvtdq2ps zmm",$d,",zmm",$d,
-                    "\nvmulps zmm31,zmm15,dword ptr [",$base,"+32]{{1to16}}",
+                    "\nvmulps zmm31,zmm15,dword ptr [",$base,"+{scale}]{{1to16}}",
                     "\nvfmadd231ps zmm",$s,",zmm31,zmm",$d,"\n.endif"),)+
                 "add {w},544","add {x},{step}","add {tail},{inc}","dec {k}","jnz 2b",
                 $(concat!(".if {cols} > ",$s,"\nvmovups zmmword ptr [{y}],zmm",$s,"\nadd {y},{stride}\n.endif"),)+
                 w=inout(reg) w=>_, x=inout(reg) x=>_, tail=inout(reg) x.add(C.min(8)*blocks)=>_,
                 y=inout(reg)y=>_, stride=in(reg)stride*4, k=inout(reg)blocks=>_,
+                bias=const if PACKED {32} else {36}, scale=const if PACKED {36} else {32},
                 step=const (if C<8 {C} else {8})*40, inc=const C.saturating_sub(8)*40, cols=const C,
                 out("zmm0") _,out("zmm1") _,out("zmm2") _,out("zmm3") _,
                 out("zmm4") _,out("zmm5") _,out("zmm6") _,out("zmm7") _,
@@ -447,7 +448,7 @@ pub(in crate::q8) unsafe fn interleaved(
         macro_rules! run {
             ($n:literal) => {{
                 for p in 0..rows / 16 {
-                    fused::<$n>(
+                    fused::<$n, false>(
                         w.cast::<Tile>().add(p * blocks),
                         x,
                         y.add(16 * p),
@@ -809,7 +810,15 @@ fn streaming_output_with_padded_stride() {
                     cols,
                 ));
             }
-            interleaved(packed, z.as_ptr(), actual.as_mut_ptr(), ROWS, STRIDE, K, cols);
+            interleaved(
+                packed,
+                z.as_ptr(),
+                actual.as_mut_ptr(),
+                ROWS,
+                STRIDE,
+                K,
+                cols,
+            );
             assert!(expected[..cols * STRIDE]
                 .iter()
                 .zip(&actual)
@@ -880,7 +889,7 @@ fn profile_short_stream() {
                                             if m==1 {
                                                 tile::<C,DotInput,true>(panel.as_ptr(),ready.as_ptr(),core::ptr::null(),y.add(i*16),stride,blocks);
                                             } else {
-                                                fused::<C>(panel.as_ptr(),ready.as_ptr(),y.add(i*16),stride,blocks);
+                                                fused::<C, false>(panel.as_ptr(),ready.as_ptr(),y.add(i*16),stride,blocks);
                                             }
                                         }
                                     }
@@ -908,5 +917,27 @@ fn profile_short_stream() {
         compare::<5>(rows, 96);
         compare::<6>(rows, 96);
         compare::<7>(rows, 96);
+    }
+}
+
+// ggml's dense Input has the same 40-byte pitch as DotInput but stores
+// the correction before the scale. Only the assembly reads those fields.
+pub(in crate::q8) unsafe fn packed_batch(
+    w: *const u8,
+    x: *const DotInput,
+    y: *mut f32,
+    tiles: usize,
+    stride: usize,
+    blocks: usize,
+    cols: usize,
+) {
+    for t in 0..tiles {
+        let tile = w.cast::<Tile>().add(t * blocks);
+        let dst = y.add(t * 16);
+        if cols == 7 {
+            fused::<7, true>(tile, x, dst, stride, blocks);
+        } else {
+            fused::<8, true>(tile, x, dst, stride, blocks);
+        }
     }
 }

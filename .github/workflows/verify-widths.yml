@@ -2,6 +2,10 @@ name: Q8 speculative verification widths
 on:
   workflow_dispatch:
     inputs:
+      packed_batch:
+        description: Compare Rust packed Q8 against the existing packed kernel on EPYC
+        type: boolean
+        default: false
       seven:
         description: Profile seven active Qwen sequences on EPYC
         type: boolean
@@ -40,6 +44,20 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.packed_batch }}" == true ]]; then
+            grep -q 'AMD EPYC' /proc/cpuinfo || exit 0
+            ./build.sh --dense-only
+            export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_STREAM_PACKED_BATCH=1
+            for mode in 0 1; do
+              export QROX_Q8_PACKED_BATCH=$mode
+              QROX_STREAM_DUMP=build/out-$mode build/dense 4 11 2>&1 | tee build/mode-$mode.log
+              QROX_STREAM_SHAPES=1 build/dense 4 7
+            done
+            grep -q 'Rust packed Q8 active (7 columns)' build/mode-1.log
+            grep -q 'Rust packed Q8 active (8 columns)' build/mode-1.log
+            cmp build/out-0 build/out-1
+            exit 0
+          fi
           if [[ "${{ inputs.seven }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
             RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --lib nano_wide_matches_independent_columns

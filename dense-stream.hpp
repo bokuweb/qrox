@@ -8,6 +8,7 @@ static constexpr DenseShape qwen4_dense[]={
     {2048,12288,30},{2048,248320,1}
 };
 static void stream(int nth,int reps,ggml_threadpool *pool) {
+    const bool packed_batch=getenv("QROX_STREAM_PACKED_BATCH");
     const bool seven=getenv("QROX_STREAM_SEVEN");
     const bool eight=getenv("QROX_STREAM_EIGHT");
     const bool batch=seven || eight || getenv("QROX_STREAM_BATCH");
@@ -55,7 +56,9 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
     for(int b:{1,2,3,4,5,6,7,8,9,17,128,512,1152,1194,2046,2047}) {
         if(wide!=(b>512)) continue;
         if((logits || getenv("QROX_STREAM_TRACE")) && b>5) continue;
-        if(batch) {
+        if(packed_batch) {
+            if(b!=7 && b!=8) continue;
+        } else if(batch) {
             if(seven ? b!=7 : eight ? b!=8 : (b<2 || b>6)) continue;
         } else if(decode) {
             if(b!=1) continue;
@@ -64,7 +67,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
         } else if(b==17) continue;
         if(long_prompt!=(b==512)) continue;
         if(getenv("QROX_PREFILL_ONLY") && b<16) continue;
-        if(!wide && !native && !long_prompt && (verify_widths ? b==128 : (b!=1 && b!=6 && b!=128))) continue;
+        if(!packed_batch && !wide && !native && !long_prompt && (verify_widths ? b==128 : (b!=1 && b!=6 && b!=128))) continue;
         if(getenv("QROX_SHORT_VERIFY") && (b<2 || b>4)) continue;
         if(getenv("QROX_MTP_WIDTHS") && (b<2 || b>5)) continue;
         if(getenv("QROX_DECODE_ONLY") && b!=1 && b!=6) continue;

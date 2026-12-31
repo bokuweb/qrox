@@ -1,3 +1,6 @@
+extern "C" bool qrox_head16_available();
+extern "C" void qrox_packed_batch(const void *,const void *,float *,size_t,size_t,size_t,size_t);
+
 // Interleave 16 Q8_0 rows. Offset signed weights by 128 at load time,
 // then subtract 128 * sum(input) once per block, shared across all rows.
 class qrox_dense final : public tensor_traits_base {
@@ -761,7 +764,14 @@ private:
         }();
         // Keep partial groups in column order for the existing cleanup kernels.
         const bool small=compact(w);
-        const int packed_cols=!small && interleave && width==8 && !panels ? n/8*8 : 0;
+        static_assert(sizeof(Input)==40 && offsetof(Input,correction)==32 && offsetof(Input,d)==36);
+        static const bool rust_batch=[] {
+            const char *v=std::getenv("QROX_Q8_PACKED_BATCH");
+            return v && !std::strcmp(v,"1") && qrox_head16_available();
+        }();
+        const bool packed_batch=rust_batch && (n==7 || n==8) && width==8 && !small &&
+                                !paired() && !panels && rows%16==0 && nb>0;
+        const int packed_cols=packed_batch ? n : !small && interleave && width==8 && !panels ? n/8*8 : 0;
 #if QROX_VNNI
         static const int prefill_dual=[] {
             const char *v=std::getenv("QROX_Q8_PREFILL_DUAL");
@@ -823,6 +833,7 @@ private:
             auto *tmp=tail ? shared+col*nb : local;
             auto input=[&](int i) -> Input & {
                 // Store one 6-column block together. The remainder is column-major.
+                if(packed_batch) return q[i*n+col];
                 if(col<packed6) return q[(col/6*nb+i)*6+col%6];
                 return q[col<packed_cols ? (col/8*nb+i)*8+col%8 : col*nb+i];
             };
@@ -851,6 +862,21 @@ private:
             }
         }
         if(!independent) ggml_barrier(params->threadpool);
+        if(packed_batch) {
+            if(!ith) {
+                if(n==7) {
+                    static const int logged=fprintf(stderr,"qrox: Rust packed Q8 active (7 columns)\n");
+                    (void)logged;
+                } else {
+                    static const int logged=fprintf(stderr,"qrox: Rust packed Q8 active (8 columns)\n");
+                    (void)logged;
+                }
+            }
+            const int first=tiles*ith/nth, last=tiles*(ith+1)/nth;
+            if(last>first) qrox_packed_batch((const Tile<1>*)w->data+first*nb,q,
+                    (float*)op->data+16*first,last-first,rows,nb,n);
+            return true;
+        }
         if(n==1 && nb==64 && rows==248320 && !std::strcmp(w->name,"output.weight")) {
             const char *mode=std::getenv("QROX_GREEDY_HEAD");
             if(sign_bytes(w)) {

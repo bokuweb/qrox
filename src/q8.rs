@@ -3100,3 +3100,28 @@ fn embedding_row_keeps_signs() {
     let x = decode(&w);
     assert_eq!([x[0], x[1], x[31]], [63.5, 0., -64.]);
 }
+
+/// # Safety
+/// w spans tiles * blocks unpaired 16-row panels. x holds blocks * cols
+/// interleaved dense Input records. Each column of y has tiles * 16 writable
+/// floats with no overlap. Caller checks qrox_head16_available before packing.
+#[no_mangle]
+#[allow(unused_variables)]
+pub unsafe extern "C" fn qrox_packed_batch(
+    w: *const u8,
+    x: *const DotInput,
+    y: *mut f32,
+    tiles: usize,
+    stride: usize,
+    blocks: usize,
+    cols: usize,
+) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    nano8::dot16::packed_batch(w, x, y, tiles, stride, blocks, cols);
+}
