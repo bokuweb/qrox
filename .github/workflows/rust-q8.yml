@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       mtp_router:
-        description: Compare live expert routing on EPYC
+        description: Compare live expert routing on AVX-512 VNNI
         type: boolean
         default: false
       mtp_reads:
@@ -71,7 +71,10 @@ jobs:
             exit 0
           fi
           if [[ "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true ]]; then
-            grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo || exit 0
+            if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${{ inputs.mtp_router }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
+              echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC for non-router profiles"
+              exit 0
+            fi
             export RUSTFLAGS="-C target-cpu=native"
             cargo build --release --locked --bin qrox
             dir=$(mktemp -d)
@@ -123,6 +126,11 @@ jobs:
               if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
               if [[ "$mode" == twodefault1 ]]; then unset QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS; fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+              if [[ "${{ inputs.mtp_router }}" == true ]]; then
+                expected=false
+                if [[ "$mode" == twobothroute* ]]; then expected=true; fi
+                grep -q " live_router=$expected$" "$dir/$mode.log"
+              fi
               if [[ "$mode" == twodefault1 ]]; then
                 grep -q '^live_mix=true' "$dir/$mode.log"
                 grep -q 'live_columns=true' "$dir/$mode.log"
