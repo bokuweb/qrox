@@ -411,3 +411,23 @@ M1 Pro、4スレッド、`synthetic_qwen4.py`（noise 1、seed 17）、41入力�
 B は検証時に使う2位置の Q/K/V を畳み込み履歴と同じワーカーで転置し、残り4位置の配列確保とゲート計算を省く。却下時の復元には従来と同じ射影結果を残す。生成速度は平均で約0.7%低く、GDN attention の時間差は約0.1%。既定では無効。A と投機なしの平均速度比1.48倍は同じ合成重みの Rust 版同士で、実モデルや標準 llama.cpp 比には換算しない。GDN attention は入力処理も含み、本体検証時間と重複する。
 
 再現は `gh workflow run rust-q8.yml -f mtp_pair=true`。CPU 型番と `synthetic mode=twobothrouteplepair1` がログにあることを確認する。状態・履歴・量子化出力の照合は `cargo test --release --locked --bin qrox fused_convolution_and_packing_match_each_step`。
+
+### 2位置を別々の YMM レジスタで計算する試験
+
+[EPYC 9V74 の合成測定](https://github.com/bokuweb/qrox/actions/runs/52895593079/attempts/7)。
+4スレッド、noise 1、seed 42、41入力、112生成、単一系列、固定1候補、2ビット下書き。
+従来の `QROX_Q8_TAIL_ROWS=0` を A、`ymm` を B とし、ABBAAB の順に測定。
+B は2位置の Q8_0 入力の符号補正を先に計算し、4行ごとに各重みの符号反転とスケール変換を2位置で共有する。
+各位置を別の256ビットレジスタに保持する。作業領域は2048入力で12 KiB、4096入力で24 KiB。
+
+| 経路 | 生成 tok/s | 平均 tok/s | 本体検証 ms | GDN attention ms | QSA attention ms |
+|---|---|---:|---:|---:|---:|
+| A | 12.289 / 12.366 / 12.356 | 12.337 | 6874.19 | 2627.86 | 727.50 |
+| B | 11.832 / 11.839 / 11.787 | 11.819 | 7270.90 | 2944.18 | 808.24 |
+
+前後に実行した投機なしの Rust 版は10.598 / 10.560 tok/s。全8試行で112 ID が一致し、投機ありでは毎回65巡中41候補を採択。
+単体テストでも端数を含む11行で従来とビット一致。B は生成速度が4.2%低下し、既定は変更しない。
+本体検証は約397 ms 増えた。GDN と QSA の合計も約397 ms 増えたが、Attention の時間は入力処理も含むため厳密な内訳ではない。
+実モデルの速度や標準 llama.cpp 比は未測定。
+
+再現は `gh workflow run rust-q8.yml -f mtp_ymm=true`。CPU 型番、`dual_matches_columns ... ok`、`q8_tail_rows=ymm` の3試行と全8試行の生成ログを確認する。
