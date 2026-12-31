@@ -1724,3 +1724,50 @@ QROX_COMPARE_MTP_COPY=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
 1 段＋履歴との差は 0.4% にとどまり、既存の可変幅 lookup 併用
 （25.72 tok/s）が最速だった。別の誤履歴試験で 5 件中 2 件を採択し、
 4.21 ms で復元。c8a の実モデル速度や llama.cpp 比は未測定。
+
+### UD-Q6_K の混合量子化を反映した単独 MTP
+
+`QROX_SYNTHETIC_MIXED=1` は層 0〜15 の gate/up を Q5_K にする。
+残りの gate/up と全 down は Q6_K。MTP 層は Q8_0。手元の GGUF
+ヘッダーと照合し、Expert 123 テンソルの型が一致した。重みは引き続き
+領域を共有する乱数で、実機のメモリ転送量や実プロンプトの採択率は再現しない。
+
+```bash
+gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true -f mtp_end=true -f mtp_reads=true
+QROX_COMPARE_MTP_MIXED=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
+```
+
+合成試験は 4 スレッド、41 入力、112 出力、Expert 選択を 18 個に集中。
+順逆各 1 回の平均。通常の Rust 生成と各試行の全出力 ID を照合する。
+組み合わせ構成は終端検証、GDN ペア、語彙射影の打ち切り、Expert の
+4 分割、Q6 の gate/up と down の 2 ブロック処理を併用。
+Q5 の変更は `QROX_Q45_TWO`、`QROX_Q45_SHARED_PLANES`、
+`QROX_Q45_COLUMNS` を 1 つずつ有効にした。
+
+[EPYC 9V45、down 一時配列あり](https://github.com/bokuweb/qrox/actions/runs/52986535013)
+では通常 10.81、MTP 1 段 15.95 tok/s。組み合わせ各構成の検証は 70 回、
+採択 40、棄却 30、2 候補で同じ Expert を使った回数は延べ 10077。
+Expert 経過時間は本体検証に含まれる。
+
+|Q5 の変更|tok/s|Expert ms|本体検証 ms|語彙射影 ms|
+|---|---:|---:|---:|---:|
+|なし|16.55|1610|5213|804|
+|2 ブロック|16.11|1648|5371|824|
+|ビット面共有|16.45|1619|5252|810|
+|列ごとの補正|16.63|1596|5196|796|
+
+[EPYC 9V74、Q6 down を直接出力](https://github.com/bokuweb/qrox/actions/runs/52987102176/attempts/4)
+では通常 9.31、MTP 1 段 11.58 tok/s。各構成とも上と同じ検証数、採択数、
+共有数で全 ID が一致した。
+
+|Q5 の変更|tok/s|Expert ms|本体検証 ms|語彙射影 ms|
+|---|---:|---:|---:|---:|
+|なし|12.06|2366|7232|1101|
+|2 ブロック|11.80|2400|7373|1132|
+|ビット面共有|11.71|2423|7437|1143|
+|列ごとの補正|11.76|2420|7408|1129|
+
+Q5 を変更しない場合の下書き 615 ms、復元 100 ms。Q6 down の
+一時配列からのコピーは 1 ペアあたり 16 KiB 分省いた。ホストが異なるため
+この変更単独の速度差は不明。Q5 の各変更は両ホストで一貫した改善を
+確認できず、既定を維持した。実モデルでの llama.cpp 比は未測定。

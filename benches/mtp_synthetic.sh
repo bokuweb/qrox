@@ -403,7 +403,10 @@ trap 'rm -rf "$dir"' EXIT
       grep "^mtp_join=${QROX_MTP_JOIN^} calls=$((40 * calls)) " "$dir/$mode.log"
     fi
     if [[ "$mode" == twogdnend*split1 ]]; then
-      grep '^gdn_conv_calls=[1-9]' "$dir/$mode.log"
+      calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
+      projections=$((30 * calls))
+      grep "^gdn_pair_rows=.* input_calls=$projections output_calls=$projections " "$dir/$mode.log"
+      grep "^gdn_conv_calls=$projections " "$dir/$mode.log"
       grep "^gdn_input_pair=$([[ $QROX_GDN_INPUT_PAIR == 1 ]] && echo true || echo false)$" "$dir/$mode.log"
       grep "^gdn_window6=$([[ $QROX_GDN_WINDOW6 == 1 ]] && echo true || echo false)$" "$dir/$mode.log"
       grep '^gdn_fixed_two=true state_calls=[1-9]' "$dir/$mode.log"
