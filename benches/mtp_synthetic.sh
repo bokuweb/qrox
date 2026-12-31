@@ -622,7 +622,8 @@ trap 'rm -rf "$dir"' EXIT
         grep '^mtp_calls=' "$dir/$mode.log" | cut -d']' -f1
         grep '^mtp_expert_split=' "$dir/$mode.log" | cut -d' ' -f2-5
       } > "$dir/hot_counts"
-      ref="$dir/hot_ref_${QROX_MTP_END}_${QROX_MTP_DRAFT}"
+      # A different proposal vocabulary can change acceptance and routing. Final IDs still match plain.
+      ref="$dir/hot_ref_${QROX_MTP_END}_${QROX_MTP_DRAFT}_${QROX_MTP_COARSE_ROWS}"
       if [[ "$mode" == twogdnendconfidence* ]]; then ref="${ref}_confidence"; fi
       if [[ ! -f "$ref" ]]; then cp "$dir/hot_counts" "$ref"; fi
       diff -u "$ref" "$dir/hot_counts"
