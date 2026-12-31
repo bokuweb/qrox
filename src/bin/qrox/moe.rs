@@ -231,7 +231,7 @@ impl Router {
     ) -> Vec<[(usize, f32); 8]> {
         let rows = lanes.map(|i| x[i]);
         match self {
-            Self::Full(w) => route_tile::<4, N>(w, rows).to_vec(),
+            Self::Full(w) => route_rows(w, rows).to_vec(),
             Self::Compact(w) => tile::<4, N, _>(w, rows, expand).to_vec(),
         }
     }
@@ -2132,8 +2132,7 @@ impl Layer {
     }
 
     #[cfg(feature = "runtime")]
-    // Keep the six-wide router, but never fetch
-    // routed expert weights for padding. Return rows in live lane order.
+    // Never fetch expert weights for padding. Return rows in live lane order.
     pub fn grouped_live(&self, x: [&[f32; 2048]; 6], live: &[usize]) -> Vec<[f32; 2048]> {
         let short = LIVE_ROUTER.get();
         let routed = || {
