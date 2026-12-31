@@ -1030,3 +1030,30 @@ Rayonで並列処理、2は共有Expertの全ブロックとdownを1ワーカー
 実モデルの先読み1は
 `QROX_COMPARE_MTP_SHARED=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"`
 で比較する。AMDのVNNIビルドで短い共有射影が有効な場合に使用する。
+
+### MTP の2位置検証で語彙行列全体に入力の補正を共有
+
+[EPYC 9V45、4スレッドの合成試験](https://github.com/bokuweb/qrox/actions/runs/52943832197)。
+noise 1、seed 42、入力41、生成112、単独、下書きは2ビットで1候補。
+元の Q8 行列を維持し、2位置分の入力の符号補正とスケールを先に作り、
+4行単位で計算する。既定・256・512・512・256・既定の順で各2回の平均。
+時間は試行ごとの累計 ms。下書き欄は `mtp_draft_ms`。
+
+| QROX_MTP_PAIR_HEAD | tok/s | 下書き | 本体検証 | 語彙出力 | 復元 |
+|---|---:|---:|---:|---:|---:|
+| 0（既定） | 16.977 | 465 | 4783 | 754 | 54 |
+| 256 | 15.111 | 474 | 4916 | 1421 | 55 |
+| 512 | 17.009 | 466 | 4750 | 767 | 54 |
+
+前後の投機なし Rust 版は11.121 / 11.012 tok/s。全8試行で112 ID が一致。
+投機あり全6試行で65巡、41採択、24棄却、106確定。512の差は試行間の
+ばらつきより小さく、256は遅いので既定を維持する。既定の語彙出力は
+decode 6539 ms の11.5%。ここを完全に省けても既定MTP比は1.13倍が上限。
+本体検証だけで73%を占める。実モデルの llama.cpp 比は未測定。
+
+合成試験は `gh workflow run rust-q8.yml -f mtp_gate2=true -f mtp_defaults=true`。
+実モデルでは VNNI 対応ビルドで次を実行し、各経路の利用・全 ID・採択数を確認する。
+
+```sh
+QROX_COMPARE_MTP_PAIR_HEAD=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
+```
