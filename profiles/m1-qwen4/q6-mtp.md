@@ -496,3 +496,12 @@ QROX_PROFILE_GDN_PAIR=1 QROX_COMPARE_DFLASH_CAP3=1 \
 QROX_EXPECT_IDS=profiles/m1-qwen4/story-q6-greedy.ids \
 bash benches/dflash_single.sh "$model" "$draft" profiles/m1-qwen4/story.ids
 ```
+
+### 信頼度に応じた2候補での残差ゲート融合
+
+同じ story の64出力、4スレッド、最大2候補、keep 80、prefix 95、
+分割4、GATE2 有効。QROX_FUSE_GATE34 を 0,0,1,1,0,1,0,0,1 と切り替え、
+最初の1回を除く各4回の中央値。9回とも標準の出力IDに一致。
+追加融合は1回の生成につき400回。GDNとQSAの mix 合計391.58→378.17 ms、
+本体検証2096→2074 ms、生成24.88→25.08 tok/s。
+融合ありの最終回のみメジャーフォルト1件。測定のばらつきが全体差より大きいため既定は維持。
