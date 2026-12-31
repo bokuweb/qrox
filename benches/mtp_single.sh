@@ -67,7 +67,7 @@ run_mode() (
         if [[ $mode == copy_tail5 ]]; then export QROX_MTP_COPY_MIN=2; fi
     fi
     unset QROX_MTP QROX_MTP_COARSE QROX_MTP_DRAFT
-    export QROX_MTP_BACKOFF=0 QROX_MTP_ADAPTIVE=0 QROX_MTP_SHORT_KEY=0 QROX_MTP_HISTORY_TAIL=0 QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
+    export QROX_MTP_COST_GUARD=0 QROX_MTP_BACKOFF=0 QROX_MTP_ADAPTIVE=0 QROX_MTP_SHORT_KEY=0 QROX_MTP_HISTORY_TAIL=0 QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
     if [[ $compare_rate == 1 ]]; then
         export QROX_MTP_SAVINGS=0 QROX_DRAFT_RATE=0 QROX_DRAFT_EARLY=1 QROX_MTP_END=1
         if [[ $mode == save_rate5 ]]; then export QROX_MTP_SAVINGS=1; fi
@@ -127,7 +127,7 @@ run_mode() (
                 if [[ $mode == gate* ]]; then export QROX_FUSE_GATE34=1; fi
             fi
             if [[ $mode == reject* ]]; then export QROX_MTP_REJECT_HEAD=1; fi ;;
-        depth1|depth3|depth5|copy_tail5|first_mass1|first_mass5|rate5|save_rate5|mass5|adaptive5|backoff5|copy[34]|direct[34])
+        depth1|depth3|depth5|copy_tail5|first_mass1|first_mass5|rate5|save_rate5|mass5|adaptive5|cost5|backoff5|copy[34]|direct[34])
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT="${mode: -1}"
             export QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
             export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1
@@ -140,8 +140,9 @@ run_mode() (
             if [[ $mode == mass5 || $mode == first_mass5 || $mode == *rate5 ]]; then
                 export QROX_MTP_PREFIX_PCT=$tail_pct
             fi
+            if [[ $mode == cost5 ]]; then export QROX_MTP_COST_GUARD=1; fi
             if [[ $mode == adaptive5 ]]; then export QROX_MTP_ADAPTIVE=1; fi
-            if [[ $mode == backoff5 ]]; then export QROX_MTP_BACKOFF=1; fi ;;
+            if [[ $mode == cost5 || $mode == backoff5 ]]; then export QROX_MTP_BACKOFF=1; fi ;;
         mtp_full3|mtp_keep3|mtp_prune3)
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
             if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
@@ -341,7 +342,8 @@ run_mode() (
             END {exit !ok}
         ' "$dir/log" || { echo "mode=$mode GDN path not exercised" >&2; exit 1; }
     fi
-    if [[ $mode == backoff5 ]]; then
+    if [[ $mode == cost5 ]]; then grep -E "^mtp_cost_cuts=[0-9]+$" "$dir/log"; fi
+    if [[ $mode == cost5 || $mode == backoff5 ]]; then
         grep -Eq '^mtp_backoff_calls=\[[1-9]' "$dir/log" || {
             echo "missing MTP backoff verification counts" >&2
             exit 1
@@ -535,7 +537,7 @@ if [[ $compare_wide == 1 ]]; then
     exit 0
 fi
 if [[ $compare_backoff == 1 ]]; then
-    for mode in plain depth1 depth3 adaptive5 backoff5 backoff5 adaptive5 depth3 depth1 plain; do
+    for mode in plain depth1 depth3 adaptive5 backoff5 cost5 cost5 backoff5 adaptive5 depth3 depth1 plain; do
         run_mode "$mode"
     done
     exit 0

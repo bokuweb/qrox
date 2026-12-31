@@ -242,6 +242,7 @@ struct Execution {
     mtp_first_pct: u8,
     adaptive_mtp: bool,
     mtp_backoff: bool,
+    mtp_cost_guard: bool,
     mtp_end: bool,
     mtp_history_tail: bool,
     mtp_copy_min: usize,
@@ -1059,6 +1060,7 @@ pub fn run(
     let history_tail = flags("QROX_MTP_HISTORY_TAIL", "0")?;
     let mtp_records = flags("QROX_MTP_RECORD", "0")?;
     let short_key = flags("QROX_MTP_SHORT_KEY", "0")?;
+    let mtp_cost_guard = flags("QROX_MTP_COST_GUARD", "0")?;
     let mtp_backoff = flags("QROX_MTP_BACKOFF", "0")?;
     let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
     let mtp_coarse = match std::env::var("QROX_MTP_COARSE").as_deref() {
@@ -1683,6 +1685,10 @@ pub fn run(
             || records[round % records.len()]
             || only[round % only.len()];
         let backoff = mtp_backoff[round % mtp_backoff.len()];
+        let cost_guard = mtp_cost_guard[round % mtp_cost_guard.len()];
+        if cost_guard && !backoff {
+            return Err(invalid());
+        }
         if backoff && (mtp < 2 || adaptive_mtp[round % adaptive_mtp.len()]) {
             return Err(invalid());
         }
@@ -1707,6 +1713,7 @@ pub fn run(
             mtp_prefix_pct,
             mtp_first_pct,
             mtp_backoff: backoff,
+            mtp_cost_guard: cost_guard,
             prune: prune_flags[round % prune_flags.len()],
             verify36: verify36[round % verify36.len()],
             tiled_head: tiled_heads[round % tiled_heads.len()],
@@ -4343,6 +4350,63 @@ struct MtpCost {
     recovery: Duration,
 }
 
+// Compare measured cost per committed token at adjacent depths. A miss at
+// depth one in a longer batch also costs time, even if no draft was accepted.
+#[derive(Default)]
+struct MtpCostGuard {
+    nanos: [u128; 5],
+    tokens: [u128; 5],
+    trials: [usize; 5],
+    reference: [(u128, u128); 5],
+    hold: [usize; 5],
+    cuts: usize,
+}
+impl MtpCostGuard {
+    fn observe(&mut self, depth: usize, kept: usize, elapsed: Duration, next: usize) -> usize {
+        let i = depth - 1;
+        self.nanos[i] += elapsed.as_nanos();
+        self.tokens[i] += kept as u128;
+        self.trials[i] += 1;
+        for h in &mut self.hold {
+            *h = h.saturating_sub(1);
+        }
+        if self.trials[i] == 2 {
+            self.reference[i] = (self.nanos[i], self.tokens[i]);
+            if i > 0 {
+                let (time, tokens) = self.reference[i - 1];
+                if tokens > 0 && self.nanos[i] * tokens >= time * self.tokens[i] {
+                    self.hold[i] = 12;
+                }
+            }
+            // Give a later change in output structure a fresh trial.
+            self.trials[i] = 0;
+            self.nanos[i] = 0;
+            self.tokens[i] = 0;
+        }
+        let cap = self.hold.iter().position(|&n| n > 0).unwrap_or(5);
+        self.cuts += usize::from(next > cap);
+        next.min(cap)
+    }
+}
+
+#[test]
+fn mtp_cost_guard_counts_committed_tokens_and_retries() {
+    let mut g = MtpCostGuard::default();
+    let ms = Duration::from_millis;
+    assert_eq!(g.observe(1, 2, ms(10), 1), 1);
+    assert_eq!(g.observe(1, 2, ms(10), 2), 2);
+    assert_eq!(g.observe(2, 3, ms(13), 2), 2);
+    assert_eq!(g.observe(2, 1, ms(13), 1), 1);
+    for _ in 0..11 {
+        assert_eq!(g.observe(1, 2, ms(10), 2), 1);
+    }
+    assert_eq!(g.observe(1, 2, ms(10), 2), 2);
+    assert_eq!(g.observe(2, 3, ms(13), 2), 2);
+    assert_eq!(g.observe(2, 3, ms(13), 3), 3);
+    assert_eq!(g.observe(3, 4, ms(20), 3), 3);
+    assert_eq!(g.observe(3, 4, ms(20), 4), 2);
+}
+
 // Require consecutive full passes before buying another draft position.
 // Charge only the first rejected depth: later guesses were never tested.
 #[derive(Default)]
@@ -6941,6 +7005,7 @@ impl Model {
         let mut cooldown = 0;
         let mut mtp_credit = 0u8;
         let mut backoff = MtpBackoff::default();
+        let mut depth_cost = MtpCostGuard::default();
         let mut mtp_limit = if execution.adaptive_mtp || execution.mtp_backoff {
             execution.mtp.min(1)
         } else {
@@ -8283,6 +8348,11 @@ impl Model {
                 if learned_batch && mtp.is_some() {
                     mtp_costs[mtp_cost_index.unwrap()].recovery += recovery_elapsed;
                     mtp_recovery += recovery_elapsed;
+                    if execution.mtp_cost_guard {
+                        let elapsed = proposal_elapsed + (head_end.unwrap() - verify_start.unwrap())
+                            + recovery_elapsed;
+                        mtp_limit = depth_cost.observe(mtp_depth, keep[0], elapsed, mtp_limit);
+                    }
                 }
                 report_batch(recovery_elapsed);
                 if learned_batch && execution.adaptive_mtp && mtp.is_some() {
@@ -8379,6 +8449,9 @@ impl Model {
                 }
             }
             if execution.mtp_backoff {
+                if execution.mtp_cost_guard {
+                    println!("mtp_cost_cuts={}", depth_cost.cuts);
+                }
                 println!("mtp_backoff_calls={:?} penalties={:?}", backoff.calls, backoff.misses);
             }
             println!("mtp_committed={mtp_committed} mtp_replayed={mtp_replayed} mtp_target_ms={:.2} mtp_logits_ms={:.2} mtp_recovery_ms={:.2}",

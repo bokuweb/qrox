@@ -234,7 +234,9 @@ trap 'rm -rf "$dir"' EXIT
   if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_FIRST_GAP:-false}" == true ]]; then
     backoff=true
     cargo test --release --locked --bin qrox mtp_backoff_retries | grep 'mtp_backoff_retries_only_after_full_passes .* ok'
+    cargo test --release --locked --bin qrox mtp_cost_guard_counts | grep 'mtp_cost_guard_counts_committed_tokens_and_retries .* ok'
     modes=(plain twobothrouteple1 twobothrouteple3 twobothroutepleauto twobothrouteplebackoff5
+           twobothrouteplecostbackoff5 twobothrouteplecostbackoff5
            twobothrouteplebackoff5 twobothroutepleauto twobothrouteple3 twobothrouteple1 plain_end)
   fi
   if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_SUFFIX:-false}" == true ]]; then
@@ -395,7 +397,8 @@ trap 'rm -rf "$dir"' EXIT
     fi
     if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
     if [[ "$mode" == twogdn* || "$mode" == twodefault* || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
-    export QROX_MTP_BACKOFF=0
+    export QROX_MTP_BACKOFF=0 QROX_MTP_COST_GUARD=0
+    if [[ "$mode" == *costbackoff5 ]]; then export QROX_MTP_COST_GUARD=1; fi
     if [[ "$backoff" == true ]]; then
       export QROX_GDN_PREFIX=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1
       if [[ "$mode" == *backoff5 ]]; then export QROX_MTP_BACKOFF=1; fi
@@ -441,6 +444,7 @@ trap 'rm -rf "$dir"' EXIT
       done
       diff "$dir/${mode/prefix/}.counts" "$dir/$mode.counts"
     fi
+    if [[ "$mode" == *costbackoff5 ]]; then grep -E "^mtp_cost_cuts=[0-9]+$" "$dir/$mode.log"; fi
     if [[ "$mode" == *backoff5 ]]; then
       grep -E '^mtp_backoff_calls=\[[1-9][0-9]*, [1-9]' "$dir/$mode.log"
     fi
