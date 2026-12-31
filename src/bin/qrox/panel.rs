@@ -29,6 +29,32 @@ impl<const B: usize> Projection<B> {
             .collect();
         std::mem::size_of_val(self.panels.as_slice())
     }
+    // Keep the six-column rollback journal but only score the two live positions.
+    pub(super) fn project2(&self, x: &[qrox::q8::Block], y: &mut [[f32; 6]]) {
+        use rayon::prelude::*;
+        assert!(x.len() >= 2 * B);
+        let packed =
+            std::array::from_fn(|i| std::array::from_fn(|j| qrox::q8::Single::pack(&x[j * B + i])));
+        let (dst, tail) = y.as_chunks_mut::<16>();
+        assert!(tail.is_empty());
+        assert_eq!(dst.len(), self.panels.len());
+        let score = |(rows, panel): (&mut [[f32; 6]; 16], &qrox::q8::Panel16<B>)| {
+            let mut pair = [[0.; 2]; 16];
+            panel.score2(&packed, &mut pair);
+            for (row, values) in rows.iter_mut().zip(pair) {
+                row[..2].copy_from_slice(&values);
+            }
+        };
+        if crate::parallel::active() {
+            dst.par_iter_mut()
+                .zip_eq(&self.panels)
+                .with_min_len(256 / B)
+                .for_each(score);
+        } else {
+            dst.iter_mut().zip(&self.panels).for_each(score);
+        }
+    }
+
     pub(super) fn project6<const P: usize>(&self, x: &[qrox::q8::Block], y: &mut [[f32; 6]]) {
         Self::project6_rows::<P>(&self.panels, x, y)
     }
@@ -120,4 +146,32 @@ impl<const B: usize> Projection<B> {
         }
         y
     }
+}
+
+#[test]
+fn panel_pair_matches_raw_prefix() {
+    use qrox::q8::Block;
+    fn check<const B: usize>() {
+        let make = |i: usize| Block {
+            scale: (0x3200 + (i % 211) as u16).to_le_bytes(),
+            values: std::array::from_fn(|j| (i * 73 + j * 31) as i8),
+        };
+        let w: Vec<_> = (0..32 * B).map(make).collect();
+        let x: Vec<_> = (17..17 + 6 * B).map(make).collect();
+        let mut panel = Projection::<B>::default();
+        panel.configure(true, &w);
+        let mut expected = [[-7.; 6]; 32];
+        assert!(qrox::q8::matvec_prefix::<2, 6>(
+            &w,
+            &x[..2 * B],
+            &mut expected
+        ));
+        let mut actual = [[-7.; 6]; 32];
+        panel.project2(&x, &mut actual);
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+        }
+    }
+    check::<64>();
+    check::<128>();
 }

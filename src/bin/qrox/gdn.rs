@@ -1795,6 +1795,21 @@ impl Layer {
     fn project_live(&self, input: bool, x: &[qrox::q8::Block], y: &mut [[f32; 6]], live: usize) {
         #[cfg(feature = "runtime")]
         if live < 6 {
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            if live == 2 && self.stripes.six != 0 {
+                if input && self.stripes.input.enabled {
+                    return self.stripes.input.project2(x, y);
+                }
+                if !input && self.stripes.output.enabled {
+                    return self.stripes.output.project2(x, y);
+                }
+            }
             let w = if input {
                 &self.qkvz.blocks
             } else {

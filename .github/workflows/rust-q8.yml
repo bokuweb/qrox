@@ -34,6 +34,10 @@ on:
         description: Alternate two-position VNNI and baseline on EPYC
         type: boolean
         default: false
+      mtp_panel2:
+        description: Compare raw and panel GDN two-position verification on EPYC
+        type: boolean
+        default: false
       mtp_first_gap:
         description: Bypass verification of uncertain first MTP guesses on EPYC
         type: boolean
@@ -98,7 +102,7 @@ jobs:
             cargo test --release --locked --bin qrox coarse::draft2 -- --include-ignored --nocapture --test-threads=1
             exit 0
           fi
-          if [[ "${{ inputs.mtp_first_gap }}" == true || "${{ inputs.mtp_ymm }}" == true || "${{ inputs.mtp_pair }}" == true || "${{ inputs.mtp_gap }}" == true || "${{ inputs.mtp_defaults }}" == true || "${{ inputs.mtp_gdn }}" == true || "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
+          if [[ "${{ inputs.mtp_panel2 }}" == true || "${{ inputs.mtp_first_gap }}" == true || "${{ inputs.mtp_ymm }}" == true || "${{ inputs.mtp_pair }}" == true || "${{ inputs.mtp_gap }}" == true || "${{ inputs.mtp_defaults }}" == true || "${{ inputs.mtp_gdn }}" == true || "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
             if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${{ inputs.mtp_router }}" == "${{ inputs.mtp_ple }}" ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
               echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC except for individual router or PLE profiles"
               exit 0
@@ -158,7 +162,15 @@ jobs:
               target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
               modes=(plain twobothrouteple1 twobothrouteplelow1 twobothrouteplemid1 twobothrouteplehigh1 twobothrouteplehigh1 twobothrouteplemid1 twobothrouteplelow1 twobothrouteple1 plain_end)
             fi
+            if [[ "${{ inputs.mtp_panel2 }}" == true ]]; then
+              cargo test --release --locked --bin qrox panel_pair_matches_raw_prefix | grep -E 'panel_pair_matches_raw_prefix .* ok'
+              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
+              modes=(plain twobothrouteple1 twobothrouteplepanelin1 twobothrouteplepanelio1 twobothrouteplepanelio1 twobothrouteplepanelin1 twobothrouteple1 plain_end)
+            fi
             for mode in "${modes[@]}"; do
+              export QROX_GDN_PANEL6=0 QROX_GDN_OUT16=0
+              if [[ "$mode" == *panelin1 || "$mode" == *panelio1 ]]; then export QROX_GDN_PANEL6=1; fi
+              if [[ "$mode" == *panelio1 ]]; then export QROX_GDN_OUT16=1; fi
               export QROX_MTP_FIRST_GAP=0
               case "$mode" in
                 twobothrouteplelow1) export QROX_MTP_FIRST_GAP=0.01 ;;
@@ -227,6 +239,10 @@ jobs:
                 grep -q '^ple_parallel=true live_ple=true$' "$dir/$mode.log"
                 grep -q '^live_mix=true live_router=true$' "$dir/$mode.log"
                 grep -q 'live_columns=true' "$dir/$mode.log"
+              fi
+              if [[ "$mode" == *panelin1 || "$mode" == *panelio1 ]]; then
+                grep '^gdn16_released_bytes=[1-9]' "$dir/$mode.log"
+                grep '^gdn16_pack_ms=' "$dir/$mode.log"
               fi
               if [[ "$mode" == twobothrouteplehigh1 ]]; then grep -Eq "^mtp_first_bypassed=[1-9]" "$dir/$mode.log"; fi
               if [[ "$mode" == *ymm1 ]]; then grep -q "^q8_tail_rows=ymm " "$dir/$mode.log"; fi
