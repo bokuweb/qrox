@@ -47,15 +47,16 @@ jobs:
           if [[ "${{ inputs.packed_batch }}" == true ]]; then
             grep -q 'AMD EPYC' /proc/cpuinfo || exit 0
             ./build.sh --dense-only
-            export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_STREAM_PACKED_BATCH=1
-            for mode in 0 1; do
+            export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_STREAM_PACKED_BATCH=23456
+            for mode in 0 "$QROX_STREAM_PACKED_BATCH"; do
               export QROX_Q8_PACKED_BATCH=$mode
               QROX_STREAM_DUMP=build/out-$mode build/dense 4 11 2>&1 | tee build/mode-$mode.log
               QROX_STREAM_SHAPES=1 build/dense 4 7
             done
-            grep -q 'Rust packed Q8 active (7 columns)' build/mode-1.log
-            grep -q 'Rust packed Q8 active (8 columns)' build/mode-1.log
-            cmp build/out-0 build/out-1
+            for width in 2 3 4 5 6; do
+              grep -q "Rust packed Q8 active ($width columns)" "build/mode-$QROX_STREAM_PACKED_BATCH.log"
+            done
+            cmp build/out-0 "build/out-$QROX_STREAM_PACKED_BATCH"
             exit 0
           fi
           if [[ "${{ inputs.seven }}" == true ]]; then

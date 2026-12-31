@@ -12,6 +12,10 @@ class qrox_dense final : public tensor_traits_base {
     };
     static_assert(sizeof(Tile<1>)==16*sizeof(block_q8_0));
     static_assert(sizeof(Tile<2>)==32*sizeof(block_q8_0));
+    template<int N> static void announce_batch() {
+        static const int logged=fprintf(stderr,"qrox: Rust packed Q8 active (%d columns)\n",N);
+        (void)logged;
+    }
     static bool paired() {
         static const bool enabled=[] {
             const char *v=std::getenv("QROX_Q8_PAIR");
@@ -765,13 +769,21 @@ private:
         // Keep partial groups in column order for the existing cleanup kernels.
         const bool small=compact(w);
         static_assert(sizeof(Input)==40 && offsetof(Input,correction)==32 && offsetof(Input,d)==36);
-        static const bool rust_batch=[] {
+        static const unsigned rust_batch=[] {
             const char *v=std::getenv("QROX_Q8_PACKED_BATCH");
-            return v && !std::strcmp(v,"1") && qrox_head16_available();
+            if(!v || !qrox_head16_available()) return 0u;
+            if(!std::strcmp(v,"1")) v="78";
+            unsigned mask=0;
+            for(;*v;++v) {
+                if(*v<'2' || *v>'8') return 0u;
+                mask|=1u<<(*v-'0');
+            }
+            return mask;
         }();
         // For partial tiles the column owner runs ggml's row tail before
         // the barrier. Leave shared tails to the original task scheduler.
-        const bool packed_batch=rust_batch && (n==7 || n==8) && width==8 && !small &&
+        const bool packed_batch=rust_batch && n>=2 && n<=8 && (rust_batch & (1u<<n)) &&
+                                width==8 && !small &&
                                 !paired() && !panels && tiles>0 && nb>0 &&
                                 (rows%16==0 || !batch_quant(n));
         const int packed_cols=packed_batch ? n : !small && interleave && width==8 && !panels ? n/8*8 : 0;
@@ -866,14 +878,14 @@ private:
         }
         if(!independent) ggml_barrier(params->threadpool);
         if(packed_batch) {
-            if(!ith) {
-                if(n==7) {
-                    static const int logged=fprintf(stderr,"qrox: Rust packed Q8 active (7 columns)\n");
-                    (void)logged;
-                } else {
-                    static const int logged=fprintf(stderr,"qrox: Rust packed Q8 active (8 columns)\n");
-                    (void)logged;
-                }
+            if(!ith) switch(n) {
+                case 2: announce_batch<2>(); break;
+                case 3: announce_batch<3>(); break;
+                case 4: announce_batch<4>(); break;
+                case 5: announce_batch<5>(); break;
+                case 6: announce_batch<6>(); break;
+                case 7: announce_batch<7>(); break;
+                case 8: announce_batch<8>(); break;
             }
             const int first=tiles*ith/nth, last=tiles*(ith+1)/nth;
             if(last>first) qrox_packed_batch((const Tile<1>*)w->data+first*nb,q,

@@ -931,13 +931,22 @@ pub(in crate::q8) unsafe fn packed_batch(
     blocks: usize,
     cols: usize,
 ) {
-    for t in 0..tiles {
-        let tile = w.cast::<Tile>().add(t * blocks);
-        let dst = y.add(t * 16);
-        if cols == 7 {
-            fused::<7, true>(tile, x, dst, stride, blocks);
-        } else {
-            fused::<8, true>(tile, x, dst, stride, blocks);
-        }
+    macro_rules! project {
+        ($n:literal) => {
+            for t in 0..tiles {
+                let tile = w.cast::<Tile>().add(t * blocks);
+                fused::<$n, true>(tile, x, y.add(t * 16), stride, blocks);
+            }
+        };
+    }
+    match cols {
+        2 => project!(2),
+        3 => project!(3),
+        4 => project!(4),
+        5 => project!(5),
+        6 => project!(6),
+        7 => project!(7),
+        8 => project!(8),
+        _ => unreachable!(),
     }
 }

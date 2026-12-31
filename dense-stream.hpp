@@ -8,7 +8,7 @@ static constexpr DenseShape qwen4_dense[]={
     {2048,12288,30},{2048,248320,1}
 };
 static void stream(int nth,int reps,ggml_threadpool *pool) {
-    const bool packed_batch=getenv("QROX_STREAM_PACKED_BATCH");
+    const char *packed_batch=getenv("QROX_STREAM_PACKED_BATCH");
     const bool seven=getenv("QROX_STREAM_SEVEN");
     const bool eight=getenv("QROX_STREAM_EIGHT");
     const bool batch=seven || eight || getenv("QROX_STREAM_BATCH");
@@ -57,7 +57,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
         if(wide!=(b>512)) continue;
         if((logits || getenv("QROX_STREAM_TRACE")) && b>5) continue;
         if(packed_batch) {
-            if(b!=7 && b!=8) continue;
+            if(b<2 || b>8 || !strchr(!strcmp(packed_batch,"1") ? "78" : packed_batch,'0'+b)) continue;
         } else if(batch) {
             if(seven ? b!=7 : eight ? b!=8 : (b<2 || b>6)) continue;
         } else if(decode) {
