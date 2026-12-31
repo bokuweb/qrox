@@ -60,7 +60,7 @@ pub unsafe extern "C" fn qrox_q6_panel(
         if blocks == 2 {
             q6::matvec_shuffle_down(w, &*x.cast::<[Input; 2]>(), y)
         } else {
-            q6::matvec_blocks4(w, &*x.cast::<[Input; 8]>(), y)
+            q6::matvec::<false>(w, &*x.cast::<[Input; 8]>(), y)
         }
     }
 }

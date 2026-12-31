@@ -108,3 +108,15 @@ Apple Silicon で旧 qrox との比較。単独 K=128 の直書きは重みを�
 
 単独 K=128 の対照でもばらつきがあり、数％の差から改善は断定できない。
 Graviton5 の実効性能は冒頭の手順で別途測る。
+
+## Qwen4 Q6 のサーバー比較
+
+```sh
+QROX_PROBE_Q6_PANEL=1 "$bin/nano_probe" --cpu-pair qwen "$QWEN" "$USD" 32 3 >q6-panel.jsonl 2>q6-panel.log
+```
+
+標準、qrox の 56、56-panel を順番を変えて比較する。56-panel は Q6_K の
+down で 2 行をまとめる。gate/up と Q5_K は 56 と共通。
+非対応 CPU では既存経路に戻る。通常配置が再配置で迂回されることもあるため、
+比較実行では gate/up と down の実行ログがそろわなければエラーにする。
+ログは全フェーズを通した発動確認。短い正解確認 8 件と Agent 100 件は別評価。

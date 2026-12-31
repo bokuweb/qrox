@@ -3,7 +3,7 @@ use super::{json, peak_rss_bytes, post_json, Command, Instant, Result, Server, T
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 
-const PANEL_UP: &str = "QROX_Q6_PANEL active gate-up";
+const PANEL_UP: &str = "QROX_Q6_PANEL active original-gate-up";
 const PANEL_DOWN: &str = "QROX_Q6_PANEL active down";
 const GGML_EXPERT: &str = "Nano ggml expert active";
 const RUST_EXPERT: &str = "Rust MXFP4 expert tiles active";

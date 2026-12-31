@@ -78,7 +78,7 @@ if (
                     const int down = ne00 == 512;
                     if (!atomic_load_explicit(&seen[down], memory_order_relaxed) &&
                             !atomic_exchange_explicit(&seen[down], 1, memory_order_relaxed))
-                        fprintf(stderr, "QROX_Q6_PANEL active %s\n", down ? "down" : "gate-up");
+                        fprintf(stderr, "QROX_Q6_PANEL active %s\n", down ? "down" : "original-gate-up");
                     continue;
                 }
             }
