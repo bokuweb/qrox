@@ -4,6 +4,7 @@
 //! predicts token p + 1, and its own residual feeds the next draft step. Only
 //! the target verifier commits tokens.
 use super::*;
+use crate::parallel::DRAFT_PAGE;
 use crate::shared::Shared;
 use qrox::q8;
 use rayon::prelude::*;
@@ -25,6 +26,7 @@ pub(super) struct Weights {
     shared: Shared,
     head: Mix,
     vocab: usize,
+    sparse_history: bool,
 }
 
 fn norm(x: &mut [f32], w: &[f32]) {
@@ -96,6 +98,11 @@ impl Weights {
             router: crate::moe::load_router(r, idx, LAYER)?,
             shared: Shared::load(idx, r, LAYER)?,
             head: Mix::load_output(idx, r, &format!("blk.{LAYER}.nextn.hc_head"))?,
+            sparse_history: match std::env::var("QROX_MTP_SPARSE_HISTORY").as_deref() {
+                Ok("1") => true,
+                Ok("0") | Err(std::env::VarError::NotPresent) => false,
+                _ => return Err(invalid()),
+            },
             vocab: match std::env::var("QROX_MTP_VOCAB") {
                 Err(_) => V,
                 Ok(v) => v
@@ -207,7 +214,7 @@ impl Weights {
         out
     }
 
-    fn next(&self, model: &Model, x: &Residual, pages: Option<&[usize]>) -> io::Result<u64> {
+    fn next(&self, model: &Model, x: &Residual, pages: Option<&[Page]>) -> io::Result<u64> {
         let [b] = self.head.mix(std::array::from_ref(x));
         let q: Vec<_> = b
             .input
@@ -224,25 +231,79 @@ impl Weights {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Page {
+    first: usize,
+    mask: u32,
+}
+
+fn draft_rows(prefix: usize, history: &[u64], sparse: bool) -> Option<Vec<Page>> {
+    const {
+        assert!(DRAFT_PAGE == u32::BITS as usize);
+    }
+    if prefix == V {
+        return None;
+    }
+    if !sparse {
+        return dflash::draft_pages(prefix, history).map(|pages| {
+            pages
+                .into_iter()
+                .map(|p| Page {
+                    first: p * DRAFT_PAGE,
+                    mask: u32::MAX,
+                })
+                .collect()
+        });
+    }
+    // Retain the same rounded prefix. Outside it only draft tokens seen in
+    // committed history. Verification still uses the full target vocabulary.
+    let mut masks = vec![0u32; V.div_ceil(DRAFT_PAGE)];
+    masks[..prefix.div_ceil(DRAFT_PAGE)].fill(u32::MAX);
+    for &id in history {
+        if id < V as u64 {
+            masks[id as usize / DRAFT_PAGE] |= 1 << (id as usize % DRAFT_PAGE);
+        }
+    }
+    Some(
+        masks
+            .into_iter()
+            .enumerate()
+            .filter_map(|(p, mask)| {
+                (mask != 0).then_some(Page {
+                    first: p * DRAFT_PAGE,
+                    mask,
+                })
+            })
+            .collect(),
+    )
+}
+
 // Ties keep the smallest ID, as in the full scan.
-fn best_page(w: &[q8::Block], x: &[q8::Block], pages: &[usize]) -> io::Result<u64> {
-    use crate::parallel::DRAFT_PAGE;
+fn best_page(w: &[q8::Block], x: &[q8::Block], pages: &[Page]) -> io::Result<u64> {
     let kernel = crate::parallel::single_kernel();
     let rows = w.len() / x.len();
     let (score, id) = pages
         .par_iter()
         .with_min_len(8)
-        .map(|&page| {
-            let first = page * DRAFT_PAGE;
-            let end = (first + DRAFT_PAGE).min(rows);
+        .map(|&Page { first, mut mask }| {
             let mut y = [0.; DRAFT_PAGE];
-            let y = &mut y[..end - first];
-            assert!(kernel(&w[first * x.len()..end * x.len()], x, y));
             let mut best = (f32::NEG_INFINITY, usize::MAX);
-            for (i, &s) in y.iter().enumerate() {
-                if s > best.0 {
-                    best = (s, first + i);
+            while mask != 0 {
+                let offset = mask.trailing_zeros() as usize;
+                let begin = first + offset;
+                if begin >= rows {
+                    break;
                 }
+                let run = (mask >> offset).trailing_ones() as usize;
+                let end = (begin + run).min(rows);
+                let scores = &mut y[..end - begin];
+                assert!(kernel(&w[begin * x.len()..end * x.len()], x, scores));
+                for (i, &s) in scores.iter().enumerate() {
+                    if s > best.0 {
+                        best = (s, begin + i);
+                    }
+                }
+                mask &= u32::MAX.checked_shl((offset + run) as u32).unwrap_or(0);
             }
             best
         })
@@ -270,6 +331,8 @@ pub(super) struct State {
     first: usize,
     context: Duration,
     draft: Duration,
+    head: Duration,
+    head_rows: usize,
     calls: usize,
     accepted: [usize; 5],
 }
@@ -283,6 +346,8 @@ impl State {
             first: 0,
             context: Duration::ZERO,
             draft: Duration::ZERO,
+            head: Duration::ZERO,
+            head_rows: 0,
             calls: 0,
             accepted: [0; 5],
         }
@@ -349,15 +414,29 @@ impl State {
     ) -> io::Result<[u64; 5]> {
         self.advance(w, &model.idx, r, tokens, pos)?;
         let start = Instant::now();
-        let pages = dflash::draft_pages(w.vocab, &tokens[..=pos]);
+        let pages = draft_rows(w.vocab, &tokens[..=pos], w.sparse_history);
+        let mut head = Duration::ZERO;
         let ids = self.chain(
             w,
             tokens[pos],
             depth,
             |id| model.idx.token(r, id),
-            |x| w.next(model, x, pages.as_deref()),
+            |x| {
+                let now = Instant::now();
+                let result = w.next(model, x, pages.as_deref());
+                head += now.elapsed();
+                result
+            },
         )?;
         self.draft += start.elapsed();
+        self.head += head;
+        self.head_rows += depth
+            * pages
+                .as_ref()
+                .filter(|_| !model.out.blocks.is_empty())
+                .map_or(V, |p| {
+                    p.iter().map(|page| page.mask.count_ones() as usize).sum()
+                });
         self.calls += 1;
         Ok(ids)
     }
@@ -400,6 +479,12 @@ impl State {
     }
 
     pub fn report(&self) {
+        println!(
+            "mtp_head_rows={} mtp_head_ms={:.2} mtp_non_head_ms={:.2}",
+            self.head_rows,
+            self.head.as_secs_f64() * 1e3,
+            self.draft.saturating_sub(self.head).as_secs_f64() * 1e3
+        );
         println!(
             "mtp_calls={} mtp_accepted={:?} mtp_context_ms={:.2} mtp_draft_ms={:.2}",
             self.calls,
@@ -491,6 +576,7 @@ mod tests {
             shared: crate::shared::synthetic_shared(),
             head: g.mix(256),
             vocab: V,
+            sparse_history: false,
         }
     }
 
@@ -636,7 +722,6 @@ mod tests {
 
     #[test]
     fn page_scan_keeps_the_first_of_equal_scores() {
-        use crate::parallel::DRAFT_PAGE;
         let rows = 3 * DRAFT_PAGE + 5;
         let m = Matrix {
             width: 32,
@@ -646,9 +731,73 @@ mod tests {
                 .collect(),
         };
         let x = [crate::shared::quant(&[1.; 32])];
-        assert_eq!(best_page(&m.blocks, &x, &[0, 1, 3]).unwrap(), 3);
+        let pages = draft_rows(32, &[32, 96], false).unwrap();
+        assert_eq!(best_page(&m.blocks, &x, &pages).unwrap(), 3);
         let id = (3 * DRAFT_PAGE + 3) as u64;
-        assert_eq!(best_page(&m.blocks, &x, &[3]).unwrap(), id);
+        assert_eq!(best_page(&m.blocks, &x, &pages[2..]).unwrap(), id);
         assert!(best_page(&m.blocks, &x, &[]).is_err());
+    }
+
+    #[test]
+    fn sparse_scan_matches_explicit_subset() {
+        let mut rng = Random(51);
+        let weights = rng.matrix(2048, 128, 0.2);
+        let history = [65, 65, 66, 95, 96, 99, 127, V as u64, u64::MAX];
+        let pages = draft_rows(33, &history, true).unwrap();
+        assert_eq!(pages.len(), 4);
+        assert_eq!(pages[2].mask, (1 << 31) | 6);
+        assert!(draft_rows(V, &history, true).is_none());
+        for _ in 0..12 {
+            let x = rng.matrix(2048, 1, 0.2);
+            let mut scores = [0.; 128];
+            assert!(q8::matvec(&weights.blocks, &x.blocks, &mut scores));
+            let mut id = 0;
+            for i in 1..128 {
+                if (i < 64 || history.contains(&(i as u64))) && scores[i] > scores[id] {
+                    id = i;
+                }
+            }
+            assert_eq!(
+                best_page(&weights.blocks, &x.blocks, &pages).unwrap(),
+                id as u64
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "synthetic MTP history scans, release only"]
+    fn profile_mtp_sparse_history() {
+        let mut rng = Random(123);
+        let weights = rng.matrix(H, V, 0.05);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for len in [956, 4127] {
+                let history: Vec<_> = (0..len).map(|i| (i * 7541usize % V) as u64).collect();
+                let mut us: [Vec<u128>; 2] = Default::default();
+                let mut rows = [0; 2];
+                for round in 0..17 {
+                    let x = rng.matrix(H, 1, 0.2);
+                    for mode in [round % 2, 1 - round % 2] {
+                        let start = Instant::now();
+                        let pages = draft_rows(8192, &history, mode == 1).unwrap();
+                        let id = best_page(&weights.blocks, &x.blocks, &pages).unwrap();
+                        let elapsed = start.elapsed().as_micros();
+                        assert!(id < 8192 || mode == 0 || history.contains(&id));
+                        rows[mode] = pages.iter().map(|p| p.mask.count_ones()).sum::<u32>();
+                        if round >= 4 {
+                            us[mode].push(elapsed);
+                        }
+                    }
+                }
+                let medians = us.map(|mut v| {
+                    v.sort_unstable();
+                    v[v.len() / 2]
+                });
+                println!("mtp_history={len} page_sparse_rows={rows:?} median_us={medians:?}");
+            }
+        });
     }
 }
