@@ -59,6 +59,8 @@ run_mode() (
         export QROX_MTP_REJECT_HEAD=0 QROX_MTP_PAIR_HEAD=0 QROX_MTP_SHARED_ROWS=0
         export QROX_TILED_HEAD=1 QROX_DRAFT_HEAD_COLUMNS=1 QROX_HEAD_PANEL6=0 QROX_HEAD_COARSE=0
         if [[ $mode == mtp_cut*split ]]; then export QROX_MTP_REJECT_HEAD=1; fi
+        export QROX_MTP_SPLIT_TAIL=0
+        if [[ $mode == mtp_cut_tail_split ]]; then export QROX_MTP_SPLIT_TAIL=1; fi
         if [[ $compare_join == 1 && $mode == mtp_cut*split ]]; then
             export QROX_GDN_INPUT_PAIR=1
             if [[ $mode == *shared_split ]]; then export QROX_MTP_JOIN=shared; fi
@@ -343,9 +345,9 @@ run_mode() (
 )
 run_mode warmup
 if [[ $compare_join == 1 ]]; then
-    for mode in plain mtp mtp_cut_pair_split mtp_cut_shared_split mtp_cut_serial_split \
+    for mode in plain mtp mtp_cut_pair_split mtp_cut_tail_split mtp_cut_shared_split mtp_cut_serial_split \
                 mtp_cut_local_split mtp_cut_local_shared_split mtp_cut_local_shared_split \
-                mtp_cut_local_split mtp_cut_serial_split mtp_cut_shared_split mtp_cut_pair_split mtp plain; do
+                mtp_cut_local_split mtp_cut_serial_split mtp_cut_shared_split mtp_cut_tail_split mtp_cut_pair_split mtp plain; do
         run_mode "$mode"
     done
     exit 0

@@ -1067,6 +1067,7 @@ pub fn run(
         (_, Ok("4")) if live_split => 4,
         _ => return Err(invalid()),
     };
+    let split_tail = live_split && flags("QROX_MTP_SPLIT_TAIL", "0")? == [true];
     let stack_pair = group_split == 4 && flags("QROX_MTP_STACK_PAIR", "0")? == [true];
     let live_profile = use_mtp && flags("QROX_PROFILE_MTP_EXPERTS", "0")? == [true];
     let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
@@ -1543,6 +1544,7 @@ pub fn run(
             crate::moe::LIVE_SHARED_ROWS.set(live_shared);
             crate::moe::LIVE_SPLIT.set(live_split);
             crate::moe::LIVE_GROUP_SPLIT.set(group_split);
+            crate::moe::LIVE_SPLIT_TAIL.set(split_tail);
             crate::moe::LIVE_STACK_PAIR.set(stack_pair);
             crate::moe::LIVE_EXPERT_PROFILE.set(live_profile.then(Default::default));
             SKIPPED_INPUTS.set(0);

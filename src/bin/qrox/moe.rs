@@ -531,6 +531,7 @@ thread_local! {
     pub(super) static LIVE_EXPERT_PROFILE: std::cell::Cell<Option<LiveExpertProfile>> = const {std::cell::Cell::new(None)};
     pub(super) static LIVE_JOIN: std::cell::Cell<LiveJoin> = const {std::cell::Cell::new(LiveJoin::Routed)};
     pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
+    pub(super) static LIVE_SPLIT_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_STACK_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_GROUP_SPLIT: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static LIVE_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1450,7 +1451,25 @@ fn dispatch_groups(
     };
     let apply = |job| apply_job(job, false);
     let finish = SIX_FINISH.get();
-    if inputs.len() == 6 && (SIX_BALANCE.get() || finish != 0) && !SIX_QUEUE.get() {
+    if split_live && LIVE_SPLIT_TAIL.get() && groups.len() > rayon::current_num_threads().div_ceil(4) {
+        // Count starts, not sorted indices. Work stealing can start the
+        // smallest Expert before the largest one. Keep the last wave splittable.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let workers = rayon::current_num_threads();
+        let remaining = AtomicUsize::new(groups.len());
+        groups.into_par_iter().with_max_len(1).for_each(|(g, dst)| {
+            let left = remaining.fetch_sub(1, Ordering::Relaxed);
+            if left > workers {
+                group_run(&experts[g[0].0], g, inputs, dst, wide, false);
+            } else if left > workers.div_ceil(4) && live_parts == 4 && g.len() > 1 {
+                // Use two partitions for larger groups at intermediate
+                // occupancy. Keep singletons on the stack-based split kernel.
+                group_run(&experts[g[0].0], g, inputs, dst, wide, true);
+            } else {
+                apply((g, dst));
+            }
+        });
+    } else if inputs.len() == 6 && (SIX_BALANCE.get() || finish != 0) && !SIX_QUEUE.get() {
         // Each index has exactly one consumer. The per-job mutex transfers
         // ownership of the output slice without a shared dequeue lock.
         use std::sync::{
@@ -2779,6 +2798,32 @@ fn grouped_projections_match_individual_experts_full_q6() {
             "full Q6 expert inputs={n}"
         );
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn tail_split_preserves_pair_rows() {
+    // Three identical pair jobs on two workers force whole, half and
+    // quarter projections in one dispatch, independent of stealing order.
+    rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(|| {
+        let (mut q, weights) = fixture(14, 210, (14, 210), 17);
+        let first = q;
+        q.rotate_left(1);
+        let inputs = [first, q];
+        let jobs = [(0, 0), (0, 8)];
+        let mut expected = [[0.; 2048]; 2];
+        group_run(&weights, &jobs, &inputs, &mut expected, false, false);
+        LIVE_SPLIT_TAIL.set(true);
+        LIVE_GROUP_SPLIT.set(4);
+        LIVE_STACK_PAIR.set(true);
+        let mut actual = vec![[f32::NAN; 2048]; 6];
+        let groups = actual.chunks_exact_mut(2).map(|dst| (&jobs[..], dst)).collect();
+        dispatch_groups(groups, std::slice::from_ref(&weights), &inputs, false, false, false, true);
+        for pair in actual.chunks_exact(2) {
+            assert!(pair.as_flattened().iter().zip(expected.as_flattened())
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        }
+    });
 }
 
 #[cfg(all(test, feature = "runtime"))]

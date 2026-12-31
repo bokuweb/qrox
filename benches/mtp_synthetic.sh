@@ -200,10 +200,10 @@ trap 'rm -rf "$dir"' EXIT
   fi
   if [[ "$combined" == true && "${MTP_PAIR:-false}" == true ]]; then
     join_profile=true
-    modes=(plain twogdn1 twogdnendcutpairsplit1 twogdnendcutsharedsplit1 twogdnendcutserialsplit1
+    modes=(plain twogdn1 twogdnendcutpairsplit1 twogdnendcuttailsplit1 twogdnendcutsharedsplit1 twogdnendcutserialsplit1
            twogdnendcutlocalsplit1 twogdnendcutlocalsharedsplit1
            twogdnendcutlocalsharedsplit1 twogdnendcutlocalsplit1
-           twogdnendcutserialsplit1 twogdnendcutsharedsplit1 twogdnendcutpairsplit1 twogdn1 plain_end)
+           twogdnendcutserialsplit1 twogdnendcutsharedsplit1 twogdnendcuttailsplit1 twogdnendcutpairsplit1 twogdn1 plain_end)
   fi
   backoff=false
   if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_FIRST_GAP:-false}" == true ]]; then
@@ -323,7 +323,8 @@ trap 'rm -rf "$dir"' EXIT
       export QROX_GDN_FIXED_TWO=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_STACK_PAIR=1
       if [[ "$mode" == twogdnendcut*split1 ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     fi
-    export QROX_MTP_JOIN=routed
+    export QROX_MTP_JOIN=routed QROX_MTP_SPLIT_TAIL=0
+    if [[ "$mode" == *tailsplit1 ]]; then export QROX_MTP_SPLIT_TAIL=1; fi
     if [[ "$join_profile" == true && "$mode" == twogdnendcut*split1 ]]; then
       export QROX_GDN_INPUT_PAIR=1
       if [[ "$mode" == *sharedsplit1 ]]; then export QROX_MTP_JOIN=shared; fi
