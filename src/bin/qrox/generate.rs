@@ -925,7 +925,11 @@ pub fn run(
     let fields = flags("QROX_FIELDS", "0")?;
     // A raw 2..4-column scan beat even packed six on EPYC. Preserve
     // explicit probe selection and allow disabling this for paired trials.
-    let short_head_default = NATIVE_VNNI && verify_probe.iter().all(Option::is_none);
+    let no_probe = verify_probe.iter().all(Option::is_none);
+    let short_head_default = NATIVE_VNNI && no_probe;
+    // Early rejection needs a live-column scan even on CPUs where the
+    // ordinary verifier defaults to six columns. Respect explicit overrides.
+    let auto_reject_columns = no_probe && std::env::var_os("QROX_DRAFT_HEAD_COLUMNS").is_none();
     let trim_columns = flags(
         "QROX_DRAFT_HEAD_COLUMNS",
         if short_head_default { "1" } else { "0" },
@@ -1579,6 +1583,7 @@ pub fn run(
         let adaptive = !six && adaptive[round % adaptive.len()];
         let draft36 = adaptive || (!six && draft36[round % draft36.len()]);
         let mtp = mtp_draft[round % mtp_draft.len()];
+        let reject_head = reject_head[round % reject_head.len()];
         println!("mtp_draft={mtp}");
         let mtp_history_tail = history_tail[round % history_tail.len()];
         let mtp_short_key = short_key[round % short_key.len()];
@@ -1669,10 +1674,11 @@ pub fn run(
             adaptive,
             draft_overlap: adaptive && overlap[round % overlap.len()],
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
-            trim_columns: trim_columns[round % trim_columns.len()]
+            trim_columns: (trim_columns[round % trim_columns.len()]
+                || (auto_reject_columns && mtp > 0 && reject_head))
                 && !head_panels[round % head_panels.len()],
             pair_head,
-            reject_head: reject_head[round % reject_head.len()],
+            reject_head,
             trim_head: trim_head[round % trim_head.len()],
             trim_draft: trim_draft[round % trim_draft.len()],
             verify_live: 6,

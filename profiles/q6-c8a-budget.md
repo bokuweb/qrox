@@ -1309,3 +1309,12 @@ M1 Pro では Q4_K_M 第0層の実重みと合成入力で、採択長を変え�
 gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true -f mtp_end=true
 QROX_COMPARE_MTP_COMBINED=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
 ```
+
+列数の指定を省略し、検証用プローブも指定しない場合、MTPで
+`QROX_MTP_REJECT_HEAD=1` を指定した試行は短い列の走査を選択する。
+通常のタイル式Q8出力層が対象。`QROX_DRAFT_HEAD_COLUMNS=0` の明示指定を優先する。
+M1 Pro、Q4本体とQ6のMTP層、`profiles/m1-qwen4/story.ids` で確認。
+列数を明示して15、16トークンを各7試行し、長さごとに投機なしと生成IDが一致した。
+修正後の15トークンで列数の自動選択と明示的な無効化を各2試行し、4試行とも同じID。
+早期棄却を有効にした試行で、自動選択時は2列走査8回、うち省略2回、
+明示的な無効化時はともに0回だった。Macでは速度比較を行っていない。
