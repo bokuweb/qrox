@@ -931,3 +931,26 @@ gh workflow run rust-q8.yml -f dflash_context=panels
 QROX_COMPARE_DFLASH_ATTENTION=1 QROX_THREADS=32 QROX_PREDICT=112 \
 bash benches/dflash_single.sh "$model_q6" "$drafter" "$prompt_ids"
 ```
+
+### 確定済みの位置を除いた語彙検索
+
+[EPYC 9V74 の合成測定](https://github.com/bokuweb/qrox/actions/runs/52973861047/attempts/5)
+では、4スレッドで合成 Q8 重み 248,320 行 × 2,048 列を走査した。
+6位置版は先頭の確定済みトークンも射影する。5位置版はこれを省き、
+4行 × 5位置の AVX-512 VNNI カーネルで候補を計算する。
+重みの再配置は共通で計測外。入力のパックと上位16件の選択は含む。
+
+初回の ABBA を除く6組、各12回の中央値は 29.973 → 28.775 ms
+（4.0%短縮）。組ごとに入力を変え、5位置それぞれの上位16件の
+IDとスコアがビット一致した。別テストで同点と部分ページも照合した。
+Q6 実モデルの採択率、本体検証・復元込みの生成速度、標準 llama.cpp 比は未測定。
+既定は6位置。5位置版は QROX_HEAD_PANEL6=1 と QROX_DFLASH_HEAD5=1 を併用する。
+
+```sh
+gh workflow run rust-q8.yml -f dflash_context=head
+QROX_COMPARE_DFLASH_HEAD5=1 QROX_THREADS=32 QROX_PREDICT=112 \
+bash benches/dflash_single.sh "$model_q6" "$drafter" "$prompt_ids"
+```
+
+実モデル用スクリプトは両方とも QROX_DFLASH_PANEL=2、早期棄却なし。
+プロセスごとに通常生成を先に実行し、計8回の出力IDと4回の投機の確定数列を照合する。
