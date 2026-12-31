@@ -748,3 +748,48 @@ decode 8588 ms のうち1871 ms（21.8%）。他の所要時間が同じなら�
 この2処理を完全に省けたとしても既定MTP比の上限は1.28倍。
 この内訳は今回の合成モデルに限る。投機なしの Rust は平均10.56 tok/s。
 再現は `gh workflow run rust-q8.yml -f mtp_gdn=true`。
+
+### MTP の先頭予測と短い履歴の一致（3d2b821、既定無効）
+
+`QROX_MTP_DRAFT=1 QROX_MTP_HISTORY_TAIL=1 QROX_MTP_SHORT_KEY=1`
+で、先頭予測の直前が1・2トークンだけ一致するときも、それぞれ最大1・2個を
+追加検証する。3個以上一致すれば最大4個。履歴末尾に残る短い候補も使い、
+同じ長さの一致が複数あれば共通の続きだけ残す。
+
+M1 Pro、実重みのQ4本体＋Q6版のMTP層、3スレッド、Q8出力ヘッド。
+各入力で通常→従来の履歴→短い履歴→短い履歴→従来→通常。
+64出力IDは入力ごとに全6回一致。比較相手はRust greedy。
+時間は2回平均の秒数。検証回数と採択数は各試行の値で、採択は先頭を含む。
+decodeには投機終了後の通常生成も含む。内訳は計測した部分のみ。
+
+| 入力 | 方式 | 検証回数 | 採択/提案 | 投機区間の確定数 | draft | target | logits | 復元 | decode |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| parcel | 通常 | — | — | — | — | — | — | — | 35.12 |
+| parcel | 従来 | 26 | 34/54 | 60 | 1.18 | 35.16 | 2.34 | 0.12 | 40.09 |
+| parcel | 短い履歴 | 20 | 40/58 | 60 | 1.17 | 31.75 | 1.29 | 0.18 | 35.78 |
+| story | 通常 | — | — | — | — | — | — | — | 26.86 |
+| story | 従来 | 35 | 24/39 | 59 | 1.60 | 32.95 | 2.11 | 0.09 | 39.07 |
+| story | 短い履歴 | 34 | 24/38 | 58 | 1.96 | 36.64 | 2.73 | 0.12 | 44.74 |
+
+parcel の履歴由来の採択は8→20。story は0→2だが先頭の採択が24→22。
+外付けSSDの読み出しと他のビルドが重なり、story の従来方式だけでも
+1.075〜3.220 tok/sに変動した。速度の優劣は未確定。AMDへの換算はしない。
+
+```sh
+for input in parcel story; do
+    QROX_THREADS=3,3,3,3,3,3 QROX_PREDICT=64 QROX_MMAP_Q8=1 \
+    QROX_MTP="$mtp_q6" QROX_MTP_DRAFT=0,1,1,1,1,0 QROX_MTP_HISTORY_TAIL=1 \
+    QROX_MTP_SHORT_KEY=0,0,1,1,0,0 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 \
+    target/release/qrox "$model_q4" --generate "profiles/m1-qwen4/$input.ids"
+done
+```
+
+[EPYC 9V74 の合成テスト](https://github.com/bokuweb/qrox/actions/runs/52931761892)
+では先頭を採択し誤った追加1個を棄却。通常生成と全ID一致。
+このケースは出力から誤答を仕込んだ復元テストなので速度評価から除外する。
+AMDでQ6実モデルを比較する場合は次のコマンドで2ビット候補選別を共通にし、
+通常、MTP単独、従来、短い履歴を往復する。標準llama.cppとの比較は別途必要。
+
+```sh
+QROX_COMPARE_MTP_SHORT_KEY=1 bash benches/mtp_single.sh "$model_q6" "$prompt_ids"
+```
