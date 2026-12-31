@@ -7,7 +7,7 @@ on:
         type: boolean
         default: false
       mtp_reads:
-        description: Profile exact vocabulary pruning and GDN state reuse on EPYC
+        description: Profile live MTP defaults, exact vocabulary pruning and task sizing on EPYC
         type: boolean
         default: false
       mtp_dual:
@@ -72,15 +72,12 @@ jobs:
               modes=(plain twoboth1 twobothzmm1 twobothzmm1 twoboth1 twoboth1 twobothzmm1)
             fi
             if [[ "${{ inputs.mtp_reads }}" == true ]]; then
-              modes=(plain twoboth1 twobothhead1 twobothmemo1 twobothlazy1 twobothrms1 twobothgrain1 twoboth1 twobothgrain1 twobothrms1 twobothlazy1 twobothmemo1 twobothhead1)
+              modes=(plain twofull1 twodefault1 twoboth1 twobothhead1 twobothgrain1 twodefault1 twofull1)
             fi
             for mode in "${modes[@]}"; do
-              export QROX_HEAD_COARSE=0 QROX_DRAFT_HEAD2=0 QROX_GDN_MEMO=0 QROX_GDN_LAZY_RECOVERY=0 QROX_HC_RMS4=0 QROX_Q8_TASKS=2
+              export QROX_HEAD_COARSE=0 QROX_DRAFT_HEAD2=0 QROX_Q8_TASKS=2
               case "$mode" in
                 twobothhead1) export QROX_HEAD_COARSE=1 QROX_DRAFT_HEAD2=1 ;;
-                twobothmemo1) export QROX_GDN_MEMO=1 ;;
-                twobothlazy1) export QROX_GDN_LAZY_RECOVERY=1 ;;
-                twobothrms1) export QROX_HC_RMS4=1 ;;
                 twobothgrain1) export QROX_Q8_TASKS=1 ;;
               esac
               export QROX_Q8_TAIL_ROWS=0
@@ -105,7 +102,13 @@ jobs:
                   export QROX_MTP_ADAPTIVE=0 QROX_MTP_DRAFT="${mode: -1}"
                 fi
               fi
+              if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
+              if [[ "$mode" == twodefault1 ]]; then unset QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS; fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+              if [[ "$mode" == twodefault1 ]]; then
+                grep -q '^live_mix=true' "$dir/$mode.log"
+                grep -q 'live_columns=true' "$dir/$mode.log"
+              fi
               if [[ "$mode" == two* ]]; then grep -q "mtp_coarse_bits=2" "$dir/$mode.log"; fi
               if [[ "$mode" == coarse* ]]; then grep -Eq '^mtp_coarse_columns=[1-9]' "$dir/$mode.log"; fi
               grep -E '^(q8_tail_rows=|head_coarse_|mtp_|threads=|blocks=|prefill=|live_mix=|prompt_parallel=)' "$dir/$mode.log"
@@ -133,7 +136,13 @@ jobs:
               if [[ "$mode" == sparse ]]; then export QROX_MTP_SPARSE_HISTORY=1; fi
               if [[ "$mode" == adaptive ]]; then export QROX_MTP_ADAPTIVE=1; fi
               if [[ "$mode" == full ]]; then unset QROX_MTP_VOCAB QROX_MTP_SPARSE_HISTORY; fi
+              if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
+              if [[ "$mode" == twodefault1 ]]; then unset QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS; fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+              if [[ "$mode" == twodefault1 ]]; then
+                grep -q '^live_mix=true' "$dir/$mode.log"
+                grep -q 'live_columns=true' "$dir/$mode.log"
+              fi
               grep -E '^(q8_tail_rows=|head_coarse_|mtp_|threads=)' "$dir/$mode.log"
               grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
               diff -u "$dir/plain.ids" "$dir/$mode.ids"

@@ -294,6 +294,56 @@ fn automatic_q6_respects_overrides() {
     }
 }
 
+const LIVE_OPTIONS: [&str; 4] = [
+    "QROX_LIVE_GDN",
+    "QROX_LIVE_QSA",
+    "QROX_LIVE_MIX",
+    "QROX_LIVE_COLUMNS",
+];
+
+// Only the fixed one-token, two-bit draft was profiled as a complete configuration.
+// An explicit switch keeps all other switches at their historical defaults.
+fn live_default(
+    amd_vnni: bool,
+    drafts: &[usize],
+    adaptive: &[bool],
+    bits: usize,
+    configured: impl Fn(&str) -> bool,
+) -> &'static str {
+    if amd_vnni
+        && drafts == [1]
+        && adaptive == [false]
+        && bits == 2
+        && !LIVE_OPTIONS.into_iter().any(configured)
+    {
+        "1"
+    } else {
+        "0"
+    }
+}
+
+#[test]
+fn automatic_live_only_for_profiled_mtp() {
+    assert_eq!(live_default(true, &[1], &[false], 2, |_| false), "1");
+    for (amd, draft, adaptive, bits) in [
+        (false, 1, false, 2),
+        (true, 0, false, 2),
+        (true, 3, false, 2),
+        (true, 1, true, 2),
+        (true, 1, false, 4),
+        (true, 1, false, 0),
+    ] {
+        assert_eq!(
+            live_default(amd, &[draft], &[adaptive], bits, |_| false),
+            "0"
+        );
+    }
+    for key in LIVE_OPTIONS {
+        assert_eq!(live_default(true, &[1], &[false], 2, |k| k == key), "0");
+    }
+    assert_eq!(live_default(true, &[1, 3], &[false], 2, |_| false), "0");
+}
+
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidInput.into()
 }
@@ -593,8 +643,6 @@ pub fn run(
     let gates = flags("QROX_FUSE_GATE", "0")?;
     let down_sums = flags("QROX_DOWN_SUM", "0")?;
     let sums = flags("QROX_TILE_SUM", "0")?;
-    let live_mix = flags("QROX_LIVE_MIX", "0")?;
-    let live_columns = flags("QROX_LIVE_COLUMNS", "0")?;
     let shared_columns = flags("QROX_SHARED_COLUMNS", "0")?;
     let router_groups = flags("QROX_ROUTER_GROUPS", "0")?;
     let prompt_par = flags("QROX_PROMPT_PAR", "0")?;
@@ -793,8 +841,6 @@ pub fn run(
         if short_head_default { "1" } else { "0" },
     )?;
     let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
-    let live_gdn = flags("QROX_LIVE_GDN", "0")?;
-    let live_qsa = flags("QROX_LIVE_QSA", "0")?;
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
     let margin_guard = flags("QROX_DRAFT_MARGIN", "0")?;
@@ -855,6 +901,16 @@ pub fn run(
         Ok("2") => 2,
         _ => return Err(invalid()),
     };
+    let live = live_default(
+        NATIVE_VNNI && fixed_default == "1",
+        &mtp_draft,
+        &adaptive_mtp,
+        mtp_coarse,
+        |k| std::env::var_os(k).is_some(),
+    );
+    let [live_gdn, live_qsa, live_mix, live_columns] = LIVE_OPTIONS.map(|k| flags(k, live));
+    let (live_gdn, live_qsa, live_mix, live_columns) =
+        (live_gdn?, live_qsa?, live_mix?, live_columns?);
     let use_mtp = mtp_draft.iter().any(|&n| n > 0);
     if use_mtp && (six || mtp_path.is_none() || learned.contains(&true)) {
         return Err(io::Error::new(
