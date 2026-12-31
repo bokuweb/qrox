@@ -2191,3 +2191,26 @@ Rust 生成と112 ID一致。速度は1で3.4%、2で3.8%低下し、対象区�
 ```sh
 gh workflow run rust-q8.yml -f mtp_experts=true -f mtp_defaults=true -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true
 ```
+
+### 下書きで新しい語彙が続いたときの全域探索
+
+[EPYC 9V45 の合成試験](https://github.com/bokuweb/qrox/actions/runs/53039916824/attempts/4)。
+混合 Q6/Q5、4スレッド、41入力、112出力。1候補で順方向と逆方向を各1回。
+全条件で通常 Rust の112 IDと一致し、MTP の確定数110、再計算0。
+投機なしの Rust は平均10.288 tok/s。各工程の時間は ms。
+
+|下書き語彙|往路 tok/s|復路 tok/s|平均 tok/s|採択/検証|下書き|本体|出力層|復元|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|全248,320行|15.204|15.586|15.395|40/70|522|5626|852|69|
+|先頭32,768行＋履歴|11.342|12.047|11.695|14/96|372|7638|1183|181|
+|先頭32,768行＋履歴、自動拡張|15.095|16.128|15.611|40/70|514|5559|839|67|
+
+`QROX_MTP_ADAPT_ROWS=1` は直近16個の確定出力で先頭範囲外の新規ブロック
+（16行）が2つ出たとき、下書きの2ビット探索を全語彙に戻す。
+自動拡張では70回中69回が全語彙。走査行数は17,382,400から17,167,408へ
+1.24%減少した。固定範囲での退行を防いだが、全語彙と比べた速度差は往復で
+符号が逆転している。全語彙を既定とする。実モデルの c8a や標準版との速度比は未測定。
+
+```sh
+gh workflow run rust-q8.yml -f mtp_experts=true -f mtp_defaults=true -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true -f mtp_depth=true
+```
