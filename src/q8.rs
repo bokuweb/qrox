@@ -1561,6 +1561,46 @@ impl<const B: usize> Panel16<B> {
     pub fn score2(&self, x: &[[Single; 2]; B], out: &mut [[f32; 2]; 16]) {
         self.score2_impl::<true>(x, out)
     }
+    /// Read each scale vector and activation pair once for all sixteen rows.
+    pub fn score2_full(&self, x: &[[Single; 2]; B], out: &mut [[f32; 2]; 16]) {
+        use core::arch::x86_64::*;
+        // One full 64-byte weight pair and two 32-byte inputs per dot product.
+        // Each half of the result writes eight complete two-column rows.
+        unsafe {
+            let mut acc = [[_mm512_setzero_ps(); 8]; 2];
+            for (k, pair) in x.iter().enumerate() {
+                let s = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[k].as_ptr().cast()));
+                let inputs = pair.each_ref().map(|a| {
+                    (
+                        _mm512_broadcast_i64x4(_mm256_loadu_si256(a.values.as_ptr().cast())),
+                        _mm512_broadcast_i64x4(_mm256_loadu_si256(a.correction.as_ptr().cast())),
+                        _mm512_set1_ps(a.scale),
+                    )
+                });
+                for r in 0..8 {
+                    let indices = _mm512_mask_mov_epi32(
+                        _mm512_set1_epi32((2 * r) as i32),
+                        0xff00,
+                        _mm512_set1_epi32((2 * r + 1) as i32),
+                    );
+                    let scale = _mm512_permutexvar_ps(indices, s);
+                    let w = _mm512_loadu_si512(self.pairs[k][r].as_ptr().cast());
+                    for (c, &(v, correction, factor)) in inputs.iter().enumerate() {
+                        let d = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(correction, w, v));
+                        acc[c][r] = _mm512_fmadd_ps(d, _mm512_mul_ps(factor, scale), acc[c][r]);
+                    }
+                }
+            }
+            let order = _mm512_setr_epi32(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
+            for (i, dst) in out.chunks_exact_mut(8).enumerate() {
+                let sums = Self::reduce_columns::<8, true>(&acc, 4 * i);
+                _mm512_storeu_ps(
+                    dst.as_flattened_mut().as_mut_ptr(),
+                    _mm512_permutexvar_ps(order, sums),
+                );
+            }
+        }
+    }
     fn score2_impl<const WIDE: bool>(&self, x: &[[Single; 2]; B], out: &mut [[f32; 2]; 16]) {
         self.score_kernel::<2, 4, B, 2, WIDE>(
             |k, c| {

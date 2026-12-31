@@ -165,12 +165,13 @@ jobs:
             if [[ "${{ inputs.mtp_panel2 }}" == true ]]; then
               cargo test --release --locked --bin qrox panel_pair_matches_raw_prefix | grep -E 'panel_pair_matches_raw_prefix .* ok'
               target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twobothrouteple1 twobothrouteplepanelin1 twobothrouteplepanelio1 twobothrouteplepanelio1 twobothrouteplepanelin1 twobothrouteple1 plain_end)
+              modes=(plain twobothrouteple1 twobothroutepleoldpanelio1 twobothrouteplepanelio1 twobothrouteplewidepanelio1 twobothrouteplewidepanelio1 twobothrouteplepanelio1 twobothroutepleoldpanelio1 twobothrouteple1 plain_end)
             fi
             for mode in "${modes[@]}"; do
-              export QROX_GDN_PANEL6=0 QROX_GDN_OUT16=0
-              if [[ "$mode" == *panelin1 || "$mode" == *panelio1 ]]; then export QROX_GDN_PANEL6=1; fi
-              if [[ "$mode" == *panelio1 ]]; then export QROX_GDN_OUT16=1; fi
+              export QROX_GDN_PANEL6=0 QROX_GDN_OUT16=0 QROX_GDN_PANEL2_ROWS=8
+              if [[ "$mode" == *oldpanelio1 ]]; then export QROX_GDN_PANEL2_ROWS=0; fi
+              if [[ "$mode" == *widepanelio1 ]]; then export QROX_GDN_PANEL2_ROWS=16; fi
+              if [[ "$mode" == *panelio1 ]]; then export QROX_GDN_OUT16=1 QROX_GDN_PANEL6=1; fi
               export QROX_MTP_FIRST_GAP=0
               case "$mode" in
                 twobothrouteplelow1) export QROX_MTP_FIRST_GAP=0.01 ;;
@@ -240,7 +241,8 @@ jobs:
                 grep -q '^live_mix=true live_router=true$' "$dir/$mode.log"
                 grep -q 'live_columns=true' "$dir/$mode.log"
               fi
-              if [[ "$mode" == *panelin1 || "$mode" == *panelio1 ]]; then
+              if [[ "$mode" == *panelio1 ]]; then
+                grep "^gdn_panel2_rows=$QROX_GDN_PANEL2_ROWS$" "$dir/$mode.log"
                 grep '^gdn16_released_bytes=[1-9]' "$dir/$mode.log"
                 grep '^gdn16_pack_ms=' "$dir/$mode.log"
               fi

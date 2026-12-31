@@ -31,6 +31,7 @@ const EPS: f32 = 1e-6;
 ))]
 #[derive(Default)]
 struct Projections {
+    pair_rows: usize,
     six: usize,
     input: Projection<64>,
     output: Projection<128>,
@@ -156,6 +157,17 @@ impl Layer {
             }
         }
         released
+    }
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    pub(super) fn set_pair_rows(&mut self, rows: usize) {
+        self.stripes.pair_rows = rows;
     }
     #[cfg(all(
         feature = "runtime",
@@ -1802,12 +1814,20 @@ impl Layer {
                 target_feature = "f16c",
                 target_feature = "fma"
             ))]
-            if live == 2 && self.stripes.six != 0 {
+            if live == 2 && self.stripes.six != 0 && self.stripes.pair_rows != 0 {
                 if input && self.stripes.input.enabled {
-                    return self.stripes.input.project2(x, y);
+                    return if self.stripes.pair_rows == 16 {
+                        self.stripes.input.project2::<true>(x, y)
+                    } else {
+                        self.stripes.input.project2::<false>(x, y)
+                    };
                 }
                 if !input && self.stripes.output.enabled {
-                    return self.stripes.output.project2(x, y);
+                    return if self.stripes.pair_rows == 16 {
+                        self.stripes.output.project2::<true>(x, y)
+                    } else {
+                        self.stripes.output.project2::<false>(x, y)
+                    };
                 }
             }
             let w = if input {

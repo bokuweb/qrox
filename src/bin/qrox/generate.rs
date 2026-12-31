@@ -564,6 +564,12 @@ pub fn run(
 
     let gdn_stripes = flags("QROX_GDN16", "0")?;
     let gdn_outputs = flags("QROX_GDN_OUT16", "0")?;
+    let panel_pair_rows = match std::env::var("QROX_GDN_PANEL2_ROWS").as_deref() {
+        Ok("0") => 0,
+        Ok("16") => 16,
+        Ok("8") | Err(std::env::VarError::NotPresent) => 8,
+        _ => return Err(invalid()),
+    };
     let panels6 = flags("QROX_GDN_PANEL6", "0")?;
     if (stripes.contains(&true) && (!NATIVE_VNNI || six))
         || ((panels6.contains(&true) || gdn_stripes.contains(&true) || gdn_outputs.contains(&true))
@@ -1650,6 +1656,9 @@ pub fn run(
         println!("shared_panel6={shared_panel}");
 
         let panel6 = panels6[round % panels6.len()];
+        if panel6 {
+            println!("gdn_panel2_rows={panel_pair_rows}");
+        }
         let gdn16 = panel6 || gdn_stripes[round % gdn_stripes.len()];
         let out16 = gdn_outputs[round % gdn_outputs.len()];
         if six && !panel6 && (gdn16 || out16) {
@@ -1698,6 +1707,7 @@ pub fn run(
                 let mut released = 0;
                 for layer in &mut model.layers {
                     if let Block::Gdn(m) = layer {
+                        m.attn.set_pair_rows(panel_pair_rows);
                         bytes += m.attn.configure_projections(gdn16, out16, panel6);
                         if round + 1 == rounds {
                             released += m.attn.release_raw_projections();
