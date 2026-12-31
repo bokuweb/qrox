@@ -504,6 +504,7 @@ pub fn run(
     let pair_profile = std::env::var("QROX_PROFILE_GDN_PAIR").as_deref() == Ok("1");
     let pair_rows = match std::env::var("QROX_GDN_PAIR_ROWS").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("0") => 0,
+        Ok("1") if NATIVE_VNNI => 1,
         Ok("2") if NATIVE_VNNI => 2,
         Ok("4") if NATIVE_VNNI => 4,
         _ => return Err(invalid()),

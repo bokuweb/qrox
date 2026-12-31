@@ -1079,6 +1079,51 @@ pub fn matvec_prefix<const N: usize, const STRIDE: usize>(
     true
 }
 
+// Use unsigned |weight| and move its sign onto the signed activation.
+// A weight of -128 becomes unsigned 128. Negating an activation of -128
+// would overflow, so use the correction-based path for those inputs.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub fn pair_prefix_sign(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]) -> bool {
+    use core::arch::x86_64::*;
+    let n = inputs.len() / 2;
+    if n == 0 || inputs.len() != 2 * n || n.checked_mul(out.len()) != Some(matrix.len()) {
+        return false;
+    }
+    if inputs.iter().any(|x| x.values.contains(&i8::MIN)) {
+        return matvec_prefix::<2, 6>(matrix, inputs, out);
+    }
+    let (a, b) = inputs.split_at(n);
+    // SAFETY: every unaligned load covers a full 32-byte values field.
+    unsafe {
+        for (row, dst) in matrix.chunks_exact(n).zip(out) {
+            let mut acc = [_mm256_setzero_ps(); 2];
+            for ((w, xa), xb) in row.iter().zip(a).zip(b) {
+                let sign = _mm256_loadu_si256(w.values.as_ptr().cast());
+                let mag = _mm256_abs_epi8(sign);
+                let scale = w.factor();
+                for (sum, x) in acc.iter_mut().zip([xa, xb]) {
+                    let v = _mm256_sign_epi8(_mm256_loadu_si256(x.values.as_ptr().cast()), sign);
+                    let dot =
+                        _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(_mm256_setzero_si256(), mag, v));
+                    *sum = _mm256_fmadd_ps(dot, _mm256_set1_ps(scale * x.factor()), *sum);
+                }
+            }
+            for (y, v) in dst.iter_mut().zip(acc) {
+                let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                *y = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+            }
+        }
+    }
+    true
+}
+
 // Two consecutive positions share every Q8 weight. Reuse both activation
 // loads and fp16 conversions across R rows without packing either operand.
 #[cfg(all(
@@ -1256,12 +1301,40 @@ mod tests {
             target_feature = "f16c",
             target_feature = "fma"
         ))]
-        for kernel in [pair_prefix_rows::<2>, pair_prefix_rows::<4>] {
+        {
+            let mut safe = x;
+            for block in &mut safe {
+                block.values = block.values.map(|v| v.max(-127));
+            }
+            let mut expected = [[17.; 6]; 7];
+            let mut got = expected;
+            assert!(matvec_prefix::<2, 6>(&w, &safe[..10], &mut expected));
+            assert!(pair_prefix_sign(&w, &safe[..10], &mut got));
+            assert_eq!(
+                got.map(|r| r.map(f32::to_bits)),
+                expected.map(|r| r.map(f32::to_bits))
+            );
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "avx512vl",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        for kernel in [
+            pair_prefix_sign,
+            pair_prefix_rows::<2>,
+            pair_prefix_rows::<4>,
+        ] {
             let mut got = [[17.; 6]; 7];
             assert!(!kernel(&w, &x[..9], &mut got));
             assert!(!kernel(&w[..34], &x[..10], &mut got));
             assert!(kernel(&w, &x[..10], &mut got));
-            assert_eq!(got.map(|r| r.map(f32::to_bits)), padded.map(|r| r.map(f32::to_bits)));
+            assert_eq!(
+                got.map(|r| r.map(f32::to_bits)),
+                padded.map(|r| r.map(f32::to_bits))
+            );
         }
         for (a, b) in padded.iter().zip(y) {
             assert_eq!(a[..2], b[..2]);

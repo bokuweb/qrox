@@ -1196,6 +1196,7 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             target_feature = "fma"
         ))]
         2 if GDN_PAIR_ROWS.get() != 0 => match GDN_PAIR_ROWS.get() {
+            1 => q8::pair_prefix_sign,
             2 => q8::pair_prefix_rows::<2>,
             4 => q8::pair_prefix_rows::<4>,
             _ => unreachable!(),
