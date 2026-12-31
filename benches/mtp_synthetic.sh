@@ -63,6 +63,7 @@ trap 'rm -rf "$dir"' EXIT
   python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
   export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
   if [[ "$packed_prefix" == true ]]; then
+    if [[ "${MTP_READS:-false}" == true ]]; then export QROX_PREFIX_SCALES=1; fi
     QROX_MTP_COARSE_ROWS=248320 bash benches/mtp_pack_prefix.sh "$model" "$dir/input"
     exit 0
   fi

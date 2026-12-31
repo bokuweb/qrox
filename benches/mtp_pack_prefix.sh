@@ -15,6 +15,8 @@ export QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80 QROX_MTP_SPLIT=1 QROX_MTP_GRO
 export QROX_MTP_END=1 QROX_PROFILE_GDN_PAIR=1 QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-32768} QROX_GDN_PREFIX=1
 export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_DRAFT_TRACE=1
+export QROX_PREFIX_SCALES=${QROX_PREFIX_SCALES:-0}
+[[ $QROX_PREFIX_SCALES == [01] ]] || exit 2
 export QROX_PACK_PREFIX=0,0,1,1,0,1,0,0,1
 if [[ ${QROX_REVERSE:-0} == 1 ]]; then export QROX_PACK_PREFIX=0,1,0,0,1,0,1,1,0; fi
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
@@ -22,14 +24,15 @@ bash benches/check_greedy.sh "$log"
 awk '
 BEGIN {split(ENVIRON["QROX_PACK_PREFIX"], modes, ",")}
 /^pack_prefix=/ {if ($0!="pack_prefix=" (modes[++round] ? "true":"false")) bad=1}
+/^prefix_scales=/ {if ($0!="prefix_scales=" (modes[++sc] && ENVIRON["QROX_PREFIX_SCALES"]+0 ? "true":"false")) bad=1}
 /^seq=0 ids=/ {if (++n==1) ref=$0; if ($0!=ref) bad=1}
 /^gdn_pair_rows=/ {
     split($2,i,"="); split($3,o,"="); split($4,d,"=")
     if (!i[2] || !o[2] || d[2]!=i[2]+o[2]) bad=1
     pairs++
 }
-END {exit bad || n!=9 || round!=9 || pairs!=9}' "$log" || {
+END {exit bad || n!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
     echo "greedy IDs, run order or direct GDN calls differ" >&2
     exit 1
 }
-grep -E '^(pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"
+grep -E '^(prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"

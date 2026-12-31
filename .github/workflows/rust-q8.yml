@@ -67,7 +67,7 @@ on:
         type: boolean
         default: false
       mtp_pair:
-        description: Compare GDN input preparation on EPYC (add mtp_ymm for packed 2-3 columns)
+        description: Compare GDN input preparation on EPYC (add mtp_ymm for packing, both mtp_ymm and mtp_reads for scales only)
         type: boolean
         default: false
       mtp_gap:

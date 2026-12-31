@@ -172,6 +172,11 @@ impl Activation for Block {
     }
 }
 
+#[inline(always)]
+fn rows<const N: usize>(matrix: &[Block], input: &[impl Activation], out: &mut [f32]) {
+    rows_impl::<N, _, false>(matrix, input, out, &[])
+}
+
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512vnni",
@@ -180,7 +185,15 @@ impl Activation for Block {
     target_feature = "fma"
 ))]
 #[inline(always)]
-fn rows<const N: usize>(matrix: &[Block], input: &[impl Activation], out: &mut [f32]) {
+fn rows_impl<const N: usize, A: Activation, const CACHE: bool>(
+    matrix: &[Block],
+    input: &[A],
+    out: &mut [f32],
+    scales: &[f32],
+) {
+    if CACHE {
+        assert_eq!(matrix.len(), scales.len());
+    }
     use core::arch::x86_64::*;
     // VNNI multiplies unsigned by signed. Add 128 to weights with XOR,
     // then start every row at -128 * sum(x) in each four-byte lane.
@@ -192,10 +205,17 @@ fn rows<const N: usize>(matrix: &[Block], input: &[impl Activation], out: &mut [
             let xv = _mm256_loadu_si256(x.bytes().as_ptr().cast());
             let correction = x.bias(xv);
             for r in 0..N {
-                let w = matrix.get_unchecked(r * input.len() + k);
+                let index = r * input.len() + k;
+                let w = matrix.get_unchecked(index);
+                let factor = if CACHE {
+                    // Same bounds as the corresponding matrix block.
+                    *scales.get_unchecked(index)
+                } else {
+                    w.factor()
+                };
                 let wv = _mm256_xor_si256(_mm256_loadu_si256(w.values.as_ptr().cast()), bias);
                 let v = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, wv, xv));
-                acc[r] = _mm256_fmadd_ps(v, _mm256_set1_ps(dx * w.factor()), acc[r]);
+                acc[r] = _mm256_fmadd_ps(v, _mm256_set1_ps(dx * factor), acc[r]);
             }
         }
         for (&v, y) in acc.iter().zip(out) {
@@ -218,12 +238,15 @@ fn native_scale(b: &Block) -> f32 {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 #[inline(always)]
-fn rows<const N: usize>(matrix: &[Block], input: &[impl Activation], out: &mut [f32]) {
-    arm_rows::<N, _>(matrix, input, out)
-}
-#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-#[inline(always)]
-fn arm_rows<const N: usize, A: Activation>(matrix: &[Block], input: &[A], out: &mut [f32]) {
+fn rows_impl<const N: usize, A: Activation, const CACHE: bool>(
+    matrix: &[Block],
+    input: &[A],
+    out: &mut [f32],
+    scales: &[f32],
+) {
+    if CACHE {
+        assert_eq!(matrix.len(), scales.len());
+    }
     use core::arch::aarch64::*;
     // Even and odd blocks have independent accumulators. Keep the four
     // partial sums in registers until the row is finished.
@@ -232,9 +255,16 @@ fn arm_rows<const N: usize, A: Activation>(matrix: &[Block], input: &[A], out: &
         let mut add = |k: usize, x: &A, lane: usize| {
             let dx = x.factor();
             for r in 0..N {
-                let w = matrix.get_unchecked(r * input.len() + k);
+                let index = r * input.len() + k;
+                let w = matrix.get_unchecked(index);
+                let factor = if CACHE {
+                    // Same bounds as the corresponding matrix block.
+                    *scales.get_unchecked(index)
+                } else {
+                    w.factor()
+                };
                 let v = vcvtq_f32_s32(partial_bytes(&w.values, x.bytes()));
-                acc[lane][r] = vfmaq_n_f32(acc[lane][r], v, dx * native_scale(w));
+                acc[lane][r] = vfmaq_n_f32(acc[lane][r], v, dx * factor);
             }
         };
         let mut pairs = input.chunks_exact(2);
@@ -262,7 +292,15 @@ fn arm_rows<const N: usize, A: Activation>(matrix: &[Block], input: &[A], out: &
     )
 )))]
 #[inline(always)]
-fn rows<const N: usize>(matrix: &[Block], input: &[impl Activation], out: &mut [f32]) {
+fn rows_impl<const N: usize, A: Activation, const CACHE: bool>(
+    matrix: &[Block],
+    input: &[A],
+    out: &mut [f32],
+    scales: &[f32],
+) {
+    if CACHE {
+        assert_eq!(matrix.len(), scales.len());
+    }
     let mut sums = [0f32; N];
     for (k, x) in input.iter().enumerate() {
         let dx = x.factor();
@@ -275,7 +313,7 @@ fn rows<const N: usize>(matrix: &[Block], input: &[impl Activation], out: &mut [
                 .zip(x.bytes())
                 .map(|(&a, &b)| a as i32 * b as i32)
                 .sum::<i32>() as f32
-                * (dx * scale(w));
+                * (dx * if CACHE { scales[r * input.len() + k] } else { scale(w) });
         }
     }
     out.copy_from_slice(&sums);
@@ -1332,7 +1370,7 @@ pub mod packed {
     pub fn apply_rows<const R: usize>(w: &[Block], p: &[Six], out: &mut [[f32; 6]]) -> bool {
         apply_columns::<R, 6>(w, p, out)
     }
-    // Keep the even/odd reduction order of arm_rows for greedy parity.
+    // Keep the even/odd reduction order of rows_impl for greedy parity.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn tile<const R: usize, const N: usize>(w: &[Block], p: &[Tile<N>]) -> [[f32; N]; R] {
@@ -1441,6 +1479,33 @@ pub fn matvec_columns<const N: usize>(
     out: &mut [[f32; N]],
 ) -> bool {
     matvec_prefix::<N, N>(matrix, inputs, out)
+}
+
+/// Decode activation scales once per worker chunk. Keep both 34-byte Q8
+/// streams in their original layout and retain the usual reduction order.
+pub fn scaled_prefix<const N: usize>(
+    matrix: &[Block],
+    inputs: &[Block],
+    out: &mut [[f32; 6]],
+) -> bool {
+    if !matches!(N, 2 | 3) || inputs.is_empty() || inputs.len() % N != 0 {
+        return false;
+    }
+    let width = inputs.len() / N;
+    if width.checked_mul(out.len()) != Some(matrix.len()) {
+        return false;
+    }
+    if width > 128 {
+        return matvec_prefix::<N, 6>(matrix, inputs, out);
+    }
+    let mut scales = [0.; 3 * 128];
+    for (s, b) in scales.iter_mut().zip(inputs) {
+        *s = b.factor();
+    }
+    for (w, dst) in matrix.chunks_exact(width).zip(out) {
+        rows_impl::<N, _, true>(inputs, w, &mut dst[..N], &scales[..inputs.len()]);
+    }
+    true
 }
 
 /// Write only the first N columns, leaving journal padding untouched.
@@ -1686,6 +1751,12 @@ mod tests {
             let mut a = std::vec![[17.; 6]; rows];
             let mut b = a.clone();
             assert!(matvec_prefix::<N, 6>(&w, &x, &mut a));
+            let mut cached = b.clone();
+            assert!(!scaled_prefix::<N>(&w[1..], &x, &mut cached));
+            assert!(scaled_prefix::<N>(&w, &x, &mut cached));
+            for (expected, actual) in a.iter().zip(cached) {
+                assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            }
             assert!(!packed::apply_prefix::<N>(&w[1..], &packed, &mut b));
             assert!(packed::apply_prefix::<N>(&w, &packed, &mut b));
             #[cfg(target_arch = "x86_64")]
@@ -1699,7 +1770,7 @@ mod tests {
                 assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits));
             }
         }
-        for n in [1, 5, 64, 128] {
+        for n in [1, 5, 64, 128, 129] {
             check::<2>(n, 7);
             check::<3>(n, 8);
         }
@@ -2792,7 +2863,7 @@ mod panel_reduce {
 #[inline(always)]
 fn nano_pair<const N: usize>(w: &[[Block; 96]; 2], x: &[[Block; 96]; N]) -> [[f32; N]; 2] {
     use core::arch::aarch64::*;
-    // Preserve the two independent even/odd sums used by arm_rows.
+    // Preserve the two independent even/odd sums used by rows_impl.
     unsafe {
         let mut sums = [[[vdupq_n_f32(0.); N]; 2]; 2];
         for k in 0..48 {

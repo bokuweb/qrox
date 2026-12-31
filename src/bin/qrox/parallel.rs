@@ -103,6 +103,7 @@ thread_local! {
     pub static GDN_ALIGN6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static VERIFY_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(64)};
     pub static GDN_PAIR_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub static PREFIX_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PACK_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static GDN_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static TAIL_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
@@ -1259,6 +1260,11 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
         )
     ))]
     if PACK_PREFIX.get() && w.len() >= 32768 && matches!(live, 2 | 3) {
+        if PREFIX_SCALES.get() {
+            let kernel = if live == 2 { q8::scaled_prefix::<2> } else { q8::scaled_prefix::<3> };
+            assert!(split(w, inputs, out, width, kernel));
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         if live == 2 {
             // Keep a single weight stream and precompute signed-dot corrections.

@@ -1279,6 +1279,7 @@ pub fn run(
     let direct_add = flags("QROX_MTP_DIRECT_ADD", "0")?;
     let live_router = flags("QROX_LIVE_ROUTER", pair)?;
     let live_ple = flags("QROX_LIVE_PLE", pair)?;
+    let prefix_scales = flags("QROX_PREFIX_SCALES", "0")? == [true];
     let pack_prefix = flags("QROX_PACK_PREFIX", "0")?;
     let gdn_prefix = flags(
         "QROX_GDN_PREFIX",
@@ -1525,6 +1526,7 @@ pub fn run(
             return Err(invalid());
         }
         println!("pack_prefix={packed_prefix}");
+        println!("prefix_scales={}", packed_prefix && prefix_scales);
         let prefix = packed_prefix || pair_rows != 0 || gdn_prefix[round % gdn_prefix.len()];
         if pair_rows != 0 && tail[0] != 0 {
             return Err(invalid());
@@ -1810,6 +1812,7 @@ pub fn run(
             crate::parallel::VERIFY_ROWS.set(score_rows);
             crate::parallel::Q8_TASKS.set(tasks);
             crate::parallel::TAIL_ROWS.set(tail);
+            crate::parallel::PREFIX_SCALES.set(prefix_scales);
             crate::parallel::PACK_PREFIX.set(packed_prefix);
             crate::parallel::GDN_PREFIX.set(prefix);
             crate::parallel::GDN_PAIR_ROWS.set(pair_rows);
