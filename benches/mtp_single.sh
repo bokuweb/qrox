@@ -31,7 +31,8 @@ compare_panel=${QROX_COMPARE_MTP_PANEL:-0}
 compare_backoff=${QROX_COMPARE_MTP_BACKOFF:-0}
 compare_combined=${QROX_COMPARE_MTP_COMBINED:-0}
 compare_join=${QROX_COMPARE_MTP_JOIN:-0}
-if [[ $compare_join == 1 ]]; then compare_combined=1; fi
+compare_q6_two=${QROX_COMPARE_MTP_Q6_TWO:-0}
+if [[ $compare_join == 1 || $compare_q6_two == 1 ]]; then compare_combined=1; fi
 if [[ $compare_combined == 1 ]]; then
     compare_end=1
     compare_state=1
@@ -68,7 +69,13 @@ run_mode() (
     fi
     if [[ $compare_combined == 1 ]]; then
         export QROX_GDN_INPUT_PAIR=0 QROX_GDN_WINDOW6=0 QROX_MTP_JOIN=routed
-        if [[ $mode == mtp_cut_pair_split || $mode == mtp_cut_window_split ]]; then
+        export QROX_MTP_Q6_TWO=off
+        case "$mode" in
+            mtp_cut_gate_pair_split) export QROX_MTP_Q6_TWO=gate ;;
+            mtp_cut_down_pair_split) export QROX_MTP_Q6_TWO=down ;;
+            mtp_cut_both_pair_split) export QROX_MTP_Q6_TWO=both ;;
+        esac
+        if [[ $mode == mtp_cut*pair_split || $mode == mtp_cut_window_split ]]; then
             export QROX_GDN_INPUT_PAIR=1
             if [[ $mode == mtp_cut_window_split ]]; then export QROX_GDN_WINDOW6=1; fi
         fi
@@ -378,6 +385,12 @@ run_mode() (
             stack=false
             if [[ $mode == mtp_stack_split || $mode == mtp_cut*split ]]; then stack=true; fi
             grep -qx "mtp_stack_pair=$stack" "$dir/log"
+            if [[ $compare_q6_two == 1 ]]; then
+                gate=false down=false
+                case "$QROX_MTP_Q6_TWO" in gate|both) gate=true ;; esac
+                case "$QROX_MTP_Q6_TWO" in down|both) down=true ;; esac
+                grep -qx "mtp_q6_two_gate=$gate down=$down" "$dir/log"
+            fi
             grep -Eq "^mtp_group_split=$QROX_MTP_GROUP_SPLIT multi_groups=[1-9]" "$dir/log" || {
                 echo "mode=$mode missing multi-position Expert groups" >&2
                 exit 1
@@ -388,7 +401,7 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(usage=decode |threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_conv_calls=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |draft_(rate_pauses=|early_pauses=|first_tokens=)|mtp_(savings=|bypass_proposal_ms=|first_pct=|first_bypassed=|prefix_pct=|join=|stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(usage=decode |threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_conv_calls=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |draft_(rate_pauses=|early_pauses=|first_tokens=)|mtp_(q6_two_gate=|savings=|bypass_proposal_ms=|first_pct=|first_bypassed=|prefix_pct=|join=|stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 tail_pct=${QROX_MASS_PCT:-50}
 run_mode warmup
@@ -422,6 +435,14 @@ if [[ $compare_join == 1 ]]; then
     for mode in plain mtp mtp_cut_pair_split mtp_cut_tail_split mtp_cut_shared_split mtp_cut_serial_split \
                 mtp_cut_local_split mtp_cut_local_shared_split mtp_cut_local_shared_split \
                 mtp_cut_local_split mtp_cut_serial_split mtp_cut_shared_split mtp_cut_tail_split mtp_cut_pair_split mtp plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
+if [[ $compare_q6_two == 1 ]]; then
+    for mode in plain mtp mtp_cut_pair_split mtp_cut_gate_pair_split \
+                mtp_cut_down_pair_split mtp_cut_both_pair_split mtp_cut_both_pair_split \
+                mtp_cut_down_pair_split mtp_cut_gate_pair_split mtp_cut_pair_split mtp plain; do
         run_mode "$mode"
     done
     exit 0
