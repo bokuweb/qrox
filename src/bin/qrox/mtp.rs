@@ -593,6 +593,7 @@ impl State {
         pos: usize,
         depth: usize,
         confidence: Confidence,
+        mut first_score: Option<&mut Option<(u64, f32)>>,
         mut candidates: Option<&mut Vec<usize>>,
         mut copy_tail: impl FnMut(&[u64]) -> bool,
     ) -> io::Result<Option<([u64; 5], usize)>> {
@@ -629,6 +630,13 @@ impl State {
                     candidates.take(),
                 )?;
                 head += now.elapsed();
+                // Only expose a score when the shortlist actually computed mass.
+                // Keep the guessed ID local for comparison after a scalar bypass.
+                if first && (confidence.tail_enabled() || confidence.first > 0.) {
+                    if let Some(slot) = first_score.take() {
+                        *slot = Some((id, prefix));
+                    }
+                }
                 let (weak, extend_prefix) = confidence.thresholds(first, prefix);
                 bypass = first && (gap.is_some_and(|g| g < w.first_gap) || weak);
                 // The first-token threshold is independent of tail pruning.
@@ -685,22 +693,23 @@ impl State {
     ) -> io::Result<([u64; 5], usize)> {
         assert!((1..=5).contains(&depth));
         let mut previous = self.inputs[0];
-        let mut index = Vec::new();
+        let mut index = None;
         let mut ids = [0; 5];
         let mut used = 0;
         for (i, id) in ids[..depth].iter_mut().enumerate() {
             let mut x = w.inputs(&[embed(token)?], std::slice::from_ref(&previous))[0];
             w.step(&mut self.cache, &mut x);
-            if i == 0 {
-                // This row used a committed token and the trunk's residual.
-                index = self.cache.checkpoint();
-            }
             let (next, more) = score(&x, i + 1 < depth)?;
             token = next;
             *id = token;
             used += 1;
-            if !more {
+            if !more || used == depth {
                 break;
+            }
+            // Only a second step writes speculative KV. A single step uses
+            // a committed token and the trunk residual, even on bypass.
+            if i == 0 {
+                index = Some(self.cache.checkpoint());
             }
             previous = x;
         }
@@ -708,7 +717,9 @@ impl State {
         // Later rows were built from guesses. Rebuild them from the trunk.
         self.inputs.clear();
         self.first += 1;
-        self.cache.rewind(self.first, index);
+        if let Some(index) = index {
+            self.cache.rewind(self.first, index);
+        }
         Ok((ids, used))
     }
 
@@ -952,7 +963,15 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!((short, used), ([first[0]; 5], 1));
-            assert_eq!(early.cache.checkpoint(), drafted.cache.checkpoint());
+            let mut single = State::new(Default::default(), false);
+            single.record(0, trunk[..pos].iter().copied());
+            remember(&mut single, pos);
+            assert_eq!(single.chain(&w, pos as u64, 1, embed, score).unwrap(), (short, 1));
+            for s in [&mut early, &mut single] {
+                assert_eq!(s.cache.checkpoint(), drafted.cache.checkpoint());
+                s.record(pos, trunk[pos..pos + keep].iter().copied());
+                remember(s, pos + keep);
+            }
             assert_eq!([first[3], first[4]], [first[2]; 2]);
             // Six verified rows, of which only the first ones are committed.
             drafted.record(pos, trunk[pos..pos + 6].iter().copied());
@@ -964,10 +983,10 @@ mod tests {
             plain.record(0, trunk[..next].iter().copied());
             remember(&mut plain, next);
             assert_eq!((drafted.first, drafted.pending()), (next, 1));
-            assert_eq!(
-                drafted.chain(&w, next as u64, 2, embed, score).unwrap(),
-                plain.chain(&w, next as u64, 2, embed, score).unwrap()
-            );
+            let expected = plain.chain(&w, next as u64, 2, embed, score).unwrap();
+            for s in [&mut drafted, &mut early, &mut single] {
+                assert_eq!(s.chain(&w, next as u64, 2, embed, score).unwrap(), expected);
+            }
         }
     }
 

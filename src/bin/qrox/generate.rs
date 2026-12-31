@@ -4480,6 +4480,11 @@ fn mtp_short_key_bounds_and_conflicts() {
     }
 }
 
+fn report_first_score(score: f32, bypass: bool, hit: bool, committed: usize, elapsed: Duration) {
+    println!("mtp_first_score={score:.6} bypass={} hit={} committed={committed} elapsed_ms={:.3}",
+        u8::from(bypass), u8::from(hit), elapsed.as_secs_f64() * 1000.);
+}
+
 #[derive(Default, Copy, Clone)]
 struct MtpCost {
     committed: usize,
@@ -7331,6 +7336,7 @@ impl Model {
             let prior_panel = std::cell::Cell::new(false);
             let mut mtp_depth = mtp_limit;
             let mut bypass_start = None;
+            let mut first_score = None;
             let mut history_extended = false;
             let mut scored_depth = 1;
             let mut copied_tail = None;
@@ -7539,6 +7545,7 @@ impl Model {
                                 pos,
                                 mtp_limit.min(remaining - 1),
                                 execution.mtp_confidence,
+                                trace.then_some(&mut first_score),
                                 execution.probe_head.then_some(&mut candidates),
                                 |seed| {
                                     let min = execution.mtp_copy_min;
@@ -8411,6 +8418,9 @@ impl Model {
                     {
                         let ms = |d: Duration| d.as_secs_f64() * 1000.;
                         let total = end - start + recovery;
+                        if let Some((_, score)) = first_score {
+                            report_first_score(score, false, accepted > accepted_before, keep[0], total);
+                        }
                         println!("draft_keep={} width={width} margins={margins:.2?} proposal_ms={:.3} target_ms={:.3} logits_ms={:.3} recovery_ms={:.3} batch_ms={:.3} ms_per_token={:.3}",keep[0],ms(proposal),ms(timer-verify),ms(end-timer),ms(recovery),ms(total),ms(total)/keep[0] as f64);
                     }
                 };
@@ -8585,7 +8595,11 @@ impl Model {
             }
             times[3] += timer.elapsed();
             if let Some(t) = bypass_start {
-                bypass_decode += t.elapsed();
+                let elapsed = t.elapsed();
+                bypass_decode += elapsed;
+                if let Some((guess, score)) = first_score {
+                    report_first_score(score, true, guess == next[0], 1, proposal_elapsed + elapsed);
+                }
             }
             if let Some(t) = clock {
                 let delay = rate.scalar(N, t.elapsed(), bypass_start.is_some());
