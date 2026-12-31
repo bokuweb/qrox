@@ -55,7 +55,9 @@ if [[ $compare_rate == 1 ]]; then
     compare_mass=1
 fi
 compare_copy=${QROX_COMPARE_MTP_COPY:-0}
+compare_depth=${QROX_COMPARE_MTP_DEPTH:-0}
 check_mtp=$compare_copy
+if [[ $compare_depth == 1 ]]; then check_mtp=1; fi
 if [[ $compare_mass == 1 || $compare_first_mass == 1 ]]; then check_mtp=1; fi
 if [[ $compare_panel == 1 || $compare_wide == 1 || $compare_backoff == 1 || $compare_projection == 1 || $compare_end == 1 || $compare_groups == 1 || $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
@@ -127,7 +129,7 @@ run_mode() (
                 if [[ $mode == gate* ]]; then export QROX_FUSE_GATE34=1; fi
             fi
             if [[ $mode == reject* ]]; then export QROX_MTP_REJECT_HEAD=1; fi ;;
-        depth1|depth3|depth5|copy_tail5|first_mass1|first_mass5|rate5|save_rate5|mass5|adaptive5|cost5|backoff5|copy[34]|direct[34])
+        depth[12345]|copy_tail5|first_mass1|first_mass5|rate5|save_rate5|mass5|adaptive5|cost5|backoff5|copy[34]|direct[34])
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT="${mode: -1}"
             export QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
             export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1
@@ -190,6 +192,9 @@ run_mode() (
     case $mode in record_seed|record_both|record_both_wide) export QROX_MTP_RECORD=1 ;; esac
     case $mode in lookup*|hybrid*) export QROX_LOOKUP=1 ;; esac
     case $mode in *_wide) export QROX_DRAFT_ADAPTIVE=1 ;; esac
+    if [[ $compare_depth == 1 ]]; then
+        export QROX_MTP_END=0 QROX_MTP_COPY_MIN=0 QROX_MTP_REJECT_HEAD=0
+    fi
     if [[ $compare_q8 != 0 ]]; then
         export QROX_Q8_TASKS=2 QROX_GDN_PAIR_ROWS=0 QROX_Q8_TAIL_ROWS=0
         if [[ $mode =~ ^mtp_cut_q8tasks([148])_pair_split$ ]]; then export QROX_Q8_TASKS=${BASH_REMATCH[1]}; fi
@@ -452,6 +457,25 @@ run_mode() (
 )
 tail_pct=${QROX_MASS_PCT:-50}
 run_mode warmup
+if [[ $compare_depth == 1 ]]; then
+    for mode in plain depth1 depth2 depth3 depth4 depth5 depth5 depth4 depth3 depth2 depth1 plain; do
+        run_mode "$mode"
+        if [[ $mode == depth* ]]; then
+            # Every fixed-depth proposal must be accounted for, including rejected suffixes.
+            awk -v depth="${mode: -1}" '
+                /^mtp_outcome=/ {
+                    split($2, c, "=")
+                    split($3, p, "=")
+                    calls += c[2]
+                    proposed += p[2]
+                }
+                /^mtp_calls=/ {split($1, a, "="); total=a[2]}
+                END {exit !(calls > 0 && calls == total && proposed == depth * calls)}
+            ' "$dir/log" || { echo "mode=$mode incomplete fixed-depth profile" >&2; exit 1; }
+        fi
+    done
+    exit 0
+fi
 if [[ $compare_copy == 1 ]]; then
     for mode in plain seed depth5 copy_tail5 copy_tail5 depth5 seed plain; do
         run_mode "$mode"

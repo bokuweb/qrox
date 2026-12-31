@@ -466,7 +466,15 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twodefault* && "${MTP_DEFAULTS:-false}" == true ]]; then
       grep '^trimmed_head_width=2 calls=[1-9]' "$dir/$mode.log"
     fi
-    if [[ "${MTP_EXPERTS:-false}" == true && "$mode" == two* ]]; then
+    if [[ "$mode" == twogdndepth5 ]]; then
+      # Six live positions bypass the partial Expert dispatcher.
+      grep '^mtp_expert_split=false calls=0 routes=0 groups=0 singletons=0 ' "$dir/$mode.log"
+      awk '
+        /^mtp_outcome=/ {split($2,c,"="); split($3,p,"="); calls+=c[2]; proposed+=p[2]}
+        /^mtp_calls=/ {split($1,a,"="); total=a[2]}
+        END {exit !(calls > 0 && calls == total && proposed == 5*calls)}
+      ' "$dir/$mode.log"
+    elif [[ "${MTP_EXPERTS:-false}" == true && "$mode" == two* ]]; then
       expected=false
       if [[ "$mode" == *split? ]]; then expected=true; fi
       grep -Eq "^mtp_expert_split=$expected calls=[1-9][0-9]* routes=[1-9][0-9]* groups=[1-9][0-9]* singletons=[1-9]" "$dir/$mode.log"
@@ -488,7 +496,11 @@ trap 'rm -rf "$dir"' EXIT
       case "$QROX_MTP_Q6_TWO" in down|both) down=true ;; esac
       grep -qx "mtp_q6_two_gate=$gate down=$down" "$dir/$mode.log"
       grep -qx "mtp_stack_pair=$stack" "$dir/$mode.log"
-      grep -Eq "^mtp_group_split=$QROX_MTP_GROUP_SPLIT multi_groups=[1-9]" "$dir/$mode.log"
+      if [[ "$mode" == twogdndepth5 ]]; then
+        grep -x 'mtp_group_split=0 multi_groups=0' "$dir/$mode.log"
+      else
+        grep -Eq "^mtp_group_split=$QROX_MTP_GROUP_SPLIT multi_groups=[1-9]" "$dir/$mode.log"
+      fi
       {
         grep '^mtp_calls=' "$dir/$mode.log" | cut -d']' -f1
         grep '^mtp_expert_split=' "$dir/$mode.log" | cut -d' ' -f2-5
