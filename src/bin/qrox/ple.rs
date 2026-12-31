@@ -325,7 +325,7 @@ fn partial_commit_preserves_nine_most_recent_embeddings() {
         history: (0..n).rev().take(9).map(|i| vec![i as f32]).collect(),
     };
     for n in 0..15 {
-        for width in [4, 5, 12, 18, 24, 30, 36, 72] {
+        for width in [2, 3, 4, 5, 12, 18, 24, 30, 36, 72] {
             for keep in 1..=width {
                 let mut state = history(n);
                 state.draft_width = width;

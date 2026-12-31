@@ -10,6 +10,10 @@ on:
         description: Compare 2-bit and 4-bit proposals using the public Qwen4 Q6 output matrix
         type: boolean
         default: false
+      mtp_ple:
+        description: Compare short MTP embedding projection on AVX-512 VNNI
+        type: boolean
+        default: false
       mtp_router:
         description: Compare live expert routing on AVX-512 VNNI
         type: boolean
@@ -70,9 +74,9 @@ jobs:
             cargo test --release --locked --bin qrox coarse::draft2 -- --include-ignored --nocapture --test-threads=1
             exit 0
           fi
-          if [[ "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true ]]; then
-            if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${{ inputs.mtp_router }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
-              echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC for non-router profiles"
+          if [[ "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
+            if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${{ inputs.mtp_router }}" != true && "${{ inputs.mtp_ple }}" != true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
+              echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC for other MTP profiles"
               exit 0
             fi
             export RUSTFLAGS="-C target-cpu=native"
@@ -93,7 +97,13 @@ jobs:
             if [[ "${{ inputs.mtp_router }}" == true ]]; then
               modes=(plain twoboth1 twobothroute1 twobothroute1 twoboth1 twoboth2 twobothroute2 twobothroute2 twoboth2)
             fi
+            if [[ "${{ inputs.mtp_ple }}" == true ]]; then
+              cargo test --release --locked --bin qrox -- router_rows_preserve_top_eight_and_probabilities partial_commit_preserves_nine_most_recent_embeddings
+              modes=(plain twoboth1 twobothple1 twobothple1 twoboth1 twoboth2 twobothple2 twobothple2 twoboth2)
+            fi
             for mode in "${modes[@]}"; do
+              export QROX_LIVE_PLE=0
+              if [[ "$mode" == twobothple* ]]; then export QROX_LIVE_PLE=1; fi
               export QROX_LIVE_ROUTER=0
               if [[ "$mode" == twobothroute* ]]; then export QROX_LIVE_ROUTER=1; fi
               export QROX_HEAD_COARSE=0 QROX_DRAFT_HEAD2=0 QROX_Q8_TASKS=2
@@ -137,7 +147,7 @@ jobs:
               fi
               if [[ "$mode" == two* ]]; then grep -q "mtp_coarse_bits=2" "$dir/$mode.log"; fi
               if [[ "$mode" == coarse* ]]; then grep -Eq '^mtp_coarse_columns=[1-9]' "$dir/$mode.log"; fi
-              grep -E '^(q8_tail_rows=|head_coarse_|mtp_|threads=|blocks=|prefill=|live_mix=|prompt_parallel=)' "$dir/$mode.log"
+              grep -E '^(ple_parallel=|q8_tail_rows=|head_coarse_|mtp_|threads=|blocks=|prefill=|live_mix=|prompt_parallel=)' "$dir/$mode.log"
               grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
               diff -u "$dir/plain.ids" "$dir/$mode.ids"
             done

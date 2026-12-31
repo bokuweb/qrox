@@ -230,6 +230,7 @@ struct Execution {
     direct: bool,
     parallel_mix: bool,
     parallel_ple: bool,
+    live_ple: bool,
     ple_cache: bool,
     prefix: bool,
     branches: Option<bool>,
@@ -811,6 +812,7 @@ pub fn run(
     let router_tiles = flags("QROX_ROUTER_TILE", "0")?;
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let cache_flags = flags("QROX_PLE_CACHE", "0")?;
+    let live_ple = flags("QROX_LIVE_PLE", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
     // Verification can write the first recurrent update
@@ -1473,6 +1475,7 @@ pub fn run(
             branches: std::env::var_os("QROX_PREFIX_GROUPS")
                 .map(|_| branch_flags[round % branch_flags.len()]),
             ple_cache: cache_flags[round % cache_flags.len()],
+            live_ple: live_ple[round % live_ple.len()],
             parallel_ple: ple_flags[round % ple_flags.len()],
             parallel_mix: mix[round % mix.len()],
             direct: direct[round % direct.len()],
@@ -1563,7 +1566,10 @@ pub fn run(
         println!("prefill120={}", execution.prefill120);
         println!("prune_last={}", execution.prune);
         println!("tiled_head={}", execution.tiled_head);
-        println!("ple_parallel={}", execution.parallel_ple);
+        println!(
+            "ple_parallel={} live_ple={}",
+            execution.parallel_ple, execution.live_ple
+        );
         println!("mix_parallel={}", execution.parallel_mix);
         let serial = six && serial_six[round % serial_six.len()];
         let head_panel = head_panels[round % head_panels.len()];
@@ -5758,6 +5764,28 @@ impl Model {
                                     ple::rows(&self.cfg, &seq[slot][..=start + i])
                                 }),
                             );
+                            continue;
+                        }
+                        // Only the verified prefix enters the convolution journal.
+                        // commit() must drain from this width even after a rejection.
+                        if execution.live_ple
+                            && execution.reuse
+                            && execution.mtp > 0
+                            && end - pos == 6
+                            && matches!(execution.verify_live, 2 | 3)
+                        {
+                            states[slot].draft_width = execution.verify_live;
+                            let [a, b, c, ..] = group.each_mut().map(|(x, _)| &mut x[0]);
+                            let state = std::slice::from_mut(&mut states[slot]);
+                            if execution.verify_live == 2 {
+                                self.ple.project_batch(state, [a, b], [&emb[0], &emb[1]]);
+                            } else {
+                                self.ple.project_batch(
+                                    state,
+                                    [a, b, c],
+                                    [&emb[0], &emb[1], &emb[2]],
+                                );
+                            }
                             continue;
                         }
                         self.ple.project_batch(
