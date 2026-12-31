@@ -135,6 +135,17 @@ if [[ ${QROX_COMPARE_MTP_ROWS:-0} != 0 ]]; then
     export QROX_MTP_FIRST_PCT=0 QROX_MTP_PREFIX_PCT=0 QROX_MTP_KEEP_PCT=0
     export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
     export QROX_MTP_COARSE_ROWS=248320,248320,$r,$r,248320,$r,248320,248320,$r
+    case ${QROX_COMPARE_ADAPT_ROWS:-0} in
+        0) export QROX_MTP_ADAPT_ROWS=0 ;;
+        1|2)
+            export QROX_MTP_ADAPT_ROWS=0,0,1,1,0,1,0,0,1
+            if [[ $QROX_COMPARE_ADAPT_ROWS == 2 ]]; then
+                export QROX_MTP_DRAFT=0,2,2,2,2,2,2,2,2
+                export QROX_MTP_KEEP_PCT=0,80,80,80,80,80,80,80,80
+                export QROX_MTP_PREFIX_PCT=0,95,95,95,95,95,95,95,95
+            fi ;;
+        *) exit 2 ;;
+    esac
 fi
 export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_GDN_PREFIX=1
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
@@ -170,10 +181,28 @@ queue && /^mtp_queue_local=/ {
 }
 queue && runs > 1 && /^mtp_expert_split=true calls=[1-9]/ { dispatches++ }
 rows && /^mtp_head_rows=/ { split($1, scanned, "=") }
+rows && /^mtp_expanded_steps=/ {
+    if ($1 !~ /^mtp_expanded_steps=[0-9]+$/) bad = 1
+    split($1, expanded, "=")
+    expansions++
+}
+rows && /^mtp_tail_pruned=/ { split($1, pruned, "=") }
 rows && /^mtp_calls=/ {
     split($1, attempts, "=")
-    if (!attempts[2] || scanned[2] < limits[runs+1] * attempts[2] || scanned[2] > 248320 * attempts[2]) bad = 1
-    if (limits[runs+1] < 248320 && scanned[2] < 248320 * attempts[2]) reduced++
+    proposed = 0
+}
+rows && /^mtp_depth=/ {
+    split($3, nproposal, "=")
+    proposed += nproposal[2]
+}
+rows && /^mtp_committed=/ {
+    steps = proposed + pruned[2]
+    limit = limits[runs+1]
+    if (!attempts[2] || steps < attempts[2] || expanded[2] > steps) bad = 1
+    if ((limit == 248320 || !ENVIRON["QROX_COMPARE_ADAPT_ROWS"]) && expanded[2]) bad = 1
+    minimum = limit * (steps - expanded[2]) + 248320 * expanded[2]
+    if (scanned[2] < minimum || scanned[2] > 248320 * steps) bad = 1
+    if (limit < 248320 && scanned[2] < 248320 * steps) reduced++
 }
 router && /^live_mix=/ {
     if ($2 != "live_router=" (modes[++rc] ? "true" : "false")) bad = 1
@@ -253,7 +282,7 @@ inputs && /^mtp_skipped_inputs=/ {
 END {
     if (ENVIRON["QROX_COMPARE_MTP_COPY"] == 1 && copies != 4) exit 1
     if (queue && (policies != 9 || dispatches != 8)) exit 1
-    if (rows && (prefixes != 8 || reduced != 4)) exit 1
+    if (rows && (prefixes != 8 || expansions != 8 || reduced != 4)) exit 1
     if (router && (routed != expected || rc != 9)) exit 1
     if (head && mixes != 8) exit 1
     if (residual && skips != 4) exit 1
