@@ -931,3 +931,31 @@ M1 Pro、4スレッド、9入力64生成、最大2候補、延長95%、保持80%
 |有効|717.19|844.66|2193.76|23.78|
 
 一時配列を削減しても全体は約1.8%低下。既定では無効。
+
+### DFlash2で検証を2位置に制限した場合
+
+M1 Pro、4スレッド、実機UD-Q6_K、9入力64生成。ウォーム状態の同一プロセスで
+通常生成・A・B・B・A・通常生成。全6試行で標準版の64 IDと一致。
+初回プロセスは通常生成が5.89→20.15 tok/sと変動し、以下の集計から除外した。
+
+| 方式 | 検証回数 | 計算位置 | 確定 | 無駄 | 切り捨て | 下書き ms | 本体 ms | 語彙 ms | 復元 ms | tok/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| A 可変 | 32 | 85 | 58 | 27 | 7 | 357 | 2513 | 209 | 25 | 18.69 |
+| B 最大2 | 37 | 74 | 58 | 16 | 16 | 394 | 2371 | 207 | 20 | 19.38 |
+
+時間と速度は各2試行の平均。生成後に各提案の先頭から実際の出力と照合し、
+最初の不一致を訂正する位置または全一致時の追加位置を含めて、確定できた位置数を数えた。
+実際の検証幅を超えた分が切り捨て、届かなかった分が無駄。隣接する提案の範囲は
+重複し得るため、切り捨てを合計して速度の上限にはできない。
+Aでは32回中13回が初手で不一致。5候補が全て一致したのは1回。
+最大2位置で本体検証時間が短くなったが、回数増で下書き時間が増えた。
+MTPを上回る結果は得られず、既定値は維持。
+
+```sh
+QROX_THREADS=4 QROX_PREDICT=64 QROX_MMAP_Q8=1 QROX_QSA_FLASH_INPUTS=1 \
+QROX_EXPECT_IDS=profiles/m1-qwen4/story-q6-greedy.ids QROX_DFLASH_SPARSE=1 \
+QROX_DFLASH_VOCAB=8192 QROX_COMPARE_DFLASH_CAP2=1 QROX_GDN_INPUT_PAIR=1 \
+QROX_DFLASH_MTP_EXPERTS=1 QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 \
+QROX_PROFILE_MTP_EXPERTS=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_GDN_PREFIX=1 \
+bash benches/dflash_single.sh "$model" "$drafter" profiles/m1-qwen4/story.ids
+```

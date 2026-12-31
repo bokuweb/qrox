@@ -225,6 +225,7 @@ struct Execution {
     adaptive_pause: bool,
     trim_draft: bool,
     trim_inputs: bool,
+    dflash_cap2: bool,
     dflash_cap3: bool,
     trim_head: bool,
     trim_head_mix: bool,
@@ -1063,6 +1064,7 @@ pub fn run(
     let trim_head_mix = flags("QROX_MTP_HEAD_MIX", "0")?;
     let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
+    let dflash_cap2 = flags("QROX_DFLASH_CAP2", "0")?;
     let dflash_cap3 = flags("QROX_DFLASH_CAP3", "0")?;
     let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
     let skip_weak_first = flags("QROX_DFLASH_SKIP_FIRST", "0")?;
@@ -1938,6 +1940,7 @@ pub fn run(
             trim_head: trim_head[round % trim_head.len()],
             trim_inputs,
             trim_draft: trim_draft[round % trim_draft.len()],
+            dflash_cap2: mtp == 0 && learned && dflash_cap2[round % dflash_cap2.len()],
             dflash_cap3: mtp == 0 && learned && dflash_cap3[round % dflash_cap3.len()],
             verify_live: 6,
             live_gdn: live_gdn[round % live_gdn.len()],
@@ -4413,6 +4416,23 @@ const HEAD_TRIM_LIMIT: usize = if cfg!(all(
 } else {
     3
 };
+
+// Replay only for diagnostics against the finished greedy sequence. Include
+// the correction (or bonus) token, and stop at the first mismatch.
+fn flash_slots(ids: &[u64; 5], output: &[u64], budget: usize) -> usize {
+    let matched = ids.iter().zip(output).take_while(|(a, b)| a == b).count();
+    (matched + 1).min(output.len()).min(budget)
+}
+
+#[test]
+fn flash_slots_bounds_correction_and_tail() {
+    let ids = [1, 2, 3, 4, 5];
+    assert_eq!(flash_slots(&ids, &[0, 2, 3], 6), 1);
+    assert_eq!(flash_slots(&ids, &[1, 0, 3], 6), 2);
+    assert_eq!(flash_slots(&ids, &[1, 2], 6), 2);
+    assert_eq!(flash_slots(&ids, &[1, 2, 3, 4, 5, 6], 6), 6);
+    assert_eq!(flash_slots(&ids, &ids, 4), 4);
+}
 
 // Position i of the target scores guess i. Keep that position to
 // provide a correction, even when the draft has a weak suffix.
@@ -7324,6 +7344,7 @@ impl Model {
         let mut learned_resume = 0;
         let mut pause = LearnedPause::default();
         let mut skipped = 0;
+        let mut flash_trace = Vec::new();
         let trace = std::env::var("QROX_DRAFT_TRACE").as_deref() == Ok("1");
         let mut resume = prompt + if guard { 3 } else { 0 };
         // No learned query can run before resume. Exclude positions
@@ -7478,6 +7499,7 @@ impl Model {
             let mut mtp_cost_index = None;
             let mut proposal_elapsed = Duration::ZERO;
             let mut margins = [0.; 5];
+            let mut flash_ids = None;
             let mut budget = 6;
             let mut budgets = [6; N];
             let mut width = 6;
@@ -7777,6 +7799,9 @@ impl Model {
                                 clock = clock.map(|_| Instant::now());
                             } else {
                                 learned_batch = true;
+                                if trace && N == 1 && execution.mtp == 0 {
+                                    flash_ids = Some(ids);
+                                }
                                 predictions = Some(vec![ids]);
                             }
                         }
@@ -8080,6 +8105,7 @@ impl Model {
             // Only the FFN for the unreachable suffix can be elided. Limit
             // this mask to this pass so it cannot affect replay or prefill.
             let mut tile_execution = execution;
+            let full_budget = budget;
             if N == 1
                 && learned_batch
                 && width == 6
@@ -8089,12 +8115,21 @@ impl Model {
             {
                 // Keep the six-row draft and rollback journal. Limit both
                 // the target computation and the number of commit slots.
-                let cap = if execution.dflash_cap3 { budget.min(3) } else { budget };
+                let cap = if execution.dflash_cap2 {
+                    budget.min(2)
+                } else if execution.dflash_cap3 {
+                    budget.min(3)
+                } else {
+                    budget
+                };
                 budget = draft_live(margins, cap);
                 tile_execution.verify_live = budget;
                 if trace {
                     println!("draft_live={budget}");
                 }
+            }
+            if let Some(ids) = flash_ids {
+                flash_trace.push((pos + 1, ids, full_budget, budget));
             }
             // A short MTP draft only fills the leading columns. The others hold
             // padding, so they need neither experts nor vocabulary scores.
@@ -8846,6 +8881,18 @@ impl Model {
         }
         if let Some(d) = draft {
             d.report();
+            if !flash_trace.is_empty() {
+                let mut slots = [0usize; 7];
+                let (mut used, mut wasted, mut lost) = (0, 0, 0);
+                for (start, ids, full, live) in flash_trace {
+                    let possible = flash_slots(&ids, &seq[0][start..], full);
+                    slots[possible] += 1;
+                    used += possible.min(live);
+                    wasted += live.saturating_sub(possible);
+                    lost += possible.saturating_sub(live);
+                }
+                println!("dflash_used={used} wasted={wasted} clipped={lost} slots={slots:?}");
+            }
             if execution.margin_guard || execution.skip_weak_first {
                 println!("draft_margin_skips={skipped}");
             }
