@@ -293,6 +293,26 @@ jobs:
               diff -u "$dir/plain.ids" "$dir/$mode.ids"
               if [[ "$mode" == twoseed1 ]]; then grep -q '^mtp_outcome=history_' "$dir/$mode.log"; fi
             done
+            if [[ "${{ inputs.mtp_seed }}" == true ]]; then
+              # Separate correctness test. Prepend a misleading continuation
+              # to force rollback after an accepted MTP seed. Never time this
+              # as a throughput workload, since it uses the warmup output.
+              python3 - "$dir" <<'PY'
+            import json, sys
+            from pathlib import Path
+            root = Path(sys.argv[1])
+            prompt = list(map(int, (root / 'input').read_text().split()))
+            generated = json.loads((root / 'plain.ids').read_text().split('ids=')[1])
+            trap = prompt[-4:] + generated[:3] + [20000, 20001, 20002, 20003]
+            (root / 'trap').write_text(' '.join(map(str, trap + prompt)) + '\n')
+            PY
+              export QROX_PREDICT=40
+              unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE
+              target/release/qrox "$model" --generate "$dir/trap" > "$dir/trap-plain.log"
+              QROX_MTP="$model" QROX_MTP_HISTORY_TAIL=1 QROX_MTP_DRAFT=1 QROX_MTP_COARSE=2 target/release/qrox "$model" --generate "$dir/trap" > "$dir/trap-seed.log"
+              diff -u <(grep '^seq=0 ids=' "$dir/trap-plain.log") <(grep '^seq=0 ids=' "$dir/trap-seed.log")
+              grep '^mtp_outcome=history_reject ' "$dir/trap-seed.log"
+            fi
             exit 0
           fi
           if [[ "${{ inputs.mtp_history }}" == true ]]; then
