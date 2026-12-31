@@ -2351,6 +2351,8 @@ impl Layer {
             let selected = match live {
                 [a, b] if short => self.router.live(x, &[*a, *b]),
                 [a, b, c] if short => self.router.live(x, &[*a, *b, *c]),
+                [a, b, c, d] if short => self.router.live(x, &[*a, *b, *c, *d]),
+                [a, b, c, d, e] if short => self.router.live(x, &[*a, *b, *c, *d, *e]),
                 _ => {
                     let top = self.choose(x);
                     live.iter().map(|&i| top[i]).collect()
@@ -2797,6 +2799,14 @@ fn router_rows_preserve_top_eight_and_probabilities() {
                         router.live(x.each_ref(), &[i, j, k]),
                         [expected[i], expected[j], expected[k]]
                     );
+                    for l in k + 1..6 {
+                        let four = [i, j, k, l];
+                        assert_eq!(router.live(x.each_ref(), &four), four.map(|p| expected[p]));
+                        for m in l + 1..6 {
+                            let five = [i, j, k, l, m];
+                            assert_eq!(router.live(x.each_ref(), &five), five.map(|p| expected[p]));
+                        }
+                    }
                 }
             }
         }

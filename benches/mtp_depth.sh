@@ -92,11 +92,26 @@ case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_
     *) exit 2 ;;
 esac
 export QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
-export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_GDN_PREFIX=1
+case ${QROX_COMPARE_MTP_ROUTER:-0} in
+    0) export QROX_LIVE_ROUTER=1 ;;
+    3|4)
+        [[ $expected == 6 ]] || exit 2
+        expected=8
+        d=$QROX_COMPARE_MTP_ROUTER
+        export QROX_MTP_DRAFT=0,$d,$d,$d,$d,$d,$d,$d,$d
+        export QROX_MTP_FIRST_PCT=0 QROX_MTP_PREFIX_PCT=0 QROX_MTP_KEEP_PCT=0
+        export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
+        export QROX_LIVE_ROUTER=0,0,1,1,0,1,0,0,1
+        ;;
+    *) exit 2 ;;
+esac
+export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_GDN_PREFIX=1
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
 bash "$(dirname "$0")/check_greedy.sh" "$log"
 awk -v expected="$expected" -v count="$QROX_PREDICT" -v check="${QROX_COMPARE_KEEP_PCT:-0}" '
 BEGIN {
+    split(ENVIRON["QROX_LIVE_ROUTER"], modes, ",")
+    router = ENVIRON["QROX_COMPARE_MTP_ROUTER"] + 0
     head = ENVIRON["QROX_COMPARE_HEAD_COLUMNS"] == "2"
     split(ENVIRON["QROX_MTP_HEAD_MIX"], mix, ",")
     inputs = ENVIRON["QROX_COMPARE_MTP_INPUTS"] == "1"
@@ -104,6 +119,9 @@ BEGIN {
     split(ENVIRON["QROX_MTP_FIRST_PCT"], first, ",")
     split(ENVIRON["QROX_MTP_KEEP_PCT"], keep, ",")
     split(ENVIRON["QROX_MTP_PREFIX_PCT"], prefix, ",")
+}
+router && /^live_mix=/ {
+    if ($2 != "live_router=" (modes[++rc] ? "true" : "false")) bad = 1
 }
 check && /^mtp_keep_pct=/ { if ($0 != "mtp_keep_pct=" keep[++kc]) bad = 1 }
 check && /^mtp_prefix_pct=/ { if ($0 != "mtp_prefix_pct=" prefix[++pc]) bad = 1 }
@@ -134,6 +152,7 @@ check == 5 && /^mtp_calls=/ {
     verified = skipped = hits = missed = 0
 }
 /^mtp_depth=/ {
+    if (router && $1 == "mtp_depth=" router) routed++
     for (i=2; i<=NF; ++i) {
         split($i, kv, "=")
         if (kv[1] == "committed") committed += kv[2]
@@ -166,10 +185,11 @@ inputs && /^mtp_skipped_inputs=/ {
 }
 /^threads=/ { runs++ }
 END {
+    if (router && (routed != expected || rc != 9)) exit 1
     if (head && mixes != 8) exit 1
     if (inputs && trims != 4) exit 1
     if (check == 5 && (fc != 9 || score_reports != expected || bypass_reports != expected)) exit 1
     if (n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"

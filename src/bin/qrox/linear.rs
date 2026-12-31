@@ -937,9 +937,17 @@ impl<A: Attention> Linear<A> {
         #[cfg(feature = "runtime")]
         if crate::parallel::active() {
             if let Schedule::Tail { finished, .. } = _schedule {
-                let live: Vec<_> = (0..6).filter(|&i| !finished[i]).collect();
-                let y = self.ffn.grouped_live(f.each_ref().map(|b| &b.input), &live);
-                for (i, row) in live.into_iter().zip(y) {
+                let mut lanes = [0; 6];
+                let mut count = 0;
+                for (i, done) in finished.iter().enumerate() {
+                    if !done {
+                        lanes[count] = i;
+                        count += 1;
+                    }
+                }
+                let live = &lanes[..count];
+                let y = self.ffn.grouped_live(f.each_ref().map(|b| &b.input), live);
+                for (&i, row) in live.iter().zip(y) {
                     f[i].combine(res[i].borrow_mut(), &row);
                 }
                 return;
