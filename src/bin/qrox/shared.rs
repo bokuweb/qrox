@@ -565,6 +565,42 @@ fn even_block(x: &[f32; 32]) -> Block {
     }
 }
 
+// Previous AVX-512 sequence, retained only for same-host comparisons.
+#[cfg(all(test, target_arch = "x86_64", target_feature = "avx512f"))]
+fn magnitude_quant(x: &[f32; 32]) -> Block {
+    let d = peak(x) / 127.;
+    let inv = if d == 0. { 0. } else { d.recip() };
+    let values = unsafe {
+        use core::arch::x86_64::*;
+        if !inv.is_finite() {
+            return scalar_quant(x);
+        }
+        let mut q = [0i8; 32];
+        for j in [0, 16] {
+            let v = _mm512_mul_ps(_mm512_loadu_ps(x.as_ptr().add(j)), _mm512_set1_ps(inv));
+            // Fraction relative to the truncated magnitude avoids rounding
+            // the float immediately below 0.5 up to 1.0.
+            let a = _mm512_abs_ps(v);
+            let base = _mm512_cvttps_epi32(a);
+            let rem = _mm512_sub_ps(a, _mm512_cvtepi32_ps(base));
+            let up = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(rem, _mm512_set1_ps(0.5));
+            let mag = _mm512_mask_add_epi32(base, up, base, _mm512_set1_epi32(1));
+            let neg = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(v, _mm512_setzero_ps());
+            let signed = _mm512_mask_sub_epi32(mag, neg, _mm512_setzero_si512(), mag);
+            let valid = _mm512_cmp_ps_mask::<_CMP_ORD_Q>(v, v);
+            _mm_storeu_si128(
+                q.as_mut_ptr().add(j).cast(),
+                _mm512_cvtsepi32_epi8(_mm512_maskz_mov_epi32(valid, signed)),
+            );
+        }
+        q
+    };
+    Block {
+        scale: scale_bits(d).to_le_bytes(),
+        values,
+    }
+}
+
 #[test]
 fn signed_remainder_matches_scalar_q8() {
     for k in 0..128 {
@@ -610,7 +646,11 @@ fn profile_even_block() {
     let input: Vec<[f32; 32]> = (0..512)
         .map(|k| std::array::from_fn(|i| ((i * 53 + k * 17) as f32).sin()))
         .collect();
-    for mode in ["fast", "scalar_even", "even", "even", "scalar_even", "fast"] {
+    for mode in ["fast", "magnitude", "scalar_even", "even", "even", "scalar_even", "magnitude", "fast"] {
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+        if mode == "magnitude" {
+            continue;
+        }
         let start = Instant::now();
         for _ in 0..2000 {
             for x in &input {
@@ -625,6 +665,8 @@ fn profile_even_block() {
                         }
                     }
                     "even" => even_block(x),
+                    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+                    "magnitude" => magnitude_quant(x),
                     _ => fast_quant(x),
                 });
             }
