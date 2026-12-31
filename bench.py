@@ -10,6 +10,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 
 
+def packed_widths():
+    value = os.getenv("QROX_Q8_PACKED_BATCH", "")
+    if value == "1":
+        return {7, 8}
+    return set(map(int, value)) if re.fullmatch("[2-8]+", value) else set()
+
+
 def measure(variant, config, threads):
     model = config.model
     context = max(4096, max(config.parallel) * (config.prompt + config.generate + 256))
@@ -37,11 +44,12 @@ def measure(variant, config, threads):
     # Announcements are emitted once per process and shape, across all trials.
     active = {(int(b), int(k)) for b, k in re.findall(
         r"qrox: Rust Qwen Q8 dense active \(([78]) columns\) width=(\d+)", p.stdout)}
-    packed_active = set(map(int, re.findall(r"qrox: Rust packed Q8 active \(([78]) columns\)", p.stdout)))
+    packed_active = set(map(int, re.findall(r"qrox: Rust packed Q8 active \(([2-8]) columns\)", p.stdout)))
     for row in rows:
         b = row["pl"]
         row["packed_batch_observed"] = b in packed_active
-        if variant == "qrox" and config.require_packed_batch and b in (7, 8) and b not in packed_active:
+        row["packed_batch_requested"] = variant == "qrox" and b in packed_widths()
+        if config.require_packed_batch and row["packed_batch_requested"] and b not in packed_active:
             raise RuntimeError(f"No Rust packed Q8 activation for {b} columns. Check layout and VNNI.")
         flag = {7: "QROX_Q8_SEVEN", 8: "QROX_Q8_EIGHT"}.get(b)
         requested = variant == "qrox" and flag is not None and os.getenv(flag) == "1"
@@ -67,10 +75,10 @@ def main():
     parser.add_argument("--require-qwen-q8", action="store_true",
                         help="Require activation logs for both input widths at each requested Qwen batch size")
     parser.add_argument("--require-packed-batch", action="store_true",
-                        help="Require Rust packed Q8 activation at each requested batch size of 7 or 8")
+                        help="Require Rust packed Q8 activation for each selected width in --parallel")
     a = parser.parse_args()
-    if a.require_packed_batch and (os.getenv("QROX_Q8_PACKED_BATCH") != "1" or not {7, 8}.intersection(a.parallel)):
-        parser.error("Enable QROX_Q8_PACKED_BATCH=1 and include 7 or 8 in --parallel")
+    if a.require_packed_batch and not packed_widths().intersection(a.parallel):
+        parser.error("Select widths with QROX_Q8_PACKED_BATCH and include them in --parallel")
     if a.require_qwen_q8 and not any(b in a.parallel and os.getenv(key) == "1"
             for b, key in [(7, "QROX_Q8_SEVEN"), (8, "QROX_Q8_EIGHT")]):
         parser.error("Enable QROX_Q8_SEVEN=1 or QROX_Q8_EIGHT=1 and include its batch size")

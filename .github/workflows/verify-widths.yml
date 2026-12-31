@@ -6,6 +6,11 @@ on:
         description: Compare Rust packed Q8 against the existing packed kernel on EPYC
         type: boolean
         default: false
+      packed_widths:
+        description: Columns to test with packed_batch
+        type: choice
+        options: ['78', '23456', '2345678']
+        default: '78'
       seven:
         description: Profile seven active Qwen sequences on EPYC
         type: boolean
@@ -41,22 +46,33 @@ jobs:
         with:
           persist-credentials: false
       - name: Measure verification widths
+        env:
+          PACKED_WIDTHS: ${{ inputs.packed_widths }}
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.packed_batch }}" == true ]]; then
             grep -q 'AMD EPYC' /proc/cpuinfo || exit 0
             ./build.sh --dense-only
-            export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_STREAM_PACKED_BATCH=23456
+            export QROX_Q8=1 QROX_CONTIGUOUS=1 QROX_STREAM=1 QROX_STREAM_PACKED_BATCH="$PACKED_WIDTHS"
             for mode in 0 "$QROX_STREAM_PACKED_BATCH"; do
               export QROX_Q8_PACKED_BATCH=$mode
               QROX_STREAM_DUMP=build/out-$mode build/dense 4 11 2>&1 | tee build/mode-$mode.log
               QROX_STREAM_SHAPES=1 build/dense 4 7
             done
-            for width in 2 3 4 5 6; do
+            for ((i=0; i<${#PACKED_WIDTHS}; i++)); do
+              width=${PACKED_WIDTHS:i:1}
               grep -q "Rust packed Q8 active ($width columns)" "build/mode-$QROX_STREAM_PACKED_BATCH.log"
             done
             cmp build/out-0 "build/out-$QROX_STREAM_PACKED_BATCH"
+            # Exercise shared tails, compact tiles and the paired layout.
+            export QROX_STREAM_SMALL=1 QROX_Q8_BATCH_QUANT=1 QROX_Q8_HALF=compact
+            for pair in 0 1; do
+              for mode in 0 "$PACKED_WIDTHS"; do
+                QROX_Q8_PAIR=$pair QROX_Q8_PACKED_BATCH=$mode QROX_STREAM_DUMP=build/check-$mode build/dense 7 1
+              done
+              cmp build/check-0 "build/check-$PACKED_WIDTHS"
+            done
             exit 0
           fi
           if [[ "${{ inputs.seven }}" == true ]]; then

@@ -947,6 +947,6 @@ pub(in crate::q8) unsafe fn packed_batch(
         6 => project!(6),
         7 => project!(7),
         8 => project!(8),
-        _ => unreachable!(),
+        _ => return,
     }
 }
