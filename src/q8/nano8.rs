@@ -1346,6 +1346,15 @@ fn profile_single_slices() {
 pub(super) mod dot16;
 pub(super) mod head16;
 
+pub(super) unsafe fn qwen_eight(
+    w: &[Block],
+    x: &[[Block; 64]; 8],
+    y: *mut f32,
+    stride: usize,
+) {
+    paired_impl::<1, 8, 64, 0>(w, x, y, stride);
+}
+
 #[test]
 #[ignore = "synthetic Qwen Q8, one worker"]
 fn profile_qwen_eight() {

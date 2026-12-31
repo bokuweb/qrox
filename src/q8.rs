@@ -2136,7 +2136,7 @@ pub unsafe extern "C" fn qrox_nano_wide(
         || stride > 262144
         || !(1..=64).contains(&columns)
         || (columns > 8 && blocks != 96)
-        || !matches!(blocks, 24 | 48 | 96 | 128 | 384)
+        || !(matches!(blocks, 24 | 48 | 96 | 128 | 384) || (blocks == 64 && columns == 8))
     {
         return;
     }
@@ -2224,6 +2224,16 @@ pub unsafe extern "C" fn qrox_nano_wide(
         6 => project::<6>(weights, inputs, y, stride, blocks, n),
         7 => project::<7>(weights, inputs, y, stride, blocks, n),
         8 => {
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            if blocks == 64 {
+                return nano8::qwen_eight(weights, &*x.cast::<[[Block; 64]; 8]>(), y, stride);
+            }
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512vnni",

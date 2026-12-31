@@ -2,6 +2,10 @@ name: Q8 speculative verification widths
 on:
   workflow_dispatch:
     inputs:
+      eight:
+        description: Compare Qwen eight-column decode with unmodified ggml dispatch
+        type: boolean
+        default: false
       batch:
         description: Compare native batch decode against ordinary and packed Q8 on EPYC
         type: boolean
@@ -32,6 +36,14 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.eight }}" == true ]]; then
+            ./build.sh --verify-only
+            export QROX_STREAM=1 QROX_STREAM_EIGHT=1
+            build/dense 4 11 2>&1 | tee build/eight.log
+            grep -q 'Rust Qwen Q8 dense active' build/eight.log
+            build/dense 2 9
+            exit 0
+          fi
           if [[ "${{ inputs.batch }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
             ./build.sh --verify-only
