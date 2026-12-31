@@ -11,6 +11,13 @@ export QROX_THREADS=$threads,$threads,$threads,$threads,$threads,$threads
 export QROX_DFLASH="$drafter" QROX_DFLASH_ENABLE=0,1,1,1,1,0
 export QROX_DFLASH_REJECT_HEAD=0,0,1,1,0,0 QROX_DFLASH_BACKOFF=0
 export QROX_DRAFT_TRACE=1 QROX_MTP_REJECT_HEAD=0 QROX_DRAFT_TRIM=0
+trim=${QROX_COMPARE_DFLASH_TRIM:-0}
+[[ $trim == 0 || $trim == 1 ]] || exit 2
+if [[ $trim == 1 ]]; then
+    export QROX_DFLASH_REJECT_HEAD=0,1,1,1,1,0 QROX_DRAFT_TRIM=0,0,1,1,0,0
+    export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1
+    export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1
+fi
 export QROX_TILED_HEAD=1 QROX_HEAD_PANEL6=0 QROX_HEAD_COARSE=0
 export QROX_DRAFT_HEAD_COLUMNS=1 QROX_DRAFT_MARGIN=0 QROX_DRAFT_RATE=0
 dir=$(mktemp -d)
@@ -18,7 +25,7 @@ trap 'rm -rf "$dir"' EXIT
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$dir/log"
 # Do not emit prompts or generated IDs. Keep per-trial sums separate from
 # wall time because a short final suffix may use ordinary decoding.
-awk -v count="$QROX_PREDICT" '
+awk -v trim="$trim" -v count="$QROX_PREDICT" '
 function fail(msg) {print msg > "/dev/stderr"; bad=1; exit 1}
 function val(name,   i,p) {
     for (i=1;i<=NF;i++) {
@@ -36,8 +43,10 @@ function val(name,   i,p) {
     logits+=val("logits_ms")
     recovery+=val("recovery_ms")
 }
+/^mtp_expert_split=/ {printf "trial=%d %s\n", trial-1, $0}
 /^reject_head_calls=/ {seen++; skipped=val("skipped_rows")}
-/^trimmed_head_width=6 / {scans=val("calls")}
+/^draft_live=/ {live++; positions+=val("draft_live")}
+/^trimmed_head_width=/ {scans+=val("calls")}
 /^threads=/ {
     if (val("batch")!=1 || val("predicted")!=count) fail("unexpected generation size")
     tps=val("per_seq_tps")
@@ -46,14 +55,16 @@ function val(name,   i,p) {
     if (!trial) ref=$0
     if (ref!=$0 || !tps) fail("reference mismatch or missing speed")
     cut=(trial==2 || trial==3)
-    if (trial==1) baseline=keeps
+    if (trial==1 || (trim && trial==2)) baseline[trim && cut]=keeps
     plain=(trial==0 || trial==5)
-    if ((!plain && (!calls || keeps!=baseline)) || (plain && calls)) fail("draft schedule mismatch")
-    if (seen!=cut || (cut && scans!=calls)) fail("unexpected verification path")
-    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d\n",trial,(plain?"plain":cut?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped
+    if ((!plain && (!calls || keeps!=baseline[trim && cut])) || (plain && calls)) fail("draft schedule mismatch")
+    if (live!=(trim && cut ? calls : 0)) fail("unexpected draft trim schedule")
+    reject=!plain && (trim || cut)
+    if (seen!=reject || (reject && scans!=calls)) fail("unexpected verification path")
+    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d\n",trial,(plain?"plain":trim && cut?"trim":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls)
     trial++
     keeps=""
-    seen=scans=skipped=calls=committed=draft=target=logits=recovery=tps=0
+    live=positions=seen=scans=skipped=calls=committed=draft=target=logits=recovery=tps=0
 }
 END {if (!bad && trial!=6) fail("missing trials")}
 ' "$dir/log"

@@ -1061,8 +1061,14 @@ pub fn run(
         (_, Ok("2")) => SharedRows::Local,
         _ => return Err(invalid()),
     };
-    let live_split = use_mtp && flags("QROX_MTP_SPLIT", "0")? == [true];
-    let group_split = match (use_mtp, std::env::var("QROX_MTP_GROUP_SPLIT").as_deref()) {
+    // A trimmed DFlash tile uses the same grouped_live expert dispatcher.
+    // Share its controls only when explicitly requested, so inherited MTP
+    // settings cannot affect ordinary DFlash runs.
+    let split_controls = use_mtp
+        || (!six && learned.contains(&true) && trim_draft.contains(&true)
+            && flags("QROX_DFLASH_MTP_EXPERTS", "0")? == [true]);
+    let live_split = split_controls && flags("QROX_MTP_SPLIT", "0")? == [true];
+    let group_split = match (split_controls, std::env::var("QROX_MTP_GROUP_SPLIT").as_deref()) {
         (false, _) | (_, Err(std::env::VarError::NotPresent)) | (_, Ok("0")) => 0,
         (_, Ok("2")) if live_split => 2,
         (_, Ok("4")) if live_split => 4,
@@ -1070,7 +1076,7 @@ pub fn run(
     };
     let split_tail = live_split && flags("QROX_MTP_SPLIT_TAIL", "0")? == [true];
     let stack_pair = group_split == 4 && flags("QROX_MTP_STACK_PAIR", "0")? == [true];
-    let live_profile = use_mtp && flags("QROX_PROFILE_MTP_EXPERTS", "0")? == [true];
+    let live_profile = split_controls && flags("QROX_PROFILE_MTP_EXPERTS", "0")? == [true];
     let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
     let mtp = if use_mtp {
         Some(mtp::Weights::load(mtp_path.unwrap())?)

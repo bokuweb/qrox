@@ -821,3 +821,32 @@ M1 Pro、実モデル Q4_K_M、各入力で通常→従来→打ち切り→打�
 story では各試行約1025万行分の列計算を省略。variable では全候補が通るため省略なし。
 初回と最後の通常生成に大きな差があり、別の story 試行では従来平均8.99、打ち切り平均8.91 tok/s
 （語彙採点178→96 ms）。全体の高速化は未確認。これらは AMD Q6 の推定には使わない。
+
+### 確信度による検証位置の削減と Expert 分割
+
+`QROX_COMPARE_DFLASH_TRIM=1` で、通常生成、全位置、短縮、短縮、全位置、
+通常生成の順に実行する。両方の DFlash 条件で語彙の早期打ち切りを有効にする。
+全試行の出力 ID に加え、同設定内で各回の確定数も照合する。positions は
+提案の検証対象位置数で、通常生成で処理した末尾を含まない。
+
+```sh
+QROX_COMPARE_DFLASH_TRIM=1 QROX_DFLASH_MTP_EXPERTS=1 QROX_PROFILE_MTP_EXPERTS=1 \
+QROX_MMAP_Q8=1 QROX_THREADS=4 QROX_PREDICT=24 \
+bash benches/dflash_single.sh "$model" "$drafter" profiles/m1-qwen4/story.ids
+```
+
+分割条件では上のコマンドに `QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
+QROX_MTP_STACK_PAIR=1 QROX_MTP_SPLIT_TAIL=1` を追加する。
+`QROX_DFLASH_MTP_EXPERTS=1` は単独 DFlash の短縮時に MTP の分割設定と
+計測を使えるようにする。MTP 重みは不要。既定では無効。
+
+M1 Pro、実モデル Q4、story の24出力、分割なし・あり・あり・なしの順。
+各プロセスで通常生成と一致。各条件の中央値を示す。通常生成は最後の試行のみ。
+
+| 分割 | 全位置 tok/s | 短縮 tok/s | 短縮時の Expert dispatch ms | 通常生成 tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| なし | 9.39 | 14.40 | 233 | 14.86 |
+| あり | 8.06 | 12.85 | 288 | 15.73 |
+
+全位置は10回で60位置、短縮は11回で24位置を検証し、ともに18トークン確定。
+短縮の分割なしでも12.06〜15.43 tok/sと振れた。AMD Q6 の標準版比は未測定。
