@@ -9,7 +9,7 @@ use crate::shared::Shared;
 use qrox::q8;
 use rayon::prelude::*;
 const H: usize = 2048;
-const V: usize = 248320;
+pub(super) const V: usize = 248320;
 const LAYER: u32 = 40;
 /// The layer has no calibrated margins. Pass every margin threshold instead.
 pub(super) const UNSCORED: [f32; 5] = [1e6; 5];
@@ -288,6 +288,7 @@ impl Weights {
         model: &Model,
         x: &Residual,
         pages: Option<&[Page]>,
+        extra: &[usize],
         rank_gap: bool,
         prefix: Option<&mut f32>,
         candidates: Option<&mut Vec<usize>>,
@@ -300,25 +301,26 @@ impl Weights {
             .iter()
             .map(crate::shared::quant)
             .collect();
-        if let Some(prefix) = prefix {
-            let Some(crate::coarse::Proposal::Two(shortlist)) = model.mtp_coarse.as_ref() else {
-                return Err(invalid());
+        if let (None, Some(crate::coarse::Proposal::Two(shortlist))) =
+            (pages, model.mtp_coarse.as_ref())
+        {
+            let (id, gap, probability) = if prefix.is_some() {
+                shortlist.scan::<true, true, false>(&model.out.blocks, &q, None, extra)?
+            } else if rank_gap {
+                shortlist.scan::<true, false, false>(&model.out.blocks, &q, None, extra)?
+            } else {
+                shortlist.scan::<false, false, false>(&model.out.blocks, &q, candidates, extra)?
             };
-            let (id, gap, probability) = shortlist.score::<true, true>(&model.out.blocks, &q)?;
-            *prefix *= probability;
-            return Ok((id, Some(gap)));
+            let scored = rank_gap || prefix.is_some();
+            if let Some(p) = prefix {
+                *p *= probability;
+            }
+            return Ok((id, scored.then_some(gap)));
         }
-        // Packed heads may own the only copy of the vocabulary matrix.
+        if prefix.is_some() {
+            return Err(invalid());
+        }
         if let (None, Some(head)) = (pages, model.mtp_coarse.as_ref()) {
-            if rank_gap {
-                if let crate::coarse::Proposal::Two(shortlist) = head {
-                    let (id, gap) = shortlist.rank::<true>(&model.out.blocks, &q)?;
-                    return Ok((id, Some(gap)));
-                }
-            }
-            if let (Some(ids), crate::coarse::Proposal::Two(shortlist)) = (candidates, head) {
-                return shortlist.with_candidates(&model.out.blocks, &q, ids).map(|id| (id, None));
-            }
             return head.propose(&model.out.blocks, &q).map(|id| (id, None));
         }
         match pages {
@@ -600,6 +602,14 @@ impl State {
         self.advance(w, &model.idx, r, tokens, pos)?;
         let start = Instant::now();
         let pages = draft_rows(w.vocab, &tokens[..=pos], w.sparse_history);
+        let (extra, rows) = match model.mtp_coarse.as_ref() {
+            Some(crate::coarse::Proposal::Two(head)) if pages.is_none() => {
+                let extra = head.history_tiles(&tokens[..=pos]);
+                let rows = head.rows(&extra);
+                (extra, rows)
+            }
+            _ => (Vec::new(), V),
+        };
         let mut head = Duration::ZERO;
         let mut prefix = 1.;
         let mut first = true;
@@ -624,6 +634,7 @@ impl State {
                     model,
                     x,
                     pages.as_deref(),
+                    &extra,
                     rank_gap,
                     (confidence.tail_enabled() || (first && confidence.first > 0.))
                         .then_some(&mut prefix),
@@ -661,7 +672,7 @@ impl State {
             * pages
                 .as_ref()
                 .filter(|_| !model.out.blocks.is_empty())
-                .map_or(V, |p| {
+                .map_or(rows, |p| {
                     p.iter().map(|page| page.mask.count_ones() as usize).sum()
                 });
         self.calls += 1;

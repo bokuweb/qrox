@@ -1141,6 +1141,11 @@ pub fn run(
         Ok("2") => 2,
         _ => return Err(invalid()),
     };
+    let coarse_rows = std::env::var("QROX_MTP_COARSE_ROWS")
+        .unwrap_or_else(|_| mtp::V.to_string())
+        .split(',')
+        .map(|v| v.parse::<usize>().map_err(|_| invalid()))
+        .collect::<io::Result<Vec<_>>>()?;
     let use_mtp = mtp_draft.iter().any(|&n| n > 0);
     if use_mtp && (six || mtp_path.is_none() || learned.contains(&true)) {
         return Err(io::Error::new(
@@ -2013,6 +2018,15 @@ pub fn run(
                 head.bytes()
             );
             model.mtp_coarse = Some(head);
+        }
+        if mtp > 0 {
+            let rows = coarse_rows[round % coarse_rows.len()];
+            if let Some(crate::coarse::Proposal::Two(head)) = model.mtp_coarse.as_mut() {
+                head.set_rows(rows)?;
+                println!("mtp_coarse_prefix_rows={rows}");
+            } else if rows != mtp::V {
+                return Err(invalid());
+            }
         }
         let coarse = coarse_heads[round % coarse_heads.len()];
         if coarse.is_some() && (stripe || !execution.tiled_head) {
