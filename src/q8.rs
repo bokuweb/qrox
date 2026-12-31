@@ -990,7 +990,16 @@ pub fn matvec_columns<const N: usize>(
     inputs: &[Block],
     out: &mut [[f32; N]],
 ) -> bool {
-    if N == 0 {
+    matvec_prefix::<N, N>(matrix, inputs, out)
+}
+
+/// Write only the first N columns, leaving journal padding untouched.
+pub fn matvec_prefix<const N: usize, const STRIDE: usize>(
+    matrix: &[Block],
+    inputs: &[Block],
+    out: &mut [[f32; STRIDE]],
+) -> bool {
+    if N == 0 || N > STRIDE {
         return false;
     }
     let n = inputs.len() / N;
@@ -998,7 +1007,7 @@ pub fn matvec_columns<const N: usize>(
         return false;
     }
     for (w, dst) in matrix.chunks_exact(n).zip(out) {
-        rows::<N>(inputs, w, dst);
+        rows::<N>(inputs, w, &mut dst[..N]);
     }
     true
 }
@@ -1110,6 +1119,19 @@ mod tests {
         x[0].values = [-128; 32];
         let mut y = [[0.; 6]; 7];
         assert!(matvec6(&w, &x, &mut y));
+        let mut padded = [[17.; 6]; 7];
+        assert!(matvec_prefix::<2, 6>(&w, &x[..10], &mut padded));
+        for (a, b) in padded.iter().zip(y) {
+            assert_eq!(a[..2], b[..2]);
+            assert_eq!(a[2..], [17.; 4]);
+        }
+        assert!(matvec_prefix::<3, 6>(&w, &x[..15], &mut padded));
+        for (a, b) in padded.iter().zip(y) {
+            assert_eq!(a[..3], b[..3]);
+            assert_eq!(a[3..], [17.; 3]);
+        }
+        assert!(!matvec_prefix::<7, 6>(&w, &w, &mut padded));
+        assert!(!matvec_prefix::<3, 6>(&w, &x[..14], &mut padded));
         #[cfg(any(
             all(target_arch = "aarch64", target_feature = "dotprod"),
             all(

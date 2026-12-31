@@ -1753,6 +1753,9 @@ impl Layer {
                 &self.out.blocks
             };
             if !w.is_empty() {
+                if self.direct_prefix(live) {
+                    return crate::parallel::project_prefix(w, x, y, live);
+                }
                 fn project<const N: usize>(
                     w: &[qrox::q8::Block],
                     x: &[qrox::q8::Block],
@@ -1799,6 +1802,15 @@ impl Layer {
         self.mapped_steps(caches, xs, slots, live, live)
     }
 
+    #[cfg(feature = "runtime")]
+    fn direct_prefix(&self, live: usize) -> bool {
+        (2..=3).contains(&live)
+            && crate::parallel::GDN_PREFIX.get()
+            && crate::parallel::TAIL_ROWS.get()[live - 2] == 0
+            && !self.qkvz.blocks.is_empty()
+            && !self.out.blocks.is_empty()
+    }
+
     // Keep the journal layout independent from the recurrent scan width.
     // The comparison benchmark can still run six steps with live projections.
     fn mapped_steps(
@@ -1824,7 +1836,15 @@ impl Layer {
             assert!(caches[0].projected.is_empty() && caches[0].recorded == 0);
             caches[0].recorded = steps;
         }
-        let blocks = xs
+        #[cfg(feature = "runtime")]
+        let columns = if steps == live && self.direct_prefix(live) {
+            live
+        } else {
+            6
+        };
+        #[cfg(not(feature = "runtime"))]
+        let columns = 6;
+        let blocks = xs[..columns]
             .as_flattened()
             .as_chunks::<32>()
             .0
@@ -1834,6 +1854,11 @@ impl Layer {
         let mut bas = [[0.; 6]; 64];
         let mut qkvzs = vec![[0.; 6]; 12288];
         let project_inputs = |ba: &mut [[f32; 6]; 64], qkv: &mut [[f32; 6]]| {
+            #[cfg(feature = "runtime")]
+            if columns < 6 {
+                crate::parallel::project_prefix(&self.ba.blocks, &blocks, ba, live);
+                return self.project_live(true, &blocks, qkv, live);
+            }
             assert!(matvec6(&self.ba.blocks, &blocks, ba));
             self.project_live(true, &blocks, qkv, live);
         };

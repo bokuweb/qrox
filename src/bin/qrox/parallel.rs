@@ -101,6 +101,7 @@ pub(super) fn single_kernel() -> fn(&[Block], &[Block], &mut [f32]) -> bool {
 thread_local! {
     pub static GDN_ALIGN6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static VERIFY_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(64)};
+    pub static GDN_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static TAIL_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     #[cfg(test)]
     static HEAD_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
@@ -1181,6 +1182,17 @@ pub mod vnni {
         zmm * 100 < ymm * 97
     }
 }
+pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usize) {
+    let width = w.len() / out.len();
+    let inputs = &x[..width * live];
+    let kernel = match live {
+        2 => q8::matvec_prefix::<2, 6>,
+        3 => q8::matvec_prefix::<3, 6>,
+        _ => unreachable!(),
+    };
+    assert!(split(w, inputs, out, width, kernel));
+}
+
 pub fn matvec6(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) -> bool {
     #[cfg(all(
         target_arch = "x86_64",

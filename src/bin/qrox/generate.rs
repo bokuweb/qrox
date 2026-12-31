@@ -439,6 +439,7 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let gdn_prefix = flags("QROX_GDN_PREFIX", "0")?;
     let tail_rows = std::env::var("QROX_Q8_TAIL_ROWS")
         .unwrap_or_else(|_| "0".into())
         .split(',')
@@ -1148,7 +1149,8 @@ pub fn run(
             .map_err(io::Error::other)?;
         let score_rows = verify_rows[round % verify_rows.len()];
         let (ref label, tail) = tail_rows[round % tail_rows.len()];
-        println!("q8_tail_rows={label}");
+        let prefix = gdn_prefix[round % gdn_prefix.len()];
+        println!("q8_tail_rows={label} gdn_prefix={prefix}");
         let tasks = q8_tasks[round % q8_tasks.len()];
         println!("q8_tasks={tasks}");
         let single = single_rows[round % single_rows.len()];
@@ -1398,6 +1400,7 @@ pub fn run(
             crate::parallel::VERIFY_ROWS.set(score_rows);
             crate::parallel::Q8_TASKS.set(tasks);
             crate::parallel::TAIL_ROWS.set(tail);
+            crate::parallel::GDN_PREFIX.set(prefix);
             crate::parallel::GDN_ZMM4.set(zmm4);
             crate::parallel::GDN_ALIGN6.set(align6);
             crate::parallel::EXPAND_Q8.set(expand);
