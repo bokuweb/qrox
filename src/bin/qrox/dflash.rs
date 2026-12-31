@@ -970,7 +970,17 @@ impl State {
             ))]
             if let Some((panels, true)) = &model.head16 {
                 let pages = draft_pages(w.vocab, &history[..=pos]);
-                return crate::parallel::vnni::panel_draft(panels, &packed, pages.as_deref());
+                use crate::parallel::vnni::panel_draft;
+                use qrox::q8::Head16;
+                if std::env::var("QROX_DFLASH_HEAD5").as_deref() == Ok("1") {
+                    return panel_draft(Head16::score5, panels, &packed, pages.as_deref());
+                }
+                return panel_draft(
+                    Head16::score6_tile::<4, 16, 3>,
+                    panels,
+                    &packed,
+                    pages.as_deref(),
+                );
             }
             if w.sparse && w.vocab < V {
                 return crate::parallel::draft_sparse(

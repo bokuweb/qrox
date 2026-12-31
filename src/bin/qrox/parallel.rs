@@ -435,23 +435,26 @@ pub mod vnni {
         }
     }
 
-    pub(crate) fn panel_draft(
+    pub(crate) fn panel_draft<const N: usize>(
+        score: fn(&q8::Head16, &[[q8::Single; N]; 64], &mut [[f32; N]; 16]),
         w: &[q8::Head16],
         x: &[Block],
         pages: Option<&[usize]>,
     ) -> std::io::Result<super::DraftScores> {
+        const { assert!(N == 5 || N == 6) }
         if x.len() != 6 * 64 {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        let cols =
-            std::array::from_fn(|i| std::array::from_fn(|j| q8::Single::pack(&x[j * 64 + i])));
-        super::shortlist_rows::<6>(w.len() * 16, pages, |id, rows| {
+        let cols: [[q8::Single; N]; 64] = std::array::from_fn(|i| {
+            std::array::from_fn(|j| q8::Single::pack(&x[(6 - N + j) * 64 + i]))
+        });
+        super::shortlist_rows::<N>(w.len() * 16, pages, |id, rows| {
             // Both full scans and vocabulary pages start on panel boundaries.
             if id % 16 != 0 || rows.len() % 16 != 0 {
                 return false;
             }
             for (panel, dst) in w[id / 16..].iter().zip(rows.chunks_exact_mut(16)) {
-                panel.score6_tile::<4, 16, 3>(&cols, dst.try_into().unwrap());
+                score(panel, &cols, dst.try_into().unwrap());
             }
             true
         })
@@ -473,6 +476,47 @@ pub mod vnni {
             }
             assert_eq!(trial.times, [[100; 4], [wide, 5000, wide, wide]]);
             assert_eq!(trial.next(), expected);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn profile_dflash_panel_head() {
+        let mut seed = 93u32;
+        let mut make = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        let mut block = || Block {
+            scale: [make(), 0x26],
+            values: std::array::from_fn(|_| make() as i8),
+        };
+        let panels = (0..248320 / 16)
+            .map(|_| {
+                let rows = (0..16 * 64).map(|_| block()).collect::<Vec<_>>();
+                q8::Head16::pack(&rows)
+            })
+            .collect::<Vec<_>>();
+        let pool = rayon::ThreadPoolBuilder::new().build().unwrap();
+        for round in 0..7 {
+            let x = (0..384).map(|_| block()).collect::<Vec<_>>();
+            let mut expected = None;
+            for n in [6, 5, 5, 6] {
+                let start = std::time::Instant::now();
+                let result = pool.install(|| match n {
+                    5 => panel_draft(q8::Head16::score5, &panels, &x, None),
+                    _ => panel_draft(q8::Head16::score6_tile::<4, 16, 3>, &panels, &x, None),
+                });
+                let ms = start.elapsed().as_secs_f64() * 1e3;
+                let bits = result
+                    .unwrap()
+                    .map(|row| row.map(|(s, id)| (s.to_bits(), id)));
+                assert_eq!(*expected.get_or_insert(bits), bits);
+                eprintln!(
+                    "head5_ms={ms:.3} round={round} n={n} threads={}",
+                    pool.current_num_threads()
+                );
+            }
         }
     }
 
@@ -533,11 +577,27 @@ pub mod vnni {
             }
             for pages in [None, Some(&[0, 2][..]), Some(&[2][..])] {
                 assert_eq!(
-                    panel_draft(&panels, &x[..384], pages).unwrap(),
+                    panel_draft(q8::Head16::score5, &panels, &x[..384], pages).unwrap(),
+                    super::draft_top16(&blocks, &x[..384], pages).unwrap()
+                );
+                assert_eq!(
+                    panel_draft(
+                        q8::Head16::score6_tile::<4, 16, 3>,
+                        &panels,
+                        &x[..384],
+                        pages
+                    )
+                    .unwrap(),
                     super::draft_top16(&blocks, &x[..384], pages).unwrap()
                 );
             }
-            assert!(panel_draft(&panels, &x[..384], Some(&[3])).is_err());
+            assert!(panel_draft(
+                q8::Head16::score6_tile::<4, 16, 3>,
+                &panels,
+                &x[..384],
+                Some(&[3])
+            )
+            .is_err());
             let expected = x
                 .chunks_exact(6 * 64)
                 .flat_map(|input| greedy::<6>(&blocks, input).unwrap())
