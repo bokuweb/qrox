@@ -25,9 +25,10 @@ compare_groups=${QROX_COMPARE_MTP_GROUP_SPLIT:-0}
 compare_end=${QROX_COMPARE_MTP_END:-0}
 compare_projection=${QROX_COMPARE_GDN_PROJECTION:-0}
 compare_wide=${QROX_COMPARE_GDN_WIDE:-0}
+compare_panel=${QROX_COMPARE_MTP_PANEL:-0}
 compare_backoff=${QROX_COMPARE_MTP_BACKOFF:-0}
 check_mtp=0
-if [[ $compare_wide == 1 || $compare_backoff == 1 || $compare_projection == 1 || $compare_end == 1 || $compare_groups == 1 || $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
+if [[ $compare_panel == 1 || $compare_wide == 1 || $compare_backoff == 1 || $compare_projection == 1 || $compare_end == 1 || $compare_groups == 1 || $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
 fi
 run_mode() (
@@ -70,7 +71,7 @@ run_mode() (
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
             if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
             if [[ $mode == mtp_prune3 ]]; then export QROX_MTP_TAIL_GAP=0.01; fi ;;
-        mtp|mtp_proj*|mtp_end|mtp_prefix|mtp_copy|mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_stack_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split|seed|seed_short|record_*|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
+        mtp|mtp_panel*|mtp_proj*|mtp_end|mtp_prefix|mtp_copy|mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_stack_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split|seed|seed_short|record_*|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
     esac
     case $mode in
         mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_stack_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split)
@@ -88,6 +89,14 @@ run_mode() (
             export QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=0
             if [[ $mode == mtp_prefix ]]; then export QROX_GDN_PREFIX=1; fi ;;
     esac
+    if [[ $compare_panel == 1 ]]; then
+        export QROX_LIVE_GDN=1 QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PREFIX=0
+        export QROX_GDN_PANEL6=0 QROX_GDN_OUT16=0 QROX_GDN_PANEL2_ROWS=16 QROX_GDN_PANEL2_LANES=0
+        if [[ $mode == mtp_panel16 || $mode == mtp_panel_lane ]]; then
+            export QROX_GDN_PANEL6=1 QROX_GDN_OUT16=1
+            if [[ $mode == mtp_panel_lane ]]; then export QROX_GDN_PANEL2_LANES=1; fi
+        fi
+    fi
     if [[ $compare_projection == 1 ]]; then
         export QROX_Q8_TAIL_ROWS=0 QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=1
         if [[ $mode == mtp_proj* ]]; then export QROX_GDN_PAIR_ROWS=${mode#mtp_proj}; fi
@@ -212,7 +221,20 @@ run_mode() (
             exit 1
         }
     fi
-    if [[ $mode == mtp_proj* ]]; then
+    if [[ $mode == mtp_panel* ]]; then
+        grep -Eq '^gdn_pair_rows=.* input_calls=[1-9][0-9]* output_calls=[1-9]' "$dir/log"
+    fi
+    if [[ $mode == mtp_panel_raw ]]; then
+        grep 'gdn_out16=false gdn_panel6=false$' "$dir/log"
+    elif [[ $mode == mtp_panel* ]]; then
+        lanes=false
+        if [[ $mode == mtp_panel_lane ]]; then lanes=true; fi
+        grep 'gdn_out16=true gdn_panel6=true$' "$dir/log"
+        grep -E '^gdn16_pack_ms=.* gdn16_bytes=[1-9]' "$dir/log"
+        grep -x 'gdn_panel2_rows=16' "$dir/log"
+        grep -x "gdn_panel2_lanes=$lanes" "$dir/log"
+    fi
+    if [[ $mode == mtp_proj* || $mode == mtp_panel* ]]; then
         grep '^mtp_calls=' "$dir/log" | cut -d']' -f1 > "$dir/projection"
         if [[ ! -f $dir/base_projection ]]; then cp "$dir/projection" "$dir/base_projection"; fi
         cmp "$dir/base_projection" "$dir/projection"
@@ -262,6 +284,12 @@ run_mode() (
     grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ $compare_panel == 1 ]]; then
+    for mode in plain mtp_panel_raw mtp_panel16 mtp_panel_lane mtp_panel_lane mtp_panel16 mtp_panel_raw plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_wide == 1 ]]; then
     for mode in plain depth1 copy3 direct3 copy4 direct4 direct4 copy4 direct3 copy3 depth1 plain; do
         run_mode "$mode"

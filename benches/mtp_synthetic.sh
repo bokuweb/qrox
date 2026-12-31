@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # Run from the repository root. Example: MTP_EXPERTS=true bash benches/mtp_synthetic.sh
 set -eo pipefail
+  if [[ "${MTP_PANEL2:-false}" == true ]] && grep -qw avx512_vnni /proc/cpuinfo && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+    echo "::notice::Non-EPYC AVX-512 runner: checking paired projections only, skipping AMD timing"
+    export RUSTFLAGS="-C target-cpu=native"
+    cargo test --release --locked --bin qrox panel_pair_matches_raw_prefix | grep -E 'panel_pair_matches_raw_prefix .* ok'
+    exit 0
+  fi
   if [[ "${MTP_GDN:-false}" == true ]] && grep -qw avx512_vnni /proc/cpuinfo && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
     echo "::notice::Non-EPYC AVX-512 runner: checking GDN correctness only, skipping AMD timing"
     export RUSTFLAGS="-C target-cpu=native"
