@@ -518,6 +518,9 @@ impl Index {
     fn kind(&self, key: &str) -> io::Result<u32> {
         Ok(self.tensors.get(key).ok_or(io::ErrorKind::NotFound)?.kind)
     }
+    pub(super) fn q6_embedding(&self) -> bool {
+        matches!(self.kind("token_embd.weight"), Ok(14))
+    }
     /// UD-Q4_K_M stores the embedding in Q5_K, UD-Q6_K in Q6_K.
     pub fn token(&self, r: &mut (impl Read + Seek), id: u64) -> io::Result<[f32; 2048]> {
         const KEY: &str = "token_embd.weight";

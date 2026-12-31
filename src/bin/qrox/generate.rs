@@ -339,6 +339,33 @@ fn automatic_q6_respects_overrides() {
     }
 }
 
+// Only choose the measured four-worker layout for a fixed one-token draft.
+// An explicit split option keeps the old opt-in semantics for the entire group.
+const SPLIT_OPTIONS: [&str; 6] = [
+    "QROX_MTP_SPLIT",
+    "QROX_MTP_GROUP_SPLIT",
+    "QROX_MTP_STACK_PAIR",
+    "QROX_MTP_SPLIT_TAIL",
+    "QROX_MTP_LOCAL_PAIR",
+    "QROX_MTP_Q6_TWO",
+];
+
+fn auto_split(threads: usize, eligible: bool, configured: impl Fn(&str) -> bool) -> bool {
+    threads == 4 && eligible && !SPLIT_OPTIONS.into_iter().any(configured)
+}
+
+#[test]
+fn split_preserves_explicit_layout_and_other_thread_counts() {
+    assert!(auto_split(4, true, |_| false));
+    assert!(!auto_split(4, false, |_| false));
+    for t in [1, 2, 8, 32] {
+        assert!(!auto_split(t, true, |_| false));
+    }
+    for key in SPLIT_OPTIONS {
+        assert!(!auto_split(4, true, |name| key == name));
+    }
+}
+
 const LIVE_OPTIONS: [&str; 4] = [
     "QROX_LIVE_GDN",
     "QROX_LIVE_QSA",
@@ -1254,6 +1281,13 @@ pub fn run(
     ))]
     let mut cached_head = None;
     let mut reference = None;
+    let split_eligible = (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        || (NATIVE_VNNI && fixed_default == "1"))
+        && mtp_draft == [1]
+        && adaptive_mtp == [false]
+        && mtp_backoff == [false]
+        && mtp_coarse == 2
+        && model.idx.q6_embedding();
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512vnni",
@@ -1263,6 +1297,9 @@ pub fn run(
     ))]
     let rounds = threads.len();
     for (round, t) in threads.into_iter().enumerate() {
+        let split = auto_split(t, split_eligible, |k| std::env::var_os(k).is_some());
+        let live_split = live_split || split;
+        let group_split = if split { 4 } else { group_split };
         #[cfg(unix)]
         if std::env::var_os("QROX_RANDOM_MAP").is_some() {
             let random = random_flags[round % random_flags.len()];

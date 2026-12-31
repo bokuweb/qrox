@@ -2024,3 +2024,24 @@ c8aの実モデルや標準llama.cppとの速度比には使わない。
 gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
   -f mtp_end=true -f mtp_reads=true -f mtp_history=true
 ```
+
+### 2位置の残差ゲートで入力を一度だけパックする試験
+
+[EPYC 9V45 の合成比較](https://github.com/bokuweb/qrox/actions/runs/53021410692)。
+4スレッド、Q5_K/Q6_K混在、入力41、出力112。MTP 1候補、2ビット検索。
+A は従来の列ごとの積、B は `QROX_DUAL_GATE=1` で入力8ブロックのペアを
+8192行で共用する。ABBA BAAB の各4回平均。時間は累積ms。
+
+| 方式 | tok/s | 本体検証 | GDN mix | QSA mix |
+|---|---:|---:|---:|---:|
+| A | 17.002 | 5061 | 687 | 224 |
+| B | 16.628 | 5216 | 808 | 259 |
+
+B は各試行5600回使用。全試行で40/70採択、Rust通常生成と112 ID一致。
+mixの増加分156 msが本体検証の増加分とほぼ一致したため既定では無効。
+標準llama.cppと実モデルの倍率には換算しない。
+
+```sh
+gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
+  -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_gate2=true
+```
