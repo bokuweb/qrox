@@ -14,9 +14,17 @@ export QROX_THREADS=$threads,$threads,$threads,$threads,$threads,$threads,$threa
 export QROX_MMAP_Q8=1 QROX_MTP="$model" QROX_MTP_COARSE=2
 export QROX_MTP_DRAFT=0,0,1,2,5,5,2,1,0 QROX_DRAFT_TRACE=1 QROX_MTP_END=1
 export QROX_MTP_FIRST_PCT=0,0,0,0,40,40,0,0,0 QROX_MTP_PREFIX_PCT=0,0,0,0,80,80,0,0,0
-case ${QROX_COMPARE_TAIL_PAUSE:-0} in
-    0) ;;
-    1)
+expected=6
+case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0} in
+    0,0) ;;
+    0,1)
+        expected=8
+        export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
+        export QROX_MTP_FIRST_PCT=0,40,40,40,40,40,40,40,40
+        export QROX_MTP_PREFIX_PCT=0,80,60,70,90,90,70,60,80
+        ;;
+    1,0)
+        expected=8
         export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
         export QROX_MTP_FIRST_PCT=0,40,40,40,40,40,40,40,40
         export QROX_MTP_PREFIX_PCT=0,80,80,80,80,80,80,80,80
@@ -27,8 +35,31 @@ esac
 export QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
 export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_GDN_PREFIX=1
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
-expected=6
-if [[ ${QROX_COMPARE_TAIL_PAUSE:-0} == 1 ]]; then expected=8; fi
+# Optional whitespace-delimited greedy output IDs from a standard CPU run.
+# Check the warmup against that independent reference before comparing rounds.
+if [[ -n ${QROX_EXPECT_IDS:-} ]]; then
+    awk -v count="$QROX_PREDICT" '
+        FILENAME == ARGV[1] {
+            for (i=1; i<=NF; i++) {
+                if ($i !~ /^[0-9]+$/) exit 1
+                ref[++n]=$i
+            }
+            next
+        }
+        /^seq=0 ids=/ && !seen {
+            seen=1
+            sub(/^seq=0 ids=\[/, "")
+            sub(/\]$/, "")
+            if (split($0, ids, /, */) != count || n != count) exit 1
+            for (i=1; i<=count; i++) if (ids[i] != ref[i]) {
+                print "baseline mismatch at token " i > "/dev/stderr"
+                exit 1
+            }
+        }
+        END { if (!seen) exit 1 }
+    ' "$QROX_EXPECT_IDS" "$log" || { echo "external greedy ID check failed" >&2; exit 1; }
+    echo "baseline_ids_matched=$QROX_PREDICT"
+fi
 awk -v expected="$expected" -v count="$QROX_PREDICT" '
 /^seq=0 ids=/ {
     if (++n == 1) ref = $0
