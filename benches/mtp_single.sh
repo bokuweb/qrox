@@ -46,13 +46,18 @@ if [[ $compare_rate == 1 ]]; then
     compare_first_mass=1
     compare_mass=1
 fi
-check_mtp=0
+compare_copy=${QROX_COMPARE_MTP_COPY:-0}
+check_mtp=$compare_copy
 if [[ $compare_mass == 1 || $compare_first_mass == 1 ]]; then check_mtp=1; fi
 if [[ $compare_panel == 1 || $compare_wide == 1 || $compare_backoff == 1 || $compare_projection == 1 || $compare_end == 1 || $compare_groups == 1 || $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
 fi
 run_mode() (
     mode=$1
+    if [[ $compare_copy == 1 ]]; then
+        export QROX_MTP_COPY_MIN=0 QROX_MTP_END=1
+        if [[ $mode == copy_tail5 ]]; then export QROX_MTP_COPY_MIN=2; fi
+    fi
     unset QROX_MTP QROX_MTP_COARSE QROX_MTP_DRAFT
     export QROX_MTP_BACKOFF=0 QROX_MTP_ADAPTIVE=0 QROX_MTP_SHORT_KEY=0 QROX_MTP_HISTORY_TAIL=0 QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
     if [[ $compare_rate == 1 ]]; then
@@ -106,7 +111,7 @@ run_mode() (
                 if [[ $mode == gate* ]]; then export QROX_FUSE_GATE34=1; fi
             fi
             if [[ $mode == reject* ]]; then export QROX_MTP_REJECT_HEAD=1; fi ;;
-        depth1|depth3|depth5|first_mass1|first_mass5|rate5|save_rate5|mass5|adaptive5|backoff5|copy[34]|direct[34])
+        depth1|depth3|depth5|copy_tail5|first_mass1|first_mass5|rate5|save_rate5|mass5|adaptive5|backoff5|copy[34]|direct[34])
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT="${mode: -1}"
             export QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
             export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1
@@ -171,6 +176,7 @@ run_mode() (
     "$bin" "$model" --generate "$prompt" > "$dir/log"
     grep '^seq=0 ids=' "$dir/log" > "$dir/out"
     [[ $(wc -l < "$dir/out") -eq 1 ]]
+    if [[ $mode == copy_tail5 ]]; then grep -q '^mtp_copy_min=2 ' "$dir/log"; fi
     if [[ $check_mtp == 1 ]]; then
         if [[ $compare_key == 1 || $compare_record == 1 ]]; then
             history=false
@@ -401,10 +407,16 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(usage=decode |threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_conv_calls=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |draft_(rate_pauses=|early_pauses=|first_tokens=)|mtp_(q6_two_gate=|savings=|bypass_proposal_ms=|first_pct=|first_bypassed=|prefix_pct=|join=|stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(usage=decode |threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_conv_calls=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |draft_(rate_pauses=|early_pauses=|first_tokens=)|mtp_(copy_min=|q6_two_gate=|savings=|bypass_proposal_ms=|first_pct=|first_bypassed=|prefix_pct=|join=|stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 tail_pct=${QROX_MASS_PCT:-50}
 run_mode warmup
+if [[ $compare_copy == 1 ]]; then
+    for mode in plain seed depth5 copy_tail5 copy_tail5 depth5 seed plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_first_mass == 1 && $compare_mass == 1 ]]; then
     tail_pct=${QROX_TAIL_PCT:-80}
     [[ ${QROX_MASS_PCT:-40} =~ ^([1-9][0-9]?|100)$ && $tail_pct =~ ^([1-9][0-9]?|100)$ ]] || exit 2

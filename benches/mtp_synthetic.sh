@@ -559,6 +559,10 @@ record = rows + prompt[len(rows):-7] + first + prompt[-1:]
 (root / 'record').write_text(' '.join(map(str, record)) + '\n')
 trap = prompt[-4:] + generated[:3] + [20000, 20001, 20002, 20003]
 (root / 'trap').write_text(' '.join(map(str, trap + prompt)) + '\n')
+# One seed leaves two conflicting continuations. Two disambiguate them.
+alt = trap.copy()
+alt[6] = (alt[6] + 77) % 248320
+(root / 'ambiguous').write_text(' '.join(map(str, alt + trap + prompt)) + '\n')
 PY
     export QROX_PREDICT=40
     unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE
@@ -569,6 +573,12 @@ PY
     QROX_MTP="$model" QROX_MTP_COPY_MIN=2 QROX_MTP_DRAFT=5 QROX_MTP_COARSE=2 target/release/qrox "$model" --generate "$dir/trap" > "$dir/trap-copy.log"
     diff -u <(grep '^seq=0 ids=' "$dir/trap-plain.log") <(grep '^seq=0 ids=' "$dir/trap-copy.log")
     grep '^mtp_outcome=history_reject ' "$dir/trap-copy.log"
+    QROX_PREDICT=12 target/release/qrox "$model" --generate "$dir/ambiguous" > "$dir/ambiguous-plain.log"
+    QROX_PREDICT=12 QROX_MTP="$model" QROX_MTP_COPY_MIN=2 QROX_MTP_DRAFT=5 QROX_MTP_COARSE=2 \
+      target/release/qrox "$model" --generate "$dir/ambiguous" > "$dir/ambiguous-copy.log"
+    diff -u <(grep '^seq=0 ids=' "$dir/ambiguous-plain.log") <(grep '^seq=0 ids=' "$dir/ambiguous-copy.log")
+    grep -E '^mtp_copy_min=2 hits_by_depth=\[[0-9]+, [1-9]' "$dir/ambiguous-copy.log"
+    grep '^mtp_outcome=history_reject ' "$dir/ambiguous-copy.log"
     export QROX_PREDICT=8
     target/release/qrox "$model" --generate "$dir/short" > "$dir/short-plain.log"
     QROX_MTP="$model" QROX_MTP_HISTORY_TAIL=1 QROX_MTP_SHORT_KEY=1 QROX_MTP_DRAFT=1 QROX_MTP_COARSE=2 \
