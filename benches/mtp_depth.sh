@@ -48,7 +48,9 @@ case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_
             elif [[ $QROX_COMPARE_KEEP_PCT == 5 ]]; then
                 # Hold depth and tail thresholds constant. Only gate the first guess.
                 export QROX_MTP_DRAFT=0,2,2,2,2,2,2,2,2
-                export QROX_MTP_FIRST_PCT=0,0,40,40,0,40,0,0,40
+                gate=${QROX_COMPARE_FIRST_PCT:-40}
+                [[ $gate =~ ^([1-9][0-9]?|100)$ ]] || exit 2
+                export QROX_MTP_FIRST_PCT=0,0,$gate,$gate,0,$gate,0,0,$gate
             else
                 export QROX_MTP_DRAFT=0,1,2,2,1,2,1,1,2
                 export QROX_MTP_FIRST_PCT=0
@@ -142,15 +144,17 @@ if [[ ${QROX_COMPARE_MTP_ROWS:-0} != 0 ]]; then
     export QROX_MTP_COARSE_ROWS=248320,248320,$r,$r,248320,$r,248320,248320,$r
     case ${QROX_COMPARE_ADAPT_ROWS:-0} in
         0) export QROX_MTP_ADAPT_ROWS=0 ;;
-        1|2)
-            export QROX_MTP_ADAPT_ROWS=0,0,1,1,0,1,0,0,1
-            if [[ $QROX_COMPARE_ADAPT_ROWS == 2 ]]; then
-                export QROX_MTP_DRAFT=0,2,2,2,2,2,2,2,2
-                export QROX_MTP_KEEP_PCT=0,80,80,80,80,80,80,80,80
-                export QROX_MTP_PREFIX_PCT=0,95,95,95,95,95,95,95,95
-            fi ;;
+        1|2) export QROX_MTP_ADAPT_ROWS=0,0,1,1,0,1,0,0,1 ;;
         *) exit 2 ;;
     esac
+    depth=${QROX_COMPARE_ROWS_DEPTH:-1}
+    if [[ ${QROX_COMPARE_ADAPT_ROWS:-0} == 2 ]]; then depth=2; fi
+    [[ $depth == 1 || $depth == 2 ]] || exit 2
+    if [[ $depth == 2 ]]; then
+        export QROX_MTP_DRAFT=0,2,2,2,2,2,2,2,2
+        export QROX_MTP_KEEP_PCT=0,80,80,80,80,80,80,80,80
+        export QROX_MTP_PREFIX_PCT=0,95,95,95,95,95,95,95,95
+    fi
 fi
 export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_GDN_PREFIX=1
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
@@ -256,6 +260,25 @@ check == 5 && /^mtp_calls=/ {
         if (kv[1] == "accepted") outcomes += kv[2]
     }
 }
+/^mtp_expert_traffic_calls=/ {
+    split($1, tc, "=")
+    split($2, tu, "=")
+    split($3, ts, "=")
+    split($4, td, "=")
+    if (td[2]+0 > ts[2]+0 || ts[2]+0 > tu[2]+0 || tc[2]+0 <= 0) bad = 1
+    traffic = tc[2]+0
+    unique = tu[2]+0
+}
+/^mtp_expert_width=/ {
+    split($2, wc, "=")
+    split($3, wu, "=")
+    layers += wc[2]
+    bytes += wu[2]
+}
+/^mtp_expert_split=/ {
+    if (layers != 40 * traffic || bytes != unique) bad = 1
+    layers = bytes = traffic = unique = 0
+}
 /^mtp_committed=/ {
     split($1, kv, "=")
     if (committed != kv[2] || accepted != outcomes) bad = 1
@@ -296,7 +319,7 @@ END {
     if (residual && skips != 4) exit 1
     if (inputs && trims != 4) exit 1
     if (check == 5 && (fc != 9 || score_reports != expected || bypass_reports != expected)) exit 1
-    if (n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
+    if (traffic || layers || n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(mtp_expert_traffic_calls=|mtp_expert_width=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"

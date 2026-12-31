@@ -1678,7 +1678,9 @@ pub fn run(
         println!("hc_rms4={hc_rms4}");
         println!("simd_silu={silu}");
         println!("simd_quant={simd} q8_even={even}");
+        let traffic = live_profile.then(|| std::sync::Arc::new(crate::moe::ExpertTraffic::default()));
         pool.broadcast(|_| {
+            crate::moe::LIVE_TRAFFIC.with_borrow_mut(|t| *t = traffic.clone());
             crate::moe::PANEL_MIN.set(panel_min);
             crate::moe::LANES16.set(lanes);
             crate::moe::Q45_FOLD.set(fold);
@@ -7291,6 +7293,8 @@ impl Model {
         let mut mtp_costs = [MtpCost::default(); 4];
         let mut mtp_by_depth = [MtpCost::default(); 5];
         let mut mtp_committed = 0usize;
+        let traffic = crate::moe::LIVE_TRAFFIC.with_borrow(Clone::clone).filter(|_| N == 1 && execution.mtp > 0);
+        let mut traffic_totals = [0u64; 4];
         let mut mtp_replayed = 0usize;
         let mut candidates = Vec::new();
         let mut probes = (0usize, 0usize);
@@ -8192,6 +8196,11 @@ impl Model {
                 }
                 continue;
             }
+            if learned_batch {
+                if let Some(t) = &traffic {
+                    t.take(0);
+                }
+            }
             let verify_start = ((trace || mtp.is_some()) && learned_batch).then(Instant::now);
             let tile = self.tile::<N, N>(pass, pos, end)?;
             if let Some((state, w)) = &mut mtp {
@@ -8603,6 +8612,13 @@ impl Model {
                     mtp_verify += timer - start;
                     mtp_logits += end - timer;
                     mtp_committed += keep[0];
+                    if let Some(t) = &traffic {
+                        let (unique, suffix, discarded) = t.take(keep[0]);
+                        traffic_totals[0] += u64::from(unique > 0);
+                        traffic_totals[1] += unique;
+                        traffic_totals[2] += suffix;
+                        traffic_totals[3] += discarded;
+                    }
                 }
                 let report_batch = |recovery: Duration| {
                     if let (Some((start, proposal)), Some(verify), Some(end)) =
@@ -8875,6 +8891,10 @@ impl Model {
                     println!("mtp_cost_cuts={}", depth_cost.cuts);
                 }
                 println!("mtp_backoff_calls={:?} penalties={:?}", backoff.calls, backoff.misses);
+            }
+            if traffic_totals[0] > 0 {
+                let [calls, unique, suffix, discarded] = traffic_totals;
+                println!("mtp_expert_traffic_calls={calls} unique_bytes={unique} suffix_bytes={suffix} discarded_bytes={discarded}");
             }
             println!("mtp_committed={mtp_committed} mtp_replayed={mtp_replayed} mtp_target_ms={:.2} mtp_logits_ms={:.2} mtp_recovery_ms={:.2}",
                 ms(mtp_verify), ms(mtp_logits), ms(mtp_recovery));

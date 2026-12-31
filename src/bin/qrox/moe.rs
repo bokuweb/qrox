@@ -538,8 +538,45 @@ pub(super) struct LiveExpertProfile {
     pub shared_last: usize,
 }
 
+// Rayon may run consecutive layers on different workers. Share one counter
+// per pool round and drain it after the single sequence's verifier joins.
+#[cfg(feature = "runtime")]
+#[derive(Default)]
+pub(super) struct ExpertTraffic([std::sync::atomic::AtomicU64; 5]);
+
+#[cfg(feature = "runtime")]
+impl ExpertTraffic {
+    fn record(&self, first_use: [u64; 5]) {
+        for (counter, bytes) in self.0.iter().zip(first_use) {
+            if bytes != 0 {
+                counter.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn take(&self, committed: usize) -> (u64, u64, u64) {
+        let bytes = self.0.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+        (bytes.iter().sum(), bytes[1..].iter().sum(), bytes.iter().skip(committed).sum())
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn traffic_counts_only_experts_first_needed_in_discarded_suffix() {
+    let t = ExpertTraffic::default();
+    t.record([100, 60, 30, 0, 0]);
+    t.record([90, 70, 40, 0, 0]);
+    assert_eq!(t.take(2), (390, 200, 70));
+    assert_eq!(t.take(1), (0, 0, 0));
+    t.record([80, 40, 0, 0, 0]);
+    assert_eq!(t.take(2), (120, 40, 0));
+    t.record([80, 40, 0, 0, 0]);
+    assert_eq!(t.take(1), (120, 40, 40));
+}
+
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static LIVE_TRAFFIC: std::cell::RefCell<Option<std::sync::Arc<ExpertTraffic>>> = const { std::cell::RefCell::new(None) };
     pub(super) static LIVE_EXPERT_PROFILE: std::cell::Cell<Option<LiveExpertProfile>> = const {std::cell::Cell::new(None)};
     pub(super) static LIVE_JOIN: std::cell::Cell<LiveJoin> = const {std::cell::Cell::new(LiveJoin::Routed)};
     pub(super) static LIVE_DIRECT_ADD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -2183,11 +2220,19 @@ impl Layer {
             let singles = groups.iter().filter(|(g, _)| g.len() == 1).count();
             let mut unique = 0u64;
             let mut separate = 0u64;
+            let mut first_use = [0; 5];
             for (g, _) in &groups {
                 let bytes = self.experts[g[0].0].iter().map(|m| m.1.len() as u64).sum::<u64>();
+                // Both job sorters order slots within each expert.
+                first_use[g[0].1 / 8] += bytes;
                 unique += bytes;
                 separate += bytes * g.len() as u64;
             }
+            LIVE_TRAFFIC.with_borrow(|traffic| {
+                if let Some(t) = traffic {
+                    t.record(first_use);
+                }
+            });
             Some((groups.len(), singles, unique, separate, Instant::now()))
         } else {
             None

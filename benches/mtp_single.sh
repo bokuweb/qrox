@@ -453,7 +453,7 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(usage=decode |threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_conv_calls=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |draft_(rate_pauses=|early_pauses=|first_tokens=)|mtp_(copy_min=|q6_two_gate=|savings=|bypass_proposal_ms=|first_pct=|first_bypassed=|prefix_pct=|join=|stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(usage=decode |threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_conv_calls=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |draft_(rate_pauses=|early_pauses=|first_tokens=)|mtp_(copy_min=|q6_two_gate=|savings=|bypass_proposal_ms=|first_pct=|first_bypassed=|prefix_pct=|join=|stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|expert_width=|expert_traffic_calls=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 tail_pct=${QROX_MASS_PCT:-50}
 run_mode warmup
