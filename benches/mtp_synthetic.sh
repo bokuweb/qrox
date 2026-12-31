@@ -248,6 +248,13 @@ generated = json.loads((root / 'plain.ids').read_text().split('ids=')[1])
 # can match. Deliberately make the next token wrong.
 short = generated[:2] + [(generated[2] + 1) % 248320]
 (root / 'short').write_text(' '.join(map(str, short + prompt)) + '\n')
+# Worked row followed by a second row whose third token is wrong.
+# Preserve prompt length and final token. Only the first row is shown.
+first = prompt[1:7]
+sep = [prompt[0]]
+rows = sep + first + sep + short + generated[3:6] + sep
+record = rows + prompt[len(rows):-7] + first + prompt[-1:]
+(root / 'record').write_text(' '.join(map(str, record)) + '\n')
 trap = prompt[-4:] + generated[:3] + [20000, 20001, 20002, 20003]
 (root / 'trap').write_text(' '.join(map(str, trap + prompt)) + '\n')
 PY
@@ -263,4 +270,10 @@ PY
         target/release/qrox "$model" --generate "$dir/short" > "$dir/short-seed.log"
     diff -u <(grep '^seq=0 ids=' "$dir/short-plain.log") <(grep '^seq=0 ids=' "$dir/short-seed.log")
     grep '^mtp_outcome=history_reject ' "$dir/short-seed.log"
+    target/release/qrox "$model" --generate "$dir/record" > "$dir/record-plain.log"
+    QROX_MTP="$model" QROX_MTP_HISTORY_TAIL=1 QROX_MTP_RECORD=1 QROX_MTP_DRAFT=1 QROX_MTP_COARSE=2 \
+        target/release/qrox "$model" --generate "$dir/record" > "$dir/record-seed.log"
+    diff -u <(grep '^seq=0 ids=' "$dir/record-plain.log") <(grep '^seq=0 ids=' "$dir/record-seed.log")
+    grep '^mtp_record=true hits=1$' "$dir/record-seed.log"
+    grep '^mtp_outcome=history_reject calls=1 proposed=5 accepted=1 ' "$dir/record-seed.log"
   fi

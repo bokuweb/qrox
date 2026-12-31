@@ -213,6 +213,7 @@ struct Execution {
     adaptive_mtp: bool,
     mtp_history_tail: bool,
     mtp_short_key: bool,
+    mtp_record: bool,
     cold_guard: bool,
     draft_tail: bool,
     short_tail: bool,
@@ -975,6 +976,7 @@ pub fn run(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let history_tail = flags("QROX_MTP_HISTORY_TAIL", "0")?;
+    let mtp_records = flags("QROX_MTP_RECORD", "0")?;
     let short_key = flags("QROX_MTP_SHORT_KEY", "0")?;
     let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
     let mtp_coarse = match std::env::var("QROX_MTP_COARSE").as_deref() {
@@ -1634,6 +1636,7 @@ pub fn run(
             mtp,
             mtp_history_tail,
             mtp_short_key,
+            mtp_record: mtp_records[round % mtp_records.len()],
             adaptive_mtp: adaptive_mtp[round % adaptive_mtp.len()],
             span: span[round % span.len()],
             resync: resync[round % resync.len()],
@@ -2398,10 +2401,22 @@ fn prompt_index_preserves_hits() {
 // Match two consecutive source rows in the recent output. Learn the separator
 // from the output, including when the prompt already contains a worked row.
 fn record_draft(ids: &[u64], prompt: usize, index: Option<&PromptIndex>) -> Option<[u64; 5]> {
+    record_match(ids, prompt, index, None)
+}
+
+// One committed token in the new row is sufficient only when the MTP
+// seed independently matches the next token. The target verifies all five.
+fn record_match(
+    ids: &[u64],
+    prompt: usize,
+    index: Option<&PromptIndex>,
+    seed: Option<u64>,
+) -> Option<[u64; 5]> {
+    let minimum = if seed.is_some() { 1 } else { 3 };
     ids.get(..prompt)?;
     let n = ids.len();
     let mut result = None;
-    for a in n.saturating_sub(96).max(prompt.saturating_sub(48))..=n.checked_sub(8)? {
+    for a in n.saturating_sub(96).max(prompt.saturating_sub(48))..=n.checked_sub(5 + minimum)? {
         let end = a.min(prompt);
         let source = &ids[end.saturating_sub(8192)..end];
         for i in source_hits(index, source, end, &ids[a..a + 4]) {
@@ -2415,7 +2430,7 @@ fn record_draft(ids: &[u64], prompt: usize, index: Option<&PromptIndex>) -> Opti
             {
                 continue;
             }
-            for b in a + w + 1..=(a + w + 16).min(n - 3) {
+            for b in a + w + 1..=(a + w + 16).min(n - minimum) {
                 let glue = &ids[a + w..b];
                 let at = |pos: usize| {
                     let r = i + (pos - a) / (b - a) * (w + 1);
@@ -2445,6 +2460,9 @@ fn record_draft(ids: &[u64], prompt: usize, index: Option<&PromptIndex>) -> Opti
                 }) {
                     continue;
                 }
+                if seed.is_some_and(|id| id != guess[0]) {
+                    continue;
+                }
                 if result.replace(guess).is_some_and(|prev| prev != guess) {
                     return None;
                 }
@@ -2452,6 +2470,24 @@ fn record_draft(ids: &[u64], prompt: usize, index: Option<&PromptIndex>) -> Opti
         }
     }
     result
+}
+
+#[test]
+fn mtp_record_checks_seed_and_committed_prefix() {
+    for mut row in tokens(include_str!("../../../profiles/m1-qwen4/parcel6.ids"), 6).unwrap() {
+        let prompt = row.len();
+        let index = PromptIndex::new(&row);
+        let expected: [u64; 5] = row[26..31].try_into().unwrap();
+        row.push(row[25]);
+        assert_eq!(record_draft(&row, prompt, Some(&index)), None);
+        for idx in [None, Some(&index)] {
+            assert_eq!(record_match(&row, prompt, idx, Some(expected[0])), Some(expected));
+            assert_eq!(record_match(&row, prompt, idx, Some(u64::MAX)), None);
+        }
+        row[prompt] = u64::MAX;
+        assert_eq!(record_match(&row, prompt, None, Some(expected[0])), None);
+    }
+    assert_eq!(record_match(&[], 0, None, Some(1)), None);
 }
 
 #[test]
@@ -6513,7 +6549,8 @@ impl Model {
         // order so recurrent state and KV positions match incremental decoding.
         let mut pos = 0;
         let indices: [_; N] = std::array::from_fn(|i| {
-            (execution.records || execution.columns).then(|| PromptIndex::new(&ids[i]))
+            (execution.records || execution.columns || execution.mtp_record)
+                .then(|| PromptIndex::new(&ids[i]))
         });
         let mut scanned = [0; N];
         let mut discovered = 0;
@@ -6544,6 +6581,7 @@ impl Model {
         let mut mtp_verify = Duration::ZERO;
         let mut mtp_logits = Duration::ZERO;
         let mut mtp_recovery = Duration::ZERO;
+        let mut mtp_record_hits = 0;
         let mut mtp_costs = [MtpCost::default(); 4];
         let mut mtp_committed = 0usize;
         let mut mtp_replayed = 0usize;
@@ -6922,12 +6960,24 @@ impl Model {
                             let proposal = draft.map(|(mut ids, used)| {
                                 mtp_depth = used;
                                 if execution.mtp_history_tail && execution.mtp == 1 && used == 1 {
-                                    mtp_depth = mtp_history_tail(
-                                        &seq[0][..=pos],
-                                        &mut ids,
-                                        5.min(remaining - 1),
-                                        execution.mtp_short_key,
-                                    );
+                                    let row = &seq[0][..=pos];
+                                    let record = if execution.mtp_record && remaining >= 6 {
+                                        record_match(row, prompt, indices[0].as_ref(), Some(ids[0]))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(guess) = record {
+                                        ids = guess;
+                                        mtp_depth = 5;
+                                        mtp_record_hits += 1;
+                                    } else {
+                                        mtp_depth = mtp_history_tail(
+                                            row,
+                                            &mut ids,
+                                            5.min(remaining - 1),
+                                            execution.mtp_short_key,
+                                        );
+                                    }
                                     history_extended = mtp_depth > 1;
                                 }
                                 (ids, mtp::UNSCORED)
@@ -7902,6 +7952,7 @@ impl Model {
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if let Some((state, _)) = &mtp {
             state.report();
+            println!("mtp_record={} hits={mtp_record_hits}", execution.mtp_record);
             for (kind, c) in ["full", "reject", "history_full", "history_reject"]
                 .into_iter()
                 .zip(mtp_costs)
