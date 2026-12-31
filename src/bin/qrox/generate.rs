@@ -3442,7 +3442,7 @@ fn replay_example() {
 
 // A previous completion can propose tokens for a revision. Never put
 // its tokens in the prompt or KV cache without ordinary verification.
-fn prior_draft(prior: &[u64], generated: &[u64]) -> Option<[u64; 5]> {
+fn prior_draft<const K: usize>(prior: &[u64], generated: &[u64]) -> Option<[u64; 5]> {
     if generated.is_empty() {
         return None;
     }
@@ -3450,25 +3450,31 @@ fn prior_draft(prior: &[u64], generated: &[u64]) -> Option<[u64; 5]> {
         return prior.get(generated.len()..)?.first_chunk().copied();
     }
     // After an insertion or deletion, require an unambiguous anchor.
-    let anchor = generated.last_chunk::<4>()?;
-    let mut matches = prior.windows(4).enumerate().filter(|(_, w)| *w == anchor);
+    let anchor = generated.last_chunk::<K>()?;
+    let mut matches = prior.windows(K).enumerate().filter(|(_, w)| *w == anchor);
     let (at, _) = matches.next()?;
     if matches.next().is_some() {
         return None;
     }
-    prior[at + 4..].first_chunk().copied()
+    prior[at + K..].first_chunk().copied()
 }
 
 #[test]
 fn prior_draft_resynchronizes_only_on_a_unique_suffix() {
     let prior = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-    assert_eq!(prior_draft(&prior, &[1]), Some([2, 3, 4, 5, 6]));
-    assert_eq!(prior_draft(&prior, &[99, 2, 3, 4, 5]), Some([6, 7, 8, 9, 10]));
-    assert_eq!(prior_draft(&prior, &[2, 3, 4, 5]), Some([6, 7, 8, 9, 10]));
-    assert_eq!(prior_draft(&prior, &[2, 3, 4]), None);
-    assert_eq!(prior_draft(&prior, &[3, 4, 5, 6]), None);
-    assert_eq!(prior_draft(&[1; 12], &[2, 1, 1, 1, 1]), None);
-    assert_eq!(prior_draft(&prior, &[]), None);
+    assert_eq!(prior_draft::<4>(&prior, &[1]), Some([2, 3, 4, 5, 6]));
+    assert_eq!(prior_draft::<4>(&prior, &[99, 2, 3, 4, 5]), Some([6, 7, 8, 9, 10]));
+    assert_eq!(prior_draft::<4>(&prior, &[2, 3, 4, 5]), Some([6, 7, 8, 9, 10]));
+    assert_eq!(prior_draft::<4>(&prior, &[2, 3, 4]), None);
+    assert_eq!(prior_draft::<4>(&prior, &[3, 4, 5, 6]), None);
+    assert_eq!(prior_draft::<4>(&[1; 12], &[2, 1, 1, 1, 1]), None);
+    assert_eq!(prior_draft::<4>(&prior, &[]), None);
+    assert_eq!(prior_draft::<8>(&prior, &[99, 2, 3, 4, 5]), None);
+    let longer = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+    assert_eq!(
+        prior_draft::<8>(&longer, &[99, 1, 2, 3, 4, 5, 6, 7, 8]),
+        Some([9, 10, 11, 12, 13])
+    );
 }
 
 // Match the longest recent suffix. Overlap allows short periodic continuations.
@@ -7072,6 +7078,9 @@ impl Model {
         let mut overlap_fills = 0;
         let mut plan_batches = 0;
         let mut verified_positions = 0;
+        let mut prior_misses = 0usize;
+        let mut prior_panels = 0usize;
+        let mut prior_hits = 0usize;
         let mut attempts = 0;
         let mut accepted = 0;
         let mut rate = DraftRate {
@@ -7251,6 +7260,7 @@ impl Model {
             let mut trimmed = false;
             let mut suffix_batch = false;
             let mut learned_batch = false;
+            let prior_panel = std::cell::Cell::new(false);
             let mut mtp_depth = mtp_limit;
             let mut bypass_start = None;
             let mut history_extended = false;
@@ -7319,7 +7329,16 @@ impl Model {
                         let waiting = pos < cooldown;
                         let generated = &row[input.len()..];
                         if !waiting {
-                            if let Some(next) = prior.as_ref().and_then(|p| prior_draft(p, generated)) {
+                            if let Some(next) = prior.as_ref().and_then(|p| {
+                                if prior_misses >= 2 {
+                                    prior_draft::<8>(p, generated)
+                                } else {
+                                    prior_draft::<4>(p, generated)
+                                }
+                            }) {
+                                if row.len() == pos + 1 {
+                                    prior_panel.set(true);
+                                }
                                 return Some(next);
                             }
                         }
@@ -8268,6 +8287,14 @@ impl Model {
                         accepted += matched;
                     }
                 }
+                // Track only the first five proposed tokens, even for wide panels.
+                // After two poor matches require more context until reuse pays again.
+                if prior_panel.get() && !learned_batch {
+                    let hits = (accepted - accepted_before).min(5);
+                    prior_hits += hits;
+                    prior_panels += 1;
+                    prior_misses = if hits < 3 { prior_misses + 1 } else { 0 };
+                }
                 if let (Some((state, _)), true) = (&mut mtp, learned_batch) {
                     // A repeated padding ID can match the target's bonus
                     // token. It was never proposed by the draft model.
@@ -8651,6 +8678,9 @@ impl Model {
             }
             if execution.draft72 {
                 println!("draft72_batches={wide72}");
+            }
+            if prior.is_some() {
+                println!("prior_panels={prior_panels} prior_first_five_accepted={prior_hits}");
             }
             println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} verified_positions={verified_positions} grouped_tail={grouped_tail} caught={caught} drained={drained}",execution.template,cfg!(qrox_blood),drafted,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
         }
