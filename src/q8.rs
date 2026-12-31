@@ -650,15 +650,75 @@ pub mod packed {
             reduce_pairs(acc)
         }
     }
+    // Keep the two positions in separate YMM registers. Reuse the shifted
+    // weight bytes and half conversion while keeping each FMA chain intact.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn dual_kernel<const R: usize, const YMM: bool>(w: &[Block], p: &[Dual]) -> [[f32; 2]; R] {
+        if !YMM {
+            return dual_rows::<R>(w, p);
+        }
+        use core::arch::x86_64::*;
+        debug_assert_eq!(w.len(), R * p.len());
+        unsafe {
+            let mut acc = [[_mm256_setzero_ps(); 2]; R];
+            for (k, b) in p.iter().enumerate() {
+                let inputs = b
+                    .values
+                    .each_ref()
+                    .map(|x| _mm256_loadu_si256(x.as_ptr().cast()));
+                let bias = b
+                    .correction
+                    .each_ref()
+                    .map(|x| _mm256_loadu_si256(x.as_ptr().cast()));
+                for r in 0..R {
+                    // apply_dual_impl passes R complete rows of p.len() blocks.
+                    let a = w.get_unchecked(r * p.len() + k);
+                    let v = _mm256_xor_si256(
+                        _mm256_loadu_si256(a.values.as_ptr().cast()),
+                        _mm256_set1_epi8(-128),
+                    );
+                    let scale = a.factor();
+                    for c in 0..2 {
+                        let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(bias[c], v, inputs[c]));
+                        acc[r][c] = _mm256_fmadd_ps(
+                            dot,
+                            _mm256_set1_ps(scale * b.scales[c * 8]),
+                            acc[r][c],
+                        );
+                    }
+                }
+            }
+            acc.map(|row| {
+                row.map(|v| {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)))
+                })
+            })
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     pub fn apply_dual<const N: usize>(w: &[Block], p: &[Dual], out: &mut [[f32; N]]) -> bool {
+        apply_dual_impl::<N, false>(w, p, out)
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn apply_dual_ymm<const N: usize>(w: &[Block], p: &[Dual], out: &mut [[f32; N]]) -> bool {
+        apply_dual_impl::<N, true>(w, p, out)
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn apply_dual_impl<const N: usize, const YMM: bool>(
+        w: &[Block],
+        p: &[Dual],
+        out: &mut [[f32; N]],
+    ) -> bool {
         if N != 2 || p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
             return false;
         }
         let mut rows = w.chunks_exact(4 * p.len());
         let mut dst = out.chunks_exact_mut(4);
         for (r, y) in rows.by_ref().zip(dst.by_ref()) {
-            for (d, v) in y.iter_mut().zip(dual_rows::<4>(r, p)) {
+            for (d, v) in y.iter_mut().zip(dual_kernel::<4, YMM>(r, p)) {
                 d.copy_from_slice(&v);
             }
         }
@@ -667,7 +727,7 @@ pub mod packed {
             .chunks_exact(p.len())
             .zip(dst.into_remainder())
         {
-            y.copy_from_slice(&dual_rows::<1>(r, p)[0]);
+            y.copy_from_slice(&dual_kernel::<1, YMM>(r, p)[0]);
         }
         true
     }
@@ -698,6 +758,13 @@ pub mod packed {
                 b.map(|v| v.map(f32::to_bits))
             );
             assert!(!apply_dual(&w[1..], &p, &mut b));
+            b.fill([f32::NAN; 2]);
+            assert!(apply_dual_ymm(&w, &p, &mut b));
+            assert_eq!(
+                a.map(|v| v.map(f32::to_bits)),
+                b.map(|v| v.map(f32::to_bits))
+            );
+            assert!(!apply_dual_ymm(&w[1..], &p, &mut b));
         }
     }
 
