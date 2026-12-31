@@ -2359,3 +2359,26 @@ znver4 の2位置用ループで32要素あたりの vcvtph2ps は3回から1回
 差は+0.15%で、既定化の根拠には弱い。別ランナーのスケール試験とは比較しない。
 標準llama.cppとの比較とc8a実モデルの速度は未測定。
 再現は `MTP_PAIR=true MTP_YMM=true MTP_DUAL=true bash benches/mtp_synthetic.sh`。
+
+### MTP のトークン埋め込みを4ストリームで共有
+
+Qwen4 の MTP 入力は各ストリームで同じ埋め込み2048要素と、個別の残差2048要素を
+連結する。単一位置の `QROX_MTP_SHARE_TOKEN=1` は共通部分を1回だけ量子化し、
+Q8 の積和を水平和の前に複製する。後半の残差を足す順序は同じ。
+複数位置でキャッシュを埋める場合は元の経路を使う。既定は無効。
+
+[548c115 の実行記録](https://github.com/bokuweb/qrox/actions/runs/53058407172)
+では EPYC 9V74、AVX-512 VNNI、1スレッド、合成 Q8 行列2048行で
+通常727.14 µs、共有508.54 µs。64個ずつの中央値で投影単体は1.43倍。
+Mac M1 Pro では5プロセスの中央値が584.25 µs、415.06 µs。
+全出力がビット一致。この測定は事前量子化済みの入力を使い、
+MTPの他の層や本体検証は含まない。c8a の実モデル生成速度には換算しない。
+
+```bash
+RUSTFLAGS='-C target-cpu=native' cargo run --locked --release --no-default-features --example mtp_projection
+QROX_COMPARE_SHARE_TOKEN=1 QROX_THREADS=32 QROX_EXPECT_IDS="$reference" \
+  bash benches/mtp_pack_prefix.sh "$model" "$prompt"
+```
+
+後者では既定出力長80。参照ID数に合わせて `QROX_PREDICT` を指定する。
+初回を除いた8回を ABBA BAAB の順に測る。

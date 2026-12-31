@@ -19,14 +19,19 @@ export QROX_PREFIX_SCALES=${QROX_PREFIX_SCALES:-0}
 [[ $QROX_PREFIX_SCALES == [01] ]] || exit 2
 export QROX_PACK_PREFIX=0,0,1,1,0,1,0,0,1
 if [[ ${QROX_REVERSE:-0} == 1 ]]; then export QROX_PACK_PREFIX=0,1,0,0,1,0,1,1,0; fi
-if [[ ${QROX_COMPARE_DIRECT_GATE2:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_SHARE_TOKEN:-0} == 1 ]]; then
+  export QROX_MTP_SHARE_TOKEN=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
+elif [[ ${QROX_COMPARE_DIRECT_GATE2:-0} == 1 ]]; then
   export QROX_DIRECT_GATE2=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
   export QROX_DUAL_GATE=0
 fi
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
 bash benches/check_greedy.sh "$log"
 awk '
-BEGIN {split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIRECT_GATE2"], gates, ",")}
+BEGIN {split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIRECT_GATE2"], gates, ",")}
+/^mtp_share_token=/ && ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 {
+    if ($0!="mtp_share_token=" (shares[++share] ? "true":"false")) bad=1
+}
 /^fuse_gate2_calls=/ && ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 {
     if ($1 !~ /^fuse_gate2_calls=[1-9]/ || $2!="direct=" (gates[++gate] ? "true":"false")) bad=1
 }
@@ -38,8 +43,8 @@ BEGIN {split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIREC
     if (!i[2] || !o[2] || d[2]!=i[2]+o[2]) bad=1
     pairs++
 }
-END {exit (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && gate!=9) || bad || n!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
+END {exit (ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 && share!=9) || (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && gate!=9) || bad || n!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
     echo "greedy IDs, run order or direct GDN calls differ" >&2
     exit 1
 }
-grep -E '^(blocks=|fuse_gate2_calls=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"
+grep -E '^(mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"

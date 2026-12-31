@@ -1266,6 +1266,7 @@ pub fn run(
     let auto_gate = gate2_default(pair, &tail_rows);
     let dual_gate = flags("QROX_DUAL_GATE", "0")? == [true];
     let reuse_mix = flags("QROX_REUSE_MIX", "0")?;
+    let share_token = flags("QROX_MTP_SHARE_TOKEN", "0")?;
     let direct_gates = flags("QROX_DIRECT_GATE2", "0")?;
     let gates2 = flags("QROX_FUSE_GATE2", auto_gate)?;
     let gates34 = flags("QROX_FUSE_GATE34", "0")?;
@@ -1441,6 +1442,10 @@ pub fn run(
         let hc_panel = hc_panels[round % hc_panels.len()];
         let borrow_pair = borrow_pairs[round % borrow_pairs.len()];
         let recycle_mix = reuse_mix[round % reuse_mix.len()];
+        if let Some(w) = model.mtp.as_mut() {
+            w.share_token = share_token[round % share_token.len()];
+            println!("mtp_share_token={}", w.share_token);
+        }
         let direct_gate = direct_gates[round % direct_gates.len()] && !dual_gate;
         let gate2 = gates2[round % gates2.len()];
         let gate34 = gates34[round % gates34.len()];
@@ -7483,14 +7488,23 @@ impl Model {
         });
         // The MTP layer reads the final residual of every position, so the
         // last trunk layer cannot skip unscored prompt positions.
-        let mut mtp = self.mtp.as_ref().filter(|_| execution.mtp > 0).map(|w| {
+        let shadow = std::env::var("QROX_MTP_SHADOW").as_deref() == Ok("1");
+        if shadow && (N != 1 || self.mtp.is_none() || execution.mtp == 0 || count < 2
+            || !matches!(self.mtp_coarse, Some(crate::coarse::Proposal::Two(_)))) {
+            return Err(invalid());
+        }
+        let mut shadow_rows = shadow.then(Vec::new);
+        let new_cache = || {
             let mut cache = qsa::Cache::default();
             cache.dense = dense;
             cache.share_keys = execution.share_keys;
             cache.share_values = execution.share_values;
             cache.serial = !execution.qsa_parallel;
             cache.reserve_to(prompt + count);
-            (mtp::State::new(cache, execution.mtp_tail_pause && execution.mtp_confidence.tail_enabled()), w)
+            cache
+        };
+        let mut mtp = self.mtp.as_ref().filter(|_| execution.mtp > 0).map(|w| {
+            (mtp::State::new(new_cache(), execution.mtp_tail_pause && execution.mtp_confidence.tail_enabled()), w)
         });
         let mut window = DraftWindow::new(N == 1 && execution.draft36, execution.retry);
         let mut replayed = 0;
@@ -7823,6 +7837,7 @@ impl Model {
                                 pos,
                                 mtp_limit.min(remaining - 1),
                                 execution.mtp_confidence,
+                                None,
                                 trace.then_some(&mut first_score),
                                 execution.probe_head.then_some(&mut candidates),
                                 execution.mtp_copy_wide,
@@ -8326,6 +8341,14 @@ impl Model {
                 }
             }
             if let Some((state, w)) = &mut mtp {
+                if let Some(rows) = &mut shadow_rows {
+                    // Replace any rejected suffix on the next forward pass.
+                    if rows.len() < pos {
+                        return Err(invalid());
+                    }
+                    rows.truncate(pos);
+                    rows.extend(tile.iter().map(|(x, _)| x[0]));
+                }
                 state.record(pos, tile.iter().map(|(x, _)| x[0]));
                 if pos < prompt {
                     state.advance(w, &self.idx, r, &seq[0], end)?;
@@ -8983,6 +9006,10 @@ impl Model {
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if let Some((state, _)) = &mtp {
+            if let Some(rows) = shadow_rows {
+                let mut replay = mtp::State::new(new_cache(), false);
+                replay.replay(self.mtp.as_ref().unwrap(), self, r, &seq[0], prompt, &rows)?;
+            }
             state.report();
             println!("mtp_bypass_proposal_ms={:.2} mtp_bypass_decode_ms={:.2}", ms(bypass_draft), ms(bypass_decode));
             println!("mtp_end={mtp_end} calls={mtp_end_calls}");

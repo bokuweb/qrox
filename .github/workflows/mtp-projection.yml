@@ -6,7 +6,7 @@ permissions:
 jobs:
   projection:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     env:
       RUSTFLAGS: -C target-cpu=native
     steps:
@@ -19,3 +19,8 @@ jobs:
           rustc -C target-cpu=native --print cfg | grep -E 'avx512vnni|avx512vl|f16c|fma' || true
           cargo test --locked --release --lib shared_token_projection_is_bit_exact
           cargo run --locked --release --no-default-features --example mtp_projection
+      - name: Compare warmed single-sequence synthetic decode on AMD
+        run: |
+          if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
+            MTP_PAIR=true MTP_YMM=true QROX_COMPARE_SHARE_TOKEN=1 bash benches/mtp_synthetic.sh
+          fi

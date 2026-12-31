@@ -50,6 +50,10 @@ fn short_projection_policy() {
     }
     assert_eq!(tail_policy("4", true), None);
 }
+pub fn mtp_projection(w: &[Block], x: &[Block], out: &mut [[f32; 4]]) -> bool {
+    split(w, x, out, 128, q8::mtp_projection)
+}
+
 pub fn matvec_tail<const N: usize>(w: &[Block], x: &[Block], out: &mut [[f32; N]]) -> bool {
     assert!((2..=5).contains(&N));
     #[cfg(all(

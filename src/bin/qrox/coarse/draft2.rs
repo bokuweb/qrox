@@ -276,7 +276,7 @@ impl Shortlist {
         &self,
         w: &[Block],
         x: &[Block],
-        candidates: Option<&mut Vec<usize>>,
+        mut candidates: Option<&mut Vec<usize>>,
         extra: Option<&[usize]>,
     ) -> std::io::Result<(u64, f32, f32)> {
         if x.len() != B || w.len() != self.tiles.len() * 16 * B {
@@ -320,9 +320,11 @@ impl Shortlist {
             best.select_nth_unstable_by(K - 1, compare);
             best.truncate(K);
         }
-        if let Some(ids) = candidates {
-            ids.clear();
-            ids.extend(best.iter().map(|&(_, id)| id));
+        if !MASS {
+            if let Some(ids) = candidates.as_deref_mut() {
+                ids.clear();
+                ids.extend(best.iter().map(|&(_, id)| id));
+            }
         }
         self.calls.fetch_add(1, Relaxed);
         let scores = best
@@ -338,6 +340,11 @@ impl Shortlist {
             // Indexed order makes the sum independent of Rayon work stealing.
             let mut rows: Vec<_> = scores.collect();
             rows.sort_unstable_by(compare);
+            // Shadow replay needs ranks after exact Q8 rescoring.
+            if let Some(ids) = candidates {
+                ids.clear();
+                ids.extend(rows.iter().map(|&(_, id)| id));
+            }
             let &(top, id) = rows.first().ok_or(std::io::ErrorKind::InvalidData)?;
             let gap = rows.get(1).map_or(0., |r| top - r.0);
             let mass = rows.iter().map(|r| (r.0 - top).exp()).sum::<f32>();
@@ -423,6 +430,11 @@ fn packed_scores_and_selection() {
     assert!(gap > 0. && gap.is_finite());
     let (winner, delta, prob) = head.score::<true, true>(&w, x).unwrap();
     assert_eq!((winner, delta), (id, gap));
+    let mut ranked = Vec::new();
+    let result = head.scan::<true, true, false>(&w, x, Some(&mut ranked), Some(&[])).unwrap();
+    assert_eq!(result, (winner, delta, prob));
+    assert_eq!(ranked[0] as u64, winner);
+    assert_eq!(ranked.len(), K);
     assert!((1. / K as f32..=1.).contains(&prob));
     let zero = [Block {
         scale: [0; 2],

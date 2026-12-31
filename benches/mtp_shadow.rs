@@ -1,0 +1,189 @@
+//! Read QROX_MTP_SHADOW=1 diagnostics for exactly one generation from stdin.
+//! Only hit counts and draft probabilities are needed. No token IDs.
+use std::io::{self, BufRead};
+
+#[derive(Debug)]
+struct Row {
+    hits: usize,
+    rank: usize,
+    prefix: Vec<f32>,
+}
+
+fn parse(line: &str, index: usize) -> Row {
+    let (meta, scores) = line.split_once(" prefix=[").unwrap();
+    let mut fields = meta.split_whitespace();
+    let mut field = |name| {
+        fields
+            .next()
+            .unwrap()
+            .strip_prefix(name)
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    assert_eq!(field("mtp_shadow="), index);
+    let depth = field("depth=");
+    let hits = field("hits=");
+    let rank = field("rank=");
+    assert!(fields.next().is_none());
+    assert!(rank <= 128 && (rank == 1) == (hits == depth));
+    let mut prefix: Vec<f32> = scores
+        .strip_suffix(']')
+        .unwrap()
+        .split(", ")
+        .map(|v| v.parse().unwrap())
+        .collect();
+    assert!(hits <= depth && (1..=5).contains(&depth) && prefix.len() == 5);
+    prefix.truncate(depth);
+    assert!(prefix.iter().all(|v| (0.0..=1.0).contains(v)));
+    assert!(prefix.windows(2).all(|v| v[0] >= v[1]));
+    Row { hits, rank, prefix }
+}
+
+// Every verification commits a correction or bonus in addition to its hits.
+// Finishing a shorter prefix may expose a better draft at the next position.
+fn oracle(rows: &[Row], cap: usize) -> usize {
+    branch_oracle(rows, cap, 1)
+}
+
+// A sibling leaf at the first mismatch can add one correct token. It
+// cannot reuse descendants of the rejected parent. Charge no extra time
+// for the sibling, so this is only a lower bound on verifier rounds.
+fn branch_oracle(rows: &[Row], cap: usize, width: usize) -> usize {
+    let mut cost = vec![0; rows.len() + 1];
+    for (i, row) in rows.iter().enumerate().rev() {
+        let sibling = usize::from((2..=width).contains(&row.rank));
+        let hits = (row.hits + sibling).min(cap).min(rows.len() - i - 1);
+        cost[i] = 1 + cost[i + 1..=i + 1 + hits].iter().min().unwrap();
+    }
+    cost[0]
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct Stats {
+    passes: usize,
+    columns: usize,
+    scored: usize,
+    accepted: [usize; 5],
+}
+
+fn simulate(rows: &[Row], cap: usize, extend: f32, keep: f32) -> Stats {
+    let mut stats = Stats::default();
+    let mut pos = 0;
+    while pos < rows.len() {
+        let row = &rows[pos];
+        let mut live = 0;
+        for &mass in row.prefix.iter().take(cap.min(rows.len() - pos - 1)) {
+            stats.scored += 1;
+            if live > 0 && mass < keep {
+                break;
+            }
+            live += 1;
+            if mass < extend {
+                break;
+            }
+        }
+        stats.passes += 1;
+        stats.columns += 1 + live;
+        let hits = live.min(row.hits);
+        for slot in &mut stats.accepted[..hits] {
+            *slot += 1;
+        }
+        pos += 1 + hits;
+    }
+    stats
+}
+
+fn main() {
+    let mut rows = vec![];
+    for line in io::stdin().lock().lines().map(Result::unwrap) {
+        if line.starts_with("mtp_shadow=") {
+            rows.push(parse(&line, rows.len()));
+        }
+    }
+    assert!(!rows.is_empty());
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.prefix.len(), 5.min(rows.len() - i));
+    }
+    for width in [2, 4, 8, 128] {
+        let recovered = rows
+            .iter()
+            .filter(|r| r.hits == 0 && (2..=width).contains(&r.rank))
+            .count();
+        println!(
+            "width={width} recovered_first={recovered} leaf_min_passes={}",
+            branch_oracle(&rows, 5, width)
+        );
+    }
+    for cap in 1..=5 {
+        let hits = rows.iter().filter(|r| r.hits >= cap).count();
+        println!(
+            "depth={cap} hits={hits} eligible={} min_passes={}",
+            rows.len().saturating_sub(cap - 1),
+            oracle(&rows, cap)
+        );
+        for (extend, keep) in [(95, 80), (80, 60), (60, 40), (0, 0)] {
+            let stats = simulate(&rows, cap, extend as f32 / 100., keep as f32 / 100.);
+            println!("cap={cap} extend={extend} keep={keep} {stats:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(hits: &[usize]) -> Vec<Row> {
+        hits.iter()
+            .enumerate()
+            .map(|(i, &matched)| Row {
+                hits: matched,
+                rank: 0,
+                prefix: vec![1.; 5.min(hits.len() - i)],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shorter_prefix_can_win() {
+        let trace = rows(&[1, 3, 0, 0, 0]);
+        assert_eq!(oracle(&trace, 5), 2);
+        assert_eq!(simulate(&trace, 5, 0., 0.).passes, 4);
+        assert_eq!(oracle(&trace, 0), 5);
+    }
+
+    #[test]
+    fn pruned_score_and_final_bonus() {
+        let mut trace = rows(&[2, 1, 1]);
+        trace[0].prefix = vec![0.96, 0.79, 0.7];
+        assert_eq!(
+            simulate(&trace, 5, 0.95, 0.8),
+            Stats {
+                passes: 2,
+                columns: 3,
+                scored: 2,
+                accepted: [1, 0, 0, 0, 0],
+            }
+        );
+        assert_eq!(simulate(&trace, 5, 0., 0.).passes, 1);
+    }
+
+    #[test]
+    fn sibling_cannot_reuse_rejected_descendants() {
+        let mut trace = rows(&[0, 0, 0, 0]);
+        trace[0].rank = 2;
+        assert_eq!(branch_oracle(&trace, 5, 2), 3);
+        assert_eq!(branch_oracle(&trace, 5, 1), 4);
+        trace[0].rank = 0;
+        assert_eq!(branch_oracle(&trace, 5, 128), 4);
+    }
+
+    #[test]
+    #[should_panic]
+    fn rejects_increasing_mass() {
+        parse(
+            "mtp_shadow=0 depth=2 hits=1 rank=2 prefix=[0.1, 0.2, 0, 0, 0]",
+            0,
+        );
+    }
+}

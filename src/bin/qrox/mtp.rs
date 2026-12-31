@@ -90,6 +90,7 @@ fn deep_floor_limits_proposals_after_two_guesses() {
 }
 
 pub(super) struct Weights {
+    pub(super) share_token: bool,
     enorm: Vec<f32>,
     hnorm: Vec<f32>,
     project: Matrix,
@@ -182,6 +183,7 @@ impl Weights {
             })
             .collect::<io::Result<_>>()?;
         Ok(Self {
+            share_token: false,
             enorm,
             hnorm,
             project,
@@ -235,6 +237,25 @@ impl Weights {
             }
         }
         let mut out = vec![[[0.; H]; 4]; tokens.len()];
+        if self.share_token && tokens.len() == 1 {
+            let mut q = Vec::with_capacity(512);
+            for stream in x.chunks_exact(2 * H) {
+                if q.is_empty() {
+                    q.extend(stream[..H].as_chunks::<32>().0.iter().map(crate::shared::quant));
+                } else {
+                    q.extend_from_within(..64);
+                }
+                q.extend(stream[H..].as_chunks::<32>().0.iter().map(crate::shared::quant));
+            }
+            let mut y = vec![[0.; 4]; H];
+            assert!(crate::parallel::mtp_projection(&self.project.blocks, &q, &mut y));
+            for (i, row) in out[0].iter_mut().enumerate() {
+                for (dst, v) in row.iter_mut().zip(&y) {
+                    *dst = v[i];
+                }
+            }
+            return out;
+        }
         for (x, rows) in x
             .chunks(6 * 2 * H)
             .zip(out.as_flattened_mut().chunks_mut(6))
@@ -333,7 +354,7 @@ impl Weights {
             (pages, model.mtp_coarse.as_ref())
         {
             let (id, gap, probability) = if prefix.is_some() {
-                shortlist.scan::<true, true, false>(&model.out.blocks, &q, None, extra)?
+                shortlist.scan::<true, true, false>(&model.out.blocks, &q, candidates, extra)?
             } else if rank_gap {
                 shortlist.scan::<true, false, false>(&model.out.blocks, &q, None, extra)?
             } else {
@@ -519,6 +540,12 @@ fn mtp_tail_pause_retries_and_preserves_successful_prefixes() {
     assert_eq!(p.misses, 0);
 }
 
+#[derive(Default)]
+pub(super) struct Shadow {
+    scores: [f32; 5],
+    ranks: [Vec<usize>; 5],
+}
+
 pub(super) struct State {
     cache: qsa::Cache,
     // inputs[i] is the trunk residual read by position first + i. Every
@@ -627,6 +654,7 @@ impl State {
         pos: usize,
         depth: usize,
         confidence: Confidence,
+        mut shadow: Option<&mut Shadow>,
         mut first_score: Option<&mut Option<(u64, f32)>>,
         mut candidates: Option<&mut Vec<usize>>,
         wide_copy: bool,
@@ -674,9 +702,13 @@ impl State {
                     pages.as_deref(),
                     extra.as_deref(),
                     rank_gap,
-                    (confidence.tail_enabled() || (first && confidence.first > 0.))
+                    (shadow.is_some() || confidence.tail_enabled() || (first && confidence.first > 0.))
                         .then_some(&mut prefix),
-                    candidates.take(),
+                    match shadow.as_deref_mut() {
+                        Some(trace) => Some(&mut trace.ranks[scored]),
+                        None if !first || confidence.tail_enabled() || confidence.first > 0. => None,
+                        None => candidates.take(),
+                    },
                 )?;
                 head += now.elapsed();
                 // Only expose a score when the shortlist actually computed mass.
@@ -685,6 +717,12 @@ impl State {
                     if let Some(slot) = first_score.take() {
                         *slot = Some((id, prefix));
                     }
+                }
+                if let Some(trace) = shadow.as_deref_mut() {
+                    trace.scores[scored] = prefix;
+                    scored += 1;
+                    first = false;
+                    return Ok((id, can_extend));
                 }
                 let (weak, extend_prefix) = confidence.thresholds(scored, prefix);
                 bypass = first && (gap.is_some_and(|g| g < w.first_gap) || weak);
@@ -778,6 +816,54 @@ impl State {
             self.cache.rewind(self.first, index);
         }
         Ok((ids, used))
+    }
+
+    // Replay from each committed position in a separate cache. Future tokens
+    // are only exposed to the match counter, never to the draft shortlist.
+    pub fn replay(
+        &mut self,
+        w: &Weights,
+        model: &Model,
+        r: &mut BufReader<File>,
+        tokens: &[u64],
+        prompt: usize,
+        residuals: &[Residual],
+    ) -> io::Result<()> {
+        if prompt == 0 || residuals.len() < tokens.len().saturating_sub(1) {
+            return Err(invalid());
+        }
+        for pos in 0..prompt {
+            self.record(pos, std::iter::once(residuals[pos]));
+            if self.pending() >= 64 || pos + 1 == prompt {
+                self.advance(w, &model.idx, r, &tokens[..prompt], pos + 1)?;
+            }
+        }
+        let confidence = Confidence::new(0, 0, 0, 0)?;
+        let mut trace = Shadow::default();
+        for pos in prompt..tokens.len().saturating_sub(1) {
+            let depth = 5.min(tokens.len() - pos - 1);
+            trace.scores.fill(0.);
+            let (ids, used) = self.propose(
+                w, model, r, &tokens[..=pos], pos, depth, confidence,
+                Some(&mut trace), None, None, false, |_| false,
+            )?.ok_or_else(invalid)?;
+            if used != depth {
+                return Err(invalid());
+            }
+            let hits = ids[..depth].iter().zip(&tokens[pos + 1..])
+                .take_while(|(a, b)| a == b).count();
+            // Only the first mismatch has a valid parent on the committed path.
+            let rank = if hits < depth {
+                trace.ranks[hits].iter()
+                    .position(|&id| id as u64 == tokens[pos + hits + 1])
+                    .map_or(0, |i| i + 1)
+            } else {
+                1
+            };
+            println!("mtp_shadow={} depth={depth} hits={hits} rank={rank} prefix={:?}", pos - prompt, trace.scores);
+            self.record(pos, std::iter::once(residuals[pos]));
+        }
+        Ok(())
     }
 
     pub fn observe(&mut self, matched: usize) {
@@ -880,6 +966,7 @@ mod tests {
             })
             .collect();
         Weights {
+            share_token: false,
             enorm: g.vec(H, 1.),
             hnorm: g.vec(4 * H, 1.),
             project: g.matrix(2 * H, H, 0.03),
@@ -929,12 +1016,16 @@ mod tests {
     // Unquantized activations, following the MTP graph of llama.cpp.
     #[test]
     fn inputs_and_experts_match_the_float_graph() {
-        let w = weights();
+        let mut w = weights();
         let mut g = Random(11);
         let tokens: Vec<[f32; H]> = (0..3).map(|_| std::array::from_fn(|_| g.next())).collect();
         let previous: Vec<Residual> = (0..3).map(|_| g.residual()).collect();
         let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + 1e-6).sqrt();
         let x = w.inputs(&tokens, &previous);
+        let single = w.inputs(&tokens[..1], &previous[..1]);
+        w.share_token = true;
+        assert_eq!(w.inputs(&tokens[..1], &previous[..1]), single);
+        assert_eq!(w.inputs(&tokens, &previous), x);
         for i in 0..3 {
             let (e, h) = (rms(&tokens[i]), rms(previous[i].as_flattened()));
             for s in 0..4 {
