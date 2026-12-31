@@ -4269,6 +4269,7 @@ fn profile_live_gdn() {
 }
 #[cfg(all(test, feature = "runtime"))]
 fn profile_prefixes(model: &Layer) {
+    let prefix = std::env::var_os("QROX_COMPARE_GDN_PREFIX").is_some();
     let scan = std::env::var_os("QROX_COMPARE_SCAN").is_some();
     let include_commit = std::env::var_os("QROX_SCAN_COMMIT").is_some();
     let reject = std::env::var_os("QROX_SCAN_REJECT").is_some();
@@ -4276,8 +4277,9 @@ fn profile_prefixes(model: &Layer) {
     let compare_rows = std::env::var("QROX_COMPARE_TAIL_ROWS")
         .ok()
         .map(|s| s.parse::<usize>().unwrap());
+    assert!(!prefix || (!scan && compare_rows.is_none()));
     for direct in [false, true] {
-        for live in 2..=5 {
+        for live in 2..=if prefix { 3 } else { 5 } {
             let mut caches: [[[Cache; 1]; 1]; 2] = Default::default();
             let mut saved = [Vec::new(), Vec::new()];
             let mut times: [Vec<u128>; 2] = Default::default();
@@ -4290,7 +4292,11 @@ fn profile_prefixes(model: &Layer) {
                     let c = &mut caches[m][0];
                     c[0].temporal = true;
                     c[0].recording = true;
-                    let full_width = m == 0 && compare_rows.is_none();
+                    let full_width = m == 0 && compare_rows.is_none() && !prefix;
+                    crate::parallel::GDN_PREFIX.set(prefix && m == 1);
+                    if prefix {
+                        assert_eq!(model.direct_prefix(live), m == 1);
+                    }
                     crate::parallel::TAIL_ROWS
                         .set([if m == 0 { 0 } else { compare_rows.unwrap_or(0) }; 4]);
                     let now = Instant::now();
@@ -4340,6 +4346,12 @@ fn profile_prefixes(model: &Layer) {
                 t.sort_unstable();
                 t[t.len() / 2]
             });
+            if prefix {
+                eprintln!(
+                    "prefix_gdn direct={direct} width={live} prior_us={full} prefix_us={short}"
+                );
+                continue;
+            }
             if scan {
                 eprintln!("scan_gdn direct={direct} width={live} prior_us={full} short_us={short}");
                 continue;

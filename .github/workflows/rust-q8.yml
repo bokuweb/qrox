@@ -22,6 +22,10 @@ on:
         description: Compare live expert routing on AVX-512 VNNI
         type: boolean
         default: false
+      mtp_defaults:
+        description: Compare automatic router and PLE defaults with prior EPYC settings
+        type: boolean
+        default: false
       mtp_reads:
         description: Profile live MTP defaults, exact vocabulary pruning and task sizing on EPYC
         type: boolean
@@ -78,7 +82,7 @@ jobs:
             cargo test --release --locked --bin qrox coarse::draft2 -- --include-ignored --nocapture --test-threads=1
             exit 0
           fi
-          if [[ "${{ inputs.mtp_gdn }}" == true || "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
+          if [[ "${{ inputs.mtp_defaults }}" == true || "${{ inputs.mtp_gdn }}" == true || "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
             if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${{ inputs.mtp_router }}" == "${{ inputs.mtp_ple }}" ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
               echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC except for individual router or PLE profiles"
               exit 0
@@ -97,6 +101,11 @@ jobs:
             fi
             if [[ "${{ inputs.mtp_reads }}" == true ]]; then
               modes=(plain twofull1 twodefault1 twoboth1 twobothhead1 twobothgrain1 twodefault1 twofull1)
+            fi
+            if [[ "${{ inputs.mtp_defaults }}" == true ]]; then
+              cargo test --release --locked --bin qrox automatic_live_only_for_profiled_mtp
+              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
+              modes=(plain twoboth1 twodefault1 twodefault1 twoboth1 twoboth1 twodefault1 twodefault1 twoboth1 plain_end)
             fi
             if [[ "${{ inputs.mtp_router }}" == true ]]; then
               modes=(plain twoboth1 twobothroute1 twobothroute1 twoboth1 twoboth2 twobothroute2 twobothroute2 twoboth2)
@@ -151,7 +160,7 @@ jobs:
                 fi
               fi
               if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
-              if [[ "$mode" == twodefault1 ]]; then unset QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS; fi
+              if [[ "$mode" == twodefault1 ]]; then unset QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
               if [[ "${{ inputs.mtp_gdn }}" == true ]]; then
                 expected=false
@@ -169,7 +178,8 @@ jobs:
                 grep -q "^ple_parallel=true live_ple=$expected$" "$dir/$mode.log"
               fi
               if [[ "$mode" == twodefault1 ]]; then
-                grep -q '^live_mix=true' "$dir/$mode.log"
+                grep -q '^ple_parallel=true live_ple=true$' "$dir/$mode.log"
+                grep -q '^live_mix=true live_router=true$' "$dir/$mode.log"
                 grep -q 'live_columns=true' "$dir/$mode.log"
               fi
               if [[ "$mode" == two* ]]; then grep -q "mtp_coarse_bits=2" "$dir/$mode.log"; fi

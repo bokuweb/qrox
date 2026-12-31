@@ -323,8 +323,21 @@ fn live_default(
     }
 }
 
+fn live_pair_default(live: &'static str, configured: impl Fn(&str) -> bool) -> &'static str {
+    if configured("QROX_LIVE_ROUTER") || configured("QROX_LIVE_PLE") {
+        "0"
+    } else {
+        live
+    }
+}
+
 #[test]
 fn automatic_live_only_for_profiled_mtp() {
+    assert_eq!(live_pair_default("1", |_| false), "1");
+    assert_eq!(live_pair_default("0", |_| false), "0");
+    for key in ["QROX_LIVE_ROUTER", "QROX_LIVE_PLE"] {
+        assert_eq!(live_pair_default("1", |k| k == key), "0");
+    }
     assert_eq!(live_default(true, &[1], &[false], 2, |_| false), "1");
     for (amd, draft, adaptive, bits) in [
         (false, 1, false, 2),
@@ -646,7 +659,6 @@ pub fn run(
     let down_sums = flags("QROX_DOWN_SUM", "0")?;
     let sums = flags("QROX_TILE_SUM", "0")?;
     let shared_columns = flags("QROX_SHARED_COLUMNS", "0")?;
-    let live_router = flags("QROX_LIVE_ROUTER", "0")?;
     let router_groups = flags("QROX_ROUTER_GROUPS", "0")?;
     let prompt_par = flags("QROX_PROMPT_PAR", "0")?;
     let shared_tails = flags("QROX_SHARED_TAIL", "0")?;
@@ -813,7 +825,6 @@ pub fn run(
     let router_tiles = flags("QROX_ROUTER_TILE", "0")?;
     let router_flags = flags("QROX_ROUTER_ROWS", "0")?;
     let cache_flags = flags("QROX_PLE_CACHE", "0")?;
-    let live_ple = flags("QROX_LIVE_PLE", "0")?;
     let ple_flags = flags("QROX_PLE_PARALLEL", "1")?;
     let mix = flags("QROX_MIX_PARALLEL", "1")?;
     // Verification can write the first recurrent update
@@ -915,6 +926,10 @@ pub fn run(
     let [live_gdn, live_qsa, live_mix, live_columns] = LIVE_OPTIONS.map(|k| flags(k, live));
     let (live_gdn, live_qsa, live_mix, live_columns) =
         (live_gdn?, live_qsa?, live_mix?, live_columns?);
+    // Keep the original four defaults independent of the newer pair's overrides.
+    let pair = live_pair_default(live, |k| std::env::var_os(k).is_some());
+    let live_router = flags("QROX_LIVE_ROUTER", pair)?;
+    let live_ple = flags("QROX_LIVE_PLE", pair)?;
     let use_mtp = mtp_draft.iter().any(|&n| n > 0);
     if use_mtp && (six || mtp_path.is_none() || learned.contains(&true)) {
         return Err(io::Error::new(
