@@ -1,0 +1,21 @@
+name: MTP shared token projection
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  projection:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      RUSTFLAGS: -C target-cpu=native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check and time synthetic Q8 projections
+        run: |
+          lscpu | grep '^Model name'
+          rustc -C target-cpu=native --print cfg | grep -E 'avx512vnni|avx512vl|f16c|fma' || true
+          cargo test --locked --release --lib shared_token_projection_is_bit_exact
+          cargo run --locked --release --no-default-features --example mtp_projection

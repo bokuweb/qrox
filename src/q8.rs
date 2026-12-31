@@ -174,7 +174,7 @@ impl Activation for Block {
 
 #[inline(always)]
 fn rows<const N: usize>(matrix: &[Block], input: &[impl Activation], out: &mut [f32]) {
-    rows_impl::<N, _, false>(matrix, input, out, &[])
+    rows_impl::<N, _, false, false>(matrix, input, out, &[])
 }
 
 #[cfg(all(
@@ -185,7 +185,7 @@ fn rows<const N: usize>(matrix: &[Block], input: &[impl Activation], out: &mut [
     target_feature = "fma"
 ))]
 #[inline(always)]
-fn rows_impl<const N: usize, A: Activation, const CACHE: bool>(
+fn rows_impl<const N: usize, A: Activation, const CACHE: bool, const MTP: bool>(
     matrix: &[Block],
     input: &[A],
     out: &mut [f32],
@@ -200,7 +200,20 @@ fn rows_impl<const N: usize, A: Activation, const CACHE: bool>(
     unsafe {
         let mut acc = [_mm256_setzero_ps(); N];
         let bias = _mm256_set1_epi8(-128);
-        for (k, x) in input.iter().enumerate() {
+        // The token projection is identical in all four residual streams.
+        // Broadcast the unreduced accumulator so rounding stays unchanged.
+        let shared = if MTP { 64 } else { 0 };
+        if MTP {
+            for (w, x) in matrix[..shared].iter().zip(input) {
+                let xv = _mm256_loadu_si256(x.bytes().as_ptr().cast());
+                let wv = _mm256_xor_si256(_mm256_loadu_si256(w.values.as_ptr().cast()), bias);
+                let v = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(x.bias(xv), wv, xv));
+                acc[0] = _mm256_fmadd_ps(v, _mm256_set1_ps(x.factor() * w.factor()), acc[0]);
+            }
+            acc = [acc[0]; N];
+        }
+        for (k, x) in input[shared..].iter().enumerate() {
+            let k = k + shared;
             let dx = x.factor();
             let xv = _mm256_loadu_si256(x.bytes().as_ptr().cast());
             let correction = x.bias(xv);
@@ -238,7 +251,7 @@ fn native_scale(b: &Block) -> f32 {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 #[inline(always)]
-fn rows_impl<const N: usize, A: Activation, const CACHE: bool>(
+fn rows_impl<const N: usize, A: Activation, const CACHE: bool, const MTP: bool>(
     matrix: &[Block],
     input: &[A],
     out: &mut [f32],
@@ -252,6 +265,21 @@ fn rows_impl<const N: usize, A: Activation, const CACHE: bool>(
     // partial sums in registers until the row is finished.
     unsafe {
         let mut acc = [[vdupq_n_f32(0.); N]; 2];
+        let shared = if MTP { 64 } else { 0 };
+        if MTP {
+            let mut even = vdupq_n_f32(0.);
+            let mut odd = even;
+            let add = |sum, k: usize| {
+                let (w, x) = (&matrix[k], &input[k]);
+                let v = vcvtq_f32_s32(partial_bytes(&w.values, x.bytes()));
+                vfmaq_n_f32(sum, v, x.factor() * w.factor())
+            };
+            for k in 0..32 {
+                even = add(even, k * 2);
+                odd = add(odd, k * 2 + 1);
+            }
+            acc = [[even; N], [odd; N]];
+        }
         let mut add = |k: usize, x: &A, lane: usize| {
             let dx = x.factor();
             for r in 0..N {
@@ -267,8 +295,9 @@ fn rows_impl<const N: usize, A: Activation, const CACHE: bool>(
                 acc[lane][r] = vfmaq_n_f32(acc[lane][r], v, dx * factor);
             }
         };
-        let mut pairs = input.chunks_exact(2);
+        let mut pairs = input[shared..].chunks_exact(2);
         for (i, pair) in pairs.by_ref().enumerate() {
+            let i = i + shared / 2;
             add(2 * i, &pair[0], 0);
             add(2 * i + 1, &pair[1], 1);
         }
@@ -292,7 +321,7 @@ fn rows_impl<const N: usize, A: Activation, const CACHE: bool>(
     )
 )))]
 #[inline(always)]
-fn rows_impl<const N: usize, A: Activation, const CACHE: bool>(
+fn rows_impl<const N: usize, A: Activation, const CACHE: bool, const MTP: bool>(
     matrix: &[Block],
     input: &[A],
     out: &mut [f32],
@@ -1481,6 +1510,20 @@ pub fn matvec_columns<const N: usize>(
     matvec_prefix::<N, N>(matrix, inputs, out)
 }
 
+/// Project four [token, residual] streams with a shared 2048-wide token.
+/// Refuse unequal token halves before writing any output.
+pub fn mtp_projection(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 4]]) -> bool {
+    if inputs.len() != 512 || out.len().checked_mul(128) != Some(matrix.len())
+        || inputs.chunks_exact(128).skip(1).any(|x| x[..64] != inputs[..64])
+    {
+        return false;
+    }
+    for (w, dst) in matrix.chunks_exact(128).zip(out) {
+        rows_impl::<4, _, false, true>(inputs, w, dst, &[]);
+    }
+    true
+}
+
 /// Decode activation scales once per worker chunk. Keep both 34-byte Q8
 /// streams in their original layout and retain the usual reduction order.
 pub fn scaled_prefix<const N: usize>(
@@ -1503,7 +1546,7 @@ pub fn scaled_prefix<const N: usize>(
         *s = b.factor();
     }
     for (w, dst) in matrix.chunks_exact(width).zip(out) {
-        rows_impl::<N, _, true>(inputs, w, &mut dst[..N], &scales[..inputs.len()]);
+        rows_impl::<N, _, true, false>(inputs, w, &mut dst[..N], &scales[..inputs.len()]);
     }
     true
 }
@@ -1674,6 +1717,30 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn shared_token_projection_is_bit_exact() {
+        fn block(i: usize) -> Block {
+            Block {
+                scale: (0x1800 + (i * 53 % 4096) as u16).to_le_bytes(),
+                values: core::array::from_fn(|j| ((i * 71 + j * 29 + i * j) ^ (i >> 3)) as i8),
+            }
+        }
+        let weights: [_; 128 * 37] = core::array::from_fn(block);
+        let mut x: [_; 512] = core::array::from_fn(block);
+        for i in 1..4 {
+            x.copy_within(..64, i * 128);
+        }
+        let mut original = [[0.; 4]; 37];
+        let mut shared = original;
+        assert!(matvec_columns(&weights, &x, &mut original));
+        assert!(mtp_projection(&weights, &x, &mut shared));
+        assert_eq!(original.map(|v| v.map(f32::to_bits)), shared.map(|v| v.map(f32::to_bits)));
+        x[447].values[31] ^= 1;
+        assert!(!mtp_projection(&weights, &x, &mut shared));
+        assert!(!mtp_projection(&weights, &x[..511], &mut shared));
+        assert!(!mtp_projection(&weights[1..], &x, &mut shared));
+    }
+
     #[test]
     fn dot_extremes_and_tails() {
         let mut seed = 31337u32;
