@@ -87,6 +87,11 @@ def main():
         # Projections of the PLE rows, which are all zero.
         "zeros": size(30, [WIDTH, 4 * WIDTH]),
     }
+    # Optional repetition fixture. Keep full vocabulary scan costs but only
+    # allow a small set of rows to produce nonzero logits.
+    repeat = os.getenv("QROX_SYNTHETIC_REPEAT") == "1"
+    if repeat:
+        regions["repeat_head"] = size(8, [WIDTH, VOCAB])
     base, end = {}, 0
     for name, data in regions.items():
         base[name] = end
@@ -109,7 +114,7 @@ def main():
         add(f"{prefix}_up.weight", 8, [256, 8192], "dense")
 
     add("token_embd.weight", 14, [WIDTH, VOCAB], "tokens")
-    add("output.weight", 8, [WIDTH, VOCAB], "dense")
+    add("output.weight", 8, [WIDTH, VOCAB], "repeat_head" if repeat else "dense")
     mixer("output_hc", 256)
     # The MTP layer has the same output mixer, so it can agree with the trunk.
     for name, kind, dims, offset in tensors[-3:]:
@@ -171,6 +176,9 @@ def main():
             f.seek(start + base[name])
             if not isinstance(data, int):
                 f.write(data)
+        if repeat:
+            f.seek(start + base["repeat_head"])
+            f.write(regions["dense"][:size(8, [WIDTH, 8])])
         f.truncate(start + end)
     with open(os.path.join(out, "synthetic-00002-of-00002.gguf"), "wb") as f:
         shape = [128, PLE_ROWS]

@@ -34,6 +34,10 @@ on:
         description: Alternate two-position VNNI and baseline on EPYC
         type: boolean
         default: false
+      mtp_seed:
+        description: Verify one MTP seed plus history continuations on repetitive synthetic output
+        type: boolean
+        default: false
       mtp_borrow:
         description: Compare in-place two-position verification on EPYC
         type: boolean
@@ -110,7 +114,7 @@ jobs:
             cargo test --release --locked --bin qrox coarse::draft2 -- --include-ignored --nocapture --test-threads=1
             exit 0
           fi
-          if [[ "${{ inputs.mtp_borrow }}" == true || "${{ inputs.mtp_gate2 }}" == true || "${{ inputs.mtp_panel2 }}" == true || "${{ inputs.mtp_first_gap }}" == true || "${{ inputs.mtp_ymm }}" == true || "${{ inputs.mtp_pair }}" == true || "${{ inputs.mtp_gap }}" == true || "${{ inputs.mtp_defaults }}" == true || "${{ inputs.mtp_gdn }}" == true || "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
+          if [[ "${{ inputs.mtp_seed }}" == true || "${{ inputs.mtp_borrow }}" == true || "${{ inputs.mtp_gate2 }}" == true || "${{ inputs.mtp_panel2 }}" == true || "${{ inputs.mtp_first_gap }}" == true || "${{ inputs.mtp_ymm }}" == true || "${{ inputs.mtp_pair }}" == true || "${{ inputs.mtp_gap }}" == true || "${{ inputs.mtp_defaults }}" == true || "${{ inputs.mtp_gdn }}" == true || "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
             if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${{ inputs.mtp_router }}" == "${{ inputs.mtp_ple }}" ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
               echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC except for individual router or PLE profiles"
               exit 0
@@ -118,6 +122,7 @@ jobs:
             export RUSTFLAGS="-C target-cpu=native"
             cargo build --release --locked --bin qrox
             dir=$(mktemp -d)
+            if [[ "${{ inputs.mtp_seed }}" == true ]]; then export QROX_SYNTHETIC_REPEAT=1; fi
             python3 synthetic_qwen4.py "$dir" 1 42
             model="$dir/synthetic-00001-of-00002.gguf"
             python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
@@ -185,7 +190,14 @@ jobs:
               target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
               modes=(plain twobothrouteplegate1 twobothroutepleborrowgate1 twobothroutepleborrowgate1 twobothrouteplegate1 twobothrouteplegate1 twobothroutepleborrowgate1 plain_end)
             fi
+            if [[ "${{ inputs.mtp_seed }}" == true ]]; then
+              cargo test --release --locked --bin qrox mtp_history_tail | grep -E 'mtp_history_tail_respects_conflicts_and_budget .* ok'
+              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
+              modes=(plain twodefault1 twoseed1 twoseed1 twodefault1 twodefault1 twoseed1 plain_end)
+            fi
             for mode in "${modes[@]}"; do
+              export QROX_MTP_HISTORY_TAIL=0
+              if [[ "$mode" == twoseed1 ]]; then export QROX_MTP_HISTORY_TAIL=1; fi
               export QROX_BORROW_PAIR=0
               if [[ "$mode" == *borrowgate1 ]]; then export QROX_BORROW_PAIR=1; fi
               export QROX_FUSE_GATE2=0
@@ -241,7 +253,7 @@ jobs:
                 fi
               fi
               if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
-              if [[ "$mode" == twodefault1 ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
+              if [[ "$mode" == twodefault1 || "$mode" == twoseed1 ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
               if [[ "${{ inputs.mtp_gdn }}" == true ]]; then
                 expected=false
@@ -279,6 +291,7 @@ jobs:
               grep -E '^(ple_parallel=|q8_tail_rows=|head_coarse_|mtp_|threads=|blocks=|prefill=|live_mix=|prompt_parallel=)' "$dir/$mode.log"
               grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
               diff -u "$dir/plain.ids" "$dir/$mode.ids"
+              if [[ "$mode" == twoseed1 ]]; then grep -q '^mtp_outcome=history_' "$dir/$mode.log"; fi
             done
             exit 0
           fi

@@ -210,6 +210,7 @@ struct Execution {
     // Tokens drafted per verification by the MTP layer. Zero disables it.
     mtp: usize,
     adaptive_mtp: bool,
+    mtp_history_tail: bool,
     cold_guard: bool,
     draft_tail: bool,
     short_tail: bool,
@@ -938,6 +939,7 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let history_tail = flags("QROX_MTP_HISTORY_TAIL", "0")?;
     let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
     let mtp_coarse = match std::env::var("QROX_MTP_COARSE").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("0") => 0,
@@ -1574,6 +1576,7 @@ pub fn run(
             rate_guard: count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
             mtp,
+            mtp_history_tail: history_tail[round % history_tail.len()],
             adaptive_mtp: adaptive_mtp[round % adaptive_mtp.len()],
             span: span[round % span.len()],
             resync: resync[round % resync.len()],
@@ -3871,6 +3874,83 @@ fn draft_trim_never_commits_uncomputed_outputs() {
         }
     }
     assert_eq!(draft_live([9., 8., f32::NAN, 9., 9.], 6), 3);
+}
+
+// Use the first MTP prediction as part of the search key. Only already
+// committed history can supply the continuation. A tie keeps the common
+// prefix so conflicting delimiters do not inflate verification width.
+fn mtp_history_tail(row: &[u64], ids: &mut [u64; 5], limit: usize) -> usize {
+    let history = &row[row.len().saturating_sub(8192)..];
+    assert!((1..=5).contains(&limit));
+    let mut best = 0;
+    let mut extra = 0;
+    for (end, &token) in history.iter().enumerate() {
+        if token != ids[0] || end < 3 || end + limit > history.len() {
+            continue;
+        }
+        let matched = history[..end]
+            .iter()
+            .rev()
+            .zip(history.iter().rev())
+            .take(15)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if matched < 3 || matched < best {
+            continue;
+        }
+        let next = &history[end + 1..];
+        if matched > best {
+            best = matched;
+            extra = limit - 1;
+            ids[1..1 + extra].copy_from_slice(&next[..extra]);
+        } else {
+            extra = ids[1..1 + extra]
+                .iter()
+                .zip(next)
+                .take_while(|(a, b)| a == b)
+                .count();
+        }
+    }
+    let last = ids[extra];
+    ids[1 + extra..].fill(last);
+    extra + 1
+}
+
+#[test]
+fn mtp_history_tail_respects_conflicts_and_budget() {
+    let row = [
+        1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 9, 8, 12, 1, 2, 3,
+    ];
+    let mut ids = [4; 5];
+    assert_eq!(mtp_history_tail(&row, &mut ids, 5), 3);
+    assert_eq!(ids, [4, 5, 6, 6, 6]);
+    let row = [1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3];
+    for limit in 1..=5 {
+        let mut ids = [4; 5];
+        assert_eq!(mtp_history_tail(&row, &mut ids, limit), limit);
+        for i in 0..=limit {
+            let mut tokens = row.to_vec();
+            tokens.extend(ids);
+            let mut verified = [4, 5, 6, 7, 8, 9];
+            verified[i] = 77;
+            let (kept, matched) = commit_slice(&mut tokens, &verified, limit + 1);
+            assert_eq!((kept, matched), (i + 1, i));
+            assert_eq!(&tokens[row.len()..], &verified[..kept]);
+        }
+    }
+    assert_eq!(mtp_history_tail(&row, &mut [8; 5], 5), 1);
+    assert_eq!(mtp_history_tail(&[2, 3, 4, 5, 6, 2, 3], &mut [4; 5], 5), 1);
+}
+
+#[derive(Default, Copy, Clone)]
+struct MtpCost {
+    calls: usize,
+    proposed: usize,
+    accepted: usize,
+    draft: Duration,
+    target: Duration,
+    logits: Duration,
+    recovery: Duration,
 }
 
 // Probe one token after a miss. Grow only when the target verifies
@@ -6304,6 +6384,7 @@ impl Model {
         let mut mtp_verify = Duration::ZERO;
         let mut mtp_logits = Duration::ZERO;
         let mut mtp_recovery = Duration::ZERO;
+        let mut mtp_costs = [MtpCost::default(); 4];
         let mut mtp_committed = 0usize;
         let mut mtp_replayed = 0usize;
         let mut trimmed_heads = [(0usize, Duration::ZERO); 3];
@@ -6493,6 +6574,9 @@ impl Model {
             let mut suffix_batch = false;
             let mut learned_batch = false;
             let mut mtp_depth = mtp_limit;
+            let mut history_extended = false;
+            let mut mtp_cost_index = None;
+            let mut proposal_elapsed = Duration::ZERO;
             let mut margins = [0.; 5];
             let mut budget = 6;
             let mut budgets = [6; N];
@@ -6666,6 +6750,7 @@ impl Model {
                     if !retry_extended && predictions.is_none() && pos >= learned_resume {
                         let proposal_start = trace.then(Instant::now);
                         let proposal = if let Some((state, weights)) = mtp.as_mut() {
+                            let begin = Instant::now();
                             let draft = state.propose(
                                 weights,
                                 self,
@@ -6674,10 +6759,20 @@ impl Model {
                                 pos,
                                 mtp_limit.min(remaining - 1),
                             )?;
-                            draft.map(|(ids, used)| {
+                            let proposal = draft.map(|(mut ids, used)| {
                                 mtp_depth = used;
+                                if execution.mtp_history_tail && execution.mtp == 1 && used == 1 {
+                                    mtp_depth = mtp_history_tail(
+                                        &seq[0][..=pos],
+                                        &mut ids,
+                                        5.min(remaining - 1),
+                                    );
+                                    history_extended = mtp_depth > 1;
+                                }
                                 (ids, mtp::UNSCORED)
-                            })
+                            });
+                            proposal_elapsed = begin.elapsed();
+                            proposal
                         } else if let (Some(state), Some(weights)) =
                             (draft.as_mut(), self.drafter.as_ref())
                         {
@@ -7396,13 +7491,28 @@ impl Model {
                     // token. It was never proposed by the draft model.
                     let matched = (accepted - accepted_before).min(mtp_depth);
                     accepted = accepted_before + matched;
-                    state.observe(matched);
+                    state.observe(if history_extended {
+                        matched.min(1)
+                    } else {
+                        matched
+                    });
+                    let index =
+                        usize::from(history_extended) * 2 + usize::from(matched < mtp_depth);
+                    mtp_cost_index = Some(index);
+                    let cost = &mut mtp_costs[index];
+                    cost.calls += 1;
+                    cost.proposed += mtp_depth;
+                    cost.accepted += matched;
+                    cost.draft += proposal_elapsed;
                 }
                 times[3] += timer.elapsed();
                 // The last verified batch has no rollback, but still contributes
                 // to the cost per committed token. Include setup in the total.
                 let head_end = verify_start.map(|_| Instant::now());
                 if let (Some(start), Some(end), true) = (verify_start, head_end, mtp.is_some()) {
+                    let cost = &mut mtp_costs[mtp_cost_index.unwrap()];
+                    cost.target += timer - start;
+                    cost.logits += end - timer;
                     mtp_verify += timer - start;
                     mtp_logits += end - timer;
                     mtp_committed += keep[0];
@@ -7553,6 +7663,7 @@ impl Model {
                 let recovery_elapsed = now.elapsed();
                 recovery_time += recovery_elapsed;
                 if learned_batch && mtp.is_some() {
+                    mtp_costs[mtp_cost_index.unwrap()].recovery += recovery_elapsed;
                     mtp_recovery += recovery_elapsed;
                 }
                 report_batch(recovery_elapsed);
@@ -7629,6 +7740,14 @@ impl Model {
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if let Some((state, _)) = &mtp {
             state.report();
+            for (kind, c) in ["full", "reject", "history_full", "history_reject"]
+                .into_iter()
+                .zip(mtp_costs)
+            {
+                if c.calls > 0 {
+                    println!("mtp_outcome={kind} calls={} proposed={} accepted={} proposal_ms={:.2} target_ms={:.2} logits_ms={:.2} recovery_ms={:.2}", c.calls, c.proposed, c.accepted, ms(c.draft), ms(c.target), ms(c.logits), ms(c.recovery));
+                }
+            }
             println!("mtp_committed={mtp_committed} mtp_replayed={mtp_replayed} mtp_target_ms={:.2} mtp_logits_ms={:.2} mtp_recovery_ms={:.2}",
                 ms(mtp_verify), ms(mtp_logits), ms(mtp_recovery));
         }
