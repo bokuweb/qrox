@@ -7639,6 +7639,26 @@ impl Model {
                                         reject_stats.0 += usize::from(skipped > 0);
                                         reject_stats.1 += skipped;
                                     }
+                                    3 | 4 if execution.reject_head && learned_batch && execution.mtp > 0 => {
+                                        let n = if partial { width } else { 6 };
+                                        let first = seq[i].len() - (n - 1);
+                                        let draft = &seq[i][first..first + live - 1];
+                                        let skipped = if live == 3 {
+                                            let (out, skipped) = crate::parallel::reject_prefix::<3>(
+                                                &self.out.blocks, &packed, draft,
+                                            )?;
+                                            ids[..3].copy_from_slice(&out);
+                                            skipped
+                                        } else {
+                                            let (out, skipped) = crate::parallel::reject_prefix::<4>(
+                                                &self.out.blocks, &packed, draft,
+                                            )?;
+                                            ids[..4].copy_from_slice(&out);
+                                            skipped
+                                        };
+                                        reject_stats.0 += usize::from(skipped > 0);
+                                        reject_stats.1 += skipped;
+                                    }
                                     3 => ids[..3].copy_from_slice(
                                         &crate::parallel::trimmed_greedy::<3>(
                                             &self.out.blocks,

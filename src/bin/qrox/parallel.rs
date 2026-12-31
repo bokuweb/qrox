@@ -2273,59 +2273,112 @@ pub fn verify_grouped<const N: usize>(
     verify_tiles(w, width, x, width * 6, q8::matvec6)
 }
 
-// Once another row beats the draft, commit_slice can only emit column zero.
-// The relaxed counter publishes no data. Seeing it late just costs extra work.
 pub fn reject_pair(w: &[Block], x: &[Block], draft: u64) -> std::io::Result<([u64; 2], usize)> {
+    reject_prefix::<2>(w, x, &[draft])
+}
+
+// Once a draft loses at column i, only columns 0..=i can be committed.
+// A stale read of live merely does extra work. Each retained column is
+// evaluated over every tile using the same accumulation as trimmed_greedy.
+pub fn reject_prefix<const N: usize>(
+    w: &[Block],
+    x: &[Block],
+    draft: &[u64],
+) -> std::io::Result<([u64; N], usize)> {
     use std::io::ErrorKind;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-    let width = x.len() / 2;
-    if width == 0 || x.len() != width * 2 || !w.len().is_multiple_of(width) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    if !(2..=4).contains(&N) || draft.len() != N - 1 || x.is_empty() || !x.len().is_multiple_of(N) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let width = x.len() / N;
+    if !w.len().is_multiple_of(width) {
         return Err(ErrorKind::InvalidInput.into());
     }
     let count = w.len() / width;
-    if draft >= count as u64 {
-        return Err(ErrorKind::InvalidInput.into());
+    let mut thresholds = [0.; N];
+    for (i, &id) in draft.iter().enumerate() {
+        if id >= count as u64 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let start = id as usize * width;
+        let mut target = [[0.; N]];
+        if !q8::matvec_columns(&w[start..start + width], x, &mut target) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        thresholds[i] = target[0][i];
     }
-    let start = draft as usize * width;
-    let mut target = [[0.; 2]];
-    if !q8::matvec_columns(&w[start..start + width], x, &mut target) {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    let threshold = target[0][0];
-    let lost = AtomicBool::new(false);
+    let live = AtomicUsize::new(N);
     let skipped = AtomicUsize::new(0);
     const TILE: usize = 256;
-    let mut ids = reduce_tiles::<2, TILE>(count, false, |best, j| {
+    let mut ids = reduce_tiles::<N, TILE>(count, false, |best, j| {
         let first = j * TILE;
         let len = TILE.min(count - first);
         let tile = &w[first * width..(first + len) * width];
-        let mut rows = [[0.; 2]; TILE];
+        let mut rows = [[0.; N]; TILE];
         let rows = &mut rows[..len];
-        if lost.load(Relaxed) {
-            // Same accumulation and reduction as column zero of the pair.
-            if !q8::matvec_prefix::<1, 2>(tile, &x[..width], rows) {
-                return Err(ErrorKind::InvalidInput.into());
-            }
-            skipped.fetch_add(len, Relaxed);
-            return check_rows(best, first, rows);
-        }
-        if !q8::matvec_columns(tile, x, rows) {
+        let cols = live.load(Relaxed);
+        let ok = match cols {
+            c if c == N => q8::matvec_columns(tile, x, rows),
+            1 => q8::matvec_prefix::<1, N>(tile, &x[..width], rows),
+            2 => q8::matvec_prefix::<2, N>(tile, &x[..2 * width], rows),
+            3 => q8::matvec_prefix::<3, N>(tile, &x[..3 * width], rows),
+            _ => unreachable!(),
+        };
+        if !ok {
             return Err(ErrorKind::InvalidInput.into());
         }
+        if cols < N {
+            skipped.fetch_add(len * (N - cols), Relaxed);
+        }
         let next = check_rows(best, first, rows)?;
-        let (score, id) = next[0];
-        if score > threshold || (score == threshold && id < draft) {
-            lost.store(true, Relaxed);
+        for i in 0..cols - 1 {
+            let (score, id) = next[i];
+            if score > thresholds[i] || (score == thresholds[i] && id < draft[i]) {
+                live.fetch_min(i + 1, Relaxed);
+                break;
+            }
         }
         Ok(next)
     })?;
-    if lost.into_inner() {
-        if ids[0] == draft {
+    let kept = live.into_inner();
+    if kept < N {
+        if ids[kept - 1] == draft[kept - 1] {
             return Err(ErrorKind::InvalidData.into());
         }
-        ids[1] = 0;
+        ids[kept..].fill(0);
     }
     Ok((ids, skipped.into_inner()))
+}
+
+#[test]
+fn reject_prefix_matches_all_first_mismatch_positions() {
+    fn check<const N: usize>() {
+        let block = |v| Block { scale: 0x3c00u16.to_le_bytes(), values: [v; 32] };
+        let mut w = vec![block(1); 1031 * 3];
+        for id in [2, 1019] {
+            w[id * 3..id * 3 + 3].fill(block(3));
+        }
+        w[7 * 3..8 * 3].fill(block(-128));
+        let x: Vec<_> = (0..N * 3).map(|i| block(if i / 3 % 2 == 0 { 1 } else { -1 })).collect();
+        let reference = trimmed_greedy::<N>(&w, &x).unwrap();
+        for pos in 0..N {
+            let mut draft = reference[..N - 1].to_vec();
+            if pos < N - 1 {
+                draft[pos] = if pos % 2 == 0 { 1019 } else { 0 };
+            }
+            let (result, skipped) = reject_prefix::<N>(&w, &x, &draft).unwrap();
+            assert_eq!(result[..=pos], reference[..=pos]);
+            assert!(result[pos + 1..].iter().all(|&id| id == 0));
+            if !active() {
+                assert_eq!(skipped, (1031 - 256) * (N - pos - 1));
+            }
+        }
+        assert!(reject_prefix::<N>(&w, &x, &[]).is_err());
+        assert!(reject_prefix::<N>(&w, &x, &vec![1031; N - 1]).is_err());
+    }
+    check::<2>();
+    check::<3>();
+    check::<4>();
 }
 
 #[test]

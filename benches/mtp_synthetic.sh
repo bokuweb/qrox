@@ -10,7 +10,14 @@ set -eo pipefail
     fi
     exit 0
   fi
-  if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${MTP_ROUTER:-false}" == "${MTP_PLE:-false}" ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
+  multi_reject=false
+  if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_TAIL_GAP:-false}" == true ]]; then
+    multi_reject=true
+    if ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+      echo "::notice::Non-EPYC multi-token rejection correctness run. Exclude timings from AMD results."
+    fi
+  fi
+  if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "$multi_reject" == false && "${MTP_ROUTER:-false}" == "${MTP_PLE:-false}" ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
     echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC except for individual router or PLE profiles"
     exit 0
   fi
@@ -119,6 +126,11 @@ trap 'rm -rf "$dir"' EXIT
     modes=(plain twobothrouteple1 twobothrouteple3 twobothrouteplekeep3 twobothroutepleprune3
            twobothroutepleprune3 twobothrouteplekeep3 twobothrouteple3 twobothrouteple1 plain_end)
   fi
+  if [[ "$multi_reject" == true ]]; then
+    cargo test --release --locked --bin qrox reject_prefix_matches | grep 'reject_prefix_matches.* ok'
+    modes=(plain twobothrouteple1 twobothrouteple2 twobothrouteplereject2 twobothrouteple3 twobothrouteplereject3
+           twobothrouteplereject3 twobothrouteple3 twobothrouteplereject2 twobothrouteple2 twobothrouteple1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
     export QROX_MTP_TAIL_GAP=0
     export QROX_MTP_SPLIT=0
@@ -194,9 +206,12 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
     if [[ "$mode" == twogdn* || "$mode" == twodefault* || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
     export QROX_MTP_REJECT_HEAD=0
-    if [[ "$mode" == twodefaultreject1 ]]; then export QROX_MTP_REJECT_HEAD=1; fi
+    if [[ "$mode" == *reject? ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
-    if [[ "$mode" == twodefaultreject1 ]]; then
+    if [[ "$mode" == *reject? ]]; then
+      if [[ "$multi_reject" == true ]]; then
+        grep "^trimmed_head_width=$((1 + ${mode: -1})) calls=[1-9]" "$dir/$mode.log"
+      fi
       grep '^reject_head_calls=[1-9]' "$dir/$mode.log"
     fi
     if [[ "$mode" == twodefault* && "${MTP_DEFAULTS:-false}" == true ]]; then
