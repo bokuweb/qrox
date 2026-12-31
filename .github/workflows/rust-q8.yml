@@ -2,6 +2,10 @@ name: Rust CPU kernels
 on:
   workflow_dispatch:
     inputs:
+      qwen_eight:
+        description: Compare eight-column Qwen projections on EPYC
+        type: boolean
+        default: false
       mtp_shortlist:
         description: Compare 2-bit and 4-bit proposals using the public Qwen4 Q6 output matrix
         type: boolean
@@ -47,6 +51,11 @@ jobs:
       - name: Test native Rust kernels and compare to pinned ggml
         run: |
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.qwen_eight }}" == true ]]; then
+            grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo || exit 0
+            RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --lib profile_qwen_eight -- --ignored --nocapture
+            exit 0
+          fi
           if [[ "${{ inputs.mtp_shortlist }}" == true ]]; then
             grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo || exit 0
             export RUSTFLAGS="-C target-cpu=native" RAYON_NUM_THREADS=4

@@ -1345,3 +1345,92 @@ fn profile_single_slices() {
 
 pub(super) mod dot16;
 pub(super) mod head16;
+
+#[test]
+#[ignore = "synthetic Qwen Q8, one worker"]
+fn profile_qwen_eight() {
+    extern crate std;
+    use std::{hint::black_box, time::Instant, vec, vec::Vec};
+    fn bench<const K: usize>(rows: usize) {
+        let mut seed = 101u32;
+        let mut block = || Block {
+            scale: (0x2100 + (seed as u16 % 1024)).to_le_bytes(),
+            values: core::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as i8
+            }),
+        };
+        let w: Vec<_> = (0..rows * K).map(|_| block()).collect();
+        let x: [[Block; K]; 8] = core::array::from_fn(|_| core::array::from_fn(|_| block()));
+        let stride = rows + 7;
+        let mut y = vec![77.; stride * 8];
+        let mut tmp = vec![[0.; 8]; rows];
+        let mut golden = y.clone();
+        let mut times = [[0u128; 9]; 8];
+        for rep in 0..9 {
+            for index in 0..times.len() {
+                let i = (index + rep) % times.len();
+                y.fill(77.);
+                let t = Instant::now();
+                macro_rules! run {
+                    ($r:literal,$m:literal) => {{
+                        let n = rows / $r * $r;
+                        paired_impl::<$r, 8, K, $m>(&w[..n * K], &x, y.as_mut_ptr(), stride);
+                        if n < rows {
+                            paired_impl::<1, 8, K, 0>(
+                                &w[n * K..],
+                                &x,
+                                y.as_mut_ptr().add(n),
+                                stride,
+                            );
+                        }
+                    }};
+                }
+                unsafe {
+                    match i {
+                        0 => {
+                            for c in 0..8 {
+                                assert!(super::matvec(&w, &x[c], &mut y[c * stride..][..rows]));
+                            }
+                        }
+                        1 => {
+                            assert!(super::matvec_columns::<8>(&w, x.as_flattened(), &mut tmp));
+                            for (r, row) in tmp.iter().enumerate() {
+                                for c in 0..8 {
+                                    y[c * stride + r] = row[c];
+                                }
+                            }
+                        }
+                        2 => run!(1, 0),
+                        3 => run!(2, 0),
+                        4 => run!(3, 0),
+                        5 => run!(1, 1),
+                        6 => run!(2, 1),
+                        _ => run!(2, 4),
+                    }
+                }
+                black_box(&y);
+                times[i][rep] = t.elapsed().as_nanos();
+                if i == 0 && rep == 0 {
+                    golden.copy_from_slice(&y);
+                }
+                for (j, (a, b)) in y.iter().zip(&golden).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "mode={i} row={j}");
+                }
+            }
+        }
+        std::println!(
+            "qwen_eight k={} rows={rows} median_ns independent columns r1 r2 r3 r1b r2b r2x {:?}",
+            K * 32,
+            times.map(|mut t| {
+                t.sort_unstable();
+                t[4]
+            })
+        );
+    }
+    bench::<64>(385);
+    bench::<64>(2048);
+    bench::<64>(7760);
+    bench::<128>(64);
+    bench::<8>(256);
+}
