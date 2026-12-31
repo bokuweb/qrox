@@ -27,6 +27,12 @@ compare_projection=${QROX_COMPARE_GDN_PROJECTION:-0}
 compare_wide=${QROX_COMPARE_GDN_WIDE:-0}
 compare_panel=${QROX_COMPARE_MTP_PANEL:-0}
 compare_backoff=${QROX_COMPARE_MTP_BACKOFF:-0}
+compare_combined=${QROX_COMPARE_MTP_COMBINED:-0}
+if [[ $compare_combined == 1 ]]; then
+    compare_end=1
+    compare_state=1
+    compare_groups=1
+fi
 check_mtp=0
 if [[ $compare_panel == 1 || $compare_wide == 1 || $compare_backoff == 1 || $compare_projection == 1 || $compare_end == 1 || $compare_groups == 1 || $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
@@ -41,6 +47,11 @@ run_mode() (
     if [[ $compare_end == 1 ]]; then
         export QROX_MTP_END=0 QROX_DFLASH_TAIL=0 QROX_DRAFT_TRACE=1
         if [[ $mode == mtp_end ]]; then export QROX_MTP_END=1; fi
+    fi
+    if [[ $compare_combined == 1 ]]; then
+        export QROX_MTP_REJECT_HEAD=0 QROX_MTP_PAIR_HEAD=0 QROX_MTP_SHARED_ROWS=0
+        if [[ $mode == mtp_cut_split ]]; then export QROX_MTP_REJECT_HEAD=1; fi
+        if [[ $mode == mtp_* ]]; then export QROX_MTP_END=1; fi
     fi
     if [[ $compare_pair == 1 ]]; then
         export QROX_MTP_PAIR_HEAD=0 QROX_HEAD_PANEL6=0 QROX_HEAD_COARSE=0
@@ -71,12 +82,12 @@ run_mode() (
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
             if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
             if [[ $mode == mtp_prune3 ]]; then export QROX_MTP_TAIL_GAP=0.01; fi ;;
-        mtp|mtp_panel*|mtp_proj*|mtp_end|mtp_prefix|mtp_copy|mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_stack_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split|seed|seed_short|record_*|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
+        mtp|mtp_panel*|mtp_proj*|mtp_end|mtp_prefix|mtp_copy|mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_stack_split|mtp_cut_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split|seed|seed_short|record_*|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
     esac
     case $mode in
-        mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_stack_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split)
+        mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_stack_split|mtp_cut_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split)
             export QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_SPLIT=0 QROX_MTP_GROUP_SPLIT=0 QROX_MTP_STACK_PAIR=0
-            if [[ $mode == mtp_stack_split ]]; then export QROX_MTP_GROUP_SPLIT=4 QROX_MTP_STACK_PAIR=1; fi
+            if [[ $mode == mtp_stack_split || $mode == mtp_cut_split ]]; then export QROX_MTP_GROUP_SPLIT=4 QROX_MTP_STACK_PAIR=1; fi
             if [[ $mode == mtp_half_split ]]; then export QROX_MTP_GROUP_SPLIT=2; fi
             if [[ $mode == mtp_quarter_split ]]; then export QROX_MTP_GROUP_SPLIT=4; fi
             if [[ $compare_shared == 1 ]]; then
@@ -103,7 +114,7 @@ run_mode() (
     fi
     if [[ $compare_state == 1 ]]; then
         export QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=1 QROX_GDN_FIXED_TWO=0
-        if [[ $mode == mtp_fixed* ]]; then export QROX_GDN_FIXED_TWO=1; fi
+        if [[ $mode == mtp_fixed* || ( $compare_combined == 1 && $mode == mtp_*split ) ]]; then export QROX_GDN_FIXED_TWO=1; fi
     fi
     case $mode in seed|seed_short|record_*|hybrid*) export QROX_MTP_HISTORY_TAIL=1 ;; esac
     if [[ $compare_record == 1 || $compare_key == 1 ]]; then
@@ -135,7 +146,7 @@ run_mode() (
         if [[ -n ${QROX_MTP_DRAFT:-} ]]; then
             if [[ $compare_end == 1 ]]; then
                 expected='false calls=0'
-                if [[ $mode == mtp_end ]]; then expected='true calls=[1-9][0-9]*'; fi
+                if [[ $mode == mtp_end || ( $compare_combined == 1 && $mode == mtp_* ) ]]; then expected='true calls=[1-9][0-9]*'; fi
                 grep -Eq "^mtp_end=$expected$" "$dir/log" || {
                     echo "mode=$mode unexpected MTP end-pass count" >&2
                     exit 1
@@ -254,7 +265,7 @@ run_mode() (
         fi
         if [[ $compare_state == 1 ]]; then
             fixed=false
-            if [[ $mode == mtp_fixed* ]]; then fixed=true; fi
+            if [[ $mode == mtp_fixed* || ( $compare_combined == 1 && $mode == mtp_*split ) ]]; then fixed=true; fi
             calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/log")
             grep -q "^gdn_fixed_two=$fixed state_calls=$((30 * calls)) " "$dir/log" || {
                 echo "mode=$mode unexpected GDN state path or count" >&2
@@ -267,9 +278,13 @@ run_mode() (
         # would otherwise mask a dispatch regression behind the same IDs.
         grep -E "^mtp_expert_split=$expected calls=[1-9][0-9]* routes=[1-9][0-9]* groups=[1-9][0-9]* singletons=[1-9]" "$dir/log" \
             | cut -d' ' -f2-5 > "$dir/routes" || { echo "mode=$mode no singleton jobs measured" >&2; exit 1; }
+        if [[ $mode == mtp_cut_split ]]; then
+            # All drafts may be accepted, in which case no rows can be skipped.
+            grep -Eq '^reject_head_calls=[0-9]+ skipped_rows=[0-9]+$' "$dir/log"
+        fi
         if [[ $compare_groups == 1 ]]; then
             stack=false
-            if [[ $mode == mtp_stack_split ]]; then stack=true; fi
+            if [[ $mode == mtp_stack_split || $mode == mtp_cut_split ]]; then stack=true; fi
             grep -qx "mtp_stack_pair=$stack" "$dir/log"
             grep -Eq "^mtp_group_split=$QROX_MTP_GROUP_SPLIT multi_groups=[1-9]" "$dir/log" || {
                 echo "mode=$mode missing multi-position Expert groups" >&2
@@ -284,6 +299,13 @@ run_mode() (
     grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ $compare_combined == 1 ]]; then
+    for mode in plain mtp mtp_experts mtp_stack_split mtp_cut_split \
+                mtp_cut_split mtp_stack_split mtp_experts mtp plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_panel == 1 ]]; then
     for mode in plain mtp_panel_raw mtp_panel16 mtp_panel_lane mtp_panel_lane mtp_panel16 mtp_panel_raw plain; do
         run_mode "$mode"
