@@ -4,7 +4,7 @@
 
 Qwen4 の Rust 単独生成（`--generate`）では、AMD AVX-512 VNNI で `QROX_MTP="$MODEL" QROX_MTP_DRAFT=1 QROX_MTP_COARSE=2` を指定すると、固定1トークン先読みの検証で[必要な2位置だけを計算する](profiles/q6-c8a-budget.md#2位置の検証とavx-512)。MTP層を含むGGUFが必要。`QROX_LIVE_GDN`、`QROX_LIVE_QSA`、`QROX_LIVE_MIX`、`QROX_LIVE_COLUMNS` のいずれかを明示すると自動選択を解除し、未指定の項目は無効になる。従来の計算量で比較するには `QROX_LIVE_GDN=0` を追加する。
 
-Qwen4 の MTP で `QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1` を追加すると、[Expert 選択と埋め込みの射影](profiles/q6-c8a-budget.md#ルーターと埋め込みの検証幅)も検証する位置に絞れる。両方とも既定は無効。Rust の単独生成で評価中。
+上記のAMD自動設定では、[Expert 選択と埋め込みの射影](profiles/q6-c8a-budget.md#epycでの併用と短いgdn射影)も2位置に絞る。以前の自動設定と比較するには `QROX_LIVE_ROUTER=0 QROX_LIVE_PLE=0` を追加する。どちらか一方を明示すると、もう一方は無効になる。MTP 自体は明示指定が必要。
 
 Nano 95B の AVX-512 対応 CPU での 8 並列には [`qrox "$MODEL" --nano-parallel 8`](profiles/nano.md#dot16実験用--nano-parallel-8-で既定オン) を使う。Rust の DOT16 と Expert キューを併用する。llama-server を直接 `--no-repack` で起動すると DOT16 は動かない。従来の 8 枠設定は `QROX_NANO_DOT16=0` で比較できる。
 
