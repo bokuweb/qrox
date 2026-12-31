@@ -3,6 +3,7 @@ use super::{json, peak_rss_bytes, post_json, Command, Instant, Result, Server, T
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 
+const PAIR: &str = "QROX_Q6_PAIR active";
 const PANEL_UP: &str = "QROX_Q6_PANEL active original-gate-up";
 const PANEL_DOWN: &str = "QROX_Q6_PANEL active down";
 const GGML_EXPERT: &str = "Nano ggml expert active";
@@ -17,6 +18,7 @@ fn log_paths(reader: impl BufRead) -> std::io::Result<Value> {
         let line = String::from_utf8_lossy(&line);
         eprintln!("{line}");
         for marker in [
+            PAIR,
             PANEL_UP,
             PANEL_DOWN,
             RANGE_UP,
@@ -238,7 +240,12 @@ pub(crate) fn run() -> Result<()> {
     let ranges = args[0] == "nano" && std::env::var("QROX_PROBE_QUANT_RANGE").as_deref() == Ok("1");
     let hybrid = args[0] == "nano" && std::env::var("QROX_PROBE_GGML_EXPERT").as_deref() == Ok("1");
     let panel = args[0] == "qwen" && std::env::var("QROX_PROBE_Q6_PANEL").as_deref() == Ok("1");
+    let pair = args[0] == "qwen" && std::env::var("QROX_PROBE_Q6_PAIR").as_deref() == Ok("1");
+    if pair && panel {
+        return Err("choose one Qwen comparison at a time".into());
+    }
     let extra = match (ranges, hybrid) {
+        (false, false) if pair => Some("qrox-pair"),
         (false, false) if panel => Some("qrox-panel"),
         (true, true) => return Err("choose one Nano comparison at a time".into()),
         (true, false) => Some("qrox-range"),
@@ -250,7 +257,7 @@ pub(crate) fn run() -> Result<()> {
             let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
             let range = variant == "qrox-range";
             let ggml = variant == "qrox-ggml";
-            let build = if range || ggml || variant == "qrox-panel" {
+            let build = if range || ggml || matches!(variant, "qrox-panel" | "qrox-pair") {
                 "qrox"
             } else {
                 variant
@@ -319,7 +326,9 @@ pub(crate) fn run() -> Result<()> {
                 } else {
                     cmd.env(
                         "QROX_RUST_EXPERT",
-                        if variant == "qrox-panel" {
+                        if variant == "qrox-pair" {
+                            "56-pair"
+                        } else if variant == "qrox-panel" {
                             "56-panel"
                         } else {
                             "56"
@@ -356,7 +365,10 @@ pub(crate) fn run() -> Result<()> {
                     );
                 }
             }
-            if variant == "qrox-panel" && !panel_observed(&markers) {
+            if variant == "qrox-pair" && !pair_observed(&markers) {
+                return Err("missing Q6 paired projection confirmation".into());
+            }
+            if matches!(variant, "qrox-panel" | "qrox-pair") && !panel_observed(&markers) {
                 return Err("missing Q6 panel confirmation for gate/up or down".into());
             }
             if range && !range_observed(&markers) {
@@ -423,4 +435,17 @@ fn panel_requires_both_paths() {
     assert!(panel_observed(
         &log_paths(format!("{PANEL_UP}\n{PANEL_DOWN}").as_bytes()).unwrap()
     ));
+}
+
+fn pair_observed(markers: &Value) -> bool {
+    markers
+        .as_array()
+        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(PAIR)))
+}
+#[test]
+fn pair_requires_execution() {
+    assert!(!pair_observed(
+        &log_paths(b"QROX_RUST_EXPERT=56-pair\n".as_slice()).unwrap()
+    ));
+    assert!(pair_observed(&log_paths(PAIR.as_bytes()).unwrap()));
 }
