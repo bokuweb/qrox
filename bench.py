@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import statistics
 import subprocess
 from pathlib import Path
@@ -33,7 +34,18 @@ def measure(variant, config, threads):
             rows.append(row)
     if p.returncode or sorted(r["pl"] for r in rows) != sorted(config.parallel):
         raise RuntimeError(p.stdout[-3000:])
+    # Announcements are emitted once per process and shape, across all trials.
+    active = {(int(b), int(k)) for b, k in re.findall(
+        r"qrox: Rust Qwen Q8 dense active \(([78]) columns\) width=(\d+)", p.stdout)}
     for row in rows:
+        b = row["pl"]
+        flag = {7: "QROX_Q8_SEVEN", 8: "QROX_Q8_EIGHT"}.get(b)
+        requested = variant == "qrox" and flag is not None and os.getenv(flag) == "1"
+        widths = sorted(k for columns, k in active if columns == b)
+        row["qwen_q8_requested"] = requested
+        row["qwen_q8_observed_widths"] = widths
+        if requested and config.require_qwen_q8 and widths != [2048, 4096]:
+            raise RuntimeError(f"{flag} requested but observed widths {widths}. Check repacking and VNNI.")
         if (row["pp"], row["tg"], row["n_threads"], row["n_gpu_layers"]) != (config.prompt, config.generate, threads, 0):
             raise ValueError(row)
     return rows
@@ -48,7 +60,12 @@ def main():
     parser.add_argument("--parallel", type=int, nargs="+", default=[1, 2, 4, 6, 8])
     parser.add_argument("--prompt", type=int, default=256)
     parser.add_argument("--generate", type=int, default=128)
+    parser.add_argument("--require-qwen-q8", action="store_true",
+                        help="Require activation logs for both input widths at each requested Qwen batch size")
     a = parser.parse_args()
+    if a.require_qwen_q8 and not any(b in a.parallel and os.getenv(key) == "1"
+            for b, key in [(7, "QROX_Q8_SEVEN"), (8, "QROX_Q8_EIGHT")]):
+        parser.error("Enable QROX_Q8_SEVEN=1 or QROX_Q8_EIGHT=1 and include its batch size")
     if (min(a.parallel + [a.prompt, a.generate]) < 1 or len(set(a.parallel)) != len(a.parallel)
             or len(set(a.threads)) != len(a.threads)):
         parser.error("Use positive lengths and unique thread and parallel counts")
@@ -67,6 +84,12 @@ def main():
     for pl in a.parallel:
         for metric, unit in (("speed_tg", "decode tok/s"), ("speed_pp", "prefill tok/s"),
                              ("t", "total s")):
+            if len(a.threads) > 1:
+                for t in a.threads:
+                    baseline, candidate = (statistics.median(scores[v, pl, t, metric])
+                                           for v in ("base", "qrox"))
+                    gain = baseline/candidate if metric == "t" else candidate/baseline
+                    print(f"B={pl} {unit} @{t} base {baseline:.2f}, qrox {candidate:.2f}, {gain:.3f}x")
             best = min if metric == "t" else max
             base, fast = [best((statistics.median(scores[v, pl, t, metric]), t)
                                for t in a.threads) for v in ("base", "qrox")]

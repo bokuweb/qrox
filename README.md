@@ -1618,7 +1618,14 @@ done
 
 ### 複数リクエストの通常生成で Q8_0 の読み出しを共有する
 
-`QROX_Q8_EIGHT=1` は Qwen4 の 8 系列が各 1 トークンを生成するステップで、未再配置の Q8_0 重みを共有する実験用設定。既定は無効。AVX-512 VNNI 対応の x86_64 で入力幅 2048、出力 8192 / 12288 / 248320 行が対象。起動設定だけでは適用を確認できないので、生成時のログで `Rust Qwen Q8 dense active (8 columns) width=2048` を確認する。[合成測定と再現手順](profiles/qwen-eight.md)
+`QROX_Q8_SEVEN=1` と `QROX_Q8_EIGHT=1` は Qwen4 の 7、8 系列が各 1 トークンを生成するステップで、未再配置の Q8_0 重みを共有する実験用設定。独立に指定でき、既定は両方無効。AVX-512 VNNI 対応の x86_64 で入力幅 2048（出力 8192 / 12288 / 248320 行）と 4096（出力 2048 行）が対象。生成時のログで `Rust Qwen Q8 dense active (7 columns) width=2048` のように列数と入力幅を確認できる。[合成測定と再現手順](profiles/qwen-eight.md)
+
+```sh
+QROX_Q8_SEVEN=1 QROX_Q8_EIGHT=1 python3 bench.py "$MODEL" --parallel 1 7 8 \
+  --threads 16 32 --runs 3 --require-qwen-q8 --out build/qwen78.jsonl
+```
+
+`--require-qwen-q8` は有効にした列数の両方の入力幅についてプロセス内での発動を確認する。再配置で通常経路に戻った場合など、ログが不足すると計測を中断する。JSONL の `qwen_q8_observed_widths` は確認できた入力幅で、各ステップでの利用率は示さない。比較は同じスレッド数の行を使う。
 
 `QROX_NATIVE_BATCH=1` は未再配置の Q8_0 で 2〜6 系列の各 1 トークンを同時に処理する場合に使う。既定は無効。Qwen4 本体、AVX-512 VNNI と AVX2、内積長 8192 以下が対象。検証用の full と同じ作業配列を使う。追加の重みコピーは不要。単独生成には別途 `QROX_NATIVE_ROWS=1` を使う。
 

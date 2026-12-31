@@ -1,0 +1,31 @@
+import json
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import bench
+
+
+class BatchActivation(unittest.TestCase):
+    def measure(self, variant, logs, strict=True):
+        config = SimpleNamespace(model="mock", prompt=32, generate=8, parallel=[7, 8],
+                                 require_qwen_q8=strict)
+        rows = [json.dumps(dict(n_kv_max=4096, pl=b, pp=32, tg=8, n_threads=4, n_gpu_layers=0))
+                for b in config.parallel]
+        result = SimpleNamespace(returncode=0, stdout="\n".join(rows + [
+            f"qrox: Rust Qwen Q8 dense active ({b} columns) width={k}" for b, k in logs]))
+        with patch.dict(os.environ, {"QROX_Q8_SEVEN": "1", "QROX_Q8_EIGHT": "1"}, clear=True), \
+                patch.object(bench.subprocess, "run", return_value=result):
+            return bench.measure(variant, config, 4)
+
+    def test_separate_shapes(self):
+        logs = [(7, 4096), (8, 2048), (7, 2048), (7, 2048)]
+        rows = self.measure("qrox", logs, strict=False)
+        self.assertEqual([r["qwen_q8_observed_widths"] for r in rows], [[2048, 4096], [2048]])
+        with self.assertRaisesRegex(RuntimeError, "QROX_Q8_EIGHT"):
+            self.measure("qrox", logs)
+        self.assertTrue(all(r["qwen_q8_requested"] for r in self.measure("qrox", logs + [(8, 4096)])))
+
+    def test_baseline_never_requires_qrox(self):
+        self.assertFalse(any(r["qwen_q8_requested"] for r in self.measure("base", [])))
