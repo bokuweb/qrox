@@ -4,6 +4,10 @@ set -eo pipefail
   packed_prefix=false
   if [[ "${MTP_PAIR:-false}" == true && "${MTP_YMM:-false}" == true && "${MTP_EXPERTS:-false}" != true ]]; then
     packed_prefix=true
+    if [[ "${MTP_READS:-false}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+      echo "::notice::Skipping scale timing on non-EPYC runner before compilation"
+      exit 0
+    fi
     if grep -qw avx512_vnni /proc/cpuinfo; then
       RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --lib packed_live_columns_preserve_journal | grep 'packed_live_columns_preserve_journal .* ok'
     fi
