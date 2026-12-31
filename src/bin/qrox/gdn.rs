@@ -300,6 +300,48 @@ impl Layer {
         })
     }
     #[cfg(feature = "runtime")]
+    fn input_pair(&self, h: &mut History, bas: &[[f32; 6]; 64], rows: &[[f32; 6]]) -> [Input; 6] {
+        use rayon::prelude::*;
+        // The journal retains all projected rows for rollback. Only transpose
+        // the two live columns, with one worker owning each channel history.
+        let (qkv, gates) = rows.split_at(8192);
+        let mut inputs: [Input; 6] = std::array::from_fn(|i| {
+            if i < 2 {
+                self.make_input(
+                    bas.map(|r| r[i]),
+                    vec![0.; 8192],
+                    gates.iter().map(|r| r[i]).collect(),
+                )
+            } else {
+                Input {
+                    qkv: Vec::new(),
+                    z: Vec::new(),
+                    beta: [0.; H],
+                    g: [0.; H],
+                }
+            }
+        });
+        h.past.resize(8192, [0.; 3]);
+        let [a, b, ..] = &mut inputs;
+        (
+            h.past.par_chunks_mut(D),
+            a.qkv.par_chunks_mut(D),
+            b.qkv.par_chunks_mut(D),
+            qkv.par_chunks(D),
+        )
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(i, (hist, a, b, src))| {
+                for ((x, y), row) in a.iter_mut().zip(b.iter_mut()).zip(src) {
+                    *x = row[0];
+                    *y = row[1];
+                }
+                self.channel(i, a, hist);
+                self.channel(i, b, hist);
+            });
+        inputs
+    }
+    #[cfg(feature = "runtime")]
     fn temporal_inputs(
         &self,
         h: &mut History,
@@ -308,6 +350,9 @@ impl Layer {
         steps: usize,
     ) -> [Input; 6] {
         use rayon::prelude::*;
+        if steps == 2 && INPUT_PAIR.get() {
+            return self.input_pair(h, bas, qkvzs);
+        }
         let window = WINDOW6.get();
         let mut inputs = self.unpack6(bas, qkvzs, window);
         h.past.resize(8192, [0.; 3]);
@@ -438,6 +483,7 @@ thread_local! {
     pub static PREFETCH_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static KEEP_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REG_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static INPUT_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static WINDOW6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static QUAD_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PAIR_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -482,7 +528,8 @@ fn keep_six(
     }
     assert_eq!(rows.len(), D * D);
     let start = (head % 16) * D;
-    let args = inputs.each_ref().map(|x| {
+    let args = std::array::from_fn::<_, 6, _>(|t| {
+        let x = &inputs[t.min(steps - 1)];
         let q: &[f32; D] = x.qkv[start..][..D].try_into().unwrap();
         let k: &[f32; D] = x.qkv[2048 + start..][..D].try_into().unwrap();
         let v: &[f32; D] = x.qkv[4096 + head * D..][..D].try_into().unwrap();
@@ -1280,7 +1327,8 @@ impl Layer {
                     );
                 } else {
                     let start = (head % 16) * D;
-                    let args = inputs.each_ref().map(|x| {
+                    let args = std::array::from_fn::<_, T, _>(|t| {
+                        let x = &inputs[t.min(steps - 1)];
                         let q = &x.qkv[start..][..D];
                         let k = &x.qkv[2048 + start..][..D];
                         let v = &x.qkv[4096 + head * D..][..D];
@@ -2216,6 +2264,19 @@ fn fused_convolution_and_packing_match_each_step() {
             }
             // Each tile exercises a different live width, with the same
             // checkpoint as the full scan and no writes to the suffix.
+            let mut pair_history = before.history.clone();
+            let mut full_history = before.history.clone();
+            let expected = layer.temporal_inputs(&mut full_history, &bas, &projected, 2);
+            let pair = layer.input_pair(&mut pair_history, &bas, &projected);
+            assert_eq!(pair_history.past, full_history.past);
+            for (actual, reference) in pair[..2].iter().zip(&expected) {
+                assert_eq!(actual.qkv, reference.qkv);
+                assert_eq!(actual.z, reference.z);
+                assert_eq!(actual.g, reference.g);
+                assert_eq!(actual.beta, reference.beta);
+            }
+            assert!(pair[2..].iter().all(|x| x.z.is_empty() && x.qkv.is_empty()));
+            INPUT_PAIR.set(true);
             let steps = tile + 2;
             let mut prefix = before.clone();
             let inputs = layer.temporal_inputs(&mut prefix.history, &bas, &projected, steps);

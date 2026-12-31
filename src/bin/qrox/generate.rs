@@ -452,6 +452,7 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let gdn_pair = flags("QROX_GDN_INPUT_PAIR", "0")?;
     let gdn_prefix = flags("QROX_GDN_PREFIX", "0")?;
     let tail_rows = std::env::var("QROX_Q8_TAIL_ROWS")
         .unwrap_or_else(|_| "0".into())
@@ -1164,6 +1165,8 @@ pub fn run(
             .map_err(io::Error::other)?;
         let score_rows = verify_rows[round % verify_rows.len()];
         let (ref label, tail) = tail_rows[round % tail_rows.len()];
+        let input_pair = gdn_pair[round % gdn_pair.len()];
+        println!("gdn_input_pair={input_pair}");
         let prefix = gdn_prefix[round % gdn_prefix.len()];
         println!("q8_tail_rows={label} gdn_prefix={prefix}");
         let tasks = q8_tasks[round % q8_tasks.len()];
@@ -1405,6 +1408,7 @@ pub fn run(
             gdn::KEEP_SIX.set(keep);
             gdn::PREFETCH_SIX.set(prefetch6);
             gdn::WINDOW6.set(window6);
+            gdn::INPUT_PAIR.set(input_pair);
             gdn::QUAD_ROWS.set(quad);
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);
