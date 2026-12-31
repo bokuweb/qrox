@@ -88,7 +88,7 @@ run_mode() (
                 if [[ $mode == gate* ]]; then export QROX_FUSE_GATE34=1; fi
             fi
             if [[ $mode == reject* ]]; then export QROX_MTP_REJECT_HEAD=1; fi ;;
-        depth1|depth3|depth5|first_mass1|mass5|adaptive5|backoff5|copy[34]|direct[34])
+        depth1|depth3|depth5|first_mass1|first_mass5|mass5|adaptive5|backoff5|copy[34]|direct[34])
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT="${mode: -1}"
             export QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
             export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1
@@ -97,8 +97,10 @@ run_mode() (
                 export QROX_Q8_TAIL_ROWS=0 QROX_GDN_PAIR_ROWS=0
                 if [[ $mode == copy* ]]; then export QROX_GDN_PREFIX=0; fi
             fi
-            if [[ $mode == first_mass1 ]]; then export QROX_MTP_FIRST_PCT=${QROX_MASS_PCT:-40}; fi
-            if [[ $mode == mass5 ]]; then export QROX_MTP_PREFIX_PCT=${QROX_MASS_PCT:-50}; fi
+            if [[ $mode == first_mass[15] ]]; then export QROX_MTP_FIRST_PCT=${QROX_MASS_PCT:-40}; fi
+            if [[ $mode == mass5 || $mode == first_mass5 ]]; then
+                export QROX_MTP_PREFIX_PCT=$tail_pct
+            fi
             if [[ $mode == adaptive5 ]]; then export QROX_MTP_ADAPTIVE=1; fi
             if [[ $mode == backoff5 ]]; then export QROX_MTP_BACKOFF=1; fi ;;
         mtp_full3|mtp_keep3|mtp_prune3)
@@ -362,7 +364,16 @@ run_mode() (
     echo "mode=$mode ids_equal=true"
     grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_conv_calls=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(first_pct=|first_bypassed=|prefix_pct=|join=|stack_pair=|backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
+tail_pct=${QROX_MASS_PCT:-50}
 run_mode warmup
+if [[ $compare_first_mass == 1 && $compare_mass == 1 ]]; then
+    tail_pct=${QROX_TAIL_PCT:-80}
+    [[ ${QROX_MASS_PCT:-40} =~ ^([1-9][0-9]?|100)$ && $tail_pct =~ ^([1-9][0-9]?|100)$ ]] || exit 2
+    for mode in plain depth1 first_mass1 mass5 first_mass5 first_mass5 mass5 first_mass1 depth1 plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_first_mass == 1 ]]; then
     [[ ${QROX_MASS_PCT:-40} =~ ^([1-9][0-9]?|100)$ ]] || exit 2
     for mode in plain depth1 first_mass1 first_mass1 depth1 plain; do
