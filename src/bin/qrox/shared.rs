@@ -87,20 +87,17 @@ fn fast_quant(x: &[f32; 32]) -> Block {
         let mut q = [0i8; 32];
         for j in [0, 16] {
             let v = _mm512_mul_ps(_mm512_loadu_ps(x.as_ptr().add(j)), _mm512_set1_ps(inv));
-            // Fraction relative to the truncated magnitude avoids rounding
-            // the float immediately below 0.5 up to 1.0.
-            let a = _mm512_abs_ps(v);
-            let base = _mm512_cvttps_epi32(a);
-            let rem = _mm512_sub_ps(a, _mm512_cvtepi32_ps(base));
+            // Signed remainders give both rounding directions directly.
+            // Adding 0.5 before conversion would misround its predecessor.
+            let base = _mm512_cvttps_epi32(v);
+            let rem = _mm512_sub_ps(v, _mm512_cvtepi32_ps(base));
             let up = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(rem, _mm512_set1_ps(0.5));
-            let mag = _mm512_mask_add_epi32(base, up, base, _mm512_set1_epi32(1));
-            let neg = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(v, _mm512_setzero_ps());
-            let signed = _mm512_mask_sub_epi32(mag, neg, _mm512_setzero_si512(), mag);
-            let valid = _mm512_cmp_ps_mask::<_CMP_ORD_Q>(v, v);
-            _mm_storeu_si128(
-                q.as_mut_ptr().add(j).cast(),
-                _mm512_cvtsepi32_epi8(_mm512_maskz_mov_epi32(valid, signed)),
-            );
+            let down = _mm512_cmp_ps_mask::<_CMP_LE_OQ>(rem, _mm512_set1_ps(-0.5));
+            let inc = _mm512_mask_add_epi32(base, up, base, _mm512_set1_epi32(1));
+            let rounded = _mm512_mask_sub_epi32(inc, down, inc, _mm512_set1_epi32(1));
+            // Values fit in i8. NaN gives INT_MIN with both masks clear,
+            // so truncating to the low byte yields Rust's NaN cast (zero).
+            _mm_storeu_si128(q.as_mut_ptr().add(j).cast(), _mm512_cvtepi32_epi8(rounded));
         }
         q
     };
@@ -565,6 +562,25 @@ fn even_block(x: &[f32; 32]) -> Block {
     Block {
         scale: scale_bits(d).to_le_bytes(),
         values: x.map(|v| (v * inv).round_ties_even() as i8),
+    }
+}
+
+#[test]
+fn signed_remainder_matches_scalar_q8() {
+    for k in 0..128 {
+        let half = k as f32 + 0.5;
+        let mut x = [0.; 32];
+        for off in 0..3 {
+            let a = f32::from_bits(half.to_bits() + off - 1);
+            x[off as usize] = a;
+            x[16 + off as usize] = -a;
+        }
+        x[31] = 127.;
+        x[8] = f32::NAN;
+        let reference = scalar_quant(&x);
+        let got = fast_quant(&x);
+        assert_eq!(got.scale, reference.scale);
+        assert_eq!(got.values, reference.values);
     }
 }
 

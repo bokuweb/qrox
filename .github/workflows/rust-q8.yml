@@ -138,7 +138,7 @@ jobs:
           lscpu | grep '^Model name'
           if [[ "${{ inputs.qwen_eight }}" == true ]]; then
             grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo || exit 0
-            RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- --include-ignored --nocapture --test-threads=1 even_halfway_lanes even_matches_float_reference profile_even_block
+            RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox -- --include-ignored --nocapture --test-threads=1 simd_quant_matches_reference signed_remainder_matches_scalar_q8 even_halfway_lanes even_matches_float_reference profile_even_block
             RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --lib profile_qwen_eight -- --ignored --nocapture
             exit 0
           fi
