@@ -1021,6 +1021,7 @@ pub fn run(
             "MTP requires --generate and QROX_MTP pointing at a GGUF with blk.40, without DFlash2",
         ));
     }
+    let live_shared = use_mtp && flags("QROX_MTP_SHARED_ROWS", "0")? == [true];
     let live_split = use_mtp && flags("QROX_MTP_SPLIT", "0")? == [true];
     let live_profile = use_mtp && flags("QROX_PROFILE_MTP_EXPERTS", "0")? == [true];
     let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
@@ -1493,6 +1494,7 @@ pub fn run(
             crate::linear::MIX_STREAMS.set(mix_streams);
             crate::linear::FUSE_GATE.set(gate);
             crate::linear::TRIM_SUFFIX.set(trim_suffix);
+            crate::moe::LIVE_SHARED_ROWS.set(live_shared);
             crate::moe::LIVE_SPLIT.set(live_split);
             crate::moe::LIVE_EXPERT_PROFILE.set(live_profile.then(Default::default));
             SKIPPED_INPUTS.set(0);
@@ -1969,8 +1971,12 @@ pub fn run(
                 total.routes += stats.routes;
                 total.groups += stats.groups;
                 total.singletons += stats.singletons;
+                total.shared_calls += stats.shared_calls;
+                total.shared += stats.shared;
                 total.dispatch += stats.dispatch;
             }
+            println!("mtp_shared_rows={live_shared} calls={} shared_ms={:.2}",
+                total.shared_calls, total.shared.as_secs_f64()*1e3);
             println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
                 total.calls, total.routes, total.groups, total.singletons, total.dispatch.as_secs_f64()*1e3);
         }

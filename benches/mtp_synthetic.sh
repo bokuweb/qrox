@@ -135,7 +135,16 @@ trap 'rm -rf "$dir"' EXIT
     modes=(plain twobothrouteple1 twobothrouteple2 twobothrouteplegate2 twobothrouteple3 twobothrouteplegate3
            twobothrouteplegate3 twobothrouteple3 twobothrouteplegate2 twobothrouteple2 twobothrouteple1 plain_end)
   fi
+  shared_rows=false
+  if [[ "${MTP_EXPERTS:-false}" == true && "${MTP_TAIL_GAP:-false}" == true ]]; then
+    shared_rows=true
+    cargo test --release --locked --bin qrox batched_shared_expert_matches_six_independent_projections | grep 'batched_shared_expert_matches_six_independent_projections .* ok'
+    modes=(plain twogdn1 twogdnrows1 twobothrouteple2 twobothrouteplerows2 twobothrouteple3 twobothrouteplerows3
+           twobothrouteplerows3 twobothrouteple3 twobothrouteplerows2 twobothrouteple2 twogdnrows1 twogdn1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
+    export QROX_MTP_SHARED_ROWS=0
+    if [[ "$mode" == *rows? ]]; then export QROX_MTP_SHARED_ROWS=1; fi
     export QROX_MTP_TAIL_GAP=0
     export QROX_MTP_SPLIT=0
     if [[ "$mode" == *split? ]]; then export QROX_MTP_SPLIT=1; fi
@@ -226,6 +235,19 @@ trap 'rm -rf "$dir"' EXIT
       expected=false
       if [[ "$mode" == *split? ]]; then expected=true; fi
       grep -Eq "^mtp_expert_split=$expected calls=[1-9][0-9]* routes=[1-9][0-9]* groups=[1-9][0-9]* singletons=[1-9]" "$dir/$mode.log"
+    fi
+    if [[ "$shared_rows" == true && "$mode" == two* ]]; then
+      expected=false
+      if [[ "$mode" == *rows? ]]; then expected=true; fi
+      grep -Eq "^mtp_shared_rows=$expected calls=[1-9]" "$dir/$mode.log"
+      {
+        grep '^mtp_calls=' "$dir/$mode.log" | cut -d']' -f1
+        grep '^mtp_expert_split=' "$dir/$mode.log" | cut -d' ' -f2-5
+        grep '^mtp_shared_rows=' "$dir/$mode.log" | cut -d' ' -f2
+      } > "$dir/counts"
+      reference="$dir/counts-${mode: -1}"
+      if [[ ! -f "$reference" ]]; then cp "$dir/counts" "$reference"; fi
+      diff -u "$reference" "$dir/counts"
     fi
     if [[ "$mode" == *trim? ]]; then
       grep -Eq '^mtp_skipped_inputs=[1-9]' "$dir/$mode.log"

@@ -510,11 +510,14 @@ pub(super) struct LiveExpertProfile {
     pub groups: usize,
     pub singletons: usize,
     pub dispatch: std::time::Duration,
+    pub shared_calls: usize,
+    pub shared: std::time::Duration,
 }
 
 #[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static LIVE_EXPERT_PROFILE: std::cell::Cell<Option<LiveExpertProfile>> = const {std::cell::Cell::new(None)};
+    pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static BALANCE_EXPERTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static HOT_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -2190,7 +2193,15 @@ impl Layer {
                 for (row, &i) in rows.iter_mut().zip(live) {
                     *row = x[i];
                 }
-                self.shared.tail(&rows[..live.len()]).unwrap()
+                let start = LIVE_EXPERT_PROFILE.get().map(|_| std::time::Instant::now());
+                let out = self.shared.tail_rows(&rows[..live.len()], LIVE_SHARED_ROWS.get()).unwrap();
+                if let Some(start) = start {
+                    let mut stats = LIVE_EXPERT_PROFILE.get().unwrap();
+                    stats.shared_calls += 1;
+                    stats.shared += start.elapsed();
+                    LIVE_EXPERT_PROFILE.set(Some(stats));
+                }
+                out
             });
             for (dst, row) in out.iter_mut().zip(&shared) {
                 for (v, y) in dst.iter_mut().zip(row) {
