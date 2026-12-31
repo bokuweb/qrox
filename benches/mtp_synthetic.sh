@@ -37,7 +37,7 @@ trap 'rm -rf "$dir"' EXIT
   export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
   modes=(plain fixed1 live1 live3 fixed3 fixed5 adaptive liveauto coarse3 coarse1 coarseauto coarseprobe two1 twomix1 twoboth1 twoshared1 two3 twoboth3)
   if [[ "${MTP_DUAL:-false}" == true ]]; then
-    cargo test --release --locked --lib dual_matches_columns
+    cargo test --release --locked --lib dual_matches_columns | grep 'dual_matches_columns .* ok'
     modes=(plain twoboth1 twobothzmm1 twobothzmm1 twoboth1 twoboth1 twobothzmm1)
   fi
   if [[ "${MTP_READS:-false}" == true ]]; then
@@ -65,7 +65,7 @@ trap 'rm -rf "$dir"' EXIT
     cargo test --release --locked --lib six_matches_independent_columns
     target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
     export QROX_PROFILE_GDN_PAIR=1
-    cargo test --release --locked --lib dual_matches_columns
+    cargo test --release --locked --lib dual_matches_columns | grep 'dual_matches_columns .* ok'
     cargo test --release --locked --bin qrox fused_convolution_and_packing_match_each_step | grep 'fused_convolution_and_packing_match_each_step .* ok'
     modes=(plain twogdn1 twogdnfixed1 twogdnsign1 twogdndual1 twogdndual1 twogdnsign1 twogdnfixed1 twogdn1 twogdnfixed1 twogdn1 plain_end)
   fi
@@ -154,6 +154,10 @@ trap 'rm -rf "$dir"' EXIT
   if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_GATE2:-false}" == true ]]; then
     modes=(plain twogdn1 twogdnhead256x1 twogdnhead512x1 twogdnhead512x1 twogdnhead256x1 twogdn1 plain_end)
   fi
+  if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_GDN:-false}" == true && "${MTP_EXPERTS:-false}" != true ]]; then
+    modes=(plain twogdn1 twogdnymm1 twogdnzmm1 twogdndual1
+           twogdndual1 twogdnzmm1 twogdnymm1 twogdn1 plain_end)
+  fi
   if [[ "$hot_groups" == true ]]; then
     modes=(plain twogdn1 twogdnsplit1 twogdnhalfsplit1 twogdnquartersplit1
            twogdnquartersplit1 twogdnhalfsplit1 twogdnsplit1 twogdn1 plain_end)
@@ -215,6 +219,8 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == *gap3 ]]; then export QROX_MTP_MIN_GAP=2; fi
     export QROX_GDN_PREFIX=0 QROX_GDN_PAIR_ROWS=0 QROX_GDN_FIXED_TWO=0
     if [[ "$mode" == twogdnfixed* ]]; then export QROX_GDN_FIXED_TWO=1; fi
+    if [[ "$mode" == twogdnymm1 ]]; then export QROX_GDN_PAIR_ROWS=256; fi
+    if [[ "$mode" == twogdnzmm1 ]]; then export QROX_GDN_PAIR_ROWS=512; fi
     if [[ "$mode" == twogdndual1 ]]; then export QROX_GDN_PAIR_ROWS=8; fi
     if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
     if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi

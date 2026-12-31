@@ -711,6 +711,14 @@ pub mod packed {
         apply_dual_impl::<8, 6, false>(w, p, out)
     }
     #[cfg(target_arch = "x86_64")]
+    pub fn dual_prefix_four<const YMM: bool>(
+        w: &[Block],
+        p: &[Dual],
+        out: &mut [[f32; 6]],
+    ) -> bool {
+        apply_dual_impl::<4, 6, YMM>(w, p, out)
+    }
+    #[cfg(target_arch = "x86_64")]
     fn apply_dual_impl<const R: usize, const N: usize, const YMM: bool>(
         w: &[Block],
         p: &[Dual],
@@ -762,16 +770,22 @@ pub mod packed {
                 b.map(|v| v.map(f32::to_bits))
             );
             assert!(!apply_dual(&w[1..], &p, &mut b));
-            let mut tile = [[-123.; 6]; 11];
-            assert!(dual_prefix(&w, &p, &mut tile));
-            for (row, expected) in tile.iter().zip(a) {
-                assert_eq!(
-                    [row[0], row[1]].map(f32::to_bits),
-                    expected.map(f32::to_bits)
-                );
-                assert_eq!(row[2..], [-123.; 4]);
+            for kernel in [
+                dual_prefix,
+                dual_prefix_four::<true>,
+                dual_prefix_four::<false>,
+            ] {
+                let mut tile = [[-123.; 6]; 11];
+                assert!(kernel(&w, &p, &mut tile));
+                for (row, expected) in tile.iter().zip(a) {
+                    assert_eq!(
+                        [row[0], row[1]].map(f32::to_bits),
+                        expected.map(f32::to_bits)
+                    );
+                    assert_eq!(row[2..], [-123.; 4]);
+                }
+                assert!(!kernel(&w[1..], &p, &mut tile));
             }
-            assert!(!dual_prefix(&w[1..], &p, &mut tile));
             b.fill([f32::NAN; 2]);
             assert!(apply_dual_ymm(&w, &p, &mut b));
             assert_eq!(
