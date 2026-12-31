@@ -1195,15 +1195,11 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             target_feature = "f16c",
             target_feature = "fma"
         ))]
-        2 if GDN_PAIR_ROWS.get() == 2 => q8::pair_prefix_rows::<2>,
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512vnni",
-            target_feature = "avx512vl",
-            target_feature = "f16c",
-            target_feature = "fma"
-        ))]
-        2 if GDN_PAIR_ROWS.get() == 4 => q8::pair_prefix_rows::<4>,
+        2 if GDN_PAIR_ROWS.get() != 0 => match GDN_PAIR_ROWS.get() {
+            2 => q8::pair_prefix_rows::<2>,
+            4 => q8::pair_prefix_rows::<4>,
+            _ => unreachable!(),
+        },
         2 => q8::matvec_prefix::<2, 6>,
         3 => q8::matvec_prefix::<3, 6>,
         _ => unreachable!(),

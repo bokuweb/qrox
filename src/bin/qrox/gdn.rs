@@ -18,6 +18,7 @@ pub(crate) mod memo;
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static DIRECT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_PROFILE: std::cell::Cell<Option<[(usize, std::time::Duration); 2]>> =
         const { std::cell::Cell::new(None) };
 }
@@ -1865,6 +1866,9 @@ impl Layer {
             };
             if !w.is_empty() {
                 if self.direct_prefix(live) {
+                    if live == 2 && PAIR_PROFILE.get().is_some() {
+                        DIRECT_CALLS.set(DIRECT_CALLS.get() + 1);
+                    }
                     return crate::parallel::project_prefix(w, x, y, live);
                 }
                 fn project<const N: usize>(

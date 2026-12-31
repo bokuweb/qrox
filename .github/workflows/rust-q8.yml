@@ -265,7 +265,13 @@ jobs:
                 expected=false
                 if [[ "$mode" == *gdn* ]]; then expected=true; fi
                 if [[ "$mode" == two* ]]; then
-                  grep -E "^gdn_pair_rows=$QROX_GDN_PAIR_ROWS input_calls=[1-9][0-9]* output_calls=[1-9]" "$dir/$mode.log"
+                  calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
+                  (( calls > 0 ))
+                  # Each verification visits 30 GDN layers in this fixture.
+                  projections=$((30 * calls))
+                  direct=0
+                  if [[ "$expected" == true ]]; then direct=$((2 * projections)); fi
+                  grep "^gdn_pair_rows=$QROX_GDN_PAIR_ROWS input_calls=$projections output_calls=$projections direct_calls=$direct " "$dir/$mode.log"
                 fi
                 grep -q " gdn_prefix=$expected$" "$dir/$mode.log"
               fi

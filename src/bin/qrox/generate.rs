@@ -1477,6 +1477,7 @@ pub fn run(
             crate::parallel::TAIL_ROWS.set(tail);
             crate::parallel::GDN_PREFIX.set(prefix);
             crate::parallel::GDN_PAIR_ROWS.set(pair_rows);
+            gdn::DIRECT_CALLS.set(0);
             gdn::PAIR_PROFILE.set(pair_profile.then(Default::default));
             crate::parallel::GDN_ZMM4.set(zmm4);
             crate::parallel::GDN_ALIGN6.set(align6);
@@ -1875,6 +1876,29 @@ pub fn run(
                 model.decode::<1>(r, table, &ids, count, execution)
             }
         })?;
+        if pair_profile {
+            // Nested Rayon work may run on any worker. Read counters after
+            // decode so collection is outside the timed region.
+            let mut totals = [(0usize, Duration::ZERO); 2];
+            let mut direct = 0;
+            for (counts, hits) in pool.broadcast(|_| {
+                (
+                    gdn::PAIR_PROFILE.take().unwrap_or_default(),
+                    gdn::DIRECT_CALLS.take(),
+                )
+            }) {
+                direct += hits;
+                for (total, (calls, elapsed)) in totals.iter_mut().zip(counts) {
+                    total.0 += calls;
+                    total.1 += elapsed;
+                }
+            }
+            let [(ni, ti), (no, to)] = totals;
+            println!(
+                "gdn_pair_rows={pair_rows} input_calls={ni} output_calls={no} direct_calls={direct} input_ms={:.3} output_ms={:.3}",
+                ti.as_secs_f64() * 1e3, to.as_secs_f64() * 1e3
+            );
+        }
         if borrow_pair {
             let calls: usize = pool.broadcast(|_| BORROW_CALLS.get()).into_iter().sum();
             println!("borrow_pair_calls={calls}");
@@ -7719,13 +7743,6 @@ impl Model {
             }
         }
         let total = start.elapsed();
-        if let Some([(ni, ti), (no, to)]) = gdn::PAIR_PROFILE.get() {
-            gdn::PAIR_PROFILE.set(Some(Default::default()));
-            println!(
-                "gdn_pair_rows={} input_calls={ni} output_calls={no} input_ms={:.3} output_ms={:.3}",
-                crate::parallel::GDN_PAIR_ROWS.get(), ti.as_secs_f64() * 1e3, to.as_secs_f64() * 1e3
-            );
-        }
         #[cfg(unix)]
         if let Some(mid) = boundary {
             let end = usage()?;
