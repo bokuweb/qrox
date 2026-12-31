@@ -3669,8 +3669,6 @@ fn draft_trim_never_commits_uncomputed_outputs() {
     assert_eq!(draft_live([9., 8., f32::NAN, 9., 9.], 6), 3);
 }
 
-// Measured in committed positions. A skipped proposal has no target
-// result, so retry it sooner than an observed zero-match verification.
 // Probe one token after a miss. Grow only when the target verifies
 // every proposed token, and shorten partial hits to their useful prefix.
 fn next_mtp_depth(depth: usize, limit: usize, committed: usize) -> usize {
@@ -3691,6 +3689,8 @@ fn adaptive_mtp_depth_tracks_verified_prefix() {
     assert_eq!(next_mtp_depth(1, 1, 2), 1);
 }
 
+// Measured in committed positions. A skipped proposal has no target
+// result, so retry it sooner than an observed zero-match verification.
 #[derive(Default)]
 struct LearnedPause(usize);
 
@@ -6414,8 +6414,7 @@ impl Model {
                     if !retry_extended && predictions.is_none() && pos >= learned_resume {
                         let proposal_start = trace.then(Instant::now);
                         let proposal = if let Some((state, weights)) = mtp.as_mut() {
-                            let ids =
-                                state.propose(weights, self, r, &seq[0], pos, mtp_depth)?;
+                            let ids = state.propose(weights, self, r, &seq[0], pos, mtp_depth)?;
                             Some((ids, mtp::UNSCORED))
                         } else if let (Some(state), Some(weights)) =
                             (draft.as_mut(), self.drafter.as_ref())
@@ -7131,7 +7130,11 @@ impl Model {
                     }
                 }
                 if let (Some((state, _)), true) = (&mut mtp, learned_batch) {
-                    state.observe(accepted - accepted_before);
+                    // A repeated padding ID can match the target's bonus
+                    // token. It was never proposed by the draft model.
+                    let matched = (accepted - accepted_before).min(mtp_depth);
+                    accepted = accepted_before + matched;
+                    state.observe(matched);
                 }
                 times[3] += timer.elapsed();
                 // The last verified batch has no rollback, but still contributes
@@ -7294,7 +7297,11 @@ impl Model {
                 if learned_batch && execution.adaptive_mtp && mtp.is_some() {
                     mtp_depth = next_mtp_depth(mtp_depth, execution.mtp, advance);
                     // A one-token probe committing two positions is a full hit.
-                    learned_resume = pos + pause.observe(Some(if advance == 1 { 1 } else { 3 }));
+                    if advance == 1 {
+                        learned_resume = pos + pause.observe(Some(1));
+                    } else {
+                        pause = LearnedPause::default();
+                    }
                 } else if learned_batch && execution.adaptive_pause {
                     learned_resume = pos + pause.observe(Some(advance));
                     if trace {
