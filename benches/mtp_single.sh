@@ -17,8 +17,8 @@ draft=${QROX_MTP:-$model}
 run_mode() (
     mode=$1
     unset QROX_MTP QROX_MTP_COARSE QROX_MTP_DRAFT
-    export QROX_MTP_ADAPTIVE=0 QROX_MTP_HISTORY_TAIL=0 QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
-    if [[ ${QROX_COMPARE_MTP_TAIL:-0} == 1 ]]; then
+    export QROX_MTP_ADAPTIVE=0 QROX_MTP_SHORT_KEY=0 QROX_MTP_HISTORY_TAIL=0 QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
+    if [[ ${QROX_COMPARE_MTP_TAIL:-0} == 1 || ${QROX_COMPARE_MTP_SHORT_KEY:-0} == 1 ]]; then
         unset QROX_MTP_MIN_GAP QROX_MTP_TAIL_GAP QROX_MTP_FIRST_GAP
     fi
     case $mode in
@@ -26,7 +26,7 @@ run_mode() (
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
             if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
             if [[ $mode == mtp_prune3 ]]; then export QROX_MTP_TAIL_GAP=0.01; fi ;;
-        mtp|mtp_prefix|mtp_copy|mtp_experts|mtp_split|seed|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
+        mtp|mtp_prefix|mtp_copy|mtp_experts|mtp_split|seed|seed_short|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
     esac
     case $mode in
         mtp_experts|mtp_split)
@@ -36,13 +36,24 @@ run_mode() (
             export QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=0
             if [[ $mode == mtp_prefix ]]; then export QROX_GDN_PREFIX=1; fi ;;
     esac
-    case $mode in seed|hybrid*) export QROX_MTP_HISTORY_TAIL=1 ;; esac
+    case $mode in seed|seed_short|hybrid*) export QROX_MTP_HISTORY_TAIL=1 ;; esac
+    if [[ $mode == seed_short ]]; then export QROX_MTP_SHORT_KEY=1; fi
     case $mode in lookup*|hybrid*) export QROX_LOOKUP=1 ;; esac
     case $mode in *_wide) export QROX_DRAFT_ADAPTIVE=1 ;; esac
     "$bin" "$model" --generate "$prompt" > "$dir/log"
     grep '^seq=0 ids=' "$dir/log" > "$dir/out"
     [[ $(wc -l < "$dir/out") -eq 1 ]]
-    if [[ ${QROX_COMPARE_MTP_TAIL:-0} == 1 ]]; then
+    if [[ ${QROX_COMPARE_MTP_TAIL:-0} == 1 || ${QROX_COMPARE_MTP_SHORT_KEY:-0} == 1 ]]; then
+        if [[ ${QROX_COMPARE_MTP_SHORT_KEY:-0} == 1 ]]; then
+            history=false
+            short=false
+            if [[ $mode == seed || $mode == seed_short ]]; then history=true; fi
+            if [[ $mode == seed_short ]]; then short=true; fi
+            grep -qx "mtp_history_tail=$history mtp_short_key=$short" "$dir/log" || {
+                echo "mode=$mode unexpected history configuration" >&2
+                exit 1
+            }
+        fi
         grep -qx "mtp_draft=${QROX_MTP_DRAFT:-0}" "$dir/log" || {
             echo "mode=$mode unexpected MTP depth" >&2
             exit 1
@@ -88,6 +99,12 @@ run_mode() (
     grep -E '^(threads=|gdn_pair_rows=|blocks=|lookup |mtp_(tail_pruned=|gap_saved_steps=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ ${QROX_COMPARE_MTP_SHORT_KEY:-0} == 1 ]]; then
+    for mode in plain mtp seed seed_short seed_short seed mtp plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ ${QROX_COMPARE_MTP_TAIL:-0} == 1 ]]; then
     for mode in plain mtp mtp_full3 mtp_keep3 mtp_prune3 \
                 mtp_prune3 mtp_keep3 mtp_full3 mtp plain; do

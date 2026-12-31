@@ -212,6 +212,7 @@ struct Execution {
     mtp: usize,
     adaptive_mtp: bool,
     mtp_history_tail: bool,
+    mtp_short_key: bool,
     cold_guard: bool,
     draft_tail: bool,
     short_tail: bool,
@@ -974,6 +975,7 @@ pub fn run(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let history_tail = flags("QROX_MTP_HISTORY_TAIL", "0")?;
+    let short_key = flags("QROX_MTP_SHORT_KEY", "0")?;
     let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
     let mtp_coarse = match std::env::var("QROX_MTP_COARSE").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("0") => 0,
@@ -1528,6 +1530,9 @@ pub fn run(
         let draft36 = adaptive || (!six && draft36[round % draft36.len()]);
         let mtp = mtp_draft[round % mtp_draft.len()];
         println!("mtp_draft={mtp}");
+        let mtp_history_tail = history_tail[round % history_tail.len()];
+        let mtp_short_key = short_key[round % short_key.len()];
+        println!("mtp_history_tail={mtp_history_tail} mtp_short_key={mtp_short_key}");
         // Both learned drafters share the scheduling around a proposal.
         let learned = mtp > 0 || learned[round % learned.len()];
         let predict_wrapper = wrapper_flags[round % wrapper_flags.len()];
@@ -1627,7 +1632,8 @@ pub fn run(
             rate_guard: count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
             mtp,
-            mtp_history_tail: history_tail[round % history_tail.len()],
+            mtp_history_tail,
+            mtp_short_key,
             adaptive_mtp: adaptive_mtp[round % adaptive_mtp.len()],
             span: span[round % span.len()],
             resync: resync[round % resync.len()],
@@ -3976,13 +3982,17 @@ fn draft_trim_never_commits_uncomputed_outputs() {
 // Use the first MTP prediction as part of the search key. Only already
 // committed history can supply the continuation. A tie keeps the common
 // prefix so conflicting delimiters do not inflate verification width.
-fn mtp_history_tail(row: &[u64], ids: &mut [u64; 5], limit: usize) -> usize {
+fn mtp_history_tail(row: &[u64], ids: &mut [u64; 5], limit: usize, short: bool) -> usize {
     let history = &row[row.len().saturating_sub(8192)..];
     assert!((1..=5).contains(&limit));
+    let min_match = if short { 1 } else { 3 };
     let mut best = 0;
     let mut extra = 0;
     for (end, &token) in history.iter().enumerate() {
-        if token != ids[0] || end < 3 || end + limit > history.len() {
+        if token != ids[0]
+            || end < min_match
+            || end + (if short { 2 } else { limit }) > history.len()
+        {
             continue;
         }
         let matched = history[..end]
@@ -3992,13 +4002,16 @@ fn mtp_history_tail(row: &[u64], ids: &mut [u64; 5], limit: usize) -> usize {
             .take(15)
             .take_while(|(a, b)| a == b)
             .count();
-        if matched < 3 || matched < best {
+        if matched < min_match || matched < best {
             continue;
         }
         let next = &history[end + 1..];
         if matched > best {
             best = matched;
-            extra = limit - 1;
+            // With only one or two confirmed tokens before the MTP seed,
+            // risk at most that many extra positions. Never wrap a short source.
+            let cap = if matched < 3 { matched } else { 4 };
+            extra = (limit - 1).min(cap).min(next.len());
             ids[1..1 + extra].copy_from_slice(&next[..extra]);
         } else {
             extra = ids[1..1 + extra]
@@ -4019,12 +4032,12 @@ fn mtp_history_tail_respects_conflicts_and_budget() {
         1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 9, 8, 12, 1, 2, 3,
     ];
     let mut ids = [4; 5];
-    assert_eq!(mtp_history_tail(&row, &mut ids, 5), 3);
+    assert_eq!(mtp_history_tail(&row, &mut ids, 5, false), 3);
     assert_eq!(ids, [4, 5, 6, 6, 6]);
     let row = [1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3];
     for limit in 1..=5 {
         let mut ids = [4; 5];
-        assert_eq!(mtp_history_tail(&row, &mut ids, limit), limit);
+        assert_eq!(mtp_history_tail(&row, &mut ids, limit, false), limit);
         for i in 0..=limit {
             let mut tokens = row.to_vec();
             tokens.extend(ids);
@@ -4035,8 +4048,34 @@ fn mtp_history_tail_respects_conflicts_and_budget() {
             assert_eq!(&tokens[row.len()..], &verified[..kept]);
         }
     }
-    assert_eq!(mtp_history_tail(&row, &mut [8; 5], 5), 1);
-    assert_eq!(mtp_history_tail(&[2, 3, 4, 5, 6, 2, 3], &mut [4; 5], 5), 1);
+    assert_eq!(mtp_history_tail(&row, &mut [8; 5], 5, false), 1);
+    assert_eq!(
+        mtp_history_tail(&[2, 3, 4, 5, 6, 2, 3], &mut [4; 5], 5, false),
+        1
+    );
+}
+
+#[test]
+fn mtp_short_key_bounds_and_conflicts() {
+    for (row, expected) in [
+        (&[3, 4, 5, 6, 7, 8, 3][..], &[4, 5][..]),
+        (&[2, 3, 4, 5, 6, 7, 8, 2, 3], &[4, 5, 6]),
+        (&[2, 3, 4, 5, 6, 2, 3, 4, 5, 8, 2, 3], &[4, 5]),
+        (&[3, 4, 5, 3, 4, 6, 3], &[4]),
+        (&[3, 4, 5, 2, 3, 4, 6, 7, 2, 3], &[4, 6, 7]),
+        (&[2, 3, 4, 2, 3], &[4, 2, 3]),
+        (&[3, 4, 3], &[4, 3]),
+        (&[3, 4], &[4]),
+        (&[], &[4]),
+    ] {
+        for limit in 1..=5 {
+            let mut ids = [4; 5];
+            let n = mtp_history_tail(row, &mut ids, limit, true);
+            assert_eq!(n, limit.min(expected.len()));
+            assert_eq!(&ids[..n], &expected[..n]);
+            assert!(ids[n..].iter().all(|&id| id == ids[n - 1]));
+        }
+    }
 }
 
 #[derive(Default, Copy, Clone)]
@@ -6887,6 +6926,7 @@ impl Model {
                                         &seq[0][..=pos],
                                         &mut ids,
                                         5.min(remaining - 1),
+                                        execution.mtp_short_key,
                                     );
                                     history_extended = mtp_depth > 1;
                                 }

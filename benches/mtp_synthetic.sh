@@ -244,6 +244,10 @@ from pathlib import Path
 root = Path(sys.argv[1])
 prompt = list(map(int, (root / 'input').read_text().split()))
 generated = json.loads((root / 'plain.ids').read_text().split('ids=')[1])
+# At the first verification only the first generated token and seed
+# can match. Deliberately make the next token wrong.
+short = generated[:2] + [(generated[2] + 1) % 248320]
+(root / 'short').write_text(' '.join(map(str, short + prompt)) + '\n')
 trap = prompt[-4:] + generated[:3] + [20000, 20001, 20002, 20003]
 (root / 'trap').write_text(' '.join(map(str, trap + prompt)) + '\n')
 PY
@@ -253,4 +257,10 @@ PY
     QROX_MTP="$model" QROX_MTP_HISTORY_TAIL=1 QROX_MTP_DRAFT=1 QROX_MTP_COARSE=2 target/release/qrox "$model" --generate "$dir/trap" > "$dir/trap-seed.log"
     diff -u <(grep '^seq=0 ids=' "$dir/trap-plain.log") <(grep '^seq=0 ids=' "$dir/trap-seed.log")
     grep '^mtp_outcome=history_reject ' "$dir/trap-seed.log"
+    export QROX_PREDICT=8
+    target/release/qrox "$model" --generate "$dir/short" > "$dir/short-plain.log"
+    QROX_MTP="$model" QROX_MTP_HISTORY_TAIL=1 QROX_MTP_SHORT_KEY=1 QROX_MTP_DRAFT=1 QROX_MTP_COARSE=2 \
+        target/release/qrox "$model" --generate "$dir/short" > "$dir/short-seed.log"
+    diff -u <(grep '^seq=0 ids=' "$dir/short-plain.log") <(grep '^seq=0 ids=' "$dir/short-seed.log")
+    grep '^mtp_outcome=history_reject ' "$dir/short-seed.log"
   fi
