@@ -2246,13 +2246,19 @@ pub unsafe extern "C" fn qrox_nano_wide(
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    if blocks == 64 {
-        // The shape guard accepts exactly seven or eight full input columns.
-        return if columns == 7 {
-            nano8::qwen_batch(weights, &*x.cast::<[[Block; 64]; 7]>(), y, stride)
-        } else {
-            nano8::qwen_batch(weights, &*x.cast::<[[Block; 64]; 8]>(), y, stride)
-        };
+    // Width 4096 also occurs in Nano, whose output stride is 3072.
+    // For an odd batch paired_impl broadcasts the last input without
+    // reading or writing an eighth column.
+    match (blocks, columns, stride) {
+        (64, 7, _) => return nano8::qwen_batch(weights, &*x.cast::<[[Block; 64]; 7]>(), y, stride),
+        (64, 8, _) => return nano8::qwen_batch(weights, &*x.cast::<[[Block; 64]; 8]>(), y, stride),
+        (128, 7, 2048) => {
+            return nano8::qwen_batch(weights, &*x.cast::<[[Block; 128]; 7]>(), y, stride)
+        }
+        (128, 8, 2048) => {
+            return nano8::qwen_batch(weights, &*x.cast::<[[Block; 128]; 8]>(), y, stride)
+        }
+        _ => {}
     }
     match columns {
         2 => project::<2>(weights, inputs, y, stride, blocks, n),
@@ -2510,6 +2516,34 @@ fn nano_wide_matches_independent_columns() {
             values: core::array::from_fn(|j| (i * 57 + j * 31) as i8),
         })
         .collect();
+    // Odd worker size, nonzero row offset and canaries across the
+    // untouched column and adjacent workers of a Qwen 4096x2048 projection.
+    for columns in [7, 8] {
+        let mut actual = std::vec![-1.0f32;8*2048];
+        let mut expected = actual.clone();
+        unsafe {
+            qrox_nano_wide(
+                data.as_ptr(),
+                data.as_ptr(),
+                actual.as_mut_ptr().add(37),
+                7,
+                columns,
+                2048,
+                128,
+            );
+        }
+        for c in 0..columns {
+            assert!(matvec(
+                &data[..7 * 128],
+                &data[c * 128..(c + 1) * 128],
+                &mut expected[c * 2048 + 37..c * 2048 + 44]
+            ));
+        }
+        assert!(actual
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
     for blocks in [24, 48, 64, 96, 128, 384] {
         for columns in 1..=8 {
             if blocks == 64 && columns < 7 {

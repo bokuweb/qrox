@@ -1055,10 +1055,10 @@ index a645f2b..eebbdbf 100644
 +    const bool use_panels = ne1 > 8 && ne1 <= 64 && ne00 == 3072 && (nano_head || nano_body) &&
 +        QROX_SETTING(NANO_PANELS) == 1;
 +    extern bool qrox_nano_q8_enabled(void);
-+    bool qwen_eight = false;
++    bool qwen_batch = false;
 +#if defined(__x86_64__)
-+    qwen_eight = hint == GGML_HINT_QROX_DECODE_ROWS && (ne1 == 7 || ne1 == 8) && ne00 == 2048 &&
-+        (ne01 == 8192 || ne01 == 12288 || ne01 == 248320) && ne0 >= nth &&
++    qwen_batch = hint == GGML_HINT_QROX_DECODE_ROWS && (ne1 == 7 || ne1 == 8) && ne0 >= nth &&
++        ((ne00 == 2048 && (ne01 == 8192 || ne01 == 12288 || ne01 == 248320)) || (ne00 == 4096 && ne01 == 2048)) &&
 +        !params->use_ref && qrox_nano_q8_enabled() &&
 +        src0->type == GGML_TYPE_Q8_0 && vec_dot_type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 &&
 +        dst->type == GGML_TYPE_F32 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
@@ -1072,7 +1072,7 @@ index a645f2b..eebbdbf 100644
 +        src0->type == GGML_TYPE_Q8_0 && vec_dot_type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 &&
 +        dst->type == GGML_TYPE_F32 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
 +        ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && ne0 >= nth;
-+    const bool verify_dot = qwen_eight || nano_project || rust_q8 || batch_rows || hint == GGML_HINT_QROX_VERIFY_DOT || hint == GGML_HINT_QROX_VERIFY_ROWS;
++    const bool verify_dot = qwen_batch || nano_project || rust_q8 || batch_rows || hint == GGML_HINT_QROX_VERIFY_DOT || hint == GGML_HINT_QROX_VERIFY_ROWS;
 +    int64_t const vec_dot_num_rows = verify_dot ? 1 : type_traits_cpu[src0->type].nrows;
  
      // TODO: a more efficient F16 x F16 path can be used here if ggml_prec_get_src(dst, 1) allows converting src1 to F16
@@ -1090,12 +1090,12 @@ index a645f2b..eebbdbf 100644
  
      ggml_barrier(params->threadpool);
  
-+    if (qwen_eight || nano_project) {
-+        static atomic_int announced[10] = {0};
-+        const int kind = qwen_eight ? 9 : (nano_head ? 0 : nano_extra ? 2 : 1) + (ne1 == 1 ? 3 : use_panels ? 6 : 0);
++    if (qwen_batch || nano_project) {
++        static atomic_int announced[11] = {0};
++        const int kind = qwen_batch ? (ne00 == 4096 ? 10 : 9) : (nano_head ? 0 : nano_extra ? 2 : 1) + (ne1 == 1 ? 3 : use_panels ? 6 : 0);
 +        if (ith == 0 && !atomic_exchange_explicit(&announced[kind], 1, memory_order_relaxed)) {
 +            fprintf(stderr, "qrox: Rust %s Q8 %s active (%lld columns) width=%lld\n",
-+                    qwen_eight ? "Qwen" : "Nano", nano_head ? "head" : nano_extra ? "extra" : "dense", (long long) ne1, (long long) ne00);
++                    qwen_batch ? "Qwen" : "Nano", nano_head ? "head" : nano_extra ? "extra" : "dense", (long long) ne1, (long long) ne00);
 +        }
 +        extern void qrox_nano_wide(const void *, const void *, float *, size_t, size_t, size_t, size_t);
 +        const int64_t first = ne0*ith/nth;

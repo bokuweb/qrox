@@ -1346,21 +1346,21 @@ fn profile_single_slices() {
 pub(super) mod dot16;
 pub(super) mod head16;
 
-pub(super) unsafe fn qwen_batch<const C: usize>(
+pub(super) unsafe fn qwen_batch<const C: usize, const K: usize>(
     w: &[Block],
-    x: &[[Block; 64]; C],
+    x: &[[Block; K]; C],
     y: *mut f32,
     stride: usize,
 ) {
     // Reuse each input correction across both rows. A worker can own
     // an odd number of rows even when the matrix height is even.
-    let rows = w.len() / 64;
+    let rows = w.len() / K;
     let even = rows & !1;
-    // even <= floor(w.len() / 64), so both slices are in bounds.
-    let (body, tail) = w.split_at_unchecked(even * 64);
-    paired_impl::<2, C, 64, 4>(body, x, y, stride);
+    // even <= floor(w.len() / K), so both slices are in bounds.
+    let (body, tail) = w.split_at_unchecked(even * K);
+    paired_impl::<2, C, K, 4>(body, x, y, stride);
     if rows != even {
-        paired_impl::<1, C, 64, 0>(tail, x, y.add(even), stride);
+        paired_impl::<1, C, K, 0>(tail, x, y.add(even), stride);
     }
 }
 
