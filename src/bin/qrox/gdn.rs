@@ -2363,6 +2363,24 @@ fn fused_convolution_and_packing_match_each_step() {
                 assert_eq!(actual.beta, reference.beta);
             }
             assert!(pair[2..].iter().all(|x| x.z.is_empty() && x.qkv.is_empty()));
+            // Exercise both cold and carried checkpoints. Compare every
+            // state bit and every packed block, including the unused suffix.
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+            {
+                let reference = layer.direct_heads(&mut draft, &pair, 2);
+                let state = draft.state.0.clone();
+                draft.state.0.fill(f32::NAN);
+                FIXED_TWO.set(true);
+                let fixed = layer.direct_heads(&mut draft, &pair, 2);
+                FIXED_TWO.set(false);
+                assert!(draft.state.0.iter().zip(&state).all(|(a, b)| {
+                    a.is_finite() && a.to_bits() == b.to_bits()
+                }));
+                for (a, b) in fixed.iter().flatten().zip(reference.iter().flatten()) {
+                    assert_eq!(a.scale, b.scale);
+                    assert_eq!(a.values, b.values);
+                }
+            }
             INPUT_PAIR.set(true);
             let steps = tile + 2;
             let mut prefix = before.clone();
@@ -2371,18 +2389,6 @@ fn fused_convolution_and_packing_match_each_step() {
             draft.state.0.fill(f32::NAN);
             let short_direct = layer.direct_heads(&mut draft, &inputs, steps);
             assert!(draft.state.0 == prefix.state.0);
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-            if steps == 2 {
-                draft.state.0.fill(f32::NAN);
-                FIXED_TWO.set(true);
-                let fixed = layer.direct_heads(&mut draft, &inputs, steps);
-                FIXED_TWO.set(false);
-                assert!(draft.state.0 == prefix.state.0);
-                for (a, b) in fixed.iter().flatten().zip(short_direct.iter().flatten()) {
-                    assert_eq!(a.scale, b.scale);
-                    assert_eq!(a.values, b.values);
-                }
-            }
             for result in [&short, &short_direct] {
                 for (a, b) in result[..steps]
                     .iter()
