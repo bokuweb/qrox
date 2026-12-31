@@ -503,6 +503,14 @@ fn prompt_buffer_reuses_across_workers_without_aliasing() {
 // Group counts describe the logical weight footprint. They do not measure
 // DRAM traffic: a kernel can reload a row, or hit a resident cache line.
 #[cfg(feature = "runtime")]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum LiveJoin {
+    Routed,
+    Shared,
+    Serial,
+}
+
+#[cfg(feature = "runtime")]
 #[derive(Default, Copy, Clone)]
 pub(super) struct LiveExpertProfile {
     pub calls: usize,
@@ -512,11 +520,16 @@ pub(super) struct LiveExpertProfile {
     pub dispatch: std::time::Duration,
     pub shared_calls: usize,
     pub shared: std::time::Duration,
+    pub join_wall: std::time::Duration,
+    pub shared_tail: std::time::Duration,
+    pub routed_tail: std::time::Duration,
+    pub shared_last: usize,
 }
 
 #[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static LIVE_EXPERT_PROFILE: std::cell::Cell<Option<LiveExpertProfile>> = const {std::cell::Cell::new(None)};
+    pub(super) static LIVE_JOIN: std::cell::Cell<LiveJoin> = const {std::cell::Cell::new(LiveJoin::Routed)};
     pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
     pub(super) static LIVE_STACK_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_GROUP_SPLIT: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -2245,21 +2258,42 @@ impl Layer {
             self.run_jobs::<48>(&selected, &inputs, live.len() * 8)
         };
         if LIVE_COLUMNS.get() && (2..=5).contains(&live.len()) && !self.shared.packed() {
-            let (mut out, shared) = rayon::join(routed, || {
+            // Both branches can run nested Rayon jobs. Time their completions
+            // against one clock, without adding overlapping worker durations.
+            let order = LIVE_JOIN.get();
+            let fuse = LIVE_SHARED_ROWS.get();
+            let start = LIVE_EXPERT_PROFILE.get().map(|_| std::time::Instant::now());
+            let routed_job = || (routed(), start.map(|t| t.elapsed()));
+            let shared_job = || {
                 let mut rows = [x[0]; 6];
                 for (row, &i) in rows.iter_mut().zip(live) {
                     *row = x[i];
                 }
-                let start = LIVE_EXPERT_PROFILE.get().map(|_| std::time::Instant::now());
-                let out = self.shared.tail_rows(&rows[..live.len()], LIVE_SHARED_ROWS.get()).unwrap();
-                if let Some(start) = start {
-                    let mut stats = LIVE_EXPERT_PROFILE.get().unwrap();
-                    stats.shared_calls += 1;
-                    stats.shared += start.elapsed();
-                    LIVE_EXPERT_PROFILE.set(Some(stats));
+                let begin = start.map(|t| t.elapsed());
+                let out = self.shared.tail_rows(&rows[..live.len()], fuse).unwrap();
+                (out, begin, start.map(|t| t.elapsed()))
+            };
+            let ((mut out, routed_end), (shared, begin, shared_end)) = match order {
+                LiveJoin::Routed => rayon::join(routed_job, shared_job),
+                LiveJoin::Shared => {
+                    let (s, r) = rayon::join(shared_job, routed_job);
+                    (r, s)
                 }
-                out
-            });
+                LiveJoin::Serial => (routed_job(), shared_job()),
+            };
+            if let Some(start) = start {
+                let elapsed = start.elapsed();
+                let mut stats = LIVE_EXPERT_PROFILE.get().unwrap();
+                let r = routed_end.unwrap();
+                let s = shared_end.unwrap();
+                stats.shared_calls += 1;
+                stats.shared += s - begin.unwrap();
+                stats.join_wall += elapsed;
+                stats.shared_tail += s.saturating_sub(r);
+                stats.routed_tail += r.saturating_sub(s);
+                stats.shared_last += usize::from(s > r);
+                LIVE_EXPERT_PROFILE.set(Some(stats));
+            }
             for (dst, row) in out.iter_mut().zip(&shared) {
                 for (v, y) in dst.iter_mut().zip(row) {
                     *v += y;

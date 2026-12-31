@@ -190,12 +190,20 @@ trap 'rm -rf "$dir"' EXIT
       modes=(plain twogdn1 twogdnend1 twogdnend2 twogdnend3 twogdnend1 twogdn1 plain_end)
     fi
   fi
+  join_profile=false
   if [[ "$combined" == true ]]; then
     export QROX_PROFILE_GDN_PAIR=1
     modes=(plain twogdn1 twogdnend1 twogdnendfastsplit1 twogdnendcutsplit1
            twogdnendcutpairsplit1 twogdnendcutwindowsplit1
            twogdnendcutwindowsplit1 twogdnendcutpairsplit1
            twogdnendcutsplit1 twogdnendfastsplit1 twogdnend1 twogdn1 plain_end)
+  fi
+  if [[ "$combined" == true && "${MTP_PAIR:-false}" == true ]]; then
+    join_profile=true
+    modes=(plain twogdn1 twogdnendcutpairsplit1 twogdnendcutsharedsplit1 twogdnendcutserialsplit1
+           twogdnendcutlocalsplit1 twogdnendcutlocalsharedsplit1
+           twogdnendcutlocalsharedsplit1 twogdnendcutlocalsplit1
+           twogdnendcutserialsplit1 twogdnendcutsharedsplit1 twogdnendcutpairsplit1 twogdn1 plain_end)
   fi
   backoff=false
   if [[ "${MTP_DEFAULTS:-false}" == true && "${MTP_FIRST_GAP:-false}" == true ]]; then
@@ -315,7 +323,21 @@ trap 'rm -rf "$dir"' EXIT
       export QROX_GDN_FIXED_TWO=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_STACK_PAIR=1
       if [[ "$mode" == twogdnendcut*split1 ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     fi
+    export QROX_MTP_JOIN=routed
+    if [[ "$join_profile" == true && "$mode" == twogdnendcut*split1 ]]; then
+      export QROX_GDN_INPUT_PAIR=1
+      if [[ "$mode" == *sharedsplit1 ]]; then export QROX_MTP_JOIN=shared; fi
+      if [[ "$mode" == *serialsplit1 ]]; then export QROX_MTP_JOIN=serial; fi
+      if [[ "$mode" == *local* ]]; then export QROX_MTP_SHARED_ROWS=2; fi
+    fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+    if [[ "$join_profile" == true && "$mode" == twogdnendcut*split1 ]]; then
+      calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
+      expected=Off
+      if [[ $QROX_MTP_SHARED_ROWS == 2 ]]; then expected=Local; fi
+      grep "^mtp_shared_rows=$expected calls=$((40 * calls)) " "$dir/$mode.log"
+      grep "^mtp_join=${QROX_MTP_JOIN^} calls=$((40 * calls)) " "$dir/$mode.log"
+    fi
     if [[ "$mode" == twogdnend*split1 ]]; then
       grep '^gdn_conv_calls=[1-9]' "$dir/$mode.log"
       grep "^gdn_input_pair=$([[ $QROX_GDN_INPUT_PAIR == 1 ]] && echo true || echo false)$" "$dir/$mode.log"

@@ -1047,6 +1047,13 @@ pub fn run(
         ));
     }
     use crate::shared::SharedRows;
+    use crate::moe::LiveJoin;
+    let live_join = match (use_mtp, std::env::var("QROX_MTP_JOIN").as_deref()) {
+        (false, _) | (_, Err(std::env::VarError::NotPresent)) | (_, Ok("routed")) => LiveJoin::Routed,
+        (_, Ok("shared")) => LiveJoin::Shared,
+        (_, Ok("serial")) => LiveJoin::Serial,
+        _ => return Err(invalid()),
+    };
     let live_shared = match (use_mtp, std::env::var("QROX_MTP_SHARED_ROWS").as_deref()) {
         (false, _) | (_, Err(std::env::VarError::NotPresent)) | (_, Ok("0")) => SharedRows::Off,
         (_, Ok("1")) => SharedRows::Parallel,
@@ -1532,6 +1539,7 @@ pub fn run(
             crate::linear::MIX_STREAMS.set(mix_streams);
             crate::linear::FUSE_GATE.set(gate);
             crate::linear::TRIM_SUFFIX.set(trim_suffix);
+            crate::moe::LIVE_JOIN.set(live_join);
             crate::moe::LIVE_SHARED_ROWS.set(live_shared);
             crate::moe::LIVE_SPLIT.set(live_split);
             crate::moe::LIVE_GROUP_SPLIT.set(group_split);
@@ -2027,10 +2035,22 @@ pub fn run(
                 total.singletons += stats.singletons;
                 total.shared_calls += stats.shared_calls;
                 total.shared += stats.shared;
+                total.join_wall += stats.join_wall;
+                total.shared_tail += stats.shared_tail;
+                total.routed_tail += stats.routed_tail;
+                total.shared_last += stats.shared_last;
                 total.dispatch += stats.dispatch;
             }
             println!("mtp_shared_rows={live_shared:?} calls={} shared_ms={:.2}",
                 total.shared_calls, total.shared.as_secs_f64()*1e3);
+            println!(
+                "mtp_join={live_join:?} calls={} wall_ms={:.2} shared_last={} shared_tail_ms={:.2} routed_tail_ms={:.2}",
+                total.shared_calls,
+                total.join_wall.as_secs_f64() * 1e3,
+                total.shared_last,
+                total.shared_tail.as_secs_f64() * 1e3,
+                total.routed_tail.as_secs_f64() * 1e3
+            );
             println!("mtp_stack_pair={stack_pair}");
             println!("mtp_group_split={group_split} multi_groups={}", total.groups - total.singletons);
             println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
