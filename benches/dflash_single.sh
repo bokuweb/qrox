@@ -14,8 +14,9 @@ export QROX_DRAFT_TRACE=1 QROX_MTP_REJECT_HEAD=0 QROX_DRAFT_TRIM=0
 trim=${QROX_COMPARE_DFLASH_TRIM:-0}
 pack=${QROX_COMPARE_DFLASH_PACK:-0}
 first=${QROX_COMPARE_DFLASH_SKIP_FIRST:-0}
-case "$trim:$pack:$first" in
-    0:0:0|1:0:0|0:1:0|0:0:1) ;;
+panel=${QROX_COMPARE_DFLASH_ATTENTION:-0}
+case "$trim:$pack:$first:$panel" in
+    0:0:0:0|1:0:0:0|0:1:0:0|0:0:1:0|0:0:0:1) ;;
     *) exit 2 ;;
 esac
 export QROX_DFLASH_SKIP_FIRST=0
@@ -35,10 +36,23 @@ export QROX_TILED_HEAD=1 QROX_HEAD_PANEL6=0 QROX_HEAD_COARSE=0
 export QROX_DRAFT_HEAD_COLUMNS=1 QROX_DRAFT_MARGIN=0 QROX_DRAFT_PAUSE=0 QROX_DRAFT_RATE=0
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-"${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$dir/log"
+if [[ $panel == 1 ]]; then
+    # The weight layout is fixed at load. Warm each process with a greedy reference.
+    export QROX_THREADS=$threads,$threads QROX_DFLASH_ENABLE=0,1 QROX_DFLASH_REJECT_HEAD=0,1
+    for layout in 1 2 2 1; do
+        QROX_DFLASH_PANEL=$layout "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$dir/run"
+        grep -qx 'dflash_mlp_panel=true' "$dir/run" || { echo "missing MLP panels" >&2; exit 1; }
+        attention=false
+        if [[ $layout == 2 ]]; then attention=true; fi
+        grep -qx "dflash_attention_panel=$attention" "$dir/run" || { echo "wrong attention layout" >&2; exit 1; }
+        cat "$dir/run" >>"$dir/log"
+    done
+else
+    "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$dir/log"
+fi
 # Do not emit prompts or generated IDs. Keep per-trial sums separate from
 # wall time because a short final suffix may use ordinary decoding.
-awk -v first="$first" -v pack="$pack" -v trim="$trim" -v count="$QROX_PREDICT" '
+awk -v panel="$panel" -v first="$first" -v pack="$pack" -v trim="$trim" -v count="$QROX_PREDICT" '
 function fail(msg) {print msg > "/dev/stderr"; bad=1; exit 1}
 function val(name,   i,p) {
     for (i=1;i<=NF;i++) {
@@ -59,6 +73,12 @@ function val(name,   i,p) {
     logits+=val("logits_ms")
     recovery+=val("recovery_ms")
 }
+/^dflash_calls=/ {
+    proposals=val("dflash_calls")
+    layers=val("layers_ms")
+    context=val("ctx_ms")
+    head_ms=val("head_ms")
+}
 /^mtp_expert_split=/ {printf "trial=%d %s\n", trial-1, $0}
 /^reject_head_calls=/ {seen++; skipped=val("skipped_rows")}
 /^draft_live=/ {live++; positions+=val("draft_live")}
@@ -70,20 +90,23 @@ function val(name,   i,p) {
 /^seq=0 ids=/ {
     if (!trial) ref=$0
     if (ref!=$0 || !tps) fail("reference mismatch or missing speed")
-    cut=(trial==2 || trial==3)
+    cut=panel ? (trial==3 || trial==5) : (trial==2 || trial==3)
     if (reports!=(first && cut)) fail("unexpected skip setting")
     variant=(trim || first) && cut
     if (trial==1 || ((trim || first) && trial==2)) baseline[variant]=keeps
-    plain=(trial==0 || trial==5)
+    plain=panel ? trial%2==0 : (trial==0 || trial==5)
+    if (panel && proposals!=calls) fail("unexpected proposal count")
     if ((!plain && (!(calls+bypass) || keeps!=baseline[variant])) || (plain && calls)) fail("draft schedule mismatch")
     if (live!=((first || (trim && cut)) ? calls : 0)) fail("unexpected draft trim schedule")
     if (pack && head!=cut) fail("unexpected pack setting")
-    reject=!plain && (first || trim || pack || cut)
+    reject=!plain && (panel || first || trim || pack || cut)
     if (seen!=reject || (reject && scans!=calls)) fail("unexpected verification path")
-    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d bypass=%d\n",trial,(plain?"plain":first && cut?"skip_first":(first || trim && cut)?"trim":pack && cut?"packed":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls),bypass
+    if (panel && !plain) printf "trial=%d ctx_ms=%.2f layers_ms=%.2f head_ms=%.2f\n",trial,context,layers,head_ms
+    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d bypass=%d\n",trial,(plain?"plain":panel?(cut?"mlp_attention":"mlp"):first && cut?"skip_first":(first || trim && cut)?"trim":pack && cut?"packed":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls),bypass
     trial++
     keeps=""
+    proposals=layers=context=head_ms=0
     reports=bypass=live=positions=seen=scans=skipped=calls=committed=draft=target=logits=recovery=tps=0
 }
-END {if (!bad && trial!=6) fail("missing trials")}
+END {if (!bad && trial!=(panel ? 8 : 6)) fail("missing trials")}
 ' "$dir/log"

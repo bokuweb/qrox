@@ -95,9 +95,10 @@ on:
         type: boolean
         default: false
       dflash_context:
-        description: Compare DFlash2 context and MLP projections using pinned public weights
-        type: boolean
-        default: false
+        description: DFlash2 context and projections (true) or EPYC panel comparison only (panels)
+        type: choice
+        options: ['false', 'true', 'panels']
+        default: 'false'
       dflash_conv:
         description: Compare reference and fused DFlash2 convolutions only
         type: boolean
@@ -195,14 +196,20 @@ jobs:
             cargo test --release --locked --bin qrox -- --include-ignored --nocapture profile_hc_rms4 rms4_stream_order fused_gate_preserves_four_streams
             exit 0
           fi
-          if [[ "${{ inputs.dflash_context }}" == true ]]; then
+          if [[ "${{ inputs.dflash_context }}" == true || "${{ inputs.dflash_context }}" == panels ]]; then
+            if [[ "${{ inputs.dflash_context }}" == panels ]] && ! { grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; }; then
+              echo "::notice::Skipped DFlash panel comparison, requires EPYC with VNNI"
+              exit 0
+            fi
             export RUSTFLAGS="-C target-cpu=native" RAYON_NUM_THREADS=4
             export QROX_DFLASH="$RUNNER_TEMP/model.safetensors"
             curl -fsSL --retry 3 https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8/model.safetensors -o "$QROX_DFLASH"
             echo "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d  $QROX_DFLASH" | sha256sum -c -
-            for i in 1 2 3; do
-              cargo test --release --locked --bin qrox profile_dflash_short_context -- --ignored --nocapture
-            done
+            if [[ "${{ inputs.dflash_context }}" == true ]]; then
+              for i in 1 2 3; do
+                cargo test --release --locked --bin qrox profile_dflash_short_context -- --ignored --nocapture
+              done
+            fi
             if grep -qw avx512_vnni /proc/cpuinfo; then
               cargo test --release --locked --bin qrox profile_dflash_panels -- --ignored --nocapture
             fi
