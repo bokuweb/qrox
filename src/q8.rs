@@ -2159,7 +2159,7 @@ pub unsafe extern "C" fn qrox_nano_wide(
         || stride > 262144
         || !(1..=64).contains(&columns)
         || (columns > 8 && blocks != 96)
-        || !(matches!(blocks, 24 | 48 | 96 | 128 | 384) || (blocks == 64 && columns == 8))
+        || !(matches!(blocks, 24 | 48 | 96 | 128 | 384) || (blocks == 64 && columns >= 7))
     {
         return;
     }
@@ -2239,6 +2239,21 @@ pub unsafe extern "C" fn qrox_nano_wide(
             }
         }
     }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    if blocks == 64 {
+        // The shape guard accepts exactly seven or eight full input columns.
+        return if columns == 7 {
+            nano8::qwen_batch(weights, &*x.cast::<[[Block; 64]; 7]>(), y, stride)
+        } else {
+            nano8::qwen_batch(weights, &*x.cast::<[[Block; 64]; 8]>(), y, stride)
+        };
+    }
     match columns {
         2 => project::<2>(weights, inputs, y, stride, blocks, n),
         3 => project::<3>(weights, inputs, y, stride, blocks, n),
@@ -2247,16 +2262,6 @@ pub unsafe extern "C" fn qrox_nano_wide(
         6 => project::<6>(weights, inputs, y, stride, blocks, n),
         7 => project::<7>(weights, inputs, y, stride, blocks, n),
         8 => {
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512vnni",
-                target_feature = "avx512vl",
-                target_feature = "f16c",
-                target_feature = "fma"
-            ))]
-            if blocks == 64 {
-                return nano8::qwen_eight(weights, &*x.cast::<[[Block; 64]; 8]>(), y, stride);
-            }
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512vnni",
@@ -2507,7 +2512,7 @@ fn nano_wide_matches_independent_columns() {
         .collect();
     for blocks in [24, 48, 64, 96, 128, 384] {
         for columns in 1..=8 {
-            if blocks == 64 && columns != 8 {
+            if blocks == 64 && columns < 7 {
                 continue;
             }
             let mut actual = [-1.; 8 * 11];

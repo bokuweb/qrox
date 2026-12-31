@@ -1346,9 +1346,9 @@ fn profile_single_slices() {
 pub(super) mod dot16;
 pub(super) mod head16;
 
-pub(super) unsafe fn qwen_eight(
+pub(super) unsafe fn qwen_batch<const C: usize>(
     w: &[Block],
-    x: &[[Block; 64]; 8],
+    x: &[[Block; 64]; C],
     y: *mut f32,
     stride: usize,
 ) {
@@ -1358,9 +1358,9 @@ pub(super) unsafe fn qwen_eight(
     let even = rows & !1;
     // even <= floor(w.len() / 64), so both slices are in bounds.
     let (body, tail) = w.split_at_unchecked(even * 64);
-    paired_impl::<2, 8, 64, 4>(body, x, y, stride);
+    paired_impl::<2, C, 64, 4>(body, x, y, stride);
     if rows != even {
-        paired_impl::<1, 8, 64, 0>(tail, x, y.add(even), stride);
+        paired_impl::<1, C, 64, 0>(tail, x, y.add(even), stride);
     }
 }
 

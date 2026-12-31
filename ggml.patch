@@ -1057,7 +1057,7 @@ index a645f2b..eebbdbf 100644
 +    extern bool qrox_nano_q8_enabled(void);
 +    bool qwen_eight = false;
 +#if defined(__x86_64__)
-+    qwen_eight = hint == GGML_HINT_QROX_DECODE_ROWS && ne1 == 8 && ne00 == 2048 &&
++    qwen_eight = hint == GGML_HINT_QROX_DECODE_ROWS && (ne1 == 7 || ne1 == 8) && ne00 == 2048 &&
 +        (ne01 == 8192 || ne01 == 12288 || ne01 == 248320) && ne0 >= nth &&
 +        !params->use_ref && qrox_nano_q8_enabled() &&
 +        src0->type == GGML_TYPE_Q8_0 && vec_dot_type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 &&
@@ -3561,9 +3561,9 @@ index 1264348..7c07356 100644
  
 +    ggml_cgraph * gf = llm->res->get_gf();
 +    if (arch == LLM_ARCH_QWEN4EXP && params.gtype != LLM_GRAPH_TYPE_DECODER_MTP &&
-+            params.ubatch.n_tokens >= 1 && (params.ubatch.n_tokens <= 6 || params.ubatch.n_tokens == 8) &&
++            params.ubatch.n_tokens >= 1 && params.ubatch.n_tokens <= 8 &&
 +            params.ubatch.n_seqs_unq == params.ubatch.n_tokens && params.n_outputs == params.ubatch.n_tokens) {
-+        const char * rows = getenv(params.n_outputs == 8 ? "QROX_Q8_EIGHT" :
++        const char * rows = getenv(params.n_outputs == 7 ? "QROX_Q8_SEVEN" : params.n_outputs == 8 ? "QROX_Q8_EIGHT" :
 +                                  params.n_outputs == 1 ? "QROX_NATIVE_ROWS" : "QROX_NATIVE_BATCH");
 +        if (rows && !strcmp(rows, "1")) {
 +            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {

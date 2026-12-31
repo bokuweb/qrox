@@ -2,6 +2,10 @@ name: Q8 speculative verification widths
 on:
   workflow_dispatch:
     inputs:
+      seven:
+        description: Profile seven active Qwen sequences on EPYC
+        type: boolean
+        default: false
       eight:
         description: Compare Qwen eight-column decode with unmodified ggml dispatch
         type: boolean
@@ -36,6 +40,17 @@ jobs:
         run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.seven }}" == true ]]; then
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo; then exit 0; fi
+            RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --lib nano_wide_matches_independent_columns
+            ./build.sh --dense-only
+            export QROX_STREAM=1 QROX_STREAM_SEVEN=1
+            build/dense 4 11 2>&1 | tee build/seven.log
+            grep -q 'Rust Qwen Q8 dense active (7 columns) width=2048' build/seven.log
+            build/dense 2 9
+            QROX_STREAM_SHAPES=1 build/dense 4 9
+            exit 0
+          fi
           if [[ "${{ inputs.eight }}" == true ]]; then
             ./build.sh --dense-only
             export QROX_STREAM=1 QROX_STREAM_EIGHT=1
