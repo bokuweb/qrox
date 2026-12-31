@@ -644,6 +644,7 @@ pub fn run(
     let down_sums = flags("QROX_DOWN_SUM", "0")?;
     let sums = flags("QROX_TILE_SUM", "0")?;
     let shared_columns = flags("QROX_SHARED_COLUMNS", "0")?;
+    let live_router = flags("QROX_LIVE_ROUTER", "0")?;
     let router_groups = flags("QROX_ROUTER_GROUPS", "0")?;
     let prompt_par = flags("QROX_PROMPT_PAR", "0")?;
     let shared_tails = flags("QROX_SHARED_TAIL", "0")?;
@@ -1082,7 +1083,10 @@ pub fn run(
         let prompt_parallel = prompt_par[round % prompt_par.len()];
         let shared_tail = shared_tails[round % shared_tails.len()];
         let mix_prefix = live_mix[round % live_mix.len()];
-        println!("live_mix={mix_prefix}");
+        println!(
+            "live_mix={mix_prefix} live_router={}",
+            live_router[round % live_router.len()]
+        );
         let live_cols = live_columns[round % live_columns.len()];
         let batch_columns = shared_columns[round % shared_columns.len()];
         println!("prompt_parallel={prompt_parallel} shared_tail={shared_tail} shared_columns={batch_columns} live_columns={live_cols}");
@@ -1330,6 +1334,7 @@ pub fn run(
             crate::moe::SHARED_TAIL.set(shared_tail);
             crate::linear::LIVE_MIX.set(mix_prefix);
             crate::moe::LIVE_COLUMNS.set(live_cols);
+            crate::moe::LIVE_ROUTER.set(live_router[round % live_router.len()]);
             crate::moe::SHARED_COLUMNS.set(batch_columns);
             crate::moe::SIX_SPLIT.set(six_split);
             crate::moe::SIX_PIPE.set(six_pipe);

@@ -10,6 +10,10 @@ on:
         description: Compare 2-bit and 4-bit proposals using the public Qwen4 Q6 output matrix
         type: boolean
         default: false
+      mtp_router:
+        description: Compare live expert routing on EPYC
+        type: boolean
+        default: false
       mtp_reads:
         description: Profile live MTP defaults, exact vocabulary pruning and task sizing on EPYC
         type: boolean
@@ -66,7 +70,7 @@ jobs:
             cargo test --release --locked --bin qrox coarse::draft2 -- --include-ignored --nocapture --test-threads=1
             exit 0
           fi
-          if [[ "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true ]]; then
+          if [[ "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true ]]; then
             grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo || exit 0
             export RUSTFLAGS="-C target-cpu=native"
             cargo build --release --locked --bin qrox
@@ -83,7 +87,12 @@ jobs:
             if [[ "${{ inputs.mtp_reads }}" == true ]]; then
               modes=(plain twofull1 twodefault1 twoboth1 twobothhead1 twobothgrain1 twodefault1 twofull1)
             fi
+            if [[ "${{ inputs.mtp_router }}" == true ]]; then
+              modes=(plain twoboth1 twobothroute1 twobothroute1 twoboth1 twoboth2 twobothroute2 twobothroute2 twoboth2)
+            fi
             for mode in "${modes[@]}"; do
+              export QROX_LIVE_ROUTER=0
+              if [[ "$mode" == twobothroute* ]]; then export QROX_LIVE_ROUTER=1; fi
               export QROX_HEAD_COARSE=0 QROX_DRAFT_HEAD2=0 QROX_Q8_TASKS=2
               case "$mode" in
                 twobothhead1) export QROX_HEAD_COARSE=1 QROX_DRAFT_HEAD2=1 ;;

@@ -221,6 +221,20 @@ impl Router {
         }
         matches!(self, Self::Compact(_))
     }
+    // The verifier pads a short draft to six positions. Preserve the lane
+    // order, including non-prefix masks when other sequences have finished.
+    #[cfg(feature = "runtime")]
+    fn live<const N: usize>(
+        &self,
+        x: [&[f32; 2048]; 6],
+        lanes: &[usize; N],
+    ) -> Vec<[(usize, f32); 8]> {
+        let rows = lanes.map(|i| x[i]);
+        match self {
+            Self::Full(w) => route_tile::<4, N>(w, rows).to_vec(),
+            Self::Compact(w) => tile::<4, N, _>(w, rows, expand).to_vec(),
+        }
+    }
     fn one(&self, x: &[f32; 2048]) -> [(usize, f32); 8] {
         match self {
             Self::Full(w) => route(w, x),
@@ -532,6 +546,7 @@ thread_local! {
     pub(super) static PANEL_MIN: std::cell::Cell<usize> = const {std::cell::Cell::new(16)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static LIVE_ROUTER: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARED_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ROUTER_GROUPS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -2120,9 +2135,16 @@ impl Layer {
     // Keep the six-wide router, but never fetch
     // routed expert weights for padding. Return rows in live lane order.
     pub fn grouped_live(&self, x: [&[f32; 2048]; 6], live: &[usize]) -> Vec<[f32; 2048]> {
+        let short = LIVE_ROUTER.get();
         let routed = || {
-            let top = self.choose(x);
-            let selected: Vec<_> = live.iter().map(|&i| top[i]).collect();
+            let selected = match live {
+                [a, b] if short => self.router.live(x, &[*a, *b]),
+                [a, b, c] if short => self.router.live(x, &[*a, *b, *c]),
+                _ => {
+                    let top = self.choose(x);
+                    live.iter().map(|&i| top[i]).collect()
+                }
+            };
             let inputs: Vec<_> = live
                 .iter()
                 .map(|&i| std::array::from_fn(|j| quant(&x[i].as_chunks::<256>().0[j])))
@@ -2513,6 +2535,32 @@ fn router_rows_preserve_top_eight_and_probabilities() {
             .collect(),
     );
     let expected = x.each_ref().map(|v| route(&w, v));
+    for compact in [false, true] {
+        let weights = if compact {
+            w.iter()
+                .map(|v| expand((v.to_bits() >> 16) as u16))
+                .collect()
+        } else {
+            w.clone()
+        };
+        let expected = x.each_ref().map(|v| route(&weights, v));
+        let mut router = Router::Full(weights);
+        assert_eq!(router.compact(compact), compact);
+        for i in 0..6 {
+            for j in i + 1..6 {
+                assert_eq!(
+                    router.live(x.each_ref(), &[i, j]),
+                    [expected[i], expected[j]]
+                );
+                for k in j + 1..6 {
+                    assert_eq!(
+                        router.live(x.each_ref(), &[i, j, k]),
+                        [expected[i], expected[j], expected[k]]
+                    );
+                }
+            }
+        }
+    }
     assert_eq!(route_tile::<1, 6>(&w, x.each_ref()), expected);
     assert_eq!(route_tile::<4, 1>(&w, [&x[1]])[0], expected[1]);
     assert_eq!(
