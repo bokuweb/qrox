@@ -133,3 +133,8 @@ QROX_PROBE_Q6_PAIR=1 "$bin/nano_probe" --cpu-pair qwen "$QWEN" "$USD" 32 3 >q6-p
 Q5_K もまとめる場合は同じコマンドで `QROX_PROBE_Q6_PAIR=all` を指定する。
 比較対象は標準、56、56-pair-all（記録名 `qrox-pair-all`）。
 Q6_K の確認に加えて `QROX_Q5_PAIR active` も必須。Q5_K のないモデルには使わない。
+
+Q6_K の補正を先に計算する版は同じコマンドで `QROX_PROBE_Q6_PAIR=fold` を指定する。
+標準、56、56-pair-fold（記録名 `qrox-pair-fold`）を比較する。
+通常のペア版のログだけでは成功扱いにせず、`QROX_Q6_PAIR_FOLD active` を必須とする。
+このログは測定中に一度以上ペア処理を実行したことを示す。単独入力には適用されない。
