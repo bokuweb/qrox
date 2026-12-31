@@ -18,8 +18,9 @@ compare_record=${QROX_COMPARE_MTP_RECORD:-0}
 compare_key=${QROX_COMPARE_MTP_SHORT_KEY:-0}
 compare_state=${QROX_COMPARE_GDN_STATE:-0}
 compare_reject=${QROX_COMPARE_REJECT_HEAD:-0}
+compare_gate=${QROX_COMPARE_GATE34:-0}
 check_mtp=0
-if [[ $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
+if [[ $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
 fi
 run_mode() (
@@ -30,9 +31,14 @@ run_mode() (
         unset QROX_MTP_MIN_GAP QROX_MTP_TAIL_GAP QROX_MTP_FIRST_GAP
     fi
     case $mode in
-        verify[123]|reject[123])
+        verify[123]|reject[123]|gate[23])
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT="${mode: -1}"
             export QROX_DRAFT_TRACE=1 QROX_DRAFT_HEAD_COLUMNS=1 QROX_MTP_REJECT_HEAD=0
+            if [[ $compare_gate == 1 ]]; then
+                export QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
+                export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_FUSE_GATE34=0
+                if [[ $mode == gate* ]]; then export QROX_FUSE_GATE34=1; fi
+            fi
             if [[ $mode == reject* ]]; then export QROX_MTP_REJECT_HEAD=1; fi ;;
         mtp_full3|mtp_keep3|mtp_prune3)
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
@@ -109,7 +115,13 @@ run_mode() (
         echo "mode=$mode output IDs differ from Rust greedy" >&2
         exit 1
     fi
-    if [[ $mode == verify* || $mode == reject* ]]; then
+    if [[ $mode == verify* || $mode == reject* || $mode == gate* ]]; then
+        if [[ $mode == gate* ]]; then
+            grep -Eq '^fuse_gate34_calls=[1-9]' "$dir/log" || {
+                echo "mode=$mode fused gate not exercised" >&2
+                exit 1
+            }
+        fi
         width=$((QROX_MTP_DRAFT + 1))
         grep -Eq "^trimmed_head_width=$width calls=[1-9]" "$dir/log" || {
             echo "mode=$mode missing verifier width $width" >&2
@@ -154,9 +166,15 @@ run_mode() (
         cmp -s "$dir/first" "$dir/routes" || { echo "mode=$mode Expert counts changed" >&2; exit 1; }
     fi
     echo "mode=$mode ids_equal=true"
-    grep -E '^(threads=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(record=|tail_pruned=|gap_saved_steps=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
+    grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(record=|tail_pruned=|gap_saved_steps=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ $compare_gate == 1 ]]; then
+    for mode in plain verify1 verify2 gate2 verify3 gate3 gate3 verify3 gate2 verify2 verify1 plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_reject == 1 ]]; then
     for mode in plain verify1 reject1 verify2 reject2 verify3 reject3 \
                 reject3 verify3 reject2 verify2 reject1 verify1 plain; do
