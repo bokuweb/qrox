@@ -2252,3 +2252,24 @@ AVX-512版は4.9〜8.1%低下。再利用も試行間の差が大きく、既定
 固定1候補では検証1回あたり1.57トークン確定。下書きと復元を無料と仮定しても
 検証と語彙出力だけで約57.5 ms/確定トークンを要する。この値は合成試験に限り、
 c8aの実モデルや標準llama.cppとの比較には使えない。
+
+## 共有Expertのdown出力を直接加算
+
+[f745412のEPYC 9V45合成試験](https://github.com/bokuweb/qrox/actions/runs/53045309488/attempts/2)。
+4スレッド、Q5/Q6混合、41入力112生成、固定1候補。ABBA BAABの各4試行の中央値。
+70検証中40採択、110確定。全設定でRust通常生成の112 IDと一致。
+2位置2,800回。選択Expertは各試行とも位置別110.61 GB、重複除外85.73 GB。
+直接加算は共有Expertの中間出力の転置を省く。重みの量は変わらない。
+
+|QROX_MTP_DIRECT_ADD|共有処理 ms|共有・選択Expertの並列区間 ms|本体検証 ms|tok/s|
+|---|---:|---:|---:|---:|
+|0|1534.93|1692.22|5496.39|15.69|
+|1|1506.95|1664.22|5407.61|15.96|
+
+中央値で約1.7%改善。平均では15.608→15.990 tok/sだが、変更していない
+語彙出力も平均856.95→838.73 msに短縮しており、実行環境の変動を含む。
+[Mac実モデル](m1-qwen4/q6-mtp.md)では逆方向。c8a実モデルの測定まで既定は無効。
+
+```sh
+gh workflow run rust-q8.yml -f mtp_experts=true -f mtp_defaults=true -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true -f mtp_borrow=true -f mtp_gate2=true
+```
