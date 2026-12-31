@@ -79,7 +79,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
         float error=0;
         const bool shapes=getenv("QROX_STREAM_SHAPES");
         size_t shape_first=0;
-        std::vector<double> shape_ms(runs);
+        std::vector<double> shape_ms(runs), shape_base(runs);
         for(size_t first=0;first<count;) {
             const auto *weight=matrices[first].w[0];
             auto same=[&](size_t index) {
@@ -133,7 +133,7 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
                 if(i>=0) {
                     double elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
                     ms[j][i]+=elapsed;
-                    if(shapes && j) shape_ms[i]+=elapsed;
+                    if(shapes) (j ? shape_ms : shape_base)[i]+=elapsed;
                 }
             }
             for(size_t t=0;t<out[0].size();++t) {
@@ -155,9 +155,12 @@ static void stream(int nth,int reps,ggml_threadpool *pool) {
             ggml_free(c);
             if(shapes && (last==count || !same(last))) {
                 std::sort(shape_ms.begin(),shape_ms.end());
-                printf("Shape B=%d k=%lld rows=%lld count=%zu candidate_ms=%.3f\n",
+                std::sort(shape_base.begin(),shape_base.end());
+                printf("Shape B=%d k=%lld rows=%lld count=%zu candidate_ms=%.3f base_ms=%.3f\n",
                        b,(long long)weight->ne[0],(long long)weight->ne[1],last-shape_first,
-                       (shape_ms[(runs-1)/2]+shape_ms[runs/2])/2);
+                       (shape_ms[(runs-1)/2]+shape_ms[runs/2])/2,
+                       (shape_base[(runs-1)/2]+shape_base[runs/2])/2);
+                std::fill(shape_base.begin(),shape_base.end(),0.);
                 std::fill(shape_ms.begin(),shape_ms.end(),0.);
                 shape_first=last;
             }

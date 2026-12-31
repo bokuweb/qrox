@@ -2115,7 +2115,7 @@ pub extern "C" fn qrox_dot16_default_input8() -> bool {
     false
 }
 
-/// Nano Q8 projections with variable input width. Use the fixed-width
+/// Nano and eight-column Qwen Q8 projections with variable input width. Use the fixed-width
 /// kernel where available and share each remaining weight row across columns.
 ///
 /// # Safety
@@ -2482,8 +2482,11 @@ fn nano_wide_matches_independent_columns() {
             values: core::array::from_fn(|j| (i * 57 + j * 31) as i8),
         })
         .collect();
-    for blocks in [24, 48, 96, 128, 384] {
+    for blocks in [24, 48, 64, 96, 128, 384] {
         for columns in 1..=8 {
+            if blocks == 64 && columns != 8 {
+                continue;
+            }
             let mut actual = [-1.; 8 * 11];
             let mut expected = actual;
             unsafe {

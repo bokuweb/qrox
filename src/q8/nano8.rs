@@ -1352,7 +1352,14 @@ pub(super) unsafe fn qwen_eight(
     y: *mut f32,
     stride: usize,
 ) {
-    paired_impl::<1, 8, 64, 0>(w, x, y, stride);
+    // Reuse each input correction across both rows. A worker can own
+    // an odd number of rows even when the matrix height is even.
+    let rows = w.len() / 64;
+    let even = rows & !1;
+    paired_impl::<2, 8, 64, 4>(&w[..even * 64], x, y, stride);
+    if rows != even {
+        paired_impl::<1, 8, 64, 0>(&w[even * 64..], x, y.add(even), stride);
+    }
 }
 
 #[test]

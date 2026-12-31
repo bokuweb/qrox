@@ -42,6 +42,7 @@ jobs:
             build/dense 4 11 2>&1 | tee build/eight.log
             grep -q 'Rust Qwen Q8 dense active' build/eight.log
             build/dense 2 9
+            QROX_STREAM_SHAPES=1 build/dense 4 9
             exit 0
           fi
           if [[ "${{ inputs.batch }}" == true ]]; then
