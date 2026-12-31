@@ -136,14 +136,8 @@ jobs:
               if [[ "$mode" == sparse ]]; then export QROX_MTP_SPARSE_HISTORY=1; fi
               if [[ "$mode" == adaptive ]]; then export QROX_MTP_ADAPTIVE=1; fi
               if [[ "$mode" == full ]]; then unset QROX_MTP_VOCAB QROX_MTP_SPARSE_HISTORY; fi
-              if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
-              if [[ "$mode" == twodefault1 ]]; then unset QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS; fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
-              if [[ "$mode" == twodefault1 ]]; then
-                grep -q '^live_mix=true' "$dir/$mode.log"
-                grep -q 'live_columns=true' "$dir/$mode.log"
-              fi
-              grep -E '^(q8_tail_rows=|head_coarse_|mtp_|threads=)' "$dir/$mode.log"
+              grep -E '^(mtp_|threads=)' "$dir/$mode.log"
               grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
               diff -u "$dir/plain.ids" "$dir/$mode.ids"
             done

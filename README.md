@@ -2,6 +2,8 @@
 
 最優先は AMD EPYC（c8a.8xlarge）での Qwen4-35B-A3B UD-Q6_K。標準 llama.cpp と同条件、同等精度で、単独生成・8 並列合計・Agent 100 件の処理速度をそれぞれ **4 倍** にする。未達。[Mistral 5 Nano](profiles/nano.md) の 4 倍目標も維持し、次順位とする。
 
+Qwen4 の Rust 単独生成（`--generate`）では、AMD AVX-512 VNNI で `QROX_MTP="$MODEL" QROX_MTP_DRAFT=1 QROX_MTP_COARSE=2` を指定すると、固定1トークン先読みの検証で[必要な2位置だけを計算する](profiles/q6-c8a-budget.md#2位置の検証とavx-512)。MTP層を含むGGUFが必要。`QROX_LIVE_GDN`、`QROX_LIVE_QSA`、`QROX_LIVE_MIX`、`QROX_LIVE_COLUMNS` のいずれかを明示すると自動選択を解除し、未指定の項目は無効になる。従来の計算量で比較するには `QROX_LIVE_GDN=0` を追加する。
+
 Nano 95B の AVX-512 対応 CPU での 8 並列には [`qrox "$MODEL" --nano-parallel 8`](profiles/nano.md#dot16実験用--nano-parallel-8-で既定オン) を使う。Rust の DOT16 と Expert キューを併用する。llama-server を直接 `--no-repack` で起動すると DOT16 は動かない。従来の 8 枠設定は `QROX_NANO_DOT16=0` で比較できる。
 
 Nano の `--nano-parallel 8` は同一 JSON Schema の文法判定を自動で共有する。比較時は `QROX_GRAMMAR_CACHE=0` で無効化できる。生の llama-server では `QROX_GRAMMAR_CACHE=1` で有効化する。[条件と測定結果](profiles/nano.md#並列リクエストの文法判定の共有)。
