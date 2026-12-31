@@ -74,6 +74,7 @@ thread_local! {
     pub static GATE2_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static DUAL_GATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static DUAL_GATE_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub static DIRECT_GATE2: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static FUSE_GATE2: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static GATE34_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static FUSE_GATE34: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -649,6 +650,42 @@ impl Mix {
                 GATE2_CALLS.set(GATE2_CALLS.get() + 1);
             } else {
                 GATE34_CALLS.set(GATE34_CALLS.get() + 1);
+            }
+            if N == 2 && DIRECT_GATE2.get() && !DUAL_GATE.get() {
+                use rayon::prelude::*;
+                let chunks = hidden.as_chunks::<32>().0;
+                let x: [_; 16] = std::array::from_fn(|i| quant(&chunks[i]));
+                let mut branches: [Branch; N] = std::array::from_fn(|i| Branch {
+                    input: [0.; 2048],
+                    inject: if low.len() == 256 {
+                        [0.; 4]
+                    } else {
+                        std::array::from_fn(|k| 2. * sigmoid(low[256 + k][i] * 0.25))
+                    },
+                });
+                // Each worker owns the same output range for both positions.
+                // Preserve the four stream additions before scaling either result.
+                let (first, second) = branches.split_at_mut(1);
+                const TILE: usize = 64;
+                first[0].input.par_chunks_mut(TILE)
+                    .zip(second[0].input.par_chunks_mut(TILE))
+                    .enumerate()
+                    .for_each(|(t, (a, b))| {
+                        let mut logits = [[0.; 2]; TILE];
+                        for stream in 0..4 {
+                            let row = stream * 2048 + t * TILE;
+                            let weights = &self.up.blocks[row * 8..(row + TILE) * 8];
+                            assert!(qrox::q8::matvec_columns(weights, &x, &mut logits));
+                            for j in 0..TILE {
+                                a[j] += normed[row + j] * sigmoid(logits[j][0]);
+                                b[j] += normed[8192 + row + j] * sigmoid(logits[j][1]);
+                            }
+                        }
+                        for v in a.iter_mut().chain(b) {
+                            *v *= 0.25;
+                        }
+                    });
+                return branches;
             }
             let sum = self.gate_short::<N>(&hidden, normed);
             return std::array::from_fn(|i| Branch {
@@ -1673,9 +1710,10 @@ fn check_prefix_mix(mix: &Mix) {
                 } else {
                     mix.mix(&x)
                 };
-                for (n, fused) in [
-                    (2, false), (2, true), (3, false), (3, true),
-                    (4, false), (4, true), (5, false),
+                for (n, fused, direct) in [
+                    (2, false, false), (2, true, false), (2, true, true),
+                    (3, false, false), (3, true, false),
+                    (4, false, false), (4, true, false), (5, false, false),
                 ] {
                     REUSE_MIX.set(true);
                     MIX_HITS.set(0);
@@ -1684,7 +1722,8 @@ fn check_prefix_mix(mix: &Mix) {
                         other.swap(0, 1);
                         mix.mix_prefix(&other, n, true);
                     }
-                    DUAL_GATE.set(fused);
+                    DIRECT_GATE2.set(direct);
+                    DUAL_GATE.set(fused && !direct);
                     FUSE_GATE2.set(fused);
                     FUSE_GATE34.set(fused);
                     GATE34_CALLS.set(0);
@@ -2012,5 +2051,43 @@ fn profile_hc_rms4() {
         .install(|| {
             run::<1>(&mix, real);
             run::<6>(&mix, real);
+        });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "release timings, optional QROX_FIRST_SHARD"]
+fn profile_direct_gate2() {
+    let (mix, real) = hc_fixture();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            let rows: [Residual; 2] =
+                std::array::from_fn(|i| std::array::from_fn(|s| gdn::sample(i * 4 + s)));
+            FUSE_GATE2.set(true);
+            let reference = mix.mix_parallel(&rows);
+            let mut times = [vec![], vec![]];
+            for i in 0..408 {
+                let direct = matches!(i % 8, 1 | 2 | 4 | 7);
+                DIRECT_GATE2.set(direct);
+                let start = Instant::now();
+                let out = mix.mix_parallel(std::hint::black_box(&rows));
+                let elapsed = start.elapsed();
+                for (a, b) in reference.iter().zip(&out) {
+                    assert_eq!(a.input.map(f32::to_bits), b.input.map(f32::to_bits));
+                    assert_eq!(a.inject.map(f32::to_bits), b.inject.map(f32::to_bits));
+                }
+                if i >= 8 {
+                    times[direct as usize].push(elapsed);
+                }
+            }
+            let [base, direct] = times.map(|mut t| {
+                t.sort_unstable();
+                (t[99] + t[100]).as_secs_f64() * 5e5
+            });
+            println!("gate2 real={real} base_us={base:.2} direct_us={direct:.2}");
         });
 }

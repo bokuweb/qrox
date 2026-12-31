@@ -4,8 +4,8 @@ set -eo pipefail
   packed_prefix=false
   if [[ "${MTP_PAIR:-false}" == true && "${MTP_YMM:-false}" == true && "${MTP_EXPERTS:-false}" != true ]]; then
     packed_prefix=true
-    if [[ "${MTP_READS:-false}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
-      echo "::notice::Skipping scale timing on non-EPYC runner before compilation"
+    if [[ "${MTP_READS:-false}" == true || "${MTP_DUAL:-false}" == true ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+      echo "::notice::Skipping pair timing on non-EPYC runner before compilation"
       exit 0
     fi
     if grep -qw avx512_vnni /proc/cpuinfo; then
@@ -67,7 +67,11 @@ trap 'rm -rf "$dir"' EXIT
   python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
   export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
   if [[ "$packed_prefix" == true ]]; then
-    if [[ "${MTP_READS:-false}" == true ]]; then export QROX_PREFIX_SCALES=1; fi
+    if [[ "${MTP_DUAL:-false}" == true ]]; then
+      export QROX_COMPARE_DIRECT_GATE2=1
+    elif [[ "${MTP_READS:-false}" == true ]]; then
+      export QROX_PREFIX_SCALES=1
+    fi
     QROX_MTP_COARSE_ROWS=248320 bash benches/mtp_pack_prefix.sh "$model" "$dir/input"
     exit 0
   fi

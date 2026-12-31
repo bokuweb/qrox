@@ -1266,6 +1266,7 @@ pub fn run(
     let auto_gate = gate2_default(pair, &tail_rows);
     let dual_gate = flags("QROX_DUAL_GATE", "0")? == [true];
     let reuse_mix = flags("QROX_REUSE_MIX", "0")?;
+    let direct_gates = flags("QROX_DIRECT_GATE2", "0")?;
     let gates2 = flags("QROX_FUSE_GATE2", auto_gate)?;
     let gates34 = flags("QROX_FUSE_GATE34", "0")?;
     let borrow_pairs = flags(
@@ -1440,6 +1441,7 @@ pub fn run(
         let hc_panel = hc_panels[round % hc_panels.len()];
         let borrow_pair = borrow_pairs[round % borrow_pairs.len()];
         let recycle_mix = reuse_mix[round % reuse_mix.len()];
+        let direct_gate = direct_gates[round % direct_gates.len()] && !dual_gate;
         let gate2 = gates2[round % gates2.len()];
         let gate34 = gates34[round % gates34.len()];
         let gate6 = hc_panel || gates6[round % gates6.len()];
@@ -1782,6 +1784,7 @@ pub fn run(
             crate::linear::MIX_HITS.set(0);
             crate::linear::DUAL_GATE.set(dual_gate);
             crate::linear::DUAL_GATE_CALLS.set(0);
+            crate::linear::DIRECT_GATE2.set(direct_gate);
             crate::linear::FUSE_GATE2.set(gate2);
             crate::linear::GATE2_CALLS.set(0);
             crate::linear::FUSE_GATE34.set(gate34);
@@ -2402,7 +2405,7 @@ pub fn run(
                 .broadcast(|_| crate::linear::GATE2_CALLS.get())
                 .into_iter()
                 .sum();
-            println!("fuse_gate2_calls={calls}");
+            println!("fuse_gate2_calls={calls} direct={direct_gate}");
             if dual_gate {
                 let dual: usize = pool
                     .broadcast(|_| crate::linear::DUAL_GATE_CALLS.get())
