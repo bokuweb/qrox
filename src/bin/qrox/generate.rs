@@ -957,8 +957,16 @@ pub fn run(
         (live_gdn?, live_qsa?, live_mix?, live_columns?);
     // Keep the original four defaults independent of the newer pair's overrides.
     let pair = live_pair_default(live, |k| std::env::var_os(k).is_some());
-    let borrow_pairs = flags("QROX_BORROW_PAIR", "0")?;
-    let gates2 = flags("QROX_FUSE_GATE2", gate2_default(pair, &tail_rows))?;
+    let auto_gate = gate2_default(pair, &tail_rows);
+    let gates2 = flags("QROX_FUSE_GATE2", auto_gate)?;
+    let borrow_pairs = flags(
+        "QROX_BORROW_PAIR",
+        if gates2.iter().all(|&enabled| enabled) {
+            auto_gate
+        } else {
+            "0"
+        },
+    )?;
     let live_router = flags("QROX_LIVE_ROUTER", pair)?;
     let live_ple = flags("QROX_LIVE_PLE", pair)?;
     let use_mtp = mtp_draft.iter().any(|&n| n > 0);
