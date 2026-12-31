@@ -213,6 +213,7 @@ struct Execution {
     // Tokens drafted per verification by the MTP layer. Zero disables it.
     mtp: usize,
     adaptive_mtp: bool,
+    mtp_end: bool,
     mtp_history_tail: bool,
     mtp_short_key: bool,
     mtp_record: bool,
@@ -993,6 +994,7 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let mtp_end = flags("QROX_MTP_END", "0")?;
     let history_tail = flags("QROX_MTP_HISTORY_TAIL", "0")?;
     let mtp_records = flags("QROX_MTP_RECORD", "0")?;
     let short_key = flags("QROX_MTP_SHORT_KEY", "0")?;
@@ -1675,6 +1677,7 @@ pub fn run(
             rate_guard: count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
             mtp,
+            mtp_end: mtp_end[round % mtp_end.len()],
             mtp_history_tail,
             mtp_short_key,
             mtp_record: mtp_records[round % mtp_records.len()],
@@ -4290,6 +4293,20 @@ fn margin_guard_checks_only_the_first_two_matches() {
     assert!(weak_prefix([8., f32::NAN, 8., 8., 8.]));
 }
 
+// A six-column verifier needs four spare slots when only two outputs
+// remain. Both the trunk context and the selected QSA layout must fit.
+fn mtp_end_fits(end: usize, dense: bool, dense_fits: impl FnOnce() -> bool) -> bool {
+    end <= 32768 - 4 && (!dense || dense_fits())
+}
+
+#[test]
+fn mtp_end_checks_padded_context_and_dense_boundary() {
+    assert!(mtp_end_fits(32764, false, || unreachable!()));
+    assert!(!mtp_end_fits(32765, false, || unreachable!()));
+    assert!(mtp_end_fits(32764, true, || true));
+    assert!(!mtp_end_fits(32764, true, || false));
+}
+
 // Build the chain off-cache. A missing chunk leaves the short draft usable.
 // Round up only when the last verification would replace four or five
 // scalar passes. At most two extra positions fit the checked cache margin.
@@ -6509,6 +6526,11 @@ impl Model {
         if N == 1 && dense && !qsa::dense_only(ids, count.saturating_add(2)) {
             tail_available = false;
         }
+        let mtp_end = N == 1
+            && execution.mtp > 0
+            && execution.mtp_end
+            && mtp_end_fits(ids[0].len() + count, dense, || qsa::dense_only(ids, count + 4));
+        let mut mtp_end_calls = 0;
         // The fastest lane may only need one of six positions. Its extra
         // predictions must fit both the context and the chosen QSA cache.
         let skew = N == 6
@@ -6571,6 +6593,8 @@ impl Model {
         // Verification can temporarily run past the last requested token.
         let pad = if skew {
             5
+        } else if mtp_end {
+            4
         } else if tail_available {
             2
         } else {
@@ -6859,6 +6883,12 @@ impl Model {
                         limit = 6;
                     }
                 }
+                // Re-check after each rejection. Every later window ends
+                // within the four reserved positions, even at remaining=2.
+                let end_pass = mtp_end && (2..6).contains(&remaining);
+                if end_pass {
+                    limit = 6;
+                }
                 if pos >= resume && limit >= 6 {
                     if execution.online_example {
                         for i in 0..N {
@@ -6937,7 +6967,7 @@ impl Model {
                     };
                     let mut predictions = None;
                     let mut first_batch = false;
-                    if !execution.learned || execution.lookup_first {
+                    if !end_pass && (!execution.learned || execution.lookup_first) {
                         let can_start = execution.first_copy
                             && pos >= cooldown
                             && seq
@@ -7025,6 +7055,7 @@ impl Model {
                                 mtp_limit.min(remaining - 1),
                             )?;
                             let proposal = draft.map(|(mut ids, used)| {
+                                mtp_end_calls += usize::from(end_pass);
                                 mtp_depth = used;
                                 if execution.mtp_history_tail && execution.mtp == 1 && used == 1 {
                                     let row = &seq[0][..=pos];
@@ -7407,7 +7438,7 @@ impl Model {
                     tile_execution.verify_live = budget;
                 }
             }
-            // A learned proposal needs at least four remaining tokens
+            // A DFlash proposal needs at least four remaining tokens
             // even with tail padding. No later pass can move resume back.
             let capture = !execution.adaptive_pause
                 || capture_needed(learned_resume.max(resume).max(pos), prompt + count);
@@ -8048,6 +8079,7 @@ impl Model {
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         if let Some((state, _)) = &mtp {
             state.report();
+            println!("mtp_end={mtp_end} calls={mtp_end_calls}");
             println!("mtp_record={} hits={mtp_record_hits}", execution.mtp_record);
             for (kind, c) in ["full", "reject", "history_full", "history_reject"]
                 .into_iter()

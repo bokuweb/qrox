@@ -17,7 +17,7 @@ set -eo pipefail
       echo "::notice::Non-EPYC multi-token rejection correctness run. Exclude timings from AMD results."
     fi
   fi
-  if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "$multi_reject" == false && "${MTP_ROUTER:-false}" == "${MTP_PLE:-false}" ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
+  if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${MTP_END:-false}" == false && "$multi_reject" == false && "${MTP_ROUTER:-false}" == "${MTP_PLE:-false}" ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
     echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC except for individual router or PLE profiles"
     exit 0
   fi
@@ -158,7 +158,16 @@ trap 'rm -rf "$dir"' EXIT
     modes=(plain twogdn1 twogdnsplit1 twogdnhalfsplit1 twogdnquartersplit1
            twogdnquartersplit1 twogdnhalfsplit1 twogdnsplit1 twogdn1 plain_end)
   fi
+  if [[ "${MTP_END:-false}" == true ]]; then
+    if ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+      echo "::notice::Checking short MTP windows only. Exclude non-AMD timings."
+    fi
+    export QROX_PREDICT=16
+    modes=(plain twogdn1 twogdnend1 twogdnend2 twogdnend3 twogdnend1 twogdn1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
+    export QROX_MTP_END=0
+    if [[ "$mode" == twogdnend* ]]; then export QROX_MTP_END=1; fi
     export QROX_MTP_GROUP_SPLIT=0
     if [[ "$mode" == twogdnhalfsplit1 ]]; then export QROX_MTP_GROUP_SPLIT=2; fi
     if [[ "$mode" == twogdnquartersplit1 ]]; then export QROX_MTP_GROUP_SPLIT=4; fi
@@ -204,7 +213,7 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
     if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi
     if [[ "$mode" == twogdnrow4x1 ]]; then export QROX_GDN_PAIR_ROWS=4; fi
-    if [[ "$mode" == twogdnfixed* || "$mode" == twogdn1 || "$mode" == twogdntrim1 || "$mode" == twogdn*split1 || "$mode" == twogdnrows1 || "$mode" == twogdnlocal* || "$mode" == twogdnhead* ]]; then unset QROX_GDN_PREFIX; fi
+    if [[ "$mode" == twogdnfixed* || "$mode" == twogdn1 || "$mode" == twogdntrim1 || "$mode" == twogdn*split1 || "$mode" == twogdnrows1 || "$mode" == twogdnlocal* || "$mode" == twogdnhead* || "$mode" == twogdnend* ]]; then unset QROX_GDN_PREFIX; fi
     export QROX_LIVE_PLE=0
     if [[ "$mode" == twoboth*ple* ]]; then export QROX_LIVE_PLE=1; fi
     export QROX_LIVE_ROUTER=0
@@ -244,6 +253,11 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_MTP_REJECT_HEAD=0
     if [[ "$mode" == *reject? ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+    if [[ "${MTP_END:-false}" == true && "$mode" == two* ]]; then
+      expected='false calls=0'
+      if [[ "$mode" == twogdnend* ]]; then expected='true calls=[1-9][0-9]*'; fi
+      grep -E "^mtp_end=$expected$" "$dir/$mode.log"
+    fi
     if [[ "$mode" == twogdnhead* ]]; then
       grep "^mtp_pair_head=$QROX_MTP_PAIR_HEAD$" "$dir/$mode.log"
       grep '^trimmed_head_width=2 calls=[1-9]' "$dir/$mode.log"
