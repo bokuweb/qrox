@@ -296,6 +296,12 @@ trap 'rm -rf "$dir"' EXIT
     modes=(plain twogdnendcutbothpairsplit1 twogdnendcutreusebothpairsplit1
            twogdnendcutreusebothpairsplit1 twogdnendcutbothpairsplit1 plain_end)
   fi
+  if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_GATE2:-false}" == true ]]; then
+    cargo test --release --locked --bin qrox reject_pair_preserves_accepted_and_corrected_ids | grep 'reject_pair_preserves_accepted_and_corrected_ids .* ok'
+    a=twogdnendcutbothpairsplit1
+    b=twogdnendcutprobebothpairsplit1
+    modes=(plain "$a" "$b" "$b" "$a" "$b" "$a" "$a" "$b" plain_end)
+  fi
   for mode in "${modes[@]}"; do
     if [[ "$mixed" == true ]]; then
       export QROX_Q45_TWO=0 QROX_Q45_SHARED_PLANES=0 QROX_Q45_COLUMNS=0
@@ -431,6 +437,8 @@ trap 'rm -rf "$dir"' EXIT
       if [[ "$mode" == *backoff5 ]]; then export QROX_MTP_BACKOFF=1; fi
     fi
     if [[ "$mode" == *prefix[34] ]]; then export QROX_GDN_PREFIX=1; fi
+    export QROX_MTP_PROBE_HEAD=0
+    if [[ "$mode" == twogdnendcutprobebothpairsplit1 ]]; then export QROX_MTP_PROBE_HEAD=1; fi
     export QROX_MTP_REJECT_HEAD=0
     if [[ "$mode" == *reject? ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     if [[ "$mode" == twogdnend*split1 ]]; then
@@ -462,6 +470,9 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twogdnend*split1 ]]; then
       calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
       projections=$((30 * calls))
+      if [[ "$QROX_MTP_PROBE_HEAD" == 1 ]]; then
+        grep -E "^mtp_probe_calls=$calls early_rejects=[0-9]+$" "$dir/$mode.log"
+      fi
       if [[ "$QROX_GDN_REUSE_PAIR" == 1 ]]; then
         grep -x "gdn_pair_reuses=$((projections - 30))" "$dir/$mode.log"
       else

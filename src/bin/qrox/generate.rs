@@ -226,6 +226,7 @@ struct Execution {
     trim_draft: bool,
     trim_head: bool,
     reject_head: bool,
+    probe_head: bool,
     pair_head: u16,
     trim_columns: bool,
     verify_live: usize,
@@ -991,6 +992,7 @@ pub fn run(
         "QROX_DRAFT_HEAD_COLUMNS",
         if short_head_default { "1" } else { "0" },
     )?;
+    let probe_head = flags("QROX_MTP_PROBE_HEAD", "0")?;
     let reject_head = flags("QROX_MTP_REJECT_HEAD", "0")?;
     let flash_reject = flags("QROX_DFLASH_REJECT_HEAD", "0")?;
     let pair_head = match std::env::var("QROX_MTP_PAIR_HEAD").as_deref() {
@@ -1808,6 +1810,7 @@ pub fn run(
                 && !head_panels[round % head_panels.len()],
             pair_head,
             reject_head,
+            probe_head: reject_head && probe_head[round % probe_head.len()],
             trim_head: trim_head[round % trim_head.len()],
             trim_draft: trim_draft[round % trim_draft.len()],
             verify_live: 6,
@@ -6714,7 +6717,7 @@ impl Model {
             };
         }
         Ok(match prefix.len() / 64 {
-            2 => commit_probe(row, width, budget, &self.verify_two(prefix, None, 0)?.0),
+            2 => commit_probe(row, width, budget, &self.verify_two(prefix, None, 0, &[])?.0),
             6 => confirm!(6),
             12 => confirm!(12),
             18 => confirm!(18),
@@ -6730,6 +6733,7 @@ impl Model {
         x: &[qrox::q8::Block],
         draft: Option<u64>,
         pair_head: u16,
+        candidates: &[usize],
     ) -> io::Result<([u64; 2], usize)> {
         if let Some(head) = &self.coarse {
             return head.greedy(&self.out.blocks, x).map(|ids| (ids, 0));
@@ -6749,7 +6753,7 @@ impl Model {
                 .map(|ids| (ids, 0));
         }
         if let Some(id) = draft {
-            return crate::parallel::reject_pair(&self.out.blocks, x, id);
+            return crate::parallel::reject_pair_with_candidates(&self.out.blocks, x, id, candidates);
         }
         crate::parallel::trimmed_greedy::<2>(&self.out.blocks, x).map(|ids| (ids, 0))
     }
@@ -7011,6 +7015,8 @@ impl Model {
         let mut mtp_by_depth = [MtpCost::default(); 5];
         let mut mtp_committed = 0usize;
         let mut mtp_replayed = 0usize;
+        let mut candidates = Vec::new();
+        let mut probes = (0usize, 0usize);
         let mut reject_stats = (0usize, 0usize);
         let mut trimmed_heads = [(0usize, Duration::ZERO); 5];
         let mut extended_head_time = Duration::ZERO;
@@ -7388,6 +7394,7 @@ impl Model {
                         let proposal_start = trace.then(Instant::now);
                         let proposal = if let Some((state, weights)) = mtp.as_mut() {
                             let begin = Instant::now();
+                            candidates.clear();
                             let draft = state.propose(
                                 weights,
                                 self,
@@ -7397,6 +7404,7 @@ impl Model {
                                 mtp_limit.min(remaining - 1),
                                 execution.mtp_prefix_pct,
                                 execution.mtp_first_pct,
+                                execution.probe_head.then_some(&mut candidates),
                                 |seed| {
                                     let min = execution.mtp_copy_min;
                                     let limit = mtp_limit.min(remaining - 1);
@@ -8096,7 +8104,12 @@ impl Model {
                                             let n = if partial { width } else { 6 };
                                             seq[i][seq[i].len() - (n - 1)]
                                         });
-                                        let (pair, skipped) = self.verify_two(&packed, draft, execution.pair_head)?;
+                                        let (pair, skipped) = self.verify_two(&packed, draft, execution.pair_head, &candidates)?;
+                                        if !candidates.is_empty() {
+                                            probes.0 += 1;
+                                            probes.1 += usize::from(skipped == self.out.blocks.len() / (packed.len() / 2));
+                                            candidates.clear();
+                                        }
                                         ids[..2].copy_from_slice(&pair);
                                         reject_stats.0 += usize::from(skipped > 0);
                                         reject_stats.1 += skipped;
@@ -8566,6 +8579,7 @@ impl Model {
                 println!("mtp_pair_head={}", execution.pair_head);
             }
             if execution.reject_head {
+                println!("mtp_probe_calls={} early_rejects={}", probes.0, probes.1);
                 println!("reject_head_calls={} skipped_rows={}", reject_stats.0, reject_stats.1);
             }
             for (index, (calls, elapsed)) in trimmed_heads.into_iter().enumerate() {

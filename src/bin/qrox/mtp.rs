@@ -243,6 +243,7 @@ impl Weights {
         pages: Option<&[Page]>,
         rank_gap: bool,
         prefix: Option<&mut f32>,
+        candidates: Option<&mut Vec<usize>>,
     ) -> io::Result<(u64, Option<f32>)> {
         let [b] = self.head.mix(std::array::from_ref(x));
         let q: Vec<_> = b
@@ -267,6 +268,9 @@ impl Weights {
                     let (id, gap) = shortlist.rank::<true>(&model.out.blocks, &q)?;
                     return Ok((id, Some(gap)));
                 }
+            }
+            if let (Some(ids), crate::coarse::Proposal::Two(shortlist)) = (candidates, head) {
+                return shortlist.with_candidates(&model.out.blocks, &q, ids).map(|id| (id, None));
             }
             return head.propose(&model.out.blocks, &q).map(|id| (id, None));
         }
@@ -543,6 +547,7 @@ impl State {
         depth: usize,
         prefix_pct: u8,
         first_pct: u8,
+        mut candidates: Option<&mut Vec<usize>>,
         mut copy_tail: impl FnMut(&[u64]) -> bool,
     ) -> io::Result<Option<([u64; 5], usize)>> {
         self.advance(w, &model.idx, r, tokens, pos)?;
@@ -574,6 +579,7 @@ impl State {
                     pages.as_deref(),
                     rank_gap,
                     (prefix_pct > 0 || (first && first_pct > 0)).then_some(&mut prefix),
+                    candidates.take(),
                 )?;
                 head += now.elapsed();
                 bypass = first

@@ -221,12 +221,22 @@ impl Shortlist {
         w: &[Block],
         x: &[Block],
     ) -> std::io::Result<(u64, f32, f32)> {
-        self.scan::<GAP, MASS, false>(w, x)
+        self.scan::<GAP, MASS, false>(w, x, None)
     }
+    pub(crate) fn with_candidates(
+        &self,
+        w: &[Block],
+        x: &[Block],
+        candidates: &mut Vec<usize>,
+    ) -> std::io::Result<u64> {
+        self.scan::<false, false, false>(w, x, Some(candidates)).map(|v| v.0)
+    }
+
     fn scan<const GAP: bool, const MASS: bool, const SPLIT: bool>(
         &self,
         w: &[Block],
         x: &[Block],
+        candidates: Option<&mut Vec<usize>>,
     ) -> std::io::Result<(u64, f32, f32)> {
         if x.len() != B || w.len() != self.tiles.len() * 16 * B {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -258,6 +268,10 @@ impl Shortlist {
         if best.len() > K {
             best.select_nth_unstable_by(K - 1, compare);
             best.truncate(K);
+        }
+        if let Some(ids) = candidates {
+            ids.clear();
+            ids.extend(best.iter().map(|&(_, id)| id));
         }
         self.calls.fetch_add(1, Relaxed);
         let scores = best
@@ -404,7 +418,7 @@ fn profile_real_proposals() {
                 1 => four.propose(&w, x).unwrap(),
                 2 => two.propose(&w, x).unwrap(),
                 _ => match &two {
-                    Proposal::Two(h) => h.scan::<false, false, true>(&w, x).unwrap().0,
+                    Proposal::Two(h) => h.scan::<false, false, true>(&w, x, None).unwrap().0,
                     _ => unreachable!(),
                 },
             };

@@ -2390,6 +2390,21 @@ pub fn reject_pair(w: &[Block], x: &[Block], draft: u64) -> std::io::Result<([u6
     reject_prefix::<2>(w, x, &[draft])
 }
 
+pub fn reject_pair_with_candidates(
+    w: &[Block],
+    x: &[Block],
+    draft: u64,
+    candidates: &[usize],
+) -> std::io::Result<([u64; 2], usize)> {
+    if candidates.is_empty() {
+        return reject_pair(w, x, draft);
+    }
+    if x.is_empty() || x.len() % 2 != 0 || !w.len().is_multiple_of(x.len() / 2) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    reject_tiles(w, x, &[draft], candidates, |tile, rows| q8::matvec_columns(tile, x, rows))
+}
+
 // Once a draft loses at column i, only columns 0..=i can be committed.
 // A stale read of live merely does extra work. Each retained column is
 // evaluated over every tile using the same accumulation as trimmed_greedy.
@@ -2417,15 +2432,16 @@ pub fn reject_prefix<const N: usize>(
         )
     ))]
     if N == 6 && w.len() / width >= PACK_MIN_ROWS.get() {
-        return reject_tiles(w, x, draft, packed_head(x, w.len() / width));
+        return reject_tiles(w, x, draft, &[], packed_head(x, w.len() / width));
     }
-    reject_tiles(w, x, draft, |tile, rows| q8::matvec_columns(tile, x, rows))
+    reject_tiles(w, x, draft, &[], |tile, rows| q8::matvec_columns(tile, x, rows))
 }
 
 fn reject_tiles<const N: usize>(
     w: &[Block],
     x: &[Block],
     draft: &[u64],
+    candidates: &[usize],
     full: impl Fn(&[Block], &mut [[f32; N]]) -> bool + Sync,
 ) -> std::io::Result<([u64; N], usize)> {
     use std::io::ErrorKind;
@@ -2444,7 +2460,24 @@ fn reject_tiles<const N: usize>(
         }
         thresholds[i] = target[0][i];
     }
-    let live = AtomicUsize::new(N);
+    // Draft scores are never proof. Re-evaluate possible winners with the
+    // target kernel, including its tie rule, before starting the full scan.
+    let mut initial = N;
+    for &id in candidates {
+        if id >= count || id as u64 == draft[0] {
+            continue;
+        }
+        let mut pair = [[0.; N]];
+        if !full(&w[id * width..][..width], &mut pair) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let score = pair[0][0];
+        if score > thresholds[0] || (score == thresholds[0] && (id as u64) < draft[0]) {
+            initial = 1;
+            break;
+        }
+    }
+    let live = AtomicUsize::new(initial);
     let skipped = AtomicUsize::new(0);
     const TILE: usize = 256;
     let mut ids = reduce_tiles::<N, TILE>(count, false, |best, j| {
@@ -2580,7 +2613,12 @@ fn reject_pair_preserves_accepted_and_corrected_ids() {
     if !active() {
         assert_eq!(skipped, 1027 - 256);
     }
+    // A witness need not be the correction. The winning row is in the last tile.
+    assert_eq!(reject_pair_with_candidates(&w, &x, 0, &[1]).unwrap(), ([1025, 0], 1027));
+    assert_eq!(reject_pair_with_candidates(&w, &x, 1025, &[usize::MAX, 1, 1025]).unwrap(), (reference, 0));
     w[1] = block(3);
+    assert_eq!(reject_pair_with_candidates(&w, &x, 1025, &[1]).unwrap(), ([1, 0], 1027));
+    assert_eq!(reject_pair_with_candidates(&w, &x, 1, &[1025]).unwrap(), ([1, 1026], 0));
     assert_eq!(reject_pair(&w, &x, 1).unwrap(), ([1, 1026], 0));
     assert_eq!(reject_pair(&w, &x, 1025).unwrap().0, [1, 0]);
     assert!(reject_pair(&w, &x, 1027).is_err());
