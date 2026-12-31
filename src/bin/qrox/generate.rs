@@ -1,6 +1,7 @@
 //! CPU greedy decoder. Weights are retained while caches are private to each sequence.
 mod dflash;
 mod fields;
+mod mtp;
 use super::*;
 use crate::{gguf::Ngrams, ple, qsa};
 use std::{fs::File, io::BufReader, time::Duration};
@@ -202,6 +203,8 @@ struct Execution {
     live_context: bool,
     draft_history: usize,
     learned: bool,
+    // Tokens drafted per verification by the MTP layer. Zero disables it.
+    mtp: usize,
     cold_guard: bool,
     draft_tail: bool,
     short_tail: bool,
@@ -242,6 +245,7 @@ enum Verification {
 }
 struct Model {
     drafter: Option<dflash::Weights>,
+    mtp: Option<mtp::Weights>,
     pieces: fields::Pieces,
     layers: Vec<Block>,
     ple: ple::Layer,
@@ -250,6 +254,7 @@ struct Model {
     tab: Index,
     head: Mix,
     out: Matrix,
+    coarse: Option<crate::coarse::Head>,
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512vnni",
@@ -457,6 +462,16 @@ pub fn run(
     let tiled_heads = flags("QROX_TILED_HEAD", "1")?;
     let stripes = flags("QROX_HEAD16", "0")?;
     let head_panels = flags("QROX_HEAD_PANEL6", "0")?;
+    let coarse_heads = std::env::var("QROX_HEAD_COARSE")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|s| match s {
+            "0" => Ok(None),
+            "1" => Ok(Some(crate::coarse::Bound::Proven)),
+            "likely" => Ok(Some(crate::coarse::Bound::Likely)),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     if !NATIVE_VNNI && head_panels.contains(&true) {
         return Err(invalid());
     }
@@ -821,6 +836,27 @@ pub fn run(
     } else {
         None
     };
+    let mtp_path = std::env::var_os("QROX_MTP");
+    let mtp_draft = std::env::var("QROX_MTP_DRAFT")
+        .unwrap_or_else(|_| if mtp_path.is_some() { "3" } else { "0" }.into())
+        .split(',')
+        .map(|v| match v.parse::<usize>() {
+            Ok(n @ 0..=5) => Ok(n),
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let use_mtp = mtp_draft.iter().any(|&n| n > 0);
+    if use_mtp && (six || mtp_path.is_none() || learned.contains(&true)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "MTP requires --generate and QROX_MTP pointing at a GGUF with blk.40, without DFlash2",
+        ));
+    }
+    let mtp = if use_mtp {
+        Some(mtp::Weights::load(mtp_path.unwrap())?)
+    } else {
+        None
+    };
     let lookup = flags("QROX_LOOKUP", "0")?;
     let threads = std::env::var("QROX_THREADS")
         .unwrap_or_else(|_| "1".into())
@@ -864,6 +900,7 @@ pub fn run(
     let (head, out) = load_head(&idx, r)?;
     let mut model = Model {
         drafter,
+        mtp,
         pieces,
         layers,
         ple,
@@ -872,6 +909,7 @@ pub fn run(
         tab,
         head,
         out,
+        coarse: None,
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -890,6 +928,7 @@ pub fn run(
         target_feature = "fma"
     ))]
     let (mut prefer_zmm, mut preferred_rows, mut preferred_shapes) = (None, [None; 2], None);
+    let mut cached_coarse = None;
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512vnni",
@@ -1291,7 +1330,10 @@ pub fn run(
         println!("pack_q8={packed:?}");
         let adaptive = !six && adaptive[round % adaptive.len()];
         let draft36 = adaptive || (!six && draft36[round % draft36.len()]);
-        let learned = learned[round % learned.len()];
+        let mtp = mtp_draft[round % mtp_draft.len()];
+        println!("mtp_draft={mtp}");
+        // Both learned drafters share the scheduling around a proposal.
+        let learned = mtp > 0 || learned[round % learned.len()];
         let predict_wrapper = wrapper_flags[round % wrapper_flags.len()];
         let first_copy = first_flags[round % first_flags.len()];
         let online_example =
@@ -1383,10 +1425,11 @@ pub fn run(
             draft_history: draft_history[round % draft_history.len()],
             live_context: learned && live_context[round % live_context.len()],
             pack_fc: learned && pack_fc[round % pack_fc.len()],
-            bridge: learned && adaptive && bridge[round % bridge.len()],
+            bridge: learned && mtp == 0 && adaptive && bridge[round % bridge.len()],
             early_rate: early_rate[round % early_rate.len()],
             rate_guard: count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
+            mtp,
             span: span[round % span.len()],
             resync: resync[round % resync.len()],
             catchup: six && catchup[round % catchup.len()],
@@ -1451,6 +1494,31 @@ pub fn run(
         let stripe = head_panel || stripes[round % stripes.len()];
         if stripe && !execution.tiled_head {
             return Err(invalid());
+        }
+        let coarse = coarse_heads[round % coarse_heads.len()];
+        if coarse.is_some() && (stripe || !execution.tiled_head) {
+            return Err(invalid());
+        }
+        println!("head_coarse={coarse:?}");
+        cached_coarse = model.coarse.take().or(cached_coarse);
+        if let Some(bound) = coarse {
+            let start = Instant::now();
+            let mut head = match cached_coarse.take() {
+                Some(head) => head,
+                None => {
+                    let head = pool
+                        .install(|| crate::coarse::Head::pack(&model.out.blocks, bound))
+                        .ok_or_else(invalid)?;
+                    println!(
+                        "head_coarse_pack_ms={:.2} head_coarse_bytes={}",
+                        start.elapsed().as_secs_f64() * 1e3,
+                        head.bytes()
+                    );
+                    head
+                }
+            };
+            head.bound = bound;
+            model.coarse = Some(head);
         }
         let qsa_panel = qsa_panels[round % qsa_panels.len()];
         println!("qsa_panel6={qsa_panel}");
@@ -1617,6 +1685,12 @@ pub fn run(
                 model.decode::<1>(r, table, &ids, count, execution)
             }
         })?;
+        if let Some(head) = &model.coarse {
+            let [columns, rescored, full_scans] = head.take_stats();
+            println!(
+                "head_coarse_columns={columns} rescored_rows={rescored} full_scans={full_scans}"
+            );
+        }
         if six {
             println!(
                 "serial_six={serial} prompt_tokens={} wall_ms={:.2}",
@@ -5702,6 +5776,9 @@ impl Model {
     }
 
     fn verify_two(&self, x: &[qrox::q8::Block]) -> io::Result<[u64; 2]> {
+        if let Some(head) = &self.coarse {
+            return head.greedy(&self.out.blocks, x);
+        }
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -5720,6 +5797,10 @@ impl Model {
         x: &[qrox::q8::Block],
         stream: bool,
     ) -> io::Result<[u64; N]> {
+        if let (Some(head), 6) = (&self.coarse, N) {
+            let ids = head.greedy::<6>(&self.out.blocks, x)?;
+            return Ok(std::array::from_fn(|i| ids[i]));
+        }
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -5734,6 +5815,9 @@ impl Model {
     }
 
     fn tiled_greedy<const N: usize>(&self, packed: &[qrox::q8::Block]) -> io::Result<[u64; N]> {
+        if let Some(head) = &self.coarse {
+            return head.greedy(&self.out.blocks, packed);
+        }
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512vnni",
@@ -5984,7 +6068,7 @@ impl Model {
         let mut resume = prompt + if guard { 3 } else { 0 };
         // No learned query can run before resume. Exclude positions
         // already outside its window instead of shifting the full buffer.
-        let mut draft = execution.learned.then(|| {
+        let mut draft = (execution.learned && execution.mtp == 0).then(|| {
             let mut state = dflash::State::with_history(resume, execution.draft_history);
             if trace {
                 println!(
@@ -5995,6 +6079,17 @@ impl Model {
             state.pack_fc = execution.pack_fc;
             state.live_context = execution.live_context;
             state
+        });
+        // The MTP layer reads the final residual of every position, so the
+        // last trunk layer cannot skip unscored prompt positions.
+        let mut mtp = self.mtp.as_ref().filter(|_| execution.mtp > 0).map(|w| {
+            let mut cache = qsa::Cache::default();
+            cache.dense = dense;
+            cache.share_keys = execution.share_keys;
+            cache.share_values = execution.share_values;
+            cache.serial = !execution.qsa_parallel;
+            cache.reserve_to(prompt + count);
+            (mtp::State::new(cache), w)
         });
         let mut window = DraftWindow::new(N == 1 && execution.draft36, execution.retry);
         let mut replayed = 0;
@@ -6284,11 +6379,19 @@ impl Model {
                         retry_batches += usize::from(retry_extended || predictions.is_some());
                     }
                     if !retry_extended && predictions.is_none() && pos >= learned_resume {
-                        if let (Some(state), Some(weights)) =
+                        let proposal_start = trace.then(Instant::now);
+                        let proposal = if let Some((state, weights)) = mtp.as_mut() {
+                            let ids =
+                                state.propose(weights, self, r, &seq[0], pos, execution.mtp)?;
+                            Some((ids, mtp::UNSCORED))
+                        } else if let (Some(state), Some(weights)) =
                             (draft.as_mut(), self.drafter.as_ref())
                         {
-                            let proposal_start = trace.then(Instant::now);
-                            let (ids, scores) = state.propose(weights, self, r, &seq[0], pos)?;
+                            Some(state.propose(weights, self, r, &seq[0], pos)?)
+                        } else {
+                            None
+                        };
+                        if let Some((ids, scores)) = proposal {
                             proposal_time = proposal_start.map(|start| (start, start.elapsed()));
                             margins = scores;
                             if execution.margin_guard && weak_prefix(margins) {
@@ -6341,7 +6444,11 @@ impl Model {
                     }
                     let verify_batch = partial || retry_extended || predictions.is_some();
                     if let Some(guesses) = predictions {
-                        drafted += N * 5;
+                        drafted += if learned_batch && execution.mtp > 0 {
+                            execution.mtp
+                        } else {
+                            N * 5
+                        };
                         if !learned_batch && tentative.is_some() {
                             wrapper_batches += 1;
                         }
@@ -6624,6 +6731,15 @@ impl Model {
                     println!("draft_live={budget}");
                 }
             }
+            // A short MTP draft only fills the leading columns. The others hold
+            // padding, so they need neither experts nor vocabulary scores.
+            if learned_batch && execution.mtp > 0 {
+                assert_eq!(width, 6);
+                budget = budget.min(execution.mtp + 1);
+                if execution.grouped && crate::parallel::active() {
+                    tile_execution.verify_live = budget;
+                }
+            }
             // A learned proposal needs at least four remaining tokens
             // even with tail padding. No later pass can move resume back.
             let capture = !execution.adaptive_pause
@@ -6636,7 +6752,7 @@ impl Model {
                 slot: 0,
                 offsets: if pos < prefix { [0; N] } else { offsets },
                 seq_prompt: prompt,
-                unscored: if !execution.prune || snapshot.is_some() {
+                unscored: if !execution.prune || mtp.is_some() || snapshot.is_some() {
                     0
                 } else if end < prompt {
                     end - pos
@@ -6678,6 +6794,16 @@ impl Model {
             }
             let verify_start = (trace && learned_batch).then(Instant::now);
             let tile = self.tile::<N, N>(pass, pos, end)?;
+            if let Some((state, w)) = &mut mtp {
+                state.record(pos, tile.iter().map(|(x, _)| x[0]));
+                if pos < prompt {
+                    state.advance(w, &self.idx, r, &seq[0], end)?;
+                } else if state.pending() >= 64 {
+                    // Lookups or pauses postponed the next proposal. Only
+                    // positions before this pass are known to be committed.
+                    state.advance(w, &self.idx, r, &seq[0], pos)?;
+                }
+            }
             pos = end;
             if pos < prompt {
                 continue;
@@ -6687,6 +6813,7 @@ impl Model {
             if let Some((old_ple, old_qsa)) = snapshot {
                 let reuse = execution.reuse;
                 let mut keep = [0; N];
+                let accepted_before = accepted;
                 if N == 1 && width == 72 {
                     wide72 += 1;
                 }
@@ -6861,12 +6988,20 @@ impl Model {
                             row[..width].copy_from_slice(&ids[i * width..(i + 1) * width]);
                             row
                         } else {
-                            let inputs = std::array::from_fn(|t| tile[t].0[i]);
                             let live = tile_execution.verify_live;
+                            // Padding has no clear winner and would force the coarse
+                            // head into a full scan. Repeat the last live column.
+                            let last = if N == 1 && self.coarse.is_some() {
+                                live - 1
+                            } else {
+                                5
+                            };
+                            let inputs = std::array::from_fn(|t| tile[t.min(last)].0[i]);
                             if N == 1
                                 && execution.tiled_head
                                 && ((execution.trim_head && live == 2)
                                     || (execution.trim_columns
+                                        && self.coarse.is_none()
                                         && (2..=HEAD_TRIM_LIMIT).contains(&live)))
                             {
                                 // Preserve six-way mixing and candidate offsets. Only
@@ -6961,6 +7096,9 @@ impl Model {
                         keep[i] = n;
                         accepted += matched;
                     }
+                }
+                if let (Some((state, _)), true) = (&mut mtp, learned_batch) {
+                    state.observe(accepted - accepted_before);
                 }
                 times[3] += timer.elapsed();
                 // The last verified batch has no rollback, but still contributes
@@ -7175,6 +7313,9 @@ impl Model {
                 println!("six12_span_batches={span_batches}");
             }
             println!("six12_wide_retries={wide_retries}");
+        }
+        if let Some((state, _)) = &mtp {
+            state.report();
         }
         if let Some(d) = draft {
             d.report();

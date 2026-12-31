@@ -332,7 +332,16 @@ pub fn matrix(r: &mut (impl Read + Seek), wanted: &str) -> io::Result<Matrix> {
 }
 impl Index {
     pub fn q8(&self, r: &mut (impl Read + Seek), wanted: &str) -> io::Result<Matrix> {
-        let (width, rows, bytes) = self.region(r, wanted, None, 8)?;
+        self.q8_part(r, wanted, None)
+    }
+    /// One matrix of a rank-3 expert tensor, or a whole rank-2 tensor.
+    pub fn q8_part(
+        &self,
+        r: &mut (impl Read + Seek),
+        wanted: &str,
+        expert: Option<u64>,
+    ) -> io::Result<Matrix> {
+        let (width, rows, bytes) = self.region(r, wanted, expert, 8)?;
         #[cfg(feature = "runtime")]
         if self.map_q8 {
             let map = self.expert_map.as_ref().ok_or_else(invalid)?;
@@ -506,23 +515,34 @@ impl Index {
         r.seek(SeekFrom::Start(start))?;
         read(r)
     }
-    pub fn token(&self, r: &mut (impl Read + Seek), id: u64) -> io::Result<[f32; 2048]> {
-        let w = self.row::<1408>(r, "token_embd.weight", 13, [2048, 248320], id)?;
-        Ok(
-            std::array::from_fn::<_, 8, _>(|i| qrox::q45::decode_q5(&w.as_chunks::<176>().0[i]))
-                .as_flattened()
-                .try_into()
-                .unwrap(),
-        )
+    fn kind(&self, key: &str) -> io::Result<u32> {
+        Ok(self.tensors.get(key).ok_or(io::ErrorKind::NotFound)?.kind)
     }
+    /// UD-Q4_K_M stores the embedding in Q5_K, UD-Q6_K in Q6_K.
+    pub fn token(&self, r: &mut (impl Read + Seek), id: u64) -> io::Result<[f32; 2048]> {
+        const KEY: &str = "token_embd.weight";
+        const DIMS: [u64; 2] = [2048, 248320];
+        let blocks: [[f32; 256]; 8] = if self.kind(KEY)? == 14 {
+            let w = self.row::<1680>(r, KEY, 14, DIMS, id)?;
+            std::array::from_fn(|i| qrox::q6::decode(&w.as_chunks().0[i]))
+        } else {
+            let w = self.row::<1408>(r, KEY, 13, DIMS, id)?;
+            std::array::from_fn(|i| qrox::q45::decode_q5(&w.as_chunks().0[i]))
+        };
+        Ok(blocks.as_flattened().try_into().unwrap())
+    }
+    /// UD-Q4_K_M stores the table in IQ4_NL, UD-Q6_K in Q8_0.
     pub fn ple(&self, r: &mut (impl Read + Seek), id: u64) -> io::Result<[f32; 128]> {
-        let w = self.row::<72>(r, "per_layer_token_embd.weight", 20, [128, 160003584], id)?;
-        Ok(
-            std::array::from_fn::<_, 4, _>(|i| qrox::iq4::decode_nl(&w.as_chunks::<18>().0[i]))
-                .as_flattened()
-                .try_into()
-                .unwrap(),
-        )
+        const KEY: &str = "per_layer_token_embd.weight";
+        const DIMS: [u64; 2] = [128, 160003584];
+        let blocks: [[f32; 32]; 4] = if self.kind(KEY)? == 8 {
+            let w = self.row::<136>(r, KEY, 8, DIMS, id)?;
+            std::array::from_fn(|i| qrox::q8::decode(&w.as_chunks().0[i]))
+        } else {
+            let w = self.row::<72>(r, KEY, 20, DIMS, id)?;
+            std::array::from_fn(|i| qrox::iq4::decode_nl(&w.as_chunks().0[i]))
+        };
+        Ok(blocks.as_flattened().try_into().unwrap())
     }
     pub fn conv(&self, r: &mut (impl Read + Seek)) -> io::Result<Vec<f32>> {
         let (w, h, n) = self.region(r, "blk.1.ple_conv1d.weight", None, 1)?;

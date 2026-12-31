@@ -1,0 +1,654 @@
+//! Qwen4 35B multi-token prediction layer (blk.40), used as a draft.
+//!
+//! Position p reads token p and the trunk's final residual at p - 1. It then
+//! predicts token p + 1, and its own residual feeds the next draft step. Only
+//! the target verifier commits tokens.
+use super::*;
+use crate::shared::Shared;
+use qrox::q8;
+use rayon::prelude::*;
+const H: usize = 2048;
+const V: usize = 248320;
+const LAYER: u32 = 40;
+/// The layer has no calibrated margins. Pass every margin threshold instead.
+pub(super) const UNSCORED: [f32; 5] = [1e6; 5];
+
+pub(super) struct Weights {
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    project: Matrix,
+    attn_mix: Mix,
+    attn: qsa::Layer,
+    ffn_mix: Mix,
+    router: Vec<f32>,
+    experts: Vec<[Matrix; 3]>,
+    shared: Shared,
+    head: Mix,
+    vocab: usize,
+}
+
+fn norm(x: &mut [f32], w: &[f32]) {
+    assert_eq!(x.len(), w.len());
+    let mean = x.iter().map(|v| (*v * *v) as f64).sum::<f64>() / x.len() as f64;
+    let inv = (mean as f32 + 1e-6).sqrt().recip();
+    for (v, w) in x.iter_mut().zip(w) {
+        *v *= inv * w;
+    }
+}
+
+impl Weights {
+    /// Accepts the main Q6 shard or the separate Q8_0 MTP file. Both keep this
+    /// layer, including its experts, in Q8_0.
+    pub fn load(path: std::ffi::OsString) -> io::Result<Self> {
+        let start = Instant::now();
+        let mut r = BufReader::new(File::open(path)?);
+        let mut idx = Index::scan(&mut r)?;
+        // SAFETY: the file must remain immutable for the lifetime of this command.
+        idx.expert_map = Some(std::sync::Arc::new(unsafe {
+            memmap2::Mmap::map(r.get_ref())?
+        }));
+        idx.map_q8 = true;
+        let w = Self::read(&idx, &mut r)
+            .map_err(|e| io::Error::new(e.kind(), format!("QROX_MTP needs blk.40 in Q8_0: {e}")))?;
+        println!("mtp_load_ms={:.2}", start.elapsed().as_secs_f64() * 1e3);
+        Ok(w)
+    }
+
+    fn read(idx: &Index, r: &mut BufReader<File>) -> io::Result<Self> {
+        let name = |s: &str| format!("blk.{LAYER}.{s}.weight");
+        let mut floats = |s: &str, n| -> io::Result<Vec<f32>> {
+            let (_, raw) = idx.load(r, &name(s), None, [n, 1, 1, 1])?;
+            Ok(raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect())
+        };
+        let enorm = floats("nextn.enorm", 2048)?;
+        let hnorm = floats("nextn.hnorm", 8192)?;
+        let mut matrix = |s: &str, expert, width, rows| -> io::Result<Matrix> {
+            let m = idx.q8_part(r, &name(s), expert)?;
+            if (m.width, m.rows) != (width, rows) {
+                return Err(invalid());
+            }
+            Ok(m)
+        };
+        let project = matrix("nextn.eh_proj", None, 2 * H, H)?;
+        let experts = (0..256)
+            .map(|id| {
+                Ok([
+                    matrix("ffn_gate_exps", Some(id), H, 512)?,
+                    matrix("ffn_up_exps", Some(id), H, 512)?,
+                    matrix("ffn_down_exps", Some(id), 512, H)?,
+                ])
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            enorm,
+            hnorm,
+            project,
+            experts,
+            attn_mix: Mix::load(r, idx, LAYER, "attn")?,
+            attn: <qsa::Layer as Attention>::load(idx, r, LAYER)?,
+            ffn_mix: Mix::load(r, idx, LAYER, "ffn")?,
+            router: crate::moe::load_router(r, idx, LAYER)?,
+            shared: Shared::load(idx, r, LAYER)?,
+            head: Mix::load_output(idx, r, &format!("blk.{LAYER}.nextn.hc_head"))?,
+            vocab: match std::env::var("QROX_MTP_VOCAB") {
+                Err(_) => V,
+                Ok(v) => v
+                    .parse()
+                    .ok()
+                    .filter(|n| (32..=V).contains(n))
+                    .ok_or_else(invalid)?,
+            },
+        })
+    }
+
+    // The token is shared by all four streams. The residual is normalized as
+    // one vector across them, then each stream has its own projection input.
+    fn inputs(&self, tokens: &[[f32; H]], previous: &[Residual]) -> Vec<Residual> {
+        fn columns<const N: usize>(m: &Matrix, x: &[f32], out: &mut [[f32; H]]) {
+            let y = multiply::<N>(m, x);
+            for (i, row) in out.iter_mut().enumerate() {
+                for (dst, v) in row.iter_mut().zip(&y) {
+                    *dst = v[i];
+                }
+            }
+        }
+        assert_eq!(tokens.len(), previous.len());
+        let mut x = Vec::with_capacity(tokens.len() * 8 * H);
+        for (token, h) in tokens.iter().zip(previous) {
+            let mut e = *token;
+            norm(&mut e, &self.enorm);
+            let mut h = h.as_flattened().to_vec();
+            norm(&mut h, &self.hnorm);
+            for stream in h.chunks_exact(H) {
+                x.extend_from_slice(&e);
+                x.extend_from_slice(stream);
+            }
+        }
+        let mut out = vec![[[0.; H]; 4]; tokens.len()];
+        for (x, rows) in x
+            .chunks(6 * 2 * H)
+            .zip(out.as_flattened_mut().chunks_mut(6))
+        {
+            match rows.len() {
+                2 => columns::<2>(&self.project, x, rows),
+                4 => columns::<4>(&self.project, x, rows),
+                6 => columns::<6>(&self.project, x, rows),
+                _ => unreachable!(),
+            }
+        }
+        out
+    }
+
+    // Later positions only read this layer's keys and values. Committed
+    // positions therefore need neither its experts nor its vocabulary scores.
+    fn remember<const N: usize>(&self, cache: &mut qsa::Cache, x: &[Residual]) {
+        let inputs: [[f32; H]; N] = if N == 1 {
+            let [a] = self.attn_mix.mix(std::array::from_ref(&x[0]));
+            [a.input; N]
+        } else {
+            // Mixing supports one or six columns.
+            let six: [&Residual; 6] = std::array::from_fn(|i| &x[i.min(N - 1)]);
+            let a = self.attn_mix.mix(&six);
+            std::array::from_fn(|i| a[i].input)
+        };
+        self.attn.cache_only(std::slice::from_mut(cache), &inputs);
+    }
+
+    fn step(&self, cache: &mut qsa::Cache, x: &mut Residual) {
+        let [a] = self.attn_mix.mix(std::array::from_ref(x));
+        a.combine(x, &self.attn.step(cache, &a.input));
+        let [f] = self.ffn_mix.mix(std::array::from_ref(x));
+        f.combine(x, &self.feed_forward(&f.input));
+    }
+
+    fn feed_forward(&self, x: &[f32; H]) -> [f32; H] {
+        let kernel = crate::parallel::single_kernel();
+        let q: [q8::Block; 64] =
+            std::array::from_fn(|i| crate::shared::quant(&x.as_chunks::<32>().0[i]));
+        let top = crate::moe::route(&self.router, x);
+        let parts: Vec<Vec<f32>> = top
+            .par_iter()
+            .map(|&(id, _)| {
+                let [gate, up, down] = &self.experts[id];
+                let mut h = [q[0]; 16];
+                h.par_chunks_mut(4).enumerate().for_each(|(i, dst)| {
+                    let rows = i * 128 * 64..(i + 1) * 128 * 64;
+                    let (mut a, mut b) = ([0.; 128], [0.; 128]);
+                    assert!(kernel(&gate.blocks[rows.clone()], &q, &mut a));
+                    assert!(kernel(&up.blocks[rows], &q, &mut b));
+                    for (g, u) in a.iter_mut().zip(b) {
+                        *g = *g / (1. + (-*g).exp()) * u;
+                    }
+                    for (d, v) in dst.iter_mut().zip(a.as_chunks::<32>().0) {
+                        *d = crate::shared::quant(v);
+                    }
+                });
+                let mut y = vec![0.; H];
+                y.par_chunks_mut(512).enumerate().for_each(|(i, dst)| {
+                    let rows = i * 512 * 16..(i + 1) * 512 * 16;
+                    assert!(kernel(&down.blocks[rows], &h, dst));
+                });
+                y
+            })
+            .collect();
+        let mut out = [0.; H];
+        for (part, (_, p)) in parts.iter().zip(top) {
+            for (dst, v) in out.iter_mut().zip(part) {
+                *dst += v * p;
+            }
+        }
+        self.shared.add(x, &mut out);
+        out
+    }
+
+    fn next(&self, model: &Model, x: &Residual, pages: Option<&[usize]>) -> io::Result<u64> {
+        let [b] = self.head.mix(std::array::from_ref(x));
+        let q: Vec<_> = b
+            .input
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(crate::shared::quant)
+            .collect();
+        // Packed heads may own the only copy of the vocabulary matrix.
+        match pages {
+            Some(pages) if !model.out.blocks.is_empty() => best_page(&model.out.blocks, &q, pages),
+            _ => Ok(model.tiled_greedy::<1>(&q)?[0]),
+        }
+    }
+}
+
+// Ties keep the smallest ID, as in the full scan.
+fn best_page(w: &[q8::Block], x: &[q8::Block], pages: &[usize]) -> io::Result<u64> {
+    use crate::parallel::DRAFT_PAGE;
+    let kernel = crate::parallel::single_kernel();
+    let rows = w.len() / x.len();
+    let (score, id) = pages
+        .par_iter()
+        .with_min_len(8)
+        .map(|&page| {
+            let first = page * DRAFT_PAGE;
+            let end = (first + DRAFT_PAGE).min(rows);
+            let mut y = [0.; DRAFT_PAGE];
+            let y = &mut y[..end - first];
+            assert!(kernel(&w[first * x.len()..end * x.len()], x, y));
+            let mut best = (f32::NEG_INFINITY, usize::MAX);
+            for (i, &s) in y.iter().enumerate() {
+                if s > best.0 {
+                    best = (s, first + i);
+                }
+            }
+            best
+        })
+        .reduce(
+            || (f32::NEG_INFINITY, usize::MAX),
+            |a, b| {
+                if b.0 > a.0 || (b.0 == a.0 && b.1 < a.1) {
+                    b
+                } else {
+                    a
+                }
+            },
+        );
+    if !score.is_finite() {
+        return Err(invalid());
+    }
+    Ok(id as u64)
+}
+
+pub(super) struct State {
+    cache: qsa::Cache,
+    // inputs[i] is the trunk residual read by position first + i. Every
+    // earlier position already has its keys and values in the cache.
+    inputs: Vec<Residual>,
+    first: usize,
+    context: Duration,
+    draft: Duration,
+    calls: usize,
+    accepted: [usize; 5],
+}
+
+impl State {
+    pub fn new(cache: qsa::Cache) -> Self {
+        Self {
+            cache,
+            // Nothing precedes the first token.
+            inputs: vec![[[0.; H]; 4]],
+            first: 0,
+            context: Duration::ZERO,
+            draft: Duration::ZERO,
+            calls: 0,
+            accepted: [0; 5],
+        }
+    }
+
+    /// Store the trunk residuals of a pass that starts at pos. This also drops
+    /// the rejected tail of the previous verification.
+    pub fn record(&mut self, pos: usize, rows: impl Iterator<Item = Residual>) {
+        let keep = pos + 1 - self.first;
+        assert!(keep <= self.inputs.len());
+        self.inputs.truncate(keep);
+        self.inputs.extend(rows);
+    }
+
+    pub fn pending(&self) -> usize {
+        self.inputs.len()
+    }
+
+    /// Fill the cache for the committed tokens before end.
+    pub fn advance(
+        &mut self,
+        w: &Weights,
+        idx: &Index,
+        r: &mut BufReader<File>,
+        tokens: &[u64],
+        end: usize,
+    ) -> io::Result<()> {
+        let start = Instant::now();
+        let count = end.saturating_sub(self.first);
+        for (tokens, previous) in tokens[self.first..self.first + count]
+            .chunks(6)
+            .zip(self.inputs[..count].chunks(6))
+        {
+            let embeddings = tokens
+                .iter()
+                .map(|&id| idx.token(r, id))
+                .collect::<io::Result<Vec<_>>>()?;
+            let x = w.inputs(&embeddings, previous);
+            match x.len() {
+                1 => w.remember::<1>(&mut self.cache, &x),
+                2 => w.remember::<2>(&mut self.cache, &x),
+                3 => w.remember::<3>(&mut self.cache, &x),
+                4 => w.remember::<4>(&mut self.cache, &x),
+                5 => w.remember::<5>(&mut self.cache, &x),
+                _ => w.remember::<6>(&mut self.cache, &x),
+            }
+        }
+        self.inputs.drain(..count);
+        self.first += count;
+        self.context += start.elapsed();
+        Ok(())
+    }
+
+    /// Draft depth tokens after the known token at pos. Unused slots repeat
+    /// the last guess and must not be committed.
+    pub fn propose(
+        &mut self,
+        w: &Weights,
+        model: &Model,
+        r: &mut BufReader<File>,
+        tokens: &[u64],
+        pos: usize,
+        depth: usize,
+    ) -> io::Result<[u64; 5]> {
+        self.advance(w, &model.idx, r, tokens, pos)?;
+        let start = Instant::now();
+        let pages = dflash::draft_pages(w.vocab, &tokens[..=pos]);
+        let ids = self.chain(
+            w,
+            tokens[pos],
+            depth,
+            |id| model.idx.token(r, id),
+            |x| w.next(model, x, pages.as_deref()),
+        )?;
+        self.draft += start.elapsed();
+        self.calls += 1;
+        Ok(ids)
+    }
+
+    fn chain(
+        &mut self,
+        w: &Weights,
+        mut token: u64,
+        depth: usize,
+        mut embed: impl FnMut(u64) -> io::Result<[f32; H]>,
+        mut score: impl FnMut(&Residual) -> io::Result<u64>,
+    ) -> io::Result<[u64; 5]> {
+        assert!((1..=5).contains(&depth));
+        let mut previous = self.inputs[0];
+        let mut index = Vec::new();
+        let mut ids = [0; 5];
+        for (i, id) in ids[..depth].iter_mut().enumerate() {
+            let mut x = w.inputs(&[embed(token)?], std::slice::from_ref(&previous))[0];
+            w.step(&mut self.cache, &mut x);
+            if i == 0 {
+                // This row used a committed token and the trunk's residual.
+                index = self.cache.checkpoint();
+            }
+            token = score(&x)?;
+            *id = token;
+            previous = x;
+        }
+        ids[depth..].fill(token);
+        // Later rows were built from guesses. Rebuild them from the trunk.
+        self.inputs.clear();
+        self.first += 1;
+        self.cache.rewind(self.first, index);
+        Ok(ids)
+    }
+
+    pub fn observe(&mut self, matched: usize) {
+        for n in self.accepted.iter_mut().take(matched) {
+            *n += 1;
+        }
+    }
+
+    pub fn report(&self) {
+        println!(
+            "mtp_calls={} mtp_accepted={:?} mtp_context_ms={:.2} mtp_draft_ms={:.2}",
+            self.calls,
+            self.accepted,
+            self.context.as_secs_f64() * 1e3,
+            self.draft.as_secs_f64() * 1e3
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::Blocks;
+    use std::sync::Arc;
+
+    struct Random(u64);
+    impl Random {
+        fn next(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 40) as f32 / (1 << 23) as f32) - 1.
+        }
+        fn vec(&mut self, n: usize, scale: f32) -> Vec<f32> {
+            (0..n).map(|_| self.next() * scale).collect()
+        }
+        fn matrix(&mut self, width: usize, rows: usize, scale: f32) -> Matrix {
+            let blocks = (0..width * rows / 32)
+                .map(|_| crate::shared::quant(&std::array::from_fn(|_| self.next() * scale)))
+                .collect();
+            Matrix {
+                blocks: Blocks::Owned(blocks),
+                width,
+                rows,
+            }
+        }
+        fn residual(&mut self) -> Residual {
+            std::array::from_fn(|_| std::array::from_fn(|_| self.next()))
+        }
+        fn mix(&mut self, rows: usize) -> Mix {
+            let norm = self.vec(8192, 1.);
+            Mix::new(
+                norm,
+                self.matrix(8192, rows, 0.02),
+                self.matrix(256, 8192, 0.1),
+            )
+        }
+    }
+
+    // Sixteen distinct experts, each mapped by sixteen IDs.
+    fn weights() -> Weights {
+        const SIZE: usize = 512 * H / 32 * 34;
+        let mut g = Random(7);
+        let mut map = memmap2::MmapMut::map_anon(48 * SIZE).unwrap();
+        for part in map.chunks_exact_mut(SIZE) {
+            let m = g.matrix(H, 512, 0.03);
+            for (dst, b) in part.as_chunks_mut::<34>().0.iter_mut().zip(&m.blocks[..]) {
+                dst[..2].copy_from_slice(&b.scale);
+                for (d, v) in dst[2..].iter_mut().zip(b.values) {
+                    *d = v as u8;
+                }
+            }
+        }
+        let map = Arc::new(map.make_read_only().unwrap());
+        let experts = (0..256)
+            .map(|id| {
+                std::array::from_fn(|part| {
+                    let start = (id % 16 * 3 + part) * SIZE;
+                    let (width, rows) = if part == 2 { (512, H) } else { (H, 512) };
+                    Matrix {
+                        blocks: Blocks::Mapped(map.clone(), start..start + SIZE),
+                        width,
+                        rows,
+                    }
+                })
+            })
+            .collect();
+        Weights {
+            enorm: g.vec(H, 1.),
+            hnorm: g.vec(4 * H, 1.),
+            project: g.matrix(2 * H, H, 0.03),
+            attn_mix: g.mix(260),
+            attn: crate::qsa::synthetic_qsa(),
+            ffn_mix: g.mix(260),
+            router: g.vec(256 * H, 0.05),
+            experts,
+            shared: crate::shared::synthetic_shared(),
+            head: g.mix(256),
+            vocab: V,
+        }
+    }
+
+    fn product(m: &Matrix, x: &[f32]) -> Vec<f32> {
+        m.blocks
+            .chunks_exact(m.width / 32)
+            .map(|row| {
+                row.iter()
+                    .zip(x.as_chunks::<32>().0)
+                    .map(|(b, x)| {
+                        let dot = b.values.iter().zip(x).map(|(w, x)| f32::from(*w) * x);
+                        q8::half(b.scale) * dot.sum::<f32>()
+                    })
+                    .sum()
+            })
+            .collect()
+    }
+
+    fn close(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        let square = |x: f32| (x as f64).powi(2);
+        let error: f64 = actual
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| square(a - b))
+            .sum();
+        let norm: f64 = expected.iter().map(|&v| square(v)).sum();
+        let relative = (error / norm).sqrt();
+        assert!(norm > 0. && relative < 0.03, "relative error {relative}");
+    }
+
+    // Unquantized activations, following the MTP graph of llama.cpp.
+    #[test]
+    fn inputs_and_experts_match_the_float_graph() {
+        let w = weights();
+        let mut g = Random(11);
+        let tokens: Vec<[f32; H]> = (0..3).map(|_| std::array::from_fn(|_| g.next())).collect();
+        let previous: Vec<Residual> = (0..3).map(|_| g.residual()).collect();
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32 + 1e-6).sqrt();
+        let x = w.inputs(&tokens, &previous);
+        for i in 0..3 {
+            let (e, h) = (rms(&tokens[i]), rms(previous[i].as_flattened()));
+            for s in 0..4 {
+                let input: Vec<f32> = (0..H)
+                    .map(|j| tokens[i][j] / e * w.enorm[j])
+                    .chain((0..H).map(|j| previous[i][s][j] / h * w.hnorm[s * H + j]))
+                    .collect();
+                close(&x[i][s], &product(&w.project, &input));
+            }
+        }
+
+        let x = &tokens[0];
+        let logits: Vec<f32> = w
+            .router
+            .chunks_exact(H)
+            .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
+            .collect();
+        let mut order: Vec<usize> = (0..256).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        let total: f32 = order[..8].iter().map(|&i| logits[i].exp()).sum();
+        let mut expected = [0.; H];
+        w.shared.add(x, &mut expected);
+        for &id in &order[..8] {
+            let [gate, up, down] = &w.experts[id];
+            let hidden: Vec<f32> = product(gate, x)
+                .iter()
+                .zip(product(up, x))
+                .map(|(g, u)| g / (1. + (-g).exp()) * u)
+                .collect();
+            for (dst, v) in expected.iter_mut().zip(product(down, &hidden)) {
+                *dst += v * logits[id].exp() / total;
+            }
+        }
+        close(&w.feed_forward(x), &expected);
+    }
+
+    // A rejected draft must leave the same state as never having drafted.
+    #[test]
+    fn rejected_guesses_leave_no_trace() {
+        let w = weights();
+        let mut g = Random(5);
+        let trunk: Vec<Residual> = (0..14).map(|_| g.residual()).collect();
+        let embed = |id: u64| Ok(std::array::from_fn(|j| Random(id * 9973 + j as u64).next()));
+        let score = |x: &Residual| Ok(u64::from(x[0][0].to_bits()));
+        let remember = |s: &mut State, end: usize| {
+            for p in s.first..end {
+                let x = w.inputs(&[embed(p as u64).unwrap()], &s.inputs[..1]);
+                w.remember::<1>(&mut s.cache, &x);
+                s.inputs.remove(0);
+                s.first += 1;
+            }
+        };
+        for (pos, keep) in [(3, 1), (4, 3), (6, 6)] {
+            let mut drafted = State::new(Default::default());
+            drafted.record(0, trunk[..pos].iter().copied());
+            remember(&mut drafted, pos);
+            let first = drafted.chain(&w, pos as u64, 3, embed, score).unwrap();
+            assert_eq!([first[3], first[4]], [first[2]; 2]);
+            // Six verified rows, of which only the first ones are committed.
+            drafted.record(pos, trunk[pos..pos + 6].iter().copied());
+            let next = pos + keep;
+            drafted.record(next, std::iter::empty());
+            remember(&mut drafted, next);
+
+            let mut plain = State::new(Default::default());
+            plain.record(0, trunk[..next].iter().copied());
+            remember(&mut plain, next);
+            assert_eq!((drafted.first, drafted.pending()), (next, 1));
+            assert_eq!(
+                drafted.chain(&w, next as u64, 2, embed, score).unwrap(),
+                plain.chain(&w, next as u64, 2, embed, score).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_positions_match_single_positions() {
+        let w = weights();
+        let mut g = Random(3);
+        let tokens: Vec<[f32; H]> = (0..6).map(|_| std::array::from_fn(|_| g.next())).collect();
+        let previous: Vec<Residual> = (0..6).map(|_| g.residual()).collect();
+        fn check<const N: usize>(w: &Weights, tokens: &[[f32; H]], previous: &[Residual]) {
+            let mut caches = [qsa::Cache::default(), qsa::Cache::default()];
+            let x = w.inputs(&tokens[..N], &previous[..N]);
+            w.remember::<N>(&mut caches[0], &x);
+            for i in 0..N {
+                let one = w.inputs(&tokens[i..=i], &previous[i..=i]);
+                assert!(one[0] == x[i]);
+                w.remember::<1>(&mut caches[1], &one);
+            }
+            // The next row reads every key and value.
+            let [a, b] = caches.each_mut().map(|c| {
+                let mut row = previous[0];
+                w.step(c, &mut row);
+                row
+            });
+            assert!(a == b);
+        }
+        check::<2>(&w, &tokens, &previous);
+        check::<5>(&w, &tokens, &previous);
+        check::<6>(&w, &tokens, &previous);
+    }
+
+    #[test]
+    fn page_scan_keeps_the_first_of_equal_scores() {
+        use crate::parallel::DRAFT_PAGE;
+        let rows = 3 * DRAFT_PAGE + 5;
+        let m = Matrix {
+            width: 32,
+            rows,
+            blocks: (0..rows)
+                .map(|i| crate::shared::quant(&[if i % DRAFT_PAGE == 3 { 1. } else { -1. }; 32]))
+                .collect(),
+        };
+        let x = [crate::shared::quant(&[1.; 32])];
+        assert_eq!(best_page(&m.blocks, &x, &[0, 1, 3]).unwrap(), 3);
+        let id = (3 * DRAFT_PAGE + 3) as u64;
+        assert_eq!(best_page(&m.blocks, &x, &[3]).unwrap(), id);
+        assert!(best_page(&m.blocks, &x, &[]).is_err());
+    }
+}

@@ -1436,3 +1436,31 @@ fn profile_q6_stream() {
     run::<2>();
     run::<8>();
 }
+
+/// Decode one Q6_K block, for embedding rows rather than matrix products.
+pub fn decode(w: &[u8; 210]) -> [f32; 256] {
+    let d = crate::q8::half([w[208], w[209]]);
+    core::array::from_fn(|i| {
+        let (half, group, j) = (i / 128, i % 128 / 32, i % 32);
+        let lo = w[half * 64 + group % 2 * 32 + j] >> (4 * (group / 2)) & 15;
+        let hi = w[128 + half * 32 + j] >> (2 * group) & 3;
+        let scale = w[192 + i / 16] as i8;
+        d * scale as f32 * (i32::from(lo | hi << 4) - 32) as f32
+    })
+}
+
+#[test]
+fn embedding_planes_and_signed_scales() {
+    let mut w = [0; 210];
+    w[0] = 0x21;
+    w[32] = 0x43;
+    w[64] = 0x65;
+    w[128] = 0b11_10_01_00;
+    w[192..208].fill(1);
+    w[192 + 8] = -2i8 as u8;
+    w[208..].copy_from_slice(&0x3800u16.to_le_bytes());
+    let y = decode(&w);
+    // Low nibbles 1, 3, 2, 4 pair with high bits 0, 1, 2, 3.
+    assert_eq!([y[0], y[32], y[64], y[96]], [-15.5, -6.5, 1., 10.]);
+    assert_eq!([y[1], y[128], y[144]], [-16., 27., -16.]);
+}

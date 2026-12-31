@@ -328,6 +328,9 @@ fn apply_rows<const R: usize>(
     true
 }
 
+#[cfg(feature = "runtime")]
+pub mod coarse;
+
 /// Six contiguous inputs, output indexed by weight row then sequence.
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "dotprod"),
@@ -2902,4 +2905,20 @@ pub unsafe extern "C" fn qrox_dot16(
     }
     #[allow(unreachable_code)]
     false
+}
+
+/// Decode one Q8_0 block, for embedding rows rather than matrix products.
+pub fn decode(w: &[u8; 34]) -> [f32; 32] {
+    let d = half([w[0], w[1]]);
+    core::array::from_fn(|i| d * w[2 + i] as i8 as f32)
+}
+
+#[test]
+fn embedding_row_keeps_signs() {
+    let mut w = [0; 34];
+    w[..2].copy_from_slice(&0x3800u16.to_le_bytes());
+    w[2] = 127;
+    w[33] = -128i8 as u8;
+    let x = decode(&w);
+    assert_eq!([x[0], x[1], x[31]], [63.5, 0., -64.]);
 }
