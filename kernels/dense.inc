@@ -769,8 +769,11 @@ private:
             const char *v=std::getenv("QROX_Q8_PACKED_BATCH");
             return v && !std::strcmp(v,"1") && qrox_head16_available();
         }();
+        // For partial tiles the column owner runs ggml's row tail before
+        // the barrier. Leave shared tails to the original task scheduler.
         const bool packed_batch=rust_batch && (n==7 || n==8) && width==8 && !small &&
-                                !paired() && !panels && rows%16==0 && nb>0;
+                                !paired() && !panels && tiles>0 && nb>0 &&
+                                (rows%16==0 || !batch_quant(n));
         const int packed_cols=packed_batch ? n : !small && interleave && width==8 && !panels ? n/8*8 : 0;
 #if QROX_VNNI
         static const int prefill_dual=[] {
