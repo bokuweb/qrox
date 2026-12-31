@@ -294,8 +294,8 @@ trap 'rm -rf "$dir"' EXIT
            twogdnendcutowntailbothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutdown8bothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" == true ]]; then
-    modes=(plain twogdnendcutbothpairsplit1 twogdnendconfidence1 twogdnendconfidence2 twogdnendconfidencepair2 twogdnendprefix5 twogdnendconfidence5
-           twogdnendconfidence5 twogdnendprefix5 twogdnendconfidencepair2 twogdnendconfidence2 twogdnendconfidence1 twogdnendcutbothpairsplit1 plain_end)
+    modes=(plain twogdnendcutbothpairsplit1 twogdnendconfidence1 twogdnendconfidenceinput1 twogdnendconfidence2 twogdnendconfidencepair2 twogdnendprefix5 twogdnendconfidence5
+           twogdnendconfidence5 twogdnendprefix5 twogdnendconfidencepair2 twogdnendconfidence2 twogdnendconfidenceinput1 twogdnendconfidence1 twogdnendcutbothpairsplit1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" != true && "${MTP_BORROW:-false}" == true ]]; then
     modes=(plain twogdnendcutbothpairsplit1 twogdnendcutreusebothpairsplit1
@@ -350,7 +350,8 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_MTP_TAIL_GAP=0
     export QROX_MTP_SPLIT=0
     if [[ "$mode" == *split? ]]; then export QROX_MTP_SPLIT=1; fi
-    export QROX_TRIM_SUFFIX=0
+    export QROX_TRIM_SUFFIX=0 QROX_MTP_TRIM_INPUTS=0
+    if [[ "$mode" == twogdnendconfidenceinput1 ]]; then export QROX_MTP_TRIM_INPUTS=1; fi
     if [[ "$mode" == *trim? ]]; then export QROX_TRIM_SUFFIX=1; fi
     export QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
     if [[ "$mode" == plain_wide || "$mode" == twohybridwide1 ]]; then export QROX_LOOKUP=1 QROX_DRAFT_ADAPTIVE=1; fi
@@ -476,6 +477,10 @@ trap 'rm -rf "$dir"' EXIT
     fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
     if [[ "$QROX_DUAL_GATE" == 1 ]]; then grep '^dual_gate_calls=[1-9]' "$dir/$mode.log"; fi
+    if [[ "$mode" == twogdnendconfidenceinput1 ]]; then
+      calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
+      grep -x "mtp_skipped_inputs=$((4 * calls))" "$dir/$mode.log"
+    fi
     if [[ "$mode" == twogdnendconfidence2 || "$mode" == twogdnendconfidencepair2 ]]; then
       grep -E '^gdn_conv3_calls=[1-9][0-9]* conv3_ms=' "$dir/$mode.log"
       grep -x "gdn_input_pair=$([[ $QROX_GDN_INPUT_PAIR == 1 ]] && echo true || echo false)" "$dir/$mode.log"
