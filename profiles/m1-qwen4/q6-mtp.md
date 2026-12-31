@@ -1295,3 +1295,22 @@ for reverse in 0 1; do
     bash benches/mtp_pack_prefix.sh "$model" "$p/story.ids"
 done
 ```
+
+### 2位置のゲート出力を直接書き込む試験
+
+`f7678f7` の `QROX_FUSE_GATE2=1 QROX_DIRECT_GATE2=1` は各ワーカーが
+担当する64列を2位置の出力に直接書き、一時配列からの転置を省く。
+`QROX_DUAL_GATE=1` は既存の入力パック経路が優先される。
+
+M1 Pro、4スレッド、UD-Q6_Kの第0層のAttention残差混合重み、合成入力。
+初回8回を除き、ABBA BAABの順で各200回の中央値を7プロセスで測った。
+各プロセスの中央値の中央値は通常255.65 µs、直接書き込み252.50 µs。
+全試行で混合後の入力と注入係数がビット一致した。
+同時負荷で通常側だけでも154.54〜315.56 µsの幅があり、速度差は小さい。
+全層の実モデル生成は通常経路でウォームアップ後も1回のdecodeで
+165,127 major faultsを記録したため中断。生成速度の比較には使わない。
+
+```sh
+QROX_FIRST_SHARD="$model" RUSTFLAGS="-C target-cpu=native" \
+  cargo test --release --bin qrox profile_direct_gate2 -- --ignored --nocapture
+```

@@ -2343,3 +2343,19 @@ B は `QROX_PACK_PREFIX=1 QROX_PREFIX_SCALES=1`。
 znver4 の2位置用ループで32要素あたりの vcvtph2ps は3回から1回に減ったが、
 生成速度は0.55%低く、既定では無効。c8a 実モデルと標準 llama.cpp の比較は含まない。
 再現は `MTP_PAIR=true MTP_YMM=true MTP_READS=true bash benches/mtp_synthetic.sh`。
+
+### 2位置の残差ゲート出力を直接書き込む試験（合成）
+
+[f7678f7 の EPYC 9V45 実行ログ](https://github.com/bokuweb/qrox/actions/runs/53056826143)。
+4スレッド、41入力、112出力、最大2候補。初回を除く ABBA BAAB の各4回の中央値。
+全9回で既存Rust経路と112 ID一致。各回67検証、初手43採択、2手目0採択。
+ゲート処理は各5,360回。mixは各試行のGDNとQSAの合計で、本体検証の内数。時間はms。
+
+|qrox|mix|本体検証|下書き|語彙|復元|tok/s|
+|---|---:|---:|---:|---:|---:|---:|
+|通常|1123.61|6286.46|508.89|999.71|55.39|13.865|
+|直接書き込み|1121.40|6268.63|508.05|998.35|56.24|13.886|
+
+差は+0.15%で、既定化の根拠には弱い。別ランナーのスケール試験とは比較しない。
+標準llama.cppとの比較とc8a実モデルの速度は未測定。
+再現は `MTP_PAIR=true MTP_YMM=true MTP_DUAL=true bash benches/mtp_synthetic.sh`。
