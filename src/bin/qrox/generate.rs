@@ -80,6 +80,10 @@ fn report_faults(phase: &str) {
 // Compare wall time per committed token, including verification and cache repair.
 #[derive(Default)]
 struct DraftRate {
+    bank_savings: bool,
+    saved_ns: f64,
+    spent_ns: f64,
+    covered_windows: usize,
     early: bool,
     early_pauses: usize,
     first_sample: Option<(usize, f64, f64)>,
@@ -134,11 +138,19 @@ impl DraftRate {
             && self.batches < 3
             && self.plain_ns > 0.
             && committed <= 2 * N
-            && self.verify_ns >= self.plain_ns * (self.tokens + N) as f64;
+            && self.verify_ns >= self.saved_ns + self.plain_ns * (self.tokens + N) as f64;
         if !early && self.batches < 3 {
             return 0;
         }
-        let slow = self.plain_ns > 0.0 && self.verify_ns > self.plain_ns * self.tokens as f64;
+        let loss = self.verify_ns - self.plain_ns * self.tokens as f64;
+        let slow = self.plain_ns > 0.0 && loss > self.saved_ns;
+        if self.bank_savings {
+            // At most one three-step window of plain work can pay for
+            // later misses. A sustained slowdown must still trigger a pause.
+            self.spent_ns += loss.max(0.).min(self.saved_ns);
+            self.covered_windows += usize::from(loss > 0. && !slow && self.plain_ns > 0.);
+            self.saved_ns = (self.saved_ns - loss).clamp(0., 3. * self.plain_ns * N as f64);
+        }
         self.batches = 0;
         self.tokens = 0;
         self.verify_ns = 0.0;
@@ -207,6 +219,7 @@ struct Execution {
     retry: bool,
     rate_guard: bool,
     early_rate: bool,
+    mtp_savings: bool,
     margin_guard: bool,
     skip_weak_first: bool,
     adaptive_pause: bool,
@@ -985,6 +998,7 @@ pub fn run(
     let live_context = flags("QROX_DFLASH_LIVE_CONTEXT", "0")?;
     let pack_fc = flags("QROX_DFLASH_FC", "0")?;
     let bridge = flags("QROX_DRAFT_BRIDGE", "0")?;
+    let mtp_savings = flags("QROX_MTP_SAVINGS", "0")?;
     let early_rate = flags("QROX_DRAFT_EARLY", "0")?;
     let rate_guard = flags("QROX_DRAFT_RATE", "0")?;
     let overlap = flags("QROX_DRAFT_OVERLAP", "0")?;
@@ -1758,6 +1772,7 @@ pub fn run(
             live_context: learned && live_context[round % live_context.len()],
             pack_fc: learned && pack_fc[round % pack_fc.len()],
             bridge: learned && mtp == 0 && adaptive && bridge[round % bridge.len()],
+            mtp_savings: mtp > 0 && mtp_savings[round % mtp_savings.len()],
             early_rate: early_rate[round % early_rate.len()],
             rate_guard: count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
@@ -6858,6 +6873,7 @@ impl Model {
         let mut accepted = 0;
         let mut rate = DraftRate {
             early: execution.early_rate,
+            bank_savings: execution.mtp_savings,
             ..Default::default()
         };
         let guard = execution.rate_guard && execution.lookup;
@@ -8300,6 +8316,12 @@ impl Model {
         }
         if guard {
             println!("draft_rate_pauses={}", rate.pauses);
+            if execution.mtp > 0 {
+                println!(
+                    "mtp_savings={} covered_windows={} spent_ms={:.2} remaining_ms={:.2}",
+                    rate.bank_savings, rate.covered_windows, rate.spent_ns / 1e6, rate.saved_ns / 1e6
+                );
+            }
             if rate.early {
                 println!("draft_early_pauses={}", rate.early_pauses);
                 if let Some((tokens, plain, verify)) = rate.first_sample {
@@ -10459,4 +10481,40 @@ fn bypass_cost_counts_against_speculation_only() {
     assert_eq!(rate.batches, 0);
     assert_eq!(rate.scalar(1, Duration::from_millis(18), false), 0);
     assert_eq!(rate.plain_ns, 11_000_000.);
+}
+
+#[test]
+fn mtp_savings_are_bounded_and_spent_only_once() {
+    let mut rate = DraftRate {
+        bank_savings: true,
+        early: true,
+        ..Default::default()
+    };
+    rate.plain(1, Duration::from_millis(10));
+    for _ in 0..3 {
+        assert_eq!(rate.verify([5], Duration::from_millis(20)), 0);
+    }
+    assert_eq!(rate.saved_ns, 30_000_000.);
+    // Even an early-stop sized loss fits in the previous savings.
+    for _ in 0..3 {
+        assert_eq!(rate.verify([1], Duration::from_millis(20)), 0);
+    }
+    assert_eq!(rate.covered_windows, 1);
+    assert_eq!(rate.saved_ns, 0.);
+    assert_eq!(rate.spent_ns, 30_000_000.);
+    assert_eq!(rate.scalar(1, Duration::from_millis(20), true), 24);
+    assert_eq!(rate.early_pauses, 1);
+}
+
+#[test]
+fn mtp_savings_do_not_subsidize_cold_bypasses() {
+    let mut rate = DraftRate {
+        bank_savings: true,
+        ..Default::default()
+    };
+    rate.plain(1, Duration::from_millis(10));
+    for delay in [0, 0, 12, 0, 0, 24] {
+        assert_eq!(rate.scalar(1, Duration::from_millis(11), true), delay);
+    }
+    assert_eq!(rate.spent_ns, 0.);
 }

@@ -151,9 +151,13 @@ trap 'rm -rf "$dir"' EXIT
   fi
   if [[ "${MTP_FIRST_GAP:-false}" == true && "${MTP_TAIL_GAP:-false}" == true && "$multi_reject" == false ]]; then
     cargo test --release --locked --bin qrox bypass_cost_counts | grep 'bypass_cost_counts_against_speculation_only .* ok'
-    modes=(plain twobothrouteple1 twobothrouteplerate1 twobothrouteplemass1 twobothrouteplemassrate1
-           twobothrouteplebypass1 twobothrouteplebypassrate1 twobothrouteplebypassrate1 twobothrouteplebypass1
-           twobothrouteplemassrate1 twobothrouteplemass1 twobothrouteplerate1 twobothrouteple1 plain_end)
+    cargo test --release --locked --bin qrox mtp_savings_ | grep "mtp_savings_are_bounded_and_spent_only_once .* ok"
+    modes=(plain twobothrouteple1 twobothrouteplerate1 twobothrouteplesaverate1
+           twobothrouteplemass1 twobothrouteplemassrate1 twobothrouteplemass_saverate1
+           twobothrouteplebypass1 twobothrouteplebypassrate1 twobothrouteplebypass_saverate1
+           twobothrouteplebypass_saverate1 twobothrouteplebypassrate1 twobothrouteplebypass1
+           twobothrouteplemass_saverate1 twobothrouteplemassrate1 twobothrouteplemass1
+           twobothrouteplesaverate1 twobothrouteplerate1 twobothrouteple1 plain_end)
   fi
   if [[ "$multi_reject" == true ]]; then
     cargo test --release --locked --bin qrox reject_prefix_matches | grep 'reject_prefix_matches.* ok'
@@ -267,10 +271,12 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == *widepanelio1 ]]; then export QROX_GDN_PANEL2_ROWS=16; fi
     if [[ "$mode" == *panelio1 ]]; then export QROX_GDN_OUT16=1 QROX_GDN_PANEL6=1; fi
     export QROX_MTP_FIRST_GAP=0 QROX_MTP_FIRST_PCT=0 QROX_DRAFT_RATE=0 QROX_DRAFT_EARLY=0
+    export QROX_MTP_SAVINGS=0
+    if [[ "$mode" == *saverate1 ]]; then export QROX_MTP_SAVINGS=1; fi
     if [[ "$mode" == *rate1 ]]; then export QROX_DRAFT_RATE=1 QROX_DRAFT_EARLY=1; fi
     case "$mode" in
-      twobothrouteplemass1|twobothrouteplemassrate1) export QROX_MTP_FIRST_PCT=1 ;;
-      twobothrouteplebypass1|twobothrouteplebypassrate1) export QROX_MTP_FIRST_PCT=40 ;;
+      twobothrouteplemass1|twobothrouteplemassrate1|twobothrouteplemass_saverate1) export QROX_MTP_FIRST_PCT=1 ;;
+      twobothrouteplebypass1|twobothrouteplebypassrate1|twobothrouteplebypass_saverate1) export QROX_MTP_FIRST_PCT=40 ;;
       twobothrouteplelow1) export QROX_MTP_FIRST_GAP=0.01 ;;
       twobothrouteplemid1) export QROX_MTP_FIRST_GAP=0.05 ;;
       twobothrouteplehigh1) export QROX_MTP_FIRST_GAP=0.2 ;;
@@ -483,6 +489,9 @@ trap 'rm -rf "$dir"' EXIT
       grep '^gdn16_pack_ms=' "$dir/$mode.log"
     fi
     if [[ "$mode" == *rate1 ]]; then
+      expected=false
+      if [[ "$QROX_MTP_SAVINGS" == 1 ]]; then expected=true; fi
+      grep "^mtp_savings=$expected " "$dir/$mode.log"
       grep '^draft_rate_pauses=' "$dir/$mode.log"
       grep '^draft_early_pauses=' "$dir/$mode.log"
       grep '^draft_first_tokens=' "$dir/$mode.log"
