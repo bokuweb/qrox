@@ -18,6 +18,7 @@ pub(crate) mod memo;
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static PAIR_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DIRECT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_PROFILE: std::cell::Cell<Option<[(usize, std::time::Duration); 4]>> =
         const { std::cell::Cell::new(None) };
@@ -529,6 +530,7 @@ thread_local! {
     pub static FIXED_TWO: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static KEEP_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REG_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static REUSE_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static INPUT_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static WINDOW6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static QUAD_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1177,6 +1179,8 @@ pub struct Cache {
     first_history: Option<Vec<[f32; 3]>>,
     #[cfg(feature = "runtime")]
     projected: Vec<([[f32; 6]; 64], Vec<[f32; 6]>)>,
+    #[cfg(feature = "runtime")]
+    pair_scratch: Vec<[f32; 6]>,
 }
 
 #[cfg(feature = "runtime")]
@@ -1626,6 +1630,7 @@ impl Layer {
             cache.recorded
         };
         assert!((1..=width).contains(&keep));
+        let pair = cache.recorded == 2 && cache.projected.len() == 1;
         cache.recording = false;
         cache.recorded = 0;
         if !cache.previous.is_empty() {
@@ -1656,6 +1661,9 @@ impl Layer {
             }
         }
         cache.steps.clear();
+        if pair && cache.projected[0].1.len() == 12288 {
+            cache.pair_scratch = std::mem::take(&mut cache.projected[0].1);
+        }
         cache.projected.clear();
     }
 
@@ -2009,6 +2017,26 @@ impl Layer {
             .map(quant)
             .collect::<Vec<_>>();
         let mut bas = [[0.; 6]; 64];
+        // Both live columns are overwritten by project_prefix. The other
+        // four are never consumed by input_pair or single-step rollback.
+        #[cfg(feature = "runtime")]
+        let recycle = columns == 2
+            && caches[0].recording
+            && INPUT_PAIR.get()
+            && REUSE_PAIR.get()
+            && (caches[0].temporal || !caches[0].previous.is_empty())
+            && !caches[0].history.serial
+            && crate::parallel::active();
+        #[cfg(feature = "runtime")]
+        let mut qkvzs = if recycle && !caches[0].pair_scratch.is_empty() {
+            if PAIR_PROFILE.get().is_some() {
+                PAIR_REUSES.set(PAIR_REUSES.get() + 1);
+            }
+            std::mem::take(&mut caches[0].pair_scratch)
+        } else {
+            vec![[0.; 6]; 12288]
+        };
+        #[cfg(not(feature = "runtime"))]
         let mut qkvzs = vec![[0.; 6]; 12288];
         let project_inputs = |ba: &mut [[f32; 6]; 64], qkv: &mut [[f32; 6]]| {
             #[cfg(feature = "runtime")]
@@ -2078,8 +2106,10 @@ impl Layer {
 
             #[cfg(feature = "runtime")]
             if sequential && caches[0].recording {
-                // The output gate is not needed for state recovery.
-                qkvzs.truncate(8192);
+                // Keep the gate initialized only for the reusable pair buffer.
+                if !recycle {
+                    qkvzs.truncate(8192);
+                }
                 caches[0].projected.push((bas, qkvzs));
             }
             return self.output6(packed.as_flattened(), live);
@@ -2393,10 +2423,14 @@ fn fused_convolution_and_packing_match_each_step() {
             WINDOW6.set(false);
             let mut full_history = before.history.clone();
             let expected = layer.temporal_inputs(&mut full_history, &bas, &projected, 2);
+            let mut reused = projected.clone();
+            for row in &mut reused {
+                row[2..].fill(f32::NAN);
+            }
             for fused in [false, true] {
                 WINDOW6.set(fused);
                 let mut pair_history = before.history.clone();
-                let pair = layer.input_pair(&mut pair_history, &bas, &projected);
+                let pair = layer.input_pair(&mut pair_history, &bas, &reused);
                 assert_eq!(pair_history.past, full_history.past);
                 for (actual, reference) in pair[..2].iter().zip(&expected) {
                     assert_eq!(actual.qkv, reference.qkv);
@@ -2463,6 +2497,20 @@ fn fused_convolution_and_packing_match_each_step() {
             if t + 1 == tile + 2 {
                 assert!(serial.state.0 == prefix.state.0);
                 assert!(serial.history.past == prefix.history.past);
+            }
+            if t == 0 {
+                let mut rejected = fused.clone();
+                let mut rows = projected.clone();
+                for row in &mut rows {
+                    row[2..].fill(f32::NAN);
+                }
+                let allocation = rows.as_ptr();
+                rejected.recorded = 2;
+                rejected.projected.push((bas, rows));
+                layer.commit(&mut rejected, &mut before.clone(), 1);
+                assert_eq!(rejected.pair_scratch.as_ptr(), allocation);
+                assert_eq!(serial.history.past, rejected.history.past);
+                assert_eq!(serial.state.0, rejected.state.0);
             }
             for direct in [false, true] {
                 let mut recovered = fused.clone();

@@ -555,6 +555,7 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let reuse_pair = flags("QROX_GDN_REUSE_PAIR", "0")?;
     let gdn_pair = flags("QROX_GDN_INPUT_PAIR", "0")?;
     let pair_profile = std::env::var("QROX_PROFILE_GDN_PAIR").as_deref() == Ok("1");
     let pair_rows = match std::env::var("QROX_GDN_PAIR_ROWS").as_deref() {
@@ -1659,6 +1660,7 @@ pub fn run(
             gdn::PREFETCH_SIX.set(prefetch6);
             gdn::WINDOW6.set(window6);
             gdn::INPUT_PAIR.set(input_pair);
+            gdn::REUSE_PAIR.set(reuse_pair[round % reuse_pair.len()]);
             gdn::QUAD_ROWS.set(quad);
             gdn::PAIR_ROWS.set(pair);
             gdn::REG_ROWS.set(reg);
@@ -1672,6 +1674,7 @@ pub fn run(
             crate::parallel::GDN_PREFIX.set(prefix);
             crate::parallel::GDN_PAIR_ROWS.set(pair_rows);
             gdn::DIRECT_CALLS.set(0);
+            gdn::PAIR_REUSES.set(0);
             gdn::PAIR_PROFILE.set(pair_profile.then(Default::default));
             crate::parallel::GDN_ZMM4.set(zmm4);
             crate::parallel::GDN_ALIGN6.set(align6);
@@ -2120,18 +2123,22 @@ pub fn run(
             // decode so collection is outside the timed region.
             let mut totals = [(0usize, Duration::ZERO); 4];
             let mut direct = 0;
-            for (counts, hits) in pool.broadcast(|_| {
+            let mut reuses = 0;
+            for (counts, hits, recycled) in pool.broadcast(|_| {
                 (
                     gdn::PAIR_PROFILE.take().unwrap_or_default(),
                     gdn::DIRECT_CALLS.take(),
+                    gdn::PAIR_REUSES.take(),
                 )
             }) {
                 direct += hits;
+                reuses += recycled;
                 for (total, (calls, elapsed)) in totals.iter_mut().zip(counts) {
                     total.0 += calls;
                     total.1 += elapsed;
                 }
             }
+            println!("gdn_pair_reuses={reuses}");
             let [(ni, ti), (no, to), (ns, ts), (nc, tc)] = totals;
             println!(
                 "gdn_conv_calls={nc} conv_ms={:.3}",

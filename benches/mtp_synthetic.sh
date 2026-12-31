@@ -292,6 +292,10 @@ trap 'rm -rf "$dir"' EXIT
     modes=(plain twogdnendcutbothpairsplit1 twogdnendconfidence1 twogdnendconfidence2 twogdnendprefix5 twogdnendconfidence5
            twogdnendconfidence5 twogdnendprefix5 twogdnendconfidence2 twogdnendconfidence1 twogdnendcutbothpairsplit1 plain_end)
   fi
+  if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" != true && "${MTP_BORROW:-false}" == true ]]; then
+    modes=(plain twogdnendcutbothpairsplit1 twogdnendcutreusebothpairsplit1
+           twogdnendcutreusebothpairsplit1 twogdnendcutbothpairsplit1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
     if [[ "$mixed" == true ]]; then
       export QROX_Q45_TWO=0 QROX_Q45_SHARED_PLANES=0 QROX_Q45_COLUMNS=0
@@ -351,6 +355,8 @@ trap 'rm -rf "$dir"' EXIT
       twobothrouteplemid1) export QROX_MTP_FIRST_GAP=0.05 ;;
       twobothrouteplehigh1) export QROX_MTP_FIRST_GAP=0.2 ;;
     esac
+    export QROX_GDN_REUSE_PAIR=0
+    if [[ "$mode" == twogdnendcutreusebothpairsplit1 ]]; then export QROX_GDN_REUSE_PAIR=1; fi
     export QROX_GDN_INPUT_PAIR=0 QROX_GDN_WINDOW6=0
     if [[ "$mode" == twogdnendcut*pairsplit1 || "$mode" == twogdnendcutwindowsplit1 ]]; then
       export QROX_GDN_INPUT_PAIR=1
@@ -456,6 +462,11 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twogdnend*split1 ]]; then
       calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
       projections=$((30 * calls))
+      if [[ "$QROX_GDN_REUSE_PAIR" == 1 ]]; then
+        grep -x "gdn_pair_reuses=$((projections - 30))" "$dir/$mode.log"
+      else
+        grep -x 'gdn_pair_reuses=0' "$dir/$mode.log"
+      fi
       grep -x "q8_tasks=$QROX_Q8_TASKS" "$dir/$mode.log"
       grep "^gdn_pair_rows=$QROX_GDN_PAIR_ROWS input_calls=$projections output_calls=$projections " "$dir/$mode.log"
       grep "^gdn_conv_calls=$projections " "$dir/$mode.log"
