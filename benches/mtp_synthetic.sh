@@ -397,6 +397,10 @@ trap 'rm -rf "$dir"' EXIT
     fi
     if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
     if [[ "$mode" == twogdn* || "$mode" == twodefault* || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
+    if [[ "$mode" == twogdndepth* && "${MTP_PAIR:-false}" == true ]]; then
+      export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1
+      export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_GDN_PREFIX=1
+    fi
     export QROX_MTP_BACKOFF=0 QROX_MTP_COST_GUARD=0
     if [[ "$mode" == *costbackoff5 ]]; then export QROX_MTP_COST_GUARD=1; fi
     if [[ "$backoff" == true ]]; then
@@ -465,6 +469,11 @@ trap 'rm -rf "$dir"' EXIT
     fi
     if [[ "$mode" == twodefault* && "${MTP_DEFAULTS:-false}" == true ]]; then
       grep '^trimmed_head_width=2 calls=[1-9]' "$dir/$mode.log"
+    fi
+    if [[ "$mode" == twogdndepth* && "${MTP_PAIR:-false}" == true ]]; then
+      grep -qx 'live_mix=true live_router=true' "$dir/$mode.log"
+      grep -q ' live_columns=true$' "$dir/$mode.log"
+      grep -q ' live_ple=true$' "$dir/$mode.log"
     fi
     if [[ "$mode" == twogdndepth5 ]]; then
       # Six live positions bypass the partial Expert dispatcher.
