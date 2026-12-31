@@ -57,7 +57,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
     const bool masked=getenv("PROFILE_MASK_HALF")!=nullptr;
     const bool wide=getenv("PROFILE_PREFILL")!=nullptr;
     for (int b : {1,replay_width,128,512}) {
-        if(getenv("PROFILE_DECODE") && b>6) continue;
+        if(getenv("PROFILE_DECODE") && b>8) continue;
         if(!getenv("PROFILE_ALL_BATCHES") && (wide ? b<128 : b==512)) continue;
         int iterations=b>=128?std::max(3,reps/16):reps;
         const int used = b >= 128 ? prompt_k : 8;
@@ -76,7 +76,7 @@ static void run(ggml_type type, int k, int rows, int threads, int reps, ggml_thr
         std::vector<uint8_t> work(plan.work_size);
         plan.work_data=work.data();
         const bool concentrated=b>=128 && getenv("PROFILE_CONCENTRATED");
-        std::vector<int> order(concentrated ? 128 : 256);
+        std::vector<int> order(b==8 && getenv("PROFILE_HOT") ? 32 : concentrated ? 128 : 256);
         std::iota(order.begin(),order.end(),0);
         if(concentrated) for(int &id : order) id*=2;
         std::vector<double> us;
@@ -184,6 +184,13 @@ int main(int argc,char **argv) {
     auto params=ggml_threadpool_params_default(nth);
     auto *pool=ggml_threadpool_new(&params);
     puts("type,k,b,threads,median_us,p95_us,checksum,verified_max_abs");
+    if (getenv("PROFILE_PAIR")) {
+        replay_width=8;
+        run(GGML_TYPE_Q6_K,2048,512,nth,reps,pool);
+        run(GGML_TYPE_Q6_K,512,2048,nth,reps,pool);
+        ggml_threadpool_free(pool);
+        return 0;
+    }
     for (auto t : {GGML_TYPE_IQ4_XS,GGML_TYPE_Q4_K,GGML_TYPE_Q5_K}) run(t,2048,512,nth,reps,pool);
     if(getenv("PROFILE_Q6")) run(GGML_TYPE_Q6_K,2048,512,nth,reps,pool);
     for (auto t : {GGML_TYPE_Q5_K,GGML_TYPE_Q6_K}) run(t,512,2048,nth,reps,pool);

@@ -7,7 +7,8 @@ if (ith==0 && ne00==512 && ne01==2048 && ne02==256 &&
 #ifndef __cplusplus
 const char * rust_mode = ne12 <= 8 ? getenv("QROX_RUST_EXPERT") : NULL;
 const bool rust_all = rust_mode && !strcmp(rust_mode, "1");
-const bool rust_panel = rust_mode && !strcmp(rust_mode, "56-panel");
+const bool rust_pair = rust_mode && !strcmp(rust_mode, "56-pair");
+const bool rust_panel = rust_pair || (rust_mode && !strcmp(rust_mode, "56-panel"));
 const bool rust_56 = rust_panel || (rust_mode && !strcmp(rust_mode, "56"));
 const bool rust_dots = rust_all || rust_56 || (rust_mode && !strcmp(rust_mode, "6"));
 #endif
@@ -23,7 +24,20 @@ if (
     src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
     !dst->src[3] && nth > 0 && nth <= 256 && QROX_SUPPORTED) {
     struct qrox_span spans[64];
-    const uint32_t count = qrox_plan(ne01, ne12, ith, nth, spans);
+    uint32_t count;
+#if !defined(__cplusplus) && defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__)
+    uint32_t partners[64];
+    const bool pairing = rust_pair && ne12 > 1 && type == GGML_TYPE_Q6_K &&
+        nb01 == ggml_row_size(type, ne00) && nb0 == sizeof(float) && !params->use_ref;
+    if (pairing) {
+        extern uint32_t qrox_pair_plan(uint32_t,uint32_t,uint32_t,uint32_t,const int32_t *,struct qrox_span *,uint32_t *);
+        int32_t routes[64];
+        for (int i=0; i<ne12*8; ++i)
+            memcpy(routes+i, (const char *) ids->data + (i/8)*ids->nb[1] + (i%8)*ids->nb[0], sizeof(int32_t));
+        count = qrox_pair_plan(ne01, ne12, ith, nth, routes, spans, partners);
+    } else
+#endif
+    count = qrox_plan(ne01, ne12, ith, nth, spans);
     GGML_ASSERT(ggml_row_size(GGML_TYPE_Q8_K, ne00) <= 4096);
 #ifdef __cplusplus
     alignas(64) unsigned char scratch[4096];
@@ -71,6 +85,28 @@ if (
 #ifndef __cplusplus
         if (rust_dots && (type == GGML_TYPE_Q6_K || ((rust_all || rust_56) && type == GGML_TYPE_Q5_K) || (rust_all && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ4_XS))) &&
                 nb01 == ggml_row_size(type, ne00) && nb0 == sizeof(float)) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__)
+            if (pairing && partners[j] < 64) {
+                const int t2 = partners[j]/8, slot2 = partners[j]%8;
+                const float * input2 = (const float *) ((const char *)src1->data + t2*nb12 + (slot2%ne11)*nb11);
+                float * out2 = (float *) ((char *)dst->data + slot2*nb1 + t2*nb2);
+                _Alignas(64) unsigned char scratch2[4096];
+                memset(scratch2, 0, ggml_row_size(GGML_TYPE_Q8_K, ne00));
+                from_float(input2, scratch2, ne00);
+                extern bool qrox_q6_pair(const void *,const void *,const void *,float *,float *,size_t,size_t);
+                if (!qrox_q6_pair(weights+s.start*nb01, scratch, scratch2, out+s.start, out2+s.start, s.end-s.start, ne00/256)) {
+                    // The Rust object may have been built with fewer ISA features.
+                    for (uint32_t r=s.start; r<s.end; ++r)
+                        type_traits_cpu[type].vec_dot(ne00, out2+r, 0, weights+r*nb01, 0, scratch2, 0, 1);
+                } else {
+                    static atomic_int seen_pair;
+                    if (!atomic_load_explicit(&seen_pair, memory_order_relaxed) &&
+                        !atomic_exchange_explicit(&seen_pair, 1, memory_order_relaxed))
+                        fprintf(stderr, "QROX_Q6_PAIR active\n");
+                    continue;
+                }
+            }
+#endif
             if (rust_panel && type == GGML_TYPE_Q6_K) {
                 extern bool qrox_q6_panel(const void *, const void *, float *, size_t, size_t);
                 if (qrox_q6_panel(weights + s.start*nb01, scratch, out+s.start, s.end-s.start, ne00/256)) {

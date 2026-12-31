@@ -64,3 +64,167 @@ pub unsafe extern "C" fn qrox_q6_panel(
         }
     }
 }
+
+/// Partition in units of 16 output elements. A pair costs twice as many
+/// units, so split it on a 32-element boundary shared by both outputs.
+///
+/// # Safety
+/// ids has 8*tokens entries. out and partners are disjoint writable arrays
+/// of length 64. Partner 64 denotes an unpaired span.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_pair_plan(
+    rows: u32,
+    tokens: u32,
+    worker: u32,
+    workers: u32,
+    ids: *const i32,
+    out: *mut crate::Span,
+    partners: *mut u32,
+) -> u32 {
+    if !matches!(rows, 512 | 1024 | 2048)
+        || !(2..=8).contains(&tokens)
+        || workers == 0
+        || workers > 256
+        || worker >= workers
+    {
+        return 0;
+    }
+    let len = tokens * 8;
+    let mut pending = [64u8; 256];
+    let mut partner = [64u8; 64];
+    for slot in 0..len {
+        let id = *ids.add(slot as usize);
+        if !(0..256).contains(&id) {
+            continue;
+        }
+        let prev = &mut pending[id as usize];
+        if *prev == 64 {
+            *prev = slot as u8
+        } else {
+            partner[*prev as usize & 63] = slot as u8;
+            partner[slot as usize & 63] = *prev;
+            *prev = 64;
+        }
+    }
+    let units = rows / 16 * len;
+    let begin = units * worker / workers;
+    let limit = units * (worker + 1) / workers;
+    let mut base = 0;
+    let mut count = 0;
+    for slot in 0..len {
+        let other = partner[slot as usize & 63] as u32;
+        if other < slot {
+            continue;
+        }
+        let width = if other == 64 { 1 } else { 2 };
+        let next = base + rows / 16 * width;
+        let start = begin.saturating_sub(base) / width * 16;
+        let end = (limit.min(next) - base) / width * 16;
+        if start < end {
+            out.add(count).write(crate::Span { slot, start, end });
+            partners.add(count).write(other);
+            count += 1;
+        }
+        base = next;
+        if base >= limit {
+            break;
+        }
+    }
+    count as u32
+}
+
+/// # Safety
+/// Same as qrox_q6_panel for two independent input vectors and disjoint outputs.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_q6_pair(
+    w: *const u8,
+    x: *const Input,
+    x2: *const Input,
+    y: *mut f32,
+    y2: *mut f32,
+    rows: usize,
+    blocks: usize,
+) -> bool {
+    if !matches!(blocks, 2 | 8) || !(1..=2048).contains(&rows) {
+        return false;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    ))]
+    {
+        let weights = core::slice::from_raw_parts(w, rows * blocks * 210);
+        for (r, row) in weights.chunks_exact(blocks * 210).enumerate() {
+            let mut a = 0.;
+            let mut b = 0.;
+            for (k, block) in row.as_chunks::<210>().0.iter().enumerate() {
+                let u = &*x.add(k);
+                let v = &*x2.add(k);
+                let d = crate::q8::half([block[208], block[209]]);
+                let [p, q] = q6::dots(block, [u, v]);
+                a += d * u.d * p as f32;
+                b += d * v.d * q as f32;
+            }
+            y.add(r).write(a);
+            y2.add(r).write(b);
+        }
+        true
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512bw",
+        target_feature = "avx2"
+    )))]
+    {
+        let _ = (w, x, x2, y, y2);
+        false
+    }
+}
+
+#[test]
+fn pairs_cover_every_line_once() {
+    for tokens in 2..=8 {
+        let ids: [i32; 64] =
+            core::array::from_fn(|i| if i % 7 == 0 { -1 } else { (i % 11) as i32 });
+        for workers in [1, 3, 4, 31, 32, 127, 256] {
+            let mut hits = [[0u8; 32]; 64];
+            for worker in 0..workers {
+                let mut spans = [crate::Span::default(); 64];
+                let mut partners = [64; 64];
+                let n = unsafe {
+                    qrox_pair_plan(
+                        512,
+                        tokens,
+                        worker,
+                        workers,
+                        ids.as_ptr(),
+                        spans.as_mut_ptr(),
+                        partners.as_mut_ptr(),
+                    )
+                };
+                for (span, other) in spans.iter().zip(partners).take(n as usize) {
+                    if other != 64 {
+                        assert!(other > span.slot && ids[other as usize] >= 0);
+                        assert_eq!(ids[other as usize], ids[span.slot as usize]);
+                    }
+                    for slot in [span.slot, other] {
+                        if slot == 64 {
+                            continue;
+                        }
+                        assert!(slot < tokens * 8);
+                        for r in span.start / 16..span.end / 16 {
+                            hits[slot as usize][r as usize] += 1;
+                        }
+                    }
+                }
+            }
+            assert!(hits[..tokens as usize * 8]
+                .iter()
+                .flatten()
+                .all(|&n| n == 1));
+        }
+    }
+}

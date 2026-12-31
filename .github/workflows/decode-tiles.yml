@@ -1,5 +1,11 @@
 name: Two-block Q8 decode tiles
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      q6_pair:
+        description: Compare Qwen Q6 paired Expert projections on EPYC
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -13,6 +19,11 @@ jobs:
       - run: |
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.q6_pair }}" == true ]]; then
+            grep -q 'AMD EPYC' /proc/cpuinfo || exit 0
+            bash benches/q6_pair.sh
+            exit 0
+          fi
           ./build.sh --verify-only
           export QROX_Q8=1 QROX_Q8_DECODE_BLOCKS=1 QROX_SOLO=1
           for pair in 0 1; do

@@ -73,7 +73,7 @@ fn unpack_half(
     target_feature = "avx2"
 ))]
 #[inline(always)]
-fn dots<const N: usize>(w: &[u8; 210], x: [&Input; N]) -> [i32; N] {
+pub(crate) fn dots<const N: usize>(w: &[u8; 210], x: [&Input; N]) -> [i32; N] {
     dots_impl::<N, 0, false>(w, x, None)
 }
 
