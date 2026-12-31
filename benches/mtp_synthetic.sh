@@ -289,8 +289,8 @@ trap 'rm -rf "$dir"' EXIT
            twogdnendcutowntailbothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" == true ]]; then
-    modes=(plain twogdnendcutbothpairsplit1 twogdnendconfidence1 twogdnendconfidence2 twogdnendconfidence5
-           twogdnendconfidence5 twogdnendconfidence2 twogdnendconfidence1 twogdnendcutbothpairsplit1 plain_end)
+    modes=(plain twogdnendcutbothpairsplit1 twogdnendconfidence1 twogdnendconfidence2 twogdnendprefix5 twogdnendconfidence5
+           twogdnendconfidence5 twogdnendprefix5 twogdnendconfidence2 twogdnendconfidence1 twogdnendcutbothpairsplit1 plain_end)
   fi
   for mode in "${modes[@]}"; do
     if [[ "$mixed" == true ]]; then
@@ -413,7 +413,8 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twogdn* || "$mode" == twodefault* || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
     if [[ "$mode" == twogdndepthold2 ]]; then export QROX_LIVE_GDN=0; fi
     if [[ "$mode" == twogdnendconfidence5 ]]; then export QROX_MTP_FIRST_PCT=40 QROX_MTP_PREFIX_PCT=80; fi
-    if [[ "$mode" == twogdnendconfidence* || "$mode" == twogdndepthlive* || ( "$mode" != twogdndepthold2 && "$mode" == twogdndepth* && "${MTP_PAIR:-false}" == true ) ]]; then
+    if [[ "$mode" == twogdnendprefix5 ]]; then export QROX_MTP_PREFIX_PCT=80; fi
+    if [[ "$mode" == twogdnendprefix5 || "$mode" == twogdnendconfidence* || "$mode" == twogdndepthlive* || ( "$mode" != twogdndepthold2 && "$mode" == twogdndepth* && "${MTP_PAIR:-false}" == true ) ]]; then
       export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1
       export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_GDN_PREFIX=1
     fi
@@ -441,6 +442,10 @@ trap 'rm -rf "$dir"' EXIT
       if [[ "$mode" == *local* ]]; then export QROX_MTP_SHARED_ROWS=2; fi
     fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+    if [[ "$mode" == twogdnendconfidence5 || "$mode" == twogdnendprefix5 ]]; then
+      grep -E '^mtp_(calls|first_bypassed|tail_pruned|end|expert_split|group_split|prefix_pct|depth)=' "$dir/$mode.log"
+      grep -qx 'mtp_prefix_pct=80' "$dir/$mode.log"
+    fi
     if [[ "$join_profile" == true && "$mode" == twogdnendcut*split1 ]]; then
       calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
       expected=Off
@@ -473,6 +478,11 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "${MTP_END:-false}" == true && "$mode" == two* ]]; then
       expected='false calls=0'
       if [[ "$mode" == twogdnend* ]]; then expected='true calls=[1-9][0-9]*'; fi
+      # Low confidence can bypass all remaining end positions.
+      if [[ "$mode" == twogdnendconfidence5 ]] && grep -qx 'mtp_end=true calls=0' "$dir/$mode.log"; then
+        grep -Eq '^mtp_first_bypassed=[1-9]' "$dir/$mode.log"
+        expected='true calls=0'
+      fi
       grep -Eq "^mtp_end=$expected$" "$dir/$mode.log"
     fi
     if [[ "$mode" == twogdnhead* ]]; then
@@ -617,7 +627,6 @@ trap 'rm -rf "$dir"' EXIT
       grep '^draft_early_pauses=' "$dir/$mode.log"
       grep '^draft_first_tokens=' "$dir/$mode.log"
     fi
-    if [[ "$mode" == twogdnendconfidence5 ]]; then grep -x "mtp_prefix_pct=80" "$dir/$mode.log"; fi
     if [[ "$QROX_MTP_FIRST_PCT" != 0 ]]; then
       grep -x "mtp_first_pct=$QROX_MTP_FIRST_PCT" "$dir/$mode.log"
       grep '^mtp_first_bypassed=' "$dir/$mode.log"
