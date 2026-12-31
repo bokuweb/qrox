@@ -392,6 +392,52 @@ fn scan_pages<const GAP: bool>(
     Ok((id as u64, score - second))
 }
 
+// Two consecutive second guesses discarded before verification usually
+// indicate that searching deeper is wasting a vocabulary scan. Probe again
+// after two eligible first guesses. Never suppress a history copy.
+#[derive(Default)]
+struct TailPause {
+    misses: u8,
+    remaining: u8,
+    skips: usize,
+}
+
+impl TailPause {
+    fn observe(&mut self, used: usize, pruned: bool, skipped: bool) {
+        if skipped {
+            self.remaining -= 1;
+            self.skips += 1;
+        } else if used >= 2 {
+            if used == 2 && pruned {
+                self.misses += 1;
+                if self.misses == 2 {
+                    self.remaining = 2;
+                    self.misses = 0;
+                }
+            } else {
+                self.misses = 0;
+            }
+        }
+    }
+}
+
+#[test]
+fn mtp_tail_pause_retries_and_preserves_successful_prefixes() {
+    let mut p = TailPause::default();
+    p.observe(2, true, false);
+    p.observe(3, true, false);
+    p.observe(2, true, false);
+    assert_eq!(p.remaining, 0);
+    p.observe(2, true, false);
+    p.observe(1, false, false);
+    assert_eq!(p.remaining, 2);
+    p.observe(1, false, true);
+    p.observe(1, false, true);
+    assert_eq!((p.remaining, p.skips), (0, 2));
+    p.observe(2, false, false);
+    assert_eq!(p.misses, 0);
+}
+
 pub(super) struct State {
     cache: qsa::Cache,
     // inputs[i] is the trunk residual read by position first + i. Every
@@ -406,11 +452,12 @@ pub(super) struct State {
     saved_steps: usize,
     bypassed: usize,
     pruned: usize,
+    pause: Option<TailPause>,
     accepted: [usize; 5],
 }
 
 impl State {
-    pub fn new(cache: qsa::Cache) -> Self {
+    pub fn new(cache: qsa::Cache, tail_pause: bool) -> Self {
         Self {
             cache,
             // Nothing precedes the first token.
@@ -424,6 +471,7 @@ impl State {
             saved_steps: 0,
             bypassed: 0,
             pruned: 0,
+            pause: tail_pause.then(TailPause::default),
             accepted: [0; 5],
         }
     }
@@ -508,6 +556,8 @@ impl State {
         let mut prune = false;
         let mut seed = [0; 5];
         let mut scored = 0;
+        let pause = prefix_pct > 0 && self.pause.as_ref().is_some_and(|p| p.remaining > 0);
+        let mut skipped = false;
         let (mut ids, used) = self.chain(
             w,
             tokens[pos],
@@ -535,10 +585,16 @@ impl State {
                 first = false;
                 seed[scored] = id;
                 scored += 1;
-                let more = !bypass && !prune && prefix >= floor && gap.is_none_or(|g| g >= w.min_gap);
-                Ok((id, more && !(can_extend && copy_tail(&seed[..scored]))))
+                let more =
+                    !bypass && !prune && prefix >= floor && gap.is_none_or(|g| g >= w.min_gap);
+                let extend = more && can_extend && !copy_tail(&seed[..scored]);
+                skipped = extend && scored == 1 && pause;
+                Ok((id, extend && !skipped))
             },
         )?;
+        if let Some(p) = &mut self.pause {
+            p.observe(used, prune, skipped);
+        }
         self.draft += start.elapsed();
         self.head += head;
         self.saved_steps += depth - used;
@@ -612,6 +668,9 @@ impl State {
     }
 
     pub fn report(&self) {
+        if let Some(p) = &self.pause {
+            println!("mtp_tail_skips={}", p.skips);
+        }
         println!("mtp_tail_pruned={}", self.pruned);
         println!("mtp_first_bypassed={}", self.bypassed);
         println!("mtp_gap_saved_steps={}", self.saved_steps);
@@ -795,7 +854,7 @@ mod tests {
     // A rejected draft must leave the same state as never having drafted.
     #[test]
     fn deferred_lookup_drops_rejected_residuals() {
-        let mut state = State::new(Default::default());
+        let mut state = State::new(Default::default(), false);
         for pos in (0..72).step_by(6) {
             state.record(pos, (pos..pos + 6).map(|i| [[i as f32; H]; 4]));
         }
@@ -828,12 +887,12 @@ mod tests {
             }
         };
         for (pos, keep) in [(3, 1), (4, 3), (6, 6)] {
-            let mut drafted = State::new(Default::default());
+            let mut drafted = State::new(Default::default(), false);
             drafted.record(0, trunk[..pos].iter().copied());
             remember(&mut drafted, pos);
             let (first, used) = drafted.chain(&w, pos as u64, 3, embed, score).unwrap();
             assert_eq!(used, 3);
-            let mut early = State::new(Default::default());
+            let mut early = State::new(Default::default(), false);
             early.record(0, trunk[..pos].iter().copied());
             remember(&mut early, pos);
             let (short, used) = early
@@ -850,7 +909,7 @@ mod tests {
             drafted.record(next, std::iter::empty());
             remember(&mut drafted, next);
 
-            let mut plain = State::new(Default::default());
+            let mut plain = State::new(Default::default(), false);
             plain.record(0, trunk[..next].iter().copied());
             remember(&mut plain, next);
             assert_eq!((drafted.first, drafted.pending()), (next, 1));

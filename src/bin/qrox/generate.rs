@@ -240,6 +240,7 @@ struct Execution {
     mtp: usize,
     mtp_prefix_pct: u8,
     mtp_first_pct: u8,
+    mtp_tail_pause: bool,
     adaptive_mtp: bool,
     mtp_backoff: bool,
     mtp_cost_guard: bool,
@@ -1063,6 +1064,7 @@ pub fn run(
     };
     let prefix_pct = percentages("QROX_MTP_PREFIX_PCT")?;
     let first_pct = percentages("QROX_MTP_FIRST_PCT")?;
+    let mtp_tail_pause = flags("QROX_MTP_TAIL_PAUSE", "0")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
     let copy_min = percentages("QROX_MTP_COPY_MIN")?;
     let history_tail = flags("QROX_MTP_HISTORY_TAIL", "0")?;
@@ -1720,6 +1722,7 @@ pub fn run(
         let execution = Execution {
             mtp_prefix_pct,
             mtp_first_pct,
+            mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
             mtp_backoff: backoff,
             mtp_cost_guard: cost_guard,
             prune: prune_flags[round % prune_flags.len()],
@@ -4349,6 +4352,7 @@ fn mtp_short_key_bounds_and_conflicts() {
 
 #[derive(Default, Copy, Clone)]
 struct MtpCost {
+    committed: usize,
     calls: usize,
     proposed: usize,
     accepted: usize,
@@ -6974,6 +6978,7 @@ impl Model {
         let mut copied = 0;
         let mut copy_accepted = 0;
         let mut mtp_costs = [MtpCost::default(); 4];
+        let mut mtp_by_depth = [MtpCost::default(); 5];
         let mut mtp_committed = 0usize;
         let mut mtp_replayed = 0usize;
         let mut reject_stats = (0usize, 0usize);
@@ -7047,7 +7052,7 @@ impl Model {
             cache.share_values = execution.share_values;
             cache.serial = !execution.qsa_parallel;
             cache.reserve_to(prompt + count);
-            (mtp::State::new(cache), w)
+            (mtp::State::new(cache, execution.mtp_tail_pause && execution.mtp_prefix_pct > 0), w)
         });
         let mut window = DraftWindow::new(N == 1 && execution.draft36, execution.retry);
         let mut replayed = 0;
@@ -8190,20 +8195,26 @@ impl Model {
                     let index =
                         usize::from(history_extended) * 2 + usize::from(matched < mtp_depth);
                     mtp_cost_index = Some(index);
-                    let cost = &mut mtp_costs[index];
-                    cost.calls += 1;
-                    cost.proposed += mtp_depth;
-                    cost.accepted += matched;
-                    cost.draft += proposal_elapsed;
+                    for cost in [&mut mtp_costs[index], &mut mtp_by_depth[mtp_depth - 1]] {
+                        cost.calls += 1;
+                        cost.proposed += mtp_depth;
+                        cost.accepted += matched;
+                        cost.draft += proposal_elapsed;
+                    }
                 }
                 times[3] += timer.elapsed();
                 // The last verified batch has no rollback, but still contributes
                 // to the cost per committed token. Include setup in the total.
                 let head_end = verify_start.map(|_| Instant::now());
                 if let (Some(start), Some(end), true) = (verify_start, head_end, mtp.is_some()) {
-                    let cost = &mut mtp_costs[mtp_cost_index.unwrap()];
-                    cost.target += timer - start;
-                    cost.logits += end - timer;
+                    for cost in [
+                        &mut mtp_costs[mtp_cost_index.unwrap()],
+                        &mut mtp_by_depth[mtp_depth - 1],
+                    ] {
+                        cost.target += timer - start;
+                        cost.logits += end - timer;
+                        cost.committed += keep[0];
+                    }
                     mtp_verify += timer - start;
                     mtp_logits += end - timer;
                     mtp_committed += keep[0];
@@ -8355,6 +8366,7 @@ impl Model {
                 recovery_time += recovery_elapsed;
                 if learned_batch && mtp.is_some() {
                     mtp_costs[mtp_cost_index.unwrap()].recovery += recovery_elapsed;
+                    mtp_by_depth[mtp_depth - 1].recovery += recovery_elapsed;
                     mtp_recovery += recovery_elapsed;
                     if execution.mtp_cost_guard {
                         let elapsed = proposal_elapsed + (head_end.unwrap() - verify_start.unwrap())
@@ -8446,6 +8458,16 @@ impl Model {
             println!("mtp_end={mtp_end} calls={mtp_end_calls}");
             if execution.mtp_copy_min > 0 {
                 println!("mtp_copy_min={} hits_by_depth={copy_hits:?} copied={copied} accepted={copy_accepted}", execution.mtp_copy_min);
+            }
+            if trace {
+                // The tile width includes padding. Group by actual proposed depth,
+                // including copied tokens, and charge misses to the same depth.
+                for (i, c) in mtp_by_depth.iter().enumerate() {
+                    if c.committed > 0 {
+                        let total = c.draft + c.target + c.logits + c.recovery;
+                        println!("mtp_depth={} calls={} proposed={} accepted={} committed={} proposal_ms={:.2} target_ms={:.2} logits_ms={:.2} recovery_ms={:.2} ms_per_token={:.3}", i+1, c.calls, c.proposed, c.accepted, c.committed, ms(c.draft), ms(c.target), ms(c.logits), ms(c.recovery), ms(total)/c.committed as f64);
+                    }
+                }
             }
             println!("mtp_record={} hits={mtp_record_hits}", execution.mtp_record);
             for (kind, c) in ["full", "reject", "history_full", "history_reject"]
