@@ -1113,7 +1113,7 @@ fn weighted_decode_matches_exact_division() {
             for tiles in [48, 256] {
                 let mut parts = [0; 256];
                 let jobs = weighted_decode(&counts, tiles, workers, &mut parts);
-                assert_eq!(jobs, parts.iter().sum());
+                assert_eq!(jobs, parts.iter().sum::<u32>());
                 for (n, p) in counts.into_iter().zip(parts) {
                     let expected = if n == 0 {
                         0

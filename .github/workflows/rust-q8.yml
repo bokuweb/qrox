@@ -6,6 +6,10 @@ on:
         description: Compare 2-bit and 4-bit proposals using the public Qwen4 Q6 output matrix
         type: boolean
         default: false
+      mtp_dual:
+        description: Alternate two-position VNNI and baseline on EPYC
+        type: boolean
+        default: false
       mtp_depth:
         description: Compare fixed and adaptive MTP depths on seeded synthetic GGUF
         type: boolean
@@ -49,7 +53,7 @@ jobs:
             cargo test --release --locked --bin qrox coarse::draft2 -- --include-ignored --nocapture --test-threads=1
             exit 0
           fi
-          if [[ "${{ inputs.mtp_depth }}" == true ]]; then
+          if [[ "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true ]]; then
             grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo || exit 0
             export RUSTFLAGS="-C target-cpu=native"
             cargo build --release --locked --bin qrox
@@ -58,7 +62,14 @@ jobs:
             model="$dir/synthetic-00001-of-00002.gguf"
             python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
             export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
-            for mode in plain fixed1 live1 live3 fixed3 fixed5 adaptive liveauto coarse3 coarse1 coarseauto coarseprobe two1 twomix1 twoboth1 twoshared1 two3 twoboth3; do
+            modes=(plain fixed1 live1 live3 fixed3 fixed5 adaptive liveauto coarse3 coarse1 coarseauto coarseprobe two1 twomix1 twoboth1 twoshared1 two3 twoboth3)
+            if [[ "${{ inputs.mtp_dual }}" == true ]]; then
+              cargo test --release --locked --lib dual_matches_columns
+              modes=(plain twoboth1 twobothzmm1 twobothzmm1 twoboth1 twoboth1 twobothzmm1)
+            fi
+            for mode in "${modes[@]}"; do
+              export QROX_Q8_TAIL_ROWS=0
+              if [[ "$mode" == twobothzmm1 ]]; then export QROX_Q8_TAIL_ROWS=zmm; fi
               echo "synthetic mode=$mode"
               export QROX_LIVE_MIX=0 QROX_LIVE_COLUMNS=0
               if [[ "$mode" == twomix* || "$mode" == twoboth* ]]; then export QROX_LIVE_MIX=1; fi

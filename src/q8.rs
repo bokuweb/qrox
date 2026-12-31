@@ -485,7 +485,7 @@ pub mod packed {
             }
             #[cfg(target_arch = "x86_64")]
             {
-                *y = reduce6(accumulate512::<1>(r, p))[0];
+                *y = reduce_pairs(accumulate512::<1>(r, p))[0];
             }
         }
         true
@@ -601,12 +601,115 @@ pub mod packed {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[repr(C, align(64))]
+    pub struct Dual {
+        values: [[i8; 32]; 2],
+        correction: [[i32; 8]; 2],
+        scales: [f32; 16],
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn dual(input: &[Block]) -> impl Iterator<Item = Dual> + '_ {
+        assert!(input.len().is_multiple_of(2));
+        let (lo, hi) = input.split_at(input.len() / 2);
+        lo.iter().zip(hi).map(|(a, b)| {
+            let scales = [a.factor(), b.factor()];
+            Dual {
+                values: [a.values, b.values],
+                correction: [lane_correction(&a.values), lane_correction(&b.values)],
+                scales: core::array::from_fn(|i| scales[i / 8]),
+            }
+        })
+    }
+
+    // One position per YMM half, with the signed dot bias paid once at pack time.
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn reduce6<const R: usize>(acc: [[core::arch::x86_64::__m512; 3]; R]) -> [[f32; 6]; R] {
+    fn dual_rows<const R: usize>(w: &[Block], p: &[Dual]) -> [[f32; 2]; R] {
+        use core::arch::x86_64::*;
+        debug_assert_eq!(w.len(), R * p.len());
+        unsafe {
+            let mut acc = [[_mm512_setzero_ps(); 1]; R];
+            for (k, b) in p.iter().enumerate() {
+                let x = _mm512_load_si512(b.values.as_ptr().cast());
+                let bias = _mm512_load_si512(b.correction.as_ptr().cast());
+                let dx = _mm512_load_ps(b.scales.as_ptr());
+                for r in 0..R {
+                    // The caller splits w into exactly R complete rows.
+                    let a = w.get_unchecked(r * p.len() + k);
+                    let v = _mm512_broadcast_i64x4(_mm256_loadu_si256(a.values.as_ptr().cast()));
+                    let u = _mm512_xor_si512(v, _mm512_set1_epi8(-128));
+                    let d = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, u, x));
+                    acc[r][0] = _mm512_fmadd_ps(
+                        d,
+                        _mm512_mul_ps(dx, _mm512_set1_ps(a.factor())),
+                        acc[r][0],
+                    );
+                }
+            }
+            reduce_pairs(acc)
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    pub fn apply_dual<const N: usize>(w: &[Block], p: &[Dual], out: &mut [[f32; N]]) -> bool {
+        if N != 2 || p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
+            return false;
+        }
+        let mut rows = w.chunks_exact(4 * p.len());
+        let mut dst = out.chunks_exact_mut(4);
+        for (r, y) in rows.by_ref().zip(dst.by_ref()) {
+            for (d, v) in y.iter_mut().zip(dual_rows::<4>(r, p)) {
+                d.copy_from_slice(&v);
+            }
+        }
+        for (r, y) in rows
+            .remainder()
+            .chunks_exact(p.len())
+            .zip(dst.into_remainder())
+        {
+            y.copy_from_slice(&dual_rows::<1>(r, p)[0]);
+        }
+        true
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[test]
+    fn dual_matches_columns() {
+        extern crate std;
+        use std::vec::Vec;
+        let blocks = |n: usize, seed: usize| {
+            (0..n)
+                .map(|k| Block {
+                    values: core::array::from_fn(|i| (k * 53 + i * seed + 128) as i8),
+                    scale: (0x2300u16 + (k * 71 % 5000) as u16).to_le_bytes(),
+                })
+                .collect::<Vec<_>>()
+        };
+        for k in [1, 63, 64, 128] {
+            let x = blocks(2 * k, 31);
+            let w = blocks(11 * k, 97);
+            let mut a = [[0.; 2]; 11];
+            let mut b = a;
+            assert!(matvec_columns(&w, &x, &mut a));
+            let p: Vec<_> = dual(&x).collect();
+            assert!(apply_dual(&w, &p, &mut b));
+            assert_eq!(
+                a.map(|v| v.map(f32::to_bits)),
+                b.map(|v| v.map(f32::to_bits))
+            );
+            assert!(!apply_dual(&w[1..], &p, &mut b));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn reduce_pairs<const R: usize, const P: usize, const N: usize>(
+        acc: [[core::arch::x86_64::__m512; P]; R],
+    ) -> [[f32; N]; R] {
+        assert_eq!(N, 2 * P);
         use core::arch::x86_64::*;
         unsafe {
             acc.map(|acc| {
-                let mut y = [0.; 6];
+                let mut y = [0.; N];
                 for (pair, v) in y.chunks_exact_mut(2).zip(acc) {
                     let halves = [
                         _mm512_castps512_ps256(v),
@@ -731,7 +834,7 @@ pub mod packed {
                 if PAIRED {
                     finish_pairs(acc, y);
                 } else {
-                    *y = reduce6(acc);
+                    *y = reduce_pairs(acc);
                 }
             }
         }
@@ -781,10 +884,10 @@ pub mod packed {
         let (tiles, tail) = out.as_chunks_mut::<R>();
         let mut rows = w.chunks_exact(p.len() * R);
         for (r, y) in rows.by_ref().zip(tiles) {
-            *y = reduce6(accumulate512::<R>(r, p));
+            *y = reduce_pairs(accumulate512::<R>(r, p));
         }
         for (r, y) in rows.remainder().chunks_exact(p.len()).zip(tail) {
-            *y = reduce6(accumulate512::<1>(r, p))[0];
+            *y = reduce_pairs(accumulate512::<1>(r, p))[0];
         }
         true
     }

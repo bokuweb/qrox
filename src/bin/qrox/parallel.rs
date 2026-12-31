@@ -33,6 +33,7 @@ fn split<T: Send, U: Sync>(
 pub fn tail_policy(value: &str, vnni: bool) -> Option<[usize; 4]> {
     match value {
         "0" => Some([0; 4]),
+        "zmm" if vnni => Some([4, 0, 0, 0]),
         "auto" if vnni => Some([0, 2, 0, 0]),
         "2" if vnni => Some([2; 4]),
         "3" if vnni => Some([3; 4]),
@@ -43,7 +44,7 @@ pub fn tail_policy(value: &str, vnni: bool) -> Option<[usize; 4]> {
 fn short_projection_policy() {
     assert_eq!(tail_policy("auto", true), Some([0, 2, 0, 0]));
     assert_eq!(tail_policy("0", false), Some([0; 4]));
-    for mode in ["auto", "2", "3"] {
+    for mode in ["auto", "2", "3", "zmm"] {
         assert_eq!(tail_policy(mode, false), None);
     }
     assert_eq!(tail_policy("4", true), None);
@@ -2626,6 +2627,13 @@ fn packed_columns<const N: usize>(
 ) -> bool {
     if x.is_empty() || !x.len().is_multiple_of(N) {
         return false;
+    }
+    if rows == 4 && N != 2 {
+        return split(w, x, out, x.len() / N, q8::matvec_columns);
+    }
+    if N == 2 && rows == 4 {
+        let p: Vec<_> = q8::packed::dual(x).collect();
+        return split(w, &p, out, p.len(), q8::packed::apply_dual);
     }
     let p: Vec<_> = q8::packed::pack_columns::<N>(x).collect();
     let kernel = match rows {
