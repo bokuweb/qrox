@@ -7187,7 +7187,13 @@ impl Model {
                 state.record(pos, tile.iter().map(|(x, _)| x[0]));
                 if pos < prompt {
                     state.advance(w, &self.idx, r, &seq[0], end)?;
-                } else if state.pending() >= 64 {
+                } else if state.pending() >= 64
+                    && (!execution.lookup_first
+                        || state.pending() + (prompt + count).saturating_sub(end) > 256)
+                {
+                    // Near the end a copy streak may never need another MTP call.
+                    // Keep at most 256 residuals plus panel padding; propose()
+                    // fills the missing committed prefix on the next lookup miss.
                     // Lookups or pauses postponed the next proposal. Only
                     // positions before this pass are known to be committed.
                     state.advance(w, &self.idx, r, &seq[0], pos)?;

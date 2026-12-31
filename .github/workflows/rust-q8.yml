@@ -193,13 +193,14 @@ jobs:
             if [[ "${{ inputs.mtp_seed }}" == true ]]; then
               cargo test --release --locked --bin qrox mtp_history_tail | grep -E 'mtp_history_tail_respects_conflicts_and_budget .* ok'
               target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-              modes=(plain twodefault1 twoseed1 plain_lookup twohybrid1 twohybrid1 plain_lookup twoseed1 twodefault1 plain_end)
+              modes=(plain twodefault1 twoseed1 plain_lookup twohybrid1 plain_wide twohybridwide1 twohybridwide1 plain_wide twohybrid1 plain_lookup twoseed1 twodefault1 plain_end)
             fi
             for mode in "${modes[@]}"; do
-              export QROX_LOOKUP=0
-              if [[ "$mode" == plain_lookup || "$mode" == twohybrid1 ]]; then export QROX_LOOKUP=1; fi
+              export QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
+              if [[ "$mode" == *wide* ]]; then export QROX_LOOKUP=1 QROX_DRAFT_ADAPTIVE=1; fi
+              if [[ "$mode" == plain_lookup || "$mode" == twohybrid* ]]; then export QROX_LOOKUP=1; fi
               export QROX_MTP_HISTORY_TAIL=0
-              if [[ "$mode" == twoseed1 || "$mode" == twohybrid1 ]]; then export QROX_MTP_HISTORY_TAIL=1; fi
+              if [[ "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then export QROX_MTP_HISTORY_TAIL=1; fi
               export QROX_BORROW_PAIR=0
               if [[ "$mode" == *borrowgate1 ]]; then export QROX_BORROW_PAIR=1; fi
               export QROX_FUSE_GATE2=0
@@ -255,7 +256,7 @@ jobs:
                 fi
               fi
               if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
-              if [[ "$mode" == twodefault1 || "$mode" == twoseed1 || "$mode" == twohybrid1 ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
+              if [[ "$mode" == twodefault1 || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
               if [[ "${{ inputs.mtp_gdn }}" == true ]]; then
                 expected=false
@@ -290,6 +291,7 @@ jobs:
               if [[ "$mode" == *gap3 ]]; then grep -Eq '^mtp_gap_saved_steps=[1-9]' "$dir/$mode.log"; fi
               if [[ "$mode" == two* ]]; then grep -q "mtp_coarse_bits=2" "$dir/$mode.log"; fi
               if [[ "$mode" == coarse* ]]; then grep -Eq '^mtp_coarse_columns=[1-9]' "$dir/$mode.log"; fi
+              if [[ "$mode" == *wide* ]]; then grep -Eq '^lookup .*long_attempts=[1-9]' "$dir/$mode.log"; fi
               grep -E '^(lookup |ple_parallel=|q8_tail_rows=|head_coarse_|mtp_|threads=|blocks=|prefill=|live_mix=|prompt_parallel=)' "$dir/$mode.log"
               grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
               diff -u "$dir/plain.ids" "$dir/$mode.ids"
