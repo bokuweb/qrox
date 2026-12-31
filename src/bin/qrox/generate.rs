@@ -199,6 +199,7 @@ struct Execution {
     adaptive_pause: bool,
     trim_draft: bool,
     trim_head: bool,
+    reject_head: bool,
     trim_columns: bool,
     verify_live: usize,
     live_gdn: bool,
@@ -921,6 +922,7 @@ pub fn run(
         "QROX_DRAFT_HEAD_COLUMNS",
         if short_head_default { "1" } else { "0" },
     )?;
+    let reject_head = flags("QROX_MTP_REJECT_HEAD", "0")?;
     let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
@@ -1618,6 +1620,7 @@ pub fn run(
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             trim_columns: trim_columns[round % trim_columns.len()]
                 && !head_panels[round % head_panels.len()],
+            reject_head: reject_head[round % reject_head.len()],
             trim_head: trim_head[round % trim_head.len()],
             trim_draft: trim_draft[round % trim_draft.len()],
             verify_live: 6,
@@ -6313,7 +6316,7 @@ impl Model {
             };
         }
         Ok(match prefix.len() / 64 {
-            2 => commit_probe(row, width, budget, &self.verify_two(prefix)?),
+            2 => commit_probe(row, width, budget, &self.verify_two(prefix, None)?.0),
             6 => confirm!(6),
             12 => confirm!(12),
             18 => confirm!(18),
@@ -6324,9 +6327,9 @@ impl Model {
         })
     }
 
-    fn verify_two(&self, x: &[qrox::q8::Block]) -> io::Result<[u64; 2]> {
+    fn verify_two(&self, x: &[qrox::q8::Block], draft: Option<u64>) -> io::Result<([u64; 2], usize)> {
         if let Some(head) = &self.coarse {
-            return head.greedy(&self.out.blocks, x);
+            return head.greedy(&self.out.blocks, x).map(|ids| (ids, 0));
         }
         #[cfg(all(
             target_arch = "x86_64",
@@ -6336,9 +6339,12 @@ impl Model {
             target_feature = "fma"
         ))]
         if let Some((panels, true)) = &self.head16 {
-            return crate::parallel::vnni::panel_two(panels, x);
+            return crate::parallel::vnni::panel_two(panels, x).map(|ids| (ids, 0));
         }
-        crate::parallel::trimmed_greedy::<2>(&self.out.blocks, x)
+        if let Some(id) = draft {
+            return crate::parallel::reject_pair(&self.out.blocks, x, id);
+        }
+        crate::parallel::trimmed_greedy::<2>(&self.out.blocks, x).map(|ids| (ids, 0))
     }
 
     fn verify_head<const N: usize>(
@@ -6585,6 +6591,7 @@ impl Model {
         let mut mtp_costs = [MtpCost::default(); 4];
         let mut mtp_committed = 0usize;
         let mut mtp_replayed = 0usize;
+        let mut reject_stats = (0usize, 0usize);
         let mut trimmed_heads = [(0usize, Duration::ZERO); 3];
         let mut extended_head_time = Duration::ZERO;
         let mut extended_calls = 0usize;
@@ -7617,7 +7624,16 @@ impl Model {
                                     .collect();
                                 let mut ids = [0; 6];
                                 match live {
-                                    2 => ids[..2].copy_from_slice(&self.verify_two(&packed)?),
+                                    2 => {
+                                        let draft = execution.reject_head.then(|| {
+                                            let n = if partial { width } else { 6 };
+                                            seq[i][seq[i].len() - (n - 1)]
+                                        });
+                                        let (pair, skipped) = self.verify_two(&packed, draft)?;
+                                        ids[..2].copy_from_slice(&pair);
+                                        reject_stats.0 += usize::from(skipped > 0);
+                                        reject_stats.1 += skipped;
+                                    }
                                     3 => ids[..3].copy_from_slice(
                                         &crate::parallel::trimmed_greedy::<3>(
                                             &self.out.blocks,
@@ -8003,6 +8019,9 @@ impl Model {
             );
         }
         if trace {
+            if execution.reject_head {
+                println!("reject_head_calls={} skipped_rows={}", reject_stats.0, reject_stats.1);
+            }
             for (index, (calls, elapsed)) in trimmed_heads.into_iter().enumerate() {
                 println!(
                     "trimmed_head_width={} calls={calls} total_ms={:.3}",

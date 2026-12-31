@@ -25,7 +25,9 @@ trap 'rm -rf "$dir"' EXIT
   if [[ "${MTP_DEFAULTS:-false}" == true ]]; then
     cargo test --release --locked --bin qrox automatic_live_only_for_profiled_mtp
     target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
-    modes=(plain twoboth1 twodefault1 twodefault1 twoboth1 twoboth1 twodefault1 twodefault1 twoboth1 plain_end)
+    cargo test --release --locked --bin qrox reject_pair_preserves
+    export QROX_DRAFT_TRACE=1
+    modes=(plain twoboth1 twodefault1 twodefaultreject1 twodefaultreject1 twodefault1 twodefaultreject1 twodefault1 twoboth1 plain_end)
   fi
   if [[ "${MTP_ROUTER:-false}" == true ]]; then
     modes=(plain twoboth1 twobothroute1 twobothroute1 twoboth1 twoboth2 twobothroute2 twobothroute2 twoboth2)
@@ -175,8 +177,16 @@ trap 'rm -rf "$dir"' EXIT
       fi
     fi
     if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
-    if [[ "$mode" == twogdn* || "$mode" == twodefault1 || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
+    if [[ "$mode" == twogdn* || "$mode" == twodefault* || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
+    export QROX_MTP_REJECT_HEAD=0
+    if [[ "$mode" == twodefaultreject1 ]]; then export QROX_MTP_REJECT_HEAD=1; fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+    if [[ "$mode" == twodefaultreject1 ]]; then
+      grep '^reject_head_calls=[1-9]' "$dir/$mode.log"
+    fi
+    if [[ "$mode" == twodefault* && "${MTP_DEFAULTS:-false}" == true ]]; then
+      grep '^trimmed_head_width=2 calls=[1-9]' "$dir/$mode.log"
+    fi
     if [[ "${MTP_EXPERTS:-false}" == true && "$mode" == two* ]]; then
       expected=false
       if [[ "$mode" == *split? ]]; then expected=true; fi

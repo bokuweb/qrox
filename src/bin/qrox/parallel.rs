@@ -2273,6 +2273,83 @@ pub fn verify_grouped<const N: usize>(
     verify_tiles(w, width, x, width * 6, q8::matvec6)
 }
 
+// Once another row beats the draft, commit_slice can only emit column zero.
+// The relaxed counter publishes no data. Seeing it late just costs extra work.
+pub fn reject_pair(w: &[Block], x: &[Block], draft: u64) -> std::io::Result<([u64; 2], usize)> {
+    use std::io::ErrorKind;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let width = x.len() / 2;
+    if width == 0 || x.len() != width * 2 || !w.len().is_multiple_of(width) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let count = w.len() / width;
+    if draft >= count as u64 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let start = draft as usize * width;
+    let mut target = [[0.; 2]];
+    if !q8::matvec_columns(&w[start..start + width], x, &mut target) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let threshold = target[0][0];
+    let lost = AtomicBool::new(false);
+    let skipped = AtomicUsize::new(0);
+    const TILE: usize = 256;
+    let mut ids = reduce_tiles::<2, TILE>(count, false, |best, j| {
+        let first = j * TILE;
+        let len = TILE.min(count - first);
+        let tile = &w[first * width..(first + len) * width];
+        let mut rows = [[0.; 2]; TILE];
+        let rows = &mut rows[..len];
+        if lost.load(Relaxed) {
+            // Same accumulation and reduction as column zero of the pair.
+            if !q8::matvec_prefix::<1, 2>(tile, &x[..width], rows) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            skipped.fetch_add(len, Relaxed);
+            return check_rows(best, first, rows);
+        }
+        if !q8::matvec_columns(tile, x, rows) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let next = check_rows(best, first, rows)?;
+        let (score, id) = next[0];
+        if score > threshold || (score == threshold && id < draft) {
+            lost.store(true, Relaxed);
+        }
+        Ok(next)
+    })?;
+    if lost.into_inner() {
+        if ids[0] == draft {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        ids[1] = 0;
+    }
+    Ok((ids, skipped.into_inner()))
+}
+
+#[test]
+fn reject_pair_preserves_accepted_and_corrected_ids() {
+    let block = |v| Block { scale: 0x3c00u16.to_le_bytes(), values: [v; 32] };
+    let mut w = vec![block(1); 1027];
+    w[1] = block(2);
+    w[1025] = block(3);
+    w[1026] = block(-128);
+    let x = [block(1), block(-1)];
+    let reference = trimmed_greedy::<2>(&w, &x).unwrap();
+    assert_eq!(reference, [1025, 1026]);
+    assert_eq!(reject_pair(&w, &x, 1025).unwrap(), (reference, 0));
+    let (ids, skipped) = reject_pair(&w, &x, 0).unwrap();
+    assert_eq!(ids, [reference[0], 0]);
+    if !active() {
+        assert_eq!(skipped, 1027 - 256);
+    }
+    w[1] = block(3);
+    assert_eq!(reject_pair(&w, &x, 1).unwrap(), ([1, 1026], 0));
+    assert_eq!(reject_pair(&w, &x, 1025).unwrap().0, [1, 0]);
+    assert!(reject_pair(&w, &x, 1027).is_err());
+}
+
 // A trimmed DFlash proposal still needs the first rejected token's score.
 pub fn trimmed_greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64; N]> {
     if !(2..=5).contains(&N) || x.is_empty() || !x.len().is_multiple_of(N) {
