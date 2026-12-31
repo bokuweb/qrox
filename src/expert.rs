@@ -81,6 +81,35 @@ pub unsafe extern "C" fn qrox_pair_plan(
     out: *mut crate::Span,
     partners: *mut u32,
 ) -> u32 {
+    plan::<2>(rows, tokens, worker, workers, ids, out, partners)
+}
+
+/// # Safety
+/// Same buffers as qrox_pair_plan. Each additional slot occupies one byte
+/// starting at the low byte. Slots after the leader are always nonzero.
+/// A lone leader keeps the original sentinel 64.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_group_plan(
+    rows: u32,
+    tokens: u32,
+    worker: u32,
+    workers: u32,
+    ids: *const i32,
+    out: *mut crate::Span,
+    partners: *mut u32,
+) -> u32 {
+    plan::<4>(rows, tokens, worker, workers, ids, out, partners)
+}
+
+unsafe fn plan<const LIMIT: u32>(
+    rows: u32,
+    tokens: u32,
+    worker: u32,
+    workers: u32,
+    ids: *const i32,
+    out: *mut crate::Span,
+    partners: *mut u32,
+) -> u32 {
     if !matches!(rows, 512 | 1024 | 2048)
         || !(2..=8).contains(&tokens)
         || workers == 0
@@ -91,19 +120,28 @@ pub unsafe extern "C" fn qrox_pair_plan(
     }
     let len = tokens * 8;
     let mut pending = [64u8; 256];
-    let mut partner = [64u8; 64];
+    let mut partner = [64u32; 64];
     for slot in 0..len {
         let id = *ids.add(slot as usize);
         if !(0..256).contains(&id) {
             continue;
         }
-        let prev = &mut pending[id as usize];
-        if *prev == 64 {
-            *prev = slot as u8
+        let leader = &mut pending[id as usize];
+        if *leader == 64 {
+            *leader = slot as u8;
         } else {
-            partner[*prev as usize & 63] = slot as u8;
-            partner[slot as usize & 63] = *prev;
-            *prev = 64;
+            let group = &mut partner[*leader as usize & 63];
+            if *group == 64 {
+                *group = slot;
+            } else if *group < 256 {
+                *group |= slot << 8;
+            } else {
+                *group |= slot << 16;
+            }
+            if LIMIT == 2 || *group >= 65536 {
+                *leader = 64;
+            }
+            partner[slot as usize & 63] = u32::MAX;
         }
     }
     let units = rows / 16 * len;
@@ -112,11 +150,16 @@ pub unsafe extern "C" fn qrox_pair_plan(
     let mut base = 0;
     let mut count = 0;
     for slot in 0..len {
-        let other = partner[slot as usize & 63] as u32;
-        if other < slot {
+        let other = partner[slot as usize & 63];
+        if other == u32::MAX {
             continue;
         }
-        let width = if other == 64 { 1 } else { 2 };
+        let width = match other {
+            64 => 1,
+            0..=255 => 2,
+            256..=65535 => 3,
+            _ => 4,
+        };
         let next = base + rows / 16 * width;
         let start = begin.saturating_sub(base) / width * 16;
         let end = (limit.min(next) - base) / width * 16;
@@ -158,6 +201,44 @@ pub unsafe extern "C" fn qrox_q6_pair_fold(
         q6::matvec_two_refs::<2, 2, 4, 4, false, true>(weights, [&*x.cast(), &*x2.cast()], dst)
     } else {
         q6::matvec_two_refs::<8, 2, 4, 4, false, true>(weights, [&*x.cast(), &*x2.cast()], dst)
+    }
+}
+
+/// # Safety
+/// Each of the n input pointers covers blocks Q8_K values. Each output
+/// covers rows floats and is exclusive. Weights cover rows*blocks*210 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn qrox_q6_group(
+    w: *const u8,
+    x: *const *const Input,
+    y: *const *mut f32,
+    rows: usize,
+    blocks: usize,
+    n: usize,
+) -> bool {
+    if !q6::HAS_CENTERED || !(1..=2048).contains(&rows) {
+        return false;
+    }
+    unsafe fn run<const K: usize, const N: usize, const M: usize>(
+        w: *const u8,
+        x: *const *const Input,
+        y: *const *mut f32,
+        rows: usize,
+    ) -> bool {
+        let inputs = core::array::from_fn(|i| &*(*x.add(i)).cast::<[Input; K]>());
+        let outputs = core::array::from_fn(|i| core::slice::from_raw_parts_mut(*y.add(i), rows));
+        q6::matvec_two_refs::<K, N, M, 4, false, true>(
+            core::slice::from_raw_parts(w, rows * K * 210),
+            inputs,
+            outputs,
+        )
+    }
+    match (blocks, n) {
+        (2, 3) => run::<2, 3, 6>(w, x, y, rows),
+        (2, 4) => run::<2, 4, 8>(w, x, y, rows),
+        (8, 3) => run::<8, 3, 6>(w, x, y, rows),
+        (8, 4) => run::<8, 4, 8>(w, x, y, rows),
+        _ => false,
     }
 }
 
@@ -291,6 +372,54 @@ fn pairs_cover_every_line_once() {
                         for r in span.start / 16..span.end / 16 {
                             hits[slot as usize][r as usize] += 1;
                         }
+                    }
+                }
+            }
+            assert!(hits[..tokens as usize * 8]
+                .iter()
+                .flatten()
+                .all(|&n| n == 1));
+        }
+    }
+}
+
+#[test]
+fn group_plan_covers_masked_and_repeated_slots() {
+    for tokens in 2..=8 {
+        let ids: [i32; 64] =
+            core::array::from_fn(|i| if i % 13 == 0 { -1 } else { (i % 8) as i32 });
+        for workers in [1, 3, 4, 31, 32, 127, 256] {
+            let mut hits = [[0u8; 32]; 64];
+            for worker in 0..workers {
+                let mut spans = [crate::Span::default(); 64];
+                let mut groups = [64; 64];
+                let n = unsafe {
+                    qrox_group_plan(
+                        512,
+                        tokens,
+                        worker,
+                        workers,
+                        ids.as_ptr(),
+                        spans.as_mut_ptr(),
+                        groups.as_mut_ptr(),
+                    )
+                };
+                for (span, mut rest) in spans.iter().zip(groups).take(n as usize) {
+                    let mut slot = span.slot;
+                    let mut width = 1;
+                    loop {
+                        assert!(slot < tokens * 8 && width <= 4);
+                        assert_eq!(ids[slot as usize], ids[span.slot as usize]);
+                        for r in span.start / 16..span.end / 16 {
+                            hits[slot as usize][r as usize] += 1;
+                        }
+                        if rest == 64 || rest == 0 {
+                            break;
+                        }
+                        assert!(rest & 255 > slot && ids[slot as usize] >= 0);
+                        slot = rest & 255;
+                        rest >>= 8;
+                        width += 1;
                     }
                 }
             }

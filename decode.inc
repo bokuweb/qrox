@@ -8,7 +8,8 @@ if (ith==0 && ne00==512 && ne01==2048 && ne02==256 &&
 const char * rust_mode = ne12 <= 8 ? getenv("QROX_RUST_EXPERT") : NULL;
 const bool rust_all = rust_mode && !strcmp(rust_mode, "1");
 const bool rust_pair_all = rust_mode && !strcmp(rust_mode, "56-pair-all");
-const bool rust_pair_down = rust_mode && !strcmp(rust_mode, "56-pair-down");
+const bool rust_group = rust_mode && !strcmp(rust_mode, "56-group");
+const bool rust_pair_down = rust_group || (rust_mode && !strcmp(rust_mode, "56-pair-down"));
 const bool rust_pair_fold = rust_pair_down ? ne00 == 512 : rust_mode && !strcmp(rust_mode, "56-pair-fold");
 const bool rust_pair = rust_pair_down || rust_pair_fold || rust_pair_all || (rust_mode && !strcmp(rust_mode, "56-pair"));
 const bool rust_panel = rust_pair || (rust_mode && !strcmp(rust_mode, "56-panel"));
@@ -34,10 +35,11 @@ if (
         nb01 == ggml_row_size(type, ne00) && nb0 == sizeof(float) && !params->use_ref;
     if (pairing) {
         extern uint32_t qrox_pair_plan(uint32_t,uint32_t,uint32_t,uint32_t,const int32_t *,struct qrox_span *,uint32_t *);
+        extern uint32_t qrox_group_plan(uint32_t,uint32_t,uint32_t,uint32_t,const int32_t *,struct qrox_span *,uint32_t *);
         int32_t routes[64];
         for (int i=0; i<ne12*8; ++i)
             memcpy(routes+i, (const char *) ids->data + (i/8)*ids->nb[1] + (i%8)*ids->nb[0], sizeof(int32_t));
-        count = qrox_pair_plan(ne01, ne12, ith, nth, routes, spans, partners);
+        count = (rust_group ? qrox_group_plan : qrox_pair_plan)(ne01, ne12, ith, nth, routes, spans, partners);
     } else
 #endif
     count = qrox_plan(ne01, ne12, ith, nth, spans);
@@ -89,6 +91,34 @@ if (
         if (rust_dots && (type == GGML_TYPE_Q6_K || ((rust_all || rust_56) && type == GGML_TYPE_Q5_K) || (rust_all && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ4_XS))) &&
                 nb01 == ggml_row_size(type, ne00) && nb0 == sizeof(float)) {
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__)
+            if (pairing && partners[j] >= 256) {
+                // A nonzero upper byte denotes a third or fourth input.
+                const int n = partners[j] >= 65536 ? 4 : 3;
+                _Alignas(64) unsigned char extra[3][2368] = {0};
+                const void * xs[4] = { scratch };
+                float * ys[4] = { out+s.start };
+                GGML_ASSERT(ggml_row_size(GGML_TYPE_Q8_K, ne00) <= sizeof(extra[0]));
+                for (int a=1; a<n; ++a) {
+                    const int index = (partners[j] >> (8*(a-1))) & 255;
+                    const int token = index/8, route = index%8;
+                    const float * vector = (const float *) ((const char *)src1->data + token*nb12 + (route%ne11)*nb11);
+                    from_float(vector, extra[a-1], ne00);
+                    xs[a] = extra[a-1];
+                    ys[a] = (float *) ((char *)dst->data + route*nb1 + token*nb2) + s.start;
+                }
+                extern bool qrox_q6_group(const void *,const void *const *,float *const *,size_t,size_t,size_t);
+                if (qrox_q6_group(weights+s.start*nb01,xs,ys,s.end-s.start,ne00/256,n)) {
+                    static atomic_int seen_group[2];
+                    const int down = ne00 == 512;
+                    if (!atomic_load_explicit(&seen_group[down], memory_order_relaxed) &&
+                        !atomic_exchange_explicit(&seen_group[down], 1, memory_order_relaxed))
+                        fprintf(stderr, "QROX_Q6_GROUP active %s\n", down ? "down" : "gate-up");
+                    continue;
+                }
+                for (int a=1; a<n; ++a)
+                    for (uint32_t r=s.start; r<s.end; ++r)
+                        type_traits_cpu[type].vec_dot(ne00, ys[a]+(r-s.start), 0, weights+r*nb01, 0, xs[a], 0, 1);
+            }
             if (pairing && partners[j] < 64) {
                 const int t2 = partners[j]/8, slot2 = partners[j]%8;
                 const float * input2 = (const float *) ((const char *)src1->data + t2*nb12 + (slot2%ne11)*nb11);

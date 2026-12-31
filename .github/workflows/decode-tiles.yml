@@ -6,6 +6,10 @@ on:
         description: Compare Qwen Q5 paired Expert projections on EPYC
         type: boolean
         default: false
+      q6_group:
+        description: Compare groups of up to four Q6 inputs against pairs on EPYC
+        type: boolean
+        default: false
       q6_down:
         description: Fold only the Q6 down projection with recorded Qwen routes
         type: boolean
@@ -37,11 +41,13 @@ jobs:
             PROFILE_PAIR_Q5=1 bash benches/q6_pair.sh
             exit 0
           fi
-          if [[ "${{ inputs.q6_pair }}" == true || "${{ inputs.q6_replay }}" == true || "${{ inputs.q6_down }}" == true ]]; then
+          if [[ "${{ inputs.q6_pair }}" == true || "${{ inputs.q6_replay }}" == true || "${{ inputs.q6_down }}" == true || "${{ inputs.q6_group }}" == true ]]; then
             grep -q 'AMD EPYC' /proc/cpuinfo || exit 0
             RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --lib folded_pair_matches_old | grep -E 'folded_pair_matches_old .* ok'
             RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --lib two_blocks_preserve_scales_and_row_order
-            if [[ "${{ inputs.q6_down }}" == true ]]; then
+            if [[ "${{ inputs.q6_group }}" == true ]]; then
+              PROFILE_PAIR_REPLAY=1 PROFILE_GROUP=1 bash benches/q6_pair.sh
+            elif [[ "${{ inputs.q6_down }}" == true ]]; then
               PROFILE_PAIR_REPLAY=1 PROFILE_PAIR_DOWN=1 bash benches/q6_pair.sh
             else
               if [[ "${{ inputs.q6_replay }}" == true ]]; then export PROFILE_PAIR_REPLAY=1; fi

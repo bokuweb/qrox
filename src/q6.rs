@@ -1145,7 +1145,7 @@ pub(crate) fn matvec_two_refs<
     if !matches!(C, 0 | 2 | 4) {
         return false;
     }
-    if !matches!(N, 2 | 3 | 5 | 6)
+    if !matches!(N, 2..=6)
         || M != 2 * N
         || !matches!(K, 2 | 8)
         || y.iter().any(|r| r.len() != y[0].len())
