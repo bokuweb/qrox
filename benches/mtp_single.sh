@@ -33,6 +33,12 @@ compare_combined=${QROX_COMPARE_MTP_COMBINED:-0}
 compare_join=${QROX_COMPARE_MTP_JOIN:-0}
 compare_q6_two=${QROX_COMPARE_MTP_Q6_TWO:-0}
 compare_mixed=${QROX_COMPARE_MTP_MIXED:-0}
+compare_q8=${QROX_COMPARE_MTP_Q8:-0}
+case "$compare_q8" in
+    0) ;;
+    tasks|zmm) compare_mixed=1 ;;
+    *) echo 'QROX_COMPARE_MTP_Q8 expects tasks or zmm' >&2; exit 2 ;;
+esac
 if [[ $compare_mixed == 1 ]]; then compare_q6_two=1; fi
 if [[ $compare_join == 1 || $compare_q6_two == 1 ]]; then compare_combined=1; fi
 if [[ $compare_combined == 1 ]]; then
@@ -88,7 +94,7 @@ run_mode() (
         case "$mode" in
             mtp_cut_gate_pair_split) export QROX_MTP_Q6_TWO=gate ;;
             mtp_cut_down_pair_split) export QROX_MTP_Q6_TWO=down ;;
-            mtp_cut_both_pair_split|mtp_cut_q5*_pair_split) export QROX_MTP_Q6_TWO=both ;;
+            mtp_cut_both_pair_split|mtp_cut_q8*_pair_split|mtp_cut_q5*_pair_split) export QROX_MTP_Q6_TWO=both ;;
         esac
         if [[ $mode == mtp_cut*pair_split || $mode == mtp_cut_window_split ]]; then
             export QROX_GDN_INPUT_PAIR=1
@@ -183,7 +189,20 @@ run_mode() (
     case $mode in record_seed|record_both|record_both_wide) export QROX_MTP_RECORD=1 ;; esac
     case $mode in lookup*|hybrid*) export QROX_LOOKUP=1 ;; esac
     case $mode in *_wide) export QROX_DRAFT_ADAPTIVE=1 ;; esac
+    if [[ $compare_q8 != 0 ]]; then
+        export QROX_Q8_TASKS=2 QROX_GDN_PAIR_ROWS=0 QROX_Q8_TAIL_ROWS=0
+        if [[ $mode =~ ^mtp_cut_q8tasks([148])_pair_split$ ]]; then export QROX_Q8_TASKS=${BASH_REMATCH[1]}; fi
+        if [[ $mode =~ ^mtp_cut_q8zmm(8[124])_pair_split$ ]]; then export QROX_GDN_PAIR_ROWS=${BASH_REMATCH[1]}; fi
+    fi
     "$bin" "$model" --generate "$prompt" > "$dir/log"
+    if [[ $compare_q8 != 0 ]]; then
+        grep -x "q8_tasks=$QROX_Q8_TASKS" "$dir/log"
+        if [[ $mode == mtp* ]]; then
+            calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/log")
+            (( calls > 0 ))
+            grep -q "^gdn_pair_rows=$QROX_GDN_PAIR_ROWS input_calls=$((30*calls)) output_calls=$((30*calls)) direct_calls=$((60*calls)) " "$dir/log"
+        fi
+    fi
     grep '^seq=0 ids=' "$dir/log" > "$dir/out"
     [[ $(wc -l < "$dir/out") -eq 1 ]]
     if [[ $compare_mixed == 1 ]]; then
@@ -469,6 +488,14 @@ if [[ $compare_join == 1 ]]; then
                 mtp_cut_local_split mtp_cut_serial_split mtp_cut_shared_split mtp_cut_tail_split mtp_cut_pair_split mtp plain; do
         run_mode "$mode"
     done
+    exit 0
+fi
+if [[ $compare_q8 != 0 ]]; then
+    variants=(1 4 8 8 4 1)
+    if [[ $compare_q8 == zmm ]]; then variants=(81 82 84 84 82 81); fi
+    for mode in plain mtp mtp_cut_both_pair_split; do run_mode "$mode"; done
+    for v in "${variants[@]}"; do run_mode "mtp_cut_q8${compare_q8}${v}_pair_split"; done
+    for mode in mtp_cut_both_pair_split mtp plain; do run_mode "$mode"; done
     exit 0
 fi
 if [[ $compare_mixed == 1 ]]; then
