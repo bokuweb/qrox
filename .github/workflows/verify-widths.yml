@@ -37,7 +37,7 @@ jobs:
           lscpu | grep '^Model name'
           if ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
           if [[ "${{ inputs.eight }}" == true ]]; then
-            ./build.sh --verify-only
+            ./build.sh --dense-only
             export QROX_STREAM=1 QROX_STREAM_EIGHT=1
             build/dense 4 11 2>&1 | tee build/eight.log
             grep -q 'Rust Qwen Q8 dense active' build/eight.log

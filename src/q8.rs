@@ -608,6 +608,7 @@ pub mod packed {
         scales: [f32; 16],
     }
     #[cfg(target_arch = "x86_64")]
+    #[inline]
     pub fn dual(input: &[Block]) -> impl Iterator<Item = Dual> + '_ {
         assert!(input.len().is_multiple_of(2));
         let (lo, hi) = input.split_at(input.len() / 2);

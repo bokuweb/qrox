@@ -524,7 +524,9 @@ fn stream_layout<
         let count = if K == 2 { 2 } else { 1 };
         let n = y.len() / count * count;
         let (rows, tail) = y.split_at_mut(n);
-        let (body, rest) = w.split_at(n * K * 210);
+        let Some((body, rest)) = w.split_at_checked(n * K * 210) else {
+            return false;
+        };
         let bytes = count * K * 210;
         for (index, (tile, dst)) in body
             .chunks_exact(bytes)

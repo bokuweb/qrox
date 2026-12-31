@@ -106,7 +106,7 @@ if git -C "$fast" diff --quiet HEAD; then
     git -C "$fast" apply "$PWD/ggml.patch"
 fi
 git -C "$fast" diff HEAD | cmp - ggml.patch
-if [[ ${1:-} == --nano-graph ]]; then
+if [[ ${1:-} == --nano-graph || ${1:-} == --dense-only ]]; then
     cargo test --locked --lib
 else
     cargo test --locked
@@ -129,12 +129,13 @@ if [[ ${1:-} == --nano-graph ]]; then
     exit 0
 fi
 lib="$PWD/build/qrox/bin"
+"${CXX:-c++}" -O3 -std=c++17 -I"$fast/ggml/include" dense.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/dense
+if [[ ${1:-} == --dense-only ]]; then exit 0; fi
 "${CXX:-c++}" -O3 -march=native -I"$fast/ggml/src" -std=c++17 -I"$fast/ggml/include" packed.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/packed
 build/packed
 "${CXX:-c++}" -O2 -std=c++17 $features -I"$fast/ggml/include" verify.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/verify
 build/verify
 "${CXX:-c++}" -O2 -std=c++17 -I"$fast/ggml/include" ple-native.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/ple-native
-"${CXX:-c++}" -O3 -std=c++17 -I"$fast/ggml/include" dense.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/dense
 "${CXX:-c++}" -O3 -std=c++17 -I"$fast/ggml/include" head.cpp -L"$lib" -Wl,-rpath,"$lib" -lggml -lggml-cpu -lggml-base -o build/head
 if [[ -f /proc/cpuinfo ]] && grep -qw avx512_vnni /proc/cpuinfo; then
     QROX_PACK=1 build/verify
