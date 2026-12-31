@@ -8,7 +8,7 @@ if (ith==0 && ne00==512 && ne01==2048 && ne02==256 &&
 const char * rust_mode = ne12 <= 8 ? getenv("QROX_RUST_EXPERT") : NULL;
 const bool rust_all = rust_mode && !strcmp(rust_mode, "1");
 const bool rust_pair_all = rust_mode && !strcmp(rust_mode, "56-pair-all");
-const bool rust_group = rust_mode && !strcmp(rust_mode, "56-group");
+const bool rust_group = rust_mode && !strcmp(rust_mode, "56-group-down");
 const bool rust_pair_down = rust_group || (rust_mode && !strcmp(rust_mode, "56-pair-down"));
 const bool rust_pair_fold = rust_pair_down ? ne00 == 512 : rust_mode && !strcmp(rust_mode, "56-pair-fold");
 const bool rust_pair = rust_pair_down || rust_pair_fold || rust_pair_all || (rust_mode && !strcmp(rust_mode, "56-pair"));
@@ -39,7 +39,7 @@ if (
         int32_t routes[64];
         for (int i=0; i<ne12*8; ++i)
             memcpy(routes+i, (const char *) ids->data + (i/8)*ids->nb[1] + (i%8)*ids->nb[0], sizeof(int32_t));
-        count = (rust_group ? qrox_group_plan : qrox_pair_plan)(ne01, ne12, ith, nth, routes, spans, partners);
+        count = (rust_group && ne00 == 512 ? qrox_group_plan : qrox_pair_plan)(ne01, ne12, ith, nth, routes, spans, partners);
     } else
 #endif
     count = qrox_plan(ne01, ne12, ith, nth, spans);
@@ -94,7 +94,7 @@ if (
             if (pairing && partners[j] >= 256) {
                 // A nonzero upper byte denotes a third or fourth input.
                 const int n = partners[j] >= 65536 ? 4 : 3;
-                _Alignas(64) unsigned char extra[3][2368] = {0};
+                _Alignas(64) unsigned char extra[3][640] = {0};
                 const void * xs[4] = { scratch };
                 float * ys[4] = { out+s.start };
                 GGML_ASSERT(ggml_row_size(GGML_TYPE_Q8_K, ne00) <= sizeof(extra[0]));
@@ -108,11 +108,10 @@ if (
                 }
                 extern bool qrox_q6_group(const void *,const void *const *,float *const *,size_t,size_t,size_t);
                 if (qrox_q6_group(weights+s.start*nb01,xs,ys,s.end-s.start,ne00/256,n)) {
-                    static atomic_int seen_group[2];
-                    const int down = ne00 == 512;
-                    if (!atomic_load_explicit(&seen_group[down], memory_order_relaxed) &&
-                        !atomic_exchange_explicit(&seen_group[down], 1, memory_order_relaxed))
-                        fprintf(stderr, "QROX_Q6_GROUP active %s\n", down ? "down" : "gate-up");
+                    static atomic_int seen_group;
+                    if (!atomic_load_explicit(&seen_group, memory_order_relaxed) &&
+                        !atomic_exchange_explicit(&seen_group, 1, memory_order_relaxed))
+                        fprintf(stderr, "QROX_Q6_GROUP active down\n");
                     continue;
                 }
                 for (int a=1; a<n; ++a)

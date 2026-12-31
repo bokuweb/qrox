@@ -3,6 +3,7 @@ use super::{json, peak_rss_bytes, post_json, Command, Instant, Result, Server, T
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 
+const GROUP_DOWN: &str = "QROX_Q6_GROUP active down";
 const PAIR5: &str = "QROX_Q5_PAIR active";
 const FOLD: &str = "QROX_Q6_PAIR_FOLD active";
 const PAIR: &str = "QROX_Q6_PAIR active";
@@ -20,6 +21,7 @@ fn log_paths(reader: impl BufRead) -> std::io::Result<Value> {
         let line = String::from_utf8_lossy(&line);
         eprintln!("{line}");
         for marker in [
+            GROUP_DOWN,
             FOLD,
             PAIR,
             PAIR5,
@@ -248,6 +250,7 @@ pub(crate) fn run() -> Result<()> {
         match std::env::var("QROX_PROBE_Q6_PAIR").as_deref() {
             Ok("1") => Some("qrox-pair"),
             Ok("all") => Some("qrox-pair-all"),
+            Ok("group") => Some("qrox-group-down"),
             Ok("down") => Some("qrox-pair-down"),
             Ok("fold") => Some("qrox-pair-fold"),
             _ => None,
@@ -340,7 +343,9 @@ pub(crate) fn run() -> Result<()> {
                 } else {
                     cmd.env(
                         "QROX_RUST_EXPERT",
-                        if variant == "qrox-pair-down" {
+                        if variant == "qrox-group-down" {
+                            "56-group-down"
+                        } else if variant == "qrox-pair-down" {
                             "56-pair-down"
                         } else if variant == "qrox-pair-fold" {
                             "56-pair-fold"
@@ -466,6 +471,7 @@ fn pair_observed(markers: &Value, variant: &str) -> bool {
             .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)))
     };
     match variant {
+        "qrox-group-down" => seen(PAIR) && seen(GROUP_DOWN),
         "qrox-pair-down" => seen(PAIR) && seen(FOLD),
         "qrox-pair-fold" => seen(FOLD),
         "qrox-pair-all" => seen(PAIR) && seen(PAIR5),
@@ -499,5 +505,19 @@ fn pair_requires_execution() {
     assert!(pair_observed(
         &log_paths(format!("{FOLD}\n{PAIR}").as_bytes()).unwrap(),
         "qrox-pair-down"
+    ));
+}
+
+#[test]
+fn group_requires_both_projections() {
+    for marker in [GROUP_DOWN, PAIR, FOLD, "QROX_RUST_EXPERT=56-group-down"] {
+        assert!(!pair_observed(
+            &log_paths(marker.as_bytes()).unwrap(),
+            "qrox-group-down"
+        ));
+    }
+    assert!(pair_observed(
+        &log_paths(format!("{PAIR}\n{GROUP_DOWN}").as_bytes()).unwrap(),
+        "qrox-group-down"
     ));
 }

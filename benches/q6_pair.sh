@@ -29,8 +29,8 @@ fi
 if [[ ${PROFILE_GROUP:-0} == 1 ]]; then
     [[ $q == 6 ]]
     base=56-pair-down
-    paired=56-group
-    marker="QROX_Q6_GROUP active gate-up"
+    paired=56-group-down
+    marker="QROX_Q6_PAIR active"
 fi
 pools=(256 32)
 width=8
@@ -63,7 +63,7 @@ for pool in "${pools[@]}"; do
         f=build/pair-$pool-$i
         QROX_RUST_EXPERT=$mode build/profile-pair "${1:-4}" "${2:-96}" >"$f" 2>"$f.err" || { cat "$f.err"; exit 1; }
         if [[ $mode == "$paired" ]]; then grep -q "$marker" "$f.err"; fi
-        if [[ $mode == 56-group ]]; then grep -q "QROX_Q6_GROUP active down" "$f.err"; fi
+        if [[ $mode == 56-group-down ]]; then grep -q "QROX_Q6_GROUP active down" "$f.err"; fi
         if [[ $mode == 56-pair-down ]]; then grep -q "QROX_Q6_PAIR active" "$f.err"; fi
         if [[ $mode != ggml ]]; then
             diff <(cut -d, -f1-4,7 build/pair-$pool-1) <(cut -d, -f1-4,7 "$f")

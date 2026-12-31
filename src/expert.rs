@@ -236,8 +236,6 @@ pub unsafe extern "C" fn qrox_q6_group(
     match (blocks, n) {
         (2, 3) => run::<2, 3, 6>(w, x, y, rows),
         (2, 4) => run::<2, 4, 8>(w, x, y, rows),
-        (8, 3) => run::<8, 3, 6>(w, x, y, rows),
-        (8, 4) => run::<8, 4, 8>(w, x, y, rows),
         _ => false,
     }
 }
@@ -283,6 +281,37 @@ fn folded_pair_matches_old() {
                 out.map(f32::to_bits)
             };
             assert_eq!(run(qrox_q6_pair), run(qrox_q6_pair_fold));
+            if blocks == 2 {
+                let xs = [11, 0, 16, 6].map(|i| &inputs[i] as *const Input);
+                for n in [3, 4] {
+                    let mut out = [[f32::NAN; 5]; 4];
+                    let ys = out.each_mut().map(|v| v.as_mut_ptr());
+                    unsafe {
+                        assert!(qrox_q6_group(
+                            w.as_ptr(),
+                            xs.as_ptr(),
+                            ys.as_ptr(),
+                            5,
+                            blocks,
+                            n
+                        ));
+                        for i in 0..n {
+                            let mut reference = [0f32; 5];
+                            assert!(qrox_q6_panel(
+                                w.as_ptr(),
+                                xs[i],
+                                reference.as_mut_ptr(),
+                                5,
+                                blocks
+                            ));
+                            assert_eq!(out[i].map(f32::to_bits), reference.map(f32::to_bits));
+                        }
+                    }
+                    if n == 3 {
+                        assert!(out[3].iter().all(|f| f.is_nan()));
+                    }
+                }
+            }
         }
     }
 }
