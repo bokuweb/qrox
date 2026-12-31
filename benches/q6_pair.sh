@@ -20,14 +20,25 @@ if [[ ${PROFILE_PAIR_FOLD:-0} == 1 ]]; then
     paired=56-pair-fold
     marker="QROX_Q6_PAIR_FOLD active"
 fi
-for pool in 256 32; do
+pools=(256 32)
+width=8
+if [[ ${PROFILE_PAIR_REPLAY:-0} == 1 ]]; then
+    pools=(six ledger)
+elif [[ -n ${PROFILE_EIGHT:-} ]]; then
+    pools=(eight)
+fi
+for pool in "${pools[@]}"; do
+    case $pool in
+        six) export PROFILE_SIX=profiles/m1-qwen4/six.routes; width=6 ;;
+        ledger) unset PROFILE_SIX; export PROFILE_EIGHT=profiles/m1-qwen4/ledger.routes; width=8 ;;
+    esac
     if [[ $pool == 32 ]]; then export PROFILE_HOT=1; else unset PROFILE_HOT; fi
     # Compare every element outside of timed runs. No repack buffer is installed.
     ref=$(mktemp -d)
     for mode in ggml "$base"; do
         QROX_Q6=1 PROFILE_REFERENCE="$ref" PROFILE_WRITE=1 QROX_RUST_EXPERT=$mode build/profile-pair "${1:-4}" 24 >/dev/null
         for k in 512 2048; do
-            for b in 1 8; do test -s "$ref/ref_q${q}_K_${k}_$b"; done
+            for b in 1 "$width"; do test -s "$ref/ref_q${q}_K_${k}_$b"; done
         done
         strict=0
         if [[ $mode == "$base" ]]; then strict=1; fi
@@ -43,7 +54,7 @@ for pool in 256 32; do
         if [[ $mode != ggml ]]; then
             diff <(cut -d, -f1-4,7 build/pair-$pool-1) <(cut -d, -f1-4,7 "$f")
         fi
-        grep -E ',(1|8),' "$f" | sed "s/^/pair_profile pool=$pool mode=$mode /"
+        grep -E "^q${q}_K,[0-9]+,(1|$width)," "$f" | sed "s/^/pair_profile pool=$pool mode=$mode /"
         i=$((i+1))
     done
 done

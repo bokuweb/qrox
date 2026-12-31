@@ -172,9 +172,11 @@ int main(int argc,char **argv) {
         if(routes.empty() || (strcmp(value,"4") && strcmp(value,"6") && strcmp(value,"8"))) return 2;
         prompt_k=atoi(value);
     }
-    if(getenv("PROFILE_FIVE") && getenv("PROFILE_SIX")) return 2;
-    if(getenv("PROFILE_FIVE")) replay_width=5;
-    if(const char *path=getenv(replay_width==5 ? "PROFILE_FIVE" : "PROFILE_SIX")) {
+    // Validate the same stride used for warmup and timed rows.
+    const char *five=getenv("PROFILE_FIVE"), *six=getenv("PROFILE_SIX"), *eight=getenv("PROFILE_EIGHT");
+    if((five!=nullptr)+(six!=nullptr)+(eight!=nullptr)>1) return 2;
+    replay_width=five ? 5 : six ? 6 : (eight || getenv("PROFILE_PAIR")) ? 8 : 6;
+    if(const char *path=five ? five : six ? six : eight) {
         if(!load_routes(path,replay,8*replay_width,0) || getenv("PROFILE_CONCENTRATED")) {
             fprintf(stderr,"Invalid or conflicting decode fixture %s\n",path);
             return 2;
@@ -186,7 +188,6 @@ int main(int argc,char **argv) {
     auto *pool=ggml_threadpool_new(&params);
     puts("type,k,b,threads,median_us,p95_us,checksum,verified_max_abs");
     if (getenv("PROFILE_PAIR")) {
-        replay_width=8;
         const auto type=getenv("PROFILE_PAIR_Q5") ? GGML_TYPE_Q5_K : GGML_TYPE_Q6_K;
         run(type,2048,512,nth,reps,pool);
         run(type,512,2048,nth,reps,pool);
