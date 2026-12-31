@@ -256,7 +256,7 @@ struct Model {
     head: Mix,
     out: Matrix,
     coarse: Option<crate::coarse::Head>,
-    mtp_coarse: Option<crate::coarse::Head>,
+    mtp_coarse: Option<crate::coarse::Proposal>,
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512vnni",
@@ -848,9 +848,12 @@ pub fn run(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
-    let [mtp_coarse] = flags("QROX_MTP_COARSE", "0")?
-        .try_into()
-        .map_err(|_| invalid())?;
+    let mtp_coarse = match std::env::var("QROX_MTP_COARSE").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => 0,
+        Ok("1") => 4,
+        Ok("2") => 2,
+        _ => return Err(invalid()),
+    };
     let use_mtp = mtp_draft.iter().any(|&n| n > 0);
     if use_mtp && (six || mtp_path.is_none() || learned.contains(&true)) {
         return Err(io::Error::new(
@@ -1505,7 +1508,7 @@ pub fn run(
         }
         // The proposal head must never replace the target head. A limited
         // vocabulary already uses a smaller scan, so skip packing in that case.
-        if mtp_coarse
+        if mtp_coarse != 0
             && !head_panel
             && mtp > 0
             && model.mtp_coarse.is_none()
@@ -1514,12 +1517,10 @@ pub fn run(
         {
             let start = Instant::now();
             let head = pool
-                .install(|| {
-                    crate::coarse::Head::pack(&model.out.blocks, crate::coarse::Bound::Draft)
-                })
+                .install(|| crate::coarse::Proposal::pack(&model.out.blocks, mtp_coarse == 2))
                 .ok_or_else(invalid)?;
             println!(
-                "mtp_coarse_pack_ms={:.2} mtp_coarse_bytes={}",
+                "mtp_coarse_pack_ms={:.2} mtp_coarse_bytes={} mtp_coarse_bits={mtp_coarse}",
                 start.elapsed().as_secs_f64() * 1e3,
                 head.bytes()
             );

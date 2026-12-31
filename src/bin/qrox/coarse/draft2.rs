@@ -1,0 +1,272 @@
+//! Two-bit shortlist for MTP proposals only. Each byte stores one weight
+//! from four consecutive dot-product groups in the same row.
+use super::*;
+const K: usize = 128;
+#[repr(C, align(64))]
+struct Tile {
+    data: [[u8; 128]; B],
+    scales: [[[u8; 2]; 16]; B],
+}
+impl Tile {
+    fn pack(w: &[Block]) -> Self {
+        let mut t = Self {
+            data: [[0; 128]; B],
+            scales: [[[0; 2]; 16]; B],
+        };
+        for (r, row) in w.chunks_exact(B).enumerate() {
+            for (b, block) in row.iter().enumerate() {
+                t.scales[b][r] = block.scale;
+                for (i, &v) in block.values.iter().enumerate() {
+                    let bin = (v as u8 ^ 128) >> 6;
+                    t.data[b][i / 16 * 64 + r * 4 + i % 4] |= bin << (2 * (i / 4 % 4));
+                }
+            }
+        }
+        t
+    }
+    #[cfg(any(
+        test,
+        not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))
+    ))]
+    fn reference(&self, x: &[Block]) -> [f32; 16] {
+        std::array::from_fn(|r| {
+            let mut sum = 0f32;
+            for (b, a) in x.iter().enumerate() {
+                let mut dot = 0;
+                for (i, &v) in a.values.iter().enumerate() {
+                    let bin = (self.data[b][i / 16 * 64 + r * 4 + i % 4] >> (2 * (i / 4 % 4))) & 3;
+                    dot += (2 * bin as i32 - 3) * v as i32;
+                }
+                sum = (dot as f32).mul_add(q8::half(a.scale) * q8::half(self.scales[b][r]), sum);
+            }
+            sum
+        })
+    }
+    #[inline]
+    fn score(&self, x: &[Block], bias: &[i32; B]) -> [f32; 16] {
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "f16c",
+            target_feature = "fma"
+        )))]
+        {
+            let _ = bias;
+            self.reference(x)
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512vnni",
+            target_feature = "f16c",
+            target_feature = "fma"
+        ))]
+        // SAFETY: each 64-byte group is aligned by Tile and each scale row holds
+        // sixteen halves. The caller validates the input length before dispatch.
+        unsafe {
+            use std::arch::x86_64::*;
+            let mask = _mm512_set1_epi8(3);
+            let mut acc = _mm512_setzero_ps();
+            for (b, a) in x.iter().enumerate() {
+                let mut dots = _mm512_setzero_si512();
+                for g in 0..2 {
+                    let w = _mm512_load_si512(self.data[b].as_ptr().add(g * 64).cast());
+                    macro_rules! group {
+                        ($i:literal) => {{
+                            let p = a
+                                .values
+                                .as_ptr()
+                                .add(g * 16 + 4 * $i)
+                                .cast::<i32>()
+                                .read_unaligned();
+                            let v = _mm512_and_si512(_mm512_srli_epi32::<{ 2 * $i }>(w), mask);
+                            dots = _mm512_dpbusd_epi32(dots, v, _mm512_set1_epi32(p));
+                        }};
+                    }
+                    group!(0);
+                    group!(1);
+                    group!(2);
+                    group!(3);
+                }
+                // The common factor 32 in {-96,-32,32,96} does not affect ranks.
+                let centered =
+                    _mm512_add_epi32(_mm512_add_epi32(dots, dots), _mm512_set1_epi32(bias[b]));
+                let d = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[b].as_ptr().cast()));
+                acc = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(centered),
+                    _mm512_mul_ps(d, _mm512_set1_ps(q8::half(a.scale))),
+                    acc,
+                );
+            }
+            let mut out = [0.; 16];
+            _mm512_storeu_ps(out.as_mut_ptr(), acc);
+            out
+        }
+    }
+}
+fn bias(x: &[Block]) -> [i32; B] {
+    std::array::from_fn(|i| -3 * x[i].values.iter().map(|&v| v as i32).sum::<i32>())
+}
+pub(crate) struct Shortlist {
+    tiles: Vec<Tile>,
+    calls: AtomicUsize,
+}
+impl Shortlist {
+    pub fn pack(w: &[Block]) -> Option<Self> {
+        if w.is_empty() || !w.len().is_multiple_of(B * 16) {
+            return None;
+        }
+        Some(Self {
+            tiles: w.par_chunks_exact(B * 16).map(Tile::pack).collect(),
+            calls: 0.into(),
+        })
+    }
+    pub fn bytes(&self) -> usize {
+        std::mem::size_of_val(&self.tiles[..])
+    }
+    pub fn take_stats(&self) -> [usize; 3] {
+        let n = self.calls.swap(0, Relaxed);
+        [n, n * K.min(self.tiles.len() * 16), 0]
+    }
+    pub fn propose(&self, w: &[Block], x: &[Block]) -> std::io::Result<u64> {
+        if x.len() != B || w.len() != self.tiles.len() * 16 * B {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let bias = bias(x);
+        let grain = self.tiles.len().div_ceil(4 * rayon::current_num_threads());
+        let compare = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+        let mut best: Vec<_> = self
+            .tiles
+            .par_chunks(grain)
+            .enumerate()
+            .flat_map_iter(|(piece, tiles)| {
+                let mut rows = Vec::with_capacity(2 * K);
+                let mut floor = f32::NEG_INFINITY;
+                for (i, t) in tiles.iter().enumerate() {
+                    for (r, v) in t.score(x, &bias).into_iter().enumerate() {
+                        if v >= floor {
+                            rows.push((v, (piece * grain + i) * 16 + r));
+                            if rows.len() == 2 * K {
+                                floor = rows.select_nth_unstable_by(K - 1, compare).1 .0;
+                                rows.truncate(K);
+                            }
+                        }
+                    }
+                }
+                rows
+            })
+            .collect();
+        if best.len() > K {
+            best.select_nth_unstable_by(K - 1, compare);
+            best.truncate(K);
+        }
+        self.calls.fetch_add(1, Relaxed);
+        best.par_iter()
+            .with_min_len(16)
+            .map(|&(_, id)| {
+                let mut y = [0.];
+                q8::matvec(&w[id * B..][..B], x, &mut y);
+                (y[0], id)
+            })
+            .filter(|v| v.0.is_finite())
+            .min_by(compare)
+            .map(|v| v.1 as u64)
+            .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
+    }
+}
+
+#[test]
+fn packed_scores_and_selection() {
+    let mut rng = 1u32;
+    let mut block = || Block {
+        scale: 0x1800u16.to_le_bytes(),
+        values: std::array::from_fn(|_| {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 24) as i8
+        }),
+    };
+    let w: Vec<_> = (0..B * 1024).map(|_| block()).collect();
+    let x = &w[B * 937..][..B];
+    let head = Shortlist::pack(&w).unwrap();
+    for t in &head.tiles {
+        assert_eq!(t.score(x, &bias(x)), t.reference(x));
+    }
+    assert_eq!(head.propose(&w, x).unwrap(), 937);
+    assert!(head.propose(&w, &x[1..]).is_err());
+    assert!(head.propose(&w[1..], x).is_err());
+    assert_eq!(head.take_stats(), [1, K, 0]);
+    assert_eq!(
+        head.propose(
+            &w,
+            &[Block {
+                scale: [0; 2],
+                values: [0; 32]
+            }; B]
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+#[ignore = "requires QROX_Q8_OUTPUT, optional QROX_Q8_INPUTS"]
+fn profile_real_proposals() {
+    let read = |path: std::ffi::OsString| {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes.len() % (34 * B), 0);
+        bytes
+            .chunks_exact(34)
+            .map(|b| Block {
+                scale: [b[0], b[1]],
+                values: std::array::from_fn(|i| b[i + 2] as i8),
+            })
+            .collect::<Vec<_>>()
+    };
+    let w = read(std::env::var_os("QROX_Q8_OUTPUT").unwrap());
+    assert_eq!(w.len(), 248320 * B);
+    let inputs = if let Some(path) = std::env::var_os("QROX_Q8_INPUTS") {
+        read(path)
+    } else {
+        let mut seed = 42u32;
+        (0..32 * B)
+            .map(|_| Block {
+                scale: 0x1800u16.to_le_bytes(),
+                values: std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as i8
+                }),
+            })
+            .collect()
+    };
+    let n = inputs.len() / B;
+    assert!(n > 0);
+    let four = Proposal::pack(&w, false).unwrap();
+    let two = Proposal::pack(&w, true).unwrap();
+    let mut times = [vec![], vec![], vec![]];
+    let mut hits = [0; 3];
+    for (i, x) in inputs.chunks_exact(B).enumerate() {
+        let mut ids = [0; 3];
+        for j in 0..3 {
+            let k = (i + j) % 3;
+            let start = std::time::Instant::now();
+            ids[k] = match k {
+                0 => crate::parallel::greedy::<1>(&w, x).unwrap()[0],
+                1 => four.propose(&w, x).unwrap(),
+                _ => two.propose(&w, x).unwrap(),
+            };
+            times[k].push(start.elapsed().as_micros());
+        }
+        for k in 0..3 {
+            hits[k] += usize::from(ids[0] == ids[k]);
+        }
+    }
+    let median = times.map(|mut t| {
+        t.sort_unstable();
+        t[n / 2]
+    });
+    println!("proposal_rows={n} full_four_two_us={median:?} matches={hits:?} four_bytes={} two_bytes={} four_stats={:?} two_stats={:?}",four.bytes(),two.bytes(),four.take_stats(),two.take_stats());
+}

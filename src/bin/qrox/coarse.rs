@@ -335,3 +335,36 @@ mod tests {
         });
     }
 }
+
+mod draft2;
+pub(crate) enum Proposal {
+    Four(Head),
+    Two(draft2::Shortlist),
+}
+impl Proposal {
+    pub fn pack(w: &[Block], two: bool) -> Option<Self> {
+        if two {
+            draft2::Shortlist::pack(w).map(Self::Two)
+        } else {
+            Head::pack(w, Bound::Draft).map(Self::Four)
+        }
+    }
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Four(h) => h.bytes(),
+            Self::Two(h) => h.bytes(),
+        }
+    }
+    pub fn take_stats(&self) -> [usize; 3] {
+        match self {
+            Self::Four(h) => h.take_stats(),
+            Self::Two(h) => h.take_stats(),
+        }
+    }
+    pub fn propose(&self, w: &[Block], x: &[Block]) -> std::io::Result<u64> {
+        match self {
+            Self::Four(h) => Ok(h.greedy::<1>(w, x)?[0]),
+            Self::Two(h) => h.propose(w, x),
+        }
+    }
+}

@@ -2,6 +2,10 @@ name: Rust CPU kernels
 on:
   workflow_dispatch:
     inputs:
+      mtp_shortlist:
+        description: Compare 2-bit and 4-bit proposals using the public Qwen4 Q6 output matrix
+        type: boolean
+        default: false
       mtp_depth:
         description: Compare fixed and adaptive MTP depths on seeded synthetic GGUF
         type: boolean
@@ -35,6 +39,16 @@ jobs:
       - name: Test native Rust kernels and compare to pinned ggml
         run: |
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.mtp_shortlist }}" == true ]]; then
+            grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo || exit 0
+            export RUSTFLAGS="-C target-cpu=native" RAYON_NUM_THREADS=4
+            export QROX_Q8_OUTPUT="$RUNNER_TEMP/head.q8"
+            curl -fsSL --retry 3 --range 28229460064-28769804383 --max-filesize 540344320 \
+              -o "$QROX_Q8_OUTPUT" 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf'
+            echo "c0bd8d532ca57258b513c9319e69cbdb4e0c712213e18c830cceca0ce0b3d29b  $QROX_Q8_OUTPUT" | sha256sum -c -
+            cargo test --release --locked --bin qrox coarse::draft2 -- --include-ignored --nocapture --test-threads=1
+            exit 0
+          fi
           if [[ "${{ inputs.mtp_depth }}" == true ]]; then
             grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo || exit 0
             export RUSTFLAGS="-C target-cpu=native"
@@ -44,7 +58,7 @@ jobs:
             model="$dir/synthetic-00001-of-00002.gguf"
             python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
             export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
-            for mode in plain fixed1 live1 live3 fixed3 fixed5 adaptive liveauto coarse3 coarse1 coarseauto coarseprobe; do
+            for mode in plain fixed1 live1 live3 fixed3 fixed5 adaptive liveauto coarse3 coarse1 coarseauto coarseprobe two1 two3; do
               echo "synthetic mode=$mode"
               if [[ "$mode" != plain ]]; then
                 export QROX_MTP="$model"
@@ -52,6 +66,7 @@ jobs:
                 if [[ "$mode" == coarse* ]]; then
                   export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_MTP_COARSE=1
                 fi
+                if [[ "$mode" == two* ]]; then export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_MTP_COARSE=2; fi
                 if [[ "$mode" == live* ]]; then export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1; fi
                 if [[ "$mode" == adaptive || "$mode" == *auto ]]; then
                   export QROX_MTP_ADAPTIVE=1 QROX_MTP_DRAFT=5
@@ -62,6 +77,7 @@ jobs:
                 fi
               fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+              if [[ "$mode" == two* ]]; then grep -q "mtp_coarse_bits=2" "$dir/$mode.log"; fi
               if [[ "$mode" == coarse* ]]; then grep -Eq '^mtp_coarse_columns=[1-9]' "$dir/$mode.log"; fi
               grep -E '^(mtp_|threads=)' "$dir/$mode.log"
               grep '^seq=0 ids=' "$dir/$mode.log" > "$dir/$mode.ids"
