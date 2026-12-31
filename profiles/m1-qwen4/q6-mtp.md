@@ -468,3 +468,31 @@ M1 Pro、実モデル UD-Q6_K、4スレッド、story 9入力・64生成。
 入力準備を含む畳み込みは18%短縮したが全体の約2%で、生成速度の改善は確認できなかった。
 入力バッファの要素数は層あたり36,864個の f32（144 KiB）削減。
 同一プロセスのピークは12,129 MiB。プロセス単位のメモリ差は未測定。既定は無効のまま。
+
+### DFlash2 の検証上限
+
+同じ M1 Pro、4スレッド、Q6、story 9入力・64出力。
+RadixArk DFlash2 の下書きは6位置のまま、信頼度で絞った本体の検証と確定を
+さらに最大3位置に制限する。各試行は通常生成、A、B、B、A、通常生成の順。
+表は各2回の平均。初回の試行はメジャーフォルトが多いため分けて記載。
+
+|試行|A 信頼度のみ tok/s|B 最大3位置 tok/s|
+|---|---:|---:|
+|初回|17.43|19.35|
+|再測定|18.16|18.92|
+|外部ID照合あり|18.83|19.01|
+
+最終試行は全6回で標準 llama.cpp の64 IDと一致。A→B で検証は32→34回、
+処理位置は85→78、検証経由の確定はともに58個。平均の本体時間は2496→2439 ms、
+下書き353→374 ms、語彙203→215 ms、復元25→24 ms。通常生成は17.76と20.24 tok/s。
+全体の差は小さく、MTP の先行測定を下回るため既定は変更しない。
+
+```sh
+QROX_THREADS=4 QROX_PREDICT=64 QROX_QSA_FLASH_INPUTS=1 QROX_MMAP_Q8=1 \
+QROX_DFLASH_VOCAB=8192 QROX_DFLASH_SPARSE=1 QROX_DFLASH_MTP_EXPERTS=1 \
+QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_PROFILE_MTP_EXPERTS=1 \
+QROX_GDN_INPUT_PAIR=1 QROX_GDN_PREFIX=1 QROX_FUSE_GATE2=1 QROX_BORROW_PAIR=1 \
+QROX_PROFILE_GDN_PAIR=1 QROX_COMPARE_DFLASH_CAP3=1 \
+QROX_EXPECT_IDS=profiles/m1-qwen4/story-q6-greedy.ids \
+bash benches/dflash_single.sh "$model" "$draft" profiles/m1-qwen4/story.ids
+```

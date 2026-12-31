@@ -224,6 +224,7 @@ struct Execution {
     skip_weak_first: bool,
     adaptive_pause: bool,
     trim_draft: bool,
+    dflash_cap3: bool,
     trim_head: bool,
     reject_head: bool,
     probe_head: bool,
@@ -1037,6 +1038,7 @@ pub fn run(
     }
     let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
+    let dflash_cap3 = flags("QROX_DFLASH_CAP3", "0")?;
     let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
     let skip_weak_first = flags("QROX_DFLASH_SKIP_FIRST", "0")?;
     let margin_guard = flags("QROX_DRAFT_MARGIN", "0")?;
@@ -1866,6 +1868,7 @@ pub fn run(
             probe_head: reject_head && probe_head[round % probe_head.len()],
             trim_head: trim_head[round % trim_head.len()],
             trim_draft: trim_draft[round % trim_draft.len()],
+            dflash_cap3: mtp == 0 && learned && dflash_cap3[round % dflash_cap3.len()],
             verify_live: 6,
             live_gdn: live_gdn[round % live_gdn.len()],
             live_qsa: live_qsa[round % live_qsa.len()],
@@ -4338,7 +4341,7 @@ fn draft_trim_never_commits_uncomputed_outputs() {
     for strong in 0..=5 {
         let mut margins = [0.; 5];
         margins[..strong].fill(1.);
-        for budget in 4..=6 {
+        for budget in 1..=6 {
             let live = draft_live(margins, budget);
             assert_eq!(live, [2, 2, 3, 4, 6, 6][strong].min(budget));
             for miss in 0..=5 {
@@ -7949,7 +7952,10 @@ impl Model {
                 && execution.grouped
                 && crate::parallel::active()
             {
-                budget = draft_live(margins, budget);
+                // Keep the six-row draft and rollback journal. Limit both
+                // the target computation and the number of commit slots.
+                let cap = if execution.dflash_cap3 { budget.min(3) } else { budget };
+                budget = draft_live(margins, cap);
                 tile_execution.verify_live = budget;
                 if trace {
                     println!("draft_live={budget}");
