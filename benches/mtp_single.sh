@@ -24,9 +24,10 @@ compare_pair=${QROX_COMPARE_MTP_PAIR_HEAD:-0}
 compare_groups=${QROX_COMPARE_MTP_GROUP_SPLIT:-0}
 compare_end=${QROX_COMPARE_MTP_END:-0}
 compare_projection=${QROX_COMPARE_GDN_PROJECTION:-0}
+compare_wide=${QROX_COMPARE_GDN_WIDE:-0}
 compare_backoff=${QROX_COMPARE_MTP_BACKOFF:-0}
 check_mtp=0
-if [[ $compare_backoff == 1 || $compare_projection == 1 || $compare_end == 1 || $compare_groups == 1 || $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
+if [[ $compare_wide == 1 || $compare_backoff == 1 || $compare_projection == 1 || $compare_end == 1 || $compare_groups == 1 || $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
 fi
 run_mode() (
@@ -54,11 +55,15 @@ run_mode() (
                 if [[ $mode == gate* ]]; then export QROX_FUSE_GATE34=1; fi
             fi
             if [[ $mode == reject* ]]; then export QROX_MTP_REJECT_HEAD=1; fi ;;
-        depth1|depth3|adaptive5|backoff5)
+        depth1|depth3|adaptive5|backoff5|copy[34]|direct[34])
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT="${mode: -1}"
             export QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
             export QROX_LIVE_ROUTER=1 QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1
             export QROX_GDN_PREFIX=1 QROX_DRAFT_TRACE=1
+            if [[ $compare_wide == 1 ]]; then
+                export QROX_Q8_TAIL_ROWS=0 QROX_GDN_PAIR_ROWS=0
+                if [[ $mode == copy* ]]; then export QROX_GDN_PREFIX=0; fi
+            fi
             if [[ $mode == adaptive5 ]]; then export QROX_MTP_ADAPTIVE=1; fi
             if [[ $mode == backoff5 ]]; then export QROX_MTP_BACKOFF=1; fi ;;
         mtp_full3|mtp_keep3|mtp_prune3)
@@ -157,6 +162,15 @@ run_mode() (
         echo "mode=$mode output IDs differ from Rust greedy" >&2
         exit 1
     fi
+    if [[ $mode == direct[34] || $mode == copy[34] ]]; then
+        expected=false
+        if [[ $mode == direct* ]]; then expected=true; fi
+        grep -q " gdn_prefix=$expected$" "$dir/log"
+        grep '^mtp_calls=' "$dir/log" | cut -d']' -f1 > "$dir/counts"
+        ref="$dir/accepted-$QROX_MTP_DRAFT"
+        if [[ ! -f $ref ]]; then cp "$dir/counts" "$ref"; fi
+        cmp -s "$ref" "$dir/counts" || { echo "mode=$mode MTP acceptance changed" >&2; exit 1; }
+    fi
     if [[ $mode == pair* || $mode == verify* || $mode == reject* || $mode == gate* ]]; then
         if [[ $mode == gate* ]]; then
             grep -Eq '^fuse_gate34_calls=[1-9]' "$dir/log" || {
@@ -244,6 +258,12 @@ run_mode() (
     grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(backoff_calls=|end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ $compare_wide == 1 ]]; then
+    for mode in plain depth1 copy3 direct3 copy4 direct4 direct4 copy4 direct3 copy3 depth1 plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_backoff == 1 ]]; then
     for mode in plain depth1 depth3 adaptive5 backoff5 backoff5 adaptive5 depth3 depth1 plain; do
         run_mode "$mode"
