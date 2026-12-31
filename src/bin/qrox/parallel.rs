@@ -1259,6 +1259,13 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
         )
     ))]
     if PACK_PREFIX.get() && w.len() >= 32768 && matches!(live, 2 | 3) {
+        #[cfg(target_arch = "x86_64")]
+        if live == 2 {
+            // Keep a single weight stream and precompute signed-dot corrections.
+            let packed: Vec<_> = q8::packed::dual(inputs).collect();
+            assert!(split(w, &packed, out, width, q8::packed::dual_prefix_rows::<1, true>));
+            return;
+        }
         fn run<const N: usize>(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) {
             let packed: Vec<_> = q8::packed::pack_columns::<N>(x).collect();
             assert!(split(

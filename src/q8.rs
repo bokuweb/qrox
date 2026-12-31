@@ -1688,6 +1688,13 @@ mod tests {
             assert!(matvec_prefix::<N, 6>(&w, &x, &mut a));
             assert!(!packed::apply_prefix::<N>(&w[1..], &packed, &mut b));
             assert!(packed::apply_prefix::<N>(&w, &packed, &mut b));
+            #[cfg(target_arch = "x86_64")]
+            if N == 2 {
+                let pairs: std::vec::Vec<_> = packed::dual(&x).collect();
+                let mut c = std::vec![[17.; 6]; rows];
+                assert!(packed::dual_prefix_rows::<1, true>(&w, &pairs, &mut c));
+                assert_eq!(a, c);
+            }
             for (x, y) in a.iter().zip(b) {
                 assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits));
             }
