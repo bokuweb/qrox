@@ -65,6 +65,9 @@ thread_local! {
     pub static TRIM_RESIDUAL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SKIPPED_RESIDUALS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static TRIM_SUFFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static REUSE_MIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static MIX_HITS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    static MIX_BUFFERS: std::cell::Cell<Option<(Vec<f32>, Vec<qrox::q8::Block>)>> = const {std::cell::Cell::new(None)};
     pub static LIVE_MIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static HC_RMS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static MIX_STREAMS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -361,14 +364,17 @@ impl Mix {
             assert!(N >= 1 && N <= 6);
         }
         use rayon::prelude::*;
-        let mut normed = vec![0.; 8192 * N];
-        let mut packed = vec![
-            qrox::q8::Block {
-                scale: [0; 2],
-                values: [0; 32]
-            };
-            256 * N
-        ];
+        // Take ownership before entering Rayon so nested work can use its own buffer.
+        // Both slices are fully overwritten by the stream loop below.
+        let reuse = N == 2 && REUSE_MIX.get();
+        let cached = if reuse { MIX_BUFFERS.take() } else { None };
+        let (mut normed, mut packed) = if let Some(buffers) = cached {
+            MIX_HITS.set(MIX_HITS.get() + 1);
+            buffers
+        } else {
+            let zero = qrox::q8::Block { scale: [0; 2], values: [0; 32] };
+            (vec![0.; 8192 * N], vec![zero; 256 * N])
+        };
         normed
             .par_chunks_mut(2048)
             .zip(packed.par_chunks_mut(64))
@@ -444,7 +450,11 @@ impl Mix {
                 low.as_flattened_mut().as_chunks_mut::<6>().0
             ));
         }
-        self.finish(&normed, &low, true)
+        let result = self.finish(&normed, &low, true);
+        if reuse {
+            MIX_BUFFERS.set(Some((normed, packed)));
+        }
+        result
     }
     #[cfg(feature = "runtime")]
     // A worker owns matching columns across all four streams. Consume the
@@ -1667,11 +1677,19 @@ fn check_prefix_mix(mix: &Mix) {
                     (2, false), (2, true), (3, false), (3, true),
                     (4, false), (4, true), (5, false),
                 ] {
+                    REUSE_MIX.set(true);
+                    MIX_HITS.set(0);
+                    if parallel && n == 2 {
+                        let mut other = x;
+                        other.swap(0, 1);
+                        mix.mix_prefix(&other, n, true);
+                    }
                     DUAL_GATE.set(fused);
                     FUSE_GATE2.set(fused);
                     FUSE_GATE34.set(fused);
                     GATE34_CALLS.set(0);
                     let actual = mix.mix_prefix(&x, n, parallel);
+                    assert_eq!(MIX_HITS.get() > 0, parallel && n == 2);
                     assert_eq!(GATE34_CALLS.get(), usize::from(fused && n > 2));
                     for (a, b) in actual[..n].iter().zip(&full) {
                         assert_eq!(a.inject.map(f32::to_bits), b.inject.map(f32::to_bits));

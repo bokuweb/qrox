@@ -290,10 +290,10 @@ trap 'rm -rf "$dir"' EXIT
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" != true ]]; then
     cargo test --release --locked --bin qrox tail_split_preserves_pair_rows | grep 'tail_split_preserves_pair_rows .* ok'
-    modes=(plain twogdn1 twogdnendcutbothpairsplit1 twogdnendcutdown8bothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutowntailbothpairsplit1
+    modes=(plain twogdn1 twogdnendcutbothpairsplit1 twogdnendcutreusebothpairsplit1 twogdnendcutdown8bothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutowntailbothpairsplit1
            twogdnendcutqueue1bothpairsplit1 twogdnendcutqueue2bothpairsplit1
            twogdnendcutqueue2bothpairsplit1 twogdnendcutqueue1bothpairsplit1
-           twogdnendcutowntailbothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutdown8bothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
+           twogdnendcutowntailbothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutdown8bothpairsplit1 twogdnendcutreusebothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" == true ]]; then
     modes=(plain twogdnendcutbothpairsplit1 twogdnendcutresbothpairsplit1 twogdnendcutmixbothpairsplit1 twogdnendcutrowsbothpairsplit1 twogdnendcutadaptbothpairsplit1 twogdnendconfidence1 twogdnendconfidenceinput1 twogdnendconfidence2 twogdnendconfidencepair2 twogdnendprefix5 twogdnendconfidence5
@@ -474,6 +474,8 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_MTP_DOWN8=0
     if [[ "$mode" == twogdnendcutdown8bothpairsplit1 ]]; then export QROX_MTP_DOWN8=1; fi
     export QROX_MTP_JOIN=routed QROX_MTP_SPLIT_TAIL=0
+    export QROX_REUSE_MIX=0
+    if [[ "$mode" == *reusebothpairsplit1 ]]; then export QROX_REUSE_MIX=1; fi
     export QROX_MTP_LOCAL_PAIR=0 QROX_MTP_QUEUE_LOCAL=0
     if [[ "$mode" == *queue1bothpairsplit1 ]]; then export QROX_MTP_QUEUE_LOCAL=1; fi
     if [[ "$mode" == *queue2bothpairsplit1 ]]; then export QROX_MTP_QUEUE_LOCAL=2; fi
@@ -486,6 +488,7 @@ trap 'rm -rf "$dir"' EXIT
       if [[ "$mode" == *local* ]]; then export QROX_MTP_SHARED_ROWS=2; fi
     fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+    if [[ "$QROX_REUSE_MIX" == 1 ]]; then grep '^mix_reuse_hits=[1-9]' "$dir/$mode.log"; fi
     if [[ "$QROX_DUAL_GATE" == 1 ]]; then grep '^dual_gate_calls=[1-9]' "$dir/$mode.log"; fi
     if [[ "$mode" == twogdnendconfidenceinput1 ]]; then
       calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
