@@ -37,6 +37,7 @@ fn report_usage(phase: &str, a: &libc::rusage, b: &libc::rusage, wall: Duration)
 }
 
 thread_local! {
+    static SKIPPED_INPUTS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     static BORROW_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static BORROW_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
 }
@@ -1010,6 +1011,7 @@ pub fn run(
             "MTP requires --generate and QROX_MTP pointing at a GGUF with blk.40, without DFlash2",
         ));
     }
+    let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
     let mtp = if use_mtp {
         Some(mtp::Weights::load(mtp_path.unwrap())?)
     } else {
@@ -1476,6 +1478,8 @@ pub fn run(
             crate::moe::SHARE_IQ4.set(iq4);
             crate::linear::MIX_STREAMS.set(mix_streams);
             crate::linear::FUSE_GATE.set(gate);
+            crate::linear::TRIM_SUFFIX.set(trim_suffix);
+            SKIPPED_INPUTS.set(0);
             BORROW_PAIR.set(borrow_pair);
             BORROW_CALLS.set(0);
             crate::linear::FUSE_GATE2.set(gate2);
@@ -1928,6 +1932,10 @@ pub fn run(
                 ti.as_secs_f64() * 1e3, to.as_secs_f64() * 1e3
             );
         }
+        if trim_suffix {
+            let skipped: usize = pool.broadcast(|_| SKIPPED_INPUTS.get()).into_iter().sum();
+            println!("mtp_skipped_inputs={skipped}");
+        }
         if borrow_pair {
             let calls: usize = pool.broadcast(|_| BORROW_CALLS.get()).into_iter().sum();
             println!("borrow_pair_calls={calls}");
@@ -2180,14 +2188,17 @@ fn tile_block<A: Attention, const N: usize>(
     let tail = if N == 1 && matches!(schedule, Schedule::Grouped { .. } | Schedule::Tail { .. }) {
         let (groups, tail) = tile.as_chunks_mut::<6>();
         for group in groups {
-            if matches!(
-                schedule,
+            if match schedule {
                 Schedule::Tail {
                     projection_width: 2,
                     ..
-                }
-            ) && BORROW_PAIR.get()
-            {
+                } => BORROW_PAIR.get(),
+                Schedule::Tail {
+                    projection_width: 3..=5,
+                    ..
+                } => crate::linear::TRIM_SUFFIX.get(),
+                _ => false,
+            } {
                 // Each time step owns a disjoint residual. Keep the tile in place
                 // across attention and FFN, including the inactive suffix.
                 let mut rows = group.each_mut().map(|(x, _)| &mut x[0]);
@@ -5902,7 +5913,24 @@ impl Model {
 
         let timer = Instant::now();
         let mut tile: Vec<Position<N>> = Vec::with_capacity(end - pos);
-        for t in pos..end {
+        // Pad the temporal tile locally. Only the live prefix may enter
+        // PLE history, and the row-keyed projection cache must stay coherent.
+        let trim = N == 1
+            && end - pos == 6
+            && (2..6).contains(&execution.verify_live)
+            && execution.mtp > 0
+            && execution.live_ple
+            && execution.reuse
+            && execution.parallel_ple
+            && crate::parallel::active()
+            && ple_cache.is_none()
+            && crate::linear::TRIM_SUFFIX.get();
+        let input_end = if trim {
+            pos + execution.verify_live
+        } else {
+            end
+        };
+        for t in pos..input_end {
             let mut x = [[[0.; 2048]; 4]; N];
             let mut emb = [[0.; 2048]; N];
             for i in 0..N {
@@ -5912,6 +5940,10 @@ impl Model {
                 emb[i] = ple::gather(&self.cfg, &self.tab, table, &row[..=t])?;
             }
             tile.push((x, emb));
+        }
+        if trim {
+            SKIPPED_INPUTS.set(SKIPPED_INPUTS.get() + end - input_end);
+            tile.resize(end - pos, *tile.last().unwrap());
         }
         times[0] += timer.elapsed();
         let schedule_for = |trim_projection: bool| {
@@ -6013,19 +6045,22 @@ impl Model {
                             && execution.reuse
                             && execution.mtp > 0
                             && end - pos == 6
-                            && matches!(execution.verify_live, 2 | 3)
+                            && (matches!(execution.verify_live, 2 | 3) || trim)
                         {
                             states[slot].draft_width = execution.verify_live;
-                            let [a, b, c, ..] = group.each_mut().map(|(x, _)| &mut x[0]);
+                            let [a, b, c, d, e, _] = group.each_mut().map(|(x, _)| &mut x[0]);
                             let state = std::slice::from_mut(&mut states[slot]);
-                            if execution.verify_live == 2 {
-                                self.ple.project_batch(state, [a, b], [&emb[0], &emb[1]]);
-                            } else {
-                                self.ple.project_batch(
-                                    state,
-                                    [a, b, c],
-                                    [&emb[0], &emb[1], &emb[2]],
-                                );
+                            macro_rules! project {
+                                ($($row:ident),+) => {
+                                    self.ple.project_batch(state, [$($row),+], std::array::from_fn(|i| &emb[i]))
+                                }
+                            }
+                            match execution.verify_live {
+                                2 => project!(a, b),
+                                3 => project!(a, b, c),
+                                4 => project!(a, b, c, d),
+                                5 => project!(a, b, c, d, e),
+                                _ => unreachable!(),
                             }
                             continue;
                         }

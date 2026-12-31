@@ -62,6 +62,7 @@ fn rms4_stream_order() {
 }
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub static TRIM_SUFFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static LIVE_MIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static HC_RMS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static MIX_STREAMS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -873,7 +874,19 @@ impl<A: Attention> Linear<A> {
         };
         #[cfg(not(feature = "runtime"))]
         let y = self.attn.step6(caches, &inputs);
-        for i in 0..6 {
+        // A short temporal draft has no consumer for residuals after
+        // projection_width. Independent request tails still use all slots.
+        #[cfg(feature = "runtime")]
+        let rows = match _schedule {
+            Schedule::Tail {
+                projection_width: width @ 2..=5,
+                ..
+            } if caches.len() == 1 && TRIM_SUFFIX.get() => width,
+            _ => 6,
+        };
+        #[cfg(not(feature = "runtime"))]
+        let rows = 6;
+        for i in 0..rows {
             a[i].combine(res[i].borrow_mut(), &y[i]);
         }
         let after_attn = Instant::now();

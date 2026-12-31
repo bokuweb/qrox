@@ -66,6 +66,10 @@ on:
         description: Compare two-bit MTP shortlist depths and Q8 reranking margins on EPYC
         type: boolean
         default: false
+      mtp_suffix:
+        description: Compare trimmed temporal tiles at MTP depths 1 through 4 on EPYC
+        type: boolean
+        default: false
       mtp_depth:
         description: Compare fixed and adaptive MTP depths on seeded synthetic GGUF
         type: boolean
@@ -114,7 +118,7 @@ jobs:
             cargo test --release --locked --bin qrox coarse::draft2 -- --include-ignored --nocapture --test-threads=1
             exit 0
           fi
-          if [[ "${{ inputs.mtp_seed }}" == true || "${{ inputs.mtp_borrow }}" == true || "${{ inputs.mtp_gate2 }}" == true || "${{ inputs.mtp_panel2 }}" == true || "${{ inputs.mtp_first_gap }}" == true || "${{ inputs.mtp_ymm }}" == true || "${{ inputs.mtp_pair }}" == true || "${{ inputs.mtp_gap }}" == true || "${{ inputs.mtp_defaults }}" == true || "${{ inputs.mtp_gdn }}" == true || "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
+          if [[ "${{ inputs.mtp_suffix }}" == true || "${{ inputs.mtp_seed }}" == true || "${{ inputs.mtp_borrow }}" == true || "${{ inputs.mtp_gate2 }}" == true || "${{ inputs.mtp_panel2 }}" == true || "${{ inputs.mtp_first_gap }}" == true || "${{ inputs.mtp_ymm }}" == true || "${{ inputs.mtp_pair }}" == true || "${{ inputs.mtp_gap }}" == true || "${{ inputs.mtp_defaults }}" == true || "${{ inputs.mtp_gdn }}" == true || "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then
             if ! grep -qw avx512_vnni /proc/cpuinfo || { [[ "${{ inputs.mtp_router }}" == "${{ inputs.mtp_ple }}" ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; }; then
               echo "::notice::Skipped MTP benchmark: requires AVX-512 VNNI and EPYC except for individual router or PLE profiles"
               exit 0
@@ -196,7 +200,16 @@ jobs:
               target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
               modes=(plain twodefault1 twoseed1 plain_lookup twohybrid1 plain_wide twohybridwide1 twohybridwide1 plain_wide twohybrid1 plain_lookup twoseed1 twodefault1 plain_end)
             fi
+            if [[ "${{ inputs.mtp_suffix }}" == true ]]; then
+              target/release/qrox "$model" --generate "$dir/input" > "$dir/warmup.log"
+              modes=(plain twogdn1 twogdntrim1 twobothrouteple2 twobothroutepletrim2
+                     twobothrouteple3 twobothroutepletrim3 twobothrouteple4 twobothroutepletrim4
+                     twobothroutepletrim3 twobothrouteple3 twobothroutepletrim2 twobothrouteple2
+                     twogdntrim1 twogdn1 plain_end)
+            fi
             for mode in "${modes[@]}"; do
+              export QROX_TRIM_SUFFIX=0
+              if [[ "$mode" == *trim? ]]; then export QROX_TRIM_SUFFIX=1; fi
               export QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
               if [[ "$mode" == plain_wide || "$mode" == twohybridwide1 ]]; then export QROX_LOOKUP=1 QROX_DRAFT_ADAPTIVE=1; fi
               if [[ "$mode" == plain_lookup || "$mode" == twohybrid* ]]; then export QROX_LOOKUP=1; fi
@@ -224,7 +237,7 @@ jobs:
               if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
               if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi
               if [[ "$mode" == twogdnrow4x1 ]]; then export QROX_GDN_PAIR_ROWS=4; fi
-              if [[ "$mode" == twogdn1 ]]; then unset QROX_GDN_PREFIX; fi
+              if [[ "$mode" == twogdn1 || "$mode" == twogdntrim1 ]]; then unset QROX_GDN_PREFIX; fi
               export QROX_LIVE_PLE=0
               if [[ "$mode" == twoboth*ple* ]]; then export QROX_LIVE_PLE=1; fi
               export QROX_LIVE_ROUTER=0
@@ -262,6 +275,9 @@ jobs:
               if [[ "$mode" == twofull1 ]]; then export QROX_LIVE_GDN=0 QROX_LIVE_QSA=0; fi
               if [[ "$mode" == twogdn* || "$mode" == twodefault1 || "$mode" == twoseed1 || "$mode" == twohybrid* ]]; then unset QROX_BORROW_PAIR QROX_FUSE_GATE2 QROX_LIVE_GDN QROX_LIVE_QSA QROX_LIVE_MIX QROX_LIVE_COLUMNS QROX_LIVE_ROUTER QROX_LIVE_PLE; fi
               target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+              if [[ "$mode" == *trim? ]]; then
+                grep -Eq '^mtp_skipped_inputs=[1-9]' "$dir/$mode.log"
+              fi
               if [[ "${{ inputs.mtp_gdn }}" == true ]]; then
                 expected=false
                 if [[ "$mode" == *gdn* ]]; then expected=true; fi
