@@ -1229,6 +1229,7 @@ pub fn run(
         "0"
     };
     let input_flags = flags("QROX_MTP_TRIM_INPUTS", input_default)?;
+    let residual_flags = flags("QROX_MTP_TRIM_RESIDUAL", "0")?;
     let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
     let auto_gate = gate2_default(pair, &tail_rows);
     let dual_gate = flags("QROX_DUAL_GATE", "0")? == [true];
@@ -1334,6 +1335,7 @@ pub fn run(
     let rounds = threads.len();
     for (round, t) in threads.into_iter().enumerate() {
         let split = auto_split(t, split_eligible, |k| std::env::var_os(k).is_some());
+        let trim_residual = trim_suffix || (use_mtp && residual_flags[round % residual_flags.len()]);
         let trim_inputs = trim_suffix || (use_mtp && input_flags[round % input_flags.len()]);
         let live_split = live_split || split;
         let down8 = live_split && down8_flags[round % down8_flags.len()];
@@ -1707,6 +1709,8 @@ pub fn run(
             crate::linear::MIX_STREAMS.set(mix_streams);
             crate::linear::FUSE_GATE.set(gate);
             crate::linear::TRIM_SUFFIX.set(trim_suffix);
+            crate::linear::TRIM_RESIDUAL.set(trim_residual);
+            crate::linear::SKIPPED_RESIDUALS.set(0);
             crate::moe::LIVE_JOIN.set(live_join);
             crate::moe::LIVE_SHARED_ROWS.set(live_shared);
             crate::moe::LIVE_SPLIT.set(live_split);
@@ -2287,6 +2291,10 @@ pub fn run(
             println!("mtp_group_split={group_split} multi_groups={}", total.groups - total.singletons);
             println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
                 total.calls, total.routes, total.groups, total.singletons, total.dispatch.as_secs_f64()*1e3);
+        }
+        if trim_residual {
+            let skipped: usize = pool.broadcast(|_| crate::linear::SKIPPED_RESIDUALS.get()).into_iter().sum();
+            println!("mtp_skipped_residuals={skipped}");
         }
         if trim_inputs {
             let skipped: usize = pool.broadcast(|_| SKIPPED_INPUTS.get()).into_iter().sum();

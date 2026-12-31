@@ -294,8 +294,8 @@ trap 'rm -rf "$dir"' EXIT
            twogdnendcutowntailbothpairsplit1 twogdnendcuttailbothpairsplit1 twogdnendcutdown8bothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" == true ]]; then
-    modes=(plain twogdnendcutbothpairsplit1 twogdnendcutmixbothpairsplit1 twogdnendconfidence1 twogdnendconfidenceinput1 twogdnendconfidence2 twogdnendconfidencepair2 twogdnendprefix5 twogdnendconfidence5
-           twogdnendconfidence5 twogdnendprefix5 twogdnendconfidencepair2 twogdnendconfidence2 twogdnendconfidenceinput1 twogdnendconfidence1 twogdnendcutmixbothpairsplit1 twogdnendcutbothpairsplit1 plain_end)
+    modes=(plain twogdnendcutbothpairsplit1 twogdnendcutresbothpairsplit1 twogdnendcutmixbothpairsplit1 twogdnendconfidence1 twogdnendconfidenceinput1 twogdnendconfidence2 twogdnendconfidencepair2 twogdnendprefix5 twogdnendconfidence5
+           twogdnendconfidence5 twogdnendprefix5 twogdnendconfidencepair2 twogdnendconfidence2 twogdnendconfidenceinput1 twogdnendconfidence1 twogdnendcutmixbothpairsplit1 twogdnendcutresbothpairsplit1 twogdnendcutbothpairsplit1 plain_end)
   fi
   if [[ "$mixed" == true && "${MTP_DUAL:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DEPTH:-false}" != true && "${MTP_BORROW:-false}" == true ]]; then
     modes=(plain twogdnendcutbothpairsplit1 twogdnendcutreusebothpairsplit1
@@ -350,7 +350,8 @@ trap 'rm -rf "$dir"' EXIT
     export QROX_MTP_TAIL_GAP=0
     export QROX_MTP_SPLIT=0
     if [[ "$mode" == *split? ]]; then export QROX_MTP_SPLIT=1; fi
-    export QROX_TRIM_SUFFIX=0 QROX_MTP_TRIM_INPUTS=0
+    export QROX_TRIM_SUFFIX=0 QROX_MTP_TRIM_INPUTS=0 QROX_MTP_TRIM_RESIDUAL=0
+    if [[ "$mode" == twogdnendcutresbothpairsplit1 ]]; then export QROX_MTP_TRIM_RESIDUAL=1; fi
     if [[ "$mode" == twogdnendconfidenceinput1 ]]; then export QROX_MTP_TRIM_INPUTS=1; fi
     if [[ "$mode" == *trim? ]]; then export QROX_TRIM_SUFFIX=1; fi
     export QROX_LOOKUP=0 QROX_DRAFT_ADAPTIVE=0
@@ -500,6 +501,9 @@ trap 'rm -rf "$dir"' EXIT
     fi
     if [[ "$mode" == twogdnend*split1 ]]; then
       calls=$(awk -F'[= ]' '/^mtp_calls=/{print $2}' "$dir/$mode.log")
+      if [[ "$mode" == twogdnendcutresbothpairsplit1 ]]; then
+        grep "^mtp_skipped_residuals=$((160 * calls))$" "$dir/$mode.log"
+      fi
       if [[ "$mode" == twogdnendcutmixbothpairsplit1 ]]; then
         grep "^head_mix_calls=$calls skipped=$((4 * calls)) " "$dir/$mode.log"
       fi

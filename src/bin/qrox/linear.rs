@@ -62,6 +62,8 @@ fn rms4_stream_order() {
 }
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub static TRIM_RESIDUAL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static SKIPPED_RESIDUALS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static TRIM_SUFFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static LIVE_MIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static HC_RMS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -912,7 +914,10 @@ impl<A: Attention> Linear<A> {
             Schedule::Tail {
                 projection_width: width @ 2..=5,
                 ..
-            } if caches.len() == 1 && TRIM_SUFFIX.get() => width,
+            } if caches.len() == 1 && TRIM_RESIDUAL.get() => {
+                SKIPPED_RESIDUALS.set(SKIPPED_RESIDUALS.get() + 6 - width);
+                width
+            }
             _ => 6,
         };
         #[cfg(not(feature = "runtime"))]

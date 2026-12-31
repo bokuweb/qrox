@@ -19,12 +19,15 @@ case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_
     0,0,0,0)
         case ${QROX_COMPARE_MTP_INPUTS:-0} in
             0) ;;
-            1)
+            1|2)
                 expected=8
                 export QROX_MTP_DRAFT=0,1,1,1,1,1,1,1,1
                 export QROX_MTP_FIRST_PCT=0 QROX_MTP_PREFIX_PCT=0 QROX_MTP_KEEP_PCT=0
                 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
                 export QROX_TRIM_SUFFIX=0 QROX_MTP_TRIM_INPUTS=0,0,1,1,0,1,0,0,1
+                if [[ $QROX_COMPARE_MTP_INPUTS == 2 ]]; then
+                    export QROX_MTP_TRIM_RESIDUAL=$QROX_MTP_TRIM_INPUTS QROX_MTP_TRIM_INPUTS=1
+                fi
                 ;;
             *) exit 2 ;;
         esac
@@ -115,7 +118,9 @@ BEGIN {
     head = ENVIRON["QROX_COMPARE_HEAD_COLUMNS"] == "2"
     split(ENVIRON["QROX_MTP_HEAD_MIX"], mix, ",")
     inputs = ENVIRON["QROX_COMPARE_MTP_INPUTS"] == "1"
+    residual = ENVIRON["QROX_COMPARE_MTP_INPUTS"] == "2"
     split(ENVIRON["QROX_MTP_TRIM_INPUTS"], trim, ",")
+    split(ENVIRON["QROX_MTP_TRIM_RESIDUAL"], skip, ",")
     split(ENVIRON["QROX_MTP_FIRST_PCT"], first, ",")
     split(ENVIRON["QROX_MTP_KEEP_PCT"], keep, ",")
     split(ENVIRON["QROX_MTP_PREFIX_PCT"], prefix, ",")
@@ -177,7 +182,12 @@ head && /^head_mix_calls=/ {
     if (runs && (hc[2] <= 0 || hs[2] != 4 * hc[2] * mix[runs+1])) bad = 1
     if (runs) mixes++
 }
-inputs && /^mtp_calls=/ { split($1, calls, "=") }
+(inputs || residual) && /^mtp_calls=/ { split($1, calls, "=") }
+residual && /^mtp_skipped_residuals=/ {
+    split($1, omitted, "=")
+    if (!skip[runs] || omitted[2] <= 0 || omitted[2] != 160 * calls[2]) bad = 1
+    skips++
+}
 inputs && /^mtp_skipped_inputs=/ {
     split($1, omitted, "=")
     if (!trim[runs] || omitted[2] <= 0 || omitted[2] != 4 * calls[2]) bad = 1
@@ -187,9 +197,10 @@ inputs && /^mtp_skipped_inputs=/ {
 END {
     if (router && (routed != expected || rc != 9)) exit 1
     if (head && mixes != 8) exit 1
+    if (residual && skips != 4) exit 1
     if (inputs && trims != 4) exit 1
     if (check == 5 && (fc != 9 || score_reports != expected || bypass_reports != expected)) exit 1
     if (n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
