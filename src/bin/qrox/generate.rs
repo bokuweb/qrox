@@ -224,6 +224,7 @@ struct Execution {
     skip_weak_first: bool,
     adaptive_pause: bool,
     trim_draft: bool,
+    trim_inputs: bool,
     dflash_cap3: bool,
     trim_head: bool,
     reject_head: bool,
@@ -373,16 +374,29 @@ const LIVE_OPTIONS: [&str; 4] = [
     "QROX_LIVE_COLUMNS",
 ];
 
-// Two-bit MTP wins with live scheduling for one or two fixed proposals on EPYC.
+// The Apple Silicon trial covers one fixed Q6 proposal and four workers.
+fn mac_live_pair(threads: &[usize], drafts: &[usize], q6: bool) -> bool {
+    q6 && drafts == [1] && !threads.is_empty() && threads.iter().all(|&t| t == 4)
+}
+
+#[test]
+fn mac_live_pair_requires_the_measured_configuration() {
+    assert!(mac_live_pair(&[4, 4], &[1], true));
+    assert!(!mac_live_pair(&[4, 8], &[1], true));
+    assert!(!mac_live_pair(&[4], &[2], true));
+    assert!(!mac_live_pair(&[4], &[1], false));
+    assert!(!mac_live_pair(&[4], &[0, 1], true));
+}
+
 // An explicit switch keeps all other switches at their historical defaults.
 fn live_default(
-    amd_vnni: bool,
+    profiled_cpu: bool,
     drafts: &[usize],
     adaptive: &[bool],
     bits: usize,
     configured: impl Fn(&str) -> bool,
 ) -> &'static str {
-    if amd_vnni
+    if profiled_cpu
         && matches!(drafts, [1] | [2])
         && adaptive == [false]
         && bits == 2
@@ -1125,32 +1139,6 @@ pub fn run(
         Ok("2") => 2,
         _ => return Err(invalid()),
     };
-    let live = live_default(
-        NATIVE_VNNI && fixed_default == "1" && mtp_backoff == [false],
-        &mtp_draft,
-        &adaptive_mtp,
-        mtp_coarse,
-        |k| std::env::var_os(k).is_some(),
-    );
-    let [live_gdn, live_qsa, live_mix, live_columns] = LIVE_OPTIONS.map(|k| flags(k, live));
-    let (live_gdn, live_qsa, live_mix, live_columns) =
-        (live_gdn?, live_qsa?, live_mix?, live_columns?);
-    // Keep the original four defaults independent of the newer pair's overrides.
-    let pair = live_pair_default(live, |k| std::env::var_os(k).is_some());
-    let auto_gate = gate2_default(pair, &tail_rows);
-    let dual_gate = flags("QROX_DUAL_GATE", "0")? == [true];
-    let gates2 = flags("QROX_FUSE_GATE2", auto_gate)?;
-    let gates34 = flags("QROX_FUSE_GATE34", "0")?;
-    let borrow_pairs = flags(
-        "QROX_BORROW_PAIR",
-        if gates2.iter().all(|&enabled| enabled) {
-            auto_gate
-        } else {
-            "0"
-        },
-    )?;
-    let live_router = flags("QROX_LIVE_ROUTER", pair)?;
-    let live_ple = flags("QROX_LIVE_PLE", pair)?;
     let use_mtp = mtp_draft.iter().any(|&n| n > 0);
     if use_mtp && (six || mtp_path.is_none() || learned.contains(&true)) {
         return Err(io::Error::new(
@@ -1197,17 +1185,12 @@ pub fn run(
         _ => return Err(invalid()),
     };
     let live_profile = split_controls && flags("QROX_PROFILE_MTP_EXPERTS", "0")? == [true];
-    let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
     let mtp = if use_mtp {
         Some(mtp::Weights::load(mtp_path.unwrap())?)
     } else {
         None
     };
     let lookup = flags("QROX_LOOKUP", "0")?;
-    let gdn_prefix = flags(
-        "QROX_GDN_PREFIX",
-        prefix_default(auto_gate, &gates2, &borrow_pairs, &lookup),
-    )?;
     let threads = std::env::var("QROX_THREADS")
         .unwrap_or_else(|_| "1".into())
         .split(',')
@@ -1220,6 +1203,49 @@ pub fn run(
         .collect::<io::Result<Vec<_>>>()?;
     let start = Instant::now();
     let mut idx = Index::scan(r)?;
+    let mac_pair = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && mac_live_pair(&threads, &mtp_draft, idx.q6_embedding());
+    let live = live_default(
+        (NATIVE_VNNI && fixed_default == "1" || mac_pair) && mtp_backoff == [false],
+        &mtp_draft,
+        &adaptive_mtp,
+        mtp_coarse,
+        |k| std::env::var_os(k).is_some(),
+    );
+    let [live_gdn, live_qsa, live_mix, live_columns] = LIVE_OPTIONS.map(|k| flags(k, live));
+    let (live_gdn, live_qsa, live_mix, live_columns) =
+        (live_gdn?, live_qsa?, live_mix?, live_columns?);
+    // Keep the original four defaults independent of the newer pair's overrides.
+    let pair = live_pair_default(live, |k| std::env::var_os(k).is_some());
+    // PLE already consumes only 2/3 live rows on the automatic Q6
+    // schedule. Avoid touching unrelated n-grams for dummy token padding.
+    let input_default = if pair == "1" && idx.q6_embedding()
+        && std::env::var_os("QROX_TRIM_SUFFIX").is_none()
+    {
+        "1"
+    } else {
+        "0"
+    };
+    let input_flags = flags("QROX_MTP_TRIM_INPUTS", input_default)?;
+    let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
+    let auto_gate = gate2_default(pair, &tail_rows);
+    let dual_gate = flags("QROX_DUAL_GATE", "0")? == [true];
+    let gates2 = flags("QROX_FUSE_GATE2", auto_gate)?;
+    let gates34 = flags("QROX_FUSE_GATE34", "0")?;
+    let borrow_pairs = flags(
+        "QROX_BORROW_PAIR",
+        if gates2.iter().all(|&enabled| enabled) {
+            auto_gate
+        } else {
+            "0"
+        },
+    )?;
+    let live_router = flags("QROX_LIVE_ROUTER", pair)?;
+    let live_ple = flags("QROX_LIVE_PLE", pair)?;
+    let gdn_prefix = flags(
+        "QROX_GDN_PREFIX",
+        prefix_default(auto_gate, &gates2, &borrow_pairs, &lookup),
+    )?;
     // SAFETY: the model file must remain immutable for the lifetime of this command.
     idx.expert_map = Some(std::sync::Arc::new(unsafe {
         memmap2::Mmap::map(r.get_ref())?
@@ -1306,6 +1332,7 @@ pub fn run(
     let rounds = threads.len();
     for (round, t) in threads.into_iter().enumerate() {
         let split = auto_split(t, split_eligible, |k| std::env::var_os(k).is_some());
+        let trim_inputs = trim_suffix || (use_mtp && input_flags[round % input_flags.len()]);
         let live_split = live_split || split;
         let down8 = live_split && down8_flags[round % down8_flags.len()];
         let group_split = if split { 4 } else { group_split };
@@ -1867,6 +1894,7 @@ pub fn run(
             reject_head,
             probe_head: reject_head && probe_head[round % probe_head.len()],
             trim_head: trim_head[round % trim_head.len()],
+            trim_inputs,
             trim_draft: trim_draft[round % trim_draft.len()],
             dflash_cap3: mtp == 0 && learned && dflash_cap3[round % dflash_cap3.len()],
             verify_live: 6,
@@ -2257,7 +2285,7 @@ pub fn run(
             println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
                 total.calls, total.routes, total.groups, total.singletons, total.dispatch.as_secs_f64()*1e3);
         }
-        if trim_suffix {
+        if trim_inputs {
             let skipped: usize = pool.broadcast(|_| SKIPPED_INPUTS.get()).into_iter().sum();
             println!("mtp_skipped_inputs={skipped}");
         }
@@ -6530,7 +6558,10 @@ impl Model {
             && execution.parallel_ple
             && crate::parallel::active()
             && ple_cache.is_none()
-            && crate::linear::TRIM_SUFFIX.get();
+            // Widths 2 and 3 already project just the prefix. Wider
+            // projections need the full suffix-trimming schedule below.
+            && execution.trim_inputs
+            && (execution.verify_live <= 3 || crate::linear::TRIM_SUFFIX.get());
         let input_end = if trim {
             pos + execution.verify_live
         } else {
