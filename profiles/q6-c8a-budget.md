@@ -1888,3 +1888,26 @@ Expert 統計は記録されない。代わりに全提案数と検証回数の�
 gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
   -f mtp_end=true -f mtp_reads=true -f mtp_depth=true -f mtp_borrow=true
 ```
+
+### 共有Expertの担当を固定する実験
+
+[EPYC 9V45、4スレッドの合成比較](https://github.com/bokuweb/qrox/actions/runs/53010391572)。
+Q5_K・Q6_K混在、入力41、出力112。順方向と逆方向の平均。全出力IDが一致。
+EC2の実モデルや標準llama.cppとの比較は含まない。
+
+| 設定 | tok/s | 本体 ms | Expert振り分け・計算 ms |
+|---|---:|---:|---:|
+| qrox 通常 | 10.87 | — | — |
+| MTP 1段 | 15.87 | 5211 | 1317 |
+| 1段、既存の分割処理＋末尾まで検証 | 16.60 | 5208 | 1266 |
+| 上記＋末尾だけ分割 | 16.25 | 5337 | 1306 |
+| 上記＋共有Expertを同じ担当で処理 | 16.38 | 5300 | 1300 |
+
+最後の3条件はいずれも70回中40回採択。既存の分割処理ではドラフト489 ms、
+logits 791 ms、復元65 ms。Expertの時間は本体に含まれる。
+担当を固定しても本体時間が短縮しなかったため、QROX_MTP_LOCAL_PAIR は既定で無効。
+
+```sh
+gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
+  -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true
+```
