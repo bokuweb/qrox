@@ -121,6 +121,7 @@ jobs:
           MTP_DUAL: ${{ inputs.mtp_dual }}
           MTP_EXPERTS: ${{ inputs.mtp_experts }}
           MTP_TAIL_GAP: ${{ inputs.mtp_tail_gap }}
+          MTP_DEPTH: ${{ inputs.mtp_depth }}
           MTP_FIRST_GAP: ${{ inputs.mtp_first_gap }}
           MTP_GAP: ${{ inputs.mtp_gap }}
           MTP_GATE2: ${{ inputs.mtp_gate2 }}

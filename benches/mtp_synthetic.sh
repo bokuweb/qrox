@@ -271,6 +271,11 @@ trap 'rm -rf "$dir"' EXIT
            twogdnendcutz84bothpairsplit1 twogdnendcutz82bothpairsplit1
            twogdnendcutz81bothpairsplit1 twogdnendcutbothpairsplit1 twogdn1 plain_end)
   fi
+  if [[ "$mixed" == true && "${MTP_DEPTH:-false}" == true ]]; then
+    # Keep the normal vocabulary and the same prompt. No repeated-output bias.
+    modes=(plain twogdndepth1 twogdndepth2 twogdndepth3 twogdndepth4 twogdndepth5
+           twogdndepth5 twogdndepth4 twogdndepth3 twogdndepth2 twogdndepth1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
     if [[ "$mixed" == true ]]; then
       export QROX_Q45_TWO=0 QROX_Q45_SHARED_PLANES=0 QROX_Q45_COLUMNS=0
@@ -350,6 +355,7 @@ trap 'rm -rf "$dir"' EXIT
     if [[ "$mode" == twogdnsign1 ]]; then export QROX_GDN_PAIR_ROWS=1; fi
     if [[ "$mode" == twogdnrow2x1 ]]; then export QROX_GDN_PAIR_ROWS=2; fi
     if [[ "$mode" == twogdnrow4x1 ]]; then export QROX_GDN_PAIR_ROWS=4; fi
+    if [[ "$mode" == twogdndepth* ]]; then unset QROX_GDN_PREFIX; fi
     if [[ "$mode" == twogdnfixed* || "$mode" == twogdn1 || "$mode" == twogdntrim1 || "$mode" == twogdn*split1 || "$mode" == twogdnrows1 || "$mode" == twogdnlocal* || "$mode" == twogdnhead* || "$mode" == twogdnend* ]]; then unset QROX_GDN_PREFIX; fi
     export QROX_LIVE_PLE=0
     if [[ "$mode" == twoboth*ple* ]]; then export QROX_LIVE_PLE=1; fi
@@ -483,7 +489,7 @@ trap 'rm -rf "$dir"' EXIT
         grep '^mtp_calls=' "$dir/$mode.log" | cut -d']' -f1
         grep '^mtp_expert_split=' "$dir/$mode.log" | cut -d' ' -f2-5
       } > "$dir/hot_counts"
-      ref="$dir/hot_ref_$QROX_MTP_END"
+      ref="$dir/hot_ref_${QROX_MTP_END}_${QROX_MTP_DRAFT}"
       if [[ ! -f "$ref" ]]; then cp "$dir/hot_counts" "$ref"; fi
       diff -u "$ref" "$dir/hot_counts"
     fi
