@@ -19,6 +19,17 @@ class SixCapture(unittest.TestCase):
             with self.assertRaises(ValueError):
                 extract(lines)
 
+    def test_eight_position_capture(self):
+        shared = bytes(range(8))*8
+        distinct = bytes(range(64))
+        lines = [b"QROX_SIX invalid"] + [b"QROX_EIGHT "+row.hex().encode() for row in (shared, distinct)]
+        self.assertEqual(extract(lines, 8), shared + distinct)
+        self.assertEqual(passes(shared + distinct, 8), ({8: 8, 1: 64}, [80, 80]))
+        with self.assertRaises(ValueError):
+            extract([b"QROX_EIGHT "+shared[:48].hex().encode()], 8)
+        with self.assertRaises(ValueError):
+            passes(shared[:-1], 8)
+
     def test_five_position_verification(self):
         rows = bytes(range(8))*5
         lines = [b"QROX_SIX invalid", b"QROX_FIVE "+rows.hex().encode()]

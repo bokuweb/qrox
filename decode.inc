@@ -8,8 +8,9 @@ if (ith==0 && ne00==512 && ne01==2048 && ne02==256 &&
 const char * rust_mode = ne12 <= 8 ? getenv("QROX_RUST_EXPERT") : NULL;
 const bool rust_all = rust_mode && !strcmp(rust_mode, "1");
 const bool rust_pair_all = rust_mode && !strcmp(rust_mode, "56-pair-all");
-const bool rust_pair_fold = rust_mode && !strcmp(rust_mode, "56-pair-fold");
-const bool rust_pair = rust_pair_fold || rust_pair_all || (rust_mode && !strcmp(rust_mode, "56-pair"));
+const bool rust_pair_down = rust_mode && !strcmp(rust_mode, "56-pair-down");
+const bool rust_pair_fold = rust_pair_down ? ne00 == 512 : rust_mode && !strcmp(rust_mode, "56-pair-fold");
+const bool rust_pair = rust_pair_down || rust_pair_fold || rust_pair_all || (rust_mode && !strcmp(rust_mode, "56-pair"));
 const bool rust_panel = rust_pair || (rust_mode && !strcmp(rust_mode, "56-panel"));
 const bool rust_56 = rust_panel || (rust_mode && !strcmp(rust_mode, "56"));
 const bool rust_dots = rust_all || rust_56 || (rust_mode && !strcmp(rust_mode, "6"));
@@ -104,9 +105,10 @@ if (
                     for (uint32_t r=s.start; r<s.end; ++r)
                         type_traits_cpu[type].vec_dot(ne00, out2+r, 0, weights+r*nb01, 0, scratch2, 0, 1);
                 } else {
-                    static atomic_int seen_pair[2];
-                    if (!atomic_load_explicit(&seen_pair[q5], memory_order_relaxed) &&
-                        !atomic_exchange_explicit(&seen_pair[q5], 1, memory_order_relaxed))
+                    static atomic_int seen_pair[3];
+                    const int route = q5 ? 1 : rust_pair_fold ? 2 : 0;
+                    if (!atomic_load_explicit(&seen_pair[route], memory_order_relaxed) &&
+                        !atomic_exchange_explicit(&seen_pair[route], 1, memory_order_relaxed))
                         fprintf(stderr, "%s", q5 ? "QROX_Q5_PAIR active\n" : rust_pair_fold ? "QROX_Q6_PAIR_FOLD active\n" : "QROX_Q6_PAIR active\n");
                     continue;
                 }
