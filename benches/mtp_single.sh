@@ -74,7 +74,7 @@ run_mode() (
         if [[ $mode == pair* ]]; then export QROX_MTP_PAIR_HEAD="${mode:4:3}"; fi
     fi
     case $mode in
-        pair256x1|pair512x1|verify[123]|reject[123]|gate[23])
+        pair256x1|pair512x1|verify[12345]|reject[12345]|gate[23])
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT="${mode: -1}"
             export QROX_DRAFT_TRACE=1 QROX_DRAFT_HEAD_COLUMNS=1 QROX_MTP_REJECT_HEAD=0
             if [[ $compare_gate == 1 ]]; then
@@ -219,7 +219,10 @@ run_mode() (
             grep -qx "mtp_pair_head=$QROX_MTP_PAIR_HEAD" "$dir/log" || exit 1
         fi
         width=$((QROX_MTP_DRAFT + 1))
-        grep -Eq "^trimmed_head_width=$width calls=[1-9]" "$dir/log" || {
+        # Full verification uses the normal six-column head for depths 4/5.
+        expected_calls='[1-9]'
+        if [[ $mode == verify[45] ]]; then expected_calls=0; fi
+        grep -Eq "^trimmed_head_width=$width calls=$expected_calls" "$dir/log" || {
             echo "mode=$mode missing verifier width $width" >&2
             exit 1
         }
@@ -419,6 +422,7 @@ if [[ $compare_gate == 1 ]]; then
 fi
 if [[ $compare_reject == 1 ]]; then
     for mode in plain verify1 reject1 verify2 reject2 verify3 reject3 \
+                verify4 reject4 verify5 reject5 reject5 verify5 reject4 verify4 \
                 reject3 verify3 reject2 verify2 reject1 verify1 plain; do
         run_mode "$mode"
     done

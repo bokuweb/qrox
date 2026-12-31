@@ -794,3 +794,30 @@ RAYON_NUM_THREADS=4 QROX_DFLASH=build/dflash/model.safetensors \
 QROX_DFLASH=build/dflash/model.safetensors RUSTFLAGS="-C target-cpu=native" RAYON_NUM_THREADS=4 \
   cargo test --release --locked --bin qrox profile_dflash_panels -- --ignored --nocapture
 ```
+
+## 5候補検証時の語彙採点の早期打ち切り
+
+`QROX_DFLASH_REJECT_HEAD=1` は各候補 ID のスコアを先に求める。
+語彙を256行ずつ走査中に、候補より高得点の ID または同点で小さい ID を発見したら、
+その位置より後ろの列だけ計算を省く。棄却位置は全語彙を走査し、補正トークンを確定する。
+検証対象の本体40層とキャッシュ復旧は従来どおり。既定では無効。
+次のスクリプトは休止とマージンによる削減を無効にして打ち切りの効果を分離する。
+
+```sh
+QROX_THREADS=4 QROX_PREDICT=24 QROX_MMAP_Q8=1 bash benches/dflash_single.sh \
+  "$QROX_FIRST_SHARD" build/dflash/model.safetensors profiles/m1-qwen4/story.ids
+QROX_THREADS=4 QROX_PREDICT=13 QROX_MMAP_Q8=1 bash benches/dflash_single.sh \
+  "$QROX_FIRST_SHARD" build/dflash/model.safetensors profiles/m1-qwen4/variable.ids
+```
+
+M1 Pro、実モデル Q4_K_M、各入力で通常→従来→打ち切り→打ち切り→従来→通常。
+全12試行で各入力の通常生成とID一致。各入力のDFlash全4試行で検証ごとの確定数も一致。
+
+| 入力 | 採択 | 通常（初回 / 最後）tok/s | 従来 tok/s | 打ち切り tok/s | 語彙採点の平均累計 ms（従来→打ち切り） |
+|---|---:|---:|---:|---:|---:|
+| story | 8/50 | 2.79 / 14.75 | 3.40 / 7.21 | 9.83 / 9.55 | 207 → 76 |
+| variable | 10/10 | 4.24 / 15.24 | 25.49 / 22.33 | 28.09 / 19.77 | 35 → 37 |
+
+story では各試行約1025万行分の列計算を省略。variable では全候補が通るため省略なし。
+初回と最後の通常生成に大きな差があり、別の story 試行では従来平均8.99、打ち切り平均8.91 tok/s
+（語彙採点178→96 ms）。全体の高速化は未確認。これらは AMD Q6 の推定には使わない。
