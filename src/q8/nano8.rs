@@ -1352,12 +1352,11 @@ pub(super) unsafe fn qwen_batch<const C: usize, const K: usize>(
     y: *mut f32,
     stride: usize,
 ) {
-    // Reuse each input correction across both rows. A worker can own
-    // an odd number of rows even when the matrix height is even.
     let rows = w.len() / K;
     // Four independent rows share the VNNI input correction and the
     // scale pair broadcast (mode 6). No padding beyond the worker range.
     let n = rows / 4 * 4;
+    // n <= rows = w.len() / K, so the split stays within this worker.
     let (body, tail) = w.split_at_unchecked(n * K);
     if n != 0 {
         paired_impl::<4, C, K, 6>(body, x, y, stride);
