@@ -1256,3 +1256,11 @@ for reverse in 0 1; do
     bash benches/mtp_depth.sh "$model" "$p/story.ids"
 done
 ```
+
+最大2候補の8回について、各試行内で `blocks=gdn` と `blocks=qsa` の
+同じ段階を足してから中央値を取った。decode 3083.7 ms中、Attentionと
+再帰処理が1060.5 ms（うちGDN 829.2 ms）、FFNが1047.8 ms、
+mixが488.3 ms。FFN内のExpert dispatchは865.5 msで重複加算しない。
+下書きと復元を仮に無料にして他を固定しても、3083.7 / (3083.7 − 113.0 − 13.3)
+で約1.04倍にとどまる。この計算は採択率が変わらない場合の目安であり、
+AMDでの各段階の構成比を示すものではない。
