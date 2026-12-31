@@ -1023,8 +1023,14 @@ fn quarter_pair(
         .zip(right.par_chunks_exact_mut(512))
         .zip(down.1.par_chunks_exact(down.1.len() / 4))
         .for_each(|((a, b), w)| {
+            if two[1] && down.0 == 14 {
+                // Each task owns both output slices. Write the Q6 result
+                // directly instead of staging 4 KiB per pair of quarters.
+                assert!(q6::matvec_two_blocks::<2, 2, 4>(w, &h, [a, b]));
+                return;
+            }
             let mut y = [[0.; 512]; 2];
-            pair_rows(down, w, &h, &mut y, wide, two[1]);
+            down.project_rows(w, &h, &mut y, wide);
             a.copy_from_slice(&y[0]);
             b.copy_from_slice(&y[1]);
         });

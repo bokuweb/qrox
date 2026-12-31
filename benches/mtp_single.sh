@@ -32,6 +32,8 @@ compare_backoff=${QROX_COMPARE_MTP_BACKOFF:-0}
 compare_combined=${QROX_COMPARE_MTP_COMBINED:-0}
 compare_join=${QROX_COMPARE_MTP_JOIN:-0}
 compare_q6_two=${QROX_COMPARE_MTP_Q6_TWO:-0}
+compare_mixed=${QROX_COMPARE_MTP_MIXED:-0}
+if [[ $compare_mixed == 1 ]]; then compare_q6_two=1; fi
 if [[ $compare_join == 1 || $compare_q6_two == 1 ]]; then compare_combined=1; fi
 if [[ $compare_combined == 1 ]]; then
     compare_end=1
@@ -75,10 +77,18 @@ run_mode() (
     if [[ $compare_combined == 1 ]]; then
         export QROX_GDN_INPUT_PAIR=0 QROX_GDN_WINDOW6=0 QROX_MTP_JOIN=routed
         export QROX_MTP_Q6_TWO=off
+        if [[ $compare_mixed == 1 ]]; then
+            export QROX_SHARE_Q45=1 QROX_Q45_FOLD=1 QROX_Q45_TWO=0 QROX_Q45_SHARED_PLANES=0 QROX_Q45_COLUMNS=0
+            case "$mode" in
+                mtp_cut_q5two_pair_split) export QROX_Q45_TWO=1 ;;
+                mtp_cut_q5planes_pair_split) export QROX_Q45_SHARED_PLANES=1 ;;
+                mtp_cut_q5col_pair_split) export QROX_Q45_COLUMNS=1 ;;
+            esac
+        fi
         case "$mode" in
             mtp_cut_gate_pair_split) export QROX_MTP_Q6_TWO=gate ;;
             mtp_cut_down_pair_split) export QROX_MTP_Q6_TWO=down ;;
-            mtp_cut_both_pair_split) export QROX_MTP_Q6_TWO=both ;;
+            mtp_cut_both_pair_split|mtp_cut_q5*_pair_split) export QROX_MTP_Q6_TWO=both ;;
         esac
         if [[ $mode == mtp_cut*pair_split || $mode == mtp_cut_window_split ]]; then
             export QROX_GDN_INPUT_PAIR=1
@@ -176,6 +186,16 @@ run_mode() (
     "$bin" "$model" --generate "$prompt" > "$dir/log"
     grep '^seq=0 ids=' "$dir/log" > "$dir/out"
     [[ $(wc -l < "$dir/out") -eq 1 ]]
+    if [[ $compare_mixed == 1 ]]; then
+        grep -qx 'q45_fold=true' "$dir/log" || { echo 'Mixed comparison requires VNNI Q45 folding' >&2; exit 1; }
+        for feature in TWO SHARED_PLANES COLUMNS; do
+            var="QROX_Q45_$feature"
+            on=false
+            if [[ ${!var} == 1 ]]; then on=true; fi
+            key=$(printf '%s' "$feature" | tr '[:upper:]' '[:lower:]')
+            grep -x "q45_$key=$on" "$dir/log"
+        done
+    fi
     if [[ $mode == copy_tail5 ]]; then grep -q '^mtp_copy_min=2 ' "$dir/log"; fi
     if [[ $check_mtp == 1 ]]; then
         if [[ $compare_key == 1 || $compare_record == 1 ]]; then
@@ -447,6 +467,14 @@ if [[ $compare_join == 1 ]]; then
     for mode in plain mtp mtp_cut_pair_split mtp_cut_tail_split mtp_cut_shared_split mtp_cut_serial_split \
                 mtp_cut_local_split mtp_cut_local_shared_split mtp_cut_local_shared_split \
                 mtp_cut_local_split mtp_cut_serial_split mtp_cut_shared_split mtp_cut_tail_split mtp_cut_pair_split mtp plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
+if [[ $compare_mixed == 1 ]]; then
+    for mode in plain mtp mtp_cut_both_pair_split mtp_cut_q5two_pair_split \
+                mtp_cut_q5planes_pair_split mtp_cut_q5col_pair_split mtp_cut_q5col_pair_split \
+                mtp_cut_q5planes_pair_split mtp_cut_q5two_pair_split mtp_cut_both_pair_split mtp plain; do
         run_mode "$mode"
     done
     exit 0
