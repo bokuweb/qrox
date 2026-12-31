@@ -987,7 +987,7 @@ pub fn run(
     let short_head_default = NATIVE_VNNI && no_probe;
     // Early rejection needs a live-column scan even on CPUs where the
     // ordinary verifier defaults to six columns. Respect explicit overrides.
-    let auto_reject_columns = no_probe && std::env::var_os("QROX_DRAFT_HEAD_COLUMNS").is_none();
+    let auto_head_columns = no_probe && std::env::var_os("QROX_DRAFT_HEAD_COLUMNS").is_none();
     let trim_columns = flags(
         "QROX_DRAFT_HEAD_COLUMNS",
         if short_head_default { "1" } else { "0" },
@@ -1806,7 +1806,10 @@ pub fn run(
             draft_overlap: adaptive && overlap[round % overlap.len()],
             retry: adaptive && grouped && reuse[round % reuse.len()] && retry[round % retry.len()],
             trim_columns: (trim_columns[round % trim_columns.len()]
-                || (auto_reject_columns && learned && reject_head))
+                || (auto_head_columns && learned && reject_head)
+                // On Apple Silicon, avoid scoring padded MTP logits even
+                // when rejection is off. Keep non-MTP schedules unchanged.
+                || (auto_head_columns && cfg!(all(target_arch = "aarch64", target_os = "macos")) && mtp > 0))
                 && !head_panels[round % head_panels.len()],
             pair_head,
             reject_head,

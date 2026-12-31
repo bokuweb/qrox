@@ -15,15 +15,22 @@ export QROX_MMAP_Q8=1 QROX_MTP="$model" QROX_MTP_COARSE=2
 export QROX_MTP_DRAFT=0,0,1,2,5,5,2,1,0 QROX_DRAFT_TRACE=1 QROX_MTP_END=1
 export QROX_MTP_FIRST_PCT=0,0,0,0,40,40,0,0,0 QROX_MTP_PREFIX_PCT=0,0,0,0,80,80,0,0,0
 expected=6
-case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0} in
-    0,0) ;;
-    0,1)
+case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_HEAD_COLUMNS:-0} in
+    0,0,0) ;;
+    0,0,1)
+        expected=8
+        export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
+        export QROX_MTP_FIRST_PCT=0,40,40,40,40,40,40,40,40
+        export QROX_MTP_PREFIX_PCT=0,80,80,80,80,80,80,80,80
+        export QROX_MTP_REJECT_HEAD=0 QROX_DRAFT_HEAD_COLUMNS=0,0,1,1,0,1,0,0,1
+        ;;
+    0,1,0)
         expected=8
         export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
         export QROX_MTP_FIRST_PCT=0,40,40,40,40,40,40,40,40
         export QROX_MTP_PREFIX_PCT=0,80,60,70,90,90,70,60,80
         ;;
-    1,0)
+    1,0,0)
         expected=8
         export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
         export QROX_MTP_FIRST_PCT=0,40,40,40,40,40,40,40,40

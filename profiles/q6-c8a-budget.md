@@ -1960,3 +1960,25 @@ gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
 gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
   -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true -f mtp_borrow=true
 ```
+
+### MTP 候補を本体で先に採点する実験
+
+[EPYC 9V45、4スレッド](https://github.com/bokuweb/qrox/actions/runs/53016033572)、
+Q5/Q6混合の合成重み、入力41・生成112。1段MTPの早期棄却を有効にし、
+Aは従来の語彙順、Bは2ビット下書きの上位128件を本体のQ8で先に照合。
+訂正は両方とも全語彙で決定する。ABBA BAAB の各4回平均。
+
+| 設定 | tok/s | 下書き ms | 本体 ms | 語彙 ms | 復元 ms | 省略行数 |
+|---|---:|---:|---:|---:|---:|---:|
+| A | 15.905 | 511.91 | 5434.70 | 830.74 | 65.36 | 4711296 |
+| B | 15.868 | 512.49 | 5436.48 | 845.19 | 64.75 | 7449600 |
+
+全IDが通常のqroxと一致。採択40/70、確定110。Bは30回の棄却を全て
+走査前に判定したが、速度差は−0.23%。先読みは既定無効。
+この条件では語彙の時間を全て除いても約1.14倍が上限。
+実モデルや標準llama.cppとの速度比には換算できない。
+
+```sh
+gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
+  -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true -f mtp_gate2=true
+```
