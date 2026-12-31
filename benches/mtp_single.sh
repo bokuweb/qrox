@@ -23,8 +23,9 @@ compare_shared=${QROX_COMPARE_MTP_SHARED:-0}
 compare_pair=${QROX_COMPARE_MTP_PAIR_HEAD:-0}
 compare_groups=${QROX_COMPARE_MTP_GROUP_SPLIT:-0}
 compare_end=${QROX_COMPARE_MTP_END:-0}
+compare_projection=${QROX_COMPARE_GDN_PROJECTION:-0}
 check_mtp=0
-if [[ $compare_end == 1 || $compare_groups == 1 || $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
+if [[ $compare_projection == 1 || $compare_end == 1 || $compare_groups == 1 || $compare_pair == 1 || $compare_shared == 1 || $compare_gate == 1 || $compare_reject == 1 || $compare_state == 1 || ${QROX_COMPARE_MTP_TAIL:-0} == 1 || $compare_key == 1 || $compare_record == 1 ]]; then
     check_mtp=1
 fi
 run_mode() (
@@ -56,7 +57,7 @@ run_mode() (
             export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=3
             if [[ $mode != mtp_full3 ]]; then export QROX_MTP_MIN_GAP=0.01; fi
             if [[ $mode == mtp_prune3 ]]; then export QROX_MTP_TAIL_GAP=0.01; fi ;;
-        mtp|mtp_end|mtp_prefix|mtp_copy|mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split|seed|seed_short|record_*|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
+        mtp|mtp_proj*|mtp_end|mtp_prefix|mtp_copy|mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split|seed|seed_short|record_*|hybrid*) export QROX_MTP="$draft" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=1 ;;
     esac
     case $mode in
         mtp_experts|mtp_split|mtp_half_split|mtp_quarter_split|mtp_rows|mtp_rows_local|mtp_rows_local_split|mtp_fixed|mtp_fixed_split)
@@ -73,6 +74,10 @@ run_mode() (
             export QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=0
             if [[ $mode == mtp_prefix ]]; then export QROX_GDN_PREFIX=1; fi ;;
     esac
+    if [[ $compare_projection == 1 ]]; then
+        export QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=1
+        if [[ $mode == mtp_proj* ]]; then export QROX_GDN_PAIR_ROWS=${mode#mtp_proj}; fi
+    fi
     if [[ $compare_state == 1 ]]; then
         export QROX_PROFILE_GDN_PAIR=1 QROX_GDN_PAIR_ROWS=0 QROX_GDN_PREFIX=1 QROX_GDN_FIXED_TWO=0
         if [[ $mode == mtp_fixed* ]]; then export QROX_GDN_FIXED_TWO=1; fi
@@ -167,9 +172,9 @@ run_mode() (
         if [[ ! -f $ref ]]; then cp "$dir/accepted" "$ref"; fi
         cmp -s "$ref" "$dir/accepted" || { echo "mode=$mode MTP acceptance changed" >&2; exit 1; }
     fi
-    if [[ $mode == mtp_copy || $mode == mtp_prefix ]]; then
-        awk -v prefix="$QROX_GDN_PREFIX" '
-            /^gdn_pair_rows=0 / {
+    if [[ $mode == mtp_copy || $mode == mtp_prefix || $mode == mtp_proj* ]]; then
+        awk -v prefix="$QROX_GDN_PREFIX" -v rows="$QROX_GDN_PAIR_ROWS" '
+            $1 == "gdn_pair_rows=" rows {
                 split($2, i, "=")
                 split($3, o, "=")
                 split($4, d, "=")
@@ -177,6 +182,11 @@ run_mode() (
             }
             END {exit !ok}
         ' "$dir/log" || { echo "mode=$mode GDN path not exercised" >&2; exit 1; }
+    fi
+    if [[ $mode == mtp_proj* ]]; then
+        grep '^mtp_calls=' "$dir/log" | cut -d']' -f1 > "$dir/projection"
+        if [[ ! -f $dir/base_projection ]]; then cp "$dir/projection" "$dir/base_projection"; fi
+        cmp "$dir/base_projection" "$dir/projection"
     fi
     if [[ $mode == mtp_experts || $mode == mtp*split || $mode == mtp_fixed* || $mode == mtp_rows* ]]; then
         if [[ $compare_shared == 1 ]]; then
@@ -220,6 +230,13 @@ run_mode() (
     grep -E '^(threads=|fuse_gate34_calls=|reject_head_calls=|trimmed_head_width=|gdn_fixed_two=|gdn_pair_rows=|blocks=|lookup |mtp_(end=|group_split=|pair_head=|record=|tail_pruned=|gap_saved_steps=|shared_rows=|expert_split=|calls=|outcome=|committed=|head_rows=|coarse_pack_ms=))' "$dir/log"
 )
 run_mode warmup
+if [[ $compare_projection == 1 ]]; then
+    for mode in plain mtp_proj0 mtp_proj256 mtp_proj512 mtp_proj8 \
+                mtp_proj8 mtp_proj512 mtp_proj256 mtp_proj0 plain; do
+        run_mode "$mode"
+    done
+    exit 0
+fi
 if [[ $compare_end == 1 ]]; then
     for mode in plain mtp mtp_end mtp_end mtp plain; do
         run_mode "$mode"
