@@ -2083,3 +2083,23 @@ gh workflow run rust-q8.yml -f mtp_defaults=true -f mtp_experts=true \
 選択 Expert を重複なく1度ずつ読むと仮定すると、確定あたり
 (32 × 2557 + 39364) / 62 ≈ 1955 MB。158.40 tok/s では約310 GB/s相当。
 下書き・KV・復元・再読込・キャッシュの影響を除いた試算で、DRAM転送量の実測やAMDの速度予測には使えない。
+
+### AMD での down 8分割の確認
+
+[EPYC 9V74 の合成試験](https://github.com/bokuweb/qrox/actions/runs/53027244877)。
+4スレッド、混合Q6/Q5、41入力・112出力、固定1候補。各2回の平均。
+単位は速度以外 ms。dispatch は本体に含む。
+
+|分割|tok/s|下書き|本体|うち dispatch|語彙|復元|
+|---|---:|---:|---:|---:|---:|---:|
+|4|12.403|594|7058|1864|1050|98|
+|8|12.425|596|7045|1867|1045|99|
+
+どちらも通常Rustと112 ID一致、40/70採択。全体差は+0.18%で、対象区間は約3 ms遅い。
+8分割は既定にしない。同じジョブの通常Rustは9.891、10.113 tok/s。
+c8a.8xlarge 上の実モデルや標準 llama.cpp との比較には使えない。
+
+```sh
+gh workflow run rust-q8.yml -f mtp_experts=true -f mtp_defaults=true \
+  -f mtp_end=true -f mtp_reads=true -f mtp_dual=true -f mtp_pair=true
+```
