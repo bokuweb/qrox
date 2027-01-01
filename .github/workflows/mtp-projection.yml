@@ -163,6 +163,10 @@ jobs:
           fi
           if [[ "${{ inputs.pair_planes }}" == true ]]; then
             set -o pipefail
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+              echo "::notice::AMD-only Q8 projection benchmark skipped"
+              exit 0
+            fi
             if ! grep -qw avx512_vnni /proc/cpuinfo; then
               echo "::notice::Skipping paired Q8 test without VNNI"
               exit 0
