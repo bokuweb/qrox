@@ -76,6 +76,7 @@ pub struct Cache {
     untiled: bool,
     pub(super) dense: bool,
     pub(super) share_keys: bool,
+    pub(super) four_keys: bool,
     pub(super) share_values: bool,
     #[cfg(feature = "runtime")]
     pub(super) serial: bool,
@@ -159,6 +160,21 @@ pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
     }
     s.iter().sum()
 }
+// For a single query head, interleave four independent dot products. Each
+// result retains dot's eight lanes and reduction order, including sparse KV.
+#[inline]
+fn score_four(q: &[f32; 256], keys: [&[f32; 256]; 4]) -> [f32; 4] {
+    let mut sums = [[0f32; 8]; 4];
+    for i in (0..256).step_by(8) {
+        for k in 0..4 {
+            for j in 0..8 {
+                sums[k][j] += q[i + j] * keys[k][i + j];
+            }
+        }
+    }
+    sums.map(|row| row.iter().sum::<f32>() / 16.)
+}
+
 // Accumulate in the same eight lanes as dot, loading each key chunk once.
 fn score_group<const H: usize>(heads: &[f32], key: &[f32; 256], scores: &mut [f32], stride: usize) {
     let heads: &[[f32; 512]; H] = heads.as_chunks::<512>().0.try_into().unwrap();
@@ -244,6 +260,11 @@ fn rotation(pos: usize) -> Rotation {
 // Storage and accumulation remain f32.
 static FLASH_INPUTS: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("QROX_QSA_FLASH_INPUTS").as_deref() == Ok("1"));
+
+// Keep the query in FP32 independently of the FP16 KV cache. In particular,
+// all heads sharing a key must see the same query precision across tile widths.
+static F32_QUERY: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("QROX_QSA_F32_QUERY").as_deref() == Ok("1"));
 
 fn round_flash_inputs(row: &mut [f32]) {
     let (chunks, tail) = row.as_chunks_mut::<8>();
@@ -589,7 +610,7 @@ impl Layer {
             let mut scores = vec![0.; n * (heads.len() / 512)];
             for head in heads.chunks_exact_mut(512) {
                 norm_rope(&mut head[..256], &self.qnorm, &r);
-                if *FLASH_INPUTS {
+                if *FLASH_INPUTS && !*F32_QUERY {
                     round_flash_inputs(&mut head[..256]);
                 }
             }
@@ -615,13 +636,26 @@ impl Layer {
             } else {
                 for (tile, ids) in rows.chunks(tile_size).enumerate() {
                     for (head, score) in heads.chunks_exact(512).zip(scores.chunks_exact_mut(n)) {
-                        for (s, &i) in score[tile * tile_size..].iter_mut().zip(ids) {
-                            let key = if i < shared {
+                        let key = |i: usize| -> &[f32; 256] {
+                            let row = if i < shared {
                                 cache.prefix.key(i)
                             } else {
                                 &cache.keys[i - shared]
                             };
-                            *s = dot(&head[..256], &key[off..off + 256]) / 16.;
+                            row[off..off + 256].try_into().unwrap()
+                        };
+                        let scores = &mut score[tile * tile_size..][..ids.len()];
+                        let full = if cache.four_keys { ids.len() / 4 * 4 } else { 0 };
+                        if full > 0 {
+                            let q = head[..256].try_into().unwrap();
+                            for (dst, group) in scores[..full].as_chunks_mut::<4>().0.iter_mut()
+                                .zip(ids[..full].as_chunks::<4>().0)
+                            {
+                                *dst = score_four(q, group.map(key));
+                            }
+                        }
+                        for (s, &i) in scores[full..].iter_mut().zip(&ids[full..]) {
+                            *s = dot(&head[..256], key(i)) / 16.;
                         }
                     }
                 }
@@ -1156,10 +1190,11 @@ fn frozen_rows_match_private_cache_across_pool_boundaries() {
     }
     let mut shared = original.clone();
     shared.freeze_prefix();
-    for offset in [0, 30] {
+    for (offset, four) in [(0, false), (30, false), (0, true), (30, true)] {
         let mut reference = original.clone();
         let mut branch = shared.clone();
-        branch.share_keys = true;
+        branch.share_keys = !four;
+        branch.four_keys = four;
         branch.share_values = true;
         assert!(std::sync::Arc::ptr_eq(&shared.prefix, &branch.prefix));
         let saved = branch.checkpoint();
@@ -2458,5 +2493,60 @@ fn profile_prefixes(layer: &Layer) {
                 full as f64 / short as f64
             );
         }
+    }
+}
+
+#[test]
+fn four_keys_match_individual_scores() {
+    let mut seed = 123u32;
+    let mut row = || std::array::from_fn::<_, 256, _>(|_| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as i32 as f32) * 1e-9
+    });
+    for _ in 0..32 {
+        let q = row();
+        let keys = [row(), row(), row(), row()];
+        let expected = keys.each_ref().map(|k| dot(&q, k) / 16.);
+        assert_eq!(score_four(&q, keys.each_ref()), expected);
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "synthetic single-position attention, excludes projection and FFN"]
+fn profile_four_keys() {
+    use std::{hint::black_box, time::Instant};
+    let layer = test_layer();
+    let q = std::array::from_fn(|j| ((j * 97) % 131) as f32 / 67. - 1.);
+    for n in [65, 957, 2048] {
+        let mut cache = profile_cache(n - 2, true);
+        for i in n - 2..n {
+            let row = super::gdn::sample(i);
+            cache.keys.push(row[..512].try_into().unwrap());
+            cache.values.push(row[512..1024].try_into().unwrap());
+        }
+        let run = |cache: &Cache| {
+            layer.read_row(cache, &[1.; 2048], q, (n - 1, false, rotation(n - 1)), 1)
+        };
+        let expected = run(&cache);
+        let mut samples = [vec![], vec![]];
+        for round in 0..9 {
+            for mode in [round % 2, 1 - round % 2] {
+                cache.four_keys = mode == 1;
+                assert_eq!(run(&cache), expected);
+                let start = Instant::now();
+                for _ in 0..8 {
+                    black_box(run(black_box(&cache)));
+                }
+                if round > 0 {
+                    samples[mode].push(start.elapsed().as_secs_f64() * 1e6 / 8.);
+                }
+            }
+        }
+        let [base, four] = samples.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            (v[3] + v[4]) / 2.
+        });
+        eprintln!("four_keys n={n} base_us={base:.2} four_us={four:.2}");
     }
 }

@@ -214,6 +214,7 @@ struct Execution {
     batch_heads: bool,
     skip_index: bool,
     share_keys: bool,
+    four_keys: bool,
     share_values: bool,
     gdn_fused: bool,
     gdn_memo: bool,
@@ -1003,6 +1004,7 @@ pub fn run(
     let row_flags = flags("QROX_QSA_ROWS", "0")?;
     let value_flags = flags("QROX_QSA_VALUES", "0")?;
     let qkv_flags = flags("QROX_QSA_QKV", "0")?;
+    let four_key_flags = flags("QROX_QSA_FOUR_KEYS", "0")?;
     let key_flags = flags("QROX_QSA_KEYS", "0")?;
     let branch_flags = flags("QROX_PREFIX_GROUPS", "0")?;
     let prefix_flags = flags("QROX_PREFIX", "1")?;
@@ -1676,6 +1678,8 @@ pub fn run(
         let qsa_rows = batch_heads || row_flags[round % row_flags.len()];
         println!("qsa_rows={qsa_rows}");
         let share_keys = key_flags[round % key_flags.len()];
+        let four_keys = four_key_flags[round % four_key_flags.len()];
+        println!("qsa_four_keys={four_keys}");
         let share_values = value_flags[round % value_flags.len()];
         let fused_qkv = qkv_flags[round % qkv_flags.len()];
         println!("qsa_qkv={fused_qkv}");
@@ -2341,6 +2345,7 @@ pub fn run(
             batch_heads,
             skip_index: skip_index[round % skip_index.len()],
             share_keys,
+            four_keys,
             share_values,
             gdn_fused: fused,
             gdn_memo: memo_flags[round % memo_flags.len()],
@@ -8186,6 +8191,7 @@ impl Model {
         for cache in qsa.iter_mut().flatten() {
             cache.dense = dense;
             cache.share_keys = execution.share_keys;
+            cache.four_keys = execution.four_keys;
             cache.share_values = execution.share_values;
             cache.serial = !execution.qsa_parallel;
             cache.parallel_rows = execution.qsa_rows;
@@ -8454,6 +8460,7 @@ impl Model {
             let mut cache = qsa::Cache::default();
             cache.dense = dense;
             cache.share_keys = execution.share_keys;
+            cache.four_keys = execution.four_keys;
             cache.share_values = execution.share_values;
             cache.serial = !execution.qsa_parallel;
             cache.reserve_to(prompt + count);

@@ -2,6 +2,10 @@ name: Rust QSA and residual mixing
 on:
   workflow_dispatch:
     inputs:
+      four_keys:
+        description: Compare four interleaved key scores with individual dots on AMD
+        type: boolean
+        default: false
       batch_heads:
         description: Compare per-row and batch head scheduling with synthetic QSA weights
         type: boolean
@@ -24,10 +28,14 @@ jobs:
             echo "supported=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@v4
-        if: ${{ !inputs.epyc_panel || steps.cpu.outputs.supported == 'true' }}
+        if: ${{ (!inputs.epyc_panel && !inputs.four_keys) || steps.cpu.outputs.supported == 'true' }}
         with:
           persist-credentials: false
-      - if: inputs.batch_heads && (!inputs.epyc_panel || steps.cpu.outputs.supported == 'true')
+      - if: inputs.four_keys && steps.cpu.outputs.supported == 'true'
+        run: |
+          export RUSTFLAGS="-C target-cpu=native"
+          cargo test --locked --release --bin qrox -- four_keys frozen_rows_match_private_cache --include-ignored --nocapture --test-threads=1
+      - if: inputs.batch_heads && ((!inputs.epyc_panel && !inputs.four_keys) || steps.cpu.outputs.supported == 'true')
         run: |
           export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_QSA=1 QROX_PROFILE_QSA_BATCH=4
           cargo test --locked --release --bin qrox parallel_heads_match
@@ -41,7 +49,7 @@ jobs:
           export RUSTFLAGS="-C target-cpu=native"
           cargo test --locked --release --bin qrox -- profile_shared_panels qsa::profile_qsa_panels linear::profile_hc6 linear::hc6_release gdn_release profile_six_panels --include-ignored --nocapture --test-threads=1
           QROX_PROFILE_SHARED_ROWS=1 cargo test --locked --release --bin qrox profile_shared_panels -- --ignored --nocapture --test-threads=1
-      - if: ${{ !inputs.epyc_panel && !inputs.batch_heads }}
+      - if: ${{ !inputs.epyc_panel && !inputs.batch_heads && !inputs.four_keys }}
         run: |
           export RUSTFLAGS="-C target-cpu=native"
           cargo test --locked --release --bin qrox -- qsa:: profile_hc6 hc6_release gdn_release profile_six_panels --include-ignored --skip cache_only_preserves_sparse_attention --skip profile_qsa_rows --skip profile_dense_index --skip mapped_qkv --skip profile_causal_qsa --nocapture --test-threads=1
