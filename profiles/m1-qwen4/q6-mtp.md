@@ -4077,3 +4077,11 @@ The revised C policy keeps verification when measured depth-one time
 per committed token including recovery is at most the scalar time per
 token, after three observations of each path. The above results predate
 this change.
+
+[EPYC 9V45 synthetic retest with the timing guard](https://github.com/bokuweb/qrox/actions/runs/53166664732/attempts/4)
+used the same protocol. Ordinary A/B/C gave 12.49/10.49/12.34 tok/s.
+C bypassed three times and accepted 11 guesses, matching A's acceptance
+count. C paid 4887 ms target, 275 ms scalar, 255 ms proposal, 116 ms
+recovery and 752 ms logits (component medians). Shifted A/B/C gave
+10.49/10.28/10.31 tok/s with no accepted guesses. Compare A and C within
+each run because host speed varied between jobs. Leave flex off by default.
