@@ -889,15 +889,10 @@ impl Weights {
     // Later positions only read this layer's keys and values. Committed
     // positions therefore need neither its experts nor its vocabulary scores.
     fn remember<const N: usize>(&self, cache: &mut qsa::Cache, x: &[Residual]) {
-        let inputs: [[f32; H]; N] = if N == 1 {
-            let [a] = self.attn_mix.mix(std::array::from_ref(&x[0]));
-            [a.input; N]
-        } else {
-            // Mixing supports one or six columns.
-            let six: [&Residual; 6] = std::array::from_fn(|i| &x[i.min(N - 1)]);
-            let a = self.attn_mix.mix(&six);
-            std::array::from_fn(|i| a[i].input)
-        };
+        // Cache refresh only consumes committed rows. Mix supports the
+        // same partial widths as the KV projection, without padding to six.
+        let rows: &[Residual; N] = x.try_into().unwrap();
+        let inputs = self.attn_mix.mix(rows).map(|branch| branch.input);
         self.attn.cache_only(std::slice::from_mut(cache), &inputs);
     }
 
@@ -1957,6 +1952,12 @@ mod tests {
         fn check<const N: usize>(w: &Weights, tokens: &[[f32; H]], previous: &[Residual]) {
             let mut caches = [qsa::Cache::default(), qsa::Cache::default()];
             let x = w.inputs(&tokens[..N], &previous[..N]);
+            let padded: [&Residual; 6] = std::array::from_fn(|i| &x[i.min(N - 1)]);
+            let full = w.attn_mix.mix(&padded);
+            let rows: &[Residual; N] = x.as_slice().try_into().unwrap();
+            for (old, new) in full.iter().zip(w.attn_mix.mix(rows)) {
+                assert!(old.input.map(f32::to_bits) == new.input.map(f32::to_bits));
+            }
             w.remember::<N>(&mut caches[0], &x);
             for i in 0..N {
                 let one = w.inputs(&tokens[i..=i], &previous[i..=i]);
@@ -1972,8 +1973,50 @@ mod tests {
             assert!(a == b);
         }
         check::<2>(&w, &tokens, &previous);
+        check::<3>(&w, &tokens, &previous);
+        check::<4>(&w, &tokens, &previous);
         check::<5>(&w, &tokens, &previous);
         check::<6>(&w, &tokens, &previous);
+    }
+
+    #[test]
+    #[ignore = "time MTP context mixing on synthetic weights"]
+    fn profile_context_mix() {
+        use std::hint::black_box;
+        fn measure<const N: usize>(mix: &Mix, x: &[Residual; 6]) {
+            let rows: &[Residual; N] = x[..N].try_into().unwrap();
+            let padded: [&Residual; 6] = std::array::from_fn(|i| &x[i.min(N - 1)]);
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..32 {
+                for i in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    for _ in 0..8 {
+                        let inputs: [[f32; H]; N] = if i == 0 {
+                            let full = mix.mix(black_box(&padded));
+                            std::array::from_fn(|j| full[j].input)
+                        } else {
+                            mix.mix(black_box(rows)).map(|b| b.input)
+                        };
+                        black_box(inputs);
+                    }
+                    if round > 0 {
+                        samples[i].push(start.elapsed().as_nanos() / 8);
+                    }
+                }
+            }
+            let [old, new] = samples.map(|mut v| {
+                v.sort_unstable();
+                v[v.len() / 2]
+            });
+            println!("context_mix={N} padded_ns={old} active_ns={new}");
+        }
+        let mut g = Random(3);
+        let mix = g.mix(260);
+        let x = std::array::from_fn(|_| g.residual());
+        measure::<2>(&mix, &x);
+        measure::<3>(&mix, &x);
+        measure::<4>(&mix, &x);
+        measure::<5>(&mix, &x);
     }
 
     #[test]

@@ -2,6 +2,10 @@ name: MTP shared token projection
 on:
   workflow_dispatch:
     inputs:
+      context_mix:
+        description: Compare partial-width MTP cache refresh against padded six-position mixing
+        type: boolean
+        default: false
       q8_bias:
         description: Compare signed half-step Q8 rounding with remainder masks on EPYC
         type: boolean
@@ -97,6 +101,16 @@ jobs:
         run: |
           if [[ "${{ inputs.shifted_draft }}" == true && "${{ inputs.low_window }}" != true ]]; then exit 2; fi
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.context_mix }}" == true ]]; then
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
+              echo "::notice::Context timing requires AMD EPYC with AVX-512 VNNI"
+              exit 0
+            fi
+            RAYON_NUM_THREADS=4 cargo test --release --locked --bin qrox -- --include-ignored --nocapture --test-threads=1 grouped_positions_match_single_positions profile_context_mix | tee context.log
+            test "$(grep -c 'context_mix=' context.log)" -eq 4
+            grep -q '2 passed; 0 failed' context.log
+            exit 0
+          fi
           if [[ "${{ inputs.q8_bias }}" == true ]]; then
             if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
               cargo test --release --locked --bin qrox -- --include-ignored --nocapture --test-threads=1 biased_rounding_matches_scalar_q8 signed_remainder_matches_scalar_q8 profile_even_block
@@ -235,7 +249,7 @@ jobs:
           QROX_MTP_PREP_ITERS=30000 cargo test --release --locked --bin qrox shared_input_matches_materialized_columns -- --nocapture
           cargo run --locked --release --no-default-features --example mtp_projection
       - name: Compare warmed single-sequence synthetic decode on AMD
-        if: ${{ !inputs.pair_planes && !inputs.single_head && !inputs.live_extension && !inputs.live_router && !inputs.flex && !inputs.weak_history && !inputs.cold_copy && !inputs.compact_pair }}
+        if: ${{ !inputs.context_mix && !inputs.pair_planes && !inputs.single_head && !inputs.live_extension && !inputs.live_router && !inputs.flex && !inputs.weak_history && !inputs.cold_copy && !inputs.compact_pair }}
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
             if [[ "${{ inputs.q8_bias }}" == true ]]; then
