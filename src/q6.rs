@@ -470,6 +470,12 @@ pub fn matvec_stream<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) ->
     }
 }
 
+/// Single activation. Prepack 16-bit zero-point corrections
+/// into two vectors, then expand scales with lane-local shuffles.
+pub fn matvec_gfni_packed<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) -> bool {
+    stream_layout::<K, false, false, 0, 2, 64, true, true>(w, x, y)
+}
+
 /// Used only when the caller confirms GFNI and AVX-512 support.
 pub fn matvec_gfni_down(w: &[u8], x: &[Input; 2], y: &mut [f32]) -> bool {
     stream_layout::<2, false, false, 4, 4, 64, false, true>(w, x, y)
@@ -667,6 +673,9 @@ fn blocks4_matches_single() {
                 actual.fill(0.);
             }
             assert!(matvec_blocks4_scales(data, &x, &mut actual[..n]));
+            assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            actual.fill(0.);
+            assert!(matvec_gfni_packed(data, &x, &mut actual[..n]));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
             actual.fill(0.);
             assert!(matvec_blocks4_layout::<K, true>(data, &x, &mut actual[..n]));
@@ -1617,7 +1626,7 @@ fn profile_q6_stream() {
             stream_layout::<K, false, false, 0, 4, 64, false, true>,
             stream_layout::<K, false, false, 4, 4, 64, false, true>,
             stream_layout::<K, false, false, 0, 2, 64, false, true>,
-            stream_layout::<K, false, false, 0, 2, 64, true, true>,
+            matvec_gfni_packed::<K>,
             stream_layout::<K, false, false, 4, 2, 64, true, true>,
         ];
         let mut y = vec![0.; rows];

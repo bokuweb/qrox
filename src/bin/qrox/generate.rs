@@ -1056,6 +1056,7 @@ pub fn run(
     let row6_flags = flags("QROX_Q6_ROW_GATE", "0")?;
     let triple_flags = flags("QROX_Q6_TRIPLE", "0")?;
     let tuned_flags = flags("QROX_MTP_TUNED_PAIR", "0")?;
+    let packed_gfni_flags = flags("QROX_Q6_GFNI_PACKED", "0")?;
     let gfni6_flags = flags("QROX_Q6_GFNI_DOWN", "0")?;
     let shuffle6_flags = flags("QROX_Q6_SHUFFLE_DOWN", "0")?;
     let sparse6_flags = flags("QROX_Q6_SPARSE_DOWN", "0")?;
@@ -1716,13 +1717,15 @@ pub fn run(
         let tuned_triple = cfg!(target_feature = "gfni") && qrox::q6::HAS_CENTERED
             && triple_flags[round % triple_flags.len()];
         let tuned_pair = pair_two == [true; 2] && tuned_flags[round % tuned_flags.len()];
-        let q6_gfni_down = cfg!(target_feature = "gfni") && !six && q6_blocks4
+        let packed_gfni = cfg!(target_feature = "gfni") && !six && q6_blocks4
+            && packed_gfni_flags[round % packed_gfni_flags.len()];
+        let q6_gfni_down = !packed_gfni && cfg!(target_feature = "gfni") && !six && q6_blocks4
             && gfni6_flags[round % gfni6_flags.len()];
-        let q6_shuffle_down = !q6_gfni_down && !six && q6_blocks4 && shuffle6_flags[round % shuffle6_flags.len()];
+        let q6_shuffle_down = !packed_gfni && !q6_gfni_down && !six && q6_blocks4 && shuffle6_flags[round % shuffle6_flags.len()];
         let q6_sparse_down =
-            !q6_gfni_down && !q6_shuffle_down && !six && q6_blocks4 && sparse6_flags[round % sparse6_flags.len()];
-        let q6_stream = !six && q6_blocks4 && stream6_flags[round % stream6_flags.len()];
-        let q6_row_gate = !six && q6_blocks4 && !q6_stream && row6_flags[round % row6_flags.len()];
+            !packed_gfni && !q6_gfni_down && !q6_shuffle_down && !six && q6_blocks4 && sparse6_flags[round % sparse6_flags.len()];
+        let q6_stream = !packed_gfni && !six && q6_blocks4 && stream6_flags[round % stream6_flags.len()];
+        let q6_row_gate = !packed_gfni && !six && q6_blocks4 && !q6_stream && row6_flags[round % row6_flags.len()];
         let q6_two = two_flags[round % two_flags.len()] && qrox::q6::HAS_CENTERED;
         let q6_reload_down = q6_two && reload_flags[round % reload_flags.len()];
         let q6_fused =
@@ -1857,6 +1860,8 @@ pub fn run(
             crate::moe::SHARE_Q45.set(share);
             crate::moe::Q6_BLOCKS4.set(q6_blocks4);
             crate::moe::Q6_ROW_GATE.set(q6_row_gate);
+            crate::moe::Q6_GFNI_PACKED.set(packed_gfni);
+            crate::moe::Q6_PACKED_CALLS.set([0; 2]);
             crate::moe::Q6_GFNI_DOWN.set(q6_gfni_down);
             crate::moe::TUNED_TRIPLE.set(tuned_triple);
             crate::moe::TRIPLE_CALLS.set(0);
@@ -2490,8 +2495,9 @@ pub fn run(
             let mut borrowed = 0;
             let mut tuned_calls = 0;
             let mut triple_calls = 0;
+            let mut packed_calls = [0usize; 2];
             let mut gfni_calls = 0;
-            for (counts, hits, recycled, joined, z, gfni, tuned, triples) in pool.broadcast(|_| {
+            for (counts, hits, recycled, joined, z, gfni, tuned, triples, packed) in pool.broadcast(|_| {
                 (
                     gdn::PAIR_PROFILE.take().unwrap_or_default(),
                     gdn::DIRECT_CALLS.take(),
@@ -2501,6 +2507,7 @@ pub fn run(
                     crate::moe::Q6_GFNI_CALLS.take(),
                     crate::moe::TUNED_CALLS.take(),
                     crate::moe::TRIPLE_CALLS.take(),
+                    crate::moe::Q6_PACKED_CALLS.take(),
                 )
             }) {
                 direct += hits;
@@ -2509,6 +2516,9 @@ pub fn run(
                 borrowed += z;
                 tuned_calls += tuned;
                 triple_calls += triples;
+                for (sum, n) in packed_calls.iter_mut().zip(packed) {
+                    *sum += n;
+                }
                 gfni_calls += gfni;
                 for (total, (calls, elapsed)) in totals.iter_mut().zip(counts) {
                     total.0 += calls;
@@ -2518,6 +2528,7 @@ pub fn run(
             println!("gdn_join_ba={join_ba} joined={joins}");
             println!("q6_tuned_triple={tuned_triple} calls={triple_calls}");
             println!("q6_tuned_pair={tuned_pair} calls={tuned_calls}");
+            println!("q6_gfni_packed={packed_gfni} gate_up={} down={}", packed_calls[0], packed_calls[1]);
             println!("q6_gfni_down={q6_gfni_down} calls={gfni_calls}");
             println!("gdn_borrow_z={borrow_z} calls={borrowed}");
             println!("gdn_pair_reuses={reuses}");

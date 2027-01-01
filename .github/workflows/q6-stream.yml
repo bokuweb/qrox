@@ -10,6 +10,10 @@ on:
         description: Compare vector scaling on Q5_K gate and up projections
         type: boolean
         default: false
+      gfni_packed:
+        description: Check packed GFNI single positions and forced two-token drafts separately
+        type: boolean
+        default: false
       gfni_triple:
         description: Compare GFNI for three positions sharing a Q6 expert
         type: boolean
@@ -86,6 +90,13 @@ jobs:
             ./q6-tests --exact q6::profile_q6_pair_stream --ignored --nocapture --test-threads=1
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_TUNED_PAIR=1
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
+            exit 0
+          fi
+          if [[ "${{ inputs.gfni_packed }}" == true ]]; then
+            grep -qw gfni /proc/cpuinfo || exit 0
+            export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1
+            QROX_COMPARE_GFNI_PACKED=1 MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
+            QROX_COMPARE_TRIPLE=1 MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
             exit 0
           fi
           if [[ "${{ inputs.gfni_down }}" == true ]]; then

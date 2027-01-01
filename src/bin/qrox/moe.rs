@@ -610,6 +610,8 @@ thread_local! {
     // [gate/up, down]. 1 reloads the input per row, 2/4 test offset widths.
     pub(super) static Q6_SEEDS: std::cell::Cell<[usize;2]> = const {std::cell::Cell::new([0;2])};
     pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub(super) static Q6_GFNI_PACKED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_PACKED_CALLS: std::cell::Cell<[usize; 2]> = const {std::cell::Cell::new([0; 2])};
     pub(super) static Q6_GFNI_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TUNED_TRIPLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TRIPLE_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -778,6 +780,16 @@ impl Matrix {
                 #[cfg(test)]
                 8 if Q6_ALIGNED.get() =>
                     q6::matvec_blocks4_layout::<8, true>(w, x.try_into().unwrap(), y),
+                2 | 8 if Q6_GFNI_PACKED.get() => {
+                    let mut calls = Q6_PACKED_CALLS.get();
+                    calls[usize::from(x.len() == 2)] += 1;
+                    Q6_PACKED_CALLS.set(calls);
+                    if x.len() == 8 {
+                        q6::matvec_gfni_packed::<8>(w, x.try_into().unwrap(), y)
+                    } else {
+                        q6::matvec_gfni_packed::<2>(w, x.try_into().unwrap(), y)
+                    }
+                }
                 8 if Q6_ROW_GATE.get() => q6::matvec::<false>(w, x, y),
                 2 if Q6_GFNI_DOWN.get() => {
                     Q6_GFNI_CALLS.set(Q6_GFNI_CALLS.get() + 1);
