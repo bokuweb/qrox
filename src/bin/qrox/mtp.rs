@@ -28,8 +28,8 @@ pub(super) struct Confidence {
 // permanently suppress speculation after the input becomes predictable.
 #[derive(Default)]
 pub(super) struct FirstWindow {
-    // Only track guesses that cannot trigger a second neural step.
-    single_below: Option<f32>,
+    // Track only guesses the base policy would verify without extending.
+    single_range: Option<std::ops::Range<f32>>,
     single_calls: usize,
     single_elapsed: Duration,
     hits: u8,
@@ -42,7 +42,7 @@ pub(super) struct FirstWindow {
 impl FirstWindow {
     pub fn new(base: Confidence, single: bool) -> Self {
         Self {
-            single_below: single.then_some(base.extend),
+            single_range: single.then_some(base.first..base.extend),
             ..Self::default()
         }
     }
@@ -62,13 +62,13 @@ impl FirstWindow {
     // In weak-only mode, easy high-confidence hits must not mask a run
     // of misses on uncertain first tokens. Include bypassed guesses too.
     pub fn tracks(&self, score: f32, weak_only: bool) -> bool {
-        self.single_below.map_or(!weak_only || score < 0.5, |limit| score < limit)
+        self.single_range.as_ref().map_or(!weak_only || score < 0.5, |range| range.contains(&score))
     }
 
     // A deeper draft pruned back to one guess also lands in depth 1.
     // It cannot be bypassed by the single-window rule, so exclude its cost.
     pub fn record_single(&mut self, score: f32, depth: usize, elapsed: Duration) {
-        if depth == 1 && self.single_below.is_some_and(|limit| score < limit) {
+        if depth == 1 && self.single_range.as_ref().is_some_and(|range| range.contains(&score)) {
             self.single_calls += 1;
             self.single_elapsed += elapsed;
         }
@@ -81,22 +81,25 @@ impl FirstWindow {
     // A skipped correct guess would have committed a second token. Compare
     // both paths per committed token, including draft and rollback work.
     pub fn choose(&self, base: Confidence, pair: &super::MtpCost, weak_only: bool) -> Confidence {
-        let (calls, total) = if self.single_below.is_some() {
+        let (calls, total) = if self.single_range.is_some() {
             self.single_cost()
         } else {
             (pair.calls, pair.draft + pair.target + pair.logits + pair.recovery)
         };
-        if self.skipped >= 3 && calls >= 3 {
+        // A bypass that lost a correct guess pays for an extra scalar
+        // step. Check that cost immediately, even during the first trials.
+        let lost_hit = self.single_range.is_some() && self.missed > 0;
+        if (self.skipped >= 3 || lost_hit) && calls >= 3 {
             if self.scalar.as_secs_f64() * (self.skipped + self.missed) as f64 * calls as f64
                 >= total.as_secs_f64() * self.skipped as f64 * self.skipped as f64
             {
                 return base;
             }
         }
-        if let Some(limit) = self.single_below {
+        if let Some(range) = &self.single_range {
             let mut policy = base;
             if self.seen >= 4 && self.hits.count_ones() * 2 <= u32::from(self.seen.min(8)) {
-                policy.first = policy.first.max(limit);
+                policy.first = policy.first.max(range.end);
             }
             return policy;
         }
@@ -116,6 +119,36 @@ impl FirstWindow {
         }
         policy
     }
+}
+
+#[test]
+fn single_window_excludes_guesses_already_rejected_by_the_first_threshold() {
+    let base = Confidence::new(40, 55, 95, 0).unwrap();
+    let mut window = FirstWindow::new(base, true);
+    assert!(!window.tracks(0.39, false));
+    assert!(window.tracks(0.40, false));
+    assert!(!window.tracks(0.95, false));
+    for score in [0.39, 0.40, 0.95] {
+        window.record_single(score, 1, Duration::from_millis(5));
+    }
+    assert_eq!(window.single_cost(), (1, Duration::from_millis(5)));
+}
+
+#[test]
+fn single_window_rechecks_cost_after_the_first_missed_hit() {
+    let base = Confidence::new(0, 55, 95, 0).unwrap();
+    let mut window = FirstWindow::new(base, true);
+    let pair = super::MtpCost::default();
+    for _ in 0..4 {
+        window.observe(false);
+        window.record_single(0.4, 1, Duration::from_millis(10));
+    }
+    assert_eq!(window.choose(base, &pair, false).first, 0.95);
+    window.scalar_result(true, Duration::from_millis(6));
+    assert_eq!(window.choose(base, &pair, false).first, 0.);
+    // Keep sampling if the measured verification cost subsequently rises.
+    window.record_single(0.4, 1, Duration::from_millis(25));
+    assert_eq!(window.choose(base, &pair, false).first, 0.95);
 }
 
 #[test]

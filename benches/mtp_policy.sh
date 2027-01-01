@@ -12,7 +12,11 @@ b=${5:-0,95,55}
 if [[ ${QROX_COMPARE_SINGLE_WINDOW:-0} == 1 ]]; then
     [[ ${QROX_COMPARE_FIRST_WINDOW:-0} == 0 && ${QROX_COMPARE_CLUSTER:-0} == 0 && ${QROX_COMPARE_WEAK_WINDOW:-0} == 0 ]] || exit 2
     b=$a
-    export QROX_MTP_SINGLE_WINDOW=0,1,1,0
+    case ${QROX_POLICY_ORDER:-ABBA} in
+        ABBA) export QROX_MTP_SINGLE_WINDOW=0,1,1,0; expected=false,true,true,false ;;
+        BAAB) export QROX_MTP_SINGLE_WINDOW=1,0,0,1; expected=true,false,false,true ;;
+        *) echo "expected QROX_POLICY_ORDER=ABBA or BAAB" >&2; exit 2 ;;
+    esac
 elif [[ ${QROX_COMPARE_WEAK_WINDOW:-0} == 1 ]]; then
     [[ ${QROX_COMPARE_FIRST_WINDOW:-0} == 0 && ${QROX_COMPARE_CLUSTER:-0} == 0 ]] || exit 2
     b=$a
@@ -43,7 +47,7 @@ export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1
 export QROX_MTP_REJECT_HEAD=0 QROX_MTP_SHADOW=0 QROX_DRAFT_TRACE=1
 "${CARGO_TARGET_DIR:-target}/release/qrox" "$model" --generate "$prompt" >"$work/run"
 if [[ ${QROX_COMPARE_SINGLE_WINDOW:-0} == 1 ]]; then
-    [[ $(awk -F= '/^mtp_single_window=/{print $2}' "$work/run" | paste -sd, -) == false,true,true,false ]] || {
+    [[ $(awk -F= '/^mtp_single_window=/{print $2}' "$work/run" | paste -sd, -) == "$expected" ]] || {
         echo "unexpected single-window order" >&2
         exit 1
     }
