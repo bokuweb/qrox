@@ -46,6 +46,61 @@ fn rms4(rows: &Residual) -> [f64; 4] {
     sums
 }
 
+// Compute the same rounded mean as a left-to-right f64 sum of f32 squares.
+// The 16 independent lanes let LLVM vectorize conversion and accumulation.
+#[cfg(any(test, feature = "runtime"))]
+#[inline]
+fn mix_mean(stream: &[f32; 2048], lanes: bool) -> f32 {
+    if lanes {
+        let mut sum = [0.0f64; 16];
+        for row in stream.as_chunks::<16>().0 {
+            for i in 0..16 {
+                sum[i] += (row[i] * row[i]) as f64;
+            }
+        }
+        let mean = sum.into_iter().sum::<f64>() / 2048.;
+        // All terms are nonnegative, and division by 2048 is exact. Each
+        // reduction has <=2048 roundings (unit roundoff 2^-53), so 2^-40
+        // covers both error bounds plus rounding the interval endpoints.
+        const MARGIN: f64 = 1.0 / (1u64 << 40) as f64;
+        let lo = (mean * (1. - MARGIN)) as f32;
+        let hi = (mean * (1. + MARGIN)) as f32;
+        if lo == hi {
+            return lo;
+        }
+    }
+    (stream.iter().map(|v| (*v * *v) as f64).sum::<f64>() / 2048.) as f32
+}
+
+#[test]
+fn mix_mean_matches_serial_at_rounding_boundaries() {
+    let check = |row: &[f32; 2048]| {
+        let expected = (row.iter().map(|&x| (x * x) as f64).sum::<f64>() / 2048.) as f32;
+        assert_eq!(mix_mean(row, true).to_bits(), expected.to_bits());
+    };
+    for v in [0., f32::MIN_POSITIVE, f32::MAX, 1., -1.] {
+        check(&[v; 2048]);
+    }
+    // Exactly halfway between adjacent f32 sums, then add a term that
+    // disappears after 1.0 in serial order but survives in another lane.
+    let mut row = [0.; 2048];
+    row[0] = 1.;
+    row[1] = 2f32.powi(-12);
+    check(&row);
+    for x in &mut row[2..16] {
+        *x = 2f32.powi(-27);
+    }
+    check(&row);
+    let mut state = 7u32;
+    for _ in 0..128 {
+        for x in &mut row {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *x = f32::from_bits(((60 + state % 120) << 23) | (state & 0x7fffff));
+        }
+        check(&row);
+    }
+}
+
 #[test]
 fn rms4_stream_order() {
     let rows: Residual = std::array::from_fn(|i| {
@@ -67,6 +122,7 @@ thread_local! {
     pub static TRIM_RESIDUAL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SKIPPED_RESIDUALS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static TRIM_SUFFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static MIX_RMS_LANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REUSE_MIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static MIX_HITS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     static MIX_BUFFERS: std::cell::Cell<Option<(Vec<f32>, Vec<qrox::q8::Block>)>> = const {std::cell::Cell::new(None)};
@@ -380,6 +436,7 @@ impl Mix {
         use rayon::prelude::*;
         // Take ownership before entering Rayon so nested work can use its own buffer.
         // Both slices are fully overwritten by the stream loop below.
+        let lanes = MIX_RMS_LANES.get();
         let reuse = N == 2 && REUSE_MIX.get();
         let cached = if reuse { MIX_BUFFERS.take() } else { None };
         let (mut normed, mut packed) = if let Some(buffers) = cached {
@@ -396,8 +453,7 @@ impl Mix {
             .for_each(|(i, (dst, blocks))| {
                 let stream = &residual[i / 4].borrow()[i % 4];
                 let weights = &self.norm[i % 4 * 2048..][..2048];
-                let ss = stream.iter().map(|v| (*v * *v) as f64).sum::<f64>();
-                let inv = ((ss / 2048.) as f32 + 1e-6).sqrt().recip();
+                let inv = (mix_mean(stream, lanes) + 1e-6).sqrt().recip();
                 for ((d, x), w) in dst.iter_mut().zip(stream).zip(weights) {
                     *d = x * inv * w;
                 }
@@ -1817,6 +1873,7 @@ fn check_prefix_mix(mix: &Mix) {
                     (4, false, false, false), (4, true, false, false), (5, false, false, false),
                 ] {
                     REUSE_MIX.set(true);
+                    MIX_RMS_LANES.set(fused);
                     MIX_HITS.set(0);
                     if parallel && n == 2 {
                         let mut other = x;

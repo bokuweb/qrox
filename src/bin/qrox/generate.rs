@@ -1533,6 +1533,7 @@ pub fn run(
     let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
     let auto_gate = gate2_default(pair, &tail_rows);
     let dual_gate = flags("QROX_DUAL_GATE", "0")? == [true];
+    let rms_lanes = flags("QROX_MIX_RMS_LANES", "0")?;
     let reuse_mix = flags("QROX_REUSE_MIX", "0")?;
     let share_token = flags("QROX_MTP_SHARE_TOKEN", "0")?;
     let direct_gates = flags("QROX_DIRECT_GATE2", "0")?;
@@ -1723,6 +1724,8 @@ pub fn run(
         let gate = hc16 || gates[round % gates.len()];
         let hc_panel = hc_panels[round % hc_panels.len()];
         let borrow_pair = borrow_pairs[round % borrow_pairs.len()];
+        let lanes = rms_lanes[round % rms_lanes.len()];
+        println!("mix_rms_lanes={lanes}");
         let recycle_mix = reuse_mix[round % reuse_mix.len()];
         if let Some(w) = model.mtp.as_mut() {
             w.share_token = share_token[round % share_token.len()];
@@ -2140,6 +2143,7 @@ pub fn run(
             SKIPPED_INPUTS.set(0);
             BORROW_PAIR.set(borrow_pair);
             BORROW_CALLS.set(0);
+            crate::linear::MIX_RMS_LANES.set(lanes);
             crate::linear::REUSE_MIX.set(recycle_mix);
             crate::linear::MIX_HITS.set(0);
             crate::linear::DUAL_GATE.set(dual_gate);
