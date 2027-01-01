@@ -35,6 +35,18 @@ case "$trim:$pack:$first:$panel" in
     *) exit 2 ;;
 esac
 conservative=${QROX_COMPARE_DFLASH_CONSERVATIVE:-0}
+route_width=${QROX_COMPARE_DFLASH_ROUTE_WIDTH:-0}
+export QROX_DFLASH_ROUTE_WIDTH=0
+case "$route_width:$conservative" in
+    0:0|0:1) ;;
+    1:0)
+        # Use the same trim-vs-policy schedule and profile both arms.
+        conservative=1
+        export QROX_PROFILE_MTP_EXPERTS=1 QROX_DFLASH_MTP_EXPERTS=1
+        export QROX_DFLASH_ROUTE_WIDTH=0,0,1,1,0,0
+        ;;
+    *) exit 2 ;;
+esac
 inputs=${QROX_COMPARE_DFLASH_INPUTS:-0}
 probe=${QROX_COMPARE_DFLASH_PROBE:-0}
 suffix=${QROX_COMPARE_DFLASH_SUFFIX:-0}
@@ -61,6 +73,7 @@ case "$conservative" in
     1)
         [[ "$inputs:$trim:$pack:$first:$panel:$cap:$adaptive" == 0:0:0:0:0:0:0 ]] || exit 2
         export QROX_DFLASH_CONSERVATIVE=0,0,1,1,0,0 QROX_DRAFT_TRIM=0,1,1,1,1,0
+        if [[ $route_width == 1 ]]; then export QROX_DFLASH_CONSERVATIVE=0; fi
         export QROX_DFLASH_PANEL=0 QROX_DRAFT_BRIDGE=0
         ;;
     *) exit 2 ;;
@@ -138,7 +151,7 @@ fi
 bash "$(dirname "$0")/check_greedy.sh" "$dir/log"
 # Do not emit prompts or generated IDs. Keep per-trial sums separate from
 # wall time because a short final suffix may use ordinary decoding.
-awk -v suffix="$suffix" -v probe="$probe" -v conservative="$conservative" -v inputs="$inputs" -v adaptive="$adaptive" -v prefix="$prefix" -v cap_width="$cap_width" -v cap="$cap" -v five="$five" -v panel="$panel" -v first="$first" -v pack="$pack" -v trim="$trim" -v count="$QROX_PREDICT" '
+awk -v route_width="$route_width" -v suffix="$suffix" -v probe="$probe" -v conservative="$conservative" -v inputs="$inputs" -v adaptive="$adaptive" -v prefix="$prefix" -v cap_width="$cap_width" -v cap="$cap" -v five="$five" -v panel="$panel" -v first="$first" -v pack="$pack" -v trim="$trim" -v count="$QROX_PREDICT" '
 function fail(msg) {print msg > "/dev/stderr"; bad=1; exit 1}
 function val(name,   i,p) {
     for (i=1;i<=NF;i++) {
@@ -223,7 +236,7 @@ function val(name,   i,p) {
     variant=!prefix && (trim || first || cap || adaptive || conservative || suffix) && cut
     if (trial==1 || (!prefix && (trim || first || cap || adaptive || conservative || suffix) && trial==2)) baseline[variant]=keeps
     plain=panel ? trial%2==0 : (trial==0 || trial==5)
-    if (routes || (suffix && calls && ENVIRON["QROX_PROFILE_MTP_EXPERTS"]=="1" && ENVIRON["QROX_DFLASH_MTP_EXPERTS"]=="1")) {
+    if (routes || (route_width && calls) || (suffix && calls && ENVIRON["QROX_PROFILE_MTP_EXPERTS"]=="1" && ENVIRON["QROX_DFLASH_MTP_EXPERTS"]=="1")) {
         if (!route_report || routes!=calls || route_kept!=committed || route_positions!=positions)
             fail("incomplete expert profile")
         printf "trial=%d expert_batches=%d grouped=%.0f separate=%.0f serial=%.0f discarded=%.0f shared_pct=%.2f vs_serial=%.3f\n",trial,routes,grouped,separate,serial_bytes,discarded,100*(1-grouped/separate),grouped/serial_bytes
@@ -243,7 +256,7 @@ function val(name,   i,p) {
     reject=!five && !plain && (suffix || probe || conservative || inputs || adaptive || panel || first || trim || cap || pack || cut)
     if (seen!=reject || (reject && scans!=calls)) fail("unexpected verification path")
     if (!plain) printf "trial=%d ctx_ms=%.2f layers_ms=%.2f head_ms=%.2f\n",trial,context,layers,head_ms
-    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d bypass=%d\n",trial,(plain?"plain":suffix?(cut?"suffix":"trim"):probe?(cut?"probe":"trim"):conservative?(cut?"conservative":"trim"):inputs?(cut?"trim_inputs":"trim"):adaptive?(cut?"adaptive":"trim"):prefix?(cut?"prefix3":"six"):cap?(cut?("cap" cap_width):"trim"):five?(cut?"head5":"head6"):panel?(cut?"mlp_attention":"mlp"):first && cut?"skip_first":(first || trim && cut)?"trim":pack && cut?"packed":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls),bypass
+    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d bypass=%d\n",trial,(plain?"plain":suffix?(cut?"suffix":"trim"):probe?(cut?"probe":"trim"):conservative?(cut?(route_width?"route_width":"conservative"):"trim"):inputs?(cut?"trim_inputs":"trim"):adaptive?(cut?"adaptive":"trim"):prefix?(cut?"prefix3":"six"):cap?(cut?("cap" cap_width):"trim"):five?(cut?"head5":"head6"):panel?(cut?"mlp_attention":"mlp"):first && cut?"skip_first":(first || trim && cut)?"trim":pack && cut?"packed":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls),bypass
     trial++
     keeps=""
     poor=expected_short=short_calls=proposals=layers=context=head_ms=0

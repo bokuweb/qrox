@@ -1793,6 +1793,34 @@ mod tests {
                         eprintln!("lookahead={rerank} tokens={cursor} calls={calls} extra_branches={branches} swaps={swaps} wins={wins} losses={losses}");
                     }
                 }
+                // Teacher forcing has no router output for rejected branches.
+                // Sweep assumed new expert fractions rather than charging
+                // those branches the correct continuation's route.
+                if std::env::var_os("QROX_REPLAY_ROUTE_WIDTH").is_some() {
+                    for (bounded, marginal) in [false, true].into_iter()
+                        .flat_map(|b| [25, 50, 75].map(|m| (b, m)))
+                    {
+                        let mut policy = RouteWidth::default();
+                        let (mut cursor, mut calls, mut verified) = (0, 0, 0);
+                        while cursor < observations.len() {
+                            let (matches, gaps) = observations[cursor];
+                            let cap = 6.min(observations.len() - cursor);
+                            let width = if bounded {
+                                policy.choose(gaps, cap)
+                            } else {
+                                policy.estimate(gaps, cap)
+                            };
+                            let kept = (matches + 1).min(width);
+                            let mut bytes = [marginal; 6];
+                            bytes[0] = 100;
+                            policy.observe(gaps, width, kept, bytes);
+                            cursor += kept;
+                            calls += 1;
+                            verified += width;
+                        }
+                        eprintln!("assumed_route_pct={marginal} bounded={bounded} tokens={cursor} calls={calls} verified={verified}");
+                    }
+                }
                 // Stop all policies at exactly the same output length.
                 for mode in ["trim", "short", "adaptive", "cost1", "cost2", "cost4", "conservative"] {
                     let mut policy = DraftWidth::default();

@@ -230,6 +230,7 @@ struct Execution {
     dflash_cap3: bool,
     dflash_prefix3: bool,
     dflash_adaptive_width: bool,
+    dflash_route_width: bool,
     dflash_conservative: bool,
     dflash_suffix: bool,
     trim_head: bool,
@@ -1095,6 +1096,7 @@ pub fn run(
     let dflash_cap2 = flags("QROX_DFLASH_CAP2", "0")?;
     let dflash_prefix3 = flags("QROX_DFLASH_PREFIX3", "0")?;
     let dflash_suffix = flags("QROX_DFLASH_SUFFIX", "0")?;
+    let route_widths = flags("QROX_DFLASH_ROUTE_WIDTH", "0")?;
     let dflash_conservative = flags("QROX_DFLASH_CONSERVATIVE", "0")?;
     let dflash_adaptive_width = flags("QROX_DFLASH_ADAPTIVE_WIDTH", "0")?;
     let dflash_cap3 = flags("QROX_DFLASH_CAP3", "0")?;
@@ -1754,7 +1756,11 @@ pub fn run(
         println!("simd_quant={simd} q8_even={even}");
         println!("q8_direct={q8_direct}");
         let mtp_expert_guard = expert_guards[round % expert_guards.len()];
-        let live_profile = live_profile || mtp_expert_guard;
+        let dflash_route_width = route_widths[round % route_widths.len()];
+        if dflash_route_width && (!split_controls || !learned[round % learned.len()] || mtp_draft[round % mtp_draft.len()] != 0) {
+            return Err(invalid());
+        }
+        let live_profile = live_profile || mtp_expert_guard || dflash_route_width;
         let traffic = live_profile.then(|| std::sync::Arc::new(crate::moe::ExpertTraffic::default()));
         pool.broadcast(|_| {
             crate::moe::LIVE_TRAFFIC.with_borrow_mut(|t| *t = traffic.clone());
@@ -2086,6 +2092,7 @@ pub fn run(
             dflash_cap2: mtp == 0 && learned && dflash_cap2[round % dflash_cap2.len()],
             dflash_prefix3: mtp == 0 && learned && dflash_prefix3[round % dflash_prefix3.len()],
             dflash_suffix: mtp == 0 && learned && dflash_suffix[round % dflash_suffix.len()],
+            dflash_route_width,
             dflash_conservative: mtp == 0 && learned && dflash_conservative[round % dflash_conservative.len()],
             dflash_adaptive_width: mtp == 0 && learned && dflash_adaptive_width[round % dflash_adaptive_width.len()],
             dflash_cap3: mtp == 0 && learned && dflash_cap3[round % dflash_cap3.len()],
@@ -4662,6 +4669,92 @@ fn draft_expected_width(margins: [f32; 5], budget: usize, fixed: f32) -> usize {
         }
     }
     best
+}
+
+// Estimate incremental routed bytes in units of one serial row. Only
+// observe positions that were actually evaluated. A correction supplies
+// one negative observation, never labels for the unverified continuation.
+#[derive(Default)]
+struct RouteWidth {
+    marginal: [(f64, u64); 5],
+    reliability: [(u64, u64); 4],
+}
+
+impl RouteWidth {
+    fn bin(gap: f32) -> usize {
+        [1., 2., 4.].partition_point(|&t| t <= gap)
+    }
+
+    fn observe(&mut self, gaps: [f32; 5], width: usize, kept: usize, bytes: [u64; 6]) {
+        if bytes[0] == 0 { return; }
+        for i in 0..width - 1 {
+            self.marginal[i].0 += bytes[i + 1] as f64 / bytes[0] as f64;
+            self.marginal[i].1 += 1;
+            if i < kept && gaps[i].is_finite() && gaps[i] >= 0. {
+                let sample = &mut self.reliability[Self::bin(gaps[i])];
+                sample.0 += u64::from(i + 1 < kept);
+                sample.1 += 1;
+            }
+        }
+    }
+
+    fn choose(&self, gaps: [f32; 5], cap: usize) -> usize {
+        // Avoid widening into low-confidence rows. Preserve long copies
+        // where a single early cut can force an extra proposal.
+        let limit = draft_live(gaps, cap);
+        if limit <= 2 || gaps[..4].iter().all(|g| g.is_finite() && *g >= 1.) {
+            return limit;
+        }
+        self.estimate(gaps, limit)
+    }
+
+    fn estimate(&self, gaps: [f32; 5], cap: usize) -> usize {
+        // Two prior samples at half a row of new experts per position.
+        // Reserve a quarter row per proposal for the independent drafter.
+        let (mut cost, mut survival, mut tokens) = (1.25, 1., 1.);
+        let (mut best, mut score) = (cap.min(2), 0.);
+        for (i, gap) in gaps.into_iter().take(cap.saturating_sub(1)).enumerate() {
+            if !gap.is_finite() || gap < 0. { break; }
+            let (sum, count) = self.marginal[i];
+            cost += (1. + sum) / (2. + count as f64);
+            let (hits, trials) = self.reliability[Self::bin(gap)];
+            let prior = 1. / (1. + (-f64::from(gap)).exp());
+            survival *= (4. * prior + hits as f64) / (4. + trials as f64);
+            tokens += survival;
+            if tokens / cost > score {
+                best = i + 2;
+                score = tokens / cost;
+            }
+        }
+        best
+    }
+}
+
+#[test]
+fn route_width_learns_only_verified_prefix_and_respects_cap() {
+    let mut policy = RouteWidth::default();
+    for cap in 0..=6 {
+        assert_eq!(policy.choose([9.; 5], cap), cap);
+        assert_eq!(policy.choose([f32::NAN; 5], cap), cap.min(2));
+    }
+    policy.observe([3., 0., 5., 5., 5.], 4, 2, [100, 50, 20, 10, 0, 0]);
+    assert_eq!(policy.reliability, [(0, 1), (0, 0), (1, 1), (0, 0)]);
+    assert_eq!(policy.marginal[2], (0.1, 1));
+    assert_eq!(policy.marginal[3], (0., 0));
+    let mut expensive = RouteWidth::default();
+    let mut cheap = RouteWidth::default();
+    for _ in 0..10 {
+        expensive.observe([9.; 5], 3, 3, [100, 50, 100, 0, 0, 0]);
+        cheap.observe([9.; 5], 3, 3, [100, 50, 0, 0, 0, 0]);
+    }
+    for cap in 0..=6 {
+        for gaps in [[0.; 5], [2., 1., 0., 3., 4.], [3., 2., 1., 1., 0.]] {
+            assert!(cheap.choose(gaps, cap) <= draft_live(gaps, cap));
+        }
+    }
+    assert_eq!(expensive.choose([1.; 5], 6), 6);
+    assert_eq!(expensive.choose([1., 1., 0., 0., 0.], 3), 2);
+    assert_eq!(cheap.choose([1., 1., 0., 0., 0.], 3), 3);
 }
 
 fn draft_conservative_width(margins: [f32; 5], budget: usize) -> usize {
@@ -7863,6 +7956,13 @@ impl Model {
         let mut pause = LearnedPause::default();
         let mut skipped = 0;
         let mut width_policy = DraftWidth::default();
+        let mut route_policy = RouteWidth::default();
+        if execution.dflash_route_width && (N != 1 || execution.bridge || !execution.trim_draft
+            || !execution.grouped || !crate::parallel::active() || execution.dflash_conservative
+            || traffic.is_none())
+        {
+            return Err(invalid());
+        }
         if execution.dflash_adaptive_width && (N != 1 || execution.bridge
             || !execution.trim_draft || !execution.grouped || !crate::parallel::active()
             || execution.dflash_prefix3 || execution.dflash_cap2 || execution.dflash_cap3
@@ -8702,7 +8802,9 @@ impl Model {
                     budget
                 };
                 let cap = cap.min(suffix_limit);
-                budget = if execution.dflash_conservative && !short_draft {
+                budget = if execution.dflash_route_width {
+                    route_policy.choose(margins, cap)
+                } else if execution.dflash_conservative && !short_draft {
                     draft_conservative_width(margins, cap)
                 } else {
                     draft_live(margins, cap)
@@ -9232,6 +9334,9 @@ impl Model {
                         let width = tile_execution.verify_live;
                         if execution.mtp_expert_guard {
                             mtp_limit = expert_guard.observe(execution.mtp, width, keep[0], first);
+                        }
+                        if execution.dflash_route_width {
+                            route_policy.observe(margins, width, keep[0], first);
                         }
                         let stats = prefixes.observe(width, keep[0], first);
                         if execution.mtp == 0 && stats[0] != 0 {
