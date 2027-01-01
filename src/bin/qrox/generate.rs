@@ -1054,6 +1054,7 @@ pub fn run(
     let blocks4_flags = flags("QROX_Q6_BLOCKS4", if six { "0" } else { q6_default })?;
     // Disabling the paired reduction alone retains the previous fused kernel.
     let row6_flags = flags("QROX_Q6_ROW_GATE", "0")?;
+    let triple_flags = flags("QROX_Q6_TRIPLE", "0")?;
     let tuned_flags = flags("QROX_MTP_TUNED_PAIR", "0")?;
     let gfni6_flags = flags("QROX_Q6_GFNI_DOWN", "0")?;
     let shuffle6_flags = flags("QROX_Q6_SHUFFLE_DOWN", "0")?;
@@ -1712,6 +1713,8 @@ pub fn run(
         println!("fixed_q4={} fixed_q5={}", fixed.0, fixed.1);
         println!("gdn_pair={pair} gdn_reg={reg} gdn_quad={quad}");
         let q6_blocks4 = blocks4_flags[round % blocks4_flags.len()] && qrox::q6::HAS_CENTERED;
+        let tuned_triple = cfg!(target_feature = "gfni") && qrox::q6::HAS_CENTERED
+            && triple_flags[round % triple_flags.len()];
         let tuned_pair = pair_two == [true; 2] && tuned_flags[round % tuned_flags.len()];
         let q6_gfni_down = cfg!(target_feature = "gfni") && !six && q6_blocks4
             && gfni6_flags[round % gfni6_flags.len()];
@@ -1855,6 +1858,8 @@ pub fn run(
             crate::moe::Q6_BLOCKS4.set(q6_blocks4);
             crate::moe::Q6_ROW_GATE.set(q6_row_gate);
             crate::moe::Q6_GFNI_DOWN.set(q6_gfni_down);
+            crate::moe::TUNED_TRIPLE.set(tuned_triple);
+            crate::moe::TRIPLE_CALLS.set(0);
             crate::moe::TUNED_PAIR.set(tuned_pair);
             crate::moe::TUNED_CALLS.set(0);
             crate::moe::Q6_GFNI_CALLS.set(0);
@@ -2484,8 +2489,9 @@ pub fn run(
             let mut joins = 0;
             let mut borrowed = 0;
             let mut tuned_calls = 0;
+            let mut triple_calls = 0;
             let mut gfni_calls = 0;
-            for (counts, hits, recycled, joined, z, gfni, tuned) in pool.broadcast(|_| {
+            for (counts, hits, recycled, joined, z, gfni, tuned, triples) in pool.broadcast(|_| {
                 (
                     gdn::PAIR_PROFILE.take().unwrap_or_default(),
                     gdn::DIRECT_CALLS.take(),
@@ -2494,6 +2500,7 @@ pub fn run(
                     gdn::BORROW_Z_CALLS.take(),
                     crate::moe::Q6_GFNI_CALLS.take(),
                     crate::moe::TUNED_CALLS.take(),
+                    crate::moe::TRIPLE_CALLS.take(),
                 )
             }) {
                 direct += hits;
@@ -2501,6 +2508,7 @@ pub fn run(
                 joins += joined;
                 borrowed += z;
                 tuned_calls += tuned;
+                triple_calls += triples;
                 gfni_calls += gfni;
                 for (total, (calls, elapsed)) in totals.iter_mut().zip(counts) {
                     total.0 += calls;
@@ -2508,6 +2516,7 @@ pub fn run(
                 }
             }
             println!("gdn_join_ba={join_ba} joined={joins}");
+            println!("q6_tuned_triple={tuned_triple} calls={triple_calls}");
             println!("q6_tuned_pair={tuned_pair} calls={tuned_calls}");
             println!("q6_gfni_down={q6_gfni_down} calls={gfni_calls}");
             println!("gdn_borrow_z={borrow_z} calls={borrowed}");

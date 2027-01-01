@@ -611,6 +611,8 @@ thread_local! {
     pub(super) static Q6_SEEDS: std::cell::Cell<[usize;2]> = const {std::cell::Cell::new([0;2])};
     pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_GFNI_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static TUNED_TRIPLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static TRIPLE_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static TUNED_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TUNED_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_GFNI_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -885,6 +887,15 @@ impl Matrix {
             }
         }
         if self.0 == 14 {
+            if x.len() == 3 && TUNED_TRIPLE.get() && matches!(K, 2 | 8) {
+                TRIPLE_CALLS.set(TRIPLE_CALLS.get() + 1);
+                assert!(q6::matvec_tuned_triple(
+                    weights,
+                    x.first_chunk::<3>().unwrap(),
+                    out.first_chunk_mut::<3>().unwrap().each_mut().map(|r| r.as_mut_slice()),
+                ));
+                return;
+            }
             macro_rules! project_q6 {
                 ($n:literal) => {{
                     let src = x[offset..].first_chunk::<$n>().unwrap();
@@ -3124,6 +3135,28 @@ fn grouped_projections_match_individual_experts_full_q6() {
                 .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
             "full Q6 expert inputs={n}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn tuned_q6_triple_matches_split_experts() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    pool.broadcast(|_| TUNED_TRIPLE.set(true));
+    for (kind, size) in [(13, 176), (14, 210)] {
+        let (q, weights) = fixture(kind, size, (14, 210), 17);
+        let mut inputs = [q; 3];
+        inputs[1].rotate_left(1);
+        inputs[2].rotate_left(2);
+        let mut expected = [[0.; 2048]; 3];
+        for (row, x) in expected.iter_mut().zip(&inputs) {
+            run(x, std::slice::from_ref(&weights), std::slice::from_mut(row));
+        }
+        let mut actual = [[f32::NAN; 2048]; 3];
+        pool.install(|| quarter_group(&weights, &inputs, &mut actual, false));
+        assert!(actual.as_flattened().iter().zip(expected.as_flattened())
+            .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+        assert!(pool.broadcast(|_| TRIPLE_CALLS.take()).iter().sum::<usize>() > 0);
     }
 }
 

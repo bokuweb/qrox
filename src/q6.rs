@@ -1158,6 +1158,16 @@ pub fn matvec_tuned_pair<const K: usize>(
     }
 }
 
+/// Three positions sharing one expert. Pack the activation correction once
+/// per block and shuffle the signed scales within each 128-bit lane.
+pub fn matvec_tuned_triple<const K: usize>(
+    w: &[u8],
+    x: &[[Input; K]; 3],
+    y: [&mut [f32]; 3],
+) -> bool {
+    two_layout::<K, 3, 6, 2, false, true, true>(w, x.each_ref(), y)
+}
+
 // C=0 uses the 16-value input sums. C=2 and C=4 hoist the zero
 // point into signed 16-bit and 32-bit partial dots respectively.
 pub fn matvec_two_seeded<
@@ -1576,7 +1586,7 @@ fn profile_q6_stream() {
         let x: [Input; K] = core::array::from_fn(|i| {
             Input::new(0.004, core::array::from_fn(|j| (j * 83 + i * 7) as i8))
         });
-        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 19] = [
+        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 21] = [
             matvec_blocks4_impl::<K, false, false, 0, 4, 64>,
             matvec_blocks4_impl::<K, false, false, 1, 4, 64>,
             matvec_blocks4_impl::<K, false, false, 2, 4, 64>,
@@ -1607,6 +1617,8 @@ fn profile_q6_stream() {
             stream_layout::<K, false, false, 0, 4, 64, false, true>,
             stream_layout::<K, false, false, 4, 4, 64, false, true>,
             stream_layout::<K, false, false, 0, 2, 64, false, true>,
+            stream_layout::<K, false, false, 0, 2, 64, true, true>,
+            stream_layout::<K, false, false, 4, 2, 64, true, true>,
         ];
         let mut y = vec![0.; rows];
         let mut reference = y.clone();
@@ -1621,7 +1633,7 @@ fn profile_q6_stream() {
             }
         }
         for count in [1, 128] {
-            let mut times = [[0u128; 15]; 19];
+            let mut times = [[0u128; 15]; 21];
             for r in 0..18 {
                 for j in 0..modes.len() {
                     let m = (r + j) % modes.len();
@@ -1645,7 +1657,7 @@ fn profile_q6_stream() {
                 a[7]
             });
             std::println!(
-                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias,4x128,4x256,2x128,4x256_packed,2x256,6x256,4x512,shuffle,server,panel,gfni0,gfni4,gfni_packed ns={med:?}"
+                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias,4x128,4x256,2x128,4x256_packed,2x256,6x256,4x512,shuffle,server,panel,gfni0,gfni4,gfni_packed,gfni_packed_shuffle,gfni_packed_shuffle_pf4 ns={med:?}"
             );
         }
     }
