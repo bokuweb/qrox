@@ -123,6 +123,8 @@ thread_local! {
     pub static SKIPPED_RESIDUALS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static TRIM_SUFFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static HC_PAIR_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static HC_SHORT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static HC_SHORT_HITS: std::cell::Cell<[usize; 3]> = const {std::cell::Cell::new([0; 3])};
     pub static HC_PAIR_HITS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static MIX_RMS_LANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REUSE_MIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -355,8 +357,17 @@ impl Mix {
     }
 
     #[cfg(feature = "runtime")]
+    fn panel_prefix(width: usize) -> bool {
+        match width {
+            2 => HC_PAIR_DOWN.get(),
+            3..=5 => HC_SHORT.get(),
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "runtime")]
     fn can_mix_prefix(&self, width: usize) -> bool {
-        (2..6).contains(&width) && (!self.both_widths() || (width == 2 && HC_PAIR_DOWN.get()))
+        (2..6).contains(&width) && (!self.both_widths() || Self::panel_prefix(width))
     }
 
     fn mix<const N: usize>(
@@ -501,21 +512,27 @@ impl Mix {
                     target_feature = "f16c",
                     target_feature = "fma"
                 ))]
-                if N == 2 && self.panels.enabled && HC_PAIR_DOWN.get() {
-                    // Pack both positions once. Each worker consumes all 16
+                if self.panels.enabled && Self::panel_prefix(N) {
+                    // Pack live positions once. Each worker consumes all 16
                     // rows of a panel before advancing to the next K block.
-                    let x: [[_; 2]; 256] = std::array::from_fn(|k| {
+                    let x: [[_; N]; 256] = std::array::from_fn(|k| {
                         std::array::from_fn(|i| qrox::q8::Single::pack(&packed[i * 256 + k]))
                     });
-                    let out = low.as_flattened_mut().as_chunks_mut::<2>().0;
+                    let out = &mut low;
                     out.par_chunks_mut(16).enumerate().for_each(|(i, dst)| {
                         if i < 16 {
-                            self.panels.down[i].score2_lane(&x, dst.try_into().unwrap());
+                            self.panels.down[i].score_mix(&x, dst.try_into().unwrap());
                         } else {
                             assert!(qrox::q8::matvec_columns(self.injection_rows(), &packed, dst));
                         }
                     });
-                    HC_PAIR_HITS.set(HC_PAIR_HITS.get() + 1);
+                    if N == 2 {
+                        HC_PAIR_HITS.set(HC_PAIR_HITS.get() + 1);
+                    } else {
+                        let mut hits = HC_SHORT_HITS.get();
+                        hits[N - 3] += 1;
+                        HC_SHORT_HITS.set(hits);
+                    }
                     break 'project;
                 }
                 assert!(crate::parallel::matvec_tail(&self.down.blocks, &packed, &mut low));
@@ -748,15 +765,15 @@ impl Mix {
             target_feature = "avx512vnni", target_feature = "avx512vl",
             target_feature = "f16c", target_feature = "fma"
         ))]
-        if N == 2 && self.both_widths() && HC_PAIR_DOWN.get() {
+        if self.both_widths() && Self::panel_prefix(N) {
             // Both raw projections may already have been released.
             let chunks = hidden.as_chunks::<32>().0;
-            let x: [[_; 2]; 8] = std::array::from_fn(|k| {
+            let x: [[_; N]; 8] = std::array::from_fn(|k| {
                 std::array::from_fn(|i| qrox::q8::Single::pack(&quant(&chunks[i * 8 + k])))
             });
-            let sum = Self::gate_tiles::<2>(normed, |row, dst| {
+            let sum = Self::gate_tiles::<N>(normed, |row, dst| {
                 for (j, tile) in dst.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-                    self.panels.up[row / 16 + j].score2_lane(&x, tile);
+                    self.panels.up[row / 16 + j].score_mix(&x, tile);
                 }
                 true
             });
@@ -2436,6 +2453,34 @@ fn panel_pair_mix_prefix_matches_full_tile() {
                     times[pair as usize].push(elapsed);
                 }
             }
+            HC_SHORT.set(true);
+            HC_SHORT_HITS.set([0; 3]);
+            let full = mix.mix6_parallel(&six);
+            for width in 3..=5 {
+                assert!(mix.can_mix_prefix(width));
+                let mut times = [vec![], vec![]];
+                for i in 0..108 {
+                    let short = matches!(i % 4, 1 | 2);
+                    let start = Instant::now();
+                    let out = if short {
+                        mix.mix_prefix(&six, width, true)
+                    } else {
+                        mix.mix6_parallel(&six)
+                    };
+                    let elapsed = start.elapsed();
+                    check_hc_rows(&full[..width], &out[..width]);
+                    if i >= 8 {
+                        times[short as usize].push(elapsed);
+                    }
+                }
+                let [full_us, short_us] = times.map(|mut t| {
+                    t.sort_unstable();
+                    (t[24] + t[25]).as_secs_f64() * 5e5
+                });
+                println!("hc_short rows={down} width={width} full_us={full_us:.2} short_us={short_us:.2}");
+            }
+            assert_eq!(HC_SHORT_HITS.get(), [54; 3]);
+            HC_SHORT.set(false);
             let [six, pair] = times.map(|mut t| {
                 t.sort_unstable();
                 (t[49] + t[50]).as_secs_f64() * 5e5

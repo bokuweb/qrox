@@ -3075,6 +3075,26 @@ impl<const B: usize> Panel16<B> {
         )
     }
 
+    /// Short residual projections share the same panels as full tiles.
+    /// Narrow the generic mixer width before instantiating the VNNI kernel.
+    pub fn score_mix<const N: usize>(&self, x: &[[Single; N]; B], out: &mut [[f32; N]; 16]) {
+        macro_rules! run {
+            ($n:literal, $method:ident) => {
+                self.$method(
+                    x.as_flattened().as_chunks::<$n>().0.try_into().unwrap(),
+                    out.as_flattened_mut().as_chunks_mut::<$n>().0.try_into().unwrap(),
+                )
+            };
+        }
+        match N {
+            2 => run!(2, score2_lane),
+            3 => run!(3, score_prefix),
+            4 => run!(4, score_prefix),
+            5 => run!(5, score_prefix),
+            _ => unreachable!("short mix width"),
+        }
+    }
+
     /// DFlash uses five masked positions. The anchor has no prediction.
     pub fn score5(&self, x: &[[Single; 5]; B], out: &mut [[f32; 5]; 16]) {
         self.score_kernel::<5, 2, 16, 5, false>(
