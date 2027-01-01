@@ -20,3 +20,25 @@ bash benches/check_greedy.sh "$work/run"
 grep -E '^(mtp_calls=|usage=decode)' "$work/run"
 test "$(grep -c '^mtp_shadow=' "$work/run")" -eq "$((QROX_PREDICT-1))"
 "$work/stats" <"$work/run"
+if [[ ${QROX_MTP_SHADOW_BIAS:-0} == 1 ]]; then
+    # Reconstruct the uncorrected one-token policy from independent shadow
+    # rows. Positions skipped after a hit cannot supply a bias update.
+    awk -F '[ =]+' '
+    /^mtp_shadow=/ && $2+0==pos+0 {
+        pos+=1+($6>0)
+        base++
+    }
+    /^mtp_bias=/ {
+        if (NF!=12 || $7!="hits" || $9!="gained" || $11!="lost" ||
+            seen[$2,$4]++ || $6+$8<n || $6+$8>n+1 || $10>$8 || $12>$6-$8) exit 1
+        if ($2==0 && $4==0) {
+            if ($6!=base || $10 || $12) exit 1
+            control++
+        } else if (!(($2==0.125 || $2==0.5 || $2==1) &&
+                     ($4==0.125 || $4==0.5 || $4==1))) exit 1
+        count++
+        print
+    }
+    END { if (count!=10 || control!=1) exit 1 }
+    ' n="$((QROX_PREDICT-1))" "$work/run"
+fi

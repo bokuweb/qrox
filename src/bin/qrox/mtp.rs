@@ -986,8 +986,12 @@ impl Weights {
         prefix: Option<&mut f32>,
         replay: bool,
         candidates: Option<&mut Vec<usize>>,
+        bias: Option<(&mut LiveBias, usize)>,
     ) -> io::Result<(u64, Option<f32>)> {
-        let [b] = self.head.mix(std::array::from_ref(x));
+        let [mut b] = self.head.mix(std::array::from_ref(x));
+        if let Some((bias, pos)) = bias {
+            bias.apply(pos, &mut b.input);
+        }
         let q: Vec<_> = b
             .input
             .as_chunks::<32>()
@@ -1194,6 +1198,99 @@ pub(super) struct Shadow {
     ranks: [Vec<usize>; 5],
 }
 
+// The target row at the first verification position always belongs to
+// the committed sequence, including when the first guess is rejected.
+struct LiveBias {
+    offset: Vec<f32>,
+    raw: Vec<f32>,
+    pending: Option<usize>,
+    updates: usize,
+}
+
+impl LiveBias {
+    fn apply(&mut self, pos: usize, x: &mut [f32]) {
+        self.pending = Some(pos);
+        self.raw.copy_from_slice(x);
+        for (v, offset) in x.iter_mut().zip(&self.offset) {
+            *v += offset;
+        }
+    }
+
+    fn commit(&mut self, pos: usize, target: impl FnOnce() -> [f32; H]) {
+        if self.pending.take() != Some(pos) {
+            return;
+        }
+        update_bias(&mut self.offset, 0.125, &target(), &self.raw);
+        self.updates += 1;
+    }
+}
+
+fn update_bias(offset: &mut [f32], rate: f32, target: &[f32], draft: &[f32]) {
+    for ((b, y), x) in offset.iter_mut().zip(target).zip(draft) {
+        *b += rate * ((y - x) - *b);
+    }
+}
+
+#[test]
+fn live_bias_uses_raw_prediction_once_at_its_own_position() {
+    let mut state = State::new(qsa::Cache::default(), false);
+    state.enable_bias();
+    let b = state.bias.as_mut().unwrap();
+    let mut row = [1.; H];
+    b.apply(3, &mut row);
+    b.commit(3, || [9.; H]);
+    b.commit(3, || panic!("duplicate"));
+    b.apply(5, &mut row);
+    assert_eq!(row[0], 2.);
+    b.commit(5, || [2.; H]);
+    assert_eq!(b.offset[H - 1], 1.);
+    b.apply(7, &mut row);
+    b.commit(8, || panic!("wrong position"));
+    assert_eq!(b.updates, 2);
+}
+
+// Replay each cap-one policy independently. A hit skips the bonus position:
+// its draft hidden state would never have been computed in a live run.
+struct DraftBias {
+    rate: f32,
+    scale: f32,
+    bias: Vec<f32>,
+    next: usize,
+    rounds: usize,
+    hits: usize,
+    gained: usize,
+    lost: usize,
+}
+
+impl DraftBias {
+    fn new(rate: f32, scale: f32) -> Self {
+        Self {
+            rate, scale, bias: vec![0.; H], next: 0, rounds: 0,
+            hits: 0, gained: 0, lost: 0,
+        }
+    }
+
+    fn observe(&mut self, pos: usize, hit: bool, base: bool, target: &[f32], draft: &[f32]) {
+        assert_eq!(pos, self.next);
+        self.next += 1 + usize::from(hit);
+        self.rounds += 1;
+        self.hits += usize::from(hit);
+        self.gained += usize::from(hit && !base);
+        self.lost += usize::from(!hit && base);
+        update_bias(&mut self.bias, self.rate, target, draft);
+    }
+}
+
+#[test]
+fn draft_bias_updates_only_from_verified_inputs() {
+    let mut b = DraftBias::new(0.25, 0.5);
+    b.observe(0, true, false, &[5.; H], &[1.; H]);
+    assert_eq!((b.next, b.gained, b.bias[0]), (2, 1, 1.));
+    b.observe(2, false, true, &[3.; H], &[6.; H]);
+    assert_eq!((b.next, b.lost, b.bias[H - 1]), (3, 1, 0.));
+    assert_eq!((b.rounds, b.hits), (2, 1));
+}
+
 pub(super) struct State {
     cache: qsa::Cache,
     // inputs[i] is the trunk residual read by position first + i. Every
@@ -1212,6 +1309,7 @@ pub(super) struct State {
     bypassed: usize,
     pruned: usize,
     pause: Option<TailPause>,
+    bias: Option<LiveBias>,
     accepted: [usize; 5],
 }
 
@@ -1234,7 +1332,20 @@ impl State {
             bypassed: 0,
             pruned: 0,
             pause: tail_pause.then(TailPause::default),
+            bias: None,
             accepted: [0; 5],
+        }
+    }
+
+    pub fn enable_bias(&mut self) {
+        self.bias = Some(LiveBias {
+            offset: vec![0.; H], raw: vec![0.; H], pending: None, updates: 0,
+        });
+    }
+
+    pub fn commit_bias(&mut self, pos: usize, model: &Model, row: &Residual) {
+        if let Some(b) = &mut self.bias {
+            b.commit(pos, || model.head.mix(std::array::from_ref(row))[0].input);
         }
     }
 
@@ -1354,6 +1465,7 @@ impl State {
         let pause =
             confidence.tail_enabled() && self.pause.as_ref().is_some_and(|p| p.remaining > 0);
         let mut skipped = false;
+        let mut bias = self.bias.take();
         let (mut ids, used) = self.chain(
             w,
             tokens[pos],
@@ -1379,6 +1491,7 @@ impl State {
                         None if !first => None,
                         None => candidates.take(),
                     },
+                    bias.as_mut().filter(|_| first).map(|b| (b, pos)),
                 )?;
                 head += now.elapsed();
                 // Only expose a score when the shortlist actually computed mass.
@@ -1418,6 +1531,7 @@ impl State {
                 Ok((id, extend && !skipped))
             },
         )?;
+        self.bias = bias;
         if let Some(p) = &mut self.pause {
             p.observe(used, prune, skipped);
         }
@@ -1519,7 +1633,16 @@ impl State {
         let probe = std::env::var("QROX_MTP_SHADOW_DELTA").as_deref() == Ok("1");
         let recycle = std::env::var("QROX_MTP_SHADOW_RECYCLE").as_deref() == Ok("1");
         let mut recent = std::collections::VecDeque::new();
-        if probe || recycle {
+        let mut biases = Vec::new();
+        if std::env::var("QROX_MTP_SHADOW_BIAS").as_deref() == Ok("1") {
+            biases.push(DraftBias::new(0., 0.));
+            for rate in [0.125, 0.5, 1.] {
+                for scale in [0.125, 0.5, 1.] {
+                    biases.push(DraftBias::new(rate, scale));
+                }
+            }
+        }
+        if probe || recycle || !biases.is_empty() {
             trace.probe = Some(Box::new([[0.; H]; 4]));
         }
         for pos in prompt..tokens.len().saturating_sub(1) {
@@ -1588,6 +1711,28 @@ impl State {
             }
             // Test the previous committed head error as a correction to the
             // current draft. Never use the current target vector for prediction.
+            if let Some(x) = trace.probe.as_deref().filter(|_| !biases.is_empty()) {
+                let Some(crate::coarse::Proposal::Two(head)) = model.mtp_coarse.as_ref() else {
+                    return Err(invalid());
+                };
+                let [draft] = w.head.mix(std::array::from_ref(x));
+                let [target] = model.head.mix(std::array::from_ref(&residuals[pos]));
+                let history = &tokens[..=pos];
+                let extra = (!head.should_expand(history, prompt)).then(|| head.history_tiles(history));
+                let truth = tokens[pos + 1];
+                let index = pos - prompt;
+                for b in biases.iter_mut().filter(|b| b.next == index) {
+                    let input: [f32; H] = std::array::from_fn(|i| draft.input[i] + b.scale * b.bias[i]);
+                    let q: Vec<_> = input.as_chunks::<32>().0.iter().map(crate::shared::quant).collect();
+                    let (id, _, _) = head.scan::<true, true, false>(
+                        &model.out.blocks, &q, None, extra.as_deref(),
+                    )?;
+                    if b.scale == 0. && id != ids[0] {
+                        return Err(invalid());
+                    }
+                    b.observe(index, id == truth, ids[0] == truth, &target.input, &draft.input);
+                }
+            }
             if let Some(x) = trace.probe.as_deref().filter(|_| probe) {
                 let Some(crate::coarse::Proposal::Two(head)) = model.mtp_coarse.as_ref() else {
                     return Err(invalid());
@@ -1630,6 +1775,10 @@ impl State {
             println!("mtp_shadow={} depth={depth} hits={hits} rank={rank} prefix={:?}", pos - prompt, trace.scores);
             self.record(pos, std::iter::once(residuals[pos]));
         }
+        for b in biases {
+            println!("mtp_bias={} scale={} rounds={} hits={} gained={} lost={}",
+                b.rate, b.scale, b.rounds, b.hits, b.gained, b.lost);
+        }
         Ok(())
     }
 
@@ -1640,6 +1789,9 @@ impl State {
     }
 
     pub fn report(&self) {
+        if let Some(b) = &self.bias {
+            println!("mtp_bias_updates={}", b.updates);
+        }
         if let Some(end) = self.deferred_ends.last() {
             println!("mtp_unneeded_context={end}");
         }

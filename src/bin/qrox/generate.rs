@@ -268,6 +268,7 @@ struct Execution {
     mtp_reject_pct: u8,
     mtp_confidence: mtp::Confidence,
     mtp_tail_pause: bool,
+    mtp_bias: bool,
     mtp_draft_run: bool,
     adaptive_mtp: bool,
     mtp_backoff: bool,
@@ -1342,6 +1343,7 @@ pub fn run(
     let reject_pct = percentages("QROX_MTP_REJECT_PCT")?;
     let second_pct = percentages("QROX_MTP_SECOND_PCT")?;
     let first_pct = percentages("QROX_MTP_FIRST_PCT")?;
+    let mtp_bias = flags("QROX_MTP_BIAS", "0")?;
     let mtp_tail_pause = flags("QROX_MTP_TAIL_PAUSE", "0")?;
     let mtp_draft_run = flags("QROX_MTP_DRAFT_RUN", "0")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
@@ -2289,6 +2291,7 @@ pub fn run(
             replay_range,
             mtp_reject_pct,
             mtp_confidence,
+            mtp_bias: mtp_bias[round % mtp_bias.len()],
             mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
             mtp_draft_run: mtp_draft_run[round % mtp_draft_run.len()],
             mtp_backoff: backoff,
@@ -8459,6 +8462,10 @@ impl Model {
         let mut mtp = self.mtp.as_ref().filter(|_| execution.mtp > 0).map(|w| {
             (mtp::State::new(new_cache(), execution.mtp_tail_pause && execution.mtp_confidence.tail_enabled()), w)
         });
+        if execution.mtp_bias {
+            let (state, _) = mtp.as_mut().ok_or_else(invalid)?;
+            state.enable_bias();
+        }
         // Keep at most 256 residuals (+ one final tile). The first neural
         // proposal replays the original cache batches before reading any KV.
         let defer_plan = execution.mtp_defer_plan && !shadow && prompt.saturating_add(count) <= 256
@@ -9407,6 +9414,9 @@ impl Model {
                     }
                     rows.truncate(pos);
                     rows.extend(tile.iter().map(|(x, _)| x[0]));
+                }
+                if execution.mtp_bias && pos >= prompt {
+                    state.commit_bias(pos, self, &tile[0].0[0]);
                 }
                 state.record(pos, tile.iter().map(|(x, _)| x[0]));
                 if pos < prompt {
