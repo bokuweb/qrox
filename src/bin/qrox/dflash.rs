@@ -2296,10 +2296,61 @@ mod tests {
         }
     }
 
+    // The selector only sees MTP's first confidence. Consult the reference
+    // after choosing the draft, then resume at the first uncommitted row.
+    fn replay_switch(mtp: &[usize], df: &[usize], scores: &[f32], width: usize, cutoff: f32)
+        -> [usize; 4]
+    {
+        assert_eq!(mtp.len(), df.len());
+        assert_eq!(mtp.len(), scores.len());
+        assert!((2..=6).contains(&width));
+        let (mut pos, mut calls, mut switches, mut rejected) = (0, 0, 0, 0);
+        while pos < mtp.len() {
+            let rows = width.min(mtp.len() - pos);
+            let switch = rows > 1 && scores[pos] < cutoff;
+            let hits = if switch { df[pos] } else { mtp[pos] };
+            let advance = (1 + hits).min(rows);
+            rejected += rows - advance;
+            switches += usize::from(switch);
+            calls += 1;
+            pos += advance;
+        }
+        [calls, switches, pos - calls, rejected]
+    }
+
+    #[test]
+    fn replay_switch_skips_accepted_positions_and_clips_tail() {
+        let m = [0, 0, 0, 5, 0, 0, 0];
+        let d = [2, 0, 0, 0, 0, 0, 0];
+        let p = [0., 0., 0., 0.5, 0., 0., 0.];
+        assert_eq!(replay_switch(&m, &d, &p, 3, 0.5), [3, 1, 4, 0]);
+        assert_eq!(replay_switch(&m, &d, &p, 3, 0.), [5, 0, 2, 6]);
+    }
+
     fn compare_shadow(output: &[u64], start: usize, dflash: &[usize], log: &str) {
         let mtp = shadow_hits(log, output).expect("MTP trace must match every output ID");
         let df = &dflash[1..];
         let mtp = &mtp[..df.len()];
+        let scores: Option<Vec<f32>> = log.lines()
+            .filter(|l| l.starts_with("mtp_shadow="))
+            .take(df.len())
+            .map(|l| l.split_once("prefix=[")?.1.split_once(',')?.0.parse::<f32>().ok()
+                .filter(|p| (0.0..=1.0).contains(p)))
+            .collect();
+        if let Some(scores) = scores {
+            let mut overlap = [0usize; 4];
+            for (&m, &d) in mtp.iter().zip(df) {
+                overlap[usize::from(m > 0) + 2 * usize::from(d > 0)] += 1;
+            }
+            eprintln!("first_neither_mtp_df_both={overlap:?}");
+            for width in [2, 3, 6] {
+                for cutoff in [0., 0.25, 0.5, 0.75, 1.01] {
+                    let [calls, switches, accepted, rejected] =
+                        replay_switch(mtp, df, &scores, width, cutoff);
+                    eprintln!("switch_width={width} cutoff={cutoff} calls={calls} df={switches} accepted={accepted} rejected={rejected}");
+                }
+            }
+        }
         let either: Vec<_> = df.iter().zip(mtp).map(|(&d, &m)| d.max(m)).collect();
         let routes = std::env::var_os("QROX_REPLAY_ROUTES").unwrap();
         let layers = load_routes(routes, start + output.len(), start);
