@@ -18,6 +18,10 @@ on:
         description: Compare vector scaling on Q5_K gate and up projections
         type: boolean
         default: false
+      gfni_gate:
+        description: Compare GFNI single gate and up on spread and concentrated expert routes
+        type: boolean
+        default: false
       gfni_packed:
         description: Check packed GFNI single positions and forced two-token drafts separately
         type: boolean
@@ -146,6 +150,15 @@ jobs:
             ./q6-tests --exact q6::profile_q6_pair_stream --ignored --nocapture --test-threads=1
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_TUNED_PAIR=1
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
+            exit 0
+          fi
+          if [[ "${{ inputs.gfni_gate }}" == true ]]; then
+            grep -qw gfni /proc/cpuinfo || exit 0
+            export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_GFNI_GATE=1
+            for hot in 0 1; do
+              echo "hot_routes=$hot"
+              QROX_SYNTHETIC_HOT=$hot MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
+            done
             exit 0
           fi
           if [[ "${{ inputs.gfni_packed }}" == true ]]; then

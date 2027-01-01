@@ -1179,6 +1179,7 @@ pub fn run(
     let scale_flags = flags("QROX_MTP_SCALE_PAIR", "0")?;
     let align_flags = flags("QROX_MTP_ALIGN_PAIR", "0")?;
     let ahead_flags = flags("QROX_MTP_AHEAD_PAIR", "0")?;
+    let gate_gfni_flags = flags("QROX_Q6_GFNI_GATE", "0")?;
     let packed_gfni_flags = flags("QROX_Q6_GFNI_PACKED", "0")?;
     let gfni6_flags = flags("QROX_Q6_GFNI_DOWN", "0")?;
     let shuffle6_flags = flags("QROX_Q6_SHUFFLE_DOWN", "0")?;
@@ -1890,13 +1891,15 @@ pub fn run(
         }
         let packed_gfni = cfg!(target_feature = "gfni") && !six && q6_blocks4
             && packed_gfni_flags[round % packed_gfni_flags.len()];
+        let packed_gate = packed_gfni || (cfg!(target_feature = "gfni") && !six && q6_blocks4
+            && gate_gfni_flags[round % gate_gfni_flags.len()]);
         let q6_gfni_down = !packed_gfni && cfg!(target_feature = "gfni") && !six && q6_blocks4
             && gfni6_flags[round % gfni6_flags.len()];
         let q6_shuffle_down = !packed_gfni && !q6_gfni_down && !six && q6_blocks4 && shuffle6_flags[round % shuffle6_flags.len()];
         let q6_sparse_down =
             !packed_gfni && !q6_gfni_down && !q6_shuffle_down && !six && q6_blocks4 && sparse6_flags[round % sparse6_flags.len()];
         let q6_stream = !packed_gfni && !six && q6_blocks4 && stream6_flags[round % stream6_flags.len()];
-        let q6_row_gate = !packed_gfni && !six && q6_blocks4 && !q6_stream && row6_flags[round % row6_flags.len()];
+        let q6_row_gate = !packed_gate && !six && q6_blocks4 && !q6_stream && row6_flags[round % row6_flags.len()];
         let q6_two = two_flags[round % two_flags.len()] && qrox::q6::HAS_CENTERED;
         let q6_reload_down = q6_two && reload_flags[round % reload_flags.len()];
         let q6_fused =
@@ -2039,7 +2042,7 @@ pub fn run(
             crate::moe::SHARE_Q45.set(share);
             crate::moe::Q6_BLOCKS4.set(q6_blocks4);
             crate::moe::Q6_ROW_GATE.set(q6_row_gate);
-            crate::moe::Q6_GFNI_PACKED.set(packed_gfni);
+            crate::moe::Q6_GFNI_PACKED.set([packed_gate, packed_gfni]);
             crate::moe::Q6_PACKED_CALLS.set([0; 2]);
             crate::moe::Q6_GFNI_DOWN.set(q6_gfni_down);
             crate::moe::TUNED_TRIPLE.set(tuned_triple);
@@ -2763,6 +2766,7 @@ pub fn run(
             println!("q6_scale_pair={scale_pair}");
             println!("q6_align_pair={align_pair} calls={align_calls}");
             println!("q6_ahead_pair={ahead_pair} calls={ahead_calls}");
+            println!("q6_gfni_gate={packed_gate}");
             println!("q6_gfni_packed={packed_gfni} gate_up={} down={}", packed_calls[0], packed_calls[1]);
             println!("q6_gfni_down={q6_gfni_down} calls={gfni_calls}");
             println!("gdn_borrow_z={borrow_z} calls={borrowed}");
