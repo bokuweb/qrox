@@ -862,7 +862,7 @@ pub(super) struct State {
     prefix_calls: usize,
     #[cfg(test)]
     ranks: [[u64; 16]; 5],
-    #[cfg(test)]
+    pub(super) score_prefix: bool,
     conditional: [f32; 5],
     #[cfg(test)]
     wide: Vec<(f32, usize)>,
@@ -1034,6 +1034,29 @@ fn tree_uses_branch_parent_and_respects_budget() {
     assert_eq!(tree_matches(&tree[..5], &[3, 7]), 0);
     assert_eq!(tree_matches(&tree[..10], &[3, 6, 12, 24, 48]), 5);
     assert_eq!(tree_matches(&tree, &[3, 4]), 1);
+}
+
+// Approximate conditional probabilities within the selector shortlist.
+// Preserve the two-row floor used by the grouped verifier.
+fn prefix_limit(probabilities: &[f32; 5], cap: usize, cutoff: f32) -> usize {
+    let mut survival = 1.;
+    for (i, &p) in probabilities.iter().take(cap.saturating_sub(1)).enumerate() {
+        survival *= p;
+        if !survival.is_finite() || survival < cutoff {
+            return (i + 1).max(2).min(cap);
+        }
+    }
+    cap
+}
+
+#[test]
+fn shortlist_limit_preserves_pair_and_caps() {
+    for cap in 0..=6 {
+        assert_eq!(prefix_limit(&[1.; 5], cap, 0.4), cap);
+        assert_eq!(prefix_limit(&[0.; 5], cap, 0.4), cap.min(2));
+        assert_eq!(prefix_limit(&[0.8, 0.5, 0.9, 1., 1.], cap, 0.4), cap.min(3));
+        assert_eq!(prefix_limit(&[1., 1., f32::NAN, 1., 1.], cap, 0.4), cap.min(3));
+    }
 }
 
 impl State {
@@ -1419,10 +1442,12 @@ impl State {
             let mut second = f32::NEG_INFINITY;
             #[cfg(test)]
             let mut ranking = Vec::with_capacity(16);
-            for (mut s, id) in best {
+            let mut scores = [0.; 16];
+            for (slot, (mut s, id)) in best.into_iter().enumerate() {
                 for j in 0..256 {
                     s += code(&w.pred, prev, j) * hp[i * 256 + j] * code(&w.succ, id, j)
                 }
+                if self.score_prefix { scores[slot] = s; }
                 #[cfg(test)]
                 ranking.push((s, id as u64));
                 if s > top.0 {
@@ -1449,14 +1474,23 @@ impl State {
                         })
                     }));
                 }
-                self.conditional[i - 1] = ranking.iter()
-                    .map(|&(s, _)| (s - top.0).exp()).sum::<f32>().recip();
+                if !self.score_prefix {
+                    self.conditional[i - 1] = ranking.iter()
+                        .map(|&(s, _)| (s - top.0).exp()).sum::<f32>().recip();
+                }
                 self.ranks[i - 1] = std::array::from_fn(|j| ranking[j].1);
                 assert_eq!(self.ranks[i - 1][0], top.1 as u64);
+            }
+            if self.score_prefix {
+                self.conditional[i - 1] = scores.iter()
+                    .map(|s| (s - top.0).exp()).sum::<f32>().recip();
             }
             margins[i - 1] = top.0 - second;
             prev = top.1;
             ids[i - 1] = prev as u64;
+        }
+        if self.score_prefix {
+            self.live_limit = prefix_limit(&self.conditional, rows, 0.4);
         }
         #[cfg(test)]
         if !prefix3 && std::env::var_os("QROX_REPLAY_TREE").is_some() {
@@ -1765,7 +1799,9 @@ mod tests {
                 w.sparse = true;
                 let mut state = State::new(first - 1);
                 let mut short = State::new(first - 1);
+                short.score_prefix = true;
                 let mut observations = Vec::new();
+                let mut confidence = Vec::new();
                 let mut witnesses = Vec::new();
                 let mut wide = Vec::new();
                 let mut look = Vec::new();
@@ -1800,10 +1836,12 @@ mod tests {
                     assert_eq!(pair[..2], draft[..2]);
                     assert_eq!(margins.map(f32::to_bits)[..2], full_margins.map(f32::to_bits)[..2]);
                     assert_eq!(state.ranks[..2], short.ranks[..2]);
+                    assert_eq!(short.live_limit, prefix_limit(&state.conditional, 3, 0.4));
                     assert!(state.kv == short.kv);
                     let gold = &ids[pos + 1..pos + 6];
                     let n = draft.iter().zip(gold).take_while(|(a, b)| a == b).count();
                     observations.push((n, full_margins));
+                    confidence.push(state.conditional);
                     if let Some(suffix) = state.suffix.take() {
                         let (same, gaps) = suffix.rank(&w, 0, ids[pos]);
                         assert_eq!(same, draft);
@@ -1973,6 +2011,43 @@ mod tests {
                             verified += width;
                         }
                         eprintln!("assumed_route_pct={marginal} bounded={bounded} tokens={cursor} calls={calls} verified={verified}");
+                    }
+                }
+                // Offline lower bound. A verified prefix of length n permits
+                // advancing by any width up to n+1 without wasting a row.
+                let end = observations.len();
+                let mut optimal = vec![0usize; end + 1];
+                for pos in (0..end).rev() {
+                    let last = (pos + observations[pos].0 + 1).min(end);
+                    optimal[pos] = 1 + optimal[pos + 1..=last].iter().min().unwrap();
+                }
+                eprintln!("width_oracle tokens={end} calls={} verified={end}", optimal[0]);
+                for cutoff in [0., 0.2, 0.3, 0.4, 0.5, 0.6, 0.7] {
+                    for mode in ["first", "chain", "pair"] {
+                        let (mut at, mut calls, mut verified, mut single) = (0, 0, 0, 0);
+                        while at < end {
+                            let (matches, gaps) = observations[at];
+                            let cap = draft_live(gaps, 6.min(end - at));
+                            let mut width = cap;
+                            let mut survival = 1.;
+                            for (i, p) in confidence[at].iter().take(cap - 1).enumerate() {
+                                survival *= p;
+                                if survival < cutoff {
+                                    width = if mode == "pair" { (i + 1).max(2) } else { i + 1 };
+                                    break;
+                                }
+                                if mode == "first" { break; }
+                            }
+                            if mode == "pair" {
+                                assert_eq!(width, prefix_limit(&confidence[at], cap, cutoff));
+                            }
+                            single += usize::from(width == 1 && cap > 1);
+                            verified += width;
+                            calls += 1;
+                            at += width.min(matches + 1);
+                        }
+                        assert!(calls >= optimal[0] && verified >= end);
+                        eprintln!("width_conf cutoff={cutoff} mode={mode} calls={calls} verified={verified} single={single}");
                     }
                 }
                 // Stop all policies at exactly the same output length.

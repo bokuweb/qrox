@@ -36,7 +36,17 @@ case "$trim:$pack:$first:$panel" in
 esac
 conservative=${QROX_COMPARE_DFLASH_CONSERVATIVE:-0}
 route_width=${QROX_COMPARE_DFLASH_ROUTE_WIDTH:-0}
-export QROX_DFLASH_ROUTE_WIDTH=0
+score_prefix=${QROX_COMPARE_DFLASH_SCORE_PREFIX:-0}
+export QROX_DFLASH_ROUTE_WIDTH=0 QROX_DFLASH_SCORE_PREFIX=0
+case "$score_prefix" in
+    0) ;;
+    1)
+        [[ "$route_width:$conservative" == 0:0 ]] || exit 2
+        conservative=1
+        export QROX_DFLASH_SCORE_PREFIX=0,0,1,1,0,0
+        ;;
+    *) exit 2 ;;
+esac
 case "$route_width:$conservative" in
     0:0|0:1) ;;
     1:0)
@@ -73,7 +83,7 @@ case "$conservative" in
     1)
         [[ "$inputs:$trim:$pack:$first:$panel:$cap:$adaptive" == 0:0:0:0:0:0:0 ]] || exit 2
         export QROX_DFLASH_CONSERVATIVE=0,0,1,1,0,0 QROX_DRAFT_TRIM=0,1,1,1,1,0
-        if [[ $route_width == 1 ]]; then export QROX_DFLASH_CONSERVATIVE=0; fi
+        if [[ $route_width == 1 || $score_prefix == 1 ]]; then export QROX_DFLASH_CONSERVATIVE=0; fi
         export QROX_DFLASH_PANEL=0 QROX_DRAFT_BRIDGE=0
         ;;
     *) exit 2 ;;
@@ -151,7 +161,7 @@ fi
 bash "$(dirname "$0")/check_greedy.sh" "$dir/log"
 # Do not emit prompts or generated IDs. Keep per-trial sums separate from
 # wall time because a short final suffix may use ordinary decoding.
-awk -v route_width="$route_width" -v suffix="$suffix" -v probe="$probe" -v conservative="$conservative" -v inputs="$inputs" -v adaptive="$adaptive" -v prefix="$prefix" -v cap_width="$cap_width" -v cap="$cap" -v five="$five" -v panel="$panel" -v first="$first" -v pack="$pack" -v trim="$trim" -v count="$QROX_PREDICT" '
+awk -v score_prefix="$score_prefix" -v route_width="$route_width" -v suffix="$suffix" -v probe="$probe" -v conservative="$conservative" -v inputs="$inputs" -v adaptive="$adaptive" -v prefix="$prefix" -v cap_width="$cap_width" -v cap="$cap" -v five="$five" -v panel="$panel" -v first="$first" -v pack="$pack" -v trim="$trim" -v count="$QROX_PREDICT" '
 function fail(msg) {print msg > "/dev/stderr"; bad=1; exit 1}
 function val(name,   i,p) {
     for (i=1;i<=NF;i++) {
@@ -217,6 +227,10 @@ function val(name,   i,p) {
     printf "trial=%d %s\n",trial,$0
 }
 /^reject_head_calls=/ {seen++; skipped=val("skipped_rows")}
+/^dflash_score_limit=/ {
+    if (!score_prefix || (trial!=2 && trial!=3) || val("dflash_score_limit")<2 || val("dflash_score_limit")>6) fail("unexpected shortlist limit")
+    limits++
+}
 /^draft_live=/ {
     if (adaptive && poor>=2 && val("draft_live")>3) fail("adaptive width exceeds cap")
     if (cap && (prefix || trial==2 || trial==3) && val("draft_live")>cap_width) fail("DFlash width exceeds cap")
@@ -243,6 +257,8 @@ function val(name,   i,p) {
     }
     routes=route_report=route_kept=route_positions=grouped=separate=serial_bytes=discarded=0
     if (adaptive && (proposals!=calls || short_calls!=expected_short)) fail("unexpected adaptive draft path")
+    if (score_prefix && cut && calls && !limits) fail("missing shortlist confidence")
+    limits=0
     if (adaptive && !plain) printf "trial=%d short_calls=%d\n",trial,short_calls
     if (prefix && (proposals!=calls || short_calls!=(cut?calls:0))) fail("unexpected prefix draft path")
     if (suffix && (proposals+reused!=calls || (cut && !measured[trial]))) fail("unexpected suffix counts")
@@ -256,7 +272,7 @@ function val(name,   i,p) {
     reject=!five && !plain && (suffix || probe || conservative || inputs || adaptive || panel || first || trim || cap || pack || cut)
     if (seen!=reject || (reject && scans!=calls)) fail("unexpected verification path")
     if (!plain) printf "trial=%d ctx_ms=%.2f layers_ms=%.2f head_ms=%.2f\n",trial,context,layers,head_ms
-    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d bypass=%d\n",trial,(plain?"plain":suffix?(cut?"suffix":"trim"):probe?(cut?"probe":"trim"):conservative?(cut?(route_width?"route_width":"conservative"):"trim"):inputs?(cut?"trim_inputs":"trim"):adaptive?(cut?"adaptive":"trim"):prefix?(cut?"prefix3":"six"):cap?(cut?("cap" cap_width):"trim"):five?(cut?"head5":"head6"):panel?(cut?"mlp_attention":"mlp"):first && cut?"skip_first":(first || trim && cut)?"trim":pack && cut?"packed":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls),bypass
+    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d bypass=%d\n",trial,(plain?"plain":suffix?(cut?"suffix":"trim"):probe?(cut?"probe":"trim"):conservative?(cut?(route_width?"route_width":score_prefix?"score_prefix":"conservative"):"trim"):inputs?(cut?"trim_inputs":"trim"):adaptive?(cut?"adaptive":"trim"):prefix?(cut?"prefix3":"six"):cap?(cut?("cap" cap_width):"trim"):five?(cut?"head5":"head6"):panel?(cut?"mlp_attention":"mlp"):first && cut?"skip_first":(first || trim && cut)?"trim":pack && cut?"packed":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls),bypass
     trial++
     keeps=""
     poor=expected_short=short_calls=proposals=layers=context=head_ms=0

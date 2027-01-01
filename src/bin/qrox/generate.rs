@@ -232,6 +232,7 @@ struct Execution {
     dflash_adaptive_width: bool,
     dflash_route_width: bool,
     dflash_conservative: bool,
+    dflash_score_prefix: bool,
     dflash_suffix: bool,
     trim_head: bool,
     trim_head_mix: bool,
@@ -1100,6 +1101,7 @@ pub fn run(
     let dflash_prefix3 = flags("QROX_DFLASH_PREFIX3", "0")?;
     let dflash_suffix = flags("QROX_DFLASH_SUFFIX", "0")?;
     let route_widths = flags("QROX_DFLASH_ROUTE_WIDTH", "0")?;
+    let score_prefix = flags("QROX_DFLASH_SCORE_PREFIX", "0")?;
     let dflash_conservative = flags("QROX_DFLASH_CONSERVATIVE", "0")?;
     let dflash_adaptive_width = flags("QROX_DFLASH_ADAPTIVE_WIDTH", "0")?;
     let dflash_cap3 = flags("QROX_DFLASH_CAP3", "0")?;
@@ -2103,6 +2105,7 @@ pub fn run(
             dflash_prefix3: mtp == 0 && learned && dflash_prefix3[round % dflash_prefix3.len()],
             dflash_suffix: mtp == 0 && learned && dflash_suffix[round % dflash_suffix.len()],
             dflash_route_width,
+            dflash_score_prefix: mtp == 0 && learned && score_prefix[round % score_prefix.len()],
             dflash_conservative: mtp == 0 && learned && dflash_conservative[round % dflash_conservative.len()],
             dflash_adaptive_width: mtp == 0 && learned && dflash_adaptive_width[round % dflash_adaptive_width.len()],
             dflash_cap3: mtp == 0 && learned && dflash_cap3[round % dflash_cap3.len()],
@@ -7975,6 +7978,12 @@ impl Model {
         let mut skipped = 0;
         let mut width_policy = DraftWidth::default();
         let mut route_policy = RouteWidth::default();
+        if execution.dflash_score_prefix && (N != 1 || execution.bridge || !execution.trim_draft
+            || !execution.grouped || !crate::parallel::active() || execution.dflash_suffix
+            || execution.dflash_conservative || execution.dflash_route_width)
+        {
+            return Err(invalid());
+        }
         if execution.dflash_route_width && (N != 1 || execution.bridge || !execution.trim_draft
             || !execution.grouped || !crate::parallel::active() || execution.dflash_conservative
             || traffic.is_none())
@@ -8004,6 +8013,7 @@ impl Model {
             state.pack_fc = execution.pack_fc;
             state.live_context = execution.live_context;
             state.reuse_suffix = execution.dflash_suffix;
+            state.score_prefix = execution.dflash_score_prefix;
             state.probe = execution.probe_head.then_some([0; 16]);
             state
         });
@@ -8454,6 +8464,9 @@ impl Model {
                             }
                             let proposal = state.propose(weights, self, r, &seq[0], pos, short)?;
                             suffix_limit = state.live_limit;
+                            if trace && state.score_prefix {
+                                println!("dflash_score_limit={suffix_limit}");
+                            }
                             if let Some(probe) = &state.probe {
                                 candidates.clear();
                                 candidates.extend_from_slice(probe);
@@ -8834,7 +8847,10 @@ impl Model {
             }
             if let Some(ids) = flash_ids {
                 let measured = if short_draft { full_budget.min(3) } else { full_budget };
-                flash_trace.push((pos + 1, ids, measured.min(suffix_limit), budget));
+                // Confidence trims already-scored rows. Count their lost matches,
+                // unlike suffix reuse where no candidates exist beyond the limit.
+                let available = if execution.dflash_suffix { measured.min(suffix_limit) } else { measured };
+                flash_trace.push((pos + 1, ids, available, budget));
             }
             // A short MTP draft only fills the leading columns. The others hold
             // padding, so they need neither experts nor vocabulary scores.
