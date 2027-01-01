@@ -4135,3 +4135,44 @@ covers paired QKVZ inputs only.
 Removed the experiment. About half a percent less time inside QKVZ
 did not translate into a repeatable decode gain. These synthetic results
 do not measure c8a performance or real-model accuracy against llama.cpp.
+
+### MTP の履歴更新で確定した位置だけを混ぜる
+
+4970726 では、MTP が確定済みの本体残差から KV を再構築する際、
+2〜5位置しかないときに末尾を複製して6位置分の混合を行っていた処理を
+実際の位置数に合わせた。候補の提案、採択条件、棄却時の巻き戻しは同じ。
+2〜6位置で旧方式の混合出力と有効な入力の全要素をビット単位で照合し、
+キャッシュを1件ずつ構築した場合との次の層出力の一致もテストした。
+
+合成重みでの混合部分のみの時間（µs、4スレッド、旧 → 新）。
+順序を交互に変えて8回の平均を31組測定し、その中央値を掲載。
+[EPYC 9V74 の実行記録](https://github.com/bokuweb/qrox/actions/runs/53171347599/attempts/2)
+は mtp-projection.yml の context_mix=true で再現できる。
+
+| 確定位置数 | M1 Pro | EPYC 9V74 |
+| --- | ---: | ---: |
+| 2 | 666 → 252 | 895 → 342 |
+| 3 | 670 → 352 | 898 → 487 |
+| 4 | 671 → 457 | 891 → 626 |
+| 5 | 678 → 568 | 892 → 766 |
+
+```sh
+RAYON_NUM_THREADS=4 cargo test --release --locked --bin qrox -- \
+  --include-ignored --nocapture --test-threads=1 \
+  grouped_positions_match_single_positions profile_context_mix
+```
+
+M1 Pro の実モデル Q6 では、4スレッド、単独、最大5候補、DRAFT_RUN と
+LIVE_RUN 有効、COARSE=2、32,768行、延長95%、保持80%で測定。
+story は Q8_EVEN=1、variable は0。変更前と保存済み llama.cpp greedy
+出力の両方に対し、story は80個、variable は64個の全IDが一致した。
+
+| 入力 | 提案回数 | 採択数 / 提案数 | 次の提案前に処理する2 / 3 / 4 / 5位置の回数 |
+| --- | ---: | ---: | ---: |
+| story | 39 | 40 / 49 | 5 / 1 / 1 / 0 |
+| variable | 11 | 52 / 52 | 0 / 0 / 0 / 10 |
+
+最後の提案の後は更新が不要なので除外。1位置と6位置では従来から
+複製はない。実モデルの生成時にはメジャーページフォルトがそれぞれ
+213万回、34万回発生したため、速度比較には使わない。
+EPYC の表は KV 射影や本体検証を含まず、c8a の実モデル速度は未測定。
