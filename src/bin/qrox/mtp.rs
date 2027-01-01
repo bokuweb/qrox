@@ -23,6 +23,7 @@ pub(super) struct Confidence {
     deep: f32,
     extend: f32,
     pub second_pct: u8,
+    pub compact_tail: bool,
 }
 
 // A run contains only completely verified neural proposals. A skipped
@@ -589,7 +590,31 @@ fn first_window_charges_skipped_hits_and_includes_recovery() {
     assert_eq!(w.choose(base, &pair, false).first, 0.);
 }
 
+#[test]
+fn compact_tail_only_relaxes_shortlist_continuations() {
+    let mut base = Confidence::new(0, 80, 95, 0).unwrap().raise_first(0.5);
+    assert_eq!(base.for_rows(false).thresholds(0, 0.6), (false, false));
+    base.compact_tail = true;
+    assert_eq!(base.for_rows(true).thresholds(0, 0.6), (false, false));
+    let relaxed = base.for_rows(false);
+    assert!(relaxed.thresholds(0, 0.45).0);
+    assert_eq!(relaxed.thresholds(0, 0.6), (false, true));
+    assert_eq!(relaxed.thresholds(1, 0.35), (false, false));
+    assert!(relaxed.thresholds(2, 0.29).0);
+    assert_eq!(base.for_rows(true).thresholds(1, 0.35), (true, false));
+}
+
 impl Confidence {
+    // Only the draft changes. Every retained position still needs verification.
+    fn for_rows(mut self, sparse: bool) -> Self {
+        if self.compact_tail && !sparse {
+            self.extend = 0.40;
+            self.keep = 0.30;
+            self.deep = 0.30;
+        }
+        self
+    }
+
     pub fn raise_first(mut self, floor: f32) -> Self {
         self.first = self.first.max(floor);
         self
@@ -611,6 +636,7 @@ impl Confidence {
             deep: keep.max(f32::from(deep) / 100.),
             extend,
             second_pct: 0,
+            compact_tail: false,
         })
     }
 
@@ -1503,13 +1529,17 @@ impl State {
         let history = &tokens[..=pos];
         let pages = draft_rows(w.vocab.prefix(history), history, w.sparse_history);
         let first_pos = *self.draft_start.get_or_insert(pos);
+        let mut confidence = confidence;
         let (extra, rows) = match model.mtp_coarse.as_ref() {
             Some(crate::coarse::Proposal::Two(head)) if pages.is_none() => {
                 if head.should_expand(&tokens[..=pos], first_pos) {
                     (None, V)
                 } else {
                     let extra = head.history_tiles(&tokens[..=pos]);
-                    let rows = head.rows(&extra);
+                    let (rows, expanded) = head.row_plan(&extra);
+                    if head.auto_japanese {
+                        confidence = confidence.for_rows(expanded);
+                    }
                     (Some(extra), rows)
                 }
             }

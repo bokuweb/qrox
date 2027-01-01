@@ -338,8 +338,13 @@ impl Shortlist {
     }
 
     pub(crate) fn rows(&self, extra: &[usize]) -> usize {
-        let sparse = if self.use_sparse(extra) { self.sparse.len() } else { 0 };
-        (self.prefix + extra.len() + sparse) * 16
+        self.row_plan(extra).0
+    }
+
+    pub(crate) fn row_plan(&self, extra: &[usize]) -> (usize, bool) {
+        let expanded = self.use_sparse(extra);
+        let sparse = if expanded { self.sparse.len() } else { 0 };
+        ((self.prefix + extra.len() + sparse) * 16, expanded)
     }
 
     pub fn bytes(&self) -> usize {
@@ -612,8 +617,8 @@ fn packed_scores_and_selection() {
     restricted.auto_japanese = true;
     let one = restricted.history_tiles(&[400, 401, 400]);
     let two = restricted.history_tiles(&[400, 801]);
-    assert_eq!(restricted.rows(&one), K + 16);
-    assert_eq!(restricted.rows(&two), K + 64);
+    assert_eq!(restricted.row_plan(&one), (K + 16, false));
+    assert_eq!(restricted.row_plan(&two), (K + 64, true));
     assert!(!restricted.covers(937, &one));
     assert!(restricted.covers(937, &two));
     assert!(!restricted.covers(936, &two));

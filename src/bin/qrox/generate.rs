@@ -1378,6 +1378,7 @@ pub fn run(
         _ => return Err(invalid()),
     };
     let joint_scan = flags("QROX_MTP_JOINT_SCAN", "0")?;
+    let compact_tail = flags("QROX_MTP_COMPACT_TAIL", "0")?;
     let auto_kana_rows = flags("QROX_MTP_AUTO_JAPANESE", "0")?;
     let kana_rows = flags("QROX_MTP_JAPANESE", "0")?;
     let cluster_rows = flags("QROX_MTP_CLUSTER", "0")?;
@@ -2237,6 +2238,14 @@ pub fn run(
             mtp_deep_keep_pct,
         )?;
         mtp_confidence.second_pct = second_pct[round % second_pct.len()];
+        if compact_tail[round % compact_tail.len()] {
+            if !auto_kana_rows[round % auto_kana_rows.len()] || mtp != 5
+                || (mtp_prefix_pct, mtp_keep_pct, mtp_deep_keep_pct) != (95, 80, 0)
+                || mtp_confidence.second_pct != 0 {
+                return Err(invalid());
+            }
+            mtp_confidence.compact_tail = true;
+        }
         if mtp_confidence.second_pct > 0 {
             if mtp_confidence.second_pct >= mtp_prefix_pct || mtp_keep_pct == 0 {
                 return Err(invalid());
@@ -2256,7 +2265,8 @@ pub fn run(
         let mtp_pair_bands = pair_bands[round % pair_bands.len()] || mtp_weak_history;
         let windows = [mtp_flex, mtp_pair_bands, mtp_first_window, mtp_weak_window, mtp_single_window, mtp_low_window]
             .into_iter().filter(|&on| on).count();
-        if (mtp_weak_history && (pair_bands[round % pair_bands.len()] || mtp_keep_pct <= mtp_first_pct))
+        if (mtp_confidence.compact_tail && windows > 0)
+            || (mtp_weak_history && (pair_bands[round % pair_bands.len()] || mtp_keep_pct <= mtp_first_pct))
             || (mtp_cold_pause && !mtp_pair_bands)
             || (mtp_cold_copy && (!mtp_cold_pause || mtp != 5 || mtp_copy_min != 0 || mtp_expert_guard))
             || (windows > 0 && mtp_prefix_pct == 0)
@@ -2274,6 +2284,7 @@ pub fn run(
         }
         println!("mtp_copy_wide={mtp_copy_wide}");
         println!("mtp_prefix_pct={mtp_prefix_pct}");
+        if mtp_confidence.compact_tail { println!("mtp_compact_tail=true"); }
         if mtp_draft_run[round % mtp_draft_run.len()] {
             println!("mtp_draft_run=true");
         }

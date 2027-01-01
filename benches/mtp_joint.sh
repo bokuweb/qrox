@@ -18,10 +18,10 @@ export QROX_MTP_ADAPT_ROWS=0 QROX_MTP_SHADOW=0
 # Warm up A. Reverse order in each pair of triples.
 buffers=0 history=0 flex=0 japanese=0 novel=0
 export QROX_MTP_NOVEL_FLOOR=0 QROX_MTP_SECOND_PCT=0 QROX_MTP_BIAS=0
-export QROX_MTP_JAPANESE=0 QROX_MTP_AUTO_JAPANESE=0
+export QROX_MTP_JAPANESE=0 QROX_MTP_AUTO_JAPANESE=0 QROX_MTP_COMPACT_TAIL=0
 case ${QROX_JOINT_MODE:-scan} in
     scan) floor=0 ;;
-    live-japanese|live-second|live-bias)
+    live-japanese|live-second|live-bias|live-compact)
         floor=0 japanese=4
         if [[ $QROX_JOINT_MODE == live-second ]]; then
             japanese=5
@@ -29,6 +29,10 @@ case ${QROX_JOINT_MODE:-scan} in
         elif [[ $QROX_JOINT_MODE == live-bias ]]; then
             japanese=6
             export QROX_MTP_BIAS=''
+        elif [[ $QROX_JOINT_MODE == live-compact ]]; then
+            # Warm both policies before the measured A B B A rounds.
+            japanese=7
+            export QROX_MTP_STACK_PAIR=1 QROX_MTP_COMPACT_TAIL=''
         fi
         export QROX_MTP_JAPANESE='' QROX_MTP_AUTO_JAPANESE=''
         export QROX_MTP_DRAFT=5 QROX_MTP_DRAFT_RUN=1 QROX_MTP_LIVE_RUN=1
@@ -71,6 +75,7 @@ case ${QROX_JOINT_MODE:-scan} in
 esac
 order=(A A B C C B A C A B B A C)
 if ((japanese == 6)); then order=(A A B B A B A A B); fi
+if ((japanese == 7)); then order=(A B A B B A); fi
 export QROX_THREADS='' QROX_MTP_COARSE_ROWS='' QROX_MTP_CLUSTER='' QROX_MTP_JOINT_SCAN=''
 for mode in "${order[@]}"; do
     case "$mode" in
@@ -83,7 +88,13 @@ for mode in "${order[@]}"; do
         joint=$((japanese - 1)) kana=0
         if [[ $mode != A ]]; then rows=8192; fi
         if [[ $mode == C ]]; then kana=1; fi
-        if ((japanese == 6)); then
+        if ((japanese == 7)); then
+            joint=0 cluster=0 kana=1 rows=32768
+            compact=0
+            if [[ $mode == B ]]; then compact=1; fi
+            QROX_MTP_COMPACT_TAIL+=$sep$compact
+            QROX_MTP_AUTO_JAPANESE+=$sep$kana
+        elif ((japanese == 6)); then
             joint=0 cluster=0 kana=1 rows=32768
             bias=0
             if [[ $mode == B ]]; then bias=1; fi
@@ -149,13 +160,14 @@ if ((buffers)); then
 fi
 awk -v novel="$novel" -v japanese="$japanese" -v flex="$flex" -v history="$history" -v test_floor="$floor" -v cap="$QROX_MTP_DRAFT" -v order="${order[*]}" '
 BEGIN { n=split(order, modes, " "); FS="[ =]+" }
+/^mtp_compact_tail=true$/ { compact=1 }
 /^mtp_bias_updates=/ { updates=$2 }
 /^mtp_second_pct=/ { second=$2 }
 /^mtp_prefix_pct=/ { extend=$2 }
 /^mtp_keep_pct=/ { keep=$2 }
 /^mtp_coarse_columns=/ && japanese>=5 {
     if (!pending || $2+0<expected_calls) exit 1
-    if (i>1) print result, "scored=" $2
+    if (i>(japanese==7?2:1)) print result, "scored=" $2
     pending=0
 }
 /^mtp_live_run=/ { live=$2 }
@@ -193,8 +205,9 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
 /^mtp_coarse_prefix_rows=/ { prefix=$2 }
 /^usage=decode / { faults=$6 }
 /^mtp_head_rows=/ { rows=$2; head=$4 }
-/^mtp_calls=/ { calls=$2; acceptance=$0; sub(/ mtp_context_ms=.*/, "", acceptance) }
-/^threads=/ { for (j=1;j<NF;j++) if ($j=="per_seq_tps") tps=$(j+1) }
+/^mtp_committed=/ { committed=$2 }
+/^mtp_calls=/ { calls=$2; for (j=1;j<NF;j++) if ($j=="mtp_draft_ms") draft_ms=$(j+1); acceptance=$0; sub(/ mtp_context_ms=.*/, "", acceptance) }
+/^threads=/ { for (j=1;j<NF;j++) { if ($j=="per_seq_tps") tps=$(j+1); if ($j=="predicted") predicted=$(j+1) } }
 /^seq=0 ids=/ {
     mode=modes[++i]
     if (i==1) { ref=$0; base=acceptance; base_rows=rows }
@@ -205,7 +218,8 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
             if (joint!="false" || cluster!="false" || prefix!=32768 || kana<=0 || automatic!="true" ||
                 draft!=5 || run!="true" || live!="true" || traced!=calls || pending ||
                 expert_calls!=calls || verified!=calls || unique<=0 || discarded+0>unique+0 ||
-                second+0!=(japanese==6?0:(mode=="B"?70:(mode=="C"?50:0))) ||
+                compact+0!=(japanese==7 && mode=="B") ||
+                second+0!=(japanese>=6?0:(mode=="B"?70:(mode=="C"?50:0))) ||
                 updates+0!=(japanese==6 && mode=="B"?calls+0:0) || extend!=95 || keep!=80) exit 1
         } else if (japanese==4) {
             if (joint!="false" || cluster!="false" || prefix!=(mode=="C"?8192:32768) ||
@@ -220,9 +234,14 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
             prefix!=(mode=="A"?32768:8192) || (kana+0>0)!=(mode=="C") ||
             draft!=2 || traced!=calls) exit 1
         extra="japanese=" (kana+0) " accepted=" accepted " target_ms=" target " proposal_ms=" proposal
-        if (japanese>=5) extra=extra " recovery_ms=" recovery " logits_ms=" logits
+        if (japanese>=5) {
+            # The final scalar decode, if present, is outside mtp_calls.
+            scalar_tail=predicted-1-committed
+            if (committed!=calls+accepted || scalar_tail<0 || scalar_tail>1 || draft_ms<=0) exit 1
+            extra=extra " recovery_ms=" recovery " logits_ms=" logits " draft_ms=" draft_ms " base_calls=" (calls+scalar_tail)
+        }
         if (japanese==6) extra=extra " bias_updates=" (updates+0)
-        updates=second=extend=keep=kana=automatic=""
+        predicted=committed=draft_ms=compact=updates=second=extend=keep=kana=automatic=""
     } else if (test_floor) {
         want=(history || flex || novel)?"false":"true"
         if (joint!=want || cluster!=want || prefix!=32768 || draft!=cap) exit 1
