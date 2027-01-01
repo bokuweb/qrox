@@ -3,9 +3,10 @@ on:
   workflow_dispatch:
     inputs:
       sign_rows:
-        description: Compare signed VNNI across two rows on AMD
-        type: boolean
-        default: false
+        description: Compare signed VNNI on AMD (12 for two rows, 14 for four)
+        type: choice
+        options: ['0', '12', '14']
+        default: '0'
       join_ba:
         description: Overlap the two-position BA and QKVZ projections
         type: boolean
@@ -34,6 +35,7 @@ jobs:
     timeout-minutes: 15
     env:
       RUSTFLAGS: -C target-cpu=native
+      QROX_SIGN_MODE: ${{ inputs.sign_rows }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,7 +43,7 @@ jobs:
       - name: Check and time synthetic Q8 projections
         run: |
           lscpu | grep '^Model name'
-          if [[ "${{ inputs.sign_rows }}" == true ]]; then
+          if [[ "$QROX_SIGN_MODE" != 0 ]]; then
             [[ "${{ inputs.first_window }}" != true && "${{ inputs.single_window }}" != true && "${{ inputs.weak_window }}" != true && "${{ inputs.unroll_head }}" != true && "${{ inputs.join_ba }}" != true ]] || exit 2
             if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
               echo "::notice::Sign rows require AMD EPYC with AVX-512 VNNI"
@@ -82,7 +84,7 @@ jobs:
       - name: Compare warmed single-sequence synthetic decode on AMD
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
-            if [[ "${{ inputs.sign_rows }}" == true ]]; then
+            if [[ "$QROX_SIGN_MODE" != 0 ]]; then
               export QROX_COMPARE_SIGN_ROWS=1
             elif [[ "${{ inputs.join_ba }}" == true ]]; then
               export QROX_COMPARE_JOIN_BA=1

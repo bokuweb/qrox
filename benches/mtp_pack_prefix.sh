@@ -22,7 +22,9 @@ export QROX_PREFIX_SCALES=${QROX_PREFIX_SCALES:-0}
 export QROX_PACK_PREFIX=0,0,1,1,0,1,0,0,1
 if [[ ${QROX_REVERSE:-0} == 1 ]]; then export QROX_PACK_PREFIX=0,1,0,0,1,0,1,1,0; fi
 if [[ ${QROX_COMPARE_SIGN_ROWS:-0} == 1 ]]; then
-  export QROX_GDN_PAIR_ROWS=${QROX_PACK_PREFIX//1/12} QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
+  sign_mode=${QROX_SIGN_MODE:-12}
+  [[ $sign_mode == 12 || $sign_mode == 14 ]] || exit 2
+  export QROX_GDN_PAIR_ROWS=${QROX_PACK_PREFIX//1/$sign_mode} QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_JOIN_BA:-0} == 1 ]]; then
   export QROX_GDN_JOIN_BA=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_UNROLL_HEAD:-0} == 1 ]]; then
@@ -74,6 +76,10 @@ BEGIN {split(ENVIRON["QROX_GDN_PAIR_ROWS"], sign_rows, ","); split(ENVIRON["QROX
     if ($1!="gdn_join_ba=" (ba[++bj] ? "true":"false")) bad=1
     split($2,joins,"=")
 }
+/^mtp_expert_traffic_calls=/ {
+    split($1,tc,"="); split($2,tu,"="); split($3,ts,"="); split($4,td,"=")
+    if (tc[2]+0<=0 || tu[2]+0<=0 || td[2]+0>ts[2]+0 || ts[2]+0>tu[2]+0) bad=1
+}
 /^gdn_pair_rows=/ {
     split($2,i,"="); split($3,o,"="); split($4,d,"=")
     if (!i[2] || !o[2] || d[2]!=i[2]+o[2]) bad=1
@@ -90,4 +96,4 @@ END {
     echo "greedy IDs, run order or direct GDN calls differ" >&2
     exit 1
 }
-grep -E '^(gdn_join_ba=|mtp_single_window=|mtp_single_pairs=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_unroll=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"
+grep -E '^(mtp_depth=|mtp_expert_traffic_calls=|mtp_outcome=|gdn_join_ba=|mtp_single_window=|mtp_single_pairs=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_unroll=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"
