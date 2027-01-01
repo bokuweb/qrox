@@ -3931,3 +3931,19 @@ QROX_MTP_COLD_COPY=1。休止区間に確定済みの末尾4トークン以上�
 story と variable は llama.cpp、bakery と library は qrox 逐次生成が参照。
 日本語2例はもともと llama.cpp と6、5トークン目でそれぞれ異なる。
 休止と転記はいずれも既定で無効。
+
+[AMD EPYC 9V45 の合成測定](https://github.com/bokuweb/qrox/actions/runs/53158313216/attempts/3)。
+mtp-projection.yml で cold_copy=true、4スレッド、混合 Expert、80出力。
+各条件でウォームアップを含む10回の出力IDが qrox 逐次生成と一致。
+全計測のメジャーページフォルトは0。列は直前の転記比較と同じで各3回の中央値。
+
+| 合成条件 | A tok/s | B tok/s | C tok/s | C の転記採択 / 提案 | C / A |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| shift=0 repeat=0 | 11.125 | 11.069 | 11.119 | 0 / 0 | 1.00 |
+| shift=1 repeat=1 | 11.161 | 10.906 | 27.848 | 55 / 55 | 2.50 |
+
+後者は出力行列の先頭8行以外をゼロにして反復を促し、下書き側の
+列もずらした極端な条件。比較は行内だけで行う。C の中央試行は
+転記11回、検証計16回、本体1827 ms、logits 253 ms、復元11 ms。
+転記が完全一致しても検証費用が残る。実モデルや c8a、llama.cpp との
+速度比を示すものではない。
