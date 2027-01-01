@@ -2809,3 +2809,17 @@ Q6_K 88本・Q5_K 32本、単独、入力41、生成112。両条件で
 Rustの単独生成で `QROX_Q6_ROW_GATE=1 QROX_Q6_SHUFFLE_DOWN=1` を指定して試せる。
 Q6 blocks4が有効な場合に限定し、gate/upはstream指定を優先。既定は変更しない。
 実モデルでの比較には `QROX_COMPARE_Q6_ROWS=1 bash benches/mtp_pack_prefix.sh MODEL PROMPT_IDS` を使う。
+
+[合成MTP生成の追試](https://github.com/bokuweb/qrox/actions/runs/53094842319/attempts/3)。
+EPYC 9V45、4スレッド、単独、41入力・112出力、Q6_K 88本とQ5_K 32本。
+初回を除きABBAとBAABの各4回の中央値（時間はms）。9回とも生成ID一致、44/67採択。
+
+|設定|下書き|本体検証|語彙|復元|生成時間|tok/s|
+|---|---:|---:|---:|---:|---:|---:|
+|既定|526.05|6487.14|947.98|56.63|8066.45|13.762|
+|行単位＋shuffle|525.67|6419.89|947.33|57.72|8011.76|13.857|
+
+速度の中央値は+0.69%。隣接した4組では+0.51%、+3.39%、−3.91%、+0.13%。
+変動幅に対して差が小さく既定は維持。上記FFN単体とはCPU・重み・ルーティングが異なる。
+c8a実モデルや標準llama.cppとの比較は含まない。
+再現は `gh workflow run q6-stream.yml -f decode=true`（AMD AVX-512 VNNIのみ測定）。
