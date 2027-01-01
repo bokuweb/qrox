@@ -1604,3 +1604,16 @@ export QROX_THREADS=4 QROX_COMPARE_CLUSTER=1 QROX_POLICY_CAP=2
 QROX_Q8_EVEN=1 bash benches/mtp_policy.sh "$model_q6" "$p/story.ids" "$p/story-q6-greedy.ids"
 QROX_Q8_EVEN=0 bash benches/mtp_policy.sh "$model_q6" "$p/variable.ids" "$p/variable-q6-greedy.ids"
 ```
+
+#### 探索幅を決めた後の日本語追加例
+
+「雨上がりの朝、駅前の小さなパン屋に入ると、店主が笑顔で」
+（bakery.ids、17入力、特殊トークン追加なし）。同じCPU設定で標準版は
+2回ともbakery-q6-greedy.idsの64個に一致。Rust通常生成は偶数丸めで
+6個目、従来丸めで14個目に標準から分岐した。
+偶数丸めで上記と同じ最大2候補のMTPを実行すると、先頭AとABBA BAABの全9回で
+Rust通常生成の64個と一致した。採択16→19、検証46→43。
+ウォームアップ後もdecodeのmajor faultが各回11,352〜240,671回あり、
+生成速度の範囲はAが4.04〜11.04、Bが4.53〜11.82 tok/s。
+時間短縮の判定から除外する。2例とも採択数は増えたが、
+日本語全般での改善や標準との精度一致は確認できていない。
