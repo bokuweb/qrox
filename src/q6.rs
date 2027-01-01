@@ -1161,8 +1161,8 @@ pub fn matvec_tuned_pair<const K: usize>(
     y: [&mut [f32]; 2],
 ) -> bool {
     match K {
-        8 => two_layout::<K, 2, 4, 0, false, false, true>(w, x.each_ref(), y),
-        2 => two_layout::<K, 2, 4, 4, false, true, false>(w, x.each_ref(), y),
+        8 => two_layout::<K, 2, 4, 0, false, false, true, false>(w, x.each_ref(), y),
+        2 => two_layout::<K, 2, 4, 4, false, true, false, false>(w, x.each_ref(), y),
         _ => false,
     }
 }
@@ -1174,7 +1174,7 @@ pub fn matvec_tuned_triple<const K: usize>(
     x: &[[Input; K]; 3],
     y: [&mut [f32]; 3],
 ) -> bool {
-    two_layout::<K, 3, 6, 2, false, true, true>(w, x.each_ref(), y)
+    two_layout::<K, 3, 6, 2, false, true, true, false>(w, x.each_ref(), y)
 }
 
 // C=0 uses the 16-value input sums. C=2 and C=4 hoist the zero
@@ -1206,7 +1206,7 @@ pub(crate) fn matvec_two_refs<
     x: [&[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
-    two_layout::<K, N, M, C, RELOAD, SHUFFLE, false>(w, x, y)
+    two_layout::<K, N, M, C, RELOAD, SHUFFLE, false, false>(w, x, y)
 }
 
 #[inline(always)]
@@ -1218,6 +1218,7 @@ fn two_layout<
     const RELOAD: bool,
     const SHUFFLE: bool,
     const GFNI: bool,
+    const SCALE_PAIR: bool,
 >(
     w: &[u8],
     x: [&[Input; K]; N],
@@ -1241,6 +1242,16 @@ fn two_layout<
         target_feature = "avx2"
     ))]
     {
+        #[cfg(target_feature = "f16c")]
+        let factors = if SCALE_PAIR {
+            assert!(N == 2 && M == 4);
+            core::array::from_fn::<_, 4, _>(|j| {
+                let k = (2 * j) % K;
+                [x[0][k].d, x[1][k].d, x[0][k + 1].d, x[1][k + 1].d]
+            })
+        } else {
+            [[0.; 4]; 4]
+        };
         let seeds = x.map(correction_seeds::<K, C>);
         let mut outputs = y.map(|column| column.iter_mut());
         for row in w.chunks_exact(K * 210) {
@@ -1263,6 +1274,24 @@ fn two_layout<
                 let v = crate::q45::fold_columns(core::array::from_fn::<_, M, _>(|i| {
                     parts[i / N][i % N]
                 }));
+                #[cfg(target_feature = "f16c")]
+                if SCALE_PAIR {
+                    // Four lanes: block 0 tokens A/B, then block 1 tokens A/B.
+                    // Round both products separately, then add in GGUF order.
+                    use core::arch::x86_64::*;
+                    unsafe {
+                        let half = |b: usize| i16::from_le_bytes([blocks[b][208], blocks[b][209]]);
+                        let ds = _mm_setr_epi16(half(0), half(1), 0, 0, 0, 0, 0, 0);
+                        let scales = _mm_cvtph_ps(_mm_unpacklo_epi16(ds, ds));
+                        let dots = _mm_cvtepi32_ps(_mm_loadu_si128(v.as_ptr().cast()));
+                        let weights = _mm_mul_ps(scales, _mm_loadu_ps(factors[j].as_ptr()));
+                        let terms = _mm_mul_ps(weights, dots);
+                        let prev = _mm_castsi128_ps(_mm_loadl_epi64(acc.as_ptr().cast()));
+                        let sum = _mm_add_ps(_mm_add_ps(prev, terms), _mm_movehl_ps(terms, terms));
+                        _mm_storel_epi64(acc.as_mut_ptr().cast(), _mm_castps_si128(sum));
+                    }
+                    continue;
+                }
                 for b in 0..2 {
                     let d = crate::q45::half([blocks[b][208], blocks[b][209]]);
                     for i in 0..N {
@@ -1324,10 +1353,10 @@ fn two_blocks_preserve_scales_and_row_order() {
             matvec_two_seeded::<K, N, M, 2, false>,
             matvec_two_seeded::<K, N, M, 4, false>,
             |w: &[u8], x: &[[Input; K]; N], y: [&mut [f32]; N]| {
-                two_layout::<K, N, M, 0, false, false, true>(w, x.each_ref(), y)
+                two_layout::<K, N, M, 0, false, false, true, false>(w, x.each_ref(), y)
             },
             |w: &[u8], x: &[[Input; K]; N], y: [&mut [f32]; N]| {
-                two_layout::<K, N, M, 4, false, true, true>(w, x.each_ref(), y)
+                two_layout::<K, N, M, 4, false, true, true, false>(w, x.each_ref(), y)
             },
         ] {
             for value in [None, Some(-128), Some(127)] {
@@ -1504,13 +1533,25 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             x: &[[Input; K]; N],
             y: &mut [[f32; R]; N],
         ) -> bool {
-            two_layout::<K, N, M, C, false, S, G>(
+            two_layout::<K, N, M, C, false, S, G, false>(
                 w,
                 x.each_ref(),
                 y.each_mut().map(|r| r.as_mut_slice()),
             )
         }
-        let modes: [fn(&[u8], &[[Input; K]; N], &mut [[f32; R]; N]) -> bool; 9] = [
+        fn packed<const K: usize, const R: usize, const N: usize, const M: usize>(
+            w: &[u8],
+            x: &[[Input; K]; N],
+            y: &mut [[f32; R]; N],
+        ) -> bool {
+            let out = y.each_mut().map(|r| r.as_mut_slice());
+            if K == 8 {
+                two_layout::<K, N, M, 0, false, false, true, true>(w, x.each_ref(), out)
+            } else {
+                two_layout::<K, N, M, 4, false, true, false, true>(w, x.each_ref(), out)
+            }
+        }
+        let modes: [fn(&[u8], &[[Input; K]; N], &mut [[f32; R]; N]) -> bool; 10] = [
             matvec_group::<K, R, N>,
             fold::<K, R, N, M, 0, false, false>,
             fold::<K, R, N, M, 0, false, true>,
@@ -1520,7 +1561,9 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             fold::<K, R, N, M, 4, true, true>,
             fold::<K, R, N, M, 4, false, false>,
             fold::<K, R, N, M, 4, false, true>,
+            packed::<K, R, N, M>,
         ];
+        let modes = &modes[..if N == 2 { 10 } else { 9 }];
         let mut y = [[0.; R]; N];
         let mut reference = y;
         for w in data.chunks_exact(size) {
@@ -1538,7 +1581,7 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             }
         }
         for count in [1, 128] {
-            let mut times = [[0u128; 15]; 9];
+            let mut times = [[0u128; 15]; 10];
             for r in 0..18 {
                 for j in 0..modes.len() {
                     let m = (r + j) % modes.len();
@@ -1562,7 +1605,9 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
                 a[7]
             });
             std::println!(
-                "q6_{label}_stream K={K} count={count} group,c0,g0,c2s,g2s,c4s,g4s,c4,g4 ns={med:?}",
+                "q6_{label}_stream K={K} count={count} group,c0,g0,c2s,g2s,c4s,g4s,c4,g4{extra} ns={ns:?}",
+                extra = if N == 2 { ",packed_scale" } else { "" },
+                ns = &med[..modes.len()],
                 label = if N == 2 { "pair" } else { "triple" }
             );
         }
