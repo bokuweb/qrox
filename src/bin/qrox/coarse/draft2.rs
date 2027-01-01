@@ -220,6 +220,7 @@ pub(crate) struct Shortlist {
     tiles: Vec<Tile>,
     prefix: usize,
     adaptive: bool,
+    recent_exclude: Option<[u64; 4]>,
     pub(crate) cluster: bool,
     pub(crate) joint_scan: bool,
     calls: AtomicUsize,
@@ -234,6 +235,7 @@ impl Shortlist {
             sparse_masks: Vec::new(),
             auto_japanese: false,
             adaptive: false,
+            recent_exclude: None,
             cluster: false,
             joint_scan: false,
             prefix: w.len() / (B * 16),
@@ -252,6 +254,7 @@ impl Shortlist {
         self.sparse_masks.clear();
         self.auto_japanese = false;
         self.adaptive = adaptive;
+        self.recent_exclude = None;
         self.prefix = rows / 16;
         Ok(())
     }
@@ -282,9 +285,21 @@ impl Shortlist {
         }).collect();
     }
 
+    pub(crate) fn recent_window(&mut self, vocab: &[&str]) {
+        self.recent_exclude = Some(["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+            .map(|word| vocab.iter().position(|&v| v == word).map_or(u64::MAX, |i| i as u64)));
+    }
+
     // A previously unseen tile outside the prefix was unavailable to the
     // restricted draft. Only count misses in committed output, never guesses.
     pub(crate) fn should_expand(&self, tokens: &[u64], start: usize) -> bool {
+        // ds4-style window includes the prompt and repeated out-of-range tokens.
+        if let Some(exclude) = self.recent_exclude {
+            let outside = (self.prefix * 16) as u64..(self.tiles.len() * 16) as u64;
+            return tokens.iter().rev().take(32)
+                .filter(|id| outside.contains(*id) && !exclude.contains(*id))
+                .nth(1).is_some();
+        }
         if !self.adaptive {
             return false;
         }
@@ -643,6 +658,17 @@ fn packed_scores_and_selection() {
     assert_eq!(restricted.rows(&[]), K);
     assert_eq!(restricted.live_mass(&w, x, None, Some(&extra)).unwrap(), overlap);
     assert!(!restricted.should_expand(&[937, 800], 0));
+    let mut vocab = vec![""; 1024];
+    vocab[800..804].copy_from_slice(&["<|im_start|>", "<|im_end|>", "<think>", "</think>"]);
+    restricted.recent_window(&vocab);
+    assert!(!restricted.should_expand(&[937, 800, 801, 802, 803], 0));
+    let mut recent = vec![937, 937];
+    recent.extend([1; 30]);
+    assert!(restricted.should_expand(&recent, 31));
+    recent.push(1);
+    assert!(!restricted.should_expand(&recent, 32));
+    restricted.set_rows(K, false).unwrap();
+    assert!(!restricted.should_expand(&[937, 937], 0));
     assert!(!restricted.new_tiles(&[937, 938, 1, u64::MAX], 1, 8, 1));
     assert!(restricted.new_tiles(&[937, 800], 1, 8, 1));
     let mut window = vec![937];

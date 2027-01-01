@@ -5700,3 +5700,41 @@ decode の major fault が全てゼロ。全 ID が標準 greedy と一致し、
 28 回の検証の採択数・Expert バイト数の系列も一致。
 各 4 回の中央値で幅 2 の 23 呼び出しのミキサー累計は 271.966 → 267.403 ms、
 生成は 27.088 → 27.115 tok/s。生成速度の差は試行間の変動より小さい。
+
+### 直近 32 トークンによる MTP の語彙切り替え
+
+[ds4 の Qwen4 の方式](https://github.com/antirez/ds4/blob/18495dccf94a1f15c5e3442437dcfc01f1649859/ds4.c#L83704-L83717)
+を参考にした `QROX_MTP_RECENT_ROWS=1` は、入力を含む直近 32 トークンに
+範囲外の ID が 2 回あれば下書きの採点を全語彙に広げる。同じ ID の反復も数え、
+会話と推論の開始・終了記号は GGUF から引いて除く。既定はオフ。
+qrox の 2 ビット候補選択、履歴からの補完、本体の全語彙検証は維持した。
+`QROX_MTP_ADAPT_ROWS`、日本語追加、クラスタ、novel floor とは併用しない。
+
+```sh
+p=profiles/m1-qwen4/story
+QROX_THREADS=6,6,6,6,6,6 QROX_PREDICT=64 QROX_EXPECT_IDS="$p-q6-greedy.ids" \
+QROX_QSA_FLASH_INPUTS=1 QROX_Q8_EVEN=1 QROX_Q8_TASKS=8 QROX_DRAFT_HEAD_COLUMNS=1 \
+QROX_MMAP_Q8=1 QROX_MTP="$model" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=5 \
+QROX_MTP_PREFIX_PCT=75 QROX_MTP_KEEP_PCT=55 QROX_MTP_DEEP_KEEP_PCT=75 \
+QROX_MTP_CHAIN_GATE=1 QROX_MTP_FIRST_PCT=40 QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 \
+QROX_GDN_INPUT_PAIR=1 QROX_GDN_REUSE_PAIR=1 QROX_GDN_BORROW_Z=1 \
+QROX_MTP_END=1 QROX_PROFILE_GDN_PAIR=1 QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0 \
+QROX_MTP_LIVE_RUN=1 QROX_DRAFT_TRACE=1 QROX_MTP_RECENT_ROWS=0,1,0,1,1,0 \
+QROX_MTP_COARSE_ROWS=32768,98304,32768,98304,98304,32768 \
+target/release/qrox "$model" --generate "$p.ids"
+```
+
+M1 Pro、Q6、各方式 1 回暖機後 ABBA。A は 32,768 行、B は 98,304 行と直近 32 トークンの判定。
+採択数は各深さの合計。速度と major fault は測定順に記載。
+
+|入力|設定|採択|mtp_calls|下書き ms|生成 tok/s|decode major fault|
+|---|---|---:|---:|---|---|---|
+|story|A|29|33|89.74 / 87.91|26.573 / 27.325|33 / 0|
+|story|B|29|33|112.00 / 114.79|26.754 / 26.236|0 / 0|
+|library|A|17|46|97.26 / 103.13|21.350 / 20.548|155 / 14|
+|library|B|19|44|162.36 / 161.88|22.041 / 22.156|0 / 1|
+
+両入力とも A と B の 64 ID は一致した。story は標準版とも一致し、
+library は標準版と 5 個目で分岐するため内部診断のみ。ページフォルトの
+偏りがあり速度の優劣は保留。別の固定幅試験で story は 4,096 行だと
+採択 23、32,768 行と 98,304 行は 29。variable は 3 設定とも 50。

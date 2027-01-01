@@ -1399,6 +1399,7 @@ pub fn run(
     let auto_kana_rows = flags("QROX_MTP_AUTO_JAPANESE", "0")?;
     let kana_rows = flags("QROX_MTP_JAPANESE", "0")?;
     let cluster_rows = flags("QROX_MTP_CLUSTER", "0")?;
+    let recent_rows = flags("QROX_MTP_RECENT_ROWS", "0")?;
     let adaptive_rows = flags("QROX_MTP_ADAPT_ROWS", "0")?;
     let coarse_rows = std::env::var("QROX_MTP_COARSE_ROWS")
         .unwrap_or_else(|_| mtp::V.to_string())
@@ -2307,6 +2308,7 @@ pub fn run(
         let mtp_novel_floor = novel_floor[round % novel_floor.len()];
         if mtp_novel_floor && (mtp_prefix_pct == 0 || mtp_first_pct >= 50
             || coarse_rows[round % coarse_rows.len()] == mtp::V
+            || recent_rows[round % recent_rows.len()]
             || cluster_rows[round % cluster_rows.len()] || adaptive_rows[round % adaptive_rows.len()]
             || kana_rows[round % kana_rows.len()] || auto_kana_rows[round % auto_kana_rows.len()]) {
             return Err(invalid());
@@ -2595,13 +2597,22 @@ pub fn run(
             let auto_kana = auto_kana_rows[round % auto_kana_rows.len()];
             let kana = auto_kana || kana_rows[round % kana_rows.len()];
             let cluster = cluster_rows[round % cluster_rows.len()];
+            let recent = recent_rows[round % recent_rows.len()];
             let adaptive = adaptive_rows[round % adaptive_rows.len()];
             let rows = coarse_rows[round % coarse_rows.len()];
             if let Some(crate::coarse::Proposal::Two(head)) = model.mtp_coarse.as_mut() {
                 if (cluster || kana) && (adaptive || rows == mtp::V) || (cluster && auto_kana) {
                     return Err(invalid());
                 }
+                if recent && (adaptive || kana || cluster || rows == mtp::V) {
+                    return Err(invalid());
+                }
                 head.set_rows(rows, adaptive)?;
+                if recent {
+                    let mapped = model.idx.expert_map.as_deref().ok_or_else(invalid)?;
+                    head.recent_window(&crate::gguf::vocabulary(r, mapped)?);
+                }
+                println!("mtp_recent_rows={recent}");
                 if kana {
                     let vocab = crate::gguf::vocabulary(r, model.idx.expert_map.as_deref().unwrap())?;
                     let count = pool.install(|| head.add_japanese(&model.out.blocks, &vocab))?;
@@ -2614,7 +2625,7 @@ pub fn run(
                 println!("mtp_joint_scan={}", head.joint_scan);
                 println!("mtp_cluster={cluster}");
                 println!("mtp_coarse_prefix_rows={rows}");
-            } else if kana || cluster || adaptive || rows != mtp::V {
+            } else if recent || kana || cluster || adaptive || rows != mtp::V {
                 return Err(invalid());
             }
         }
