@@ -18,7 +18,11 @@ case ${2:-head} in
         export QROX_HEAD_COARSE=0
         export QROX_Q8_TASKS=2,2,8,8,8,8,2,8,2,8,8,2,8
         export QROX_Q8_GUIDED=0,0,0,1,1,0,0,0,0,1,1,0,0 ;;
-    *) echo "expected head or schedule" >&2; exit 2 ;;
+    hc-pair)
+        rounds=1
+        export QROX_HC16=1 QROX_HC_PANEL6=1 QROX_MTP_HEAD_MIX=1
+        export QROX_LIVE_MIX=1 QROX_MIX_PARALLEL=1 ;;
+    *) echo "expected head, schedule or hc-pair" >&2; exit 2 ;;
 esac
 [[ $threads =~ ^[1-9][0-9]*$ ]] || exit 2
 export QROX_THREADS="$threads"
@@ -28,6 +32,21 @@ export QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80 QROX_MTP_SPLIT=1 QROX_MTP_GRO
 export QROX_MTP_END=1 QROX_PROFILE_GDN_PAIR=1 QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-32768} QROX_GDN_PREFIX=1
 export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_DRAFT_TRACE=1
+if [[ ${2:-head} == hc-pair ]]; then
+    # Release the raw matrices in every process, including warmup.
+    for pair in 0 0 1 1 0; do
+        echo "hc_pair_down=$pair"
+        QROX_HC_PAIR_DOWN=$pair "$bin" "$model" --generate profiles/m1-qwen4/story.ids >"$dir/log"
+        grep -Eq '^hc16_released_bytes=[1-9][0-9]*$' "$dir/log"
+        if [[ $pair == 1 ]]; then
+            grep -Eq '^hc_pair_down_calls=[1-9][0-9]*$' "$dir/log"
+        fi
+        [[ $(grep -c '^seq=0 ids=' "$dir/log") == 1 ]]
+        bash benches/check_greedy.sh "$dir/log"
+        grep -E '^(hc16_|hc_pair_down_calls=|threads=|mtp_committed=|mtp_outcome=|decode_live=2 )' "$dir/log"
+    done
+    exit 0
+fi
 "$bin" "$model" --generate profiles/m1-qwen4/story.ids >"$dir/log"
 if [[ ${2:-head} == schedule ]]; then
     [[ $(sed -n 's/^q8_tasks=//p' "$dir/log" | paste -sd, -) == "$QROX_Q8_TASKS" ]]

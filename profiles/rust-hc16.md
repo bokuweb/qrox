@@ -144,3 +144,49 @@ export QROX_THREADS=4,4,4,4,4,4,4,4,4 QROX_HC_RMS4=0,0,1,1,0,1,0,0,1 QROX_MMAP_Q
 QROX_PREDICT=24 target/release/qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/story.ids
 QROX_PREDICT=3 target/release/qrox "$QROX_FIRST_SHARD" --generate6 profiles/m1-qwen4/ragged-prefix6.ids
 ```
+
+## MTP の検証で 2 位置だけを処理する
+
+AVX-512 VNNI 版で既存の MTP 設定に以下を追加する。比較時は
+`QROX_HC_PAIR_DOWN` だけを 0 と 1 に切り替え、同じ入力で別プロセスを起動する。
+`hc_pair_down_calls` で実際の使用回数を確認する。
+
+```sh
+export QROX_HC16=1 QROX_HC_PANEL6=1 QROX_HC_PAIR_DOWN=1
+export QROX_LIVE_MIX=1 QROX_MIX_PARALLEL=1 QROX_MTP_HEAD_MIX=1
+```
+
+`QROX_HC_PAIR_DOWN=1` には `QROX_HC16=1` が必要。2 位置の入力をまとめて
+同じ 16 行の重みで処理する。追加の重みパネルは不要。
+`QROX_HC_PANEL6=1` も指定すると、最終ラウンドに元の重みを解放する。
+このとき上向きの射影にも同じ方式を使い、2 位置だけで計算を完結する。
+3〜5 位置では従来どおり 6 位置分を計算する。注入係数用の 4 行は保持する。
+
+合成試験 `panel_pair_mix_prefix_matches_full_tile` は 4 スレッドで各条件を
+ABBA 順に実行し、準備運転を除く各 100 回の中央値を記録する。
+260 行は各層、256 行は出力直前に相当する。入力の正規化から混合出力までを含む。
+
+[EPYC 9V45 の初回試験](https://github.com/bokuweb/qrox/actions/runs/53214751428)
+では元の重みを保持し、下向きの射影だけを変更した。260 行で 251.43 → 197.67 µs、
+256 行で 257.89 → 189.83 µs。いずれも入力と注入係数がビット単位で一致した。
+
+[ここからは元の重みを解放した試験](https://github.com/bokuweb/qrox/actions/runs/53215093502)。
+6 位置分を計算した場合と 2 位置だけ計算した場合の先頭 2 位置を、元の重みを使った
+2 位置の結果とビット単位で比較した。以下は混合処理 1 回の中央値であり、
+実モデルの生成速度や c8a.8xlarge の測定値ではない。
+
+| CPU | 行数 | 6 位置 (µs) | 2 位置 (µs) |
+| --- | ---: | ---: | ---: |
+| Xeon 6975P-C | 260 | 651.02 | 303.09 |
+| Xeon 6975P-C | 256 | 406.79 | 157.81 |
+| [EPYC 9V45](https://github.com/bokuweb/qrox/actions/runs/53215357926) | 260 | 388.06 | 114.82 |
+| EPYC 9V45 | 256 | 197.35 | 74.75 |
+
+実モデルでの再現には AVX-512 版で次を実行する。各プロセスで元の重みの解放を確認し、
+有効時に 2 位置の計算が一度も実行されなければ失敗する。公開の短い入力で
+80 個の生成 ID を毎回照合する。最初の準備運転を除き、無効・有効・有効・無効の順で
+`decode_ms`、`per_seq_tps`、検証と復元の時間を比較する。この比較は qrox 内の差分に限る。
+
+```sh
+QROX_THREADS=32 bash benches/mtp_head_six.sh "$QROX_FIRST_SHARD" hc-pair
+```
