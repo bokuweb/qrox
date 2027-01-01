@@ -2088,7 +2088,7 @@ impl Layer {
             #[cfg(feature = "runtime")]
             if columns < 6 {
                 if columns == 2 && JOIN_BA.get() && crate::parallel::active()
-                    && crate::parallel::GDN_PAIR_ROWS.get() == 0
+                    && matches!(crate::parallel::GDN_PAIR_ROWS.get(), 0 | 184)
                 {
                     // The small BA projection has no dependency on QKVZ. Keep
                     // QKVZ on the calling worker with its projection settings.
