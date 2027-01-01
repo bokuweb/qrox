@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compare draft lengths and gating, or isolate one gated setting with
-# QROX_COMPARE_CHAIN_FAST=1, QROX_COMPARE_CHAIN_FLOOR=1, or
+# QROX_COMPARE_CHAIN_PROBE=1, QROX_COMPARE_CHAIN_FAST=1, QROX_COMPARE_CHAIN_FLOOR=1, or
 # QROX_COMPARE_CHAIN_Q5=1 (ABBA) / 2 (BAAB) for mixed Q5_K/Q6_K.
 # QROX_COMPARE_CHAIN_THREADS=N compares QROX_THREADS against N after warming both.
 set -euo pipefail
@@ -16,13 +16,15 @@ export QROX_DRAFT_HEAD_COLUMNS=1 QROX_MMAP_Q8=1 QROX_MTP="$model" QROX_MTP_COARS
 export QROX_MTP_DRAFT=2,2,5,5,5 QROX_MTP_PREFIX_PCT=95,95,95,75,75
 export QROX_MTP_KEEP_PCT=80,80,80,55,55 QROX_MTP_DEEP_KEEP_PCT=0,0,0,75,75
 export QROX_MTP_CHAIN_GATE=0,0,0,0,1 QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
+probe=${QROX_COMPARE_CHAIN_PROBE:-0}
+export QROX_MTP_CHAIN_PROBE=0
 fast=${QROX_COMPARE_CHAIN_FAST:-0}
 floor=${QROX_COMPARE_CHAIN_FLOOR:-0}
 q5=${QROX_COMPARE_CHAIN_Q5:-0}
-[[ $fast =~ ^[01]$ && $floor =~ ^[01]$ && $q5 =~ ^[012]$ ]] || exit 2
+[[ $probe =~ ^[01]$ && $fast =~ ^[01]$ && $floor =~ ^[01]$ && $q5 =~ ^[012]$ ]] || exit 2
 other=${QROX_COMPARE_CHAIN_THREADS:-0}
 [[ $other =~ ^(0|[1-9][0-9]*)$ && $other != "$threads" ]] || exit 2
-(( fast + floor + (q5 != 0) + (other != 0) <= 1 )) || exit 2
+(( probe + fast + floor + (q5 != 0) + (other != 0) <= 1 )) || exit 2
 if [[ $other != 0 ]]; then
     export QROX_THREADS=$threads,$other,$threads,$other,$other,$threads
     export QROX_MTP_DRAFT=5 QROX_MTP_PREFIX_PCT=75 QROX_MTP_KEEP_PCT=55
@@ -40,6 +42,12 @@ elif [[ $floor == 1 ]]; then
     export QROX_MTP_DRAFT=5 QROX_MTP_PREFIX_PCT=75 QROX_MTP_KEEP_PCT=55
     export QROX_MTP_DEEP_KEEP_PCT=75 QROX_MTP_CHAIN_GATE=1 QROX_MTP_CHAIN_FAST=0
     export QROX_MTP_FIRST_PCT=0,0,40,60,60,40,0
+elif [[ $probe == 1 ]]; then
+    # Warm up both policies, then ABBA.
+    export QROX_THREADS=$threads,$threads,$threads,$threads,$threads,$threads
+    export QROX_MTP_DRAFT=5 QROX_MTP_PREFIX_PCT=75 QROX_MTP_KEEP_PCT=55
+    export QROX_MTP_DEEP_KEEP_PCT=75 QROX_MTP_CHAIN_GATE=1 QROX_MTP_CHAIN_FAST=0
+    export QROX_MTP_FIRST_PCT=40 QROX_MTP_CHAIN_PROBE=0,1,0,1,1,0
 elif [[ $fast == 1 ]]; then
     # Warm up both policies, then ABBA and BAAB at equal confidence.
     export QROX_THREADS=$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads
@@ -63,13 +71,13 @@ if [[ $other != 0 ]]; then
     awk -f benches/mtp_threads.awk "$log"
     exit 0
 fi
-awk -v fast="$fast" -v sweep="$floor" -v q5="$q5" '
-BEGIN { split(ENVIRON["QROX_MTP_CHAIN_FAST"], modes, ","); split(ENVIRON["QROX_MTP_FIRST_PCT"], floors, ","); rounds=q5 ? 6 : sweep ? 7 : fast ? 11 : 5 }
-/^mtp_chain_fast=true$/ { quick++; if (!modes[n+1] || active[n+1]++) bad=1 }
-(fast || sweep) && /^usage=decode / {
+awk -v probe="$probe" -v fast="$fast" -v sweep="$floor" -v q5="$q5" '
+BEGIN { split(ENVIRON[probe ? "QROX_MTP_CHAIN_PROBE" : "QROX_MTP_CHAIN_FAST"], modes, ","); split(ENVIRON["QROX_MTP_FIRST_PCT"], floors, ","); rounds=(probe || q5) ? 6 : sweep ? 7 : fast ? 11 : 5 }
+/^mtp_chain_(fast|probe)=true$/ { quick++; if ($0 != (probe ? "mtp_chain_probe=true" : "mtp_chain_fast=true") || !modes[n+1] || active[n+1]++) bad=1 }
+(probe || fast || sweep) && /^usage=decode / {
     for (i=1;i<=NF;i++) if ($i ~ /^major=/) faults[n+1]=substr($i,7)
 }
-(fast || sweep) && /^threads=/ {
+(probe || fast || sweep) && /^threads=/ {
     for (i=1;i<=NF;i++) if ($i ~ /^per_seq_tps=/) rate[n+1]=substr($i,13)
 }
 sweep && /^mtp_first_pct=/ {
@@ -117,14 +125,14 @@ sweep && /^seq=0 ids=/ {
 /^mtp_chain_gate=true$/ { enabled++; at=n+1 }
 /^(threads=|decode_live=|mtp_skipped_inputs=|mtp_depth=|mtp_expert_traffic_calls=)/ { print }
 END {
-    if (live != 1 || n != rounds || enabled != ((fast || sweep || q5) ? rounds : 1) || (sweep && (seen!=rounds || reports!=rounds)) || quick != (fast ? 5 : 0) || at != rounds || bad) {
+    if (live != 1 || n != rounds || enabled != ((probe || fast || sweep || q5) ? rounds : 1) || (sweep && (seen!=rounds || reports!=rounds)) || quick != (probe ? 3 : fast ? 5 : 0) || at != rounds || bad) {
         print "inconsistent live rounds, profile counters, gate settings or token IDs" > "/dev/stderr"
         exit 1
     }
-    if (fast) for (i=4;i<=rounds;i+=2) {
+    if (probe || fast) for (i=(probe ? 3 : 4);i<=rounds;i+=2) {
         a=i+modes[i]; b=2*i+1-a
         if (rate[a]+0 <= 0 || rate[b]+0 <= 0) exit 1
-        printf "pair=%d base_tps=%s fast_tps=%s ratio=%.4f base_major=%s fast_major=%s\n", i/2-1, rate[a], rate[b], rate[b]/rate[a], (a in faults ? faults[a] : "unknown"), (b in faults ? faults[b] : "unknown")
+        printf "pair=%d base_tps=%s fast_tps=%s ratio=%.4f base_major=%s fast_major=%s\n", int((i-1)/2), rate[a], rate[b], rate[b]/rate[a], (a in faults ? faults[a] : "unknown"), (b in faults ? faults[b] : "unknown")
     }
 }' "$log"
 if [[ $q5 != 0 ]]; then awk -f benches/mtp_q5.awk "$log"; fi

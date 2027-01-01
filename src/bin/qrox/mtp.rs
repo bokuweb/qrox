@@ -22,6 +22,7 @@ pub(super) struct Confidence {
     keep: f32,
     deep: f32,
     extend: f32,
+    probe_at: usize,
     pub second_pct: u8,
     pub compact_tail: bool,
 }
@@ -62,6 +63,19 @@ impl ChainGate {
         }
     }
 
+    // Cross the history limit only on a near-certain current prefix.
+    pub fn probe(&self, pos: usize, max: usize, mut policy: Confidence) -> (usize, Confidence) {
+        let limit = self.limit(pos, max);
+        if limit < max && self.misses == 0 && policy.tail_enabled()
+            && policy.second_pct == 0 && !policy.compact_tail
+        {
+            policy.probe_at = limit;
+            (max, policy)
+        } else {
+            (limit, policy)
+        }
+    }
+
     pub fn observe(&mut self, pos: usize, depth: usize, matched: usize, score: Option<f32>) {
         self.verified(pos, depth, matched);
         self.confident = depth == 1 && matched == 1 && !self.pair
@@ -92,6 +106,28 @@ impl ChainGate {
             }
         }
     }
+}
+
+#[test]
+fn chain_probe_only_raises_the_threshold_at_the_history_limit() {
+    let policy = Confidence::new(40, 55, 75, 75).unwrap();
+    let mut gate = ChainGate::default();
+    let (depth, cold) = gate.probe(0, 5, policy);
+    assert_eq!(depth, 5);
+    assert_eq!(cold.thresholds(0, 0.9998), (false, false));
+    assert_eq!(cold.thresholds(0, 0.99995), (false, true));
+    assert_eq!(cold.thresholds(1, 0.80), (false, true));
+    assert_eq!(gate.probe(0, 1, policy).0, 1);
+    let strict = Confidence::new(40, 55, 100, 75).unwrap();
+    assert!(!gate.probe(0, 5, strict).1.thresholds(0, 0.99995).1);
+    gate.verified(0, 1, 1);
+    gate.verified(2, 1, 1);
+    let (_, pair) = gate.probe(4, 5, policy);
+    assert!(pair.thresholds(0, 0.80).1);
+    assert!(!pair.thresholds(1, 0.80).1);
+    assert!(pair.thresholds(1, 0.99995).1);
+    gate.verified(4, 2, 1);
+    assert_eq!(gate.probe(6, 5, policy).0, 1);
 }
 
 #[test]
@@ -749,6 +785,7 @@ impl Confidence {
             keep,
             deep: keep.max(f32::from(deep) / 100.),
             extend,
+            probe_at: 0,
             second_pct: 0,
             compact_tail: false,
         })
@@ -785,6 +822,7 @@ impl Confidence {
         } else {
             self.extend.max(self.deep)
         };
+        let next = if self.probe_at == scored + 1 { next.max(0.9999) } else { next };
         (prefix < floor, prefix >= next)
     }
 }

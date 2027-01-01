@@ -275,6 +275,7 @@ struct Execution {
     adaptive_mtp: bool,
     mtp_chain_gate: bool,
     mtp_chain_fast: bool,
+    mtp_chain_probe: bool,
     mtp_backoff: bool,
     mtp_flex: bool,
     mtp_first_window: bool,
@@ -1403,6 +1404,7 @@ pub fn run(
     let pair_bands = flags("QROX_MTP_PAIR_BANDS", "0")?;
     let flex = flags("QROX_MTP_FLEX", "0")?;
     let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
+    let chain_probe = flags("QROX_MTP_CHAIN_PROBE", "0")?;
     let chain_fast = flags("QROX_MTP_CHAIN_FAST", "0")?;
     let chain_gate = flags("QROX_MTP_CHAIN_GATE", "0")?;
     let mtp_backoff = flags("QROX_MTP_BACKOFF", "0")?;
@@ -2278,6 +2280,11 @@ pub fn run(
         let cost_guard = mtp_cost_guard[round % mtp_cost_guard.len()];
         let mtp_chain_gate = chain_gate[round % chain_gate.len()];
         let mtp_chain_fast = chain_fast[round % chain_fast.len()];
+        let mtp_chain_probe = chain_probe[round % chain_probe.len()];
+        if mtp_chain_probe {
+            if !mtp_chain_gate || mtp_chain_fast { return Err(invalid()); }
+            println!("mtp_chain_probe=true");
+        }
         if mtp_chain_fast {
             if !mtp_chain_gate { return Err(invalid()); }
             println!("mtp_chain_fast=true");
@@ -2409,6 +2416,7 @@ pub fn run(
             mtp_draft_run: mtp_draft_run[round % mtp_draft_run.len()],
             mtp_chain_gate,
             mtp_chain_fast,
+            mtp_chain_probe,
             mtp_backoff: backoff,
             mtp_flex,
             mtp_first_window,
@@ -9014,7 +9022,9 @@ impl Model {
                                     first_window.choose(base, &mtp_by_depth[0], execution.mtp_weak_window)
                                 };
                                 let cap = mtp_limit.min(remaining - 1);
-                                let (depth, policy) = if execution.mtp_chain_gate {
+                                let (depth, policy) = if execution.mtp_chain_probe {
+                                    chain_gate.probe(pos, cap, policy)
+                                } else if execution.mtp_chain_gate {
                                     chain_gate.plan(pos, cap, policy)
                                 } else {
                                     (cap, policy)

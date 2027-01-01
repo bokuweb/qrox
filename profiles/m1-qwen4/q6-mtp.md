@@ -5738,3 +5738,34 @@ M1 Pro、Q6、各方式 1 回暖機後 ABBA。A は 32,768 行、B は 98,304 �
 library は標準版と 5 個目で分岐するため内部診断のみ。ページフォルトの
 偏りがあり速度の優劣は保留。別の固定幅試験で story は 4,096 行だと
 採択 23、32,768 行と 98,304 行は 29。variable は 3 設定とも 50。
+
+### 現在の下書き確信度で履歴制限を越える試験
+
+M1 Pro、UD-Q6_K、単独 greedy 64 ID。下書き上限を 2 / 3 / 4 / 5 と
+変えると story の採択数は 27 / 29 / 29 / 29、variable は
+41 / 46 / 49 / 50。上限 2 のみ deep keep は無効。
+規則的な variable では冒頭の履歴待ちに短い検証が集中した。
+
+そこで A は通常の chain gate、B は履歴上限に達した時点の下書きの
+累積確率が 0.9999 以上なら先へ進める `QROX_MTP_CHAIN_PROBE=1`。
+2 個目を外した後の抑制は保持し、全候補を本体で検証する。
+既定はオフ。両方を 1 回ずつ暖機して ABBA の順で測定した。
+
+|入力|A → B 採択数|A → B 本体呼び出し（単発を含む）|A tok/s|B tok/s|
+|---|---:|---:|---:|---:|
+|variable|50 → 51|13 → 12|37.041 / 36.446|37.908 / 36.884|
+|story|29 → 29|34 → 34|24.117 / 21.406|26.270 / 23.907|
+
+variable の B は検証 11 回と末尾の単発 1 回。decode 中の major fault は
+全計測 0。story は A が 6 / 42、B が 52 / 7 で、検証対象の Expert
+推定バイト数も同じなので速度差を改善とは扱わない。各入力で上限試験と
+ABBA の計 12 回すべて標準版の 64 ID と一致。AMD の速度は未測定。
+
+```bash
+for name in variable story; do
+  p=profiles/m1-qwen4/$name
+  QROX_THREADS=6 QROX_COMPARE_CHAIN_PROBE=1 QROX_GDN_INPUT_PAIR=1 \
+  QROX_GDN_REUSE_PAIR=1 QROX_MIX_RMS_LANES=0 QROX_GDN_BORROW_Z=1 \
+  bash benches/mtp_chain.sh "$model" "$p.ids" "$p-q6-greedy.ids"
+done
+```
