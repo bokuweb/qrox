@@ -283,8 +283,29 @@ impl Shortlist {
         &self,
         w: &[Block],
         x: &[Block],
+        candidates: Option<&mut Vec<usize>>,
+        extra: Option<&[usize]>,
+    ) -> std::io::Result<(u64, f32, f32)> {
+        self.scan_rows::<GAP, MASS, SPLIT>(w, x, candidates, extra, false)
+    }
+
+    pub(crate) fn live_mass(
+        &self,
+        w: &[Block],
+        x: &[Block],
+        probes: Option<&mut Vec<usize>>,
+        extra: Option<&[usize]>,
+    ) -> std::io::Result<(u64, f32, f32)> {
+        self.scan_rows::<true, true, false>(w, x, probes, extra, true)
+    }
+
+    fn scan_rows<const GAP: bool, const MASS: bool, const SPLIT: bool>(
+        &self,
+        w: &[Block],
+        x: &[Block],
         mut candidates: Option<&mut Vec<usize>>,
         extra: Option<&[usize]>,
+        live: bool,
     ) -> std::io::Result<(u64, f32, f32)> {
         if x.len() != B || w.len() != self.tiles.len() * 16 * B {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -338,7 +359,7 @@ impl Shortlist {
             }
         }
         // Reporting ranked probabilities is a post-generation diagnostic.
-        if !MASS || candidates.is_none() {
+        if live || !MASS || candidates.is_none() {
             self.calls.fetch_add(1, Relaxed);
         }
         let scores = best
@@ -354,10 +375,11 @@ impl Shortlist {
             // Indexed order makes the sum independent of Rayon work stealing.
             let mut rows: Vec<_> = scores.collect();
             rows.sort_unstable_by(compare);
-            // Shadow replay needs ranks after exact Q8 rescoring.
+            // Replay needs all ranks. Live verification only probes the
+            // leading alternatives and still uses all rows for confidence.
             if let Some(ids) = candidates {
                 ids.clear();
-                ids.extend(rows.iter().map(|&(_, id)| id));
+                ids.extend(rows.iter().take(if live { 16 } else { K }).map(|&(_, id)| id));
             }
             let &(top, id) = rows.first().ok_or(std::io::ErrorKind::InvalidData)?;
             let gap = rows.get(1).map_or(0., |r| top - r.0);
@@ -501,6 +523,10 @@ fn packed_scores_and_selection() {
     assert_eq!(ranked[0] as u64, winner);
     assert_eq!(ranked.len(), K);
     assert_eq!(head.take_stats(), [0; 3]);
+    let mut probes = vec![usize::MAX; K];
+    assert_eq!(head.live_mass(&w, x, Some(&mut probes), Some(&[])).unwrap(), result);
+    assert_eq!(probes, ranked[..16]);
+    assert_eq!(head.take_stats(), [1, K, 0]);
     assert!((1. / K as f32..=1.).contains(&prob));
     let zero = [Block {
         scale: [0; 2],

@@ -4213,3 +4213,37 @@ Q8 の 248,320 行 × 2,048 要素で検証幅2。先頭候補より強い行を
 従来の可変幅処理と1列専用の集約を ABBA 順で各12回計測した中央値は
 18.485 ms と 18.452 ms。既存の積和カーネルは同じで、専用分岐を
 維持するほどの差がなかったため戻した。実モデルの生成速度ではない。
+
+### MTPの動的な下書き長と候補の事前照合
+
+確信度を使うと `QROX_MTP_PROBE_HEAD=1` でも候補の受け渡しが
+止まっていた。先頭の下書きでQ8再採点した128件の上位16件を渡す。
+確信度の分母と診断用の全順位は変更しない。新たに候補を絞って
+本体の正解を選ぶことはなく、訂正位置では全語彙を調べる。
+
+M1 Pro、実モデル UD-Q6_K、4スレッド。再現用の環境変数は以下。
+`model` は先頭の GGUF、`qrox` は release バイナリのパス。
+
+```bash
+export QROX_THREADS=4 QROX_MMAP_Q8=1 QROX_MTP="$model" QROX_MTP_COARSE=2
+export QROX_MTP_COARSE_ROWS=32768 QROX_MTP_DRAFT=5 QROX_MTP_DRAFT_RUN=1
+export QROX_MTP_LIVE_RUN=1 QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80
+export QROX_PROFILE_MTP_EXPERTS=1 QROX_DRAFT_TRACE=1 QROX_MTP_SPLIT=1
+export QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1 QROX_QSA_FLASH_INPUTS=1
+export QROX_MTP_REJECT_HEAD=1 QROX_MTP_PROBE_HEAD=1 QROX_MTP_COMPACT_REJECT=0
+QROX_PREDICT=80 QROX_Q8_EVEN=1 "$qrox" "$model" --generate profiles/m1-qwen4/story.ids
+QROX_PREDICT=64 QROX_Q8_EVEN=0 "$qrox" "$model" --generate profiles/m1-qwen4/variable.ids
+```
+
+|入力|事前照合回数 前→後|走査前の棄却 前→後|省略した後続列の行数 前→後|
+|---|---:|---:|---:|
+|story|0→39|0→9|2,169,088→2,234,880|
+|variable|0→11|0→0|0→0|
+
+両例で先頭の確信度ログ、各回の確定数と生成IDが修正前と一致。
+保存済み llama.cpp greedy とも80個、64個がそれぞれ一致。
+story は幅2/3/4/5で32/5/1/1回。追加で省いた65,792行は
+88列 × 248,320行の0.30%。事前照合の追加コストは含まず、
+先頭列の重み読み出しは残る。修正後も生成中のメジャーページ
+フォルトが約166万回と約50万回あり、速度の評価には使わない。
+事前照合は既定で無効のまま。

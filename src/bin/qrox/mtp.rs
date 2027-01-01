@@ -951,6 +951,7 @@ impl Weights {
         extra: Option<&[usize]>,
         rank_gap: bool,
         prefix: Option<&mut f32>,
+        replay: bool,
         candidates: Option<&mut Vec<usize>>,
     ) -> io::Result<(u64, Option<f32>)> {
         let [b] = self.head.mix(std::array::from_ref(x));
@@ -964,10 +965,12 @@ impl Weights {
         if let (None, Some(crate::coarse::Proposal::Two(shortlist))) =
             (pages, model.mtp_coarse.as_ref())
         {
-            let (id, gap, probability) = if prefix.is_some() {
+            let (id, gap, probability) = if prefix.is_some() && !replay {
+                shortlist.live_mass(&model.out.blocks, &q, candidates, extra)?
+            } else if prefix.is_some() {
                 shortlist.scan::<true, true, false>(&model.out.blocks, &q, candidates, extra)?
             } else if rank_gap {
-                shortlist.scan::<true, false, false>(&model.out.blocks, &q, None, extra)?
+                shortlist.scan::<true, false, false>(&model.out.blocks, &q, candidates, extra)?
             } else {
                 shortlist.scan::<false, false, false>(&model.out.blocks, &q, candidates, extra)?
             };
@@ -1336,9 +1339,10 @@ impl State {
                     rank_gap,
                     (shadow.is_some() || confidence.tail_enabled() || (first && confidence.first > 0.))
                         .then_some(&mut prefix),
+                    shadow.is_some(),
                     match shadow.as_deref_mut() {
                         Some(trace) => Some(&mut trace.ranks[scored]),
-                        None if !first || confidence.tail_enabled() || confidence.first > 0. => None,
+                        None if !first => None,
                         None => candidates.take(),
                     },
                 )?;
