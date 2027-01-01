@@ -122,6 +122,8 @@ thread_local! {
     pub static TRIM_RESIDUAL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SKIPPED_RESIDUALS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static TRIM_SUFFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static HC_PAIR_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static HC_PAIR_HITS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static MIX_RMS_LANES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REUSE_MIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static MIX_HITS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -485,11 +487,34 @@ impl Mix {
             }
             assert!(matvec(&self.down.blocks, &packed, out));
         } else if N < 6 {
-            assert!(crate::parallel::matvec_tail(
-                &self.down.blocks,
-                &packed,
-                &mut low
-            ));
+            #[allow(unused_labels)]
+            'project: {
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512vl",
+                    target_feature = "f16c",
+                    target_feature = "fma"
+                ))]
+                if N == 2 && self.panels.enabled && HC_PAIR_DOWN.get() {
+                    // Pack both positions once. Each worker consumes all 16
+                    // rows of a panel before advancing to the next K block.
+                    let x: [[_; 2]; 256] = std::array::from_fn(|k| {
+                        std::array::from_fn(|i| qrox::q8::Single::pack(&packed[i * 256 + k]))
+                    });
+                    let out = low.as_flattened_mut().as_chunks_mut::<2>().0;
+                    out.par_chunks_mut(16).enumerate().for_each(|(i, dst)| {
+                        if i < 16 {
+                            self.panels.down[i].score2_lane(&x, dst.try_into().unwrap());
+                        } else {
+                            assert!(qrox::q8::matvec_columns(self.injection_rows(), &packed, dst));
+                        }
+                    });
+                    HC_PAIR_HITS.set(HC_PAIR_HITS.get() + 1);
+                    break 'project;
+                }
+                assert!(crate::parallel::matvec_tail(&self.down.blocks, &packed, &mut low));
+            }
         } else {
             #[cfg(all(
                 feature = "runtime",
@@ -2313,4 +2338,50 @@ fn profile_hc_sigmoid() {
             run::<3>(&mix, real);
             run::<6>(&mix, real);
         });
+}
+
+#[cfg(all(
+    test, feature = "runtime", target_arch = "x86_64",
+    target_feature = "avx512vnni", target_feature = "avx512vl",
+    target_feature = "f16c", target_feature = "fma"
+))]
+#[test]
+#[ignore = "compare two-position panel projection with raw rows on AVX-512"]
+fn panel_pair_mix_prefix_matches_full_tile() {
+    let (mut mix, real) = hc_fixture();
+    rayon::ThreadPoolBuilder::new().num_threads(4).stack_size(8 << 20).build().unwrap().install(|| {
+        let bytes = mix.pack16(true, false);
+        FUSE_GATE2.set(true);
+        REUSE_MIX.set(true);
+        HC_PAIR_HITS.set(0);
+        for down in [260, 256] {
+            mix.down.rows = down;
+            mix.down.blocks.make_mut().truncate(down * 256);
+            let rows: [Residual; 2] =
+                std::array::from_fn(|i| std::array::from_fn(|s| gdn::sample(i * 4 + s)));
+            HC_PAIR_DOWN.set(false);
+            let reference = mix.mix_parallel(&rows);
+            let mut times = [vec![], vec![]];
+            for i in 0..208 {
+                let panel = matches!(i % 4, 1 | 2);
+                HC_PAIR_DOWN.set(panel);
+                let start = Instant::now();
+                let out = mix.mix_parallel(std::hint::black_box(&rows));
+                let elapsed = start.elapsed();
+                for (a, b) in reference.iter().zip(&out) {
+                    assert_eq!(a.input.map(f32::to_bits), b.input.map(f32::to_bits));
+                    assert_eq!(a.inject.map(f32::to_bits), b.inject.map(f32::to_bits));
+                }
+                if i >= 8 {
+                    times[panel as usize].push(elapsed);
+                }
+            }
+            let [raw, panel] = times.map(|mut t| {
+                t.sort_unstable();
+                (t[49] + t[50]).as_secs_f64() * 5e5
+            });
+            println!("hc_pair real={real} rows={down} bytes={bytes} raw_us={raw:.2} panel_us={panel:.2}");
+        }
+        assert_eq!(HC_PAIR_HITS.get(), 208);
+    });
 }

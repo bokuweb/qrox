@@ -917,6 +917,7 @@ pub fn run(
     if hc_panels.contains(&true) && !NATIVE_VNNI {
         return Err(invalid());
     }
+    let pair_down_flags = flags("QROX_HC_PAIR_DOWN", "0")?;
     let hc_stripes = flags("QROX_HC16", "0")?;
     if hc_stripes.contains(&true) && !NATIVE_VNNI {
         return Err(invalid());
@@ -1720,6 +1721,10 @@ pub fn run(
         let pack_single = one_pack[round % one_pack.len()];
 
         let hc16 = hc_stripes[round % hc_stripes.len()];
+        let pair_down = pair_down_flags[round % pair_down_flags.len()];
+        if pair_down && !hc16 {
+            return Err(invalid());
+        }
         let mix_streams = hc16 || streams[round % streams.len()];
         println!("hc16={hc16} mix_streams={mix_streams}");
         let gate = hc16 || gates[round % gates.len()];
@@ -2146,6 +2151,8 @@ pub fn run(
             BORROW_CALLS.set(0);
             crate::linear::MIX_RMS_LANES.set(lanes);
             crate::linear::REUSE_MIX.set(recycle_mix);
+            crate::linear::HC_PAIR_DOWN.set(pair_down);
+            crate::linear::HC_PAIR_HITS.set(0);
             crate::linear::MIX_HITS.set(0);
             crate::linear::DUAL_GATE.set(dual_gate);
             crate::linear::DUAL_GATE_CALLS.set(0);
@@ -3012,6 +3019,10 @@ pub fn run(
         if borrow_pair {
             let calls: usize = pool.broadcast(|_| BORROW_CALLS.get()).into_iter().sum();
             println!("borrow_pair_calls={calls}");
+        }
+        if pair_down {
+            let hits: usize = pool.broadcast(|_| crate::linear::HC_PAIR_HITS.get()).into_iter().sum();
+            println!("hc_pair_down_calls={hits}");
         }
         if recycle_mix {
             let hits: usize = pool.broadcast(|_| crate::linear::MIX_HITS.get()).into_iter().sum();
