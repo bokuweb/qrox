@@ -56,6 +56,15 @@ case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_
         export QROX_MTP_PREFIX_PCT="$(schedule 95 "$extend")"
         export QROX_MTP_KEEP_PCT="$(schedule 80 "$keep")"
         export QROX_MTP_DEEP_KEEP_PCT="$(schedule 0 "$deep")"
+        if [[ -n ${QROX_COMPARE_REJECT_PCT:-} ]]; then
+            [[ $QROX_COMPARE_REJECT_PCT =~ ^([1-9][0-9]?|100)$ ]] || exit 2
+            # Match both policies on every parameter except the one-shot floor.
+            export QROX_MTP_DRAFT="$(schedule "$depth" "$depth")"
+            export QROX_MTP_PREFIX_PCT="$(schedule "$extend" "$extend")"
+            export QROX_MTP_KEEP_PCT="$(schedule "$keep" "$keep")"
+            export QROX_MTP_DEEP_KEEP_PCT="$(schedule "$deep" "$deep")"
+            export QROX_MTP_REJECT_PCT="$(schedule 0 "$QROX_COMPARE_REJECT_PCT")"
+        fi
         ;;
     0,0,0,[1-5])
         expected=8
@@ -211,6 +220,8 @@ BEGIN {
     residual = ENVIRON["QROX_COMPARE_MTP_INPUTS"] == "2"
     split(ENVIRON["QROX_MTP_TRIM_INPUTS"], trim, ",")
     split(ENVIRON["QROX_MTP_TRIM_RESIDUAL"], skip, ",")
+    reject = ENVIRON["QROX_COMPARE_REJECT_PCT"] + 0
+    split(ENVIRON["QROX_MTP_REJECT_PCT"], rejection, ",")
     split(ENVIRON["QROX_MTP_FIRST_PCT"], first, ",")
     split(ENVIRON["QROX_MTP_DEEP_KEEP_PCT"], floors, ",")
     split(ENVIRON["QROX_MTP_DRAFT"], depths, ",")
@@ -257,6 +268,7 @@ rows && /^mtp_committed=/ {
 router && /^live_mix=/ {
     if ($2 != "live_router=" (modes[++rc] ? "true" : "false")) bad = 1
 }
+reject && /^mtp_reject_pct=/ { if ($0 != "mtp_reject_pct=" rejection[++reject_count]) bad = 1 }
 check == 6 && /^mtp_deep_keep_pct=/ { if ($0 != "mtp_deep_keep_pct=" floors[++fcdeep]) bad = 1 }
 check == 6 && /^mtp_draft=/ { if ($0 != "mtp_draft=" depths[++dc]) bad = 1 }
 check && /^mtp_keep_pct=/ { if ($0 != "mtp_keep_pct=" keep[++kc]) bad = 1 }
@@ -377,9 +389,10 @@ END {
     if (head && mixes != 8) exit 1
     if (residual && skips != 4) exit 1
     if (inputs && trims != 4) exit 1
+    if (reject && (check != 6 || reject_count != 9)) exit 1
     if (check == 6 && (dc != 9 || fcdeep != 9)) exit 1
     if (check == 5 && (fc != 9 || score_reports != expected || bypass_reports != expected)) exit 1
     if (traffic || layers || n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(mtp_expert_traffic_calls=|mtp_expert_width=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_plan_first=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(mtp_expert_traffic_calls=|mtp_expert_width=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_plan_first=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_reject_pct=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"

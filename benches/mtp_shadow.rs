@@ -1,5 +1,7 @@
 //! Read QROX_MTP_SHADOW=1 diagnostics for exactly one generation from stdin.
 //! Only hit counts and draft probabilities are needed. No token IDs.
+#[path = "../src/bin/qrox/rejection.rs"]
+mod rejection;
 use std::io::{self, BufRead};
 
 #[derive(Debug)]
@@ -127,10 +129,24 @@ fn simulate_policy(
     threshold: f32,
     first: f32,
 ) -> Stats {
+    replay_policy(rows, cap, extend, keep, threshold, first, 0)
+}
+
+fn replay_policy(
+    rows: &[Row],
+    cap: usize,
+    extend: f32,
+    keep: f32,
+    threshold: f32,
+    first: f32,
+    reject_pct: u8,
+) -> Stats {
+    let mut rejection = rejection::Rejection::default();
     let mut stats = Stats::default();
     let mut pos = 0;
     while pos < rows.len() {
         let row = &rows[pos];
+        let first = first.max(rejection.take_floor(reject_pct));
         let mut live = 0;
         for &mass in row.prefix.iter().take(cap.min(rows.len() - pos - 1)) {
             stats.scored += 1;
@@ -151,6 +167,7 @@ fn simulate_policy(
         stats.rejected += usize::from(row.hits < live);
         let rescue = fork && row.hits == 0 && row.rank == 2;
         let hits = live.min(row.hits) + usize::from(rescue);
+        rejection.verified(live, hits);
         for slot in &mut stats.accepted[..hits] {
             *slot += 1;
         }
@@ -253,16 +270,20 @@ fn main() {
                     .expect("first,extend,keep");
                 assert!(first <= 100);
                 assert!(keep <= extend && (1..=100).contains(&extend));
-                let stats = simulate_policy(
+                let reject_pct =
+                    std::env::var("QROX_MTP_REJECT_PCT").map_or(0, |s| s.parse::<u8>().unwrap());
+                assert!(reject_pct <= 100);
+                let stats = replay_policy(
                     &rows,
                     5,
                     f32::from(extend) / 100.,
                     f32::from(keep) / 100.,
                     0.,
                     f32::from(first) / 100.,
+                    reject_pct,
                 );
                 let cost = stats.cost(&ms, draft, recovery);
-                println!("tail_cap=5 first={first} extend={extend} keep={keep} simulated_ms={cost:.2} {stats:?}");
+                println!("tail_cap=5 first={first} extend={extend} keep={keep} simulated_ms={cost:.2} reject_pct={reject_pct} {stats:?}");
             }
             for (cap, fork) in [(0, 0), (1, 0), (2, 0), (2, 75), (3, 0), (4, 0), (5, 0)] {
                 let stats = simulate_leaf(&rows, cap, 0.95, 0.80, fork as f32 / 100.);
@@ -326,6 +347,17 @@ mod tests {
         assert_eq!(weighted_tree(&trace, &ms, 5, false, 3), 31.);
         trace[0].rank = 0;
         assert_eq!(weighted_tree(&trace, &ms, 5, false, 5), 34.);
+    }
+
+    #[test]
+    fn reject_then_bypass_then_retry() {
+        let mut trace = rows(&[0, 0, 1, 0]);
+        for r in &mut trace {
+            r.prefix = vec![0.4];
+        }
+        let stats = replay_policy(&trace, 5, 0.95, 0.55, 0., 0., 50);
+        assert_eq!((stats.scored, stats.columns, stats.rejected), (3, 5, 1));
+        assert_eq!(stats.accepted[0], 1);
     }
 
     #[test]

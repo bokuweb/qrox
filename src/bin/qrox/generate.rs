@@ -2,6 +2,7 @@
 mod dflash;
 mod fields;
 mod mtp;
+mod rejection;
 use super::*;
 use crate::{gguf::Ngrams, ple, qsa};
 use std::{fs::File, io::BufReader, time::Duration};
@@ -243,6 +244,7 @@ struct Execution {
     learned: bool,
     // Tokens drafted per verification by the MTP layer. Zero disables it.
     mtp: usize,
+    mtp_reject_pct: u8,
     mtp_confidence: mtp::Confidence,
     mtp_tail_pause: bool,
     adaptive_mtp: bool,
@@ -1154,6 +1156,7 @@ pub fn run(
         prefix_pct.clone()
     };
     let deep_keep_pct = percentages("QROX_MTP_DEEP_KEEP_PCT")?;
+    let reject_pct = percentages("QROX_MTP_REJECT_PCT")?;
     let first_pct = percentages("QROX_MTP_FIRST_PCT")?;
     let mtp_tail_pause = flags("QROX_MTP_TAIL_PAUSE", "0")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
@@ -1918,6 +1921,7 @@ pub fn run(
         let mtp_single_window = single_windows[round % single_windows.len()];
         let mtp_weak_window = weak_windows[round % weak_windows.len()];
         let mtp_first_window = first_windows[round % first_windows.len()];
+        let mtp_reject_pct = reject_pct[round % reject_pct.len()];
         let mtp_first_pct = first_pct[round % first_pct.len()];
         let mtp_deep_keep_pct = deep_keep_pct[round % deep_keep_pct.len()];
         let mtp_confidence = mtp::Confidence::new(
@@ -1932,7 +1936,7 @@ pub fn run(
             || windows > 1
             || (mtp_deep_keep_pct > 0 && mtp < 3)
             || (mtp_prefix_pct > 0 && mtp < 2)
-            || ((mtp_prefix_pct > 0 || mtp_first_pct > 0)
+            || ((mtp_prefix_pct > 0 || mtp_first_pct > 0 || mtp_reject_pct > 0)
                 && (mtp == 0
                     || mtp_coarse != 2
                     || head_panels[round % head_panels.len()]
@@ -1944,12 +1948,14 @@ pub fn run(
         println!("mtp_prefix_pct={mtp_prefix_pct}");
         println!("mtp_deep_keep_pct={mtp_deep_keep_pct}");
         println!("mtp_keep_pct={mtp_keep_pct}");
+        println!("mtp_reject_pct={mtp_reject_pct}");
         println!("mtp_first_pct={mtp_first_pct}");
         println!("mtp_low_window={mtp_low_window}");
         println!("mtp_single_window={mtp_single_window}");
         println!("mtp_weak_window={mtp_weak_window}");
         println!("mtp_first_window={mtp_first_window}");
         let execution = Execution {
+            mtp_reject_pct,
             mtp_confidence,
             mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
             mtp_backoff: backoff,
@@ -7577,6 +7583,7 @@ impl Model {
         let mut mtp_credit = 0u8;
         let mut backoff = MtpBackoff::default();
         let mut depth_cost = MtpCostGuard::default();
+        let mut rejection = rejection::Rejection::default();
         let mut first_window = if execution.mtp_low_window {
             mtp::FirstWindow::low(execution.mtp_confidence)
         } else {
@@ -7970,7 +7977,8 @@ impl Model {
                                     &seq[0],
                                     pos,
                                     mtp_limit.min(remaining - 1),
-                                    first_window.choose(execution.mtp_confidence, &mtp_by_depth[0], execution.mtp_weak_window),
+                                    first_window.choose(execution.mtp_confidence, &mtp_by_depth[0], execution.mtp_weak_window)
+                                        .raise_first(rejection.take_floor(execution.mtp_reject_pct)),
                                     None,
                                     (trace || track_first).then_some(&mut first_score),
                                     execution.probe_head.then_some(&mut candidates),
@@ -8856,6 +8864,9 @@ impl Model {
                     // A repeated padding ID can match the target's bonus
                     // token. It was never proposed by the draft model.
                     let matched = (accepted - accepted_before).min(mtp_depth);
+                    if !history_extended {
+                        rejection.verified(mtp_depth, matched);
+                    }
                     if execution.mtp_backoff {
                         mtp_limit = backoff.observe(mtp_depth, matched, execution.mtp);
                     }

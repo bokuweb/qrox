@@ -334,6 +334,11 @@ fn first_window_charges_skipped_hits_and_includes_recovery() {
 }
 
 impl Confidence {
+    pub fn raise_first(mut self, floor: f32) -> Self {
+        self.first = self.first.max(floor);
+        self
+    }
+
     pub fn new(first: u8, keep: u8, extend: u8, deep: u8) -> io::Result<Self> {
         if deep > 100
             || (deep != 0 && (deep < keep || extend == 0))
