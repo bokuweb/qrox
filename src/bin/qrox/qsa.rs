@@ -162,6 +162,30 @@ pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 // For a single query head, interleave four independent dot products. Each
 // result retains dot's eight lanes and reduction order, including sparse KV.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx"))]
+#[inline(always)]
+fn score_four(q: &[f32; 256], keys: [&[f32; 256]; 4]) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    // AVX is enabled for this build. All inputs have 32 full unaligned
+    // vectors. Keep multiply and add separate to preserve dot's rounding.
+    unsafe {
+        let mut sums = [_mm256_setzero_ps(); 4];
+        for i in (0..256).step_by(8) {
+            let x = _mm256_loadu_ps(q.as_ptr().add(i));
+            for k in 0..4 {
+                let y = _mm256_loadu_ps(keys[k].as_ptr().add(i));
+                sums[k] = _mm256_add_ps(sums[k], _mm256_mul_ps(x, y));
+            }
+        }
+        sums.map(|v| {
+            let mut lanes = [0f32; 8];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), v);
+            lanes.iter().sum::<f32>() / 16.
+        })
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx")))]
 #[inline]
 fn score_four(q: &[f32; 256], keys: [&[f32; 256]; 4]) -> [f32; 4] {
     let mut sums = [[0f32; 8]; 4];
