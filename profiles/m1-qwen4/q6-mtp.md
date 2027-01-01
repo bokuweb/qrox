@@ -2091,3 +2091,32 @@ Mac 4スレッド、Q6、story 9入力・64出力、DFlash2。上記
 動的下書きは34回77位置。外付けSSD、同時負荷のある環境で通常生成だけでも
 0.862、0.376 tok/sと大きく変動。投機4試行の下書き合計は各1.68〜3.69秒、
 本体検証は各37.03〜107.47秒。自動語彙のオンオフ比較やAMDの速度推定には使えない。
+
+### DFlash検証時の埋め込みとPLEの省略
+
+`QROX_DFLASH_TRIM_INPUTS=1` は検証幅が2〜5に決まった時点で、末尾の
+トークン埋め込み、n-gramの読み出し、PLEの射影を省く。下書き側の語彙制限とは独立。
+通常の6列の作業領域は維持し、末尾には最後の有効な入力を複製する。
+畳み込みの履歴には有効な列だけを追加し、棄却時はその列数から確定数を引いた分を戻す。
+単独・並列PLE・状態再利用時に限定し、PLE射影キャッシュ使用時には従来経路を使う。
+既定では無効。
+
+```bash
+p=profiles/m1-qwen4
+awk '{for(i=1;i<=NF && n<24;i++){print $i;n++}}' "$p/story-q6-greedy.ids" >build/flash-24.ids
+QROX_COMPARE_DFLASH_INPUTS=1 QROX_DFLASH_SPARSE=1 QROX_DFLASH_VOCAB=auto \
+QROX_EXPECT_IDS=build/flash-24.ids QROX_PREDICT=24 \
+bash benches/dflash_single.sh "$model" "$drafter" "$p/story.ids"
+```
+
+同一プロセスで通常生成、従来、入力省略、入力省略、従来、通常生成の順。
+検証ごとの確定数の列と出力IDの一致を確認する。入力省略の各試行では
+`dflash_skipped_inputs` が検証回数×6から検証位置数を引いた値と一致することも確認する。
+
+Mac 4スレッド、Q6実モデルで6試行とも標準版の先頭24 IDと一致。
+`QROX_MMAP_Q8=1 QROX_QSA_FLASH_INPUTS=1 QROX_DFLASH_MTP_EXPERTS=1 QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_GDN_PREFIX=1` を併用。
+下書きありの4試行はいずれも10回検証、22位置中18確定、検証ごとの確定数も一致。
+入力省略の2試行とも60位置から38位置を省略（63.3%）。幅2が8回、幅3が2回。
+生成速度は実行順で0.584、0.214、0.683、0.762、2.423、3.270 tok/s。
+通常生成の前後だけでも5倍以上変動したため、速度改善の根拠にはできない。
+幅4・5の実モデル比較とAMDでの測定は未実施。

@@ -1289,6 +1289,7 @@ pub fn run(
         "0"
     };
     let input_flags = flags("QROX_MTP_TRIM_INPUTS", input_default)?;
+    let flash_inputs = flags("QROX_DFLASH_TRIM_INPUTS", "0")?;
     let residual_flags = flags("QROX_MTP_TRIM_RESIDUAL", "0")?;
     let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
     let auto_gate = gate2_default(pair, &tail_rows);
@@ -1886,6 +1887,9 @@ pub fn run(
         println!("mtp_history_tail={mtp_history_tail} mtp_short_key={mtp_short_key}");
         // Both learned drafters share the scheduling around a proposal.
         let learned = mtp > 0 || learned[round % learned.len()];
+        let trim_flash = mtp == 0 && learned && trim_draft[round % trim_draft.len()]
+            && flash_inputs[round % flash_inputs.len()];
+        let trim_inputs = if mtp > 0 { trim_inputs } else { trim_flash };
         let reject_head = reject_head || (learned && mtp == 0 && flash_reject[round % flash_reject.len()]);
         let predict_wrapper = wrapper_flags[round % wrapper_flags.len()];
         let first_copy = first_flags[round % first_flags.len()];
@@ -2475,7 +2479,11 @@ pub fn run(
         }
         if trim_inputs {
             let skipped: usize = pool.broadcast(|_| SKIPPED_INPUTS.get()).into_iter().sum();
-            println!("mtp_skipped_inputs={skipped}");
+            if trim_flash {
+                println!("dflash_skipped_inputs={skipped}");
+            } else {
+                println!("mtp_skipped_inputs={skipped}");
+            }
         }
         if borrow_pair {
             let calls: usize = pool.broadcast(|_| BORROW_CALLS.get()).into_iter().sum();
@@ -6916,7 +6924,6 @@ impl Model {
         let trim = N == 1
             && end - pos == 6
             && (2..6).contains(&execution.verify_live)
-            && execution.mtp > 0
             && execution.live_ple
             && execution.reuse
             && execution.parallel_ple
@@ -6925,7 +6932,8 @@ impl Model {
             // Widths 2 and 3 already project just the prefix. Wider
             // projections need the full suffix-trimming schedule below.
             && execution.trim_inputs
-            && (execution.verify_live <= 3 || crate::linear::TRIM_SUFFIX.get());
+            && (execution.verify_live <= 3 || crate::linear::TRIM_SUFFIX.get()
+                || (execution.mtp == 0 && execution.trim_draft));
         let input_end = if trim {
             pos + execution.verify_live
         } else {
@@ -7046,9 +7054,8 @@ impl Model {
                         // commit() must drain from this width even after a rejection.
                         if execution.live_ple
                             && execution.reuse
-                            && execution.mtp > 0
                             && end - pos == 6
-                            && (matches!(execution.verify_live, 2 | 3) || trim)
+                            && (trim || (execution.mtp > 0 && matches!(execution.verify_live, 2 | 3)))
                         {
                             states[slot].draft_width = execution.verify_live;
                             let [a, b, c, d, e, _] = group.each_mut().map(|(x, _)| &mut x[0]);
