@@ -2014,6 +2014,17 @@ mod tests {
             capture.get_ref().metadata().unwrap().len(),
             (40 * ids.len() * stride) as u64
         );
+        // Scale each tap before the shared context projection. This affects
+        // draft KV only, never the reference stream or the verified targets.
+        let gains: [f32; 5] = std::env::var("QROX_REPLAY_TAP_GAINS")
+            .map(|s| {
+                s.split(',').map(|v| v.parse::<f32>().unwrap())
+                    .collect::<Vec<_>>().try_into().unwrap()
+            })
+            .unwrap_or([1.; 5]);
+        assert!(gains.iter().all(|g| g.is_finite() && *g >= 0.));
+        assert!(gains.iter().any(|&g| g > 0.));
+        eprintln!("tap_gains={gains:?}");
         let mut taps = Vec::new();
         for l in [20usize, 24, 28, 32, 36] {
             let mix = Mix::load(&mut r, &idx, l as u32, "attn").unwrap();
@@ -2032,6 +2043,14 @@ mod tests {
                     assert!(x.is_finite());
                 }
                 rows.extend(mix.mix(&[row]));
+            }
+            let gain = gains[taps.len()];
+            if gain != 1. {
+                for row in &mut rows {
+                    for x in &mut row.input {
+                        *x *= gain;
+                    }
+                }
             }
             taps.push((l, rows));
         }
