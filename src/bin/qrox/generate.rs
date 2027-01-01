@@ -611,6 +611,7 @@ pub fn run(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let reuse_pair = flags("QROX_GDN_REUSE_PAIR", "0")?;
+    let join_ba_flags = flags("QROX_GDN_JOIN_BA", "0")?;
     let gdn_pair = flags("QROX_GDN_INPUT_PAIR", "0")?;
     let pair_profile = std::env::var("QROX_PROFILE_GDN_PAIR").as_deref() == Ok("1");
     let pair_rows = match std::env::var("QROX_GDN_PAIR_ROWS").as_deref() {
@@ -1543,6 +1544,7 @@ pub fn run(
             .map_err(io::Error::other)?;
         let score_rows = verify_rows[round % verify_rows.len()];
         let (ref label, tail) = tail_rows[round % tail_rows.len()];
+        let join_ba = join_ba_flags[round % join_ba_flags.len()];
         let input_pair = gdn_pair[round % gdn_pair.len()];
         println!("gdn_input_pair={input_pair}");
         let packed_prefix = pack_prefix[round % pack_prefix.len()];
@@ -1849,6 +1851,8 @@ pub fn run(
             crate::parallel::PACK_PREFIX.set(packed_prefix);
             crate::parallel::GDN_PREFIX.set(prefix);
             crate::parallel::GDN_PAIR_ROWS.set(pair_rows);
+            gdn::JOIN_BA.set(join_ba);
+            gdn::BA_JOINS.set(0);
             gdn::DIRECT_CALLS.set(0);
             gdn::PAIR_REUSES.set(0);
             gdn::PAIR_PROFILE.set(pair_profile.then(Default::default));
@@ -2356,20 +2360,24 @@ pub fn run(
             let mut totals = [(0usize, Duration::ZERO); 5];
             let mut direct = 0;
             let mut reuses = 0;
-            for (counts, hits, recycled) in pool.broadcast(|_| {
+            let mut joins = 0;
+            for (counts, hits, recycled, joined) in pool.broadcast(|_| {
                 (
                     gdn::PAIR_PROFILE.take().unwrap_or_default(),
                     gdn::DIRECT_CALLS.take(),
                     gdn::PAIR_REUSES.take(),
+                    gdn::BA_JOINS.take(),
                 )
             }) {
                 direct += hits;
                 reuses += recycled;
+                joins += joined;
                 for (total, (calls, elapsed)) in totals.iter_mut().zip(counts) {
                     total.0 += calls;
                     total.1 += elapsed;
                 }
             }
+            println!("gdn_join_ba={join_ba} joined={joins}");
             println!("gdn_pair_reuses={reuses}");
             let [(ni, ti), (no, to), (ns, ts), (nc, tc), (n3, t3)] = totals;
             println!("gdn_conv3_calls={n3} conv3_ms={:.3}", t3.as_secs_f64() * 1e3);

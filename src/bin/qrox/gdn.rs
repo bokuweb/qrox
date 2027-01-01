@@ -18,6 +18,8 @@ pub(crate) mod memo;
 
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub(super) static JOIN_BA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BA_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DIRECT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_PROFILE: std::cell::Cell<Option<[(usize, std::time::Duration); 5]>> =
@@ -2064,6 +2066,18 @@ impl Layer {
         let project_inputs = |ba: &mut [[f32; 6]; 64], qkv: &mut [[f32; 6]]| {
             #[cfg(feature = "runtime")]
             if columns < 6 {
+                if columns == 2 && JOIN_BA.get() && crate::parallel::active()
+                    && crate::parallel::GDN_PAIR_ROWS.get() == 0
+                {
+                    // The small BA projection has no dependency on QKVZ. Keep
+                    // QKVZ on the calling worker with its projection settings.
+                    BA_JOINS.set(BA_JOINS.get() + 1);
+                    rayon::join(
+                        || self.project_live(true, &blocks, qkv, live),
+                        || assert!(qrox::q8::matvec_prefix::<2, 6>(&self.ba.blocks, &blocks, ba)),
+                    );
+                    return;
+                }
                 crate::parallel::project_prefix(&self.ba.blocks, &blocks, ba, live);
                 return self.project_live(true, &blocks, qkv, live);
             }
@@ -4563,7 +4577,8 @@ fn profile_live_gdn() {
 }
 #[cfg(all(test, feature = "runtime"))]
 fn profile_prefixes(model: &Layer) {
-    let prefix = std::env::var_os("QROX_COMPARE_GDN_PREFIX").is_some();
+    let join_ba = std::env::var_os("QROX_COMPARE_JOIN_BA").is_some();
+    let prefix = join_ba || std::env::var_os("QROX_COMPARE_GDN_PREFIX").is_some();
     let scan = std::env::var_os("QROX_COMPARE_SCAN").is_some();
     let include_commit = std::env::var_os("QROX_SCAN_COMMIT").is_some();
     let reject = std::env::var_os("QROX_SCAN_REJECT").is_some();
@@ -4573,7 +4588,8 @@ fn profile_prefixes(model: &Layer) {
         .map(|s| s.parse::<usize>().unwrap());
     assert!(!prefix || (!scan && compare_rows.is_none()));
     for direct in [false, true] {
-        for live in 2..=5 {
+        let max_live = if join_ba { 2 } else { 5 };
+        for live in 2..=max_live {
             let mut caches: [[[Cache; 1]; 1]; 2] = Default::default();
             let mut saved = [Vec::new(), Vec::new()];
             let mut times: [Vec<u128>; 2] = Default::default();
@@ -4587,9 +4603,11 @@ fn profile_prefixes(model: &Layer) {
                     c[0].temporal = true;
                     c[0].recording = true;
                     let full_width = m == 0 && compare_rows.is_none() && !prefix;
-                    crate::parallel::GDN_PREFIX.set(prefix && m == 1);
+                    JOIN_BA.set(join_ba && m == 1);
+                    BA_JOINS.set(0);
+                    crate::parallel::GDN_PREFIX.set(prefix && (join_ba || m == 1));
                     if prefix {
-                        assert_eq!(model.direct_prefix(live), m == 1);
+                        assert_eq!(model.direct_prefix(live), join_ba || m == 1);
                     }
                     crate::parallel::TAIL_ROWS
                         .set([if m == 0 { 0 } else { compare_rows.unwrap_or(0) }; 4]);
@@ -4600,6 +4618,9 @@ fn profile_prefixes(model: &Layer) {
                         model.mapped6(c, &x, None, if full_width { 6 } else { live })
                     };
                     let elapsed = now.elapsed();
+                    if join_ba {
+                        assert_eq!(BA_JOINS.get(), m);
+                    }
                     model.commit(
                         &mut c[0],
                         &mut saved[m][0][0],

@@ -21,7 +21,9 @@ export QROX_PREFIX_SCALES=${QROX_PREFIX_SCALES:-0}
 [[ $QROX_PREFIX_SCALES == [01] ]] || exit 2
 export QROX_PACK_PREFIX=0,0,1,1,0,1,0,0,1
 if [[ ${QROX_REVERSE:-0} == 1 ]]; then export QROX_PACK_PREFIX=0,1,0,0,1,0,1,1,0; fi
-if [[ ${QROX_COMPARE_UNROLL_HEAD:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_JOIN_BA:-0} == 1 ]]; then
+  export QROX_GDN_JOIN_BA=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
+elif [[ ${QROX_COMPARE_UNROLL_HEAD:-0} == 1 ]]; then
   export QROX_MTP_UNROLL_HEAD=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_WEAK_WINDOW:-0} == 1 ]]; then
   export QROX_MTP_WEAK_WINDOW=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
@@ -36,7 +38,7 @@ fi
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
 bash benches/check_greedy.sh "$log"
 awk '
-BEGIN {split(ENVIRON["QROX_MTP_WEAK_WINDOW"], weak, ","); split(ENVIRON["QROX_MTP_UNROLL_HEAD"], heads, ","); split(ENVIRON["QROX_MTP_FIRST_WINDOW"], windows, ","); split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIRECT_GATE2"], gates, ",")}
+BEGIN {split(ENVIRON["QROX_GDN_JOIN_BA"], ba, ","); split(ENVIRON["QROX_MTP_WEAK_WINDOW"], weak, ","); split(ENVIRON["QROX_MTP_UNROLL_HEAD"], heads, ","); split(ENVIRON["QROX_MTP_FIRST_WINDOW"], windows, ","); split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIRECT_GATE2"], gates, ",")}
 /^mtp_unroll_head=/ && ENVIRON["QROX_COMPARE_UNROLL_HEAD"]==1 {
     if ($0!="mtp_unroll_head=" (heads[++head] ? "true":"false")) bad=1
 }
@@ -56,13 +58,18 @@ BEGIN {split(ENVIRON["QROX_MTP_WEAK_WINDOW"], weak, ","); split(ENVIRON["QROX_MT
 /^prefix_unroll=/ {if ($0!="prefix_unroll=" (modes[++ur] && ENVIRON["QROX_PREFIX_UNROLL"]+0 ? "true":"false")) bad=1}
 /^prefix_scales=/ {if ($0!="prefix_scales=" (modes[++sc] && ENVIRON["QROX_PREFIX_SCALES"]+0 ? "true":"false")) bad=1}
 /^seq=0 ids=/ {if (++n==1) ref=$0; if ($0!=ref) bad=1}
+/^gdn_join_ba=/ && ENVIRON["QROX_COMPARE_JOIN_BA"]==1 {
+    if ($1!="gdn_join_ba=" (ba[++bj] ? "true":"false")) bad=1
+    split($2,joins,"=")
+}
 /^gdn_pair_rows=/ {
     split($2,i,"="); split($3,o,"="); split($4,d,"=")
     if (!i[2] || !o[2] || d[2]!=i[2]+o[2]) bad=1
+    if (ENVIRON["QROX_COMPARE_JOIN_BA"]==1 && (bj!=pairs+1 || joins[2]+0!=ba[bj]*i[2])) bad=1
     pairs++
 }
 END {exit (ENVIRON["QROX_COMPARE_WEAK_WINDOW"]==1 && w!=9) || (ENVIRON["QROX_COMPARE_UNROLL_HEAD"]==1 && head!=9) || (ENVIRON["QROX_COMPARE_FIRST_WINDOW"]==1 && window!=9) || (ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 && share!=9) || (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && gate!=9) || bad || n!=9 || ur!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
     echo "greedy IDs, run order or direct GDN calls differ" >&2
     exit 1
 }
-grep -E '^(mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_unroll=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"
+grep -E '^(gdn_join_ba=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_unroll=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"
