@@ -16,7 +16,8 @@ export QROX_MTP_DRAFT=2 QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80
 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1 QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_ADAPT_ROWS=0 QROX_MTP_SHADOW=0
 # Warm up A. Reverse order in each pair of triples.
-buffers=0 history=0 flex=0 japanese=0
+buffers=0 history=0 flex=0 japanese=0 novel=0
+export QROX_MTP_NOVEL_FLOOR=0
 export QROX_MTP_JAPANESE=0 QROX_MTP_AUTO_JAPANESE=0
 case ${QROX_JOINT_MODE:-scan} in
     scan) floor=0 ;;
@@ -35,12 +36,16 @@ case ${QROX_JOINT_MODE:-scan} in
         export QROX_DRAFT_TRACE=1 QROX_MTP_FIRST_PCT=0 QROX_MTP_PAIR_BANDS=0
         export QROX_PROFILE_MTP_EXPERTS=1 QROX_PROFILE_GDN_PAIR=1
         export QROX_REUSE_OUTPUTS='' QROX_TILE_SUM='' ;;
-    floor|live-floor|live-history|live-flex)
+    floor|live-floor|live-history|live-flex|live-novel)
         floor=1
         export QROX_DRAFT_TRACE=1 QROX_MTP_FIRST_PCT='' QROX_MTP_PAIR_BANDS=''
         if [[ $QROX_JOINT_MODE == live-flex ]]; then
             flex=1
             export QROX_MTP_FLEX='' QROX_MTP_WEAK_HISTORY=0 QROX_PROFILE_MTP_EXPERTS=1
+        elif [[ $QROX_JOINT_MODE == live-novel ]]; then
+            novel=1
+            export QROX_MTP_NOVEL_FLOOR='' QROX_MTP_WEAK_HISTORY=0 QROX_MTP_FLEX=0
+            export QROX_PROFILE_MTP_EXPERTS=1
         elif [[ $QROX_JOINT_MODE == live-history ]]; then
             history=1
             export QROX_MTP_WEAK_HISTORY=''
@@ -88,6 +93,10 @@ for mode in "${order[@]}"; do
             cluster=0 joint=0
             QROX_MTP_FLEX+=$sep$bands
             bands=0
+        elif ((novel)); then
+            cluster=0 joint=0
+            QROX_MTP_NOVEL_FLOOR+=$sep$bands
+            bands=0
         elif ((history)); then
             cluster=0 joint=0
             QROX_MTP_WEAK_HISTORY+=$sep$bands
@@ -107,7 +116,7 @@ if ((buffers)); then
     awk -v order="${order[*]}" -f benches/mtp_buffers.awk "$work/run"
     exit
 fi
-awk -v japanese="$japanese" -v flex="$flex" -v history="$history" -v test_floor="$floor" -v cap="$QROX_MTP_DRAFT" -v order="${order[*]}" '
+awk -v novel="$novel" -v japanese="$japanese" -v flex="$flex" -v history="$history" -v test_floor="$floor" -v cap="$QROX_MTP_DRAFT" -v order="${order[*]}" '
 BEGIN { n=split(order, modes, " "); FS="[ =]+" }
 /^mtp_live_run=/ { live=$2 }
 /^mtp_draft=/ { draft=$2 }
@@ -115,6 +124,7 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
 /^mtp_flex=true$/ { active=1 }
 /^mtp_expert_traffic_calls=/ { expert_calls=$2; unique=$4; discarded=$8 }
 /^mtp_first_pct=/ { pct=$2 }
+/^mtp_novel_floor=/ { novelty=$2 }
 /^mtp_weak_history=/ { weak=$2 }
 /^mtp_pair_bands=/ { bands=$2 }
 /^mtp_first_bypassed=/ { skipped=$2 }
@@ -161,14 +171,15 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
         extra="japanese=" (kana+0) " accepted=" accepted " target_ms=" target " proposal_ms=" proposal
         kana=automatic=""
     } else if (test_floor) {
-        want=(history || flex)?"false":"true"
+        want=(history || flex || novel)?"false":"true"
         if (joint!=want || cluster!=want || prefix!=32768 || draft!=cap) exit 1
         if (flex && !verified && expert_calls=="") expert_calls=unique=discarded=0
         if (flex && (active+0!=(mode=="C") || weak!="false" || expert_calls!=verified+0 ||
             (verified>0 && unique<=0) || discarded+0>unique+0)) exit 1
+        if (novel && (novelty!=(mode=="C"?"true":"false") || weak!="false")) exit 1
         if (history && weak!=(mode=="C"?"true":"false")) exit 1
         if ((cap==5 && (run!="true" || live!="true")) || (cap==2 && (run=="true" || live=="true"))) exit 1
-        if (pct=="" || pct!=(mode=="B"?50:0) || bands!=(!flex && mode=="C"?"true":"false")) exit 1
+        if (pct=="" || pct!=(mode=="B"?50:0) || bands!=(!novel && !flex && mode=="C"?"true":"false")) exit 1
         if (traced!=calls || skipped=="" || skipped!=bypass+0 || scalar=="" || verified+bypass!=calls ||
             (verified>0 && target<=0) || (bypass>0 && scalar<=0)) {
             print "bad MTP trace", mode, calls, traced, verified+0, skipped, bypass+0, scalar, target+0 > "/dev/stderr"
@@ -180,10 +191,10 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
         if (joint!=(mode=="B"?"true":"false") || cluster!=(mode=="C"?"false":"true")) exit 1
         if (prefix!=(mode=="C"?248320:32768)) exit 1
     }
-    if (flex) extra=extra " expert_bytes=" unique " discarded_bytes=" discarded
+    if (flex || novel) extra=extra " expert_bytes=" unique " discarded_bytes=" discarded
     if (i>1) print mode, "rows=" rows, "head_ms=" head, "calls=" calls, "major=" faults, "tok/s=" tps, extra
     verified=traced=bypass=lost=misses=accepted=target=proposal=logits=recovery=0; weak=""
-    active=expert_calls=unique=discarded=""
+    novelty=active=expert_calls=unique=discarded=""
     draft=run=pct=bands=skipped=scalar=""
     joint=cluster=prefix=rows=head=calls=faults=tps=acceptance=""
 }

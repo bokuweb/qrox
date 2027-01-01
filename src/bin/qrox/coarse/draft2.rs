@@ -288,15 +288,22 @@ impl Shortlist {
         if !self.adaptive {
             return false;
         }
-        let recent = start.max(tokens.len().saturating_sub(16));
+        self.new_tiles(tokens, start, 16, 2)
+    }
+
+    // Only committed tokens can reveal gaps in the preceding draft's
+    // vocabulary. A tile seen in the prompt was already available.
+    pub(crate) fn new_tiles(&self, tokens: &[u64], start: usize, window: usize, limit: usize) -> bool {
+        let recent = start.max(tokens.len().saturating_sub(window));
         (recent..tokens.len())
+            .rev()
             .filter(|&i| {
                 let tile = tokens[i] / 16;
                 (self.prefix as u64..self.tiles.len() as u64).contains(&tile)
                     && !tokens[..i].iter().any(|t| *t / 16 == tile)
             })
-            .take(2)
-            .count() == 2
+            .take(limit)
+            .count() == limit
     }
 
     pub(crate) fn history_tiles(&self, tokens: &[u64]) -> Vec<usize> {
@@ -631,6 +638,13 @@ fn packed_scores_and_selection() {
     assert_eq!(restricted.rows(&[]), K);
     assert_eq!(restricted.live_mass(&w, x, None, Some(&extra)).unwrap(), overlap);
     assert!(!restricted.should_expand(&[937, 800], 0));
+    assert!(!restricted.new_tiles(&[937, 938, 1, u64::MAX], 1, 8, 1));
+    assert!(restricted.new_tiles(&[937, 800], 1, 8, 1));
+    let mut window = vec![937];
+    window.extend([1; 7]);
+    assert!(restricted.new_tiles(&window, 0, 8, 1));
+    window.push(938);
+    assert!(!restricted.new_tiles(&window, 0, 8, 1));
     restricted.set_rows(K, true).unwrap();
     assert!(restricted.should_expand(&[1, 937, 800], 1));
     assert!(!restricted.should_expand(&[937, 800], 1));

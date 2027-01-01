@@ -4353,3 +4353,34 @@ M1 Proで実モデルQ6、4スレッド、2ビット探索、先頭8192行、joi
 41 / 42回。ページングが多く、生成速度の比較には使わない。
 再測定は `QROX_JOINT_MODE=japanese-auto bash benches/mtp_joint.sh "$model" "$prompt" "$ref"`
 でウォームアップ後に順序を変えて各4回実行できる。
+
+### 語彙の初出と低信頼の下書き
+
+`QROX_MTP_NOVEL_FLOOR=1` は直近8個の確定出力に、固定語彙外で
+入力を含めて初出の16行タイルがあれば、次の先頭候補に50%の下限を課す。
+未確定の下書きは数えない。M1 Pro、Q6、4スレッド、Q8_EVEN=1、
+2bit 32768行、clusterなし、最大5、95/80、DRAFT_RUNとLIVE_RUN有効。
+Aは下限なし、Bは常時50%、Cは今回の条件付き。各1回、A→B→Cの順。
+通常生成に戻った分と末尾も含め、profile_mtp_readsで本体行列の論理GBを
+合計した。下書き・KVは含まない。ページングが多く、実効帯域と速度は未評価。
+
+|入力|出力数|本体行列 GB A / B / C|通常生成回数 A / B / C|
+|---|---:|---:|---:|
+|story|80|148.981 / 156.970 / 147.728|0 / 6 / 3|
+|library|64|162.430 / 157.722 / 157.722|0 / 13 / 13|
+|bakery|64|171.755 / 163.103 / 164.508|1 / 20 / 17|
+|river|64|148.356 / 160.231 / 149.934|0 / 24 / 5|
+|moon|64|188.615 / 185.227 / 185.227|1 / 20 / 20|
+
+しきい値決定後に追加した入力は以下の2件。
+
+- river (16) “After three nights of heavy rain, the river changed course. At dawn the villagers”
+- moon (15) 「月の裏側で小さな郵便局を開いたロボットは、ある日、」
+
+riverで正解候補を見送った回数はBの12回からCの3回に減ったが、
+Aより読み出し量は1.1%増えた。moonではAより1.8%減った。既定は変更しない。
+5件ともA/B/Cで出力IDが一致した。storyは標準llama.cppの80個と一致し、
+他4件は同じ丸めのqrox通常生成64個と一致した。libraryとbakeryは引き続き
+標準版と差があり、riverとmoonは標準版との比較が残る。
+反復測定には `QROX_JOINT_MODE=live-novel bash benches/mtp_joint.sh "$model" "$prompt" "$ref"`
+を使う。

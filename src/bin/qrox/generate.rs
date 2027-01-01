@@ -275,6 +275,7 @@ struct Execution {
     mtp_first_window: bool,
     mtp_pair_bands: bool,
     mtp_weak_history: bool,
+    mtp_novel_floor: bool,
     mtp_cold_pause: bool,
     mtp_cold_copy: bool,
     mtp_weak_window: bool,
@@ -1357,6 +1358,7 @@ pub fn run(
     let weak_windows = flags("QROX_MTP_WEAK_WINDOW", "0")?;
     let cold_pauses = flags("QROX_MTP_COLD_PAUSE", "0")?;
     let cold_copies = flags("QROX_MTP_COLD_COPY", "0")?;
+    let novel_floor = flags("QROX_MTP_NOVEL_FLOOR", "0")?;
     let weak_history = flags("QROX_MTP_WEAK_HISTORY", "0")?;
     let pair_bands = flags("QROX_MTP_PAIR_BANDS", "0")?;
     let flex = flags("QROX_MTP_FLEX", "0")?;
@@ -2222,6 +2224,13 @@ pub fn run(
         )?;
         let mtp_cold_pause = cold_pauses[round % cold_pauses.len()];
         let mtp_cold_copy = cold_copies[round % cold_copies.len()];
+        let mtp_novel_floor = novel_floor[round % novel_floor.len()];
+        if mtp_novel_floor && (mtp_prefix_pct == 0 || mtp_first_pct >= 50
+            || coarse_rows[round % coarse_rows.len()] == mtp::V
+            || cluster_rows[round % cluster_rows.len()] || adaptive_rows[round % adaptive_rows.len()]
+            || kana_rows[round % kana_rows.len()] || auto_kana_rows[round % auto_kana_rows.len()]) {
+            return Err(invalid());
+        }
         let mtp_weak_history = weak_history[round % weak_history.len()];
         let mtp_pair_bands = pair_bands[round % pair_bands.len()] || mtp_weak_history;
         let windows = [mtp_flex, mtp_pair_bands, mtp_first_window, mtp_weak_window, mtp_single_window, mtp_low_window]
@@ -2257,6 +2266,7 @@ pub fn run(
         println!("mtp_cold_pause={mtp_cold_pause}");
         println!("mtp_cold_copy={mtp_cold_copy}");
         println!("mtp_pair_bands={mtp_pair_bands}");
+        println!("mtp_novel_floor={mtp_novel_floor}");
         println!("mtp_weak_history={mtp_weak_history}");
         if mtp_flex { println!("mtp_flex=true"); }
         println!("mtp_first_window={mtp_first_window}");
@@ -2278,6 +2288,7 @@ pub fn run(
             mtp_first_window,
             mtp_pair_bands,
             mtp_weak_history,
+            mtp_novel_floor,
             mtp_cold_pause,
             mtp_cold_copy,
             mtp_single_window,
@@ -8802,6 +8813,11 @@ impl Model {
                                     pos,
                                     mtp_limit.min(remaining - 1),
                                     policy
+                                        .raise_first(if execution.mtp_novel_floor
+                                            && matches!(self.mtp_coarse.as_ref(),
+                                                Some(crate::coarse::Proposal::Two(head))
+                                                    if head.new_tiles(&seq[0][..=pos], prompt, 8, 1))
+                                        { 0.5 } else { 0. })
                                         .raise_first(if execution.mtp_pair_bands {
                                             bands.floor(execution.mtp_confidence)
                                         } else { 0. })
