@@ -230,6 +230,7 @@ struct Execution {
     dflash_cap3: bool,
     dflash_prefix3: bool,
     dflash_adaptive_width: bool,
+    dflash_conservative: bool,
     trim_head: bool,
     trim_head_mix: bool,
     reject_head: bool,
@@ -1088,6 +1089,7 @@ pub fn run(
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let dflash_cap2 = flags("QROX_DFLASH_CAP2", "0")?;
     let dflash_prefix3 = flags("QROX_DFLASH_PREFIX3", "0")?;
+    let dflash_conservative = flags("QROX_DFLASH_CONSERVATIVE", "0")?;
     let dflash_adaptive_width = flags("QROX_DFLASH_ADAPTIVE_WIDTH", "0")?;
     let dflash_cap3 = flags("QROX_DFLASH_CAP3", "0")?;
     let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
@@ -2058,6 +2060,7 @@ pub fn run(
             trim_draft: trim_draft[round % trim_draft.len()],
             dflash_cap2: mtp == 0 && learned && dflash_cap2[round % dflash_cap2.len()],
             dflash_prefix3: mtp == 0 && learned && dflash_prefix3[round % dflash_prefix3.len()],
+            dflash_conservative: mtp == 0 && learned && dflash_conservative[round % dflash_conservative.len()],
             dflash_adaptive_width: mtp == 0 && learned && dflash_adaptive_width[round % dflash_adaptive_width.len()],
             dflash_cap3: mtp == 0 && learned && dflash_cap3[round % dflash_cap3.len()],
             verify_live: 6,
@@ -4607,6 +4610,74 @@ fn draft_live(margins: [f32; 5], budget: usize) -> usize {
     } else {
         (strong + 1).max(2).min(budget)
     }
+}
+
+// Approximate top-1 confidence with the top two scores only. Each
+// additional row earns a token only when the entire prefix matches.
+// The fixed cost is expressed in units of one extra verification row.
+fn draft_expected_width(margins: [f32; 5], budget: usize, fixed: f32) -> usize {
+    let mut best = budget.min(2);
+    let (mut survival, mut tokens, mut score) = (1.0, 1.0, 0.0);
+    for (i, gap) in margins.into_iter().take(budget.saturating_sub(1)).enumerate() {
+        if !gap.is_finite() || gap < 0.0 {
+            break;
+        }
+        survival /= 1.0 + (-gap).exp();
+        tokens += survival;
+        let width = i + 2;
+        let value = tokens / (fixed + width as f32);
+        if value > score {
+            best = width;
+            score = value;
+        }
+    }
+    best
+}
+
+fn draft_conservative_width(margins: [f32; 5], budget: usize) -> usize {
+    let limit = draft_live(margins, budget);
+    // Preserve long confident runs, e.g. verbatim copies.
+    if limit <= 2 || margins[..4].iter().all(|m| m.is_finite() && *m >= 1.0) {
+        return limit;
+    }
+    draft_expected_width(margins, limit, 1.0)
+}
+
+#[test]
+fn expected_width_is_bounded_and_uses_only_available_scores() {
+    for fixed in [1., 2., 4.] {
+        for budget in 1..=6 {
+            assert_eq!(draft_expected_width([20.; 5], budget, fixed), budget);
+            let mut gaps = [2.; 5];
+            let live = draft_expected_width(gaps, budget, fixed);
+            gaps[budget - 1..].fill(f32::NAN);
+            assert_eq!(draft_expected_width(gaps, budget, fixed), live);
+            for i in 0..budget - 1 {
+                let mut gaps = [20.; 5];
+                gaps[i] = f32::NAN;
+                assert_eq!(draft_expected_width(gaps, budget, fixed), (i + 1).max(2));
+            }
+        }
+    }
+    assert_eq!(draft_expected_width([0.; 5], 6, 1.), 2);
+    assert_eq!(draft_expected_width([1.; 5], 6, 1.), 2);
+    assert_eq!(draft_expected_width([1.; 5], 6, 4.), 4);
+}
+
+#[test]
+fn conservative_width_preserves_copies_and_never_extends_verification() {
+    for budget in 1..=6 {
+        for n in 0..=5 {
+            let mut gaps = [0.; 5];
+            gaps[..n].fill(1.);
+            let width = draft_conservative_width(gaps, budget);
+            assert!(width >= budget.min(2) && width <= draft_live(gaps, budget));
+            if n >= 4 {
+                assert_eq!(width, budget);
+            }
+        }
+    }
+    assert_eq!(draft_conservative_width([1., 1., 0., 0., 0.], 6), 2);
 }
 
 #[test]
@@ -8465,7 +8536,11 @@ impl Model {
                 } else {
                     budget
                 };
-                budget = draft_live(margins, cap);
+                budget = if execution.dflash_conservative && !short_draft {
+                    draft_conservative_width(margins, cap)
+                } else {
+                    draft_live(margins, cap)
+                };
                 tile_execution.verify_live = budget;
                 if trace {
                     println!("draft_live={budget}");

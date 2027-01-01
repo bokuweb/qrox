@@ -1405,6 +1405,25 @@ mod tests {
                 check();
             });
     }
+    // Optimistic bound for this exact draft stream. An oracle may stop
+    // early to land on a better next proposal, even after a correct guess.
+    fn minimum_rounds(matches: &[usize]) -> usize {
+        let mut rounds = vec![0; matches.len() + 1];
+        for (pos, &hits) in matches.iter().enumerate().rev() {
+            let end = (pos + hits + 1).min(matches.len());
+            rounds[pos] = 1 + rounds[pos + 1..=end].iter().min().unwrap();
+        }
+        rounds[0]
+    }
+
+    #[test]
+    fn oracle_can_skip_a_short_match_to_start_a_long_run() {
+        assert_eq!(minimum_rounds(&[]), 0);
+        assert_eq!(minimum_rounds(&[0; 4]), 4);
+        assert_eq!(minimum_rounds(&[1, 5, 0, 0, 0, 0, 0]), 2);
+        assert_eq!(minimum_rounds(&[5, 0]), 1);
+    }
+
     // Teacher-forced diagnostic. Capture all positions in one llama.cpp
     // prefill, then reveal only the committed prefix to each proposal.
     #[test]
@@ -1530,8 +1549,10 @@ mod tests {
                 if auto {
                     eprintln!("auto_vocab windows_per_tier={tiers:?}");
                 }
+                let hits: Vec<_> = observations.iter().map(|&(n, _)| n).collect();
+                eprintln!("oracle tokens={} min_calls={}", hits.len(), minimum_rounds(&hits));
                 // Stop all policies at exactly the same output length.
-                for mode in ["trim", "short", "adaptive"] {
+                for mode in ["trim", "short", "adaptive", "cost1", "cost2", "cost4", "conservative"] {
                     let mut policy = DraftWidth::default();
                     let (mut cursor, mut calls, mut small, mut verified) = (0, 0, 0, 0);
                     let mut rows = 0;
@@ -1540,7 +1561,14 @@ mod tests {
                         let (matches, margins) = observations[cursor];
                         let narrow = mode == "short" || (mode == "adaptive" && policy.short());
                         let cap = if narrow { 3 } else { 6 };
-                        let live = draft_live(margins, cap.min(observations.len() - cursor));
+                        let budget = cap.min(observations.len() - cursor);
+                        let live = match mode {
+                            "conservative" => draft_conservative_width(margins, budget),
+                            "cost1" => draft_expected_width(margins, budget, 1.0),
+                            "cost2" => draft_expected_width(margins, budget, 2.0),
+                            "cost4" => draft_expected_width(margins, budget, 4.0),
+                            _ => draft_live(margins, budget),
+                        };
                         let advance = (matches + 1).min(live);
                         policy.observe(advance);
                         cursor += advance;
