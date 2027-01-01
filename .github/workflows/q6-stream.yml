@@ -26,6 +26,10 @@ on:
         description: Compare GFNI for three positions sharing a Q6 expert
         type: boolean
         default: false
+      pair_prefetch:
+        description: Profile bounded row prefetch on two Q6 positions
+        type: boolean
+        default: false
       pair_scale:
         description: Compare packed Q6 scale conversion on two shared activations
         type: boolean
@@ -105,14 +109,15 @@ jobs:
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
             exit 0
           fi
-          if [[ "${{ inputs.pair_scale }}" == true ]]; then
+          if [[ "${{ inputs.pair_scale }}" == true || "${{ inputs.pair_prefetch }}" == true ]]; then
             if ! grep -qw gfni /proc/cpuinfo || ! grep -qw f16c /proc/cpuinfo; then
-              echo "::notice::Skipped pair scale test (GFNI or F16C unavailable)"
+              echo "::notice::Skipped paired Q6 test (GFNI or F16C unavailable)"
               exit 0
             fi
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o q6-tests
             ./q6-tests q6:: --test-threads=1
             ./q6-tests --exact q6::profile_q6_pair_stream --ignored --nocapture --test-threads=1
+            if [[ "${{ inputs.pair_prefetch }}" == true ]]; then exit 0; fi
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_SYNTHETIC_HOT=1 QROX_COMPARE_SCALE_PAIR=1
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
             exit 0

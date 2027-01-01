@@ -1232,6 +1232,26 @@ fn two_layout<
     x: [&[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
+    two_stream::<K, N, M, C, RELOAD, SHUFFLE, GFNI, SCALE_PAIR, 0, 64>(w, x, y)
+}
+
+#[inline(always)]
+fn two_stream<
+    const K: usize,
+    const N: usize,
+    const M: usize,
+    const C: usize,
+    const RELOAD: bool,
+    const SHUFFLE: bool,
+    const GFNI: bool,
+    const SCALE_PAIR: bool,
+    const AHEAD: usize,
+    const STEP: usize,
+>(
+    w: &[u8],
+    x: [&[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
     if !matches!(C, 0 | 2 | 4) {
         return false;
     }
@@ -1262,7 +1282,19 @@ fn two_layout<
         };
         let seeds = x.map(correction_seeds::<K, C>);
         let mut outputs = y.map(|column| column.iter_mut());
-        for row in w.chunks_exact(K * 210) {
+        for (index, row) in w.chunks_exact(K * 210).enumerate() {
+            if AHEAD != 0 {
+                let start = (index + AHEAD) * K * 210;
+                if let Some(next) = w.get(start..start + K * 210) {
+                    for line in next.chunks(STEP) {
+                        // Only touch lines within the selected expert slice.
+                        unsafe {
+                            use core::arch::x86_64::*;
+                            _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast());
+                        }
+                    }
+                }
+            }
             // Benchmark reloading inputs from their original layout instead of
             // letting LLVM hoist vectors into stack slots across rows.
             let x = if RELOAD { core::hint::black_box(x) } else { x };
@@ -1559,7 +1591,18 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
                 two_layout::<K, N, M, 4, false, true, false, true>(w, x.each_ref(), out)
             }
         }
-        let modes: [fn(&[u8], &[[Input; K]; N], &mut [[f32; R]; N]) -> bool; 10] = [
+        fn ahead<const K: usize, const R: usize, const N: usize, const M: usize,
+                 const DIST: usize, const STEP: usize>(
+            w: &[u8], x: &[[Input; K]; N], y: &mut [[f32; R]; N],
+        ) -> bool {
+            let out = y.each_mut().map(|r| r.as_mut_slice());
+            if K == 8 {
+                two_stream::<K, N, M, 0, false, false, true, false, DIST, STEP>(w, x.each_ref(), out)
+            } else {
+                two_stream::<K, N, M, 4, false, true, false, false, DIST, STEP>(w, x.each_ref(), out)
+            }
+        }
+        let modes: [fn(&[u8], &[[Input; K]; N], &mut [[f32; R]; N]) -> bool; 16] = [
             matvec_group::<K, R, N>,
             fold::<K, R, N, M, 0, false, false>,
             fold::<K, R, N, M, 0, false, true>,
@@ -1570,8 +1613,14 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             fold::<K, R, N, M, 4, false, false>,
             fold::<K, R, N, M, 4, false, true>,
             packed::<K, R, N, M>,
+            ahead::<K, R, N, M, 1, 64>,
+            ahead::<K, R, N, M, 2, 64>,
+            ahead::<K, R, N, M, 4, 64>,
+            ahead::<K, R, N, M, 8, 64>,
+            ahead::<K, R, N, M, 4, 256>,
+            ahead::<K, R, N, M, 8, 256>,
         ];
-        let modes = &modes[..if N == 2 { 10 } else { 9 }];
+        let modes = &modes[..if N == 2 { 16 } else { 9 }];
         let mut y = [[0.; R]; N];
         let mut reference = y;
         for w in data.chunks_exact(size) {
@@ -1589,7 +1638,7 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             }
         }
         for count in [1, 128] {
-            let mut times = [[0u128; 15]; 10];
+            let mut times = [[0u128; 15]; 16];
             for r in 0..18 {
                 for j in 0..modes.len() {
                     let m = (r + j) % modes.len();
@@ -1614,7 +1663,7 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             });
             std::println!(
                 "q6_{label}_stream K={K} count={count} group,c0,g0,c2s,g2s,c4s,g4s,c4,g4{extra} ns={ns:?}",
-                extra = if N == 2 { ",packed_scale" } else { "" },
+                extra = if N == 2 { ",packed_scale,pf1,pf2,pf4,pf8,sparse4,sparse8" } else { "" },
                 ns = &med[..modes.len()],
                 label = if N == 2 { "pair" } else { "triple" }
             );
