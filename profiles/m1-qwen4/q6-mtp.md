@@ -4115,3 +4115,23 @@ QROX_COMPARE_MTP_ROUTER=1 で benches/mtp_depth.sh を実行。
 
 通常のルーター単体の差は45回で約16 ms相当。本体検証の差61 msには、
 変更していないAttentionなどの変動も含まれる。生成速度の向上幅は未確定。
+
+### Two-row non-temporal prefetch during verification
+
+[4cc4382, run 53169951534 attempt 3](https://github.com/bokuweb/qrox/actions/runs/53169951534/attempts/3)
+tested streaming prefetch at a distance of two rows on the 64-block
+Q8 input path (including the small BA projection). At that revision dispatch
+`mtp-projection.yml` with `stream_pair=true`. Four threads, AMD EPYC 9V74,
+synthetic mixed model, 80 generated tokens, one draft position, input and
+residual trimming on both sides. Medians of four runs per mode (ABBA BAAB).
+Every output matched the corresponding qrox serial IDs. The timing column
+covers paired QKVZ inputs only.
+
+| Draft hits | QKVZ ms baseline → streaming | Target ms | Decode tok/s |
+| --- | --- | --- | --- |
+| 33/45 | 978.34 → 973.04 | 4566 → 4571 | 13.66 → 13.57 |
+| 0/78 | 1683.32 → 1674.76 | 7857 → 7863 | 7.87 → 7.88 |
+
+Removed the experiment. About half a percent less time inside QKVZ
+did not translate into a repeatable decode gain. These synthetic results
+do not measure c8a performance or real-model accuracy against llama.cpp.

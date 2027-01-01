@@ -19,16 +19,13 @@ case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_
     0,0,0,0)
         case ${QROX_COMPARE_MTP_INPUTS:-0} in
             0) ;;
-            1|2|3|4)
+            1|2|3)
                 expected=8
                 export QROX_MTP_DRAFT=0,1,1,1,1,1,1,1,1
                 export QROX_MTP_FIRST_PCT=0 QROX_MTP_PREFIX_PCT=0 QROX_MTP_KEEP_PCT=0
                 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
                 export QROX_TRIM_SUFFIX=0 QROX_MTP_TRIM_INPUTS=0,0,1,1,0,1,0,0,1
-                if [[ $QROX_COMPARE_MTP_INPUTS == 4 ]]; then
-                    export QROX_GDN_PAIR_ROWS=0,0,33,33,0,33,0,0,33 QROX_PROFILE_GDN_PAIR=1
-                    export QROX_MTP_TRIM_INPUTS=1 QROX_MTP_TRIM_RESIDUAL=1
-                elif [[ $QROX_COMPARE_MTP_INPUTS == 3 ]]; then
+                if [[ $QROX_COMPARE_MTP_INPUTS == 3 ]]; then
                     export QROX_MTP_COMPACT_PAIR=$QROX_MTP_TRIM_INPUTS QROX_MTP_TRIM_RESIDUAL=1 QROX_MTP_TRIM_INPUTS=1
                 elif [[ $QROX_COMPARE_MTP_INPUTS == 2 ]]; then
                     export QROX_MTP_TRIM_RESIDUAL=$QROX_MTP_TRIM_INPUTS QROX_MTP_TRIM_INPUTS=1
@@ -241,8 +238,6 @@ BEGIN {
     head = ENVIRON["QROX_COMPARE_HEAD_COLUMNS"] == "2"
     split(ENVIRON["QROX_MTP_HEAD_MIX"], mix, ",")
     inputs = ENVIRON["QROX_COMPARE_MTP_INPUTS"] == "1"
-    stream = ENVIRON["QROX_COMPARE_MTP_INPUTS"] == "4"
-    split(ENVIRON["QROX_GDN_PAIR_ROWS"], stream_schedule, ",")
     compact = ENVIRON["QROX_COMPARE_MTP_INPUTS"] == "3"
     split(ENVIRON["QROX_MTP_COMPACT_PAIR"], compact_schedule, ",")
     residual = ENVIRON["QROX_COMPARE_MTP_INPUTS"] == "2"
@@ -395,11 +390,6 @@ head && /^head_mix_calls=/ {
     if (runs) mixes++
 }
 (inputs || residual) && /^mtp_calls=/ { split($1, calls, "=") }
-stream && /^gdn_pair_rows=/ {
-    split($1, mode, "=")
-    split($2, projections, "=")
-    if (mode[2] != stream_schedule[++profiles] || (profiles > 1 && projections[2] <= 0)) bad = 1
-}
 compact && /^decode_live=2 / {
     split($2, tiles, "=")
     if (tiles[2] <= 0 || !runs || seen[runs+1]++) bad = 1
@@ -452,7 +442,6 @@ END {
     if (router == 1 && tcnt != 9) exit 1
     if (router && (routed != expected || rc != 9)) exit 1
     if (head && mixes != 8) exit 1
-    if (stream && profiles != 9) exit 1
     if (compact && (compact_runs != 4 || paired != 8)) exit 1
     if (residual && skips != 4) exit 1
     if (inputs && trims != 4) exit 1

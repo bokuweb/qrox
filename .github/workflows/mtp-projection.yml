@@ -10,10 +10,6 @@ on:
         description: Compare 64-byte aligned Q8 pairs with compact pairs and raw inputs
         type: boolean
         default: false
-      stream_pair:
-        description: Measure streaming Q8 prefetch during two-position verification
-        type: boolean
-        default: false
       compact_pair:
         description: Compare live two-position MTP blocks with six-slot branches
         type: boolean
@@ -121,7 +117,7 @@ jobs:
             test "$(grep -c 'gdn_planes blocks=' planes.log)" -eq 2
             exit 0
           fi
-          if [[ "${{ inputs.live_extension || inputs.live_router || inputs.flex || inputs.weak_history || inputs.cold_copy || inputs.compact_pair || inputs.stream_pair }}" == true ]]; then
+          if [[ "${{ inputs.live_extension || inputs.live_router || inputs.flex || inputs.weak_history || inputs.cold_copy || inputs.compact_pair }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
               echo "::notice::Live timing requires AMD EPYC with AVX-512 VNNI"
               exit 0
@@ -132,7 +128,7 @@ jobs:
             if [[ "${{ inputs.live_router }}" == true ]]; then
               cargo test --release --locked --bin qrox profile_live_router_tiles -- --ignored --nocapture
             fi
-            if [[ "${{ inputs.live_router || inputs.flex || inputs.weak_history || inputs.cold_copy || inputs.compact_pair || inputs.stream_pair }}" == true ]]; then
+            if [[ "${{ inputs.live_router || inputs.flex || inputs.weak_history || inputs.cold_copy || inputs.compact_pair }}" == true ]]; then
               for shift in 0 1; do
                 if [[ "${{ inputs.cold_copy }}" == true ]]; then
                   export QROX_SYNTHETIC_REPEAT=$shift
@@ -151,9 +147,6 @@ jobs:
                   QROX_COMPARE_MTP_ROUTER=1 QROX_EXPECT_IDS="$dir/ref" bash benches/mtp_depth.sh "$model" "$prompt"
                 elif [[ "${{ inputs.flex }}" == true ]]; then
                   QROX_JOINT_MODE=live-flex bash benches/mtp_joint.sh "$model" "$prompt" "$dir/ref"
-                elif [[ "${{ inputs.stream_pair }}" == true ]]; then
-                  cargo test --release --locked --lib six_matches_independent_columns
-                  QROX_COMPARE_MTP_INPUTS=4 QROX_EXPECT_IDS="$dir/ref" bash benches/mtp_depth.sh "$model" "$prompt"
                 elif [[ "${{ inputs.compact_pair }}" == true ]]; then
                   QROX_PROFILE_GDN_PAIR=1 QROX_COMPARE_MTP_INPUTS=3 QROX_EXPECT_IDS="$dir/ref" bash benches/mtp_depth.sh "$model" "$prompt"
                 elif [[ "${{ inputs.cold_copy }}" == true ]]; then
@@ -242,7 +235,7 @@ jobs:
           QROX_MTP_PREP_ITERS=30000 cargo test --release --locked --bin qrox shared_input_matches_materialized_columns -- --nocapture
           cargo run --locked --release --no-default-features --example mtp_projection
       - name: Compare warmed single-sequence synthetic decode on AMD
-        if: ${{ !inputs.pair_planes && !inputs.single_head && !inputs.live_extension && !inputs.live_router && !inputs.flex && !inputs.weak_history && !inputs.cold_copy && !inputs.compact_pair && !inputs.stream_pair }}
+        if: ${{ !inputs.pair_planes && !inputs.single_head && !inputs.live_extension && !inputs.live_router && !inputs.flex && !inputs.weak_history && !inputs.cold_copy && !inputs.compact_pair }}
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
             if [[ "${{ inputs.q8_bias }}" == true ]]; then

@@ -191,7 +191,7 @@ fn rows_impl<const N: usize, A: Activation, const CACHE: bool, const MTP: bool>(
     out: &mut [f32],
     scales: &[f32],
 ) {
-    rows_vnni::<N, A, CACHE, MTP, false>(matrix, input, out, scales, None)
+    rows_vnni::<N, A, CACHE, MTP>(matrix, input, out, scales, None)
 }
 
 #[cfg(all(
@@ -202,7 +202,7 @@ fn rows_impl<const N: usize, A: Activation, const CACHE: bool, const MTP: bool>(
     target_feature = "fma"
 ))]
 #[inline(always)]
-fn rows_vnni<const N: usize, A: Activation, const CACHE: bool, const MTP: bool, const STREAM: bool>(
+fn rows_vnni<const N: usize, A: Activation, const CACHE: bool, const MTP: bool>(
     matrix: &[Block],
     input: &[A],
     out: &mut [f32],
@@ -239,12 +239,7 @@ fn rows_vnni<const N: usize, A: Activation, const CACHE: bool, const MTP: bool, 
             // per two blocks, keeping the arithmetic and reduction unchanged.
             if let Some(next) = next {
                 if k % 2 == 0 {
-                    let ptr = next.as_ptr().add(k).cast();
-                    if STREAM {
-                        _mm_prefetch::<_MM_HINT_NTA>(ptr);
-                    } else {
-                        _mm_prefetch::<_MM_HINT_T0>(ptr);
-                    }
+                    _mm_prefetch::<_MM_HINT_T0>(next.as_ptr().add(k).cast());
                 }
             }
             let dx = x.factor();
@@ -2039,26 +2034,15 @@ pub fn pair_prefix_sign(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]
     target_feature = "fma"
 ))]
 pub fn pair_prefix_prefetch(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]) -> bool {
-    pair_prefix_lookahead::<false>(matrix, inputs, out)
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512vnni",
-    target_feature = "avx512vl",
-    target_feature = "f16c",
-    target_feature = "fma"
-))]
-pub fn pair_prefix_lookahead<const STREAM: bool>(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]) -> bool {
     let n = inputs.len() / 2;
     if n == 0 || inputs.len() != 2 * n || n.checked_mul(out.len()) != Some(matrix.len()) {
         return false;
     }
-    // Limit lookahead to this worker's tile, including short final tiles.
-    let distance = if STREAM { 2 } else { 1 };
-    let mut ahead = matrix.chunks_exact(n).skip(distance);
-    for (row, dst) in matrix.chunks_exact(n).zip(out) {
-        rows_vnni::<2, _, false, false, STREAM>(inputs, row, &mut dst[..2], &[], ahead.next());
+    // Stay within this worker's tile. The last row has no lookahead.
+    let mut rows = matrix.chunks_exact(n).peekable();
+    for dst in out {
+        let row = rows.next().unwrap();
+        rows_vnni::<2, _, false, false>(inputs, row, &mut dst[..2], &[], rows.peek().copied());
     }
     true
 }
@@ -2483,7 +2467,6 @@ mod tests {
         for kernel in [
             pair_prefix_sign,
             pair_prefix_prefetch,
-            pair_prefix_lookahead::<true>,
             pair_prefix_wide,
             pair_prefix_rows::<2>,
             pair_prefix_rows::<4>,
