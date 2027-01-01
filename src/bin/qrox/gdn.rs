@@ -496,11 +496,15 @@ impl Layer {
         }
     }
     fn gate_head(&self, row: &mut [f32], z: &[f32]) {
+        self.gate_values(row, |i| z[i]);
+    }
+    #[inline(always)]
+    fn gate_values(&self, row: &mut [f32], z: impl Fn(usize) -> f32) {
         let scale = (row.iter().map(|x| x * x).sum::<f32>() / D as f32 + EPS)
             .sqrt()
             .recip();
         for i in 0..D {
-            row[i] = row[i] * scale * self.norm[i] * sigmoid(z[i])
+            row[i] = row[i] * scale * self.norm[i] * sigmoid(z(i))
         }
     }
     pub fn project(&self, input: &Input, y: &mut [f32; V]) -> [f32; 2048] {
@@ -556,6 +560,8 @@ thread_local! {
     pub static KEEP_SIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REG_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static REUSE_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static BORROW_Z: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static BORROW_Z_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static INPUT_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static WINDOW6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static QUAD_ROWS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1376,6 +1382,16 @@ impl Layer {
         inputs: &[Input; T],
         steps: usize,
     ) -> [[qrox::q8::Block; V / 32]; T] {
+        self.direct_heads_z(cache, inputs, steps, None)
+    }
+    #[cfg(feature = "runtime")]
+    fn direct_heads_z<const T: usize>(
+        &self,
+        cache: &mut Cache,
+        inputs: &[Input; T],
+        steps: usize,
+        gates: Option<&[[f32; 6]]>,
+    ) -> [[qrox::q8::Block; V / 32]; T] {
         use rayon::prelude::*;
         const {
             assert!(T == 1 || T == 6);
@@ -1441,8 +1457,13 @@ impl Layer {
                         *dst = row;
                     }
                 }
-                for ((inp, dst), row) in inputs[..steps].iter().zip(blocks).zip(&mut y) {
-                    self.gate_head(row, &inp.z[head * D..][..D]);
+                for (t, ((inp, dst), row)) in inputs[..steps].iter().zip(blocks).zip(&mut y).enumerate() {
+                    if let Some(z) = gates {
+                        let channels = &z[head * D..][..D];
+                        self.gate_values(row, |i| channels[i][t]);
+                    } else {
+                        self.gate_head(row, &inp.z[head * D..][..D]);
+                    }
                     for (block, x) in dst.iter_mut().zip(row.as_chunks::<32>().0) {
                         *block = quant(x);
                     }
@@ -2120,7 +2141,18 @@ impl Layer {
             && crate::parallel::active()
         {
             let start = (matches!(steps, 2 | 3) && PAIR_PROFILE.get().is_some()).then(Instant::now);
-            let inputs = self.temporal_inputs(&mut caches[0].history, &bas, &qkvzs, steps);
+            // Only the short input path accepts QKV without Z. Borrow the
+            // strided gates until the state workers finish, before journaling.
+            let (rows, gates) = if first_direct && matches!(steps, 2 | 3)
+                && INPUT_PAIR.get() && BORROW_Z.get()
+            {
+                BORROW_Z_CALLS.set(BORROW_Z_CALLS.get() + 1);
+                let (rows, z) = qkvzs.split_at(8192);
+                (rows, Some(z))
+            } else {
+                (qkvzs.as_slice(), None)
+            };
+            let inputs = self.temporal_inputs(&mut caches[0].history, &bas, rows, steps);
             if let Some(start) = start {
                 let mut stats = PAIR_PROFILE.get().unwrap();
                 let conv = &mut stats[steps + 1];
@@ -2132,7 +2164,7 @@ impl Layer {
                 self.temporal_heads(&mut caches[0].state, &inputs, caches[0].stripe, steps)
             } else {
                 let start = (steps == 2 && PAIR_PROFILE.get().is_some()).then(Instant::now);
-                let packed = self.direct_heads(&mut caches[0], &inputs, steps);
+                let packed = self.direct_heads_z(&mut caches[0], &inputs, steps, gates);
                 if let Some(start) = start {
                     let mut stats = PAIR_PROFILE.get().unwrap();
                     stats[2].1 += start.elapsed();
@@ -2473,6 +2505,20 @@ fn fused_convolution_and_packing_match_each_step() {
                     let mut pair_history = before.history.clone();
                     let pair = layer.temporal_inputs(&mut pair_history, &bas, &reused, width);
                     assert_eq!(pair_history.past, full_history.past);
+                    let (rows, z) = reused.split_at(8192);
+                    let mut borrowed_history = before.history.clone();
+                    let short = layer.temporal_inputs(&mut borrowed_history, &bas, rows, width);
+                    assert_eq!(borrowed_history.past, full_history.past);
+                    assert!(short.iter().all(|input| input.z.is_empty()));
+                    let reference = layer.direct_heads(&mut draft, &pair, width);
+                    let state = draft.state.0.clone();
+                    draft.state.0.fill(f32::NAN);
+                    let actual = layer.direct_heads_z(&mut draft, &short, width, Some(z));
+                    assert_eq!(state, draft.state.0);
+                    for (a, b) in reference.iter().flatten().zip(actual.iter().flatten()) {
+                        assert_eq!(a.scale, b.scale);
+                        assert_eq!(a.values, b.values);
+                    }
                     for (actual, reference) in pair[..width].iter().zip(&expected) {
                         assert_eq!(actual.qkv, reference.qkv);
                         assert_eq!(actual.z, reference.z);

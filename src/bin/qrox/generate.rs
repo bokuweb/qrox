@@ -620,6 +620,7 @@ pub fn run(
         .collect::<io::Result<Vec<_>>>()?;
     let reuse_pair = flags("QROX_GDN_REUSE_PAIR", "0")?;
     let join_ba_flags = flags("QROX_GDN_JOIN_BA", "0")?;
+    let borrow_z_flags = flags("QROX_GDN_BORROW_Z", "0")?;
     let gdn_pair = flags("QROX_GDN_INPUT_PAIR", "0")?;
     let pair_profile = std::env::var("QROX_PROFILE_GDN_PAIR").as_deref() == Ok("1");
     let pair_rows = std::env::var("QROX_GDN_PAIR_ROWS")
@@ -1563,6 +1564,7 @@ pub fn run(
         let score_rows = verify_rows[round % verify_rows.len()];
         let (ref label, tail) = tail_rows[round % tail_rows.len()];
         let join_ba = join_ba_flags[round % join_ba_flags.len()];
+        let borrow_z = borrow_z_flags[round % borrow_z_flags.len()];
         let input_pair = gdn_pair[round % gdn_pair.len()];
         println!("gdn_input_pair={input_pair}");
         let pair_rows = pair_rows[round % pair_rows.len()];
@@ -1861,6 +1863,8 @@ pub fn run(
             gdn::PREFETCH_SIX.set(prefetch6);
             gdn::WINDOW6.set(window6);
             gdn::INPUT_PAIR.set(input_pair);
+            gdn::BORROW_Z.set(borrow_z);
+            gdn::BORROW_Z_CALLS.set(0);
             gdn::REUSE_PAIR.set(reuse_pair[round % reuse_pair.len()]);
             gdn::QUAD_ROWS.set(quad);
             gdn::PAIR_ROWS.set(pair);
@@ -2416,23 +2420,27 @@ pub fn run(
             let mut direct = 0;
             let mut reuses = 0;
             let mut joins = 0;
-            for (counts, hits, recycled, joined) in pool.broadcast(|_| {
+            let mut borrowed = 0;
+            for (counts, hits, recycled, joined, z) in pool.broadcast(|_| {
                 (
                     gdn::PAIR_PROFILE.take().unwrap_or_default(),
                     gdn::DIRECT_CALLS.take(),
                     gdn::PAIR_REUSES.take(),
                     gdn::BA_JOINS.take(),
+                    gdn::BORROW_Z_CALLS.take(),
                 )
             }) {
                 direct += hits;
                 reuses += recycled;
                 joins += joined;
+                borrowed += z;
                 for (total, (calls, elapsed)) in totals.iter_mut().zip(counts) {
                     total.0 += calls;
                     total.1 += elapsed;
                 }
             }
             println!("gdn_join_ba={join_ba} joined={joins}");
+            println!("gdn_borrow_z={borrow_z} calls={borrowed}");
             println!("gdn_pair_reuses={reuses}");
             let [(ni, ti), (no, to), (ns, ts), (nc, tc), (n3, t3)] = totals;
             println!("gdn_conv3_calls={n3} conv3_ms={:.3}", t3.as_secs_f64() * 1e3);

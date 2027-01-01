@@ -2,6 +2,10 @@ name: Qwen Q6_K streaming projections
 on:
   workflow_dispatch:
     inputs:
+      borrow_z:
+        description: Compare strided GDN gates on mixed Q6/Q5 MTP decode
+        type: boolean
+        default: false
       decode:
         description: Run synthetic mixed Q6/Q5 MTP decode instead of the kernel benchmark
         type: boolean
@@ -19,6 +23,12 @@ jobs:
       - run: |
           lscpu | grep '^Model name'
           if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.borrow_z }}" == true ]]; then
+            export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_BORROW_Z=1
+            cargo test --release --locked --bin qrox fused_convolution_and_packing_match_each_step | grep 'fused_convolution_and_packing_match_each_step .* ok'
+            MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
+            exit 0
+          fi
           if [[ "${{ inputs.decode }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_Q6_ROWS=1
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
