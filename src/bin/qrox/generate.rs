@@ -268,6 +268,7 @@ struct Execution {
     mtp_reject_pct: u8,
     mtp_confidence: mtp::Confidence,
     mtp_tail_pause: bool,
+    mtp_draft_run: bool,
     adaptive_mtp: bool,
     mtp_backoff: bool,
     mtp_first_window: bool,
@@ -1257,6 +1258,7 @@ pub fn run(
     let reject_pct = percentages("QROX_MTP_REJECT_PCT")?;
     let first_pct = percentages("QROX_MTP_FIRST_PCT")?;
     let mtp_tail_pause = flags("QROX_MTP_TAIL_PAUSE", "0")?;
+    let mtp_draft_run = flags("QROX_MTP_DRAFT_RUN", "0")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
     let plan_first = flags("QROX_MTP_PLAN_FIRST", "0")?;
     let copy_history = flags("QROX_MTP_COPY_HISTORY", "0")?;
@@ -2105,6 +2107,9 @@ pub fn run(
         }
         println!("mtp_copy_wide={mtp_copy_wide}");
         println!("mtp_prefix_pct={mtp_prefix_pct}");
+        if mtp_draft_run[round % mtp_draft_run.len()] {
+            println!("mtp_draft_run=true");
+        }
         println!("mtp_deep_keep_pct={mtp_deep_keep_pct}");
         println!("mtp_keep_pct={mtp_keep_pct}");
         println!("mtp_reject_pct={mtp_reject_pct}");
@@ -2127,6 +2132,7 @@ pub fn run(
             mtp_reject_pct,
             mtp_confidence,
             mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
+            mtp_draft_run: mtp_draft_run[round % mtp_draft_run.len()],
             mtp_backoff: backoff,
             mtp_first_window,
             mtp_pair_bands,
@@ -8141,6 +8147,7 @@ impl Model {
         let mut depth_cost = MtpCostGuard::default();
         let mut rejection = rejection::Rejection::default();
         let mut cold = mtp::ColdDraft::default();
+        let mut draft_run = mtp::DraftRun::default();
         let mut bands = mtp::PairBands::default();
         let mut first_window = if execution.mtp_low_window {
             mtp::FirstWindow::low(execution.mtp_confidence)
@@ -8561,7 +8568,15 @@ impl Model {
                                     &seq[0],
                                     pos,
                                     mtp_limit.min(remaining - 1),
-                                    first_window.choose(execution.mtp_confidence, &mtp_by_depth[0], execution.mtp_weak_window)
+                                    first_window.choose(
+                                        if execution.mtp_draft_run {
+                                            draft_run.choose(pos, execution.mtp_confidence)
+                                        } else {
+                                            execution.mtp_confidence
+                                        },
+                                        &mtp_by_depth[0],
+                                        execution.mtp_weak_window,
+                                    )
                                         .raise_first(if execution.mtp_pair_bands {
                                             bands.floor(execution.mtp_confidence)
                                         } else { 0. })
@@ -9503,6 +9518,10 @@ impl Model {
                     let matched = (accepted - accepted_before).min(mtp_depth);
                     if !history_extended {
                         rejection.verified(mtp_depth, matched);
+                        if execution.mtp_draft_run {
+                            // pos already points past the padded verification batch.
+                            draft_run.verified(pos - width, mtp_depth, matched);
+                        }
                     }
                     if execution.mtp_backoff {
                         mtp_limit = backoff.observe(mtp_depth, matched, execution.mtp);

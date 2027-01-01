@@ -24,6 +24,53 @@ pub(super) struct Confidence {
     extend: f32,
 }
 
+// A run contains only completely verified neural proposals. A skipped
+// position (scalar, COPY or bypass) breaks continuity automatically.
+#[derive(Default)]
+pub(super) struct DraftRun {
+    next: usize,
+    hits: usize,
+}
+
+impl DraftRun {
+    pub fn verified(&mut self, pos: usize, depth: usize, matched: usize) {
+        self.hits = if matched != depth {
+            0
+        } else if self.next == pos {
+            self.hits + matched
+        } else {
+            matched
+        };
+        self.next = pos + matched + 1;
+    }
+
+    pub fn choose(&self, pos: usize, mut base: Confidence) -> Confidence {
+        if self.next == pos && self.hits >= 5 {
+            base.extend = base.extend.min(0.85_f32.max(base.keep));
+        }
+        base
+    }
+}
+
+#[test]
+fn draft_run_requires_contiguous_verified_guesses() {
+    let base = Confidence::new(0, 80, 95, 0).unwrap();
+    let mut run = DraftRun::default();
+    run.verified(3, 3, 3);
+    assert!(!run.choose(7, base).thresholds(0, 0.9).1);
+    run.verified(7, 2, 2);
+    assert!(run.choose(10, base).thresholds(0, 0.9).1);
+    assert!(run.choose(10, base).thresholds(1, 0.79).0);
+    assert!(!run.choose(11, base).thresholds(0, 0.9).1);
+    let strict = Confidence::new(0, 92, 95, 0).unwrap();
+    assert_eq!(run.choose(10, strict).extend, strict.keep);
+    run.verified(10, 5, 4);
+    assert_eq!(run.choose(15, base).extend, base.extend);
+    run.verified(15, 4, 4);
+    run.verified(21, 1, 1);
+    assert_eq!(run.choose(23, base).extend, base.extend);
+}
+
 // Count actual first-token misses even when verification was scalar.
 // After a cold streak, probe once per interval. A hit restores full rate.
 #[derive(Default)]
