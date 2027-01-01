@@ -188,6 +188,7 @@ pub(crate) struct Shortlist {
     prefix: usize,
     adaptive: bool,
     pub(crate) cluster: bool,
+    pub(crate) joint_scan: bool,
     calls: AtomicUsize,
 }
 impl Shortlist {
@@ -198,6 +199,7 @@ impl Shortlist {
         Some(Self {
             adaptive: false,
             cluster: false,
+            joint_scan: false,
             prefix: w.len() / (B * 16),
             tiles: w.par_chunks_exact(B * 16).map(Tile::pack).collect(),
             calls: 0.into(),
@@ -292,18 +294,22 @@ impl Shortlist {
             Some(ids) => (self.prefix, ids),
             None => (self.tiles.len(), &[][..]),
         };
-        let grain = prefix.div_ceil(4 * rayon::current_num_threads());
+        // Include history windows in the same parallel top-K reduction. A
+        // local loser already has K better rows in its own chunk.
+        let joint = self.joint_scan && !extra.is_empty();
+        let count = if joint { prefix + extra.len() } else { prefix };
+        let grain = count.div_ceil(4 * rayon::current_num_threads());
         let compare = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
-        let mut best: Vec<_> = self.tiles[..prefix]
-            .par_chunks(grain)
-            .enumerate()
-            .flat_map_iter(|(piece, tiles)| {
+        let mut best: Vec<_> = (0..count.div_ceil(grain))
+            .into_par_iter()
+            .flat_map_iter(|piece| {
                 let mut rows = Vec::with_capacity(2 * K);
                 let mut floor = f32::NEG_INFINITY;
-                for (i, t) in tiles.iter().enumerate() {
-                    for (r, v) in t.score::<SPLIT>(x, &bias).into_iter().enumerate() {
+                for offset in piece * grain..count.min((piece + 1) * grain) {
+                    let i = if offset < prefix { offset } else { extra[offset - prefix] };
+                    for (r, v) in self.tiles[i].score::<SPLIT>(x, &bias).into_iter().enumerate() {
                         if v >= floor {
-                            rows.push((v, (piece * grain + i) * 16 + r));
+                            rows.push((v, i * 16 + r));
                             if rows.len() == 2 * K {
                                 floor = rows.select_nth_unstable_by(K - 1, compare).1 .0;
                                 rows.truncate(K);
@@ -315,7 +321,7 @@ impl Shortlist {
             })
             .collect();
         // History tiles compete with prefix rows before the same exact Q8 rerank.
-        if !extra.is_empty() {
+        if !joint && !extra.is_empty() {
             best.par_extend(extra.par_iter().flat_map_iter(|&i| {
                 self.tiles[i].score::<SPLIT>(x, &bias).into_iter()
                     .enumerate().map(move |(r, v)| (v, i * 16 + r))
@@ -449,6 +455,18 @@ fn packed_scores_and_selection() {
     assert_eq!(extra, [937 / 16]);
     assert_eq!(restricted.rows(&extra), K + 16);
     assert_eq!(restricted.scan::<true, true, false>(&w, x, None, Some(&extra)).unwrap().0, 937);
+    for q in [x, &[Block { scale: [0; 2], values: [0; 32] }; B]] {
+        let tiles: Vec<_> = (K / 16..64).filter(|&i| i % 3 != 0).collect();
+        let scan = |head: &Shortlist| {
+            let mut ranks = Vec::new();
+            let result = head.scan::<true, true, false>(&w, q, Some(&mut ranks), Some(&tiles)).unwrap();
+            (result, ranks)
+        };
+        let expected = scan(&restricted);
+        restricted.joint_scan = true;
+        assert_eq!(scan(&restricted), expected);
+        restricted.joint_scan = false;
+    }
     assert!(!restricted.should_expand(&[937, 800], 0));
     restricted.set_rows(K, true).unwrap();
     assert!(restricted.should_expand(&[1, 937, 800], 1));
@@ -564,4 +582,38 @@ fn profile_real_proposals() {
         four.take_stats(),
         two.take_stats()
     );
+}
+
+#[test]
+#[ignore = "requires QROX_Q8_OUTPUT"]
+fn profile_history_window() {
+    use crate::parallel::read_profile_blocks as read;
+    let w = read(std::env::var_os("QROX_Q8_OUTPUT").unwrap());
+    assert_eq!(w.len(), 248320 * B);
+    let mut head = Shortlist::pack(&w).unwrap();
+    head.set_rows(32768, false).unwrap();
+    head.cluster = true;
+    let extra = head.history_tiles(&[96000, 97000, 98000, 180000]);
+    assert_eq!(extra.len(), 513);
+    let mut times = [Vec::new(), Vec::new()];
+    for i in 0..260 {
+        // Synthetic queries from strided weight rows, alternating AB and BA.
+        let start = (i * 7919 % 248320) * B;
+        let q = &w[start..start + B];
+        let mut reference = None;
+        for j in 0..2 {
+            let mode = (i + j) % 2;
+            head.joint_scan = mode == 1;
+            let now = std::time::Instant::now();
+            let result = head.scan::<true, true, false>(&w, q, None, Some(&extra)).unwrap();
+            if i >= 4 {
+                times[mode].push(now.elapsed().as_micros());
+            }
+            assert_eq!(*reference.get_or_insert(result), result);
+        }
+    }
+    for (mode, mut values) in times.into_iter().enumerate() {
+        values.sort_unstable();
+        println!("joint={mode} p25_us={} p50_us={} p75_us={}", values[64], values[128], values[192]);
+    }
 }

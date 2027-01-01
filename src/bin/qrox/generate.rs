@@ -1323,6 +1323,7 @@ pub fn run(
         Ok("2") => 2,
         _ => return Err(invalid()),
     };
+    let joint_scan = flags("QROX_MTP_JOINT_SCAN", "0")?;
     let cluster_rows = flags("QROX_MTP_CLUSTER", "0")?;
     let adaptive_rows = flags("QROX_MTP_ADAPT_ROWS", "0")?;
     let coarse_rows = std::env::var("QROX_MTP_COARSE_ROWS")
@@ -2414,6 +2415,8 @@ pub fn run(
                 }
                 head.set_rows(rows, adaptive)?;
                 head.cluster = cluster;
+                head.joint_scan = joint_scan[round % joint_scan.len()];
+                println!("mtp_joint_scan={}", head.joint_scan);
                 println!("mtp_cluster={cluster}");
                 println!("mtp_coarse_prefix_rows={rows}");
             } else if cluster || adaptive || rows != mtp::V {
