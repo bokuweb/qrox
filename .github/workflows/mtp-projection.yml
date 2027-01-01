@@ -15,6 +15,10 @@ on:
         description: Compare prepared two-position vocabulary projection
         type: boolean
         default: false
+      single_head:
+        description: Profile scalar vocabulary projection only
+        type: boolean
+        default: false
       shifted_draft:
         description: Stress low_window with a shifted synthetic draft projection
         type: boolean
@@ -52,6 +56,14 @@ jobs:
         run: |
           if [[ "${{ inputs.shifted_draft }}" == true && "${{ inputs.low_window }}" != true ]]; then exit 2; fi
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.single_head }}" == true ]]; then
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
+              echo "::notice::Single-head timing requires AMD EPYC with AVX-512 VNNI"
+              exit 0
+            fi
+            cargo test --locked --release --bin qrox prepared_single_head -- --include-ignored --nocapture --test-threads=1
+            exit 0
+          fi
           if [[ "${{ inputs.low_window }}" == true ]]; then
             [[ "$QROX_SIGN_MODE" == 0 && "${{ inputs.first_window }}" != true && "${{ inputs.single_window }}" != true && "${{ inputs.weak_window }}" != true && "${{ inputs.unroll_head }}" != true && "${{ inputs.join_ba }}" != true ]] || exit 2
           fi
@@ -94,6 +106,7 @@ jobs:
           QROX_MTP_PREP_ITERS=30000 cargo test --release --locked --bin qrox shared_input_matches_materialized_columns -- --nocapture
           cargo run --locked --release --no-default-features --example mtp_projection
       - name: Compare warmed single-sequence synthetic decode on AMD
+        if: ${{ !inputs.single_head }}
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
             if [[ "$QROX_SIGN_MODE" != 0 ]]; then

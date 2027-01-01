@@ -74,16 +74,19 @@ pub fn matvec_tail<const N: usize>(w: &[Block], x: &[Block], out: &mut [[f32; N]
 pub fn matvec(w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
     if w.len() >= 262144 && (PACK_SINGLE.get() || SINGLE_PAIRS.get()) {
         let packed = x.iter().map(q8::Single::pack).collect::<Vec<_>>();
-        let kernel = if SINGLE_PAIRS.get() && GROUP_SCALES.get() {
-            q8::single_pairs_scales
-        } else if SINGLE_PAIRS.get() {
-            q8::single_pairs
-        } else {
-            packed_kernel(SINGLE_ROWS.get())
-        };
+        let kernel = prepared_kernel();
         return split(w, &packed, out, x.len(), kernel);
     }
     split(w, x, out, x.len(), single_kernel())
+}
+fn prepared_kernel() -> fn(&[Block], &[q8::Single], &mut [f32]) -> bool {
+    if SINGLE_PAIRS.get() && GROUP_SCALES.get() {
+        q8::single_pairs_scales
+    } else if SINGLE_PAIRS.get() {
+        q8::single_pairs
+    } else {
+        packed_kernel(SINGLE_ROWS.get())
+    }
 }
 fn packed_kernel(rows: usize) -> fn(&[Block], &[q8::Single], &mut [f32]) -> bool {
     match rows {
@@ -2781,6 +2784,14 @@ pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64;
         return winners::<N, 256>(w, width, |tile, y| q8::matvec_columns(tile, x, y));
     }
     if N == 1 {
+        if w.len() >= 262144 && (PACK_SINGLE.get() || SINGLE_PAIRS.get()) {
+            // Pack once per token and share the input across vocabulary tiles.
+            let packed: Vec<_> = x.iter().map(q8::Single::pack).collect();
+            let kernel = prepared_kernel();
+            return winners::<N, 256>(w, width, |tile, y| {
+                kernel(tile, &packed, y.as_flattened_mut())
+            });
+        }
         let kernel = single_kernel();
         return winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
             kernel(tile, x, y.as_flattened_mut())
@@ -2802,6 +2813,71 @@ pub fn greedy<const N: usize>(w: &[Block], x: &[Block]) -> std::io::Result<[u64;
     winners::<N, 256>(w, width, |tile, y: &mut [[f32; N]]| {
         q8::matvec6(tile, x, y.as_flattened_mut().as_chunks_mut::<6>().0)
     })
+}
+
+#[test]
+fn prepared_single_head_matches_all_tiles() {
+    let mut seed = 17u32;
+    let mut block = || Block {
+        scale: [0, 60],
+        values: std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as i8
+        }),
+    };
+    let x: Vec<_> = (0..64).map(|_| block()).collect();
+    let mut w: Vec<_> = (0..4099 * 64).map(|_| block()).collect();
+    w[4098 * 64..].copy_from_slice(&x);
+    let baseline = greedy::<1>(&w, &x).unwrap();
+    assert_eq!(baseline, [4098]);
+    let mut raw = vec![0.; 4099];
+    assert!(single_kernel()(&w, &x, &mut raw));
+    let packed: Vec<_> = x.iter().map(q8::Single::pack).collect();
+    for mode in 1..=3 {
+        PACK_SINGLE.set(mode == 1);
+        SINGLE_PAIRS.set(mode >= 2);
+        GROUP_SCALES.set(mode == 3);
+        let mut scores = vec![0.; raw.len()];
+        assert!(prepared_kernel()(&w, &packed, &mut scores));
+        assert!(raw.iter().zip(scores).all(|(a,b)| a.to_bits() == b.to_bits()));
+        assert_eq!(greedy::<1>(&w, &x).unwrap(), baseline);
+    }
+    SINGLE_PAIRS.set(false);
+    GROUP_SCALES.set(false);
+}
+
+#[test]
+#[ignore = "synthetic Q8 vocabulary, four threads"]
+fn profile_prepared_single_head() {
+    let mut seed = 17u32;
+    let w: Vec<_> = (0..248320 * 64).map(|_| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        Block { scale: [0, 60], values: [(seed >> 24) as i8; 32] }
+    }).collect();
+    rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| {
+        let mut times = [vec![], vec![], vec![], vec![]];
+        for round in 0..18 {
+            let mut expected = None;
+            let x = &w[round * 64..(round + 1) * 64];
+            for j in 0..4 {
+                let mode = if round % 2 == 0 { j } else { 3 - j };
+                PACK_SINGLE.set(mode == 1);
+                SINGLE_PAIRS.set(mode >= 2);
+                GROUP_SCALES.set(mode == 3);
+                let start = std::time::Instant::now();
+                let id = greedy::<1>(&w, x).unwrap();
+                let ns = start.elapsed().as_nanos();
+                assert_eq!(*expected.get_or_insert(id), id);
+                if round >= 2 {
+                    times[mode].push(ns);
+                }
+            }
+        }
+        println!("head_ns raw,prepared,pairs,scales={:?}", times.map(|mut a| {
+            a.sort_unstable();
+            (a[7] + a[8]) / 2
+        }));
+    });
 }
 
 #[test]
