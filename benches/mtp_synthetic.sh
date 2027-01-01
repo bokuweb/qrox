@@ -67,7 +67,7 @@ trap 'rm -rf "$dir"' EXIT
   model="$dir/synthetic-00001-of-00002.gguf"
   python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
   export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
-  if [[ ${QROX_FLOOR_MODE:-} == bands ]]; then
+  if [[ ${QROX_FLOOR_MODE:-} =~ ^(bands|cold)$ ]]; then
     for shift in 0 1; do
       echo "Synthetic draft shift=$shift"
       if (( shift )); then

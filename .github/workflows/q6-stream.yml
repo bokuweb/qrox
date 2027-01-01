@@ -2,6 +2,10 @@ name: Qwen Q6_K streaming projections
 on:
   workflow_dispatch:
     inputs:
+      cold_pause:
+        description: Compare confidence bands with and without cold draft pauses
+        type: boolean
+        default: false
       pair_bands:
         description: Compare serial and confidence-gated MTP on synthetic mixed Q6/Q5
         type: boolean
@@ -65,12 +69,13 @@ jobs:
             fi
             echo "::notice::Q5_K cross-check only, exclude from AMD results"
           fi
-          if [[ "${{ inputs.pair_bands }}" == true ]]; then
+          if [[ "${{ inputs.pair_bands }}" == true || "${{ inputs.cold_pause }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then
               echo "::notice::Skipped confidence profile on non-EPYC"
               exit 0
             fi
             export QROX_SYNTHETIC_MIXED=1 QROX_FLOOR_MODE=bands
+            if [[ "${{ inputs.cold_pause }}" == true ]]; then export QROX_FLOOR_MODE=cold; fi
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
             exit 0
           fi

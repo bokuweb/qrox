@@ -270,6 +270,7 @@ struct Execution {
     mtp_backoff: bool,
     mtp_first_window: bool,
     mtp_pair_bands: bool,
+    mtp_cold_pause: bool,
     mtp_weak_window: bool,
     mtp_single_window: bool,
     mtp_low_window: bool,
@@ -1262,6 +1263,7 @@ pub fn run(
     let low_windows = flags("QROX_MTP_LOW_WINDOW", "0")?;
     let single_windows = flags("QROX_MTP_SINGLE_WINDOW", "0")?;
     let weak_windows = flags("QROX_MTP_WEAK_WINDOW", "0")?;
+    let cold_pauses = flags("QROX_MTP_COLD_PAUSE", "0")?;
     let pair_bands = flags("QROX_MTP_PAIR_BANDS", "0")?;
     let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
     let mtp_backoff = flags("QROX_MTP_BACKOFF", "0")?;
@@ -2068,10 +2070,12 @@ pub fn run(
             mtp_prefix_pct,
             mtp_deep_keep_pct,
         )?;
+        let mtp_cold_pause = cold_pauses[round % cold_pauses.len()];
         let mtp_pair_bands = pair_bands[round % pair_bands.len()];
         let windows = [mtp_pair_bands, mtp_first_window, mtp_weak_window, mtp_single_window, mtp_low_window]
             .into_iter().filter(|&on| on).count();
-        if (windows > 0 && mtp_prefix_pct == 0)
+        if (mtp_cold_pause && !mtp_pair_bands)
+            || (windows > 0 && mtp_prefix_pct == 0)
             || windows > 1
             || (mtp_deep_keep_pct > 0 && mtp < 3)
             || (mtp_prefix_pct > 0 && mtp < 2)
@@ -2092,6 +2096,7 @@ pub fn run(
         println!("mtp_low_window={mtp_low_window}");
         println!("mtp_single_window={mtp_single_window}");
         println!("mtp_weak_window={mtp_weak_window}");
+        println!("mtp_cold_pause={mtp_cold_pause}");
         println!("mtp_pair_bands={mtp_pair_bands}");
         println!("mtp_first_window={mtp_first_window}");
         let replay_layers = layer_ranges.as_ref().map_or((0, usize::MAX), |ranges| {
@@ -2109,6 +2114,7 @@ pub fn run(
             mtp_backoff: backoff,
             mtp_first_window,
             mtp_pair_bands,
+            mtp_cold_pause,
             mtp_single_window,
             mtp_low_window,
             mtp_weak_window,
@@ -8113,6 +8119,7 @@ impl Model {
         let mut backoff = MtpBackoff::default();
         let mut depth_cost = MtpCostGuard::default();
         let mut rejection = rejection::Rejection::default();
+        let mut cold = mtp::ColdDraft::default();
         let mut bands = mtp::PairBands::default();
         let mut first_window = if execution.mtp_low_window {
             mtp::FirstWindow::low(execution.mtp_confidence)
@@ -9740,6 +9747,9 @@ impl Model {
                         resume = resume.max(pos + state.backoff(advance));
                     }
                 }
+                if execution.mtp_cold_pause && learned_batch && first_score.is_some() {
+                    learned_resume = learned_resume.max(pos + cold.observe(keep[0] > 1));
+                }
                 if let Some(t) = clock {
                     resume = resume.max(pos + rate.verify(keep, t.elapsed()));
                 }
@@ -9756,6 +9766,9 @@ impl Model {
                 if let Some((guess, score)) = first_score {
                     if execution.mtp_pair_bands {
                         bands.record(execution.mtp_confidence, score, guess == next[0]);
+                        if execution.mtp_cold_pause {
+                            learned_resume = learned_resume.max(pos + cold.observe(guess == next[0]));
+                        }
                     }
                     if track_first && first_window.tracks(score, execution.mtp_weak_window) {
                         first_window.scalar_result(guess == next[0], proposal_elapsed + elapsed);
@@ -9791,6 +9804,9 @@ impl Model {
             }
         }
         let total = start.elapsed();
+        if execution.mtp_cold_pause {
+            println!("mtp_cold_pauses={}", cold.pauses);
+        }
         #[cfg(unix)]
         if let Some(mid) = boundary {
             let end = usage()?;

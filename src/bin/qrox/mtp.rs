@@ -24,6 +24,36 @@ pub(super) struct Confidence {
     extend: f32,
 }
 
+// Count actual first-token misses even when verification was scalar.
+// After a cold streak, probe once per interval. A hit restores full rate.
+#[derive(Default)]
+pub(super) struct ColdDraft {
+    misses: u8,
+    pub pauses: usize,
+}
+
+impl ColdDraft {
+    pub fn observe(&mut self, hit: bool) -> usize {
+        self.misses = if hit { 0 } else { (self.misses + 1).min(6) };
+        if self.misses < 3 {
+            return 0;
+        }
+        self.pauses += 1;
+        1 << self.misses
+    }
+}
+
+#[test]
+fn cold_draft_probes_and_recovers_on_a_hit() {
+    let mut cold = ColdDraft::default();
+    assert_eq!(
+        [false, false, false, false, false, false, false, true, false]
+            .map(|hit| cold.observe(hit)),
+        [0, 0, 8, 16, 32, 64, 64, 0, 0]
+    );
+    assert_eq!(cold.pauses, 5);
+}
+
 // Learn the single-guess acceptance rate separately on each side of
 // 70%. Extended drafts do not predict how well a pair will amortize.
 #[derive(Default)]
