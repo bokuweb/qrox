@@ -7795,7 +7795,9 @@ impl Model {
         let mut mtp_costs = [MtpCost::default(); 4];
         let mut mtp_by_depth = [MtpCost::default(); 5];
         let mut mtp_committed = 0usize;
-        let traffic = crate::moe::LIVE_TRAFFIC.with_borrow(Clone::clone).filter(|_| N == 1 && execution.mtp > 0);
+        let traffic = crate::moe::LIVE_TRAFFIC.with_borrow(Clone::clone).filter(|_| {
+            N == 1 && (execution.mtp > 0 || (execution.learned && execution.trim_draft))
+        });
         let mut traffic_totals = [0u64; 4];
         let mut prefixes = ExpertPrefixes::default();
         let mut expert_guard = ExpertGuard::default();
@@ -9221,6 +9223,10 @@ impl Model {
                     mtp_verify += timer - start;
                     mtp_logits += end - timer;
                     mtp_committed += keep[0];
+                }
+                // Charge grouped routes only after the target has settled keep,
+                // including DFlash rounds without MTP timing instrumentation.
+                if learned_batch {
                     if let Some(t) = &traffic {
                         let first = t.drain();
                         let width = tile_execution.verify_live;
@@ -9228,6 +9234,12 @@ impl Model {
                             mtp_limit = expert_guard.observe(execution.mtp, width, keep[0], first);
                         }
                         let stats = prefixes.observe(width, keep[0], first);
+                        if execution.mtp == 0 && stats[0] != 0 {
+                            // Within a layer every routed expert has identical
+                            // quantization and size, with eight routes per row.
+                            println!("dflash_routes={width} kept={} row_bytes={} unique_bytes={} discarded_bytes={}",
+                                keep[0], first[0], stats[1], stats[3]);
+                        }
                         for (total, value) in traffic_totals.iter_mut().zip(stats) {
                             *total += value;
                         }
@@ -9490,6 +9502,10 @@ impl Model {
             println!("six12_wide_retries={wide_retries}");
         }
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
+        if execution.mtp == 0 && traffic_totals[0] > 0 {
+            let [calls, unique, suffix, discarded] = traffic_totals;
+            println!("dflash_expert_traffic_calls={calls} unique_bytes={unique} suffix_bytes={suffix} discarded_bytes={discarded}");
+        }
         if let Some((state, _)) = &mtp {
             if let Some(rows) = shadow_rows {
                 let mut replay = mtp::State::new(new_cache(), false);

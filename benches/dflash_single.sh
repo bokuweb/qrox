@@ -150,6 +150,19 @@ function val(name,   i,p) {
 /^pack_q8=/ {head=($0=="pack_q8=Head")}
 /^draft_skip / {bypass++; draft+=val("proposal_ms"); keeps=keeps ":skip"}
 /^draft_margin_skips=/ {reports++; if (val("draft_margin_skips")!=bypass) fail("skip count mismatch")}
+/^dflash_routes=/ {
+    n=val("dflash_routes"); k=val("kept"); row=val("row_bytes")
+    u=val("unique_bytes"); lost=val("discarded_bytes")
+    if (n<2 || n>6 || k<1 || k>n || !row || u<row || u>row*n || lost>u-row || lost>row*(n-k))
+        fail("invalid grouped expert bytes")
+    routes++; route_kept+=k; route_positions+=n
+    grouped+=u; separate+=row*n; serial_bytes+=row*k; discarded+=lost
+}
+/^dflash_expert_traffic_calls=/ {
+    if (route_report++ || !routes || val("dflash_expert_traffic_calls")!=routes ||
+        val("unique_bytes")!=grouped || val("discarded_bytes")!=discarded)
+        fail("expert traffic mismatch")
+}
 /^draft_keep=/ {
     keeps=keeps ":" val("draft_keep")
     if (adaptive && (trial==2 || trial==3)) {
@@ -210,6 +223,12 @@ function val(name,   i,p) {
     variant=!prefix && (trim || first || cap || adaptive || conservative || suffix) && cut
     if (trial==1 || (!prefix && (trim || first || cap || adaptive || conservative || suffix) && trial==2)) baseline[variant]=keeps
     plain=panel ? trial%2==0 : (trial==0 || trial==5)
+    if (routes || (suffix && calls && ENVIRON["QROX_PROFILE_MTP_EXPERTS"]=="1" && ENVIRON["QROX_DFLASH_MTP_EXPERTS"]=="1")) {
+        if (!route_report || routes!=calls || route_kept!=committed || route_positions!=positions)
+            fail("incomplete expert profile")
+        printf "trial=%d expert_batches=%d grouped=%.0f separate=%.0f serial=%.0f discarded=%.0f shared_pct=%.2f vs_serial=%.3f\n",trial,routes,grouped,separate,serial_bytes,discarded,100*(1-grouped/separate),grouped/serial_bytes
+    }
+    routes=route_report=route_kept=route_positions=grouped=separate=serial_bytes=discarded=0
     if (adaptive && (proposals!=calls || short_calls!=expected_short)) fail("unexpected adaptive draft path")
     if (adaptive && !plain) printf "trial=%d short_calls=%d\n",trial,short_calls
     if (prefix && (proposals!=calls || short_calls!=(cut?calls:0))) fail("unexpected prefix draft path")
