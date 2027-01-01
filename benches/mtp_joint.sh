@@ -21,6 +21,11 @@ export QROX_MTP_NOVEL_FLOOR=0
 export QROX_MTP_JAPANESE=0 QROX_MTP_AUTO_JAPANESE=0
 case ${QROX_JOINT_MODE:-scan} in
     scan) floor=0 ;;
+    live-japanese)
+        floor=0 japanese=4
+        export QROX_MTP_JAPANESE='' QROX_MTP_AUTO_JAPANESE=''
+        export QROX_MTP_DRAFT=5 QROX_MTP_DRAFT_RUN=1 QROX_MTP_LIVE_RUN=1
+        export QROX_PROFILE_MTP_EXPERTS=1 QROX_DRAFT_TRACE=1 ;;
     japanese|japanese-joint|japanese-auto)
         floor=0 japanese=1
         if [[ $QROX_JOINT_MODE == japanese-joint ]]; then japanese=2; fi
@@ -70,7 +75,12 @@ for mode in "${order[@]}"; do
         joint=$((japanese - 1)) kana=0
         if [[ $mode != A ]]; then rows=8192; fi
         if [[ $mode == C ]]; then kana=1; fi
-        if ((japanese == 3)); then
+        if ((japanese == 4)); then
+            joint=0 cluster=0 kana=1
+            if [[ $mode == A ]]; then kana=0; fi
+            if [[ $mode == B ]]; then rows=32768; fi
+            QROX_MTP_AUTO_JAPANESE+=$sep$kana
+        elif ((japanese == 3)); then
             joint=1 cluster=0 rows=8192 kana=0 auto=0
             if [[ $mode == B ]]; then kana=1; fi
             if [[ $mode == C ]]; then auto=1; fi
@@ -161,7 +171,12 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
     if ($0!=ref || head<=0 || tps<=0 || calls<=0 || faults=="") exit 1
     extra=""
     if (japanese) {
-        if (japanese==3) {
+        if (japanese==4) {
+            if (joint!="false" || cluster!="false" || prefix!=(mode=="C"?8192:32768) ||
+                (kana+0>0)!=(mode!="A") || (automatic=="true")!=(mode!="A") ||
+                draft!=5 || run!="true" || live!="true" || traced!=calls ||
+                expert_calls!=calls || verified!=calls || unique<=0 || discarded+0>unique+0) exit 1
+        } else if (japanese==3) {
             if (joint!="true" || cluster!="false" || prefix!=8192 ||
                 (kana+0>0)!=(mode!="A") || (automatic=="true")!=(mode=="C") ||
                 draft!=2 || traced!=calls) exit 1
@@ -191,7 +206,7 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
         if (joint!=(mode=="B"?"true":"false") || cluster!=(mode=="C"?"false":"true")) exit 1
         if (prefix!=(mode=="C"?248320:32768)) exit 1
     }
-    if (flex || novel) extra=extra " expert_bytes=" unique " discarded_bytes=" discarded
+    if (flex || novel || japanese==4) extra=extra " expert_bytes=" unique " discarded_bytes=" discarded
     if (i>1) print mode, "rows=" rows, "head_ms=" head, "calls=" calls, "major=" faults, "tok/s=" tps, extra
     verified=traced=bypass=lost=misses=accepted=target=proposal=logits=recovery=0; weak=""
     novelty=active=expert_calls=unique=discarded=""
