@@ -2554,3 +2554,21 @@ EPYC 9V74。上と同じ合成条件。CPUが異なるため9V45の数値とは�
 同一ランナー内で約2.0%低下。既定は無効のまま。再現は
 `MTP_PAIR=true MTP_YMM=true QROX_COMPARE_FIRST_WINDOW=1 bash benches/mtp_synthetic.sh`。
 c8a.8xlargeでの実モデル比較や標準版比の判定は含まない。
+
+### 語彙出力での2位置の入力変換
+
+[f3b4adbの合成試験](https://github.com/bokuweb/qrox/actions/runs/53070438321/attempts/2)。
+AMD EPYC 9V74、4スレッド、合成重み、41入力、112出力。
+重みは元の行順のまま、2位置分の入力バイトとスケールを一度準備して
+256行単位のワーカー間で共有した。Q8の出力2列をビット単位で照合した。
+ウォームアップ後ABBA BAABの各4回の中央値。全9回の生成IDが一致し、
+検証67回、採択43個で変化なし。
+
+|QROX_MTP_UNROLL_HEAD|下書き ms|本体検証 ms|語彙 ms|復元 ms|tok/s|
+|---|---:|---:|---:|---:|---:|
+|0|590.27|6993.08|1000.89|79.24|12.572|
+|1|593.30|7032.14|986.18|79.84|12.517|
+
+語彙は1.47%短縮、生成全体は約0.4%低下。既定は無効。
+再現は `MTP_PAIR=true MTP_YMM=true QROX_COMPARE_UNROLL_HEAD=1 bash benches/mtp_synthetic.sh`。
+実モデルや標準版との比較には使わない。
