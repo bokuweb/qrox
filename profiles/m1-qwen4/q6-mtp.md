@@ -4917,3 +4917,36 @@ llama.cppの参照列で照合したのは story のみ。
 幅1〜6の費用は上記のMac測定値を使い、下書き、再採点、復元は含めない。
 最短試算の短縮は固定係数で最大0.14%、oracleでも0.77%にとどまる。
 実際の生成速度やAMDの測定値ではない。通常経路には適用しない。
+
+### Q6の2位置共有でdownの一時出力を省く
+
+M1 Pro 4スレッド、実モデルUD-Q6_K、storyのgreedy 80トークン。
+「第2候補以降の枝でも下書きを続ける場合」の生成設定でshadowを無効化。
+QROX_MTP_STACK_PAIR=1、QROX_MTP_SPLIT=1、QROX_MTP_GROUP_SPLIT=4、
+QROX_PROFILE_MTP_EXPERTS=1、QROX_MTP_DRAFT=5、QROX_MTP_COARSE_ROWS=32768。
+各版を native release ビルドし、暖機後 ABBAABBA 順に実行。中央値を示す。
+
+| 比較 | 2位置のExpert dispatch ms | 単独 tok/s |
+|---|---:|---:|
+| 元の実装 (3383336) | 769.23 | 22.623 |
+| 全Q6投影を行ごとの参照に変更 | 823.34 | 22.167 |
+| 元の実装を再測定 | 769.37 | 22.586 |
+| 2位置共有のdownだけ行ごとの参照に変更 | 766.71 | 22.540 |
+
+暖機を含む全19回で参照IDが80個一致。2位置検証で共有したQ6 downは5311組。
+各組で出力のコピー16 KiBを省けるが、重み4.568 GBの読み出し量は同じ。
+本体の2位置検証全体ではExpertの重み50.57 GBのうち既に重複を除いて
+37.42 GBを処理している。これらは行列サイズから数えた値で、DRAMカウンタではない。
+
+合成ベンチはQ6_K 512行×512列の128枚を2入力で処理。
+全出力のビット一致を確認してから順序を反転しつつ16回ずつ測定する。
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --lib profile_q6_down_tiles -- --ignored --nocapture
+```
+
+[AMD EPYC 9V45での合成測定](https://github.com/bokuweb/qrox/actions/runs/53195185712)
+では一時配列あり6333 ns（四分位6303〜6446）、直接書き込み5808 ns
+（5735〜5962）。この投影で8.3%の時間短縮。通常のQ6カーネルを使った結果で、
+centeredや専用の2ブロック実装には適用できない。c8aの実モデル速度は未測定。
+変更は既存のオプション QROX_MTP_STACK_PAIR=1 のみに適用し、既定は変えない。

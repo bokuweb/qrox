@@ -1175,10 +1175,18 @@ fn quarter_pair(
         .zip(right.par_chunks_exact_mut(512))
         .zip(down.1.par_chunks_exact(down.1.len() / 4))
         .for_each(|((a, b), w)| {
-            if two[1] && down.0 == 14 {
-                // Each task owns both output slices. Write the Q6 result
-                // directly instead of staging 4 KiB per pair of quarters.
-                assert!(paired_q6(w, &h, [a, b]));
+            if down.0 == 14 {
+                // Keep project_rows' kernel choice while avoiding the 4 KiB
+                // staging buffer and copy for each quarter of the pair.
+                assert!(if two[1] {
+                    paired_q6(w, &h, [a, b])
+                } else if Q6_CENTERED.get() >= 2 {
+                    centered_q6(w, &h, [a, b])
+                } else {
+                    q6::matvec_group_rows::<2, 512, 2>(
+                        w, &h, [a.try_into().unwrap(), b.try_into().unwrap()],
+                    )
+                });
                 return;
             }
             let mut y = [[0.; 512]; 2];
