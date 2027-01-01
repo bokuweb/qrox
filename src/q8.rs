@@ -720,7 +720,7 @@ pub mod packed {
     // One position per YMM half, with the signed dot bias paid once at pack time.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn dual_rows<const R: usize>(w: &[Block], p: &[Dual]) -> [[f32; 2]; R] {
+    fn dual_rows<const R: usize, const BROADCAST: bool>(w: &[Block], p: &[Dual]) -> [[f32; 2]; R] {
         use core::arch::x86_64::*;
         debug_assert_eq!(w.len(), R * p.len());
         unsafe {
@@ -735,9 +735,16 @@ pub mod packed {
                     let v = _mm512_broadcast_i64x4(_mm256_loadu_si256(a.values.as_ptr().cast()));
                     let u = _mm512_xor_si512(v, _mm512_set1_epi8(-128));
                     let d = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, u, x));
+                    // Broadcast the original FP16 bits before conversion to
+                    // avoid routing each scalar scale through a GPR.
+                    let scale = if BROADCAST {
+                        _mm512_cvtph_ps(_mm256_set1_epi16(i16::from_le_bytes(a.scale)))
+                    } else {
+                        _mm512_set1_ps(a.factor())
+                    };
                     acc[r][0] = _mm512_fmadd_ps(
                         d,
-                        _mm512_mul_ps(dx, _mm512_set1_ps(a.factor())),
+                        _mm512_mul_ps(dx, scale),
                         acc[r][0],
                     );
                 }
@@ -749,9 +756,9 @@ pub mod packed {
     // weight bytes and half conversion while keeping each FMA chain intact.
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn dual_kernel<const R: usize, const YMM: bool>(w: &[Block], p: &[Dual]) -> [[f32; 2]; R] {
+    fn dual_kernel<const R: usize, const YMM: bool, const BROADCAST: bool>(w: &[Block], p: &[Dual]) -> [[f32; 2]; R] {
         if !YMM {
-            return dual_rows::<R>(w, p);
+            return dual_rows::<R, BROADCAST>(w, p);
         }
         use core::arch::x86_64::*;
         debug_assert_eq!(w.len(), R * p.len());
@@ -795,15 +802,15 @@ pub mod packed {
     }
     #[cfg(target_arch = "x86_64")]
     pub fn apply_dual<const N: usize>(w: &[Block], p: &[Dual], out: &mut [[f32; N]]) -> bool {
-        N == 2 && apply_dual_impl::<4, N, false>(w, p, out)
+        N == 2 && apply_dual_impl::<4, N, false, false>(w, p, out)
     }
     #[cfg(target_arch = "x86_64")]
     pub fn apply_dual_ymm<const N: usize>(w: &[Block], p: &[Dual], out: &mut [[f32; N]]) -> bool {
-        N == 2 && apply_dual_impl::<4, N, true>(w, p, out)
+        N == 2 && apply_dual_impl::<4, N, true, false>(w, p, out)
     }
     #[cfg(target_arch = "x86_64")]
     pub fn dual_prefix(w: &[Block], p: &[Dual], out: &mut [[f32; 6]]) -> bool {
-        apply_dual_impl::<8, 6, false>(w, p, out)
+        apply_dual_impl::<8, 6, false, false>(w, p, out)
     }
     #[cfg(target_arch = "x86_64")]
     pub fn dual_prefix_four<const YMM: bool>(
@@ -819,10 +826,10 @@ pub mod packed {
         p: &[Dual],
         out: &mut [[f32; 6]],
     ) -> bool {
-        matches!(R, 1 | 2 | 4) && apply_dual_impl::<R, 6, YMM>(w, p, out)
+        matches!(R, 1 | 2 | 4) && apply_dual_impl::<R, 6, YMM, false>(w, p, out)
     }
     #[cfg(target_arch = "x86_64")]
-    fn apply_dual_impl<const R: usize, const N: usize, const YMM: bool>(
+    fn apply_dual_impl<const R: usize, const N: usize, const YMM: bool, const BROADCAST: bool>(
         w: &[Block],
         p: &[Dual],
         out: &mut [[f32; N]],
@@ -833,7 +840,7 @@ pub mod packed {
         let mut rows = w.chunks_exact(R * p.len());
         let mut dst = out.chunks_exact_mut(R);
         for (r, y) in rows.by_ref().zip(dst.by_ref()) {
-            for (d, v) in y.iter_mut().zip(dual_kernel::<R, YMM>(r, p)) {
+            for (d, v) in y.iter_mut().zip(dual_kernel::<R, YMM, BROADCAST>(r, p)) {
                 d[..2].copy_from_slice(&v);
             }
         }
@@ -842,9 +849,14 @@ pub mod packed {
             .chunks_exact(p.len())
             .zip(dst.into_remainder())
         {
-            y[..2].copy_from_slice(&dual_kernel::<1, YMM>(r, p)[0]);
+            y[..2].copy_from_slice(&dual_kernel::<1, YMM, BROADCAST>(r, p)[0]);
         }
         true
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn broadcast_prefix(w: &[Block], p: &[Dual], out: &mut [[f32; 6]]) -> bool {
+        apply_dual_impl::<4, 6, false, true>(w, p, out)
     }
 
     // A ZMM holds two output rows, one per YMM half. Both positions reuse
@@ -1297,16 +1309,18 @@ pub mod packed {
             let mut reference = vec![[17.; 6]; rows];
             assert!(super::matvec_prefix::<2, 6>(&w, &x, &mut reference));
             let mut y = vec![[17.; 6]; rows];
-            let mut timings = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            let mut timings = core::array::from_fn::<_, 6, _>(|_| Vec::new());
             for pass in 0..13 {
-                for offset in 0..4 {
-                    let mode = (pass + offset) % 4;
+                for offset in 0..6 {
+                    let mode = (pass + offset) % 6;
                     let start = Instant::now();
                     assert!(match mode {
                         0 => super::matvec_prefix::<2, 6>(&w, &x, &mut y),
                         1 => cross_prefix::<4>(&w, &p, &mut y),
                         2 => grouped_cross_prefix(&w, &p, &mut y),
-                        _ => fixed_cross_prefix(&w, &p, &mut y),
+                        3 => fixed_cross_prefix(&w, &p, &mut y),
+                        4 => dual_prefix_rows::<4, false>(&w, &p, &mut y),
+                        _ => broadcast_prefix(&w, &p, &mut y),
                     });
                     let elapsed = start.elapsed().as_nanos();
                     if pass == 0 {
@@ -1325,7 +1339,7 @@ pub mod packed {
                 t.sort_unstable();
                 (t[5] + t[6]) / 2
             });
-            std::println!("gdn_cross blocks={n} rows={rows} median_ns_default_524_534_544={ns:?}");
+            std::println!("gdn_cross blocks={n} rows={rows} median_ns_default_524_534_544_512_554={ns:?}");
         }
     }
 
@@ -1390,6 +1404,7 @@ pub mod packed {
                 cross_prefix::<4>,
                 grouped_cross_prefix,
                 fixed_cross_prefix,
+                broadcast_prefix,
                 dual_prefix_four::<true>,
                 dual_prefix_four::<false>,
                 dual_prefix_rows::<1, false>,
