@@ -1675,6 +1675,33 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             }
         }
         for count in [1, 128] {
+            if N == 2 && std::env::var_os("QROX_PAIR_ABBA").is_some() {
+                // Hold the unpack strategy fixed. Reverse order within each sample
+                // so transient runner load affects both sides of the comparison.
+                let base = if K == 8 { 2 } else { 5 };
+                let mut ratios = [0u128; 31];
+                for r in 0..34 {
+                    let mut elapsed = [0u128; 2];
+                    for j in [0, 1, 1, 0] {
+                        let side = j ^ (r & 1);
+                        let f = modes[[base, 16][side]];
+                        let start = Instant::now();
+                        for i in 0..128 {
+                            let offset = (i % count) * size;
+                            assert!(f(black_box(&data[offset..offset + size]), black_box(&x), &mut y));
+                            black_box(&y);
+                        }
+                        elapsed[side] += start.elapsed().as_nanos();
+                    }
+                    if r >= 3 {
+                        ratios[r - 3] = elapsed[0] * 10000 / elapsed[1];
+                    }
+                }
+                ratios.sort_unstable();
+                std::println!("q6_pair_abba K={K} count={count} base_over_aligned_bp={}/{}/{} wins={}/31",
+                    ratios[7], ratios[15], ratios[23], ratios.iter().filter(|&&x| x > 10000).count());
+                continue;
+            }
             let mut times = [[0u128; 15]; 17];
             for r in 0..18 {
                 for j in 0..modes.len() {
