@@ -375,7 +375,7 @@ fn automatic_q6_respects_overrides() {
 
 // Only choose the measured four-worker layout for a fixed one-token draft.
 // An explicit split option keeps the old opt-in semantics for the entire group.
-const SPLIT_OPTIONS: [&str; 8] = [
+const SPLIT_OPTIONS: [&str; 9] = [
     "QROX_MTP_SPLIT",
     "QROX_MTP_GROUP_SPLIT",
     "QROX_MTP_STACK_PAIR",
