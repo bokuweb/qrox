@@ -42,7 +42,17 @@ jobs:
           persist-credentials: false
       - run: |
           lscpu | grep '^Model name'
-          if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if ! grep -qw avx512_vnni /proc/cpuinfo; then
+            echo "::notice::Skipped measurements (AVX-512 VNNI unavailable)"
+            exit 0
+          fi
+          if ! grep -q AuthenticAMD /proc/cpuinfo; then
+            if [[ "${{ inputs.q5_scale }}" != true || "${{ inputs.single45 }}" == true ]]; then
+              echo "::notice::Skipped AMD measurements (different CPU vendor)"
+              exit 0
+            fi
+            echo "::notice::Q5_K cross-check only, exclude from AMD results"
+          fi
           if [[ "${{ inputs.single45 }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_SINGLE45=1
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
