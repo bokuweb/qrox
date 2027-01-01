@@ -25,6 +25,7 @@ pub(super) enum SharedRows {
 thread_local! {
     #[cfg(feature="runtime")]
     pub(crate) static SHARED_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static Q8_DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static Q8_EVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static SIMD_QUANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -67,7 +68,7 @@ pub(crate) fn peak<const N: usize>(x: &[f32; N]) -> f32 {
 
 pub fn quant(x: &[f32; 32]) -> Block {
     if Q8_EVEN.get() {
-        return even_block(x);
+        return if Q8_DIRECT.get() { native_even::<true>(x) } else { even_block(x) };
     }
     if SIMD_QUANT.get() {
         fast_quant(x)
@@ -538,8 +539,22 @@ fn even_block(x: &[f32; 32]) -> Block {
 }
 #[cfg(not(qrox_blood))]
 fn even_block(x: &[f32; 32]) -> Block {
-    let d = peak(x) / 127.;
-    let inv = if d == 0. { 0. } else { d.recip() };
+    native_even::<false>(x)
+}
+
+#[inline]
+fn native_even<const DIRECT: bool>(x: &[f32; 32]) -> Block {
+    let max = peak(x);
+    let d = max / 127.;
+    // ggml AVX uses two independent divisions. NEON takes the reciprocal
+    // of the rounded scale, which can put a lane on the other side of a tie.
+    let inv = if DIRECT {
+        if max == 0. { 0. } else { 127. / max }
+    } else if d == 0. {
+        0.
+    } else {
+        d.recip()
+    };
     // Valid scaled lanes are in [-127, 127]. Preserve scalar saturation
     // for tiny scales whose reciprocal overflows and for non-finite input.
     #[cfg(any(target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "avx512f")))]
@@ -638,6 +653,27 @@ fn even_halfway_lanes() {
 }
 
 #[test]
+fn even_direct_matches_avx_scaling() {
+    let mut x = [11.; 32];
+    x[0] = 5.5 / 127.;
+    x[1] = -x[0];
+    assert_eq!(&native_even::<false>(&x).values[..2], &[0, 0]);
+    let old = (Q8_EVEN.replace(true), Q8_DIRECT.replace(true));
+    let q = quant(&x);
+    Q8_EVEN.set(old.0);
+    Q8_DIRECT.set(old.1);
+    assert_eq!(&q.values[..2], &[1, -1]);
+    for k in 0..1024 {
+        let x = std::array::from_fn(|i| ((i * k) as f32).sin() * k as f32);
+        let max = x.iter().fold(0f32, |m, t| m.max(t.abs()));
+        let mul = if max == 0. { 0. } else { 127. / max };
+        let q = native_even::<true>(&x);
+        assert_eq!(q.scale, scale_bits(max / 127.).to_le_bytes());
+        assert_eq!(q.values, x.map(|v| (v * mul).round_ties_even() as i8));
+    }
+}
+
+#[test]
 fn even_matches_float_reference() {
     for k in 0..1024 {
         let x = std::array::from_fn(|i| ((i * k) as f32).sin() * k as f32);
@@ -656,7 +692,7 @@ fn profile_even_block() {
     let input: Vec<[f32; 32]> = (0..512)
         .map(|k| std::array::from_fn(|i| ((i * 53 + k * 17) as f32).sin()))
         .collect();
-    for mode in ["fast", "magnitude", "scalar_even", "even", "even", "scalar_even", "magnitude", "fast"] {
+    for mode in ["fast", "magnitude", "scalar_even", "even", "direct", "direct", "even", "scalar_even", "magnitude", "fast"] {
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
         if mode == "magnitude" {
             continue;
@@ -675,6 +711,7 @@ fn profile_even_block() {
                         }
                     }
                     "even" => even_block(x),
+                    "direct" => native_even::<true>(x),
                     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
                     "magnitude" => magnitude_quant(x),
                     _ => fast_quant(x),

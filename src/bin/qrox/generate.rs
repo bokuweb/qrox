@@ -686,6 +686,12 @@ pub fn run(
     let [even] = flags("QROX_Q8_EVEN", "0")?
         .try_into()
         .map_err(|_| invalid())?;
+    let [q8_direct] = flags("QROX_Q8_DIRECT", "0")?
+        .try_into()
+        .map_err(|_| invalid())?;
+    if q8_direct && !even {
+        return Err(invalid());
+    }
     let rms4 = flags("QROX_HC_RMS4", "0")?;
     let simd_silu = flags("QROX_SIMD_SILU", "0")?;
     let simd_quant = flags(
@@ -1714,6 +1720,7 @@ pub fn run(
         println!("hc_rms4={hc_rms4}");
         println!("simd_silu={silu}");
         println!("simd_quant={simd} q8_even={even}");
+        println!("q8_direct={q8_direct}");
         let traffic = live_profile.then(|| std::sync::Arc::new(crate::moe::ExpertTraffic::default()));
         pool.broadcast(|_| {
             crate::moe::LIVE_TRAFFIC.with_borrow_mut(|t| *t = traffic.clone());
@@ -1814,6 +1821,7 @@ pub fn run(
             crate::silu::SIMD.set(silu);
             crate::shared::SIMD_QUANT.set(simd);
             crate::shared::Q8_EVEN.set(even);
+            crate::shared::Q8_DIRECT.set(q8_direct);
             crate::moe::FIXED_K.set([fixed.0, fixed.1]);
             gdn::RECOVER_PAIR.set(recover_pair);
             gdn::FIXED_TWO.set(fixed_two);
