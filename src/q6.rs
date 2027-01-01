@@ -1435,13 +1435,24 @@ fn profile_q6_aligned() {
 #[test]
 #[ignore = "Qwen Q6_K shared expert, two activations"]
 fn profile_q6_pair_stream() {
+    profile_q6_shared_stream::<2, 4>();
+}
+
+#[test]
+#[ignore = "Qwen Q6_K shared expert, three activations"]
+fn profile_q6_triple_stream() {
+    profile_q6_shared_stream::<3, 6>();
+}
+
+#[cfg(test)]
+fn profile_q6_shared_stream<const N: usize, const M: usize>() {
     extern crate std;
     use std::{hint::black_box, time::Instant, vec};
     std::println!(
         "gfni={}",
         cfg!(all(target_arch = "x86_64", target_feature = "gfni"))
     );
-    fn run<const K: usize, const R: usize>() {
+    fn run<const K: usize, const R: usize, const N: usize, const M: usize>() {
         let rows = R;
         let size = rows * K * 210;
         let mut data = vec![0u8; size * 128];
@@ -1453,7 +1464,7 @@ fn profile_q6_pair_stream() {
         for block in data.chunks_exact_mut(210) {
             block[209] = 0x28;
         }
-        let x: [[Input; K]; 2] = core::array::from_fn(|n| {
+        let x: [[Input; K]; N] = core::array::from_fn(|n| {
             core::array::from_fn(|i| {
                 Input::new(
                     0.004,
@@ -1461,32 +1472,40 @@ fn profile_q6_pair_stream() {
                 )
             })
         });
-        fn pair<const K: usize, const R: usize, const C: usize, const S: bool, const G: bool>(
+        fn fold<
+            const K: usize,
+            const R: usize,
+            const N: usize,
+            const M: usize,
+            const C: usize,
+            const S: bool,
+            const G: bool,
+        >(
             w: &[u8],
-            x: &[[Input; K]; 2],
-            y: &mut [[f32; R]; 2],
+            x: &[[Input; K]; N],
+            y: &mut [[f32; R]; N],
         ) -> bool {
-            two_layout::<K, 2, 4, C, false, S, G>(
+            two_layout::<K, N, M, C, false, S, G>(
                 w,
                 x.each_ref(),
                 y.each_mut().map(|r| r.as_mut_slice()),
             )
         }
-        let modes: [fn(&[u8], &[[Input; K]; 2], &mut [[f32; R]; 2]) -> bool; 9] = [
-            matvec_pair::<K, R>,
-            pair::<K, R, 0, false, false>,
-            pair::<K, R, 0, false, true>,
-            pair::<K, R, 2, true, false>,
-            pair::<K, R, 2, true, true>,
-            pair::<K, R, 4, true, false>,
-            pair::<K, R, 4, true, true>,
-            pair::<K, R, 4, false, false>,
-            pair::<K, R, 4, false, true>,
+        let modes: [fn(&[u8], &[[Input; K]; N], &mut [[f32; R]; N]) -> bool; 9] = [
+            matvec_group::<K, R, N>,
+            fold::<K, R, N, M, 0, false, false>,
+            fold::<K, R, N, M, 0, false, true>,
+            fold::<K, R, N, M, 2, true, false>,
+            fold::<K, R, N, M, 2, true, true>,
+            fold::<K, R, N, M, 4, true, false>,
+            fold::<K, R, N, M, 4, true, true>,
+            fold::<K, R, N, M, 4, false, false>,
+            fold::<K, R, N, M, 4, false, true>,
         ];
-        let mut y = [[0.; R]; 2];
+        let mut y = [[0.; R]; N];
         let mut reference = y;
         for w in data.chunks_exact(size) {
-            for i in 0..2 {
+            for i in 0..N {
                 assert!(matvec::<false>(w, &x[i], &mut reference[i]));
             }
             for f in modes {
@@ -1524,12 +1543,13 @@ fn profile_q6_pair_stream() {
                 a[7]
             });
             std::println!(
-                "q6_pair_stream K={K} count={count} group,c0,g0,c2s,g2s,c4s,g4s,c4,g4 ns={med:?}"
+                "q6_{label}_stream K={K} count={count} group,c0,g0,c2s,g2s,c4s,g4s,c4,g4 ns={med:?}",
+                label = if N == 2 { "pair" } else { "triple" }
             );
         }
     }
-    run::<2, 2048>();
-    run::<8, 512>();
+    run::<2, 2048, N, M>();
+    run::<8, 512, N, M>();
 }
 
 #[test]

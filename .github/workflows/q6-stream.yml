@@ -10,6 +10,10 @@ on:
         description: Compare vector scaling on Q5_K gate and up projections
         type: boolean
         default: false
+      gfni_triple:
+        description: Compare GFNI for three positions sharing a Q6 expert
+        type: boolean
+        default: false
       gfni_pair:
         description: Compare GFNI for pairs sharing a Q6 expert
         type: boolean
@@ -63,6 +67,13 @@ jobs:
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o q5-tests
             ./q5-tests q45:: --test-threads=1
             ./q5-tests --exact q45::profile_q5_scale --ignored --nocapture --test-threads=1
+            exit 0
+          fi
+          if [[ "${{ inputs.gfni_triple }}" == true ]]; then
+            grep -qw gfni /proc/cpuinfo || exit 0
+            rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o q6-tests
+            ./q6-tests q6:: --test-threads=1
+            ./q6-tests --exact q6::profile_q6_triple_stream --ignored --nocapture --test-threads=1
             exit 0
           fi
           if [[ "${{ inputs.gfni_pair }}" == true ]]; then
