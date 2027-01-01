@@ -2,6 +2,10 @@ name: MTP shared token projection
 on:
   workflow_dispatch:
     inputs:
+      live_extension:
+        description: Compare live projections with dynamic MTP up to five candidates
+        type: boolean
+        default: false
       compact_reject:
         description: Compare compact correction scoring after first-token rejection
         type: boolean
@@ -65,6 +69,19 @@ jobs:
         run: |
           if [[ "${{ inputs.shifted_draft }}" == true && "${{ inputs.low_window }}" != true ]]; then exit 2; fi
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.live_extension }}" == true ]]; then
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
+              echo "::notice::Live timing requires AMD EPYC with AVX-512 VNNI"
+              exit 0
+            fi
+            cargo build --release --locked --bin qrox
+            dir=$(mktemp -d)
+            trap 'rm -rf "$dir"' EXIT
+            QROX_SYNTHETIC_MIXED=1 python3 synthetic_qwen4.py "$dir" 1 42
+            QROX_THREADS=4 QROX_SYNTHETIC_REFERENCE=1 QROX_COMPARE_RUN=live \
+              bash benches/mtp_extension.sh story "$dir/synthetic-00001-of-00002.gguf"
+            exit 0
+          fi
           if [[ "${{ inputs.compact_reject }}" == true ]]; then
             [[ "$QROX_SIGN_MODE" == 0 && "${{ inputs.single_head }}" != true && "${{ inputs.low_window }}" != true && "${{ inputs.first_window }}" != true && "${{ inputs.single_window }}" != true && "${{ inputs.weak_window }}" != true && "${{ inputs.unroll_head }}" != true && "${{ inputs.join_ba }}" != true ]] || exit 2
             if ! grep -qw avx512_vnni /proc/cpuinfo; then
