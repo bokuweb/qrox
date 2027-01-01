@@ -472,9 +472,10 @@ impl Mix {
             for stream in 0..4 {
                 let row = stream * 2048 + t * TILE;
                 assert!(kernel(row, &mut logits));
+                crate::silu::sigmoid(logits.as_flattened_mut());
                 for j in 0..TILE {
                     for i in 0..N {
-                        dst[j][i] += normed[i * 8192 + row + j] * sigmoid(logits[j][i]);
+                        dst[j][i] += normed[i * 8192 + row + j] * logits[j][i];
                     }
                 }
             }
@@ -625,8 +626,9 @@ impl Mix {
                 for stream in 0..4 {
                     let row = stream * 2048 + t * TILE;
                     score(row, &mut logits);
+                    crate::silu::sigmoid(&mut logits);
                     for j in 0..TILE {
-                        dst[j] += normed[row + j] * sigmoid(logits[j]);
+                        dst[j] += normed[row + j] * logits[j];
                     }
                 }
                 for x in dst {
@@ -676,18 +678,14 @@ impl Mix {
                             let row = stream * 2048 + t * TILE;
                             let weights = &self.up.blocks[row * 8..(row + TILE) * 8];
                             assert!(qrox::q8::matvec_columns(weights, &x, &mut logits));
-                            // Keep libm expf for parity. Separate it from the divisions
-                            // so LLVM can vectorize both reciprocal and accumulation.
-                            for v in logits.as_flattened_mut() {
-                                *v = (-*v).exp();
-                            }
+                            crate::silu::sigmoid(logits.as_flattened_mut());
                             let left = &normed[row..row + TILE];
                             let right = &normed[8192 + row..8192 + row + TILE];
                             let a = &mut a[..TILE];
                             let b = &mut b[..TILE];
                             for j in 0..TILE {
-                                a[j] += left[j] * (1. + logits[j][0]).recip();
-                                b[j] += right[j] * (1. + logits[j][1]).recip();
+                                a[j] += left[j] * logits[j][0];
+                                b[j] += right[j] * logits[j][1];
                             }
                         }
                         for v in a.iter_mut().chain(b) {
@@ -718,11 +716,12 @@ impl Mix {
                 },
             });
         }
-        let gate = multiply::<N>(&self.up, &hidden);
+        let mut gate = multiply::<N>(&self.up, &hidden);
+        crate::silu::sigmoid(gate.as_flattened_mut());
         let branch = |i: usize| {
             let mut input = [0.; 2048];
             for (k, row) in gate.iter().enumerate() {
-                input[k % 2048] += normed[8192 * i + k] * sigmoid(row[i]);
+                input[k % 2048] += normed[8192 * i + k] * row[i];
             }
             for v in &mut input {
                 *v *= 0.25
@@ -2098,5 +2097,65 @@ fn profile_direct_gate2() {
                 (t[99] + t[100]).as_secs_f64() * 5e5
             });
             println!("gate2 real={real} base_us={base:.2} direct_us={direct:.2}");
+        });
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "release timings, optional QROX_FIRST_SHARD"]
+fn profile_hc_sigmoid() {
+    fn run<const N: usize>(mix: &Mix, real: bool) {
+        let rows: [Residual; N] =
+            std::array::from_fn(|i| std::array::from_fn(|s| gdn::sample(i * 4 + s)));
+        FUSE_GATE.set(true);
+        FUSE_GATE2.set(true);
+        FUSE_GATE34.set(true);
+        FUSE_GATE6.set(true);
+        let eval = || {
+            if N == 1 {
+                mix.mix(std::hint::black_box(&rows))
+            } else {
+                mix.mix_parallel(std::hint::black_box(&rows))
+            }
+        };
+        let reference = eval();
+        let mut times = [vec![], vec![]];
+        let mut max_err = 0f32;
+        for i in 0..168 {
+            let enabled = matches!(i % 8, 1 | 2 | 4 | 7);
+            rayon::broadcast(|_| crate::silu::HC.set(enabled));
+            let start = Instant::now();
+            let out = eval();
+            let elapsed = start.elapsed();
+            for (a, b) in reference.iter().zip(&out) {
+                assert_eq!(a.inject, b.inject);
+                for (&x, &y) in a.input.iter().zip(&b.input) {
+                    assert!((x - y).abs() <= 2e-6 * x.abs().max(1.));
+                    max_err = max_err.max((x - y).abs());
+                }
+            }
+            if i >= 8 {
+                times[enabled as usize].push(elapsed);
+            }
+        }
+        rayon::broadcast(|_| crate::silu::HC.set(false));
+        let [scalar, simd] = times.map(|mut t| {
+            t.sort_unstable();
+            (t[39] + t[40]).as_secs_f64() * 5e5
+        });
+        println!("hc_sigmoid real={real} width={N} scalar_us={scalar:.2} simd_us={simd:.2} max_err={max_err:e}");
+    }
+    assert!(crate::silu::AVAILABLE);
+    let (mix, real) = hc_fixture();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .stack_size(8 << 20)
+        .build()
+        .unwrap()
+        .install(|| {
+            run::<1>(&mix, real);
+            run::<2>(&mix, real);
+            run::<3>(&mix, real);
+            run::<6>(&mix, real);
         });
 }

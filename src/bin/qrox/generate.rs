@@ -698,6 +698,7 @@ pub fn run(
         return Err(invalid());
     }
     let rms4 = flags("QROX_HC_RMS4", "0")?;
+    let hc_sigmoid = flags("QROX_HC_SIGMOID", "0")?;
     let simd_silu = flags("QROX_SIMD_SILU", "0")?;
     let simd_quant = flags(
         "QROX_SIMD_QUANT",
@@ -1737,6 +1738,8 @@ pub fn run(
         let prompt_buffer = reuse_outputs.then(crate::moe::PromptBuffer::default);
         println!("share_q45={share} reuse_outputs={reuse_outputs} reuse_groups={reuse_groups} borrow_inputs={borrow_inputs}");
         let simd = simd_quant[round % simd_quant.len()];
+        let sigmoid = crate::silu::AVAILABLE && hc_sigmoid[round % hc_sigmoid.len()];
+        println!("hc_sigmoid={sigmoid}");
         let silu = crate::silu::AVAILABLE && simd_silu[round % simd_silu.len()];
         let hc_rms4 = rms4[round % rms4.len()];
         println!("hc_rms4={hc_rms4}");
@@ -1841,6 +1844,7 @@ pub fn run(
             crate::moe::TILE_SUM.set(sum);
             crate::shared::SHARED_ROWS.set(shared_rows);
             crate::linear::HC_RMS4.set(hc_rms4);
+            crate::silu::HC.set(sigmoid);
             crate::silu::SIMD.set(silu);
             crate::shared::SIMD_QUANT.set(simd);
             crate::shared::Q8_EVEN.set(even);

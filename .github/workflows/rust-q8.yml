@@ -91,7 +91,7 @@ on:
         type: boolean
         default: false
       hc_rms4:
-        description: Compare residual RMS kernels only
+        description: Compare residual RMS and sigmoid kernels
         type: boolean
         default: false
       dflash_context:
@@ -197,6 +197,9 @@ jobs:
           if [[ "${{ inputs.hc_rms4 }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native"
             cargo test --release --locked --bin qrox -- --include-ignored --nocapture profile_hc_rms4 rms4_stream_order fused_gate_preserves_four_streams
+            if grep -qw avx512f /proc/cpuinfo; then
+              cargo test --release --locked --bin qrox -- --include-ignored --nocapture --test-threads=1 hc_sigmoid
+            fi
             exit 0
           fi
           if [[ "${{ inputs.dflash_context }}" != false && -n "${{ inputs.dflash_context }}" ]]; then
