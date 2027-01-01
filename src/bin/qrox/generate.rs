@@ -1370,6 +1370,7 @@ pub fn run(
         _ => return Err(invalid()),
     };
     let joint_scan = flags("QROX_MTP_JOINT_SCAN", "0")?;
+    let auto_kana_rows = flags("QROX_MTP_AUTO_JAPANESE", "0")?;
     let kana_rows = flags("QROX_MTP_JAPANESE", "0")?;
     let cluster_rows = flags("QROX_MTP_CLUSTER", "0")?;
     let adaptive_rows = flags("QROX_MTP_ADAPT_ROWS", "0")?;
@@ -2493,18 +2494,21 @@ pub fn run(
             model.mtp_coarse = Some(head);
         }
         if mtp > 0 {
-            let kana = kana_rows[round % kana_rows.len()];
+            let auto_kana = auto_kana_rows[round % auto_kana_rows.len()];
+            let kana = auto_kana || kana_rows[round % kana_rows.len()];
             let cluster = cluster_rows[round % cluster_rows.len()];
             let adaptive = adaptive_rows[round % adaptive_rows.len()];
             let rows = coarse_rows[round % coarse_rows.len()];
             if let Some(crate::coarse::Proposal::Two(head)) = model.mtp_coarse.as_mut() {
-                if (cluster || kana) && (adaptive || rows == mtp::V) {
+                if (cluster || kana) && (adaptive || rows == mtp::V) || (cluster && auto_kana) {
                     return Err(invalid());
                 }
                 head.set_rows(rows, adaptive)?;
                 if kana {
                     let vocab = crate::gguf::vocabulary(r, model.idx.expert_map.as_deref().unwrap())?;
                     let count = pool.install(|| head.add_japanese(&model.out.blocks, &vocab))?;
+                    head.auto_japanese = auto_kana;
+                    println!("mtp_auto_japanese={auto_kana}");
                     println!("mtp_japanese_rows={count} mtp_total_bytes={}", head.bytes());
                 }
                 head.cluster = cluster;

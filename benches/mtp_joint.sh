@@ -17,12 +17,16 @@ export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1 QROX_MTP_REJECT_HE
 export QROX_MTP_ADAPT_ROWS=0 QROX_MTP_SHADOW=0
 # Warm up A. Reverse order in each pair of triples.
 buffers=0 history=0 flex=0 japanese=0
-export QROX_MTP_JAPANESE=0
+export QROX_MTP_JAPANESE=0 QROX_MTP_AUTO_JAPANESE=0
 case ${QROX_JOINT_MODE:-scan} in
     scan) floor=0 ;;
-    japanese|japanese-joint)
+    japanese|japanese-joint|japanese-auto)
         floor=0 japanese=1
         if [[ $QROX_JOINT_MODE == japanese-joint ]]; then japanese=2; fi
+        if [[ $QROX_JOINT_MODE == japanese-auto ]]; then
+            japanese=3
+            export QROX_MTP_AUTO_JAPANESE=''
+        fi
         export QROX_MTP_JAPANESE='' QROX_MTP_DRAFT_RUN=0 QROX_MTP_LIVE_RUN=0
         export QROX_DRAFT_TRACE=1 ;;
     buffers)
@@ -61,6 +65,12 @@ for mode in "${order[@]}"; do
         joint=$((japanese - 1)) kana=0
         if [[ $mode != A ]]; then rows=8192; fi
         if [[ $mode == C ]]; then kana=1; fi
+        if ((japanese == 3)); then
+            joint=1 cluster=0 rows=8192 kana=0 auto=0
+            if [[ $mode == B ]]; then kana=1; fi
+            if [[ $mode == C ]]; then auto=1; fi
+            QROX_MTP_AUTO_JAPANESE+=$sep$auto
+        fi
         QROX_MTP_JAPANESE+=$sep$kana
     elif ((buffers)); then
         rows=32768 cluster=1 joint=1
@@ -127,6 +137,7 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
     accepted+=$8-1
 }
 /^mtp_joint_scan=/ { joint=$2 }
+/^mtp_auto_japanese=/ { automatic=$2 }
 /^mtp_japanese_rows=/ { kana=$2 }
 /^mtp_cluster=/ { cluster=$2 }
 /^mtp_coarse_prefix_rows=/ { prefix=$2 }
@@ -140,11 +151,15 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
     if ($0!=ref || head<=0 || tps<=0 || calls<=0 || faults=="") exit 1
     extra=""
     if (japanese) {
-        if (joint!=(japanese==2?"true":"false") || cluster!=(mode=="C"?"false":"true") ||
+        if (japanese==3) {
+            if (joint!="true" || cluster!="false" || prefix!=8192 ||
+                (kana+0>0)!=(mode!="A") || (automatic=="true")!=(mode=="C") ||
+                draft!=2 || traced!=calls) exit 1
+        } else if (joint!=(japanese==2?"true":"false") || cluster!=(mode=="C"?"false":"true") ||
             prefix!=(mode=="A"?32768:8192) || (kana+0>0)!=(mode=="C") ||
             draft!=2 || traced!=calls) exit 1
         extra="japanese=" (kana+0) " accepted=" accepted " target_ms=" target " proposal_ms=" proposal
-        kana=""
+        kana=automatic=""
     } else if (test_floor) {
         want=(history || flex)?"false":"true"
         if (joint!=want || cluster!=want || prefix!=32768 || draft!=cap) exit 1

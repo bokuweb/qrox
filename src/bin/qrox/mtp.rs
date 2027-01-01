@@ -1534,7 +1534,7 @@ impl State {
                         rows.push(V);
                         None
                     } else {
-                        let first = head.rows(&[]) / 16;
+                        let first = head.prefix_tiles();
                         tiles.extend(recent.iter().rev().take(window).flatten()
                             .map(|id| id / 16).filter(|&tile| tile >= first));
                         tiles.sort_unstable();
@@ -1563,7 +1563,7 @@ impl State {
                 let extra = (!head.should_expand(history, prompt)).then(|| head.history_tiles(history));
                 let truth = tokens[pos + 1] as usize;
                 let covered = extra.as_ref().is_none_or(|tiles| {
-                    truth < head.rows(&[]) || tiles.binary_search(&(truth / 16)).is_ok()
+                    head.covers(truth, tiles)
                 });
                 let mut ranks = Vec::new();
                 let mut candidates = Vec::new();

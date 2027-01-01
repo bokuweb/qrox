@@ -215,6 +215,8 @@ struct SparseTile {
 
 pub(crate) struct Shortlist {
     sparse: Vec<SparseTile>,
+    sparse_masks: Vec<u16>,
+    pub(crate) auto_japanese: bool,
     tiles: Vec<Tile>,
     prefix: usize,
     adaptive: bool,
@@ -229,6 +231,8 @@ impl Shortlist {
         }
         Some(Self {
             sparse: Vec::new(),
+            sparse_masks: Vec::new(),
+            auto_japanese: false,
             adaptive: false,
             cluster: false,
             joint_scan: false,
@@ -245,6 +249,8 @@ impl Shortlist {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         self.sparse.clear();
+        self.sparse_masks.clear();
+        self.auto_japanese = false;
         self.adaptive = adaptive;
         self.prefix = rows / 16;
         Ok(())
@@ -260,6 +266,10 @@ impl Shortlist {
     }
 
     fn pack_sparse(&mut self, w: &[Block], ids: &[usize]) {
+        self.sparse_masks = vec![0; self.tiles.len()];
+        for &id in ids {
+            self.sparse_masks[id / 16] |= 1 << (id % 16);
+        }
         self.sparse = ids.par_chunks(16).map(|chunk| {
             let mut ids = [usize::MAX; 16];
             ids[..chunk.len()].copy_from_slice(chunk);
@@ -303,12 +313,31 @@ impl Shortlist {
         ids
     }
 
+    // History tiles are sorted and unique. Two tiles with at least half
+    // Japanese candidates distinguish a run of text from isolated symbols.
+    fn use_sparse(&self, extra: &[usize]) -> bool {
+        !self.sparse.is_empty() && (!self.auto_japanese || extra.iter()
+            .filter(|&&tile| self.sparse_masks[tile].count_ones() >= 8)
+            .take(2).count() == 2)
+    }
+
+    pub(crate) fn prefix_tiles(&self) -> usize {
+        self.prefix
+    }
+
+    pub(crate) fn covers(&self, id: usize, extra: &[usize]) -> bool {
+        id / 16 < self.prefix || extra.binary_search(&(id / 16)).is_ok()
+            || (self.use_sparse(extra) && self.sparse_masks[id / 16] & (1 << (id % 16)) != 0)
+    }
+
     pub(crate) fn rows(&self, extra: &[usize]) -> usize {
-        (self.prefix + extra.len() + self.sparse.len()) * 16
+        let sparse = if self.use_sparse(extra) { self.sparse.len() } else { 0 };
+        (self.prefix + extra.len() + sparse) * 16
     }
 
     pub fn bytes(&self) -> usize {
         std::mem::size_of_val(&self.tiles[..]) + std::mem::size_of_val(&self.sparse[..])
+            + std::mem::size_of_val(&self.sparse_masks[..])
     }
     pub fn take_stats(&self) -> [usize; 3] {
         let n = self.calls.swap(0, Relaxed);
@@ -374,7 +403,7 @@ impl Shortlist {
         // local loser already has K better rows in its own chunk.
         let joint = self.joint_scan && !extra.is_empty();
         let dense = if joint { prefix + extra.len() } else { prefix };
-        let sparse = prefix < self.tiles.len() && !self.sparse.is_empty();
+        let sparse = prefix < self.tiles.len() && self.use_sparse(extra);
         let count = dense + if sparse && self.joint_scan { self.sparse.len() } else { 0 };
         let grain = count.div_ceil(4 * rayon::current_num_threads());
         let compare = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
@@ -570,6 +599,21 @@ fn packed_scores_and_selection() {
         assert_eq!(scan(&restricted), expected);
         restricted.joint_scan = false;
     }
+    let mut selected: Vec<_> = (400..408).chain(800..808).collect();
+    selected.push(937);
+    restricted.pack_sparse(&w, &selected);
+    restricted.auto_japanese = true;
+    let one = restricted.history_tiles(&[400, 401, 400]);
+    let two = restricted.history_tiles(&[400, 801]);
+    assert_eq!(restricted.rows(&one), K + 16);
+    assert_eq!(restricted.rows(&two), K + 64);
+    assert!(!restricted.covers(937, &one));
+    assert!(restricted.covers(937, &two));
+    assert!(!restricted.covers(936, &two));
+    assert!(restricted.covers(415, &one));
+    assert_ne!(restricted.live_mass(&w, x, None, Some(&one)).unwrap().0, 937);
+    assert_eq!(restricted.live_mass(&w, x, None, Some(&two)).unwrap().0, 937);
+    restricted.set_rows(K, false).unwrap();
     restricted.pack_sparse(&w, &[937]);
     let mut ranks = Vec::new();
     let sparse = restricted.live_mass(&w, x, Some(&mut ranks), Some(&[])).unwrap();
