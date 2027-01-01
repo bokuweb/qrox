@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Single loaded model, fixed-depth cap. Compare two first,extend,keep policies.
+set -euo pipefail
+umask 077
+model=${1:?first GGUF shard}
+prompt=${2:?prompt IDs}
+export QROX_EXPECT_IDS=${3:?llama.cpp greedy output IDs}
+export QROX_PREDICT=$(awk '{n+=NF} END {print n+0}' "$QROX_EXPECT_IDS")
+((QROX_PREDICT >= 2))
+a=${4:-0,95,80}
+b=${5:-0,95,55}
+for policy in "$a" "$b"; do
+    [[ $policy =~ ^(0|[1-9][0-9]?|100),([1-9][0-9]?|100),(0|[1-9][0-9]?|100)$ ]] || exit 2
+    (( BASH_REMATCH[3] <= BASH_REMATCH[2] )) || exit 2
+done
+IFS=, read -r af ae ak <<<"$a"
+IFS=, read -r bf be bk <<<"$b"
+t=${QROX_THREADS:-32}
+[[ $t =~ ^[1-9][0-9]*$ ]] || exit 2
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export QROX_THREADS="$t,$t,$t,$t" QROX_QSA_FLASH_INPUTS=1 QROX_MMAP_Q8=1
+export QROX_MTP="$model" QROX_MTP_COARSE=2 QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-32768}
+export QROX_MTP_DRAFT=5 QROX_MTP_FIRST_PCT="$af,$bf,$bf,$af"
+export QROX_MTP_PREFIX_PCT="$ae,$be,$be,$ae" QROX_MTP_KEEP_PCT="$ak,$bk,$bk,$ak"
+export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1
+export QROX_MTP_REJECT_HEAD=0 QROX_MTP_SHADOW=0 QROX_DRAFT_TRACE=1
+"${CARGO_TARGET_DIR:-target}/release/qrox" "$model" --generate "$prompt" >"$work/run"
+i=0
+for policy in "$a" "$b" "$b" "$a"; do
+    i=$((i+1))
+    awk -v i="$i" '/^seq=0 ids=/ && ++n==i' "$work/run" >"$work/ids"
+    bash benches/check_greedy.sh "$work/ids"
+    actual=$(awk -F= '/^mtp_prefix_pct=/{e=$2} /^mtp_keep_pct=/{k=$2} /^mtp_first_pct=/{print $2 "," e "," k}' "$work/run" | sed -n "${i}p")
+    [[ $actual == "$policy" ]] || { echo "round $i policy mismatch" >&2; exit 1; }
+done
+grep -E '^(mtp_(prefix_pct|keep_pct|first_pct|first_bypassed|calls|committed|depth|bypass_proposal_ms)=|threads=|usage=decode )' "$work/run"

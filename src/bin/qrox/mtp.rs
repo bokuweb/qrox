@@ -120,13 +120,40 @@ fn gap_setting(key: &str) -> io::Result<f32> {
     })
 }
 
+fn inverse_rms(x: &[f32]) -> f32 {
+    let mean = x.iter().map(|v| (*v * *v) as f64).sum::<f64>() / x.len() as f64;
+    (mean as f32 + 1e-6).sqrt().recip()
+}
+
 fn norm(x: &mut [f32], w: &[f32]) {
     assert_eq!(x.len(), w.len());
-    let mean = x.iter().map(|v| (*v * *v) as f64).sum::<f64>() / x.len() as f64;
-    let inv = (mean as f32 + 1e-6).sqrt().recip();
+    let inv = inverse_rms(x);
     for (v, w) in x.iter_mut().zip(w) {
         *v *= inv * w;
     }
+}
+
+// Preserve the four [token, stream] columns expected by the projection.
+// Normalize all four residual streams with one RMS, even when quantizing
+// them a block at a time. Only the quantized token needs to be repeated.
+fn shared_input(token: &[f32; H], previous: &Residual, enorm: &[f32], hnorm: &[f32]) -> Vec<q8::Block> {
+    fn append(out: &mut Vec<q8::Block>, x: &[f32], w: &[f32], inv: f32) {
+        for (v, scale) in x.chunks_exact(32).zip(w.chunks_exact(32)) {
+            let block = std::array::from_fn(|i| v[i] * (inv * scale[i]));
+            out.push(crate::shared::quant(&block));
+        }
+    }
+    assert_eq!((enorm.len(), hnorm.len()), (H, 4 * H));
+    let mut q = Vec::with_capacity(8 * H / 32);
+    append(&mut q, token, enorm, inverse_rms(token));
+    let inv = inverse_rms(previous.as_flattened());
+    for (i, stream) in previous.iter().enumerate() {
+        if i != 0 {
+            q.extend_from_within(..H / 32);
+        }
+        append(&mut q, stream, &hnorm[i * H..(i + 1) * H], inv);
+    }
+    q
 }
 
 impl Weights {
@@ -225,6 +252,18 @@ impl Weights {
             }
         }
         assert_eq!(tokens.len(), previous.len());
+        let mut out = vec![[[0.; H]; 4]; tokens.len()];
+        if self.share_token && tokens.len() == 1 {
+            let q = shared_input(&tokens[0], &previous[0], &self.enorm, &self.hnorm);
+            let mut y = vec![[0.; 4]; H];
+            assert!(crate::parallel::mtp_projection(&self.project.blocks, &q, &mut y));
+            for (i, row) in out[0].iter_mut().enumerate() {
+                for (dst, v) in row.iter_mut().zip(&y) {
+                    *dst = v[i];
+                }
+            }
+            return out;
+        }
         let mut x = Vec::with_capacity(tokens.len() * 8 * H);
         for (token, h) in tokens.iter().zip(previous) {
             let mut e = *token;
@@ -235,26 +274,6 @@ impl Weights {
                 x.extend_from_slice(&e);
                 x.extend_from_slice(stream);
             }
-        }
-        let mut out = vec![[[0.; H]; 4]; tokens.len()];
-        if self.share_token && tokens.len() == 1 {
-            let mut q = Vec::with_capacity(512);
-            for stream in x.chunks_exact(2 * H) {
-                if q.is_empty() {
-                    q.extend(stream[..H].as_chunks::<32>().0.iter().map(crate::shared::quant));
-                } else {
-                    q.extend_from_within(..64);
-                }
-                q.extend(stream[H..].as_chunks::<32>().0.iter().map(crate::shared::quant));
-            }
-            let mut y = vec![[0.; 4]; H];
-            assert!(crate::parallel::mtp_projection(&self.project.blocks, &q, &mut y));
-            for (i, row) in out[0].iter_mut().enumerate() {
-                for (dst, v) in row.iter_mut().zip(&y) {
-                    *dst = v[i];
-                }
-            }
-            return out;
         }
         for (x, rows) in x
             .chunks(6 * 2 * H)
@@ -1011,6 +1030,48 @@ mod tests {
         let norm: f64 = expected.iter().map(|&v| square(v)).sum();
         let relative = (error / norm).sqrt();
         assert!(norm > 0. && relative < 0.03, "relative error {relative}");
+    }
+
+    #[test]
+    fn shared_input_matches_materialized_columns() {
+        let mut g = Random(19);
+        let token = std::array::from_fn(|_| g.next());
+        let previous = g.residual();
+        let enorm: Vec<_> = (0..H).map(|_| g.next()).collect();
+        let hnorm: Vec<_> = (0..4 * H).map(|_| g.next()).collect();
+        let reference = || {
+            let mut e = token;
+            norm(&mut e, &enorm);
+            let mut h = previous.as_flattened().to_vec();
+            norm(&mut h, &hnorm);
+            let mut x = Vec::with_capacity(8 * H);
+            for stream in h.chunks_exact(H) {
+                x.extend_from_slice(&e);
+                x.extend_from_slice(stream);
+            }
+            let mut q = Vec::with_capacity(512);
+            for stream in x.chunks_exact(2 * H) {
+                if q.is_empty() {
+                    q.extend(stream[..H].as_chunks::<32>().0.iter().map(crate::shared::quant));
+                } else {
+                    q.extend_from_within(..64);
+                }
+                q.extend(stream[H..].as_chunks::<32>().0.iter().map(crate::shared::quant));
+            }
+            q
+        };
+        let direct = || shared_input(&token, &previous, &enorm, &hnorm);
+        assert!(reference() == direct());
+        if let Ok(count) = std::env::var("QROX_MTP_PREP_ITERS") {
+            let count = count.parse::<usize>().unwrap();
+            for old in [true, false, false, true] {
+                let t = Instant::now();
+                for _ in 0..count {
+                    std::hint::black_box(if old { reference() } else { direct() });
+                }
+                eprintln!("materialized={old} ns_per_row={}", t.elapsed().as_nanos() / count as u128);
+            }
+        }
     }
 
     // Unquantized activations, following the MTP graph of llama.cpp.

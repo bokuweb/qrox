@@ -104,6 +104,17 @@ fn simulate(rows: &[Row], cap: usize, extend: f32, keep: f32) -> Stats {
 // Add only the second ranked child of the root, without descendants.
 // No lookahead: the decision uses only the root's shortlist probability.
 fn simulate_leaf(rows: &[Row], cap: usize, extend: f32, keep: f32, threshold: f32) -> Stats {
+    simulate_policy(rows, cap, extend, keep, threshold, 0.)
+}
+
+fn simulate_policy(
+    rows: &[Row],
+    cap: usize,
+    extend: f32,
+    keep: f32,
+    threshold: f32,
+    first: f32,
+) -> Stats {
     let mut stats = Stats::default();
     let mut pos = 0;
     while pos < rows.len() {
@@ -111,7 +122,8 @@ fn simulate_leaf(rows: &[Row], cap: usize, extend: f32, keep: f32, threshold: f3
         let mut live = 0;
         for &mass in row.prefix.iter().take(cap.min(rows.len() - pos - 1)) {
             stats.scored += 1;
-            if live > 0 && mass < keep {
+            let minimum = if live == 0 { first } else { keep };
+            if mass < minimum {
                 break;
             }
             live += 1;
@@ -135,6 +147,36 @@ fn simulate_leaf(rows: &[Row], cap: usize, extend: f32, keep: f32, threshold: f3
     stats
 }
 
+// Tune only on the calibration trace. Replay the chosen thresholds unchanged
+// on held-out prompts. The final bonus and discarded draft steps still count.
+fn tune_tail(
+    rows: &[Row],
+    first: u8,
+    widths: &[f64; 6],
+    draft: f64,
+    recovery: f64,
+) -> (f64, u8, u8) {
+    let mut best = (f64::INFINITY, 95, 80);
+    for extend in (50..=100u8).step_by(5) {
+        for keep in (30..=extend.min(95)).step_by(5) {
+            let stats = simulate_policy(
+                rows,
+                5,
+                f32::from(extend) / 100.,
+                f32::from(keep) / 100.,
+                0.,
+                f32::from(first) / 100.,
+            );
+            let cost = stats.cost(widths, draft, recovery);
+            // Break cost ties in favor of higher thresholds.
+            if cost <= best.0 {
+                best = (cost, extend, keep);
+            }
+        }
+    }
+    best
+}
+
 fn main() {
     let mut rows = vec![];
     for line in io::stdin().lock().lines().map(Result::unwrap) {
@@ -156,6 +198,15 @@ fn main() {
             branch_oracle(&rows, 5, width)
         );
     }
+    let tune = std::env::var("QROX_SHADOW_TUNE").as_deref() == Ok("1");
+    let replay = std::env::var("QROX_SHADOW_REPLAY").ok();
+    if tune || replay.is_some() {
+        assert!(
+            std::env::var_os("QROX_SHADOW_WIDTH_MS").is_some()
+                && std::env::var_os("QROX_SHADOW_COST_MS").is_some(),
+            "calibration and replay require width and draft/recovery costs"
+        );
+    }
     if let Some(arg) = std::env::var_os("QROX_SHADOW_WIDTH_MS") {
         let ms: [f64; 6] = arg
             .to_str()
@@ -170,6 +221,37 @@ fn main() {
             let (draft, recovery) = costs.split_once(',').expect("draft,recovery");
             let [draft, recovery] = [draft, recovery].map(|s| s.parse::<f64>().unwrap());
             assert!([draft, recovery].iter().all(|x| x.is_finite() && *x >= 0.));
+            if tune {
+                let (cost, extend, keep, first) = (0..=100)
+                    .step_by(5)
+                    .map(|first| {
+                        let (cost, extend, keep) = tune_tail(&rows, first, &ms, draft, recovery);
+                        (cost, extend, keep, first)
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .unwrap();
+                println!("calibration_cap=5 first={first} extend={extend} keep={keep} simulated_ms={cost:.2}");
+            }
+            if let Some(pair) = replay {
+                let [first, extend, keep]: [u8; 3] = pair
+                    .split(',')
+                    .map(|s| s.parse().unwrap())
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .expect("first,extend,keep");
+                assert!(first <= 100);
+                assert!(keep <= extend && (1..=100).contains(&extend));
+                let stats = simulate_policy(
+                    &rows,
+                    5,
+                    f32::from(extend) / 100.,
+                    f32::from(keep) / 100.,
+                    0.,
+                    f32::from(first) / 100.,
+                );
+                let cost = stats.cost(&ms, draft, recovery);
+                println!("tail_cap=5 first={first} extend={extend} keep={keep} simulated_ms={cost:.2} {stats:?}");
+            }
             for (cap, fork) in [(0, 0), (1, 0), (2, 0), (2, 75), (3, 0), (4, 0), (5, 0)] {
                 let stats = simulate_leaf(&rows, cap, 0.95, 0.80, fork as f32 / 100.);
                 let cost = stats.cost(&ms, draft, recovery);
@@ -213,6 +295,25 @@ mod tests {
                 prefix: vec![1.; 5.min(hits.len() - i)],
             })
             .collect()
+    }
+
+    #[test]
+    fn bypass_charges_draft_and_scalar_even_on_a_would_be_hit() {
+        let mut trace = rows(&[1, 0]);
+        trace[0].prefix = vec![0.49];
+        let stats = simulate_policy(&trace, 5, 0.95, 0.55, 0., 0.50);
+        assert_eq!((stats.scored, stats.columns, stats.rejected), (1, 2, 0));
+        assert_eq!(stats.cost(&[10., 14., 19., 23., 26., 29.], 2., 1.), 22.);
+    }
+
+    #[test]
+    fn calibration_charges_pruned_draft_without_charging_an_extra_column() {
+        let mut trace = rows(&[2, 0, 0]);
+        trace[0].prefix = vec![0.97, 0.57, 0.1];
+        let (cost, extend, keep) = tune_tail(&trace, 0, &[10., 14., 19., 23., 26., 29.], 2., 1.);
+        assert_eq!((cost, extend, keep), (23., 95, 55));
+        let (cost, _, _) = tune_tail(&trace, 0, &[10., 14., 30., 40., 50., 60.], 2., 1.);
+        assert_eq!(cost, 26.);
     }
 
     #[test]
