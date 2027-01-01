@@ -21,6 +21,7 @@ thread_local! {
     pub(super) static JOIN_BA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static BA_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SHIFT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DIRECT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_PROFILE: std::cell::Cell<Option<[(usize, std::time::Duration); 5]>> =
         const { std::cell::Cell::new(None) };
@@ -41,6 +42,7 @@ const EPS: f32 = 1e-6;
 ))]
 #[derive(Default)]
 struct Projections {
+    shifted: [Vec<qrox::q8::packed::Shift16>; 2],
     pair_rows: usize,
     pair_lanes: bool,
     six: usize,
@@ -168,6 +170,25 @@ impl Layer {
             }
         }
         released
+    }
+    #[cfg(all(
+        feature = "runtime",
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    pub(super) fn prepare_shifted(&mut self) -> usize {
+        use qrox::q8::packed::Shift16;
+        use rayon::prelude::*;
+        for (dst, src) in self.stripes.shifted.iter_mut().zip([&self.qkvz.blocks, &self.out.blocks]) {
+            if dst.is_empty() {
+                assert_eq!(src.len() % 16, 0);
+                *dst = src.par_chunks_exact(16).map(Shift16::pack).collect();
+            }
+        }
+        self.stripes.shifted.iter().map(|v| std::mem::size_of_val(v.as_slice())).sum()
     }
     #[cfg(all(
         feature = "runtime",
@@ -1964,6 +1985,17 @@ impl Layer {
                 if self.direct_prefix(live) {
                     if live == 2 && PAIR_PROFILE.get().is_some() {
                         DIRECT_CALLS.set(DIRECT_CALLS.get() + 1);
+                    }
+                    #[cfg(all(
+                        target_arch = "x86_64", target_feature = "avx512vnni",
+                        target_feature = "avx512vl", target_feature = "f16c", target_feature = "fma"
+                    ))]
+                    if live == 2 && crate::parallel::GDN_PAIR_ROWS.get() == 564 {
+                        let packed = &self.stripes.shifted[usize::from(!input)];
+                        if !packed.is_empty() {
+                            if PAIR_PROFILE.get().is_some() { SHIFT_CALLS.set(SHIFT_CALLS.get() + 1); }
+                            return crate::panel::shifted_pair(packed, x, y, input);
+                        }
                     }
                     return crate::parallel::project_prefix(w, x, y, live);
                 }

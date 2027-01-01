@@ -1208,20 +1208,32 @@ pub mod packed {
 
     // Sixteen 32-byte VNNI vectors and one cache line of expanded scales.
     // Pack only once so projection timing includes activation prep, not model load.
-    #[cfg(all(test, target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     #[repr(C, align(64))]
-    struct Shift16 {
+    pub struct Shift16 {
         values: [[u8; 32]; 16],
         scales: [f32; 16],
     }
 
-    #[cfg(all(test, target_arch = "x86_64"))]
-    fn shifted_rows<const R: usize>(w: &[Shift16], p: &[Dual], out: &mut [[f32; 6]]) {
+    #[cfg(target_arch = "x86_64")]
+    impl Shift16 {
+        pub fn pack(g: &[Block]) -> Self {
+            assert_eq!(g.len(), 16);
+            Self {
+                values: core::array::from_fn(|i| g[i].values.map(|v| v as u8 ^ 128)),
+                scales: core::array::from_fn(|i| g[i].factor()),
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn shifted_rows<const R: usize>(w: &[Shift16], p: &[Dual], out: &mut [[f32; 6]]) {
         use core::arch::x86_64::*;
+        const { assert!(matches!(R, 1 | 2 | 4)) }
         let n = p.len() / 16;
         assert!(n > 0 && n * 16 == p.len());
         assert_eq!(out.len() % R, 0);
-        assert_eq!(w.len(), n * out.len());
+        assert_eq!(Some(w.len()), n.checked_mul(out.len()));
         for (tile, dst) in w.chunks_exact(n * R).zip(out.chunks_exact_mut(R)) {
             // Each Dual is aligned to 64 and holds 16 lanes of each operand.
             // tile contains R complete rows of n groups of 16 vectors.
@@ -1265,10 +1277,7 @@ pub mod packed {
                 }).collect::<Vec<_>>()
             };
             let w = blocks(n * rows, 97);
-            let shifted: Vec<_> = w.chunks_exact(16).map(|g| Shift16 {
-                values: core::array::from_fn(|i| g[i].values.map(|v| v as u8 ^ 128)),
-                scales: core::array::from_fn(|i| g[i].factor()),
-            }).collect();
+            let shifted: Vec<_> = w.chunks_exact(16).map(Shift16::pack).collect();
             assert_eq!(core::mem::size_of::<Shift16>(), 576);
             let x = blocks(n * 2, 31);
             let mut reference = vec![[17.; 6]; rows];

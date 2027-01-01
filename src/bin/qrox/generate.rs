@@ -790,7 +790,7 @@ pub fn run(
         .map(|v| match v {
             "0" => Ok(0),
             "1" | "2" | "4" | "8" | "11" | "12" | "14" | "32" | "52" | "64" | "71" | "72" | "74" | "81" | "82" | "84"
-            | "91" | "256" | "512" | "513" | "514" | "521" | "522" | "524" | "534" | "544"
+            | "91" | "256" | "512" | "513" | "514" | "521" | "522" | "524" | "534" | "544" | "564"
                 if NATIVE_VNNI =>
             {
                 v.parse().map_err(|_| invalid())
@@ -2151,6 +2151,7 @@ pub fn run(
             gdn::JOIN_BA.set(join_ba);
             gdn::BA_JOINS.set(0);
             gdn::DIRECT_CALLS.set(0);
+            gdn::SHIFT_CALLS.set(0);
             gdn::PAIR_REUSES.set(0);
             gdn::PAIR_PROFILE.set(pair_profile.then(Default::default));
             crate::parallel::GDN_ZMM4.set(zmm4);
@@ -2584,6 +2585,9 @@ pub fn run(
         }
         let gdn16 = panel6 || gdn_stripes[round % gdn_stripes.len()];
         let out16 = gdn_outputs[round % gdn_outputs.len()];
+        if pair_rows == 564 && (gdn16 || out16 || packed_prefix) {
+            return Err(invalid());
+        }
         if six && !panel6 && (gdn16 || out16) {
             return Err(invalid());
         }
@@ -2625,6 +2629,13 @@ pub fn run(
                 );
             }
             let start = Instant::now();
+            if pair_rows == 564 {
+                let bytes: usize = pool.install(|| model.layers.iter_mut().map(|layer| match layer {
+                    Block::Gdn(m) => m.attn.prepare_shifted(),
+                    Block::Qsa(_) => 0,
+                }).sum());
+                println!("gdn_shift_bytes={bytes} gdn_shift_setup_ms={:.3}", start.elapsed().as_secs_f64() * 1e3);
+            }
             let (bytes, released) = pool.install(|| {
                 let mut bytes = 0;
                 let mut released = 0;
@@ -2809,6 +2820,10 @@ pub fn run(
                 tc.as_secs_f64() * 1e3
             );
             println!("gdn_fixed_two={fixed_two} state_calls={ns} state_ms={:.3}", ts.as_secs_f64() * 1e3);
+            if pair_rows == 564 {
+                let shifted: usize = pool.broadcast(|_| gdn::SHIFT_CALLS.take()).iter().sum();
+                println!("gdn_shift_calls={shifted}");
+            }
             println!(
                 "gdn_pair_rows={pair_rows} input_calls={ni} output_calls={no} direct_calls={direct} input_ms={:.3} output_ms={:.3}",
                 ti.as_secs_f64() * 1e3, to.as_secs_f64() * 1e3

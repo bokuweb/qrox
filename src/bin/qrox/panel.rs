@@ -195,3 +195,34 @@ fn panel_pair_matches_raw_prefix() {
     check::<64>();
     check::<128>();
 }
+
+// QKVZ and output favor different row counts on EPYC. Keep the same task
+// boundaries as raw Q8 projection and prepare the two inputs once per layer.
+pub(super) fn shifted_pair(
+    w: &[qrox::q8::packed::Shift16],
+    x: &[qrox::q8::Block],
+    y: &mut [[f32; 6]],
+    input: bool,
+) {
+    use qrox::q8::packed::{dual, shifted_rows};
+    use rayon::prelude::*;
+    let width = if input { 64 } else { 128 };
+    let groups = width / 16;
+    assert_eq!(w.len(), y.len() * groups);
+    assert_eq!(y.len() % 4, 0);
+    let p: Vec<_> = dual(&x[..2 * width]).collect();
+    let run = |(tile, dst): (&[_], &mut [[f32; 6]])| {
+        if input {
+            shifted_rows::<1>(tile, &p, dst);
+        } else {
+            shifted_rows::<4>(tile, &p, dst);
+        }
+    };
+    if crate::parallel::active() {
+        let tasks = rayon::current_num_threads() * crate::parallel::Q8_TASKS.get();
+        let chunk = y.len().div_ceil(tasks).next_multiple_of(8);
+        w.par_chunks(chunk * groups).zip_eq(y.par_chunks_mut(chunk)).for_each(run);
+    } else {
+        run((w, y));
+    }
+}

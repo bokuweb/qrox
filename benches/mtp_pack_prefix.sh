@@ -62,7 +62,7 @@ elif [[ ${QROX_COMPARE_Q8_BIAS:-0} == 1 ]]; then
   export QROX_Q8_BIAS=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_SIGN_ROWS:-0} == 1 ]]; then
   sign_mode=${QROX_SIGN_MODE:-12}
-  [[ $sign_mode == 11 || $sign_mode == 12 || $sign_mode == 14 || $sign_mode == 32 || $sign_mode == 52 || $sign_mode == 64 || $sign_mode == 524 || $sign_mode == 534 || $sign_mode == 544 ]] || exit 2
+  [[ $sign_mode == 11 || $sign_mode == 12 || $sign_mode == 14 || $sign_mode == 32 || $sign_mode == 52 || $sign_mode == 64 || $sign_mode == 524 || $sign_mode == 534 || $sign_mode == 544 || $sign_mode == 564 ]] || exit 2
   export QROX_GDN_PAIR_ROWS=${QROX_PACK_PREFIX//1/$sign_mode} QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_JOIN_BA:-0} == 1 ]]; then
   export QROX_GDN_JOIN_BA=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
@@ -212,6 +212,7 @@ BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["Q
     split($1,tc,"="); split($2,tu,"="); split($3,ts,"="); split($4,td,"=")
     if (tc[2]+0<=0 || tu[2]+0<=0 || td[2]+0>ts[2]+0 || ts[2]+0>tu[2]+0) bad=1
 }
+/^gdn_shift_calls=/ { split($1,sc,"="); shifted=sc[2] }
 /^gdn_pair_rows=/ {
     split($2,i,"="); split($3,o,"="); split($4,d,"=")
     # Forced width three can leave no two-position GDN work.
@@ -220,6 +221,8 @@ BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["Q
         next
     }
     if (!i[2] || !o[2] || d[2]!=i[2]+o[2]) bad=1
+    if ($1=="gdn_pair_rows=564" && shifted!=d[2]) bad=1
+    shifted=0
     if (ENVIRON["QROX_COMPARE_JOIN_BA"]==1 && (bj!=pairs+1 || joins[2]+0!=ba[bj]*i[2])) bad=1
     if (ENVIRON["QROX_COMPARE_SIGN_ROWS"]==1 && $1!=("gdn_pair_rows=" sign_rows[pairs+1])) bad=1
     pairs++

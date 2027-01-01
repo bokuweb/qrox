@@ -59,9 +59,9 @@ on:
         type: boolean
         default: false
       sign_rows:
-        description: AMD GDN pair kernel (11 packed signed, 12/14 signed VNNI, 32 next-row prefetch, 524/534 eight rows with separate/grouped scales, 544 fixed stride)
+        description: AMD GDN pair kernel (11 packed signed, 12/14 signed VNNI, 32 next-row prefetch, 524/534 eight rows with separate/grouped scales, 544 fixed stride, 564 prebiased Q8)
         type: choice
-        options: ['0', '11', '12', '14', '32', '524', '534', '544']
+        options: ['0', '11', '12', '14', '32', '524', '534', '544', '564']
         default: '0'
       join_ba:
         description: Overlap the two-position BA and QKVZ projections
@@ -251,7 +251,7 @@ jobs:
               echo "::notice::Sign rows require AMD EPYC with AVX-512 VNNI"
               exit 0
             fi
-            if [[ "$QROX_SIGN_MODE" == 544 ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+            if [[ "$QROX_SIGN_MODE" == 544 || "$QROX_SIGN_MODE" == 564 ]] && ! grep -q 'AMD EPYC' /proc/cpuinfo; then
               echo "::notice::Fixed stride benchmark requires AMD EPYC"
               exit 0
             fi

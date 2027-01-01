@@ -1334,6 +1334,8 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             32 => q8::pair_prefix_prefetch,
             52 => q8::pair_prefix_wide,
             64 => q8::pair_prefix_fixed,
+            // BA and any unprepared matrices retain the ordinary projection.
+            564 => q8::matvec_prefix::<2, 6>,
             91 if width.is_multiple_of(2) => {
                 let pairs: Vec<_> = q8::packed::adjacent(inputs).collect();
                 assert!(split(w, &pairs, out, width, q8::packed::adjacent_prefix));
