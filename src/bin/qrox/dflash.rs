@@ -154,7 +154,7 @@ pub(super) fn draft_pages(prefix: usize, history: &[u64]) -> Option<Vec<usize>> 
 
 pub(super) struct Weights {
     layers: Vec<Layer>,
-    panel_enabled: bool,
+    pub(super) panel_enabled: bool,
     fc: Matrix,
     hn: Vec<f32>,
     norm: Vec<f32>,
@@ -1347,6 +1347,7 @@ mod tests {
                 w.sparse = true;
                 let mut state = State::new(first - 1);
                 let mut short = State::new(first - 1);
+                let mut observations = Vec::new();
                 let mut hist = [0usize; 6];
                 let mut miss = [0usize; 4];
                 let mut next = first - 1;
@@ -1367,6 +1368,7 @@ mod tests {
                     assert!(state.kv == short.kv);
                     let gold = &ids[pos + 1..pos + 6];
                     let n = draft.iter().zip(gold).take_while(|(a, b)| a == b).count();
+                    observations.push((n, full_margins));
                     hist[n] += 1;
                     if n < 5 {
                         let rank = state.ranks[n].iter().position(|&id| id == gold[n]);
@@ -1379,6 +1381,24 @@ mod tests {
                     }
                 }
                 eprintln!("vocab={vocab} matches={hist:?} miss_rank_2_34_516_other={miss:?} rounds={rounds} committed={tokens} mean={:.3}", tokens as f64 / rounds as f64);
+                // Stop all policies at exactly the same output length.
+                for mode in ["trim", "short", "adaptive"] {
+                    let mut policy = DraftWidth::default();
+                    let (mut cursor, mut calls, mut small, mut verified) = (0, 0, 0, 0);
+                    while cursor < observations.len() {
+                        let (matches, margins) = observations[cursor];
+                        let narrow = mode == "short" || (mode == "adaptive" && policy.short());
+                        let cap = if narrow { 3 } else { 6 };
+                        let live = draft_live(margins, cap.min(observations.len() - cursor));
+                        let advance = (matches + 1).min(live);
+                        policy.observe(advance);
+                        cursor += advance;
+                        verified += live;
+                        calls += 1;
+                        small += usize::from(narrow);
+                    }
+                    eprintln!("mode={mode} tokens={cursor} calls={calls} short={small} verified={verified}");
+                }
                 state.report();
                 short.report();
             }

@@ -229,6 +229,7 @@ struct Execution {
     dflash_cap2: bool,
     dflash_cap3: bool,
     dflash_prefix3: bool,
+    dflash_adaptive_width: bool,
     trim_head: bool,
     trim_head_mix: bool,
     reject_head: bool,
@@ -1086,6 +1087,7 @@ pub fn run(
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let dflash_cap2 = flags("QROX_DFLASH_CAP2", "0")?;
     let dflash_prefix3 = flags("QROX_DFLASH_PREFIX3", "0")?;
+    let dflash_adaptive_width = flags("QROX_DFLASH_ADAPTIVE_WIDTH", "0")?;
     let dflash_cap3 = flags("QROX_DFLASH_CAP3", "0")?;
     let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
     let skip_weak_first = flags("QROX_DFLASH_SKIP_FIRST", "0")?;
@@ -2049,6 +2051,7 @@ pub fn run(
             trim_draft: trim_draft[round % trim_draft.len()],
             dflash_cap2: mtp == 0 && learned && dflash_cap2[round % dflash_cap2.len()],
             dflash_prefix3: mtp == 0 && learned && dflash_prefix3[round % dflash_prefix3.len()],
+            dflash_adaptive_width: mtp == 0 && learned && dflash_adaptive_width[round % dflash_adaptive_width.len()],
             dflash_cap3: mtp == 0 && learned && dflash_cap3[round % dflash_cap3.len()],
             verify_live: 6,
             live_gdn: live_gdn[round % live_gdn.len()],
@@ -4553,6 +4556,31 @@ fn flash_slots_bounds_correction_and_tail() {
     assert_eq!(flash_slots(&ids, &[1, 2], 6), 2);
     assert_eq!(flash_slots(&ids, &[1, 2, 3, 4, 5, 6], 6), 6);
     assert_eq!(flash_slots(&ids, &ids, 4), 4);
+}
+
+// Two low-yield passes trigger a smaller draft. Two accepted guesses
+// (plus the target token) immediately reopen the full window.
+#[derive(Default)]
+struct DraftWidth(u8);
+
+impl DraftWidth {
+    fn short(&self) -> bool {
+        self.0 >= 2
+    }
+
+    fn observe(&mut self, committed: usize) {
+        self.0 = if committed >= 3 { 0 } else { (self.0 + 1).min(2) };
+    }
+}
+
+#[test]
+fn draft_width_recovers_after_two_matches() {
+    let mut policy = DraftWidth::default();
+    for (advance, expected) in [(2, false), (6, false), (1, false), (2, true),
+        (1, true), (3, false), (1, false)] {
+        policy.observe(advance);
+        assert_eq!(policy.short(), expected);
+    }
 }
 
 // Position i of the target scores guess i. Keep that position to
@@ -7602,6 +7630,14 @@ impl Model {
         let mut learned_resume = 0;
         let mut pause = LearnedPause::default();
         let mut skipped = 0;
+        let mut width_policy = DraftWidth::default();
+        if execution.dflash_adaptive_width && (N != 1 || execution.bridge
+            || !execution.trim_draft || !execution.grouped || !crate::parallel::active()
+            || execution.dflash_prefix3 || execution.dflash_cap2 || execution.dflash_cap3
+            || self.drafter.as_ref().is_none_or(|w| w.panel_enabled))
+        {
+            return Err(invalid());
+        }
         let mut flash_trace = Vec::new();
         let trace = std::env::var("QROX_DRAFT_TRACE").as_deref() == Ok("1");
         let mut resume = prompt + if guard { 3 } else { 0 };
@@ -7766,6 +7802,7 @@ impl Model {
             let mut mtp_cost_index = None;
             let mut proposal_elapsed = Duration::ZERO;
             let mut margins = [0.; 5];
+            let mut short_draft = execution.dflash_prefix3;
             let mut flash_ids = None;
             let mut budget = 6;
             let mut budgets = [6; N];
@@ -8049,10 +8086,11 @@ impl Model {
                         } else if let (Some(state), Some(weights)) =
                             (draft.as_mut(), self.drafter.as_ref())
                         {
-                            let short = execution.dflash_prefix3;
+                            short_draft |= execution.dflash_adaptive_width && width_policy.short();
+                            let short = short_draft;
                             if short && (N != 1 || execution.bridge || !execution.trim_draft
                                 || !execution.grouped || !crate::parallel::active()
-                                || !(execution.dflash_cap2 || execution.dflash_cap3))
+                                || !(execution.dflash_cap2 || execution.dflash_cap3 || execution.dflash_adaptive_width))
                             {
                                 return Err(invalid());
                             }
@@ -8123,7 +8161,7 @@ impl Model {
                     if let Some(guesses) = predictions {
                         drafted += if learned_batch && execution.mtp > 0 {
                             mtp_depth
-                        } else if learned_batch && execution.dflash_prefix3 {
+                        } else if learned_batch && short_draft {
                             2
                         } else {
                             N * 5
@@ -8396,7 +8434,7 @@ impl Model {
             // Keep the normal six-wide causal attention and cache journal.
             // Only the FFN for the unreachable suffix can be elided. Limit
             // this mask to this pass so it cannot affect replay or prefill.
-            if learned_batch && execution.dflash_prefix3 && width != 6 {
+            if learned_batch && short_draft && width != 6 {
                 return Err(invalid());
             }
             let mut tile_execution = execution;
@@ -8412,7 +8450,7 @@ impl Model {
                 // the target computation and the number of commit slots.
                 let cap = if execution.dflash_cap2 {
                     budget.min(2)
-                } else if execution.dflash_cap3 {
+                } else if execution.dflash_cap3 || short_draft {
                     budget.min(3)
                 } else {
                     budget
@@ -8424,7 +8462,7 @@ impl Model {
                 }
             }
             if let Some(ids) = flash_ids {
-                let measured = if execution.dflash_prefix3 { full_budget.min(3) } else { full_budget };
+                let measured = if short_draft { full_budget.min(3) } else { full_budget };
                 flash_trace.push((pos + 1, ids, measured, budget));
             }
             // A short MTP draft only fills the leading columns. The others hold
@@ -8868,7 +8906,7 @@ impl Model {
                         accepted += matched;
                     }
                 }
-                if learned_batch && execution.dflash_prefix3 {
+                if learned_batch && short_draft {
                     // A padding ID may equal the verified bonus by chance.
                     accepted = accepted_before + (accepted - accepted_before).min(2);
                 }
@@ -9104,6 +9142,9 @@ impl Model {
                     }
                 }
                 report_batch(recovery_elapsed);
+                if learned_batch && execution.dflash_adaptive_width {
+                    width_policy.observe(advance);
+                }
                 if learned_batch && execution.adaptive_mtp && mtp.is_some() {
                     mtp_limit = next_mtp_depth(mtp_depth, execution.mtp, advance);
                     learned_resume = pos + mtp_rest(&mut mtp_credit, &mut pause, advance);
