@@ -90,11 +90,14 @@ jobs:
           fi
           if [[ "$QROX_SIGN_MODE" != 0 ]]; then
             [[ "${{ inputs.first_window }}" != true && "${{ inputs.single_window }}" != true && "${{ inputs.weak_window }}" != true && "${{ inputs.unroll_head }}" != true && "${{ inputs.join_ba }}" != true ]] || exit 2
-            if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
+            if ! grep -qw avx512_vnni /proc/cpuinfo; then
               echo "::notice::Sign rows require AMD EPYC with AVX-512 VNNI"
               exit 0
             fi
             cargo test --locked --release --lib six_matches_independent_columns
+            if ! grep -q "AMD EPYC" /proc/cpuinfo; then
+              echo "::notice::Sign rows require AMD EPYC for timing"
+            fi
             exit 0
           fi
           if [[ "${{ inputs.single_window }}" == true ]]; then
