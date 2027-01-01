@@ -1843,6 +1843,38 @@ pub fn mtp_projection(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 4]]) 
     true
 }
 
+/// One scale conversion per activation block, shared across all workers.
+/// GDN uses 64 blocks per input row and 128 per output row.
+pub struct PrefixPair<'a, const B: usize> {
+    inputs: &'a [[Block; B]; 2],
+    scales: [[f32; B]; 2],
+}
+
+impl<'a, const B: usize> PrefixPair<'a, B> {
+    pub fn prepare(inputs: &'a [Block]) -> Option<Self> {
+        if !matches!(B, 64 | 128) || inputs.len() != 2 * B {
+            return None;
+        }
+        let inputs: &[[Block; B]; 2] = inputs.as_chunks::<B>().0.try_into().ok()?;
+        let scales = inputs.each_ref().map(|row| core::array::from_fn(|i| row[i].factor()));
+        Some(Self { inputs, scales })
+    }
+
+    pub fn project(matrix: &[Block], prepared: &[Self], out: &mut [[f32; 6]]) -> bool {
+        let [pair] = prepared else { return false };
+        let (rows, tail) = matrix.as_chunks::<B>();
+        if !tail.is_empty() || rows.len() != out.len() {
+            return false;
+        }
+        for (w, dst) in rows.iter().zip(out) {
+            rows_impl::<2, _, true, false>(
+                pair.inputs.as_flattened(), w, &mut dst[..2], pair.scales.as_flattened(),
+            );
+        }
+        true
+    }
+}
+
 /// Decode activation scales once per worker chunk. Keep both 34-byte Q8
 /// streams in their original layout and retain the usual reduction order.
 pub fn scaled_prefix<const N: usize>(
@@ -1927,6 +1959,21 @@ fn fixed_pair_matches_dynamic_projection() {
         assert!(!pair_prefix_fixed(&w[1..], x, &mut actual));
         assert!(!pair_prefix_fixed(&w[width..], x, &mut actual));
         assert_eq!(actual, [[17.; 6]; 7]);
+        fn check<const B: usize>(w: &[Block], x: &[Block], expected: [[f32; 6]; 7]) {
+            assert!(PrefixPair::<B>::prepare(&x[1..]).is_none());
+            let pair = [PrefixPair::<B>::prepare(x).unwrap()];
+            let mut rows = [[17.; 6]; 7];
+            assert!(!PrefixPair::project(&w[1..], &pair, &mut rows));
+            assert!(!PrefixPair::project(&w[B..], &pair, &mut rows));
+            assert_eq!(rows, [[17.; 6]; 7]);
+            assert!(PrefixPair::project(w, &pair, &mut rows));
+            assert_eq!(rows.map(|r| r.map(f32::to_bits)), expected.map(|r| r.map(f32::to_bits)));
+        }
+        match width {
+            64 => check::<64>(w, x, expected),
+            128 => check::<128>(w, x, expected),
+            _ => assert!(PrefixPair::<5>::prepare(x).is_none()),
+        }
         assert!(pair_prefix_fixed(w, x, &mut actual));
         assert_eq!(actual.map(|r| r.map(f32::to_bits)), expected.map(|r| r.map(f32::to_bits)));
     }

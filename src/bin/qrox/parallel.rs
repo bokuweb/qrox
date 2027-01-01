@@ -111,6 +111,7 @@ thread_local! {
     pub static VERIFY_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(64)};
     pub static GDN_PAIR_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static PREFIX_UNROLL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static PREFIX_FIXED_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PREFIX_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PACK_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static GDN_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1280,6 +1281,13 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             let kernel = if live == 2 { q8::matvec_prefix::<2, 6> } else { q8::matvec_prefix::<3, 6> };
             assert!(split(w, inputs, out, width, kernel));
             return;
+        }
+        if live == 2 && PREFIX_FIXED_SCALES.get() && matches!(width, 64 | 128) {
+            fn run<const B: usize>(w: &[Block], x: &[Block], out: &mut [[f32; 6]]) {
+                let pair = q8::PrefixPair::<B>::prepare(x).unwrap();
+                assert!(split(w, &[pair], out, B, q8::PrefixPair::project));
+            }
+            return if width == 64 { run::<64>(w, inputs, out) } else { run::<128>(w, inputs, out) };
         }
         if PREFIX_SCALES.get() {
             let kernel = if live == 2 { q8::scaled_prefix::<2> } else { q8::scaled_prefix::<3> };

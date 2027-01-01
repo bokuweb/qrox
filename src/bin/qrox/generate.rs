@@ -1539,7 +1539,8 @@ pub fn run(
     let live_ple = flags("QROX_LIVE_PLE", pair)?;
     let prefix_unroll = flags("QROX_PREFIX_UNROLL", "0")? == [true];
     let prefix_scales = flags("QROX_PREFIX_SCALES", "0")? == [true];
-    if prefix_unroll && (prefix_scales || !NATIVE_VNNI) {
+    let fixed_scales = flags("QROX_PREFIX_FIXED_SCALES", "0")? == [true];
+    if prefix_unroll && (prefix_scales || !NATIVE_VNNI) || fixed_scales && !prefix_scales {
         return Err(invalid());
     }
     let pack_prefix = flags("QROX_PACK_PREFIX", "0")?;
@@ -1807,6 +1808,9 @@ pub fn run(
         println!("pack_prefix={packed_prefix}");
         println!("prefix_unroll={}", packed_prefix && prefix_unroll);
         println!("prefix_scales={}", packed_prefix && prefix_scales);
+        if fixed_scales && packed_prefix {
+            println!("prefix_fixed_scales=true");
+        }
         let prefix = packed_prefix || pair_rows != 0 || gdn_prefix[round % gdn_prefix.len()];
         if pair_rows != 0 && tail[0] != 0 {
             return Err(invalid());
@@ -2153,6 +2157,7 @@ pub fn run(
             crate::parallel::Q8_TASKS.set(tasks);
             crate::parallel::TAIL_ROWS.set(tail);
             crate::parallel::PREFIX_UNROLL.set(prefix_unroll);
+            crate::parallel::PREFIX_FIXED_SCALES.set(fixed_scales);
             crate::parallel::PREFIX_SCALES.set(prefix_scales);
             crate::parallel::PACK_PREFIX.set(packed_prefix);
             crate::parallel::GDN_PREFIX.set(prefix);

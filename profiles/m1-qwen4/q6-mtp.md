@@ -5100,3 +5100,35 @@ RAYON_NUM_THREADS=4 cargo test --release --locked --bin qrox profile_draft_exper
 合成測定では16組の異なる選択Expert重みを使い、32入力で全出力のビット一致を確認。
 32入力×8周を1試行としてABBA BAABで各4試行、FFN単体の中央値は
 470.46→415.02 µs（時間約11.8%減）。実モデルの生成倍率やAMDの測定値とは異なる。
+
+### GDNの2位置射影で倍率変換をワーカー間でも共有
+
+`QROX_PREFIX_FIXED_SCALES=1` は入力64ブロック、出力128ブロックの
+2位置投影だけを固定長化する。Q8入力の倍率をワーカー分割前にまとめて変換し、
+入力のバイト列は借用。3位置は従来のワーカー単位での変換を維持する。
+追加の重みコピーは不要。Zen 5向けのクロスビルドで固定長の両関数に
+vpdpbusd と vfmadd を確認した。AMDの実行時間は未測定。
+
+M1 Pro、UD-Q6_K実モデル、4スレッド、story 9入力80出力。プロセスごとに
+通常版を1回暖機し、各条件4回の中央値。GDNは2位置の入力と出力が各1020回。
+全18回で保存済み標準版の80 IDに一致。各回本体41回、採択は1段目31、2段目7。
+
+|試行|倍率変換|GDN入力 ms|GDN出力 ms|本体検証 ms|下書き ms|復元 ms|生成 tok/s|
+|---|---|---:|---:|---:|---:|---:|---:|
+|1|通常|387.61|154.83|3053.14|120.68|13.59|22.61|
+|1|固定長・共有|389.18|157.62|3080.16|121.99|13.61|22.43|
+|2|通常|390.42|157.93|3172.88|125.33|14.23|21.83|
+|2|ワーカーごと|382.34|154.21|3055.89|120.47|13.59|22.63|
+
+試行1は通常と固定長で各1回のdecodeにmajor faultが36930、1016回、
+他は0回。試行2は測定順を反転し、暖機後は全て0回。プロセス間で
+通常版の速度も異なる。固定長で改善を確認できず、既定は変更しない。
+
+```sh
+for fixed in 1 0; do
+  QROX_THREADS=4 QROX_QSA_FLASH_INPUTS=1 QROX_Q8_EVEN=1 \
+    QROX_PREFIX_SCALES=1 QROX_PREFIX_FIXED_SCALES=$fixed QROX_REVERSE=$((1-fixed)) \
+    QROX_EXPECT_IDS=profiles/m1-qwen4/story-q6-greedy80.ids \
+    bash benches/mtp_pack_prefix.sh "$gguf" profiles/m1-qwen4/story.ids
+done
+```
