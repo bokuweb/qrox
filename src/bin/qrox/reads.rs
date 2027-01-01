@@ -123,6 +123,20 @@ fn scalar_steps(log: &str) -> u64 {
     scalar
 }
 
+// Estimate logical matrix traffic, not physical bandwidth. The draft trunk
+// and KV cache are outside this accounting. Never charge prefill to decode.
+fn decode_rates(predicted: u64, target: u64, draft_head: u64, goal: f64) -> (f64, f64) {
+    assert!(predicted > 1 && goal.is_finite() && goal > 0.);
+    let gb = (target as f64 + draft_head as f64) / 1e9;
+    let per_token = gb / (predicted - 1) as f64;
+    (per_token, per_token * goal)
+}
+
+#[test]
+fn logical_rate_excludes_prefill_and_includes_draft_head() {
+    assert_eq!(decode_rates(5, 7_000_000_000, 1_000_000_000, 150.), (2., 300.));
+}
+
 #[test]
 fn scalar_steps_charge_bypasses_and_terminal_token() {
     for tail in [0, 1] {
@@ -180,6 +194,16 @@ fn profile_mtp_reads() {
             let r = measure(&format!("{pack}\n{input}"), groups);
             let target = r.fixed + r.experts + scalar * serial;
             let baseline = r.serial + scalar * serial;
+            if let Ok(value) = env::var("QROX_MTP_GOAL_TPS") {
+                let goal: f64 = value.parse().expect("invalid QROX_MTP_GOAL_TPS");
+                let predicted = number(row(run, "threads="), "predicted");
+                let (gb, rate) = decode_rates(predicted, target, r.draft_head, goal);
+                eprintln!(
+                    "{} round={} logical_gb_per_token={gb:.4} goal_tps={goal} logical_goal_gb_s={rate:.2}",
+                    path.display(),
+                    i + 1
+                );
+            }
             eprintln!(
                 "{} round={} scalar={scalar} target={target} baseline={baseline} {r:?}",
                 path.display(),
