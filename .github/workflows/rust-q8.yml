@@ -150,7 +150,7 @@ jobs:
             curl -fsSL --retry 3 --range 28229460064-28769804383 --max-filesize 540344320 \
               -o "$QROX_Q8_OUTPUT" 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf'
             echo "c0bd8d532ca57258b513c9319e69cbdb4e0c712213e18c830cceca0ce0b3d29b  $QROX_Q8_OUTPUT" | sha256sum -c -
-            cargo test --release --locked --bin qrox coarse::draft2 -- --include-ignored --nocapture --test-threads=1
+            cargo test --release --locked --bin qrox coarse::draft2 score_groups -- --include-ignored --nocapture --test-threads=1
             exit 0
           fi
           if [[ "$MTP_END" == true || "$MTP_TAIL_GAP" == true || "${{ inputs.mtp_experts }}" == true || "${{ inputs.mtp_suffix }}" == true || "${{ inputs.mtp_seed }}" == true || "${{ inputs.mtp_borrow }}" == true || "${{ inputs.mtp_gate2 }}" == true || "${{ inputs.mtp_panel2 }}" == true || "${{ inputs.mtp_first_gap }}" == true || "${{ inputs.mtp_ymm }}" == true || "${{ inputs.mtp_pair }}" == true || "${{ inputs.mtp_gap }}" == true || "${{ inputs.mtp_defaults }}" == true || "${{ inputs.mtp_gdn }}" == true || "${{ inputs.mtp_depth }}" == true || "${{ inputs.mtp_dual }}" == true || "${{ inputs.mtp_reads }}" == true || "${{ inputs.mtp_router }}" == true || "${{ inputs.mtp_ple }}" == true ]]; then

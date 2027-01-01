@@ -1647,7 +1647,7 @@ fn select_rows<const N: usize>(
     // A finite score that cannot improve its column needs no token ID.
     // Ordered comparisons send NaN and both infinities to the checked path.
     let mut pos = 0;
-    if N == 1 || N == 6 {
+    if matches!(N, 1 | 2 | 6) {
         while pos + 16 <= rows.len() {
             let group = &rows[pos..pos + 16];
             let mut skip = true;
@@ -1711,7 +1711,21 @@ fn score_groups_match_scalar() {
         }
     }
     run::<1>();
+    run::<2>();
     run::<6>();
+}
+
+#[cfg(test)]
+pub(crate) fn read_profile_blocks(path: std::ffi::OsString) -> Vec<Block> {
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(bytes.len() % (34 * 64), 0);
+    bytes
+        .chunks_exact(34)
+        .map(|b| Block {
+            scale: [b[0], b[1]],
+            values: std::array::from_fn(|i| b[i + 2] as i8),
+        })
+        .collect::<Vec<_>>()
 }
 
 #[test]
@@ -1726,12 +1740,18 @@ fn profile_score_groups() {
         let data: Vec<[f32; N]> = (0..248320)
             .map(|_| std::array::from_fn(|_| rand() as f32 + rand() as f32 / 256.))
             .collect();
-        let w: Vec<_> = (0..248320 * 64)
-            .map(|_| Block {
-                scale: [0, 60],
-                values: [rand(); 32],
-            })
-            .collect();
+        let w = if let Some(path) = std::env::var_os("QROX_Q8_OUTPUT") {
+            let blocks = read_profile_blocks(path);
+            assert_eq!(blocks.len(), data.len() * 64);
+            blocks
+        } else {
+            (0..248320 * 64)
+                .map(|_| Block {
+                    scale: [0, 60],
+                    values: [rand(); 32],
+                })
+                .collect()
+        };
         let x = &w[..64 * N];
         let kernel = single_kernel();
         for full in [false, true] {
@@ -1750,6 +1770,8 @@ fn profile_score_groups() {
                         let tile = &w[start * 64..(start + y.len()) * 64];
                         if N == 1 {
                             kernel(tile, x, y.as_flattened_mut())
+                        } else if N == 2 {
+                            q8::matvec_columns(tile, x, y)
                         } else {
                             q8::matvec6(tile, x, y.as_flattened_mut().as_chunks_mut::<6>().0)
                         }
@@ -1778,6 +1800,7 @@ fn profile_score_groups() {
         .unwrap()
         .install(|| {
             run::<1>();
+            run::<2>();
             run::<6>();
         });
 }

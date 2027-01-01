@@ -466,17 +466,7 @@ fn packed_scores_and_selection() {
 #[test]
 #[ignore = "requires QROX_Q8_OUTPUT, optional QROX_Q8_INPUTS"]
 fn profile_real_proposals() {
-    let read = |path: std::ffi::OsString| {
-        let bytes = std::fs::read(path).unwrap();
-        assert_eq!(bytes.len() % (34 * B), 0);
-        bytes
-            .chunks_exact(34)
-            .map(|b| Block {
-                scale: [b[0], b[1]],
-                values: std::array::from_fn(|i| b[i + 2] as i8),
-            })
-            .collect::<Vec<_>>()
-    };
+    use crate::parallel::read_profile_blocks as read;
     let w = read(std::env::var_os("QROX_Q8_OUTPUT").unwrap());
     assert_eq!(w.len(), 248320 * B);
     let inputs = if let Some(path) = std::env::var_os("QROX_Q8_INPUTS") {
