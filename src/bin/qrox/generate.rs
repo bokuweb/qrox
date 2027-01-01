@@ -418,7 +418,7 @@ fn single45_preserves_explicit_projections_and_unmeasured_widths() {
 
 // Only choose the measured four-worker layout for a fixed one-token draft.
 // An explicit split option keeps the old opt-in semantics for the entire group.
-const SPLIT_OPTIONS: [&str; 12] = [
+const SPLIT_OPTIONS: [&str; 13] = [
     "QROX_MTP_SPLIT",
     "QROX_MTP_GROUP_SPLIT",
     "QROX_MTP_STACK_PAIR",
@@ -429,6 +429,7 @@ const SPLIT_OPTIONS: [&str; 12] = [
     "QROX_MTP_Q6_TWO",
     "QROX_MTP_TUNED_PAIR",
     "QROX_MTP_SCALE_PAIR",
+    "QROX_MTP_EARLY_PAIR",
     "QROX_MTP_ALIGN_PAIR",
     "QROX_MTP_AHEAD_PAIR",
 ];
@@ -1193,6 +1194,7 @@ pub fn run(
     let triple_flags = flags("QROX_Q6_TRIPLE", "0")?;
     let tuned_flags = flags("QROX_MTP_TUNED_PAIR", "0")?;
     let scale_flags = flags("QROX_MTP_SCALE_PAIR", "0")?;
+    let early_flags = flags("QROX_MTP_EARLY_PAIR", "0")?;
     let align_flags = flags("QROX_MTP_ALIGN_PAIR", "0")?;
     let ahead_flags = flags("QROX_MTP_AHEAD_PAIR", "0")?;
     let gate_gfni_flags = flags("QROX_Q6_GFNI_GATE", "0")?;
@@ -1919,9 +1921,11 @@ pub fn run(
             && scale_flags[round % scale_flags.len()];
         let ahead_pair = tuned_pair && cfg!(all(target_arch = "x86_64", target_feature = "avx512vnni"))
             && ahead_flags[round % ahead_flags.len()];
+        let early_pair = tuned_pair && cfg!(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "gfni"))
+            && early_flags[round % early_flags.len()];
         let align_pair = tuned_pair && cfg!(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "gfni"))
             && align_flags[round % align_flags.len()];
-        if (ahead_pair && scale_pair) || (align_pair && (ahead_pair || scale_pair)) {
+        if [ahead_pair, scale_pair, align_pair, early_pair].into_iter().filter(|&on| on).count() > 1 {
             return Err(invalid());
         }
         let packed_gfni = cfg!(target_feature = "gfni") && !six && q6_blocks4
@@ -2084,9 +2088,11 @@ pub fn run(
             crate::moe::TRIPLE_CALLS.set(0);
             crate::moe::TUNED_PAIR.set(tuned_pair);
             crate::moe::SCALE_PAIR.set(scale_pair);
+            crate::moe::EARLY_PAIR.set(early_pair);
             crate::moe::ALIGN_PAIR.set(align_pair);
             crate::moe::AHEAD_PAIR.set(ahead_pair);
             crate::moe::TUNED_CALLS.set(0);
+            crate::moe::EARLY_CALLS.set(0);
             crate::moe::ALIGN_CALLS.set(0);
             crate::moe::AHEAD_CALLS.set(0);
             crate::moe::Q6_GFNI_CALLS.set(0);
@@ -2817,12 +2823,13 @@ pub fn run(
             let mut joins = 0;
             let mut borrowed = 0;
             let mut tuned_calls = 0;
+            let mut early_calls = 0;
             let mut align_calls = 0;
             let mut ahead_calls = 0;
             let mut triple_calls = 0;
             let mut packed_calls = [0usize; 2];
             let mut gfni_calls = 0;
-            for (counts, hits, recycled, joined, z, gfni, tuned, align, ahead, triples, packed) in pool.broadcast(|_| {
+            for (counts, hits, recycled, joined, z, gfni, tuned, align, early, ahead, triples, packed) in pool.broadcast(|_| {
                 (
                     gdn::PAIR_PROFILE.take().unwrap_or_default(),
                     gdn::DIRECT_CALLS.take(),
@@ -2831,6 +2838,7 @@ pub fn run(
                     gdn::BORROW_Z_CALLS.take(),
                     crate::moe::Q6_GFNI_CALLS.take(),
                     crate::moe::TUNED_CALLS.take(),
+                    crate::moe::EARLY_CALLS.take(),
                     crate::moe::ALIGN_CALLS.take(),
                     crate::moe::AHEAD_CALLS.take(),
                     crate::moe::TRIPLE_CALLS.take(),
@@ -2842,6 +2850,7 @@ pub fn run(
                 joins += joined;
                 borrowed += z;
                 tuned_calls += tuned;
+                early_calls += early;
                 align_calls += align;
                 ahead_calls += ahead;
                 triple_calls += triples;
@@ -2858,6 +2867,7 @@ pub fn run(
             println!("q6_tuned_triple={tuned_triple} calls={triple_calls}");
             println!("q6_tuned_pair={tuned_pair} calls={tuned_calls}");
             println!("q6_scale_pair={scale_pair}");
+            println!("q6_early_pair={early_pair} calls={early_calls}");
             println!("q6_align_pair={align_pair} calls={align_calls}");
             println!("q6_ahead_pair={ahead_pair} calls={ahead_calls}");
             println!("q6_gfni_gate={packed_gate}");

@@ -625,10 +625,12 @@ thread_local! {
     pub(super) static Q6_GFNI_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TUNED_TRIPLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TRIPLE_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub(super) static EARLY_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ALIGN_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static AHEAD_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SCALE_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TUNED_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static EARLY_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static ALIGN_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static AHEAD_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static TUNED_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -1096,6 +1098,10 @@ thread_local! {
 fn paired_q6<const K: usize>(w: &[u8], q: &[[Input; K]; 2], y: [&mut [f32]; 2]) -> bool {
     if TUNED_PAIR.get() {
         TUNED_CALLS.set(TUNED_CALLS.get() + 1);
+        if K == 8 && EARLY_PAIR.get() {
+            EARLY_CALLS.set(EARLY_CALLS.get() + 1);
+            return q6::matvec_early_gate_pair(w, q, y);
+        }
         if K == 8 && ALIGN_PAIR.get() {
             ALIGN_CALLS.set(ALIGN_CALLS.get() + 1);
             return q6::matvec_aligned_gate_pair(w, q, y);

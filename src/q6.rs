@@ -1428,6 +1428,15 @@ fn two_stream<
     }
 }
 
+/// Shared gate/up with independent signed zero-point products.
+pub fn matvec_early_gate_pair<const K: usize>(
+    w: &[u8], x: &[[Input; K]; 2], y: [&mut [f32]; 2],
+) -> bool {
+    K == 8 && two_stream::<K, 2, 4, 0, false, false, true, false, 0, 64, false, true>(
+        w, x.each_ref(), y,
+    )
+}
+
 pub fn matvec_aligned_gate_pair<const K: usize>(
     w: &[u8], x: &[[Input; K]; 2], y: [&mut [f32]; 2],
 ) -> bool {
