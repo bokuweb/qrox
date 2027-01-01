@@ -166,6 +166,11 @@ BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["Q
 }
 /^gdn_pair_rows=/ {
     split($2,i,"="); split($3,o,"="); split($4,d,"=")
+    # Forced width three can leave no two-position GDN work.
+    if (ENVIRON["QROX_COMPARE_TRIPLE"]==1 && $2=="input_calls=0" && $3=="output_calls=0" && $4=="direct_calls=0") {
+        pairs++
+        next
+    }
     if (!i[2] || !o[2] || d[2]!=i[2]+o[2]) bad=1
     if (ENVIRON["QROX_COMPARE_JOIN_BA"]==1 && (bj!=pairs+1 || joins[2]+0!=ba[bj]*i[2])) bad=1
     if (ENVIRON["QROX_COMPARE_SIGN_ROWS"]==1 && $1!=("gdn_pair_rows=" sign_rows[pairs+1])) bad=1
@@ -189,7 +194,8 @@ END {
         if (!skipped) print "No single-window bypasses, timing measures control overhead only"
     }
     exit (ENVIRON["QROX_COMPARE_WEAK_WINDOW"]==1 && w!=9) || (ENVIRON["QROX_COMPARE_UNROLL_HEAD"]==1 && head!=9) || (ENVIRON["QROX_COMPARE_FIRST_WINDOW"]==1 && window!=9) || (ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 && share!=9) || (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && gate!=9) || bad || n!=9 || ur!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
-    echo "greedy IDs, run order or direct GDN calls differ" >&2
+    echo "profile counters or run order differ" >&2
+    grep -E '^(q6_tuned_triple=|mtp_expert_width=|gdn_pair_rows=|mtp_outcome=)' "$log" >&2
     exit 1
 }
 if [[ ${QROX_COMPARE_LOW_WINDOW:-0} == 1 ]]; then
