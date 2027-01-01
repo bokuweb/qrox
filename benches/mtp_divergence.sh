@@ -35,7 +35,7 @@ case ${QROX_REPLAY_PREFILL:-} in
 esac
 export QROX_THREADS=${QROX_THREADS:-4} QROX_QSA_FLASH_INPUTS=1 QROX_PREFILL120=1
 export QROX_PREDICT=1 QROX_MMAP_Q8=1
-unset QROX_ISOLATE_LAYERS QROX_REPLAY_INJECT
+unset QROX_ISOLATE_LAYERS QROX_REPLAY_INJECT QROX_REPLAY_LAYERS
 kinds=(cumulative isolated)
 if [[ -n ${QROX_REPLAY_PREFILL:-} && $rows -gt $prompt ]]; then
     kinds+=(prompt decode)

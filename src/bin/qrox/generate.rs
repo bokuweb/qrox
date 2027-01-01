@@ -184,6 +184,7 @@ enum Block {
 struct Execution {
     replay_prefill: Option<usize>,
     replay_range: (usize, usize),
+    replay_layers: (usize, usize),
     grouped: bool,
     wide: bool,
     prefill120: bool,
@@ -529,6 +530,37 @@ fn automatic_live_only_for_profiled_mtp() {
     }
     assert_eq!(live_default(true, &[1, 2], &[false], 2, |_| false), "0");
     assert_eq!(live_default(true, &[1, 3], &[false], 2, |_| false), "0");
+}
+
+// Half-open residual output ranges. The final layer is always evaluated.
+fn replay_layers(spec: &str, rounds: usize) -> io::Result<Vec<(usize, usize)>> {
+    let ranges = spec.split(',').map(|range| {
+        match range {
+            "none" => Ok((0, 0)),
+            "all" => Ok((0, 39)),
+            _ => {
+                let (lo, hi) = range.split_once(':').ok_or_else(invalid)?;
+                let lo = lo.parse::<usize>().map_err(|_| invalid())?;
+                let hi = hi.parse::<usize>().map_err(|_| invalid())?;
+                if lo >= hi || hi > 39 {
+                    return Err(invalid());
+                }
+                Ok((lo, hi))
+            }
+        }
+    }).collect::<io::Result<Vec<_>>>()?;
+    if ranges.len() != rounds {
+        return Err(invalid());
+    }
+    Ok(ranges)
+}
+
+#[test]
+fn replay_layer_bounds() {
+    assert_eq!(replay_layers("none,3:5,all", 3).unwrap(), [(0, 0), (3, 5), (0, 39)]);
+    for bad in ["", "0:40", "3:3", "7:2", "all,none", "0"] {
+        assert!(replay_layers(bad, 1).is_err());
+    }
 }
 
 fn invalid() -> io::Error {
@@ -1318,6 +1350,13 @@ pub fn run(
                 .ok_or_else(invalid)
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let layer_ranges = match std::env::var("QROX_REPLAY_LAYERS") {
+        Err(std::env::VarError::NotPresent) => None,
+        Ok(spec) if std::env::var_os("QROX_ISOLATE_LAYERS").is_some() => {
+            Some(replay_layers(&spec, threads.len())?)
+        }
+        _ => return Err(invalid()),
+    };
     let start = Instant::now();
     let mut idx = Index::scan(r)?;
     let mac_pair = cfg!(all(target_os = "macos", target_arch = "aarch64"))
@@ -1443,7 +1482,7 @@ pub fn run(
         target_feature = "fma"
     ))]
     let mut cached_head = None;
-    let mut reference = None;
+    let mut references = std::collections::BTreeMap::new();
     let split_eligible = (cfg!(all(target_os = "macos", target_arch = "aarch64"))
         || (NATIVE_VNNI && fixed_default == "1"))
         && mtp_draft == [1]
@@ -2051,7 +2090,13 @@ pub fn run(
         println!("mtp_single_window={mtp_single_window}");
         println!("mtp_weak_window={mtp_weak_window}");
         println!("mtp_first_window={mtp_first_window}");
+        let replay_layers = layer_ranges.as_ref().map_or((0, usize::MAX), |ranges| {
+            let (lo, hi) = ranges[round];
+            println!("replay_layers={lo}:{hi}");
+            (lo, hi)
+        });
         let execution = Execution {
+            replay_layers,
             replay_prefill,
             replay_range,
             mtp_reject_pct,
@@ -2656,10 +2701,11 @@ pub fn run(
                 started.elapsed().as_secs_f64() * 1000.
             );
         }
-        if let Some(old) = &reference {
+        // Only compare rounds that receive the same reference residuals.
+        if let Some(old) = references.get(&replay_layers) {
             assert_eq!(old, &outputs, "greedy outputs changed across runs")
         } else {
-            reference = Some(outputs);
+            references.insert(replay_layers, outputs);
         }
     }
     Ok(())
@@ -7638,6 +7684,7 @@ impl Model {
                 }
                 // Diagnostic replay only. Feed each layer the reference inputs.
                 if isolate && l + 1 < self.layers.len()
+                    && (execution.replay_layers.0..execution.replay_layers.1).contains(&l)
                     && pos >= execution.replay_range.0 && end <= execution.replay_range.1
                 {
                     for ((x, _), src) in tile.iter_mut().zip(rows.chunks_exact(32768)) {
