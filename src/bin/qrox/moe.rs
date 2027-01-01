@@ -2110,6 +2110,14 @@ impl Layer {
             Router::Full(w) if self.parallel_router => route_rows(w, [x])[0],
             _ => self.router.one(x),
         };
+        // Keep scalar events distinct from grouped route replay files.
+        // Like grouped IDs, these can reveal information about the input.
+        static TRACE_SCALAR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("QROX_TRACE_SCALAR_ROUTES").as_deref() == Ok("1")
+        });
+        if *TRACE_SCALAR {
+            eprintln!("scalar_route ids={:?}", top.map(|(id, _)| id));
+        }
         #[cfg(all(unix, feature = "runtime"))]
         if self.prefetch {
             self.prefetch_experts(top.iter().map(|v| v.0));

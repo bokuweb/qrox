@@ -73,4 +73,7 @@ for mode in 00 10 11; do
         grep '^layer=39 ' "$d/$mode-$kind.trace"
         grep '^seq=0 ' "$d/$mode-$kind.out"
     done
+    if [[ ${QROX_TRACE_SCALAR_ROUTES:-0} == 1 && -n ${QROX_REPLAY_PREFILL:-} && $rows -gt $prompt ]]; then
+        awk -f "$(dirname "$0")/mtp_route_delta.awk" "$d/$mode-cumulative.trace" "$d/$mode-isolated.trace"
+    fi
 done
