@@ -212,7 +212,7 @@ BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["Q
     split($1,tc,"="); split($2,tu,"="); split($3,ts,"="); split($4,td,"=")
     if (tc[2]+0<=0 || tu[2]+0<=0 || td[2]+0>ts[2]+0 || ts[2]+0>tu[2]+0) bad=1
 }
-/^gdn_shift_calls=/ { split($1,sc,"="); shifted=sc[2] }
+/^gdn_shift_calls=/ { split($1,shift_count,"="); shifted=shift_count[2] }
 /^gdn_pair_rows=/ {
     split($2,i,"="); split($3,o,"="); split($4,d,"=")
     # Forced width three can leave no two-position GDN work.
