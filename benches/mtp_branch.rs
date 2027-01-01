@@ -85,8 +85,61 @@ fn rerank(rows: &[Path], cap: usize) -> Vec<Path> {
         .collect()
 }
 
+fn report_mix(lines: &[String], rows: &[Path], ms: &[f64; 6]) {
+    let mut samples = Vec::new();
+    for raw in lines.iter().filter_map(|l| l.strip_prefix("mtp_mix=")) {
+        let (header, values) = raw.split_once(" hits=[").unwrap();
+        let i = samples.len();
+        let depth = (rows.len() - i).min(5);
+        assert_eq!(header, format!("{i} depth={depth}"));
+        let hits: [usize; 9] = values
+            .strip_suffix(']')
+            .unwrap()
+            .split(", ")
+            .map(|s| s.parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(hits.iter().all(|&v| v <= depth));
+        assert_eq!(hits[0], rows[i].iter().take_while(|&&v| v == 1).count());
+        samples.push(hits);
+    }
+    if samples.is_empty() {
+        return;
+    }
+    assert_eq!(samples.len(), rows.len());
+    for (j, scale) in [
+        "0", "-0.5", "-0.25", "-0.125", "-0.0625", "0.0625", "0.125", "0.25", "0.5", "oracle",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let paths: Vec<Path> = samples
+            .iter()
+            .map(|v| {
+                let n = v
+                    .get(j)
+                    .copied()
+                    .unwrap_or_else(|| *v.iter().max().unwrap());
+                std::array::from_fn(|k| usize::from(k < n))
+            })
+            .collect();
+        let hits: [usize; 5] = std::array::from_fn(|k| paths.iter().filter(|r| r[k] == 1).count());
+        let (calls, cost) = fixed(&paths, false, ms);
+        let min_calls = best(&paths, 1, &[1.; 6]);
+        let proxy_ms = best(&paths, 1, ms);
+        println!("mix={scale} hits={hits:?} min_calls={min_calls} proxy_ms={proxy_ms:.3} fixed_calls={calls} fixed_ms={cost:.3}");
+    }
+}
+
 fn main() {
-    let rows = parse(io::stdin().lock().lines().map(Result::unwrap));
+    let lines: Vec<_> = io::stdin()
+        .lock()
+        .lines()
+        .map(Result::unwrap)
+        .filter(|l| l.starts_with("mtp_branch=") || l.starts_with("mtp_mix="))
+        .collect();
+    let rows = parse(lines.iter().cloned());
     let ms: [f64; 6] = std::env::var("QROX_SHADOW_WIDTH_MS")
         .unwrap()
         .split(',')
@@ -95,6 +148,7 @@ fn main() {
         .try_into()
         .unwrap();
     assert!(ms.iter().all(|x| x.is_finite() && *x > 0.));
+    report_mix(&lines, &rows, &ms);
     for cap in [1, 2, 5] {
         println!(
             "positions={} cap={cap} min_calls={} proxy_ms={:.3}",
@@ -120,6 +174,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_mixer_can_be_absent() {
+        report_mix(&[], &[[1, 0, 0, 0, 0]], &[1.; 6]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn rejects_mismatched_mixer_control() {
+        report_mix(
+            &["mtp_mix=0 depth=1 hits=[0, 0, 0, 0, 0, 0, 0, 0, 0]".into()],
+            &[[1, 0, 0, 0, 0]],
+            &[1.; 6],
+        );
+    }
+
     #[test]
     fn sibling_can_continue_but_must_pay_for_both_children() {
         let mut paths = [[0; 5]; 3];

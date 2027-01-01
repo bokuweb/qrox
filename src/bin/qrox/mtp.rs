@@ -1191,8 +1191,66 @@ fn mtp_tail_pause_retries_and_preserves_successful_prefixes() {
     assert_eq!(p.misses, 0);
 }
 
+// Offline, after normal generation. Score the same shortlist with the MTP
+// and trunk mixers applied to the same draft residual. No trunk step here.
+fn compare_mixers(
+    model: &Model,
+    w: &Weights,
+    x: &Residual,
+    ids: &[usize],
+    truth: u64,
+) -> io::Result<[bool; 9]> {
+    let ids = &ids[..ids.len().min(16)];
+    if ids.is_empty() {
+        return Err(invalid());
+    }
+    let score = |input: &[f32; H]| -> io::Result<Vec<f32>> {
+        let q: Vec<_> = input
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(crate::shared::quant)
+            .collect();
+        ids.iter()
+            .map(|&id| {
+                let start = id * (H / 32);
+                let mut out = [0.];
+                if !q8::matvec(&model.out.blocks[start..start + H / 32], &q, &mut out)
+                    || !out[0].is_finite()
+                {
+                    return Err(invalid());
+                }
+                Ok(out[0])
+            })
+            .collect()
+    };
+    let a = score(&w.head.mix(std::array::from_ref(x))[0].input)?;
+    let b = score(&model.head.mix(std::array::from_ref(x))[0].input)?;
+    let best = mixer_choices(&a, &b);
+    if best[0] != 0 {
+        return Err(invalid());
+    }
+    Ok(best.map(|i| ids[i] as u64 == truth))
+}
+
+fn mixer_choices(a: &[f32], b: &[f32]) -> [usize; 9] {
+    assert!(!a.is_empty() && a.len() == b.len());
+    [0., -0.5, -0.25, -0.125, -0.0625, 0.0625, 0.125, 0.25, 0.5].map(|s| {
+        let value = |i: usize| a[i] + s * (b[i] - a[i]);
+        (1..a.len()).fold(0, |i, j| if value(j) > value(i) { j } else { i })
+    })
+}
+
+#[test]
+fn mixer_rerank_preserves_ties_and_can_change_both_ways() {
+    let ids = mixer_choices(&[2., 1., 1.], &[2., 5., -3.]);
+    assert_eq!(ids, [0, 2, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(mixer_choices(&[1.], &[0.]), [0; 9]);
+}
+
 #[derive(Default)]
 pub(super) struct Shadow {
+    mix_hits: Option<[[bool; 9]; 5]>,
     // Offline only. Follow the correct path to measure ranks beneath siblings.
     branch: Option<[u64; 5]>,
     probe: Option<Box<Residual>>,
@@ -1509,6 +1567,10 @@ impl State {
                             **slot = *x;
                         }
                     }
+                    if let Some(hits) = &mut trace.mix_hits {
+                        let truth = trace.branch.as_ref().ok_or_else(invalid)?[scored];
+                        hits[scored] = compare_mixers(model, w, x, &trace.ranks[scored], truth)?;
+                    }
                     trace.scores[scored] = prefix;
                     scored += 1;
                     first = false;
@@ -1646,6 +1708,12 @@ impl State {
             }
         }
         let branch = std::env::var("QROX_MTP_SHADOW_BRANCH").as_deref() == Ok("1");
+        if std::env::var("QROX_MTP_SHADOW_MIX").as_deref() == Ok("1") {
+            if !branch {
+                return Err(invalid());
+            }
+            trace.mix_hits = Some([[false; 9]; 5]);
+        }
         if probe || recycle || !biases.is_empty() {
             if branch {
                 return Err(invalid());
@@ -1675,6 +1743,15 @@ impl State {
                     }
                     path[i] = trace.ranks[i].iter().position(|&v| v as u64 == ids[i])
                         .map_or(0, |j| j + 1);
+                }
+                if let Some(hits) = trace.mix_hits {
+                    let lengths: [usize; 9] = std::array::from_fn(|i| {
+                        hits[..depth].iter().take_while(|h| h[i]).count()
+                    });
+                    if lengths[0] != path[..depth].iter().take_while(|&&r| r == 1).count() {
+                        return Err(invalid());
+                    }
+                    println!("mtp_mix={} depth={depth} hits={lengths:?}", pos - prompt);
                 }
                 println!("mtp_branch={} depth={depth} ranks={path:?}", pos - prompt);
                 self.record(pos, std::iter::once(residuals[pos]));

@@ -16,6 +16,10 @@ if [[ ${QROX_MTP_SHADOW_BRANCH:-0} == 1 ]]; then
     mode=branch
     export QROX_MTP_DRAFT=5
 fi
+if [[ ${QROX_MTP_SHADOW_MIX:-0} == 1 && $mode != branch ]]; then
+    echo 'Mixer diagnostics require QROX_MTP_SHADOW_BRANCH=1' >&2
+    exit 1
+fi
 rustc --edition 2021 "benches/mtp_$mode.rs" -o "$work/stats"
 export QROX_THREADS=${QROX_THREADS:-4} QROX_QSA_FLASH_INPUTS=1 QROX_MMAP_Q8=1
 export QROX_MTP="$model" QROX_MTP_COARSE=2 QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-32768}
@@ -34,6 +38,9 @@ fi
 bash benches/check_greedy.sh "$work/run"
 grep -E '^(mtp_calls=|usage=decode)' "$work/run"
 test "$(grep -c "^mtp_${mode}=" "$work/run")" -eq "$((QROX_PREDICT-1))"
+if [[ ${QROX_MTP_SHADOW_MIX:-0} == 1 ]]; then
+    test "$(grep -c '^mtp_mix=' "$work/run")" -eq "$((QROX_PREDICT-1))"
+fi
 "$work/stats" <"$work/run"
 if [[ ${QROX_MTP_ROUTE_FLOOR:-0} == 1 ]]; then
     ln "$work/run" "$work/run.raw"
