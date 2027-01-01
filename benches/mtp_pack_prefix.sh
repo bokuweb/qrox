@@ -56,9 +56,9 @@ bash benches/check_greedy.sh "$log"
 awk '
 BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["QROX_MTP_LOW_WINDOW"], low, ","); split(ENVIRON["QROX_GDN_PAIR_ROWS"], sign_rows, ","); split(ENVIRON["QROX_MTP_SINGLE_WINDOW"], single, ","); split(ENVIRON["QROX_GDN_JOIN_BA"], ba, ","); split(ENVIRON["QROX_MTP_WEAK_WINDOW"], weak, ","); split(ENVIRON["QROX_MTP_UNROLL_HEAD"], heads, ","); split(ENVIRON["QROX_MTP_FIRST_WINDOW"], windows, ","); split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIRECT_GATE2"], gates, ",")}
 /^gdn_borrow_z=/ && ENVIRON["QROX_COMPARE_BORROW_Z"]==1 {
-    split(ENVIRON["QROX_GDN_BORROW_Z"], enabled, ",")
+    split(ENVIRON["QROX_GDN_BORROW_Z"], borrow_modes, ",")
     split($2, hits, "=")
-    if ($1!="gdn_borrow_z=" (enabled[++nz] ? "true":"false") || (hits[2]+0>0)!=enabled[nz]) bad=1
+    if ($1!="gdn_borrow_z=" (borrow_modes[++nz] ? "true":"false") || (hits[2]+0>0)!=borrow_modes[nz]) bad=1
 }
 /^q6_centered_max=/ && ENVIRON["QROX_COMPARE_Q6_ROWS"]==1 {
     split(ENVIRON["QROX_Q6_ROW_GATE"], rows, ",")
