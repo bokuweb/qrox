@@ -855,6 +855,21 @@ pub mod packed {
         p: &[Dual],
         out: &mut [[f32; 6]],
     ) -> bool {
+        cross_impl::<PAIRS, false>(w, p, out)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn grouped_cross_prefix(w: &[Block], p: &[Dual], out: &mut [[f32; 6]]) -> bool {
+        cross_impl::<4, true>(w, p, out)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn cross_impl<const PAIRS: usize, const GROUP: bool>(
+        w: &[Block],
+        p: &[Dual],
+        out: &mut [[f32; 6]],
+    ) -> bool {
+        const { assert!(!GROUP || PAIRS == 4) }
         use core::arch::x86_64::*;
         const { assert!(PAIRS == 1 || PAIRS == 2 || PAIRS == 4) }
         let n = p.len();
@@ -876,6 +891,23 @@ pub mod packed {
                     let bias = x.correction.each_ref().map(|v| {
                         _mm512_broadcast_i64x4(_mm256_loadu_si256(v.as_ptr().cast()))
                     });
+                    // Low half: all eight row scales for input 0. High half:
+                    // the same rows for input 1. Convert and multiply once.
+                    let products = if GROUP {
+                        let halves: [u16; 8] = core::array::from_fn(|r| {
+                            u16::from_le_bytes(tile.get_unchecked(r * n + k).scale)
+                        });
+                        let h = _mm_loadu_si128(halves.as_ptr().cast());
+                        let factors = _mm512_cvtph_ps(_mm256_broadcastsi128_si256(h));
+                        let dx = _mm512_mask_blend_ps(
+                            0xff00,
+                            _mm512_set1_ps(x.scales[0]),
+                            _mm512_set1_ps(x.scales[8]),
+                        );
+                        _mm512_mul_ps(factors, dx)
+                    } else {
+                        _mm512_setzero_ps()
+                    };
                     for j in 0..PAIRS {
                         let a = tile.get_unchecked(2 * j * n + k);
                         let b = tile.get_unchecked((2 * j + 1) * n + k);
@@ -883,16 +915,28 @@ pub mod packed {
                         let hi = _mm256_loadu_si256(b.values.as_ptr().cast());
                         let bytes = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
                         let shifted = _mm512_xor_si512(bytes, _mm512_set1_epi8(-128));
-                        let scales = _mm512_cvtph_ps(_mm256_set_m128i(
-                            _mm_set1_epi16(i16::from_le_bytes(b.scale)),
-                            _mm_set1_epi16(i16::from_le_bytes(a.scale)),
-                        ));
+                        let scales = if GROUP {
+                            _mm512_setzero_ps()
+                        } else {
+                            _mm512_cvtph_ps(_mm256_set_m128i(
+                                _mm_set1_epi16(i16::from_le_bytes(b.scale)),
+                                _mm_set1_epi16(i16::from_le_bytes(a.scale)),
+                            ))
+                        };
                         for i in 0..2 {
                             let dot = _mm512_dpbusd_epi32(bias[i], shifted, input[i]);
-                            let dx = _mm512_set1_ps(x.scales[i * 8]);
+                            let factor = if GROUP {
+                                let lo = (8 * i + 2 * j) as i32;
+                                let indices = _mm512_mask_blend_epi32(
+                                    0xff00, _mm512_set1_epi32(lo), _mm512_set1_epi32(lo + 1),
+                                );
+                                _mm512_permutexvar_ps(indices, products)
+                            } else {
+                                _mm512_mul_ps(scales, _mm512_set1_ps(x.scales[i * 8]))
+                            };
                             acc[i][j] = _mm512_fmadd_ps(
                                 _mm512_cvtepi32_ps(dot),
-                                _mm512_mul_ps(scales, dx),
+                                factor,
                                 acc[i][j],
                             );
                         }
@@ -1140,6 +1184,59 @@ pub mod packed {
 
     #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
+    #[ignore = "single-worker synthetic GDN projection timing"]
+    fn profile_grouped_cross() {
+        extern crate std;
+        use core::hint::black_box;
+        use std::{time::Instant, vec, vec::Vec};
+        for (n, rows) in [(64, 12288), (128, 2048)] {
+            let blocks = |len: usize, seed: usize| {
+                (0..len)
+                    .map(|k| Block {
+                        values: core::array::from_fn(|i| (k * 53 + i * seed + 128) as i8),
+                        scale: (0x2300u16 + (k * 71 % 5000) as u16).to_le_bytes(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let w = blocks(n * rows, 97);
+            let x = blocks(n * 2, 31);
+            let p: Vec<_> = dual(&x).collect();
+            let mut reference = vec![[17.; 6]; rows];
+            assert!(super::matvec_prefix::<2, 6>(&w, &x, &mut reference));
+            let mut y = vec![[17.; 6]; rows];
+            let mut timings = [Vec::new(), Vec::new(), Vec::new()];
+            for pass in 0..13 {
+                for offset in 0..3 {
+                    let mode = (pass + offset) % 3;
+                    let start = Instant::now();
+                    assert!(match mode {
+                        0 => super::matvec_prefix::<2, 6>(&w, &x, &mut y),
+                        1 => cross_prefix::<4>(&w, &p, &mut y),
+                        _ => grouped_cross_prefix(&w, &p, &mut y),
+                    });
+                    let elapsed = start.elapsed().as_nanos();
+                    if pass == 0 {
+                        assert!(black_box(&y)
+                            .iter()
+                            .zip(&reference)
+                            .all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+                    } else {
+                        timings[mode].push(elapsed);
+                        black_box(&y);
+                    }
+                    y.fill([17.; 6]);
+                }
+            }
+            let ns = timings.map(|mut t| {
+                t.sort_unstable();
+                (t[5] + t[6]) / 2
+            });
+            std::println!("gdn_cross blocks={n} rows={rows} median_ns_default_524_534={ns:?}");
+        }
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[test]
     fn dual_matches_columns() {
         extern crate std;
         use std::vec::Vec;
@@ -1197,6 +1294,7 @@ pub mod packed {
                 cross_prefix::<1>,
                 cross_prefix::<2>,
                 cross_prefix::<4>,
+                grouped_cross_prefix,
                 dual_prefix_four::<true>,
                 dual_prefix_four::<false>,
                 dual_prefix_rows::<1, false>,

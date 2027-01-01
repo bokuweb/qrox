@@ -11,9 +11,9 @@ on:
         type: boolean
         default: false
       sign_rows:
-        description: AMD GDN pair kernel (11 packed signed, 12/14 signed VNNI, 32 next-row prefetch)
+        description: AMD GDN pair kernel (11 packed signed, 12/14 signed VNNI, 32 next-row prefetch, 524/534 eight rows with separate/grouped scales)
         type: choice
-        options: ['0', '11', '12', '14', '32']
+        options: ['0', '11', '12', '14', '32', '524', '534']
         default: '0'
       join_ba:
         description: Overlap the two-position BA and QKVZ projections
@@ -95,6 +95,10 @@ jobs:
               exit 0
             fi
             cargo test --locked --release --lib six_matches_independent_columns
+            cargo test --locked --release --lib dual_matches_columns
+            if [[ "$QROX_SIGN_MODE" == 534 ]]; then
+              cargo test --locked --release --lib profile_grouped_cross -- --ignored --nocapture
+            fi
             if ! grep -q "AMD EPYC" /proc/cpuinfo; then
               echo "::notice::Sign rows require AMD EPYC for timing"
             fi

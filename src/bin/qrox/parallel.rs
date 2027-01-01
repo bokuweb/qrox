@@ -1352,7 +1352,7 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
                 assert!(split(w, &packed, out, width, kernel));
                 return;
             }
-            layout @ (8 | 256 | 512..=514 | 521 | 522 | 524) => {
+            layout @ (8 | 256 | 512..=514 | 521 | 522 | 524 | 534) => {
                 // Share the signed-dot corrections and expanded scales across
                 // workers, writing directly into the two live tile columns.
                 let packed: Vec<_> = q8::packed::dual(inputs).collect();
@@ -1360,6 +1360,7 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
                     521 => q8::packed::cross_prefix::<1>,
                     522 => q8::packed::cross_prefix::<2>,
                     524 => q8::packed::cross_prefix::<4>,
+                    534 => q8::packed::grouped_cross_prefix,
                     256 => q8::packed::dual_prefix_rows::<4, true>,
                     512 => q8::packed::dual_prefix_rows::<4, false>,
                     513 => q8::packed::dual_prefix_rows::<1, false>,
