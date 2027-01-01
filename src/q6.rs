@@ -1181,7 +1181,7 @@ pub fn matvec_pair_prefetch<const K: usize>(
     x: &[[Input; K]; 2],
     y: [&mut [f32]; 2],
 ) -> bool {
-    K == 8 && two_stream::<K, 2, 4, 0, false, false, true, false, 1, 64>(w, x.each_ref(), y)
+    K == 8 && two_stream::<K, 2, 4, 0, false, false, true, false, 1, 64, false>(w, x.each_ref(), y)
 }
 
 /// Three positions sharing one expert. Pack the activation correction once
@@ -1241,7 +1241,7 @@ fn two_layout<
     x: [&[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
-    two_stream::<K, N, M, C, RELOAD, SHUFFLE, GFNI, SCALE_PAIR, 0, 64>(w, x, y)
+    two_stream::<K, N, M, C, RELOAD, SHUFFLE, GFNI, SCALE_PAIR, 0, 64, false>(w, x, y)
 }
 
 #[inline(always)]
@@ -1256,6 +1256,7 @@ fn two_stream<
     const SCALE_PAIR: bool,
     const AHEAD: usize,
     const STEP: usize,
+    const ALIGNED: bool,
 >(
     w: &[u8],
     x: [&[Input; K]; N],
@@ -1290,6 +1291,15 @@ fn two_stream<
             [[0.; 4]; 4]
         };
         let seeds = x.map(correction_seeds::<K, C>);
+        // Q8_K has a 292-byte stride. Strip metadata once so all four
+        // 64-byte loads per block stay inside their respective cache lines.
+        #[repr(align(64))]
+        struct Planes<const L: usize, const B: usize>([[[i8; 256]; L]; B]);
+        let aligned = ALIGNED.then(|| {
+            Planes(core::array::from_fn::<_, N, _>(|i| {
+                core::array::from_fn::<_, K, _>(|k| x[i][k].q)
+            }))
+        });
         let mut outputs = y.map(|column| column.iter_mut());
         for (index, row) in w.chunks_exact(K * 210).enumerate() {
             if AHEAD != 0 {
@@ -1315,7 +1325,10 @@ fn two_stream<
                     dot_layout::<N, C, SHUFFLE, GFNI>(
                         &blocks[b],
                         core::array::from_fn(|i| &x[i][k]),
-                        core::array::from_fn(|i| &x[i][k].q),
+                        core::array::from_fn(|i| match &aligned {
+                            Some(q) => &q.0[i][k],
+                            None => &x[i][k].q,
+                        }),
                         Some(core::array::from_fn(|i| &seeds[i][k])),
                     )
                     .0
@@ -1368,6 +1381,19 @@ fn two_stream<
     }
 }
 
+#[cfg(test)]
+fn aligned_columns<const K: usize, const N: usize, const M: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
+    if K == 8 {
+        two_stream::<K, N, M, 0, false, false, true, false, 0, 64, true>(w, x.each_ref(), y)
+    } else {
+        two_stream::<K, N, M, 4, false, true, false, false, 0, 64, true>(w, x.each_ref(), y)
+    }
+}
+
 #[test]
 fn two_blocks_preserve_scales_and_row_order() {
     fn check<const K: usize, const N: usize, const M: usize>() {
@@ -1398,6 +1424,7 @@ fn two_blocks_preserve_scales_and_row_order() {
             assert_eq!(out[i].map(f32::to_bits), expected.map(f32::to_bits));
         }
         for kernel in [
+            aligned_columns::<K, N, M>,
             matvec_two_seeded::<K, N, M, 0, true>,
             matvec_two_seeded::<K, N, M, 2, false>,
             matvec_two_seeded::<K, N, M, 4, false>,
@@ -1606,12 +1633,12 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
         ) -> bool {
             let out = y.each_mut().map(|r| r.as_mut_slice());
             if K == 8 {
-                two_stream::<K, N, M, 0, false, false, true, false, DIST, STEP>(w, x.each_ref(), out)
+                two_stream::<K, N, M, 0, false, false, true, false, DIST, STEP, false>(w, x.each_ref(), out)
             } else {
-                two_stream::<K, N, M, 4, false, true, false, false, DIST, STEP>(w, x.each_ref(), out)
+                two_stream::<K, N, M, 4, false, true, false, false, DIST, STEP, false>(w, x.each_ref(), out)
             }
         }
-        let modes: [fn(&[u8], &[[Input; K]; N], &mut [[f32; R]; N]) -> bool; 16] = [
+        let modes: [fn(&[u8], &[[Input; K]; N], &mut [[f32; R]; N]) -> bool; 17] = [
             matvec_group::<K, R, N>,
             fold::<K, R, N, M, 0, false, false>,
             fold::<K, R, N, M, 0, false, true>,
@@ -1628,8 +1655,9 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             ahead::<K, R, N, M, 8, 64>,
             ahead::<K, R, N, M, 4, 256>,
             ahead::<K, R, N, M, 8, 256>,
+            |w, x, y| aligned_columns::<K, N, M>(w, x, y.each_mut().map(|r| r.as_mut_slice())),
         ];
-        let modes = &modes[..if N == 2 { 16 } else { 9 }];
+        let modes = &modes[..if N == 2 { 17 } else { 9 }];
         let mut y = [[0.; R]; N];
         let mut reference = y;
         for w in data.chunks_exact(size) {
@@ -1647,7 +1675,7 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             }
         }
         for count in [1, 128] {
-            let mut times = [[0u128; 15]; 16];
+            let mut times = [[0u128; 15]; 17];
             for r in 0..18 {
                 for j in 0..modes.len() {
                     let m = (r + j) % modes.len();
@@ -1672,7 +1700,7 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             });
             std::println!(
                 "q6_{label}_stream K={K} count={count} group,c0,g0,c2s,g2s,c4s,g4s,c4,g4{extra} ns={ns:?}",
-                extra = if N == 2 { ",packed_scale,pf1,pf2,pf4,pf8,sparse4,sparse8" } else { "" },
+                extra = if N == 2 { ",packed_scale,pf1,pf2,pf4,pf8,sparse4,sparse8,aligned" } else { "" },
                 ns = &med[..modes.len()],
                 label = if N == 2 { "pair" } else { "triple" }
             );

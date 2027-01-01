@@ -26,6 +26,10 @@ on:
         description: Compare GFNI for three positions sharing a Q6 expert
         type: boolean
         default: false
+      pair_align:
+        description: Check aligned Q8_K input planes on paired Q6 projections
+        type: boolean
+        default: false
       pair_prefetch:
         description: Profile bounded row prefetch on two Q6 positions
         type: boolean
@@ -113,7 +117,7 @@ jobs:
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
             exit 0
           fi
-          if [[ "${{ inputs.pair_scale }}" == true || "${{ inputs.pair_prefetch }}" == true ]]; then
+          if [[ "${{ inputs.pair_align }}" == true || "${{ inputs.pair_scale }}" == true || "${{ inputs.pair_prefetch }}" == true ]]; then
             if ! grep -qw gfni /proc/cpuinfo || ! grep -qw f16c /proc/cpuinfo; then
               echo "::notice::Skipped paired Q6 test (GFNI or F16C unavailable)"
               exit 0
@@ -122,6 +126,7 @@ jobs:
             ./q6-tests q6:: --test-threads=1
             ./q6-tests --exact q6::profile_q6_pair_stream --ignored --nocapture --test-threads=1
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_SYNTHETIC_HOT=1
+            if [[ "${{ inputs.pair_align }}" == true ]]; then exit 0; fi
             if [[ "${{ inputs.pair_prefetch }}" == true ]]; then
               export QROX_COMPARE_AHEAD_PAIR=1
             else
