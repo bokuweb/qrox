@@ -21,7 +21,9 @@ export QROX_PREFIX_SCALES=${QROX_PREFIX_SCALES:-0}
 [[ $QROX_PREFIX_SCALES == [01] ]] || exit 2
 export QROX_PACK_PREFIX=0,0,1,1,0,1,0,0,1
 if [[ ${QROX_REVERSE:-0} == 1 ]]; then export QROX_PACK_PREFIX=0,1,0,0,1,0,1,1,0; fi
-if [[ ${QROX_COMPARE_JOIN_BA:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_SIGN_ROWS:-0} == 1 ]]; then
+  export QROX_GDN_PAIR_ROWS=${QROX_PACK_PREFIX//1/12} QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
+elif [[ ${QROX_COMPARE_JOIN_BA:-0} == 1 ]]; then
   export QROX_GDN_JOIN_BA=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_UNROLL_HEAD:-0} == 1 ]]; then
   export QROX_MTP_UNROLL_HEAD=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
@@ -40,7 +42,7 @@ fi
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
 bash benches/check_greedy.sh "$log"
 awk '
-BEGIN {split(ENVIRON["QROX_MTP_SINGLE_WINDOW"], single, ","); split(ENVIRON["QROX_GDN_JOIN_BA"], ba, ","); split(ENVIRON["QROX_MTP_WEAK_WINDOW"], weak, ","); split(ENVIRON["QROX_MTP_UNROLL_HEAD"], heads, ","); split(ENVIRON["QROX_MTP_FIRST_WINDOW"], windows, ","); split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIRECT_GATE2"], gates, ",")}
+BEGIN {split(ENVIRON["QROX_GDN_PAIR_ROWS"], sign_rows, ","); split(ENVIRON["QROX_MTP_SINGLE_WINDOW"], single, ","); split(ENVIRON["QROX_GDN_JOIN_BA"], ba, ","); split(ENVIRON["QROX_MTP_WEAK_WINDOW"], weak, ","); split(ENVIRON["QROX_MTP_UNROLL_HEAD"], heads, ","); split(ENVIRON["QROX_MTP_FIRST_WINDOW"], windows, ","); split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIRECT_GATE2"], gates, ",")}
 /^mtp_unroll_head=/ && ENVIRON["QROX_COMPARE_UNROLL_HEAD"]==1 {
     if ($0!="mtp_unroll_head=" (heads[++head] ? "true":"false")) bad=1
 }
@@ -76,6 +78,7 @@ BEGIN {split(ENVIRON["QROX_MTP_SINGLE_WINDOW"], single, ","); split(ENVIRON["QRO
     split($2,i,"="); split($3,o,"="); split($4,d,"=")
     if (!i[2] || !o[2] || d[2]!=i[2]+o[2]) bad=1
     if (ENVIRON["QROX_COMPARE_JOIN_BA"]==1 && (bj!=pairs+1 || joins[2]+0!=ba[bj]*i[2])) bad=1
+    if (ENVIRON["QROX_COMPARE_SIGN_ROWS"]==1 && $1!=("gdn_pair_rows=" sign_rows[pairs+1])) bad=1
     pairs++
 }
 END {

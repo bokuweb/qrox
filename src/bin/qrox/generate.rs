@@ -615,28 +615,23 @@ pub fn run(
     let join_ba_flags = flags("QROX_GDN_JOIN_BA", "0")?;
     let gdn_pair = flags("QROX_GDN_INPUT_PAIR", "0")?;
     let pair_profile = std::env::var("QROX_PROFILE_GDN_PAIR").as_deref() == Ok("1");
-    let pair_rows = match std::env::var("QROX_GDN_PAIR_ROWS").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("0") => 0,
-        Ok("1") if NATIVE_VNNI => 1,
-        Ok("2") if NATIVE_VNNI => 2,
-        Ok("4") if NATIVE_VNNI => 4,
-        Ok("8") if NATIVE_VNNI => 8,
-        Ok("71") if NATIVE_VNNI => 71,
-        Ok("72") if NATIVE_VNNI => 72,
-        Ok("74") if NATIVE_VNNI => 74,
-        Ok("81") if NATIVE_VNNI => 81,
-        Ok("82") if NATIVE_VNNI => 82,
-        Ok("84") if NATIVE_VNNI => 84,
-        Ok("91") if NATIVE_VNNI => 91,
-        Ok("256") if NATIVE_VNNI => 256,
-        Ok("512") if NATIVE_VNNI => 512,
-        Ok("513") if NATIVE_VNNI => 513,
-        Ok("514") if NATIVE_VNNI => 514,
-        Ok("521") if NATIVE_VNNI => 521,
-        Ok("522") if NATIVE_VNNI => 522,
-        Ok("524") if NATIVE_VNNI => 524,
-        _ => return Err(invalid()),
-    };
+    let pair_rows = std::env::var("QROX_GDN_PAIR_ROWS")
+        .or_else(|err| match err {
+            std::env::VarError::NotPresent => Ok("0".to_owned()),
+            _ => Err(invalid()),
+        })?
+        .split(',')
+        .map(|v| match v {
+            "0" => Ok(0),
+            "1" | "2" | "4" | "8" | "12" | "14" | "71" | "72" | "74" | "81" | "82" | "84"
+            | "91" | "256" | "512" | "513" | "514" | "521" | "522" | "524"
+                if NATIVE_VNNI =>
+            {
+                v.parse().map_err(|_| invalid())
+            }
+            _ => Err(invalid()),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     let tail_rows = std::env::var("QROX_Q8_TAIL_ROWS")
         .unwrap_or_else(|_| "0".into())
         .split(',')
@@ -1549,6 +1544,7 @@ pub fn run(
         let join_ba = join_ba_flags[round % join_ba_flags.len()];
         let input_pair = gdn_pair[round % gdn_pair.len()];
         println!("gdn_input_pair={input_pair}");
+        let pair_rows = pair_rows[round % pair_rows.len()];
         let packed_prefix = pack_prefix[round % pack_prefix.len()];
         if packed_prefix
             && (!(NATIVE_VNNI || cfg!(all(target_arch = "aarch64", target_feature = "dotprod")))

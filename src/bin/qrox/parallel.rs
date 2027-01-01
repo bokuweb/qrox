@@ -1317,6 +1317,8 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             1 => q8::pair_prefix_sign,
             2 => q8::pair_prefix_rows::<2>,
             4 => q8::pair_prefix_rows::<4>,
+            12 => q8::pair_prefix_sign_rows::<2>,
+            14 => q8::pair_prefix_sign_rows::<4>,
             91 if width.is_multiple_of(2) => {
                 let pairs: Vec<_> = q8::packed::adjacent(inputs).collect();
                 assert!(split(w, &pairs, out, width, q8::packed::adjacent_prefix));

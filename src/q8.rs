@@ -1742,11 +1742,44 @@ pub fn pair_prefix_rows<const R: usize>(
     inputs: &[Block],
     out: &mut [[f32; 6]],
 ) -> bool {
+    pair_rows_impl::<R, false>(matrix, inputs, out)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub fn pair_prefix_sign_rows<const R: usize>(
+    matrix: &[Block],
+    inputs: &[Block],
+    out: &mut [[f32; 6]],
+) -> bool {
+    pair_rows_impl::<R, true>(matrix, inputs, out)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+fn pair_rows_impl<const R: usize, const SIGN: bool>(
+    matrix: &[Block],
+    inputs: &[Block],
+    out: &mut [[f32; 6]],
+) -> bool {
     use core::arch::x86_64::*;
     const { assert!(R == 2 || R == 4) }
     let n = inputs.len() / 2;
     if n == 0 || inputs.len() != 2 * n || n.checked_mul(out.len()) != Some(matrix.len()) {
         return false;
+    }
+    if SIGN && inputs.iter().any(|x| x.values.contains(&i8::MIN)) {
+        return matvec_prefix::<2, 6>(matrix, inputs, out);
     }
     let (a, b) = inputs.split_at(n);
     let mut rows = out.chunks_exact_mut(R);
@@ -1760,19 +1793,31 @@ pub fn pair_prefix_rows<const R: usize>(
             let mut acc = [[_mm256_setzero_ps(); 2]; R];
             for (k, (x, y)) in a.iter().zip(b).enumerate() {
                 let xv = [x, y].map(|v| {
-                    _mm256_xor_si256(
-                        _mm256_loadu_si256(v.values.as_ptr().cast()),
-                        _mm256_set1_epi8(-128),
-                    )
+                    let v = _mm256_loadu_si256(v.values.as_ptr().cast());
+                    if SIGN {
+                        v
+                    } else {
+                        _mm256_xor_si256(v, _mm256_set1_epi8(-128))
+                    }
                 });
                 let dx = [x.factor(), y.factor()];
                 for r in 0..R {
                     let w = tile.get_unchecked(r * n + k);
                     let v = _mm256_loadu_si256(w.values.as_ptr().cast());
-                    let correction = w.bias(v);
+                    let correction = if SIGN {
+                        _mm256_setzero_si256()
+                    } else {
+                        w.bias(v)
+                    };
+                    let rhs = if SIGN { _mm256_abs_epi8(v) } else { v };
                     let scale = w.factor();
                     for c in 0..2 {
-                        let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, xv[c], v));
+                        let (u, signed) = if SIGN {
+                            (rhs, _mm256_sign_epi8(xv[c], v))
+                        } else {
+                            (xv[c], rhs)
+                        };
+                        let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, u, signed));
                         acc[r][c] = _mm256_fmadd_ps(dot, _mm256_set1_ps(scale * dx[c]), acc[r][c]);
                     }
                 }
@@ -2010,13 +2055,19 @@ mod tests {
                 block.values = block.values.map(|v| v.max(-127));
             }
             let mut expected = [[17.; 6]; 7];
-            let mut got = expected;
             assert!(matvec_prefix::<2, 6>(&w, &safe[..10], &mut expected));
-            assert!(pair_prefix_sign(&w, &safe[..10], &mut got));
-            assert_eq!(
-                got.map(|r| r.map(f32::to_bits)),
-                expected.map(|r| r.map(f32::to_bits))
-            );
+            for kernel in [
+                pair_prefix_sign,
+                pair_prefix_sign_rows::<2>,
+                pair_prefix_sign_rows::<4>,
+            ] {
+                let mut got = [[17.; 6]; 7];
+                assert!(kernel(&w, &safe[..10], &mut got));
+                assert_eq!(
+                    got.map(|r| r.map(f32::to_bits)),
+                    expected.map(|r| r.map(f32::to_bits))
+                );
+            }
         }
         #[cfg(all(
             target_arch = "x86_64",
@@ -2029,6 +2080,8 @@ mod tests {
             pair_prefix_sign,
             pair_prefix_rows::<2>,
             pair_prefix_rows::<4>,
+            pair_prefix_sign_rows::<2>,
+            pair_prefix_sign_rows::<4>,
         ] {
             let mut got = [[17.; 6]; 7];
             assert!(!kernel(&w, &x[..9], &mut got));
