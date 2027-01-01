@@ -1385,3 +1385,63 @@ JSON転記97入力64出力の各1例。初回トークンを除く。
 自由生成は候補上限を2から5にしても事後選択で約3.7%の時間短縮。
 転記では正しい5候補を作れる起点を選べば完全な下書きと同じ費用になる。
 オンラインでは先の正解を使えない。実際の採択率と速度は別途測る必要がある。
+
+### 検証幅と棄却コストを含めたオンライン規則の試算
+
+同じ2件のログを使い、先の正解を参照せずに延長95%、保持80%で候補数を選ぶ。
+上記の幅別費用に加え、評価後に捨てた候補も含め下書き1件4 ms、途中で棄却した
+検証1回1.5 msと仮定。分岐は既に採点した第2候補を使い、追加の状態管理は無料とした。
+分岐で本命が外れた場合は復元1回を計上する。これらは感度分析用の仮定。
+転記ではプロンプト検索を使っていない。各欄は検証回数 / 試算時間ms。
+
+|候補上限|自由生成79位置|JSON転記63位置|
+|---|---:|---:|
+|通常|79 / 3377.25|63 / 2693.25|
+|1|44 / 3250.14|32 / 2323.11|
+|2|41 / 3262.27|22 / 2134.11|
+|2、先頭75%未満で分岐|39 / 3440.27|22 / 2134.11|
+|3|40 / 3229.51|16 / 2128.74|
+|4|40 / 3229.51|13 / 2086.53|
+|5|40 / 3229.51|12 / 1952.39|
+
+既存の幅別費用と一緒に `QROX_SHADOW_COST_MS=4,1.5` を指定すると再現できる。
+自由生成での分岐は幅3の検証が7回から21回に増え、2回の呼び出し削減を相殺した。
+各1例の試算であり、実測速度やAMDの見込みには使えない。
+
+### 候補上限5の実モデル照合
+
+M1 Pro、4スレッド、UD-Q6_K実重みで各1回。上記の全位置診断を無効にし、
+実際に本体で候補を検証して生成した。2件とも試算と検証幅別の回数、採択数、
+棄却回数が一致。下書き評価には検証前に落とした候補を含む。
+
+|入力|参照ID一致|本体検証|下書き評価|深さ別採択|棄却した回数|decode major faults|
+|---|---:|---:|---:|---|---:|---:|
+|自由生成|80/80|40|60|31＋7＋1＋0＋0|9|728583|
+|JSON転記|64/64|12|51|12＋10＋10＋10＋9|0|1769685|
+
+時間は自由生成、転記の順に、下書き2419、3999 ms、本体60571、132820 ms、
+語彙2217、8056 ms、復元218、57 ms。ページ読み込みが多く、速度評価には使えない。
+自由生成では上限を5にしても実際の提案は最長3だった。既定の候補数は維持する。
+
+```sh
+p=profiles/m1-qwen4
+export QROX_THREADS=4 QROX_QSA_FLASH_INPUTS=1 QROX_MMAP_Q8=1 QROX_MTP="$model_q6"
+export QROX_MTP_COARSE=2 QROX_MTP_COARSE_ROWS=32768 QROX_MTP_DRAFT=5
+export QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80 QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
+export QROX_MTP_END=1 QROX_MTP_REJECT_HEAD=0 QROX_DRAFT_TRACE=1 QROX_MTP_SHADOW=0
+for task in story variable; do
+  (
+    if [ "$task" = story ]; then
+      export QROX_Q8_EVEN=1 QROX_EXPECT_IDS="$p/story-q6-greedy80.ids" QROX_PREDICT=80
+    else
+      unset QROX_Q8_EVEN
+      export QROX_EXPECT_IDS="$p/variable-q6-greedy.ids" QROX_PREDICT=64
+    fi
+    log=$(mktemp)
+    trap 'rm -f "$log"' EXIT
+    "${CARGO_TARGET_DIR:-target}/release/qrox" "$model_q6" --generate "$p/$task.ids" >"$log" &&
+      bash benches/check_greedy.sh "$log" &&
+      grep -E '^(usage=decode|mtp_calls=|mtp_committed=|mtp_depth=)' "$log"
+  ) || exit 1
+done
+```

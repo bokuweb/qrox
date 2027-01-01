@@ -79,6 +79,22 @@ struct Stats {
     columns: usize,
     scored: usize,
     accepted: [usize; 5],
+    widths: [usize; 6],
+    rejected: usize,
+}
+
+impl Stats {
+    // Every scored token costs a draft, including pruned tails. A sibling
+    // uses an existing shortlist but adds a column even when not selected.
+    fn cost(&self, widths: &[f64; 6], draft: f64, recovery: f64) -> f64 {
+        let verify: f64 = self
+            .widths
+            .iter()
+            .zip(widths)
+            .map(|(&n, ms)| n as f64 * ms)
+            .sum();
+        verify + draft * self.scored as f64 + recovery * self.rejected as f64
+    }
 }
 
 fn simulate(rows: &[Row], cap: usize, extend: f32, keep: f32) -> Stats {
@@ -105,7 +121,10 @@ fn simulate_leaf(rows: &[Row], cap: usize, extend: f32, keep: f32, threshold: f3
         }
         stats.passes += 1;
         let fork = live > 0 && live < 5 && row.prefix[0] < threshold;
-        stats.columns += 1 + live + usize::from(fork);
+        let extra = live + usize::from(fork);
+        stats.columns += 1 + extra;
+        stats.widths[extra] += 1;
+        stats.rejected += usize::from(row.hits < live);
         let rescue = fork && row.hits == 0 && row.rank == 2;
         let hits = live.min(row.hits) + usize::from(rescue);
         for slot in &mut stats.accepted[..hits] {
@@ -147,6 +166,16 @@ fn main() {
             .try_into()
             .expect("expected six timings for widths 1..6");
         assert!(ms.iter().all(|v| v.is_finite() && *v > 0.));
+        if let Ok(costs) = std::env::var("QROX_SHADOW_COST_MS") {
+            let (draft, recovery) = costs.split_once(',').expect("draft,recovery");
+            let [draft, recovery] = [draft, recovery].map(|s| s.parse::<f64>().unwrap());
+            assert!([draft, recovery].iter().all(|x| x.is_finite() && *x >= 0.));
+            for (cap, fork) in [(0, 0), (1, 0), (2, 0), (2, 75), (3, 0), (4, 0), (5, 0)] {
+                let stats = simulate_leaf(&rows, cap, 0.95, 0.80, fork as f32 / 100.);
+                let cost = stats.cost(&ms, draft, recovery);
+                println!("online_cap={cap} fork_pct={fork} simulated_ms={cost:.2} widths={:?} scored={} rejected={}", stats.widths, stats.scored, stats.rejected);
+            }
+        }
         for cap in 1..=5 {
             let mtp = weighted(&rows, &ms, cap, false);
             let ideal = weighted(&rows, &ms, cap, true);
@@ -200,6 +229,17 @@ mod tests {
     }
 
     #[test]
+    fn replay_charges_pruned_drafts_and_rejected_rounds() {
+        let mut trace = rows(&[0, 1, 0]);
+        trace[0].prefix = vec![0.97, 0.25, 0.1];
+        let stats = simulate(&trace, 2, 0.95, 0.80);
+        assert_eq!(stats.scored, 3);
+        assert_eq!(stats.rejected, 1);
+        assert_eq!(stats.cost(&[10., 14., 19., 23., 26., 29.], 2., 1.), 35.);
+        assert_eq!(simulate(&trace, 0, 0., 0.).cost(&[10.; 6], 2., 1.), 30.);
+    }
+
+    #[test]
     fn shorter_prefix_can_win() {
         let trace = rows(&[1, 3, 0, 0, 0]);
         assert_eq!(oracle(&trace, 5), 2);
@@ -218,6 +258,8 @@ mod tests {
                 columns: 3,
                 scored: 2,
                 accepted: [1, 0, 0, 0, 0],
+                widths: [1, 1, 0, 0, 0, 0],
+                rejected: 0,
             }
         );
         assert_eq!(simulate(&trace, 5, 0., 0.).passes, 1);
