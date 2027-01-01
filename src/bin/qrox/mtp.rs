@@ -415,7 +415,7 @@ pub(super) struct Weights {
     experts: Vec<[Matrix; 3]>,
     shared: Shared,
     head: Mix,
-    vocab: usize,
+    vocab: dflash::DraftVocab,
     sparse_history: bool,
     min_gap: f32,
     first_gap: f32,
@@ -507,7 +507,7 @@ fn blocked_input(
 
 impl Weights {
     pub(super) fn full_vocab(&self) -> bool {
-        self.vocab == V
+        self.vocab == dflash::DraftVocab::Fixed(V)
     }
 
     /// Accepts the main Q6 shard or the separate Q8_0 MTP file. Both keep this
@@ -578,14 +578,7 @@ impl Weights {
                 Ok("0") | Err(std::env::VarError::NotPresent) => false,
                 _ => return Err(invalid()),
             },
-            vocab: match std::env::var("QROX_MTP_VOCAB") {
-                Err(_) => V,
-                Ok(v) => v
-                    .parse()
-                    .ok()
-                    .filter(|n| (32..=V).contains(n))
-                    .ok_or_else(invalid)?,
-            },
+            vocab: dflash::DraftVocab::load("QROX_MTP_VOCAB")?,
         })
     }
 
@@ -1030,7 +1023,8 @@ impl State {
     ) -> io::Result<Option<([u64; 5], usize)>> {
         self.advance(w, &model.idx, r, tokens, pos)?;
         let start = Instant::now();
-        let pages = draft_rows(w.vocab, &tokens[..=pos], w.sparse_history);
+        let history = &tokens[..=pos];
+        let pages = draft_rows(w.vocab.prefix(history), history, w.sparse_history);
         let first_pos = *self.draft_start.get_or_insert(pos);
         let (extra, rows) = match model.mtp_coarse.as_ref() {
             Some(crate::coarse::Proposal::Two(head)) if pages.is_none() => {
@@ -1345,7 +1339,7 @@ mod tests {
             experts,
             shared: crate::shared::synthetic_shared(),
             head: g.mix(256),
-            vocab: V,
+            vocab: dflash::DraftVocab::Fixed(V),
             sparse_history: false,
             min_gap: 0.,
             first_gap: 0.,

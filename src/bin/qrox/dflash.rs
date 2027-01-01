@@ -131,6 +131,64 @@ struct Layer {
     up: Matrix,
     down: Matrix,
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum DraftVocab {
+    Fixed(usize),
+    Auto,
+}
+
+impl DraftVocab {
+    pub(super) fn load(key: &str) -> io::Result<Self> {
+        match std::env::var_os(key) {
+            None => Ok(Self::Fixed(V)),
+            Some(v) if v == "auto" => Ok(Self::Auto),
+            Some(v) => v.to_str().and_then(|s| s.parse().ok())
+                .filter(|n| (32..=V).contains(n))
+                .map(Self::Fixed).ok_or_else(invalid),
+        }
+    }
+
+    pub(super) fn prefix(self, history: &[u64]) -> usize {
+        if let Self::Fixed(n) = self {
+            return n;
+        }
+        // Repeated IDs are already in the history supplement. Widen only
+        // for two new IDs outside the current tier in the last 16 tokens.
+        let mut high = 0;
+        let mut second = 0;
+        for i in history.len().saturating_sub(16)..history.len() {
+            let id = history[i];
+            if id < 4096 || id >= V as u64 || id <= second || history[..i].contains(&id) {
+                continue;
+            }
+            second = second.max(high.min(id));
+            high = high.max(id);
+        }
+        match second {
+            0..=4095 => 4096,
+            4096..=32767 => 32768,
+            32768..=98303 => 98304,
+            _ => V,
+        }
+    }
+}
+
+#[test]
+fn draft_vocab_tracks_only_recent_first_occurrences() {
+    let auto = DraftVocab::Auto;
+    assert_eq!(auto.prefix(&[]), 4096);
+    assert_eq!(auto.prefix(&[100000, 100000, V as u64]), 4096);
+    assert_eq!(auto.prefix(&[4096, 100000]), 32768);
+    assert_eq!(auto.prefix(&[100000, 32768, 40000]), 98304);
+    assert_eq!(auto.prefix(&[100000, 98304]), V);
+    let mut h = vec![100000, 98304];
+    h.extend([0; 14]);
+    assert_eq!(auto.prefix(&h), V);
+    h.push(100000);
+    assert_eq!(auto.prefix(&h), 4096);
+    assert_eq!(DraftVocab::Fixed(32).prefix(&h), 32);
+}
+
 // Keep original vocabulary IDs for the successor codebook and the verifier.
 pub(super) fn draft_pages(prefix: usize, history: &[u64]) -> Option<Vec<usize>> {
     use crate::parallel::DRAFT_PAGE;
@@ -159,7 +217,7 @@ pub(super) struct Weights {
     hn: Vec<f32>,
     norm: Vec<f32>,
     selector: Matrix,
-    vocab: usize,
+    vocab: DraftVocab,
     sparse: bool,
     head5: bool,
     pred: Vec<u8>,
@@ -237,14 +295,7 @@ impl Weights {
             panel_enabled,
             head5,
             sparse: std::env::var("QROX_DFLASH_SPARSE").as_deref() == Ok("1"),
-            vocab: match std::env::var_os("QROX_DFLASH_VOCAB") {
-                None => V,
-                Some(v) => v
-                    .to_str()
-                    .and_then(|s| s.parse().ok())
-                    .filter(|n| (32..=V).contains(n))
-                    .ok_or_else(invalid)?,
-            },
+            vocab: DraftVocab::load("QROX_DFLASH_VOCAB")?,
             layers,
             fc: r.matrix("fc.weight", H, T)?,
             hn: r.vec("hidden_norm.weight", &[H])?,
@@ -1109,6 +1160,7 @@ impl State {
             return Err(invalid());
         }
         let packed = packed_input(&x);
+        let vocab = w.vocab.prefix(&history[..=pos]);
         let choices = (|| {
             #[cfg(all(
                 target_arch = "x86_64",
@@ -1118,7 +1170,7 @@ impl State {
                 target_feature = "fma"
             ))]
             if let Some((panels, true)) = model.head16 {
-                let pages = draft_pages(w.vocab, &history[..=pos]);
+                let pages = draft_pages(vocab, &history[..=pos]);
                 use crate::parallel::vnni::panel_draft;
                 use qrox::q8::Head16;
                 if w.head5 {
@@ -1131,7 +1183,7 @@ impl State {
                     pages.as_deref(),
                 );
             }
-            if w.sparse && w.vocab < V {
+            if w.sparse && vocab < V {
                 let score = if prefix3 {
                     crate::parallel::draft_sparse::<true>
                 } else {
@@ -1140,11 +1192,11 @@ impl State {
                 return score(
                     &model.out.blocks,
                     &packed,
-                    w.vocab.next_multiple_of(crate::parallel::DRAFT_PAGE),
+                    vocab.next_multiple_of(crate::parallel::DRAFT_PAGE),
                     &history[..=pos],
                 );
             }
-            let pages = draft_pages(w.vocab, &history[..=pos]);
+            let pages = draft_pages(vocab, &history[..=pos]);
             if prefix3 {
                 return crate::parallel::draft_two(
                     &model.out.blocks,
@@ -1418,8 +1470,13 @@ mod tests {
             .build()
             .unwrap();
         pool.install(|| {
-            for vocab in [8192, 32768, V] {
-                w.vocab = vocab;
+            let auto = w.vocab == DraftVocab::Auto;
+            for vocab in if auto { vec![0] } else { vec![8192, 32768, V] } {
+                if !auto {
+                    w.vocab = DraftVocab::Fixed(vocab);
+                }
+                let mut tiers = [0usize; 4];
+                let mut scan_rows = Vec::new();
                 w.sparse = true;
                 let mut state = State::new(first - 1);
                 let mut short = State::new(first - 1);
@@ -1433,6 +1490,14 @@ mod tests {
                 for pos in first - 1..ids.len() - 5 {
                     for (l, rows) in &taps {
                         state.capture(*l, &rows[state.base..pos], state.base);
+                    }
+                    let prefix = w.vocab.prefix(&ids[..=pos]);
+                    let mut extra: Vec<_> = ids[..=pos].iter().copied().filter(|&id| id >= prefix as u64).collect();
+                    extra.sort_unstable();
+                    extra.dedup();
+                    scan_rows.push(prefix + extra.len());
+                    if auto {
+                        tiers[[4096, 32768, 98304, V].iter().position(|&n| n == prefix).unwrap()] += 1;
                     }
                     let (draft, full_margins) = state.propose_from(&w, &source, &mut r, &ids[..=pos], pos, false).unwrap();
                     for (l, rows) in &taps {
@@ -1462,11 +1527,16 @@ mod tests {
                     }
                 }
                 eprintln!("vocab={vocab} matches={hist:?} miss_rank_2_34_516_other={miss:?} rounds={rounds} committed={tokens} mean={:.3}", tokens as f64 / rounds as f64);
+                if auto {
+                    eprintln!("auto_vocab windows_per_tier={tiers:?}");
+                }
                 // Stop all policies at exactly the same output length.
                 for mode in ["trim", "short", "adaptive"] {
                     let mut policy = DraftWidth::default();
                     let (mut cursor, mut calls, mut small, mut verified) = (0, 0, 0, 0);
+                    let mut rows = 0;
                     while cursor < observations.len() {
+                        rows += scan_rows[cursor];
                         let (matches, margins) = observations[cursor];
                         let narrow = mode == "short" || (mode == "adaptive" && policy.short());
                         let cap = if narrow { 3 } else { 6 };
@@ -1478,7 +1548,7 @@ mod tests {
                         calls += 1;
                         small += usize::from(narrow);
                     }
-                    eprintln!("mode={mode} tokens={cursor} calls={calls} short={small} verified={verified}");
+                    eprintln!("mode={mode} tokens={cursor} calls={calls} short={small} verified={verified} rows={rows}");
                 }
                 if !trees.is_empty() {
                     assert_eq!(trees.len(), observations.len());
