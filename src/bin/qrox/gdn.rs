@@ -22,6 +22,7 @@ thread_local! {
     pub(super) static BA_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SHIFT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SHORT_CALLS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
     pub(super) static DIRECT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_PROFILE: std::cell::Cell<Option<[(usize, std::time::Duration); 5]>> =
         const { std::cell::Cell::new(None) };
@@ -1960,6 +1961,11 @@ impl Layer {
             ))]
             if (3..=5).contains(&live) && self.stripes.six != 0 && self.stripes.short_panel {
                 if input && self.stripes.input.enabled {
+                    if PAIR_PROFILE.get().is_some() {
+                        let mut calls = SHORT_CALLS.get();
+                        calls[live - 3] += 1;
+                        SHORT_CALLS.set(calls);
+                    }
                     return self.stripes.input.project_prefix(x, y, live);
                 }
                 if !input && self.stripes.output.enabled {

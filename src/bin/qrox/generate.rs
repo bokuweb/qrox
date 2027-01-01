@@ -2204,6 +2204,7 @@ pub fn run(
             crate::parallel::GDN_PAIR_ROWS.set(pair_rows);
             gdn::JOIN_BA.set(join_ba);
             gdn::BA_JOINS.set(0);
+            gdn::SHORT_CALLS.set([0; 3]);
             gdn::DIRECT_CALLS.set(0);
             gdn::SHIFT_CALLS.set(0);
             gdn::PAIR_REUSES.set(0);
@@ -2868,6 +2869,17 @@ pub fn run(
             let mut ahead_calls = 0;
             let mut triple_calls = 0;
             let mut packed_calls = [0usize; 2];
+            if short_panel {
+                let mut counts = [0usize; 3];
+                for local in pool.broadcast(|_| gdn::SHORT_CALLS.take()) {
+                    for (n, k) in counts.iter_mut().zip(local) {
+                        *n += k;
+                    }
+                }
+                for (i, n) in counts.into_iter().enumerate() {
+                    println!("gdn_short_width={} input_calls={n}", i + 3);
+                }
+            }
             let mut gfni_calls = 0;
             for (counts, hits, recycled, joined, z, gfni, tuned, early, align, ahead, triples, packed) in pool.broadcast(|_| {
                 (
