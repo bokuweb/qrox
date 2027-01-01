@@ -2,6 +2,8 @@
 mod dflash;
 mod fields;
 mod mtp;
+#[cfg(test)]
+mod reads;
 mod rejection;
 use super::*;
 use crate::{gguf::Ngrams, ple, qsa};
