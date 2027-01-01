@@ -1,6 +1,6 @@
-//! Four-bit upper half of Q8_0 rows with a proven distance to the full score.
+//! Four- or six-bit approximation of Q8_0 rows with a proven distance to the full score.
 //!
-//! Every weight is split as `v = STEP * h + e`, `h` in -8..=7. Only `h` is
+//! Every weight is split as `v = step * h + e`, with a signed 4- or 6-bit code. Only `h` is
 //! stored. Cauchy-Schwarz bounds the omitted `e` part, so a caller can discard
 //! rows that cannot win and score the others from the original weights.
 extern crate std;
@@ -13,8 +13,8 @@ const ROUNDING: f64 = 2e-5;
 
 /// Sixteen rows of `B` blocks. Nibbles are ordered for four-byte dot products.
 #[repr(C, align(64))]
-pub struct Panel<const B: usize> {
-    nibbles: [[u8; 256]; B],
+pub struct Panel<const B: usize, const BYTES: usize = 256> {
+    codes: [[u8; BYTES]; B],
     scales: [[[u8; 2]; 16]; B],
     /// Multiply by the input norm to bound |full - coarse|.
     pub radius: [f32; 16],
@@ -32,7 +32,7 @@ impl Input {
         Self {
             groups: core::array::from_fn(|g| core::array::from_fn(|k| x.values[4 * g + k])),
             bias: -8 * x.values.iter().map(|&v| v as i32).sum::<i32>(),
-            factor: STEP as f32 * half(x.scale),
+            factor: half(x.scale),
         }
     }
 }
@@ -59,14 +59,18 @@ pub fn norm(x: &[Block]) -> f32 {
     round_up(sum.sqrt() * (1. + 1e-12))
 }
 
-impl<const B: usize> Panel<B> {
+impl<const B: usize, const BYTES: usize> Panel<B, BYTES> {
+    const SIX: bool = BYTES == 384;
+    const STRIDE: i32 = if Self::SIX { 4 } else { STEP };
+    const OFFSET: i32 = if Self::SIX { 32 } else { 8 };
     /// Packs exactly sixteen complete rows. Non-finite scales are rejected.
     pub fn pack(rows: &[Block]) -> Option<Self> {
+        const { assert!(BYTES == 256 || BYTES == 384) };
         if B == 0 || rows.len() != 16 * B || rows.iter().any(|b| !half(b.scale).is_finite()) {
             return None;
         }
         let mut p = Self {
-            nibbles: [[0; 256]; B],
+            codes: [[0; BYTES]; B],
             scales: [[[0; 2]; 16]; B],
             radius: [0.; 16],
         };
@@ -78,12 +82,19 @@ impl<const B: usize> Panel<B> {
                 let (mut e2, mut v2) = (0, 0);
                 for (i, &v) in block.values.iter().enumerate() {
                     let v = v as i32;
-                    let h = (v + 8).div_euclid(STEP).clamp(-8, 7);
-                    e2 += (v - STEP * h).pow(2);
+                    let h = (v + Self::STRIDE / 2)
+                        .div_euclid(Self::STRIDE)
+                        .clamp(-Self::OFFSET, Self::OFFSET - 1);
+                    e2 += (v - Self::STRIDE * h).pow(2);
                     v2 += v * v;
                     let group = i / 4;
-                    p.nibbles[b][group / 2 * 64 + r * 4 + i % 4] |=
-                        ((h + 8) as u8) << (group % 2 * 4);
+                    let code = (h + Self::OFFSET) as u8;
+                    let lane = r * 4 + i % 4;
+                    p.codes[b][group / 2 * 64 + lane] |= (code & 15) << (group % 2 * 4);
+                    if Self::SIX {
+                        // One high plane per four groups of four input bytes.
+                        p.codes[b][256 + group / 4 * 64 + lane] |= (code >> 4) << (group % 4 * 2);
+                    }
                 }
                 omitted += d * d * e2 as f64;
                 full += d * d * v2 as f64;
@@ -121,18 +132,24 @@ impl<const B: usize> Panel<B> {
         for (b, columns) in x.iter().enumerate() {
             let scales = self.scales[b].map(half);
             for (x, y) in columns.iter().zip(&mut *out) {
-                let mut sums = [x.bias; 16];
-                for (pair, bytes) in self.nibbles[b].as_chunks::<64>().0.iter().enumerate() {
+                let mut sums = [x.bias * (Self::OFFSET / 8); 16];
+                for (pair, bytes) in self.codes[b][..256].as_chunks::<64>().0.iter().enumerate() {
                     let (lo, hi) = (x.groups[2 * pair], x.groups[2 * pair + 1]);
-                    for (sum, w) in sums.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                    for (r, (sum, w)) in sums.iter_mut().zip(bytes.as_chunks::<4>().0).enumerate() {
                         for k in 0..4 {
-                            *sum += (w[k] & 15) as i32 * lo[k] as i32
-                                + (w[k] >> 4) as i32 * hi[k] as i32;
+                            let high = if Self::SIX {
+                                self.codes[b][256 + pair / 2 * 64 + r * 4 + k] >> (4 * (pair % 2))
+                            } else {
+                                0
+                            };
+                            let a = (w[k] & 15) | ((high & 3) << 4);
+                            let z = (w[k] >> 4) | ((high & 12) << 2);
+                            *sum += a as i32 * lo[k] as i32 + z as i32 * hi[k] as i32;
                         }
                     }
                 }
                 for r in 0..16 {
-                    y[r] += sums[r] as f32 * (x.factor * scales[r]);
+                    y[r] += sums[r] as f32 * (x.factor * Self::STRIDE as f32 * scales[r]);
                 }
             }
         }
@@ -149,17 +166,36 @@ impl<const B: usize> Panel<B> {
     fn score512<const N: usize>(&self, x: &[[Input; N]; B], out: &mut [[f32; 16]; N]) {
         use core::arch::x86_64::*;
         // The panel is 64-byte aligned and all arrays have fixed sizes.
-        // Nibbles are 0..=15, so four products per lane cannot saturate.
+        // Unsigned codes are at most 63, so four products per lane cannot saturate.
         unsafe {
             let mask = _mm512_set1_epi8(15);
             let mut acc = [_mm512_setzero_ps(); N];
             for b in 0..B {
                 let mut sums: [__m512i; N] =
-                    core::array::from_fn(|c| _mm512_set1_epi32(x[b][c].bias));
+                    core::array::from_fn(|c| _mm512_set1_epi32(x[b][c].bias * (Self::OFFSET / 8)));
                 for pair in 0..4 {
-                    let w = _mm512_load_si512(self.nibbles[b].as_ptr().add(64 * pair).cast());
-                    let lo = _mm512_and_si512(w, mask);
-                    let hi = _mm512_and_si512(_mm512_srli_epi32::<4>(w), mask);
+                    let w = _mm512_load_si512(self.codes[b].as_ptr().add(64 * pair).cast());
+                    let mut lo = _mm512_and_si512(w, mask);
+                    let mut hi = _mm512_and_si512(_mm512_srli_epi32::<4>(w), mask);
+                    if Self::SIX {
+                        let upper = _mm512_load_si512(
+                            self.codes[b].as_ptr().add(256 + 64 * (pair / 2)).cast(),
+                        );
+                        let upper = if pair % 2 == 0 {
+                            upper
+                        } else {
+                            _mm512_srli_epi32::<4>(upper)
+                        };
+                        let bits = _mm512_set1_epi8(48);
+                        lo = _mm512_or_si512(
+                            lo,
+                            _mm512_and_si512(bits, _mm512_slli_epi32::<4>(upper)),
+                        );
+                        hi = _mm512_or_si512(
+                            hi,
+                            _mm512_and_si512(bits, _mm512_slli_epi32::<2>(upper)),
+                        );
+                    }
                     for c in 0..N {
                         let g = &x[b][c].groups;
                         let a = _mm512_set1_epi32(i32::from_ne_bytes(g[2 * pair].map(|v| v as u8)));
@@ -170,7 +206,8 @@ impl<const B: usize> Panel<B> {
                 }
                 let scales = _mm512_cvtph_ps(_mm256_loadu_si256(self.scales[b].as_ptr().cast()));
                 for c in 0..N {
-                    let f = _mm512_mul_ps(_mm512_set1_ps(x[b][c].factor), scales);
+                    let f =
+                        _mm512_mul_ps(_mm512_set1_ps(x[b][c].factor * Self::STRIDE as f32), scales);
                     acc[c] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(sums[c]), f, acc[c]);
                 }
             }
@@ -201,6 +238,11 @@ mod tests {
 
     #[test]
     fn full_scores_stay_inside_the_radius() {
+        check_radius::<256>();
+        check_radius::<384>();
+    }
+
+    fn check_radius<const BYTES: usize>() {
         let mut seed = 7;
         for round in 0..200 {
             let mut w = blocks(16 * 4, &mut seed);
@@ -221,7 +263,7 @@ mod tests {
                     x[b].scale = w[5 * 4 + b].scale;
                 }
             }
-            let p = Panel::<4>::pack(&w).unwrap();
+            let p = Panel::<4, BYTES>::pack(&w).unwrap();
             let input: [[Input; 3]; 4] =
                 core::array::from_fn(|b| core::array::from_fn(|c| Input::new(&x[c * 4 + b])));
             let mut got = [[0.; 16]; 3];

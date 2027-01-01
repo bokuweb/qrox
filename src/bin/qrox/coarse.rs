@@ -1,4 +1,4 @@
-//! Greedy vocabulary search that reads a four-bit head first and rescores
+//! Greedy vocabulary search that reads a four- or six-bit head first and rescores
 //! every row that could still win. `Bound::Proven` equals a scan of all Q8_0
 //! rows. `Bound::Likely` assumes that omitted bits act like independent noise.
 use qrox::q8::{
@@ -17,6 +17,8 @@ const PAUSE: usize = 32;
 pub enum Bound {
     /// Cauchy-Schwarz. Never drops the winner, but needs a clear winner.
     Proven,
+    /// Same bound with a smaller quantization error.
+    Six,
     /// Eight standard deviations of independent errors. Not a guarantee.
     Likely,
     /// Tighter heuristic for proposals only. Never select target tokens with it.
@@ -25,7 +27,7 @@ pub enum Bound {
 impl Bound {
     fn factor(self) -> f32 {
         match self {
-            Self::Proven => 1.,
+            Self::Proven | Self::Six => 1.,
             Self::Draft => 2. / ((32 * B) as f32).sqrt(),
             Self::Likely => 8. / ((32 * B) as f32).sqrt(),
         }
@@ -34,9 +36,11 @@ impl Bound {
 
 pub struct Head {
     panels: Vec<Panel<B>>,
+    six: Vec<Panel<B, 384>>,
     pub bound: Bound,
     pause: usize,
     skip: AtomicUsize,
+    passes: [AtomicUsize; 3],
     calls: AtomicUsize,
     rescored: AtomicUsize,
     fallbacks: AtomicUsize,
@@ -54,33 +58,53 @@ impl Head {
             return None;
         }
         Some(Self {
-            panels: w
-                .par_chunks_exact(16 * B)
-                .map(Panel::pack)
-                .collect::<Option<_>>()?,
+            panels: if bound == Bound::Six {
+                Vec::new()
+            } else {
+                w.par_chunks_exact(16 * B)
+                    .map(Panel::pack)
+                    .collect::<Option<_>>()?
+            },
+            six: if bound == Bound::Six {
+                w.par_chunks_exact(16 * B)
+                    .map(Panel::pack)
+                    .collect::<Option<_>>()?
+            } else {
+                Vec::new()
+            },
             bound,
             pause: PAUSE,
             skip: 0.into(),
+            passes: Default::default(),
             calls: 0.into(),
             rescored: 0.into(),
             fallbacks: 0.into(),
         })
     }
     pub fn bytes(&self) -> usize {
-        std::mem::size_of_val(&self.panels[..])
+        std::mem::size_of_val(&self.panels[..]) + std::mem::size_of_val(&self.six[..])
     }
     /// Columns searched, rows rescored from Q8_0, and full scans since last read.
     pub fn take_stats(&self) -> [usize; 3] {
         [&self.calls, &self.rescored, &self.fallbacks].map(|v| v.swap(0, Relaxed))
     }
 
+    /// Requests, packed scans attempted, and Q8 scans (including paused requests).
+    pub fn take_passes(&self) -> [usize; 3] {
+        self.passes.each_ref().map(|v| v.swap(0, Relaxed))
+    }
+
     pub fn greedy<const N: usize>(&self, w: &[Block], x: &[Block]) -> std::io::Result<[u64; N]> {
-        if x.len() != N * B || w.len() != self.panels.len() * 16 * B {
+        if x.len() != N * B || w.len() != (self.panels.len() + self.six.len()) * 16 * B {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         self.calls.fetch_add(N, Relaxed);
         // One decoder drives this head, so a relaxed counter is sufficient.
         let skip = self.skip.load(Relaxed);
+        self.passes[0].fetch_add(1, Relaxed);
+        if skip == 0 {
+            self.passes[1].fetch_add(1, Relaxed);
+        }
         if skip > 0 {
             self.skip.store(skip - 1, Relaxed);
         } else if let Some(ids) = self.search(w, x) {
@@ -90,21 +114,33 @@ impl Head {
         }
         // Too many possible winners or a non-finite value. The full scan
         // keeps its own validation and error handling.
+        self.passes[2].fetch_add(1, Relaxed);
         self.fallbacks.fetch_add(N, Relaxed);
         crate::parallel::greedy(w, x)
     }
 
     fn search<const N: usize>(&self, w: &[Block], x: &[Block]) -> Option<[u64; N]> {
+        if self.six.is_empty() {
+            self.search_panels(w, x, &self.panels)
+        } else {
+            self.search_panels(w, x, &self.six)
+        }
+    }
+
+    fn search_panels<const N: usize, const BYTES: usize>(
+        &self,
+        w: &[Block],
+        x: &[Block],
+        panels: &[Panel<B, BYTES>],
+    ) -> Option<[u64; N]> {
         let input: [[Input; N]; B] =
             std::array::from_fn(|b| std::array::from_fn(|c| Input::new(&x[c * B + b])));
         let norms: [f32; N] = std::array::from_fn(|c| norm(&x[c * B..][..B]) * self.bound.factor());
-        let grain = self
-            .panels
+        let grain = panels
             .len()
             .div_ceil(rayon::current_num_threads() * 4)
             .max(1);
-        let parts: Vec<Found<N>> = self
-            .panels
+        let parts: Vec<Found<N>> = panels
             .par_chunks(grain)
             .enumerate()
             .map(|(i, panels)| scan(panels, i * grain * 16, &input, &norms))
@@ -126,7 +162,7 @@ impl Head {
             );
         }
         // Scattered rows cost more than streamed rows. Cap the extra reads.
-        if jobs.len() > (self.panels.len() * N).max(16) {
+        if jobs.len() > (panels.len() * N).max(16) {
             return None;
         }
         self.rescored.fetch_add(jobs.len(), Relaxed);
@@ -153,8 +189,8 @@ impl Head {
     }
 }
 
-fn scan<const N: usize>(
-    panels: &[Panel<B>],
+fn scan<const N: usize, const BYTES: usize>(
+    panels: &[Panel<B, BYTES>],
     start: usize,
     input: &[[Input; N]; B],
     norms: &[f32; N],
@@ -230,7 +266,16 @@ mod tests {
         w[300 * B].values[0] = 0;
         let mut head = Head::pack(&w, Bound::Proven).unwrap();
         head.pause = 0;
-        for (threads, bound) in [(1, Bound::Proven), (3, Bound::Proven), (3, Bound::Likely)] {
+        for (threads, bound) in [
+            (1, Bound::Proven),
+            (3, Bound::Proven),
+            (3, Bound::Likely),
+            (3, Bound::Six),
+        ] {
+            if bound == Bound::Six {
+                head = Head::pack(&w, bound).unwrap();
+                head.pause = 0;
+            }
             head.bound = bound;
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -279,6 +324,8 @@ mod tests {
             assert_eq!(head.greedy::<1>(&w, clear).unwrap(), [77]);
         }
         assert_eq!(head.take_stats(), [PAUSE, 0, PAUSE]);
+        assert_eq!(head.take_passes(), [PAUSE + 1, 1, PAUSE + 1]);
+        assert_eq!(head.take_passes(), [0; 3]);
         assert_eq!(head.greedy::<1>(&w, clear).unwrap(), [77]);
         assert_eq!(head.take_stats(), [1, 1, 0]);
         x[3].values = [1; 32];
