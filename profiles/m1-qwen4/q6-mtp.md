@@ -5153,3 +5153,33 @@ MTPの先頭スコアが閾値未満ならDFlash2を使う。選んだ後での�
 
 JSON転記59位置は両方の先頭が全件一致。幅6でどの閾値でも本体10回。
 今回の切り替えでは本体回数を減らせず、通常生成には組み込まない。
+
+### 1位置だけが使うExpertの分割とワーカーの待ち仕事
+
+`QROX_MTP_BUSY_SPLIT=1` は `QROX_MTP_SPLIT=1` かつ `QROX_MTP_DOWN8=0`
+のとき、1位置だけが使うExpertでgate/upの半分ずつを担当する各ワーカーが
+自身のキューを確認する。待ち仕事があればその半分のgateとupを逐次に計算する。
+downの開始時にも再確認し、待ち仕事があれば4分割を省く。
+他の位置と共有するExpertの分割や重みの読み出し量は変えない。
+
+M1 Pro、4スレッド、実モデル UD-Q6_K。9入力80生成で暖機後に順逆各8回、
+各設定8回の中央値。暖機を含む18回すべてで参照IDと一致。
+本体41回、1個目31回、2個目7回採択。
+
+|設定|幅2 Expert ms|幅3 Expert ms|本体 ms|復元 ms|単独 tok/s|
+|---|---:|---:|---:|---:|---:|
+|既存|693.25|203.47|3071.36|13.52|22.474|
+|待ち仕事で分割を省略|713.91|207.57|3142.69|13.74|21.986|
+
+暖機後にもmajor faultのある試行を含む。改善を確認できず既定は無効。
+AMDでの速度や標準llama.cpp比を示す数字ではない。
+
+```sh
+cargo build --release --locked --bin qrox
+for reverse in 0 1; do
+  QROX_THREADS=4 QROX_QSA_FLASH_INPUTS=1 QROX_Q8_EVEN=1 \
+  QROX_COMPARE_BUSY_SPLIT=1 QROX_REVERSE=$reverse \
+  QROX_EXPECT_IDS=profiles/m1-qwen4/story-q6-greedy80.ids \
+  bash benches/mtp_pack_prefix.sh "$model" profiles/m1-qwen4/story.ids
+done
+```

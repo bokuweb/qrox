@@ -1424,6 +1424,7 @@ pub fn run(
         (_, Ok("4")) if live_split => 4,
         _ => return Err(invalid()),
     };
+    let busy_flags = flags("QROX_MTP_BUSY_SPLIT", "0")?;
     let down8_flags = flags("QROX_MTP_DOWN8", "0")?;
     let split_tail = live_split && flags("QROX_MTP_SPLIT_TAIL", "0")? == [true];
     let stack_pair = group_split == 4 && flags("QROX_MTP_STACK_PAIR", "0")? == [true];
@@ -1642,6 +1643,8 @@ pub fn run(
         let live_split = live_split || split;
         let queue_local = queue_limits[round % queue_limits.len()];
         let down8 = live_split && down8_flags[round % down8_flags.len()];
+        let busy_split = live_split && !down8 && busy_flags[round % busy_flags.len()];
+        println!("mtp_busy_split={busy_split}");
         let group_split = if split { 4 } else { group_split };
         #[cfg(unix)]
         if std::env::var_os("QROX_RANDOM_MAP").is_some() {
@@ -2103,6 +2106,7 @@ pub fn run(
             crate::moe::LIVE_JOIN.set(live_join);
             crate::moe::LIVE_SHARED_ROWS.set(live_shared);
             crate::moe::LIVE_SPLIT.set(live_split);
+            crate::moe::LIVE_BUSY_SPLIT.set(busy_split);
             crate::moe::LIVE_DOWN8.set(down8);
             crate::moe::LIVE_GROUP_SPLIT.set(group_split);
             crate::moe::LIVE_SPLIT_TAIL.set(split_tail);

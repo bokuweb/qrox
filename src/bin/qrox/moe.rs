@@ -597,6 +597,7 @@ thread_local! {
     pub(super) static LIVE_JOIN: std::cell::Cell<LiveJoin> = const {std::cell::Cell::new(LiveJoin::Routed)};
     pub(super) static LIVE_DIRECT_ADD: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_SHARED_ROWS: std::cell::Cell<crate::shared::SharedRows> = const {std::cell::Cell::new(crate::shared::SharedRows::Off)};
+    pub(super) static LIVE_BUSY_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_DOWN8: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_QUEUE_LOCAL: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static LIVE_SPLIT_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1615,6 +1616,7 @@ fn dispatch_groups(
     let threshold = GROUP_QUARTERS.get();
     // Read the policy before dispatch. A stolen job may run on another worker.
     let live_parts = if split_live { LIVE_GROUP_SPLIT.get() } else { 0 };
+    let busy_split = split_live && LIVE_BUSY_SPLIT.get();
     let down8 = split_live && LIVE_DOWN8.get();
     let split_single = split_live || (inputs.len() == 6 && SIX_SPLIT.get());
     let two = LIVE_Q6_TWO.get();
@@ -1644,7 +1646,9 @@ fn dispatch_groups(
         // Let idle workers steal disjoint rows, retaining whole Q8 blocks.
         if (split_single || finish) && g.len() == 1 {
             let q = &inputs[g[0].1 / 8];
-            if down8 {
+            if busy_split && !down8 {
+                split_rows_mode::<4, true>(q, weights, &mut dst[0]);
+            } else if down8 {
                 split_rows::<8>(q, weights, &mut dst[0]);
             } else {
                 split_expert(q, weights, &mut dst[0]);
@@ -1793,7 +1797,12 @@ fn run(q: &[Input; 8], batch: &[[Matrix; 3]], outputs: &mut [[f32; 2048]]) {
 // Each half of gate/up feeds one complete 256-element activation block.
 // Preserve its scale and reduction order even when workers steal subtrees.
 #[cfg(feature = "runtime")]
-fn split_hidden(q: &[Input; 8], [gate, up, _]: &[Matrix; 3]) -> [Input; 2] {
+fn split_hidden(q: &[Input; 8], weights: &[Matrix; 3]) -> [Input; 2] {
+    split_hidden_mode::<false>(q, weights)
+}
+
+#[cfg(feature = "runtime")]
+fn split_hidden_mode<const BUSY: bool>(q: &[Input; 8], [gate, up, _]: &[Matrix; 3]) -> [Input; 2] {
     let hidden = |half: usize| {
         let projection = |m: &Matrix| {
             let mut y = [0.; 256];
@@ -1801,7 +1810,13 @@ fn split_hidden(q: &[Input; 8], [gate, up, _]: &[Matrix; 3]) -> [Input; 2] {
             m.apply_rows(&m.1[half * size..(half + 1) * size], q, &mut y);
             y
         };
-        let (mut a, b) = rayon::join(|| projection(gate), || projection(up));
+        // Recheck after stealing a half. Other experts in this worker's
+        // deque already expose parallelism, so keep both projections local.
+        let (mut a, b) = if BUSY && rayon_core::current_thread_has_pending_tasks() == Some(true) {
+            (projection(gate), projection(up))
+        } else {
+            rayon::join(|| projection(gate), || projection(up))
+        };
         crate::silu::apply(&mut a, &b);
         quant(&a)
     };
@@ -1814,10 +1829,20 @@ fn split_expert(q: &[Input; 8], weights: &[Matrix; 3], dst: &mut [f32; 2048]) {
 }
 #[cfg(feature = "runtime")]
 fn split_rows<const PARTS: usize>(q: &[Input; 8], weights: &[Matrix; 3], dst: &mut [f32; 2048]) {
+    split_rows_mode::<PARTS, false>(q, weights, dst);
+}
+
+#[cfg(feature = "runtime")]
+fn split_rows_mode<const PARTS: usize, const BUSY: bool>(
+    q: &[Input; 8], weights: &[Matrix; 3], dst: &mut [f32; 2048],
+) {
     use rayon::prelude::*;
     const { assert!(matches!(PARTS, 4 | 8)) };
-    let h = split_hidden(q, weights);
+    let h = split_hidden_mode::<BUSY>(q, weights);
     let down = &weights[2];
+    if BUSY && rayon_core::current_thread_has_pending_tasks() == Some(true) {
+        return down.apply(&h, dst);
+    }
     dst.par_chunks_mut(2048 / PARTS)
         .zip(down.1.par_chunks_exact(down.1.len() / PARTS))
         .for_each(|(y, w)| down.apply_rows(w, &h, y));
@@ -3331,6 +3356,7 @@ fn queue_local_only_counts_consecutive_jobs_with_pending_work() {
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 fn split_experts_match_full_rows() {
+    let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     // Mixed Q5/Q6 and all-Q6 layers, contiguous and sparse routing.
     for (kind, size) in [(13, 176), (14, 210)] {
         let (q, weights) = fixture(kind, size, (14, 210), 17);
@@ -3375,6 +3401,18 @@ fn split_experts_match_full_rows() {
         let mut actual = [0.; 2048];
         split_expert(&q, &weights, &mut actual);
         assert_eq!(actual, expected[0], "kind={kind}");
+        let mut busy = [0.; 2048];
+        // A single worker cannot lose its queued sibling to a thief.
+        single.install(|| {
+            rayon::join(
+                || {
+                    assert_eq!(rayon_core::current_thread_has_pending_tasks(), Some(true));
+                    split_rows_mode::<4, true>(&q, &weights, &mut busy);
+                },
+                || (),
+            );
+        });
+        assert_eq!(busy.map(f32::to_bits), expected[0].map(f32::to_bits));
         actual.fill(f32::NAN);
         split_rows::<8>(&q, &weights, &mut actual);
         assert_eq!(actual.map(f32::to_bits), expected[0].map(f32::to_bits), "kind={kind}");
