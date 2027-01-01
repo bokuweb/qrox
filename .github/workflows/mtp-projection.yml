@@ -2,6 +2,10 @@ name: MTP shared token projection
 on:
   workflow_dispatch:
     inputs:
+      pair_planes:
+        description: Compare 64-byte aligned Q8 pairs with compact pairs and raw inputs
+        type: boolean
+        default: false
       live_extension:
         description: Compare live projections with dynamic MTP up to five candidates
         type: boolean
@@ -69,6 +73,18 @@ jobs:
         run: |
           if [[ "${{ inputs.shifted_draft }}" == true && "${{ inputs.low_window }}" != true ]]; then exit 2; fi
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.pair_planes }}" == true ]]; then
+            set -o pipefail
+            if ! grep -qw avx512_vnni /proc/cpuinfo; then
+              echo "::notice::Skipping paired Q8 test without VNNI"
+              exit 0
+            fi
+            rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o planes
+            ./planes dual_matches_columns
+            ./planes --exact q8::packed::profile_pair_planes --ignored --nocapture | tee planes.log
+            test "$(grep -c 'gdn_planes blocks=' planes.log)" -eq 2
+            exit 0
+          fi
           if [[ "${{ inputs.live_extension }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
               echo "::notice::Live timing requires AMD EPYC with AVX-512 VNNI"
@@ -155,7 +171,7 @@ jobs:
           QROX_MTP_PREP_ITERS=30000 cargo test --release --locked --bin qrox shared_input_matches_materialized_columns -- --nocapture
           cargo run --locked --release --no-default-features --example mtp_projection
       - name: Compare warmed single-sequence synthetic decode on AMD
-        if: ${{ !inputs.single_head && !inputs.live_extension }}
+        if: ${{ !inputs.pair_planes && !inputs.single_head && !inputs.live_extension }}
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
             if [[ "${{ inputs.compact_reject }}" == true ]]; then

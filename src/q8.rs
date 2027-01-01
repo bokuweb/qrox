@@ -1057,22 +1057,32 @@ pub mod packed {
     // Subtract unsigned bias in i32 before conversion, including for -128.
     #[cfg(target_arch = "x86_64")]
     fn compact_zmm_tile<const R: usize>(w: &[Block], p: &[CompactPair], out: &mut [[f32; 6]]) {
+        compact_zmm_input::<R>(w, p.len(), out, |k| (&p[k].values, p[k].scales));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn compact_zmm_input<'a, const R: usize>(
+        w: &[Block], n: usize, out: &mut [[f32; 6]],
+        input: impl Fn(usize) -> (&'a [[u8; 32]; 2], [f32; 2]),
+    ) {
         use core::arch::x86_64::*;
         assert_eq!(out.len(), R);
-        assert_eq!(w.len(), R * p.len());
+        assert_eq!(w.len(), R * n);
         // SAFETY: values holds two contiguous 32-byte arrays. Every row
-        // contains p.len() blocks. Each weight load covers exactly 32 bytes.
+        // contains n blocks. Each weight load covers exactly 32 bytes.
         unsafe {
             let mut acc = [_mm512_setzero_ps(); R];
-            for (k, x) in p.iter().enumerate() {
-                let xv = _mm512_loadu_si512(x.values.as_ptr().cast());
+            for k in 0..n {
+                let (values, factors) = input(k);
+                let xv = _mm512_loadu_si512(values.as_ptr().cast());
                 let scales = _mm512_mask_blend_ps(
                     0xff00,
-                    _mm512_set1_ps(x.scales[0]),
-                    _mm512_set1_ps(x.scales[1]),
+                    _mm512_set1_ps(factors[0]),
+                    _mm512_set1_ps(factors[1]),
                 );
                 for r in 0..R {
-                    let a = w.get_unchecked(r * p.len() + k);
+                    let a = w.get_unchecked(r * n + k);
                     let v = _mm512_broadcast_i64x4(_mm256_loadu_si256(a.values.as_ptr().cast()));
                     let zero = _mm512_setzero_si512();
                     let bias = _mm512_dpbusd_epi32(zero, _mm512_set1_epi8(-128), v);
@@ -1194,6 +1204,75 @@ pub mod packed {
             }
         }
         true
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "paired Q8 input layout, including activation preparation"]
+    fn profile_pair_planes() {
+        extern crate std;
+        use core::hint::black_box;
+        use std::{time::Instant, vec, vec::Vec};
+        #[repr(align(64))]
+        struct Plane([[u8; 32]; 2]);
+        for (n, rows) in [(64, 12288), (128, 2048)] {
+            let blocks = |len: usize, seed: usize| {
+                (0..len).map(|k| Block {
+                    values: core::array::from_fn(|i| (k * 53 + i * seed + 128) as i8),
+                    scale: (0x2300u16 + (k * 71 % 5000) as u16).to_le_bytes(),
+                }).collect::<Vec<_>>()
+            };
+            let w = blocks(n * rows, 97);
+            let x = blocks(n * 2, 31);
+            let mut reference = vec![[17.; 6]; rows];
+            assert!(super::matvec_prefix::<2, 6>(&w, &x, &mut reference));
+            let mut y = vec![[17.; 6]; rows];
+            let mut times = [[0u128; 21]; 7];
+            for pass in 0..24 {
+                for j in 0..7 {
+                    let mode = (pass + j) % 7;
+                    y.fill([17.; 6]);
+                    let start = Instant::now();
+                    let x = black_box(&x);
+                    let w = black_box(&w);
+                    if mode == 0 {
+                        assert!(super::matvec_prefix::<2, 6>(w, x, &mut y));
+                    } else if mode <= 3 {
+                        let p: Vec<_> = compact_pair(x).collect();
+                        assert!(match mode {
+                            1 => compact_rows::<1, true>(w, &p, &mut y),
+                            2 => compact_rows::<2, true>(w, &p, &mut y),
+                            _ => compact_rows::<4, true>(w, &p, &mut y),
+                        });
+                    } else {
+                        let mut planes = Vec::with_capacity(n);
+                        let mut scales = Vec::with_capacity(n);
+                        for q in compact_pair(x) {
+                            planes.push(Plane(q.values));
+                            scales.push(q.scales);
+                        }
+                        let input = |k: usize| (&planes[k].0, scales[k]);
+                        let r = 1 << (mode - 4);
+                        for (weights, dst) in w.chunks_exact(n * r).zip(y.chunks_exact_mut(r)) {
+                            match r {
+                                1 => compact_zmm_input::<1>(weights, n, dst, input),
+                                2 => compact_zmm_input::<2>(weights, n, dst, input),
+                                _ => compact_zmm_input::<4>(weights, n, dst, input),
+                            }
+                        }
+                    }
+                    let elapsed = start.elapsed().as_nanos();
+                    if pass < 3 {
+                        assert!(y.iter().zip(&reference).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)));
+                    } else {
+                        times[mode][pass - 3] = elapsed;
+                    }
+                    black_box(&y);
+                }
+            }
+            let ns = times.map(|mut v| { v.sort_unstable(); v[10] });
+            std::println!("gdn_planes blocks={n} rows={rows} raw_compact124_planes124_ns={ns:?}");
+        }
     }
 
     #[cfg(all(test, target_arch = "x86_64"))]
