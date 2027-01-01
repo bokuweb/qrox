@@ -21,7 +21,9 @@ export QROX_PREFIX_SCALES=${QROX_PREFIX_SCALES:-0}
 [[ $QROX_PREFIX_SCALES == [01] ]] || exit 2
 export QROX_PACK_PREFIX=0,0,1,1,0,1,0,0,1
 if [[ ${QROX_REVERSE:-0} == 1 ]]; then export QROX_PACK_PREFIX=0,1,0,0,1,0,1,1,0; fi
-if [[ ${QROX_COMPARE_TUNED_PAIR:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_SINGLE45:-0} == 1 ]]; then
+  export QROX_SINGLE45=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
+elif [[ ${QROX_COMPARE_TUNED_PAIR:-0} == 1 ]]; then
   export QROX_MTP_STACK_PAIR=1 QROX_MTP_Q6_TWO=both QROX_MTP_TUNED_PAIR=$QROX_PACK_PREFIX
   export QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_GFNI_DOWN:-0} == 1 ]]; then
@@ -61,6 +63,11 @@ fi
 bash benches/check_greedy.sh "$log"
 awk '
 BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["QROX_MTP_LOW_WINDOW"], low, ","); split(ENVIRON["QROX_GDN_PAIR_ROWS"], sign_rows, ","); split(ENVIRON["QROX_MTP_SINGLE_WINDOW"], single, ","); split(ENVIRON["QROX_GDN_JOIN_BA"], ba, ","); split(ENVIRON["QROX_MTP_WEAK_WINDOW"], weak, ","); split(ENVIRON["QROX_MTP_UNROLL_HEAD"], heads, ","); split(ENVIRON["QROX_MTP_FIRST_WINDOW"], windows, ","); split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIRECT_GATE2"], gates, ",")}
+/^single45=/ && ENVIRON["QROX_COMPARE_SINGLE45"]==1 {
+    split(ENVIRON["QROX_SINGLE45"], single45_modes, ",")
+    if ($1!="single45=" (single45_modes[++n45] ? "true":"false")) bad=1
+    print
+}
 /^q6_tuned_pair=/ && ENVIRON["QROX_COMPARE_TUNED_PAIR"]==1 {
     split(ENVIRON["QROX_MTP_TUNED_PAIR"], tuned_modes, ",")
     split($2, hits, "=")
@@ -144,6 +151,7 @@ BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["Q
     pairs++
 }
 END {
+    if (ENVIRON["QROX_COMPARE_SINGLE45"]==1 && n45!=9) bad=1
     if (ENVIRON["QROX_COMPARE_TUNED_PAIR"]==1 && ntuned!=9) bad=1
     if (ENVIRON["QROX_COMPARE_GFNI_DOWN"]==1 && ng!=9) bad=1
     if (ENVIRON["QROX_COMPARE_BORROW_Z"]==1 && nz!=9) bad=1
