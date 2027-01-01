@@ -3947,3 +3947,41 @@ mtp-projection.yml で cold_copy=true、4スレッド、混合 Expert、80出力
 転記11回、検証計16回、本体1827 ms、logits 253 ms、復元11 ms。
 転記が完全一致しても検証費用が残る。実モデルや c8a、llama.cpp との
 速度比を示すものではない。
+
+### 2位置の残差処理と幅別の本体計時（d958e38）
+
+`QROX_DRAFT_TRACE=1` の `decode_live` は生成中に本体へ渡した有効位置数。
+入力処理と GDN・QSA の mix、attention、FFN を幅ごとに集計する。
+初期入力、下書き、最終 logits、棄却時の復元はこの内訳に含めない。
+`QROX_COMPARE_MTP_INPUTS=3 bash benches/mtp_depth.sh "$model" "$prompt"`
+で1候補に固定し、通常生成1回の後に ABBA BAAB。A/B とも入力と残差を
+有効位置に制限し、B だけ `QROX_MTP_COMPACT_PAIR=1` で2位置の分岐と
+残差を専用処理する。キャッシュの記録と復元方式は共通。
+
+[EPYC 9V45・4スレッドの合成試験](https://github.com/bokuweb/qrox/actions/runs/53159552124/attempts/2)。
+各条件で qrox の合成通常生成80 IDと全試行一致。各4回の中央値。
+
+| 下書き | 採択 / 提案 | A tok/s | B tok/s | A 本体 ms | B 本体 ms | B 専用処理回数 / 試行 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 通常 | 33 / 45 | 16.46 | 16.66 | 3728 | 3678 | 1800 |
+| 列ずらし | 0 / 78 | 9.41 | 9.37 | 6522 | 6549 | 3120 |
+
+B は検証回数 × 40 層で動作。通常 A の GDN attention は 1448 ms、
+GDN FFN は 888 ms。専用化の差は +1.2% と −0.4% で既定は無効。
+合成重みの比較から c8a 実モデルや llama.cpp 比は推定しない。
+
+[EPYC 9V74・4スレッドでの再測定](https://github.com/bokuweb/qrox/actions/runs/53160305873)
+では `QROX_PROFILE_GDN_PAIR=1` を追加。同じ合成条件で通常 13.55 → 13.73、
+列ずらし 7.82 → 7.85 tok/s。通常 A の2位置 GDN attention 1680 ms
+のうち入力射影 982 ms、出力射影 312 ms、畳み込み等の入力準備 116 ms、
+状態処理 203 ms（各1350回、各項目の中央値）。入力射影は本体検証
+4598 ms の約21%。他の時間を固定してこの射影だけを半減させても本体検証は
+約1.12倍で、下書きや logits を含む生成全体の改善はさらに小さい。
+
+M1 Pro 32 GiB・外付けSSDの実モデル UD-Q6_K では上記モード3に
+`QROX_Q8_EVEN=1 QROX_THREADS=4 QROX_PREDICT=80 QROX_QSA_FLASH_INPUTS=1 QROX_PROFILE_GDN_PAIR=1`
+と `QROX_EXPECT_IDS=profiles/m1-qwen4/story-q6-greedy80.ids` を指定。
+`profiles/m1-qwen4/story.ids` の全9試行で llama.cpp の80 IDに一致。
+投機8試行とも35/44採択、B 4試行とも専用処理1760回。生成中の
+major fault は15〜684864回で変動が大きく、速度比較には使わない。
+この英語1例の一致は他の入力に対する一致を保証しない。
