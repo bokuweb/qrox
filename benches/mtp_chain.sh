@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compare draft lengths and gating, or isolate one gated setting with
-# QROX_COMPARE_CHAIN_FAST=1 or QROX_COMPARE_CHAIN_FLOOR=1.
+# QROX_COMPARE_CHAIN_FAST=1, QROX_COMPARE_CHAIN_FLOOR=1, or
+# QROX_COMPARE_CHAIN_Q5=1 (ABBA) / 2 (BAAB) for mixed Q5_K/Q6_K.
 set -euo pipefail
 model=${1:?first GGUF shard}
 prompt=${2:?prompt ID file}
@@ -16,8 +17,16 @@ export QROX_MTP_KEEP_PCT=80,80,80,55,55 QROX_MTP_DEEP_KEEP_PCT=0,0,0,75,75
 export QROX_MTP_CHAIN_GATE=0,0,0,0,1 QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
 fast=${QROX_COMPARE_CHAIN_FAST:-0}
 floor=${QROX_COMPARE_CHAIN_FLOOR:-0}
-[[ $fast$floor == 00 || $fast$floor == 10 || $fast$floor == 01 ]] || exit 2
-if [[ $floor == 1 ]]; then
+q5=${QROX_COMPARE_CHAIN_Q5:-0}
+[[ $fast =~ ^[01]$ && $floor =~ ^[01]$ && $q5 =~ ^[012]$ ]] || exit 2
+(( fast + floor + (q5 != 0) <= 1 )) || exit 2
+if [[ $q5 != 0 ]]; then
+    export QROX_THREADS=$threads,$threads,$threads,$threads,$threads,$threads
+    export QROX_MTP_DRAFT=5 QROX_MTP_PREFIX_PCT=75 QROX_MTP_KEEP_PCT=55
+    export QROX_MTP_DEEP_KEEP_PCT=75 QROX_MTP_CHAIN_GATE=1 QROX_MTP_CHAIN_FAST=0
+    export QROX_MTP_FIRST_PCT=40 QROX_WIDE_Q45=0 QROX_SHARE_Q45=0,1,0,1,1,0
+    if [[ $q5 == 2 ]]; then export QROX_SHARE_Q45=1,0,1,0,0,1; fi
+elif [[ $floor == 1 ]]; then
     # Warm up once, then reverse the order to balance thermal drift.
     export QROX_THREADS=$threads,$threads,$threads,$threads,$threads,$threads,$threads
     export QROX_MTP_DRAFT=5 QROX_MTP_PREFIX_PCT=75 QROX_MTP_KEEP_PCT=55
@@ -40,8 +49,8 @@ trap 'rm -f "$log"' EXIT
 if [[ $floor == 1 ]]; then
     awk -f benches/mtp_first_stats.awk "$log" >/dev/null
 fi
-awk -v fast="$fast" -v sweep="$floor" '
-BEGIN { split(ENVIRON["QROX_MTP_CHAIN_FAST"], modes, ","); split(ENVIRON["QROX_MTP_FIRST_PCT"], floors, ","); rounds=sweep ? 7 : fast ? 11 : 5 }
+awk -v fast="$fast" -v sweep="$floor" -v q5="$q5" '
+BEGIN { split(ENVIRON["QROX_MTP_CHAIN_FAST"], modes, ","); split(ENVIRON["QROX_MTP_FIRST_PCT"], floors, ","); rounds=q5 ? 6 : sweep ? 7 : fast ? 11 : 5 }
 /^mtp_chain_fast=true$/ { quick++; if (!modes[n+1] || active[n+1]++) bad=1 }
 (fast || sweep) && /^usage=decode / {
     for (i=1;i<=NF;i++) if ($i ~ /^major=/) faults[n+1]=substr($i,7)
@@ -94,7 +103,7 @@ sweep && /^seq=0 ids=/ {
 /^mtp_chain_gate=true$/ { enabled++; at=n+1 }
 /^(threads=|decode_live=|mtp_skipped_inputs=|mtp_depth=|mtp_expert_traffic_calls=)/ { print }
 END {
-    if (live != 1 || n != rounds || enabled != ((fast || sweep) ? rounds : 1) || (sweep && (seen!=rounds || reports!=rounds)) || quick != (fast ? 5 : 0) || at != rounds || bad) {
+    if (live != 1 || n != rounds || enabled != ((fast || sweep || q5) ? rounds : 1) || (sweep && (seen!=rounds || reports!=rounds)) || quick != (fast ? 5 : 0) || at != rounds || bad) {
         print "inconsistent live rounds, profile counters, gate settings or token IDs" > "/dev/stderr"
         exit 1
     }
@@ -104,5 +113,6 @@ END {
         printf "pair=%d base_tps=%s fast_tps=%s ratio=%.4f base_major=%s fast_major=%s\n", i/2-1, rate[a], rate[b], rate[b]/rate[a], (a in faults ? faults[a] : "unknown"), (b in faults ? faults[b] : "unknown")
     }
 }' "$log"
+if [[ $q5 != 0 ]]; then awk -f benches/mtp_q5.awk "$log"; fi
 awk -f benches/mtp_outcomes.awk "$log"
 bash benches/check_greedy.sh "$log"

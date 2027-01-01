@@ -520,6 +520,9 @@ pub(super) struct ExpertWidth {
     pub calls: usize,
     pub unique: u64,
     pub separate: u64,
+    // Extra logical Q5_K bytes if a group is evaluated in pairs plus
+    // a scalar tail, relative to one shared pass. Not measured DRAM I/O.
+    pub q5_pair_extra: u64,
     pub setup: std::time::Duration,
     pub reduce: std::time::Duration,
     pub dispatch: std::time::Duration,
@@ -2382,12 +2385,16 @@ impl Layer {
             let mut unique = 0u64;
             let mut separate = 0u64;
             let mut pair_bytes = [[0u64; 2]; 3];
+            let mut q5_pair_extra = 0;
             let mut first_use = [0; 6];
             for (g, _) in &groups {
                 let mut bytes = 0;
                 for (i, m) in self.experts[g[0].0].iter().enumerate() {
                     let size = m.1.len() as u64;
                     bytes += size;
+                    if m.0 == 13 {
+                        q5_pair_extra += size * ((g.len() - 1) / 2) as u64;
+                    }
                     if inputs.len() == 2 {
                         let kind = if m.0 == 14 { usize::from(i == 2) } else { 2 };
                         pair_bytes[kind][g.len() - 1] += size;
@@ -2403,7 +2410,7 @@ impl Layer {
                     t.record(first_use);
                 }
             });
-            Some((groups.len(), singles, unique, separate, pair_bytes, setup, Instant::now()))
+            Some((groups.len(), singles, unique, separate, pair_bytes, q5_pair_extra, setup, Instant::now()))
         } else {
             None
         };
@@ -2437,7 +2444,7 @@ impl Layer {
         } else if reuse {
             OUTPUTS.set(buf);
         }
-        if let Some(((distinct, singles, unique, separate, pair_bytes, setup, start), end)) = profile {
+        if let Some(((distinct, singles, unique, separate, pair_bytes, q5_pair_extra, setup, start), end)) = profile {
             let elapsed = end.duration_since(start);
             let reduce = end.elapsed();
             let mut stats = LIVE_EXPERT_PROFILE.get().unwrap();
@@ -2453,6 +2460,7 @@ impl Layer {
             width.calls += 1;
             width.unique += unique;
             width.separate += separate;
+            width.q5_pair_extra += q5_pair_extra;
             width.setup += setup;
             width.dispatch += elapsed;
             width.reduce += reduce;

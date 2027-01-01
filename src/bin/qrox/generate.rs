@@ -2917,6 +2917,7 @@ pub fn run(
                     out.calls += w.calls;
                     out.unique += w.unique;
                     out.separate += w.separate;
+                    out.q5_pair_extra += w.q5_pair_extra;
                     out.setup += w.setup;
                     out.dispatch += w.dispatch;
                     out.reduce += w.reduce;
@@ -2947,6 +2948,8 @@ pub fn run(
             for (i, w) in total.widths.iter().enumerate().filter(|(_, w)| w.calls > 0) {
                 println!("mtp_expert_width={} calls={} unique_bytes={} separate_bytes={} dispatch_ms={:.2}",
                     i + 2, w.calls, w.unique, w.separate, w.dispatch.as_secs_f64() * 1e3);
+                assert!(w.unique + w.q5_pair_extra <= w.separate);
+                println!("mtp_q5_width={} pair_extra_bytes={}", i + 2, w.q5_pair_extra);
                 println!("mtp_expert_phases={} setup_ms={:.3} reduce_ms={:.3}",
                     i + 2, w.setup.as_secs_f64() * 1e3, w.reduce.as_secs_f64() * 1e3);
             }

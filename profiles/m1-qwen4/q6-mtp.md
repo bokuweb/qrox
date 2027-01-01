@@ -5510,3 +5510,46 @@ riverは採択が2個増えても本体検証の増分を相殺できない。st
 投機バッチの本体検証が全体の約75%を占める。この時間を保ったまま
 他の処理をすべて省いた仮定でも約32.3 tok/s。これはこのMacの
 この経路の内訳に限った試算で、別の検証方式やAMDの上限ではない。
+
+### UD-Q6_KでQ5_KのExpertを共有する場合
+
+M1 Pro 4スレッド、単独greedy 64 ID、最大5候補。先頭40%、延長75%、
+継続55%、深い位置75%、chain gateあり。UD-Q6_Kでも一部のgate/upが
+Q5_K。AはQ5_Kを2位置ずつ処理し、奇数なら末尾を単独で処理する。
+Bは `QROX_SHARE_Q45=1` で同じExpertを選んだ位置をまとめる。
+2位置でもカーネルが変わる。Q6_K本体の投影方式は共通。
+
+`QROX_PROFILE_MTP_EXPERTS=1` の `mtp_q5_width` は、各Q5_K行列の
+バイト数に (利用位置数を2で割って切り上げた値 − 1) を掛けて合計した
+`pair_extra_bytes` を検証幅別に出す。Aでの追加走査の論理量であり、
+実DRAM転送量やキャッシュミスは表さない。Bでも同じ仮定で集計する。
+投機バッチのExpertの重複を除いた論理量に対して、storyで
+0.307 / 35.051 GB (0.88%)、variableで1.319 / 32.216 GB (4.10%)。
+幅2ではどちらも追加分ゼロ。
+
+```sh
+cargo build --locked --release --bin qrox
+for mode in 1 2; do
+  for input in story variable; do
+    p=profiles/m1-qwen4/$input
+    QROX_THREADS=4 QROX_COMPARE_CHAIN_Q5=$mode bash benches/mtp_chain.sh \
+      "$model" "$p.ids" "$p-q6-greedy.ids"
+  done
+done
+```
+
+各プロセスで両方式を1回ずつ予熱後、モード1はABBA、2はBAAB。
+各2回の平均。dispatchはルーティングされたExpertの処理時間。
+
+|入力|モード|tok/s A/B|dispatch ms A/B|major fault 実行順|
+|---|---:|---:|---:|---:|
+|story|1|24.35/24.30|608.53/609.31|0/0/0/0|
+|story|2|22.89/23.61|662.02/634.29|0/0/2/0|
+|variable|1|30.09/29.75|636.47/632.33|0/0/0/10|
+|variable|2|30.43/30.97|629.79/614.75|0/0/0/0|
+
+予熱を含む24回すべてで標準版の64生成IDと一致した。両入力とも
+モード1ではBがわずかに遅く、モード2ではBが速い。計測カウンタ追加前の
+予備試験ではstoryが21.65→23.37、variableが31.26→30.66 tok/sだった。
+storyの約8%の改善は再現せず、共有は既定で無効のままとする。
+この結果はM1 Proの実モデル測定で、AMDでの効果は未検証。
