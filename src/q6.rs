@@ -470,6 +470,11 @@ pub fn matvec_stream<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) ->
     }
 }
 
+/// Used only when the caller confirms GFNI and AVX-512 support.
+pub fn matvec_gfni_down(w: &[u8], x: &[Input; 2], y: &mut [f32]) -> bool {
+    stream_layout::<2, false, false, 4, 4, 64, false, true>(w, x, y)
+}
+
 /// Expand signed scales in each 128-bit lane for single-column down.
 pub fn matvec_shuffle_down(w: &[u8], x: &[Input; 2], y: &mut [f32]) -> bool {
     stream_layout::<2, false, false, 0, 4, 64, true, false>(w, x, y)

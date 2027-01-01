@@ -2,6 +2,10 @@ name: Qwen Q6_K streaming projections
 on:
   workflow_dispatch:
     inputs:
+      gfni_down:
+        description: Compare GFNI Q6 down projection on mixed MTP decode
+        type: boolean
+        default: false
       wide_rows:
         description: Compare two-row ZMM projections on mixed Q6/Q5 MTP decode
         type: boolean
@@ -27,6 +31,12 @@ jobs:
       - run: |
           lscpu | grep '^Model name'
           if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.gfni_down }}" == true ]]; then
+            grep -qw gfni /proc/cpuinfo || exit 0
+            export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_GFNI_DOWN=1
+            MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
+            exit 0
+          fi
           if [[ "${{ inputs.wide_rows }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_SIGN_ROWS=1 QROX_SIGN_MODE=52
             cargo test --release --locked --lib six_matches_independent_columns | grep 'six_matches_independent_columns .* ok'

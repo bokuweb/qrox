@@ -21,7 +21,10 @@ export QROX_PREFIX_SCALES=${QROX_PREFIX_SCALES:-0}
 [[ $QROX_PREFIX_SCALES == [01] ]] || exit 2
 export QROX_PACK_PREFIX=0,0,1,1,0,1,0,0,1
 if [[ ${QROX_REVERSE:-0} == 1 ]]; then export QROX_PACK_PREFIX=0,1,0,0,1,0,1,1,0; fi
-if [[ ${QROX_COMPARE_BORROW_Z:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_GFNI_DOWN:-0} == 1 ]]; then
+  export QROX_Q6_BLOCKS4=1 QROX_Q6_GFNI_DOWN=$QROX_PACK_PREFIX
+  export QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
+elif [[ ${QROX_COMPARE_BORROW_Z:-0} == 1 ]]; then
   export QROX_GDN_INPUT_PAIR=1 QROX_GDN_BORROW_Z=$QROX_PACK_PREFIX
   export QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_Q6_ROWS:-0} == 1 ]]; then
@@ -55,6 +58,12 @@ fi
 bash benches/check_greedy.sh "$log"
 awk '
 BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["QROX_MTP_LOW_WINDOW"], low, ","); split(ENVIRON["QROX_GDN_PAIR_ROWS"], sign_rows, ","); split(ENVIRON["QROX_MTP_SINGLE_WINDOW"], single, ","); split(ENVIRON["QROX_GDN_JOIN_BA"], ba, ","); split(ENVIRON["QROX_MTP_WEAK_WINDOW"], weak, ","); split(ENVIRON["QROX_MTP_UNROLL_HEAD"], heads, ","); split(ENVIRON["QROX_MTP_FIRST_WINDOW"], windows, ","); split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIRECT_GATE2"], gates, ",")}
+/^q6_gfni_down=/ && ENVIRON["QROX_COMPARE_GFNI_DOWN"]==1 {
+    split(ENVIRON["QROX_Q6_GFNI_DOWN"], gfni_modes, ",")
+    split($2, hits, "=")
+    if ($1!="q6_gfni_down=" (gfni_modes[++ng] ? "true":"false") || (hits[2]+0>0)!=gfni_modes[ng]) bad=1
+    print $0
+}
 /^gdn_borrow_z=/ && ENVIRON["QROX_COMPARE_BORROW_Z"]==1 {
     split(ENVIRON["QROX_GDN_BORROW_Z"], borrow_modes, ",")
     split($2, hits, "=")
@@ -126,6 +135,7 @@ BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["Q
     pairs++
 }
 END {
+    if (ENVIRON["QROX_COMPARE_GFNI_DOWN"]==1 && ng!=9) bad=1
     if (ENVIRON["QROX_COMPARE_BORROW_Z"]==1 && nz!=9) bad=1
     if (ENVIRON["QROX_COMPARE_Q6_ROWS"]==1 && qr!=9) bad=1
     if (ENVIRON["QROX_COMPARE_COMPACT_REJECT"]==1 && (cr!=9 || rejects!=9)) bad=1
