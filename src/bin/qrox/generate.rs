@@ -271,6 +271,7 @@ struct Execution {
     mtp_draft_run: bool,
     adaptive_mtp: bool,
     mtp_backoff: bool,
+    mtp_flex: bool,
     mtp_first_window: bool,
     mtp_pair_bands: bool,
     mtp_weak_history: bool,
@@ -1326,6 +1327,7 @@ pub fn run(
     let cold_copies = flags("QROX_MTP_COLD_COPY", "0")?;
     let weak_history = flags("QROX_MTP_WEAK_HISTORY", "0")?;
     let pair_bands = flags("QROX_MTP_PAIR_BANDS", "0")?;
+    let flex = flags("QROX_MTP_FLEX", "0")?;
     let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
     let mtp_backoff = flags("QROX_MTP_BACKOFF", "0")?;
     let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
@@ -2161,6 +2163,7 @@ pub fn run(
         let mtp_low_window = low_windows[round % low_windows.len()];
         let mtp_single_window = single_windows[round % single_windows.len()];
         let mtp_weak_window = weak_windows[round % weak_windows.len()];
+        let mtp_flex = flex[round % flex.len()];
         let mtp_first_window = first_windows[round % first_windows.len()];
         let mtp_reject_pct = reject_pct[round % reject_pct.len()];
         let mtp_first_pct = first_pct[round % first_pct.len()];
@@ -2175,12 +2178,13 @@ pub fn run(
         let mtp_cold_copy = cold_copies[round % cold_copies.len()];
         let mtp_weak_history = weak_history[round % weak_history.len()];
         let mtp_pair_bands = pair_bands[round % pair_bands.len()] || mtp_weak_history;
-        let windows = [mtp_pair_bands, mtp_first_window, mtp_weak_window, mtp_single_window, mtp_low_window]
+        let windows = [mtp_flex, mtp_pair_bands, mtp_first_window, mtp_weak_window, mtp_single_window, mtp_low_window]
             .into_iter().filter(|&on| on).count();
         if (mtp_weak_history && (pair_bands[round % pair_bands.len()] || mtp_keep_pct <= mtp_first_pct))
             || (mtp_cold_pause && !mtp_pair_bands)
             || (mtp_cold_copy && (!mtp_cold_pause || mtp != 5 || mtp_copy_min != 0 || mtp_expert_guard))
             || (windows > 0 && mtp_prefix_pct == 0)
+            || (mtp_flex && (mtp_prefix_pct, mtp_keep_pct, mtp_deep_keep_pct) != (95, 80, 0))
             || windows > 1
             || (mtp_deep_keep_pct > 0 && mtp < 3)
             || (mtp_prefix_pct > 0 && mtp < 2)
@@ -2208,6 +2212,7 @@ pub fn run(
         println!("mtp_cold_copy={mtp_cold_copy}");
         println!("mtp_pair_bands={mtp_pair_bands}");
         println!("mtp_weak_history={mtp_weak_history}");
+        if mtp_flex { println!("mtp_flex=true"); }
         println!("mtp_first_window={mtp_first_window}");
         let replay_layers = layer_ranges.as_ref().map_or((0, usize::MAX), |ranges| {
             let (lo, hi) = ranges[round];
@@ -2223,6 +2228,7 @@ pub fn run(
             mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
             mtp_draft_run: mtp_draft_run[round % mtp_draft_run.len()],
             mtp_backoff: backoff,
+            mtp_flex,
             mtp_first_window,
             mtp_pair_bands,
             mtp_weak_history,
@@ -8307,7 +8313,7 @@ impl Model {
         } else {
             mtp::FirstWindow::new(execution.mtp_confidence, execution.mtp_single_window)
         };
-        let track_first = execution.mtp_first_window || execution.mtp_weak_window
+        let track_first = execution.mtp_flex || execution.mtp_first_window || execution.mtp_weak_window
             || execution.mtp_single_window || execution.mtp_low_window;
         let mut mtp_limit = if execution.adaptive_mtp || execution.mtp_backoff {
             execution.mtp.min(1)
@@ -8722,6 +8728,16 @@ impl Model {
                                 direct_calls += 1;
                                 Some((ids, 0))
                             } else {
+                                let base = if execution.mtp_draft_run {
+                                    draft_run.choose(pos, execution.mtp_confidence)
+                                } else {
+                                    execution.mtp_confidence
+                                };
+                                let policy = if execution.mtp_flex {
+                                    first_window.flex(base)
+                                } else {
+                                    first_window.choose(base, &mtp_by_depth[0], execution.mtp_weak_window)
+                                };
                                 state.propose(
                                     weights,
                                     self,
@@ -8729,15 +8745,7 @@ impl Model {
                                     &seq[0],
                                     pos,
                                     mtp_limit.min(remaining - 1),
-                                    first_window.choose(
-                                        if execution.mtp_draft_run {
-                                            draft_run.choose(pos, execution.mtp_confidence)
-                                        } else {
-                                            execution.mtp_confidence
-                                        },
-                                        &mtp_by_depth[0],
-                                        execution.mtp_weak_window,
-                                    )
+                                    policy
                                         .raise_first(if execution.mtp_pair_bands {
                                             bands.floor(execution.mtp_confidence)
                                         } else { 0. })

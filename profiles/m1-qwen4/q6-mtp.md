@@ -4036,3 +4036,31 @@ mtp_extension.sh の live-keep と同じ live 設定で両方とも DRAFT_RUN、
 語彙405→391 ms、復元19.62→16.96 ms。CPU合計13.96→13.04秒、
 13.96 (10.23–18.25) → 14.52 (10.21–17.58) tok/s。Macの同一入力で
 採点は減るが速度は安定しない。AMD 実モデルへの外挿や既定値変更は保留。
+
+### Recent first-token accuracy and live draft depth
+
+Run QROX_JOINT_MODE=live-flex with benches/mtp_joint.sh to compare the
+95/80 policy (A), a fixed 50% first-token floor (B), and QROX_MTP_FLEX=1
+(C). C uses the last eight first guesses after four observations, including
+scalar bypass results. Below 40% correct it applies the floor. At 75% or
+above it uses 80/50/50 for extension, retention and deeper guesses.
+Target verification remains mandatory. The default is unchanged.
+
+M1 Pro real Q6, four threads, live cap five, coarse 2, full 32768 rows,
+Q8_EVEN only for story. One A/C pair per input. Estimated target matrix
+GB include scalar steps via QROX_MTP_READ_ROUNDS=1. These counts exclude
+draft work and do not measure DRAM traffic. Major faults exceeded 740k
+on each story decode, so timing is unsuitable for speed comparisons.
+
+| Input | Output | Verify calls A/C | Scalar bypass A/C | Guesses scored A/C | Target GB A/C |
+|---|---:|---:|---:|---:|---:|
+| story | 80 | 39/38 | 0/0 | 62/64 | 148.981/146.352 |
+| bakery | 64 | 48/33 | 0/16 | 58/61 | 177.059/174.691 |
+| variable | 64 | 11/11 | 0/0 | 52/52 | 58.878/58.878 |
+| parcel | 64 | 11/11 | 0/0 | 52/52 | 59.971/59.971 |
+
+All four pairs agreed on token IDs. Story and variable matched llama.cpp.
+Both bakery runs diverged from llama.cpp at token 14. Parcel was held
+out and had no external reference. Bakery discarded expert GB fell from
+11.822 to 6.413 but accepted guesses fell from 15 to 14. Including scalar
+steps leaves just 1.34% less estimated target traffic on that input.

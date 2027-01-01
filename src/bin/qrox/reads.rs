@@ -1,4 +1,4 @@
-//! Offline accounting for a single profiled Qwen4 MTP decode with a 2-bit draft head.
+//! Offline accounting for a profiled Qwen4 MTP decode with a 2-bit draft head.
 //! Charge each fixed target matrix once per verification, even on rejection.
 //! These are logical weights, not measured DRAM reads or latency.
 use crate::gguf::Index;
@@ -88,6 +88,55 @@ fn measure(log: &str, groups: [u64; 6]) -> Reads {
     }
 }
 
+// Verification totals alone exclude scalar bypasses and the final singleton.
+// Decode starts after the first token and must cover every remaining position.
+fn scalar_steps(log: &str) -> u64 {
+    let timing = row(log, "threads=");
+    assert_eq!(number(timing, "batch"), 1);
+    let decode = number(timing, "predicted").checked_sub(1).unwrap();
+    let kept = number(row(log, "mtp_committed="), "mtp_committed");
+    let skipped = number(row(log, "mtp_first_bypassed="), "mtp_first_bypassed");
+    let calls = number(row(log, "mtp_calls="), "mtp_calls");
+    let verified = number(
+        row(log, "mtp_expert_traffic_calls="),
+        "mtp_expert_traffic_calls",
+    );
+    assert_eq!(calls, verified + skipped);
+    let scalar = decode.checked_sub(kept).unwrap();
+    assert!(
+        scalar == skipped || scalar == skipped + 1,
+        "unexplained scalar positions"
+    );
+    scalar
+}
+
+#[test]
+fn scalar_steps_charge_bypasses_and_terminal_token() {
+    for tail in [0, 1] {
+        let log = format!(
+            "threads=4 batch=1 predicted={}
+mtp_committed=7
+mtp_first_bypassed=2
+mtp_calls=6
+mtp_expert_traffic_calls=4",
+            10 + tail
+        );
+        assert_eq!(scalar_steps(&log), 2 + tail);
+    }
+}
+
+#[test]
+#[should_panic(expected = "unexplained scalar positions")]
+fn missing_verification_is_not_a_terminal_token() {
+    scalar_steps(
+        "threads=4 batch=1 predicted=10
+mtp_committed=7
+mtp_first_bypassed=0
+mtp_calls=4
+mtp_expert_traffic_calls=4",
+    );
+}
+
 #[test]
 #[ignore = "requires QROX_TARGET_SHARDS and QROX_MTP_READ_LOGS"]
 fn profile_mtp_reads() {
@@ -100,8 +149,31 @@ fn profile_mtp_reads() {
     }
     assert!(groups.iter().all(|&n| n > 0));
     for path in env::split_paths(&env::var_os("QROX_MTP_READ_LOGS").unwrap()) {
-        let r = measure(&fs::read_to_string(&path).unwrap(), groups);
-        eprintln!("{} {r:?}", path.display());
+        let log = fs::read_to_string(&path).unwrap();
+        if env::var_os("QROX_MTP_READ_ROUNDS").is_none() {
+            let r = measure(&log, groups);
+            eprintln!("{} {r:?}", path.display());
+            continue;
+        }
+        // The coarse vocabulary is packed once and shared across rounds.
+        let pack = row(&log, "mtp_coarse_pack_ms=");
+        let serial = groups[..5].iter().sum::<u64>() + groups[5] / 256 * 8;
+        let mut reference = None;
+        for (i, run) in log.split("\nmtp_draft=").skip(1).enumerate() {
+            let ids = row(run, "seq=0 ids=");
+            assert_eq!(*reference.get_or_insert(ids), ids);
+            let scalar = scalar_steps(run);
+            let input = run.replace(pack, "");
+            let r = measure(&format!("{pack}\n{input}"), groups);
+            let target = r.fixed + r.experts + scalar * serial;
+            let baseline = r.serial + scalar * serial;
+            eprintln!(
+                "{} round={} scalar={scalar} target={target} baseline={baseline} {r:?}",
+                path.display(),
+                i + 1
+            );
+        }
+        assert!(reference.is_some(), "missing MTP rounds");
     }
 }
 

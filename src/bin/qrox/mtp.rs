@@ -306,12 +306,57 @@ impl FirstWindow {
         self.adjust(base)
     }
 
+    // Count the first guess even on scalar bypass. The target supplies
+    // its correct label, so the window can reopen without a probe batch.
+    pub fn flex(&self, mut policy: Confidence) -> Confidence {
+        let samples = u32::from(self.seen.min(8));
+        if samples >= 4 {
+            let hits = self.hits.count_ones();
+            if hits * 4 >= samples * 3 {
+                policy.extend = 0.80;
+                policy.keep = 0.50;
+                policy.deep = 0.50;
+            } else if hits * 5 < samples * 2 {
+                policy.first = policy.first.max(0.50);
+            }
+        }
+        policy
+    }
+
     pub fn adjust(&self, mut policy: Confidence) -> Confidence {
         if self.seen >= 8 && self.hits.count_ones() <= 4 {
             policy.first = policy.first.max(0.75);
         }
         policy
     }
+}
+
+#[test]
+fn flex_uses_only_verified_first_guesses_and_reopens_after_bypasses() {
+    let base = Confidence::new(0, 80, 95, 0).unwrap();
+    let mut window = FirstWindow::default();
+    for _ in 0..3 {
+        window.observe(false);
+    }
+    assert_eq!(window.flex(base).first, 0.);
+    window.observe(true);
+    assert_eq!(window.flex(base).first, 0.50);
+    window.scalar_result(true, Duration::ZERO);
+    assert_eq!(window.flex(base).first, 0.);
+    for _ in 0..4 {
+        window.observe(true);
+    }
+    let hot = window.flex(base);
+    assert_eq!(hot.thresholds(0, 0.80), (false, true));
+    assert_eq!(hot.thresholds(2, 0.50), (false, false));
+    for _ in 0..3 {
+        window.observe(false);
+    }
+    assert_eq!(window.flex(base).keep, 0.80);
+    for _ in 0..8 {
+        window.observe(false);
+    }
+    assert_eq!(window.flex(base).first, 0.50);
 }
 
 #[test]
