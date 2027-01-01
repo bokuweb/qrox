@@ -26,6 +26,11 @@ struct Reads {
     fixed: u64,
     experts: u64,
     rejected: u64,
+    // If the very first proposal is wrong, a scalar decode would have
+    // committed the same token. This is the best possible saving from
+    // suppressing just those verifications, with no change to future starts.
+    first_miss_bytes: u64,
+    first_misses: u64,
     draft_head: u64,
     serial: u64,
     // Each cut replaces complete rounds below the threshold with serial steps.
@@ -45,6 +50,7 @@ fn measure(log: &str, groups: [u64; 6]) -> Reads {
     assert_eq!(number(committed, "mtp_replayed"), 0);
     let kept = number(committed, "mtp_committed");
     let mut totals = [0; 4];
+    let (mut first_misses, mut first_miss_bytes) = (0, 0);
     let mut cut_delta = [0; 4];
     for line in log.lines().filter(|l| l.starts_with("mtp_routes=")) {
         let n = number(line, "kept");
@@ -55,6 +61,11 @@ fn measure(log: &str, groups: [u64; 6]) -> Reads {
         assert_eq!(number(line, "row_bytes"), expert);
         assert!((expert..=n * expert).contains(&(bytes - discarded)));
         assert!(discarded <= (width - n) * expert);
+        if n == 1 && width > 1 {
+            assert_eq!(bytes, expert + discarded);
+            first_misses += 1;
+            first_miss_bytes += discarded;
+        }
         for (delta, pct) in cut_delta.iter_mut().zip([50, 70, 80, 90]) {
             if number(line, "first_pct") < pct {
                 *delta += (n * serial) as i64 - (fixed + bytes) as i64;
@@ -82,6 +93,8 @@ fn measure(log: &str, groups: [u64; 6]) -> Reads {
         fixed: calls * fixed,
         experts,
         rejected,
+        first_miss_bytes,
+        first_misses,
         draft_head,
         serial: kept * serial,
         cut_delta,
@@ -182,8 +195,8 @@ fn read_budget_keeps_rejected_experts_and_charges_rescoring() {
     let v = super::mtp::V as u64;
     let log = format!(
         "mtp_routes=2 first_pct=49 kept=1 row_bytes=8 unique_bytes=14 discarded_bytes=6
-mtp_routes=2 first_pct=70 kept=2 row_bytes=8 unique_bytes=10 discarded_bytes=0
-mtp_expert_traffic_calls=2 unique_bytes=24 discarded_bytes=6
+mtp_routes=3 first_pct=70 kept=2 row_bytes=8 unique_bytes=13 discarded_bytes=3
+mtp_expert_traffic_calls=2 unique_bytes=27 discarded_bytes=9
 mtp_committed=3 mtp_replayed=0
 mtp_coarse_pack_ms=0 mtp_coarse_bits=2 mtp_coarse_bytes={v}
 mtp_expanded_steps=0
@@ -196,11 +209,13 @@ mtp_coarse_columns=2 rescored_rows=4 full_scans=0"
         r,
         Reads {
             fixed: 2 * fixed,
-            experts: 24,
-            rejected: 6,
+            experts: 27,
+            rejected: 9,
+            first_misses: 1,
+            first_miss_bytes: 6,
             draft_head: 108,
             serial: 3 * (fixed + 8),
-            cut_delta: [-6, -6, fixed as i64, fixed as i64]
+            cut_delta: [-6, -6, fixed as i64 - 3, fixed as i64 - 3]
         }
     );
 }
