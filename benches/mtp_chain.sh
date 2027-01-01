@@ -2,6 +2,7 @@
 # Compare draft lengths and gating, or isolate one gated setting with
 # QROX_COMPARE_CHAIN_FAST=1, QROX_COMPARE_CHAIN_FLOOR=1, or
 # QROX_COMPARE_CHAIN_Q5=1 (ABBA) / 2 (BAAB) for mixed Q5_K/Q6_K.
+# QROX_COMPARE_CHAIN_THREADS=N compares QROX_THREADS against N after warming both.
 set -euo pipefail
 model=${1:?first GGUF shard}
 prompt=${2:?prompt ID file}
@@ -19,8 +20,15 @@ fast=${QROX_COMPARE_CHAIN_FAST:-0}
 floor=${QROX_COMPARE_CHAIN_FLOOR:-0}
 q5=${QROX_COMPARE_CHAIN_Q5:-0}
 [[ $fast =~ ^[01]$ && $floor =~ ^[01]$ && $q5 =~ ^[012]$ ]] || exit 2
-(( fast + floor + (q5 != 0) <= 1 )) || exit 2
-if [[ $q5 != 0 ]]; then
+other=${QROX_COMPARE_CHAIN_THREADS:-0}
+[[ $other =~ ^(0|[1-9][0-9]*)$ && $other != "$threads" ]] || exit 2
+(( fast + floor + (q5 != 0) + (other != 0) <= 1 )) || exit 2
+if [[ $other != 0 ]]; then
+    export QROX_THREADS=$threads,$other,$threads,$other,$other,$threads
+    export QROX_MTP_DRAFT=5 QROX_MTP_PREFIX_PCT=75 QROX_MTP_KEEP_PCT=55
+    export QROX_MTP_DEEP_KEEP_PCT=75 QROX_MTP_CHAIN_GATE=1 QROX_MTP_CHAIN_FAST=0
+    export QROX_MTP_FIRST_PCT=40 QROX_GDN_INPUT_PAIR=1 QROX_GDN_REUSE_PAIR=1 QROX_GDN_BORROW_Z=1
+elif [[ $q5 != 0 ]]; then
     export QROX_THREADS=$threads,$threads,$threads,$threads,$threads,$threads
     export QROX_MTP_DRAFT=5 QROX_MTP_PREFIX_PCT=75 QROX_MTP_KEEP_PCT=55
     export QROX_MTP_DEEP_KEEP_PCT=75 QROX_MTP_CHAIN_GATE=1 QROX_MTP_CHAIN_FAST=0
@@ -48,6 +56,12 @@ trap 'rm -f "$log"' EXIT
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
 if [[ $floor == 1 ]]; then
     awk -f benches/mtp_first_stats.awk "$log" >/dev/null
+fi
+if [[ $other != 0 ]]; then
+    bash benches/check_greedy.sh "$log"
+    awk -f benches/mtp_outcomes.awk "$log"
+    awk -f benches/mtp_threads.awk "$log"
+    exit 0
 fi
 awk -v fast="$fast" -v sweep="$floor" -v q5="$q5" '
 BEGIN { split(ENVIRON["QROX_MTP_CHAIN_FAST"], modes, ","); split(ENVIRON["QROX_MTP_FIRST_PCT"], floors, ","); rounds=q5 ? 6 : sweep ? 7 : fast ? 11 : 5 }
