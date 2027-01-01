@@ -257,6 +257,7 @@ struct Execution {
     mtp_single_window: bool,
     mtp_low_window: bool,
     mtp_cost_guard: bool,
+    mtp_expert_guard: bool,
     mtp_end: bool,
     mtp_history_tail: bool,
     mtp_copy_min: usize,
@@ -1251,6 +1252,7 @@ pub fn run(
         (_, Ok("both")) if stack_pair => [true; 2],
         _ => return Err(invalid()),
     };
+    let expert_guards = flags("QROX_MTP_EXPERT_GUARD", "0")?;
     let live_profile = split_controls && flags("QROX_PROFILE_MTP_EXPERTS", "0")? == [true];
     let mtp = if use_mtp {
         Some(mtp::Weights::load(mtp_path.unwrap())?)
@@ -1747,6 +1749,8 @@ pub fn run(
         println!("simd_silu={silu}");
         println!("simd_quant={simd} q8_even={even}");
         println!("q8_direct={q8_direct}");
+        let mtp_expert_guard = expert_guards[round % expert_guards.len()];
+        let live_profile = live_profile || mtp_expert_guard;
         let traffic = live_profile.then(|| std::sync::Arc::new(crate::moe::ExpertTraffic::default()));
         pool.broadcast(|_| {
             crate::moe::LIVE_TRAFFIC.with_borrow_mut(|t| *t = traffic.clone());
@@ -1927,6 +1931,11 @@ pub fn run(
         let mtp_copy_wide = copy_wide[round % copy_wide.len()];
         let copy_limit = if mtp_copy_wide { 5 } else { mtp };
         let mtp_plan_first = plan_first[round % plan_first.len()];
+        if mtp_expert_guard && (!grouped || t < 2 || mtp < 2 || backoff || adaptive_mtp[round % adaptive_mtp.len()]
+            || mtp_copy_min > 0 || mtp_copy_wide)
+        {
+            return Err(invalid());
+        }
         if (mtp_plan_first && !mtp_copy_wide)
             || (mtp_copy_wide && (mtp_copy_min == 0 || !matches!(mtp, 1 | 2)))
             || (mtp_copy_min > 0 && (mtp_copy_min >= copy_limit || backoff || adaptive_mtp[round % adaptive_mtp.len()]))
@@ -1982,6 +1991,7 @@ pub fn run(
             mtp_low_window,
             mtp_weak_window,
             mtp_cost_guard: cost_guard,
+            mtp_expert_guard,
             prune: prune_flags[round % prune_flags.len()],
             verify36: verify36[round % verify36.len()],
             tiled_head: tiled_heads[round % tiled_heads.len()],
@@ -5041,6 +5051,77 @@ fn expert_prefixes_preserve_zero_cost_positions_and_separate_widths() {
     assert_eq!(p.observe(6, 5, [10, 20, 30, 40, 50, 60]), [1, 210, 200, 60]);
 }
 
+// Evaluate all shorter prefixes on the same four full verifications. The
+// decoder still verifies every retained draft ID. Only future proposals change.
+#[derive(Default)]
+struct ExpertGuard {
+    samples: usize,
+    tokens: [u64; 6],
+    bytes: [u64; 6],
+    hold: usize,
+    cap: usize,
+    cuts: usize,
+}
+
+impl ExpertGuard {
+    fn observe(&mut self, max: usize, width: usize, kept: usize, first: [u64; 6]) -> usize {
+        if self.hold > 0 {
+            self.hold -= 1;
+        } else if width == max + 1 && first[0] > 0 && kept > 0 {
+            self.samples += 1;
+            let mut sum = first[0];
+            for depth in 1..=max {
+                sum += first[depth];
+                self.bytes[depth] += sum;
+                self.tokens[depth] += kept.min(depth + 1) as u64;
+            }
+            if self.samples == 4 {
+                let mut best = 1;
+                for d in 2..=max {
+                    if self.bytes[d] * self.tokens[best] < self.bytes[best] * self.tokens[d] {
+                        best = d;
+                    }
+                }
+                if best < max {
+                    self.hold = 8;
+                    self.cap = best;
+                }
+                self.samples = 0;
+                self.bytes.fill(0);
+                self.tokens.fill(0);
+            }
+        }
+        if self.hold == 0 {
+            max
+        } else {
+            self.cuts += 1;
+            self.cap
+        }
+    }
+}
+
+#[test]
+fn expert_guard_compares_matched_prefixes_and_reopens() {
+    let mut guard = ExpertGuard::default();
+    let traffic = [80, 40, 10, 50, 0, 0];
+    // Only the third position adds a committed token on the fourth call.
+    for _ in 0..3 {
+        assert_eq!(guard.observe(3, 4, 2, traffic), 3);
+    }
+    assert_eq!(guard.observe(3, 3, 2, traffic), 3);
+    assert_eq!(guard.observe(3, 4, 2, [0; 6]), 3);
+    assert_eq!(guard.observe(3, 4, 3, traffic), 2);
+    for _ in 0..7 {
+        assert_eq!(guard.observe(3, 3, 3, traffic), 2);
+    }
+    assert_eq!(guard.observe(3, 3, 3, traffic), 3);
+    assert_eq!(guard.cuts, 8);
+    for _ in 0..4 {
+        assert_eq!(guard.observe(3, 4, 4, [80, 40, 10, 0, 0, 0]), 3);
+    }
+    assert_eq!(guard.samples, 0);
+}
+
 impl MtpCostGuard {
     fn observe(&mut self, depth: usize, kept: usize, elapsed: Duration, next: usize) -> usize {
         let i = depth - 1;
@@ -7706,6 +7787,7 @@ impl Model {
         let traffic = crate::moe::LIVE_TRAFFIC.with_borrow(Clone::clone).filter(|_| N == 1 && execution.mtp > 0);
         let mut traffic_totals = [0u64; 4];
         let mut prefixes = ExpertPrefixes::default();
+        let mut expert_guard = ExpertGuard::default();
         let mut mtp_replayed = 0usize;
         let mut candidates = Vec::new();
         let mut probes = (0usize, 0usize);
@@ -9120,7 +9202,12 @@ impl Model {
                     mtp_logits += end - timer;
                     mtp_committed += keep[0];
                     if let Some(t) = &traffic {
-                        let stats = prefixes.observe(tile_execution.verify_live, keep[0], t.drain());
+                        let first = t.drain();
+                        let width = tile_execution.verify_live;
+                        if execution.mtp_expert_guard {
+                            mtp_limit = expert_guard.observe(execution.mtp, width, keep[0], first);
+                        }
+                        let stats = prefixes.observe(width, keep[0], first);
                         for (total, value) in traffic_totals.iter_mut().zip(stats) {
                             *total += value;
                         }
@@ -9423,6 +9510,9 @@ impl Model {
                     println!("mtp_cost_cuts={}", depth_cost.cuts);
                 }
                 println!("mtp_backoff_calls={:?} penalties={:?}", backoff.calls, backoff.misses);
+            }
+            if execution.mtp_expert_guard {
+                println!("mtp_expert_guard_cuts={}", expert_guard.cuts);
             }
             if traffic_totals[0] > 0 {
                 prefixes.report();

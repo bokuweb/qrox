@@ -349,7 +349,14 @@ trap 'rm -rf "$dir"' EXIT
     fi
     modes=(plain "$a" "$b" "$b" "$a" "$b" "$a" "$a" "$b" plain_end)
   fi
+  if [[ "$mixed" == true && "${MTP_DEPTH:-false}" == true && "${MTP_PAIR:-false}" == true && "${MTP_DUAL:-false}" != true && "${MTP_BORROW:-false}" != true ]]; then
+    # Same live kernels at every depth. Keep the one-draft reference.
+    modes=(plain twogdndepth1 twogdndepth2 twogdndepthguard2 twogdndepth3 twogdndepthguard3
+           twogdndepthguard3 twogdndepth3 twogdndepthguard2 twogdndepth2 twogdndepth1 plain_end)
+  fi
   for mode in "${modes[@]}"; do
+    export QROX_MTP_EXPERT_GUARD=0
+    if [[ "$mode" == twogdndepthguard* ]]; then export QROX_MTP_EXPERT_GUARD=1; fi
     export QROX_DUAL_GATE=0
     if [[ "$mode" == *dualg* ]]; then export QROX_DUAL_GATE=1; fi
     if [[ "$mixed" == true ]]; then
@@ -520,6 +527,9 @@ trap 'rm -rf "$dir"' EXIT
       if [[ "$mode" == *local* ]]; then export QROX_MTP_SHARED_ROWS=2; fi
     fi
     target/release/qrox "$model" --generate "$dir/input" > "$dir/$mode.log"
+    if [[ "$mode" == twogdndepth* ]]; then
+      grep -E "^(mtp_expert_guard_cuts|mtp_expert_split|mtp_calls|mtp_group_split|mtp_expert_width|mtp_end)=" "$dir/$mode.log"
+    fi
     if [[ "$mode" == twogdnendcutbothpairsplit1 || "$mode" == twogdnendcutaddbothpairsplit1 ]]; then
       grep -x "mtp_direct_add=$([[ $QROX_MTP_DIRECT_ADD == 1 ]] && echo true || echo false)" "$dir/$mode.log"
       grep -E '^mtp_(join|shared_rows|expert_width)=' "$dir/$mode.log"
@@ -617,6 +627,10 @@ trap 'rm -rf "$dir"' EXIT
       grep -q ' live_columns=true$' "$dir/$mode.log"
       grep -q ' live_ple=true$' "$dir/$mode.log"
     fi
+    if [[ "$mode" == twogdndepthguard* ]]; then
+      grep -Eq '^mtp_expert_guard_cuts=[1-9][0-9]*$' "$dir/$mode.log"
+      grep -Eq '^mtp_expert_prefix=2 width=2 calls=[1-9]' "$dir/$mode.log"
+    fi
     if [[ "$mode" == twogdndepth5 ]]; then
       # Six live positions bypass the partial Expert dispatcher.
       grep '^mtp_expert_split=false calls=0 routes=0 groups=0 singletons=0 ' "$dir/$mode.log"
@@ -669,7 +683,7 @@ trap 'rm -rf "$dir"' EXIT
         grep '^mtp_expert_split=' "$dir/$mode.log" | cut -d' ' -f2-5
       } > "$dir/hot_counts"
       # A different proposal vocabulary can change acceptance and routing. Final IDs still match plain.
-      ref="$dir/hot_ref_${QROX_MTP_END}_${QROX_MTP_DRAFT}_${QROX_MTP_COARSE_ROWS}_${QROX_MTP_ADAPT_ROWS}"
+      ref="$dir/hot_ref_${QROX_MTP_EXPERT_GUARD}_${QROX_MTP_END}_${QROX_MTP_DRAFT}_${QROX_MTP_COARSE_ROWS}_${QROX_MTP_ADAPT_ROWS}"
       if [[ "$mode" == twogdnendconfidence* ]]; then ref="${ref}_confidence"; fi
       if [[ ! -f "$ref" ]]; then cp "$dir/hot_counts" "$ref"; fi
       diff -u "$ref" "$dir/hot_counts"
