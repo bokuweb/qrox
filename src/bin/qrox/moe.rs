@@ -602,6 +602,7 @@ thread_local! {
     pub(super) static LIVE_SPLIT_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_Q6_TWO: std::cell::Cell<[bool; 2]> = const {std::cell::Cell::new([false; 2])};
     pub(super) static LIVE_LOCAL_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static LIVE_STAGE_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_STACK_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_GROUP_SPLIT: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static LIVE_SPLIT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1152,6 +1153,7 @@ fn quarter_pair(
     [left, right]: &mut [[f32; 2048]; 2],
     wide: bool,
     two: [bool; 2],
+    stage_down: bool,
 ) {
     use rayon::prelude::*;
     // Keep each worker's two rows local. Each hidden half owns a complete
@@ -1175,7 +1177,7 @@ fn quarter_pair(
         .zip(right.par_chunks_exact_mut(512))
         .zip(down.1.par_chunks_exact(down.1.len() / 4))
         .for_each(|((a, b), w)| {
-            if down.0 == 14 {
+            if down.0 == 14 && (two[1] || !stage_down) {
                 // Keep project_rows' kernel choice while avoiding the 4 KiB
                 // staging buffer and copy for each quarter of the pair.
                 assert!(if two[1] {
@@ -1616,6 +1618,7 @@ fn dispatch_groups(
     let down8 = split_live && LIVE_DOWN8.get();
     let split_single = split_live || (inputs.len() == 6 && SIX_SPLIT.get());
     let two = LIVE_Q6_TWO.get();
+    let stage_down = LIVE_STAGE_DOWN.get();
     let stack_pair = live_parts == 4 && LIVE_STACK_PAIR.get();
     let local = stack_pair && LIVE_LOCAL_PAIR.get();
     let queue_local = if split_live { LIVE_QUEUE_LOCAL.get() } else { 0 };
@@ -1649,10 +1652,10 @@ fn dispatch_groups(
         } else if stack_pair && g.len() == 2 {
             let dst = dst.try_into().unwrap();
             if let Some(q) = consecutive_inputs(g, inputs) {
-                quarter_pair(weights, q.try_into().unwrap(), dst, wide, two);
+                quarter_pair(weights, q.try_into().unwrap(), dst, wide, two, stage_down);
             } else {
                 let q = [inputs[g[0].1 / 8], inputs[g[1].1 / 8]];
-                quarter_pair(weights, &q, dst, wide, two);
+                quarter_pair(weights, &q, dst, wide, two, stage_down);
             }
         } else if live_parts == 4 {
             // Keep every activation for this Expert together. Split only
@@ -3243,9 +3246,13 @@ fn tuned_q6_pair_matches_whole_and_split_experts() {
             let inputs = [first, q];
             let mut expected = [[0.; 2048]; 2];
             group_run(&weights, &[(0, 0), (0, 8)], &inputs, &mut expected, false, false);
-            for project in [local_pair, quarter_pair] {
+            for local in [true, false] {
                 let mut actual = [[f32::NAN; 2048]; 2];
-                project(&weights, &inputs, &mut actual, false, [true; 2]);
+                if local {
+                    local_pair(&weights, &inputs, &mut actual, false, [true; 2]);
+                } else {
+                    quarter_pair(&weights, &inputs, &mut actual, false, [true; 2], false);
+                }
                 assert!(actual.as_flattened().iter().zip(expected.as_flattened())
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
@@ -3336,10 +3343,13 @@ fn split_experts_match_full_rows() {
             let jobs: Vec<_> = slots.iter().map(|&i| (0, i)).collect();
             let mut expected = vec![[0.; 2048]; jobs.len()];
             group_run(&weights, &jobs, &inputs, &mut expected, false, false);
-            for (parts, stack, two) in [
-                (2, false, [false; 2]), (4, false, [false; 2]), (4, true, [false; 2]),
-                (4, true, [true, false]), (4, true, [false, true]), (4, true, [true; 2]),
+            for (parts, stack, two, stage) in [
+                (2, false, [false; 2], false), (4, false, [false; 2], false),
+                (4, true, [false; 2], false), (4, true, [false; 2], true),
+                (4, true, [true, false], false), (4, true, [false, true], false),
+                (4, true, [true; 2], false),
             ] {
+                let old_stage = LIVE_STAGE_DOWN.replace(stage);
                 let old_two = LIVE_Q6_TWO.replace(two);
                 let old_stack = LIVE_STACK_PAIR.replace(stack);
                 let prior = LIVE_GROUP_SPLIT.replace(parts);
@@ -3352,6 +3362,7 @@ fn split_experts_match_full_rows() {
                 LIVE_GROUP_SPLIT.set(prior);
                 LIVE_STACK_PAIR.set(old_stack);
                 LIVE_Q6_TWO.set(old_two);
+                LIVE_STAGE_DOWN.set(old_stage);
                 assert!(actual.as_flattened().iter().zip(expected.as_flattened())
                     .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }

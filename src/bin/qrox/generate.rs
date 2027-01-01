@@ -416,10 +416,11 @@ fn single45_preserves_explicit_projections_and_unmeasured_widths() {
 
 // Only choose the measured four-worker layout for a fixed one-token draft.
 // An explicit split option keeps the old opt-in semantics for the entire group.
-const SPLIT_OPTIONS: [&str; 11] = [
+const SPLIT_OPTIONS: [&str; 12] = [
     "QROX_MTP_SPLIT",
     "QROX_MTP_GROUP_SPLIT",
     "QROX_MTP_STACK_PAIR",
+    "QROX_MTP_STAGE_DOWN",
     "QROX_MTP_SPLIT_TAIL",
     "QROX_MTP_LOCAL_PAIR",
     "QROX_MTP_QUEUE_LOCAL",
@@ -1423,6 +1424,7 @@ pub fn run(
     let down8_flags = flags("QROX_MTP_DOWN8", "0")?;
     let split_tail = live_split && flags("QROX_MTP_SPLIT_TAIL", "0")? == [true];
     let stack_pair = group_split == 4 && flags("QROX_MTP_STACK_PAIR", "0")? == [true];
+    let stage_down = flags("QROX_MTP_STAGE_DOWN", "0")? == [true];
     let queue_limits = std::env::var("QROX_MTP_QUEUE_LOCAL")
         .unwrap_or_else(|_| "0".into())
         .split(',')
@@ -1441,6 +1443,9 @@ pub fn run(
         (_, Ok("both")) if stack_pair => [true; 2],
         _ => return Err(invalid()),
     };
+    if stage_down && (!stack_pair || pair_two[1]) {
+        return Err(invalid());
+    }
     let expert_guards = flags("QROX_MTP_EXPERT_GUARD", "0")?;
     let live_profile = split_controls && flags("QROX_PROFILE_MTP_EXPERTS", "0")? == [true];
     let mtp = if use_mtp {
@@ -2096,6 +2101,7 @@ pub fn run(
             crate::moe::LIVE_SPLIT_TAIL.set(split_tail);
             crate::moe::LIVE_QUEUE_LOCAL.set(queue_local);
             crate::moe::LIVE_STACK_PAIR.set(stack_pair);
+            crate::moe::LIVE_STAGE_DOWN.set(stage_down);
             crate::moe::LIVE_LOCAL_PAIR.set(local_pair);
             crate::moe::LIVE_Q6_TWO.set(pair_two);
             crate::moe::LIVE_EXPERT_PROFILE.set(live_profile.then(Default::default));
@@ -2892,6 +2898,7 @@ pub fn run(
                 assert_eq!((unique, separate), (w.unique, w.separate));
             }
             println!("mtp_stack_pair={stack_pair}");
+            println!("mtp_stage_down={stage_down}");
             println!("mtp_local_pair={local_pair}");
             println!("mtp_q6_two_gate={} down={}", pair_two[0], pair_two[1]);
             let [singles, pairs] = total.local_groups;
