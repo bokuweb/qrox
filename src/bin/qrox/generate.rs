@@ -269,6 +269,7 @@ struct Execution {
     adaptive_mtp: bool,
     mtp_backoff: bool,
     mtp_first_window: bool,
+    mtp_pair_bands: bool,
     mtp_weak_window: bool,
     mtp_single_window: bool,
     mtp_low_window: bool,
@@ -1261,6 +1262,7 @@ pub fn run(
     let low_windows = flags("QROX_MTP_LOW_WINDOW", "0")?;
     let single_windows = flags("QROX_MTP_SINGLE_WINDOW", "0")?;
     let weak_windows = flags("QROX_MTP_WEAK_WINDOW", "0")?;
+    let pair_bands = flags("QROX_MTP_PAIR_BANDS", "0")?;
     let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
     let mtp_backoff = flags("QROX_MTP_BACKOFF", "0")?;
     let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
@@ -2066,7 +2068,8 @@ pub fn run(
             mtp_prefix_pct,
             mtp_deep_keep_pct,
         )?;
-        let windows = [mtp_first_window, mtp_weak_window, mtp_single_window, mtp_low_window]
+        let mtp_pair_bands = pair_bands[round % pair_bands.len()];
+        let windows = [mtp_pair_bands, mtp_first_window, mtp_weak_window, mtp_single_window, mtp_low_window]
             .into_iter().filter(|&on| on).count();
         if (windows > 0 && mtp_prefix_pct == 0)
             || windows > 1
@@ -2089,6 +2092,7 @@ pub fn run(
         println!("mtp_low_window={mtp_low_window}");
         println!("mtp_single_window={mtp_single_window}");
         println!("mtp_weak_window={mtp_weak_window}");
+        println!("mtp_pair_bands={mtp_pair_bands}");
         println!("mtp_first_window={mtp_first_window}");
         let replay_layers = layer_ranges.as_ref().map_or((0, usize::MAX), |ranges| {
             let (lo, hi) = ranges[round];
@@ -2104,6 +2108,7 @@ pub fn run(
             mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
             mtp_backoff: backoff,
             mtp_first_window,
+            mtp_pair_bands,
             mtp_single_window,
             mtp_low_window,
             mtp_weak_window,
@@ -8108,6 +8113,7 @@ impl Model {
         let mut backoff = MtpBackoff::default();
         let mut depth_cost = MtpCostGuard::default();
         let mut rejection = rejection::Rejection::default();
+        let mut bands = mtp::PairBands::default();
         let mut first_window = if execution.mtp_low_window {
             mtp::FirstWindow::low(execution.mtp_confidence)
         } else {
@@ -8528,9 +8534,12 @@ impl Model {
                                     pos,
                                     mtp_limit.min(remaining - 1),
                                     first_window.choose(execution.mtp_confidence, &mtp_by_depth[0], execution.mtp_weak_window)
+                                        .raise_first(if execution.mtp_pair_bands {
+                                            bands.floor(execution.mtp_confidence)
+                                        } else { 0. })
                                         .raise_first(rejection.take_floor(execution.mtp_reject_pct)),
                                     None,
-                                    (trace || track_first || traffic.is_some()).then_some(&mut first_score),
+                                    (trace || track_first || execution.mtp_pair_bands || traffic.is_some()).then_some(&mut first_score),
                                     execution.probe_head.then_some(&mut candidates),
                                     execution.mtp_copy_wide,
                                     |seed| {
@@ -9470,6 +9479,11 @@ impl Model {
                     if execution.mtp_backoff {
                         mtp_limit = backoff.observe(mtp_depth, matched, execution.mtp);
                     }
+                    if execution.mtp_pair_bands {
+                        if let Some((_, score)) = first_score {
+                            bands.record(execution.mtp_confidence, score, matched > 0);
+                        }
+                    }
                     if track_first && first_score.is_some_and(|(_, score)| first_window.tracks(score, execution.mtp_weak_window)) {
                         first_window.observe(matched > 0);
                     }
@@ -9740,6 +9754,9 @@ impl Model {
                 let elapsed = t.elapsed();
                 bypass_decode += elapsed;
                 if let Some((guess, score)) = first_score {
+                    if execution.mtp_pair_bands {
+                        bands.record(execution.mtp_confidence, score, guess == next[0]);
+                    }
                     if track_first && first_window.tracks(score, execution.mtp_weak_window) {
                         first_window.scalar_result(guess == next[0], proposal_elapsed + elapsed);
                     }

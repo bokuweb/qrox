@@ -2,6 +2,10 @@ name: Qwen Q6_K streaming projections
 on:
   workflow_dispatch:
     inputs:
+      pair_bands:
+        description: Compare serial and confidence-gated MTP on synthetic mixed Q6/Q5
+        type: boolean
+        default: false
       single45:
         description: Compare four-block gate/up on mixed Q6/Q5 MTP decode
         type: boolean
@@ -60,6 +64,15 @@ jobs:
               exit 0
             fi
             echo "::notice::Q5_K cross-check only, exclude from AMD results"
+          fi
+          if [[ "${{ inputs.pair_bands }}" == true ]]; then
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo; then
+              echo "::notice::Skipped confidence profile on non-EPYC"
+              exit 0
+            fi
+            export QROX_SYNTHETIC_MIXED=1 QROX_FLOOR_MODE=bands
+            MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
+            exit 0
           fi
           if [[ "${{ inputs.single45 }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_SINGLE45=1

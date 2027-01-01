@@ -67,6 +67,18 @@ trap 'rm -rf "$dir"' EXIT
   model="$dir/synthetic-00001-of-00002.gguf"
   python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
   export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
+  if [[ ${QROX_FLOOR_MODE:-} == bands ]]; then
+    for shift in 0 1; do
+      echo "Synthetic draft shift=$shift"
+      if (( shift )); then
+        mkdir "$dir/shifted"
+        QROX_SYNTHETIC_SHIFT_DRAFT=1 python3 synthetic_qwen4.py "$dir/shifted" 1 42
+        model="$dir/shifted/synthetic-00001-of-00002.gguf"
+      fi
+      QROX_MTP_COARSE_ROWS=248320 bash benches/mtp_floor.sh "$model" "$dir/input"
+    done
+    exit 0
+  fi
   if [[ "$packed_prefix" == true ]]; then
     if [[ "${MTP_DUAL:-false}" == true && "${MTP_READS:-false}" == true ]]; then
       export QROX_PREFIX_UNROLL=1

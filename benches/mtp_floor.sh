@@ -10,7 +10,7 @@ log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 export QROX_THREADS="$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads"
 export QROX_PREDICT=${QROX_PREDICT:-48} QROX_MMAP_Q8=1 QROX_MTP="$model"
-export QROX_MTP_COARSE=2 QROX_MTP_COARSE_ROWS=32768 QROX_MTP_REJECT_HEAD=0
+export QROX_MTP_COARSE=2 QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-32768} QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_GDN_PREFIX=1
 export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_MTP_END=1
 export QROX_DRAFT_TRACE=0 QROX_PROFILE_MTP_EXPERTS=0
@@ -18,7 +18,11 @@ export QROX_MTP_DRAFT=2,0,2,2,2,2,0,2,0,2
 export QROX_MTP_PREFIX_PCT=95,0,95,95,95,95,0,95,0,95
 export QROX_MTP_KEEP_PCT=80,0,80,80,80,80,0,80,0,80
 export QROX_DRAFT_EARLY=0 QROX_MTP_SAVINGS=0
+export QROX_MTP_PAIR_BANDS=0
 case ${QROX_FLOOR_MODE:-confidence} in
+    bands)
+        export QROX_DRAFT_RATE=0 QROX_MTP_LOSS_PAUSE=0 QROX_MTP_FIRST_PCT=0
+        export QROX_MTP_PAIR_BANDS=0,0,0,1,0,1,0,1,0,0 ;;
     confidence)
         export QROX_DRAFT_RATE=0 QROX_MTP_LOSS_PAUSE=0
         export QROX_MTP_FIRST_PCT=0,0,0,60,0,60,0,60,0,0 ;;
@@ -29,7 +33,16 @@ case ${QROX_FLOOR_MODE:-confidence} in
     *) exit 2 ;;
 esac
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
-if [[ ${QROX_FLOOR_MODE:-confidence} == pause ]]; then
+if [[ ${QROX_FLOOR_MODE:-confidence} == bands ]]; then
+    awk '
+    /^mtp_draft=/ { draft = ($0 == "mtp_draft=2") }
+    /^mtp_pair_bands=/ { enabled = ($0 == "mtp_pair_bands=true"); flags++ }
+    /^threads=/ {
+        mode = substr("BABCBCACAB", ++n, 1)
+        if (draft != (mode != "A") || enabled != (mode == "C") || flags != n) exit 1
+    }
+    END { if (n != 10) exit 1 }' "$log" || { echo "unexpected bands benchmark configuration" >&2; exit 1; }
+elif [[ ${QROX_FLOOR_MODE:-confidence} == pause ]]; then
     # Reject silent fallbacks and misplaced flags, even if the IDs match.
     awk '
     /^mtp_draft=/ { draft = ($0 == "mtp_draft=2") }
@@ -44,4 +57,4 @@ if [[ ${QROX_FLOOR_MODE:-confidence} == pause ]]; then
 fi
 awk '/^seq=0 ids=/{if (++n==1) ids=$0; if (ids!=$0) bad=1}
 END {if (bad || n!=10) {print "incomplete run or output IDs diverged" > "/dev/stderr"; exit 1}}' "$log"
-grep -E '^(mtp_loss_pause=|draft_rate_pauses=|threads=|usage=decode|mtp_draft=|mtp_first_pct=|mtp_first_bypassed=|mtp_calls=|mtp_bypass_proposal_ms=|mtp_committed=)' "$log"
+grep -E '^(mtp_pair_bands=|mtp_loss_pause=|draft_rate_pauses=|threads=|usage=decode|mtp_draft=|mtp_first_pct=|mtp_first_bypassed=|mtp_calls=|mtp_bypass_proposal_ms=|mtp_committed=)' "$log"

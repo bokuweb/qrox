@@ -24,6 +24,67 @@ pub(super) struct Confidence {
     extend: f32,
 }
 
+// Learn the single-guess acceptance rate separately on each side of
+// 70%. Extended drafts do not predict how well a pair will amortize.
+#[derive(Default)]
+pub(super) struct PairBands {
+    recent: [u8; 2],
+    seen: [u8; 2],
+}
+
+impl PairBands {
+    pub fn record(&mut self, base: Confidence, score: f32, hit: bool) {
+        if !(base.first..base.extend).contains(&score) {
+            return;
+        }
+        let i = usize::from(score >= 0.70);
+        self.recent[i] = (self.recent[i] << 1) | u8::from(hit);
+        self.seen[i] = (self.seen[i] + 1).min(8);
+    }
+
+    pub fn floor(&self, base: Confidence) -> f32 {
+        // Start with the upper band enabled. Reopen a band after
+        // successful scalar predictions, without a wall-clock timer.
+        let hits = self.recent.map(u8::count_ones);
+        if self.seen[1] >= 3 && hits[1] * 2 < u32::from(self.seen[1]) {
+            base.extend
+        } else if self.seen[0] >= 3 && hits[0] * 3 >= u32::from(self.seen[0]) * 2 {
+            base.first
+        } else {
+            base.extend.min(0.70)
+        }
+    }
+}
+
+#[test]
+fn pair_bands_reopen_using_scalar_hits() {
+    let base = Confidence::new(10, 80, 95, 0).unwrap();
+    let mut bands = PairBands::default();
+    assert_eq!(bands.floor(base), 0.70);
+    for _ in 0..3 {
+        bands.record(base, 0.70, false);
+        bands.record(base, 0.95, true);
+        bands.record(base, 0.05, true);
+    }
+    assert_eq!(bands.floor(base), 0.95);
+    for _ in 0..3 {
+        bands.record(base, 0.90, true);
+    }
+    assert_eq!(bands.floor(base), 0.70);
+    for _ in 0..3 {
+        bands.record(base, 0.50, true);
+    }
+    assert_eq!(bands.floor(base), 0.10);
+    for _ in 0..8 {
+        bands.record(base, 0.50, false);
+    }
+    assert_eq!(bands.floor(base), 0.70);
+    let strict = Confidence::new(90, 80, 95, 0).unwrap();
+    assert_eq!(strict.raise_first(bands.floor(strict)).first, 0.90);
+    let short = Confidence::new(0, 40, 60, 0).unwrap();
+    assert_eq!(bands.floor(short), 0.60);
+}
+
 // Per sequence. Count scalar fallbacks too, so a weak patch cannot
 // permanently suppress speculation after the input becomes predictable.
 #[derive(Default)]
