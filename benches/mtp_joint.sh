@@ -16,12 +16,12 @@ export QROX_MTP_DRAFT=2 QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80
 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1 QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_ADAPT_ROWS=0 QROX_MTP_SHADOW=0
 # Warm up A. Reverse order in each pair of triples.
-buffers=0 history=0 flex=0 japanese=0 novel=0
+buffers=0 history=0 flex=0 japanese=0 novel=0 cutoff=0
 export QROX_MTP_NOVEL_FLOOR=0 QROX_MTP_SECOND_PCT=0 QROX_MTP_BIAS=0
 export QROX_MTP_JAPANESE=0 QROX_MTP_AUTO_JAPANESE=0 QROX_MTP_COMPACT_TAIL=0
 case ${QROX_JOINT_MODE:-scan} in
     scan) floor=0 ;;
-    live-japanese|live-second|live-bias|live-compact)
+    live-japanese|live-second|live-bias|live-compact|live-floor)
         floor=0 japanese=4
         if [[ $QROX_JOINT_MODE == live-second ]]; then
             japanese=5
@@ -29,10 +29,11 @@ case ${QROX_JOINT_MODE:-scan} in
         elif [[ $QROX_JOINT_MODE == live-bias ]]; then
             japanese=6
             export QROX_MTP_BIAS=''
-        elif [[ $QROX_JOINT_MODE == live-compact ]]; then
+        elif [[ $QROX_JOINT_MODE == live-compact || $QROX_JOINT_MODE == live-floor ]]; then
             # Warm both policies before the measured A B B A rounds.
             japanese=7
-            export QROX_MTP_STACK_PAIR=1 QROX_MTP_COMPACT_TAIL=''
+            export QROX_MTP_STACK_PAIR=1 QROX_MTP_COMPACT_TAIL='' QROX_MTP_FIRST_PCT=''
+            if [[ $QROX_JOINT_MODE == live-floor ]]; then cutoff=20; fi
         fi
         export QROX_MTP_JAPANESE='' QROX_MTP_AUTO_JAPANESE=''
         export QROX_MTP_DRAFT=5 QROX_MTP_DRAFT_RUN=1 QROX_MTP_LIVE_RUN=1
@@ -90,8 +91,11 @@ for mode in "${order[@]}"; do
         if [[ $mode == C ]]; then kana=1; fi
         if ((japanese == 7)); then
             joint=0 cluster=0 kana=1 rows=32768
-            compact=0
-            if [[ $mode == B ]]; then compact=1; fi
+            compact=0 pct=0
+            if [[ $mode == B ]]; then
+                if ((cutoff)); then pct=$cutoff; else compact=1; fi
+            fi
+            QROX_MTP_FIRST_PCT+=$sep$pct
             QROX_MTP_COMPACT_TAIL+=$sep$compact
             QROX_MTP_AUTO_JAPANESE+=$sep$kana
         elif ((japanese == 6)); then
@@ -158,7 +162,7 @@ if ((buffers)); then
     awk -v order="${order[*]}" -f benches/mtp_buffers.awk "$work/run"
     exit
 fi
-awk -v novel="$novel" -v japanese="$japanese" -v flex="$flex" -v history="$history" -v test_floor="$floor" -v cap="$QROX_MTP_DRAFT" -v order="${order[*]}" '
+awk -v cutoff="$cutoff" -v novel="$novel" -v japanese="$japanese" -v flex="$flex" -v history="$history" -v test_floor="$floor" -v cap="$QROX_MTP_DRAFT" -v order="${order[*]}" '
 BEGIN { n=split(order, modes, " "); FS="[ =]+" }
 /^mtp_compact_tail=true$/ { compact=1 }
 /^mtp_bias_updates=/ { updates=$2 }
@@ -174,6 +178,11 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
 /^mtp_draft=/ { draft=$2 }
 /^mtp_draft_run=/ { run=$2 }
 /^mtp_flex=true$/ { active=1 }
+/^mtp_routes=/ && cutoff {
+    if ($7!="row_bytes" || $8<=0 || (route_count && row_bytes!=$8)) exit 1
+    row_bytes=$8
+    route_count++
+}
 /^mtp_expert_traffic_calls=/ { expert_calls=$2; unique=$4; discarded=$8 }
 /^mtp_first_pct=/ { pct=$2 }
 /^mtp_novel_floor=/ { novelty=$2 }
@@ -217,8 +226,10 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
         if (japanese>=5) {
             if (joint!="false" || cluster!="false" || prefix!=32768 || kana<=0 || automatic!="true" ||
                 draft!=5 || run!="true" || live!="true" || traced!=calls || pending ||
-                expert_calls!=calls || verified!=calls || unique<=0 || discarded+0>unique+0 ||
-                compact+0!=(japanese==7 && mode=="B") ||
+                expert_calls!=verified || verified+bypass!=calls || unique<=0 || discarded+0>unique+0 ||
+                compact+0!=(japanese==7 && !cutoff && mode=="B") ||
+                (japanese==7 && (pct=="" || pct!=(mode=="B"?cutoff:0))) ||
+                (!cutoff && bypass) ||
                 second+0!=(japanese>=6?0:(mode=="B"?70:(mode=="C"?50:0))) ||
                 updates+0!=(japanese==6 && mode=="B"?calls+0:0) || extend!=95 || keep!=80) exit 1
         } else if (japanese==4) {
@@ -236,8 +247,16 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
         extra="japanese=" (kana+0) " accepted=" accepted " target_ms=" target " proposal_ms=" proposal
         if (japanese>=5) {
             # The final scalar decode, if present, is outside mtp_calls.
-            scalar_tail=predicted-1-committed
-            if (committed!=calls+accepted || scalar_tail<0 || scalar_tail>1 || draft_ms<=0) exit 1
+            scalar_tail=predicted-1-committed-bypass
+            if (committed!=verified+accepted || scalar_tail<0 || scalar_tail>1 || draft_ms<=0) exit 1
+            if (cutoff) {
+                if (skipped=="" || skipped!=bypass || scalar=="" || (bypass && scalar<=0)) exit 1
+                if (route_count!=verified) exit 1
+                # expert_bytes excludes scalar steps, including any terminal singleton.
+                total=unique+(bypass+scalar_tail)*row_bytes
+                extra=extra " decode_expert_bytes=" sprintf("%.0f",total)
+                extra=extra " bypass=" bypass " lost=" lost " scalar_ms=" scalar " verified=" verified
+            }
             extra=extra " recovery_ms=" recovery " logits_ms=" logits " draft_ms=" draft_ms " base_calls=" (calls+scalar_tail)
         }
         if (japanese==6) extra=extra " bias_updates=" (updates+0)
@@ -267,7 +286,7 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
     result=mode " rows=" rows " head_ms=" head " calls=" calls " major=" faults " tok/s=" tps " " extra
     if (japanese>=5) { pending=1; expected_calls=calls }
     else if (i>1) print result
-    verified=traced=bypass=lost=misses=accepted=target=proposal=logits=recovery=0; weak=""
+    route_count=verified=traced=bypass=lost=misses=accepted=target=proposal=logits=recovery=0; weak=""
     novelty=active=expert_calls=unique=discarded=""
     draft=run=pct=bands=skipped=scalar=""
     joint=cluster=prefix=rows=head=calls=faults=tps=acceptance=""
