@@ -59,6 +59,20 @@ fn branch_oracle(rows: &[Row], cap: usize, width: usize) -> usize {
     cost[0]
 }
 
+// Offline sensitivity only. With hindsight pick a fully accepted prefix,
+// charging its measured width. No draft or rollback cost. The ideal case
+// supplies every candidate, independent of MTP. Neither is a timed decode.
+fn weighted(rows: &[Row], ms: &[f64; 6], cap: usize, ideal: bool) -> f64 {
+    let mut cost = vec![0.; rows.len() + 1];
+    for (i, row) in rows.iter().enumerate().rev() {
+        let limit = if ideal { cap } else { row.hits.min(cap) };
+        cost[i] = (0..=limit.min(rows.len() - 1 - i))
+            .map(|n| ms[n] + cost[i + n + 1])
+            .fold(f64::INFINITY, f64::min);
+    }
+    cost[0]
+}
+
 #[derive(Default, Debug, PartialEq)]
 struct Stats {
     passes: usize,
@@ -123,6 +137,22 @@ fn main() {
             branch_oracle(&rows, 5, width)
         );
     }
+    if let Some(arg) = std::env::var_os("QROX_SHADOW_WIDTH_MS") {
+        let ms: [f64; 6] = arg
+            .to_str()
+            .unwrap()
+            .split(',')
+            .map(|x| x.parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("expected six timings for widths 1..6");
+        assert!(ms.iter().all(|v| v.is_finite() && *v > 0.));
+        for cap in 1..=5 {
+            let mtp = weighted(&rows, &ms, cap, false);
+            let ideal = weighted(&rows, &ms, cap, true);
+            println!("simulated_cap={cap} hindsight_ms={mtp:.2} perfect_draft_ms={ideal:.2}");
+        }
+    }
     for pct in [0, 50, 75, 90, 100] {
         let stats = simulate_leaf(&rows, 2, 0.95, 0.80, pct as f32 / 100.);
         println!("root_fork_below={pct} {stats:?}");
@@ -154,6 +184,19 @@ mod tests {
                 prefix: vec![1.; 5.min(hits.len() - i)],
             })
             .collect()
+    }
+
+    #[test]
+    fn weighted_accepts_shorter_steps_and_charges_final_token() {
+        let trace = rows(&[0, 2, 1, 0, 0]);
+        let costs = [10., 12., 24., 55., 60., 65.];
+        assert_eq!(weighted(&trace, &costs, 0, false), 50.);
+        assert_eq!(weighted(&trace, &costs, 5, false), 42.);
+        assert_eq!(weighted(&trace, &costs, 5, true), 34.);
+        assert_eq!(
+            weighted(&trace, &[1.; 6], 5, false),
+            oracle(&trace, 5) as f64
+        );
     }
 
     #[test]
