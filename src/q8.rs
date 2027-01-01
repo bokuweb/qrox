@@ -1624,7 +1624,8 @@ pub fn prepare_pair(inputs: &[Block]) -> Option<UnrolledPair> {
     Some(packed)
 }
 
-// Convert two consecutive triples of half scales with one F16C instruction.
+// Convert two blocks of [input A, input B, row 0, row 1] together.
+// The final odd row uses only the low two products in each 128-bit lane.
 // Keep each column's FMA chain in the original block order.
 #[cfg(all(
     target_arch = "x86_64",
@@ -1640,40 +1641,63 @@ pub fn unrolled_prefix(matrix: &[Block], inputs: &[UnrolledPair], out: &mut [[f3
     if n.checked_mul(out.len()) != Some(matrix.len()) {
         return false;
     }
-    let half = |x: &Block| i16::from_le_bytes(x.scale);
-    let halves = &packed.halves[..n / 2];
-    let bytes = &packed.bytes[..n / 2];
-    for (row, dst) in matrix.chunks_exact(n).zip(out) {
-        // Every pair has eight half scales and four complete byte vectors.
-        // Unaligned loads read exactly the corresponding array sizes.
+    #[inline(always)]
+    fn tile<const R: usize>(rows: &[Block], packed: &UnrolledPair, dst: &mut [[f32; 6]]) {
+        let n = packed.n;
+        let half = |x: &Block| i16::from_le_bytes(x.scale) as i32;
+        // SAFETY: caller partitions into R complete rows. prepare_pair ensures
+        // n is even and <=128. Each unaligned vector covers one entire field.
         unsafe {
-            let mut acc = [_mm256_setzero_ps(); 2];
-            for ((w, h), pair) in row.chunks_exact(2).zip(halves.iter()).zip(bytes.iter()) {
-                let h = _mm_loadu_si128(h.as_ptr().cast());
-                let h = _mm_insert_epi16::<2>(h, half(&w[0]) as i32);
-                let h = _mm_insert_epi16::<6>(h, half(&w[1]) as i32);
+            let mut acc = [[_mm256_setzero_ps(); 2]; R];
+            for j in 0..n / 2 {
+                let w = |r: usize, k: usize| rows.get_unchecked(r * n + 2 * j + k);
+                let h = _mm_loadu_si128(packed.halves[j].as_ptr().cast());
+                let h = _mm_insert_epi16::<2>(h, half(w(0, 0)));
+                let mut h = _mm_insert_epi16::<6>(h, half(w(0, 1)));
+                if R == 2 {
+                    h = _mm_insert_epi16::<3>(h, half(w(1, 0)));
+                    h = _mm_insert_epi16::<7>(h, half(w(1, 1)));
+                }
                 let scales = _mm256_cvtph_ps(h);
-                let factors = _mm256_mul_ps(scales, _mm256_permute_ps::<0xaa>(scales));
+                let factors = _mm256_mul_ps(
+                    _mm256_permute_ps::<0x44>(scales),
+                    _mm256_permute_ps::<0xfa>(scales),
+                );
                 for k in 0..2 {
-                    let v = _mm256_loadu_si256(w[k].values.as_ptr().cast());
-                    let correction = w[k].bias(v);
-                    for (i, block) in pair[k].iter().enumerate() {
-                        let u = _mm256_loadu_si256(block.as_ptr().cast());
-                        let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, u, v));
-                        let f = _mm256_permutevar8x32_ps(
-                            factors,
-                            _mm256_set1_epi32((4 * k + i) as i32),
-                        );
-                        acc[i] = _mm256_fmadd_ps(dot, f, acc[i]);
+                    let x = packed.bytes[j][k]
+                        .each_ref()
+                        .map(|v| _mm256_loadu_si256(v.as_ptr().cast()));
+                    for r in 0..R {
+                        let block = w(r, k);
+                        let v = _mm256_loadu_si256(block.values.as_ptr().cast());
+                        let correction = block.bias(v);
+                        for i in 0..2 {
+                            let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, x[i], v));
+                            let f = _mm256_permutevar8x32_ps(
+                                factors,
+                                _mm256_set1_epi32((4 * k + 2 * r + i) as i32),
+                            );
+                            acc[r][i] = _mm256_fmadd_ps(dot, f, acc[r][i]);
+                        }
                     }
                 }
             }
-            for (v, y) in acc.into_iter().zip(dst) {
-                let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
-                let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
-                *y = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+            for (sums, row) in acc.into_iter().zip(dst) {
+                for (v, y) in sums.into_iter().zip(row) {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    *y = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                }
             }
         }
+    }
+    let mut rows = matrix.chunks_exact(2 * n);
+    let mut dest = out.chunks_exact_mut(2);
+    for (w, dst) in rows.by_ref().zip(dest.by_ref()) {
+        tile::<2>(w, packed, dst);
+    }
+    if !rows.remainder().is_empty() {
+        tile::<1>(rows.remainder(), packed, dest.into_remainder());
     }
     true
 }
@@ -1958,7 +1982,9 @@ mod tests {
             }
         }
         for n in [1, 2, 5, 64, 128, 129, 130] {
-            check::<2>(n, 7);
+            for rows in [1, 2, 7, 8] {
+                check::<2>(n, rows);
+            }
             check::<3>(n, 8);
         }
     }
