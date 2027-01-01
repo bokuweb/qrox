@@ -183,7 +183,38 @@ impl Tile {
 fn bias(x: &[Block]) -> [i32; B] {
     std::array::from_fn(|i| -3 * x[i].values.iter().map(|&v| v as i32).sum::<i32>())
 }
+// Each GGUF BPE character represents one byte, including bytes remapped
+// above Latin-1. Ignore partial UTF-8 at token boundaries.
+fn japanese_ids(vocab: &[&str], start: usize) -> Vec<usize> {
+    let mut decode = [0xff; 324];
+    let mut remap = 256;
+    for b in 0u8..=255 {
+        if matches!(b, 33..=126 | 161..=172 | 174..=255) {
+            decode[b as usize] = b;
+        } else {
+            decode[remap] = b;
+            remap += 1;
+        }
+    }
+    let mut bytes = Vec::new();
+    vocab.iter().enumerate().skip(start).filter_map(|(id, word)| {
+        bytes.clear();
+        bytes.extend(word.chars().map(|c| decode.get(c as usize).copied().unwrap_or(0xff)));
+        let mut chars = bytes.utf8_chunks().flat_map(|part| part.valid().chars());
+        let first = chars.next()?;
+        let kana = |c| ('ぁ'..='ヿ').contains(&c);
+        (kana(first) || (('一'..='鿿').contains(&first) && bytes.len() == 3)
+            || chars.any(kana)).then_some(id)
+    }).collect()
+}
+
+struct SparseTile {
+    tile: Tile,
+    ids: [usize; 16],
+}
+
 pub(crate) struct Shortlist {
+    sparse: Vec<SparseTile>,
     tiles: Vec<Tile>,
     prefix: usize,
     adaptive: bool,
@@ -197,6 +228,7 @@ impl Shortlist {
             return None;
         }
         Some(Self {
+            sparse: Vec::new(),
             adaptive: false,
             cluster: false,
             joint_scan: false,
@@ -212,9 +244,32 @@ impl Shortlist {
         if adaptive && rows / 16 == self.tiles.len() {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
+        self.sparse.clear();
         self.adaptive = adaptive;
         self.prefix = rows / 16;
         Ok(())
+    }
+
+    pub(crate) fn add_japanese(&mut self, w: &[Block], vocab: &[&str]) -> std::io::Result<usize> {
+        if vocab.len() != self.tiles.len() * 16 || w.len() != vocab.len() * B {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let ids = japanese_ids(vocab, self.prefix * 16);
+        self.pack_sparse(w, &ids);
+        Ok(ids.len())
+    }
+
+    fn pack_sparse(&mut self, w: &[Block], ids: &[usize]) {
+        self.sparse = ids.par_chunks(16).map(|chunk| {
+            let mut ids = [usize::MAX; 16];
+            ids[..chunk.len()].copy_from_slice(chunk);
+            let mut data = Vec::with_capacity(16 * B);
+            for id in ids {
+                let start = if id == usize::MAX { 0 } else { id * B };
+                data.extend_from_slice(&w[start..start + B]);
+            }
+            SparseTile { tile: Tile::pack(&data), ids }
+        }).collect();
     }
 
     // A previously unseen tile outside the prefix was unavailable to the
@@ -249,11 +304,11 @@ impl Shortlist {
     }
 
     pub(crate) fn rows(&self, extra: &[usize]) -> usize {
-        (self.prefix + extra.len()) * 16
+        (self.prefix + extra.len() + self.sparse.len()) * 16
     }
 
     pub fn bytes(&self) -> usize {
-        std::mem::size_of_val(&self.tiles[..])
+        std::mem::size_of_val(&self.tiles[..]) + std::mem::size_of_val(&self.sparse[..])
     }
     pub fn take_stats(&self) -> [usize; 3] {
         let n = self.calls.swap(0, Relaxed);
@@ -346,6 +401,14 @@ impl Shortlist {
             best.par_extend(extra.par_iter().flat_map_iter(|&i| {
                 self.tiles[i].score::<SPLIT>(x, &bias).into_iter()
                     .enumerate().map(move |(r, v)| (v, i * 16 + r))
+            }));
+        }
+        // A full scan already includes every sparse row. History tiles are
+        // sorted and unique. Count a repeated ID only once in probability mass.
+        if prefix < self.tiles.len() && !self.sparse.is_empty() {
+            best.par_extend(self.sparse.par_iter().flat_map_iter(|tile| {
+                tile.tile.score::<SPLIT>(x, &bias).into_iter().zip(tile.ids)
+                    .filter(|&(_, id)| id != usize::MAX && extra.binary_search(&(id / 16)).is_err())
             }));
         }
         if best.len() > K {
@@ -489,6 +552,16 @@ fn packed_scores_and_selection() {
         assert_eq!(scan(&restricted), expected);
         restricted.joint_scan = false;
     }
+    restricted.pack_sparse(&w, &[937]);
+    let mut ranks = Vec::new();
+    let sparse = restricted.live_mass(&w, x, Some(&mut ranks), Some(&[])).unwrap();
+    assert_eq!(sparse.0, 937);
+    assert_eq!(restricted.rows(&[]), K + 16);
+    let overlap = restricted.live_mass(&w, x, Some(&mut ranks), Some(&extra)).unwrap();
+    assert_eq!(ranks.iter().filter(|&&v| v == 937).count(), 1);
+    restricted.set_rows(K, false).unwrap();
+    assert_eq!(restricted.rows(&[]), K);
+    assert_eq!(restricted.live_mass(&w, x, None, Some(&extra)).unwrap(), overlap);
     assert!(!restricted.should_expand(&[937, 800], 0));
     restricted.set_rows(K, true).unwrap();
     assert!(restricted.should_expand(&[1, 937, 800], 1));
@@ -642,4 +715,12 @@ fn profile_history_window() {
         values.sort_unstable();
         println!("joint={mode} p25_us={} p50_us={} p75_us={}", values[64], values[128], values[192]);
     }
+}
+
+#[test]
+fn japanese_draft_filters_byte_bpe_after_prefix() {
+    // あ (in prefix), cat kanji, 漢字, パン, ASCII, 東京へ, partial あ.
+    let vocab = ["ãģĤ", "çĮ«", "æ¼¢åŃĹ", "ãĥĳãĥ³", "abc", "æĿ±äº¬ãģ¸", "ãģ"];
+    assert_eq!(japanese_ids(&vocab, 1), [1, 3, 5]);
+    assert!(japanese_ids(&vocab, vocab.len()).is_empty());
 }
