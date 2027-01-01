@@ -373,7 +373,9 @@ impl Shortlist {
         // Include history windows in the same parallel top-K reduction. A
         // local loser already has K better rows in its own chunk.
         let joint = self.joint_scan && !extra.is_empty();
-        let count = if joint { prefix + extra.len() } else { prefix };
+        let dense = if joint { prefix + extra.len() } else { prefix };
+        let sparse = prefix < self.tiles.len() && !self.sparse.is_empty();
+        let count = dense + if sparse && self.joint_scan { self.sparse.len() } else { 0 };
         let grain = count.div_ceil(4 * rayon::current_num_threads());
         let compare = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
         let mut best: Vec<_> = (0..count.div_ceil(grain))
@@ -381,15 +383,31 @@ impl Shortlist {
             .flat_map_iter(|piece| {
                 let mut rows = Vec::with_capacity(2 * K);
                 let mut floor = f32::NEG_INFINITY;
-                for offset in piece * grain..count.min((piece + 1) * grain) {
+                let start = piece * grain;
+                let end = count.min(start + grain);
+                let mut push = |v: f32, id: usize| {
+                    rows.push((v, id));
+                    if rows.len() == 2 * K {
+                        let cutoff = rows.select_nth_unstable_by(K - 1, compare).1 .0;
+                        rows.truncate(K);
+                        return Some(cutoff);
+                    }
+                    None
+                };
+                for offset in start..dense.min(end) {
                     let i = if offset < prefix { offset } else { extra[offset - prefix] };
                     for (r, v) in self.tiles[i].score::<SPLIT>(x, &bias).into_iter().enumerate() {
                         if v >= floor {
-                            rows.push((v, i * 16 + r));
-                            if rows.len() == 2 * K {
-                                floor = rows.select_nth_unstable_by(K - 1, compare).1 .0;
-                                rows.truncate(K);
-                            }
+                            floor = push(v, i * 16 + r).unwrap_or(floor);
+                        }
+                    }
+                }
+                // Reject local losers before looking up overlap with history.
+                for offset in dense.max(start)..end {
+                    let tile = &self.sparse[offset - dense];
+                    for (v, &id) in tile.tile.score::<SPLIT>(x, &bias).into_iter().zip(&tile.ids) {
+                        if v >= floor && id != usize::MAX && extra.binary_search(&(id / 16)).is_err() {
+                            floor = push(v, id).unwrap_or(floor);
                         }
                     }
                 }
@@ -405,7 +423,7 @@ impl Shortlist {
         }
         // A full scan already includes every sparse row. History tiles are
         // sorted and unique. Count a repeated ID only once in probability mass.
-        if prefix < self.tiles.len() && !self.sparse.is_empty() {
+        if sparse && !self.joint_scan {
             best.par_extend(self.sparse.par_iter().flat_map_iter(|tile| {
                 tile.tile.score::<SPLIT>(x, &bias).into_iter().zip(tile.ids)
                     .filter(|&(_, id)| id != usize::MAX && extra.binary_search(&(id / 16)).is_err())
@@ -559,6 +577,12 @@ fn packed_scores_and_selection() {
     assert_eq!(restricted.rows(&[]), K + 16);
     let overlap = restricted.live_mass(&w, x, Some(&mut ranks), Some(&extra)).unwrap();
     assert_eq!(ranks.iter().filter(|&&v| v == 937).count(), 1);
+    restricted.joint_scan = true;
+    for (history, expected) in [(&[][..], sparse), (&extra[..], overlap)] {
+        assert_eq!(restricted.live_mass(&w, x, Some(&mut ranks), Some(history)).unwrap(), expected);
+        assert_eq!(ranks.iter().filter(|&&v| v == 937).count(), 1);
+    }
+    restricted.joint_scan = false;
     restricted.set_rows(K, false).unwrap();
     assert_eq!(restricted.rows(&[]), K);
     assert_eq!(restricted.live_mass(&w, x, None, Some(&extra)).unwrap(), overlap);
@@ -686,14 +710,44 @@ fn profile_real_proposals() {
 #[test]
 #[ignore = "requires QROX_Q8_OUTPUT"]
 fn profile_history_window() {
+    profile_windows(false)
+}
+
+#[test]
+#[ignore = "synthetic or QROX_Q8_OUTPUT"]
+fn profile_sparse_window() {
+    profile_windows(true)
+}
+
+#[cfg(test)]
+fn profile_windows(sparse: bool) {
     use crate::parallel::read_profile_blocks as read;
-    let w = read(std::env::var_os("QROX_Q8_OUTPUT").unwrap());
+    let w = match std::env::var_os("QROX_Q8_OUTPUT") {
+        Some(path) => read(path),
+        None if sparse => {
+            let mut rng = 53u32;
+            (0..248320 * B).map(|_| Block {
+                scale: (0x1800u16 | ((rng >> 16) as u16 & 0x3ff)).to_le_bytes(),
+                values: std::array::from_fn(|_| {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (rng >> 24) as i8
+                }),
+            }).collect()
+        }
+        None => panic!("QROX_Q8_OUTPUT required"),
+    };
     assert_eq!(w.len(), 248320 * B);
     let mut head = Shortlist::pack(&w).unwrap();
-    head.set_rows(32768, false).unwrap();
-    head.cluster = true;
+    if sparse {
+        head.set_rows(8192, false).unwrap();
+        let ids: Vec<_> = (0..10880).map(|i| 8192 + i * 21).collect();
+        head.pack_sparse(&w, &ids);
+    } else {
+        head.set_rows(32768, false).unwrap();
+        head.cluster = true;
+    }
     let extra = head.history_tiles(&[96000, 97000, 98000, 180000]);
-    assert_eq!(extra.len(), 513);
+    if !sparse { assert_eq!(extra.len(), 513); }
     let mut times = [Vec::new(), Vec::new()];
     for i in 0..260 {
         // Synthetic queries from strided weight rows, alternating AB and BA.
@@ -703,12 +757,18 @@ fn profile_history_window() {
         for j in 0..2 {
             let mode = (i + j) % 2;
             head.joint_scan = mode == 1;
+            let mut ranks = Vec::new();
             let now = std::time::Instant::now();
-            let result = head.scan::<true, true, false>(&w, q, None, Some(&extra)).unwrap();
+            let result = head.scan::<true, true, false>(&w, q, Some(&mut ranks), Some(&extra)).unwrap();
             if i >= 4 {
                 times[mode].push(now.elapsed().as_micros());
             }
-            assert_eq!(*reference.get_or_insert(result), result);
+            assert_eq!(ranks.len(), K);
+            if let Some(expected) = &reference {
+                assert_eq!(expected, &(result, ranks));
+            } else {
+                reference = Some((result, ranks));
+            }
         }
     }
     for (mode, mut values) in times.into_iter().enumerate() {
