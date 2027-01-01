@@ -838,9 +838,68 @@ pub(super) struct State {
     ranks: [[u64; 16]; 5],
     #[cfg(test)]
     tree: Vec<(usize, u64)>,
+    #[cfg(test)]
+    look: Option<Lookahead>,
     weak: usize,
     pauses: usize,
 }
+// Maximize expected accepted tokens for a two-guess chain. The second
+// position's shortlist depends on the first token via the selector only.
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+struct Lookahead {
+    ids: [u64; 2],
+    branches: usize,
+}
+
+#[cfg(test)]
+fn lookahead(
+    mut first: [(f32, u64); 16],
+    next: impl Fn(u64) -> [(f32, usize); 16],
+) -> Lookahead {
+    first.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut result = Lookahead { ids: [0; 2], branches: 0 };
+    let mut best = 0.;
+    let max = first[0].0;
+    for (score, parent) in first {
+        let weight = (score - max).exp();
+        // Even a certain continuation cannot improve this prefix.
+        if 2. * weight <= best {
+            break;
+        }
+        let children = next(parent);
+        result.branches += 1;
+        let (top, token) = children.iter().copied().reduce(|a, b| {
+            if b.0 > a.0 { b } else { a }
+        }).unwrap();
+        let mass: f32 = children.iter().map(|c| (c.0 - top).exp()).sum();
+        let value = weight * (1. + mass.recip());
+        if value > best {
+            best = value;
+            result.ids = [parent, token as u64];
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn lookahead_prices_the_parent_and_prunes_weak_alternatives() {
+    let mut first = [(-4., 0); 16];
+    first[0] = (0., 4);
+    first[1] = (-0.1, 5);
+    let next = |id| {
+        let mut row = [(0., 1); 16];
+        if id == 5 {
+            row[2] = (10., 7);
+        }
+        row
+    };
+    assert_eq!(lookahead(first, next), Lookahead { ids: [5, 7], branches: 2 });
+    first[1].0 = -1.;
+    assert_eq!(lookahead(first, next), Lookahead { ids: [4, 1], branches: 1 });
+}
+
 // Diagnostic only: best-first expansion by path probability, normalized
 // over the selector shortlist. Node zero is the already known anchor.
 #[cfg(test)]
@@ -1244,6 +1303,17 @@ impl State {
             #[cfg(test)]
             {
                 ranking.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+                if i == 1 && std::env::var_os("QROX_REPLAY_LOOK").is_some() {
+                    self.look = Some(lookahead(ranking.as_slice().try_into().unwrap(), |parent| {
+                        choices[1].map(|(mut score, id)| {
+                            for j in 0..256 {
+                                score += code(&w.pred, parent as usize, j) * hp[512 + j]
+                                    * code(&w.succ, id, j);
+                            }
+                            (score, id)
+                        })
+                    }));
+                }
                 self.ranks[i - 1] = std::array::from_fn(|j| ranking[j].1);
                 assert_eq!(self.ranks[i - 1][0], top.1 as u64);
             }
@@ -1507,6 +1577,7 @@ mod tests {
                 let mut short = State::new(first - 1);
                 let mut observations = Vec::new();
                 let mut witnesses = Vec::new();
+                let mut look = Vec::new();
                 state.probe = Some([0; 16]);
                 let mut trees = Vec::new();
                 let mut hist = [0usize; 6];
@@ -1538,6 +1609,11 @@ mod tests {
                     let gold = &ids[pos + 1..pos + 6];
                     let n = draft.iter().zip(gold).take_while(|(a, b)| a == b).count();
                     observations.push((n, full_margins));
+                    assert_eq!(state.look, short.look);
+                    if let Some(plan) = &state.look {
+                        let hits = plan.ids.iter().zip(gold).take_while(|(a, b)| a == b).count();
+                        look.push((hits, plan.branches, plan.ids[0] != draft[0]));
+                    }
                     let probe = state.probe.unwrap();
                     assert!(state.ranks[0].iter().all(|&id| probe.contains(&(id as usize))));
                     witnesses.push((draft, gold[0], probe.contains(&(gold[0] as usize))));
@@ -1562,6 +1638,28 @@ mod tests {
                 }
                 let hits: Vec<_> = observations.iter().map(|&(n, _)| n).collect();
                 eprintln!("oracle tokens={} min_calls={}", hits.len(), minimum_rounds(&hits));
+                if !look.is_empty() {
+                    assert_eq!(look.len(), observations.len());
+                    for rerank in [false, true] {
+                        let (mut cursor, mut calls, mut branches, mut swaps) = (0, 0, 0, 0);
+                        let (mut wins, mut losses) = (0, 0);
+                        while cursor < look.len() {
+                            let (hits, tested, changed) = look[cursor];
+                            let base = observations[cursor].0.min(2);
+                            let budget = (look.len() - cursor).min(3);
+                            let advance = |n: usize| (1 + n).min(budget);
+                            if rerank {
+                                branches += tested - 1;
+                                swaps += usize::from(changed);
+                                wins += usize::from(advance(hits) > advance(base));
+                                losses += usize::from(advance(hits) < advance(base));
+                            }
+                            cursor += advance(if rerank { hits } else { base });
+                            calls += 1;
+                        }
+                        eprintln!("lookahead={rerank} tokens={cursor} calls={calls} extra_branches={branches} swaps={swaps} wins={wins} losses={losses}");
+                    }
+                }
                 // Stop all policies at exactly the same output length.
                 for mode in ["trim", "short", "adaptive", "cost1", "cost2", "cost4", "conservative"] {
                     let mut policy = DraftWidth::default();
