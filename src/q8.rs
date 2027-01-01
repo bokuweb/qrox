@@ -1964,7 +1964,9 @@ pub fn prepare_pair(inputs: &[Block]) -> Option<UnrolledPair> {
     target_feature = "f16c",
     target_feature = "fma"
 ))]
-pub fn prepare_pair_scales<const EXPANDED: bool>(inputs: &[Block]) -> Option<UnrolledPair<EXPANDED>> {
+pub fn prepare_pair_scales<const EXPANDED: bool>(
+    inputs: &[Block],
+) -> Option<UnrolledPair<EXPANDED>> {
     let n = inputs.len() / 2;
     if n == 0 || inputs.len() != 2 * n || n % 2 != 0 || n > 128 {
         return None;
@@ -1981,19 +1983,26 @@ pub fn prepare_pair_scales<const EXPANDED: bool>(inputs: &[Block]) -> Option<Unr
     for (k, (h, pair)) in halves.iter_mut().zip(bytes.iter_mut()).enumerate() {
         let i = k * 2;
         *h = if EXPANDED {
-            let factors = [a[i].factor(), b[i].factor(), a[i+1].factor(), b[i+1].factor()];
+            let factors = [
+                a[i].factor(),
+                b[i].factor(),
+                a[i + 1].factor(),
+                b[i + 1].factor(),
+            ];
             // Both layouts occupy 16 bytes. Keep the layout in the type.
             unsafe { core::mem::transmute::<[f32; 4], [i16; 8]>(factors) }
-        } else { [
-            half(&a[i]),
-            half(&b[i]),
-            0,
-            0,
-            half(&a[i + 1]),
-            half(&b[i + 1]),
-            0,
-            0,
-        ] };
+        } else {
+            [
+                half(&a[i]),
+                half(&b[i]),
+                0,
+                0,
+                half(&a[i + 1]),
+                half(&b[i + 1]),
+                0,
+                0,
+            ]
+        };
         for (offset, values) in pair.iter_mut().enumerate() {
             *values = [&a[i + offset], &b[i + offset]].map(|x| x.values.map(|q| q ^ -128));
         }
@@ -2011,7 +2020,9 @@ pub fn prepare_pair_scales<const EXPANDED: bool>(inputs: &[Block]) -> Option<Unr
     target_feature = "fma"
 ))]
 pub fn unrolled_prefix<const STRIDE: usize>(
-    matrix: &[Block], inputs: &[UnrolledPair], out: &mut [[f32; STRIDE]],
+    matrix: &[Block],
+    inputs: &[UnrolledPair],
+    out: &mut [[f32; STRIDE]],
 ) -> bool {
     pair_scale_prefix::<STRIDE, false>(matrix, inputs, out)
 }
@@ -2024,7 +2035,9 @@ pub fn unrolled_prefix<const STRIDE: usize>(
     target_feature = "fma"
 ))]
 pub fn pair_scale_prefix<const STRIDE: usize, const EXPANDED: bool>(
-    matrix: &[Block], inputs: &[UnrolledPair<EXPANDED>], out: &mut [[f32; STRIDE]],
+    matrix: &[Block],
+    inputs: &[UnrolledPair<EXPANDED>],
+    out: &mut [[f32; STRIDE]],
 ) -> bool {
     if STRIDE < 2 {
         return false;
@@ -2049,13 +2062,13 @@ pub fn pair_scale_prefix<const STRIDE: usize, const EXPANDED: bool>(
                     // Convert [w0,w0,w1,w1] together, then multiply by [a0,b0,a1,b1].
                     let x = _mm_cvtsi32_si128(half(&w[0]) as u16 as i32);
                     let x = _mm_insert_epi16::<1>(x, half(&w[1]) as i32);
-                    let scales = _mm_cvtph_ps(_mm_unpacklo_epi16(x,x));
+                    let scales = _mm_cvtph_ps(_mm_unpacklo_epi16(x, x));
                     _mm256_castps128_ps256(_mm_mul_ps(scales, _mm_castsi128_ps(h)))
                 } else {
-                let h = _mm_insert_epi16::<2>(h, half(&w[0]) as i32);
-                let h = _mm_insert_epi16::<6>(h, half(&w[1]) as i32);
-                let scales = _mm256_cvtph_ps(h);
-                _mm256_mul_ps(scales, _mm256_permute_ps::<0xaa>(scales))
+                    let h = _mm_insert_epi16::<2>(h, half(&w[0]) as i32);
+                    let h = _mm_insert_epi16::<6>(h, half(&w[1]) as i32);
+                    let scales = _mm256_cvtph_ps(h);
+                    _mm256_mul_ps(scales, _mm256_permute_ps::<0xaa>(scales))
                 };
                 for k in 0..2 {
                     let v = _mm256_loadu_si256(w[k].values.as_ptr().cast());
@@ -2065,7 +2078,9 @@ pub fn pair_scale_prefix<const STRIDE: usize, const EXPANDED: bool>(
                         let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, u, v));
                         let f = _mm256_permutevar8x32_ps(
                             factors,
-                            _mm256_set1_epi32((if EXPANDED { 2 * k + i } else { 4 * k + i }) as i32),
+                            _mm256_set1_epi32(
+                                (if EXPANDED { 2 * k + i } else { 4 * k + i }) as i32,
+                            ),
                         );
                         acc[i] = _mm256_fmadd_ps(dot, f, acc[i]);
                     }
@@ -2094,7 +2109,7 @@ fn expanded_pair_matches_dynamic_projection() {
     for width in [2, 64, 128] {
         let blocks: std::vec::Vec<_> = (0..9 * width)
             .map(|i| Block {
-                scale: [1u16,0x8001,0,0xb500,0x3001,0x2fff,0x3456][i%7].to_le_bytes(),
+                scale: [1u16, 0x8001, 0, 0xb500, 0x3001, 0x2fff, 0x3456][i % 7].to_le_bytes(),
                 values: core::array::from_fn(|k| (i * 37 + k * 13) as i8),
             })
             .collect();
@@ -2107,7 +2122,10 @@ fn expanded_pair_matches_dynamic_projection() {
         assert!(!pair_scale_prefix(&w[1..], &pair, &mut actual));
         assert_eq!(actual, [[17.; 6]; 7]);
         assert!(pair_scale_prefix(w, &pair, &mut actual));
-        assert_eq!(actual.map(|r| r.map(f32::to_bits)), expected.map(|r| r.map(f32::to_bits)));
+        assert_eq!(
+            actual.map(|r| r.map(f32::to_bits)),
+            expected.map(|r| r.map(f32::to_bits))
+        );
     }
 }
 
