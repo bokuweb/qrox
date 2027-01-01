@@ -1094,6 +1094,7 @@ pub(super) struct State {
     // inputs[i] is the trunk residual read by position first + i. Every
     // earlier position already has its keys and values in the cache.
     inputs: Vec<Residual>,
+    deferred_ends: Vec<usize>,
     first: usize,
     context: Duration,
     draft: Duration,
@@ -1115,6 +1116,7 @@ impl State {
             cache,
             // Nothing precedes the first token.
             inputs: vec![[[0.; H]; 4]],
+            deferred_ends: Vec::new(),
             first: 0,
             context: Duration::ZERO,
             draft: Duration::ZERO,
@@ -1148,7 +1150,18 @@ impl State {
     // Bound deferred residuals to 256 positions plus any final panel padding.
     // propose() advances the committed prefix before the next neural draft.
     pub fn should_flush(&self, lookup_first: bool, remaining: usize) -> bool {
-        self.pending() >= 64 && (!lookup_first || self.pending().saturating_add(remaining) > 256)
+        let pending = self.pending() - (self.deferred_ends.last().copied().unwrap_or(self.first) - self.first);
+        pending >= 64 && (!lookup_first || pending.saturating_add(remaining) > 256)
+    }
+
+    pub fn deferring(&self) -> bool {
+        !self.deferred_ends.is_empty()
+    }
+
+    pub fn defer_context(&mut self, end: usize) {
+        assert!(end >= self.deferred_ends.last().copied().unwrap_or(self.first));
+        assert!(end <= self.first + self.pending());
+        self.deferred_ends.push(end);
     }
 
     /// Fill the cache for the committed tokens before end.
@@ -1161,27 +1174,33 @@ impl State {
         end: usize,
     ) -> io::Result<()> {
         let start = Instant::now();
-        let count = end.saturating_sub(self.first);
-        for (tokens, previous) in tokens[self.first..self.first + count]
-            .chunks(6)
-            .zip(self.inputs[..count].chunks(6))
-        {
-            let embeddings = tokens
-                .iter()
-                .map(|&id| idx.token(r, id))
-                .collect::<io::Result<Vec<_>>>()?;
-            let x = w.inputs(&embeddings, previous);
-            match x.len() {
-                1 => w.remember::<1>(&mut self.cache, &x),
-                2 => w.remember::<2>(&mut self.cache, &x),
-                3 => w.remember::<3>(&mut self.cache, &x),
-                4 => w.remember::<4>(&mut self.cache, &x),
-                5 => w.remember::<5>(&mut self.cache, &x),
-                _ => w.remember::<6>(&mut self.cache, &x),
+        // Replay identical widths, including partial prompt chunks. Never
+        // include a rejected suffix from the current verification.
+        let mut first = self.first;
+        let end = end.max(first);
+        for boundary in self.deferred_ends.drain(..).chain(std::iter::once(end)) {
+            assert!(boundary <= end);
+            let rows = &self.inputs[first - self.first..boundary - self.first];
+            for (tokens, previous) in tokens[first..boundary].chunks(6).zip(rows.chunks(6)) {
+                let embeddings = tokens
+                    .iter()
+                    .map(|&id| idx.token(r, id))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let x = w.inputs(&embeddings, previous);
+                match x.len() {
+                    1 => w.remember::<1>(&mut self.cache, &x),
+                    2 => w.remember::<2>(&mut self.cache, &x),
+                    3 => w.remember::<3>(&mut self.cache, &x),
+                    4 => w.remember::<4>(&mut self.cache, &x),
+                    5 => w.remember::<5>(&mut self.cache, &x),
+                    _ => w.remember::<6>(&mut self.cache, &x),
+                }
             }
+            first = boundary;
         }
-        self.inputs.drain(..count);
-        self.first += count;
+        // Move any surviving residuals once, even on late fallback.
+        self.inputs.drain(..end - self.first);
+        self.first = end;
         self.context += start.elapsed();
         Ok(())
     }
@@ -1514,6 +1533,9 @@ impl State {
     }
 
     pub fn report(&self) {
+        if let Some(end) = self.deferred_ends.last() {
+            println!("mtp_unneeded_context={end}");
+        }
         if let Some(p) = &self.pause {
             println!("mtp_tail_skips={}", p.skips);
         }
@@ -1751,6 +1773,28 @@ mod tests {
             }
         }
         close(&w.feed_forward(x), &expected);
+    }
+
+    #[test]
+    fn deferred_plan_keeps_prompt_boundaries_and_flushes_only_committed_rows() {
+        let mut state = State::new(Default::default(), false);
+        for pos in (0..96).step_by(6) {
+            state.record(pos, (pos..pos + 6).map(|i| [[i as f32; H]; 4]));
+            state.defer_context(pos + 6);
+        }
+        state.record(96, std::iter::once([[96.; H]; 4]));
+        state.defer_context(97);
+        assert!(!state.should_flush(false, 64));
+        for pos in (97..163).step_by(6) {
+            state.record(pos, (pos..pos + 6).map(|i| [[i as f32; H]; 4]));
+        }
+        assert!(state.should_flush(false, 0));
+        state.defer_context(157);
+        state.record(158, std::iter::once([[999.; H]; 4]));
+        assert_eq!(&state.deferred_ends[15..], &[96, 97, 157]);
+        assert_eq!(state.pending(), 160);
+        assert_eq!(state.inputs[159][0][0], 999.);
+        assert!(!state.should_flush(false, 0));
     }
 
     // A rejected draft must leave the same state as never having drafted.

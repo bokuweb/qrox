@@ -287,6 +287,7 @@ struct Execution {
     mtp_copy_wide: bool,
     mtp_copy_history: bool,
     mtp_plan_first: bool,
+    mtp_defer_plan: bool,
     mtp_short_key: bool,
     mtp_record: bool,
     cold_guard: bool,
@@ -1309,6 +1310,7 @@ pub fn run(
     let mtp_tail_pause = flags("QROX_MTP_TAIL_PAUSE", "0")?;
     let mtp_draft_run = flags("QROX_MTP_DRAFT_RUN", "0")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
+    let defer_plan = flags("QROX_MTP_DEFER_PLAN", "0")?;
     let plan_first = flags("QROX_MTP_PLAN_FIRST", "0")?;
     let copy_history = flags("QROX_MTP_COPY_HISTORY", "0")?;
     let copy_wide = flags("QROX_MTP_COPY_WIDE", "0")?;
@@ -2147,7 +2149,8 @@ pub fn run(
         {
             return Err(invalid());
         }
-        if (mtp_plan_first && !mtp_copy_wide)
+        let mtp_defer_plan = defer_plan[round % defer_plan.len()];
+        if (mtp_defer_plan && !mtp_plan_first) || (mtp_plan_first && !mtp_copy_wide)
             || (mtp_copy_wide && (mtp_copy_min == 0 || !matches!(mtp, 1 | 2)))
             || (mtp_copy_min > 0 && (mtp_copy_min >= copy_limit || backoff || adaptive_mtp[round % adaptive_mtp.len()]))
         {
@@ -2345,6 +2348,7 @@ pub fn run(
             mtp_copy_min,
             mtp_copy_wide,
             mtp_plan_first,
+            mtp_defer_plan,
             mtp_copy_history: copy_history[round % copy_history.len()],
             mtp_short_key,
             mtp_record: mtp_records[round % mtp_records.len()],
@@ -8374,6 +8378,10 @@ impl Model {
         let mut mtp = self.mtp.as_ref().filter(|_| execution.mtp > 0).map(|w| {
             (mtp::State::new(new_cache(), execution.mtp_tail_pause && execution.mtp_confidence.tail_enabled()), w)
         });
+        // Keep at most 256 residuals (+ one final tile). The first neural
+        // proposal replays the original cache batches before reading any KV.
+        let defer_plan = execution.mtp_defer_plan && !shadow && prompt.saturating_add(count) <= 256
+            && examples[0].as_ref().or(mtp_plan.as_ref()).is_some_and(|plan| plan.len() >= count);
         let mut window = DraftWindow::new(N == 1 && execution.draft36, execution.retry);
         let mut replayed = 0;
         let mut drained = 0;
@@ -9314,12 +9322,20 @@ impl Model {
                 }
                 state.record(pos, tile.iter().map(|(x, _)| x[0]));
                 if pos < prompt {
-                    state.advance(w, &self.idx, r, &seq[0], end)?;
+                    if defer_plan {
+                        state.defer_context(end);
+                    } else {
+                        state.advance(w, &self.idx, r, &seq[0], end)?;
+                    }
                 } else if state
                     .should_flush(execution.lookup_first, (prompt + count).saturating_sub(end))
                 {
                     // Only positions before this pass are known to be committed.
-                    state.advance(w, &self.idx, r, &seq[0], pos)?;
+                    if defer_plan && state.deferring() {
+                        state.defer_context(pos);
+                    } else {
+                        state.advance(w, &self.idx, r, &seq[0], pos)?;
+                    }
                 }
             }
             pos = end;
