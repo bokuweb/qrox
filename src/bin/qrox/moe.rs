@@ -2218,6 +2218,15 @@ impl Layer {
         }
         static ROUTES: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var("QROX_TRACE_ROUTES").as_deref() == Ok("1"));
+        // Local replay only. Route IDs can reveal information about the prompt.
+        static TRACE_IDS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("QROX_TRACE_ROUTE_IDS").as_deref() == Ok("1")
+        });
+        if *TRACE_IDS {
+            let size: usize = self.experts[0].iter().map(|m| m.1.len()).sum();
+            let ids: Vec<_> = top.iter().flatten().map(|&(id, _)| id).collect();
+            eprintln!("route_ids bytes={size} ids={ids:?}");
+        }
         if *ROUTES {
             // Each projection has the same number of weights. Count matrices
             // by GGML type and number of activations sharing the Expert.

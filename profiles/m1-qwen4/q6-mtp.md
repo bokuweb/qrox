@@ -2699,3 +2699,52 @@ Macの保存済みQ6残差とDFlash2実重みで `profile_dflash_replay` に
 42回から55回に増えた。係数0.5でも50回。再採点、同期、KV復元の時間や
 Expertの共有は含まず、位置×層数から実効速度は求められない。
 この試行では実行時の分岐を追加する根拠が弱いためテスト専用に留めた。
+
+### DFlash2 で正解位置の Expert を何バイト共有できるか
+
+Mac 上の実重みを使った再生診断。Qwen4 UD-Q6_K に入力と出力の固定列を
+まとめて与え、全40層で各位置の上位8 Expert を記録する。16層では
+1 Expert が 2,301,952 バイト、残る24層では 2,580,480 バイト。
+同じ列の llama.cpp の保存済み残差から RadixArk の DFlash2 を
+自動語彙で再生した。qrox と標準版で中間値が異なることがあるため、
+両者を組み合わせた推計であり、生成速度や DRAM 転送量の測定ではない。
+
+各開始位置で、現在位置と連続一致した下書きまでを区切りの候補とする。
+同じ検証内で同じ層の同じ Expert は1回だけ読み、検証間では再利用しない。
+各候補の読み出し量に残りの列の最小量を足し、末尾から順に最小値を決める。
+未来の正解を使い、棄却位置や復元、下書き、共有 FFN、Attention、出力層の費用を
+一切含めない楽観値。完全予測ではすべての下書きが正解と仮定する。
+
+単位は十進 GB。幅は現在位置を含む検証位置数。各課題1例。
+
+|例|1位置ずつ|DFlash2 幅上限3|DFlash2 幅上限6|完全予測 幅上限6|
+|---|---:|---:|---:|---:|
+|英語の物語 76位置|60.05|43.13|41.04|29.34|
+|日本語の説明 60位置|47.41|38.97|38.97|19.32|
+|転記 60位置|47.41|35.96|29.44|29.21|
+
+日本語では幅を3から6に増やしても読み出し量は減らず、完全予測との開きが大きい。
+転記では下書きを完全予測に置き換えても、幅上限6のままでは 1% も減らない。
+
+現行の下書き長を超える完全予測も仮定すると、読み出し量が単独の
+4分の1以下になる最小の幅上限は英語26、日本語19、転記40だった。
+幅上限16ではそれぞれ 19.05、12.50、18.50 GB。
+この値は Expert 重みだけの指標で、4倍速の必要条件や達成値を意味しない。
+
+再現には上記の `profile_dflash_replay` と同じ環境変数を設定する。
+`QROX_REPLAY_IDS` は入力と出力を連結したもの。入力に依存する Expert ID を
+出力するため、標準エラーはローカルの一時ファイルだけに保存する。
+
+```bash
+set -eu
+umask 077
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+xargs <"$QROX_REPLAY_IDS" >"$tmp/ids"
+env -u QROX_DFLASH -u QROX_REFERENCE QROX_TRACE_ROUTE_IDS=1 QROX_PRUNE_LAST=0 QROX_PREFILL240=1 QROX_PREFILL_TAIL=1 \
+ QROX_THREADS=4 QROX_PREDICT=1 QROX_MMAP_Q8=1 \
+ cargo run --release --locked --bin qrox -- "$QROX_FIRST_SHARD" --generate "$tmp/ids" \
+ >"$tmp/out" 2>"$tmp/routes"
+QROX_REPLAY_ROUTES="$tmp/routes" QROX_DFLASH_VOCAB=auto QROX_DFLASH_SPARSE=1 \
+ cargo test --release --locked --bin qrox profile_dflash_replay -- --ignored --nocapture
+```

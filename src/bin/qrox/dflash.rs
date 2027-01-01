@@ -1724,6 +1724,100 @@ mod tests {
         assert_eq!(minimum_rounds(&[5, 0]), 1);
     }
 
+    // Optimistic traffic floor. Only charge correct positions and allow the
+    // verifier to know how many tokens match before loading any expert.
+    fn route_floor(layers: &[(u64, Vec<[u8; 8]>)], hits: &[usize], width: usize) -> (u64, usize) {
+        assert!(width > 0);
+        let mut best = vec![(0u64, 0usize); hits.len() + 1];
+        for i in (0..hits.len()).rev() {
+            let n = width.min(hits[i] + 1).min(hits.len() - i);
+            let mut increments = vec![0u64; n];
+            for (size, rows) in layers {
+                let mut used = [false; 256];
+                for (inc, row) in increments.iter_mut().zip(&rows[i..i + n]) {
+                    for &id in row {
+                        if !std::mem::replace(&mut used[id as usize], true) {
+                            *inc += size;
+                        }
+                    }
+                }
+            }
+            let mut bytes = 0;
+            best[i] = increments
+                .iter()
+                .enumerate()
+                .map(|(j, inc)| {
+                    bytes += inc;
+                    let (rest, calls) = best[i + j + 1];
+                    (bytes + rest, calls + 1)
+                })
+                .min()
+                .unwrap();
+        }
+        best[0]
+    }
+
+    #[test]
+    fn route_floor_distinguishes_layer_reuse_and_misses() {
+        let a = [0, 1, 2, 3, 4, 5, 6, 7];
+        let b = [0, 1, 2, 3, 4, 5, 6, 255];
+        let layers = [(10, vec![a, b, b]), (1, vec![a, a, a])];
+        assert_eq!(route_floor(&layers, &[2, 1, 0], 1), (264, 3));
+        assert_eq!(route_floor(&layers, &[0, 0, 0], 6), (264, 3));
+        assert_eq!(route_floor(&layers, &[1, 1, 0], 6), (176, 2));
+        assert_eq!(route_floor(&layers, &[5, 1, 0], 6), (98, 1));
+    }
+
+    fn replay_floor(path: std::ffi::OsString, len: usize, start: usize, hits: &[usize]) {
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut layers = Vec::new();
+        let mut rows = Vec::new();
+        let mut size = None;
+        for line in text
+            .lines()
+            .filter_map(|l| l.strip_prefix("route_ids bytes="))
+        {
+            let (bytes, ids) = line.split_once(" ids=[").unwrap();
+            let bytes = bytes.parse::<u64>().unwrap();
+            assert_eq!(*size.get_or_insert(bytes), bytes);
+            let ids: Vec<u8> = ids
+                .strip_suffix(']')
+                .unwrap()
+                .split(", ")
+                .map(|s| s.parse().unwrap())
+                .collect();
+            let (chunk, rem) = ids.as_chunks::<8>();
+            assert!(rem.is_empty());
+            rows.extend_from_slice(chunk);
+            assert!(rows.len() <= len);
+            if rows.len() == len {
+                layers.push((size.take().unwrap(), rows.split_off(start)));
+                rows.clear();
+            }
+        }
+        assert!(rows.is_empty());
+        assert_eq!(layers.len(), 40);
+        let perfect = vec![hits.len(); hits.len()];
+        let single = route_floor(&layers, hits, 1);
+        for width in [2, 3, 4, 5, 6] {
+            let draft = route_floor(&layers, hits, width);
+            let ideal = route_floor(&layers, &perfect, width);
+            eprintln!("route_floor width={width} bytes_calls_single={single:?} draft={draft:?} perfect={ideal:?}");
+        }
+        // Counterfactual: perfect proposals longer than this drafter supports.
+        let mut threshold = None;
+        for width in 7..=hits.len() {
+            let (bytes, calls) = route_floor(&layers, &perfect, width);
+            if bytes * 4 <= single.0 && threshold.is_none() {
+                threshold = Some(width);
+            }
+            if matches!(width, 8 | 12 | 16 | 24 | 32) || width == hits.len() {
+                eprintln!("route_perfect width={width} bytes={bytes} calls={calls}");
+            }
+        }
+        eprintln!("route_perfect first_width_quarter_bytes={threshold:?}");
+    }
+
     // Teacher-forced diagnostic. Capture all positions in one llama.cpp
     // prefill, then reveal only the committed prefix to each proposal.
     #[test]
@@ -1885,6 +1979,9 @@ mod tests {
                 }
                 let hits: Vec<_> = observations.iter().map(|&(n, _)| n).collect();
                 eprintln!("oracle tokens={} min_calls={}", hits.len(), minimum_rounds(&hits));
+                if let Some(path) = std::env::var_os("QROX_REPLAY_ROUTES") {
+                    replay_floor(path, ids.len(), first - 1, &hits);
+                }
                 if std::env::var_os("QROX_REPLAY_LENS").is_some() {
                     // After the first incorrect draft token the teacher-forced
                     // residuals are no longer valid. Never inspect those rows.
