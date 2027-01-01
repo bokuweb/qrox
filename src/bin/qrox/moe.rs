@@ -228,9 +228,13 @@ impl Router {
         &self,
         x: [&[f32; 2048]; 6],
         lanes: &[usize; N],
+        tiled: bool,
     ) -> Vec<[(usize, f32); 8]> {
         let rows = lanes.map(|i| x[i]);
         match self {
+            // A two-position verification shares each router weight while
+            // keeping the original eight accumulation lanes for each dot.
+            Self::Full(w) if tiled && N == 2 => route_tile::<2, N>(w, rows).to_vec(),
             Self::Full(w) => route_rows(w, rows).to_vec(),
             Self::Compact(w) => tile::<4, N, _>(w, rows, expand).to_vec(),
         }
@@ -659,6 +663,7 @@ thread_local! {
     pub(super) static PANEL_MIN: std::cell::Cell<usize> = const {std::cell::Cell::new(16)};
     pub(super) static LANES16: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static ROW_CACHE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static LIVE_ROUTER_TILE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_ROUTER: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SHARED_COLUMNS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -2543,12 +2548,13 @@ impl Layer {
     // Never fetch expert weights for padding. Return rows in live lane order.
     pub fn grouped_live(&self, x: [&[f32; 2048]; 6], live: &[usize]) -> Vec<[f32; 2048]> {
         let short = LIVE_ROUTER.get();
+        let tiled = LIVE_ROUTER_TILE.get();
         let routed = || {
             let selected = match live {
-                [a, b] if short => self.router.live(x, &[*a, *b]),
-                [a, b, c] if short => self.router.live(x, &[*a, *b, *c]),
-                [a, b, c, d] if short => self.router.live(x, &[*a, *b, *c, *d]),
-                [a, b, c, d, e] if short => self.router.live(x, &[*a, *b, *c, *d, *e]),
+                [a, b] if short => self.router.live(x, &[*a, *b], tiled),
+                [a, b, c] if short => self.router.live(x, &[*a, *b, *c], tiled),
+                [a, b, c, d] if short => self.router.live(x, &[*a, *b, *c, *d], tiled),
+                [a, b, c, d, e] if short => self.router.live(x, &[*a, *b, *c, *d, *e], tiled),
                 _ => {
                     let top = self.choose(x);
                     live.iter().map(|&i| top[i]).collect()
@@ -3017,20 +3023,24 @@ fn router_rows_preserve_top_eight_and_probabilities() {
         for i in 0..6 {
             for j in i + 1..6 {
                 assert_eq!(
-                    router.live(x.each_ref(), &[i, j]),
+                    router.live(x.each_ref(), &[i, j], false),
                     [expected[i], expected[j]]
+                );
+                assert_eq!(
+                    router.live(x.each_ref(), &[j, i], true),
+                    [expected[j], expected[i]]
                 );
                 for k in j + 1..6 {
                     assert_eq!(
-                        router.live(x.each_ref(), &[i, j, k]),
+                        router.live(x.each_ref(), &[i, j, k], false),
                         [expected[i], expected[j], expected[k]]
                     );
                     for l in k + 1..6 {
                         let four = [i, j, k, l];
-                        assert_eq!(router.live(x.each_ref(), &four), four.map(|p| expected[p]));
+                        assert_eq!(router.live(x.each_ref(), &four, false), four.map(|p| expected[p]));
                         for m in l + 1..6 {
                             let five = [i, j, k, l, m];
-                            assert_eq!(router.live(x.each_ref(), &five), five.map(|p| expected[p]));
+                            assert_eq!(router.live(x.each_ref(), &five, false), five.map(|p| expected[p]));
                         }
                     }
                 }
@@ -6416,4 +6426,46 @@ fn measure_iq4_dual<const N: usize, const J: usize>(
         ratios[10],
         ratios.iter().filter(|&&r| r > 1.).count()
     );
+}
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore]
+fn profile_live_router_tiles() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    let weights: Vec<_> = (0..40 * 256 * 2048)
+        .map(|i| (i as u32).wrapping_mul(2654435761) as i32 as f32 * 1e-10)
+        .collect();
+    let inputs: [[f32; 2048]; 6] = std::array::from_fn(crate::gdn::sample);
+    fn measure<const N: usize>(weights: &[f32], x: [&[f32; 2048]; N]) {
+        let paths = [route_rows::<N>, route_tile::<1, N>, route_tile::<2, N>, route_tile::<4, N>];
+        let mut times = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for w in weights.chunks_exact(256 * 2048) {
+            let expected = route_rows(w, x);
+            for path in &paths[1..] {
+                assert_eq!(path(w, x), expected);
+            }
+        }
+        for trial in 0..12 {
+            for step in 0..4 {
+                let i = (trial + step) % 4;
+                let start = Instant::now();
+                for w in weights.chunks_exact(256 * 2048) {
+                    black_box(paths[i](w, black_box(x)));
+                }
+                times[i].push(start.elapsed().as_micros());
+            }
+        }
+        let medians = times.map(|mut t| {
+            t.sort_unstable();
+            (t[5] + t[6]) / 2
+        });
+        println!("live_router n={N} rows_tile1_tile2_tile4_us={medians:?}");
+    }
+    rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(|| {
+        measure(&weights, [&inputs[0], &inputs[3]]);
+        measure(&weights, [&inputs[0], &inputs[3], &inputs[5]]);
+        measure(&weights, [&inputs[0], &inputs[1], &inputs[3], &inputs[5]]);
+        measure(&weights, [&inputs[0], &inputs[1], &inputs[2], &inputs[3], &inputs[5]]);
+    });
 }

@@ -135,6 +135,14 @@ esac
 export QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
 case ${QROX_COMPARE_MTP_ROUTER:-0} in
     0) export QROX_LIVE_ROUTER=1 ;;
+    1)
+        [[ $expected == 6 ]] || exit 2
+        expected=8
+        export QROX_MTP_DRAFT=0,1,1,1,1,1,1,1,1
+        export QROX_MTP_FIRST_PCT=0 QROX_MTP_PREFIX_PCT=0 QROX_MTP_KEEP_PCT=0
+        export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_ROUTER_BF16=0
+        export QROX_LIVE_ROUTER=1 QROX_LIVE_ROUTER_TILE=0,0,1,1,0,1,0,0,1
+        ;;
     3|4)
         [[ $expected == 6 ]] || exit 2
         expected=8
@@ -218,6 +226,7 @@ bash "$(dirname "$0")/check_greedy.sh" "$log"
 awk -v expected="$expected" -v count="$QROX_PREDICT" -v check="${QROX_COMPARE_KEEP_PCT:-0}" '
 BEGIN {
     split(ENVIRON["QROX_LIVE_ROUTER"], modes, ",")
+    split(ENVIRON["QROX_LIVE_ROUTER_TILE"], tiled, ",")
     copy_mode = ENVIRON["QROX_COMPARE_MTP_COPY"] + 0
     reuse = ENVIRON["QROX_COMPARE_REUSE_MIX"] + 0
     queue = ENVIRON["QROX_COMPARE_MTP_QUEUE"] + 0
@@ -279,7 +288,12 @@ rows && /^mtp_committed=/ {
     if (scanned[2] < minimum || scanned[2] > 248320 * steps) bad = 1
     if (limit < 248320 && scanned[2] < 248320 * steps) reduced++
 }
-router && /^live_mix=/ {
+router == 1 && /^live_router_tile=/ {
+    if ($0 != "live_router_tile=" (tiled[++tcnt] ? "true" : "false")) bad = 1
+}
+router == 1 && /^router_rows=/ { if ($3 != "router_bf16_layers=0") bad = 1 }
+router == 1 && /^live_mix=/ { if ($2 != "live_router=true") bad = 1; rc++ }
+router > 1 && /^live_mix=/ {
     if ($2 != "live_router=" (modes[++rc] ? "true" : "false")) bad = 1
 }
 reject && /^mtp_reject_pct=/ { if ($0 != "mtp_reject_pct=" rejection[++reject_count]) bad = 1 }
@@ -425,6 +439,7 @@ END {
     if (reuse && hits != 4) exit 1
     if (queue && (policies != 9 || dispatches != 8)) exit 1
     if (rows && (prefixes != 8 || expansions != 8 || reduced != 4)) exit 1
+    if (router == 1 && tcnt != 9) exit 1
     if (router && (routed != expected || rc != 9)) exit 1
     if (head && mixes != 8) exit 1
     if (compact && (compact_runs != 4 || paired != 8)) exit 1

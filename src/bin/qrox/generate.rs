@@ -1485,6 +1485,7 @@ pub fn run(
         },
     )?;
     let direct_add = flags("QROX_MTP_DIRECT_ADD", "0")?;
+    let router_tile = flags("QROX_LIVE_ROUTER_TILE", "0")?;
     let live_router = flags("QROX_LIVE_ROUTER", pair)?;
     let live_ple = flags("QROX_LIVE_PLE", pair)?;
     let prefix_unroll = flags("QROX_PREFIX_UNROLL", "0")? == [true];
@@ -1974,6 +1975,11 @@ pub fn run(
             crate::moe::SHARED_TAIL.set(shared_tail);
             crate::linear::LIVE_MIX.set(mix_prefix);
             crate::moe::LIVE_COLUMNS.set(live_cols);
+            let tiled = router_tile[round % router_tile.len()];
+            crate::moe::LIVE_ROUTER_TILE.set(tiled);
+            if router_tile.contains(&true) {
+                println!("live_router_tile={tiled}");
+            }
             crate::moe::LIVE_ROUTER.set(live_router[round % live_router.len()]);
             crate::moe::SHARED_COLUMNS.set(batch_columns);
             crate::moe::SIX_SPLIT.set(six_split);
