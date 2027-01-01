@@ -632,12 +632,14 @@ trap 'rm -rf "$dir"' EXIT
       grep -Eq '^mtp_expert_prefix=2 width=2 calls=[1-9]' "$dir/$mode.log"
     fi
     if [[ "$mode" == twogdndepth5 ]]; then
-      # Six live positions bypass the partial Expert dispatcher.
-      grep '^mtp_expert_split=false calls=0 routes=0 groups=0 singletons=0 ' "$dir/$mode.log"
+      # Full tiles bypass partial dispatch, but verifier traffic is counted.
+      grep '^mtp_expert_split=false calls=[1-9]' "$dir/$mode.log"
       awk '
         /^mtp_outcome=/ {split($2,c,"="); split($3,p,"="); calls+=c[2]; proposed+=p[2]}
         /^mtp_calls=/ {split($1,a,"="); total=a[2]}
-        END {exit !(calls > 0 && calls == total && proposed == 5*calls)}
+        /^mtp_expert_width=6 / {split($2,w,"="); layers=w[2]}
+        /^mtp_expert_prefix=6 width=6 / {split($3,f,"="); full=f[2]}
+        END {exit !(calls > 0 && calls == total && proposed == 5*calls && layers == 40*calls && full == calls)}
       ' "$dir/$mode.log"
     elif [[ "$mode" == twogdnendconfidence5 ]] && grep -qx 'mtp_first_bypassed=110' "$dir/$mode.log"; then
       # Every draft was vetoed on the 112-token fixture. No verification work.
@@ -673,7 +675,7 @@ trap 'rm -rf "$dir"' EXIT
         awk -F'[= ]' '/^mtp_expert_width=2 / { valid = ($4 > 0 && $6 > 0 && $8 > $6 && $8 <= 2 * $6) }
                      END { exit !valid }' "$dir/$mode.log"
       fi
-      if [[ "$mode" == twogdndepth5 ]] || { [[ "$mode" == twogdnendconfidence5 ]] && grep -qx 'mtp_first_bypassed=110' "$dir/$mode.log"; }; then
+      if [[ "$mode" == twogdnendconfidence5 ]] && grep -qx 'mtp_first_bypassed=110' "$dir/$mode.log"; then
         grep -x 'mtp_group_split=0 multi_groups=0' "$dir/$mode.log"
       else
         grep -Eq "^mtp_group_split=$QROX_MTP_GROUP_SPLIT multi_groups=[1-9]" "$dir/$mode.log"
