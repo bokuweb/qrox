@@ -912,7 +912,7 @@ pub mod packed {
     // Unlike Dual, keep the two shifted inputs and their scalar factors only.
     // Each weight's signed correction is shared by both VNNI instructions.
     #[cfg(target_arch = "x86_64")]
-    pub struct CompactPair {
+    pub struct CompactPair<const SIGN: bool = false> {
         values: [[u8; 32]; 2],
         scales: [f32; 2],
     }
@@ -926,9 +926,38 @@ pub mod packed {
         })
     }
 
+    // VPSIGNB can negate every activation except -128. Validate once
+    // before sharing the packed input with all projection workers.
+    #[cfg(target_arch = "x86_64")]
+    pub fn signed_pair(input: &[Block]) -> Option<impl Iterator<Item = CompactPair<true>> + '_> {
+        if input.is_empty() || input.len() % 2 != 0
+            || input.iter().any(|x| x.values.contains(&i8::MIN))
+        {
+            return None;
+        }
+        let (a, b) = input.split_at(input.len() / 2);
+        Some(a.iter().zip(b).map(|(x, y)| CompactPair {
+            values: [x, y].map(|v| v.values.map(|q| q as u8)),
+            scales: [x.factor(), y.factor()],
+        }))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn signed_prefix(w: &[Block], p: &[CompactPair<true>], out: &mut [[f32; 6]]) -> bool {
+        if p.is_empty() || p.len().checked_mul(out.len()) != Some(w.len()) {
+            return false;
+        }
+        for (row, dst) in w.chunks_exact(p.len()).zip(out) {
+            compact_tile::<1, true>(row, p, core::slice::from_mut(dst));
+        }
+        true
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn compact_tile<const R: usize>(w: &[Block], p: &[CompactPair], out: &mut [[f32; 6]]) {
+    fn compact_tile<const R: usize, const SIGN: bool>(
+        w: &[Block], p: &[CompactPair<SIGN>], out: &mut [[f32; 6]],
+    ) {
         use core::arch::x86_64::*;
         assert_eq!(out.len(), R);
         assert_eq!(w.len(), R * p.len());
@@ -943,10 +972,15 @@ pub mod packed {
                 for r in 0..R {
                     let a = w.get_unchecked(r * p.len() + k);
                     let v = _mm256_loadu_si256(a.values.as_ptr().cast());
-                    let correction = a.bias(v);
                     let scale = a.factor();
+                    let correction = if SIGN { _mm256_setzero_si256() } else { a.bias(v) };
                     for c in 0..2 {
-                        let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, xv[c], v));
+                        let (u, signed) = if SIGN {
+                            (_mm256_abs_epi8(v), _mm256_sign_epi8(xv[c], v))
+                        } else {
+                            (xv[c], v)
+                        };
+                        let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, u, signed));
                         acc[r][c] =
                             _mm256_fmadd_ps(dot, _mm256_set1_ps(scale * x.scales[c]), acc[r][c]);
                     }
@@ -1023,11 +1057,11 @@ pub mod packed {
                 if ZMM {
                     compact_zmm_tile::<R>(tile, p, dst);
                 } else {
-                    compact_tile::<R>(tile, p, dst);
+                    compact_tile::<R, false>(tile, p, dst);
                 }
             } else {
                 for (row, y) in tile.chunks_exact(p.len()).zip(dst) {
-                    compact_tile::<1>(row, p, core::slice::from_mut(y));
+                    compact_tile::<1, false>(row, p, core::slice::from_mut(y));
                 }
             }
         }
@@ -2105,6 +2139,16 @@ mod tests {
             }
             let mut expected = [[17.; 6]; 7];
             assert!(matvec_prefix::<2, 6>(&w, &safe[..10], &mut expected));
+            extern crate std;
+            let packed: std::vec::Vec<_> = packed::signed_pair(&safe[..10]).unwrap().collect();
+            let mut actual = [[17.; 6]; 7];
+            assert!(packed::signed_prefix(&w, &packed, &mut actual));
+            assert_eq!(actual.map(|r| r.map(f32::to_bits)), expected.map(|r| r.map(f32::to_bits)));
+            assert!(!packed::signed_prefix(&w[..34], &packed, &mut actual));
+            assert!(packed::signed_pair(&safe[..9]).is_none());
+            safe[9].values[31] = i8::MIN;
+            assert!(packed::signed_pair(&safe[..10]).is_none());
+            safe[9].values[31] = x[9].values[31].max(-127);
             for kernel in [
                 pair_prefix_sign,
                 pair_prefix_sign_rows::<2>,
