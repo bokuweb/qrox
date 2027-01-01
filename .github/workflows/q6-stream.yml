@@ -21,3 +21,4 @@ jobs:
           ./q6-tests --exact q6::profile_q6_stream --ignored --nocapture --test-threads=1
           export RUSTFLAGS="-C target-cpu=native"
           QROX_PROFILE_Q6_STREAM=1 cargo test --release --locked --bin qrox profile_full_ffn -- --ignored --nocapture
+          cargo test --release --locked --bin qrox inline_pair -- --include-ignored --nocapture --test-threads=1

@@ -1037,6 +1037,7 @@ struct GroupScratch {
 #[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static BORROW_INPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static INLINE_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static REUSE_GROUPS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static SCRATCH: std::cell::Cell<GroupScratch> = const {std::cell::Cell::new(GroupScratch {
         q: Vec::new(), a: Vec::new(), b: Vec::new(), h: Vec::new(), tmp: Vec::new()
@@ -1206,6 +1207,20 @@ fn group_run(
 ) {
     if jobs.len() == 1 {
         run(&inputs[jobs[0].1 / 8], std::slice::from_ref(weights), out);
+        return;
+    }
+    // Keep explicit work-stealing policies intact. Only serial pairs can
+    // own both activations for the whole lifetime of the projections.
+    if jobs.len() == 2 && INLINE_PAIR.get() && inputs.len() <= 6 && !finish
+        && !GROUP_HALVES.get() && !JOIN_PROJECTIONS.get() && !matches!(HOT_ROWS.get(), 1 | 2)
+    {
+        let dst = out.try_into().unwrap();
+        if let Some(q) = consecutive_inputs(jobs, inputs) {
+            local_pair(weights, q.try_into().unwrap(), dst, wide, [false; 2]);
+        } else {
+            let q = [inputs[jobs[0].1 / 8], inputs[jobs[1].1 / 8]];
+            local_pair(weights, &q, dst, wide, [false; 2]);
+        }
         return;
     }
     let [gate, up, down] = weights;
@@ -2961,6 +2976,74 @@ fn fixture(kind: u32, size: usize, down: (u32, usize), mut seed: u32) -> ([Input
         ],
     )
 }
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn inline_pair_matches_group() {
+    for (kind, size) in [(14, 210), (13, 176), (12, 144)] {
+        let (q, weights) = fixture(kind, size, (14, 210), 17);
+        let mut inputs = [q; 3];
+        inputs[1].rotate_left(1);
+        inputs[2].rotate_left(3);
+        for wide in [false, true] {
+            for slot in [8, 16] {
+                let jobs = [(0, 0), (0, slot)];
+                let mut expected = [[0.; 2048]; 2];
+                let mut actual = [[0.; 2048]; 2];
+                let prev = INLINE_PAIR.replace(false);
+                group_run(&weights, &jobs, &inputs, &mut expected, wide, false);
+                INLINE_PAIR.set(true);
+                group_run(&weights, &jobs, &inputs, &mut actual, wide, false);
+                INLINE_PAIR.set(prev);
+                assert!(expected.as_flattened().iter().zip(actual.as_flattened())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()), "kind={kind} slot={slot} wide={wide}");
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "synthetic warm two-position Expert timing"]
+fn profile_inline_pair() {
+    use std::hint::black_box;
+    let prev = Q6_CENTERED.replace(if q6::HAS_CENTERED { 6 } else { 0 });
+    for (kind, size) in [(14, 210), (13, 176)] {
+        let (q, weights) = fixture(kind, size, (14, 210), 17);
+        let mut inputs = [q; 3];
+        inputs[1].rotate_left(1);
+        inputs[2].rotate_left(3);
+        let mut out = [[0.; 2048]; 2];
+        let mut samples = [vec![], vec![], vec![]];
+        let mut expected = None;
+        for round in 0..10 {
+            for mode in [0, 1, 2, 2, 1, 0] {
+                INLINE_PAIR.set(mode == 2);
+                REUSE_GROUPS.set(mode == 1);
+                BORROW_INPUTS.set(mode == 1);
+                let start = std::time::Instant::now();
+                for n in 0..32 {
+                    let jobs = [(0, 0), (0, 8 + 8 * (n % 2))];
+                    group_run(&weights, &jobs, &inputs, &mut out, true, false);
+                    black_box(&out);
+                }
+                let us = start.elapsed().as_secs_f64() * 1e6 / 32.;
+                if round > 0 { samples[mode].push(us); }
+                let bits = out.as_flattened().iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(&bits, expected.get_or_insert_with(|| bits.clone()));
+            }
+        }
+        let median = samples.map(|mut times| {
+            times.sort_by(f64::total_cmp);
+            (times[8] + times[9]) / 2.
+        });
+        eprintln!("pair kind={kind} median_us [group,reuse,inline]={median:.2?}");
+    }
+    INLINE_PAIR.set(false);
+    REUSE_GROUPS.set(false);
+    BORROW_INPUTS.set(false);
+    Q6_CENTERED.set(prev);
+}
+
 #[cfg(all(test, feature = "runtime"))]
 #[test]
 fn grouped_projections_match_individual_experts_full_q6() {
