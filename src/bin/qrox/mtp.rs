@@ -30,6 +30,7 @@ pub(super) struct Confidence {
 pub(super) struct FirstWindow {
     // Track only guesses the base policy would verify without extending.
     single_range: Option<std::ops::Range<f32>>,
+    low_only: bool,
     single_calls: usize,
     single_elapsed: Duration,
     hits: u8,
@@ -43,6 +44,16 @@ impl FirstWindow {
     pub fn new(base: Confidence, single: bool) -> Self {
         Self {
             single_range: single.then_some(base.first..base.extend),
+            ..Self::default()
+        }
+    }
+
+    // Only compare guesses that would really have cost one extra column.
+    // A stronger user floor always wins, including an empty range.
+    pub fn low(base: Confidence) -> Self {
+        Self {
+            single_range: Some(base.first..base.extend.min(0.5)),
+            low_only: true,
             ..Self::default()
         }
     }
@@ -89,7 +100,7 @@ impl FirstWindow {
         // A bypass that lost a correct guess pays for an extra scalar
         // step. Check that cost immediately, even during the first trials.
         let lost_hit = self.single_range.is_some() && self.missed > 0;
-        if (self.skipped >= 3 || lost_hit) && calls >= 3 {
+        if (self.skipped >= 3 || lost_hit) && calls >= if self.low_only { 2 } else { 3 } {
             if self.scalar.as_secs_f64() * (self.skipped + self.missed) as f64 * calls as f64
                 >= total.as_secs_f64() * self.skipped as f64 * self.skipped as f64
             {
@@ -98,7 +109,8 @@ impl FirstWindow {
         }
         if let Some(range) = &self.single_range {
             let mut policy = base;
-            if self.seen >= 4 && self.hits.count_ones() * 2 <= u32::from(self.seen.min(8)) {
+            let (samples, factor) = if self.low_only { (2, 4) } else { (4, 2) };
+            if self.seen >= samples && self.hits.count_ones() * factor <= u32::from(self.seen.min(8)) {
                 policy.first = policy.first.max(range.end);
             }
             return policy;
@@ -119,6 +131,37 @@ impl FirstWindow {
         }
         policy
     }
+}
+
+#[test]
+fn low_window_excludes_strong_and_extendable_tokens_and_prices_lost_hits() {
+    let base = Confidence::new(10, 30, 40, 0).unwrap();
+    let mut w = FirstWindow::low(base);
+    let pair = super::MtpCost::default();
+    for score in [0.09, 0.4, 0.8] {
+        assert!(!w.tracks(score, false));
+        w.record_single(score, 1, Duration::from_millis(50));
+    }
+    for score in [0.1, 0.39] {
+        assert!(w.tracks(score, false));
+        assert_eq!(w.choose(base, &pair, false).first, base.first);
+        w.observe(false);
+        w.record_single(score, 1, Duration::from_millis(10));
+    }
+    assert_eq!(w.single_cost(), (2, Duration::from_millis(20)));
+    let policy = w.choose(base, &pair, false);
+    assert_eq!(policy.first, 0.4);
+    assert_eq!(policy.thresholds(0, 0.4), (false, true));
+    assert_eq!(policy.thresholds(1, 0.32), base.thresholds(1, 0.32));
+    w.scalar_result(false, Duration::from_millis(8));
+    assert_eq!(w.choose(base, &pair, false).first, 0.4);
+    w.scalar_result(true, Duration::from_millis(8));
+    // One hit in four still passes the count test, but losing it costs more.
+    assert_eq!(w.choose(base, &pair, false).first, base.first);
+    let high = Confidence::new(60, 80, 95, 0).unwrap();
+    assert!(!FirstWindow::low(high).tracks(0.65, false));
+    let standard = Confidence::new(0, 80, 95, 0).unwrap();
+    assert!(!FirstWindow::low(standard).tracks(0.5, false));
 }
 
 #[test]

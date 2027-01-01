@@ -250,6 +250,7 @@ struct Execution {
     mtp_first_window: bool,
     mtp_weak_window: bool,
     mtp_single_window: bool,
+    mtp_low_window: bool,
     mtp_cost_guard: bool,
     mtp_end: bool,
     mtp_history_tail: bool,
@@ -1160,6 +1161,7 @@ pub fn run(
     let mtp_records = flags("QROX_MTP_RECORD", "0")?;
     let short_key = flags("QROX_MTP_SHORT_KEY", "0")?;
     let mtp_cost_guard = flags("QROX_MTP_COST_GUARD", "0")?;
+    let low_windows = flags("QROX_MTP_LOW_WINDOW", "0")?;
     let single_windows = flags("QROX_MTP_SINGLE_WINDOW", "0")?;
     let weak_windows = flags("QROX_MTP_WEAK_WINDOW", "0")?;
     let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
@@ -1906,6 +1908,7 @@ pub fn run(
         }
         let mtp_prefix_pct = prefix_pct[round % prefix_pct.len()];
         let mtp_keep_pct = keep_pct[round % keep_pct.len()];
+        let mtp_low_window = low_windows[round % low_windows.len()];
         let mtp_single_window = single_windows[round % single_windows.len()];
         let mtp_weak_window = weak_windows[round % weak_windows.len()];
         let mtp_first_window = first_windows[round % first_windows.len()];
@@ -1917,7 +1920,7 @@ pub fn run(
             mtp_prefix_pct,
             mtp_deep_keep_pct,
         )?;
-        let windows = [mtp_first_window, mtp_weak_window, mtp_single_window]
+        let windows = [mtp_first_window, mtp_weak_window, mtp_single_window, mtp_low_window]
             .into_iter().filter(|&on| on).count();
         if (windows > 0 && mtp_prefix_pct == 0)
             || windows > 1
@@ -1936,6 +1939,7 @@ pub fn run(
         println!("mtp_deep_keep_pct={mtp_deep_keep_pct}");
         println!("mtp_keep_pct={mtp_keep_pct}");
         println!("mtp_first_pct={mtp_first_pct}");
+        println!("mtp_low_window={mtp_low_window}");
         println!("mtp_single_window={mtp_single_window}");
         println!("mtp_weak_window={mtp_weak_window}");
         println!("mtp_first_window={mtp_first_window}");
@@ -1945,6 +1949,7 @@ pub fn run(
             mtp_backoff: backoff,
             mtp_first_window,
             mtp_single_window,
+            mtp_low_window,
             mtp_weak_window,
             mtp_cost_guard: cost_guard,
             prune: prune_flags[round % prune_flags.len()],
@@ -7566,9 +7571,13 @@ impl Model {
         let mut mtp_credit = 0u8;
         let mut backoff = MtpBackoff::default();
         let mut depth_cost = MtpCostGuard::default();
-        let mut first_window = mtp::FirstWindow::new(execution.mtp_confidence, execution.mtp_single_window);
+        let mut first_window = if execution.mtp_low_window {
+            mtp::FirstWindow::low(execution.mtp_confidence)
+        } else {
+            mtp::FirstWindow::new(execution.mtp_confidence, execution.mtp_single_window)
+        };
         let track_first = execution.mtp_first_window || execution.mtp_weak_window
-            || execution.mtp_single_window;
+            || execution.mtp_single_window || execution.mtp_low_window;
         let mut mtp_limit = if execution.adaptive_mtp || execution.mtp_backoff {
             execution.mtp.min(1)
         } else {
@@ -8891,7 +8900,7 @@ impl Model {
                     }
                 }
                 let mut report_batch = |recovery: Duration| {
-                    if execution.mtp_single_window {
+                    if execution.mtp_single_window || execution.mtp_low_window {
                         if let (Some((_, score)), Some(start), Some(end)) =
                             (first_score, verify_start, head_end)
                         {
@@ -9166,7 +9175,7 @@ impl Model {
                     }
                 }
             }
-            if execution.mtp_single_window {
+            if execution.mtp_single_window || execution.mtp_low_window {
                 let (calls, elapsed) = first_window.single_cost();
                 println!("mtp_single_pairs={calls} elapsed_ms={:.2}", ms(elapsed));
             }
