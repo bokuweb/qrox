@@ -95,7 +95,7 @@ jobs:
             exit 0
           fi
           if ! grep -q AuthenticAMD /proc/cpuinfo; then
-            if [[ "${{ inputs.q5_scale }}" != true && "${{ inputs.pair_align }}" != true && "${{ inputs.early_pair }}" != true || "${{ inputs.single45 }}" == true ]]; then
+            if [[ "${{ inputs.q5_scale }}" != true && "${{ inputs.pair_align }}" != true || "${{ inputs.single45 }}" == true ]]; then
               echo "::notice::Skipped AMD measurements (different CPU vendor)"
               exit 0
             fi

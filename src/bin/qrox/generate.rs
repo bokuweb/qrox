@@ -2829,7 +2829,7 @@ pub fn run(
             let mut triple_calls = 0;
             let mut packed_calls = [0usize; 2];
             let mut gfni_calls = 0;
-            for (counts, hits, recycled, joined, z, gfni, tuned, align, early, ahead, triples, packed) in pool.broadcast(|_| {
+            for (counts, hits, recycled, joined, z, gfni, tuned, early, align, ahead, triples, packed) in pool.broadcast(|_| {
                 (
                     gdn::PAIR_PROFILE.take().unwrap_or_default(),
                     gdn::DIRECT_CALLS.take(),

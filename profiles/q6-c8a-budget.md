@@ -2931,3 +2931,26 @@ ABBAとBAABで各4回の中央値を比較した。時間はms。射影は本体
 c8a、実モデル、標準llama.cppとの比較は含まない。
 
 再現は `gh workflow run q6-stream.yml -f scale_rows=true`。
+
+### Q6_K の2位置でゼロ点補正を先に計算
+
+`QROX_MTP_EARLY_PAIR=1` は、同じExpertを共有する2位置のgate/upで
+Q8_Kの16要素ごとの和とQ6_Kの符号付きスケール×−32を
+256ビットのVPMADDWDで先に計算する。上位をゼロにして512ビットの
+VPDPWSSDの初期値とし、重み展開から独立に補正を開始できるようにした。
+downは従来通り。GFNIとAVX-512 VNNIを有効にしたビルドで
+`QROX_MTP_STACK_PAIR=1 QROX_MTP_Q6_TWO=both QROX_MTP_TUNED_PAIR=1`
+と併用する。既定は無効。
+
+[EPYC 9V74 の合成射影測定](https://github.com/bokuweb/qrox/actions/runs/53204932319)。
+各行2048要素、512行。全128組で各位置を個別計算した結果とビット一致を確認。
+ABBAとBAABを交互に実行し、ウォームアップ3回を除いた31回の従来時間÷変更後時間を示す。
+
+|重みの組数|第1四分位|中央値|第3四分位|高速化した回数|
+|---|---:|---:|---:|---:|
+|1|1.0034|1.0051|1.0074|30/31|
+|128|1.0985|1.1134|1.1246|31/31|
+
+この倍率は2位置の共有射影だけが対象。単独位置、Q5_K、down、下書きやKV復元を含む
+実モデル全体の倍率はここから直接算出できない。再現は
+`gh workflow run q6-stream.yml -f early_pair=true`。CPU名を確認して集計する。
