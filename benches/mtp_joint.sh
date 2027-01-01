@@ -91,6 +91,7 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
 /^mtp_bypass_proposal_ms=/ { scalar=$4; proposal=$2 }
 /^mtp_depth=/ {
     for (j=1;j<NF;j++) {
+        if ($j=="calls") verified+=$(j+1)
         if ($j=="target_ms") target+=$(j+1)
         if ($j=="proposal_ms") proposal+=$(j+1)
         if ($j=="recovery_ms") recovery+=$(j+1)
@@ -123,7 +124,11 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
         if (history && weak!=(mode=="C"?"true":"false")) exit 1
         if ((cap==5 && (run!="true" || live!="true")) || (cap==2 && (run=="true" || live=="true"))) exit 1
         if (pct=="" || pct!=(mode=="B"?50:0) || bands!=(mode=="C"?"true":"false")) exit 1
-        if (traced!=calls || skipped=="" || skipped!=bypass+0 || scalar=="" || target<=0) exit 1
+        if (traced!=calls || skipped=="" || skipped!=bypass+0 || scalar=="" || verified+bypass!=calls ||
+            (verified>0 && target<=0) || (bypass>0 && scalar<=0)) {
+            print "bad MTP trace", mode, calls, traced, verified+0, skipped, bypass+0, scalar, target+0 > "/dev/stderr"
+            exit 1
+        }
         extra="bypass=" skipped " lost=" lost " misses=" misses " accepted=" accepted " target_ms=" target " scalar_ms=" scalar " proposal_ms=" proposal " recovery_ms=" recovery " logits_ms=" logits
     } else {
         if (mode!="C" && (base!=acceptance || base_rows!=rows)) exit 1
@@ -131,7 +136,7 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
         if (prefix!=(mode=="C"?248320:32768)) exit 1
     }
     if (i>1) print mode, "rows=" rows, "head_ms=" head, "calls=" calls, "major=" faults, "tok/s=" tps, extra
-    traced=bypass=lost=misses=accepted=target=proposal=logits=recovery=0; weak=""
+    verified=traced=bypass=lost=misses=accepted=target=proposal=logits=recovery=0; weak=""
     draft=run=pct=bands=skipped=scalar=""
     joint=cluster=prefix=rows=head=calls=faults=tps=acceptance=""
 }
