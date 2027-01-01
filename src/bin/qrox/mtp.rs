@@ -48,9 +48,15 @@ impl FirstWindow {
         self.missed += usize::from(hit);
     }
 
+    // In weak-only mode, easy high-confidence hits must not mask a run
+    // of misses on uncertain first tokens. Include bypassed guesses too.
+    pub fn tracks(&self, score: f32, weak_only: bool) -> bool {
+        !weak_only || score < 0.5
+    }
+
     // A skipped correct guess would have committed a second token. Compare
     // both paths per committed token, including draft and rollback work.
-    pub fn choose(&self, base: Confidence, pair: &super::MtpCost) -> Confidence {
+    pub fn choose(&self, base: Confidence, pair: &super::MtpCost, weak_only: bool) -> Confidence {
         if self.skipped >= 3 && pair.calls >= 3 {
             let total = pair.draft + pair.target + pair.logits + pair.recovery;
             if self.scalar.as_secs_f64() * (self.skipped + self.missed) as f64 * pair.calls as f64
@@ -58,6 +64,13 @@ impl FirstWindow {
             {
                 return base;
             }
+        }
+        if weak_only {
+            let mut policy = base;
+            if self.seen >= 4 && self.hits.count_ones() * 4 <= u32::from(self.seen.min(8)) {
+                policy.first = policy.first.max(0.5);
+            }
+            return policy;
         }
         self.adjust(base)
     }
@@ -68,6 +81,30 @@ impl FirstWindow {
         }
         policy
     }
+}
+
+#[test]
+fn weak_window_excludes_easy_hits_and_recovers_on_bypassed_hits() {
+    let base = Confidence::new(0, 55, 95, 0).unwrap();
+    let mut w = FirstWindow::default();
+    let pair = super::MtpCost::default();
+    for _ in 0..4 {
+        assert_eq!(w.choose(base, &pair, true).first, 0.);
+        for score in [0.49, 0.5, 0.95] {
+            if w.tracks(score, true) {
+                w.observe(score >= 0.5);
+            }
+        }
+    }
+    let policy = w.choose(base, &pair, true);
+    assert!(policy.thresholds(0, 0.49).0);
+    assert!(!policy.thresholds(0, 0.5).0);
+    assert_eq!(policy.thresholds(1, 0.49), base.thresholds(1, 0.49));
+    assert_eq!(w.choose(Confidence::new(80, 55, 95, 0).unwrap(), &pair, true).first, 0.8);
+    for _ in 0..2 {
+        w.scalar_result(true, Duration::from_millis(8));
+    }
+    assert_eq!(w.choose(base, &pair, true).first, 0.);
 }
 
 #[test]
@@ -105,11 +142,11 @@ fn first_window_charges_skipped_hits_and_includes_recovery() {
     for hit in [false, false, true] {
         w.scalar_result(hit, Duration::from_millis(8));
     }
-    assert_eq!(w.choose(base, &pair).first, 0.);
+    assert_eq!(w.choose(base, &pair, false).first, 0.);
     pair.recovery = Duration::from_millis(6);
-    assert_eq!(w.choose(base, &pair).first, 0.75);
+    assert_eq!(w.choose(base, &pair, false).first, 0.75);
     w.scalar_result(false, Duration::from_millis(20));
-    assert_eq!(w.choose(base, &pair).first, 0.);
+    assert_eq!(w.choose(base, &pair, false).first, 0.);
 }
 
 impl Confidence {

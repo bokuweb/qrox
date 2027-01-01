@@ -6,6 +6,10 @@ on:
         description: Compare prepared two-position vocabulary projection
         type: boolean
         default: false
+      weak_window:
+        description: Compare confidence adjustment for weak first guesses
+        type: boolean
+        default: false
       first_window:
         description: Compare online MTP confidence adjustment instead of shared projection
         type: boolean
@@ -25,16 +29,19 @@ jobs:
       - name: Check and time synthetic Q8 projections
         run: |
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.weak_window }}" == true ]]; then
+            [[ "${{ inputs.first_window }}" != true && "${{ inputs.unroll_head }}" != true ]] || exit 2
+          fi
           if [[ "${{ inputs.unroll_head }}" == true ]]; then
             [[ "${{ inputs.first_window }}" != true ]] || exit 2
             exit 0
           fi
-          if [[ "${{ inputs.first_window }}" == true ]]; then
+          if [[ "${{ inputs.first_window }}" == true || "${{ inputs.weak_window }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
               echo "::notice::First-window timing requires AMD EPYC with AVX-512 VNNI"
               exit 0
             fi
-            cargo test --locked --release --bin qrox first_window_
+            cargo test --locked --release --bin qrox window_
             exit 0
           fi
           rustc -C target-cpu=native --print cfg | grep -E 'avx512vnni|avx512vl|f16c|fma' || true
@@ -46,6 +53,8 @@ jobs:
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
             if [[ "${{ inputs.unroll_head }}" == true ]]; then
               export QROX_COMPARE_UNROLL_HEAD=1
+            elif [[ "${{ inputs.weak_window }}" == true ]]; then
+              export QROX_COMPARE_WEAK_WINDOW=1
             elif [[ "${{ inputs.first_window }}" == true ]]; then
               export QROX_COMPARE_FIRST_WINDOW=1
             else
