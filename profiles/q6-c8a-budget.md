@@ -2572,3 +2572,20 @@ AMD EPYC 9V74、4スレッド、合成重み、41入力、112出力。
 語彙は1.47%短縮、生成全体は約0.4%低下。既定は無効。
 再現は `MTP_PAIR=true MTP_YMM=true QROX_COMPARE_UNROLL_HEAD=1 bash benches/mtp_synthetic.sh`。
 実モデルや標準版との比較には使わない。
+
+### 低確率の先頭候補だけを追跡する方式
+
+[a3f332aの合成試験](https://github.com/bokuweb/qrox/actions/runs/53072564441/attempts/4)。
+AMD EPYC 9V45、4スレッド、合成重み、41入力、112出力。
+初回を除いたABBA BAABの中央値。9回とも全ID一致、見送り0、採択43、
+反復67。時間単位はms。
+
+|QROX_MTP_WEAK_WINDOW|下書き|本体検証|語彙|復元|tok/s|
+|---|---:|---:|---:|---:|---:|
+|0|502.05|5473.52|820.87|59.02|15.841|
+|1|505.74|5555.57|834.62|59.25|15.622|
+
+この入力では処理する候補が変わらず、中央値は約1.4%低下。
+有効時に実際に見送った例は[Macの実モデル記録](m1-qwen4/q6-mtp.md)を参照。
+c8a.8xlargeの実モデルや標準版との比較には使用しない。
+再現には `MTP_PAIR=true MTP_YMM=true QROX_COMPARE_WEAK_WINDOW=1 bash benches/mtp_synthetic.sh` を使う。
