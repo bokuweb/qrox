@@ -3268,28 +3268,36 @@ fn tuned_q6_triple_matches_split_experts() {
 #[test]
 fn tuned_q6_pair_matches_whole_and_split_experts() {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-    pool.broadcast(|_| TUNED_PAIR.set(true));
-    pool.install(|| {
-        for (kind, size) in [(13, 176), (14, 210)] {
-            let (mut q, weights) = fixture(kind, size, (14, 210), 17);
-            let first = q;
-            q.rotate_left(1);
-            let inputs = [first, q];
-            let mut expected = [[0.; 2048]; 2];
-            group_run(&weights, &[(0, 0), (0, 8)], &inputs, &mut expected, false, false);
-            for local in [true, false] {
-                let mut actual = [[f32::NAN; 2048]; 2];
-                if local {
-                    local_pair(&weights, &inputs, &mut actual, false, [true; 2]);
-                } else {
-                    quarter_pair(&weights, &inputs, &mut actual, false, [true; 2], false);
+    for early in [false, true] {
+        pool.broadcast(|_| {
+            TUNED_PAIR.set(true);
+            EARLY_PAIR.set(early);
+        });
+        pool.install(|| {
+            for (kind, size) in [(13, 176), (14, 210)] {
+                let (mut q, weights) = fixture(kind, size, (14, 210), 17);
+                let first = q;
+                q.rotate_left(1);
+                let inputs = [first, q];
+                let mut expected = [[0.; 2048]; 2];
+                group_run(&weights, &[(0, 0), (0, 8)], &inputs, &mut expected, false, false);
+                for local in [true, false] {
+                    let mut actual = [[f32::NAN; 2048]; 2];
+                    if local {
+                        local_pair(&weights, &inputs, &mut actual, false, [true; 2]);
+                    } else {
+                        quarter_pair(&weights, &inputs, &mut actual, false, [true; 2], false);
+                    }
+                    assert!(actual.as_flattened().iter().zip(expected.as_flattened())
+                        .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
                 }
-                assert!(actual.as_flattened().iter().zip(expected.as_flattened())
-                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
             }
-        }
-    });
-    assert!(pool.broadcast(|_| TUNED_CALLS.take()).iter().sum::<usize>() > 0);
+        });
+        assert!(pool.broadcast(|_| TUNED_CALLS.take()).iter().sum::<usize>() > 0);
+        let hits = pool.broadcast(|_| EARLY_CALLS.take()).iter().sum::<usize>();
+        assert_eq!(hits > 0, early);
+        assert_eq!(pool.broadcast(|_| ALIGN_CALLS.take()).iter().sum::<usize>(), 0);
+    }
 }
 
 #[cfg(all(test, feature = "runtime"))]
