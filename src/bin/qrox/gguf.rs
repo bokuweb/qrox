@@ -929,3 +929,44 @@ fn nano_weight_histograms() {
         .profile_nano_weights(&mut Cursor::new(&data[..67]), io::sink())
         .is_err());
 }
+
+#[cfg(test)]
+impl Index {
+    // Logical matrix traffic for a full-vocabulary Qwen4 target pass.
+    // Exclude the one-row lookup, MTP block, norms and recurrent state.
+    pub(super) fn target_matrices(&self) -> [u64; 6] {
+        let mut groups = [0; 6];
+        for (name, t) in &self.tensors {
+            if t.rank < 2 || name.ends_with("token_embd.weight") || name.starts_with("blk.40.") {
+                continue;
+            }
+            let group = if name == "output.weight" {
+                0
+            } else if name.starts_with("output_hc_") {
+                4
+            } else {
+                let (_, tail) = name.strip_prefix("blk.").unwrap().split_once('.').unwrap();
+                match tail {
+                    s if s.ends_with("_exps.weight") => 5,
+                    s if s.starts_with("hc_") || s.starts_with("ple_") => 4,
+                    s if s.starts_with("indexer.") => 2,
+                    s if s.starts_with("ffn_") => 1,
+                    s if s.starts_with("attn_") => 2,
+                    s if s.starts_with("ssm_") => 3,
+                    _ => panic!("unknown matrix {name}"),
+                }
+            };
+            let (block, bytes) = match t.kind {
+                0 => (1, 4),
+                1 | 30 => (1, 2),
+                8 => (32, 34),
+                13 => (256, 176),
+                14 => (256, 210),
+                k => panic!("unknown type {k} for {name}"),
+            };
+            assert_eq!(t.dims[0] % block, 0);
+            groups[group] += t.dims[..t.rank as usize].iter().product::<u64>() / block * bytes;
+        }
+        groups
+    }
+}

@@ -1727,6 +1727,15 @@ mod tests {
     // Optimistic traffic floor. Only charge correct positions and allow the
     // verifier to know how many tokens match before loading any expert.
     fn route_floor(layers: &[(u64, Vec<[u8; 8]>)], hits: &[usize], width: usize) -> (u64, usize) {
+        target_floor(layers, hits, width, 0)
+    }
+
+    fn target_floor(
+        layers: &[(u64, Vec<[u8; 8]>)],
+        hits: &[usize],
+        width: usize,
+        fixed: u64,
+    ) -> (u64, usize) {
         assert!(width > 0);
         let mut best = vec![(0u64, 0usize); hits.len() + 1];
         for i in (0..hits.len()).rev() {
@@ -1742,7 +1751,7 @@ mod tests {
                     }
                 }
             }
-            let mut bytes = 0;
+            let mut bytes = fixed;
             best[i] = increments
                 .iter()
                 .enumerate()
@@ -1766,6 +1775,12 @@ mod tests {
         assert_eq!(route_floor(&layers, &[0, 0, 0], 6), (264, 3));
         assert_eq!(route_floor(&layers, &[1, 1, 0], 6), (176, 2));
         assert_eq!(route_floor(&layers, &[5, 1, 0], 6), (98, 1));
+        // A fixed charge changes the best partition when a cheaper
+        // expert-only schedule needs more passes.
+        let c = [8, 9, 10, 11, 12, 13, 14, 15];
+        let rows = [(1, vec![a, c, c, a])];
+        assert_eq!(target_floor(&rows, &[1; 4], 2, 0), (24, 3));
+        assert_eq!(target_floor(&rows, &[1; 4], 2, 10), (52, 2));
     }
 
     // Upper bound for a fixed resident subset chosen with hindsight.
@@ -1861,10 +1876,87 @@ mod tests {
         }
     }
 
+    // Best contiguous copy from the committed prefix, with an optional
+    // perfect neural seed. Never include the seed in the source span.
+    fn copy_oracle(prefix: &[u64], gold: &[u64], seed: usize) -> usize {
+        let seed = seed.min(gold.len());
+        seed + (0..prefix.len())
+            .map(|i| {
+                prefix[i..].iter().zip(&gold[seed..]).take_while(|(a, b)| a == b).count()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn copy_oracle_source_stays_in_committed_prefix() {
+        assert_eq!(copy_oracle(&[1, 2], &[1, 2, 1, 2], 0), 2);
+        assert_eq!(copy_oracle(&[1, 2], &[9, 1, 2, 9], 1), 3);
+        assert_eq!(copy_oracle(&[], &[], 1), 0);
+    }
+
+    fn target_fixed_bytes(layers: &[(u64, Vec<[u8; 8]>)]) -> u64 {
+        let mut groups = [0u64; 6];
+        for path in std::env::split_paths(&std::env::var_os("QROX_TARGET_SHARDS").unwrap()) {
+            let idx = Index::scan(&mut BufReader::new(File::open(path).unwrap())).unwrap();
+            for (sum, size) in groups.iter_mut().zip(idx.target_matrices()) {
+                *sum += size;
+            }
+        }
+        assert_eq!(groups[5], layers.iter().map(|l| l.0 * 256).sum::<u64>());
+        assert!(groups.iter().all(|&n| n > 0));
+        eprintln!("target_matrices groups={groups:?}");
+        groups[..5].iter().sum()
+    }
+
+    #[test]
+    #[ignore = "requires QROX_REPLAY_{ROUTES,IDS,PROMPT} and QROX_TARGET_SHARDS"]
+    fn profile_target_floor() {
+        let ids: Vec<u64> = std::fs::read_to_string(std::env::var_os("QROX_REPLAY_IDS").unwrap())
+            .unwrap()
+            .split_whitespace()
+            .map(|id| id.parse().unwrap())
+            .collect();
+        let len = ids.len();
+        let prompt: usize = std::env::var("QROX_REPLAY_PROMPT").unwrap().parse().unwrap();
+        assert!(prompt > 0 && prompt < len);
+        let layers = load_routes(std::env::var_os("QROX_REPLAY_ROUTES").unwrap(), len, prompt - 1);
+        let fixed = target_fixed_bytes(&layers);
+        let positions = len - prompt;
+        let perfect = vec![positions; positions];
+        let serial = target_floor(&layers, &perfect, 1, fixed).0;
+        for seed in [0, 1] {
+            let hits: Vec<_> = (prompt..len)
+                .map(|i| copy_oracle(&ids[..i], &ids[i..], seed))
+                .collect();
+            for width in [6, 12, 24] {
+                let (bytes, passes) = target_floor(&layers, &hits, width, fixed);
+                eprintln!("copy_floor seed={seed} width={width} passes={passes} ratio={:.3}", serial as f64 / bytes as f64);
+            }
+        }
+        for width in 2..=positions {
+            let (bytes, passes) = target_floor(&layers, &perfect, width, fixed);
+            if width <= 6 || width % 8 == 0 || bytes * 4 <= serial || width == positions {
+                eprintln!("target_floor width={width} passes={passes} ratio={:.3}", serial as f64 / bytes as f64);
+            }
+            if bytes * 4 <= serial {
+                break;
+            }
+        }
+    }
+
     fn replay_floor(path: std::ffi::OsString, len: usize, start: usize, hits: &[usize]) {
         let layers = load_routes(path, len, start);
         let perfect = vec![hits.len(); hits.len()];
         let single = route_floor(&layers, hits, 1);
+        if std::env::var_os("QROX_TARGET_SHARDS").is_some() {
+            let fixed = target_fixed_bytes(&layers);
+            for width in 1..=6 {
+                let draft = target_floor(&layers, hits, width, fixed);
+                let ideal = target_floor(&layers, &perfect, width, fixed);
+                eprintln!("target_replay width={width} draft={draft:?} perfect={ideal:?}");
+            }
+        }
         for width in [2, 3, 4, 5, 6] {
             let draft = route_floor(&layers, hits, width);
             let ideal = route_floor(&layers, &perfect, width);
