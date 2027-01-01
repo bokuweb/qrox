@@ -23,7 +23,7 @@ export QROX_PACK_PREFIX=0,0,1,1,0,1,0,0,1
 if [[ ${QROX_REVERSE:-0} == 1 ]]; then export QROX_PACK_PREFIX=0,1,0,0,1,0,1,1,0; fi
 if [[ ${QROX_COMPARE_SIGN_ROWS:-0} == 1 ]]; then
   sign_mode=${QROX_SIGN_MODE:-12}
-  [[ $sign_mode == 12 || $sign_mode == 14 ]] || exit 2
+  [[ $sign_mode == 12 || $sign_mode == 14 || $sign_mode == 32 ]] || exit 2
   export QROX_GDN_PAIR_ROWS=${QROX_PACK_PREFIX//1/$sign_mode} QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_JOIN_BA:-0} == 1 ]]; then
   export QROX_GDN_JOIN_BA=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0

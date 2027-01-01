@@ -191,6 +191,27 @@ fn rows_impl<const N: usize, A: Activation, const CACHE: bool, const MTP: bool>(
     out: &mut [f32],
     scales: &[f32],
 ) {
+    rows_vnni::<N, A, CACHE, MTP>(matrix, input, out, scales, None)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[inline(always)]
+fn rows_vnni<const N: usize, A: Activation, const CACHE: bool, const MTP: bool>(
+    matrix: &[Block],
+    input: &[A],
+    out: &mut [f32],
+    scales: &[f32],
+    next: Option<&[Block]>,
+) {
+    if let Some(next) = next {
+        assert_eq!(next.len(), input.len());
+    }
     if CACHE {
         assert_eq!(matrix.len(), scales.len());
     }
@@ -214,6 +235,13 @@ fn rows_impl<const N: usize, A: Activation, const CACHE: bool, const MTP: bool>(
         }
         for (k, x) in input[shared..].iter().enumerate() {
             let k = k + shared;
+            // Two Q8_0 blocks span 68 bytes. Request about one cache line
+            // per two blocks, keeping the arithmetic and reduction unchanged.
+            if let Some(next) = next {
+                if k % 2 == 0 {
+                    _mm_prefetch::<_MM_HINT_T0>(next.as_ptr().add(k).cast());
+                }
+            }
             let dx = x.factor();
             let xv = _mm256_loadu_si256(x.bytes().as_ptr().cast());
             let correction = x.bias(xv);
@@ -1728,6 +1756,27 @@ pub fn pair_prefix_sign(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]
     true
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub fn pair_prefix_prefetch(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]) -> bool {
+    let n = inputs.len() / 2;
+    if n == 0 || inputs.len() != 2 * n || n.checked_mul(out.len()) != Some(matrix.len()) {
+        return false;
+    }
+    // Stay within this worker's tile. The last row has no lookahead.
+    let mut rows = matrix.chunks_exact(n).peekable();
+    for dst in out {
+        let row = rows.next().unwrap();
+        rows_vnni::<2, _, false, false>(inputs, row, &mut dst[..2], &[], rows.peek().copied());
+    }
+    true
+}
+
 // Two consecutive positions share every Q8 weight. Reuse both activation
 // loads and fp16 conversions across R rows without packing either operand.
 #[cfg(all(
@@ -2078,6 +2127,7 @@ mod tests {
         ))]
         for kernel in [
             pair_prefix_sign,
+            pair_prefix_prefetch,
             pair_prefix_rows::<2>,
             pair_prefix_rows::<4>,
             pair_prefix_sign_rows::<2>,

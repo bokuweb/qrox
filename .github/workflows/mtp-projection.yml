@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       sign_rows:
-        description: Compare signed VNNI on AMD (12 for two rows, 14 for four)
+        description: AMD GDN pair kernel (12/14 signed VNNI, 32 next-row prefetch)
         type: choice
-        options: ['0', '12', '14']
+        options: ['0', '12', '14', '32']
         default: '0'
       join_ba:
         description: Overlap the two-position BA and QKVZ projections
