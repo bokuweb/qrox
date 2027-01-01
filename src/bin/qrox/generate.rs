@@ -1557,6 +1557,7 @@ pub fn run(
         return Err(invalid());
     }
     let pack_prefix = flags("QROX_PACK_PREFIX", "0")?;
+    let mix_pair_scales = flags("QROX_MIX_PAIR_SCALES", "0")?;
     let gdn_prefix = flags(
         "QROX_GDN_PREFIX",
         prefix_default(auto_gate, &gates2, &borrow_pairs, &lookup),
@@ -1813,6 +1814,7 @@ pub fn run(
         println!("gdn_input_pair={input_pair}");
         let pair_rows = pair_rows[round % pair_rows.len()];
         let packed_prefix = pack_prefix[round % pack_prefix.len()];
+        let mix_scales = mix_pair_scales[round % mix_pair_scales.len()];
         if packed_prefix
             && (!(NATIVE_VNNI || cfg!(all(target_arch = "aarch64", target_feature = "dotprod")))
                 || pair_rows != 0
@@ -1821,6 +1823,7 @@ pub fn run(
             return Err(invalid());
         }
         println!("pack_prefix={packed_prefix}");
+        println!("mix_pair_scales={mix_scales}");
         println!("prefix_unroll={}", packed_prefix && prefix_unroll);
         println!("prefix_scales={}", packed_prefix && prefix_scales);
         if fixed_scales && packed_prefix {
@@ -2183,6 +2186,7 @@ pub fn run(
             crate::parallel::PREFIX_FIXED_SCALES.set(fixed_scales);
             crate::parallel::PREFIX_SCALES.set(prefix_scales);
             crate::parallel::PACK_PREFIX.set(packed_prefix);
+            crate::parallel::MIX_PAIR_SCALES.set(mix_scales);
             crate::parallel::GDN_PREFIX.set(prefix);
             crate::parallel::GDN_PAIR_ROWS.set(pair_rows);
             gdn::JOIN_BA.set(join_ba);

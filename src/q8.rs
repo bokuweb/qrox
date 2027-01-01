@@ -1844,7 +1844,7 @@ pub fn mtp_projection(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 4]]) 
 }
 
 /// One scale conversion per activation block, shared across all workers.
-/// GDN uses 64 blocks per input row and 128 per output row.
+/// GDN uses 64 blocks per input row and 128 per output row. Mixers use 256.
 pub struct PrefixPair<'a, const B: usize> {
     inputs: &'a [[Block; B]; 2],
     scales: [[f32; B]; 2],
@@ -1852,7 +1852,7 @@ pub struct PrefixPair<'a, const B: usize> {
 
 impl<'a, const B: usize> PrefixPair<'a, B> {
     pub fn prepare(inputs: &'a [Block]) -> Option<Self> {
-        if !matches!(B, 64 | 128) || inputs.len() != 2 * B {
+        if !matches!(B, 64 | 128 | 256) || inputs.len() != 2 * B {
             return None;
         }
         let inputs: &[[Block; B]; 2] = inputs.as_chunks::<B>().0.try_into().ok()?;
@@ -1860,7 +1860,10 @@ impl<'a, const B: usize> PrefixPair<'a, B> {
         Some(Self { inputs, scales })
     }
 
-    pub fn project(matrix: &[Block], prepared: &[Self], out: &mut [[f32; 6]]) -> bool {
+    pub fn project<const N: usize>(matrix: &[Block], prepared: &[Self], out: &mut [[f32; N]]) -> bool {
+        if N < 2 {
+            return false;
+        }
         let [pair] = prepared else { return false };
         let (rows, tail) = matrix.as_chunks::<B>();
         if !tail.is_empty() || rows.len() != out.len() {
@@ -1945,7 +1948,7 @@ pub fn pair_prefix_fixed(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]
 #[test]
 fn fixed_pair_matches_dynamic_projection() {
     extern crate std;
-    for width in [5, 64, 128] {
+    for width in [5, 64, 128, 256] {
         let blocks: std::vec::Vec<_> = (0..9 * width)
             .map(|i| Block {
                 scale: (0x3000 + (i % 1024) as u16).to_le_bytes(),
@@ -1967,11 +1970,16 @@ fn fixed_pair_matches_dynamic_projection() {
             assert!(!PrefixPair::project(&w[B..], &pair, &mut rows));
             assert_eq!(rows, [[17.; 6]; 7]);
             assert!(PrefixPair::project(w, &pair, &mut rows));
+            let mut compact = [[0.; 2]; 7];
+            assert!(PrefixPair::project(w, &pair, &mut compact));
+            assert_eq!(compact.map(|r| r.map(f32::to_bits)),
+                       expected.map(|r| [r[0].to_bits(), r[1].to_bits()]));
             assert_eq!(rows.map(|r| r.map(f32::to_bits)), expected.map(|r| r.map(f32::to_bits)));
         }
         match width {
             64 => check::<64>(w, x, expected),
             128 => check::<128>(w, x, expected),
+            256 => check::<256>(w, x, expected),
             _ => assert!(PrefixPair::<5>::prepare(x).is_none()),
         }
         assert!(pair_prefix_fixed(w, x, &mut actual));

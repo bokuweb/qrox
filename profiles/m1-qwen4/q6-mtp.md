@@ -5622,3 +5622,24 @@ storyで32 MiBを完全に使えても1.11 GBしか減らず、検証をまた�
 QROX_TARGET_SHARDS="$shards" QROX_VERIFIED_ROUTES="$colon_separated_routes" \
 QROX_PROFILE_KEPT_CACHE=1 cargo test --locked --bin qrox profile_verified_routes -- --ignored --nocapture
 ```
+
+### 2位置の残差ミキサーで入力スケールを共有
+
+`QROX_MIX_PAIR_SCALES=1` は2位置の並列Q8射影で8192入力、260行
+（最終段は256行）の場合に、入力512ブロックのスケールを一度だけ
+f32に変換し、各ワーカーから参照する。重みと内積の加算順は維持。
+AMDで明示的に選択した行パックがある場合はそちらを優先。既定はオフ。
+
+M1 Pro 4スレッド、UD-Q6_K、story 9入力64出力。上記のGDN再利用あり、
+下書き上限5、`QROX_MTP_LIVE_RUN=1`。同一バイナリで
+`QROX_MIX_PAIR_SCALES=0,1,0,1,1,0` と逆順の `1,0,1,0,0,1` を実行。
+それぞれ先頭2回を除いた各4回の中央値。全計測で標準版の64 IDと一致し、
+decodeのmajor faultは0。2位置の検証は各23回。
+
+|スケール共有|2位置のGDN + QSA mix ms|decode ms|単独 tok/s|
+|---|---:|---:|---:|
+|なし|280.86|2665.60|23.64|
+|あり|276.75|2607.57|24.16|
+
+変更対象の差は約4 msで、全体の約58 msの差を説明できない。
+直前の別試行でも共有なしで24.25 tok/sだった。AMDでの効果は未測定。

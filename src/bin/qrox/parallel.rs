@@ -136,6 +136,10 @@ pub fn matvec_tail<const N: usize>(w: &[Block], x: &[Block], out: &mut [[f32; N]
             return packed_columns(w, x, out, rows);
         }
     }
+    if N == 2 && x.len() == 512 && matches!(out.len(), 256 | 260) && MIX_PAIR_SCALES.get() {
+        let Some(pair) = q8::PrefixPair::<256>::prepare(x) else { return false };
+        return split(w, &[pair], out, 256, q8::PrefixPair::project);
+    }
     split(w, x, out, x.len() / N, q8::matvec_columns)
 }
 pub fn matvec(w: &[Block], x: &[Block], out: &mut [f32]) -> bool {
@@ -180,6 +184,7 @@ thread_local! {
     pub static PREFIX_UNROLL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PREFIX_FIXED_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PREFIX_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static MIX_PAIR_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PACK_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static GDN_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static TAIL_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
