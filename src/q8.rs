@@ -3064,6 +3064,17 @@ impl<const B: usize> Panel16<B> {
         )
     }
 
+    /// Score three to five live positions from a resident 16-row panel.
+    pub fn score_prefix<const N: usize>(&self, x: &[[Single; N]; B], out: &mut [[f32; N]; 16]) {
+        self.score_kernel::<N, 4, B, N, false>(
+            |k, c| {
+                let a = &x[k][c];
+                (&a.values, &a.correction, a.scale)
+            },
+            out,
+        )
+    }
+
     /// DFlash uses five masked positions. The anchor has no prediction.
     pub fn score5(&self, x: &[[Single; 5]; B], out: &mut [[f32; 5]; 16]) {
         self.score_kernel::<5, 2, 16, 5, false>(
@@ -3190,6 +3201,7 @@ impl<const B: usize> Panel16<B> {
         const {
             assert!(
                 matches!((N, PAIRS, C), (6, 2, 6) | (6, 4, 6) | (6, 4, 3))
+                    || (N >= 3 && N <= 5 && PAIRS == 4 && C == N && !WIDE)
                     || (N == 5 && PAIRS == 2 && C == 5 && !WIDE)
                     || (N == 2 && PAIRS == 4 && C == 2)
             );

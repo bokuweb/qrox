@@ -65,6 +65,36 @@ impl<const B: usize> Projection<B> {
         }
     }
 
+    pub(super) fn project_prefix(&self, x: &[qrox::q8::Block], y: &mut [[f32; 6]], live: usize) {
+        match live {
+            3 => self.project_short::<3>(x, y),
+            4 => self.project_short::<4>(x, y),
+            5 => self.project_short::<5>(x, y),
+            _ => unreachable!(),
+        }
+    }
+
+    fn project_short<const N: usize>(&self, x: &[qrox::q8::Block], y: &mut [[f32; 6]]) {
+        use rayon::prelude::*;
+        let packed: [[_; N]; B] =
+            std::array::from_fn(|i| std::array::from_fn(|j| qrox::q8::Single::pack(&x[j * B + i])));
+        let (dst, tail) = y.as_chunks_mut::<16>();
+        assert!(tail.is_empty());
+        assert_eq!(dst.len(), self.panels.len());
+        let score = |(rows, panel): (&mut [[f32; 6]; 16], &qrox::q8::Panel16<B>)| {
+            let mut active = [[0.; N]; 16];
+            panel.score_prefix(&packed, &mut active);
+            for (row, src) in rows.iter_mut().zip(active) {
+                row[..N].copy_from_slice(&src);
+            }
+        };
+        if crate::parallel::active() {
+            dst.par_iter_mut().zip_eq(&self.panels).with_min_len(256 / B).for_each(score);
+        } else {
+            dst.iter_mut().zip(&self.panels).for_each(score);
+        }
+    }
+
     pub(super) fn project6<const P: usize>(&self, x: &[qrox::q8::Block], y: &mut [[f32; 6]]) {
         Self::project6_rows::<P>(&self.panels, x, y)
     }

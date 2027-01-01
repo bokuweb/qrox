@@ -45,6 +45,7 @@ struct Projections {
     shifted: [Vec<qrox::q8::packed::Shift16>; 2],
     pair_rows: usize,
     pair_lanes: bool,
+    short_panel: bool,
     six: usize,
     input: Projection<64>,
     output: Projection<128>,
@@ -198,7 +199,8 @@ impl Layer {
         target_feature = "f16c",
         target_feature = "fma"
     ))]
-    pub(super) fn set_pair_rows(&mut self, rows: usize, lanes: bool) {
+    pub(super) fn set_pair_rows(&mut self, rows: usize, lanes: bool, short: bool) {
+        self.stripes.short_panel = short;
         self.stripes.pair_lanes = lanes;
         self.stripes.pair_rows = rows;
     }
@@ -1955,6 +1957,18 @@ impl Layer {
                 target_feature = "avx512vl",
                 target_feature = "f16c",
                 target_feature = "fma"
+            ))]
+            if (3..=5).contains(&live) && self.stripes.six != 0 && self.stripes.short_panel {
+                if input && self.stripes.input.enabled {
+                    return self.stripes.input.project_prefix(x, y, live);
+                }
+                if !input && self.stripes.output.enabled {
+                    return self.stripes.output.project_prefix(x, y, live);
+                }
+            }
+            #[cfg(all(
+                target_arch = "x86_64", target_feature = "avx512vnni",
+                target_feature = "avx512vl", target_feature = "f16c", target_feature = "fma"
             ))]
             if live == 2 && self.stripes.six != 0 && self.stripes.pair_rows != 0 {
                 if input && self.stripes.input.enabled {
@@ -4765,4 +4779,53 @@ fn profile_prefixes(model: &Layer) {
             );
         }
     }
+}
+
+#[cfg(all(
+    test, feature = "runtime", target_arch = "x86_64",
+    target_feature = "avx512vnni", target_feature = "avx512vl",
+    target_feature = "f16c", target_feature = "fma"
+))]
+#[test]
+#[ignore = "AVX-512 synthetic QKVZ and output projection timings"]
+fn gdn_mix_prefix_matches_full_tile() {
+    rayon::ThreadPoolBuilder::new().num_threads(4).stack_size(8 << 20).build().unwrap().install(|| {
+        let mut m = synthetic_projection_layer(37);
+        m.configure_projections(true, true, true);
+        assert_eq!(m.release_raw_projections(), 34 << 20);
+        for (input, blocks, rows) in [(true, 64, 12288), (false, 128, 2048)] {
+            let x: Vec<_> = (0..6 * blocks).map(|i| qrox::q8::Block {
+                scale: (0x3100 + (i % 199) as u16).to_le_bytes(),
+                values: std::array::from_fn(|j| (i * 73 + j * 31) as i8),
+            }).collect();
+            let mut expected = vec![[0.; 6]; rows];
+            m.projection6(input, &x, &mut expected);
+            let mut out = vec![[0.; 6]; rows];
+            for live in 3..=5 {
+                let mut times = [vec![], vec![]];
+                for i in 0..48 {
+                    let short = matches!(i % 4, 1 | 2);
+                    m.stripes.short_panel = short;
+                    out.fill([-7.; 6]);
+                    let start = std::time::Instant::now();
+                    m.project_live(input, &x, &mut out, live);
+                    let elapsed = start.elapsed();
+                    for (a, b) in out.iter().zip(&expected) {
+                        for j in 0..6 {
+                            let want = if short && j >= live { -7. } else { b[j] };
+                            assert_eq!(a[j].to_bits(), want.to_bits());
+                        }
+                    }
+                    if i >= 8 {
+                        times[short as usize].push(elapsed);
+                    }
+                }
+                let [full, prefix] = times.map(|mut t| {
+                    t.sort_unstable();
+                    (t[9] + t[10]).as_secs_f64() * 5e5
+                });
+                println!("gdn_short rows={rows} live={live} full_us={full:.2} prefix_us={prefix:.2}");
+            }
+        }
+    });
 }
