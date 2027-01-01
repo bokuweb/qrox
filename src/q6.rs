@@ -1160,9 +1160,17 @@ pub fn matvec_tuned_pair<const K: usize>(
     x: &[[Input; K]; 2],
     y: [&mut [f32]; 2],
 ) -> bool {
+    matvec_pair_scales::<K, false>(w, x, y)
+}
+
+pub fn matvec_pair_scales<const K: usize, const PACK: bool>(
+    w: &[u8],
+    x: &[[Input; K]; 2],
+    y: [&mut [f32]; 2],
+) -> bool {
     match K {
-        8 => two_layout::<K, 2, 4, 0, false, false, true, false>(w, x.each_ref(), y),
-        2 => two_layout::<K, 2, 4, 4, false, true, false, false>(w, x.each_ref(), y),
+        8 => two_layout::<K, 2, 4, 0, false, false, true, PACK>(w, x.each_ref(), y),
+        2 => two_layout::<K, 2, 4, 4, false, true, false, PACK>(w, x.each_ref(), y),
         _ => false,
     }
 }

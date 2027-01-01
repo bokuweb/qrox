@@ -384,6 +384,7 @@ const SPLIT_OPTIONS: [&str; 8] = [
     "QROX_MTP_QUEUE_LOCAL",
     "QROX_MTP_Q6_TWO",
     "QROX_MTP_TUNED_PAIR",
+    "QROX_MTP_SCALE_PAIR",
 ];
 
 fn auto_split(threads: usize, eligible: bool, configured: impl Fn(&str) -> bool) -> bool {
@@ -1090,6 +1091,7 @@ pub fn run(
     let row6_flags = flags("QROX_Q6_ROW_GATE", "0")?;
     let triple_flags = flags("QROX_Q6_TRIPLE", "0")?;
     let tuned_flags = flags("QROX_MTP_TUNED_PAIR", "0")?;
+    let scale_flags = flags("QROX_MTP_SCALE_PAIR", "0")?;
     let packed_gfni_flags = flags("QROX_Q6_GFNI_PACKED", "0")?;
     let gfni6_flags = flags("QROX_Q6_GFNI_DOWN", "0")?;
     let shuffle6_flags = flags("QROX_Q6_SHUFFLE_DOWN", "0")?;
@@ -1760,6 +1762,8 @@ pub fn run(
         let tuned_triple = cfg!(target_feature = "gfni") && qrox::q6::HAS_CENTERED
             && triple_flags[round % triple_flags.len()];
         let tuned_pair = pair_two == [true; 2] && tuned_flags[round % tuned_flags.len()];
+        let scale_pair = tuned_pair && cfg!(all(target_arch = "x86_64", target_feature = "avx512vnni", target_feature = "f16c"))
+            && scale_flags[round % scale_flags.len()];
         let packed_gfni = cfg!(target_feature = "gfni") && !six && q6_blocks4
             && packed_gfni_flags[round % packed_gfni_flags.len()];
         let q6_gfni_down = !packed_gfni && cfg!(target_feature = "gfni") && !six && q6_blocks4
@@ -1909,6 +1913,7 @@ pub fn run(
             crate::moe::TUNED_TRIPLE.set(tuned_triple);
             crate::moe::TRIPLE_CALLS.set(0);
             crate::moe::TUNED_PAIR.set(tuned_pair);
+            crate::moe::SCALE_PAIR.set(scale_pair);
             crate::moe::TUNED_CALLS.set(0);
             crate::moe::Q6_GFNI_CALLS.set(0);
             crate::moe::Q6_SHUFFLE_DOWN.set(q6_shuffle_down);
@@ -2584,6 +2589,7 @@ pub fn run(
             println!("gdn_join_ba={join_ba} joined={joins}");
             println!("q6_tuned_triple={tuned_triple} calls={triple_calls}");
             println!("q6_tuned_pair={tuned_pair} calls={tuned_calls}");
+            println!("q6_scale_pair={scale_pair}");
             println!("q6_gfni_packed={packed_gfni} gate_up={} down={}", packed_calls[0], packed_calls[1]);
             println!("q6_gfni_down={q6_gfni_down} calls={gfni_calls}");
             println!("gdn_borrow_z={borrow_z} calls={borrowed}");
