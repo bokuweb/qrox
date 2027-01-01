@@ -1945,6 +1945,77 @@ mod tests {
         }
     }
 
+    // Shadow starts after the first sampled token. DFlash also has a window
+    // on the final prompt token, so discard that window before pairing.
+    fn shadow_hits(log: &str, output: &[u64]) -> Option<Vec<usize>> {
+        let mut hits = Vec::new();
+        let mut sequence = None;
+        for line in log.lines() {
+            if let Some(s) = line.strip_prefix("seq=0 ids=[") {
+                if sequence.is_some() {
+                    return None;
+                }
+                sequence = Some(
+                    s.strip_suffix(']')?
+                        .split(',')
+                        .map(|v| v.trim().parse::<u64>().ok())
+                        .collect::<Option<Vec<_>>>()?,
+                );
+            }
+            if let Some(s) = line.strip_prefix("mtp_shadow=") {
+                let mut parts = s.split_whitespace();
+                if parts.next()?.parse::<usize>().ok()? != hits.len() {
+                    return None;
+                }
+                let depth = parts
+                    .next()?
+                    .strip_prefix("depth=")?
+                    .parse::<usize>()
+                    .ok()?;
+                let n = parts.next()?.strip_prefix("hits=")?.parse::<usize>().ok()?;
+                if depth != output.len().checked_sub(hits.len() + 1)?.min(5) || n > depth {
+                    return None;
+                }
+                hits.push(n);
+            }
+        }
+        (sequence? == output && hits.len() + 1 == output.len()).then_some(hits)
+    }
+
+    #[test]
+    fn shadow_hits_requires_identical_sequence_and_order() {
+        let log = "mtp_shadow=0 depth=2 hits=2 rank=1\nmtp_shadow=1 depth=1 hits=0 rank=4\nseq=0 ids=[7, 3, 5]";
+        assert_eq!(shadow_hits(log, &[7, 3, 5]), Some(vec![2, 0]));
+        assert_eq!(shadow_hits(log, &[7, 4, 5]), None);
+        for bad in [
+            log.replace("=1 depth", "=0 depth"),
+            log.replace("hits=2", "hits=3"),
+            log.replace("depth=2", "depth=1"),
+            format!("{log}\n{log}"),
+        ] {
+            assert_eq!(shadow_hits(&bad, &[7, 3, 5]), None);
+        }
+    }
+
+    fn compare_shadow(output: &[u64], start: usize, dflash: &[usize], log: &str) {
+        let mtp = shadow_hits(log, output).expect("MTP trace must match every output ID");
+        let df = &dflash[1..];
+        let mtp = &mtp[..df.len()];
+        let either: Vec<_> = df.iter().zip(mtp).map(|(&d, &m)| d.max(m)).collect();
+        let routes = std::env::var_os("QROX_REPLAY_ROUTES").unwrap();
+        let layers = load_routes(routes, start + output.len(), start);
+        let fixed = target_fixed_bytes(&layers);
+        let serial = target_floor(&layers, df, 1, fixed).0;
+        for (name, h) in [("mtp", mtp), ("dflash", df), ("either", &either[..])] {
+            let first = h.iter().filter(|&&n| n > 0).count();
+            for width in [2, 3, 6] {
+                let (bytes, calls) = target_floor(&layers, h, width, fixed);
+                eprintln!("hybrid={name} width={width} first={first}/{} bytes={bytes} calls={calls} ratio={:.3}",
+                        h.len(), serial as f64 / bytes as f64);
+            }
+        }
+    }
+
     fn replay_floor(path: std::ffi::OsString, len: usize, start: usize, hits: &[usize]) {
         let layers = load_routes(path, len, start);
         let perfect = vec![hits.len(); hits.len()];
@@ -2155,6 +2226,9 @@ mod tests {
                     eprintln!("auto_vocab windows_per_tier={tiers:?}");
                 }
                 let hits: Vec<_> = observations.iter().map(|&(n, _)| n).collect();
+                if let Some(path) = std::env::var_os("QROX_REPLAY_MTP_LOG") {
+                    compare_shadow(&ids[first..], first, &hits, &std::fs::read_to_string(path).unwrap());
+                }
                 eprintln!("oracle tokens={} min_calls={}", hits.len(), minimum_rounds(&hits));
                 if let Some(path) = std::env::var_os("QROX_REPLAY_ROUTES") {
                     replay_floor(path, ids.len(), first - 1, &hits);
