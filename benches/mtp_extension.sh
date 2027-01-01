@@ -92,7 +92,8 @@ NR==FNR { for(i=1;i<=NF;i++) ref[++n]=$i; next }
 /^mtp_calls=/ { calls=field("mtp_calls"); checks++ }
 /^mtp_depth=/ {
     depth=field("mtp_depth"); attempts=field("calls")
-    proposed=field("proposed"); accepted=field("accepted")
+    # awk can compare two substr() results lexically (e.g. "9" > "10").
+    proposed=field("proposed")+0; accepted=field("accepted")+0
     if (depth !~ /^[1-5]$/ || attempts<1 || proposed!=depth*attempts ||
         accepted<0 || accepted>proposed || field("committed")!=accepted+attempts)
         fail("depth accounting")
