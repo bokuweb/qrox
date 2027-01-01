@@ -133,10 +133,45 @@ fn norm(x: &mut [f32], w: &[f32]) {
     }
 }
 
+// Keep normalization contiguous on x86. Interleaving 32-element scale
+// and quantize loops regressed on EPYC 9V45.
+#[cfg(any(test, target_arch = "x86_64"))]
+fn contiguous_input(
+    token: &[f32; H],
+    previous: &Residual,
+    enorm: &[f32],
+    hnorm: &[f32],
+) -> Vec<q8::Block> {
+    let mut e = *token;
+    norm(&mut e, enorm);
+    let mut h = previous.as_flattened().to_vec();
+    norm(&mut h, hnorm);
+    let mut q = Vec::with_capacity(8 * H / 32);
+    q.extend(e.as_chunks::<32>().0.iter().map(crate::shared::quant));
+    for (i, stream) in h.chunks_exact(H).enumerate() {
+        if i != 0 {
+            q.extend_from_within(..H / 32);
+        }
+        q.extend(stream.as_chunks::<32>().0.iter().map(crate::shared::quant));
+    }
+    q
+}
+
+#[cfg(target_arch = "x86_64")]
+use self::contiguous_input as shared_input;
+#[cfg(not(target_arch = "x86_64"))]
+use self::blocked_input as shared_input;
+
+#[cfg(any(test, not(target_arch = "x86_64")))]
 // Preserve the four [token, stream] columns expected by the projection.
 // Normalize all four residual streams with one RMS, even when quantizing
 // them a block at a time. Only the quantized token needs to be repeated.
-fn shared_input(token: &[f32; H], previous: &Residual, enorm: &[f32], hnorm: &[f32]) -> Vec<q8::Block> {
+fn blocked_input(
+    token: &[f32; H],
+    previous: &Residual,
+    enorm: &[f32],
+    hnorm: &[f32],
+) -> Vec<q8::Block> {
     fn append(out: &mut Vec<q8::Block>, x: &[f32], w: &[f32], inv: f32) {
         for (v, scale) in x.chunks_exact(32).zip(w.chunks_exact(32)) {
             let block = std::array::from_fn(|i| v[i] * (inv * scale[i]));
@@ -1060,16 +1095,24 @@ mod tests {
             }
             q
         };
-        let direct = || shared_input(&token, &previous, &enorm, &hnorm);
-        assert!(reference() == direct());
+        let blocked = || blocked_input(&token, &previous, &enorm, &hnorm);
+        let contiguous = || contiguous_input(&token, &previous, &enorm, &hnorm);
+        assert!(reference() == blocked());
+        assert!(reference() == contiguous());
         if let Ok(count) = std::env::var("QROX_MTP_PREP_ITERS") {
             let count = count.parse::<usize>().unwrap();
-            for old in [true, false, false, true] {
+            assert!(count > 0);
+            for mode in ["original", "blocked", "contiguous", "contiguous", "blocked", "original"] {
                 let t = Instant::now();
                 for _ in 0..count {
-                    std::hint::black_box(if old { reference() } else { direct() });
+                    std::hint::black_box(match mode {
+                        "original" => reference(),
+                        "blocked" => blocked(),
+                        _ => contiguous(),
+                    });
                 }
-                eprintln!("materialized={old} ns_per_row={}", t.elapsed().as_nanos() / count as u128);
+                let ns = t.elapsed().as_nanos() / count as u128;
+                eprintln!("mtp_input={mode} ns_per_row={ns}");
             }
         }
     }
