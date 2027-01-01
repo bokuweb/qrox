@@ -54,7 +54,7 @@ Qwen4-35B-A3B UD-Q4_K_M / UD-Q6_K 用の CPU 推論実験。対象は EC2 c7a.8x
 
 [Q4_K・Q5_K の入力を並べ替える方式](profiles/rust-q45-planes.md) は AVX-512 VNNI 用。1位置は `QROX_Q45_PLANES=1`、2〜8位置をまとめて処理する場合は `QROX_SHARE_Q45=1 QROX_Q45_SHARED_PLANES=1` で有効になる。重みの追加コピーは不要。既定は無効。
 
-[1位置の Q4_K・Q5_K を4ブロックずつ集計](profiles/m1-qwen4/rust-single-q45.md) は `QROX_SINGLE45=1` で gate と up に適用できる。EPYC 9V74 の合成 Expert 処理で単独は短縮、6系列はほぼ横ばい。
+[1位置の Q4_K・Q5_K を4ブロックずつ集計](profiles/m1-qwen4/rust-single-q45.md) は `QROX_SINGLE45=1` で gate と up に適用できる。AMD AVX-512 VNNI の4スレッド、Q6 の単独生成で下書き上限1か2、COARSE=2 の固定 MTP では[自動選択する](profiles/rust-q6-stream.md#4ブロック集計を短い-mtp-に自動適用)。無効化は `QROX_SINGLE45=0`。
 [Q4_K・Q5_K の2ブロック同時集計](profiles/m1-qwen4/rust-paired-q45.md) は AVX-512 VNNI 向けの実験。 `QROX_Q45_TWO=1` で複数位置が同じ Expert を使うときの gate と up に適用する。
 
 [Q8_0 の重みを GGUF から直接参照する実験](profiles/m1-qwen4/rust-mmap-q8.md) は `QROX_MMAP_Q8=1` で有効になる。QSA の結合・パネル化を無効にした場合、Qwen4 の重みのヒープへのコピーを約 2.24 GiB 省く。実行中は GGUF を変更しないこと。

@@ -380,6 +380,37 @@ fn automatic_q6_respects_overrides() {
     }
 }
 
+// Only select the four-block reduction for short, fixed MTP on the
+// measured worker count. Explicit projection comparisons take precedence.
+fn auto_single45(
+    workers: usize,
+    amd_q6_mtp: bool,
+    drafts: &[usize],
+    configured: impl Fn(&str) -> bool,
+) -> bool {
+    workers == 4
+        && amd_q6_mtp
+        && matches!(drafts, [1 | 2])
+        && !["QROX_SINGLE45", "QROX_FIXED_Q4", "QROX_FIXED_Q5", "QROX_Q45_PLANES"]
+            .into_iter()
+            .any(configured)
+}
+
+#[test]
+fn single45_preserves_explicit_projections_and_unmeasured_widths() {
+    for width in [1, 2] {
+        assert!(auto_single45(4, true, &[width], |_| false));
+    }
+    for drafts in [&[0][..], &[3], &[5], &[1, 2]] {
+        assert!(!auto_single45(4, true, drafts, |_| false));
+    }
+    assert!(!auto_single45(32, true, &[1], |_| false));
+    assert!(!auto_single45(4, false, &[1], |_| false));
+    for key in ["QROX_SINGLE45", "QROX_FIXED_Q4", "QROX_FIXED_Q5", "QROX_Q45_PLANES"] {
+        assert!(!auto_single45(4, true, &[1], |name| name == key));
+    }
+}
+
 // Only choose the measured four-worker layout for a fixed one-token draft.
 // An explicit split option keeps the old opt-in semantics for the entire group.
 const SPLIT_OPTIONS: [&str; 11] = [
@@ -1567,13 +1598,15 @@ pub fn run(
     ))]
     let mut cached_head = None;
     let mut references = std::collections::BTreeMap::new();
-    let split_eligible = (cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        || (NATIVE_VNNI && fixed_default == "1"))
-        && mtp_draft == [1]
-        && adaptive_mtp == [false]
+    let fixed_q6_mtp = adaptive_mtp == [false]
         && mtp_backoff == [false]
         && mtp_coarse == 2
         && model.idx.q6_embedding();
+    let amd_q6_mtp = NATIVE_VNNI && fixed_default == "1" && fixed_q6_mtp && !six;
+    let split_eligible = (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        || (NATIVE_VNNI && fixed_default == "1"))
+        && mtp_draft == [1]
+        && fixed_q6_mtp;
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512vnni",
@@ -1911,7 +1944,9 @@ pub fn run(
         let fold = share && qrox::q6::HAS_LANES16 && fold_flags[round % fold_flags.len()];
         let q45_columns = fold && column_flags[round % column_flags.len()];
         let q45_two = fold && !q45_columns && q45_two_flags[round % q45_two_flags.len()];
-        let single45 = qrox::q6::HAS_LANES16 && single45_flags[round % single45_flags.len()];
+        let single45 = qrox::q6::HAS_LANES16
+            && (single45_flags[round % single45_flags.len()]
+                || auto_single45(t, amd_q6_mtp, &mtp_draft, |key| std::env::var_os(key).is_some()));
         println!("single45={single45}");
         let shared_planes45 = fold
             && !q45_columns
