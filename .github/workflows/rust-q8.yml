@@ -91,7 +91,7 @@ on:
         type: boolean
         default: false
       hc_rms4:
-        description: Compare residual RMS and sigmoid kernels
+        description: Compare residual RMS, sigmoid and paired gate kernels
         type: boolean
         default: false
       dflash_context:
@@ -196,7 +196,12 @@ jobs:
           fi
           if [[ "${{ inputs.hc_rms4 }}" == true ]]; then
             export RUSTFLAGS="-C target-cpu=native"
-            cargo test --release --locked --bin qrox -- --include-ignored --nocapture profile_hc_rms4 rms4_stream_order fused_gate_preserves_four_streams
+            cargo test --release --locked --bin qrox -- --include-ignored --nocapture profile_hc_rms4 rms4_stream_order fused_gate_preserves_four_streams mix_prefix_matches_full_tile
+            if grep -qw avx512_vnni /proc/cpuinfo; then
+              for trial in 1 2 3 4 5; do
+                QROX_DUAL_GATE=1 cargo test --release --locked --bin qrox profile_direct_gate2 -- --ignored --nocapture
+              done
+            fi
             if grep -qw avx512f /proc/cpuinfo; then
               cargo test --release --locked --bin qrox -- --include-ignored --nocapture --test-threads=1 hc_sigmoid
             fi

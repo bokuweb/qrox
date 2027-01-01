@@ -666,10 +666,37 @@ impl Mix {
             } else {
                 GATE34_CALLS.set(GATE34_CALLS.get() + 1);
             }
-            if N == 2 && DIRECT_GATE2.get() && !DUAL_GATE.get() {
+            if N == 2 && DIRECT_GATE2.get() {
                 use rayon::prelude::*;
                 let chunks = hidden.as_chunks::<32>().0;
                 let x: [_; 16] = std::array::from_fn(|i| quant(&chunks[i]));
+                // Pack once before Rayon splits the output. All 128 tiles
+                // share the same two inputs and signed VNNI corrections.
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512vl",
+                    target_feature = "f16c",
+                    target_feature = "fma"
+                ))]
+                let dual = DUAL_GATE.get().then(|| {
+                    DUAL_GATE_CALLS.set(DUAL_GATE_CALLS.get() + 1);
+                    let mut pairs = qrox::q8::packed::dual(&x);
+                    std::array::from_fn::<_, 8, _>(|_| pairs.next().unwrap())
+                });
+                let score = |weights: &[qrox::q8::Block], dst: &mut [[f32; 2]]| {
+                    #[cfg(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx512vnni",
+                        target_feature = "avx512vl",
+                        target_feature = "f16c",
+                        target_feature = "fma"
+                    ))]
+                    if let Some(packed) = &dual {
+                        return qrox::q8::packed::apply_dual(weights, packed, dst);
+                    }
+                    qrox::q8::matvec_columns(weights, &x, dst)
+                };
                 let mut branches: [Branch; N] = std::array::from_fn(|i| Branch {
                     input: [0.; 2048],
                     inject: if low.len() == 256 {
@@ -690,7 +717,7 @@ impl Mix {
                         for stream in 0..4 {
                             let row = stream * 2048 + t * TILE;
                             let weights = &self.up.blocks[row * 8..(row + TILE) * 8];
-                            assert!(qrox::q8::matvec_columns(weights, &x, &mut logits));
+                            assert!(score(weights, &mut logits));
                             crate::silu::sigmoid(logits.as_flattened_mut());
                             let left = &normed[row..row + TILE];
                             let right = &normed[8192 + row..8192 + row + TILE];
@@ -1783,10 +1810,11 @@ fn check_prefix_mix(mix: &Mix) {
                 } else {
                     mix.mix(&x)
                 };
-                for (n, fused, direct) in [
-                    (2, false, false), (2, true, false), (2, true, true),
-                    (3, false, false), (3, true, false),
-                    (4, false, false), (4, true, false), (5, false, false),
+                for (n, fused, direct, dual) in [
+                    (2, false, false, false), (2, true, false, true),
+                    (2, true, true, false), (2, true, true, true),
+                    (3, false, false, false), (3, true, false, false),
+                    (4, false, false, false), (4, true, false, false), (5, false, false, false),
                 ] {
                     REUSE_MIX.set(true);
                     MIX_HITS.set(0);
@@ -1796,7 +1824,7 @@ fn check_prefix_mix(mix: &Mix) {
                         mix.mix_prefix(&other, n, true);
                     }
                     DIRECT_GATE2.set(direct);
-                    DUAL_GATE.set(fused && !direct);
+                    DUAL_GATE.set(dual);
                     FUSE_GATE2.set(fused);
                     FUSE_GATE34.set(fused);
                     GATE34_CALLS.set(0);
@@ -2141,6 +2169,9 @@ fn profile_direct_gate2() {
             let rows: [Residual; 2] =
                 std::array::from_fn(|i| std::array::from_fn(|s| gdn::sample(i * 4 + s)));
             FUSE_GATE2.set(true);
+            let dual = std::env::var_os("QROX_DUAL_GATE").as_deref() == Some("1".as_ref());
+            DUAL_GATE.set(dual);
+            DUAL_GATE_CALLS.set(0);
             let reference = mix.mix_parallel(&rows);
             let mut times = [vec![], vec![]];
             for i in 0..408 {
@@ -2161,7 +2192,9 @@ fn profile_direct_gate2() {
                 t.sort_unstable();
                 (t[99] + t[100]).as_secs_f64() * 5e5
             });
-            println!("gate2 real={real} base_us={base:.2} direct_us={direct:.2}");
+            let packed = DUAL_GATE_CALLS.get();
+            if dual { assert_eq!(packed, 409); }
+            println!("gate2 real={real} base_us={base:.2} direct_us={direct:.2} packed={packed}");
         });
 }
 

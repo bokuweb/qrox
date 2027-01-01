@@ -1727,7 +1727,7 @@ pub fn run(
             w.share_token = share_token[round % share_token.len()];
             println!("mtp_share_token={}", w.share_token);
         }
-        let direct_gate = direct_gates[round % direct_gates.len()] && !dual_gate;
+        let direct_gate = direct_gates[round % direct_gates.len()];
         let gate2 = gates2[round % gates2.len()];
         let gate34 = gates34[round % gates34.len()];
         let gate6 = hc_panel || gates6[round % gates6.len()];
