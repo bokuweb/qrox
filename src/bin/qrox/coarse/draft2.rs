@@ -326,7 +326,10 @@ impl Shortlist {
                 ids.extend(best.iter().map(|&(_, id)| id));
             }
         }
-        self.calls.fetch_add(1, Relaxed);
+        // Reporting ranked probabilities is a post-generation diagnostic.
+        if !MASS || candidates.is_none() {
+            self.calls.fetch_add(1, Relaxed);
+        }
         let scores = best
             .par_iter()
             .with_min_len(16)
@@ -430,11 +433,13 @@ fn packed_scores_and_selection() {
     assert!(gap > 0. && gap.is_finite());
     let (winner, delta, prob) = head.score::<true, true>(&w, x).unwrap();
     assert_eq!((winner, delta), (id, gap));
+    assert_eq!(head.take_stats(), [2, 2 * K, 0]);
     let mut ranked = Vec::new();
     let result = head.scan::<true, true, false>(&w, x, Some(&mut ranked), Some(&[])).unwrap();
     assert_eq!(result, (winner, delta, prob));
     assert_eq!(ranked[0] as u64, winner);
     assert_eq!(ranked.len(), K);
+    assert_eq!(head.take_stats(), [0; 3]);
     assert!((1. / K as f32..=1.).contains(&prob));
     let zero = [Block {
         scale: [0; 2],

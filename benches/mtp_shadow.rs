@@ -68,6 +68,12 @@ struct Stats {
 }
 
 fn simulate(rows: &[Row], cap: usize, extend: f32, keep: f32) -> Stats {
+    simulate_leaf(rows, cap, extend, keep, 0.)
+}
+
+// Add only the second ranked child of the root, without descendants.
+// No lookahead: the decision uses only the root's shortlist probability.
+fn simulate_leaf(rows: &[Row], cap: usize, extend: f32, keep: f32, threshold: f32) -> Stats {
     let mut stats = Stats::default();
     let mut pos = 0;
     while pos < rows.len() {
@@ -84,8 +90,10 @@ fn simulate(rows: &[Row], cap: usize, extend: f32, keep: f32) -> Stats {
             }
         }
         stats.passes += 1;
-        stats.columns += 1 + live;
-        let hits = live.min(row.hits);
+        let fork = live > 0 && live < 5 && row.prefix[0] < threshold;
+        stats.columns += 1 + live + usize::from(fork);
+        let rescue = fork && row.hits == 0 && row.rank == 2;
+        let hits = live.min(row.hits) + usize::from(rescue);
         for slot in &mut stats.accepted[..hits] {
             *slot += 1;
         }
@@ -114,6 +122,10 @@ fn main() {
             "width={width} recovered_first={recovered} leaf_min_passes={}",
             branch_oracle(&rows, 5, width)
         );
+    }
+    for pct in [0, 50, 75, 90, 100] {
+        let stats = simulate_leaf(&rows, 2, 0.95, 0.80, pct as f32 / 100.);
+        println!("root_fork_below={pct} {stats:?}");
     }
     for cap in 1..=5 {
         let hits = rows.iter().filter(|r| r.hits >= cap).count();
@@ -166,6 +178,22 @@ mod tests {
             }
         );
         assert_eq!(simulate(&trace, 5, 0., 0.).passes, 1);
+    }
+
+    #[test]
+    fn fork_uses_only_the_score_and_pays_even_on_a_miss() {
+        let mut trace = rows(&[0, 0, 0]);
+        trace[0].rank = 2;
+        trace[0].prefix.fill(0.4);
+        let saved = simulate_leaf(&trace, 2, 0.95, 0.8, 0.5);
+        assert_eq!((saved.passes, saved.columns, saved.accepted[0]), (2, 4, 1));
+        trace[0].rank = 3;
+        let missed = simulate_leaf(&trace, 2, 0.95, 0.8, 0.5);
+        assert_eq!(
+            (missed.passes, missed.columns, missed.accepted[0]),
+            (3, 6, 0)
+        );
+        assert_eq!(simulate_leaf(&trace, 2, 0.95, 0.8, 0.4).columns, 5);
     }
 
     #[test]
