@@ -316,42 +316,59 @@ pub fn matvec_pair<const K: usize, const R: usize>(
 ) -> bool {
     matvec_group(w, x, y)
 }
+// Keep contiguous rows as one mutable reference in the common kernel.
+macro_rules! group_rows {
+    ($w:ident, $x:ident, $y:ident) => {{
+        if N == 0 || K == 0 || K.checked_mul(210).and_then(|v| v.checked_mul(R)) != Some($w.len()) {
+            return false;
+        }
+        for (j, row) in $w.chunks_exact(K * 210).enumerate() {
+            let mut acc = [0.; N];
+            for (k, b) in row.as_chunks::<210>().0.iter().enumerate() {
+                let d = crate::q45::half([b[208], b[209]]);
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512bw",
+                    target_feature = "avx2"
+                ))]
+                let products = dots::<N>(b, core::array::from_fn(|i| &$x[i][k]));
+                #[cfg(not(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512vnni",
+                    target_feature = "avx512bw",
+                    target_feature = "avx2"
+                )))]
+                let products = core::array::from_fn::<_, N, _>(|i| dot(b, &$x[i][k]));
+                for i in 0..N {
+                    acc[i] += d * $x[i][k].d * products[i] as f32;
+                }
+            }
+            for i in 0..N {
+                $y[i][j] = acc[i];
+            }
+        }
+        true
+    }};
+}
+
 /// Share one decoded block across a small, fixed number of inputs.
 pub fn matvec_group<const K: usize, const R: usize, const N: usize>(
     w: &[u8],
     x: &[[Input; K]; N],
     y: &mut [[f32; R]; N],
 ) -> bool {
-    if N == 0 || K == 0 || K.checked_mul(210).and_then(|v| v.checked_mul(R)) != Some(w.len()) {
-        return false;
-    }
-    for (j, row) in w.chunks_exact(K * 210).enumerate() {
-        let mut acc = [0.; N];
-        for (k, b) in row.as_chunks::<210>().0.iter().enumerate() {
-            let d = crate::q45::half([b[208], b[209]]);
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512vnni",
-                target_feature = "avx512bw",
-                target_feature = "avx2"
-            ))]
-            let products = dots::<N>(b, core::array::from_fn(|i| &x[i][k]));
-            #[cfg(not(all(
-                target_arch = "x86_64",
-                target_feature = "avx512vnni",
-                target_feature = "avx512bw",
-                target_feature = "avx2"
-            )))]
-            let products = core::array::from_fn::<_, N, _>(|i| dot(b, &x[i][k]));
-            for i in 0..N {
-                acc[i] += d * x[i][k].d * products[i] as f32;
-            }
-        }
-        for i in 0..N {
-            y[i][j] = acc[i];
-        }
-    }
-    true
+    group_rows!(w, x, y)
+}
+
+/// Project into independent output rows, including disjoint tiles of larger rows.
+/// Each weight block is shared by the same inputs as in matvec_group.
+pub fn matvec_group_rows<const K: usize, const R: usize, const N: usize>(
+    w: &[u8],
+    x: &[[Input; K]; N],
+    y: [&mut [f32; R]; N],
+) -> bool {
+    group_rows!(w, x, y)
 }
 
 #[test]
@@ -370,6 +387,26 @@ fn pair_uses_both_inputs_and_signed_scales() {
     });
     let mut out = [[0.; 5]; 2];
     assert!(matvec_pair(&w, &x, &mut out));
+    let mut a = [1.; 7];
+    let mut b = [2.; 9];
+    let mut project = |weights: &[u8]| {
+        matvec_group_rows::<2, 5, 2>(
+            weights,
+            &x,
+            [
+                (&mut a[1..6]).try_into().unwrap(),
+                (&mut b[2..7]).try_into().unwrap(),
+            ],
+        )
+    };
+    assert!(!project(&w[1..]));
+    assert!(project(&w));
+    assert_eq!(&a[1..6], &out[0]);
+    assert_eq!(&b[2..7], &out[1]);
+    assert_eq!(
+        [a[0], a[6], b[0], b[1], b[7], b[8]],
+        [1., 1., 2., 2., 2., 2.]
+    );
     for i in 0..2 {
         let mut expected = [0.; 5];
         assert!(matvec::<true>(&w, &x[i], &mut expected));
@@ -1871,4 +1908,75 @@ fn embedding_planes_and_signed_scales() {
     // Low nibbles 1, 3, 2, 4 pair with high bits 0, 1, 2, 3.
     assert_eq!([y[0], y[32], y[64], y[96]], [-15.5, -6.5, 1., 10.]);
     assert_eq!([y[1], y[128], y[144]], [-16., 27., -16.]);
+}
+
+#[test]
+#[ignore = "Q6_K two-position down projection into separate quarter rows"]
+fn profile_q6_down_tiles() {
+    extern crate std;
+    use std::{hint::black_box, time::Instant, vec};
+    const SIZE: usize = 512 * 2 * 210;
+    let mut data = vec![0u8; SIZE * 128];
+    let mut state = 17u32;
+    data.fill_with(|| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 24) as u8
+    });
+    for block in data.chunks_exact_mut(210) {
+        block[209] = 0x28;
+    }
+    let x = core::array::from_fn(|n| {
+        core::array::from_fn(|i| {
+            Input::new(
+                0.004,
+                core::array::from_fn(|j| (j * (83 + 2 * n) + i * 7 + n * 19) as i8),
+            )
+        })
+    });
+    #[inline(never)]
+    fn project<const DIRECT: bool>(w: &[u8], x: &[[Input; 2]; 2], [a, b]: [&mut [f32; 512]; 2]) {
+        if DIRECT {
+            assert!(matvec_group_rows(w, x, [a, b]));
+        } else {
+            let mut tmp = [[0.; 512]; 2];
+            assert!(matvec_pair(w, x, &mut tmp));
+            a.copy_from_slice(&tmp[0]);
+            b.copy_from_slice(&tmp[1]);
+        }
+    }
+    let mut out = [[0.; 512]; 2];
+    for w in data.chunks_exact(SIZE) {
+        project::<false>(w, &x, out.each_mut());
+        let expected = out;
+        out.fill([f32::NAN; 512]);
+        project::<true>(w, &x, out.each_mut());
+        assert_eq!(
+            expected.map(|r| r.map(f32::to_bits)),
+            out.map(|r| r.map(f32::to_bits))
+        );
+    }
+    let mut times = [[0u128; 16]; 2];
+    for i in 0..16 {
+        for direct in [i % 2 == 1, i % 2 == 0] {
+            let start = Instant::now();
+            for w in data.chunks_exact(SIZE) {
+                if direct {
+                    project::<true>(w, &x, out.each_mut());
+                } else {
+                    project::<false>(w, &x, out.each_mut());
+                }
+                black_box(&out);
+            }
+            times[direct as usize][i] = start.elapsed().as_nanos() / 128;
+        }
+    }
+    for (direct, mut ns) in times.into_iter().enumerate() {
+        ns.sort_unstable();
+        std::println!(
+            "direct={direct} median_ns={} q1={} q3={}",
+            (ns[7] + ns[8]) / 2,
+            ns[4],
+            ns[12]
+        );
+    }
 }

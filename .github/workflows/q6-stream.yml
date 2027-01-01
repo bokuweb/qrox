@@ -2,6 +2,10 @@ name: Qwen Q6_K streaming projections
 on:
   workflow_dispatch:
     inputs:
+      down_tiles:
+        description: Compare staged and direct two-position Q6 down projection
+        type: boolean
+        default: false
       cold_pause:
         description: Compare confidence bands with and without cold draft pauses
         type: boolean
@@ -92,6 +96,12 @@ jobs:
               exit 0
             fi
             echo "::notice::Non-AMD cross-check only, exclude from AMD results"
+          fi
+          if [[ "${{ inputs.down_tiles }}" == true ]]; then
+            rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o q6-tests
+            ./q6-tests q6:: --test-threads=1
+            ./q6-tests --exact q6::profile_q6_down_tiles --ignored --nocapture --test-threads=1
+            exit 0
           fi
           if [[ "${{ inputs.pair_bands }}" == true || "${{ inputs.cold_pause }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then
