@@ -2665,11 +2665,15 @@ fn reject_prefix_matches_all_first_mismatch_positions() {
         assert!(reject_prefix::<N>(&w, &x, &[]).is_err());
         assert!(reject_prefix::<N>(&w, &x, &vec![1031; N - 1]).is_err());
     }
-    check::<2>();
-    check::<3>();
-    check::<4>();
-    check::<5>();
-    check::<6>();
+    for compact in [false, true] {
+        let old = COMPACT_REJECT.replace(compact);
+        check::<2>();
+        check::<3>();
+        check::<4>();
+        check::<5>();
+        check::<6>();
+        COMPACT_REJECT.set(old);
+    }
     #[cfg(any(
         all(target_arch = "aarch64", target_feature = "dotprod"),
         all(
