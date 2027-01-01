@@ -2287,3 +2287,23 @@ Mac 4スレッド、前述の入力省略比較と同じ Q6 実モデル設定�
 同じExpertだけを使う位置も確定数に含む。最終位置までの合計は従来の
 `mtp_expert_traffic_calls` と照合する。短くした後の再提案やKV復元時間、
 下書き・語彙の費用は再現しないため、幅の既定値は変更しない。
+
+### Expert読み出し量による下書き長の調整（実験用）
+
+`QROX_MTP_EXPERT_GUARD=1` は単独生成、grouped、2スレッド以上、
+下書き上限2〜5で使う。最大幅で4回検証し、同じ4回の各接頭辞について
+論理バイト数の合計を確定数の合計で割る。最小となる下書き長が上限より
+短ければ次の8回に適用し、その後は最大幅で測り直す。短い方を優先するのは
+同率の場合だけ。検証や棄却後の復元処理は共通。既定は無効。
+`mtp_expert_guard_cuts` は次回の上限を縮めた回数で、実際の検証幅の
+分布は `mtp_expert_width` で確認する。最終回の後の決定を含む。
+
+```bash
+QROX_COMPARE_EXPERT_GUARD=3 QROX_THREADS=32 QROX_PREDICT=112 \
+  QROX_EXPECT_IDS="$llama_greedy_ids" bash benches/mtp_depth.sh "$gguf" "$prompt_ids"
+```
+
+上限は2〜5。最初の通常生成をウォームアップとし、下書き1個、指定の固定幅、
+自動調整、通常生成の順に往復する。各回の出力IDを照合する。
+`QROX_EXPECT_IDS` は同じ入力の標準版greedy出力IDを空白区切りで指定する。
+省略時はqrox内の一致のみを調べる。自由生成とJSON転記は別々に測る。

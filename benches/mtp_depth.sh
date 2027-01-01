@@ -201,6 +201,15 @@ if [[ ${QROX_COMPARE_MTP_ROWS:-0} != 0 ]]; then
         export QROX_MTP_PREFIX_PCT=0,95,95,95,95,95,95,95,95
     fi
 fi
+if [[ ${QROX_COMPARE_EXPERT_GUARD:-0} != 0 ]]; then
+    d=$QROX_COMPARE_EXPERT_GUARD
+    [[ $expected == 6 && $d =~ ^[2-5]$ && $threads -ge 2 ]] || exit 2
+    # Greedy warmup, one draft, fixed depth, guarded depth, greedy, reverse.
+    export QROX_MTP_DRAFT=0,1,$d,$d,0,0,$d,$d,1
+    export QROX_MTP_EXPERT_GUARD=0,0,0,1,0,0,1,0,0
+    export QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_END=0
+    export QROX_MTP_FIRST_PCT=0 QROX_MTP_PREFIX_PCT=0 QROX_MTP_KEEP_PCT=0
+fi
 export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_GDN_PREFIX=1
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
 bash "$(dirname "$0")/check_greedy.sh" "$log"
@@ -213,6 +222,7 @@ BEGIN {
     split(ENVIRON["QROX_MTP_QUEUE_LOCAL"], policy, ",")
     rows = ENVIRON["QROX_COMPARE_MTP_ROWS"] + 0
     split(ENVIRON["QROX_MTP_COARSE_ROWS"], limits, ",")
+    guard = ENVIRON["QROX_COMPARE_EXPERT_GUARD"] + 0
     router = ENVIRON["QROX_COMPARE_MTP_ROUTER"] + 0
     head = ENVIRON["QROX_COMPARE_HEAD_COLUMNS"] == "2"
     split(ENVIRON["QROX_MTP_HEAD_MIX"], mix, ",")
@@ -314,6 +324,10 @@ check == 5 && /^mtp_calls=/ {
     }
 }
 (copy_mode || check == 6) && /^mtp_calls=/ { split($1, neural_calls, "=") }
+guard && /^mtp_expert_guard_cuts=/ {
+    if (runs != 3 && runs != 6) bad = 1
+    guarded[runs]++
+}
 /^mtp_expert_prefix=/ {
     split($1, ep, "=")
     split($2, ew, "=")
@@ -392,6 +406,7 @@ copy_mode && /^mtp_plan_first=/ {
 }
 /^threads=/ { runs++ }
 END {
+    if (guard && (guarded[3] != 1 || guarded[6] != 1)) exit 1
     if (copy_mode && (copies != (copy_mode == 3 ? 8 : 4) || plan_reports != copies || modes_seen != 9)) exit 1
     if (reuse && hits != 4) exit 1
     if (queue && (policies != 9 || dispatches != 8)) exit 1
@@ -406,4 +421,4 @@ END {
     if (traffic || layers || n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(mtp_expert_prefix=|mtp_expert_traffic_calls=|mtp_expert_width=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_plan_first=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_reject_pct=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(mtp_expert_guard_cuts=|mtp_expert_prefix=|mtp_expert_traffic_calls=|mtp_expert_width=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_plan_first=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_reject_pct=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
