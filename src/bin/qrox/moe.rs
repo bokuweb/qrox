@@ -516,6 +516,8 @@ pub(super) struct ExpertWidth {
     pub calls: usize,
     pub unique: u64,
     pub separate: u64,
+    pub setup: std::time::Duration,
+    pub reduce: std::time::Duration,
     pub dispatch: std::time::Duration,
 }
 
@@ -2218,6 +2220,16 @@ impl Layer {
         assert_eq!(count, top.len() * 8);
         assert!(count <= J);
         assert_eq!(inputs.len(), top.len());
+        // Only grouped_live uses the 48-slot array with a partial tile.
+        let live = J == 48 && (2..=5).contains(&inputs.len());
+        // A full tile also runs during prefill. Count it only inside the
+        // verifier, without changing split dispatch for partial tiles.
+        let timing = (J == 48 && LIVE_EXPERT_PROFILE.get().is_some()
+            && (live || (inputs.len() == 6 && LIVE_TRAFFIC.with_borrow(|t| {
+                t.as_ref().is_some_and(|t| t.1.load(std::sync::atomic::Ordering::Relaxed))
+            }))))
+            .then(Instant::now);
+
         let mut slots = [(0, 0); J];
         let jobs = &mut slots[..count];
         let mut index = [0; J];
@@ -2309,15 +2321,8 @@ impl Layer {
             }
             eprintln!("expert_passes six={six} wide={wide}");
         }
-        // Only grouped_live uses the 48-slot array with a partial tile.
-        let live = J == 48 && (2..=5).contains(&inputs.len());
-        // A full tile also runs during prefill. Count it only inside the
-        // verifier, without changing split dispatch for partial tiles.
-        let profile = if J == 48 && LIVE_EXPERT_PROFILE.get().is_some()
-            && (live || (inputs.len() == 6 && LIVE_TRAFFIC.with_borrow(|t| {
-                t.as_ref().is_some_and(|t| t.1.load(std::sync::atomic::Ordering::Relaxed))
-            })))
-        {
+        let profile = if let Some(begin) = timing {
+            let setup = begin.elapsed();
             let singles = groups.iter().filter(|(g, _)| g.len() == 1).count();
             let mut unique = 0u64;
             let mut separate = 0u64;
@@ -2334,7 +2339,7 @@ impl Layer {
                     t.record(first_use);
                 }
             });
-            Some((groups.len(), singles, unique, separate, Instant::now()))
+            Some((groups.len(), singles, unique, separate, setup, Instant::now()))
         } else {
             None
         };
@@ -2347,21 +2352,7 @@ impl Layer {
             self.spread_groups,
             live && LIVE_SPLIT.get(),
         );
-        if let Some((distinct, singles, unique, separate, start)) = profile {
-            let elapsed = start.elapsed();
-            let mut stats = LIVE_EXPERT_PROFILE.get().unwrap();
-            stats.calls += 1;
-            stats.routes += count;
-            stats.groups += distinct;
-            stats.singletons += singles;
-            let width = &mut stats.widths[inputs.len() - 2];
-            width.calls += 1;
-            width.unique += unique;
-            width.separate += separate;
-            width.dispatch += elapsed;
-            stats.dispatch += elapsed;
-            LIVE_EXPERT_PROFILE.set(Some(stats));
-        }
+        let profile = profile.map(|stats| (stats, Instant::now()));
         let mut out = vec![[0.; 2048]; top.len()];
         out.par_iter_mut().enumerate().for_each(|(i, row)| {
             if TILE_SUM.get() {
@@ -2381,6 +2372,24 @@ impl Layer {
             return_prompt(buf);
         } else if reuse {
             OUTPUTS.set(buf);
+        }
+        if let Some(((distinct, singles, unique, separate, setup, start), end)) = profile {
+            let elapsed = end.duration_since(start);
+            let reduce = end.elapsed();
+            let mut stats = LIVE_EXPERT_PROFILE.get().unwrap();
+            stats.calls += 1;
+            stats.routes += count;
+            stats.groups += distinct;
+            stats.singletons += singles;
+            let width = &mut stats.widths[inputs.len() - 2];
+            width.calls += 1;
+            width.unique += unique;
+            width.separate += separate;
+            width.setup += setup;
+            width.dispatch += elapsed;
+            width.reduce += reduce;
+            stats.dispatch += elapsed;
+            LIVE_EXPERT_PROFILE.set(Some(stats));
         }
         out
     }

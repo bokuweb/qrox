@@ -685,7 +685,8 @@ trap 'rm -rf "$dir"' EXIT
         if [[ "$QROX_MTP_DOWN8" == 1 ]]; then down8=true; fi
         grep -qx "mtp_down8=$down8" "$dir/$mode.log"
         awk -F'[= ]' '/^mtp_expert_width=2 / { valid = ($4 > 0 && $6 > 0 && $8 > $6 && $8 <= 2 * $6) }
-                     END { exit !valid }' "$dir/$mode.log"
+                     /^mtp_expert_phases=2 / { phases = ($3 == "setup_ms" && $4 > 0 && $5 == "reduce_ms" && $6 > 0) }
+                     END { exit !(valid && phases) }' "$dir/$mode.log"
       fi
       if [[ "$mode" == twogdnendconfidence5 ]] && grep -qx 'mtp_first_bypassed=110' "$dir/$mode.log"; then
         grep -x 'mtp_group_split=0 multi_groups=0' "$dir/$mode.log"

@@ -16,8 +16,15 @@ export QROX_MTP_DRAFT=2 QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80
 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1 QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_ADAPT_ROWS=0 QROX_MTP_SHADOW=0
 # Warm up A. Reverse order in each pair of triples.
+buffers=0
 case ${QROX_JOINT_MODE:-scan} in
     scan) floor=0 ;;
+    buffers)
+        buffers=1 floor=0
+        export QROX_MTP_DRAFT=5 QROX_MTP_DRAFT_RUN=1 QROX_MTP_LIVE_RUN=1
+        export QROX_DRAFT_TRACE=1 QROX_MTP_FIRST_PCT=0 QROX_MTP_PAIR_BANDS=0
+        export QROX_PROFILE_MTP_EXPERTS=1 QROX_PROFILE_GDN_PAIR=1
+        export QROX_REUSE_OUTPUTS='' QROX_TILE_SUM='' ;;
     floor|live-floor)
         floor=1
         export QROX_DRAFT_TRACE=1 QROX_MTP_FIRST_PCT='' QROX_MTP_PAIR_BANDS=''
@@ -37,7 +44,14 @@ for mode in "${order[@]}"; do
         C) rows=248320 cluster=0 joint=0 ;;
     esac
     sep=${QROX_THREADS:+,}
-    if ((floor)); then
+    if ((buffers)); then
+        rows=32768 cluster=1 joint=1
+        reuse=0 tile=0
+        if [[ $mode != A ]]; then reuse=1; fi
+        if [[ $mode == C ]]; then tile=1; fi
+        QROX_REUSE_OUTPUTS+=$sep$reuse
+        QROX_TILE_SUM+=$sep$tile
+    elif ((floor)); then
         rows=32768 cluster=1 joint=1
         pct=0 bands=0
         if [[ $mode == B ]]; then pct=50; fi
@@ -52,6 +66,10 @@ for mode in "${order[@]}"; do
 done
 "${CARGO_TARGET_DIR:-target}/release/qrox" "$model" --generate "$prompt" >"$work/run"
 bash benches/check_greedy.sh "$work/run"
+if ((buffers)); then
+    awk -v order="${order[*]}" -f benches/mtp_buffers.awk "$work/run"
+    exit
+fi
 awk -v test_floor="$floor" -v cap="$QROX_MTP_DRAFT" -v order="${order[*]}" '
 BEGIN { n=split(order, modes, " "); FS="[ =]+" }
 /^mtp_live_run=/ { live=$2 }

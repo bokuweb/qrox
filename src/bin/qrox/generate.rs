@@ -2703,7 +2703,9 @@ pub fn run(
                     out.calls += w.calls;
                     out.unique += w.unique;
                     out.separate += w.separate;
+                    out.setup += w.setup;
                     out.dispatch += w.dispatch;
+                    out.reduce += w.reduce;
                 }
                 total.shared_calls += stats.shared_calls;
                 total.shared += stats.shared;
@@ -2727,6 +2729,8 @@ pub fn run(
             for (i, w) in total.widths.iter().enumerate().filter(|(_, w)| w.calls > 0) {
                 println!("mtp_expert_width={} calls={} unique_bytes={} separate_bytes={} dispatch_ms={:.2}",
                     i + 2, w.calls, w.unique, w.separate, w.dispatch.as_secs_f64() * 1e3);
+                println!("mtp_expert_phases={} setup_ms={:.3} reduce_ms={:.3}",
+                    i + 2, w.setup.as_secs_f64() * 1e3, w.reduce.as_secs_f64() * 1e3);
             }
             println!("mtp_stack_pair={stack_pair}");
             println!("mtp_local_pair={local_pair}");

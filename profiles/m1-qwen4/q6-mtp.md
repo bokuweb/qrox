@@ -3642,3 +3642,36 @@ llama.cpp at token five with this rounding mode. Paging confounds cap 2.
 At cap 5 the floor cost three accepted drafts and increased scalar time
 without reducing median verification time. Keep bypass opt-in. These two
 prompts do not establish an AMD speedup.
+
+### Routed Expert setup and reduction during live MTP verification
+
+M1 Pro, four threads, Q6_K real model. Reproduce with a native release build:
+
+```sh
+QROX_Q8_EVEN=1 QROX_JOINT_MODE=buffers bash benches/mtp_joint.sh "$model" \
+  profiles/m1-qwen4/story.ids profiles/m1-qwen4/story-q6-greedy80.ids
+```
+
+A uses fresh output buffers. B reuses them. C also accumulates in tiles of
+16 floats. Each sweep uses A for warmup, then ABCCBACABBAC. The reference
+and all 13 sequences agreed on all 80 greedy tokens in both sweeps.
+The new worker timers start after router selection and input quantization.
+Setup covers grouping, buffer acquisition and optional prefetch. Dispatch
+covers routed projection jobs. Reduction includes producing the weighted
+sum and returning a reused buffer. The shared branch can overlap these
+timers. Exclude diagnostic byte counting between setup and dispatch.
+
+| Mode | First sweep tok/s | Timed sweep tok/s | Timed decode major faults | Setup ms | Dispatch ms | Reduction ms | Target ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| A | 21.10 | 19.74 | 92.5 | 15.99 | 1060.78 | 19.60 | 3435.57 |
+| B | 20.76 | 22.35 | 2 | 1.45 | 972.53 | 17.14 | 3065.51 |
+| C | 22.18 | 19.29 | 1262 | 1.60 | 1100.27 | 15.33 | 3548.74 |
+
+Each column is a median over four runs. First sweep predates the setup and
+reduction timers. All timed runs verified 39 batches across 40 layers,
+with 69.529 GB of separate routed matrix reads and 49.249 GB after grouping
+by Expert (29.2% less logical traffic). This does not measure DRAM bandwidth.
+Width two alone accounts for 37.419 GB after grouping. The 14.54 ms setup
+saving is only 0.42% of A's target time. Throughput rankings changed between
+sweeps and major faults varied substantially. Leave both options off by
+default and prioritize width-two projection work over buffer management.
