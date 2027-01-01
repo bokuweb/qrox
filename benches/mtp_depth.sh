@@ -314,6 +314,15 @@ check == 5 && /^mtp_calls=/ {
     }
 }
 (copy_mode || check == 6) && /^mtp_calls=/ { split($1, neural_calls, "=") }
+/^mtp_expert_prefix=/ {
+    split($1, ep, "=")
+    split($2, ew, "=")
+    split($3, ec, "=")
+    split($4, et, "=")
+    split($5, eb, "=")
+    if (ep[2] < 1 || ep[2] > ew[2] || et[2] > ec[2]*ep[2]) bad = 1
+    if (ep[2] == ew[2]) { prefix_calls += ec[2]; prefix_bytes += eb[2] }
+}
 /^mtp_expert_traffic_calls=/ {
     split($1, tc, "=")
     split($2, tu, "=")
@@ -323,6 +332,8 @@ check == 5 && /^mtp_calls=/ {
     if ((copy_mode || check == 6) && tc[2]+0 != neural_calls[2]+direct_calls) bad = 1
     traffic = tc[2]+0
     unique = tu[2]+0
+    if (prefix_calls != traffic || prefix_bytes != unique) bad = 1
+    prefix_calls = prefix_bytes = 0
 }
 /^mtp_expert_width=/ {
     split($2, wc, "=")
@@ -395,4 +406,4 @@ END {
     if (traffic || layers || n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(mtp_expert_traffic_calls=|mtp_expert_width=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_plan_first=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_reject_pct=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(mtp_expert_prefix=|mtp_expert_traffic_calls=|mtp_expert_width=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_plan_first=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_reject_pct=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"

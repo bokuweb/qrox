@@ -561,26 +561,25 @@ impl ExpertTraffic {
         }
     }
 
-    pub(super) fn take(&self, committed: usize) -> (u64, u64, u64) {
-        let bytes = self.0.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
-        (bytes.iter().sum(), bytes[1..].iter().sum(), bytes.iter().skip(committed).sum())
+    pub(super) fn drain(&self) -> [u64; 6] {
+        self.0.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed))
     }
 }
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
-fn traffic_counts_only_experts_first_needed_in_discarded_suffix() {
+fn traffic_drains_first_use_per_position() {
     let t = ExpertTraffic::default();
     t.record([100, 60, 30, 0, 0, 0]);
     t.record([90, 70, 40, 0, 0, 0]);
-    assert_eq!(t.take(2), (390, 200, 70));
-    assert_eq!(t.take(1), (0, 0, 0));
+    assert_eq!(t.drain(), [190, 130, 70, 0, 0, 0]);
+    assert_eq!(t.drain(), [0; 6]);
     t.record([80, 40, 0, 0, 0, 0]);
-    assert_eq!(t.take(2), (120, 40, 0));
+    assert_eq!(t.drain(), [80, 40, 0, 0, 0, 0]);
     t.record([80, 40, 0, 0, 0, 0]);
-    assert_eq!(t.take(1), (120, 40, 40));
+    assert_eq!(t.drain(), [80, 40, 0, 0, 0, 0]);
     t.record([10, 20, 30, 40, 50, 60]);
-    assert_eq!(t.take(5), (210, 200, 60));
+    assert_eq!(t.drain(), [10, 20, 30, 40, 50, 60]);
 }
 
 #[cfg(feature = "runtime")]

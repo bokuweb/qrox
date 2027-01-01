@@ -4995,6 +4995,52 @@ struct MtpCostGuard {
     hold: [usize; 5],
     cuts: usize,
 }
+// Replay shorter prefixes of the SAME verification. Never pool different
+// starting widths: high-confidence drafts are more likely to reach long widths.
+#[derive(Default)]
+struct ExpertPrefixes {
+    // [original width - 1][prefix width - 1] -> calls, committed, logical bytes
+    rows: [[[u64; 3]; 6]; 6],
+}
+
+impl ExpertPrefixes {
+    fn observe(&mut self, width: usize, kept: usize, first: [u64; 6]) -> [u64; 4] {
+        if first[0] == 0 {
+            return [0; 4];
+        }
+        let mut total = 0;
+        for (i, row) in self.rows[width - 1][..width].iter_mut().enumerate() {
+            total += first[i];
+            row[0] += 1;
+            row[1] += kept.min(i + 1) as u64;
+            row[2] += total;
+        }
+        [1, total, total - first[0], first.iter().skip(kept).sum()]
+    }
+
+    fn report(&self) {
+        for (i, prefixes) in self.rows.iter().enumerate() {
+            for (j, &[calls, tokens, bytes]) in prefixes.iter().enumerate() {
+                if calls > 0 {
+                    println!("mtp_expert_prefix={} width={} calls={calls} committed={tokens} unique_bytes={bytes}", j + 1, i + 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn expert_prefixes_preserve_zero_cost_positions_and_separate_widths() {
+    let mut p = ExpertPrefixes::default();
+    assert_eq!(p.observe(3, 2, [100, 0, 60, 0, 0, 0]), [1, 160, 60, 60]);
+    assert_eq!(p.observe(3, 1, [100, 50, 20, 0, 0, 0]), [1, 170, 70, 70]);
+    assert_eq!(p.observe(2, 2, [100, 70, 0, 0, 0, 0]), [1, 170, 70, 0]);
+    assert_eq!(p.observe(3, 3, [0; 6]), [0; 4]);
+    assert_eq!(p.rows[2][..3], [[2, 2, 200], [2, 3, 250], [2, 3, 330]]);
+    assert_eq!(p.rows[1][1], [1, 2, 170]);
+    assert_eq!(p.observe(6, 5, [10, 20, 30, 40, 50, 60]), [1, 210, 200, 60]);
+}
+
 impl MtpCostGuard {
     fn observe(&mut self, depth: usize, kept: usize, elapsed: Duration, next: usize) -> usize {
         let i = depth - 1;
@@ -7659,6 +7705,7 @@ impl Model {
         let mut mtp_committed = 0usize;
         let traffic = crate::moe::LIVE_TRAFFIC.with_borrow(Clone::clone).filter(|_| N == 1 && execution.mtp > 0);
         let mut traffic_totals = [0u64; 4];
+        let mut prefixes = ExpertPrefixes::default();
         let mut mtp_replayed = 0usize;
         let mut candidates = Vec::new();
         let mut probes = (0usize, 0usize);
@@ -8628,7 +8675,7 @@ impl Model {
             }
             if learned_batch {
                 if let Some(t) = &traffic {
-                    t.take(0);
+                    t.drain();
                     t.verifying(true);
                 }
             }
@@ -9073,11 +9120,10 @@ impl Model {
                     mtp_logits += end - timer;
                     mtp_committed += keep[0];
                     if let Some(t) = &traffic {
-                        let (unique, suffix, discarded) = t.take(keep[0]);
-                        traffic_totals[0] += u64::from(unique > 0);
-                        traffic_totals[1] += unique;
-                        traffic_totals[2] += suffix;
-                        traffic_totals[3] += discarded;
+                        let stats = prefixes.observe(tile_execution.verify_live, keep[0], t.drain());
+                        for (total, value) in traffic_totals.iter_mut().zip(stats) {
+                            *total += value;
+                        }
                     }
                 }
                 let mut report_batch = |recovery: Duration| {
@@ -9379,6 +9425,7 @@ impl Model {
                 println!("mtp_backoff_calls={:?} penalties={:?}", backoff.calls, backoff.misses);
             }
             if traffic_totals[0] > 0 {
+                prefixes.report();
                 let [calls, unique, suffix, discarded] = traffic_totals;
                 println!("mtp_expert_traffic_calls={calls} unique_bytes={unique} suffix_bytes={suffix} discarded_bytes={discarded}");
             }
