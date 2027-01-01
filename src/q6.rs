@@ -110,7 +110,7 @@ fn dot_partials<const N: usize, const C: usize>(
     [core::arch::x86_64::__m512i; N],
     core::arch::x86_64::__m256i,
 ) {
-    dot_layout::<N, C, false, false>(w, x, q, corrections)
+    dot_layout::<N, C, false, false, false>(w, x, q, corrections)
 }
 
 #[cfg(all(
@@ -120,7 +120,7 @@ fn dot_partials<const N: usize, const C: usize>(
     target_feature = "avx2"
 ))]
 #[inline(always)]
-fn dot_layout<const N: usize, const C: usize, const SHUFFLE: bool, const GFNI: bool>(
+fn dot_layout<const N: usize, const C: usize, const SHUFFLE: bool, const GFNI: bool, const EARLY: bool>(
     w: &[u8; 210],
     x: [&Input; N],
     q: [&[i8; 256]; N],
@@ -134,6 +134,15 @@ fn dot_layout<const N: usize, const C: usize, const SHUFFLE: bool, const GFNI: b
     unsafe {
         let scales = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.as_ptr().add(192).cast()));
         let mut sum = [_mm512_setzero_si512(); N];
+        if EARLY && C == 0 && corrections.is_some() {
+            // Start the zero-point term independently of both unpack chains.
+            // VPMADDWD sums adjacent signed products without saturation.
+            let neg = _mm256_mullo_epi16(scales, _mm256_set1_epi16(-32));
+            for i in 0..N {
+                let sums = _mm256_loadu_si256(x[i].sums.as_ptr().cast());
+                sum[i] = _mm512_zextsi256_si512(_mm256_madd_epi16(neg, sums));
+            }
+        }
         for h in 0..2 {
             let (a, b) = unpack_half::<GFNI>(w, h);
             let indices = _mm512_set_epi16(
@@ -172,7 +181,7 @@ fn dot_layout<const N: usize, const C: usize, const SHUFFLE: bool, const GFNI: b
                 sum[i] = _mm512_dpwssd_epi32(sum[i], pair, sc);
             }
         }
-        if C == 0 && corrections.is_some() {
+        if !EARLY && C == 0 && corrections.is_some() {
             // Signed scale * -32 fits i16, including -128. Apply the bias
             // once per 16 input values, leaving the upper eight lanes intact.
             let neg = _mm512_zextsi256_si512(_mm256_mullo_epi16(scales, _mm256_set1_epi16(-32)));
@@ -616,7 +625,7 @@ fn stream_layout<
                 let parts = core::array::from_fn::<_, 4, _>(|i| {
                     let k = (4 * g + i) % K;
                     let q = aligned.as_ref().map_or(&x[k].q, |a| &a.0[k]);
-                    dot_layout::<1, C, SHUFFLE, GFNI>(&blocks[i], [&x[k]], [q], Some([&seeds[k]])).0
+                    dot_layout::<1, C, SHUFFLE, GFNI, false>(&blocks[i], [&x[k]], [q], Some([&seeds[k]])).0
                         [0]
                 });
                 let v = crate::q45::fold_columns(parts);
@@ -1218,7 +1227,7 @@ pub fn matvec_pair_prefetch<const K: usize>(
     x: &[[Input; K]; 2],
     y: [&mut [f32]; 2],
 ) -> bool {
-    K == 8 && two_stream::<K, 2, 4, 0, false, false, true, false, 1, 64, false>(w, x.each_ref(), y)
+    K == 8 && two_stream::<K, 2, 4, 0, false, false, true, false, 1, 64, false, false>(w, x.each_ref(), y)
 }
 
 /// Three positions sharing one expert. Pack the activation correction once
@@ -1278,7 +1287,7 @@ fn two_layout<
     x: [&[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
-    two_stream::<K, N, M, C, RELOAD, SHUFFLE, GFNI, SCALE_PAIR, 0, 64, false>(w, x, y)
+    two_stream::<K, N, M, C, RELOAD, SHUFFLE, GFNI, SCALE_PAIR, 0, 64, false, false>(w, x, y)
 }
 
 #[inline(always)]
@@ -1294,6 +1303,7 @@ fn two_stream<
     const AHEAD: usize,
     const STEP: usize,
     const ALIGNED: bool,
+    const EARLY: bool,
 >(
     w: &[u8],
     x: [&[Input; K]; N],
@@ -1359,7 +1369,7 @@ fn two_stream<
                 let blocks = pair.as_chunks::<210>().0;
                 let parts = core::array::from_fn::<_, 2, _>(|b| {
                     let k = 2 * j + b;
-                    dot_layout::<N, C, SHUFFLE, GFNI>(
+                    dot_layout::<N, C, SHUFFLE, GFNI, EARLY>(
                         &blocks[b],
                         core::array::from_fn(|i| &x[i][k]),
                         core::array::from_fn(|i| match &aligned {
@@ -1430,9 +1440,9 @@ fn aligned_columns<const K: usize, const N: usize, const M: usize>(
     y: [&mut [f32]; N],
 ) -> bool {
     if K == 8 {
-        two_stream::<K, N, M, 0, false, false, true, false, 0, 64, true>(w, x.each_ref(), y)
+        two_stream::<K, N, M, 0, false, false, true, false, 0, 64, true, false>(w, x.each_ref(), y)
     } else {
-        two_stream::<K, N, M, 4, false, true, false, false, 0, 64, true>(w, x.each_ref(), y)
+        two_stream::<K, N, M, 4, false, true, false, false, 0, 64, true, false>(w, x.each_ref(), y)
     }
 }
 
@@ -1675,12 +1685,12 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
         ) -> bool {
             let out = y.each_mut().map(|r| r.as_mut_slice());
             if K == 8 {
-                two_stream::<K, N, M, 0, false, false, true, false, DIST, STEP, false>(w, x.each_ref(), out)
+                two_stream::<K, N, M, 0, false, false, true, false, DIST, STEP, false, false>(w, x.each_ref(), out)
             } else {
-                two_stream::<K, N, M, 4, false, true, false, false, DIST, STEP, false>(w, x.each_ref(), out)
+                two_stream::<K, N, M, 4, false, true, false, false, DIST, STEP, false, false>(w, x.each_ref(), out)
             }
         }
-        let modes: [fn(&[u8], &[[Input; K]; N], &mut [[f32; R]; N]) -> bool; 17] = [
+        let modes: [fn(&[u8], &[[Input; K]; N], &mut [[f32; R]; N]) -> bool; 18] = [
             matvec_group::<K, R, N>,
             fold::<K, R, N, M, 0, false, false>,
             fold::<K, R, N, M, 0, false, true>,
@@ -1698,8 +1708,11 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             ahead::<K, R, N, M, 4, 256>,
             ahead::<K, R, N, M, 8, 256>,
             |w, x, y| aligned_columns::<K, N, M>(w, x, y.each_mut().map(|r| r.as_mut_slice())),
+            |w, x, y| two_stream::<K, N, M, 0, false, false, true, false, 0, 64, false, true>(
+                w, x.each_ref(), y.each_mut().map(|r| r.as_mut_slice()),
+            ),
         ];
-        let modes = &modes[..if N == 2 { 17 } else { 9 }];
+        let modes = &modes[..if N == 2 { 18 } else { 9 }];
         let mut y = [[0.; R]; N];
         let mut reference = y;
         for w in data.chunks_exact(size) {
@@ -1720,13 +1733,17 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             if N == 2 && std::env::var_os("QROX_PAIR_ABBA").is_some() {
                 // Hold the unpack strategy fixed. Reverse order within each sample
                 // so transient runner load affects both sides of the comparison.
+                let early = std::env::var_os("QROX_PAIR_EARLY").is_some();
+                if early && K != 8 { continue; }
+                let candidate = if early { 17 } else { 16 };
+                let label = if early { "early" } else { "aligned" };
                 let base = if K == 8 { 2 } else { 5 };
                 let mut ratios = [0u128; 31];
                 for r in 0..34 {
                     let mut elapsed = [0u128; 2];
                     for j in [0, 1, 1, 0] {
                         let side = j ^ (r & 1);
-                        let f = modes[[base, 16][side]];
+                        let f = modes[[base, candidate][side]];
                         let start = Instant::now();
                         for i in 0..128 {
                             let offset = (i % count) * size;
@@ -1740,11 +1757,11 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
                     }
                 }
                 ratios.sort_unstable();
-                std::println!("q6_pair_abba K={K} count={count} base_over_aligned_bp={}/{}/{} wins={}/31",
+                std::println!("q6_pair_abba K={K} count={count} base_over_{label}_bp={}/{}/{} wins={}/31",
                     ratios[7], ratios[15], ratios[23], ratios.iter().filter(|&&x| x > 10000).count());
                 continue;
             }
-            let mut times = [[0u128; 15]; 17];
+            let mut times = [[0u128; 15]; 18];
             for r in 0..18 {
                 for j in 0..modes.len() {
                     let m = (r + j) % modes.len();
@@ -1769,7 +1786,7 @@ fn profile_q6_shared_stream<const N: usize, const M: usize>() {
             });
             std::println!(
                 "q6_{label}_stream K={K} count={count} group,c0,g0,c2s,g2s,c4s,g4s,c4,g4{extra} ns={ns:?}",
-                extra = if N == 2 { ",packed_scale,pf1,pf2,pf4,pf8,sparse4,sparse8,aligned" } else { "" },
+                extra = if N == 2 { ",packed_scale,pf1,pf2,pf4,pf8,sparse4,sparse8,aligned,early" } else { "" },
                 ns = &med[..modes.len()],
                 label = if N == 2 { "pair" } else { "triple" }
             );
