@@ -781,10 +781,38 @@ pub fn matvec_blocks4<const N: usize, const K: usize>(
     x: &[Input; K],
     y: &mut [f32],
 ) -> bool {
-    matvec_scale4::<N, K, false>(w, x, y)
+    matvec_scale4::<N, K, false, false>(w, x, y)
 }
 
-fn matvec_scale4<const N: usize, const K: usize, const VECTOR: bool>(
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512bw",
+    target_feature = "avx2"
+))]
+#[inline(always)]
+fn factors4<const N: usize>(blocks: &[[u8; N]; 4]) -> [([u8; 8], [u8; 8]); 4] {
+    use core::arch::x86_64::*;
+    // Each 128-bit lane is one GGUF header [d/dmin, a, b, c].
+    // Duplicate a and b, then move their two high bits into the high
+    // nibble of the second group. c supplies both missing low nibbles.
+    let headers = blocks.each_ref().map(|b| *b.first_chunk::<16>().unwrap());
+    // SAFETY: the load spans four contiguous 16-byte headers.
+    let bytes: [[u8; 16]; 4] = unsafe {
+        let h = _mm512_loadu_si512(headers.as_ptr().cast());
+        let ab = _mm512_shuffle_epi32::<0xa5>(h);
+        let hi = _mm512_mask_srli_epi32::<2>(ab, 0xaaaa, ab);
+        let c = _mm512_maskz_shuffle_epi32::<0xff>(0xaaaa, h);
+        let lo = _mm512_mask_srli_epi32::<4>(c, 0x8888, c);
+        core::mem::transmute(_mm512_or_si512(
+            _mm512_and_si512(hi, _mm512_set1_epi64(0x303030303f3f3f3f)),
+            _mm512_and_si512(lo, _mm512_set1_epi8(15)),
+        ))
+    };
+    bytes.map(|v| (*v.first_chunk().unwrap(), *v.last_chunk().unwrap()))
+}
+
+fn matvec_scale4<const N: usize, const K: usize, const VECTOR: bool, const HEADERS: bool>(
     w: &[u8],
     x: &[Input; K],
     y: &mut [f32],
@@ -815,7 +843,11 @@ fn matvec_scale4<const N: usize, const K: usize, const VECTOR: bool>(
             .enumerate()
         {
             let first = i * 4;
-            let f = blocks.each_ref().map(|b| factors(b));
+            let f = if HEADERS {
+                factors4(blocks)
+            } else {
+                blocks.each_ref().map(|b| factors(b))
+            };
             let dots = fold_columns::<4>(core::array::from_fn(|j| {
                 partials::<N, 1>(&blocks[j], [&x[(first + j) % K]], &f[j].0)[0]
             }));
@@ -1099,7 +1131,10 @@ fn fixed_bias_matches_raw_rows() {
         assert!(matvec_blocks4::<N, K>(&weights, &x, &mut out));
         assert_eq!(out.map(f32::to_bits), reference.map(f32::to_bits));
         out.fill(f32::NAN);
-        assert!(matvec_scale4::<N, K, true>(&weights, &x, &mut out));
+        assert!(matvec_scale4::<N, K, true, false>(&weights, &x, &mut out));
+        assert_eq!(out.map(f32::to_bits), reference.map(f32::to_bits));
+        out.fill(f32::NAN);
+        assert!(matvec_scale4::<N, K, false, true>(&weights, &x, &mut out));
         assert_eq!(out.map(f32::to_bits), reference.map(f32::to_bits));
         assert!(!matvec_blocks4::<N, K>(&weights[1..], &x, &mut out));
     }
@@ -1645,11 +1680,13 @@ fn profile_q5_scale() {
             0 => matvec::<176>(w, &x, y),
             1 => matvec_fixed::<176, K>(w, &x, y),
             2 => matvec_blocks4::<176, K>(w, &x, y),
-            _ => matvec_scale4::<176, K, true>(w, &x, y),
+            3 => matvec_scale4::<176, K, true, false>(w, &x, y),
+            4 => matvec_scale4::<176, K, false, true>(w, &x, y),
+            _ => matvec_scale4::<176, K, true, true>(w, &x, y),
         };
         for w in data.chunks_exact(size) {
             assert!(apply(0, w, &mut reference));
-            for mode in 1..4 {
+            for mode in 1..6 {
                 out.fill(f32::NAN);
                 assert!(apply(mode, w, &mut out));
                 assert!(out
@@ -1659,10 +1696,10 @@ fn profile_q5_scale() {
             }
         }
         for count in [1, 128] {
-            let mut times = [[0u128; 16]; 4];
-            for t in 0..20 {
-                for j in 0..4 {
-                    let mode = (t + j) % 4;
+            let mut times = [[0u128; 18]; 6];
+            for t in 0..24 {
+                for j in 0..6 {
+                    let mode = (t + j) % 6;
                     let start = Instant::now();
                     for i in 0..128 {
                         let offset = (i % count) * size;
@@ -1673,16 +1710,16 @@ fn profile_q5_scale() {
                         ));
                         black_box(&out);
                     }
-                    if t >= 4 {
-                        times[mode][t - 4] = start.elapsed().as_nanos() / 128;
+                    if t >= 6 {
+                        times[mode][t - 6] = start.elapsed().as_nanos() / 128;
                     }
                 }
             }
             let med = times.map(|mut v| {
                 v.sort_unstable();
-                (v[7] + v[8]) / 2
+                (v[8] + v[9]) / 2
             });
-            std::println!("q5_scale K={K} matrices={count} raw_fixed_blocks4_vector_ns={med:?}");
+            std::println!("q5_scale K={K} matrices={count} raw_fixed_blocks4_vector_headers_both_ns={med:?}");
         }
     }
     run::<8>();
