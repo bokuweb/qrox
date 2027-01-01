@@ -1570,6 +1570,74 @@ pub fn matvec_prefix<const N: usize, const STRIDE: usize>(
     true
 }
 
+// Convert two consecutive triples of half scales with one F16C instruction.
+// Keep each column's FMA chain in the original block order.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub fn unrolled_prefix(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]) -> bool {
+    use core::arch::x86_64::*;
+    let n = inputs.len() / 2;
+    if n == 0 || inputs.len() != 2 * n || n.checked_mul(out.len()) != Some(matrix.len()) {
+        return false;
+    }
+    if n % 2 != 0 {
+        return matvec_prefix::<2, 6>(matrix, inputs, out);
+    }
+    let (a, b) = inputs.split_at(n);
+    let half = |x: &Block| i16::from_le_bytes(x.scale);
+    for (row, dst) in matrix.chunks_exact(n).zip(out) {
+        // All three slices have n complete blocks. Each load reads exactly
+        // the 32 bytes of one values field and needs no alignment.
+        unsafe {
+            let mut acc = [_mm256_setzero_ps(); 2];
+            for ((w, x), y) in row
+                .chunks_exact(2)
+                .zip(a.chunks_exact(2))
+                .zip(b.chunks_exact(2))
+            {
+                let scales = _mm256_cvtph_ps(_mm_setr_epi16(
+                    half(&x[0]),
+                    half(&y[0]),
+                    half(&w[0]),
+                    0,
+                    half(&x[1]),
+                    half(&y[1]),
+                    half(&w[1]),
+                    0,
+                ));
+                let factors = _mm256_mul_ps(scales, _mm256_permute_ps::<0xaa>(scales));
+                for k in 0..2 {
+                    let v = _mm256_loadu_si256(w[k].values.as_ptr().cast());
+                    let correction = w[k].bias(v);
+                    for (i, block) in [&x[k], &y[k]].into_iter().enumerate() {
+                        let u = _mm256_xor_si256(
+                            _mm256_loadu_si256(block.values.as_ptr().cast()),
+                            _mm256_set1_epi8(-128),
+                        );
+                        let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, u, v));
+                        let f = _mm256_permutevar8x32_ps(
+                            factors,
+                            _mm256_set1_epi32((4 * k + i) as i32),
+                        );
+                        acc[i] = _mm256_fmadd_ps(dot, f, acc[i]);
+                    }
+                }
+            }
+            for (v, y) in acc.into_iter().zip(dst) {
+                let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                *y = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+            }
+        }
+    }
+    true
+}
+
 // Use unsigned |weight| and move its sign onto the signed activation.
 // A weight of -128 becomes unsigned 128. Negating an activation of -128
 // would overflow, so use the correction-based path for those inputs.
@@ -1828,6 +1896,12 @@ mod tests {
             assert!(packed::apply_prefix::<N>(&w, &packed, &mut b));
             #[cfg(target_arch = "x86_64")]
             if N == 2 {
+                let mut raw = std::vec![[17.; 6]; rows];
+                assert!(!unrolled_prefix(&w[1..], &x, &mut raw));
+                assert!(unrolled_prefix(&w, &x, &mut raw));
+                for (expected, actual) in a.iter().zip(raw) {
+                    assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+                }
                 let pairs: std::vec::Vec<_> = packed::dual(&x).collect();
                 let mut c = std::vec![[17.; 6]; rows];
                 assert!(packed::dual_prefix_rows::<1, true>(&w, &pairs, &mut c));

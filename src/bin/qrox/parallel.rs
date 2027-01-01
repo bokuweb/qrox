@@ -107,6 +107,7 @@ thread_local! {
     pub static GDN_ALIGN6: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static VERIFY_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(64)};
     pub static GDN_PAIR_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub static PREFIX_UNROLL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PREFIX_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PACK_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static GDN_PREFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1264,6 +1265,12 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
         )
     ))]
     if PACK_PREFIX.get() && w.len() >= 32768 && matches!(live, 2 | 3) {
+        #[cfg(target_arch = "x86_64")]
+        if PREFIX_UNROLL.get() {
+            let kernel = if live == 2 { q8::unrolled_prefix } else { q8::matvec_prefix::<3, 6> };
+            assert!(split(w, inputs, out, width, kernel));
+            return;
+        }
         if PREFIX_SCALES.get() {
             let kernel = if live == 2 { q8::scaled_prefix::<2> } else { q8::scaled_prefix::<3> };
             assert!(split(w, inputs, out, width, kernel));

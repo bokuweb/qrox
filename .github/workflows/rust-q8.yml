@@ -67,7 +67,7 @@ on:
         type: boolean
         default: false
       mtp_pair:
-        description: Pair test with mtp_ymm (add mtp_reads for scales or mtp_dual for direct gate output on EPYC)
+        description: Pair test with mtp_ymm (add mtp_reads for scales or mtp_dual for direct gate output, both for unrolled Q8 on EPYC)
         type: boolean
         default: false
       mtp_gap:

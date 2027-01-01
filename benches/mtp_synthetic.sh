@@ -67,7 +67,9 @@ trap 'rm -rf "$dir"' EXIT
   python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
   export QROX_THREADS=4 QROX_PREDICT=112 QROX_MMAP_Q8=1
   if [[ "$packed_prefix" == true ]]; then
-    if [[ "${MTP_DUAL:-false}" == true ]]; then
+    if [[ "${MTP_DUAL:-false}" == true && "${MTP_READS:-false}" == true ]]; then
+      export QROX_PREFIX_UNROLL=1
+    elif [[ "${MTP_DUAL:-false}" == true ]]; then
       export QROX_COMPARE_DIRECT_GATE2=1
     elif [[ "${MTP_READS:-false}" == true ]]; then
       export QROX_PREFIX_SCALES=1

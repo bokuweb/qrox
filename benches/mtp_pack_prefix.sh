@@ -15,7 +15,9 @@ export QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80 QROX_MTP_SPLIT=1 QROX_MTP_GRO
 export QROX_MTP_END=1 QROX_PROFILE_GDN_PAIR=1 QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-32768} QROX_GDN_PREFIX=1
 export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_DRAFT_TRACE=1
+export QROX_PREFIX_UNROLL=${QROX_PREFIX_UNROLL:-0}
 export QROX_PREFIX_SCALES=${QROX_PREFIX_SCALES:-0}
+[[ $QROX_PREFIX_UNROLL == [01] ]] || exit 2
 [[ $QROX_PREFIX_SCALES == [01] ]] || exit 2
 export QROX_PACK_PREFIX=0,0,1,1,0,1,0,0,1
 if [[ ${QROX_REVERSE:-0} == 1 ]]; then export QROX_PACK_PREFIX=0,1,0,0,1,0,1,1,0; fi
@@ -36,6 +38,7 @@ BEGIN {split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_
     if ($1 !~ /^fuse_gate2_calls=[1-9]/ || $2!="direct=" (gates[++gate] ? "true":"false")) bad=1
 }
 /^pack_prefix=/ {if ($0!="pack_prefix=" (modes[++round] ? "true":"false")) bad=1}
+/^prefix_unroll=/ {if ($0!="prefix_unroll=" (modes[++ur] && ENVIRON["QROX_PREFIX_UNROLL"]+0 ? "true":"false")) bad=1}
 /^prefix_scales=/ {if ($0!="prefix_scales=" (modes[++sc] && ENVIRON["QROX_PREFIX_SCALES"]+0 ? "true":"false")) bad=1}
 /^seq=0 ids=/ {if (++n==1) ref=$0; if ($0!=ref) bad=1}
 /^gdn_pair_rows=/ {
@@ -43,8 +46,8 @@ BEGIN {split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_
     if (!i[2] || !o[2] || d[2]!=i[2]+o[2]) bad=1
     pairs++
 }
-END {exit (ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 && share!=9) || (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && gate!=9) || bad || n!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
+END {exit (ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 && share!=9) || (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && gate!=9) || bad || n!=9 || ur!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
     echo "greedy IDs, run order or direct GDN calls differ" >&2
     exit 1
 }
-grep -E '^(mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"
+grep -E '^(mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_unroll=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"
