@@ -16,6 +16,18 @@ export QROX_MTP_DRAFT=2 QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80
 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1 QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_ADAPT_ROWS=0 QROX_MTP_SHADOW=0
 # Warm up A. Reverse order in each pair of triples.
+case ${QROX_JOINT_MODE:-scan} in
+    scan) floor=0 ;;
+    floor|live-floor)
+        floor=1
+        export QROX_DRAFT_TRACE=1 QROX_MTP_FIRST_PCT='' QROX_MTP_PAIR_BANDS=''
+        if [[ $QROX_JOINT_MODE == live-floor ]]; then
+            export QROX_MTP_DRAFT=5 QROX_MTP_DRAFT_RUN=1 QROX_MTP_LIVE_RUN=1
+        else
+            export QROX_MTP_DRAFT_RUN=0 QROX_MTP_LIVE_RUN=0
+        fi ;;
+    *) exit 2 ;;
+esac
 order=(A A B C C B A C A B B A C)
 export QROX_THREADS='' QROX_MTP_COARSE_ROWS='' QROX_MTP_CLUSTER='' QROX_MTP_JOINT_SCAN=''
 for mode in "${order[@]}"; do
@@ -25,6 +37,14 @@ for mode in "${order[@]}"; do
         C) rows=248320 cluster=0 joint=0 ;;
     esac
     sep=${QROX_THREADS:+,}
+    if ((floor)); then
+        rows=32768 cluster=1 joint=1
+        pct=0 bands=0
+        if [[ $mode == B ]]; then pct=50; fi
+        if [[ $mode == C ]]; then bands=1; fi
+        QROX_MTP_FIRST_PCT+=$sep$pct
+        QROX_MTP_PAIR_BANDS+=$sep$bands
+    fi
     QROX_THREADS+=$sep$threads
     QROX_MTP_COARSE_ROWS+=$sep$rows
     QROX_MTP_CLUSTER+=$sep$cluster
@@ -32,8 +52,24 @@ for mode in "${order[@]}"; do
 done
 "${CARGO_TARGET_DIR:-target}/release/qrox" "$model" --generate "$prompt" >"$work/run"
 bash benches/check_greedy.sh "$work/run"
-awk -v order="${order[*]}" '
+awk -v test_floor="$floor" -v cap="$QROX_MTP_DRAFT" -v order="${order[*]}" '
 BEGIN { n=split(order, modes, " "); FS="[ =]+" }
+/^mtp_live_run=/ { live=$2 }
+/^mtp_draft=/ { draft=$2 }
+/^mtp_draft_run=/ { run=$2 }
+/^mtp_first_pct=/ { pct=$2 }
+/^mtp_pair_bands=/ { bands=$2 }
+/^mtp_first_bypassed=/ { skipped=$2 }
+/^mtp_bypass_proposal_ms=/ { scalar=$4 }
+/^mtp_depth=/ { for (j=1;j<NF;j++) if ($j=="target_ms") target+=$(j+1) }
+/^mtp_first_score=/ && test_floor {
+    if ($4!~/^[01]$/ || $6!~/^[01]$/ || $8<1 || $8>cap+1 || (($4 || !$6) && $8!=1)) exit 1
+    traced++
+    bypass+=$4
+    lost+=$4*$6
+    misses+=(!$4 && !$6)
+    accepted+=$8-1
+}
 /^mtp_joint_scan=/ { joint=$2 }
 /^mtp_cluster=/ { cluster=$2 }
 /^mtp_coarse_prefix_rows=/ { prefix=$2 }
@@ -44,10 +80,22 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
 /^seq=0 ids=/ {
     mode=modes[++i]
     if (i==1) { ref=$0; base=acceptance; base_rows=rows }
-    if ($0!=ref || (mode!="C" && (base!=acceptance || base_rows!=rows))) exit 1
-    if (joint!=(mode=="B"?"true":"false") || cluster!=(mode=="C"?"false":"true")) exit 1
-    if (prefix!=(mode=="C"?248320:32768) || head<=0 || tps<=0 || calls<=0 || faults=="") exit 1
-    if (i>1) print mode, "rows=" rows, "head_ms=" head, "calls=" calls, "major=" faults, "tok/s=" tps
+    if ($0!=ref || head<=0 || tps<=0 || calls<=0 || faults=="") exit 1
+    extra=""
+    if (test_floor) {
+        if (joint!="true" || cluster!="true" || prefix!=32768 || draft!=cap) exit 1
+        if ((cap==5 && (run!="true" || live!="true")) || (cap==2 && (run=="true" || live=="true"))) exit 1
+        if (pct=="" || pct!=(mode=="B"?50:0) || bands!=(mode=="C"?"true":"false")) exit 1
+        if (traced!=calls || skipped=="" || skipped!=bypass+0 || scalar=="" || target<=0) exit 1
+        extra="bypass=" skipped " lost=" lost " misses=" misses " accepted=" accepted " target_ms=" target " scalar_ms=" scalar
+    } else {
+        if (mode!="C" && (base!=acceptance || base_rows!=rows)) exit 1
+        if (joint!=(mode=="B"?"true":"false") || cluster!=(mode=="C"?"false":"true")) exit 1
+        if (prefix!=(mode=="C"?248320:32768)) exit 1
+    }
+    if (i>1) print mode, "rows=" rows, "head_ms=" head, "calls=" calls, "major=" faults, "tok/s=" tps, extra
+    traced=bypass=lost=misses=accepted=target=0
+    draft=run=pct=bands=skipped=scalar=""
     joint=cluster=prefix=rows=head=calls=faults=tps=acceptance=""
 }
 END { if (i!=n) exit 1 }

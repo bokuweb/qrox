@@ -3612,3 +3612,33 @@ AMDは未測定で既定は無効。
 RAYON_NUM_THREADS=4 RUSTFLAGS='-C target-cpu=native' QROX_Q8_OUTPUT="$head_q8" \
 cargo test --release --locked --bin qrox profile_history_window -- --ignored --nocapture
 ```
+
+### First candidate bypass with a joint shortlist
+
+M1 Pro, real UD-Q6_K, four threads, greedy, QROX_Q8_EVEN=1. Run
+`QROX_Q8_EVEN=1 QROX_JOINT_MODE=floor bash benches/mtp_joint.sh "$model" profiles/m1-qwen4/story.ids profiles/m1-qwen4/story-q6-greedy80.ids`
+or use live-floor for cap 5 with live projection. A verifies every proposal,
+B bypasses below 50% first score, C uses adaptive pair bands. All use
+32768 prefix rows plus cluster. One A warmup then ABCCBACABBAC.
+Medians across four runs per setting. Lost counts bypasses where scalar
+decode agreed with the proposal. Misses count failed first guesses that
+still paid verification cost. Times sum over one generated sequence.
+
+| prompt / cap | mode | tok/s | bypass | lost | misses | accepted drafts | target ms | scalar ms | major faults |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| library 64 / 2 | A | 16.16 | 0 | 0 | 21 | 22 | 3382 | 0 | 1 |
+| | B | 17.29 | 16 | 2 | 9 | 20 | 2232 | 1035 | 0 |
+| | C | 15.50 | 30 | 10 | 5 | 15 | 1716 | 2022 | 652 |
+| story 80 / 2 | A | 21.64 | 0 | 0 | 10 | 38 | 3181 | 0 | 6.5 |
+| | B | 22.63 | 5 | 2 | 7 | 37 | 2775 | 292 | 0.5 |
+| | C | 20.95 | 13 | 9 | 7 | 33 | 2593 | 770 | 26 |
+| story 80 / 5 live | A | 23.12 | 0 | 0 | 9 | 40 | 2970 | 0 | 0 |
+| | B | 20.54 | 6 | 3 | 7 | 37 | 2996 | 398 | 0 |
+| | C | 19.72 | 13 | 9 | 6 | 35 | 2584 | 805 | 0 |
+
+All 13 outputs per sweep matched the respective reference. Story uses
+llama.cpp. Library uses local qrox serial IDs because it diverges from
+llama.cpp at token five with this rounding mode. Paging confounds cap 2.
+At cap 5 the floor cost three accepted drafts and increased scalar time
+without reducing median verification time. Keep bypass opt-in. These two
+prompts do not establish an AMD speedup.
