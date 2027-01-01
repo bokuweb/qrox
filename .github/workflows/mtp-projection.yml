@@ -155,7 +155,7 @@ jobs:
           QROX_MTP_PREP_ITERS=30000 cargo test --release --locked --bin qrox shared_input_matches_materialized_columns -- --nocapture
           cargo run --locked --release --no-default-features --example mtp_projection
       - name: Compare warmed single-sequence synthetic decode on AMD
-        if: ${{ !inputs.single_head }}
+        if: ${{ !inputs.single_head && !inputs.live_extension }}
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
             if [[ "${{ inputs.compact_reject }}" == true ]]; then

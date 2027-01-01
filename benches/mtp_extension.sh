@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run from the repository root in a clean shell. Default: warmup + ABC/BCA/CAB.
 # QROX_COMPARE_RUN=1 or live: warm both variants then ABBA/ABBA.
+# live-depth: compare all three thresholds with live kernels enabled.
 set -euo pipefail
 case ${1:?story or variable} in
     story) export QROX_PREDICT=80 QROX_Q8_EVEN=1; ref=story-q6-greedy80 ;;
@@ -11,11 +12,13 @@ dir=profiles/m1-qwen4
 reference=$dir/$ref.ids
 mode=${QROX_COMPARE_RUN:-0}
 schedule=0,1,0,1,1,0,0,1,1,0
-case $mode in 0|1|live) ;; *) exit 2 ;; esac
+case $mode in 0|1|live|live-depth) ;; *) exit 2 ;; esac
 export QROX_MTP_PREFIX_PCT=95,95,85,65,85,65,95,65,95,85
 export QROX_MTP_KEEP_PCT=80,80,80,55,80,55,80,55,80,80
 export QROX_MTP_DRAFT_RUN=0,0,0,0,0,0,0,0,0,0
-if [[ $mode != 0 ]]; then
+if [[ $mode == live-depth ]]; then
+    schedule=1,1,1,1,1,1,1,1,1,1
+elif [[ $mode != 0 ]]; then
     export QROX_MTP_PREFIX_PCT=95,95,95,95,95,95,95,95,95,95
     export QROX_MTP_KEEP_PCT=80,80,80,80,80,80,80,80,80,80
     export QROX_MTP_DRAFT_RUN=$schedule
@@ -41,7 +44,7 @@ else
         sed -n "s/^seq=0 ids=\[\(.*\)\]$/\1/p" "$tmp/serial" | tr -d , >"$reference"
         [[ -s $reference ]] || exit 1
     fi
-    if [[ $mode == live ]]; then
+    if [[ $mode == live* ]]; then
         for opt in LIVE_GDN LIVE_QSA LIVE_MIX LIVE_COLUMNS LIVE_ROUTER LIVE_PLE \
                    GDN_PREFIX BORROW_PAIR FUSE_GATE2 MTP_TRIM_INPUTS; do
             export "QROX_$opt=$schedule"
@@ -97,7 +100,7 @@ NR==FNR { for(i=1;i<=NF;i++) ref[++n]=$i; next }
     tail=count-1-committed
     if (a+calls!=committed || tail<0 || tail>1 || b<a || field("mtp_coarse_columns")<b)
         fail("accounting: calls=" calls " accepted=" a " committed=" committed " proposals=" b " scored=" field("mtp_coarse_columns"))
-    if (mode=="live") {
+    if (mode=="live" || mode=="live-depth") {
         want=v[r]?"true":"false"
         if (mix!=want || router!=want || ple!=want || (skipped>0)!=v[r]) fail("live schedule")
         mix=router=ple=""

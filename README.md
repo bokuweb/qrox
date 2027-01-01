@@ -6,6 +6,8 @@ Qwen4 の Rust 単独生成（`--generate`）では、AMD AVX-512 VNNI で `QROX
 
 上記のAMD自動設定では、[Expert 選択と埋め込みの射影](profiles/q6-c8a-budget.md#epycでの併用と短いgdn射影)も2位置に絞る。以前の自動設定と比較するには `QROX_LIVE_ROUTER=0 QROX_LIVE_PLE=0` を追加する。どちらか一方を明示すると、もう一方は無効になる。MTP 自体は明示指定が必要。
 
+Q6 の下書き上限5でも、短い候補列の余分な計算を省く[実験設定](profiles/m1-qwen4/q6-mtp.md#5候補のうち必要な位置だけを検証する)を追加した。`QROX_MTP_DRAFT=5 QROX_MTP_COARSE=2 QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80 QROX_MTP_DRAFT_RUN=1 QROX_MTP_LIVE_RUN=1` を使用する。M1 Pro の英語1例では既存の上限1とほぼ同速で、JSON転記では上限5の従来設定より遅かった。既定は無効。
+
 macOS arm64 でも Q6・4スレッド・`QROX_MTP_COARSE=2` で、候補上限が1または2なら、検証に必要な2〜3位置を自動選択する。AMD と Mac の Q6 自動設定では、未使用位置のトークン埋め込みと N-gram の読み出しも省く。`QROX_MTP_TRIM_INPUTS=0` で入力の省略だけを解除できる。[1候補の実測](profiles/m1-qwen4/q6-mtp.md#固定1候補の自動設定と入力の省略)と[最大2候補の実測](profiles/m1-qwen4/q6-mtp.md#最大2候補の自動設定)。
 
 Nano 95B の AVX-512 対応 CPU での 8 並列には [`qrox "$MODEL" --nano-parallel 8`](profiles/nano.md#dot16実験用--nano-parallel-8-で既定オン) を使う。Rust の DOT16 と Expert キューを併用する。llama-server を直接 `--no-repack` で起動すると DOT16 は動かない。従来の 8 枠設定は `QROX_NANO_DOT16=0` で比較できる。
