@@ -42,6 +42,10 @@ on:
         description: Compare GFNI Q6 down projection on mixed MTP decode
         type: boolean
         default: false
+      fixed_rows:
+        description: Compare fixed-width Q8 projections on mixed Q6/Q5 MTP decode
+        type: boolean
+        default: false
       wide_rows:
         description: Compare two-row ZMM projections on mixed Q6/Q5 MTP decode
         type: boolean
@@ -145,6 +149,12 @@ jobs:
           if [[ "${{ inputs.gfni_down }}" == true ]]; then
             grep -qw gfni /proc/cpuinfo || exit 0
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_GFNI_DOWN=1
+            MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
+            exit 0
+          fi
+          if [[ "${{ inputs.fixed_rows }}" == true ]]; then
+            export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_SIGN_ROWS=1 QROX_SIGN_MODE=64
+            cargo test --release --locked --lib fixed_pair_matches_dynamic_projection | grep 'fixed_pair_matches_dynamic_projection .* ok'
             MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
             exit 0
           fi

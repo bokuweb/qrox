@@ -1746,6 +1746,49 @@ pub fn matvec_prefix<const N: usize, const STRIDE: usize>(
     true
 }
 
+// Keep the raw GGUF layout and the original reduction order. Qwen4 GDN
+// has 64 Q8 blocks per input row and 128 per output projection row.
+pub fn pair_prefix_fixed(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]) -> bool {
+    #[inline(always)]
+    fn project<const B: usize>(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]) -> bool {
+        let (weights, tail) = matrix.as_chunks::<B>();
+        if !tail.is_empty() || weights.len() != out.len() || inputs.len() != 2 * B {
+            return false;
+        }
+        for (row, dst) in weights.iter().zip(out) {
+            rows::<2>(inputs, row, &mut dst[..2]);
+        }
+        true
+    }
+    match inputs.len() {
+        128 => project::<64>(matrix, inputs, out),
+        256 => project::<128>(matrix, inputs, out),
+        _ => matvec_prefix::<2, 6>(matrix, inputs, out),
+    }
+}
+
+#[test]
+fn fixed_pair_matches_dynamic_projection() {
+    extern crate std;
+    for width in [5, 64, 128] {
+        let blocks: std::vec::Vec<_> = (0..9 * width)
+            .map(|i| Block {
+                scale: (0x3000 + (i % 1024) as u16).to_le_bytes(),
+                values: core::array::from_fn(|k| (i * 37 + k * 13) as i8),
+            })
+            .collect();
+        let (x, w) = blocks.split_at(2 * width);
+        let mut expected = [[17.; 6]; 7];
+        let mut actual = expected;
+        assert!(matvec_prefix::<2, 6>(w, x, &mut expected));
+        assert!(!pair_prefix_fixed(&w[1..], x, &mut actual));
+        assert!(!pair_prefix_fixed(&w[width..], x, &mut actual));
+        assert_eq!(actual, [[17.; 6]; 7]);
+        assert!(pair_prefix_fixed(w, x, &mut actual));
+        assert_eq!(actual.map(|r| r.map(f32::to_bits)), expected.map(|r| r.map(f32::to_bits)));
+    }
+}
+
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512vnni",
