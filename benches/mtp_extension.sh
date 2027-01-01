@@ -63,18 +63,21 @@ function field(key, i) {
 }
 BEGIN {
     split(schedule,v,","); split(run,u,","); split(prefix,p,","); split(keep,k,",")
-    print "round policy calls scored accepted proposed rejects proposal_ms target_ms logits_ms recovery_ms major cpu_ms decode_ms tok/s"
+    print "round policy calls scored accepted proposed rejects proposal_ms target_ms logits_ms recovery_ms major cpu_ms decode_ms tok/s skipped_inputs serial_tail"
 }
 NR==FNR { for(i=1;i<=NF;i++) ref[++n]=$i; next }
+/^live_mix=/ { mix=field("live_mix"); router=field("live_router") }
+/^ple_parallel=/ { ple=field("live_ple") }
 /^mtp_prefix_pct=/ {
     r++
     if (r!=done+1 || field("mtp_prefix_pct")!=p[r]) fail("unexpected schedule")
     a=b=c=d=e=f=g=h=checks=enabled=skipped=0
 }
-/^mtp_skipped_inputs=/ { skipped=1 }
+/^mtp_skipped_inputs=/ { skipped=field("mtp_skipped_inputs")+0 }
 /^mtp_draft_run=true$/ { enabled=1 }
 /^mtp_keep_pct=/ { if(field("mtp_keep_pct")!=k[r]) fail("keep"); checks++ }
 /^usage=decode / { major=field("major"); cpu=field("cpu_ms"); checks++ }
+/^mtp_committed=/ { committed=field("mtp_committed"); checks++ }
 /^mtp_calls=/ { calls=field("mtp_calls"); checks++ }
 /^mtp_outcome=/ {
     a+=field("accepted"); b+=field("proposed"); c+=field("calls")
@@ -89,10 +92,17 @@ NR==FNR { for(i=1;i<=NF;i++) ref[++n]=$i; next }
     checks++
 }
 /^mtp_coarse_columns=/ {
-    if (enabled!=u[r] || checks!=5 || c!=calls || r!=done+1) fail("incomplete")
-    if (a+calls!=count-1 || b<a || field("mtp_coarse_columns")<b) fail("accounting")
-    if (mode=="live" && skipped!=v[r]) fail("live schedule")
-    print r,p[r] "/" k[r] (enabled?"+run":"") (skipped?"+live":""),calls,field("mtp_coarse_columns"),a,b,d,e,f,g,h,major,cpu,ms,rate
+    if (enabled!=u[r] || checks!=6 || c!=calls || r!=done+1) fail("incomplete")
+    # With one final position left there is no room for a speculative pair.
+    tail=count-1-committed
+    if (a+calls!=committed || tail<0 || tail>1 || b<a || field("mtp_coarse_columns")<b)
+        fail("accounting: calls=" calls " accepted=" a " committed=" committed " proposals=" b " scored=" field("mtp_coarse_columns"))
+    if (mode=="live") {
+        want=v[r]?"true":"false"
+        if (mix!=want || router!=want || ple!=want || (skipped>0)!=v[r]) fail("live schedule")
+        mix=router=ple=""
+    }
+    print r,p[r] "/" k[r] (enabled?"+run":"") (skipped?"+live":""),calls,field("mtp_coarse_columns"),a,b,d,e,f,g,h,major,cpu,ms,rate,skipped,tail
     done=r
 }
 END { if (!bad && (r!=10 || done!=10)) fail("truncated") }

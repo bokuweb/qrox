@@ -3451,3 +3451,36 @@ for input in story variable; do
     QROX_THREADS=4 QROX_COMPARE_RUN=1 bash benches/mtp_extension.sh "$input" "$model_q6"
 done
 ```
+
+### 5候補のうち必要な位置だけを検証する
+
+Q6で上限5、prefix 95、keep 80、coarse 2、DRAFT_RUN有効時にも、
+短い下書きには従来の1〜2候補用の経路を適用できるようにした。
+`QROX_MTP_LIVE_RUN=1` で有効化。既定は無効。個別スイッチや
+TRIM_SUFFIXの指定があるときは自動設定を行わない。
+起動ログの `mtp_live_run=true` で設定を確認できる。
+
+M1 Pro 4スレッド、実モデル。両方を1回ずつウォームアップし、
+無効・有効・有効・無効を2セット、各4回の中央値。各行で下書き、
+検証回数、採択数は同じ。20回すべて標準版の保存済み生成IDと一致。
+
+|入力|採択/提案|検証回数|省略した入力位置|本体検証 ms|復元 ms|decode CPU秒|tok/s|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|story 9→80|40/49|39|143|4906→3124|84→13|17.13→10.87|14.54→22.07|
+|variable 97→64|52/52|11|3|1820→2073|0.40→0.42|6.68→6.83|29.55→26.94|
+
+variableの順序を反転して各8回追加したところ、29.06→27.13 tok/s、
+CPU秒6.74→6.73、major faults中央値0→143.5。追加分もウォームアップを
+含む18回で64 ID一致。長い下書きをほぼ全採択する入力には効果を確認できず。
+storyの1.52倍は同じqroxでの設定比較。
+
+```sh
+for input in story variable; do
+    QROX_THREADS=4 QROX_COMPARE_RUN=live bash benches/mtp_extension.sh "$input" "$model_q6"
+done
+```
+
+別試行でstoryを通常生成、上限1、上限2、上限5の順に各4回実行。
+各初回を除く中央値は17.315、24.332、22.436、24.527 tok/s。
+全16回で80 ID一致。上限5は新設定、上限1はprefixとkeep指定なし。
+最速の既存設定との差は約0.8%で、試行順の影響もあり優位性は未確定。

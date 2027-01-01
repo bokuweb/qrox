@@ -433,6 +433,47 @@ fn mac_live_pair_requires_the_measured_configuration() {
     assert!(!mac_live_pair(&[4], &[0, 1], true));
 }
 
+// Variable-depth verification can use the same short-prefix kernels as
+// fixed pairs. Keep this experiment separate from the fixed-depth defaults.
+fn live_run_default(
+    drafts: &[usize],
+    adaptive: &[bool],
+    bits: usize,
+    configured: impl Fn(&str) -> bool,
+) -> bool {
+    drafts == [5]
+        && adaptive == [false]
+        && bits == 2
+        && !LIVE_OPTIONS
+            .into_iter()
+            .chain([
+                "QROX_LIVE_ROUTER",
+                "QROX_LIVE_PLE",
+                "QROX_GDN_PREFIX",
+                "QROX_BORROW_PAIR",
+                "QROX_FUSE_GATE2",
+                "QROX_MTP_TRIM_INPUTS",
+                "QROX_TRIM_SUFFIX",
+            ])
+            .any(configured)
+}
+
+#[test]
+fn live_run_respects_explicit_overrides() {
+    assert!(live_run_default(&[5], &[false], 2, |_| false));
+    for key in [
+        "QROX_LIVE_MIX",
+        "QROX_LIVE_PLE",
+        "QROX_MTP_TRIM_INPUTS",
+        "QROX_TRIM_SUFFIX",
+    ] {
+        assert!(!live_run_default(&[5], &[false], 2, |k| k == key));
+    }
+    assert!(!live_run_default(&[5, 1], &[false], 2, |_| false));
+    assert!(!live_run_default(&[5], &[true], 2, |_| false));
+    assert!(!live_run_default(&[5], &[false], 1, |_| false));
+}
+
 // An explicit switch keeps all other switches at their historical defaults.
 fn live_default(
     profiled_cpu: bool,
@@ -1373,13 +1414,27 @@ pub fn run(
     let mut idx = Index::scan(r)?;
     let mac_pair = cfg!(all(target_os = "macos", target_arch = "aarch64"))
         && mac_live_pair(&threads, &mtp_draft, idx.q6_embedding());
-    let live = live_default(
-        (NATIVE_VNNI && fixed_default == "1" || mac_pair) && mtp_backoff == [false],
-        &mtp_draft,
-        &adaptive_mtp,
-        mtp_coarse,
-        |k| std::env::var_os(k).is_some(),
-    );
+    let live_run = flags("QROX_MTP_LIVE_RUN", "0")? == [true]
+        && idx.q6_embedding()
+        && mtp_draft_run == [true]
+        && prefix_pct == [95]
+        && keep_pct == [80]
+        && mtp_backoff == [false]
+        && live_run_default(&mtp_draft, &adaptive_mtp, mtp_coarse, |k| {
+            std::env::var_os(k).is_some()
+        });
+    let live = if live_run {
+        println!("mtp_live_run=true");
+        "1"
+    } else {
+        live_default(
+            (NATIVE_VNNI && fixed_default == "1" || mac_pair) && mtp_backoff == [false],
+            &mtp_draft,
+            &adaptive_mtp,
+            mtp_coarse,
+            |k| std::env::var_os(k).is_some(),
+        )
+    };
     let [live_gdn, live_qsa, live_mix, live_columns] = LIVE_OPTIONS.map(|k| flags(k, live));
     let (live_gdn, live_qsa, live_mix, live_columns) =
         (live_gdn?, live_qsa?, live_mix?, live_columns?);
