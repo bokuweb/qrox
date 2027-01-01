@@ -1122,7 +1122,7 @@ QROX_MTP_COARSE_ROWS=32768 QROX_COMPARE_KEEP_PCT=6 \
 #### 72番目の出力を層別に追跡
 
 ```bash
-{ cat "$p/story.ids"; cut -d' ' -f1-71 "$p/story-q6-greedy80.ids"; } > step80.ids
+{ cat "$p/story.ids"; cut -d' ' -f1-71 "$p/story-q6-greedy80.ids"; } | paste -sd' ' - > step80.ids
 QROX_REFERENCE_PREFILL=9 QROX_REFERENCE_FLASH=auto QROX_ISOLATE_LAYERS=1 \
   "$LLAMA_RESIDUAL" "$model" step80.bin 0 < step80.ids
 for even in 0 1; do
@@ -1617,3 +1617,36 @@ Rust通常生成の64個と一致した。採択16→19、検証46→43。
 生成速度の範囲はAが4.04〜11.04、Bが4.53〜11.82 tok/s。
 時間短縮の判定から除外する。2例とも採択数は増えたが、
 日本語全般での改善や標準との精度一致は確認できていない。
+
+### Q8の逆数と日本語の分岐
+
+`QROX_Q8_EVEN=1 QROX_Q8_DIRECT=1` はQ8_0の逆数をAVX版と同じ
+`127 / max` で計算する。従来の偶数丸めはNEON版と同じ
+`1 / (max / 127)`。既定は変更しない。EPYC 9V74での
+[合成測定](https://github.com/bokuweb/qrox/actions/runs/53071873414) は
+従来5.98、新方式5.89、5.83、従来6.02 ns/32要素。生成速度は未測定。
+
+M1 ProのQ6実モデルで、標準CPU版に正解列を分岐直前まで逐次入力し、
+Rust側では同じ列を一括入力した。表は最終層の最終位置の相対L2。
+累積列の括弧は予測ID。層別では各層に標準版の入力を渡した。
+
+|例と対象位置|丸め|累積|層別|
+|---|---|---:|---:|
+|library 5|既定|0.098185 (96450)|0.004189|
+|library 5|偶数|0.085355 (95879)|0.003851|
+|library 5|偶数＋直接除算|0.092905 (96450)|0.003851|
+|bakery 6|既定|0.094132 (73175)|0.005330|
+|bakery 6|偶数|0.130414 (96285)|0.005330|
+|bakery 6|偶数＋直接除算|0.127804 (73175)|0.005330|
+
+層別は全条件で標準の96450、73175に一致。累積の相対L2が小さくても
+先頭候補が一致するとは限らない。直接除算のRust通常生成はlibraryで8個目、
+bakeryで5個目に分岐した。bakeryの表では既に5個目まで正解を与えている。
+以下の出力先は毎回新規ディレクトリを指定する。全層の中間値はローカル専用。
+
+```bash
+p=profiles/m1-qwen4
+export LLAMA_RESIDUAL QROX_BIN QROX_THREADS=4
+bash benches/mtp_divergence.sh "$model_q6" "$p/library.ids" "$p/library-q6-greedy.ids" 5 build/library5
+bash benches/mtp_divergence.sh "$model_q6" "$p/bakery.ids" "$p/bakery-q6-greedy.ids" 6 build/bakery6
+```
