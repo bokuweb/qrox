@@ -2,6 +2,10 @@ name: MTP shared token projection
 on:
   workflow_dispatch:
     inputs:
+      q8_bias:
+        description: Compare signed half-step Q8 rounding with remainder masks on EPYC
+        type: boolean
+        default: false
       pair_planes:
         description: Compare 64-byte aligned Q8 pairs with compact pairs and raw inputs
         type: boolean
@@ -73,6 +77,14 @@ jobs:
         run: |
           if [[ "${{ inputs.shifted_draft }}" == true && "${{ inputs.low_window }}" != true ]]; then exit 2; fi
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.q8_bias }}" == true ]]; then
+            if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
+              cargo test --release --locked --bin qrox -- --include-ignored --nocapture --test-threads=1 biased_rounding_matches_scalar_q8 signed_remainder_matches_scalar_q8 profile_even_block
+            else
+              echo "::notice::Q8 rounding requires AMD EPYC with AVX-512 VNNI"
+            fi
+            exit 0
+          fi
           if [[ "${{ inputs.pair_planes }}" == true ]]; then
             set -o pipefail
             if ! grep -qw avx512_vnni /proc/cpuinfo; then
@@ -174,7 +186,9 @@ jobs:
         if: ${{ !inputs.pair_planes && !inputs.single_head && !inputs.live_extension }}
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
-            if [[ "${{ inputs.compact_reject }}" == true ]]; then
+            if [[ "${{ inputs.q8_bias }}" == true ]]; then
+              export QROX_COMPARE_Q8_BIAS=1
+            elif [[ "${{ inputs.compact_reject }}" == true ]]; then
               export QROX_COMPARE_COMPACT_REJECT=1
             elif [[ "$QROX_SIGN_MODE" != 0 ]]; then
               export QROX_COMPARE_SIGN_ROWS=1

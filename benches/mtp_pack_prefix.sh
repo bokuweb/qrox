@@ -54,6 +54,8 @@ elif [[ ${QROX_COMPARE_Q6_ROWS:-0} == 1 ]]; then
   export QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_COMPACT_REJECT:-0} == 1 ]]; then
   export QROX_MTP_REJECT_HEAD=1 QROX_MTP_COMPACT_REJECT=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
+elif [[ ${QROX_COMPARE_Q8_BIAS:-0} == 1 ]]; then
+  export QROX_Q8_BIAS=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_SIGN_ROWS:-0} == 1 ]]; then
   sign_mode=${QROX_SIGN_MODE:-12}
   [[ $sign_mode == 11 || $sign_mode == 12 || $sign_mode == 14 || $sign_mode == 32 || $sign_mode == 52 || $sign_mode == 64 || $sign_mode == 524 || $sign_mode == 534 || $sign_mode == 544 ]] || exit 2
@@ -92,6 +94,10 @@ BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["Q
     split($3, down_p, "=")
     enabled_p=modes_p[++npk]+0
     if ($1!="q6_gfni_packed=" (enabled_p ? "true":"false") || (gate_p[2]+0>0)!=enabled_p || (down_p[2]+0>0)!=enabled_p) bad=1
+}
+/^q8_bias=/ && ENVIRON["QROX_COMPARE_Q8_BIAS"]==1 {
+    split(ENVIRON["QROX_Q8_BIAS"], bias_modes, ",")
+    if ($1!="q8_bias=" (bias_modes[++nbias]+0 ? "true":"false")) bad=1
 }
 /^q6_tuned_triple=/ && ENVIRON["QROX_COMPARE_TRIPLE"]==1 {
     split(ENVIRON["QROX_Q6_TRIPLE"], triple_modes, ",")
@@ -205,6 +211,7 @@ BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["Q
     pairs++
 }
 END {
+    if (ENVIRON["QROX_COMPARE_Q8_BIAS"]==1 && nbias!=9) bad=1
     if (ENVIRON["QROX_COMPARE_SINGLE45"]==1 && n45!=9) bad=1
     if (ENVIRON["QROX_COMPARE_TRIPLE"]==1 && (ntriple!=9 || nwide!=9)) bad=1
     if (ENVIRON["QROX_COMPARE_GFNI_PACKED"]==1 && npk!=9) bad=1
@@ -232,4 +239,4 @@ END {
 if [[ ${QROX_COMPARE_LOW_WINDOW:-0} == 1 ]]; then
     awk -f benches/mtp_first_stats.awk "$log"
 fi
-grep -E '^(q6_align_pair=|q6_ahead_pair=|q6_scale_pair=|q6_tuned_pair=|q6_gfni_packed=|mtp_expert_width=|q6_tuned_triple=|gdn_borrow_z=|gdn_conv3_calls=|mtp_compact_reject=|reject_head_calls=|mtp_low_window=|mtp_depth=|mtp_expert_traffic_calls=|mtp_outcome=|gdn_join_ba=|mtp_single_window=|mtp_single_pairs=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_unroll=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"
+grep -E '^(q8_bias=|q6_align_pair=|q6_ahead_pair=|q6_scale_pair=|q6_tuned_pair=|q6_gfni_packed=|mtp_expert_width=|q6_tuned_triple=|gdn_borrow_z=|gdn_conv3_calls=|mtp_compact_reject=|reject_head_calls=|mtp_low_window=|mtp_depth=|mtp_expert_traffic_calls=|mtp_outcome=|gdn_join_ba=|mtp_single_window=|mtp_single_pairs=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_unroll=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"

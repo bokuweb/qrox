@@ -822,6 +822,10 @@ pub fn run(
     let rms4 = flags("QROX_HC_RMS4", "0")?;
     let hc_sigmoid = flags("QROX_HC_SIGMOID", "0")?;
     let simd_silu = flags("QROX_SIMD_SILU", "0")?;
+    let q8_bias = flags("QROX_Q8_BIAS", "0")?;
+    if q8_bias.contains(&true) && (even || !NATIVE_VNNI) {
+        return Err(invalid());
+    }
     let simd_quant = flags(
         "QROX_SIMD_QUANT",
         if NATIVE_VNNI || cfg!(target_arch = "aarch64") {
@@ -1915,6 +1919,11 @@ pub fn run(
         let prompt_buffer = reuse_outputs.then(crate::moe::PromptBuffer::default);
         println!("share_q45={share} reuse_outputs={reuse_outputs} reuse_groups={reuse_groups} borrow_inputs={borrow_inputs}");
         let simd = simd_quant[round % simd_quant.len()];
+        let bias = q8_bias[round % q8_bias.len()];
+        if bias && !simd {
+            return Err(invalid());
+        }
+        println!("q8_bias={bias}");
         let sigmoid = crate::silu::AVAILABLE && hc_sigmoid[round % hc_sigmoid.len()];
         println!("hc_sigmoid={sigmoid}");
         let silu = crate::silu::AVAILABLE && simd_silu[round % simd_silu.len()];
@@ -2043,6 +2052,7 @@ pub fn run(
             crate::silu::HC.set(sigmoid);
             crate::silu::SIMD.set(silu);
             crate::shared::SIMD_QUANT.set(simd);
+            crate::shared::Q8_BIAS.set(bias);
             crate::shared::Q8_EVEN.set(even);
             crate::shared::Q8_DIRECT.set(q8_direct);
             crate::moe::FIXED_K.set([fixed.0, fixed.1]);

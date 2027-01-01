@@ -27,6 +27,7 @@ thread_local! {
     pub(crate) static SHARED_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static Q8_DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static Q8_EVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static Q8_BIAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static SIMD_QUANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -71,12 +72,19 @@ pub fn quant(x: &[f32; 32]) -> Block {
         return if Q8_DIRECT.get() { native_even::<true>(x) } else { even_block(x) };
     }
     if SIMD_QUANT.get() {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        if Q8_BIAS.get() {
+            return fast_quant_impl::<true>(x);
+        }
         fast_quant(x)
     } else {
         scalar_quant(x)
     }
 }
 fn fast_quant(x: &[f32; 32]) -> Block {
+    fast_quant_impl::<false>(x)
+}
+fn fast_quant_impl<const BIAS: bool>(x: &[f32; 32]) -> Block {
     let d = peak(x) / 127.;
     let inv = if d == 0. { 0. } else { d.recip() };
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
@@ -88,6 +96,18 @@ fn fast_quant(x: &[f32; 32]) -> Block {
         let mut q = [0i8; 32];
         for j in [0, 16] {
             let v = _mm512_mul_ps(_mm512_loadu_ps(x.as_ptr().add(j)), _mm512_set1_ps(inv));
+            if BIAS {
+                // At 0.5, adding its predecessor lands exactly halfway
+                // below 1.0 and rounds to 1.0. Two predecessors sum to
+                // the float below 1.0. Higher half-integers have wider
+                // spacing. Preserve the sign before truncation.
+                let sign = _mm512_and_si512(_mm512_castps_si512(v), _mm512_set1_epi32(i32::MIN));
+                let bump = _mm512_castsi512_ps(_mm512_or_si512(sign, _mm512_set1_epi32(0x3eff_ffff)));
+                let shifted = _mm512_add_round_ps::<{_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC}>(v, bump);
+                let rounded = _mm512_cvttps_epi32(shifted);
+                _mm_storeu_si128(q.as_mut_ptr().add(j).cast(), _mm512_cvtepi32_epi8(rounded));
+                continue;
+            }
             // Signed remainders give both rounding directions directly.
             // Adding 0.5 before conversion would misround its predecessor.
             let base = _mm512_cvttps_epi32(v);
@@ -627,6 +647,37 @@ fn magnitude_quant(x: &[f32; 32]) -> Block {
 }
 
 #[test]
+fn biased_rounding_matches_scalar_q8() {
+    let check = |x: &[f32; 32]| {
+        let reference = scalar_quant(x);
+        let got = fast_quant_impl::<true>(x);
+        assert_eq!(got.scale, reference.scale);
+        assert_eq!(got.values, reference.values, "{x:?}");
+    };
+    for k in 0..127 {
+        let half = (k as f32 + 0.5).to_bits();
+        let mut x = [0.; 32];
+        for j in 0..15 {
+            x[j] = f32::from_bits(half + j as u32 - 7);
+            x[j + 16] = -x[j];
+        }
+        x[15] = 127.;
+        x[31] = f32::NAN;
+        check(&x);
+    }
+    for x in [0., -0., f32::INFINITY, f32::NAN, f32::MIN_POSITIVE, f32::MAX] {
+        check(&[x; 32]);
+    }
+    let mut state = 137u32;
+    for _ in 0..16384 {
+        check(&std::array::from_fn(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state as i32 as f32 * 1e-9
+        }));
+    }
+}
+
+#[test]
 fn signed_remainder_matches_scalar_q8() {
     for k in 0..128 {
         let half = k as f32 + 0.5;
@@ -692,7 +743,7 @@ fn profile_even_block() {
     let input: Vec<[f32; 32]> = (0..512)
         .map(|k| std::array::from_fn(|i| ((i * 53 + k * 17) as f32).sin()))
         .collect();
-    for mode in ["fast", "magnitude", "scalar_even", "even", "direct", "direct", "even", "scalar_even", "magnitude", "fast"] {
+    for mode in ["fast", "bias", "magnitude", "scalar_even", "even", "direct", "direct", "even", "scalar_even", "magnitude", "bias", "fast"] {
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
         if mode == "magnitude" {
             continue;
@@ -714,6 +765,7 @@ fn profile_even_block() {
                     "direct" => native_even::<true>(x),
                     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
                     "magnitude" => magnitude_quant(x),
+                    "bias" => fast_quant_impl::<true>(x),
                     _ => fast_quant(x),
                 });
             }
