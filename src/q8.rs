@@ -1585,40 +1585,49 @@ pub fn unrolled_prefix(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]])
     if n == 0 || inputs.len() != 2 * n || n.checked_mul(out.len()) != Some(matrix.len()) {
         return false;
     }
-    if n % 2 != 0 {
+    if n % 2 != 0 || n > 128 {
         return matvec_prefix::<2, 6>(matrix, inputs, out);
     }
     let (a, b) = inputs.split_at(n);
     let half = |x: &Block| i16::from_le_bytes(x.scale);
+    // GDN has 64 or 128 blocks per row. Pack only the small activation
+    // streams once per worker chunk, leaving both weight slots vacant.
+    let mut halves = [[0i16; 8]; 64];
+    let mut bytes = [[[[0i8; 32]; 2]; 2]; 64];
+    let halves = &mut halves[..n / 2];
+    let bytes = &mut bytes[..n / 2];
+    for (k, (h, pair)) in halves.iter_mut().zip(bytes.iter_mut()).enumerate() {
+        let i = k * 2;
+        *h = [
+            half(&a[i]),
+            half(&b[i]),
+            0,
+            0,
+            half(&a[i + 1]),
+            half(&b[i + 1]),
+            0,
+            0,
+        ];
+        for (offset, values) in pair.iter_mut().enumerate() {
+            *values = [&a[i + offset], &b[i + offset]].map(|x| x.values.map(|q| q ^ -128));
+        }
+    }
     for (row, dst) in matrix.chunks_exact(n).zip(out) {
-        // All three slices have n complete blocks. Each load reads exactly
-        // the 32 bytes of one values field and needs no alignment.
+        // Every pair has eight half scales and four complete byte vectors.
+        // Unaligned loads read exactly the corresponding array sizes.
         unsafe {
             let mut acc = [_mm256_setzero_ps(); 2];
-            for ((w, x), y) in row
-                .chunks_exact(2)
-                .zip(a.chunks_exact(2))
-                .zip(b.chunks_exact(2))
-            {
-                let scales = _mm256_cvtph_ps(_mm_setr_epi16(
-                    half(&x[0]),
-                    half(&y[0]),
-                    half(&w[0]),
-                    0,
-                    half(&x[1]),
-                    half(&y[1]),
-                    half(&w[1]),
-                    0,
-                ));
+            for ((w, h), pair) in row.chunks_exact(2).zip(halves.iter()).zip(bytes.iter()) {
+                let h = _mm_loadu_si128(h.as_ptr().cast());
+                let h = _mm_insert_epi16::<2>(h, half(&w[0]) as i32);
+                let h = _mm_insert_epi16::<6>(h, half(&w[1]) as i32);
+                let scales = _mm256_cvtph_ps(h);
                 let factors = _mm256_mul_ps(scales, _mm256_permute_ps::<0xaa>(scales));
                 for k in 0..2 {
                     let v = _mm256_loadu_si256(w[k].values.as_ptr().cast());
                     let correction = w[k].bias(v);
-                    for (i, block) in [&x[k], &y[k]].into_iter().enumerate() {
-                        let u = _mm256_xor_si256(
-                            _mm256_loadu_si256(block.values.as_ptr().cast()),
-                            _mm256_set1_epi8(-128),
-                        );
+                    for (i, block) in pair[k].iter().enumerate() {
+                        let u = _mm256_loadu_si256(block.as_ptr().cast());
                         let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, u, v));
                         let f = _mm256_permutevar8x32_ps(
                             factors,
@@ -1911,7 +1920,7 @@ mod tests {
                 assert_eq!(x.map(f32::to_bits), y.map(f32::to_bits));
             }
         }
-        for n in [1, 5, 64, 128, 129] {
+        for n in [1, 2, 5, 64, 128, 129, 130] {
             check::<2>(n, 7);
             check::<3>(n, 8);
         }
