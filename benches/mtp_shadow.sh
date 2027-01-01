@@ -22,11 +22,26 @@ export QROX_MTP="$model" QROX_MTP_COARSE=2 QROX_MTP_COARSE_ROWS=${QROX_MTP_COARS
 export QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80
 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1
 export QROX_MTP_REJECT_HEAD=0 QROX_MTP_SHADOW=1
-"${CARGO_TARGET_DIR:-target}/release/qrox" "$model" --generate "$prompt" >"$work/run"
+if [[ ${QROX_MTP_ROUTE_FLOOR:-0} == 1 ]]; then
+    [[ $mode == branch ]] || { echo 'Route replay requires QROX_MTP_SHADOW_BRANCH=1' >&2; exit 1; }
+    : "${QROX_TARGET_SHARDS:?colon-separated GGUF paths required}"
+    # Raw IDs are input-dependent. Keep both streams private and ephemeral.
+    QROX_PROFILE_MTP_EXPERTS=1 QROX_TRACE_ROUTE_IDS=1 QROX_TRACE_SCALAR_ROUTES=1 \
+        "${CARGO_TARGET_DIR:-target}/release/qrox" "$model" --generate "$prompt" >"$work/run" 2>"$work/run.routes"
+else
+    "${CARGO_TARGET_DIR:-target}/release/qrox" "$model" --generate "$prompt" >"$work/run"
+fi
 bash benches/check_greedy.sh "$work/run"
 grep -E '^(mtp_calls=|usage=decode)' "$work/run"
 test "$(grep -c "^mtp_${mode}=" "$work/run")" -eq "$((QROX_PREDICT-1))"
 "$work/stats" <"$work/run"
+if [[ ${QROX_MTP_ROUTE_FLOOR:-0} == 1 ]]; then
+    ln "$work/run" "$work/run.raw"
+    ln "$work/run" "$work/run.branch"
+    QROX_VERIFIED_ROUTES="$work/run.routes" cargo test --locked --bin qrox profile_verified_routes \
+        -- --ignored --nocapture >"$work/replay" 2>&1 || { echo 'Route replay failed' >&2; exit 1; }
+    grep '^verified_' "$work/replay" | sed -E 's/ path=[^ ]+//'
+fi
 if [[ ${QROX_MTP_SHADOW_BIAS:-0} == 1 ]]; then
     # Reconstruct the uncorrected one-token policy from independent shadow
     # rows. Positions skipped after a hit cannot supply a bias update.

@@ -8354,6 +8354,9 @@ impl Model {
         let traffic = crate::moe::LIVE_TRAFFIC.with_borrow(Clone::clone).filter(|_| {
             N == 1 && (execution.mtp > 0 || (execution.learned && execution.trim_draft))
         });
+        let trace_tiles = traffic.is_some()
+            && std::env::var("QROX_TRACE_ROUTE_IDS").as_deref() == Ok("1")
+            && std::env::var("QROX_TRACE_SCALAR_ROUTES").as_deref() == Ok("1");
         let mut traffic_totals = [0u64; 4];
         let mut prefixes = ExpertPrefixes::default();
         let mut expert_guard = ExpertGuard::default();
@@ -9412,6 +9415,9 @@ impl Model {
                 }
             }
             let verify_start = ((trace || mtp.is_some()) && learned_batch).then(Instant::now);
+            if trace_tiles {
+                eprintln!("route_tile pos={pos} prompt={prompt} end={end}");
+            }
             let tile = self.tile::<N, N>(pass, pos, end)?;
             if let Some((live, input, before)) = before_tile {
                 let (calls, inputs, sums) = &mut decode_stages[live];

@@ -1895,6 +1895,170 @@ mod tests {
         assert_eq!(copy_oracle(&[], &[], 1), 0);
     }
 
+    // Replay only committed decode positions. A verification can log padding
+    // or a rejected suffix, so the NEXT start determines the useful prefix.
+    fn committed_routes(trace: &str, positions: usize) -> Vec<(u64, Vec<[u8; 8]>)> {
+        let mut layers = vec![(0u64, Vec::new()); 40];
+        let mut next = 0;
+        let mut tiles = trace.split("route_tile ").skip(1).peekable();
+        let bounds = |tile: &str| {
+            let mut fields = tile.lines().next().unwrap().split_whitespace();
+            let mut get = |name: &str| {
+                fields
+                    .next()
+                    .unwrap()
+                    .strip_prefix(name)
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            };
+            (get("pos="), get("prompt="), get("end="))
+        };
+        while let Some(tile) = tiles.next() {
+            let (pos, prompt, end) = bounds(tile);
+            if pos < prompt {
+                continue;
+            }
+            assert_eq!(pos, prompt + next);
+            let stop = tiles.peek().map_or(prompt + positions, |s| bounds(s).0);
+            assert!(pos < stop && stop <= end && stop <= prompt + positions);
+            let kept = stop - pos;
+            let mut routes = tile
+                .lines()
+                .filter(|l| l.starts_with("route_ids bytes=") || l.starts_with("scalar_route ids="));
+            for (size, rows) in &mut layers {
+                let (tag, list) = routes.next().unwrap().split_once(" ids=[").unwrap();
+                if let Some(bytes) = tag.strip_prefix("route_ids bytes=") {
+                    let bytes = bytes.parse::<u64>().unwrap();
+                    assert!(*size == 0 || *size == bytes);
+                    *size = bytes;
+                }
+                let ids: Vec<u8> = list
+                    .strip_suffix(']')
+                    .unwrap()
+                    .split(", ")
+                    .map(|id| id.parse().unwrap())
+                    .collect();
+                let (chunk, rem) = ids.as_chunks::<8>();
+                assert!(rem.is_empty());
+                for row in &chunk[..kept] {
+                    assert!(row.iter().enumerate().all(|(i, id)| !row[..i].contains(id)));
+                    rows.push(*row);
+                }
+            }
+            assert!(routes.next().is_none(), "expected one route per layer");
+            next += kept;
+        }
+        assert_eq!(next, positions);
+        assert!(layers.iter().all(|(size, _)| *size > 0));
+        layers
+    }
+
+    #[test]
+    fn route_replay_drops_prompt_and_rejected_suffix() {
+        let mut trace =
+            String::from("route_tile pos=0 prompt=5 end=5\nroute_tile pos=5 prompt=5 end=11\n");
+        trace.push_str(
+            &"route_ids bytes=17 ids=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]\n"
+                .repeat(40),
+        );
+        trace.push_str("route_tile pos=6 prompt=5 end=7\n");
+        trace.push_str(&"scalar_route ids=[7, 6, 5, 4, 3, 2, 1, 0]\n".repeat(40));
+        let layers = committed_routes(&trace, 2);
+        assert_eq!(layers[39].1[1][0], 7);
+        assert_eq!(target_floor(&layers, &[1, 0], 2, 10), (40 * 8 * 17 + 10, 1));
+    }
+
+    #[test]
+    #[ignore = "requires QROX_VERIFIED_ROUTES and QROX_TARGET_SHARDS"]
+    fn profile_verified_routes() {
+        for path in std::env::split_paths(&std::env::var_os("QROX_VERIFIED_ROUTES").unwrap()) {
+            let trace = std::fs::read_to_string(&path).unwrap();
+            let log = std::fs::read_to_string(path.with_extension("raw")).unwrap();
+            let mut runs = log.lines().filter(|l| l.starts_with("threads="));
+            let mut sequences = log.lines().filter(|l| l.starts_with("seq=0 ids="));
+            let mut first = None;
+            let mut reference = None;
+            for run in trace.split("route_tile pos=0 ").skip(1) {
+                let n = runs
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .find_map(|f| f.strip_prefix("predicted="))
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+                    - 1;
+                let ids = sequences.next().unwrap();
+                assert!(
+                    *first.get_or_insert(ids) == ids,
+                    "generation changed across runs"
+                );
+                assert_eq!(ids.trim_end_matches(']').split(',').count(), n + 1);
+                let layers = committed_routes(run, n);
+                if let Some(prev) = &reference {
+                    assert!(prev == &layers, "committed routes changed across runs");
+                    continue;
+                }
+                let fixed = target_fixed_bytes(&layers);
+                let perfect = vec![n; n];
+                for width in 1..=8 {
+                    let (bytes, calls) = target_floor(&layers, &perfect, width, fixed);
+                    eprintln!(
+                        "verified_floor path={} n={n} width={width} bytes={bytes} calls={calls}",
+                        path.display()
+                    );
+                }
+                // Optional teacher-forced ranks on the same sequence. Grant a
+                // free oracle reranker, with no charge for rejected candidates.
+                let branch_path = path.with_extension("branch");
+                if branch_path.try_exists().unwrap() {
+                    let branch = std::fs::read_to_string(branch_path).unwrap();
+                    assert!(
+                        branch
+                            .lines()
+                            .filter(|l| l.starts_with("seq=0 ids="))
+                            .eq([ids])
+                    );
+                    let mut ranks = Vec::new();
+                    for line in branch.lines().filter(|l| l.starts_with("mtp_branch=")) {
+                        let (prefix, values) = line.split_once(" ranks=[").unwrap();
+                        let i = ranks.len();
+                        assert!(i < n);
+                        assert_eq!(prefix, format!("mtp_branch={i} depth={}", (n - i).min(5)));
+                        let row: [u8; 5] = values
+                            .strip_suffix(']')
+                            .unwrap()
+                            .split(", ")
+                            .map(|v| v.parse().unwrap())
+                            .collect::<Vec<_>>()
+                            .try_into()
+                            .unwrap();
+                        ranks.push(row);
+                    }
+                    assert_eq!(ranks.len(), n);
+                    for k in [1, 2, 5, 128] {
+                        let hits: Vec<_> = ranks
+                            .iter()
+                            .map(|row| {
+                                row.iter()
+                                    .take_while(|&&rank| (1..=k).contains(&rank))
+                                    .count()
+                            })
+                            .collect();
+                        let (bytes, calls) = target_floor(&layers, &hits, 6, fixed);
+                        eprintln!(
+                            "verified_rank path={} n={n} k={k} bytes={bytes} calls={calls}",
+                            path.display()
+                        );
+                    }
+                }
+                reference = Some(layers);
+            }
+            assert!(reference.is_some() && runs.next().is_none() && sequences.next().is_none());
+        }
+    }
+
     fn target_fixed_bytes(layers: &[(u64, Vec<[u8; 8]>)]) -> u64 {
         let mut groups = [0u64; 6];
         for path in std::env::split_paths(&std::env::var_os("QROX_TARGET_SHARDS").unwrap()) {
