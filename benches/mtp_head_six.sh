@@ -29,10 +29,14 @@ case ${2:-head} in
         export QROX_HC16=1 QROX_HC_PANEL6=1 QROX_MTP_HEAD_MIX=1
         export QROX_LIVE_MIX=1 QROX_MIX_PARALLEL=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
         export QROX_HC_SHORT_PANEL=0 ;;
+    shared-short)
+        export QROX_LIVE_MIX=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_LIVE_ROUTER=1
+        rounds=1
+        export QROX_SHARED_PANEL6=1 QROX_MTP_DIRECT_ADD=0 QROX_MTP_JOIN=routed ;;
     gdn-short)
         rounds=1
         export QROX_GDN_PANEL6=1 QROX_GDN_OUT16=1 QROX_LIVE_GDN=1 ;;
-    *) echo "expected head, schedule, live-mix, hc-pair, hc-short or gdn-short" >&2; exit 2 ;;
+    *) echo "expected head, schedule, live-mix, hc-pair, hc-short, shared-short or gdn-short" >&2; exit 2 ;;
 esac
 [[ $threads =~ ^[1-9][0-9]*$ ]] || exit 2
 export QROX_THREADS="$threads"
@@ -42,11 +46,21 @@ export QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80 QROX_MTP_SPLIT=1 QROX_MTP_GRO
 export QROX_MTP_END=1 QROX_PROFILE_GDN_PAIR=1 QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-32768} QROX_GDN_PREFIX=1
 export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_DRAFT_TRACE=1
-if [[ ${2:-head} == hc-pair || ${2:-head} == hc-short || ${2:-head} == gdn-short ]]; then
+if [[ ${2:-head} == hc-pair || ${2:-head} == hc-short || ${2:-head} == shared-short || ${2:-head} == gdn-short ]]; then
     # Release the raw matrices in every process, including warmup.
     for enabled in 0 0 1 1 0; do
         echo "mode=$2 enabled=$enabled"
-        if [[ $2 == gdn-short ]]; then
+        if [[ $2 == shared-short ]]; then
+            QROX_LIVE_COLUMNS=$enabled "$bin" "$model" --generate profiles/m1-qwen4/story.ids >"$dir/log"
+            grep -Eq '^shared_panel_pack_ms=.* shared_panel_released_bytes=[1-9][0-9]*$' "$dir/log"
+            grep -Eq '^decode_live=2 calls=[1-9]' "$dir/log"
+            if [[ $enabled == 1 ]]; then
+                grep -Eq '^mtp_join=Routed calls=[1-9]' "$dir/log"
+            else
+                grep -Eq '^mtp_join=Routed calls=0 ' "$dir/log"
+            fi
+            grep -E '^(shared_panel_pack_ms=|mtp_join=|usage=decode )' "$dir/log"
+        elif [[ $2 == gdn-short ]]; then
             QROX_GDN_SHORT_PANEL=$enabled "$bin" "$model" --generate profiles/m1-qwen4/story.ids >"$dir/log"
             grep -Eq '^gdn16_released_bytes=[1-9][0-9]*$' "$dir/log"
             if [[ $enabled == 1 ]]; then
