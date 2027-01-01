@@ -1332,6 +1332,8 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
                 q8::matvec_prefix::<2, 6>
             }
             32 => q8::pair_prefix_prefetch,
+            33 if width == 64 => q8::pair_prefix_lookahead::<true>,
+            33 => q8::matvec_prefix::<2, 6>,
             52 => q8::pair_prefix_wide,
             64 => q8::pair_prefix_fixed,
             91 if width.is_multiple_of(2) => {
