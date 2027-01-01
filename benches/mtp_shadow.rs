@@ -206,14 +206,89 @@ fn tune_tail(
     best
 }
 
+#[derive(Debug)]
+struct Probe {
+    covered: bool,
+    ranks: [usize; 6],
+}
+
+fn parse_probe(line: &str, index: usize) -> Probe {
+    let (meta, ranks) = line.split_once(" ranks=[").unwrap();
+    let covered = meta
+        .strip_prefix(&format!("mtp_delta={index} covered="))
+        .unwrap()
+        .parse::<bool>()
+        .unwrap();
+    let ranks: [usize; 6] = ranks
+        .strip_suffix(']')
+        .unwrap()
+        .split(", ")
+        .map(|v| v.parse().unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert!(ranks.iter().all(|&r| r <= 128 && (covered || r == 0)));
+    assert!(index != 0 || ranks.iter().all(|&r| r == ranks[0]));
+    Probe { covered, ranks }
+}
+
+// A one-token draft that hits advances two positions. The skipped draft
+// is unavailable, so only use the previous residual after a rejection.
+fn correction_rounds(probes: &[Probe], scale: usize) -> usize {
+    let (mut pos, mut rounds, mut rejected) = (0, 0, false);
+    while pos < probes.len() {
+        let hit = probes[pos].ranks[if rejected { scale } else { 0 }] == 1;
+        rejected = !hit;
+        pos += 1 + usize::from(hit);
+        rounds += 1;
+    }
+    rounds
+}
+
+fn report_probes(rows: &[Row], probes: &[Probe]) {
+    assert_eq!(rows.len(), probes.len());
+    for (row, p) in rows.iter().zip(probes) {
+        assert_eq!(p.ranks[0], if row.hits > 0 { 1 } else { row.rank });
+    }
+    let absent = probes.iter().filter(|p| !p.covered).count();
+    let dropped = probes
+        .iter()
+        .filter(|p| p.covered && p.ranks[0] == 0)
+        .count();
+    let lower = probes.iter().filter(|p| p.ranks[0] > 1).count();
+    println!(
+        "positions={} outside_scan={absent} outside_shortlist={dropped} lower_rank={lower}",
+        rows.len()
+    );
+    for (i, scale) in [0., -0.25, 0.125, 0.25, 0.5, 1.].iter().enumerate() {
+        let hits = probes.iter().filter(|p| p.ranks[i] == 1).count();
+        let gained = probes
+            .iter()
+            .filter(|p| p.ranks[i] == 1 && p.ranks[0] != 1)
+            .count();
+        let lost = probes
+            .iter()
+            .filter(|p| p.ranks[i] != 1 && p.ranks[0] == 1)
+            .count();
+        let rounds = correction_rounds(probes, i);
+        println!("delta_scale={scale} hits={hits} gained={gained} lost={lost} cap1_reset_rounds={rounds}");
+    }
+}
+
 fn main() {
+    let mut probes = vec![];
     let mut rows = vec![];
     for line in io::stdin().lock().lines().map(Result::unwrap) {
-        if line.starts_with("mtp_shadow=") {
+        if line.starts_with("mtp_delta=") {
+            probes.push(parse_probe(&line, probes.len()));
+        } else if line.starts_with("mtp_shadow=") {
             rows.push(parse(&line, rows.len()));
         }
     }
     assert!(!rows.is_empty());
+    if !probes.is_empty() || std::env::var("QROX_MTP_SHADOW_DELTA").as_deref() == Ok("1") {
+        report_probes(&rows, &probes);
+    }
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row.prefix.len(), 5.min(rows.len() - i));
     }
@@ -322,6 +397,32 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_correction_after_bonus() {
+        let probes = [false, true, true, true, true].map(|hit| Probe {
+            covered: true,
+            ranks: [0, usize::from(hit), 0, 0, 0, 0],
+        });
+        assert_eq!(correction_rounds(&probes, 0), 5);
+        assert_eq!(correction_rounds(&probes, 1), 4);
+    }
+
+    #[test]
+    fn first_match_can_precede_a_later_miss() {
+        let row = parse(
+            "mtp_shadow=0 depth=2 hits=1 rank=3 prefix=[1, 0, 0, 0, 0]",
+            0,
+        );
+        let probe = parse_probe("mtp_delta=0 covered=true ranks=[1, 1, 1, 1, 1, 1]", 0);
+        report_probes(&[row], &[probe]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn reject_impossible_hit() {
+        parse_probe("mtp_delta=1 covered=false ranks=[0, 0, 0, 1, 0, 0]", 1);
+    }
 
     fn rows(hits: &[usize]) -> Vec<Row> {
         hits.iter()

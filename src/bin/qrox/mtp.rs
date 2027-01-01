@@ -1041,6 +1041,7 @@ fn mtp_tail_pause_retries_and_preserves_successful_prefixes() {
 
 #[derive(Default)]
 pub(super) struct Shadow {
+    probe: Option<Box<Residual>>,
     scores: [f32; 5],
     ranks: [Vec<usize>; 5],
 }
@@ -1219,6 +1220,11 @@ impl State {
                     }
                 }
                 if let Some(trace) = shadow.as_deref_mut() {
+                    if scored == 0 {
+                        if let Some(slot) = trace.probe.as_mut() {
+                            **slot = *x;
+                        }
+                    }
                     trace.scores[scored] = prefix;
                     scored += 1;
                     first = false;
@@ -1340,6 +1346,11 @@ impl State {
         }
         let confidence = Confidence::new(0, 0, 0, 0)?;
         let mut trace = Shadow::default();
+        let mut delta = [0.; H];
+        let probe = std::env::var("QROX_MTP_SHADOW_DELTA").as_deref() == Ok("1");
+        if probe {
+            trace.probe = Some(Box::new([[0.; H]; 4]));
+        }
         for pos in prompt..tokens.len().saturating_sub(1) {
             let depth = 5.min(tokens.len() - pos - 1);
             trace.scores.fill(0.);
@@ -1349,6 +1360,37 @@ impl State {
             )?.ok_or_else(invalid)?;
             if used != depth {
                 return Err(invalid());
+            }
+            // Test the previous committed head error as a correction to the
+            // current draft. Never use the current target vector for prediction.
+            if let Some(x) = trace.probe.as_deref() {
+                let Some(crate::coarse::Proposal::Two(head)) = model.mtp_coarse.as_ref() else {
+                    return Err(invalid());
+                };
+                let [draft] = w.head.mix(std::array::from_ref(x));
+                let history = &tokens[..=pos];
+                let extra = (!head.should_expand(history, prompt)).then(|| head.history_tiles(history));
+                let truth = tokens[pos + 1] as usize;
+                let covered = extra.as_ref().is_none_or(|tiles| {
+                    truth < head.rows(&[]) || tiles.binary_search(&(truth / 16)).is_ok()
+                });
+                let mut ranks = Vec::new();
+                let mut candidates = Vec::new();
+                for scale in [0., -0.25, 0.125, 0.25, 0.5, 1.] {
+                    let input: [f32; H] = std::array::from_fn(|i| draft.input[i] + scale * delta[i]);
+                    let q: Vec<_> = input.as_chunks::<32>().0.iter().map(crate::shared::quant).collect();
+                    candidates.clear();
+                    let (id, _, _) = head.scan::<true, true, false>(
+                        &model.out.blocks, &q, Some(&mut candidates), extra.as_deref(),
+                    )?;
+                    if scale == 0. && (id != ids[0] || candidates != trace.ranks[0]) {
+                        return Err(invalid());
+                    }
+                    ranks.push(candidates.iter().position(|&v| v == truth).map_or(0, |i| i + 1));
+                }
+                println!("mtp_delta={} covered={covered} ranks={ranks:?}", pos - prompt);
+                let [target] = model.head.mix(std::array::from_ref(&residuals[pos]));
+                delta = std::array::from_fn(|i| target.input[i] - draft.input[i]);
             }
             let hits = ids[..depth].iter().zip(&tokens[pos + 1..])
                 .take_while(|(a, b)| a == b).count();
