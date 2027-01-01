@@ -296,6 +296,38 @@ fn partials<const N: usize, const C: usize>(
 use scalar as dot;
 
 pub fn matvec<const N: usize>(w: &[u8], x: &[Input], y: &mut [f32]) -> bool {
+    matvec_header::<N, false>(w, x, y)
+}
+
+// The 16-byte GGUF header is [d, a, b, c] in 32-bit lanes. The low six
+// bits of a and b are the first scales and minima. Their high bits and
+// the two nibbles of c reconstruct the remaining four of each.
+#[inline(always)]
+fn simd_factors(w: &[u8]) -> ([u8; 8], [u8; 8]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        let header = w.first_chunk::<16>().unwrap();
+        // SAFETY: one unaligned 16-byte load and AVX2 integer operations.
+        unsafe {
+            let h = _mm_loadu_si128(header.as_ptr().cast());
+            let ab = _mm_shuffle_epi32::<0xa5>(h);
+            let c = _mm_shuffle_epi32::<0xff>(h);
+            let upper = _mm_srlv_epi32(ab, _mm_set_epi32(2, 0, 2, 0));
+            let lower = _mm_srlv_epi32(c, _mm_set_epi32(4, 0, 0, 0));
+            let packed = _mm_or_si128(
+                _mm_and_si128(upper, _mm_set1_epi64x(0x303030303f3f3f3f)),
+                _mm_and_si128(lower, _mm_set1_epi64x(0x0f0f0f0f00000000)),
+            );
+            let [scales, mins]: [[u8; 8]; 2] = core::mem::transmute(packed);
+            (scales, mins)
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    factors(w)
+}
+
+fn matvec_header<const N: usize, const SIMD: bool>(w: &[u8], x: &[Input], y: &mut [f32]) -> bool {
     if !matches!(N, 144 | 176)
         || x.is_empty()
         || x.len().checked_mul(N).and_then(|n| n.checked_mul(y.len())) != Some(w.len())
@@ -305,7 +337,7 @@ pub fn matvec<const N: usize>(w: &[u8], x: &[Input], y: &mut [f32]) -> bool {
     for (row, out) in w.chunks_exact(x.len() * N).zip(y) {
         let mut acc = 0.;
         for (b, a) in row.as_chunks::<N>().0.iter().zip(x) {
-            let (s, m) = factors(b);
+            let (s, m) = if SIMD { simd_factors(b) } else { factors(b) };
             let bias = correction(a, &m);
             let d = half([b[0], b[1]]) * a.d;
             let dm = half([b[2], b[3]]) * a.d;
@@ -326,6 +358,7 @@ fn planes() {
         for _ in 0..128 {
             let w: [u8; N] = core::array::from_fn(|_| byte());
             let x = Input::new(1., core::array::from_fn(|_| byte() as i8));
+            assert_eq!(simd_factors(&w), factors(&w));
             let (s, _) = factors(&w);
             assert_eq!(dot(&w, &x, &s), scalar(&w, &x, &s));
         }
@@ -1682,11 +1715,12 @@ fn profile_q5_scale() {
             2 => matvec_blocks4::<176, K>(w, &x, y),
             3 => matvec_scale4::<176, K, true, false>(w, &x, y),
             4 => matvec_scale4::<176, K, false, true>(w, &x, y),
-            _ => matvec_scale4::<176, K, true, true>(w, &x, y),
+            5 => matvec_scale4::<176, K, true, true>(w, &x, y),
+            _ => matvec_header::<176, true>(w, &x, y),
         };
         for w in data.chunks_exact(size) {
             assert!(apply(0, w, &mut reference));
-            for mode in 1..6 {
+            for mode in 1..7 {
                 out.fill(f32::NAN);
                 assert!(apply(mode, w, &mut out));
                 assert!(out
@@ -1696,10 +1730,10 @@ fn profile_q5_scale() {
             }
         }
         for count in [1, 128] {
-            let mut times = [[0u128; 18]; 6];
-            for t in 0..24 {
-                for j in 0..6 {
-                    let mode = (t + j) % 6;
+            let mut times = [[0u128; 14]; 7];
+            for t in 0..21 {
+                for j in 0..7 {
+                    let mode = (t + j) % 7;
                     let start = Instant::now();
                     for i in 0..128 {
                         let offset = (i % count) * size;
@@ -1710,16 +1744,16 @@ fn profile_q5_scale() {
                         ));
                         black_box(&out);
                     }
-                    if t >= 6 {
-                        times[mode][t - 6] = start.elapsed().as_nanos() / 128;
+                    if t >= 7 {
+                        times[mode][t - 7] = start.elapsed().as_nanos() / 128;
                     }
                 }
             }
             let med = times.map(|mut v| {
                 v.sort_unstable();
-                (v[8] + v[9]) / 2
+                (v[6] + v[7]) / 2
             });
-            std::println!("q5_scale K={K} matrices={count} raw_fixed_blocks4_vector_headers_both_ns={med:?}");
+            std::println!("q5_scale K={K} matrices={count} raw_fixed_blocks4_vector_headers_both_simd_ns={med:?}");
         }
     }
     run::<8>();
