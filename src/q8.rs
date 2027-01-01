@@ -855,16 +855,27 @@ pub mod packed {
         p: &[Dual],
         out: &mut [[f32; 6]],
     ) -> bool {
-        cross_impl::<PAIRS, false>(w, p, out)
+        cross_impl::<PAIRS, false, 0>(w, p, out)
     }
 
     #[cfg(target_arch = "x86_64")]
     pub fn grouped_cross_prefix(w: &[Block], p: &[Dual], out: &mut [[f32; 6]]) -> bool {
-        cross_impl::<4, true>(w, p, out)
+        cross_impl::<4, true, 0>(w, p, out)
+    }
+
+    // Qwen4 GDN: specialize QKVZ and output strides to keep the eight
+    // addresses independent, including when workers receive a partial tile.
+    #[cfg(target_arch = "x86_64")]
+    pub fn fixed_cross_prefix(w: &[Block], p: &[Dual], out: &mut [[f32; 6]]) -> bool {
+        match p.len() {
+            64 => cross_impl::<4, true, 64>(w, p, out),
+            128 => cross_impl::<4, true, 128>(w, p, out),
+            _ => grouped_cross_prefix(w, p, out),
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn cross_impl<const PAIRS: usize, const GROUP: bool>(
+    fn cross_impl<const PAIRS: usize, const GROUP: bool, const STRIDE: usize>(
         w: &[Block],
         p: &[Dual],
         out: &mut [[f32; 6]],
@@ -872,6 +883,9 @@ pub mod packed {
         const { assert!(!GROUP || PAIRS == 4) }
         use core::arch::x86_64::*;
         const { assert!(PAIRS == 1 || PAIRS == 2 || PAIRS == 4) }
+        if STRIDE != 0 && p.len() != STRIDE {
+            return false;
+        }
         let n = p.len();
         if n == 0 || n.checked_mul(out.len()) != Some(w.len()) {
             return false;
@@ -1204,15 +1218,16 @@ pub mod packed {
             let mut reference = vec![[17.; 6]; rows];
             assert!(super::matvec_prefix::<2, 6>(&w, &x, &mut reference));
             let mut y = vec![[17.; 6]; rows];
-            let mut timings = [Vec::new(), Vec::new(), Vec::new()];
+            let mut timings = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
             for pass in 0..13 {
-                for offset in 0..3 {
-                    let mode = (pass + offset) % 3;
+                for offset in 0..4 {
+                    let mode = (pass + offset) % 4;
                     let start = Instant::now();
                     assert!(match mode {
                         0 => super::matvec_prefix::<2, 6>(&w, &x, &mut y),
                         1 => cross_prefix::<4>(&w, &p, &mut y),
-                        _ => grouped_cross_prefix(&w, &p, &mut y),
+                        2 => grouped_cross_prefix(&w, &p, &mut y),
+                        _ => fixed_cross_prefix(&w, &p, &mut y),
                     });
                     let elapsed = start.elapsed().as_nanos();
                     if pass == 0 {
@@ -1231,7 +1246,7 @@ pub mod packed {
                 t.sort_unstable();
                 (t[5] + t[6]) / 2
             });
-            std::println!("gdn_cross blocks={n} rows={rows} median_ns_default_524_534={ns:?}");
+            std::println!("gdn_cross blocks={n} rows={rows} median_ns_default_524_534_544={ns:?}");
         }
     }
 
@@ -1295,6 +1310,7 @@ pub mod packed {
                 cross_prefix::<2>,
                 cross_prefix::<4>,
                 grouped_cross_prefix,
+                fixed_cross_prefix,
                 dual_prefix_four::<true>,
                 dual_prefix_four::<false>,
                 dual_prefix_rows::<1, false>,
