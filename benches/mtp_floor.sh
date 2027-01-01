@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# One warmup followed by three balanced rotations of scalar, MTP and gated MTP.
+set -euo pipefail
+model=${1:?first Q6 shard}
+prompt=${2:?prompt IDs}
+threads=${QROX_THREADS:-4}
+[[ $threads =~ ^[1-9][0-9]*$ ]] || exit 2
+umask 077
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+export QROX_THREADS="$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads"
+export QROX_PREDICT=${QROX_PREDICT:-48} QROX_MMAP_Q8=1 QROX_MTP="$model"
+export QROX_MTP_COARSE=2 QROX_MTP_COARSE_ROWS=32768 QROX_MTP_REJECT_HEAD=0
+export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_GDN_PREFIX=1
+export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_MTP_END=1
+export QROX_DRAFT_TRACE=0 QROX_PROFILE_MTP_EXPERTS=0
+export QROX_MTP_DRAFT=2,0,2,2,2,2,0,2,0,2
+export QROX_MTP_PREFIX_PCT=95,0,95,95,95,95,0,95,0,95
+export QROX_MTP_KEEP_PCT=80,0,80,80,80,80,0,80,0,80
+export QROX_MTP_FIRST_PCT=0,0,0,60,0,60,0,60,0,0
+"${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
+awk '/^seq=0 ids=/{if (++n==1) ids=$0; if (ids!=$0) bad=1}
+END {if (bad || n!=10) {print "incomplete run or output IDs diverged" > "/dev/stderr"; exit 1}}' "$log"
+grep -E '^(threads=|usage=decode|mtp_draft=|mtp_first_pct=|mtp_first_bypassed=|mtp_calls=|mtp_bypass_proposal_ms=|mtp_committed=)' "$log"

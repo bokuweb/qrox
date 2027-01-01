@@ -8449,7 +8449,7 @@ impl Model {
                                     first_window.choose(execution.mtp_confidence, &mtp_by_depth[0], execution.mtp_weak_window)
                                         .raise_first(rejection.take_floor(execution.mtp_reject_pct)),
                                     None,
-                                    (trace || track_first).then_some(&mut first_score),
+                                    (trace || track_first || traffic.is_some()).then_some(&mut first_score),
                                     execution.probe_head.then_some(&mut candidates),
                                     execution.mtp_copy_wide,
                                     |seed| {
@@ -9441,6 +9441,15 @@ impl Model {
                             route_policy.observe(margins, width, keep[0], first);
                         }
                         let stats = prefixes.observe(width, keep[0], first);
+                        if execution.mtp > 0 && stats[0] != 0 {
+                            if let Some((_, score)) = first_score {
+                                // Use the exact integer threshold comparisons of the draft
+                                // gate, even for scores immediately below a percent boundary.
+                                let pct = (0..=100).rev().find(|&p| score >= p as f32 / 100.).unwrap_or(0);
+                                println!("mtp_routes={width} first_pct={pct} kept={} row_bytes={} unique_bytes={} discarded_bytes={}",
+                                    keep[0], first[0], stats[1], stats[3]);
+                            }
+                        }
                         if execution.mtp == 0 && stats[0] != 0 {
                             // Within a layer every routed expert has identical
                             // quantization and size, with eight routes per row.
