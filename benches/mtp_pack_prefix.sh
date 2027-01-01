@@ -25,6 +25,8 @@ if [[ ${QROX_COMPARE_JOIN_BA:-0} == 1 ]]; then
   export QROX_GDN_JOIN_BA=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_UNROLL_HEAD:-0} == 1 ]]; then
   export QROX_MTP_UNROLL_HEAD=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
+elif [[ ${QROX_COMPARE_SINGLE_WINDOW:-0} == 1 ]]; then
+  export QROX_MTP_SINGLE_WINDOW=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_WEAK_WINDOW:-0} == 1 ]]; then
   export QROX_MTP_WEAK_WINDOW=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_FIRST_WINDOW:-0} == 1 ]]; then
@@ -38,9 +40,17 @@ fi
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
 bash benches/check_greedy.sh "$log"
 awk '
-BEGIN {split(ENVIRON["QROX_GDN_JOIN_BA"], ba, ","); split(ENVIRON["QROX_MTP_WEAK_WINDOW"], weak, ","); split(ENVIRON["QROX_MTP_UNROLL_HEAD"], heads, ","); split(ENVIRON["QROX_MTP_FIRST_WINDOW"], windows, ","); split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIRECT_GATE2"], gates, ",")}
+BEGIN {split(ENVIRON["QROX_MTP_SINGLE_WINDOW"], single, ","); split(ENVIRON["QROX_GDN_JOIN_BA"], ba, ","); split(ENVIRON["QROX_MTP_WEAK_WINDOW"], weak, ","); split(ENVIRON["QROX_MTP_UNROLL_HEAD"], heads, ","); split(ENVIRON["QROX_MTP_FIRST_WINDOW"], windows, ","); split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIRECT_GATE2"], gates, ",")}
 /^mtp_unroll_head=/ && ENVIRON["QROX_COMPARE_UNROLL_HEAD"]==1 {
     if ($0!="mtp_unroll_head=" (heads[++head] ? "true":"false")) bad=1
+}
+/^mtp_single_window=/ && ENVIRON["QROX_COMPARE_SINGLE_WINDOW"]==1 {
+    if ($0!="mtp_single_window=" (single[++sw] ? "true":"false")) bad=1
+}
+/^mtp_first_bypassed=/ && ENVIRON["QROX_COMPARE_SINGLE_WINDOW"]==1 {
+    split($1,bypass,"=")
+    if (++reports!=sw || (!single[sw] && bypass[2]!=0)) bad=1
+    skipped+=bypass[2]
 }
 /^mtp_weak_window=/ && ENVIRON["QROX_COMPARE_WEAK_WINDOW"]==1 {
     if ($0!="mtp_weak_window=" (weak[++w] ? "true":"false")) bad=1
@@ -68,8 +78,13 @@ BEGIN {split(ENVIRON["QROX_GDN_JOIN_BA"], ba, ","); split(ENVIRON["QROX_MTP_WEAK
     if (ENVIRON["QROX_COMPARE_JOIN_BA"]==1 && (bj!=pairs+1 || joins[2]+0!=ba[bj]*i[2])) bad=1
     pairs++
 }
-END {exit (ENVIRON["QROX_COMPARE_WEAK_WINDOW"]==1 && w!=9) || (ENVIRON["QROX_COMPARE_UNROLL_HEAD"]==1 && head!=9) || (ENVIRON["QROX_COMPARE_FIRST_WINDOW"]==1 && window!=9) || (ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 && share!=9) || (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && gate!=9) || bad || n!=9 || ur!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
+END {
+    if (ENVIRON["QROX_COMPARE_SINGLE_WINDOW"]==1) {
+        if (sw!=9 || reports!=9) bad=1
+        if (!skipped) print "No single-window bypasses, timing measures control overhead only"
+    }
+    exit (ENVIRON["QROX_COMPARE_WEAK_WINDOW"]==1 && w!=9) || (ENVIRON["QROX_COMPARE_UNROLL_HEAD"]==1 && head!=9) || (ENVIRON["QROX_COMPARE_FIRST_WINDOW"]==1 && window!=9) || (ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 && share!=9) || (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && gate!=9) || bad || n!=9 || ur!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
     echo "greedy IDs, run order or direct GDN calls differ" >&2
     exit 1
 }
-grep -E '^(gdn_join_ba=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_unroll=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"
+grep -E '^(gdn_join_ba=|mtp_single_window=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_unroll=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"
