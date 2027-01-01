@@ -87,7 +87,8 @@ elif [[ ${QROX_COMPARE_SHARE_TOKEN:-0} == 1 ]]; then
   export QROX_MTP_SHARE_TOKEN=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_DIRECT_GATE2:-0} == 1 ]]; then
   export QROX_DIRECT_GATE2=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
-  export QROX_DUAL_GATE=0
+  export QROX_DUAL_GATE=${QROX_DUAL_GATE:-0}
+  [[ $QROX_DUAL_GATE == [01] ]] || exit 2
 fi
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
 bash benches/check_greedy.sh "$log"
@@ -214,7 +215,11 @@ BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["Q
     if ($0!="mtp_share_token=" (shares[++share] ? "true":"false")) bad=1
 }
 /^fuse_gate2_calls=/ && ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 {
+    pair_gate_count=substr($1,index($1,"=")+1)
     if ($1 !~ /^fuse_gate2_calls=[1-9]/ || $2!="direct=" (gates[++gate] ? "true":"false")) bad=1
+}
+/^dual_gate_calls=/ && ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 {
+    if (++dual!=gate || $1!="dual_gate_calls=" pair_gate_count) bad=1
 }
 /^pack_prefix=/ {if ($0!="pack_prefix=" (modes[++round] ? "true":"false")) bad=1}
 /^prefix_unroll=/ {if ($0!="prefix_unroll=" (modes[++ur] && ENVIRON["QROX_PREFIX_UNROLL"]+0 ? "true":"false")) bad=1}
@@ -269,7 +274,7 @@ END {
         if (sw!=9 || reports!=9) bad=1
         if (!skipped) print "No single-window bypasses, timing measures control overhead only"
     }
-    exit (ENVIRON["QROX_COMPARE_WEAK_WINDOW"]==1 && w!=9) || (ENVIRON["QROX_COMPARE_UNROLL_HEAD"]==1 && head!=9) || (ENVIRON["QROX_COMPARE_FIRST_WINDOW"]==1 && window!=9) || (ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 && share!=9) || (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && gate!=9) || bad || n!=9 || ur!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
+    exit (ENVIRON["QROX_COMPARE_WEAK_WINDOW"]==1 && w!=9) || (ENVIRON["QROX_COMPARE_UNROLL_HEAD"]==1 && head!=9) || (ENVIRON["QROX_COMPARE_FIRST_WINDOW"]==1 && window!=9) || (ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 && share!=9) || (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && (gate!=9 || dual!=9*ENVIRON["QROX_DUAL_GATE"])) || bad || n!=9 || ur!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
     echo "profile counters or run order differ" >&2
     grep -E '^(q6_align_pair=|q6_early_pair=|q6_tuned_pair=|q6_tuned_triple=|mtp_expert_width=|gdn_pair_rows=|mtp_outcome=)' "$log" >&2
     exit 1

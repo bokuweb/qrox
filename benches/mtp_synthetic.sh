@@ -84,6 +84,10 @@ trap 'rm -rf "$dir"' EXIT
       export QROX_PREFIX_UNROLL=1
     elif [[ "${MTP_DUAL:-false}" == true ]]; then
       export QROX_COMPARE_DIRECT_GATE2=1
+      if [[ "${MTP_GATE2:-false}" == true ]]; then
+        grep -qw avx512_vnni /proc/cpuinfo || { echo "Skipping packed gates without AVX-512 VNNI"; exit 0; }
+        export QROX_DUAL_GATE=1
+      fi
     elif [[ "${MTP_READS:-false}" == true ]]; then
       export QROX_PREFIX_SCALES=1
     fi
