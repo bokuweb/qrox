@@ -1697,7 +1697,7 @@ impl Layer {
             cache.recorded
         };
         assert!((1..=width).contains(&keep));
-        let pair = cache.recorded == 2 && cache.projected.len() == 1;
+        let short = matches!(cache.recorded, 2 | 3) && cache.projected.len() == 1;
         cache.recording = false;
         cache.recorded = 0;
         if !cache.previous.is_empty() {
@@ -1728,7 +1728,7 @@ impl Layer {
             }
         }
         cache.steps.clear();
-        if pair && cache.projected[0].1.len() == 12288 {
+        if short && cache.projected[0].1.len() == 12288 {
             cache.pair_scratch = std::mem::take(&mut cache.projected[0].1);
         }
         cache.projected.clear();
@@ -2095,10 +2095,10 @@ impl Layer {
             .map(quant)
             .collect::<Vec<_>>();
         let mut bas = [[0.; 6]; 64];
-        // Both live columns are overwritten by project_prefix. The other
-        // four are never consumed by input_pair or single-step rollback.
+        // project_prefix overwrites all live columns. input_short and
+        // rollback only read the live prefix, even when the width changes.
         #[cfg(feature = "runtime")]
-        let recycle = columns == 2
+        let recycle = matches!(columns, 2 | 3)
             && caches[0].recording
             && INPUT_PAIR.get()
             && REUSE_PAIR.get()
@@ -2628,16 +2628,16 @@ fn fused_convolution_and_packing_match_each_step() {
                 assert!(serial.state.0 == prefix.state.0);
                 assert!(serial.history.past == prefix.history.past);
             }
-            if t == 0 {
+            for width in (t + 2)..=3 {
                 let mut rejected = fused.clone();
                 let mut rows = projected.clone();
                 for row in &mut rows {
-                    row[2..].fill(f32::NAN);
+                    row[width..].fill(f32::NAN);
                 }
                 let allocation = rows.as_ptr();
-                rejected.recorded = 2;
+                rejected.recorded = width;
                 rejected.projected.push((bas, rows));
-                layer.commit(&mut rejected, &mut before.clone(), 1);
+                layer.commit(&mut rejected, &mut before.clone(), t + 1);
                 assert_eq!(rejected.pair_scratch.as_ptr(), allocation);
                 assert_eq!(serial.history.past, rejected.history.past);
                 assert_eq!(serial.state.0, rejected.state.0);
