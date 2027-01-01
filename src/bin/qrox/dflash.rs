@@ -784,9 +784,67 @@ pub(super) struct State {
     prefix_calls: usize,
     #[cfg(test)]
     ranks: [[u64; 16]; 5],
+    #[cfg(test)]
+    tree: Vec<(usize, u64)>,
     weak: usize,
     pauses: usize,
 }
+// Diagnostic only: best-first expansion by path probability, normalized
+// over the selector shortlist. Node zero is the already known anchor.
+#[cfg(test)]
+fn proposal_tree(
+    anchor: usize,
+    scores: impl Fn(usize, usize) -> [(f32, usize); 16],
+) -> Vec<(usize, u64)> {
+    let mut tree = Vec::new();
+    let mut frontier = vec![(0f32, 0, anchor, 0)];
+    while tree.len() < 15 {
+        let best = frontier.iter().enumerate()
+            .max_by(|a, b| a.1.0.total_cmp(&b.1.0).then_with(|| b.0.cmp(&a.0)))
+            .unwrap().0;
+        let (logp, parent, token, depth) = frontier.remove(best);
+        if depth > 0 {
+            tree.push((parent, token as u64));
+        }
+        if depth == 5 || tree.len() == 15 {
+            continue;
+        }
+        let choices = scores(depth, token);
+        let max = choices.iter().map(|x| x.0).fold(f32::NEG_INFINITY, f32::max);
+        let norm = choices.iter().map(|x| (x.0 - max).exp()).sum::<f32>().ln();
+        for (score, id) in choices {
+            frontier.push((logp + (score - max) - norm, tree.len(), id, depth + 1));
+        }
+    }
+    tree
+}
+
+#[cfg(test)]
+fn tree_matches(tree: &[(usize, u64)], gold: &[u64]) -> usize {
+    let mut parent = 0;
+    for (depth, &token) in gold.iter().enumerate() {
+        let Some(index) = tree.iter().position(|&node| node == (parent, token)) else {
+            return depth;
+        };
+        parent = index + 1;
+    }
+    gold.len()
+}
+
+#[test]
+fn tree_uses_branch_parent_and_respects_budget() {
+    let tree = proposal_tree(1, |depth, parent| {
+        std::array::from_fn(|j| {
+            let score = if j == 0 { 0. } else if j == 1 && depth == 0 { -0.2 } else { -20. };
+            (score, parent * 2 + j)
+        })
+    });
+    assert_eq!(tree_matches(&tree[..5], &[2, 4, 8, 16, 32]), 5);
+    assert_eq!(tree_matches(&tree[..5], &[3, 7]), 0);
+    assert_eq!(tree_matches(&tree[..10], &[3, 6, 12, 24, 48]), 5);
+    assert_eq!(tree_matches(&tree, &[3, 4]), 1);
+}
+
 impl State {
     #[cfg(test)]
     fn new(first_query: usize) -> Self {
@@ -1135,6 +1193,24 @@ impl State {
             prev = top.1;
             ids[i - 1] = prev as u64;
         }
+        #[cfg(test)]
+        if !prefix3 && std::env::var_os("QROX_REPLAY_TREE").is_some() {
+            // Recompute the selector for each parent. The five hidden
+            // states and head shortlists are independent of the branch.
+            self.tree = proposal_tree(anchor as usize, |i, parent| {
+                choices[i].map(|(mut score, id)| {
+                    for j in 0..256 {
+                        let read = |b: &[u8], token: usize| {
+                            let k = (token * 256 + j) * 2;
+                            bf([b[k], b[k + 1]])
+                        };
+                        score += read(&w.pred, parent) * hp[(i + 1) * 256 + j] * read(&w.succ, id);
+                    }
+                    (score, id)
+                })
+            });
+            assert_eq!(self.tree[0], (0, ids[0]));
+        }
         if prefix3 {
             ids[2..].fill(prev as u64);
         }
@@ -1348,6 +1424,7 @@ mod tests {
                 let mut state = State::new(first - 1);
                 let mut short = State::new(first - 1);
                 let mut observations = Vec::new();
+                let mut trees = Vec::new();
                 let mut hist = [0usize; 6];
                 let mut miss = [0usize; 4];
                 let mut next = first - 1;
@@ -1369,6 +1446,10 @@ mod tests {
                     let gold = &ids[pos + 1..pos + 6];
                     let n = draft.iter().zip(gold).take_while(|(a, b)| a == b).count();
                     observations.push((n, full_margins));
+                    if !state.tree.is_empty() {
+                        trees.push([n, tree_matches(&state.tree[..5], gold),
+                            tree_matches(&state.tree[..9], gold), tree_matches(&state.tree, gold)]);
+                    }
                     hist[n] += 1;
                     if n < 5 {
                         let rank = state.ranks[n].iter().position(|&id| id == gold[n]);
@@ -1398,6 +1479,18 @@ mod tests {
                         small += usize::from(narrow);
                     }
                     eprintln!("mode={mode} tokens={cursor} calls={calls} short={small} verified={verified}");
+                }
+                if !trees.is_empty() {
+                    assert_eq!(trees.len(), observations.len());
+                    for (mode, width) in [6, 6, 10, 16].into_iter().enumerate() {
+                        let (mut cursor, mut calls) = (0, 0);
+                        while cursor < trees.len() {
+                            cursor += (trees[cursor][mode] + 1).min(trees.len() - cursor);
+                            calls += 1;
+                        }
+                        let hits: usize = trees.iter().map(|row| row[mode]).sum();
+                        eprintln!("tree mode={mode} width={width} hits={hits} tokens={cursor} calls={calls} slots={}", width * calls);
+                    }
                 }
                 state.report();
                 short.report();
