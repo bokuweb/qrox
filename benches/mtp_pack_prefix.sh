@@ -226,7 +226,7 @@ END {
     }
     exit (ENVIRON["QROX_COMPARE_WEAK_WINDOW"]==1 && w!=9) || (ENVIRON["QROX_COMPARE_UNROLL_HEAD"]==1 && head!=9) || (ENVIRON["QROX_COMPARE_FIRST_WINDOW"]==1 && window!=9) || (ENVIRON["QROX_COMPARE_SHARE_TOKEN"]==1 && share!=9) || (ENVIRON["QROX_COMPARE_DIRECT_GATE2"]==1 && gate!=9) || bad || n!=9 || ur!=9 || sc!=9 || round!=9 || pairs!=9}' "$log" || {
     echo "profile counters or run order differ" >&2
-    grep -E '^(q6_tuned_triple=|mtp_expert_width=|gdn_pair_rows=|mtp_outcome=)' "$log" >&2
+    grep -E '^(q6_align_pair=|q6_tuned_pair=|q6_tuned_triple=|mtp_expert_width=|gdn_pair_rows=|mtp_outcome=)' "$log" >&2
     exit 1
 }
 if [[ ${QROX_COMPARE_LOW_WINDOW:-0} == 1 ]]; then

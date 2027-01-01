@@ -129,6 +129,8 @@ jobs:
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_SYNTHETIC_HOT=1
             if [[ "${{ inputs.pair_align }}" == true ]]; then
               export QROX_COMPARE_ALIGN_PAIR=1 MTP_END=true
+              # Non-AMD builds disable the live verifier by default.
+              export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1
             elif [[ "${{ inputs.pair_prefetch }}" == true ]]; then
               export QROX_COMPARE_AHEAD_PAIR=1
             else
