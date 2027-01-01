@@ -2,6 +2,10 @@ name: MTP shared token projection
 on:
   workflow_dispatch:
     inputs:
+      mixed_experts:
+        description: Use synthetic Q6_K (88) and Q5_K (32) trunk expert tensors
+        type: boolean
+        default: false
       sign_rows:
         description: AMD GDN pair kernel (12/14 signed VNNI, 32 next-row prefetch)
         type: choice
@@ -47,6 +51,7 @@ jobs:
     timeout-minutes: 15
     env:
       RUSTFLAGS: -C target-cpu=native
+      QROX_SYNTHETIC_MIXED: ${{ inputs.mixed_experts && '1' || '0' }}
       QROX_SIGN_MODE: ${{ inputs.sign_rows }}
     steps:
       - uses: actions/checkout@v4

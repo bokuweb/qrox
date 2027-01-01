@@ -62,6 +62,7 @@ trap 'rm -rf "$dir"' EXIT
     mixed=true
     export QROX_SYNTHETIC_MIXED=1
   fi
+  echo "synthetic_trunk_mixed=${QROX_SYNTHETIC_MIXED:-0}"
   python3 synthetic_qwen4.py "$dir" 1 42
   model="$dir/synthetic-00001-of-00002.gguf"
   python3 -c 'print(*(10000 + i * 3731 for i in range(41)))' > "$dir/input"
