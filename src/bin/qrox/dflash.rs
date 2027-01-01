@@ -1743,7 +1743,7 @@ mod tests {
         assert!(ids.iter().all(|&i| i < V as u64));
         let mut r = BufReader::new(File::open(path("QROX_FIRST_SHARD")).unwrap());
         let idx = Index::scan(&mut r).unwrap();
-        let (_, out) = load_head(&idx, &mut r).unwrap();
+        let (head, out) = load_head(&idx, &mut r).unwrap();
         let source = DraftSource {
             idx: &idx,
             out: &out,
@@ -1802,6 +1802,7 @@ mod tests {
                 short.score_prefix = true;
                 let mut observations = Vec::new();
                 let mut confidence = Vec::new();
+                let mut alternatives = Vec::new();
                 let mut witnesses = Vec::new();
                 let mut wide = Vec::new();
                 let mut look = Vec::new();
@@ -1842,6 +1843,8 @@ mod tests {
                     let n = draft.iter().zip(gold).take_while(|(a, b)| a == b).count();
                     observations.push((n, full_margins));
                     confidence.push(state.conditional);
+                    assert_eq!(state.ranks.map(|row| row[0]), draft);
+                    alternatives.push(state.ranks);
                     if let Some(suffix) = state.suffix.take() {
                         let (same, gaps) = suffix.rank(&w, 0, ids[pos]);
                         assert_eq!(same, draft);
@@ -1882,6 +1885,62 @@ mod tests {
                 }
                 let hits: Vec<_> = observations.iter().map(|&(n, _)| n).collect();
                 eprintln!("oracle tokens={} min_calls={}", hits.len(), minimum_rounds(&hits));
+                if std::env::var_os("QROX_REPLAY_LENS").is_some() {
+                    // After the first incorrect draft token the teacher-forced
+                    // residuals are no longer valid. Never inspect those rows.
+                    // Layer 40 may only contain the last prompt row.
+                    for depth in [8, 12, 16, 20, 24, 28, 32, 36, 38, 39] {
+                        capture.seek(std::io::SeekFrom::Start(
+                            (((depth - 1) * ids.len() + first - 1) * stride) as u64,
+                        )).unwrap();
+                        let mut bytes = vec![0; stride];
+                        let mut packed = Vec::new();
+                        for _ in &observations {
+                            capture.read_exact(&mut bytes).unwrap();
+                            let mut row: Residual = [[0.; H]; 4];
+                            for (x, b) in row.as_flattened_mut().iter_mut().zip(bytes.chunks_exact(4)) {
+                                *x = f32::from_le_bytes(b.try_into().unwrap());
+                            }
+                            assert!(row.as_flattened().iter().any(|x| *x != 0.));
+                            let [mixed] = head.mix(&[row]);
+                            packed.push(mixed.input.as_chunks::<32>().0.iter()
+                                .map(crate::shared::quant).collect::<Vec<_>>());
+                        }
+                        let evidence: Vec<_> = observations.iter().enumerate().map(|(at, &(n, gaps))| {
+                            let width = draft_live(gaps, 6.min(hits.len() - at));
+                            (0..(n+1).min(width-1)).map(|i| {
+                                let input = &packed[at+i];
+                                let scores = alternatives[at][i].map(|id| {
+                                    let mut value = [0.];
+                                    let start = id as usize * input.len();
+                                    assert!(qrox::q8::matvec(&out.blocks[start..start+input.len()], input, &mut value));
+                                    value[0]
+                                });
+                                scores[1..].iter().copied().fold(f32::NEG_INFINITY, f32::max) - scores[0]
+                            }).collect::<Vec<_>>()
+                        }).collect();
+                        for weight in [0., 0.5, 1., 2., 4.] {
+                            for threshold in [f32::INFINITY, 0., 0.5, 1., 2., 3., 4., 5., 6.] {
+                                let (mut at, mut calls, mut layers, mut cuts, mut lost) = (0, 0, 0, 0, 0);
+                                while at < hits.len() {
+                                    let (n, gaps) = observations[at];
+                                    let width = draft_live(gaps, 6.min(hits.len() - at));
+                                    let keep = evidence[at].iter().enumerate()
+                                        .position(|(i, &d)| d > threshold + weight * gaps[i])
+                                        .map_or(width, |i| i+1);
+                                    cuts += usize::from(keep < width);
+                                    lost += (n+1).min(width) - (n+1).min(keep);
+                                    layers += width * depth + keep * (40-depth);
+                                    calls += 1;
+                                    at += (n+1).min(keep);
+                                }
+                                assert_eq!(at, hits.len());
+                                assert!(calls >= minimum_rounds(&hits) && layers >= 40 * hits.len());
+                                eprintln!("lens depth={depth} threshold={threshold} calls={calls} layers={layers} cuts={cuts} lost={lost} weight={weight}");
+                            }
+                        }
+                    }
+                }
                 if !suffixes.is_empty() {
                     assert_eq!(suffixes.len(), observations.len());
                     // The anchor is known to the transformer. Later positions
