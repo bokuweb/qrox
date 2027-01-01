@@ -133,7 +133,7 @@ jobs:
                 sed -n 's/^seq=0 ids=\[\(.*\)\]$/\1/p' "$dir/serial" | tr -d , >"$dir/ref"
                 test "$(wc -w <"$dir/ref")" -eq 80
                 if [[ "${{ inputs.compact_pair }}" == true ]]; then
-                  QROX_COMPARE_MTP_INPUTS=3 QROX_EXPECT_IDS="$dir/ref" bash benches/mtp_depth.sh "$model" "$prompt"
+                  QROX_PROFILE_GDN_PAIR=1 QROX_COMPARE_MTP_INPUTS=3 QROX_EXPECT_IDS="$dir/ref" bash benches/mtp_depth.sh "$model" "$prompt"
                 elif [[ "${{ inputs.cold_copy }}" == true ]]; then
                   bash benches/mtp_cold_copy.sh "$model" "$prompt" "$dir/ref"
                 else
