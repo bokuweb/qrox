@@ -2008,3 +2008,18 @@ bash benches/dflash_single.sh "$model" "$drafter" "$p/story.ids"
 転記の例では固定短縮による本体呼び出しの増加を回避した。
 物語では下書き位置が26.9%減った一方で、本体呼び出しは2回増えた。
 逐次生成での出力・復元とAMDでの実効速度は未検証。既定では無効。
+
+### 2位置を共有するExpertの一時領域
+
+[AMD EPYC 9V74 での合成測定](https://github.com/bokuweb/qrox/actions/runs/53090116142)。
+同じExpertの重みを繰り返し使い、連続位置と非連続位置を交互に処理。
+gate / up、SiLU、再量子化、down を含む1組の中央値（µs）。
+down は両方とも Q6_K。実モデルのルーティングや同期は含まない。
+
+| gate / up | 通常 | バッファ再利用＋連続入力の借用 | スタック上の2位置専用処理 |
+| --- | ---: | ---: | ---: |
+| Q6_K | 127.99 | 127.56 | 127.95 |
+| Q5_K | 153.89 | 153.32 | 153.78 |
+
+通常処理との出力のビット一致を確認。差が0.4%未満なので本番経路には追加しない。
+再現は `RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox inline_pair -- --include-ignored --nocapture --test-threads=1`。

@@ -1037,7 +1037,8 @@ struct GroupScratch {
 #[cfg(feature = "runtime")]
 thread_local! {
     pub(super) static BORROW_INPUTS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
-    pub(super) static INLINE_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    #[cfg(test)]
+    static INLINE_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static REUSE_GROUPS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static SCRATCH: std::cell::Cell<GroupScratch> = const {std::cell::Cell::new(GroupScratch {
         q: Vec::new(), a: Vec::new(), b: Vec::new(), h: Vec::new(), tmp: Vec::new()
@@ -1211,6 +1212,7 @@ fn group_run(
     }
     // Keep explicit work-stealing policies intact. Only serial pairs can
     // own both activations for the whole lifetime of the projections.
+    #[cfg(test)]
     if jobs.len() == 2 && INLINE_PAIR.get() && inputs.len() <= 6 && !finish
         && !GROUP_HALVES.get() && !JOIN_PROJECTIONS.get() && !matches!(HOT_ROWS.get(), 1 | 2)
     {
