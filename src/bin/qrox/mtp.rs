@@ -1193,6 +1193,8 @@ fn mtp_tail_pause_retries_and_preserves_successful_prefixes() {
 
 #[derive(Default)]
 pub(super) struct Shadow {
+    // Offline only. Follow the correct path to measure ranks beneath siblings.
+    branch: Option<[u64; 5]>,
     probe: Option<Box<Residual>>,
     scores: [f32; 5],
     ranks: [Vec<usize>; 5],
@@ -1510,7 +1512,7 @@ impl State {
                     trace.scores[scored] = prefix;
                     scored += 1;
                     first = false;
-                    return Ok((id, can_extend));
+                    return Ok((trace.branch.as_ref().map_or(id, |path| path[scored - 1]), can_extend));
                 }
                 let (weak, extend_prefix) = confidence.conditional(scored, before, prefix);
                 bypass = first && (gap.is_some_and(|g| g < w.first_gap) || weak);
@@ -1608,7 +1610,8 @@ impl State {
     }
 
     // Replay from each committed position in a separate cache. Future tokens
-    // are only exposed to the match counter, never to the draft shortlist.
+    // do not enter the shortlist. In branch diagnostics only, the next step
+    // is conditioned on the reference child after scoring all current choices.
     pub fn replay(
         &mut self,
         w: &Weights,
@@ -1642,18 +1645,40 @@ impl State {
                 }
             }
         }
+        let branch = std::env::var("QROX_MTP_SHADOW_BRANCH").as_deref() == Ok("1");
         if probe || recycle || !biases.is_empty() {
+            if branch {
+                return Err(invalid());
+            }
             trace.probe = Some(Box::new([[0.; H]; 4]));
         }
         for pos in prompt..tokens.len().saturating_sub(1) {
             let depth = 5.min(tokens.len() - pos - 1);
             trace.scores.fill(0.);
+            if branch {
+                let mut path = [0; 5];
+                path[..depth].copy_from_slice(&tokens[pos + 1..=pos + depth]);
+                trace.branch = Some(path);
+            }
             let (ids, used) = self.propose(
                 w, model, r, &tokens[..=pos], pos, depth, confidence,
                 Some(&mut trace), None, None, false, |_| false,
             )?.ok_or_else(invalid)?;
             if used != depth {
                 return Err(invalid());
+            }
+            if branch {
+                let mut path = [0; 5];
+                for i in 0..depth {
+                    if trace.ranks[i].is_empty() || ids[i] != tokens[pos + 1 + i] {
+                        return Err(invalid());
+                    }
+                    path[i] = trace.ranks[i].iter().position(|&v| v as u64 == ids[i])
+                        .map_or(0, |j| j + 1);
+                }
+                println!("mtp_branch={} depth={depth} ranks={path:?}", pos - prompt);
+                self.record(pos, std::iter::once(residuals[pos]));
+                continue;
             }
             // Use only logits from committed parents. Recompute them offline
             // because the streaming verifier normally retains just the winner.
