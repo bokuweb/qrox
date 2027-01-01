@@ -132,9 +132,35 @@ fn decode_rates(predicted: u64, target: u64, draft_head: u64, goal: f64) -> (f64
     (per_token, per_token * goal)
 }
 
+// Hold the verification boundaries fixed. Removing every discarded expert
+// and even the draft head cannot remove the fixed matrices or the first
+// expert row of each call. These are byte ratios, never speed predictions.
+fn traffic_ratios(
+    baseline: u64,
+    target: u64,
+    head: u64,
+    rejected: u64,
+    calls: u64,
+    serial: u64,
+) -> [f64; 3] {
+    let floor = calls.checked_mul(serial).unwrap();
+    let useful = target.checked_sub(rejected).unwrap();
+    assert!(floor > 0 && floor <= useful && useful <= baseline);
+    [target.checked_add(head).unwrap(), useful, floor].map(|bytes| baseline as f64 / bytes as f64)
+}
+
+#[test]
+fn traffic_floor_counts_terminal_singleton_and_keeps_one_expert_row() {
+    // Two verifications plus one terminal scalar for six decoded tokens.
+    assert_eq!(traffic_ratios(600, 460, 40, 60, 3, 100), [1.2, 1.5, 2.0]);
+}
+
 #[test]
 fn logical_rate_excludes_prefill_and_includes_draft_head() {
-    assert_eq!(decode_rates(5, 7_000_000_000, 1_000_000_000, 150.), (2., 300.));
+    assert_eq!(
+        decode_rates(5, 7_000_000_000, 1_000_000_000, 150.),
+        (2., 300.)
+    );
 }
 
 #[test]
@@ -197,6 +223,17 @@ fn profile_mtp_reads() {
             if let Ok(value) = env::var("QROX_MTP_GOAL_TPS") {
                 let goal: f64 = value.parse().expect("invalid QROX_MTP_GOAL_TPS");
                 let predicted = number(row(run, "threads="), "predicted");
+                let calls = number(
+                    row(run, "mtp_expert_traffic_calls="),
+                    "mtp_expert_traffic_calls",
+                ) + scalar;
+                let [actual, no_waste, shared] =
+                    traffic_ratios(baseline, target, r.draft_head, r.rejected, calls, serial);
+                eprintln!(
+                    "{} round={} target_calls={calls} serial_byte_ratio={actual:.4} no_reject_or_head_ratio={no_waste:.4} perfect_sharing_ratio={shared:.4}",
+                    path.display(),
+                    i + 1
+                );
                 let (gb, rate) = decode_rates(predicted, target, r.draft_head, goal);
                 eprintln!(
                     "{} round={} logical_gb_per_token={gb:.4} goal_tps={goal} logical_goal_gb_s={rate:.2}",
