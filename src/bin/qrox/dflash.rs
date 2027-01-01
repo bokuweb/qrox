@@ -1768,7 +1768,53 @@ mod tests {
         assert_eq!(route_floor(&layers, &[5, 1, 0], 6), (98, 1));
     }
 
-    fn replay_floor(path: std::ffi::OsString, len: usize, start: usize, hits: &[usize]) {
+    // Upper bound for a fixed resident subset chosen with hindsight.
+    // Charge the first load and allow a partial expert at the boundary.
+    // Returns logical bytes only. No prompt-dependent IDs are printed.
+    fn resident_routes(
+        layers: &[(u64, Vec<[u8; 8]>)],
+        positions: usize,
+        mut capacity: u64,
+    ) -> (u64, u64, u64) {
+        let (mut total, mut consecutive, mut saved) = (0, 0, 0);
+        let mut by_frequency = vec![0u64; positions + 1];
+        for (size, rows) in layers {
+            let mut counts = [0usize; 256];
+            for (i, row) in rows[..positions].iter().enumerate() {
+                for (j, &id) in row.iter().enumerate() {
+                    assert!(!row[..j].contains(&id));
+                    counts[id as usize] += 1;
+                    total += size;
+                    if i > 0 && rows[i - 1].contains(&id) {
+                        consecutive += size;
+                    }
+                }
+            }
+            for count in counts {
+                by_frequency[count] += size;
+            }
+        }
+        for (freq, bytes) in by_frequency.into_iter().enumerate().skip(2).rev() {
+            let keep = bytes.min(capacity);
+            saved += keep * (freq as u64 - 1);
+            capacity -= keep;
+        }
+        (total, consecutive, saved)
+    }
+
+    #[test]
+    fn resident_limit_is_global_and_charges_first_load() {
+        let a = [0, 1, 2, 3, 4, 5, 6, 7];
+        let b = [8, 9, 10, 11, 12, 13, 14, 15];
+        let layers = [(10, vec![a, b, a]), (1, vec![a, a, a])];
+        assert_eq!(resident_routes(&layers, 3, 0), (264, 16, 0));
+        assert_eq!(resident_routes(&layers, 3, 13), (264, 16, 21));
+        assert_eq!(resident_routes(&layers, 3, u64::MAX), (264, 16, 96));
+        assert_eq!(resident_routes(&layers, 2, 13), (176, 8, 8));
+    }
+
+    fn load_routes(path: std::ffi::OsString, len: usize, start: usize) -> Vec<(u64, Vec<[u8; 8]>)> {
+        assert!(start < len);
         let text = std::fs::read_to_string(path).unwrap();
         let mut layers = Vec::new();
         let mut rows = Vec::new();
@@ -1797,6 +1843,26 @@ mod tests {
         }
         assert!(rows.is_empty());
         assert_eq!(layers.len(), 40);
+        layers
+    }
+
+    #[test]
+    #[ignore = "requires QROX_REPLAY_ROUTES, QROX_REPLAY_IDS and QROX_REPLAY_PROMPT"]
+    fn profile_resident_routes() {
+        let len = std::fs::read_to_string(std::env::var_os("QROX_REPLAY_IDS").unwrap())
+            .unwrap().split_whitespace().count();
+        let prompt: usize = std::env::var("QROX_REPLAY_PROMPT").unwrap().parse().unwrap();
+        assert!(prompt > 0 && prompt < len);
+        let layers = load_routes(std::env::var_os("QROX_REPLAY_ROUTES").unwrap(), len, prompt - 1);
+        let positions = len - prompt;
+        for mib in [32, 128, 256, 512] {
+            let (total, previous, saved) = resident_routes(&layers, positions, mib << 20);
+            eprintln!("route_resident positions={positions} mib={mib} total={total} previous={previous} saved={saved}");
+        }
+    }
+
+    fn replay_floor(path: std::ffi::OsString, len: usize, start: usize, hits: &[usize]) {
+        let layers = load_routes(path, len, start);
         let perfect = vec![hits.len(); hits.len()];
         let single = route_floor(&layers, hits, 1);
         for width in [2, 3, 4, 5, 6] {
