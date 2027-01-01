@@ -3112,6 +3112,30 @@ fn grouped_projections_match_individual_experts_full_q6() {
 
 #[cfg(all(test, feature = "runtime"))]
 #[test]
+fn tuned_q6_pair_matches_whole_and_split_experts() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    pool.broadcast(|_| TUNED_PAIR.set(true));
+    pool.install(|| {
+        for (kind, size) in [(13, 176), (14, 210)] {
+            let (mut q, weights) = fixture(kind, size, (14, 210), 17);
+            let first = q;
+            q.rotate_left(1);
+            let inputs = [first, q];
+            let mut expected = [[0.; 2048]; 2];
+            group_run(&weights, &[(0, 0), (0, 8)], &inputs, &mut expected, false, false);
+            for project in [local_pair, quarter_pair] {
+                let mut actual = [[f32::NAN; 2048]; 2];
+                project(&weights, &inputs, &mut actual, false, [true; 2]);
+                assert!(actual.as_flattened().iter().zip(expected.as_flattened())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+    });
+    assert!(pool.broadcast(|_| TUNED_CALLS.take()).iter().sum::<usize>() > 0);
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
 fn tail_split_preserves_pair_rows() {
     // Three identical pair jobs on two workers force whole, half and
     // quarter projections in one dispatch, independent of stealing order.
