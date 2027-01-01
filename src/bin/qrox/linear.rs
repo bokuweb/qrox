@@ -354,6 +354,11 @@ impl Mix {
         false
     }
 
+    #[cfg(feature = "runtime")]
+    fn can_mix_prefix(&self, width: usize) -> bool {
+        (2..6).contains(&width) && (!self.both_widths() || (width == 2 && HC_PAIR_DOWN.get()))
+    }
+
     fn mix<const N: usize>(
         &self,
         residual: &[impl std::borrow::Borrow<Residual> + Sync; N],
@@ -738,6 +743,32 @@ impl Mix {
                 },
             });
         }
+        #[cfg(all(
+            feature = "runtime", target_arch = "x86_64",
+            target_feature = "avx512vnni", target_feature = "avx512vl",
+            target_feature = "f16c", target_feature = "fma"
+        ))]
+        if N == 2 && self.both_widths() && HC_PAIR_DOWN.get() {
+            // Both raw projections may already have been released.
+            let chunks = hidden.as_chunks::<32>().0;
+            let x: [[_; 2]; 8] = std::array::from_fn(|k| {
+                std::array::from_fn(|i| qrox::q8::Single::pack(&quant(&chunks[i * 8 + k])))
+            });
+            let sum = Self::gate_tiles::<2>(normed, |row, dst| {
+                for (j, tile) in dst.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                    self.panels.up[row / 16 + j].score2_lane(&x, tile);
+                }
+                true
+            });
+            return std::array::from_fn(|i| Branch {
+                input: std::array::from_fn(|j| sum[j][i] * 0.25),
+                inject: if low.len() == 256 {
+                    [0.; 4]
+                } else {
+                    std::array::from_fn(|k| 2. * sigmoid(low[256 + k][i] * 0.25))
+                },
+            });
+        }
         #[cfg(feature = "runtime")]
         if ((N == 2 && FUSE_GATE2.get()) || (matches!(N, 3 | 4) && FUSE_GATE34.get()))
             && crate::parallel::active()
@@ -1023,7 +1054,7 @@ impl<A: Attention> Linear<A> {
         } = schedule {
             if COMPACT_PAIR.get() && caches.len() == 1 && tap.is_none()
                 && TRIM_RESIDUAL.get() && LIVE_MIX.get() && crate::parallel::active()
-                && !self.attn_mix.both_widths() && !self.ffn_mix.both_widths()
+                && self.attn_mix.can_mix_prefix(2) && self.ffn_mix.can_mix_prefix(2)
             {
                 self.step_pair(caches, (&mut res[..2]).try_into().unwrap(), stages, parallel_mix);
                 return;
@@ -1090,9 +1121,8 @@ impl<A: Attention> Linear<A> {
                 finished,
             } = _schedule
             {
-                if (2..6).contains(&projection_width)
-                    && LIVE_MIX.get()
-                    && !m.both_widths()
+                if LIVE_MIX.get()
+                    && m.can_mix_prefix(projection_width)
                     && finished == std::array::from_fn(|i| i >= projection_width)
                 {
                     return m.mix_prefix(
@@ -2348,13 +2378,13 @@ fn profile_hc_sigmoid() {
 #[test]
 #[ignore = "compare two-position panel projection with raw rows on AVX-512"]
 fn panel_pair_mix_prefix_matches_full_tile() {
-    let (mut mix, real) = hc_fixture();
     rayon::ThreadPoolBuilder::new().num_threads(4).stack_size(8 << 20).build().unwrap().install(|| {
-        let bytes = mix.pack16(true, false);
         FUSE_GATE2.set(true);
         REUSE_MIX.set(true);
         HC_PAIR_HITS.set(0);
         for down in [260, 256] {
+            let (mut mix, real) = hc_fixture();
+            let bytes = mix.pack16(true, false);
             mix.down.rows = down;
             mix.down.blocks.make_mut().truncate(down * 256);
             let rows: [Residual; 2] =
@@ -2381,7 +2411,37 @@ fn panel_pair_mix_prefix_matches_full_tile() {
                 (t[49] + t[50]).as_secs_f64() * 5e5
             });
             println!("hc_pair real={real} rows={down} bytes={bytes} raw_us={raw:.2} panel_us={panel:.2}");
+
+            mix.pack16(true, true);
+            assert_eq!(mix.release_raw(), 4456448);
+            HC_PAIR_DOWN.set(false);
+            assert!(!mix.can_mix_prefix(2));
+            HC_PAIR_DOWN.set(true);
+            assert!(mix.can_mix_prefix(2));
+            assert!(!mix.can_mix_prefix(3));
+            let six: [Residual; 6] =
+                std::array::from_fn(|i| std::array::from_fn(|s| gdn::sample(i * 4 + s)));
+            let mut times = [vec![], vec![]];
+            for i in 0..208 {
+                let pair = matches!(i % 4, 1 | 2);
+                let start = Instant::now();
+                let out = if pair {
+                    mix.mix_prefix(&six, 2, true)
+                } else {
+                    mix.mix6_parallel(&six)
+                };
+                let elapsed = start.elapsed();
+                check_hc_rows(&reference, &out[..2]);
+                if i >= 8 {
+                    times[pair as usize].push(elapsed);
+                }
+            }
+            let [six, pair] = times.map(|mut t| {
+                t.sort_unstable();
+                (t[49] + t[50]).as_secs_f64() * 5e5
+            });
+            println!("hc_released real={real} rows={down} six_us={six:.2} pair_us={pair:.2}");
         }
-        assert_eq!(HC_PAIR_HITS.get(), 208);
+        assert_eq!(HC_PAIR_HITS.get(), 416);
     });
 }

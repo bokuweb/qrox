@@ -9790,8 +9790,7 @@ impl Model {
                                 let started = trace.then(Instant::now);
                                 let trim_mix = execution.trim_head_mix
                                     && execution.mtp > 0
-                                    && live < 6
-                                    && !self.head.both_widths();
+                                    && self.head.can_mix_prefix(live);
                                 let mixed = if trim_mix {
                                     self.head.mix_prefix(
                                         &inputs, live, execution.parallel_mix && crate::parallel::active(),
