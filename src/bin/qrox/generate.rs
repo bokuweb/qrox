@@ -173,6 +173,8 @@ enum Block {
 }
 #[derive(Clone, Copy)]
 struct Execution {
+    replay_prefill: Option<usize>,
+    replay_range: (usize, usize),
     grouped: bool,
     wide: bool,
     prefill120: bool,
@@ -551,6 +553,29 @@ pub fn run(
         .unwrap_or_else(|_| "8".into())
         .parse::<usize>()
         .map_err(|_| invalid())?;
+    let replay_prefill = std::env::var_os("QROX_REPLAY_PREFILL")
+        .map(|v| {
+            let n = v.to_str().ok_or_else(invalid)?.parse::<usize>().map_err(|_| invalid())?;
+            if six || count != 1 || n == 0 || n > ids[0].len() || ids[0].len() > 120
+                || std::env::var_os("QROX_REFERENCE").is_none()
+            {
+                return Err(invalid());
+            }
+            Ok(n)
+        })
+        .transpose()?;
+    let replay_range = match std::env::var("QROX_REPLAY_INJECT").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("all") => (0, usize::MAX),
+        Ok(mode) if std::env::var_os("QROX_ISOLATE_LAYERS").is_some() => {
+            let split = replay_prefill.ok_or_else(invalid)?;
+            match mode {
+                "prompt" => (0, split),
+                "decode" => (split, usize::MAX),
+                _ => return Err(invalid()),
+            }
+        }
+        _ => return Err(invalid()),
+    };
     if std::env::var_os("QROX_ISOLATE_LAYERS").is_some() {
         if six || count != 1 || std::env::var_os("QROX_REFERENCE").is_none() {
             return Err(io::Error::new(
@@ -2006,6 +2031,8 @@ pub fn run(
         println!("mtp_weak_window={mtp_weak_window}");
         println!("mtp_first_window={mtp_first_window}");
         let execution = Execution {
+            replay_prefill,
+            replay_range,
             mtp_reject_pct,
             mtp_confidence,
             mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
@@ -7252,6 +7279,10 @@ impl Model {
             stages,
         } = pass;
 
+        // Teacher-forced decode uses the same schedule and cache updates as
+        // ordinary generation. The reference still spans the complete input.
+        let reference_end = seq_prompt;
+        let seq_prompt = execution.replay_prefill.unwrap_or(seq_prompt);
         let timer = Instant::now();
         let mut tile: Vec<Position<N>> = Vec::with_capacity(end - pos);
         // Pad the temporal tile locally. Only the live prefix may enter
@@ -7347,7 +7378,9 @@ impl Model {
         } else {
             0
         };
-        let reference = if N == 1 && end == seq_prompt {
+        let reference = if N == 1 && (end == reference_end
+            || (execution.replay_prefill.is_some() && std::env::var_os("QROX_ISOLATE_LAYERS").is_some()))
+        {
             std::env::var_os("QROX_REFERENCE")
                 .map(std::fs::read)
                 .transpose()?
@@ -7355,9 +7388,9 @@ impl Model {
             None
         };
         let isolate = reference.is_some() && std::env::var_os("QROX_ISOLATE_LAYERS").is_some();
-        let stride = if isolate { seq_prompt * 32768 } else { 32768 };
+        let stride = if isolate { reference_end * 32768 } else { 32768 };
         if let Some(bytes) = &reference {
-            if (isolate && pos != 0) || bytes.len() != self.layers.len() * stride {
+            if (isolate && pos != 0 && execution.replay_prefill.is_none()) || bytes.len() != self.layers.len() * stride {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "wrong QROX_REFERENCE size",
@@ -7506,6 +7539,7 @@ impl Model {
             }
             if let Some(bytes) = &reference {
                 let rows = &bytes[l * stride..(l + 1) * stride];
+                let rows = if isolate { &rows[pos * 32768..end * 32768] } else { rows };
                 let mut compared = 0;
                 let mut total_err = 0.;
                 let mut total_norm = 0.;
@@ -7525,7 +7559,7 @@ impl Model {
                         norm += y * y;
                     }
                     let rel = (err / norm).sqrt();
-                    if start + i + 1 == tile.len() {
+                    if start + i + 1 == tile.len() && end == reference_end {
                         eprintln!("layer={l} rel_l2={rel:.8}");
                     }
                     // llama.cpp may only emit the last prompt row at layer 39.
@@ -7534,7 +7568,7 @@ impl Model {
                         total_err += err;
                         total_norm += norm;
                         if rel > worst.1 {
-                            worst = (i, rel);
+                            worst = (pos + i, rel);
                         }
                     }
                 }
@@ -7545,7 +7579,9 @@ impl Model {
                     );
                 }
                 // Diagnostic replay only. Feed each layer the reference inputs.
-                if isolate && l + 1 < self.layers.len() {
+                if isolate && l + 1 < self.layers.len()
+                    && pos >= execution.replay_range.0 && end <= execution.replay_range.1
+                {
                     for ((x, _), src) in tile.iter_mut().zip(rows.chunks_exact(32768)) {
                         for (v, bytes) in x[0].as_flattened_mut().iter_mut().zip(src.chunks_exact(4)) {
                             *v = f32::from_le_bytes(bytes.try_into().unwrap());
@@ -8796,6 +8832,8 @@ impl Model {
                 pos + width
             } else if pos < prefix {
                 (pos + prompt_step).min(prefix)
+            } else if let Some(n) = execution.replay_prefill {
+                if pos < n { (pos + prompt_step).min(n) } else { pos + 1 }
             } else if pos < prompt {
                 (pos + if prompt_step >= 120 {
                     prompt_step / N

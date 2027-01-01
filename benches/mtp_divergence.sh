@@ -26,9 +26,20 @@ awk -v step="$4" -v meta="$d/meta" '
 ' "$2" "$3" >"$d/input.ids"
 read -r prompt expected <"$d/meta"
 rows=$((prompt+$4-1))
+# Use the same prefill boundary on both sides. Leave unset to reproduce the
+# original all-at-once qrox diagnostic.
+case ${QROX_REPLAY_PREFILL:-} in
+    auto|"$prompt") export QROX_REPLAY_PREFILL=$prompt ;;
+    "") unset QROX_REPLAY_PREFILL ;;
+    *) echo "replay prefill must match the prompt" >&2; exit 2 ;;
+esac
 export QROX_THREADS=${QROX_THREADS:-4} QROX_QSA_FLASH_INPUTS=1 QROX_PREFILL120=1
 export QROX_PREDICT=1 QROX_MMAP_Q8=1
-unset QROX_ISOLATE_LAYERS
+unset QROX_ISOLATE_LAYERS QROX_REPLAY_INJECT
+kinds=(cumulative isolated)
+if [[ -n ${QROX_REPLAY_PREFILL:-} && $rows -gt $prompt ]]; then
+    kinds+=(prompt decode)
+fi
 QROX_REFERENCE_PREFILL=$prompt QROX_REFERENCE_FLASH=auto QROX_ISOLATE_LAYERS=1 \
     "$LLAMA_RESIDUAL" "$1" "$d/all.bin" 0 <"$d/input.ids" >"$d/reference" 2>"$d/capture.log"
 grep "^best=$expected " "$d/reference" || { echo "standard greedy mismatch" >&2; exit 1; }
@@ -38,14 +49,26 @@ for ((i=1;i<=40;i++)); do
 done >"$d/last.bin"
 for mode in 00 10 11; do
     export QROX_Q8_EVEN=${mode:0:1} QROX_Q8_DIRECT=${mode:1:1}
-    for kind in cumulative isolated; do
+    for kind in "${kinds[@]}"; do
         (
             export QROX_REFERENCE="$d/last.bin"
-            if [[ $kind == isolated ]]; then
+            if [[ $kind != cumulative ]]; then
                 export QROX_ISOLATE_LAYERS=1 QROX_REFERENCE="$d/all.bin"
+                if [[ $kind != isolated ]]; then export QROX_REPLAY_INJECT=$kind; fi
             fi
             "$bin" "$1" --generate "$d/input.ids"
         ) >"$d/$mode-$kind.out" 2>"$d/$mode-$kind.trace"
+        if [[ $kind != cumulative && -n ${QROX_REPLAY_PREFILL:-} ]]; then
+            awk -F'[ =]' -v steps="$4" -v prompt="$prompt" '
+                /^residual_rows=/ {
+                    if ($4 != n%40 || (n>=40 && $2!=1) ||
+                        (n<39 && $2!=prompt) || (n==39 && $2!=1 && $2!=prompt)) exit 1
+                    n++
+                }
+                /^layer=/ { if ($2!=last++) exit 1 }
+                END { if (n!=40*steps || last!=40) exit 1 }
+            ' "$d/$mode-$kind.trace" || { echo "incomplete sequential replay" >&2; exit 1; }
+        fi
         printf '%s %s ' "$mode" "$kind"
         grep '^layer=39 ' "$d/$mode-$kind.trace"
         grep '^seq=0 ' "$d/$mode-$kind.out"
