@@ -839,6 +839,8 @@ pub(super) struct State {
     #[cfg(test)]
     conditional: [f32; 5],
     #[cfg(test)]
+    wide: Vec<(f32, usize)>,
+    #[cfg(test)]
     tree: Vec<(usize, u64, f32)>,
     #[cfg(test)]
     look: Option<Lookahead>,
@@ -1357,6 +1359,36 @@ impl State {
                 let k = (id * 256 + j) * 2;
                 bf([b[k], b[k + 1]])
             };
+            #[cfg(test)]
+            if i == 1 && !prefix3 && std::env::var_os("QROX_REPLAY_WIDE").is_some() {
+                // Recompute the first column independently, with the same sparse vocabulary.
+                assert!(w.sparse);
+                let width = H / 32;
+                let input = &packed[width..2 * width];
+                let prefix = vocab.next_multiple_of(crate::parallel::DRAFT_PAGE);
+                let mut logits = vec![[0.0; 1]; prefix];
+                assert!(qrox::q8::matvec_columns(&model.out.blocks[..prefix * width], input, &mut logits));
+                self.wide = logits.into_iter().enumerate().map(|(id, [s])| (s, id)).collect();
+                let mut extra: Vec<_> = history[..=pos].iter().map(|&t| t as usize)
+                    .filter(|&id| id >= prefix).collect();
+                extra.sort_unstable();
+                extra.dedup();
+                for id in extra {
+                    let mut row = [[0.0; 1]];
+                    assert!(qrox::q8::matvec_columns(&model.out.blocks[id * width..][..width], input, &mut row));
+                    self.wide.push((row[0][0], id));
+                }
+                let order = |a: &(f32, usize), b: &(f32, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+                self.wide.select_nth_unstable_by(256, order);
+                self.wide.truncate(256);
+                self.wide.sort_unstable_by(order);
+                assert_eq!(self.wide[..16], best);
+                for (s, id) in &mut self.wide {
+                    for j in 0..256 {
+                        *s += code(&w.pred, prev, j) * hp[256 + j] * code(&w.succ, *id, j);
+                    }
+                }
+            }
             let mut top = (f32::NEG_INFINITY, 0);
             let mut second = f32::NEG_INFINITY;
             #[cfg(test)]
@@ -1709,6 +1741,7 @@ mod tests {
                 let mut short = State::new(first - 1);
                 let mut observations = Vec::new();
                 let mut witnesses = Vec::new();
+                let mut wide = Vec::new();
                 let mut look = Vec::new();
                 let mut suffixes = Vec::new();
                 state.probe = Some([0; 16]);
@@ -1756,6 +1789,7 @@ mod tests {
                         let hits = plan.ids.iter().zip(gold).take_while(|(a, b)| a == b).count();
                         look.push((hits, plan.branches, plan.ids[0] != draft[0]));
                     }
+                    wide.push(state.wide.clone());
                     let probe = state.probe.unwrap();
                     assert!(state.ranks[0].iter().all(|&id| probe.contains(&(id as usize))));
                     witnesses.push((draft, gold[0], probe.contains(&(gold[0] as usize))));
@@ -1882,6 +1916,7 @@ mod tests {
                     let mut policy = DraftWidth::default();
                     let (mut cursor, mut calls, mut small, mut verified) = (0, 0, 0, 0);
                     let mut rows = 0;
+                    let mut starts = Vec::new();
                     let (mut misses, mut cross, mut probed, mut suffix) = (0, 0, 0, 0);
                     while cursor < observations.len() {
                         rows += scan_rows[cursor];
@@ -1897,6 +1932,9 @@ mod tests {
                             _ => draft_live(margins, budget),
                         };
                         let advance = (matches + 1).min(live);
+                        if live > 1 {
+                            starts.push(cursor);
+                        }
                         if matches == 0 && live > 1 {
                             let (draft, gold, hint) = &witnesses[cursor];
                             let duplicate = draft[1..live - 1].contains(gold);
@@ -1912,6 +1950,21 @@ mod tests {
                         verified += live;
                         calls += 1;
                         small += usize::from(narrow);
+                    }
+                    if mode == "trim" && !wide[0].is_empty() {
+                        for k in [16, 32, 64, 128, 256] {
+                            let (mut covered, mut gained, mut lost) = (0, 0, 0);
+                            for &at in &starts {
+                                let (draft, gold, _) = &witnesses[at];
+                                let rows = &wide[at][..k];
+                                let winner = rows.iter().copied().reduce(|a,b| if b.0 > a.0 { b } else { a }).unwrap().1 as u64;
+                                if k == 16 { assert_eq!(winner, draft[0]); }
+                                covered += usize::from(rows.iter().any(|&(_, id)| id as u64 == *gold));
+                                gained += usize::from(winner == *gold && draft[0] != *gold);
+                                lost += usize::from(winner != *gold && draft[0] == *gold);
+                            }
+                            eprintln!("wide k={k} starts={} covered={covered} gained={gained} lost={lost}", starts.len());
+                        }
                     }
                     eprintln!("mode={mode} tokens={cursor} calls={calls} short={small} verified={verified} rows={rows} misses={misses} cross={cross} probed={probed} suffix={suffix}");
                 }
