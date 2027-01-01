@@ -1241,7 +1241,7 @@ pub mod packed {
                         }
                     }
                 }
-                for (y, pair) in dst.iter_mut().zip(reduce_pairs(acc)) {
+                for (y, pair) in dst.iter_mut().zip(reduce_pairs::<R, 1, 2>(acc)) {
                     y[..2].copy_from_slice(&pair);
                 }
             }
