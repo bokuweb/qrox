@@ -257,6 +257,10 @@ jobs:
             fi
             cargo test --locked --release --lib six_matches_independent_columns
             cargo test --locked --release --lib dual_matches_columns
+            if [[ "$QROX_SIGN_MODE" == 564 ]]; then
+              cargo test --locked --release --bin qrox shifted_pair_matches_raw_across_workers | tee shift-test.log
+              grep -q '1 passed' shift-test.log
+            fi
             if [[ "$QROX_SIGN_MODE" == 534 || "$QROX_SIGN_MODE" == 544 ]]; then
               cargo test --locked --release --lib profile_grouped_cross -- --ignored --nocapture
             fi

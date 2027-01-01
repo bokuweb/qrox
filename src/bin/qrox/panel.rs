@@ -226,3 +226,37 @@ pub(super) fn shifted_pair(
         run((w, y));
     }
 }
+
+#[test]
+fn shifted_pair_matches_raw_across_workers() {
+    use qrox::q8::{packed::Shift16, Block};
+    let mut seed = 0xc02d_1685u32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let mut block = || Block {
+        scale: (0x2400 | (next() as u16 & 0x83ff)).to_le_bytes(),
+        values: std::array::from_fn(|_| next() as i8),
+    };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+    for width in [64, 128] {
+        // Distinct rows and a short final tile catch mistakes in the parallel split.
+        let w: Vec<_> = (0..84 * width).map(|_| block()).collect();
+        let x: Vec<_> = (0..6 * width).map(|_| block()).collect();
+        let packed: Vec<_> = w.chunks_exact(16).map(Shift16::pack).collect();
+        let mut expected = [[17.; 6]; 84];
+        assert!(qrox::q8::matvec_prefix::<2, 6>(&w, &x[..2 * width], &mut expected));
+        let check = || {
+            let mut actual = [[17.; 6]; 84];
+            shifted_pair(&packed, &x, &mut actual, width == 64);
+            for (a, b) in actual.iter().zip(expected.iter()) {
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+            }
+        };
+        check();
+        pool.install(check);
+    }
+}
