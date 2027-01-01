@@ -4085,3 +4085,33 @@ count. C paid 4887 ms target, 275 ms scalar, 255 ms proposal, 116 ms
 recovery and 752 ms logits (component medians). Shifted A/B/C gave
 10.49/10.28/10.31 tok/s with no accepted guesses. Compare A and C within
 each run because host speed varied between jobs. Leave flex off by default.
+
+### 2位置の検証でFP32ルーターの重みを共有
+
+QROX_LIVE_ROUTER=1 と QROX_LIVE_ROUTER_TILE=1 を指定すると、2位置のときだけ
+2行ずつFP32重みを共有する。各内積の8レーンと加算順を保つ。既定は無効。
+3〜5位置と圧縮済みルーターは従来経路。profile_live_router_tiles は
+40層の合成重みで上位8件と確率を全層照合後、順番を変えて各12回測定する。
+
+[EPYC 9V45、4スレッドの合成測定](https://github.com/bokuweb/qrox/actions/runs/53168722969/attempts/3)
+での40層合計の中央値（µs）。
+
+|位置数|従来|1行共有|2行共有|4行共有|
+|---:|---:|---:|---:|---:|
+|2|2196|1965|1833|7087|
+|3|2707|4166|3386|9631|
+|4|3224|4661|12735|12284|
+|5|3734|5099|15554|15020|
+
+QROX_COMPARE_MTP_ROUTER=1 で benches/mtp_depth.sh を実行。
+合成モデル、入力9、出力80、下書き1、通常生成後にABBA BAABの順で
+測定した。Aは従来、Bは2行共有。16試行すべてで通常のqroxと生成IDが一致。
+各4回の中央値。実モデルやllama.cppとの比較は含まない。
+
+|下書き|採択/検証|A→B tok/s|本体検証 ms|GDN FFN ms|QSA FFN ms|
+|---|---:|---:|---:|---:|---:|
+|通常|33/45|17.03→17.32|3607→3546|833→816|267→262|
+|列をずらす|0/78|10.38→10.41|5884→5853|1350→1342|439→432|
+
+通常のルーター単体の差は45回で約16 ms相当。本体検証の差61 msには、
+変更していないAttentionなどの変動も含まれる。生成速度の向上幅は未確定。
