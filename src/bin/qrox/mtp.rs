@@ -22,6 +22,7 @@ pub(super) struct Confidence {
     keep: f32,
     deep: f32,
     extend: f32,
+    pub second_pct: u8,
 }
 
 // A run contains only completely verified neural proposals. A skipped
@@ -609,11 +610,27 @@ impl Confidence {
             keep,
             deep: keep.max(f32::from(deep) / 100.),
             extend,
+            second_pct: 0,
         })
     }
 
     pub fn tail_enabled(self) -> bool {
         self.extend > 0.
+    }
+
+    // A predictable continuation can follow an uncertain first token.
+    // Only relax the second step. A third still needs the full prefix mass.
+    fn conditional(self, scored: usize, before: f32, prefix: f32) -> (bool, bool) {
+        let (weak, extend) = self.thresholds(scored, prefix);
+        if self.second_pct == 0 {
+            return (weak, extend);
+        }
+        let floor = f32::from(self.second_pct) / 100.;
+        match scored {
+            0 => (weak, extend || prefix >= floor),
+            1 if before >= floor && prefix >= 0.95 * before => (false, extend),
+            _ => (weak, extend),
+        }
     }
 
     fn thresholds(self, scored: usize, prefix: f32) -> (bool, bool) {
@@ -630,6 +647,22 @@ impl Confidence {
         };
         (prefix < floor, prefix >= next)
     }
+}
+
+#[test]
+fn conditional_second_preserves_first_and_deep_gates() {
+    let mut policy = Confidence::new(40, 80, 95, 0).unwrap();
+    assert_eq!(policy.conditional(0, 1., 0.70), (false, false));
+    assert_eq!(policy.conditional(1, 0.70, 0.69), (true, false));
+    policy.second_pct = 70;
+    assert_eq!(policy.conditional(0, 1., 0.39), (true, false));
+    assert_eq!(policy.conditional(0, 1., 0.69), (false, false));
+    assert_eq!(policy.conditional(0, 1., 0.70), (false, true));
+    assert_eq!(policy.conditional(1, 0.70, 0.66), (true, false));
+    assert_eq!(policy.conditional(1, 0.70, 0.69), (false, false));
+    assert_eq!(policy.conditional(1, 0.98, 0.81), (false, false));
+    assert_eq!(policy.conditional(1, 0.98, 0.96), (false, true));
+    assert_eq!(policy.conditional(2, 0.80, 0.79), (true, false));
 }
 
 #[test]
@@ -1331,6 +1364,7 @@ impl State {
                 let rank_gap = (first && w.first_gap > 0.)
                     || (!first && w.tail_gap > 0.)
                     || (can_extend && w.min_gap > 0.);
+                let before = prefix;
                 let (id, gap) = w.next(
                     model,
                     x,
@@ -1365,7 +1399,7 @@ impl State {
                     first = false;
                     return Ok((id, can_extend));
                 }
-                let (weak, extend_prefix) = confidence.thresholds(scored, prefix);
+                let (weak, extend_prefix) = confidence.conditional(scored, before, prefix);
                 bypass = first && (gap.is_some_and(|g| g < w.first_gap) || weak);
                 // The first-token threshold is independent of tail pruning.
                 // Later weak guesses become the verifier's correction slot.

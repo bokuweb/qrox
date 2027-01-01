@@ -1340,6 +1340,7 @@ pub fn run(
     };
     let deep_keep_pct = percentages("QROX_MTP_DEEP_KEEP_PCT")?;
     let reject_pct = percentages("QROX_MTP_REJECT_PCT")?;
+    let second_pct = percentages("QROX_MTP_SECOND_PCT")?;
     let first_pct = percentages("QROX_MTP_FIRST_PCT")?;
     let mtp_tail_pause = flags("QROX_MTP_TAIL_PAUSE", "0")?;
     let mtp_draft_run = flags("QROX_MTP_DRAFT_RUN", "0")?;
@@ -2216,12 +2217,19 @@ pub fn run(
         let mtp_reject_pct = reject_pct[round % reject_pct.len()];
         let mtp_first_pct = first_pct[round % first_pct.len()];
         let mtp_deep_keep_pct = deep_keep_pct[round % deep_keep_pct.len()];
-        let mtp_confidence = mtp::Confidence::new(
+        let mut mtp_confidence = mtp::Confidence::new(
             mtp_first_pct,
             mtp_keep_pct,
             mtp_prefix_pct,
             mtp_deep_keep_pct,
         )?;
+        mtp_confidence.second_pct = second_pct[round % second_pct.len()];
+        if mtp_confidence.second_pct > 0 {
+            if mtp_confidence.second_pct >= mtp_prefix_pct || mtp_keep_pct == 0 {
+                return Err(invalid());
+            }
+            println!("mtp_second_pct={}", mtp_confidence.second_pct);
+        }
         let mtp_cold_pause = cold_pauses[round % cold_pauses.len()];
         let mtp_cold_copy = cold_copies[round % cold_copies.len()];
         let mtp_novel_floor = novel_floor[round % novel_floor.len()];
