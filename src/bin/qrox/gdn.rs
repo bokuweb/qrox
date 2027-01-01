@@ -2590,7 +2590,13 @@ fn fused_convolution_and_packing_match_each_step() {
             INPUT_PAIR.set(true);
             let steps = tile + 2;
             let mut prefix = before.clone();
-            let inputs = layer.temporal_inputs(&mut prefix.history, &bas, &projected, steps);
+            // A shorter verification may reuse a buffer from a longer one.
+            // Poison all stale columns, including the gate projection.
+            let mut reused = projected.clone();
+            for row in &mut reused {
+                row[steps..].fill(f32::NAN);
+            }
+            let inputs = layer.temporal_inputs(&mut prefix.history, &bas, &reused, steps);
             let short = layer.temporal_heads(&mut prefix.state, &inputs, tile != 0, steps);
             draft.state.0.fill(f32::NAN);
             let short_direct = layer.direct_heads(&mut draft, &inputs, steps);
