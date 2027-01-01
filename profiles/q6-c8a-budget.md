@@ -2783,3 +2783,29 @@ Q6_K 88本・Q5_K 32本、単独、入力41、生成112。両条件で
 実モデル、c8a.8xlarge、標準llama.cppとの比較は含まない。
 
 再現は `MTP_PAIR=true MTP_YMM=true QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_SIGN_ROWS=1 QROX_SIGN_MODE=11 bash benches/mtp_synthetic.sh`。
+
+### MTPの先頭2位置でのQ6_K Expert共有と単独経路
+
+`QROX_PROFILE_Q6_STREAM=1` で `profile_full_ffn` を実行。
+`m1-qwen4/mtp5.routes` の600レコードから等間隔に96組を選び、各層の先頭2位置を使用。
+共通Expert数0〜7の度数は順に8、13、18、11、19、12、14、1。
+88組で重複があるが、2位置で独立に読む場合の1536回のうち省ける重み読み出しは
+最大309回（20.1%）。これは選択回数に基づく見積もりで、DRAM転送量の実測ではない。
+共有Expertの処理を固定し、残る918回の単独Expertでgate/upとdownの実装を切り替えた。
+4スレッド、全Expertの重みは合成Q6_K、入力も合成。順番を入れ替え4周し、
+各組の平均時間を比較。Expertの振り分け・演算・出力の合算を含み、Attentionや語彙投影は含まない。
+
+[EPYC 9V74での結果](https://github.com/bokuweb/qrox/actions/runs/53094217251/attempts/3)。
+全設定で出力ビット一致。時間比は各組で基準に対する比を計算した後の中央値。
+
+|gate/up|down|中央値 µs|時間比|短縮した組|
+|---|---|---:|---:|---:|
+|blocks4|blocks4|854.4|1.0000|基準|
+|blocks4|shuffle|822.5|0.9691|75/96|
+|行単位|blocks4|768.2|0.9362|89/96|
+|行単位|shuffle|748.9|0.9096|91/96|
+
+1位置の別トレースでdownだけを変更した場合は0.9848（69/96）。
+Rustの単独生成で `QROX_Q6_ROW_GATE=1 QROX_Q6_SHUFFLE_DOWN=1` を指定して試せる。
+Q6 blocks4が有効な場合に限定し、gate/upはstream指定を優先。既定は変更しない。
+実モデルでの比較には `QROX_COMPARE_Q6_ROWS=1 bash benches/mtp_pack_prefix.sh MODEL PROMPT_IDS` を使う。

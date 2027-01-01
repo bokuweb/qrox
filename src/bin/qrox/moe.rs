@@ -613,8 +613,7 @@ thread_local! {
     pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_SHUFFLE_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_SPARSE_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
-    #[cfg(test)]
-    static Q6_ROW_GATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static Q6_ROW_GATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_STREAM: std::cell::Cell<[bool; 2]> = const {std::cell::Cell::new([false; 2])};
     pub(super) static Q6_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     #[cfg(test)]
@@ -774,7 +773,6 @@ impl Matrix {
                 #[cfg(test)]
                 8 if Q6_ALIGNED.get() =>
                     q6::matvec_blocks4_layout::<8, true>(w, x.try_into().unwrap(), y),
-                #[cfg(test)]
                 8 if Q6_ROW_GATE.get() => q6::matvec::<false>(w, x, y),
                 2 if Q6_SHUFFLE_DOWN.get() => q6::matvec_shuffle_down(w, x.try_into().unwrap(), y),
                 2 if Q6_SPARSE_DOWN.get() => q6::matvec_sparse_down(w, x.try_into().unwrap(), y),

@@ -21,7 +21,10 @@ export QROX_PREFIX_SCALES=${QROX_PREFIX_SCALES:-0}
 [[ $QROX_PREFIX_SCALES == [01] ]] || exit 2
 export QROX_PACK_PREFIX=0,0,1,1,0,1,0,0,1
 if [[ ${QROX_REVERSE:-0} == 1 ]]; then export QROX_PACK_PREFIX=0,1,0,0,1,0,1,1,0; fi
-if [[ ${QROX_COMPARE_COMPACT_REJECT:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_Q6_ROWS:-0} == 1 ]]; then
+  export QROX_Q6_ROW_GATE=$QROX_PACK_PREFIX QROX_Q6_SHUFFLE_DOWN=$QROX_PACK_PREFIX
+  export QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
+elif [[ ${QROX_COMPARE_COMPACT_REJECT:-0} == 1 ]]; then
   export QROX_MTP_REJECT_HEAD=1 QROX_MTP_COMPACT_REJECT=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_SIGN_ROWS:-0} == 1 ]]; then
   sign_mode=${QROX_SIGN_MODE:-12}
@@ -49,6 +52,12 @@ fi
 bash benches/check_greedy.sh "$log"
 awk '
 BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["QROX_MTP_LOW_WINDOW"], low, ","); split(ENVIRON["QROX_GDN_PAIR_ROWS"], sign_rows, ","); split(ENVIRON["QROX_MTP_SINGLE_WINDOW"], single, ","); split(ENVIRON["QROX_GDN_JOIN_BA"], ba, ","); split(ENVIRON["QROX_MTP_WEAK_WINDOW"], weak, ","); split(ENVIRON["QROX_MTP_UNROLL_HEAD"], heads, ","); split(ENVIRON["QROX_MTP_FIRST_WINDOW"], windows, ","); split(ENVIRON["QROX_MTP_SHARE_TOKEN"], shares, ","); split(ENVIRON["QROX_PACK_PREFIX"], modes, ","); split(ENVIRON["QROX_DIRECT_GATE2"], gates, ",")}
+/^q6_centered_max=/ && ENVIRON["QROX_COMPARE_Q6_ROWS"]==1 {
+    split(ENVIRON["QROX_Q6_ROW_GATE"], rows, ",")
+    enabled=rows[++qr] ? "true" : "false"
+    if (!index($0, " q6_blocks4=true ") || !index($0, " q6_shuffle_down=" enabled " q6_row_gate=" enabled " ")) bad=1
+    print $0
+}
 /^mtp_compact_reject=/ && ENVIRON["QROX_COMPARE_COMPACT_REJECT"]==1 {
     if ($0!="mtp_compact_reject=" (compact[++cr] ? "true":"false")) bad=1
 }
@@ -109,6 +118,7 @@ BEGIN {split(ENVIRON["QROX_MTP_COMPACT_REJECT"], compact, ","); split(ENVIRON["Q
     pairs++
 }
 END {
+    if (ENVIRON["QROX_COMPARE_Q6_ROWS"]==1 && qr!=9) bad=1
     if (ENVIRON["QROX_COMPARE_COMPACT_REJECT"]==1 && (cr!=9 || rejects!=9)) bad=1
     if (ENVIRON["QROX_COMPARE_LOW_WINDOW"]==1) {
         if (lw!=9 || reports!=9) bad=1

@@ -1010,6 +1010,7 @@ pub fn run(
     });
     let blocks4_flags = flags("QROX_Q6_BLOCKS4", if six { "0" } else { q6_default })?;
     // Disabling the paired reduction alone retains the previous fused kernel.
+    let row6_flags = flags("QROX_Q6_ROW_GATE", "0")?;
     let shuffle6_flags = flags("QROX_Q6_SHUFFLE_DOWN", "0")?;
     let sparse6_flags = flags("QROX_Q6_SPARSE_DOWN", "0")?;
     let stream6_flags = flags("QROX_Q6_STREAM", "0")?;
@@ -1662,6 +1663,7 @@ pub fn run(
         let q6_sparse_down =
             !q6_shuffle_down && !six && q6_blocks4 && sparse6_flags[round % sparse6_flags.len()];
         let q6_stream = !six && q6_blocks4 && stream6_flags[round % stream6_flags.len()];
+        let q6_row_gate = !six && q6_blocks4 && !q6_stream && row6_flags[round % row6_flags.len()];
         let q6_two = two_flags[round % two_flags.len()] && qrox::q6::HAS_CENTERED;
         let q6_reload_down = q6_two && reload_flags[round % reload_flags.len()];
         let q6_fused =
@@ -1677,7 +1679,7 @@ pub fn run(
         } else {
             0
         };
-        println!("q6_centered_max={q6_centered} q6_packed={q6_packed} q6_fused={q6_fused} q6_fold={q6_fold} q6_blocks4={q6_blocks4} q6_stream={q6_stream} q6_sparse_down={q6_sparse_down} q6_shuffle_down={q6_shuffle_down} q6_two={q6_two} q6_reload_down={q6_reload_down}");
+        println!("q6_centered_max={q6_centered} q6_packed={q6_packed} q6_fused={q6_fused} q6_fold={q6_fold} q6_blocks4={q6_blocks4} q6_stream={q6_stream} q6_sparse_down={q6_sparse_down} q6_shuffle_down={q6_shuffle_down} q6_row_gate={q6_row_gate} q6_two={q6_two} q6_reload_down={q6_reload_down}");
         let iq4_planes = planes[round % planes.len()] && qrox::iq4::HAS_PLANES;
         let iq4_blocks4 = iq4_planes && iq4_blocks4_flags[round % iq4_blocks4_flags.len()];
         let iq4_fold = iq4_planes && iq4_fold_flags[round % iq4_fold_flags.len()];
@@ -1787,6 +1789,7 @@ pub fn run(
             crate::moe::PROMPT_BUFFER.set(prompt_buffer.clone());
             crate::moe::SHARE_Q45.set(share);
             crate::moe::Q6_BLOCKS4.set(q6_blocks4);
+            crate::moe::Q6_ROW_GATE.set(q6_row_gate);
             crate::moe::Q6_SHUFFLE_DOWN.set(q6_shuffle_down);
             crate::moe::Q6_SPARSE_DOWN.set(q6_sparse_down);
             crate::moe::Q6_STREAM

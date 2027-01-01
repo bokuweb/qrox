@@ -1,11 +1,17 @@
 name: Qwen Q6_K streaming projections
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      decode:
+        description: Run synthetic mixed Q6/Q5 MTP decode instead of the kernel benchmark
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   profile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v6
         with:
@@ -13,6 +19,11 @@ jobs:
       - run: |
           lscpu | grep '^Model name'
           if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.decode }}" == true ]]; then
+            export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_Q6_ROWS=1
+            MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
+            exit 0
+          fi
           # The ggml bridge links this freestanding object without cfg(test) or runtime.
           rustc --edition 2021 --crate-type lib -C opt-level=3 -C target-cpu=native -C panic=abort --emit=obj src/lib.rs -o plan.o
           nm -g --defined-only plan.o | grep -E ' T qrox_q6_panel$'
