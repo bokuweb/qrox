@@ -1669,6 +1669,10 @@ pub fn run(
         let prompt_parallel = prompt_par[round % prompt_par.len()];
         let shared_tail = shared_tails[round % shared_tails.len()];
         let mix_prefix = live_mix[round % live_mix.len()];
+        let tiled = router_tile[round % router_tile.len()];
+        if router_tile.contains(&true) {
+            println!("live_router_tile={tiled}");
+        }
         println!(
             "live_mix={mix_prefix} live_router={}",
             live_router[round % live_router.len()]
@@ -1975,11 +1979,7 @@ pub fn run(
             crate::moe::SHARED_TAIL.set(shared_tail);
             crate::linear::LIVE_MIX.set(mix_prefix);
             crate::moe::LIVE_COLUMNS.set(live_cols);
-            let tiled = router_tile[round % router_tile.len()];
             crate::moe::LIVE_ROUTER_TILE.set(tiled);
-            if router_tile.contains(&true) {
-                println!("live_router_tile={tiled}");
-            }
             crate::moe::LIVE_ROUTER.set(live_router[round % live_router.len()]);
             crate::moe::SHARED_COLUMNS.set(batch_columns);
             crate::moe::SIX_SPLIT.set(six_split);
