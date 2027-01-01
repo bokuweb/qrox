@@ -2,6 +2,10 @@ name: Qwen Q6_K streaming projections
 on:
   workflow_dispatch:
     inputs:
+      q5_scale:
+        description: Compare vector scaling on Q5_K gate and up projections
+        type: boolean
+        default: false
       gfni_pair:
         description: Compare GFNI for pairs sharing a Q6 expert
         type: boolean
@@ -35,6 +39,13 @@ jobs:
       - run: |
           lscpu | grep '^Model name'
           if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.q5_scale }}" == true ]]; then
+            grep -qw f16c /proc/cpuinfo || exit 0
+            rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o q5-tests
+            ./q5-tests q45:: --test-threads=1
+            ./q5-tests --exact q45::profile_q5_scale --ignored --nocapture --test-threads=1
+            exit 0
+          fi
           if [[ "${{ inputs.gfni_pair }}" == true ]]; then
             grep -qw gfni /proc/cpuinfo || exit 0
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o q6-tests

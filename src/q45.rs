@@ -781,6 +781,14 @@ pub fn matvec_blocks4<const N: usize, const K: usize>(
     x: &[Input; K],
     y: &mut [f32],
 ) -> bool {
+    matvec_scale4::<N, K, false>(w, x, y)
+}
+
+fn matvec_scale4<const N: usize, const K: usize, const VECTOR: bool>(
+    w: &[u8],
+    x: &[Input; K],
+    y: &mut [f32],
+) -> bool {
     if !matches!(N, 144 | 176) || !matches!(K, 2 | 8) || y.len().checked_mul(N * K) != Some(w.len())
     {
         return false;
@@ -811,6 +819,45 @@ pub fn matvec_blocks4<const N: usize, const K: usize>(
             let dots = fold_columns::<4>(core::array::from_fn(|j| {
                 partials::<N, 1>(&blocks[j], [&x[(first + j) % K]], &f[j].0)[0]
             }));
+            #[cfg(target_feature = "f16c")]
+            if VECTOR {
+                use core::arch::x86_64::*;
+                // Four 128-bit lanes hold eight i16 sums each. Reduce in
+                // integer space, then scale all four dot/bias pairs at once.
+                // No horizontal float reductions: preserve GGUF block order.
+                let mins = f.map(|(_, m)| m);
+                let totals: [[i16; 8]; 4] = core::array::from_fn(|j| sums[(first + j) % K]);
+                let scales = blocks.each_ref().map(|b| [b[0], b[1], b[2], b[3]]);
+                let dx: [f32; 8] = core::array::from_fn(|j| x[(first + j / 2) % K].d);
+                // SAFETY: loads span the exact fixed-size arrays above.
+                let values: [f32; 8] = unsafe {
+                    let m = _mm512_cvtepu8_epi16(_mm256_loadu_si256(mins.as_ptr().cast()));
+                    let p = _mm512_madd_epi16(m, _mm512_loadu_si512(totals.as_ptr().cast()));
+                    let h = _mm256_hadd_epi32(
+                        _mm512_castsi512_si256(p),
+                        _mm512_extracti64x4_epi64::<1>(p),
+                    );
+                    let acbd =
+                        _mm_hadd_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h));
+                    let bias = _mm_shuffle_epi32::<0xd8>(acbd);
+                    let dot = _mm_loadu_si128(dots.as_ptr().cast());
+                    let pairs = _mm256_set_m128i(
+                        _mm_unpackhi_epi32(dot, bias),
+                        _mm_unpacklo_epi32(dot, bias),
+                    );
+                    let d = _mm256_cvtph_ps(_mm_loadu_si128(scales.as_ptr().cast()));
+                    let scale = _mm256_mul_ps(d, _mm256_loadu_ps(dx.as_ptr()));
+                    core::mem::transmute(_mm256_mul_ps(scale, _mm256_cvtepi32_ps(pairs)))
+                };
+                for j in 0..4 {
+                    acc += values[2 * j] - values[2 * j + 1];
+                    if (first + j + 1) % K == 0 {
+                        y[(first + j) / K] = acc;
+                        acc = 0.;
+                    }
+                }
+                continue;
+            }
             for j in 0..4 {
                 let k = (first + j) % K;
                 let b = &blocks[j];
@@ -1050,6 +1097,9 @@ fn fixed_bias_matches_raw_rows() {
         assert!(!matvec_fixed::<N, K>(&weights[1..], &x, &mut out));
         out.fill(f32::NAN);
         assert!(matvec_blocks4::<N, K>(&weights, &x, &mut out));
+        assert_eq!(out.map(f32::to_bits), reference.map(f32::to_bits));
+        out.fill(f32::NAN);
+        assert!(matvec_scale4::<N, K, true>(&weights, &x, &mut out));
         assert_eq!(out.map(f32::to_bits), reference.map(f32::to_bits));
         assert!(!matvec_blocks4::<N, K>(&weights[1..], &x, &mut out));
     }
@@ -1561,4 +1611,80 @@ fn q5_pair_span() {
             assert_eq!(expected.map(f32::to_bits), y[c].map(f32::to_bits));
         }
     }
+}
+
+#[test]
+#[ignore = "single-token Q5_K correction and scale reduction"]
+fn profile_q5_scale() {
+    extern crate std;
+    use core::hint::black_box;
+    use std::time::Instant;
+    fn run<const K: usize>() {
+        let mut state = 444u32;
+        let mut byte = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        let x: [Input; K] = core::array::from_fn(|i| {
+            Input::new(
+                (i as f32 - 2.5) * 0.003,
+                core::array::from_fn(|_| byte() as i8),
+            )
+        });
+        let rows = 4096 / K;
+        let size = 176 * K * rows;
+        let mut data = std::vec![0; size*128];
+        data.fill_with(&mut byte);
+        for b in data.chunks_exact_mut(176) {
+            b[1] = 0x28;
+            b[3] = 0x18;
+        }
+        let mut out = std::vec![0.; rows];
+        let mut reference = out.clone();
+        let apply = |mode: usize, w: &[u8], y: &mut [f32]| match mode {
+            0 => matvec::<176>(w, &x, y),
+            1 => matvec_fixed::<176, K>(w, &x, y),
+            2 => matvec_blocks4::<176, K>(w, &x, y),
+            _ => matvec_scale4::<176, K, true>(w, &x, y),
+        };
+        for w in data.chunks_exact(size) {
+            assert!(apply(0, w, &mut reference));
+            for mode in 1..4 {
+                out.fill(f32::NAN);
+                assert!(apply(mode, w, &mut out));
+                assert!(out
+                    .iter()
+                    .zip(&reference)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        for count in [1, 128] {
+            let mut times = [[0u128; 16]; 4];
+            for t in 0..20 {
+                for j in 0..4 {
+                    let mode = (t + j) % 4;
+                    let start = Instant::now();
+                    for i in 0..128 {
+                        let offset = (i % count) * size;
+                        assert!(apply(
+                            mode,
+                            black_box(&data[offset..offset + size]),
+                            &mut out
+                        ));
+                        black_box(&out);
+                    }
+                    if t >= 4 {
+                        times[mode][t - 4] = start.elapsed().as_nanos() / 128;
+                    }
+                }
+            }
+            let med = times.map(|mut v| {
+                v.sort_unstable();
+                (v[7] + v[8]) / 2
+            });
+            std::println!("q5_scale K={K} matrices={count} raw_fixed_blocks4_vector_ns={med:?}");
+        }
+    }
+    run::<8>();
+    run::<2>();
 }
