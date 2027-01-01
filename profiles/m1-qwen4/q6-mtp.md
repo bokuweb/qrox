@@ -2158,3 +2158,50 @@ Mac 4スレッド、前節と同じ実モデル設定で `library.ids` を逐次
 `story.ids` の先頭24出力は6試行すべて標準版と一致。従来と新方式は
 ともに10回の検証で18トークン確定、22位置。実行順の速度は2.323、9.820、
 14.520、10.364、13.671、12.641 tok/s。AMDでの測定は未実施。
+
+### 残差ゲートの sigmoid と標準出力の照合（ee57feb）
+
+`QROX_HC_SIGMOID=1` で NEON / AVX-512 の近似を有効にする。既定は無効。
+`cargo test --release --bin qrox profile_hc_sigmoid -- --ignored --nocapture`
+で射影と混合を含むゲート処理を4スレッドで測定。各方式80試行の中央値（µs）。
+Mac は `QROX_FIRST_SHARD` に Q6 の先頭ファイルを指定し、第0層の実重みを使用。
+[Xeon 8573C の実行記録](https://github.com/bokuweb/qrox/actions/runs/53097068703)
+は合成重み。どちらも合成入力で、出力の最大絶対差は 5.97e-8 未満。
+
+|同時位置数|M1 Pro 既定|NEON|Xeon 既定|AVX-512|
+|---:|---:|---:|---:|---:|
+|1|126.69|120.31|189.22|177.99|
+|2|229.52|225.44|300.30|283.90|
+|3|338.56|310.00|424.26|399.05|
+|6|642.69|593.17|739.48|693.86|
+
+Mac の実モデルでは下記を各設定・各入力で別プロセスとして実行。
+同一プロセスでの比較は library の出力不一致を検出して停止した。
+並行実行でディスク競合があるため速度の評価からは除外した。
+
+```bash
+p=profiles/m1-qwen4
+for name in library bakery story variable; do
+  for mode in 0 1; do
+    QROX_MMAP_Q8=1 QROX_QSA_FLASH_INPUTS=1 QROX_THREADS=4 QROX_FUSE_GATE=1 \
+      QROX_HC_SIGMOID=$mode QROX_PREDICT=32 \
+      target/release/qrox "$QROX_FIRST_SHARD" --generate "$p/$name.ids" |
+      grep -E '^(hc_sigmoid=|seq=0 ids=)'
+  done
+done
+```
+
+保存済みの `*-q6-greedy.ids` と最初に異なる出力位置（1始まり）。
+
+|入力|既定|NEON|
+|---|---:|---:|
+|library|8|23|
+|bakery|14|6|
+|story|32個一致|2|
+|variable|32個一致|32個一致|
+
+library の入力19個と標準の先頭7出力を与え、各層の入力を標準版の残差に戻して
+最終位置を照合した。相対L2誤差が最大の第14層（0始まり）は既定0.00501453、
+NEON 0.00501452。第39層はどちらも0.00375260。この診断は26位置の一括処理であり、
+逐次生成での分岐原因までは特定できない。ゲート単体の時間短縮を理由に
+既定値は変更しない。AMDでの生成速度と出力一致は未検証。
