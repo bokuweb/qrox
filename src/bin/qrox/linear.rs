@@ -676,9 +676,18 @@ impl Mix {
                             let row = stream * 2048 + t * TILE;
                             let weights = &self.up.blocks[row * 8..(row + TILE) * 8];
                             assert!(qrox::q8::matvec_columns(weights, &x, &mut logits));
+                            // Keep libm expf for parity. Separate it from the divisions
+                            // so LLVM can vectorize both reciprocal and accumulation.
+                            for v in logits.as_flattened_mut() {
+                                *v = (-*v).exp();
+                            }
+                            let left = &normed[row..row + TILE];
+                            let right = &normed[8192 + row..8192 + row + TILE];
+                            let a = &mut a[..TILE];
+                            let b = &mut b[..TILE];
                             for j in 0..TILE {
-                                a[j] += normed[row + j] * sigmoid(logits[j][0]);
-                                b[j] += normed[8192 + row + j] * sigmoid(logits[j][1]);
+                                a[j] += left[j] * (1. + logits[j][0]).recip();
+                                b[j] += right[j] * (1. + logits[j][1]).recip();
                             }
                         }
                         for v in a.iter_mut().chain(b) {
