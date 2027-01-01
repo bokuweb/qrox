@@ -97,7 +97,7 @@ on:
       dflash_context:
         description: DFlash2 context and projections (true) or EPYC panels or head
         type: choice
-        options: ['false', 'true', 'panels', 'head']
+        options: ['false', 'true', 'panels', 'head', 'prefix3']
         default: 'false'
       dflash_conv:
         description: Compare reference and fused DFlash2 convolutions only
@@ -212,6 +212,10 @@ jobs:
             export QROX_DFLASH="$RUNNER_TEMP/model.safetensors"
             curl -fsSL --retry 3 https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8/model.safetensors -o "$QROX_DFLASH"
             echo "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d  $QROX_DFLASH" | sha256sum -c -
+            if [[ "${{ inputs.dflash_context }}" == prefix3 ]]; then
+              cargo test --release --locked --bin qrox -- --include-ignored --test-threads=1 --nocapture draft_ties_and_tail profile_dflash_prefix3 profile_dflash_synthetic_two
+              exit 0
+            fi
             if [[ "${{ inputs.dflash_context }}" == true ]]; then
               for i in 1 2 3; do
                 cargo test --release --locked --bin qrox profile_dflash_short_context -- --ignored --nocapture

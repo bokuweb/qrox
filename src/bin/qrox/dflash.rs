@@ -154,6 +154,7 @@ pub(super) fn draft_pages(prefix: usize, history: &[u64]) -> Option<Vec<usize>> 
 
 pub(super) struct Weights {
     layers: Vec<Layer>,
+    panel_enabled: bool,
     fc: Matrix,
     hn: Vec<f32>,
     norm: Vec<f32>,
@@ -233,6 +234,7 @@ impl Weights {
         println!("dflash_attention_panel={attention}");
         let head5 = PANEL_AVAILABLE && std::env::var("QROX_DFLASH_HEAD5").as_deref() == Ok("1");
         let w = Self {
+            panel_enabled,
             head5,
             sparse: std::env::var("QROX_DFLASH_SPARSE").as_deref() == Ok("1"),
             vocab: match std::env::var_os("QROX_DFLASH_VOCAB") {
@@ -300,6 +302,10 @@ fn rotate(x: &mut [f32], w: &[f32], r: &Rotation) {
     }
 }
 fn mm(m: &Matrix, x: &[f32]) -> Vec<f32> {
+    if x.len() == 3 * m.width {
+        let y = multiply::<3>(m, x);
+        return (0..3).flat_map(|t| y.iter().map(move |v| v[t])).collect();
+    }
     let y = multiply::<B>(m, x);
     (0..B).flat_map(|t| y.iter().map(move |v| v[t])).collect()
 }
@@ -325,13 +331,13 @@ impl Conv {
     // The pre-convolution overwrites x backwards so t-1 is still intact.
     // The post-convolution reads a separate projection and adds directly to r.
     fn convolve<const ADD: bool>(&self, dst: &mut [f32], src: &[f32], p: &[f32]) {
-        assert_eq!(dst.len(), B * H);
+        assert!(dst.len() == B * H || dst.len() == 3 * H);
         if ADD {
-            assert_eq!(src.len(), B * H);
+            assert_eq!(src.len(), dst.len());
         }
         let side = if ADD { 2 } else { 0 };
         let base = &self.base[side * H..(side + 2) * H];
-        for t in (0..B).rev() {
+        for t in (0..dst.len() / H).rev() {
             let (past, rows) = dst.split_at_mut(t * H);
             let prev = if ADD { &src[..t * H] } else { &past[..] };
             let factors = &p[t * 512 + side * 128..t * 512 + side * 128 + 256];
@@ -420,7 +426,7 @@ impl Conv {
     }
 }
 fn attention_per_head(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
-    let mut a = vec![0.; B * H];
+    let mut a = vec![0.; q.len()];
     a.par_chunks_mut(128).enumerate().for_each(|(h, y)| {
         let t = h / 16;
         let g = (h % 16 / 8) * 128;
@@ -470,7 +476,7 @@ fn attention_grouped(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
 }
 
 fn grouped_keys<const K: usize>(q: &[f32], history: &[Pair], block: &[Pair]) -> Vec<f32> {
-    let mut a = vec![0.; B * H];
+    let mut a = vec![0.; q.len()];
     a.par_chunks_exact_mut(1024)
         .enumerate()
         .for_each(|(group, y)| {
@@ -672,6 +678,31 @@ impl Layer {
         (0..B).flat_map(|t| y.iter().map(move |v| v[t])).collect()
     }
 
+    // Causal convolution and attention only read earlier rows. For capped
+    // verification keep the anchor and both scores needed by weak_prefix.
+    fn prefix3(&self, r: &mut [f32], history: &[Pair], rope: &[Rotation; B]) {
+        assert_eq!(r.len(), 3 * H);
+        let (x, p) = self.a.pre(r);
+        let (mut q, (k, v)) = rayon::join(
+            || mm(&self.q, &x),
+            || rayon::join(|| multiply::<3>(&self.k, &x), || multiply::<3>(&self.v, &x)),
+        );
+        let block: [Pair; 3] = std::array::from_fn(|i| {
+            let mut key = std::array::from_fn(|j| k[j][i]);
+            rotate(&mut key, &self.kn, &rope[i]);
+            rotate(&mut q[i * H..(i + 1) * H], &self.qn, &rope[i]);
+            (key, std::array::from_fn(|j| v[j][i]))
+        });
+        let a = attention(&q, history, &block);
+        self.a.add(r, &mm(&self.o, &a), &p);
+        let (x, p) = self.m.pre(r);
+        let (mut up, gate) = rayon::join(|| mm(&self.up, &x), || mm(&self.gate, &x));
+        for (u, g) in up.iter_mut().zip(gate) {
+            *u *= g / (1. + (-g).exp())
+        }
+        self.m.add(r, &mm(&self.down, &up), &p);
+    }
+
     fn forward<const PAIRED: bool>(
         &self,
         r: &mut [f32],
@@ -736,6 +767,7 @@ pub(super) struct State {
     layers: Duration,
     head: Duration,
     calls: usize,
+    prefix_calls: usize,
     weak: usize,
     pauses: usize,
 }
@@ -939,6 +971,7 @@ impl State {
         r: &mut BufReader<File>,
         history: &[u64],
         pos: usize,
+        prefix3: bool,
     ) -> io::Result<([u64; 5], [f32; 5])> {
         let start = Instant::now();
         let anchor = history[pos];
@@ -947,12 +980,21 @@ impl State {
         let start = Instant::now();
         let mut x = model.idx.token(r, anchor)?.to_vec();
         let mask = model.idx.token(r, 248077)?;
-        for _ in 1..B {
+        // Panel packing releases the unpacked MLP weights.
+        if prefix3 && w.panel_enabled {
+            return Err(invalid());
+        }
+        let rows = if prefix3 { 3 } else { B };
+        for _ in 1..rows {
             x.extend_from_slice(&mask)
         }
         let rope = rotations(pos);
         for (layer, history) in w.layers.iter().zip(&self.kv) {
-            layer.forward::<true>(&mut x, history, &rope, attention)
+            if prefix3 {
+                layer.prefix3(&mut x, history, &rope);
+            } else {
+                layer.forward::<true>(&mut x, history, &rope, attention)
+            }
         }
         for row in x.chunks_exact_mut(H) {
             norm(row, &w.norm)
@@ -960,6 +1002,12 @@ impl State {
         self.layers += start.elapsed();
         let start = Instant::now();
         let hp = mm(&w.selector, &x);
+        if prefix3 {
+            self.prefix_calls += 1;
+            // The vocabulary kernels still require six columns. Do not
+            // select tokens from padding or feed it back into draft KV.
+            x.extend_from_within(..);
+        }
         if model.out.rows != V || model.out.width != H || anchor >= V as u64 {
             return Err(invalid());
         }
@@ -995,12 +1043,19 @@ impl State {
                 );
             }
             let pages = draft_pages(w.vocab, &history[..=pos]);
+            if prefix3 {
+                return crate::parallel::draft_two(
+                    &model.out.blocks,
+                    &packed[H / 32..3 * H / 32],
+                    pages.as_deref(),
+                );
+            }
             crate::parallel::draft_top16(&model.out.blocks, &packed, pages.as_deref())
         })()?;
         let mut prev = anchor as usize;
         let mut ids = [0; 5];
         let mut margins = [0.; 5];
-        for i in 1..B {
+        for i in 1..rows {
             let best = choices[i - 1];
             let code = |b: &[u8], id: usize, j: usize| {
                 let k = (id * 256 + j) * 2;
@@ -1026,6 +1081,9 @@ impl State {
             prev = top.1;
             ids[i - 1] = prev as u64;
         }
+        if prefix3 {
+            ids[2..].fill(prev as u64);
+        }
         self.head += start.elapsed();
         self.calls += 1;
         Ok((ids, margins))
@@ -1044,11 +1102,12 @@ impl State {
     pub fn report(&self) {
         println!("dflash_pauses={}", self.pauses);
         println!(
-            "dflash_calls={} ctx_ms={:.2} layers_ms={:.2} head_ms={:.2}",
+            "dflash_calls={} ctx_ms={:.2} layers_ms={:.2} head_ms={:.2} prefix_calls={}",
             self.calls,
             self.ctx.as_secs_f64() * 1000.,
             self.layers.as_secs_f64() * 1000.,
-            self.head.as_secs_f64() * 1000.
+            self.head.as_secs_f64() * 1000.,
+            self.prefix_calls
         );
     }
 }
@@ -1093,6 +1152,14 @@ mod tests {
             );
             let pages = draft_pages(33, &[2050, 65, 2050, 0]).unwrap();
             assert_eq!(pages, [0, 1, 2, 64]);
+            for selection in [None, Some(pages.as_slice())] {
+                let two = crate::parallel::draft_two(&m.blocks, &packed[1..3], selection).unwrap();
+                let full = crate::parallel::draft_top16(&m.blocks, &packed, selection).unwrap();
+                assert_eq!(two[..2], full[..2]);
+            }
+            for n in [0, 1, 3, 4] {
+                assert!(crate::parallel::draft_two(&m.blocks, &packed[..n], None).is_err());
+            }
             let ids: Vec<_> = (0..96).chain(2048..2051).collect();
             let subset = Matrix {
                 rows: ids.len(),
@@ -1270,36 +1337,63 @@ mod tests {
             BufReader::new(File::open(std::env::var_os("QROX_FIRST_SHARD").unwrap()).unwrap());
         let idx = Index::scan(&mut r).unwrap();
         let (_, out) = load_head(&idx, &mut r).unwrap();
+        compare_draft_heads(out);
+    }
+
+    #[test]
+    #[ignore = "synthetic 248320-row vocabulary"]
+    fn profile_dflash_synthetic_two() {
+        let mut seed = 93u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        compare_draft_heads(Matrix {
+            rows: V,
+            width: H,
+            blocks: (0..V * H / 32)
+                .map(|_| qrox::q8::Block {
+                    scale: [next(), 0x26],
+                    values: std::array::from_fn(|_| next() as i8),
+                })
+                .collect(),
+        });
+    }
+
+    fn compare_draft_heads(out: Matrix) {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
             .stack_size(8 << 20)
             .build()
             .unwrap();
         pool.install(|| {
-            let mut times = [vec![], vec![]];
+            let mut times = [vec![], vec![], vec![]];
             let mut reference = None;
-            for i in 0..24 {
-                let mode = [0, 1, 1, 0][i % 4];
-                if i % 4 == 0 {
+            for i in 0..36 {
+                let mode = [0, 1, 2, 2, 1, 0][i % 6];
+                if i % 6 == 0 {
                     reference = None;
                 }
                 let x: Vec<f32> = (0..B * H)
-                    .map(|j| (((j * 17 + i / 4 * 31) % 131) as f32 - 65.) / 47.)
+                    .map(|j| (((j * 17 + i / 6 * 31) % 131) as f32 - 65.) / 47.)
                     .collect();
                 let start = Instant::now();
                 let got = if mode == 0 {
                     old_shortlist(&out, &x)
+                } else if mode == 2 {
+                    crate::parallel::draft_two(&out.blocks, &packed_input(&x)[H / 32..3 * H / 32], None).unwrap()
                 } else {
                     crate::parallel::draft_top16(&out.blocks, &packed_input(&x), None).unwrap()
                 };
                 times[mode].push(start.elapsed().as_secs_f64() * 1e3);
-                assert_eq!(got, *reference.get_or_insert(got));
+                let n = if mode == 2 { 2 } else { 5 };
+                assert_eq!(got[..n], reference.get_or_insert(got)[..n]);
             }
-            let [a, b] = times.map(|mut t| {
+            let [a, b, c] = times.map(|mut t| {
                 t.sort_by(f64::total_cmp);
                 (t[5] + t[6]) / 2.
             });
-            println!("old_ms={a:.3} stream_ms={b:.3}");
+            println!("old_ms={a:.3} stream_ms={b:.3} two_ms={c:.3}");
         });
     }
     #[test]
@@ -1570,7 +1664,13 @@ mod tests {
         compare_layers(LayerProfile::Panels);
         compare_layers(LayerProfile::Attention);
     }
+    #[test]
+    #[ignore = "needs pinned DFlash2 weights"]
+    fn profile_dflash_prefix3() {
+        compare_layers(LayerProfile::Prefix3);
+    }
     enum LayerProfile {
+        Prefix3,
         Panels,
         Attention,
         Conv,
@@ -1580,6 +1680,7 @@ mod tests {
     }
 
     fn compare_layers(profile: LayerProfile) {
+        let prefix = matches!(profile, LayerProfile::Prefix3);
         let attention_panel = matches!(profile, LayerProfile::Attention);
         let panels = attention_panel || matches!(profile, LayerProfile::Panels);
         let conv = matches!(profile, LayerProfile::Conv);
@@ -1615,15 +1716,20 @@ mod tests {
                     } else {
                         &w
                     };
+                    if prefix && mode == 1 {
+                        x.truncate(3 * H);
+                    }
                     for l in &weights.layers {
-                        if keys {
+                        if prefix && mode == 1 {
+                            l.prefix3(&mut x, &history, &rope)
+                        } else if keys {
                             l.forward::<true>(
                                 &mut x,
                                 &history,
                                 &rope,
                                 [grouped_keys::<1>, attention_grouped][mode],
                             );
-                        } else if panels || conv || (paired && mode == 1) {
+                        } else if prefix || panels || conv || (paired && mode == 1) {
                             l.forward::<true>(&mut x, &history, &rope, attention)
                         } else if paired {
                             l.forward::<false>(&mut x, &history, &rope, attention)
@@ -1638,8 +1744,21 @@ mod tests {
                     }
                     REFERENCE_CONV.set(false);
                     times[mode].push(start.elapsed().as_secs_f64() * 1000.);
+                    if prefix {
+                        // Also compare selector scores outside the layer timer.
+                        let raw = x[..3 * H].to_vec();
+                        for row in x.chunks_exact_mut(H) {
+                            norm(row, &w.norm);
+                        }
+                        let hp = mm(&w.selector, &x);
+                        x.truncate(3 * H);
+                        x.extend_from_slice(&hp[..3 * 256]);
+                        x.extend(raw);
+                    }
                     let bits: Vec<_> = x.iter().map(|v| v.to_bits()).collect();
-                    assert_eq!(&bits, reference.get_or_insert_with(|| bits.clone()));
+                    let expected = reference.get_or_insert_with(|| bits.clone());
+                    assert_eq!(bits.len(), expected.len());
+                    assert_eq!(bits.iter().zip(expected).position(|(a, b)| *a != *b), None);
                     assert!(x.iter().all(|v| v.is_finite()));
                 }
             });
@@ -1647,7 +1766,12 @@ mod tests {
                 t.sort_by(f64::total_cmp);
                 (t[5] + t[6]) / 2.
             });
-            if attention_panel {
+            if prefix {
+                println!(
+                    "threads={} pos={pos} six_ms={before:.3} prefix_ms={after:.3}",
+                    pool.current_num_threads()
+                );
+            } else if attention_panel {
                 println!(
                     "threads={} pos={pos} mlp_ms={before:.3} mlp_attention_ms={after:.3}",
                     pool.current_num_threads()
@@ -1738,6 +1862,7 @@ mod tests {
             assert_eq!(a, attention_grouped(&q, history, block));
             assert_eq!(a, grouped_keys::<1>(&q, history, block));
             assert_eq!(a, attention(&q, history, block));
+            assert_eq!(a[..3 * H], attention(&q[..3 * H], history, &block[..3]));
         }
     }
     #[test]
@@ -2038,6 +2163,14 @@ mod tests {
                     c.add(&mut z, &y, &p);
                 }
                 times[mode].push(start.elapsed().as_nanos());
+                if step == 0 {
+                    let mut short = x[..3 * H].to_vec();
+                    let mut added = r[..3 * H].to_vec();
+                    c.convolve::<false>(&mut short, &[], &p[..3 * 512]);
+                    c.add(&mut added, &short, &p[..3 * 512]);
+                    assert_eq!(short, y[..3 * H]);
+                    assert_eq!(added, z[..3 * H]);
+                }
                 let bits: Vec<_> = y.iter().chain(&z).map(|a| a.to_bits()).collect();
                 assert_eq!(&bits, reference.get_or_insert_with(|| bits.clone()));
             }

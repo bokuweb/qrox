@@ -228,6 +228,7 @@ struct Execution {
     trim_inputs: bool,
     dflash_cap2: bool,
     dflash_cap3: bool,
+    dflash_prefix3: bool,
     trim_head: bool,
     trim_head_mix: bool,
     reject_head: bool,
@@ -1084,6 +1085,7 @@ pub fn run(
     let trim_head = flags("QROX_DRAFT_HEAD2", "0")?;
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let dflash_cap2 = flags("QROX_DFLASH_CAP2", "0")?;
+    let dflash_prefix3 = flags("QROX_DFLASH_PREFIX3", "0")?;
     let dflash_cap3 = flags("QROX_DFLASH_CAP3", "0")?;
     let adaptive_pause = flags("QROX_DRAFT_PAUSE", "0")?;
     let skip_weak_first = flags("QROX_DFLASH_SKIP_FIRST", "0")?;
@@ -2046,6 +2048,7 @@ pub fn run(
             trim_inputs,
             trim_draft: trim_draft[round % trim_draft.len()],
             dflash_cap2: mtp == 0 && learned && dflash_cap2[round % dflash_cap2.len()],
+            dflash_prefix3: mtp == 0 && learned && dflash_prefix3[round % dflash_prefix3.len()],
             dflash_cap3: mtp == 0 && learned && dflash_cap3[round % dflash_cap3.len()],
             verify_live: 6,
             live_gdn: live_gdn[round % live_gdn.len()],
@@ -8046,7 +8049,14 @@ impl Model {
                         } else if let (Some(state), Some(weights)) =
                             (draft.as_mut(), self.drafter.as_ref())
                         {
-                            Some(state.propose(weights, self, r, &seq[0], pos)?)
+                            let short = execution.dflash_prefix3;
+                            if short && (N != 1 || execution.bridge || !execution.trim_draft
+                                || !execution.grouped || !crate::parallel::active()
+                                || !(execution.dflash_cap2 || execution.dflash_cap3))
+                            {
+                                return Err(invalid());
+                            }
+                            Some(state.propose(weights, self, r, &seq[0], pos, short)?)
                         } else {
                             None
                         };
@@ -8113,6 +8123,8 @@ impl Model {
                     if let Some(guesses) = predictions {
                         drafted += if learned_batch && execution.mtp > 0 {
                             mtp_depth
+                        } else if learned_batch && execution.dflash_prefix3 {
+                            2
                         } else {
                             N * 5
                         };
@@ -8384,6 +8396,9 @@ impl Model {
             // Keep the normal six-wide causal attention and cache journal.
             // Only the FFN for the unreachable suffix can be elided. Limit
             // this mask to this pass so it cannot affect replay or prefill.
+            if learned_batch && execution.dflash_prefix3 && width != 6 {
+                return Err(invalid());
+            }
             let mut tile_execution = execution;
             let full_budget = budget;
             if N == 1
@@ -8393,7 +8408,7 @@ impl Model {
                 && execution.grouped
                 && crate::parallel::active()
             {
-                // Keep the six-row draft and rollback journal. Limit both
+                // Keep the six-row rollback journal. Limit both
                 // the target computation and the number of commit slots.
                 let cap = if execution.dflash_cap2 {
                     budget.min(2)
@@ -8409,7 +8424,8 @@ impl Model {
                 }
             }
             if let Some(ids) = flash_ids {
-                flash_trace.push((pos + 1, ids, full_budget, budget));
+                let measured = if execution.dflash_prefix3 { full_budget.min(3) } else { full_budget };
+                flash_trace.push((pos + 1, ids, measured, budget));
             }
             // A short MTP draft only fills the leading columns. The others hold
             // padding, so they need neither experts nor vocabulary scores.
@@ -8851,6 +8867,10 @@ impl Model {
                         keep[i] = n;
                         accepted += matched;
                     }
+                }
+                if learned_batch && execution.dflash_prefix3 {
+                    // A padding ID may equal the verified bonus by chance.
+                    accepted = accepted_before + (accepted - accepted_before).min(2);
                 }
                 // Track only the first five proposed tokens, even for wide panels.
                 // After two poor matches require more context until reuse pays again.

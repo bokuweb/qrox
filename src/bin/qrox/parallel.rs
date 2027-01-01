@@ -1546,8 +1546,8 @@ fn shortlist_rows<const N: usize>(
                 return Err(std::io::ErrorKind::InvalidInput.into());
             }
             for row in rows {
-                for j in 0..5 {
-                    insert_candidate(&mut best[j], row[N - 5 + j], id);
+                for (dst, &value) in best.iter_mut().zip(&row[N.saturating_sub(5)..]) {
+                    insert_candidate(dst, value, id);
                 }
                 id += 1;
             }
@@ -1570,6 +1570,34 @@ fn shortlist_rows<const N: usize>(
         }
     }
     Ok(best)
+}
+
+// Two predictions, without the anchor. Only the first two lists are populated.
+pub(super) fn draft_two(
+    w: &[Block],
+    x: &[Block],
+    pages: Option<&[usize]>,
+) -> std::io::Result<DraftScores> {
+    let width = x.len() / 2;
+    if width == 0 || x.len() != 2 * width || !w.len().is_multiple_of(width) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    if width == 64 {
+        let packed: Vec<_> = q8::packed::dual(x).collect();
+        return shortlist(w, width, pages, None, |tile, y| {
+            q8::packed::apply_dual::<2>(tile, &packed, y)
+        });
+    }
+    shortlist(w, width, pages, None, |tile, y: &mut [[f32; 2]]| {
+        q8::matvec_columns(tile, x, y)
+    })
 }
 
 // The first DFlash position is the known anchor. Only the next five
