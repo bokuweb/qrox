@@ -770,6 +770,7 @@ pub fn run(
             _ => Err(invalid()),
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let guided_flags = flags("QROX_Q8_GUIDED", "0")?;
     let q8_tasks = std::env::var("QROX_Q8_TASKS")
         .unwrap_or_else(|_| "2".into())
         .split(',')
@@ -1822,6 +1823,8 @@ pub fn run(
         println!("q8_tail_rows={label} gdn_prefix={prefix}");
         let tasks = q8_tasks[round % q8_tasks.len()];
         println!("q8_tasks={tasks}");
+        let guided = guided_flags[round % guided_flags.len()];
+        println!("q8_guided={guided}");
         let single = single_rows[round % single_rows.len()];
         let packed = packing[round % packing.len()];
         let expand = matches!(packed, Packing::Expanded);
@@ -2160,6 +2163,7 @@ pub fn run(
             crate::parallel::SINGLE_ROWS.set(single);
             crate::parallel::VERIFY_ROWS.set(score_rows);
             crate::parallel::Q8_TASKS.set(tasks);
+            crate::parallel::Q8_GUIDED.set(guided);
             crate::parallel::TAIL_ROWS.set(tail);
             crate::parallel::PREFIX_UNROLL.set(prefix_unroll);
             crate::parallel::PREFIX_FIXED_SCALES.set(fixed_scales);

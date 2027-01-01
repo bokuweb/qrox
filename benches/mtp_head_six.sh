@@ -7,16 +7,35 @@ bin=${QROX_BIN:-target/release/qrox}
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 export QROX_EXPECT_IDS=profiles/m1-qwen4/story-q6-greedy80.ids QROX_PREDICT=80
-export QROX_QSA_FLASH_INPUTS=1 QROX_Q8_EVEN=1 QROX_THREADS="$threads,$threads,$threads,$threads" QROX_HEAD_COARSE=0,1,6,0 QROX_DRAFT_HEAD_COLUMNS=1
+export QROX_QSA_FLASH_INPUTS=1 QROX_Q8_EVEN=1 QROX_DRAFT_HEAD_COLUMNS=1
+case ${2:-head} in
+    head)
+        rounds=4
+        export QROX_HEAD_COARSE=0,1,6,0 ;;
+    schedule)
+        # Warm up, then four runs each with the three schedules interleaved.
+        rounds=13
+        export QROX_HEAD_COARSE=0
+        export QROX_Q8_TASKS=2,2,8,8,8,8,2,8,2,8,8,2,8
+        export QROX_Q8_GUIDED=0,0,0,1,1,0,0,0,0,1,1,0,0 ;;
+    *) echo "expected head or schedule" >&2; exit 2 ;;
+esac
+[[ $threads =~ ^[1-9][0-9]*$ ]] || exit 2
+export QROX_THREADS="$threads"
+for ((i=1; i<rounds; i++)); do QROX_THREADS+=",$threads"; done
 export QROX_MMAP_Q8=1 QROX_MTP="$model" QROX_MTP_COARSE=2 QROX_MTP_DRAFT=2
 export QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80 QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
 export QROX_MTP_END=1 QROX_PROFILE_GDN_PAIR=1 QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-32768} QROX_GDN_PREFIX=1
 export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_DRAFT_TRACE=1
 "$bin" "$model" --generate profiles/m1-qwen4/story.ids >"$dir/log"
-grep -E '^(head_coarse|threads=|mtp_committed=)' "$dir/log"
+if [[ ${2:-head} == schedule ]]; then
+    [[ $(sed -n 's/^q8_tasks=//p' "$dir/log" | paste -sd, -) == "$QROX_Q8_TASKS" ]]
+    [[ $(sed -n -e 's/^q8_guided=true$/1/p' -e 's/^q8_guided=false$/0/p' "$dir/log" | paste -sd, -) == "$QROX_Q8_GUIDED" ]]
+fi
+grep -E '^(q8_tasks=|q8_guided=|gdn_pair_rows=|head_coarse|threads=|mtp_committed=)' "$dir/log"
 grep '^seq=0 ids=' "$dir/log" >"$dir/rounds"
-[[ $(wc -l <"$dir/rounds") -eq 4 ]]
+[[ $(wc -l <"$dir/rounds") -eq $rounds ]]
 while IFS= read -r round; do
     printf '%s\n' "$round" >"$dir/round"
     bash benches/check_greedy.sh "$dir/round"

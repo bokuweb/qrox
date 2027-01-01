@@ -5211,3 +5211,27 @@ AMDでの再現手順は以下。リポジトリ直下から実行する。
 RUSTFLAGS="-C target-cpu=native" cargo build --locked --release --bin qrox
 QROX_THREADS=32 bash benches/mtp_head_six.sh "$MODEL"
 ```
+
+### Q8の射影で未処理の仕事量に応じて行を分割する
+
+M1 Pro 4スレッド、実モデルUD-Q6_K、story 9入力・80出力、MTP最大2候補。
+同一プロセスで暖機後、A B C C B A B A C C A B の順に計測。各4回の
+中央値。全13回で保存済み標準版の80 IDに一致。どの回も本体検証41回、
+48候補中38採択。Expertの初回参照を検証単位で数えると50.35 GB中、
+棄却部分だけが使った重みは3.88 GB（7.7%）。実メモリの転送量とは異なる。
+
+|設定|2位置GDN入力 ms|同出力 ms|本体検証 ms|復元 ms|生成 tok/s|
+|---|---:|---:|---:|---:|---:|
+|A 固定2（既定）|391.87|160.43|3139.38|13.64|22.019|
+|B 固定8|362.30|145.56|3068.21|13.68|22.399|
+|C 動的8|375.11|143.88|3118.19|13.68|22.114|
+
+固定8の生成は既定比+1.7%。動的8は固定8を上回らず、既定を維持。
+`QROX_Q8_GUIDED=1` は通常のQ8分割が扱う262144ブロック以上の行列で、
+ワーカーごとの連続領域を、ローカルキューに仕事がないときだけ再分割する。
+`QROX_Q8_TASKS` は最小分割幅の算出に使う。AMDの実測は未実施。
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo build --locked --release --bin qrox
+QROX_THREADS=32 bash benches/mtp_head_six.sh "$MODEL" schedule
+```

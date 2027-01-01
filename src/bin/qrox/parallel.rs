@@ -24,11 +24,78 @@ fn split<T: Send, U: Sync>(
         .len()
         .div_ceil(rayon::current_num_threads() * tasks)
         .next_multiple_of(8);
+    if w.len() >= 262144 && tasks > 1 && Q8_GUIDED.get() {
+        let stripe = out.len().div_ceil(rayon::current_num_threads()).next_multiple_of(8);
+        return out.par_chunks_mut(stripe).enumerate().all(|(i, dst)| {
+            let start = i * stripe * width;
+            guided(&w[start..start + dst.len() * width], x, dst, width, chunk, kernel)
+        });
+    }
     out.par_chunks_mut(chunk).enumerate().all(|(i, dst)| {
         let start = i * chunk * width;
         kernel(&w[start..start + dst.len() * width], x, dst)
     })
 }
+
+// Offer a smaller range to idle workers only once the previous one has been
+// stolen. Keeping the left half contiguous preserves the weight read stream.
+fn guided<T: Send, U: Sync>(
+    w: &[Block],
+    x: &[U],
+    out: &mut [T],
+    width: usize,
+    grain: usize,
+    kernel: fn(&[Block], &[U], &mut [T]) -> bool,
+) -> bool {
+    if out.len() <= grain || rayon_core::current_thread_has_pending_tasks() == Some(true) {
+        return kernel(w, x, out);
+    }
+    let mid = (out.len() / 16).max(1) * 8;
+    let (l, r) = out.split_at_mut(mid);
+    let (wl, wr) = w.split_at(mid * width);
+    let (a, b) = rayon::join(
+        || guided(wl, x, l, width, grain, kernel),
+        || guided(wr, x, r, width, grain, kernel),
+    );
+    a && b
+}
+
+#[test]
+fn guided_projection_preserves_tail_rows_and_inactive_columns() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let rows = 4099;
+    let width = 64;
+    let w: Vec<_> = (0..rows * width)
+        .map(|i| Block {
+            scale: 0x3400u16.to_le_bytes(),
+            values: core::array::from_fn(|j| (i * 19 + j * 5) as i8),
+        })
+        .collect();
+    for live in [2, 3] {
+        let x = &w[1..1 + live * width];
+        let mut expected = vec![[42.; 6]; rows];
+        let kernel = if live == 2 {
+            q8::matvec_prefix::<2, 6>
+        } else {
+            q8::matvec_prefix::<3, 6>
+        };
+        assert!(kernel(&w, x, &mut expected));
+        pool.install(|| {
+            Q8_GUIDED.set(true);
+            for tasks in [2, 8, 16] {
+                Q8_TASKS.set(tasks);
+                let mut actual = vec![[42.; 6]; rows];
+                assert!(split(&w, x, &mut actual, width, kernel));
+                assert_eq!(actual, expected);
+                assert!(!split(&w[1..], x, &mut actual, width, kernel));
+            }
+        });
+    }
+}
+
 // Indexed by the number of positions minus two.
 pub fn tail_policy(value: &str, vnni: bool) -> Option<[usize; 4]> {
     match value {
@@ -118,6 +185,7 @@ thread_local! {
     pub static TAIL_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     #[cfg(test)]
     static HEAD_ROWS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+    pub static Q8_GUIDED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static Q8_TASKS: std::cell::Cell<usize> = const {std::cell::Cell::new(2)};
     pub static GROUP_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_PAIRS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
