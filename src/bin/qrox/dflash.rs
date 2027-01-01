@@ -756,6 +756,20 @@ fn append_history(cache: &mut Vec<Pair>, block: &[Pair]) {
     cache.extend_from_slice(block);
 }
 
+// Replaying target captures needs the vocabulary, not the 40-layer trunk.
+struct DraftSource<'a> {
+    idx: &'a Index,
+    out: &'a Matrix,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512vnni",
+        target_feature = "avx512vl",
+        target_feature = "f16c",
+        target_feature = "fma"
+    ))]
+    head16: Option<&'a (Vec<qrox::q8::Head16>, bool)>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) pack_fc: bool,
@@ -768,6 +782,8 @@ pub(super) struct State {
     head: Duration,
     calls: usize,
     prefix_calls: usize,
+    #[cfg(test)]
+    ranks: [[u64; 16]; 5],
     weak: usize,
     pauses: usize,
 }
@@ -973,6 +989,29 @@ impl State {
         pos: usize,
         prefix3: bool,
     ) -> io::Result<([u64; 5], [f32; 5])> {
+        let source = DraftSource {
+            idx: &model.idx,
+            out: &model.out,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            head16: model.head16.as_ref(),
+        };
+        self.propose_from(w, &source, r, history, pos, prefix3)
+    }
+    fn propose_from(
+        &mut self,
+        w: &Weights,
+        model: &DraftSource<'_>,
+        r: &mut BufReader<File>,
+        history: &[u64],
+        pos: usize,
+        prefix3: bool,
+    ) -> io::Result<([u64; 5], [f32; 5])> {
         let start = Instant::now();
         let anchor = history[pos];
         self.context(w, pos);
@@ -1020,7 +1059,7 @@ impl State {
                 target_feature = "f16c",
                 target_feature = "fma"
             ))]
-            if let Some((panels, true)) = &model.head16 {
+            if let Some((panels, true)) = model.head16 {
                 let pages = draft_pages(w.vocab, &history[..=pos]);
                 use crate::parallel::vnni::panel_draft;
                 use qrox::q8::Head16;
@@ -1035,7 +1074,12 @@ impl State {
                 );
             }
             if w.sparse && w.vocab < V {
-                return crate::parallel::draft_sparse(
+                let score = if prefix3 {
+                    crate::parallel::draft_sparse::<true>
+                } else {
+                    crate::parallel::draft_sparse::<false>
+                };
+                return score(
                     &model.out.blocks,
                     &packed,
                     w.vocab.next_multiple_of(crate::parallel::DRAFT_PAGE),
@@ -1063,10 +1107,14 @@ impl State {
             };
             let mut top = (f32::NEG_INFINITY, 0);
             let mut second = f32::NEG_INFINITY;
+            #[cfg(test)]
+            let mut ranking = Vec::with_capacity(16);
             for (mut s, id) in best {
                 for j in 0..256 {
                     s += code(&w.pred, prev, j) * hp[i * 256 + j] * code(&w.succ, id, j)
                 }
+                #[cfg(test)]
+                ranking.push((s, id as u64));
                 if s > top.0 {
                     second = top.0;
                     top = (s, id)
@@ -1076,6 +1124,12 @@ impl State {
             }
             if !top.0.is_finite() {
                 return Err(invalid());
+            }
+            #[cfg(test)]
+            {
+                ranking.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+                self.ranks[i - 1] = std::array::from_fn(|j| ranking[j].1);
+                assert_eq!(self.ranks[i - 1][0], top.1 as u64);
             }
             margins[i - 1] = top.0 - second;
             prev = top.1;
@@ -1189,7 +1243,7 @@ mod tests {
             }
             assert_eq!(
                 want,
-                crate::parallel::draft_sparse(
+                crate::parallel::draft_sparse::<false>(
                     &m.blocks,
                     &packed,
                     64,
@@ -1197,7 +1251,18 @@ mod tests {
                 )
                 .unwrap()
             );
-            assert!(crate::parallel::draft_sparse(&m.blocks, &packed, 2052, &[]).is_err());
+            let two = crate::parallel::draft_sparse::<true>(
+                &m.blocks,
+                &packed,
+                64,
+                &[2050, 2050, 130, 65, 127, 2049, 1, u64::MAX],
+            )
+            .unwrap();
+            assert_eq!(want[..2], two[..2]);
+            assert!(
+                crate::parallel::draft_sparse::<true>(&m.blocks, &packed[..5], 64, &[]).is_err()
+            );
+            assert!(crate::parallel::draft_sparse::<false>(&m.blocks, &packed, 2052, &[]).is_err());
             assert!(draft_pages(V, &[]).is_none());
         };
         check();
@@ -1212,6 +1277,114 @@ mod tests {
                 check();
             });
     }
+    // Teacher-forced diagnostic. Capture all positions in one llama.cpp
+    // prefill, then reveal only the committed prefix to each proposal.
+    #[test]
+    #[ignore = "needs Q6 first shard, DFlash2 and llama-residual capture"]
+    fn profile_dflash_replay() {
+        let path = |key| std::env::var_os(key).unwrap();
+        let ids: Vec<u64> = std::fs::read_to_string(path("QROX_REPLAY_IDS"))
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let first: usize = std::env::var("QROX_REPLAY_PROMPT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=512).contains(&first) && (first + 5..=512).contains(&ids.len()));
+        assert!(ids.iter().all(|&i| i < V as u64));
+        let mut r = BufReader::new(File::open(path("QROX_FIRST_SHARD")).unwrap());
+        let idx = Index::scan(&mut r).unwrap();
+        let (_, out) = load_head(&idx, &mut r).unwrap();
+        let source = DraftSource {
+            idx: &idx,
+            out: &out,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512vnni",
+                target_feature = "avx512vl",
+                target_feature = "f16c",
+                target_feature = "fma"
+            ))]
+            head16: None,
+        };
+        let mut capture = BufReader::new(File::open(path("QROX_REFERENCE")).unwrap());
+        let stride = std::mem::size_of::<Residual>();
+        assert_eq!(
+            capture.get_ref().metadata().unwrap().len(),
+            (40 * ids.len() * stride) as u64
+        );
+        let mut taps = Vec::new();
+        for l in [20usize, 24, 28, 32, 36] {
+            let mix = Mix::load(&mut r, &idx, l as u32, "attn").unwrap();
+            capture
+                .seek(std::io::SeekFrom::Start(
+                    ((l - 1) * ids.len() * stride) as u64,
+                ))
+                .unwrap();
+            let mut rows = Vec::new();
+            let mut bytes = vec![0; stride];
+            for _ in &ids {
+                capture.read_exact(&mut bytes).unwrap();
+                let mut row: Residual = [[0.; H]; 4];
+                for (x, b) in row.as_flattened_mut().iter_mut().zip(bytes.chunks_exact(4)) {
+                    *x = f32::from_le_bytes(b.try_into().unwrap());
+                    assert!(x.is_finite());
+                }
+                rows.extend(mix.mix(&[row]));
+            }
+            taps.push((l, rows));
+        }
+        let mut w = Weights::load(path("QROX_DFLASH")).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .stack_size(8 << 20)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            for vocab in [8192, 32768, V] {
+                w.vocab = vocab;
+                w.sparse = true;
+                let mut state = State::new(first - 1);
+                let mut short = State::new(first - 1);
+                let mut hist = [0usize; 6];
+                let mut miss = [0usize; 4];
+                let mut next = first - 1;
+                let mut rounds = 0;
+                let mut tokens = 0;
+                for pos in first - 1..ids.len() - 5 {
+                    for (l, rows) in &taps {
+                        state.capture(*l, &rows[state.base..pos], state.base);
+                    }
+                    let (draft, full_margins) = state.propose_from(&w, &source, &mut r, &ids[..=pos], pos, false).unwrap();
+                    for (l, rows) in &taps {
+                        short.capture(*l, &rows[short.base..pos], short.base);
+                    }
+                    let (pair, margins) = short.propose_from(&w, &source, &mut r, &ids[..=pos], pos, true).unwrap();
+                    assert_eq!(pair[..2], draft[..2]);
+                    assert_eq!(margins.map(f32::to_bits)[..2], full_margins.map(f32::to_bits)[..2]);
+                    assert_eq!(state.ranks[..2], short.ranks[..2]);
+                    assert!(state.kv == short.kv);
+                    let gold = &ids[pos + 1..pos + 6];
+                    let n = draft.iter().zip(gold).take_while(|(a, b)| a == b).count();
+                    hist[n] += 1;
+                    if n < 5 {
+                        let rank = state.ranks[n].iter().position(|&id| id == gold[n]);
+                        miss[match rank { Some(1) => 0, Some(2..=3) => 1, Some(_) => 2, None => 3 }] += 1;
+                    }
+                    if pos == next {
+                        rounds += 1;
+                        tokens += n + 1;
+                        next += n + 1;
+                    }
+                }
+                eprintln!("vocab={vocab} matches={hist:?} miss_rank_2_34_516_other={miss:?} rounds={rounds} committed={tokens} mean={:.3}", tokens as f64 / rounds as f64);
+                state.report();
+                short.report();
+            }
+        });
+    }
+
     #[test]
     #[ignore = "needs Qwen4 first shard"]
     fn profile_dflash_sparse() {
@@ -1263,7 +1436,7 @@ mod tests {
                                 draft_pages(8192, &h).as_deref(),
                             )
                         } else {
-                            crate::parallel::draft_sparse(&out.blocks, &packed, 8192, &h)
+                            crate::parallel::draft_sparse::<false>(&out.blocks, &packed, 8192, &h)
                         }
                         .unwrap();
                         if round > 0 {

@@ -1578,6 +1578,15 @@ pub(super) fn draft_two(
     x: &[Block],
     pages: Option<&[usize]>,
 ) -> std::io::Result<DraftScores> {
+    draft_two_select(w, x, pages, None)
+}
+
+fn draft_two_select(
+    w: &[Block],
+    x: &[Block],
+    pages: Option<&[usize]>,
+    sparse: Option<(usize, &[usize])>,
+) -> std::io::Result<DraftScores> {
     let width = x.len() / 2;
     if width == 0 || x.len() != 2 * width || !w.len().is_multiple_of(width) {
         return Err(std::io::ErrorKind::InvalidInput.into());
@@ -1591,11 +1600,11 @@ pub(super) fn draft_two(
     ))]
     if width == 64 {
         let packed: Vec<_> = q8::packed::dual(x).collect();
-        return shortlist(w, width, pages, None, |tile, y| {
+        return shortlist(w, width, pages, sparse, |tile, y| {
             q8::packed::apply_dual::<2>(tile, &packed, y)
         });
     }
-    shortlist(w, width, pages, None, |tile, y: &mut [[f32; 2]]| {
+    shortlist(w, width, pages, sparse, |tile, y: &mut [[f32; 2]]| {
         q8::matvec_columns(tile, x, y)
     })
 }
@@ -1611,14 +1620,14 @@ pub(super) fn draft_top16(
     draft_select(w, x, pages, None)
 }
 
-pub(super) fn draft_sparse(
+pub(super) fn draft_sparse<const SHORT: bool>(
     w: &[Block],
     x: &[Block],
     prefix: usize,
     history: &[u64],
 ) -> std::io::Result<DraftScores> {
     let width = x.len() / 6;
-    if width == 0 || !(32..=w.len() / width).contains(&prefix) {
+    if width == 0 || x.len() != 6 * width || !(32..=w.len() / width).contains(&prefix) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let mut ids: Vec<_> = history
@@ -1628,7 +1637,12 @@ pub(super) fn draft_sparse(
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    draft_select(w, x, None, Some((prefix, &ids)))
+    let sparse = Some((prefix, ids.as_slice()));
+    if SHORT {
+        draft_two_select(w, &x[width..3 * width], None, sparse)
+    } else {
+        draft_select(w, x, None, sparse)
+    }
 }
 
 fn draft_select(
