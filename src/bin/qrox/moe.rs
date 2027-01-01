@@ -531,6 +531,8 @@ pub(super) struct LiveExpertProfile {
     pub local_groups: [usize; 2],
     // Logical matrix bytes, not DRAM traffic. Index by live positions minus two.
     pub widths: [ExpertWidth; 5],
+    // Width-two logical matrix bytes by projection and number of users.
+    pub pair_bytes: [[u64; 2]; 3],
     pub dispatch: std::time::Duration,
     pub shared_calls: usize,
     pub shared: std::time::Duration,
@@ -617,9 +619,11 @@ thread_local! {
     pub(super) static Q6_GFNI_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TUNED_TRIPLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TRIPLE_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    pub(super) static ALIGN_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static AHEAD_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static SCALE_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static TUNED_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static ALIGN_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static AHEAD_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static TUNED_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_GFNI_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -1085,6 +1089,10 @@ thread_local! {
 fn paired_q6<const K: usize>(w: &[u8], q: &[[Input; K]; 2], y: [&mut [f32]; 2]) -> bool {
     if TUNED_PAIR.get() {
         TUNED_CALLS.set(TUNED_CALLS.get() + 1);
+        if K == 8 && ALIGN_PAIR.get() {
+            ALIGN_CALLS.set(ALIGN_CALLS.get() + 1);
+            return q6::matvec_aligned_gate_pair(w, q, y);
+        }
         if K == 8 && AHEAD_PAIR.get() {
             AHEAD_CALLS.set(AHEAD_CALLS.get() + 1);
             q6::matvec_pair_prefetch(w, q, y)
@@ -2326,9 +2334,18 @@ impl Layer {
             let singles = groups.iter().filter(|(g, _)| g.len() == 1).count();
             let mut unique = 0u64;
             let mut separate = 0u64;
+            let mut pair_bytes = [[0u64; 2]; 3];
             let mut first_use = [0; 6];
             for (g, _) in &groups {
-                let bytes = self.experts[g[0].0].iter().map(|m| m.1.len() as u64).sum::<u64>();
+                let mut bytes = 0;
+                for (i, m) in self.experts[g[0].0].iter().enumerate() {
+                    let size = m.1.len() as u64;
+                    bytes += size;
+                    if inputs.len() == 2 {
+                        let kind = if m.0 == 14 { usize::from(i == 2) } else { 2 };
+                        pair_bytes[kind][g.len() - 1] += size;
+                    }
+                }
                 // Both job sorters order slots within each expert.
                 first_use[g[0].1 / 8] += bytes;
                 unique += bytes;
@@ -2339,7 +2356,7 @@ impl Layer {
                     t.record(first_use);
                 }
             });
-            Some((groups.len(), singles, unique, separate, setup, Instant::now()))
+            Some((groups.len(), singles, unique, separate, pair_bytes, setup, Instant::now()))
         } else {
             None
         };
@@ -2373,7 +2390,7 @@ impl Layer {
         } else if reuse {
             OUTPUTS.set(buf);
         }
-        if let Some(((distinct, singles, unique, separate, setup, start), end)) = profile {
+        if let Some(((distinct, singles, unique, separate, pair_bytes, setup, start), end)) = profile {
             let elapsed = end.duration_since(start);
             let reduce = end.elapsed();
             let mut stats = LIVE_EXPERT_PROFILE.get().unwrap();
@@ -2381,6 +2398,10 @@ impl Layer {
             stats.routes += count;
             stats.groups += distinct;
             stats.singletons += singles;
+            for (dst, src) in stats.pair_bytes.iter_mut().zip(pair_bytes) {
+                dst[0] += src[0];
+                dst[1] += src[1];
+            }
             let width = &mut stats.widths[inputs.len() - 2];
             width.calls += 1;
             width.unique += unique;

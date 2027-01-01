@@ -1381,7 +1381,12 @@ fn two_stream<
     }
 }
 
-#[cfg(test)]
+pub fn matvec_aligned_gate_pair<const K: usize>(
+    w: &[u8], x: &[[Input; K]; 2], y: [&mut [f32]; 2],
+) -> bool {
+    K == 8 && aligned_columns::<K, 2, 4>(w, x, y)
+}
+
 fn aligned_columns<const K: usize, const N: usize, const M: usize>(
     w: &[u8],
     x: &[[Input; K]; N],

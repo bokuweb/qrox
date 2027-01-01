@@ -127,8 +127,9 @@ jobs:
             if [[ "${{ inputs.pair_align }}" == true ]]; then export QROX_PAIR_ABBA=1; fi
             ./q6-tests --exact q6::profile_q6_pair_stream --ignored --nocapture --test-threads=1
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_SYNTHETIC_HOT=1
-            if [[ "${{ inputs.pair_align }}" == true ]]; then exit 0; fi
-            if [[ "${{ inputs.pair_prefetch }}" == true ]]; then
+            if [[ "${{ inputs.pair_align }}" == true ]]; then
+              export QROX_COMPARE_ALIGN_PAIR=1
+            elif [[ "${{ inputs.pair_prefetch }}" == true ]]; then
               export QROX_COMPARE_AHEAD_PAIR=1
             else
               export QROX_COMPARE_SCALE_PAIR=1
