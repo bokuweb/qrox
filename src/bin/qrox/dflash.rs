@@ -38,6 +38,36 @@ impl<R: io::Read + io::Seek> Reader<R> {
             header: serde_json::from_slice(&h)?,
         })
     }
+    // Metadata and JSON padding vary across exports of the same architecture.
+    // Require exactly the expected contiguous tensor payload before loading it.
+    fn validate_layout(&self, file_len: u64, count: usize, bytes: u64) -> io::Result<()> {
+        if file_len.checked_sub(self.start) != Some(bytes) {
+            return Err(invalid());
+        }
+        let mut ranges = Vec::new();
+        for (name, tensor) in self.header.as_object().ok_or_else(invalid)? {
+            if name == "__metadata__" {
+                continue;
+            }
+            let offsets = tensor["data_offsets"].as_array().ok_or_else(invalid)?;
+            let [lo, hi] = offsets.as_slice() else {
+                return Err(invalid());
+            };
+            ranges.push((lo.as_u64().ok_or_else(invalid)?, hi.as_u64().ok_or_else(invalid)?));
+        }
+        ranges.sort_unstable();
+        let mut end = 0;
+        for &(lo, hi) in &ranges {
+            if lo != end || hi <= lo {
+                return Err(invalid());
+            }
+            end = hi;
+        }
+        if end != bytes || ranges.len() != count {
+            return Err(invalid());
+        }
+        Ok(())
+    }
     fn raw(&self, name: &str, dims: &[usize]) -> io::Result<Vec<u8>> {
         let t = &self.header[name];
         let o = &t["data_offsets"];
@@ -238,13 +268,9 @@ impl Weights {
         let attention = mode == 2 && panel_enabled;
         let start = Instant::now();
         let file = File::open(path)?;
-        if file.metadata()?.len() != 790326352 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected the pinned Qwen4 DFlash2 checkpoint",
-            ));
-        }
+        let file_len = file.metadata()?.len();
         let r = Reader::new(file)?;
+        r.validate_layout(file_len, 81, 790_317_568)?;
         let mut layers = Vec::new();
         for i in 0..5 {
             let mat = |s: &str, n, k| r.matrix(&format!("layers.{i}.{s}.weight"), n, k);
@@ -1820,6 +1846,44 @@ mod tests {
                 eprintln!("oracle tokens={} min_calls={}", hits.len(), minimum_rounds(&hits));
                 if !suffixes.is_empty() {
                     assert_eq!(suffixes.len(), observations.len());
+                    // The anchor is known to the transformer. Later positions
+                    // only see masks, so ablate these transitions separately.
+                    for (head, tail) in [
+                        (1., 1.), (0., 0.), (0., 1.), (1., 0.),
+                        (0.5, 1.), (1.5, 1.), (1., 0.5), (1., 1.5),
+                    ] {
+                        let mut first_hits = 0;
+                        let mut prefix_hits = 0;
+                        let (mut at, mut calls, mut verified) = (0, 0, 0);
+                        for (index, original) in suffixes.iter().enumerate() {
+                            let pos = first - 1 + index;
+                            assert_eq!(original.pos, pos);
+                            let mut scaled = Suffix {
+                                pos, lists: original.lists, features: original.features.clone(),
+                            };
+                            for (i, row) in scaled.features.chunks_exact_mut(256).enumerate().skip(1) {
+                                for x in row { *x *= if i == 1 { head } else { tail }; }
+                            }
+                            let (proposal, gaps) = scaled.rank(&w, 0, ids[pos]);
+                            let n = proposal.iter().zip(&ids[pos + 1..])
+                                .take_while(|(a, b)| a == b).count();
+                            if head == 1. && tail == 1. {
+                                assert_eq!(proposal, witnesses[index].0);
+                                assert_eq!(n, observations[index].0);
+                                assert_eq!(gaps.map(f32::to_bits), observations[index].1.map(f32::to_bits));
+                            }
+                            first_hits += usize::from(n > 0);
+                            prefix_hits += n;
+                            if index == at {
+                                let live = draft_live(gaps, 6.min(suffixes.len() - at));
+                                verified += live;
+                                calls += 1;
+                                at += live.min(n + 1);
+                            }
+                        }
+                        assert_eq!(at, suffixes.len());
+                        eprintln!("selector head={head} tail={tail} first={first_hits} prefix={prefix_hits} calls={calls} verified={verified}");
+                    }
                     for (threshold, full_only) in [(f32::INFINITY, false), (1., false), (2., false), (4., false), (8., false), (2., true)] {
                         let (mut cursor, mut cached) = (0usize, None::<usize>);
                         let (mut calls, mut drafts, mut verified, mut accepted, mut rows) =
@@ -2890,6 +2954,25 @@ mod tests {
             assert_eq!(state.pending.len(), width * T);
             assert!(state.pending[..keep * T].iter().all(|x| *x == 1.));
             assert!(state.pending[keep * T..].iter().all(|x| *x == 0.));
+        }
+    }
+    #[test]
+    fn safetensors_layout_accepts_metadata_but_rejects_aliases_and_gaps() {
+        for (lo, valid) in [(2, false), (4, true), (6, false)] {
+            let h = serde_json::json!({
+                "__metadata__": {"format": "pt"},
+                "second": {"data_offsets": [lo, 8]},
+                "first": {"data_offsets": [0, 4]},
+            }).to_string();
+            let mut data = (h.len() as u64).to_le_bytes().to_vec();
+            data.extend(h.as_bytes());
+            data.extend([0; 8]);
+            let len = data.len() as u64;
+            let r = Reader::new(io::Cursor::new(data)).unwrap();
+            assert_eq!(r.validate_layout(len, 2, 8).is_ok(), valid);
+            assert!(r.validate_layout(len - 1, 2, 8).is_err());
+            assert!(r.validate_layout(len + 1, 2, 8).is_err());
+            assert!(r.validate_layout(len, 1, 8).is_err());
         }
     }
     #[test]
