@@ -19,13 +19,15 @@ case ${QROX_COMPARE_TAIL_PAUSE:-0},${QROX_COMPARE_PREFIX_PCT:-0},${QROX_COMPARE_
     0,0,0,0)
         case ${QROX_COMPARE_MTP_INPUTS:-0} in
             0) ;;
-            1|2)
+            1|2|3)
                 expected=8
                 export QROX_MTP_DRAFT=0,1,1,1,1,1,1,1,1
                 export QROX_MTP_FIRST_PCT=0 QROX_MTP_PREFIX_PCT=0 QROX_MTP_KEEP_PCT=0
                 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
                 export QROX_TRIM_SUFFIX=0 QROX_MTP_TRIM_INPUTS=0,0,1,1,0,1,0,0,1
-                if [[ $QROX_COMPARE_MTP_INPUTS == 2 ]]; then
+                if [[ $QROX_COMPARE_MTP_INPUTS == 3 ]]; then
+                    export QROX_MTP_COMPACT_PAIR=$QROX_MTP_TRIM_INPUTS QROX_MTP_TRIM_RESIDUAL=1 QROX_MTP_TRIM_INPUTS=1
+                elif [[ $QROX_COMPARE_MTP_INPUTS == 2 ]]; then
                     export QROX_MTP_TRIM_RESIDUAL=$QROX_MTP_TRIM_INPUTS QROX_MTP_TRIM_INPUTS=1
                 fi
                 ;;
@@ -227,6 +229,8 @@ BEGIN {
     head = ENVIRON["QROX_COMPARE_HEAD_COLUMNS"] == "2"
     split(ENVIRON["QROX_MTP_HEAD_MIX"], mix, ",")
     inputs = ENVIRON["QROX_COMPARE_MTP_INPUTS"] == "1"
+    compact = ENVIRON["QROX_COMPARE_MTP_INPUTS"] == "3"
+    split(ENVIRON["QROX_MTP_COMPACT_PAIR"], compact_schedule, ",")
     residual = ENVIRON["QROX_COMPARE_MTP_INPUTS"] == "2"
     split(ENVIRON["QROX_MTP_TRIM_INPUTS"], trim, ",")
     split(ENVIRON["QROX_MTP_TRIM_RESIDUAL"], skip, ",")
@@ -372,6 +376,16 @@ head && /^head_mix_calls=/ {
     if (runs) mixes++
 }
 (inputs || residual) && /^mtp_calls=/ { split($1, calls, "=") }
+compact && /^decode_live=2 / {
+    split($2, tiles, "=")
+    if (tiles[2] <= 0 || !runs || seen[runs+1]++) bad = 1
+    paired++
+}
+compact && /^mtp_compact_blocks=/ {
+    split($1, blocks, "=")
+    if (!compact_schedule[runs] || !seen[runs] || blocks[2] != 40 * tiles[2]) bad = 1
+    compact_runs++
+}
 residual && /^mtp_skipped_residuals=/ {
     split($1, omitted, "=")
     if (!skip[runs] || omitted[2] <= 0 || omitted[2] != 160 * calls[2]) bad = 1
@@ -413,6 +427,7 @@ END {
     if (rows && (prefixes != 8 || expansions != 8 || reduced != 4)) exit 1
     if (router && (routed != expected || rc != 9)) exit 1
     if (head && mixes != 8) exit 1
+    if (compact && (compact_runs != 4 || paired != 8)) exit 1
     if (residual && skips != 4) exit 1
     if (inputs && trims != 4) exit 1
     if (reject && (check != 6 || reject_count != 9)) exit 1
@@ -421,4 +436,4 @@ END {
     if (traffic || layers || n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(mtp_expert_guard_cuts=|mtp_expert_prefix=|mtp_expert_traffic_calls=|mtp_expert_width=|mtp_expert_phases=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_plan_first=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_reject_pct=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(decode_live=|mtp_compact_blocks=|mtp_expert_guard_cuts=|mtp_expert_prefix=|mtp_expert_traffic_calls=|mtp_expert_width=|mtp_expert_phases=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_plan_first=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_reject_pct=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"

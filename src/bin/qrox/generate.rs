@@ -1462,6 +1462,7 @@ pub fn run(
     };
     let input_flags = flags("QROX_MTP_TRIM_INPUTS", input_default)?;
     let flash_inputs = flags("QROX_DFLASH_TRIM_INPUTS", "0")?;
+    let compact_flags = flags("QROX_MTP_COMPACT_PAIR", "0")?;
     let residual_flags = flags("QROX_MTP_TRIM_RESIDUAL", "0")?;
     let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
     let auto_gate = gate2_default(pair, &tail_rows);
@@ -1579,6 +1580,7 @@ pub fn run(
     for (round, t) in threads.into_iter().enumerate() {
         let split = auto_split(t, split_eligible, |k| std::env::var_os(k).is_some());
         let trim_residual = trim_suffix || (use_mtp && residual_flags[round % residual_flags.len()]);
+        let compact_pair = trim_residual && compact_flags[round % compact_flags.len()];
         let trim_inputs = trim_suffix || (use_mtp && input_flags[round % input_flags.len()]);
         let live_split = live_split || split;
         let queue_local = queue_limits[round % queue_limits.len()];
@@ -2023,6 +2025,8 @@ pub fn run(
             crate::linear::FUSE_GATE.set(gate);
             crate::linear::TRIM_SUFFIX.set(trim_suffix);
             crate::linear::TRIM_RESIDUAL.set(trim_residual);
+            crate::linear::COMPACT_PAIR.set(compact_pair);
+            crate::linear::PAIR_BLOCKS.set(0);
             crate::linear::SKIPPED_RESIDUALS.set(0);
             crate::moe::LIVE_DIRECT_ADD.set(add_columns);
             crate::moe::LIVE_JOIN.set(live_join);
@@ -2787,6 +2791,10 @@ pub fn run(
             println!("mtp_group_split={group_split} multi_groups={}", total.groups - total.singletons);
             println!("mtp_expert_split={live_split} calls={} routes={} groups={} singletons={} dispatch_ms={:.2}",
                 total.calls, total.routes, total.groups, total.singletons, total.dispatch.as_secs_f64()*1e3);
+        }
+        if compact_pair {
+            let blocks: usize = pool.broadcast(|_| crate::linear::PAIR_BLOCKS.get()).into_iter().sum();
+            println!("mtp_compact_blocks={blocks}");
         }
         if trim_residual {
             let skipped: usize = pool.broadcast(|_| crate::linear::SKIPPED_RESIDUALS.get()).into_iter().sum();
@@ -8179,6 +8187,8 @@ impl Model {
             30
         };
         let mut elapsed = Duration::ZERO;
+        // Index 1 is ordinary single-token decoding, 2..=6 are live MTP widths.
+        let mut decode_stages = [(0usize, Duration::ZERO, [[Duration::ZERO; 3]; 2]); 7];
         let mut first_stages = [[Duration::ZERO; 3]; 2];
         let mut stages = [[Duration::ZERO; 3]; 2];
         let mut times = [Duration::ZERO; 4];
@@ -9209,6 +9219,19 @@ impl Model {
             // even with tail padding. No later pass can move resume back.
             let capture = !execution.adaptive_pause
                 || capture_needed(learned_resume.max(resume).max(pos), prompt + count);
+            // Reuse the layer clocks. Exclude prompt, proposal, head and rollback.
+            let before_tile = if trace && N == 1 && pos >= prompt {
+                let live = if learned_batch && execution.mtp > 0 {
+                    tile_execution.verify_live
+                } else if end == pos + 1 && snapshot.is_none() {
+                    1
+                } else {
+                    0
+                };
+                (1..=6).contains(&live).then_some((live, times[0], stages))
+            } else {
+                None
+            };
             let pass = Pass {
                 draft: draft.as_mut().filter(|_| capture),
                 r,
@@ -9265,6 +9288,16 @@ impl Model {
             }
             let verify_start = ((trace || mtp.is_some()) && learned_batch).then(Instant::now);
             let tile = self.tile::<N, N>(pass, pos, end)?;
+            if let Some((live, input, before)) = before_tile {
+                let (calls, inputs, sums) = &mut decode_stages[live];
+                *calls += 1;
+                *inputs += times[0] - input;
+                for ((dst, after), old) in sums.iter_mut().zip(stages).zip(before) {
+                    for i in 0..3 {
+                        dst[i] += after[i] - old[i];
+                    }
+                }
+            }
             if learned_batch {
                 if let Some(t) = &traffic {
                     t.verifying(false);
@@ -10174,6 +10207,13 @@ impl Model {
                 println!("prior_panels={prior_panels} prior_first_five_accepted={prior_hits}");
             }
             println!("lookup template={} blood={} attempts={attempts} long_attempts={long_attempts} accepted={accepted} drafted={} replayed={replayed} checkpoint_ms={:.2} direct={} reuse={} recovered={recovered} recovery_ms={:.2} verified_positions={verified_positions} grouped_tail={grouped_tail} caught={caught} drained={drained}",execution.template,cfg!(qrox_blood),drafted,ms(checkpoint_time),execution.direct,execution.reuse,ms(recovery_time));
+        }
+        for (live, (calls, inputs, sums)) in decode_stages.into_iter().enumerate() {
+            if calls > 0 {
+                let [gm, ga, gf] = sums[0].map(ms);
+                let [qm, qa, qf] = sums[1].map(ms);
+                println!("decode_live={live} calls={calls} input_ms={:.3} gdn_mix_ms={gm:.3} gdn_attn_ms={ga:.3} gdn_ffn_ms={gf:.3} qsa_mix_ms={qm:.3} qsa_attn_ms={qa:.3} qsa_ffn_ms={qf:.3}", ms(inputs));
+            }
         }
         let [input, gdn, qsa, head] = times.map(ms);
         let decode = total - elapsed;

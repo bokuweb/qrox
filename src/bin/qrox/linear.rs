@@ -62,6 +62,8 @@ fn rms4_stream_order() {
 }
 #[cfg(feature = "runtime")]
 thread_local! {
+    pub static COMPACT_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static PAIR_BLOCKS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static TRIM_RESIDUAL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SKIPPED_RESIDUALS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub static TRIM_SUFFIX: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -894,12 +896,64 @@ impl<A: Attention> Linear<A> {
         schedule: Schedule,
         tap: &mut Tap<'_>,
     ) {
+        #[cfg(feature = "runtime")]
+        if let Schedule::Tail {
+            projection_width: 2,
+            parallel_mix,
+            finished: [false, false, true, true, true, true],
+        } = schedule {
+            if COMPACT_PAIR.get() && caches.len() == 1 && tap.is_none()
+                && TRIM_RESIDUAL.get() && LIVE_MIX.get() && crate::parallel::active()
+                && !self.attn_mix.both_widths() && !self.ffn_mix.both_widths()
+            {
+                self.step_pair(caches, (&mut res[..2]).try_into().unwrap(), stages, parallel_mix);
+                return;
+            }
+        }
         let f = self.prepare6(caches, res, stages, schedule, tap);
         let start = Instant::now();
         #[cfg(all(unix, feature = "runtime"))]
         let _sample = generate::FaultSample::begin();
         self.apply_ffn6(res, &f, schedule);
         stages[2] += start.elapsed();
+    }
+    // Preserve the six-position attention journal. Mix and FFN need only
+    // the two live branches. Unused router slots retain zero input.
+    #[cfg(feature = "runtime")]
+    fn step_pair<R: std::borrow::BorrowMut<Residual> + Sync>(
+        &self,
+        caches: &mut [A::Cache],
+        res: &mut [R; 2],
+        stages: &mut [std::time::Duration; 3],
+        parallel: bool,
+    ) {
+        let mix = |m: &Mix, rows: &[R; 2]| {
+            if parallel { m.mix_parallel(rows) } else { m.mix(rows) }
+        };
+        let start = Instant::now();
+        let a = mix(&self.attn_mix, res);
+        let mixed = Instant::now();
+        let zero = [0.; 2048];
+        let inputs = [a[0].input, a[1].input, zero, zero, zero, zero];
+        let y = self.attn.verify_prefix(caches, &inputs, 2);
+        for i in 0..2 {
+            a[i].combine(res[i].borrow_mut(), &y[i]);
+        }
+        let attended = Instant::now();
+        let f = mix(&self.ffn_mix, res);
+        let routed = Instant::now();
+        stages[0] += (mixed - start) + (routed - attended);
+        stages[1] += attended - mixed;
+        #[cfg(unix)]
+        let _sample = generate::FaultSample::begin();
+        let x = [&f[0].input, &f[1].input, &zero, &zero, &zero, &zero];
+        let out = self.ffn.grouped_live(x, &[0, 1]);
+        for i in 0..2 {
+            f[i].combine(res[i].borrow_mut(), &out[i]);
+        }
+        stages[2] += routed.elapsed();
+        PAIR_BLOCKS.set(PAIR_BLOCKS.get() + 1);
+        SKIPPED_RESIDUALS.set(SKIPPED_RESIDUALS.get() + 4);
     }
     fn prepare6<R: std::borrow::BorrowMut<Residual> + Sync>(
         &self,
