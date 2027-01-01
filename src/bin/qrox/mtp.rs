@@ -308,7 +308,7 @@ impl FirstWindow {
 
     // Count the first guess even on scalar bypass. The target supplies
     // its correct label, so the window can reopen without a probe batch.
-    pub fn flex(&self, mut policy: Confidence) -> Confidence {
+    pub fn flex(&self, mut policy: Confidence, pair: &super::MtpCost) -> Confidence {
         let samples = u32::from(self.seen.min(8));
         if samples >= 4 {
             let hits = self.hits.count_ones();
@@ -317,6 +317,16 @@ impl FirstWindow {
                 policy.keep = 0.50;
                 policy.deep = 0.50;
             } else if hits * 5 < samples * 2 {
+                // A paired forward pass can be cheaper per committed token
+                // even when few guesses hit. Include the actual rollback cost.
+                if self.skipped >= 3 && pair.calls >= 3 && pair.committed > 0 {
+                    let total = pair.draft + pair.target + pair.logits + pair.recovery;
+                    if self.scalar.as_nanos() * pair.committed as u128
+                        >= total.as_nanos() * self.skipped as u128
+                    {
+                        return policy;
+                    }
+                }
                 policy.first = policy.first.max(0.50);
             }
         }
@@ -332,31 +342,50 @@ impl FirstWindow {
 }
 
 #[test]
+fn flex_counts_committed_tokens_and_recovery_before_bypassing() {
+    let base = Confidence::new(0, 80, 95, 0).unwrap();
+    let mut window = FirstWindow::default();
+    window.observe(true);
+    for _ in 0..3 {
+        window.scalar_result(false, Duration::from_millis(10));
+    }
+    let mut pair = super::MtpCost {
+        calls: 3,
+        committed: 4,
+        target: Duration::from_millis(38),
+        ..Default::default()
+    };
+    assert_eq!(window.flex(base, &pair).first, 0.);
+    pair.recovery = Duration::from_millis(3);
+    assert_eq!(window.flex(base, &pair).first, 0.50);
+}
+
+#[test]
 fn flex_uses_only_verified_first_guesses_and_reopens_after_bypasses() {
     let base = Confidence::new(0, 80, 95, 0).unwrap();
     let mut window = FirstWindow::default();
     for _ in 0..3 {
         window.observe(false);
     }
-    assert_eq!(window.flex(base).first, 0.);
+    assert_eq!(window.flex(base, &Default::default()).first, 0.);
     window.observe(true);
-    assert_eq!(window.flex(base).first, 0.50);
+    assert_eq!(window.flex(base, &Default::default()).first, 0.50);
     window.scalar_result(true, Duration::ZERO);
-    assert_eq!(window.flex(base).first, 0.);
+    assert_eq!(window.flex(base, &Default::default()).first, 0.);
     for _ in 0..4 {
         window.observe(true);
     }
-    let hot = window.flex(base);
+    let hot = window.flex(base, &Default::default());
     assert_eq!(hot.thresholds(0, 0.80), (false, true));
     assert_eq!(hot.thresholds(2, 0.50), (false, false));
     for _ in 0..3 {
         window.observe(false);
     }
-    assert_eq!(window.flex(base).keep, 0.80);
+    assert_eq!(window.flex(base, &Default::default()).keep, 0.80);
     for _ in 0..8 {
         window.observe(false);
     }
-    assert_eq!(window.flex(base).first, 0.50);
+    assert_eq!(window.flex(base, &Default::default()).first, 0.50);
 }
 
 #[test]

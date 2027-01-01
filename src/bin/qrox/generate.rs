@@ -8734,7 +8734,7 @@ impl Model {
                                     execution.mtp_confidence
                                 };
                                 let policy = if execution.mtp_flex {
-                                    first_window.flex(base)
+                                    first_window.flex(base, &mtp_by_depth[0])
                                 } else {
                                     first_window.choose(base, &mtp_by_depth[0], execution.mtp_weak_window)
                                 };

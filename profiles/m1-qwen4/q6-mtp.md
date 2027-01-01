@@ -4064,3 +4064,16 @@ Both bakery runs diverged from llama.cpp at token 14. Parcel was held
 out and had no external reference. Bakery discarded expert GB fell from
 11.822 to 6.413 but accepted guesses fell from 15 to 14. Including scalar
 steps leaves just 1.34% less estimated target traffic on that input.
+
+[EPYC 9V45 synthetic run before the timing guard](https://github.com/bokuweb/qrox/actions/runs/53165694184/attempts/4)
+used four threads and 80 output IDs checked against serial qrox. Median
+of four measured trials per policy, zero major faults. Ordinary A/B/C
+gave 13.67/11.50/11.57 tok/s. C bypassed 73 times and accepted one guess
+vs 11 in A. A spent 4607 ms in the target and 112 ms recovering. C paid
+6146 ms in scalar steps alone. Shifting the draft projection gave
+11.69/11.52/11.58 with zero accepted guesses. No c8a or llama.cpp comparison.
+
+The revised C policy keeps verification when measured depth-one time
+per committed token including recovery is at most the scalar time per
+token, after three observations of each path. The above results predate
+this change.
