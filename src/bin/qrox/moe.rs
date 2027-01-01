@@ -611,6 +611,8 @@ thread_local! {
     pub(super) static Q6_SEEDS: std::cell::Cell<[usize;2]> = const {std::cell::Cell::new([0;2])};
     pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_GFNI_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static TUNED_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static TUNED_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_GFNI_CALLS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_SHUFFLE_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_SPARSE_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
@@ -1052,13 +1054,23 @@ thread_local! {
     })};
 }
 #[cfg(feature = "runtime")]
+fn paired_q6<const K: usize>(w: &[u8], q: &[[Input; K]; 2], y: [&mut [f32]; 2]) -> bool {
+    if TUNED_PAIR.get() {
+        TUNED_CALLS.set(TUNED_CALLS.get() + 1);
+        q6::matvec_tuned_pair(w, q, y)
+    } else {
+        q6::matvec_two_blocks::<K, 2, 4>(w, q, y)
+    }
+}
+
+#[cfg(feature = "runtime")]
 fn pair_rows<const K: usize, const R: usize>(
     m: &Matrix, w: &[u8], q: &[[Input; K]; 2], y: &mut [[f32; R]; 2],
     wide: bool, two: bool,
 ) {
     if two && m.0 == 14 {
         // Fold two adjacent Q6 blocks across both tokens in one reduction.
-        assert!(q6::matvec_two_blocks::<K, 2, 4>(w, q, y.each_mut().map(|r| r.as_mut_slice())));
+        assert!(paired_q6(w, q, y.each_mut().map(|r| r.as_mut_slice())));
     } else {
         m.project_rows(w, q, y, wide);
     }
@@ -1118,7 +1130,7 @@ fn quarter_pair(
             if two[1] && down.0 == 14 {
                 // Each task owns both output slices. Write the Q6 result
                 // directly instead of staging 4 KiB per pair of quarters.
-                assert!(q6::matvec_two_blocks::<2, 2, 4>(w, &h, [a, b]));
+                assert!(paired_q6(w, &h, [a, b]));
                 return;
             }
             let mut y = [[0.; 512]; 2];

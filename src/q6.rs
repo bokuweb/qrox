@@ -1144,6 +1144,20 @@ pub fn matvec_two_blocks<const K: usize, const N: usize, const M: usize>(
     matvec_two_seeded::<K, N, M, 0, false>(w, x, y)
 }
 
+/// Shared-expert pair. Gate/up uses GFNI where compiled in, down
+/// hoists the zero-point correction and shuffles the scale bytes.
+pub fn matvec_tuned_pair<const K: usize>(
+    w: &[u8],
+    x: &[[Input; K]; 2],
+    y: [&mut [f32]; 2],
+) -> bool {
+    match K {
+        8 => two_layout::<K, 2, 4, 0, false, false, true>(w, x.each_ref(), y),
+        2 => two_layout::<K, 2, 4, 4, false, true, false>(w, x.each_ref(), y),
+        _ => false,
+    }
+}
+
 // C=0 uses the 16-value input sums. C=2 and C=4 hoist the zero
 // point into signed 16-bit and 32-bit partial dots respectively.
 pub fn matvec_two_seeded<
