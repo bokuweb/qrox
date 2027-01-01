@@ -2738,3 +2738,26 @@ attentionはそれぞれ3672→4417 ms、929→1198 ms、語彙処理全体は14
 
 再現は `MTP_PAIR=true MTP_YMM=true QROX_COMPARE_SIGN_ROWS=1 QROX_SIGN_MODE=32 bash benches/mtp_synthetic.sh`。
 混合時は `QROX_SYNTHETIC_MIXED=1` を追加。
+
+### MTPの先頭棄却後に補正用の1列を連続配置する試験（d91e96e）
+
+[EPYC 9V74・4スレッドの合成試験](https://github.com/bokuweb/qrox/actions/runs/53083585655/attempts/1)。
+Q6_K 88本・Q5_K 32本、単独、入力41、生成112。両条件で
+`QROX_MTP_REJECT_HEAD=1`。先頭候補の棄却が確定した後のタイルで
+入力を共有し、4行ずつ計算して補正用の1列だけを集約する。
+ウォームアップ1回を除くABBA・BAABの各4回の中央値。時間はms。
+
+|QROX_MTP_COMPACT_REJECT|下書き|本体検証|語彙合計|うち棄却時|復元|生成時間|tok/s|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|0|644.28|7452.73|1047.68|357.30|77.07|9217.87|12.045|
+|1|647.44|7425.63|1077.45|387.61|77.19|9234.46|12.021|
+
+全9回で生成ID一致、44/67採択。棄却時の語彙計算が8.5%長く、
+速度は−0.20%（0で11.755〜12.293、1で11.479〜12.158）。既定は無効。
+従来経路で棄却時の語彙は生成時間の約3.9%。仮にこの部分をなくしても
+他が同じなら約1.04倍にとどまる。本体検証が約81%を占め、
+うち棄却した23回の本体検証は2555.23 ms。各回で先頭の計算は
+補正にも必要なため、この時間すべてを省けるわけではない。
+実モデル、c8a.8xlarge、標準llama.cppとの比較は含まない。
+
+再現は `MTP_PAIR=true MTP_YMM=true QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_COMPACT_REJECT=1 bash benches/mtp_synthetic.sh`。
