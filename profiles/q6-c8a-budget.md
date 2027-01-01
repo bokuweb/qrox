@@ -2761,3 +2761,25 @@ Q6_K 88本・Q5_K 32本、単独、入力41、生成112。両条件で
 実モデル、c8a.8xlarge、標準llama.cppとの比較は含まない。
 
 再現は `MTP_PAIR=true MTP_YMM=true QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_COMPACT_REJECT=1 bash benches/mtp_synthetic.sh`。
+
+### GDNの符号付き内積で入力とスケールを事前に準備する試験（a7c48cd）
+
+[EPYC 9V45、4スレッドの合成試験](https://github.com/bokuweb/qrox/actions/runs/53084823158/attempts/2)。
+本体ExpertはQ6_K 88本・Q5_K 32本、単独、41入力・112出力。
+`QROX_GDN_PAIR_ROWS=11` は2位置の入力とFP32スケールをワーカー間で共有し、
+重みの絶対値と符号を移した入力の積をVNNIで求める。入力が−128を含むときは
+従来の補正付き内積を使う。EPYCと[Xeon](https://github.com/bokuweb/qrox/actions/runs/53084823158/attempts/1)
+で独立列とのビット一致を確認。速度はEPYCのみ。初回除外、ABBAとBAABの各4回の中央値。
+時間はms。GDN入出力は本体検証の内数で、各試行の入力と出力の和から中央値を求めた。
+
+|設定|GDN入出力|下書き|本体検証|語彙|復元|生成時間|tok/s|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|0|1720.42|566.05|5946.34|878.23|56.79|7451.07|14.898|
+|11|1722.41|550.81|5856.31|852.93|55.47|7322.92|15.160|
+
+9回とも生成ID一致、44/67採択。速度の中央値は+1.76%だが、
+隣接した4組でGDN入出力時間の変化は+0.31%、+2.90%、+0.54%、−0.92%。
+変更対象で一貫した短縮はなく、下書きや語彙にも時間差があるため既定0を維持。
+実モデル、c8a.8xlarge、標準llama.cppとの比較は含まない。
+
+再現は `MTP_PAIR=true MTP_YMM=true QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_SIGN_ROWS=1 QROX_SIGN_MODE=11 bash benches/mtp_synthetic.sh`。
