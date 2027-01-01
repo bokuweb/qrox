@@ -275,17 +275,78 @@ fn report_probes(rows: &[Row], probes: &[Probe]) {
     }
 }
 
+struct Recycle {
+    hits: [usize; 5],
+    rows: [usize; 5],
+}
+
+fn parse_recycle(line: &str, index: usize) -> Recycle {
+    let (hits, rows) = line
+        .strip_prefix(&format!("mtp_recycle={index} hits=["))
+        .unwrap()
+        .strip_suffix(']')
+        .unwrap()
+        .split_once("] rows=[")
+        .unwrap();
+    let array = |s: &str| -> [usize; 5] {
+        s.split(", ")
+            .map(|n| n.parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap()
+    };
+    let hits = array(hits);
+    let rows = array(rows);
+    assert!(hits.iter().all(|&h| h <= 1));
+    assert!(rows.is_sorted() && rows[0] > 0 && rows[4] == 248320);
+    Recycle { hits, rows }
+}
+
+// One proposal plus a bonus on a hit. Each parent, including the bonus,
+// has already been verified before the next draft starts.
+fn recycle_cost(trace: &[Recycle], mode: usize) -> (usize, usize) {
+    let mut pos = 0;
+    let mut passes = 0;
+    let mut rows = 0;
+    while pos < trace.len() {
+        rows += trace[pos].rows[mode];
+        passes += 1;
+        pos += 1 + trace[pos].hits[mode];
+    }
+    (passes, rows)
+}
+
 fn main() {
+    let mut recycled = vec![];
     let mut probes = vec![];
     let mut rows = vec![];
     for line in io::stdin().lock().lines().map(Result::unwrap) {
-        if line.starts_with("mtp_delta=") {
+        if line.starts_with("mtp_recycle=") {
+            recycled.push(parse_recycle(&line, recycled.len()));
+        } else if line.starts_with("mtp_delta=") {
             probes.push(parse_probe(&line, probes.len()));
         } else if line.starts_with("mtp_shadow=") {
             rows.push(parse(&line, rows.len()));
         }
     }
     assert!(!rows.is_empty());
+    if !recycled.is_empty() || std::env::var("QROX_MTP_SHADOW_RECYCLE").as_deref() == Ok("1") {
+        assert_eq!(recycled.len(), rows.len());
+        for (r, s) in recycled.iter().zip(&rows) {
+            assert_eq!(r.hits[0] == 1, s.hits > 0);
+        }
+        for (mode, name) in ["base", "last1", "last4", "last8", "full"]
+            .iter()
+            .enumerate()
+        {
+            let hits: usize = recycled.iter().map(|r| r.hits[mode]).sum();
+            let (passes, scanned) = recycle_cost(&recycled, mode);
+            println!(
+                "recycle={name} hits={hits}/{} passes={passes} scanned={scanned}",
+                rows.len()
+            );
+        }
+    }
     if !probes.is_empty() || std::env::var("QROX_MTP_SHADOW_DELTA").as_deref() == Ok("1") {
         report_probes(&rows, &probes);
     }
@@ -397,6 +458,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recycle_counts_only_visited_parents() {
+        let trace: Vec<_> = [1, 0, 1, 0, 0]
+            .into_iter()
+            .map(|h| Recycle {
+                hits: [h; 5],
+                rows: [10; 5],
+            })
+            .collect();
+        assert_eq!(recycle_cost(&trace, 1), (3, 30));
+        assert_eq!(recycle_cost(&trace[..3], 4), (2, 20));
+    }
 
     #[test]
     fn skip_correction_after_bonus() {

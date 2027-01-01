@@ -1348,7 +1348,9 @@ impl State {
         let mut trace = Shadow::default();
         let mut delta = [0.; H];
         let probe = std::env::var("QROX_MTP_SHADOW_DELTA").as_deref() == Ok("1");
-        if probe {
+        let recycle = std::env::var("QROX_MTP_SHADOW_RECYCLE").as_deref() == Ok("1");
+        let mut recent = std::collections::VecDeque::new();
+        if probe || recycle {
             trace.probe = Some(Box::new([[0.; H]; 4]));
         }
         for pos in prompt..tokens.len().saturating_sub(1) {
@@ -1361,9 +1363,63 @@ impl State {
             if used != depth {
                 return Err(invalid());
             }
+            // Use only logits from committed parents. Recompute them offline
+            // because the streaming verifier normally retains just the winner.
+            if let Some(x) = trace.probe.as_deref().filter(|_| recycle) {
+                let Some(crate::coarse::Proposal::Two(head)) = model.mtp_coarse.as_ref() else {
+                    return Err(invalid());
+                };
+                let [parent] = model.head.mix(std::array::from_ref(&residuals[pos - 1]));
+                let logits = multiply::<1>(&model.out, &parent.input);
+                if logits.len() != V || logits.iter().any(|v| !v[0].is_finite()) {
+                    return Err(invalid());
+                }
+                let mut order: Vec<_> = (0..V).collect();
+                let compare = |&a: &usize, &b: &usize| {
+                    logits[b][0].total_cmp(&logits[a][0]).then(a.cmp(&b))
+                };
+                order.select_nth_unstable_by(128, compare);
+                order.truncate(128);
+                order.sort_unstable_by(compare);
+                if order[0] as u64 != tokens[pos] {
+                    return Err(invalid());
+                }
+                if recent.len() == 8 {
+                    recent.pop_front();
+                }
+                recent.push_back(order);
+                let [draft] = w.head.mix(std::array::from_ref(x));
+                let q: Vec<_> = draft.input.as_chunks::<32>().0.iter().map(crate::shared::quant).collect();
+                let expanded = head.should_expand(&tokens[..=pos], prompt);
+                let mut tiles = head.history_tiles(&tokens[..=pos]);
+                let mut rows = Vec::new();
+                let mut hits = Vec::new();
+                for window in [0, 1, 4, 8, usize::MAX] {
+                    let extra = if expanded || window == usize::MAX {
+                        rows.push(V);
+                        None
+                    } else {
+                        let first = head.rows(&[]) / 16;
+                        tiles.extend(recent.iter().rev().take(window).flatten()
+                            .map(|id| id / 16).filter(|&tile| tile >= first));
+                        tiles.sort_unstable();
+                        tiles.dedup();
+                        rows.push(head.rows(&tiles));
+                        Some(tiles.as_slice())
+                    };
+                    let (id, _, _) = head.scan::<true, true, false>(
+                        &model.out.blocks, &q, None, extra,
+                    )?;
+                    if window == 0 && id != ids[0] {
+                        return Err(invalid());
+                    }
+                    hits.push(usize::from(id == tokens[pos + 1]));
+                }
+                println!("mtp_recycle={} hits={hits:?} rows={rows:?}", pos - prompt);
+            }
             // Test the previous committed head error as a correction to the
             // current draft. Never use the current target vector for prediction.
-            if let Some(x) = trace.probe.as_deref() {
+            if let Some(x) = trace.probe.as_deref().filter(|_| probe) {
                 let Some(crate::coarse::Proposal::Two(head)) = model.mtp_coarse.as_ref() else {
                     return Err(invalid());
                 };
