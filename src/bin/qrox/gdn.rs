@@ -2068,6 +2068,24 @@ impl Layer {
             && !self.out.blocks.is_empty()
     }
 
+    #[cfg(feature = "runtime")]
+    fn short_inputs(&self, live: usize) -> bool {
+        // A short BA and QKVZ input is safe only when neither projection
+        // can fall back to a six-column matrix read after raw release.
+        #[cfg(all(
+            target_arch = "x86_64", target_feature = "avx512vnni",
+            target_feature = "avx512vl", target_feature = "f16c", target_feature = "fma"
+        ))]
+        if self.stripes.short_panel && self.stripes.six != 0
+            && self.stripes.input.enabled && self.stripes.output.enabled
+            && crate::parallel::GDN_PREFIX.get()
+            && ((live == 2 && self.stripes.pair_rows != 0) || (3..=5).contains(&live))
+        {
+            return true;
+        }
+        self.direct_prefix(live)
+    }
+
     // Keep the journal layout independent from the recurrent scan width.
     // The comparison benchmark can still run six steps with live projections.
     fn mapped_steps(
@@ -2094,7 +2112,7 @@ impl Layer {
             caches[0].recorded = steps;
         }
         #[cfg(feature = "runtime")]
-        let columns = if steps == live && self.direct_prefix(live) {
+        let columns = if steps == live && self.short_inputs(live) {
             live
         } else {
             6
@@ -4825,6 +4843,37 @@ fn gdn_mix_prefix_matches_full_tile() {
                     (t[9] + t[10]).as_secs_f64() * 5e5
                 });
                 println!("gdn_short rows={rows} live={live} full_us={full:.2} prefix_us={prefix:.2}");
+            }
+        }
+
+        // Check the committed recurrent state across mixed widths, including
+        // first rejection, partial acceptance and full acceptance.
+        crate::parallel::GDN_PREFIX.set(true);
+        INPUT_PAIR.set(true);
+        REUSE_PAIR.set(true);
+        m.stripes.pair_rows = 16;
+        for direct in [false, true] {
+            let mut caches: [[[Cache; 1]; 1]; 2] = Default::default();
+            let mut saved = [Vec::new(), Vec::new()];
+            for (round, (live, keep)) in [(3, 1), (2, 2), (5, 3), (4, 4), (3, 2), (2, 1)].into_iter().enumerate() {
+                let x = std::array::from_fn(|i| sample(round * 6 + i));
+                let mut outputs = [[[0.; 2048]; 6]; 2];
+                for mode in 0..2 {
+                    m.stripes.short_panel = mode == 1;
+                    assert_eq!(m.short_inputs(live), mode == 1);
+                    checkpoint(&mut caches[mode], &mut saved[mode], direct);
+                    let c = &mut caches[mode][0];
+                    c[0].temporal = true;
+                    c[0].recording = true;
+                    outputs[mode] = m.mapped6(c, &x, None, live);
+                    m.commit(&mut c[0], &mut saved[mode][0][0], keep);
+                }
+                let equal = |a: &[f32], b: &[f32]| a.len() == b.len()
+                    && a.iter().zip(b).all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits());
+                let [a, b] = caches.each_ref().map(|c| &c[0][0]);
+                assert!(equal(outputs[0][..live].as_flattened(), outputs[1][..live].as_flattened()));
+                assert!(equal(&a.state.0, &b.state.0));
+                assert!(equal(a.history.past.as_flattened(), b.history.past.as_flattened()));
             }
         }
     });
