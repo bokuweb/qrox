@@ -3675,3 +3675,41 @@ Width two alone accounts for 37.419 GB after grouping. The 14.54 ms setup
 saving is only 0.42% of A's target time. Throughput rankings changed between
 sweeps and major faults varied substantially. Leave both options off by
 default and prioritize width-two projection work over buffer management.
+
+### Paired Q6 activation alignment
+
+On Mac, a single A round of `QROX_Q8_EVEN=1 QROX_JOINT_MODE=buffers`
+in `benches/mtp_joint.sh` on story.ids matched story-q6-greedy80.ids.
+The verifier accepted 40 of 49 proposals in 39 rounds. Width two
+accounted for 37.419 GB of 49.249 GB of grouped routed expert matrices.
+The new projection counters count a matrix once per group and classify
+it by the number of positions using that expert.
+
+| Width two, decimal GB | one position | both positions |
+| --- | ---: | ---: |
+| Q6 gate and up | 9.758 | 5.691 |
+| Q6 down | 8.479 | 4.568 |
+| other | 6.035 | 2.888 |
+
+Both positions used 35.1% of width-two bytes. The paired Q6 gate/up
+subset accounts for 11.6% across all widths in this trace. These are
+logical bytes, neither DRAM counters nor timing shares. The profile
+asserts that weighting each column by its user count reconstructs the
+ungrouped byte total. The Mac run did not execute AVX-512.
+
+[EPYC 9V74 synthetic matched pairs](https://github.com/bokuweb/qrox/actions/runs/53148172383)
+used 31 samples, alternating ABBA and BAAB after three warmups. For
+each shape the unpack path stays fixed. The variant copies Q8 input
+bytes into 64-byte aligned planes at projection entry. Speed ratios
+are median baseline time divided by variant time.
+
+| projection | repeated matrix | cycling 128 matrices |
+| --- | ---: | ---: |
+| gate/up | 1.0232 | 1.3183 |
+| down | 0.9384 | 0.9345 |
+
+Only gate/up won all 31 samples in each condition. The runtime experiment
+keeps down unchanged. Use `QROX_COMPARE_ALIGN_PAIR=1` with
+`benches/mtp_pack_prefix.sh` on a native GFNI + AVX-512 VNNI build.
+It toggles `QROX_MTP_ALIGN_PAIR` within the tuned path and checks worker
+call counts. The switch defaults off.

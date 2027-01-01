@@ -79,11 +79,11 @@ jobs:
             exit 0
           fi
           if ! grep -q AuthenticAMD /proc/cpuinfo; then
-            if [[ "${{ inputs.q5_scale }}" != true || "${{ inputs.single45 }}" == true ]]; then
+            if [[ "${{ inputs.q5_scale }}" != true && "${{ inputs.pair_align }}" != true || "${{ inputs.single45 }}" == true ]]; then
               echo "::notice::Skipped AMD measurements (different CPU vendor)"
               exit 0
             fi
-            echo "::notice::Q5_K cross-check only, exclude from AMD results"
+            echo "::notice::Non-AMD cross-check only, exclude from AMD results"
           fi
           if [[ "${{ inputs.pair_bands }}" == true || "${{ inputs.cold_pause }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo; then
