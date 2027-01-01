@@ -2748,3 +2748,33 @@ env -u QROX_DFLASH -u QROX_REFERENCE QROX_TRACE_ROUTE_IDS=1 QROX_PRUNE_LAST=0 QR
 QROX_REPLAY_ROUTES="$tmp/routes" QROX_DFLASH_VOCAB=auto QROX_DFLASH_SPARSE=1 \
  cargo test --release --locked --bin qrox profile_dflash_replay -- --ignored --nocapture
 ```
+
+### 単一系列の転記末尾を直前の検証に含める実験
+
+Mac CPU 4スレッド、実モデル UD-Q6_K、variable.ids 97入力、64出力。
+最初の試行で通常の6位置検証10回は4.011 tok/s、既存の可変幅36+24は
+6.396 tok/s。各1回で、入力込みの時間は31.25秒と29.96秒。
+いずれも qrox 内の比較で、自由生成や llama.cpp 比の数値ではない。
+
+可変幅の単独転記で QROX_LOOKUP_SHORT=1 を指定すると、残り8〜35のうち
+6で割った余りが2〜3でも、実候補と最大4位置のキャッシュ余裕があれば
+検証幅を切り上げる。4〜5の余りには既存の末尾処理も有効になる。
+下書きモデル使用時は対象外。今回の出力では36+24と個別3回が36+30になった。
+
+| SHORT | 検証位置 | 採択/提案 | decode 秒 | tok/s |
+|---|---:|---:|---:|---:|
+| 1 | 66 | 62/64 | 48.478 | 1.300 |
+| 0 | 60 | 58/58 | 27.490 | 2.292 |
+| 0 | 60 | 58/58 | 32.328 | 1.949 |
+| 1 | 66 | 62/64 | 22.719 | 2.773 |
+
+全試行で variable-q6-greedy.ids と64/64一致。先頭の試行はテストの
+コンパイルと重なり、逆順で優劣が反転した。平均時間も改善せず既定は無効。
+c8aでの速度は未測定。
+
+```bash
+QROX_THREADS=4,4,4,4 QROX_LOOKUP_SHORT=1,0,0,1 QROX_EXAMPLE=1 \
+ QROX_DRAFT_ADAPTIVE=1 QROX_PREDICT=64 QROX_PRUNE_LAST=1 QROX_PREFILL240=1 \
+ QROX_PREFILL_TAIL=1 QROX_MMAP_Q8=1 QROX_QSA_FLASH_INPUTS=1 QROX_DRAFT_TRACE=1 \
+ qrox "$QROX_FIRST_SHARD" --generate profiles/m1-qwen4/variable.ids
+```

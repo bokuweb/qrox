@@ -2167,7 +2167,7 @@ pub fn run(
             finished: [false; 6],
             group_four: six && group_four[round % group_four.len()],
             skew: six && skew[round % skew.len()],
-            short_tail: six && short_tail[round % short_tail.len()],
+            short_tail: (six || (adaptive && !learned)) && short_tail[round % short_tail.len()],
             draft_tail: if learned {
                 draft_tail[round % draft_tail.len()]
             } else {
@@ -5519,6 +5519,32 @@ fn draft_limit(remaining: usize, tail: bool) -> usize {
     }
 }
 
+// Fold two or three final outputs into an existing panel only. A failed
+// lookup still uses the shorter panel and never invents padding tokens.
+fn copy_limit_for_tail(left: usize, tail: bool, short: bool) -> usize {
+    if short && tail && (8..36).contains(&left) && matches!(left % 6, 2 | 3) {
+        left.next_multiple_of(6)
+    } else {
+        draft_limit(left, tail)
+    }
+}
+
+#[test]
+fn short_copy_needs_reserved_space_and_an_existing_panel() {
+    for left in 0..=72 {
+        assert_eq!(copy_limit_for_tail(left, false, true), left);
+        assert_eq!(copy_limit_for_tail(left, true, false), draft_limit(left, true));
+        let n = copy_limit_for_tail(left, true, true);
+        assert!((left..=left + 4).contains(&n));
+        if n != draft_limit(left, true) {
+            assert!(n >= 12 && n <= 36 && n % 6 == 0);
+        }
+    }
+    assert_eq!(copy_limit_for_tail(27, true, true), 30);
+    assert_eq!(copy_limit_for_tail(26, true, true), 30);
+    assert_eq!(copy_limit_for_tail(25, true, true), 25);
+}
+
 // Skew reserves five extra cache positions per finished row.
 fn group_tail<const N: usize>(done: [bool; N], skew: bool, padded: usize, four: bool) -> bool {
     skew && N == 6
@@ -7776,6 +7802,10 @@ impl Model {
         if N == 1 && dense && !qsa::dense_only(ids, count.saturating_add(2)) {
             tail_available = false;
         }
+        let short_copy = N == 1
+            && execution.short_tail
+            && tail_available
+            && mtp_end_fits(ids[0].len() + count, dense, || qsa::dense_only(ids, count + 4));
         let mtp_end = N == 1
             && execution.mtp > 0
             && execution.mtp_end
@@ -7853,7 +7883,7 @@ impl Model {
         // Verification can temporarily run past the last requested token.
         let pad = if skew {
             5
-        } else if mtp_end {
+        } else if mtp_end || short_copy {
             4
         } else if tail_available {
             2
@@ -8212,7 +8242,7 @@ impl Model {
                 let left: [usize; N] =
                     std::array::from_fn(|i| (ids[i].len() + count).saturating_sub(seq[i].len()));
                 let remaining = *left.iter().min().unwrap();
-                let mut limit = draft_limit(remaining, tail_available);
+                let mut limit = copy_limit_for_tail(remaining, tail_available, short_copy);
                 if N == 6 && (1..6).contains(&remaining) && tail_available {
                     budgets = tail_budgets(left, skew);
                     if *budgets.iter().max().unwrap() >= if execution.short_tail { 2 } else { 4 } {
