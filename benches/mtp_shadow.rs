@@ -63,12 +63,24 @@ fn branch_oracle(rows: &[Row], cap: usize, width: usize) -> usize {
 // charging its measured width. No draft or rollback cost. The ideal case
 // supplies every candidate, independent of MTP. Neither is a timed decode.
 fn weighted(rows: &[Row], ms: &[f64; 6], cap: usize, ideal: bool) -> f64 {
+    weighted_tree(rows, ms, cap, ideal, 1)
+}
+
+// Hindsight only. A fork at the first mismatch needs the whole ranked
+// sibling set, including the losing top choice. Charge a linear panel of
+// that width as a proxy. Never continue down the rejected branch.
+fn weighted_tree(rows: &[Row], ms: &[f64; 6], cap: usize, ideal: bool, width: usize) -> f64 {
     let mut cost = vec![0.; rows.len() + 1];
     for (i, row) in rows.iter().enumerate().rev() {
         let limit = if ideal { cap } else { row.hits.min(cap) };
         cost[i] = (0..=limit.min(rows.len() - 1 - i))
             .map(|n| ms[n] + cost[i + n + 1])
             .fold(f64::INFINITY, f64::min);
+        let columns = row.hits + row.rank;
+        let next = i + row.hits + 2;
+        if !ideal && (2..=width).contains(&row.rank) && columns <= cap && next <= rows.len() {
+            cost[i] = cost[i].min(ms[columns] + cost[next]);
+        }
     }
     cost[0]
 }
@@ -258,6 +270,10 @@ fn main() {
                 println!("online_cap={cap} fork_pct={fork} simulated_ms={cost:.2} widths={:?} scored={} rejected={}", stats.widths, stats.scored, stats.rejected);
             }
         }
+        for width in 1..=5 {
+            let proxy = weighted_tree(&rows, &ms, 5, false, width);
+            println!("hindsight_siblings={width} panel_proxy_ms={proxy:.2}");
+        }
         for cap in 1..=5 {
             let mtp = weighted(&rows, &ms, cap, false);
             let ideal = weighted(&rows, &ms, cap, true);
@@ -295,6 +311,21 @@ mod tests {
                 prefix: vec![1.; 5.min(hits.len() - i)],
             })
             .collect()
+    }
+
+    #[test]
+    fn sibling_panel_pays_for_losers_and_stops_after_the_bonus() {
+        let ms = [10., 14., 17., 19., 21., 23.];
+        let mut trace = rows(&[1, 0, 0, 0]);
+        trace[0].rank = 2;
+        assert_eq!(weighted_tree(&trace, &ms, 5, false, 1), 34.);
+        assert_eq!(weighted_tree(&trace, &ms, 2, false, 2), 34.);
+        assert_eq!(weighted_tree(&trace, &ms, 5, false, 2), 29.);
+        trace[0].rank = 3;
+        assert_eq!(weighted_tree(&trace, &ms, 5, false, 2), 34.);
+        assert_eq!(weighted_tree(&trace, &ms, 5, false, 3), 31.);
+        trace[0].rank = 0;
+        assert_eq!(weighted_tree(&trace, &ms, 5, false, 5), 34.);
     }
 
     #[test]

@@ -1830,3 +1830,18 @@ RUSTFLAGS='-C target-cpu=native' cargo test --locked --bin qrox low_window_
 QROX_COMPARE_LOW_WINDOW=1 QROX_THREADS=4 QROX_Q8_EVEN=1 QROX_POLICY_CAP=2 \
   bash benches/mtp_policy.sh "$model_q6" profiles/m1-qwen4/story.ids profiles/m1-qwen4/story-q6-greedy.ids
 ```
+
+### 最初の不一致で候補を分岐する場合の検証幅
+
+`benches/mtp_shadow.rs` の `hindsight_siblings` は、最大6列に収まる範囲で
+最初の不一致に上位候補を足した場合の事後選択。正解がr位、直前までの一致がh個なら
+検証は1+h+r列、進むのはボーナス込みでh+2位置。棄却した枝の子は引き継がない。
+順位不明なら分岐しない。通常生成と直線の検証も各位置で選べる。
+追加の下書きと状態復元は無料と仮定し、分岐の計算時間は同じ列数の直線の検証で代用した。
+
+上記のMacの費用表 `QROX_SHADOW_WIDTH_MS=42.75,69.56,92.89,123.19,149.47,162.20`
+で保存済みの各1例を再集計。上位候補の上限を1〜5に変えても自由生成79位置は
+2554.07 ms、JSON転記63位置は1714.89 msで変わらなかった。例えば先頭で2位が正解なら
+3列92.89 msを使って2位置進むより通常生成2回85.50 msが安い。
+回数だけの計算で上位8候補まで許すと自由生成31→25回だが、そちらは6列制限も
+追加列の費用も含まない。ツリーの実装を測った値ではなく、AMDへの外挿にも使えない。
