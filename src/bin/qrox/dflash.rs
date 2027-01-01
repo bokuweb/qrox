@@ -1976,9 +1976,127 @@ mod tests {
 
     // Replay only committed decode positions. A verification can log padding
     // or a rejected suffix, so the NEXT start determines the useful prefix.
+    // One event per layer per verifier call. A repeated expert is a reuse
+    // interval, charged only once even if multiple kept rows select it.
+    #[derive(Default)]
+    struct Reuse {
+        serial: u64,
+        grouped: u64,
+        adjacent: u64,
+        intervals: Vec<Vec<(usize, u64)>>,
+    }
+
+    impl Reuse {
+        fn from_kept(layers: &[(u64, Vec<[u8; 8]>)], widths: &[usize]) -> Self {
+            let mut result = Self {
+                intervals: vec![Vec::new(); widths.len() * layers.len()],
+                ..Self::default()
+            };
+            for (layer, (bytes, rows)) in layers.iter().enumerate() {
+                let mut last = [None; 256];
+                let mut pos = 0;
+                result.serial += 8 * *bytes * rows.len() as u64;
+                for (call, &width) in widths.iter().enumerate() {
+                    assert!(width > 0);
+                    let event = call * layers.len() + layer;
+                    for &id in rows[pos..pos + width].iter().flatten() {
+                        if let Some(prev) = last[id as usize].replace(event) {
+                            if prev == event {
+                                continue;
+                            }
+                            result.intervals[prev].push((event, *bytes));
+                            if event - prev == layers.len() {
+                                result.adjacent += *bytes;
+                            }
+                        }
+                        result.grouped += *bytes;
+                    }
+                    pos += width;
+                }
+                assert_eq!(pos, rows.len());
+            }
+            result
+        }
+
+        // Offline upper bound with bypass, byte-granular retention, no
+        // competition from other tensors, and knowledge of every next use.
+        // Equal reward per byte: on overflow discard the latest end first.
+        fn saved(&self, capacity: u64) -> u64 {
+            let mut live = std::collections::BTreeMap::<usize, u64>::new();
+            let (mut used, mut hits) = (0, 0);
+            for (now, starts) in self.intervals.iter().enumerate() {
+                let done = live.remove(&now).unwrap_or(0);
+                used -= done;
+                hits += done;
+                for &(end, bytes) in starts {
+                    *live.entry(end).or_default() += bytes;
+                    used += bytes;
+                }
+                while used > capacity {
+                    let (end, bytes) = live.pop_last().unwrap();
+                    let drop = bytes.min(used - capacity);
+                    used -= drop;
+                    if bytes > drop {
+                        live.insert(end, bytes - drop);
+                    }
+                }
+            }
+            assert_eq!(used, 0);
+            hits
+        }
+    }
+
+    #[test]
+    fn kept_reuse_counts_only_distinct_layer_calls() {
+        let a = [0, 1, 2, 3, 4, 5, 6, 7];
+        let b = [8, 9, 10, 11, 12, 13, 14, 15];
+        let reuse = Reuse::from_kept(&[(2, vec![a,a,a,b]), (3, vec![a,b,b,a])], &[2,1,1]);
+        assert_eq!(reuse.serial, 160);
+        assert_eq!(reuse.grouped, 144);
+        assert_eq!(reuse.adjacent, 40);
+        assert_eq!(reuse.saved(0), 0);
+        assert_eq!(reuse.saved(13), 13);
+        assert_eq!(reuse.saved(32), 32);
+        assert_eq!(reuse.saved(64), 64);
+        // Two consecutive short intervals outrank a single long one.
+        let short = Reuse {
+            intervals: vec![vec![(2, 8), (1, 6)], vec![(2, 6)], vec![]],
+            ..Reuse::default()
+        };
+        assert_eq!(short.saved(8), 14);
+    }
+
+    #[test]
+    fn kept_cache_matches_exhaustive_retention() {
+        // All possible unit reuse intervals over five consecutive events.
+        // Enumerate subsets, including simultaneous starts and expirations.
+        let edges: Vec<_> = (0..4).flat_map(|i| (i + 1..5).map(move |j| (i, j))).collect();
+        let mut best = [0u64; 7];
+        for mask in 0usize..1 << edges.len() {
+            let mut occupied = [0; 4];
+            for (k, &(start, end)) in edges.iter().enumerate() {
+                if mask & (1 << k) != 0 {
+                    for count in &mut occupied[start..end] {
+                        *count += 1;
+                    }
+                }
+            }
+            let need = occupied.into_iter().max().unwrap();
+            best[need] = best[need].max(mask.count_ones() as u64);
+        }
+        let mut reuse = Reuse { intervals: vec![Vec::new(); 5], ..Reuse::default() };
+        for (start, end) in edges {
+            reuse.intervals[start].push((end, 1));
+        }
+        for cap in 0..best.len() {
+            assert_eq!(reuse.saved(cap as u64), *best[..=cap].iter().max().unwrap());
+        }
+    }
+
     fn committed_routes(
         trace: &str,
         positions: usize,
+        widths: &mut Vec<usize>,
         mut stats: Option<(&str, &mut Vec<CutPair>)>,
     ) -> Vec<(u64, Vec<[u8; 8]>)> {
         let mut layers = vec![(0u64, Vec::new()); 40];
@@ -2011,6 +2129,7 @@ mod tests {
             let stop = tiles.peek().map_or(prompt + positions, |s| bounds(s).0);
             assert!(pos < stop && stop <= end && stop <= prompt + positions);
             let kept = stop - pos;
+            widths.push(kept);
             let mut routes = tile.lines().filter(|l| {
                 l.starts_with("route_ids bytes=") || l.starts_with("scalar_route ids=")
             });
@@ -2082,7 +2201,9 @@ mod tests {
         trace.push_str(&"scalar_route ids=[7, 6, 5, 4, 3, 2, 1, 0]\n".repeat(40));
         let mut pairs = Vec::new();
         let log = "mtp_routes=2 first_pct=8 kept=1 row_bytes=5440 unique_bytes=10880 discarded_bytes=5440";
-        let layers = committed_routes(&trace, 2, Some((log, &mut pairs)));
+        let mut widths = Vec::new();
+        let layers = committed_routes(&trace, 2, &mut widths, Some((log, &mut pairs)));
+        assert_eq!(widths, [1, 1]);
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].saving(8, 6000), 32 * 8 * 17);
         assert_eq!(pairs[0].pct, 8);
@@ -2123,7 +2244,14 @@ mod tests {
                 let first_log = log.split("threads=").next().unwrap();
                 let metrics = (reference.is_none() && cuts)
                     .then_some((first_log, &mut pairs));
-                let layers = committed_routes(run, n, metrics);
+                let mut widths = Vec::new();
+                let layers = committed_routes(run, n, &mut widths, metrics);
+                if std::env::var("QROX_PROFILE_KEPT_CACHE").as_deref() == Ok("1") {
+                    let reuse = Reuse::from_kept(&layers, &widths);
+                    let saved = [32, 96, 256, 512].map(|mib| reuse.saved(mib << 20));
+                    eprintln!("kept_cache n={n} calls={} serial={} grouped={} adjacent={} saved_mib_32_96_256_512={saved:?}",
+                        widths.len(), reuse.serial, reuse.grouped, reuse.adjacent);
+                }
                 if let Some(prev) = &reference {
                     assert!(prev == &layers, "committed routes changed across runs");
                     continue;
