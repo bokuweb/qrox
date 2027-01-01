@@ -837,7 +837,9 @@ pub(super) struct State {
     #[cfg(test)]
     ranks: [[u64; 16]; 5],
     #[cfg(test)]
-    tree: Vec<(usize, u64)>,
+    conditional: [f32; 5],
+    #[cfg(test)]
+    tree: Vec<(usize, u64, f32)>,
     #[cfg(test)]
     look: Option<Lookahead>,
     suffix: Option<Box<Suffix>>,
@@ -956,7 +958,7 @@ fn lookahead_prices_the_parent_and_prunes_weak_alternatives() {
 fn proposal_tree(
     anchor: usize,
     scores: impl Fn(usize, usize) -> [(f32, usize); 16],
-) -> Vec<(usize, u64)> {
+) -> Vec<(usize, u64, f32)> {
     let mut tree = Vec::new();
     let mut frontier = vec![(0f32, 0, anchor, 0)];
     while tree.len() < 15 {
@@ -965,7 +967,7 @@ fn proposal_tree(
             .unwrap().0;
         let (logp, parent, token, depth) = frontier.remove(best);
         if depth > 0 {
-            tree.push((parent, token as u64));
+            tree.push((parent, token as u64, logp.exp()));
         }
         if depth == 5 || tree.len() == 15 {
             continue;
@@ -981,10 +983,10 @@ fn proposal_tree(
 }
 
 #[cfg(test)]
-fn tree_matches(tree: &[(usize, u64)], gold: &[u64]) -> usize {
+fn tree_matches(tree: &[(usize, u64, f32)], gold: &[u64]) -> usize {
     let mut parent = 0;
     for (depth, &token) in gold.iter().enumerate() {
-        let Some(index) = tree.iter().position(|&node| node == (parent, token)) else {
+        let Some(index) = tree.iter().position(|&(p, id, _)| (p, id) == (parent, token)) else {
             return depth;
         };
         parent = index + 1;
@@ -1389,6 +1391,8 @@ impl State {
                         })
                     }));
                 }
+                self.conditional[i - 1] = ranking.iter()
+                    .map(|&(s, _)| (s - top.0).exp()).sum::<f32>().recip();
                 self.ranks[i - 1] = std::array::from_fn(|j| ranking[j].1);
                 assert_eq!(self.ranks[i - 1][0], top.1 as u64);
             }
@@ -1412,7 +1416,7 @@ impl State {
                     (score, id)
                 })
             });
-            assert_eq!(self.tree[0], (0, ids[0]));
+            assert_eq!((self.tree[0].0, self.tree[0].1), (0, ids[0]));
         }
         if prefix3 {
             ids[2..].fill(prev as u64);
@@ -1564,6 +1568,51 @@ mod tests {
                 check();
             });
     }
+    // One anchor plus zero to five proposals. The sum of the selected
+    // path probabilities estimates the number of accepted proposals.
+    // fixed includes the anchor, in units of an extra verification row.
+    fn tree_width(prob: &[f32; 5], remaining: usize, fixed: f32) -> usize {
+        let mut expected = 1.;
+        let mut width = 1;
+        for &p in prob.iter().take(remaining.saturating_sub(1)) {
+            if p * (fixed + (width - 1) as f32) <= expected {
+                break;
+            }
+            width += 1;
+            expected += p;
+        }
+        // The grouped target needs at least two positions except at EOS.
+        width.max(2).min(remaining)
+    }
+
+    // Exact minimum weighted cost among prefixes of a given ordered tree.
+    // Only the diagnostic oracle gets to see the accepted lengths.
+    fn tree_oracle(hits: &[[usize; 6]], fixed: usize) -> (usize, usize, usize) {
+        let mut best = vec![(0, 0, 0); hits.len() + 1];
+        for pos in (0..hits.len()).rev() {
+            best[pos] = hits[pos].iter().take(hits.len() - pos).enumerate()
+                .map(|(extra, &accepted)| {
+                    assert!(accepted <= extra);
+                    let (cost, calls, rows) = best[pos + 1 + accepted];
+                    (cost + fixed + extra, calls + 1, rows + 1 + extra)
+                }).min().unwrap();
+        }
+        best[0]
+    }
+
+    #[test]
+    fn tree_budget_counts_anchor_and_sibling_costs() {
+        let prob = [0.6, 0.4, 0.3, 0.15, 0.1];
+        assert_eq!(tree_width(&prob, 6, 1.), 2);
+        assert_eq!(tree_width(&prob, 6, 4.), 3);
+        assert_eq!(tree_width(&prob, 2, 4.), 2);
+        assert_eq!(tree_width(&prob, 1, 4.), 1);
+        let hits = [[0, 0, 1, 1, 1, 1], [0; 6], [0; 6]];
+        assert_eq!(tree_oracle(&hits, 1), (3, 3, 3));
+        assert_eq!(tree_oracle(&hits, 4), (10, 2, 4));
+        assert_eq!(tree_oracle(&[], 4), (0, 0, 0));
+    }
+
     // Optimistic bound for this exact draft stream. An oracle may stop
     // early to land on a better next proposal, even after a correct guess.
     fn minimum_rounds(matches: &[usize]) -> usize {
@@ -1664,6 +1713,9 @@ mod tests {
                 let mut suffixes = Vec::new();
                 state.probe = Some([0; 16]);
                 let mut trees = Vec::new();
+                let mut tree_hits = Vec::new();
+                let mut tree_prob = Vec::new();
+                let mut chain_prob = Vec::new();
                 let mut hist = [0usize; 6];
                 let mut miss = [0usize; 4];
                 let mut next = first - 1;
@@ -1708,6 +1760,10 @@ mod tests {
                     assert!(state.ranks[0].iter().all(|&id| probe.contains(&(id as usize))));
                     witnesses.push((draft, gold[0], probe.contains(&(gold[0] as usize))));
                     if !state.tree.is_empty() {
+                        tree_hits.push(std::array::from_fn(|k| tree_matches(&state.tree[..k], gold)));
+                        let mut path = 1.;
+                        chain_prob.push(state.conditional.map(|p| { path *= p; path }));
+                        tree_prob.push(std::array::from_fn(|k| state.tree[k].2));
                         trees.push([n, tree_matches(&state.tree[..5], gold),
                             tree_matches(&state.tree[..9], gold), tree_matches(&state.tree, gold)]);
                     }
@@ -1861,6 +1917,40 @@ mod tests {
                 }
                 if !trees.is_empty() {
                     assert_eq!(trees.len(), observations.len());
+                    let linear: Vec<_> = observations.iter()
+                        .map(|&(hits, _)| std::array::from_fn(|k| hits.min(k))).collect();
+                    for fixed in [2, 3, 4, 6, 8] {
+                        let (mut pos, mut calls, mut rows, mut forks) = (0, 0, 0, 0);
+                        while pos < trees.len() {
+                            let width = tree_width(&tree_prob[pos], trees.len() - pos, fixed as f32);
+                            forks += usize::from(tree_hits[pos][width - 1] > linear[pos][width - 1]);
+                            pos += 1 + tree_hits[pos][width - 1];
+                            rows += width;
+                            calls += 1;
+                        }
+                        let cost = (fixed - 1) * calls + rows;
+                        for keep_long in [false, true] {
+                            let (mut i, mut rounds, mut slots) = (0, 0, 0);
+                            while i < trees.len() {
+                                let remaining = (trees.len() - i).min(6);
+                                let (accepted, gaps) = observations[i];
+                                let width = if keep_long && draft_live(gaps, 6) == 6 {
+                                    remaining
+                                } else {
+                                    tree_width(&chain_prob[i], remaining, fixed as f32)
+                                };
+                                i += (accepted + 1).min(width);
+                                rounds += 1;
+                                slots += width;
+                            }
+                            let score = (fixed - 1) * rounds + slots;
+                            eprintln!("chain_budget fixed={fixed} keep_long={keep_long} calls={rounds} rows={slots} cost={score}");
+                        }
+                        let chain = tree_oracle(&linear, fixed);
+                        let tree = tree_oracle(&tree_hits, fixed);
+                        assert!(cost >= tree.0);
+                        eprintln!("tree_budget fixed={fixed} calls={calls} rows={rows} wins={forks} cost={cost} oracle_chain={chain:?} oracle_tree={tree:?}");
+                    }
                     for (mode, width) in [6, 6, 10, 16].into_iter().enumerate() {
                         let (mut cursor, mut calls) = (0, 0);
                         while cursor < trees.len() {
