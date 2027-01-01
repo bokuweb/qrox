@@ -545,6 +545,22 @@ fn live_default(
     }
 }
 
+// Selecting a projection width explicitly disables the shared live defaults.
+// Keep the requested two-position HC kernel reachable in that case, while
+// preserving an explicit LIVE_MIX setting (including multi-round A/B runs).
+fn mix_for_round(live: bool, explicit: bool, pair_down: bool, short_projection: bool) -> bool {
+    live || (!explicit && pair_down && short_projection)
+}
+
+#[test]
+fn panel_pair_respects_explicit_mix_override() {
+    assert!(mix_for_round(false, false, true, true));
+    assert!(!mix_for_round(false, true, true, true));
+    assert!(!mix_for_round(false, false, false, true));
+    assert!(!mix_for_round(false, false, true, false));
+    assert!(mix_for_round(true, true, false, false));
+}
+
 fn live_pair_default(live: &'static str, configured: impl Fn(&str) -> bool) -> &'static str {
     if configured("QROX_LIVE_ROUTER") || configured("QROX_LIVE_PLE") {
         "0"
@@ -1515,6 +1531,7 @@ pub fn run(
             |k| std::env::var_os(k).is_some(),
         )
     };
+    let explicit_mix = std::env::var_os("QROX_LIVE_MIX").is_some();
     let [live_gdn, live_qsa, live_mix, live_columns] = LIVE_OPTIONS.map(|k| flags(k, live));
     let (live_gdn, live_qsa, live_mix, live_columns) =
         (live_gdn?, live_qsa?, live_mix?, live_columns?);
@@ -1748,7 +1765,12 @@ pub fn run(
         println!("tile_sum={sum}");
         let prompt_parallel = prompt_par[round % prompt_par.len()];
         let shared_tail = shared_tails[round % shared_tails.len()];
-        let mix_prefix = live_mix[round % live_mix.len()];
+        let mix_prefix = mix_for_round(
+            live_mix[round % live_mix.len()],
+            explicit_mix,
+            pair_down && hc_panel,
+            live_gdn[round % live_gdn.len()] || live_qsa[round % live_qsa.len()],
+        );
         let tiled = router_tile[round % router_tile.len()];
         if router_tile.contains(&true) {
             println!("live_router_tile={tiled}");

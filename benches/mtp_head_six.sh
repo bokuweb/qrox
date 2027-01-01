@@ -18,6 +18,12 @@ case ${2:-head} in
         export QROX_HEAD_COARSE=0
         export QROX_Q8_TASKS=2,2,8,8,8,8,2,8,2,8,8,2,8
         export QROX_Q8_GUIDED=0,0,0,1,1,0,0,0,0,1,1,0,0 ;;
+    live-mix)
+        # One warm-up, then ABBA BAAB. Hold the other width choices fixed.
+        rounds=9
+        export QROX_LIVE_GDN=1 QROX_LIVE_QSA=0 QROX_LIVE_COLUMNS=0
+        export QROX_LIVE_MIX=0,0,1,1,0,1,0,0,1 QROX_MIX_PARALLEL=1
+        export QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-248320} ;;
     hc-pair)
         rounds=1
         export QROX_HC16=1 QROX_HC_PANEL6=1 QROX_MTP_HEAD_MIX=1
@@ -25,7 +31,7 @@ case ${2:-head} in
     gdn-short)
         rounds=1
         export QROX_GDN_PANEL6=1 QROX_GDN_OUT16=1 QROX_LIVE_GDN=1 ;;
-    *) echo "expected head, schedule, hc-pair or gdn-short" >&2; exit 2 ;;
+    *) echo "expected head, schedule, live-mix, hc-pair or gdn-short" >&2; exit 2 ;;
 esac
 [[ $threads =~ ^[1-9][0-9]*$ ]] || exit 2
 export QROX_THREADS="$threads"
@@ -63,7 +69,11 @@ if [[ ${2:-head} == schedule ]]; then
     [[ $(sed -n 's/^q8_tasks=//p' "$dir/log" | paste -sd, -) == "$QROX_Q8_TASKS" ]]
     [[ $(sed -n -e 's/^q8_guided=true$/1/p' -e 's/^q8_guided=false$/0/p' "$dir/log" | paste -sd, -) == "$QROX_Q8_GUIDED" ]]
 fi
-grep -E '^(q8_tasks=|q8_guided=|gdn_pair_rows=|head_coarse|threads=|mtp_committed=)' "$dir/log"
+if [[ ${2:-head} == live-mix ]]; then
+    [[ $(sed -n -e 's/^live_mix=true .*/1/p' -e 's/^live_mix=false .*/0/p' "$dir/log" | paste -sd, -) == "$QROX_LIVE_MIX" ]]
+    [[ $(grep -Ec '^decode_live=2 calls=[1-9]' "$dir/log") == "$rounds" ]]
+fi
+grep -E '^(live_mix=|decode_live=2 |mtp_calls=|mtp_head_rows=|mtp_outcome=|q8_tasks=|q8_guided=|gdn_pair_rows=|head_coarse|threads=|mtp_committed=)' "$dir/log"
 grep '^seq=0 ids=' "$dir/log" >"$dir/rounds"
 [[ $(wc -l <"$dir/rounds") -eq $rounds ]]
 while IFS= read -r round; do
