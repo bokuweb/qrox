@@ -2715,6 +2715,29 @@ fn reject_prefix_matches_all_first_mismatch_positions() {
 }
 
 #[test]
+fn compact_reject_matches_strided_logits_bitwise() {
+    let mut seed = 271u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    let mut block = || Block {
+        scale: (0x2000 | (next() as u16 & 0x1fff)).to_le_bytes(),
+        values: std::array::from_fn(|_| (next() >> 24) as i8),
+    };
+    for width in [5, 64] {
+        let x: Vec<_> = (0..width).map(|_| block()).collect();
+        let w: Vec<_> = (0..259 * width).map(|_| block()).collect();
+        let packed: Vec<_> = x.iter().map(q8::Single::pack).collect();
+        let mut strided = [[0.; 6]; 259];
+        let mut compact = [0.; 259];
+        assert!(q8::matvec_prefix::<1, 6>(&w, &x, &mut strided));
+        assert!(q8::single_rows::<4>(&w, &packed, &mut compact));
+        assert_eq!(compact.map(f32::to_bits), strided.map(|row| row[0].to_bits()));
+    }
+}
+
+#[test]
 fn compact_reject_preserves_correction_and_ties() {
     let mut seed = 137u32;
     let mut block = || Block {
