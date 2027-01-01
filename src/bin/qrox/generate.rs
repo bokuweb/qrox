@@ -933,7 +933,7 @@ pub fn run(
     if hc_panels.contains(&true) && !NATIVE_VNNI {
         return Err(invalid());
     }
-    let short_panel_flags = flags("QROX_HC_SHORT_PANEL", "0")?;
+    let hc_short_flags = flags("QROX_HC_SHORT_PANEL", "0")?;
     let pair_down_flags = flags("QROX_HC_PAIR_DOWN", "0")?;
     let hc_stripes = flags("QROX_HC16", "0")?;
     if hc_stripes.contains(&true) && !NATIVE_VNNI {
@@ -1759,8 +1759,8 @@ pub fn run(
         let direct_gate = direct_gates[round % direct_gates.len()];
         let gate2 = gates2[round % gates2.len()];
         let gate34 = gates34[round % gates34.len()];
-        let short_panel = short_panel_flags[round % short_panel_flags.len()];
-        if short_panel && !(hc16 && hc_panel) {
+        let hc_short = hc_short_flags[round % hc_short_flags.len()];
+        if hc_short && !(hc16 && hc_panel) {
             return Err(invalid());
         }
         let gate6 = hc_panel || gates6[round % gates6.len()];
@@ -1773,7 +1773,7 @@ pub fn run(
         let mix_prefix = mix_for_round(
             live_mix[round % live_mix.len()],
             explicit_mix,
-            (pair_down || short_panel) && hc_panel,
+            (pair_down || hc_short) && hc_panel,
             live_gdn[round % live_gdn.len()] || live_qsa[round % live_qsa.len()],
         );
         let tiled = router_tile[round % router_tile.len()];
@@ -2179,7 +2179,7 @@ pub fn run(
             BORROW_CALLS.set(0);
             crate::linear::MIX_RMS_LANES.set(lanes);
             crate::linear::REUSE_MIX.set(recycle_mix);
-            crate::linear::HC_SHORT.set(short_panel);
+            crate::linear::HC_SHORT.set(hc_short);
             crate::linear::HC_SHORT_HITS.set([0; 3]);
             crate::linear::HC_PAIR_DOWN.set(pair_down);
             crate::linear::HC_PAIR_HITS.set(0);
@@ -3067,7 +3067,7 @@ pub fn run(
             let calls: usize = pool.broadcast(|_| BORROW_CALLS.get()).into_iter().sum();
             println!("borrow_pair_calls={calls}");
         }
-        if short_panel {
+        if hc_short {
             let counts = pool.broadcast(|_| crate::linear::HC_SHORT_HITS.get());
             for i in 0..3 {
                 let hits: usize = counts.iter().map(|v| v[i]).sum();

@@ -24,14 +24,15 @@ case ${2:-head} in
         export QROX_LIVE_GDN=1 QROX_LIVE_QSA=0 QROX_LIVE_COLUMNS=0
         export QROX_LIVE_MIX=0,0,1,1,0,1,0,0,1 QROX_MIX_PARALLEL=1
         export QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-248320} ;;
-    hc-pair)
+    hc-pair|hc-short)
         rounds=1
         export QROX_HC16=1 QROX_HC_PANEL6=1 QROX_MTP_HEAD_MIX=1
-        export QROX_LIVE_MIX=1 QROX_MIX_PARALLEL=1 ;;
+        export QROX_LIVE_MIX=1 QROX_MIX_PARALLEL=1 QROX_LIVE_GDN=1 QROX_LIVE_QSA=1
+        export QROX_HC_SHORT_PANEL=0 ;;
     gdn-short)
         rounds=1
         export QROX_GDN_PANEL6=1 QROX_GDN_OUT16=1 QROX_LIVE_GDN=1 ;;
-    *) echo "expected head, schedule, live-mix, hc-pair or gdn-short" >&2; exit 2 ;;
+    *) echo "expected head, schedule, live-mix, hc-pair, hc-short or gdn-short" >&2; exit 2 ;;
 esac
 [[ $threads =~ ^[1-9][0-9]*$ ]] || exit 2
 export QROX_THREADS="$threads"
@@ -41,7 +42,7 @@ export QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80 QROX_MTP_SPLIT=1 QROX_MTP_GRO
 export QROX_MTP_END=1 QROX_PROFILE_GDN_PAIR=1 QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-32768} QROX_GDN_PREFIX=1
 export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_DRAFT_TRACE=1
-if [[ ${2:-head} == hc-pair || ${2:-head} == gdn-short ]]; then
+if [[ ${2:-head} == hc-pair || ${2:-head} == hc-short || ${2:-head} == gdn-short ]]; then
     # Release the raw matrices in every process, including warmup.
     for enabled in 0 0 1 1 0; do
         echo "mode=$2 enabled=$enabled"
@@ -52,15 +53,23 @@ if [[ ${2:-head} == hc-pair || ${2:-head} == gdn-short ]]; then
                 grep -Eq '^gdn_short_width=[345] input_calls=[1-9][0-9]*$' "$dir/log"
             fi
         else
-            QROX_HC_PAIR_DOWN=$enabled "$bin" "$model" --generate profiles/m1-qwen4/story.ids >"$dir/log"
+            if [[ $2 == hc-short ]]; then
+                export QROX_HC_PAIR_DOWN=1 QROX_HC_SHORT_PANEL=$enabled
+            else
+                export QROX_HC_PAIR_DOWN=$enabled
+            fi
+            "$bin" "$model" --generate profiles/m1-qwen4/story.ids >"$dir/log"
             grep -Eq '^hc16_released_bytes=[1-9][0-9]*$' "$dir/log"
-            if [[ $enabled == 1 ]]; then
+            if [[ $2 == hc-short && $enabled == 1 ]]; then
+                grep -Eq '^hc_short_width=[345] calls=[1-9][0-9]*$' "$dir/log"
+            fi
+            if [[ $QROX_HC_PAIR_DOWN == 1 ]]; then
                 grep -Eq '^hc_pair_down_calls=[1-9][0-9]*$' "$dir/log"
             fi
         fi
         [[ $(grep -c '^seq=0 ids=' "$dir/log") == 1 ]]
         bash benches/check_greedy.sh "$dir/log"
-        grep -E '^(gdn16_|gdn_short_|hc16_|hc_pair_down_calls=|threads=|mtp_committed=|mtp_outcome=|decode_live=[2345] )' "$dir/log"
+        grep -E '^(gdn16_|gdn_short_|hc16_|hc_short_|hc_pair_down_calls=|threads=|mtp_committed=|mtp_outcome=|decode_live=[2345] )' "$dir/log"
     done
     exit 0
 fi
