@@ -840,9 +840,59 @@ pub(super) struct State {
     tree: Vec<(usize, u64)>,
     #[cfg(test)]
     look: Option<Lookahead>,
+    suffix: Option<Box<Suffix>>,
+    pub(super) reuse_suffix: bool,
+    pub(super) live_limit: usize,
+    reused: usize,
     weak: usize,
     pauses: usize,
 }
+// Retain the unused selector inputs, never hidden states or KV entries.
+// The new anchor may be a correction, so rerank every remaining position.
+struct Suffix {
+    pos: usize,
+    lists: [[(f32, usize); 16]; 5],
+    features: Vec<f32>,
+}
+
+impl Suffix {
+    fn rank(&self, w: &Weights, offset: usize, anchor: u64) -> ([u64; 5], [f32; 5]) {
+        assert!(offset < 5);
+        let mut parent = anchor as usize;
+        let mut ids = [0; 5];
+        let mut gaps = [0.; 5];
+        for i in offset..5 {
+            let mut first = (f32::NEG_INFINITY, 0);
+            let mut second = f32::NEG_INFINITY;
+            for (mut score, id) in self.lists[i] {
+                let read = |b: &[u8], token: usize, j| {
+                    let k = (token * 256 + j) * 2;
+                    bf([b[k], b[k + 1]])
+                };
+                for j in 0..256 {
+                    score += read(&w.pred, parent, j)
+                        * self.features[(i + 1) * 256 + j]
+                        * read(&w.succ, id, j);
+                }
+                if score > first.0 {
+                    second = first.0;
+                    first = (score, id);
+                } else {
+                    second = second.max(score);
+                }
+            }
+            if !first.0.is_finite() {
+                gaps.fill(f32::NAN);
+                break;
+            }
+            parent = first.1;
+            ids[i - offset] = parent as u64;
+            gaps[i - offset] = first.0 - second;
+        }
+        (ids, gaps)
+    }
+}
+
 // Maximize expected accepted tokens for a two-guess chain. The second
 // position's shortlist depends on the first token via the selector only.
 #[cfg(test)]
@@ -1185,6 +1235,31 @@ impl State {
         let anchor = history[pos];
         self.context(w, pos);
         self.ctx += start.elapsed();
+        self.live_limit = B;
+        let start = Instant::now();
+        // Always materialize committed context, including after a correction.
+        // Reuse once, only when a fresh head would scan the full vocabulary.
+        if let Some(saved) = self.suffix.take() {
+            let offset = pos.saturating_sub(saved.pos);
+            if self.reuse_suffix && !prefix3 && (1..5).contains(&offset)
+                && anchor < V as u64 && w.vocab.prefix(&history[..=pos]) == V
+            {
+                let (mut ids, gaps) = saved.rank(w, offset, anchor);
+                if gaps[0].is_finite() && gaps[0] >= 2. {
+                    let end = 5 - offset;
+                    let last = ids[end - 1];
+                    ids[end..].fill(last);
+                    if let Some(probe) = &mut self.probe {
+                        *probe = saved.lists[offset].map(|(_, id)| id);
+                    }
+                    self.live_limit = end + 1;
+                    self.head += start.elapsed();
+                    self.reused += 1;
+                    return Ok((ids, gaps));
+                }
+            }
+            self.head += start.elapsed();
+        }
         let start = Instant::now();
         let mut x = model.idx.token(r, anchor)?.to_vec();
         let mask = model.idx.token(r, 248077)?;
@@ -1342,6 +1417,11 @@ impl State {
         if prefix3 {
             ids[2..].fill(prev as u64);
         }
+        if !prefix3 && (self.reuse_suffix
+            || (cfg!(test) && std::env::var_os("QROX_REPLAY_SUFFIX").is_some()))
+        {
+            self.suffix = Some(Box::new(Suffix { pos, lists: choices, features: hp }));
+        }
         self.head += start.elapsed();
         self.calls += 1;
         Ok((ids, margins))
@@ -1358,6 +1438,9 @@ impl State {
         24
     }
     pub fn report(&self) {
+        if self.reuse_suffix {
+            println!("dflash_reused={}", self.reused);
+        }
         println!("dflash_pauses={}", self.pauses);
         println!(
             "dflash_calls={} ctx_ms={:.2} layers_ms={:.2} head_ms={:.2} prefix_calls={}",
@@ -1578,6 +1661,7 @@ mod tests {
                 let mut observations = Vec::new();
                 let mut witnesses = Vec::new();
                 let mut look = Vec::new();
+                let mut suffixes = Vec::new();
                 state.probe = Some([0; 16]);
                 let mut trees = Vec::new();
                 let mut hist = [0usize; 6];
@@ -1609,6 +1693,12 @@ mod tests {
                     let gold = &ids[pos + 1..pos + 6];
                     let n = draft.iter().zip(gold).take_while(|(a, b)| a == b).count();
                     observations.push((n, full_margins));
+                    if let Some(suffix) = state.suffix.take() {
+                        let (same, gaps) = suffix.rank(&w, 0, ids[pos]);
+                        assert_eq!(same, draft);
+                        assert_eq!(gaps.map(f32::to_bits), full_margins.map(f32::to_bits));
+                        suffixes.push(suffix);
+                    }
                     assert_eq!(state.look, short.look);
                     if let Some(plan) = &state.look {
                         let hits = plan.ids.iter().zip(gold).take_while(|(a, b)| a == b).count();
@@ -1638,6 +1728,49 @@ mod tests {
                 }
                 let hits: Vec<_> = observations.iter().map(|&(n, _)| n).collect();
                 eprintln!("oracle tokens={} min_calls={}", hits.len(), minimum_rounds(&hits));
+                if !suffixes.is_empty() {
+                    assert_eq!(suffixes.len(), observations.len());
+                    for (threshold, full_only) in [(f32::INFINITY, false), (1., false), (2., false), (4., false), (8., false), (2., true)] {
+                        let (mut cursor, mut cached) = (0usize, None::<usize>);
+                        let (mut calls, mut drafts, mut verified, mut accepted, mut rows) =
+                            (0, 0, 0, 0, 0);
+                        while cursor < observations.len() {
+                            let pos = first - 1 + cursor;
+                            let left = observations.len() - cursor;
+                            // Only the committed anchor is known when selecting the suffix.
+                            let reuse = cached.take().and_then(|start| {
+                                let offset = cursor - start;
+                                if offset >= 5 || left < 2 || !threshold.is_finite() || (full_only && w.vocab.prefix(&ids[..=pos]) != V) {
+                                    return None;
+                                }
+                                let (ids2, gaps) = suffixes[start].rank(&w, offset, ids[pos]);
+                                if !gaps[0].is_finite() || gaps[0] < threshold {
+                                    return None;
+                                }
+                                let width = draft_live(gaps, left.min(6 - offset));
+                                Some((ids2, width))
+                            });
+                            let (advance, width) = if let Some((tail, width)) = reuse {
+                                let n = tail[..width - 1].iter().zip(&ids[pos + 1..])
+                                    .take_while(|(a, b)| a == b).count();
+                                accepted += n;
+                                (n + 1, width)
+                            } else {
+                                cached = Some(cursor);
+                                drafts += 1;
+                                rows += scan_rows[cursor];
+                                let (hits, gaps) = observations[cursor];
+                                let width = draft_live(gaps, left.min(6));
+                                ((hits + 1).min(width), width)
+                            };
+                            cursor += advance;
+                            calls += 1;
+                            verified += width;
+                        }
+                        assert_eq!(cursor, observations.len());
+                        eprintln!("suffix={threshold} full_only={full_only} tokens={cursor} drafts={drafts} calls={calls} verified={verified} reused_hits={accepted} rows={rows}");
+                    }
+                }
                 if !look.is_empty() {
                     assert_eq!(look.len(), observations.len());
                     for rerank in [false, true] {

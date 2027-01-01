@@ -231,6 +231,7 @@ struct Execution {
     dflash_prefix3: bool,
     dflash_adaptive_width: bool,
     dflash_conservative: bool,
+    dflash_suffix: bool,
     trim_head: bool,
     trim_head_mix: bool,
     reject_head: bool,
@@ -1093,6 +1094,7 @@ pub fn run(
     let trim_draft = flags("QROX_DRAFT_TRIM", "0")?;
     let dflash_cap2 = flags("QROX_DFLASH_CAP2", "0")?;
     let dflash_prefix3 = flags("QROX_DFLASH_PREFIX3", "0")?;
+    let dflash_suffix = flags("QROX_DFLASH_SUFFIX", "0")?;
     let dflash_conservative = flags("QROX_DFLASH_CONSERVATIVE", "0")?;
     let dflash_adaptive_width = flags("QROX_DFLASH_ADAPTIVE_WIDTH", "0")?;
     let dflash_cap3 = flags("QROX_DFLASH_CAP3", "0")?;
@@ -2083,6 +2085,7 @@ pub fn run(
             trim_draft: trim_draft[round % trim_draft.len()],
             dflash_cap2: mtp == 0 && learned && dflash_cap2[round % dflash_cap2.len()],
             dflash_prefix3: mtp == 0 && learned && dflash_prefix3[round % dflash_prefix3.len()],
+            dflash_suffix: mtp == 0 && learned && dflash_suffix[round % dflash_suffix.len()],
             dflash_conservative: mtp == 0 && learned && dflash_conservative[round % dflash_conservative.len()],
             dflash_adaptive_width: mtp == 0 && learned && dflash_adaptive_width[round % dflash_adaptive_width.len()],
             dflash_cap3: mtp == 0 && learned && dflash_cap3[round % dflash_cap3.len()],
@@ -7880,6 +7883,7 @@ impl Model {
             }
             state.pack_fc = execution.pack_fc;
             state.live_context = execution.live_context;
+            state.reuse_suffix = execution.dflash_suffix;
             state.probe = execution.probe_head.then_some([0; 16]);
             state
         });
@@ -8030,6 +8034,7 @@ impl Model {
             let mut mtp_cost_index = None;
             let mut proposal_elapsed = Duration::ZERO;
             let mut margins = [0.; 5];
+            let mut suffix_limit = 6;
             let mut short_draft = execution.dflash_prefix3;
             let mut flash_ids = None;
             let mut budget = 6;
@@ -8322,7 +8327,13 @@ impl Model {
                             {
                                 return Err(invalid());
                             }
+                            if execution.dflash_suffix && (N != 1 || execution.bridge || !execution.trim_draft
+                                || !execution.grouped || !crate::parallel::active() || short || width != 6)
+                            {
+                                return Err(invalid());
+                            }
                             let proposal = state.propose(weights, self, r, &seq[0], pos, short)?;
+                            suffix_limit = state.live_limit;
                             if let Some(probe) = &state.probe {
                                 candidates.clear();
                                 candidates.extend_from_slice(probe);
@@ -8688,6 +8699,7 @@ impl Model {
                 } else {
                     budget
                 };
+                let cap = cap.min(suffix_limit);
                 budget = if execution.dflash_conservative && !short_draft {
                     draft_conservative_width(margins, cap)
                 } else {
@@ -8700,7 +8712,7 @@ impl Model {
             }
             if let Some(ids) = flash_ids {
                 let measured = if short_draft { full_budget.min(3) } else { full_budget };
-                flash_trace.push((pos + 1, ids, measured, budget));
+                flash_trace.push((pos + 1, ids, measured.min(suffix_limit), budget));
             }
             // A short MTP draft only fills the leading columns. The others hold
             // padding, so they need neither experts nor vocabulary scores.

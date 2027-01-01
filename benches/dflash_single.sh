@@ -37,6 +37,16 @@ esac
 conservative=${QROX_COMPARE_DFLASH_CONSERVATIVE:-0}
 inputs=${QROX_COMPARE_DFLASH_INPUTS:-0}
 probe=${QROX_COMPARE_DFLASH_PROBE:-0}
+suffix=${QROX_COMPARE_DFLASH_SUFFIX:-0}
+case "$suffix" in
+    0) export QROX_DFLASH_SUFFIX=0 ;;
+    1)
+        [[ "$probe:$conservative:$inputs:$trim:$pack:$first:$panel:$cap:$adaptive" == 0:0:0:0:0:0:0:0:0 ]] || exit 2
+        export QROX_DFLASH_SUFFIX=0,0,1,1,0,0 QROX_DRAFT_TRIM=0,1,1,1,1,0
+        export QROX_DFLASH_PANEL=0 QROX_DRAFT_BRIDGE=0
+        ;;
+    *) exit 2 ;;
+esac
 case "$probe" in
     0) export QROX_DFLASH_PROBE_HEAD=0 ;;
     1)
@@ -88,7 +98,7 @@ fi
 if [[ $pack == 1 ]]; then
     export QROX_DFLASH_REJECT_HEAD=0,1,1,1,1,0 QROX_PACK_Q8=0,0,head,head,0,0
 fi
-if [[ $probe == 1 || $conservative == 1 || $inputs == 1 || $adaptive == 1 || $trim == 1 || $first == 1 || $cap == 1 ]]; then
+if [[ $suffix == 1 || $probe == 1 || $conservative == 1 || $inputs == 1 || $adaptive == 1 || $trim == 1 || $first == 1 || $cap == 1 ]]; then
     export QROX_DFLASH_REJECT_HEAD=0,1,1,1,1,0
     if [[ $trim == 1 ]]; then export QROX_DRAFT_TRIM=0,0,1,1,0,0; fi
     export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1
@@ -128,7 +138,7 @@ fi
 bash "$(dirname "$0")/check_greedy.sh" "$dir/log"
 # Do not emit prompts or generated IDs. Keep per-trial sums separate from
 # wall time because a short final suffix may use ordinary decoding.
-awk -v probe="$probe" -v conservative="$conservative" -v inputs="$inputs" -v adaptive="$adaptive" -v prefix="$prefix" -v cap_width="$cap_width" -v cap="$cap" -v five="$five" -v panel="$panel" -v first="$first" -v pack="$pack" -v trim="$trim" -v count="$QROX_PREDICT" '
+awk -v suffix="$suffix" -v probe="$probe" -v conservative="$conservative" -v inputs="$inputs" -v adaptive="$adaptive" -v prefix="$prefix" -v cap_width="$cap_width" -v cap="$cap" -v five="$five" -v panel="$panel" -v first="$first" -v pack="$pack" -v trim="$trim" -v count="$QROX_PREDICT" '
 function fail(msg) {print msg > "/dev/stderr"; bad=1; exit 1}
 function val(name,   i,p) {
     for (i=1;i<=NF;i++) {
@@ -156,6 +166,11 @@ function val(name,   i,p) {
 /^dflash_used=/ {
     if (val("dflash_used")!=committed || (live && positions!=committed+val("wasted"))) fail("draft accounting mismatch")
     printf "trial=%d %s\n", trial, $0
+}
+/^dflash_reused=/ && suffix {
+    if ((trial!=2 && trial!=3) || measured[trial]++) fail("unexpected suffix schedule")
+    reused=val("dflash_reused")
+    printf "trial=%d reused=%d\n",trial,reused
 }
 /^dflash_calls=/ {
     proposals=val("dflash_calls")
@@ -192,22 +207,24 @@ function val(name,   i,p) {
     if (ref!=$0 || !tps) fail("reference mismatch or missing speed")
     cut=panel ? (trial==3 || trial==5) : (trial==2 || trial==3)
     if (reports!=(first && cut)) fail("unexpected skip setting")
-    variant=!prefix && (trim || first || cap || adaptive || conservative) && cut
-    if (trial==1 || (!prefix && (trim || first || cap || adaptive || conservative) && trial==2)) baseline[variant]=keeps
+    variant=!prefix && (trim || first || cap || adaptive || conservative || suffix) && cut
+    if (trial==1 || (!prefix && (trim || first || cap || adaptive || conservative || suffix) && trial==2)) baseline[variant]=keeps
     plain=panel ? trial%2==0 : (trial==0 || trial==5)
     if (adaptive && (proposals!=calls || short_calls!=expected_short)) fail("unexpected adaptive draft path")
     if (adaptive && !plain) printf "trial=%d short_calls=%d\n",trial,short_calls
     if (prefix && (proposals!=calls || short_calls!=(cut?calls:0))) fail("unexpected prefix draft path")
+    if (suffix && (proposals+reused!=calls || (cut && !measured[trial]))) fail("unexpected suffix counts")
+    reused=0
     if (panel && proposals!=calls) fail("unexpected proposal count")
     if ((!plain && (!(calls+bypass) || keeps!=baseline[variant])) || (plain && calls)) fail("draft schedule mismatch")
     if (inputs && cut) expected_inputs[trial+1]=6*calls-positions
     if (probe && probes!=(cut ? calls : 0)) fail("unexpected probe count")
-    if (live!=((probe || conservative || inputs || adaptive || first || cap || (trim && cut)) ? calls : 0)) fail("unexpected draft trim schedule")
+    if (live!=((suffix || probe || conservative || inputs || adaptive || first || cap || (trim && cut)) ? calls : 0)) fail("unexpected draft trim schedule")
     if (pack && head!=cut) fail("unexpected pack setting")
-    reject=!five && !plain && (probe || conservative || inputs || adaptive || panel || first || trim || cap || pack || cut)
+    reject=!five && !plain && (suffix || probe || conservative || inputs || adaptive || panel || first || trim || cap || pack || cut)
     if (seen!=reject || (reject && scans!=calls)) fail("unexpected verification path")
     if (!plain) printf "trial=%d ctx_ms=%.2f layers_ms=%.2f head_ms=%.2f\n",trial,context,layers,head_ms
-    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d bypass=%d\n",trial,(plain?"plain":probe?(cut?"probe":"trim"):conservative?(cut?"conservative":"trim"):inputs?(cut?"trim_inputs":"trim"):adaptive?(cut?"adaptive":"trim"):prefix?(cut?"prefix3":"six"):cap?(cut?("cap" cap_width):"trim"):five?(cut?"head5":"head6"):panel?(cut?"mlp_attention":"mlp"):first && cut?"skip_first":(first || trim && cut)?"trim":pack && cut?"packed":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls),bypass
+    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d bypass=%d\n",trial,(plain?"plain":suffix?(cut?"suffix":"trim"):probe?(cut?"probe":"trim"):conservative?(cut?"conservative":"trim"):inputs?(cut?"trim_inputs":"trim"):adaptive?(cut?"adaptive":"trim"):prefix?(cut?"prefix3":"six"):cap?(cut?("cap" cap_width):"trim"):five?(cut?"head5":"head6"):panel?(cut?"mlp_attention":"mlp"):first && cut?"skip_first":(first || trim && cut)?"trim":pack && cut?"packed":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls),bypass
     trial++
     keeps=""
     poor=expected_short=short_calls=proposals=layers=context=head_ms=0
