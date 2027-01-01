@@ -20,8 +20,9 @@ buffers=0 history=0 flex=0 japanese=0
 export QROX_MTP_JAPANESE=0
 case ${QROX_JOINT_MODE:-scan} in
     scan) floor=0 ;;
-    japanese)
+    japanese|japanese-joint)
         floor=0 japanese=1
+        if [[ $QROX_JOINT_MODE == japanese-joint ]]; then japanese=2; fi
         export QROX_MTP_JAPANESE='' QROX_MTP_DRAFT_RUN=0 QROX_MTP_LIVE_RUN=0
         export QROX_DRAFT_TRACE=1 ;;
     buffers)
@@ -57,7 +58,7 @@ for mode in "${order[@]}"; do
     esac
     sep=${QROX_THREADS:+,}
     if ((japanese)); then
-        joint=0 kana=0
+        joint=$((japanese - 1)) kana=0
         if [[ $mode != A ]]; then rows=8192; fi
         if [[ $mode == C ]]; then kana=1; fi
         QROX_MTP_JAPANESE+=$sep$kana
@@ -139,7 +140,7 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
     if ($0!=ref || head<=0 || tps<=0 || calls<=0 || faults=="") exit 1
     extra=""
     if (japanese) {
-        if (joint!="false" || cluster!=(mode=="C"?"false":"true") ||
+        if (joint!=(japanese==2?"true":"false") || cluster!=(mode=="C"?"false":"true") ||
             prefix!=(mode=="A"?32768:8192) || (kana+0>0)!=(mode=="C") ||
             draft!=2 || traced!=calls) exit 1
         extra="japanese=" (kana+0) " accepted=" accepted " target_ms=" target " proposal_ms=" proposal

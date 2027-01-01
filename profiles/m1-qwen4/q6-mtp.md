@@ -4278,3 +4278,19 @@ Aは32768 + cluster、Bは8192 + cluster、Cは8192 + 日本語。
 ```sh
 QROX_JOINT_MODE=japanese QROX_THREADS=32 bash benches/mtp_joint.sh "$model" "$prompt_ids" "$reference_ids"
 ```
+
+### 日本語の追加行を同じ並列処理で絞り込む
+
+`QROX_MTP_JOINT_SCAN=1` のとき、先頭・履歴・追加候補を同じワーカー群に分割する。
+各区間で128件に入れない候補は全体でも入れないため、履歴との重複検索や
+最終集計への転送を省ける。スコア同点の場合はID順で比較する。
+`QROX_JOINT_MODE=japanese-joint` で上のA/B/Cすべてに適用できる。
+
+[AMD EPYC 9V74、4スレッドの合成測定](https://github.com/bokuweb/qrox/actions/runs/53178861400)
+では、先頭8192行と履歴4タイル、等間隔の追加10880行を使用。
+各入力で別集計と一括集計を交互に先行させ、最初の4件を除く256件の
+候補探索時間は中央値392 → 288 µs、上位四分位410 → 323 µs。
+全260件でQ8再評価後の上位128件の順位・上位2件の差・確信度が一致。
+同じ手順でMacの実Q6モデルの出力重みと合成入力を使うと642 → 536 µs。
+いずれも候補の順位取得を含む部分計測。c8aでの実モデル生成は未測定。
+再現には `mtp-projection.yml` の `sparse_window=true` を指定する。
