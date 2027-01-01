@@ -2616,7 +2616,7 @@ impl Layer {
                 .collect();
             self.run_jobs::<48>(&selected, &inputs, live.len() * 8)
         };
-        if LIVE_COLUMNS.get() && (2..=5).contains(&live.len()) && !self.shared.packed() {
+        if LIVE_COLUMNS.get() && (2..=5).contains(&live.len()) {
             // Both branches can run nested Rayon jobs. Time their completions
             // against one clock, without adding overlapping worker durations.
             let order = LIVE_JOIN.get();

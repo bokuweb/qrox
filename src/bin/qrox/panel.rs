@@ -95,6 +95,32 @@ impl<const B: usize> Projection<B> {
         }
     }
 
+    // Shared experts have no six-column rollback journal. Store the
+    // live lanes directly in gate/up and down buffers, without padding.
+    pub(super) fn project_shared<const N: usize>(
+        &self, x: &[qrox::q8::Block], y: &mut [[f32; N]],
+    ) {
+        use rayon::prelude::*;
+        assert_eq!(x.len(), B * N);
+        if N == 6 {
+            return self.project6::<2>(x, y.as_flattened_mut().as_chunks_mut::<6>().0);
+        }
+        assert!((2..=5).contains(&N));
+        let packed: [[_; N]; B] =
+            std::array::from_fn(|i| std::array::from_fn(|j| qrox::q8::Single::pack(&x[j * B + i])));
+        let (dst, tail) = y.as_chunks_mut::<16>();
+        assert!(tail.is_empty());
+        assert_eq!(dst.len(), self.panels.len());
+        let score = |(rows, panel): (&mut [[f32; N]; 16], &qrox::q8::Panel16<B>)| {
+            panel.score_prefix(&packed, rows);
+        };
+        if crate::parallel::active() {
+            dst.par_iter_mut().zip_eq(&self.panels).with_min_len(256 / B).for_each(score);
+        } else {
+            dst.iter_mut().zip(&self.panels).for_each(score);
+        }
+    }
+
     pub(super) fn project6<const P: usize>(&self, x: &[qrox::q8::Block], y: &mut [[f32; 6]]) {
         Self::project6_rows::<P>(&self.panels, x, y)
     }

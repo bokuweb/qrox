@@ -3064,7 +3064,7 @@ impl<const B: usize> Panel16<B> {
         )
     }
 
-    /// Score three to five live positions from a resident 16-row panel.
+    /// Score two to five live positions from a resident 16-row panel.
     pub fn score_prefix<const N: usize>(&self, x: &[[Single; N]; B], out: &mut [[f32; N]; 16]) {
         self.score_kernel::<N, 4, B, N, false>(
             |k, c| {

@@ -239,16 +239,13 @@ impl Shared {
         x: [&[f32; 2048]; N],
         fuse: SharedRows,
     ) -> Vec<[f32; N]> {
-        assert!(!self.packed());
+        // Row fusion reads raw weights, which may already have been released.
+        let fuse = if self.packed() { SharedRows::Off } else { fuse };
         self.project(x, crate::parallel::matvec_tail, fuse)
     }
 
     #[cfg(feature = "runtime")]
     pub fn tail_rows(&self, x: &[&[f32; 2048]], fuse: SharedRows) -> Option<Vec<[f32; 2048]>> {
-        // Packed panels can own the only copy and require six columns.
-        if self.packed() {
-            return None;
-        }
         fn batch<const N: usize>(s: &Shared, x: &[&[f32; 2048]], fuse: SharedRows) -> Vec<[f32; 2048]> {
             let y = s.live_columns::<N>(x.try_into().unwrap(), fuse);
             (0..N).map(|i| std::array::from_fn(|j| y[j][i])).collect()
@@ -282,7 +279,6 @@ impl Shared {
         } else {
             let mut ab = [[0.; N]; 1024];
             if self.packed() {
-                assert_eq!(N, 6);
                 #[cfg(all(
                     feature = "runtime",
                     target_arch = "x86_64",
@@ -291,9 +287,7 @@ impl Shared {
                     target_feature = "f16c",
                     target_feature = "fma"
                 ))]
-                self.panels
-                    .0
-                    .project6::<2>(&input, ab.as_flattened_mut().as_chunks_mut::<6>().0);
+                self.panels.0.project_shared(&input, &mut ab);
             } else {
                 let (a, b) = ab.split_at_mut(512);
                 rayon::join(
@@ -314,7 +308,6 @@ impl Shared {
         };
         let mut y = vec![[0.; N]; 2048];
         if self.packed() {
-            assert_eq!(N, 6);
             #[cfg(all(
                 feature = "runtime",
                 target_arch = "x86_64",
@@ -323,9 +316,7 @@ impl Shared {
                 target_feature = "f16c",
                 target_feature = "fma"
             ))]
-            self.panels
-                .1
-                .project6::<2>(&h, y.as_flattened_mut().as_chunks_mut::<6>().0);
+            self.panels.1.project_shared(&h, &mut y);
         } else {
             if fuse == SharedRows::Local {
                 assert!(qrox::q8::matvec_columns(&self.down, &h, &mut y));
@@ -850,6 +841,46 @@ fn profile_shared_panels() {
         assert_eq!(w.configure_panels(true, true), (0, 3 * 512 * 64 * 34));
         for (i, n) in [1, 6].into_iter().enumerate() {
             assert_eq!(run(&w, n).1, reference[i]);
+        }
+        // Simulate non-contiguous live lanes after releasing all raw weights.
+        let order = [5, 2, 4, 0, 3];
+        let live = order.map(|i| &xs[i]);
+        let padded = w.project6(xs.each_ref());
+        for n in 2..=5 {
+            let check = |out: &[[f32; 2048]]| {
+                assert_eq!(out.len(), n);
+                for (row, &i) in out.iter().zip(&order) {
+                    for (&actual, expected) in row.iter().zip(&padded) {
+                        assert!(actual.is_finite());
+                        assert_eq!(actual.to_bits(), expected[i].to_bits());
+                    }
+                }
+            };
+            for fuse in [SharedRows::Local, SharedRows::Parallel] {
+                check(&w.tail_rows(&live[..n], fuse).unwrap());
+            }
+            let mut times = [Vec::new(), Vec::new()];
+            for t in 0..84 {
+                for mode in [t % 2, 1 - t % 2] {
+                    let start = std::time::Instant::now();
+                    if mode == 0 {
+                        std::hint::black_box(w.project6(xs.each_ref()));
+                    } else {
+                        let out = w.tail(&live[..n]).unwrap();
+                        let dt = start.elapsed().as_nanos();
+                        check(&out);
+                        if t >= 4 { times[1].push(dt); }
+                        continue;
+                    }
+                    if t >= 4 { times[0].push(start.elapsed().as_nanos()); }
+                }
+            }
+            let [six, compact] = times.map(|mut v| {
+                v.sort_unstable();
+                (v[39] + v[40]) / 2
+            });
+            eprintln!("shared_live n={n} padded_ns={six} compact_ns={compact} ratio={:.3}",
+                six as f64 / compact as f64);
         }
     });
 }
