@@ -10,6 +10,10 @@ on:
         description: Compare 64-byte aligned Q8 pairs with compact pairs and raw inputs
         type: boolean
         default: false
+      cold_copy:
+        description: Test verified copying during MTP pauses on ordinary and repetitive synthetic outputs
+        type: boolean
+        default: false
       weak_history:
         description: Compare adaptive MTP bypass with fixed thresholds on mixed synthetic experts
         type: boolean
@@ -101,7 +105,7 @@ jobs:
             test "$(grep -c 'gdn_planes blocks=' planes.log)" -eq 2
             exit 0
           fi
-          if [[ "${{ inputs.live_extension || inputs.weak_history }}" == true ]]; then
+          if [[ "${{ inputs.live_extension || inputs.weak_history || inputs.cold_copy }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
               echo "::notice::Live timing requires AMD EPYC with AVX-512 VNNI"
               exit 0
@@ -109,9 +113,12 @@ jobs:
             cargo build --release --locked --bin qrox
             dir=$(mktemp -d)
             trap 'rm -rf "$dir"' EXIT
-            if [[ "${{ inputs.weak_history }}" == true ]]; then
+            if [[ "${{ inputs.weak_history || inputs.cold_copy }}" == true ]]; then
               for shift in 0 1; do
-                echo "Synthetic draft shift=$shift"
+                if [[ "${{ inputs.cold_copy }}" == true ]]; then
+                  export QROX_SYNTHETIC_REPEAT=$shift
+                fi
+                echo "Synthetic draft shift=$shift repeat=${QROX_SYNTHETIC_REPEAT:-0}"
                 mkdir "$dir/$shift"
                 QROX_SYNTHETIC_MIXED=1 QROX_SYNTHETIC_SHIFT_DRAFT=$shift python3 synthetic_qwen4.py "$dir/$shift" 1 42
                 model="$dir/$shift/synthetic-00001-of-00002.gguf"
@@ -121,7 +128,11 @@ jobs:
                 grep '^threads=' "$dir/serial"
                 sed -n 's/^seq=0 ids=\[\(.*\)\]$/\1/p' "$dir/serial" | tr -d , >"$dir/ref"
                 test "$(wc -w <"$dir/ref")" -eq 80
-                QROX_JOINT_MODE=live-history bash benches/mtp_joint.sh "$model" "$prompt" "$dir/ref"
+                if [[ "${{ inputs.cold_copy }}" == true ]]; then
+                  bash benches/mtp_cold_copy.sh "$model" "$prompt" "$dir/ref"
+                else
+                  QROX_JOINT_MODE=live-history bash benches/mtp_joint.sh "$model" "$prompt" "$dir/ref"
+                fi
               done
               exit 0
             fi
@@ -203,7 +214,7 @@ jobs:
           QROX_MTP_PREP_ITERS=30000 cargo test --release --locked --bin qrox shared_input_matches_materialized_columns -- --nocapture
           cargo run --locked --release --no-default-features --example mtp_projection
       - name: Compare warmed single-sequence synthetic decode on AMD
-        if: ${{ !inputs.pair_planes && !inputs.single_head && !inputs.live_extension && !inputs.weak_history }}
+        if: ${{ !inputs.pair_planes && !inputs.single_head && !inputs.live_extension && !inputs.weak_history && !inputs.cold_copy }}
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
             if [[ "${{ inputs.q8_bias }}" == true ]]; then

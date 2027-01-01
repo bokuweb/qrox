@@ -275,6 +275,7 @@ struct Execution {
     mtp_pair_bands: bool,
     mtp_weak_history: bool,
     mtp_cold_pause: bool,
+    mtp_cold_copy: bool,
     mtp_weak_window: bool,
     mtp_single_window: bool,
     mtp_low_window: bool,
@@ -1320,6 +1321,7 @@ pub fn run(
     let single_windows = flags("QROX_MTP_SINGLE_WINDOW", "0")?;
     let weak_windows = flags("QROX_MTP_WEAK_WINDOW", "0")?;
     let cold_pauses = flags("QROX_MTP_COLD_PAUSE", "0")?;
+    let cold_copies = flags("QROX_MTP_COLD_COPY", "0")?;
     let weak_history = flags("QROX_MTP_WEAK_HISTORY", "0")?;
     let pair_bands = flags("QROX_MTP_PAIR_BANDS", "0")?;
     let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
@@ -2163,12 +2165,14 @@ pub fn run(
             mtp_deep_keep_pct,
         )?;
         let mtp_cold_pause = cold_pauses[round % cold_pauses.len()];
+        let mtp_cold_copy = cold_copies[round % cold_copies.len()];
         let mtp_weak_history = weak_history[round % weak_history.len()];
         let mtp_pair_bands = pair_bands[round % pair_bands.len()] || mtp_weak_history;
         let windows = [mtp_pair_bands, mtp_first_window, mtp_weak_window, mtp_single_window, mtp_low_window]
             .into_iter().filter(|&on| on).count();
         if (mtp_weak_history && (pair_bands[round % pair_bands.len()] || mtp_keep_pct <= mtp_first_pct))
             || (mtp_cold_pause && !mtp_pair_bands)
+            || (mtp_cold_copy && (!mtp_cold_pause || mtp != 5 || mtp_copy_min != 0 || mtp_expert_guard))
             || (windows > 0 && mtp_prefix_pct == 0)
             || windows > 1
             || (mtp_deep_keep_pct > 0 && mtp < 3)
@@ -2194,6 +2198,7 @@ pub fn run(
         println!("mtp_single_window={mtp_single_window}");
         println!("mtp_weak_window={mtp_weak_window}");
         println!("mtp_cold_pause={mtp_cold_pause}");
+        println!("mtp_cold_copy={mtp_cold_copy}");
         println!("mtp_pair_bands={mtp_pair_bands}");
         println!("mtp_weak_history={mtp_weak_history}");
         println!("mtp_first_window={mtp_first_window}");
@@ -2215,6 +2220,7 @@ pub fn run(
             mtp_pair_bands,
             mtp_weak_history,
             mtp_cold_pause,
+            mtp_cold_copy,
             mtp_single_window,
             mtp_low_window,
             mtp_weak_window,
@@ -5236,13 +5242,15 @@ fn planned_tail_checks_committed_output_and_neural_seed() {
 // participate in the key only, never in the source of a copy.
 fn history_span(row: &[u64], ids: &mut [u64; 5], seed: usize, limit: usize, short: bool) -> usize {
     let history = &row[row.len().saturating_sub(8192)..];
-    assert!((1..=limit).contains(&seed) && limit <= 5);
-    let min_match = if short { 1 } else { 3 };
+    assert!(seed <= limit && limit <= 5 && (seed > 0 || !short));
+    // Without a neural seed require four confirmed tokens in the lookup key.
+    let min_match = if seed == 0 { 4 } else if short { 1 } else { 3 };
     let mut best = 0;
     let mut extra = 0;
     for (end, &token) in history.iter().enumerate() {
-        if token != ids[0]
+        if (seed > 0 && token != ids[0])
             || end < min_match
+            || (seed == 0 && history[end - 1] != history[history.len() - 1])
             || end + (if short { seed + 1 } else { limit }) > history.len()
             || history[end..end + seed] != ids[..seed]
         {
@@ -5263,7 +5271,7 @@ fn history_span(row: &[u64], ids: &mut [u64; 5], seed: usize, limit: usize, shor
             best = matched;
             // With only one or two confirmed tokens before the MTP seed,
             // risk at most that many extra positions. Never wrap a short source.
-            let cap = if matched < 3 { matched } else { 4 };
+            let cap = if matched < 3 { matched } else { 5 - seed };
             extra = (limit - seed).min(cap).min(next.len());
             ids[seed..seed + extra].copy_from_slice(&next[..extra]);
         } else {
@@ -5274,9 +5282,37 @@ fn history_span(row: &[u64], ids: &mut [u64; 5], seed: usize, limit: usize, shor
                 .count();
         }
     }
+    if seed + extra == 0 {
+        return 0;
+    }
     let last = ids[seed + extra - 1];
     ids[seed + extra..].fill(last);
     seed + extra
+}
+
+// While MTP sleeps, only speculate on a repeated suffix. Leave room for
+// the target correction and avoid scheduling a panel for a single token.
+fn cold_panel(row: &[u64], remaining: usize) -> Option<([u64; 5], usize)> {
+    let limit = remaining.saturating_sub(1).min(5);
+    if limit < 2 {
+        return None;
+    }
+    let mut ids = [0; 5];
+    let n = history_span(row, &mut ids, 0, limit, false);
+    (n >= 2).then_some((ids, n))
+}
+
+#[test]
+fn cold_panel_requires_repetition_consensus_and_correction_room() {
+    let row = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3];
+    assert_eq!(cold_panel(&row, 6), Some(([4, 5, 6, 7, 8], 5)));
+    assert_eq!(cold_panel(&row, 3), Some(([4, 5, 5, 5, 5], 2)));
+    assert_eq!(cold_panel(&row, 2), None);
+    assert_eq!(cold_panel(&row[..12], 6), None);
+    assert_eq!(cold_panel(&[], 6), None);
+    let mut conflict = row.to_vec();
+    conflict.extend([4, 9, 6, 7, 8, 10, 0, 1, 2, 3]);
+    assert_eq!(cold_panel(&conflict, 6), None);
 }
 
 #[test]
@@ -8647,7 +8683,11 @@ impl Model {
                         }
                         retry_batches += usize::from(retry_extended || predictions.is_some());
                     }
-                    if !retry_extended && predictions.is_none() && pos >= learned_resume {
+                    let ready = !retry_extended && predictions.is_none();
+                    if ready && execution.mtp_cold_copy && pos < learned_resume {
+                        copied_tail = cold_panel(&seq[0][..=pos], remaining);
+                    }
+                    if ready && (pos >= learned_resume || copied_tail.is_some()) {
                         let proposal_start = trace.then(Instant::now);
                         let proposal = if let Some((state, weights)) = mtp.as_mut() {
                             let begin = Instant::now();
@@ -9994,7 +10034,7 @@ impl Model {
             state.report();
             println!("mtp_bypass_proposal_ms={:.2} mtp_bypass_decode_ms={:.2}", ms(bypass_draft), ms(bypass_decode));
             println!("mtp_end={mtp_end} calls={mtp_end_calls}");
-            if execution.mtp_copy_min > 0 {
+            if execution.mtp_copy_min > 0 || execution.mtp_cold_copy {
                 println!("mtp_plan_first={} direct_calls={direct_calls}", execution.mtp_plan_first);
                 println!("mtp_copy_min={} hits_by_depth={copy_hits:?} copied={copied} accepted={copy_accepted}", execution.mtp_copy_min);
             }
