@@ -483,7 +483,10 @@ fn live_run_default(
     bits: usize,
     configured: impl Fn(&str) -> bool,
 ) -> bool {
-    drafts == [5]
+    // Dispatch uses each verified tile's actual width. Changing the
+    // confidence policy or cap across rounds does not change that contract.
+    !drafts.is_empty()
+        && drafts.iter().all(|d| (2..=5).contains(d))
         && adaptive == [false]
         && bits == 2
         && !LIVE_OPTIONS
@@ -503,6 +506,10 @@ fn live_run_default(
 #[test]
 fn live_run_respects_explicit_overrides() {
     assert!(live_run_default(&[5], &[false], 2, |_| false));
+    assert!(live_run_default(&[2, 2, 5, 5, 5], &[false], 2, |_| false));
+    assert!(!live_run_default(&[], &[false], 2, |_| false));
+    assert!(!live_run_default(&[5, 0], &[false], 2, |_| false));
+    assert!(!live_run_default(&[6], &[false], 2, |_| false));
     for key in [
         "QROX_LIVE_MIX",
         "QROX_LIVE_PLE",
@@ -1485,9 +1492,6 @@ pub fn run(
         && mac_live_pair(&threads, &mtp_draft, idx.q6_embedding());
     let live_run = flags("QROX_MTP_LIVE_RUN", "0")? == [true]
         && idx.q6_embedding()
-        && mtp_draft_run == [true]
-        && prefix_pct == [95]
-        && keep_pct == [80]
         && mtp_backoff == [false]
         && live_run_default(&mtp_draft, &adaptive_mtp, mtp_coarse, |k| {
             std::env::var_os(k).is_some()
@@ -1521,7 +1525,7 @@ pub fn run(
     let input_flags = flags("QROX_MTP_TRIM_INPUTS", input_default)?;
     let flash_inputs = flags("QROX_DFLASH_TRIM_INPUTS", "0")?;
     let compact_flags = flags("QROX_MTP_COMPACT_PAIR", "0")?;
-    let residual_flags = flags("QROX_MTP_TRIM_RESIDUAL", "0")?;
+    let residual_flags = flags("QROX_MTP_TRIM_RESIDUAL", if live_run { "1" } else { "0" })?;
     let trim_suffix = use_mtp && flags("QROX_TRIM_SUFFIX", "0")? == [true];
     let auto_gate = gate2_default(pair, &tail_rows);
     let dual_gate = flags("QROX_DUAL_GATE", "0")? == [true];
@@ -3246,7 +3250,8 @@ fn tile_block<A: Attention, const N: usize>(
                 Schedule::Tail {
                     projection_width: 3..=5,
                     ..
-                } => crate::linear::TRIM_SUFFIX.get(),
+                } => crate::linear::TRIM_SUFFIX.get()
+                    || (BORROW_PAIR.get() && crate::linear::TRIM_RESIDUAL.get()),
                 _ => false,
             } {
                 // Each time step owns a disjoint residual. Keep the tile in place

@@ -14,21 +14,22 @@ export QROX_MTP_DRAFT=2,2,5,5,5 QROX_MTP_PREFIX_PCT=95,95,95,75,75
 export QROX_MTP_KEEP_PCT=80,80,80,55,55 QROX_MTP_DEEP_KEEP_PCT=0,0,0,75,75
 export QROX_MTP_CHAIN_GATE=0,0,0,0,1 QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
 export QROX_MTP_END=1 QROX_PROFILE_GDN_PAIR=1 QROX_PROFILE_MTP_EXPERTS=1 QROX_MTP_REJECT_HEAD=0
-export QROX_MTP_COARSE_ROWS=32768 QROX_GDN_PREFIX=1
-export QROX_LIVE_PLE=1 QROX_BORROW_PAIR=1 QROX_FUSE_GATE2=1 QROX_DRAFT_TRACE=1
+export QROX_MTP_COARSE_ROWS=32768 QROX_MTP_LIVE_RUN=1
+export QROX_DRAFT_TRACE=1
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
 awk '
+/^mtp_live_run=true$/ { live++ }
 /^seq=0 ids=/ {
     if (++n == 1) ref=$0
     if ($0 != ref) bad=1
 }
 /^mtp_chain_gate=true$/ { enabled++; at=n+1 }
-/^(threads=|mtp_depth=|mtp_expert_traffic_calls=)/ { print }
+/^(threads=|decode_live=|mtp_skipped_inputs=|mtp_depth=|mtp_expert_traffic_calls=)/ { print }
 END {
-    if (n != 5 || enabled != 1 || at != 5 || bad) {
-        print "missing rounds, unexpected gate setting or divergent token IDs" > "/dev/stderr"
+    if (live != 1 || n != 5 || enabled != 1 || at != 5 || bad) {
+        print "missing live schedule or rounds, unexpected gate setting or divergent token IDs" > "/dev/stderr"
         exit 1
     }
 }' "$log"
