@@ -36,7 +36,7 @@ fn reference(w: &[u8; 210], x: &Input) -> i32 {
     target_feature = "avx2"
 ))]
 #[inline(always)]
-fn unpack_half(
+fn unpack_half<const GFNI: bool>(
     w: &[u8; 210],
     h: usize,
 ) -> (core::arch::x86_64::__m512i, core::arch::x86_64::__m512i) {
@@ -45,6 +45,23 @@ fn unpack_half(
     unsafe {
         let lo = _mm512_loadu_si512(w.as_ptr().add(h * 64).cast());
         let hi = _mm512_broadcast_i64x4(_mm256_loadu_si256(w.as_ptr().add(128 + h * 32).cast()));
+        #[cfg(target_feature = "gfni")]
+        if GFNI {
+            // GFNI takes the mask for output bit i from byte 7-i.
+            // The two 32-byte lanes select bits 0:1 and 2:3, then 4:5
+            // and 6:7, placing just those bits in positions 4 and 5.
+            let select = _mm512_set_epi64(
+                0x04080000, 0x04080000, 0x04080000, 0x04080000, 0x01020000, 0x01020000, 0x01020000,
+                0x01020000,
+            );
+            let a = _mm512_gf2p8affine_epi64_epi8::<0>(hi, select);
+            let b = _mm512_gf2p8affine_epi64_epi8::<0>(hi, _mm512_slli_epi64::<4>(select));
+            let mask = _mm512_set1_epi8(15);
+            return (
+                _mm512_or_si512(a, _mm512_and_si512(lo, mask)),
+                _mm512_or_si512(b, _mm512_and_si512(_mm512_srli_epi32::<4>(lo), mask)),
+            );
+        }
         let upper = _mm512_sllv_epi32(
             hi,
             _mm512_set_epi32(2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4),
@@ -93,7 +110,7 @@ fn dot_partials<const N: usize, const C: usize>(
     [core::arch::x86_64::__m512i; N],
     core::arch::x86_64::__m256i,
 ) {
-    dot_layout::<N, C, false>(w, x, q, corrections)
+    dot_layout::<N, C, false, false>(w, x, q, corrections)
 }
 
 #[cfg(all(
@@ -103,7 +120,7 @@ fn dot_partials<const N: usize, const C: usize>(
     target_feature = "avx2"
 ))]
 #[inline(always)]
-fn dot_layout<const N: usize, const C: usize, const SHUFFLE: bool>(
+fn dot_layout<const N: usize, const C: usize, const SHUFFLE: bool, const GFNI: bool>(
     w: &[u8; 210],
     x: [&Input; N],
     q: [&[i8; 256]; N],
@@ -118,7 +135,7 @@ fn dot_layout<const N: usize, const C: usize, const SHUFFLE: bool>(
         let scales = _mm256_cvtepi8_epi16(_mm_loadu_si128(w.as_ptr().add(192).cast()));
         let mut sum = [_mm512_setzero_si512(); N];
         for h in 0..2 {
-            let (a, b) = unpack_half(w, h);
+            let (a, b) = unpack_half::<GFNI>(w, h);
             let indices = _mm512_set_epi16(
                 7, 7, 7, 7, 3, 3, 3, 3, 6, 6, 6, 6, 2, 2, 2, 2, 5, 5, 5, 5, 1, 1, 1, 1, 4, 4, 4, 4,
                 0, 0, 0, 0,
@@ -455,7 +472,7 @@ pub fn matvec_stream<const K: usize>(w: &[u8], x: &[Input; K], y: &mut [f32]) ->
 
 /// Expand signed scales in each 128-bit lane for single-column down.
 pub fn matvec_shuffle_down(w: &[u8], x: &[Input; 2], y: &mut [f32]) -> bool {
-    stream_layout::<2, false, false, 0, 4, 64, true>(w, x, y)
+    stream_layout::<2, false, false, 0, 4, 64, true, false>(w, x, y)
 }
 
 /// Request one line in four, four two-row groups ahead for down.
@@ -491,7 +508,7 @@ fn matvec_blocks4_impl<
     x: &[Input; K],
     y: &mut [f32],
 ) -> bool {
-    stream_layout::<K, ALIGNED, GROUP, PF, C, STRIDE, false>(w, x, y)
+    stream_layout::<K, ALIGNED, GROUP, PF, C, STRIDE, false, false>(w, x, y)
 }
 fn stream_layout<
     const K: usize,
@@ -501,6 +518,7 @@ fn stream_layout<
     const C: usize,
     const STRIDE: usize,
     const SHUFFLE: bool,
+    const GFNI: bool,
 >(
     w: &[u8],
     x: &[Input; K],
@@ -550,7 +568,8 @@ fn stream_layout<
                 let parts = core::array::from_fn::<_, 4, _>(|i| {
                     let k = (4 * g + i) % K;
                     let q = aligned.as_ref().map_or(&x[k].q, |a| &a.0[k]);
-                    dot_layout::<1, C, SHUFFLE>(&blocks[i], [&x[k]], [q], Some([&seeds[k]])).0[0]
+                    dot_layout::<1, C, SHUFFLE, GFNI>(&blocks[i], [&x[k]], [q], Some([&seeds[k]])).0
+                        [0]
                 });
                 let v = crate::q45::fold_columns(parts);
                 #[cfg(target_feature = "f16c")]
@@ -624,6 +643,13 @@ fn blocks4_matches_single() {
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
             actual.fill(0.);
             assert!(matvec_stream(data, &x, &mut actual[..n]));
+            assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+            actual.fill(0.);
+            assert!(stream_layout::<K, false, false, 0, 4, 64, false, true>(
+                data,
+                &x,
+                &mut actual[..n]
+            ));
             assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
             actual.fill(0.);
             if K == 2 {
@@ -919,7 +945,7 @@ fn matvec_panels<const K: usize, const R: usize, const P: usize>(
                 for (k, b) in row.as_chunks::<210>().0.iter().enumerate() {
                     let mut sum = [_mm512_setzero_si512(); P];
                     for h in 0..2 {
-                        let (a, c) = unpack_half(b, h);
+                        let (a, c) = unpack_half::<false>(b, h);
                         for (plane, weights) in [a, c].into_iter().enumerate() {
                             let words: [i32; 16] = core::mem::transmute(weights);
                             for j in 0..4 {
@@ -1171,7 +1197,7 @@ pub(crate) fn matvec_two_refs<
                 let blocks = pair.as_chunks::<210>().0;
                 let parts = core::array::from_fn::<_, 2, _>(|b| {
                     let k = 2 * j + b;
-                    dot_layout::<N, C, SHUFFLE>(
+                    dot_layout::<N, C, SHUFFLE, false>(
                         &blocks[b],
                         core::array::from_fn(|i| &x[i][k]),
                         core::array::from_fn(|i| &x[i][k].q),
@@ -1369,6 +1395,10 @@ fn profile_q6_aligned() {
 fn profile_q6_stream() {
     extern crate std;
     use std::{hint::black_box, time::Instant, vec};
+    std::println!(
+        "gfni={}",
+        cfg!(all(target_arch = "x86_64", target_feature = "gfni"))
+    );
     fn run<const K: usize>() {
         let rows = 4096 / K;
         let size = rows * K * 210;
@@ -1384,7 +1414,7 @@ fn profile_q6_stream() {
         let x: [Input; K] = core::array::from_fn(|i| {
             Input::new(0.004, core::array::from_fn(|j| (j * 83 + i * 7) as i8))
         });
-        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 16] = [
+        let modes: [fn(&[u8], &[Input; K], &mut [f32]) -> bool; 19] = [
             matvec_blocks4_impl::<K, false, false, 0, 4, 64>,
             matvec_blocks4_impl::<K, false, false, 1, 4, 64>,
             matvec_blocks4_impl::<K, false, false, 2, 4, 64>,
@@ -1398,7 +1428,7 @@ fn profile_q6_stream() {
             matvec_blocks4_impl::<K, false, false, 2, 4, 256>,
             matvec_blocks4_impl::<K, false, false, 6, 4, 256>,
             matvec_blocks4_impl::<K, false, false, 4, 4, 512>,
-            stream_layout::<K, false, false, 0, 4, 64, true>,
+            stream_layout::<K, false, false, 0, 4, 64, true, false>,
             |w, x, y| unsafe {
                 crate::expert::qrox_rust_expert(
                     w.as_ptr(),
@@ -1412,6 +1442,9 @@ fn profile_q6_stream() {
             |w, x, y| unsafe {
                 crate::expert::qrox_q6_panel(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), y.len(), K)
             },
+            stream_layout::<K, false, false, 0, 4, 64, false, true>,
+            stream_layout::<K, false, false, 4, 4, 64, false, true>,
+            stream_layout::<K, false, false, 0, 2, 64, false, true>,
         ];
         let mut y = vec![0.; rows];
         let mut reference = y.clone();
@@ -1426,7 +1459,7 @@ fn profile_q6_stream() {
             }
         }
         for count in [1, 128] {
-            let mut times = [[0u128; 15]; 16];
+            let mut times = [[0u128; 15]; 19];
             for r in 0..18 {
                 for j in 0..modes.len() {
                     let m = (r + j) % modes.len();
@@ -1450,7 +1483,7 @@ fn profile_q6_stream() {
                 a[7]
             });
             std::println!(
-                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias,4x128,4x256,2x128,4x256_packed,2x256,6x256,4x512,shuffle,server,panel ns={med:?}"
+                "q6_stream K={K} count={count} lookahead=0,1,2,4,packed_bias,late_bias,4x128,4x256,2x128,4x256_packed,2x256,6x256,4x512,shuffle,server,panel,gfni0,gfni4,gfni_packed ns={med:?}"
             );
         }
     }
