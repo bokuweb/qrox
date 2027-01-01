@@ -1062,6 +1062,7 @@ pub fn run(
         if short_head_default { "1" } else { "0" },
     )?;
     let probe_head = flags("QROX_MTP_PROBE_HEAD", "0")?;
+    let flash_probe = flags("QROX_DFLASH_PROBE_HEAD", "0")?;
     let compact_reject = flags("QROX_MTP_COMPACT_REJECT", "0")?;
     if compact_reject.contains(&true) && !NATIVE_VNNI {
         return Err(invalid());
@@ -2057,7 +2058,11 @@ pub fn run(
                 pair_head
             },
             reject_head,
-            probe_head: reject_head && probe_head[round % probe_head.len()],
+            probe_head: reject_head && if mtp == 0 {
+                flash_probe[round % flash_probe.len()]
+            } else {
+                probe_head[round % probe_head.len()]
+            },
             trim_head_mix: trim_head_mix[round % trim_head_mix.len()],
             trim_head: trim_head[round % trim_head.len()],
             trim_inputs,
@@ -7738,6 +7743,7 @@ impl Model {
             }
             state.pack_fc = execution.pack_fc;
             state.live_context = execution.live_context;
+            state.probe = execution.probe_head.then_some([0; 16]);
             state
         });
         // The MTP layer reads the final residual of every position, so the
@@ -8179,7 +8185,12 @@ impl Model {
                             {
                                 return Err(invalid());
                             }
-                            Some(state.propose(weights, self, r, &seq[0], pos, short)?)
+                            let proposal = state.propose(weights, self, r, &seq[0], pos, short)?;
+                            if let Some(probe) = &state.probe {
+                                candidates.clear();
+                                candidates.extend_from_slice(probe);
+                            }
+                            Some(proposal)
                         } else {
                             None
                         };
@@ -8898,8 +8909,8 @@ impl Model {
                                         // positions unreachable. Finish the correction.
                                         macro_rules! scan {
                                             ($n:literal) => {{
-                                                let (out, skipped) = crate::parallel::reject_prefix::<$n>(
-                                                    &self.out.blocks, &packed, draft,
+                                                let (out, skipped) = crate::parallel::reject_prefix_with_candidates::<$n>(
+                                                    &self.out.blocks, &packed, draft, &candidates,
                                                 )?;
                                                 ids[..$n].copy_from_slice(&out);
                                                 skipped
@@ -8912,6 +8923,12 @@ impl Model {
                                             6 => scan!(6),
                                             _ => unreachable!(),
                                         };
+                                        if !candidates.is_empty() {
+                                            probes.0 += 1;
+                                            let rows = self.out.blocks.len() / (packed.len() / live);
+                                            probes.1 += usize::from(skipped == rows * (live - 1));
+                                            candidates.clear();
+                                        }
                                         reject_stats.0 += usize::from(skipped > 0);
                                         reject_stats.1 += skipped;
                                     }
@@ -9430,7 +9447,8 @@ impl Model {
                 println!("mtp_pair_head={}", execution.pair_head);
             }
             if execution.reject_head {
-                println!("mtp_probe_calls={} early_rejects={}", probes.0, probes.1);
+                let source = if execution.mtp == 0 { "dflash" } else { "mtp" };
+                println!("{source}_probe_calls={} early_rejects={}", probes.0, probes.1);
                 println!("reject_head_calls={} skipped_rows={}", reject_stats.0, reject_stats.1);
             }
             let (calls, skipped, elapsed) = head_mix_profile;

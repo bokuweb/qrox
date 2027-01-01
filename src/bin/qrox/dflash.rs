@@ -825,6 +825,7 @@ struct DraftSource<'a> {
 pub(super) struct State {
     pub(super) pack_fc: bool,
     pub(super) live_context: bool,
+    pub(super) probe: Option<[usize; 16]>,
     pending: Vec<f32>,
     base: usize,
     kv: [Vec<Pair>; 5],
@@ -1211,6 +1212,11 @@ impl State {
         let mut margins = [0.; 5];
         for i in 1..rows {
             let best = choices[i - 1];
+            if i == 1 {
+                if let Some(probe) = &mut self.probe {
+                    *probe = best.map(|(_, id)| id);
+                }
+            }
             let code = |b: &[u8], id: usize, j: usize| {
                 let k = (id * 256 + j) * 2;
                 bf([b[k], b[k + 1]])
@@ -1500,6 +1506,8 @@ mod tests {
                 let mut state = State::new(first - 1);
                 let mut short = State::new(first - 1);
                 let mut observations = Vec::new();
+                let mut witnesses = Vec::new();
+                state.probe = Some([0; 16]);
                 let mut trees = Vec::new();
                 let mut hist = [0usize; 6];
                 let mut miss = [0usize; 4];
@@ -1530,6 +1538,9 @@ mod tests {
                     let gold = &ids[pos + 1..pos + 6];
                     let n = draft.iter().zip(gold).take_while(|(a, b)| a == b).count();
                     observations.push((n, full_margins));
+                    let probe = state.probe.unwrap();
+                    assert!(state.ranks[0].iter().all(|&id| probe.contains(&(id as usize))));
+                    witnesses.push((draft, gold[0], probe.contains(&(gold[0] as usize))));
                     if !state.tree.is_empty() {
                         trees.push([n, tree_matches(&state.tree[..5], gold),
                             tree_matches(&state.tree[..9], gold), tree_matches(&state.tree, gold)]);
@@ -1556,6 +1567,7 @@ mod tests {
                     let mut policy = DraftWidth::default();
                     let (mut cursor, mut calls, mut small, mut verified) = (0, 0, 0, 0);
                     let mut rows = 0;
+                    let (mut misses, mut cross, mut probed, mut suffix) = (0, 0, 0, 0);
                     while cursor < observations.len() {
                         rows += scan_rows[cursor];
                         let (matches, margins) = observations[cursor];
@@ -1570,13 +1582,23 @@ mod tests {
                             _ => draft_live(margins, budget),
                         };
                         let advance = (matches + 1).min(live);
+                        if matches == 0 && live > 1 {
+                            let (draft, gold, hint) = &witnesses[cursor];
+                            let duplicate = draft[1..live - 1].contains(gold);
+                            misses += 1;
+                            cross += usize::from(duplicate);
+                            probed += usize::from(*hint || duplicate);
+                            if *hint || duplicate {
+                                suffix += live - 1;
+                            }
+                        }
                         policy.observe(advance);
                         cursor += advance;
                         verified += live;
                         calls += 1;
                         small += usize::from(narrow);
                     }
-                    eprintln!("mode={mode} tokens={cursor} calls={calls} short={small} verified={verified} rows={rows}");
+                    eprintln!("mode={mode} tokens={cursor} calls={calls} short={small} verified={verified} rows={rows} misses={misses} cross={cross} probed={probed} suffix={suffix}");
                 }
                 if !trees.is_empty() {
                     assert_eq!(trees.len(), observations.len());

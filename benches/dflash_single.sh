@@ -36,6 +36,16 @@ case "$trim:$pack:$first:$panel" in
 esac
 conservative=${QROX_COMPARE_DFLASH_CONSERVATIVE:-0}
 inputs=${QROX_COMPARE_DFLASH_INPUTS:-0}
+probe=${QROX_COMPARE_DFLASH_PROBE:-0}
+case "$probe" in
+    0) export QROX_DFLASH_PROBE_HEAD=0 ;;
+    1)
+        [[ "$conservative:$inputs:$trim:$pack:$first:$panel:$cap:$adaptive" == 0:0:0:0:0:0:0:0 ]] || exit 2
+        export QROX_DFLASH_PROBE_HEAD=0,0,1,1,0,0 QROX_DRAFT_TRIM=0,1,1,1,1,0
+        export QROX_DFLASH_PANEL=0 QROX_DRAFT_BRIDGE=0
+        ;;
+    *) exit 2 ;;
+esac
 case "$conservative" in
     0) export QROX_DFLASH_CONSERVATIVE=0 ;;
     1)
@@ -78,7 +88,7 @@ fi
 if [[ $pack == 1 ]]; then
     export QROX_DFLASH_REJECT_HEAD=0,1,1,1,1,0 QROX_PACK_Q8=0,0,head,head,0,0
 fi
-if [[ $conservative == 1 || $inputs == 1 || $adaptive == 1 || $trim == 1 || $first == 1 || $cap == 1 ]]; then
+if [[ $probe == 1 || $conservative == 1 || $inputs == 1 || $adaptive == 1 || $trim == 1 || $first == 1 || $cap == 1 ]]; then
     export QROX_DFLASH_REJECT_HEAD=0,1,1,1,1,0
     if [[ $trim == 1 ]]; then export QROX_DRAFT_TRIM=0,0,1,1,0,0; fi
     export QROX_LIVE_GDN=1 QROX_LIVE_QSA=1 QROX_LIVE_MIX=1 QROX_LIVE_COLUMNS=1
@@ -118,7 +128,7 @@ fi
 bash "$(dirname "$0")/check_greedy.sh" "$dir/log"
 # Do not emit prompts or generated IDs. Keep per-trial sums separate from
 # wall time because a short final suffix may use ordinary decoding.
-awk -v conservative="$conservative" -v inputs="$inputs" -v adaptive="$adaptive" -v prefix="$prefix" -v cap_width="$cap_width" -v cap="$cap" -v five="$five" -v panel="$panel" -v first="$first" -v pack="$pack" -v trim="$trim" -v count="$QROX_PREDICT" '
+awk -v probe="$probe" -v conservative="$conservative" -v inputs="$inputs" -v adaptive="$adaptive" -v prefix="$prefix" -v cap_width="$cap_width" -v cap="$cap" -v five="$five" -v panel="$panel" -v first="$first" -v pack="$pack" -v trim="$trim" -v count="$QROX_PREDICT" '
 function fail(msg) {print msg > "/dev/stderr"; bad=1; exit 1}
 function val(name,   i,p) {
     for (i=1;i<=NF;i++) {
@@ -160,6 +170,11 @@ function val(name,   i,p) {
     printf "trial=%d %s\n",trial-1,$0
 }
 /^mtp_expert_split=/ {printf "trial=%d %s\n", trial-1, $0}
+/^dflash_probe_calls=/ && probe {
+    probes=val("dflash_probe_calls")
+    if (val("early_rejects")>probes) fail("too many early rejects")
+    printf "trial=%d %s\n",trial,$0
+}
 /^reject_head_calls=/ {seen++; skipped=val("skipped_rows")}
 /^draft_live=/ {
     if (adaptive && poor>=2 && val("draft_live")>3) fail("adaptive width exceeds cap")
@@ -186,16 +201,17 @@ function val(name,   i,p) {
     if (panel && proposals!=calls) fail("unexpected proposal count")
     if ((!plain && (!(calls+bypass) || keeps!=baseline[variant])) || (plain && calls)) fail("draft schedule mismatch")
     if (inputs && cut) expected_inputs[trial+1]=6*calls-positions
-    if (live!=((conservative || inputs || adaptive || first || cap || (trim && cut)) ? calls : 0)) fail("unexpected draft trim schedule")
+    if (probe && probes!=(cut ? calls : 0)) fail("unexpected probe count")
+    if (live!=((probe || conservative || inputs || adaptive || first || cap || (trim && cut)) ? calls : 0)) fail("unexpected draft trim schedule")
     if (pack && head!=cut) fail("unexpected pack setting")
-    reject=!five && !plain && (conservative || inputs || adaptive || panel || first || trim || cap || pack || cut)
+    reject=!five && !plain && (probe || conservative || inputs || adaptive || panel || first || trim || cap || pack || cut)
     if (seen!=reject || (reject && scans!=calls)) fail("unexpected verification path")
     if (!plain) printf "trial=%d ctx_ms=%.2f layers_ms=%.2f head_ms=%.2f\n",trial,context,layers,head_ms
-    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d bypass=%d\n",trial,(plain?"plain":conservative?(cut?"conservative":"trim"):inputs?(cut?"trim_inputs":"trim"):adaptive?(cut?"adaptive":"trim"):prefix?(cut?"prefix3":"six"):cap?(cut?("cap" cap_width):"trim"):five?(cut?"head5":"head6"):panel?(cut?"mlp_attention":"mlp"):first && cut?"skip_first":(first || trim && cut)?"trim":pack && cut?"packed":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls),bypass
+    printf "trial=%d mode=%s tok_s=%.3f calls=%d committed=%d draft_ms=%.2f target_ms=%.2f logits_ms=%.2f recovery_ms=%.2f skipped_rows=%d positions=%d bypass=%d\n",trial,(plain?"plain":probe?(cut?"probe":"trim"):conservative?(cut?"conservative":"trim"):inputs?(cut?"trim_inputs":"trim"):adaptive?(cut?"adaptive":"trim"):prefix?(cut?"prefix3":"six"):cap?(cut?("cap" cap_width):"trim"):five?(cut?"head5":"head6"):panel?(cut?"mlp_attention":"mlp"):first && cut?"skip_first":(first || trim && cut)?"trim":pack && cut?"packed":reject?"reject":"full"),tps,calls,committed,draft,target,logits,recovery,skipped,(live?positions:6*calls),bypass
     trial++
     keeps=""
     poor=expected_short=short_calls=proposals=layers=context=head_ms=0
-    reports=bypass=live=positions=seen=scans=skipped=calls=committed=draft=target=logits=recovery=tps=0
+    probes=reports=bypass=live=positions=seen=scans=skipped=calls=committed=draft=target=logits=recovery=tps=0
 }
 END {
     if (!bad && trial!=(panel ? 8 : 6)) fail("missing trials")

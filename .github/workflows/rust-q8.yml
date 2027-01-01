@@ -95,9 +95,9 @@ on:
         type: boolean
         default: false
       dflash_context:
-        description: DFlash2 context and projections (true) or EPYC panels or head
+        description: DFlash2 context (true), CPU verification (probe) or EPYC kernels
         type: choice
-        options: ['false', 'true', 'panels', 'head', 'prefix3']
+        options: ['false', 'true', 'panels', 'head', 'prefix3', 'probe']
         default: 'false'
       dflash_conv:
         description: Compare reference and fused DFlash2 convolutions only
@@ -203,6 +203,11 @@ jobs:
             exit 0
           fi
           if [[ "${{ inputs.dflash_context }}" != false && -n "${{ inputs.dflash_context }}" ]]; then
+            if [[ "${{ inputs.dflash_context }}" == probe ]]; then
+              export RUSTFLAGS="-C target-cpu=native" RAYON_NUM_THREADS=4
+              cargo test --release --locked --bin qrox -- --include-ignored --test-threads=1 --nocapture reject_prefix_matches profile_cross_reject compact_reject reject_pair_preserves
+              exit 0
+            fi
             if [[ "${{ inputs.dflash_context }}" != true ]] && ! { grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; }; then
               echo "::notice::Skipped DFlash panel comparison, requires EPYC with VNNI"
               exit 0

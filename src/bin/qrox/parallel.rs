@@ -2546,10 +2546,7 @@ pub fn reject_pair_with_candidates(
     if candidates.is_empty() {
         return reject_pair(w, x, draft);
     }
-    if x.is_empty() || x.len() % 2 != 0 || !w.len().is_multiple_of(x.len() / 2) {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    reject_tiles(w, x, &[draft], candidates, |tile, rows| q8::matvec_columns(tile, x, rows))
+    reject_prefix_with_candidates(w, x, &[draft], candidates)
 }
 
 // Once a draft loses at column i, only columns 0..=i can be committed.
@@ -2559,6 +2556,15 @@ pub fn reject_prefix<const N: usize>(
     w: &[Block],
     x: &[Block],
     draft: &[u64],
+) -> std::io::Result<([u64; N], usize)> {
+    reject_prefix_with_candidates(w, x, draft, &[])
+}
+
+pub fn reject_prefix_with_candidates<const N: usize>(
+    w: &[Block],
+    x: &[Block],
+    draft: &[u64],
+    candidates: &[usize],
 ) -> std::io::Result<([u64; N], usize)> {
     use std::io::ErrorKind;
     if !(2..=6).contains(&N) || draft.len() != N - 1 || x.is_empty() || !x.len().is_multiple_of(N) {
@@ -2579,9 +2585,9 @@ pub fn reject_prefix<const N: usize>(
         )
     ))]
     if N == 6 && w.len() / width >= PACK_MIN_ROWS.get() {
-        return reject_tiles(w, x, draft, &[], packed_head(x, w.len() / width));
+        return reject_tiles(w, x, draft, candidates, true, packed_head(x, w.len() / width));
     }
-    reject_tiles(w, x, draft, &[], |tile, rows| q8::matvec_columns(tile, x, rows))
+    reject_tiles(w, x, draft, candidates, true, |tile, rows| q8::matvec_columns(tile, x, rows))
 }
 
 fn reject_tiles<const N: usize>(
@@ -2589,6 +2595,7 @@ fn reject_tiles<const N: usize>(
     x: &[Block],
     draft: &[u64],
     candidates: &[usize],
+    cross_check: bool,
     full: impl Fn(&[Block], &mut [[f32; N]]) -> bool + Sync,
 ) -> std::io::Result<([u64; N], usize)> {
     use std::io::ErrorKind;
@@ -2596,33 +2603,47 @@ fn reject_tiles<const N: usize>(
     let width = x.len() / N;
     let count = w.len() / width;
     let mut thresholds = [0.; N];
+    let mut cross = [[0.; N]; N];
     for (i, &id) in draft.iter().enumerate() {
         if id >= count as u64 {
             return Err(ErrorKind::InvalidInput.into());
         }
         let start = id as usize * width;
-        let mut target = [[0.; N]];
-        if !full(&w[start..start + width], &mut target) {
+        let row = &mut cross[i];
+        if !full(&w[start..start + width], std::slice::from_mut(row)) {
             return Err(ErrorKind::InvalidInput.into());
         }
-        thresholds[i] = target[0][i];
+        thresholds[i] = row[i];
     }
-    // Draft scores are never proof. Re-evaluate possible winners with the
-    // target kernel, including its tie rule, before starting the full scan.
+    // The threshold rows already contain target scores for every column.
+    // A later guess can disprove an earlier one (and vice versa). Never
+    // prune the losing column itself: its correction still needs a full scan.
     let mut initial = N;
+    let narrow = |live: usize, id: u64, scores: &[f32; N]| {
+        for i in 0..live - 1 {
+            if scores[i] > thresholds[i] || (scores[i] == thresholds[i] && id < draft[i]) {
+                return i + 1;
+            }
+        }
+        live
+    };
+    if cross_check && N > 2 {
+        for (&id, scores) in draft.iter().zip(&cross) {
+            initial = narrow(initial, id, scores);
+        }
+    }
     for &id in candidates {
-        if id >= count || id as u64 == draft[0] {
-            continue;
-        }
-        let mut pair = [[0.; N]];
-        if !full(&w[id * width..][..width], &mut pair) {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let score = pair[0][0];
-        if score > thresholds[0] || (score == thresholds[0] && (id as u64) < draft[0]) {
-            initial = 1;
+        if initial == 1 {
             break;
         }
+        if id >= count || draft.contains(&(id as u64)) {
+            continue;
+        }
+        let mut row = [[0.; N]];
+        if !full(&w[id * width..][..width], &mut row) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        initial = narrow(initial, id as u64, &row[0]);
     }
     // Once the first guess loses, only its correction can be committed.
     // Pack before entering Rayon so all workers see the same input.
@@ -2706,10 +2727,16 @@ fn reject_prefix_matches_all_first_mismatch_positions() {
                 draft[pos] = if pos % 2 == 0 { 1019 } else { 0 };
             }
             let (result, skipped) = reject_prefix::<N>(&w, &x, &draft).unwrap();
+            let hints = [usize::MAX, reference[pos] as usize, draft[0] as usize];
+            let (probed, saved) = reject_prefix_with_candidates::<N>(&w, &x, &draft, &hints).unwrap();
+            assert_eq!(probed, result);
+            assert_eq!(saved, 1031 * (N - pos - 1));
             assert_eq!(result[..=pos], reference[..=pos]);
             assert!(result[pos + 1..].iter().all(|&id| id == 0));
             if !active() {
-                assert_eq!(skipped, (1031 - 256) * (N - pos - 1));
+                let early = pos < N - 1 && draft.contains(&reference[pos]);
+                let rows = if early { 1031 } else { 1031 - 256 };
+                assert_eq!(skipped, rows * (N - pos - 1));
             }
         }
         assert!(reject_prefix::<N>(&w, &x, &[]).is_err());
@@ -3417,4 +3444,49 @@ fn profile_q8_widths() {
                 run::<6>(&w, width, &x);
             }
         });
+}
+
+
+#[test]
+#[ignore = "synthetic 248320-row Q8 head, four workers"]
+fn profile_cross_reject() {
+    const ROWS: usize = 248320;
+    let block = |v| Block { scale: 0x3c00u16.to_le_bytes(), values: [v; 32] };
+    let mut w = vec![block(0); ROWS * 64];
+    let last = ROWS - 1;
+    w[last * 64..].fill(block(2));
+    let x = [block(1); 3 * 64];
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    pool.install(|| {
+        let gold = trimmed_greedy::<3>(&w, &x).unwrap();
+        assert_eq!(gold, [last as u64; 3]);
+        for first in [last as u64, 0] {
+            let draft = [first, last as u64];
+            let mut samples: [Vec<_>; 2] = Default::default();
+            for k in 0..28 {
+                let mode = usize::from(matches!(k % 4, 1 | 2));
+                let start = std::time::Instant::now();
+                let (ids, skipped) = reject_tiles::<3>(&w, &x, &draft, &[], mode == 1,
+                    |tile, rows| q8::matvec_columns(tile, &x, rows)).unwrap();
+                let elapsed = start.elapsed().as_micros();
+                if first == 0 {
+                    assert_eq!(ids, [gold[0], 0, 0]);
+                    if mode == 1 {
+                        assert_eq!(skipped, ROWS * 2);
+                    }
+                } else {
+                    assert_eq!(ids, gold);
+                    assert_eq!(skipped, 0);
+                }
+                if k >= 4 {
+                    samples[mode].push(elapsed);
+                }
+            }
+            let [before, after] = samples.map(|mut v| {
+                v.sort_unstable();
+                (v[5] + v[6]) / 2
+            });
+            println!("cross_reject mismatch={} baseline_us={before} cross_us={after}", first == 0);
+        }
+    });
 }
