@@ -1173,6 +1173,23 @@ pub(crate) fn matvec_two_refs<
     x: [&[Input; K]; N],
     y: [&mut [f32]; N],
 ) -> bool {
+    two_layout::<K, N, M, C, RELOAD, SHUFFLE, false>(w, x, y)
+}
+
+#[inline(always)]
+fn two_layout<
+    const K: usize,
+    const N: usize,
+    const M: usize,
+    const C: usize,
+    const RELOAD: bool,
+    const SHUFFLE: bool,
+    const GFNI: bool,
+>(
+    w: &[u8],
+    x: [&[Input; K]; N],
+    y: [&mut [f32]; N],
+) -> bool {
     if !matches!(C, 0 | 2 | 4) {
         return false;
     }
@@ -1202,7 +1219,7 @@ pub(crate) fn matvec_two_refs<
                 let blocks = pair.as_chunks::<210>().0;
                 let parts = core::array::from_fn::<_, 2, _>(|b| {
                     let k = 2 * j + b;
-                    dot_layout::<N, C, SHUFFLE, false>(
+                    dot_layout::<N, C, SHUFFLE, GFNI>(
                         &blocks[b],
                         core::array::from_fn(|i| &x[i][k]),
                         core::array::from_fn(|i| &x[i][k].q),
@@ -1273,6 +1290,12 @@ fn two_blocks_preserve_scales_and_row_order() {
             matvec_two_seeded::<K, N, M, 0, true>,
             matvec_two_seeded::<K, N, M, 2, false>,
             matvec_two_seeded::<K, N, M, 4, false>,
+            |w: &[u8], x: &[[Input; K]; N], y: [&mut [f32]; N]| {
+                two_layout::<K, N, M, 0, false, false, true>(w, x.each_ref(), y)
+            },
+            |w: &[u8], x: &[[Input; K]; N], y: [&mut [f32]; N]| {
+                two_layout::<K, N, M, 4, false, true, true>(w, x.each_ref(), y)
+            },
         ] {
             for value in [None, Some(-128), Some(127)] {
                 let inputs = value.map_or(x, |v| x.map(|r| r.map(|a| Input::new(a.d, [v; 256]))));
@@ -1393,6 +1416,106 @@ fn profile_q6_aligned() {
     }
     run::<8>();
     run::<2>();
+}
+
+#[test]
+#[ignore = "Qwen Q6_K shared expert, two activations"]
+fn profile_q6_pair_stream() {
+    extern crate std;
+    use std::{hint::black_box, time::Instant, vec};
+    std::println!(
+        "gfni={}",
+        cfg!(all(target_arch = "x86_64", target_feature = "gfni"))
+    );
+    fn run<const K: usize, const R: usize>() {
+        let rows = R;
+        let size = rows * K * 210;
+        let mut data = vec![0u8; size * 128];
+        let mut state = 17u32;
+        data.fill_with(|| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        });
+        for block in data.chunks_exact_mut(210) {
+            block[209] = 0x28;
+        }
+        let x: [[Input; K]; 2] = core::array::from_fn(|n| {
+            core::array::from_fn(|i| {
+                Input::new(
+                    0.004,
+                    core::array::from_fn(|j| (j * (83 + 2 * n) + i * 7 + n * 19) as i8),
+                )
+            })
+        });
+        fn pair<const K: usize, const R: usize, const C: usize, const S: bool, const G: bool>(
+            w: &[u8],
+            x: &[[Input; K]; 2],
+            y: &mut [[f32; R]; 2],
+        ) -> bool {
+            two_layout::<K, 2, 4, C, false, S, G>(
+                w,
+                x.each_ref(),
+                y.each_mut().map(|r| r.as_mut_slice()),
+            )
+        }
+        let modes: [fn(&[u8], &[[Input; K]; 2], &mut [[f32; R]; 2]) -> bool; 9] = [
+            matvec_pair::<K, R>,
+            pair::<K, R, 0, false, false>,
+            pair::<K, R, 0, false, true>,
+            pair::<K, R, 2, true, false>,
+            pair::<K, R, 2, true, true>,
+            pair::<K, R, 4, true, false>,
+            pair::<K, R, 4, true, true>,
+            pair::<K, R, 4, false, false>,
+            pair::<K, R, 4, false, true>,
+        ];
+        let mut y = [[0.; R]; 2];
+        let mut reference = y;
+        for w in data.chunks_exact(size) {
+            for i in 0..2 {
+                assert!(matvec::<false>(w, &x[i], &mut reference[i]));
+            }
+            for f in modes {
+                y.fill([f32::NAN; R]);
+                assert!(f(w, &x, &mut y));
+                assert!(y
+                    .iter()
+                    .flatten()
+                    .zip(reference.iter().flatten())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+        }
+        for count in [1, 128] {
+            let mut times = [[0u128; 15]; 9];
+            for r in 0..18 {
+                for j in 0..modes.len() {
+                    let m = (r + j) % modes.len();
+                    let start = Instant::now();
+                    for i in 0..128 {
+                        let offset = (i % count) * size;
+                        assert!(modes[m](
+                            black_box(&data[offset..offset + size]),
+                            black_box(&x),
+                            &mut y
+                        ));
+                        black_box(&y);
+                    }
+                    if r >= 3 {
+                        times[m][r - 3] = start.elapsed().as_nanos() / 128;
+                    }
+                }
+            }
+            let med = times.map(|mut a| {
+                a.sort_unstable();
+                a[7]
+            });
+            std::println!(
+                "q6_pair_stream K={K} count={count} group,c0,g0,c2s,g2s,c4s,g4s,c4,g4 ns={med:?}"
+            );
+        }
+    }
+    run::<2, 2048>();
+    run::<8, 512>();
 }
 
 #[test]

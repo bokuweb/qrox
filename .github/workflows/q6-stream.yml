@@ -2,6 +2,10 @@ name: Qwen Q6_K streaming projections
 on:
   workflow_dispatch:
     inputs:
+      gfni_pair:
+        description: Compare GFNI for pairs sharing a Q6 expert
+        type: boolean
+        default: false
       gfni_down:
         description: Compare GFNI Q6 down projection on mixed MTP decode
         type: boolean
@@ -31,6 +35,13 @@ jobs:
       - run: |
           lscpu | grep '^Model name'
           if ! grep -q AuthenticAMD /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then exit 0; fi
+          if [[ "${{ inputs.gfni_pair }}" == true ]]; then
+            grep -qw gfni /proc/cpuinfo || exit 0
+            rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o q6-tests
+            ./q6-tests q6:: --test-threads=1
+            ./q6-tests --exact q6::profile_q6_pair_stream --ignored --nocapture --test-threads=1
+            exit 0
+          fi
           if [[ "${{ inputs.gfni_down }}" == true ]]; then
             grep -qw gfni /proc/cpuinfo || exit 0
             export RUSTFLAGS="-C target-cpu=native" QROX_SYNTHETIC_MIXED=1 QROX_COMPARE_GFNI_DOWN=1
