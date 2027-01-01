@@ -105,6 +105,7 @@ jobs:
             rustc --edition 2021 --test -C opt-level=3 -C target-cpu=native src/lib.rs -o q6-tests
             ./q6-tests q6:: --test-threads=1
             ./q6-tests --exact q6::profile_q6_down_tiles --ignored --nocapture --test-threads=1
+            RUSTFLAGS="-C target-cpu=native" cargo test --release --locked --bin qrox direct_group_matches_staged_down
             RUSTFLAGS="-C target-cpu=native" cargo build --release --locked --bin qrox
             for hot in 1 0; do
               QROX_SYNTHETIC_HOT=$hot bash benches/mtp_down.sh

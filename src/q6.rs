@@ -1951,58 +1951,71 @@ fn profile_q6_down_tiles() {
     for block in data.chunks_exact_mut(210) {
         block[209] = 0x28;
     }
-    let x = core::array::from_fn(|n| {
-        core::array::from_fn(|i| {
-            Input::new(
-                0.004,
-                core::array::from_fn(|j| (j * (83 + 2 * n) + i * 7 + n * 19) as i8),
-            )
-        })
-    });
-    #[inline(never)]
-    fn project<const DIRECT: bool>(w: &[u8], x: &[[Input; 2]; 2], [a, b]: [&mut [f32; 512]; 2]) {
-        if DIRECT {
-            assert!(matvec_group_rows(w, x, [a, b]));
-        } else {
-            let mut tmp = [[0.; 512]; 2];
-            assert!(matvec_pair(w, x, &mut tmp));
-            a.copy_from_slice(&tmp[0]);
-            b.copy_from_slice(&tmp[1]);
-        }
-    }
-    let mut out = [[0.; 512]; 2];
-    for w in data.chunks_exact(SIZE) {
-        project::<false>(w, &x, out.each_mut());
-        let expected = out;
-        out.fill([f32::NAN; 512]);
-        project::<true>(w, &x, out.each_mut());
-        assert_eq!(
-            expected.map(|r| r.map(f32::to_bits)),
-            out.map(|r| r.map(f32::to_bits))
-        );
-    }
-    let mut times = [[0u128; 16]; 2];
-    for i in 0..16 {
-        for direct in [i % 2 == 1, i % 2 == 0] {
-            let start = Instant::now();
-            for w in data.chunks_exact(SIZE) {
-                if direct {
-                    project::<true>(w, &x, out.each_mut());
-                } else {
-                    project::<false>(w, &x, out.each_mut());
+    measure::<2>(&data);
+    measure::<3>(&data);
+    measure::<4>(&data);
+    measure::<5>(&data);
+    measure::<6>(&data);
+
+    fn measure<const N: usize>(data: &[u8]) {
+        let x = core::array::from_fn(|n| {
+            core::array::from_fn(|i| {
+                Input::new(
+                    0.004,
+                    core::array::from_fn(|j| (j * (83 + 2 * n) + i * 7 + n * 19) as i8),
+                )
+            })
+        });
+        #[inline(never)]
+        fn project<const DIRECT: bool, const N: usize>(
+            w: &[u8],
+            x: &[[Input; 2]; N],
+            rows: [&mut [f32; 512]; N],
+        ) {
+            if DIRECT {
+                assert!(matvec_group_rows(w, x, rows));
+            } else {
+                let mut tmp = [[0.; 512]; N];
+                assert!(matvec_group(w, x, &mut tmp));
+                for (dst, src) in rows.into_iter().zip(&tmp) {
+                    dst.copy_from_slice(src);
                 }
-                black_box(&out);
             }
-            times[direct as usize][i] = start.elapsed().as_nanos() / 128;
         }
-    }
-    for (direct, mut ns) in times.into_iter().enumerate() {
-        ns.sort_unstable();
-        std::println!(
-            "direct={direct} median_ns={} q1={} q3={}",
-            (ns[7] + ns[8]) / 2,
-            ns[4],
-            ns[12]
-        );
+        let mut out = [[0.; 512]; N];
+        for w in data.chunks_exact(SIZE) {
+            project::<false, N>(w, &x, out.each_mut());
+            let expected = out;
+            out.fill([f32::NAN; 512]);
+            project::<true, N>(w, &x, out.each_mut());
+            assert_eq!(
+                expected.map(|r| r.map(f32::to_bits)),
+                out.map(|r| r.map(f32::to_bits))
+            );
+        }
+        let mut times = [[0u128; 16]; 2];
+        for i in 0..16 {
+            for direct in [i % 2 == 1, i % 2 == 0] {
+                let start = Instant::now();
+                for w in data.chunks_exact(SIZE) {
+                    if direct {
+                        project::<true, N>(w, &x, out.each_mut());
+                    } else {
+                        project::<false, N>(w, &x, out.each_mut());
+                    }
+                    black_box(&out);
+                }
+                times[direct as usize][i] = start.elapsed().as_nanos() / 128;
+            }
+        }
+        for (direct, mut ns) in times.into_iter().enumerate() {
+            ns.sort_unstable();
+            std::println!(
+                "width={N} direct={direct} median_ns={} q1={} q3={}",
+                (ns[7] + ns[8]) / 2,
+                ns[4],
+                ns[12]
+            );
+        }
     }
 }

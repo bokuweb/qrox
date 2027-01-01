@@ -606,6 +606,7 @@ thread_local! {
     pub(super) static LIVE_SPLIT_TAIL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_Q6_TWO: std::cell::Cell<[bool; 2]> = const {std::cell::Cell::new([false; 2])};
     pub(super) static LIVE_LOCAL_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub(super) static LIVE_DIRECT_GROUP: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_STAGE_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_STACK_PAIR: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static LIVE_GROUP_SPLIT: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -1208,6 +1209,20 @@ fn quarter_pair(
         });
 }
 #[cfg(feature = "runtime")]
+fn direct_down<const N: usize>(down: &Matrix, h: &[[Input; 2]], out: &mut [[f32; 2048]]) {
+    use rayon::prelude::*;
+    let h: &[_; N] = h.try_into().unwrap();
+    let out: &mut [[f32; 2048]; N] = out.try_into().unwrap();
+    // Give each worker disjoint columns of every destination, keeping the
+    // same weight traversal and reduction order as the contiguous kernel.
+    let mut chunks = out.each_mut().map(|row| row.chunks_exact_mut(512));
+    let tiles: [[&mut [f32; 512]; N]; 4] = std::array::from_fn(|_| {
+        chunks.each_mut().map(|it| it.next().unwrap().try_into().unwrap())
+    });
+    tiles.into_par_iter().zip(down.1.par_chunks_exact(down.1.len() / 4))
+        .for_each(|(rows, w)| assert!(q6::matvec_group_rows(w, h, rows)));
+}
+#[cfg(feature = "runtime")]
 fn quarter_group(
     [gate, up, down]: &[Matrix; 3],
     q: &[[Input; 8]],
@@ -1235,6 +1250,16 @@ fn quarter_group(
     };
     let (l, r) = rayon::join(|| hidden(0), || hidden(1));
     let h: Vec<_> = l.into_iter().zip(r).map(|(a, b)| [a, b]).collect();
+    if LIVE_DIRECT_GROUP.get() && down.0 == 14 && Q6_CENTERED.get() < q.len() {
+        match q.len() {
+            2 => return direct_down::<2>(down, &h, out),
+            3 if !TUNED_TRIPLE.get() => return direct_down::<3>(down, &h, out),
+            4 => return direct_down::<4>(down, &h, out),
+            5 => return direct_down::<5>(down, &h, out),
+            6 => return direct_down::<6>(down, &h, out),
+            _ => {}
+        }
+    }
     let mut tmp = vec![[0.; 512]; 4 * q.len()];
     tmp.par_chunks_mut(q.len())
         .zip(down.1.par_chunks_exact(down.1.len() / 4))
@@ -3247,6 +3272,27 @@ fn grouped_projections_match_individual_experts_full_q6() {
                 .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
             "full Q6 expert inputs={n}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+fn direct_group_matches_staged_down() {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+    let (q, weights) = fixture(14, 210, (14, 210), 17);
+    let mut inputs = [q; 6];
+    for (i, input) in inputs.iter_mut().enumerate() {
+        input.rotate_left(i);
+    }
+    for n in 2..=6 {
+        let mut expected = vec![[0.; 2048]; n];
+        let mut actual = vec![[f32::NAN; 2048]; n];
+        pool.broadcast(|_| LIVE_DIRECT_GROUP.set(false));
+        pool.install(|| quarter_group(&weights, &inputs[..n], &mut expected, false));
+        pool.broadcast(|_| LIVE_DIRECT_GROUP.set(true));
+        pool.install(|| quarter_group(&weights, &inputs[..n], &mut actual, false));
+        assert!(actual.as_flattened().iter().zip(expected.as_flattened())
+            .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()), "width {n}");
     }
 }
 
