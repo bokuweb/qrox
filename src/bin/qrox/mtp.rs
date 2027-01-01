@@ -30,12 +30,36 @@ pub(super) struct Confidence {
 pub(super) struct FirstWindow {
     hits: u8,
     seen: u8,
+    scalar: Duration,
+    skipped: usize,
+    missed: usize,
 }
 
 impl FirstWindow {
     pub fn observe(&mut self, hit: bool) {
         self.hits = (self.hits << 1) | u8::from(hit);
         self.seen = self.seen.saturating_add(1);
+    }
+
+    pub fn scalar_result(&mut self, hit: bool, elapsed: Duration) {
+        self.observe(hit);
+        self.scalar += elapsed;
+        self.skipped += 1;
+        self.missed += usize::from(hit);
+    }
+
+    // A skipped correct guess would have committed a second token. Compare
+    // both paths per committed token, including draft and rollback work.
+    pub fn choose(&self, base: Confidence, pair: &super::MtpCost) -> Confidence {
+        if self.skipped >= 3 && pair.calls >= 3 {
+            let total = pair.draft + pair.target + pair.logits + pair.recovery;
+            if self.scalar.as_secs_f64() * (self.skipped + self.missed) as f64 * pair.calls as f64
+                >= total.as_secs_f64() * self.skipped as f64 * self.skipped as f64
+            {
+                return base;
+            }
+        }
+        self.adjust(base)
     }
 
     pub fn adjust(&self, mut policy: Confidence) -> Confidence {
@@ -63,6 +87,29 @@ fn first_window_recovers_and_respects_manual_floor() {
         history.observe(true);
     }
     assert_eq!(history.adjust(base).first, 0.);
+}
+
+#[test]
+fn first_window_charges_skipped_hits_and_includes_recovery() {
+    let base = Confidence::new(0, 55, 95, 0).unwrap();
+    let mut w = FirstWindow::default();
+    for _ in 0..8 {
+        w.observe(false);
+    }
+    let mut pair = super::MtpCost {
+        calls: 3,
+        target: Duration::from_millis(27),
+        draft: Duration::from_millis(3),
+        ..Default::default()
+    };
+    for hit in [false, false, true] {
+        w.scalar_result(hit, Duration::from_millis(8));
+    }
+    assert_eq!(w.choose(base, &pair).first, 0.);
+    pair.recovery = Duration::from_millis(6);
+    assert_eq!(w.choose(base, &pair).first, 0.75);
+    w.scalar_result(false, Duration::from_millis(20));
+    assert_eq!(w.choose(base, &pair).first, 0.);
 }
 
 impl Confidence {

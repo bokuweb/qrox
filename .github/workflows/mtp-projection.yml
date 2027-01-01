@@ -26,7 +26,7 @@ jobs:
               echo "::notice::First-window timing requires AMD EPYC with AVX-512 VNNI"
               exit 0
             fi
-            cargo test --locked --release --bin qrox first_window_recovers_and_respects_manual_floor
+            cargo test --locked --release --bin qrox first_window_
             exit 0
           fi
           rustc -C target-cpu=native --print cfg | grep -E 'avx512vnni|avx512vl|f16c|fma' || true

@@ -7849,7 +7849,7 @@ impl Model {
                                 &seq[0],
                                 pos,
                                 mtp_limit.min(remaining - 1),
-                                first_window.adjust(execution.mtp_confidence),
+                                first_window.choose(execution.mtp_confidence, &mtp_by_depth[0]),
                                 None,
                                 (trace || execution.mtp_first_window).then_some(&mut first_score),
                                 execution.probe_head.then_some(&mut candidates),
@@ -8968,7 +8968,7 @@ impl Model {
                 bypass_decode += elapsed;
                 if let Some((guess, score)) = first_score {
                     if execution.mtp_first_window {
-                        first_window.observe(guess == next[0]);
+                        first_window.scalar_result(guess == next[0], proposal_elapsed + elapsed);
                     }
                     if trace {
                         report_first_score(score, true, guess == next[0], 1, proposal_elapsed + elapsed);
