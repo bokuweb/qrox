@@ -64,4 +64,7 @@ for policy in "$a" "$b" "$b" "$a"; do
     actual=$(awk -F= '/^mtp_prefix_pct=/{e=$2} /^mtp_keep_pct=/{k=$2} /^mtp_first_pct=/{print $2 "," e "," k}' "$work/run" | sed -n "${i}p")
     [[ $actual == "$policy" ]] || { echo "round $i policy mismatch" >&2; exit 1; }
 done
+if [[ ${QROX_COMPARE_WEAK_WINDOW:-0} == 1 ]]; then
+    awk -f benches/mtp_first_stats.awk "$work/run"
+fi
 grep -E '^(mtp_(weak_window|cluster|head_rows|prefix_pct|keep_pct|first_pct|first_window|first_bypassed|calls|committed|depth|bypass_proposal_ms)=|threads=|usage=decode )' "$work/run"
