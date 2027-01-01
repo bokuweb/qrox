@@ -9,7 +9,11 @@ export QROX_PREDICT=$(awk '{n+=NF} END {print n+0}' "$QROX_EXPECT_IDS")
 ((QROX_PREDICT >= 2))
 a=${4:-0,95,80}
 b=${5:-0,95,55}
-if [[ ${QROX_COMPARE_WEAK_WINDOW:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_SINGLE_WINDOW:-0} == 1 ]]; then
+    [[ ${QROX_COMPARE_FIRST_WINDOW:-0} == 0 && ${QROX_COMPARE_CLUSTER:-0} == 0 && ${QROX_COMPARE_WEAK_WINDOW:-0} == 0 ]] || exit 2
+    b=$a
+    export QROX_MTP_SINGLE_WINDOW=0,1,1,0
+elif [[ ${QROX_COMPARE_WEAK_WINDOW:-0} == 1 ]]; then
     [[ ${QROX_COMPARE_FIRST_WINDOW:-0} == 0 && ${QROX_COMPARE_CLUSTER:-0} == 0 ]] || exit 2
     b=$a
     export QROX_MTP_WEAK_WINDOW=0,1,1,0
@@ -38,6 +42,12 @@ export QROX_MTP_PREFIX_PCT="$ae,$be,$be,$ae" QROX_MTP_KEEP_PCT="$ak,$bk,$bk,$ak"
 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1
 export QROX_MTP_REJECT_HEAD=0 QROX_MTP_SHADOW=0 QROX_DRAFT_TRACE=1
 "${CARGO_TARGET_DIR:-target}/release/qrox" "$model" --generate "$prompt" >"$work/run"
+if [[ ${QROX_COMPARE_SINGLE_WINDOW:-0} == 1 ]]; then
+    [[ $(awk -F= '/^mtp_single_window=/{print $2}' "$work/run" | paste -sd, -) == false,true,true,false ]] || {
+        echo "unexpected single-window order" >&2
+        exit 1
+    }
+fi
 if [[ ${QROX_COMPARE_WEAK_WINDOW:-0} == 1 ]]; then
     [[ $(awk -F= '/^mtp_weak_window=/{print $2}' "$work/run" | paste -sd, -) == false,true,true,false ]] || {
         echo "unexpected weak-window order" >&2
@@ -67,4 +77,4 @@ done
 if [[ ${QROX_COMPARE_WEAK_WINDOW:-0} == 1 ]]; then
     awk -f benches/mtp_first_stats.awk "$work/run"
 fi
-grep -E '^(mtp_(weak_window|cluster|head_rows|prefix_pct|keep_pct|first_pct|first_window|first_bypassed|calls|committed|depth|bypass_proposal_ms)=|threads=|usage=decode )' "$work/run"
+grep -E '^(mtp_(single_window|weak_window|cluster|head_rows|prefix_pct|keep_pct|first_pct|first_window|first_bypassed|calls|committed|depth|bypass_proposal_ms)=|threads=|usage=decode )' "$work/run"

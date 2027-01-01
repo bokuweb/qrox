@@ -28,6 +28,8 @@ pub(super) struct Confidence {
 // permanently suppress speculation after the input becomes predictable.
 #[derive(Default)]
 pub(super) struct FirstWindow {
+    // Only track guesses that cannot trigger a second neural step.
+    single_below: Option<f32>,
     hits: u8,
     seen: u8,
     scalar: Duration,
@@ -36,6 +38,13 @@ pub(super) struct FirstWindow {
 }
 
 impl FirstWindow {
+    pub fn new(base: Confidence, single: bool) -> Self {
+        Self {
+            single_below: single.then_some(base.extend),
+            ..Self::default()
+        }
+    }
+
     pub fn observe(&mut self, hit: bool) {
         self.hits = (self.hits << 1) | u8::from(hit);
         self.seen = self.seen.saturating_add(1);
@@ -51,7 +60,7 @@ impl FirstWindow {
     // In weak-only mode, easy high-confidence hits must not mask a run
     // of misses on uncertain first tokens. Include bypassed guesses too.
     pub fn tracks(&self, score: f32, weak_only: bool) -> bool {
-        !weak_only || score < 0.5
+        self.single_below.map_or(!weak_only || score < 0.5, |limit| score < limit)
     }
 
     // A skipped correct guess would have committed a second token. Compare
@@ -64,6 +73,13 @@ impl FirstWindow {
             {
                 return base;
             }
+        }
+        if let Some(limit) = self.single_below {
+            let mut policy = base;
+            if self.seen >= 4 && self.hits.count_ones() * 2 <= u32::from(self.seen.min(8)) {
+                policy.first = policy.first.max(limit);
+            }
+            return policy;
         }
         if weak_only {
             let mut policy = base;
@@ -81,6 +97,25 @@ impl FirstWindow {
         }
         policy
     }
+}
+
+#[test]
+fn single_window_ignores_extendable_guesses_and_reopens_after_scalar_hits() {
+    let base = Confidence::new(0, 55, 95, 0).unwrap();
+    let mut window = FirstWindow::new(base, true);
+    let pair = super::MtpCost::default();
+    assert!(window.tracks(0.94, false));
+    assert!(!window.tracks(0.95, false));
+    for hit in [true, false, true, false] {
+        assert_eq!(window.choose(base, &pair, false).first, 0.);
+        window.observe(hit);
+    }
+    let policy = window.choose(base, &pair, false);
+    assert_eq!(policy.thresholds(0, 0.94), (true, false));
+    assert_eq!(policy.thresholds(0, 0.95), (false, true));
+    assert_eq!(policy.thresholds(1, 0.6), base.thresholds(1, 0.6));
+    window.scalar_result(true, Duration::from_millis(5));
+    assert_eq!(window.choose(base, &pair, false).first, 0.);
 }
 
 #[test]
