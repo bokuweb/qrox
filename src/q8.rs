@@ -1570,8 +1570,6 @@ pub fn matvec_prefix<const N: usize, const STRIDE: usize>(
     true
 }
 
-// Convert two consecutive triples of half scales with one F16C instruction.
-// Keep each column's FMA chain in the original block order.
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512vnni",
@@ -1579,23 +1577,34 @@ pub fn matvec_prefix<const N: usize, const STRIDE: usize>(
     target_feature = "f16c",
     target_feature = "fma"
 ))]
-pub fn unrolled_prefix(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]) -> bool {
-    use core::arch::x86_64::*;
+pub struct UnrolledPair {
+    n: usize,
+    halves: [[i16; 8]; 64],
+    bytes: [[[[i8; 32]; 2]; 2]; 64],
+}
+
+// Prepare both columns once before splitting the output across workers.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub fn prepare_pair(inputs: &[Block]) -> Option<UnrolledPair> {
     let n = inputs.len() / 2;
-    if n == 0 || inputs.len() != 2 * n || n.checked_mul(out.len()) != Some(matrix.len()) {
-        return false;
-    }
-    if n % 2 != 0 || n > 128 {
-        return matvec_prefix::<2, 6>(matrix, inputs, out);
+    if n == 0 || inputs.len() != 2 * n || n % 2 != 0 || n > 128 {
+        return None;
     }
     let (a, b) = inputs.split_at(n);
     let half = |x: &Block| i16::from_le_bytes(x.scale);
-    // GDN has 64 or 128 blocks per row. Pack only the small activation
-    // streams once per worker chunk, leaving both weight slots vacant.
-    let mut halves = [[0i16; 8]; 64];
-    let mut bytes = [[[[0i8; 32]; 2]; 2]; 64];
-    let halves = &mut halves[..n / 2];
-    let bytes = &mut bytes[..n / 2];
+    let mut packed = UnrolledPair {
+        n,
+        halves: [[0; 8]; 64],
+        bytes: [[[[0; 32]; 2]; 2]; 64],
+    };
+    let halves = &mut packed.halves[..n / 2];
+    let bytes = &mut packed.bytes[..n / 2];
     for (k, (h, pair)) in halves.iter_mut().zip(bytes.iter_mut()).enumerate() {
         let i = k * 2;
         *h = [
@@ -1612,6 +1621,28 @@ pub fn unrolled_prefix(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]])
             *values = [&a[i + offset], &b[i + offset]].map(|x| x.values.map(|q| q ^ -128));
         }
     }
+    Some(packed)
+}
+
+// Convert two consecutive triples of half scales with one F16C instruction.
+// Keep each column's FMA chain in the original block order.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub fn unrolled_prefix(matrix: &[Block], inputs: &[UnrolledPair], out: &mut [[f32; 6]]) -> bool {
+    use core::arch::x86_64::*;
+    let [packed] = inputs else { return false };
+    let n = packed.n;
+    if n.checked_mul(out.len()) != Some(matrix.len()) {
+        return false;
+    }
+    let half = |x: &Block| i16::from_le_bytes(x.scale);
+    let halves = &packed.halves[..n / 2];
+    let bytes = &packed.bytes[..n / 2];
     for (row, dst) in matrix.chunks_exact(n).zip(out) {
         // Every pair has eight half scales and four complete byte vectors.
         // Unaligned loads read exactly the corresponding array sizes.
@@ -1905,11 +1936,17 @@ mod tests {
             assert!(packed::apply_prefix::<N>(&w, &packed, &mut b));
             #[cfg(target_arch = "x86_64")]
             if N == 2 {
-                let mut raw = std::vec![[17.; 6]; rows];
-                assert!(!unrolled_prefix(&w[1..], &x, &mut raw));
-                assert!(unrolled_prefix(&w, &x, &mut raw));
-                for (expected, actual) in a.iter().zip(raw) {
-                    assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+                if let Some(prepared) = prepare_pair(&x) {
+                    let p = core::slice::from_ref(&prepared);
+                    let mut raw = std::vec![[17.; 6]; rows];
+                    assert!(!unrolled_prefix(&w[1..], p, &mut raw));
+                    assert!(!unrolled_prefix(&w, &[], &mut raw));
+                    assert!(unrolled_prefix(&w, p, &mut raw));
+                    for (expected, actual) in a.iter().zip(raw) {
+                        assert_eq!(expected.map(f32::to_bits), actual.map(f32::to_bits));
+                    }
+                } else {
+                    assert!(n % 2 != 0 || n > 128);
                 }
                 let pairs: std::vec::Vec<_> = packed::dual(&x).collect();
                 let mut c = std::vec![[17.; 6]; rows];

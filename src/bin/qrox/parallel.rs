@@ -1267,7 +1267,13 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
     if PACK_PREFIX.get() && w.len() >= 32768 && matches!(live, 2 | 3) {
         #[cfg(target_arch = "x86_64")]
         if PREFIX_UNROLL.get() {
-            let kernel = if live == 2 { q8::unrolled_prefix } else { q8::matvec_prefix::<3, 6> };
+            if live == 2 {
+                if let Some(pair) = q8::prepare_pair(inputs) {
+                    assert!(split(w, std::slice::from_ref(&pair), out, width, q8::unrolled_prefix));
+                    return;
+                }
+            }
+            let kernel = if live == 2 { q8::matvec_prefix::<2, 6> } else { q8::matvec_prefix::<3, 6> };
             assert!(split(w, inputs, out, width, kernel));
             return;
         }
