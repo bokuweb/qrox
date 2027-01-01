@@ -87,4 +87,4 @@ END {
     echo "greedy IDs, run order or direct GDN calls differ" >&2
     exit 1
 }
-grep -E '^(gdn_join_ba=|mtp_single_window=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_unroll=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"
+grep -E '^(gdn_join_ba=|mtp_single_window=|mtp_single_pairs=|mtp_weak_window=|mtp_unroll_head=|mtp_first_window=|mtp_first_bypassed=|mtp_bypass_proposal_ms=|mtp_share_token=|blocks=|fuse_gate2_calls=|prefix_unroll=|prefix_scales=|gdn_fixed_two=|gdn_conv_calls=|pack_prefix=|threads=|usage=decode |mtp_calls=|mtp_committed=|gdn_pair_rows=)' "$log"

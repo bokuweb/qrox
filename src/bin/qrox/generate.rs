@@ -8894,7 +8894,16 @@ impl Model {
                         traffic_totals[3] += discarded;
                     }
                 }
-                let report_batch = |recovery: Duration| {
+                let mut report_batch = |recovery: Duration| {
+                    if execution.mtp_single_window {
+                        if let (Some((_, score)), Some(start), Some(end)) =
+                            (first_score, verify_start, head_end)
+                        {
+                            first_window.record_single(
+                                score, mtp_depth, proposal_elapsed + (end - start) + recovery,
+                            );
+                        }
+                    }
                     if let (Some((start, proposal)), Some(verify), Some(end)) =
                         (proposal_time, verify_start, head_end)
                     {
@@ -9160,6 +9169,10 @@ impl Model {
                         println!("mtp_depth={} calls={} proposed={} accepted={} committed={} proposal_ms={:.2} target_ms={:.2} logits_ms={:.2} recovery_ms={:.2} ms_per_token={:.3}", i+1, c.calls, c.proposed, c.accepted, c.committed, ms(c.draft), ms(c.target), ms(c.logits), ms(c.recovery), ms(total)/c.committed as f64);
                     }
                 }
+            }
+            if execution.mtp_single_window {
+                let (calls, elapsed) = first_window.single_cost();
+                println!("mtp_single_pairs={calls} elapsed_ms={:.2}", ms(elapsed));
             }
             println!("mtp_record={} hits={mtp_record_hits}", execution.mtp_record);
             for (kind, c) in ["full", "reject", "history_full", "history_reject"]

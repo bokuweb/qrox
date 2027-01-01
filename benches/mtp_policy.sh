@@ -77,4 +77,4 @@ done
 if [[ ${QROX_COMPARE_WEAK_WINDOW:-0} == 1 ]]; then
     awk -f benches/mtp_first_stats.awk "$work/run"
 fi
-grep -E '^(mtp_(single_window|weak_window|cluster|head_rows|prefix_pct|keep_pct|first_pct|first_window|first_bypassed|calls|committed|depth|bypass_proposal_ms)=|threads=|usage=decode )' "$work/run"
+grep -E '^(mtp_(single_window|single_pairs|weak_window|cluster|head_rows|prefix_pct|keep_pct|first_pct|first_window|first_bypassed|calls|committed|depth|bypass_proposal_ms)=|threads=|usage=decode )' "$work/run"

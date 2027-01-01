@@ -30,6 +30,8 @@ pub(super) struct Confidence {
 pub(super) struct FirstWindow {
     // Only track guesses that cannot trigger a second neural step.
     single_below: Option<f32>,
+    single_calls: usize,
+    single_elapsed: Duration,
     hits: u8,
     seen: u8,
     scalar: Duration,
@@ -63,12 +65,29 @@ impl FirstWindow {
         self.single_below.map_or(!weak_only || score < 0.5, |limit| score < limit)
     }
 
+    // A deeper draft pruned back to one guess also lands in depth 1.
+    // It cannot be bypassed by the single-window rule, so exclude its cost.
+    pub fn record_single(&mut self, score: f32, depth: usize, elapsed: Duration) {
+        if depth == 1 && self.single_below.is_some_and(|limit| score < limit) {
+            self.single_calls += 1;
+            self.single_elapsed += elapsed;
+        }
+    }
+
+    pub fn single_cost(&self) -> (usize, Duration) {
+        (self.single_calls, self.single_elapsed)
+    }
+
     // A skipped correct guess would have committed a second token. Compare
     // both paths per committed token, including draft and rollback work.
     pub fn choose(&self, base: Confidence, pair: &super::MtpCost, weak_only: bool) -> Confidence {
-        if self.skipped >= 3 && pair.calls >= 3 {
-            let total = pair.draft + pair.target + pair.logits + pair.recovery;
-            if self.scalar.as_secs_f64() * (self.skipped + self.missed) as f64 * pair.calls as f64
+        let (calls, total) = if self.single_below.is_some() {
+            self.single_cost()
+        } else {
+            (pair.calls, pair.draft + pair.target + pair.logits + pair.recovery)
+        };
+        if self.skipped >= 3 && calls >= 3 {
+            if self.scalar.as_secs_f64() * (self.skipped + self.missed) as f64 * calls as f64
                 >= total.as_secs_f64() * self.skipped as f64 * self.skipped as f64
             {
                 return base;
@@ -97,6 +116,28 @@ impl FirstWindow {
         }
         policy
     }
+}
+
+#[test]
+fn single_window_prices_only_eligible_one_guess_verifications() {
+    let base = Confidence::new(0, 55, 95, 0).unwrap();
+    let mut window = FirstWindow::new(base, true);
+    let all_pairs = super::MtpCost {
+        calls: 12,
+        target: Duration::from_millis(1200),
+        ..Default::default()
+    };
+    for _ in 0..3 {
+        window.observe(false);
+        window.scalar_result(false, Duration::from_millis(10));
+        window.record_single(0.95, 1, Duration::from_millis(90));
+        window.record_single(0.4, 2, Duration::from_millis(90));
+        window.record_single(0.4, 1, Duration::from_millis(9));
+    }
+    assert_eq!(window.single_cost(), (3, Duration::from_millis(27)));
+    assert_eq!(window.choose(base, &all_pairs, false).first, 0.);
+    window.record_single(0.6, 1, Duration::from_millis(15));
+    assert_eq!(window.choose(base, &all_pairs, false).first, 0.95);
 }
 
 #[test]
