@@ -613,6 +613,8 @@ thread_local! {
     pub(super) static Q6_TWO: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     pub(super) static Q6_SHUFFLE_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_SPARSE_DOWN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    #[cfg(test)]
+    static Q6_ROW_GATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub(super) static Q6_STREAM: std::cell::Cell<[bool; 2]> = const {std::cell::Cell::new([false; 2])};
     pub(super) static Q6_BLOCKS4: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     #[cfg(test)]
@@ -772,6 +774,8 @@ impl Matrix {
                 #[cfg(test)]
                 8 if Q6_ALIGNED.get() =>
                     q6::matvec_blocks4_layout::<8, true>(w, x.try_into().unwrap(), y),
+                #[cfg(test)]
+                8 if Q6_ROW_GATE.get() => q6::matvec::<false>(w, x, y),
                 2 if Q6_SHUFFLE_DOWN.get() => q6::matvec_shuffle_down(w, x.try_into().unwrap(), y),
                 2 if Q6_SPARSE_DOWN.get() => q6::matvec_sparse_down(w, x.try_into().unwrap(), y),
                 2 if Q6_STREAM.get()[1] => q6::matvec_stream::<2>(w, x.try_into().unwrap(), y),
@@ -5055,7 +5059,7 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
     let grouped6 = std::env::var_os("QROX_PROFILE_Q6_SCALES").is_some();
     let stream6 = std::env::var_os("QROX_PROFILE_Q6_STREAM").is_some();
     let aligned6 = stream6 || grouped6 || std::env::var_os("QROX_PROFILE_Q6_ALIGNED").is_some();
-    let modes = if stream6 && B == 8 {
+    let modes = if stream6 && matches!(B, 2 | 8) {
         4
     } else if stream6 && B == 1 {
         6
@@ -5120,6 +5124,14 @@ fn profile_routes<const B: usize, const J: usize>(layer: &Layer, kind: u32, data
                     Q6_FOLD.set(true);
                     Q6_TWO.set(PAIRED_WIDTHS);
                     if aligned6 {
+                        if stream6 && B == 2 {
+                            // Isolate singleton projections within a two-position
+                            // verification. Shared Experts keep the same kernel.
+                            Q6_BLOCKS4.set(true);
+                            Q6_ROW_GATE.set(mode & 2 != 0);
+                            Q6_SHUFFLE_DOWN.set(mode & 1 != 0);
+                            return;
+                        }
                         Q6_BLOCKS4.set(B == 1 || mode > 0);
                         Q6_ALIGNED.set(!stream6 && !grouped6 && mode == modes - 1);
                         // Single sequence: default, gate/up, down, both, sparse down, shuffle down.
@@ -5291,6 +5303,14 @@ fn profile_full_ffn() {
                 );
 
                 if std::env::var_os("QROX_PROFILE_Q6_STREAM").is_some() {
+                    // First two positions of each five-token speculation,
+                    // keeping the same layer and preserving Expert overlap.
+                    let (five, tail) =
+                        include_bytes!("../../../profiles/m1-qwen4/mtp5.routes").as_chunks::<40>();
+                    assert!(tail.is_empty());
+                    let pairs: Vec<_> = five.iter().flat_map(|row| row[..16].iter().copied()).collect();
+                    println!("mtp5 first pair modes=blocks4,shuffle_down,row_gate,both");
+                    profile_routes::<2, 16>(&layer, kind, &pairs);
                     // Synthetic 8-way batches. Vary overlap by appending two
                     // routes from the same record or from a different record.
                     let (six, tail) =
