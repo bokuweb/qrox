@@ -2851,3 +2851,34 @@ c8a実モデルでの効果と標準llama.cpp比は未測定。
 再現は `gh workflow run q6-stream.yml -f borrow_z=true`。
 実モデルでは `QROX_COMPARE_BORROW_Z=1 bash benches/mtp_pack_prefix.sh MODEL PROMPT_IDS`。
 合成測定と同じ下書き語彙にする場合は `QROX_MTP_COARSE_ROWS=248320` を追加する。
+
+### Qwen4のCPU実行と2行同時のGDN射影
+
+[ds4の起動判定](https://github.com/antirez/ds4/blob/18495dccf94a1f15c5e3442437dcfc01f1649859/ds4.c#L79635-L79659)
+はQwenのCPU実行を最初のトークンのテストに限定する。
+[Qwen4の公開測定](https://github.com/antirez/ds4/blob/18495dccf94a1f15c5e3442437dcfc01f1649859/README.md)
+はExpertをQ4_KにしたGPUでの結果で、c8aのUD-Q6_Kには換算できない。
+[下書き語彙の制限](https://github.com/antirez/ds4/blob/18495dccf94a1f15c5e3442437dcfc01f1649859/docs/QWEN4_35B.md#generation-with-mtp)
+を参考にしたqroxの実装は [QROX_MTP_VOCAB=auto](m1-qwen4/q6-mtp.md#下書き語彙の自動切り替え) を参照。
+以下は語彙を248320行に固定した別の実験。
+
+`QROX_GDN_PAIR_ROWS=52` はQ8_0重みを2行ずつZMMの上下に読み、
+2位置で符号補正を共有する。入力の事前展開と補正表を省く。
+ブロックごとに8レーンの累算順を維持し、端数1行は既存経路に渡す。
+`rustc -C target-cpu=znver5` の出力でZMMの `vpdpbusd` と `vfmadd213ps` を確認。
+
+[EPYC 9V45の実行](https://github.com/bokuweb/qrox/actions/runs/53107305981/attempts/3)。
+合成Q6/Q5、4スレッド、単独、入力41、出力112。初回除外後ABBAとBAAB各設定4回の中央値。
+時間はms。射影は試行ごとに入力と出力を合算した本体検証の内数。
+
+|設定|射影|下書き|本体検証|語彙|復元|生成時間|tok/s|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|0|1422.63|456.48|5034.77|731.43|48.66|6311.79|17.587|
+|52|1792.79|455.55|5396.52|728.05|49.12|6669.20|16.644|
+
+単体テストで独立列とビット一致。9回の生成IDは一致し、各44/67採択。
+隣接4組の射影時間は+26.79%、+25.16%、+26.43%、+31.92%。
+生成速度の中央値は5.36%低下。既定0を維持する。
+c8aの実モデルやllama.cppとの比較は含まない。
+
+再現は `gh workflow run q6-stream.yml -f wide_rows=true`。
