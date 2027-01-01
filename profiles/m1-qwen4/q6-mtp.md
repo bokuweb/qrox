@@ -3713,3 +3713,23 @@ keeps down unchanged. Use `QROX_COMPARE_ALIGN_PAIR=1` with
 `benches/mtp_pack_prefix.sh` on a native GFNI + AVX-512 VNNI build.
 It toggles `QROX_MTP_ALIGN_PAIR` within the tuned path and checks worker
 call counts. The switch defaults off.
+
+[EPYC 9V45 integration](https://github.com/bokuweb/qrox/actions/runs/53149693421)
+did not reproduce the 9V74 advantage. Matched gate/up ratios were 0.9777
+and 0.9795 for one and 128 matrices. The four-thread synthetic mixed
+Q6/Q5 run used one warmup followed by ABBA BAAB, 41 prompt IDs and
+112 predicted tokens. All nine runs emitted identical IDs. Enabled
+rounds made 24,260 aligned calls each, controls made zero. MTP accepted
+40 of 70 proposals. Medians over four rounds per mode:
+
+| Metric | tuned control | aligned gate/up |
+| --- | ---: | ---: |
+| decode tok/s | 12.8475 | 12.889 |
+| target ms | 6830.72 | 6797.00 |
+| logits ms | 992.98 | 1000.66 |
+| recovery ms | 72.43 | 72.55 |
+| expert dispatch ms | 1551.34 | 1555.74 |
+
+The 0.32% decode difference is inconclusive. Keep disabled. This is
+a synthetic qrox comparison. It gives no measured c8a speedup over
+llama.cpp. Dispatch is included in target time.
