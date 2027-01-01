@@ -1206,6 +1206,48 @@ pub mod packed {
         true
     }
 
+    // Sixteen 32-byte VNNI vectors and one cache line of expanded scales.
+    // Pack only once so projection timing includes activation prep, not model load.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[repr(C, align(64))]
+    struct Shift16 {
+        values: [[u8; 32]; 16],
+        scales: [f32; 16],
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    fn shifted_rows<const R: usize>(w: &[Shift16], p: &[Dual], out: &mut [[f32; 6]]) {
+        use core::arch::x86_64::*;
+        let n = p.len() / 16;
+        assert!(n > 0 && n * 16 == p.len());
+        assert_eq!(out.len() % R, 0);
+        assert_eq!(w.len(), n * out.len());
+        for (tile, dst) in w.chunks_exact(n * R).zip(out.chunks_exact_mut(R)) {
+            // Each Dual is aligned to 64 and holds 16 lanes of each operand.
+            // tile contains R complete rows of n groups of 16 vectors.
+            unsafe {
+                let mut acc = [[_mm512_setzero_ps(); 1]; R];
+                for (k, group) in p.chunks_exact(16).enumerate() {
+                    for (i, b) in group.iter().enumerate() {
+                        let x = _mm512_load_si512(b.values.as_ptr().cast());
+                        let bias = _mm512_load_si512(b.correction.as_ptr().cast());
+                        let dx = _mm512_load_ps(b.scales.as_ptr());
+                        for r in 0..R {
+                            let a = tile.get_unchecked(r * n + k);
+                            let v = _mm512_broadcast_i64x4(_mm256_load_si256(a.values[i].as_ptr().cast()));
+                            let d = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(bias, v, x));
+                            let scale = _mm512_mul_ps(dx, _mm512_set1_ps(a.scales[i]));
+                            acc[r][0] = _mm512_fmadd_ps(d, scale, acc[r][0]);
+                        }
+                    }
+                }
+                for (y, pair) in dst.iter_mut().zip(reduce_pairs(acc)) {
+                    y[..2].copy_from_slice(&pair);
+                }
+            }
+        }
+    }
+
     #[cfg(all(test, target_arch = "x86_64"))]
     #[test]
     #[ignore = "paired Q8 input layout, including activation preparation"]
@@ -1223,20 +1265,33 @@ pub mod packed {
                 }).collect::<Vec<_>>()
             };
             let w = blocks(n * rows, 97);
+            let shifted: Vec<_> = w.chunks_exact(16).map(|g| Shift16 {
+                values: core::array::from_fn(|i| g[i].values.map(|v| v as u8 ^ 128)),
+                scales: core::array::from_fn(|i| g[i].factor()),
+            }).collect();
+            assert_eq!(core::mem::size_of::<Shift16>(), 576);
             let x = blocks(n * 2, 31);
             let mut reference = vec![[17.; 6]; rows];
             assert!(super::matvec_prefix::<2, 6>(&w, &x, &mut reference));
             let mut y = vec![[17.; 6]; rows];
-            let mut times = [[0u128; 21]; 7];
+            let mut times = [[0u128; 21]; 10];
             for pass in 0..24 {
-                for j in 0..7 {
-                    let mode = (pass + j) % 7;
+                for j in 0..10 {
+                    let mode = (pass + j) % 10;
                     y.fill([17.; 6]);
                     let start = Instant::now();
                     let x = black_box(&x);
                     let w = black_box(&w);
                     if mode == 0 {
                         assert!(super::matvec_prefix::<2, 6>(w, x, &mut y));
+                    } else if mode >= 7 {
+                        let p: Vec<_> = dual(x).collect();
+                        let packed = black_box(&shifted);
+                        match mode {
+                            7 => shifted_rows::<1>(packed, &p, &mut y),
+                            8 => shifted_rows::<2>(packed, &p, &mut y),
+                            _ => shifted_rows::<4>(packed, &p, &mut y),
+                        }
                     } else if mode <= 3 {
                         let p: Vec<_> = compact_pair(x).collect();
                         assert!(match mode {
@@ -1271,7 +1326,7 @@ pub mod packed {
                 }
             }
             let ns = times.map(|mut v| { v.sort_unstable(); v[10] });
-            std::println!("gdn_planes blocks={n} rows={rows} raw_compact124_planes124_ns={ns:?}");
+            std::println!("gdn_planes blocks={n} rows={rows} raw_compact124_planes124_shift124_ns={ns:?}");
         }
     }
 
