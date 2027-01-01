@@ -1334,6 +1334,13 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
             32 => q8::pair_prefix_prefetch,
             52 => q8::pair_prefix_wide,
             64 => q8::pair_prefix_fixed,
+            65 => {
+                if let Some(pair) = q8::prepare_pair_scales::<true>(inputs) {
+                    assert!(split(w, std::slice::from_ref(&pair), out, width, q8::pair_scale_prefix));
+                    return;
+                }
+                q8::matvec_prefix::<2, 6>
+            }
             // BA and any unprepared matrices retain the ordinary projection.
             564 => q8::matvec_prefix::<2, 6>,
             91 if width.is_multiple_of(2) => {

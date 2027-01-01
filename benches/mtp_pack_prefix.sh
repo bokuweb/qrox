@@ -62,7 +62,7 @@ elif [[ ${QROX_COMPARE_Q8_BIAS:-0} == 1 ]]; then
   export QROX_Q8_BIAS=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_SIGN_ROWS:-0} == 1 ]]; then
   sign_mode=${QROX_SIGN_MODE:-12}
-  [[ $sign_mode == 11 || $sign_mode == 12 || $sign_mode == 14 || $sign_mode == 32 || $sign_mode == 52 || $sign_mode == 64 || $sign_mode == 524 || $sign_mode == 534 || $sign_mode == 544 || $sign_mode == 564 ]] || exit 2
+  [[ $sign_mode == 11 || $sign_mode == 12 || $sign_mode == 14 || $sign_mode == 32 || $sign_mode == 52 || $sign_mode == 64 || $sign_mode == 65 || $sign_mode == 524 || $sign_mode == 534 || $sign_mode == 544 || $sign_mode == 564 ]] || exit 2
   export QROX_GDN_PAIR_ROWS=${QROX_PACK_PREFIX//1/$sign_mode} QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0
 elif [[ ${QROX_COMPARE_JOIN_BA:-0} == 1 ]]; then
   export QROX_GDN_JOIN_BA=$QROX_PACK_PREFIX QROX_PACK_PREFIX=0,0,0,0,0,0,0,0,0

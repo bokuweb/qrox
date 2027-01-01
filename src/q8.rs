@@ -1939,9 +1939,9 @@ fn fixed_pair_matches_dynamic_projection() {
     target_feature = "f16c",
     target_feature = "fma"
 ))]
-pub struct UnrolledPair {
+pub struct UnrolledPair<const EXPANDED: bool = false> {
     n: usize,
-    halves: [[i16; 8]; 64],
+    scales: [[i16; 8]; 64],
     bytes: [[[[i8; 32]; 2]; 2]; 64],
 }
 
@@ -1954,6 +1954,17 @@ pub struct UnrolledPair {
     target_feature = "fma"
 ))]
 pub fn prepare_pair(inputs: &[Block]) -> Option<UnrolledPair> {
+    prepare_pair_scales::<false>(inputs)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub fn prepare_pair_scales<const EXPANDED: bool>(inputs: &[Block]) -> Option<UnrolledPair<EXPANDED>> {
     let n = inputs.len() / 2;
     if n == 0 || inputs.len() != 2 * n || n % 2 != 0 || n > 128 {
         return None;
@@ -1962,14 +1973,18 @@ pub fn prepare_pair(inputs: &[Block]) -> Option<UnrolledPair> {
     let half = |x: &Block| i16::from_le_bytes(x.scale);
     let mut packed = UnrolledPair {
         n,
-        halves: [[0; 8]; 64],
+        scales: [[0; 8]; 64],
         bytes: [[[[0; 32]; 2]; 2]; 64],
     };
-    let halves = &mut packed.halves[..n / 2];
+    let halves = &mut packed.scales[..n / 2];
     let bytes = &mut packed.bytes[..n / 2];
     for (k, (h, pair)) in halves.iter_mut().zip(bytes.iter_mut()).enumerate() {
         let i = k * 2;
-        *h = [
+        *h = if EXPANDED {
+            let factors = [a[i].factor(), b[i].factor(), a[i+1].factor(), b[i+1].factor()];
+            // Both layouts occupy 16 bytes. Keep the layout in the type.
+            unsafe { core::mem::transmute::<[f32; 4], [i16; 8]>(factors) }
+        } else { [
             half(&a[i]),
             half(&b[i]),
             0,
@@ -1978,7 +1993,7 @@ pub fn prepare_pair(inputs: &[Block]) -> Option<UnrolledPair> {
             half(&b[i + 1]),
             0,
             0,
-        ];
+        ] };
         for (offset, values) in pair.iter_mut().enumerate() {
             *values = [&a[i + offset], &b[i + offset]].map(|x| x.values.map(|q| q ^ -128));
         }
@@ -1998,6 +2013,19 @@ pub fn prepare_pair(inputs: &[Block]) -> Option<UnrolledPair> {
 pub fn unrolled_prefix<const STRIDE: usize>(
     matrix: &[Block], inputs: &[UnrolledPair], out: &mut [[f32; STRIDE]],
 ) -> bool {
+    pair_scale_prefix::<STRIDE, false>(matrix, inputs, out)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+pub fn pair_scale_prefix<const STRIDE: usize, const EXPANDED: bool>(
+    matrix: &[Block], inputs: &[UnrolledPair<EXPANDED>], out: &mut [[f32; STRIDE]],
+) -> bool {
     if STRIDE < 2 {
         return false;
     }
@@ -2008,7 +2036,7 @@ pub fn unrolled_prefix<const STRIDE: usize>(
         return false;
     }
     let half = |x: &Block| i16::from_le_bytes(x.scale);
-    let halves = &packed.halves[..n / 2];
+    let halves = &packed.scales[..n / 2];
     let bytes = &packed.bytes[..n / 2];
     for (row, dst) in matrix.chunks_exact(n).zip(out) {
         // Every pair has eight half scales and four complete byte vectors.
@@ -2017,10 +2045,18 @@ pub fn unrolled_prefix<const STRIDE: usize>(
             let mut acc = [_mm256_setzero_ps(); 2];
             for ((w, h), pair) in row.chunks_exact(2).zip(halves.iter()).zip(bytes.iter()) {
                 let h = _mm_loadu_si128(h.as_ptr().cast());
+                let factors = if EXPANDED {
+                    // Convert [w0,w0,w1,w1] together, then multiply by [a0,b0,a1,b1].
+                    let x = _mm_cvtsi32_si128(half(&w[0]) as u16 as i32);
+                    let x = _mm_insert_epi16::<1>(x, half(&w[1]) as i32);
+                    let scales = _mm_cvtph_ps(_mm_unpacklo_epi16(x,x));
+                    _mm256_castps128_ps256(_mm_mul_ps(scales, _mm_castsi128_ps(h)))
+                } else {
                 let h = _mm_insert_epi16::<2>(h, half(&w[0]) as i32);
                 let h = _mm_insert_epi16::<6>(h, half(&w[1]) as i32);
                 let scales = _mm256_cvtph_ps(h);
-                let factors = _mm256_mul_ps(scales, _mm256_permute_ps::<0xaa>(scales));
+                _mm256_mul_ps(scales, _mm256_permute_ps::<0xaa>(scales))
+                };
                 for k in 0..2 {
                     let v = _mm256_loadu_si256(w[k].values.as_ptr().cast());
                     let correction = w[k].bias(v);
@@ -2029,7 +2065,7 @@ pub fn unrolled_prefix<const STRIDE: usize>(
                         let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(correction, u, v));
                         let f = _mm256_permutevar8x32_ps(
                             factors,
-                            _mm256_set1_epi32((4 * k + i) as i32),
+                            _mm256_set1_epi32((if EXPANDED { 2 * k + i } else { 4 * k + i }) as i32),
                         );
                         acc[i] = _mm256_fmadd_ps(dot, f, acc[i]);
                     }
@@ -2043,6 +2079,36 @@ pub fn unrolled_prefix<const STRIDE: usize>(
         }
     }
     true
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
+#[test]
+fn expanded_pair_matches_dynamic_projection() {
+    extern crate std;
+    for width in [2, 64, 128] {
+        let blocks: std::vec::Vec<_> = (0..9 * width)
+            .map(|i| Block {
+                scale: [1u16,0x8001,0,0xb500,0x3001,0x2fff,0x3456][i%7].to_le_bytes(),
+                values: core::array::from_fn(|k| (i * 37 + k * 13) as i8),
+            })
+            .collect();
+        let (x, w) = blocks.split_at(2 * width);
+        assert!(prepare_pair_scales::<true>(&x[2..]).is_none());
+        let pair = [prepare_pair_scales::<true>(x).unwrap()];
+        let mut expected = [[17.; 6]; 7];
+        let mut actual = expected;
+        assert!(matvec_prefix::<2, 6>(w, x, &mut expected));
+        assert!(!pair_scale_prefix(&w[1..], &pair, &mut actual));
+        assert_eq!(actual, [[17.; 6]; 7]);
+        assert!(pair_scale_prefix(w, &pair, &mut actual));
+        assert_eq!(actual.map(|r| r.map(f32::to_bits)), expected.map(|r| r.map(f32::to_bits)));
+    }
 }
 
 // Use unsigned |weight| and move its sign onto the signed activation.
