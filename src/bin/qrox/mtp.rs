@@ -35,6 +35,7 @@ pub(super) struct ChainGate {
     streak: u8,
     misses: u8,
     pair: bool,
+    confident: bool,
 }
 
 impl ChainGate {
@@ -48,7 +49,26 @@ impl ChainGate {
         }
     }
 
-    pub fn verified(&mut self, pos: usize, depth: usize, matched: usize) {
+    // An exceptionally confident verified singleton can skip the pair
+    // probe, but only if the next draft also has high prefix mass.
+    pub fn plan(&self, pos: usize, max: usize, mut policy: Confidence) -> (usize, Confidence) {
+        if self.next == pos && self.confident && self.misses == 0 && policy.tail_enabled()
+            && policy.second_pct == 0 && !policy.compact_tail
+        {
+            policy.extend = policy.extend.max(0.99);
+            (max, policy)
+        } else {
+            (self.limit(pos, max), policy)
+        }
+    }
+
+    pub fn observe(&mut self, pos: usize, depth: usize, matched: usize, score: Option<f32>) {
+        self.verified(pos, depth, matched);
+        self.confident = depth == 1 && matched == 1 && !self.pair
+            && score.is_some_and(|p| (0.9999..=1.).contains(&p));
+    }
+
+    fn verified(&mut self, pos: usize, depth: usize, matched: usize) {
         if self.next != pos || depth == 0 {
             *self = Self::default();
         }
@@ -72,6 +92,28 @@ impl ChainGate {
             }
         }
     }
+}
+
+#[test]
+fn chain_shortcut_needs_a_verified_hit_and_a_second_confident_prefix() {
+    let policy = Confidence::new(0, 55, 75, 75).unwrap();
+    let mut gate = ChainGate::default();
+    for p in [None, Some(0.999), Some(f32::NAN)] {
+        gate.observe(0, 1, 1, p);
+        assert_eq!(gate.plan(2, 5, policy).0, 1);
+    }
+    gate.observe(0, 1, 1, Some(1.));
+    assert_eq!(gate.plan(3, 5, policy).0, 1);
+    assert_eq!(gate.plan(2, 1, policy).0, 1);
+    let (limit, next) = gate.plan(2, 5, policy);
+    assert_eq!(limit, 5);
+    assert_eq!(next.conditional(0, 1., 0.98), (false, false));
+    assert_eq!(next.conditional(0, 1., 0.995), (false, true));
+    gate.observe(2, 4, 1, Some(1.));
+    gate.observe(4, 1, 1, Some(1.));
+    assert_eq!(gate.plan(6, 5, policy).0, 1);
+    gate.observe(9, 1, 0, Some(1.));
+    assert_eq!(gate.plan(10, 5, policy).0, 1);
 }
 
 #[test]

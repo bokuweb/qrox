@@ -274,6 +274,7 @@ struct Execution {
     mtp_draft_run: bool,
     adaptive_mtp: bool,
     mtp_chain_gate: bool,
+    mtp_chain_fast: bool,
     mtp_backoff: bool,
     mtp_flex: bool,
     mtp_first_window: bool,
@@ -1383,6 +1384,7 @@ pub fn run(
     let pair_bands = flags("QROX_MTP_PAIR_BANDS", "0")?;
     let flex = flags("QROX_MTP_FLEX", "0")?;
     let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
+    let chain_fast = flags("QROX_MTP_CHAIN_FAST", "0")?;
     let chain_gate = flags("QROX_MTP_CHAIN_GATE", "0")?;
     let mtp_backoff = flags("QROX_MTP_BACKOFF", "0")?;
     let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
@@ -2228,6 +2230,11 @@ pub fn run(
         let backoff = mtp_backoff[round % mtp_backoff.len()];
         let cost_guard = mtp_cost_guard[round % mtp_cost_guard.len()];
         let mtp_chain_gate = chain_gate[round % chain_gate.len()];
+        let mtp_chain_fast = chain_fast[round % chain_fast.len()];
+        if mtp_chain_fast {
+            if !mtp_chain_gate { return Err(invalid()); }
+            println!("mtp_chain_fast=true");
+        }
         if mtp_chain_gate {
             if mtp < 2 || backoff || adaptive_mtp[round % adaptive_mtp.len()] || mtp_expert_guard {
                 return Err(invalid());
@@ -2353,6 +2360,7 @@ pub fn run(
             mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
             mtp_draft_run: mtp_draft_run[round % mtp_draft_run.len()],
             mtp_chain_gate,
+            mtp_chain_fast,
             mtp_backoff: backoff,
             mtp_flex,
             mtp_first_window,
@@ -8918,17 +8926,19 @@ impl Model {
                                 } else {
                                     first_window.choose(base, &mtp_by_depth[0], execution.mtp_weak_window)
                                 };
+                                let cap = mtp_limit.min(remaining - 1);
+                                let (depth, policy) = if execution.mtp_chain_gate {
+                                    chain_gate.plan(pos, cap, policy)
+                                } else {
+                                    (cap, policy)
+                                };
                                 state.propose(
                                     weights,
                                     self,
                                     r,
                                     &seq[0],
                                     pos,
-                                    if execution.mtp_chain_gate {
-                                        chain_gate.limit(pos, mtp_limit.min(remaining - 1))
-                                    } else {
-                                        mtp_limit.min(remaining - 1)
-                                    },
+                                    depth,
                                     policy
                                         .raise_first(if execution.mtp_novel_floor
                                             && matches!(self.mtp_coarse.as_ref(),
@@ -8940,7 +8950,7 @@ impl Model {
                                         } else { 0. })
                                         .raise_first(rejection.take_floor(execution.mtp_reject_pct)),
                                     None,
-                                    (trace || track_first || execution.mtp_pair_bands || traffic.is_some()).then_some(&mut first_score),
+                                    (trace || track_first || execution.mtp_chain_fast || execution.mtp_pair_bands || traffic.is_some()).then_some(&mut first_score),
                                     execution.probe_head.then_some(&mut candidates),
                                     execution.mtp_copy_wide,
                                     |seed| {
@@ -9914,7 +9924,8 @@ impl Model {
                     if !history_extended {
                         rejection.verified(mtp_depth, matched);
                         if execution.mtp_chain_gate {
-                            chain_gate.verified(pos - width, mtp_depth, matched);
+                            let score = first_score.filter(|_| execution.mtp_chain_fast).map(|(_, p)| p);
+                            chain_gate.observe(pos - width, mtp_depth, matched, score);
                         }
                         if execution.mtp_draft_run {
                             // pos already points past the padded verification batch.
