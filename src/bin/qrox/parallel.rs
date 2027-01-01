@@ -2594,6 +2594,11 @@ pub fn reject_prefix_with_candidates<const N: usize>(
     reject_tiles(w, x, draft, candidates, true, |tile, rows| q8::matvec_columns(tile, x, rows))
 }
 
+#[cfg(test)]
+thread_local! {
+    static LEGACY_CORRECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn reject_tiles<const N: usize>(
     w: &[Block],
     x: &[Block],
@@ -2654,6 +2659,23 @@ fn reject_tiles<const N: usize>(
     let packed = COMPACT_REJECT.get().then(|| {
         x[..width].iter().map(q8::Single::pack).collect::<Vec<_>>()
     });
+    // A probe has already proved a mismatch. There is no shared frontier
+    // left to update. Use the same compact kernel and reduce just column 0.
+    #[cfg(test)]
+    let direct = !LEGACY_CORRECTION.get();
+    #[cfg(not(test))]
+    let direct = true;
+    if let (true, 1, Some(input)) = (direct, initial, &packed) {
+        let [id] = winners::<1, 256>(w, width, |tile, rows| {
+            q8::single_rows::<4>(tile, input, rows.as_flattened_mut())
+        })?;
+        if id == draft[0] {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let mut ids = [0; N];
+        ids[0] = id;
+        return Ok((ids, count * (N - 1)));
+    }
     let live = AtomicUsize::new(initial);
     let skipped = AtomicUsize::new(0);
     const TILE: usize = 256;
@@ -3492,5 +3514,39 @@ fn profile_cross_reject() {
             });
             println!("cross_reject mismatch={} baseline_us={before} cross_us={after}", first == 0);
         }
+    });
+}
+
+#[test]
+#[ignore]
+fn profile_compact_reject_pair() {
+    const ROWS: usize = 248320;
+    let block = |v| Block { scale: 0x3c00u16.to_le_bytes(), values: [v; 32] };
+    let mut w = vec![block(0); ROWS * 64];
+    w[(ROWS - 2) * 64..].fill(block(1));
+    w[(ROWS - 1) * 64..].fill(block(2));
+    let x = [block(1); 2 * 64];
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    pool.install(|| {
+        let old = COMPACT_REJECT.replace(true);
+        let mut samples = [Vec::new(), Vec::new()];
+        for k in 0..32 {
+            let mode = [0, 1, 1, 0][k % 4];
+            LEGACY_CORRECTION.set(mode == 0);
+            let start = std::time::Instant::now();
+            let result = reject_pair_with_candidates(&w, &x, 0, &[ROWS - 2]).unwrap();
+            let elapsed = start.elapsed().as_micros();
+            assert_eq!(result, ([(ROWS - 1) as u64, 0], ROWS));
+            if k >= 8 {
+                samples[mode].push(elapsed);
+            }
+        }
+        LEGACY_CORRECTION.set(false);
+        COMPACT_REJECT.set(old);
+        let [legacy, direct] = samples.map(|mut v| {
+            v.sort_unstable();
+            (v[5] + v[6]) / 2
+        });
+        println!("compact_reject_pair legacy_us={legacy} direct_us={direct}");
     });
 }
