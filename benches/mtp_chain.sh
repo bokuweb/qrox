@@ -56,4 +56,5 @@ END {
         printf "pair=%d base_tps=%s fast_tps=%s ratio=%.4f base_major=%s fast_major=%s\n", i/2-1, rate[a], rate[b], rate[b]/rate[a], (a in faults ? faults[a] : "unknown"), (b in faults ? faults[b] : "unknown")
     }
 }' "$log"
+awk -f benches/mtp_outcomes.awk "$log"
 bash benches/check_greedy.sh "$log"
