@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Compare max-2, max-5, relaxed max-5, and the same relaxed policy with gating.
+# Compare draft lengths and gating, or isolate one gated setting with
+# QROX_COMPARE_CHAIN_FAST=1 or QROX_COMPARE_CHAIN_FLOOR=1.
 set -euo pipefail
 model=${1:?first GGUF shard}
 prompt=${2:?prompt ID file}
@@ -14,8 +15,15 @@ export QROX_MTP_DRAFT=2,2,5,5,5 QROX_MTP_PREFIX_PCT=95,95,95,75,75
 export QROX_MTP_KEEP_PCT=80,80,80,55,55 QROX_MTP_DEEP_KEEP_PCT=0,0,0,75,75
 export QROX_MTP_CHAIN_GATE=0,0,0,0,1 QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
 fast=${QROX_COMPARE_CHAIN_FAST:-0}
-[[ $fast == 0 || $fast == 1 ]]
-if [[ $fast == 1 ]]; then
+floor=${QROX_COMPARE_CHAIN_FLOOR:-0}
+[[ $fast$floor == 00 || $fast$floor == 10 || $fast$floor == 01 ]] || exit 2
+if [[ $floor == 1 ]]; then
+    # Warm up once, then reverse the order to balance thermal drift.
+    export QROX_THREADS=$threads,$threads,$threads,$threads,$threads,$threads,$threads
+    export QROX_MTP_DRAFT=5 QROX_MTP_PREFIX_PCT=75 QROX_MTP_KEEP_PCT=55
+    export QROX_MTP_DEEP_KEEP_PCT=75 QROX_MTP_CHAIN_GATE=1 QROX_MTP_CHAIN_FAST=0
+    export QROX_MTP_FIRST_PCT=0,0,40,60,60,40,0
+elif [[ $fast == 1 ]]; then
     # Warm up both policies, then ABBA and BAAB at equal confidence.
     export QROX_THREADS=$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads,$threads
     export QROX_MTP_DRAFT=5 QROX_MTP_PREFIX_PCT=75 QROX_MTP_KEEP_PCT=55
@@ -29,14 +37,54 @@ export QROX_DRAFT_TRACE=1
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
-awk -v fast="$fast" '
-BEGIN { split(ENVIRON["QROX_MTP_CHAIN_FAST"], modes, ","); rounds=fast ? 11 : 5 }
+if [[ $floor == 1 ]]; then
+    awk -f benches/mtp_first_stats.awk "$log" >/dev/null
+fi
+awk -v fast="$fast" -v sweep="$floor" '
+BEGIN { split(ENVIRON["QROX_MTP_CHAIN_FAST"], modes, ","); split(ENVIRON["QROX_MTP_FIRST_PCT"], floors, ","); rounds=sweep ? 7 : fast ? 11 : 5 }
 /^mtp_chain_fast=true$/ { quick++; if (!modes[n+1] || active[n+1]++) bad=1 }
-fast && /^usage=decode / {
+(fast || sweep) && /^usage=decode / {
     for (i=1;i<=NF;i++) if ($i ~ /^major=/) faults[n+1]=substr($i,7)
 }
-fast && /^threads=/ {
+(fast || sweep) && /^threads=/ {
     for (i=1;i<=NF;i++) if ($i ~ /^per_seq_tps=/) rate[n+1]=substr($i,13)
+}
+sweep && /^mtp_first_pct=/ {
+    if (++seen!=n+1 || $0!="mtp_first_pct=" floors[seen]) bad=1
+}
+sweep && /^mtp_first_score=/ && $2=="bypass=1" {
+    skipped++
+    correct+=($3=="hit=1")
+}
+sweep && /^mtp_first_bypassed=/ {
+    if (++reports!=n+1 || $0!="mtp_first_bypassed=" (skipped+0)) bad=1
+}
+sweep && /^mtp_routes=/ {
+    if ($3 !~ /^kept=[1-6]$/ || $4 !~ /^row_bytes=[1-9][0-9]*$/ ||
+        $5 !~ /^unique_bytes=[1-9][0-9]*$/) bad=1
+    if (row && row!=substr($4,11)+0) bad=1
+    row=substr($4,11)+0
+    kept+=substr($3,6)
+    bytes+=substr($5,14)
+    calls++
+}
+sweep && /^mtp_expert_traffic_calls=/ {
+    if (++traffic!=n+1 || $1!="mtp_expert_traffic_calls=" (calls+0) ||
+        $2!="unique_bytes=" sprintf("%.0f",bytes) ||
+        $3!="suffix_bytes=" sprintf("%.0f",bytes-calls*row)) bad=1
+}
+sweep && /^mtp_committed=/ {
+    if (++commits!=n+1 || $1!="mtp_committed=" (kept+0) || $2!="mtp_replayed=0") bad=1
+}
+sweep && /^seq=0 ids=/ {
+    # Prefill emitted the first token. Include bypasses and any scalar tail.
+    scalar=ENVIRON["QROX_PREDICT"]-1-kept
+    if (!row || scalar<skipped || commits!=n+1 || traffic!=n+1 || reports!=n+1) bad=1
+    printf "floor_work=%d target_calls=%d scalar=%d decode_expert_bytes=%.0f\n", n+1, calls+scalar, scalar, bytes+row*scalar
+    calls=kept=bytes=row=0
+    if (rate[n+1]+0<=0 || !(n+1 in faults)) bad=1
+    printf "floor_round=%d pct=%d skipped=%d correct_skipped=%d tps=%s major=%s\n", n+1, floors[n+1], skipped, correct, rate[n+1], faults[n+1]
+    skipped=correct=0
 }
 /^mtp_live_run=true$/ { live++ }
 /^seq=0 ids=/ {
@@ -46,8 +94,8 @@ fast && /^threads=/ {
 /^mtp_chain_gate=true$/ { enabled++; at=n+1 }
 /^(threads=|decode_live=|mtp_skipped_inputs=|mtp_depth=|mtp_expert_traffic_calls=)/ { print }
 END {
-    if (live != 1 || n != rounds || enabled != (fast ? rounds : 1) || quick != (fast ? 5 : 0) || at != rounds || bad) {
-        print "missing live schedule or rounds, unexpected gate setting or divergent token IDs" > "/dev/stderr"
+    if (live != 1 || n != rounds || enabled != ((fast || sweep) ? rounds : 1) || (sweep && (seen!=rounds || reports!=rounds)) || quick != (fast ? 5 : 0) || at != rounds || bad) {
+        print "inconsistent live rounds, profile counters, gate settings or token IDs" > "/dev/stderr"
         exit 1
     }
     if (fast) for (i=4;i<=rounds;i+=2) {
