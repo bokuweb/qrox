@@ -1850,6 +1850,65 @@ pub fn pair_prefix_sign_rows<const R: usize>(
     target_feature = "f16c",
     target_feature = "fma"
 ))]
+/// Two adjacent output rows per ZMM. Keep each half in the same
+/// eight-lane accumulation order as the original two-column projection.
+pub fn pair_prefix_wide(matrix: &[Block], inputs: &[Block], out: &mut [[f32; 6]]) -> bool {
+    use core::arch::x86_64::*;
+    let n = inputs.len() / 2;
+    if n == 0 || inputs.len() != 2 * n || n.checked_mul(out.len()) != Some(matrix.len()) {
+        return false;
+    }
+    let (a, b) = inputs.split_at(n);
+    let mut rows = out.chunks_exact_mut(2);
+    let mut weights = matrix;
+    for dst in rows.by_ref() {
+        let (tile, rest) = weights.split_at(2 * n);
+        weights = rest;
+        let (lo, hi) = tile.split_at(n);
+        // SAFETY: each unaligned load reads one complete 32-byte values field.
+        unsafe {
+            let mut acc = [_mm512_setzero_ps(); 2];
+            let bias = _mm512_set1_epi8(-128);
+            let zero = _mm512_setzero_si512();
+            for ((l, h), (x, y)) in lo.iter().zip(hi).zip(a.iter().zip(b)) {
+                let load = |v: &Block| _mm256_loadu_si256(v.values.as_ptr().cast());
+                let w = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(load(l)), load(h));
+                let correction = _mm512_sub_epi32(zero, _mm512_dpbusd_epi32(zero, bias, w));
+                let scales = _mm512_mask_blend_ps(
+                    0xff00,
+                    _mm512_set1_ps(l.factor()),
+                    _mm512_set1_ps(h.factor()),
+                );
+                for (v, sum) in [x, y].into_iter().zip(&mut acc) {
+                    let bytes = _mm512_xor_si512(_mm512_broadcast_i64x4(load(v)), bias);
+                    let dot = _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(correction, bytes, w));
+                    let d = _mm512_mul_ps(scales, _mm512_set1_ps(v.factor()));
+                    *sum = _mm512_fmadd_ps(dot, d, *sum);
+                }
+            }
+            for (c, sum) in acc.into_iter().enumerate() {
+                let halves = [
+                    _mm512_castps512_ps256(sum),
+                    _mm256_castsi256_ps(_mm512_extracti64x4_epi64::<1>(_mm512_castps_si512(sum))),
+                ];
+                for (d, v) in dst.iter_mut().zip(halves) {
+                    let a = _mm_add_ps(_mm256_extractf128_ps::<1>(v), _mm256_castps256_ps128(v));
+                    let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+                    d[c] = _mm_cvtss_f32(_mm_add_ss(b, _mm_movehdup_ps(b)));
+                }
+            }
+        }
+    }
+    matvec_prefix::<2, 6>(weights, inputs, rows.into_remainder())
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512vnni",
+    target_feature = "avx512vl",
+    target_feature = "f16c",
+    target_feature = "fma"
+))]
 fn pair_rows_impl<const R: usize, const SIGN: bool>(
     matrix: &[Block],
     inputs: &[Block],
@@ -2172,6 +2231,7 @@ mod tests {
         for kernel in [
             pair_prefix_sign,
             pair_prefix_prefetch,
+            pair_prefix_wide,
             pair_prefix_rows::<2>,
             pair_prefix_rows::<4>,
             pair_prefix_sign_rows::<2>,
