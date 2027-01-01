@@ -3733,3 +3733,36 @@ rounds made 24,260 aligned calls each, controls made zero. MTP accepted
 The 0.32% decode difference is inconclusive. Keep disabled. This is
 a synthetic qrox comparison. It gives no measured c8a speedup over
 llama.cpp. Dispatch is included in target time.
+
+### GDNの入出力を分けた2列投機検証
+
+[EPYC 9V45での単一スレッド合成測定](https://github.com/bokuweb/qrox/actions/runs/53150721553/attempts/2)。
+`pair_planes=true` で実行。Q8入力2列の変換込み、3回のビット一致確認後に
+順序を循環させて21回ずつ測定した中央値（µs）。重みの再利用があるため
+実モデルのメモリ帯域や生成速度には換算できない。
+
+| 射影 | 通常 | 72バイト間隔 1/2/4行 | 係数分離・64バイト境界 1/2/4行 |
+| --- | ---: | ---: | ---: |
+| QKVZ 2048→12288 | 1020 | 1010 / 1384 / 1558 | 2155 / 2374 / 2024 |
+| 出力 4096→2048 | 322 | 366 / 184 / 177 | 789 / 457 / 284 |
+
+係数分離案は採用しない。`QROX_GDN_PAIR_ROWS=184` は2列の出力射影だけで
+既存の4行同時計算を使う。BAとQKVZは通常経路を維持する。
+
+[4スレッドの合成生成](https://github.com/bokuweb/qrox/actions/runs/53150971172)
+では逆転した。EPYC 9V45、混合Expert、入力41、出力112、単独生成。
+ウォームアップ1回の後、ABBA BAABで各4回の中央値。9回の出力IDは一致し、
+MTP採択は44/67。qroxの通常経路を対照とした。
+
+| 指標 | 通常 | 出力だけ4行 |
+| --- | ---: | ---: |
+| 生成 tok/s | 17.592 | 17.134 |
+| GDN入力 ms | 1050.25 | 1067.03 |
+| GDN出力 ms | 365.10 | 459.93 |
+| 本体検証 ms | 5019.61 | 5165.76 |
+| logits ms | 728.42 | 733.08 |
+| 復元 ms | 48.79 | 49.34 |
+
+出力射影が26%長くなり、生成が2.6%低下したため184は撤回した。
+再現時はコミット `422bc7e` で `sign_rows=184 mixed_experts=true`。
+単体測定用の `pair_planes` は残した。c8aの実モデル比較は未測定。

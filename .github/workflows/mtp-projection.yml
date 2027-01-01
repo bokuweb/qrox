@@ -19,9 +19,9 @@ on:
         type: boolean
         default: false
       sign_rows:
-        description: AMD GDN pair kernel (11 packed signed, 12/14 signed VNNI, 32 next-row prefetch, 184 compact output only, 524/534 eight rows with separate/grouped scales, 544 fixed stride)
+        description: AMD GDN pair kernel (11 packed signed, 12/14 signed VNNI, 32 next-row prefetch, 524/534 eight rows with separate/grouped scales, 544 fixed stride)
         type: choice
-        options: ['0', '11', '12', '14', '32', '184', '524', '534', '544']
+        options: ['0', '11', '12', '14', '32', '524', '534', '544']
         default: '0'
       join_ba:
         description: Overlap the two-position BA and QKVZ projections

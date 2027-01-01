@@ -1340,9 +1340,7 @@ pub fn project_prefix(w: &[Block], x: &[Block], out: &mut [[f32; 6]], live: usiz
                 return;
             }
             91 => q8::matvec_prefix::<2, 6>,
-            // Mode 184 keeps BA and QKVZ raw. Only test four-row ZMM on GDN output.
-            184 if (width, out.len()) != (128, 2048) => q8::matvec_prefix::<2, 6>,
-            layout @ (71 | 72 | 74 | 81 | 82 | 84 | 184) => {
+            layout @ (71 | 72 | 74 | 81 | 82 | 84) => {
                 let packed: Vec<_> = q8::packed::compact_pair(inputs).collect();
                 let kernel = match layout {
                     71 => q8::packed::compact_prefix::<1>,
