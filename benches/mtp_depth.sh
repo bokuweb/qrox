@@ -135,18 +135,23 @@ case ${QROX_COMPARE_MTP_ROUTER:-0} in
         ;;
     *) exit 2 ;;
 esac
-if [[ ${QROX_COMPARE_MTP_COPY:-0} =~ ^[12]$ ]]; then
+if [[ ${QROX_COMPARE_MTP_COPY:-0} =~ ^[123]$ ]]; then
     [[ $expected == 6 ]] || exit 2
     expected=8
     export QROX_MTP_DRAFT=0,5,5,5,5,5,5,5,5
     export QROX_MTP_FIRST_PCT=0 QROX_MTP_PREFIX_PCT=0 QROX_MTP_KEEP_PCT=0
     export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4
     export QROX_MTP_COPY_MIN=0,0,1,1,0,1,0,0,1 QROX_MTP_COPY_WIDE=0
-    if [[ $QROX_COMPARE_MTP_COPY == 2 ]]; then
+    export QROX_MTP_PLAN_FIRST=0
+    if [[ $QROX_COMPARE_MTP_COPY != 1 ]]; then
         export QROX_MTP_DRAFT=0,2,2,2,2,2,2,2,2
         export QROX_MTP_PREFIX_PCT=0,95,95,95,95,95,95,95,95
         export QROX_MTP_KEEP_PCT=0,80,80,80,80,80,80,80,80
         export QROX_MTP_COPY_WIDE=0,0,1,1,0,1,0,0,1
+        if [[ $QROX_COMPARE_MTP_COPY == 3 ]]; then
+            export QROX_MTP_PLAN_FIRST=$QROX_MTP_COPY_WIDE
+            export QROX_MTP_COPY_MIN=0,1,1,1,1,1,1,1,1 QROX_MTP_COPY_WIDE=0,1,1,1,1,1,1,1,1
+        fi
     fi
 fi
 if [[ ${QROX_COMPARE_MTP_QUEUE:-0} != 0 || ${QROX_COMPARE_REUSE_MIX:-0} == 1 ]]; then
@@ -303,7 +308,7 @@ check == 5 && /^mtp_calls=/ {
     split($3, ts, "=")
     split($4, td, "=")
     if (td[2]+0 > ts[2]+0 || ts[2]+0 > tu[2]+0 || tc[2]+0 <= 0) bad = 1
-    if ((copy_mode || check == 6) && tc[2]+0 != neural_calls[2]+0) bad = 1
+    if ((copy_mode || check == 6) && tc[2]+0 != neural_calls[2]+direct_calls) bad = 1
     traffic = tc[2]+0
     unique = tu[2]+0
 }
@@ -341,13 +346,21 @@ inputs && /^mtp_skipped_inputs=/ {
     trims++
 }
 copy_mode && /^mtp_copy_wide=/ {
-    wide = copy_mode == 2 && (runs == 2 || runs == 3 || runs == 5 || runs == 8)
+    test_round = runs == 2 || runs == 3 || runs == 5 || runs == 8
+    wide = copy_mode == 3 ? runs > 0 : (copy_mode == 2 && test_round)
     if ($1 != "mtp_copy_wide=" (wide ? "true" : "false")) bad = 1
     modes_seen++
 }
+copy_mode && /^mtp_plan_first=/ {
+    active = copy_mode == 3 && test_round
+    split($2, dcalls, "=")
+    direct_calls = dcalls[2]+0
+    if ($1 != "mtp_plan_first=" (active ? "true" : "false") || (!active && direct_calls)) bad = 1
+    plan_reports++
+}
 /^mtp_copy_min=/ {
     if (copy_mode) {
-        if (runs != 2 && runs != 3 && runs != 5 && runs != 8) bad = 1
+        if (copy_mode == 3 ? !runs : !test_round) bad = 1
         split($(NF-1), proposed_copy, "=")
         split($NF, accepted_copy, "=")
         if (accepted_copy[2]+0 > proposed_copy[2]+0) bad = 1
@@ -356,7 +369,7 @@ copy_mode && /^mtp_copy_wide=/ {
 }
 /^threads=/ { runs++ }
 END {
-    if (copy_mode && (copies != 4 || modes_seen != 9)) exit 1
+    if (copy_mode && (copies != (copy_mode == 3 ? 8 : 4) || plan_reports != copies || modes_seen != 9)) exit 1
     if (reuse && hits != 4) exit 1
     if (queue && (policies != 9 || dispatches != 8)) exit 1
     if (rows && (prefixes != 8 || expansions != 8 || reduced != 4)) exit 1
@@ -369,4 +382,4 @@ END {
     if (traffic || layers || n != 9 || runs != 9 || reports != expected || (check && (kc != 9 || pc != 9)) || bad) exit 1
 }
 ' "$log" || { echo "incomplete profile or greedy ID mismatch" >&2; exit 1; }
-grep -E '^(mtp_expert_traffic_calls=|mtp_expert_width=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"
+grep -E '^(mtp_expert_traffic_calls=|mtp_expert_width=|mix_reuse_hits=|blocks=|mtp_expanded_steps=|mtp_queue_local=|mtp_expert_split=|mtp_join=|mtp_plan_first=|mtp_copy_wide=|mtp_copy_min=|mtp_coarse_prefix_rows=|mtp_head_rows=|mtp_skipped_residuals=|live_mix=|head_mix_calls=|mtp_skipped_inputs=|mtp_first_pct=|mtp_prefix_pct=|mtp_deep_keep_pct=|mtp_keep_pct=|mtp_draft=|usage=decode |mtp_tail_skips=|mtp_tail_pruned=|mtp_calls=|mtp_depth=|mtp_outcome=|mtp_committed=|mtp_bypass_proposal_ms=|threads=)' "$log"

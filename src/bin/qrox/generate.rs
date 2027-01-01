@@ -255,6 +255,7 @@ struct Execution {
     mtp_copy_min: usize,
     mtp_copy_wide: bool,
     mtp_copy_history: bool,
+    mtp_plan_first: bool,
     mtp_short_key: bool,
     mtp_record: bool,
     cold_guard: bool,
@@ -1154,6 +1155,7 @@ pub fn run(
     let first_pct = percentages("QROX_MTP_FIRST_PCT")?;
     let mtp_tail_pause = flags("QROX_MTP_TAIL_PAUSE", "0")?;
     let mtp_end = flags("QROX_MTP_END", "0")?;
+    let plan_first = flags("QROX_MTP_PLAN_FIRST", "0")?;
     let copy_history = flags("QROX_MTP_COPY_HISTORY", "0")?;
     let copy_wide = flags("QROX_MTP_COPY_WIDE", "0")?;
     let copy_min = percentages("QROX_MTP_COPY_MIN")?;
@@ -1893,7 +1895,9 @@ pub fn run(
         let mtp_copy_min = usize::from(copy_min[round % copy_min.len()]);
         let mtp_copy_wide = copy_wide[round % copy_wide.len()];
         let copy_limit = if mtp_copy_wide { 5 } else { mtp };
-        if (mtp_copy_wide && (mtp_copy_min == 0 || !matches!(mtp, 1 | 2)))
+        let mtp_plan_first = plan_first[round % plan_first.len()];
+        if (mtp_plan_first && !mtp_copy_wide)
+            || (mtp_copy_wide && (mtp_copy_min == 0 || !matches!(mtp, 1 | 2)))
             || (mtp_copy_min > 0 && (mtp_copy_min >= copy_limit || backoff || adaptive_mtp[round % adaptive_mtp.len()]))
         {
             return Err(invalid());
@@ -2039,6 +2043,7 @@ pub fn run(
             mtp_history_tail,
             mtp_copy_min,
             mtp_copy_wide,
+            mtp_plan_first,
             mtp_copy_history: copy_history[round % copy_history.len()],
             mtp_short_key,
             mtp_record: mtp_records[round % mtp_records.len()],
@@ -4569,6 +4574,53 @@ fn mtp_history_tail(row: &[u64], ids: &mut [u64; 5], limit: usize, short: bool) 
 // Leave one output slot for the target correction, even on a full hit.
 fn copy_window(wide: bool, depth: usize, remaining: usize) -> usize {
     (if wide { 5 } else { depth }).min(remaining.saturating_sub(1))
+}
+
+fn direct_panel(plan: &[u64], committed: &[u64], remaining: usize, min: usize) -> Option<([u64; 5], usize)> {
+    let rest = plan.strip_prefix(committed)?;
+    let n = rest.len().min(copy_window(true, 5, remaining));
+    // Require the same minimum panel length as a neural seed plus its tail.
+    if committed.is_empty() || n <= min {
+        return None;
+    }
+    let mut ids = [rest[n - 1]; 5];
+    ids[..n].copy_from_slice(&rest[..n]);
+    Some((ids, n))
+}
+
+#[test]
+fn direct_panel_needs_exact_prefix_and_room_for_correction() {
+    let plan = [1, 2, 3, 4, 5, 6, 7];
+    for row in [&[][..], &[9], &[1, 9], &plan[..6], &plan[..]] {
+        assert_eq!(direct_panel(&plan, row, 7, 1), None);
+    }
+    for remaining in 0..=8 {
+        let n = copy_window(true, 5, remaining);
+        for min in 1..=4 {
+            let panel = direct_panel(&plan, &[1], remaining, min);
+            assert_eq!(panel.is_some(), n > min);
+            if let Some((ids, used)) = panel {
+                assert_eq!(used, n);
+                assert_eq!(&ids[..n], &plan[1..=n]);
+                assert!(ids[n..].iter().all(|&id| id == plan[n]));
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_panel_stops_after_any_target_correction() {
+    let plan = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    for rejected in 0..5 {
+        let mut row = vec![1];
+        let (panel, n) = direct_panel(&plan, &row, 11, 1).unwrap();
+        row.extend_from_slice(&panel[..n]);
+        let mut target = plan[1..=6].to_vec();
+        target[rejected] = 42;
+        assert_eq!(commit_slice(&mut row, &target, n + 1), (rejected + 1, rejected));
+        assert_eq!(&row[1..], &target[..=rejected]);
+        assert!(direct_panel(&plan, &row, 11 - row.len(), 1).is_none());
+    }
 }
 
 fn copy_proposal(
@@ -7449,6 +7501,7 @@ impl Model {
         let mut bypass_draft = Duration::ZERO;
         let mut bypass_decode = Duration::ZERO;
         let mut mtp_record_hits = 0;
+        let mut direct_calls = 0usize;
         let mut copy_hits = [0usize; 4];
         let mut copied = 0;
         let mut copy_accepted = 0;
@@ -7872,42 +7925,56 @@ impl Model {
                             let begin = Instant::now();
                             candidates.clear();
                             let plan = examples[0].as_deref().or(mtp_plan.as_deref());
-                            let draft = state.propose(
-                                weights,
-                                self,
-                                r,
-                                &seq[0],
-                                pos,
-                                mtp_limit.min(remaining - 1),
-                                first_window.choose(execution.mtp_confidence, &mtp_by_depth[0], execution.mtp_weak_window),
-                                None,
-                                (trace || track_first).then_some(&mut first_score),
-                                execution.probe_head.then_some(&mut candidates),
-                                execution.mtp_copy_wide,
-                                |seed| {
-                                    // Repeated field labels can precede different values.
-                                    // Require an input example unless testing raw history.
-                                    if execution.mtp_copy_wide && plan.is_none() && !execution.mtp_copy_history {
-                                        return false;
-                                    }
-                                    copied_tail = copy_proposal(
-                                        plan,
-                                        &seq[0][..=pos],
-                                        prompt,
-                                        seed,
-                                        execution.mtp_copy_min,
-                                        copy_window(execution.mtp_copy_wide, mtp_limit, remaining),
-                                        execution.mtp_short_key,
-                                    );
-                                    copied_tail.is_some()
-                                },
-                            )?;
+                            // A complete example prefix can supply the whole speculative
+                            // panel. record() retains residuals for advance() on fallback.
+                            if execution.mtp_plan_first {
+                                copied_tail = plan.and_then(|plan| direct_panel(
+                                    plan, &seq[0][prompt..=pos], remaining, execution.mtp_copy_min,
+                                ));
+                            }
+                            let draft = if let Some((ids, _)) = copied_tail {
+                                direct_calls += 1;
+                                Some((ids, 0))
+                            } else {
+                                state.propose(
+                                    weights,
+                                    self,
+                                    r,
+                                    &seq[0],
+                                    pos,
+                                    mtp_limit.min(remaining - 1),
+                                    first_window.choose(execution.mtp_confidence, &mtp_by_depth[0], execution.mtp_weak_window),
+                                    None,
+                                    (trace || track_first).then_some(&mut first_score),
+                                    execution.probe_head.then_some(&mut candidates),
+                                    execution.mtp_copy_wide,
+                                    |seed| {
+                                        // Repeated field labels can precede different values.
+                                        // Require an input example unless testing raw history.
+                                        if execution.mtp_copy_wide && plan.is_none() && !execution.mtp_copy_history {
+                                            return false;
+                                        }
+                                        copied_tail = copy_proposal(
+                                            plan,
+                                            &seq[0][..=pos],
+                                            prompt,
+                                            seed,
+                                            execution.mtp_copy_min,
+                                            copy_window(execution.mtp_copy_wide, mtp_limit, remaining),
+                                            execution.mtp_short_key,
+                                        );
+                                        copied_tail.is_some()
+                                    },
+                                )?
+                            };
                             let proposal = draft.map(|(mut ids, used)| {
                                 mtp_end_calls += usize::from(end_pass);
                                 mtp_depth = used;
                                 if let Some((guess, n)) = copied_tail {
                                     scored_depth = used;
-                                    copy_hits[used - 1] += 1;
+                                    if used > 0 {
+                                        copy_hits[used - 1] += 1;
+                                    }
                                     copied += n - used;
                                     ids = guess;
                                     mtp_depth = n;
@@ -9065,6 +9132,7 @@ impl Model {
             println!("mtp_bypass_proposal_ms={:.2} mtp_bypass_decode_ms={:.2}", ms(bypass_draft), ms(bypass_decode));
             println!("mtp_end={mtp_end} calls={mtp_end_calls}");
             if execution.mtp_copy_min > 0 {
+                println!("mtp_plan_first={} direct_calls={direct_calls}", execution.mtp_plan_first);
                 println!("mtp_copy_min={} hits_by_depth={copy_hits:?} copied={copied} accepted={copy_accepted}", execution.mtp_copy_min);
             }
             if trace {
