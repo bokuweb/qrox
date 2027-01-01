@@ -1055,6 +1055,10 @@ pub fn run(
         if short_head_default { "1" } else { "0" },
     )?;
     let probe_head = flags("QROX_MTP_PROBE_HEAD", "0")?;
+    let compact_reject = flags("QROX_MTP_COMPACT_REJECT", "0")?;
+    if compact_reject.contains(&true) && !NATIVE_VNNI {
+        return Err(invalid());
+    }
     let reject_head = flags("QROX_MTP_REJECT_HEAD", "0")?;
     let flash_reject = flags("QROX_DFLASH_REJECT_HEAD", "0")?;
     let pair_head = match std::env::var("QROX_MTP_PAIR_HEAD").as_deref() {
@@ -1841,6 +1845,7 @@ pub fn run(
             gdn::REG_ROWS.set(reg);
             crate::parallel::SINGLE_PAIRS.set(pairs8);
             crate::parallel::GROUP_SCALES.set(group_scales);
+            crate::parallel::COMPACT_REJECT.set(compact_reject[round % compact_reject.len()]);
             crate::parallel::PACK_SINGLE.set(pack_single);
             crate::parallel::SINGLE_ROWS.set(single);
             crate::parallel::VERIFY_ROWS.set(score_rows);
@@ -1867,6 +1872,7 @@ pub fn run(
         let draft36 = adaptive || (!six && draft36[round % draft36.len()]);
         let mtp = mtp_draft[round % mtp_draft.len()];
         let reject_head = reject_head[round % reject_head.len()];
+        println!("mtp_compact_reject={}", compact_reject[round % compact_reject.len()]);
         println!("mtp_draft={mtp}");
         let mtp_history_tail = history_tail[round % history_tail.len()];
         let mtp_short_key = short_key[round % short_key.len()];

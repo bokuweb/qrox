@@ -120,6 +120,7 @@ thread_local! {
     pub static Q8_TASKS: std::cell::Cell<usize> = const {std::cell::Cell::new(2)};
     pub static GROUP_SCALES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_PAIRS: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    pub static COMPACT_REJECT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static PACK_SINGLE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     pub static SINGLE_ROWS: std::cell::Cell<usize> = const {std::cell::Cell::new(4)};
     pub static GDN_ZMM4: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2573,6 +2574,11 @@ fn reject_tiles<const N: usize>(
             break;
         }
     }
+    // Once the first guess loses, only its correction can be committed.
+    // Pack before entering Rayon so all workers see the same input.
+    let packed = COMPACT_REJECT.get().then(|| {
+        x[..width].iter().map(q8::Single::pack).collect::<Vec<_>>()
+    });
     let live = AtomicUsize::new(initial);
     let skipped = AtomicUsize::new(0);
     const TILE: usize = 256;
@@ -2580,9 +2586,20 @@ fn reject_tiles<const N: usize>(
         let first = j * TILE;
         let len = TILE.min(count - first);
         let tile = &w[first * width..(first + len) * width];
+        let cols = live.load(Relaxed);
+        if let (1, Some(input)) = (cols, &packed) {
+            let mut scores = [[0.; 1]; TILE];
+            let scores = &mut scores[..len];
+            if !q8::single_rows::<4>(tile, input, scores.as_flattened_mut()) {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            skipped.fetch_add(len * (N - 1), Relaxed);
+            let mut next = best;
+            next[0] = check_rows([best[0]], first, scores)?[0];
+            return Ok(next);
+        }
         let mut rows = [[0.; N]; TILE];
         let rows = &mut rows[..len];
-        let cols = live.load(Relaxed);
         let ok = match cols {
             c if c == N => full(tile, rows),
             1 => q8::matvec_prefix::<1, N>(tile, &x[..width], rows),
@@ -2690,6 +2707,32 @@ fn reject_prefix_matches_all_first_mismatch_positions() {
         }
         EXPAND_Q8.set(expand);
         PACK_MIN_ROWS.set(old);
+    }
+}
+
+#[test]
+fn compact_reject_preserves_correction_and_ties() {
+    let mut seed = 137u32;
+    let mut block = || Block {
+        scale: 0x3801u16.to_le_bytes(),
+        values: std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as i8
+        }),
+    };
+    for width in [5, 64] {
+        let x: Vec<_> = (0..2 * width).map(|_| block()).collect();
+        let mut w: Vec<_> = (0..515 * width).map(|_| block()).collect();
+        w[514 * width..].copy_from_slice(&x[..width]);
+        let full = trimmed_greedy::<2>(&w, &x).unwrap();
+        assert_eq!(full[0], 514);
+        COMPACT_REJECT.set(true);
+        assert_eq!(reject_pair(&w, &x, 514).unwrap(), (full, 0));
+        assert_eq!(reject_pair_with_candidates(&w, &x, 0, &[514]).unwrap(), ([514, 0], 515));
+        w[width..2 * width].copy_from_slice(&x[..width]);
+        assert_eq!(reject_pair_with_candidates(&w, &x, 514, &[1]).unwrap(), ([1, 0], 515));
+        assert_eq!(reject_pair(&w, &x, 514).unwrap().0, [1, 0]);
+        COMPACT_REJECT.set(false);
     }
 }
 

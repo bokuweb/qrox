@@ -2,6 +2,10 @@ name: MTP shared token projection
 on:
   workflow_dispatch:
     inputs:
+      compact_reject:
+        description: Compare compact correction scoring after first-token rejection
+        type: boolean
+        default: false
       mixed_experts:
         description: Use synthetic Q6_K (88) and Q5_K (32) trunk expert tensors
         type: boolean
@@ -61,6 +65,15 @@ jobs:
         run: |
           if [[ "${{ inputs.shifted_draft }}" == true && "${{ inputs.low_window }}" != true ]]; then exit 2; fi
           lscpu | grep '^Model name'
+          if [[ "${{ inputs.compact_reject }}" == true ]]; then
+            [[ "$QROX_SIGN_MODE" == 0 && "${{ inputs.single_head }}" != true && "${{ inputs.low_window }}" != true && "${{ inputs.first_window }}" != true && "${{ inputs.single_window }}" != true && "${{ inputs.weak_window }}" != true && "${{ inputs.unroll_head }}" != true && "${{ inputs.join_ba }}" != true ]] || exit 2
+            if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
+              echo "::notice::Compact rejection requires AMD EPYC with AVX-512 VNNI"
+              exit 0
+            fi
+            cargo test --locked --release --bin qrox reject_
+            exit 0
+          fi
           if [[ "${{ inputs.single_head }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
               echo "::notice::Single-head timing requires AMD EPYC with AVX-512 VNNI"
@@ -114,7 +127,9 @@ jobs:
         if: ${{ !inputs.single_head }}
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
-            if [[ "$QROX_SIGN_MODE" != 0 ]]; then
+            if [[ "${{ inputs.compact_reject }}" == true ]]; then
+              export QROX_COMPARE_COMPACT_REJECT=1
+            elif [[ "$QROX_SIGN_MODE" != 0 ]]; then
               export QROX_COMPARE_SIGN_ROWS=1
             elif [[ "${{ inputs.join_ba }}" == true ]]; then
               export QROX_COMPARE_JOIN_BA=1
