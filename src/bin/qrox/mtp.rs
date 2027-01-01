@@ -24,6 +24,47 @@ pub(super) struct Confidence {
     extend: f32,
 }
 
+// Per sequence. Count scalar fallbacks too, so a weak patch cannot
+// permanently suppress speculation after the input becomes predictable.
+#[derive(Default)]
+pub(super) struct FirstWindow {
+    hits: u8,
+    seen: u8,
+}
+
+impl FirstWindow {
+    pub fn observe(&mut self, hit: bool) {
+        self.hits = (self.hits << 1) | u8::from(hit);
+        self.seen = self.seen.saturating_add(1);
+    }
+
+    pub fn adjust(&self, mut policy: Confidence) -> Confidence {
+        if self.seen >= 8 && self.hits.count_ones() <= 4 {
+            policy.first = policy.first.max(0.75);
+        }
+        policy
+    }
+}
+
+#[test]
+fn first_window_recovers_and_respects_manual_floor() {
+    let base = Confidence::new(0, 55, 95, 0).unwrap();
+    let mut history = FirstWindow::default();
+    for _ in 0..8 {
+        assert_eq!(history.adjust(base).first, 0.);
+        history.observe(false);
+    }
+    for _ in 0..5 {
+        let policy = history.adjust(base);
+        assert!(policy.thresholds(0, 0.74).0);
+        assert!(!policy.thresholds(0, 0.75).0);
+        assert_eq!(policy.thresholds(1, 0.60), base.thresholds(1, 0.60));
+        assert_eq!(history.adjust(Confidence::new(90, 55, 95, 0).unwrap()).first, 0.90);
+        history.observe(true);
+    }
+    assert_eq!(history.adjust(base).first, 0.);
+}
+
 impl Confidence {
     pub fn new(first: u8, keep: u8, extend: u8, deep: u8) -> io::Result<Self> {
         if deep > 100

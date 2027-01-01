@@ -247,6 +247,7 @@ struct Execution {
     mtp_tail_pause: bool,
     adaptive_mtp: bool,
     mtp_backoff: bool,
+    mtp_first_window: bool,
     mtp_cost_guard: bool,
     mtp_end: bool,
     mtp_history_tail: bool,
@@ -1149,6 +1150,7 @@ pub fn run(
     let mtp_records = flags("QROX_MTP_RECORD", "0")?;
     let short_key = flags("QROX_MTP_SHORT_KEY", "0")?;
     let mtp_cost_guard = flags("QROX_MTP_COST_GUARD", "0")?;
+    let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
     let mtp_backoff = flags("QROX_MTP_BACKOFF", "0")?;
     let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
     let mtp_coarse = match std::env::var("QROX_MTP_COARSE").as_deref() {
@@ -1883,6 +1885,7 @@ pub fn run(
         }
         let mtp_prefix_pct = prefix_pct[round % prefix_pct.len()];
         let mtp_keep_pct = keep_pct[round % keep_pct.len()];
+        let mtp_first_window = first_windows[round % first_windows.len()];
         let mtp_first_pct = first_pct[round % first_pct.len()];
         let mtp_deep_keep_pct = deep_keep_pct[round % deep_keep_pct.len()];
         let mtp_confidence = mtp::Confidence::new(
@@ -1891,7 +1894,8 @@ pub fn run(
             mtp_prefix_pct,
             mtp_deep_keep_pct,
         )?;
-        if (mtp_deep_keep_pct > 0 && mtp < 3)
+        if (mtp_first_window && mtp_prefix_pct == 0)
+            || (mtp_deep_keep_pct > 0 && mtp < 3)
             || (mtp_prefix_pct > 0 && mtp < 2)
             || ((mtp_prefix_pct > 0 || mtp_first_pct > 0)
                 && (mtp == 0
@@ -1906,10 +1910,12 @@ pub fn run(
         println!("mtp_deep_keep_pct={mtp_deep_keep_pct}");
         println!("mtp_keep_pct={mtp_keep_pct}");
         println!("mtp_first_pct={mtp_first_pct}");
+        println!("mtp_first_window={mtp_first_window}");
         let execution = Execution {
             mtp_confidence,
             mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
             mtp_backoff: backoff,
+            mtp_first_window,
             mtp_cost_guard: cost_guard,
             prune: prune_flags[round % prune_flags.len()],
             verify36: verify36[round % verify36.len()],
@@ -7467,6 +7473,7 @@ impl Model {
         let mut mtp_credit = 0u8;
         let mut backoff = MtpBackoff::default();
         let mut depth_cost = MtpCostGuard::default();
+        let mut first_window = mtp::FirstWindow::default();
         let mut mtp_limit = if execution.adaptive_mtp || execution.mtp_backoff {
             execution.mtp.min(1)
         } else {
@@ -7842,9 +7849,9 @@ impl Model {
                                 &seq[0],
                                 pos,
                                 mtp_limit.min(remaining - 1),
-                                execution.mtp_confidence,
+                                first_window.adjust(execution.mtp_confidence),
                                 None,
-                                trace.then_some(&mut first_score),
+                                (trace || execution.mtp_first_window).then_some(&mut first_score),
                                 execution.probe_head.then_some(&mut candidates),
                                 execution.mtp_copy_wide,
                                 |seed| {
@@ -8728,6 +8735,9 @@ impl Model {
                     if execution.mtp_backoff {
                         mtp_limit = backoff.observe(mtp_depth, matched, execution.mtp);
                     }
+                    if execution.mtp_first_window && first_score.is_some() {
+                        first_window.observe(matched > 0);
+                    }
                     accepted = accepted_before + matched;
                     if copied_tail.is_some() {
                         copy_accepted += matched.saturating_sub(scored_depth);
@@ -8957,7 +8967,12 @@ impl Model {
                 let elapsed = t.elapsed();
                 bypass_decode += elapsed;
                 if let Some((guess, score)) = first_score {
-                    report_first_score(score, true, guess == next[0], 1, proposal_elapsed + elapsed);
+                    if execution.mtp_first_window {
+                        first_window.observe(guess == next[0]);
+                    }
+                    if trace {
+                        report_first_score(score, true, guess == next[0], 1, proposal_elapsed + elapsed);
+                    }
                 }
             }
             if let Some(t) = clock {

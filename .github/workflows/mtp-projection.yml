@@ -1,6 +1,11 @@
 name: MTP shared token projection
 on:
   workflow_dispatch:
+    inputs:
+      first_window:
+        description: Compare online MTP confidence adjustment instead of shared projection
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -23,5 +28,10 @@ jobs:
       - name: Compare warmed single-sequence synthetic decode on AMD
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
-            MTP_PAIR=true MTP_YMM=true QROX_COMPARE_SHARE_TOKEN=1 bash benches/mtp_synthetic.sh
+            if [[ "${{ inputs.first_window }}" == true ]]; then
+              export QROX_COMPARE_FIRST_WINDOW=1
+            else
+              export QROX_COMPARE_SHARE_TOKEN=1
+            fi
+            MTP_PAIR=true MTP_YMM=true bash benches/mtp_synthetic.sh
           fi
