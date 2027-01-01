@@ -17,8 +17,31 @@ export QROX_DRAFT_TRACE=0 QROX_PROFILE_MTP_EXPERTS=0
 export QROX_MTP_DRAFT=2,0,2,2,2,2,0,2,0,2
 export QROX_MTP_PREFIX_PCT=95,0,95,95,95,95,0,95,0,95
 export QROX_MTP_KEEP_PCT=80,0,80,80,80,80,0,80,0,80
-export QROX_MTP_FIRST_PCT=0,0,0,60,0,60,0,60,0,0
+export QROX_DRAFT_EARLY=0 QROX_MTP_SAVINGS=0
+case ${QROX_FLOOR_MODE:-confidence} in
+    confidence)
+        export QROX_DRAFT_RATE=0 QROX_MTP_LOSS_PAUSE=0
+        export QROX_MTP_FIRST_PCT=0,0,0,60,0,60,0,60,0,0 ;;
+    pause)
+        [[ $QROX_PREDICT =~ ^[1-9][0-9]*$ && $QROX_PREDICT -ge 32 ]] || exit 2
+        export QROX_MTP_FIRST_PCT=0 QROX_DRAFT_RATE=1
+        export QROX_MTP_LOSS_PAUSE=0,0,0,1,0,1,0,1,0,0 ;;
+    *) exit 2 ;;
+esac
 "${QROX_BIN:-target/release/qrox}" "$model" --generate "$prompt" >"$log"
+if [[ ${QROX_FLOOR_MODE:-confidence} == pause ]]; then
+    # Reject silent fallbacks and misplaced flags, even if the IDs match.
+    awk '
+    /^mtp_draft=/ { draft = ($0 == "mtp_draft=2") }
+    /^draft_rate_pauses=/ { guard = 1 }
+    /^mtp_loss_pause=true / { loss = 1 }
+    /^threads=/ {
+        mode = substr("BABCBCACAB", ++n, 1)
+        if (draft != (mode != "A") || guard+0 != (mode != "A") || loss+0 != (mode == "C")) exit 1
+        draft = guard = loss = 0
+    }
+    END { if (n != 10) exit 1 }' "$log" || { echo "unexpected pause benchmark configuration" >&2; exit 1; }
+fi
 awk '/^seq=0 ids=/{if (++n==1) ids=$0; if (ids!=$0) bad=1}
 END {if (bad || n!=10) {print "incomplete run or output IDs diverged" > "/dev/stderr"; exit 1}}' "$log"
-grep -E '^(threads=|usage=decode|mtp_draft=|mtp_first_pct=|mtp_first_bypassed=|mtp_calls=|mtp_bypass_proposal_ms=|mtp_committed=)' "$log"
+grep -E '^(mtp_loss_pause=|draft_rate_pauses=|threads=|usage=decode|mtp_draft=|mtp_first_pct=|mtp_first_bypassed=|mtp_calls=|mtp_bypass_proposal_ms=|mtp_committed=)' "$log"

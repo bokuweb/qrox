@@ -81,6 +81,7 @@ fn report_faults(phase: &str) {
 // Compare wall time per committed token, including verification and cache repair.
 #[derive(Default)]
 struct DraftRate {
+    loss_pause: bool,
     bank_savings: bool,
     saved_ns: f64,
     spent_ns: f64,
@@ -135,7 +136,7 @@ impl DraftRate {
         // Do not let a timing spike veto a successful draft. Only cut
         // short a losing window with at most two commits per lane and
         // at least one full plain step of excess work.
-        let early = self.early
+        let early = (self.early || (self.loss_pause && self.batches == 2))
             && self.batches < 3
             && self.plain_ns > 0.
             && committed <= 2 * N
@@ -145,6 +146,7 @@ impl DraftRate {
         }
         let loss = self.verify_ns - self.plain_ns * self.tokens as f64;
         let slow = self.plain_ns > 0.0 && loss > self.saved_ns;
+        let uncovered = loss - self.saved_ns;
         if self.bank_savings {
             // At most one three-step window of plain work can pay for
             // later misses. A sustained slowdown must still trigger a pause.
@@ -159,6 +161,13 @@ impl DraftRate {
             self.pauses += 1;
             self.early_pauses += usize::from(early);
             self.backoff = (2 * self.backoff).clamp(if early { 24 } else { 12 }, 96);
+            if self.loss_pause {
+                // Price a losing window in scalar steps. Spread its uncovered
+                // cost over 20 times that work before probing again (5% target).
+                // Keep the existing ceiling so a later easy span gets a retry.
+                let rest = (20. * uncovered / (self.plain_ns * N as f64)).ceil() as usize;
+                self.backoff = self.backoff.max(rest.min(96));
+            }
             self.backoff
         } else {
             self.backoff = 0;
@@ -221,6 +230,7 @@ struct Execution {
     draft_overlap: bool,
     retry: bool,
     rate_guard: bool,
+    mtp_loss_pause: bool,
     early_rate: bool,
     mtp_savings: bool,
     margin_guard: bool,
@@ -1146,6 +1156,7 @@ pub fn run(
     let bridge = flags("QROX_DRAFT_BRIDGE", "0")?;
     let mtp_savings = flags("QROX_MTP_SAVINGS", "0")?;
     let early_rate = flags("QROX_DRAFT_EARLY", "0")?;
+    let loss_pause = flags("QROX_MTP_LOSS_PAUSE", "0")?;
     let rate_guard = flags("QROX_DRAFT_RATE", "0")?;
     let overlap = flags("QROX_DRAFT_OVERLAP", "0")?;
     let adaptive = flags("QROX_DRAFT_ADAPTIVE", "0")?;
@@ -2149,6 +2160,7 @@ pub fn run(
             bridge: learned && mtp == 0 && adaptive && bridge[round % bridge.len()],
             mtp_savings: mtp > 0 && mtp_savings[round % mtp_savings.len()],
             early_rate: early_rate[round % early_rate.len()],
+            mtp_loss_pause: mtp > 0 && loss_pause[round % loss_pause.len()],
             rate_guard: count >= 32 && rate_guard[round % rate_guard.len()],
             learned,
             mtp,
@@ -8002,6 +8014,7 @@ impl Model {
         let mut attempts = 0;
         let mut accepted = 0;
         let mut rate = DraftRate {
+            loss_pause: N == 1 && execution.mtp_loss_pause,
             early: execution.early_rate,
             bank_savings: execution.mtp_savings,
             ..Default::default()
@@ -9794,6 +9807,9 @@ impl Model {
         }
         if guard {
             println!("draft_rate_pauses={}", rate.pauses);
+            if rate.loss_pause {
+                println!("mtp_loss_pause=true early={} last_delay={}", rate.early_pauses, rate.backoff);
+            }
             if execution.mtp > 0 {
                 println!(
                     "mtp_savings={} covered_windows={} spent_ms={:.2} remaining_ms={:.2}",
@@ -10662,6 +10678,33 @@ fn example_variable_widths() {
             (4..=32).contains(&width).then_some(expected)
         );
     }
+}
+
+#[test]
+fn mtp_loss_pause_prices_only_uncovered_time() {
+    let mut rate = DraftRate {
+        loss_pause: true,
+        bank_savings: true,
+        ..Default::default()
+    };
+    let ms = Duration::from_millis;
+    rate.plain(1, ms(10));
+    // One good window earns 9 ms of credit.
+    for _ in 0..3 {
+        assert_eq!(rate.verify([2], ms(17)), 0);
+    }
+    assert_eq!(rate.saved_ns, 9e6);
+    // One outlier alone cannot cause a pause. After two attempts the
+    // uncovered cost is 20 ms or two scalar steps.
+    assert_eq!(rate.verify([1], ms(39)), 0);
+    assert_eq!(rate.scalar(1, ms(10), true), 40);
+    assert_eq!(rate.saved_ns, 0.);
+    assert_eq!(rate.verify([1], ms(100)), 0);
+    assert_eq!(rate.verify([1], ms(100)), 96);
+    for _ in 0..3 {
+        assert_eq!(rate.verify([2], ms(10)), 0);
+    }
+    assert_eq!(rate.backoff, 0);
 }
 
 #[test]
