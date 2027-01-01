@@ -2198,6 +2198,58 @@ mod tests {
                 }
                 if !suffixes.is_empty() {
                     assert_eq!(suffixes.len(), observations.len());
+                    // Use only the immediately preceding *visited* window.
+                    // Recondition its unused suffix on the committed token.
+                    for weight in [0., -0.5, -0.25, 0.25, 0.5, 1.] {
+                        let (mut at, mut prev) = (0, None::<usize>);
+                        let (mut calls, mut verified, mut changed, mut wins, mut losses) =
+                            (0, 0, 0, 0, 0);
+                        let (mut outside_vocab, mut outside_top, mut runner_up) = (0, 0, 0);
+                        while at < suffixes.len() {
+                            let pos = first - 1 + at;
+                            let src = &suffixes[at];
+                            let mut adjusted = Suffix {
+                                pos, lists: src.lists, features: src.features.clone(),
+                            };
+                            if let Some(start) = prev.filter(|&start| at - start < 5) {
+                                let (old, gaps) = suffixes[start].rank(&w, at - start, ids[pos]);
+                                for (score, id) in &mut adjusted.lists[0] {
+                                    if *id as u64 == old[0] {
+                                        *score += weight * gaps[0].min(4.);
+                                    }
+                                }
+                            }
+                            let (proposal, gaps) = adjusted.rank(&w, 0, ids[pos]);
+                            let gold = ids[pos + 1];
+                            let original = witnesses[at].0[0];
+                            if original != gold {
+                                let prefix = w.vocab.prefix(&ids[..=pos])
+                                    .next_multiple_of(crate::parallel::DRAFT_PAGE);
+                                if gold as usize >= prefix && !ids[..=pos].contains(&gold) {
+                                    outside_vocab += 1;
+                                } else if !alternatives[at][0].contains(&gold) {
+                                    outside_top += 1;
+                                } else {
+                                    runner_up += 1;
+                                }
+                            }
+                            if weight == 0. {
+                                assert_eq!(proposal, witnesses[at].0);
+                                assert_eq!(gaps.map(f32::to_bits), observations[at].1.map(f32::to_bits));
+                            }
+                            changed += usize::from(original != proposal[0]);
+                            wins += usize::from(original != gold && proposal[0] == gold);
+                            losses += usize::from(original == gold && proposal[0] != gold);
+                            let n = proposal.iter().zip(&ids[pos + 1..])
+                                .take_while(|(a, b)| a == b).count();
+                            let live = draft_live(gaps, 6.min(suffixes.len() - at));
+                            verified += live;
+                            calls += 1;
+                            prev = Some(at);
+                            at += live.min(n + 1);
+                        }
+                        eprintln!("suffix_vote weight={weight} calls={calls} verified={verified} changed={changed} wins={wins} losses={losses} outside_vocab={outside_vocab} outside_top={outside_top} runner_up={runner_up}");
+                    }
                     // The anchor is known to the transformer. Later positions
                     // only see masks, so ablate these transitions separately.
                     for (head, tail) in [
