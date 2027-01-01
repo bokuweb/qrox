@@ -1,7 +1,7 @@
 //! Text-only Qwen4 GQA with four-token pool selection. Positions are consecutive.
 use super::{
     gguf::{Index, Matrix},
-    linear::{multiply, multiply_into, Attention},
+    linear::{multiply, multiply_quantized_into, quantize_input, Attention},
 };
 use std::io::{self, Read, Seek};
 
@@ -484,27 +484,27 @@ impl Layer {
         if self.panels.0.enabled {
             return self.panels.0.apply(xs.as_flattened(), first);
         }
+        let packed = quantize_input(xs.as_flattened());
+        let x = packed.as_slice();
         if let Some([k, v]) = &self.separate_kv {
             let mut out = vec![[0.; N]; 9216 - first];
             let (q, kv) = out.split_at_mut(8192 - first);
-            let x = xs.as_flattened();
             if !kv_only {
-                multiply_into(&self.qkv.blocks, x, q);
+                multiply_quantized_into(&self.qkv.blocks, x, q);
             }
-            multiply_into(&k.blocks, x, &mut kv[..512]);
-            multiply_into(&v.blocks, x, &mut kv[512..]);
+            multiply_quantized_into(&k.blocks, x, &mut kv[..512]);
+            multiply_quantized_into(&v.blocks, x, &mut kv[512..]);
             return out;
         }
         let weights = &self.qkv.blocks[first * 64..];
         let mut out = vec![[0.; N]; self.qkv.rows - first];
-        let x = xs.as_flattened();
         if self.fused_qkv {
-            multiply_into(weights, x, &mut out);
+            multiply_quantized_into(weights, x, &mut out);
         } else {
             for rows in [0..8192, 8192..8704, 8704..9216] {
                 if rows.start >= first {
                     let range = rows.start - first..rows.end - first;
-                    multiply_into(
+                    multiply_quantized_into(
                         &weights[range.start * 64..range.end * 64],
                         x,
                         &mut out[range],
@@ -1262,6 +1262,75 @@ fn partial_commit_keeps_exact_index_tail() {
             }
         }
     }
+}
+
+#[cfg(all(test, feature = "runtime"))]
+#[test]
+#[ignore = "times shared Q8 activations on synthetic split Q/K/V weights"]
+fn profile_shared_qkv() {
+    use super::linear::multiply_into;
+    let mut layer = synthetic_qsa();
+    let kv = |start: usize| Matrix {
+        width: 2048,
+        rows: 512,
+        blocks: layer.qkv.blocks[start * 64..(start + 512) * 64]
+            .iter()
+            .copied()
+            .collect(),
+    };
+    layer.separate_kv = Some([kv(8192), kv(8704)]);
+    layer.qkv.blocks = layer.qkv.blocks[..8192 * 64].iter().copied().collect();
+    layer.qkv.rows = 8192;
+    layer.fused_qkv = false;
+    fn check<const N: usize>(layer: &Layer) {
+        let xs: [_; N] = std::array::from_fn(crate::gdn::sample);
+        let [k, v] = layer.separate_kv.as_ref().unwrap();
+        for kv in [false, true] {
+            let mut times = [vec![], vec![]];
+            for i in 0..44 {
+                let mut outputs = [vec![], vec![]];
+                for mode in [i % 2, 1 - i % 2] {
+                    let start = std::time::Instant::now();
+                    outputs[mode] = if mode == 0 {
+                        let rows = if kv { 0 } else { 8192 };
+                        let mut out = vec![[0.; N]; rows + 1024];
+                        let x = xs.as_flattened();
+                        if !kv {
+                            multiply_into(&layer.qkv.blocks, x, &mut out[..rows]);
+                        }
+                        multiply_into(&k.blocks, x, &mut out[rows..rows + 512]);
+                        multiply_into(&v.blocks, x, &mut out[rows + 512..]);
+                        out
+                    } else {
+                        layer.projections(&xs, kv)
+                    };
+                    if i >= 4 {
+                        times[mode].push(start.elapsed().as_nanos());
+                    }
+                }
+                assert_eq!(outputs[0].len(), outputs[1].len());
+                assert!(outputs[0]
+                    .as_flattened()
+                    .iter()
+                    .zip(outputs[1].as_flattened())
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            }
+            let [old, new] = times.map(|mut t| {
+                t.sort_unstable();
+                (t[19] + t[20]) / 2
+            });
+            println!("shared_qkv={N} kv_only={kv} old_ns={old} new_ns={new}");
+        }
+    }
+    rayon::ThreadPoolBuilder::new()
+        .build()
+        .unwrap()
+        .install(|| {
+            check::<1>(&layer);
+            check::<2>(&layer);
+            check::<5>(&layer);
+            check::<6>(&layer);
+        });
 }
 
 #[cfg(all(test, feature = "runtime"))]

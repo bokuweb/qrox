@@ -136,21 +136,32 @@ pub(super) fn multiply_into<const N: usize>(
     x: &[f32],
     out: &mut [[f32; N]],
 ) {
-    let blocks = x.as_chunks::<32>().0.iter().map(quant).collect::<Vec<_>>();
+    multiply_quantized_into(weights, &quantize_input(x), out);
+}
+
+pub(super) fn quantize_input(x: &[f32]) -> Vec<qrox::q8::Block> {
+    x.as_chunks::<32>().0.iter().map(quant).collect()
+}
+
+pub(super) fn multiply_quantized_into<const N: usize>(
+    weights: &[qrox::q8::Block],
+    blocks: &[qrox::q8::Block],
+    out: &mut [[f32; N]],
+) {
     #[cfg(feature = "runtime")]
     if (2..=5).contains(&N) {
-        assert!(crate::parallel::matvec_tail(weights, &blocks, out));
+        assert!(crate::parallel::matvec_tail(weights, blocks, out));
         return;
     }
     assert!(N == 1 || N == 6);
     if N == 6 {
         assert!(matvec6(
             weights,
-            &blocks,
+            blocks,
             out.as_flattened_mut().as_chunks_mut::<6>().0
         ));
     } else {
-        assert!(matvec(weights, &blocks, out.as_flattened_mut()));
+        assert!(matvec(weights, blocks, out.as_flattened_mut()));
     }
 }
 impl Mix {
