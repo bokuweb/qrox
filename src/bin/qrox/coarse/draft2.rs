@@ -187,6 +187,7 @@ pub(crate) struct Shortlist {
     tiles: Vec<Tile>,
     prefix: usize,
     adaptive: bool,
+    pub(crate) cluster: bool,
     calls: AtomicUsize,
 }
 impl Shortlist {
@@ -196,6 +197,7 @@ impl Shortlist {
         }
         Some(Self {
             adaptive: false,
+            cluster: false,
             prefix: w.len() / (B * 16),
             tiles: w.par_chunks_exact(B * 16).map(Tile::pack).collect(),
             calls: 0.into(),
@@ -238,6 +240,9 @@ impl Shortlist {
             .filter(|i| (self.prefix..self.tiles.len()).contains(i)).collect();
         ids.sort_unstable();
         ids.dedup();
+        if self.cluster {
+            extend_cluster(&mut ids, self.prefix, self.tiles.len());
+        }
         ids
     }
 
@@ -382,6 +387,44 @@ impl Shortlist {
             })
             .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
     }
+}
+
+// The draft can afford one extra 8192-row window. Center it on the
+// densest run of distinct history tiles, ignoring repetition and guesses.
+fn extend_cluster(ids: &mut Vec<usize>, prefix: usize, end: usize) {
+    const WIDTH: usize = 512;
+    let mut left = 0;
+    let mut best = 2;
+    let mut center = None;
+    for (right, &tile) in ids.iter().enumerate() {
+        while tile - ids[left] >= WIDTH {
+            left += 1;
+        }
+        let count = right + 1 - left;
+        if count > best {
+            best = count;
+            center = Some(ids[left].midpoint(tile));
+        }
+    }
+    if let Some(mid) = center {
+        let start = mid.saturating_sub(WIDTH / 2).max(prefix);
+        ids.extend(start..end.min(start + WIDTH));
+        ids.sort_unstable();
+        ids.dedup();
+    }
+}
+
+#[test]
+fn draft_cluster_stays_inside_vocabulary() {
+    let mut ids = vec![100, 612, 613];
+    extend_cluster(&mut ids, 100, 2000);
+    assert_eq!(ids, [100, 612, 613]);
+    ids.push(614);
+    extend_cluster(&mut ids, 100, 615);
+    assert_eq!(ids, [100].into_iter().chain(357..615).collect::<Vec<_>>());
+    let mut ids = vec![100, 101, 102, 1999];
+    extend_cluster(&mut ids, 100, 2000);
+    assert_eq!(ids, (100..612).chain([1999]).collect::<Vec<_>>());
 }
 
 #[test]

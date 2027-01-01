@@ -9,7 +9,11 @@ export QROX_PREDICT=$(awk '{n+=NF} END {print n+0}' "$QROX_EXPECT_IDS")
 ((QROX_PREDICT >= 2))
 a=${4:-0,95,80}
 b=${5:-0,95,55}
-if [[ ${QROX_COMPARE_FIRST_WINDOW:-0} == 1 ]]; then
+if [[ ${QROX_COMPARE_CLUSTER:-0} == 1 ]]; then
+    [[ ${QROX_COMPARE_FIRST_WINDOW:-0} == 0 ]] || exit 2
+    b=$a
+    export QROX_MTP_CLUSTER=0,1,1,0
+elif [[ ${QROX_COMPARE_FIRST_WINDOW:-0} == 1 ]]; then
     b=$a
     export QROX_MTP_FIRST_WINDOW=0,1,1,0
 fi
@@ -25,7 +29,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export QROX_THREADS="$t,$t,$t,$t" QROX_QSA_FLASH_INPUTS=1 QROX_MMAP_Q8=1
 export QROX_MTP="$model" QROX_MTP_COARSE=2 QROX_MTP_COARSE_ROWS=${QROX_MTP_COARSE_ROWS:-32768}
-export QROX_MTP_DRAFT=5 QROX_MTP_FIRST_PCT="$af,$bf,$bf,$af"
+export QROX_MTP_DRAFT=${QROX_POLICY_CAP:-5} QROX_MTP_FIRST_PCT="$af,$bf,$bf,$af"
 export QROX_MTP_PREFIX_PCT="$ae,$be,$be,$ae" QROX_MTP_KEEP_PCT="$ak,$bk,$bk,$ak"
 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1
 export QROX_MTP_REJECT_HEAD=0 QROX_MTP_SHADOW=0 QROX_DRAFT_TRACE=1
@@ -33,6 +37,12 @@ export QROX_MTP_REJECT_HEAD=0 QROX_MTP_SHADOW=0 QROX_DRAFT_TRACE=1
 if [[ ${QROX_COMPARE_FIRST_WINDOW:-0} == 1 ]]; then
     [[ $(awk -F= '/^mtp_first_window=/{print $2}' "$work/run" | paste -sd, -) == false,true,true,false ]] || {
         echo "unexpected first-window order" >&2
+        exit 1
+    }
+fi
+if [[ ${QROX_COMPARE_CLUSTER:-0} == 1 ]]; then
+    [[ $(awk -F= '/^mtp_cluster=/{print $2}' "$work/run" | paste -sd, -) == false,true,true,false ]] || {
+        echo "unexpected cluster order" >&2
         exit 1
     }
 fi
@@ -44,4 +54,4 @@ for policy in "$a" "$b" "$b" "$a"; do
     actual=$(awk -F= '/^mtp_prefix_pct=/{e=$2} /^mtp_keep_pct=/{k=$2} /^mtp_first_pct=/{print $2 "," e "," k}' "$work/run" | sed -n "${i}p")
     [[ $actual == "$policy" ]] || { echo "round $i policy mismatch" >&2; exit 1; }
 done
-grep -E '^(mtp_(prefix_pct|keep_pct|first_pct|first_window|first_bypassed|calls|committed|depth|bypass_proposal_ms)=|threads=|usage=decode )' "$work/run"
+grep -E '^(mtp_(cluster|head_rows|prefix_pct|keep_pct|first_pct|first_window|first_bypassed|calls|committed|depth|bypass_proposal_ms)=|threads=|usage=decode )' "$work/run"

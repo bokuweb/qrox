@@ -1163,6 +1163,7 @@ pub fn run(
         Ok("2") => 2,
         _ => return Err(invalid()),
     };
+    let cluster_rows = flags("QROX_MTP_CLUSTER", "0")?;
     let adaptive_rows = flags("QROX_MTP_ADAPT_ROWS", "0")?;
     let coarse_rows = std::env::var("QROX_MTP_COARSE_ROWS")
         .unwrap_or_else(|_| mtp::V.to_string())
@@ -2117,12 +2118,18 @@ pub fn run(
             model.mtp_coarse = Some(head);
         }
         if mtp > 0 {
+            let cluster = cluster_rows[round % cluster_rows.len()];
             let adaptive = adaptive_rows[round % adaptive_rows.len()];
             let rows = coarse_rows[round % coarse_rows.len()];
             if let Some(crate::coarse::Proposal::Two(head)) = model.mtp_coarse.as_mut() {
+                if cluster && (adaptive || rows == mtp::V) {
+                    return Err(invalid());
+                }
                 head.set_rows(rows, adaptive)?;
+                head.cluster = cluster;
+                println!("mtp_cluster={cluster}");
                 println!("mtp_coarse_prefix_rows={rows}");
-            } else if adaptive || rows != mtp::V {
+            } else if cluster || adaptive || rows != mtp::V {
                 return Err(invalid());
             }
         }
