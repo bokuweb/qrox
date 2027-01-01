@@ -820,6 +820,7 @@ fn blocked_input(
 }
 
 impl Weights {
+    pub fn shared_packed(&self) -> bool { self.shared.packed() }
     pub(super) fn full_vocab(&self) -> bool {
         self.vocab == dflash::DraftVocab::Fixed(V)
     }
@@ -955,50 +956,76 @@ impl Weights {
         self.attn.cache_only(std::slice::from_mut(cache), &inputs);
     }
 
-    fn step(&self, cache: &mut qsa::Cache, x: &mut Residual) {
+    fn step(&self, cache: &mut qsa::Cache, x: &mut Residual, parts: &mut [[f32; H]]) {
         let [a] = self.attn_mix.mix(std::array::from_ref(x));
         a.combine(x, &self.attn.step(cache, &a.input));
         let [f] = self.ffn_mix.mix(std::array::from_ref(x));
-        f.combine(x, &self.feed_forward(&f.input));
+        f.combine(x, &self.feed_forward(&f.input, parts));
     }
 
-    fn feed_forward(&self, x: &[f32; H]) -> [f32; H] {
+    fn feed_forward(&self, x: &[f32; H], scratch: &mut [[f32; H]]) -> [f32; H] {
         let kernel = crate::parallel::single_kernel();
         let q: [q8::Block; 64] =
             std::array::from_fn(|i| crate::shared::quant(&x.as_chunks::<32>().0[i]));
         let top = crate::moe::route(&self.router, x);
-        let parts: Vec<Vec<f32>> = top
-            .par_iter()
-            .map(|&(id, _)| {
-                let [gate, up, down] = &self.experts[id];
-                let mut h = [q[0]; 16];
-                h.par_chunks_mut(4).enumerate().for_each(|(i, dst)| {
-                    let rows = i * 128 * 64..(i + 1) * 128 * 64;
-                    let (mut a, mut b) = ([0.; 128], [0.; 128]);
-                    assert!(kernel(&gate.blocks[rows.clone()], &q, &mut a));
-                    assert!(kernel(&up.blocks[rows], &q, &mut b));
-                    for (g, u) in a.iter_mut().zip(b) {
-                        *g = *g / (1. + (-*g).exp()) * u;
-                    }
-                    for (d, v) in dst.iter_mut().zip(a.as_chunks::<32>().0) {
-                        *d = crate::shared::quant(v);
-                    }
-                });
-                let mut y = vec![0.; H];
-                y.par_chunks_mut(512).enumerate().for_each(|(i, dst)| {
-                    let rows = i * 512 * 16..(i + 1) * 512 * 16;
-                    assert!(kernel(&down.blocks[rows], &h, dst));
-                });
-                y
-            })
-            .collect();
+        let expert = |id: usize| self.experts[id].each_ref().map(|m| &m.blocks[..]);
+        let project = |[gate, up, down]: [&[q8::Block]; 3], y: &mut [f32],
+                       kernel: fn(&[q8::Block], &[q8::Block], &mut [f32]) -> bool| {
+            let mut h = [q[0]; 16];
+            h.par_chunks_mut(4).enumerate().for_each(|(i, dst)| {
+                let rows = i * 128 * 64..(i + 1) * 128 * 64;
+                let (mut a, mut b) = ([0.; 128], [0.; 128]);
+                assert!(kernel(&gate[rows.clone()], &q, &mut a));
+                assert!(kernel(&up[rows], &q, &mut b));
+                for (g, u) in a.iter_mut().zip(b) {
+                    *g = *g / (1. + (-*g).exp()) * u;
+                }
+                for (d, v) in dst.iter_mut().zip(a.as_chunks::<32>().0) {
+                    *d = crate::shared::quant(v);
+                }
+            });
+            y.par_chunks_mut(512).enumerate().for_each(|(i, dst)| {
+                let rows = i * 512 * 16..(i + 1) * 512 * 16;
+                assert!(kernel(&down[rows], &h, dst));
+            });
+        };
         let mut out = [0.; H];
-        for (part, (_, p)) in parts.iter().zip(top) {
+        let mut add = |part: &[f32], p: f32| {
             for (dst, v) in out.iter_mut().zip(part) {
                 *dst += v * p;
             }
+        };
+        if scratch.is_empty() || self.shared.packed() {
+            let parts: Vec<_> = top.par_iter().map(|&(id, _)| {
+                let mut y = vec![0.; H];
+                project(expert(id), &mut y, kernel);
+                y
+            }).collect();
+            for (part, (_, p)) in parts.iter().zip(top) {
+                add(part, p);
+            }
+            self.shared.add(x, &mut out);
+        } else {
+            // The shared expert uses the same Q8 input and shape. Keep its
+            // original kernel and accumulate it last, after the eight routes.
+            let (shared, p) = self.shared.draft_expert(x);
+            let shared_kernel = if crate::shared::SHARED_ROWS.get() && crate::parallel::active() {
+                kernel
+            } else {
+                q8::matvec
+            };
+            scratch.par_iter_mut().enumerate().for_each(|(i, dst)| {
+                if i == top.len() {
+                    project(shared, dst, shared_kernel);
+                } else {
+                    project(expert(top[i].0), dst, kernel);
+                }
+            });
+            for (part, (_, weight)) in scratch.iter().zip(top) {
+                add(part, weight);
+            }
+            add(&scratch[top.len()], p);
         }
-        self.shared.add(x, &mut out);
         out
     }
 
@@ -1378,6 +1405,7 @@ fn draft_bias_updates_only_from_verified_inputs() {
 }
 
 pub(super) struct State {
+    expert_parts: Vec<[f32; H]>,
     cache: qsa::Cache,
     // inputs[i] is the trunk residual read by position first + i. Every
     // earlier position already has its keys and values in the cache.
@@ -1403,6 +1431,7 @@ impl State {
     pub fn new(cache: qsa::Cache, tail_pause: bool) -> Self {
         Self {
             cache,
+            expert_parts: Vec::new(),
             // Nothing precedes the first token.
             inputs: vec![[[0.; H]; 4]],
             deferred_ends: Vec::new(),
@@ -1421,6 +1450,10 @@ impl State {
             bias: None,
             accepted: [0; 5],
         }
+    }
+
+    pub fn enable_joint_ffn(&mut self) {
+        self.expert_parts.resize(9, [0.; H]);
     }
 
     pub fn enable_bias(&mut self) {
@@ -1676,7 +1709,7 @@ impl State {
         let mut used = 0;
         for (i, id) in ids[..depth].iter_mut().enumerate() {
             let mut x = w.inputs(&[embed(token)?], std::slice::from_ref(&previous))[0];
-            w.step(&mut self.cache, &mut x);
+            w.step(&mut self.cache, &mut x, &mut self.expert_parts);
             let (next, more) = score(&x, i + 1 < depth)?;
             token = next;
             *id = token;
@@ -2117,6 +2150,31 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "synthetic MTP FFN profile, run alone in release mode"]
+    fn profile_draft_experts() {
+        let w = weights();
+        let mut g = Random(11);
+        let tokens: Vec<[f32; H]> = (0..32).map(|_| std::array::from_fn(|_| g.next())).collect();
+        let mut parts = vec![[f32::NAN; H]; 9];
+        for x in &tokens {
+            let a = w.feed_forward(x, &mut []);
+            let b = w.feed_forward(x, &mut parts);
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits));
+        }
+        for joint in [false, true, true, false, true, false, false, true] {
+            let scratch = if joint { &mut parts[..] } else { &mut [] };
+            let start = std::time::Instant::now();
+            for _ in 0..8 {
+                for x in &tokens {
+                    std::hint::black_box(w.feed_forward(x, scratch));
+                }
+            }
+            let us = start.elapsed().as_secs_f64() * 1e6 / (8 * tokens.len()) as f64;
+            eprintln!("joint={joint} ffn_us={us:.2}");
+        }
+    }
+
     // Unquantized activations, following the MTP graph of llama.cpp.
     #[test]
     fn inputs_and_experts_match_the_float_graph() {
@@ -2163,7 +2221,12 @@ mod tests {
                 *dst += v * logits[id].exp() / total;
             }
         }
-        close(&w.feed_forward(x), &expected);
+        close(&w.feed_forward(x, &mut []), &expected);
+        let mut parts = vec![[f32::NAN; H]; 9];
+        for token in &tokens {
+            let serial = w.feed_forward(token, &mut []);
+            assert_eq!(serial.map(f32::to_bits), w.feed_forward(token, &mut parts).map(f32::to_bits));
+        }
     }
 
     #[test]
@@ -2289,7 +2352,7 @@ mod tests {
             // The next row reads every key and value.
             let [a, b] = caches.each_mut().map(|c| {
                 let mut row = previous[0];
-                w.step(c, &mut row);
+                w.step(c, &mut row, &mut []);
                 row
             });
             assert!(a == b);

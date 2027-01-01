@@ -401,6 +401,13 @@ impl Shared {
                 }
             });
     }
+    #[cfg(feature = "runtime")]
+    pub(super) fn draft_expert(&self, x: &[f32; 2048]) -> ([&[Block]; 3], f32) {
+        assert!(!self.packed());
+        let p = self.router.iter().zip(x).map(|(w, x)| w * x).sum::<f32>();
+        ([&self.gate, &self.up, &self.down], 1. / (1. + (-p).exp()))
+    }
+
     pub fn add(&self, x: &[f32; 2048], out: &mut [f32; 2048]) {
         let p = self.router.iter().zip(x).map(|(w, x)| w * x).sum::<f32>();
         let p = 1. / (1. + (-p).exp());

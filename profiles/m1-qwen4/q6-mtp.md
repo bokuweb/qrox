@@ -5070,3 +5070,33 @@ Aで143〜1085回、Bで0〜802回と偏った。速度差を一般化せず既�
 QROX_Q8_EVEN=1 QROX_JOINT_MODE=live-floor \
   bash benches/mtp_joint.sh "$gguf" "$prompt_ids" "$qrox_ids"
 ```
+
+### MTPの共有Expertを選択Expertと同時に処理
+
+Aは従来の8個の後で共有Expertを実行。Bは `QROX_MTP_JOINT_FFN=1` で
+共有Expertも同じRayonループに投入し、入力のQ8量子化と出力領域を再利用。
+加算順は同じ。BはMTP状態ごとに72 KiBの領域を保持する。packed共有重みは対象外。
+
+M1 Pro、4スレッド、実モデルUD-Q6_K。各入力でA/Bを暖機後、ABBAの
+各2回の中央値。時間は出力全体の累積。採択/採点数は両条件で同じ。
+
+|入力|採択/採点|下書き ms A/B|本体検証 ms A/B|復元 ms A/B|生成 tok/s A/B|major fault A/B|
+|---|---:|---:|---:|---:|---:|---:|
+|story|40/62|130.18/126.43|2883/2851|12.14/12.40|23.69/23.94|95/0|
+|weather|21/53|141.69/143.53|3044/3291|30.78/30.47|17.64/16.45|177/2861.5|
+|moon|13/58|149.98/135.64|3525/3395|51.12/48.77|15.23/15.81|11/0|
+
+全6回とも入力ごとに既存qroxと全ID一致。保存済みllama.cppとの一致接頭辞は
+順に80/80、10/64、8/64。標準版と同じ精度かは未確認。weatherは本体検証の
+変動が下書きの差より大きく、ページフォルトも偏った。下書きはAで本体検証の
+約4〜5%にとどまる。実モデル全体で安定した改善を確認できず既定は変更しない。
+
+```sh
+QROX_Q8_EVEN=1 QROX_JOINT_MODE=live-ffn \
+  bash benches/mtp_joint.sh "$gguf" "$prompt_ids" "$qrox_ids"
+RAYON_NUM_THREADS=4 cargo test --release --locked --bin qrox profile_draft_experts -- --ignored --nocapture
+```
+
+合成測定では16組の異なる選択Expert重みを使い、32入力で全出力のビット一致を確認。
+32入力×8周を1試行としてABBA BAABで各4試行、FFN単体の中央値は
+470.46→415.02 µs（時間約11.8%減）。実モデルの生成倍率やAMDの測定値とは異なる。
