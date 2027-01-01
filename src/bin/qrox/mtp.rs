@@ -26,6 +26,78 @@ pub(super) struct Confidence {
     pub compact_tail: bool,
 }
 
+// Probe a second token after consecutive first-token hits. Two failed
+// second tokens require a longer streak before we pay for another probe.
+// Only a verified pair unlocks deeper chains. Skipped positions reset it.
+#[derive(Default)]
+pub(super) struct ChainGate {
+    next: usize,
+    streak: u8,
+    misses: u8,
+    pair: bool,
+}
+
+impl ChainGate {
+    pub fn limit(&self, pos: usize, max: usize) -> usize {
+        if self.next != pos || self.streak < 2 + self.misses.min(2) {
+            max.min(1)
+        } else if self.pair {
+            max
+        } else {
+            max.min(2)
+        }
+    }
+
+    pub fn verified(&mut self, pos: usize, depth: usize, matched: usize) {
+        if self.next != pos || depth == 0 {
+            *self = Self::default();
+        }
+        if depth == 0 {
+            return;
+        }
+        self.next = pos + matched + 1;
+        if matched == 0 {
+            self.streak = 0;
+            self.pair = false;
+        } else {
+            self.streak = self.streak.saturating_add(1);
+            if depth >= 2 {
+                self.pair = matched >= 2;
+                if self.pair {
+                    self.misses = 0;
+                } else {
+                    self.misses = (self.misses + 1).min(2);
+                    self.streak = 0;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn chain_gate_requires_verified_pairs_and_resets_on_gaps() {
+    let mut gate = ChainGate::default();
+    assert_eq!(gate.limit(7, 5), 1);
+    gate.verified(7, 1, 1);
+    assert_eq!(gate.limit(9, 5), 1);
+    gate.verified(9, 1, 1);
+    assert_eq!(gate.limit(11, 5), 2);
+    gate.verified(11, 2, 1);
+    for pos in [13, 15, 17] {
+        assert_eq!(gate.limit(pos, 5), 1);
+        gate.verified(pos, 1, 1);
+    }
+    assert_eq!(gate.limit(19, 5), 2);
+    gate.verified(19, 2, 2);
+    assert_eq!(gate.limit(22, 5), 5);
+    assert_eq!(gate.limit(22, 1), 1);
+    assert_eq!(gate.limit(23, 5), 1);
+    gate.verified(22, 5, 0);
+    assert_eq!(gate.limit(23, 5), 1);
+    gate.verified(27, 1, 1);
+    assert_eq!(gate.limit(29, 5), 1);
+}
+
 // A run contains only completely verified neural proposals. A skipped
 // position (scalar, COPY or bypass) breaks continuity automatically.
 #[derive(Default)]

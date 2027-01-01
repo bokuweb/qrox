@@ -273,6 +273,7 @@ struct Execution {
     mtp_joint_ffn: bool,
     mtp_draft_run: bool,
     adaptive_mtp: bool,
+    mtp_chain_gate: bool,
     mtp_backoff: bool,
     mtp_flex: bool,
     mtp_first_window: bool,
@@ -1373,6 +1374,7 @@ pub fn run(
     let pair_bands = flags("QROX_MTP_PAIR_BANDS", "0")?;
     let flex = flags("QROX_MTP_FLEX", "0")?;
     let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
+    let chain_gate = flags("QROX_MTP_CHAIN_GATE", "0")?;
     let mtp_backoff = flags("QROX_MTP_BACKOFF", "0")?;
     let adaptive_mtp = flags("QROX_MTP_ADAPTIVE", "0")?;
     let mtp_coarse = match std::env::var("QROX_MTP_COARSE").as_deref() {
@@ -2215,6 +2217,13 @@ pub fn run(
             || only[round % only.len()];
         let backoff = mtp_backoff[round % mtp_backoff.len()];
         let cost_guard = mtp_cost_guard[round % mtp_cost_guard.len()];
+        let mtp_chain_gate = chain_gate[round % chain_gate.len()];
+        if mtp_chain_gate {
+            if mtp < 2 || backoff || adaptive_mtp[round % adaptive_mtp.len()] || mtp_expert_guard {
+                return Err(invalid());
+            }
+            println!("mtp_chain_gate=true");
+        }
         if cost_guard && !backoff {
             return Err(invalid());
         }
@@ -2333,6 +2342,7 @@ pub fn run(
             mtp_bias: mtp_bias[round % mtp_bias.len()],
             mtp_tail_pause: mtp_tail_pause[round % mtp_tail_pause.len()],
             mtp_draft_run: mtp_draft_run[round % mtp_draft_run.len()],
+            mtp_chain_gate,
             mtp_backoff: backoff,
             mtp_flex,
             mtp_first_window,
@@ -8449,6 +8459,7 @@ impl Model {
         let mut depth_cost = MtpCostGuard::default();
         let mut rejection = rejection::Rejection::default();
         let mut cold = mtp::ColdDraft::default();
+        let mut chain_gate = mtp::ChainGate::default();
         let mut draft_run = mtp::DraftRun::default();
         let mut bands = mtp::PairBands::new(execution.mtp_weak_history);
         let mut first_window = if execution.mtp_low_window {
@@ -8898,7 +8909,11 @@ impl Model {
                                     r,
                                     &seq[0],
                                     pos,
-                                    mtp_limit.min(remaining - 1),
+                                    if execution.mtp_chain_gate {
+                                        chain_gate.limit(pos, mtp_limit.min(remaining - 1))
+                                    } else {
+                                        mtp_limit.min(remaining - 1)
+                                    },
                                     policy
                                         .raise_first(if execution.mtp_novel_floor
                                             && matches!(self.mtp_coarse.as_ref(),
@@ -9883,6 +9898,9 @@ impl Model {
                     let matched = (accepted - accepted_before).min(mtp_depth);
                     if !history_extended {
                         rejection.verified(mtp_depth, matched);
+                        if execution.mtp_chain_gate {
+                            chain_gate.verified(pos - width, mtp_depth, matched);
+                        }
                         if execution.mtp_draft_run {
                             // pos already points past the padded verification batch.
                             draft_run.verified(pos - width, mtp_depth, matched);
