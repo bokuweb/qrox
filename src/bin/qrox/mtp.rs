@@ -105,16 +105,30 @@ fn cold_draft_probes_and_recovers_on_a_hit() {
 // 70%. Extended drafts do not predict how well a pair will amortize.
 #[derive(Default)]
 pub(super) struct PairBands {
+    weak_history: bool,
     recent: [u8; 2],
     seen: [u8; 2],
 }
 
 impl PairBands {
+    pub fn new(weak_history: bool) -> Self {
+        Self { weak_history, ..Default::default() }
+    }
+
     pub fn record(&mut self, base: Confidence, score: f32, hit: bool) {
         if !(base.first..base.extend).contains(&score) {
             return;
         }
-        let i = usize::from(score >= 0.70);
+        // Keep sampling weak proposals even after switching them to
+        // scalar decode. Strong hits should not mask a failing band.
+        let i = if self.weak_history {
+            if score >= base.keep {
+                return;
+            }
+            0
+        } else {
+            usize::from(score >= 0.70)
+        };
         self.recent[i] = (self.recent[i] << 1) | u8::from(hit);
         self.seen[i] = (self.seen[i] + 1).min(8);
     }
@@ -123,6 +137,13 @@ impl PairBands {
         // Start with the upper band enabled. Reopen a band after
         // successful scalar predictions, without a wall-clock timer.
         let hits = self.recent.map(u8::count_ones);
+        if self.weak_history {
+            return if self.seen[0] >= 5 && hits[0] * 5 <= u32::from(self.seen[0]) {
+                base.keep
+            } else {
+                base.first
+            };
+        }
         if self.seen[1] >= 3 && hits[1] * 2 < u32::from(self.seen[1]) {
             base.extend
         } else if self.seen[0] >= 3 && hits[0] * 3 >= u32::from(self.seen[0]) * 2 {
@@ -131,6 +152,28 @@ impl PairBands {
             base.extend.min(0.70)
         }
     }
+}
+
+#[test]
+fn weak_history_only_bypasses_after_repeated_misses() {
+    let base = Confidence::new(10, 80, 95, 0).unwrap();
+    let mut bands = PairBands::new(true);
+    for _ in 0..4 {
+        bands.record(base, 0.8, false);
+        bands.record(base, 0.09, false);
+        bands.record(base, 0.79, false);
+    }
+    assert_eq!(bands.floor(base), base.first);
+    bands.record(base, 0.10, true);
+    assert_eq!(bands.floor(base), base.keep);
+    bands.record(base, 0.90, true);
+    assert_eq!(bands.floor(base), base.keep);
+    bands.record(base, 0.70, true);
+    assert_eq!(bands.floor(base), base.first);
+    for _ in 0..7 {
+        bands.record(base, 0.45, false);
+    }
+    assert_eq!(bands.floor(base), base.keep);
 }
 
 #[test]

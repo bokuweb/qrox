@@ -273,6 +273,7 @@ struct Execution {
     mtp_backoff: bool,
     mtp_first_window: bool,
     mtp_pair_bands: bool,
+    mtp_weak_history: bool,
     mtp_cold_pause: bool,
     mtp_weak_window: bool,
     mtp_single_window: bool,
@@ -1319,6 +1320,7 @@ pub fn run(
     let single_windows = flags("QROX_MTP_SINGLE_WINDOW", "0")?;
     let weak_windows = flags("QROX_MTP_WEAK_WINDOW", "0")?;
     let cold_pauses = flags("QROX_MTP_COLD_PAUSE", "0")?;
+    let weak_history = flags("QROX_MTP_WEAK_HISTORY", "0")?;
     let pair_bands = flags("QROX_MTP_PAIR_BANDS", "0")?;
     let first_windows = flags("QROX_MTP_FIRST_WINDOW", "0")?;
     let mtp_backoff = flags("QROX_MTP_BACKOFF", "0")?;
@@ -2161,10 +2163,12 @@ pub fn run(
             mtp_deep_keep_pct,
         )?;
         let mtp_cold_pause = cold_pauses[round % cold_pauses.len()];
-        let mtp_pair_bands = pair_bands[round % pair_bands.len()];
+        let mtp_weak_history = weak_history[round % weak_history.len()];
+        let mtp_pair_bands = pair_bands[round % pair_bands.len()] || mtp_weak_history;
         let windows = [mtp_pair_bands, mtp_first_window, mtp_weak_window, mtp_single_window, mtp_low_window]
             .into_iter().filter(|&on| on).count();
-        if (mtp_cold_pause && !mtp_pair_bands)
+        if (mtp_weak_history && (pair_bands[round % pair_bands.len()] || mtp_keep_pct <= mtp_first_pct))
+            || (mtp_cold_pause && !mtp_pair_bands)
             || (windows > 0 && mtp_prefix_pct == 0)
             || windows > 1
             || (mtp_deep_keep_pct > 0 && mtp < 3)
@@ -2191,6 +2195,7 @@ pub fn run(
         println!("mtp_weak_window={mtp_weak_window}");
         println!("mtp_cold_pause={mtp_cold_pause}");
         println!("mtp_pair_bands={mtp_pair_bands}");
+        println!("mtp_weak_history={mtp_weak_history}");
         println!("mtp_first_window={mtp_first_window}");
         let replay_layers = layer_ranges.as_ref().map_or((0, usize::MAX), |ranges| {
             let (lo, hi) = ranges[round];
@@ -2208,6 +2213,7 @@ pub fn run(
             mtp_backoff: backoff,
             mtp_first_window,
             mtp_pair_bands,
+            mtp_weak_history,
             mtp_cold_pause,
             mtp_single_window,
             mtp_low_window,
@@ -8245,7 +8251,7 @@ impl Model {
         let mut rejection = rejection::Rejection::default();
         let mut cold = mtp::ColdDraft::default();
         let mut draft_run = mtp::DraftRun::default();
-        let mut bands = mtp::PairBands::default();
+        let mut bands = mtp::PairBands::new(execution.mtp_weak_history);
         let mut first_window = if execution.mtp_low_window {
             mtp::FirstWindow::low(execution.mtp_confidence)
         } else {

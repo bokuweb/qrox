@@ -16,7 +16,7 @@ export QROX_MTP_DRAFT=2 QROX_MTP_PREFIX_PCT=95 QROX_MTP_KEEP_PCT=80
 export QROX_MTP_SPLIT=1 QROX_MTP_GROUP_SPLIT=4 QROX_MTP_END=1 QROX_MTP_REJECT_HEAD=0
 export QROX_MTP_ADAPT_ROWS=0 QROX_MTP_SHADOW=0
 # Warm up A. Reverse order in each pair of triples.
-buffers=0
+buffers=0 history=0
 case ${QROX_JOINT_MODE:-scan} in
     scan) floor=0 ;;
     buffers)
@@ -25,10 +25,14 @@ case ${QROX_JOINT_MODE:-scan} in
         export QROX_DRAFT_TRACE=1 QROX_MTP_FIRST_PCT=0 QROX_MTP_PAIR_BANDS=0
         export QROX_PROFILE_MTP_EXPERTS=1 QROX_PROFILE_GDN_PAIR=1
         export QROX_REUSE_OUTPUTS='' QROX_TILE_SUM='' ;;
-    floor|live-floor)
+    floor|live-floor|live-history)
         floor=1
         export QROX_DRAFT_TRACE=1 QROX_MTP_FIRST_PCT='' QROX_MTP_PAIR_BANDS=''
-        if [[ $QROX_JOINT_MODE == live-floor ]]; then
+        if [[ $QROX_JOINT_MODE == live-history ]]; then
+            history=1
+            export QROX_MTP_WEAK_HISTORY=''
+        fi
+        if [[ $QROX_JOINT_MODE == live-* ]]; then
             export QROX_MTP_DRAFT=5 QROX_MTP_DRAFT_RUN=1 QROX_MTP_LIVE_RUN=1
         else
             export QROX_MTP_DRAFT_RUN=0 QROX_MTP_LIVE_RUN=0
@@ -56,6 +60,11 @@ for mode in "${order[@]}"; do
         pct=0 bands=0
         if [[ $mode == B ]]; then pct=50; fi
         if [[ $mode == C ]]; then bands=1; fi
+        if ((history)); then
+            cluster=0 joint=0
+            QROX_MTP_WEAK_HISTORY+=$sep$bands
+            bands=0
+        fi
         QROX_MTP_FIRST_PCT+=$sep$pct
         QROX_MTP_PAIR_BANDS+=$sep$bands
     fi
@@ -70,16 +79,24 @@ if ((buffers)); then
     awk -v order="${order[*]}" -f benches/mtp_buffers.awk "$work/run"
     exit
 fi
-awk -v test_floor="$floor" -v cap="$QROX_MTP_DRAFT" -v order="${order[*]}" '
+awk -v history="$history" -v test_floor="$floor" -v cap="$QROX_MTP_DRAFT" -v order="${order[*]}" '
 BEGIN { n=split(order, modes, " "); FS="[ =]+" }
 /^mtp_live_run=/ { live=$2 }
 /^mtp_draft=/ { draft=$2 }
 /^mtp_draft_run=/ { run=$2 }
 /^mtp_first_pct=/ { pct=$2 }
+/^mtp_weak_history=/ { weak=$2 }
 /^mtp_pair_bands=/ { bands=$2 }
 /^mtp_first_bypassed=/ { skipped=$2 }
-/^mtp_bypass_proposal_ms=/ { scalar=$4 }
-/^mtp_depth=/ { for (j=1;j<NF;j++) if ($j=="target_ms") target+=$(j+1) }
+/^mtp_bypass_proposal_ms=/ { scalar=$4; proposal=$2 }
+/^mtp_depth=/ {
+    for (j=1;j<NF;j++) {
+        if ($j=="target_ms") target+=$(j+1)
+        if ($j=="proposal_ms") proposal+=$(j+1)
+        if ($j=="recovery_ms") recovery+=$(j+1)
+        if ($j=="logits_ms") logits+=$(j+1)
+    }
+}
 /^mtp_first_score=/ && test_floor {
     if ($4!~/^[01]$/ || $6!~/^[01]$/ || $8<1 || $8>cap+1 || (($4 || !$6) && $8!=1)) exit 1
     traced++
@@ -101,18 +118,20 @@ BEGIN { n=split(order, modes, " "); FS="[ =]+" }
     if ($0!=ref || head<=0 || tps<=0 || calls<=0 || faults=="") exit 1
     extra=""
     if (test_floor) {
-        if (joint!="true" || cluster!="true" || prefix!=32768 || draft!=cap) exit 1
+        want=history?"false":"true"
+        if (joint!=want || cluster!=want || prefix!=32768 || draft!=cap) exit 1
+        if (history && weak!=(mode=="C"?"true":"false")) exit 1
         if ((cap==5 && (run!="true" || live!="true")) || (cap==2 && (run=="true" || live=="true"))) exit 1
         if (pct=="" || pct!=(mode=="B"?50:0) || bands!=(mode=="C"?"true":"false")) exit 1
         if (traced!=calls || skipped=="" || skipped!=bypass+0 || scalar=="" || target<=0) exit 1
-        extra="bypass=" skipped " lost=" lost " misses=" misses " accepted=" accepted " target_ms=" target " scalar_ms=" scalar
+        extra="bypass=" skipped " lost=" lost " misses=" misses " accepted=" accepted " target_ms=" target " scalar_ms=" scalar " proposal_ms=" proposal " recovery_ms=" recovery " logits_ms=" logits
     } else {
         if (mode!="C" && (base!=acceptance || base_rows!=rows)) exit 1
         if (joint!=(mode=="B"?"true":"false") || cluster!=(mode=="C"?"false":"true")) exit 1
         if (prefix!=(mode=="C"?248320:32768)) exit 1
     }
     if (i>1) print mode, "rows=" rows, "head_ms=" head, "calls=" calls, "major=" faults, "tok/s=" tps, extra
-    traced=bypass=lost=misses=accepted=target=0
+    traced=bypass=lost=misses=accepted=target=proposal=logits=recovery=0; weak=""
     draft=run=pct=bands=skipped=scalar=""
     joint=cluster=prefix=rows=head=calls=faults=tps=acceptance=""
 }

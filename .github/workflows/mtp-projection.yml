@@ -10,6 +10,10 @@ on:
         description: Compare 64-byte aligned Q8 pairs with compact pairs and raw inputs
         type: boolean
         default: false
+      weak_history:
+        description: Compare adaptive MTP bypass with fixed thresholds on mixed synthetic experts
+        type: boolean
+        default: false
       live_extension:
         description: Compare live projections with dynamic MTP up to five candidates
         type: boolean
@@ -97,7 +101,7 @@ jobs:
             test "$(grep -c 'gdn_planes blocks=' planes.log)" -eq 2
             exit 0
           fi
-          if [[ "${{ inputs.live_extension }}" == true ]]; then
+          if [[ "${{ inputs.live_extension || inputs.weak_history }}" == true ]]; then
             if ! grep -q 'AMD EPYC' /proc/cpuinfo || ! grep -qw avx512_vnni /proc/cpuinfo; then
               echo "::notice::Live timing requires AMD EPYC with AVX-512 VNNI"
               exit 0
@@ -105,6 +109,22 @@ jobs:
             cargo build --release --locked --bin qrox
             dir=$(mktemp -d)
             trap 'rm -rf "$dir"' EXIT
+            if [[ "${{ inputs.weak_history }}" == true ]]; then
+              for shift in 0 1; do
+                echo "Synthetic draft shift=$shift"
+                mkdir "$dir/$shift"
+                QROX_SYNTHETIC_MIXED=1 QROX_SYNTHETIC_SHIFT_DRAFT=$shift python3 synthetic_qwen4.py "$dir/$shift" 1 42
+                model="$dir/$shift/synthetic-00001-of-00002.gguf"
+                prompt=profiles/m1-qwen4/story.ids
+                export QROX_THREADS=4 QROX_PREDICT=80 QROX_QSA_FLASH_INPUTS=1 QROX_MMAP_Q8=1 QROX_Q8_EVEN=1
+                target/release/qrox "$model" --generate "$prompt" >"$dir/serial"
+                grep '^threads=' "$dir/serial"
+                sed -n 's/^seq=0 ids=\[\(.*\)\]$/\1/p' "$dir/serial" | tr -d , >"$dir/ref"
+                test "$(wc -w <"$dir/ref")" -eq 80
+                QROX_JOINT_MODE=live-history bash benches/mtp_joint.sh "$model" "$prompt" "$dir/ref"
+              done
+              exit 0
+            fi
             QROX_SYNTHETIC_MIXED=1 python3 synthetic_qwen4.py "$dir" 1 42
             QROX_THREADS=4 QROX_SYNTHETIC_REFERENCE=1 QROX_COMPARE_RUN=live \
               bash benches/mtp_extension.sh story "$dir/synthetic-00001-of-00002.gguf"
@@ -183,7 +203,7 @@ jobs:
           QROX_MTP_PREP_ITERS=30000 cargo test --release --locked --bin qrox shared_input_matches_materialized_columns -- --nocapture
           cargo run --locked --release --no-default-features --example mtp_projection
       - name: Compare warmed single-sequence synthetic decode on AMD
-        if: ${{ !inputs.pair_planes && !inputs.single_head && !inputs.live_extension }}
+        if: ${{ !inputs.pair_planes && !inputs.single_head && !inputs.live_extension && !inputs.weak_history }}
         run: |
           if grep -q 'AMD EPYC' /proc/cpuinfo && grep -qw avx512_vnni /proc/cpuinfo; then
             if [[ "${{ inputs.q8_bias }}" == true ]]; then
