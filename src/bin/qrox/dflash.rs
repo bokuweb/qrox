@@ -1895,11 +1895,99 @@ mod tests {
         assert_eq!(copy_oracle(&[], &[], 1), 0);
     }
 
+    // Drop the second lane after "depth" layers. The first lane still
+    // produces the exact token. If the dropped candidate was correct,
+    // charge a separate scalar step to return to the same next round.
+    struct CutPair {
+        pct: u64,
+        hit: bool,
+        extra: [u64; 40],
+    }
+
+    impl CutPair {
+        fn saving(&self, depth: usize, serial: u64) -> i64 {
+            self.extra[depth..].iter().sum::<u64>() as i64
+                - if self.hit { serial as i64 } else { 0 }
+        }
+    }
+
+    #[test]
+    fn cut_pair_charges_replay_and_sunk_layers() {
+        let mut pair = CutPair {
+            pct: 12,
+            hit: false,
+            extra: [7; 40],
+        };
+        assert_eq!(pair.saving(4, 500), 252);
+        pair.hit = true;
+        assert_eq!(pair.saving(4, 500), -248);
+        assert_eq!(pair.saving(0, 500), -220);
+    }
+
+    fn profile_pair_cuts(samples: &[Vec<CutPair>], serial: u64) {
+        let pairs = samples.iter().flatten();
+        let total = pairs
+            .clone()
+            .map(|p| serial + p.extra.iter().sum::<u64>())
+            .sum::<u64>();
+        for depth in [0, 4, 8, 16, 24, 32] {
+            let oracle = pairs
+                .clone()
+                .map(|p| p.saving(depth, serial).max(0))
+                .sum::<i64>();
+            // Train on whole prompts, never on adjacent tokens of the held-out sequence.
+            let mut saved = 0i64;
+            let mut dropped = 0;
+            let mut replay = 0;
+            for (held, test) in samples.iter().enumerate() {
+                let mut best = (0, 0, 0);
+                for pct in (5..=50).step_by(5) {
+                    for mb in 0..=if depth == 0 { 0 } else { 12 } {
+                        let gain = samples
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| *i != held)
+                            .flat_map(|(_, v)| v)
+                            .filter(|p| {
+                                p.pct < pct
+                                    && p.extra[..depth].iter().sum::<u64>()
+                                        >= mb * depth as u64 * 1_000_000
+                            })
+                            .map(|p| p.saving(depth, serial))
+                            .sum::<i64>();
+                        if gain > best.0 {
+                            best = (gain, pct, mb);
+                        }
+                    }
+                }
+                for p in test {
+                    if p.pct < best.1
+                        && p.extra[..depth].iter().sum::<u64>() >= best.2 * depth as u64 * 1_000_000
+                    {
+                        saved += p.saving(depth, serial);
+                        dropped += 1;
+                        replay += usize::from(p.hit);
+                    }
+                }
+            }
+            eprintln!("verified_cut depth={depth} prompts={} pairs={} hits={} total={total} oracle={oracle} dropped={dropped} replay={replay} saved={saved}",samples.len(),pairs.clone().count(),pairs.clone().filter(|p| p.hit).count());
+        }
+    }
+
     // Replay only committed decode positions. A verification can log padding
     // or a rejected suffix, so the NEXT start determines the useful prefix.
-    fn committed_routes(trace: &str, positions: usize) -> Vec<(u64, Vec<[u8; 8]>)> {
+    fn committed_routes(
+        trace: &str,
+        positions: usize,
+        mut stats: Option<(&str, &mut Vec<CutPair>)>,
+    ) -> Vec<(u64, Vec<[u8; 8]>)> {
         let mut layers = vec![(0u64, Vec::new()); 40];
         let mut next = 0;
+        let mut metrics = stats
+            .as_ref()
+            .map_or("", |s| s.0)
+            .lines()
+            .filter(|l| l.starts_with("mtp_routes="));
         let mut tiles = trace.split("route_tile ").skip(1).peekable();
         let bounds = |tile: &str| {
             let mut fields = tile.lines().next().unwrap().split_whitespace();
@@ -1923,10 +2011,12 @@ mod tests {
             let stop = tiles.peek().map_or(prompt + positions, |s| bounds(s).0);
             assert!(pos < stop && stop <= end && stop <= prompt + positions);
             let kept = stop - pos;
-            let mut routes = tile
-                .lines()
-                .filter(|l| l.starts_with("route_ids bytes=") || l.starts_with("scalar_route ids="));
-            for (size, rows) in &mut layers {
+            let mut routes = tile.lines().filter(|l| {
+                l.starts_with("route_ids bytes=") || l.starts_with("scalar_route ids=")
+            });
+            let mut extra = [0; 40];
+            let mut batch = false;
+            for (j, (size, rows)) in layers.iter_mut().enumerate() {
                 let (tag, list) = routes.next().unwrap().split_once(" ids=[").unwrap();
                 if let Some(bytes) = tag.strip_prefix("route_ids bytes=") {
                     let bytes = bytes.parse::<u64>().unwrap();
@@ -1941,14 +2031,40 @@ mod tests {
                     .collect();
                 let (chunk, rem) = ids.as_chunks::<8>();
                 assert!(rem.is_empty());
+                if let [first, second, ..] = chunk {
+                    batch = true;
+                    extra[j] = second.iter().filter(|v| !first.contains(v)).count() as u64 * *size;
+                }
                 for row in &chunk[..kept] {
                     assert!(row.iter().enumerate().all(|(i, id)| !row[..i].contains(id)));
                     rows.push(*row);
                 }
             }
             assert!(routes.next().is_none(), "expected one route per layer");
+            if let (true, Some((_, pairs))) = (batch, &mut stats) {
+                let line = metrics.next().unwrap();
+                let field = |k: &str| {
+                    line.split_whitespace()
+                        .find_map(|s| s.strip_prefix(k))
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
+                };
+                assert_eq!(field("kept="), kept as u64);
+                if field("mtp_routes=") == 2 {
+                    let added = extra.iter().sum::<u64>();
+                    assert_eq!(field("unique_bytes="), field("row_bytes=") + added);
+                    assert_eq!(field("discarded_bytes="), if kept == 1 { added } else { 0 });
+                    pairs.push(CutPair {
+                        pct: field("first_pct="),
+                        hit: kept == 2,
+                        extra,
+                    });
+                }
+            }
             next += kept;
         }
+        assert!(metrics.next().is_none());
         assert_eq!(next, positions);
         assert!(layers.iter().all(|(size, _)| *size > 0));
         layers
@@ -1964,7 +2080,12 @@ mod tests {
         );
         trace.push_str("route_tile pos=6 prompt=5 end=7\n");
         trace.push_str(&"scalar_route ids=[7, 6, 5, 4, 3, 2, 1, 0]\n".repeat(40));
-        let layers = committed_routes(&trace, 2);
+        let mut pairs = Vec::new();
+        let log = "mtp_routes=2 first_pct=8 kept=1 row_bytes=5440 unique_bytes=10880 discarded_bytes=5440";
+        let layers = committed_routes(&trace, 2, Some((log, &mut pairs)));
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].saving(8, 6000), 32 * 8 * 17);
+        assert_eq!(pairs[0].pct, 8);
         assert_eq!(layers[39].1[1][0], 7);
         assert_eq!(target_floor(&layers, &[1, 0], 2, 10), (40 * 8 * 17 + 10, 1));
     }
@@ -1972,6 +2093,9 @@ mod tests {
     #[test]
     #[ignore = "requires QROX_VERIFIED_ROUTES and QROX_TARGET_SHARDS"]
     fn profile_verified_routes() {
+        let cuts = std::env::var("QROX_PROFILE_PAIR_CUTS").as_deref() == Ok("1");
+        let mut samples = Vec::new();
+        let mut serial = None;
         for path in std::env::split_paths(&std::env::var_os("QROX_VERIFIED_ROUTES").unwrap()) {
             let trace = std::fs::read_to_string(&path).unwrap();
             let log = std::fs::read_to_string(path.with_extension("raw")).unwrap();
@@ -1995,12 +2119,21 @@ mod tests {
                     "generation changed across runs"
                 );
                 assert_eq!(ids.trim_end_matches(']').split(',').count(), n + 1);
-                let layers = committed_routes(run, n);
+                let mut pairs = Vec::new();
+                let first_log = log.split("threads=").next().unwrap();
+                let metrics = (reference.is_none() && cuts)
+                    .then_some((first_log, &mut pairs));
+                let layers = committed_routes(run, n, metrics);
                 if let Some(prev) = &reference {
                     assert!(prev == &layers, "committed routes changed across runs");
                     continue;
                 }
                 let fixed = target_fixed_bytes(&layers);
+                let bytes = fixed + layers.iter().map(|(size, _)| size * 8).sum::<u64>();
+                assert_eq!(*serial.get_or_insert(bytes), bytes);
+                if !pairs.is_empty() {
+                    samples.push(pairs);
+                }
                 let perfect = vec![n; n];
                 for width in 1..=8 {
                     let (bytes, calls) = target_floor(&layers, &perfect, width, fixed);
@@ -2014,12 +2147,10 @@ mod tests {
                 let branch_path = path.with_extension("branch");
                 if branch_path.try_exists().unwrap() {
                     let branch = std::fs::read_to_string(branch_path).unwrap();
-                    assert!(
-                        branch
-                            .lines()
-                            .filter(|l| l.starts_with("seq=0 ids="))
-                            .eq([ids])
-                    );
+                    assert!(branch
+                        .lines()
+                        .filter(|l| l.starts_with("seq=0 ids="))
+                        .eq([ids]));
                     let mut ranks = Vec::new();
                     for line in branch.lines().filter(|l| l.starts_with("mtp_branch=")) {
                         let (prefix, values) = line.split_once(" ranks=[").unwrap();
@@ -2056,6 +2187,10 @@ mod tests {
                 reference = Some(layers);
             }
             assert!(reference.is_some() && runs.next().is_none() && sequences.next().is_none());
+        }
+        if cuts {
+            assert!(samples.len() >= 2, "pair cuts need at least two prompt traces");
+            profile_pair_cuts(&samples, serial.unwrap());
         }
     }
 
