@@ -7888,6 +7888,7 @@ impl Model {
         };
         let prompt = ids.iter().map(Vec::len).min().unwrap();
         let mut offsets: [usize; N] = std::array::from_fn(|i| ids[i].len() - prompt);
+        let profile_q6_decode = std::env::var("QROX_PROFILE_Q6_DECODE").as_deref() == Ok("1");
         let start = Instant::now();
         #[cfg(unix)]
         FFN_FAULTS
@@ -9707,6 +9708,13 @@ impl Model {
                 }
             }
             if pos == prompt {
+                if profile_q6_decode {
+                    // Exclude prompt projections, even when a worker only ran prefill.
+                    rayon::broadcast(|_| {
+                        crate::moe::TRIPLE_CALLS.set(0);
+                        crate::moe::Q6_PACKED_CALLS.set([0; 2]);
+                    });
+                }
                 elapsed = start.elapsed();
                 #[cfg(unix)]
                 {
